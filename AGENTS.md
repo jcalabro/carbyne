@@ -1,0 +1,31 @@
+This is an empty repo where we are going to start work on our own brand new no_std no_main rust "core" library that we will largely use instead of the normal rust standard library. This will be relied on by millions of other lines of code, so it's extremely important that we do a very good job. We seek global maximums in software quality in the idiom in which we right, and do not settle for lesser results. We always consider the entire scope of the project, avoiding local reasoning and band-aid patches.
+
+here's my high level values for the project:
+
+- rigor
+- safety
+- testability
+- performance
+- small in size/scope
+- correct by construction
+- exceptionally well tested using a variety of techniques
+- no implicit behavior
+- easy to use
+
+And some of the more concrete ideas I have are:
+
+- No usage of the normal rust standard library code at all
+- Allow for simple substitution of our own main function that we provide
+- Ensure that code explicitly says what it does with minimal magic
+- Minimal macros (only dead-simple ones, and even then, very few of those)
+- Ship for many platforms (linux to start, but soon after we'll do at least macos, windows, and wasm)
+- No usage of libc at all (on linux at least), we'll ship fully static by default and implement our own syscall tables
+- All compiler, linter, and formatter settings are cranked up to the maximum
+- No usage of external libraries, we'll write everything ourselves (we can use development only dependencies such as miri though)
+- No usage of unsafe except in certain locations where we heavily test it under miri
+- We use a nix flake for our local environment and pin all our tools for reproducible builds and don't rely on the host system at all
+- We require all memory allocation to be explicit rather than implicit. The common pattern is that the programmer reserves all their memory up front once and pre-faults it to map it in, then they never free, and instead their application divides up that pool as the user desires. It's not a requirement that they use only one pool, but it should indeed be the default pattern
+- We prefer batch operations to single operations (ie allocation should return a bunch of items in the common case)
+- We have an async runtime ourselves that is based on the latest and greatest kernel APIs (ie io_uring on linux) and build it in such a way that we can fully swap it out for a deterministic simulation tester (like tigerbeetle and foundationdb). All IO must be accounted for and must be fully deterministically simulatable under test from an input seed (network, disk, time, locks, etc.)
+- We test our library using a variety of techniques (at least integration tests, e2e user acceptance tests, fuzz tests, property tests, swarm tests, and performance benchmarks). We use unit tests every so often, but sparingly
+- We keep our commenting very simple and free of LLM-slop language. Comments should explain complex behavior at a high level, not state the obvious, and they should be very short
