@@ -35,8 +35,10 @@ pub fn __rcore_miri_start(
     }
 
     struct SyncFrame(core::cell::UnsafeCell<MiriFrame>);
+
     // SAFETY: Accessed only once on the single initial thread in `__rcore_miri_start`.
     unsafe impl Sync for SyncFrame {}
+
     static STARTUP_FRAME: SyncFrame = SyncFrame(core::cell::UnsafeCell::new(MiriFrame {
         slots: [core::ptr::null(); 2 + MAX_MIRI_ARGS + 3 + 8],
     }));
@@ -52,9 +54,11 @@ pub fn __rcore_miri_start(
         let slot = unsafe { argv.add(idx) };
         // SAFETY: `slot` is readable within `argv`.
         let arg_ptr = unsafe { *slot };
+
         frame.slots[1 + idx] = arg_ptr;
         idx += 1;
     }
+
     let actual_argc = idx;
     frame.slots[0] = core::ptr::without_provenance(actual_argc);
     frame.slots[1 + actual_argc] = core::ptr::null();
@@ -75,13 +79,17 @@ pub fn __rcore_miri_start(
     frame.slots[aux_base + 7] = core::ptr::null();
 
     let dst = STARTUP_FRAME.0.get();
+
     // SAFETY: Runs once before user `main`; `STARTUP_FRAME` is never mutated afterward.
     unsafe {
         core::ptr::write(dst, frame);
     }
+
     let sp = dst.cast::<usize>().cast_const();
+
     // SAFETY: `sp` points to `STARTUP_FRAME`, valid and immutable for `'static`.
     let args = unsafe { crate::ProcessArgs::from_raw_stack(sp) };
+
     main_fn(args) as isize
 }
 
@@ -92,23 +100,28 @@ fn decode(ret: isize) -> Result<usize, Errno> {
         let code = u16::try_from(ret.unsigned_abs()).unwrap_or(u16::MAX);
         return Err(Errno::from_raw(code));
     }
+
     Ok(ret.cast_unsigned())
 }
 
 #[allow(unsafe_code)]
 pub fn write(fd: Fd, buf: &[u8]) -> Result<usize, Errno> {
     let raw_fd = (fd.as_raw() as isize).cast_unsigned();
+
     // SAFETY: `buf` is valid for reads of `buf.len()` bytes for the duration of `write(2)`.
     let ret = unsafe { arch::syscall3(arch::SYS_WRITE, raw_fd, buf.as_ptr() as usize, buf.len()) };
+
     decode(ret)
 }
 
 #[allow(unsafe_code)]
 pub fn exit_group(code: i32) -> ! {
     let raw_code = (code as isize).cast_unsigned();
+
     // Terminate all threads in the process (`exit_group(2)`).
     // SAFETY: `SYS_EXIT_GROUP` takes a single exit status integer.
     let _ = unsafe { arch::syscall1(arch::SYS_EXIT_GROUP, raw_code) };
+
     // Fall back to single-thread `exit(2)` if a seccomp filter or minimal kernel
     // rejected `exit_group` with `ENOSYS`/`EPERM`.
     exit(code)
@@ -117,8 +130,10 @@ pub fn exit_group(code: i32) -> ! {
 #[allow(unsafe_code)]
 pub fn exit(code: i32) -> ! {
     let raw_code = (code as isize).cast_unsigned();
+
     // SAFETY: `SYS_EXIT` takes a single exit status integer.
     let _ = unsafe { arch::syscall1(arch::SYS_EXIT, raw_code) };
+
     // If a hostile seccomp policy prevented even `SYS_EXIT` from terminating the
     // task, trap deterministically (`SIGILL`) rather than invoking `noreturn` UB.
     arch::trap()

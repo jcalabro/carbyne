@@ -98,8 +98,10 @@ extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
     // SAFETY: `initial_sp` is the unmodified stack pointer handed to `_start` by
     // the kernel ELF loader and remains valid for the entire lifetime of the process.
     let args = unsafe { crate::ProcessArgs::from_raw_stack(initial_sp) };
+
     // SAFETY: `__rcore_main` is defined by `rcore::entry!` with `extern "C"` ABI.
     let code = unsafe { __rcore_main(args) };
+
     super::exit_group(code)
 }
 
@@ -129,6 +131,7 @@ pub(super) fn trap() -> ! {
 #[allow(dead_code)]
 pub(super) unsafe fn syscall0(nr: usize) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
     unsafe {
         asm!(
@@ -138,12 +141,14 @@ pub(super) unsafe fn syscall0(nr: usize) -> isize {
             options(nostack),
         );
     }
+
     ret
 }
 
 #[inline]
 pub(super) unsafe fn syscall1(nr: usize, a1: usize) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
     unsafe {
         asm!(
@@ -153,6 +158,7 @@ pub(super) unsafe fn syscall1(nr: usize, a1: usize) -> isize {
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -160,6 +166,7 @@ pub(super) unsafe fn syscall1(nr: usize, a1: usize) -> isize {
 #[allow(dead_code)]
 pub(super) unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
     unsafe {
         asm!(
@@ -170,12 +177,14 @@ pub(super) unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
             options(nostack),
         );
     }
+
     ret
 }
 
 #[inline]
 pub(super) unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
     unsafe {
         asm!(
@@ -187,6 +196,7 @@ pub(super) unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isi
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -194,6 +204,7 @@ pub(super) unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isi
 #[allow(dead_code)]
 pub(super) unsafe fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
     unsafe {
         asm!(
@@ -206,6 +217,7 @@ pub(super) unsafe fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: us
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -220,6 +232,7 @@ pub(super) unsafe fn syscall5(
     a5: usize,
 ) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
     unsafe {
         asm!(
@@ -233,6 +246,7 @@ pub(super) unsafe fn syscall5(
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -248,6 +262,7 @@ pub(super) unsafe fn syscall6(
     a6: usize,
 ) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
     unsafe {
         asm!(
@@ -262,5 +277,6 @@ pub(super) unsafe fn syscall6(
             options(nostack),
         );
     }
+
     ret
 }

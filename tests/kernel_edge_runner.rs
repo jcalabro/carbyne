@@ -23,6 +23,7 @@ const SIGCHLD: usize = 17;
 const PR_SET_SECCOMP: usize = 22;
 const PR_SET_NO_NEW_PRIVS: usize = 38;
 const SECCOMP_MODE_FILTER: usize = 2;
+
 const EINVAL: isize = -22;
 const EACCES: isize = -13;
 const ENOSYS: isize = -38;
@@ -37,6 +38,7 @@ const SYS_WAIT4: usize = 61;
 const SYS_PRCTL: usize = 157;
 #[cfg(target_arch = "x86_64")]
 const SYS_ARCH_PRCTL: usize = 158;
+
 #[cfg(target_arch = "x86_64")]
 const ARCH_SHSTK_ENABLE: usize = 0x5001;
 #[cfg(target_arch = "x86_64")]
@@ -52,12 +54,14 @@ const SYS_EXECVE: usize = 221;
 const SYS_WAIT4: usize = 260;
 #[cfg(target_arch = "aarch64")]
 const SYS_PRCTL: usize = 167;
+
 #[cfg(target_arch = "aarch64")]
 const TARGET_EXIT_GROUP: u32 = 94;
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn raw_syscall5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds syscall contract for `nr`.
     unsafe {
         core::arch::asm!(
@@ -73,12 +77,14 @@ unsafe fn raw_syscall5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5
             options(nostack),
         );
     }
+
     ret
 }
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn raw_syscall5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
     let ret: isize;
+
     // SAFETY: Caller upholds syscall contract for `nr`.
     unsafe {
         core::arch::asm!(
@@ -92,28 +98,35 @@ unsafe fn raw_syscall5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5
             options(nostack),
         );
     }
+
     ret
 }
 
 fn fork_process() -> Result<usize, i32> {
     // SAFETY: `clone(SIGCHLD, 0, 0, 0, 0)` performs a standard process `fork`.
     let ret = unsafe { raw_syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0) };
+
     if ret < 0 {
         return Err(10);
     }
+
     Ok(ret.cast_unsigned())
 }
 
 fn wait_exit_code(pid: usize) -> Result<i32, i32> {
     let mut status: i32 = 0;
+
     // SAFETY: `wait4(pid, &mut status, 0, NULL)` waits for `pid` and writes `status`.
     let ret = unsafe { raw_syscall5(SYS_WAIT4, pid, (&raw mut status).addr(), 0, 0, 0) };
+
     if ret < 0 {
         return Err(11);
     }
+
     if (status & 0x7f) != 0 {
         return Err(12);
     }
+
     Ok((status >> 8) & 0xff)
 }
 
@@ -123,6 +136,7 @@ struct DirtyStackArena {
 }
 
 struct SyncArena(UnsafeCell<DirtyStackArena>);
+
 // SAFETY: Only touched inside single-threaded forked child before jumping to `_start`.
 unsafe impl Sync for SyncArena {}
 
@@ -145,12 +159,15 @@ fn test_dirty_loader_jump() -> Result<(), i32> {
 
         // SAFETY: Exclusive access inside freshly forked single-threaded child before `_start`.
         let arena = unsafe { &mut *DIRTY_ARENA.0.get() };
+
         arena.slots[ODD_BASE] = ptr::without_provenance(2);
         arena.slots[ODD_BASE + 1] = ARG0;
         arena.slots[ODD_BASE + 2] = ARG1;
         arena.slots[ODD_BASE + 3] = ptr::null();
+
         arena.slots[ODD_BASE + 4] = ENV0;
         arena.slots[ODD_BASE + 5] = ptr::null();
+
         arena.slots[ODD_BASE + 6] = ptr::without_provenance(AuxKey::PAGESZ.as_raw());
         arena.slots[ODD_BASE + 7] = ptr::without_provenance(4096);
         arena.slots[ODD_BASE + 8] = ptr::without_provenance(AuxKey::NULL.as_raw());
@@ -218,6 +235,7 @@ fn handle_dirty_reentry(args: ProcessArgs) -> i32 {
     #[cfg(target_arch = "x86_64")]
     {
         let flags: u64;
+
         // SAFETY: Verifies `_start` cleared `DF` (`cld`) and 16-byte `movaps` succeeds.
         unsafe {
             core::arch::asm!(
@@ -230,6 +248,7 @@ fn handle_dirty_reentry(args: ProcessArgs) -> i32 {
                 tmp = out(xmm_reg) _,
             );
         }
+
         if (flags & (1 << 10)) != 0 {
             return 71;
         }
@@ -238,6 +257,7 @@ fn handle_dirty_reentry(args: ProcessArgs) -> i32 {
     #[cfg(target_arch = "aarch64")]
     {
         let sp_val: usize;
+
         // SAFETY: Verifies `_start` aligned `sp` to 16 bytes and 128-bit SIMD load/store succeeds.
         unsafe {
             core::arch::asm!(
@@ -250,6 +270,7 @@ fn handle_dirty_reentry(args: ProcessArgs) -> i32 {
                 options(nostack, preserves_flags),
             );
         }
+
         if !sp_val.is_multiple_of(16) {
             return 71;
         }
@@ -261,24 +282,29 @@ fn handle_dirty_reentry(args: ProcessArgs) -> i32 {
     if args.arg(0) != Some(b"dirty_loader") || args.arg(1) != Some(b"--dirty-check") {
         return 73;
     }
+
     if args.env(b"DIRTY_LOADER") != Some(b"active") {
         return 74;
     }
+
     if args.page_size() != 4096 {
         return 75;
     }
+
     77
 }
 
 /// Spawns `self_path` with `argv = [NULL]` (`argc == 0`)!
 fn test_argc_zero_execve(self_path: *const u8) -> Result<(), i32> {
     let pid = fork_process()?;
+
     if pid == 0 {
         let empty_argv: [*const u8; 1] = [ptr::null()];
         let envp: [*const u8; 2] = [
             c"RCORE_CHILD_MODE=argc_zero".as_ptr().cast::<u8>(),
             ptr::null(),
         ];
+
         // SAFETY: Valid NUL-terminated path and NULL-terminated `argv`/`envp` arrays.
         let _ = unsafe {
             raw_syscall5(
@@ -290,8 +316,10 @@ fn test_argc_zero_execve(self_path: *const u8) -> Result<(), i32> {
                 0,
             )
         };
+
         rcore::exit(92);
     }
+
     let code = wait_exit_code(pid)?;
     if code == 55 { Ok(()) } else { Err(30) }
 }
@@ -315,9 +343,11 @@ struct SockFprog {
 /// `execve`s into child mode that calls `rcore::exit(42)` — proving fallback to `SYS_exit`!
 fn test_seccomp_exit_group_fallback(self_path: *const u8) -> Result<(), i32> {
     let pid = fork_process()?;
+
     if pid == 0 {
         // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is safe for the child process.
         let nnp = unsafe { raw_syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+
         if nnp == EINVAL || nnp == ENOSYS {
             rcore::exit(42);
         }
@@ -355,6 +385,7 @@ fn test_seccomp_exit_group_fallback(self_path: *const u8) -> Result<(), i32> {
                 k: 0x7fff_0000,
             },
         ];
+
         let prog = SockFprog {
             len: 4,
             filter: filter.as_ptr(),
@@ -371,6 +402,7 @@ fn test_seccomp_exit_group_fallback(self_path: *const u8) -> Result<(), i32> {
                 0,
             )
         };
+
         if sc < 0 && sc != EINVAL && sc != EACCES && sc != ENOSYS {
             rcore::exit(94);
         }
@@ -380,6 +412,7 @@ fn test_seccomp_exit_group_fallback(self_path: *const u8) -> Result<(), i32> {
             c"RCORE_CHILD_MODE=seccomp_exit".as_ptr().cast::<u8>(),
             ptr::null(),
         ];
+
         // SAFETY: Valid NUL-terminated path and NULL-terminated `argv`/`envp`.
         let _ = unsafe {
             raw_syscall5(
@@ -391,6 +424,7 @@ fn test_seccomp_exit_group_fallback(self_path: *const u8) -> Result<(), i32> {
                 0,
             )
         };
+
         rcore::exit(42);
     }
 
@@ -412,6 +446,7 @@ fn shstk_nested(x: i32) -> i32 {
 /// and CET-capable Intel/AMD CPUs) and verifies nested `call`/`ret` frames + `rcore::exit`.
 fn test_cet_shadow_stack() -> Result<(), i32> {
     let pid = fork_process()?;
+
     if pid == 0 {
         #[cfg(target_arch = "x86_64")]
         {
@@ -433,6 +468,7 @@ fn test_cet_shadow_stack() -> Result<(), i32> {
                 );
             }
         }
+
         let code = shstk_nested(22);
         rcore::exit(code);
     }
@@ -450,6 +486,7 @@ fn resolve_self_cstr(args: ProcessArgs, scratch: &mut [u8; 512]) -> *const u8 {
         scratch[exec_bytes.len()] = 0;
         return scratch.as_ptr();
     }
+
     c"/proc/self/exe".as_ptr().cast::<u8>()
 }
 
@@ -468,6 +505,7 @@ fn main(args: ProcessArgs) -> i32 {
             }
             return 56;
         }
+
         if mode == b"seccomp_exit" {
             return 42;
         }
@@ -479,12 +517,15 @@ fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = test_dirty_loader_jump() {
         return code;
     }
+
     if let Err(code) = test_argc_zero_execve(self_cstr) {
         return code;
     }
+
     if let Err(code) = test_seccomp_exit_group_fallback(self_cstr) {
         return code;
     }
+
     if let Err(code) = test_cet_shadow_stack() {
         return code;
     }

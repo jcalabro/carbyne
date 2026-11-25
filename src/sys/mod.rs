@@ -4,9 +4,11 @@ mod linux;
 #[cfg(all(target_os = "linux", not(test), miri))]
 #[doc(hidden)]
 pub use linux::__rcore_miri_start;
+
 #[cfg(all(target_os = "linux", not(test), not(miri)))]
 #[doc(hidden)]
 pub use linux::__rcore_start;
+
 #[cfg(target_os = "linux")]
 pub use linux::{exit, exit_group, write};
 

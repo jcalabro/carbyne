@@ -9,6 +9,7 @@ use rcore::{AuxKey, ProcessArgs};
 rcore::entry!(main);
 
 struct StaticBuf<T>(UnsafeCell<T>);
+
 // SAFETY: Tests run single-threaded sequentially inside `main`.
 unsafe impl<T> Sync for StaticBuf<T> {}
 
@@ -25,6 +26,7 @@ const fn check(cond: bool, code: i32) -> Result<(), i32> {
 
 fn verify_live_args(proc_args: ProcessArgs) -> Result<(), i32> {
     check(proc_args.argc() >= 1, 10)?;
+
     let first_arg = proc_args.arg(0).ok_or(11)?;
     check(!first_arg.is_empty(), 12)?;
     check(proc_args.arg(proc_args.argc()).is_none(), 13)?;
@@ -32,12 +34,14 @@ fn verify_live_args(proc_args: ProcessArgs) -> Result<(), i32> {
     let mut fwd_count = 0usize;
     let mut iter = proc_args.args();
     check(iter.len() == proc_args.argc(), 14)?;
+
     for item in &mut iter {
         if fwd_count == 0 {
             check(item == first_arg, 15)?;
         }
         fwd_count += 1;
     }
+
     check(fwd_count == proc_args.argc(), 16)?;
     check(iter.next().is_none(), 17)?;
 
@@ -51,6 +55,7 @@ fn verify_live_args(proc_args: ProcessArgs) -> Result<(), i32> {
     if let Some(rnd) = proc_args.random_bytes() {
         check(rnd.len() == 16, 22)?;
     }
+
     if let Some(exec_path) = proc_args.executable_path() {
         check(!exec_path.is_empty(), 23)?;
     }
@@ -62,9 +67,11 @@ fn verify_edge_case_frames() -> Result<(), i32> {
     const E0: *const u8 = c"COMPLEX=a=b=c".as_ptr().cast::<u8>();
     const E1: *const u8 = c"EMPTY_VAL=".as_ptr().cast::<u8>();
     const E2: *const u8 = c"BARE_KEY".as_ptr().cast::<u8>();
+
     const A0: *const u8 = c"first".as_ptr().cast::<u8>();
     const A1: *const u8 = c"second".as_ptr().cast::<u8>();
     const A2: *const u8 = c"third".as_ptr().cast::<u8>();
+
     const EV: *const u8 = c"K=V".as_ptr().cast::<u8>();
 
     // 1. Null and misaligned initial stack pointers return empty `ProcessArgs` safely.
@@ -99,19 +106,24 @@ fn verify_edge_case_frames() -> Result<(), i32> {
         ptr::without_provenance(AuxKey::NULL.as_raw()),
         ptr::null(),
     ];
+
     let sp0 = ARGC_ZERO_FRAME.0.get().cast::<usize>().cast_const();
     // SAFETY: `ARGC_ZERO_FRAME` is never mutated after initialization above.
     let az = unsafe { ProcessArgs::from_raw_stack(sp0) };
+
     check(az.argc() == 0, 35)?;
     check(az.arg(0).is_none(), 36)?;
+
     check(az.env_count() == 3, 37)?;
     check(az.env(b"COMPLEX") == Some(b"a=b=c"), 38)?;
     check(az.env(b"EMPTY_VAL") == Some(b""), 39)?;
     check(az.env(b"BARE_KEY").is_none(), 40)?;
     check(az.env(b"").is_none(), 41)?;
     check(az.env(b"COMPLEX=a").is_none(), 42)?;
+
     let bare = az.env_entry(2).ok_or(43)?;
     check(bare.key() == b"BARE_KEY" && bare.value().is_none(), 44)?;
+
     check(az.page_size() == 16384, 45)?;
     check(az.is_secure(), 46)?;
     check(az.random_bytes().is_none(), 47)?;
@@ -131,9 +143,11 @@ fn verify_edge_case_frames() -> Result<(), i32> {
         ptr::without_provenance(AuxKey::NULL.as_raw()),
         ptr::null(),
     ];
+
     let spa = MALFORMED_INFLATED.0.get().cast::<usize>().cast_const();
     // SAFETY: `MALFORMED_INFLATED` is valid and immutable from here on.
     let ma = unsafe { ProcessArgs::from_raw_stack(spa) };
+
     check(ma.argc() == 2, 48)?;
     check(ma.arg(1) == Some(b"second"), 49)?;
     check(ma.env(b"K") == Some(b"V"), 50)?;
@@ -153,9 +167,11 @@ fn verify_edge_case_frames() -> Result<(), i32> {
         ptr::without_provenance(AuxKey::NULL.as_raw()),
         ptr::null(),
     ];
+
     let spb = MALFORMED_TRUNCATED.0.get().cast::<usize>().cast_const();
     // SAFETY: `MALFORMED_TRUNCATED` is valid and immutable from here on.
     let mb = unsafe { ProcessArgs::from_raw_stack(spb) };
+
     check(mb.argc() == 1, 52)?;
     check(mb.arg(0) == Some(b"first"), 53)?;
     check(mb.env(b"K") == Some(b"V"), 54)?;
@@ -182,9 +198,11 @@ static PROP_POOL: StaticBuf<PropPool> = StaticBuf(UnsafeCell::new(PropPool {
 
 const fn next_u64(state: &mut u64) -> u64 {
     let mut x = *state;
+
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
+
     *state = x;
     x
 }
@@ -281,6 +299,7 @@ fn verify_property_frames() -> Result<(), i32> {
                 let _ = next_u64(&mut check_rng);
             }
         }
+
         for _ in 0..expected_envc {
             let vlen = usize::try_from(next_u64(&mut check_rng) % 16).unwrap_or(0);
             for _ in 0..vlen {
@@ -320,6 +339,7 @@ fn verify_property_frames() -> Result<(), i32> {
 fn verify_mem_routines() -> Result<(), i32> {
     let mut src = [0u8; 260];
     let mut dst = [0u8; 260];
+
     for (idx, b) in src.iter_mut().enumerate() {
         *b = u8::try_from((idx * 37 + 11) & 0xff).unwrap_or(0);
     }
@@ -327,6 +347,7 @@ fn verify_mem_routines() -> Result<(), i32> {
     // Zero-length, unaligned, and odd-sized non-overlapping copies.
     // SAFETY: Valid zero-length copy.
     let _ = unsafe { rcore::mem::copy_nonoverlapping_bytes(dst.as_mut_ptr(), src.as_ptr(), 0) };
+
     let dst_off = dst.as_mut_ptr().wrapping_add(3);
     let src_off = src.as_ptr().wrapping_add(1);
     // SAFETY: `dst[3..254]` and `src[1..252]` are valid and non-overlapping.
@@ -338,10 +359,12 @@ fn verify_mem_routines() -> Result<(), i32> {
     for (i, b) in buf.iter_mut().enumerate() {
         *b = u8::try_from(i).unwrap_or(0);
     }
+
     let back_dst = buf.as_mut_ptr().wrapping_add(7);
     let back_src = back_dst.wrapping_sub(7).cast_const();
     // SAFETY: `[0..96]` and `[7..103]` share provenance from `as_mut_ptr` within `buf[0..128]`.
     let _ = unsafe { rcore::mem::copy_overlapping_bytes(back_dst, back_src, 96) };
+
     for (i, &val) in buf.iter().skip(7).take(96).enumerate() {
         check(val == u8::try_from(i).unwrap_or(0), 81)?;
     }
@@ -349,10 +372,12 @@ fn verify_mem_routines() -> Result<(), i32> {
     for (i, b) in buf.iter_mut().enumerate() {
         *b = u8::try_from(i).unwrap_or(0);
     }
+
     let fwd_dst = buf.as_mut_ptr();
     let fwd_src = fwd_dst.wrapping_add(5).cast_const();
     // SAFETY: `[5..105]` and `[0..100]` share mutable provenance within `buf[0..128]`.
     let _ = unsafe { rcore::mem::copy_overlapping_bytes(fwd_dst, fwd_src, 100) };
+
     for (i, &val) in buf.iter().take(100).enumerate() {
         check(val == u8::try_from(i + 5).unwrap_or(0), 82)?;
     }
@@ -367,15 +392,18 @@ fn verify_mem_routines() -> Result<(), i32> {
     let fill_a = buf.as_mut_ptr().wrapping_add(2);
     // SAFETY: `[2..70]` lies within `buf[0..128]`.
     let _ = unsafe { rcore::mem::fill_bytes(fill_a, -1, 68) };
+
     let fill_b = buf.as_mut_ptr().wrapping_add(70);
     // SAFETY: `[70..90]` lies within `buf[0..128]`.
     let _ = unsafe { rcore::mem::fill_bytes(fill_b, 0x1ab, 20) };
+
     check(buf[2..70].iter().all(|&b| b == 0xff), 84)?;
     check(buf[70..90].iter().all(|&b| b == 0xab), 85)?;
 
     // `compare_bytes` uses unsigned byte comparison (`0x80 > 0x7f`).
     let hi = [0x01u8, 0x80, 0x00];
     let lo = [0x01u8, 0x7f, 0xff];
+
     // SAFETY: Valid 3-byte arrays.
     let cmp_pos = unsafe { rcore::mem::compare_bytes(hi.as_ptr(), lo.as_ptr(), 3) };
     // SAFETY: Valid 3-byte arrays.
@@ -384,6 +412,7 @@ fn verify_mem_routines() -> Result<(), i32> {
     let cmp_eq = unsafe { rcore::mem::compare_bytes(hi.as_ptr(), hi.as_ptr(), 3) };
     // SAFETY: Zero-length comparison.
     let cmp_zero = unsafe { rcore::mem::compare_bytes(hi.as_ptr(), lo.as_ptr(), 0) };
+
     check(
         cmp_pos > 0 && cmp_neg < 0 && cmp_eq == 0 && cmp_zero == 0,
         86,
@@ -392,10 +421,12 @@ fn verify_mem_routines() -> Result<(), i32> {
     // `c_string_len` on empty and non-empty strings.
     let empty_c = c"";
     let long_c = c"rcore freestanding string length check";
+
     // SAFETY: Valid C-string literal.
     let len0 = unsafe { rcore::mem::c_string_len(empty_c.as_ptr().cast::<u8>()) };
     // SAFETY: Valid C-string literal.
     let len1 = unsafe { rcore::mem::c_string_len(long_c.as_ptr().cast::<u8>()) };
+
     check(len0 == 0 && len1 == long_c.count_bytes(), 87)?;
 
     Ok(())

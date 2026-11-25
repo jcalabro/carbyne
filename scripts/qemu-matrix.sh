@@ -23,9 +23,11 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rcore-qemu-matrix.XXXXXX")"
 trap 'chmod -R u+w "$WORK_DIR" 2>/dev/null || true; rm -rf "$WORK_DIR"' EXIT
 
 PASS_COUNT=0
+
 log_step() {
     printf '\n==> %s\n' "$1"
 }
+
 record_pass() {
     PASS_COUNT=$((PASS_COUNT + 1))
     printf '  [PASS %02d] %s\n' "$PASS_COUNT" "$1"
@@ -433,6 +435,7 @@ log_step "Running x86_64 hardware microarchitecture matrix (2003 Opteron_G1 -> G
 # Use `-accel tcg` so QEMU decodes and enforces every CPU's exact ISA, paging, and CET state!
 run_x86_vm "x86_64 CPU [TCG]: AMD Opteron_G1 (2003 K8 baseline x86-64-v1)" \
     "tcg" "Opteron_G1" "$KERNEL_X86_6_12" "$MUSL_INITRD" "nokaslr no5lvl rdinit=/init" "RCORE_VM_PASS"
+
 run_x86_vm "x86_64 CPU [TCG]: Intel Conroe (2006 Core 2 EM64T x86-64-v1)" \
     "tcg" "Conroe" "$KERNEL_X86_6_12" "$MUSL_INITRD" "nokaslr no5lvl rdinit=/init" "RCORE_VM_PASS"
 run_x86_vm "x86_64 CPU [TCG]: Intel Nehalem (2008 x86-64-v2 + target-cpu=x86-64-v2)" \
@@ -453,6 +456,7 @@ run_x86_vm "x86_64 CPU [TCG]: Intel ClearwaterForest (E-core Xeon)" \
     "tcg" "ClearwaterForest" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr rcore_isa=v3 rdinit=/init" "RCORE_VM_PASS"
 run_x86_vm "x86_64 CPU [TCG]: Intel Denverton (Atom server)" \
     "tcg" "Denverton" "$KERNEL_X86_6_12" "$MUSL_INITRD" "nokaslr no5lvl rdinit=/init" "RCORE_VM_PASS"
+
 run_x86_vm "x86_64 CPU [TCG]: AMD EPYC (Zen 1)" \
     "tcg" "EPYC" "$KERNEL_X86_6_12" "$MUSL_INITRD" "nokaslr no5lvl rcore_isa=v3 rdinit=/init" "RCORE_VM_PASS"
 run_x86_vm "x86_64 CPU [TCG]: AMD EPYC-Rome (Zen 2 + UMIP)" \
@@ -463,6 +467,7 @@ run_x86_vm "x86_64 CPU [TCG]: AMD EPYC-Genoa (Zen 4 + LA57 + CET SHSTK)" \
     "tcg" "EPYC-Genoa,+la57" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init" "LA57_VERIFIED=1"
 run_x86_vm "x86_64 CPU [TCG]: AMD EPYC-Turin (Zen 5)" \
     "tcg" "EPYC-Turin" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS"
+
 run_x86_vm "x86_64 CPU [TCG]: Hygon Dhyana" \
     "tcg" "Dhyana" "$KERNEL_X86_6_12" "$MUSL_INITRD" "nokaslr no5lvl rdinit=/init" "RCORE_VM_PASS"
 

@@ -111,9 +111,11 @@ impl<'a> StackArgs<'a> {
             let slot = unsafe { argv_start.add(arg_count) };
             // SAFETY: `slot` is an aligned pointer slot inside the `argv` array.
             let ptr = unsafe { *slot };
+
             if ptr.is_null() {
                 break;
             }
+
             arg_count += 1;
         }
 
@@ -124,44 +126,54 @@ impl<'a> StackArgs<'a> {
             let slot = unsafe { argv_start.add(cursor) };
             // SAFETY: `slot` lies within the `argv` array up to its `NULL` terminator.
             let ptr = unsafe { *slot };
+
             if ptr.is_null() {
                 break;
             }
+
             cursor += 1;
         }
 
         // SAFETY: `envp` begins immediately past `argv`'s `NULL` terminator.
         let envp_start = unsafe { argv_start.add(cursor + 1) };
+
         let mut env_count = 0usize;
         loop {
             // SAFETY: ELF `envp` is terminated by a `NULL` slot.
             let slot = unsafe { envp_start.add(env_count) };
             // SAFETY: `slot` lies within `envp` up to its `NULL` terminator.
             let ptr = unsafe { *slot };
+
             if ptr.is_null() {
                 break;
             }
+
             env_count += 1;
         }
 
         // SAFETY: `auxv` begins immediately past `envp`'s `NULL` terminator and is `usize`-aligned.
         let auxv_start = unsafe { envp_start.add(env_count + 1) }.cast::<RawAuxEntry>();
+
         let mut aux_count = 0usize;
         loop {
             // SAFETY: ELF `auxv` is terminated by an `AT_NULL` (`kind == 0`) entry.
             let slot = unsafe { auxv_start.add(aux_count) };
             // SAFETY: `slot` is aligned to `RawAuxEntry` (`2 * sizeof(usize)` with `usize` align).
             let entry = unsafe { ptr::read(slot) };
+
             if entry.kind == AuxKey::NULL.as_raw() {
                 break;
             }
+
             aux_count += 1;
         }
 
         // SAFETY: `argv_start..argv_start + arg_count` are validated non-null pointer slots for `'a`.
         let argv = unsafe { slice::from_raw_parts(argv_start, arg_count) };
+
         // SAFETY: `envp_start..envp_start + env_count` are validated non-null pointer slots for `'a`.
         let envp = unsafe { slice::from_raw_parts(envp_start, env_count) };
+
         // SAFETY: `auxv_start..auxv_start + aux_count` precede `AT_NULL` and live for `'a`.
         let auxv = unsafe { slice::from_raw_parts(auxv_start, aux_count) };
 
@@ -177,6 +189,7 @@ impl<'a> StackArgs<'a> {
     #[allow(unsafe_code)]
     fn arg(self, index: usize) -> Option<&'a [u8]> {
         let ptr = *self.argv.get(index)?;
+
         // SAFETY: Every pointer in `self.argv` is non-null and points to a NUL-terminated string.
         Some(unsafe { cstr_bytes(ptr) })
     }
@@ -198,8 +211,10 @@ impl<'a> StackArgs<'a> {
     #[allow(unsafe_code)]
     fn env_entry(self, index: usize) -> Option<EnvEntry<'a>> {
         let ptr = *self.envp.get(index)?;
+
         // SAFETY: Every pointer in `self.envp` is non-null and points to a NUL-terminated string.
         let raw = unsafe { cstr_bytes(ptr) };
+
         Some(EnvEntry { raw })
     }
 
@@ -216,11 +231,13 @@ impl<'a> StackArgs<'a> {
         if key.is_empty() || key.contains(&b'=') {
             return None;
         }
+
         for entry in self.envs() {
             if entry.key() == key {
                 return entry.value();
             }
         }
+
         None
     }
 
@@ -231,6 +248,7 @@ impl<'a> StackArgs<'a> {
                 return Some(raw.value.addr());
             }
         }
+
         None
     }
 
@@ -262,12 +280,15 @@ impl<'a> StackArgs<'a> {
                 if raw.value.is_null() {
                     return None;
                 }
+
                 let arr_ptr = raw.value.cast::<[u8; 16]>();
+
                 // SAFETY: Linux `fs/binfmt_elf.c` guarantees `AT_RANDOM` points to 16 initialized
                 // bytes on the initial stack frame valid for `'a`.
                 return Some(unsafe { &*arr_ptr });
             }
         }
+
         None
     }
 
@@ -279,10 +300,12 @@ impl<'a> StackArgs<'a> {
                 if raw.value.is_null() {
                     return None;
                 }
+
                 // SAFETY: Linux `AT_EXECFN` points to a NUL-terminated pathname string on stack.
                 return unsafe { Some(cstr_bytes(raw.value)) };
             }
         }
+
         None
     }
 }
@@ -297,6 +320,7 @@ pub struct ProcessArgs {
 // SAFETY: `ProcessArgs` only references immutable OS startup data mapped for the process lifetime.
 #[allow(unsafe_code)]
 unsafe impl Send for ProcessArgs {}
+
 // SAFETY: `ProcessArgs` only exposes shared immutable byte slices and integer metadata.
 #[allow(unsafe_code)]
 unsafe impl Sync for ProcessArgs {}
@@ -423,6 +447,7 @@ impl<'a> Iterator for Args<'a> {
     #[allow(unsafe_code)]
     fn next(&mut self) -> Option<Self::Item> {
         let &ptr = self.inner.next()?;
+
         // SAFETY: Validated non-null NUL-terminated string pointer in `argv`.
         Some(unsafe { cstr_bytes(ptr) })
     }
@@ -436,6 +461,7 @@ impl DoubleEndedIterator for Args<'_> {
     #[allow(unsafe_code)]
     fn next_back(&mut self) -> Option<Self::Item> {
         let &ptr = self.inner.next_back()?;
+
         // SAFETY: Validated non-null NUL-terminated string pointer in `argv`.
         Some(unsafe { cstr_bytes(ptr) })
     }
@@ -471,6 +497,7 @@ impl<'a> EnvEntry<'a> {
 
     fn split_once_eq(self) -> Option<(&'a [u8], &'a [u8])> {
         let pos = self.raw.iter().position(|&b| b == b'=')?;
+
         self.raw.split_at_checked(pos).and_then(|(k, rest)| {
             let (_, v) = rest.split_first()?;
             Some((k, v))
@@ -499,8 +526,10 @@ impl<'a> Iterator for Envs<'a> {
     #[allow(unsafe_code)]
     fn next(&mut self) -> Option<Self::Item> {
         let &ptr = self.inner.next()?;
+
         // SAFETY: Validated non-null NUL-terminated string pointer in `envp`.
         let raw = unsafe { cstr_bytes(ptr) };
+
         Some(EnvEntry { raw })
     }
 
@@ -513,8 +542,10 @@ impl DoubleEndedIterator for Envs<'_> {
     #[allow(unsafe_code)]
     fn next_back(&mut self) -> Option<Self::Item> {
         let &ptr = self.inner.next_back()?;
+
         // SAFETY: Validated non-null NUL-terminated string pointer in `envp`.
         let raw = unsafe { cstr_bytes(ptr) };
+
         Some(EnvEntry { raw })
     }
 }
@@ -541,6 +572,7 @@ impl Iterator for AuxEntries<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let raw = self.inner.next()?;
+
         Some(AuxEntry {
             kind: AuxKey::from_raw(raw.kind),
             value: raw.value.addr(),
@@ -555,6 +587,7 @@ impl Iterator for AuxEntries<'_> {
 impl DoubleEndedIterator for AuxEntries<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         let raw = self.inner.next_back()?;
+
         Some(AuxEntry {
             kind: AuxKey::from_raw(raw.kind),
             value: raw.value.addr(),
@@ -574,16 +607,20 @@ impl FusedIterator for AuxEntries<'_> {}
 #[allow(unsafe_code)]
 const unsafe fn cstr_bytes<'a>(ptr: *const u8) -> &'a [u8] {
     let mut len = 0usize;
+
     loop {
         // SAFETY: Caller guarantees a NUL byte is reachable within the same allocation.
         let byte_ptr = unsafe { ptr.add(len) };
         // SAFETY: `byte_ptr` points to an initialized byte up to and including the NUL terminator.
         let byte = unsafe { *byte_ptr };
+
         if byte == 0 {
             break;
         }
+
         len += 1;
     }
+
     // SAFETY: `ptr..ptr + len` is initialized, non-null, and lives for `'a`.
     unsafe { slice::from_raw_parts(ptr, len) }
 }

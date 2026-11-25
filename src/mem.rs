@@ -33,30 +33,36 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
                 options(nostack, preserves_flags),
             );
         }
+
         dst
     }
 
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     {
         let mut i = 0usize;
+
         while i < n {
             // SAFETY: `i < n` within `[src..src+n]`.
             let s_ptr = unsafe { src.add(i) };
             // SAFETY: `s_ptr` is readable and regions do not overlap.
             let byte = unsafe { *s_ptr };
+
             // SAFETY: `i < n` within `[dst..dst+n]`.
             let d_ptr = unsafe { dst.add(i) };
             // SAFETY: `d_ptr` is writable.
             unsafe {
                 *d_ptr = byte;
             }
+
             #[cfg(not(miri))]
             // SAFETY: Empty asm acts purely as a loop-idiom optimization barrier.
             unsafe {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));
             }
+
             i += 1;
         }
+
         dst
     }
 }
@@ -77,29 +83,35 @@ pub unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> 
     // `(src .. src + n)`, copy backwards from the end; otherwise forward copy is safe.
     let dst_addr = dst.addr();
     let src_addr = src.addr();
+
     if dst_addr > src_addr && dst_addr - src_addr < n {
         // Copy backwards in Rust rather than setting `RFLAGS.DF = 1` (`std`), because
         // `DF = 1` violates the System V ABI if an asynchronous signal handler runs
         // before `cld`, and backward `rep movsb` is microcode-slow on modern CPUs.
         let mut i = n;
+
         while i > 0 {
             i -= 1;
+
             // SAFETY: `i < n` within `[src..src+n]`.
             let s_ptr = unsafe { src.add(i) };
             // SAFETY: Backward order preserves uncopied source bytes.
             let byte = unsafe { *s_ptr };
+
             // SAFETY: `i < n` within `[dst..dst+n]`.
             let d_ptr = unsafe { dst.add(i) };
             // SAFETY: `d_ptr` is writable.
             unsafe {
                 *d_ptr = byte;
             }
+
             #[cfg(not(miri))]
             // SAFETY: Empty asm prevents LLVM from lowering this loop into `memmove`.
             unsafe {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));
             }
         }
+
         dst
     } else {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -107,27 +119,33 @@ pub unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> 
             // SAFETY: Forward `rep movsb` is architecturally defined when `dst < src`.
             unsafe { copy_nonoverlapping_bytes(dst, src, n) }
         }
+
         #[cfg(not(all(target_arch = "x86_64", not(miri))))]
         {
             let mut i = 0usize;
+
             while i < n {
                 // SAFETY: `i < n` within `[src..src+n]`.
                 let s_ptr = unsafe { src.add(i) };
                 // SAFETY: `dst < src` so forward order preserves source bytes.
                 let byte = unsafe { *s_ptr };
+
                 // SAFETY: `i < n` within `[dst..dst+n]`.
                 let d_ptr = unsafe { dst.add(i) };
                 // SAFETY: `d_ptr` is writable.
                 unsafe {
                     *d_ptr = byte;
                 }
+
                 #[cfg(not(miri))]
                 // SAFETY: Empty asm prevents LLVM from lowering this loop into `memmove`.
                 unsafe {
                     core::arch::asm!("", options(nomem, nostack, preserves_flags));
                 }
+
                 i += 1;
             }
+
             dst
         }
     }
@@ -156,12 +174,14 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
                 options(nostack, preserves_flags),
             );
         }
+
         dst
     }
 
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     {
         let mut i = 0usize;
+
         while i < n {
             // SAFETY: `i < n` within `[dst..dst+n]`.
             let d_ptr = unsafe { dst.add(i) };
@@ -169,13 +189,16 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
             unsafe {
                 *d_ptr = byte;
             }
+
             #[cfg(not(miri))]
             // SAFETY: Empty asm prevents LLVM from lowering this loop into `memset`.
             unsafe {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));
             }
+
             i += 1;
         }
+
         dst
     }
 }
@@ -189,26 +212,32 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
 #[inline(never)]
 pub unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     let mut i = 0usize;
+
     while i < n {
         // SAFETY: `i < n` within `[s1..s1+n]`.
         let p1 = unsafe { s1.add(i) };
         // SAFETY: `p1` is readable.
         let b1 = unsafe { *p1 };
+
         // SAFETY: `i < n` within `[s2..s2+n]`.
         let p2 = unsafe { s2.add(i) };
         // SAFETY: `p2` is readable.
         let b2 = unsafe { *p2 };
+
         if b1 != b2 {
             // C99 §7.24.4.1 requires unsigned byte comparison (`unsigned char`).
             return i32::from(b1) - i32::from(b2);
         }
+
         #[cfg(not(miri))]
         // SAFETY: Empty asm prevents LLVM from lowering this loop into `memcmp`/`bcmp`.
         unsafe {
             core::arch::asm!("", options(nomem, nostack, preserves_flags));
         }
+
         i += 1;
     }
+
     0
 }
 
@@ -221,19 +250,23 @@ pub unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 #[inline(never)]
 pub unsafe fn c_string_len(s: *const u8) -> usize {
     let mut len = 0usize;
+
     loop {
         // SAFETY: Caller guarantees a NUL terminator exists within the allocation.
         let ptr = unsafe { s.add(len) };
         // SAFETY: `ptr` points to an initialized byte up to and including NUL.
         let b = unsafe { *ptr };
+
         if b == 0 {
             return len;
         }
+
         #[cfg(not(miri))]
         // SAFETY: Empty asm prevents LLVM from lowering this loop into `strlen`.
         unsafe {
             core::arch::asm!("", options(nomem, nostack, preserves_flags));
         }
+
         len += 1;
     }
 }

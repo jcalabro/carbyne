@@ -55,22 +55,29 @@ has_cpu_flags() {
 
 if [[ "$ARCH" == "x86_64" ]]; then
     FLAGS="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+
     run_isa_tier "x86_64-unknown-linux-gnu" "x86-64"
+
     if has_cpu_flags "$FLAGS" sse4_2 popcnt cx16; then
         run_isa_tier "x86_64-unknown-linux-gnu" "x86-64-v2"
     fi
+
     if has_cpu_flags "$FLAGS" avx2 bmi1 bmi2 fma abm movbe; then
         run_isa_tier "x86_64-unknown-linux-gnu" "x86-64-v3"
     fi
+
     if has_cpu_flags "$FLAGS" avx512f avx512bw avx512cd avx512dq avx512vl; then
         run_isa_tier "x86_64-unknown-linux-gnu" "x86-64-v4"
     fi
 elif [[ "$ARCH" == "aarch64" ]]; then
     FEATURES="$(grep -m1 '^Features' /proc/cpuinfo || true)"
+
     run_isa_tier "aarch64-unknown-linux-gnu" "generic"
+
     if has_cpu_flags "$FEATURES" atomics lrcpc; then
         run_isa_tier "aarch64-unknown-linux-gnu" "neoverse-n1"
     fi
+
     if has_cpu_flags "$FEATURES" atomics lrcpc sve2 bti; then
         run_isa_tier "aarch64-unknown-linux-gnu" "neoverse-n2"
     fi

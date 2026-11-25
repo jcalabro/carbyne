@@ -21,13 +21,17 @@ fn parse_u8_dec(bytes: &[u8]) -> Option<i32> {
     if bytes.is_empty() {
         return None;
     }
+
     let mut acc = 0i32;
+
     for &b in bytes {
         if !b.is_ascii_digit() {
             return None;
         }
+
         acc = acc.checked_mul(10)?.checked_add(i32::from(b - b'0'))?;
     }
+
     Some(acc)
 }
 
@@ -44,6 +48,7 @@ fn verify_hardware_abi_invariants() -> Result<(), i32> {
     {
         let flags: u64;
         let mut mxcsr: u32 = 0;
+
         // SAFETY: Reads `rflags` + `mxcsr` and executes an aligned 16-byte `movaps` round-trip.
         unsafe {
             core::arch::asm!(
@@ -60,6 +65,7 @@ fn verify_hardware_abi_invariants() -> Result<(), i32> {
                 mask = in(xmm_reg) 0u128,
             );
         }
+
         // System V AMD64 psABI §3.2.1 / §3.4.1: DF (bit 10) == 0, SIMD exceptions masked (0x1f80).
         check((flags & (1 << 10)) == 0, 11)?;
         check((mxcsr & 0x1f80) == 0x1f80, 12)?;
@@ -68,6 +74,7 @@ fn verify_hardware_abi_invariants() -> Result<(), i32> {
     #[cfg(target_arch = "aarch64")]
     {
         let sp_val: usize;
+
         // SAFETY: Reads `sp` and performs a 128-bit SIMD load/store round-trip on `vec16`.
         unsafe {
             core::arch::asm!(
@@ -80,6 +87,7 @@ fn verify_hardware_abi_invariants() -> Result<(), i32> {
                 options(nostack, preserves_flags),
             );
         }
+
         check(sp_val.is_multiple_of(16), 12)?;
     }
 
@@ -93,9 +101,11 @@ fn verify_hardware_abi_invariants() -> Result<(), i32> {
     // 3. Multi-page (32 KiB = 8 x 4 KiB pages) stack allocation & page-fault growth test.
     #[expect(clippy::large_stack_arrays)]
     let mut stack_pages = [0x5au8; 32 * 1024];
+
     for page in 0..8 {
         stack_pages[page * 4096] = u8::try_from(page + 1).unwrap_or(0);
     }
+
     let touched = black_box(&stack_pages);
     check(
         touched[0] == 1 && touched[7 * 4096] == 8 && touched[32 * 1024 - 1] == 0x5a,
@@ -105,6 +115,7 @@ fn verify_hardware_abi_invariants() -> Result<(), i32> {
     // 4. Exercise struct copy (`memcpy`), slice equality (`bcmp`/`memcmp`), and `copy_within` (`memmove`).
     let copy_pages = black_box(*touched);
     check(copy_pages == stack_pages, 17)?;
+
     stack_pages.copy_within(0..8192, 2048);
     check(stack_pages[2048] == 1 && stack_pages[2048 + 4096] == 2, 18)?;
 
@@ -143,8 +154,10 @@ fn verify_kernel_startup_frame(args: ProcessArgs) -> Result<i32, i32> {
     let mut exit_code = 0i32;
     let mut saw_expected_arg = args.env(b"RCORE_REQUIRE_ARG").is_none();
     let mut idx = 1usize;
+
     while idx < args.argc() {
         let arg = args.arg(idx).ok_or(31)?;
+
         if arg == b"--expect-arg" {
             let val = args.arg(idx + 1).ok_or(32)?;
             if let Some(req) = args.env(b"RCORE_REQUIRE_ARG") {
@@ -160,6 +173,7 @@ fn verify_kernel_startup_frame(args: ProcessArgs) -> Result<i32, i32> {
             idx += 1;
         }
     }
+
     check(saw_expected_arg, 36)?;
 
     Ok(exit_code)
@@ -169,6 +183,7 @@ fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = verify_hardware_abi_invariants() {
         return code;
     }
+
     match verify_kernel_startup_frame(args) {
         Ok(exit_code) => {
             if rcore::write_stdout(b"entrypoint_abi_probe ok\n") != Ok(24) {
