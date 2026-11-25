@@ -472,8 +472,13 @@ run_x86_vm "x86_64 CPU [TCG]: Hygon Dhyana" \
     "tcg" "Dhyana" "$KERNEL_X86_6_12" "$MUSL_INITRD" "nokaslr no5lvl rdinit=/init" "RCORE_VM_PASS"
 
 if [[ "$VM_ACCEL" == "kvm" ]]; then
-    run_x86_vm "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host + AVX-512 x86-64-v4)" \
-        "kvm" "host" "$KERNEL_X86_7_3" "$MUSL_INITRD" "rcore_isa=v4 rdinit=/init" "AVX512_EXECUTED=1"
+    if grep -m1 '^flags' /proc/cpuinfo | grep -qw avx512f; then
+        run_x86_vm "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host + AVX-512 x86-64-v4)" \
+            "kvm" "host" "$KERNEL_X86_7_3" "$MUSL_INITRD" "rcore_isa=v4 rdinit=/init" "AVX512_EXECUTED=1"
+    else
+        run_x86_vm "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host)" \
+            "kvm" "host" "$KERNEL_X86_7_3" "$MUSL_INITRD" "rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS"
+    fi
 fi
 
 # ----------------------------------------------------------------------------

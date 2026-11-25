@@ -31,10 +31,6 @@ lint:
 verify-elf:
     bash ./scripts/verify-elf.sh
 
-# Build and run native microarchitecture ISA tiers supported by the host CPU
-test-isa:
-    bash ./scripts/test-host-isa.sh
-
 [private]
 miri-inner:
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo miri test --test startup_and_mem --test minimal_entry
@@ -43,15 +39,15 @@ miri-inner:
 miri:
     nix --extra-experimental-features 'nix-command flakes' develop --no-write-lock-file .#miri --command just miri-inner
 
-# Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix (local deep verification)
+# Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
 test-qemu:
     nix --extra-experimental-features 'nix-command flakes' develop --no-write-lock-file .#qemu --command bash ./scripts/qemu-matrix.sh
 
 # Run all fast checks (format, lint, build, test, ELF verification)
 check: fmt-check lint build test verify-elf
 
-# Full CI suite for a native Linux runner (no QEMU required)
-ci: check test-isa
+# Run full local CI suite (checks, Miri, and QEMU matrix)
+ci: check miri test-qemu
 
 # Remove build artifacts
 clean:

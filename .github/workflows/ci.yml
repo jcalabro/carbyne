@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -56,8 +55,8 @@ jobs:
             nix flake check --no-write-lock-file
           fi
 
-      - name: Run checks, ELF invariants, and native ISA tiers
-        run: nix develop --no-write-lock-file --command just ci
+      - name: Run checks and ELF invariants
+        run: nix develop --no-write-lock-file --command just check
 
   miri:
     name: Miri (strict provenance)
@@ -81,3 +80,32 @@ jobs:
 
       - name: Run Miri
         run: nix develop --no-write-lock-file .#miri --command just miri-inner
+
+  qemu:
+    name: QEMU (hardware, kernel & OS matrix)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable KVM access if available
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            sandbox = true
+
+      - name: Run QEMU hardware, kernel, and OS matrix
+        run: nix develop --no-write-lock-file .#qemu --command bash ./scripts/qemu-matrix.sh
