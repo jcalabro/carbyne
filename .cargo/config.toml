@@ -2,16 +2,32 @@
 linker = "ld.lld"
 rustflags = [
   "-C", "linker-flavor=ld.lld",
+  "-C", "target-feature=+crt-static",
   "-C", "relocation-model=static",
   "-C", "panic=abort",
+  "-C", "link-arg=-static",
+  "-C", "link-arg=--no-dynamic-linker",
   "-C", "link-arg=--gc-sections",
+  "-C", "link-arg=-z",
+  "-C", "link-arg=noexecstack",
+  "-C", "link-arg=-z",
+  "-C", "link-arg=max-page-size=65536",
+  "-C", "link-arg=--build-id=none",
 ]
 
 [target.aarch64-unknown-linux-gnu]
 linker = "ld.lld"
 rustflags = [
   "-C", "linker-flavor=ld.lld",
+  "-C", "target-feature=+crt-static",
   "-C", "relocation-model=static",
   "-C", "panic=abort",
+  "-C", "link-arg=-static",
+  "-C", "link-arg=--no-dynamic-linker",
   "-C", "link-arg=--gc-sections",
+  "-C", "link-arg=-z",
+  "-C", "link-arg=noexecstack",
+  "-C", "link-arg=-z",
+  "-C", "link-arg=max-page-size=65536",
+  "-C", "link-arg=--build-id=none",
 ]

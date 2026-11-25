@@ -14,7 +14,6 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
@@ -27,6 +26,16 @@
             overlays = [ rust-overlay.overlays.default ];
           };
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          miriToolchain = pkgs.rust-bin.selectLatestNightlyWith (toolchain:
+            toolchain.minimal.override {
+              extensions = [ "miri" "rust-src" ];
+            });
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
+          pkgsX86 = nixpkgs.legacyPackages.x86_64-linux;
+          pkgsArm64 = nixpkgs.legacyPackages.aarch64-linux;
+          gnuClosure = if isLinux then pkgs.closureInfo {
+            rootPaths = [ pkgs.bashInteractive pkgs.coreutils ];
+          } else null;
         in
         {
           default = pkgs.mkShellNoCC {
@@ -37,6 +46,47 @@
             ];
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+          };
+
+          miri = pkgs.mkShell {
+            packages = [
+              miriToolchain
+              pkgs.just
+              pkgs.lld
+            ];
+          };
+        } // pkgs.lib.optionalAttrs isLinux {
+          qemu = pkgs.mkShellNoCC {
+            packages = [
+              rustToolchain
+              pkgs.just
+              pkgs.lld
+              pkgs.qemu_test
+              pkgs.qemu-user
+              pkgs.cpio
+              pkgs.gzip
+              pkgs.file
+              pkgs.binutils
+            ];
+
+            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+
+            BUSYBOX_STATIC_X86 = "${pkgsX86.pkgsStatic.busybox}/bin/busybox";
+            BUSYBOX_STATIC_ARM64 = "${pkgsArm64.pkgsStatic.busybox}/bin/busybox";
+
+            GNU_BASH_BIN = "${pkgs.bashInteractive}/bin/bash";
+            GNU_COREUTILS_BIN = "${pkgs.coreutils}/bin";
+            GNU_CLOSURE_INFO = "${gnuClosure}";
+
+            KERNEL_X86_6_1 = "${pkgsX86.linux_6_1}/bzImage";
+            KERNEL_X86_6_6 = "${pkgsX86.linux_6_6}/bzImage";
+            KERNEL_X86_6_12 = "${pkgsX86.linux_6_12}/bzImage";
+            KERNEL_X86_6_18 = "${pkgsX86.linux_6_18}/bzImage";
+            KERNEL_X86_7_3 = "${pkgsX86.linux_7_3}/bzImage";
+            KERNEL_X86_ZEN = "${pkgsX86.linux_zen}/bzImage";
+
+            KERNEL_ARM64_6_12 = "${pkgsArm64.linux_6_12}/Image";
+            KERNEL_ARM64_6_18 = "${pkgsArm64.linux_6_18}/Image";
           };
         });
     };

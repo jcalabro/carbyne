@@ -19,7 +19,48 @@ defaults:
 
 jobs:
   check:
-    name: Check (x86_64-linux)
+    name: Check (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux
+            runner: ubuntu-24.04
+            check_all_systems: true
+          - name: aarch64-linux
+            runner: ubuntu-24.04-arm
+            check_all_systems: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            sandbox = true
+
+      - name: Check flake
+        run: |
+          if [[ "${{ matrix.check_all_systems }}" == "true" ]]; then
+            nix flake check --all-systems --no-write-lock-file
+          else
+            nix flake check --no-write-lock-file
+          fi
+
+      - name: Run checks, ELF invariants, and native ISA tiers
+        run: nix develop --no-write-lock-file --command just ci
+
+  miri:
+    name: Miri (strict provenance)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -38,11 +79,5 @@ jobs:
             experimental-features = nix-command flakes
             sandbox = true
 
-      - name: Check flake
-        run: nix flake check --no-write-lock-file
-
-      - name: Run checks
-        run: nix develop --no-write-lock-file --command just check
-
-      - name: Verify release build
-        run: nix develop --no-write-lock-file --command cargo build --release --lib --tests
+      - name: Run Miri
+        run: nix develop --no-write-lock-file .#miri --command just miri-inner
