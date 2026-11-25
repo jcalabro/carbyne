@@ -1,3 +1,4 @@
+use core::ffi::CStr;
 use core::fmt;
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
@@ -69,17 +70,46 @@ impl AuxEntry {
     }
 }
 
-/// Lifetimed view over a parsed ELF initial stack frame.
+/// Validated non-null pointer to a NUL-terminated byte string valid for `'a`.
+#[repr(transparent)]
 #[derive(Clone, Copy)]
-struct StackArgs<'a> {
-    argv: &'a [*const u8],
-    envp: &'a [*const u8],
+struct StackCStr<'a> {
+    ptr: *const u8,
+    _marker: PhantomData<&'a [u8]>,
+}
+
+impl<'a> StackCStr<'a> {
+    #[must_use]
+    #[allow(unsafe_code)]
+    const fn as_bytes(self) -> &'a [u8] {
+        // SAFETY: `StackCStr<'a>` is only constructed from validated non-null NUL-terminated
+        // byte strings valid for `'a`.
+        unsafe { cstr_bytes(self.ptr) }
+    }
+}
+
+/// Lifetimed view over a parsed ELF initial stack frame.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct StackArgs<'a> {
+    argv: &'a [StackCStr<'a>],
+    envp: &'a [StackCStr<'a>],
     auxv: &'a [RawAuxEntry],
+}
+
+impl fmt::Debug for StackArgs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StackArgs")
+            .field("argc", &self.argc())
+            .field("env_count", &self.env_count())
+            .field("page_size", &self.page_size())
+            .finish()
+    }
 }
 
 impl<'a> StackArgs<'a> {
     #[must_use]
-    const fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self {
             argv: &[],
             envp: &[],
@@ -168,11 +198,13 @@ impl<'a> StackArgs<'a> {
             aux_count += 1;
         }
 
-        // SAFETY: `argv_start..argv_start + arg_count` are validated non-null pointer slots for `'a`.
-        let argv = unsafe { slice::from_raw_parts(argv_start, arg_count) };
+        // SAFETY: `StackCStr<'a>` is `#[repr(transparent)]` over `*const u8`;
+        // `argv_start..argv_start + arg_count` are validated non-null NUL-terminated pointers for `'a`.
+        let argv = unsafe { slice::from_raw_parts(argv_start.cast::<StackCStr<'a>>(), arg_count) };
 
-        // SAFETY: `envp_start..envp_start + env_count` are validated non-null pointer slots for `'a`.
-        let envp = unsafe { slice::from_raw_parts(envp_start, env_count) };
+        // SAFETY: `StackCStr<'a>` is `#[repr(transparent)]` over `*const u8`;
+        // `envp_start..envp_start + env_count` are validated non-null NUL-terminated pointers for `'a`.
+        let envp = unsafe { slice::from_raw_parts(envp_start.cast::<StackCStr<'a>>(), env_count) };
 
         // SAFETY: `auxv_start..auxv_start + aux_count` precede `AT_NULL` and live for `'a`.
         let auxv = unsafe { slice::from_raw_parts(auxv_start, aux_count) };
@@ -181,53 +213,42 @@ impl<'a> StackArgs<'a> {
     }
 
     #[must_use]
-    const fn argc(self) -> usize {
+    pub const fn argc(self) -> usize {
         self.argv.len()
     }
 
     #[must_use]
-    #[allow(unsafe_code)]
-    fn arg(self, index: usize) -> Option<&'a [u8]> {
-        let ptr = *self.argv.get(index)?;
-
-        // SAFETY: Every pointer in `self.argv` is non-null and points to a NUL-terminated string.
-        Some(unsafe { cstr_bytes(ptr) })
+    pub fn arg(self, index: usize) -> Option<&'a [u8]> {
+        self.argv.get(index).copied().map(StackCStr::as_bytes)
     }
 
     #[must_use]
-    fn args(self) -> Args<'a> {
+    pub fn args(self) -> Args<'a> {
         Args {
             inner: self.argv.iter(),
-            _marker: PhantomData,
         }
     }
 
     #[must_use]
-    const fn env_count(self) -> usize {
+    pub const fn env_count(self) -> usize {
         self.envp.len()
     }
 
     #[must_use]
-    #[allow(unsafe_code)]
-    fn env_entry(self, index: usize) -> Option<EnvEntry<'a>> {
-        let ptr = *self.envp.get(index)?;
-
-        // SAFETY: Every pointer in `self.envp` is non-null and points to a NUL-terminated string.
-        let raw = unsafe { cstr_bytes(ptr) };
-
+    pub fn env_entry(self, index: usize) -> Option<EnvEntry<'a>> {
+        let raw = self.envp.get(index).copied()?.as_bytes();
         Some(EnvEntry { raw })
     }
 
     #[must_use]
-    fn envs(self) -> Envs<'a> {
+    pub fn envs(self) -> Envs<'a> {
         Envs {
             inner: self.envp.iter(),
-            _marker: PhantomData,
         }
     }
 
     #[must_use]
-    fn env(self, key: &[u8]) -> Option<&'a [u8]> {
+    pub fn env(self, key: &[u8]) -> Option<&'a [u8]> {
         if key.is_empty() || key.contains(&b'=') {
             return None;
         }
@@ -242,7 +263,7 @@ impl<'a> StackArgs<'a> {
     }
 
     #[must_use]
-    fn aux_value(self, key: AuxKey) -> Option<usize> {
+    pub fn aux_value(self, key: AuxKey) -> Option<usize> {
         for raw in self.auxv {
             if raw.kind == key.as_raw() {
                 return Some(raw.value.addr());
@@ -253,14 +274,14 @@ impl<'a> StackArgs<'a> {
     }
 
     #[must_use]
-    fn aux_entries(self) -> AuxEntries<'a> {
+    pub fn aux_entries(self) -> AuxEntries<'a> {
         AuxEntries {
             inner: self.auxv.iter(),
         }
     }
 
     #[must_use]
-    fn page_size(self) -> usize {
+    pub fn page_size(self) -> usize {
         match self.aux_value(AuxKey::PAGESZ) {
             Some(sz) if sz >= 4096 && sz.is_power_of_two() => sz,
             _ => 4096,
@@ -268,13 +289,13 @@ impl<'a> StackArgs<'a> {
     }
 
     #[must_use]
-    fn is_secure(self) -> bool {
+    pub fn is_secure(self) -> bool {
         self.aux_value(AuxKey::SECURE).is_some_and(|v| v != 0)
     }
 
     #[must_use]
     #[allow(unsafe_code)]
-    fn random_bytes(self) -> Option<&'a [u8; 16]> {
+    pub fn random_bytes(self) -> Option<&'a [u8; 16]> {
         for raw in self.auxv {
             if raw.kind == AuxKey::RANDOM.as_raw() {
                 if raw.value.is_null() {
@@ -294,7 +315,7 @@ impl<'a> StackArgs<'a> {
 
     #[must_use]
     #[allow(unsafe_code)]
-    fn executable_path(self) -> Option<&'a [u8]> {
+    pub fn executable_path(self) -> Option<&'a [u8]> {
         for raw in self.auxv {
             if raw.kind == AuxKey::EXECFN.as_raw() {
                 if raw.value.is_null() {
@@ -302,7 +323,7 @@ impl<'a> StackArgs<'a> {
                 }
 
                 // SAFETY: Linux `AT_EXECFN` points to a NUL-terminated pathname string on stack.
-                return unsafe { Some(cstr_bytes(raw.value)) };
+                return Some(unsafe { cstr_bytes(raw.value) });
             }
         }
 
@@ -353,7 +374,7 @@ impl ProcessArgs {
     /// `'static`.
     #[must_use]
     #[allow(unsafe_code)]
-    pub unsafe fn from_raw_stack(initial_sp: *const usize) -> Self {
+    pub(crate) unsafe fn from_raw_stack(initial_sp: *const usize) -> Self {
         Self {
             // SAFETY: Caller upholds `'static` validity of the OS initial stack frame.
             inner: unsafe { StackArgs::from_raw_stack(initial_sp) },
@@ -429,8 +450,7 @@ impl ProcessArgs {
 /// Iterator over command-line arguments as raw byte slices (excluding trailing NUL).
 #[derive(Clone)]
 pub struct Args<'a> {
-    inner: slice::Iter<'a, *const u8>,
-    _marker: PhantomData<&'a [u8]>,
+    inner: slice::Iter<'a, StackCStr<'a>>,
 }
 
 impl fmt::Debug for Args<'_> {
@@ -444,12 +464,8 @@ impl fmt::Debug for Args<'_> {
 impl<'a> Iterator for Args<'a> {
     type Item = &'a [u8];
 
-    #[allow(unsafe_code)]
     fn next(&mut self) -> Option<Self::Item> {
-        let &ptr = self.inner.next()?;
-
-        // SAFETY: Validated non-null NUL-terminated string pointer in `argv`.
-        Some(unsafe { cstr_bytes(ptr) })
+        self.inner.next().copied().map(StackCStr::as_bytes)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -458,12 +474,8 @@ impl<'a> Iterator for Args<'a> {
 }
 
 impl DoubleEndedIterator for Args<'_> {
-    #[allow(unsafe_code)]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let &ptr = self.inner.next_back()?;
-
-        // SAFETY: Validated non-null NUL-terminated string pointer in `argv`.
-        Some(unsafe { cstr_bytes(ptr) })
+        self.inner.next_back().copied().map(StackCStr::as_bytes)
     }
 }
 
@@ -508,8 +520,7 @@ impl<'a> EnvEntry<'a> {
 /// Iterator over process environment entries.
 #[derive(Clone)]
 pub struct Envs<'a> {
-    inner: slice::Iter<'a, *const u8>,
-    _marker: PhantomData<&'a [u8]>,
+    inner: slice::Iter<'a, StackCStr<'a>>,
 }
 
 impl fmt::Debug for Envs<'_> {
@@ -523,13 +534,8 @@ impl fmt::Debug for Envs<'_> {
 impl<'a> Iterator for Envs<'a> {
     type Item = EnvEntry<'a>;
 
-    #[allow(unsafe_code)]
     fn next(&mut self) -> Option<Self::Item> {
-        let &ptr = self.inner.next()?;
-
-        // SAFETY: Validated non-null NUL-terminated string pointer in `envp`.
-        let raw = unsafe { cstr_bytes(ptr) };
-
+        let raw = self.inner.next().copied()?.as_bytes();
         Some(EnvEntry { raw })
     }
 
@@ -539,13 +545,8 @@ impl<'a> Iterator for Envs<'a> {
 }
 
 impl DoubleEndedIterator for Envs<'_> {
-    #[allow(unsafe_code)]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let &ptr = self.inner.next_back()?;
-
-        // SAFETY: Validated non-null NUL-terminated string pointer in `envp`.
-        let raw = unsafe { cstr_bytes(ptr) };
-
+        let raw = self.inner.next_back().copied()?.as_bytes();
         Some(EnvEntry { raw })
     }
 }
@@ -623,4 +624,132 @@ const unsafe fn cstr_bytes<'a>(ptr: *const u8) -> &'a [u8] {
 
     // SAFETY: `ptr..ptr + len` is initialized, non-null, and lives for `'a`.
     unsafe { slice::from_raw_parts(ptr, len) }
+}
+
+/// Safe auxiliary vector entry for building synthetic ELF startup frames in tests.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticAux<'a> {
+    Int(AuxKey, usize),
+    Random(&'a [u8; 16]),
+    ExecFn(&'a CStr),
+}
+
+/// Safe stack-allocated buffer for constructing and parsing synthetic ELF startup frames.
+#[doc(hidden)]
+pub struct SyntheticStackFrame<const N: usize> {
+    slots: [*const u8; N],
+}
+
+impl<const N: usize> fmt::Debug for SyntheticStackFrame<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyntheticStackFrame")
+            .field("capacity", &N)
+            .finish()
+    }
+}
+
+impl<const N: usize> Default for SyntheticStackFrame<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> SyntheticStackFrame<N> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            slots: [ptr::null(); N],
+        }
+    }
+
+    /// Writes an ELF startup frame (`claimed_argc`, `argv`, `NULL`, `envp`, `NULL`,
+    /// `auxv`, `AT_NULL`, `0`) into `self` and parses it through `StackArgs::from_raw_stack`.
+    /// Returns `None` if `N` is too small for the requested frame.
+    #[must_use]
+    #[allow(unsafe_code)]
+    pub fn build<'a>(
+        &'a mut self,
+        claimed_argc: usize,
+        argv: &[&'a CStr],
+        envp: &[&'a CStr],
+        auxv: &[SyntheticAux<'a>],
+    ) -> Option<StackArgs<'a>> {
+        let aux_slots = auxv.len().checked_mul(2)?;
+        let needed = 1usize
+            .checked_add(argv.len())?
+            .checked_add(1)?
+            .checked_add(envp.len())?
+            .checked_add(1)?
+            .checked_add(aux_slots)?
+            .checked_add(2)?;
+
+        if needed > N {
+            return None;
+        }
+
+        let mut cursor = 0usize;
+
+        *self.slots.get_mut(cursor)? = ptr::without_provenance(claimed_argc);
+        cursor += 1;
+
+        for arg in argv {
+            *self.slots.get_mut(cursor)? = arg.as_ptr().cast::<u8>();
+            cursor += 1;
+        }
+        *self.slots.get_mut(cursor)? = ptr::null();
+        cursor += 1;
+
+        for env in envp {
+            *self.slots.get_mut(cursor)? = env.as_ptr().cast::<u8>();
+            cursor += 1;
+        }
+        *self.slots.get_mut(cursor)? = ptr::null();
+        cursor += 1;
+
+        for entry in auxv {
+            let (kind, val) = match *entry {
+                SyntheticAux::Int(k, v) => (k.as_raw(), ptr::without_provenance(v)),
+                SyntheticAux::Random(bytes) => (AuxKey::RANDOM.as_raw(), bytes.as_ptr()),
+                SyntheticAux::ExecFn(path) => (AuxKey::EXECFN.as_raw(), path.as_ptr().cast::<u8>()),
+            };
+            *self.slots.get_mut(cursor)? = ptr::without_provenance(kind);
+            *self.slots.get_mut(cursor + 1)? = val;
+            cursor += 2;
+        }
+
+        *self.slots.get_mut(cursor)? = ptr::without_provenance(AuxKey::NULL.as_raw());
+        *self.slots.get_mut(cursor + 1)? = ptr::null();
+
+        let sp = self.slots.as_ptr().cast::<usize>();
+
+        // SAFETY: `self.slots` holds a valid, terminated ELF frame whose referenced
+        // `&'a CStr` and `&'a [u8; 16]` targets remain immutable for `'a`.
+        Some(unsafe { StackArgs::from_raw_stack(sp) })
+    }
+
+    /// Exercises `ProcessArgs::from_raw_stack` with a null stack pointer.
+    #[must_use]
+    #[allow(unsafe_code)]
+    pub fn parse_null() -> ProcessArgs {
+        // SAFETY: Null pointer is explicitly handled by `from_raw_stack`.
+        unsafe { ProcessArgs::from_raw_stack(ptr::null()) }
+    }
+
+    /// Exercises `ProcessArgs::from_raw_stack` with a pointer misaligned by `offset` bytes
+    /// (for `1..align_of::<usize>()`). Returns `None` if `offset` is aligned or out of range.
+    #[must_use]
+    #[allow(unsafe_code)]
+    pub fn parse_unaligned(offset: usize) -> Option<ProcessArgs> {
+        static ALIGNED_DUMMY: [usize; 2] = [0, 0];
+
+        if offset == 0 || offset >= align_of::<usize>() {
+            return None;
+        }
+
+        let unaligned = ALIGNED_DUMMY.as_ptr().wrapping_byte_add(offset);
+
+        // SAFETY: Unaligned pointers are explicitly rejected before dereferencing.
+        Some(unsafe { ProcessArgs::from_raw_stack(unaligned) })
+    }
 }

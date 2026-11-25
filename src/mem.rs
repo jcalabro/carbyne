@@ -1,11 +1,108 @@
 //! Freestanding C ABI memory routines and unwind stub required by LLVM and `libcore`
 //! when linking `no_std` binaries without `libc`.
 //!
-//! All algorithms are exposed as internal helpers so they can be exhaustively tested
-//! (including under Miri with strict provenance), while the `#[unsafe(no_mangle)]`
-//! C symbols are emitted only in non-test, non-Miri builds.
+//! Raw pointer implementations stay private; safe slice/`CStr` wrappers are exposed so
+//! tests (including under Miri with strict provenance) can exercise every routine
+//! without `unsafe` at call sites.
 
 #![allow(unsafe_code)]
+
+use core::ffi::CStr;
+
+/// Copies `dst.len().min(src.len())` bytes from `src` to `dst` and returns the count copied.
+pub fn copy_nonoverlapping(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = dst.len().min(src.len());
+
+    // SAFETY: `dst` and `src` are valid non-overlapping slices of at least `n` bytes.
+    let _ = unsafe { copy_nonoverlapping_bytes(dst.as_mut_ptr(), src.as_ptr(), n) };
+    n
+}
+
+/// Copies `len` bytes within `buf` from `src_start..src_start + len` to
+/// `dst_start..dst_start + len`, handling overlap. Returns `false` if either range is
+/// out of bounds.
+#[must_use]
+pub fn copy_within(buf: &mut [u8], src_start: usize, dst_start: usize, len: usize) -> bool {
+    let src_in_bounds = src_start
+        .checked_add(len)
+        .is_some_and(|end| end <= buf.len());
+    let dst_in_bounds = dst_start
+        .checked_add(len)
+        .is_some_and(|end| end <= buf.len());
+
+    if !src_in_bounds || !dst_in_bounds {
+        return false;
+    }
+
+    let base = buf.as_mut_ptr();
+
+    // SAFETY: `dst_start <= buf.len()` within `buf`.
+    let dst = unsafe { base.add(dst_start) };
+    // SAFETY: `src_start <= buf.len()` within `buf`; derived from `base` for shared provenance.
+    let src = unsafe { base.add(src_start) }.cast_const();
+
+    // SAFETY: Both `[src..src+len]` and `[dst..dst+len]` lie within `buf`.
+    let _ = unsafe { copy_overlapping_bytes(dst, src, len) };
+    true
+}
+
+/// Fills `dst` with the low 8 bits of `c` (`memset` semantics).
+pub fn fill(dst: &mut [u8], c: i32) {
+    // SAFETY: `dst` is valid for writes of `dst.len()` bytes.
+    let _ = unsafe { fill_bytes(dst.as_mut_ptr(), c, dst.len()) };
+}
+
+/// Lexicographically compares the first `s1.len().min(s2.len())` unsigned bytes (`memcmp` semantics).
+#[must_use]
+pub fn compare(s1: &[u8], s2: &[u8]) -> i32 {
+    let n = s1.len().min(s2.len());
+
+    // SAFETY: Both `s1` and `s2` are valid for reads of at least `n` bytes.
+    unsafe { compare_bytes(s1.as_ptr(), s2.as_ptr(), n) }
+}
+
+/// Computes the byte length of `s` excluding its NUL terminator (`strlen` semantics).
+#[must_use]
+pub fn c_str_len(s: &CStr) -> usize {
+    // SAFETY: `CStr` guarantees a valid NUL-terminated sequence of initialized bytes.
+    unsafe { c_string_len(s.as_ptr().cast::<u8>()) }
+}
+
+/// Forward byte-by-byte copy used when `rep movsb` is unavailable (non-x86_64 or Miri).
+///
+/// # Safety
+///
+/// If `n > 0`, `src` must be valid for reads of `n` bytes, `dst` must be valid for
+/// writes of `n` bytes, and `dst` must not lie inside `(src..src + n)`.
+#[cfg(not(all(target_arch = "x86_64", not(miri))))]
+#[inline]
+unsafe fn copy_forward_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    let mut i = 0usize;
+
+    while i < n {
+        // SAFETY: `i < n` within `[src..src+n]`.
+        let s_ptr = unsafe { src.add(i) };
+        // SAFETY: `s_ptr` is readable and forward order preserves uncopied source bytes.
+        let byte = unsafe { *s_ptr };
+
+        // SAFETY: `i < n` within `[dst..dst+n]`.
+        let d_ptr = unsafe { dst.add(i) };
+        // SAFETY: `d_ptr` is writable.
+        unsafe {
+            *d_ptr = byte;
+        }
+
+        #[cfg(not(miri))]
+        // SAFETY: Empty asm acts purely as a loop-idiom optimization barrier.
+        unsafe {
+            core::arch::asm!("", options(nomem, nostack, preserves_flags));
+        }
+
+        i += 1;
+    }
+
+    dst
+}
 
 /// Copies `n` non-overlapping bytes from `src` to `dst` and returns `dst`.
 ///
@@ -14,7 +111,7 @@
 /// If `n > 0`, `src` must be valid for reads of `n` bytes, `dst` must be valid for
 /// writes of `n` bytes, and the two regions must not overlap.
 #[inline(never)]
-pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         // Hardware fast-string copy (`rep movsb`, ERMSB / FSRM accelerated on modern
@@ -39,31 +136,8 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
 
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     {
-        let mut i = 0usize;
-
-        while i < n {
-            // SAFETY: `i < n` within `[src..src+n]`.
-            let s_ptr = unsafe { src.add(i) };
-            // SAFETY: `s_ptr` is readable and regions do not overlap.
-            let byte = unsafe { *s_ptr };
-
-            // SAFETY: `i < n` within `[dst..dst+n]`.
-            let d_ptr = unsafe { dst.add(i) };
-            // SAFETY: `d_ptr` is writable.
-            unsafe {
-                *d_ptr = byte;
-            }
-
-            #[cfg(not(miri))]
-            // SAFETY: Empty asm acts purely as a loop-idiom optimization barrier.
-            unsafe {
-                core::arch::asm!("", options(nomem, nostack, preserves_flags));
-            }
-
-            i += 1;
-        }
-
-        dst
+        // SAFETY: Caller guarantees non-overlapping valid `[src..src+n]` and `[dst..dst+n]`.
+        unsafe { copy_forward_bytes(dst, src, n) }
     }
 }
 
@@ -74,7 +148,7 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
 /// If `n > 0`, `src` must be valid for reads of `n` bytes and `dst` must be valid
 /// for writes of `n` bytes.
 #[inline(never)]
-pub unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == 0 || core::ptr::eq(dst.cast_const(), src) {
         return dst;
     }
@@ -122,31 +196,8 @@ pub unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> 
 
         #[cfg(not(all(target_arch = "x86_64", not(miri))))]
         {
-            let mut i = 0usize;
-
-            while i < n {
-                // SAFETY: `i < n` within `[src..src+n]`.
-                let s_ptr = unsafe { src.add(i) };
-                // SAFETY: `dst < src` so forward order preserves source bytes.
-                let byte = unsafe { *s_ptr };
-
-                // SAFETY: `i < n` within `[dst..dst+n]`.
-                let d_ptr = unsafe { dst.add(i) };
-                // SAFETY: `d_ptr` is writable.
-                unsafe {
-                    *d_ptr = byte;
-                }
-
-                #[cfg(not(miri))]
-                // SAFETY: Empty asm prevents LLVM from lowering this loop into `memmove`.
-                unsafe {
-                    core::arch::asm!("", options(nomem, nostack, preserves_flags));
-                }
-
-                i += 1;
-            }
-
-            dst
+            // SAFETY: `dst` does not lie in `(src..src+n)`, so forward copy preserves source bytes.
+            unsafe { copy_forward_bytes(dst, src, n) }
         }
     }
 }
@@ -157,7 +208,7 @@ pub unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> 
 ///
 /// If `n > 0`, `dst` must be valid for writes of `n` bytes.
 #[inline(never)]
-pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     let byte = u8::try_from(c & 0xff).unwrap_or(0);
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -210,7 +261,7 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
 /// If `n > 0`, `s1` and `s2` must each be valid for reads of `n` bytes.
 #[must_use]
 #[inline(never)]
-pub unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
+unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     let mut i = 0usize;
 
     while i < n {
@@ -248,7 +299,7 @@ pub unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 /// `s` must point to a NUL-terminated sequence of initialized bytes.
 #[must_use]
 #[inline(never)]
-pub unsafe fn c_string_len(s: *const u8) -> usize {
+unsafe fn c_string_len(s: *const u8) -> usize {
     let mut len = 0usize;
 
     loop {

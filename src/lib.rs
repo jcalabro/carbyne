@@ -19,6 +19,8 @@ pub mod mem;
 pub mod sys;
 
 pub use args::{Args, AuxEntries, AuxEntry, AuxKey, EnvEntry, Envs, ProcessArgs};
+#[doc(hidden)]
+pub use args::{StackArgs, SyntheticAux, SyntheticStackFrame};
 pub use sys::{Errno, Fd};
 
 pub fn write_stdout(bytes: &[u8]) -> Result<usize, Errno> {
@@ -67,10 +69,12 @@ macro_rules! entry {
 
         #[cfg(miri)]
         #[doc(hidden)]
+        #[allow(unsafe_code)]
         #[unsafe(no_mangle)]
         fn miri_start(argc: isize, argv: *const *const u8) -> isize {
             let main_fn: fn($crate::ProcessArgs) -> i32 = $main;
-            $crate::__rcore_miri_start(argc, argv, main_fn)
+            // SAFETY: Miri invokes `miri_start` once at program startup with valid `(argc, argv)`.
+            unsafe { $crate::__rcore_miri_start(argc, argv, main_fn) }
         }
     };
 }

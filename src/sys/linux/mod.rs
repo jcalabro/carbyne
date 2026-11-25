@@ -13,12 +13,37 @@ use super::{Errno, Fd};
 #[cfg(all(not(test), not(miri)))]
 pub use arch::_start as __rcore_start;
 
+#[cfg(all(not(test), not(miri)))]
+#[allow(unsafe_code)]
+unsafe extern "Rust" {
+    fn __rcore_main(args: crate::ProcessArgs) -> i32;
+}
+
+#[cfg(all(not(test), not(miri)))]
+#[allow(unsafe_code)]
+extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
+    // SAFETY: `initial_sp` is the unmodified stack pointer handed to `_start` by
+    // the kernel ELF loader and remains valid for the entire lifetime of the process.
+    let args = unsafe { crate::ProcessArgs::from_raw_stack(initial_sp) };
+
+    // SAFETY: `__rcore_main` is defined by `rcore::entry!` with `extern "Rust"` ABI.
+    let code = unsafe { __rcore_main(args) };
+
+    exit_group(code)
+}
+
 /// Miri entrypoint helper invoked by `rcore::entry!`'s `miri_start`.
 /// Synthesizes a valid Linux ELF startup stack frame from Miri's `(argc, argv)` so
 /// `ProcessArgs::from_raw_stack` is exercised under Miri with strict provenance.
+///
+/// # Safety
+///
+/// Must be called at most once on the initial thread with Miri's valid `(argc, argv)`
+/// startup arguments (where `argv` is null or points to `argc` valid NUL-terminated
+/// string pointers valid for `'static`).
 #[cfg(all(not(test), miri))]
 #[allow(unsafe_code)]
-pub fn __rcore_miri_start(
+pub unsafe fn __rcore_miri_start(
     argc: isize,
     argv: *const *const u8,
     main_fn: fn(crate::ProcessArgs) -> i32,
@@ -109,7 +134,7 @@ pub fn write(fd: Fd, buf: &[u8]) -> Result<usize, Errno> {
     let raw_fd = (fd.as_raw() as isize).cast_unsigned();
 
     // SAFETY: `buf` is valid for reads of `buf.len()` bytes for the duration of `write(2)`.
-    let ret = unsafe { arch::syscall3(arch::SYS_WRITE, raw_fd, buf.as_ptr() as usize, buf.len()) };
+    let ret = unsafe { arch::syscall3(arch::SYS_WRITE, raw_fd, buf.as_ptr().addr(), buf.len()) };
 
     decode(ret)
 }

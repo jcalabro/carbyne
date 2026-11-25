@@ -13,11 +13,6 @@ unsafe extern "C" {
     pub fn _start() -> !;
 }
 
-#[cfg(all(not(test), not(miri)))]
-unsafe extern "Rust" {
-    fn __rcore_main(args: crate::ProcessArgs) -> i32;
-}
-
 // ============================================================================
 // Linux x86_64 ELF ABI Note & Process Entrypoint (`_start`)
 // ============================================================================
@@ -112,20 +107,8 @@ global_asm!(
     // Explicitly mark stack non-executable (`PT_GNU_STACK` = `RW`, never `RWE`)
     // for hardened `W^X` kernels.
     ".section .note.GNU-stack, \"\", @progbits",
-    entry = sym entry_trampoline,
+    entry = sym super::entry_trampoline,
 );
-
-#[cfg(all(not(test), not(miri)))]
-extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
-    // SAFETY: `initial_sp` is the unmodified stack pointer handed to `_start` by
-    // the kernel ELF loader and remains valid for the entire lifetime of the process.
-    let args = unsafe { crate::ProcessArgs::from_raw_stack(initial_sp) };
-
-    // SAFETY: `__rcore_main` is defined by `rcore::entry!` with `extern "C"` ABI.
-    let code = unsafe { __rcore_main(args) };
-
-    super::exit_group(code)
-}
 
 /// Raises an immediate architectural undefined-instruction trap (`#UD` -> `SIGILL`).
 #[inline]
