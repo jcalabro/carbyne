@@ -12,6 +12,7 @@
     )
 )]
 
+pub mod alloc;
 mod args;
 
 #[doc(hidden)]
@@ -21,7 +22,7 @@ pub mod sys;
 pub use args::{Args, AuxEntries, AuxEntry, AuxKey, EnvEntry, Envs, ProcessArgs};
 #[doc(hidden)]
 pub use args::{StackArgs, SyntheticAux, SyntheticStackFrame};
-pub use sys::{Errno, Fd};
+pub use sys::{Errno, Fd, PageFaults, monotonic_nanos, page_fault_counts};
 
 pub fn write_stdout(bytes: &[u8]) -> Result<usize, Errno> {
     sys::write(Fd::STDOUT, bytes)

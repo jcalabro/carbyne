@@ -1,0 +1,636 @@
+#![no_std]
+#![no_main]
+
+use core::cell::Cell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use rcore::ProcessArgs;
+use rcore::alloc::{
+    Align, AllocError, GuardPolicy, HugePagePolicy, Lease, MapConfig, MapError, MemoryMap,
+    PrefaultPolicy,
+};
+
+rcore::entry!(main);
+
+const fn check(cond: bool, code: i32) -> Result<(), i32> {
+    if cond { Ok(()) } else { Err(code) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZeroSizedPlain;
+
+#[repr(align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZeroSizedAligned64;
+
+#[repr(align(4096))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZeroSizedAligned4K;
+
+#[derive(Debug)]
+struct DropZst<'a>(&'a Cell<usize>);
+
+impl Drop for DropZst<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+#[derive(Debug)]
+struct DropRecord<'a> {
+    counter: &'a Cell<usize>,
+    tag: u64,
+}
+
+impl Drop for DropRecord<'_> {
+    fn drop(&mut self) {
+        self.counter.set(self.counter.get() + 1);
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheLineBlock([u64; 8]);
+
+#[repr(C, align(4096))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageBlock([u8; 4096]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OddPadded {
+    a: u64,
+    b: u8,
+    c: u32,
+}
+
+fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
+    check(Align::new(0).is_none(), 10)?;
+    check(Align::new(3).is_none(), 11)?;
+    check(Align::new(usize::MAX).is_none(), 12)?;
+    check(Align::new(64) == Some(Align::CACHE_LINE), 13)?;
+
+    check(
+        MemoryMap::new(0, args).err() == Some(MapError::InvalidSize),
+        14,
+    )?;
+    check(
+        MemoryMap::new(usize::MAX, args).err() == Some(MapError::InvalidSize),
+        15,
+    )?;
+
+    let mut bad_page = MapConfig::for_args(args);
+    bad_page.page_size = 2048;
+    check(
+        MemoryMap::with_config(4096, bad_page).err() == Some(MapError::InvalidPageSize),
+        16,
+    )?;
+
+    bad_page.page_size = 6144;
+    check(
+        MemoryMap::with_config(4096, bad_page).err() == Some(MapError::InvalidPageSize),
+        17,
+    )?;
+
+    let mut bad_huge = MapConfig::for_args(args);
+    bad_huge.huge_pages = HugePagePolicy::Explicit2Mb;
+    bad_huge.guard = GuardPolicy::Pages(1);
+    check(
+        MemoryMap::with_config(2 * 1024 * 1024, bad_huge).err() == Some(MapError::InvalidConfig),
+        18,
+    )?;
+
+    // Multiple coexisting maps with GuardPolicy::None and GuardPolicy::Pages(2) + Lazy/PopulateWrite.
+    let mut cfg_no_guard = MapConfig::for_args(args);
+    cfg_no_guard.guard = GuardPolicy::None;
+    cfg_no_guard.huge_pages = HugePagePolicy::None;
+    cfg_no_guard.prefault = PrefaultPolicy::Lazy;
+
+    let mut map_a = MemoryMap::with_config(8192, cfg_no_guard).map_err(|_| 19)?;
+    let mut cfg_guarded = MapConfig::for_args(args);
+    cfg_guarded.guard = GuardPolicy::Pages(2);
+    cfg_guarded.min_align = Align::PAGE_64K;
+
+    let mut map_b = MemoryMap::with_config(100_000, cfg_guarded).map_err(|_| 20)?;
+    check(map_b.alignment() >= Align::PAGE_64K, 21)?;
+    check(map_b.capacity() >= 100_000, 22)?;
+
+    {
+        let mut a = map_a.arena();
+        let mut b = map_b.arena();
+        let sa = a.alloc_copied::<u64>(64, 0x1122_3344).map_err(|_| 23)?;
+        let sb = b
+            .alloc_zeroed_aligned::<u64>(64, Align::PAGE_64K)
+            .map_err(|_| 24)?;
+        check(sb.as_ptr().addr().is_multiple_of(65_536), 25)?;
+        sb[0] = sa[63];
+        check(sb[0] == 0x1122_3344, 26)?;
+    }
+
+    map_a.unmap().map_err(|_| 27)?;
+    map_b.unmap().map_err(|_| 28)?;
+    Ok(())
+}
+
+fn test_zero_page_faults_and_root_reuse(args: &ProcessArgs) -> Result<(), i32> {
+    // 2 MiB mapping exercises Transparent Huge Page alignment + MADV_POPULATE_WRITE.
+    let size = 2 * 1024 * 1024;
+    let mut map = MemoryMap::new(size, args).map_err(|_| 30)?;
+    check(map.alignment() == Align::HUGE_2M, 31)?;
+    check(map.capacity() >= size, 32)?;
+
+    let faults_before = rcore::page_fault_counts().map_err(|_| 33)?;
+    {
+        let mut arena = map.arena();
+        check(arena.is_virgin_zeroed(), 34)?;
+        let words = arena.alloc_zeroed::<u64>(size / 8).map_err(|_| 35)?;
+        check(words.as_ptr().addr().is_multiple_of(2 * 1024 * 1024), 36)?;
+        check(words[0] == 0 && words[words.len() - 1] == 0, 37)?;
+
+        // Touch every 4 KiB page across the entire 2 MiB region.
+        let step = 4096 / 8;
+        let mut i = 0usize;
+        while i < words.len() {
+            words[i] = 0xdead_beef_cafe_babe;
+            i += step;
+        }
+    }
+    let faults_after = rcore::page_fault_counts().map_err(|_| 38)?;
+
+    // Pre-faulted mapping must incur zero minor and zero major page faults during hot-path writes.
+    check(faults_after.minor == faults_before.minor, 39)?;
+    check(faults_after.major == faults_before.major, 40)?;
+
+    // Reuse root `map.arena()` after previous arena ended: dirty pages must still zero cleanly!
+    {
+        let mut reused = map.arena();
+        check(!reused.is_virgin_zeroed(), 41)?;
+        let words = reused.alloc_zeroed::<u64>(1024).map_err(|_| 42)?;
+        check(words.iter().all(|&w| w == 0), 43)?;
+    }
+
+    map.unmap().map_err(|_| 44)?;
+    Ok(())
+}
+
+fn test_zst_and_empty_slices(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(65_536, args).map_err(|_| 50)?;
+    let mut arena = map.arena();
+    let initial_rem = arena.remaining();
+
+    // Huge count ZST allocations consume 0 bytes and satisfy strict symbolic alignment.
+    let z_unit = arena.alloc_zeroed::<()>(1_000_000).map_err(|_| 51)?;
+    let z_plain = arena
+        .alloc_copied::<ZeroSizedPlain>(usize::MAX / 2, ZeroSizedPlain)
+        .map_err(|_| 52)?;
+    let zst_cache = arena
+        .alloc_copied_aligned::<ZeroSizedAligned64>(512, ZeroSizedAligned64, Align::CACHE_LINE)
+        .map_err(|_| 53)?;
+    let zst_page = arena
+        .alloc_uninit::<ZeroSizedAligned4K>(128)
+        .map_err(|_| 54)?;
+
+    let mut init_calls = 0usize;
+    let z_with = arena
+        .alloc_with::<ZeroSizedPlain, _>(17, |_| {
+            init_calls += 1;
+            ZeroSizedPlain
+        })
+        .map_err(|_| 55)?;
+
+    check(z_unit.len() == 1_000_000, 56)?;
+    check(z_plain.len() == usize::MAX / 2, 57)?;
+    check(zst_cache.as_ptr().addr().is_multiple_of(64), 58)?;
+    check(zst_page.as_ptr().addr().is_multiple_of(4096), 59)?;
+    check(init_calls == 17 && z_with.len() == 17, 60)?;
+    check(arena.remaining() == initial_rem, 61)?;
+
+    // ZST Pool with Drop tracking + zero-capacity Pool.
+    let drop_count = Cell::new(0usize);
+    let empty_pool = arena.carve_pool::<u64>(0).map_err(|_| 62)?;
+    check(
+        empty_pool.capacity() == 0 && empty_pool.available() == 0,
+        63,
+    )?;
+    check(empty_pool.acquire_one(1).is_none(), 64)?;
+
+    let zst_pool = arena.carve_pool::<DropZst<'_>>(8).map_err(|_| 65)?;
+    check(zst_pool.capacity() == 8 && zst_pool.available() == 8, 66)?;
+
+    let mut leases: [Option<Lease<'_, DropZst<'_>>>; 5] = [const { None }; 5];
+    let got = zst_pool.acquire_with(&mut leases, |_| DropZst(&drop_count));
+    check(got == 5 && zst_pool.available() == 3, 67)?;
+    check(drop_count.get() == 0, 68)?;
+
+    leases[1] = None;
+    leases[3] = None;
+    check(drop_count.get() == 2 && zst_pool.available() == 5, 69)?;
+
+    let released = zst_pool.release_batch(&mut leases);
+    check(released == 3 && drop_count.get() == 5, 70)?;
+    check(zst_pool.available() == 8, 71)?;
+
+    // Exhaust arena completely, then verify `count == 0` non-ZST slices still succeed at 0 bytes.
+    let rest_bytes = arena.remaining();
+    let _exhaust = arena.alloc_uninit::<u8>(rest_bytes).map_err(|_| 72)?;
+    check(arena.remaining() == 0, 73)?;
+
+    let empty_u64 = arena.alloc_zeroed::<u64>(0).map_err(|_| 74)?;
+    check(empty_u64.is_empty(), 75)?;
+    check(
+        arena.alloc_zeroed::<u8>(1).err() == Some(AllocError::OutOfMemory),
+        76,
+    )?;
+
+    Ok(())
+}
+
+fn test_pool_drop_reentrancy_and_rollback(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(131_072, args).map_err(|_| 80)?;
+    let mut arena = map.arena();
+
+    // Transactional rollback on Arena::split_array and Arena::carve_pool when OOM.
+    let rem_before = arena.remaining();
+    check(
+        arena.split_array::<4>(65_536, Align::PAGE_4K).err() == Some(AllocError::OutOfMemory),
+        81,
+    )?;
+    check(arena.remaining() == rem_before, 82)?;
+
+    check(
+        arena.carve_pool::<PageBlock>(64).err() == Some(AllocError::OutOfMemory),
+        83,
+    )?;
+    check(arena.remaining() == rem_before, 84)?;
+
+    let drops = Cell::new(0usize);
+    let pool = arena
+        .carve_pool_aligned::<DropRecord<'_>>(6, Align::CACHE_LINE)
+        .map_err(|_| 85)?;
+    check(pool.slot_alignment() == Align::CACHE_LINE, 86)?;
+
+    // Dropping an uninitialized `Lease<MaybeUninit<DropRecord>>` MUST NOT invoke `DropRecord::drop`!
+    {
+        let mut uninit_batch: [Option<Lease<'_, MaybeUninit<DropRecord<'_>>>>; 3] =
+            [const { None }; 3];
+        let n = pool.acquire_uninit(&mut uninit_batch);
+        check(n == 3 && pool.available() == 3, 87)?;
+    }
+    check(drops.get() == 0 && pool.available() == 6, 88)?;
+
+    // Hostile reentrancy: `init` closure acquires & drops an extra slot from `pool` mid-batch!
+    let mut held_side: Option<Lease<'_, DropRecord<'_>>> = None;
+    let mut batch: [Option<Lease<'_, DropRecord<'_>>>; 4] = [const { None }; 4];
+    pool.try_acquire_with(&mut batch, |idx| {
+        if idx == 1 {
+            // Acquire and immediately drop one slot, plus keep one slot alive!
+            let temp = pool.acquire_one(DropRecord {
+                counter: &drops,
+                tag: 900,
+            });
+            drop(temp);
+            held_side = pool.acquire_one(DropRecord {
+                counter: &drops,
+                tag: 901,
+            });
+        }
+        DropRecord {
+            counter: &drops,
+            tag: u64::try_from(idx).unwrap_or(0) + 100,
+        }
+    })
+    .map_err(|_| 89)?;
+
+    // 1 temporary dropped inside `init`, 4 in `batch` + 1 in `held_side` = 5 in use, 1 available.
+    check(drops.get() == 1, 90)?;
+    check(pool.in_use() == 5 && pool.available() == 1, 91)?;
+    check(
+        batch[0]
+            .as_ref()
+            .is_some_and(|r| (&raw const **r).addr().is_multiple_of(64) && r.tag == 100),
+        92,
+    )?;
+
+    // Hostile `try_acquire_with` rollback: `init` steals the last slot so `try_acquire_with` runs
+    // out of capacity mid-flight and rolls back cleanly!
+    drop(held_side);
+    let _ = pool.release_batch(&mut batch);
+    check(pool.available() == 6 && drops.get() == 6, 93)?;
+
+    let mut stolen: Option<Lease<'_, DropRecord<'_>>> = None;
+    let mut full_req: [Option<Lease<'_, DropRecord<'_>>>; 6] = [const { None }; 6];
+    let res = pool.try_acquire_with(&mut full_req, |idx| {
+        if idx == 2 {
+            stolen = pool.acquire_one(DropRecord {
+                counter: &drops,
+                tag: 777,
+            });
+        }
+        DropRecord {
+            counter: &drops,
+            tag: u64::try_from(idx).unwrap_or(0),
+        }
+    });
+    check(res == Err(AllocError::OutOfMemory), 94)?;
+    check(full_req.iter().all(Option::is_none), 95)?;
+    check(stolen.is_some() && pool.in_use() == 1, 96)?;
+    drop(stolen);
+    check(pool.available() == 6, 97)?;
+
+    Ok(())
+}
+
+fn test_e2e_engine_simulation(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(512 * 1024, args).map_err(|_| 100)?;
+    let mut root = map.arena();
+
+    // 1. Thread-per-core style static split into 4 isolated 64 KiB core arenas.
+    let mut worker_arenas = root
+        .split_array::<4>(64 * 1024, Align::PAGE_4K)
+        .map_err(|_| 101)?;
+    for (core_id, core_arena) in worker_arenas.iter_mut().enumerate() {
+        check(core_arena.remaining() == 64 * 1024, 102)?;
+        let metrics = core_arena.alloc_zeroed::<AtomicU64>(16).map_err(|_| 103)?;
+        metrics[0].store(u64::try_from(core_id + 1).unwrap_or(0), Ordering::Relaxed);
+        check(
+            metrics[0].load(Ordering::Relaxed) == u64::try_from(core_id + 1).unwrap_or(0),
+            104,
+        )?;
+    }
+
+    // 2. Shared subsystem setup on primary worker: index table + aligned I/O packet pool + tick scratch.
+    let mut primary_worker = worker_arenas.into_iter().next().ok_or(105)?;
+    let index = primary_worker.alloc_zeroed::<u64>(256).map_err(|_| 106)?;
+    let pkt_pool = primary_worker
+        .carve_pool_aligned::<[u8; 512]>(16, Align::CACHE_LINE)
+        .map_err(|_| 107)?;
+    let mut scratch = primary_worker
+        .carve_scratch(16 * 1024, Align::CACHE_LINE)
+        .map_err(|_| 108)?;
+
+    for tick in 0..16u64 {
+        let mut scope = scratch.scope();
+        let header = scope.alloc_copied::<u64>(32, tick).map_err(|_| 109)?;
+        {
+            let mut nested = scope.checkpoint();
+            let temp = nested.alloc_zeroed::<u64>(64).map_err(|_| 110)?;
+            check(temp.iter().all(|&x| x == 0), 111)?;
+            temp[0] = header[0] + 10;
+            index[usize::try_from(tick).unwrap_or(0)] = temp[0];
+        }
+        // `nested` rewound; allocate again in the same space inside `scope`.
+        let after = scope.alloc_zeroed::<u64>(64).map_err(|_| 112)?;
+        check(after[0] == 0, 113)?;
+
+        let mut io_batch: [Option<Lease<'_, [u8; 512]>>; 8] = [const { None }; 8];
+        let got = pkt_pool.acquire_zeroed(&mut io_batch);
+        check(got == 8, 114)?;
+        if let Some(pkt) = &mut io_batch[0] {
+            pkt[0] = u8::try_from(tick & 0xff).unwrap_or(0);
+        }
+    }
+
+    check(index[0] == 10 && index[15] == 25, 115)?;
+    check(pkt_pool.available() == 16, 116)?;
+
+    Ok(())
+}
+
+const fn next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn test_property_invariants(args: &ProcessArgs) -> Result<(), i32> {
+    #[cfg(miri)]
+    const ROUNDS: usize = 8;
+    #[cfg(not(miri))]
+    const ROUNDS: usize = 64;
+
+    let mut map = MemoryMap::new(256 * 1024, args).map_err(|_| 120)?;
+    let mut rng = 0x243f_6a88_85a3_08d3_u64;
+
+    for _ in 0..ROUNDS {
+        let mut root = map.arena();
+        let align_shift = usize::try_from(next_u64(&mut rng) % 13).unwrap_or(0); // 1..=4096
+        let align = Align::new(1usize << align_shift).ok_or(121)?;
+        let count = usize::try_from((next_u64(&mut rng) % 64) + 1).unwrap_or(1);
+
+        let slice_a = root
+            .alloc_zeroed_aligned::<u64>(count, align)
+            .map_err(|_| 122)?;
+        check(
+            slice_a.as_ptr().addr().is_multiple_of(align.as_usize()),
+            123,
+        )?;
+        check(slice_a.iter().all(|&v| v == 0), 124)?;
+        for (i, v) in slice_a.iter_mut().enumerate() {
+            *v = u64::try_from(i).unwrap_or(0) ^ 0xa5a5_5a5a_f0f0_0f0f;
+        }
+
+        // Pool cold-start sequential property + LIFO hot-reuse property.
+        let cap = u32::try_from((next_u64(&mut rng) % 12) + 4).unwrap_or(4);
+        let pool = root.carve_pool::<u64>(cap).map_err(|_| 125)?;
+        let l0 = pool.acquire_one(10).ok_or(126)?;
+        let l1 = pool.acquire_one(20).ok_or(127)?;
+        let addr0 = (&raw const *l0).addr();
+        let addr1 = (&raw const *l1).addr();
+        check(addr1 == addr0 + size_of::<u64>(), 128)?;
+
+        // Returning `l1` then re-acquiring must hand back `addr1` (LIFO cache-hot reuse).
+        drop(l1);
+        let l1_reused = pool.acquire_one(30).ok_or(129)?;
+        check(
+            (&raw const *l1_reused).addr() == addr1 && *l1_reused == 30,
+            130,
+        )?;
+        check(*l0 == 10, 131)?;
+    }
+
+    Ok(())
+}
+
+/// Multi-subsystem swarm & structure-aware fuzz test: randomizes pool capacities, scratch sizes,
+/// alignments, odd-padded structs, cache-line blocks, batch sizes, and out-of-order releases while
+/// verifying canary checksums and destructor counts against a reference model.
+#[allow(clippy::too_many_lines)]
+fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
+    #[cfg(miri)]
+    const STEPS: usize = 48;
+    #[cfg(not(miri))]
+    const STEPS: usize = 600;
+
+    let mut rng = seed | 1;
+    let mut root = map.arena();
+
+    // Swarm feature weights per seed: vary tight vs roomy budgets and alignments.
+    let scratch_cap = usize::try_from(1024 + (next_u64(&mut rng) % 8192)).unwrap_or(2048);
+    let odd_cap = u32::try_from(4 + (next_u64(&mut rng) % 20)).unwrap_or(8);
+    let line_cap = u32::try_from(2 + (next_u64(&mut rng) % 12)).unwrap_or(4);
+
+    let permanent = root
+        .alloc_with::<OddPadded, _>(16, |i| OddPadded {
+            a: seed.wrapping_add(u64::try_from(i).unwrap_or(0)),
+            b: u8::try_from(i & 0xff).unwrap_or(0),
+            c: u32::try_from(i * 7).unwrap_or(0),
+        })
+        .map_err(|_| 140)?;
+
+    let mut scratch = root
+        .carve_scratch(scratch_cap, Align::CACHE_LINE)
+        .map_err(|_| 141)?;
+    let drop_counter = Cell::new(0usize);
+    let mut expected_drops = 0usize;
+
+    let odd_pool = root.carve_pool::<OddPadded>(odd_cap).map_err(|_| 142)?;
+    let line_pool = root
+        .carve_pool::<CacheLineBlock>(line_cap)
+        .map_err(|_| 143)?;
+    let drop_pool = root
+        .carve_pool::<DropRecord<'_>>(odd_cap)
+        .map_err(|_| 144)?;
+
+    let mut odd_held: [Option<(Lease<'_, OddPadded>, u64)>; 24] = [const { None }; 24];
+    let mut line_held: [Option<(Lease<'_, CacheLineBlock>, u64)>; 16] = [const { None }; 16];
+    let mut drop_held: [Option<(Lease<'_, DropRecord<'_>>, u64)>; 24] = [const { None }; 24];
+
+    for step in 0..STEPS {
+        let op = next_u64(&mut rng) % 5;
+        match op {
+            // Batch acquire / overwrite in `odd_pool`
+            0 => {
+                let slot = usize::try_from(next_u64(&mut rng)).unwrap_or(0) % odd_held.len();
+                let tag = next_u64(&mut rng);
+                let val = OddPadded {
+                    a: tag,
+                    b: u8::try_from(tag & 0xff).unwrap_or(0),
+                    c: u32::try_from(tag >> 32).unwrap_or(0),
+                };
+                if let Some(lease) = odd_pool.acquire_one(val) {
+                    odd_held[slot] = Some((lease, tag));
+                }
+            }
+            // Out-of-order release + canary check on `odd_held`
+            1 => {
+                let slot = usize::try_from(next_u64(&mut rng)).unwrap_or(0) % odd_held.len();
+                if let Some((lease, tag)) = odd_held[slot].take() {
+                    check(lease.a == tag, 145)?;
+                    check(lease.b == u8::try_from(tag & 0xff).unwrap_or(0), 146)?;
+                    check(lease.c == u32::try_from(tag >> 32).unwrap_or(0), 147)?;
+                }
+            }
+            // Batch acquire on `line_pool`
+            2 => {
+                let mut batch: [Option<Lease<'_, CacheLineBlock>>; 4] = [const { None }; 4];
+                let tag = next_u64(&mut rng);
+                let got = line_pool.acquire_copied(&mut batch, CacheLineBlock([tag; 8]));
+                for lease in batch.into_iter().take(got).flatten() {
+                    check((&raw const *lease).addr().is_multiple_of(64), 148)?;
+                    let dst_idx =
+                        usize::try_from(next_u64(&mut rng)).unwrap_or(0) % line_held.len();
+                    line_held[dst_idx] = Some((lease, tag));
+                }
+            }
+            // Acquire / release `DropRecord` and verify exact destructor count
+            3 => {
+                let slot = usize::try_from(next_u64(&mut rng)).unwrap_or(0) % drop_held.len();
+                if drop_held[slot].is_some() {
+                    drop_held[slot] = None;
+                    expected_drops += 1;
+                    check(drop_counter.get() == expected_drops, 149)?;
+                } else if let Some(uninit) = drop_pool.acquire_one_uninit() {
+                    let tag = next_u64(&mut rng);
+                    let lease = uninit.write(DropRecord {
+                        counter: &drop_counter,
+                        tag,
+                    });
+                    drop_held[slot] = Some((lease, tag));
+                }
+            }
+            // Scoped scratch + nested checkpoint stress
+            _ => {
+                let mut scope = scratch.scope();
+                let n = usize::try_from((next_u64(&mut rng) % 32) + 1).unwrap_or(1);
+                if let Ok(buf) = scope.alloc_zeroed::<u64>(n) {
+                    check(buf.iter().all(|&x| x == 0), 150)?;
+                    buf[0] = u64::try_from(step).unwrap_or(0);
+                    let mut cp = scope.checkpoint();
+                    if let Ok(sub) = cp.alloc_copied::<u8>(37, 0x5a) {
+                        check(sub[0] == 0x5a && sub[36] == 0x5a, 151)?;
+                    }
+                    check(buf[0] == u64::try_from(step).unwrap_or(0), 152)?;
+                }
+            }
+        }
+    }
+
+    // Verify all surviving leases and permanent allocations have intact canaries!
+    for (i, item) in permanent.iter().enumerate() {
+        check(
+            item.a == seed.wrapping_add(u64::try_from(i).unwrap_or(0)),
+            153,
+        )?;
+    }
+    for (lease, tag) in odd_held.into_iter().flatten() {
+        check(lease.a == tag, 154)?;
+    }
+    for (lease, tag) in line_held.into_iter().flatten() {
+        check(lease.0 == [tag; 8], 155)?;
+    }
+    for (lease, tag) in drop_held.into_iter().flatten() {
+        check(lease.tag == tag, 156)?;
+        expected_drops += 1;
+    }
+
+    check(drop_counter.get() == expected_drops, 157)?;
+    check(odd_pool.available() == odd_pool.capacity(), 158)?;
+    check(line_pool.available() == line_pool.capacity(), 159)?;
+    check(drop_pool.available() == drop_pool.capacity(), 160)?;
+
+    Ok(())
+}
+
+fn test_swarm_fuzzer(args: &ProcessArgs) -> Result<(), i32> {
+    #[cfg(miri)]
+    const SEEDS: u64 = 6;
+    #[cfg(not(miri))]
+    const SEEDS: u64 = 32;
+
+    let mut map = MemoryMap::new(128 * 1024, args).map_err(|_| 139)?;
+
+    for s in 0..SEEDS {
+        let seed = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(s + 1);
+        run_swarm_seed(&mut map, seed)?;
+    }
+
+    map.unmap().map_err(|_| 161)?;
+    Ok(())
+}
+
+fn run(args: &ProcessArgs) -> Result<(), i32> {
+    test_config_and_map_errors(args)?;
+    test_zero_page_faults_and_root_reuse(args)?;
+    test_zst_and_empty_slices(args)?;
+    test_pool_drop_reentrancy_and_rollback(args)?;
+    test_e2e_engine_simulation(args)?;
+    test_property_invariants(args)?;
+    test_swarm_fuzzer(args)?;
+    Ok(())
+}
+
+fn main(args: ProcessArgs) -> i32 {
+    match run(&args) {
+        Ok(()) => {
+            #[cfg(not(miri))]
+            {
+                let _ = rcore::write_stdout(b"alloc_suite ok\n");
+            }
+            0
+        }
+        Err(code) => code,
+    }
+}

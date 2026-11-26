@@ -51,7 +51,7 @@ cargo build --release --target x86_64-unknown-linux-gnu --tests
 cargo build --target aarch64-unknown-linux-gnu --tests
 cargo build --release --target aarch64-unknown-linux-gnu --tests
 
-for name in smoke minimal_entry startup_and_mem entrypoint_abi_probe kernel_edge_runner; do
+for name in smoke minimal_entry startup_and_mem entrypoint_abi_probe kernel_edge_runner alloc_suite alloc_bench; do
     x86_dbg="$(find_bin target/x86_64-unknown-linux-gnu/debug "$name")"
     x86_rel="$(find_bin target/x86_64-unknown-linux-gnu/release "$name")"
     arm_dbg="$(find_bin target/aarch64-unknown-linux-gnu/debug "$name")"
@@ -96,4 +96,4 @@ for name in smoke minimal_entry startup_and_mem entrypoint_abi_probe kernel_edge
     fi
 done
 
-echo "verify-elf ok (10 debug/release x86_64 + aarch64 binaries verified)"
+echo "verify-elf ok (14 debug/release x86_64 + aarch64 binaries verified)"

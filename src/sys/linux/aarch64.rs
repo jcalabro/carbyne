@@ -7,6 +7,22 @@ use core::arch::global_asm;
 pub(super) const SYS_WRITE: usize = 64;
 pub(super) const SYS_EXIT: usize = 93;
 pub(super) const SYS_EXIT_GROUP: usize = 94;
+#[cfg(not(miri))]
+pub(super) const SYS_CLOCK_GETTIME: usize = 113;
+#[cfg(not(miri))]
+pub(super) const SYS_GETRUSAGE: usize = 165;
+#[cfg(not(miri))]
+pub(super) const SYS_MUNMAP: usize = 215;
+#[cfg(not(miri))]
+pub(super) const SYS_MMAP: usize = 222;
+#[cfg(not(miri))]
+pub(super) const SYS_MPROTECT: usize = 226;
+#[cfg(not(miri))]
+pub(super) const SYS_MLOCK: usize = 228;
+#[cfg(not(miri))]
+pub(super) const SYS_MADVISE: usize = 233;
+#[cfg(not(miri))]
+pub(super) const SYS_MLOCK2: usize = 284;
 
 #[cfg(all(not(test), not(miri)))]
 unsafe extern "C" {
@@ -257,6 +273,38 @@ pub(super) unsafe fn syscall6(
             in("x3") a4,                // x3: syscall arg 4
             in("x4") a5,                // x4: syscall arg 5
             in("x5") a6,                // x5: syscall arg 6
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+/// Invokes `SYS_MMAP` and outputs the return register directly as `*mut u8` so pointer
+/// provenance originates from `asm!` without integer-to-pointer casts.
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_mmap(
+    addr: *mut u8,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: isize,
+    offset: usize,
+) -> *mut u8 {
+    let ret: *mut u8;
+
+    // SAFETY: Caller upholds the Linux AArch64 `mmap(2)` syscall contract.
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") SYS_MMAP,           // x8: syscall number
+            inlateout("x0") addr => ret, // x0: addr hint in, mapped pointer or -errno out
+            in("x1") len,                // x1: length in bytes
+            in("x2") prot,               // x2: protection flags
+            in("x3") flags,              // x3: mapping flags
+            in("x4") fd,                 // x4: file descriptor (-1 for anonymous)
+            in("x5") offset,             // x5: byte offset
             options(nostack),
         );
     }

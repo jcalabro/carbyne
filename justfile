@@ -33,11 +33,16 @@ verify-elf:
 
 [private]
 miri-inner:
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo miri test --test startup_and_mem --test minimal_entry
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo miri test --test startup_and_mem --test minimal_entry --test alloc_suite --test alloc_bench
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" cargo miri test --test alloc_suite
 
-# Run Miri with strict provenance on startup stack and memory routines
+# Run Miri with strict provenance on startup stack, memory routines, and allocator suite
 miri:
     nix --extra-experimental-features 'nix-command flakes' develop --no-write-lock-file .#miri --command just miri-inner
+
+# Run full release allocator and OS virtual-memory performance benchmarks
+bench:
+    RCORE_BENCH=full cargo test --release --test alloc_bench
 
 # Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
 test-qemu:

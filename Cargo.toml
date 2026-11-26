@@ -34,6 +34,14 @@ harness = false
 name = "kernel_edge_runner"
 harness = false
 
+[[test]]
+name = "alloc_suite"
+harness = false
+
+[[test]]
+name = "alloc_bench"
+harness = false
+
 [profile.dev]
 panic = "abort"
 

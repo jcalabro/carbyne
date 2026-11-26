@@ -13,6 +13,7 @@
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
+use rcore::alloc::{GuardPolicy, MapConfig, MemoryMap};
 use rcore::{AuxKey, ProcessArgs};
 
 rcore::entry!(main);
@@ -128,6 +129,24 @@ fn wait_exit_code(pid: usize) -> Result<i32, i32> {
     }
 
     Ok((status >> 8) & 0xff)
+}
+
+fn wait_term_signal(pid: usize) -> Result<i32, i32> {
+    let mut status: i32 = 0;
+
+    // SAFETY: `wait4(pid, &mut status, 0, NULL)` waits for `pid` and writes `status`.
+    let ret = unsafe { raw_syscall5(SYS_WAIT4, pid, (&raw mut status).addr(), 0, 0, 0) };
+
+    if ret < 0 {
+        return Err(13);
+    }
+
+    let sig = status & 0x7f;
+    if sig == 0 || sig == 0x7f {
+        return Err(14);
+    }
+
+    Ok(sig)
 }
 
 #[repr(C, align(16))]
@@ -477,6 +496,52 @@ fn test_cet_shadow_stack() -> Result<(), i32> {
     if code == 88 { Ok(()) } else { Err(45) }
 }
 
+/// Verifies that `MemoryMap` places hardware `PROT_NONE` guard pages immediately before and
+/// immediately after the usable region, terminating out-of-bounds accesses with `SIGSEGV`/`SIGBUS`.
+fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
+    const SIGBUS: i32 = 7;
+    const SIGSEGV: i32 = 11;
+
+    let mut cfg = MapConfig::for_args(args);
+    cfg.guard = GuardPolicy::Pages(1);
+
+    let mut map = MemoryMap::with_config(65_536, cfg).map_err(|_| 60)?;
+    let cap = map.capacity();
+    let mut arena = map.arena();
+    let usable = arena.alloc_zeroed::<u8>(cap).map_err(|_| 61)?;
+    let base_ptr = usable.as_mut_ptr();
+
+    // 1. 1-byte underflow into leading `PROT_NONE` guard page must fault immediately.
+    let pid_under = fork_process()?;
+    if pid_under == 0 {
+        let underflow_ptr = base_ptr.wrapping_sub(1);
+        // SAFETY: Intentional out-of-bounds read inside isolated child to verify MMU guard trap.
+        let _ = unsafe { ptr::read_volatile(underflow_ptr) };
+        rcore::exit(95);
+    }
+    let sig_under = wait_term_signal(pid_under)?;
+    if sig_under != SIGSEGV && sig_under != SIGBUS {
+        return Err(62);
+    }
+
+    // 2. 1-byte overflow into trailing `PROT_NONE` guard page must fault immediately.
+    let pid_over = fork_process()?;
+    if pid_over == 0 {
+        let overflow_ptr = base_ptr.wrapping_add(cap);
+        // SAFETY: Intentional out-of-bounds write inside isolated child to verify MMU guard trap.
+        unsafe {
+            ptr::write_volatile(overflow_ptr, 0xff);
+        }
+        rcore::exit(96);
+    }
+    let sig_over = wait_term_signal(pid_over)?;
+    if sig_over != SIGSEGV && sig_over != SIGBUS {
+        return Err(63);
+    }
+
+    Ok(())
+}
+
 fn resolve_self_cstr(args: ProcessArgs, scratch: &mut [u8; 512]) -> *const u8 {
     if let Some(exec_bytes) = args.executable_path()
         && !exec_bytes.is_empty()
@@ -527,6 +592,10 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     if let Err(code) = test_cet_shadow_stack() {
+        return code;
+    }
+
+    if let Err(code) = test_mmap_guard_pages(&args) {
         return code;
     }
 

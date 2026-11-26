@@ -54,12 +54,14 @@ X86_REL_EDGE="$(find_test_bin target/x86_64-unknown-linux-gnu/release kernel_edg
 X86_REL_SMOKE="$(find_test_bin target/x86_64-unknown-linux-gnu/release smoke)"
 X86_REL_MINIMAL="$(find_test_bin target/x86_64-unknown-linux-gnu/release minimal_entry)"
 X86_REL_STARTUP="$(find_test_bin target/x86_64-unknown-linux-gnu/release startup_and_mem)"
+X86_REL_ALLOC="$(find_test_bin target/x86_64-unknown-linux-gnu/release alloc_suite)"
 
 ARM_REL_PROBE="$(find_test_bin target/aarch64-unknown-linux-gnu/release entrypoint_abi_probe)"
 ARM_REL_EDGE="$(find_test_bin target/aarch64-unknown-linux-gnu/release kernel_edge_runner)"
 ARM_REL_SMOKE="$(find_test_bin target/aarch64-unknown-linux-gnu/release smoke)"
 ARM_REL_MINIMAL="$(find_test_bin target/aarch64-unknown-linux-gnu/release minimal_entry)"
 ARM_REL_STARTUP="$(find_test_bin target/aarch64-unknown-linux-gnu/release startup_and_mem)"
+ARM_REL_ALLOC="$(find_test_bin target/aarch64-unknown-linux-gnu/release alloc_suite)"
 
 # Also build ISA-level specific x86_64-v2, x86-64-v3 (AVX2), and x86-64-v4 (AVX-512) probes
 BASE_FLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C relocation-model=static -C panic=abort -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=--gc-sections -C link-arg=-z -C link-arg=noexecstack -C link-arg=-z -C link-arg=max-page-size=65536 -C link-arg=--build-id=none"
@@ -95,6 +97,8 @@ for cpu in cortex-a53 cortex-a72 neoverse-n1 max; do
     [[ "$out" == "entrypoint_abi_probe ok" ]]
     out_startup="$(qemu-aarch64 -cpu "$cpu" "$ARM_REL_STARTUP" 2>>"$WORK_DIR/quser-arm.err")"
     [[ "$out_startup" == "startup_and_mem ok" ]]
+    out_alloc="$(qemu-aarch64 -cpu "$cpu" "$ARM_REL_ALLOC" 2>>"$WORK_DIR/quser-arm.err")"
+    [[ "$out_alloc" == "alloc_suite ok" ]]
     qemu-aarch64 -cpu "$cpu" "$ARM_REL_MINIMAL" 2>>"$WORK_DIR/quser-arm.err"
 done
 record_pass "qemu-aarch64 user-mode across Armv8.0..Armv9 CPUs (cortex-a53, cortex-a72, neoverse-n1, max/BTI)"
@@ -132,6 +136,7 @@ cp "$X86_REL_EDGE" "$WORK_DIR/rootfs-musl/opt/rcore/kernel_edge_runner"
 cp "$X86_REL_SMOKE" "$WORK_DIR/rootfs-musl/opt/rcore/smoke"
 cp "$X86_REL_MINIMAL" "$WORK_DIR/rootfs-musl/opt/rcore/minimal_entry"
 cp "$X86_REL_STARTUP" "$WORK_DIR/rootfs-musl/opt/rcore/startup_and_mem"
+cp "$X86_REL_ALLOC" "$WORK_DIR/rootfs-musl/opt/rcore/alloc_suite"
 cp "$WORK_DIR/probe-x86-64-v2" "$WORK_DIR/rootfs-musl/opt/rcore/probe_v2"
 cp "$WORK_DIR/probe-x86-64-v3" "$WORK_DIR/rootfs-musl/opt/rcore/probe_v3"
 cp "$WORK_DIR/probe-x86-64-v4" "$WORK_DIR/rootfs-musl/opt/rcore/probe_v4"
@@ -159,6 +164,7 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 /opt/rcore/minimal_entry
 [ "$(/opt/rcore/smoke)" = "smoke ok" ]
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
+[ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
 [ "$(RCORE_EXPECT_ENV=vm_env_val RCORE_PROBE_VAR=vm_env_val RCORE_REQUIRE_ARG=vm_arg_val /opt/rcore/probe_release --expect-arg vm_arg_val)" = "entrypoint_abi_probe ok" ]
 
@@ -237,6 +243,7 @@ cp "$BUSYBOX_STATIC_X86" "$WORK_DIR/rootfs-gnu/bin/busybox"
 cp "$X86_REL_PROBE" "$WORK_DIR/rootfs-gnu/opt/rcore/probe_release"
 cp "$X86_REL_EDGE" "$WORK_DIR/rootfs-gnu/opt/rcore/kernel_edge_runner"
 cp "$X86_REL_STARTUP" "$WORK_DIR/rootfs-gnu/opt/rcore/startup_and_mem"
+cp "$X86_REL_ALLOC" "$WORK_DIR/rootfs-gnu/opt/rcore/alloc_suite"
 
 cat > "$WORK_DIR/rootfs-gnu/init" <<'EOF'
 #!/bin/bash
@@ -247,6 +254,7 @@ set -euo pipefail
 
 echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/startup_and_mem)" == "startup_and_mem ok" ]]
+[[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
 [[ "$(RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg /opt/rcore/probe_release --expect-arg gnu_arg)" == "entrypoint_abi_probe ok" ]]
 [[ "$(/opt/rcore/kernel_edge_runner)" == "kernel_edge_runner ok" ]]
 [[ "$(/bin/chroot --userspec=1000:1000 / /opt/rcore/probe_release)" == "entrypoint_abi_probe ok" ]]
@@ -277,6 +285,7 @@ cp "$ARM_REL_EDGE" "$WORK_DIR/rootfs-arm64/opt/rcore/kernel_edge_runner"
 cp "$ARM_REL_SMOKE" "$WORK_DIR/rootfs-arm64/opt/rcore/smoke"
 cp "$ARM_REL_MINIMAL" "$WORK_DIR/rootfs-arm64/opt/rcore/minimal_entry"
 cp "$ARM_REL_STARTUP" "$WORK_DIR/rootfs-arm64/opt/rcore/startup_and_mem"
+cp "$ARM_REL_ALLOC" "$WORK_DIR/rootfs-arm64/opt/rcore/alloc_suite"
 chmod 0755 "$WORK_DIR/rootfs-arm64/opt/rcore/"*
 
 cat > "$WORK_DIR/rootfs-arm64/init" <<'EOF'
@@ -291,6 +300,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 /opt/rcore/minimal_entry
 [ "$(/opt/rcore/smoke)" = "smoke ok" ]
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
+[ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg /opt/rcore/probe_release --expect-arg arm_vm_arg)" = "entrypoint_abi_probe ok" ]
 [ "$(/opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
 [ "$(setuidgid 1000:1000 /opt/rcore/probe_release)" = "entrypoint_abi_probe ok" ]

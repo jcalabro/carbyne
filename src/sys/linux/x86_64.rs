@@ -5,8 +5,24 @@ use core::arch::asm;
 use core::arch::global_asm;
 
 pub(super) const SYS_WRITE: usize = 1;
+#[cfg(not(miri))]
+pub(super) const SYS_MMAP: usize = 9;
+#[cfg(not(miri))]
+pub(super) const SYS_MPROTECT: usize = 10;
+#[cfg(not(miri))]
+pub(super) const SYS_MUNMAP: usize = 11;
+#[cfg(not(miri))]
+pub(super) const SYS_MADVISE: usize = 28;
 pub(super) const SYS_EXIT: usize = 60;
+#[cfg(not(miri))]
+pub(super) const SYS_GETRUSAGE: usize = 98;
+#[cfg(not(miri))]
+pub(super) const SYS_MLOCK: usize = 149;
+#[cfg(not(miri))]
+pub(super) const SYS_CLOCK_GETTIME: usize = 228;
 pub(super) const SYS_EXIT_GROUP: usize = 231;
+#[cfg(not(miri))]
+pub(super) const SYS_MLOCK2: usize = 325;
 
 #[cfg(all(not(test), not(miri)))]
 unsafe extern "C" {
@@ -305,6 +321,40 @@ pub(super) unsafe fn syscall6(
             in("r9") a6,                // r9:  syscall arg 6
             out("rcx") _,               // rcx: clobbered with next rip by `syscall`
             out("r11") _,               // r11: clobbered with rflags by `syscall`
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+/// Invokes `SYS_MMAP` and outputs the return register directly as `*mut u8` so pointer
+/// provenance originates from `asm!` without integer-to-pointer casts.
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_mmap(
+    addr: *mut u8,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: isize,
+    offset: usize,
+) -> *mut u8 {
+    let ret: *mut u8;
+
+    // SAFETY: Caller upholds the Linux x86_64 `mmap(2)` syscall contract.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_MMAP => ret, // rax: SYS_MMAP in, mapped pointer or -errno out
+            in("rdi") addr,                   // rdi: addr hint
+            in("rsi") len,                    // rsi: length in bytes
+            in("rdx") prot,                   // rdx: protection flags
+            in("r10") flags,                  // r10: mapping flags
+            in("r8") fd,                      // r8:  file descriptor (-1 for anonymous)
+            in("r9") offset,                  // r9:  byte offset
+            out("rcx") _,                     // rcx: clobbered with next rip by `syscall`
+            out("r11") _,                     // r11: clobbered with rflags by `syscall`
             options(nostack),
         );
     }
