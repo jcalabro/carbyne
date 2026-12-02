@@ -57,7 +57,7 @@ impl PoolFreeList<'_> {
             ptr::write(dst, slot_idx);
         }
 
-        self.free_top.set(top + 1);
+        self.free_top.set(top.wrapping_add(1));
     }
 }
 
@@ -215,19 +215,23 @@ impl<'a, T> Pool<'a, T> {
 
     /// Acquires up to `out.len()` uninitialized slots in batch and returns the count acquired.
     /// Any pre-existing `Some(Lease)` entries in `out` are released back to their pool first.
-    #[allow(unsafe_code)]
     pub fn acquire_uninit<'p>(&'p self, out: &mut [Option<Lease<'p, MaybeUninit<T>>>]) -> usize {
-        for existing in out.iter_mut() {
-            *existing = None;
-        }
+        let _ = self.release_batch_inner(out);
+        self.acquire_uninit_cleared(out)
+    }
 
+    #[allow(unsafe_code)]
+    fn acquire_uninit_cleared<'p>(
+        &'p self,
+        out: &mut [Option<Lease<'p, MaybeUninit<T>>>],
+    ) -> usize {
         let avail = self.freelist.free_top.get() as usize;
         let count = out.len().min(avail);
         if count == 0 {
             return 0;
         }
 
-        let new_top = avail - count;
+        let new_top = avail.wrapping_sub(count);
         self.freelist
             .free_top
             .set(u32::try_from(new_top).unwrap_or(0));
@@ -235,20 +239,21 @@ impl<'a, T> Pool<'a, T> {
         let idx_base = self.freelist.free_indices.as_ptr();
         let slots_ptr = self.slots_base.as_ptr();
         let stride = self.slot_stride;
+        let out_ptr = out.as_mut_ptr();
 
-        for (i, dst) in out.iter_mut().take(count).enumerate() {
-            let stack_pos = new_top + i;
+        let mut i = 0usize;
+        let mut stack_pos = avail;
+        while i < count {
+            stack_pos = stack_pos.wrapping_sub(1);
             // SAFETY: `stack_pos < avail <= capacity` within `free_indices`.
             let idx_ptr = unsafe { idx_base.add(stack_pos) };
             // SAFETY: Initialized free slot index.
             let slot_idx = unsafe { ptr::read(idx_ptr) };
 
             let raw_slot = if stride == 0 {
-                let _ = slot_idx;
-                // Preserve `slots_ptr` provenance/address; cast via `with_addr` avoids `cast_ptr_alignment`.
                 ptr::without_provenance_mut::<MaybeUninit<T>>(self.slot_align.as_usize())
             } else {
-                let byte_off = (slot_idx as usize) * stride;
+                let byte_off = (slot_idx as usize).wrapping_mul(stride);
                 // SAFETY: `byte_off + size_of::<T>() <= capacity * stride` and aligned to `slot_align`.
                 unsafe { slots_ptr.add(byte_off) }.cast::<MaybeUninit<T>>()
             };
@@ -256,51 +261,65 @@ impl<'a, T> Pool<'a, T> {
             // SAFETY: `slots_base` is non-null, so `raw_slot` is non-null.
             let nn = unsafe { NonNull::new_unchecked(raw_slot) };
 
-            *dst = Some(Lease {
-                freelist: &self.freelist,
-                ptr: nn,
-                slot_idx,
-            });
+            // SAFETY: `i < count <= out.len()` within `out`.
+            let dst = unsafe { out_ptr.add(i) };
+            // SAFETY: Caller cleared `out` to `None`, so overwriting without dropping is sound.
+            unsafe {
+                ptr::write(
+                    dst,
+                    Some(Lease {
+                        freelist: &self.freelist,
+                        ptr: nn,
+                        slot_idx,
+                    }),
+                );
+            }
+
+            i = i.wrapping_add(1);
         }
 
         count
     }
 
     /// All-or-nothing batch acquire of exactly `out.len()` uninitialized slots.
-    /// Returns `Err(AllocError::OutOfMemory)` without modifying the pool if `available() < out.len()`.
+    /// Any pre-existing `Some(Lease)` entries in `out` are released first; returns
+    /// `Err(AllocError::OutOfMemory)` without acquiring any new slots if `available() < out.len()`.
+    #[inline]
     pub fn try_acquire_uninit<'p>(
         &'p self,
         out: &mut [Option<Lease<'p, MaybeUninit<T>>>],
     ) -> Result<(), AllocError> {
-        for existing in out.iter_mut() {
-            *existing = None;
-        }
+        let _ = self.release_batch_inner(out);
 
         if self.available() < out.len() {
             return Err(AllocError::OutOfMemory);
         }
 
-        let _ = self.acquire_uninit(out);
+        let _ = self.acquire_uninit_cleared(out);
         Ok(())
     }
 
     /// Batch-acquires up to `out.len()` zero-initialized slots (`T: Zeroable`).
-    #[allow(unsafe_code)]
     pub fn acquire_zeroed<'p>(&'p self, out: &mut [Option<Lease<'p, T>>]) -> usize
     where
         T: Zeroable,
     {
-        for existing in out.iter_mut() {
-            *existing = None;
-        }
+        let _ = self.release_batch_inner(out);
+        self.acquire_zeroed_cleared(out)
+    }
 
+    #[allow(unsafe_code)]
+    fn acquire_zeroed_cleared<'p>(&'p self, out: &mut [Option<Lease<'p, T>>]) -> usize
+    where
+        T: Zeroable,
+    {
         let avail = self.freelist.free_top.get() as usize;
         let count = out.len().min(avail);
         if count == 0 {
             return 0;
         }
 
-        let new_top = avail - count;
+        let new_top = avail.wrapping_sub(count);
         self.freelist
             .free_top
             .set(u32::try_from(new_top).unwrap_or(0));
@@ -308,9 +327,12 @@ impl<'a, T> Pool<'a, T> {
         let idx_base = self.freelist.free_indices.as_ptr();
         let slots_ptr = self.slots_base.as_ptr();
         let stride = self.slot_stride;
+        let out_ptr = out.as_mut_ptr();
 
-        for (i, dst) in out.iter_mut().take(count).enumerate() {
-            let stack_pos = new_top + i;
+        let mut i = 0usize;
+        let mut stack_pos = avail;
+        while i < count {
+            stack_pos = stack_pos.wrapping_sub(1);
             // SAFETY: `stack_pos < avail <= capacity` within `free_indices`.
             let idx_ptr = unsafe { idx_base.add(stack_pos) };
             // SAFETY: Initialized free slot index.
@@ -319,7 +341,7 @@ impl<'a, T> Pool<'a, T> {
             let elem_ptr = if stride == 0 {
                 slots_ptr.cast::<T>()
             } else {
-                let byte_off = (slot_idx as usize) * stride;
+                let byte_off = (slot_idx as usize).wrapping_mul(stride);
                 // SAFETY: `byte_off + size_of::<T>() <= capacity * stride`.
                 let p = unsafe { slots_ptr.add(byte_off) };
                 // SAFETY: Uniquely owned slot of `size_of::<T>()` bytes; `T: Zeroable`.
@@ -332,17 +354,28 @@ impl<'a, T> Pool<'a, T> {
             // SAFETY: `slots_base` is non-null.
             let nn = unsafe { NonNull::new_unchecked(elem_ptr) };
 
-            *dst = Some(Lease {
-                freelist: &self.freelist,
-                ptr: nn,
-                slot_idx,
-            });
+            // SAFETY: `i < count <= out.len()` within `out`.
+            let dst = unsafe { out_ptr.add(i) };
+            // SAFETY: Caller cleared `out` to `None`, so overwriting without dropping is sound.
+            unsafe {
+                ptr::write(
+                    dst,
+                    Some(Lease {
+                        freelist: &self.freelist,
+                        ptr: nn,
+                        slot_idx,
+                    }),
+                );
+            }
+
+            i = i.wrapping_add(1);
         }
 
         count
     }
 
     /// All-or-nothing batch acquire of `out.len()` zero-initialized slots.
+    #[inline]
     pub fn try_acquire_zeroed<'p>(
         &'p self,
         out: &mut [Option<Lease<'p, T>>],
@@ -350,35 +383,37 @@ impl<'a, T> Pool<'a, T> {
     where
         T: Zeroable,
     {
-        for existing in out.iter_mut() {
-            *existing = None;
-        }
+        let _ = self.release_batch_inner(out);
 
         if self.available() < out.len() {
             return Err(AllocError::OutOfMemory);
         }
 
-        let _ = self.acquire_zeroed(out);
+        let _ = self.acquire_zeroed_cleared(out);
         Ok(())
     }
 
     /// Batch-acquires up to `out.len()` slots initialized with copies of `value`.
-    #[allow(unsafe_code)]
     pub fn acquire_copied<'p>(&'p self, out: &mut [Option<Lease<'p, T>>], value: T) -> usize
     where
         T: Copy,
     {
-        for existing in out.iter_mut() {
-            *existing = None;
-        }
+        let _ = self.release_batch_inner(out);
+        self.acquire_copied_cleared(out, value)
+    }
 
+    #[allow(unsafe_code)]
+    fn acquire_copied_cleared<'p>(&'p self, out: &mut [Option<Lease<'p, T>>], value: T) -> usize
+    where
+        T: Copy,
+    {
         let avail = self.freelist.free_top.get() as usize;
         let count = out.len().min(avail);
         if count == 0 {
             return 0;
         }
 
-        let new_top = avail - count;
+        let new_top = avail.wrapping_sub(count);
         self.freelist
             .free_top
             .set(u32::try_from(new_top).unwrap_or(0));
@@ -386,9 +421,12 @@ impl<'a, T> Pool<'a, T> {
         let idx_base = self.freelist.free_indices.as_ptr();
         let slots_ptr = self.slots_base.as_ptr();
         let stride = self.slot_stride;
+        let out_ptr = out.as_mut_ptr();
 
-        for (i, dst) in out.iter_mut().take(count).enumerate() {
-            let stack_pos = new_top + i;
+        let mut i = 0usize;
+        let mut stack_pos = avail;
+        while i < count {
+            stack_pos = stack_pos.wrapping_sub(1);
             // SAFETY: `stack_pos < avail <= capacity` within `free_indices`.
             let idx_ptr = unsafe { idx_base.add(stack_pos) };
             // SAFETY: Initialized free slot index.
@@ -397,7 +435,7 @@ impl<'a, T> Pool<'a, T> {
             let elem_ptr = if stride == 0 {
                 slots_ptr.cast::<T>()
             } else {
-                let byte_off = (slot_idx as usize) * stride;
+                let byte_off = (slot_idx as usize).wrapping_mul(stride);
                 // SAFETY: `byte_off + size_of::<T>() <= capacity * stride` and aligned to `T`.
                 let p = unsafe { slots_ptr.add(byte_off) }.cast::<T>();
                 // SAFETY: Uniquely owned slot; writes `Copy` value.
@@ -410,17 +448,28 @@ impl<'a, T> Pool<'a, T> {
             // SAFETY: `slots_base` is non-null.
             let nn = unsafe { NonNull::new_unchecked(elem_ptr) };
 
-            *dst = Some(Lease {
-                freelist: &self.freelist,
-                ptr: nn,
-                slot_idx,
-            });
+            // SAFETY: `i < count <= out.len()` within `out`.
+            let dst = unsafe { out_ptr.add(i) };
+            // SAFETY: Caller cleared `out` to `None`, so overwriting without dropping is sound.
+            unsafe {
+                ptr::write(
+                    dst,
+                    Some(Lease {
+                        freelist: &self.freelist,
+                        ptr: nn,
+                        slot_idx,
+                    }),
+                );
+            }
+
+            i = i.wrapping_add(1);
         }
 
         count
     }
 
     /// All-or-nothing batch acquire of `out.len()` slots initialized with copies of `value`.
+    #[inline]
     pub fn try_acquire_copied<'p>(
         &'p self,
         out: &mut [Option<Lease<'p, T>>],
@@ -429,35 +478,37 @@ impl<'a, T> Pool<'a, T> {
     where
         T: Copy,
     {
-        for existing in out.iter_mut() {
-            *existing = None;
-        }
+        let _ = self.release_batch_inner(out);
 
         if self.available() < out.len() {
             return Err(AllocError::OutOfMemory);
         }
 
-        let _ = self.acquire_copied(out, value);
+        let _ = self.acquire_copied_cleared(out, value);
         Ok(())
     }
 
     /// Batch-acquires up to `out.len()` slots initialized via `init(index)`.
     /// Reentrancy-safe even if `init` acquires or drops other leases on `self`.
-    pub fn acquire_with<'p, F>(&'p self, out: &mut [Option<Lease<'p, T>>], mut init: F) -> usize
+    pub fn acquire_with<'p, F>(&'p self, out: &mut [Option<Lease<'p, T>>], init: F) -> usize
     where
         F: FnMut(usize) -> T,
     {
-        for existing in out.iter_mut() {
-            *existing = None;
-        }
+        let _ = self.release_batch_inner(out);
+        self.acquire_with_cleared(out, init)
+    }
 
+    fn acquire_with_cleared<'p, F>(&'p self, out: &mut [Option<Lease<'p, T>>], mut init: F) -> usize
+    where
+        F: FnMut(usize) -> T,
+    {
         let mut acquired = 0usize;
         for (idx, dst) in out.iter_mut().enumerate() {
             let Some(uninit) = self.acquire_one_uninit() else {
                 break;
             };
             *dst = Some(uninit.write(init(idx)));
-            acquired += 1;
+            acquired = acquired.wrapping_add(1);
         }
 
         acquired
@@ -472,19 +523,15 @@ impl<'a, T> Pool<'a, T> {
     where
         F: FnMut(usize) -> T,
     {
-        for existing in out.iter_mut() {
-            *existing = None;
-        }
+        let _ = self.release_batch_inner(out);
 
         if self.available() < out.len() {
             return Err(AllocError::OutOfMemory);
         }
 
-        let got = self.acquire_with(out, init);
+        let got = self.acquire_with_cleared(out, init);
         if got < out.len() {
-            for slot in out.iter_mut() {
-                *slot = None;
-            }
+            let _ = self.release_batch_inner(out);
             return Err(AllocError::OutOfMemory);
         }
 
@@ -493,42 +540,115 @@ impl<'a, T> Pool<'a, T> {
 
     /// Acquires a single uninitialized slot, if available.
     #[must_use]
+    #[inline]
+    #[allow(unsafe_code)]
     pub fn acquire_one_uninit(&self) -> Option<Lease<'_, MaybeUninit<T>>> {
-        let mut slot = [None];
-        if self.acquire_uninit(&mut slot) == 1 {
-            let [item] = slot;
-            item
-        } else {
-            None
+        let avail = self.freelist.free_top.get();
+        if avail == 0 {
+            return None;
         }
+
+        let new_top = avail.wrapping_sub(1);
+        self.freelist.free_top.set(new_top);
+
+        // SAFETY: `new_top < avail <= capacity` within `free_indices`.
+        let idx_ptr = unsafe { self.freelist.free_indices.as_ptr().add(new_top as usize) };
+        // SAFETY: Initialized free slot index.
+        let slot_idx = unsafe { ptr::read(idx_ptr) };
+
+        let raw_slot = if self.slot_stride == 0 {
+            ptr::without_provenance_mut::<MaybeUninit<T>>(self.slot_align.as_usize())
+        } else {
+            let byte_off = (slot_idx as usize).wrapping_mul(self.slot_stride);
+            // SAFETY: `byte_off + size_of::<T>() <= capacity * stride` and aligned to `slot_align`.
+            unsafe { self.slots_base.as_ptr().add(byte_off) }.cast::<MaybeUninit<T>>()
+        };
+
+        // SAFETY: `slots_base` is non-null, so `raw_slot` is non-null.
+        let nn = unsafe { NonNull::new_unchecked(raw_slot) };
+
+        Some(Lease {
+            freelist: &self.freelist,
+            ptr: nn,
+            slot_idx,
+        })
     }
 
     /// Acquires a single slot initialized to `value`, if available.
     #[must_use]
+    #[inline]
     pub fn acquire_one(&self, value: T) -> Option<Lease<'_, T>> {
         let uninit = self.acquire_one_uninit()?;
         Some(uninit.write(value))
     }
 
     /// Releases all `Some(Lease)` items in `leases` in batch and returns the count released.
+    #[inline]
     pub fn release_batch(&self, leases: &mut [Option<Lease<'_, T>>]) -> usize {
-        let mut released = 0usize;
-        for slot in leases.iter_mut() {
-            if slot.take().is_some() {
-                released += 1;
-            }
-        }
-        released
+        self.release_batch_inner(leases)
     }
 
     /// Releases all `Some(Lease<MaybeUninit<T>>)` items in `leases` in batch and returns the count released.
+    #[inline]
     pub fn release_uninit_batch(&self, leases: &mut [Option<Lease<'_, MaybeUninit<T>>>]) -> usize {
+        self.release_batch_inner(leases)
+    }
+
+    #[allow(unsafe_code)]
+    fn release_batch_inner<U>(&self, leases: &mut [Option<Lease<'_, U>>]) -> usize {
+        if mem::needs_drop::<U>() {
+            let mut released = 0usize;
+            for slot in leases.iter_mut() {
+                if slot.take().is_some() {
+                    released = released.wrapping_add(1);
+                }
+            }
+            return released;
+        }
+
+        // `!mem::needs_drop::<U>()` guarantees no user destructor can run reentrantly, so we can
+        // batch-push slot indices into `self.freelist` and update `free_top` once at the end.
+        let mut top = self.freelist.free_top.get();
+        let idx_base = self.freelist.free_indices.as_ptr();
+        let self_fl: *const PoolFreeList<'_> = &raw const self.freelist;
         let mut released = 0usize;
+
         for slot in leases.iter_mut() {
-            if slot.take().is_some() {
-                released += 1;
+            if let Some(lease) = slot.take() {
+                let manual = ManuallyDrop::new(lease);
+                let lease_fl: *const PoolFreeList<'_> = ptr::from_ref(manual.freelist);
+
+                if ptr::eq(lease_fl, self_fl) {
+                    #[cfg(miri)]
+                    if self.freelist.slot_size > 0 {
+                        let byte_offset = (manual.slot_idx as usize) * self.freelist.slot_stride;
+                        // SAFETY: `manual.slot_idx < capacity` was uniquely owned by `lease`.
+                        let slot_ptr =
+                            unsafe { self.freelist.slots_base.as_ptr().add(byte_offset) };
+                        // SAFETY: Marks returned slot bytes as `Uninit` in Miri.
+                        unsafe {
+                            crate::sys::miri_mark_uninit(slot_ptr, self.freelist.slot_size);
+                        }
+                    }
+
+                    // SAFETY: `top < capacity` because at most `capacity` unique leases exist.
+                    let dst = unsafe { idx_base.add(top as usize) };
+                    // SAFETY: `dst` points to a valid `u32` slot within `free_indices[..capacity]`.
+                    unsafe {
+                        ptr::write(dst, manual.slot_idx);
+                    }
+                    top = top.wrapping_add(1);
+                } else {
+                    self.freelist.free_top.set(top);
+                    manual.freelist.return_slot(manual.slot_idx);
+                    top = self.freelist.free_top.get();
+                }
+
+                released = released.wrapping_add(1);
             }
         }
+
+        self.freelist.free_top.set(top);
         released
     }
 }

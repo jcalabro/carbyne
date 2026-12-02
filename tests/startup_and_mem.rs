@@ -62,13 +62,19 @@ fn verify_edge_case_frames() -> Result<(), i32> {
         check(res.argc() == 0 && res.env_count() == 0, 34)?;
     }
 
-    // 2. `argc == 0` frame (Linux < 5.18 empty-argv `execve` layout).
-    let mut frame0 = SyntheticStackFrame::<12>::new();
+    // 2. `argc == 0` frame (Linux < 5.18 empty-argv `execve` layout) + bare key before `KEY=VAL`.
+    let mut frame0 = SyntheticStackFrame::<14>::new();
     let az = frame0
         .build(
             0,
             &[],
-            &[c"COMPLEX=a=b=c", c"EMPTY_VAL=", c"BARE_KEY"],
+            &[
+                c"COMPLEX=a=b=c",
+                c"EMPTY_VAL=",
+                c"BARE_KEY",
+                c"SHADOW",
+                c"SHADOW=found",
+            ],
             &[
                 SyntheticAux::Int(AuxKey::PAGESZ, 16384),
                 SyntheticAux::Int(AuxKey::SECURE, 1),
@@ -79,10 +85,11 @@ fn verify_edge_case_frames() -> Result<(), i32> {
     check(az.argc() == 0, 35)?;
     check(az.arg(0).is_none(), 36)?;
 
-    check(az.env_count() == 3, 37)?;
+    check(az.env_count() == 5, 37)?;
     check(az.env(b"COMPLEX") == Some(b"a=b=c"), 38)?;
     check(az.env(b"EMPTY_VAL") == Some(b""), 39)?;
     check(az.env(b"BARE_KEY").is_none(), 40)?;
+    check(az.env(b"SHADOW") == Some(b"found"), 40)?;
     check(az.env(b"").is_none(), 41)?;
     check(az.env(b"COMPLEX=a").is_none(), 42)?;
 
@@ -297,6 +304,63 @@ fn verify_mem_routines() -> Result<(), i32> {
     let len1 = rcore::mem::c_str_len(long_c);
 
     check(len0 == 0 && len1 == long_c.count_bytes(), 87)?;
+
+    // Exhaustive chunk-boundary & unaligned-offset verification for `copy_nonoverlapping`,
+    // `copy_within` (forward & backward with 1..=17 byte overlaps), `fill`, and `compare`.
+    let mut a = [0u8; 96];
+    let mut b = [0u8; 96];
+
+    for len in [
+        0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 63, 64, 65,
+    ] {
+        for off in [0usize, 1, 3, 7, 15] {
+            for (i, byte) in a.iter_mut().enumerate() {
+                *byte = u8::try_from((i * 13 + len + off) & 0xff).unwrap_or(0);
+            }
+            rcore::mem::fill(&mut b, 0xee);
+            let copied_n =
+                rcore::mem::copy_nonoverlapping(&mut b[off..off + len], &a[off..off + len]);
+            check(copied_n == len, 88)?;
+            check(
+                rcore::mem::compare(&a[off..off + len], &b[off..off + len]) == 0,
+                89,
+            )?;
+
+            // Verify every mismatch position returns the exact unsigned byte difference.
+            if len > 0 {
+                for pos in [0usize, len / 2, len - 1] {
+                    let orig = b[off + pos];
+                    b[off + pos] = orig.wrapping_add(1);
+                    let expected = i32::from(a[off + pos]) - i32::from(b[off + pos]);
+                    check(
+                        rcore::mem::compare(&a[off..off + len], &b[off..off + len]) == expected,
+                        90,
+                    )?;
+                    b[off + pos] = orig;
+                }
+            }
+        }
+
+        // Overlapping backward & forward `copy_within` across 1, 7, 8, 15, 16, 17 byte shifts.
+        for shift in [1usize, 7, 8, 15, 16, 17] {
+            if len + shift <= a.len() {
+                for (i, byte) in a.iter_mut().enumerate() {
+                    *byte = u8::try_from((i * 29 + 3) & 0xff).unwrap_or(0);
+                }
+                let reference = a;
+                check(rcore::mem::copy_within(&mut a, 0, shift, len), 91)?;
+                for i in 0..len {
+                    check(a[shift + i] == reference[i], 92)?;
+                }
+
+                a = reference;
+                check(rcore::mem::copy_within(&mut a, shift, 0, len), 93)?;
+                for i in 0..len {
+                    check(a[i] == reference[shift + i], 94)?;
+                }
+            }
+        }
+    }
 
     Ok(())
 }

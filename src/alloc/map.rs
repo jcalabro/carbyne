@@ -250,29 +250,45 @@ impl MemoryMap {
             let ptr = imp::mmap_anonymous(usable_len, imp::PROT_READ | imp::PROT_WRITE, extra)
                 .map_err(MapError::Sys)?;
             (ptr, usable_len, ptr)
-        } else if guard_bytes == 0 && target_align <= config.page_size {
+        } else if guard_bytes == 0 && target_align <= 4096 {
             let ptr = imp::mmap_anonymous(usable_len, imp::PROT_READ | imp::PROT_WRITE, 0)
                 .map_err(MapError::Sys)?;
             (ptr, usable_len, ptr)
         } else {
-            let extra_align = target_align.saturating_sub(config.page_size);
+            // Linux guarantees at least 4 KiB alignment from `mmap`; over-reserve assuming 4 KiB
+            // even when `config.page_size` is larger so `lead_pad + usable_len + guard_bytes`
+            // never exceeds `reserve_len`.
+            let extra_align = target_align.saturating_sub(4096);
             let total_guards = guard_bytes.checked_mul(2).ok_or(MapError::InvalidConfig)?;
             let reserve_len = usable_len
                 .checked_add(total_guards)
                 .and_then(|n| n.checked_add(extra_align))
                 .ok_or(MapError::InvalidConfig)?;
+            if reserve_len > MAX_ALLOC_BYTES {
+                return Err(MapError::InvalidConfig);
+            }
 
             let raw = imp::mmap_anonymous(reserve_len, imp::PROT_NONE, 0).map_err(MapError::Sys)?;
-            let min_usable = raw
-                .as_ptr()
-                .addr()
+            let raw_addr = raw.as_ptr().addr();
+            let aligned_usable = raw_addr
                 .checked_add(guard_bytes)
-                .ok_or(MapError::InvalidConfig)?;
-            let aligned_usable =
-                round_up_pow2(min_usable, target_align).ok_or(MapError::InvalidConfig)?;
-            let lead_pad = aligned_usable - raw.as_ptr().addr();
+                .and_then(|min_usable| round_up_pow2(min_usable, target_align));
+            let Some(aligned_usable) = aligned_usable else {
+                // SAFETY: `raw` was just mapped for `reserve_len` bytes.
+                let _ = unsafe { imp::munmap_region(raw, reserve_len) };
+                return Err(MapError::InvalidConfig);
+            };
+            let lead_pad = aligned_usable - raw_addr;
+            let end_offset = lead_pad
+                .checked_add(usable_len)
+                .and_then(|n| n.checked_add(guard_bytes));
+            if end_offset.is_none_or(|end| end > reserve_len) {
+                // SAFETY: `raw` was just mapped for `reserve_len` bytes.
+                let _ = unsafe { imp::munmap_region(raw, reserve_len) };
+                return Err(MapError::InvalidConfig);
+            }
 
-            // SAFETY: `lead_pad + usable_len + guard_bytes <= reserve_len` within `raw`.
+            // SAFETY: `lead_pad + usable_len + guard_bytes <= reserve_len <= MAX_ALLOC_BYTES`.
             let usable_raw = unsafe { raw.as_ptr().add(lead_pad) };
             let Some(usable) = NonNull::new(usable_raw) else {
                 // SAFETY: `raw` was just mapped for `reserve_len` bytes.
@@ -293,7 +309,9 @@ impl MemoryMap {
             (raw, reserve_len, usable)
         };
 
-        if config.huge_pages == HugePagePolicy::Transparent {
+        if config.huge_pages == HugePagePolicy::Transparent
+            && usable_len >= Align::HUGE_2M.as_usize()
+        {
             // Best-effort: kernels compiled without THP or user-mode emulators may return `EINVAL`.
             // SAFETY: `MADV_HUGEPAGE` only provides a backing-page hint on owned `[usable_ptr..+usable_len]`.
             let _ = unsafe { imp::madvise_region(usable_ptr, usable_len, imp::MADV_HUGEPAGE) };
@@ -306,7 +324,7 @@ impl MemoryMap {
         }
 
         if config.prefault == PrefaultPolicy::PopulateWrite
-            && let Err(err) = Self::prefault_writable(usable_ptr, usable_len, config.page_size)
+            && let Err(err) = Self::prefault_writable(usable_ptr, usable_len)
         {
             // SAFETY: Unmap owned reservation on startup pre-fault failure (e.g. `ENOMEM`).
             let _ = unsafe { imp::munmap_region(raw_ptr, raw_len) };
@@ -336,7 +354,7 @@ impl MemoryMap {
 
     #[cfg(not(miri))]
     #[allow(unsafe_code)]
-    fn prefault_writable(ptr: NonNull<u8>, len: usize, page_size: usize) -> Result<(), Errno> {
+    fn prefault_writable(ptr: NonNull<u8>, len: usize) -> Result<(), Errno> {
         use crate::sys as imp;
 
         // Try synchronous kernel pre-faulting first (`MADV_POPULATE_WRITE`, Linux 5.14+).
@@ -345,8 +363,8 @@ impl MemoryMap {
             Ok(()) => Ok(()),
             Err(Errno::EINVAL | Errno::ENOSYS | Errno::EPERM | Errno::EOPNOTSUPP) => {
                 // Fallback for kernels < 5.14, user-mode emulators, or strict seccomp filters:
-                // write `0` once per base page so every PTE/PMD is faulted writable while
-                // preserving the all-zero virgin invariant.
+                // write `0` once per 4 KiB page (minimum Linux page size) so every PTE/PMD is
+                // faulted writable even if `config.page_size` exceeds the host OS page size.
                 let base = ptr.as_ptr();
                 let mut offset = 0usize;
 
@@ -357,7 +375,7 @@ impl MemoryMap {
                     unsafe {
                         core::ptr::write_volatile(page_ptr, 0u8);
                     }
-                    offset += page_size;
+                    offset += 4096;
                 }
 
                 Ok(())
@@ -375,12 +393,15 @@ impl MemoryMap {
         config: MapConfig,
     ) -> Result<Self, MapError> {
         // Mirror address-space overflow checks under Miri so invalid configs fail identically.
-        let extra_align = base_align.as_usize().saturating_sub(config.page_size);
+        let extra_align = base_align.as_usize().saturating_sub(4096);
         let total_guards = guard_bytes.checked_mul(2).ok_or(MapError::InvalidConfig)?;
-        let _reserve_len = usable_len
+        let reserve_len = usable_len
             .checked_add(total_guards)
             .and_then(|n| n.checked_add(extra_align))
             .ok_or(MapError::InvalidConfig)?;
+        if reserve_len > MAX_ALLOC_BYTES {
+            return Err(MapError::InvalidConfig);
+        }
 
         let usable_ptr = crate::sys::miri_map_zeroed(usable_len, base_align.as_usize())
             .map_err(MapError::Sys)?;

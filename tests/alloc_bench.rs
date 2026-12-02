@@ -440,6 +440,68 @@ fn bench_pool_throughput(args: &ProcessArgs, full: bool, out: &mut Writer) -> Re
     Ok(())
 }
 
+fn bench_mem_routines(args: &ProcessArgs, full: bool, out: &mut Writer) -> Result<(), i32> {
+    #[cfg(miri)]
+    let (buf_len, samples, iters) = (4096usize, 1usize, 2u64);
+    #[cfg(not(miri))]
+    let (buf_len, samples, iters) = if full {
+        (65_536usize, 32usize, 500u64)
+    } else {
+        (4096usize, 2usize, 8u64)
+    };
+
+    let mut map = MemoryMap::new(buf_len * 4, args).map_err(|_| 70)?;
+    let mut arena = map.arena();
+    let buf_a = arena.alloc_copied::<u8>(buf_len, 0x5a).map_err(|_| 71)?;
+    let buf_b = arena.alloc_copied::<u8>(buf_len, 0x5a).map_err(|_| 72)?;
+
+    let mut cmp_ns = [0u64; 32];
+    let mut move_back_ns = [0u64; 32];
+
+    for s in 0..samples {
+        let t0 = rcore::monotonic_nanos().map_err(|_| 73)?;
+        let mut acc = 0i32;
+        for _ in 0..iters {
+            acc = acc.wrapping_add(rcore::mem::compare(black_box(&*buf_a), black_box(&*buf_b)));
+        }
+        let _ = black_box(acc);
+        let t1 = rcore::monotonic_nanos().map_err(|_| 74)?;
+        cmp_ns[s] = t1.saturating_sub(t0) / iters;
+
+        let m0 = rcore::monotonic_nanos().map_err(|_| 75)?;
+        for _ in 0..iters {
+            let _ = black_box(rcore::mem::copy_within(
+                black_box(&mut *buf_a),
+                0,
+                1,
+                buf_len - 1,
+            ));
+        }
+        let m1 = rcore::monotonic_nanos().map_err(|_| 76)?;
+        move_back_ns[s] = m1.saturating_sub(m0) / iters;
+    }
+
+    if full {
+        report_hist(
+            out,
+            b"mem_compare_64kb          ",
+            &mut cmp_ns[..samples],
+            1,
+            b"ns",
+        );
+        report_hist(
+            out,
+            b"mem_move_backward_64kb    ",
+            &mut move_back_ns[..samples],
+            1,
+            b"ns",
+        );
+    }
+
+    map.unmap().map_err(|_| 77)?;
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     let full = is_full_mode(args);
     let mut out = Writer::new();
@@ -456,6 +518,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
 
     bench_arena_and_scratch(args, full, &mut out)?;
     bench_pool_throughput(args, full, &mut out)?;
+    bench_mem_routines(args, full, &mut out)?;
 
     if !full {
         out.push_bytes(b"alloc_bench ok\n");

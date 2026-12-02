@@ -254,8 +254,10 @@ impl<'a> StackArgs<'a> {
         }
 
         for entry in self.envs() {
-            if entry.key() == key {
-                return entry.value();
+            if let Some((k, v)) = entry.split_once_eq()
+                && k == key
+            {
+                return Some(v);
             }
         }
 

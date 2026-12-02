@@ -8,6 +8,38 @@
 #![allow(unsafe_code)]
 
 use core::ffi::CStr;
+use core::ptr;
+
+#[repr(C, packed)]
+struct Unaligned<T>(T);
+
+#[inline]
+const unsafe fn read_unaligned_u128(p: *const u8) -> u128 {
+    // SAFETY: Caller guarantees `p` is readable for 16 bytes; `Unaligned<u128>` has alignment 1.
+    unsafe { ptr::read(p.cast::<Unaligned<u128>>()) }.0
+}
+
+#[inline]
+const unsafe fn write_unaligned_u128(p: *mut u8, val: u128) {
+    // SAFETY: Caller guarantees `p` is writable for 16 bytes; `Unaligned<u128>` has alignment 1.
+    unsafe {
+        ptr::write(p.cast::<Unaligned<u128>>(), Unaligned(val));
+    }
+}
+
+#[inline]
+const unsafe fn read_unaligned_u64(p: *const u8) -> u64 {
+    // SAFETY: Caller guarantees `p` is readable for 8 bytes; `Unaligned<u64>` has alignment 1.
+    unsafe { ptr::read(p.cast::<Unaligned<u64>>()) }.0
+}
+
+#[inline]
+const unsafe fn write_unaligned_u64(p: *mut u8, val: u64) {
+    // SAFETY: Caller guarantees `p` is writable for 8 bytes; `Unaligned<u64>` has alignment 1.
+    unsafe {
+        ptr::write(p.cast::<Unaligned<u64>>(), Unaligned(val));
+    }
+}
 
 /// Copies `dst.len().min(src.len())` bytes from `src` to `dst` and returns the count copied.
 pub fn copy_nonoverlapping(dst: &mut [u8], src: &[u8]) -> usize {
@@ -68,7 +100,7 @@ pub fn c_str_len(s: &CStr) -> usize {
     unsafe { c_string_len(s.as_ptr().cast::<u8>()) }
 }
 
-/// Forward byte-by-byte copy used when `rep movsb` is unavailable (non-x86_64 or Miri).
+/// Forward chunked copy used when `rep movsb` is unavailable (non-x86_64 or Miri).
 ///
 /// # Safety
 ///
@@ -78,6 +110,44 @@ pub fn c_str_len(s: &CStr) -> usize {
 #[inline]
 unsafe fn copy_forward_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     let mut i = 0usize;
+
+    while n.wrapping_sub(i) >= 16 {
+        // SAFETY: `i + 16 <= n` within `[src..src+n]`.
+        let s_ptr = unsafe { src.add(i) };
+        // SAFETY: `s_ptr` is readable for 16 bytes; forward order preserves uncopied source bytes.
+        let chunk = unsafe { read_unaligned_u128(s_ptr) };
+
+        // SAFETY: `i + 16 <= n` within `[dst..dst+n]`.
+        let d_ptr = unsafe { dst.add(i) };
+        // SAFETY: `d_ptr` is writable for 16 bytes.
+        unsafe {
+            write_unaligned_u128(d_ptr, chunk);
+        }
+
+        #[cfg(not(miri))]
+        // SAFETY: Empty asm acts purely as a loop-idiom optimization barrier.
+        unsafe {
+            core::arch::asm!("", options(nomem, nostack, preserves_flags));
+        }
+
+        i = i.wrapping_add(16);
+    }
+
+    if n.wrapping_sub(i) >= 8 {
+        // SAFETY: `i + 8 <= n` within `[src..src+n]`.
+        let s_ptr = unsafe { src.add(i) };
+        // SAFETY: `s_ptr` is readable for 8 bytes.
+        let word = unsafe { read_unaligned_u64(s_ptr) };
+
+        // SAFETY: `i + 8 <= n` within `[dst..dst+n]`.
+        let d_ptr = unsafe { dst.add(i) };
+        // SAFETY: `d_ptr` is writable for 8 bytes.
+        unsafe {
+            write_unaligned_u64(d_ptr, word);
+        }
+
+        i = i.wrapping_add(8);
+    }
 
     while i < n {
         // SAFETY: `i < n` within `[src..src+n]`.
@@ -98,7 +168,7 @@ unsafe fn copy_forward_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 
             core::arch::asm!("", options(nomem, nostack, preserves_flags));
         }
 
-        i += 1;
+        i = i.wrapping_add(1);
     }
 
     dst
@@ -149,7 +219,7 @@ unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *
 /// for writes of `n` bytes.
 #[inline(never)]
 unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    if n == 0 || core::ptr::eq(dst.cast_const(), src) {
+    if n == 0 || ptr::eq(dst.cast_const(), src) {
         return dst;
     }
 
@@ -159,13 +229,51 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
     let src_addr = src.addr();
 
     if dst_addr > src_addr && dst_addr - src_addr < n {
-        // Copy backwards in Rust rather than setting `RFLAGS.DF = 1` (`std`), because
-        // `DF = 1` violates the System V ABI if an asynchronous signal handler runs
-        // before `cld`, and backward `rep movsb` is microcode-slow on modern CPUs.
+        // Copy backwards in 16-byte / 8-byte chunks rather than setting `RFLAGS.DF = 1` (`std`),
+        // which violates SysV ABI on async signals and is microcode-slow. Reading `[src+i..+16]`
+        // before writing `[dst+i..+16]` with `dst > src` preserves all uncopied bytes `< src + i`.
         let mut i = n;
 
+        while i >= 16 {
+            i = i.wrapping_sub(16);
+
+            // SAFETY: `i + 16 <= n` within `[src..src+n]`.
+            let s_ptr = unsafe { src.add(i) };
+            // SAFETY: Backward order preserves uncopied source bytes.
+            let chunk = unsafe { read_unaligned_u128(s_ptr) };
+
+            // SAFETY: `i + 16 <= n` within `[dst..dst+n]`.
+            let d_ptr = unsafe { dst.add(i) };
+            // SAFETY: `d_ptr` is writable for 16 bytes.
+            unsafe {
+                write_unaligned_u128(d_ptr, chunk);
+            }
+
+            #[cfg(not(miri))]
+            // SAFETY: Empty asm prevents LLVM from lowering this loop into `memmove`.
+            unsafe {
+                core::arch::asm!("", options(nomem, nostack, preserves_flags));
+            }
+        }
+
+        if i >= 8 {
+            i = i.wrapping_sub(8);
+
+            // SAFETY: `i + 8 <= n` within `[src..src+n]`.
+            let s_ptr = unsafe { src.add(i) };
+            // SAFETY: Backward order preserves uncopied source bytes.
+            let word = unsafe { read_unaligned_u64(s_ptr) };
+
+            // SAFETY: `i + 8 <= n` within `[dst..dst+n]`.
+            let d_ptr = unsafe { dst.add(i) };
+            // SAFETY: `d_ptr` is writable for 8 bytes.
+            unsafe {
+                write_unaligned_u64(d_ptr, word);
+            }
+        }
+
         while i > 0 {
-            i -= 1;
+            i = i.wrapping_sub(1);
 
             // SAFETY: `i < n` within `[src..src+n]`.
             let s_ptr = unsafe { src.add(i) };
@@ -231,7 +339,37 @@ unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
 
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     {
+        let splat16 = u128::from_ne_bytes([byte; 16]);
         let mut i = 0usize;
+
+        while n.wrapping_sub(i) >= 16 {
+            // SAFETY: `i + 16 <= n` within `[dst..dst+n]`.
+            let d_ptr = unsafe { dst.add(i) };
+            // SAFETY: `d_ptr` is writable for 16 bytes.
+            unsafe {
+                write_unaligned_u128(d_ptr, splat16);
+            }
+
+            #[cfg(not(miri))]
+            // SAFETY: Empty asm prevents LLVM from lowering this loop into `memset`.
+            unsafe {
+                core::arch::asm!("", options(nomem, nostack, preserves_flags));
+            }
+
+            i = i.wrapping_add(16);
+        }
+
+        if n.wrapping_sub(i) >= 8 {
+            let splat8 = u64::from_ne_bytes([byte; 8]);
+            // SAFETY: `i + 8 <= n` within `[dst..dst+n]`.
+            let d_ptr = unsafe { dst.add(i) };
+            // SAFETY: `d_ptr` is writable for 8 bytes.
+            unsafe {
+                write_unaligned_u64(d_ptr, splat8);
+            }
+
+            i = i.wrapping_add(8);
+        }
 
         while i < n {
             // SAFETY: `i < n` within `[dst..dst+n]`.
@@ -247,7 +385,7 @@ unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));
             }
 
-            i += 1;
+            i = i.wrapping_add(1);
         }
 
         dst
@@ -263,6 +401,64 @@ unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
 #[inline(never)]
 unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     let mut i = 0usize;
+
+    while n.wrapping_sub(i) >= 16 {
+        // SAFETY: `i + 16 <= n` within `[s1..s1+n]`.
+        let p1 = unsafe { s1.add(i) };
+        // SAFETY: `p1` is readable for 16 bytes.
+        let w1 = unsafe { read_unaligned_u128(p1) };
+
+        // SAFETY: `i + 16 <= n` within `[s2..s2+n]`.
+        let p2 = unsafe { s2.add(i) };
+        // SAFETY: `p2` is readable for 16 bytes.
+        let w2 = unsafe { read_unaligned_u128(p2) };
+
+        if w1 != w2 {
+            let diff = w1 ^ w2;
+            #[cfg(target_endian = "little")]
+            let shift = diff.trailing_zeros() & !7;
+            #[cfg(target_endian = "big")]
+            let shift = 120 - (diff.leading_zeros() & !7);
+
+            let b1 = u8::try_from((w1 >> shift) & 0xff).unwrap_or(0);
+            let b2 = u8::try_from((w2 >> shift) & 0xff).unwrap_or(0);
+            return i32::from(b1) - i32::from(b2);
+        }
+
+        #[cfg(not(miri))]
+        // SAFETY: Empty asm prevents LLVM from lowering this loop into `memcmp`/`bcmp`.
+        unsafe {
+            core::arch::asm!("", options(nomem, nostack, preserves_flags));
+        }
+
+        i = i.wrapping_add(16);
+    }
+
+    if n.wrapping_sub(i) >= 8 {
+        // SAFETY: `i + 8 <= n` within `[s1..s1+n]`.
+        let p1 = unsafe { s1.add(i) };
+        // SAFETY: `p1` is readable for 8 bytes.
+        let w1 = unsafe { read_unaligned_u64(p1) };
+
+        // SAFETY: `i + 8 <= n` within `[s2..s2+n]`.
+        let p2 = unsafe { s2.add(i) };
+        // SAFETY: `p2` is readable for 8 bytes.
+        let w2 = unsafe { read_unaligned_u64(p2) };
+
+        if w1 != w2 {
+            let diff = w1 ^ w2;
+            #[cfg(target_endian = "little")]
+            let shift = diff.trailing_zeros() & !7;
+            #[cfg(target_endian = "big")]
+            let shift = 56 - (diff.leading_zeros() & !7);
+
+            let b1 = u8::try_from((w1 >> shift) & 0xff).unwrap_or(0);
+            let b2 = u8::try_from((w2 >> shift) & 0xff).unwrap_or(0);
+            return i32::from(b1) - i32::from(b2);
+        }
+
+        i = i.wrapping_add(8);
+    }
 
     while i < n {
         // SAFETY: `i < n` within `[s1..s1+n]`.
@@ -286,7 +482,7 @@ unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
             core::arch::asm!("", options(nomem, nostack, preserves_flags));
         }
 
-        i += 1;
+        i = i.wrapping_add(1);
     }
 
     0

@@ -175,10 +175,11 @@ impl<'a> Arena<'a> {
     #[must_use]
     #[allow(unsafe_code)]
     pub const fn checkpoint(&mut self) -> Arena<'_> {
+        let virgin = self.is_virgin_zeroed;
         self.is_virgin_zeroed = false;
 
         #[cfg(miri)]
-        if !self.rest.is_empty() {
+        if !virgin && !self.rest.is_empty() {
             // SAFETY: `&mut self` holds unique mutable ownership over `self.rest`.
             unsafe {
                 crate::sys::miri_mark_uninit(self.rest.as_mut_ptr().cast::<u8>(), self.rest.len());
@@ -188,7 +189,7 @@ impl<'a> Arena<'a> {
         Arena {
             rest: self.rest,
             base_align: self.base_align,
-            is_virgin_zeroed: false,
+            is_virgin_zeroed: virgin,
         }
     }
 
@@ -251,15 +252,7 @@ impl<'a> Arena<'a> {
     ) -> Result<&'a mut [T], AllocError> {
         let uninit = self.alloc_uninit_aligned::<T>(count, align)?;
 
-        if size_of::<T>() == 1 && count > 0 {
-            let byte_ptr = (&raw const value).cast::<u8>();
-            // SAFETY: `size_of::<T>() == 1` and `T: Copy` implies a single initialized byte (no padding).
-            let fill_byte = unsafe { *byte_ptr };
-            // SAFETY: `uninit` covers `count` writable bytes.
-            unsafe {
-                ptr::write_bytes(uninit.as_mut_ptr().cast::<u8>(), fill_byte, count);
-            }
-        } else if size_of::<T>() > 0 {
+        if size_of::<T>() > 0 {
             for slot in &mut *uninit {
                 let _ = slot.write(value);
             }
@@ -341,6 +334,7 @@ impl<'a> Arena<'a> {
     }
 
     /// Internal byte carver used by `Arena` and `Pool`; leaves `self` unchanged on `Err`.
+    #[inline]
     pub(crate) fn split_raw(
         &mut self,
         byte_len: usize,
@@ -354,9 +348,7 @@ impl<'a> Arena<'a> {
         }
 
         let base_addr = self.rest.as_ptr().addr();
-        let aligned_addr =
-            round_up_pow2(base_addr, align.as_usize()).ok_or(AllocError::LayoutOverflow)?;
-        let pad = aligned_addr - base_addr;
+        let pad = base_addr.wrapping_neg() & (align.as_usize() - 1);
         let needed = pad
             .checked_add(byte_len)
             .ok_or(AllocError::LayoutOverflow)?;

@@ -115,6 +115,33 @@ fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
     check(map_b.alignment() >= Align::PAGE_64K, 21)?;
     check(map_b.capacity() >= 100_000, 22)?;
 
+    // Over-configured `page_size` larger than host 4 KiB pages must still honor alignment
+    // both with `GuardPolicy::None` and with `GuardPolicy::Pages(1)` + higher `min_align`.
+    let mut cfg_64k_unguarded = MapConfig::for_page_size(65_536);
+    cfg_64k_unguarded.guard = GuardPolicy::None;
+    cfg_64k_unguarded.huge_pages = HugePagePolicy::None;
+    let mut map_c = MemoryMap::with_config(65_536, cfg_64k_unguarded).map_err(|_| 201)?;
+    check(map_c.alignment() == Align::PAGE_64K, 202)?;
+    {
+        let mut c = map_c.arena();
+        let sc = c.alloc_zeroed::<u8>(65_536).map_err(|_| 203)?;
+        check(sc.as_ptr().addr().is_multiple_of(65_536), 204)?;
+    }
+    map_c.unmap().map_err(|_| 205)?;
+
+    let mut cfg_64k_128k = MapConfig::for_page_size(65_536);
+    cfg_64k_128k.guard = GuardPolicy::Pages(1);
+    cfg_64k_128k.huge_pages = HugePagePolicy::None;
+    cfg_64k_128k.min_align = Align::new(131_072).ok_or(206)?;
+    let mut map_d = MemoryMap::with_config(65_536, cfg_64k_128k).map_err(|_| 207)?;
+    check(map_d.alignment().as_usize() == 131_072, 208)?;
+    {
+        let mut d = map_d.arena();
+        let sd = d.alloc_zeroed::<u8>(65_536).map_err(|_| 209)?;
+        check(sd.as_ptr().addr().is_multiple_of(131_072), 210)?;
+    }
+    map_d.unmap().map_err(|_| 211)?;
+
     {
         let mut a = map_a.arena();
         let mut b = map_b.arena();
@@ -170,6 +197,30 @@ fn test_zero_page_faults_and_root_reuse(args: &ProcessArgs) -> Result<(), i32> {
     }
 
     map.unmap().map_err(|_| 44)?;
+
+    // First checkpoint of a virgin arena preserves `is_virgin_zeroed`, while the parent and
+    // any subsequent checkpoint clear it.
+    let mut virgin_map = MemoryMap::new(65_536, args).map_err(|_| 212)?;
+    {
+        let mut root = virgin_map.arena();
+        check(root.is_virgin_zeroed(), 213)?;
+        {
+            let mut cp1 = root.checkpoint();
+            check(cp1.is_virgin_zeroed(), 214)?;
+            let buf = cp1.alloc_zeroed::<u64>(64).map_err(|_| 215)?;
+            check(buf.iter().all(|&w| w == 0), 216)?;
+            buf[0] = 0x55aa;
+        }
+        check(!root.is_virgin_zeroed(), 217)?;
+        {
+            let mut cp2 = root.checkpoint();
+            check(!cp2.is_virgin_zeroed(), 218)?;
+            let buf = cp2.alloc_zeroed::<u64>(64).map_err(|_| 219)?;
+            check(buf[0] == 0, 220)?;
+        }
+    }
+    virgin_map.unmap().map_err(|_| 221)?;
+
     Ok(())
 }
 
@@ -241,6 +292,18 @@ fn test_zst_and_empty_slices(args: &ProcessArgs) -> Result<(), i32> {
         arena.alloc_zeroed::<u8>(1).err() == Some(AllocError::OutOfMemory),
         76,
     )?;
+
+    // Copying 1-byte `MaybeUninit<u8>::uninit()` must never read uninitialized bytes (Miri UB check).
+    let mut uninit_map = MemoryMap::new(4096, args).map_err(|_| 222)?;
+    {
+        let mut u_arena = uninit_map.arena();
+        let uninit_bytes = u_arena
+            .alloc_copied::<MaybeUninit<u8>>(32, MaybeUninit::uninit())
+            .map_err(|_| 223)?;
+        check(uninit_bytes.len() == 32, 224)?;
+        let _ = uninit_bytes[0].write(0x42);
+    }
+    uninit_map.unmap().map_err(|_| 225)?;
 
     Ok(())
 }
@@ -336,6 +399,35 @@ fn test_pool_drop_reentrancy_and_rollback(args: &ProcessArgs) -> Result<(), i32>
     check(stolen.is_some() && pool.in_use() == 1, 96)?;
     drop(stolen);
     check(pool.available() == 6, 97)?;
+
+    // Verify cold-start sequential batch order, LIFO hot reuse, and foreign-pool `release_batch`.
+    let pool_a = arena.carve_pool::<u64>(8).map_err(|_| 226)?;
+    let pool_b = arena.carve_pool::<u64>(8).map_err(|_| 227)?;
+    let mut cold_batch: [Option<Lease<'_, u64>>; 4] = [const { None }; 4];
+    check(pool_a.acquire_zeroed(&mut cold_batch) == 4, 228)?;
+    let a0 = (&raw const **cold_batch[0].as_ref().ok_or(229)?).addr();
+    let a1 = (&raw const **cold_batch[1].as_ref().ok_or(229)?).addr();
+    let a2 = (&raw const **cold_batch[2].as_ref().ok_or(229)?).addr();
+    let a3 = (&raw const **cold_batch[3].as_ref().ok_or(229)?).addr();
+    check(a1 == a0 + 8 && a2 == a1 + 8 && a3 == a2 + 8, 230)?;
+
+    // Mix leases from `pool_a` and `pool_b` into one slice and release through `pool_a`.
+    let b0 = pool_b.acquire_one(77).ok_or(231)?;
+    let mut mixed: [Option<Lease<'_, u64>>; 3] =
+        [cold_batch[0].take(), Some(b0), cold_batch[2].take()];
+    check(pool_a.release_batch(&mut mixed) == 3, 232)?;
+    check(pool_b.available() == 8, 233)?;
+    check(pool_a.available() == 6, 234)?;
+
+    // Next batch acquire must reuse LIFO: `a2` then `a0`.
+    let mut hot_batch: [Option<Lease<'_, u64>>; 2] = [const { None }; 2];
+    check(pool_a.acquire_copied(&mut hot_batch, 99) == 2, 235)?;
+    let h0 = (&raw const **hot_batch[0].as_ref().ok_or(236)?).addr();
+    let h1 = (&raw const **hot_batch[1].as_ref().ok_or(236)?).addr();
+    check(h0 == a2 && h1 == a0, 237)?;
+    let _ = pool_a.release_batch(&mut hot_batch);
+    let _ = pool_a.release_batch(&mut cold_batch);
+    check(pool_a.available() == 8, 238)?;
 
     Ok(())
 }
