@@ -1,0 +1,671 @@
+use core::fmt;
+use core::mem::{self, MaybeUninit};
+use core::num::NonZeroU32;
+use core::ptr;
+
+use crate::alloc::{Align, AllocError, Arena};
+
+use super::{CapError, FullError};
+
+const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
+
+/// 64-bit ABA-safe generational handle for [`SlotMap`].
+///
+/// Fits directly in an `io_uring` `sqe.user_data: u64`. Because `generation` is a `NonZeroU32`
+/// (always odd for live entries), `Option<SlotKey>` is also 8 bytes via niche optimization.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlotKey {
+    index: u32,
+    generation: NonZeroU32,
+}
+
+const _: () = {
+    assert!(size_of::<SlotKey>() == 8);
+    assert!(size_of::<Option<SlotKey>>() == 8);
+};
+
+impl fmt::Debug for SlotKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotKey")
+            .field("index", &self.index)
+            .field("generation", &self.generation.get())
+            .finish()
+    }
+}
+
+impl SlotKey {
+    #[must_use]
+    #[inline]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn generation(self) -> NonZeroU32 {
+        self.generation
+    }
+
+    /// Encodes this handle into a raw 64-bit integer (`generation << 32 | index`).
+    #[must_use]
+    #[inline]
+    pub const fn to_u64(self) -> u64 {
+        ((self.generation.get() as u64) << 32) | (self.index as u64)
+    }
+
+    /// Decodes a raw 64-bit integer into a `SlotKey`, rejecting zero or even (non-live) generations.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        let gen_raw = (raw >> 32) as u32;
+        if (gen_raw & 1) == 0 {
+            return None;
+        }
+        let Some(generation) = NonZeroU32::new(gen_raw) else {
+            return None;
+        };
+        Some(Self {
+            index: raw as u32,
+            generation,
+        })
+    }
+}
+
+/// Returned by [`SlotMap::get_disjoint_mut`] when a key is stale/invalid or duplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DisjointError {
+    InvalidKey,
+    DuplicateKey,
+}
+
+/// Fixed-capacity generational arena with `O(1)` lazy startup, cache-hot LIFO reuse,
+/// and ABA-safe 64-bit [`SlotKey`] handles.
+pub struct SlotMap<'a, V> {
+    gens: &'a mut [MaybeUninit<u32>],
+    values: &'a mut [MaybeUninit<V>],
+    free_stack: &'a mut [MaybeUninit<u32>],
+    bump_next: u32,
+    free_top: u32,
+    len: u32,
+}
+
+impl<V> fmt::Debug for SlotMap<'_, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotMap")
+            .field("len", &self.len)
+            .field("capacity", &self.capacity())
+            .field("high_water", &self.bump_next)
+            .finish()
+    }
+}
+
+impl<V> Drop for SlotMap<'_, V> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl<'a, V> SlotMap<'a, V> {
+    /// Carves a `SlotMap` with room for `capacity` entries from `arena` in `O(1)` (0 bytes written).
+    /// Leaves `arena` unmodified on failure.
+    pub fn new_in(arena: &mut Arena<'a>, capacity: u32) -> Result<Self, AllocError> {
+        let cap = capacity as usize;
+        let u32_bytes = checked_bytes::<u32>(cap)?;
+        let val_bytes = checked_bytes::<V>(cap)?;
+
+        arena.ensure_chunks_fit(&[
+            (u32_bytes, Align::of::<u32>()),
+            (val_bytes, Align::of::<V>()),
+            (u32_bytes, Align::of::<u32>()),
+        ])?;
+
+        let gens = arena.alloc_uninit::<u32>(cap)?;
+        let values = arena.alloc_uninit::<V>(cap)?;
+        let free_stack = arena.alloc_uninit::<u32>(cap)?;
+
+        Ok(Self {
+            gens,
+            values,
+            free_stack,
+            bump_next: 0,
+            free_top: 0,
+            len: 0,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> u32 {
+        self.len
+    }
+
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn capacity(&self) -> u32 {
+        self.gens.len() as u32
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn remaining(&self) -> u32 {
+        self.capacity() - self.len
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_full(&self) -> bool {
+        self.len == self.capacity()
+    }
+
+    #[must_use]
+    #[inline]
+    #[allow(unsafe_code)]
+    pub const fn contains_key(&self, key: SlotKey) -> bool {
+        if key.index >= self.bump_next {
+            return false;
+        }
+        // SAFETY: `key.index < self.bump_next <= self.gens.len()`.
+        let gen_ptr = unsafe { self.gens.as_ptr().add(key.index as usize) };
+        // SAFETY: All `gens[0..self.bump_next]` are initialized.
+        let cur_gen = unsafe { *gen_ptr.cast::<u32>() };
+        cur_gen == key.generation.get()
+    }
+
+    /// Inserts `value`, returning its ABA-safe [`SlotKey`], or `FullError(value)` if full.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn try_insert(&mut self, value: V) -> Result<SlotKey, FullError<V>> {
+        if self.len == self.capacity() {
+            return Err(FullError(value));
+        }
+
+        let (idx, gen_nz) = self.acquire_slot_index();
+        // SAFETY: `idx < self.values.len()`.
+        let val_ptr = unsafe { self.values.as_mut_ptr().add(idx as usize) };
+        // SAFETY: `val_ptr` points to an uninitialized slot in `self.values`.
+        let _ = unsafe { (*val_ptr).write(value) };
+        self.len += 1;
+
+        Ok(SlotKey {
+            index: idx,
+            generation: gen_nz,
+        })
+    }
+
+    /// All-or-nothing batch insert of `keys_out.len()` elements generated by `init(i)`.
+    #[allow(unsafe_code)]
+    pub fn insert_batch_with<'b, F>(
+        &mut self,
+        keys_out: &'b mut [MaybeUninit<SlotKey>],
+        mut init: F,
+    ) -> Result<&'b mut [SlotKey], CapError>
+    where
+        F: FnMut(usize) -> V,
+    {
+        let Ok(count_u32) = u32::try_from(keys_out.len()) else {
+            return Err(CapError);
+        };
+        if count_u32 > self.remaining() {
+            return Err(CapError);
+        }
+
+        let from_free = count_u32.min(self.free_top) as usize;
+        let total = keys_out.len();
+        let gens_base = self.gens.as_mut_ptr();
+        let vals_base = self.values.as_mut_ptr();
+        let free_base = self.free_stack.as_ptr();
+        let out_base = keys_out.as_mut_ptr();
+
+        // Phase 1: Reuse cache-hot freed slots from LIFO stack without per-item branch.
+        let mut i = 0usize;
+        let mut top = self.free_top as usize;
+        while i < from_free {
+            let val = init(i);
+            top -= 1;
+            // SAFETY: `top < self.free_stack.len()` and holds an initialized index.
+            let free_ptr = unsafe { free_base.add(top) };
+            // SAFETY: `free_stack[top]` was initialized on remove.
+            let idx = unsafe { *free_ptr.cast::<u32>() };
+            // SAFETY: `idx < self.bump_next <= self.gens.len()`.
+            let gen_ptr = unsafe { gens_base.add(idx as usize) };
+            // SAFETY: `gens[idx]` was initialized when previously allocated.
+            let prev_gen = unsafe { *gen_ptr.cast::<u32>() };
+            let next_gen = prev_gen.wrapping_add(1);
+            // SAFETY: `gen_ptr` is valid within `self.gens`.
+            let _ = unsafe { (*gen_ptr).write(next_gen) };
+            // SAFETY: `idx < self.values.len()`.
+            let val_ptr = unsafe { vals_base.add(idx as usize) };
+            // SAFETY: `val_ptr` points to an uninitialized slot in `self.values`.
+            let _ = unsafe { (*val_ptr).write(val) };
+
+            let key = SlotKey {
+                index: idx,
+                generation: NonZeroU32::new(next_gen).unwrap_or(NonZeroU32::MIN),
+            };
+            // SAFETY: `i < keys_out.len()`.
+            let out_ptr = unsafe { out_base.add(i) };
+            // SAFETY: `out_ptr` is valid within `keys_out`.
+            let _ = unsafe { (*out_ptr).write(key) };
+            i += 1;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.free_top = top as u32;
+        }
+
+        // Phase 2: Bump-allocate remaining fresh slots sequentially without per-item branch.
+        let mut bump = self.bump_next;
+        while i < total {
+            let val = init(i);
+            let idx = bump;
+            bump += 1;
+            // SAFETY: `idx < self.gens.len()`.
+            let gen_ptr = unsafe { gens_base.add(idx as usize) };
+            // SAFETY: `gen_ptr` is valid within `self.gens`.
+            let _ = unsafe { (*gen_ptr).write(1u32) };
+            // SAFETY: `idx < self.values.len()`.
+            let val_ptr = unsafe { vals_base.add(idx as usize) };
+            // SAFETY: `val_ptr` points to an uninitialized slot in `self.values`.
+            let _ = unsafe { (*val_ptr).write(val) };
+
+            let key = SlotKey {
+                index: idx,
+                generation: NonZeroU32::MIN,
+            };
+            // SAFETY: `i < keys_out.len()`.
+            let out_ptr = unsafe { out_base.add(i) };
+            // SAFETY: `out_ptr` is valid within `keys_out`.
+            let _ = unsafe { (*out_ptr).write(key) };
+            i += 1;
+        }
+        self.bump_next = bump;
+        self.len += count_u32;
+
+        // SAFETY: All `keys_out.len()` entries have been initialized.
+        Ok(unsafe { core::slice::from_raw_parts_mut(out_base.cast::<SlotKey>(), total) })
+    }
+
+    /// Returns a shared reference to the value for `key`, or `None` if stale/absent.
+    #[must_use]
+    #[inline]
+    #[allow(unsafe_code)]
+    pub const fn get(&self, key: SlotKey) -> Option<&V> {
+        if !self.contains_key(key) {
+            return None;
+        }
+        // SAFETY: `key.index < self.bump_next <= self.values.len()`.
+        let val_ptr = unsafe { self.values.as_ptr().add(key.index as usize) };
+        // SAFETY: `contains_key` proved `gens[idx]` is odd and matches `key.generation`, so initialized.
+        Some(unsafe { &*val_ptr.cast::<V>() })
+    }
+
+    /// Returns a mutable reference to the value for `key`, or `None` if stale/absent.
+    #[must_use]
+    #[inline]
+    #[allow(unsafe_code)]
+    pub const fn get_mut(&mut self, key: SlotKey) -> Option<&mut V> {
+        if !self.contains_key(key) {
+            return None;
+        }
+        // SAFETY: `key.index < self.bump_next <= self.values.len()`.
+        let val_ptr = unsafe { self.values.as_mut_ptr().add(key.index as usize) };
+        // SAFETY: `contains_key` proved `values[idx]` is live and uniquely borrowed via `&mut self`.
+        Some(unsafe { &mut *val_ptr.cast::<V>() })
+    }
+
+    /// Simultaneously borrows `N` distinct live slots mutably.
+    #[allow(unsafe_code)]
+    pub fn get_disjoint_mut<const N: usize>(
+        &mut self,
+        keys: [SlotKey; N],
+    ) -> Result<[&mut V; N], DisjointError> {
+        let mut i = 0usize;
+        while i < N {
+            // SAFETY: `i < N`.
+            let ki_ptr = unsafe { keys.as_ptr().add(i) };
+            // SAFETY: `ki_ptr` points to element `i` of `keys`.
+            let ki = unsafe { *ki_ptr };
+            if !self.contains_key(ki) {
+                return Err(DisjointError::InvalidKey);
+            }
+            i += 1;
+        }
+
+        let mut i = 0usize;
+        while i < N {
+            // SAFETY: `i < N`.
+            let ki_ptr = unsafe { keys.as_ptr().add(i) };
+            // SAFETY: `ki_ptr` points to element `i` of `keys`.
+            let ki = unsafe { *ki_ptr };
+            let mut j = i + 1;
+            while j < N {
+                // SAFETY: `j < N`.
+                let other_ptr = unsafe { keys.as_ptr().add(j) };
+                // SAFETY: `other_ptr` points to element `j` of `keys`.
+                let other_key = unsafe { *other_ptr };
+                if ki.index == other_key.index {
+                    return Err(DisjointError::DuplicateKey);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+
+        let base = self.values.as_mut_ptr();
+        let mut out = [const { MaybeUninit::<&mut V>::uninit() }; N];
+        let mut k = 0usize;
+        while k < N {
+            // SAFETY: `k < N`.
+            let key_ptr = unsafe { keys.as_ptr().add(k) };
+            // SAFETY: `key_ptr` points to element `k` of `keys`.
+            let key = unsafe { *key_ptr };
+            // SAFETY: `key.index < self.bump_next <= self.values.len()`, pairwise distinct from all other `keys`.
+            let slot_ptr = unsafe { base.add(key.index as usize) };
+            // SAFETY: `slot_ptr` is initialized and disjoint from all other slots in `keys`.
+            let ref_mut = unsafe { &mut *slot_ptr.cast::<V>() };
+            // SAFETY: `k < N`.
+            let dst = unsafe { out.as_mut_ptr().add(k) };
+            // SAFETY: `dst` is valid within `out`.
+            let _ = unsafe { (*dst).write(ref_mut) };
+            k += 1;
+        }
+
+        // SAFETY: All `N` elements of `out` were initialized above.
+        Ok(unsafe { out.as_ptr().cast::<[&mut V; N]>().read() })
+    }
+
+    /// Removes and returns the value for `key`, or `None` if stale/absent.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn remove(&mut self, key: SlotKey) -> Option<V> {
+        if !self.contains_key(key) {
+            return None;
+        }
+
+        let idx = key.index;
+        let next_gen = key.generation.get().wrapping_add(1);
+        // SAFETY: `idx < self.bump_next <= self.gens.len()`.
+        let gen_ptr = unsafe { self.gens.as_mut_ptr().add(idx as usize) };
+        // SAFETY: `gen_ptr` is valid within `self.gens`.
+        let _ = unsafe { (*gen_ptr).write(next_gen) };
+
+        // SAFETY: `idx < self.values.len()`.
+        let val_ptr = unsafe { self.values.as_mut_ptr().add(idx as usize) };
+        // SAFETY: `contains_key` proved `values[idx]` was live; we now move it out.
+        let val = unsafe { ptr::read(val_ptr.cast::<V>()) };
+        Self::poison_value(val_ptr);
+
+        let top = self.free_top as usize;
+        // SAFETY: `self.free_top < self.free_stack.len()` because at most `capacity` slots exist.
+        let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
+        // SAFETY: `free_ptr` is valid within `self.free_stack`.
+        let _ = unsafe { (*free_ptr).write(idx) };
+        self.free_top += 1;
+        self.len -= 1;
+
+        Some(val)
+    }
+
+    /// Batch-removes a slice of keys, dropping live values and returning the count removed.
+    #[inline]
+    pub fn remove_batch(&mut self, keys: &[SlotKey]) -> usize {
+        let mut removed = 0usize;
+        for &key in keys {
+            if self.remove(key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Drops all live values and resets the map to empty.
+    #[allow(unsafe_code)]
+    pub fn clear(&mut self) {
+        let high = self.bump_next as usize;
+        if high > 0 {
+            let mut i = 0usize;
+            while i < high {
+                // SAFETY: `i < high <= self.gens.len()`.
+                let gen_ptr = unsafe { self.gens.as_ptr().add(i) };
+                // SAFETY: `0..high` generations are initialized.
+                let g = unsafe { *gen_ptr.cast::<u32>() };
+                if (g & 1) != 0 {
+                    // SAFETY: `i < high <= self.values.len()`.
+                    let val_ptr = unsafe { self.values.as_mut_ptr().add(i) };
+                    if mem::needs_drop::<V>() {
+                        // SAFETY: Odd generation proves `values[i]` is initialized.
+                        unsafe {
+                            ptr::drop_in_place(val_ptr.cast::<V>());
+                        }
+                    }
+                    Self::poison_value(val_ptr);
+                }
+                i += 1;
+            }
+        }
+
+        self.bump_next = 0;
+        self.free_top = 0;
+        self.len = 0;
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn iter(&self) -> SlotMapIter<'_, V> {
+        SlotMapIter {
+            gens: self.gens,
+            values: self.values,
+            idx: 0,
+            high_water: self.bump_next as usize,
+            remaining: self.len as usize,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn iter_mut(&mut self) -> SlotMapIterMut<'_, V> {
+        SlotMapIterMut {
+            gens: self.gens,
+            values: self.values,
+            idx: 0,
+            high_water: self.bump_next as usize,
+            remaining: self.len as usize,
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    fn acquire_slot_index(&mut self) -> (u32, NonZeroU32) {
+        if self.free_top > 0 {
+            self.free_top -= 1;
+            // SAFETY: `self.free_top < self.free_stack.len()` and holds an initialized index.
+            let free_ptr = unsafe { self.free_stack.as_ptr().add(self.free_top as usize) };
+            // SAFETY: `free_stack[self.free_top]` was initialized when pushed on remove.
+            let idx = unsafe { *free_ptr.cast::<u32>() };
+            // SAFETY: `idx < self.bump_next <= self.gens.len()`.
+            let gen_ptr = unsafe { self.gens.as_mut_ptr().add(idx as usize) };
+            // SAFETY: `gens[idx]` was initialized when previously allocated.
+            let prev_gen = unsafe { *gen_ptr.cast::<u32>() };
+            let next_gen = prev_gen.wrapping_add(1);
+            // SAFETY: `gen_ptr` is valid within `self.gens`.
+            let _ = unsafe { (*gen_ptr).write(next_gen) };
+            // `prev_gen` was even, so `next_gen` is odd and therefore non-zero.
+            let nz = NonZeroU32::new(next_gen).unwrap_or(NonZeroU32::MIN);
+            (idx, nz)
+        } else {
+            let idx = self.bump_next;
+            self.bump_next = idx + 1;
+            // SAFETY: `idx < self.gens.len()`.
+            let gen_ptr = unsafe { self.gens.as_mut_ptr().add(idx as usize) };
+            // SAFETY: `gen_ptr` is valid within `self.gens`.
+            let _ = unsafe { (*gen_ptr).write(1u32) };
+            (idx, NonZeroU32::MIN)
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    const fn poison_value(ptr: *mut MaybeUninit<V>) {
+        #[cfg(miri)]
+        if size_of::<V>() > 0 {
+            // SAFETY: `ptr` uniquely owns an uninitialized `MaybeUninit<V>` slot.
+            unsafe {
+                crate::sys::miri_mark_uninit(ptr.cast::<u8>(), size_of::<V>());
+            }
+        }
+        #[cfg(not(miri))]
+        {
+            let _ = ptr;
+        }
+    }
+}
+
+/// Iterator over `(SlotKey, &V)` pairs in a [`SlotMap`].
+pub struct SlotMapIter<'a, V> {
+    gens: &'a [MaybeUninit<u32>],
+    values: &'a [MaybeUninit<V>],
+    idx: usize,
+    high_water: usize,
+    remaining: usize,
+}
+
+impl<V> fmt::Debug for SlotMapIter<'_, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotMapIter")
+            .field("remaining", &self.remaining)
+            .finish()
+    }
+}
+
+impl<'a, V> Iterator for SlotMapIter<'a, V> {
+    type Item = (SlotKey, &'a V);
+
+    #[inline]
+    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.idx < self.high_water {
+            let i = self.idx;
+            self.idx = i + 1;
+            // SAFETY: `i < self.high_water <= self.gens.len()`.
+            let g_ptr = unsafe { self.gens.as_ptr().add(i) };
+            // SAFETY: `gens[0..self.high_water]` are initialized.
+            let g = unsafe { *g_ptr.cast::<u32>() };
+            if (g & 1) != 0 {
+                let generation = NonZeroU32::new(g)?;
+                // SAFETY: `i < self.high_water <= self.values.len()`.
+                let v_ptr = unsafe { self.values.as_ptr().add(i) };
+                // SAFETY: Odd generation guarantees `values[i]` is initialized.
+                let val = unsafe { &*v_ptr.cast::<V>() };
+                self.remaining -= 1;
+                return Some((
+                    SlotKey {
+                        index: i as u32,
+                        generation,
+                    },
+                    val,
+                ));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<V> ExactSizeIterator for SlotMapIter<'_, V> {}
+
+/// Iterator over `(SlotKey, &mut V)` pairs in a [`SlotMap`].
+pub struct SlotMapIterMut<'a, V> {
+    gens: &'a [MaybeUninit<u32>],
+    values: &'a mut [MaybeUninit<V>],
+    idx: usize,
+    high_water: usize,
+    remaining: usize,
+}
+
+impl<V> fmt::Debug for SlotMapIterMut<'_, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotMapIterMut")
+            .field("remaining", &self.remaining)
+            .finish()
+    }
+}
+
+impl<'a, V> Iterator for SlotMapIterMut<'a, V> {
+    type Item = (SlotKey, &'a mut V);
+
+    #[inline]
+    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.idx < self.high_water {
+            let i = self.idx;
+            self.idx = i + 1;
+            // SAFETY: `i < self.high_water <= self.gens.len()`.
+            let g_ptr = unsafe { self.gens.as_ptr().add(i) };
+            // SAFETY: `gens[0..self.high_water]` are initialized.
+            let g = unsafe { *g_ptr.cast::<u32>() };
+            if (g & 1) != 0 {
+                let generation = NonZeroU32::new(g)?;
+                // SAFETY: `i < self.high_water <= self.values.len()`. Each `i` is yielded at most once.
+                let v_ptr = unsafe { self.values.as_mut_ptr().add(i) };
+                // SAFETY: Odd generation guarantees `values[i]` is initialized; lifetime `'a` is disjoint per index.
+                let val = unsafe { &mut *v_ptr.cast::<V>() };
+                self.remaining -= 1;
+                return Some((
+                    SlotKey {
+                        index: i as u32,
+                        generation,
+                    },
+                    val,
+                ));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<V> ExactSizeIterator for SlotMapIterMut<'_, V> {}
+
+impl<'b, V> IntoIterator for &'b SlotMap<'_, V> {
+    type Item = (SlotKey, &'b V);
+    type IntoIter = SlotMapIter<'b, V>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'b, V> IntoIterator for &'b mut SlotMap<'_, V> {
+    type Item = (SlotKey, &'b mut V);
+    type IntoIter = SlotMapIterMut<'b, V>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[inline]
+const fn checked_bytes<T>(count: usize) -> Result<usize, AllocError> {
+    match count.checked_mul(size_of::<T>()) {
+        Some(bytes) if bytes <= MAX_ALLOC_BYTES => Ok(bytes),
+        _ => Err(AllocError::LayoutOverflow),
+    }
+}

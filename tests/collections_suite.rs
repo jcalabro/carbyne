@@ -1,0 +1,1198 @@
+#![no_std]
+#![no_main]
+#![allow(clippy::too_many_lines)]
+
+use core::cell::Cell;
+use core::fmt::Write as _;
+use core::hash::{BuildHasher, Hasher};
+use core::mem::MaybeUninit;
+
+use rcore::ProcessArgs;
+use rcore::alloc::{Align, AllocError, MemoryMap};
+#[cfg(not(miri))]
+use rcore::alloc::{GuardPolicy, HugePagePolicy, MapConfig, PrefaultPolicy};
+use rcore::bytes::{ByteReader, CStrError};
+use rcore::collections::{
+    BitSet, CapError, DisjointError, FastBuildHasher, FixedVec, FullError, RingBuf, SlotKey,
+};
+
+rcore::entry!(main);
+
+const fn check(cond: bool, code: i32) -> Result<(), i32> {
+    if cond { Ok(()) } else { Err(code) }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    const fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+
+    const fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    const fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % bound
+    }
+}
+
+#[derive(Debug)]
+struct DropItem<'a> {
+    drops: &'a Cell<usize>,
+    id: u64,
+}
+
+impl Drop for DropItem<'_> {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NonCopy(u64);
+
+#[derive(Debug)]
+struct DropZst<'a>(&'a Cell<usize>);
+
+impl Drop for DropZst<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+/// Pathological hasher that returns a constant hash to force 100% hash collisions.
+#[derive(Debug, Clone, Copy)]
+struct ConstBuildHasher(u64);
+
+#[derive(Debug, Clone, Copy)]
+struct ConstHasher(u64);
+
+impl Hasher for ConstHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _bytes: &[u8]) {}
+}
+
+impl BuildHasher for ConstBuildHasher {
+    type Hasher = ConstHasher;
+    fn build_hasher(&self) -> ConstHasher {
+        ConstHasher(self.0)
+    }
+}
+
+// =============================================================================
+// 1. FixedVec happy + sad paths
+// =============================================================================
+fn test_fixed_vec(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(64 * 1024, args).map_err(|_| 100)?;
+    let mut arena = map.arena();
+
+    // Stack construction & basic ops
+    let mut stack_raw = [const { MaybeUninit::<u32>::uninit() }; 4];
+    let mut sv = FixedVec::from_uninit_slice(&mut stack_raw);
+    check(
+        sv.is_empty() && sv.capacity() == 4 && sv.remaining() == 4,
+        101,
+    )?;
+    check(sv.pop().is_none(), 102)?;
+    check(sv.remove(0).is_none(), 103)?;
+    check(sv.swap_remove(0).is_none(), 104)?;
+
+    let _ = sv.try_push(10).map_err(|_| 105)?;
+    let _ = sv.try_push(20).map_err(|_| 106)?;
+    let _ = sv.try_push(30).map_err(|_| 107)?;
+    let _ = sv.try_push(40).map_err(|_| 108)?;
+    check(sv.is_full(), 109)?;
+    // Sad path: full push hands value back intact
+    check(sv.try_push(99) == Err(FullError(99)), 110)?;
+    check(sv.as_slice() == [10, 20, 30, 40], 111)?;
+
+    // swap_remove & remove (happy + OOB sad)
+    check(sv.swap_remove(4).is_none(), 112)?;
+    check(sv.remove(4).is_none(), 113)?;
+    check(sv.swap_remove(1) == Some(20), 114)?;
+    check(sv.as_slice() == [10, 40, 30], 115)?;
+    check(sv.remove(0) == Some(10), 116)?;
+    check(sv.as_slice() == [40, 30], 117)?;
+    check(sv.pop() == Some(30), 118)?;
+    check(sv.pop() == Some(40), 119)?;
+    check(sv.pop().is_none(), 120)?;
+
+    // Batch ops + sad CapError leaves vec untouched
+    check(sv.extend_copied(&[1, 2, 3]) == 3, 121)?;
+    check(sv.try_extend_copied(&[4, 5]) == Err(CapError), 122)?;
+    check(sv.as_slice() == [1, 2, 3], 123)?;
+    check(sv.extend_copied(&[4, 5]) == 1, 124)?;
+    check(sv.as_slice() == [1, 2, 3, 4], 125)?;
+
+    sv.clear();
+    let z = sv.try_extend_zeroed(3).map_err(|_| 126)?;
+    check(z == [0, 0, 0], 127)?;
+    check(sv.try_extend_zeroed(2) == Err(CapError), 128)?;
+    let w = sv
+        .try_extend_with(1, |i| u32::try_from(i + 77).unwrap_or(0))
+        .map_err(|_| 129)?;
+    check(w == [77], 130)?;
+
+    // retain
+    sv.retain(|x| *x != 0);
+    check(sv.as_slice() == [77], 131)?;
+
+    // Non-Copy Drop counting + FullError preservation + into_slice
+    let drops = Cell::new(0usize);
+    {
+        let mut dv = arena.carve_vec::<DropItem<'_>>(3).map_err(|_| 132)?;
+        let _ = dv
+            .try_push(DropItem {
+                drops: &drops,
+                id: 1,
+            })
+            .map_err(|_| 133)?;
+        let _ = dv
+            .try_push(DropItem {
+                drops: &drops,
+                id: 2,
+            })
+            .map_err(|_| 134)?;
+        let _ = dv
+            .try_push(DropItem {
+                drops: &drops,
+                id: 3,
+            })
+            .map_err(|_| 135)?;
+        let returned = dv
+            .try_push(DropItem {
+                drops: &drops,
+                id: 4,
+            })
+            .err()
+            .ok_or(136)?;
+        check(returned.into_inner().id == 4, 137)?;
+        check(drops.get() == 1, 138)?; // `returned` dropped here
+        dv.truncate(2);
+        check(drops.get() == 2, 139)?;
+        let _ = dv.remove(0);
+        check(drops.get() == 3, 140)?;
+        let frozen = dv.into_slice();
+        check(frozen.len() == 1 && frozen[0].id == 2, 141)?;
+        check(drops.get() == 3, 142)?; // `into_slice` did not drop
+    }
+    check(drops.get() == 3, 143)?;
+
+    // ZST with Drop
+    let zst_drops = Cell::new(0usize);
+    {
+        let mut zv = arena.carve_vec::<DropZst<'_>>(5).map_err(|_| 144)?;
+        let _ = zv
+            .try_extend_with(5, |_| DropZst(&zst_drops))
+            .map_err(|_| 145)?;
+        check(zv.len() == 5 && zv.is_full(), 146)?;
+        let _ = zv.pop();
+        check(zst_drops.get() == 1, 147)?;
+    }
+    check(zst_drops.get() == 5, 148)?;
+
+    // Zero-capacity & OOM
+    let mut zv0 = arena.carve_vec::<u64>(0).map_err(|_| 149)?;
+    check(zv0.is_empty() && zv0.is_full(), 150)?;
+    check(zv0.try_push(1) == Err(FullError(1)), 151)?;
+    let rem_before = arena.remaining();
+    check(
+        arena.carve_vec::<u64>(1_000_000).err() == Some(AllocError::OutOfMemory),
+        152,
+    )?;
+    check(arena.remaining() == rem_before, 153)?;
+
+    Ok(())
+}
+
+// =============================================================================
+// 2. RingBuf happy + sad paths + usize::MAX wraparound
+// =============================================================================
+fn test_ring_buf(args: &ProcessArgs) -> Result<(), i32> {
+    let drops = Cell::new(0usize);
+    let mut map = MemoryMap::new(64 * 1024, args).map_err(|_| 200)?;
+    let mut arena = map.arena();
+
+    // Non-power-of-two rejected
+    let mut bad = [const { MaybeUninit::<u32>::uninit() }; 3];
+    check(RingBuf::from_uninit_slice(&mut bad).is_none(), 201)?;
+
+    // Zero-capacity ring
+    let mut r0 = arena.carve_ring::<u32>(0).map_err(|_| 202)?;
+    check(r0.capacity() == 0 && r0.is_empty() && r0.is_full(), 203)?;
+    check(r0.try_push(1) == Err(FullError(1)), 204)?;
+    check(r0.pop().is_none(), 205)?;
+
+    // Rounding up to power-of-two + 100% slot usability
+    let mut rb = arena.carve_ring::<u32>(5).map_err(|_| 206)?;
+    check(rb.capacity() == 8, 207)?;
+
+    // Test usize::MAX counter wraparound!
+    check(rb.__set_empty_cursor(usize::MAX - 2), 208)?;
+    for i in 0u32..8 {
+        rb.try_push(100 + i).map_err(|_| 209)?;
+    }
+    check(rb.is_full() && rb.len() == 8 && rb.remaining() == 0, 210)?;
+    check(rb.try_push(999) == Err(FullError(999)), 211)?;
+    check(rb.front() == Some(&100) && rb.back() == Some(&107), 212)?;
+    check(rb.get(8).is_none(), 213)?;
+
+    let (s1, s2) = rb.as_slices();
+    check(s1.len() + s2.len() == 8, 214)?;
+    check(
+        s1 == [100, 101, 102] && s2 == [103, 104, 105, 106, 107],
+        215,
+    )?;
+
+    // Batch dequeue across wrap boundary
+    let mut out = [0u32; 5];
+    check(rb.dequeue_copied(&mut out) == 5, 216)?;
+    check(out == [100, 101, 102, 103, 104], 217)?;
+    check(rb.len() == 3, 218)?;
+
+    // Batch enqueue across wrap boundary + CapError sad path
+    check(
+        rb.try_enqueue_copied(&[1, 2, 3, 4, 5, 6]) == Err(CapError),
+        219,
+    )?;
+    check(rb.len() == 3, 220)?;
+    rb.try_enqueue_copied(&[200, 201, 202, 203, 204])
+        .map_err(|_| 221)?;
+    check(rb.is_full(), 222)?;
+
+    let mut out2 = [0u32; 8];
+    check(rb.dequeue_copied(&mut out2) == 8, 223)?;
+    check(out2 == [105, 106, 107, 200, 201, 202, 203, 204], 224)?;
+    check(rb.is_empty(), 225)?;
+
+    // Non-Copy exact Drop counting on RingBuf
+    {
+        let mut dr = arena.carve_ring::<DropItem<'_>>(4).map_err(|_| 226)?;
+        check(dr.__set_empty_cursor(usize::MAX - 1), 227)?;
+        for id in 0..4 {
+            dr.try_push(DropItem { drops: &drops, id })
+                .map_err(|_| 228)?;
+        }
+        check(dr.consume_front(2) == 2 && drops.get() == 2, 229)?;
+        let popped = dr.pop();
+        check(popped.is_some() && drops.get() == 2, 230)?;
+        drop(popped);
+        check(drops.get() == 3, 231)?;
+    }
+    check(drops.get() == 4, 232)?;
+
+    // Non-Copy (without Drop) `dequeue_uninit`
+    let mut ncr = arena.carve_ring::<NonCopy>(4).map_err(|_| 232)?;
+    check(ncr.__set_empty_cursor(usize::MAX - 1), 233)?;
+    for i in 10..14 {
+        ncr.try_push(NonCopy(i)).map_err(|_| 234)?;
+    }
+    let mut nc_out = [const { MaybeUninit::<NonCopy>::uninit() }; 4];
+    let slice = ncr.dequeue_uninit(&mut nc_out);
+    check(
+        slice == [NonCopy(10), NonCopy(11), NonCopy(12), NonCopy(13)],
+        235,
+    )?;
+    check(ncr.is_empty(), 236)?;
+
+    // Overflowing capacity request
+    check(
+        arena.carve_ring::<u64>(usize::MAX).err() == Some(AllocError::LayoutOverflow),
+        237,
+    )?;
+
+    Ok(())
+}
+
+// =============================================================================
+// 3. BitSet happy + sad paths + non-64-multiple tails
+// =============================================================================
+fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(64 * 1024, args).map_err(|_| 300)?;
+    let mut arena = map.arena();
+
+    // Too-small backing rejected
+    let mut small = [0u64; 1];
+    check(BitSet::from_words_cleared(&mut small, 65).is_none(), 301)?;
+
+    // Edge bit lengths: 0, 1, 63, 64, 65, 100
+    for &blen in &[0usize, 1, 63, 64, 65, 100] {
+        let mut bs = arena.carve_bitset(blen).map_err(|_| 302)?;
+        check(
+            bs.len() == blen && bs.is_empty() && bs.count_ones() == 0,
+            303,
+        )?;
+        check(bs.count_zeros() == blen, 304)?;
+        check(bs.try_set(blen) == Err(CapError), 305)?;
+        check(!bs.contains(blen), 306)?;
+
+        bs.fill_all();
+        check(bs.count_ones() == blen && bs.is_full(), 307)?;
+        check(bs.first_zero().is_none(), 308)?;
+        if blen > 0 {
+            check(bs.first_one() == Some(0), 309)?;
+        } else {
+            check(bs.first_one().is_none(), 310)?;
+        }
+
+        // Unused high bits in last word MUST be zero
+        if blen % 64 != 0 {
+            let last = *bs.as_words().last().ok_or(311)?;
+            check((last >> (blen % 64)) == 0, 312)?;
+        }
+
+        bs.clear_all();
+        check(bs.is_empty(), 313)?;
+    }
+
+    // Batch claim_next_zeros & release_batch
+    let mut bs = arena.carve_bitset(100).map_err(|_| 314)?;
+    let mut batch = [0u32; 70];
+    let n1 = bs.claim_next_zeros(&mut batch);
+    check(n1 == 70, 315)?;
+    for (i, &id) in batch.iter().enumerate() {
+        check(id as usize == i && bs.contains(i), 316)?;
+    }
+    let n2 = bs.claim_next_zeros(&mut batch);
+    check(n2 == 30 && bs.is_full(), 317)?;
+    check(bs.claim_next_zeros(&mut batch) == 0, 318)?;
+
+    bs.release_batch(&[5, 64, 99, 100, 999]);
+    check(bs.count_zeros() == 3, 319)?;
+    let mut reclaimed = [0u32; 4];
+    check(bs.claim_next_zeros(&mut reclaimed) == 3, 320)?;
+    check(reclaimed[..3] == [5, 64, 99], 321)?;
+
+    // Set operations
+    let mut a = arena.carve_bitset(70).map_err(|_| 322)?;
+    let mut b = arena.carve_bitset(70).map_err(|_| 323)?;
+    let _ = a.set(1);
+    let _ = a.set(65);
+    let _ = b.set(65);
+    let _ = b.set(69);
+    a.union_with(&b);
+    check(
+        a.count_ones() == 3 && a.contains(1) && a.contains(65) && a.contains(69),
+        324,
+    )?;
+    a.intersect_with(&b);
+    check(
+        a.count_ones() == 2 && !a.contains(1) && a.contains(65) && a.contains(69),
+        325,
+    )?;
+    a.difference_with(&b);
+    check(a.is_empty(), 326)?;
+
+    Ok(())
+}
+
+// =============================================================================
+// 4. SlotMap & SlotKey ABA immunity + disjoint mut + Drop counting
+// =============================================================================
+fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
+    let drops = Cell::new(0usize);
+    let mut map = MemoryMap::new(64 * 1024, args).map_err(|_| 400)?;
+    let mut arena = map.arena();
+
+    // SlotKey raw u64 encoding sad paths
+    check(SlotKey::from_u64(0).is_none(), 401)?;
+    check(SlotKey::from_u64(2u64 << 32).is_none(), 402)?; // even generation rejected
+
+    let mut sm = arena.carve_slot_map::<u64>(4).map_err(|_| 403)?;
+    check(
+        sm.is_empty() && sm.capacity() == 4 && sm.remaining() == 4,
+        404,
+    )?;
+
+    // ABA lifecycle
+    let ka = sm.try_insert(111).map_err(|_| 405)?;
+    check(SlotKey::from_u64(ka.to_u64()) == Some(ka), 406)?;
+    check(sm.get(ka) == Some(&111), 407)?;
+    check(sm.remove(ka) == Some(111), 408)?;
+    check(sm.get(ka).is_none() && sm.remove(ka).is_none(), 409)?;
+
+    let kb = sm.try_insert(222).map_err(|_| 410)?;
+    check(
+        kb.index() == ka.index() && kb.generation() != ka.generation(),
+        411,
+    )?;
+    check(sm.get(ka).is_none(), 412)?; // ABA blocked!
+    check(sm.get(kb) == Some(&222), 413)?;
+
+    // Fill to capacity & verify FullError preserves value
+    let kc = sm.try_insert(333).map_err(|_| 414)?;
+    let kd = sm.try_insert(444).map_err(|_| 415)?;
+    let ke = sm.try_insert(555).map_err(|_| 416)?;
+    check(sm.is_full(), 417)?;
+    check(sm.try_insert(666) == Err(FullError(666)), 418)?;
+
+    // get_disjoint_mut happy + DuplicateKey + InvalidKey
+    check(
+        sm.get_disjoint_mut([kb, kb]).err() == Some(DisjointError::DuplicateKey),
+        419,
+    )?;
+    check(
+        sm.get_disjoint_mut([kb, ka]).err() == Some(DisjointError::InvalidKey),
+        420,
+    )?;
+    {
+        let [rb, rd] = sm.get_disjoint_mut([kb, kd]).map_err(|_| 421)?;
+        *rb += 1;
+        *rd += 1;
+    }
+    check(sm.get(kb) == Some(&223) && sm.get(kd) == Some(&445), 422)?;
+
+    // Batch remove + batch insert
+    check(sm.remove_batch(&[ka, kb, kc, kb]) == 2, 423)?;
+    check(sm.len() == 2, 424)?;
+    let mut batch_keys = [const { MaybeUninit::<SlotKey>::uninit() }; 3];
+    check(
+        sm.insert_batch_with(&mut batch_keys, |i| i as u64).is_err(),
+        425,
+    )?;
+    check(sm.len() == 2, 426)?; // transactional!
+    let inserted = sm
+        .insert_batch_with(&mut batch_keys[..2], |i| 700 + i as u64)
+        .map_err(|_| 427)?;
+    check(inserted.len() == 2 && sm.is_full(), 428)?;
+    let _ = ke;
+
+    // Drop counting & transactional OOM
+    {
+        let mut dsm = arena.carve_slot_map::<DropItem<'_>>(4).map_err(|_| 429)?;
+        let k1 = dsm
+            .try_insert(DropItem {
+                drops: &drops,
+                id: 1,
+            })
+            .map_err(|_| 430)?;
+        let _k2 = dsm
+            .try_insert(DropItem {
+                drops: &drops,
+                id: 2,
+            })
+            .map_err(|_| 431)?;
+        let _ = dsm.remove(k1);
+        check(drops.get() == 1, 432)?;
+    }
+    check(drops.get() == 2, 433)?;
+
+    let rem_before = arena.remaining();
+    check(
+        arena.carve_slot_map::<[u64; 16]>(100_000).err() == Some(AllocError::OutOfMemory),
+        434,
+    )?;
+    check(arena.remaining() == rem_before, 435)?;
+
+    Ok(())
+}
+
+// =============================================================================
+// 5. FixedTable: 0x00 virgin startup, collisions, tombstone rehash_in_place
+// =============================================================================
+fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
+    let drops = Cell::new(0usize);
+    let mut map = MemoryMap::new(256 * 1024, args).map_err(|_| 500)?;
+    let mut arena = map.arena();
+
+    // Zero-capacity table
+    let mut t0 = arena.carve_table::<u64, u64>(0, 0x1234).map_err(|_| 501)?;
+    check(t0.is_empty() && t0.is_full() && t0.get(&1).is_none(), 502)?;
+    check(t0.try_insert(1, 2) == Err(FullError((1, 2))), 503)?;
+    check(t0.remove(&1).is_none(), 504)?;
+
+    // Basic ops + overwrite + full error
+    let mut t = arena
+        .carve_table::<u64, u64>(14, 0xdead_beef)
+        .map_err(|_| 505)?;
+    check(t.buckets() == 16 && t.capacity() == 14, 506)?;
+    for i in 0u64..14 {
+        check(t.try_insert(i, i * 10) == Ok(None), 507)?;
+    }
+    check(t.is_full(), 508)?;
+    // Overwriting existing key when full MUST succeed!
+    check(t.try_insert(7, 777) == Ok(Some(70)), 509)?;
+    // Inserting new key when full returns FullError((k, v))
+    check(t.try_insert(99, 999) == Err(FullError((99, 999))), 510)?;
+    check(t.get(&7) == Some(&777), 511)?;
+
+    // Pathological 100% hash-collision storm across 2+ SIMD groups + tombstone rehash_in_place
+    let mut ct = arena
+        .carve_table_with_hasher::<u64, u64, _>(28, ConstBuildHasher(0xabcd_0000_0000_0005))
+        .map_err(|_| 512)?;
+    check(ct.buckets() == 32, 513)?;
+
+    // Fill 28 colliding keys, then churn insert/remove 200 times to force multiple rehash_in_place cycles
+    for i in 0u64..28 {
+        check(ct.try_insert(i, i + 1000) == Ok(None), 514)?;
+    }
+    for round in 0u64..200 {
+        let evict = round;
+        let add = round + 28;
+        check(ct.remove(&evict) == Some(evict + 1000), 515)?;
+        check(ct.try_insert(add, add + 1000) == Ok(None), 516)?;
+        check(ct.len() == 28, 517)?;
+    }
+    for k in 200u64..228 {
+        check(ct.get(&k) == Some(&(k + 1000)), 518)?;
+    }
+    check(ct.get(&0).is_none() && ct.get(&199).is_none(), 519)?;
+
+    // Deterministic iteration order with identical seeds
+    let mut ta = arena.carve_table::<u64, u64>(32, 42).map_err(|_| 520)?;
+    let mut tb = arena.carve_table::<u64, u64>(32, 42).map_err(|_| 521)?;
+    for i in 0u64..32 {
+        let _ = ta.try_insert(i * 13, i);
+        let _ = tb.try_insert(i * 13, i);
+    }
+    let mut ia = ta.iter();
+    let mut ib = tb.iter();
+    for _ in 0..32 {
+        check(ia.next() == ib.next(), 522)?;
+    }
+
+    // Drop counting + transactional OOM rollback
+    {
+        let mut dt = arena
+            .carve_table::<u64, DropItem<'_>>(16, 7)
+            .map_err(|_| 523)?;
+        for i in 0u64..16 {
+            let _ = dt.try_insert(
+                i,
+                DropItem {
+                    drops: &drops,
+                    id: i,
+                },
+            );
+        }
+        // Overwrite drops old value
+        let old = dt
+            .try_insert(
+                3,
+                DropItem {
+                    drops: &drops,
+                    id: 300,
+                },
+            )
+            .map_err(|_| 524)?;
+        check(old.is_some(), 525)?;
+        drop(old);
+        check(drops.get() == 1, 526)?;
+        let _ = dt.remove(&4);
+        check(drops.get() == 2, 527)?;
+        dt.rehash_in_place();
+        check(drops.get() == 2, 528)?;
+    }
+    check(drops.get() == 17, 529)?;
+
+    let rem_before = arena.remaining();
+    check(
+        arena.carve_table::<u64, [u64; 32]>(100_000, 1).err() == Some(AllocError::OutOfMemory),
+        530,
+    )?;
+    check(arena.remaining() == rem_before, 531)?;
+
+    // Verify FastBuildHasher is explicitly seeded
+    let bh = FastBuildHasher::with_seed(99);
+    check(bh.seed() == 99, 532)?;
+
+    Ok(())
+}
+
+// =============================================================================
+// 6. ByteBuf, ByteReader & FixedStr happy + sad paths
+// =============================================================================
+fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(64 * 1024, args).map_err(|_| 600)?;
+    let mut arena = map.arena();
+    let mut scratch = arena
+        .carve_scratch(4096, Align::CACHE_LINE)
+        .map_err(|_| 601)?;
+
+    {
+        let mut sc = scratch.scope();
+        let mut bb = sc.carve_byte_buf(256).map_err(|_| 602)?;
+
+        // Endian roundtrip
+        bb.put_u8(0xAB).map_err(|_| 603)?;
+        bb.put_i8(-42).map_err(|_| 604)?;
+        bb.put_u16_le(0x1234).map_err(|_| 605)?;
+        bb.put_u16_be(0x5678).map_err(|_| 606)?;
+        bb.put_u32_le(0xdead_beef).map_err(|_| 607)?;
+        bb.put_u32_be(0xcafe_babe).map_err(|_| 608)?;
+        bb.put_u64_le(0x0123_4567_89ab_cdef).map_err(|_| 609)?;
+        bb.put_u64_be(0xfedc_ba98_7654_3210).map_err(|_| 610)?;
+        bb.put_u128_le(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210)
+            .map_err(|_| 611)?;
+        bb.put_u128_be(0x1111_2222_3333_4444_5555_6666_7777_8888)
+            .map_err(|_| 612)?;
+
+        let mut r = ByteReader::new(bb.as_bytes());
+        check(r.read_u8() == Some(0xAB), 613)?;
+        check(r.read_i8() == Some(-42), 614)?;
+        check(r.read_u16_le() == Some(0x1234), 615)?;
+        check(r.read_u16_be() == Some(0x5678), 616)?;
+        check(r.read_u32_le() == Some(0xdead_beef), 617)?;
+        check(r.read_u32_be() == Some(0xcafe_babe), 618)?;
+        check(r.read_u64_le() == Some(0x0123_4567_89ab_cdef), 619)?;
+        check(r.read_u64_be() == Some(0xfedc_ba98_7654_3210), 620)?;
+        check(
+            r.read_u128_le() == Some(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210),
+            621,
+        )?;
+        check(
+            r.read_u128_be() == Some(0x1111_2222_3333_4444_5555_6666_7777_8888),
+            622,
+        )?;
+        check(r.is_empty(), 623)?;
+        // Sad path: reading past EOF returns None without panicking
+        check(
+            r.read_u8().is_none() && r.read_u64_le().is_none() && !r.skip(1),
+            624,
+        )?;
+
+        // Decimal & hex LUT formatting
+        bb.clear();
+        check(bb.put_dec_u64(0) == Ok(&b"0"[..]), 625)?;
+        bb.clear();
+        check(bb.put_dec_u64(9) == Ok(&b"9"[..]), 626)?;
+        bb.clear();
+        check(bb.put_dec_u64(10) == Ok(&b"10"[..]), 627)?;
+        bb.clear();
+        check(bb.put_dec_u64(99) == Ok(&b"99"[..]), 628)?;
+        bb.clear();
+        check(bb.put_dec_u64(100) == Ok(&b"100"[..]), 629)?;
+        bb.clear();
+        check(
+            bb.put_dec_u64(u64::MAX) == Ok(&b"18446744073709551615"[..]),
+            630,
+        )?;
+        bb.clear();
+        check(
+            bb.put_dec_i64(i64::MIN) == Ok(&b"-9223372036854775808"[..]),
+            631,
+        )?;
+        bb.clear();
+        check(bb.put_dec_i64(-1) == Ok(&b"-1"[..]), 632)?;
+        bb.clear();
+        check(bb.put_hex_u64(0) == Ok(&b"0"[..]), 633)?;
+        bb.clear();
+        check(bb.put_hex_u64(0xdead_beef) == Ok(&b"deadbeef"[..]), 634)?;
+        bb.clear();
+        check(
+            bb.put_hex_upper_u64(u64::MAX) == Ok(&b"FFFFFFFFFFFFFFFF"[..]),
+            635,
+        )?;
+
+        // CStr builder (happy + interior NUL at many offsets + capacity exceeded)
+        bb.clear();
+        let cstr = bb
+            .put_cstr_from_bytes(b"/var/lib/rcore/wal")
+            .map_err(|_| 636)?;
+        check(cstr.to_bytes() == b"/var/lib/rcore/wal", 637)?;
+        check(
+            bb.put_cstr_from_bytes(b"abc\0def") == Err(CStrError::InteriorNul),
+            638,
+        )?;
+
+        // Test SIMD interior NUL detection across lengths 1..=90
+        let mut probe_buf = [b'x'; 90];
+        for pos in 0..90 {
+            probe_buf[pos] = 0;
+            check(
+                bb.put_cstr_from_bytes(&probe_buf[..=pos]) == Err(CStrError::InteriorNul),
+                639,
+            )?;
+            probe_buf[pos] = b'x';
+        }
+
+        let mut tiny = sc.carve_byte_buf(4).map_err(|_| 640)?;
+        check(
+            tiny.put_cstr_from_bytes(b"1234") == Err(CStrError::CapacityExceeded),
+            641,
+        )?;
+        check(tiny.is_empty(), 642)?;
+
+        // ByteReader read_until & read_cstr (happy + sad)
+        let mut r2 = ByteReader::new(b"alpha:beta\0gamma");
+        check(r2.read_until(b':') == Some(&b"alpha"[..]), 643)?;
+        check(
+            r2.read_cstr().map(core::ffi::CStr::to_bytes) == Some(&b"beta"[..]),
+            644,
+        )?;
+        check(r2.read_until(b':').is_none(), 645)?; // unchanged
+        check(r2.read_cstr().is_none(), 646)?; // unchanged
+        check(r2.as_slice() == b"gamma", 647)?;
+
+        // FixedStr UTF-8 invariants
+        let mut fs = sc.carve_str(16).map_err(|_| 648)?;
+        fs.try_push_str("hi ").map_err(|_| 649)?;
+        fs.try_push_char('🦀').map_err(|_| 650)?; // 4 bytes (total 7)
+        check(fs.as_str() == "hi 🦀" && fs.len() == 7, 651)?;
+        // Reject mid-char truncate
+        check(!fs.truncate(4), 652)?;
+        check(fs.len() == 7, 653)?;
+        check(fs.truncate(3), 654)?;
+        check(fs.as_str() == "hi ", 655)?;
+        // Truncated push stops cleanly at UTF-8 char boundary
+        let mut small_str = sc.carve_str(5).map_err(|_| 656)?;
+        check(small_str.push_str_truncated("ab🦀") == 2, 657)?; // 2 + 4 > 5 -> stops at 2
+        check(small_str.as_str() == "ab", 658)?;
+        let _ = write!(fs, "ok");
+        check(fs.as_str() == "hi ok", 659)?;
+        let frozen = fs.into_str();
+        check(frozen == "hi ok", 660)?;
+    }
+
+    Ok(())
+}
+
+// =============================================================================
+// 7. Differential Property & Swarm Fuzz Tests (100+ seeds native, scaled Miri)
+// =============================================================================
+fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(512 * 1024, args).map_err(|_| 700)?;
+    let mut arena = map.arena();
+    let mut scratch = arena
+        .carve_scratch(256 * 1024, Align::CACHE_LINE)
+        .map_err(|_| 701)?;
+
+    let seeds: usize = if cfg!(miri) { 4 } else { 100 };
+    let ops: usize = if cfg!(miri) { 80 } else { 4_000 };
+
+    for seed in 0..seeds {
+        let mut rng = Rng::new((seed as u64).wrapping_add(0x5555_aaaa_1234_5678));
+        let mut sc = scratch.scope();
+
+        // A) FixedVec vs reference array
+        {
+            const CAP: usize = 32;
+            let mut vec = sc.carve_vec::<u64>(CAP).map_err(|_| 702)?;
+            let mut model = [0u64; CAP];
+            let mut mlen = 0usize;
+
+            for _ in 0..ops {
+                match rng.next_usize(7) {
+                    0 => {
+                        let v = rng.next_u64();
+                        let res = vec.try_push(v);
+                        if mlen < CAP {
+                            check(res.is_ok(), 703)?;
+                            model[mlen] = v;
+                            mlen += 1;
+                        } else {
+                            check(res == Err(FullError(v)), 704)?;
+                        }
+                    }
+                    1 => {
+                        let got = vec.pop();
+                        if mlen > 0 {
+                            mlen -= 1;
+                            check(got == Some(model[mlen]), 705)?;
+                        } else {
+                            check(got.is_none(), 706)?;
+                        }
+                    }
+                    2 => {
+                        let idx = rng.next_usize(mlen + 2);
+                        let got = vec.swap_remove(idx);
+                        if idx < mlen {
+                            let exp = model[idx];
+                            mlen -= 1;
+                            model[idx] = model[mlen];
+                            check(got == Some(exp), 707)?;
+                        } else {
+                            check(got.is_none(), 708)?;
+                        }
+                    }
+                    3 => {
+                        let idx = rng.next_usize(mlen + 2);
+                        let got = vec.remove(idx);
+                        if idx < mlen {
+                            let exp = model[idx];
+                            let mut j = idx;
+                            while j + 1 < mlen {
+                                model[j] = model[j + 1];
+                                j += 1;
+                            }
+                            mlen -= 1;
+                            check(got == Some(exp), 709)?;
+                        } else {
+                            check(got.is_none(), 710)?;
+                        }
+                    }
+                    4 => {
+                        let batch_len = rng.next_usize(8);
+                        let mut batch = [0u64; 8];
+                        for b in &mut batch[..batch_len] {
+                            *b = rng.next_u64();
+                        }
+                        let copied = vec.extend_copied(&batch[..batch_len]);
+                        let exp = batch_len.min(CAP - mlen);
+                        check(copied == exp, 711)?;
+                        model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
+                        mlen += exp;
+                    }
+                    5 => {
+                        let new_len = rng.next_usize(CAP + 4);
+                        vec.truncate(new_len);
+                        if new_len < mlen {
+                            mlen = new_len;
+                        }
+                    }
+                    _ => {
+                        vec.retain(|x| (*x & 1) == 0);
+                        let mut w = 0usize;
+                        for r in 0..mlen {
+                            if (model[r] & 1) == 0 {
+                                model[w] = model[r];
+                                w += 1;
+                            }
+                        }
+                        mlen = w;
+                    }
+                }
+                check(vec.as_slice() == &model[..mlen], 712)?;
+            }
+        }
+
+        // B) RingBuf vs linear model
+        {
+            const CAP: usize = 32;
+            let mut rb = sc.carve_ring::<u64>(CAP).map_err(|_| 713)?;
+            let mut model = [0u64; CAP];
+            let mut mlen = 0usize;
+
+            for _ in 0..ops {
+                match rng.next_usize(5) {
+                    0 => {
+                        let v = rng.next_u64();
+                        let res = rb.try_push(v);
+                        if mlen < CAP {
+                            check(res.is_ok(), 714)?;
+                            model[mlen] = v;
+                            mlen += 1;
+                        } else {
+                            check(res == Err(FullError(v)), 715)?;
+                        }
+                    }
+                    1 => {
+                        let got = rb.pop();
+                        if mlen > 0 {
+                            let exp = model[0];
+                            model.copy_within(1..mlen, 0);
+                            mlen -= 1;
+                            check(got == Some(exp), 716)?;
+                        } else {
+                            check(got.is_none(), 717)?;
+                        }
+                    }
+                    2 => {
+                        let blen = rng.next_usize(10);
+                        let mut batch = [0u64; 10];
+                        for b in &mut batch[..blen] {
+                            *b = rng.next_u64();
+                        }
+                        let enq = rb.enqueue_copied(&batch[..blen]);
+                        let exp = blen.min(CAP - mlen);
+                        check(enq == exp, 718)?;
+                        model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
+                        mlen += exp;
+                    }
+                    3 => {
+                        let want = rng.next_usize(10);
+                        let mut out = [0u64; 10];
+                        let deq = rb.dequeue_copied(&mut out[..want]);
+                        let exp = want.min(mlen);
+                        check(deq == exp && out[..deq] == model[..deq], 719)?;
+                        model.copy_within(exp..mlen, 0);
+                        mlen -= exp;
+                    }
+                    _ => {
+                        let n = rng.next_usize(6);
+                        let dropped = rb.consume_front(n);
+                        let exp = n.min(mlen);
+                        check(dropped == exp, 720)?;
+                        model.copy_within(exp..mlen, 0);
+                        mlen -= exp;
+                    }
+                }
+                check(rb.len() == mlen, 721)?;
+                let (s1, s2) = rb.as_slices();
+                check(
+                    s1 == &model[..s1.len()] && s2 == &model[s1.len()..mlen],
+                    722,
+                )?;
+            }
+        }
+
+        // C) BitSet vs [bool; 137] model
+        {
+            const BITS: usize = 137;
+            let mut bs = sc.carve_bitset(BITS).map_err(|_| 723)?;
+            let mut model = [false; BITS];
+
+            for _ in 0..(ops / 2) {
+                match rng.next_usize(4) {
+                    0 => {
+                        let b = rng.next_usize(BITS);
+                        let prev = bs.set(b);
+                        check(prev == model[b], 724)?;
+                        model[b] = true;
+                    }
+                    1 => {
+                        let b = rng.next_usize(BITS);
+                        let prev = bs.clear_bit(b);
+                        check(prev == model[b], 725)?;
+                        model[b] = false;
+                    }
+                    2 => {
+                        let want = rng.next_usize(16);
+                        let mut out = [0u32; 16];
+                        let got = bs.claim_next_zeros(&mut out[..want]);
+                        let mut exp_count = 0usize;
+                        for (i, m) in model.iter_mut().enumerate() {
+                            if !*m && exp_count < want {
+                                *m = true;
+                                check(out[exp_count] as usize == i, 726)?;
+                                exp_count += 1;
+                            }
+                        }
+                        check(got == exp_count, 727)?;
+                    }
+                    _ => {
+                        let mut ones = 0usize;
+                        for (i, &m) in model.iter().enumerate() {
+                            check(bs.contains(i) == m, 728)?;
+                            if m {
+                                ones += 1;
+                            }
+                        }
+                        check(bs.count_ones() == ones, 729)?;
+                    }
+                }
+            }
+        }
+
+        // D) SlotMap vs reference model (ABA + LIFO reuse)
+        {
+            const CAP: usize = 24;
+            let mut sm = sc.carve_slot_map::<u64>(24).map_err(|_| 730)?;
+            let mut keys: [Option<(SlotKey, u64)>; CAP] = [None; CAP];
+            let mut stale: [Option<SlotKey>; CAP] = [None; CAP];
+            let mut stale_n = 0usize;
+
+            for _ in 0..ops {
+                match rng.next_usize(4) {
+                    0 => {
+                        let v = rng.next_u64();
+                        let live = keys.iter().filter(|x| x.is_some()).count();
+                        let res = sm.try_insert(v);
+                        if live < CAP {
+                            let k = res.map_err(|_| 731)?;
+                            let slot = keys.iter_mut().find(|x| x.is_none()).ok_or(732)?;
+                            *slot = Some((k, v));
+                        } else {
+                            check(res == Err(FullError(v)), 733)?;
+                        }
+                    }
+                    1 => {
+                        let idx = rng.next_usize(CAP);
+                        if let Some((k, exp)) = keys[idx].take() {
+                            check(sm.remove(k) == Some(exp), 734)?;
+                            stale[stale_n % CAP] = Some(k);
+                            stale_n += 1;
+                        }
+                    }
+                    2 => {
+                        let idx = rng.next_usize(CAP);
+                        if let Some((k, exp)) = keys[idx] {
+                            check(sm.get(k) == Some(&exp), 735)?;
+                        }
+                    }
+                    _ => {
+                        if stale_n > 0
+                            && let Some(sk) = stale[rng.next_usize(stale_n.min(CAP))]
+                        {
+                            check(sm.get(sk).is_none(), 736)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // E) FixedTable heavy tombstone-churn differential test
+        {
+            const CAP: usize = 28;
+            let mut tbl = sc
+                .carve_table::<u64, u64>(CAP, (seed as u64).wrapping_mul(0x9e37_79b9))
+                .map_err(|_| 737)?;
+            let mut model: [Option<(u64, u64)>; CAP] = [None; CAP];
+            let mut mlen = 0usize;
+
+            for _ in 0..ops {
+                let key = rng.next_usize(64) as u64;
+                match rng.next_usize(3) {
+                    0 => {
+                        let val = rng.next_u64();
+                        let existing = model.iter_mut().find(|e| e.is_some_and(|(k, _)| k == key));
+                        if let Some(Some((_, old_v))) = existing {
+                            let prev = *old_v;
+                            *old_v = val;
+                            check(tbl.try_insert(key, val) == Ok(Some(prev)), 738)?;
+                        } else if mlen < CAP {
+                            let slot = model.iter_mut().find(|e| e.is_none()).ok_or(739)?;
+                            *slot = Some((key, val));
+                            mlen += 1;
+                            check(tbl.try_insert(key, val) == Ok(None), 740)?;
+                        } else {
+                            check(tbl.try_insert(key, val) == Err(FullError((key, val))), 741)?;
+                        }
+                    }
+                    1 => {
+                        let existing = model.iter_mut().find(|e| e.is_some_and(|(k, _)| k == key));
+                        if let Some(slot) = existing {
+                            let (_, exp) = slot.take().ok_or(742)?;
+                            mlen -= 1;
+                            check(tbl.remove(&key) == Some(exp), 743)?;
+                        } else {
+                            check(tbl.remove(&key).is_none(), 744)?;
+                        }
+                    }
+                    _ => {
+                        let exp = model.iter().find_map(|e| {
+                            e.and_then(|(k, v)| if k == key { Some(v) } else { None })
+                        });
+                        check(tbl.get(&key).copied() == exp, 745)?;
+                    }
+                }
+                check(tbl.len() == mlen, 746)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// =============================================================================
+// 8. Hardware PROT_NONE Guard-Page Boundary & Zero-Page-Fault Tests
+// =============================================================================
+#[cfg(not(miri))]
+fn test_guard_pages_and_zero_faults(args: &ProcessArgs) -> Result<(), i32> {
+    // 1. Place ByteBuf / ByteReader / find_byte flush against trailing PROT_NONE guard page.
+    let mut cfg = MapConfig::for_args(args);
+    cfg.guard = GuardPolicy::Pages(1);
+    cfg.huge_pages = HugePagePolicy::None;
+    cfg.prefault = PrefaultPolicy::PopulateWrite;
+    let mut map = MemoryMap::with_config(cfg.page_size, cfg).map_err(|_| 800)?;
+    let mut arena = map.arena();
+    let page_bytes = arena.remaining();
+    let full_page = arena.alloc_zeroed::<u8>(page_bytes).map_err(|_| 801)?;
+    full_page.fill(b'A');
+
+    // Test every suffix length 0..=129 ending at the exact last byte before PROT_NONE
+    for len in 0..=129usize {
+        let start = page_bytes - len;
+        let tail = &full_page[start..page_bytes];
+        check(rcore::mem::find_byte(tail, 0).is_none(), 802)?;
+        check(rcore::mem::find_byte(tail, b'Z').is_none(), 803)?;
+        if len > 0 {
+            check(rcore::mem::find_byte(tail, b'A') == Some(0), 804)?;
+        }
+
+        let mut r = ByteReader::new(tail);
+        check(r.read_until(0).is_none(), 805)?;
+        check(r.read_cstr().is_none(), 806)?;
+        if len >= 16 {
+            check(r.read_u128_le().is_some(), 807)?;
+        }
+    }
+
+    // 2. Place FixedTable mirrored control tail flush against trailing PROT_NONE guard page.
+    let mut map2 = MemoryMap::with_config(cfg.page_size, cfg).map_err(|_| 808)?;
+    let mut arena2 = map2.arena();
+    let page2 = arena2.remaining();
+    // For capacity=14: buckets=16, ctrl_len=32, slots=16*16=256 (total 288 bytes).
+    // Consume all but 288 bytes so `slots` + `ctrl` sit flush at the end of the page!
+    // Wait: `FixedTable` carves `ctrl` then `slots`. Put `ctrl` flush by testing a ZST value table
+    // where `slots` takes 0 bytes, so `ctrl[0..buckets + 16]` ends at the exact last byte before PROT_NONE!
+    let ctrl_len = 16 + 16; // buckets=16 + 16-byte mirror tail
+    let _pad = arena2
+        .alloc_uninit::<u8>(page2 - ctrl_len)
+        .map_err(|_| 809)?;
+    let mut zst_tbl = arena2.carve_table::<(), ()>(14, 0x1234).map_err(|_| 810)?;
+    check(arena2.remaining() == 0, 811)?;
+    check(zst_tbl.try_insert((), ()) == Ok(None), 812)?;
+    check(zst_tbl.get(&()) == Some(&()), 813)?;
+    zst_tbl.rehash_in_place();
+    check(zst_tbl.remove(&()) == Some(()), 814)?;
+
+    // 3. Zero runtime page faults when carving and using virgin collections on pre-faulted map.
+    // Run two passes so QEMU TCG user-mode JIT-compiles the loop body on pass 0 before measuring pass 1.
+    let mut out = [0u32; 64];
+    for pass in 0..2usize {
+        let mut big_map = MemoryMap::new(4 * 1024 * 1024, args).map_err(|_| 815)?;
+        let flt0 = rcore::page_fault_counts().map_err(|_| 816)?;
+        {
+            let mut a = big_map.arena();
+            let mut bs = a.carve_bitset(65_536).map_err(|_| 817)?;
+            let mut sm = a.carve_slot_map::<u64>(4_096).map_err(|_| 818)?;
+            let mut tbl = a.carve_table::<u64, u64>(16_384, 0x9999).map_err(|_| 819)?;
+            check(bs.claim_next_zeros(&mut out) == 64, 820)?;
+            let k = sm.try_insert(42).map_err(|_| 821)?;
+            check(sm.get(k) == Some(&42), 822)?;
+            check(tbl.try_insert(1, 2) == Ok(None), 823)?;
+            check(tbl.get(&1) == Some(&2), 824)?;
+        }
+        let flt1 = rcore::page_fault_counts().map_err(|_| 825)?;
+        if pass == 1 {
+            check(flt1.minor == flt0.minor && flt1.major == flt0.major, 826)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn run(args: &ProcessArgs) -> Result<(), i32> {
+    test_fixed_vec(args)?;
+    test_ring_buf(args)?;
+    test_bit_set(args)?;
+    test_slot_map(args)?;
+    test_fixed_table(args)?;
+    test_bytes_and_str(args)?;
+    test_differential_fuzz(args)?;
+    #[cfg(not(miri))]
+    test_guard_pages_and_zero_faults(args)?;
+    Ok(())
+}
+
+fn main(args: ProcessArgs) -> i32 {
+    match run(&args) {
+        Ok(()) => {
+            let _ = rcore::write_stdout_all(b"collections_suite ok\n");
+            0
+        }
+        Err(code) => {
+            let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+            let mut b = rcore::bytes::ByteBuf::from_uninit_slice(&mut raw);
+            let _ = b.put_slice(b"collections_suite fail code=");
+            let _ = b.put_dec_i64(i64::from(code));
+            let _ = b.put_slice(b"\n");
+            let _ = rcore::write_stderr_all(b.as_bytes());
+            code
+        }
+    }
+}

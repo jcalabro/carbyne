@@ -131,7 +131,7 @@ cargo build --release --target x86_64-unknown-linux-gnu --tests --message-format
 cargo build --target aarch64-unknown-linux-gnu --tests --message-format=json > "$TMP_JSON_DIR/arm_dbg.json"
 cargo build --release --target aarch64-unknown-linux-gnu --tests --message-format=json > "$TMP_JSON_DIR/arm_rel.json"
 
-for name in smoke minimal_entry startup_and_mem entrypoint_abi_probe kernel_edge_runner alloc_suite alloc_bench; do
+for name in smoke minimal_entry startup_and_mem entrypoint_abi_probe kernel_edge_runner alloc_suite alloc_bench collections_suite collections_bench; do
     x86_dbg="$(extract_test_bin "$TMP_JSON_DIR/x86_dbg.json" "$name")"
     x86_rel="$(extract_test_bin "$TMP_JSON_DIR/x86_rel.json" "$name")"
     arm_dbg="$(extract_test_bin "$TMP_JSON_DIR/arm_dbg.json" "$name")"
@@ -153,4 +153,4 @@ for name in smoke minimal_entry startup_and_mem entrypoint_abi_probe kernel_edge
     verify_x86_v1_isa "$x86_rel"
 done
 
-echo "verify-elf ok (28 debug/release x86_64 + aarch64 binaries verified)"
+echo "verify-elf ok (36 debug/release x86_64 + aarch64 binaries verified)"

@@ -42,6 +42,14 @@ harness = false
 name = "alloc_bench"
 harness = false
 
+[[test]]
+name = "collections_suite"
+harness = false
+
+[[test]]
+name = "collections_bench"
+harness = false
+
 [profile.dev]
 panic = "abort"
 

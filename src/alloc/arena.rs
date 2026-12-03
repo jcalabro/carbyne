@@ -3,6 +3,9 @@ use core::mem::{self, MaybeUninit};
 use core::ptr;
 use core::slice;
 
+use crate::bytes::{ByteBuf, FixedStr};
+use crate::collections::{BitSet, FixedTable, FixedVec, RingBuf, SlotMap};
+
 use super::{Align, AllocError, MAX_ALLOC_BYTES, Pool, Zeroable, round_up_pow2};
 
 /// Linear memory partitioner and batch slice allocator over a contiguous `'a` backing span.
@@ -179,6 +182,62 @@ impl<'a> Arena<'a> {
         slot_align: Align,
     ) -> Result<Pool<'a, T>, AllocError> {
         Pool::new_in(self, capacity, slot_align)
+    }
+
+    /// Carves a bounded [`FixedVec`] with room for `capacity` elements of `T` in `O(1)`.
+    #[inline]
+    pub fn carve_vec<T>(&mut self, capacity: usize) -> Result<FixedVec<'a, T>, AllocError> {
+        FixedVec::new_in(self, capacity)
+    }
+
+    /// Carves a power-of-two [`RingBuf`] with at least `min_capacity` slots in `O(1)`.
+    #[inline]
+    pub fn carve_ring<T>(&mut self, min_capacity: usize) -> Result<RingBuf<'a, T>, AllocError> {
+        RingBuf::new_in(self, min_capacity)
+    }
+
+    /// Carves a zero-initialized [`BitSet`] of `bit_len` bits (`O(1)` on virgin arenas).
+    #[inline]
+    pub fn carve_bitset(&mut self, bit_len: usize) -> Result<BitSet<'a>, AllocError> {
+        BitSet::new_in(self, bit_len)
+    }
+
+    /// Carves a generational [`SlotMap`] for `capacity` entries in `O(1)` (0 bytes written).
+    #[inline]
+    pub fn carve_slot_map<V>(&mut self, capacity: u32) -> Result<SlotMap<'a, V>, AllocError> {
+        SlotMap::new_in(self, capacity)
+    }
+
+    /// Carves a 16-way SIMD [`FixedTable`] for up to `capacity` entries with an explicit `seed`.
+    #[inline]
+    pub fn carve_table<K, V>(
+        &mut self,
+        capacity: usize,
+        seed: u64,
+    ) -> Result<FixedTable<'a, K, V>, AllocError> {
+        FixedTable::new_in(self, capacity, seed)
+    }
+
+    /// Carves a [`FixedTable`] using a custom [`core::hash::BuildHasher`].
+    #[inline]
+    pub fn carve_table_with_hasher<K, V, S>(
+        &mut self,
+        capacity: usize,
+        hasher: S,
+    ) -> Result<FixedTable<'a, K, V, S>, AllocError> {
+        FixedTable::new_in_with_hasher(self, capacity, hasher)
+    }
+
+    /// Carves a bounded [`ByteBuf`] with room for `capacity` bytes in `O(1)`.
+    #[inline]
+    pub fn carve_byte_buf(&mut self, capacity: usize) -> Result<ByteBuf<'a>, AllocError> {
+        ByteBuf::new_in(self, capacity)
+    }
+
+    /// Carves a bounded UTF-8 [`FixedStr`] with room for `byte_capacity` bytes in `O(1)`.
+    #[inline]
+    pub fn carve_str(&mut self, byte_capacity: usize) -> Result<FixedStr<'a>, AllocError> {
+        FixedStr::new_in(self, byte_capacity)
     }
 
     /// Creates a lexical sub-scope over the unallocated remainder of `self`.
@@ -421,6 +480,34 @@ impl<'a> Arena<'a> {
         Ok((chunk, self.is_virgin_zeroed))
     }
 
+    /// Checks whether sequential allocations `chunks` fit in `self` without mutating `self`.
+    pub(crate) fn ensure_chunks_fit(&self, chunks: &[(usize, Align)]) -> Result<(), AllocError> {
+        let base = self.rest.as_ptr().addr();
+        let rem = self.rest.len();
+        let mut used = 0usize;
+
+        for &(len, align) in chunks {
+            if align > self.base_align {
+                return Err(AllocError::AlignmentExceedsBase);
+            }
+            if len > 0 {
+                let pad = base.wrapping_add(used).wrapping_neg() & (align.as_usize() - 1);
+                used = used
+                    .checked_add(pad)
+                    .and_then(|u| u.checked_add(len))
+                    .ok_or(AllocError::LayoutOverflow)?;
+                if used > MAX_ALLOC_BYTES {
+                    return Err(AllocError::LayoutOverflow);
+                }
+                if used > rem {
+                    return Err(AllocError::OutOfMemory);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Checks whether two sequential allocations `(len1, align1)` followed by `(len2, align2)`
     /// fit in `self` without mutating `self`. Uses relative byte offsets so mappings near the top
     /// of the address space return `OutOfMemory` rather than overflowing `usize::MAX`.
@@ -431,39 +518,7 @@ impl<'a> Arena<'a> {
         len2: usize,
         align2: Align,
     ) -> Result<(), AllocError> {
-        let base = self.rest.as_ptr().addr();
-        let rem = self.rest.len();
-        let mut used = 0usize;
-
-        if len1 > 0 {
-            let pad1 = base.wrapping_add(used).wrapping_neg() & (align1.as_usize() - 1);
-            used = used
-                .checked_add(pad1)
-                .and_then(|u| u.checked_add(len1))
-                .ok_or(AllocError::LayoutOverflow)?;
-            if used > MAX_ALLOC_BYTES {
-                return Err(AllocError::LayoutOverflow);
-            }
-            if used > rem {
-                return Err(AllocError::OutOfMemory);
-            }
-        }
-
-        if len2 > 0 {
-            let pad2 = base.wrapping_add(used).wrapping_neg() & (align2.as_usize() - 1);
-            used = used
-                .checked_add(pad2)
-                .and_then(|u| u.checked_add(len2))
-                .ok_or(AllocError::LayoutOverflow)?;
-            if used > MAX_ALLOC_BYTES {
-                return Err(AllocError::LayoutOverflow);
-            }
-            if used > rem {
-                return Err(AllocError::OutOfMemory);
-            }
-        }
-
-        Ok(())
+        self.ensure_chunks_fit(&[(len1, align1), (len2, align2)])
     }
 }
 

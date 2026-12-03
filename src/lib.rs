@@ -14,6 +14,8 @@
 
 pub mod alloc;
 mod args;
+pub mod bytes;
+pub mod collections;
 
 #[doc(hidden)]
 pub mod mem;

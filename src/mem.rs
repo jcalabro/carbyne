@@ -151,6 +151,238 @@ pub fn c_str_len(s: &CStr) -> usize {
     unsafe { c_string_len(s.as_ptr().cast::<u8>()) }
 }
 
+/// Returns the first index of `needle` in `haystack`, or `None` if absent.
+///
+/// Never reads outside `haystack`, making it safe adjacent to `PROT_NONE` guard pages.
+#[must_use]
+#[inline]
+pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let len = haystack.len();
+    if len == 0 {
+        return None;
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `haystack` is valid for reads of `len` initialized bytes.
+    unsafe {
+        find_byte_x86(haystack.as_ptr(), len, needle)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    // SAFETY: `haystack` is valid for reads of `len` initialized bytes.
+    unsafe {
+        find_byte_aarch64(haystack.as_ptr(), len, needle)
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(miri)),
+        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+    )))]
+    {
+        let mut i = 0usize;
+        while i < len {
+            // SAFETY: `i < len` within `haystack`.
+            let p = unsafe { haystack.as_ptr().add(i) };
+            // SAFETY: `p` is within readable `haystack`.
+            let b = unsafe { *p };
+            if b == needle {
+                return Some(i);
+            }
+            i = i.wrapping_add(1);
+        }
+        None
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+unsafe fn find_byte_x86(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
+    use core::arch::x86_64::{
+        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+
+    let mut i = 0usize;
+    if len >= 16 {
+        // SAFETY: `x86_64` baseline guarantees SSE2.
+        let splat = unsafe { _mm_set1_epi8(needle.cast_signed()) };
+
+        while len - i >= 64 {
+            // SAFETY: `i + 64 <= len` within readable `ptr`.
+            let p0 = unsafe { ptr.add(i) }.cast();
+            // SAFETY: `i + 64 <= len` within readable `ptr`.
+            let p1 = unsafe { ptr.add(i + 16) }.cast();
+            // SAFETY: `i + 64 <= len` within readable `ptr`.
+            let p2 = unsafe { ptr.add(i + 32) }.cast();
+            // SAFETY: `i + 64 <= len` within readable `ptr`.
+            let p3 = unsafe { ptr.add(i + 48) }.cast();
+
+            // SAFETY: Unaligned 16-byte SSE2 loads within `ptr[..len]`.
+            let v0 = unsafe { _mm_loadu_si128(p0) };
+            // SAFETY: Unaligned 16-byte SSE2 loads within `ptr[..len]`.
+            let v1 = unsafe { _mm_loadu_si128(p1) };
+            // SAFETY: Unaligned 16-byte SSE2 loads within `ptr[..len]`.
+            let v2 = unsafe { _mm_loadu_si128(p2) };
+            // SAFETY: Unaligned 16-byte SSE2 loads within `ptr[..len]`.
+            let v3 = unsafe { _mm_loadu_si128(p3) };
+
+            // SAFETY: Pure SSE2 register ops.
+            let c0 = unsafe { _mm_cmpeq_epi8(v0, splat) };
+            // SAFETY: Pure SSE2 register ops.
+            let c1 = unsafe { _mm_cmpeq_epi8(v1, splat) };
+            // SAFETY: Pure SSE2 register ops.
+            let c2 = unsafe { _mm_cmpeq_epi8(v2, splat) };
+            // SAFETY: Pure SSE2 register ops.
+            let c3 = unsafe { _mm_cmpeq_epi8(v3, splat) };
+
+            // SAFETY: Pure SSE2 register ops.
+            let any01 = unsafe { _mm_or_si128(c0, c1) };
+            // SAFETY: Pure SSE2 register ops.
+            let any23 = unsafe { _mm_or_si128(c2, c3) };
+            // SAFETY: Pure SSE2 register ops.
+            let any = unsafe { _mm_or_si128(any01, any23) };
+            // SAFETY: Pure SSE2 register ops.
+            let any_mask = unsafe { _mm_movemask_epi8(any) };
+
+            if any_mask != 0 {
+                // SAFETY: Pure SSE2 register ops.
+                let m0 = unsafe { _mm_movemask_epi8(c0) };
+                if m0 != 0 {
+                    return Some(i + m0.trailing_zeros() as usize);
+                }
+                // SAFETY: Pure SSE2 register ops.
+                let m1 = unsafe { _mm_movemask_epi8(c1) };
+                if m1 != 0 {
+                    return Some(i + 16 + m1.trailing_zeros() as usize);
+                }
+                // SAFETY: Pure SSE2 register ops.
+                let m2 = unsafe { _mm_movemask_epi8(c2) };
+                if m2 != 0 {
+                    return Some(i + 32 + m2.trailing_zeros() as usize);
+                }
+                // SAFETY: Pure SSE2 register ops.
+                let m3 = unsafe { _mm_movemask_epi8(c3) };
+                return Some(i + 48 + m3.trailing_zeros() as usize);
+            }
+            i += 64;
+        }
+
+        while len - i >= 16 {
+            // SAFETY: `i + 16 <= len` within readable `ptr`.
+            let p = unsafe { ptr.add(i) }.cast();
+            // SAFETY: Unaligned 16-byte SSE2 load within `ptr[..len]`.
+            let v = unsafe { _mm_loadu_si128(p) };
+            // SAFETY: Pure SSE2 register ops.
+            let cmp = unsafe { _mm_cmpeq_epi8(v, splat) };
+            // SAFETY: Pure SSE2 register ops.
+            let mask = unsafe { _mm_movemask_epi8(cmp) };
+            if mask != 0 {
+                return Some(i + mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+
+        if i < len {
+            let tail = len - 16;
+            // SAFETY: `len >= 16`, so `[tail..len]` is an in-bounds 16-byte window.
+            let p = unsafe { ptr.add(tail) }.cast();
+            // SAFETY: Unaligned 16-byte SSE2 load within `ptr[..len]`.
+            let v = unsafe { _mm_loadu_si128(p) };
+            // SAFETY: Pure SSE2 register ops.
+            let cmp = unsafe { _mm_cmpeq_epi8(v, splat) };
+            // SAFETY: Pure SSE2 register ops.
+            let mask = unsafe { _mm_movemask_epi8(cmp) };
+            if mask != 0 {
+                return Some(tail + mask.trailing_zeros() as usize);
+            }
+            return None;
+        }
+        return None;
+    }
+
+    while i < len {
+        // SAFETY: `i < len` within readable `ptr`.
+        let p = unsafe { ptr.add(i) };
+        // SAFETY: `p` is within readable `ptr[..len]`.
+        let b = unsafe { *p };
+        if b == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+unsafe fn find_byte_aarch64(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
+    use core::arch::aarch64::{
+        vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
+        vshrn_n_u16,
+    };
+
+    let mut i = 0usize;
+    if len >= 16 {
+        // SAFETY: `neon` feature is enabled.
+        let splat = unsafe { vdupq_n_u8(needle) };
+
+        while len - i >= 16 {
+            // SAFETY: `i + 16 <= len` within readable `ptr`.
+            let p = unsafe { ptr.add(i) };
+            // SAFETY: Unaligned 16-byte AdvSIMD load within `ptr[..len]`.
+            let v = unsafe { vld1q_u8(p) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let cmp = unsafe { vceqq_u8(v, splat) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let cmp_u16 = unsafe { vreinterpretq_u16_u8(cmp) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let narrow = unsafe { vshrn_n_u16(cmp_u16, 4) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let narrow_u64 = unsafe { vreinterpret_u64_u8(narrow) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let bits = unsafe { vget_lane_u64(narrow_u64, 0) };
+            if bits != 0 {
+                return Some(i + (bits.trailing_zeros() as usize >> 2));
+            }
+            i += 16;
+        }
+
+        if i < len {
+            let tail = len - 16;
+            // SAFETY: `len >= 16`, so `[tail..len]` is an in-bounds 16-byte window.
+            let p = unsafe { ptr.add(tail) };
+            // SAFETY: Unaligned 16-byte AdvSIMD load within `ptr[..len]`.
+            let v = unsafe { vld1q_u8(p) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let cmp = unsafe { vceqq_u8(v, splat) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let cmp_u16 = unsafe { vreinterpretq_u16_u8(cmp) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let narrow = unsafe { vshrn_n_u16(cmp_u16, 4) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let narrow_u64 = unsafe { vreinterpret_u64_u8(narrow) };
+            // SAFETY: Pure AdvSIMD register ops.
+            let bits = unsafe { vget_lane_u64(narrow_u64, 0) };
+            if bits != 0 {
+                return Some(tail + (bits.trailing_zeros() as usize >> 2));
+            }
+            return None;
+        }
+        return None;
+    }
+
+    while i < len {
+        // SAFETY: `i < len` within readable `ptr`.
+        let p = unsafe { ptr.add(i) };
+        // SAFETY: `p` is within readable `ptr[..len]`.
+        let b = unsafe { *p };
+        if b == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 // Loads overlapping head+tail registers before issuing any stores, keeping `0..=32`
 // byte copies branchless on overlap direction, immune to `Uninit` poison, and
 // pointer-provenance preserving.
