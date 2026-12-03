@@ -113,10 +113,20 @@ impl Rng {
     /// Fills `dest` with deterministic pseudo-random bytes in 8-byte chunks.
     #[inline]
     pub fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let [mut s0, mut s1, mut s2, mut s3] = self.s;
         let (chunks, rem) = dest.as_chunks_mut::<8>();
         for chunk in chunks {
-            *chunk = self.next_u64().to_le_bytes();
+            let result = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+            let t = s1 << 17;
+            s2 ^= s0;
+            s3 ^= s1;
+            s1 ^= s2;
+            s0 ^= s3;
+            s2 ^= t;
+            s3 = s3.rotate_left(45);
+            *chunk = result.to_le_bytes();
         }
+        self.s = [s0, s1, s2, s3];
 
         if !rem.is_empty() {
             let tail = self.next_u64().to_le_bytes();
@@ -129,9 +139,19 @@ impl Rng {
     /// Fills `dest` with deterministic pseudo-random `u64` values in a tight batch loop.
     #[inline]
     pub fn fill_u64(&mut self, dest: &mut [u64]) {
+        let [mut s0, mut s1, mut s2, mut s3] = self.s;
         for slot in dest {
-            *slot = self.next_u64();
+            let result = s0.wrapping_add(s3).rotate_left(23).wrapping_add(s0);
+            let t = s1 << 17;
+            s2 ^= s0;
+            s3 ^= s1;
+            s1 ^= s2;
+            s0 ^= s3;
+            s2 ^= t;
+            s3 = s3.rotate_left(45);
+            *slot = result;
         }
+        self.s = [s0, s1, s2, s3];
     }
 
     /// Returns a uniform integer in `0..bound` using Lemire's nearly divisionless unbiased method.
@@ -340,7 +360,7 @@ pub struct ChaCha8Rng {
 impl fmt::Debug for ChaCha8Rng {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChaCha8Rng")
-            .field("counter", &self.counter)
+            .field("block_counter", &self.block_counter())
             .field("stream", &self.stream)
             .finish_non_exhaustive()
     }
@@ -371,17 +391,22 @@ impl ChaCha8Rng {
         }
     }
 
-    /// Seeks the stream directly to block `counter` (each block is 64 bytes).
+    /// Seeks the stream directly to the start of 64-byte block `counter`.
     #[inline]
     pub const fn set_block_counter(&mut self, counter: u64) {
         self.counter = counter;
         self.pos = 64;
     }
 
+    /// Returns the index of the current 64-byte block (`initial_counter + bytes_consumed / 64`).
     #[must_use]
     #[inline]
     pub const fn block_counter(&self) -> u64 {
-        self.counter
+        if self.pos < 64 {
+            self.counter.wrapping_sub(1)
+        } else {
+            self.counter
+        }
     }
 
     #[must_use]
@@ -394,6 +419,15 @@ impl ChaCha8Rng {
     #[must_use]
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
+        if let Some(chunk) = self
+            .buf
+            .get(self.pos..self.pos.wrapping_add(8))
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        {
+            self.pos += 8;
+            return u64::from_le_bytes(chunk);
+        }
+
         let mut bytes = [0u8; 8];
         self.fill_bytes(&mut bytes);
         u64::from_le_bytes(bytes)
@@ -403,13 +437,22 @@ impl ChaCha8Rng {
     #[must_use]
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
+        if let Some(chunk) = self
+            .buf
+            .get(self.pos..self.pos.wrapping_add(4))
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        {
+            self.pos += 4;
+            return u32::from_le_bytes(chunk);
+        }
+
         let mut bytes = [0u8; 4];
         self.fill_bytes(&mut bytes);
         u32::from_le_bytes(bytes)
     }
 
-    /// Fills `dest` directly from the `ChaCha8` keystream, writing 64-byte blocks with zero extra
-    /// buffering whenever possible.
+    /// Fills `dest` directly from the `ChaCha8` keystream, emitting full 64-byte blocks via SIMD
+    /// with zero extra buffering whenever possible.
     pub fn fill_bytes(&mut self, mut dest: &mut [u8]) {
         // 1. Drain any buffered bytes first.
         if self.pos < 64 && !dest.is_empty() {
@@ -426,19 +469,50 @@ impl ChaCha8Rng {
         }
 
         // 2. Emit full 64-byte blocks directly into `dest`.
-        while dest.len() >= 64 {
-            let block = chacha8_block(&self.key, self.counter, self.stream);
-            self.counter = self.counter.wrapping_add(1);
-            if let Some(dst) = dest.get_mut(..64) {
-                dst.copy_from_slice(&block);
+        let full_bytes = dest.len() & !63;
+        if full_bytes >= 64
+            && let Some(full_dst) = dest.get_mut(..full_bytes)
+        {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            {
+                self.counter = super::chacha_simd::fill_full_blocks(
+                    &self.key,
+                    self.counter,
+                    self.stream,
+                    full_dst,
+                );
             }
-            dest = dest.get_mut(64..).unwrap_or(&mut []);
+
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                let (blocks, _) = full_dst.as_chunks_mut::<64>();
+                for block in blocks {
+                    *block = chacha8_block(&self.key, self.counter, self.stream);
+                    self.counter = self.counter.wrapping_add(1);
+                }
+            }
+
+            dest = dest.get_mut(full_bytes..).unwrap_or(&mut []);
         }
 
         // 3. Refill internal buffer for any trailing `< 64` bytes.
         if !dest.is_empty() {
-            self.buf = chacha8_block(&self.key, self.counter, self.stream);
-            self.counter = self.counter.wrapping_add(1);
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            {
+                self.counter = super::chacha_simd::fill_full_blocks(
+                    &self.key,
+                    self.counter,
+                    self.stream,
+                    &mut self.buf,
+                );
+            }
+
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                self.buf = chacha8_block(&self.key, self.counter, self.stream);
+                self.counter = self.counter.wrapping_add(1);
+            }
+
             let take = dest.len();
             if let Some(src) = self.buf.get(..take) {
                 dest.copy_from_slice(src);
@@ -447,9 +521,17 @@ impl ChaCha8Rng {
         }
     }
 
-    /// Fills `dest` with `u64` values from the `ChaCha8` keystream.
+    /// Fills `dest` with `u64` values from the `ChaCha8` keystream in 64-byte SIMD batches.
     pub fn fill_u64(&mut self, dest: &mut [u64]) {
-        for slot in dest {
+        let (chunks, rem) = dest.as_chunks_mut::<32>();
+        let mut raw = [0u8; 256];
+        for chunk in chunks {
+            self.fill_bytes(&mut raw);
+            for (slot, bytes) in chunk.iter_mut().zip(raw.as_chunks::<8>().0.iter()) {
+                *slot = u64::from_le_bytes(*bytes);
+            }
+        }
+        for slot in rem {
             *slot = self.next_u64();
         }
     }

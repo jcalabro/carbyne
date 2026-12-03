@@ -8,6 +8,7 @@ const NANOS_PER_HOUR: u64 = 60 * NANOS_PER_MINUTE;
 const NANOS_PER_DAY: u64 = 24 * NANOS_PER_HOUR;
 
 /// Non-negative span of time with exact nanosecond resolution (`0..=584.9` years).
+#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Duration {
     nanos: u64,

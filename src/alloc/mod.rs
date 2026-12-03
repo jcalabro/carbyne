@@ -14,14 +14,19 @@ mod pool;
 
 use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
-use core::num::{Saturating, Wrapping};
+use core::num::{
+    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize, NonZeroU8, NonZeroU16, NonZeroU32,
+    NonZeroU64, NonZeroUsize, Saturating, Wrapping,
+};
 use core::ptr::NonNull;
 use core::sync::atomic::{
     AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicPtr, AtomicU8,
     AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
 };
 
-use crate::Errno;
+use crate::rand::Seed;
+use crate::time::{Deadline, Duration, Instant, TimerToken, UnixTimestamp};
+use crate::{Errno, Fd, PageFaults};
 
 pub use arena::{Arena, Scratch};
 pub use map::{GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
@@ -208,3 +213,58 @@ unsafe impl<A: Zeroable, B: Zeroable, C: Zeroable> Zeroable for (A, B, C) {}
 // SAFETY: Every tuple field is `Zeroable` and any padding bytes accept `0x00`.
 #[allow(unsafe_code)]
 unsafe impl<A: Zeroable, B: Zeroable, C: Zeroable, D: Zeroable> Zeroable for (A, B, C, D) {}
+
+macro_rules! impl_zeroable_option_nonzero {
+    ($($nz:ty),* $(,)?) => {
+        $(
+            // SAFETY: Rust guarantees niche layout for `Option<NonZero*>` with `None` as all-zeros.
+            #[allow(unsafe_code)]
+            unsafe impl Zeroable for Option<$nz> {}
+        )*
+    };
+}
+
+impl_zeroable_option_nonzero!(
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroUsize,
+    NonZeroI8,
+    NonZeroI16,
+    NonZeroI32,
+    NonZeroI64,
+    NonZeroIsize,
+);
+
+// SAFETY: `Duration` is `#[repr(transparent)]` over `u64` (`0` = `Duration::ZERO`).
+#[allow(unsafe_code)]
+unsafe impl Zeroable for Duration {}
+
+// SAFETY: `Instant` is `#[repr(transparent)]` over `u64` (`0` = `Instant::EPOCH`).
+#[allow(unsafe_code)]
+unsafe impl Zeroable for Instant {}
+
+// SAFETY: `Deadline` is `#[repr(transparent)]` over `Instant` (`0` = `Deadline::IMMEDIATE`).
+#[allow(unsafe_code)]
+unsafe impl Zeroable for Deadline {}
+
+// SAFETY: `UnixTimestamp` is `#[repr(C)]` `{ secs: i64, subsec_nanos: u32 }`; all-zeros is `UNIX_EPOCH` (`0 < 1e9`).
+#[allow(unsafe_code)]
+unsafe impl Zeroable for UnixTimestamp {}
+
+// SAFETY: `TimerToken` is `#[repr(transparent)]` over `NonZeroU64`, so `Option<TimerToken>` represents `None` as `0`.
+#[allow(unsafe_code)]
+unsafe impl Zeroable for Option<TimerToken> {}
+
+// SAFETY: `Seed` is `#[repr(transparent)]` over `[u8; 32]`.
+#[allow(unsafe_code)]
+unsafe impl Zeroable for Seed {}
+
+// SAFETY: `Fd` is `#[repr(transparent)]` over `i32` (`0` = `Fd::STDIN`).
+#[allow(unsafe_code)]
+unsafe impl Zeroable for Fd {}
+
+// SAFETY: `PageFaults` is `#[repr(C)]` `{ minor: u64, major: u64 }`.
+#[allow(unsafe_code)]
+unsafe impl Zeroable for PageFaults {}

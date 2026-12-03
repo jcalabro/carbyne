@@ -9,6 +9,7 @@ const NANOS_PER_SEC_I128: i128 = 1_000_000_000;
 /// Monotonic point in time (`u64` nanoseconds relative to an opaque epoch).
 ///
 /// Never represents wall-clock time and cannot be converted to or from [`UnixTimestamp`].
+#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Instant {
     nanos: u64,
@@ -103,6 +104,7 @@ impl Instant {
 }
 
 /// Monotonic point in time by which an operation must complete.
+#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Deadline {
     at: Instant,
@@ -183,6 +185,7 @@ impl Deadline {
 /// Always normalized with `0 <= subsec_nanos < 1_000_000_000` where the represented instant is
 /// `secs + subsec_nanos * 10^-9` (matching POSIX `timespec` and preserving chronological `Ord`
 /// across negative timestamps). Never use `UnixTimestamp` for timeouts or interval arithmetic.
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnixTimestamp {
     secs: i64,

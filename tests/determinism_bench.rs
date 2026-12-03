@@ -169,10 +169,7 @@ fn main(args: ProcessArgs) -> i32 {
         return 11;
     };
     let batch_timers = if full { 1024usize } else { 32usize };
-    let Some(dummy_tok) = TimerToken::from_u64(1u64 << 32) else {
-        return 12;
-    };
-    let mut expired = [dummy_tok; 256];
+    let mut expired = [TimerToken::DANGLING; 256];
 
     for s in samples.iter_mut().take(trials) {
         wheel.clear();

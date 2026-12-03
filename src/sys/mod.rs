@@ -10,6 +10,9 @@ pub use linux::__rcore_miri_start;
 pub use linux::__rcore_start;
 
 #[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux::__probe_vdso_elf;
+#[cfg(target_os = "linux")]
 pub(crate) use linux::OsClockSource;
 #[cfg(all(target_os = "linux", not(miri), not(target_arch = "x86_64")))]
 pub(crate) use linux::ensure_os_page_aligned;
@@ -28,12 +31,14 @@ pub use linux::{
 pub(crate) use linux::{miri_map_zeroed, miri_mark_uninit, miri_unmap};
 
 /// Cumulative process page-fault counters reported by the OS kernel.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageFaults {
     pub minor: u64,
     pub major: u64,
 }
 
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fd(i32);
 

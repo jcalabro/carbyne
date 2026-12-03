@@ -9,6 +9,7 @@ use super::rng::chacha8_block;
 ///
 /// Formats as lowercase hexadecimal in [`fmt::Debug`] so failing simulation seeds can be
 /// logged and replayed verbatim.
+#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Seed([u8; 32]);
 

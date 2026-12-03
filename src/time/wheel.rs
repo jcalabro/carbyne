@@ -1,15 +1,61 @@
 use core::fmt;
+use core::num::NonZeroU64;
 
 use crate::alloc::{Align, AllocError, Arena};
-use crate::collections::{CapError, SlotKey, SlotMap};
+use crate::collections::CapError;
 
 use super::{Duration, Instant};
 
 const NUM_LEVELS: usize = 6;
 const SLOTS_PER_LEVEL: usize = 64;
-const TOTAL_SLOTS: usize = NUM_LEVELS * SLOTS_PER_LEVEL;
 const OVERFLOW_LEVEL: u8 = 6;
 const WHEEL_BITS: u32 = 36; // 6 levels * 6 bits/level
+const NONE_IDX: u32 = u32::MAX;
+
+/// Branchless Granlund-Montgomery exact unsigned 64-bit divider (`n / d` for any `d >= 1`).
+#[derive(Clone, Copy)]
+struct FastDivU64 {
+    mul: u64,
+    s1: u32,
+    s2: u32,
+}
+
+impl FastDivU64 {
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn new(d: u64) -> Self {
+        if d == 1 {
+            return Self {
+                mul: 0,
+                s1: 0,
+                s2: 0,
+            };
+        }
+        if d.is_power_of_two() {
+            let k = d.trailing_zeros();
+            return Self {
+                mul: 0,
+                s1: 1,
+                s2: k - 1,
+            };
+        }
+        let l = 64 - d.leading_zeros();
+        let two_l_minus_d = (1u64 << (l - 1)).wrapping_mul(2).wrapping_sub(d);
+        let mul = (((two_l_minus_d as u128) << 64) / (d as u128)) as u64 + 1;
+        Self {
+            mul,
+            s1: 1,
+            s2: l - 1,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn div(self, n: u64) -> u64 {
+        let t = (((n as u128) * (self.mul as u128)) >> 64) as u64;
+        (t.wrapping_add(n.wrapping_sub(t) >> self.s1)) >> self.s2
+    }
+}
 
 /// Error returned when constructing a [`TimerWheel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,11 +75,11 @@ impl From<AllocError> for TimerWheelError {
 
 /// 64-bit ABA-safe handle identifying a scheduled timer in a [`TimerWheel`].
 ///
-/// Matches [`SlotKey`] layout (8 bytes; `Option<TimerToken>` is also 8 bytes) and can be
-/// round-tripped through a raw `u64` for `io_uring` `user_data` or protocol tables.
+/// Encodes `(generation << 32) | index` in a `NonZeroU64` (`8` bytes; `Option<TimerToken>` is also
+/// `8` bytes and [`crate::alloc::Zeroable`]), suitable for `io_uring` `user_data` round-trips.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TimerToken(SlotKey);
+pub struct TimerToken(NonZeroU64);
 
 const _: () = {
     assert!(size_of::<TimerToken>() == 8);
@@ -41,36 +87,69 @@ const _: () = {
 };
 
 impl fmt::Debug for TimerToken {
+    #[allow(clippy::cast_possible_truncation)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("TimerToken").field(&self.0).finish()
+        let raw = self.0.get();
+        f.debug_struct("TimerToken")
+            .field("index", &(raw as u32))
+            .field("generation", &((raw >> 32) as u32))
+            .finish()
     }
 }
 
 impl TimerToken {
+    /// Sentinel token guaranteed never to match any live timer in any [`TimerWheel`].
+    ///
+    /// Convenient for stack-initializing output buffers passed to [`TimerWheel::advance_to`]
+    /// (e.g. `let mut expired = [TimerToken::DANGLING; 64];`).
+    pub const DANGLING: Self =
+        Self(NonZeroU64::MIN.saturating_add(((2u64 << 32) | (NONE_IDX as u64)) - 1));
+
+    #[inline]
+    const fn pack(index: u32, generation: u32) -> Option<Self> {
+        if generation == 0 {
+            return None;
+        }
+        match NonZeroU64::new(((generation as u64) << 32) | (index as u64)) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn unpack(self) -> (u32, u32) {
+        let raw = self.0.get();
+        (raw as u32, (raw >> 32) as u32)
+    }
+
     #[must_use]
     #[inline]
     pub const fn to_u64(self) -> u64 {
-        self.0.to_u64()
+        self.0.get()
     }
 
     #[must_use]
     #[inline]
     pub const fn from_u64(raw: u64) -> Option<Self> {
-        match SlotKey::from_u64(raw) {
-            Some(key) => Some(Self(key)),
+        if (raw >> 32) == 0 {
+            return None;
+        }
+        match NonZeroU64::new(raw) {
+            Some(nz) => Some(Self(nz)),
             None => None,
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct TimerNode {
-    deadline: Instant,
-    level: u8,
-    slot: u8,
-    prev: Option<SlotKey>,
-    next: Option<SlotKey>,
-}
+/// 24-byte `Zeroable` entry tuple: `(deadline_nanos, [prev, next_or_free, generation, packed_loc])`.
+///
+/// - `generation` is odd (`1, 3, 5, ...`) when occupied and even (`0` virgin, `2, 4, ...` freed)
+///   when unoccupied. If `generation == u32::MAX` on removal, the slot is retired (`generation = 0`)
+///   so ABA wraparound is impossible.
+/// - `packed_loc` stores `((level as u32) << 8) | (slot as u32)`.
+type RawEntry = (u64, [u32; 4]);
+type RawHeads = [[u32; SLOTS_PER_LEVEL]; NUM_LEVELS];
 
 /// Fixed-capacity 6-level hierarchical hashed timer wheel carved from an [`Arena`].
 ///
@@ -78,11 +157,18 @@ struct TimerNode {
 /// 64-bit occupancy bitmasks, exact nanosecond expiry (never fires early), and backpressure-safe
 /// batch draining via [`TimerWheel::advance_to`].
 pub struct TimerWheel<'a> {
-    slots: SlotMap<'a, TimerNode>,
-    heads: &'a mut [Option<SlotKey>],
+    entries: &'a mut [RawEntry],
+    /// Stores `head_idx + 1` (`0` means empty) so `Arena::alloc_zeroed` initializes in `O(1)`.
+    heads: &'a mut RawHeads,
     occupied: [u64; NUM_LEVELS],
-    overflow_head: Option<SlotKey>,
+    overflow_head: u32,
+    min_overflow_tick: u64,
+    free_head: u32,
+    initialized: u32,
+    len: u32,
+    capacity: u32,
     tick_nanos: u64,
+    tick_div: FastDivU64,
     current_tick: u64,
     now: Instant,
 }
@@ -90,8 +176,8 @@ pub struct TimerWheel<'a> {
 impl fmt::Debug for TimerWheel<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TimerWheel")
-            .field("len", &self.len())
-            .field("capacity", &self.capacity())
+            .field("len", &self.len)
+            .field("capacity", &self.capacity)
             .field("tick_nanos", &self.tick_nanos)
             .field("now", &self.now)
             .finish()
@@ -113,33 +199,42 @@ impl<'a> TimerWheel<'a> {
         if tick_nanos == 0 {
             return Err(TimerWheelError::ZeroTick);
         }
+        if capacity == NONE_IDX {
+            return Err(TimerWheelError::Alloc(AllocError::LayoutOverflow));
+        }
 
         let cap = capacity as usize;
-        let u32_bytes = cap
-            .checked_mul(size_of::<u32>())
+        let entry_bytes = cap
+            .checked_mul(size_of::<RawEntry>())
             .ok_or(AllocError::LayoutOverflow)?;
-        let node_bytes = cap
-            .checked_mul(size_of::<TimerNode>())
-            .ok_or(AllocError::LayoutOverflow)?;
-        let heads_bytes = TOTAL_SLOTS * size_of::<Option<SlotKey>>();
+        let heads_bytes = size_of::<RawHeads>();
 
         arena.ensure_chunks_fit(&[
-            (u32_bytes, Align::of::<u32>()),
-            (node_bytes, Align::of::<TimerNode>()),
-            (u32_bytes, Align::of::<u32>()),
-            (heads_bytes, Align::of::<Option<SlotKey>>()),
+            (entry_bytes, Align::of::<RawEntry>()),
+            (heads_bytes, Align::of::<RawHeads>()),
         ])?;
 
-        let slots = SlotMap::new_in(arena, capacity)?;
-        let heads = arena.alloc_copied(TOTAL_SLOTS, None)?;
+        let entries = arena.alloc_zeroed::<RawEntry>(cap)?;
+        let heads_slice = arena.alloc_zeroed::<RawHeads>(1)?;
+        let Some(heads) = heads_slice.first_mut() else {
+            return Err(TimerWheelError::Alloc(AllocError::OutOfMemory));
+        };
+
+        let tick_div = FastDivU64::new(tick_nanos);
 
         Ok(Self {
-            slots,
+            entries,
             heads,
             occupied: [0; NUM_LEVELS],
-            overflow_head: None,
+            overflow_head: NONE_IDX,
+            min_overflow_tick: u64::MAX,
+            free_head: NONE_IDX,
+            initialized: 0,
+            len: 0,
+            capacity,
             tick_nanos,
-            current_tick: start.as_nanos() / tick_nanos,
+            tick_div,
+            current_tick: tick_div.div(start.as_nanos()),
             now: start,
         })
     }
@@ -147,25 +242,25 @@ impl<'a> TimerWheel<'a> {
     #[must_use]
     #[inline]
     pub const fn len(&self) -> u32 {
-        self.slots.len()
+        self.len
     }
 
     #[must_use]
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.len == 0
     }
 
     #[must_use]
     #[inline]
     pub const fn capacity(&self) -> u32 {
-        self.slots.capacity()
+        self.capacity
     }
 
     #[must_use]
     #[inline]
     pub const fn remaining(&self) -> u32 {
-        self.slots.remaining()
+        self.capacity - self.len
     }
 
     #[must_use]
@@ -182,57 +277,176 @@ impl<'a> TimerWheel<'a> {
 
     #[must_use]
     #[inline]
-    pub const fn contains(&self, token: TimerToken) -> bool {
-        self.slots.contains_key(token.0)
+    pub fn contains(&self, token: TimerToken) -> bool {
+        let (idx, generation) = token.unpack();
+        if (generation & 1) == 0 {
+            return false;
+        }
+        self.entries
+            .get(idx as usize)
+            .is_some_and(|entry| entry.1[2] == generation)
     }
 
     #[must_use]
     #[inline]
     pub fn deadline_of(&self, token: TimerToken) -> Option<Instant> {
-        self.slots.get(token.0).map(|n| n.deadline)
+        let (idx, generation) = token.unpack();
+        if (generation & 1) == 0 {
+            return None;
+        }
+        let entry = self.entries.get(idx as usize)?;
+        if entry.1[2] == generation {
+            Some(Instant::from_nanos(entry.0))
+        } else {
+            None
+        }
     }
 
     /// Schedules a timer to fire at `deadline` (or on the next [`TimerWheel::advance_to`] call if
     /// `deadline <= self.now()`). Returns `Err(CapError)` when at capacity.
     pub fn schedule(&mut self, deadline: Instant) -> Result<TimerToken, CapError> {
-        let target_tick = deadline.as_nanos() / self.tick_nanos;
-        let (level, slot) = locate_bucket(self.current_tick, target_tick);
+        if self.len >= self.capacity {
+            return Err(CapError);
+        }
 
-        let node = TimerNode {
-            deadline,
-            level,
-            slot,
-            prev: None,
-            next: None,
+        let (idx, generation) = if self.free_head == NONE_IDX {
+            if self.initialized >= self.capacity {
+                return Err(CapError);
+            }
+            let idx = self.initialized;
+            self.initialized += 1;
+            (idx, 1)
+        } else {
+            let idx = self.free_head;
+            let Some(slot_ref) = self.entries.get(idx as usize) else {
+                return Err(CapError);
+            };
+            self.free_head = slot_ref.1[1];
+            (idx, slot_ref.1[2].wrapping_add(1))
         };
 
-        let key = self.slots.try_insert(node).map_err(|_| CapError)?;
-        self.link_into_bucket(key, level, slot);
-        Ok(TimerToken(key))
+        let target_tick = self.tick_div.div(deadline.as_nanos());
+        let (level, slot) = locate_bucket(self.current_tick, target_tick);
+        let old_head = self.get_head(level, slot);
+        let packed_loc = (u32::from(level) << 8) | u32::from(slot);
+
+        let Some(entry_mut) = self.entries.get_mut(idx as usize) else {
+            return Err(CapError);
+        };
+        *entry_mut = (
+            deadline.as_nanos(),
+            [NONE_IDX, old_head, generation, packed_loc],
+        );
+
+        if old_head != NONE_IDX
+            && let Some(prev_head_entry) = self.entries.get_mut(old_head as usize)
+        {
+            prev_head_entry.1[0] = idx;
+        }
+
+        self.set_head(level, slot, idx);
+        if level == OVERFLOW_LEVEL && target_tick < self.min_overflow_tick {
+            self.min_overflow_tick = target_tick;
+        }
+
+        self.len += 1;
+        TimerToken::pack(idx, generation).ok_or(CapError)
     }
 
     /// Schedules a timer relative to `self.now()` (saturating at `Instant::MAX` on overflow).
+    #[inline]
     pub fn schedule_after(&mut self, delay: Duration) -> Result<TimerToken, CapError> {
         self.schedule(self.now.saturating_add(delay))
     }
 
     /// Cancels `token` in `O(1)` time. Returns `false` if already expired, cancelled, or stale.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn cancel(&mut self, token: TimerToken) -> bool {
-        let Some(node) = self.slots.get(token.0).copied() else {
+        let (idx, generation) = token.unpack();
+        if (generation & 1) == 0 {
+            return false;
+        }
+        let Some(&(_, meta)) = self.entries.get(idx as usize) else {
             return false;
         };
+        if meta[2] != generation {
+            return false;
+        }
 
-        self.unlink_from_bucket(token.0, node);
-        let _ = self.slots.remove(token.0);
+        let prev = meta[0];
+        let next = meta[1];
+        let level = (meta[3] >> 8) as u8;
+        let slot = (meta[3] & 0xff) as u8;
+
+        if prev == NONE_IDX {
+            self.set_head(level, slot, next);
+        } else if let Some(prev_entry) = self.entries.get_mut(prev as usize) {
+            prev_entry.1[1] = next;
+        }
+
+        if next != NONE_IDX
+            && let Some(next_entry) = self.entries.get_mut(next as usize)
+        {
+            next_entry.1[0] = prev;
+        }
+
+        self.release_slot(idx, generation);
+        self.len -= 1;
         true
     }
 
-    /// Removes all scheduled timers in `O(len)` time while preserving `self.now()`.
+    /// Removes all scheduled timers in `O(len)` time while preserving `self.now()` and ABA safety.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn clear(&mut self) {
-        self.slots.clear();
-        self.heads.fill(None);
+        if self.len == 0 {
+            return;
+        }
+
+        for level in 0..NUM_LEVELS {
+            let Some(&mask_init) = self.occupied.get(level) else {
+                continue;
+            };
+            let mut mask = mask_init;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+
+                let mut cur = if let Some(lvl_heads) = self.heads.get_mut(level)
+                    && let Some(cell) = lvl_heads.get_mut(slot)
+                {
+                    let raw = *cell;
+                    *cell = 0;
+                    if raw == 0 { NONE_IDX } else { raw - 1 }
+                } else {
+                    NONE_IDX
+                };
+
+                while cur != NONE_IDX {
+                    let Some(&(_, meta)) = self.entries.get(cur as usize) else {
+                        break;
+                    };
+                    let next = meta[1];
+                    self.release_slot(cur, meta[2]);
+                    cur = next;
+                }
+            }
+        }
+
         self.occupied = [0; NUM_LEVELS];
-        self.overflow_head = None;
+
+        let mut cur = self.overflow_head;
+        self.overflow_head = NONE_IDX;
+        self.min_overflow_tick = u64::MAX;
+        while cur != NONE_IDX {
+            let Some(&(_, meta)) = self.entries.get(cur as usize) else {
+                break;
+            };
+            let next = meta[1];
+            self.release_slot(cur, meta[2]);
+            cur = next;
+        }
+
+        self.len = 0;
     }
 
     /// Returns the exact earliest scheduled deadline across all live timers, or `None` if empty.
@@ -242,22 +456,21 @@ impl<'a> TimerWheel<'a> {
             return None;
         }
 
-        let head = self.earliest_bucket_head()?;
-        let mut cursor = Some(head);
-        let mut best: Option<Instant> = None;
+        let mut cursor = self.earliest_bucket_head();
+        let mut best: Option<u64> = None;
 
-        while let Some(key) = cursor {
-            let Some(node) = self.slots.get(key) else {
+        while cursor != NONE_IDX {
+            let Some(&(deadline_ns, meta)) = self.entries.get(cursor as usize) else {
                 break;
             };
             best = Some(match best {
-                Some(cur) if cur <= node.deadline => cur,
-                _ => node.deadline,
+                Some(cur) if cur <= deadline_ns => cur,
+                _ => deadline_ns,
             });
-            cursor = node.next;
+            cursor = meta[1];
         }
 
-        best
+        best.map(Instant::from_nanos)
     }
 
     /// Advances the wheel toward `now`, writing expired [`TimerToken`]s into `out_expired` and
@@ -265,34 +478,42 @@ impl<'a> TimerWheel<'a> {
     ///
     /// If `out_expired` fills before all timers with `deadline <= now` have been drained, this
     /// method returns `out_expired.len()` and leaves remaining expired timers queued for the next
-    /// `advance_to(now, ...)` call. Moving `now` backward relative to `self.now()` is a no-op.
+    /// `advance_to(now, ...)` call without advancing `self.now()` past undrained non-overdue
+    /// timers. Moving `now` backward relative to `self.now()` is a no-op.
     pub fn advance_to(&mut self, now: Instant, out_expired: &mut [TimerToken]) -> usize {
         if now < self.now {
             return 0;
         }
 
+        let target_tick = self.tick_div.div(now.as_nanos());
+
         if self.is_empty() {
             self.now = now;
-            self.current_tick = now.as_nanos() / self.tick_nanos;
+            self.current_tick = target_tick;
             return 0;
         }
 
-        let target_tick = now.as_nanos() / self.tick_nanos;
         let mut emitted = 0usize;
 
-        while emitted < out_expired.len() {
+        loop {
             // 1. Drain any occupied level-0 slot with `slot_tick <= target_tick`.
             if let Some(slot) = self.earliest_level0_slot_le(target_tick) {
                 let slot_tick = slot_base_tick(self.current_tick, 0, slot);
                 self.current_tick = slot_tick;
 
                 if slot_tick < target_tick {
+                    if emitted == out_expired.len() {
+                        self.advance_now_floor(slot_tick);
+                        return emitted;
+                    }
                     // Every node in this bucket has `deadline < (slot_tick + 1) * tick <= now`.
                     let Some(rem) = out_expired.get_mut(emitted..) else {
+                        self.advance_now_floor(slot_tick);
                         return emitted;
                     };
-                    emitted += self.drain_level0_slot_all(slot, rem);
-                    if emitted == out_expired.len() {
+                    let (n, finished_bucket) = self.drain_level0_slot_all(slot, rem);
+                    emitted += n;
+                    if !finished_bucket {
                         self.advance_now_floor(slot_tick);
                         return emitted;
                     }
@@ -300,16 +521,14 @@ impl<'a> TimerWheel<'a> {
                 }
 
                 // `slot_tick == target_tick`: expire only nodes with `deadline <= now`.
-                let Some(rem) = out_expired.get_mut(emitted..) else {
-                    return emitted;
-                };
-                let (n, finished_bucket) = self.drain_level0_slot_le(slot, now, rem);
+                let rem = out_expired.get_mut(emitted..).unwrap_or(&mut []);
+                let (n, finished_bucket) = self.drain_level0_slot_le(slot, now.as_nanos(), rem);
                 emitted += n;
-                self.now = now;
                 if !finished_bucket {
+                    self.advance_now_floor(slot_tick);
                     return emitted;
                 }
-                // All buckets with `slot_tick <= target_tick` have now been checked.
+                self.now = now;
                 return emitted;
             }
 
@@ -320,23 +539,42 @@ impl<'a> TimerWheel<'a> {
                 continue;
             }
 
-            // 3. Cascade overflow list if `target_tick` crossed into a new 36-bit wheel epoch.
-            if self.overflow_head.is_some()
-                && (target_tick >> WHEEL_BITS) > (self.current_tick >> WHEEL_BITS)
-            {
-                let epoch_mask = !((1u64 << WHEEL_BITS) - 1);
-                self.current_tick = target_tick & epoch_mask;
-                self.cascade_overflow();
-                continue;
+            // 3. Cascade overflow list into the earliest overflow epoch `<= target_epoch`.
+            if self.overflow_head != NONE_IDX {
+                let cur_epoch = self.current_tick >> WHEEL_BITS;
+                let target_epoch = target_tick >> WHEEL_BITS;
+                if target_epoch > cur_epoch {
+                    let min_ovf_epoch = (self.min_overflow_tick >> WHEEL_BITS).max(cur_epoch + 1);
+                    if min_ovf_epoch <= target_epoch {
+                        self.current_tick = min_ovf_epoch << WHEEL_BITS;
+                        self.cascade_overflow();
+                        continue;
+                    }
+                }
             }
 
-            // 4. No remaining timers have `tick <= target_tick`.
+            // 4. No remaining timers have `deadline <= now`.
             self.current_tick = target_tick;
             self.now = now;
             break;
         }
 
         emitted
+    }
+
+    #[inline]
+    fn release_slot(&mut self, idx: u32, cur_gen: u32) {
+        let Some(entry_mut) = self.entries.get_mut(idx as usize) else {
+            return;
+        };
+        if cur_gen == u32::MAX {
+            // Retire slot permanently after 2^31 cycles so generation never wraps.
+            entry_mut.1[2] = 0;
+        } else {
+            entry_mut.1[1] = self.free_head;
+            entry_mut.1[2] = cur_gen.wrapping_add(1);
+            self.free_head = idx;
+        }
     }
 
     #[inline]
@@ -348,83 +586,76 @@ impl<'a> TimerWheel<'a> {
     }
 
     #[inline]
-    const fn bucket_index(level: usize, slot: usize) -> usize {
-        level * SLOTS_PER_LEVEL + slot
-    }
-
-    #[inline]
-    fn get_head(&self, level: u8, slot: u8) -> Option<SlotKey> {
+    fn get_head(&self, level: u8, slot: u8) -> u32 {
         if level == OVERFLOW_LEVEL {
             self.overflow_head
+        } else if let Some(lvl_heads) = self.heads.get(usize::from(level))
+            && let Some(&raw) = lvl_heads.get(usize::from(slot))
+        {
+            if raw == 0 { NONE_IDX } else { raw - 1 }
         } else {
-            let idx = Self::bucket_index(usize::from(level), usize::from(slot));
-            self.heads.get(idx).copied().flatten()
+            NONE_IDX
         }
     }
 
     #[inline]
-    fn set_head(&mut self, level: u8, slot: u8, head: Option<SlotKey>) {
+    fn set_head(&mut self, level: u8, slot: u8, head: u32) {
         if level == OVERFLOW_LEVEL {
             self.overflow_head = head;
+            if head == NONE_IDX {
+                self.min_overflow_tick = u64::MAX;
+            }
         } else {
             let lvl = usize::from(level);
             let slot_idx = usize::from(slot);
-            let idx = Self::bucket_index(lvl, slot_idx);
-            if let Some(cell) = self.heads.get_mut(idx) {
-                *cell = head;
+            if let Some(lvl_heads) = self.heads.get_mut(lvl)
+                && let Some(cell) = lvl_heads.get_mut(slot_idx)
+            {
+                *cell = if head == NONE_IDX { 0 } else { head + 1 };
             }
             if let Some(mask) = self.occupied.get_mut(lvl) {
                 let bit = 1u64 << slot_idx;
-                if head.is_some() {
-                    *mask |= bit;
-                } else {
+                if head == NONE_IDX {
                     *mask &= !bit;
+                } else {
+                    *mask |= bit;
                 }
             }
         }
     }
 
-    fn link_into_bucket(&mut self, key: SlotKey, level: u8, slot: u8) {
+    #[inline]
+    fn link_existing_into_bucket(&mut self, idx: u32, level: u8, slot: u8, target_tick: u64) {
         let old_head = self.get_head(level, slot);
+        let packed_loc = (u32::from(level) << 8) | u32::from(slot);
 
-        if let Some(node) = self.slots.get_mut(key) {
-            node.level = level;
-            node.slot = slot;
-            node.prev = None;
-            node.next = old_head;
+        if let Some(entry) = self.entries.get_mut(idx as usize) {
+            entry.1[0] = NONE_IDX;
+            entry.1[1] = old_head;
+            entry.1[3] = packed_loc;
         }
 
-        if let Some(prev_head) = old_head
-            && let Some(head_node) = self.slots.get_mut(prev_head)
+        if old_head != NONE_IDX
+            && let Some(prev_head) = self.entries.get_mut(old_head as usize)
         {
-            head_node.prev = Some(key);
+            prev_head.1[0] = idx;
         }
 
-        self.set_head(level, slot, Some(key));
-    }
-
-    fn unlink_from_bucket(&mut self, _key: SlotKey, node: TimerNode) {
-        if let Some(prev_key) = node.prev {
-            if let Some(prev_node) = self.slots.get_mut(prev_key) {
-                prev_node.next = node.next;
-            }
-        } else {
-            self.set_head(node.level, node.slot, node.next);
-        }
-
-        if let Some(next_key) = node.next
-            && let Some(next_node) = self.slots.get_mut(next_key)
-        {
-            next_node.prev = node.prev;
+        self.set_head(level, slot, idx);
+        if level == OVERFLOW_LEVEL && target_tick < self.min_overflow_tick {
+            self.min_overflow_tick = target_tick;
         }
     }
 
-    fn earliest_bucket_head(&self) -> Option<SlotKey> {
+    fn earliest_bucket_head(&self) -> u32 {
         for (level, &mask) in self.occupied.iter().enumerate() {
             if mask != 0 {
                 let slot = mask.trailing_zeros() as usize;
-                let idx = Self::bucket_index(level, slot);
-                return self.heads.get(idx).copied().flatten();
+                if let Some(lvl_heads) = self.heads.get(level)
+                    && let Some(&raw) = lvl_heads.get(slot)
+                {
+                    return if raw == 0 { NONE_IDX } else { raw - 1 };
+                }
             }
         }
         self.overflow_head
@@ -463,92 +694,126 @@ impl<'a> TimerWheel<'a> {
         None
     }
 
-    fn drain_level0_slot_all(&mut self, slot: usize, out: &mut [TimerToken]) -> usize {
+    /// Drains as many nodes from level-0 `slot` as fit in `out`, updating bucket head once.
+    /// Returns `(emitted, finished_bucket)`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn drain_level0_slot_all(&mut self, slot: usize, out: &mut [TimerToken]) -> (usize, bool) {
+        let slot_u8 = slot as u8;
+        let mut cur = self.get_head(0, slot_u8);
         let mut emitted = 0usize;
-        let slot_u8 = u8::try_from(slot).unwrap_or(0);
 
-        while emitted < out.len() {
-            let Some(head) = self.get_head(0, slot_u8) else {
+        while cur != NONE_IDX && emitted < out.len() {
+            let Some(&(_, meta)) = self.entries.get(cur as usize) else {
+                cur = NONE_IDX;
                 break;
             };
-            let Some(node) = self.slots.remove(head) else {
-                self.set_head(0, slot_u8, None);
-                break;
-            };
+            let next = meta[1];
+            let generation = meta[2];
 
-            self.set_head(0, slot_u8, node.next);
-            if let Some(next_key) = node.next
-                && let Some(next_node) = self.slots.get_mut(next_key)
+            if let Some(tok) = TimerToken::pack(cur, generation)
+                && let Some(dst) = out.get_mut(emitted)
             {
-                next_node.prev = None;
-            }
-
-            if let Some(dst) = out.get_mut(emitted) {
-                *dst = TimerToken(head);
+                *dst = tok;
                 emitted += 1;
             }
+
+            self.release_slot(cur, generation);
+            self.len -= 1;
+            cur = next;
         }
 
-        emitted
+        if cur != NONE_IDX
+            && let Some(new_head) = self.entries.get_mut(cur as usize)
+        {
+            new_head.1[0] = NONE_IDX;
+        }
+        self.set_head(0, slot_u8, cur);
+
+        (emitted, cur == NONE_IDX)
     }
 
+    /// Drains nodes in level-0 `slot` with `deadline_nanos <= now_nanos`.
+    /// Returns `(emitted, finished_all_expired_in_bucket)`.
+    #[allow(clippy::cast_possible_truncation)]
     fn drain_level0_slot_le(
         &mut self,
         slot: usize,
-        now: Instant,
+        now_nanos: u64,
         out: &mut [TimerToken],
     ) -> (usize, bool) {
+        let slot_u8 = slot as u8;
+        let mut cur = self.get_head(0, slot_u8);
         let mut emitted = 0usize;
-        let slot_u8 = u8::try_from(slot).unwrap_or(0);
-        let mut cursor = self.get_head(0, slot_u8);
 
-        while let Some(key) = cursor {
-            let Some(node) = self.slots.get(key).copied() else {
+        while cur != NONE_IDX {
+            let Some(&(deadline_ns, meta)) = self.entries.get(cur as usize) else {
                 break;
             };
-            cursor = node.next;
+            let prev = meta[0];
+            let next = meta[1];
+            let generation = meta[2];
 
-            if node.deadline <= now {
+            if deadline_ns <= now_nanos {
                 if emitted == out.len() {
                     return (emitted, false);
                 }
 
-                self.unlink_from_bucket(key, node);
-                let _ = self.slots.remove(key);
+                if prev == NONE_IDX {
+                    self.set_head(0, slot_u8, next);
+                } else if let Some(prev_entry) = self.entries.get_mut(prev as usize) {
+                    prev_entry.1[1] = next;
+                }
 
-                if let Some(dst) = out.get_mut(emitted) {
-                    *dst = TimerToken(key);
+                if next != NONE_IDX
+                    && let Some(next_entry) = self.entries.get_mut(next as usize)
+                {
+                    next_entry.1[0] = prev;
+                }
+
+                if let Some(tok) = TimerToken::pack(cur, generation)
+                    && let Some(dst) = out.get_mut(emitted)
+                {
+                    *dst = tok;
                     emitted += 1;
                 }
+
+                self.release_slot(cur, generation);
+                self.len -= 1;
             }
+
+            cur = next;
         }
 
         (emitted, true)
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn cascade_slot(&mut self, level: usize, slot: usize) {
-        let level_u8 = u8::try_from(level).unwrap_or(0);
-        let slot_u8 = u8::try_from(slot).unwrap_or(0);
+        let level_u8 = level as u8;
+        let slot_u8 = slot as u8;
         let head = self.get_head(level_u8, slot_u8);
-        self.set_head(level_u8, slot_u8, None);
+        self.set_head(level_u8, slot_u8, NONE_IDX);
         self.reinsert_chain(head);
     }
 
     fn cascade_overflow(&mut self) {
-        let head = self.overflow_head.take();
+        let head = self.overflow_head;
+        self.overflow_head = NONE_IDX;
+        self.min_overflow_tick = u64::MAX;
         self.reinsert_chain(head);
     }
 
-    fn reinsert_chain(&mut self, mut cursor: Option<SlotKey>) {
-        while let Some(key) = cursor {
-            let Some(node) = self.slots.get(key).copied() else {
+    fn reinsert_chain(&mut self, mut cursor: u32) {
+        while cursor != NONE_IDX {
+            let Some(&(deadline_ns, meta)) = self.entries.get(cursor as usize) else {
                 break;
             };
-            cursor = node.next;
+            let next = meta[1];
 
-            let target_tick = node.deadline.as_nanos() / self.tick_nanos;
+            let target_tick = self.tick_div.div(deadline_ns);
             let (new_level, new_slot) = locate_bucket(self.current_tick, target_tick);
-            self.link_into_bucket(key, new_level, new_slot);
+            self.link_existing_into_bucket(cursor, new_level, new_slot, target_tick);
+            cursor = next;
         }
     }
 }

@@ -2,8 +2,9 @@
 #![no_main]
 #![allow(clippy::too_many_lines)]
 
-use rcore::ProcessArgs;
-use rcore::alloc::{Align, AllocError, MemoryMap};
+use core::num::NonZeroU64;
+
+use rcore::alloc::{Align, AllocError, Lease, MemoryMap};
 use rcore::collections::CapError;
 use rcore::rand::{ChaCha8Rng, Rng, RngCore, Seed, Zipf, ZipfError, swarm_weights, weighted_index};
 use rcore::sys;
@@ -11,6 +12,7 @@ use rcore::time::{
     Clock, Deadline, Duration, Instant, ManualClock, OsClock, TimerToken, TimerWheel,
     TimerWheelError, UnixTimestamp,
 };
+use rcore::{Fd, PageFaults, ProcessArgs};
 
 rcore::entry!(main);
 
@@ -279,7 +281,8 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
     let mut wheel = arena
         .carve_timer_wheel(64, Duration::MILLISECOND, Instant::EPOCH)
         .map_err(|_| 205)?;
-    let mut out = [TimerToken::from_u64(1u64 << 32).ok_or(206)?; 64];
+    check(!wheel.contains(TimerToken::DANGLING), 206)?;
+    let mut out = [TimerToken::DANGLING; 64];
 
     let t_exact = wheel
         .schedule(Instant::from_nanos(1_000_000))
@@ -427,7 +430,7 @@ fn test_timer_wheel_all_levels_and_overflow(args: ProcessArgs) -> Result<(), i32
         u64::MAX,         // Instant::MAX ceiling
     ];
 
-    let mut tokens = [TimerToken::from_u64(1u64 << 32).ok_or(252)?; 10];
+    let mut tokens = [TimerToken::DANGLING; 10];
     for (i, &ns) in deadlines.iter().enumerate() {
         tokens[i] = wheel.schedule(Instant::from_nanos(ns)).map_err(|_| 253)?;
     }
@@ -458,11 +461,9 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
     let seeds = if cfg!(miri) { 4u64 } else { 24u64 };
     let ops_per_seed = if cfg!(miri) { 250usize } else { 4_000usize };
 
-    let dummy = TimerToken::from_u64(1u64 << 32).ok_or(261)?;
-
     for seed_idx in 0..seeds {
         let mut rng = Rng::from_seed(Seed::from_u64(0x7100_0000 + seed_idx));
-        let tick_choices = [1u64, 7, 64, 1_000, 1_000_000];
+        let tick_choices = [1u64, 3, 7, 64, 1_000, 1_000_000];
         let tick_ns = *rng.choose(&tick_choices).ok_or(262)?;
 
         let mut scope = arena.checkpoint();
@@ -474,20 +475,20 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
             )
             .map_err(|_| 263)?;
 
-        // Simple reference model: parallel arrays of live `(token, deadline)`.
-        let mut model: [Option<(TimerToken, Instant)>; CAP] = [None; CAP];
+        // Simple reference model: parallel arrays of live `(token, deadline, was_overdue)`.
+        let mut model: [Option<(TimerToken, Instant, bool)>; CAP] = [None; CAP];
         let mut model_len = 0usize;
         let mut cur_now = Instant::EPOCH;
 
         // Swarm weights: each seed emphasizes a different mix of operations.
         let weights = swarm_weights::<7>(&mut rng, 4, 20);
-        let mut out = [dummy; 16];
+        let mut out = [TimerToken::DANGLING; 16];
 
         for _ in 0..ops_per_seed {
             let op = weighted_index(&mut rng, &weights).unwrap_or(0);
             match op {
                 0 | 1 => {
-                    // Schedule near or far deadline (including overdue and extreme leaps).
+                    // Schedule near or far deadline (including overdue, multi-epoch, and Instant::MAX).
                     let dl = if op == 0 {
                         let offset = rng
                             .range_u64(tick_ns.saturating_mul(256).max(16))
@@ -497,6 +498,8 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                         } else {
                             cur_now.saturating_add(Duration::from_nanos(offset))
                         }
+                    } else if rng.chance(1, 32) {
+                        Instant::MAX
                     } else {
                         let shift = rng.range_u32(42).unwrap_or(0);
                         let delta =
@@ -511,10 +514,11 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                         let tok = res.map_err(|_| 265)?;
                         check(wheel.contains(tok), 266)?;
                         check(wheel.deadline_of(tok) == Some(dl), 267)?;
+                        let was_overdue = dl < wheel.now();
                         let mut inserted = false;
                         for entry in &mut model {
                             if entry.is_none() {
-                                *entry = Some((tok, dl));
+                                *entry = Some((tok, dl, was_overdue));
                                 model_len += 1;
                                 inserted = true;
                                 break;
@@ -529,7 +533,7 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                         let pick = rng.range_usize(CAP).unwrap_or(0);
                         for off in 0..CAP {
                             let idx = (pick + off) % CAP;
-                            if let Some((tok, _)) = model[idx] {
+                            if let Some((tok, _, _)) = model[idx] {
                                 check(wheel.cancel(tok), 269)?;
                                 check(!wheel.cancel(tok), 270)?;
                                 model[idx] = None;
@@ -540,7 +544,7 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                     }
                 }
                 3..=5 => {
-                    // Advance time: small step, jump to next_expiry, or large jump.
+                    // Advance time: small step, jump to next_expiry, or large multi-epoch jump.
                     let target = match op {
                         3 => {
                             let step = rng.range_u64(tick_ns.saturating_mul(8).max(4)).unwrap_or(0);
@@ -551,20 +555,32 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                             |next| next.max(cur_now),
                         ),
                         _ => {
-                            let shift = rng.range_u32(38).unwrap_or(0);
+                            let shift = rng.range_u32(39).unwrap_or(0);
                             cur_now.saturating_add(Duration::from_nanos(1u64 << shift))
                         }
                     };
 
-                    // Drain in random small batch sizes to stress partial-drain backpressure!
+                    // Occasionally probe with an empty slice first (`&mut []`).
+                    if rng.chance(1, 8) {
+                        let n0 = wheel.advance_to(target, &mut []);
+                        check(n0 == 0, 276)?;
+                        for entry in &model {
+                            if let Some((_, mdl, overdue)) = *entry
+                                && !overdue
+                            {
+                                check(wheel.now() <= mdl, 277)?;
+                            }
+                        }
+                    }
+
+                    // Drain in random small batch sizes (including 1!) to stress partial backpressure.
                     let batch_cap = rng.range_usize(out.len()).unwrap_or(0) + 1;
-                    let mut drained_total = 0usize;
                     loop {
                         let n = wheel.advance_to(target, &mut out[..batch_cap]);
                         for &tok in out.iter().take(n) {
                             let mut matched = false;
                             for entry in &mut model {
-                                if let Some((mtok, mdl)) = *entry
+                                if let Some((mtok, mdl, _)) = *entry
                                     && mtok == tok
                                 {
                                     check(mdl <= target, 271)?;
@@ -575,18 +591,25 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                                 }
                             }
                             check(matched, 272)?;
-                            drained_total += 1;
+                        }
+                        // Even mid-drain, `wheel.now()` must never overshoot any non-overdue live timer!
+                        for entry in &model {
+                            if let Some((_, mdl, overdue)) = *entry
+                                && !overdue
+                            {
+                                check(wheel.now() <= mdl, 278)?;
+                            }
                         }
                         if n < batch_cap {
                             break;
                         }
                     }
-                    let _ = drained_total;
                     cur_now = target;
+                    check(wheel.now() == cur_now, 279)?;
 
                     // No remaining live timer may have `deadline <= cur_now`.
                     for entry in &model {
-                        if let Some((_, mdl)) = *entry {
+                        if let Some((_, mdl, _)) = *entry {
                             check(mdl > cur_now, 273)?;
                         }
                     }
@@ -605,7 +628,7 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
             check(wheel.len() as usize == model_len, 274)?;
             let mut expected_min: Option<Instant> = None;
             for entry in &model {
-                if let Some((_, dl)) = *entry {
+                if let Some((_, dl, _)) = *entry {
                     expected_min = Some(match expected_min {
                         Some(cur) if cur <= dl => cur,
                         _ => dl,
@@ -882,11 +905,16 @@ fn perm4_index(p: [u8; 4]) -> Option<usize> {
 fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = test_time_value_types()
         .and_then(|()| test_clocks(args))
+        .and_then(|()| test_zeroable_time_rand_sys(args))
         .and_then(|()| test_timer_wheel_core(args))
         .and_then(|()| test_timer_wheel_all_levels_and_overflow(args))
+        .and_then(|()| test_timer_wheel_regressions_and_fastdiv(args))
         .and_then(|()| test_timer_wheel_differential_swarm(args))
         .and_then(|()| test_rand_determinism_and_os_entropy(args))
+        .and_then(|()| test_chacha8_vectors_and_counter_wrap())
         .and_then(|()| test_rand_statistics_and_distributions())
+        .and_then(|()| test_zipf_continuity_and_extremes())
+        .and_then(|()| test_vdso_elf_parser_and_fuzz())
     {
         return code;
     }
@@ -896,4 +924,533 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     0
+}
+
+fn test_zeroable_time_rand_sys(args: ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(128 * 1024, &args).map_err(|_| 400)?;
+    let mut arena = map.arena();
+
+    let durations = arena.alloc_zeroed::<Duration>(8).map_err(|_| 401)?;
+    check(durations.iter().all(|&d| d == Duration::ZERO), 402)?;
+
+    let instants = arena.alloc_zeroed::<Instant>(8).map_err(|_| 403)?;
+    check(instants.iter().all(|&t| t == Instant::EPOCH), 404)?;
+
+    let deadlines = arena.alloc_zeroed::<Deadline>(8).map_err(|_| 405)?;
+    check(deadlines.iter().all(|&dl| dl == Deadline::IMMEDIATE), 406)?;
+
+    let timestamps = arena.alloc_zeroed::<UnixTimestamp>(8).map_err(|_| 407)?;
+    check(
+        timestamps.iter().all(|&ts| ts == UnixTimestamp::UNIX_EPOCH),
+        408,
+    )?;
+
+    let opt_tokens = arena
+        .alloc_zeroed::<Option<TimerToken>>(16)
+        .map_err(|_| 409)?;
+    check(opt_tokens.iter().all(Option::is_none), 410)?;
+
+    let opt_nz = arena
+        .alloc_zeroed::<Option<NonZeroU64>>(8)
+        .map_err(|_| 411)?;
+    check(opt_nz.iter().all(Option::is_none), 412)?;
+
+    let seeds = arena.alloc_zeroed::<Seed>(4).map_err(|_| 413)?;
+    check(seeds.iter().all(|&s| s == Seed::from_bytes([0u8; 32])), 414)?;
+
+    let fds = arena.alloc_zeroed::<Fd>(4).map_err(|_| 415)?;
+    check(fds.iter().all(|&fd| fd == Fd::STDIN), 416)?;
+
+    let faults = arena.alloc_zeroed::<PageFaults>(4).map_err(|_| 417)?;
+    check(
+        faults
+            .iter()
+            .all(|&pf| pf == PageFaults { minor: 0, major: 0 }),
+        418,
+    )?;
+
+    let pool = arena.carve_pool::<ZeroSlot>(4).map_err(|_| 419)?;
+    let mut leases: [Option<Lease<'_, ZeroSlot>>; 2] = [None, None];
+    check(pool.acquire_zeroed(&mut leases) == 2, 420)?;
+    let lease = leases[0].as_ref().ok_or(421)?;
+    check(
+        lease.0 == Instant::EPOCH && lease.1.is_none() && lease.2 == Seed::from_bytes([0u8; 32]),
+        422,
+    )?;
+
+    Ok(())
+}
+
+type ZeroSlot = (Instant, Option<TimerToken>, Seed);
+
+fn test_timer_wheel_regressions_and_fastdiv(args: ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(256 * 1024, &args).map_err(|_| 430)?;
+    let mut arena = map.arena();
+
+    // Regression 1: `advance_to` with empty `&mut []` must advance `now` when nothing expires,
+    // and stop at `slot_tick` floor without overshooting when an expired timer cannot be emitted.
+    {
+        let mut scope = arena.checkpoint();
+        let mut w = TimerWheel::new_in(&mut scope, 16, Duration::from_nanos(10), Instant::EPOCH)
+            .map_err(|_| 431)?;
+        let tok = w.schedule(Instant::from_nanos(1_000)).map_err(|_| 432)?;
+        check(w.advance_to(Instant::from_nanos(500), &mut []) == 0, 433)?;
+        check(w.now() == Instant::from_nanos(500), 434)?;
+
+        check(w.advance_to(Instant::from_nanos(1_200), &mut []) == 0, 435)?;
+        check(w.now() == Instant::from_nanos(1_000), 436)?;
+        check(w.next_expiry() == Some(Instant::from_nanos(1_000)), 437)?;
+
+        let mut out1 = [TimerToken::DANGLING; 1];
+        check(
+            w.advance_to(Instant::from_nanos(1_200), &mut out1) == 1,
+            438,
+        )?;
+        check(out1[0] == tok && w.now() == Instant::from_nanos(1_200), 439)?;
+    }
+
+    // Regression 2: Partial drain at `slot_tick == target_tick` must NOT advance `now()` past
+    // remaining expired timers in that same bucket.
+    {
+        let mut scope = arena.checkpoint();
+        let mut w = TimerWheel::new_in(&mut scope, 16, Duration::from_nanos(100), Instant::EPOCH)
+            .map_err(|_| 440)?;
+        let _t1 = w.schedule(Instant::from_nanos(110)).map_err(|_| 441)?;
+        let _t2 = w.schedule(Instant::from_nanos(120)).map_err(|_| 442)?;
+        let t3 = w.schedule(Instant::from_nanos(180)).map_err(|_| 443)?;
+
+        let mut out1 = [TimerToken::DANGLING; 1];
+        let n1 = w.advance_to(Instant::from_nanos(150), &mut out1);
+        check(n1 == 1, 444)?;
+        let next1 = w.next_expiry().ok_or(445)?;
+        check(w.now() <= next1, 446)?;
+
+        let n2 = w.advance_to(Instant::from_nanos(150), &mut out1);
+        check(n2 == 1, 447)?;
+        // Third call sees no remaining `<= 150` timers and advances `now` to `150`.
+        let n3 = w.advance_to(Instant::from_nanos(150), &mut out1);
+        check(n3 == 0 && w.now() == Instant::from_nanos(150), 448)?;
+        check(w.next_expiry() == Some(Instant::from_nanos(180)), 449)?;
+        check(w.contains(t3), 450)?;
+    }
+
+    // Regression 3: Multi-epoch jump (`> 2 * 2^36` ticks) with `batch_cap = 1` + `Instant::MAX`
+    // must cascade into Epoch 1 first (never collapsing intermediate epochs or leaping `now()`
+    // past live Epoch 1 timers).
+    {
+        let mut scope = arena.checkpoint();
+        let mut w = TimerWheel::new_in(&mut scope, 16, Duration::NANOSECOND, Instant::EPOCH)
+            .map_err(|_| 451)?;
+        let e1_a = (1u64 << 36) + 100;
+        let e1_b = (1u64 << 36) + 5_000;
+        let e2_a = (2u64 << 36) + 77;
+        let tok_e1_a = w.schedule(Instant::from_nanos(e1_a)).map_err(|_| 452)?;
+        let tok_e1_b = w.schedule(Instant::from_nanos(e1_b)).map_err(|_| 453)?;
+        let tok_e2_a = w.schedule(Instant::from_nanos(e2_a)).map_err(|_| 454)?;
+        let tok_never = w.schedule(Instant::MAX).map_err(|_| 455)?;
+
+        let target = Instant::from_nanos((2u64 << 36) + 500);
+        let mut out1 = [TimerToken::DANGLING; 1];
+
+        check(
+            w.advance_to(target, &mut out1) == 1 && out1[0] == tok_e1_a,
+            456,
+        )?;
+        check(w.now() <= w.next_expiry().ok_or(457)?, 458)?;
+
+        check(
+            w.advance_to(target, &mut out1) == 1 && out1[0] == tok_e1_b,
+            459,
+        )?;
+        check(w.now() <= w.next_expiry().ok_or(460)?, 461)?;
+
+        check(
+            w.advance_to(target, &mut out1) == 1 && out1[0] == tok_e2_a,
+            462,
+        )?;
+        check(
+            w.advance_to(target, &mut out1) == 0 && w.now() == target,
+            463,
+        )?;
+        check(w.len() == 1 && w.contains(tok_never), 464)?;
+    }
+
+    // FastDivU64 exact boundary sweep across powers of two, primes, and 64-bit extremes.
+    let tricky_ticks = [
+        1u64,
+        2,
+        3,
+        7,
+        63,
+        64,
+        65,
+        1_000_003,
+        (1u64 << 32) - 1,
+        1u64 << 32,
+        (1u64 << 32) + 1,
+        u64::MAX / 3,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for &tick in &tricky_ticks {
+        let mut scope = arena.checkpoint();
+        let mut w = TimerWheel::new_in(&mut scope, 8, Duration::from_nanos(tick), Instant::EPOCH)
+            .map_err(|_| 465)?;
+        let mut out = [TimerToken::DANGLING; 4];
+
+        let boundary = tick.saturating_mul(3);
+        let tok = w.schedule(Instant::from_nanos(boundary)).map_err(|_| 466)?;
+        if boundary > 0 {
+            check(
+                w.advance_to(Instant::from_nanos(boundary - 1), &mut out) == 0,
+                467,
+            )?;
+        }
+        check(
+            w.advance_to(Instant::from_nanos(boundary), &mut out) == 1 && out[0] == tok,
+            468,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn test_chacha8_vectors_and_counter_wrap() -> Result<(), i32> {
+    // 1. Canonical DJB ChaCha8 all-zero test vector (`key = [0; 32], counter = 0, stream = 0`).
+    let mut zero_cc = ChaCha8Rng::from_seed(Seed::from_bytes([0u8; 32]));
+    let expected_zero_u64: [u64; 8] = [
+        0xd640_5f89_2fef_003e,
+        0xa1a5_091f_e8b8_5b7f,
+        0x3b7f_9ace_c30e_842c,
+        0x1e1a_71ef_88e1_1b18,
+        0x416f_21b9_72e1_4c98,
+        0x1956_6d45_6753_449f,
+        0x01b0_86da_a342_4a31,
+        0x42fe_0c0e_b8fd_7b38,
+    ];
+    for &want in &expected_zero_u64 {
+        check(zero_cc.next_u64() == want, 500)?;
+    }
+
+    // 2. Sequential key `[0..32]`, `counter = 1`, `stream = 0x0102_0304_0506_0708` across both
+    // single-block and 4-block SIMD paths.
+    let mut seq_key = [0u8; 32];
+    for (i, b) in seq_key.iter_mut().enumerate() {
+        *b = u8::try_from(i).unwrap_or(0);
+    }
+    let mut seq_cc = ChaCha8Rng::with_stream(Seed::from_bytes(seq_key), 0x0102_0304_0506_0708);
+    seq_cc.set_block_counter(1);
+    let mut big_out = [0u8; 320]; // exercises 4-block SIMD (256B) + 1-block SIMD (64B)
+    seq_cc.fill_bytes(&mut big_out);
+    let expected_seq_u64: [u64; 8] = [
+        0x8ab0_5f1f_0117_91f9,
+        0x62c8_59ce_f0e0_79d5,
+        0x330e_40dd_de86_d15b,
+        0xdbc6_97c2_7a28_997c,
+        0x3abb_5594_6f66_4e43,
+        0xff6b_47d5_e88b_8152,
+        0xea23_e9b3_4b57_f800,
+        0xfa92_42fe_13b2_e855,
+    ];
+    for (idx, &want) in expected_seq_u64.iter().enumerate() {
+        let got = u64::from_le_bytes(big_out[idx * 8..(idx + 1) * 8].try_into().unwrap_or([0; 8]));
+        check(got == want, 501)?;
+    }
+
+    // 3. Regression: `ChaCha8Rng::block_counter()` must equal `initial + bytes_consumed / 64`
+    // at every partial byte offset, and `set_block_counter` must round-trip cleanly.
+    let seed = Seed::from_u64(0x55aa_1234_9876_fedc);
+    let mut reader = ChaCha8Rng::from_seed(seed);
+    check(reader.block_counter() == 0, 502)?;
+    let _ = reader.next_u64();
+    check(reader.block_counter() == 0, 503)?;
+    let _ = reader.next_u32();
+    check(reader.block_counter() == 0, 504)?;
+
+    let mut step_rng = ChaCha8Rng::from_seed(seed);
+    let mut consumed = 0usize;
+    let mut scratch = [0u8; 300];
+    for &step in &[1usize, 7, 16, 39, 1, 63, 2, 127, 256, 13, 64] {
+        step_rng.fill_bytes(&mut scratch[..step]);
+        consumed += step;
+        check(step_rng.block_counter() == (consumed / 64) as u64, 505)?;
+    }
+
+    // 4. `u32::MAX -> u32::MAX + 1` carry and `u64::MAX -> 0` wraparound equivalence between
+    // 4-block SIMD (`fill_bytes(&mut [0; 512])`) and 1-byte incremental reads.
+    for &start_ctr in &[u64::from(u32::MAX) - 1, u64::MAX - 2] {
+        let mut bulk = ChaCha8Rng::with_stream(seed, 0xcafe_f00d_1234_5678);
+        bulk.set_block_counter(start_ctr);
+        let mut bulk_bytes = [0u8; 512];
+        bulk.fill_bytes(&mut bulk_bytes);
+
+        let mut single = ChaCha8Rng::with_stream(seed, 0xcafe_f00d_1234_5678);
+        single.set_block_counter(start_ctr);
+        let mut single_bytes = [0u8; 512];
+        for chunk in single_bytes.chunks_mut(17) {
+            single.fill_bytes(chunk);
+        }
+
+        check(bulk_bytes == single_bytes, 506)?;
+        check(bulk.block_counter() == start_ctr.wrapping_add(8), 507)?;
+        check(single.block_counter() == start_ctr.wrapping_add(8), 508)?;
+    }
+
+    // 5. `fill_u64` equivalence with `next_u64` for both `Rng` and `ChaCha8Rng`.
+    let mut r_a = Rng::from_u64(99);
+    let mut r_b = Rng::from_u64(99);
+    let mut r_words = [0u64; 37];
+    r_a.fill_u64(&mut r_words);
+    for &w in &r_words {
+        check(w == r_b.next_u64(), 509)?;
+    }
+
+    let mut c_a = ChaCha8Rng::from_u64(99);
+    let mut c_b = ChaCha8Rng::from_u64(99);
+    let mut c_words = [0u64; 69];
+    c_a.fill_u64(&mut c_words);
+    for &w in &c_words {
+        check(w == c_b.next_u64(), 510)?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn test_zipf_continuity_and_extremes() -> Result<(), i32> {
+    let mut rng = Rng::from_u64(0xace1_2468_bdf0_1357);
+
+    // 1. Regression: smooth continuity across `skew = 1.0 ± eps` (including `1.0 ± 1.01e-12`,
+    // right outside the old `1e-12` harmonic threshold where catastrophic cancellation occurred)
+    // and across mode boundaries `0.5` and `1.5`.
+    let near_one_skews = [1.0 - 1e-6, 1.0 - 1.01e-12, 1.0, 1.0 + 1.01e-12, 1.0 + 1e-6];
+    let samples = if cfg!(miri) { 2_500usize } else { 50_000usize };
+    // Exact P(0) for N=16, s=1.0: 1 / H_16 = 1 / 3.3807289932289932 = 0.29579419...
+    let want_p0 = 0.295_794_19;
+    let tol = if cfg!(miri) { 0.04 } else { 0.01 };
+
+    for &s in &near_one_skews {
+        let z = Zipf::new(16, s).map_err(|_| 530)?;
+        let mut hits0 = 0usize;
+        for _ in 0..samples {
+            let k = z.sample(&mut rng);
+            check(k < 16, 531)?;
+            if k == 0 {
+                hits0 += 1;
+            }
+        }
+        let got_p0 = (hits0 as f64) / (samples as f64);
+        check((got_p0 - want_p0).abs() <= tol, 532)?;
+    }
+
+    // 2. Mode transitions (`0.0`, tiny `1e-12`, `0.49`, `0.5`, `0.51`, `1.49`, `1.5`, `1.51`,
+    // steep `25.0`, and extreme `200.0`) + huge `n` ULP boundaries up to `u64::MAX`.
+    let extreme_skews = [0.0, 1e-12, 0.49, 0.5, 0.51, 1.49, 1.5, 1.51, 25.0, 200.0];
+    let extreme_ns = [
+        2u64,
+        (1u64 << 51) - 1,
+        1u64 << 51,
+        (1u64 << 51) + 1,
+        (1u64 << 52) + 1,
+        (1u64 << 53) + 3,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let draws_per_pair = if cfg!(miri) { 4usize } else { 32usize };
+    for &n in &extreme_ns {
+        for &s in &extreme_skews {
+            let z = Zipf::new(n, s).map_err(|_| 533)?;
+            for _ in 0..draws_per_pair {
+                check(z.sample(&mut rng) < n, 534)?;
+            }
+        }
+    }
+
+    // 3. `swarm_weights` with `min_active == N` completes in deterministic O(N) steps.
+    let all_active = swarm_weights::<32>(&mut rng, 32, 50);
+    check(all_active.iter().all(|&w| (1..=50).contains(&w)), 535)?;
+
+    Ok(())
+}
+
+/// Builds a synthetic 8-byte-aligned ELF64 vDSO image in `buf` for both positive (`DT_HASH`
+/// and `DT_GNU_HASH`-only) and adversarial negative/fuzz tests (including under Miri!).
+fn build_synthetic_vdso_elf(use_gnu_hash_only: bool) -> ([u64; 128], usize) {
+    #[cfg(target_arch = "x86_64")]
+    const EM_ARCH: u16 = 62;
+    #[cfg(target_arch = "aarch64")]
+    const EM_ARCH: u16 = 183;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYM_NAME: &[u8] = b"__vdso_clock_gettime";
+    #[cfg(target_arch = "aarch64")]
+    const SYM_NAME: &[u8] = b"__kernel_clock_gettime";
+
+    const FN_OFF: usize = 0x300;
+    let mut words = [0u64; 128]; // 1024 bytes, 8-byte aligned
+
+    let put_bytes = |words_buf: &mut [u64; 128], off: usize, src: &[u8]| {
+        for (i, &b) in src.iter().enumerate() {
+            let idx = off + i;
+            let w_i = idx / 8;
+            let shift = (idx % 8) * 8;
+            words_buf[w_i] &= !(0xffu64 << shift);
+            words_buf[w_i] |= u64::from(b) << shift;
+        }
+    };
+    let put_u16 = |w: &mut [u64; 128], off: usize, v: u16| put_bytes(w, off, &v.to_le_bytes());
+    let put_u32 = |w: &mut [u64; 128], off: usize, v: u32| put_bytes(w, off, &v.to_le_bytes());
+    let put_u64 = |w: &mut [u64; 128], off: usize, v: u64| put_bytes(w, off, &v.to_le_bytes());
+
+    // Elf64_Ehdr at 0x00 (64 bytes), phdr at 0x40 (2 * 56 = 112 bytes -> 0x00..0xb0)
+    put_bytes(&mut words, 0, b"\x7fELF\x02\x01\x01\x00");
+    put_u16(&mut words, 16, 3); // ET_DYN
+    put_u16(&mut words, 18, EM_ARCH);
+    put_u32(&mut words, 20, 1);
+    put_u64(&mut words, 32, 64); // e_phoff
+    put_u16(&mut words, 52, 64); // e_ehsize
+    put_u16(&mut words, 54, 56); // e_phentsize
+    put_u16(&mut words, 56, 2); // e_phnum = 2 (PT_LOAD + PT_DYNAMIC)
+
+    // Phdr[0]: PT_LOAD at 0x40 (`p_offset = 0`, `p_vaddr = 0`, `p_filesz = p_memsz = 0x380`, `PF_R | PF_X = 5`)
+    put_u32(&mut words, 0x40, 1);
+    put_u32(&mut words, 0x44, 5);
+    put_u64(&mut words, 0x48, 0);
+    put_u64(&mut words, 0x50, 0);
+    put_u64(&mut words, 0x60, 0x380);
+    put_u64(&mut words, 0x68, 0x380);
+    put_u64(&mut words, 0x70, 4096);
+
+    // Phdr[1]: PT_DYNAMIC at 0x78 (`p_offset = 0x100`, `p_vaddr = 0x100`, `p_filesz = p_memsz = 0x80`)
+    put_u32(&mut words, 0x78, 2);
+    put_u32(&mut words, 0x7c, 4);
+    put_u64(&mut words, 0x80, 0x100);
+    put_u64(&mut words, 0x88, 0x100);
+    put_u64(&mut words, 0x98, 0x80);
+    put_u64(&mut words, 0xa0, 0x80);
+    put_u64(&mut words, 0xa8, 8);
+
+    // Symtab at 0x180 (2 entries * 24B = 48B): Sym[0] = STN_UNDEF, Sym[1] = target function
+    put_u32(&mut words, 0x198, 1); // st_name = 1
+    put_bytes(&mut words, 0x19c, &[0x12, 0x00]); // STB_GLOBAL | STT_FUNC
+    put_u16(&mut words, 0x19e, 1); // st_shndx = 1
+    put_u64(&mut words, 0x1a0, FN_OFF as u64);
+    put_u64(&mut words, 0x1a8, 16);
+
+    // Strtab at 0x1c0: `\0` + SYM_NAME + `\0`
+    let strsz = 1 + SYM_NAME.len() + 1;
+    put_bytes(&mut words, 0x1c1, SYM_NAME);
+
+    // SysV DT_HASH at 0x200 (`nbucket = 1, nchain = 2, bucket[0] = 1, chains = [0, 0]`)
+    put_u32(&mut words, 0x200, 1);
+    put_u32(&mut words, 0x204, 2);
+    put_u32(&mut words, 0x208, 1);
+    put_u32(&mut words, 0x20c, 0);
+    put_u32(&mut words, 0x210, 0);
+
+    // DT_GNU_HASH at 0x240 (`nbuckets = 1, symoffset = 1, bloom_size = 1, shift2 = 0`)
+    let mut gh = 5381u32;
+    for &b in SYM_NAME {
+        gh = gh
+            .wrapping_shl(5)
+            .wrapping_add(gh)
+            .wrapping_add(u32::from(b));
+    }
+    put_u32(&mut words, 0x240, 1);
+    put_u32(&mut words, 0x244, 1);
+    put_u32(&mut words, 0x248, 1);
+    put_u32(&mut words, 0x24c, 0);
+    put_u64(&mut words, 0x250, u64::MAX); // bloom[0]
+    put_u32(&mut words, 0x258, 1); // buckets[0] = sym 1
+    put_u32(&mut words, 0x25c, gh | 1); // chain[0] = hash | end_bit
+
+    // Dynamic table at 0x100
+    put_u64(&mut words, 0x100, 5); // DT_STRTAB
+    put_u64(&mut words, 0x108, 0x1c0);
+    put_u64(&mut words, 0x110, 6); // DT_SYMTAB
+    put_u64(&mut words, 0x118, 0x180);
+    put_u64(&mut words, 0x120, 10); // DT_STRSZ
+    put_u64(&mut words, 0x128, strsz as u64);
+    put_u64(&mut words, 0x130, 11); // DT_SYMENT
+    put_u64(&mut words, 0x138, 24);
+    if use_gnu_hash_only {
+        put_u64(&mut words, 0x140, 0x6fff_fef5); // DT_GNU_HASH
+        put_u64(&mut words, 0x148, 0x240);
+    } else {
+        put_u64(&mut words, 0x140, 4); // DT_HASH
+        put_u64(&mut words, 0x148, 0x200);
+    }
+    put_u64(&mut words, 0x150, 0); // DT_NULL
+
+    (words, FN_OFF)
+}
+
+fn words_as_bytes(words: &[u64; 128], out: &mut [u8; 1024]) {
+    for (chunk, &w) in out.as_chunks_mut::<8>().0.iter_mut().zip(words.iter()) {
+        *chunk = w.to_le_bytes();
+    }
+}
+
+#[repr(C, align(8))]
+struct AlignedElfBuf([u8; 1024]);
+
+fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
+    // 1. Valid SysV `DT_HASH` ELF64 vDSO resolves to exact `FN_OFF`.
+    let (sysv_words, want_off) = build_synthetic_vdso_elf(false);
+    let mut sysv = AlignedElfBuf([0u8; 1024]);
+    words_as_bytes(&sysv_words, &mut sysv.0);
+    check(sys::__probe_vdso_elf(&sysv.0) == Some(want_off), 550)?;
+
+    // 2. Valid `DT_GNU_HASH`-only ELF64 vDSO resolves to exact `FN_OFF`.
+    let (gnu_words, _) = build_synthetic_vdso_elf(true);
+    let mut gnu = AlignedElfBuf([0u8; 1024]);
+    words_as_bytes(&gnu_words, &mut gnu.0);
+    check(sys::__probe_vdso_elf(&gnu.0) == Some(want_off), 551)?;
+
+    // 3. Unaligned base pointer (`&sysv.0[1..]`) must be rejected without UB.
+    check(sys::__probe_vdso_elf(&sysv.0[1..]).is_none(), 552)?;
+
+    // 4. Non-executable `PT_LOAD` (`PF_X` cleared) must be rejected.
+    let mut no_exec = AlignedElfBuf(sysv.0);
+    no_exec.0[0x44] = 4; // PF_R only
+    check(sys::__probe_vdso_elf(&no_exec.0).is_none(), 553)?;
+
+    // 5. Function offset pointing into an unmapped gap beyond `PT_LOAD` `p_filesz` must be rejected.
+    let mut gap_fn = AlignedElfBuf(sysv.0);
+    gap_fn.0[0x1a0..0x1a8].copy_from_slice(&0x390u64.to_le_bytes());
+    check(sys::__probe_vdso_elf(&gap_fn.0).is_none(), 554)?;
+
+    // 6. Cyclic `DT_HASH` chain (`chains[1] = 1` self-loop, wrong symbol name) must terminate cleanly.
+    let mut cyclic = AlignedElfBuf(sysv.0);
+    cyclic.0[0x1c2] ^= 0xff; // corrupt symbol name
+    cyclic.0[0x210..0x214].copy_from_slice(&1u32.to_le_bytes()); // self-loop on sym 1
+    check(sys::__probe_vdso_elf(&cyclic.0).is_none(), 555)?;
+
+    // 7. Truncated slices `0..0x300` must never read out of bounds (verified under Miri!).
+    let step = if cfg!(miri) { 19usize } else { 3usize };
+    let mut len = 0usize;
+    while len <= 0x300 {
+        check(sys::__probe_vdso_elf(&sysv.0[..len]).is_none(), 556)?;
+        len += step;
+    }
+
+    // 8. Deterministic mutation fuzzer over both SysV and GNU-hash ELF64 images (runs under Miri!).
+    let mut rng = Rng::from_u64(0xf022_ed00_2026_0001);
+    let fuzz_iters = if cfg!(miri) { 96usize } else { 2_000usize };
+    for iter in 0..fuzz_iters {
+        let base = if (iter & 1) == 0 { &sysv.0 } else { &gnu.0 };
+        let mut mutated = AlignedElfBuf(*base);
+        let mutations = rng.range_usize(6).unwrap_or(0) + 1;
+        for _ in 0..mutations {
+            let pos = rng.range_usize(mutated.0.len()).unwrap_or(0);
+            mutated.0[pos] ^= (rng.next_u32() & 0xff) as u8;
+        }
+        let slice_len = rng.range_usize(mutated.0.len()).unwrap_or(0) + 1;
+        let res = sys::__probe_vdso_elf(&mutated.0[..slice_len]);
+        if let Some(off) = res {
+            check(off < slice_len, 557)?;
+        }
+    }
+
+    Ok(())
 }

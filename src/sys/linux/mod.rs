@@ -2,7 +2,6 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
-#[cfg(not(miri))]
 mod vdso;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
@@ -167,15 +166,16 @@ pub unsafe fn __rcore_miri_start(
 
 #[cfg(not(miri))]
 #[inline]
-fn decode(ret: isize) -> Result<usize, Errno> {
+#[allow(clippy::cast_possible_truncation)]
+const fn decode(ret: isize) -> Result<usize, Errno> {
     // Linux encodes syscall errors in `-4095..=-1` (`-MAX_ERRNO..=-1`); all other
     // values (including high 57-bit LA57 addresses) are successful return values.
-    if (-4095..0).contains(&ret) {
-        let code = u16::try_from(ret.unsigned_abs()).unwrap_or(u16::MAX);
-        return Err(Errno::from_raw(code));
+    let raw = ret.cast_unsigned();
+    if raw >= (-4095isize).cast_unsigned() {
+        return Err(Errno::from_raw(ret.wrapping_neg().cast_unsigned() as u16));
     }
 
-    Ok(ret.cast_unsigned())
+    Ok(raw)
 }
 
 #[allow(unsafe_code)]
@@ -518,7 +518,10 @@ impl OsClockSource {
 
         #[cfg(miri)]
         {
-            let _ = args;
+            if let Some(ehdr) = args.aux_ptr(crate::AuxKey::SYSINFO_EHDR) {
+                // SAFETY: Exercises the full vDSO ELF64 parser under Miri when `AT_SYSINFO_EHDR` is present.
+                let _ = unsafe { vdso::resolve_clock_gettime_offset(ehdr, None) };
+            }
             Self {}
         }
     }
@@ -536,12 +539,23 @@ impl OsClockSource {
         }
     }
 
+    #[inline]
     #[allow(unsafe_code)]
     pub(crate) fn monotonic_nanos(self) -> Result<u64, Errno> {
         #[cfg(not(miri))]
         {
+            const MAX_SAFE_SECS: u64 = (u64::MAX - 999_999_999) / 1_000_000_000;
+
             let (secs, nsecs) = read_clock(CLOCK_MONOTONIC, self.vdso_fn)?;
-            let secs_u64 = u64::try_from(secs).map_err(|_| Errno::EINVAL)?;
+            let secs_u64 = secs.cast_unsigned();
+            if secs_u64 <= MAX_SAFE_SECS {
+                return Ok(secs_u64
+                    .wrapping_mul(1_000_000_000)
+                    .wrapping_add(u64::from(nsecs)));
+            }
+            if secs < 0 {
+                return Err(Errno::EINVAL);
+            }
             secs_u64
                 .checked_mul(1_000_000_000)
                 .and_then(|base| base.checked_add(u64::from(nsecs)))
@@ -554,6 +568,7 @@ impl OsClockSource {
         }
     }
 
+    #[inline]
     #[allow(unsafe_code)]
     pub(crate) fn realtime_clock(self) -> Result<(i64, u32), Errno> {
         #[cfg(not(miri))]
@@ -569,36 +584,42 @@ impl OsClockSource {
 }
 
 #[cfg(not(miri))]
-#[allow(unsafe_code)]
+#[inline]
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
 fn read_clock(
     clock_id: usize,
     vdso_fn: Option<vdso::VdsoClockGettime>,
 ) -> Result<(i64, u32), Errno> {
-    let mut ts = vdso::Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
+    let mut ts = core::mem::MaybeUninit::<vdso::Timespec>::uninit();
+    let ts_ptr = ts.as_mut_ptr();
 
+    let mut used_vdso = false;
     if let Some(f) = vdso_fn {
         let id_i32 = i32::try_from(clock_id).map_err(|_| Errno::EINVAL)?;
-        // SAFETY: `f` is the validated kernel vDSO `clock_gettime` function and `ts` is writable.
-        let ret = unsafe { f(id_i32, &raw mut ts) };
-        if ret != 0 {
+        // SAFETY: `f` is the validated kernel vDSO `clock_gettime` function and `ts_ptr` is writable.
+        let ret = unsafe { f(id_i32, ts_ptr) };
+        if ret == 0 {
+            used_vdso = true;
+        } else if ret != -i32::from(Errno::ENOSYS.as_raw()) {
             let code = u16::try_from(ret.unsigned_abs()).unwrap_or(u16::MAX);
             return Err(Errno::from_raw(code));
         }
-    } else {
-        // SAFETY: Passes writable `&raw mut ts` with intact provenance directly into `asm!`.
-        let ret = unsafe { arch::syscall_clock_gettime(clock_id, (&raw mut ts).cast::<u8>()) };
+    }
+
+    if !used_vdso {
+        // SAFETY: Passes writable `ts_ptr` with intact provenance directly into `asm!`.
+        let ret = unsafe { arch::syscall_clock_gettime(clock_id, ts_ptr.cast::<u8>()) };
         let _ = decode(ret)?;
     }
 
-    if !(0..1_000_000_000).contains(&ts.tv_nsec) {
+    // SAFETY: Either `f` returned `0` or `syscall_clock_gettime` succeeded, initializing `ts`.
+    let ts = unsafe { ts.assume_init() };
+    let nsecs_u64 = ts.tv_nsec.cast_unsigned();
+    if nsecs_u64 >= 1_000_000_000 {
         return Err(Errno::EINVAL);
     }
 
-    let nsecs = u32::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
-    Ok((ts.tv_sec, nsecs))
+    Ok((ts.tv_sec, nsecs_u64 as u32))
 }
 
 /// Returns monotonic elapsed nanoseconds from `CLOCK_MONOTONIC` (matching `io_uring`, `timerfd`,
@@ -764,4 +785,14 @@ pub fn page_fault_counts() -> Result<PageFaults, Errno> {
     {
         Ok(PageFaults { minor: 0, major: 0 })
     }
+}
+
+/// Validates and resolves the `clock_gettime` symbol byte offset inside an in-memory ELF64 vDSO
+/// byte slice, exposing the exact production ELF64 parser to deterministic & Miri fuzz suites.
+#[must_use]
+#[doc(hidden)]
+#[allow(unsafe_code)]
+pub fn __probe_vdso_elf(image: &[u8]) -> Option<usize> {
+    // SAFETY: `Some(image.len())` bounds all initial and `PT_LOAD` reads strictly to `image`.
+    unsafe { vdso::resolve_clock_gettime_offset(image.as_ptr(), Some(image.len())) }
 }
