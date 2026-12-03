@@ -1,0 +1,1357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rcore — Architecture Plan &amp; Engineering Tracker</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-elev: #151b23;
+      --bg-card: #161d27;
+      --bg-code: #0b0f14;
+      --border: #2a3441;
+      --border-subtle: #1f2733;
+      --text: #e6edf3;
+      --text-muted: #9198a1;
+      --text-dim: #6e7681;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.12);
+      --done: #3fb950;
+      --done-bg: rgba(63, 185, 80, 0.14);
+      --next: #d29922;
+      --next-bg: rgba(210, 153, 34, 0.15);
+      --plan: #8b949e;
+      --plan-bg: rgba(139, 148, 158, 0.14);
+      --warn: #f85149;
+      --warn-bg: rgba(248, 81, 73, 0.12);
+      --purple: #bc8cff;
+      --purple-bg: rgba(188, 140, 255, 0.14);
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --bg-elev: #ffffff;
+        --bg-card: #ffffff;
+        --bg-code: #f1f5f9;
+        --border: #cbd5e1;
+        --border-subtle: #e2e8f0;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --text-dim: #64748b;
+        --accent: #0969da;
+        --accent-soft: rgba(9, 105, 218, 0.09);
+        --done: #1a7f37;
+        --done-bg: rgba(26, 127, 55, 0.11);
+        --next: #9a6700;
+        --next-bg: rgba(154, 103, 0, 0.12);
+        --plan: #57606a;
+        --plan-bg: rgba(87, 96, 106, 0.11);
+        --warn: #cf222e;
+        --warn-bg: rgba(207, 34, 46, 0.09);
+        --purple: #8250df;
+        --purple-bg: rgba(130, 80, 223, 0.10);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      font-size: 15px;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; }
+
+    code, pre {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+    }
+
+    code {
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      padding: 0.12em 0.38em;
+      border-radius: 4px;
+    }
+
+    pre {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.15rem;
+      overflow-x: auto;
+      line-height: 1.45;
+      margin: 0.85rem 0;
+    }
+    pre code {
+      background: none;
+      border: 0;
+      padding: 0;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 270px minmax(0, 1fr);
+      max-width: 1460px;
+      margin: 0 auto;
+    }
+
+    aside.toc {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      padding: 1.75rem 1.25rem;
+      border-right: 1px solid var(--border);
+      background: var(--bg-elev);
+    }
+
+    aside.toc .brand {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 0.25rem;
+    }
+
+    aside.toc .brand-sub {
+      color: var(--text-muted);
+      font-size: 0.8rem;
+      margin-bottom: 1.25rem;
+    }
+
+    aside.toc nav ul {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    aside.toc nav li {
+      margin: 0.2rem 0;
+    }
+
+    aside.toc nav a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+      padding: 0.32rem 0.55rem;
+      border-radius: 5px;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+      text-decoration: none;
+    }
+
+    aside.toc nav a:hover {
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+
+    aside.toc .toc-section {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      margin: 1.15rem 0 0.35rem 0.55rem;
+    }
+
+    main {
+      padding: 2.25rem 3rem 5rem;
+      min-width: 0;
+    }
+
+    header.hero {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.75rem;
+      margin-bottom: 2.25rem;
+    }
+
+    .eyebrow {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      margin-bottom: 0.65rem;
+    }
+
+    h1 {
+      font-size: 2.15rem;
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      margin: 0 0 0.65rem;
+    }
+
+    .lead {
+      font-size: 1.06rem;
+      color: var(--text-muted);
+      max-width: 88ch;
+      margin: 0 0 1.35rem;
+    }
+
+    h2 {
+      font-size: 1.45rem;
+      letter-spacing: -0.015em;
+      margin: 2.75rem 0 0.85rem;
+      padding-bottom: 0.45rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h3 {
+      font-size: 1.12rem;
+      margin: 1.4rem 0 0.5rem;
+    }
+
+    h4 {
+      font-size: 0.95rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin: 1.2rem 0 0.45rem;
+    }
+
+    /* Summary KPI strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 0.85rem;
+      margin-top: 1.25rem;
+    }
+
+    .kpi {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem 1.05rem;
+    }
+
+    .kpi-label {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin-top: 0.2rem;
+    }
+
+    .kpi-note {
+      font-size: 0.78rem;
+      color: var(--text-dim);
+      margin-top: 0.15rem;
+    }
+
+    .progress-bar-wrap {
+      margin-top: 1.15rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem 1.05rem;
+    }
+
+    .progress-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.84rem;
+      margin-bottom: 0.45rem;
+    }
+
+    .progress-track {
+      height: 10px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: 999px;
+      overflow: hidden;
+      display: flex;
+    }
+
+    .progress-fill-done {
+      background: var(--done);
+      height: 100%;
+    }
+
+    .progress-fill-next {
+      background: var(--next);
+      height: 100%;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 0.14rem 0.5rem;
+      border-radius: 999px;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    .badge-done { color: var(--done); background: var(--done-bg); }
+    .badge-next { color: var(--next); background: var(--next-bg); }
+    .badge-plan { color: var(--plan); background: var(--plan-bg); }
+    .badge-arch { color: var(--purple); background: var(--purple-bg); }
+
+    /* Callouts */
+    .callout {
+      border-left: 3px solid var(--accent);
+      background: var(--bg-card);
+      border-top: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      border-radius: 0 8px 8px 0;
+      padding: 0.95rem 1.15rem;
+      margin: 1.1rem 0;
+    }
+
+    .callout-warn { border-left-color: var(--warn); background: var(--warn-bg); }
+    .callout-done { border-left-color: var(--done); }
+
+    .callout-title {
+      font-weight: 700;
+      font-size: 0.9rem;
+      margin-bottom: 0.3rem;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1rem 0 1.5rem;
+      font-size: 0.92rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 0.65rem 0.9rem;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--bg-elev);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+    }
+
+    tr:last-child td { border-bottom: 0; }
+
+    /* Two-column cards */
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 1rem;
+      margin: 1rem 0;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.1rem 1.2rem;
+    }
+
+    .card h3 {
+      margin-top: 0;
+      font-size: 1.02rem;
+    }
+
+    .card p {
+      margin: 0.45rem 0 0;
+      color: var(--text-muted);
+      font-size: 0.92rem;
+    }
+
+    /* Phase blocks */
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+      margin: 1rem 0 1.25rem;
+    }
+
+    .filter-btn {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .filter-btn:hover,
+    .filter-btn.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .phase-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.35rem 1.5rem;
+      margin-bottom: 1.35rem;
+    }
+
+    .phase-card[data-status="done"] { border-left: 4px solid var(--done); }
+    .phase-card[data-status="next"] { border-left: 4px solid var(--next); }
+    .phase-card[data-status="planned"] { border-left: 4px solid var(--border); }
+
+    .phase-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 0.75rem;
+      margin-bottom: 0.9rem;
+    }
+
+    .phase-title {
+      font-size: 1.2rem;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .phase-meta {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .phase-cols {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 1.35rem;
+    }
+
+    .checklist {
+      list-style: none;
+      padding: 0;
+      margin: 0.4rem 0 0;
+    }
+
+    .checklist li {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.55rem;
+      padding: 0.34rem 0;
+      border-bottom: 1px dashed var(--border-subtle);
+      font-size: 0.91rem;
+    }
+
+    .checklist li:last-child { border-bottom: 0; }
+
+    .tick {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 0.06rem 0.38rem;
+      border-radius: 4px;
+      margin-top: 0.15rem;
+      flex-shrink: 0;
+    }
+
+    .tick-done { color: var(--done); background: var(--done-bg); }
+    .tick-next { color: var(--next); background: var(--next-bg); }
+    .tick-todo { color: var(--plan); background: var(--plan-bg); }
+
+    .svg-diagram {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.1rem;
+      margin: 1.1rem 0;
+      overflow-x: auto;
+    }
+
+    .svg-diagram svg {
+      display: block;
+      margin: 0 auto;
+      max-width: 100%;
+      height: auto;
+    }
+
+    footer {
+      margin-top: 3.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--text-dim);
+      font-size: 0.82rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.toc {
+        position: static;
+        height: auto;
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+      main { padding: 1.5rem 1.25rem 3.5rem; }
+      .phase-cols { grid-template-columns: 1fr; }
+    }
+
+    @media print {
+      aside.toc, .filter-bar { display: none; }
+      .layout { display: block; }
+      main { padding: 0; }
+      .phase-card { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="brand">rcore</div>
+    <div class="brand-sub">No-Std / No-Libc Rust Core &amp; Deterministic Runtime Plan</div>
+    <nav>
+      <div class="toc-section">Foundations</div>
+      <ul>
+        <li><a href="#why">1. Why Build rcore?</a></li>
+        <li><a href="#principles">2. Design Laws &amp; Anti-Goals</a></li>
+        <li><a href="#architecture">3. Layered Architecture</a></li>
+        <li><a href="#ordering">4. Why Sequence Matters</a></li>
+      </ul>
+      <div class="toc-section">Phase Roadmap &amp; Tracker</div>
+      <ul>
+        <li><a href="#phase-0"><span>P0 · Entry &amp; SIMD Mem</span> <span class="badge badge-done">DONE</span></a></li>
+        <li><a href="#phase-1"><span>P1 · Static Allocators</span> <span class="badge badge-done">DONE</span></a></li>
+        <li><a href="#phase-2"><span>P2 · Collections &amp; Bytes</span> <span class="badge badge-done">DONE</span></a></li>
+        <li><a href="#phase-3"><span>P3 · Time, Rand &amp; Caps</span> <span class="badge badge-next">NEXT</span></a></li>
+        <li><a href="#phase-4"><span>P4 · Net, Path &amp; Trace</span> <span class="badge badge-plan">PLAN</span></a></li>
+        <li><a href="#phase-5"><span>P5 · io_uring &amp; Sim RT</span> <span class="badge badge-plan">PLAN</span></a></li>
+        <li><a href="#phase-6"><span>P6 · Threads &amp; Sync</span> <span class="badge badge-plan">PLAN</span></a></li>
+        <li><a href="#phase-7"><span>P7 · macOS / Win / Wasm</span> <span class="badge badge-plan">PLAN</span></a></li>
+        <li><a href="#phase-8"><span>P8 · Signals, Proc &amp; E2E</span> <span class="badge badge-plan">PLAN</span></a></li>
+      </ul>
+      <div class="toc-section">Quality Bar</div>
+      <ul>
+        <li><a href="#verification">5. Verification Pyramid</a></li>
+        <li><a href="#tracking">6. Updating This Document</a></li>
+      </ul>
+    </nav>
+  </aside>
+
+  <main>
+    <header class="hero">
+      <div class="eyebrow">LIVING ARCHITECTURE &amp; TRACKING DOCUMENT</div>
+      <h1><code>rcore</code> — Rebuilding the Rust Standard Library from First Principles</h1>
+      <p class="lead">
+        <code>rcore</code> is a freestanding <code>#![no_std]</code>, <code>#![no_main]</code>, zero-<code>libc</code>,
+        zero-external-dependency core library and deterministic async runtime for Rust. It replaces
+        <code>std</code> and <code>alloc</code> for mission-critical infrastructure where every byte of memory,
+        every CPU cycle, every kernel transition, and every source of nondeterminism must be explicitly
+        accounted for and deterministically simulatable from a single 64-bit seed.
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Runtime Dependencies</div>
+          <div class="kpi-value">0 crates / 0 libc</div>
+          <div class="kpi-note">Direct kernel ABI on Linux; fully static ELF</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Phases Completed</div>
+          <div class="kpi-value" id="kpi-phases">3 / 9</div>
+          <div class="kpi-note">Layers 0–2 shipped &amp; verified on main</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Deliverables Tracked</div>
+          <div class="kpi-value" id="kpi-items">—</div>
+          <div class="kpi-note" id="kpi-items-note">Computed from phase checklists</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Active CI Matrix</div>
+          <div class="kpi-value">36 ELFs · 33 VMs</div>
+          <div class="kpi-note">Miri (SB + TB) + x86_64 &amp; AArch64 QEMU</div>
+        </div>
+      </div>
+
+      <div class="progress-bar-wrap">
+        <div class="progress-header">
+          <span><strong>Roadmap Completion</strong> (Phases 0–2 complete; Phase 3 next)</span>
+          <span id="progress-label" style="font-family: var(--font-mono);">—</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill-done" id="bar-done" style="width: 33%;"></div>
+          <div class="progress-fill-next" id="bar-next" style="width: 11%;"></div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================== -->
+    <section id="why">
+      <h2>1. Why Build <code>rcore</code>? (Why <code>std</code> Cannot Be Patched Into This)</h2>
+      <p>
+        Rust's language semantics—affine ownership, lifetimes, <code>Send</code>/<code>Sync</code>, and zero-cost
+        generics—are arguably the strongest foundation ever created for systems software. Yet the standard
+        library (<code>std</code> + <code>alloc</code>) and mainstream async ecosystem inherited six deep architectural
+        assumptions from 1990s POSIX/C libraries that run counter to modern high-reliability, high-throughput
+        systems (in the lineage of TigerBeetle, FoundationDB, and Seastar):
+      </p>
+
+      <div class="card-grid">
+        <div class="card">
+          <h3>1. Implicit Heap Allocation &amp; OOM Aborts</h3>
+          <p>
+            <code>alloc</code> wires a global ambient allocator into <code>Vec</code>, <code>String</code>,
+            <code>Box</code>, and <code>HashMap</code>. Any push can silently allocate, fragment long-lived heaps,
+            trigger kernel demand-paging faults + TLB shootdowns on tail-latency paths, or abort the process on OOM
+            instead of applying explicit backpressure. <strong>In <code>rcore</code>, all memory is reserved and
+            pre-faulted up front once</strong>, then partitioned explicitly via <code>Arena</code>, <code>Scratch</code>,
+            and <code>Pool</code>.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>2. Ambient Nondeterminism Kills Simulation</h3>
+          <p>
+            In <code>std</code>, any deep function can call <code>Instant::now()</code>, <code>RandomState::new()</code>,
+            <code>TcpStream::connect()</code>, or <code>File::open()</code> directly. Once I/O, clocks, and entropy are
+            ambient globals, you cannot run a cluster of nodes deterministically in a single thread from a seed—nor
+            fast-forward 100 hours of timeouts in 5 milliseconds, nor deterministically replay a rare consensus + torn-disk
+            bug. <strong>In <code>rcore</code>, time, entropy, disk, and network exist solely behind swappable capabilities.</strong>
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>3. Single-Item Bias vs. Batch Physics</h3>
+          <p>
+            Modern hardware and kernels amortize overhead over batches: SIMD lanes (16–64 bytes), cache lines (64 bytes),
+            and <code>io_uring</code> submission/completion rings (dozens of ops per syscall). <code>std</code>'s APIs
+            (<code>GlobalAlloc::alloc</code>, <code>Iterator::next</code>, <code>Read::read</code>, <code>epoll</code>
+            readiness per fd) pay function, branch, or syscall overhead per item. <strong><code>rcore</code> treats batch
+            operations as the primary fast path</strong> (<code>Pool::acquire_uninit</code>, <code>BitSet::claim_next_zeros</code>,
+            <code>RingBuf::enqueue_copied</code>, batch SQE/CQE rings).
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>4. The Async Buffer-Cancellation Soundness Trap</h3>
+          <p>
+            Rust's <code>Future::poll</code> readiness model borrows stack/caller buffers (<code>&amp;mut [u8]</code>)
+            across <code>.await</code>. With true completion kernels (<code>io_uring</code>, Windows <code>IoRing</code>/<code>IOCP</code>,
+            NVMe DMA), dropping a future while the kernel still holds that pointer causes instant memory corruption
+            (use-after-free) unless libraries secretly copy through heap buffers. <strong><code>rcore</code> passes owned
+            <code>Lease&lt;'pool, [u8]&gt;</code> handles into the I/O ring and returns them on CQE completion—zero copies,
+            zero heap, UAF-impossible by construction.</strong>
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>5. <code>libc</code> Coupling &amp; Non-Hermetic Binaries</h3>
+          <p>
+            Linking <code>libc</code> drags in dynamic-linker startup code, C thread-local <code>errno</code>,
+            <code>pthread</code> cancellation/atexit locks, locale machinery, and host-toolchain drift. On Linux, the
+            kernel syscall ABI—not <code>glibc</code>—is the true stable contract. <strong><code>rcore</code> implements
+            its own <code>_start</code>, syscall tables, and SIMD memory symbols</strong>, producing tiny, static,
+            reproducible binaries built from a pinned Nix flake.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>6. Hidden Panics &amp; Macro Magic</h3>
+          <p>
+            <code>s[i]</code>, <code>.unwrap()</code>, <code>println!</code>, and complex procedural/declarative macros
+            obscure control flow, bloat compile times, and turn recoverable boundary conditions into crashes.
+            <strong><code>rcore</code> denies <code>panic</code>, <code>indexing_slicing</code>, <code>unwrap_used</code>,
+            and <code>unsafe_code</code> crate-wide</strong>, uses almost zero macros, and returns unconsumed values
+            via <code>FullError&lt;T&gt;</code> and <code>CapError</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="principles">
+      <h2>2. Design Laws &amp; Explicit Anti-Goals</h2>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 24%;">Dimension</th>
+            <th style="width: 38%;"><code>rcore</code> Law (Always)</th>
+            <th style="width: 38%;">Explicit Anti-Goal (Never)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Memory Lifecycle</strong></td>
+            <td>Reserve <code>MemoryMap</code> up front, pre-fault writable (<code>MADV_POPULATE_WRITE</code>), carve static budgets via <code>Arena</code> / <code>Scratch</code> / <code>Pool</code>, run steady-state with <strong>zero minor/major page faults</strong>.</td>
+            <td>No global allocator, no <code>malloc</code>/<code>free</code>, no hidden container growth/reallocation, no background GC or hidden drop deallocations.</td>
+          </tr>
+          <tr>
+            <td><strong>Determinism</strong></td>
+            <td>Every clock read, random bit, timer, network packet, disk sector, and lock wakeup flows through an explicit handle that <code>SimEngine</code> can drive deterministically from a <code>u64</code> seed.</td>
+            <td>No ambient <code>now()</code>, no unseeded hashers (<code>FastBuildHasher</code> intentionally omits <code>Default</code>), no hidden OS threads or background helper threads.</td>
+          </tr>
+          <tr>
+            <td><strong>Throughput Shape</strong></td>
+            <td>Batch-first APIs (acquire 64 pool leases, claim 64 bit IDs, enqueue slices, submit 64 SQEs in one <code>io_uring_enter</code>); single-item helpers are thin wrappers.</td>
+            <td>No chatty 1-syscall-per-read/write loops; no indirect <code>.got</code> calls on hot memory paths; no unnecessary pointer chasing.</td>
+          </tr>
+          <tr>
+            <td><strong>Type Safety &amp; Errors</strong></td>
+            <td>Correct-by-construction invariants (<code>Align</code> power-of-two, odd-only <code>SlotKey</code> generations, UTF-8 <code>FixedStr</code>, <code>Lease</code> DMA ownership). Full containers return <code>Err(FullError(val))</code> intact.</td>
+            <td>No panicking <code>Index</code>/<code>IndexMut</code>, no <code>unwrap</code>/<code>expect</code>, no silent truncation unless the method is explicitly named <code>*_truncated</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Unsafe &amp; Dependencies</strong></td>
+            <td>Zero external runtime crates. Narrow, documented single-op <code>unsafe {}</code> blocks verified under Miri (Stacked + Tree Borrows, strict provenance, symbolic alignment).</td>
+            <td>No <code>std</code>, no <code>alloc</code>, no <code>libc</code> on Linux, no complex macros, no unverified <code>unsafe</code>, no LLM-slop comments restating code.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="architecture">
+      <h2>3. Target Layered Architecture</h2>
+      <p>
+        Every module sits in a strict directed acyclic graph (DAG). Lower layers never depend on higher layers,
+        and <strong>Layer 5 (the Completion &amp; Simulation Seam)</strong> allows identical application and protocol
+        code in Layer 6+ to run unmodified against either hardware kernels (<code>io_uring</code>, <code>IoRing</code>,
+        <code>kqueue</code>) or the single-seeded deterministic fault-injection simulator.
+      </p>
+
+      <div class="svg-diagram">
+        <svg viewBox="0 0 980 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="rcore layered architecture diagram">
+          <defs>
+            <style>
+              .box-done { fill: rgba(63, 185, 80, 0.13); stroke: #3fb950; stroke-width: 1.6; rx: 8; }
+              .box-next { fill: rgba(210, 153, 34, 0.15); stroke: #d29922; stroke-width: 1.8; rx: 8; }
+              .box-plan { fill: rgba(139, 148, 158, 0.10); stroke: #6e7681; stroke-width: 1.5; rx: 8; }
+              .box-seam { fill: rgba(188, 140, 255, 0.14); stroke: #bc8cff; stroke-width: 2; stroke-dasharray: 6 4; rx: 8; }
+              .lbl-title { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e6edf3; }
+              .lbl-sub { font: 12px ui-sans-serif, -apple-system, sans-serif; fill: #9198a1; }
+              .lbl-tag-done { font: 700 10px ui-monospace, monospace; fill: #3fb950; }
+              .lbl-tag-next { font: 700 10px ui-monospace, monospace; fill: #d29922; }
+              .lbl-tag-plan { font: 700 10px ui-monospace, monospace; fill: #9198a1; }
+              @media (prefers-color-scheme: light) {
+                .lbl-title { fill: #0f172a; }
+                .lbl-sub { fill: #475569; }
+                .lbl-tag-done { fill: #1a7f37; }
+                .lbl-tag-next { fill: #9a6700; }
+                .lbl-tag-plan { fill: #57606a; }
+              }
+            </style>
+          </defs>
+
+          <!-- Layer 6: User Applications & Reference Systems -->
+          <rect class="box-plan" x="20" y="16" width="940" height="54"/>
+          <text class="lbl-title" x="38" y="38">Layer 6 · Applications, Protocols &amp; Reference Engines (Consensus, Storage, RPC, CLI)</text>
+          <text class="lbl-sub" x="38" y="57">Written once against explicit Arena/Pool budgets + Clock/Rng/Io capabilities; zero ambient OS calls</text>
+          <text class="lbl-tag-plan" x="885" y="38">[PHASE 8]</text>
+
+          <!-- Layer 5: Completion Runtime & Deterministic Simulator Seam -->
+          <rect class="box-seam" x="20" y="84" width="940" height="106"/>
+          <text class="lbl-title" x="38" y="106">Layer 5 · Completion Runtime, Executor &amp; Deterministic Simulation Seam (rcore::io, rcore::rt, rcore::sim, rcore::sync)</text>
+          <text class="lbl-tag-plan" x="855" y="106">[PHASES 5 &amp; 6]</text>
+
+          <rect class="box-plan" x="38" y="118" width="445" height="58"/>
+          <text class="lbl-title" x="54" y="140">Production Kernel Backends</text>
+          <text class="lbl-sub" x="54" y="159">Linux io_uring · Windows IoRing/IOCP · macOS kqueue · Wasm Host</text>
+
+          <rect class="box-plan" x="500" y="118" width="442" height="58"/>
+          <text class="lbl-title" x="516" y="140">SimEngine (Single-Seed Deterministic Simulator)</text>
+          <text class="lbl-sub" x="516" y="159">Virtual time jumps · Packet drop/reorder/partition · Torn disk / crash</text>
+
+          <!-- Layer 3 & 4: Determinism & Domain Types -->
+          <rect class="box-next" x="20" y="204" width="460" height="68"/>
+          <text class="lbl-title" x="38" y="227">Layer 3 · Time, Entropy &amp; Timer Wheel</text>
+          <text class="lbl-sub" x="38" y="247">rcore::time (Instant, Duration, TimerWheel) · rcore::rand (Seed, Rng)</text>
+          <text class="lbl-tag-next" x="398" y="227">[NEXT · P3]</text>
+
+          <rect class="box-plan" x="500" y="204" width="460" height="68"/>
+          <text class="lbl-title" x="518" y="227">Layer 4 · Pure Domain &amp; Capability Types</text>
+          <text class="lbl-sub" x="518" y="247">rcore::net (IpAddr, SocketAddr) · rcore::path · rcore::trace</text>
+          <text class="lbl-tag-plan" x="885" y="227">[PHASE 4]</text>
+
+          <!-- Layer 2: Collections & Bytes -->
+          <rect class="box-done" x="20" y="286" width="940" height="62"/>
+          <text class="lbl-title" x="38" y="309">Layer 2 · Bounded Containers &amp; Wire Codecs (rcore::collections, rcore::bytes)</text>
+          <text class="lbl-sub" x="38" y="329">FixedVec · RingBuf · BitSet · SlotMap (ABA-safe) · FixedTable (SIMD SwissTable + FastHasher) · ByteBuf · ByteReader · FixedStr</text>
+          <text class="lbl-tag-done" x="880" y="309">[DONE · P2]</text>
+
+          <!-- Layer 1: Static Allocators -->
+          <rect class="box-done" x="20" y="362" width="940" height="58"/>
+          <text class="lbl-title" x="38" y="384">Layer 1 · Up-Front Pre-Faulted Memory Subsystem (rcore::alloc)</text>
+          <text class="lbl-sub" x="38" y="404">MemoryMap (THP / HugeTLB / Guard Pages / PopulateWrite / mlock) · Arena · Scratch · Pool &amp; Lease · Align · Zeroable</text>
+          <text class="lbl-tag-done" x="880" y="384">[DONE · P1]</text>
+
+          <!-- Layer 0: Entry, Syscalls & SIMD Mem -->
+          <rect class="box-done" x="20" y="434" width="940" height="54"/>
+          <text class="lbl-title" x="38" y="455">Layer 0 · Entrypoint ABI, Raw Syscalls &amp; SIMD Memory Primitives (rcore::sys, rcore::mem, rcore::args)</text>
+          <text class="lbl-sub" x="38" y="474">_start · StackArgs (argv/envp/auxv) · SSE2 &amp; AdvSIMD memcpy/memmove/memset/memcmp/strlen/find_byte · Static ELF</text>
+          <text class="lbl-tag-done" x="880" y="455">[DONE · P0]</text>
+        </svg>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="ordering">
+      <h2>4. Why Sequence Matters (Avoiding Local Maximums)</h2>
+      <div class="callout">
+        <div class="callout-title">Critical Ordering Rule: Capabilities Before Syscall Wrappers</div>
+        If we built synchronous convenience wrappers like <code>File::open</code>, <code>TcpStream::connect</code>,
+        or ambient <code>Instant::now()</code> directly over <code>rcore::sys</code> <em>before</em> establishing
+        explicit <code>Clock</code>, <code>Rng</code>, and completion-ring <code>Lease</code> ownership, early code
+        would hardcode blocking syscalls and borrowed stack slices. Retrofitting deterministic simulation or
+        <code>io_uring</code> buffer ownership later would force a breaking rewrite of every caller.
+      </div>
+      <ol>
+        <li>
+          <strong>First (Phases 0–2, Done):</strong> Nail freestanding startup, pre-faulted memory (<code>MemoryMap</code> /
+          <code>Arena</code> / <code>Pool</code>), and bounded containers (<code>RingBuf</code> / <code>SlotMap</code> /
+          <code>FixedTable</code> / <code>ByteBuf</code>) so the runtime itself can be built in 100% safe, allocation-free
+          <code>rcore</code> idioms.
+        </li>
+        <li>
+          <strong>Second (Phases 3–4, Next):</strong> Define pure, syscall-free <code>time</code> (including an
+          arena-backed <code>TimerWheel</code>), seeded <code>rand</code>, <code>net</code> addresses, validated
+          <code>path</code> slices, and binary ring-buffer tracing. None of these perform hidden I/O, and all of them
+          are needed by both <code>LinuxUring</code> and <code>SimEngine</code>.
+        </li>
+        <li>
+          <strong>Third (Phase 5):</strong> Build the <code>io_uring</code> completion engine and the single-seeded
+          <code>SimEngine</code> <strong>together against the exact same submission/completion contract</strong>, proving
+          from day one that network + disk + timer code can survive simulated partitions, crashes, and torn writes.
+        </li>
+        <li>
+          <strong>Fourth (Phases 6–8):</strong> Layer thread-per-core sharding (<code>clone3</code> + <code>futex_waitv</code> +
+          SPSC <code>Lease</code> channels) and bring up non-Linux platforms (<code>wasm32</code>, <code>macOS</code>,
+          <code>Windows</code>) to validate that zero Linux-specific assumptions leaked into public APIs.
+        </li>
+      </ol>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="roadmap">
+      <h2>Phase-by-Phase Engineering Plan &amp; Live Tracker</h2>
+
+      <div class="filter-bar" aria-label="Filter roadmap phases">
+        <span style="font-size: 0.82rem; color: var(--text-muted); margin-right: 0.25rem;">Filter phases:</span>
+        <button class="filter-btn active" data-filter="all" type="button">All Phases (9)</button>
+        <button class="filter-btn" data-filter="done" type="button">Completed (3)</button>
+        <button class="filter-btn" data-filter="next" type="button">Next Up (1)</button>
+        <button class="filter-btn" data-filter="planned" type="button">Planned (5)</button>
+      </div>
+
+      <!-- ==================== PHASE 0 ==================== -->
+      <article class="phase-card" id="phase-0" data-status="done">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 0 — Hermetic Toolchain, Entrypoint ABI &amp; SIMD Memory Routines</h3>
+          <div class="phase-meta">
+            <span>src/lib.rs · src/args.rs · src/mem.rs · src/sys/</span>
+            <span class="badge badge-done">DONE</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why We Did This</h4>
+            <p>
+              To eliminate <code>std</code> and <code>libc</code> without sacrificing safety, debuggability, or
+              portability across Linux kernels and CPUs, <code>rcore</code> owns the entire binary lifecycle from the
+              first instruction executed by the kernel ELF loader (<code>_start</code>) down to the C ABI memory
+              symbols LLVM emits implicitly.
+            </p>
+            <h4>Key Architectural Decisions</h4>
+            <ul>
+              <li>Pinned Nix flake (<code>default</code>, <code>miri</code>, <code>qemu</code> shells) + maximum rustc &amp; clippy lints (<code>panic</code>, <code>indexing_slicing</code>, <code>unwrap_used</code>, <code>unsafe_code</code> denied).</li>
+              <li>Static <code>ET_EXEC</code> linking via <code>ld.lld</code> with 64 KiB max-page-size alignment, <code>W^X</code> segments, Linux <code>.note.ABI-tag</code>, DWARF CFI unwind metadata, and Armv8.5 BTI/PAC property notes.</li>
+              <li>Pure <code>x86-64-v1</code> (integer-domain 64B SSE2) and <code>AArch64</code> AdvSIMD implementations of <code>memcpy</code>, <code>memmove</code>, <code>memset</code>, <code>memcmp</code>, page/MTE-safe <code>strlen</code>, and guard-page-safe <code>find_byte</code>.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-done">DONE</span><span>Nix flake + <code>just check / miri / test-qemu / bench</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>rcore::entry!(main)</code> &amp; raw <code>_start</code> (<code>x86_64</code> + <code>aarch64</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Zero-alloc <code>ProcessArgs</code> parser (<code>argv</code>, <code>envp</code>, <code>auxv</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>64B unrolled SIMD <code>mem</code> routines + internal <code>.got</code>-free fast paths</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>scripts/verify-elf.sh</code> (36 debug/release binaries audited)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>scripts/qemu-matrix.sh</code> (33 CPU, kernel 6.1–7.3, PID-1 &amp; security checks)</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== PHASE 1 ==================== -->
+      <article class="phase-card" id="phase-1" data-status="done">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 1 — Up-Front Pre-Faulted Memory Subsystem (<code>rcore::alloc</code>)</h3>
+          <div class="phase-meta">
+            <span>src/alloc/{mod,map,arena,pool}.rs</span>
+            <span class="badge badge-done">DONE</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why We Did This</h4>
+            <p>
+              Dynamic heap allocation causes unpredictable tail latency (page faults, allocator locks, fragmentation)
+              and untestable OOM crashes. Pre-reserving and pre-faulting physical pages at startup turns steady-state
+              memory management into deterministic pointer arithmetic with hardware guard-page protection.
+            </p>
+            <h4>Key Architectural Decisions</h4>
+            <ul>
+              <li><code>MemoryMap</code> reserves anonymous VMAs surrounded by <code>PROT_NONE</code> guard pages, aligns >= 2 MiB maps for Transparent Huge Pages (or explicit <code>MAP_HUGETLB</code> 2M/1G), and pre-faults writable PTEs via <code>MADV_POPULATE_WRITE</code> (with 4 KiB volatile-write fallback).</li>
+              <li><code>Arena</code> tracks virgin kernel-zeroed pages to skip user-space <code>memset</code> on startup carvings in <code>O(1)</code>; supports sub-arena <code>split</code> and temporary <code>checkpoint</code>s.</li>
+              <li><code>Scratch</code> enforces scoped frame-reset lifetimes via Rust's borrow checker.</li>
+              <li><code>Pool&lt;T&gt;</code> + 16-byte niche-optimized <code>Lease&lt;'pool, T&gt;</code> provide batch slot acquisition/release (<code>978 ps</code> per 64-slot batch) and safe <code>Zeroable</code> trait bounds.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-done">DONE</span><span><code>MemoryMap</code> + <code>MapConfig</code> (guards, THP/HugeTLB, <code>mlock</code>, <code>DONTDUMP</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>Arena</code> permanent bump, sub-arena <code>split</code>, &amp; virgin-zeroed tracking</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>Scratch</code> scoped temporary allocator + nested checkpoints</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>Pool&lt;T&gt;</code> &amp; <code>Lease&lt;'pool, T&gt;</code> batch acquire/release + unwind safety</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>Align</code> validated power-of-two newtype &amp; <code>unsafe trait Zeroable</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span>Zero-page-fault verification &amp; Miri Stacked/Tree Borrows aliasing suite</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== PHASE 2 ==================== -->
+      <article class="phase-card" id="phase-2" data-status="done">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 2 — Bounded Collections, Hashing &amp; Wire Primitives (<code>collections</code>, <code>bytes</code>)</h3>
+          <div class="phase-meta">
+            <span>src/collections/ · src/bytes/</span>
+            <span class="badge badge-done">DONE</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why We Did This</h4>
+            <p>
+              Both user applications and <code>rcore</code>'s own upcoming I/O runtime require vectors, queues, ID
+              allocators, generational handle maps, hash tables, and wire encoders that carve their backing slices
+              explicitly from an <code>Arena</code> or stack buffer and never implicitly reallocate or seed hashes from
+              hidden globals.
+            </p>
+            <h4>Key Architectural Decisions</h4>
+            <ul>
+              <li><code>FixedTable</code> uses <code>0x00</code> for <code>CTRL_EMPTY</code> (inverting SwissTable's <code>0xFF</code> convention) so carving a 1M-entry table from a virgin <code>Arena</code> requires zero control-byte <code>memset</code>, and compacts tombstones in-place with zero extra memory.</li>
+              <li><code>FastHasher</code> / <code>FastBuildHasher</code> require an explicit <code>u64</code> seed (no <code>Default</code>), preventing hidden nondeterministic iteration order.</li>
+              <li><code>SlotMap</code> uses odd-live / even-free 32-bit generations (preserving ABA immunity even across <code>clear()</code>) and O(1) LIFO slot reuse.</li>
+              <li><code>ByteBuf</code> formats integers in-place into spare capacity via 2-digit LUTs and constructs verified <code>CStr</code> slices in a single SIMD pass.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-done">DONE</span><span><code>FixedVec&lt;T&gt;</code> (batch extend, <code>try_extend_array</code>, unwind-safe <code>retain</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>RingBuf&lt;T&gt;</code> (100% slot usability, wrap-safe cursors, 2-slice DMA views)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>BitSet</code> (64-bit word scan <code>claim_next_zeros</code> &amp; 4-wide <code>release_batch</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>SlotMap&lt;V&gt;</code> &amp; <code>SlotKey</code> (ABA-safe across <code>clear</code>, <code>get_disjoint_mut</code>, batch ops)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>FixedTable&lt;K, V, S&gt;</code> (16B SSE2/AdvSIMD/SWAR group probe + <code>FastHasher</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>ByteBuf</code>, <code>ByteReader</code>, &amp; UTF-8 <code>FixedStr</code> + 1.1M-op differential fuzzing</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== PHASE 3 ==================== -->
+      <article class="phase-card" id="phase-3" data-status="next">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 3 — Determinism Primitives: Time, Timer Wheel &amp; Seeded Entropy</h3>
+          <div class="phase-meta">
+            <span>src/time/ · src/rand/ · src/sys/</span>
+            <span class="badge badge-next">NEXT UP</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why We Are Doing This Next</h4>
+            <p>
+              Deterministic simulation stands or falls on two invariants: <strong>no unmediated clock reads</strong> and
+              <strong>no unseeded randomness</strong>. Before writing a single timer, retry loop, protocol state machine,
+              or I/O scheduler, we need strongly typed time and PRNG primitives plus an arena-carved batch timer wheel
+              that works identically whether driven by <code>CLOCK_MONOTONIC</code> or virtual simulation ticks.
+            </p>
+            <h4>Concrete Design &amp; Invariants</h4>
+            <ul>
+              <li><strong><code>rcore::time</code>:</strong> Separate <code>Instant</code> (monotonic <code>u64</code> nanos relative to epoch, supports <code>checked_duration_since</code> / deadline arithmetic, never wall-clock) from <code>UnixTimestamp</code> (wall time for logs/headers only) and <code>Duration</code>.</li>
+              <li><strong>Capability Clock:</strong> Replace direct reliance on ambient <code>monotonic_nanos()</code> with an explicit <code>Clock</code> capability passed from runtime/entry so simulated workloads cannot accidentally read host hardware time.</li>
+              <li><strong><code>TimerWheel</code>:</strong> Fixed-capacity hierarchical hashed timer wheel carved from <code>Arena</code> + <code>SlotMap</code> handles: <code>O(1)</code> schedule, <code>O(1)</code> cancel, and batch <code>advance_to(now, out_expired: &amp;mut [TimerToken]) -&gt; usize</code> with zero allocations.</li>
+              <li><strong><code>rcore::rand</code>:</strong> Explicit <code>Seed([u8; 32])</code> + fast deterministic <code>Rng</code> (<code>ChaCha8</code> stream for cryptographic-grade simulation reproducibility and/or <code>Xoshiro256++</code> for ultra-fast fuzz/swarm sampling), batch <code>fill_bytes</code>, Lemire unbiased bounded integers, slice <code>shuffle</code>, and <code>sys::getrandom</code> only at the explicit process-edge seed bootstrap.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-next">NEXT</span><span><code>Duration</code>, <code>Instant</code>, <code>Deadline</code>, and <code>UnixTimestamp</code> value types</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Explicit <code>Clock</code> capability &amp; Linux vDSO / syscall clock source</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Arena-backed <code>TimerWheel</code> with O(1) cancel &amp; batch expiry</span></li>
+              <li><span class="tick tick-next">NEXT</span><span><code>Seed</code> + deterministic <code>Rng</code> (batch fill, unbiased range, shuffle, Zipf/swarm helpers)</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Raw <code>getrandom</code> syscall wrapper on <code>x86_64</code> &amp; <code>aarch64</code> for root seed creation</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Statistical distribution tests, wraparound property tests, &amp; Miri/QEMU verification</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== PHASE 4 ==================== -->
+      <article class="phase-card" id="phase-4" data-status="planned">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 4 — Zero-Allocation Domain Types: Net, Path &amp; Structured Tracing</h3>
+          <div class="phase-meta">
+            <span>src/net/ · src/path/ · src/trace/</span>
+            <span class="badge badge-plan">PLANNED</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why We Are Doing This Before I/O</h4>
+            <p>
+              In <code>std</code>, <code>std::net</code> and <code>std::path</code> entangle pure data representations
+              with blocking DNS syscalls (<code>ToSocketAddrs</code>) and hidden heap allocations (<code>CString::new(path)</code>
+              on every Unix file syscall!). Building pure, zero-allocation address, path, and diagnostic codecs first
+              keeps them 100% portable across OSes and trivial to use inside <code>SimEngine</code>.
+            </p>
+            <h4>Concrete Design &amp; Invariants</h4>
+            <ul>
+              <li><strong><code>rcore::net</code> (Data Plane):</strong> <code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>IpAddr</code>, <code>SocketAddrV4</code>, <code>SocketAddrV6</code>, <code>SocketAddr</code>, and CIDR prefix matching; SIMD/branchless ASCII formatting into <code>ByteBuf</code>/<code>FixedStr</code> and wire-endian conversion for kernel <code>sockaddr</code> structs. Never performs implicit DNS resolution!</li>
+              <li><strong><code>rcore::path</code> &amp; Capability FS Types:</strong> Validated NUL-free <code>FilePath</code> / bounded <code>PathBuf</code> backed by stack or <code>Arena</code> memory with an inline trailing NUL invariant so passing paths to Linux syscalls is zero-copy and zero-allocation; designed around directory-fd capabilities (<code>DirFd</code> + <code>openat2</code> <code>RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS</code>).</li>
+              <li><strong><code>rcore::trace</code>:</strong> Allocation-free, macro-minimal structured event sink writing compact binary/text records into a bounded <code>RingBuf</code> with explicit <code>Clock</code> timestamps, ready for batch async flushing or deterministic post-crash inspection in simulation.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span><code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>SocketAddr</code> + zero-alloc parsers &amp; formatters</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Raw kernel <code>sockaddr_in</code> / <code>sockaddr_in6</code> bijective conversions</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>NUL-terminated zero-copy <code>PathBuf</code> / <code>PathSlice</code> &amp; component normalization</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>OpenFlags</code> &amp; <code>ResolveFlags</code> capability types (<code>RESOLVE_BENEATH</code> default)</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Bounded ring-buffer <code>Tracer</code> sink with deterministic clock integration</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Exhaustive RFC/edge-case parser fuzzing &amp; guard-page boundary tests</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== PHASE 5 ==================== -->
+      <article class="phase-card" id="phase-5" data-status="planned">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 5 — Batch Completion I/O &amp; Deterministic Simulation Runtime</h3>
+          <div class="phase-meta">
+            <span>src/io/ · src/rt/ · src/sim/</span>
+            <span class="badge badge-plan">PLANNED</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why This Is the Heart of <code>rcore</code></h4>
+            <p>
+              This phase delivers the core promise of <code>rcore</code>: a single-threaded, share-nothing async &amp;
+              batch completion runtime backed by <code>io_uring</code> in production and a TigerBeetle/FoundationDB-class
+              deterministic fault-injection simulator under test—where <strong>every I/O operation is accounted for and
+              replayable bit-for-bit from an input seed</strong>.
+            </p>
+            <h4>Concrete Design &amp; Invariants</h4>
+            <ul>
+              <li><strong>Lease-Owned DMA Safety:</strong> Every in-flight read/write takes an owned <code>Lease&lt;'pool, IoSlice&gt;</code> (mapped to <code>IORING_REGISTER_BUFFERS</code> fixed buffer indices) and stores its tracking state in an arena <code>SlotMap</code>. If a caller cancels or drops a handle before completion, the runtime issues <code>IORING_OP_ASYNC_CANCEL</code> and retains the <code>Lease</code> until the kernel posts the final CQE—<strong>making use-after-free mathematically impossible in safe Rust without heap copying</strong>.</li>
+              <li><strong>Batch Submission &amp; Reaping:</strong> Callers stage batches of file, network, and timer operations into the submission ring and flush them with one <code>io_uring_enter</code>, reaping batches of completions per tick.</li>
+              <li><strong><code>LinuxUring</code> Backend:</strong> Direct <code>io_uring_setup</code> + ring <code>mmap</code> using <code>IORING_SETUP_SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN</code>, registered file tables (<code>IORING_REGISTER_FILES</code>), <code>O_DIRECT</code> alignment verification via <code>Align</code>, <code>openat2</code>/<code>read</code>/<code>write</code>/<code>fsync</code>, and TCP/UDP multishot <code>accept</code>/<code>recv</code>/<code>send</code>.</li>
+              <li><strong>Bounded Cooperative Executor:</strong> Pre-allocated task slots in <code>Pool</code>/<code>SlotMap</code> (zero <code>Box&lt;dyn Future&gt;</code>), deterministic FIFO wake queue in <code>RingBuf</code>.</li>
+              <li><strong><code>SimEngine</code> &amp; Swarm Tester:</strong> Runs <code>1..N</code> virtual nodes in one OS thread from a <code>Seed</code>. Models virtual time leaps, network latency/loss/reordering/asymmetric partitions/half-closed streams, and storage sector faults (<code>EIO</code>, <code>ENOSPC</code>, misdirected/corrupt reads, torn writes, and power-loss crash dropping un-<code>fsync</code>ed dirty blocks).</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span>Core batch submission/completion types &amp; <code>Lease</code> DMA ownership state machine</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Raw Linux <code>io_uring</code> syscalls, ring <code>mmap</code>, fixed buffers &amp; fixed files</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Disk ops (<code>openat2</code>, <code>statx</code>, aligned <code>read</code>/<code>write</code>, <code>fsync</code>, <code>fallocate</code>)</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Net ops (<code>socket</code>, <code>bind</code>, <code>listen</code>, multishot <code>accept</code>/<code>recv</code>, <code>send</code>, timeouts)</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Zero-allocation cooperative task executor over <code>Pool</code> / <code>SlotMap</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>SimEngine</code> virtual network + crash/torn-write storage model + Swarm test runner</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Cancellation soundness tests (Miri + live kernel) &amp; multi-Linux QEMU VM matrix</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== PHASE 6 ==================== -->
+      <article class="phase-card" id="phase-6" data-status="planned">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 6 — Thread-Per-Core Execution &amp; Simulatable Sync (<code>thread</code>, <code>sync</code>)</h3>
+          <div class="phase-meta">
+            <span>src/thread/ · src/sync/</span>
+            <span class="badge badge-plan">PLANNED</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why After Single-Core Runtime</h4>
+            <p>
+              Scaling on modern multi-core servers comes from <strong>thread-per-core share-nothing shards</strong>
+              (each pinned to a physical CPU with its own <code>Arena</code>, <code>Pool</code>, and <code>io_uring</code>
+              instance) communicating over bounded batch SPSC queues—not contended locks around shared mutable graphs.
+              Building single-core shards first enforces this discipline naturally.
+            </p>
+            <h4>Concrete Design &amp; Invariants</h4>
+            <ul>
+              <li><strong>Zero-<code>pthread</code> Linux Threads:</strong> Spawned via raw <code>clone3</code> using an explicit caller-supplied <code>MemoryMap</code> stack (with leading/trailing <code>PROT_NONE</code> guard pages), explicit TLS pointer if needed, clean per-thread <code>sys_exit</code>, and join notification via kernel <code>pidfd</code> or futex word.</li>
+              <li><strong>CPU Topology &amp; Pinning:</strong> Explicit <code>sched_setaffinity</code> and hybrid-core topology discovery so shards pin cleanly to homogeneous cores.</li>
+              <li><strong>Batch Channels &amp; Futexes:</strong> Cache-line-isolated (<code>Align::CACHE_LINE</code>) bounded SPSC/MPSC <code>RingBuf</code> channels transferring batches of messages or cross-pool <code>Lease</code>s, backed by <code>futex</code> / <code>futex_waitv</code> (batch wait) and plugged into <code>io_uring</code> (<code>IORING_OP_FUTEX_WAIT</code> on Linux 6.7+).</li>
+              <li><strong>Deterministic Interleaving Seam:</strong> Thin yield/atomic hook enabling single-threaded deterministic schedule exploration of multi-worker protocols from a seed.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span>Raw <code>clone3</code> + guard-paged <code>MemoryMap</code> thread spawner &amp; join handle</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>sched_setaffinity</code> CPU pinning &amp; core-mask bitset</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Raw <code>futex</code> &amp; batch <code>futex_waitv</code> wrappers + lightweight <code>Event</code> / <code>Mutex</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Cache-line-padded bounded batch SPSC &amp; MPSC channels</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Deterministic interleaving scheduler backend for concurrent state-machine tests</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== PHASE 7 ==================== -->
+      <article class="phase-card" id="phase-7" data-status="planned">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 7 — Multi-Platform Expansion (<code>wasm32</code>, <code>macOS</code>, <code>Windows</code>)</h3>
+          <div class="phase-meta">
+            <span>src/sys/{wasm,macos,windows}/ · src/io/</span>
+            <span class="badge badge-plan">PLANNED</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why Multi-Platform Is Straightforward Under Our Constraints</h4>
+            <p>
+              Because Layers 1–4 and Layer 6 contain zero OS-specific types—and Layer 5 exposes a completion-oriented
+              <code>Lease</code> contract rather than POSIX <code>epoll</code>—porting <code>rcore</code> to a new OS
+              only requires implementing the thin <code>sys</code> memory/process boundary and an <code>io</code>
+              completion backend.
+            </p>
+            <h4>Platform-Specific Strategy</h4>
+            <ul>
+              <li><strong><code>wasm32-unknown-unknown</code>:</strong> Linear memory pages back <code>MemoryMap</code>/<code>Arena</code> directly; host imports satisfy the completion ring and <code>Clock</code>/<code>Seed</code> capabilities, enabling identical deterministic execution in browsers, edge runtimes, and Wasmtime.</li>
+              <li><strong><code>macOS</code> (<code>aarch64-apple-darwin</code>):</strong> Links solely against <code>libSystem.B.dylib</code> (Apple's stable kernel ABI contract, as raw XNU syscall numbers are unsupported across macOS point releases); uses <code>mach_vm_map</code> with guard pages, <code>mach_continuous_time</code>, and a <code>kqueue</code> completion adapter over owned <code>Lease</code>s.</li>
+              <li><strong><code>Windows</code> (<code>x86_64</code> &amp; <code>aarch64</code>):</strong> Zero-CRT PE binaries linking only <code>ntdll.dll</code> / <code>kernel32.dll</code>; uses <code>VirtualAlloc2</code> placeholder splitting for guard pages and native <strong><code>IoRing</code> / <code>IOCP</code></strong>—which is natively completion-based just like <code>io_uring</code>!</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span><code>wasm32</code> linear-memory <code>MemoryMap</code> &amp; host completion bridge + Wasmtime CI</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>aarch64-apple-darwin</code> entrypoint, <code>mach_vm_map</code>, &amp; <code>kqueue</code> completion backend</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Zero-CRT Windows PE entrypoint, <code>VirtualAlloc2</code>, &amp; <code>IoRing</code>/<code>IOCP</code> backend</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Cross-platform Nix build + CI matrix verifying identical suite pass across all targets</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== PHASE 8 ==================== -->
+      <article class="phase-card" id="phase-8" data-status="planned">
+        <div class="phase-head">
+          <h3 class="phase-title">Phase 8 — Signals, Child Processes, CLI Ergonomics &amp; Reference Workloads</h3>
+          <div class="phase-meta">
+            <span>src/signal/ · src/process/ · tests/e2e_*</span>
+            <span class="badge badge-plan">PLANNED</span>
+          </div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why End-to-End Dogfooding Closes the Loop</h4>
+            <p>
+              A core library intended to underpin millions of lines of production code cannot only be tested with
+              isolated micro-suites. Building complete, realistic stateful services on top of <code>rcore</code>
+              validates ergonomics, exposes missing paper-cut APIs, and stress-tests <code>SimEngine</code> against real
+              distributed/storage invariants.
+            </p>
+            <h4>Concrete Design &amp; Invariants</h4>
+            <ul>
+              <li><strong>Deterministic Signal Delivery:</strong> Mask async POSIX signals at thread startup (<code>rt_sigprocmask</code>) and consume them synchronously as ordinary completion events via <code>signalfd</code> + <code>io_uring</code>—eliminating async-signal-safety hazards completely.</li>
+              <li><strong>Capability Process Management:</strong> Spawn child processes via <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> and await exit via <code>pidfd</code> completions on the I/O ring (zero global <code>SIGCHLD</code> races).</li>
+              <li><strong>Zero-Alloc CLI Flag Parser:</strong> Explicit, table/iterator-driven argument parser built directly on <code>ProcessArgs</code> (zero proc-macros, zero heap).</li>
+              <li><strong>Reference Flagship Workloads:</strong> (1) A deterministic replicated write-ahead log / state machine tested under 100,000+ swarm-simulation crash &amp; partition seeds, and (2) a zero-fault <code>io_uring</code> RPC server benchmarked with <code>microscope</code> and PMU counters.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables &amp; Verification</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span>Masked synchronous signal handling via <code>signalfd</code> / completion ring</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>pidfd</code>-based child process spawn, stdio pipe leasing, &amp; async wait</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Zero-allocation CLI flag/option parser over <code>ProcessArgs</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Reference crash-safe WAL + state machine passing 100k-seed swarm simulation</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Reference zero-page-fault <code>io_uring</code> network server + end-to-end latency report</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="verification">
+      <h2>5. Seven-Layer Verification &amp; Performance Discipline</h2>
+      <p>
+        Every PR and phase in <code>rcore</code> is held to all seven verification gates—no exceptions, no unmeasured
+        claims, and very few toy unit tests in favor of deep integration, property, fuzz, hardware, and simulation suites:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 22%;">Gate</th>
+            <th style="width: 30%;">Tool / Command</th>
+            <th style="width: 48%;">What It Proves</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Static &amp; Lint Gate</strong></td>
+            <td><code>just lint</code> (<code>rustc</code> + <code>clippy</code> pedantic/nursery/cargo)</td>
+            <td>Zero undocumented or multi-op <code>unsafe</code> blocks, zero <code>unwrap</code>/<code>panic</code>/indexing, zero implicit lossy casts across <code>x86_64</code> and <code>aarch64</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Binary &amp; ISA Audit</strong></td>
+            <td><code>scripts/verify-elf.sh</code></td>
+            <td>Static <code>ET_EXEC</code>, zero dynamic interpreter, strict <code>W^X</code>, 64 KiB page alignment, CFI unwind tables, Armv8.5 BTI/PAC notes, and baseline <code>x86-64-v1</code> ISA purity.</td>
+          </tr>
+          <tr>
+            <td><strong>3. Abstract Machine UB</strong></td>
+            <td><code>just miri</code> (Stacked + Tree Borrows)</td>
+            <td>Strict pointer provenance, symbolic alignment, uninitialized-memory poison tracking (<code>miri_mark_uninit</code>), aliasing validity, and unwind drop safety.</td>
+          </tr>
+          <tr>
+            <td><strong>4. Guard-Page &amp; Fault Gate</strong></td>
+            <td><code>alloc_suite</code> &amp; <code>collections_suite</code></td>
+            <td>SIMD scans, control-byte mirrors, and unaligned hash reads placed <code>0..=129</code> bytes before hardware <code>PROT_NONE</code> pages never over-read; steady-state ops incur zero demand page faults.</td>
+          </tr>
+          <tr>
+            <td><strong>5. Differential &amp; Fuzz</strong></td>
+            <td>Property + adversarial fuzz suites</td>
+            <td>100k–1M+ randomized operations per container/codec compared step-by-step against simple reference models under pathological hash collisions and wraparounds.</td>
+          </tr>
+          <tr>
+            <td><strong>6. Hardware &amp; Kernel Matrix</strong></td>
+            <td><code>just test-qemu</code> (33 checks)</td>
+            <td>Real execution from 2003 AMD <code>Opteron_G1</code> through <code>SapphireRapids</code> (CET IBT/SHSTK + LA57) &amp; <code>EPYC-Turin</code>, <code>Cortex-A53</code> through Armv9 SVE/BTI, bare PID-1 <code>/init</code>, and Linux 6.1–7.3.</td>
+          </tr>
+          <tr>
+            <td><strong>7. Swarm DST &amp; Profiling</strong></td>
+            <td><code>SimEngine</code> + <code>microscope</code> + <code>perf stat</code></td>
+            <td>Deterministic replay of network/disk/crash fault storms from <code>u64</code> seeds, paired with disassembly inspection, differential CPU flamegraphs, and retired instruction/cycle PMU evidence.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="tracking">
+      <h2>6. How to Maintain This Document</h2>
+      <p>
+        This file (<code>PLAN.html</code>) is intentionally dependency-free plain HTML so it can be updated in the same
+        commit as each milestone:
+      </p>
+      <ul>
+        <li>When starting or completing a deliverable item, flip its checklist badge between <code>tick-todo</code> (<code>TODO</code>), <code>tick-next</code> (<code>NEXT</code>), and <code>tick-done</code> (<code>DONE</code>).</li>
+        <li>When a phase transitions, update its <code>&lt;article class="phase-card" data-status="..."&gt;</code> attribute (<code>planned</code> &rarr; <code>next</code> &rarr; <code>done</code>) and its sidebar badge. The KPI counters and progress bar at the top recompute automatically on page load.</li>
+      </ul>
+    </section>
+
+    <footer>
+      <span><code>rcore</code> · Architecture Plan &amp; Engineering Tracker</span>
+      <span>Self-contained HTML · Zero external assets</span>
+    </footer>
+  </main>
+</div>
+
+<script>
+  (function () {
+    const phases = Array.from(document.querySelectorAll(".phase-card"));
+    const donePhases = phases.filter(p => p.dataset.status === "done").length;
+    const nextPhases = phases.filter(p => p.dataset.status === "next").length;
+
+    const ticks = Array.from(document.querySelectorAll(".checklist .tick"));
+    const doneTicks = ticks.filter(t => t.classList.contains("tick-done")).length;
+    const nextTicks = ticks.filter(t => t.classList.contains("tick-next")).length;
+    const totalTicks = ticks.length;
+
+    const kpiPhases = document.getElementById("kpi-phases");
+    const kpiItems = document.getElementById("kpi-items");
+    const kpiItemsNote = document.getElementById("kpi-items-note");
+    const progressLabel = document.getElementById("progress-label");
+    const barDone = document.getElementById("bar-done");
+    const barNext = document.getElementById("bar-next");
+
+    if (kpiPhases) kpiPhases.textContent = donePhases + " / " + phases.length;
+    if (kpiItems && totalTicks > 0) {
+      const pct = Math.round((doneTicks / totalTicks) * 100);
+      kpiItems.textContent = doneTicks + " / " + totalTicks;
+      if (kpiItemsNote) kpiItemsNote.textContent = pct + "% done · " + nextTicks + " queued next";
+      if (progressLabel) progressLabel.textContent = doneTicks + " done / " + nextTicks + " next / " + (totalTicks - doneTicks - nextTicks) + " planned (" + pct + "%)";
+      if (barDone) barDone.style.width = ((doneTicks / totalTicks) * 100).toFixed(1) + "%";
+      if (barNext) barNext.style.width = ((nextTicks / totalTicks) * 100).toFixed(1) + "%";
+    }
+
+    const buttons = Array.from(document.querySelectorAll(".filter-btn"));
+    buttons.forEach(btn => {
+      btn.addEventListener("click", () => {
+        buttons.forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const f = btn.dataset.filter;
+        phases.forEach(p => {
+          p.style.display = (f === "all" || p.dataset.status === f) ? "" : "none";
+        });
+      });
+    });
+  })();
+</script>
+</body>
+</html>
