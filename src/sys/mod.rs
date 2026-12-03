@@ -9,6 +9,8 @@ pub use linux::__rcore_miri_start;
 #[doc(hidden)]
 pub use linux::__rcore_start;
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::OsClockSource;
 #[cfg(all(target_os = "linux", not(miri), not(target_arch = "x86_64")))]
 pub(crate) use linux::ensure_os_page_aligned;
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -18,7 +20,10 @@ pub(crate) use linux::{
     mprotect_region, munmap_region,
 };
 #[cfg(target_os = "linux")]
-pub use linux::{exit, exit_group, monotonic_nanos, page_fault_counts, write, write_all};
+pub use linux::{
+    exit, exit_group, getrandom, getrandom_fill, monotonic_nanos, page_fault_counts,
+    realtime_clock, write, write_all,
+};
 #[cfg(all(target_os = "linux", miri))]
 pub(crate) use linux::{miri_map_zeroed, miri_mark_uninit, miri_unmap};
 

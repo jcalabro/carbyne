@@ -26,6 +26,8 @@ pub(super) const SYS_CLOCK_GETTIME: usize = 228;
 #[cfg(not(miri))]
 pub(super) const SYS_EXIT_GROUP: usize = 231;
 #[cfg(not(miri))]
+pub(super) const SYS_GETRANDOM: usize = 318;
+#[cfg(not(miri))]
 pub(super) const SYS_MLOCK2: usize = 325;
 
 #[cfg(all(not(test), not(miri)))]
@@ -339,6 +341,28 @@ pub(super) unsafe fn syscall_getrusage(who: usize, usage: *mut u8) -> isize {
             inlateout("rax") SYS_GETRUSAGE => ret,
             in("rdi") who,
             in("rsi") usage,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_getrandom(buf: *mut u8, len: usize, flags: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller guarantees `[buf..buf + len]` is writable for the syscall duration.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_GETRANDOM => ret,
+            in("rdi") buf,
+            in("rsi") len,
+            in("rdx") flags,
             out("rcx") _,
             out("r11") _,
             options(nostack),

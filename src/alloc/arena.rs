@@ -240,6 +240,17 @@ impl<'a> Arena<'a> {
         FixedStr::new_in(self, byte_capacity)
     }
 
+    /// Carves a fixed-capacity [`crate::time::TimerWheel`] for `capacity` timers from this arena.
+    #[inline]
+    pub fn carve_timer_wheel(
+        &mut self,
+        capacity: u32,
+        tick: crate::time::Duration,
+        start: crate::time::Instant,
+    ) -> Result<crate::time::TimerWheel<'a>, crate::time::TimerWheelError> {
+        crate::time::TimerWheel::new_in(self, capacity, tick, start)
+    }
+
     /// Creates a lexical sub-scope over the unallocated remainder of `self`.
     ///
     /// Earlier `'a` allocations from `self` remain live and usable while the checkpoint scope is

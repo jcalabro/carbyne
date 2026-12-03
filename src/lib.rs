@@ -19,7 +19,9 @@ pub mod collections;
 
 #[doc(hidden)]
 pub mod mem;
+pub mod rand;
 pub mod sys;
+pub mod time;
 
 pub use args::{Args, AuxEntries, AuxEntry, AuxKey, EnvEntry, Envs, ProcessArgs};
 #[doc(hidden)]

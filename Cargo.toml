@@ -50,6 +50,14 @@ harness = false
 name = "collections_bench"
 harness = false
 
+[[test]]
+name = "determinism_suite"
+harness = false
+
+[[test]]
+name = "determinism_bench"
+harness = false
+
 [profile.dev]
 panic = "abort"
 

@@ -2,6 +2,8 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(not(miri))]
+mod vdso;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
@@ -41,6 +43,8 @@ pub(crate) const MADV_POPULATE_WRITE: usize = 23;
 
 #[cfg(not(miri))]
 const MLOCK_ONFAULT: usize = 0x01;
+#[cfg(not(miri))]
+const CLOCK_REALTIME: usize = 0;
 #[cfg(not(miri))]
 const CLOCK_MONOTONIC: usize = 1;
 #[cfg(not(miri))]
@@ -475,38 +479,135 @@ pub(crate) const unsafe fn miri_mark_uninit(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Opaque handle to Linux clock reading (vDSO fast path with `SYS_CLOCK_GETTIME` fallback).
+#[derive(Clone, Copy)]
+pub(crate) struct OsClockSource {
+    #[cfg(not(miri))]
+    vdso_fn: Option<vdso::VdsoClockGettime>,
+}
+
+impl core::fmt::Debug for OsClockSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OsClockSource")
+            .field("vdso", &self.uses_vdso())
+            .finish()
+    }
+}
+
+impl OsClockSource {
+    #[must_use]
+    pub(crate) const fn syscall_only() -> Self {
+        Self {
+            #[cfg(not(miri))]
+            vdso_fn: None,
+        }
+    }
+
+    #[must_use]
+    #[allow(unsafe_code)]
+    pub(crate) fn from_args(args: crate::ProcessArgs) -> Self {
+        #[cfg(not(miri))]
+        {
+            let vdso_fn = args.aux_ptr(crate::AuxKey::SYSINFO_EHDR).and_then(|ehdr| {
+                // SAFETY: `ProcessArgs` is constructed exclusively from the kernel ELF loader's
+                // initial stack, so `AT_SYSINFO_EHDR` points to the kernel's immutable vDSO image.
+                unsafe { vdso::resolve_clock_gettime(ehdr) }
+            });
+            Self { vdso_fn }
+        }
+
+        #[cfg(miri)]
+        {
+            let _ = args;
+            Self {}
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn uses_vdso(self) -> bool {
+        #[cfg(not(miri))]
+        {
+            self.vdso_fn.is_some()
+        }
+
+        #[cfg(miri)]
+        {
+            false
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn monotonic_nanos(self) -> Result<u64, Errno> {
+        #[cfg(not(miri))]
+        {
+            let (secs, nsecs) = read_clock(CLOCK_MONOTONIC, self.vdso_fn)?;
+            let secs_u64 = u64::try_from(secs).map_err(|_| Errno::EINVAL)?;
+            secs_u64
+                .checked_mul(1_000_000_000)
+                .and_then(|base| base.checked_add(u64::from(nsecs)))
+                .ok_or(Errno::EOVERFLOW)
+        }
+
+        #[cfg(miri)]
+        {
+            monotonic_nanos()
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn realtime_clock(self) -> Result<(i64, u32), Errno> {
+        #[cfg(not(miri))]
+        {
+            read_clock(CLOCK_REALTIME, self.vdso_fn)
+        }
+
+        #[cfg(miri)]
+        {
+            realtime_clock()
+        }
+    }
+}
+
+#[cfg(not(miri))]
+#[allow(unsafe_code)]
+fn read_clock(
+    clock_id: usize,
+    vdso_fn: Option<vdso::VdsoClockGettime>,
+) -> Result<(i64, u32), Errno> {
+    let mut ts = vdso::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    if let Some(f) = vdso_fn {
+        let id_i32 = i32::try_from(clock_id).map_err(|_| Errno::EINVAL)?;
+        // SAFETY: `f` is the validated kernel vDSO `clock_gettime` function and `ts` is writable.
+        let ret = unsafe { f(id_i32, &raw mut ts) };
+        if ret != 0 {
+            let code = u16::try_from(ret.unsigned_abs()).unwrap_or(u16::MAX);
+            return Err(Errno::from_raw(code));
+        }
+    } else {
+        // SAFETY: Passes writable `&raw mut ts` with intact provenance directly into `asm!`.
+        let ret = unsafe { arch::syscall_clock_gettime(clock_id, (&raw mut ts).cast::<u8>()) };
+        let _ = decode(ret)?;
+    }
+
+    if !(0..1_000_000_000).contains(&ts.tv_nsec) {
+        return Err(Errno::EINVAL);
+    }
+
+    let nsecs = u32::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
+    Ok((ts.tv_sec, nsecs))
+}
+
 /// Returns monotonic elapsed nanoseconds from `CLOCK_MONOTONIC` (matching `io_uring`, `timerfd`,
 /// and `futex` monotonic clock domains).
 #[allow(unsafe_code)]
 pub fn monotonic_nanos() -> Result<u64, Errno> {
     #[cfg(not(miri))]
     {
-        #[repr(C)]
-        struct Timespec {
-            tv_sec: i64,
-            tv_nsec: i64,
-        }
-
-        let mut ts = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-
-        // SAFETY: Passes writable `&raw mut ts` with intact provenance directly into `asm!`.
-        let ret =
-            unsafe { arch::syscall_clock_gettime(CLOCK_MONOTONIC, (&raw mut ts).cast::<u8>()) };
-        let _ = decode(ret)?;
-
-        if !(0..1_000_000_000).contains(&ts.tv_nsec) {
-            return Err(Errno::EINVAL);
-        }
-
-        let secs = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
-        let nsecs = ts.tv_nsec.cast_unsigned();
-
-        secs.checked_mul(1_000_000_000)
-            .and_then(|base| base.checked_add(nsecs))
-            .ok_or(Errno::EOVERFLOW)
+        OsClockSource::syscall_only().monotonic_nanos()
     }
 
     #[cfg(miri)]
@@ -516,6 +617,93 @@ pub fn monotonic_nanos() -> Result<u64, Errno> {
         static MIRI_TICKS: AtomicU64 = AtomicU64::new(1_000);
         Ok(MIRI_TICKS.fetch_add(100, Ordering::Relaxed))
     }
+}
+
+/// Returns wall-clock `(secs, subsec_nanos)` since `1970-01-01T00:00:00Z` from `CLOCK_REALTIME`.
+#[allow(unsafe_code)]
+pub fn realtime_clock() -> Result<(i64, u32), Errno> {
+    #[cfg(not(miri))]
+    {
+        OsClockSource::syscall_only().realtime_clock()
+    }
+
+    #[cfg(miri)]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        static MIRI_WALL: AtomicU64 = AtomicU64::new(1_700_000_000_000_000_000);
+        let ns = MIRI_WALL.fetch_add(1_000, Ordering::Relaxed);
+        let secs = i64::try_from(ns / 1_000_000_000).unwrap_or(0);
+        let subsec = u32::try_from(ns % 1_000_000_000).unwrap_or(0);
+        Ok((secs, subsec))
+    }
+}
+
+/// Reads up to `buf.len()` bytes of OS cryptographic entropy via `getrandom(2)` (`flags = 0`).
+#[allow(unsafe_code)]
+pub fn getrandom(buf: &mut [u8]) -> Result<usize, Errno> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+
+    #[cfg(not(miri))]
+    {
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes with intact provenance.
+        let ret = unsafe { arch::syscall_getrandom(buf.as_mut_ptr(), buf.len(), 0) };
+        decode(ret)
+    }
+
+    #[cfg(miri)]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        // Deterministic synthetic entropy under Miri isolation so tests remain reproducible
+        // while still verifying initialization and distinctness across successive calls.
+        static MIRI_ENTROPY: AtomicU64 = AtomicU64::new(0x243f_6a88_85a3_08d3);
+
+        let mut chunks = buf.chunks_exact_mut(8);
+        for chunk in &mut chunks {
+            let mut z = MIRI_ENTROPY
+                .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes());
+        }
+
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            let mut z = MIRI_ENTROPY
+                .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            if let Some(src) = bytes.get(..rem.len()) {
+                rem.copy_from_slice(src);
+            }
+        }
+
+        Ok(buf.len())
+    }
+}
+
+/// Fills the entirety of `buf` with OS entropy via `getrandom(2)`, retrying `EINTR` and partial reads.
+pub fn getrandom_fill(mut buf: &mut [u8]) -> Result<(), Errno> {
+    while !buf.is_empty() {
+        match getrandom(buf) {
+            Ok(0) => return Err(Errno::EAGAIN),
+            Ok(n) => {
+                buf = buf.get_mut(n..).ok_or(Errno::EINVAL)?;
+            }
+            Err(Errno::EINTR) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
 }
 
 /// Queries cumulative minor and major page-fault counts for the calling process (`getrusage`).

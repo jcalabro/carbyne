@@ -64,6 +64,7 @@ X86_REL_MINIMAL="$(extract_test_bin "$WORK_DIR/x86_rel.json" minimal_entry)"
 X86_REL_STARTUP="$(extract_test_bin "$WORK_DIR/x86_rel.json" startup_and_mem)"
 X86_REL_ALLOC="$(extract_test_bin "$WORK_DIR/x86_rel.json" alloc_suite)"
 X86_REL_COLL="$(extract_test_bin "$WORK_DIR/x86_rel.json" collections_suite)"
+X86_REL_DET="$(extract_test_bin "$WORK_DIR/x86_rel.json" determinism_suite)"
 
 ARM_REL_PROBE="$(extract_test_bin "$WORK_DIR/arm_rel.json" entrypoint_abi_probe)"
 ARM_REL_EDGE="$(extract_test_bin "$WORK_DIR/arm_rel.json" kernel_edge_runner)"
@@ -72,6 +73,7 @@ ARM_REL_MINIMAL="$(extract_test_bin "$WORK_DIR/arm_rel.json" minimal_entry)"
 ARM_REL_STARTUP="$(extract_test_bin "$WORK_DIR/arm_rel.json" startup_and_mem)"
 ARM_REL_ALLOC="$(extract_test_bin "$WORK_DIR/arm_rel.json" alloc_suite)"
 ARM_REL_COLL="$(extract_test_bin "$WORK_DIR/arm_rel.json" collections_suite)"
+ARM_REL_DET="$(extract_test_bin "$WORK_DIR/arm_rel.json" determinism_suite)"
 
 # Also build ISA-level specific x86_64-v2, x86-64-v3 (AVX2), x86-64-v4 (AVX-512), and AArch64 +SVE binaries
 BASE_FLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C relocation-model=static -C panic=abort -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=--gc-sections -C link-arg=-z -C link-arg=noexecstack -C link-arg=-z -C link-arg=max-page-size=65536 -C link-arg=--build-id=none"
@@ -119,6 +121,8 @@ for cpu in cortex-a53 cortex-a72 neoverse-n1 max; do
     [[ "$out_alloc" == "alloc_suite ok" ]]
     out_coll="$(qemu-aarch64 -cpu "$cpu" "$ARM_REL_COLL" 2>>"$WORK_DIR/quser-arm.err")"
     [[ "$out_coll" == "collections_suite ok" ]]
+    out_det="$(qemu-aarch64 -cpu "$cpu" "$ARM_REL_DET" 2>>"$WORK_DIR/quser-arm.err")"
+    [[ "$out_det" == "determinism_suite ok" ]]
     qemu-aarch64 -cpu "$cpu" "$ARM_REL_MINIMAL" 2>>"$WORK_DIR/quser-arm.err"
 done
 record_pass "qemu-aarch64 user-mode across Armv8.0..Armv9 CPUs (cortex-a53, cortex-a72, neoverse-n1, max/BTI)"
@@ -158,6 +162,7 @@ cp "$X86_REL_MINIMAL" "$WORK_DIR/rootfs-musl/opt/rcore/minimal_entry"
 cp "$X86_REL_STARTUP" "$WORK_DIR/rootfs-musl/opt/rcore/startup_and_mem"
 cp "$X86_REL_ALLOC" "$WORK_DIR/rootfs-musl/opt/rcore/alloc_suite"
 cp "$X86_REL_COLL" "$WORK_DIR/rootfs-musl/opt/rcore/collections_suite"
+cp "$X86_REL_DET" "$WORK_DIR/rootfs-musl/opt/rcore/determinism_suite"
 cp "$WORK_DIR/probe-x86-64-v2" "$WORK_DIR/rootfs-musl/opt/rcore/probe_v2"
 cp "$WORK_DIR/probe-x86-64-v3" "$WORK_DIR/rootfs-musl/opt/rcore/probe_v3"
 cp "$WORK_DIR/probe-x86-64-v4" "$WORK_DIR/rootfs-musl/opt/rcore/probe_v4"
@@ -187,6 +192,7 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
+[ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
 [ "$(RCORE_EXPECT_ENV=vm_env_val RCORE_PROBE_VAR=vm_env_val RCORE_REQUIRE_ARG=vm_arg_val /opt/rcore/probe_release --expect-arg vm_arg_val)" = "entrypoint_abi_probe ok" ]
 
@@ -267,6 +273,7 @@ cp "$X86_REL_EDGE" "$WORK_DIR/rootfs-gnu/opt/rcore/kernel_edge_runner"
 cp "$X86_REL_STARTUP" "$WORK_DIR/rootfs-gnu/opt/rcore/startup_and_mem"
 cp "$X86_REL_ALLOC" "$WORK_DIR/rootfs-gnu/opt/rcore/alloc_suite"
 cp "$X86_REL_COLL" "$WORK_DIR/rootfs-gnu/opt/rcore/collections_suite"
+cp "$X86_REL_DET" "$WORK_DIR/rootfs-gnu/opt/rcore/determinism_suite"
 
 cat > "$WORK_DIR/rootfs-gnu/init" <<'EOF'
 #!/bin/bash
@@ -279,6 +286,7 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/startup_and_mem)" == "startup_and_mem ok" ]]
 [[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
 [[ "$(/opt/rcore/collections_suite)" == "collections_suite ok" ]]
+[[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
 [[ "$(RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg /opt/rcore/probe_release --expect-arg gnu_arg)" == "entrypoint_abi_probe ok" ]]
 [[ "$(/opt/rcore/kernel_edge_runner)" == "kernel_edge_runner ok" ]]
 [[ "$(/bin/chroot --userspec=1000:1000 / /opt/rcore/probe_release)" == "entrypoint_abi_probe ok" ]]
@@ -312,6 +320,7 @@ cp "$ARM_REL_MINIMAL" "$WORK_DIR/rootfs-arm64/opt/rcore/minimal_entry"
 cp "$ARM_REL_STARTUP" "$WORK_DIR/rootfs-arm64/opt/rcore/startup_and_mem"
 cp "$ARM_REL_ALLOC" "$WORK_DIR/rootfs-arm64/opt/rcore/alloc_suite"
 cp "$ARM_REL_COLL" "$WORK_DIR/rootfs-arm64/opt/rcore/collections_suite"
+cp "$ARM_REL_DET" "$WORK_DIR/rootfs-arm64/opt/rcore/determinism_suite"
 chmod 0755 "$WORK_DIR/rootfs-arm64/opt/rcore/"*
 
 cat > "$WORK_DIR/rootfs-arm64/init" <<'EOF'
@@ -328,6 +337,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
+[ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg /opt/rcore/probe_release --expect-arg arm_vm_arg)" = "entrypoint_abi_probe ok" ]
 [ "$(/opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
 [ "$(setuidgid 1000:1000 /opt/rcore/probe_release)" = "entrypoint_abi_probe ok" ]

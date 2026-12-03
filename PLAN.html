@@ -563,8 +563,8 @@
         <li><a href="#phase-0"><span>P0 · Entry &amp; SIMD Mem</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-1"><span>P1 · Static Allocators</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-2"><span>P2 · Collections &amp; Bytes</span> <span class="badge badge-done">DONE</span></a></li>
-        <li><a href="#phase-3"><span>P3 · Time, Rand &amp; Caps</span> <span class="badge badge-next">NEXT</span></a></li>
-        <li><a href="#phase-4"><span>P4 · Net, Path &amp; Trace</span> <span class="badge badge-plan">PLAN</span></a></li>
+        <li><a href="#phase-3"><span>P3 · Time, Rand &amp; Caps</span> <span class="badge badge-done">DONE</span></a></li>
+        <li><a href="#phase-4"><span>P4 · Net, Path &amp; Trace</span> <span class="badge badge-next">NEXT</span></a></li>
         <li><a href="#phase-5"><span>P5 · io_uring &amp; Sim RT</span> <span class="badge badge-plan">PLAN</span></a></li>
         <li><a href="#phase-6"><span>P6 · Threads &amp; Sync</span> <span class="badge badge-plan">PLAN</span></a></li>
         <li><a href="#phase-7"><span>P7 · macOS / Win / Wasm</span> <span class="badge badge-plan">PLAN</span></a></li>
@@ -598,8 +598,8 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Phases Completed</div>
-          <div class="kpi-value" id="kpi-phases">3 / 9</div>
-          <div class="kpi-note">Layers 0–2 shipped &amp; verified on main</div>
+          <div class="kpi-value" id="kpi-phases">4 / 9</div>
+          <div class="kpi-note">Layers 0–3 shipped &amp; verified on main</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Deliverables Tracked</div>
@@ -608,18 +608,18 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Active CI Matrix</div>
-          <div class="kpi-value">36 ELFs · 33 VMs</div>
+          <div class="kpi-value">44 ELFs · 33 VMs</div>
           <div class="kpi-note">Miri (SB + TB) + x86_64 &amp; AArch64 QEMU</div>
         </div>
       </div>
 
       <div class="progress-bar-wrap">
         <div class="progress-header">
-          <span><strong>Roadmap Completion</strong> (Phases 0–2 complete; Phase 3 next)</span>
+          <span><strong>Roadmap Completion</strong> (Phases 0–3 complete; Phase 4 next)</span>
           <span id="progress-label" style="font-family: var(--font-mono);">—</span>
         </div>
         <div class="progress-track">
-          <div class="progress-fill-done" id="bar-done" style="width: 33%;"></div>
+          <div class="progress-fill-done" id="bar-done" style="width: 44%;"></div>
           <div class="progress-fill-next" id="bar-next" style="width: 11%;"></div>
         </div>
       </div>
@@ -802,15 +802,15 @@
           <text class="lbl-sub" x="516" y="159">Virtual time jumps · Packet drop/reorder/partition · Torn disk / crash</text>
 
           <!-- Layer 3 & 4: Determinism & Domain Types -->
-          <rect class="box-next" x="20" y="204" width="460" height="68"/>
+          <rect class="box-done" x="20" y="204" width="460" height="68"/>
           <text class="lbl-title" x="38" y="227">Layer 3 · Time, Entropy &amp; Timer Wheel</text>
           <text class="lbl-sub" x="38" y="247">rcore::time (Instant, Duration, TimerWheel) · rcore::rand (Seed, Rng)</text>
-          <text class="lbl-tag-next" x="398" y="227">[NEXT · P3]</text>
+          <text class="lbl-tag-done" x="398" y="227">[DONE · P3]</text>
 
-          <rect class="box-plan" x="500" y="204" width="460" height="68"/>
+          <rect class="box-next" x="500" y="204" width="460" height="68"/>
           <text class="lbl-title" x="518" y="227">Layer 4 · Pure Domain &amp; Capability Types</text>
           <text class="lbl-sub" x="518" y="247">rcore::net (IpAddr, SocketAddr) · rcore::path · rcore::trace</text>
-          <text class="lbl-tag-plan" x="885" y="227">[PHASE 4]</text>
+          <text class="lbl-tag-next" x="880" y="227">[NEXT · P4]</text>
 
           <!-- Layer 2: Collections & Bytes -->
           <rect class="box-done" x="20" y="286" width="940" height="62"/>
@@ -1001,17 +1001,17 @@
       </article>
 
       <!-- ==================== PHASE 3 ==================== -->
-      <article class="phase-card" id="phase-3" data-status="next">
+      <article class="phase-card" id="phase-3" data-status="done">
         <div class="phase-head">
           <h3 class="phase-title">Phase 3 — Determinism Primitives: Time, Timer Wheel &amp; Seeded Entropy</h3>
           <div class="phase-meta">
             <span>src/time/ · src/rand/ · src/sys/</span>
-            <span class="badge badge-next">NEXT UP</span>
+            <span class="badge badge-done">DONE</span>
           </div>
         </div>
         <div class="phase-cols">
           <div>
-            <h4>Why We Are Doing This Next</h4>
+            <h4>Why We Built This Before I/O</h4>
             <p>
               Deterministic simulation stands or falls on two invariants: <strong>no unmediated clock reads</strong> and
               <strong>no unseeded randomness</strong>. Before writing a single timer, retry loop, protocol state machine,
@@ -1021,37 +1021,37 @@
             <h4>Concrete Design &amp; Invariants</h4>
             <ul>
               <li><strong><code>rcore::time</code>:</strong> Separate <code>Instant</code> (monotonic <code>u64</code> nanos relative to epoch, supports <code>checked_duration_since</code> / deadline arithmetic, never wall-clock) from <code>UnixTimestamp</code> (wall time for logs/headers only) and <code>Duration</code>.</li>
-              <li><strong>Capability Clock:</strong> Replace direct reliance on ambient <code>monotonic_nanos()</code> with an explicit <code>Clock</code> capability passed from runtime/entry so simulated workloads cannot accidentally read host hardware time.</li>
-              <li><strong><code>TimerWheel</code>:</strong> Fixed-capacity hierarchical hashed timer wheel carved from <code>Arena</code> + <code>SlotMap</code> handles: <code>O(1)</code> schedule, <code>O(1)</code> cancel, and batch <code>advance_to(now, out_expired: &amp;mut [TimerToken]) -&gt; usize</code> with zero allocations.</li>
-              <li><strong><code>rcore::rand</code>:</strong> Explicit <code>Seed([u8; 32])</code> + fast deterministic <code>Rng</code> (<code>ChaCha8</code> stream for cryptographic-grade simulation reproducibility and/or <code>Xoshiro256++</code> for ultra-fast fuzz/swarm sampling), batch <code>fill_bytes</code>, Lemire unbiased bounded integers, slice <code>shuffle</code>, and <code>sys::getrandom</code> only at the explicit process-edge seed bootstrap.</li>
+              <li><strong>Capability Clock:</strong> Replace direct reliance on ambient <code>monotonic_nanos()</code> with an explicit <code>Clock</code> capability (<code>OsClock</code> with Linux ELF64 vDSO fast path + syscall fallback, and <code>ManualClock</code>) so simulated workloads cannot accidentally read host hardware time.</li>
+              <li><strong><code>TimerWheel</code>:</strong> Fixed-capacity 6-level hierarchical hashed timer wheel carved from <code>Arena</code> + <code>SlotMap</code> handles: <code>O(1)</code> schedule, <code>O(1)</code> ABA-safe cancel, exact nanosecond expiry, and batch <code>advance_to(now, out_expired: &amp;mut [TimerToken]) -&gt; usize</code> with zero allocations.</li>
+              <li><strong><code>rcore::rand</code>:</strong> Explicit <code>Seed([u8; 32])</code> + fast deterministic <code>Rng</code> (<code>Xoshiro256++</code>) and <code>ChaCha8Rng</code> stream, batch <code>fill_bytes</code>, Lemire unbiased bounded integers, slice <code>shuffle</code>, exact `#![no_std]` <code>Zipf</code> &amp; swarm weight helpers, and <code>sys::getrandom</code> only at the explicit process-edge seed bootstrap.</li>
             </ul>
           </div>
           <div>
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
-              <li><span class="tick tick-next">NEXT</span><span><code>Duration</code>, <code>Instant</code>, <code>Deadline</code>, and <code>UnixTimestamp</code> value types</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Explicit <code>Clock</code> capability &amp; Linux vDSO / syscall clock source</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Arena-backed <code>TimerWheel</code> with O(1) cancel &amp; batch expiry</span></li>
-              <li><span class="tick tick-next">NEXT</span><span><code>Seed</code> + deterministic <code>Rng</code> (batch fill, unbiased range, shuffle, Zipf/swarm helpers)</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Raw <code>getrandom</code> syscall wrapper on <code>x86_64</code> &amp; <code>aarch64</code> for root seed creation</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Statistical distribution tests, wraparound property tests, &amp; Miri/QEMU verification</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>Duration</code>, <code>Instant</code>, <code>Deadline</code>, and <code>UnixTimestamp</code> value types</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Explicit <code>Clock</code> capability &amp; Linux vDSO / syscall clock source</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Arena-backed <code>TimerWheel</code> with O(1) cancel &amp; batch expiry</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>Seed</code> + deterministic <code>Rng</code> (batch fill, unbiased range, shuffle, Zipf/swarm helpers)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Raw <code>getrandom</code> syscall wrapper on <code>x86_64</code> &amp; <code>aarch64</code> for root seed creation</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Statistical distribution tests, wraparound property tests, &amp; Miri/QEMU verification</span></li>
             </ul>
           </div>
         </div>
       </article>
 
       <!-- ==================== PHASE 4 ==================== -->
-      <article class="phase-card" id="phase-4" data-status="planned">
+      <article class="phase-card" id="phase-4" data-status="next">
         <div class="phase-head">
           <h3 class="phase-title">Phase 4 — Zero-Allocation Domain Types: Net, Path &amp; Structured Tracing</h3>
           <div class="phase-meta">
             <span>src/net/ · src/path/ · src/trace/</span>
-            <span class="badge badge-plan">PLANNED</span>
+            <span class="badge badge-next">NEXT UP</span>
           </div>
         </div>
         <div class="phase-cols">
           <div>
-            <h4>Why We Are Doing This Before I/O</h4>
+            <h4>Why We Are Doing This Next</h4>
             <p>
               In <code>std</code>, <code>std::net</code> and <code>std::path</code> entangle pure data representations
               with blocking DNS syscalls (<code>ToSocketAddrs</code>) and hidden heap allocations (<code>CString::new(path)</code>
@@ -1068,12 +1068,12 @@
           <div>
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
-              <li><span class="tick tick-todo">TODO</span><span><code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>SocketAddr</code> + zero-alloc parsers &amp; formatters</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Raw kernel <code>sockaddr_in</code> / <code>sockaddr_in6</code> bijective conversions</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>NUL-terminated zero-copy <code>PathBuf</code> / <code>PathSlice</code> &amp; component normalization</span></li>
-              <li><span class="tick tick-todo">TODO</span><span><code>OpenFlags</code> &amp; <code>ResolveFlags</code> capability types (<code>RESOLVE_BENEATH</code> default)</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Bounded ring-buffer <code>Tracer</code> sink with deterministic clock integration</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Exhaustive RFC/edge-case parser fuzzing &amp; guard-page boundary tests</span></li>
+              <li><span class="tick tick-next">NEXT</span><span><code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>SocketAddr</code> + zero-alloc parsers &amp; formatters</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Raw kernel <code>sockaddr_in</code> / <code>sockaddr_in6</code> bijective conversions</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>NUL-terminated zero-copy <code>PathBuf</code> / <code>PathSlice</code> &amp; component normalization</span></li>
+              <li><span class="tick tick-next">NEXT</span><span><code>OpenFlags</code> &amp; <code>ResolveFlags</code> capability types (<code>RESOLVE_BENEATH</code> default)</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Bounded ring-buffer <code>Tracer</code> sink with deterministic clock integration</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Exhaustive RFC/edge-case parser fuzzing &amp; guard-page boundary tests</span></li>
             </ul>
           </div>
         </div>

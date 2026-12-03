@@ -26,6 +26,8 @@ pub(super) const SYS_MLOCK: usize = 228;
 #[cfg(not(miri))]
 pub(super) const SYS_MADVISE: usize = 233;
 #[cfg(not(miri))]
+pub(super) const SYS_GETRANDOM: usize = 278;
+#[cfg(not(miri))]
 pub(super) const SYS_MLOCK2: usize = 284;
 
 #[cfg(all(not(test), not(miri)))]
@@ -321,6 +323,24 @@ pub(super) unsafe fn syscall_getrusage(who: usize, usage: *mut u8) -> isize {
             in("x8") SYS_GETRUSAGE,
             inlateout("x0") who => ret,
             in("x1") usage
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_getrandom(buf: *mut u8, len: usize, flags: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller guarantees `[buf..buf + len]` is writable for the syscall duration.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_GETRANDOM,
+            inlateout("x0") buf => ret,
+            in("x1") len,
+            in("x2") flags
         );
     }
 
