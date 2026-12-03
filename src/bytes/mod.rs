@@ -1,6 +1,5 @@
 //! Explicit, bounds-checked byte builders, zero-copy readers, and bounded UTF-8 strings.
 
-#[forbid(unsafe_code)]
 mod byte_buf;
 #[forbid(unsafe_code)]
 mod byte_reader;

@@ -1,4 +1,5 @@
 use core::fmt;
+use core::iter::FusedIterator;
 
 use crate::alloc::{AllocError, Arena};
 
@@ -74,7 +75,7 @@ impl<'a> BitSet<'a> {
     pub fn count_ones(&self) -> usize {
         let mut total = 0usize;
         for &w in self.words.iter() {
-            total += w.count_ones() as usize;
+            total = total.wrapping_add(w.count_ones() as usize);
         }
         total
     }
@@ -82,7 +83,7 @@ impl<'a> BitSet<'a> {
     #[must_use]
     #[inline]
     pub fn count_zeros(&self) -> usize {
-        self.bit_len - self.count_ones()
+        self.bit_len.wrapping_sub(self.count_ones())
     }
 
     #[must_use]
@@ -158,7 +159,7 @@ impl<'a> BitSet<'a> {
     pub fn first_one(&self) -> Option<usize> {
         for (wi, &w) in self.words.iter().enumerate() {
             if w != 0 {
-                return Some((wi << 6) + (w.trailing_zeros() as usize));
+                return Some((wi << 6).wrapping_add(w.trailing_zeros() as usize));
             }
         }
         None
@@ -177,7 +178,7 @@ impl<'a> BitSet<'a> {
             };
             let inv = !w & valid_mask;
             if inv != 0 {
-                return Some((wi << 6) + (inv.trailing_zeros() as usize));
+                return Some((wi << 6).wrapping_add(inv.trailing_zeros() as usize));
             }
         }
         None
@@ -199,6 +200,7 @@ impl<'a> BitSet<'a> {
 
         for (wi, word_ref) in self.words.iter_mut().enumerate() {
             let base = wi << 6;
+            // `base` is a multiple of 64, so any `u32` value has low 6 bits `0` (`<= u32::MAX - 63`).
             let Ok(base_u32) = u32::try_from(base) else {
                 break;
             };
@@ -216,17 +218,16 @@ impl<'a> BitSet<'a> {
 
             // Fast path: completely free full 64-bit word with >= 64 output slots.
             if inv == u64::MAX
-                && base_u32 <= u32::MAX - 63
                 && let Some(chunk) = rem_out.get_mut(..64)
             {
                 for (i, slot) in chunk.iter_mut().enumerate() {
                     #[allow(clippy::cast_possible_truncation)]
                     {
-                        *slot = base_u32 + (i as u32);
+                        *slot = base_u32 | (i as u32);
                     }
                 }
                 *word_ref = u64::MAX;
-                claimed += 64;
+                claimed = claimed.wrapping_add(64);
                 if claimed == out.len() {
                     break;
                 }
@@ -240,17 +241,14 @@ impl<'a> BitSet<'a> {
                     break;
                 }
                 let tz = inv.trailing_zeros();
-                let Some(id) = base_u32.checked_add(tz) else {
-                    break;
-                };
-                *slot = id;
+                *slot = base_u32 | tz;
                 set_mask |= 1u64 << tz;
                 inv &= inv - 1;
-                take += 1;
+                take = take.wrapping_add(1);
             }
 
             *word_ref = w | set_mask;
-            claimed += take;
+            claimed = claimed.wrapping_add(take);
             if claimed == out.len() {
                 break;
             }
@@ -259,11 +257,81 @@ impl<'a> BitSet<'a> {
         claimed
     }
 
-    /// Batch-releases a slice of bit indices (clearing each in-bounds bit to `0`).
+    /// Batch-releases a slice of bit indices (clearing each in-bounds bit to `0`), coalescing
+    /// same-word IDs 4-at-a-time into a single memory update per word.
     #[inline]
     pub fn release_batch(&mut self, ids: &[u32]) {
-        for &id in ids {
-            let _ = self.clear_bit(id as usize);
+        let bit_len = self.bit_len;
+        let full_words = bit_len >> 6;
+        let mut cur_wi = usize::MAX;
+        let mut clear_mask = 0u64;
+
+        let (chunks, rem) = ids.as_chunks::<4>();
+        for &[id0, id1, id2, id3] in chunks {
+            let w0 = (id0 >> 6) as usize;
+            if ((id0 ^ id1) | (id2 ^ id3) | (id0 ^ id2)) < 64 && w0 < full_words {
+                let m = (1u64 << (id0 & 63))
+                    | (1u64 << (id1 & 63))
+                    | (1u64 << (id2 & 63))
+                    | (1u64 << (id3 & 63));
+                if w0 == cur_wi {
+                    clear_mask |= m;
+                } else {
+                    if clear_mask != 0
+                        && let Some(w) = self.words.get_mut(cur_wi)
+                    {
+                        *w &= !clear_mask;
+                    }
+                    cur_wi = w0;
+                    clear_mask = m;
+                }
+            } else {
+                for id in [id0, id1, id2, id3] {
+                    let bit = id as usize;
+                    if bit >= bit_len {
+                        continue;
+                    }
+                    let wi = bit >> 6;
+                    let mask = 1u64 << (bit & 63);
+                    if wi == cur_wi {
+                        clear_mask |= mask;
+                    } else {
+                        if clear_mask != 0
+                            && let Some(w) = self.words.get_mut(cur_wi)
+                        {
+                            *w &= !clear_mask;
+                        }
+                        cur_wi = wi;
+                        clear_mask = mask;
+                    }
+                }
+            }
+        }
+
+        for &id in rem {
+            let bit = id as usize;
+            if bit >= bit_len {
+                continue;
+            }
+            let wi = bit >> 6;
+            let mask = 1u64 << (bit & 63);
+            if wi == cur_wi {
+                clear_mask |= mask;
+            } else {
+                if clear_mask != 0
+                    && let Some(w) = self.words.get_mut(cur_wi)
+                {
+                    *w &= !clear_mask;
+                }
+                cur_wi = wi;
+                clear_mask = mask;
+            }
+        }
+
+        if clear_mask != 0
+            && let Some(w) = self.words.get_mut(cur_wi)
+        {
+            *w &= !clear_mask;
         }
     }
 
@@ -338,6 +406,15 @@ impl<'a> BitSet<'a> {
     }
 }
 
+impl PartialEq for BitSet<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bit_len == other.bit_len && self.words == other.words
+    }
+}
+
+impl Eq for BitSet<'_> {}
+
 /// Word-at-a-time iterator over set bit indices in ascending order.
 #[derive(Debug, Clone)]
 pub struct BitSetOnesIter<'a> {
@@ -353,14 +430,16 @@ impl Iterator for BitSetOnesIter<'_> {
     fn next(&mut self) -> Option<usize> {
         while self.current == 0 {
             let &w = self.words.get(self.word_idx)?;
-            self.word_idx += 1;
+            self.word_idx = self.word_idx.wrapping_add(1);
             self.current = w;
         }
         let tz = self.current.trailing_zeros() as usize;
         self.current &= self.current - 1;
-        Some(((self.word_idx - 1) << 6) + tz)
+        Some((self.word_idx.wrapping_sub(1) << 6).wrapping_add(tz))
     }
 }
+
+impl FusedIterator for BitSetOnesIter<'_> {}
 
 /// Word-at-a-time iterator over unset bit indices in ascending order.
 #[derive(Debug, Clone)]
@@ -378,9 +457,9 @@ impl Iterator for BitSetZerosIter<'_> {
     fn next(&mut self) -> Option<usize> {
         while self.current == 0 {
             let &w = self.words.get(self.word_idx)?;
-            let wi = self.word_idx;
-            self.word_idx += 1;
-            let valid = if wi + 1 == self.words.len() {
+            let next_wi = self.word_idx.wrapping_add(1);
+            self.word_idx = next_wi;
+            let valid = if next_wi == self.words.len() {
                 self.tail_mask
             } else {
                 u64::MAX
@@ -389,6 +468,8 @@ impl Iterator for BitSetZerosIter<'_> {
         }
         let tz = self.current.trailing_zeros() as usize;
         self.current &= self.current - 1;
-        Some(((self.word_idx - 1) << 6) + tz)
+        Some((self.word_idx.wrapping_sub(1) << 6).wrapping_add(tz))
     }
 }
+
+impl FusedIterator for BitSetZerosIter<'_> {}

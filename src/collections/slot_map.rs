@@ -1,4 +1,5 @@
 use core::fmt;
+use core::iter::FusedIterator;
 use core::mem::{self, MaybeUninit};
 use core::num::NonZeroU32;
 use core::ptr;
@@ -101,8 +102,16 @@ impl<V> fmt::Debug for SlotMap<'_, V> {
 }
 
 impl<V> Drop for SlotMap<'_, V> {
+    #[inline]
     fn drop(&mut self) {
-        self.clear();
+        #[cfg(miri)]
+        {
+            self.clear();
+        }
+        #[cfg(not(miri))]
+        if mem::needs_drop::<V>() {
+            self.clear();
+        }
     }
 }
 
@@ -150,7 +159,7 @@ impl<'a, V> SlotMap<'a, V> {
     #[must_use]
     #[inline]
     pub const fn remaining(&self) -> u32 {
-        self.capacity() - self.len
+        self.capacity().wrapping_sub(self.len)
     }
 
     #[must_use]
@@ -192,7 +201,7 @@ impl<'a, V> SlotMap<'a, V> {
         let val_ptr = unsafe { self.values.as_mut_ptr().add(idx as usize) };
         // SAFETY: `val_ptr` points to an uninitialized slot in `self.values`.
         let _ = unsafe { (*val_ptr).write(value) };
-        self.len += 1;
+        self.len = self.len.wrapping_add(1);
 
         Ok(SlotKey {
             index: idx,
@@ -210,6 +219,32 @@ impl<'a, V> SlotMap<'a, V> {
     where
         F: FnMut(usize) -> V,
     {
+        struct RollbackGuard<'s, 'a, V> {
+            map: &'s mut SlotMap<'a, V>,
+            out_base: *mut MaybeUninit<SlotKey>,
+            top: usize,
+            bump: u32,
+            written: usize,
+        }
+
+        impl<V> Drop for RollbackGuard<'_, '_, V> {
+            #[allow(clippy::cast_possible_truncation)]
+            fn drop(&mut self) {
+                self.map.free_top = self.top as u32;
+                self.map.bump_next = self.bump;
+                self.map.len = self.map.len.wrapping_add(self.written as u32);
+                let mut k = self.written;
+                while k > 0 {
+                    k = k.wrapping_sub(1);
+                    // SAFETY: `0..self.written` entries in `out_base` were initialized before unwind.
+                    let key_slot = unsafe { self.out_base.add(k) }.cast::<SlotKey>();
+                    // SAFETY: `key_slot` holds a valid `SlotKey` committed above.
+                    let key = unsafe { ptr::read(key_slot) };
+                    let _ = self.map.remove(key);
+                }
+            }
+        }
+
         let Ok(count_u32) = u32::try_from(keys_out.len()) else {
             return Err(CapError);
         };
@@ -219,61 +254,64 @@ impl<'a, V> SlotMap<'a, V> {
 
         let from_free = count_u32.min(self.free_top) as usize;
         let total = keys_out.len();
-        let gens_base = self.gens.as_mut_ptr();
-        let vals_base = self.values.as_mut_ptr();
-        let free_base = self.free_stack.as_ptr();
         let out_base = keys_out.as_mut_ptr();
+        let mut guard = RollbackGuard {
+            top: self.free_top as usize,
+            bump: self.bump_next,
+            map: self,
+            out_base,
+            written: 0,
+        };
 
         // Phase 1: Reuse cache-hot freed slots from LIFO stack without per-item branch.
-        let mut i = 0usize;
-        let mut top = self.free_top as usize;
-        while i < from_free {
+        while guard.written < from_free {
+            let i = guard.written;
             let val = init(i);
-            top -= 1;
-            // SAFETY: `top < self.free_stack.len()` and holds an initialized index.
-            let free_ptr = unsafe { free_base.add(top) };
-            // SAFETY: `free_stack[top]` was initialized on remove.
+            let next_top = guard.top.wrapping_sub(1);
+            guard.top = next_top;
+            // SAFETY: `next_top < guard.map.free_stack.len()` and holds an initialized index.
+            let free_ptr = unsafe { guard.map.free_stack.as_ptr().add(next_top) };
+            // SAFETY: `free_stack[next_top]` was initialized on remove.
             let idx = unsafe { *free_ptr.cast::<u32>() };
-            // SAFETY: `idx < self.bump_next <= self.gens.len()`.
-            let gen_ptr = unsafe { gens_base.add(idx as usize) };
-            // SAFETY: `gens[idx]` was initialized when previously allocated.
+            // SAFETY: `idx < guard.bump <= guard.map.gens.len()`.
+            let gen_ptr = unsafe { guard.map.gens.as_mut_ptr().add(idx as usize) };
+            // SAFETY: `gens[idx]` was initialized to an even generation when freed.
             let prev_gen = unsafe { *gen_ptr.cast::<u32>() };
             let next_gen = prev_gen.wrapping_add(1);
-            // SAFETY: `gen_ptr` is valid within `self.gens`.
+            debug_assert_eq!(next_gen & 1, 1);
+            // SAFETY: `gen_ptr` is valid within `gens`.
             let _ = unsafe { (*gen_ptr).write(next_gen) };
-            // SAFETY: `idx < self.values.len()`.
-            let val_ptr = unsafe { vals_base.add(idx as usize) };
-            // SAFETY: `val_ptr` points to an uninitialized slot in `self.values`.
+            // SAFETY: `idx < guard.map.values.len()`.
+            let val_ptr = unsafe { guard.map.values.as_mut_ptr().add(idx as usize) };
+            // SAFETY: `val_ptr` points to an uninitialized slot in `values`.
             let _ = unsafe { (*val_ptr).write(val) };
 
+            // SAFETY: `prev_gen` was even, so `next_gen` is odd and strictly non-zero.
+            let generation = unsafe { NonZeroU32::new_unchecked(next_gen) };
             let key = SlotKey {
                 index: idx,
-                generation: NonZeroU32::new(next_gen).unwrap_or(NonZeroU32::MIN),
+                generation,
             };
             // SAFETY: `i < keys_out.len()`.
             let out_ptr = unsafe { out_base.add(i) };
             // SAFETY: `out_ptr` is valid within `keys_out`.
             let _ = unsafe { (*out_ptr).write(key) };
-            i += 1;
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            self.free_top = top as u32;
+            guard.written = i.wrapping_add(1);
         }
 
         // Phase 2: Bump-allocate remaining fresh slots sequentially without per-item branch.
-        let mut bump = self.bump_next;
-        while i < total {
+        while guard.written < total {
+            let i = guard.written;
             let val = init(i);
-            let idx = bump;
-            bump += 1;
-            // SAFETY: `idx < self.gens.len()`.
-            let gen_ptr = unsafe { gens_base.add(idx as usize) };
-            // SAFETY: `gen_ptr` is valid within `self.gens`.
+            let idx = guard.bump;
+            guard.bump = idx.wrapping_add(1);
+            // SAFETY: `idx < guard.map.gens.len()`.
+            let gen_ptr = unsafe { guard.map.gens.as_mut_ptr().add(idx as usize) };
+            // SAFETY: `gen_ptr` is valid within `gens`.
             let _ = unsafe { (*gen_ptr).write(1u32) };
-            // SAFETY: `idx < self.values.len()`.
-            let val_ptr = unsafe { vals_base.add(idx as usize) };
-            // SAFETY: `val_ptr` points to an uninitialized slot in `self.values`.
+            // SAFETY: `idx < guard.map.values.len()`.
+            let val_ptr = unsafe { guard.map.values.as_mut_ptr().add(idx as usize) };
+            // SAFETY: `val_ptr` points to an uninitialized slot in `values`.
             let _ = unsafe { (*val_ptr).write(val) };
 
             let key = SlotKey {
@@ -284,10 +322,19 @@ impl<'a, V> SlotMap<'a, V> {
             let out_ptr = unsafe { out_base.add(i) };
             // SAFETY: `out_ptr` is valid within `keys_out`.
             let _ = unsafe { (*out_ptr).write(key) };
-            i += 1;
+            guard.written = i.wrapping_add(1);
         }
-        self.bump_next = bump;
-        self.len += count_u32;
+
+        let final_top = guard.top;
+        let final_bump = guard.bump;
+        mem::forget(guard);
+
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.free_top = final_top as u32;
+        }
+        self.bump_next = final_bump;
+        self.len = self.len.wrapping_add(count_u32);
 
         // SAFETY: All `keys_out.len()` entries have been initialized.
         Ok(unsafe { core::slice::from_raw_parts_mut(out_base.cast::<SlotKey>(), total) })
@@ -408,53 +455,114 @@ impl<'a, V> SlotMap<'a, V> {
         let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
         // SAFETY: `free_ptr` is valid within `self.free_stack`.
         let _ = unsafe { (*free_ptr).write(idx) };
-        self.free_top += 1;
-        self.len -= 1;
+        self.free_top = self.free_top.wrapping_add(1);
+        self.len = self.len.wrapping_sub(1);
 
         Some(val)
     }
 
     /// Batch-removes a slice of keys, dropping live values and returning the count removed.
     #[inline]
+    #[allow(unsafe_code)]
     pub fn remove_batch(&mut self, keys: &[SlotKey]) -> usize {
-        let mut removed = 0usize;
+        if mem::needs_drop::<V>() {
+            let mut removed = 0usize;
+            for &key in keys {
+                if self.remove(key).is_some() {
+                    removed = removed.wrapping_add(1);
+                }
+            }
+            return removed;
+        }
+
+        let bump_next = self.bump_next;
+        let gens_base = self.gens.as_mut_ptr().cast::<u32>();
+        let vals_base = self.values.as_mut_ptr();
+        let free_base = self.free_stack.as_mut_ptr().cast::<u32>();
+        let mut top = self.free_top as usize;
+        let mut removed = 0u32;
+
         for &key in keys {
-            if self.remove(key).is_some() {
-                removed += 1;
+            let idx = key.index;
+            if idx < bump_next {
+                // SAFETY: `idx < bump_next <= self.gens.len()`.
+                let gen_ptr = unsafe { gens_base.add(idx as usize) };
+                // SAFETY: `gens[0..bump_next]` are initialized.
+                let cur_gen = unsafe { *gen_ptr };
+                if cur_gen == key.generation.get() {
+                    // SAFETY: `gen_ptr` is valid within `self.gens`.
+                    unsafe {
+                        *gen_ptr = cur_gen.wrapping_add(1);
+                    }
+                    // SAFETY: `idx < bump_next <= self.values.len()`.
+                    let val_ptr = unsafe { vals_base.add(idx as usize) };
+                    Self::poison_value(val_ptr);
+                    // SAFETY: `top < self.free_stack.len()` because at most `capacity` live slots exist.
+                    let free_ptr = unsafe { free_base.add(top) };
+                    // SAFETY: `free_ptr` is valid within `self.free_stack`.
+                    unsafe {
+                        *free_ptr = idx;
+                    }
+                    top = top.wrapping_add(1);
+                    removed = removed.wrapping_add(1);
+                }
             }
         }
-        removed
+
+        if removed > 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.free_top = top as u32;
+            }
+            self.len = self.len.wrapping_sub(removed);
+        }
+        removed as usize
     }
 
-    /// Drops all live values and resets the map to empty.
-    #[allow(unsafe_code)]
+    /// Drops all live values, advances their generations so all prior [`SlotKey`]s become stale,
+    /// and returns their slots to the free stack.
+    #[allow(unsafe_code, clippy::cast_possible_truncation)]
     pub fn clear(&mut self) {
-        let high = self.bump_next as usize;
-        if high > 0 {
-            let mut i = 0usize;
-            while i < high {
-                // SAFETY: `i < high <= self.gens.len()`.
-                let gen_ptr = unsafe { self.gens.as_ptr().add(i) };
-                // SAFETY: `0..high` generations are initialized.
-                let g = unsafe { *gen_ptr.cast::<u32>() };
-                if (g & 1) != 0 {
-                    // SAFETY: `i < high <= self.values.len()`.
-                    let val_ptr = unsafe { self.values.as_mut_ptr().add(i) };
-                    if mem::needs_drop::<V>() {
-                        // SAFETY: Odd generation proves `values[i]` is initialized.
-                        unsafe {
-                            ptr::drop_in_place(val_ptr.cast::<V>());
-                        }
-                    }
-                    Self::poison_value(val_ptr);
-                }
-                i += 1;
-            }
+        if self.len == 0 {
+            return;
         }
 
-        self.bump_next = 0;
-        self.free_top = 0;
-        self.len = 0;
+        let high = self.bump_next as usize;
+        let mut i = 0usize;
+        while i < high {
+            // SAFETY: `i < high <= self.gens.len()`.
+            let gen_ptr = unsafe { self.gens.as_mut_ptr().add(i) };
+            // SAFETY: `0..high` generations are initialized.
+            let g = unsafe { *gen_ptr.cast::<u32>() };
+            if (g & 1) != 0 {
+                // Update generation, `free_stack`, and `len` prior to `drop_in_place` so an
+                // unwinding destructor cannot double-drop or leave `self` inconsistent.
+                // SAFETY: `gen_ptr` is valid within `self.gens`.
+                let _ = unsafe { (*gen_ptr).write(g.wrapping_add(1)) };
+                let top = self.free_top as usize;
+                // SAFETY: `top < self.free_stack.len()`.
+                let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
+                // SAFETY: `free_ptr` is valid within `self.free_stack`.
+                let _ = unsafe { (*free_ptr).write(i as u32) };
+                self.free_top = self.free_top.wrapping_add(1);
+                self.len = self.len.wrapping_sub(1);
+
+                // SAFETY: `i < high <= self.values.len()`.
+                let val_ptr = unsafe { self.values.as_mut_ptr().add(i) };
+                if mem::needs_drop::<V>() {
+                    // SAFETY: Odd `g` proved `values[i]` was initialized.
+                    unsafe {
+                        ptr::drop_in_place(val_ptr.cast::<V>());
+                    }
+                }
+                Self::poison_value(val_ptr);
+
+                if self.len == 0 {
+                    break;
+                }
+            }
+            i = i.wrapping_add(1);
+        }
     }
 
     #[must_use]
@@ -485,24 +593,26 @@ impl<'a, V> SlotMap<'a, V> {
     #[allow(unsafe_code)]
     fn acquire_slot_index(&mut self) -> (u32, NonZeroU32) {
         if self.free_top > 0 {
-            self.free_top -= 1;
-            // SAFETY: `self.free_top < self.free_stack.len()` and holds an initialized index.
-            let free_ptr = unsafe { self.free_stack.as_ptr().add(self.free_top as usize) };
-            // SAFETY: `free_stack[self.free_top]` was initialized when pushed on remove.
+            let next_top = self.free_top.wrapping_sub(1);
+            self.free_top = next_top;
+            // SAFETY: `next_top < self.free_stack.len()` and holds an initialized index.
+            let free_ptr = unsafe { self.free_stack.as_ptr().add(next_top as usize) };
+            // SAFETY: `free_stack[next_top]` was initialized when pushed on remove.
             let idx = unsafe { *free_ptr.cast::<u32>() };
             // SAFETY: `idx < self.bump_next <= self.gens.len()`.
             let gen_ptr = unsafe { self.gens.as_mut_ptr().add(idx as usize) };
-            // SAFETY: `gens[idx]` was initialized when previously allocated.
+            // SAFETY: `gens[idx]` was initialized to an even value when freed.
             let prev_gen = unsafe { *gen_ptr.cast::<u32>() };
             let next_gen = prev_gen.wrapping_add(1);
+            debug_assert_eq!(next_gen & 1, 1);
             // SAFETY: `gen_ptr` is valid within `self.gens`.
             let _ = unsafe { (*gen_ptr).write(next_gen) };
-            // `prev_gen` was even, so `next_gen` is odd and therefore non-zero.
-            let nz = NonZeroU32::new(next_gen).unwrap_or(NonZeroU32::MIN);
+            // SAFETY: `prev_gen` was even, so `next_gen` is odd and strictly non-zero.
+            let nz = unsafe { NonZeroU32::new_unchecked(next_gen) };
             (idx, nz)
         } else {
             let idx = self.bump_next;
-            self.bump_next = idx + 1;
+            self.bump_next = idx.wrapping_add(1);
             // SAFETY: `idx < self.gens.len()`.
             let gen_ptr = unsafe { self.gens.as_mut_ptr().add(idx as usize) };
             // SAFETY: `gen_ptr` is valid within `self.gens`.
@@ -553,18 +663,19 @@ impl<'a, V> Iterator for SlotMapIter<'a, V> {
     fn next(&mut self) -> Option<Self::Item> {
         while self.idx < self.high_water {
             let i = self.idx;
-            self.idx = i + 1;
+            self.idx = i.wrapping_add(1);
             // SAFETY: `i < self.high_water <= self.gens.len()`.
             let g_ptr = unsafe { self.gens.as_ptr().add(i) };
             // SAFETY: `gens[0..self.high_water]` are initialized.
             let g = unsafe { *g_ptr.cast::<u32>() };
             if (g & 1) != 0 {
-                let generation = NonZeroU32::new(g)?;
+                // SAFETY: Odd `g` is strictly non-zero.
+                let generation = unsafe { NonZeroU32::new_unchecked(g) };
                 // SAFETY: `i < self.high_water <= self.values.len()`.
                 let v_ptr = unsafe { self.values.as_ptr().add(i) };
                 // SAFETY: Odd generation guarantees `values[i]` is initialized.
                 let val = unsafe { &*v_ptr.cast::<V>() };
-                self.remaining -= 1;
+                self.remaining = self.remaining.wrapping_sub(1);
                 return Some((
                     SlotKey {
                         index: i as u32,
@@ -584,6 +695,7 @@ impl<'a, V> Iterator for SlotMapIter<'a, V> {
 }
 
 impl<V> ExactSizeIterator for SlotMapIter<'_, V> {}
+impl<V> FusedIterator for SlotMapIter<'_, V> {}
 
 /// Iterator over `(SlotKey, &mut V)` pairs in a [`SlotMap`].
 pub struct SlotMapIterMut<'a, V> {
@@ -610,18 +722,19 @@ impl<'a, V> Iterator for SlotMapIterMut<'a, V> {
     fn next(&mut self) -> Option<Self::Item> {
         while self.idx < self.high_water {
             let i = self.idx;
-            self.idx = i + 1;
+            self.idx = i.wrapping_add(1);
             // SAFETY: `i < self.high_water <= self.gens.len()`.
             let g_ptr = unsafe { self.gens.as_ptr().add(i) };
             // SAFETY: `gens[0..self.high_water]` are initialized.
             let g = unsafe { *g_ptr.cast::<u32>() };
             if (g & 1) != 0 {
-                let generation = NonZeroU32::new(g)?;
+                // SAFETY: Odd `g` is strictly non-zero.
+                let generation = unsafe { NonZeroU32::new_unchecked(g) };
                 // SAFETY: `i < self.high_water <= self.values.len()`. Each `i` is yielded at most once.
                 let v_ptr = unsafe { self.values.as_mut_ptr().add(i) };
                 // SAFETY: Odd generation guarantees `values[i]` is initialized; lifetime `'a` is disjoint per index.
                 let val = unsafe { &mut *v_ptr.cast::<V>() };
-                self.remaining -= 1;
+                self.remaining = self.remaining.wrapping_sub(1);
                 return Some((
                     SlotKey {
                         index: i as u32,
@@ -641,6 +754,7 @@ impl<'a, V> Iterator for SlotMapIterMut<'a, V> {
 }
 
 impl<V> ExactSizeIterator for SlotMapIterMut<'_, V> {}
+impl<V> FusedIterator for SlotMapIterMut<'_, V> {}
 
 impl<'b, V> IntoIterator for &'b SlotMap<'_, V> {
     type Item = (SlotKey, &'b V);

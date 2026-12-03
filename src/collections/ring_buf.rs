@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use core::fmt;
 use core::mem::{self, MaybeUninit};
 use core::ptr;
@@ -25,8 +26,16 @@ impl<T: fmt::Debug> fmt::Debug for RingBuf<'_, T> {
 }
 
 impl<T> Drop for RingBuf<'_, T> {
+    #[inline]
     fn drop(&mut self) {
-        self.clear();
+        #[cfg(miri)]
+        {
+            self.clear();
+        }
+        #[cfg(not(miri))]
+        if mem::needs_drop::<T>() {
+            self.clear();
+        }
     }
 }
 
@@ -79,7 +88,7 @@ impl<'a, T> RingBuf<'a, T> {
     #[must_use]
     #[inline]
     pub const fn remaining(&self) -> usize {
-        self.buf.len() - self.len()
+        self.buf.len().wrapping_sub(self.len())
     }
 
     #[must_use]
@@ -123,8 +132,9 @@ impl<'a, T> RingBuf<'a, T> {
 
         let cap = self.buf.len();
         let start = self.head & self.mask();
-        let first_len = if cap - start < len { cap - start } else { len };
-        let second_len = len - first_len;
+        let tail_space = cap.wrapping_sub(start);
+        let first_len = if tail_space < len { tail_space } else { len };
+        let second_len = len.wrapping_sub(first_len);
         let base = self.buf.as_ptr().cast::<T>();
 
         // SAFETY: `start < cap` and `start + first_len <= cap`.
@@ -148,8 +158,9 @@ impl<'a, T> RingBuf<'a, T> {
 
         let cap = self.buf.len();
         let start = self.head & self.mask();
-        let first_len = if cap - start < len { cap - start } else { len };
-        let second_len = len - first_len;
+        let tail_space = cap.wrapping_sub(start);
+        let first_len = if tail_space < len { tail_space } else { len };
+        let second_len = len.wrapping_sub(first_len);
         let base = self.buf.as_mut_ptr().cast::<T>();
 
         // SAFETY: `start < cap` and `start + first_len <= cap`, disjoint from `0..second_len`.
@@ -173,8 +184,9 @@ impl<'a, T> RingBuf<'a, T> {
 
         let cap = self.buf.len();
         let start = self.tail & self.mask();
-        let first_len = if cap - start < rem { cap - start } else { rem };
-        let second_len = rem - first_len;
+        let tail_space = cap.wrapping_sub(start);
+        let first_len = if tail_space < rem { tail_space } else { rem };
+        let second_len = rem.wrapping_sub(first_len);
         let base = self.buf.as_mut_ptr();
 
         // SAFETY: `start < cap` and `start + first_len <= cap`, disjoint from `0..second_len`.
@@ -244,7 +256,11 @@ impl<'a, T> RingBuf<'a, T> {
     #[inline]
     pub const fn back(&self) -> Option<&T> {
         let len = self.len();
-        if len == 0 { None } else { self.get(len - 1) }
+        if len == 0 {
+            None
+        } else {
+            self.get(len.wrapping_sub(1))
+        }
     }
 
     #[must_use]
@@ -254,7 +270,7 @@ impl<'a, T> RingBuf<'a, T> {
         if len == 0 {
             None
         } else {
-            self.get_mut(len - 1)
+            self.get_mut(len.wrapping_sub(1))
         }
     }
 
@@ -307,23 +323,33 @@ impl<'a, T> RingBuf<'a, T> {
 
         let cap = self.buf.len();
         let start = self.tail & self.mask();
-        let first = (cap - start).min(n);
-        let second = n - first;
+        let first = cap.wrapping_sub(start).min(n);
+        let second = n.wrapping_sub(first);
         let base = self.buf.as_mut_ptr().cast::<T>();
 
-        // SAFETY: `start + first <= cap`.
-        let dst1 = unsafe { base.add(start) };
-        // SAFETY: Non-overlapping copy of `first` `Copy` items.
-        unsafe {
-            ptr::copy_nonoverlapping(src.as_ptr(), dst1, first);
-        }
+        if size_of::<T>() > 0 {
+            // SAFETY: `start + first <= cap`.
+            let dst1 = unsafe { base.add(start) };
+            // SAFETY: Non-overlapping copy of `first` `Copy` items.
+            let _ = unsafe {
+                crate::mem::copy_nonoverlapping_bytes(
+                    dst1.cast::<u8>(),
+                    src.as_ptr().cast::<u8>(),
+                    first.wrapping_mul(size_of::<T>()),
+                )
+            };
 
-        if second > 0 {
-            // SAFETY: `first + second == n <= src.len()`.
-            let src2 = unsafe { src.as_ptr().add(first) };
-            // SAFETY: Non-overlapping copy of `second` `Copy` items into `[0..second]`.
-            unsafe {
-                ptr::copy_nonoverlapping(src2, base, second);
+            if second > 0 {
+                // SAFETY: `first + second == n <= src.len()`.
+                let src2 = unsafe { src.as_ptr().add(first) };
+                // SAFETY: Non-overlapping copy of `second` `Copy` items into `[0..second]`.
+                let _ = unsafe {
+                    crate::mem::copy_nonoverlapping_bytes(
+                        base.cast::<u8>(),
+                        src2.cast::<u8>(),
+                        second.wrapping_mul(size_of::<T>()),
+                    )
+                };
             }
         }
 
@@ -356,25 +382,37 @@ impl<'a, T> RingBuf<'a, T> {
 
         let cap = self.buf.len();
         let start = self.head & self.mask();
-        let first = (cap - start).min(n);
-        let second = n - first;
+        let first = cap.wrapping_sub(start).min(n);
+        let second = n.wrapping_sub(first);
         let base = self.buf.as_mut_ptr();
         let dst_ptr = dst.as_mut_ptr();
 
         // SAFETY: `start + first <= cap`.
         let src1 = unsafe { base.add(start) };
-        // SAFETY: Moves `first` initialized items out of the ring into `dst[..first]`.
-        unsafe {
-            ptr::copy_nonoverlapping(src1, dst_ptr, first);
+        if size_of::<T>() > 0 {
+            // SAFETY: Moves `first` initialized items out of the ring into `dst[..first]`.
+            let _ = unsafe {
+                crate::mem::copy_nonoverlapping_bytes(
+                    dst_ptr.cast::<u8>(),
+                    src1.cast::<u8>(),
+                    first.wrapping_mul(size_of::<T>()),
+                )
+            };
         }
         Self::poison_range(src1, first);
 
         if second > 0 {
-            // SAFETY: `first + second == n <= dst.len()`.
-            let dst2 = unsafe { dst_ptr.add(first) };
-            // SAFETY: Moves `second` initialized items from `buf[..second]` into `dst[first..n]`.
-            unsafe {
-                ptr::copy_nonoverlapping(base, dst2, second);
+            if size_of::<T>() > 0 {
+                // SAFETY: `first + second == n <= dst.len()`.
+                let dst2 = unsafe { dst_ptr.add(first) };
+                // SAFETY: Moves `second` initialized items from `buf[..second]` into `dst[first..n]`.
+                let _ = unsafe {
+                    crate::mem::copy_nonoverlapping_bytes(
+                        dst2.cast::<u8>(),
+                        base.cast::<u8>(),
+                        second.wrapping_mul(size_of::<T>()),
+                    )
+                };
             }
             Self::poison_range(base, second);
         }
@@ -398,24 +436,36 @@ impl<'a, T> RingBuf<'a, T> {
 
         let cap = self.buf.len();
         let start = self.head & self.mask();
-        let first = (cap - start).min(n);
-        let second = n - first;
+        let first = cap.wrapping_sub(start).min(n);
+        let second = n.wrapping_sub(first);
         let base = self.buf.as_mut_ptr();
 
         // SAFETY: `start + first <= cap`.
         let src1 = unsafe { base.add(start) };
-        // SAFETY: Non-overlapping copy of `first` initialized `Copy` items.
-        unsafe {
-            ptr::copy_nonoverlapping(src1.cast::<T>(), dst.as_mut_ptr(), first);
+        if size_of::<T>() > 0 {
+            // SAFETY: Non-overlapping copy of `first` initialized `Copy` items.
+            let _ = unsafe {
+                crate::mem::copy_nonoverlapping_bytes(
+                    dst.as_mut_ptr().cast::<u8>(),
+                    src1.cast::<u8>(),
+                    first.wrapping_mul(size_of::<T>()),
+                )
+            };
         }
         Self::poison_range(src1, first);
 
         if second > 0 {
-            // SAFETY: `first + second == n <= dst.len()`.
-            let dst2 = unsafe { dst.as_mut_ptr().add(first) };
-            // SAFETY: Non-overlapping copy of `second` initialized `Copy` items.
-            unsafe {
-                ptr::copy_nonoverlapping(base.cast::<T>(), dst2, second);
+            if size_of::<T>() > 0 {
+                // SAFETY: `first + second == n <= dst.len()`.
+                let dst2 = unsafe { dst.as_mut_ptr().add(first) };
+                // SAFETY: Non-overlapping copy of `second` initialized `Copy` items.
+                let _ = unsafe {
+                    crate::mem::copy_nonoverlapping_bytes(
+                        dst2.cast::<u8>(),
+                        base.cast::<u8>(),
+                        second.wrapping_mul(size_of::<T>()),
+                    )
+                };
             }
             Self::poison_range(base, second);
         }
@@ -434,11 +484,13 @@ impl<'a, T> RingBuf<'a, T> {
 
         let cap = self.buf.len();
         let start = self.head & self.mask();
-        let first = (cap - start).min(n);
-        let second = n - first;
+        let first = cap.wrapping_sub(start).min(n);
+        let second = n.wrapping_sub(first);
         let base = self.buf.as_mut_ptr();
 
-        self.head = self.head.wrapping_add(n);
+        // Advance `head` across `first` prior to dropping `s1` so an unwind in `s1` neither
+        // double-drops `s1` nor leaks `s2`.
+        self.head = self.head.wrapping_add(first);
 
         // SAFETY: `start + first <= cap`.
         let p1 = unsafe { base.add(start) };
@@ -452,6 +504,7 @@ impl<'a, T> RingBuf<'a, T> {
         Self::poison_range(p1, first);
 
         if second > 0 {
+            self.head = self.head.wrapping_add(second);
             if mem::needs_drop::<T>() {
                 let s2 = ptr::slice_from_raw_parts_mut(base.cast::<T>(), second);
                 // SAFETY: `s2` holds `second` initialized items removed from `[head..tail)`.
@@ -488,3 +541,30 @@ impl<'a, T> RingBuf<'a, T> {
         }
     }
 }
+
+impl<T: PartialEq> PartialEq for RingBuf<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let (a1, a2) = self.as_slices();
+        let (b1, b2) = other.as_slices();
+        match a1.len().cmp(&b1.len()) {
+            Ordering::Equal => a1 == b1 && a2 == b2,
+            Ordering::Less => {
+                let mid = a1.len();
+                let (b1_head, b1_tail) = b1.split_at(mid);
+                let (a2_head, a2_tail) = a2.split_at(b1_tail.len());
+                a1 == b1_head && a2_head == b1_tail && a2_tail == b2
+            }
+            Ordering::Greater => {
+                let mid = b1.len();
+                let (a1_head, a1_tail) = a1.split_at(mid);
+                let (b2_head, b2_tail) = b2.split_at(a1_tail.len());
+                a1_head == b1 && a1_tail == b2_head && a2 == b2_tail
+            }
+        }
+    }
+}
+
+impl<T: Eq> Eq for RingBuf<'_, T> {}

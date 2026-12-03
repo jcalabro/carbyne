@@ -252,7 +252,10 @@ impl<'a> StackArgs<'a> {
     #[must_use]
     #[allow(unsafe_code)]
     pub fn env(self, key: &[u8]) -> Option<&'a [u8]> {
-        if key.is_empty() || key.contains(&b'=') || key.contains(&0) {
+        if key.is_empty()
+            || crate::mem::find_byte(key, b'=').is_some()
+            || crate::mem::find_byte(key, 0).is_some()
+        {
             return None;
         }
 
@@ -560,7 +563,7 @@ impl<'a> EnvEntry<'a> {
     }
 
     fn split_once_eq(self) -> Option<(&'a [u8], &'a [u8])> {
-        let pos = self.raw.iter().position(|&b| b == b'=')?;
+        let pos = crate::mem::find_byte(self.raw, b'=')?;
 
         self.raw.split_at_checked(pos).and_then(|(k, rest)| {
             let (_, v) = rest.split_first()?;

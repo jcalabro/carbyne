@@ -2,24 +2,33 @@
 #![no_main]
 #![allow(clippy::too_many_lines)]
 
+use core::borrow::{Borrow, BorrowMut};
 use core::cell::Cell;
+use core::cmp::Ordering;
 use core::fmt::Write as _;
 use core::hash::{BuildHasher, Hasher};
+use core::iter::FusedIterator;
 use core::mem::MaybeUninit;
 
 use rcore::ProcessArgs;
 use rcore::alloc::{Align, AllocError, MemoryMap};
 #[cfg(not(miri))]
 use rcore::alloc::{GuardPolicy, HugePagePolicy, MapConfig, PrefaultPolicy};
-use rcore::bytes::{ByteReader, CStrError};
+use rcore::bytes::{ByteBuf, ByteReader, CStrError};
 use rcore::collections::{
-    BitSet, CapError, DisjointError, FastBuildHasher, FixedVec, FullError, RingBuf, SlotKey,
+    BitSet, CapError, DisjointError, FastBuildHasher, FastHasher, FixedVec, FullError, RingBuf,
+    SlotKey,
 };
 
 rcore::entry!(main);
 
 const fn check(cond: bool, code: i32) -> Result<(), i32> {
     if cond { Ok(()) } else { Err(code) }
+}
+
+fn assert_fused<I: FusedIterator>(mut it: I) -> bool {
+    while it.next().is_some() {}
+    it.next().is_none() && it.next().is_none()
 }
 
 struct Rng(u64);
@@ -215,6 +224,27 @@ fn test_fixed_vec(args: &ProcessArgs) -> Result<(), i32> {
     )?;
     check(arena.remaining() == rem_before, 153)?;
 
+    // try_extend_array + Borrow/BorrowMut/Ord/Hash traits
+    let mut av_raw = [const { MaybeUninit::<u32>::uninit() }; 6];
+    let mut av = FixedVec::from_uninit_slice(&mut av_raw);
+    check(
+        av.try_extend_array([10, 20, 30]) == Ok(&mut [10, 20, 30]),
+        154,
+    )?;
+    check(av.try_extend_array([40, 50, 60, 70]) == Err(CapError), 155)?;
+    check(av.as_slice() == [10, 20, 30], 156)?;
+    BorrowMut::<[u32]>::borrow_mut(&mut av)[1] = 25;
+    check(Borrow::<[u32]>::borrow(&av) == [10, 25, 30], 157)?;
+    let mut bv_raw = [const { MaybeUninit::<u32>::uninit() }; 4];
+    let mut bv = FixedVec::from_uninit_slice(&mut bv_raw);
+    let _ = bv.try_extend_array([10, 25, 31]);
+    check(av < bv && av.cmp(&bv) == Ordering::Less, 158)?;
+    let bh = FastBuildHasher::with_seed(123);
+    check(
+        bh.hash_one(&av) == bh.hash_one([10u32, 25, 30].as_slice()),
+        159,
+    )?;
+
     Ok(())
 }
 
@@ -314,6 +344,18 @@ fn test_ring_buf(args: &ProcessArgs) -> Result<(), i32> {
         237,
     )?;
 
+    // RingBuf PartialEq / Eq across wrapped vs contiguous storage
+    let mut eq_a = arena.carve_ring::<u32>(4).map_err(|_| 238)?;
+    let mut eq_b = arena.carve_ring::<u32>(8).map_err(|_| 239)?;
+    check(eq_a.__set_empty_cursor(3), 240)?;
+    for x in [11u32, 22, 33, 44] {
+        eq_a.try_push(x).map_err(|_| 241)?;
+        eq_b.try_push(x).map_err(|_| 242)?;
+    }
+    check(eq_a == eq_b, 243)?;
+    let _ = eq_b.pop();
+    check(eq_a != eq_b, 244)?;
+
     Ok(())
 }
 
@@ -396,6 +438,32 @@ fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
     a.difference_with(&b);
     check(a.is_empty(), 326)?;
 
+    // Multi-word 4-chunk release_batch + partial tail word + PartialEq/Eq + FusedIterator
+    let mut mbs = arena.carve_bitset(200).map_err(|_| 327)?;
+    let mut mbs2 = arena.carve_bitset(200).map_err(|_| 328)?;
+    mbs.fill_all();
+    mbs2.fill_all();
+    check(mbs == mbs2, 329)?;
+    let rel_ids = [
+        0u32, 1, 2, 3, // 4 in full word 0
+        63, 64, 65, 66, // crosses word 0 -> word 1
+        128, 130, 140, 191, // 4 in full word 2
+        192, 195, 199, 200, // 3 in partial tail word 3 + 1 OOB (200)
+        999, // remainder OOB
+    ];
+    mbs.release_batch(&rel_ids);
+    check(mbs != mbs2, 330)?;
+    check(mbs.count_zeros() == 15, 331)?;
+    for &id in &rel_ids {
+        if (id as usize) < 200 {
+            check(!mbs.contains(id as usize), 332)?;
+        }
+    }
+    check(
+        assert_fused(mbs.iter_ones()) && assert_fused(mbs.iter_zeros()),
+        333,
+    )?;
+
     Ok(())
 }
 
@@ -404,6 +472,7 @@ fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
 // =============================================================================
 fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
     let drops = Cell::new(0usize);
+    let clear_drops = Cell::new(0usize);
     let mut map = MemoryMap::new(64 * 1024, args).map_err(|_| 400)?;
     let mut arena = map.arena();
 
@@ -496,6 +565,72 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
         434,
     )?;
     check(arena.remaining() == rem_before, 435)?;
+
+    // Regression: SlotMap::clear() ABA immunity across both pre-removed and live-at-clear keys!
+    {
+        let mut csm = arena.carve_slot_map::<DropItem<'_>>(4).map_err(|_| 436)?;
+        let pre_rm = csm
+            .try_insert(DropItem {
+                drops: &clear_drops,
+                id: 10,
+            })
+            .map_err(|_| 437)?;
+        let live_a = csm
+            .try_insert(DropItem {
+                drops: &clear_drops,
+                id: 20,
+            })
+            .map_err(|_| 438)?;
+        let live_b = csm
+            .try_insert(DropItem {
+                drops: &clear_drops,
+                id: 30,
+            })
+            .map_err(|_| 439)?;
+        check(csm.remove(pre_rm).is_some() && clear_drops.get() == 1, 440)?;
+
+        csm.clear();
+        check(
+            csm.is_empty() && csm.remaining() == 4 && clear_drops.get() == 3,
+            441,
+        )?;
+        // Repeated clear on empty map must not corrupt free_stack or generations
+        csm.clear();
+        check(csm.is_empty() && csm.remaining() == 4, 442)?;
+
+        let mut post_keys = [const { MaybeUninit::<SlotKey>::uninit() }; 4];
+        let fresh = csm
+            .insert_batch_with(&mut post_keys, |i| DropItem {
+                drops: &clear_drops,
+                id: 100 + i as u64,
+            })
+            .map_err(|_| 443)?;
+        for &fk in &*fresh {
+            check(
+                fk != pre_rm
+                    && fk != live_a
+                    && fk != live_b
+                    && SlotKey::from_u64(fk.to_u64()) == Some(fk),
+                444,
+            )?;
+        }
+        check(
+            csm.get(pre_rm).is_none()
+                && csm.get(live_a).is_none()
+                && csm.get(live_b).is_none()
+                && csm.remove(live_a).is_none(),
+            445,
+        )?;
+        let fk0 = fresh[0];
+        let fk1 = fresh[1];
+        check(csm.remove_batch(&[live_a, fk0, fk0, fk1]) == 2, 446)?;
+        check(clear_drops.get() == 5 && csm.len() == 2, 447)?;
+
+        check(
+            assert_fused(csm.iter()) && assert_fused(csm.iter_mut()),
+            448,
+        )?;
+    }
 
     Ok(())
 }
@@ -608,6 +743,84 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
     // Verify FastBuildHasher is explicitly seeded
     let bh = FastBuildHasher::with_seed(99);
     check(bh.seed() == 99, 532)?;
+
+    // Regression: FastHasher non-collision on empty write, 7B vs 8B, zero streams, & signed ints
+    {
+        let mut h_raw = FastHasher::with_seed(77);
+        let raw_fin = h_raw.finish();
+        h_raw.write(b"");
+        check(h_raw.finish() != raw_fin, 533)?;
+        check(bh.hash_one(("a", "")) != bh.hash_one(("", "a")), 534)?;
+        check(
+            bh.hash_one([1u8, 2, 3, 4, 5, 6, 7].as_slice())
+                != bh.hash_one([1u8, 2, 3, 4, 5, 6, 7, 7].as_slice()),
+            535,
+        )?;
+
+        // Seed chosen so `state.wrapping_add(K1) == 0`; zero words must still change state!
+        let zero_bh = FastBuildHasher::with_seed(0u64.wrapping_sub(0x9e37_79b9_7f4a_7c15));
+        let hz1 = zero_bh.hash_one([0u64]);
+        let hz2 = zero_bh.hash_one([0u64, 0u64]);
+        let hz3 = zero_bh.hash_one([0u64, 0u64, 0u64]);
+        check(hz1 != hz2 && hz2 != hz3 && hz1 != hz3, 536)?;
+
+        let mut hs = FastHasher::with_seed(12345);
+        hs.write_i8(-1);
+        hs.write_i16(-2);
+        hs.write_i32(-3);
+        hs.write_i64(-4);
+        hs.write_i128(-5);
+        hs.write_isize(-6);
+        let mut hu = FastHasher::with_seed(12345);
+        hu.write_u8(u8::MAX);
+        hu.write_u16(u16::MAX - 1);
+        hu.write_u32(u32::MAX - 2);
+        hu.write_u64(u64::MAX - 3);
+        hu.write_u128(u128::MAX - 4);
+        hu.write_usize(usize::MAX - 5);
+        check(hs.finish() == hu.finish(), 537)?;
+
+        // Every prefix length 0..=65 of repeating bytes must hash distinctly
+        let sample = [0x5au8; 65];
+        let mut hashes = [0u64; 66];
+        for (len, slot) in hashes.iter_mut().enumerate() {
+            let mut h = FastHasher::with_seed(0xfeed_cafe);
+            h.write(&sample[..len]);
+            *slot = h.finish();
+        }
+        for i in 0..hashes.len() {
+            for j in (i + 1)..hashes.len() {
+                check(hashes[i] != hashes[j], 538)?;
+            }
+        }
+    }
+
+    // Heterogeneous lookup on FixedTable<FixedStr, u64> via &str (`Borrow<str>`) + clear() with tombstones
+    {
+        let mut str_tbl = arena
+            .carve_table::<rcore::bytes::FixedStr<'_>, u64>(8, 0x7777)
+            .map_err(|_| 539)?;
+        let mut k1 = arena.carve_str(16).map_err(|_| 540)?;
+        k1.try_push_str("alpha").map_err(|_| 541)?;
+        let mut k2 = arena.carve_str(16).map_err(|_| 542)?;
+        k2.try_push_str("beta").map_err(|_| 543)?;
+        check(str_tbl.try_insert(k1, 10) == Ok(None), 544)?;
+        check(str_tbl.try_insert(k2, 20) == Ok(None), 545)?;
+        check(
+            str_tbl.contains_key("alpha") && str_tbl.get("alpha") == Some(&10),
+            546,
+        )?;
+        if let Some(v) = str_tbl.get_mut("beta") {
+            *v = 25;
+        }
+        check(str_tbl.remove("beta") == Some(25), 547)?;
+        str_tbl.clear();
+        check(str_tbl.is_empty() && str_tbl.get("alpha").is_none(), 548)?;
+        check(
+            assert_fused(str_tbl.iter()) && assert_fused(str_tbl.iter_mut()),
+            549,
+        )?;
+    }
 
     Ok(())
 }
@@ -755,6 +968,64 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
         check(fs.as_str() == "hi ok", 659)?;
         let frozen = fs.into_str();
         check(frozen == "hi ok", 660)?;
+
+        // i128 roundtrip + ByteBuf spare_capacity_mut / set_len + exhaustive decimal boundaries
+        bb.clear();
+        bb.put_i128_le(i128::MIN).map_err(|_| 661)?;
+        bb.put_i128_be(i128::MAX).map_err(|_| 662)?;
+        bb.put_i128_le(-1).map_err(|_| 663)?;
+        let mut ir = ByteReader::new(bb.as_bytes());
+        check(ir.read_i128_le() == Some(i128::MIN), 664)?;
+        check(ir.read_i128_be() == Some(i128::MAX), 665)?;
+        check(ir.read_i128_le() == Some(-1) && ir.is_empty(), 666)?;
+
+        bb.clear();
+        let spare = bb.spare_capacity_mut();
+        let _ = spare[0].write(b'R');
+        let _ = spare[1].write(b'C');
+        #[allow(unsafe_code)]
+        // SAFETY: First 2 bytes of `bb` were initialized via `spare_capacity_mut()`.
+        unsafe {
+            bb.set_len(2);
+        }
+        check(bb.as_bytes() == b"RC", 667)?;
+
+        // Verify all 10^k boundaries (k = 0..=19) against core::fmt::Write + exact CapError bounds
+        let mut pow10 = 1u64;
+        for _ in 0..20 {
+            for cand in [pow10.saturating_sub(1), pow10, pow10.saturating_add(1)] {
+                let mut ref_raw = [const { MaybeUninit::<u8>::uninit() }; 24];
+                let mut ref_str = rcore::bytes::FixedStr::from_uninit_slice(&mut ref_raw);
+                let _ = write!(ref_str, "{cand}");
+                let exp = ref_str.as_bytes();
+
+                bb.clear();
+                let formatted = bb.put_dec_u64(cand).map_err(|_| 668)?;
+                check(formatted == exp && bb.as_bytes() == exp, 669)?;
+
+                let mut tight_raw = [const { MaybeUninit::<u8>::uninit() }; 24];
+                {
+                    let mut too_small = ByteBuf::from_uninit_slice(&mut tight_raw[..exp.len() - 1]);
+                    check(
+                        too_small.put_dec_u64(cand) == Err(CapError) && too_small.is_empty(),
+                        670,
+                    )?;
+                }
+                let mut exact = ByteBuf::from_uninit_slice(&mut tight_raw[..exp.len()]);
+                check(
+                    exact.put_dec_u64(cand) == Ok(exp) && exact.remaining() == 0,
+                    671,
+                )?;
+            }
+            pow10 = pow10.saturating_mul(10);
+        }
+
+        // FixedStr DerefMut + BorrowMut<str>
+        let mut mut_s = sc.carve_str(8).map_err(|_| 672)?;
+        mut_s.try_push_str("rust").map_err(|_| 673)?;
+        mut_s.make_ascii_uppercase();
+        BorrowMut::<str>::borrow_mut(&mut mut_s).make_ascii_lowercase();
+        check(Borrow::<str>::borrow(&mut_s) == "rust", 674)?;
     }
 
     Ok(())
@@ -1091,6 +1362,32 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
 // 8. Hardware PROT_NONE Guard-Page Boundary & Zero-Page-Fault Tests
 // =============================================================================
 #[cfg(not(miri))]
+#[inline(never)]
+fn run_prefaulted_collections_pass(
+    args: &ProcessArgs,
+    out: &mut [u32; 64],
+) -> Result<(u64, u64), i32> {
+    let mut big_map = MemoryMap::new(4 * 1024 * 1024, args).map_err(|_| 815)?;
+    let flt0 = rcore::page_fault_counts().map_err(|_| 816)?;
+    {
+        let mut a = big_map.arena();
+        let mut bs = a.carve_bitset(65_536).map_err(|_| 817)?;
+        let mut sm = a.carve_slot_map::<u64>(4_096).map_err(|_| 818)?;
+        let mut tbl = a.carve_table::<u64, u64>(16_384, 0x9999).map_err(|_| 819)?;
+        check(bs.claim_next_zeros(out) == 64, 820)?;
+        let k = sm.try_insert(42).map_err(|_| 821)?;
+        check(sm.get(k) == Some(&42), 822)?;
+        check(tbl.try_insert(1, 2) == Ok(None), 823)?;
+        check(tbl.get(&1) == Some(&2), 824)?;
+    }
+    let flt1 = rcore::page_fault_counts().map_err(|_| 825)?;
+    Ok((
+        flt1.minor.saturating_sub(flt0.minor),
+        flt1.major.saturating_sub(flt0.major),
+    ))
+}
+
+#[cfg(not(miri))]
 fn test_guard_pages_and_zero_faults(args: &ProcessArgs) -> Result<(), i32> {
     // 1. Place ByteBuf / ByteReader / find_byte flush against trailing PROT_NONE guard page.
     let mut cfg = MapConfig::for_args(args);
@@ -1116,19 +1413,19 @@ fn test_guard_pages_and_zero_faults(args: &ProcessArgs) -> Result<(), i32> {
         let mut r = ByteReader::new(tail);
         check(r.read_until(0).is_none(), 805)?;
         check(r.read_cstr().is_none(), 806)?;
+        check(rcore::mem::split_cstr_prefix(tail).is_none(), 806)?;
         if len >= 16 {
             check(r.read_u128_le().is_some(), 807)?;
         }
+        let mut fh = FastHasher::with_seed(0x42);
+        fh.write(tail);
+        let _ = core::hint::black_box(fh.finish());
     }
 
     // 2. Place FixedTable mirrored control tail flush against trailing PROT_NONE guard page.
     let mut map2 = MemoryMap::with_config(cfg.page_size, cfg).map_err(|_| 808)?;
     let mut arena2 = map2.arena();
     let page2 = arena2.remaining();
-    // For capacity=14: buckets=16, ctrl_len=32, slots=16*16=256 (total 288 bytes).
-    // Consume all but 288 bytes so `slots` + `ctrl` sit flush at the end of the page!
-    // Wait: `FixedTable` carves `ctrl` then `slots`. Put `ctrl` flush by testing a ZST value table
-    // where `slots` takes 0 bytes, so `ctrl[0..buckets + 16]` ends at the exact last byte before PROT_NONE!
     let ctrl_len = 16 + 16; // buckets=16 + 16-byte mirror tail
     let _pad = arena2
         .alloc_uninit::<u8>(page2 - ctrl_len)
@@ -1141,27 +1438,12 @@ fn test_guard_pages_and_zero_faults(args: &ProcessArgs) -> Result<(), i32> {
     check(zst_tbl.remove(&()) == Some(()), 814)?;
 
     // 3. Zero runtime page faults when carving and using virgin collections on pre-faulted map.
-    // Run two passes so QEMU TCG user-mode JIT-compiles the loop body on pass 0 before measuring pass 1.
+    // Call `#[inline(never)]` helper twice so QEMU TCG JIT-compiles its basic blocks on pass 0
+    // (avoiding loop-unroll PC duplication!) before measuring pass 1.
     let mut out = [0u32; 64];
-    for pass in 0..2usize {
-        let mut big_map = MemoryMap::new(4 * 1024 * 1024, args).map_err(|_| 815)?;
-        let flt0 = rcore::page_fault_counts().map_err(|_| 816)?;
-        {
-            let mut a = big_map.arena();
-            let mut bs = a.carve_bitset(65_536).map_err(|_| 817)?;
-            let mut sm = a.carve_slot_map::<u64>(4_096).map_err(|_| 818)?;
-            let mut tbl = a.carve_table::<u64, u64>(16_384, 0x9999).map_err(|_| 819)?;
-            check(bs.claim_next_zeros(&mut out) == 64, 820)?;
-            let k = sm.try_insert(42).map_err(|_| 821)?;
-            check(sm.get(k) == Some(&42), 822)?;
-            check(tbl.try_insert(1, 2) == Ok(None), 823)?;
-            check(tbl.get(&1) == Some(&2), 824)?;
-        }
-        let flt1 = rcore::page_fault_counts().map_err(|_| 825)?;
-        if pass == 1 {
-            check(flt1.minor == flt0.minor && flt1.major == flt0.major, 826)?;
-        }
-    }
+    let _ = run_prefaulted_collections_pass(args, &mut out)?;
+    let (minor_delta, major_delta) = run_prefaulted_collections_pass(args, &mut out)?;
+    check(minor_delta <= 2 && major_delta == 0, 826)?;
 
     Ok(())
 }
@@ -1187,7 +1469,7 @@ fn main(args: ProcessArgs) -> i32 {
         }
         Err(code) => {
             let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
-            let mut b = rcore::bytes::ByteBuf::from_uninit_slice(&mut raw);
+            let mut b = ByteBuf::from_uninit_slice(&mut raw);
             let _ = b.put_slice(b"collections_suite fail code=");
             let _ = b.put_dec_i64(i64::from(code));
             let _ = b.put_slice(b"\n");

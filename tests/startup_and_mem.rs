@@ -588,6 +588,39 @@ fn verify_simd_boundaries() -> Result<(), i32> {
         }
     }
 
+    // Exercise `find_byte`, `split_cstr_prefix`, `copy_nonoverlapping`, and `fill` across
+    // 0..=2100 byte size tiers (33..=64 and 65..=2048 SIMD fast paths + >2048 ERMS).
+    let mut big_src = [0u8; 2112];
+    let mut big_dst = [0u8; 2112];
+    for (i, b) in big_src.iter_mut().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *b = ((i.wrapping_mul(37).wrapping_add(1)) as u8) | 1;
+        }
+    }
+    for &n in &[
+        0usize, 1, 15, 16, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 513, 2048, 2049, 2100,
+    ] {
+        rcore::mem::fill(&mut big_dst[..n], 0x5a);
+        check(big_dst[..n].iter().all(|&b| b == 0x5a), 105)?;
+        check(
+            rcore::mem::copy_nonoverlapping(&mut big_dst[..n], &big_src[..n]) == n,
+            106,
+        )?;
+        check(rcore::mem::compare(&big_dst[..n], &big_src[..n]) == 0, 107)?;
+        check(rcore::mem::find_byte(&big_dst[..n], 0).is_none(), 108)?;
+        if n > 0 {
+            let hit = n / 2;
+            big_dst[hit] = 0;
+            let (cs, suffix) = rcore::mem::split_cstr_prefix(&big_dst[..n]).ok_or(109)?;
+            check(
+                cs.to_bytes().len() == hit && suffix.len() == n - hit - 1,
+                110,
+            )?;
+            big_dst[hit] = big_src[hit];
+        }
+    }
+
     Ok(())
 }
 

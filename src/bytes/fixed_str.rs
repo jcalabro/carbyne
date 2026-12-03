@@ -1,8 +1,9 @@
+use core::borrow::{Borrow, BorrowMut};
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::mem::MaybeUninit;
-use core::ops::Deref;
+use core::ops::{Deref, DerefMut};
 use core::str;
 
 use crate::alloc::{AllocError, Arena};
@@ -102,7 +103,7 @@ impl<'a> FixedStr<'a> {
     pub fn push_str_truncated(&mut self, s: &str) -> usize {
         let mut take = s.len().min(self.remaining());
         while take > 0 && !s.is_char_boundary(take) {
-            take -= 1;
+            take = take.wrapping_sub(1);
         }
         if let Some(prefix) = s.as_bytes().get(..take) {
             self.0.put_slice_partial(prefix)
@@ -184,10 +185,38 @@ impl Deref for FixedStr<'_> {
     }
 }
 
+impl DerefMut for FixedStr<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut str {
+        self.as_mut_str()
+    }
+}
+
 impl AsRef<str> for FixedStr<'_> {
     #[inline]
     fn as_ref(&self) -> &str {
         self.as_str()
+    }
+}
+
+impl AsMut<str> for FixedStr<'_> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut str {
+        self.as_mut_str()
+    }
+}
+
+impl Borrow<str> for FixedStr<'_> {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl BorrowMut<str> for FixedStr<'_> {
+    #[inline]
+    fn borrow_mut(&mut self) -> &mut str {
+        self.as_mut_str()
     }
 }
 

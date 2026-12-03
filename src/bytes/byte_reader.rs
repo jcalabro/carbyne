@@ -1,6 +1,6 @@
 use core::ffi::CStr;
 
-use crate::mem::find_byte;
+use crate::mem::{find_byte, split_cstr_prefix};
 
 /// Zero-copy, bounds-checked, panic-free cursor over an immutable byte slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +215,22 @@ impl<'a> ByteReader<'a> {
         }
     }
 
+    #[inline]
+    pub const fn read_i128_le(&mut self) -> Option<i128> {
+        match self.read_array::<16>() {
+            Some(b) => Some(i128::from_le_bytes(b)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn read_i128_be(&mut self) -> Option<i128> {
+        match self.read_array::<16>() {
+            Some(b) => Some(i128::from_be_bytes(b)),
+            None => None,
+        }
+    }
+
     /// Scans for `delim` via SIMD, returning the slice preceding it and consuming `delim`.
     /// Leaves the cursor unchanged if `delim` is not found.
     #[inline]
@@ -230,9 +246,7 @@ impl<'a> ByteReader<'a> {
     /// Leaves the cursor unchanged if no NUL byte is present.
     #[inline]
     pub fn read_cstr(&mut self) -> Option<&'a CStr> {
-        let pos = find_byte(self.buf, 0)?;
-        let (with_nul, rest) = self.buf.split_at_checked(pos + 1)?;
-        let cstr = CStr::from_bytes_with_nul(with_nul).ok()?;
+        let (cstr, rest) = split_cstr_prefix(self.buf)?;
         self.buf = rest;
         Some(cstr)
     }

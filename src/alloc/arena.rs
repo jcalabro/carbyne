@@ -298,11 +298,8 @@ impl<'a> Arena<'a> {
         let ptr = raw.as_mut_ptr().cast::<T>();
 
         if !was_virgin_zeroed {
-            // Cast to `*mut T` prior to `write_bytes` so LLVM sees `align_of::<T>()`.
-            // SAFETY: `ptr` is aligned to `eff_align >= align_of::<T>()` and uniquely valid for `count` elements.
-            unsafe {
-                ptr::write_bytes(ptr, 0, count);
-            }
+            // SAFETY: `ptr` is uniquely valid for `byte_len` bytes.
+            let _ = unsafe { crate::mem::fill_bytes(ptr.cast::<u8>(), 0, byte_len) };
         }
 
         // SAFETY: `ptr` is aligned to `eff_align >= align_of::<T>()` and `count` elements are zeroed (`T: Zeroable`).

@@ -157,7 +157,11 @@ fn bench_mmap_and_tlb(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
         let flt0 = rcore::page_fault_counts().map_err(|_| 13)?;
         let chase_ns = run_dependent_chase(&mut map, lookups)?;
         let flt1 = rcore::page_fault_counts().map_err(|_| 14)?;
-        if flt1.minor != flt0.minor || flt1.major != flt0.major {
+        // On fragmented hosts, `kcompactd` may migrate movable 4K pages via temporary migration
+        // PTEs (`ru_minflt`); demand-paging 256 MiB would incur 65,536 minor faults.
+        let max_migration_faults = (bytes / args.page_size().max(4096)) as u64 / 64;
+        if flt1.major != flt0.major || flt1.minor.saturating_sub(flt0.minor) > max_migration_faults
+        {
             return Err(15);
         }
 

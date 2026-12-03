@@ -1,6 +1,7 @@
 use core::borrow::Borrow;
 use core::fmt;
 use core::hash::{BuildHasher, Hash, Hasher};
+use core::iter::FusedIterator;
 use core::mem::{self, MaybeUninit};
 use core::ptr;
 
@@ -33,6 +34,22 @@ const fn folded_mul(a: u64, b: u64) -> u64 {
     lo ^ hi
 }
 
+#[inline]
+#[allow(unsafe_code)]
+const unsafe fn read_le_u32(ptr: *const u8) -> u64 {
+    let arr_ptr = ptr.cast::<[u8; 4]>();
+    // SAFETY: Caller guarantees `ptr` is valid for 4 readable bytes (`[u8; 4]` has align 1).
+    u32::from_le_bytes(unsafe { ptr::read(arr_ptr) }) as u64
+}
+
+#[inline]
+#[allow(unsafe_code)]
+const unsafe fn read_le_u64(ptr: *const u8) -> u64 {
+    let arr_ptr = ptr.cast::<[u8; 8]>();
+    // SAFETY: Caller guarantees `ptr` is valid for 8 readable bytes (`[u8; 8]` has align 1).
+    u64::from_le_bytes(unsafe { ptr::read(arr_ptr) })
+}
+
 /// Deterministic, explicitly seeded 64-bit hasher (no `Default` implementation).
 #[derive(Debug, Clone, Copy)]
 pub struct FastHasher {
@@ -42,18 +59,18 @@ pub struct FastHasher {
 impl FastHasher {
     const K1: u64 = 0x9e37_79b9_7f4a_7c15;
     const K2: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K3: u64 = 0x94d0_49bb_1331_11eb;
 
     #[must_use]
     #[inline]
     pub const fn with_seed(seed: u64) -> Self {
-        Self {
-            state: seed ^ Self::K1,
-        }
+        Self { state: seed }
     }
 
     #[inline]
     const fn mix_word(&mut self, word: u64) {
-        self.state = folded_mul(self.state ^ word, Self::K2);
+        let s = self.state.wrapping_add(Self::K1);
+        self.state = s ^ folded_mul(s ^ word, Self::K2);
     }
 }
 
@@ -64,21 +81,80 @@ impl Hasher for FastHasher {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn write(&mut self, bytes: &[u8]) {
-        let mut rest = bytes;
-        while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
-            self.mix_word(u64::from_le_bytes(*chunk));
-            rest = tail;
+        let len = bytes.len();
+        let p = bytes.as_ptr();
+
+        if len <= 16 {
+            let (a, b) = if len >= 9 {
+                // SAFETY: `9 <= len <= 16`, so `[0..8]` is readable.
+                let lo = unsafe { read_le_u64(p) };
+                // SAFETY: `len - 8 < len`.
+                let hi_ptr = unsafe { p.add(len.wrapping_sub(8)) };
+                // SAFETY: `hi_ptr` has 8 readable bytes.
+                let hi = unsafe { read_le_u64(hi_ptr) };
+                (lo, hi)
+            } else if len >= 4 {
+                // SAFETY: `4 <= len <= 8`, so `[0..4]` is readable.
+                let lo = unsafe { read_le_u32(p) };
+                // SAFETY: `len - 4 < len`.
+                let hi_ptr = unsafe { p.add(len.wrapping_sub(4)) };
+                // SAFETY: `hi_ptr` has 4 readable bytes.
+                let hi = unsafe { read_le_u32(hi_ptr) };
+                ((lo << 32) | hi, 0)
+            } else if len > 0 {
+                // SAFETY: `1 <= len <= 3`, so `p` is readable.
+                let b0 = u64::from(unsafe { *p });
+                // SAFETY: `(len >> 1) < len`.
+                let p1 = unsafe { p.add(len >> 1) };
+                // SAFETY: `p1` is readable.
+                let b1 = u64::from(unsafe { *p1 });
+                // SAFETY: `(len - 1) < len`.
+                let p2 = unsafe { p.add(len.wrapping_sub(1)) };
+                // SAFETY: `p2` is readable.
+                let b2 = u64::from(unsafe { *p2 });
+                ((b0 << 16) | (b1 << 8) | b2, 0)
+            } else {
+                (0, 0)
+            };
+
+            let s = self
+                .state
+                .wrapping_add(Self::K1)
+                .wrapping_add((len as u64).wrapping_mul(Self::K3));
+            self.state = s ^ folded_mul(s ^ a, Self::K2 ^ b);
+            return;
         }
-        if !rest.is_empty() {
-            let mut tail_word = (rest.len() as u64) << 56;
-            let mut shift = 0u32;
-            for &b in rest {
-                tail_word |= u64::from(b) << shift;
-                shift += 8;
-            }
-            self.mix_word(tail_word);
+
+        let mut acc = self
+            .state
+            .wrapping_add(Self::K1)
+            .wrapping_add((len as u64).wrapping_mul(Self::K3));
+        let mut cur = p;
+        let mut rem = len;
+        while rem > 16 {
+            // SAFETY: `rem > 16` readable bytes remain starting at `cur`.
+            let a = unsafe { read_le_u64(cur) };
+            // SAFETY: `cur + 8` is in bounds of `bytes`.
+            let cur_hi = unsafe { cur.add(8) };
+            // SAFETY: `cur_hi[..8]` is within `bytes`.
+            let b = unsafe { read_le_u64(cur_hi) };
+            acc = folded_mul(acc ^ a, Self::K2 ^ b) ^ Self::K3;
+            // SAFETY: `cur + 16` is in bounds of `bytes`.
+            cur = unsafe { cur.add(16) };
+            rem = rem.wrapping_sub(16);
         }
+
+        // SAFETY: `len > 16`, so `len - 16` is in bounds.
+        let tail_lo_ptr = unsafe { p.add(len.wrapping_sub(16)) };
+        // SAFETY: `[len-16..len-8]` is readable.
+        let tail_lo = unsafe { read_le_u64(tail_lo_ptr) };
+        // SAFETY: `len - 8` is in bounds.
+        let tail_hi_ptr = unsafe { p.add(len.wrapping_sub(8)) };
+        // SAFETY: `[len-8..len]` is readable.
+        let tail_hi = unsafe { read_le_u64(tail_hi_ptr) };
+        self.state = acc ^ folded_mul(acc ^ tail_lo, Self::K3 ^ tail_hi);
     }
 
     #[inline]
@@ -106,13 +182,43 @@ impl Hasher for FastHasher {
         #[allow(clippy::cast_possible_truncation)]
         let lo = i as u64;
         let hi = (i >> 64) as u64;
-        self.mix_word(lo);
-        self.mix_word(hi);
+        let s = self.state.wrapping_add(Self::K1);
+        self.state = s ^ folded_mul(s ^ lo, Self::K2 ^ hi);
     }
 
     #[inline]
     fn write_usize(&mut self, i: usize) {
         self.mix_word(i as u64);
+    }
+
+    #[inline]
+    fn write_i8(&mut self, i: i8) {
+        self.write_u8(i.cast_unsigned());
+    }
+
+    #[inline]
+    fn write_i16(&mut self, i: i16) {
+        self.write_u16(i.cast_unsigned());
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i.cast_unsigned());
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i.cast_unsigned());
+    }
+
+    #[inline]
+    fn write_i128(&mut self, i: i128) {
+        self.write_u128(i.cast_unsigned());
+    }
+
+    #[inline]
+    fn write_isize(&mut self, i: isize) {
+        self.write_usize(i.cast_unsigned());
     }
 }
 
@@ -164,7 +270,7 @@ mod group {
 
     impl BitMask {
         #[inline]
-        pub(super) const fn any_bit_set(self) -> bool {
+        pub(super) const fn any_bit_set(&self) -> bool {
             self.0 != 0
         }
 
@@ -178,13 +284,23 @@ mod group {
         }
 
         #[inline]
-        pub(super) const fn leading_zeros(self) -> usize {
-            self.0.leading_zeros() as usize
+        #[allow(clippy::cast_lossless)]
+        pub(super) const fn leading_zeros(&self) -> usize {
+            if self.0 == 0 {
+                16
+            } else {
+                (self.0 as u32).leading_zeros() as usize - 16
+            }
         }
 
         #[inline]
-        pub(super) const fn trailing_zeros(self) -> usize {
-            self.0.trailing_zeros() as usize
+        #[allow(clippy::cast_lossless)]
+        pub(super) const fn trailing_zeros(&self) -> usize {
+            if self.0 == 0 {
+                16
+            } else {
+                (self.0 as u32).trailing_zeros() as usize
+            }
         }
     }
 
@@ -250,7 +366,7 @@ mod group {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod group {
     use core::arch::aarch64::{
-        uint8x16_t, vceqq_u8, vceqzq_u8, vcltzq_s8, vdupq_n_u8, vget_lane_u64, vld1q_u8,
+        uint8x16_t, vceqq_u8, vceqzq_u8, vcgezq_s8, vdupq_n_u8, vget_lane_u64, vld1q_u8,
         vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_u16_u8, vshrn_n_u16,
     };
 
@@ -265,7 +381,7 @@ mod group {
 
     impl BitMask {
         #[inline]
-        pub(super) const fn any_bit_set(self) -> bool {
+        pub(super) const fn any_bit_set(&self) -> bool {
             self.0 != 0
         }
 
@@ -279,12 +395,12 @@ mod group {
         }
 
         #[inline]
-        pub(super) const fn leading_zeros(self) -> usize {
+        pub(super) const fn leading_zeros(&self) -> usize {
             self.0.leading_zeros() as usize / BITMASK_STRIDE
         }
 
         #[inline]
-        pub(super) const fn trailing_zeros(self) -> usize {
+        pub(super) const fn trailing_zeros(&self) -> usize {
             self.0.trailing_zeros() as usize / BITMASK_STRIDE
         }
     }
@@ -348,13 +464,12 @@ mod group {
         #[inline]
         #[allow(unsafe_code)]
         pub(super) fn match_empty_or_deleted(self) -> BitMask {
-            // Occupied bytes have MSB = 1 (negative as `i8`); invert for empty/tombstone.
+            // Empty (`0x00`) and tombstone (`0x01`) have MSB = 0 (`>= 0` as `i8`).
             // SAFETY: Pure AdvSIMD register op.
             let signed = unsafe { vreinterpretq_s8_u8(self.0) };
             // SAFETY: Pure AdvSIMD register op.
-            let occupied_cmp = unsafe { vcltzq_s8(signed) };
-            let occupied = narrow_mask(occupied_cmp);
-            BitMask(occupied.0 ^ BITMASK_MASK)
+            let avail_cmp = unsafe { vcgezq_s8(signed) };
+            narrow_mask(avail_cmp)
         }
     }
 }
@@ -374,7 +489,7 @@ mod group {
 
     impl BitMask {
         #[inline]
-        pub(super) const fn any_bit_set(self) -> bool {
+        pub(super) const fn any_bit_set(&self) -> bool {
             self.0 != 0
         }
 
@@ -388,13 +503,23 @@ mod group {
         }
 
         #[inline]
-        pub(super) const fn leading_zeros(self) -> usize {
-            self.0.leading_zeros() as usize
+        #[allow(clippy::cast_lossless)]
+        pub(super) const fn leading_zeros(&self) -> usize {
+            if self.0 == 0 {
+                16
+            } else {
+                (self.0 as u32).leading_zeros() as usize - 16
+            }
         }
 
         #[inline]
-        pub(super) const fn trailing_zeros(self) -> usize {
-            self.0.trailing_zeros() as usize
+        #[allow(clippy::cast_lossless)]
+        pub(super) const fn trailing_zeros(&self) -> usize {
+            if self.0 == 0 {
+                16
+            } else {
+                (self.0 as u32).trailing_zeros() as usize
+            }
         }
     }
 
@@ -481,8 +606,16 @@ impl<K, V, S> fmt::Debug for FixedTable<'_, K, V, S> {
 }
 
 impl<K, V, S> Drop for FixedTable<'_, K, V, S> {
+    #[inline]
     fn drop(&mut self) {
-        self.clear();
+        #[cfg(miri)]
+        {
+            self.drop_entries_in_place();
+        }
+        #[cfg(not(miri))]
+        if mem::needs_drop::<(K, V)>() {
+            self.drop_entries_in_place();
+        }
     }
 }
 
@@ -566,7 +699,7 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
     #[must_use]
     #[inline]
     pub const fn remaining(&self) -> usize {
-        self.max_entries - self.len
+        self.max_entries.wrapping_sub(self.len)
     }
 
     #[must_use]
@@ -595,31 +728,68 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
             return;
         }
 
+        let max_load = max_load_for_buckets(buckets);
+        if self.len == 0 && self.growth_left == max_load {
+            return;
+        }
+
+        let had_tombstones = self.len.wrapping_add(self.growth_left) != max_load;
         if self.len > 0 {
-            let mut i = 0usize;
-            while i < buckets {
-                // SAFETY: `i < buckets < self.ctrl.len()`.
-                let c_ptr = unsafe { self.ctrl.as_ptr().add(i) };
-                // SAFETY: `c_ptr` is within `self.ctrl`.
-                let c = unsafe { *c_ptr };
-                if is_occupied(c) {
-                    // SAFETY: `i < buckets == self.slots.len()`.
-                    let slot = unsafe { self.slots.as_mut_ptr().add(i) };
-                    if mem::needs_drop::<(K, V)>() {
-                        // SAFETY: Occupied control byte guarantees `slots[i]` is initialized.
-                        unsafe {
-                            ptr::drop_in_place(slot.cast::<(K, V)>());
-                        }
-                    }
-                    Self::poison_slot(slot);
-                }
-                i += 1;
+            #[cfg(miri)]
+            {
+                self.drop_entries_in_place();
+            }
+            #[cfg(not(miri))]
+            if mem::needs_drop::<(K, V)>() {
+                self.drop_entries_in_place();
+            } else {
+                self.len = 0;
+                crate::mem::fill(self.ctrl, i32::from(CTRL_EMPTY));
+                self.growth_left = max_load;
+                return;
             }
         }
 
-        self.ctrl.fill(CTRL_EMPTY);
-        self.len = 0;
-        self.growth_left = max_load_for_buckets(buckets);
+        if had_tombstones {
+            crate::mem::fill(self.ctrl, i32::from(CTRL_EMPTY));
+        }
+        self.growth_left = max_load;
+    }
+
+    #[allow(unsafe_code)]
+    fn drop_entries_in_place(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let buckets = self.slots.len();
+        let mut i = 0usize;
+        while i < buckets {
+            // SAFETY: `i < buckets < self.ctrl.len()`.
+            let c_ptr = unsafe { self.ctrl.as_ptr().add(i) };
+            // SAFETY: `c_ptr` is within `self.ctrl`.
+            let c = unsafe { *c_ptr };
+            if is_occupied(c) {
+                // Mark `CTRL_EMPTY` and decrement `len` prior to `drop_in_place` so an
+                // unwinding destructor cannot double-drop this bucket.
+                self.set_ctrl(i, CTRL_EMPTY);
+                self.len = self.len.wrapping_sub(1);
+
+                // SAFETY: `i < buckets == self.slots.len()`.
+                let slot = unsafe { self.slots.as_mut_ptr().add(i) };
+                if mem::needs_drop::<(K, V)>() {
+                    // SAFETY: Occupied control byte guaranteed `slots[i]` was initialized.
+                    unsafe {
+                        ptr::drop_in_place(slot.cast::<(K, V)>());
+                    }
+                }
+                Self::poison_slot(slot);
+
+                if self.len == 0 {
+                    break;
+                }
+            }
+            i = i.wrapping_add(1);
+        }
     }
 
     #[must_use]
@@ -759,17 +929,55 @@ where
         let hash = self.hash_key(&key);
         let tag = h2_tag(hash);
         let mask = self.bucket_mask;
+        let pos = hash_h1(hash) & mask;
+        let grp = self.load_group(pos);
 
-        // First probe for an existing key while recording the first available slot.
-        let mut pos = hash_h1(hash) & mask;
+        // Single-group fast path: home group has no tag collision, at least one `EMPTY` terminator,
+        // and spare entry + load-factor budget.
+        if !grp.match_byte(tag).any_bit_set()
+            && grp.match_empty().any_bit_set()
+            && self.len < self.max_entries
+            && self.growth_left > 0
+        {
+            let avail_bit = grp.match_empty_or_deleted().trailing_zeros();
+            let insert_idx = pos.wrapping_add(avail_bit) & mask;
+            // SAFETY: `insert_idx < buckets < self.ctrl.len()`.
+            let old_ptr = unsafe { self.ctrl.as_ptr().add(insert_idx) };
+            // SAFETY: `old_ptr` is within `self.ctrl`.
+            if unsafe { *old_ptr } == CTRL_EMPTY {
+                self.growth_left = self.growth_left.wrapping_sub(1);
+            }
+            self.set_ctrl(insert_idx, tag);
+            // SAFETY: `insert_idx < buckets == self.slots.len()`.
+            let slot = unsafe { self.slots.as_mut_ptr().add(insert_idx) };
+            // SAFETY: `slot` is uninitialized and within `self.slots`.
+            let _ = unsafe { (*slot).write((key, value)) };
+            self.len = self.len.wrapping_add(1);
+            return Ok(None);
+        }
+
+        self.try_insert_slow(hash, tag, pos, key, value)
+    }
+
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    fn try_insert_slow(
+        &mut self,
+        hash: u64,
+        tag: u8,
+        mut pos: usize,
+        key: K,
+        value: V,
+    ) -> Result<Option<V>, FullError<(K, V)>> {
+        let mask = self.bucket_mask;
         let mut stride = 0usize;
-        let mut first_avail: Option<usize> = None;
+        let mut first_avail = usize::MAX;
 
         loop {
             let grp = self.load_group(pos);
 
             for bit in grp.match_byte(tag) {
-                let idx = (pos + bit) & mask;
+                let idx = pos.wrapping_add(bit) & mask;
                 // SAFETY: `idx < buckets == self.slots.len()`.
                 let slot = unsafe { self.slots.as_mut_ptr().add(idx) };
                 // SAFETY: `tag` has MSB=1 so `slots[idx]` is initialized.
@@ -780,56 +988,59 @@ where
                 }
             }
 
-            if first_avail.is_none()
+            if first_avail == usize::MAX
                 && let Some(bit) = grp.match_empty_or_deleted().lowest_set_bit()
             {
-                first_avail = Some((pos + bit) & mask);
+                first_avail = pos.wrapping_add(bit) & mask;
             }
 
             if grp.match_empty().any_bit_set() {
                 break;
             }
 
-            stride += GROUP_WIDTH;
-            pos = (pos + stride) & mask;
+            stride = stride.wrapping_add(GROUP_WIDTH);
+            pos = pos.wrapping_add(stride) & mask;
         }
 
         if self.len == self.max_entries {
             return Err(FullError((key, value)));
         }
 
-        let insert_idx = if let Some(idx) = first_avail {
-            // SAFETY: `idx < buckets < self.ctrl.len()`.
-            let old_ptr = unsafe { self.ctrl.as_ptr().add(idx) };
+        let insert_idx = if first_avail == usize::MAX {
+            self.rehash_and_claim_slot(hash)
+        } else {
+            // SAFETY: `first_avail < buckets < self.ctrl.len()`.
+            let old_ptr = unsafe { self.ctrl.as_ptr().add(first_avail) };
             // SAFETY: `old_ptr` is within `self.ctrl`.
             let old_ctrl = unsafe { *old_ptr };
-            if old_ctrl == CTRL_EMPTY && self.growth_left == 0 {
-                self.rehash_in_place();
-                self.find_insert_slot(hash)
+            if old_ctrl == CTRL_EMPTY {
+                if self.growth_left == 0 {
+                    self.rehash_and_claim_slot(hash)
+                } else {
+                    self.growth_left = self.growth_left.wrapping_sub(1);
+                    first_avail
+                }
             } else {
-                idx
+                first_avail
             }
-        } else {
-            self.rehash_in_place();
-            self.find_insert_slot(hash)
         };
-
-        // SAFETY: `insert_idx < buckets < self.ctrl.len()`.
-        let prev_ptr = unsafe { self.ctrl.as_ptr().add(insert_idx) };
-        // SAFETY: `prev_ptr` is within `self.ctrl`.
-        let prev_ctrl = unsafe { *prev_ptr };
-        if prev_ctrl == CTRL_EMPTY {
-            self.growth_left -= 1;
-        }
 
         self.set_ctrl(insert_idx, tag);
         // SAFETY: `insert_idx < buckets == self.slots.len()`.
         let slot = unsafe { self.slots.as_mut_ptr().add(insert_idx) };
         // SAFETY: `slot` is uninitialized and within `self.slots`.
         let _ = unsafe { (*slot).write((key, value)) };
-        self.len += 1;
+        self.len = self.len.wrapping_add(1);
 
         Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rehash_and_claim_slot(&mut self, hash: u64) -> usize {
+        self.rehash_in_place();
+        self.growth_left = self.growth_left.wrapping_sub(1);
+        self.find_insert_slot(hash)
     }
 
     /// Removes `key` from the table and returns its value, or `None` if absent.
@@ -847,13 +1058,19 @@ where
         // that no probe group could have skipped past `idx`, revert directly to `CTRL_EMPTY`.
         let before = idx.wrapping_sub(GROUP_WIDTH) & mask;
         let empty_before = self.load_group(before).match_empty();
-        let empty_after = self.load_group(idx).match_empty();
-
-        let was_never_full =
-            (empty_before.leading_zeros() + empty_after.trailing_zeros()) < GROUP_WIDTH;
+        let was_never_full = if empty_before.any_bit_set() {
+            let empty_after = self.load_group(idx).match_empty();
+            empty_after.any_bit_set()
+                && empty_before
+                    .leading_zeros()
+                    .wrapping_add(empty_after.trailing_zeros())
+                    < GROUP_WIDTH
+        } else {
+            false
+        };
         if was_never_full {
             self.set_ctrl(idx, CTRL_EMPTY);
-            self.growth_left += 1;
+            self.growth_left = self.growth_left.wrapping_add(1);
         } else {
             self.set_ctrl(idx, CTRL_TOMBSTONE);
         }
@@ -863,7 +1080,7 @@ where
         // SAFETY: `find_index` proved `slots[idx]` was occupied; we move `(K, V)` out.
         let (_k, v) = unsafe { ptr::read(slot.cast::<(K, V)>()) };
         Self::poison_slot(slot);
-        self.len -= 1;
+        self.len = self.len.wrapping_sub(1);
 
         Some(v)
     }
@@ -894,7 +1111,7 @@ where
             unsafe {
                 *p = next;
             }
-            i += 1;
+            i = i.wrapping_add(1);
         }
 
         // Mirror `ctrl[0..GROUP_WIDTH]` to `ctrl[buckets..buckets + GROUP_WIDTH]`.
@@ -905,12 +1122,12 @@ where
             // SAFETY: `src` is within `self.ctrl`.
             let b = unsafe { *src };
             // SAFETY: `buckets + m < self.ctrl.len()`.
-            let dst = unsafe { self.ctrl.as_mut_ptr().add(buckets + m) };
+            let dst = unsafe { self.ctrl.as_mut_ptr().add(buckets.wrapping_add(m)) };
             // SAFETY: `dst` is within `self.ctrl`.
             unsafe {
                 *dst = b;
             }
-            m += 1;
+            m = m.wrapping_add(1);
         }
 
         // Pass 2: Relocate every `CTRL_TOMBSTONE` entry to its optimal probe group.
@@ -920,7 +1137,7 @@ where
             let cur_ptr = unsafe { self.ctrl.as_ptr().add(idx) };
             // SAFETY: `cur_ptr` is within `self.ctrl`.
             if unsafe { *cur_ptr } != CTRL_TOMBSTONE {
-                idx += 1;
+                idx = idx.wrapping_add(1);
                 continue;
             }
 
@@ -968,10 +1185,10 @@ where
                 }
             }
 
-            idx += 1;
+            idx = idx.wrapping_add(1);
         }
 
-        self.growth_left = max_load_for_buckets(buckets) - self.len;
+        self.growth_left = max_load_for_buckets(buckets).wrapping_sub(self.len);
     }
 
     #[inline]
@@ -995,7 +1212,7 @@ where
             let grp = self.load_group(pos);
 
             for bit in grp.match_byte(tag) {
-                let idx = (pos + bit) & mask;
+                let idx = pos.wrapping_add(bit) & mask;
                 // SAFETY: `idx < buckets == self.slots.len()`.
                 let slot = unsafe { self.slots.as_ptr().add(idx) };
                 // SAFETY: `tag` has MSB=1 so `slots[idx]` is initialized.
@@ -1009,8 +1226,8 @@ where
                 return None;
             }
 
-            stride += GROUP_WIDTH;
-            pos = (pos + stride) & mask;
+            stride = stride.wrapping_add(GROUP_WIDTH);
+            pos = pos.wrapping_add(stride) & mask;
         }
     }
 
@@ -1024,10 +1241,10 @@ where
         loop {
             let grp = self.load_group(pos);
             if let Some(bit) = grp.match_empty_or_deleted().lowest_set_bit() {
-                return (pos + bit) & mask;
+                return pos.wrapping_add(bit) & mask;
             }
-            stride += GROUP_WIDTH;
-            pos = (pos + stride) & mask;
+            stride = stride.wrapping_add(GROUP_WIDTH);
+            pos = pos.wrapping_add(stride) & mask;
         }
     }
 }
@@ -1057,7 +1274,7 @@ impl<'a, K, V> Iterator for FixedTableIter<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         while self.idx < self.buckets {
             let i = self.idx;
-            self.idx = i + 1;
+            self.idx = i.wrapping_add(1);
             // SAFETY: `i < self.buckets < self.ctrl.len()`.
             let c_ptr = unsafe { self.ctrl.as_ptr().add(i) };
             // SAFETY: `c_ptr` is within `self.ctrl`.
@@ -1067,7 +1284,7 @@ impl<'a, K, V> Iterator for FixedTableIter<'a, K, V> {
                 let slot = unsafe { self.slots.as_ptr().add(i) };
                 // SAFETY: Occupied control byte guarantees `slots[i]` is initialized.
                 let (k, v) = unsafe { &*slot.cast::<(K, V)>() };
-                self.remaining -= 1;
+                self.remaining = self.remaining.wrapping_sub(1);
                 return Some((k, v));
             }
         }
@@ -1081,6 +1298,7 @@ impl<'a, K, V> Iterator for FixedTableIter<'a, K, V> {
 }
 
 impl<K, V> ExactSizeIterator for FixedTableIter<'_, K, V> {}
+impl<K, V> FusedIterator for FixedTableIter<'_, K, V> {}
 
 /// Iterator over `(&K, &mut V)` entries in a [`FixedTable`].
 pub struct FixedTableIterMut<'a, K, V> {
@@ -1107,7 +1325,7 @@ impl<'a, K, V> Iterator for FixedTableIterMut<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         while self.idx < self.buckets {
             let i = self.idx;
-            self.idx = i + 1;
+            self.idx = i.wrapping_add(1);
             // SAFETY: `i < self.buckets < self.ctrl.len()`.
             let c_ptr = unsafe { self.ctrl.as_ptr().add(i) };
             // SAFETY: `c_ptr` is within `self.ctrl`.
@@ -1117,7 +1335,7 @@ impl<'a, K, V> Iterator for FixedTableIterMut<'a, K, V> {
                 let slot = unsafe { self.slots.as_mut_ptr().add(i) };
                 // SAFETY: Occupied control byte guarantees `slots[i]` is initialized.
                 let (k, v) = unsafe { &mut *slot.cast::<(K, V)>() };
-                self.remaining -= 1;
+                self.remaining = self.remaining.wrapping_sub(1);
                 return Some((&*k, v));
             }
         }
@@ -1131,6 +1349,7 @@ impl<'a, K, V> Iterator for FixedTableIterMut<'a, K, V> {
 }
 
 impl<K, V> ExactSizeIterator for FixedTableIterMut<'_, K, V> {}
+impl<K, V> FusedIterator for FixedTableIterMut<'_, K, V> {}
 
 impl<'b, K, V, S> IntoIterator for &'b FixedTable<'_, K, V, S> {
     type Item = (&'b K, &'b V);

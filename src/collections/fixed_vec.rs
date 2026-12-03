@@ -1,4 +1,7 @@
+use core::borrow::{Borrow, BorrowMut};
+use core::cmp::Ordering;
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use core::mem::{self, ManuallyDrop, MaybeUninit};
 use core::ops::{Deref, DerefMut};
 use core::ptr;
@@ -24,9 +27,16 @@ impl<T: fmt::Debug> fmt::Debug for FixedVec<'_, T> {
 }
 
 impl<T> Drop for FixedVec<'_, T> {
-    #[allow(unsafe_code)]
+    #[inline]
     fn drop(&mut self) {
-        self.clear();
+        #[cfg(miri)]
+        {
+            self.clear();
+        }
+        #[cfg(not(miri))]
+        if mem::needs_drop::<T>() {
+            self.clear();
+        }
     }
 }
 
@@ -60,7 +70,7 @@ impl<'a, T> FixedVec<'a, T> {
     #[must_use]
     #[inline]
     pub const fn remaining(&self) -> usize {
-        self.buf.len() - self.len
+        self.buf.len().wrapping_sub(self.len)
     }
 
     #[must_use]
@@ -98,7 +108,7 @@ impl<'a, T> FixedVec<'a, T> {
     #[inline]
     #[allow(unsafe_code)]
     pub const fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
-        let rem = self.buf.len() - self.len;
+        let rem = self.buf.len().wrapping_sub(self.len);
         // SAFETY: `self.len <= self.buf.len()`.
         let ptr = unsafe { self.buf.as_mut_ptr().add(self.len) };
         // SAFETY: `[ptr..ptr + rem]` is the disjoint tail of `self.buf`.
@@ -130,7 +140,7 @@ impl<'a, T> FixedVec<'a, T> {
         let slot = unsafe { self.buf.as_mut_ptr().add(idx) };
         // SAFETY: `slot` is valid and aligned for `MaybeUninit<T>`.
         let written = unsafe { (*slot).write(value) };
-        self.len = idx + 1;
+        self.len = idx.wrapping_add(1);
         Ok(written)
     }
 
@@ -142,7 +152,7 @@ impl<'a, T> FixedVec<'a, T> {
             return None;
         }
 
-        let idx = self.len - 1;
+        let idx = self.len.wrapping_sub(1);
         self.len = idx;
         // SAFETY: `idx < self.buf.len()` and was initialized.
         let slot = unsafe { self.buf.as_mut_ptr().add(idx) };
@@ -161,7 +171,7 @@ impl<'a, T> FixedVec<'a, T> {
             return None;
         }
 
-        let last = self.len - 1;
+        let last = self.len.wrapping_sub(1);
         self.len = last;
         let base = self.buf.as_mut_ptr();
         // SAFETY: `index <= last < self.buf.len()`.
@@ -189,7 +199,7 @@ impl<'a, T> FixedVec<'a, T> {
             return None;
         }
 
-        let new_len = self.len - 1;
+        let new_len = self.len.wrapping_sub(1);
         self.len = new_len;
         let base = self.buf.as_mut_ptr();
         // SAFETY: `index < old_len <= self.buf.len()`.
@@ -197,10 +207,10 @@ impl<'a, T> FixedVec<'a, T> {
         // SAFETY: `hole` holds an initialized `T`.
         let removed = unsafe { ptr::read(hole.cast::<T>()) };
 
-        let shift = new_len - index;
+        let shift = new_len.wrapping_sub(index);
         if shift > 0 {
             // SAFETY: `index + 1 <= old_len <= self.buf.len()`.
-            let src = unsafe { base.add(index + 1) };
+            let src = unsafe { base.add(index.wrapping_add(1)) };
             // SAFETY: Overlapping shift of `shift` initialized slots within `self.buf`.
             unsafe {
                 ptr::copy(src, hole, shift);
@@ -220,7 +230,7 @@ impl<'a, T> FixedVec<'a, T> {
             return;
         }
 
-        let drop_count = self.len - new_len;
+        let drop_count = self.len.wrapping_sub(new_len);
         self.len = new_len;
         // SAFETY: `new_len < old_len <= self.buf.len()`.
         let tail_uninit = unsafe { self.buf.as_mut_ptr().add(new_len) };
@@ -251,13 +261,20 @@ impl<'a, T> FixedVec<'a, T> {
     {
         let n = src.len().min(self.remaining());
         if n > 0 {
-            // SAFETY: `self.len + n <= self.buf.len()`.
-            let dst = unsafe { self.buf.as_mut_ptr().add(self.len) }.cast::<T>();
-            // SAFETY: `src` and `self.buf` are disjoint valid buffers of at least `n` elements.
-            unsafe {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
+            let start = self.len;
+            if size_of::<T>() > 0 {
+                // SAFETY: `start + n <= self.buf.len()`.
+                let dst = unsafe { self.buf.as_mut_ptr().add(start) }.cast::<u8>();
+                // SAFETY: `src` and `self.buf` are disjoint valid buffers of at least `n * size_of::<T>()` bytes.
+                let _ = unsafe {
+                    crate::mem::copy_nonoverlapping_bytes(
+                        dst,
+                        src.as_ptr().cast::<u8>(),
+                        n.wrapping_mul(size_of::<T>()),
+                    )
+                };
             }
-            self.len += n;
+            self.len = start.wrapping_add(n);
         }
         n
     }
@@ -265,7 +282,7 @@ impl<'a, T> FixedVec<'a, T> {
     /// All-or-nothing batch append of `src`, returning the newly appended mutable slice.
     #[inline]
     #[allow(unsafe_code)]
-    pub const fn try_extend_copied(&mut self, src: &[T]) -> Result<&mut [T], CapError>
+    pub fn try_extend_copied(&mut self, src: &[T]) -> Result<&mut [T], CapError>
     where
         T: Copy,
     {
@@ -278,21 +295,58 @@ impl<'a, T> FixedVec<'a, T> {
         // SAFETY: `start + n <= self.buf.len()`.
         let dst = unsafe { self.buf.as_mut_ptr().add(start) }.cast::<T>();
         if n > 0 {
-            // SAFETY: `src` and `self.buf` are disjoint valid buffers of at least `n` elements.
-            unsafe {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
+            if size_of::<T>() > 0 {
+                // SAFETY: `src` and `self.buf` are disjoint valid buffers of at least `n * size_of::<T>()` bytes.
+                let _ = unsafe {
+                    crate::mem::copy_nonoverlapping_bytes(
+                        dst.cast::<u8>(),
+                        src.as_ptr().cast::<u8>(),
+                        n.wrapping_mul(size_of::<T>()),
+                    )
+                };
             }
-            self.len = start + n;
+            self.len = start.wrapping_add(n);
         }
 
         // SAFETY: `dst[..n]` is now initialized within `self.buf`.
         Ok(unsafe { slice::from_raw_parts_mut(dst, n) })
     }
 
+    /// All-or-nothing append of a fixed-size array `items`, returning the appended array reference.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub const fn try_extend_array<const N: usize>(
+        &mut self,
+        items: [T; N],
+    ) -> Result<&mut [T; N], CapError>
+    where
+        T: Copy,
+    {
+        if N > self.remaining() {
+            return Err(CapError);
+        }
+
+        let start = self.len;
+        // SAFETY: `start + N <= self.buf.len()`.
+        let dst = unsafe { self.buf.as_mut_ptr().add(start) }.cast::<[T; N]>();
+        if N > 0 {
+            if size_of::<T>() > 0 {
+                // SAFETY: `dst` is valid and aligned for `[T; N]`.
+                unsafe {
+                    ptr::write(dst, items);
+                }
+            }
+            self.len = start.wrapping_add(N);
+        }
+
+        // SAFETY: `dst` is now initialized within `self.buf`.
+        Ok(unsafe { &mut *dst })
+    }
+
     /// All-or-nothing batch append of `count` zeroed elements.
     #[inline]
     #[allow(unsafe_code)]
-    pub const fn try_extend_zeroed(&mut self, count: usize) -> Result<&mut [T], CapError>
+    pub fn try_extend_zeroed(&mut self, count: usize) -> Result<&mut [T], CapError>
     where
         T: Zeroable,
     {
@@ -304,11 +358,13 @@ impl<'a, T> FixedVec<'a, T> {
         // SAFETY: `start + count <= self.buf.len()`.
         let dst = unsafe { self.buf.as_mut_ptr().add(start) }.cast::<T>();
         if count > 0 {
-            // SAFETY: `dst` is uniquely valid and aligned for `count` elements of `T: Zeroable`.
-            unsafe {
-                ptr::write_bytes(dst, 0, count);
+            if size_of::<T>() > 0 {
+                // SAFETY: `dst` is uniquely valid for `count * size_of::<T>()` bytes.
+                let _ = unsafe {
+                    crate::mem::fill_bytes(dst.cast::<u8>(), 0, count.wrapping_mul(size_of::<T>()))
+                };
             }
-            self.len = start + count;
+            self.len = start.wrapping_add(count);
         }
 
         // SAFETY: `dst[..count]` is now zero-initialized (`T: Zeroable`).
@@ -359,13 +415,13 @@ impl<'a, T> FixedVec<'a, T> {
             unsafe {
                 ptr::write(dst, val);
             }
-            i += 1;
+            i = i.wrapping_add(1);
             guard.written = i;
         }
 
         let final_ptr = guard.ptr;
         mem::forget(guard);
-        self.len = start + count;
+        self.len = start.wrapping_add(count);
 
         // SAFETY: `final_ptr[..count]` is fully initialized within `self.buf`.
         Ok(unsafe { slice::from_raw_parts_mut(final_ptr, count) })
@@ -377,40 +433,78 @@ impl<'a, T> FixedVec<'a, T> {
     where
         F: FnMut(&mut T) -> bool,
     {
-        let old_len = self.len;
-        let base = self.buf.as_mut_ptr();
-        let mut write = 0usize;
-        let mut read = 0usize;
+        struct RetainGuard<T> {
+            buf_ptr: *mut MaybeUninit<T>,
+            len_ptr: *mut usize,
+            old_len: usize,
+            read: usize,
+            write: usize,
+        }
 
-        while read < old_len {
-            // SAFETY: `read < old_len <= self.buf.len()`.
-            let src = unsafe { base.add(read) };
-            // SAFETY: `src` is initialized.
+        impl<T> Drop for RetainGuard<T> {
+            fn drop(&mut self) {
+                let unvisited = self.old_len.wrapping_sub(self.read);
+                let base = self.buf_ptr;
+                if unvisited > 0 && self.write != self.read {
+                    // SAFETY: `self.read + unvisited == self.old_len <= capacity`.
+                    let src = unsafe { base.add(self.read) };
+                    // SAFETY: `self.write < self.read`, so `self.write + unvisited < self.old_len`.
+                    let dst = unsafe { base.add(self.write) };
+                    // SAFETY: Shifts unvisited initialized items into the compacted prefix on unwind.
+                    unsafe {
+                        ptr::copy(src, dst, unvisited);
+                    }
+                }
+                let final_len = self.write.wrapping_add(unvisited);
+                // SAFETY: `self.len_ptr` points to `FixedVec::len` for the duration of `retain`.
+                unsafe {
+                    *self.len_ptr = final_len;
+                }
+                if final_len < self.old_len {
+                    // SAFETY: `final_len < self.old_len <= capacity`.
+                    let tail = unsafe { base.add(final_len) };
+                    FixedVec::poison_range(tail, self.old_len.wrapping_sub(final_len));
+                }
+            }
+        }
+
+        let old_len = self.len;
+        self.len = 0;
+        let mut guard = RetainGuard {
+            buf_ptr: self.buf.as_mut_ptr(),
+            len_ptr: &raw mut self.len,
+            old_len,
+            read: 0,
+            write: 0,
+        };
+
+        while guard.read < old_len {
+            let cur_read = guard.read;
+            // SAFETY: `cur_read < old_len <= capacity`.
+            let src = unsafe { guard.buf_ptr.add(cur_read) };
+            // SAFETY: `src` holds an unvisited initialized `T`. If `keep` unwinds here,
+            // `guard.read == cur_read` so `RetainGuard::drop` preserves `src..old_len`.
             let should_keep = keep(unsafe { &mut *src.cast::<T>() });
+            guard.read = cur_read.wrapping_add(1);
+
             if should_keep {
-                if write != read {
-                    // SAFETY: `write < read < old_len`.
-                    let dst = unsafe { base.add(write) };
-                    // SAFETY: `src` and `dst` are disjoint; moves initialized `T` to `dst`.
+                let cur_write = guard.write;
+                if cur_write != cur_read {
+                    // SAFETY: `cur_write < cur_read < old_len`.
+                    let dst = unsafe { guard.buf_ptr.add(cur_write) };
+                    // SAFETY: `src` and `dst` are disjoint and share `guard.buf_ptr` provenance.
                     unsafe {
                         ptr::copy_nonoverlapping(src, dst, 1);
                     }
                 }
-                write += 1;
+                guard.write = cur_write.wrapping_add(1);
             } else if mem::needs_drop::<T>() {
-                // SAFETY: `src` is initialized and will not be kept.
+                // SAFETY: `guard.read` already advanced past `cur_read`, so unwinding inside
+                // `drop_in_place` will not re-drop `src`.
                 unsafe {
                     ptr::drop_in_place(src.cast::<T>());
                 }
             }
-            read += 1;
-        }
-
-        self.len = write;
-        if write < old_len {
-            // SAFETY: `write < old_len <= self.buf.len()`.
-            let tail = unsafe { base.add(write) };
-            Self::poison_range(tail, old_len - write);
         }
     }
 
@@ -475,6 +569,20 @@ impl<T> AsMut<[T]> for FixedVec<'_, T> {
     }
 }
 
+impl<T> Borrow<[T]> for FixedVec<'_, T> {
+    #[inline]
+    fn borrow(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> BorrowMut<[T]> for FixedVec<'_, T> {
+    #[inline]
+    fn borrow_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
 impl<T: PartialEq, U: AsRef<[T]> + ?Sized> PartialEq<U> for FixedVec<'_, T> {
     #[inline]
     fn eq(&self, other: &U) -> bool {
@@ -483,6 +591,27 @@ impl<T: PartialEq, U: AsRef<[T]> + ?Sized> PartialEq<U> for FixedVec<'_, T> {
 }
 
 impl<T: Eq> Eq for FixedVec<'_, T> {}
+
+impl<T: PartialOrd> PartialOrd for FixedVec<'_, T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.as_slice().partial_cmp(other.as_slice())
+    }
+}
+
+impl<T: Ord> Ord for FixedVec<'_, T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl<T: Hash> Hash for FixedVec<'_, T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
 
 impl<'b, T> IntoIterator for &'b FixedVec<'_, T> {
     type Item = &'b T;

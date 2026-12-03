@@ -144,6 +144,19 @@ pub fn compare(s1: &[u8], s2: &[u8]) -> i32 {
     }
 }
 
+/// Finds the first NUL terminator in `bytes` via SIMD [`find_byte`] and returns the
+/// NUL-terminated [`CStr`] prefix together with the remaining suffix past the NUL byte.
+#[must_use]
+#[inline]
+pub fn split_cstr_prefix(bytes: &[u8]) -> Option<(&CStr, &[u8])> {
+    let nul_idx = find_byte(bytes, 0)?;
+    let (cstr_bytes, rest) = bytes.split_at_checked(nul_idx.wrapping_add(1))?;
+    // SAFETY: `find_byte(bytes, 0)` locates the first `0x00` byte, so `cstr_bytes`
+    // ends with `0x00` and contains no interior NUL bytes.
+    let s = unsafe { CStr::from_bytes_with_nul_unchecked(cstr_bytes) };
+    Some((s, rest))
+}
+
 /// Computes the byte length of `s` excluding its NUL terminator (`strlen` semantics).
 #[must_use]
 pub fn c_str_len(s: &CStr) -> usize {
@@ -197,190 +210,186 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 unsafe fn find_byte_x86(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
-    use core::arch::x86_64::{
-        _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-    };
-
-    let mut i = 0usize;
-    if len >= 16 {
-        // SAFETY: `x86_64` baseline guarantees SSE2.
-        let splat = unsafe { _mm_set1_epi8(needle.cast_signed()) };
-
-        while len - i >= 64 {
-            // SAFETY: `i + 64 <= len` within readable `ptr`.
-            let p0 = unsafe { ptr.add(i) }.cast();
-            // SAFETY: `i + 64 <= len` within readable `ptr`.
-            let p1 = unsafe { ptr.add(i + 16) }.cast();
-            // SAFETY: `i + 64 <= len` within readable `ptr`.
-            let p2 = unsafe { ptr.add(i + 32) }.cast();
-            // SAFETY: `i + 64 <= len` within readable `ptr`.
-            let p3 = unsafe { ptr.add(i + 48) }.cast();
-
-            // SAFETY: Unaligned 16-byte SSE2 loads within `ptr[..len]`.
-            let v0 = unsafe { _mm_loadu_si128(p0) };
-            // SAFETY: Unaligned 16-byte SSE2 loads within `ptr[..len]`.
-            let v1 = unsafe { _mm_loadu_si128(p1) };
-            // SAFETY: Unaligned 16-byte SSE2 loads within `ptr[..len]`.
-            let v2 = unsafe { _mm_loadu_si128(p2) };
-            // SAFETY: Unaligned 16-byte SSE2 loads within `ptr[..len]`.
-            let v3 = unsafe { _mm_loadu_si128(p3) };
-
-            // SAFETY: Pure SSE2 register ops.
-            let c0 = unsafe { _mm_cmpeq_epi8(v0, splat) };
-            // SAFETY: Pure SSE2 register ops.
-            let c1 = unsafe { _mm_cmpeq_epi8(v1, splat) };
-            // SAFETY: Pure SSE2 register ops.
-            let c2 = unsafe { _mm_cmpeq_epi8(v2, splat) };
-            // SAFETY: Pure SSE2 register ops.
-            let c3 = unsafe { _mm_cmpeq_epi8(v3, splat) };
-
-            // SAFETY: Pure SSE2 register ops.
-            let any01 = unsafe { _mm_or_si128(c0, c1) };
-            // SAFETY: Pure SSE2 register ops.
-            let any23 = unsafe { _mm_or_si128(c2, c3) };
-            // SAFETY: Pure SSE2 register ops.
-            let any = unsafe { _mm_or_si128(any01, any23) };
-            // SAFETY: Pure SSE2 register ops.
-            let any_mask = unsafe { _mm_movemask_epi8(any) };
-
-            if any_mask != 0 {
-                // SAFETY: Pure SSE2 register ops.
-                let m0 = unsafe { _mm_movemask_epi8(c0) };
-                if m0 != 0 {
-                    return Some(i + m0.trailing_zeros() as usize);
-                }
-                // SAFETY: Pure SSE2 register ops.
-                let m1 = unsafe { _mm_movemask_epi8(c1) };
-                if m1 != 0 {
-                    return Some(i + 16 + m1.trailing_zeros() as usize);
-                }
-                // SAFETY: Pure SSE2 register ops.
-                let m2 = unsafe { _mm_movemask_epi8(c2) };
-                if m2 != 0 {
-                    return Some(i + 32 + m2.trailing_zeros() as usize);
-                }
-                // SAFETY: Pure SSE2 register ops.
-                let m3 = unsafe { _mm_movemask_epi8(c3) };
-                return Some(i + 48 + m3.trailing_zeros() as usize);
+    if len < 16 {
+        let mut i = 0usize;
+        while i < len {
+            // SAFETY: `i < len` within readable `ptr`.
+            let p = unsafe { ptr.add(i) };
+            // SAFETY: `p` is within readable `ptr[..len]`.
+            let b = unsafe { *p };
+            if b == needle {
+                return Some(i);
             }
-            i += 64;
-        }
-
-        while len - i >= 16 {
-            // SAFETY: `i + 16 <= len` within readable `ptr`.
-            let p = unsafe { ptr.add(i) }.cast();
-            // SAFETY: Unaligned 16-byte SSE2 load within `ptr[..len]`.
-            let v = unsafe { _mm_loadu_si128(p) };
-            // SAFETY: Pure SSE2 register ops.
-            let cmp = unsafe { _mm_cmpeq_epi8(v, splat) };
-            // SAFETY: Pure SSE2 register ops.
-            let mask = unsafe { _mm_movemask_epi8(cmp) };
-            if mask != 0 {
-                return Some(i + mask.trailing_zeros() as usize);
-            }
-            i += 16;
-        }
-
-        if i < len {
-            let tail = len - 16;
-            // SAFETY: `len >= 16`, so `[tail..len]` is an in-bounds 16-byte window.
-            let p = unsafe { ptr.add(tail) }.cast();
-            // SAFETY: Unaligned 16-byte SSE2 load within `ptr[..len]`.
-            let v = unsafe { _mm_loadu_si128(p) };
-            // SAFETY: Pure SSE2 register ops.
-            let cmp = unsafe { _mm_cmpeq_epi8(v, splat) };
-            // SAFETY: Pure SSE2 register ops.
-            let mask = unsafe { _mm_movemask_epi8(cmp) };
-            if mask != 0 {
-                return Some(tail + mask.trailing_zeros() as usize);
-            }
-            return None;
+            i = i.wrapping_add(1);
         }
         return None;
     }
 
-    while i < len {
-        // SAFETY: `i < len` within readable `ptr`.
-        let p = unsafe { ptr.add(i) };
-        // SAFETY: `p` is within readable `ptr[..len]`.
-        let b = unsafe { *p };
-        if b == needle {
-            return Some(i);
-        }
-        i += 1;
+    let splat = u128::from_ne_bytes([needle; 16]);
+    let idx: usize;
+
+    // 64-byte unrolled SSE2 integer-domain scan (`x86-64-v1` baseline) with invariant `splat`
+    // register; jumps to the 16-byte step loop on hit and never reads outside `[ptr..ptr+len]`.
+    // SAFETY: `len >= 16` initialized bytes at `ptr`.
+    unsafe {
+        core::arch::asm!(
+            "cmp {rem}, 64",
+            "jb 3f",
+            "2:",
+            "movdqu {v0}, xmmword ptr [{p}]",
+            "movdqu {v1}, xmmword ptr [{p} + 16]",
+            "movdqu {v2}, xmmword ptr [{p} + 32]",
+            "movdqu {v3}, xmmword ptr [{p} + 48]",
+            "pcmpeqb {v0}, {splat}",
+            "pcmpeqb {v1}, {splat}",
+            "pcmpeqb {v2}, {splat}",
+            "pcmpeqb {v3}, {splat}",
+            "por {v0}, {v1}",
+            "por {v2}, {v3}",
+            "por {v0}, {v2}",
+            "pmovmskb {m0:e}, {v0}",
+            "test {m0:e}, {m0:e}",
+            "jnz 3f",
+            "add {p}, 64",
+            "sub {rem}, 64",
+            "cmp {rem}, 64",
+            "jae 2b",
+            "3:",
+            "cmp {rem}, 16",
+            "jb 4f",
+            "movdqu {v0}, xmmword ptr [{p}]",
+            "pcmpeqb {v0}, {splat}",
+            "pmovmskb {m0:e}, {v0}",
+            "test {m0:e}, {m0:e}",
+            "jnz 6f",
+            "add {p}, 16",
+            "sub {rem}, 16",
+            "jmp 3b",
+            "4:",
+            "test {rem}, {rem}",
+            "jz 5f",
+            "lea {p}, [{p} + {rem} - 16]",
+            "movdqu {v0}, xmmword ptr [{p}]",
+            "pcmpeqb {v0}, {splat}",
+            "pmovmskb {m0:e}, {v0}",
+            "test {m0:e}, {m0:e}",
+            "jnz 6f",
+            "5:",
+            "mov {idx}, -1",
+            "jmp 7f",
+            "6:",
+            "bsf {m0:e}, {m0:e}",
+            "sub {p}, {base}",
+            "lea {idx}, [{p} + {m0}]",
+            "7:",
+            base = in(reg) ptr,
+            p = inout(reg) ptr => _,
+            rem = inout(reg) len => _,
+            splat = in(xmm_reg) splat,
+            m0 = out(reg) _,
+            idx = out(reg) idx,
+            v0 = out(xmm_reg) _,
+            v1 = out(xmm_reg) _,
+            v2 = out(xmm_reg) _,
+            v3 = out(xmm_reg) _,
+            options(nostack, readonly),
+        );
     }
-    None
+
+    if idx == usize::MAX { None } else { Some(idx) }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
 unsafe fn find_byte_aarch64(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
-    use core::arch::aarch64::{
-        vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
-        vshrn_n_u16,
-    };
-
-    let mut i = 0usize;
-    if len >= 16 {
-        // SAFETY: `neon` feature is enabled.
-        let splat = unsafe { vdupq_n_u8(needle) };
-
-        while len - i >= 16 {
-            // SAFETY: `i + 16 <= len` within readable `ptr`.
+    if len < 16 {
+        let mut i = 0usize;
+        while i < len {
+            // SAFETY: `i < len` within readable `ptr`.
             let p = unsafe { ptr.add(i) };
-            // SAFETY: Unaligned 16-byte AdvSIMD load within `ptr[..len]`.
-            let v = unsafe { vld1q_u8(p) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let cmp = unsafe { vceqq_u8(v, splat) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let cmp_u16 = unsafe { vreinterpretq_u16_u8(cmp) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let narrow = unsafe { vshrn_n_u16(cmp_u16, 4) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let narrow_u64 = unsafe { vreinterpret_u64_u8(narrow) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let bits = unsafe { vget_lane_u64(narrow_u64, 0) };
-            if bits != 0 {
-                return Some(i + (bits.trailing_zeros() as usize >> 2));
+            // SAFETY: `p` is within readable `ptr[..len]`.
+            let b = unsafe { *p };
+            if b == needle {
+                return Some(i);
             }
-            i += 16;
-        }
-
-        if i < len {
-            let tail = len - 16;
-            // SAFETY: `len >= 16`, so `[tail..len]` is an in-bounds 16-byte window.
-            let p = unsafe { ptr.add(tail) };
-            // SAFETY: Unaligned 16-byte AdvSIMD load within `ptr[..len]`.
-            let v = unsafe { vld1q_u8(p) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let cmp = unsafe { vceqq_u8(v, splat) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let cmp_u16 = unsafe { vreinterpretq_u16_u8(cmp) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let narrow = unsafe { vshrn_n_u16(cmp_u16, 4) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let narrow_u64 = unsafe { vreinterpret_u64_u8(narrow) };
-            // SAFETY: Pure AdvSIMD register ops.
-            let bits = unsafe { vget_lane_u64(narrow_u64, 0) };
-            if bits != 0 {
-                return Some(tail + (bits.trailing_zeros() as usize >> 2));
-            }
-            return None;
+            i = i.wrapping_add(1);
         }
         return None;
     }
 
-    while i < len {
-        // SAFETY: `i < len` within readable `ptr`.
-        let p = unsafe { ptr.add(i) };
-        // SAFETY: `p` is within readable `ptr[..len]`.
-        let b = unsafe { *p };
-        if b == needle {
-            return Some(i);
-        }
-        i += 1;
+    let idx: usize;
+
+    // 64-byte unrolled AdvSIMD `cmeq` + `orr` + `umaxp` loop, stepping 16 bytes with `shrn`
+    // nibble extraction to locate the first match; never reads outside `[ptr..ptr+len]`.
+    // SAFETY: `len >= 16` initialized bytes at `ptr`, and `neon` is enabled.
+    unsafe {
+        core::arch::asm!(
+            "dup {splat:v}.16b, {needle:w}",
+            "cmp {rem}, #64",
+            "b.lo 3f",
+            "2:",
+            "ldp {v0:q}, {v1:q}, [{p}]",
+            "ldp {v2:q}, {v3:q}, [{p}, #32]",
+            "cmeq {v0:v}.16b, {v0:v}.16b, {splat:v}.16b",
+            "cmeq {v1:v}.16b, {v1:v}.16b, {splat:v}.16b",
+            "cmeq {v2:v}.16b, {v2:v}.16b, {splat:v}.16b",
+            "cmeq {v3:v}.16b, {v3:v}.16b, {splat:v}.16b",
+            "orr {v0:v}.16b, {v0:v}.16b, {v1:v}.16b",
+            "orr {v2:v}.16b, {v2:v}.16b, {v3:v}.16b",
+            "orr {t0:v}.16b, {v0:v}.16b, {v2:v}.16b",
+            "umaxp {t0:v}.16b, {t0:v}.16b, {t0:v}.16b",
+            "fmov {m}, {t0:d}",
+            "cbnz {m}, 3f",
+            "add {p}, {p}, #64",
+            "sub {rem}, {rem}, #64",
+            "cmp {rem}, #64",
+            "b.hs 2b",
+            "3:",
+            "cmp {rem}, #16",
+            "b.lo 4f",
+            "ldr {v0:q}, [{p}]",
+            "cmeq {v0:v}.16b, {v0:v}.16b, {splat:v}.16b",
+            "shrn {v0:v}.8b, {v0:v}.8h, #4",
+            "fmov {m}, {v0:d}",
+            "cbnz {m}, 6f",
+            "add {p}, {p}, #16",
+            "sub {rem}, {rem}, #16",
+            "b 3b",
+            "4:",
+            "cbz {rem}, 5f",
+            "add {p}, {p}, {rem}",
+            "sub {p}, {p}, #16",
+            "ldr {v0:q}, [{p}]",
+            "cmeq {v0:v}.16b, {v0:v}.16b, {splat:v}.16b",
+            "shrn {v0:v}.8b, {v0:v}.8h, #4",
+            "fmov {m}, {v0:d}",
+            "cbnz {m}, 6f",
+            "5:",
+            "mov {idx}, #-1",
+            "b 7f",
+            "6:",
+            "rbit {m}, {m}",
+            "clz {m}, {m}",
+            "add {p}, {p}, {m}, lsr #2",
+            "sub {idx}, {p}, {base}",
+            "7:",
+            base = in(reg) ptr,
+            p = inout(reg) ptr => _,
+            rem = inout(reg) len => _,
+            needle = in(reg) u32::from(needle),
+            m = out(reg) _,
+            idx = out(reg) idx,
+            splat = out(vreg) _,
+            v0 = out(vreg) _,
+            v1 = out(vreg) _,
+            v2 = out(vreg) _,
+            v3 = out(vreg) _,
+            t0 = out(vreg) _,
+            options(nostack, readonly),
+        );
     }
-    None
+
+    if idx == usize::MAX { None } else { Some(idx) }
 }
 
 // Loads overlapping head+tail registers before issuing any stores, keeping `0..=32`
@@ -669,6 +678,94 @@ unsafe fn copy_large_forward_aarch64(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+unsafe fn copy_nonoverlapping_x86(dst: *mut u8, src: *const u8, n: usize) {
+    if n <= 32 {
+        // SAFETY: Valid `n`-byte ranges.
+        unsafe {
+            copy_small_up_to_32_x86(dst, src, n);
+        }
+    } else if n <= 64 {
+        // Overlapping front+back 32-byte SSE2 loads/stores handle `33..=64` branchlessly.
+        // SAFETY: `33 <= n <= 64`; all 4 loads precede all 4 stores.
+        unsafe {
+            core::arch::asm!(
+                "movups {x0}, xmmword ptr [{src}]",
+                "movups {x1}, xmmword ptr [{src} + 16]",
+                "movups {x2}, xmmword ptr [{src} + {n} - 32]",
+                "movups {x3}, xmmword ptr [{src} + {n} - 16]",
+                "movups xmmword ptr [{dst}], {x0}",
+                "movups xmmword ptr [{dst} + 16], {x1}",
+                "movups xmmword ptr [{dst} + {n} - 32], {x2}",
+                "movups xmmword ptr [{dst} + {n} - 16], {x3}",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                n = in(reg) n,
+                x0 = out(xmm_reg) _,
+                x1 = out(xmm_reg) _,
+                x2 = out(xmm_reg) _,
+                x3 = out(xmm_reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+    } else if n <= 2048 {
+        // 64-byte unrolled SSE2 copy + overlapping 64-byte tail avoids `rep movsb`
+        // microcode startup on medium L1-resident copies.
+        // SAFETY: `n >= 65` non-overlapping `[src..src+n]` and `[dst..dst+n]`.
+        unsafe {
+            core::arch::asm!(
+                "lea {se}, [{s} + {rem}]",
+                "lea {de}, [{d} + {rem}]",
+                "2:",
+                "movups {x0}, xmmword ptr [{s}]",
+                "movups {x1}, xmmword ptr [{s} + 16]",
+                "movups {x2}, xmmword ptr [{s} + 32]",
+                "movups {x3}, xmmword ptr [{s} + 48]",
+                "movups xmmword ptr [{d}], {x0}",
+                "movups xmmword ptr [{d} + 16], {x1}",
+                "movups xmmword ptr [{d} + 32], {x2}",
+                "movups xmmword ptr [{d} + 48], {x3}",
+                "add {s}, 64",
+                "add {d}, 64",
+                "sub {rem}, 64",
+                "cmp {rem}, 64",
+                "ja 2b",
+                "movups {x0}, xmmword ptr [{se} - 64]",
+                "movups {x1}, xmmword ptr [{se} - 48]",
+                "movups {x2}, xmmword ptr [{se} - 32]",
+                "movups {x3}, xmmword ptr [{se} - 16]",
+                "movups xmmword ptr [{de} - 64], {x0}",
+                "movups xmmword ptr [{de} - 48], {x1}",
+                "movups xmmword ptr [{de} - 32], {x2}",
+                "movups xmmword ptr [{de} - 16], {x3}",
+                s = inout(reg) src => _,
+                d = inout(reg) dst => _,
+                rem = inout(reg) n => _,
+                se = out(reg) _,
+                de = out(reg) _,
+                x0 = out(xmm_reg) _,
+                x1 = out(xmm_reg) _,
+                x2 = out(xmm_reg) _,
+                x3 = out(xmm_reg) _,
+                options(nostack),
+            );
+        }
+    } else {
+        // Hardware fast-string copy (`rep movsb`, ERMSB / FSRM accelerated) for `> 2 KiB`.
+        // SAFETY: Valid non-overlapping `[src..src+n]` and `[dst..dst+n]`, and `DF == 0`.
+        unsafe {
+            core::arch::asm!(
+                "rep movsb",
+                inout("rcx") n => _,
+                inout("rdi") dst => _,
+                inout("rsi") src => _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
 /// Copies `n` non-overlapping bytes from `src` to `dst` and returns `dst`.
 ///
 /// # Safety
@@ -676,32 +773,17 @@ unsafe fn copy_large_forward_aarch64(dst: *mut u8, src: *const u8, n: usize) {
 /// If `n > 0`, `src` must be valid for reads of `n` bytes, `dst` must be valid for
 /// writes of `n` bytes, and the two regions must not overlap.
 #[inline]
-unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+pub(crate) unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == 0 {
         return dst;
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if n <= 32 {
-            // SAFETY: Valid `n`-byte ranges.
-            unsafe {
-                copy_small_up_to_32_x86(dst, src, n);
-            }
-        } else {
-            // Hardware fast-string copy (`rep movsb`, ERMSB / FSRM accelerated).
-            // SAFETY: Valid non-overlapping `[src..src+n]` and `[dst..dst+n]`, and `DF == 0`.
-            unsafe {
-                core::arch::asm!(
-                    "rep movsb",
-                    inout("rcx") n => _,
-                    inout("rdi") dst => _,
-                    inout("rsi") src => _,
-                    options(nostack, preserves_flags),
-                );
-            }
+        // SAFETY: Valid non-overlapping `n`-byte ranges.
+        unsafe {
+            copy_nonoverlapping_x86(dst, src, n);
         }
-
         dst
     }
 
@@ -1027,61 +1109,111 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+unsafe fn fill_small_up_to_32_x86(dst: *mut u8, byte: u8, n: usize) {
+    let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
+    if n >= 16 {
+        let w16 = u128::from_ne_bytes([byte; 16]);
+        // SAFETY: `16 <= n <= 32` writable at `dst`.
+        unsafe {
+            core::arch::asm!(
+                "movups xmmword ptr [{dst}], {v}",
+                "movups xmmword ptr [{dst} + {n} - 16], {v}",
+                dst = in(reg) dst,
+                n = in(reg) n,
+                v = in(xmm_reg) w16,
+                options(nostack, preserves_flags),
+            );
+        }
+    } else if n >= 8 {
+        // SAFETY: `8 <= n < 16` writable at `dst`.
+        unsafe {
+            core::arch::asm!(
+                "mov qword ptr [{dst}], {w}",
+                "mov qword ptr [{dst} + {n} - 8], {w}",
+                dst = in(reg) dst,
+                n = in(reg) n,
+                w = in(reg) w8,
+                options(nostack, preserves_flags),
+            );
+        }
+    } else if n >= 4 {
+        // SAFETY: `4 <= n < 8` writable at `dst`.
+        unsafe {
+            core::arch::asm!(
+                "mov dword ptr [{dst}], {w:e}",
+                "mov dword ptr [{dst} + {n} - 4], {w:e}",
+                dst = in(reg) dst,
+                n = in(reg) n,
+                w = in(reg) w8,
+                options(nostack, preserves_flags),
+            );
+        }
+    } else {
+        let mid = n >> 1;
+        // SAFETY: `1 <= n <= 3` writable at `dst`.
+        unsafe {
+            core::arch::asm!(
+                "mov byte ptr [{dst}], {b}",
+                "mov byte ptr [{dst} + {mid}], {b}",
+                "mov byte ptr [{dst} + {n} - 1], {b}",
+                dst = in(reg) dst,
+                mid = in(reg) mid,
+                n = in(reg) n,
+                b = in(reg_byte) byte,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
 unsafe fn fill_bytes_x86(dst: *mut u8, byte: u8, n: usize) {
     if n <= 32 {
-        let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
-        if n >= 16 {
-            let w16 = u128::from_ne_bytes([byte; 16]);
-            // SAFETY: `16 <= n <= 32` writable at `dst`.
-            unsafe {
-                core::arch::asm!(
-                    "movups xmmword ptr [{dst}], {v}",
-                    "movups xmmword ptr [{dst} + {n} - 16], {v}",
-                    dst = in(reg) dst,
-                    n = in(reg) n,
-                    v = in(xmm_reg) w16,
-                    options(nostack, preserves_flags),
-                );
-            }
-        } else if n >= 8 {
-            // SAFETY: `8 <= n < 16` writable at `dst`.
-            unsafe {
-                core::arch::asm!(
-                    "mov qword ptr [{dst}], {w}",
-                    "mov qword ptr [{dst} + {n} - 8], {w}",
-                    dst = in(reg) dst,
-                    n = in(reg) n,
-                    w = in(reg) w8,
-                    options(nostack, preserves_flags),
-                );
-            }
-        } else if n >= 4 {
-            // SAFETY: `4 <= n < 8` writable at `dst`.
-            unsafe {
-                core::arch::asm!(
-                    "mov dword ptr [{dst}], {w:e}",
-                    "mov dword ptr [{dst} + {n} - 4], {w:e}",
-                    dst = in(reg) dst,
-                    n = in(reg) n,
-                    w = in(reg) w8,
-                    options(nostack, preserves_flags),
-                );
-            }
-        } else {
-            let mid = n >> 1;
-            // SAFETY: `1 <= n <= 3` writable at `dst`.
-            unsafe {
-                core::arch::asm!(
-                    "mov byte ptr [{dst}], {b}",
-                    "mov byte ptr [{dst} + {mid}], {b}",
-                    "mov byte ptr [{dst} + {n} - 1], {b}",
-                    dst = in(reg) dst,
-                    mid = in(reg) mid,
-                    n = in(reg) n,
-                    b = in(reg_byte) byte,
-                    options(nostack, preserves_flags),
-                );
-            }
+        // SAFETY: `1 <= n <= 32` writable at `dst`.
+        unsafe {
+            fill_small_up_to_32_x86(dst, byte, n);
+        }
+    } else if n <= 64 {
+        let w16 = u128::from_ne_bytes([byte; 16]);
+        // SAFETY: `33 <= n <= 64` writable at `dst`.
+        unsafe {
+            core::arch::asm!(
+                "movups xmmword ptr [{dst}], {v}",
+                "movups xmmword ptr [{dst} + 16], {v}",
+                "movups xmmword ptr [{dst} + {n} - 32], {v}",
+                "movups xmmword ptr [{dst} + {n} - 16], {v}",
+                dst = in(reg) dst,
+                n = in(reg) n,
+                v = in(xmm_reg) w16,
+                options(nostack, preserves_flags),
+            );
+        }
+    } else if n <= 2048 {
+        let w16 = u128::from_ne_bytes([byte; 16]);
+        // SAFETY: `65 <= n <= 2048` writable at `dst`.
+        unsafe {
+            core::arch::asm!(
+                "lea {de}, [{d} + {rem}]",
+                "2:",
+                "movups xmmword ptr [{d}], {v}",
+                "movups xmmword ptr [{d} + 16], {v}",
+                "movups xmmword ptr [{d} + 32], {v}",
+                "movups xmmword ptr [{d} + 48], {v}",
+                "add {d}, 64",
+                "sub {rem}, 64",
+                "cmp {rem}, 64",
+                "ja 2b",
+                "movups xmmword ptr [{de} - 64], {v}",
+                "movups xmmword ptr [{de} - 48], {v}",
+                "movups xmmword ptr [{de} - 32], {v}",
+                "movups xmmword ptr [{de} - 16], {v}",
+                d = inout(reg) dst => _,
+                rem = inout(reg) n => _,
+                de = out(reg) _,
+                v = in(xmm_reg) w16,
+                options(nostack),
+            );
         }
     } else {
         // SAFETY: `[dst..dst+n]` is writable and `DF == 0`.
@@ -1191,7 +1323,7 @@ unsafe fn fill_bytes_aarch64(dst: *mut u8, byte: u8, n: usize) {
 ///
 /// If `n > 0`, `dst` must be valid for writes of `n` bytes.
 #[inline]
-unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+pub(crate) unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     if n == 0 {
         return dst;
     }
@@ -1367,14 +1499,14 @@ unsafe fn compare_ge16_x86(s1: *const u8, s2: *const u8, n: usize) -> i32 {
             "cmp {rem}, 64",
             "jb 3f",
             "2:",
-            "movups {a0}, xmmword ptr [{p1}]",
-            "movups {a1}, xmmword ptr [{p1} + 16]",
-            "movups {a2}, xmmword ptr [{p1} + 32]",
-            "movups {a3}, xmmword ptr [{p1} + 48]",
-            "movups {b0}, xmmword ptr [{p2}]",
-            "movups {b1}, xmmword ptr [{p2} + 16]",
-            "movups {b2}, xmmword ptr [{p2} + 32]",
-            "movups {b3}, xmmword ptr [{p2} + 48]",
+            "movdqu {a0}, xmmword ptr [{p1}]",
+            "movdqu {a1}, xmmword ptr [{p1} + 16]",
+            "movdqu {a2}, xmmword ptr [{p1} + 32]",
+            "movdqu {a3}, xmmword ptr [{p1} + 48]",
+            "movdqu {b0}, xmmword ptr [{p2}]",
+            "movdqu {b1}, xmmword ptr [{p2} + 16]",
+            "movdqu {b2}, xmmword ptr [{p2} + 32]",
+            "movdqu {b3}, xmmword ptr [{p2} + 48]",
             "pcmpeqb {a0}, {b0}",
             "pcmpeqb {a1}, {b1}",
             "pcmpeqb {a2}, {b2}",
@@ -1393,8 +1525,8 @@ unsafe fn compare_ge16_x86(s1: *const u8, s2: *const u8, n: usize) -> i32 {
             "3:",
             "cmp {rem}, 16",
             "jb 4f",
-            "movups {a0}, xmmword ptr [{p1}]",
-            "movups {b0}, xmmword ptr [{p2}]",
+            "movdqu {a0}, xmmword ptr [{p1}]",
+            "movdqu {b0}, xmmword ptr [{p2}]",
             "pcmpeqb {a0}, {b0}",
             "pmovmskb {m:e}, {a0}",
             "xor {m:e}, 0xffff",
@@ -1408,8 +1540,8 @@ unsafe fn compare_ge16_x86(s1: *const u8, s2: *const u8, n: usize) -> i32 {
             "jz 5f",
             "lea {p1}, [{p1} + {rem} - 16]",
             "lea {p2}, [{p2} + {rem} - 16]",
-            "movups {a0}, xmmword ptr [{p1}]",
-            "movups {b0}, xmmword ptr [{p2}]",
+            "movdqu {a0}, xmmword ptr [{p1}]",
+            "movdqu {b0}, xmmword ptr [{p2}]",
             "pcmpeqb {a0}, {b0}",
             "pmovmskb {m:e}, {a0}",
             "xor {m:e}, 0xffff",

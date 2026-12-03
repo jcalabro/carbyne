@@ -1,7 +1,12 @@
+use core::borrow::{Borrow, BorrowMut};
+use core::cmp::Ordering;
 use core::ffi::CStr;
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
+use core::ptr;
+use core::slice;
 
 use crate::alloc::{AllocError, Arena};
 use crate::collections::{CapError, FixedVec};
@@ -12,6 +17,29 @@ const DEC_PAIR_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
     4041424344454647484950515253545556575859\
     6061626364656667686970717273747576777879\
     8081828384858687888990919293949596979899";
+
+const POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
 
 const HEX_LOWER_LUT: &[u8; 16] = b"0123456789abcdef";
 const HEX_UPPER_LUT: &[u8; 16] = b"0123456789ABCDEF";
@@ -106,6 +134,20 @@ impl<'a> ByteBuf<'a> {
         self.inner.spare_capacity_mut()
     }
 
+    /// Sets the initialized length after writing directly into [`Self::spare_capacity_mut`].
+    ///
+    /// # Safety
+    ///
+    /// `new_len` must be `<= self.capacity()`, and every byte in `0..new_len` must be initialized.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub const unsafe fn set_len(&mut self, new_len: usize) {
+        // SAFETY: Caller upholds `new_len <= self.capacity()` and initialized `0..new_len`.
+        unsafe {
+            self.inner.set_len(new_len);
+        }
+    }
+
     #[inline]
     pub fn truncate(&mut self, new_len: usize) {
         self.inner.truncate(new_len);
@@ -130,13 +172,13 @@ impl<'a> ByteBuf<'a> {
 
     /// All-or-nothing append of `src`.
     #[inline]
-    pub const fn put_slice(&mut self, src: &[u8]) -> Result<&mut [u8], CapError> {
+    pub fn put_slice(&mut self, src: &[u8]) -> Result<&mut [u8], CapError> {
         self.inner.try_extend_copied(src)
     }
 
     /// All-or-nothing append of `count` zero bytes.
     #[inline]
-    pub const fn put_zeroes(&mut self, count: usize) -> Result<&mut [u8], CapError> {
+    pub fn put_zeroes(&mut self, count: usize) -> Result<&mut [u8], CapError> {
         self.inner.try_extend_zeroed(count)
     }
 
@@ -151,113 +193,205 @@ impl<'a> ByteBuf<'a> {
     }
 
     #[inline]
-    pub fn put_u16_le(&mut self, v: u16) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_le_bytes())?;
-        Ok(())
+    pub const fn put_u16_le(&mut self, v: u16) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_le_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_u16_be(&mut self, v: u16) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_be_bytes())?;
-        Ok(())
+    pub const fn put_u16_be(&mut self, v: u16) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_be_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_i16_le(&mut self, v: i16) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_le_bytes())?;
-        Ok(())
+    pub const fn put_i16_le(&mut self, v: i16) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_le_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_i16_be(&mut self, v: i16) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_be_bytes())?;
-        Ok(())
+    pub const fn put_i16_be(&mut self, v: i16) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_be_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_u32_le(&mut self, v: u32) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_le_bytes())?;
-        Ok(())
+    pub const fn put_u32_le(&mut self, v: u32) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_le_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_u32_be(&mut self, v: u32) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_be_bytes())?;
-        Ok(())
+    pub const fn put_u32_be(&mut self, v: u32) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_be_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_i32_le(&mut self, v: i32) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_le_bytes())?;
-        Ok(())
+    pub const fn put_i32_le(&mut self, v: i32) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_le_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_i32_be(&mut self, v: i32) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_be_bytes())?;
-        Ok(())
+    pub const fn put_i32_be(&mut self, v: i32) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_be_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_u64_le(&mut self, v: u64) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_le_bytes())?;
-        Ok(())
+    pub const fn put_u64_le(&mut self, v: u64) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_le_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_u64_be(&mut self, v: u64) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_be_bytes())?;
-        Ok(())
+    pub const fn put_u64_be(&mut self, v: u64) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_be_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_i64_le(&mut self, v: i64) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_le_bytes())?;
-        Ok(())
+    pub const fn put_i64_le(&mut self, v: i64) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_le_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_i64_be(&mut self, v: i64) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_be_bytes())?;
-        Ok(())
+    pub const fn put_i64_be(&mut self, v: i64) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_be_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_u128_le(&mut self, v: u128) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_le_bytes())?;
-        Ok(())
+    pub const fn put_u128_le(&mut self, v: u128) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_le_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
     #[inline]
-    pub fn put_u128_be(&mut self, v: u128) -> Result<(), CapError> {
-        let _ = self.put_slice(&v.to_be_bytes())?;
-        Ok(())
+    pub const fn put_u128_be(&mut self, v: u128) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_be_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
     }
 
-    /// Formats `v` as base-10 ASCII digits using a 100-pair lookup table.
     #[inline]
+    pub const fn put_i128_le(&mut self, v: i128) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_le_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
+    }
+
+    #[inline]
+    pub const fn put_i128_be(&mut self, v: i128) -> Result<(), CapError> {
+        if self.inner.try_extend_array(v.to_be_bytes()).is_ok() {
+            Ok(())
+        } else {
+            Err(CapError)
+        }
+    }
+
+    /// Formats `v` as base-10 ASCII digits directly in-place using a 100-pair lookup table.
+    #[inline]
+    #[allow(unsafe_code)]
     pub fn put_dec_u64(&mut self, v: u64) -> Result<&[u8], CapError> {
-        let mut tmp = [0u8; 20];
-        let start = format_dec_u64(&mut tmp, v);
-        let digits = tmp.get(start..).unwrap_or(&[]);
-        self.put_slice(digits).map(|s| &*s)
+        let len = decimal_len_u64(v);
+        if len > self.remaining() {
+            return Err(CapError);
+        }
+
+        let start = self.len();
+        let dst = self.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        // SAFETY: `len <= self.remaining()` writable bytes at `dst`, and `len == decimal_len_u64(v)`.
+        unsafe {
+            format_dec_u64_exact(dst, len, v);
+        }
+        // SAFETY: `dst[..len]` was fully initialized above.
+        unsafe {
+            self.set_len(start.wrapping_add(len));
+        }
+        // SAFETY: `dst[..len]` is initialized and tied to `&self`.
+        Ok(unsafe { slice::from_raw_parts(dst.cast_const(), len) })
     }
 
-    /// Formats signed `v` as base-10 ASCII digits.
+    /// Formats signed `v` as base-10 ASCII digits directly in-place.
     #[inline]
+    #[allow(unsafe_code)]
     pub fn put_dec_i64(&mut self, v: i64) -> Result<&[u8], CapError> {
-        let mut tmp = [0u8; 21];
         let neg = v < 0;
         let mag = v.unsigned_abs();
-        let mut start = format_dec_u64_into_tail(&mut tmp, mag);
+        let digits_len = decimal_len_u64(mag);
+        let sign_len = usize::from(neg);
+        let total_len = digits_len.wrapping_add(sign_len);
+        if total_len > self.remaining() {
+            return Err(CapError);
+        }
+
+        let start = self.len();
+        let dst = self.spare_capacity_mut().as_mut_ptr().cast::<u8>();
         if neg {
-            start -= 1;
-            if let Some(slot) = tmp.get_mut(start) {
-                *slot = b'-';
+            // SAFETY: `total_len >= 2` writable bytes at `dst`.
+            unsafe {
+                *dst = b'-';
             }
         }
-        let digits = tmp.get(start..).unwrap_or(&[]);
-        self.put_slice(digits).map(|s| &*s)
+        // SAFETY: `sign_len + digits_len == total_len <= self.remaining()`.
+        let digits_dst = unsafe { dst.add(sign_len) };
+        // SAFETY: `digits_dst` has `digits_len == decimal_len_u64(mag)` writable bytes.
+        unsafe {
+            format_dec_u64_exact(digits_dst, digits_len, mag);
+        }
+        // SAFETY: `dst[..total_len]` was fully initialized above.
+        unsafe {
+            self.set_len(start.wrapping_add(total_len));
+        }
+        // SAFETY: `dst[..total_len]` is initialized and tied to `&self`.
+        Ok(unsafe { slice::from_raw_parts(dst.cast_const(), total_len) })
     }
 
     /// Formats `v` as lowercase hexadecimal ASCII digits (no `0x` prefix).
@@ -273,108 +407,156 @@ impl<'a> ByteBuf<'a> {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn put_hex_u64_with_lut(&mut self, mut v: u64, lut: &[u8; 16]) -> Result<&[u8], CapError> {
-        if v == 0 {
-            return self.put_slice(b"0").map(|s| &*s);
+        let bits = 64usize.wrapping_sub((v | 1).leading_zeros() as usize);
+        let len = bits.wrapping_add(3) >> 2;
+        if len > self.remaining() {
+            return Err(CapError);
         }
-        let mut tmp = [0u8; 16];
-        let mut idx = 16usize;
-        while v != 0 {
-            idx -= 1;
+
+        let start = self.len();
+        let dst = self.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        let lut_ptr = lut.as_ptr();
+        let mut idx = len;
+        while idx > 0 {
+            idx = idx.wrapping_sub(1);
             let nib = (v & 0x0f) as usize;
-            if let (Some(dst), Some(&ch)) = (tmp.get_mut(idx), lut.get(nib)) {
-                *dst = ch;
+            // SAFETY: `nib < 16` within `lut`.
+            let nib_ptr = unsafe { lut_ptr.add(nib) };
+            // SAFETY: `nib_ptr` is readable within `lut`.
+            let ch = unsafe { *nib_ptr };
+            // SAFETY: `idx < len <= self.remaining()`.
+            let out = unsafe { dst.add(idx) };
+            // SAFETY: `out` is writable within spare capacity.
+            unsafe {
+                *out = ch;
             }
             v >>= 4;
         }
-        let digits = tmp.get(idx..).unwrap_or(&[]);
-        self.put_slice(digits).map(|s| &*s)
+
+        // SAFETY: `dst[..len]` was fully initialized above.
+        unsafe {
+            self.set_len(start.wrapping_add(len));
+        }
+        // SAFETY: `dst[..len]` is initialized and tied to `&self`.
+        Ok(unsafe { slice::from_raw_parts(dst.cast_const(), len) })
     }
 
     /// Validates that `bytes` contains no interior NUL via SIMD scan, appends `bytes` plus a
     /// trailing `0x00`, and returns the resulting `&CStr`.
     #[inline]
+    #[allow(unsafe_code)]
     pub fn put_cstr_from_bytes(&mut self, bytes: &[u8]) -> Result<&CStr, CStrError> {
         if find_byte(bytes, 0).is_some() {
             return Err(CStrError::InteriorNul);
         }
-        let needed = bytes
-            .len()
-            .checked_add(1)
-            .ok_or(CStrError::CapacityExceeded)?;
+        let n = bytes.len();
+        let needed = n.checked_add(1).ok_or(CStrError::CapacityExceeded)?;
         if needed > self.remaining() {
             return Err(CStrError::CapacityExceeded);
         }
 
         let start = self.len();
-        let _ = self
-            .put_slice(bytes)
-            .map_err(|_| CStrError::CapacityExceeded)?;
-        self.put_u8(0).map_err(|_| CStrError::CapacityExceeded)?;
-        let raw = self.as_bytes().get(start..).unwrap_or(&[]);
-        CStr::from_bytes_with_nul(raw).map_err(|_| CStrError::InteriorNul)
+        let dst = self.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        if n > 0 {
+            // SAFETY: `dst` has `needed > n` writable bytes disjoint from `bytes`.
+            let _ = unsafe { crate::mem::copy_nonoverlapping_bytes(dst, bytes.as_ptr(), n) };
+        }
+        // SAFETY: `n < needed <= self.remaining()`.
+        let nul_slot = unsafe { dst.add(n) };
+        // SAFETY: `nul_slot` is writable within spare capacity.
+        unsafe {
+            *nul_slot = 0;
+        }
+        // SAFETY: `dst[..needed]` was fully initialized above.
+        unsafe {
+            self.set_len(start.wrapping_add(needed));
+        }
+        // SAFETY: `dst[..needed]` is initialized, ends with `0x00`, and `find_byte` proved no interior NUL.
+        let raw = unsafe { slice::from_raw_parts(dst.cast_const(), needed) };
+        // SAFETY: Verified NUL-terminated with zero interior NUL bytes.
+        Ok(unsafe { CStr::from_bytes_with_nul_unchecked(raw) })
     }
 }
 
 #[inline]
-fn format_dec_u64(buf: &mut [u8; 20], v: u64) -> usize {
-    format_dec_u64_slice(buf, v)
+#[allow(unsafe_code)]
+const fn decimal_len_u64(v: u64) -> usize {
+    let v_or_1 = v | 1;
+    let bits = 64u32.wrapping_sub(v_or_1.leading_zeros()) as usize;
+    let t = bits.wrapping_mul(1233) >> 12;
+    // SAFETY: `1 <= bits <= 64`, so `0 <= t <= 19 < POW10_U64.len()`.
+    let thresh_ptr = unsafe { POW10_U64.as_ptr().add(t) };
+    // SAFETY: `thresh_ptr` is in bounds of `POW10_U64`.
+    let thresh = unsafe { *thresh_ptr };
+    t.wrapping_add((v_or_1 >= thresh) as usize)
 }
 
+/// Writes the exact `len == decimal_len_u64(v)` ASCII digits of `v` into `dst[..len]`.
+///
+/// # Safety
+///
+/// `len` must equal `decimal_len_u64(v)` and `dst` must be valid for writes of `len` bytes.
 #[inline]
-fn format_dec_u64_into_tail(buf: &mut [u8; 21], v: u64) -> usize {
-    format_dec_u64_slice(buf, v)
-}
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+unsafe fn format_dec_u64_exact(dst: *mut u8, len: usize, mut v: u64) {
+    let lut = DEC_PAIR_LUT.as_ptr();
+    // SAFETY: `len` writable bytes at `dst`.
+    let mut cur = unsafe { dst.add(len) };
 
-#[inline]
-fn format_dec_u64_slice(buf: &mut [u8], mut v: u64) -> usize {
-    let mut idx = buf.len();
     // Process 4 digits per 64-bit division to halve the serial division chain.
     while v >= 10_000 {
         let block = (v % 10_000) as usize;
         v /= 10_000;
-        let hi = (block / 100) * 2;
-        let lo = (block % 100) * 2;
-        idx -= 4;
-        if let (Some(dst), Some(p_hi), Some(p_lo)) = (
-            buf.get_mut(idx..idx + 4),
-            DEC_PAIR_LUT.get(hi..hi + 2),
-            DEC_PAIR_LUT.get(lo..lo + 2),
-        ) {
-            let (d0, d1) = dst.split_at_mut(2);
-            d0.copy_from_slice(p_hi);
-            d1.copy_from_slice(p_lo);
+        let hi = (block / 100).wrapping_mul(2);
+        let lo = (block % 100).wrapping_mul(2);
+        // SAFETY: `v >= 10_000` before division guarantees at least 5 bytes preceded `cur`.
+        cur = unsafe { cur.sub(4) };
+        // SAFETY: `hi <= 198` within 200-byte `DEC_PAIR_LUT`.
+        let p_hi = unsafe { lut.add(hi) };
+        // SAFETY: `lo <= 198` within 200-byte `DEC_PAIR_LUT`.
+        let p_lo = unsafe { lut.add(lo) };
+        // SAFETY: `cur[..2]` is writable and disjoint from `DEC_PAIR_LUT`.
+        unsafe {
+            ptr::copy_nonoverlapping(p_hi, cur, 2);
+        }
+        // SAFETY: `cur + 2` is within `dst[..len]`.
+        let cur_lo = unsafe { cur.add(2) };
+        // SAFETY: `cur_lo[..2]` is writable and disjoint from `DEC_PAIR_LUT`.
+        unsafe {
+            ptr::copy_nonoverlapping(p_lo, cur_lo, 2);
         }
     }
-    #[allow(clippy::cast_possible_truncation)]
+
     let mut rem32 = v as usize;
     if rem32 >= 100 {
-        let lo = (rem32 % 100) * 2;
+        let lo = (rem32 % 100).wrapping_mul(2);
         rem32 /= 100;
-        idx -= 2;
-        if let (Some(dst), Some(pair)) = (buf.get_mut(idx..idx + 2), DEC_PAIR_LUT.get(lo..lo + 2)) {
-            dst.copy_from_slice(pair);
+        // SAFETY: `rem32 >= 100` guarantees 3 or 4 remaining bytes before `cur`.
+        cur = unsafe { cur.sub(2) };
+        // SAFETY: `lo <= 198` within `DEC_PAIR_LUT`.
+        let p_lo = unsafe { lut.add(lo) };
+        // SAFETY: `cur[..2]` is writable and disjoint from `DEC_PAIR_LUT`.
+        unsafe {
+            ptr::copy_nonoverlapping(p_lo, cur, 2);
         }
     }
+
     if rem32 >= 10 {
-        let pair_off = rem32 * 2;
-        idx -= 2;
-        if let (Some(dst), Some(pair)) = (
-            buf.get_mut(idx..idx + 2),
-            DEC_PAIR_LUT.get(pair_off..pair_off + 2),
-        ) {
-            dst.copy_from_slice(pair);
+        let pair_off = rem32.wrapping_mul(2);
+        // SAFETY: `pair_off <= 198` within `DEC_PAIR_LUT`.
+        let pair = unsafe { lut.add(pair_off) };
+        // SAFETY: Exactly 2 bytes remain at `dst[..2]`.
+        unsafe {
+            ptr::copy_nonoverlapping(pair, dst, 2);
         }
     } else {
-        idx -= 1;
-        if let Some(dst) = buf.get_mut(idx) {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                *dst = b'0' + (rem32 as u8);
-            }
+        // SAFETY: Exactly 1 byte remains at `dst[0]`.
+        unsafe {
+            *dst = b'0'.wrapping_add(rem32 as u8);
         }
     }
-    idx
 }
 
 impl Deref for ByteBuf<'_> {
@@ -407,6 +589,20 @@ impl AsMut<[u8]> for ByteBuf<'_> {
     }
 }
 
+impl Borrow<[u8]> for ByteBuf<'_> {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl BorrowMut<[u8]> for ByteBuf<'_> {
+    #[inline]
+    fn borrow_mut(&mut self) -> &mut [u8] {
+        self.as_mut_bytes()
+    }
+}
+
 impl<U: AsRef<[u8]> + ?Sized> PartialEq<U> for ByteBuf<'_> {
     #[inline]
     fn eq(&self, other: &U) -> bool {
@@ -415,6 +611,27 @@ impl<U: AsRef<[u8]> + ?Sized> PartialEq<U> for ByteBuf<'_> {
 }
 
 impl Eq for ByteBuf<'_> {}
+
+impl PartialOrd for ByteBuf<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ByteBuf<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl Hash for ByteBuf<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
 
 impl fmt::Write for ByteBuf<'_> {
     #[inline]
