@@ -32,13 +32,24 @@ pub fn write_stderr(bytes: &[u8]) -> Result<usize, Errno> {
     sys::write(Fd::STDERR, bytes)
 }
 
+pub fn write_stdout_all(bytes: &[u8]) -> Result<(), Errno> {
+    sys::write_all(Fd::STDOUT, bytes)
+}
+
+pub fn write_stderr_all(bytes: &[u8]) -> Result<(), Errno> {
+    sys::write_all(Fd::STDERR, bytes)
+}
+
 pub fn exit(code: i32) -> ! {
     sys::exit_group(code)
 }
 
-/// Internal symbol anchor referenced by `rcore::entry!` so the linker always extracts
-/// the archive member defining `_start` and `.note.ABI-tag` from `librcore.rlib`,
-/// even if `main` calls no other functions in `rcore`.
+/// Internal symbol anchors referenced by `rcore::entry!` so single-pass and multi-pass linkers
+/// always extract `_start`, `.note.ABI-tag`, and freestanding C memory symbols from `librcore.rlib`.
+#[cfg(all(not(test), not(miri)))]
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub use mem::__rcore_mem_anchor;
 #[cfg(all(not(test), not(miri)))]
 #[doc(hidden)]
 #[allow(unused_imports)]
@@ -53,36 +64,37 @@ pub use sys::__rcore_miri_start;
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
-        #[cfg(not(miri))]
-        #[doc(hidden)]
-        #[allow(unsafe_code)]
-        #[used]
-        static __RCORE_ENTRY_ANCHOR: unsafe extern "C" fn() -> ! = $crate::__rcore_start;
+        const _: () = {
+            #[cfg(not(miri))]
+            #[allow(unsafe_code)]
+            #[used]
+            static __RCORE_ENTRY_ANCHOR: (unsafe extern "C" fn() -> !, extern "C" fn()) =
+                ($crate::__rcore_start, $crate::__rcore_mem_anchor);
 
-        #[cfg(not(miri))]
-        #[doc(hidden)]
-        #[allow(unsafe_code)]
-        #[unsafe(no_mangle)]
-        pub extern "Rust" fn __rcore_main(args: $crate::ProcessArgs) -> i32 {
-            let main_fn: fn($crate::ProcessArgs) -> i32 = $main;
-            main_fn(args)
-        }
+            #[cfg(not(miri))]
+            #[allow(unsafe_code, unreachable_pub)]
+            #[unsafe(no_mangle)]
+            pub extern "Rust" fn __rcore_main(args: $crate::ProcessArgs) -> i32 {
+                let main_fn: fn($crate::ProcessArgs) -> i32 = $main;
+                main_fn(args)
+            }
 
-        #[cfg(miri)]
-        #[doc(hidden)]
-        #[allow(unsafe_code)]
-        #[unsafe(no_mangle)]
-        fn miri_start(argc: isize, argv: *const *const u8) -> isize {
-            let main_fn: fn($crate::ProcessArgs) -> i32 = $main;
-            // SAFETY: Miri invokes `miri_start` once at program startup with valid `(argc, argv)`.
-            unsafe { $crate::__rcore_miri_start(argc, argv, main_fn) }
-        }
+            #[cfg(miri)]
+            #[allow(unsafe_code)]
+            #[unsafe(no_mangle)]
+            fn miri_start(argc: isize, argv: *const *const u8) -> isize {
+                let main_fn: fn($crate::ProcessArgs) -> i32 = $main;
+                // SAFETY: Miri invokes `miri_start` once at program startup with valid `(argc, argv)`.
+                // `const _: ()` hides `miri_start` from safe lexical scope, and `STARTED` aborts re-entry.
+                unsafe { $crate::__rcore_miri_start(argc, argv, main_fn) }
+            }
+        };
     };
 }
 
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    let _ = write_stderr(b"panic\n");
+    let _ = write_stderr_all(b"panic\n");
     exit(1)
 }

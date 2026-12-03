@@ -33,8 +33,8 @@ verify-elf:
 
 [private]
 miri-inner:
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo miri test --test startup_and_mem --test minimal_entry --test alloc_suite --test alloc_bench
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" cargo miri test --test alloc_suite
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo miri test --test smoke --test minimal_entry --test startup_and_mem --test alloc_suite --test alloc_bench
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" cargo miri test --test startup_and_mem --test alloc_suite
 
 # Run Miri with strict provenance on startup stack, memory routines, and allocator suite
 miri:

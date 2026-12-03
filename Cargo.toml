@@ -64,6 +64,8 @@ unreachable_pub = "deny"
 trivial_casts = "deny"
 trivial_numeric_casts = "deny"
 missing_debug_implementations = "deny"
+ffi_unwind_calls = "deny"
+elided_lifetimes_in_paths = "deny"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }

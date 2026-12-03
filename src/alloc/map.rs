@@ -129,11 +129,30 @@ impl MemoryMap {
             return Err(MapError::InvalidPageSize);
         }
 
-        let map_granularity = match config.huge_pages {
-            HugePagePolicy::None | HugePagePolicy::Transparent => config.page_size,
-            HugePagePolicy::Explicit2Mb => config.page_size.max(Align::HUGE_2M.as_usize()),
-            HugePagePolicy::Explicit1Gb => config.page_size.max(Align::HUGE_1G.as_usize()),
+        #[cfg(all(not(miri), not(target_arch = "x86_64")))]
+        if config.page_size < 65_536 {
+            match crate::sys::ensure_os_page_aligned(config.page_size) {
+                Ok(()) => {}
+                Err(Errno::EINVAL) => return Err(MapError::InvalidPageSize),
+                Err(err) => return Err(MapError::Sys(err)),
+            }
+        }
+
+        let (map_granularity, hugetlb_limit) = match config.huge_pages {
+            HugePagePolicy::None | HugePagePolicy::Transparent => (config.page_size, None),
+            HugePagePolicy::Explicit2Mb => {
+                (Align::HUGE_2M.as_usize(), Some(Align::HUGE_2M.as_usize()))
+            }
+            HugePagePolicy::Explicit1Gb => {
+                (Align::HUGE_1G.as_usize(), Some(Align::HUGE_1G.as_usize()))
+            }
         };
+
+        if let Some(limit) = hugetlb_limit
+            && config.page_size > limit
+        {
+            return Err(MapError::InvalidConfig);
+        }
 
         let usable_len = round_up_pow2(size, map_granularity).ok_or(MapError::InvalidSize)?;
         if usable_len > MAX_ALLOC_BYTES {
@@ -154,12 +173,10 @@ impl MemoryMap {
             GuardPolicy::Pages(n) => n,
         };
 
-        let is_explicit_hugetlb = matches!(
-            config.huge_pages,
-            HugePagePolicy::Explicit2Mb | HugePagePolicy::Explicit1Gb
-        );
+        let is_explicit_hugetlb = hugetlb_limit.is_some();
         if is_explicit_hugetlb && (guard_pages > 0 || target_align > map_granularity) {
-            // `hugetlbfs` mappings cannot split `PROT_NONE` base-page guards via `mprotect`.
+            // `hugetlbfs` mappings cannot split `PROT_NONE` base-page guards via `mprotect`
+            // or align beyond the kernel hugepage size without wasting physical hugepages.
             return Err(MapError::InvalidConfig);
         }
 
@@ -199,6 +216,7 @@ impl MemoryMap {
     /// Calling `arena()` a second time after an earlier `Arena` (and all slices/pools carved
     /// from it) has ended reuses the mapping safely without OS syscalls.
     #[must_use]
+    #[inline]
     #[allow(unsafe_code)]
     pub const fn arena(&mut self) -> Arena<'_> {
         let virgin = self.virgin_zeroed;
@@ -332,8 +350,9 @@ impl MemoryMap {
         }
 
         if config.lock_in_ram {
+            let on_fault = config.prefault == PrefaultPolicy::Lazy;
             // SAFETY: `[usable_ptr..+usable_len]` is an owned writable mapping.
-            let lock_res = unsafe { imp::mlock_region(usable_ptr, usable_len) };
+            let lock_res = unsafe { imp::mlock_region(usable_ptr, usable_len, on_fault) };
             if let Err(err) = lock_res {
                 // SAFETY: Unmap owned reservation on `mlock` failure.
                 let _ = unsafe { imp::munmap_region(raw_ptr, raw_len) };
@@ -357,30 +376,34 @@ impl MemoryMap {
     fn prefault_writable(ptr: NonNull<u8>, len: usize) -> Result<(), Errno> {
         use crate::sys as imp;
 
-        // Try synchronous kernel pre-faulting first (`MADV_POPULATE_WRITE`, Linux 5.14+).
-        // SAFETY: `[ptr..ptr + len]` is an owned writable anonymous mapping.
-        match unsafe { imp::madvise_region(ptr, len, imp::MADV_POPULATE_WRITE) } {
-            Ok(()) => Ok(()),
-            Err(Errno::EINVAL | Errno::ENOSYS | Errno::EPERM | Errno::EOPNOTSUPP) => {
-                // Fallback for kernels < 5.14, user-mode emulators, or strict seccomp filters:
-                // write `0` once per 4 KiB page (minimum Linux page size) so every PTE/PMD is
-                // faulted writable even if `config.page_size` exceeds the host OS page size.
-                let base = ptr.as_ptr();
-                let mut offset = 0usize;
+        loop {
+            // Try synchronous kernel pre-faulting (`MADV_POPULATE_WRITE`, Linux 5.14+),
+            // retrying automatically if interrupted by a signal (`EINTR`).
+            // SAFETY: `[ptr..ptr + len]` is an owned writable anonymous mapping.
+            match unsafe { imp::madvise_region(ptr, len, imp::MADV_POPULATE_WRITE) } {
+                Ok(()) => return Ok(()),
+                Err(Errno::EINTR) => {}
+                Err(Errno::EINVAL | Errno::ENOSYS | Errno::EPERM | Errno::EOPNOTSUPP) => {
+                    // Fallback for kernels < 5.14, user-mode emulators, or strict seccomp filters:
+                    // write `0` once per 4 KiB page (minimum Linux page size) so every PTE/PMD is
+                    // faulted writable even if `config.page_size` exceeds the host OS page size.
+                    let base = ptr.as_ptr();
+                    let mut offset = 0usize;
 
-                while offset < len {
-                    // SAFETY: `offset < len` within `[ptr..ptr + len]`.
-                    let page_ptr = unsafe { base.add(offset) };
-                    // SAFETY: Volatile zero-byte write faults page writable without changing zero state.
-                    unsafe {
-                        core::ptr::write_volatile(page_ptr, 0u8);
+                    while offset < len {
+                        // SAFETY: `offset < len` within `[ptr..ptr + len]`.
+                        let page_ptr = unsafe { base.add(offset) };
+                        // SAFETY: Volatile zero-byte write faults page writable without changing zero state.
+                        unsafe {
+                            core::ptr::write_volatile(page_ptr, 0u8);
+                        }
+                        offset = offset.wrapping_add(4096);
                     }
-                    offset += 4096;
-                }
 
-                Ok(())
+                    return Ok(());
+                }
+                Err(hard_err) => return Err(hard_err),
             }
-            Err(hard_err) => Err(hard_err),
         }
     }
 
@@ -389,18 +412,20 @@ impl MemoryMap {
         usable_len: usize,
         guard_bytes: usize,
         base_align: Align,
-        _is_explicit_hugetlb: bool,
+        is_explicit_hugetlb: bool,
         config: MapConfig,
     ) -> Result<Self, MapError> {
-        // Mirror address-space overflow checks under Miri so invalid configs fail identically.
-        let extra_align = base_align.as_usize().saturating_sub(4096);
-        let total_guards = guard_bytes.checked_mul(2).ok_or(MapError::InvalidConfig)?;
-        let reserve_len = usable_len
-            .checked_add(total_guards)
-            .and_then(|n| n.checked_add(extra_align))
-            .ok_or(MapError::InvalidConfig)?;
-        if reserve_len > MAX_ALLOC_BYTES {
-            return Err(MapError::InvalidConfig);
+        // Mirror Linux address-space overflow checks identically under Miri.
+        if !is_explicit_hugetlb && (guard_bytes > 0 || base_align.as_usize() > 4096) {
+            let extra_align = base_align.as_usize().saturating_sub(4096);
+            let total_guards = guard_bytes.checked_mul(2).ok_or(MapError::InvalidConfig)?;
+            let reserve_len = usable_len
+                .checked_add(total_guards)
+                .and_then(|n| n.checked_add(extra_align))
+                .ok_or(MapError::InvalidConfig)?;
+            if reserve_len > MAX_ALLOC_BYTES {
+                return Err(MapError::InvalidConfig);
+            }
         }
 
         let usable_ptr = crate::sys::miri_map_zeroed(usable_len, base_align.as_usize())

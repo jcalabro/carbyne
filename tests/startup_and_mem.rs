@@ -6,6 +6,31 @@ use rcore::{AuxKey, ProcessArgs, SyntheticAux, SyntheticStackFrame};
 
 rcore::entry!(main);
 
+mod submodule_hygiene_check {
+    #[allow(dead_code)]
+    fn dummy_entry(_: rcore::ProcessArgs) -> i32 {
+        0
+    }
+
+    // Regression check: `rcore::entry!` inside a private module must not trigger `unreachable_pub`
+    // or collide when gated under `#[cfg(any())]`.
+    #[cfg(any())]
+    rcore::entry!(dummy_entry);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PaddedRef<'a> {
+    tag: u8,
+    // 7 uninitialized padding bytes precede `ptr` on 64-bit targets.
+    ptr: &'a u64,
+    tail: u16,
+    // 6 uninitialized trailing padding bytes follow `tail` on 64-bit targets.
+}
+
+#[repr(C, align(64))]
+struct AlignedBuf([u8; 256]);
+
 const fn check(cond: bool, code: i32) -> Result<(), i32> {
     if cond { Ok(()) } else { Err(code) }
 }
@@ -92,6 +117,10 @@ fn verify_edge_case_frames() -> Result<(), i32> {
     check(az.env(b"SHADOW") == Some(b"found"), 40)?;
     check(az.env(b"").is_none(), 41)?;
     check(az.env(b"COMPLEX=a").is_none(), 42)?;
+    check(az.env(b"COMPLEX\0a").is_none(), 42)?;
+
+    // 2b. Safe-Rust soundness regression checks + env prefix collisions.
+    verify_synthetic_soundness_and_env_prefixes()?;
 
     let bare = az.env_entry(2).ok_or(43)?;
     check(bare.key() == b"BARE_KEY" && bare.value().is_none(), 44)?;
@@ -129,6 +158,54 @@ fn verify_edge_case_frames() -> Result<(), i32> {
     Ok(())
 }
 
+fn verify_synthetic_soundness_and_env_prefixes() -> Result<(), i32> {
+    let mut bad_frame = SyntheticStackFrame::<8>::new();
+    check(
+        bad_frame
+            .build(
+                0,
+                &[],
+                &[],
+                &[SyntheticAux::Int(AuxKey::RANDOM, 0xdead_beef)],
+            )
+            .is_none(),
+        42,
+    )?;
+    check(
+        bad_frame
+            .build(
+                0,
+                &[],
+                &[],
+                &[SyntheticAux::Int(AuxKey::EXECFN, 0xdead_beef)],
+            )
+            .is_none(),
+        42,
+    )?;
+    check(
+        bad_frame
+            .build(0, &[], &[], &[SyntheticAux::Int(AuxKey::NULL, 0)])
+            .is_none(),
+        42,
+    )?;
+
+    let rnd16 = *b"0123456789abcdef";
+    let mut pframe = SyntheticStackFrame::<12>::new();
+    let pargs = pframe
+        .build(
+            0,
+            &[],
+            &[c"FOOBAR=1", c"FOO", c"FOO=2"],
+            &[SyntheticAux::Random(&rnd16)],
+        )
+        .ok_or(42)?;
+    check(pargs.env(b"FOO") == Some(b"2"), 42)?;
+    check(pargs.env(b"FOOBAR") == Some(b"1"), 42)?;
+    check(pargs.env(b"FOOBA").is_none(), 42)?;
+    check(pargs.env(b"FOOBARBAZ").is_none(), 42)?;
+    check(pargs.aux_ptr(AuxKey::RANDOM) == Some(rnd16.as_ptr()), 42)?;
+    Ok(())
+}
 // Deterministic property test: generates 64 distinct synthetic ELF startup frames
 // from a xorshift64 PRNG and verifies forward/reverse iteration, lookups, and auxv.
 const PROP_SEEDS: usize = 64;
@@ -232,6 +309,7 @@ fn verify_property_frames() -> Result<(), i32> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_mem_routines() -> Result<(), i32> {
     let mut src = [0u8; 260];
     let mut dst = [0u8; 260];
@@ -282,7 +360,7 @@ fn verify_mem_routines() -> Result<(), i32> {
     check(buf[2..70].iter().all(|&b| b == 0xff), 84)?;
     check(buf[70..90].iter().all(|&b| b == 0xab), 85)?;
 
-    // `compare` uses unsigned byte comparison (`0x80 > 0x7f`).
+    // `compare` uses unsigned byte comparison (`0x80 > 0x7f`) and breaks prefix ties by length.
     let hi = [0x01u8, 0x80, 0x00];
     let lo = [0x01u8, 0x7f, 0xff];
 
@@ -295,6 +373,10 @@ fn verify_mem_routines() -> Result<(), i32> {
         cmp_pos > 0 && cmp_neg < 0 && cmp_eq == 0 && cmp_zero == 0,
         86,
     )?;
+    check(rcore::mem::compare(b"abc", b"") > 0, 86)?;
+    check(rcore::mem::compare(b"", b"abc") < 0, 86)?;
+    check(rcore::mem::compare(b"abc", b"abcdef") < 0, 86)?;
+    check(rcore::mem::compare(b"abcdef", b"abc") > 0, 86)?;
 
     // `c_str_len` on empty and non-empty strings.
     let empty_c = c"";
@@ -365,21 +447,164 @@ fn verify_mem_routines() -> Result<(), i32> {
     Ok(())
 }
 
+fn verify_provenance_memmove() -> Result<(), i32> {
+    let targets = [10u64, 20, 30, 40, 50, 60, 70, 80];
+    let init_items = [
+        PaddedRef {
+            tag: 0,
+            ptr: &targets[0],
+            tail: 100,
+        },
+        PaddedRef {
+            tag: 1,
+            ptr: &targets[1],
+            tail: 101,
+        },
+        PaddedRef {
+            tag: 2,
+            ptr: &targets[2],
+            tail: 102,
+        },
+        PaddedRef {
+            tag: 3,
+            ptr: &targets[3],
+            tail: 103,
+        },
+        PaddedRef {
+            tag: 4,
+            ptr: &targets[4],
+            tail: 104,
+        },
+        PaddedRef {
+            tag: 5,
+            ptr: &targets[5],
+            tail: 105,
+        },
+        PaddedRef {
+            tag: 6,
+            ptr: &targets[6],
+            tail: 106,
+        },
+        PaddedRef {
+            tag: 7,
+            ptr: &targets[7],
+            tail: 107,
+        },
+    ];
+
+    for count in 0..=5usize {
+        for shift in 1..=2usize {
+            let mut work = init_items;
+            check(
+                rcore::mem::copy_elements_within(&mut work, 0, shift, count),
+                95,
+            )?;
+            for i in 0..count {
+                let item = work[shift + i];
+                check(
+                    item.tag == init_items[i].tag
+                        && *item.ptr == targets[i]
+                        && item.tail == init_items[i].tail,
+                    96,
+                )?;
+            }
+
+            work = init_items;
+            check(
+                rcore::mem::copy_elements_within(&mut work, shift, 0, count),
+                97,
+            )?;
+            for i in 0..count {
+                let item = work[i];
+                check(
+                    item.tag == init_items[shift + i].tag
+                        && *item.ptr == targets[shift + i]
+                        && item.tail == init_items[shift + i].tail,
+                    98,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_simd_boundaries() -> Result<(), i32> {
+    let mut cbuf = AlignedBuf([b'x'; 256]);
+
+    #[cfg(miri)]
+    let offsets: &[usize] = &[0, 1, 7, 15, 16, 31, 47, 63];
+    #[cfg(not(miri))]
+    let offsets: &[usize] = &[
+        0, 1, 2, 3, 7, 8, 14, 15, 16, 17, 23, 31, 32, 33, 47, 48, 49, 62, 63,
+    ];
+
+    #[cfg(miri)]
+    let lengths: &[usize] = &[0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 128];
+    #[cfg(not(miri))]
+    let lengths: &[usize] = &[
+        0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 95, 96, 127, 128,
+        129, 140,
+    ];
+
+    for &off in offsets {
+        for &len in lengths {
+            for i in 0..len {
+                cbuf.0[off + i] = match i & 3 {
+                    0 => 0x01,
+                    1 => 0x80,
+                    2 => 0xff,
+                    _ => b'A',
+                };
+            }
+            cbuf.0[off + len] = 0;
+            let cstr = CStr::from_bytes_until_nul(&cbuf.0[off..]).map_err(|_| 99)?;
+            check(rcore::mem::c_str_len(cstr) == len, 100)?;
+            cbuf.0[off + len] = b'x';
+        }
+    }
+
+    let s1 = [0x7fu8; 160];
+    let mut s2 = [0x7fu8; 160];
+    for &len in &[16usize, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+        #[cfg(miri)]
+        let step = 7usize;
+        #[cfg(not(miri))]
+        let step = 1usize;
+
+        let mut pos = 0usize;
+        while pos < len {
+            s2[pos] = 0x80;
+            check(
+                rcore::mem::compare(&s1[1..=len], &s2[1..=len]) == if pos == 0 { 0 } else { -1 },
+                101,
+            )?;
+            check(rcore::mem::compare(&s1[..len], &s2[..len]) == -1, 102)?;
+            check(rcore::mem::compare(&s2[..len], &s1[..len]) == 1, 103)?;
+            s2[pos] = 0x7e;
+            check(rcore::mem::compare(&s1[..len], &s2[..len]) == 1, 104)?;
+            s2[pos] = 0x7f;
+            pos += step;
+        }
+    }
+
+    Ok(())
+}
+
 fn run(args: ProcessArgs) -> Result<(), i32> {
     verify_live_args(args)?;
     verify_edge_case_frames()?;
     verify_property_frames()?;
     verify_mem_routines()?;
+    verify_provenance_memmove()?;
+    verify_simd_boundaries()?;
     Ok(())
 }
 
 fn main(args: ProcessArgs) -> i32 {
     match run(args) {
         Ok(()) => {
-            #[cfg(not(miri))]
-            {
-                let _ = rcore::write_stdout(b"startup_and_mem ok\n");
-            }
+            let _ = rcore::write_stdout_all(b"startup_and_mem ok\n");
             0
         }
         Err(code) => code,

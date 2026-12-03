@@ -539,7 +539,71 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
         return Err(63);
     }
 
+    // 3. Place strings and slices ending at `usable[cap - 1]` right before the trailing
+    //    `PROT_NONE` guard page to verify vectorized routines never over-read a page boundary.
+    for b in usable.iter_mut() {
+        *b = b'Z';
+    }
+    for len in 0..=140usize {
+        let start = cap - 1 - len;
+        usable[cap - 1] = 0;
+        let cstr = core::ffi::CStr::from_bytes_until_nul(&usable[start..]).map_err(|_| 64)?;
+        if rcore::mem::c_str_len(cstr) != len {
+            return Err(65);
+        }
+        usable[cap - 1] = b'Z';
+
+        if len > 0 {
+            let tail_a = &usable[cap - len..cap];
+            let head_b = &usable[..len];
+            if rcore::mem::compare(tail_a, head_b) != 0 {
+                return Err(66);
+            }
+            usable[cap - 1] = b'z';
+            if rcore::mem::compare(&usable[cap - len..cap], &usable[..len]) <= 0 {
+                return Err(67);
+            }
+            usable[cap - 1] = b'Z';
+        }
+    }
+
+    rcore::mem::fill(&mut usable[cap - 33..cap], 0x3c);
+    if !rcore::mem::copy_within(usable, cap - 65, cap - 33, 33) {
+        return Err(68);
+    }
+    if !rcore::mem::copy_within(usable, 0, 1, 65) {
+        return Err(69);
+    }
+
+    map.unmap().map_err(|_| 69)?;
     Ok(())
+}
+
+/// On AArch64 targets compiled with `+sve`, verifies that syscall wrappers preserve live SVE
+/// registers across Linux `el0_svc` (`svc #0`), which zeroes `z0..z31[VL-1:128]` and `p0..p15`.
+#[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
+#[inline(never)]
+fn test_aarch64_sve_syscall_preservation() -> Result<(), i32> {
+    let mut a = core::hint::black_box([0x5a_u64; 128]);
+    let delta = core::hint::black_box(0x0a_u64);
+    for slot in &mut a {
+        *slot = slot.wrapping_add(delta);
+    }
+
+    let t = core::hint::black_box(rcore::monotonic_nanos().map_err(|_| 80)?);
+    let _ = core::hint::black_box(rcore::page_fault_counts().map_err(|_| 81)?);
+
+    let zero = t & 0;
+    for slot in &mut a {
+        *slot = slot.wrapping_add(delta + zero);
+    }
+
+    let final_arr = core::hint::black_box(a);
+    if final_arr.iter().all(|&v| v == 0x6e) {
+        Ok(())
+    } else {
+        Err(82)
+    }
 }
 
 fn resolve_self_cstr(args: ProcessArgs, scratch: &mut [u8; 512]) -> *const u8 {
@@ -599,6 +663,11 @@ fn main(args: ProcessArgs) -> i32 {
         return code;
     }
 
-    let _ = rcore::write_stdout(b"kernel_edge_runner ok\n");
+    #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
+    if let Err(code) = test_aarch64_sve_syscall_preservation() {
+        return code;
+    }
+
+    let _ = rcore::write_stdout_all(b"kernel_edge_runner ok\n");
     0
 }

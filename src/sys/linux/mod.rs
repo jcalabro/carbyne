@@ -5,9 +5,9 @@ mod aarch64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 use aarch64 as arch;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 use x86_64 as arch;
 
 use core::ptr::NonNull;
@@ -40,9 +40,9 @@ pub(crate) const MADV_DONTDUMP: usize = 16;
 pub(crate) const MADV_POPULATE_WRITE: usize = 23;
 
 #[cfg(not(miri))]
-const CLOCK_MONOTONIC: usize = 1;
+const MLOCK_ONFAULT: usize = 0x01;
 #[cfg(not(miri))]
-const CLOCK_MONOTONIC_RAW: usize = 4;
+const CLOCK_MONOTONIC: usize = 1;
 #[cfg(not(miri))]
 const RUSAGE_SELF: usize = 0;
 
@@ -84,6 +84,8 @@ pub unsafe fn __rcore_miri_start(
     argv: *const *const u8,
     main_fn: fn(crate::ProcessArgs) -> i32,
 ) -> isize {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
     const MAX_MIRI_ARGS: usize = 32;
     const RANDOM_BYTES: [u8; 16] = *b"rcore-miri-seed!";
     const EXEC_NAME: &[u8] = b"/miri/rcore_bin\0";
@@ -97,12 +99,17 @@ pub unsafe fn __rcore_miri_start(
 
     struct SyncFrame(core::cell::UnsafeCell<MiriFrame>);
 
-    // SAFETY: Accessed only once on the single initial thread in `__rcore_miri_start`.
+    // SAFETY: Guarded by `STARTED` so `STARTUP_FRAME` is written at most once before any shared borrow.
     unsafe impl Sync for SyncFrame {}
 
+    static STARTED: AtomicBool = AtomicBool::new(false);
     static STARTUP_FRAME: SyncFrame = SyncFrame(core::cell::UnsafeCell::new(MiriFrame {
         slots: [core::ptr::null(); 2 + MAX_MIRI_ARGS + 3 + 8],
     }));
+
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return 101;
+    }
 
     let count = usize::try_from(argc).unwrap_or(0).min(MAX_MIRI_ARGS);
     let mut frame = MiriFrame {
@@ -141,7 +148,7 @@ pub unsafe fn __rcore_miri_start(
 
     let dst = STARTUP_FRAME.0.get();
 
-    // SAFETY: Runs once before user `main`; `STARTUP_FRAME` is never mutated afterward.
+    // SAFETY: `STARTED` guarantees this write runs once prior to creating any `&'static` references.
     unsafe {
         core::ptr::write(dst, frame);
     }
@@ -154,6 +161,8 @@ pub unsafe fn __rcore_miri_start(
     main_fn(args) as isize
 }
 
+#[cfg(not(miri))]
+#[inline]
 fn decode(ret: isize) -> Result<usize, Errno> {
     // Linux encodes syscall errors in `-4095..=-1` (`-MAX_ERRNO..=-1`); all other
     // values (including high 57-bit LA57 addresses) are successful return values.
@@ -167,37 +176,101 @@ fn decode(ret: isize) -> Result<usize, Errno> {
 
 #[allow(unsafe_code)]
 pub fn write(fd: Fd, buf: &[u8]) -> Result<usize, Errno> {
-    let raw_fd = (fd.as_raw() as isize).cast_unsigned();
+    #[cfg(not(miri))]
+    {
+        // Zero-extend 32-bit `unsigned int fd` to match Linux syscall ABI and strict seccomp filters.
+        let raw_fd = fd.as_raw().cast_unsigned() as usize;
 
-    // SAFETY: `buf` is valid for reads of `buf.len()` bytes for the duration of `write(2)`.
-    let ret = unsafe { arch::syscall3(arch::SYS_WRITE, raw_fd, buf.as_ptr().addr(), buf.len()) };
+        // SAFETY: `buf` is valid for reads of `buf.len()` bytes with intact provenance.
+        let ret = unsafe { arch::syscall_write(raw_fd, buf.as_ptr(), buf.len()) };
 
-    decode(ret)
+        decode(ret)
+    }
+
+    #[cfg(miri)]
+    {
+        unsafe extern "C" {
+            #[link_name = "write"]
+            fn miri_libc_write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
+        }
+
+        let raw_fd = fd.as_raw();
+        if raw_fd < 0 {
+            return Err(Errno::EBADF);
+        }
+
+        // SAFETY: Miri's built-in `write` shim validates initialized bytes in `buf` and handles
+        // stdout/stderr even with Miri isolation enabled.
+        let ret = unsafe { miri_libc_write(raw_fd, buf.as_ptr().cast(), buf.len()) };
+        if ret < 0 {
+            return Err(Errno::EPERM);
+        }
+
+        Ok(ret.cast_unsigned())
+    }
+}
+
+/// Writes the entirety of `buf` to `fd`, retrying on `Errno::EINTR` and advancing across partial writes.
+pub fn write_all(fd: Fd, mut buf: &[u8]) -> Result<(), Errno> {
+    while !buf.is_empty() {
+        match write(fd, buf) {
+            Ok(0) => return Err(Errno::EPIPE),
+            Ok(n) => {
+                buf = buf.get(n..).ok_or(Errno::EINVAL)?;
+            }
+            Err(Errno::EINTR) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
 }
 
 #[allow(unsafe_code)]
 pub fn exit_group(code: i32) -> ! {
-    let raw_code = (code as isize).cast_unsigned();
+    #[cfg(not(miri))]
+    {
+        let raw_code = code.cast_unsigned() as usize;
 
-    // Terminate all threads in the process (`exit_group(2)`).
-    // SAFETY: `SYS_EXIT_GROUP` takes a single exit status integer.
-    let _ = unsafe { arch::syscall1(arch::SYS_EXIT_GROUP, raw_code) };
+        // Terminate all threads in the process (`exit_group(2)`).
+        // SAFETY: `SYS_EXIT_GROUP` takes a single exit status integer.
+        let _ = unsafe { arch::syscall1(arch::SYS_EXIT_GROUP, raw_code) };
 
-    // Fall back to single-thread `exit(2)` if a seccomp filter or minimal kernel
-    // rejected `exit_group` with `ENOSYS`/`EPERM`.
-    exit(code)
+        // Fall back to single-thread `exit(2)` if a seccomp filter or minimal kernel
+        // rejected `exit_group` with `ENOSYS`/`EPERM`.
+        exit(code)
+    }
+
+    #[cfg(miri)]
+    {
+        exit(code)
+    }
 }
 
 #[allow(unsafe_code)]
 pub fn exit(code: i32) -> ! {
-    let raw_code = (code as isize).cast_unsigned();
+    #[cfg(not(miri))]
+    {
+        let raw_code = code.cast_unsigned() as usize;
 
-    // SAFETY: `SYS_EXIT` takes a single exit status integer.
-    let _ = unsafe { arch::syscall1(arch::SYS_EXIT, raw_code) };
+        // SAFETY: `SYS_EXIT` takes a single exit status integer.
+        let _ = unsafe { arch::syscall1(arch::SYS_EXIT, raw_code) };
 
-    // If a hostile seccomp policy prevented even `SYS_EXIT` from terminating the
-    // task, trap deterministically (`SIGILL`) rather than invoking `noreturn` UB.
-    arch::trap()
+        // If a hostile seccomp policy prevented even `SYS_EXIT` from terminating the
+        // task, trap deterministically (`SIGILL`) rather than invoking `noreturn` UB.
+        arch::trap()
+    }
+
+    #[cfg(miri)]
+    {
+        unsafe extern "C" {
+            #[link_name = "exit"]
+            fn miri_libc_exit(status: i32) -> !;
+        }
+
+        // SAFETY: Invokes Miri's process-exit shim directly.
+        unsafe { miri_libc_exit(code) }
+    }
 }
 
 /// Maps `len` bytes of private anonymous virtual memory with `prot` and `extra_flags`.
@@ -208,10 +281,16 @@ pub(crate) fn mmap_anonymous(
     prot: usize,
     extra_flags: usize,
 ) -> Result<NonNull<u8>, Errno> {
+    const ALLOWED_EXTRA: usize = MAP_HUGETLB | MAP_HUGE_2MB | MAP_HUGE_1GB;
+
+    if (extra_flags & !ALLOWED_EXTRA) != 0 {
+        return Err(Errno::EINVAL);
+    }
+
     let flags = MAP_PRIVATE | MAP_ANONYMOUS | extra_flags;
 
-    // SAFETY: Anonymous `mmap` with `addr = NULL`, `fd = -1`, `offset = 0` creates a fresh
-    // disjoint mapping without mutating existing Rust allocations.
+    // SAFETY: Anonymous `mmap` with `addr = NULL`, `fd = -1`, `offset = 0`, and no `MAP_FIXED`
+    // creates a fresh disjoint mapping without mutating existing Rust allocations.
     let raw = unsafe { arch::syscall_mmap(core::ptr::null_mut(), len, prot, flags, -1, 0) };
     let signed_addr = raw.addr().cast_signed();
 
@@ -221,6 +300,24 @@ pub(crate) fn mmap_anonymous(
     }
 
     NonNull::new(raw).ok_or(Errno::ENOMEM)
+}
+
+/// Verifies on variable-page-size architectures (e.g. 4K/16K/64K `AArch64`) that `page_size`
+/// is at least as large as the running kernel's `PAGE_SIZE`, preventing sub-page `mprotect`
+/// calls from rounding up and silently overwriting trailing `PROT_NONE` guard pages.
+#[cfg(all(not(miri), not(target_arch = "x86_64")))]
+#[allow(unsafe_code)]
+pub(crate) fn ensure_os_page_aligned(page_size: usize) -> Result<(), Errno> {
+    let probe_addr = core::ptr::without_provenance_mut::<u8>(page_size);
+
+    // SAFETY: `mprotect(addr, 0, PROT_NONE)` with `len == 0` performs a pure kernel `PAGE_MASK`
+    // alignment check in `do_mprotect_pkey` without modifying any VMA or memory permissions.
+    let ret = unsafe { arch::syscall_mprotect(probe_addr, 0, PROT_NONE) };
+
+    match decode(ret) {
+        Ok(_) | Err(Errno::ENOSYS | Errno::EPERM | Errno::EACCES) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Updates memory protection flags on `[ptr..ptr + len]`.
@@ -236,7 +333,7 @@ pub(crate) unsafe fn mprotect_region(
     prot: usize,
 ) -> Result<(), Errno> {
     // SAFETY: Caller guarantees `[ptr..ptr + len]` is a valid owned page-aligned mapping span.
-    let ret = unsafe { arch::syscall3(arch::SYS_MPROTECT, ptr.as_ptr().addr(), len, prot) };
+    let ret = unsafe { arch::syscall_mprotect(ptr.as_ptr(), len, prot) };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -255,27 +352,34 @@ pub(crate) unsafe fn madvise_region(
     advice: usize,
 ) -> Result<(), Errno> {
     // SAFETY: Caller guarantees `[ptr..ptr + len]` is owned and `advice` preserves memory safety.
-    let ret = unsafe { arch::syscall3(arch::SYS_MADVISE, ptr.as_ptr().addr(), len, advice) };
+    let ret = unsafe { arch::syscall_madvise(ptr.as_ptr(), len, advice) };
     let _ = decode(ret)?;
     Ok(())
 }
 
 /// Locks `[ptr..ptr + len]` into physical RAM (`mlock2` with fallback to `mlock`).
+/// When `on_fault` is `true`, uses `MLOCK_ONFAULT` so pages lock lazily as they fault.
 ///
 /// # Safety
 ///
 /// `[ptr..ptr + len]` must belong to a valid mapping owned by the caller.
 #[cfg(not(miri))]
 #[allow(unsafe_code)]
-pub(crate) unsafe fn mlock_region(ptr: NonNull<u8>, len: usize) -> Result<(), Errno> {
-    // SAFETY: `mlock2(addr, len, 0)` pins resident pages without altering memory contents.
-    let ret = unsafe { arch::syscall3(arch::SYS_MLOCK2, ptr.as_ptr().addr(), len, 0) };
+pub(crate) unsafe fn mlock_region(
+    ptr: NonNull<u8>,
+    len: usize,
+    on_fault: bool,
+) -> Result<(), Errno> {
+    let flags = if on_fault { MLOCK_ONFAULT } else { 0 };
+
+    // SAFETY: `mlock2(addr, len, flags)` pins pages without altering memory contents.
+    let ret = unsafe { arch::syscall_mlock2(ptr.as_ptr(), len, flags) };
 
     match decode(ret) {
         Ok(_) => Ok(()),
-        Err(Errno::ENOSYS) => {
-            // SAFETY: Fallback `mlock(addr, len)` for kernels prior to Linux 4.4.
-            let legacy = unsafe { arch::syscall2(arch::SYS_MLOCK, ptr.as_ptr().addr(), len) };
+        Err(Errno::ENOSYS | Errno::EINVAL | Errno::EPERM | Errno::EOPNOTSUPP) => {
+            // SAFETY: Fallback `mlock(addr, len)` for pre-4.4 kernels or container seccomp filters.
+            let legacy = unsafe { arch::syscall_mlock(ptr.as_ptr(), len) };
             let _ = decode(legacy)?;
             Ok(())
         }
@@ -293,7 +397,7 @@ pub(crate) unsafe fn mlock_region(ptr: NonNull<u8>, len: usize) -> Result<(), Er
 #[allow(unsafe_code)]
 pub(crate) unsafe fn munmap_region(ptr: NonNull<u8>, len: usize) -> Result<(), Errno> {
     // SAFETY: Caller guarantees exclusive ownership and no live borrows into `[ptr..ptr + len]`.
-    let ret = unsafe { arch::syscall2(arch::SYS_MUNMAP, ptr.as_ptr().addr(), len) };
+    let ret = unsafe { arch::syscall_munmap(ptr.as_ptr(), len) };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -371,8 +475,8 @@ pub(crate) const unsafe fn miri_mark_uninit(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Returns monotonic elapsed nanoseconds from `CLOCK_MONOTONIC_RAW` (falling back to
-/// `CLOCK_MONOTONIC` if raw hardware clock is unsupported by the kernel/emulator).
+/// Returns monotonic elapsed nanoseconds from `CLOCK_MONOTONIC` (matching `io_uring`, `timerfd`,
+/// and `futex` monotonic clock domains).
 #[allow(unsafe_code)]
 pub fn monotonic_nanos() -> Result<u64, Errno> {
     #[cfg(not(miri))]
@@ -387,23 +491,22 @@ pub fn monotonic_nanos() -> Result<u64, Errno> {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        let ts_addr = (&raw mut ts).addr();
 
-        // SAFETY: `ts` is a valid writable `struct timespec` on the stack.
-        let ret = unsafe { arch::syscall2(arch::SYS_CLOCK_GETTIME, CLOCK_MONOTONIC_RAW, ts_addr) };
+        // SAFETY: Passes writable `&raw mut ts` with intact provenance directly into `asm!`.
+        let ret =
+            unsafe { arch::syscall_clock_gettime(CLOCK_MONOTONIC, (&raw mut ts).cast::<u8>()) };
+        let _ = decode(ret)?;
 
-        if decode(ret).is_err() {
-            // SAFETY: Fallback to standard `CLOCK_MONOTONIC` with valid `ts` pointer.
-            let fb = unsafe { arch::syscall2(arch::SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, ts_addr) };
-            let _ = decode(fb)?;
+        if !(0..1_000_000_000).contains(&ts.tv_nsec) {
+            return Err(Errno::EINVAL);
         }
 
         let secs = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
-        let nsecs = u64::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
+        let nsecs = ts.tv_nsec.cast_unsigned();
 
         secs.checked_mul(1_000_000_000)
             .and_then(|base| base.checked_add(nsecs))
-            .ok_or(Errno::EINVAL)
+            .ok_or(Errno::EOVERFLOW)
     }
 
     #[cfg(miri)]
@@ -436,8 +539,10 @@ pub fn page_fault_counts() -> Result<PageFaults, Errno> {
             ru_isrss: i64,
             ru_minflt: i64,
             ru_majflt: i64,
-            reserved: [i64; 10],
+            reserved: [i64; 8],
         }
+
+        const _: () = assert!(size_of::<Rusage>() == 144);
 
         let mut ru = Rusage {
             ru_utime: Timeval {
@@ -454,17 +559,17 @@ pub fn page_fault_counts() -> Result<PageFaults, Errno> {
             ru_isrss: 0,
             ru_minflt: 0,
             ru_majflt: 0,
-            reserved: [0; 10],
+            reserved: [0; 8],
         };
 
-        // SAFETY: `ru` is a valid writable `struct rusage` buffer on the stack.
-        let ret = unsafe { arch::syscall2(arch::SYS_GETRUSAGE, RUSAGE_SELF, (&raw mut ru).addr()) };
+        // SAFETY: Passes writable `&raw mut ru` with intact provenance directly into `asm!`.
+        let ret = unsafe { arch::syscall_getrusage(RUSAGE_SELF, (&raw mut ru).cast::<u8>()) };
         let _ = decode(ret)?;
 
-        Ok(PageFaults {
-            minor: u64::try_from(ru.ru_minflt).unwrap_or(0),
-            major: u64::try_from(ru.ru_majflt).unwrap_or(0),
-        })
+        let minor = u64::try_from(ru.ru_minflt).map_err(|_| Errno::EINVAL)?;
+        let major = u64::try_from(ru.ru_majflt).map_err(|_| Errno::EINVAL)?;
+
+        Ok(PageFaults { minor, major })
     }
 
     #[cfg(miri)]

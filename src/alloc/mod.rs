@@ -29,7 +29,7 @@ pub use pool::{Lease, Pool};
 
 const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
 
-/// Validated power-of-two byte alignment (`1..=isize::MAX + 1` capped to `<= isize::MAX`).
+/// Validated power-of-two byte alignment (`1..=(1 << (usize::BITS - 2))`, i.e. `<= isize::MAX`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Align(usize);
 
@@ -107,8 +107,8 @@ pub(crate) const fn round_up_pow2(value: usize, align: usize) -> Option<usize> {
 ///
 /// # Safety
 ///
-/// Implementors must guarantee that `size_of::<Self>()` zero bytes form a valid value of `Self`
-/// with no invalid bit patterns (e.g. never `NonNull<T>`, references, or `NonZero*`).
+/// Implementors must guarantee that `size_of::<Self>()` zero bytes satisfy both language bit
+/// validity and all safety invariants of `Self` (e.g. never `NonNull<T>`, references, or `NonZero*`).
 #[allow(unsafe_code)]
 pub unsafe trait Zeroable: Sized {}
 
@@ -192,6 +192,10 @@ unsafe impl<T: Zeroable> Zeroable for Saturating<T> {}
 // SAFETY: `[T; N]` is contiguous `N` instances of `T` with no extra invariants.
 #[allow(unsafe_code)]
 unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+
+// SAFETY: Single-element tuple field is `Zeroable`.
+#[allow(unsafe_code)]
+unsafe impl<A: Zeroable> Zeroable for (A,) {}
 
 // SAFETY: Every tuple field is `Zeroable` and any padding bytes accept `0x00`.
 #[allow(unsafe_code)]

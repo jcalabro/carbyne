@@ -1,9 +1,15 @@
 #![no_std]
 #![no_main]
 
-use core::cell::Cell;
+use core::borrow::{Borrow, BorrowMut};
+use core::cell::{Cell, UnsafeCell};
+use core::cmp::Ordering as CmpOrdering;
+use core::fmt::Write;
+use core::hash::{Hash, Hasher};
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::num::{Saturating, Wrapping};
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use rcore::ProcessArgs;
 use rcore::alloc::{
@@ -97,6 +103,14 @@ fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
     bad_huge.guard = GuardPolicy::Pages(1);
     check(
         MemoryMap::with_config(2 * 1024 * 1024, bad_huge).err() == Some(MapError::InvalidConfig),
+        18,
+    )?;
+
+    let mut bad_huge_ps = MapConfig::for_page_size(4 * 1024 * 1024);
+    bad_huge_ps.huge_pages = HugePagePolicy::Explicit2Mb;
+    bad_huge_ps.guard = GuardPolicy::None;
+    check(
+        MemoryMap::with_config(4 * 1024 * 1024, bad_huge_ps).err() == Some(MapError::InvalidConfig),
         18,
     )?;
 
@@ -703,11 +717,180 @@ fn test_swarm_fuzzer(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
+fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i32> {
+    struct SimpleHasher(u64);
+    impl Hasher for SimpleHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = self
+                    .0
+                    .wrapping_mul(1_099_511_628_211)
+                    .wrapping_add(u64::from(b));
+            }
+        }
+    }
+
+    struct BufFmt {
+        buf: [u8; 64],
+        len: usize,
+    }
+    impl Write for BufFmt {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let n = s.len().min(self.buf.len() - self.len);
+            self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    let mut map = MemoryMap::new(131_072, args).map_err(|_| 170)?;
+    {
+        let mut root = map.arena();
+
+        // 1. Zero-byte `split`, `split_array::<0>`, and `carve_scratch(0)` preserve `is_virgin_zeroed`.
+        check(root.is_virgin_zeroed(), 171)?;
+        let empty_split = root.split(0, Align::of::<u8>()).map_err(|_| 172)?;
+        check(
+            empty_split.is_virgin_zeroed() && root.is_virgin_zeroed(),
+            173,
+        )?;
+        let empty_arr = root
+            .split_array::<0>(64, Align::of::<u8>())
+            .map_err(|_| 174)?;
+        check(empty_arr.is_empty() && root.is_virgin_zeroed(), 175)?;
+        let mut empty_sc = root.carve_scratch(0, Align::of::<u8>()).map_err(|_| 176)?;
+        check(
+            empty_sc.capacity() == 0
+                && empty_sc.scope().remaining() == 0
+                && root.is_virgin_zeroed(),
+            177,
+        )?;
+
+        // 2. Active `&mut T` borrow held across sibling drop, batch release, and re-acquire (Stacked & Tree Borrows).
+        let pool = root.carve_pool::<u64>(4).map_err(|_| 178)?;
+        let mut l0 = pool.acquire_one(111).ok_or(179)?;
+        let l1 = pool.acquire_one(222).ok_or(179)?;
+        let live_mut: &mut u64 = &mut l0;
+        *live_mut = 333;
+        drop(l1);
+        let mut sib: [Option<Lease<'_, u64>>; 3] = [const { None }; 3];
+        check(pool.acquire_copied(&mut sib, 444) == 3, 180)?;
+        check(pool.release_batch(&mut sib) == 3, 180)?;
+        *live_mut += 1;
+        check(*l0 == 334, 181)?;
+
+        // 3. Pre-populated `out` slice in `try_acquire_*`: capacity freed by pre-release satisfies request.
+        let mut pre: [Option<Lease<'_, u64>>; 4] = [Some(l0), None, None, None];
+        pool.try_acquire_copied(&mut pre, 555).map_err(|_| 182)?;
+        check(
+            pool.available() == 0 && pre.iter().all(|x| x.as_deref() == Some(&555)),
+            183,
+        )?;
+        pool.try_acquire_zeroed(&mut pre).map_err(|_| 184)?;
+        check(pre.iter().all(|x| x.as_deref() == Some(&0)), 185)?;
+
+        // 4. Exercise `Lease` traits (`AsRef`, `AsMut`, `Borrow`, `BorrowMut`, `Debug`, `Eq`, `Ord`, `Hash`).
+        let mut la = pre[0].take().ok_or(186)?;
+        let lb = pre[1].take().ok_or(186)?;
+        *la.as_mut() = 10;
+        *BorrowMut::<u64>::borrow_mut(&mut la) = 20;
+        check(*la.as_ref() == 20 && *Borrow::<u64>::borrow(&la) == 20, 187)?;
+        check(
+            la != lb && la > lb && la.cmp(&lb) == CmpOrdering::Greater,
+            188,
+        )?;
+        let mut h = SimpleHasher(0);
+        la.hash(&mut h);
+        check(h.finish() != 0, 189)?;
+        let mut fmt_out = BufFmt {
+            buf: [0; 64],
+            len: 0,
+        };
+        let _ = write!(&mut fmt_out, "{la:?} {pool:?}");
+        check(fmt_out.len > 0, 190)?;
+        drop(la);
+        drop(lb);
+        let _ = pool.release_batch(&mut pre);
+
+        // 5. Complete `Zeroable` type coverage + ZST `Pool` (`ZeroSizedAligned4K` simultaneous `&mut`).
+        let z_bool = root.alloc_zeroed::<bool>(4).map_err(|_| 191)?;
+        let z_char = root.alloc_zeroed::<char>(4).map_err(|_| 191)?;
+        let z_f32 = root.alloc_zeroed::<f32>(4).map_err(|_| 191)?;
+        let z_f64 = root.alloc_zeroed::<f64>(4).map_err(|_| 191)?;
+        let const_ptrs = root.alloc_zeroed::<*const u8>(4).map_err(|_| 191)?;
+        let mut_ptrs = root.alloc_zeroed::<*mut u8>(4).map_err(|_| 191)?;
+        let atomic_ptrs = root.alloc_zeroed::<AtomicPtr<u8>>(4).map_err(|_| 191)?;
+        let z_opt = root
+            .alloc_zeroed::<Option<NonNull<u64>>>(4)
+            .map_err(|_| 191)?;
+        let plain_cells = root.alloc_zeroed::<Cell<u64>>(4).map_err(|_| 191)?;
+        let raw_cells = root.alloc_zeroed::<UnsafeCell<u32>>(4).map_err(|_| 191)?;
+        let z_wrap = root.alloc_zeroed::<Wrapping<u64>>(4).map_err(|_| 191)?;
+        let z_sat = root.alloc_zeroed::<Saturating<u32>>(4).map_err(|_| 191)?;
+        let z_tup1 = root.alloc_zeroed::<(u8,)>(4).map_err(|_| 191)?;
+        let z_tup3 = root.alloc_zeroed::<(u8, u64, u16)>(4).map_err(|_| 191)?;
+        check(
+            !z_bool[0] && z_char[0] == '\0' && z_f32[0] == 0.0 && z_f64[0] == 0.0,
+            192,
+        )?;
+        check(
+            const_ptrs[0].is_null()
+                && mut_ptrs[0].is_null()
+                && atomic_ptrs[0].load(Ordering::Relaxed).is_null(),
+            193,
+        )?;
+        check(
+            z_opt[0].is_none() && plain_cells[0].get() == 0 && *raw_cells[0].get_mut() == 0,
+            194,
+        )?;
+        check(
+            z_wrap[0].0 == 0 && z_sat[0].0 == 0 && z_tup1[0].0 == 0 && z_tup3[0] == (0, 0, 0),
+            195,
+        )?;
+
+        let zpool = root.carve_pool::<ZeroSizedAligned4K>(4).map_err(|_| 196)?;
+        let mut zbatch: [Option<Lease<'_, ZeroSizedAligned4K>>; 2] = [const { None }; 2];
+        check(
+            zpool.acquire_copied(&mut zbatch, ZeroSizedAligned4K) == 2,
+            197,
+        )?;
+        let mut za = zbatch[0].take().ok_or(198)?;
+        let mut zb = zbatch[1].take().ok_or(198)?;
+        let rza: &mut ZeroSizedAligned4K = &mut za;
+        let rzb: &mut ZeroSizedAligned4K = &mut zb;
+        check(
+            (&raw const *rza).addr().is_multiple_of(4096) && *rza == *rzb,
+            199,
+        )?;
+        drop(za);
+        drop(zb);
+
+        // 6. Exact `ensure_two_chunks_fit` boundary: 4 x `u64` slots (32B) + 4 x `NonNull<u8>` (32B) = 64B.
+        let mut exact_63 = root.split(63, Align::of::<u64>()).map_err(|_| 200)?;
+        check(
+            exact_63.carve_pool::<u64>(4).err() == Some(AllocError::OutOfMemory),
+            200,
+        )?;
+        check(exact_63.remaining() == 63, 200)?;
+        let mut exact_64 = root.split(64, Align::of::<u64>()).map_err(|_| 200)?;
+        let exact_pool = exact_64.carve_pool::<u64>(4).map_err(|_| 200)?;
+        check(exact_pool.capacity() == 4 && exact_64.remaining() == 0, 200)?;
+    }
+
+    map.unmap().map_err(|_| 200)?;
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_config_and_map_errors(args)?;
     test_zero_page_faults_and_root_reuse(args)?;
     test_zst_and_empty_slices(args)?;
     test_pool_drop_reentrancy_and_rollback(args)?;
+    test_miri_aliasing_traits_and_boundaries(args)?;
     test_e2e_engine_simulation(args)?;
     test_property_invariants(args)?;
     test_swarm_fuzzer(args)?;
@@ -717,10 +900,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
 fn main(args: ProcessArgs) -> i32 {
     match run(&args) {
         Ok(()) => {
-            #[cfg(not(miri))]
-            {
-                let _ = rcore::write_stdout(b"alloc_suite ok\n");
-            }
+            let _ = rcore::write_stdout_all(b"alloc_suite ok\n");
             0
         }
         Err(code) => code,

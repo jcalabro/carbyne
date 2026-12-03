@@ -9,6 +9,8 @@ pub use linux::__rcore_miri_start;
 #[doc(hidden)]
 pub use linux::__rcore_start;
 
+#[cfg(all(target_os = "linux", not(miri), not(target_arch = "x86_64")))]
+pub(crate) use linux::ensure_os_page_aligned;
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) use linux::{
     MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
@@ -16,7 +18,7 @@ pub(crate) use linux::{
     mprotect_region, munmap_region,
 };
 #[cfg(target_os = "linux")]
-pub use linux::{exit, exit_group, monotonic_nanos, page_fault_counts, write};
+pub use linux::{exit, exit_group, monotonic_nanos, page_fault_counts, write, write_all};
 #[cfg(all(target_os = "linux", miri))]
 pub(crate) use linux::{miri_map_zeroed, miri_mark_uninit, miri_unmap};
 
@@ -51,11 +53,16 @@ pub struct Errno(u16);
 
 impl Errno {
     pub const EPERM: Self = Self(1);
+    pub const EINTR: Self = Self(4);
+    pub const EBADF: Self = Self(9);
     pub const EAGAIN: Self = Self(11);
     pub const ENOMEM: Self = Self(12);
     pub const EACCES: Self = Self(13);
+    pub const EFAULT: Self = Self(14);
     pub const EINVAL: Self = Self(22);
+    pub const EPIPE: Self = Self(32);
     pub const ENOSYS: Self = Self(38);
+    pub const EOVERFLOW: Self = Self(75);
     pub const EOPNOTSUPP: Self = Self(95);
 
     #[must_use]

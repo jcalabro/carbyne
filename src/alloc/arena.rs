@@ -28,6 +28,7 @@ impl fmt::Debug for Arena<'_> {
 
 impl<'a> Arena<'a> {
     #[must_use]
+    #[inline]
     pub(crate) const fn from_raw_parts(
         rest: &'a mut [MaybeUninit<u8>],
         base_align: Align,
@@ -42,24 +43,28 @@ impl<'a> Arena<'a> {
 
     /// Unallocated byte capacity remaining in this arena.
     #[must_use]
+    #[inline]
     pub const fn remaining(&self) -> usize {
         self.rest.len()
     }
 
     /// Maximum alignment guaranteed by the underlying [`super::MemoryMap`].
     #[must_use]
+    #[inline]
     pub const fn base_alignment(&self) -> Align {
         self.base_align
     }
 
     /// Returns `true` if the remaining unallocated bytes are guaranteed fresh all-zeros from the OS.
     #[must_use]
+    #[inline]
     pub const fn is_virgin_zeroed(&self) -> bool {
         self.is_virgin_zeroed
     }
 
     /// Carves an independent sub-`Arena<'a>` of `bytes` aligned to `align`.
     /// Leaves `self` unmodified on failure.
+    #[inline]
     pub fn split(&mut self, bytes: usize, align: Align) -> Result<Self, AllocError> {
         if align > self.base_align {
             return Err(AllocError::AlignmentExceedsBase);
@@ -92,11 +97,12 @@ impl<'a> Arena<'a> {
             return Err(AllocError::AlignmentExceedsBase);
         }
 
+        let cur_virgin = self.is_virgin_zeroed;
         if N == 0 || bytes_each == 0 {
             return Ok([const { None }; N].map(|_: Option<Self>| Self {
                 rest: &mut [],
                 base_align: self.base_align,
-                is_virgin_zeroed: true,
+                is_virgin_zeroed: cur_virgin,
             }));
         }
 
@@ -141,13 +147,18 @@ impl<'a> Arena<'a> {
     }
 
     /// Carves a dedicated reusable [`Scratch`] arena of `bytes` aligned to `align`.
+    #[inline]
     pub fn carve_scratch(&mut self, bytes: usize, align: Align) -> Result<Scratch<'a>, AllocError> {
         if align > self.base_align {
             return Err(AllocError::AlignmentExceedsBase);
         }
 
         if bytes == 0 {
-            return Ok(Scratch::from_raw_parts(&mut [], self.base_align, true));
+            return Ok(Scratch::from_raw_parts(
+                &mut [],
+                self.base_align,
+                self.is_virgin_zeroed,
+            ));
         }
 
         let (chunk, was_zeroed) = self.split_raw(bytes, align)?;
@@ -155,11 +166,13 @@ impl<'a> Arena<'a> {
     }
 
     /// Carves a fixed-capacity [`Pool`] for `capacity` elements of `T` at `T`'s natural alignment.
+    #[inline]
     pub fn carve_pool<T>(&mut self, capacity: u32) -> Result<Pool<'a, T>, AllocError> {
         Pool::new_in(self, capacity, Align::of::<T>())
     }
 
     /// Carves a fixed-capacity [`Pool`] for `capacity` elements of `T` aligned to at least `slot_align`.
+    #[inline]
     pub fn carve_pool_aligned<T>(
         &mut self,
         capacity: u32,
@@ -173,6 +186,7 @@ impl<'a> Arena<'a> {
     /// Earlier `'a` allocations from `self` remain live and usable while the checkpoint scope is
     /// active; when the returned `Arena` ends, `self`'s cursor rewinds in zero instructions.
     #[must_use]
+    #[inline]
     #[allow(unsafe_code)]
     pub const fn checkpoint(&mut self) -> Arena<'_> {
         let virgin = self.is_virgin_zeroed;
@@ -196,11 +210,13 @@ impl<'a> Arena<'a> {
     /// Batch-allocates `count` zero-initialized elements of `T`.
     ///
     /// On virgin startup arenas, skips user-space `memset` completely (`O(1)`).
+    #[inline]
     pub fn alloc_zeroed<T: Zeroable>(&mut self, count: usize) -> Result<&'a mut [T], AllocError> {
         self.alloc_zeroed_aligned(count, Align::of::<T>())
     }
 
     /// Batch-allocates `count` zero-initialized elements of `T` aligned to `max(align_of::<T>(), align)`.
+    #[inline]
     #[allow(unsafe_code)]
     pub fn alloc_zeroed_aligned<T: Zeroable>(
         &mut self,
@@ -220,20 +236,22 @@ impl<'a> Arena<'a> {
 
         let byte_len = checked_slice_bytes::<T>(count)?;
         let (raw, was_virgin_zeroed) = self.split_raw(byte_len, eff_align)?;
+        let ptr = raw.as_mut_ptr().cast::<T>();
 
         if !was_virgin_zeroed {
-            // SAFETY: `raw` is valid and uniquely owned for `byte_len` bytes.
+            // Cast to `*mut T` prior to `write_bytes` so LLVM sees `align_of::<T>()`.
+            // SAFETY: `ptr` is aligned to `eff_align >= align_of::<T>()` and uniquely valid for `count` elements.
             unsafe {
-                ptr::write_bytes(raw.as_mut_ptr(), 0, byte_len);
+                ptr::write_bytes(ptr, 0, count);
             }
         }
 
-        let ptr = raw.as_mut_ptr().cast::<T>();
-        // SAFETY: `ptr` is aligned to `eff_align >= align_of::<T>()` and `byte_len` bytes are zeroed (`T: Zeroable`).
+        // SAFETY: `ptr` is aligned to `eff_align >= align_of::<T>()` and `count` elements are zeroed (`T: Zeroable`).
         Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
     }
 
     /// Batch-allocates `count` copies of `value`.
+    #[inline]
     pub fn alloc_copied<T: Copy>(
         &mut self,
         count: usize,
@@ -243,6 +261,7 @@ impl<'a> Arena<'a> {
     }
 
     /// Batch-allocates `count` copies of `value` aligned to `max(align_of::<T>(), align)`.
+    #[inline]
     #[allow(unsafe_code)]
     pub fn alloc_copied_aligned<T: Copy>(
         &mut self,
@@ -251,19 +270,27 @@ impl<'a> Arena<'a> {
         align: Align,
     ) -> Result<&'a mut [T], AllocError> {
         let uninit = self.alloc_uninit_aligned::<T>(count, align)?;
+        let ptr = uninit.as_mut_ptr().cast::<T>();
 
         if size_of::<T>() > 0 {
-            for slot in &mut *uninit {
-                let _ = slot.write(value);
+            let mut i = 0usize;
+            while i < count {
+                // SAFETY: `i < count` within aligned `ptr`.
+                let dst = unsafe { ptr.add(i) };
+                // SAFETY: `dst` is valid and aligned to `eff_align >= align_of::<T>()`.
+                unsafe {
+                    ptr::write(dst, value);
+                }
+                i = i.wrapping_add(1);
             }
         }
 
-        let ptr = uninit.as_mut_ptr().cast::<T>();
-        // SAFETY: All `count` elements in `uninit` have been initialized.
+        // SAFETY: All `count` elements at `ptr` have been initialized.
         Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
     }
 
     /// Batch-allocates `count` elements initialized by `init(index)`.
+    #[inline]
     pub fn alloc_with<T, F>(&mut self, count: usize, init: F) -> Result<&'a mut [T], AllocError>
     where
         F: FnMut(usize) -> T,
@@ -282,24 +309,52 @@ impl<'a> Arena<'a> {
     where
         F: FnMut(usize) -> T,
     {
-        let uninit = self.alloc_uninit_aligned::<T>(count, align)?;
+        struct InitGuard<T> {
+            ptr: *mut T,
+            initialized: usize,
+        }
 
-        if size_of::<T>() == 0 {
-            for idx in 0..count {
-                mem::forget(init(idx));
-            }
-        } else {
-            for (idx, slot) in uninit.iter_mut().enumerate() {
-                let _ = slot.write(init(idx));
+        impl<T> Drop for InitGuard<T> {
+            fn drop(&mut self) {
+                if mem::needs_drop::<T>() && self.initialized > 0 {
+                    let slice = ptr::slice_from_raw_parts_mut(self.ptr, self.initialized);
+                    // SAFETY: `0..initialized` elements were written prior to unwind.
+                    unsafe {
+                        ptr::drop_in_place(slice);
+                    }
+                }
             }
         }
 
+        let uninit = self.alloc_uninit_aligned::<T>(count, align)?;
         let ptr = uninit.as_mut_ptr().cast::<T>();
+        let mut guard = InitGuard {
+            ptr,
+            initialized: 0,
+        };
+
+        let mut idx = 0usize;
+        while idx < count {
+            let val = init(idx);
+            // SAFETY: `idx < count` within uniquely owned `guard.ptr`.
+            let dst = unsafe { guard.ptr.add(idx) };
+            // SAFETY: `dst` is valid and aligned to `T`.
+            unsafe {
+                ptr::write(dst, val);
+            }
+            idx = idx.wrapping_add(1);
+            guard.initialized = idx;
+        }
+
+        let final_ptr = guard.ptr;
+        mem::forget(guard);
+
         // SAFETY: All `count` elements have been initialized.
-        Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
+        Ok(unsafe { slice::from_raw_parts_mut(final_ptr, count) })
     }
 
     /// Batch-allocates `count` uninitialized `MaybeUninit<T>` slots in `O(1)`.
+    #[inline]
     pub fn alloc_uninit<T>(
         &mut self,
         count: usize,
@@ -308,6 +363,7 @@ impl<'a> Arena<'a> {
     }
 
     /// Batch-allocates `count` uninitialized `MaybeUninit<T>` slots aligned to `max(align_of::<T>(), align)`.
+    #[inline]
     #[allow(unsafe_code)]
     pub fn alloc_uninit_aligned<T>(
         &mut self,
@@ -366,7 +422,8 @@ impl<'a> Arena<'a> {
     }
 
     /// Checks whether two sequential allocations `(len1, align1)` followed by `(len2, align2)`
-    /// fit in `self` without mutating `self`.
+    /// fit in `self` without mutating `self`. Uses relative byte offsets so mappings near the top
+    /// of the address space return `OutOfMemory` rather than overflowing `usize::MAX`.
     pub(crate) fn ensure_two_chunks_fit(
         &self,
         len1: usize,
@@ -376,20 +433,34 @@ impl<'a> Arena<'a> {
     ) -> Result<(), AllocError> {
         let base = self.rest.as_ptr().addr();
         let rem = self.rest.len();
-        let mut cursor = base;
+        let mut used = 0usize;
 
         if len1 > 0 {
-            let a1 = round_up_pow2(cursor, align1.as_usize()).ok_or(AllocError::LayoutOverflow)?;
-            cursor = a1.checked_add(len1).ok_or(AllocError::LayoutOverflow)?;
+            let pad1 = base.wrapping_add(used).wrapping_neg() & (align1.as_usize() - 1);
+            used = used
+                .checked_add(pad1)
+                .and_then(|u| u.checked_add(len1))
+                .ok_or(AllocError::LayoutOverflow)?;
+            if used > MAX_ALLOC_BYTES {
+                return Err(AllocError::LayoutOverflow);
+            }
+            if used > rem {
+                return Err(AllocError::OutOfMemory);
+            }
         }
 
         if len2 > 0 {
-            let a2 = round_up_pow2(cursor, align2.as_usize()).ok_or(AllocError::LayoutOverflow)?;
-            cursor = a2.checked_add(len2).ok_or(AllocError::LayoutOverflow)?;
-        }
-
-        if cursor - base > rem {
-            return Err(AllocError::OutOfMemory);
+            let pad2 = base.wrapping_add(used).wrapping_neg() & (align2.as_usize() - 1);
+            used = used
+                .checked_add(pad2)
+                .and_then(|u| u.checked_add(len2))
+                .ok_or(AllocError::LayoutOverflow)?;
+            if used > MAX_ALLOC_BYTES {
+                return Err(AllocError::LayoutOverflow);
+            }
+            if used > rem {
+                return Err(AllocError::OutOfMemory);
+            }
         }
 
         Ok(())
@@ -418,6 +489,7 @@ impl fmt::Debug for Scratch<'_> {
 
 impl<'a> Scratch<'a> {
     #[must_use]
+    #[inline]
     const fn from_raw_parts(
         backing: &'a mut [MaybeUninit<u8>],
         base_align: Align,
@@ -431,11 +503,13 @@ impl<'a> Scratch<'a> {
     }
 
     #[must_use]
+    #[inline]
     pub const fn capacity(&self) -> usize {
         self.backing.len()
     }
 
     #[must_use]
+    #[inline]
     pub const fn base_alignment(&self) -> Align {
         self.base_align
     }
@@ -445,6 +519,7 @@ impl<'a> Scratch<'a> {
     /// When the returned [`Arena`] drops at the end of the scope, the entire scratch buffer is
     /// immediately reusable in zero instructions.
     #[must_use]
+    #[inline]
     #[allow(unsafe_code)]
     pub const fn scope(&mut self) -> Arena<'_> {
         let virgin = self.virgin_zeroed;
@@ -465,6 +540,7 @@ impl<'a> Scratch<'a> {
     }
 }
 
+#[inline]
 const fn checked_slice_bytes<T>(count: usize) -> Result<usize, AllocError> {
     match count.checked_mul(size_of::<T>()) {
         Some(bytes) if bytes <= MAX_ALLOC_BYTES => Ok(bytes),

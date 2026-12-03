@@ -33,45 +33,61 @@ record_pass() {
     printf '  [PASS %02d] %s\n' "$PASS_COUNT" "$1"
 }
 
-find_test_bin() {
-    local profile_dir="$1"
+extract_test_bin() {
+    local json_file="$1"
     local name="$2"
-    find "$profile_dir" -maxdepth 6 -name "${name}-*" -executable -type f -printf '%T@ %p\n' \
-        | sort -nr | head -n 1 | cut -d' ' -f2-
+    local bin
+    bin="$(grep "\"reason\":\"compiler-artifact\"" "$json_file" \
+        | grep "\"name\":\"$name\"" \
+        | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' \
+        | tail -n 1)"
+    if [[ -z "$bin" || ! -x "$bin" ]]; then
+        echo "ERROR: failed to resolve executable for '$name' from $json_file" >&2
+        exit 1
+    fi
+    printf '%s\n' "$bin"
 }
 
 # ----------------------------------------------------------------------------
-# 1. Build Debug, Release, ISA-leveled x86_64, and Cross-AArch64 Binaries
+# 1. Build Debug, Release, ISA-leveled x86_64, and Cross-AArch64 (+SVE) Binaries
 # ----------------------------------------------------------------------------
-log_step "Building x86_64 (debug + release) and aarch64 (release) test binaries"
-cargo build --target x86_64-unknown-linux-gnu --tests
-cargo build --release --target x86_64-unknown-linux-gnu --tests
-cargo build --release --target aarch64-unknown-linux-gnu --tests
+log_step "Building x86_64 (debug + release) and aarch64 (release + SVE) test binaries"
+cargo build --target x86_64-unknown-linux-gnu --tests --message-format=json > "$WORK_DIR/x86_dbg.json"
+cargo build --release --target x86_64-unknown-linux-gnu --tests --message-format=json > "$WORK_DIR/x86_rel.json"
+cargo build --release --target aarch64-unknown-linux-gnu --tests --message-format=json > "$WORK_DIR/arm_rel.json"
 
-X86_DBG_PROBE="$(find_test_bin target/x86_64-unknown-linux-gnu/debug entrypoint_abi_probe)"
-X86_REL_PROBE="$(find_test_bin target/x86_64-unknown-linux-gnu/release entrypoint_abi_probe)"
-X86_REL_EDGE="$(find_test_bin target/x86_64-unknown-linux-gnu/release kernel_edge_runner)"
-X86_REL_SMOKE="$(find_test_bin target/x86_64-unknown-linux-gnu/release smoke)"
-X86_REL_MINIMAL="$(find_test_bin target/x86_64-unknown-linux-gnu/release minimal_entry)"
-X86_REL_STARTUP="$(find_test_bin target/x86_64-unknown-linux-gnu/release startup_and_mem)"
-X86_REL_ALLOC="$(find_test_bin target/x86_64-unknown-linux-gnu/release alloc_suite)"
+X86_DBG_PROBE="$(extract_test_bin "$WORK_DIR/x86_dbg.json" entrypoint_abi_probe)"
+X86_REL_PROBE="$(extract_test_bin "$WORK_DIR/x86_rel.json" entrypoint_abi_probe)"
+X86_REL_EDGE="$(extract_test_bin "$WORK_DIR/x86_rel.json" kernel_edge_runner)"
+X86_REL_SMOKE="$(extract_test_bin "$WORK_DIR/x86_rel.json" smoke)"
+X86_REL_MINIMAL="$(extract_test_bin "$WORK_DIR/x86_rel.json" minimal_entry)"
+X86_REL_STARTUP="$(extract_test_bin "$WORK_DIR/x86_rel.json" startup_and_mem)"
+X86_REL_ALLOC="$(extract_test_bin "$WORK_DIR/x86_rel.json" alloc_suite)"
 
-ARM_REL_PROBE="$(find_test_bin target/aarch64-unknown-linux-gnu/release entrypoint_abi_probe)"
-ARM_REL_EDGE="$(find_test_bin target/aarch64-unknown-linux-gnu/release kernel_edge_runner)"
-ARM_REL_SMOKE="$(find_test_bin target/aarch64-unknown-linux-gnu/release smoke)"
-ARM_REL_MINIMAL="$(find_test_bin target/aarch64-unknown-linux-gnu/release minimal_entry)"
-ARM_REL_STARTUP="$(find_test_bin target/aarch64-unknown-linux-gnu/release startup_and_mem)"
-ARM_REL_ALLOC="$(find_test_bin target/aarch64-unknown-linux-gnu/release alloc_suite)"
+ARM_REL_PROBE="$(extract_test_bin "$WORK_DIR/arm_rel.json" entrypoint_abi_probe)"
+ARM_REL_EDGE="$(extract_test_bin "$WORK_DIR/arm_rel.json" kernel_edge_runner)"
+ARM_REL_SMOKE="$(extract_test_bin "$WORK_DIR/arm_rel.json" smoke)"
+ARM_REL_MINIMAL="$(extract_test_bin "$WORK_DIR/arm_rel.json" minimal_entry)"
+ARM_REL_STARTUP="$(extract_test_bin "$WORK_DIR/arm_rel.json" startup_and_mem)"
+ARM_REL_ALLOC="$(extract_test_bin "$WORK_DIR/arm_rel.json" alloc_suite)"
 
-# Also build ISA-level specific x86_64-v2, x86-64-v3 (AVX2), and x86-64-v4 (AVX-512) probes
+# Also build ISA-level specific x86_64-v2, x86-64-v3 (AVX2), x86-64-v4 (AVX-512), and AArch64 +SVE binaries
 BASE_FLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C relocation-model=static -C panic=abort -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=--gc-sections -C link-arg=-z -C link-arg=noexecstack -C link-arg=-z -C link-arg=max-page-size=65536 -C link-arg=--build-id=none"
 for lvl in v2 v3 v4; do
     CARGO_TARGET_DIR="$WORK_DIR/target-$lvl" \
         RUSTFLAGS="$BASE_FLAGS -C target-cpu=x86-64-$lvl" \
-        cargo build --release --target x86_64-unknown-linux-gnu --test entrypoint_abi_probe
-    cp "$(find_test_bin "$WORK_DIR/target-$lvl/x86_64-unknown-linux-gnu/release" entrypoint_abi_probe)" \
+        cargo build --release --target x86_64-unknown-linux-gnu --test entrypoint_abi_probe --message-format=json \
+        > "$WORK_DIR/x86_$lvl.json"
+    cp "$(extract_test_bin "$WORK_DIR/x86_$lvl.json" entrypoint_abi_probe)" \
         "$WORK_DIR/probe-x86-64-$lvl"
 done
+
+CARGO_TARGET_DIR="$WORK_DIR/target-arm-sve" \
+    RUSTFLAGS="$BASE_FLAGS -C target-cpu=neoverse-v1 -C target-feature=+sve" \
+    cargo build --release --target aarch64-unknown-linux-gnu --test kernel_edge_runner --message-format=json \
+    > "$WORK_DIR/arm_sve.json"
+cp "$(extract_test_bin "$WORK_DIR/arm_sve.json" kernel_edge_runner)" \
+    "$WORK_DIR/kernel_edge_runner_sve"
 
 # ----------------------------------------------------------------------------
 # 2. Verify Static ELF Structural & Security Invariants
@@ -282,6 +298,7 @@ runner:x:1000:
 EOF
 cp "$ARM_REL_PROBE" "$WORK_DIR/rootfs-arm64/opt/rcore/probe_release"
 cp "$ARM_REL_EDGE" "$WORK_DIR/rootfs-arm64/opt/rcore/kernel_edge_runner"
+cp "$WORK_DIR/kernel_edge_runner_sve" "$WORK_DIR/rootfs-arm64/opt/rcore/kernel_edge_runner_sve"
 cp "$ARM_REL_SMOKE" "$WORK_DIR/rootfs-arm64/opt/rcore/smoke"
 cp "$ARM_REL_MINIMAL" "$WORK_DIR/rootfs-arm64/opt/rcore/minimal_entry"
 cp "$ARM_REL_STARTUP" "$WORK_DIR/rootfs-arm64/opt/rcore/startup_and_mem"
@@ -305,6 +322,11 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
 [ "$(setuidgid 1000:1000 /opt/rcore/probe_release)" = "entrypoint_abi_probe ok" ]
 
+if grep -m1 '^Features' /proc/cpuinfo | grep -qw sve; then
+    [ "$(/opt/rcore/kernel_edge_runner_sve)" = "kernel_edge_runner ok" ]
+    echo "ARM64_SVE_VERIFIED=1"
+fi
+
 echo "RCORE_ARM64_VM_PASS"
 echo o > /proc/sysrq-trigger
 sleep 2
@@ -320,6 +342,7 @@ run_x86_vm() {
     local initrd="$5"
     local cmdline="$6"
     local expect_token="$7"
+    local extra_token="${8:-}"
     local log_file="$WORK_DIR/vm-${PASS_COUNT}.log"
     local err_file="$WORK_DIR/vm-${PASS_COUNT}.err"
 
@@ -336,7 +359,9 @@ run_x86_vm() {
         -append "console=ttyS0 quiet panic=-1 $cmdline" \
         </dev/null >"$err_file" 2>&1 || true
 
-    if ! grep -q "$expect_token" "$log_file"; then
+    if ! grep -q "$expect_token" "$log_file" \
+        || { [[ -n "$extra_token" ]] && ! grep -q "$extra_token" "$log_file"; } \
+        || grep -Eq "Kernel panic|Oops:|general protection fault|invalid opcode|segfault at" "$log_file"; then
         echo "FAILED VM [$label] — qemu stderr:" >&2
         cat "$err_file" >&2 || true
         echo "FAILED VM [$label] — serial log tail:" >&2
@@ -350,6 +375,7 @@ run_arm64_vm() {
     local label="$1"
     local cpu="$2"
     local kernel="$3"
+    local extra_token="${4:-}"
     local log_file="$WORK_DIR/vm-arm-${PASS_COUNT}.log"
     local err_file="$WORK_DIR/vm-arm-${PASS_COUNT}.err"
 
@@ -367,7 +393,9 @@ run_arm64_vm() {
         -append "console=ttyAMA0 quiet panic=-1 nokaslr rdinit=/init" \
         </dev/null >"$err_file" 2>&1 || true
 
-    if ! grep -q "RCORE_ARM64_VM_PASS" "$log_file"; then
+    if ! grep -q "RCORE_ARM64_VM_PASS" "$log_file" \
+        || { [[ -n "$extra_token" ]] && ! grep -q "$extra_token" "$log_file"; } \
+        || grep -Eq "Kernel panic|Unable to handle kernel|Unhandled fault" "$log_file"; then
         echo "FAILED ARM64 VM [$label] — qemu stderr:" >&2
         cat "$err_file" >&2 || true
         echo "FAILED ARM64 VM [$label] — serial log tail:" >&2
@@ -457,9 +485,9 @@ run_x86_vm "x86_64 CPU [TCG]: Intel Haswell (2013 x86-64-v3 AVX2/BMI2 + target-c
 run_x86_vm "x86_64 CPU [TCG]: Intel Skylake-Server (2017 Xeon)" \
     "tcg" "Skylake-Server" "$KERNEL_X86_6_18" "$MUSL_INITRD" "nokaslr no5lvl rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS"
 run_x86_vm "x86_64 CPU [TCG]: Intel Icelake-Server (5-level paging LA57 57-bit VA)" \
-    "tcg" "Icelake-Server,+la57" "$KERNEL_X86_6_18" "$MUSL_INITRD" "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init" "LA57_VERIFIED=1"
+    "tcg" "Icelake-Server,+la57" "$KERNEL_X86_6_18" "$MUSL_INITRD" "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS" "LA57_VERIFIED=1"
 run_x86_vm "x86_64 CPU [TCG]: Intel SapphireRapids (Intel CET IBT+SHSTK + LA57)" \
-    "tcg" "SapphireRapids,+la57" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr ibt=on rcore_expect_la57=1 rcore_isa=v4 rdinit=/init" "LA57_VERIFIED=1"
+    "tcg" "SapphireRapids,+la57" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr ibt=on rcore_expect_la57=1 rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS" "LA57_VERIFIED=1"
 run_x86_vm "x86_64 CPU [TCG]: Intel GraniteRapids (Xeon 6)" \
     "tcg" "GraniteRapids" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS"
 run_x86_vm "x86_64 CPU [TCG]: Intel ClearwaterForest (E-core Xeon)" \
@@ -474,7 +502,7 @@ run_x86_vm "x86_64 CPU [TCG]: AMD EPYC-Rome (Zen 2 + UMIP)" \
 run_x86_vm "x86_64 CPU [TCG]: AMD EPYC-Milan (Zen 3 + PKU + FSRM)" \
     "tcg" "EPYC-Milan" "$KERNEL_X86_6_18" "$MUSL_INITRD" "nokaslr no5lvl rcore_isa=v3 rdinit=/init" "RCORE_VM_PASS"
 run_x86_vm "x86_64 CPU [TCG]: AMD EPYC-Genoa (Zen 4 + LA57 + CET SHSTK)" \
-    "tcg" "EPYC-Genoa,+la57" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init" "LA57_VERIFIED=1"
+    "tcg" "EPYC-Genoa,+la57" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS" "LA57_VERIFIED=1"
 run_x86_vm "x86_64 CPU [TCG]: AMD EPYC-Turin (Zen 5)" \
     "tcg" "EPYC-Turin" "$KERNEL_X86_7_3" "$MUSL_INITRD" "nokaslr rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS"
 
@@ -484,7 +512,7 @@ run_x86_vm "x86_64 CPU [TCG]: Hygon Dhyana" \
 if [[ "$VM_ACCEL" == "kvm" ]]; then
     if grep -m1 '^flags' /proc/cpuinfo | grep -qw avx512f; then
         run_x86_vm "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host + AVX-512 x86-64-v4)" \
-            "kvm" "host" "$KERNEL_X86_7_3" "$MUSL_INITRD" "rcore_isa=v4 rdinit=/init" "AVX512_EXECUTED=1"
+            "kvm" "host" "$KERNEL_X86_7_3" "$MUSL_INITRD" "rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS" "AVX512_EXECUTED=1"
     else
         run_x86_vm "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host)" \
             "kvm" "host" "$KERNEL_X86_7_3" "$MUSL_INITRD" "rcore_isa=v4 rdinit=/init" "RCORE_VM_PASS"
@@ -494,11 +522,11 @@ fi
 # ----------------------------------------------------------------------------
 # 7. Cross-Platform AArch64 Full-System QEMU VMs
 # ----------------------------------------------------------------------------
-log_step "Running AArch64 full-system QEMU VMs (Linux 6.12 & 6.18 across Armv8.0 and Armv9/BTI)"
+log_step "Running AArch64 full-system QEMU VMs (Linux 6.12 & 6.18 across Armv8.0 and Armv9/BTI/SVE)"
 run_arm64_vm "AArch64 VM [TCG]: Cortex-A53 (Armv8.0-A baseline) on Linux 6.12 LTS" \
     "cortex-a53" "$KERNEL_ARM64_6_12"
 run_arm64_vm "AArch64 VM [TCG]: Max (Armv9 + BTI + PAC + SVE) on Linux 6.18 LTS" \
-    "max" "$KERNEL_ARM64_6_18"
+    "max" "$KERNEL_ARM64_6_18" "ARM64_SVE_VERIFIED=1"
 
 printf '\n============================================================\n'
 printf 'ALL %d QEMU HARDWARE, KERNEL, AND OS VERIFICATION CHECKS PASSED!\n' "$PASS_COUNT"

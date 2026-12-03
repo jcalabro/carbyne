@@ -38,10 +38,7 @@ impl Writer {
 
     fn flush(&mut self) {
         if self.len > 0 {
-            #[cfg(not(miri))]
-            {
-                let _ = rcore::write_stdout(&self.buf[..self.len]);
-            }
+            let _ = rcore::write_stdout_all(&self.buf[..self.len]);
             self.len = 0;
         }
     }

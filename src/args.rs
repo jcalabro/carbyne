@@ -47,7 +47,7 @@ impl AuxKey {
 struct RawAuxEntry {
     kind: usize,
     // Stored as a raw pointer rather than `usize` so pointer-valued entries
-    // (`AT_RANDOM`, `AT_EXECFN`, `AT_PHDR`) preserve provenance under strict provenance.
+    // (`AT_RANDOM`, `AT_EXECFN`, `AT_PHDR`, `AT_SYSINFO_EHDR`) preserve provenance.
     value: *const u8,
 }
 
@@ -80,8 +80,9 @@ struct StackCStr<'a> {
 
 impl<'a> StackCStr<'a> {
     #[must_use]
+    #[inline]
     #[allow(unsafe_code)]
-    const fn as_bytes(self) -> &'a [u8] {
+    fn as_bytes(self) -> &'a [u8] {
         // SAFETY: `StackCStr<'a>` is only constructed from validated non-null NUL-terminated
         // byte strings valid for `'a`.
         unsafe { cstr_bytes(self.ptr) }
@@ -122,8 +123,9 @@ impl<'a> StackArgs<'a> {
     /// # Safety
     ///
     /// If `initial_sp` is non-null and aligned to `usize`, it must point to a valid
-    /// ELF startup frame whose pointer arrays, NUL-terminated strings, and `AT_RANDOM`
-    /// buffer (if present and non-null) remain valid and immutable for `'a`.
+    /// ELF startup frame whose pointer arrays, NUL-terminated `argv`/`envp` strings,
+    /// `AT_RANDOM` 16-byte buffer (if present and non-null), and `AT_EXECFN` NUL-terminated
+    /// pathname string (if present and non-null) remain valid and immutable for `'a`.
     #[allow(unsafe_code)]
     unsafe fn from_raw_stack(initial_sp: *const usize) -> Self {
         if initial_sp.is_null() || !initial_sp.is_aligned() {
@@ -146,7 +148,7 @@ impl<'a> StackArgs<'a> {
                 break;
             }
 
-            arg_count += 1;
+            arg_count = arg_count.wrapping_add(1);
         }
 
         // Advance to the actual `NULL` terminator of `argv` even if `raw_argc` was truncated.
@@ -161,11 +163,11 @@ impl<'a> StackArgs<'a> {
                 break;
             }
 
-            cursor += 1;
+            cursor = cursor.wrapping_add(1);
         }
 
         // SAFETY: `envp` begins immediately past `argv`'s `NULL` terminator.
-        let envp_start = unsafe { argv_start.add(cursor + 1) };
+        let envp_start = unsafe { argv_start.add(cursor.wrapping_add(1)) };
 
         let mut env_count = 0usize;
         loop {
@@ -178,11 +180,11 @@ impl<'a> StackArgs<'a> {
                 break;
             }
 
-            env_count += 1;
+            env_count = env_count.wrapping_add(1);
         }
 
         // SAFETY: `auxv` begins immediately past `envp`'s `NULL` terminator and is `usize`-aligned.
-        let auxv_start = unsafe { envp_start.add(env_count + 1) }.cast::<RawAuxEntry>();
+        let auxv_start = unsafe { envp_start.add(env_count.wrapping_add(1)) }.cast::<RawAuxEntry>();
 
         let mut aux_count = 0usize;
         loop {
@@ -195,7 +197,7 @@ impl<'a> StackArgs<'a> {
                 break;
             }
 
-            aux_count += 1;
+            aux_count = aux_count.wrapping_add(1);
         }
 
         // SAFETY: `StackCStr<'a>` is `#[repr(transparent)]` over `*const u8`;
@@ -248,16 +250,45 @@ impl<'a> StackArgs<'a> {
     }
 
     #[must_use]
+    #[allow(unsafe_code)]
     pub fn env(self, key: &[u8]) -> Option<&'a [u8]> {
-        if key.is_empty() || key.contains(&b'=') {
+        if key.is_empty() || key.contains(&b'=') || key.contains(&0) {
             return None;
         }
 
-        for entry in self.envs() {
-            if let Some((k, v)) = entry.split_once_eq()
-                && k == key
-            {
-                return Some(v);
+        let key_len = key.len();
+        let key_ptr = key.as_ptr();
+
+        'entries: for entry in self.envp {
+            let p = entry.ptr;
+            let mut i = 0usize;
+
+            // Compare prefix up to `key_len` without computing `strlen` on non-matching values;
+            // since `key` contains no `0`, any NUL byte in `p` mismatches `kb` and stops in bounds.
+            while i < key_len {
+                // SAFETY: `i < key_len` within `key`.
+                let kp = unsafe { key_ptr.add(i) };
+                // SAFETY: `kp` is a valid byte within `key`.
+                let kb = unsafe { *kp };
+                // SAFETY: `p` is NUL-terminated and no prior byte in `0..i` was `0`.
+                let ep = unsafe { p.add(i) };
+                // SAFETY: `ep` points to an initialized byte in `entry`.
+                let eb = unsafe { *ep };
+                if eb != kb {
+                    continue 'entries;
+                }
+                i = i.wrapping_add(1);
+            }
+
+            // SAFETY: All `0..key_len` bytes were non-NUL, so `key_len` is in bounds of `p`.
+            let sep_ptr = unsafe { p.add(key_len) };
+            // SAFETY: `sep_ptr` points to an initialized byte (possibly the NUL terminator).
+            let sep = unsafe { *sep_ptr };
+            if sep == b'=' {
+                // SAFETY: `p.add(key_len + 1)` points to the NUL-terminated value string for `'a`.
+                let val_ptr = unsafe { p.add(key_len.wrapping_add(1)) };
+                // SAFETY: Valid NUL-terminated string for `'a`.
+                return Some(unsafe { cstr_bytes(val_ptr) });
             }
         }
 
@@ -269,6 +300,19 @@ impl<'a> StackArgs<'a> {
         for raw in self.auxv {
             if raw.kind == key.as_raw() {
                 return Some(raw.value.addr());
+            }
+        }
+
+        None
+    }
+
+    /// Returns the raw pointer value for `key` with intact Strict Provenance (useful for
+    /// pointer-valued entries such as `AuxKey::PHDR` and `AuxKey::SYSINFO_EHDR`).
+    #[must_use]
+    pub fn aux_ptr(self, key: AuxKey) -> Option<*const u8> {
+        for raw in self.auxv {
+            if raw.kind == key.as_raw() {
+                return Some(raw.value);
             }
         }
 
@@ -306,8 +350,8 @@ impl<'a> StackArgs<'a> {
 
                 let arr_ptr = raw.value.cast::<[u8; 16]>();
 
-                // SAFETY: Linux `fs/binfmt_elf.c` guarantees `AT_RANDOM` points to 16 initialized
-                // bytes on the initial stack frame valid for `'a`.
+                // SAFETY: Linux `fs/binfmt_elf.c` (and validated `SyntheticAux::Random`) guarantees
+                // `AT_RANDOM` points to 16 initialized bytes valid for `'a`.
                 return Some(unsafe { &*arr_ptr });
             }
         }
@@ -324,7 +368,8 @@ impl<'a> StackArgs<'a> {
                     return None;
                 }
 
-                // SAFETY: Linux `AT_EXECFN` points to a NUL-terminated pathname string on stack.
+                // SAFETY: Linux `AT_EXECFN` (and validated `SyntheticAux::ExecFn`) points to a
+                // NUL-terminated pathname string valid for `'a`.
                 return Some(unsafe { cstr_bytes(raw.value) });
             }
         }
@@ -372,8 +417,8 @@ impl ProcessArgs {
     ///
     /// `initial_sp` must be null, unaligned (in which case an empty `ProcessArgs` is
     /// returned), or point to a valid OS ELF initial process stack frame (`argc`, `argv`,
-    /// `envp`, `auxv`) whose pointed-to arrays and strings remain valid and immutable for
-    /// `'static`.
+    /// `envp`, `auxv`) whose pointed-to arrays, strings, `AT_RANDOM` buffer, and `AT_EXECFN`
+    /// string remain valid and immutable for `'static`.
     #[must_use]
     #[allow(unsafe_code)]
     pub(crate) unsafe fn from_raw_stack(initial_sp: *const usize) -> Self {
@@ -421,6 +466,11 @@ impl ProcessArgs {
     #[must_use]
     pub fn aux_value(self, key: AuxKey) -> Option<usize> {
         self.inner.aux_value(key)
+    }
+
+    #[must_use]
+    pub fn aux_ptr(self, key: AuxKey) -> Option<*const u8> {
+        self.inner.aux_ptr(key)
     }
 
     #[must_use]
@@ -601,28 +651,17 @@ impl DoubleEndedIterator for AuxEntries<'_> {
 impl ExactSizeIterator for AuxEntries<'_> {}
 impl FusedIterator for AuxEntries<'_> {}
 
-/// Computes the slice preceding the first NUL byte without depending on libc `strlen`.
+/// Computes the slice preceding the first NUL byte using `rcore::mem::c_string_len`.
 ///
 /// # Safety
 ///
 /// `ptr` must be non-null and point to a NUL-terminated sequence of initialized bytes
 /// valid for `'a`.
+#[inline]
 #[allow(unsafe_code)]
-const unsafe fn cstr_bytes<'a>(ptr: *const u8) -> &'a [u8] {
-    let mut len = 0usize;
-
-    loop {
-        // SAFETY: Caller guarantees a NUL byte is reachable within the same allocation.
-        let byte_ptr = unsafe { ptr.add(len) };
-        // SAFETY: `byte_ptr` points to an initialized byte up to and including the NUL terminator.
-        let byte = unsafe { *byte_ptr };
-
-        if byte == 0 {
-            break;
-        }
-
-        len += 1;
-    }
+unsafe fn cstr_bytes<'a>(ptr: *const u8) -> &'a [u8] {
+    // SAFETY: Caller guarantees `ptr` is non-null and NUL-terminated.
+    let len = unsafe { crate::mem::c_string_len(ptr) };
 
     // SAFETY: `ptr..ptr + len` is initialized, non-null, and lives for `'a`.
     unsafe { slice::from_raw_parts(ptr, len) }
@@ -667,7 +706,8 @@ impl<const N: usize> SyntheticStackFrame<N> {
 
     /// Writes an ELF startup frame (`claimed_argc`, `argv`, `NULL`, `envp`, `NULL`,
     /// `auxv`, `AT_NULL`, `0`) into `self` and parses it through `StackArgs::from_raw_stack`.
-    /// Returns `None` if `N` is too small for the requested frame.
+    /// Returns `None` if `N` is too small or if `SyntheticAux::Int` is used with a sentinel
+    /// or pointer-dereferenced key (`AuxKey::NULL`, `AuxKey::RANDOM`, `AuxKey::EXECFN`).
     #[must_use]
     #[allow(unsafe_code)]
     pub fn build<'a>(
@@ -688,6 +728,14 @@ impl<const N: usize> SyntheticStackFrame<N> {
 
         if needed > N {
             return None;
+        }
+
+        for entry in auxv {
+            if let SyntheticAux::Int(k, _) = *entry
+                && matches!(k, AuxKey::NULL | AuxKey::RANDOM | AuxKey::EXECFN)
+            {
+                return None;
+            }
         }
 
         let mut cursor = 0usize;
@@ -726,7 +774,8 @@ impl<const N: usize> SyntheticStackFrame<N> {
         let sp = self.slots.as_ptr().cast::<usize>();
 
         // SAFETY: `self.slots` holds a valid, terminated ELF frame whose referenced
-        // `&'a CStr` and `&'a [u8; 16]` targets remain immutable for `'a`.
+        // `&'a CStr` and `&'a [u8; 16]` targets remain immutable for `'a`, and pointer-bearing
+        // keys (`AT_RANDOM`, `AT_EXECFN`) were validated above.
         Some(unsafe { StackArgs::from_raw_stack(sp) })
     }
 
