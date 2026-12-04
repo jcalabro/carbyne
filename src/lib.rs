@@ -19,9 +19,12 @@ pub mod collections;
 
 #[doc(hidden)]
 pub mod mem;
+pub mod net;
+pub mod path;
 pub mod rand;
 pub mod sys;
 pub mod time;
+pub mod trace;
 
 pub use args::{Args, AuxEntries, AuxEntry, AuxKey, EnvEntry, Envs, ProcessArgs};
 #[doc(hidden)]

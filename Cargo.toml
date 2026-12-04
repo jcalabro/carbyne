@@ -44,6 +44,10 @@ harness = false
 name = "determinism_suite"
 harness = false
 
+[[test]]
+name = "domain_suite"
+harness = false
+
 [[bench]]
 name = "alloc_bench"
 harness = false
@@ -54,6 +58,10 @@ harness = false
 
 [[bench]]
 name = "determinism_bench"
+harness = false
+
+[[bench]]
+name = "domain_bench"
 harness = false
 
 # `.cargo/config.toml` sets `-C panic=abort` uniformly so `--lib`, `--tests`, and `--benches`

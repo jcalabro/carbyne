@@ -101,6 +101,7 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
+[ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=vm_env_val RCORE_PROBE_VAR=vm_env_val RCORE_REQUIRE_ARG=vm_arg_val \\
@@ -166,6 +167,7 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
 [[ "$(/opt/rcore/collections_suite)" == "collections_suite ok" ]]
 [[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
+[[ "$(/opt/rcore/domain_suite)" == "domain_suite ok" ]]
 OUT="$(
     RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
         /opt/rcore/probe_release --expect-arg gnu_arg
@@ -191,6 +193,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
+[ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
         /opt/rcore/probe_release --expect-arg arm_vm_arg
@@ -545,6 +548,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "alloc_suite",
         "collections_suite",
         "determinism_suite",
+        "domain_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -617,6 +621,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "alloc_suite",
         "collections_suite",
         "determinism_suite",
+        "domain_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -654,6 +659,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "alloc_suite",
         "collections_suite",
         "determinism_suite",
+        "domain_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
@@ -776,7 +782,13 @@ def _run_user_arm64_check(
             require_binary(bins.rel_arm64, name, context="aarch64 release"),
             f"{name} ok",
         )
-        for name in ("startup_and_mem", "alloc_suite", "collections_suite", "determinism_suite")
+        for name in (
+            "startup_and_mem",
+            "alloc_suite",
+            "collections_suite",
+            "determinism_suite",
+            "domain_suite",
+        )
     )
     probe_env = {
         "RCORE_EXPECT_ENV": "arm_ok",

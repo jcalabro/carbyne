@@ -564,8 +564,8 @@
         <li><a href="#phase-1"><span>P1 · Static Allocators</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-2"><span>P2 · Collections &amp; Bytes</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-3"><span>P3 · Time, Rand &amp; Caps</span> <span class="badge badge-done">DONE</span></a></li>
-        <li><a href="#phase-4"><span>P4 · Net, Path &amp; Trace</span> <span class="badge badge-next">NEXT</span></a></li>
-        <li><a href="#phase-5"><span>P5 · io_uring &amp; Sim RT</span> <span class="badge badge-plan">PLAN</span></a></li>
+        <li><a href="#phase-4"><span>P4 · Net, Path &amp; Trace</span> <span class="badge badge-done">DONE</span></a></li>
+        <li><a href="#phase-5"><span>P5 · io_uring &amp; Sim RT</span> <span class="badge badge-next">NEXT</span></a></li>
         <li><a href="#phase-6"><span>P6 · Threads &amp; Sync</span> <span class="badge badge-plan">PLAN</span></a></li>
         <li><a href="#phase-7"><span>P7 · macOS / Win / Wasm</span> <span class="badge badge-plan">PLAN</span></a></li>
         <li><a href="#phase-8"><span>P8 · Signals, Proc &amp; E2E</span> <span class="badge badge-plan">PLAN</span></a></li>
@@ -598,8 +598,8 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Phases Completed</div>
-          <div class="kpi-value" id="kpi-phases">4 / 9</div>
-          <div class="kpi-note">Layers 0–3 shipped &amp; verified on main</div>
+          <div class="kpi-value" id="kpi-phases">5 / 9</div>
+          <div class="kpi-note">Layers 0–4 shipped &amp; verified on main</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Deliverables Tracked</div>
@@ -615,11 +615,11 @@
 
       <div class="progress-bar-wrap">
         <div class="progress-header">
-          <span><strong>Roadmap Completion</strong> (Phases 0–3 complete; Phase 4 next)</span>
+          <span><strong>Roadmap Completion</strong> (Phases 0–4 complete; Phase 5 next)</span>
           <span id="progress-label" style="font-family: var(--font-mono);">—</span>
         </div>
         <div class="progress-track">
-          <div class="progress-fill-done" id="bar-done" style="width: 44%;"></div>
+          <div class="progress-fill-done" id="bar-done" style="width: 56%;"></div>
           <div class="progress-fill-next" id="bar-next" style="width: 11%;"></div>
         </div>
       </div>
@@ -1041,12 +1041,12 @@
       </article>
 
       <!-- ==================== PHASE 4 ==================== -->
-      <article class="phase-card" id="phase-4" data-status="next">
+      <article class="phase-card" id="phase-4" data-status="done">
         <div class="phase-head">
           <h3 class="phase-title">Phase 4 — Zero-Allocation Domain Types: Net, Path &amp; Structured Tracing</h3>
           <div class="phase-meta">
             <span>src/net/ · src/path/ · src/trace/</span>
-            <span class="badge badge-next">NEXT UP</span>
+            <span class="badge badge-done">COMPLETE</span>
           </div>
         </div>
         <div class="phase-cols">
@@ -1068,24 +1068,24 @@
           <div>
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
-              <li><span class="tick tick-next">NEXT</span><span><code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>SocketAddr</code> + zero-alloc parsers &amp; formatters</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Raw kernel <code>sockaddr_in</code> / <code>sockaddr_in6</code> bijective conversions</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>NUL-terminated zero-copy <code>PathBuf</code> / <code>PathSlice</code> &amp; component normalization</span></li>
-              <li><span class="tick tick-next">NEXT</span><span><code>OpenFlags</code> &amp; <code>ResolveFlags</code> capability types (<code>RESOLVE_BENEATH</code> default)</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Bounded ring-buffer <code>Tracer</code> sink with deterministic clock integration</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Exhaustive RFC/edge-case parser fuzzing &amp; guard-page boundary tests</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>SocketAddr</code> + zero-alloc parsers &amp; formatters</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Raw kernel <code>sockaddr_in</code> / <code>sockaddr_in6</code> bijective conversions</span></li>
+              <li><span class="tick tick-done">DONE</span><span>NUL-terminated zero-copy <code>PathBuf</code> / <code>PathSlice</code> &amp; component normalization</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>OpenFlags</code> &amp; <code>ResolveFlags</code> capability types (<code>RESOLVE_BENEATH</code> default)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Bounded ring-buffer <code>Tracer</code> sink with deterministic clock integration</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Exhaustive RFC/edge-case parser fuzzing &amp; guard-page boundary tests</span></li>
             </ul>
           </div>
         </div>
       </article>
 
       <!-- ==================== PHASE 5 ==================== -->
-      <article class="phase-card" id="phase-5" data-status="planned">
+      <article class="phase-card" id="phase-5" data-status="next">
         <div class="phase-head">
           <h3 class="phase-title">Phase 5 — Batch Completion I/O &amp; Deterministic Simulation Runtime</h3>
           <div class="phase-meta">
             <span>src/io/ · src/rt/ · src/sim/</span>
-            <span class="badge badge-plan">PLANNED</span>
+            <span class="badge badge-next">NEXT UP</span>
           </div>
         </div>
         <div class="phase-cols">
