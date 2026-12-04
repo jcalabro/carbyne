@@ -1,0 +1,2655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rcore — Phase 5 Runtime Research, Empirical Data &amp; Architecture Specification</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-elev: #151b23;
+      --bg-card: #161d27;
+      --bg-code: #0b0f14;
+      --border: #2a3441;
+      --border-subtle: #1f2733;
+      --text: #e6edf3;
+      --text-muted: #9198a1;
+      --text-dim: #6e7681;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.12);
+      --done: #3fb950;
+      --done-bg: rgba(63, 185, 80, 0.14);
+      --next: #d29922;
+      --next-bg: rgba(210, 153, 34, 0.15);
+      --plan: #8b949e;
+      --plan-bg: rgba(139, 148, 158, 0.14);
+      --warn: #f85149;
+      --warn-bg: rgba(248, 81, 73, 0.12);
+      --purple: #bc8cff;
+      --purple-bg: rgba(188, 140, 255, 0.14);
+      --cyan: #39c5cf;
+      --cyan-bg: rgba(57, 197, 207, 0.13);
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --bg-elev: #ffffff;
+        --bg-card: #ffffff;
+        --bg-code: #f1f5f9;
+        --border: #cbd5e1;
+        --border-subtle: #e2e8f0;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --text-dim: #64748b;
+        --accent: #0969da;
+        --accent-soft: rgba(9, 105, 218, 0.09);
+        --done: #1a7f37;
+        --done-bg: rgba(26, 127, 55, 0.11);
+        --next: #9a6700;
+        --next-bg: rgba(154, 103, 0, 0.12);
+        --plan: #57606a;
+        --plan-bg: rgba(87, 96, 106, 0.11);
+        --warn: #cf222e;
+        --warn-bg: rgba(207, 34, 46, 0.09);
+        --purple: #8250df;
+        --purple-bg: rgba(130, 80, 223, 0.10);
+        --cyan: #0e7490;
+        --cyan-bg: rgba(14, 116, 144, 0.10);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.62;
+      font-size: 15px;
+    }
+
+    body { margin: 0; padding: 0; }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    code, pre {
+      font-family: var(--font-mono);
+      font-size: 0.89em;
+    }
+
+    code {
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      padding: 0.12em 0.38em;
+      border-radius: 4px;
+    }
+
+    pre {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.15rem;
+      overflow-x: auto;
+      line-height: 1.46;
+      margin: 0.9rem 0 1.2rem;
+    }
+
+    pre code {
+      background: none;
+      border: 0;
+      padding: 0;
+      font-size: 0.92em;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 285px minmax(0, 1fr);
+      max-width: 1520px;
+      margin: 0 auto;
+    }
+
+    aside.toc {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      padding: 1.65rem 1.2rem;
+      border-right: 1px solid var(--border);
+      background: var(--bg-elev);
+    }
+
+    aside.toc .brand {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 1.12rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 0.2rem;
+    }
+
+    aside.toc .brand-sub {
+      color: var(--text-muted);
+      font-size: 0.79rem;
+      margin-bottom: 1.15rem;
+      line-height: 1.4;
+    }
+
+    aside.toc nav ul {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    aside.toc nav li { margin: 0.16rem 0; }
+
+    aside.toc nav a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+      padding: 0.3rem 0.55rem;
+      border-radius: 5px;
+      color: var(--text-muted);
+      font-size: 0.83rem;
+      text-decoration: none;
+    }
+
+    aside.toc nav a:hover {
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+
+    aside.toc .toc-section {
+      font-size: 0.71rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      margin: 1.1rem 0 0.32rem 0.55rem;
+    }
+
+    main {
+      padding: 2.25rem 3rem 5rem;
+      min-width: 0;
+    }
+
+    header.hero {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.8rem;
+      margin-bottom: 2.3rem;
+    }
+
+    .eyebrow {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 0.2rem 0.65rem;
+      border-radius: 999px;
+      margin-bottom: 0.65rem;
+    }
+
+    h1 {
+      font-size: 2.15rem;
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      margin: 0 0 0.7rem;
+    }
+
+    .lead {
+      font-size: 1.05rem;
+      color: var(--text-muted);
+      max-width: 92ch;
+      margin: 0 0 1.35rem;
+    }
+
+    h2 {
+      font-size: 1.48rem;
+      letter-spacing: -0.015em;
+      margin: 2.9rem 0 0.9rem;
+      padding-bottom: 0.45rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h3 {
+      font-size: 1.14rem;
+      margin: 1.55rem 0 0.5rem;
+    }
+
+    h4 {
+      font-size: 0.9rem;
+      text-transform: uppercase;
+      letter-spacing: 0.045em;
+      color: var(--text-muted);
+      margin: 1.2rem 0 0.45rem;
+    }
+
+    p { margin: 0.55rem 0 0.9rem; }
+    ul, ol { margin: 0.5rem 0 1rem; padding-left: 1.35rem; }
+    li { margin: 0.28rem 0; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+      gap: 0.85rem;
+      margin-top: 1.25rem;
+    }
+
+    .kpi {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem 1.05rem;
+    }
+
+    .kpi-label {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 1.32rem;
+      font-weight: 700;
+      margin-top: 0.2rem;
+    }
+
+    .kpi-note {
+      font-size: 0.78rem;
+      color: var(--text-dim);
+      margin-top: 0.18rem;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 0.71rem;
+      font-weight: 700;
+      padding: 0.14rem 0.5rem;
+      border-radius: 999px;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    .badge-good { color: var(--done); background: var(--done-bg); }
+    .badge-mid { color: var(--next); background: var(--next-bg); }
+    .badge-bad { color: var(--warn); background: var(--warn-bg); }
+    .badge-arch { color: var(--purple); background: var(--purple-bg); }
+    .badge-info { color: var(--cyan); background: var(--cyan-bg); }
+
+    .callout {
+      border-left: 3px solid var(--accent);
+      background: var(--bg-card);
+      border-top: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      border-radius: 0 8px 8px 0;
+      padding: 0.95rem 1.2rem;
+      margin: 1.15rem 0;
+    }
+
+    .callout-warn { border-left-color: var(--warn); background: var(--warn-bg); }
+    .callout-done { border-left-color: var(--done); }
+    .callout-purple { border-left-color: var(--purple); }
+
+    .callout-title {
+      font-weight: 700;
+      font-size: 0.92rem;
+      margin-bottom: 0.3rem;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1rem 0 1.5rem;
+      font-size: 0.9rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 0.62rem 0.85rem;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--bg-elev);
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+    }
+
+    tr:last-child td { border-bottom: 0; }
+    td.num, th.num { text-align: right; font-family: var(--font-mono); }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 1rem;
+      margin: 1rem 0;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.1rem 1.25rem;
+    }
+
+    .card h3 {
+      margin-top: 0;
+      font-size: 1.03rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .card p {
+      margin: 0.45rem 0 0;
+      color: var(--text-muted);
+      font-size: 0.91rem;
+    }
+
+    .sys-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.35rem 1.5rem;
+      margin-bottom: 1.3rem;
+    }
+
+    .sys-cols {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1.35rem;
+      margin-top: 0.75rem;
+    }
+
+    .svg-diagram {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.15rem;
+      margin: 1.15rem 0 1.4rem;
+      overflow-x: auto;
+    }
+
+    .svg-diagram svg {
+      display: block;
+      margin: 0 auto;
+      max-width: 100%;
+      height: auto;
+    }
+
+    .phase-step {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 1.25rem 1.45rem;
+      margin-bottom: 1.15rem;
+    }
+
+    .phase-step-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.65rem;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 0.65rem;
+      margin-bottom: 0.8rem;
+    }
+
+    .ms-cols {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 1.35rem;
+      margin-top: 0.75rem;
+    }
+
+    .exit-box {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem 1.05rem;
+    }
+
+    .exit-box h4 {
+      margin-top: 0;
+      color: var(--done);
+    }
+
+    .exit-list {
+      list-style: none;
+      padding: 0;
+      margin: 0.4rem 0 0;
+      font-size: 0.88rem;
+    }
+
+    .exit-list li {
+      position: relative;
+      padding: 0.3rem 0 0.3rem 1.35rem;
+      border-bottom: 1px dashed var(--border-subtle);
+      margin: 0;
+    }
+
+    .exit-list li:last-child { border-bottom: 0; }
+
+    .exit-list li::before {
+      content: "✓";
+      position: absolute;
+      left: 0.1rem;
+      top: 0.3rem;
+      color: var(--done);
+      font-family: var(--font-mono);
+      font-weight: 700;
+    }
+
+    .ref-list {
+      columns: 2;
+      column-gap: 2rem;
+      font-size: 0.87rem;
+    }
+    .ref-list li {
+      break-inside: avoid;
+      margin-bottom: 0.45rem;
+    }
+
+    footer {
+      margin-top: 3.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--text-dim);
+      font-size: 0.82rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    @media (max-width: 1020px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.toc {
+        position: static;
+        height: auto;
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+      main { padding: 1.5rem 1.25rem 3.5rem; }
+      .sys-cols, .ms-cols, .ref-list { grid-template-columns: 1fr; columns: 1; }
+    }
+
+    @media print {
+      aside.toc { display: none; }
+      .layout { display: block; }
+      main { padding: 0; }
+      .sys-card, .phase-step { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="brand">rcore :: runtime</div>
+    <div class="brand-sub">Phase 5 Research, Empirical Benchmarks &amp; Share-Nothing DST Specification</div>
+    <nav>
+      <div class="toc-section">1 · Motivation &amp; Thesis</div>
+      <ul>
+        <li><a href="#motivation">1. Why Build a New Runtime?</a></li>
+        <li><a href="#isomorphism">2. The Share-Nothing / DST Isomorphism</a></li>
+      </ul>
+      <div class="toc-section">2 · Prior Art &amp; OS State of the Art</div>
+      <ul>
+        <li><a href="#prior-art">3. Comparative Analysis of 5 Systems</a></li>
+        <li><a href="#rust-priors">4. Rust Async &amp; DST Priors</a></li>
+        <li><a href="#kernel-sota">5. Kernel &amp; Platform Completion SOTA</a></li>
+      </ul>
+      <div class="toc-section">3 · Hard Empirical Data</div>
+      <ul>
+        <li><a href="#bench-host">6. Empirical Lab &amp; Methodology</a></li>
+        <li><a href="#exp-uring">6A. Linux 7.2 io_uring Progression</a></li>
+        <li><a href="#exp-multicore">6B. Multi-Core CAS vs. SPSC Mesh</a></li>
+        <li><a href="#exp-wakeup">6C. Sleeping-Shard Wakeup Shootout</a></li>
+        <li><a href="#exp-dst">6D. Slab Tasks &amp; Microscope DST Proof</a></li>
+      </ul>
+      <div class="toc-section">4 · Go-Forward Architecture</div>
+      <ul>
+        <li><a href="#arch-overview">7. Recommended rcore Architecture</a></li>
+        <li><a href="#dma-safety">8. Lease DMA &amp; Cancellation Safety</a></li>
+        <li><a href="#tasks-ergonomics">9. Zero-Heap async/await &amp; APIs</a></li>
+        <li><a href="#sched-io">10. CPU &amp; Disk Fair Scheduling</a></li>
+        <li><a href="#determinism">11. 100% Pure DST &amp; Fault Models</a></li>
+        <li><a href="#observability">12. Glass-Box Observability</a></li>
+      </ul>
+      <div class="toc-section">5 · Execution &amp; Verification</div>
+      <ul>
+        <li><a href="#roadmap">13. Detailed Implementation Plan</a></li>
+        <li><a href="#ms-p5"><span>&nbsp;&nbsp;P5 · Core RT &amp; SimEngine</span> <span class="badge badge-info">5.1–5.5</span></a></li>
+        <li><a href="#ms-p6"><span>&nbsp;&nbsp;P6 · Multi-Core Shards</span> <span class="badge badge-good">6.1–6.3</span></a></li>
+        <li><a href="#ms-p7"><span>&nbsp;&nbsp;P7–P8 · OS &amp; Flagships</span> <span class="badge badge-mid">7.1–8.2</span></a></li>
+        <li><a href="#testing-proofs">14. Prod &amp; Sim Ironclad Proofs</a></li>
+        <li><a href="#decisions">15. Settled Design Decisions</a></li>
+        <li><a href="#references">16. External Sources &amp; Citations</a></li>
+      </ul>
+    </nav>
+  </aside>
+
+  <main>
+    <header class="hero">
+      <div class="eyebrow">PHASE 5 ARCHITECTURE RESEARCH &amp; DESIGN SPECIFICATION</div>
+      <h1><code>rcore::rt</code> — Whole-Machine Share-Nothing Async Runtime &amp; Deterministic Simulator</h1>
+      <p class="lead">
+        An exhaustive first-principles study, empirical Linux 7.2 / Zen 5 benchmark investigation, and concrete
+        architectural blueprint for building a multi-core, share-nothing, completion-driven Rust <code>async/await</code>
+        runtime—uniting <strong>Seastar's</strong> whole-machine thread-per-core scaling, <strong>TigerBeetle's</strong>
+        bounded allocation discipline and hostile storage fault model, and <strong>FoundationDB's</strong> single-seed
+        cluster simulation in <code>#![no_std]</code> safe Rust with zero <code>libc</code> and zero external crates.
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">12-Core Scaling Advantage</div>
+          <div class="kpi-value">96.6&times; – 173&times;</div>
+          <div class="kpi-note">Share-nothing shards vs. contended MPMC CAS queue (IPC 0.09)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Batched Cross-Shard SPSC</div>
+          <div class="kpi-value">372 ps / msg</div>
+          <div class="kpi-note">2.69 Gop/s intra-CCX (batch=64); 1.56 &mu;s <code>MSG_RING</code> sleep wake</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Zero-Heap Task Lifecycle</div>
+          <div class="kpi-value">4.23 ns / task</div>
+          <div class="kpi-note">19.8&times; faster than <code>Box&lt;dyn Future&gt;</code> + atomic <code>Arc</code> waker</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Single-Core DST Engine</div>
+          <div class="kpi-value">44.31 Mev/s</div>
+          <div class="kpi-note">4.61&times; faster than FDB-style binary min-heap via 6-level bitmask wheel</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Linux 7.2 Ring Overhead</div>
+          <div class="kpi-value">21 ns / CQE</div>
+          <div class="kpi-note"><code>SINGLE_ISSUER | DEFER_TASKRUN | NO_MMAP | NO_SQARRAY</code> (b=64)</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================== -->
+    <section id="motivation">
+      <h2>1. Motivation: Why Build a New Runtime, and Why This Way?</h2>
+      <p>
+        <code>rcore</code> will sit underneath millions of lines of mission-critical infrastructure—databases, consensus
+        engines, network servers, RPC clients, and storage pipelines. Phases 0–4 deliberately forged every prerequisite
+        needed to avoid the compromises of <code>std</code>: freestanding ELF startup, pre-faulted <code>MemoryMap</code> /
+        <code>Arena</code> / <code>Pool</code> / <code>Lease</code> memory management, bounded zero-allocation containers
+        (<code>SlotMap</code>, <code>RingBuf</code>, <code>FixedTable</code>, <code>BitSet</code>), explicit <code>Clock</code>
+        and <code>TimerWheel</code> capabilities, seeded <code>Rng</code>, capability-confined <code>PathBuf</code> /
+        <code>OpenHow</code>, and binary ring-buffer <code>Tracer</code>s.
+      </p>
+      <p>
+        Now, at Layer 5, we face the central architectural question of modern systems software: <strong>no existing
+        production runtime simultaneously occupies all five corners of our target design envelope</strong>:
+      </p>
+
+      <div class="card-grid">
+        <div class="card">
+          <h3>1. Whole-Machine Multi-Core Performance <span class="badge badge-arch">SEASTAR</span></h3>
+          <p>
+            Modern servers pack 32–192 cores across multiple L3 cache complexes (CCXs), NUMA nodes, and hybrid P/E cores,
+            paired with PCIe Gen5 NVMe drives (7+ GB/s, 1.5M+ IOPS) and 100–400 GbE NICs. A single-threaded engine
+            (TigerBeetle, Redis) strands &gt;95% of a server's silicon; a work-stealing lock-contended runtime (Tokio, Go)
+            burns CPU cycles in cross-CCX cache-coherence stalls (<code>lock cmpxchg</code> IPC collapse to <code>0.09</code>,
+            measured in Section 6B).
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>2. 100% Pure Deterministic Simulation <span class="badge badge-good">FDB + VOPR</span></h3>
+          <p>
+            Distributed consensus, crash recovery, torn NVMe writes, asymmetric network partitions, and cross-core timeout
+            races cannot be exhaustively tested against wall-clock kernels. Every single I/O op, timer, random bit, lock
+            acquisition, and cross-shard message must be 100% controlled by a single <code>u64</code> seed—with zero hidden
+            threads, zero unseeded hashes, and zero ambient OS backdoors.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>3. Compile-Time &amp; DMA Memory Soundness <span class="badge badge-info">RUST + LEASE</span></h3>
+          <p>
+            C++ Seastar suffers from dangling <code>this</code> captures across <code>.then()</code> / <code>co_await</code>
+            suspensions, while standard Rust <code>Future</code> cancellation (dropping a future holding <code>&amp;mut [u8]</code>)
+            is fundamentally unsound over completion DMA APIs (<code>io_uring</code>, Windows <code>IoRing</code>/<code>IOCP</code>)
+            unless buffers are heap-copied. Moving <code>Lease&lt;'pool, IoBuf&gt;</code> ownership into the driver makes UAF
+            impossible at zero copy cost.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>4. Up-Front Boundedness (TigerStyle) <span class="badge badge-mid">TIGERBEETLE</span></h3>
+          <p>
+            Every existing <code>async/await</code> server runtime (Tokio, Go, C++20 Seastar coroutines, FDB Flow) allocates
+            task/coroutine frames dynamically on the heap at spawn time. Under load spikes, unbounded task queues exhaust memory
+            or fragment allocators. <code>rcore</code> enforces static pre-faulted task pools and compile-time frame size limits:
+            steady-state execution incurs <strong>zero page faults and zero heap allocations</strong>.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>5. Ergonomic Sequential Control Flow <span class="badge badge-good">ASYNC/AWAIT</span></h3>
+          <p>
+            TigerBeetle achieves zero-allocation determinism only by abandoning coroutines for manual callback state machines—splitting
+            a single logical RPC + disk write flow across half a dozen callback functions. Rust's stackless <code>async fn</code>
+            compiles straight-line code into exact-sized state machines that can be pinned directly inside pre-allocated
+            <code>Arena</code> / <code>Pool</code> slots with zero macros and normal <code>.await</code> syntax.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>6. Cross-Platform Completion Portability <span class="badge badge-info">4 TARGETS</span></h3>
+          <p>
+            <code>epoll</code> readiness leaks Unix socket semantics into public APIs and cannot drive true async disk I/O on
+            any OS. A batch <em>completion</em> seam over leased buffers maps natively onto Linux <code>io_uring</code>, Windows
+            <code>IoRing</code> + <code>IOCP</code>/<code>RIO</code>, macOS <code>kqueue</code> + bounded disk workers, Wasm
+            WASI 0.3 async futures, and <code>SimEngine</code> without changing a single line of application code.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="isomorphism">
+      <h2>2. The Architectural Unlock: Share-Nothing Multi-Core &harr; Single-Seed DST Isomorphism</h2>
+      <div class="callout callout-purple">
+        <div class="callout-title">Key Insight: Why Tokio &amp; Go Cannot Do Native Multi-Core DST—and Why Seastar-in-Rust Can</div>
+        In work-stealing runtimes (Tokio, Go), tasks hold <code>Arc&lt;Mutex&lt;T&gt;&gt;</code> and atomics across threads;
+        correctness depends on hardware memory-bus interleavings that no user-space simulator can deterministically replay
+        at multi-million-event/sec speeds without rewriting every synchronization primitive (<code>loom</code> explodes combinatorially
+        past ~4 threads; <code>madsim</code>/<code>turmoil</code> collapse everything onto 1 Tokio worker thread and break if any
+        crate touches threads or <code>parking_lot</code>).<br><br>
+        In a <strong>strict Seastar Share-Nothing Architecture enforced by Rust's type system</strong>, shard-local state and
+        futures are <strong><code>!Send</code></strong>. Shard <code>A</code> and Shard <code>B</code> share <em>zero</em> mutable
+        data structures: their <strong>only</strong> causal channel is the explicit cross-shard <code>SmpMesh</code> message queue!
+        Therefore, running <code>K</code> pinned OS threads connected by hardware SPSC rings in production and multiplexing
+        <code>M &times; K</code> virtual node-shards cooperatively on <strong>one OS thread</strong> in <code>SimEngine</code>
+        are <strong>mathematically isomorphic executions of the exact same state machines</strong>.
+      </div>
+
+      <div class="svg-diagram">
+        <svg viewBox="0 0 1020 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Isomorphism between Production Multi-Core Shards and Single-Threaded SimCluster">
+          <defs>
+            <style>
+              .p-panel { fill: rgba(88, 166, 255, 0.06); stroke: #2a3441; stroke-width: 1.5; rx: 10; }
+              .s-panel { fill: rgba(188, 140, 255, 0.07); stroke: #bc8cff; stroke-width: 1.6; stroke-dasharray: 6 4; rx: 10; }
+              .shard-box { fill: #161d27; stroke: #3fb950; stroke-width: 1.5; rx: 7; }
+              .mesh-box { fill: rgba(57, 197, 207, 0.13); stroke: #39c5cf; stroke-width: 1.5; rx: 6; }
+              .kern-box { fill: rgba(210, 153, 34, 0.14); stroke: #d29922; stroke-width: 1.5; rx: 6; }
+              .sim-box { fill: rgba(188, 140, 255, 0.16); stroke: #bc8cff; stroke-width: 1.6; rx: 6; }
+              .t-hdr { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e6edf3; }
+              .t-sm { font: 11.5px ui-sans-serif, -apple-system, sans-serif; fill: #9198a1; }
+              .t-mono { font: 600 11px ui-monospace, monospace; fill: #58a6ff; }
+              .t-sim { font: 700 11px ui-monospace, monospace; fill: #bc8cff; }
+              .link-line { stroke: #39c5cf; stroke-width: 1.6; fill: none; }
+              @media (prefers-color-scheme: light) {
+                .shard-box { fill: #ffffff; }
+                .t-hdr { fill: #0f172a; }
+                .t-sm { fill: #475569; }
+                .t-mono { fill: #0969da; }
+                .t-sim { fill: #8250df; }
+              }
+            </style>
+          </defs>
+
+          <!-- Left: Production Mode -->
+          <rect class="p-panel" x="14" y="14" width="482" height="326"/>
+          <text class="t-hdr" x="30" y="38">PRODUCTION MODE · Whole-Machine Pinned Shards</text>
+          <text class="t-sm" x="30" y="56">1 clone3 thread / physical core · NUMA-local MemoryMap · 0 locks</text>
+
+          <rect class="shard-box" x="30" y="74" width="212" height="96"/>
+          <text class="t-hdr" x="44" y="95">Shard 0 (CPU 0 · P-Core)</text>
+          <text class="t-sm" x="44" y="114">!Send Arena + IoPool + TaskTable</text>
+          <text class="t-sm" x="44" y="131">TimerWheel + OsClock + Tracer</text>
+          <text class="t-mono" x="44" y="152">Identical User async fn Code</text>
+
+          <rect class="shard-box" x="266" y="74" width="212" height="96"/>
+          <text class="t-hdr" x="280" y="95">Shard K (CPU K · P/E-Core)</text>
+          <text class="t-sm" x="280" y="114">!Send Arena + IoPool + TaskTable</text>
+          <text class="t-sm" x="280" y="131">TimerWheel + OsClock + Tracer</text>
+          <text class="t-mono" x="280" y="152">Identical User async fn Code</text>
+
+          <rect class="mesh-box" x="30" y="186" width="448" height="54"/>
+          <text class="t-hdr" x="46" y="208">Hardware SmpMesh · 128B Cache-Isolated SPSC Rings</text>
+          <text class="t-sm" x="46" y="227">End-of-tick batch Release publish (372 ps/msg) + IORING_OP_MSG_RING sleep wake</text>
+
+          <rect class="kern-box" x="30" y="256" width="448" height="68"/>
+          <text class="t-hdr" x="46" y="278">Per-Shard Kernel Completion Engine</text>
+          <text class="t-sm" x="46" y="297">Linux io_uring (SINGLE_ISSUER | DEFER_TASKRUN | NO_MMAP | FIXED_FILES)</text>
+          <text class="t-sm" x="46" y="313">Windows IoRing + IOCP/RIO · macOS kqueue + Disk SPSC · Wasm WASI 0.3</text>
+
+          <!-- Right: Simulation Mode -->
+          <rect class="s-panel" x="524" y="14" width="482" height="326"/>
+          <text class="t-hdr" x="540" y="38">SIMULATION MODE · 1 OS Thread · 1 u64 Seed</text>
+          <text class="t-sm" x="540" y="56">Runs M Virtual Nodes &#215; K Virtual Shards at 44.3M events/sec</text>
+
+          <rect class="shard-box" x="540" y="74" width="212" height="96"/>
+          <text class="t-hdr" x="554" y="95">Node 0 · Shards 0..K</text>
+          <text class="t-sm" x="554" y="114">!Send Arena + IoPool + TaskTable</text>
+          <text class="t-sm" x="554" y="131">TimerWheel + SimClock + Tracer</text>
+          <text class="t-mono" x="554" y="152">Identical User async fn Code</text>
+
+          <rect class="shard-box" x="776" y="74" width="212" height="96"/>
+          <text class="t-hdr" x="790" y="95">Node M · Shards 0..K</text>
+          <text class="t-sm" x="790" y="114">!Send Arena + IoPool + TaskTable</text>
+          <text class="t-sm" x="790" y="131">TimerWheel + SimClock + Tracer</text>
+          <text class="t-mono" x="790" y="152">Identical User async fn Code</text>
+
+          <rect class="sim-box" x="540" y="186" width="448" height="54"/>
+          <text class="t-hdr" x="556" y="208">Simulated SmpMesh &amp; Core-Skew Fault Injector</text>
+          <text class="t-sm" x="556" y="227">Injects 40 ns–250 &#956;s inter-core skew, SPSC backpressure &amp; slow-shard stalls</text>
+
+          <rect class="sim-box" x="540" y="256" width="448" height="68"/>
+          <text class="t-hdr" x="556" y="278">SimEngine · Inductive 6-Level Bitmask Event Wheel</text>
+          <text class="t-sm" x="556" y="297">Packet drop / reorder / asymmetric partition · Short TCP read/write</text>
+          <text class="t-sim" x="556" y="313">NVMe torn writes · Misdirected IO · Bitrot · Power-loss un-fsynced drop</text>
+        </svg>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="prior-art">
+      <h2>3. Deep Comparative Research: The Five Reference Systems</h2>
+      <p>
+        We studied the architecture, source code, scheduling algorithms, memory models, and production failure modes of
+        <strong>Seastar</strong>, <strong>TigerBeetle</strong>, <strong>FoundationDB</strong>, <strong>Tokio</strong>,
+        and <strong>Go's runtime</strong>. The matrix below summarizes their structural trade-offs across the ten
+        dimensions that matter for <code>rcore</code>:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Dimension</th>
+            <th>Seastar (C++)</th>
+            <th>TigerBeetle (Zig)</th>
+            <th>FoundationDB (Flow)</th>
+            <th>Tokio (Rust)</th>
+            <th>Go Runtime</th>
+            <th><code>rcore</code> Target</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Multi-Core Model</strong></td>
+            <td><span class="badge badge-good">Pinned Shard/Core</span></td>
+            <td><span class="badge badge-bad">Single-Threaded</span></td>
+            <td><span class="badge badge-mid">1 Thread / Process</span></td>
+            <td><span class="badge badge-mid">M:N Work-Stealing</span></td>
+            <td><span class="badge badge-mid">GMP Work-Stealing</span></td>
+            <td><span class="badge badge-good">Pinned Shard/Core</span></td>
+          </tr>
+          <tr>
+            <td><strong>Cross-Core Sync</strong></td>
+            <td>Batched SPSC mesh + <code>foreign_ptr</code></td>
+            <td>None (single core)</td>
+            <td>Loopback TCP across OS processes</td>
+            <td><code>Arc&lt;Mutex&gt;</code>, atomics, MPMC steal</td>
+            <td>Locked channels, mutexes, atomic steal</td>
+            <td><strong>128B SPSC mesh + <code>ForeignLease</code></strong></td>
+          </tr>
+          <tr>
+            <td><strong>Memory Lifecycle</strong></td>
+            <td>Per-core partition, dynamic C++ heap</td>
+            <td><span class="badge badge-good">100% Static Up-Front</span></td>
+            <td>Dynamic heap + arena pools</td>
+            <td>Global <code>alloc</code>; <code>Box</code> per task</td>
+            <td>Garbage collected + 2 KiB growing stacks</td>
+            <td><span class="badge badge-good">100% Pre-Faulted Static</span></td>
+          </tr>
+          <tr>
+            <td><strong>Control Flow</strong></td>
+            <td><code>.then()</code> chains / C++20 <code>co_await</code></td>
+            <td><span class="badge badge-bad">Manual Callbacks</span></td>
+            <td>Custom <code>ACTOR</code> C++ precompiler</td>
+            <td><span class="badge badge-good">Rust async/await</span> (<code>Send</code> required)</td>
+            <td><span class="badge badge-good">Sequential Goroutines</span></td>
+            <td><span class="badge badge-good">Rust async/await (<code>!Send</code> local)</span></td>
+          </tr>
+          <tr>
+            <td><strong>Primary Linux I/O</strong></td>
+            <td><code>io_uring</code> / Linux AIO + DPDK opt</td>
+            <td><code>io_uring</code> completion</td>
+            <td><code>eio</code> / Linux kernel AIO / <code>io_uring</code></td>
+            <td><code>epoll</code> (<code>mio</code>) + blocking pool</td>
+            <td><code>epoll</code> netpoller + blocking M threads</td>
+            <td><strong>Modern <code>io_uring</code> (<code>DEFER_TASKRUN</code>)</strong></td>
+          </tr>
+          <tr>
+            <td><strong>DMA Cancel Safety</strong></td>
+            <td><span class="badge badge-bad">Manual C++ lifetimes</span></td>
+            <td>Manual struct ownership</td>
+            <td>Refcounted <code>Reference&lt;T&gt;</code></td>
+            <td>Readiness avoids DMA; <code>tokio-uring</code> separate</td>
+            <td>GC keeps buffers live</td>
+            <td><span class="badge badge-good">Compile-Time <code>Lease</code> + Zombie</span></td>
+          </tr>
+          <tr>
+            <td><strong>Deterministic Sim</strong></td>
+            <td><span class="badge badge-bad">None</span></td>
+            <td><span class="badge badge-good">VOPR + Hostile Disk</span></td>
+            <td><span class="badge badge-good">Sim2 + Buggify</span></td>
+            <td><span class="badge badge-mid">Partial external shims</span></td>
+            <td><span class="badge badge-bad"><code>synctest</code> clocks only</span></td>
+            <td><span class="badge badge-good">100% Multi-Node &times; Multi-Core</span></td>
+          </tr>
+          <tr>
+            <td><strong>CPU &amp; Disk QoS</strong></td>
+            <td><span class="badge badge-good">SchedGroups + Disk FQ</span></td>
+            <td>Bounded static batching</td>
+            <td>Actor task priorities</td>
+            <td>128-op coop budget; FIFO/LIFO</td>
+            <td><code>SIGURG</code> ~10ms async preemption</td>
+            <td><span class="badge badge-good">SchedGroups + Calibrated Disk FQ</span></td>
+          </tr>
+          <tr>
+            <td><strong>Observability</strong></td>
+            <td>Metrics + stall signal backtraces</td>
+            <td>Assertions + VOPR seed trace</td>
+            <td>XML/JSON trace events</td>
+            <td><code>tokio-console</code> (invasive cfg)</td>
+            <td>Built-in <code>pprof</code> + goroutine dump</td>
+            <td><strong>Contiguous DWARF table + <code>Tracer</code></strong></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <!-- Detailed per-system breakdowns -->
+      <article class="sys-card">
+        <h3>3.1 Seastar (Primary Inspiration — ScyllaDB, Redpanda, Ceph Crimson)</h3>
+        <p>
+          <a href="https://github.com/scylladb/seastar" target="_blank" rel="noopener">Seastar</a> proved that modern
+          multi-socket hardware should be treated like a tightly coupled distributed system inside a single address space.
+          Each CPU core runs one pinned <code>seastar::reactor</code> (<a href="https://docs.seastar.io/master/tutorial.html" target="_blank" rel="noopener">Seastar Tutorial</a>),
+          owning an isolated memory slice, network sockets, and <code>reactor_backend_uring</code> ring. Cross-core work uses
+          <code>smp::submit_to(shard, fn)</code> over an <em>N &times; N</em> mesh of lock-free SPSC queues (<code>smp_message_queue</code>),
+          amortizing cache-line transfers by batch-flushing up to 64 messages per reactor poll. Services replicate across cores
+          via <code>seastar::sharded&lt;T&gt;</code>, and cross-core buffers wrap in <code>seastar::foreign_ptr&lt;P&gt;</code>
+          so drops bounce destruction back to the originating shard's allocator. Crucially, Seastar pioneered
+          <strong>userspace CPU <code>scheduling_group</code>s</strong> and a <strong>calibrated Fair-Queue Disk I/O Scheduler</strong>
+          (<a href="https://www.scylladb.com/2016/04/14/io-scheduler-1/" target="_blank" rel="noopener">ScyllaDB Disk I/O Scheduler</a>)
+          that caps in-flight NVMe concurrency at the device's latency-throughput inflection point so background compaction
+          never starves P99.9 foreground reads.
+        </p>
+        <div class="sys-cols">
+          <div>
+            <h4>What We Adopt</h4>
+            <ul>
+              <li>Whole-machine topology ownership, pinned reactor per physical core, and <code>Sharded&lt;S&gt;</code> service lifecycle.</li>
+              <li>Batched <em>N &times; N</em> SPSC <code>SmpMesh</code> + <code>ForeignLease</code> safe cross-shard buffer return.</li>
+              <li>Shard-local zero-atomic primitives: <code>Semaphore</code> (concurrency/memory backpressure), <code>Gate</code> (structured drain), and <code>LocalMutex</code>.</li>
+              <li>Proportional-share CPU <code>SchedGroup</code>s + calibrated ticket-based <code>DiskIoScheduler</code>.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>C++ Pain Points We Fix in <code>rcore</code></h4>
+            <ul>
+              <li><strong>Zero DST:</strong> Seastar cannot simulate multi-shard or multi-node clusters from a seed.</li>
+              <li><strong>Memory Unsafety:</strong> Capturing <code>this</code> or stack references across <code>.then()</code> / <code>co_await</code> causes catastrophic UAF crashes in C++; Rust's borrow checker + <code>Lease</code> forbid it statically.</li>
+              <li><strong>Heap Churn:</strong> Every C++20 coroutine frame or un-inlined continuation allocates on the per-shard heap; <code>rcore</code> uses pre-faulted static <code>TaskPool</code> slabs.</li>
+              <li><strong>Signal-Handler Stall Deadlocks:</strong> Seastar's POSIX signal stall detector unwinds stacks inside signal handlers; <code>rcore</code> tracks poll budgets in-band and exposes lock-free state to <code>microscope</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="sys-card">
+        <h3>3.2 TigerBeetle (Secondary Inspiration — TigerStyle &amp; VOPR)</h3>
+        <p>
+          <a href="https://github.com/tigerbeetle/tigerbeetle" target="_blank" rel="noopener">TigerBeetle</a> codified
+          <a href="https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md" target="_blank" rel="noopener">TigerStyle</a>:
+          100% static memory allocation before entering the event loop, explicit upper bounds on every queue and loop,
+          batch processing end-to-end, direct completion-oriented <code>src/io/linux.zig</code> (<code>io_uring</code>),
+          and <a href="https://docs.tigerbeetle.com/about/vopr/" target="_blank" rel="noopener">VOPR</a>—a single-seeded
+          deterministic simulator with a hostile <a href="https://tigerbeetle.com/blog/2023-07-06-simulation-testing-for-liveness/" target="_blank" rel="noopener">storage and network fault model</a>
+          (latent sector errors, bitrot, misdirected reads/writes, torn writes, and asymmetric partitions) run continuously
+          across thousands of fuzzing cores under Swarm Testing (<a href="https://agroce.github.io/issta12.pdf" target="_blank" rel="noopener">Groce et al., ISSTA 2012</a>).
+        </p>
+        <div class="sys-cols">
+          <div>
+            <h4>What We Adopt</h4>
+            <ul>
+              <li>Strict static memory reservation: zero runtime allocation, explicit capacity errors (<code>FullError</code>), batch-first APIs.</li>
+              <li>VOPR-class hostile storage simulator: sector corruption, misdirected I/O, torn writes on crash, and un-<code>fsync</code>ed dirty-block drop/reordering.</li>
+              <li>Safety + Liveness split simulation phases (chaos storm followed by healed network to prove deterministic convergence).</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Limitations We Overcome</h4>
+            <ul>
+              <li><strong>Single-Core Ceiling:</strong> TigerBeetle is strictly single-threaded, stranding multi-core machines for general database, proxy, and compute+IO workloads. <code>rcore</code> scales across all cores via Seastar sharding while keeping VOPR determinism.</li>
+              <li><strong>Callback Fragmentation:</strong> Zig's lack of safe stackless async forces manual <code>*Completion</code> callback chains; <code>rcore</code> gives sequential <code>async/await</code> over static task slabs.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="sys-card">
+        <h3>3.3 FoundationDB (Flow, Sim2 &amp; Buggify)</h3>
+        <p>
+          <a href="https://www.foundationdb.org/files/fdb-paper.pdf" target="_blank" rel="noopener">FoundationDB (SIGMOD 2021)</a>
+          invented modern industrial Deterministic Simulation Testing. Its custom C++ actor precompiler (<code>Flow</code>)
+          compiles <code>ACTOR</code> coroutines against an abstract <code>INetwork</code> / <code>IAsyncFile</code> interface
+          implemented by both production drivers and <code>Sim2</code> (<a href="https://apple.github.io/foundationdb/testing.html" target="_blank" rel="noopener">FDB Testing Docs</a>).
+          Crucially, FDB introduced <strong><code>BUGGIFY</code></strong>: deterministic fault hooks embedded inside real
+          production branches that fire with low seeded probabilities only under simulation to force rare slow paths (tiny
+          buffer splits, artificial retry delays, spurious timeouts) to execute millions of times per day.
+        </p>
+        <div class="sys-cols">
+          <div>
+            <h4>What We Adopt</h4>
+            <ul>
+              <li><code>SimCluster</code>: booting heterogenous roles (servers, replicas, load-generating clients, nemesis) inside one single-seeded process.</li>
+              <li>First-class <code>ctx.buggify("label")</code> capability (zero-cost constant <code>false</code> when simulation hooks are disabled; deterministic per-site activation under <code>SimEngine</code>).</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Limitations We Overcome</h4>
+            <ul>
+              <li><strong>Multi-Process Tax in Production:</strong> Without Seastar's in-process SPSC mesh, FDB runs one OS process per core communicating over kernel loopback TCP instead of <code>372 ps</code> shared-memory SPSC queues.</li>
+              <li><strong>Binary-Heap Simulator Bottleneck:</strong> Replacing FDB's priority-queue min-heap with <code>rcore</code>'s inductive 6-level bitmask wheel speeds up cluster simulation by <strong>4.61&times;</strong> (Section 6D).</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="sys-card">
+        <h3>3.4 Tokio &amp; 3.5 Go Runtime (Ergonomic Mainstream Baselines)</h3>
+        <p>
+          <a href="https://tokio.rs/blog/2019-10-scheduler" target="_blank" rel="noopener">Tokio's work-stealing scheduler</a>
+          and <a href="https://go.dev/src/runtime/proc.go" target="_blank" rel="noopener">Go's GMP scheduler</a> represent
+          the state of the art in general-purpose M:N multiplexing. Tokio contributed clever local optimizations—a 1-slot
+          <code>LIFO</code> wakeup slot for RPC ping-pong locality and a <strong>128-operation cooperative poll budget</strong>
+          (<a href="https://tokio.rs/blog/2020-04-preemption" target="_blank" rel="noopener">Tokio Cooperative Preemption</a>)
+          that forces greedy tasks to return <code>Poll::Pending</code> so ready sockets cannot starve peer tasks. Go
+          demonstrated the immense developer productivity of sequential I/O code and built-in runtime wait-state profiling.
+        </p>
+        <div class="sys-cols">
+          <div>
+            <h4>What We Adopt</h4>
+            <ul>
+              <li>Tokio's <strong>in-band cooperative budget</strong> concept: decrementing shard task budget across ready I/O / channel ops so tasks yield deterministically without POSIX signals.</li>
+              <li>Go's straight-line ergonomics and first-class runtime task-state introspection.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Why Work-Stealing + Readiness Is the Wrong Foundation</h4>
+            <ul>
+              <li><strong><code>Send + 'static</code> Viral Tax:</strong> Work-stealing forces atomic <code>Arc</code> wakers (<code>19.8&times;</code> slower than <code>rcore</code> slab wakers) and shared locks, destroying L1/L2 locality across CCXs and breaking pure multi-core DST.</li>
+              <li><strong>Readiness &amp; GC Jitter:</strong> Both center on <code>epoll</code> readiness (which cannot do async disk I/O without blocking thread pools); Go adds GC mark/assist pauses, 2 KiB stack-copying stalls, and <code>SIGURG</code> signal-preemption tail-latency spikes.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="rust-priors">
+      <h2>4. Lessons from the Rust Thread-Per-Core, Embedded &amp; DST Ecosystem</h2>
+      <p>
+        Before designing <code>rcore::rt</code>, we also audited modern specialized Rust runtimes to ensure we incorporate
+        hard-won Rust-specific lessons rather than repeating first-generation mistakes:
+      </p>
+      <ul>
+        <li>
+          <strong><a href="https://www.datadoghq.com/blog/engineering/introducing-glommio/" target="_blank" rel="noopener">Glommio</a>,
+          <a href="https://github.com/bytedance/monoio" target="_blank" rel="noopener">Monoio</a> &amp;
+          <a href="https://github.com/compio-rs/compio" target="_blank" rel="noopener">Compio</a>:</strong>
+          Validated that <code>!Send</code> thread-per-core Rust executors with owned-buffer completion traits
+          (<code>IoBuf</code> / <code>IoBufMut</code> returning <code>(Result&lt;usize&gt;, B)</code>, following
+          Without Boats' seminal analysis <a href="https://without.boats/blog/io-uring/" target="_blank" rel="noopener"><em>Notes on io-uring</em></a>)
+          achieve dramatically tighter P99.9 latencies than Tokio. <em>Where they fall short for <code>rcore</code>:</em>
+          all three rely heavily on <code>std</code>, <code>libc</code>, heap-allocated task boxes, and dynamic buffer growth,
+          and <strong>none of them provide deterministic simulation testing</strong> or hostile storage fault injection.
+        </li>
+        <li>
+          <strong><a href="https://embassy.dev/book/" target="_blank" rel="noopener">Embassy</a> (<code>embassy-executor</code>):</strong>
+          Proved zero-heap <code>#![no_std]</code> Rust async execution via static <code>TaskStorage&lt;F&gt;</code> pools.
+          <em>Where it falls short for <code>rcore</code>:</em> relies on heavy <code>#[embassy_executor::task]</code> proc-macros
+          (violating our minimal-macro rule) and targets bare-metal MCUs rather than multi-core <code>io_uring</code> / NVMe / SPSC servers.
+          In Section 9, we achieve zero-heap task storage <strong>without proc-macros</strong> using <code>Arena</code>-carved
+          typed pools and compile-time size-checked inline task slabs.
+        </li>
+        <li>
+          <strong><a href="https://github.com/tokio-rs/turmoil" target="_blank" rel="noopener">Turmoil</a> &amp;
+          <a href="https://github.com/madsim-rs/madsim" target="_blank" rel="noopener">MadSim</a>:</strong>
+          Demonstrated strong appetite for DST in Rust, but exposed the fatal fragility of bolting DST onto <code>std</code>/Tokio
+          after the fact: any dependency calling <code>std::time::Instant::now()</code>, <code>rand::thread_rng()</code>,
+          <code>parking_lot</code>, or <code>spawn_blocking</code> silently pierces the simulation veil or deadlocks.
+          Because <code>rcore</code> replaces <code>std</code> completely from Layer 0 upward, <strong>there is no ambient
+          OS surface left to leak</strong>.
+        </li>
+      </ul>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="kernel-sota">
+      <h2>5. Modern Kernel &amp; Cross-Platform Completion State of the Art (2026)</h2>
+      <p>
+        Auditing the Linux 7.2 UAPI (<a href="https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/io_uring.h" target="_blank" rel="noopener"><code>linux/io_uring.h</code></a>,
+        <a href="https://man7.org/linux/man-pages/man2/io_uring_setup.2.html" target="_blank" rel="noopener"><code>io_uring_setup(2)</code></a>)
+        and cross-OS kernel interfaces reveals major capabilities introduced across Linux 6.1–7.2, Windows 11/Server, macOS XNU, and WASI 0.3
+        that older runtimes leave on the table:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 22%;">Platform / Subsystem</th>
+            <th style="width: 34%;">Cutting-Edge Primitives We Exploit</th>
+            <th style="width: 44%;">Critical Kernel Traps &amp; How <code>rcore</code> Handles Them</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Linux <code>io_uring</code><br>(Ring &amp; Taskwork)</strong></td>
+            <td>
+              <code>SINGLE_ISSUER</code> (6.0) + <code>DEFER_TASKRUN</code> (6.1)<br>
+              <code>NO_MMAP</code> (6.5) + <code>NO_SQARRAY</code> (6.6)<br>
+              <code>REGISTERED_RING</code> + <code>NO_IOWAIT</code><br>
+              <code>min_wait_usec</code> batch coalescing (6.12)
+            </td>
+            <td>
+              Without <code>DEFER_TASKRUN</code>, interrupt completions fire cross-core IPIs and run kernel <code>task_work</code> on arbitrary syscalls, polluting L1 caches. With <code>NO_MMAP</code>, ring memory is carved directly from each shard's pre-faulted 2 MiB THP <code>MemoryMap</code>. Runtime feature probing falls back gracefully on Linux 6.1 LTS VMs.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Linux <code>io_uring</code><br>(Files, Net &amp; ZC)</strong></td>
+            <td>
+              Direct descriptors (<code>IORING_FILE_INDEX_ALLOC</code>)<br>
+              Fixed buffers (<code>IORING_REGISTER_BUFFERS</code>)<br>
+              Incremental buffer rings (<code>IOU_PBUF_RING_INC</code>, 6.12)<br>
+              Multishot <code>accept</code>/<code>recv</code>, <code>SEND_ZC</code>, <code>zcrx</code> (6.15+)
+            </td>
+            <td>
+              In multi-threaded processes sharing <code>CLONE_FILES</code>, ordinary POSIX fds pay atomic <code>fget</code>/<code>fput</code> refcount contention on every syscall! <code>io_uring</code> direct descriptors stay 100% shard-private. Note: <code>SEND_ZC</code> posts <em>two</em> CQEs (completion + <code>IORING_CQE_F_NOTIF</code> DMA release)—<code>Lease</code> must wait for <code>NOTIF</code> before pool return!
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Linux Cross-Shard<br>Wakeup &amp; Routing</strong></td>
+            <td>
+              <code>IORING_OP_MSG_RING</code> (5.18+)<br>
+              <code>IORING_OP_FUTEX_WAIT</code> / <code>futex2</code> (6.7+)<br>
+              <code>SO_REUSEPORT</code> + <code>SO_ATTACH_REUSEPORT_CBPF</code>
+            </td>
+            <td>
+              <strong>Empirical kernel trap caught in our lab:</strong> Linux forbids registering an <code>io_uring</code> fd inside another ring's <code>IORING_REGISTER_FILES</code> table (returns <code>-EBADF</code> to prevent refcount cycles). <code>IORING_OP_MSG_RING</code> must pass raw <code>ring_fd</code> (<code>flags = 0</code>), waking a sleeping peer shard in <code>1.56 &mu;s</code> with <em>zero</em> pre-armed wakeup SQEs!
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Windows NT<br>(<code>ntdll</code> / Zero-CRT)</strong></td>
+            <td>
+              <code>IoRing</code> (<a href="https://learn.microsoft.com/en-us/windows/win32/api/ioringapi/" target="_blank" rel="noopener"><code>CreateIoRing</code></a>) for Disk<br>
+              <code>IOCP</code> (<code>GetQueuedCompletionStatusEx</code>) + Winsock <code>RIO</code> for Net
+            </td>
+            <td>
+              <strong>Critical Windows trap:</strong> Windows <code>IoRing</code> supports <em>files only</em>—it rejects Winsock <code>SOCKET</code> handles! Because <code>rcore</code>'s seam is completion-based, Windows routes storage batches to <code>IoRing</code> (whose completion event binds to the shard's <code>IOCP</code>) and sockets/cross-shard <code>PostQueuedCompletionStatus</code> to <code>IOCP</code>/<code>RIO</code> under one wait point.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>macOS / Darwin<br>(<code>libSystem.B.dylib</code>)</strong></td>
+            <td>
+              <code>kqueue</code> / <code>kevent64</code> batch submit &amp; reap<br>
+              <code>EVFILT_USER</code> cross-shard wakeup<br>
+              <code>F_NOCACHE</code> + <code>F_FULLFSYNC</code> disk workers
+            </td>
+            <td>
+              <strong>Two XNU traps:</strong> (1) <code>kqueue</code> reports regular disk files as unconditionally "ready" and blocks the reactor thread on APFS cache misses, while POSIX <code>EVFILT_AIO</code> is severely throttled; (2) POSIX <code>fsync()</code> on macOS does <em>not</em> flush NVMe controller volatile cache—only <code>fcntl(fd, F_FULLFSYNC)</code> guarantees crash durability!
+            </td>
+          </tr>
+          <tr>
+            <td><strong>WebAssembly<br>(<code>wasm32</code> / WASI 0.3)</strong></td>
+            <td>
+              Linear-memory <code>MemoryMap</code><br>
+              <a href="https://wasi.dev/" target="_blank" rel="noopener">WASI 0.3</a> Canonical ABI <code>future&lt;T&gt;</code> &amp; <code>stream&lt;T&gt;</code>
+            </td>
+            <td>
+              WASI 0.3 replaced WASI 0.2's readiness <code>pollable</code> model with native completion-based async futures/streams—aligning 1:1 with <code>rcore</code>'s completion driver seam and allowing <code>SimEngine</code> to run unmodified inside Wasmtime or browser tabs.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>5.1 Progressive 3-Tier Linux <code>io_uring</code> Capability Probing</h3>
+      <p>
+        Rather than hardcoding bleeding-edge flags that fail on older production LTS kernels—or settling for lowest-common-denominator
+        5.x behavior on modern servers—<code>LinuxUring</code> probes kernel support at startup (via <code>io_uring_setup</code>
+        feature flags and <code>IORING_REGISTER_PROBE</code>) and selects the highest supported tier automatically, while
+        explicitly rejecting ancient pre-<code>io_uring</code> kernels with <code>RuntimeError::UnsupportedKernel</code>
+        (never silently emulating over <code>epoll</code>):
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 22%;">Probed Kernel Tier</th>
+            <th style="width: 38%;">Active Ring, Buffer &amp; Wakeup Features</th>
+            <th style="width: 40%;">Graceful Fallback Behavior</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Tier 1 · Optimal<br>(Linux 6.12 – 7.3+)</strong></td>
+            <td>
+              <code>SINGLE_ISSUER | DEFER_TASKRUN | NO_MMAP | NO_SQARRAY</code>,
+              <code>REGISTERED_RING</code>, <code>NO_IOWAIT</code>, <code>min_wait_usec</code>,
+              <code>IOU_PBUF_RING_INC</code>, direct fds, <code>MSG_RING</code>, <code>SEND_ZC</code>
+            </td>
+            <td>Full zero-mmap arena-carved ring + incremental provided buffers + sub-batch kernel coalescing (<code>21 ns/CQE</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>Tier 2 · Modern LTS<br>(Linux 6.1 – 6.11)</strong></td>
+            <td>
+              <code>SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN</code>, kernel <code>SINGLE_MMAP</code>,
+              standard <code>PBUF_RING</code>, multishot <code>accept</code>/<code>recv</code>, direct fds, <code>MSG_RING</code>
+            </td>
+            <td>Drops <code>NO_MMAP</code>/<code>NO_SQARRAY</code> (if &lt;6.6) and <code>IOU_PBUF_RING_INC</code>/<code>min_wait_usec</code> (if &lt;6.12) cleanly.</td>
+          </tr>
+          <tr>
+            <td><strong>Tier 3 · Baseline Floor<br>(Linux 5.10 / 5.15 LTS)</strong></td>
+            <td>
+              <code>CQSIZE | CLAMP</code>, registered fixed buffers &amp; files, single-shot <code>accept</code>/<code>recv</code>/<code>read</code>/<code>write</code>/<code>fsync</code>/<code>openat2</code>, <code>eventfd</code> wakeup
+            </td>
+            <td>Re-arms single-shot network ops automatically in the driver and falls back from <code>MSG_RING</code> to <code>eventfd</code> CQEs transparently.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="bench-host">
+      <h2>6. First-Hand Empirical Data &amp; <code>microscope</code> Profiling</h2>
+      <p>
+        Rather than relying on folklore, we built standalone raw-syscall Rust benchmarks and ran them alongside
+        <code>rcore</code>'s freestanding Phase 1–4 benchmark suites on the target Linux 7.2 hardware, profiling
+        instruction-level hotspots and hardware PMU counters with <code>microscope</code>
+        (<code>--preset max</code>, DWARF + frame-pointer call trees and annotated disassembly).
+      </p>
+
+      <div class="callout">
+        <div class="callout-title">Empirical Testbed Hardware &amp; Kernel Configuration</div>
+        <strong>CPU:</strong> AMD Ryzen AI 9 HX 370 (12 physical cores / 24 threads, heterogeneous 2-CCX architecture):
+        <code>cpu0..cpu3</code> (SMT <code>12..15</code>) are <strong>Zen 5 P-cores</strong> at <code>5.16 GHz</code> sharing <code>16 MiB L3=0</code>;
+        <code>cpu4..cpu11</code> (SMT <code>16..23</code>) are <strong>Zen 5c E-cores</strong> at <code>3.29 GHz</code> sharing <code>8 MiB L3=1</code>.<br>
+        <strong>OS &amp; Toolchain:</strong> Linux <code>7.2.11-200.fc44.x86_64</code> (<code>PREEMPT_DYNAMIC</code>, <code>io_uring</code> active),
+        78 GiB RAM, Nix-pinned <code>rustc 1.100.0</code> (<code>-C opt-level=3 -C lto=true</code>).
+      </div>
+
+      <h3>6.0 Existing <code>rcore</code> Phases 1–4 Primitives (Runtime Building Blocks)</h3>
+      <p>
+        Measured via <code>just bench</code> on this machine, <code>rcore</code>'s existing allocation, container, timer,
+        clock, and tracing primitives already establish sub-nanosecond to single-digit-nanosecond budgets for the runtime:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th><code>rcore</code> Primitive (Phases 1–4)</th>
+            <th class="num">min</th>
+            <th class="num">p50</th>
+            <th class="num">p99</th>
+            <th class="num">p99.9</th>
+            <th>Architectural Implication for Phase 5 Runtime</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>Pool::acquire_uninit</code> + release (64-slot batch, 64B)</td>
+            <td class="num">1.11 ns</td>
+            <td class="num">1.11 ns</td>
+            <td class="num">1.18 ns</td>
+            <td class="num">1.18 ns</td>
+            <td><strong>17.4 ps / lease</strong>—acquiring 64 DMA buffers costs ~5 CPU cycles total.</td>
+          </tr>
+          <tr>
+            <td><code>Scratch::scope</code> per-tick reset + 2 allocations</td>
+            <td class="num">0.24 ns</td>
+            <td class="num">0.26 ns</td>
+            <td class="num">0.91 ns</td>
+            <td class="num">0.91 ns</td>
+            <td>Reactor per-tick scratch memory is literally 1 pointer store.</td>
+          </tr>
+          <tr>
+            <td><code>RingBuf</code> round-trip: single vs. 64-item batch</td>
+            <td class="num">1.30 ns</td>
+            <td class="num"><strong>0.36 ns</strong></td>
+            <td class="num">0.56 ns</td>
+            <td class="num">0.56 ns</td>
+            <td><strong>3.58&times;</strong> batch speedup for ready-task and staging queues.</td>
+          </tr>
+          <tr>
+            <td><code>SlotMap</code> batch insert + lookup + remove</td>
+            <td class="num">1.52 ns</td>
+            <td class="num">2.02 ns</td>
+            <td class="num">3.26 ns</td>
+            <td class="num">3.26 ns</td>
+            <td>ABA-safe 64-bit <code>SlotKey</code> fits directly in <code>sqe.user_data</code>.</td>
+          </tr>
+          <tr>
+            <td><code>TimerWheel</code> schedule + exact nanosecond expire</td>
+            <td class="num">12.0 ns</td>
+            <td class="num">12.0 ns</td>
+            <td class="num">17.0 ns</td>
+            <td class="num">17.0 ns</td>
+            <td><strong>O(1) user-space timeouts</strong>—zero kernel <code>IORING_OP_LINK_TIMEOUT</code> SQEs per RPC!</td>
+          </tr>
+          <tr>
+            <td><code>OsClock::now</code> (ELF64 vDSO vs. raw syscall)</td>
+            <td class="num">36.0 ns</td>
+            <td class="num">36.0 ns</td>
+            <td class="num">46.0 ns</td>
+            <td class="num">46.0 ns</td>
+            <td>vDSO is 2.3&times; faster than syscall (<code>82 ns</code>), yet 36 ns &times; 64 ops = 2.3 &mu;s &rarr; <strong>cache <code>now</code> once per reactor tick (0.2 ns)!</strong></td>
+          </tr>
+          <tr>
+            <td><code>Tracer::emit</code> structured binary event</td>
+            <td class="num">13.3 ns</td>
+            <td class="num">13.3 ns</td>
+            <td class="num">13.7 ns</td>
+            <td class="num">13.7 ns</td>
+            <td>Always-on flight-recorder tracing adds &lt;14 ns per I/O or task transition.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <!-- Experiment 6A -->
+      <h3 id="exp-uring">6A. Experiment A — Linux 7.2 Syscall vs. <code>io_uring</code> Flag Progression &amp; Batching</h3>
+      <p>
+        Pinned to <code>cpu0</code> (Zen 5 P-core), we measured pure kernel ring protocol cost (<code>IORING_OP_NOP</code>)
+        and 4 KiB page-cached file reads (<code>memfd</code>) across five progressive configurations from 1-syscall-per-op
+        <code>pread64</code> up to the full modern Linux 6.6+/7.2 flag stack:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Configuration (Pinned <code>cpu0</code>, Linux 7.2.11)</th>
+            <th>Op / Batch</th>
+            <th class="num">min / op</th>
+            <th class="num">p50 / op</th>
+            <th class="num">p99 / op</th>
+            <th>Relative Finding</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>A1.</strong> Synchronous <code>pread64</code> (1 syscall/op)</td>
+            <td>READ 4K (b=1)</td>
+            <td class="num">165 ns</td>
+            <td class="num">172 ns</td>
+            <td class="num">191 ns</td>
+            <td>Blocks entire thread on any NVMe cache miss.</td>
+          </tr>
+          <tr>
+            <td><strong>A2.</strong> Default <code>io_uring_setup(0)</code></td>
+            <td>NOP (b=1)<br>NOP (b=64)<br>READ 4K (b=1)<br>READ 4K (b=64)</td>
+            <td class="num">135 ns<br>33 ns<br>1,345 ns<br>293 ns</td>
+            <td class="num">136 ns<br>33 ns<br>1,932 ns<br>301 ns</td>
+            <td class="num">144 ns<br>39 ns<br>2,018 ns<br>324 ns</td>
+            <td>Naive unbatched <code>io_uring(0)</code> is <strong>slow</strong> (1.93 &mu;s/read) due to mutex + async <code>task_work</code> overhead!</td>
+          </tr>
+          <tr>
+            <td><strong>A3.</strong> <code>SINGLE_ISSUER | COOP_TASKRUN</code></td>
+            <td>NOP (b=1)<br>READ 4K (b=1)</td>
+            <td class="num">89 ns<br>1,339 ns</td>
+            <td class="num">89 ns<br>1,350 ns</td>
+            <td class="num">97 ns<br>1,410 ns</td>
+            <td>Eliminating cross-core IPI cuts <code>b=1</code> read p50 by <strong>30%</strong> and NOP by <strong>35%</strong>.</td>
+          </tr>
+          <tr>
+            <td><strong>A4.</strong> <code>SINGLE_ISSUER | DEFER_TASKRUN</code></td>
+            <td>NOP (b=1)<br>NOP (b=64)<br>READ 4K (b=1)<br>READ 4K (b=64)</td>
+            <td class="num">77 ns<br>23 ns<br>1,238 ns<br>260 ns</td>
+            <td class="num">77 ns<br>23 ns<br>1,250 ns<br>268 ns</td>
+            <td class="num">86 ns<br>26 ns<br>1,307 ns<br>310 ns</td>
+            <td>Deferring kernel <code>task_work</code> until explicit <code>GETEVENTS</code> drops ring cost to <strong>23 ns/op</strong>.</td>
+          </tr>
+          <tr>
+            <td><strong>A5.</strong> <code>+ NO_MMAP | NO_SQARRAY | REG_RING + FIXED_BUF/FILE</code></td>
+            <td>NOP (b=1)<br><strong>NOP (b=64)</strong><br>READ 4K (b=16)<br><strong>READ 4K (b=128)</strong></td>
+            <td class="num">74 ns<br><strong>21 ns</strong><br>320 ns<br><strong>260 ns</strong></td>
+            <td class="num">74 ns<br><strong>21 ns</strong><br>325 ns<br><strong>264 ns</strong></td>
+            <td class="num">81 ns<br><strong>24 ns</strong><br><strong>353 ns</strong><br><strong>303 ns</strong></td>
+            <td><strong>6.5&times; lower ring overhead</strong> vs. default b=1; user-owned arena ring memory + zero fdtable refcounting; <strong>7.3&times; faster</strong> than unbatched default <code>io_uring</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <!-- Experiment 6B -->
+      <h3 id="exp-multicore">6B. Experiment B — Multi-Core CAS Collapse vs. Topology-Aware Batched SPSC</h3>
+      <p>
+        Next, we measured scaling across <code>1, 2, 4, 8, 12</code> physical cores (spanning both Zen 5 <code>L3=0</code>
+        and Zen 5c <code>L3=1</code> CCXs), comparing a shared atomic CAS work queue (modeling MPMC / work-stealing contention)
+        against Seastar-style share-nothing local queues and <code>128 B</code>-padded SPSC channels:
+      </p>
+
+      <div class="svg-diagram">
+        <svg viewBox="0 0 980 280" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="1 to 12 core throughput scaling comparison chart">
+          <defs>
+            <style>
+              .ax { stroke: #2a3441; stroke-width: 1.2; }
+              .bar-sn { fill: #3fb950; rx: 4; }
+              .bar-cas { fill: #f85149; rx: 4; }
+              .c-lbl { font: 600 12px ui-monospace, monospace; fill: #e6edf3; }
+              .c-sub { font: 11.5px ui-sans-serif, sans-serif; fill: #9198a1; }
+              .c-val-g { font: 700 11.5px ui-monospace, monospace; fill: #3fb950; }
+              .c-val-r { font: 700 11.5px ui-monospace, monospace; fill: #f85149; }
+              @media (prefers-color-scheme: light) {
+                .c-lbl { fill: #0f172a; }
+                .c-sub { fill: #475569; }
+                .c-val-g { fill: #1a7f37; }
+                .c-val-r { fill: #cf222e; }
+              }
+            </style>
+          </defs>
+          <text class="c-lbl" x="24" y="26">Throughput Scaling Across Physical Cores (Zen 5 L3=0 + Zen 5c L3=1) — Measured Mop/s</text>
+          <line class="ax" x1="150" y1="45" x2="150" y2="245"/>
+
+          <!-- 1 core -->
+          <text class="c-lbl" x="24" y="72"> 1 Core  (P0)</text>
+          <rect class="bar-sn" x="150" y="54" width="248" height="14"/>
+          <text class="c-val-g" x="406" y="65">1,580 Mop/s (Share-Nothing)</text>
+          <rect class="bar-cas" x="150" y="71" width="25" height="12"/>
+          <text class="c-val-r" x="183" y="81">239 Mop/s (4.2 ns/op CAS)</text>
+
+          <!-- 2 cores -->
+          <text class="c-lbl" x="24" y="114"> 2 Cores (L3=0)</text>
+          <rect class="bar-sn" x="150" y="96" width="315" height="14"/>
+          <text class="c-val-g" x="473" y="107">2,007 Mop/s</text>
+          <rect class="bar-cas" x="150" y="113" width="12" height="12"/>
+          <text class="c-val-r" x="170" y="123">77.6 Mop/s (12.9 ns/op — coherence stall begins)</text>
+
+          <!-- 4 cores -->
+          <text class="c-lbl" x="24" y="156"> 4 Cores (L3=0)</text>
+          <rect class="bar-sn" x="150" y="138" width="533" height="14"/>
+          <text class="c-val-g" x="691" y="149">3,398 Mop/s</text>
+          <rect class="bar-cas" x="150" y="155" width="9" height="12"/>
+          <text class="c-val-r" x="167" y="165">54.6 Mop/s (18.3 ns/op)</text>
+
+          <!-- 8 cores -->
+          <text class="c-lbl" x="24" y="198"> 8 Cores (2 CCX)</text>
+          <rect class="bar-sn" x="150" y="180" width="682" height="14"/>
+          <text class="c-val-g" x="840" y="191">4,349 Mop/s</text>
+          <rect class="bar-cas" x="150" y="197" width="6" height="12"/>
+          <text class="c-val-r" x="164" y="207">31.8 Mop/s (31.4 ns/op — cross-CCX RFO collapse)</text>
+
+          <!-- 12 cores -->
+          <text class="c-lbl" x="24" y="240">12 Cores (All)</text>
+          <rect class="bar-sn" x="150" y="222" width="754" height="14"/>
+          <text class="c-val-g" x="800" y="217">4,807 Mop/s (173&#215; faster)</text>
+          <rect class="bar-cas" x="150" y="239" width="5" height="12"/>
+          <text class="c-val-r" x="163" y="249">27.8 Mop/s (36.0 ns/op — 8.6&#215; slower than 1 core!)</text>
+        </svg>
+      </div>
+
+      <p>
+        Profiling Experiment B under <code>microscope record --preset max</code> exposed the exact microarchitectural
+        carnage of shared-queue atomics across CCXs: <strong>overall CPU IPC collapsed to <code>0.09</code></strong>
+        (<code>10.44B</code> cycles for just <code>910M</code> retired instructions), with <strong>87.38%</strong> of all
+        samples pinned on the Read-For-Ownership cache-line invalidation stall immediately following <code>lock cmpxchg</code>:
+      </p>
+<pre><code># microscope report --disassemble 'rt_lab::run_exp_b::{closure#0}' exp_b.usprof
+# Effective clock: 2.74 GHz, IPC: 0.09 (10,443,474,596 cycles, 910,191,059 instructions)
+  own   total  address             instruction
+ 0.03%  0.03%  0x000000000002840d  mov rax, [rdi+0x80]
+ 6.35%  6.35%  0x0000000000028414  lea r8, [rax+1]
+ 0.04%  0.04%  0x0000000000028418  lock cmpxchg [rdi+0x80], r8   ; Cross-CCX MESI RFO stall!
+23.56% 23.56%  0x0000000000028421  je 0x28445                    ; PMU skid from locked RMW pipeline freeze
+ 0.11%  0.11%  0x0000000000028430  pause</code></pre>
+
+      <p>
+        Simultaneously, measuring SPSC ping-pong round-trip latency and streaming throughput across our CPU's four
+        distinct hardware topology pairings proved <strong>two non-negotiable rules for <code>rcore</code>'s <code>SmpMesh</code></strong>:
+        (1) topology-aware shard placement matters by <strong>4.7&times;</strong>, and (2) end-of-tick SPSC batching
+        amortizes even cross-CCX Infinity Fabric hops by <strong>7.9&times;–8.9&times;</strong>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>SPSC Hardware Topology Pairing</th>
+            <th class="num">RTT min</th>
+            <th class="num">RTT p50</th>
+            <th class="num">RTT p99</th>
+            <th class="num">RTT p99.9</th>
+            <th class="num">Stream (b=1)</th>
+            <th class="num">Stream (b=64)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>SMT Sibling</strong> (<code>cpu0 &harr; cpu12</code>, shared L1d)</td>
+            <td class="num">33 ns</td>
+            <td class="num">53 ns</td>
+            <td class="num">62 ns</td>
+            <td class="num">101 ns</td>
+            <td class="num">—</td>
+            <td class="num">— <em>(contends ALU!)</em></td>
+          </tr>
+          <tr>
+            <td><strong>Intra-CCX P&harr;P</strong> (<code>cpu0 &harr; cpu1</code>, shared <code>L3=0</code>)</td>
+            <td class="num">82 ns</td>
+            <td class="num"><strong>94 ns</strong></td>
+            <td class="num">175 ns</td>
+            <td class="num">214 ns</td>
+            <td class="num">302.3 Mop/s<br>(3,308 ps/msg)</td>
+            <td class="num"><strong>2,685.4 Mop/s</strong><br>(<strong>372.4 ps/msg</strong> · 8.9&times;)</td>
+          </tr>
+          <tr>
+            <td><strong>Intra-CCX E&harr;E</strong> (<code>cpu4 &harr; cpu5</code>, shared <code>L3=1</code>)</td>
+            <td class="num">181 ns</td>
+            <td class="num">201 ns</td>
+            <td class="num">248 ns</td>
+            <td class="num">770 ns</td>
+            <td class="num">—</td>
+            <td class="num">—</td>
+          </tr>
+          <tr>
+            <td><strong>Cross-CCX P&harr;E</strong> (<code>cpu0 &harr; cpu4</code>, <code>L3=0 &harr; L3=1</code>)</td>
+            <td class="num">334 ns</td>
+            <td class="num"><strong>444 ns</strong></td>
+            <td class="num">955 ns</td>
+            <td class="num">2,876 ns</td>
+            <td class="num">90.4 Mop/s<br>(11,056 ps/msg)</td>
+            <td class="num"><strong>710.4 Mop/s</strong><br>(<strong>1,407.6 ps/msg</strong> · 7.9&times;)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <!-- Experiment 6C -->
+      <h3 id="exp-wakeup">6C. Experiment C — Sleeping-Shard Kernel Wakeup Shootout on Linux 7.2</h3>
+      <p>
+        When a shard has no runnable tasks and parks inside <code>io_uring_enter(IORING_ENTER_GETEVENTS)</code>, how should
+        a peer shard wake it upon SPSC enqueue? We benchmarked all three kernel mechanisms head-to-head on Linux 7.2:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Sleeping-Shard Wakeup Mechanism</th>
+            <th class="num">min</th>
+            <th class="num">p50</th>
+            <th class="num">p99</th>
+            <th class="num">p99.9</th>
+            <th>Pre-Sleep SQE Needed?</th>
+            <th>Verdict for <code>rcore</code></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>C1.</strong> <code>eventfd</code> write &rarr; <code>IORING_OP_READ</code> (P0&rarr;P1)</td>
+            <td class="num">1,032 ns</td>
+            <td class="num">1,273–1,753 ns</td>
+            <td class="num">2,685 ns</td>
+            <td class="num">11,863 ns</td>
+            <td>Yes (re-arm every wake)</td>
+            <td>Legacy fallback only; takes VFS + <code>eventfd</code> spinlock.</td>
+          </tr>
+          <tr>
+            <td><strong>C2.</strong> <code>futex2_wake</code> &rarr; <code>IORING_OP_FUTEX_WAIT</code> (P0&rarr;P1)</td>
+            <td class="num">1,242 ns</td>
+            <td class="num">1,693–2,905 ns</td>
+            <td class="num">3,697 ns</td>
+            <td class="num">19,286 ns</td>
+            <td>Yes (re-arm <code>op=51</code>)</td>
+            <td>Great for external non-ring thread sync (Phase 6 <code>futex</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>C3.</strong> <code>IORING_OP_MSG_RING</code> direct CQE (P0&rarr;P1)</td>
+            <td class="num"><strong>1,192 ns</strong></td>
+            <td class="num"><strong>1,563 ns</strong></td>
+            <td class="num">4,007 ns</td>
+            <td class="num">13,115 ns</td>
+            <td><strong>ZERO SQEs armed!</strong></td>
+            <td><strong>WINNER:</strong> Piggybacks on sender's ring batch (0 extra syscalls) and injects CQE directly into target CQ.</td>
+          </tr>
+          <tr>
+            <td><strong>C4.</strong> <code>IORING_OP_MSG_RING</code> Cross-CCX (P0&rarr;E4)</td>
+            <td class="num">3,406 ns</td>
+            <td class="num">3,798 ns</td>
+            <td class="num">6,181 ns</td>
+            <td class="num">25,788 ns</td>
+            <td><strong>ZERO SQEs armed!</strong></td>
+            <td>Proves why active shards must suppress wakeups via user-space Dekker state flags!</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <!-- Experiment 6D -->
+      <h3 id="exp-dst">6D. Experiment D — Task Slab Dispatch &amp; A <code>microscope</code>-Driven 4.61&times; DST Breakthrough</h3>
+      <p>
+        Finally, we benchmarked (1) async task spawn + yield + wake + poll-to-completion overhead, and (2) full 16-shard
+        (4 virtual nodes &times; 4 virtual cores/node) deterministic simulation with cross-shard SPSC, lossy network RPCs,
+        retries, and NVMe <code>fsync</code> completions:
+      </p>
+      <ul>
+        <li>
+          <strong>Task Dispatch Speedup (<code>19.8&times;</code>):</strong> Standard heap <code>Box&lt;dyn Future&gt;</code> +
+          atomic <code>Arc</code> <code>RawWaker</code> cost <strong><code>83.67 ns/task</code></strong> (<code>p50</code>;
+          <code>microscope</code> showed heavy samples in <code>_int_malloc</code>, <code>Arc::drop_slow</code>, and locked atomic
+          refcounts). <code>rcore</code>'s shard-local pinned slab + zero-atomic bitset-deduped <code>RawWaker</code> took
+          <strong><code>4.23 ns/task</code></strong> (<code>p50</code>)—<strong>19.8&times; faster</strong> with zero heap traffic!
+        </li>
+        <li>
+          <strong><code>microscope</code>-Guided Simulator Breakthrough (<code>4.61&times;</code>):</strong> Our initial 16-shard
+          <code>SimEngine</code> prototype used a standard FoundationDB/VOPR-style binary min-heap ordered by
+          <code>(at_ns, seq)</code>. Running <code>microscope record --preset max</code> revealed an eye-opening bottleneck:
+          <strong><code>83.55%</code> of the entire simulator's CPU cycles were spent inside binary-heap push/pop comparisons
+          and swaps</strong> (<code>55.40%</code> in <code>push_ev</code>, <code>28.15%</code> in <code>pop_ev</code>), while
+          actual shard execution took only <code>4.90%</code>!
+        </li>
+      </ul>
+
+<pre><code># microscope report --tree exp_d.usprof (Initial Binary Min-Heap SimEngine)
+# Effective clock: 3.41 GHz, IPC: 2.69 (726,882,772 cycles, 1,957,200,553 instructions)
+88.54%   4.90%  rt_lab::run_sim_cluster
+55.40%  41.07%    rt_lab::run_sim_cluster::{closure#0}          ; Binary min-heap sift-up (push)
+ 8.49%   8.49%      &lt;(u64, u64) as core::cmp::PartialOrd&gt;::lt
+28.15%  15.18%    rt_lab::run_sim_cluster::{closure#1}          ; Binary min-heap sift-down (pop)</code></pre>
+
+      <div class="callout callout-done">
+        <div class="callout-title">The Inductive Radix-FIFO Wheel Theorem (Proven &amp; Verified Bit-Exact)</div>
+        By replacing the binary min-heap with a <strong>6-level 64-ary hierarchical bitmask wheel</strong> (matching
+        <code>rcore::time::TimerWheel</code>'s XOR bucket locator <code>cur_ns ^ target_ns</code> with 1 ns level-0 slots)
+        and appending each bucket's intrusive list in FIFO order: because event sequence numbers <code>seq</code> increase
+        monotonically at insertion, walking <code>head &rarr; tail</code> during each cascade preserves strict
+        <code>(at_ns, seq)</code> total ordering down to 1 ns level-0 buckets <strong>with zero sorting and zero tuple
+        comparisons</strong>! At 4,096 concurrent cluster events, simulation throughput leaped from
+        <strong><code>9.62 Mev/s</code> to <code>44.31 Mev/s</code> (<code>4.61&times;</code> speedup — <code>22.5 ns/event</code>)</strong>
+        while producing the <strong>exact same 64-bit FNV-1a cluster digest (<code>0xae88157653b98029</code>)</strong> across
+        2,000,000 events! Across 12 cores running independent seeds in parallel, a single developer workstation can execute
+        <strong>&gt;500,000,000 deterministic cluster events per second</strong>.
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="arch-overview">
+      <h2>7. Go-Forward Architecture Recommendation for <code>rcore</code></h2>
+      <p>
+        Given <code>AGENTS.md</code>'s core values—rigor, safety, testability, performance, small scope, correct-by-construction
+        APIs, explicit memory, batch physics, and zero implicit magic—we recommend unifying Phases 5 and 6 around a
+        <strong>Shard-First Share-Nothing Completion Architecture</strong> cleanly divided into four orthogonal modules:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 18%;">Module</th>
+            <th style="width: 28%;">Core Types</th>
+            <th style="width: 54%;">Responsibility &amp; Key Invariants</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>rcore::io</code></strong></td>
+            <td>
+              <code>IoPool</code>, <code>IoBuf</code>, <code>IoSliceMut</code>,<br>
+              <code>Submission</code>, <code>Completion</code>,<br>
+              <code>FileCap</code>, <code>TcpListenerCap</code>, <code>TcpConn</code>, <code>UdpSock</code>
+            </td>
+            <td>
+              OS-independent batch completion primitives and <code>Lease</code>-owned DMA buffer state machine. Enforces
+              <code>O_DIRECT</code> alignment via <code>Align</code>, directory confinement via <code>DirFd</code> +
+              <code>OpenHow</code> (<code>RESOLVE_BENEATH</code>), and zero-UAF <code>Zombie</code> buffer retention on cancel.
+            </td>
+          </tr>
+          <tr>
+            <td><strong><code>rcore::rt</code></strong></td>
+            <td>
+              <code>Runtime</code>, <code>TopologyMap</code>, <code>ShardCtx</code>,<br>
+              <code>ShardId</code>, <code>TaskPool</code>, <code>TaskScope</code>,<br>
+              <code>SchedGroup</code>, <code>DiskIoScheduler</code>, <code>Sharded</code>
+            </td>
+            <td>
+              Single-shard cooperative reactor + multi-core <code>clone3</code> shard launcher. Drives ready task queues
+              with cooperative poll budgets, caches tick <code>Instant</code>, batches SQEs + cross-shard SPSC flushes per
+              tick, and exposes contiguous DWARF task/IO tables for <code>microscope</code>.
+            </td>
+          </tr>
+          <tr>
+            <td><strong><code>rcore::sync</code></strong></td>
+            <td>
+              <code>LocalMutex</code>, <code>Semaphore</code>, <code>Gate</code>,<br>
+              <code>LocalChannel</code>, <code>SmpMesh</code>, <code>SmpSender</code>,<br>
+              <code>ForeignLease</code>
+            </td>
+            <td>
+              Two explicit tiers: (1) <strong><code>!Send</code> Shard-Local primitives</strong> (zero atomics, intrusive
+              waiter lists, deterministic FIFO fairness) for intra-core coordination &amp; backpressure; (2) <strong>Cross-Shard
+              <code>SmpMesh</code></strong> (128B-aligned batched SPSC rings + <code>ForeignLease</code> owner-return).
+            </td>
+          </tr>
+          <tr>
+            <td><strong><code>rcore::sim</code></strong></td>
+            <td>
+              <code>SimCluster</code>, <code>SimConfig</code>, <code>SimEngine</code>,<br>
+              <code>NetFaultPolicy</code>, <code>DiskFaultPolicy</code>,<br>
+              <code>SwarmRunner</code>, <code>CrashImage</code>
+            </td>
+            <td>
+              Single-seeded discrete-event simulator powered by the Inductive 6-Level Bitmask Event Wheel. Multiplexes
+              <code>M</code> virtual nodes &times; <code>K</code> virtual shards on one OS thread with full network, NVMe
+              torn-write/corruption/crash, clock-skew, SPSC-jitter, and <code>Buggify</code> fault injection.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>7.1 Inside One Shard Reactor Tick (Deterministic Execution Loop)</h3>
+      <p>
+        Every shard—whether running on a dedicated Zen 5 core over <code>LinuxUring</code> or stepped virtually inside
+        <code>SimEngine</code>—executes the exact same bounded, allocation-free five-stage tick loop:
+      </p>
+
+      <div class="svg-diagram">
+        <svg viewBox="0 0 1020 215" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Five-stage deterministic shard reactor tick pipeline">
+          <defs>
+            <style>
+              .st-box { fill: #161d27; stroke: #58a6ff; stroke-width: 1.5; rx: 8; }
+              .st-num { font: 700 11px ui-monospace, monospace; fill: #58a6ff; }
+              .st-ttl { font: 700 12.5px ui-monospace, monospace; fill: #e6edf3; }
+              .st-txt { font: 11px ui-sans-serif, sans-serif; fill: #9198a1; }
+              .arr { stroke: #6e7681; stroke-width: 1.8; fill: none; }
+              @media (prefers-color-scheme: light) {
+                .st-box { fill: #ffffff; stroke: #0969da; }
+                .st-num { fill: #0969da; }
+                .st-ttl { fill: #0f172a; }
+                .st-txt { fill: #475569; }
+              }
+            </style>
+          </defs>
+
+          <rect class="st-box" x="12" y="22" width="184" height="168"/>
+          <text class="st-num" x="24" y="44">STAGE 1 · CLOCK &amp; TIMERS</text>
+          <text class="st-ttl" x="24" y="64">Sample Clock Once</text>
+          <text class="st-txt" x="24" y="85">Update cached_now (1 vDSO</text>
+          <text class="st-txt" x="24" y="101">read or SimEngine tick).</text>
+          <text class="st-txt" x="24" y="122">Batch-expire TimerWheel</text>
+          <text class="st-txt" x="24" y="138">(12 ns/timer) into ready</text>
+          <text class="st-txt" x="24" y="154">task queues.</text>
+
+          <path class="arr" d="M 196 106 L 214 106"/>
+
+          <rect class="st-box" x="216" y="22" width="184" height="168"/>
+          <text class="st-num" x="228" y="44">STAGE 2 · REAP INBOUND</text>
+          <text class="st-ttl" x="228" y="64">Drain SPSC &amp; CQEs</text>
+          <text class="st-txt" x="228" y="85">Swap pending_senders_mask;</text>
+          <text class="st-txt" x="228" y="101">batch-pop active SPSC rings</text>
+          <text class="st-txt" x="228" y="117">&amp; ForeignLease returns.</text>
+          <text class="st-txt" x="228" y="138">Reap CQEs; reclaim Zombie</text>
+          <text class="st-txt" x="228" y="154">leases; wake waiters.</text>
+
+          <path class="arr" d="M 400 106 L 418 106"/>
+
+          <rect class="st-box" x="420" y="22" width="188" height="168"/>
+          <text class="st-num" x="432" y="44">STAGE 3 · POLL TASKS</text>
+          <text class="st-ttl" x="432" y="64">SchedGroup vruntime</text>
+          <text class="st-txt" x="432" y="85">Pick lowest-vruntime group;</text>
+          <text class="st-txt" x="432" y="101">poll up to task_quota (64)</text>
+          <text class="st-txt" x="432" y="117">with 64-op Coop budget.</text>
+          <text class="st-txt" x="432" y="138">Tasks stage IO &amp; SPSC msgs</text>
+          <text class="st-txt" x="432" y="154">into local buffers (0 syscalls).</text>
+
+          <path class="arr" d="M 608 106 L 626 106"/>
+
+          <rect class="st-box" x="628" y="22" width="184" height="168"/>
+          <text class="st-num" x="640" y="44">STAGE 4 · BATCH FLUSH</text>
+          <text class="st-ttl" x="640" y="64">Publish SPSC + Disk FQ</text>
+          <text class="st-txt" x="640" y="85">Commit SPSC tails once per</text>
+          <text class="st-txt" x="640" y="101">peer; queue MSG_RING only</text>
+          <text class="st-txt" x="640" y="117">for SLEEPING peers.</text>
+          <text class="st-txt" x="640" y="138">Dispatch Disk FQ tickets</text>
+          <text class="st-txt" x="640" y="154">up to NVMe concurrency cap.</text>
+
+          <path class="arr" d="M 812 106 L 830 106"/>
+
+          <rect class="st-box" x="832" y="22" width="176" height="168"/>
+          <text class="st-num" x="844" y="44">STAGE 5 · KERNEL ENTER</text>
+          <text class="st-ttl" x="844" y="64">1 Syscall / Tick</text>
+          <text class="st-txt" x="844" y="85">If tasks remain runnable:</text>
+          <text class="st-txt" x="844" y="101">submit batch non-blocking.</text>
+          <text class="st-txt" x="844" y="122">If idle: Dekker SLEEPING</text>
+          <text class="st-txt" x="844" y="138">check + io_uring_enter</text>
+          <text class="st-txt" x="844" y="154">until TimerWheel.next_expiry.</text>
+        </svg>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="dma-safety">
+      <h2>8. Correct-by-Construction DMA &amp; Cancellation Safety (<code>Lease</code> State Machine)</h2>
+      <p>
+        In completion-based kernels, memory passed to a read/write SQE belongs to the kernel/NIC/NVMe DMA engine until the
+        final CQE arrives. If a Rust caller drops an in-flight <code>IoFuture</code> (via early <code>?</code> return,
+        timeout, or scope exit), freeing or reusing that buffer causes immediate silent memory corruption.
+      </p>
+      <p>
+        <code>rcore::io</code> eliminates this hazard in 100% safe caller code with <strong>zero shadow-buffer copies</strong>
+        by combining <code>rcore::alloc::Lease</code> with an arena-backed <code>SlotMap&lt;InFlightSlot&gt;</code> inside the shard reactor:
+      </p>
+
+      <div class="svg-diagram">
+        <svg viewBox="0 0 980 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Lease DMA ownership and Zombie cancellation state machine">
+          <defs>
+            <style>
+              .sm-node { fill: #161d27; stroke: #3fb950; stroke-width: 1.6; rx: 8; }
+              .sm-warn { fill: rgba(248, 81, 73, 0.11); stroke: #f85149; stroke-width: 1.8; rx: 8; }
+              .sm-kern { fill: rgba(210, 153, 34, 0.13); stroke: #d29922; stroke-width: 1.6; rx: 8; }
+              .sm-t { font: 700 12.5px ui-monospace, monospace; fill: #e6edf3; }
+              .sm-s { font: 11px ui-sans-serif, sans-serif; fill: #9198a1; }
+              .sm-edge { stroke: #8b949e; stroke-width: 1.6; fill: none; }
+              .sm-elbl { font: 600 10.5px ui-monospace, monospace; fill: #58a6ff; }
+              @media (prefers-color-scheme: light) {
+                .sm-node { fill: #ffffff; }
+                .sm-t { fill: #0f172a; }
+                .sm-s { fill: #475569; }
+                .sm-elbl { fill: #0969da; }
+              }
+            </style>
+          </defs>
+
+          <rect class="sm-node" x="18" y="82" width="165" height="78"/>
+          <text class="sm-t" x="32" y="106">1. IoPool Lease</text>
+          <text class="sm-s" x="32" y="125">Caller owns IoBuf&lt;'pool&gt;</text>
+          <text class="sm-s" x="32" y="142">(4K aligned, fixed buf_idx)</text>
+
+          <path class="sm-edge" d="M 183 121 L 245 121"/>
+          <text class="sm-elbl" x="191" y="113">move buf</text>
+
+          <rect class="sm-node" x="245" y="82" width="180" height="78"/>
+          <text class="sm-t" x="259" y="106">2. Staged (Userspace)</text>
+          <text class="sm-s" x="259" y="125">Stored in SlotMap[op_key]</text>
+          <text class="sm-s" x="259" y="142">Drop here &#8594; instant reclaim!</text>
+
+          <path class="sm-edge" d="M 425 121 L 495 121"/>
+          <text class="sm-elbl" x="433" y="113">Stage 5 flush</text>
+
+          <rect class="sm-kern" x="495" y="82" width="195" height="78"/>
+          <text class="sm-t" x="509" y="106">3. Submitted (DMA Live)</text>
+          <text class="sm-s" x="509" y="125">Kernel owns physical pages;</text>
+          <text class="sm-s" x="509" y="142">caller holds only SlotKey</text>
+
+          <!-- Normal completion upper branch -->
+          <path class="sm-edge" d="M 690 100 L 765 56"/>
+          <text class="sm-elbl" x="692" y="68">CQE arrives</text>
+
+          <rect class="sm-node" x="765" y="18" width="196" height="74"/>
+          <text class="sm-t" x="779" y="42">4A. Completed</text>
+          <text class="sm-s" x="779" y="61">IoFuture::poll returns</text>
+          <text class="sm-s" x="779" y="77">(Result&lt;usize&gt;, IoBuf) to user</text>
+
+          <!-- Cancel lower branch -->
+          <path class="sm-edge" d="M 690 142 L 765 184"/>
+          <text class="sm-elbl" x="682" y="182">IoFuture::drop()</text>
+
+          <rect class="sm-warn" x="765" y="148" width="196" height="86"/>
+          <text class="sm-t" x="779" y="171">4B. Zombie (Pinned)</text>
+          <text class="sm-s" x="779" y="189">Queues ASYNC_CANCEL SQE;</text>
+          <text class="sm-s" x="779" y="205">retains Lease until final CQE</text>
+          <text class="sm-s" x="779" y="221">(+ F_NOTIF for zero-copy TX)!</text>
+        </svg>
+      </div>
+
+      <ul>
+        <li><strong>Zero UAF by Construction:</strong> An <code>IoFuture</code> only holds an 8-byte <code>SlotKey</code>—never a raw buffer pointer. Dropping <code>IoFuture</code> while <code>Submitted</code> flips the reactor slot to <code>Zombie</code>; the underlying <code>Lease</code> is released back to <code>IoPool</code> <em>strictly</em> when the kernel posts the terminal CQE.</li>
+        <li><strong>Natural Backpressure on Cancel Storms:</strong> Because <code>Zombie</code> operations continue occupying slots in the bounded <code>IoPool</code> and <code>InFlightTable</code> until kernel acknowledgement, pathological timeout-cancel loops automatically hit pool backpressure rather than leaking unbounded pinned kernel memory.</li>
+        <li><strong>Zero-Copy Cross-Shard Handoff (<code>ForeignLease</code>):</strong> Because <code>Pool</code>'s freelist uses non-atomic <code>Cell&lt;u32&gt;</code> (<code>17.4 ps</code> acquire), <code>Lease</code> is <code>!Send</code>. To pass a received network or disk buffer to another shard without copying, <code>lease.into_foreign(src_shard)</code> wraps the raw slot pointer in a <code>Send</code> <code>ForeignLease</code>; when the destination shard drops <code>ForeignLease</code>, its slot pointer is enqueued onto the batched <code>dst &rarr; src</code> SPSC return channel and batch-released on <code>src_shard</code>!</li>
+      </ul>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="tasks-ergonomics">
+      <h2>9. Zero-Heap <code>async/await</code> Ergonomics &amp; "Hard to Write Bugs With" API Design</h2>
+      <p>
+        A foundational requirement of <code>rcore</code> is that writing a high-performance network server, HTTP client,
+        consensus replica, or storage engine must feel like idiomatic, clean Rust <code>async/await</code>—<strong>without
+        <code>Box::pin</code>, without proc-macro soup, and without footguns</strong>.
+      </p>
+
+      <h3>9.1 Two Zero-Heap Task Spawning Mechanisms (Zero Proc-Macros)</h3>
+      <ol>
+        <li>
+          <strong>Compile-Time Size-Checked Shard Task Slabs (<code>ctx.spawn(...)</code> / <code>scope.spawn(...)</code>):</strong>
+          Each shard pre-carves configurable size-classed inline task pools (e.g., <code>256 B</code>, <code>1 KiB</code>,
+          <code>4 KiB</code>) from its startup <code>Arena</code>. Calling <code>ctx.spawn(fut)</code> evaluates
+          <code>const { assert!(size_of::&lt;F&gt;() &lt;= MAX_INLINE_TASK_BYTES) }</code> at <strong>compile time</strong>!
+          If an <code>async</code> function accidentally holds a 64 KiB buffer on its stack across <code>.await</code>,
+          <strong>compilation fails immediately</strong> with a clear static diagnostic instead of silently blowing memory at runtime.
+        </li>
+        <li>
+          <strong>Dedicated Typed Task Pools (<code>Arena::carve_task_pool::&lt;F&gt;(capacity)</code>):</strong>
+          For 10,000+ homogeneous connection or RPC state machines, callers can carve an exact-sized pool for that state machine
+          with zero internal padding waste and <code>O(1)</code> LIFO slot reuse.
+        </li>
+      </ol>
+
+      <h3>9.2 Avoiding Classic Async Footguns by Construction</h3>
+      <ul>
+        <li>
+          <strong>Structured Concurrency over Unbounded Background Detach:</strong>
+          <code>TaskScope</code> and <code>Gate</code> guarantee that spawned request tasks drain cleanly before their parent
+          service or shard Arena tears down—eliminating shutdown use-after-close bugs.
+        </li>
+        <li>
+          <strong>Explicit Deadlines over <code>tokio::select!</code> Footguns:</strong>
+          In Tokio, wrapping a multi-step stateful future inside <code>tokio::select!</code> silently drops it half-way through
+          state mutations when another branch wins—one of the top sources of subtle production bugs in Rust (<a href="https://sunshowers.io/posts/cancelling-async-rust/" target="_blank" rel="noopener">Rain, <em>Cancelling Async Rust</em></a>).
+          In <code>rcore</code>, every I/O, lock, semaphore, and RPC operation natively accepts an optional <code>Deadline</code>
+          driven by the shard's <code>O(1)</code> <code>TimerWheel</code> (cancelling just that atomic kernel op cleanly and
+          returning <code> (Err(Errno::ETIMEDOUT), buf)</code> with your buffer intact!), and we provide zero complex
+          <code>select!</code> macros.
+        </li>
+        <li>
+          <strong>Explicit Partial-Write Prevention:</strong>
+          Raw <code>send</code> is named <code>send_some</code>; the standard ergonomic method is <code>send_all(buf, deadline)</code>
+          returning <code>(Result&lt;(), SendAllError&gt;, IoBuf)</code> (including exact bytes written on error/timeout), so
+          callers never accidentally ignore short TCP writes—which <code>SimEngine</code> actively injects under test!
+        </li>
+      </ul>
+
+      <h3>9.3 What User Code Looks Like (Identical in Production &amp; 100k-Seed Simulation)</h3>
+<pre><code>// Zero std, zero alloc, zero macros: runs across 12 pinned io_uring cores in prod
+// AND runs 4-node x 4-shard crash/partition storms on 1 thread in SimCluster!
+async fn handle_rpc_conn&lt;'a&gt;(
+    ctx: ShardCtx&lt;'a&gt;,
+    conn: TcpConn,
+    io_pool: &amp;'a IoPool&lt;'a&gt;,
+    wal: &amp;'a WalService&lt;'a&gt;,
+    conn_limit: &amp;'a Semaphore&lt;'a&gt;,
+) -&gt; Result&lt;(), Errno&gt; {
+    let _permit = conn_limit.acquire(1, ctx.deadline_in(Duration::from_secs(2))).await?;
+    let Some(mut buf) = io_pool.acquire_one() else {
+        return Err(Errno::ENOMEM); // Explicit pool backpressure — never aborts!
+    };
+
+    loop {
+        let deadline = ctx.deadline_in(Duration::from_secs(5));
+        let (n_res, returned_buf) = conn.recv_some(buf, Some(deadline)).await;
+        buf = returned_buf;
+
+        let n = match n_res {
+            Ok(0) =&gt; return Ok(()), // Clean EOF
+            Ok(n) =&gt; n,
+            Err(err) =&gt; return Err(err),
+        };
+
+        let key_hash = parse_key_hash(&amp;buf.as_slice()[..n])?;
+        let owner = ctx.topology().shard_for_hash(key_hash);
+
+        if owner == ctx.shard_id() {
+            wal.append_and_sync(&amp;ctx, &amp;mut buf, n, deadline).await?;
+        } else {
+            // Zero-copy ForeignLease hop over 128B batched SPSC mesh (372 ps/msg intra-CCX!)
+            let foreign = buf.into_foreign(ctx.shard_id());
+            let (res, returned_foreign) = ctx.smp().call_with_buf(owner, foreign, deadline).await?;
+            buf = returned_foreign.reclaim_local(ctx.shard_id());
+            res?;
+        }
+
+        encode_ack(&amp;mut buf);
+        let (send_res, returned_buf) = conn.send_all(buf, Some(deadline)).await;
+        buf = returned_buf;
+        send_res?;
+    }
+}</code></pre>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="sched-io">
+      <h2>10. Whole-System QoS: CPU Scheduling Groups, Calibrated Disk FQ &amp; Hybrid Topology</h2>
+      <p>
+        Cooperative thread-per-core runtimes achieve extraordinary P99.9 tail latency <em>only</em> when background work
+        cannot monopolize either the CPU core or the NVMe controller queue. Following Seastar's architecture—simplified to
+        bounded zero-allocation tables—every <code>rcore</code> shard includes three QoS mechanisms:
+      </p>
+
+      <div class="card-grid">
+        <div class="card">
+          <h3>1. CPU <code>SchedGroup</code>s (Max 8) <span class="badge badge-arch">VRUNTIME</span></h3>
+          <p>
+            Each shard maintains up to 8 fixed scheduling classes (e.g., <code>RealtimeRpc</code> weight 1000,
+            <code>CommitLog</code> weight 800, <code>BackgroundCompaction</code> weight 100), scheduled by deterministic
+            integer <code>vruntime</code> (<code>delta_ns * 1024 / shares</code>, tie-broken by <code>SchedGroupId</code>). Within a poll,
+            a 64-operation <strong>Coop Budget</strong> forces ready loops to yield deterministically before exceeding the
+            shard's <code>task_quota</code> (default <code>500 &mu;s</code>).
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>2. Userspace <code>DiskIoScheduler</code> <span class="badge badge-good">FAIR QUEUE</span></h3>
+          <p>
+            NVMe SSDs suffer exponential tail-latency spikes once in-flight queue depth passes their internal parallelism
+            knee. <code>DiskIoScheduler</code> enforces calibrated <code>max_inflight_iops</code> and <code>max_inflight_bytes</code>
+            budgets per device, holding excess background compaction reads/writes in per-<code>SchedGroup</code> weighted
+            fair queues in userspace so foreground OLTP reads jump to the front of the <code>io_uring</code> batch immediately.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>3. Hybrid P/E &amp; CCX Topology <span class="badge badge-info">2026 SILICON</span></h3>
+          <p>
+            Classic Seastar assumed identical Xeon cores. As our Zen 5 (<code>5.16 GHz L3=0</code>) + Zen 5c
+            (<code>3.29 GHz L3=1</code>) measurements proved, cross-CCX SPSC costs <code>4.7&times;</code> more RTT than
+            intra-CCX, and E-cores have ~64% the single-thread throughput of P-cores. <code>TopologyMap</code> skips SMT
+            siblings by default, touches each shard's <code>MemoryMap</code> on its pinned core for strict NUMA locality,
+            and builds a <strong>capacity-weighted partition ring</strong> so shards receive traffic proportional to core speed.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="determinism">
+      <h2>11. Ironclad 100% Deterministic Simulation &amp; Hostile Fault Models</h2>
+      <p>
+        To uphold our non-negotiable requirement—<em>"absolute 100% pure deterministic simulation testing, no sneaky backdoor
+        behavior or bugs or leaks"</em>—we systematically close every vector through which nondeterminism enters systems software:
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 25%;">Nondeterminism Vector</th>
+            <th style="width: 37%;">Why Existing Runtimes Leak</th>
+            <th style="width: 38%;">How <code>rcore</code> Seals It by Construction</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Ambient Clocks &amp; Entropy</strong></td>
+            <td>Transitive calls to <code>std::time::Instant::now()</code> or <code>thread_rng()</code> bypass <code>turmoil</code>/<code>madsim</code>.</td>
+            <td><code>#![no_std]</code> + zero crates; <code>sys</code> syscalls are crate-private; time &amp; entropy exist solely on explicit <code>ShardCtx</code> capabilities.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Hash Iteration &amp; Seeds</strong></td>
+            <td><code>HashMap</code> seeds from OS randomness; iterating keys changes message/IO order across runs.</td>
+            <td><code>FixedTable</code> requires an explicit <code>u64</code> seed derived from the shard's deterministic <code>Rng</code>; <code>iter_over_hash_type = "deny"</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>3. Pointer Address Leakage (ASLR)</strong></td>
+            <td>Casting <code>ptr as usize</code> for IDs, wakers, or tie-breakers makes control flow depend on OS ASLR layout!</td>
+            <td>All handles (<code>TaskId</code>, <code>SlotKey</code>, <code>TimerToken</code>) are monotonic generational integers. <strong>Dual-Arena ASLR Canary</strong> runs identical seeds in two differently mapped arenas and asserts bit-identical trace output!</td>
+          </tr>
+          <tr>
+            <td><strong>4. Cross-Thread Shared Memory</strong></td>
+            <td><code>Arc&lt;Mutex&gt;</code> and global atomics race on hardware MESI coherence outside simulator control.</td>
+            <td>Shard state is <code>!Send</code> and owned per-shard; cross-core interaction occurs strictly via <code>SmpMesh</code>, which <code>SimEngine</code> schedules with adversarial core-to-core skew (<code>40 ns..250 &mu;s</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>5. Simultaneous Event Tie-Breaking</strong></td>
+            <td>Unordered epoll arrays or unstable heaps scramble wake order when deadlines collide.</td>
+            <td>Inductive 6-Level Bitmask Wheel preserves strict <code>(at_ns, monotonic_seq)</code> FIFO order—plus optional seeded CQE permutation under <code>Buggify</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>6. Async POSIX Signals &amp; Short IO</strong></td>
+            <td><code>SIGURG</code>/<code>SIGCHLD</code> interrupt arbitrary instructions; developers assume <code>send()</code> writes full buffers.</td>
+            <td>Signals are masked via <code>rt_sigprocmask</code> and reaped as ring CQEs; <code>SimEngine</code> injects partial TCP reads/writes (<code>1..len</code> bytes) on healthy sockets.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>11.1 Hostile Network, Storage &amp; Crash Fault Matrix (<code>rcore::sim</code>)</h3>
+      <ul>
+        <li>
+          <strong>Virtual Network (<code>SimNet</code>):</strong> Configurable symmetric &amp; asymmetric partitions (e.g.
+          Node A &rarr; B works while B &rarr; A drops, triggering consensus leader-lease edge cases), latency log-normal jitter,
+          packet reordering, TCP stream half-open / RST drops, ephemeral port exhaustion, and aggressive short-read/short-write splitting.
+        </li>
+        <li>
+          <strong>Hostile Block/File Storage (<code>SimStorage</code> — TigerBeetle VOPR Grade):</strong>
+          Tracks separate <em>dirty volatile page/controller write buffers</em> vs. <em>durable platters</em> per virtual file!
+          <ul>
+            <li><strong>Power-Loss Crash (<code>sim.crash_node(node_id)</code>):</strong> Instantly drops all in-flight tasks,
+            volatile memory, and <strong>any subset or permutation of un-<code>fsync</code>ed writes</strong> (including metadata
+            directory entries if parent <code>DirFd</code> was not synced!).</li>
+            <li><strong>Torn Sector Writes:</strong> On simulated power cut during an in-flight multi-sector write, writes only a
+            seeded subset of 512B hardware sectors in the block while leaving the remainder stale or corrupted.</li>
+            <li><strong>Latent Sector Errors, Bitrot &amp; Misdirected I/O:</strong> Seeded <code>Errno::EIO</code>, <code>Errno::ENOSPC</code>,
+            silent bit-flips on read, and firmware misdirected writes/reads to test end-to-end checksum and consensus repair paths.</li>
+          </ul>
+        </li>
+        <li>
+          <strong>First-Class <code>ctx.buggify("site")</code> &amp; Swarm Testing:</strong>
+          Each seed draws a randomized <em>Swarm Configuration</em> (varying fault probabilities by orders of magnitude across runs)
+          and executes a <strong>Chaos Phase</strong> (safety invariants checked continuously) followed by a <strong>Healing Phase</strong>
+          (partitions repaired, asserting full liveness &amp; convergence within bounded virtual time).
+        </li>
+      </ul>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="observability">
+      <h2>12. Glass-Box Observability &amp; Native <code>microscope</code> Integration</h2>
+      <p>
+        In C++20 Seastar and Tokio, tasks live as scattered heap allocations behind opaque compiler state machines, making
+        zero-overhead production inspection hard. Because <code>rcore</code> pre-allocates every shard's structures contiguously
+        at startup, observability is built directly into the memory layout:
+      </p>
+      <ol>
+        <li>
+          <strong>Zero-Stop External Introspection Table for <code>microscope</code>:</strong>
+          A symbol-anchored <code>#[repr(C)] static __RCORE_DEBUG_ROOT</code> points to the bounded array of per-shard
+          <code>ShardDebugHeader</code> descriptors. Each shard's <code>TaskHeader</code> array and <code>InFlightOpMeta</code>
+          array are flat contiguous slices recording:
+          <code>task_id</code>, <code>spawn_pc</code> (function symbol), <code>SpanId</code>, <code>SchedGroupId</code>,
+          <code>WaitReason</code> (<code>Idle</code>, <code>Running</code>, <code>IoRead { fd, offset, bytes }</code>,
+          <code>TcpRecv { peer }</code>, <code>SmpCall { dst_shard }</code>, <code>Semaphore { id }</code>,
+          <code>Timer { deadline_ns }</code>), <code>poll_count</code>, <code>total_cpu_ns</code>, and <code>max_poll_ns</code>.
+          <code>microscope --snapshots</code> (or core-dump analysis) can read one contiguous region per shard via
+          <code>process_vm_readv</code> without pausing threads and render the entire multi-core task &amp; I/O wait graph!
+        </li>
+        <li>
+          <strong>Automatic Deadlock &amp; Livelock Cycle Detector in <code>SimEngine</code>:</strong>
+          Because every wait edge (Task &rarr; Semaphore/Mutex/SmpCall/Timer/IO) is explicitly typed in <code>TaskHeader::wait_reason</code>,
+          if a simulated cluster reaches quiescence with non-completed tasks, <code>SimEngine</code> walks the wait graph
+          and prints the exact cross-shard / cross-node causal deadlock cycle plus the <code>u64</code> reproduction seed.
+        </li>
+        <li>
+          <strong>Lock-Free Stall Heartbeats &amp; <code>O(1)</code> Log2 Latency Histograms:</strong>
+          Every shard updates an atomic <code>tick_epoch</code> and <code>poll_start_ns</code> plus allocation-free
+          64-bucket log2 histograms (<code>13 ns</code> <code>Tracer</code> flight recorder + <code>2 ns</code> histogram
+          recording) for poll CPU time, runnable queue delay, NVMe sync latency, and SPSC queue depth—zero POSIX signal handlers!
+        </li>
+      </ol>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="roadmap">
+      <h2>13. Exhaustive Implementation Plan: What, Why &amp; Exit Criteria (Phases 5–8)</h2>
+      <p>
+        To maximize software quality and minimize integration risk, we adopt a <strong>Two-Stage Hardware Rollout with Day-One
+        Multi-Shard Types</strong>:
+      </p>
+      <div class="callout">
+        <div class="callout-title">Why We Split Phase 5 (Core Runtime, <code>LinuxUring</code> &amp; Multi-Shard <code>SimEngine</code>) from Phase 6 (Hardware <code>clone3</code> Threads &amp; Hardware <code>SmpMesh</code>)</div>
+        Combining brand-new <code>io_uring</code> kernel state machines, zero-heap async task erasure, and real multi-core
+        <code>clone3</code> / <code>SeqCst</code> memory-ordering bringup in a single step entangles kernel-ABI bugs with
+        hardware memory-model races. Instead, <strong>Phase 5 defines <code>ShardId</code>, <code>!Send</code> <code>ShardCtx</code>,
+        <code>ForeignLease</code>, and the <code>SmpMesh</code> contract from Milestone 5.1</strong>—running full <code>M &times; K</code>
+        multi-node, multi-core topologies deterministically in <code>SimCluster</code> and driving single-core production hardware
+        to 100% completion via <code>LinuxUring</code>. <strong>Phase 6 then drops in <code>clone3</code> OS threads, hybrid
+        CPU pinning, and hardware SPSC rings underneath the exact same public APIs with zero caller rework</strong>, allowing
+        Phase 6 verification to focus 100% on weak-memory ordering, cross-CCX locality, and wakeup race freedom.
+      </div>
+
+      <h3 id="ms-p5">Phase 5 — Completion Seam, Zero-Heap Executor, Multi-Shard <code>SimEngine</code> &amp; <code>LinuxUring</code></h3>
+
+      <!-- Milestone 5.1 -->
+      <article class="phase-step">
+        <div class="phase-step-head">
+          <h3 style="margin:0;">Milestone 5.1 — DMA Buffer Ownership, <code>ForeignLease</code> &amp; <code>Zombie</code> Cancellation Seam</h3>
+          <span class="badge badge-info">src/io/{mod,buf,cap,op,table}.rs</span>
+        </div>
+        <div class="ms-cols">
+          <div>
+            <h4>What We Are Building</h4>
+            <ul>
+              <li><strong><code>IoPool&lt;'a&gt;</code> &amp; <code>IoBuf&lt;'pool&gt;</code>:</strong> Sector/page-aligned (<code>Align::SECTOR_512</code> / <code>Align::PAGE_4K</code>) DMA buffer pool wrapping <code>rcore::alloc::Pool</code>, tagging every 16-byte lease with its pre-registered fixed-buffer slot index (<code>buf_index: u16</code>), initialized byte length, and capacity.</li>
+              <li><strong><code>ForeignLease&lt;T&gt;</code>:</strong> Cross-shard <code>Send</code> wrapper recording <code>origin: ShardId</code> and raw slot pointer so zero-copy buffers transferred across shards always return to their home pool's non-atomic freelist.</li>
+              <li><strong>Typed Capability Handles &amp; Ops:</strong> <code>FileCap</code>, <code>DirCap</code> (enforcing <code>OpenHow</code> + <code>RESOLVE_BENEATH</code>), <code>TcpListenerCap</code>, <code>TcpConn</code>, <code>UdpSock</code>, and OS-neutral batch <code>Submission</code> / <code>Completion</code> descriptors.</li>
+              <li><strong><code>InFlightTable&lt;'a&gt;</code>:</strong> Arena-backed <code>SlotMap</code> implementing the 4-state DMA lifecycle (<code>Staged &rarr; Submitted &rarr; Completed | Zombie</code>), including multi-CQE reference tracking for zero-copy transmit (<code>IORING_CQE_F_NOTIF</code>) and multishot streams (<code>IORING_CQE_F_MORE</code>).</li>
+            </ul>
+            <h4>Why First (Architectural Rationale)</h4>
+            <p>
+              Buffer ownership across asynchronous cancellation is the foundational soundness invariant of completion I/O.
+              Building and Miri-proving <code>InFlightTable</code> as a pure state machine <em>before</em> wiring executors
+              or syscalls guarantees neither <code>LinuxUring</code>, <code>WindowsReactor</code>, nor <code>SimEngine</code>
+              can ever expose a dangling DMA pointer or leak pinned slots.
+            </p>
+          </div>
+          <div class="exit-box">
+            <h4>Milestone 5.1 Exit Criteria</h4>
+            <ul class="exit-list">
+              <li><strong>Zero-UAF Miri Proof:</strong> Passes Stacked &amp; Tree Borrows across 100,000 randomized state transitions (drop in <code>Staged</code>, drop in <code>Submitted</code>, late CQE arrival, out-of-order dual <code>F_NOTIF</code> CQE arrival) with immediate <code>miri_mark_uninit</code> poisoning on pool return.</li>
+              <li><strong><code>O_DIRECT</code> Alignment Enforcement:</strong> Unaligned file offsets, lengths, or buffer alignments for direct I/O fail synchronously at submission construction before touching any ring.</li>
+              <li><strong><code>ForeignLease</code> Conservation:</strong> Cross-shard handoff + drop round-trips 1M buffers with <code>pool.available() == pool.capacity()</code> at teardown and compile-fail <code>!Send</code> rejection on bare <code>IoBuf</code>.</li>
+              <li><strong>Zero-Drop Recovery on Full Ring:</strong> Staging into a full <code>InFlightTable</code> returns <code>Err(FullError(IoBuf))</code> with caller buffer ownership 100% intact.</li>
+              <li><strong>Batch Throughput Gate:</strong> Acquiring + staging + completing a 64-buffer batch adds <code>&le; 4 ns/op</code> overhead in release bench.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- Milestone 5.2 -->
+      <article class="phase-step">
+        <div class="phase-step-head">
+          <h3 style="margin:0;">Milestone 5.2 — Zero-Heap Shard Executor, <code>SchedGroup</code> QoS &amp; Shard-Local Sync</h3>
+          <span class="badge badge-info">src/rt/{task,waker,sched,scope,debug}.rs · src/sync/{sem,gate,mutex,channel}.rs</span>
+        </div>
+        <div class="ms-cols">
+          <div>
+            <h4>What We Are Building</h4>
+            <ul>
+              <li><strong>Dual Static Task Storage:</strong> (1) <code>ctx.spawn(fut)</code> backed by 3 arena-carved inline size classes (<code>256 B</code>, <code>1 KiB</code>, <code>4 KiB</code>) with compile-time <code>const { assert!(size_of::&lt;F&gt;() &lt;= MAX) }</code>; and (2) <code>Arena::carve_task_pool::&lt;F&gt;(cap)</code> for exact-sized homogeneous connection/request tasks.</li>
+              <li><strong>Zero-Atomic Generational <code>RawWaker</code>:</strong> Encodes <code>(shard_tag, SlotKey)</code> directly in the waker words; deduplicates wakeups via shard-local <code>BitSet</code> (<code>0</code> atomics, <code>0</code> heap traffic).</li>
+              <li><strong><code>SchedGroup</code>s &amp; <code>Coop</code> Budget:</strong> Up to 8 proportional-share CPU scheduling groups ordered by deterministic integer <code>vruntime</code>, paired with a 64-op per-poll cooperative budget and <code>yield_now()</code>.</li>
+              <li><strong>Deadline-First Combinators &amp; Local Sync:</strong> Native <code>Option&lt;Deadline&gt;</code> integration with <code>TimerWheel</code>, plain <code>race(a, b)</code> function (no <code>select!</code> macro), structured <code>TaskScope</code>, plus <code>!Send</code> FIFO <code>Semaphore</code>, <code>Gate</code>, <code>LocalMutex</code>, and bounded <code>LocalChannel</code>.</li>
+              <li><strong><code>ShardDebugHeader</code> Layout:</strong> Contiguous <code>#[repr(C)]</code> task &amp; wait-reason array anchored at <code>__RCORE_DEBUG_ROOT</code> for zero-stop <code>microscope</code> snapshots.</li>
+            </ul>
+            <h4>Why Before <code>SimEngine</code> &amp; <code>io_uring</code></h4>
+            <p>
+              Every higher layer—both simulated cluster actors and real network/storage servers—runs inside this executor
+              and coordinates backpressure via <code>Semaphore</code> and shutdown via <code>Gate</code>. Validating task
+              drop safety, <code>Coop</code> fairness, and wait-graph tracking in pure memory isolates scheduler bugs completely.
+            </p>
+          </div>
+          <div class="exit-box">
+            <h4>Milestone 5.2 Exit Criteria</h4>
+            <ul class="exit-list">
+              <li><strong>Compile-Time Frame Bound Proof:</strong> Oversized future capture fails at compile time via <code>const</code> assertion; zero proc-macros used anywhere in <code>rcore</code>.</li>
+              <li><strong>Miri Pinning &amp; Unwind Gate:</strong> 100k task spawns, self-wakes, cross-task wakes, cancelled <code>TaskScope</code> drops, and <code>Semaphore</code> deadline timeouts pass Miri (Stacked + Tree Borrows) with zero leaks or aliasing violations.</li>
+              <li><strong>QoS Anti-Starvation Proof:</strong> Under a 100% CPU-saturated <code>Background</code> group (100 shares) spinning on ready channels, a newly woken <code>Realtime</code> task (1,000 shares) is polled within <code>&le; 1</code> <code>task_quota</code> window (64 ops) 100% of the time.</li>
+              <li><strong><code>Semaphore</code> &amp; <code>Gate</code> Conservation:</strong> Timed-out/dropped waiters mid-queue never lose permits (<code>permits_in_use + available == total</code> across 1M random cancel fuzz ops).</li>
+              <li><strong>Dispatch Speed Gate:</strong> Task spawn + yield + wake + complete median cost <code>&le; 8 ns/task</code> on Zen 5 (<code>0</code> allocations).</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- Milestone 5.3 -->
+      <article class="phase-step">
+        <div class="phase-step-head">
+          <h3 style="margin:0;">Milestone 5.3 — Multi-Node &times; Multi-Shard <code>SimEngine</code>, Hostile Faults &amp; Swarm Runner</h3>
+          <span class="badge badge-arch">src/sim/{wheel,clock,smp,net,storage,cluster,swarm,shrink}.rs</span>
+        </div>
+        <div class="ms-cols">
+          <div>
+            <h4>What We Are Building</h4>
+            <ul>
+              <li><strong>Inductive 6-Level Bitmask Event Wheel:</strong> <code>O(1)</code> arena-backed discrete-event timeline preserving exact <code>(at_ns, monotonic_seq)</code> FIFO ordering without heap sifts (<code>44+ Mev/s</code>).</li>
+              <li><strong><code>SimCluster</code> (<code>M</code> Nodes &times; <code>K</code> Shards):</strong> Multiplexes an entire multi-node, multi-core topology on 1 OS thread from a <code>Seed</code>, driving each shard's <code>ShardCtx</code>, simulated <code>SmpMesh</code> (injecting <code>40 ns..250 &mu;s</code> core-to-core skew &amp; ring-full backpressure), and virtual clock drift.</li>
+              <li><strong>Hostile <code>SimNet</code> &amp; <code>SimStorage</code>:</strong> Asymmetric/symmetric partitions, packet drop/delay/reorder, TCP byte-stream coalescing &amp; 1-byte splitting, RSTs; separate volatile vs. durable disk/dentry layers modeling power-loss un-<code>fsync</code>ed write/dentry loss, 512B torn sectors, bitrot, misdirected reads/writes, <code>EIO</code>, and <code>ENOSPC</code>.</li>
+              <li><strong><code>ctx.buggify()</code>, Deadlock Detector &amp; Shrinker:</strong> Seeded production chaos hooks, automatic wait-graph cycle printer on cluster stall, Dual-Arena ASLR Canary, and automated fault-schedule delta-debugging shrinker.</li>
+            </ul>
+            <h4>Why Before <code>LinuxUring</code></h4>
+            <p>
+              Building <code>SimEngine</code> <em>first</em> enforces that zero Linux-specific assumptions leak into
+              <code>ShardCtx</code> or user APIs, and immediately gives us a 44M-event/sec deterministic oracle to hammer
+              every protocol state machine we write from day one.
+            </p>
+          </div>
+          <div class="exit-box">
+            <h4>Milestone 5.3 Exit Criteria</h4>
+            <ul class="exit-list">
+              <li><strong>Triple Determinism Proof:</strong> Identical 64-bit state &amp; <code>Tracer</code> digests across (1) 1,000 repeat runs, (2) Dual-Arena ASLR Canary at randomized virtual addresses, and (3) cross-ISA execution (<code>x86_64</code> host == <code>aarch64</code> QEMU VM!).</li>
+              <li><strong>Nemesis Gauntlet (100% Mutant Kill Rate):</strong> Planted-bug test suite verifies <code>SwarmRunner</code> deterministically catches all 8 canonical bugs (missing dir <code>fsync</code>, unchecksummed bitrot, phantom/misdirected read, torn sector, TCP packet-boundary assumption, short write ignore, asymmetric split-brain, ABA stale handle) within <code>&le; 500</code> seeds each.</li>
+              <li><strong>Deadlock Cycle Diagnostics:</strong> Intentionally deadlocked 4-shard SPSC + <code>Semaphore</code> cycle halts immediately and prints the exact <code>TaskId &rarr; Resource &rarr; TaskId</code> loop + seed.</li>
+              <li><strong>Simulation Speed Gate:</strong> Sustains <code>&ge; 25 Mev/s</code> on 1 Zen 5 core at 4,096 active cluster events with <code>0</code> steady-state allocations.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- Milestone 5.4 -->
+      <article class="phase-step">
+        <div class="phase-step-head">
+          <h3 style="margin:0;">Milestone 5.4 — Freestanding <code>LinuxUring</code> Driver (3-Tier Probing) &amp; <code>DiskIoScheduler</code></h3>
+          <span class="badge badge-good">src/sys/linux/uring.rs · src/rt/{uring_reactor,disk_sched}.rs</span>
+        </div>
+        <div class="ms-cols">
+          <div>
+            <h4>What We Are Building</h4>
+            <ul>
+              <li><strong>Zero-Libc <code>uring.rs</code> (<code>x86_64</code> &amp; <code>aarch64</code>):</strong> Raw <code>io_uring_setup</code>, <code>io_uring_enter</code>, and <code>io_uring_register</code> syscalls with compile-time layout assertions against Linux UAPI structs.</li>
+              <li><strong>Progressive 3-Tier Prober + <code>KernelCapMask</code>:</strong> Auto-selects Tier 1 (6.12–7.3+ <code>NO_MMAP | NO_SQARRAY | IOU_PBUF_RING_INC | min_wait_usec</code>), Tier 2 (6.1+ <code>SINGLE_ISSUER | DEFER_TASKRUN | multishot | MSG_RING</code>), or Tier 3 (5.10/5.15 baseline single-shot + <code>eventfd</code>), plus a test-configurable <code>KernelCapMask</code> to force lower tiers on modern hosts.</li>
+              <li><strong>Full Disk &amp; Net Op Coverage:</strong> <code>openat2</code>, <code>statx</code>, <code>fallocate</code>, <code>ftruncate</code>, fixed/aligned <code>read</code>/<code>write</code>, <code>fsync</code>/<code>fdatasync</code>, <code>close</code>, <code>socket</code>, <code>bind</code>, <code>listen</code>, multishot/single-shot <code>accept</code> &amp; <code>recv</code>, <code>send</code>/<code>SEND_ZC</code>, and <code>ASYNC_CANCEL</code>, plus lossless <code>IORING_SQ_CQ_OVERFLOW</code> recovery.</li>
+              <li><strong>Calibrated <code>DiskIoScheduler</code>:</strong> Ticket-based IOPS &amp; byte-bandwidth fair queue isolating foreground reads/WAL syncs from background bulk I/O before SQE dispatch.</li>
+            </ul>
+            <h4>Why Separate from Multi-Thread Spawning</h4>
+            <p>
+              Proving every kernel opcode, CQE flag edge case, CQ overflow path, and 3-tier fallback on a single pinned
+              core across 6 real QEMU Linux kernels eliminates 100% of ring-protocol bugs before multi-thread bringup.
+            </p>
+          </div>
+          <div class="exit-box">
+            <h4>Milestone 5.4 Exit Criteria</h4>
+            <ul class="exit-list">
+              <li><strong>3-Tier &times; 6-Kernel Matrix Pass:</strong> All disk, TCP, UDP, timeout, and cancel tests pass under forced Tiers 1/2/3 on host AND across QEMU Linux <code>6.1</code>, <code>6.6</code>, <code>6.12</code>, <code>6.18</code>, <code>7.3</code>, and <code>zen</code> (<code>x86_64</code> + <code>aarch64</code>); simulated <code>ENOSYS</code> returns clean <code>UnsupportedKernel</code>.</li>
+              <li><strong>Live Kernel Cancellation &amp; Poison Torture:</strong> 1,000,000 live <code>ASYNC_CANCEL</code> races against active TCP/disk DMA with immediate <code>0xDE</code> byte poisoning on pool return incur zero corruption or panics.</li>
+              <li><strong>Lossless CQ Overflow Gate:</strong> Flooding 16k multishot completions into a 128-entry CQ triggers <code>IORING_SQ_CQ_OVERFLOW</code> flush and delivers 100% of completions intact.</li>
+              <li><strong>Disk FQ Tail-Latency Gate:</strong> Under saturate-the-disk background 128 KiB sequential writes, foreground 4 KiB high-priority reads maintain bounded P99 queueing delay.</li>
+              <li><strong>Zero-Fault &amp; ELF Gate:</strong> <code>page_fault_counts() == 0</code> across 1M ops; <code>scripts/verify_elf.py</code> passes 100%.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- Milestone 5.5 -->
+      <article class="phase-step">
+        <div class="phase-step-head">
+          <h3 style="margin:0;">Milestone 5.5 — Twin-Backend Differential Conformance &amp; Single-Shard Profiling Gate</h3>
+          <span class="badge badge-good">tests/rt_conformance_suite.rs · benches/rt_bench.rs</span>
+        </div>
+        <div class="ms-cols">
+          <div>
+            <h4>What We Are Building</h4>
+            <ul>
+              <li><strong>Twin-Execution Conformance Suite:</strong> Generic protocol &amp; filesystem test state machines instantiated identically over <code>LinuxUring</code> (Tiers 1–3) and <code>SimEngine</code>, verifying identical error codes, partial-transfer handling, directory confinement, and deadline semantics.</li>
+              <li><strong><code>microscope</code> Introspection &amp; Latency Benchmark Suite:</strong> End-to-end echo/RPC/WAL microbenchmarks measuring P50/P99/P99.9 latency, retired instructions, IPC, and verifying external decoding of <code>__RCORE_DEBUG_ROOT</code>.</li>
+            </ul>
+            <h4>Why Close Phase 5 Here</h4>
+            <p>
+              Locks down behavioral equivalence between production <code>LinuxUring</code> and <code>SimEngine</code> so
+              Phase 6 can scale out across all CPU cores on a rock-solid, zero-ambiguity foundation.
+            </p>
+          </div>
+          <div class="exit-box">
+            <h4>Milestone 5.5 Exit Criteria</h4>
+            <ul class="exit-list">
+              <li><strong>100% Conformance Parity:</strong> 60+ edge-case scenarios (EOF, ECONNRESET, EPIPE, ETIMEDOUT, ENOSPC, EBADF, unaligned O_DIRECT, symlink/<code>..</code> escape attempts) behave identically in <code>SimEngine</code> and live <code>LinuxUring</code>.</li>
+              <li><strong><code>microscope</code> Audit Clean:</strong> Zero unexpected syscalls on hot path; batched NOP <code>&le; 25 ns/op</code>; live wait-state table matches ground-truth blocked tasks 100%.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <h3 id="ms-p6">Phase 6 — Multi-Core <code>clone3</code> Shards, Hybrid Topology &amp; Hardware <code>SmpMesh</code></h3>
+
+      <article class="phase-step">
+        <div class="phase-step-head">
+          <h3 style="margin:0;">Milestones 6.1 – 6.3 — Zero-<code>pthread</code> Threads, <code>TopologyMap</code> &amp; Lock-Free <code>SmpMesh</code></h3>
+          <span class="badge badge-good">src/thread/ · src/sys/linux/{clone,futex,topology}.rs · src/sync/smp.rs</span>
+        </div>
+        <div class="ms-cols">
+          <div>
+            <h4>What We Are Building &amp; Why</h4>
+            <ul>
+              <li><strong>6.1 Freestanding <code>clone3</code> Thread Spawner &amp; <code>futex2</code>:</strong> Raw assembly <code>clone3</code> trampoline (<code>x86_64</code> &amp; <code>aarch64</code>) using explicit guard-paged <code>MemoryMap</code> stacks, masked async signals, clean per-thread <code>sys_exit</code>, and <code>CLONE_PIDFD</code> / futex join—zero <code>libpthread</code> TLS/atexit bloat.</li>
+              <li><strong>6.2 Hybrid CPU/CCX/NUMA <code>TopologyMap</code>:</strong> Parses sysfs cache/core/frequency domains, defaults to 1 shard per physical core (skipping SMT siblings), pins each thread via <code>sched_setaffinity</code> <em>before</em> allocating and pre-faulting its shard <code>MemoryMap</code> (guaranteeing local NUMA page placement!), and constructs a capacity-weighted shard hash ring + optional <code>SO_ATTACH_REUSEPORT_CBPF</code> socket steering.</li>
+              <li><strong>6.3 Hardware <code>SmpMesh</code>, Dekker Sleep/Wake &amp; <code>Sharded&lt;S&gt;</code>:</strong> Carves the <em>N &times; N</em> mesh of <code>128 B</code>-isolated SPSC rings + <code>ForeignLease</code> return rings; implements end-of-tick batch tail commits (<code>372 ps/msg</code>), the <code>SeqCst</code> Dekker <code>AWAKE</code>/<code>SLEEPING</code> state machine with <code>IORING_OP_MSG_RING</code> (<code>eventfd</code> on Tier 3) wakeups, and <code>Sharded&lt;S&gt;</code> cross-core bootstrap/map-reduce/drain.</li>
+            </ul>
+          </div>
+          <div class="exit-box">
+            <h4>Phase 6 Exit Criteria</h4>
+            <ul class="exit-list">
+              <li><strong>Zero-Lost-Wakeup Formal &amp; Miri Proof:</strong> Exhaustive interleaving check + Miri C++20 weak-memory concurrency stress of the Dekker <code>SLEEPING</code> / <code>pending_senders_mask</code> protocol proves 0 lost wakeups and 0 deadlocks.</li>
+              <li><strong>Weak-Ordered <code>aarch64</code> + <code>x86_64</code> SMP QEMU Gate:</strong> Passes 8-vCPU SMP stress tests across all QEMU kernels (<code>aarch64</code> exercises real <code>ldar</code>/<code>stlr</code>/<code>dmb ish</code> hardware barriers).</li>
+              <li><strong>Multi-Core Scaling &amp; Isolation Gate:</strong> Scales linearly across all physical cores (<code>&gt; 2 Gop/s</code> batched intra-CCX SPSC, <code>&lt; 2 &mu;s</code> p50 sleep wake), <code>0</code> minor/major page faults in steady state, and <code>PROT_NONE</code> guard-page fault cleanly catches deliberate thread stack overflow.</li>
+              <li><strong>Drop-In Compatibility:</strong> Phase 5 user code runs across <code>N</code> hardware shards with zero code modifications.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <h3 id="ms-p7">Phases 7 &amp; 8 — Cross-Platform Expansion &amp; Production Flagship Systems</h3>
+
+      <article class="phase-step">
+        <div class="phase-step-head">
+          <h3 style="margin:0;">Milestones 7.1–7.3 (OS Portability) &amp; 8.1–8.2 (Signals, Processes &amp; Reference Engines)</h3>
+          <span class="badge badge-mid">src/sys/{wasm,macos,windows}/ · src/signal/ · src/process/ · tests/e2e_*</span>
+        </div>
+        <div class="ms-cols">
+          <div>
+            <h4>What We Are Building &amp; Why</h4>
+            <ul>
+              <li><strong>7.1 <code>wasm32</code> Backend:</strong> Linear-memory <code>MemoryMap</code> + WASI 0.3 completion bridge; verifies <code>SimCluster</code> runs natively inside Wasmtime &amp; browser engines.</li>
+              <li><strong>7.2 <code>macOS</code> (<code>aarch64-apple-darwin</code>):</strong> Links solely <code>libSystem.B.dylib</code>; uses <code>mach_vm_map</code>, <code>mach_continuous_time</code>, <code>kqueue</code> (<code>kevent64</code> + <code>EVFILT_USER</code> wakeups) for net/timers, and bounded per-device SPSC workers using <code>F_NOCACHE</code> + <code>F_FULLFSYNC</code> so APFS cache misses never stall shard reactors.</li>
+              <li><strong>7.3 <code>Windows</code> (<code>x86_64</code> &amp; <code>aarch64</code>):</strong> Zero-CRT PE linking <code>ntdll.dll</code> / <code>kernel32.dll</code>; uses <code>VirtualAlloc2</code> guard-page placeholders, <code>IoRing</code> for batched file storage, and <code>IOCP</code> / Winsock <code>RIO</code> (<code>GetQueuedCompletionStatusEx</code> + <code>PostQueuedCompletionStatus</code>) for networking and shard wakeups.</li>
+              <li><strong>8.1 Signals, <code>pidfd</code> Subprocesses &amp; CLI:</strong> Masked synchronous <code>signalfd</code> CQEs, race-free <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> child management, and zero-alloc CLI flag parser.</li>
+              <li><strong>8.2 Flagship Dogfood Systems:</strong> (1) Multi-core sharded RPC server + HTTP/wire client, and (2) Replicated crash-safe WAL + deterministic state machine.</li>
+            </ul>
+          </div>
+          <div class="exit-box">
+            <h4>Phases 7 &amp; 8 Exit Criteria</h4>
+            <ul class="exit-list">
+              <li><strong>Cross-OS Conformance Parity:</strong> Identical application test suite passes unmodified across Linux, macOS, Windows, Wasmtime, and <code>SimEngine</code>.</li>
+              <li><strong>1,000,000-Seed Flagship Swarm Campaign:</strong> Replicated WAL + sharded RPC engine survives 1M Swarm DST seeds (simultaneous partitions, crashes, torn writes, bitrot, slow shards) with zero safety violations and 100% post-heal convergence.</li>
+              <li><strong>Production Soak &amp; Tail-Latency Signoff:</strong> Multi-hour hardware soak on multi-core NVMe + loopback/NIC traffic incurs <code>0</code> page faults, <code>0</code> leaked leases/fds, and flat P99.9 latency verified under <code>microscope</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="testing-proofs">
+      <h2>14. Testing Practices: Proving Production Robustness &amp; Ironclad Simulator Fidelity</h2>
+      <p>
+        Deterministic Simulation Testing (DST) is the single highest-leverage verification weapon ever invented for
+        stateful systems—yet <strong>a simulator is still a software model of physical reality</strong>. Passing a billion
+        simulated seeds proves nothing about production reliability unless we can rigorously answer two meta-questions:
+      </p>
+      <ol>
+        <li><strong>"Who watches the watchmen?"</strong> How do we know for sure that <code>SimEngine</code> itself has zero determinism leaks, never passes vacuously on deadlocked clusters, and models every ugly edge case that real Linux kernels, TCP stacks, filesystems, NVMe controllers, and multi-core CPUs actually exhibit?</li>
+        <li><strong>"What about the unsimulated bottom half?"</strong> Because <code>SimEngine</code> replaces <code>LinuxUring</code>, <code>clone3</code>, and hardware SPSC memory barriers at the Layer 5 seam, how do we prove that the production kernel rings, DMA cancellation lifetimes, weak-memory atomics, and tail-latency QoS are equally bulletproof on real silicon?</li>
+      </ol>
+
+      <h3>14.1 The Five Classic Failure Modes of Simulation-Tested Systems (And How We Defeat All Five)</h3>
+      <div class="card-grid">
+        <div class="card">
+          <h3>1. Model Fidelity Gaps <span class="badge badge-bad">UNDER-MODELING</span></h3>
+          <p>
+            The simulator assumes <code>write(4096)</code> is atomic, TCP preserves message boundaries, NVMe completes
+            reads in FIFO order, or <code>openat2(O_CREAT)</code> survives power loss without <code>fsync(parent_dir_fd)</code>.
+            Production hits the real hardware behavior and corrupts data despite 100% green simulations.
+          </p>
+        </div>
+        <div class="card">
+          <h3>2. Silent Determinism Leaks <span class="badge badge-bad">HEISENBUGS</span></h3>
+          <p>
+            Hashing a pointer address (ASLR), iterating an unseeded table, reading uninitialized padding, or letting
+            floating-point rounding diverge across <code>x86_64</code> and <code>aarch64</code> makes failing seed
+            <code>0xdeadbeef</code> irreproducible when re-run under a debugger.
+          </p>
+        </div>
+        <div class="card">
+          <h3>3. Vacuous Liveness Passes <span class="badge badge-bad">0 == 0 TRAP</span></h3>
+          <p>
+            Aggressive fault injection drops 100% of packets or wedges the cluster on tick 5. Zero requests commit, so
+            every safety invariant ("committed writes never vanish") passes vacuously while a permanent protocol livelock
+            ships to production.
+          </p>
+        </div>
+        <div class="card">
+          <h3>4. Unsimulated Kernel-Seam Bugs <span class="badge badge-bad">REAL IO BUGS</span></h3>
+          <p>
+            Bugs inside raw <code>io_uring</code> SQ/CQ barrier ordering, <code>IORING_SQ_CQ_OVERFLOW</code>, dual-CQE
+            <code>SEND_ZC</code> <code>F_NOTIF</code> buffer reclamation, or cross-core Dekker <code>SeqCst</code> sleep
+            races never execute inside <code>SimEngine</code> at all.
+          </p>
+        </div>
+        <div class="card">
+          <h3>5. Grey Failures &amp; Overload Collapse <span class="badge badge-bad">TAIL DEATH</span></h3>
+          <p>
+            Functional correctness holds, yet a degraded SSD stalling at 80 ms/op or a cancellation storm fills the
+            <code>Zombie</code> table, starves foreground health-check RPCs behind compaction, or triggers demand-paging
+            stalls at P99.9.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Our Answer: Closed-Loop Dual Proof <span class="badge badge-good">10 PILLARS</span></h3>
+          <p>
+            We pair <strong>Five Ironclad Simulator Proofs</strong> (conformance differential testing against real kernels,
+            crash replay, triple determinism canaries, planted-mutant kill gates, and anti-vacuity watermarks) with
+            <strong>Five Production Silicon Proofs</strong>.
+          </p>
+        </div>
+      </div>
+
+      <div class="svg-diagram">
+        <svg viewBox="0 0 1000 265" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Closed-loop verification architecture connecting SimEngine, Real Linux Kernel, and Planted Mutants">
+          <defs>
+            <style>
+              .vp-sim { fill: rgba(188, 140, 255, 0.12); stroke: #bc8cff; stroke-width: 1.6; rx: 8; }
+              .vp-krn { fill: rgba(63, 185, 80, 0.12); stroke: #3fb950; stroke-width: 1.6; rx: 8; }
+              .vp-orc { fill: #161d27; stroke: #58a6ff; stroke-width: 1.8; rx: 8; }
+              .vp-mut { fill: rgba(248, 81, 73, 0.11); stroke: #f85149; stroke-width: 1.6; rx: 8; }
+              .vt-h { font: 700 12.5px ui-monospace, monospace; fill: #e6edf3; }
+              .vt-b { font: 11px ui-sans-serif, sans-serif; fill: #9198a1; }
+              .vt-tag { font: 700 10.5px ui-monospace, monospace; fill: #58a6ff; }
+              .vl { stroke: #58a6ff; stroke-width: 1.6; fill: none; stroke-dasharray: 5 3; }
+              @media (prefers-color-scheme: light) {
+                .vp-orc { fill: #ffffff; stroke: #0969da; }
+                .vt-h { fill: #0f172a; }
+                .vt-b { fill: #475569; }
+                .vt-tag { fill: #0969da; }
+              }
+            </style>
+          </defs>
+
+          <rect class="vp-sim" x="18" y="20" width="295" height="104"/>
+          <text class="vt-h" x="34" y="44">Part I · SimEngine (44.3 Mev/s)</text>
+          <text class="vt-b" x="34" y="64">Dual-Arena ASLR Canary · Cross-ISA Digest</text>
+          <text class="vt-b" x="34" y="81">Chaos &#8594; Heal Liveness · Wait-Graph Cycles</text>
+          <text class="vt-b" x="34" y="98">Exhaustive DPOR Schedule Tree-Walk</text>
+
+          <rect class="vp-mut" x="18" y="144" width="295" height="102"/>
+          <text class="vt-h" x="34" y="168">Nemesis Mutant Gauntlet</text>
+          <text class="vt-b" x="34" y="188">8 Planted Storage/Net/Split-Brain Bugs</text>
+          <text class="vt-b" x="34" y="205">CI Gate: SwarmRunner MUST kill 8/8 mutants</text>
+          <text class="vt-b" x="34" y="222">&amp; hit 100% of Buggify / Fault Watermarks!</text>
+
+          <rect class="vp-orc" x="360" y="68" width="280" height="128"/>
+          <text class="vt-tag" x="378" y="91">CLOSED-LOOP REALITY ANCHOR</text>
+          <text class="vt-h" x="378" y="112">Twin-Backend Conformance</text>
+          <text class="vt-b" x="378" y="133">Runs identical randomized I/O &amp; crash</text>
+          <text class="vt-b" x="378" y="150">traces against BOTH SimEngine AND</text>
+          <text class="vt-b" x="378" y="167">live QEMU Linux 6.1–7.3 + ext4/xfs!</text>
+          <text class="vt-b" x="378" y="184">Every real kernel outcome &#8712; Sim model.</text>
+
+          <rect class="vp-krn" x="687" y="20" width="295" height="104"/>
+          <text class="vt-h" x="703" y="44">Part II · Live Silicon &amp; QEMU VMs</text>
+          <text class="vt-b" x="703" y="64">1M ASYNC_CANCEL + 0xDE DMA Poisoning</text>
+          <text class="vt-b" x="703" y="81">Forced Kernel Tiers 1/2/3 + CQ Overflow</text>
+          <text class="vt-b" x="703" y="98">x86_64 &amp; Weak-Memory aarch64 SMP Torture</text>
+
+          <rect class="vp-krn" x="687" y="144" width="295" height="102"/>
+          <text class="vt-h" x="703" y="168">Production Conservation &amp; PMU</text>
+          <text class="vt-b" x="703" y="188">page_fault_counts() == 0 Hard Assertion</text>
+          <text class="vt-b" x="703" y="205">100% Lease / FD / Task Conservation</text>
+          <text class="vt-b" x="703" y="222">microscope IPC, Syscall &amp; Snapshot Gates</text>
+
+          <path class="vl" d="M 313 72 L 360 112"/>
+          <path class="vl" d="M 313 195 L 360 154"/>
+          <path class="vl" d="M 640 112 L 687 72"/>
+          <path class="vl" d="M 640 154 L 687 195"/>
+        </svg>
+      </div>
+
+      <h3>14.2 Part I — Five Engineering Proofs That <code>SimEngine</code> Is Ironclad</h3>
+
+      <h4>Proof S1: Twin-Execution Kernel Conformance &amp; Physical Crash Cross-Validation ("Reality Anchoring")</h4>
+      <p>
+        We never trust our imagination about how Linux filesystems, TCP sockets, or NVMe drives behave—we <strong>test
+        <code>SimEngine</code>'s transition rules directly against real Linux kernels in CI</strong>:
+      </p>
+      <ul>
+        <li><strong>Behavioral Subset Inclusion:</strong> Randomized conformance traces (concurrent opens, renames, unlinks, partial reads/writes, socket half-closes, RSTs, unaligned <code>O_DIRECT</code>, <code>RESOLVE_BENEATH</code> symlink/<code>..</code> traversals, and deadline cancellations) execute against live <code>LinuxUring</code> (across Tiers 1, 2, and 3) and against <code>SimEngine</code>. Any <code>Errno</code> or byte-state observed on Linux 6.1–7.3 that <code>SimEngine</code> cannot produce fails CI immediately, forcing us to widen the simulator's state space to match reality.</li>
+        <li><strong>Filesystem Crash-Durability Calibration in QEMU:</strong> In <code>scripts/qemu_matrix.py</code>, a dedicated crash-oracle test writes files/WAL segments on real <code>ext4</code> and <code>xfs</code> mounts without <code>fsync</code> (or without parent <code>DirFd</code> <code>fsync</code> after <code>openat2(O_CREAT)</code> / <code>renameat</code>), triggers an instant ungraceful VM reset, remounts, and verifies that <code>SimStorage</code>'s volatile-write &amp; volatile-dentry loss model strictly encompasses every post-crash disk state real Linux filesystems produce.</li>
+        <li><strong>Mandatory Hostile Normal-Case Perturbations:</strong> Even when network/disk fault rates are set to <code>0%</code>, <code>SimEngine</code> continuously exercises <em>legal</em> adversarial OS behaviors: splitting single TCP <code>send(N)</code> calls into <code>1..N</code> byte stream chunks, coalescing back-to-back sends, completing concurrent unlinked disk reads out-of-order, and jittering cross-shard SPSC delivery between <code>40 ns</code> and <code>250 &mu;s</code>.</li>
+      </ul>
+
+      <h4>Proof S2: Triple Determinism Sanctity Gates (Zero Sneaky Backdoors)</h4>
+      <ul>
+        <li><strong>Gate A — Dual-Arena ASLR Canary:</strong> Every CI test run executes a sample of seeds twice inside the same process using two independent <code>MemoryMap</code> regions mapped at different virtual base addresses (with intentionally different internal padding offsets) and asserts <strong>bit-for-bit equality of the entire serialized <code>Tracer</code> ring buffer and final cluster digest</strong>. If any code in <code>rcore</code> or user workloads branches on, hashes, or logs a raw memory address (<code>ptr.addr()</code>), this gate catches it on the first commit.</li>
+        <li><strong>Gate B — Cross-Architecture Seed Equivalence (<code>x86_64 == aarch64 == wasm32</code>):</strong> Because <code>rcore::rt</code> uses pure integer <code>vruntime</code> scheduling (zero floating-point drift), endian-explicit codecs, and portable <code>Xoshiro256++</code> / <code>ChaCha8Rng</code> streams, CI asserts that seed <code>S</code> produces the <strong>exact same 64-bit state hash on <code>x86_64</code> and <code>aarch64</code> QEMU</strong>—guaranteeing a failure discovered on a cloud Arm64 fleet replays identically on an engineer's x86 laptop!</li>
+        <li><strong>Gate C — Automated Fault-Schedule Shrinking:</strong> When seed <code>S</code> fails after 400,000 events, <code>SimEngine</code> records the sparse vector of injected fault decisions and binary-searches (delta-debugs) disabled fault subsets, automatically reducing a 10-second multi-node storm into a minimal human-readable ~20-event causal trace.</li>
+      </ul>
+
+      <h4>Proof S3: The "Nemesis Gauntlet" — Mutation Testing the Simulator Itself</h4>
+      <p>
+        How do we <em>prove</em> our fault injectors actually have teeth? Just as compiler suites test warning flags on
+        known-bad programs, <code>tests/sim_nemesis_gauntlet.rs</code> maintains <strong>8 deliberately sabotaged protocol
+        mutants</strong> representing the deadliest real-world distributed and storage bugs. <strong>CI fails if
+        <code>SwarmRunner</code> fails to catch any of the 8 mutants within 500 seeds</strong>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 26%;">Planted Mutant Bug</th>
+            <th style="width: 37%;">Subtle Flaw Introduced</th>
+            <th style="width: 37%;"><code>SimEngine</code> Mechanism Verified to Catch It</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>M1. Unsynced Parent <code>DirFd</code></strong></td>
+            <td>Calls <code>fsync(wal_fd)</code> after <code>openat2(O_CREAT)</code> / <code>renameat</code>, omitting <code>fsync(dir_fd)</code>.</td>
+            <td><code>SimStorage</code> volatile dentry table drops newly created/renamed file entry on power-loss crash.</td>
+          </tr>
+          <tr>
+            <td><strong>M2. Torn-Sector Checksum Blindness</strong></td>
+            <td>Writes a 4 KiB WAL block checking only a header magic word instead of full-payload CRC/hash.</td>
+            <td><code>SimStorage</code> writes sectors <code>0..3</code> (2 KiB) and leaves sectors <code>4..7</code> stale on mid-write crash.</td>
+          </tr>
+          <tr>
+            <td><strong>M3. Misdirected / Phantom Write</strong></td>
+            <td>Checksums block payload without embedding expected <code>(file_id, block_offset, epoch)</code> in the header.</td>
+            <td><code>SimStorage</code> misdirected-write injector lands valid bytes at the wrong LBA or drops an overwrite silently.</td>
+          </tr>
+          <tr>
+            <td><strong>M4. TCP Message-Boundary Assumption</strong></td>
+            <td>Assumes one client <code>send(frame)</code> arrives in a single server <code>recv_some</code> call.</td>
+            <td><code>SimNet</code> stream-slicer fragments 128-byte frames into <code>1 B + 7 B + 120 B</code> and coalesces adjacent frames.</td>
+          </tr>
+          <tr>
+            <td><strong>M5. Unchecked Short Write</strong></td>
+            <td>Calls low-level <code>write_some</code> / <code>send_some</code> assuming all <code>len</code> bytes transferred on <code>Ok(n)</code>.</td>
+            <td><code>SimEngine</code> short-transfer Buggify hook returns partial byte counts on healthy descriptors.</td>
+          </tr>
+          <tr>
+            <td><strong>M6. Asymmetric Split-Brain Lease</strong></td>
+            <td>Leader assumes bidirectional connectivity + synchronized wall clocks for lease validity (<code>A&rarr;B</code> drops, <code>C&rarr;A</code> lives).</td>
+            <td><code>SimNet</code> asymmetric partition matrix + <code>SimClock</code> bounded monotonic rate skew per node.</td>
+          </tr>
+          <tr>
+            <td><strong>M7. Out-of-Order NVMe Reordering</strong></td>
+            <td>Issues <code>write(data)</code> and <code>write(commit_header)</code> concurrently without waiting for barrier/<code>fsync</code>.</td>
+            <td><code>SimStorage</code> persists <code>commit_header</code> before <code>data</code> and crashes in between.</td>
+          </tr>
+          <tr>
+            <td><strong>M8. Cross-Shard Stale Handle ABA</strong></td>
+            <td>Sends raw index instead of generational <code>SlotKey</code> over <code>SmpMesh</code> while local connection closes &amp; reopens.</td>
+            <td><code>SimSmp</code> delays cross-core message delivery by <code>200 &mu;s</code> across local slot churn.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h4>Proof S4: Anti-Vacuity Watermarks &amp; Two-Phase Safety + Liveness Campaigns</h4>
+      <ul>
+        <li><strong>Two-Phase Execution (TigerBeetle Liveness Discipline):</strong> Every seed divides virtual time into (1) an adversarial <strong>Chaos Phase</strong> (injecting crashes, partitions, bitrot, and SPSC stalls while asserting <em>Safety</em> invariants on every state transition) followed by (2) a clean <strong>Heal &amp; Converge Phase</strong> (repairing network links and booting crashed nodes while asserting <em>Liveness</em>: all replicas must converge to identical committed state and drain client queues within bounded virtual seconds).</li>
+        <li><strong>Mandatory Telemetry Watermarks:</strong> A Swarm campaign fails loud if <code>committed_requests == 0</code>, if any configured fault type recorded <code>0</code> activations, or if any registered <code>ctx.buggify("site")</code> branch had <code>0%</code> hit rate across the seed batch. Deadlocked or over-throttled simulations can never masquerade as passing tests.</li>
+      </ul>
+
+      <h4>Proof S5: Exhaustive Schedule Enumeration Mode (Bounded Model Checking)</h4>
+      <p>
+        For small, critical runtime protocols (e.g., 2 shards, 3 tasks, <code>Semaphore</code> timeout vs. permit release, or <code>InFlightTable</code>
+        cancel vs. CQE race), <code>SimEngine</code> provides a deterministic <strong>DFS Schedule Explorer</strong> that systematically forks decision
+        choices rather than sampling randomly—mathematically proving correctness across <em>100% of reachable interleavings</em>.
+      </p>
+
+      <!-- ================================================================== -->
+      <h3>14.3 Part II — Five Engineering Proofs That Production Silicon &amp; Kernel Code Is Bulletproof</h3>
+
+      <h4>Proof P1: Adversarial Live-Kernel Torture &amp; Immediate DMA Poisoning</h4>
+      <p>
+        To battle-test the exact <code>LinuxUring</code> code that <code>SimEngine</code> swaps out, <code>tests/uring_torture_suite.rs</code> hammers live
+        kernels across all QEMU VMs (<code>6.1</code>..<code>7.3</code>, <code>x86_64</code> &amp; <code>aarch64</code>) and all 3 forced <code>KernelCapMask</code> tiers:
+      </p>
+      <ul>
+        <li><strong>1,000,000 Live <code>ASYNC_CANCEL</code> Races + <code>0xDE</code> Byte Poisoning:</strong> Submits continuous loopback TCP, pipe, and <code>O_DIRECT</code> file reads/writes while cancelling futures at randomized nanosecond offsets (<code>0..50 &mu;s</code>) that collide directly with kernel softirq/NVMe completion windows. The instant an <code>IoBuf</code> returns to <code>IoPool</code>, test hooks overwrite every byte with <code>0xDE</code> (and under Miri, <code>miri_mark_uninit</code>)—if <code>Zombie</code> tracking ever released a buffer 1 nanosecond before the kernel's final DMA write or <code>SEND_ZC</code> <code>IORING_CQE_F_NOTIF</code>, either kernel memory checks or canary checksums detonate immediately!</li>
+        <li><strong>Forced Ring Saturation &amp; Signal Storms:</strong> Intentionally overflows the CQ (<code>IORING_SQ_CQ_OVERFLOW</code>), fills the SQ to <code>FullError</code>, exhausts fixed-file slots (<code>-ENFILE</code>), fills bounded <code>tmpfs</code> mounts (<code>-ENOSPC</code>), and bombards threads with <code>EINTR</code>-inducing signals during <code>io_uring_enter</code>.</li>
+      </ul>
+
+      <h4>Proof P2: Weak-Memory Formal &amp; Hardware Verification of Cross-Shard Atomics</h4>
+      <p>
+        Only two runtime paths use cross-thread atomics: <code>SmpRing</code> (<code>Acquire</code>/<code>Release</code>) and the Dekker <code>SLEEPING</code>/<code>AWAKE</code>
+        wakeup handshake (<code>SeqCst</code>). Both are verified under (1) <strong>Miri weak-memory concurrency exploration</strong> (<code>-Zmiri-many-seeds</code>
+        under Stacked &amp; Tree Borrows, catching missing C++20 <code>SeqCst</code> fences that <code>x86_64</code> TSO hides!) and (2) <strong>real multi-vCPU
+        <code>aarch64</code> QEMU stress runs</strong> where weak Armv8/v9 load/store reordering is physically active.
+      </p>
+
+      <h4>Proof P3: Strict Resource Conservation Laws &amp; Zero-Page-Fault Hard Assertions</h4>
+      <ul>
+        <li><strong>Zero Steady-State Page Faults:</strong> Every integration test and benchmark snapshots <code>rcore::page_fault_counts()</code> after startup <code>MemoryMap</code> pre-faulting and asserts <code>delta_minor == 0 &amp;&amp; delta_major == 0</code> after millions of operations.</li>
+        <li><strong>Exact Shutdown Conservation Equations:</strong> When a <code>Runtime</code> drains via <code>Gate::close().await</code>, we assert exact accounting conservation on every shard: <code>io_pool.available() == io_pool.capacity()</code>, <code>inflight_table.len() == 0</code>, <code>zombie_ops == 0</code>, <code>task_pool.in_use() == 0</code>, <code>open_direct_fds == 0</code>, and <code>foreign_leases_in_flight == 0</code>. Not a single byte, slot, or descriptor can leak silently.</li>
+      </ul>
+
+      <h4>Proof P4: Grey-Failure, Slow-Disk &amp; Overload Backpressure Soak</h4>
+      <p>
+        Production outages rarely come from clean crashes—they come from <strong>grey failures</strong> (an NVMe SSD stalling for 80 ms per
+        read or a 20&times; connection burst). Our soak suite injects artificial per-op I/O delays and connection floods over
+        live <code>LinuxUring</code> to prove that: (1) <code>Semaphore</code> + <code>FullError</code> shed excess load cleanly without OOM or panics,
+        (2) <code>DiskIoScheduler</code> prevents bulk compaction writes from blowing foreground RPC P99 latency, and (3) <code>Zombie</code>
+        cancellation storms stay strictly bounded within <code>IoPool</code> capacity.
+      </p>
+
+      <h4>Proof P5: Continuous <code>microscope</code> PMU, Syscall &amp; Live Snapshot Auditing</h4>
+      <p>
+        Every release milestone is audited under <code>microscope</code> (<code>record</code> + <code>report --tree --disassemble</code> + <code>--snapshots</code>) to
+        verify: (1) zero unexpected blocking syscalls (<code>futex</code>, <code>read</code>, <code>mmap</code>, <code>brk</code>) on reactor threads, (2) expected IPC
+        and retired-instruction counts on hot loops, and (3) 100% fidelity of <code>microscope</code>'s live out-of-process decoding of
+        <code>__RCORE_DEBUG_ROOT</code> task wait states under peak load.
+      </p>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="decisions">
+      <h2>15. Settled Architectural Decisions Record (Locked for Phase 5)</h2>
+      <div class="callout callout-done">
+        <div class="callout-title">Approved Design Choices Going Into Implementation</div>
+        <ol style="margin-bottom:0;">
+          <li>
+            <strong>Phased Rollout with Day-One Multi-Shard Types:</strong>
+            Phase 5 (<code>5.1–5.5</code>) builds multi-shard <code>ShardCtx</code> / <code>ForeignLease</code> / <code>SmpMesh</code> contracts, full <code>M &times; K</code>
+            multi-core <code>SimCluster</code>, and complete single-core <code>LinuxUring</code>; Phase 6 (<code>6.1–6.3</code>) layers <code>clone3</code> OS threads,
+            hybrid <code>TopologyMap</code>, and hardware SPSC rings underneath with zero public API churn.
+          </li>
+          <li>
+            <strong>Dual Zero-Heap Task Allocation (Zero Proc-Macros):</strong>
+            <code>ShardCtx::spawn</code> provides ergonomic size-classed inline slabs (<code>const { assert!(size_of::&lt;F&gt;() &lt;= MAX) }</code>),
+            complemented by <code>Arena::carve_task_pool::&lt;F&gt;(cap)</code> for high-density homogeneous connection/request state machines.
+          </li>
+          <li>
+            <strong>Progressive 3-Tier Linux <code>io_uring</code> Probing (No Pre-<code>io_uring</code> Legacy Fallback):</strong>
+            <code>LinuxUring</code> dynamically probes and activates the highest supported kernel tier (<code>Tier 1</code> 6.12–7.3+ zero-mmap /
+            incremental pbufs &rarr; <code>Tier 2</code> 6.1+ <code>SINGLE_ISSUER | DEFER_TASKRUN</code> &rarr; <code>Tier 3</code> 5.10/5.15 baseline <code>io_uring</code>),
+            while returning an explicit <code>UnsupportedKernel</code> error on ancient kernels lacking <code>io_uring</code>.
+          </li>
+          <li>
+            <strong>Deadline-First Cancellation Without <code>select!</code> Macros:</strong>
+            Every async I/O and synchronization primitive takes <code>Option&lt;Deadline&gt;</code> backed by the shard's <code>12 ns</code> <code>TimerWheel</code>
+            and <code>Zombie</code> <code>Lease</code> safety, paired with a plain <code>race(a, b)</code> function—keeping control flow explicit and macro-free.
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="references">
+      <h2>16. External Sources &amp; Primary Technical References</h2>
+      <ol class="ref-list">
+        <li><a href="https://github.com/scylladb/seastar" target="_blank" rel="noopener">Seastar C++ Framework Source &amp; Architecture (scylladb/seastar)</a></li>
+        <li><a href="https://docs.seastar.io/master/tutorial.html" target="_blank" rel="noopener">Seastar Official Tutorial: Shards, Futures, SMP, Semaphores &amp; Gates</a></li>
+        <li><a href="https://www.scylladb.com/2016/04/14/io-scheduler-1/" target="_blank" rel="noopener">Glauber Costa — ScyllaDB / Seastar Userspace Disk I/O Scheduler</a></li>
+        <li><a href="https://www.scylladb.com/2020/03/26/avi-kivity-at-core-c-2019/" target="_blank" rel="noopener">Avi Kivity — Designing Seastar: Share-Nothing Multi-Core Servers</a></li>
+        <li><a href="https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md" target="_blank" rel="noopener">TigerBeetle — TigerStyle Engineering &amp; Safety Methodology</a></li>
+        <li><a href="https://docs.tigerbeetle.com/about/vopr/" target="_blank" rel="noopener">TigerBeetle Docs — The VOPR Deterministic Simulator &amp; Fault Model</a></li>
+        <li><a href="https://tigerbeetle.com/blog/2023-07-06-simulation-testing-for-liveness/" target="_blank" rel="noopener">TigerBeetle Blog — Deterministic Simulation Testing for Liveness</a></li>
+        <li><a href="https://www.foundationdb.org/files/fdb-paper.pdf" target="_blank" rel="noopener">Zhou et al. (SIGMOD 2021) — FoundationDB: A Distributed Unbundled Transactional KV Store</a></li>
+        <li><a href="https://apple.github.io/foundationdb/testing.html" target="_blank" rel="noopener">FoundationDB Documentation — Deterministic Simulation &amp; Buggify</a></li>
+        <li><a href="https://tokio.rs/blog/2019-10-scheduler" target="_blank" rel="noopener">Carl Lerche — Making the Tokio Scheduler 10x Faster (Work-Stealing &amp; LIFO Slot)</a></li>
+        <li><a href="https://tokio.rs/blog/2020-04-preemption" target="_blank" rel="noopener">Tokio Blog — Reducing Tail Latencies with Automatic Cooperative Task Yielding</a></li>
+        <li><a href="https://go.dev/src/runtime/proc.go" target="_blank" rel="noopener">Go Standard Library — GMP Scheduler Design &amp; Implementation (runtime/proc.go)</a></li>
+        <li><a href="https://go.dev/design/24543-non-cooperative-preemption" target="_blank" rel="noopener">Austin Clements — Go Proposal: Non-Cooperative Goroutine Preemption via Signals</a></li>
+        <li><a href="https://without.boats/blog/io-uring/" target="_blank" rel="noopener">Without Boats — Notes on io-uring &amp; Rust Async Cancellation Soundness</a></li>
+        <li><a href="https://sunshowers.io/posts/cancelling-async-rust/" target="_blank" rel="noopener">Rain — Cancelling Async Rust: Cancel Safety vs. Cancel Correctness</a></li>
+        <li><a href="https://man7.org/linux/man-pages/man2/io_uring_setup.2.html" target="_blank" rel="noopener">Linux Manual Pages — io_uring_setup(2): SINGLE_ISSUER, DEFER_TASKRUN, NO_MMAP, NO_SQARRAY</a></li>
+        <li><a href="https://kernel.dk/io_uring.pdf" target="_blank" rel="noopener">Jens Axboe — Efficient IO with io_uring</a></li>
+        <li><a href="https://docs.kernel.org/networking/iou-zcrx.html" target="_blank" rel="noopener">Linux Kernel Documentation — io_uring Zero-Copy Rx (iou-zcrx)</a></li>
+        <li><a href="https://learn.microsoft.com/en-us/windows/win32/api/ioringapi/" target="_blank" rel="noopener">Microsoft Learn — Windows IoRing API (ioringapi.h) &amp; IOCP Architecture</a></li>
+        <li><a href="https://wasi.dev/" target="_blank" rel="noopener">Bytecode Alliance — WebAssembly System Interface (WASI 0.3 Native Async Component Model)</a></li>
+        <li><a href="https://www.datadoghq.com/blog/engineering/introducing-glommio/" target="_blank" rel="noopener">Datadog Engineering — Introducing Glommio: Thread-per-Core Rust on io_uring</a></li>
+        <li><a href="https://embassy.dev/book/" target="_blank" rel="noopener">Embassy Book — Static Arena/Pool Zero-Heap Executor for no_std Rust</a></li>
+        <li><a href="https://agroce.github.io/issta12.pdf" target="_blank" rel="noopener">Groce et al. (ISSTA 2012) — Swarm Testing</a></li>
+      </ol>
+    </section>
+
+    <footer>
+      <span><code>rcore</code> · Phase 5 Runtime Research &amp; Architecture Specification</span>
+      <span>Self-contained HTML · Empirical Data Verified on Linux 7.2.11 / Zen 5</span>
+    </footer>
+  </main>
+</div>
+</body>
+</html>
