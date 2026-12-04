@@ -528,6 +528,7 @@
         <li><a href="#exp-multicore">6B. Multi-Core CAS vs. SPSC Mesh</a></li>
         <li><a href="#exp-wakeup">6C. Sleeping-Shard Wakeup Shootout</a></li>
         <li><a href="#exp-dst">6D. Slab Tasks &amp; Microscope DST Proof</a></li>
+        <li><a href="#exp-preflight">6E. Pre-Flight Limits, Miri &amp; QEMU Probes</a></li>
       </ul>
       <div class="toc-section">4 · Go-Forward Architecture</div>
       <ul>
@@ -1580,6 +1581,53 @@
         2,000,000 events! Across 12 cores running independent seeds in parallel, a single developer workstation can execute
         <strong>&gt;500,000,000 deterministic cluster events per second</strong>.
       </div>
+
+      <!-- Experiment 6E -->
+      <h3 id="exp-preflight">6E. Pre-Flight Infrastructure, <code>RLIMIT_MEMLOCK</code> &amp; Miri Self-Referential Probes</h3>
+      <p>
+        Before locking the final implementation blueprint, we audited host process limits, <code>qemu_matrix.py</code>
+        guest environments, and Miri aliasing rules with targeted verification probes:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 26%;">Pre-Flight Probe</th>
+            <th style="width: 34%;">Empirical Result</th>
+            <th style="width: 40%;">Design Incorporation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Host &amp; UID-1000 <code>RLIMIT_MEMLOCK</code></strong><br>(<code>8,388,608 B</code> = 8 MiB hard cap)</td>
+            <td>
+              Independent per-ring <code>IORING_REGISTER_BUFFERS</code> &gt; 8 MiB fails with <code>-ENOMEM</code> (<code>-12</code>).<br>
+              <strong><code>IORING_REGISTER_CLONE_BUFFERS</code>: <code>12/12</code> rings succeeded</strong> (48 MiB logical over 4 MiB physical!).<br>
+              <strong><code>IORING_REGISTER_PBUF_RING</code>: <code>64/64</code> succeeded</strong> (0 memlock charge).
+            </td>
+            <td>
+              <code>LinuxUring</code> uses <code>CLONE_BUFFERS</code> across shard rings sharing a node <code>MemoryMap</code>, and falls back seamlessly from <code>READ_FIXED</code>/<code>WRITE_FIXED</code> to standard pointer <code>READ</code>/<code>WRITE</code> over the exact same <code>IoBuf</code> <code>Lease</code> when <code>RLIMIT_MEMLOCK</code> is exceeded.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Miri Self-Referential <code>!Unpin</code> Task Slot</strong><br>(<code>-Zmiri-strict-provenance</code>)</td>
+            <td>
+              <strong>100% Pass</strong> under both <strong>Stacked Borrows</strong> and <strong>Tree Borrows</strong> (including mid-suspension cancellation drop while holding interior stack-frame references across <code>.await</code>).
+            </td>
+            <td>
+              Validates wrapping erased <code>[MaybeUninit&lt;u8&gt;; N]</code> task storage inside <code>UnsafeCell</code> without ever materializing intermediate <code>&amp;mut [MaybeUninit&lt;u8&gt;]</code> slices while a future is pinned.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>QEMU User-Mode vs. System VMs</strong><br>(<code>scripts/qemu_matrix.py</code>)</td>
+            <td>
+              <code>qemu-x86_64</code> / <code>qemu-aarch64</code> user-mode returns <code>-ENOSYS</code> (<code>-38</code>) on <code>io_uring_setup</code>; full-system VMs leave <code>lo</code> down, mount <code>/tmp</code> on <code>rootfs</code>, and boot x86 with <code>-smp 1</code>.
+            </td>
+            <td>
+              Run pure <code>sim_suite</code> everywhere (Miri + <code>qemu-user</code> + VMs); run <code>uring_suite</code> in full-system VMs with <code>lo</code> brought up, <code>tmpfs</code>/loop storage mounted for <code>O_DIRECT</code>, and <code>-smp 4</code> enabled in Phase 6.
+            </td>
+          </tr>
+        </tbody>
+      </table>
     </section>
 
     <!-- ================================================================== -->
@@ -2177,7 +2225,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
             <h4>What We Are Building</h4>
             <ul>
               <li><strong>Inductive 6-Level Bitmask Event Wheel:</strong> <code>O(1)</code> arena-backed discrete-event timeline preserving exact <code>(at_ns, monotonic_seq)</code> FIFO ordering without heap sifts (<code>44+ Mev/s</code>).</li>
-              <li><strong><code>SimCluster</code> (<code>M</code> Nodes &times; <code>K</code> Shards):</strong> Multiplexes an entire multi-node, multi-core topology on 1 OS thread from a <code>Seed</code>, driving each shard's <code>ShardCtx</code>, simulated <code>SmpMesh</code> (injecting <code>40 ns..250 &mu;s</code> core-to-core skew &amp; ring-full backpressure), and virtual clock drift.</li>
+              <li><strong><code>SimCluster</code> (<code>M</code> Nodes &times; <code>K</code> Shards) &amp; Hard Power-Cord-Pull Crashes:</strong> Multiplexes an entire multi-node, multi-core topology on 1 OS thread from a <code>Seed</code>, isolating each virtual node inside its own <code>Scratch</code>/<code>Arena</code> region so <code>crash_node(id)</code> uses <code>mem::forget</code> + <code>Scratch::scope</code> rewind—ensuring Rust <code>Drop</code> destructors <em>never</em> execute during a simulated power outage (matching real hardware power cuts while still passing Miri leak checks!).</li>
               <li><strong>Hostile <code>SimNet</code> &amp; <code>SimStorage</code>:</strong> Asymmetric/symmetric partitions, packet drop/delay/reorder, TCP byte-stream coalescing &amp; 1-byte splitting, RSTs; separate volatile vs. durable disk/dentry layers modeling power-loss un-<code>fsync</code>ed write/dentry loss, 512B torn sectors, bitrot, misdirected reads/writes, <code>EIO</code>, and <code>ENOSPC</code>.</li>
               <li><strong><code>ctx.buggify()</code>, Deadlock Detector &amp; Shrinker:</strong> Seeded production chaos hooks, automatic wait-graph cycle printer on cluster stall, Dual-Arena ASLR Canary, and automated fault-schedule delta-debugging shrinker.</li>
             </ul>
@@ -2211,7 +2259,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
             <h4>What We Are Building</h4>
             <ul>
               <li><strong>Zero-Libc <code>uring.rs</code> (<code>x86_64</code> &amp; <code>aarch64</code>):</strong> Raw <code>io_uring_setup</code>, <code>io_uring_enter</code>, and <code>io_uring_register</code> syscalls with compile-time layout assertions against Linux UAPI structs.</li>
-              <li><strong>Progressive 3-Tier Prober + <code>KernelCapMask</code>:</strong> Auto-selects Tier 1 (6.12–7.3+ <code>NO_MMAP | NO_SQARRAY | IOU_PBUF_RING_INC | min_wait_usec</code>), Tier 2 (6.1+ <code>SINGLE_ISSUER | DEFER_TASKRUN | multishot | MSG_RING</code>), or Tier 3 (5.10/5.15 baseline single-shot + <code>eventfd</code>), plus a test-configurable <code>KernelCapMask</code> to force lower tiers on modern hosts.</li>
+              <li><strong>Progressive 3-Tier Prober, <code>CLONE_BUFFERS</code> &amp; Memlock Fallback:</strong> Auto-selects Tier 1 (6.12–7.3+ <code>NO_MMAP | NO_SQARRAY | IOU_PBUF_RING_INC | min_wait_usec</code>), Tier 2 (6.1+ <code>SINGLE_ISSUER | DEFER_TASKRUN | multishot | MSG_RING</code>), or Tier 3 (5.10/5.15 baseline single-shot + <code>eventfd</code>), shares locked buffer registrations via <code>IORING_REGISTER_CLONE_BUFFERS</code> with transparent unpinned fallback on <code>ENOMEM</code> (<code>RLIMIT_MEMLOCK</code>), and exposes <code>KernelCapMask</code> for testing; updates QEMU VM init scripts to bring <code>lo</code> up and mount <code>tmpfs</code>/loop storage.</li>
               <li><strong>Full Disk &amp; Net Op Coverage:</strong> <code>openat2</code>, <code>statx</code>, <code>fallocate</code>, <code>ftruncate</code>, fixed/aligned <code>read</code>/<code>write</code>, <code>fsync</code>/<code>fdatasync</code>, <code>close</code>, <code>socket</code>, <code>bind</code>, <code>listen</code>, multishot/single-shot <code>accept</code> &amp; <code>recv</code>, <code>send</code>/<code>SEND_ZC</code>, and <code>ASYNC_CANCEL</code>, plus lossless <code>IORING_SQ_CQ_OVERFLOW</code> recovery.</li>
               <li><strong>Calibrated <code>DiskIoScheduler</code>:</strong> Ticket-based IOPS &amp; byte-bandwidth fair queue isolating foreground reads/WAL syncs from background bulk I/O before SQE dispatch.</li>
             </ul>
@@ -2245,7 +2293,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
             <h4>What We Are Building</h4>
             <ul>
               <li><strong>Twin-Execution Conformance Suite:</strong> Generic protocol &amp; filesystem test state machines instantiated identically over <code>LinuxUring</code> (Tiers 1–3) and <code>SimEngine</code>, verifying identical error codes, partial-transfer handling, directory confinement, and deadline semantics.</li>
-              <li><strong><code>microscope</code> Introspection &amp; Latency Benchmark Suite:</strong> End-to-end echo/RPC/WAL microbenchmarks measuring P50/P99/P99.9 latency, retired instructions, IPC, and verifying external decoding of <code>__RCORE_DEBUG_ROOT</code>.</li>
+              <li><strong><code>just profile</code> Recipe &amp; <code>microscope</code> Suite:</strong> Adds an optimized <code>profiling</code> build configuration (<code>opt-level = 3</code>, LTO, <code>debug = true</code>, <code>strip = false</code>, frame pointers, and ELF build-id, while keeping production <code>release</code> stripped) for end-to-end echo/RPC/WAL P50/P99/P99.9 benchmarks, IPC/PMU auditing, and external <code>__RCORE_DEBUG_ROOT</code> wait-table verification.</li>
             </ul>
             <h4>Why Close Phase 5 Here</h4>
             <p>
@@ -2610,6 +2658,23 @@ async fn handle_rpc_conn&lt;'a&gt;(
             <strong>Deadline-First Cancellation Without <code>select!</code> Macros:</strong>
             Every async I/O and synchronization primitive takes <code>Option&lt;Deadline&gt;</code> backed by the shard's <code>12 ns</code> <code>TimerWheel</code>
             and <code>Zombie</code> <code>Lease</code> safety, paired with a plain <code>race(a, b)</code> function—keeping control flow explicit and macro-free.
+          </li>
+          <li>
+            <strong>Dedicated <code>profiling</code> Build Mode for <code>microscope</code> (Stripped <code>release</code> Preserved):</strong>
+            Production <code>release</code> binaries remain stripped with <code>--build-id=none</code>, while a dedicated optimized <code>profiling</code>
+            configuration / <code>just profile</code> recipe retains DWARF symbols, frame pointers, and ELF build-id so <code>microscope</code> has full
+            source-line symbolization and <code>__RCORE_DEBUG_ROOT</code> struct visibility.
+          </li>
+          <li>
+            <strong>True Hardware Power-Cord-Pull Crash Simulation (No <code>Drop</code> on Crash):</strong>
+            Each virtual node in <code>SimCluster</code> runs inside an isolated <code>Scratch</code>/<code>Arena</code> partition; <code>crash_node</code>
+            <code>mem::forget</code>s live tasks/handles and resets the node's <code>Scratch</code> scope on reboot so cleanup destructors never falsely
+            execute during a simulated power cut, while graceful shutdown runs full <code>Gate</code>/<code>Drop</code> conservation checks.
+          </li>
+          <li>
+            <strong>Explicit Process Entrypoint &amp; Bootstrap (No <code>#[rcore::main]</code> Magic):</strong>
+            <code>rcore::entry!(main)</code> (<code>fn(ProcessArgs) -&gt; i32</code>) stays completely unchanged; <code>main</code> explicitly constructs
+            its <code>MemoryMap</code> and invokes <code>Runtime::run(...)</code> with zero hidden startup allocation or proc-macros.
           </li>
         </ol>
       </div>
