@@ -458,10 +458,11 @@ pub(crate) unsafe fn miri_unmap(ptr: NonNull<u8>, len: usize, align: usize) {
 pub(crate) const unsafe fn miri_mark_uninit(ptr: *mut u8, len: usize) {
     use core::mem::MaybeUninit;
 
-    const CHUNK: usize = 4096;
-    const UNINIT_PAGE: [MaybeUninit<u8>; CHUNK] = [MaybeUninit::uninit(); CHUNK];
+    const CHUNK: usize = 65_536;
+    static UNINIT_SLAB: [MaybeUninit<u8>; CHUNK] = [MaybeUninit::uninit(); CHUNK];
 
     let dst = ptr.cast::<MaybeUninit<u8>>();
+    let src = UNINIT_SLAB.as_ptr();
     let mut offset = 0usize;
 
     while offset < len {
@@ -470,9 +471,9 @@ pub(crate) const unsafe fn miri_mark_uninit(ptr: *mut u8, len: usize) {
 
         // SAFETY: `offset + step <= len` within caller's writable allocation.
         let target = unsafe { dst.add(offset) };
-        // SAFETY: `UNINIT_PAGE` and `target` do not overlap and both cover `step` bytes.
+        // SAFETY: `UNINIT_SLAB` and `target` do not overlap and both cover `step` bytes.
         unsafe {
-            core::ptr::copy_nonoverlapping(UNINIT_PAGE.as_ptr(), target, step);
+            core::ptr::copy_nonoverlapping(src, target, step);
         }
 
         offset += step;

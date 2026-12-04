@@ -76,7 +76,7 @@ impl Writer {
     }
 }
 
-fn sort_u64(samples: &mut [u64]) {
+const fn sort_u64(samples: &mut [u64]) {
     let mut i = 1usize;
     while i < samples.len() {
         let key = samples[i];
@@ -128,7 +128,7 @@ fn is_full_mode(args: &ProcessArgs) -> bool {
         return true;
     }
     for arg in args.args() {
-        if arg == b"--full" {
+        if arg == b"--full" || arg == b"--bench" {
             return true;
         }
     }
@@ -141,12 +141,25 @@ fn bench_mmap_and_tlb(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
     } else {
         4 * 1024 * 1024
     };
-    let trials = if full { 9usize } else { 2usize };
-    let lookups = if full { 1_000_000u64 } else { 16_384u64 };
+    let trials = if full { 5usize } else { 2usize };
+    let lookups = if full { 256_000u64 } else { 16_384u64 };
 
-    let mut setup_samples = [0u64; 9];
-    let mut lookup_thp = [0u64; 9];
-    let mut lookup_base = [0u64; 9];
+    let mut setup_samples = [0u64; 5];
+    let mut lookup_thp = [0u64; 5];
+    let mut lookup_base = [0u64; 5];
+
+    // Map baseline 4 KiB comparison arena once outside the timed THP setup loop.
+    let mut base_cfg = MapConfig::for_args(args);
+    base_cfg.guard = GuardPolicy::None;
+    base_cfg.huge_pages = HugePagePolicy::None;
+    base_cfg.prefault = PrefaultPolicy::PopulateWrite;
+    let mut map_4k = MemoryMap::with_config(bytes, base_cfg).map_err(|_| 17)?;
+    let words_len_4k = map_4k.capacity() / 8;
+    let mask_4k = words_len_4k - 1;
+    let words_4k = {
+        let mut arena_4k = map_4k.arena();
+        arena_4k.alloc_zeroed::<u64>(words_len_4k).map_err(|_| 19)?
+    };
 
     for t in 0..trials {
         let t0 = rcore::monotonic_nanos().map_err(|_| 10)?;
@@ -168,15 +181,11 @@ fn bench_mmap_and_tlb(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
         lookup_thp[t] = (chase_ns * 1000) / lookups; // picoseconds per lookup
         map.unmap().map_err(|_| 16)?;
 
-        let mut base_cfg = MapConfig::for_args(args);
-        base_cfg.guard = GuardPolicy::None;
-        base_cfg.huge_pages = HugePagePolicy::None;
-        base_cfg.prefault = PrefaultPolicy::PopulateWrite;
-        let mut map_4k = MemoryMap::with_config(bytes, base_cfg).map_err(|_| 17)?;
-        let chase_4k_ns = run_dependent_chase(&mut map_4k, lookups)?;
+        let chase_4k_ns = run_dependent_chase_slice(words_4k, mask_4k, lookups)?;
         lookup_base[t] = (chase_4k_ns * 1000) / lookups;
-        map_4k.unmap().map_err(|_| 18)?;
     }
+
+    map_4k.unmap().map_err(|_| 18)?;
 
     if full {
         report_hist(
@@ -210,7 +219,10 @@ fn run_dependent_chase(map: &mut MemoryMap, iters: u64) -> Result<u64, i32> {
     let mask = words_len - 1;
     let mut arena = map.arena();
     let words = arena.alloc_zeroed::<u64>(words_len).map_err(|_| 19)?;
+    run_dependent_chase_slice(words, mask, iters)
+}
 
+fn run_dependent_chase_slice(words: &[u64], mask: usize, iters: u64) -> Result<u64, i32> {
     let t0 = rcore::monotonic_nanos().map_err(|_| 20)?;
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     for _ in 0..iters {
@@ -233,11 +245,11 @@ fn bench_arena_and_scratch(args: &ProcessArgs, full: bool, out: &mut Writer) -> 
     #[cfg(not(miri))]
     let (map_size, slice_words, samples, batches, ticks_per_batch) = if full {
         (
-            64 * 1024 * 1024,
+            32 * 1024 * 1024,
             128 * 1024usize,
+            16usize,
             32usize,
-            64usize,
-            10_000u64,
+            4_000u64,
         )
     } else {
         (8 * 1024 * 1024, 128 * 1024usize, 4usize, 4usize, 250u64)
@@ -376,7 +388,7 @@ fn bench_pool_throughput(args: &ProcessArgs, full: bool, out: &mut Writer) -> Re
     let (map_bytes, pool_cap, samples, rounds) = (256 * 1024usize, 128u32, 1usize, 2u64);
     #[cfg(not(miri))]
     let (map_bytes, pool_cap, samples, rounds) = if full {
-        (4 * 1024 * 1024usize, 1024u32, 64usize, 2_000u64)
+        (4 * 1024 * 1024usize, 1024u32, 32usize, 1_000u64)
     } else {
         (4 * 1024 * 1024usize, 1024u32, 4usize, 32u64)
     };

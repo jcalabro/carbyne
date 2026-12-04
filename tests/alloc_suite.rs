@@ -216,6 +216,7 @@ fn run_prefaulted_2mb_pass(args: &ProcessArgs) -> Result<(u64, u64), i32> {
 fn test_zero_page_faults_and_root_reuse(args: &ProcessArgs) -> Result<(), i32> {
     // Warm up once (`#[inline(never)]`) so user-mode emulators (QEMU TCG) finish JIT-translating
     // the function's basic blocks before measuring page faults across 512 touched pages.
+    #[cfg(not(miri))]
     let _ = run_prefaulted_2mb_pass(args)?;
     let (minor_delta, major_delta) = run_prefaulted_2mb_pass(args)?;
     check(minor_delta <= 2, 39)?;
@@ -575,7 +576,7 @@ fn test_property_invariants(args: &ProcessArgs) -> Result<(), i32> {
 #[allow(clippy::too_many_lines)]
 fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
     #[cfg(miri)]
-    const STEPS: usize = 48;
+    const STEPS: usize = 32;
     #[cfg(not(miri))]
     const STEPS: usize = 600;
 
@@ -711,11 +712,12 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
 
 fn test_swarm_fuzzer(args: &ProcessArgs) -> Result<(), i32> {
     #[cfg(miri)]
-    const SEEDS: u64 = 6;
+    const SEEDS: u64 = 4;
     #[cfg(not(miri))]
     const SEEDS: u64 = 32;
 
-    let mut map = MemoryMap::new(128 * 1024, args).map_err(|_| 139)?;
+    let map_size = if cfg!(miri) { 64 * 1024 } else { 128 * 1024 };
+    let mut map = MemoryMap::new(map_size, args).map_err(|_| 139)?;
 
     for s in 0..SEEDS {
         let seed = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(s + 1);

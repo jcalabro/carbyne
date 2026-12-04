@@ -75,7 +75,7 @@ fn push_padded(buf: &mut ByteBuf<'_>, val: u64, width: usize) {
     let _ = buf.put_slice(digits);
 }
 
-fn sort_u64(samples: &mut [u64]) {
+const fn sort_u64(samples: &mut [u64]) {
     let mut i = 1usize;
     while i < samples.len() {
         let key = samples[i];
@@ -94,7 +94,7 @@ fn is_full_mode(args: &ProcessArgs) -> bool {
         return true;
     }
     for arg in args.args() {
-        if arg == b"--full" {
+        if arg == b"--full" || arg == b"--bench" {
             return true;
         }
     }
@@ -104,8 +104,8 @@ fn is_full_mode(args: &ProcessArgs) -> bool {
 fn bench_fixed_vec_and_ring(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(), i32> {
     let mut map = MemoryMap::new(1024 * 1024, args).map_err(|_| 10)?;
     let mut arena = map.arena();
-    let trials = if full { 256usize } else { 4usize };
-    let iters = if full { 4_096u64 } else { 16u64 };
+    let trials = if full { 64usize } else { 4usize };
+    let iters = if full { 2_048u64 } else { 16u64 };
 
     let mut vec = arena.carve_vec::<u64>(64).map_err(|_| 11)?;
     let mut ring = arena.carve_ring::<u64>(64).map_err(|_| 12)?;
@@ -198,8 +198,8 @@ fn bench_fixed_vec_and_ring(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
 fn bench_bitset_and_slotmap(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(), i32> {
     let mut map = MemoryMap::new(1024 * 1024, args).map_err(|_| 30)?;
     let mut arena = map.arena();
-    let trials = if full { 256usize } else { 4usize };
-    let iters = if full { 4_096u64 } else { 16u64 };
+    let trials = if full { 64usize } else { 4usize };
+    let iters = if full { 2_048u64 } else { 16u64 };
 
     let mut bs = arena.carve_bitset(4096).map_err(|_| 31)?;
     let mut sm = arena.carve_slot_map::<u64>(256).map_err(|_| 32)?;
@@ -256,11 +256,11 @@ fn bench_fixed_table(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Resu
     let bytes = if full { 64 * 1024 * 1024 } else { 1024 * 1024 };
     let mut map = MemoryMap::new(bytes, args).map_err(|_| 40)?;
     let mut arena = map.arena();
-    let trials = if full { 128usize } else { 4usize };
+    let trials = if full { 64usize } else { 4usize };
 
     // 1. O(1) virgin startup of 1M-entry FixedTable
     if full {
-        let mut virgin_start = [0u64; 16];
+        let mut virgin_start = [0u64; 7];
         for sample in &mut virgin_start {
             let mut m = MemoryMap::new(64 * 1024 * 1024, args).map_err(|_| 41)?;
             let mut a = m.arena();
@@ -359,8 +359,8 @@ fn bench_bytes(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(),
     let mut scratch = arena
         .carve_scratch(65_536, Align::CACHE_LINE)
         .map_err(|_| 61)?;
-    let trials = if full { 128usize } else { 4usize };
-    let iters = if full { 8_192u64 } else { 16u64 };
+    let trials = if full { 64usize } else { 4usize };
+    let iters = if full { 4_096u64 } else { 16u64 };
 
     let mut dec_ps = [0u64; 128];
     let mut codec_ps = [0u64; 128];
@@ -396,7 +396,7 @@ fn bench_bytes(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(),
         let t3 = rcore::monotonic_nanos().map_err(|_| 67)?;
         codec_ps[t] = (t3.saturating_sub(t2) * 1000) / iters;
 
-        let find_iters = if full { 4_096u64 } else { 8u64 };
+        let find_iters = if full { 2_048u64 } else { 8u64 };
         let t4 = rcore::monotonic_nanos().map_err(|_| 68)?;
         for _ in 0..find_iters {
             let idx = rcore::mem::find_byte(black_box(haystack), 0);

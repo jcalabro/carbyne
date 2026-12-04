@@ -208,6 +208,9 @@ fn verify_synthetic_soundness_and_env_prefixes() -> Result<(), i32> {
 }
 // Deterministic property test: generates 64 distinct synthetic ELF startup frames
 // from a xorshift64 PRNG and verifies forward/reverse iteration, lookups, and auxv.
+#[cfg(miri)]
+const PROP_SEEDS: usize = 16;
+#[cfg(not(miri))]
 const PROP_SEEDS: usize = 64;
 
 const fn next_u64(state: &mut u64) -> u64 {
@@ -391,11 +394,30 @@ fn verify_mem_routines() -> Result<(), i32> {
     // `copy_within` (forward & backward with 1..=17 byte overlaps), `fill`, and `compare`.
     let mut a = [0u8; 96];
     let mut b = [0u8; 96];
+    let mut reference = [0u8; 96];
+    for (i, byte) in reference.iter_mut().enumerate() {
+        *byte = u8::try_from((i * 29 + 3) & 0xff).unwrap_or(0);
+    }
 
-    for len in [
-        0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 63, 64, 65,
-    ] {
-        for off in [0usize, 1, 3, 7, 15] {
+    #[cfg(miri)]
+    let mem_lens: &[usize] = &[0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 64, 65];
+    #[cfg(not(miri))]
+    let mem_lens: &[usize] = &[
+        0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 63, 64, 65,
+    ];
+
+    #[cfg(miri)]
+    let mem_offs: &[usize] = &[0, 1, 7, 15];
+    #[cfg(not(miri))]
+    let mem_offs: &[usize] = &[0, 1, 3, 7, 15];
+
+    #[cfg(miri)]
+    let mem_shifts: &[usize] = &[1, 8, 16, 17];
+    #[cfg(not(miri))]
+    let mem_shifts: &[usize] = &[1, 7, 8, 15, 16, 17];
+
+    for &len in mem_lens {
+        for &off in mem_offs {
             for (i, byte) in a.iter_mut().enumerate() {
                 *byte = u8::try_from((i * 13 + len + off) & 0xff).unwrap_or(0);
             }
@@ -423,23 +445,16 @@ fn verify_mem_routines() -> Result<(), i32> {
             }
         }
 
-        // Overlapping backward & forward `copy_within` across 1, 7, 8, 15, 16, 17 byte shifts.
-        for shift in [1usize, 7, 8, 15, 16, 17] {
+        // Overlapping backward & forward `copy_within` across shift boundaries.
+        for &shift in mem_shifts {
             if len + shift <= a.len() {
-                for (i, byte) in a.iter_mut().enumerate() {
-                    *byte = u8::try_from((i * 29 + 3) & 0xff).unwrap_or(0);
-                }
-                let reference = a;
+                a = reference;
                 check(rcore::mem::copy_within(&mut a, 0, shift, len), 91)?;
-                for i in 0..len {
-                    check(a[shift + i] == reference[i], 92)?;
-                }
+                check(a[shift..shift + len] == reference[..len], 92)?;
 
                 a = reference;
                 check(rcore::mem::copy_within(&mut a, shift, 0, len), 93)?;
-                for i in 0..len {
-                    check(a[i] == reference[shift + i], 94)?;
-                }
+                check(a[..len] == reference[shift..shift + len], 94)?;
             }
         }
     }
@@ -533,14 +548,14 @@ fn verify_simd_boundaries() -> Result<(), i32> {
     let mut cbuf = AlignedBuf([b'x'; 256]);
 
     #[cfg(miri)]
-    let offsets: &[usize] = &[0, 1, 7, 15, 16, 31, 47, 63];
+    let offsets: &[usize] = &[0, 1, 15, 16, 31, 63];
     #[cfg(not(miri))]
     let offsets: &[usize] = &[
         0, 1, 2, 3, 7, 8, 14, 15, 16, 17, 23, 31, 32, 33, 47, 48, 49, 62, 63,
     ];
 
     #[cfg(miri)]
-    let lengths: &[usize] = &[0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 128];
+    let lengths: &[usize] = &[0, 1, 15, 16, 17, 31, 32, 64, 65, 128];
     #[cfg(not(miri))]
     let lengths: &[usize] = &[
         0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 95, 96, 127, 128,
@@ -568,7 +583,7 @@ fn verify_simd_boundaries() -> Result<(), i32> {
     let mut s2 = [0x7fu8; 160];
     for &len in &[16usize, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
         #[cfg(miri)]
-        let step = 7usize;
+        let step = 15usize;
         #[cfg(not(miri))]
         let step = 1usize;
 
@@ -592,17 +607,22 @@ fn verify_simd_boundaries() -> Result<(), i32> {
     // 0..=2100 byte size tiers (33..=64 and 65..=2048 SIMD fast paths + >2048 ERMS).
     let mut big_src = [0u8; 2112];
     let mut big_dst = [0u8; 2112];
+    let fill_5a = [0x5au8; 2112];
     for (i, b) in big_src.iter_mut().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         {
             *b = ((i.wrapping_mul(37).wrapping_add(1)) as u8) | 1;
         }
     }
-    for &n in &[
-        0usize, 1, 15, 16, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 513, 2048, 2049, 2100,
-    ] {
+    #[cfg(miri)]
+    let big_sizes: &[usize] = &[0, 1, 15, 16, 32, 33, 64, 65, 128, 2048, 2049, 2100];
+    #[cfg(not(miri))]
+    let big_sizes: &[usize] = &[
+        0, 1, 15, 16, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 513, 2048, 2049, 2100,
+    ];
+    for &n in big_sizes {
         rcore::mem::fill(&mut big_dst[..n], 0x5a);
-        check(big_dst[..n].iter().all(|&b| b == 0x5a), 105)?;
+        check(big_dst[..n] == fill_5a[..n], 105)?;
         check(
             rcore::mem::copy_nonoverlapping(&mut big_dst[..n], &big_src[..n]) == n,
             106,

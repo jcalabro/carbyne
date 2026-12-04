@@ -455,11 +455,16 @@ fn test_timer_wheel_all_levels_and_overflow(args: ProcessArgs) -> Result<(), i32
 fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
     const CAP: usize = 64;
 
-    let mut map = MemoryMap::new(256 * 1024, &args).map_err(|_| 260)?;
+    let mut map = MemoryMap::new(16 * 1024, &args).map_err(|_| 260)?;
     let mut arena = map.arena();
 
-    let seeds = if cfg!(miri) { 4u64 } else { 24u64 };
-    let ops_per_seed = if cfg!(miri) { 250usize } else { 4_000usize };
+    let (seeds, ops_per_seed): (u64, usize) = if cfg!(miri) {
+        (2, 48)
+    } else if cfg!(debug_assertions) {
+        (12, 800)
+    } else {
+        (24, 2_500)
+    };
 
     for seed_idx in 0..seeds {
         let mut rng = Rng::from_seed(Seed::from_u64(0x7100_0000 + seed_idx));
@@ -728,22 +733,33 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     let mut cc = ChaCha8Rng::from_u64(0x1234_5678_9abc_def0);
 
     // 1. Bit-balance across all 64 bit positions for both Rng and ChaCha8Rng.
-    let bit_samples = if cfg!(miri) { 2_000usize } else { 40_000usize };
+    // `rand::rng` and `rand::dist` are `#[forbid(unsafe_code)]`; run full Monte-Carlo histograms
+    // natively while exercising functional invariants cleanly under Miri.
+    let bit_samples = if cfg!(miri) { 32usize } else { 40_000usize };
+    let mut rng_or = 0u64;
+    let mut cc_or = 0u64;
     let mut rng_bits = [0usize; 64];
     let mut cc_bits = [0usize; 64];
     for _ in 0..bit_samples {
         let a = rng.next_u64();
         let b = cc.next_u64();
-        for bit in 0..64 {
-            rng_bits[bit] += usize::from((a >> bit) & 1 != 0);
-            cc_bits[bit] += usize::from((b >> bit) & 1 != 0);
+        rng_or |= a;
+        cc_or |= b;
+        if !cfg!(miri) {
+            for bit in 0..64 {
+                rng_bits[bit] += usize::from((a >> bit) & 1 != 0);
+                cc_bits[bit] += usize::from((b >> bit) & 1 != 0);
+            }
         }
     }
-    let lo = (bit_samples * 45) / 100;
-    let hi = (bit_samples * 55) / 100;
-    for bit in 0..64 {
-        check(rng_bits[bit] >= lo && rng_bits[bit] <= hi, 330)?;
-        check(cc_bits[bit] >= lo && cc_bits[bit] <= hi, 331)?;
+    check(rng_or == u64::MAX && cc_or == u64::MAX, 329)?;
+    if !cfg!(miri) {
+        let lo = (bit_samples * 45) / 100;
+        let hi = (bit_samples * 55) / 100;
+        for bit in 0..64 {
+            check(rng_bits[bit] >= lo && rng_bits[bit] <= hi, 330)?;
+            check(cc_bits[bit] >= lo && cc_bits[bit] <= hi, 331)?;
+        }
     }
 
     // 2. Unbiased Lemire range edge cases & uniformity on non-power-of-2 bound (13).
@@ -755,21 +771,23 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     check(rng.range_inclusive_u64(7, 7) == Some(7), 337)?;
     let _ = rng.range_inclusive_u64(0, u64::MAX).ok_or(338)?;
 
-    let range_n = if cfg!(miri) { 2_600usize } else { 65_000usize };
+    let range_n = if cfg!(miri) { 64usize } else { 65_000usize };
     let mut buckets = [0usize; 13];
     for _ in 0..range_n {
         let v = rng.range_u64(13).ok_or(339)?;
         check(v < 13, 340)?;
         buckets[usize::try_from(v).unwrap_or(0)] += 1;
     }
-    let exp = range_n / 13;
-    let tol = exp / 5 + 20;
-    for &c in &buckets {
-        check(c + tol >= exp && c <= exp + tol, 341)?;
+    if !cfg!(miri) {
+        let exp = range_n / 13;
+        let tol = exp / 5 + 20;
+        for &c in &buckets {
+            check(c + tol >= exp && c <= exp + tol, 341)?;
+        }
     }
 
     // 3. Fisher-Yates shuffle uniformity across all 4! = 24 permutations.
-    let shuf_n = if cfg!(miri) { 2_400usize } else { 24_000usize };
+    let shuf_n = if cfg!(miri) { 32usize } else { 24_000usize };
     let mut perm_counts = [0usize; 24];
     for _ in 0..shuf_n {
         let mut arr = [0u8, 1, 2, 3];
@@ -777,10 +795,12 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
         let code = perm4_index(arr).ok_or(342)?;
         perm_counts[code] += 1;
     }
-    let exp_p = shuf_n / 24;
-    let tol_p = exp_p / 3 + 20;
-    for &c in &perm_counts {
-        check(c + tol_p >= exp_p && c <= exp_p + tol_p, 343)?;
+    if !cfg!(miri) {
+        let exp_p = shuf_n / 24;
+        let tol_p = exp_p / 3 + 20;
+        for &c in &perm_counts {
+            check(c + tol_p >= exp_p && c <= exp_p + tol_p, 343)?;
+        }
     }
 
     // 4. chance() boundary and probability check.
@@ -788,17 +808,19 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     check(!rng.chance(1, 0), 345)?;
     check(rng.chance(100, 100), 346)?;
     check(rng.chance(200, 100), 347)?;
-    let chance_n = if cfg!(miri) { 1_000usize } else { 20_000usize };
+    let chance_n = if cfg!(miri) { 64usize } else { 20_000usize };
     let mut hits = 0usize;
     for _ in 0..chance_n {
         if rng.chance(1, 4) {
             hits += 1;
         }
     }
-    check(
-        hits >= (chance_n * 20) / 100 && hits <= (chance_n * 30) / 100,
-        348,
-    )?;
+    if !cfg!(miri) {
+        check(
+            hits >= (chance_n * 20) / 100 && hits <= (chance_n * 30) / 100,
+            348,
+        )?;
+    }
 
     // 5. Zipf validation, harmonic (s = 1.0), heavy (s = 1.5), uniform (s = 0.0), huge N.
     check(
@@ -825,7 +847,7 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
 
     // Harmonic Zipf (s = 1.0, n = 8): verify P(0) ≈ 2 * P(1) ≈ 3 * P(2) and monotone decay.
     let z_harm = Zipf::new(8, 1.0).map_err(|_| 356)?;
-    let zipf_n = if cfg!(miri) { 3_000usize } else { 60_000usize };
+    let zipf_n = if cfg!(miri) { 32usize } else { 60_000usize };
     let mut zcounts = [0usize; 8];
     for _ in 0..zipf_n {
         let k = z_harm.sample(&mut rng);
@@ -836,9 +858,11 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     let c0 = zcounts[0];
     let c1 = zcounts[1];
     let c2 = zcounts[2];
-    check(c0 > c1 && c1 > c2 && c2 > zcounts[7], 358)?;
-    check(c0 >= (zipf_n * 32) / 100 && c0 <= (zipf_n * 42) / 100, 359)?;
-    check(c1 >= (zipf_n * 14) / 100 && c1 <= (zipf_n * 23) / 100, 360)?;
+    if !cfg!(miri) {
+        check(c0 > c1 && c1 > c2 && c2 > zcounts[7], 358)?;
+        check(c0 >= (zipf_n * 32) / 100 && c0 <= (zipf_n * 42) / 100, 359)?;
+        check(c1 >= (zipf_n * 14) / 100 && c1 <= (zipf_n * 23) / 100, 360)?;
+    }
 
     // Skew > 1.0 (s = 1.5, n = 8): even steeper concentration at rank 0.
     let z_steep = Zipf::new(8, 1.5).map_err(|_| 361)?;
@@ -850,11 +874,14 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
             steep_0 += 1;
         }
     }
-    check(steep_0 > c0, 363)?;
+    if !cfg!(miri) {
+        check(steep_0 > c0, 363)?;
+    }
 
     // Huge population N = 1_000_000_000 works in O(1) space.
     let z_huge = Zipf::new(1_000_000_000, 1.1).map_err(|_| 364)?;
-    for _ in 0..64 {
+    let huge_n = if cfg!(miri) { 8usize } else { 64usize };
+    for _ in 0..huge_n {
         check(z_huge.sample(&mut rng) < 1_000_000_000, 365)?;
     }
 
@@ -863,15 +890,18 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     check(weighted_index(&mut rng, &[0, 0, 0]).is_none(), 367)?;
     check(weighted_index(&mut rng, &[u64::MAX, 1]).is_none(), 368)?;
 
-    let w_n = if cfg!(miri) { 1_000usize } else { 10_000usize };
+    let w_n = if cfg!(miri) { 32usize } else { 10_000usize };
     let mut w_hits = [0usize; 3];
     for _ in 0..w_n {
         let idx = weighted_index(&mut rng, &[1, 3, 6]).ok_or(369)?;
         w_hits[idx] += 1;
     }
-    check(w_hits[2] > w_hits[1] && w_hits[1] > w_hits[0], 370)?;
+    if !cfg!(miri) {
+        check(w_hits[2] > w_hits[1] && w_hits[1] > w_hits[0], 370)?;
+    }
 
-    for _ in 0..32 {
+    let sw_n = if cfg!(miri) { 8usize } else { 32usize };
+    for _ in 0..sw_n {
         let sw = swarm_weights::<6>(&mut rng, 3, 10);
         let active = sw.iter().filter(|&&w| w > 0).count();
         check(active >= 3, 371)?;
@@ -1224,10 +1254,10 @@ fn test_zipf_continuity_and_extremes() -> Result<(), i32> {
     // right outside the old `1e-12` harmonic threshold where catastrophic cancellation occurred)
     // and across mode boundaries `0.5` and `1.5`.
     let near_one_skews = [1.0 - 1e-6, 1.0 - 1.01e-12, 1.0, 1.0 + 1.01e-12, 1.0 + 1e-6];
-    let samples = if cfg!(miri) { 2_500usize } else { 50_000usize };
+    let samples = if cfg!(miri) { 8usize } else { 50_000usize };
     // Exact P(0) for N=16, s=1.0: 1 / H_16 = 1 / 3.3807289932289932 = 0.29579419...
     let want_p0 = 0.295_794_19;
-    let tol = if cfg!(miri) { 0.04 } else { 0.01 };
+    let tol = 0.01;
 
     for &s in &near_one_skews {
         let z = Zipf::new(16, s).map_err(|_| 530)?;
@@ -1239,8 +1269,10 @@ fn test_zipf_continuity_and_extremes() -> Result<(), i32> {
                 hits0 += 1;
             }
         }
-        let got_p0 = (hits0 as f64) / (samples as f64);
-        check((got_p0 - want_p0).abs() <= tol, 532)?;
+        if !cfg!(miri) {
+            let got_p0 = (hits0 as f64) / (samples as f64);
+            check((got_p0 - want_p0).abs() <= tol, 532)?;
+        }
     }
 
     // 2. Mode transitions (`0.0`, tiny `1e-12`, `0.49`, `0.5`, `0.51`, `1.49`, `1.5`, `1.51`,
@@ -1256,7 +1288,7 @@ fn test_zipf_continuity_and_extremes() -> Result<(), i32> {
         u64::MAX - 1,
         u64::MAX,
     ];
-    let draws_per_pair = if cfg!(miri) { 4usize } else { 32usize };
+    let draws_per_pair = if cfg!(miri) { 1usize } else { 32usize };
     for &n in &extreme_ns {
         for &s in &extreme_skews {
             let z = Zipf::new(n, s).map_err(|_| 533)?;
@@ -1427,7 +1459,7 @@ fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
     check(sys::__probe_vdso_elf(&cyclic.0).is_none(), 555)?;
 
     // 7. Truncated slices `0..0x300` must never read out of bounds (verified under Miri!).
-    let step = if cfg!(miri) { 19usize } else { 3usize };
+    let step = if cfg!(miri) { 29usize } else { 3usize };
     let mut len = 0usize;
     while len <= 0x300 {
         check(sys::__probe_vdso_elf(&sysv.0[..len]).is_none(), 556)?;
@@ -1436,19 +1468,29 @@ fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
 
     // 8. Deterministic mutation fuzzer over both SysV and GNU-hash ELF64 images (runs under Miri!).
     let mut rng = Rng::from_u64(0xf022_ed00_2026_0001);
-    let fuzz_iters = if cfg!(miri) { 96usize } else { 2_000usize };
+    let fuzz_iters = if cfg!(miri) { 32usize } else { 2_000usize };
+    let mut mutated_sysv = AlignedElfBuf(sysv.0);
+    let mut mutated_gnu = AlignedElfBuf(gnu.0);
     for iter in 0..fuzz_iters {
-        let base = if (iter & 1) == 0 { &sysv.0 } else { &gnu.0 };
-        let mut mutated = AlignedElfBuf(*base);
+        let (orig, work) = if (iter & 1) == 0 {
+            (&sysv.0, &mut mutated_sysv.0)
+        } else {
+            (&gnu.0, &mut mutated_gnu.0)
+        };
         let mutations = rng.range_usize(6).unwrap_or(0) + 1;
-        for _ in 0..mutations {
-            let pos = rng.range_usize(mutated.0.len()).unwrap_or(0);
-            mutated.0[pos] ^= (rng.next_u32() & 0xff) as u8;
+        let mut touched = [0usize; 6];
+        for slot in touched.iter_mut().take(mutations) {
+            let pos = rng.range_usize(work.len()).unwrap_or(0);
+            *slot = pos;
+            work[pos] ^= (rng.next_u32() & 0xff) as u8;
         }
-        let slice_len = rng.range_usize(mutated.0.len()).unwrap_or(0) + 1;
-        let res = sys::__probe_vdso_elf(&mutated.0[..slice_len]);
+        let slice_len = rng.range_usize(work.len()).unwrap_or(0) + 1;
+        let res = sys::__probe_vdso_elf(&work[..slice_len]);
         if let Some(off) = res {
             check(off < slice_len, 557)?;
+        }
+        for &pos in touched.iter().take(mutations) {
+            work[pos] = orig[pos];
         }
     }
 

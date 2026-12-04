@@ -1,31 +1,30 @@
+host_target := arch() + "-unknown-linux-gnu"
+
 # List available recipes
 default:
     @just --list
 
 # Build debug and release artifacts across supported Linux architectures
 build:
-    cargo build --target x86_64-unknown-linux-gnu --lib --tests
-    cargo build --target aarch64-unknown-linux-gnu --lib --tests
-    cargo build --release --target x86_64-unknown-linux-gnu --lib --tests
-    cargo build --release --target aarch64-unknown-linux-gnu --lib --tests
+    cargo build --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --tests
+    cargo build --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --tests
 
 # Run debug and release integration tests on the host architecture
 test:
-    cargo test --tests
-    cargo test --release --tests
+    cargo test --target {{host_target}} --tests
+    cargo test --release --target {{host_target}} --tests
 
 # Format all code
 fmt:
-    cargo fmt --all
+    printf '%s\n' src/lib.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt
 
 # Check formatting without modifying files
 fmt-check:
-    cargo fmt --all -- --check
+    printf '%s\n' src/lib.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt --check
 
 # Run clippy with all lints denied across supported Linux architectures
 lint:
-    cargo clippy --target x86_64-unknown-linux-gnu --lib --tests -- -D warnings
-    cargo clippy --target aarch64-unknown-linux-gnu --lib --tests -- -D warnings
+    cargo clippy --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --tests --benches -- -D warnings
 
 # Statically verify ELF headers, ABI notes, W^X, CFI frames, and baseline ISA purity
 verify-elf:
@@ -33,25 +32,31 @@ verify-elf:
 
 [private]
 miri-inner:
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" cargo miri test --test smoke --test minimal_entry --test startup_and_mem --test alloc_suite --test alloc_bench --test collections_suite --test collections_bench --test determinism_suite --test determinism_bench
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="cc" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" cargo miri test --test startup_and_mem --test alloc_suite --test collections_suite --test determinism_suite
+    bash ./scripts/run-miri.sh
 
-# Run Miri with strict provenance on startup stack, memory routines, and allocator suite
+# Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across test suites
 miri:
-    nix --extra-experimental-features 'nix-command flakes' develop --no-write-lock-file .#miri --command just miri-inner
+    bash ./scripts/with-nix-env.sh miri cargo-miri just miri-inner
 
-# Run full release allocator, collections, determinism, and OS virtual-memory performance benchmarks
+# Run full release allocator, collections, and determinism performance benchmarks
 bench:
-    RCORE_BENCH=full cargo test --release --test alloc_bench
-    RCORE_BENCH=full cargo test --release --test collections_bench
-    RCORE_BENCH=full cargo test --release --test determinism_bench
+    RCORE_BENCH=full cargo test --release --target {{host_target}} --benches
 
 # Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
 test-qemu:
-    nix --extra-experimental-features 'nix-command flakes' develop --no-write-lock-file .#qemu --command bash ./scripts/qemu-matrix.sh
+    bash ./scripts/with-nix-env.sh qemu qemu-system-x86_64 bash ./scripts/qemu-matrix.sh
 
 # Run all fast checks (format, lint, build, test, ELF verification)
-check: fmt-check lint build test verify-elf
+check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    printf '%s\n' src/lib.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt --check &
+    fmt_pid=$!
+    just lint
+    just build
+    just test
+    just verify-elf
+    wait "$fmt_pid"
 
 # Run full local CI suite (checks, Miri, and QEMU matrix)
 ci: check miri test-qemu

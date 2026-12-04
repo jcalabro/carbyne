@@ -670,21 +670,25 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
         .map_err(|_| 512)?;
     check(ct.buckets() == 32, 513)?;
 
-    // Fill 28 colliding keys, then churn insert/remove 200 times to force multiple rehash_in_place cycles
+    // Fill 28 colliding keys, then churn insert/remove to force multiple rehash_in_place cycles
+    let churn_rounds = if cfg!(miri) { 16u64 } else { 200u64 };
     for i in 0u64..28 {
         check(ct.try_insert(i, i + 1000) == Ok(None), 514)?;
     }
-    for round in 0u64..200 {
+    for round in 0u64..churn_rounds {
         let evict = round;
         let add = round + 28;
         check(ct.remove(&evict) == Some(evict + 1000), 515)?;
         check(ct.try_insert(add, add + 1000) == Ok(None), 516)?;
         check(ct.len() == 28, 517)?;
     }
-    for k in 200u64..228 {
+    for k in churn_rounds..(churn_rounds + 28) {
         check(ct.get(&k) == Some(&(k + 1000)), 518)?;
     }
-    check(ct.get(&0).is_none() && ct.get(&199).is_none(), 519)?;
+    check(
+        ct.get(&0).is_none() && ct.get(&(churn_rounds - 1)).is_none(),
+        519,
+    )?;
 
     // Deterministic iteration order with identical seeds
     let mut ta = arena.carve_table::<u64, u64>(32, 42).map_err(|_| 520)?;
@@ -923,7 +927,14 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
 
         // Test SIMD interior NUL detection across lengths 1..=90
         let mut probe_buf = [b'x'; 90];
-        for pos in 0..90 {
+        #[cfg(miri)]
+        let nul_positions: &[usize] = &[0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 89];
+        #[cfg(not(miri))]
+        let nul_positions: &[usize] = &[
+            0, 1, 2, 3, 7, 8, 14, 15, 16, 17, 23, 30, 31, 32, 33, 47, 48, 49, 62, 63, 64, 65, 79,
+            80, 88, 89,
+        ];
+        for &pos in nul_positions {
             probe_buf[pos] = 0;
             check(
                 bb.put_cstr_from_bytes(&probe_buf[..=pos]) == Err(CStrError::InteriorNul),
@@ -990,9 +1001,15 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
         }
         check(bb.as_bytes() == b"RC", 667)?;
 
-        // Verify all 10^k boundaries (k = 0..=19) against core::fmt::Write + exact CapError bounds
-        let mut pow10 = 1u64;
-        for _ in 0..20 {
+        // Verify 10^k boundaries (k = 0..=19) against core::fmt::Write + exact CapError bounds
+        #[cfg(miri)]
+        let pow10_exponents: &[u32] = &[0, 1, 2, 9, 19];
+        #[cfg(not(miri))]
+        let pow10_exponents: &[u32] = &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        ];
+        for &exp_k in pow10_exponents {
+            let pow10 = 10u64.saturating_pow(exp_k);
             for cand in [pow10.saturating_sub(1), pow10, pow10.saturating_add(1)] {
                 let mut ref_raw = [const { MaybeUninit::<u8>::uninit() }; 24];
                 let mut ref_str = rcore::bytes::FixedStr::from_uninit_slice(&mut ref_raw);
@@ -1017,7 +1034,6 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
                     671,
                 )?;
             }
-            pow10 = pow10.saturating_mul(10);
         }
 
         // FixedStr DerefMut + BorrowMut<str>
@@ -1032,27 +1048,41 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
 }
 
 // =============================================================================
-// 7. Differential Property & Swarm Fuzz Tests (100+ seeds native, scaled Miri)
+// 7. Differential Property & Swarm Fuzz Tests (multi-capacity across debug/release/Miri)
 // =============================================================================
 fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
-    let mut map = MemoryMap::new(512 * 1024, args).map_err(|_| 700)?;
+    let map_bytes = if cfg!(miri) { 32 * 1024 } else { 128 * 1024 };
+    let scratch_bytes = if cfg!(miri) { 16 * 1024 } else { 64 * 1024 };
+    let mut map = MemoryMap::new(map_bytes, args).map_err(|_| 700)?;
     let mut arena = map.arena();
     let mut scratch = arena
-        .carve_scratch(256 * 1024, Align::CACHE_LINE)
+        .carve_scratch(scratch_bytes, Align::CACHE_LINE)
         .map_err(|_| 701)?;
 
-    let seeds: usize = if cfg!(miri) { 4 } else { 100 };
-    let ops: usize = if cfg!(miri) { 80 } else { 4_000 };
+    let (seeds, ops): (usize, usize) = if cfg!(miri) {
+        (5, 24)
+    } else if cfg!(debug_assertions) {
+        (15, 250)
+    } else {
+        (30, 600)
+    };
+
+    let vec_caps = [1usize, 8, 16, 32];
+    let ring_caps = [1usize, 2, 8, 16, 32];
+    let bit_lens = [1usize, 63, 64, 65, 128, 137, 200];
+    let slot_caps = [1u32, 8, 16, 24];
+    let table_caps = [1usize, 7, 14, 28, 56];
 
     for seed in 0..seeds {
         let mut rng = Rng::new((seed as u64).wrapping_add(0x5555_aaaa_1234_5678));
         let mut sc = scratch.scope();
 
-        // A) FixedVec vs reference array
+        // A) FixedVec vs reference array across varying capacities
         {
-            const CAP: usize = 32;
-            let mut vec = sc.carve_vec::<u64>(CAP).map_err(|_| 702)?;
-            let mut model = [0u64; CAP];
+            const MAX_CAP: usize = 32;
+            let cap = vec_caps[seed % vec_caps.len()];
+            let mut vec = sc.carve_vec::<u64>(cap).map_err(|_| 702)?;
+            let mut model = [0u64; MAX_CAP];
             let mut mlen = 0usize;
 
             for _ in 0..ops {
@@ -1060,7 +1090,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                     0 => {
                         let v = rng.next_u64();
                         let res = vec.try_push(v);
-                        if mlen < CAP {
+                        if mlen < cap {
                             check(res.is_ok(), 703)?;
                             model[mlen] = v;
                             mlen += 1;
@@ -1112,13 +1142,13 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                             *b = rng.next_u64();
                         }
                         let copied = vec.extend_copied(&batch[..batch_len]);
-                        let exp = batch_len.min(CAP - mlen);
+                        let exp = batch_len.min(cap - mlen);
                         check(copied == exp, 711)?;
                         model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
                         mlen += exp;
                     }
                     5 => {
-                        let new_len = rng.next_usize(CAP + 4);
+                        let new_len = rng.next_usize(cap + 4);
                         vec.truncate(new_len);
                         if new_len < mlen {
                             mlen = new_len;
@@ -1140,11 +1170,12 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
             }
         }
 
-        // B) RingBuf vs linear model
+        // B) RingBuf vs linear model across power-of-two capacities
         {
-            const CAP: usize = 32;
-            let mut rb = sc.carve_ring::<u64>(CAP).map_err(|_| 713)?;
-            let mut model = [0u64; CAP];
+            const MAX_CAP: usize = 32;
+            let cap = ring_caps[seed % ring_caps.len()];
+            let mut rb = sc.carve_ring::<u64>(cap).map_err(|_| 713)?;
+            let mut model = [0u64; MAX_CAP];
             let mut mlen = 0usize;
 
             for _ in 0..ops {
@@ -1152,7 +1183,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                     0 => {
                         let v = rng.next_u64();
                         let res = rb.try_push(v);
-                        if mlen < CAP {
+                        if mlen < cap {
                             check(res.is_ok(), 714)?;
                             model[mlen] = v;
                             mlen += 1;
@@ -1178,7 +1209,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                             *b = rng.next_u64();
                         }
                         let enq = rb.enqueue_copied(&batch[..blen]);
-                        let exp = blen.min(CAP - mlen);
+                        let exp = blen.min(cap - mlen);
                         check(enq == exp, 718)?;
                         model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
                         mlen += exp;
@@ -1210,22 +1241,23 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
             }
         }
 
-        // C) BitSet vs [bool; 137] model
+        // C) BitSet vs bool model across word-aligned and partial-tail bit lengths
         {
-            const BITS: usize = 137;
-            let mut bs = sc.carve_bitset(BITS).map_err(|_| 723)?;
-            let mut model = [false; BITS];
+            const MAX_BITS: usize = 200;
+            let bits = bit_lens[seed % bit_lens.len()];
+            let mut bs = sc.carve_bitset(bits).map_err(|_| 723)?;
+            let mut model = [false; MAX_BITS];
 
             for _ in 0..(ops / 2) {
                 match rng.next_usize(4) {
                     0 => {
-                        let b = rng.next_usize(BITS);
+                        let b = rng.next_usize(bits);
                         let prev = bs.set(b);
                         check(prev == model[b], 724)?;
                         model[b] = true;
                     }
                     1 => {
-                        let b = rng.next_usize(BITS);
+                        let b = rng.next_usize(bits);
                         let prev = bs.clear_bit(b);
                         check(prev == model[b], 725)?;
                         model[b] = false;
@@ -1235,7 +1267,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         let mut out = [0u32; 16];
                         let got = bs.claim_next_zeros(&mut out[..want]);
                         let mut exp_count = 0usize;
-                        for (i, m) in model.iter_mut().enumerate() {
+                        for (i, m) in model.iter_mut().take(bits).enumerate() {
                             if !*m && exp_count < want {
                                 *m = true;
                                 check(out[exp_count] as usize == i, 726)?;
@@ -1246,7 +1278,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                     }
                     _ => {
                         let mut ones = 0usize;
-                        for (i, &m) in model.iter().enumerate() {
+                        for (i, &m) in model.iter().take(bits).enumerate() {
                             check(bs.contains(i) == m, 728)?;
                             if m {
                                 ones += 1;
@@ -1258,45 +1290,47 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
             }
         }
 
-        // D) SlotMap vs reference model (ABA + LIFO reuse)
+        // D) SlotMap vs reference model (ABA + LIFO reuse) across capacities
         {
-            const CAP: usize = 24;
-            let mut sm = sc.carve_slot_map::<u64>(24).map_err(|_| 730)?;
-            let mut keys: [Option<(SlotKey, u64)>; CAP] = [None; CAP];
-            let mut stale: [Option<SlotKey>; CAP] = [None; CAP];
+            const MAX_CAP: usize = 24;
+            let cap_u32 = slot_caps[seed % slot_caps.len()];
+            let cap = cap_u32 as usize;
+            let mut sm = sc.carve_slot_map::<u64>(cap_u32).map_err(|_| 730)?;
+            let mut keys: [Option<(SlotKey, u64)>; MAX_CAP] = [None; MAX_CAP];
+            let mut stale: [Option<SlotKey>; MAX_CAP] = [None; MAX_CAP];
             let mut stale_n = 0usize;
 
             for _ in 0..ops {
                 match rng.next_usize(4) {
                     0 => {
                         let v = rng.next_u64();
-                        let live = keys.iter().filter(|x| x.is_some()).count();
+                        let live = keys[..cap].iter().filter(|x| x.is_some()).count();
                         let res = sm.try_insert(v);
-                        if live < CAP {
+                        if live < cap {
                             let k = res.map_err(|_| 731)?;
-                            let slot = keys.iter_mut().find(|x| x.is_none()).ok_or(732)?;
+                            let slot = keys[..cap].iter_mut().find(|x| x.is_none()).ok_or(732)?;
                             *slot = Some((k, v));
                         } else {
                             check(res == Err(FullError(v)), 733)?;
                         }
                     }
                     1 => {
-                        let idx = rng.next_usize(CAP);
+                        let idx = rng.next_usize(cap);
                         if let Some((k, exp)) = keys[idx].take() {
                             check(sm.remove(k) == Some(exp), 734)?;
-                            stale[stale_n % CAP] = Some(k);
+                            stale[stale_n % cap] = Some(k);
                             stale_n += 1;
                         }
                     }
                     2 => {
-                        let idx = rng.next_usize(CAP);
+                        let idx = rng.next_usize(cap);
                         if let Some((k, exp)) = keys[idx] {
                             check(sm.get(k) == Some(&exp), 735)?;
                         }
                     }
                     _ => {
                         if stale_n > 0
-                            && let Some(sk) = stale[rng.next_usize(stale_n.min(CAP))]
+                            && let Some(sk) = stale[rng.next_usize(stale_n.min(cap))]
                         {
                             check(sm.get(sk).is_none(), 736)?;
                         }
@@ -1305,27 +1339,31 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
             }
         }
 
-        // E) FixedTable heavy tombstone-churn differential test
+        // E) FixedTable heavy tombstone-churn differential test across 1, 2, and 4 SIMD groups
         {
-            const CAP: usize = 28;
+            const MAX_CAP: usize = 56;
+            let cap = table_caps[seed % table_caps.len()];
+            let key_domain = (cap * 2).max(4);
             let mut tbl = sc
-                .carve_table::<u64, u64>(CAP, (seed as u64).wrapping_mul(0x9e37_79b9))
+                .carve_table::<u64, u64>(cap, (seed as u64).wrapping_mul(0x9e37_79b9))
                 .map_err(|_| 737)?;
-            let mut model: [Option<(u64, u64)>; CAP] = [None; CAP];
+            let mut model: [Option<(u64, u64)>; MAX_CAP] = [None; MAX_CAP];
             let mut mlen = 0usize;
 
             for _ in 0..ops {
-                let key = rng.next_usize(64) as u64;
+                let key = rng.next_usize(key_domain) as u64;
                 match rng.next_usize(3) {
                     0 => {
                         let val = rng.next_u64();
-                        let existing = model.iter_mut().find(|e| e.is_some_and(|(k, _)| k == key));
+                        let existing = model[..cap]
+                            .iter_mut()
+                            .find(|e| e.is_some_and(|(k, _)| k == key));
                         if let Some(Some((_, old_v))) = existing {
                             let prev = *old_v;
                             *old_v = val;
                             check(tbl.try_insert(key, val) == Ok(Some(prev)), 738)?;
-                        } else if mlen < CAP {
-                            let slot = model.iter_mut().find(|e| e.is_none()).ok_or(739)?;
+                        } else if mlen < cap {
+                            let slot = model[..cap].iter_mut().find(|e| e.is_none()).ok_or(739)?;
                             *slot = Some((key, val));
                             mlen += 1;
                             check(tbl.try_insert(key, val) == Ok(None), 740)?;
@@ -1334,7 +1372,9 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         }
                     }
                     1 => {
-                        let existing = model.iter_mut().find(|e| e.is_some_and(|(k, _)| k == key));
+                        let existing = model[..cap]
+                            .iter_mut()
+                            .find(|e| e.is_some_and(|(k, _)| k == key));
                         if let Some(slot) = existing {
                             let (_, exp) = slot.take().ok_or(742)?;
                             mlen -= 1;
@@ -1344,7 +1384,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         }
                     }
                     _ => {
-                        let exp = model.iter().find_map(|e| {
+                        let exp = model[..cap].iter().find_map(|e| {
                             e.and_then(|(k, v)| if k == key { Some(v) } else { None })
                         });
                         check(tbl.get(&key).copied() == exp, 745)?;

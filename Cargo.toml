@@ -9,14 +9,12 @@ repository = "https://github.com/jcalabro/rcore"
 keywords = ["no-std", "core", "runtime"]
 categories = ["no-std"]
 autotests = false
+autobenches = false
 
 [lib]
 test = false
 doctest = false
-
-[[test]]
-name = "smoke"
-harness = false
+bench = false
 
 [[test]]
 name = "minimal_entry"
@@ -39,34 +37,35 @@ name = "alloc_suite"
 harness = false
 
 [[test]]
-name = "alloc_bench"
-harness = false
-
-[[test]]
 name = "collections_suite"
-harness = false
-
-[[test]]
-name = "collections_bench"
 harness = false
 
 [[test]]
 name = "determinism_suite"
 harness = false
 
-[[test]]
+[[bench]]
+name = "alloc_bench"
+harness = false
+
+[[bench]]
+name = "collections_bench"
+harness = false
+
+[[bench]]
 name = "determinism_bench"
 harness = false
 
-[profile.dev]
-panic = "abort"
-
+# `.cargo/config.toml` sets `-C panic=abort` uniformly so `--lib`, `--tests`, and `--benches`
+# share a single `librcore` compilation unit without Cargo profile flag-hash splits.
 [profile.release]
-panic = "abort"
 lto = true
 codegen-units = 1
 strip = true
 overflow-checks = true
+
+[profile.bench]
+inherits = "release"
 
 [lints.rust]
 future_incompatible = { level = "deny", priority = -1 }

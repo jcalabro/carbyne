@@ -21,6 +21,7 @@ rcore::entry!(main);
 static IN_DIRTY_REENTRY: AtomicBool = AtomicBool::new(false);
 
 const SIGCHLD: usize = 17;
+const PR_SET_DUMPABLE: usize = 4;
 const PR_SET_SECCOMP: usize = 22;
 const PR_SET_NO_NEW_PRIVS: usize = 38;
 const SECCOMP_MODE_FILTER: usize = 2;
@@ -514,6 +515,9 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
     // 1. 1-byte underflow into leading `PROT_NONE` guard page must fault immediately.
     let pid_under = fork_process()?;
     if pid_under == 0 {
+        // Skip host `systemd-coredump` pipe generation on intentional guard-page `SIGSEGV`.
+        // SAFETY: `PR_SET_DUMPABLE = 0` only affects this isolated child before faulting.
+        let _ = unsafe { raw_syscall5(SYS_PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0) };
         let underflow_ptr = base_ptr.wrapping_sub(1);
         // SAFETY: Intentional out-of-bounds read inside isolated child to verify MMU guard trap.
         let _ = unsafe { ptr::read_volatile(underflow_ptr) };
@@ -527,6 +531,8 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
     // 2. 1-byte overflow into trailing `PROT_NONE` guard page must fault immediately.
     let pid_over = fork_process()?;
     if pid_over == 0 {
+        // SAFETY: `PR_SET_DUMPABLE = 0` only affects this isolated child before faulting.
+        let _ = unsafe { raw_syscall5(SYS_PRCTL, PR_SET_DUMPABLE, 0, 0, 0, 0) };
         let overflow_ptr = base_ptr.wrapping_add(cap);
         // SAFETY: Intentional out-of-bounds write inside isolated child to verify MMU guard trap.
         unsafe {
