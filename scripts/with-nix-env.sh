@@ -14,13 +14,15 @@ SHELL_NAME="$1"
 PROBE_BIN="$2"
 shift 2
 
-# Fast path when already inside the target devShell (e.g. CI `nix develop .#<shell>`).
-if [[ "$SHELL_NAME" == "qemu" ]]; then
-    if [[ -n "${KERNEL_X86_6_1:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+# Fast path when already inside the target Nix devShell (e.g. CI `nix develop .#<shell>`).
+if [[ "${UV_PYTHON:-}" == /nix/store/* ]]; then
+    if [[ "$SHELL_NAME" == "qemu" ]]; then
+        if [[ -n "${KERNEL_X86_6_1:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+            exec "$@"
+        fi
+    elif command -v "$PROBE_BIN" >/dev/null 2>&1; then
         exec "$@"
     fi
-elif command -v "$PROBE_BIN" >/dev/null 2>&1; then
-    exec "$@"
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -57,7 +59,12 @@ refresh_cache() {
 }
 
 if [[ ! -f "$ENV_FILE" || ! -f "$HASH_FILE" || "$(cat "$HASH_FILE")" != "$INPUT_HASH" ]]; then
-    refresh_cache
+    (
+        flock 9
+        if [[ ! -f "$ENV_FILE" || ! -f "$HASH_FILE" || "$(cat "$HASH_FILE")" != "$INPUT_HASH" ]]; then
+            refresh_cache
+        fi
+    ) 9>"$CACHE_DIR/${SHELL_NAME}.lock"
 fi
 
 # Clear outer toolchain vars before loading the isolated Nix devShell environment.

@@ -1,0 +1,9 @@
+[environment]
+python-version = "3.14"
+extra-paths = ["scripts"]
+
+[rules]
+all = "error"
+
+[terminal]
+error-on-warning = true

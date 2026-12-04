@@ -14,25 +14,29 @@ test:
     cargo test --target {{host_target}} --tests
     cargo test --release --target {{host_target}} --tests
 
-# Format all code
+# Format all Rust and Python code
 fmt:
     printf '%s\n' src/lib.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt
+    bash ./scripts/with-nix-env.sh default ty ruff format scripts/*.py
 
-# Check formatting without modifying files
+# Check Rust and Python formatting without modifying files
 fmt-check:
     printf '%s\n' src/lib.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt --check
+    bash ./scripts/with-nix-env.sh default ty ruff format --check scripts/*.py
 
-# Run clippy with all lints denied across supported Linux architectures
+# Lint and typecheck all Rust and Python code with all warnings denied
 lint:
+    bash ./scripts/with-nix-env.sh default ty ruff check scripts/*.py
+    bash ./scripts/with-nix-env.sh default ty ty check --include-scripts scripts/*.py
     cargo clippy --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --tests --benches -- -D warnings
 
 # Statically verify ELF headers, ABI notes, W^X, CFI frames, and baseline ISA purity
 verify-elf:
-    bash ./scripts/verify-elf.sh
+    bash ./scripts/with-nix-env.sh default ty uv run --no-project --script ./scripts/verify_elf.py
 
 [private]
 miri-inner:
-    bash ./scripts/run-miri.sh
+    uv run --no-project --script ./scripts/run_miri.py
 
 # Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across test suites
 miri:
@@ -44,13 +48,13 @@ bench:
 
 # Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
 test-qemu:
-    bash ./scripts/with-nix-env.sh qemu qemu-system-x86_64 bash ./scripts/qemu-matrix.sh
+    bash ./scripts/with-nix-env.sh qemu qemu-system-x86_64 uv run --no-project --script ./scripts/qemu_matrix.py
 
 # Run all fast checks (format, lint, build, test, ELF verification)
 check:
     #!/usr/bin/env bash
     set -euo pipefail
-    printf '%s\n' src/lib.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt --check &
+    just fmt-check &
     fmt_pid=$!
     just lint
     just build

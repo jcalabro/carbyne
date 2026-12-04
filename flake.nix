@@ -30,6 +30,14 @@
             toolchain.minimal.override {
               extensions = [ "miri" "rust-src" ];
             });
+          python = pkgs.python314;
+          pythonEnv = {
+            PYTHONDONTWRITEBYTECODE = "1";
+            UV_PYTHON = "${python}/bin/python3";
+            UV_PYTHON_PREFERENCE = "only-system";
+            UV_PYTHON_DOWNLOADS = "never";
+            UV_OFFLINE = "1";
+          };
           isLinux = pkgs.stdenv.hostPlatform.isLinux;
           pkgsX86 = nixpkgs.legacyPackages.x86_64-linux;
           pkgsArm64 = nixpkgs.legacyPackages.aarch64-linux;
@@ -38,27 +46,35 @@
           } else null;
         in
         {
-          default = pkgs.mkShellNoCC {
+          default = pkgs.mkShellNoCC ({
             packages = [
               rustToolchain
+              python
+              pkgs.uv
+              pkgs.ruff
+              pkgs.ty
               pkgs.just
               pkgs.lld
             ];
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-          };
+          } // pythonEnv);
 
-          miri = pkgs.mkShell {
+          miri = pkgs.mkShell ({
             packages = [
               miriToolchain
+              python
+              pkgs.uv
               pkgs.just
               pkgs.lld
             ];
-          };
+          } // pythonEnv);
         } // pkgs.lib.optionalAttrs isLinux {
-          qemu = pkgs.mkShellNoCC {
+          qemu = pkgs.mkShellNoCC ({
             packages = [
               rustToolchain
+              python
+              pkgs.uv
               pkgs.just
               pkgs.lld
               pkgs.qemu_test
@@ -87,7 +103,7 @@
 
             KERNEL_ARM64_6_12 = "${pkgsArm64.linux_6_12}/Image";
             KERNEL_ARM64_6_18 = "${pkgsArm64.linux_6_18}/Image";
-          };
+          } // pythonEnv);
         });
     };
 }

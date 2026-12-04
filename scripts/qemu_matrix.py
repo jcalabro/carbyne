@@ -1,0 +1,1341 @@
+#!/usr/bin/env -S uv run --no-project --script
+# /// script
+# requires-python = "==3.14.*"
+# dependencies = []
+# ///
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Final
+
+from _lib import (
+    REPO_ROOT,
+    ScriptError,
+    cpu_workers,
+    parse_cargo_binaries,
+    require_binary,
+    require_env_path,
+    require_tool,
+    run_cmd,
+)
+from verify_elf import ARM64_TARGET, X86_TARGET, verify_suite_binaries
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+BASE_RUSTFLAGS: Final[str] = (
+    "-C linker-flavor=ld.lld "
+    "-C target-feature=+crt-static "
+    "-C relocation-model=static "
+    "-C panic=abort "
+    "-C link-arg=-static "
+    "-C link-arg=--no-dynamic-linker "
+    "-C link-arg=--gc-sections "
+    "-C link-arg=-z -C link-arg=noexecstack "
+    "-C link-arg=-z -C link-arg=max-page-size=65536 "
+    "-C link-arg=--build-id=none"
+)
+
+X86_ISA_LEVELS: Final[tuple[str, ...]] = ("v2", "v3", "v4")
+
+X86_USER_CPUS: Final[tuple[str, ...]] = (
+    "qemu64",
+    "Opteron_G1",
+    "Conroe",
+    "Nehalem",
+    "Haswell",
+    "Skylake-Server",
+    "SapphireRapids",
+    "EPYC-Genoa",
+    "max",
+)
+
+ARM64_USER_CPUS: Final[tuple[str, ...]] = (
+    "cortex-a53",
+    "cortex-a72",
+    "neoverse-n1",
+    "max",
+)
+
+X86_KERNEL_FAULT_RE: Final[re.Pattern[str]] = re.compile(
+    r"Kernel panic|Oops:|general protection fault|invalid opcode|segfault at"
+)
+ARM64_KERNEL_FAULT_RE: Final[re.Pattern[str]] = re.compile(
+    r"Kernel panic|Unable to handle kernel|Unhandled fault"
+)
+
+PID1_TIMEOUT_SEC: Final[float] = 60.0
+X86_VM_TIMEOUT_SEC: Final[float] = 90.0
+ARM64_VM_TIMEOUT_SEC: Final[float] = 120.0
+SERIAL_TAIL_LINES: Final[int] = 60
+USER_SUBPOOL_WORKERS: Final[int] = 4
+
+GUEST_USERS: Final[str] = "root:x:0:0:root:/:/bin/sh\nrunner:x:1000:1000:runner:/tmp:/bin/sh\n"
+GUEST_GROUPS: Final[str] = "root:x:0:\nrunner:x:1000:\n"
+
+MUSL_X86_INIT: Final[str] = """#!/bin/busybox sh
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+if [ -w /proc/sys/vm/mmap_min_addr ]; then
+    echo 65536 > /proc/sys/vm/mmap_min_addr
+fi
+
+UNAME_R="$(uname -r)"
+CPU_MODEL="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs || echo unknown)"
+CPU_FLAGS="$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2- || true)"
+echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
+
+/opt/rcore/minimal_entry
+[ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
+[ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
+[ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
+[ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
+[ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
+OUT="$(
+    RCORE_EXPECT_ENV=vm_env_val RCORE_PROBE_VAR=vm_env_val RCORE_REQUIRE_ARG=vm_arg_val \\
+        /opt/rcore/probe_release --expect-arg vm_arg_val
+)"
+[ "$OUT" = "entrypoint_abi_probe ok" ]
+
+set +e
+/opt/rcore/probe_release --exit-code 42 >/tmp/probe42.out
+RC=$?
+set -e
+[ "$RC" -eq 42 ]
+[ "$(cat /tmp/probe42.out)" = "entrypoint_abi_probe ok" ]
+
+[ "$(/opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
+
+OUT="$(
+    setuidgid 1000:1000 env \\
+        RCORE_EXPECT_ENV=u1000 RCORE_PROBE_VAR=u1000 RCORE_REQUIRE_ARG=a1000 \\
+        /opt/rcore/probe_release --expect-arg a1000
+)"
+[ "$OUT" = "entrypoint_abi_probe ok" ]
+[ "$(setuidgid 1000:1000 /opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
+
+CMDLINE="$(cat /proc/cmdline)"
+case " $CMDLINE " in
+    *" rcore_expect_la57=1 "*)
+        echo "$CPU_FLAGS" | grep -qw la57
+        echo "LA57_VERIFIED=1"
+        ;;
+esac
+case " $CMDLINE " in
+    *" rcore_isa=v2 "*)
+        [ "$(/opt/rcore/probe_v2)" = "entrypoint_abi_probe ok" ]
+        ;;
+    *" rcore_isa=v3 "*)
+        [ "$(/opt/rcore/probe_v2)" = "entrypoint_abi_probe ok" ]
+        [ "$(/opt/rcore/probe_v3)" = "entrypoint_abi_probe ok" ]
+        ;;
+    *" rcore_isa=v4 "*)
+        [ "$(/opt/rcore/probe_v2)" = "entrypoint_abi_probe ok" ]
+        [ "$(/opt/rcore/probe_v3)" = "entrypoint_abi_probe ok" ]
+        if echo "$CPU_FLAGS" | grep -qw avx512f; then
+            [ "$(/opt/rcore/probe_v4)" = "entrypoint_abi_probe ok" ]
+            echo "AVX512_EXECUTED=1"
+        fi
+        ;;
+esac
+
+echo "RCORE_VM_PASS"
+echo o > /proc/sysrq-trigger
+sleep 2
+"""
+
+GNU_X86_INIT: Final[str] = """#!/bin/bash
+set -euo pipefail
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
+[[ "$(/opt/rcore/startup_and_mem)" == "startup_and_mem ok" ]]
+[[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
+[[ "$(/opt/rcore/collections_suite)" == "collections_suite ok" ]]
+[[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
+OUT="$(
+    RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
+        /opt/rcore/probe_release --expect-arg gnu_arg
+)"
+[[ "$OUT" == "entrypoint_abi_probe ok" ]]
+[[ "$(/opt/rcore/kernel_edge_runner)" == "kernel_edge_runner ok" ]]
+[[ "$(/bin/chroot --userspec=1000:1000 / /opt/rcore/probe_release)" == "entrypoint_abi_probe ok" ]]
+
+echo "RCORE_GNU_OS_PASS"
+echo o > /proc/sysrq-trigger
+/bin/sleep 2
+"""
+
+MUSL_ARM64_INIT: Final[str] = """#!/bin/busybox sh
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
+/opt/rcore/minimal_entry
+[ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
+[ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
+[ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
+[ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
+OUT="$(
+    RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
+        /opt/rcore/probe_release --expect-arg arm_vm_arg
+)"
+[ "$OUT" = "entrypoint_abi_probe ok" ]
+[ "$(/opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
+[ "$(setuidgid 1000:1000 /opt/rcore/probe_release)" = "entrypoint_abi_probe ok" ]
+
+if grep -m1 '^Features' /proc/cpuinfo | grep -qw sve; then
+    [ "$(/opt/rcore/kernel_edge_runner_sve)" = "kernel_edge_runner ok" ]
+    echo "ARM64_SVE_VERIFIED=1"
+fi
+
+echo "RCORE_ARM64_VM_PASS"
+echo o > /proc/sysrq-trigger
+sleep 2
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class QemuEnv:
+    cargo: str
+    cpio: str
+    qemu_user_x86: str
+    qemu_user_arm64: str
+    qemu_sys_x86: str
+    qemu_sys_arm64: str
+    busybox_x86: Path
+    busybox_arm64: Path
+    gnu_bash: Path
+    gnu_coreutils_bin: Path
+    gnu_closure_info: Path
+    kernel_x86_6_1: Path
+    kernel_x86_6_6: Path
+    kernel_x86_6_12: Path
+    kernel_x86_6_18: Path
+    kernel_x86_7_3: Path
+    kernel_x86_zen: Path
+    kernel_arm64_6_12: Path
+    kernel_arm64_6_18: Path
+
+    @classmethod
+    def from_environ(cls) -> QemuEnv:
+        return cls(
+            cargo=require_tool("cargo"),
+            cpio=require_tool("cpio"),
+            qemu_user_x86=require_tool("qemu-x86_64"),
+            qemu_user_arm64=require_tool("qemu-aarch64"),
+            qemu_sys_x86=require_tool("qemu-system-x86_64"),
+            qemu_sys_arm64=require_tool("qemu-system-aarch64"),
+            busybox_x86=require_env_path("BUSYBOX_STATIC_X86"),
+            busybox_arm64=require_env_path("BUSYBOX_STATIC_ARM64"),
+            gnu_bash=require_env_path("GNU_BASH_BIN"),
+            gnu_coreutils_bin=require_env_path("GNU_COREUTILS_BIN"),
+            gnu_closure_info=require_env_path("GNU_CLOSURE_INFO"),
+            kernel_x86_6_1=require_env_path("KERNEL_X86_6_1"),
+            kernel_x86_6_6=require_env_path("KERNEL_X86_6_6"),
+            kernel_x86_6_12=require_env_path("KERNEL_X86_6_12"),
+            kernel_x86_6_18=require_env_path("KERNEL_X86_6_18"),
+            kernel_x86_7_3=require_env_path("KERNEL_X86_7_3"),
+            kernel_x86_zen=require_env_path("KERNEL_X86_ZEN"),
+            kernel_arm64_6_12=require_env_path("KERNEL_ARM64_6_12"),
+            kernel_arm64_6_18=require_env_path("KERNEL_ARM64_6_18"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltBinaries:
+    dbg_x86: Mapping[str, Path]
+    rel_x86: Mapping[str, Path]
+    dbg_arm64: Mapping[str, Path]
+    rel_arm64: Mapping[str, Path]
+    x86_isa_probes: Mapping[str, Path]
+    arm_edge_sve: Path
+
+
+@dataclass(frozen=True, slots=True)
+class InitrdSet:
+    pid1: Path
+    musl_x86: Path
+    gnu_x86: Path
+    musl_arm64: Path
+
+
+@dataclass(frozen=True, slots=True)
+class UserX86Check:
+    check_id: int
+    label: str
+    priority: int
+
+
+@dataclass(frozen=True, slots=True)
+class UserArm64Check:
+    check_id: int
+    label: str
+    priority: int
+
+
+@dataclass(frozen=True, slots=True)
+class BarePid1VmCheck:
+    check_id: int
+    label: str
+    priority: int
+    accel: str
+    cpu: str
+    kernel: Path
+    initrd: Path
+
+
+@dataclass(frozen=True, slots=True)
+class X86VmCheck:
+    check_id: int
+    label: str
+    priority: int
+    accel: str
+    cpu: str
+    kernel: Path
+    initrd: Path
+    cmdline: str
+    expect_marker: str
+    extra_marker: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Arm64VmCheck:
+    check_id: int
+    label: str
+    priority: int
+    cpu: str
+    kernel: Path
+    initrd: Path
+    extra_marker: str | None = None
+
+
+type MatrixCheck = UserX86Check | UserArm64Check | BarePid1VmCheck | X86VmCheck | Arm64VmCheck
+
+
+@dataclass(frozen=True, slots=True)
+class CheckOutcome:
+    check_id: int
+    label: str
+    ok: bool
+    details: str = ""
+
+
+def _log_step(message: str) -> None:
+    print(f"\n==> {message}", flush=True)
+
+
+def _copy_executable(src: Path, dst: Path) -> None:
+    shutil.copyfile(src, dst)
+    dst.chmod(0o755)
+
+
+def _write_executable_script(dst: Path, content: str) -> None:
+    dst.write_text(content, encoding="utf-8")
+    dst.chmod(0o755)
+
+
+def _force_rmtree(root: Path) -> None:
+    if not root.exists():
+        return
+    for dirpath_str, dirnames, filenames in os.walk(root, followlinks=False):
+        dirpath = Path(dirpath_str)
+        if not dirpath.is_symlink():
+            dirpath.chmod(0o700)
+        for dname in dirnames:
+            sub = dirpath / dname
+            if not sub.is_symlink():
+                sub.chmod(0o700)
+        for fname in filenames:
+            fpath = dirpath / fname
+            if not fpath.is_symlink():
+                fpath.chmod(0o600)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+@dataclass(frozen=True, slots=True)
+class IsaBuildSpec:
+    target_dir: Path
+    rustflags: str
+    target_triple: str
+    test_name: str
+    dest_path: Path
+
+
+def _build_single_isa_binary(cargo: str, spec: IsaBuildSpec) -> Path:
+    out = run_cmd(
+        [
+            cargo,
+            "build",
+            "--offline",
+            "--locked",
+            "--release",
+            "--target",
+            spec.target_triple,
+            "--test",
+            spec.test_name,
+            "--message-format=json",
+        ],
+        env={
+            "CARGO_TARGET_DIR": str(spec.target_dir),
+            "RUSTFLAGS": spec.rustflags,
+        },
+    ).stdout
+    bins = parse_cargo_binaries(out, target_triple=spec.target_triple)
+    built = require_binary(
+        bins, spec.test_name, context=f"{spec.target_triple} ({spec.target_dir.name})"
+    )
+    _copy_executable(built, spec.dest_path)
+    return spec.dest_path
+
+
+def _build_all_binaries(qenv: QemuEnv, work_dir: Path) -> BuiltBinaries:
+    _log_step("Building x86_64 (debug + release), aarch64 (release + SVE), and ISA-level binaries")
+
+    base_args = [
+        "--offline",
+        "--locked",
+        "--target",
+        X86_TARGET,
+        "--target",
+        ARM64_TARGET,
+        "--tests",
+        "--message-format=json",
+    ]
+
+    def build_baseline() -> tuple[str, str]:
+        dbg = run_cmd([qenv.cargo, "build", *base_args]).stdout
+        rel = run_cmd([qenv.cargo, "build", "--release", *base_args]).stdout
+        return dbg, rel
+
+    x86_specs = {
+        lvl: IsaBuildSpec(
+            target_dir=REPO_ROOT / "target" / f"isa-x86-{lvl}",
+            rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=x86-64-{lvl}",
+            target_triple=X86_TARGET,
+            test_name="entrypoint_abi_probe",
+            dest_path=work_dir / f"probe-x86-64-{lvl}",
+        )
+        for lvl in X86_ISA_LEVELS
+    }
+    arm_sve_spec = IsaBuildSpec(
+        target_dir=REPO_ROOT / "target" / "isa-arm-sve",
+        rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=neoverse-v1 -C target-feature=+sve",
+        target_triple=ARM64_TARGET,
+        test_name="kernel_edge_runner",
+        dest_path=work_dir / "kernel_edge_runner_sve",
+    )
+
+    warm_isa_cache = arm_sve_spec.target_dir.is_dir()
+    if warm_isa_cache:
+        dbg_out, rel_out = build_baseline()
+        isa_probes = {
+            lvl: _build_single_isa_binary(qenv.cargo, spec) for lvl, spec in x86_specs.items()
+        }
+        arm_sve = _build_single_isa_binary(qenv.cargo, arm_sve_spec)
+    else:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            base_fut = pool.submit(build_baseline)
+            x86_futs = {
+                lvl: pool.submit(_build_single_isa_binary, qenv.cargo, spec)
+                for lvl, spec in x86_specs.items()
+            }
+            arm_sve_fut = pool.submit(_build_single_isa_binary, qenv.cargo, arm_sve_spec)
+            dbg_out, rel_out = base_fut.result()
+            isa_probes = {lvl: fut.result() for lvl, fut in x86_futs.items()}
+            arm_sve = arm_sve_fut.result()
+
+    return BuiltBinaries(
+        dbg_x86=parse_cargo_binaries(dbg_out, target_triple=X86_TARGET),
+        rel_x86=parse_cargo_binaries(rel_out, target_triple=X86_TARGET),
+        dbg_arm64=parse_cargo_binaries(dbg_out, target_triple=ARM64_TARGET),
+        rel_arm64=parse_cargo_binaries(rel_out, target_triple=ARM64_TARGET),
+        x86_isa_probes=isa_probes,
+        arm_edge_sve=arm_sve,
+    )
+
+
+def _pack_cpio_newc(cpio_bin: str, rootfs_dir: Path, output_cpio: Path) -> None:
+    entries: list[str] = ["."]
+    for dirpath_str, dirnames, filenames in os.walk(rootfs_dir, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath_str).relative_to(rootfs_dir)
+        prefix = "." if rel_dir == Path() else f"./{rel_dir.as_posix()}"
+        entries.extend(f"{prefix}/{name}" for name in (*dirnames, *filenames))
+
+    payload = ("\0".join(entries) + "\0").encode("utf-8")
+    with output_cpio.open("wb") as out_file:
+        proc = subprocess.run(
+            [cpio_bin, "--null", "-o", "-H", "newc", "--quiet"],
+            cwd=rootfs_dir,
+            input=payload,
+            stdout=out_file,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ScriptError(f"cpio archive creation failed for {output_cpio}: {err}")
+
+
+def _build_pid1_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Path:
+    rootfs = work_dir / "rootfs-pid1"
+    (rootfs / "dev").mkdir(parents=True)
+    _copy_executable(
+        require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release"),
+        rootfs / "init",
+    )
+    out_cpio = work_dir / "initrd-pid1.cpio"
+    _pack_cpio_newc(qenv.cpio, rootfs, out_cpio)
+    return out_cpio
+
+
+def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Path:
+    rootfs = work_dir / "rootfs-musl"
+    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "opt/rcore"):
+        (rootfs / sub).mkdir(parents=True, exist_ok=True)
+
+    _copy_executable(qenv.busybox_x86, rootfs / "bin" / "busybox")
+    for applet in (
+        "sh",
+        "mount",
+        "uname",
+        "grep",
+        "cut",
+        "cat",
+        "xargs",
+        "setuidgid",
+        "env",
+        "sleep",
+    ):
+        (rootfs / "bin" / applet).symlink_to("busybox")
+
+    (rootfs / "etc" / "passwd").write_text(GUEST_USERS, encoding="utf-8")
+    (rootfs / "etc" / "group").write_text(GUEST_GROUPS, encoding="utf-8")
+
+    rcore_dir = rootfs / "opt" / "rcore"
+    _copy_executable(
+        require_binary(bins.dbg_x86, "entrypoint_abi_probe", context="x86_64 debug"),
+        rcore_dir / "probe_debug",
+    )
+    _copy_executable(
+        require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release"),
+        rcore_dir / "probe_release",
+    )
+    for suite in (
+        "kernel_edge_runner",
+        "minimal_entry",
+        "startup_and_mem",
+        "alloc_suite",
+        "collections_suite",
+        "determinism_suite",
+    ):
+        _copy_executable(
+            require_binary(bins.rel_x86, suite, context="x86_64 release"),
+            rcore_dir / suite,
+        )
+    for lvl in X86_ISA_LEVELS:
+        _copy_executable(bins.x86_isa_probes[lvl], rcore_dir / f"probe_{lvl}")
+
+    _write_executable_script(rootfs / "init", MUSL_X86_INIT)
+    out_cpio = work_dir / "initrd-musl-x86.cpio"
+    _pack_cpio_newc(qenv.cpio, rootfs, out_cpio)
+    return out_cpio
+
+
+def _copy_nix_closure(closure_info: Path, rootfs: Path) -> None:
+    store_paths = (closure_info / "store-paths").read_text(encoding="utf-8")
+    for line in store_paths.splitlines():
+        store_str = line.strip()
+        if not store_str:
+            continue
+        src_pkg = Path(store_str)
+        dst_pkg = rootfs / "nix" / "store" / src_pkg.name
+        dst_pkg.mkdir(parents=True, exist_ok=True)
+        for sub_name in ("bin", "sbin", "lib", "lib64", "libexec", "etc"):
+            src_sub = src_pkg / sub_name
+            dst_sub = dst_pkg / sub_name
+            if src_sub.is_symlink():
+                dst_sub.symlink_to(src_sub.readlink())
+            elif src_sub.is_dir():
+                shutil.copytree(src_sub, dst_sub, symlinks=True, dirs_exist_ok=True)
+            elif src_sub.exists():
+                shutil.copy2(src_sub, dst_sub, follow_symlinks=False)
+
+
+def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Path:
+    rootfs = work_dir / "rootfs-gnu"
+    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "nix/store", "opt/rcore"):
+        (rootfs / sub).mkdir(parents=True, exist_ok=True)
+
+    _copy_nix_closure(qenv.gnu_closure_info, rootfs)
+
+    (rootfs / "bin" / "bash").symlink_to(qenv.gnu_bash)
+    (rootfs / "bin" / "sh").symlink_to(qenv.gnu_bash)
+    for tool in (
+        "uname",
+        "cat",
+        "grep",
+        "cut",
+        "tr",
+        "head",
+        "env",
+        "chmod",
+        "chroot",
+        "sleep",
+        "echo",
+    ):
+        tool_path = qenv.gnu_coreutils_bin / tool
+        if tool_path.is_file() and os.access(tool_path, os.X_OK):
+            (rootfs / "bin" / tool).symlink_to(tool_path)
+
+    _copy_executable(qenv.busybox_x86, rootfs / "bin" / "busybox")
+    rcore_dir = rootfs / "opt" / "rcore"
+    _copy_executable(
+        require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release"),
+        rcore_dir / "probe_release",
+    )
+    for suite in (
+        "kernel_edge_runner",
+        "startup_and_mem",
+        "alloc_suite",
+        "collections_suite",
+        "determinism_suite",
+    ):
+        _copy_executable(
+            require_binary(bins.rel_x86, suite, context="x86_64 release"),
+            rcore_dir / suite,
+        )
+
+    _write_executable_script(rootfs / "init", GNU_X86_INIT)
+    out_cpio = work_dir / "initrd-gnu-x86.cpio"
+    _pack_cpio_newc(qenv.cpio, rootfs, out_cpio)
+    return out_cpio
+
+
+def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Path:
+    rootfs = work_dir / "rootfs-arm64"
+    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "opt/rcore"):
+        (rootfs / sub).mkdir(parents=True, exist_ok=True)
+
+    _copy_executable(qenv.busybox_arm64, rootfs / "bin" / "busybox")
+    for applet in ("sh", "mount", "uname", "grep", "setuidgid", "sleep"):
+        (rootfs / "bin" / applet).symlink_to("busybox")
+
+    (rootfs / "etc" / "passwd").write_text(GUEST_USERS, encoding="utf-8")
+    (rootfs / "etc" / "group").write_text(GUEST_GROUPS, encoding="utf-8")
+
+    rcore_dir = rootfs / "opt" / "rcore"
+    _copy_executable(
+        require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release"),
+        rcore_dir / "probe_release",
+    )
+    _copy_executable(bins.arm_edge_sve, rcore_dir / "kernel_edge_runner_sve")
+    for suite in (
+        "kernel_edge_runner",
+        "minimal_entry",
+        "startup_and_mem",
+        "alloc_suite",
+        "collections_suite",
+        "determinism_suite",
+    ):
+        _copy_executable(
+            require_binary(bins.rel_arm64, suite, context="aarch64 release"),
+            rcore_dir / suite,
+        )
+
+    _write_executable_script(rootfs / "init", MUSL_ARM64_INIT)
+    out_cpio = work_dir / "initrd-musl-arm64.cpio"
+    _pack_cpio_newc(qenv.cpio, rootfs, out_cpio)
+    return out_cpio
+
+
+def _build_all_initrds(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> InitrdSet:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pid1_fut = pool.submit(_build_pid1_initrd, qenv, bins, work_dir)
+        musl_x86_fut = pool.submit(_build_musl_x86_initrd, qenv, bins, work_dir)
+        gnu_x86_fut = pool.submit(_build_gnu_x86_initrd, qenv, bins, work_dir)
+        musl_arm64_fut = pool.submit(_build_musl_arm64_initrd, qenv, bins, work_dir)
+        return InitrdSet(
+            pid1=pid1_fut.result(),
+            musl_x86=musl_x86_fut.result(),
+            gnu_x86=gnu_x86_fut.result(),
+            musl_arm64=musl_arm64_fut.result(),
+        )
+
+
+def _format_vm_failure(label: str, qemu_stderr: str, serial_log: str) -> str:
+    tail = "\n".join(serial_log.splitlines()[-SERIAL_TAIL_LINES:])
+    parts = [f"FAILED VM [{label}]"]
+    if qemu_stderr.strip():
+        parts.append(f"--- qemu stderr ---\n{qemu_stderr.strip()}")
+    if tail.strip():
+        parts.append(f"--- serial log tail ---\n{tail.strip()}")
+    return "\n".join(parts)
+
+
+def _invoke_qemu_vm(
+    cmd: Sequence[str],
+    serial_log_path: Path,
+    timeout_sec: float,
+) -> tuple[bool, str, str]:
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            cwd=REPO_ROOT,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+        qemu_err = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p)
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        raw_err = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        qemu_err = f"QEMU timed out after {timeout_sec}s\n{raw_err}".strip()
+
+    serial_text = (
+        serial_log_path.read_text(encoding="utf-8", errors="replace")
+        if serial_log_path.is_file()
+        else ""
+    )
+    return timed_out, qemu_err, serial_text
+
+
+def _run_user_x86_check(
+    qenv: QemuEnv,
+    bins: BuiltBinaries,
+    check: UserX86Check,
+) -> CheckOutcome:
+    probe = require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release")
+    env = {
+        "RCORE_EXPECT_ENV": "u_ok",
+        "RCORE_PROBE_VAR": "u_ok",
+        "RCORE_REQUIRE_ARG": "arg_ok",
+    }
+
+    def run_cpu(cpu: str) -> None:
+        out = run_cmd(
+            [
+                qenv.qemu_user_x86,
+                "-cpu",
+                cpu,
+                "-B",
+                "0x10000000",
+                str(probe),
+                "--expect-arg",
+                "arg_ok",
+            ],
+            env=env,
+        ).stdout.strip()
+        if out != "entrypoint_abi_probe ok":
+            raise ScriptError(f"qemu-x86_64 ({cpu}) unexpected output: {out!r}")
+
+    try:
+        with ThreadPoolExecutor(max_workers=USER_SUBPOOL_WORKERS) as pool:
+            for fut in [pool.submit(run_cpu, cpu) for cpu in X86_USER_CPUS]:
+                fut.result()
+    except ScriptError as err:
+        return CheckOutcome(check_id=check.check_id, label=check.label, ok=False, details=str(err))
+    return CheckOutcome(check_id=check.check_id, label=check.label, ok=True)
+
+
+def _run_user_arm64_check(
+    qenv: QemuEnv,
+    bins: BuiltBinaries,
+    check: UserArm64Check,
+) -> CheckOutcome:
+    probe = require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release")
+    minimal = require_binary(bins.rel_arm64, "minimal_entry", context="aarch64 release")
+    expected_suites = tuple(
+        (
+            require_binary(bins.rel_arm64, name, context="aarch64 release"),
+            f"{name} ok",
+        )
+        for name in ("startup_and_mem", "alloc_suite", "collections_suite", "determinism_suite")
+    )
+    probe_env = {
+        "RCORE_EXPECT_ENV": "arm_ok",
+        "RCORE_PROBE_VAR": "arm_ok",
+        "RCORE_REQUIRE_ARG": "arm_arg",
+    }
+
+    def run_cpu(cpu: str) -> None:
+        probe_out = run_cmd(
+            [qenv.qemu_user_arm64, "-cpu", cpu, str(probe), "--expect-arg", "arm_arg"],
+            env=probe_env,
+        ).stdout.strip()
+        if probe_out != "entrypoint_abi_probe ok":
+            raise ScriptError(f"qemu-aarch64 ({cpu}) probe output mismatch: {probe_out!r}")
+        for suite_bin, expected in expected_suites:
+            out = run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(suite_bin)]).stdout.strip()
+            if out != expected:
+                raise ScriptError(f"qemu-aarch64 ({cpu}) {suite_bin.name} mismatch: {out!r}")
+        run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(minimal)])
+
+    try:
+        with ThreadPoolExecutor(max_workers=USER_SUBPOOL_WORKERS) as pool:
+            for fut in [pool.submit(run_cpu, cpu) for cpu in ARM64_USER_CPUS]:
+                fut.result()
+    except ScriptError as err:
+        return CheckOutcome(check_id=check.check_id, label=check.label, ok=False, details=str(err))
+    return CheckOutcome(check_id=check.check_id, label=check.label, ok=True)
+
+
+def _run_pid1_vm_check(
+    qenv: QemuEnv,
+    work_dir: Path,
+    check: BarePid1VmCheck,
+) -> CheckOutcome:
+    serial_log = work_dir / f"vm-{check.check_id}.log"
+    cmd = [
+        qenv.qemu_sys_x86,
+        "-accel",
+        check.accel,
+        "-cpu",
+        check.cpu,
+        "-m",
+        "256M",
+        "-vga",
+        "none",
+        "-nic",
+        "none",
+        "-display",
+        "none",
+        "-serial",
+        f"file:{serial_log}",
+        "-no-reboot",
+        "-kernel",
+        str(check.kernel),
+        "-initrd",
+        str(check.initrd),
+        "-append",
+        "console=ttyS0 quiet panic=-1 rdinit=/init",
+    ]
+    timed_out, qemu_err, serial_text = _invoke_qemu_vm(cmd, serial_log, PID1_TIMEOUT_SEC)
+    ok = (
+        not timed_out
+        and "entrypoint_abi_probe ok" in serial_text
+        and "exitcode=0x00000000" in serial_text
+    )
+    details = "" if ok else _format_vm_failure(check.label, qemu_err, serial_text)
+    return CheckOutcome(check_id=check.check_id, label=check.label, ok=ok, details=details)
+
+
+def _run_x86_vm_check(
+    qenv: QemuEnv,
+    work_dir: Path,
+    check: X86VmCheck,
+) -> CheckOutcome:
+    serial_log = work_dir / f"vm-{check.check_id}.log"
+    extra_kargs = "pci=off i8042.noaux i8042.nokbd " if check.accel == "tcg" else ""
+    cmd = [
+        qenv.qemu_sys_x86,
+        "-accel",
+        check.accel,
+        "-cpu",
+        check.cpu,
+        "-m",
+        "256M",
+        "-smp",
+        "1",
+        "-vga",
+        "none",
+        "-nic",
+        "none",
+        "-display",
+        "none",
+        "-serial",
+        f"file:{serial_log}",
+        "-no-reboot",
+        "-kernel",
+        str(check.kernel),
+        "-initrd",
+        str(check.initrd),
+        "-append",
+        f"console=ttyS0 quiet panic=-1 {extra_kargs}{check.cmdline}",
+    ]
+    timed_out, qemu_err, serial_text = _invoke_qemu_vm(cmd, serial_log, X86_VM_TIMEOUT_SEC)
+    ok = (
+        not timed_out
+        and check.expect_marker in serial_text
+        and (check.extra_marker is None or check.extra_marker in serial_text)
+        and X86_KERNEL_FAULT_RE.search(serial_text) is None
+    )
+    details = "" if ok else _format_vm_failure(check.label, qemu_err, serial_text)
+    return CheckOutcome(check_id=check.check_id, label=check.label, ok=ok, details=details)
+
+
+def _run_arm64_vm_check(
+    qenv: QemuEnv,
+    work_dir: Path,
+    check: Arm64VmCheck,
+) -> CheckOutcome:
+    serial_log = work_dir / f"vm-{check.check_id}.log"
+    cmd = [
+        qenv.qemu_sys_arm64,
+        "-machine",
+        "virt",
+        "-accel",
+        "tcg,thread=multi",
+        "-cpu",
+        check.cpu,
+        "-m",
+        "256M",
+        "-smp",
+        "2",
+        "-nodefaults",
+        "-no-user-config",
+        "-display",
+        "none",
+        "-serial",
+        f"file:{serial_log}",
+        "-no-reboot",
+        "-kernel",
+        str(check.kernel),
+        "-initrd",
+        str(check.initrd),
+        "-append",
+        "console=ttyAMA0 quiet panic=-1 nokaslr rdinit=/init",
+    ]
+    timed_out, qemu_err, serial_text = _invoke_qemu_vm(cmd, serial_log, ARM64_VM_TIMEOUT_SEC)
+    ok = (
+        not timed_out
+        and "RCORE_ARM64_VM_PASS" in serial_text
+        and (check.extra_marker is None or check.extra_marker in serial_text)
+        and ARM64_KERNEL_FAULT_RE.search(serial_text) is None
+    )
+    details = "" if ok else _format_vm_failure(check.label, qemu_err, serial_text)
+    return CheckOutcome(check_id=check.check_id, label=check.label, ok=ok, details=details)
+
+
+def _execute_check(
+    qenv: QemuEnv,
+    bins: BuiltBinaries,
+    work_dir: Path,
+    check: MatrixCheck,
+) -> CheckOutcome:
+    match check:
+        case UserX86Check():
+            return _run_user_x86_check(qenv, bins, check)
+        case UserArm64Check():
+            return _run_user_arm64_check(qenv, bins, check)
+        case BarePid1VmCheck():
+            return _run_pid1_vm_check(qenv, work_dir, check)
+        case X86VmCheck():
+            return _run_x86_vm_check(qenv, work_dir, check)
+        case Arm64VmCheck():
+            return _run_arm64_vm_check(qenv, work_dir, check)
+
+
+def _host_has_avx512f() -> bool:
+    cpuinfo = Path("/proc/cpuinfo")
+    if not cpuinfo.is_file():
+        return False
+    for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("flags"):
+            _, _, flags = line.partition(":")
+            return "avx512f" in flags.split()
+    return False
+
+
+def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
+    kvm_dev = Path("/dev/kvm")
+    has_kvm = kvm_dev.exists() and os.access(kvm_dev, os.R_OK | os.W_OK)
+    fast_accel = "kvm" if has_kvm else "tcg"
+    fast_cpu = "host" if has_kvm else "max"
+
+    checks: list[MatrixCheck] = [
+        UserX86Check(
+            check_id=2,
+            label="qemu-x86_64 user-mode across 9 CPU models with shifted guest base",
+            priority=40,
+        ),
+        UserArm64Check(
+            check_id=3,
+            label=(
+                "qemu-aarch64 user-mode across Armv8.0..Armv9 CPUs "
+                "(cortex-a53, cortex-a72, neoverse-n1, max/BTI)"
+            ),
+            priority=41,
+        ),
+        BarePid1VmCheck(
+            check_id=4,
+            label="Bare Linux kernel PID-1 (/init) exited cleanly with exitcode=0x00000000",
+            priority=38,
+            accel=fast_accel,
+            cpu=fast_cpu,
+            kernel=qenv.kernel_x86_6_18,
+            initrd=initrds.pid1,
+        ),
+    ]
+
+    kernel_matrix: tuple[tuple[int, str, Path], ...] = (
+        (5, "Kernel Linux 6.1 LTS (Musl/BusyBox OS, root + UID 1000)", qenv.kernel_x86_6_1),
+        (6, "Kernel Linux 6.6 LTS (Musl/BusyBox OS, root + UID 1000)", qenv.kernel_x86_6_6),
+        (7, "Kernel Linux 6.12 LTS (Musl/BusyBox OS, root + UID 1000)", qenv.kernel_x86_6_12),
+        (8, "Kernel Linux 6.18 LTS (Musl/BusyBox OS, root + UID 1000)", qenv.kernel_x86_6_18),
+        (9, "Kernel Linux 7.3 Stable (Musl/BusyBox OS, root + UID 1000)", qenv.kernel_x86_7_3),
+        (10, "Kernel Linux 7.3 Zen (Musl/BusyBox OS, root + UID 1000)", qenv.kernel_x86_zen),
+    )
+    for cid, label, kernel in kernel_matrix:
+        checks.append(
+            X86VmCheck(
+                check_id=cid,
+                label=label,
+                priority=30,
+                accel=fast_accel,
+                cpu=fast_cpu,
+                kernel=kernel,
+                initrd=initrds.musl_x86,
+                cmdline="nokaslr rdinit=/init",
+                expect_marker="RCORE_VM_PASS",
+            )
+        )
+
+    checks.extend(
+        (
+            X86VmCheck(
+                check_id=11,
+                label=(
+                    "Hardened Kernel Profile (PTI + KASLR + vsyscall=none "
+                    "+ ia32_emulation=0 + ibt=on + mmap_min_addr=65536)"
+                ),
+                priority=28,
+                accel=fast_accel,
+                cpu=fast_cpu,
+                kernel=qenv.kernel_x86_7_3,
+                initrd=initrds.musl_x86,
+                cmdline=(
+                    "kaslr pti=on vsyscall=none ia32_emulation=0 "
+                    "randomize_kstack_offset=on page_alloc.shuffle=1 ibt=on rdinit=/init"
+                ),
+                expect_marker="RCORE_VM_PASS",
+            ),
+            X86VmCheck(
+                check_id=12,
+                label=(
+                    "GNU/glibc Multi-User OS Userland "
+                    "(bash + coreutils + chroot UID 1000 on Linux 6.12 LTS)"
+                ),
+                priority=25,
+                accel=fast_accel,
+                cpu=fast_cpu,
+                kernel=qenv.kernel_x86_6_12,
+                initrd=initrds.gnu_x86,
+                cmdline="rdinit=/init",
+                expect_marker="RCORE_GNU_OS_PASS",
+            ),
+            X86VmCheck(
+                check_id=13,
+                label=(
+                    "GNU/glibc Multi-User OS Userland "
+                    "(bash + coreutils + chroot UID 1000 on Linux 7.3)"
+                ),
+                priority=26,
+                accel=fast_accel,
+                cpu=fast_cpu,
+                kernel=qenv.kernel_x86_7_3,
+                initrd=initrds.gnu_x86,
+                cmdline="rdinit=/init",
+                expect_marker="RCORE_GNU_OS_PASS",
+            ),
+        )
+    )
+
+    tcg_x86_specs: tuple[tuple[int, str, str, Path, str, str | None], ...] = (
+        (
+            14,
+            "x86_64 CPU [TCG]: AMD Opteron_G1 (2003 K8 baseline x86-64-v1)",
+            "Opteron_G1",
+            qenv.kernel_x86_6_12,
+            "nokaslr no5lvl rdinit=/init",
+            None,
+        ),
+        (
+            15,
+            "x86_64 CPU [TCG]: Intel Conroe (2006 Core 2 EM64T x86-64-v1)",
+            "Conroe",
+            qenv.kernel_x86_6_12,
+            "nokaslr no5lvl rdinit=/init",
+            None,
+        ),
+        (
+            16,
+            "x86_64 CPU [TCG]: Intel Nehalem (2008 x86-64-v2 + target-cpu=x86-64-v2)",
+            "Nehalem",
+            qenv.kernel_x86_6_12,
+            "nokaslr no5lvl rcore_isa=v2 rdinit=/init",
+            None,
+        ),
+        (
+            17,
+            "x86_64 CPU [TCG]: Intel SandyBridge (2011 AVX1)",
+            "SandyBridge",
+            qenv.kernel_x86_6_12,
+            "nokaslr no5lvl rcore_isa=v2 rdinit=/init",
+            None,
+        ),
+        (
+            18,
+            "x86_64 CPU [TCG]: Intel Haswell (2013 x86-64-v3 AVX2/BMI2 + target-cpu=x86-64-v3)",
+            "Haswell",
+            qenv.kernel_x86_6_12,
+            "nokaslr no5lvl rcore_isa=v3 rdinit=/init",
+            None,
+        ),
+        (
+            19,
+            "x86_64 CPU [TCG]: Intel Skylake-Server (2017 Xeon)",
+            "Skylake-Server",
+            qenv.kernel_x86_6_18,
+            "nokaslr no5lvl rcore_isa=v4 rdinit=/init",
+            None,
+        ),
+        (
+            20,
+            "x86_64 CPU [TCG]: Intel Icelake-Server (5-level paging LA57 57-bit VA)",
+            "Icelake-Server,+la57",
+            qenv.kernel_x86_6_18,
+            "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init",
+            "LA57_VERIFIED=1",
+        ),
+        (
+            21,
+            "x86_64 CPU [TCG]: Intel SapphireRapids (Intel CET IBT+SHSTK + LA57)",
+            "SapphireRapids,+la57",
+            qenv.kernel_x86_7_3,
+            "nokaslr ibt=on rcore_expect_la57=1 rcore_isa=v4 rdinit=/init",
+            "LA57_VERIFIED=1",
+        ),
+        (
+            22,
+            "x86_64 CPU [TCG]: Intel GraniteRapids (Xeon 6)",
+            "GraniteRapids",
+            qenv.kernel_x86_7_3,
+            "nokaslr rcore_isa=v4 rdinit=/init",
+            None,
+        ),
+        (
+            23,
+            "x86_64 CPU [TCG]: Intel ClearwaterForest (E-core Xeon)",
+            "ClearwaterForest",
+            qenv.kernel_x86_7_3,
+            "nokaslr rcore_isa=v3 rdinit=/init",
+            None,
+        ),
+        (
+            24,
+            "x86_64 CPU [TCG]: Intel Denverton (Atom server)",
+            "Denverton",
+            qenv.kernel_x86_6_12,
+            "nokaslr no5lvl rdinit=/init",
+            None,
+        ),
+        (
+            25,
+            "x86_64 CPU [TCG]: AMD EPYC (Zen 1)",
+            "EPYC",
+            qenv.kernel_x86_6_12,
+            "nokaslr no5lvl rcore_isa=v3 rdinit=/init",
+            None,
+        ),
+        (
+            26,
+            "x86_64 CPU [TCG]: AMD EPYC-Rome (Zen 2 + UMIP)",
+            "EPYC-Rome",
+            qenv.kernel_x86_6_18,
+            "nokaslr no5lvl rcore_isa=v3 rdinit=/init",
+            None,
+        ),
+        (
+            27,
+            "x86_64 CPU [TCG]: AMD EPYC-Milan (Zen 3 + PKU + FSRM)",
+            "EPYC-Milan",
+            qenv.kernel_x86_6_18,
+            "nokaslr no5lvl rcore_isa=v3 rdinit=/init",
+            None,
+        ),
+        (
+            28,
+            "x86_64 CPU [TCG]: AMD EPYC-Genoa (Zen 4 + LA57 + CET SHSTK)",
+            "EPYC-Genoa,+la57",
+            qenv.kernel_x86_7_3,
+            "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init",
+            "LA57_VERIFIED=1",
+        ),
+        (
+            29,
+            "x86_64 CPU [TCG]: AMD EPYC-Turin (Zen 5)",
+            "EPYC-Turin",
+            qenv.kernel_x86_7_3,
+            "nokaslr rcore_isa=v4 rdinit=/init",
+            None,
+        ),
+        (
+            30,
+            "x86_64 CPU [TCG]: Hygon Dhyana",
+            "Dhyana",
+            qenv.kernel_x86_6_12,
+            "nokaslr no5lvl rdinit=/init",
+            None,
+        ),
+    )
+    for cid, label, cpu, kernel, cmdline, extra in tcg_x86_specs:
+        checks.append(
+            X86VmCheck(
+                check_id=cid,
+                label=label,
+                priority=10,
+                accel="tcg",
+                cpu=cpu,
+                kernel=kernel,
+                initrd=initrds.musl_x86,
+                cmdline=cmdline,
+                expect_marker="RCORE_VM_PASS",
+                extra_marker=extra,
+            )
+        )
+
+    next_id = 31
+    if has_kvm:
+        if _host_has_avx512f():
+            kvm_label = (
+                "x86_64 CPU [KVM Hardware]: Host physical CPU "
+                "(-accel kvm -cpu host + AVX-512 x86-64-v4)"
+            )
+            kvm_extra: str | None = "AVX512_EXECUTED=1"
+        else:
+            kvm_label = "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host)"
+            kvm_extra = None
+        checks.append(
+            X86VmCheck(
+                check_id=next_id,
+                label=kvm_label,
+                priority=35,
+                accel="kvm",
+                cpu="host",
+                kernel=qenv.kernel_x86_7_3,
+                initrd=initrds.musl_x86,
+                cmdline="rcore_isa=v4 rdinit=/init",
+                expect_marker="RCORE_VM_PASS",
+                extra_marker=kvm_extra,
+            )
+        )
+        next_id += 1
+
+    # `pauth-impdef=on` uses QEMU's fast implementation-defined PAC cipher instead of software
+    # QARMA5 on every kernel call while still enforcing Armv9 PAC + BTI + SVE.
+    checks.extend(
+        (
+            Arm64VmCheck(
+                check_id=next_id,
+                label="AArch64 VM [TCG]: Cortex-A53 (Armv8.0-A baseline) on Linux 6.12 LTS",
+                priority=2,
+                cpu="cortex-a53",
+                kernel=qenv.kernel_arm64_6_12,
+                initrd=initrds.musl_arm64,
+            ),
+            Arm64VmCheck(
+                check_id=next_id + 1,
+                label="AArch64 VM [TCG]: Max (Armv9 + BTI + PAC + SVE) on Linux 6.18 LTS",
+                priority=1,
+                cpu="max,pauth-impdef=on",
+                kernel=qenv.kernel_arm64_6_18,
+                initrd=initrds.musl_arm64,
+                extra_marker="ARM64_SVE_VERIFIED=1",
+            ),
+        )
+    )
+    return checks
+
+
+def main() -> int:
+    qenv = QemuEnv.from_environ()
+    work_dir = Path(tempfile.mkdtemp(prefix="rcore-qemu-matrix."))
+    try:
+        bins = _build_all_binaries(qenv, work_dir)
+
+        _log_step(
+            "Verifying static ELF headers, Linux ABI notes, W^X segments, and 64 KiB alignment"
+        )
+        elf_count = verify_suite_binaries(
+            debug_x86=bins.dbg_x86,
+            release_x86=bins.rel_x86,
+            debug_arm64=bins.dbg_arm64,
+            release_arm64=bins.rel_arm64,
+        )
+        print(f"verify-elf ok ({elf_count} debug/release x86_64 + aarch64 binaries verified)")
+        print(
+            "  [PASS 01] ELF invariants verified on x86_64 and aarch64 "
+            "(including minimal zero-call binary)",
+            flush=True,
+        )
+
+        initrds = _build_all_initrds(qenv, bins, work_dir)
+        checks = _build_check_plan(qenv, initrds)
+        scheduled = sorted(checks, key=lambda c: (c.priority, c.check_id))
+
+        workers = cpu_workers()
+        _log_step(
+            f"Executing parallel QEMU user-mode, multi-kernel, multi-OS, x86_64 TCG/KVM, "
+            f"and AArch64 VM matrix ({workers} workers)"
+        )
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_execute_check, qenv, bins, work_dir, chk) for chk in scheduled]
+            outcomes = sorted((fut.result() for fut in futures), key=lambda o: o.check_id)
+
+        failed = False
+        for outcome in outcomes:
+            if outcome.ok:
+                print(f"  [PASS {outcome.check_id:02d}] {outcome.label}")
+            else:
+                failed = True
+                print(f"  [FAIL {outcome.check_id:02d}] {outcome.label}", file=sys.stderr)
+                if outcome.details:
+                    print(outcome.details, file=sys.stderr)
+
+        if failed:
+            return 1
+
+        total = len(outcomes) + 1
+        banner = "=" * 60
+        print(f"\n{banner}")
+        print(f"ALL {total} QEMU HARDWARE, KERNEL, AND OS VERIFICATION CHECKS PASSED!")
+        print(banner)
+        return 0
+    finally:
+        _force_rmtree(work_dir)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ScriptError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        raise SystemExit(1) from None

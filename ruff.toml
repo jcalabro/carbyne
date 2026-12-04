@@ -1,0 +1,22 @@
+target-version = "py314"
+line-length = 100
+
+[lint]
+select = ["ALL"]
+ignore = [
+    "COM812", # Managed by `ruff format`
+    "CPY001", # Repository does not use per-file copyright headers
+    "D",      # Short high-level comments only (per AGENTS.md), no boilerplate docstrings
+    "EM101",  # Allow concise inline error messages in `ScriptError(...)`
+    "EM102",  # Allow concise inline f-strings in `ScriptError(f"...")`
+    "INP001", # `scripts/` holds standalone PEP 723 scripts, not an installable package
+    "ISC001", # Managed by `ruff format`
+    "S603",   # Subprocess calls execute pinned Nix tools with argv sequences (`shell=False`)
+    "T201",   # CLI runner scripts report progress and test summaries to stdout/stderr
+    "TRY003", # Allow descriptive diagnostic messages when raising `ScriptError`
+]
+
+[format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"

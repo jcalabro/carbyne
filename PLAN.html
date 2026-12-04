@@ -914,8 +914,8 @@
               <li><span class="tick tick-done">DONE</span><span><code>rcore::entry!(main)</code> &amp; raw <code>_start</code> (<code>x86_64</code> + <code>aarch64</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span>Zero-alloc <code>ProcessArgs</code> parser (<code>argv</code>, <code>envp</code>, <code>auxv</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span>64B unrolled SIMD <code>mem</code> routines + internal <code>.got</code>-free fast paths</span></li>
-              <li><span class="tick tick-done">DONE</span><span><code>scripts/verify-elf.sh</code> (36 debug/release binaries audited)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><code>scripts/qemu-matrix.sh</code> (33 CPU, kernel 6.1–7.3, PID-1 &amp; security checks)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>scripts/verify_elf.py</code> (28 debug/release binaries audited)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>scripts/qemu_matrix.py</code> (33 CPU, kernel 6.1–7.3, PID-1 &amp; security checks)</span></li>
             </ul>
           </div>
         </div>
@@ -1255,12 +1255,12 @@
         <tbody>
           <tr>
             <td><strong>1. Static &amp; Lint Gate</strong></td>
-            <td><code>just lint</code> (<code>rustc</code> + <code>clippy</code> pedantic/nursery/cargo)</td>
-            <td>Zero undocumented or multi-op <code>unsafe</code> blocks, zero <code>unwrap</code>/<code>panic</code>/indexing, zero implicit lossy casts across <code>x86_64</code> and <code>aarch64</code>.</td>
+            <td><code>just lint</code> (<code>rustc</code>, <code>clippy</code>, <code>ruff</code>, <code>ty</code>)</td>
+            <td>Zero undocumented or multi-op <code>unsafe</code> blocks, zero <code>unwrap</code>/<code>panic</code>/indexing, zero implicit lossy casts across <code>x86_64</code> and <code>aarch64</code>, and strict static types across Python tooling.</td>
           </tr>
           <tr>
             <td><strong>2. Binary &amp; ISA Audit</strong></td>
-            <td><code>scripts/verify-elf.sh</code></td>
+            <td><code>scripts/verify_elf.py</code></td>
             <td>Static <code>ET_EXEC</code>, zero dynamic interpreter, strict <code>W^X</code>, 64 KiB page alignment, CFI unwind tables, Armv8.5 BTI/PAC notes, and baseline <code>x86-64-v1</code> ISA purity.</td>
           </tr>
           <tr>

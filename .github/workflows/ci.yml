@@ -108,4 +108,4 @@ jobs:
             sandbox = true
 
       - name: Run QEMU hardware, kernel, and OS matrix
-        run: nix develop --no-write-lock-file .#qemu --command bash ./scripts/qemu-matrix.sh
+        run: nix develop --no-write-lock-file .#qemu --command just test-qemu

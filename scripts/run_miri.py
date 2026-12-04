@@ -1,0 +1,179 @@
+#!/usr/bin/env -S uv run --no-project --script
+# /// script
+# requires-python = "==3.14.*"
+# dependencies = []
+# ///
+from __future__ import annotations
+
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final
+
+from _lib import (
+    ScriptError,
+    cpu_workers,
+    parse_cargo_binaries,
+    require_binary,
+    require_tool,
+    run_cmd,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
+STACKED_SUITES: Final[tuple[str, ...]] = (
+    "minimal_entry",
+    "startup_and_mem",
+    "alloc_suite",
+    "collections_suite",
+    "determinism_suite",
+)
+
+DUAL_MODEL_SUITES_LPT: Final[tuple[str, ...]] = (
+    "determinism_suite",
+    "collections_suite",
+    "alloc_suite",
+    "startup_and_mem",
+)
+
+SB_FLAGS: Final[str] = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
+TB_FLAGS: Final[str] = f"{SB_FLAGS} -Zmiri-tree-borrows"
+UNSET_ENV: Final[tuple[str, ...]] = ("RUST_SRC_PATH",)
+
+
+@dataclass(frozen=True, slots=True)
+class MiriJob:
+    label: str
+    miri_flags: str
+    launcher: Path
+
+
+@dataclass(frozen=True, slots=True)
+class MiriResult:
+    job: MiriJob
+    ok: bool
+    elapsed_ms: int
+    output: str
+
+
+def _base_miri_env() -> dict[str, str]:
+    return {
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "cc",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "",
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER": "cc",
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "",
+        "CARGO_INCREMENTAL": "0",
+    }
+
+
+def _run_miri_job(
+    cargo_miri: str,
+    base_env: Mapping[str, str],
+    job: MiriJob,
+) -> MiriResult:
+    job_env = dict(base_env)
+    job_env["MIRIFLAGS"] = job.miri_flags
+
+    t0 = time.perf_counter_ns()
+    proc = run_cmd(
+        [cargo_miri, "runner", str(job.launcher)],
+        env=job_env,
+        unset_env=UNSET_ENV,
+        check_rc=False,
+    )
+    elapsed_ms = round((time.perf_counter_ns() - t0) / 1_000_000)
+    combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+    return MiriResult(
+        job=job,
+        ok=proc.returncode == 0,
+        elapsed_ms=elapsed_ms,
+        output=combined,
+    )
+
+
+def main() -> int:
+    cargo = require_tool("cargo")
+    miri = require_tool("miri")
+    cargo_miri = require_tool("cargo-miri")
+
+    env = _base_miri_env()
+    sysroot = run_cmd(
+        [cargo, "miri", "setup", "--print-sysroot"],
+        env=env,
+        unset_env=UNSET_ENV,
+    ).stdout.strip()
+    if not sysroot:
+        raise ScriptError("`cargo miri setup --print-sysroot` returned an empty path")
+
+    env["MIRI_SYSROOT"] = sysroot
+    env["RUSTC"] = miri
+
+    build_env = dict(env)
+    build_env["MIRIFLAGS"] = SB_FLAGS
+
+    build_cmd = [cargo, "miri", "test", "--no-run", "--message-format=json"]
+    for suite in STACKED_SUITES:
+        build_cmd.extend(["--test", suite])
+
+    build_out = run_cmd(build_cmd, env=build_env, unset_env=UNSET_ENV).stdout
+    binaries = parse_cargo_binaries(build_out)
+    launchers = {
+        suite: require_binary(binaries, suite, context="miri --no-run", require_executable=False)
+        for suite in STACKED_SUITES
+    }
+
+    # Submit longest suites first so workers finish evenly across CPU cores.
+    jobs: list[MiriJob] = []
+    for suite in DUAL_MODEL_SUITES_LPT:
+        jobs.extend(
+            (
+                MiriJob(
+                    label=f"stacked-borrows :: {suite}",
+                    miri_flags=SB_FLAGS,
+                    launcher=launchers[suite],
+                ),
+                MiriJob(
+                    label=f"tree-borrows    :: {suite}",
+                    miri_flags=TB_FLAGS,
+                    launcher=launchers[suite],
+                ),
+            )
+        )
+    jobs.append(
+        MiriJob(
+            label="stacked-borrows :: minimal_entry",
+            miri_flags=SB_FLAGS,
+            launcher=launchers["minimal_entry"],
+        )
+    )
+
+    with ThreadPoolExecutor(max_workers=cpu_workers()) as pool:
+        futures = [pool.submit(_run_miri_job, cargo_miri, env, job) for job in jobs]
+        results = [future.result() for future in futures]
+
+    failed = False
+    for res in results:
+        if res.ok:
+            print(f"  [MIRI PASS {res.elapsed_ms:5d} ms] {res.job.label}")
+        else:
+            failed = True
+            print(f"  [MIRI FAIL] {res.job.label}", file=sys.stderr)
+            if res.output:
+                print(res.output, file=sys.stderr)
+
+    if failed:
+        return 1
+
+    print(f"miri ok ({len(results)} strict-provenance Stacked & Tree Borrows runs passed)")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ScriptError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        raise SystemExit(1) from None

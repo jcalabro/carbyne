@@ -25,3 +25,8 @@ rustc-ice-*.txt
 
 # direnv
 .direnv/
+
+# Python / Ruff
+__pycache__/
+*.py[cod]
+.ruff_cache/
