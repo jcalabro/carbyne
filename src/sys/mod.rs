@@ -63,15 +63,25 @@ pub struct Errno(u16);
 
 impl Errno {
     pub const EPERM: Self = Self(1);
+    pub const ENOENT: Self = Self(2);
     pub const EINTR: Self = Self(4);
+    pub const EIO: Self = Self(5);
     pub const EBADF: Self = Self(9);
     pub const EAGAIN: Self = Self(11);
     pub const ENOMEM: Self = Self(12);
     pub const EACCES: Self = Self(13);
     pub const EFAULT: Self = Self(14);
+    pub const EEXIST: Self = Self(17);
+    pub const EXDEV: Self = Self(18);
+    pub const ENOTDIR: Self = Self(20);
+    pub const EISDIR: Self = Self(21);
     pub const EINVAL: Self = Self(22);
+    pub const ENOSPC: Self = Self(28);
+    pub const EROFS: Self = Self(30);
     pub const EPIPE: Self = Self(32);
+    pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
+    pub const ELOOP: Self = Self(40);
     pub const EOVERFLOW: Self = Self(75);
     pub const EOPNOTSUPP: Self = Self(95);
 

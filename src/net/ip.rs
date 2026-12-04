@@ -1,8 +1,12 @@
 use core::cmp::Ordering;
 use core::fmt;
+use core::mem::MaybeUninit;
 use core::str::FromStr;
 
-use crate::bytes::{ByteBuf, FixedStr};
+use crate::bytes::{
+    ByteBuf, DEC_PAIR_LUT, FixedStr, HEX_LOWER_LUT, UninitWriter, push_uninit_array,
+    push_uninit_byte,
+};
 use crate::collections::CapError;
 
 /// Error returned when parsing an IP address, socket address, or CIDR prefix fails.
@@ -38,7 +42,7 @@ impl fmt::Display for AddrParseError {
             Self::InvalidPrefixLen => "invalid CIDR prefix length",
             Self::MissingPort => "missing port in socket address",
         };
-        f.write_str(msg)
+        f.pad(msg)
     }
 }
 
@@ -156,8 +160,8 @@ impl Ipv4Addr {
             return Err(AddrParseError::Empty);
         }
         match parse_ipv4_prefix(input) {
-            Ok((addr, consumed)) => {
-                if consumed == input.len() {
+            Ok((addr, rest)) => {
+                if rest.is_empty() {
                     Ok(addr)
                 } else {
                     Err(AddrParseError::TrailingData)
@@ -178,7 +182,11 @@ impl Ipv4Addr {
     #[inline]
     pub const fn formatted_len(self) -> usize {
         let [a, b, c, d] = self.octets;
-        u8_dec_len(a) + u8_dec_len(b) + u8_dec_len(c) + u8_dec_len(d) + 3
+        u8_dec_len(a)
+            .wrapping_add(u8_dec_len(b))
+            .wrapping_add(u8_dec_len(c))
+            .wrapping_add(u8_dec_len(d))
+            .wrapping_add(3)
     }
 
     /// Formats the address into a stack `[u8; 15]` buffer and returns `(buf, len)`.
@@ -187,29 +195,37 @@ impl Ipv4Addr {
     pub const fn format_array(self) -> ([u8; Self::MAX_STR_LEN], usize) {
         let [a, b, c, d] = self.octets;
         let mut out = [0u8; Self::MAX_STR_LEN];
-        let mut pos = 0usize;
-        pos = write_u8_dec_arr(&mut out, pos, a);
-        set_byte(&mut out, pos, b'.');
-        pos += 1;
-        pos = write_u8_dec_arr(&mut out, pos, b);
-        set_byte(&mut out, pos, b'.');
-        pos += 1;
-        pos = write_u8_dec_arr(&mut out, pos, c);
-        set_byte(&mut out, pos, b'.');
-        pos += 1;
-        pos = write_u8_dec_arr(&mut out, pos, d);
-        (out, pos)
+        let mut rem: &mut [u8] = &mut out;
+        rem = write_u8_dec_slice(rem, a);
+        rem = push_slice_byte(rem, b'.');
+        rem = write_u8_dec_slice(rem, b);
+        rem = push_slice_byte(rem, b'.');
+        rem = write_u8_dec_slice(rem, c);
+        rem = push_slice_byte(rem, b'.');
+        rem = write_u8_dec_slice(rem, d);
+        let len = Self::MAX_STR_LEN.wrapping_sub(rem.len());
+        (out, len)
+    }
+
+    #[inline]
+    pub(crate) fn write_uninit(self, out: &mut UninitWriter<'_>) -> Result<(), CapError> {
+        let [o0, o1, o2, o3] = self.octets;
+        let mut rem = out.take_rem();
+        rem = write_u8_dec_uninit_slice(rem, o0)?;
+        rem = push_uninit_byte(rem, b'.')?;
+        rem = write_u8_dec_uninit_slice(rem, o1)?;
+        rem = push_uninit_byte(rem, b'.')?;
+        rem = write_u8_dec_uninit_slice(rem, o2)?;
+        rem = push_uninit_byte(rem, b'.')?;
+        rem = write_u8_dec_uninit_slice(rem, o3)?;
+        out.restore_rem(rem);
+        Ok(())
     }
 
     /// Formats the address directly into `buf` without allocation.
     #[inline]
     pub fn write_to_buf(self, buf: &mut ByteBuf<'_>) -> Result<usize, CapError> {
-        let (arr, len) = self.format_array();
-        let Some(slice) = arr.get(..len) else {
-            return Err(CapError);
-        };
-        let _ = buf.put_slice(slice)?;
-        Ok(len)
+        buf.write_uninit(|w| self.write_uninit(w))
     }
 
     /// Formats the address directly into `out` without allocation.
@@ -250,7 +266,7 @@ impl fmt::Display for Ipv4Addr {
         let Ok(s) = core::str::from_utf8(slice) else {
             return Err(fmt::Error);
         };
-        f.write_str(s)
+        f.pad(s)
     }
 }
 
@@ -423,30 +439,31 @@ impl Ipv6Addr {
     #[must_use]
     #[inline]
     pub const fn is_documentation(self) -> bool {
-        matches!(self.segments(), [0x2001, 0x0db8, ..])
+        matches!(self.octets, [0x20, 0x01, 0x0d, 0xb8, ..])
     }
 
     /// Returns the embedded IPv4 address if this is an IPv4-mapped address (`::ffff:a.b.c.d`).
     #[must_use]
     #[inline]
     pub const fn to_ipv4_mapped(self) -> Option<Ipv4Addr> {
-        match self.octets {
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d] => {
-                Some(Ipv4Addr::new(a, b, c, d))
-            }
-            _ => None,
+        if (self.to_bits() >> 32) == 0x0000_ffff {
+            let [.., a, b, c, d] = self.octets;
+            Some(Ipv4Addr::new(a, b, c, d))
+        } else {
+            None
         }
     }
 
     /// Parses an IPv6 address (RFC 4291, including `::` compression and embedded IPv4)
     /// from ASCII bytes without allocation.
+    #[inline]
     pub const fn parse_bytes(input: &[u8]) -> Result<Self, AddrParseError> {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
         match parse_ipv6_prefix(input) {
-            Ok((addr, consumed)) => {
-                if consumed == input.len() {
+            Ok((addr, rest)) => {
+                if rest.is_empty() {
                     Ok(addr)
                 } else {
                     Err(AddrParseError::TrailingData)
@@ -471,88 +488,112 @@ impl Ipv6Addr {
     #[must_use]
     pub const fn format_array(self) -> ([u8; Self::MAX_STR_LEN], usize) {
         let mut out = [0u8; Self::MAX_STR_LEN];
-        let mut pos = 0usize;
+        let bits = self.to_bits();
+        if bits == 0 {
+            out = [
+                b':', b':', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            return (out, 2);
+        }
+        if bits == 1 {
+            out = [
+                b':', b':', b'1', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            return (out, 3);
+        }
+
+        let mut rem: &mut [u8] = &mut out;
 
         if let Some(v4) = self.to_ipv4_mapped() {
-            let prefix = b"::ffff:";
-            let mut i = 0usize;
-            while i < prefix.len() {
-                if let Some(ch) = byte_at(prefix, i) {
-                    set_byte(&mut out, pos, ch);
-                    pos += 1;
-                }
-                i += 1;
+            let [a, b, c, d] = v4.octets();
+            if let [p0, p1, p2, p3, p4, p5, p6, rest @ ..] = rem {
+                *p0 = b':';
+                *p1 = b':';
+                *p2 = b'f';
+                *p3 = b'f';
+                *p4 = b'f';
+                *p5 = b'f';
+                *p6 = b':';
+                rem = rest;
             }
-            let (v4_arr, v4_len) = v4.format_array();
-            let mut j = 0usize;
-            while j < v4_len {
-                if let Some(ch) = byte_at(&v4_arr, j) {
-                    set_byte(&mut out, pos, ch);
-                    pos += 1;
-                }
-                j += 1;
-            }
-            return (out, pos);
+            rem = write_u8_dec_slice(rem, a);
+            rem = push_slice_byte(rem, b'.');
+            rem = write_u8_dec_slice(rem, b);
+            rem = push_slice_byte(rem, b'.');
+            rem = write_u8_dec_slice(rem, c);
+            rem = push_slice_byte(rem, b'.');
+            rem = write_u8_dec_slice(rem, d);
+            let rem_len = rem.len();
+            return (out, Self::MAX_STR_LEN.wrapping_sub(rem_len));
         }
 
         let segs = self.segments();
-
-        // Find longest run of >= 2 consecutive zero segments (earliest wins ties).
-        let mut best_start = 8usize;
-        let mut best_len = 0usize;
-        let mut cur_start = 0usize;
-        let mut cur_len = 0usize;
-        let mut i = 0usize;
-        while i < 8 {
-            if u16_at(&segs, i) == 0 {
-                if cur_len == 0 {
-                    cur_start = i;
-                }
-                cur_len += 1;
-                if cur_len > best_len {
-                    best_start = cur_start;
-                    best_len = cur_len;
-                }
-            } else {
-                cur_len = 0;
-            }
-            i += 1;
-        }
-        if best_len < 2 {
-            best_start = 8;
-            best_len = 0;
-        }
+        let (best_start, best_len) = longest_zero_run(segs);
+        let best_end = best_start.wrapping_add(best_len);
 
         let mut idx = 0usize;
         while idx < 8 {
             if idx == best_start {
-                set_byte(&mut out, pos, b':');
-                pos += 1;
-                set_byte(&mut out, pos, b':');
-                pos += 1;
-                idx += best_len;
+                if let [c0, c1, rest @ ..] = rem {
+                    *c0 = b':';
+                    *c1 = b':';
+                    rem = rest;
+                }
+                idx = best_end;
                 continue;
             }
-            if idx > 0 && idx != best_start + best_len {
-                set_byte(&mut out, pos, b':');
-                pos += 1;
+            if idx > 0 && idx != best_end {
+                rem = push_slice_byte(rem, b':');
             }
-            pos = write_u16_hex_arr(&mut out, pos, u16_at(&segs, idx));
-            idx += 1;
+            rem = write_u16_hex_slice(rem, seg_at(segs, idx));
+            idx = idx.wrapping_add(1);
         }
 
-        (out, pos)
+        let rem_len = rem.len();
+        (out, Self::MAX_STR_LEN.wrapping_sub(rem_len))
+    }
+
+    pub(crate) fn write_uninit(self, w: &mut UninitWriter<'_>) -> Result<(), CapError> {
+        let bits = self.to_bits();
+        if bits == 0 {
+            return w.put_array(*b"::");
+        }
+        if bits == 1 {
+            return w.put_array(*b"::1");
+        }
+        if let Some(v4) = self.to_ipv4_mapped() {
+            w.put_array(*b"::ffff:")?;
+            return v4.write_uninit(w);
+        }
+
+        let segs = self.segments();
+        let (best_start, best_len) = longest_zero_run(segs);
+        let best_end = best_start.wrapping_add(best_len);
+
+        let mut rem = w.take_rem();
+        let mut idx = 0usize;
+        while idx < 8 {
+            if idx == best_start {
+                rem = push_uninit_array(rem, *b"::")?;
+                idx = best_end;
+                continue;
+            }
+            if idx > 0 && idx != best_end {
+                rem = push_uninit_byte(rem, b':')?;
+            }
+            rem = write_u16_hex_uninit_slice(rem, seg_at(segs, idx))?;
+            idx = idx.wrapping_add(1);
+        }
+        w.restore_rem(rem);
+        Ok(())
     }
 
     /// Formats the address directly into `buf` without allocation.
     #[inline]
     pub fn write_to_buf(self, buf: &mut ByteBuf<'_>) -> Result<usize, CapError> {
-        let (arr, len) = self.format_array();
-        let Some(slice) = arr.get(..len) else {
-            return Err(CapError);
-        };
-        let _ = buf.put_slice(slice)?;
-        Ok(len)
+        buf.write_uninit(|w| self.write_uninit(w))
     }
 
     /// Formats the address directly into `out` without allocation.
@@ -593,7 +634,7 @@ impl fmt::Display for Ipv6Addr {
         let Ok(s) = core::str::from_utf8(slice) else {
             return Err(fmt::Error);
         };
-        f.write_str(s)
+        f.pad(s)
     }
 }
 
@@ -688,17 +729,7 @@ impl IpAddr {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
-        // Any valid IPv6 address contains at least two ':' characters; IPv4 contains none.
-        let mut i = 0usize;
-        let mut has_colon = false;
-        while i < input.len() {
-            if matches!(byte_at(input, i), Some(b':')) {
-                has_colon = true;
-                break;
-            }
-            i += 1;
-        }
-        if has_colon {
+        if slice_has_colon(input) {
             match Ipv6Addr::parse_bytes(input) {
                 Ok(v6) => Ok(Self::V6(v6)),
                 Err(e) => Err(e),
@@ -777,206 +808,425 @@ impl From<Ipv6Addr> for IpAddr {
 // ============================================================================
 
 #[inline]
-pub(super) const fn byte_at(input: &[u8], idx: usize) -> Option<u8> {
-    if idx >= input.len() {
-        return None;
-    }
-    let (_, tail) = input.split_at(idx);
-    match tail.split_first() {
-        Some((&b, _)) => Some(b),
-        None => None,
-    }
-}
-
-#[inline]
-pub(super) const fn set_byte(buf: &mut [u8], idx: usize, val: u8) {
-    if idx < buf.len() {
-        let (_, tail) = buf.split_at_mut(idx);
-        if let Some((slot, _)) = tail.split_first_mut() {
-            *slot = val;
+pub(super) const fn slice_has_colon(mut s: &[u8]) -> bool {
+    while let [b, rest @ ..] = s {
+        if *b == b':' {
+            return true;
         }
+        s = rest;
     }
-}
-
-#[inline]
-const fn u16_at(arr: &[u16; 8], idx: usize) -> u16 {
-    if idx >= 8 {
-        return 0;
-    }
-    let (_, tail) = arr.split_at(idx);
-    match tail.split_first() {
-        Some((&v, _)) => v,
-        None => 0,
-    }
-}
-
-#[inline]
-const fn set_u16(arr: &mut [u16; 8], idx: usize, val: u16) {
-    if idx < 8 {
-        let (_, tail) = arr.split_at_mut(idx);
-        if let Some((slot, _)) = tail.split_first_mut() {
-            *slot = val;
-        }
-    }
+    false
 }
 
 #[inline]
 const fn u8_dec_len(v: u8) -> usize {
-    1 + (v >= 10) as usize + (v >= 100) as usize
+    1usize
+        .wrapping_add((v >= 10) as usize)
+        .wrapping_add((v >= 100) as usize)
 }
 
 #[inline]
-const fn write_u8_dec_arr<const N: usize>(out: &mut [u8; N], mut pos: usize, v: u8) -> usize {
+const fn dec_pair(val_lt_100: u8) -> [u8; 2] {
+    let off = (val_lt_100 as usize).wrapping_mul(2);
+    if off < DEC_PAIR_LUT.len() {
+        let (_, tail) = DEC_PAIR_LUT.split_at(off);
+        if let Some(&pair) = tail.first_chunk::<2>() {
+            return pair;
+        }
+    }
+    *b"00"
+}
+
+#[inline]
+const fn hex_lower(nib: u16) -> u8 {
+    let idx = (nib & 0x0f) as usize;
+    let (_, tail) = HEX_LOWER_LUT.split_at(idx);
+    match tail.first() {
+        Some(&b) => b,
+        None => b'0',
+    }
+}
+
+#[inline]
+const fn push_slice_byte(rem: &mut [u8], b: u8) -> &mut [u8] {
+    if rem.is_empty() {
+        return rem;
+    }
+    let (slot, next) = rem.split_at_mut(1);
+    if let [dst] = slot {
+        *dst = b;
+    }
+    next
+}
+
+#[inline]
+const fn write_u8_dec_slice(rem: &mut [u8], v: u8) -> &mut [u8] {
     if v >= 100 {
-        set_byte(out, pos, b'0' + (v / 100));
-        pos += 1;
-        set_byte(out, pos, b'0' + ((v / 10) % 10));
-        pos += 1;
-        set_byte(out, pos, b'0' + (v % 10));
+        if rem.len() < 3 {
+            return rem;
+        }
+        let (hundreds, tail_val) = if v >= 200 {
+            (b'2', v.wrapping_sub(200))
+        } else {
+            (b'1', v.wrapping_sub(100))
+        };
+        let [d1, d2] = dec_pair(tail_val);
+        let (dst, rest) = rem.split_at_mut(3);
+        if let [o0, o1, o2] = dst {
+            *o0 = hundreds;
+            *o1 = d1;
+            *o2 = d2;
+        }
+        rest
     } else if v >= 10 {
-        set_byte(out, pos, b'0' + (v / 10));
-        pos += 1;
-        set_byte(out, pos, b'0' + (v % 10));
+        if rem.len() < 2 {
+            return rem;
+        }
+        let [d0, d1] = dec_pair(v);
+        let (dst, rest) = rem.split_at_mut(2);
+        if let [o0, o1] = dst {
+            *o0 = d0;
+            *o1 = d1;
+        }
+        rest
     } else {
-        set_byte(out, pos, b'0' + v);
+        push_slice_byte(rem, b'0'.wrapping_add(v))
     }
-    pos + 1
 }
 
 #[inline]
-const fn hex_digit_lower(nib: u8) -> u8 {
-    if nib < 10 {
-        b'0' + nib
-    } else {
-        b'a' + (nib - 10)
+#[allow(clippy::cast_possible_truncation)]
+pub(super) fn write_u16_dec_uninit_slice(
+    rem: &mut [MaybeUninit<u8>],
+    v: u16,
+) -> Result<&mut [MaybeUninit<u8>], CapError> {
+    if v < 10 {
+        return push_uninit_byte(rem, b'0'.wrapping_add(v as u8));
     }
+    if v < 100 {
+        return push_uninit_array(rem, dec_pair(v as u8));
+    }
+    if v < 10_000 {
+        let hi = (v / 100) as u8;
+        let [d2, d3] = dec_pair((v % 100) as u8);
+        if hi < 10 {
+            return push_uninit_array(rem, [b'0'.wrapping_add(hi), d2, d3]);
+        }
+        let [d0, d1] = dec_pair(hi);
+        return push_uninit_array(rem, [d0, d1, d2, d3]);
+    }
+    let top = (v / 10_000) as u8;
+    let rem4 = v % 10_000;
+    let [d1, d2] = dec_pair((rem4 / 100) as u8);
+    let [d3, d4] = dec_pair((rem4 % 100) as u8);
+    push_uninit_array(rem, [b'0'.wrapping_add(top), d1, d2, d3, d4])
 }
 
 #[inline]
-const fn write_u16_hex_arr<const N: usize>(out: &mut [u8; N], mut pos: usize, v: u16) -> usize {
-    if v == 0 {
-        set_byte(out, pos, b'0');
-        return pos + 1;
+pub(super) fn write_u32_dec_uninit(w: &mut UninitWriter<'_>, mut v: u32) -> Result<(), CapError> {
+    if let Ok(short) = u16::try_from(v) {
+        let mut rem = w.take_rem();
+        rem = write_u16_dec_uninit_slice(rem, short)?;
+        w.restore_rem(rem);
+        return Ok(());
     }
-    let mut started = false;
-    let mut shift = 12u32;
-    loop {
+    let mut tmp = [0u8; 10];
+    let mut pos = 10usize;
+    while v > 0 {
+        pos = pos.wrapping_sub(1);
         #[allow(clippy::cast_possible_truncation)]
-        let nib = ((v >> shift) & 0x0f) as u8;
-        if nib != 0 || started {
-            started = true;
-            set_byte(out, pos, hex_digit_lower(nib));
-            pos += 1;
+        let digit = (v % 10) as u8;
+        v /= 10;
+        let (_, tail) = tmp.split_at_mut(pos);
+        if let [slot, ..] = tail {
+            *slot = b'0'.wrapping_add(digit);
         }
-        if shift == 0 {
-            break;
-        }
-        shift -= 4;
     }
-    pos
+    w.put_slice(tmp.split_at(pos).1)
+}
+
+#[inline]
+fn write_u8_dec_uninit_slice(
+    rem: &mut [MaybeUninit<u8>],
+    v: u8,
+) -> Result<&mut [MaybeUninit<u8>], CapError> {
+    if v >= 100 {
+        let (hundreds, tail_val) = if v >= 200 {
+            (b'2', v.wrapping_sub(200))
+        } else {
+            (b'1', v.wrapping_sub(100))
+        };
+        let [d1, d2] = dec_pair(tail_val);
+        push_uninit_array(rem, [hundreds, d1, d2])
+    } else if v >= 10 {
+        push_uninit_array(rem, dec_pair(v))
+    } else {
+        push_uninit_byte(rem, b'0'.wrapping_add(v))
+    }
+}
+
+#[inline]
+const fn seg_at(segs: [u16; 8], idx: usize) -> u16 {
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = segs;
+    match idx {
+        0 => s0,
+        1 => s1,
+        2 => s2,
+        3 => s3,
+        4 => s4,
+        5 => s5,
+        6 => s6,
+        _ => s7,
+    }
+}
+
+/// Compile-time 256-byte table mapping an 8-bit zero-segment mask `z` to `(best_start << 4) | best_len`
+/// (or `0x80` when no run of `>= 2` consecutive zero segments exists).
+const ZERO_RUN_LUT: [u8; 256] = {
+    let mut lut = [0x80u8; 256];
+    let mut z = 0usize;
+    while z < 256 {
+        let mut best_start = 8u8;
+        let mut best_len = 0u8;
+        let mut cur_start = 0u8;
+        let mut cur_len = 0u8;
+        let mut bit = 0u8;
+        while bit < 8 {
+            if ((z >> bit) & 1) != 0 {
+                if cur_len == 0 {
+                    cur_start = bit;
+                }
+                cur_len = cur_len.wrapping_add(1);
+            } else {
+                if cur_len >= 2 && cur_len > best_len {
+                    best_start = cur_start;
+                    best_len = cur_len;
+                }
+                cur_len = 0;
+            }
+            bit = bit.wrapping_add(1);
+        }
+        if cur_len >= 2 && cur_len > best_len {
+            best_start = cur_start;
+            best_len = cur_len;
+        }
+        let (_, tail) = lut.split_at_mut(z);
+        if let [slot, ..] = tail {
+            *slot = (best_start << 4) | best_len;
+        }
+        z = z.wrapping_add(1);
+    }
+    lut
+};
+
+/// Finds the longest run of `>= 2` consecutive zero segments in `segs` (RFC 5952 §4.2: first run wins ties).
+/// Returns `(8, 0)` if no run of length `>= 2` exists.
+#[inline]
+const fn longest_zero_run(segs: [u16; 8]) -> (usize, usize) {
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = segs;
+    let z: u8 = ((s0 == 0) as u8)
+        | (((s1 == 0) as u8) << 1)
+        | (((s2 == 0) as u8) << 2)
+        | (((s3 == 0) as u8) << 3)
+        | (((s4 == 0) as u8) << 4)
+        | (((s5 == 0) as u8) << 5)
+        | (((s6 == 0) as u8) << 6)
+        | (((s7 == 0) as u8) << 7);
+
+    let (_, tail) = ZERO_RUN_LUT.split_at(z as usize);
+    let packed = match tail.first() {
+        Some(&v) => v,
+        None => 0x80,
+    };
+    ((packed >> 4) as usize, (packed & 0x0f) as usize)
+}
+
+#[inline]
+const fn write_u16_hex_slice(rem: &mut [u8], v: u16) -> &mut [u8] {
+    if v < 0x10 {
+        push_slice_byte(rem, hex_lower(v))
+    } else if v < 0x100 {
+        if rem.len() < 2 {
+            return rem;
+        }
+        let (dst, rest) = rem.split_at_mut(2);
+        if let [o0, o1] = dst {
+            *o0 = hex_lower(v >> 4);
+            *o1 = hex_lower(v);
+        }
+        rest
+    } else if v < 0x1000 {
+        if rem.len() < 3 {
+            return rem;
+        }
+        let (dst, rest) = rem.split_at_mut(3);
+        if let [o0, o1, o2] = dst {
+            *o0 = hex_lower(v >> 8);
+            *o1 = hex_lower(v >> 4);
+            *o2 = hex_lower(v);
+        }
+        rest
+    } else {
+        if rem.len() < 4 {
+            return rem;
+        }
+        let (dst, rest) = rem.split_at_mut(4);
+        if let [o0, o1, o2, o3] = dst {
+            *o0 = hex_lower(v >> 12);
+            *o1 = hex_lower(v >> 8);
+            *o2 = hex_lower(v >> 4);
+            *o3 = hex_lower(v);
+        }
+        rest
+    }
+}
+
+#[inline]
+fn write_u16_hex_uninit_slice(
+    rem: &mut [MaybeUninit<u8>],
+    v: u16,
+) -> Result<&mut [MaybeUninit<u8>], CapError> {
+    if v < 0x10 {
+        push_uninit_byte(rem, hex_lower(v))
+    } else if v < 0x100 {
+        push_uninit_array(rem, [hex_lower(v >> 4), hex_lower(v)])
+    } else if v < 0x1000 {
+        push_uninit_array(rem, [hex_lower(v >> 8), hex_lower(v >> 4), hex_lower(v)])
+    } else {
+        push_uninit_array(
+            rem,
+            [
+                hex_lower(v >> 12),
+                hex_lower(v >> 8),
+                hex_lower(v >> 4),
+                hex_lower(v),
+            ],
+        )
+    }
 }
 
 #[inline]
 const fn hex_val(b: u8) -> Option<u16> {
-    match b {
-        b'0'..=b'9' => Some((b - b'0') as u16),
-        b'a'..=b'f' => Some((b - b'a' + 10) as u16),
-        b'A'..=b'F' => Some((b - b'A' + 10) as u16),
-        _ => None,
+    let d = b.wrapping_sub(b'0');
+    if d <= 9 {
+        return Some(d as u16);
     }
+    let h = (b | 0x20).wrapping_sub(b'a');
+    if h <= 5 {
+        return Some(h.wrapping_add(10) as u16);
+    }
+    None
 }
 
-/// Parses a single IPv4 decimal octet starting at `input[pos]`.
-/// Returns `(value, next_pos)`. Rejects leading zeros (`00`, `01`) and values `> 255`.
-const fn parse_octet_at(input: &[u8], pos: usize) -> Result<(u8, usize), AddrParseError> {
-    let Some(first) = byte_at(input, pos) else {
+/// Parses a single IPv4 decimal octet at the front of `s`.
+/// Rejects leading zeros (`00`, `01`) and values `> 255`.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation, clippy::inline_always)]
+const fn parse_octet(s: &[u8]) -> Result<(u8, &[u8]), AddrParseError> {
+    let [b0, rest0 @ ..] = s else {
         return Err(AddrParseError::InvalidSyntax);
     };
-    if !first.is_ascii_digit() {
+    let d0 = b0.wrapping_sub(b'0');
+    if d0 > 9 {
         return Err(AddrParseError::InvalidSyntax);
     }
-    let mut val = (first - b'0') as u16;
-    let mut i = pos + 1;
-    let mut digits = 1usize;
 
-    while let Some(b) = byte_at(input, i) {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        if val == 0 {
-            return Err(AddrParseError::LeadingZero);
-        }
-        digits += 1;
-        if digits > 3 {
-            return Err(AddrParseError::ValueOverflow);
-        }
-        val = val * 10 + (b - b'0') as u16;
-        i += 1;
+    let [b1, rest1 @ ..] = rest0 else {
+        return Ok((d0, rest0));
+    };
+    let d1 = b1.wrapping_sub(b'0');
+    if d1 > 9 {
+        return Ok((d0, rest0));
     }
+    if d0 == 0 {
+        return Err(AddrParseError::LeadingZero);
+    }
+    let val2 = (d0 as u16).wrapping_mul(10).wrapping_add(d1 as u16);
 
-    if val > 255 {
+    let [b2, rest2 @ ..] = rest1 else {
+        return Ok((val2 as u8, rest1));
+    };
+    let d2 = b2.wrapping_sub(b'0');
+    if d2 > 9 {
+        return Ok((val2 as u8, rest1));
+    }
+    let val3 = val2.wrapping_mul(10).wrapping_add(d2 as u16);
+    if val3 > 255 {
         return Err(AddrParseError::ValueOverflow);
     }
-    #[allow(clippy::cast_possible_truncation)]
-    Ok((val as u8, i))
+    if let [b3, ..] = rest2
+        && b3.wrapping_sub(b'0') <= 9
+    {
+        return Err(AddrParseError::ValueOverflow);
+    }
+    Ok((val3 as u8, rest2))
 }
 
-/// Parses an IPv4 address at the beginning of `input`, returning `(addr, bytes_consumed)`.
-pub(super) const fn parse_ipv4_prefix(input: &[u8]) -> Result<(Ipv4Addr, usize), AddrParseError> {
-    let (a, pos) = match parse_octet_at(input, 0) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
+/// Parses an IPv4 address at the beginning of `input`, returning `(addr, remaining_bytes)`.
+#[inline]
+pub(super) const fn parse_ipv4_prefix(input: &[u8]) -> Result<(Ipv4Addr, &[u8]), AddrParseError> {
+    let (o0, rest) = match parse_octet(input) {
+        Ok(parsed) => parsed,
+        Err(err) => return Err(err),
     };
-    if !matches!(byte_at(input, pos), Some(b'.')) {
+    let [b'.', rest @ ..] = rest else {
         return Err(AddrParseError::InvalidSyntax);
-    }
-    let (b, pos) = match parse_octet_at(input, pos + 1) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
     };
-    if !matches!(byte_at(input, pos), Some(b'.')) {
+    let (o1, rest) = match parse_octet(rest) {
+        Ok(parsed) => parsed,
+        Err(err) => return Err(err),
+    };
+    let [b'.', rest @ ..] = rest else {
         return Err(AddrParseError::InvalidSyntax);
-    }
-    let (c, pos) = match parse_octet_at(input, pos + 1) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
     };
-    if !matches!(byte_at(input, pos), Some(b'.')) {
+    let (o2, rest) = match parse_octet(rest) {
+        Ok(parsed) => parsed,
+        Err(err) => return Err(err),
+    };
+    let [b'.', rest @ ..] = rest else {
         return Err(AddrParseError::InvalidSyntax);
-    }
-    let (d, pos) = match parse_octet_at(input, pos + 1) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
     };
-    Ok((Ipv4Addr::new(a, b, c, d), pos))
+    let (o3, rest) = match parse_octet(rest) {
+        Ok(parsed) => parsed,
+        Err(err) => return Err(err),
+    };
+    Ok((Ipv4Addr::new(o0, o1, o2, o3), rest))
 }
 
 /// Parses a `u16` port or decimal number (no leading zeros except `"0"` itself) from `input`.
 pub(super) const fn parse_u16_dec(input: &[u8]) -> Result<u16, AddrParseError> {
-    let Some(first) = byte_at(input, 0) else {
+    let [first, tail @ ..] = input else {
         return Err(AddrParseError::Empty);
     };
-    if !first.is_ascii_digit() {
+    let mut rest = tail;
+    let d0 = first.wrapping_sub(b'0');
+    if d0 > 9 {
         return Err(AddrParseError::InvalidSyntax);
     }
-    if first == b'0' {
-        return if input.len() == 1 {
+    if d0 == 0 {
+        return if rest.is_empty() {
             Ok(0)
         } else {
+            while let [byte, next @ ..] = rest {
+                if byte.wrapping_sub(b'0') > 9 {
+                    return Err(AddrParseError::InvalidSyntax);
+                }
+                rest = next;
+            }
             Err(AddrParseError::LeadingZero)
         };
     }
-    let mut val = (first - b'0') as u32;
-    let mut i = 1usize;
-    while let Some(b) = byte_at(input, i) {
-        if !b.is_ascii_digit() {
+    let mut val = d0 as u32;
+    while let [byte, next @ ..] = rest {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
             return Err(AddrParseError::InvalidSyntax);
         }
-        val = val * 10 + (b - b'0') as u32;
+        val = val.wrapping_mul(10).wrapping_add(digit as u32);
         if val > u16::MAX as u32 {
             return Err(AddrParseError::ValueOverflow);
         }
-        i += 1;
+        rest = next;
     }
     #[allow(clippy::cast_possible_truncation)]
     Ok(val as u16)
@@ -984,175 +1234,214 @@ pub(super) const fn parse_u16_dec(input: &[u8]) -> Result<u16, AddrParseError> {
 
 /// Parses a `u32` decimal number (no leading zeros except `"0"` itself) from `input`.
 pub(super) const fn parse_u32_dec(input: &[u8]) -> Result<u32, AddrParseError> {
-    let Some(first) = byte_at(input, 0) else {
+    let [first, tail @ ..] = input else {
         return Err(AddrParseError::Empty);
     };
-    if !first.is_ascii_digit() {
+    let mut rest = tail;
+    let d0 = first.wrapping_sub(b'0');
+    if d0 > 9 {
         return Err(AddrParseError::InvalidSyntax);
     }
-    if first == b'0' {
+    if d0 == 0 {
+        return if rest.is_empty() {
+            Ok(0)
+        } else {
+            while let [byte, next @ ..] = rest {
+                if byte.wrapping_sub(b'0') > 9 {
+                    return Err(AddrParseError::InvalidSyntax);
+                }
+                rest = next;
+            }
+            Err(AddrParseError::LeadingZero)
+        };
+    }
+    let mut val = d0 as u64;
+    while let [byte, next @ ..] = rest {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return Err(AddrParseError::InvalidSyntax);
+        }
+        val = val.wrapping_mul(10).wrapping_add(digit as u64);
+        if val > u32::MAX as u64 {
+            return Err(AddrParseError::ValueOverflow);
+        }
+        rest = next;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(val as u32)
+}
+
+/// Parses a CIDR prefix length (`0..=max_len`, no leading zeros) from `input`.
+pub(super) const fn parse_prefix_len_dec(input: &[u8], max_len: u8) -> Result<u8, AddrParseError> {
+    let [first, tail @ ..] = input else {
+        return Err(AddrParseError::InvalidPrefixLen);
+    };
+    let mut rest = tail;
+    let d0 = first.wrapping_sub(b'0');
+    if d0 > 9 {
+        return Err(AddrParseError::InvalidSyntax);
+    }
+    if d0 == 0 {
+        while let [byte, next @ ..] = rest {
+            if byte.wrapping_sub(b'0') > 9 {
+                return Err(AddrParseError::InvalidSyntax);
+            }
+            rest = next;
+        }
         return if input.len() == 1 {
             Ok(0)
         } else {
             Err(AddrParseError::LeadingZero)
         };
     }
-    let mut val = (first - b'0') as u64;
-    let mut i = 1usize;
-    while let Some(b) = byte_at(input, i) {
-        if !b.is_ascii_digit() {
+    let mut val = d0 as u16;
+    while let [byte, next @ ..] = rest {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
             return Err(AddrParseError::InvalidSyntax);
         }
-        val = val * 10 + (b - b'0') as u64;
-        if val > u32::MAX as u64 {
-            return Err(AddrParseError::ValueOverflow);
-        }
-        i += 1;
+        val = val.saturating_mul(10).saturating_add(digit as u16);
+        rest = next;
+    }
+    if val > max_len as u16 {
+        return Err(AddrParseError::InvalidPrefixLen);
     }
     #[allow(clippy::cast_possible_truncation)]
-    Ok(val as u32)
+    Ok(val as u8)
 }
 
-/// Parses an IPv6 address starting at `input[0]`, returning `(addr, bytes_consumed)`.
+/// Parses an IPv6 address starting at `input[0]`, returning `(addr, remaining_bytes)`.
 ///
-/// Stops before non-IPv6 delimiters such as `]`, `/`, `%`, or end-of-slice.
+/// Stops before outer delimiters (`]`, `/`, `%`, or end-of-slice).
 #[allow(clippy::too_many_lines)]
-pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, usize), AddrParseError> {
-    let mut head = [0u16; 8];
-    let mut head_len = 0usize;
-    let mut tail = [0u16; 8];
-    let mut tail_len = 0usize;
+pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]), AddrParseError> {
+    let mut head_bits = 0u128;
+    let mut head_len = 0u32;
+    let mut tail_bits = 0u128;
+    let mut tail_len = 0u32;
     let mut has_compress = false;
-    let mut pos = 0usize;
+    let mut cur = input;
 
     // Leading `::` check.
-    if matches!(byte_at(input, 0), Some(b':')) {
-        if matches!(byte_at(input, 1), Some(b':')) {
+    if let [b':', after_first @ ..] = cur {
+        if let [b':', after_second @ ..] = after_first {
             has_compress = true;
-            pos = 2;
+            cur = after_second;
         } else {
             return Err(AddrParseError::InvalidSyntax);
         }
     }
 
     loop {
-        let total = head_len + tail_len;
-        // Stop at end of input or known outer delimiters (`]`, `/`, `%`).
-        let Some(next) = byte_at(input, pos) else {
+        let total = head_len.wrapping_add(tail_len);
+        let [next, ..] = cur else {
             break;
         };
-        if next == b']' || next == b'/' || next == b'%' {
+        if *next == b']' || *next == b'/' || *next == b'%' {
             break;
         }
 
         // If we already saw at least one group and did not just consume `::`, expect `:`.
         let just_compressed = has_compress && tail_len == 0;
-        if (head_len > 0 || tail_len > 0) && !just_compressed {
-            if next != b':' {
+        if total > 0 && !just_compressed {
+            let [b':', after_colon @ ..] = cur else {
                 return Err(AddrParseError::InvalidSyntax);
-            }
-            pos += 1;
-            // Check for `::` compression after a segment.
-            if matches!(byte_at(input, pos), Some(b':')) {
+            };
+            if let [b':', after_dbl @ ..] = after_colon {
                 if has_compress {
                     return Err(AddrParseError::MultipleCompressions);
                 }
                 has_compress = true;
-                pos += 1;
-                // Trailing `::` at end or before delimiter is valid.
-                match byte_at(input, pos) {
-                    None | Some(b']' | b'/' | b'%') => break,
+                cur = after_dbl;
+                match cur {
+                    [] | [b']' | b'/' | b'%', ..] => break,
                     _ => continue,
                 }
             }
-            // A single trailing `:` with nothing after is invalid.
-            if matches!(byte_at(input, pos), None | Some(b']' | b'/' | b'%')) {
+            cur = after_colon;
+            if matches!(cur, [] | [b']' | b'/' | b'%', ..]) {
                 return Err(AddrParseError::InvalidSyntax);
             }
         }
 
-        // Scan up to 4 hex digits to see whether this group is a hex segment or embedded IPv4.
-        let group_start = pos;
-        let mut val = 0u16;
-        let mut hex_digits = 0usize;
-        while let Some(b) = byte_at(input, pos) {
-            if let Some(d) = hex_val(b) {
-                hex_digits += 1;
-                if hex_digits > 4 {
-                    return Err(AddrParseError::ValueOverflow);
-                }
-                val = (val << 4) | d;
-                pos += 1;
-            } else {
-                break;
-            }
-        }
-
-        if hex_digits == 0 {
+        let group_slice = cur;
+        let [b0, r0 @ ..] = cur else {
             return Err(AddrParseError::InvalidSyntax);
+        };
+        let Some(mut val) = hex_val(*b0) else {
+            return Err(AddrParseError::InvalidSyntax);
+        };
+        cur = r0;
+        if let [b1, r1 @ ..] = cur
+            && let Some(d1) = hex_val(*b1)
+        {
+            val = (val << 4) | d1;
+            cur = r1;
+            if let [b2, r2 @ ..] = cur
+                && let Some(d2) = hex_val(*b2)
+            {
+                val = (val << 4) | d2;
+                cur = r2;
+                if let [b3, r3 @ ..] = cur
+                    && let Some(d3) = hex_val(*b3)
+                {
+                    val = (val << 4) | d3;
+                    cur = r3;
+                    if let [b4, ..] = cur
+                        && hex_val(*b4).is_some()
+                    {
+                        return Err(AddrParseError::ValueOverflow);
+                    }
+                }
+            }
         }
 
-        // If immediately followed by `.`, backtrack and parse an embedded IPv4 address (2 segments).
-        if matches!(byte_at(input, pos), Some(b'.')) {
-            if total + 2 > 8 {
+        // Embedded IPv4 address (2 segments) at the end of the IPv6 address.
+        if matches!(cur, [b'.', ..]) {
+            if total.wrapping_add(2) > 8 {
                 return Err(AddrParseError::InvalidSyntax);
             }
-            let v4_tail = input.split_at(group_start).1;
-            let (v4, v4_consumed) = match parse_ipv4_prefix(v4_tail) {
-                Ok(v) => v,
-                Err(e) => return Err(e),
+            let (v4, after_v4) = match parse_ipv4_prefix(group_slice) {
+                Ok(parsed) => parsed,
+                Err(err) => return Err(err),
             };
-            let [a, b, c, d] = v4.octets();
-            let hi = u16::from_be_bytes([a, b]);
-            let lo = u16::from_be_bytes([c, d]);
+            let v4_u128 = v4.to_bits() as u128;
             if has_compress {
-                set_u16(&mut tail, tail_len, hi);
-                set_u16(&mut tail, tail_len + 1, lo);
-                tail_len += 2;
+                tail_bits = (tail_bits << 32) | v4_u128;
+                tail_len = tail_len.wrapping_add(2);
             } else {
-                set_u16(&mut head, head_len, hi);
-                set_u16(&mut head, head_len + 1, lo);
-                head_len += 2;
+                head_bits = (head_bits << 32) | v4_u128;
+                head_len = head_len.wrapping_add(2);
             }
-            pos = group_start + v4_consumed;
-            // Embedded IPv4 must be the final component of an IPv6 address.
+            cur = after_v4;
             break;
         }
 
         if total >= 8 {
             return Err(AddrParseError::InvalidSyntax);
         }
+        let seg_u128 = val as u128;
         if has_compress {
-            set_u16(&mut tail, tail_len, val);
-            tail_len += 1;
+            tail_bits = (tail_bits << 16) | seg_u128;
+            tail_len = tail_len.wrapping_add(1);
         } else {
-            set_u16(&mut head, head_len, val);
-            head_len += 1;
+            head_bits = (head_bits << 16) | seg_u128;
+            head_len = head_len.wrapping_add(1);
         }
     }
 
-    let total = head_len + tail_len;
+    let total = head_len.wrapping_add(tail_len);
     if has_compress {
-        // RFC 4291: `::` must represent at least one 16-bit group (so total <= 7).
+        // RFC 4291: `::` must represent at least one 16-bit group (`total <= 7`).
         if total >= 8 {
             return Err(AddrParseError::InvalidSyntax);
+        }
+        if head_len > 0 {
+            head_bits <<= 8u32.wrapping_sub(head_len).wrapping_mul(16);
         }
     } else if total != 8 {
         return Err(AddrParseError::InvalidSyntax);
     }
 
-    let mut segs = [0u16; 8];
-    let mut i = 0usize;
-    while i < head_len {
-        set_u16(&mut segs, i, u16_at(&head, i));
-        i += 1;
-    }
-    let tail_offset = 8 - tail_len;
-    let mut j = 0usize;
-    while j < tail_len {
-        set_u16(&mut segs, tail_offset + j, u16_at(&tail, j));
-        j += 1;
-    }
-
-    Ok((Ipv6Addr::from_segments(segs), pos))
+    Ok((Ipv6Addr::from_bits(head_bits | tail_bits), cur))
 }

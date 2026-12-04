@@ -2,6 +2,7 @@
 #![no_main]
 #![allow(clippy::too_many_lines)]
 
+use core::fmt::Write as _;
 use core::mem::MaybeUninit;
 
 use rcore::alloc::MemoryMap;
@@ -900,7 +901,7 @@ fn test_guard_page_boundaries(args: &ProcessArgs) -> Result<(), i32> {
     let page_len = arena.remaining();
     let page = arena.alloc_zeroed::<u8>(page_len).map_err(|_| 290)?;
 
-    // Place input slices flush against the upper `PROT_NONE` guard page.
+    // Place input slices flush against BOTH lower and upper `PROT_NONE` guard pages.
     let samples: [&[u8]; 4] = [
         b"255.255.255.255",
         b"2001:db8::ffff:192.0.2.128",
@@ -908,12 +909,19 @@ fn test_guard_page_boundaries(args: &ProcessArgs) -> Result<(), i32> {
         b"/var/lib/rcore/wal/0001.seg",
     ];
     for sample in samples {
+        page[..sample.len()].copy_from_slice(sample);
+        let head_ro: &[u8] = &page[..sample.len()];
+        let _ = rcore::mem::rfind_byte(head_ro, b'/');
+        let _ = rcore::mem::rfind_byte(head_ro, b'x');
+
         let start = page_len - sample.len();
         page[start..].copy_from_slice(sample);
         // Slice ending at the exact last byte before the PROT_NONE guard page.
         let tail_ro: &[u8] = &page[start..];
         let _ = IpAddr::parse_bytes(tail_ro);
         let _ = SocketAddr::parse_bytes(tail_ro);
+        let _ = rcore::mem::rfind_byte(tail_ro, b'/');
+        let _ = rcore::mem::rfind_byte(tail_ro, b'x');
         let ps = PathSlice::from_bytes(tail_ro).map_err(|_| 291)?;
         check(ps.len() == sample.len(), 292)?;
     }
@@ -1003,6 +1011,315 @@ fn test_guard_page_boundaries(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
+    // 1. Display padding/alignment/fill formatting across net, path, and trace types.
+    let mut pad_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+    let mut fs = FixedStr::from_uninit_slice(&mut pad_raw);
+    write!(&mut fs, "{:>13}", Ipv4Addr::LOCALHOST).map_err(|_| 310)?;
+    check(fs.as_str() == "    127.0.0.1", 310)?;
+    fs.clear();
+    write!(&mut fs, "{:<7}", Ipv6Addr::LOCALHOST).map_err(|_| 311)?;
+    check(fs.as_str() == "::1    ", 311)?;
+    fs.clear();
+    write!(
+        &mut fs,
+        "{:>16}",
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80)
+    )
+    .map_err(|_| 312)?;
+    check(fs.as_str() == "    127.0.0.1:80", 312)?;
+    fs.clear();
+    write!(
+        &mut fs,
+        "{:>12}",
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 80, 0, 0)
+    )
+    .map_err(|_| 313)?;
+    check(fs.as_str() == "    [::1]:80", 313)?;
+    fs.clear();
+    let net4 = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8).map_err(|_| 314)?;
+    write!(&mut fs, "{net4:>14}").map_err(|_| 314)?;
+    check(fs.as_str() == "    10.0.0.0/8", 314)?;
+    fs.clear();
+    let net6 = Ipv6Net::new(Ipv6Addr::LOCALHOST, 128).map_err(|_| 315)?;
+    write!(&mut fs, "{net6:>10}").map_err(|_| 315)?;
+    check(fs.as_str() == "   ::1/128", 315)?;
+    fs.clear();
+    write!(&mut fs, "{:>8}", Level::Info).map_err(|_| 316)?;
+    check(fs.as_str() == "    INFO", 316)?;
+    fs.clear();
+    write!(&mut fs, "{:>28}", PathError::EscapesRoot).map_err(|_| 317)?;
+    check(fs.as_str() == "path escapes capability root", 317)?;
+
+    // 2. Error classification at numeric/delimiter boundaries.
+    check(
+        Ipv4Net::parse_str("10.0.0.0/65536") == Err(AddrParseError::InvalidPrefixLen),
+        318,
+    )?;
+    check(
+        Ipv6Net::parse_str("::1/65536") == Err(AddrParseError::InvalidPrefixLen),
+        319,
+    )?;
+    check(
+        SocketAddrV4::parse_str("1.2.3.4bad:80") == Err(AddrParseError::InvalidSyntax),
+        320,
+    )?;
+    check(
+        SocketAddrV6::parse_str("[::1/64]:80") == Err(AddrParseError::InvalidSyntax),
+        321,
+    )?;
+
+    // 3. PathSlice::parent, file_name, ends_with, DoubleEndedIterator, and PathBuf::pop parity.
+    let parent_cases: [(&str, Option<&[u8]>); 9] = [
+        ("", None),
+        ("/", None),
+        ("///.", None),
+        ("/.", None),
+        (".", Some(b"")),
+        ("./.", Some(b"")),
+        ("a/.", Some(b"")),
+        ("/a/.", Some(b"/")),
+        ("f.tar.gz/.././x.", Some(b"f.tar.gz/..")),
+    ];
+    for (inp, exp) in parent_cases {
+        let p = PathSlice::from_utf8(inp).map_err(|_| 322)?;
+        check(p.parent().map(PathSlice::as_bytes) == exp, 323)?;
+    }
+    let p_dot_trail = PathSlice::from_utf8("dir/sub/.").map_err(|_| 324)?;
+    check(
+        p_dot_trail.file_name().map(PathSlice::as_bytes) == Some(b"sub".as_slice()),
+        324,
+    )?;
+    check(
+        p_dot_trail.ends_with(PathSlice::from_utf8("sub").map_err(|_| 325)?),
+        325,
+    )?;
+
+    let mut comps = PathSlice::from_utf8("/alpha/./beta//gamma/")
+        .map_err(|_| 326)?
+        .components();
+    check(
+        comps.next_back().map(Component::as_slice)
+            == Some(PathSlice::from_utf8("gamma").map_err(|_| 326)?),
+        326,
+    )?;
+    check(comps.as_path().as_bytes() == b"/alpha/./beta", 327)?;
+    check(comps.next() == Some(Component::RootDir), 328)?;
+    check(comps.as_path().as_bytes() == b"alpha/./beta", 329)?;
+
+    let mut pb_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
+    let mut pb = PathBuf::from_uninit_slice(&mut pb_raw).map_err(|_| 330)?;
+    pb.set_bytes(b"/.").map_err(|_| 330)?;
+    check(!pb.pop() && pb == "/.", 331)?;
+    pb.set_bytes(b"a/.").map_err(|_| 332)?;
+    check(pb.pop() && pb.is_empty() && pb.as_cstr() == c"", 332)?;
+
+    // 4. PathBuf::normalize_from & normalize_beneath atomicity, cancelled long segments, and >512B path.
+    let mut tiny_raw = [const { MaybeUninit::<u8>::uninit() }; 9]; // usable capacity = 8 bytes
+    let mut tiny_pb = PathBuf::from_uninit_slice(&mut tiny_raw).map_err(|_| 333)?;
+    tiny_pb.set_bytes(b"keep").map_err(|_| 333)?;
+    check(
+        tiny_pb.normalize_beneath(PathSlice::from_utf8("../escape").map_err(|_| 334)?)
+            == Err(PathError::EscapesRoot),
+        334,
+    )?;
+    check(tiny_pb == "keep" && tiny_pb.as_cstr() == c"keep", 335)?;
+    check(
+        tiny_pb.normalize_from(PathSlice::from_utf8("0123456789").map_err(|_| 336)?)
+            == Err(PathError::CapacityExceeded),
+        336,
+    )?;
+    check(tiny_pb == "keep" && tiny_pb.as_cstr() == c"keep", 337)?;
+    // Long segment cancelled by `..` fits inside 8-byte PathBuf!
+    tiny_pb
+        .normalize_beneath(
+            PathSlice::from_utf8("0123456789abcdef/../ok/./sub/..").map_err(|_| 338)?,
+        )
+        .map_err(|_| 338)?;
+    check(tiny_pb == "ok" && tiny_pb.as_cstr() == c"ok", 339)?;
+
+    // >512B input exercising 2-pass large normalizer.
+    let mut long_in_raw = [const { MaybeUninit::<u8>::uninit() }; 700];
+    let mut long_in = ByteBuf::from_uninit_slice(&mut long_in_raw);
+    for _ in 0..36 {
+        let _ = long_in.put_slice(b"segment_abcdefgh/./cancel_me/../");
+    }
+    let _ = long_in.put_slice(b"leaf.wal");
+    check(long_in.len() > 512, 340)?;
+    let mut long_out_raw = [const { MaybeUninit::<u8>::uninit() }; 700];
+    let mut long_pb = PathBuf::from_uninit_slice(&mut long_out_raw).map_err(|_| 341)?;
+    long_pb
+        .normalize_beneath(PathSlice::from_bytes(long_in.as_bytes()).map_err(|_| 341)?)
+        .map_err(|_| 341)?;
+    check(
+        long_pb
+            .as_path_slice()
+            .ends_with(PathSlice::from_utf8("segment_abcdefgh/leaf.wal").map_err(|_| 342)?),
+        342,
+    )?;
+
+    // 5. OpenFlags access-mode helpers & OpenHow Linux SYS_OPENAT2 flag validation.
+    check(
+        OpenFlags::RDONLY.is_read_only()
+            && !OpenFlags::WRONLY.is_read_only()
+            && OpenFlags::WRONLY.is_write_only()
+            && OpenFlags::RDWR.is_read_write()
+            && (OpenFlags::RDWR | OpenFlags::CREAT).access_mode() == OpenFlags::RDWR,
+        343,
+    )?;
+    check(
+        OpenHow::new(
+            OpenFlags::TMPFILE | OpenFlags::RDONLY,
+            FileMode::PRIVATE_FILE,
+            ResolveFlags::BENEATH,
+        ) == Err(OpenHowError::InvalidAccessMode),
+        344,
+    )?;
+    check(
+        OpenHow::new(
+            OpenFlags::TMPFILE | OpenFlags::WRONLY | OpenFlags::CREAT,
+            FileMode::PRIVATE_FILE,
+            ResolveFlags::BENEATH,
+        ) == Err(OpenHowError::InvalidFlags),
+        345,
+    )?;
+    check(
+        OpenHow::new(
+            OpenFlags::from_bits(0o2000_0000) | OpenFlags::WRONLY,
+            FileMode::PRIVATE_FILE,
+            ResolveFlags::BENEATH,
+        ) == Err(OpenHowError::InvalidFlags),
+        346,
+    )?;
+    check(
+        OpenHow::new(
+            OpenFlags::PATH | OpenFlags::CREAT,
+            FileMode::PRIVATE_FILE,
+            ResolveFlags::BENEATH,
+        ) == Err(OpenHowError::InvalidFlags),
+        347,
+    )?;
+    check(
+        OpenHow::new(
+            OpenFlags::PATH | OpenFlags::WRONLY,
+            FileMode::ZERO,
+            ResolveFlags::BENEATH,
+        ) == Err(OpenHowError::InvalidFlags),
+        348,
+    )?;
+    check(
+        OpenHow::new(
+            OpenFlags::from_bits(1u64 << 60),
+            FileMode::ZERO,
+            ResolveFlags::BENEATH,
+        ) == Err(OpenHowError::InvalidFlags),
+        349,
+    )?;
+
+    // 6. Logfmt control-byte / ANSI / newline injection escaping & key/target quoting.
+    let clock = ManualClock::at_epoch();
+    let mut map = MemoryMap::new(16384, args).map_err(|_| 350)?;
+    let mut arena = map.arena();
+    let mut arena_pb = arena.carve_path_buf(64).map_err(|_| 350)?;
+    arena_pb.set_bytes(b"carved/ok").map_err(|_| 350)?;
+    check(arena_pb.as_cstr() == c"carved/ok", 350)?;
+
+    let mut tracer = arena
+        .carve_tracer(2048, &clock, Level::Trace, OverflowPolicy::DropOldest)
+        .map_err(|_| 351)?;
+    let _ = tracer.info(
+        SpanId::new(9),
+        "bad target\nforged=1",
+        "nul=\x00 ansi=\x1b[31m del=\x7f utf8=λ",
+        &[Field::str("bad key=x\n", "v\x0b\x0c"), Field::u64("", 1)],
+    );
+    let mut scratch = [0u8; 256];
+    let frame = tracer
+        .pop_record_bytes(&mut scratch)
+        .map_err(|_| 352)?
+        .ok_or(352)?;
+    let rec = decode_record(frame).map_err(|_| 353)?;
+    let mut buf_backing = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut tb = ByteBuf::from_uninit_slice(&mut buf_backing);
+    let mut str_backing = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut ts = FixedStr::from_uninit_slice(&mut str_backing);
+    let len_bytes = format_record_text(&rec, &mut tb).map_err(|_| 354)?;
+    let len_str = format_record_str(&rec, &mut ts).map_err(|_| 355)?;
+    check(len_bytes == len_str && tb.as_bytes() == ts.as_bytes(), 356)?;
+    let line = tb.as_bytes();
+    check(line.last() == Some(&b'\n'), 357)?;
+    let body = &line[..line.len() - 1];
+    check(!body.iter().any(|&b| b < 0x20 || b == 0x7f), 358)?;
+
+    // 7. Tracer::consume_raw_bytes partial-flush resynchronization & zero-scratch drain_formatted.
+    let mut ring_backing2 = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut sm_tr = Tracer::from_uninit_slice(
+        &mut ring_backing2,
+        &clock,
+        Level::Info,
+        OverflowPolicy::DropOldest,
+    )
+    .ok_or(359)?;
+    let EmitOutcome::Written { bytes: flen1, .. } = sm_tr.info(
+        None,
+        "a",
+        "fake_\x18\x00\x01\x03_hdr",
+        &[Field::u64("k", 1)],
+    ) else {
+        return Err(360);
+    };
+    let _ = sm_tr.info(None, "b", "second_frame", &[Field::u64("k", 2)]);
+    // Consume 1 byte (splitting the u16 header!) then 10 more bytes of frame 1.
+    check(sm_tr.consume_raw_bytes(1) == 1, 361)?;
+    check(sm_tr.consume_raw_bytes(10) == 10, 361)?;
+    check(
+        sm_tr.pop_record_bytes(&mut scratch) == Err(PopRecordError::CorruptFrame),
+        362,
+    )?;
+    // Finish consuming frame 1 -> ring head must now align cleanly on frame 2!
+    let rem1 = flen1 - 11;
+    check(sm_tr.consume_raw_bytes(rem1) == rem1, 363)?;
+    tb.clear();
+    let drained = sm_tr.drain_formatted(&mut tb, &mut []).map_err(|_| 364)?;
+    check(drained == 1 && sm_tr.is_empty(), 365)?;
+
+    // Also test DropOldest while a partial frame is at head:
+    let _ = sm_tr.info(None, "a", "partial_victim", &[Field::u64("k", 10)]);
+    let _ = sm_tr.consume_raw_bytes(7);
+    for seq in 0..8u64 {
+        let _ = sm_tr.info(None, "b", "wrap_survivor", &[Field::u64("k", seq)]);
+    }
+    tb.clear();
+    let mut big_out_raw = [const { MaybeUninit::<u8>::uninit() }; 1024];
+    let mut big_out = ByteBuf::from_uninit_slice(&mut big_out_raw);
+    let drained_after_evict = sm_tr
+        .drain_formatted(&mut big_out, &mut [])
+        .map_err(|_| 366)?;
+    check(drained_after_evict > 0 && sm_tr.is_empty(), 367)?;
+
+    // 8. SIMD rfind_byte verification across alignments and lengths (Miri + x86_64 + aarch64).
+    let mut rb = [b'.'; 160];
+    let lens: [usize; 10] = [0, 1, 15, 16, 17, 31, 32, 63, 64, 133];
+    for align in 0..8usize {
+        for &len in &lens {
+            let sub = &mut rb[align..align + len];
+            check(rcore::mem::rfind_byte(sub, b'/').is_none(), 368)?;
+            if len > 0 {
+                sub[0] = b'/';
+                sub[len - 1] = b'/';
+                check(rcore::mem::rfind_byte(sub, b'/') == Some(len - 1), 369)?;
+                if len > 1 {
+                    sub[len - 1] = b'.';
+                    check(rcore::mem::rfind_byte(sub, b'/') == Some(0), 370)?;
+                }
+                sub[0] = b'.';
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = test_ipv4() {
         return code;
@@ -1023,6 +1340,9 @@ fn main(args: ProcessArgs) -> i32 {
         return code;
     }
     if let Err(code) = test_guard_page_boundaries(&args) {
+        return code;
+    }
+    if let Err(code) = test_audit_regressions(&args) {
         return code;
     }
     let _ = rcore::write_stdout_all(b"domain_suite ok\n");

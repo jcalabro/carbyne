@@ -14,7 +14,11 @@ use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 use rcore::alloc::{GuardPolicy, MapConfig, MemoryMap};
-use rcore::{AuxKey, ProcessArgs};
+use rcore::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SockAddrStorage, SocketAddr, SocketAddrV4, SocketAddrV6,
+};
+use rcore::path::{DirFd, FilePath, OpenHow, ResolveFlags};
+use rcore::{AuxKey, Fd, ProcessArgs};
 
 rcore::entry!(main);
 
@@ -28,8 +32,19 @@ const SECCOMP_MODE_FILTER: usize = 2;
 
 const EINVAL: isize = -22;
 const EACCES: isize = -13;
+const EXDEV: isize = -18;
 const ENOSYS: isize = -38;
+const EAFNOSUPPORT: isize = -97;
+const SYS_OPENAT2: usize = 437;
 
+#[cfg(target_arch = "x86_64")]
+const SYS_CLOSE: usize = 3;
+#[cfg(target_arch = "x86_64")]
+const SYS_SOCKET: usize = 41;
+#[cfg(target_arch = "x86_64")]
+const SYS_BIND: usize = 49;
+#[cfg(target_arch = "x86_64")]
+const SYS_GETSOCKNAME: usize = 51;
 #[cfg(target_arch = "x86_64")]
 const SYS_CLONE: usize = 56;
 #[cfg(target_arch = "x86_64")]
@@ -48,6 +63,14 @@ const ARCH_SHSTK_SHSTK: usize = 0x1;
 #[cfg(target_arch = "x86_64")]
 const TARGET_EXIT_GROUP: u32 = 231;
 
+#[cfg(target_arch = "aarch64")]
+const SYS_CLOSE: usize = 57;
+#[cfg(target_arch = "aarch64")]
+const SYS_SOCKET: usize = 198;
+#[cfg(target_arch = "aarch64")]
+const SYS_BIND: usize = 200;
+#[cfg(target_arch = "aarch64")]
+const SYS_GETSOCKNAME: usize = 204;
 #[cfg(target_arch = "aarch64")]
 const SYS_CLONE: usize = 220;
 #[cfg(target_arch = "aarch64")]
@@ -581,7 +604,178 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
         return Err(69);
     }
 
+    // Verify reverse SIMD byte scan (`rfind_byte`) never crosses lower or upper PROT_NONE guard pages.
+    usable.fill(b'a');
+    for &len in &[1usize, 15, 16, 17, 31, 32, 63, 64, 65] {
+        if rcore::mem::rfind_byte(&usable[..len], b'/').is_some() {
+            return Err(70);
+        }
+        let tail_start = usable.len() - len;
+        if rcore::mem::rfind_byte(&usable[tail_start..], b'/').is_some() {
+            return Err(70);
+        }
+    }
+
     map.unmap().map_err(|_| 69)?;
+    Ok(())
+}
+
+/// Verifies `OpenHow` / `OpenFlags` (`O_DIRECTORY` arch-specific ABI bits + `RESOLVE_BENEATH`)
+/// against live `SYS_OPENAT2`.
+fn test_openat2_kernel_abi() -> Result<(), i32> {
+    let root_how = OpenHow::open_dir()
+        .with_resolve(ResolveFlags::NONE)
+        .map_err(|_| 83)?;
+    let root_path = FilePath::from_cstr(c"/");
+    // SAFETY: Valid `SYS_OPENAT2` invocation opening `"/"` as a directory capability.
+    let root_rc = unsafe {
+        raw_syscall5(
+            SYS_OPENAT2,
+            DirFd::AT_FDCWD.as_raw().cast_unsigned() as usize,
+            root_path.as_c_ptr().addr(),
+            (&raw const root_how).addr(),
+            OpenHow::SIZE,
+            0,
+        )
+    };
+    if root_rc < 0 {
+        return Err(84);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let root_dir = DirFd::from_fd(Fd::from_raw(root_rc as i32));
+
+    let beneath_how = OpenHow::open_dir();
+    let cur_path = FilePath::from_cstr(c".");
+    // SAFETY: Opening `"."` beneath `root_dir` with `RESOLVE_BENEATH`.
+    let cur_rc = unsafe {
+        raw_syscall5(
+            SYS_OPENAT2,
+            root_dir.as_raw().cast_unsigned() as usize,
+            cur_path.as_c_ptr().addr(),
+            (&raw const beneath_how).addr(),
+            OpenHow::SIZE,
+            0,
+        )
+    };
+    if cur_rc < 0 {
+        // SAFETY: Closing `root_dir`.
+        let _ = unsafe { raw_syscall5(SYS_CLOSE, root_rc.cast_unsigned(), 0, 0, 0, 0) };
+        return Err(85);
+    }
+    // SAFETY: Closing `cur_rc`.
+    let _ = unsafe { raw_syscall5(SYS_CLOSE, cur_rc.cast_unsigned(), 0, 0, 0, 0) };
+
+    // Escape attempts (`".."` and `"/."`) under `RESOLVE_BENEATH` must fail with `-EXDEV`.
+    for escape in [FilePath::from_cstr(c".."), FilePath::from_cstr(c"/.")] {
+        // SAFETY: Valid `SYS_OPENAT2` escape probe.
+        let esc_rc = unsafe {
+            raw_syscall5(
+                SYS_OPENAT2,
+                root_dir.as_raw().cast_unsigned() as usize,
+                escape.as_c_ptr().addr(),
+                (&raw const beneath_how).addr(),
+                OpenHow::SIZE,
+                0,
+            )
+        };
+        if esc_rc != EXDEV {
+            // SAFETY: Closing `root_dir`.
+            let _ = unsafe { raw_syscall5(SYS_CLOSE, root_rc.cast_unsigned(), 0, 0, 0, 0) };
+            return Err(86);
+        }
+    }
+    // SAFETY: Closing `root_dir`.
+    let _ = unsafe { raw_syscall5(SYS_CLOSE, root_rc.cast_unsigned(), 0, 0, 0, 0) };
+    Ok(())
+}
+
+/// Verifies `SockAddrStorage` against live `socket` + `bind` + `getsockname` for IPv4 and IPv6.
+fn test_sockaddr_kernel_abi() -> Result<(), i32> {
+    // Live AF_INET (`2`) UDP (`2`) bind(`0.0.0.0:0`) + `getsockname` ABI check.
+    // SAFETY: `socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)`.
+    let s4 = unsafe { raw_syscall5(SYS_SOCKET, 2, 2 | 0o200_0000, 0, 0, 0) };
+    if s4 >= 0 {
+        let (st4, len4) = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).to_storage();
+        // SAFETY: `st4` holds initialized `sockaddr_in` of `len4` bytes.
+        let b4 = unsafe {
+            raw_syscall5(
+                SYS_BIND,
+                s4.cast_unsigned(),
+                st4.as_bytes().as_ptr().addr(),
+                len4 as usize,
+                0,
+                0,
+            )
+        };
+        let mut out4 = SockAddrStorage::zeroed();
+        let mut out4_len = SockAddrStorage::SIZE;
+        // SAFETY: `out4` and `out4_len` are valid writable buffers for `getsockname`.
+        let g4 = unsafe {
+            raw_syscall5(
+                SYS_GETSOCKNAME,
+                s4.cast_unsigned(),
+                out4.as_mut_bytes().as_mut_ptr().addr(),
+                (&raw mut out4_len).addr(),
+                0,
+                0,
+            )
+        };
+        // SAFETY: Closing `s4`.
+        let _ = unsafe { raw_syscall5(SYS_CLOSE, s4.cast_unsigned(), 0, 0, 0, 0) };
+        if b4 != 0 || g4 != 0 {
+            return Err(87);
+        }
+        let parsed4 = SocketAddr::from_storage(&out4, out4_len).map_err(|_| 88)?;
+        if parsed4.ip() != IpAddr::V4(Ipv4Addr::UNSPECIFIED) || parsed4.port() == 0 {
+            return Err(88);
+        }
+    } else if s4 != EAFNOSUPPORT && s4 != EACCES {
+        return Err(87);
+    }
+
+    // Live AF_INET6 (`10`) UDP (`2`) bind(`[::]:0`) + `getsockname` ABI check.
+    // SAFETY: `socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0)`.
+    let s6 = unsafe { raw_syscall5(SYS_SOCKET, 10, 2 | 0o200_0000, 0, 0, 0) };
+    if s6 >= 0 {
+        let (st6, len6) =
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)).to_storage();
+        // SAFETY: `st6` holds initialized `sockaddr_in6` of `len6` bytes.
+        let b6 = unsafe {
+            raw_syscall5(
+                SYS_BIND,
+                s6.cast_unsigned(),
+                st6.as_bytes().as_ptr().addr(),
+                len6 as usize,
+                0,
+                0,
+            )
+        };
+        let mut out6 = SockAddrStorage::zeroed();
+        let mut out6_len = SockAddrStorage::SIZE;
+        // SAFETY: `out6` and `out6_len` are valid writable buffers for `getsockname`.
+        let g6 = unsafe {
+            raw_syscall5(
+                SYS_GETSOCKNAME,
+                s6.cast_unsigned(),
+                out6.as_mut_bytes().as_mut_ptr().addr(),
+                (&raw mut out6_len).addr(),
+                0,
+                0,
+            )
+        };
+        // SAFETY: Closing `s6`.
+        let _ = unsafe { raw_syscall5(SYS_CLOSE, s6.cast_unsigned(), 0, 0, 0, 0) };
+        if b6 != 0 || g6 != 0 {
+            return Err(89);
+        }
+        let parsed6 = SocketAddr::from_storage(&out6, out6_len).map_err(|_| 90)?;
+        if parsed6.ip() != IpAddr::V6(Ipv6Addr::UNSPECIFIED) || parsed6.port() == 0 {
+            return Err(90);
+        }
+    } else if s6 != EAFNOSUPPORT && s6 != EACCES {
+        return Err(89);
+    }
+
     Ok(())
 }
 
@@ -666,6 +860,14 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     if let Err(code) = test_mmap_guard_pages(&args) {
+        return code;
+    }
+
+    if let Err(code) = test_openat2_kernel_abi() {
+        return code;
+    }
+
+    if let Err(code) = test_sockaddr_kernel_abi() {
         return code;
     }
 

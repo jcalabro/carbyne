@@ -1,6 +1,6 @@
 use core::mem::{align_of, size_of};
 
-use super::ip::{Ipv4Addr, Ipv6Addr, byte_at, set_byte};
+use super::ip::{Ipv4Addr, Ipv6Addr};
 use super::socket::{SocketAddr, SocketAddrV4, SocketAddrV6};
 
 /// Linux `AF_INET` address family.
@@ -166,14 +166,9 @@ impl SockAddrStorage {
     #[must_use]
     #[inline]
     pub const fn from_v4(addr: SocketAddrV4) -> (Self, u32) {
-        let raw = SockAddrIn::from_socket_addr(addr).to_bytes();
         let mut storage = Self::zeroed();
-        let mut i = 0usize;
-        while i < 16 {
-            if let Some(b) = byte_at(&raw, i) {
-                set_byte(&mut storage.bytes, i, b);
-            }
-            i += 1;
+        if let Some(dst) = storage.bytes.first_chunk_mut::<16>() {
+            *dst = SockAddrIn::from_socket_addr(addr).to_bytes();
         }
         (storage, SockAddrIn::SIZE)
     }
@@ -181,14 +176,9 @@ impl SockAddrStorage {
     #[must_use]
     #[inline]
     pub const fn from_v6(addr: SocketAddrV6) -> (Self, u32) {
-        let raw = SockAddrIn6::from_socket_addr(addr).to_bytes();
         let mut storage = Self::zeroed();
-        let mut i = 0usize;
-        while i < 28 {
-            if let Some(b) = byte_at(&raw, i) {
-                set_byte(&mut storage.bytes, i, b);
-            }
-            i += 1;
+        if let Some(dst) = storage.bytes.first_chunk_mut::<28>() {
+            *dst = SockAddrIn6::from_socket_addr(addr).to_bytes();
         }
         (storage, SockAddrIn6::SIZE)
     }
@@ -234,14 +224,9 @@ impl SockAddrStorage {
                 if socklen < SockAddrIn::SIZE {
                     return Err(RawSockAddrError::LengthTooSmall);
                 }
-                let mut raw = [0u8; 16];
-                let mut i = 0usize;
-                while i < 16 {
-                    if let Some(b) = byte_at(&self.bytes, i) {
-                        set_byte(&mut raw, i, b);
-                    }
-                    i += 1;
-                }
+                let Some(&raw) = self.bytes.first_chunk::<16>() else {
+                    return Err(RawSockAddrError::LengthTooSmall);
+                };
                 match SockAddrIn::from_bytes(raw).to_socket_addr() {
                     Ok(v4) => Ok(SocketAddr::V4(v4)),
                     Err(e) => Err(e),
@@ -251,14 +236,9 @@ impl SockAddrStorage {
                 if socklen < SockAddrIn6::SIZE {
                     return Err(RawSockAddrError::LengthTooSmall);
                 }
-                let mut raw = [0u8; 28];
-                let mut i = 0usize;
-                while i < 28 {
-                    if let Some(b) = byte_at(&self.bytes, i) {
-                        set_byte(&mut raw, i, b);
-                    }
-                    i += 1;
-                }
+                let Some(&raw) = self.bytes.first_chunk::<28>() else {
+                    return Err(RawSockAddrError::LengthTooSmall);
+                };
                 match SockAddrIn6::from_bytes(raw).to_socket_addr() {
                     Ok(v6) => Ok(SocketAddr::V6(v6)),
                     Err(e) => Err(e),

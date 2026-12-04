@@ -1,4 +1,4 @@
-This is an empty repo where we are going to start work on our own brand new no_std no_main rust "core" library that we will largely use instead of the normal rust standard library. This will be relied on by millions of other lines of code, so it's extremely important that we do a very good job. We seek global maximums in software quality in the idiom in which we right, and do not settle for lesser results. We always consider the entire scope of the project, avoiding local reasoning and band-aid patches.
+In this repo, we are building our own brand new no_std no_main rust "core" library that we will largely use instead of the normal rust standard library. This will be relied on by millions of other lines of code, so it's extremely important that we do a very good job. We seek global maximums in software quality in the idiom in which we right, and do not settle for lesser results. We always consider the entire scope of the project, avoiding local reasoning and band-aid patches.
 
 here's my high level values for the project:
 

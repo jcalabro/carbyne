@@ -1,12 +1,13 @@
 use core::fmt;
+use core::mem::MaybeUninit;
 use core::str::FromStr;
 
-use crate::bytes::{ByteBuf, FixedStr};
+use crate::bytes::{ByteBuf, FixedStr, UninitWriter, push_uninit_array, push_uninit_byte};
 use crate::collections::CapError;
 
 use super::ip::{
-    AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, byte_at, parse_ipv4_prefix, parse_ipv6_prefix,
-    parse_u16_dec, parse_u32_dec,
+    AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, parse_ipv4_prefix, parse_ipv6_prefix,
+    parse_u16_dec, parse_u32_dec, write_u16_dec_uninit_slice, write_u32_dec_uninit,
 };
 
 /// An IPv4 socket address (`ip:port`).
@@ -53,22 +54,18 @@ impl SocketAddrV4 {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
-        let (ip, consumed) = match parse_ipv4_prefix(input) {
+        let (ip, rest) = match parse_ipv4_prefix(input) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
-        if !matches!(byte_at(input, consumed), Some(b':')) {
-            return Err(AddrParseError::MissingPort);
+        match rest {
+            [] | [b':'] => Err(AddrParseError::MissingPort),
+            [b':', port_bytes @ ..] => match parse_u16_dec(port_bytes) {
+                Ok(port) => Ok(Self::new(ip, port)),
+                Err(e) => Err(e),
+            },
+            _ => Err(AddrParseError::InvalidSyntax),
         }
-        let port_bytes = input.split_at(consumed + 1).1;
-        if port_bytes.is_empty() {
-            return Err(AddrParseError::MissingPort);
-        }
-        let port = match parse_u16_dec(port_bytes) {
-            Ok(p) => p,
-            Err(e) => return Err(e),
-        };
-        Ok(Self::new(ip, port))
     }
 
     #[inline]
@@ -77,14 +74,18 @@ impl SocketAddrV4 {
     }
 
     #[inline]
+    pub(crate) fn write_uninit(self, w: &mut UninitWriter<'_>) -> Result<(), CapError> {
+        self.ip.write_uninit(w)?;
+        let mut rem = w.take_rem();
+        rem = push_uninit_byte(rem, b':')?;
+        rem = write_u16_dec_uninit_slice(rem, self.port)?;
+        w.restore_rem(rem);
+        Ok(())
+    }
+
+    #[inline]
     pub fn write_to_buf(self, buf: &mut ByteBuf<'_>) -> Result<usize, CapError> {
-        let start = buf.len();
-        let _ = self.ip.write_to_buf(buf)?;
-        if buf.put_u8(b':').is_err() || buf.put_dec_u64(u64::from(self.port)).is_err() {
-            buf.truncate(start);
-            return Err(CapError);
-        }
-        Ok(buf.len().wrapping_sub(start))
+        buf.write_uninit(|w| self.write_uninit(w))
     }
 
     #[inline]
@@ -101,7 +102,10 @@ impl SocketAddrV4 {
 
 impl fmt::Display for SocketAddrV4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.ip, self.port)
+        let mut raw = [const { MaybeUninit::<u8>::uninit() }; Self::MAX_STR_LEN];
+        let mut s = FixedStr::from_uninit_slice(&mut raw);
+        let _ = self.write_to_str(&mut s).map_err(|_| fmt::Error)?;
+        f.pad(s.as_str())
     }
 }
 
@@ -190,28 +194,33 @@ impl SocketAddrV6 {
 
     /// Parses `[ipv6]:port` or `[ipv6%numeric_scope_id]:port` without allocation.
     pub const fn parse_bytes(input: &[u8]) -> Result<Self, AddrParseError> {
-        if input.is_empty() {
+        let [first, body @ ..] = input else {
             return Err(AddrParseError::Empty);
-        }
-        if !matches!(byte_at(input, 0), Some(b'[')) {
+        };
+        if *first != b'[' {
             return Err(AddrParseError::InvalidSyntax);
         }
-        let body = input.split_at(1).1;
-        let (ip, consumed) = match parse_ipv6_prefix(body) {
+        let (ip, mut rest) = match parse_ipv6_prefix(body) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
-        let mut pos = consumed;
-        let scope_id = if matches!(byte_at(body, pos), Some(b'%')) {
-            pos += 1;
-            let scope_start = pos;
-            while let Some(b) = byte_at(body, pos) {
-                if b == b']' {
+        let scope_id = if let [b'%', after_pct @ ..] = rest {
+            let mut scan = after_pct;
+            let mut scope_len = 0usize;
+            let mut found_bracket = false;
+            while let [b, next @ ..] = scan {
+                if *b == b']' {
+                    found_bracket = true;
                     break;
                 }
-                pos += 1;
+                scope_len = scope_len.wrapping_add(1);
+                scan = next;
             }
-            let scope_bytes = body.split_at(scope_start).1.split_at(pos - scope_start).0;
+            if !found_bracket {
+                return Err(AddrParseError::MissingPort);
+            }
+            let (scope_bytes, tail) = after_pct.split_at(scope_len);
+            rest = tail;
             match parse_u32_dec(scope_bytes) {
                 Ok(v) => v,
                 Err(e) => return Err(e),
@@ -220,23 +229,14 @@ impl SocketAddrV6 {
             0
         };
 
-        if !matches!(byte_at(body, pos), Some(b']')) {
-            return Err(AddrParseError::MissingPort);
+        match rest {
+            [] | [b']'] | [b']', b':'] => Err(AddrParseError::MissingPort),
+            [b']', b':', port_bytes @ ..] => match parse_u16_dec(port_bytes) {
+                Ok(port) => Ok(Self::new(ip, port, 0, scope_id)),
+                Err(e) => Err(e),
+            },
+            _ => Err(AddrParseError::InvalidSyntax),
         }
-        pos += 1;
-        if !matches!(byte_at(body, pos), Some(b':')) {
-            return Err(AddrParseError::MissingPort);
-        }
-        pos += 1;
-        let port_bytes = body.split_at(pos).1;
-        if port_bytes.is_empty() {
-            return Err(AddrParseError::MissingPort);
-        }
-        let port = match parse_u16_dec(port_bytes) {
-            Ok(p) => p,
-            Err(e) => return Err(e),
-        };
-        Ok(Self::new(ip, port, 0, scope_id))
     }
 
     #[inline]
@@ -245,19 +245,23 @@ impl SocketAddrV6 {
     }
 
     #[inline]
-    pub fn write_to_buf(self, buf: &mut ByteBuf<'_>) -> Result<usize, CapError> {
-        let start = buf.len();
-        let ok = buf.put_u8(b'[').is_ok()
-            && self.ip.write_to_buf(buf).is_ok()
-            && (self.scope_id == 0
-                || (buf.put_u8(b'%').is_ok() && buf.put_dec_u64(u64::from(self.scope_id)).is_ok()))
-            && buf.put_slice(b"]:").is_ok()
-            && buf.put_dec_u64(u64::from(self.port)).is_ok();
-        if !ok {
-            buf.truncate(start);
-            return Err(CapError);
+    pub(crate) fn write_uninit(self, w: &mut UninitWriter<'_>) -> Result<(), CapError> {
+        w.put_u8(b'[')?;
+        self.ip.write_uninit(w)?;
+        if self.scope_id != 0 {
+            w.put_u8(b'%')?;
+            write_u32_dec_uninit(w, self.scope_id)?;
         }
-        Ok(buf.len().wrapping_sub(start))
+        let mut rem = w.take_rem();
+        rem = push_uninit_array(rem, *b"]:")?;
+        rem = write_u16_dec_uninit_slice(rem, self.port)?;
+        w.restore_rem(rem);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn write_to_buf(self, buf: &mut ByteBuf<'_>) -> Result<usize, CapError> {
+        buf.write_uninit(|w| self.write_uninit(w))
     }
 
     #[inline]
@@ -280,11 +284,10 @@ impl SocketAddrV6 {
 
 impl fmt::Display for SocketAddrV6 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.scope_id == 0 {
-            write!(f, "[{}]:{}", self.ip, self.port)
-        } else {
-            write!(f, "[{}%{}]:{}", self.ip, self.scope_id, self.port)
-        }
+        let mut raw = [const { MaybeUninit::<u8>::uninit() }; Self::MAX_STR_LEN];
+        let mut s = FixedStr::from_uninit_slice(&mut raw);
+        let _ = self.write_to_str(&mut s).map_err(|_| fmt::Error)?;
+        f.pad(s.as_str())
     }
 }
 
@@ -355,9 +358,9 @@ impl SocketAddr {
 
     /// Parses either an IPv4 (`a.b.c.d:port`) or IPv6 (`[addr]:port`) socket address.
     pub const fn parse_bytes(input: &[u8]) -> Result<Self, AddrParseError> {
-        match byte_at(input, 0) {
+        match input.first() {
             None => Err(AddrParseError::Empty),
-            Some(b'[') => match SocketAddrV6::parse_bytes(input) {
+            Some(&b'[') => match SocketAddrV6::parse_bytes(input) {
                 Ok(v6) => Ok(Self::V6(v6)),
                 Err(e) => Err(e),
             },

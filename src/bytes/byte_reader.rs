@@ -89,8 +89,11 @@ impl<'a> ByteReader<'a> {
 
     #[inline]
     pub const fn read_u8(&mut self) -> Option<u8> {
-        match self.read_array::<1>() {
-            Some([b]) => Some(b),
+        match self.buf.split_first() {
+            Some((&b, rest)) => {
+                self.buf = rest;
+                Some(b)
+            }
             None => None,
         }
     }
@@ -237,7 +240,7 @@ impl<'a> ByteReader<'a> {
     pub fn read_until(&mut self, delim: u8) -> Option<&'a [u8]> {
         let pos = find_byte(self.buf, delim)?;
         let (head, after_head) = self.buf.split_at_checked(pos)?;
-        let (_, rest) = after_head.split_at_checked(1)?;
+        let (_, rest) = after_head.split_first()?;
         self.buf = rest;
         Some(head)
     }

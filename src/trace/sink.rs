@@ -7,8 +7,8 @@ use crate::collections::{CapError, RingBuf};
 use crate::time::Clock;
 
 use super::record::{
-    DecodeError, Field, Level, RECORD_HEADER_LEN, RECORD_VERSION, SpanId, compute_frame_len,
-    decode_record, encode_field, format_record_text,
+    DecodeError, Field, Level, RECORD_HEADER_LEN, SpanId, compute_frame_len,
+    decode_and_format_record, encode_field, encode_frame_into_buf, make_header_bytes,
 };
 
 /// Behavior when a new trace record does not fit in the remaining ring capacity.
@@ -38,8 +38,18 @@ pub enum EmitOutcome {
 pub enum PopRecordError {
     /// Caller's destination slice was smaller than the next record's `frame_len`.
     BufferTooSmall { needed: usize },
-    /// Ring head contained a corrupted or truncated frame length.
+    /// Ring head contained a corrupted or partially consumed frame.
     CorruptFrame,
+}
+
+impl fmt::Display for PopRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::BufferTooSmall { .. } => "destination buffer smaller than trace record frame",
+            Self::CorruptFrame => "corrupted or partially consumed trace record frame",
+        };
+        f.pad(msg)
+    }
 }
 
 /// Accounting counters maintained by [`Tracer`].
@@ -52,12 +62,15 @@ pub struct TracerStats {
     pub evicted_events: u64,
 }
 
+const WRAP_STACK_BUF_LEN: usize = 128;
+
 /// Allocation-free structured trace sink backed by a power-of-two [`RingBuf`] and explicit [`Clock`].
 pub struct Tracer<'a, C> {
     ring: RingBuf<'a, u8>,
     clock: C,
     max_level: Level,
     overflow: OverflowPolicy,
+    partial_frame_rem: u16,
     stats: TracerStats,
 }
 
@@ -90,6 +103,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
             clock,
             max_level,
             overflow,
+            partial_frame_rem: 0,
             stats: TracerStats::default(),
         })
     }
@@ -109,6 +123,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
             clock,
             max_level,
             overflow,
+            partial_frame_rem: 0,
             stats: TracerStats::default(),
         })
     }
@@ -174,6 +189,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
     #[inline]
     pub fn clear(&mut self) {
         self.ring.clear();
+        self.partial_frame_rem = 0;
     }
 
     /// Returns the buffered raw binary frames as up to two contiguous slices for zero-copy batch I/O.
@@ -183,10 +199,54 @@ impl<'a, C: Clock> Tracer<'a, C> {
         self.ring.as_slices()
     }
 
-    /// Advances the ring head by `count` bytes after an external batch flush completes.
-    #[inline]
+    /// Advances the ring head by `count` bytes after an external batch flush completes,
+    /// tracking frame boundaries across partial flushes.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn consume_raw_bytes(&mut self, count: usize) -> usize {
-        self.ring.consume_front(count)
+        let avail = self.ring.len();
+        let to_consume = count.min(avail);
+        if to_consume == 0 {
+            return 0;
+        }
+        if to_consume == avail {
+            self.ring.clear();
+            self.partial_frame_rem = 0;
+            return avail;
+        }
+
+        let mut rem = to_consume;
+        if self.partial_frame_rem > 0 {
+            let partial = usize::from(self.partial_frame_rem);
+            if rem < partial {
+                let _ = self.ring.consume_front(rem);
+                self.partial_frame_rem = partial.wrapping_sub(rem) as u16;
+                return to_consume;
+            }
+            let _ = self.ring.consume_front(partial);
+            rem = rem.wrapping_sub(partial);
+            self.partial_frame_rem = 0;
+        }
+
+        while rem > 0 {
+            if let Some(flen) = self.peek_front_frame_len()
+                && flen >= RECORD_HEADER_LEN
+                && flen <= self.ring.len()
+            {
+                if rem >= flen {
+                    let _ = self.ring.consume_front(flen);
+                    rem = rem.wrapping_sub(flen);
+                } else {
+                    let _ = self.ring.consume_front(rem);
+                    self.partial_frame_rem = flen.wrapping_sub(rem) as u16;
+                    rem = 0;
+                }
+            } else {
+                let _ = self.ring.consume_front(rem);
+                self.partial_frame_rem = 0;
+                break;
+            }
+        }
+        to_consume
     }
 
     /// Encodes and appends a structured trace event into the bounded ring buffer.
@@ -222,19 +282,22 @@ impl<'a, C: Clock> Tracer<'a, C> {
                     return EmitOutcome::Dropped;
                 }
                 OverflowPolicy::DropOldest => {
+                    if self.partial_frame_rem > 0 {
+                        let _ = self.ring.consume_front(usize::from(self.partial_frame_rem));
+                        self.partial_frame_rem = 0;
+                        evicted = evicted.wrapping_add(1);
+                        self.stats.evicted_events = self.stats.evicted_events.wrapping_add(1);
+                    }
                     while frame_len > self.ring.remaining() {
-                        if let Some(old_len) = self.peek_front_frame_len() {
-                            if old_len >= RECORD_HEADER_LEN && old_len <= self.ring.len() {
-                                let _ = self.ring.consume_front(old_len);
-                                evicted += 1;
-                                self.stats.evicted_events =
-                                    self.stats.evicted_events.wrapping_add(1);
-                            } else {
-                                self.ring.clear();
-                                break;
-                            }
+                        if let Some(old_len) = self.peek_front_frame_len()
+                            && old_len >= RECORD_HEADER_LEN
+                            && old_len <= self.ring.len()
+                        {
+                            let _ = self.ring.consume_front(old_len);
+                            evicted = evicted.wrapping_add(1);
+                            self.stats.evicted_events = self.stats.evicted_events.wrapping_add(1);
                         } else {
-                            self.ring.clear();
+                            self.clear();
                             break;
                         }
                     }
@@ -244,44 +307,24 @@ impl<'a, C: Clock> Tracer<'a, C> {
 
         let ts = self.clock.now().as_nanos();
         let span_raw = span.map_or(0, SpanId::get);
+        let hdr = make_header_bytes(
+            frame_len,
+            level,
+            ts,
+            span_raw,
+            target.len(),
+            message.len(),
+            fields.len(),
+        );
 
-        let mut hdr = [0u8; RECORD_HEADER_LEN];
-        let fl = (frame_len as u16).to_le_bytes();
-        let ts_b = ts.to_le_bytes();
-        let sp_b = span_raw.to_le_bytes();
-        let ml = (message.len() as u16).to_le_bytes();
-        hdr[0] = fl[0];
-        hdr[1] = fl[1];
-        hdr[2] = RECORD_VERSION;
-        hdr[3] = level as u8;
-        hdr[4] = ts_b[0];
-        hdr[5] = ts_b[1];
-        hdr[6] = ts_b[2];
-        hdr[7] = ts_b[3];
-        hdr[8] = ts_b[4];
-        hdr[9] = ts_b[5];
-        hdr[10] = ts_b[6];
-        hdr[11] = ts_b[7];
-        hdr[12] = sp_b[0];
-        hdr[13] = sp_b[1];
-        hdr[14] = sp_b[2];
-        hdr[15] = sp_b[3];
-        hdr[16] = sp_b[4];
-        hdr[17] = sp_b[5];
-        hdr[18] = sp_b[6];
-        hdr[19] = sp_b[7];
-        hdr[20] = target.len() as u8;
-        hdr[21] = ml[0];
-        hdr[22] = ml[1];
-        hdr[23] = fields.len() as u8;
-
-        let _ = self.ring.enqueue_copied(&hdr);
-        let _ = self.ring.enqueue_copied(target.as_bytes());
-        let _ = self.ring.enqueue_copied(message.as_bytes());
-        for &field in fields {
-            encode_field(field, &mut |chunk| {
-                let _ = self.ring.enqueue_copied(chunk);
-            });
+        if self
+            .ring
+            .try_write_contiguous(frame_len, |buf| {
+                encode_frame_into_buf(buf, hdr, target, message, fields);
+            })
+            .is_none()
+        {
+            self.emit_wrapped_frame(frame_len, hdr, target, message, fields);
         }
 
         self.stats.written_events = self.stats.written_events.wrapping_add(1);
@@ -289,6 +332,31 @@ impl<'a, C: Clock> Tracer<'a, C> {
         EmitOutcome::Written {
             bytes: frame_len,
             evicted,
+        }
+    }
+
+    fn emit_wrapped_frame(
+        &mut self,
+        frame_len: usize,
+        hdr: [u8; RECORD_HEADER_LEN],
+        target: &str,
+        message: &str,
+        fields: &[Field<'_>],
+    ) {
+        if frame_len <= WRAP_STACK_BUF_LEN {
+            let mut stack = [const { MaybeUninit::<u8>::uninit() }; WRAP_STACK_BUF_LEN];
+            let mut buf = ByteBuf::from_uninit_slice(&mut stack);
+            encode_frame_into_buf(&mut buf, hdr, target, message, fields);
+            let _ = self.ring.enqueue_copied(buf.as_bytes());
+        } else {
+            let _ = self.ring.enqueue_copied(&hdr);
+            let _ = self.ring.enqueue_copied(target.as_bytes());
+            let _ = self.ring.enqueue_copied(message.as_bytes());
+            for &field in fields {
+                encode_field(field, &mut |chunk| {
+                    let _ = self.ring.enqueue_copied(chunk);
+                });
+            }
         }
     }
 
@@ -358,6 +426,9 @@ impl<'a, C: Clock> Tracer<'a, C> {
         if self.ring.is_empty() {
             return Ok(None);
         }
+        if self.partial_frame_rem != 0 {
+            return Err(PopRecordError::CorruptFrame);
+        }
         let Some(frame_len) = self.peek_front_frame_len() else {
             return Err(PopRecordError::CorruptFrame);
         };
@@ -376,7 +447,8 @@ impl<'a, C: Clock> Tracer<'a, C> {
 
     /// Drains records from the ring and formats them as text lines into `out` until empty or full.
     ///
-    /// Uses caller-supplied `scratch` to hold one raw record frame at a time (zero allocation).
+    /// Decodes contiguous frames zero-copy directly from the ring buffer, using `scratch` only
+    /// when a frame wraps across the physical end of the ring.
     /// Returns the number of records formatted into `out`.
     pub fn drain_formatted(
         &mut self,
@@ -385,22 +457,37 @@ impl<'a, C: Clock> Tracer<'a, C> {
     ) -> Result<usize, DecodeError> {
         let mut count = 0usize;
         while !self.ring.is_empty() {
+            if self.partial_frame_rem != 0 {
+                return Err(DecodeError::Truncated);
+            }
             let Some(frame_len) = self.peek_front_frame_len() else {
                 return Err(DecodeError::Truncated);
             };
             if frame_len < RECORD_HEADER_LEN || frame_len > self.ring.len() {
                 return Err(DecodeError::FrameLengthMismatch);
             }
-            let Some(buf) = scratch.get_mut(..frame_len) else {
-                break;
+
+            let fmt_res = {
+                let (s1, _) = self.ring.as_slices();
+                if s1.len() >= frame_len {
+                    decode_and_format_record(s1.split_at(frame_len).0, out)?
+                } else if let Some(buf) = scratch.get_mut(..frame_len) {
+                    self.copy_front_prefix(buf);
+                    decode_and_format_record(buf, out)?
+                } else if frame_len <= WRAP_STACK_BUF_LEN {
+                    let mut stack = [0u8; WRAP_STACK_BUF_LEN];
+                    let buf = stack.split_at_mut(frame_len).0;
+                    self.copy_front_prefix(buf);
+                    decode_and_format_record(buf, out)?
+                } else {
+                    break;
+                }
             };
-            // Peek without removing first so if `out` fills up, the record is not lost.
-            self.copy_front_prefix(buf);
-            let rec = decode_record(buf)?;
-            match format_record_text(&rec, out) {
+
+            match fmt_res {
                 Ok(_) => {
                     let _ = self.ring.consume_front(frame_len);
-                    count += 1;
+                    count = count.wrapping_add(1);
                 }
                 Err(CapError) => break,
             }
@@ -410,9 +497,13 @@ impl<'a, C: Clock> Tracer<'a, C> {
 
     #[inline]
     fn peek_front_frame_len(&self) -> Option<usize> {
-        let b0 = *self.ring.get(0)?;
-        let b1 = *self.ring.get(1)?;
-        Some(usize::from(u16::from_le_bytes([b0, b1])))
+        let (s1, s2) = self.ring.as_slices();
+        let pair = match s1 {
+            [b0, b1, ..] => [*b0, *b1],
+            [b0] => [*b0, *s2.first()?],
+            [] => return None,
+        };
+        Some(usize::from(u16::from_le_bytes(pair)))
     }
 
     fn copy_front_prefix(&self, dst: &mut [u8]) {

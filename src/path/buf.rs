@@ -193,7 +193,11 @@ impl<'a> PathBuf<'a> {
     /// Appends a single validated normal component (rejecting empty, `/`, `.`, `..`).
     pub fn push_component(&mut self, name: PathSlice<'_>) -> Result<(), PathError> {
         let bytes = name.as_bytes();
-        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        if bytes.is_empty()
+            || bytes == b"."
+            || bytes == b".."
+            || crate::mem::find_byte(bytes, b'/').is_some()
+        {
             return Err(PathError::InvalidComponent);
         }
         self.push(name)
@@ -217,6 +221,8 @@ impl<'a> PathBuf<'a> {
     /// - Clamps `..` at `/` for absolute paths (`/../../a` -> `/a`).
     /// - Preserves leading `..` for relative paths (`a/../../b` -> `../b`).
     /// - Produces `.` when a non-empty relative path normalizes to empty (`./a/..` -> `.`).
+    /// - Leaves `self` completely unmodified on `Err`.
+    #[inline]
     pub fn normalize_from(&mut self, src: PathSlice<'_>) -> Result<(), PathError> {
         self.normalize_impl(src, false)
     }
@@ -224,111 +230,353 @@ impl<'a> PathBuf<'a> {
     /// Capability-safe lexical normalization into `self`.
     ///
     /// Rejects absolute paths and any `..` that would escape the capability directory root
-    /// with [`PathError::EscapesRoot`].
+    /// with [`PathError::EscapesRoot`], leaving `self` completely unmodified on `Err`.
+    #[inline]
     pub fn normalize_beneath(&mut self, src: PathSlice<'_>) -> Result<(), PathError> {
-        if src.is_absolute() {
-            return Err(PathError::EscapesRoot);
-        }
         self.normalize_impl(src, true)
     }
 
+    #[allow(unsafe_code)]
     fn normalize_impl(&mut self, src: PathSlice<'_>, confine: bool) -> Result<(), PathError> {
-        let prev_len = self.len();
-        // We build directly in `self.inner` after clearing; if we hit an error we reset to empty.
-        self.clear();
+        const STACK_NORM_MAX: usize = 512;
 
-        if src.is_empty() {
+        let bytes = src.as_bytes();
+        let is_abs = matches!(bytes.first(), Some(&b'/'));
+        if confine && is_abs {
+            return Err(PathError::EscapesRoot);
+        }
+        if bytes.is_empty() {
+            self.clear();
             return Ok(());
         }
 
-        let is_abs = src.is_absolute();
-        if is_abs {
-            if self.capacity() < 1 {
-                return Err(PathError::CapacityExceeded);
-            }
-            self.inner.truncate(0);
-            let _ = self.inner.put_u8(b'/');
-            let _ = self.inner.put_u8(0);
+        // Fast path: already-normalized paths copy in a single `memcpy`.
+        if is_already_clean_path(bytes) {
+            return self.set(src);
         }
 
-        let mut normal_depth = 0usize;
-        for comp in src.components() {
+        // Single-pass right-to-left stack normalizer for all paths up to 512 bytes.
+        if bytes.len() <= STACK_NORM_MAX {
+            return self.normalize_stack_fast(bytes, is_abs, confine);
+        }
+
+        self.normalize_two_pass_large(src, is_abs, confine)
+    }
+
+    #[allow(unsafe_code)]
+    fn normalize_stack_fast(
+        &mut self,
+        bytes: &[u8],
+        is_abs: bool,
+        confine: bool,
+    ) -> Result<(), PathError> {
+        let mut tmp = [const { MaybeUninit::<u8>::uninit() }; 513];
+        let (mut rem_out, nul_tail) = tmp.split_at_mut(512);
+        if let [nul, ..] = nul_tail {
+            let _ = nul.write(0);
+        }
+
+        let mut body = bytes.split_at(usize::from(is_abs)).1;
+        let mut skip_parents = 0usize;
+        let mut wrote_any = false;
+
+        loop {
+            while let [rest @ .., b'/'] = body {
+                body = rest;
+            }
+            if body.is_empty() {
+                break;
+            }
+
+            let mut cur = body;
+            while let [rest @ .., last] = cur {
+                if *last == b'/' {
+                    break;
+                }
+                cur = rest;
+            }
+            let seg = body.split_at(cur.len()).1;
+            body = if let [before_slash @ .., _] = cur {
+                before_slash
+            } else {
+                b""
+            };
+
+            if seg == b"." {
+                continue;
+            }
+            if seg == b".." {
+                skip_parents = skip_parents.wrapping_add(1);
+                continue;
+            }
+            if skip_parents > 0 {
+                skip_parents = skip_parents.wrapping_sub(1);
+                continue;
+            }
+
+            if wrote_any && let [before_sep @ .., sep] = rem_out {
+                let _ = sep.write(b'/');
+                rem_out = before_sep;
+            }
+            let seg_len = seg.len();
+            let new_len = rem_out.len().wrapping_sub(seg_len);
+            let (before, dst_seg) = rem_out.split_at_mut(new_len);
+            rem_out = before;
+            let dst_ptr = dst_seg.as_mut_ptr().cast::<u8>();
+            let src_ptr = seg.as_ptr();
+            // SAFETY: `dst_seg` (`seg_len` bytes in `tmp`) and `seg` are valid and disjoint.
+            let _ = unsafe { crate::mem::copy_nonoverlapping_bytes(dst_ptr, src_ptr, seg_len) };
+            wrote_any = true;
+        }
+
+        if confine && skip_parents > 0 {
+            return Err(PathError::EscapesRoot);
+        }
+
+        if is_abs {
+            if let [before @ .., root] = rem_out {
+                let _ = root.write(b'/');
+                rem_out = before;
+            }
+        } else {
+            while skip_parents > 0 {
+                skip_parents = skip_parents.wrapping_sub(1);
+                if wrote_any && let [before_sep @ .., sep] = rem_out {
+                    let _ = sep.write(b'/');
+                    rem_out = before_sep;
+                }
+                if let [before_dots @ .., d0, d1] = rem_out {
+                    let _ = d0.write(b'.');
+                    let _ = d1.write(b'.');
+                    rem_out = before_dots;
+                }
+                wrote_any = true;
+            }
+            if !wrote_any && let [before @ .., dot] = rem_out {
+                let _ = dot.write(b'.');
+                rem_out = before;
+            }
+        }
+
+        let start_idx = rem_out.len();
+        let final_len = 512usize.wrapping_sub(start_idx);
+        if final_len > self.capacity() {
+            return Err(PathError::CapacityExceeded);
+        }
+
+        let total_with_nul = final_len.wrapping_add(1);
+        self.inner.clear();
+        let dst_ptr = self.inner.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        let (_, init_slice) = tmp.split_at(start_idx);
+        let src_ptr = init_slice.as_ptr().cast::<u8>();
+        // SAFETY: `tmp[start_idx..=512]` (`total_with_nul` bytes) was fully initialized above,
+        // and `self.inner` has `>= total_with_nul` writable spare bytes disjoint from `tmp`.
+        let _ = unsafe { crate::mem::copy_nonoverlapping_bytes(dst_ptr, src_ptr, total_with_nul) };
+        // SAFETY: `0..total_with_nul` was initialized by `copy_nonoverlapping_bytes`.
+        unsafe {
+            self.inner.set_len(total_with_nul);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[allow(unsafe_code)]
+    fn normalize_two_pass_large(
+        &mut self,
+        src: PathSlice<'_>,
+        is_abs: bool,
+        confine: bool,
+    ) -> Result<(), PathError> {
+        let mut skip_parents = 0usize;
+        let mut kept_count = 0usize;
+        let mut kept_bytes = 0usize;
+        for comp in src.components().rev() {
             match comp {
                 Component::RootDir | Component::CurDir => {}
                 Component::ParentDir => {
-                    if normal_depth > 0 {
-                        self.pop_last_normalized_segment(is_abs);
-                        normal_depth -= 1;
-                    } else if is_abs {
-                        // Clamp at `/` for absolute paths.
-                    } else if confine {
-                        self.clear();
-                        return Err(PathError::EscapesRoot);
-                    } else if self.append_normalized_segment(b"..", is_abs).is_err() {
-                        self.clear();
-                        return Err(PathError::CapacityExceeded);
-                    }
+                    skip_parents = skip_parents.wrapping_add(1);
                 }
                 Component::Normal(seg) => {
-                    if self
-                        .append_normalized_segment(seg.as_bytes(), is_abs)
-                        .is_err()
-                    {
-                        self.clear();
-                        return Err(PathError::CapacityExceeded);
+                    if skip_parents > 0 {
+                        skip_parents = skip_parents.wrapping_sub(1);
+                    } else {
+                        kept_count = kept_count.wrapping_add(1);
+                        kept_bytes = kept_bytes.wrapping_add(seg.len());
                     }
-                    normal_depth += 1;
                 }
             }
         }
 
-        // Non-empty relative path that collapsed completely becomes `.`.
-        if !is_abs && self.is_empty() {
+        if confine && skip_parents > 0 {
+            return Err(PathError::EscapesRoot);
+        }
+
+        let lead_parents = if is_abs { 0 } else { skip_parents };
+        let total_segs = lead_parents
+            .checked_add(kept_count)
+            .ok_or(PathError::CapacityExceeded)?;
+
+        if total_segs == 0 {
             if self.capacity() < 1 {
-                let _ = prev_len;
                 return Err(PathError::CapacityExceeded);
             }
-            self.inner.truncate(0);
-            let _ = self.inner.put_u8(b'.');
-            let _ = self.inner.put_u8(0);
+            self.inner.clear();
+            let _ = self.inner.put_array([if is_abs { b'/' } else { b'.' }, 0]);
+            return Ok(());
         }
 
-        Ok(())
-    }
-
-    fn append_normalized_segment(&mut self, seg: &[u8], is_abs: bool) -> Result<(), PathError> {
-        let cur_len = self.len();
-        let need_sep = if is_abs { cur_len > 1 } else { cur_len > 0 };
-        let needed = seg
-            .len()
-            .checked_add(usize::from(need_sep))
+        let final_len = usize::from(is_abs)
+            .checked_add(
+                lead_parents
+                    .checked_mul(2)
+                    .ok_or(PathError::CapacityExceeded)?,
+            )
+            .and_then(|n| n.checked_add(kept_bytes))
+            .and_then(|n| n.checked_add(total_segs.wrapping_sub(1)))
             .ok_or(PathError::CapacityExceeded)?;
-        if needed > self.remaining() {
+
+        if final_len > self.capacity() {
             return Err(PathError::CapacityExceeded);
         }
-        self.inner.truncate(cur_len);
-        if need_sep {
-            let _ = self.inner.put_u8(b'/');
+
+        self.inner.clear();
+        let total_with_nul = final_len.wrapping_add(1);
+        let (dst, _) = self.inner.spare_capacity_mut().split_at_mut(total_with_nul);
+        write_normalized_backward(dst, src, lead_parents);
+        // SAFETY: `write_normalized_backward` initialized every byte in `dst[..total_with_nul]`.
+        unsafe {
+            self.inner.set_len(total_with_nul);
         }
-        let _ = self.inner.put_slice(seg);
-        let _ = self.inner.put_u8(0);
         Ok(())
     }
+}
 
-    fn pop_last_normalized_segment(&mut self, is_abs: bool) {
-        let bytes = self.as_bytes();
-        let mut i = bytes.len();
-        while i > 0 {
-            i -= 1;
-            if bytes.get(i) == Some(&b'/') {
-                let new_len = if is_abs && i == 0 { 1 } else { i };
-                self.inner.truncate(new_len);
-                let _ = self.inner.put_u8(0);
-                return;
+#[allow(unsafe_code)]
+fn write_normalized_backward(
+    dst: &mut [MaybeUninit<u8>],
+    src: PathSlice<'_>,
+    mut rem_parents: usize,
+) {
+    let mut rem = dst;
+    if let [before @ .., nul] = rem {
+        let _ = nul.write(0);
+        rem = before;
+    }
+
+    let mut skip = 0usize;
+    for comp in src.components().rev() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                skip = skip.wrapping_add(1);
+            }
+            Component::Normal(seg) => {
+                if skip > 0 {
+                    skip = skip.wrapping_sub(1);
+                } else {
+                    let seg_bytes = seg.as_bytes();
+                    let seg_len = seg_bytes.len();
+                    let new_len = rem.len().wrapping_sub(seg_len);
+                    let (before, dst_seg) = rem.split_at_mut(new_len);
+                    rem = before;
+                    if seg_len > 0 {
+                        let dst_ptr = dst_seg.as_mut_ptr().cast::<u8>();
+                        let src_ptr = seg_bytes.as_ptr();
+                        // SAFETY: `dst_seg` and `seg_bytes` are disjoint valid `seg_len`-byte slices.
+                        let _ = unsafe {
+                            crate::mem::copy_nonoverlapping_bytes(dst_ptr, src_ptr, seg_len)
+                        };
+                    }
+                    if let [before_sep @ .., sep] = rem {
+                        let _ = sep.write(b'/');
+                        rem = before_sep;
+                    }
+                }
             }
         }
-        self.clear();
     }
+
+    while rem_parents > 0 {
+        rem_parents = rem_parents.wrapping_sub(1);
+        if let [before_dots @ .., d0, d1] = rem {
+            let _ = d0.write(b'.');
+            let _ = d1.write(b'.');
+            rem = before_dots;
+        }
+        if let [before_sep @ .., sep] = rem {
+            let _ = sep.write(b'/');
+            rem = before_sep;
+        }
+    }
+    debug_assert!(rem.is_empty());
+}
+
+/// Fast check returning `true` when non-empty `bytes` is guaranteed already lexically normalized
+/// (and free of `..` components). May conservatively return `false`, falling back to 2-pass scan.
+#[inline]
+const fn is_already_clean_path(bytes: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SLASH: u64 = 0x2f2f_2f2f_2f2f_2f2f;
+    // `'.'` (`0x2e`) and `'/'` (`0x2f`) differ only in bit 0: `(b & 0xfe) == 0x2e`.
+    const DOT_OR_SLASH_MASK: u64 = 0xfefe_fefe_fefe_fefe;
+    const DOT_PAT: u64 = 0x2e2e_2e2e_2e2e_2e2e;
+
+    let len = bytes.len();
+    if len <= 1 {
+        return true;
+    }
+    if matches!(bytes.last(), Some(&b'/')) {
+        return false;
+    }
+    if matches!(bytes, [b'.', b'/' | b'.', ..]) {
+        return false;
+    }
+
+    if len < 9 {
+        let mut cur = bytes;
+        while let [a, rest @ ..] = cur {
+            if *a == b'/'
+                && let [b, ..] = rest
+                && (*b & 0xfe) == 0x2e
+            {
+                return false;
+            }
+            cur = rest;
+        }
+        return true;
+    }
+
+    let mut cur = bytes;
+    while cur.len() >= 9 {
+        if let (Some(&c0), Some((_, after1))) = (cur.first_chunk::<8>(), cur.split_first())
+            && let Some(&c1) = after1.first_chunk::<8>()
+        {
+            let w0 = u64::from_le_bytes(c0);
+            let w1 = u64::from_le_bytes(c1);
+            let comb = (w0 ^ SLASH) | ((w1 & DOT_OR_SLASH_MASK) ^ DOT_PAT);
+            if (comb.wrapping_sub(LO) & !comb & HI) != 0 {
+                return false;
+            }
+        }
+        cur = cur.split_at(8).1;
+    }
+
+    if cur.len() >= 2 {
+        let (_, tail) = bytes.split_at(len.wrapping_sub(9));
+        if let (Some(&c0), Some((_, after1))) = (tail.first_chunk::<8>(), tail.split_first())
+            && let Some(&c1) = after1.first_chunk::<8>()
+        {
+            let w0 = u64::from_le_bytes(c0);
+            let w1 = u64::from_le_bytes(c1);
+            let comb = (w0 ^ SLASH) | ((w1 & DOT_OR_SLASH_MASK) ^ DOT_PAT);
+            if (comb.wrapping_sub(LO) & !comb & HI) != 0 {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 impl PartialEq<PathSlice<'_>> for PathBuf<'_> {

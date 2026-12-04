@@ -1,3 +1,4 @@
+use core::fmt;
 use core::mem::{align_of, size_of};
 use core::ops::{BitAnd, BitOr};
 
@@ -79,6 +80,8 @@ impl FileMode {
 pub struct OpenFlags(u64);
 
 impl OpenFlags {
+    /// Read-only access mode (`0`). Because its bit pattern is zero, inspect access mode via
+    /// [`Self::access_mode`] or [`Self::is_read_only`] rather than [`Self::contains`].
     pub const RDONLY: Self = Self(0o0);
     pub const WRONLY: Self = Self(0o1);
     pub const RDWR: Self = Self(0o2);
@@ -116,7 +119,31 @@ impl OpenFlags {
     #[cfg(not(target_arch = "aarch64"))]
     pub const LARGEFILE: Self = Self(0o100_000);
 
-    pub const TMPFILE: Self = Self(0o2000_0000 | Self::DIRECTORY.0);
+    pub const TMPFILE: Self = Self(Self::RAW_TMPFILE_BIT | Self::DIRECTORY.0);
+
+    const RAW_TMPFILE_BIT: u64 = 0o2000_0000;
+
+    const ALL_KNOWN: u64 = Self::WRONLY.0
+        | Self::RDWR.0
+        | Self::CREAT.0
+        | Self::EXCL.0
+        | Self::NOCTTY.0
+        | Self::TRUNC.0
+        | Self::APPEND.0
+        | Self::NONBLOCK.0
+        | Self::DSYNC.0
+        | Self::SYNC.0
+        | Self::NOATIME.0
+        | Self::CLOEXEC.0
+        | Self::PATH.0
+        | Self::DIRECTORY.0
+        | Self::NOFOLLOW.0
+        | Self::DIRECT.0
+        | Self::LARGEFILE.0
+        | Self::TMPFILE.0;
+
+    const PATH_ALLOWED_MASK: u64 =
+        Self::PATH.0 | Self::DIRECTORY.0 | Self::NOFOLLOW.0 | Self::CLOEXEC.0;
 
     #[must_use]
     #[inline]
@@ -136,10 +163,38 @@ impl OpenFlags {
         Self(self.0 | other.0)
     }
 
+    /// Returns `true` if all 1-bits in `other` are set in `self`.
+    ///
+    /// Note: [`Self::RDONLY`] is `0`, so `flags.contains(OpenFlags::RDONLY)` is always `true`;
+    /// use [`Self::is_read_only`] or [`Self::access_mode`] to test read-only mode.
     #[must_use]
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn access_mode(self) -> Self {
+        Self(self.0 & Self::ACCMODE.0)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_read_only(self) -> bool {
+        (self.0 & Self::ACCMODE.0) == Self::RDONLY.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_write_only(self) -> bool {
+        (self.0 & Self::ACCMODE.0) == Self::WRONLY.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_read_write(self) -> bool {
+        (self.0 & Self::ACCMODE.0) == Self::RDWR.0
     }
 
     #[must_use]
@@ -272,12 +327,27 @@ impl BitAnd for ResolveFlags {
 /// Validation error returned when constructing an [`OpenHow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpenHowError {
-    /// Access mode bits were `0o3` (invalid Linux `O_ACCMODE`).
+    /// Access mode bits were `0o3` or incompatible with `O_TMPFILE` (which requires write access).
     InvalidAccessMode,
+    /// Flags contained unknown bits or an illegal Linux combination (e.g. `O_PATH` with `O_CREAT`,
+    /// `O_TMPFILE` with `O_CREAT`, or `__O_TMPFILE` without `O_DIRECTORY`).
+    InvalidFlags,
     /// `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` were both set.
     ConflictingResolveFlags,
     /// Non-zero `mode` was supplied without `O_CREAT` or `O_TMPFILE` (kernel rejects with `EINVAL`).
     UnexpectedMode,
+}
+
+impl fmt::Display for OpenHowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::InvalidAccessMode => "invalid open access mode",
+            Self::InvalidFlags => "invalid or conflicting open flags",
+            Self::ConflictingResolveFlags => "conflicting openat2 resolve flags",
+            Self::UnexpectedMode => "unexpected non-zero mode without O_CREAT or O_TMPFILE",
+        };
+        f.pad(msg)
+    }
 }
 
 /// Linux ABI-exact `struct open_how` (24 bytes) for `SYS_OPENAT2`.
@@ -303,12 +373,36 @@ impl OpenHow {
         if !flags.access_mode_valid() {
             return Err(OpenHowError::InvalidAccessMode);
         }
+        if (flags.0 & !OpenFlags::ALL_KNOWN) != 0 {
+            return Err(OpenHowError::InvalidFlags);
+        }
         if !resolve.is_valid() {
             return Err(OpenHowError::ConflictingResolveFlags);
         }
-        if !flags.requires_mode() && mode.bits() != 0 {
-            return Err(OpenHowError::UnexpectedMode);
+
+        if flags.contains(OpenFlags::PATH) {
+            // Linux `build_open_flags`: when `O_PATH` is set, only `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+            // may accompany it, and `how.mode` must be 0.
+            if (flags.0 & !OpenFlags::PATH_ALLOWED_MASK) != 0 {
+                return Err(OpenHowError::InvalidFlags);
+            }
+            if mode.bits() != 0 {
+                return Err(OpenHowError::UnexpectedMode);
+            }
+        } else {
+            if (flags.0 & OpenFlags::RAW_TMPFILE_BIT) != 0 {
+                if !flags.contains(OpenFlags::TMPFILE) || flags.contains(OpenFlags::CREAT) {
+                    return Err(OpenHowError::InvalidFlags);
+                }
+                if flags.is_read_only() {
+                    return Err(OpenHowError::InvalidAccessMode);
+                }
+            }
+            if !flags.requires_mode() && mode.bits() != 0 {
+                return Err(OpenHowError::UnexpectedMode);
+            }
         }
+
         Ok(Self {
             flags: flags.union(OpenFlags::CLOEXEC).bits(),
             mode: mode.bits() as u64,

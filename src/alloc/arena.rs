@@ -251,6 +251,27 @@ impl<'a> Arena<'a> {
         crate::time::TimerWheel::new_in(self, capacity, tick, start)
     }
 
+    /// Carves a NUL-terminated [`crate::path::PathBuf`] holding up to `max_bytes` path bytes.
+    #[inline]
+    pub fn carve_path_buf(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<crate::path::PathBuf<'a>, AllocError> {
+        crate::path::PathBuf::new_in(self, max_bytes)
+    }
+
+    /// Carves a power-of-two structured [`crate::trace::Tracer`] sink from this arena.
+    #[inline]
+    pub fn carve_tracer<C: crate::time::Clock>(
+        &mut self,
+        min_capacity_bytes: usize,
+        clock: C,
+        max_level: crate::trace::Level,
+        overflow: crate::trace::OverflowPolicy,
+    ) -> Result<crate::trace::Tracer<'a, C>, AllocError> {
+        crate::trace::Tracer::new_in(self, min_capacity_bytes, clock, max_level, overflow)
+    }
+
     /// Creates a lexical sub-scope over the unallocated remainder of `self`.
     ///
     /// Earlier `'a` allocations from `self` remain live and usable while the checkpoint scope is

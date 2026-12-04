@@ -3,7 +3,7 @@ use core::num::NonZeroU64;
 use core::str;
 
 use crate::Errno;
-use crate::bytes::{ByteBuf, ByteReader, FixedStr};
+use crate::bytes::{ByteBuf, ByteReader, FixedStr, str_from_utf8_fast};
 use crate::collections::CapError;
 use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use crate::time::{Duration, Instant};
@@ -67,7 +67,7 @@ impl Level {
 
 impl fmt::Display for Level {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.pad(self.as_str())
     }
 }
 
@@ -111,21 +111,23 @@ pub enum FieldValue<'a> {
 
 impl FieldValue<'_> {
     /// Exact encoded byte length of this field value (including the 1-byte tag).
-    pub(super) const fn encoded_len(self) -> Option<usize> {
-        let payload = match self {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(super) const fn encoded_len(&self) -> Option<usize> {
+        let payload = match *self {
             Self::U64(_) | Self::I64(_) | Self::Hex(_) | Self::Duration(_) => 8,
             Self::Bool(_) => 1,
             Self::Str(s) => {
                 if s.len() > u16::MAX as usize {
                     return None;
                 }
-                2 + s.len()
+                2usize.wrapping_add(s.len())
             }
             Self::Bytes(b) => {
                 if b.len() > u16::MAX as usize {
                     return None;
                 }
-                2 + b.len()
+                2usize.wrapping_add(b.len())
             }
             Self::Ipv4(_) => 4,
             Self::Ipv6(_) => 16,
@@ -133,7 +135,7 @@ impl FieldValue<'_> {
             Self::SocketAddr(SocketAddr::V6(_)) => 26,
             Self::Errno(_) => 2,
         };
-        Some(1 + payload)
+        Some(1usize.wrapping_add(payload))
     }
 }
 
@@ -227,6 +229,21 @@ pub enum DecodeError {
     FrameLengthMismatch,
 }
 
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::Truncated => "truncated trace record frame",
+            Self::UnsupportedVersion(_) => "unsupported trace record version",
+            Self::InvalidLevel(_) => "invalid trace severity level",
+            Self::InvalidUtf8 => "invalid UTF-8 in trace record",
+            Self::InvalidFieldTag(_) => "invalid trace field tag",
+            Self::InvalidBool(_) => "invalid boolean byte in trace field",
+            Self::FrameLengthMismatch => "trace record frame length mismatch",
+        };
+        f.pad(msg)
+    }
+}
+
 /// Zero-copy decoded view of a single binary trace record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordView<'a> {
@@ -266,11 +283,12 @@ pub struct FieldIter<'a> {
 impl<'a> Iterator for FieldIter<'a> {
     type Item = Result<Field<'a>, DecodeError>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
         }
-        self.remaining -= 1;
+        self.remaining = self.remaining.wrapping_sub(1);
         Some(decode_single_field(&mut self.reader))
     }
 }
@@ -297,9 +315,9 @@ pub fn decode_record(frame: &[u8]) -> Result<RecordView<'_>, DecodeError> {
     let field_count = r.read_u8().ok_or(DecodeError::Truncated)?;
 
     let target_bytes = r.read_exact(target_len).ok_or(DecodeError::Truncated)?;
-    let target = str::from_utf8(target_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+    let target = str_from_utf8_fast(target_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
     let msg_bytes = r.read_exact(msg_len).ok_or(DecodeError::Truncated)?;
-    let message = str::from_utf8(msg_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+    let message = str_from_utf8_fast(msg_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
 
     let fields_raw = r.as_slice();
     // Eagerly validate all field boundaries and UTF-8 so `RecordView` is guaranteed well-formed.
@@ -322,10 +340,11 @@ pub fn decode_record(frame: &[u8]) -> Result<RecordView<'_>, DecodeError> {
     })
 }
 
+#[inline]
 fn decode_single_field<'a>(r: &mut ByteReader<'a>) -> Result<Field<'a>, DecodeError> {
     let key_len = usize::from(r.read_u8().ok_or(DecodeError::Truncated)?);
     let key_bytes = r.read_exact(key_len).ok_or(DecodeError::Truncated)?;
-    let key = str::from_utf8(key_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+    let key = str_from_utf8_fast(key_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
 
     let tag = r.read_u8().ok_or(DecodeError::Truncated)?;
     let value = match tag {
@@ -339,7 +358,7 @@ fn decode_single_field<'a>(r: &mut ByteReader<'a>) -> Result<Field<'a>, DecodeEr
         TAG_STR => {
             let n = usize::from(r.read_u16_le().ok_or(DecodeError::Truncated)?);
             let b = r.read_exact(n).ok_or(DecodeError::Truncated)?;
-            let s = str::from_utf8(b).map_err(|_| DecodeError::InvalidUtf8)?;
+            let s = str_from_utf8_fast(b).map_err(|_| DecodeError::InvalidUtf8)?;
             FieldValue::Str(s)
         }
         TAG_BYTES => {
@@ -391,6 +410,7 @@ fn decode_single_field<'a>(r: &mut ByteReader<'a>) -> Result<Field<'a>, DecodeEr
 }
 
 /// Computes the exact binary frame length for an event, returning `None` if any field exceeds limits.
+#[inline]
 pub(super) fn compute_frame_len(target: &str, msg: &str, fields: &[Field<'_>]) -> Option<usize> {
     if target.len() > u8::MAX as usize
         || msg.len() > u16::MAX as usize
@@ -398,18 +418,19 @@ pub(super) fn compute_frame_len(target: &str, msg: &str, fields: &[Field<'_>]) -
     {
         return None;
     }
+    // Bounded sum: `24 + 255 + 65535 + 255 * (1 + 255 + 65538) = 16_844_129 < u32::MAX`.
     let mut total = RECORD_HEADER_LEN
-        .checked_add(target.len())?
-        .checked_add(msg.len())?;
+        .wrapping_add(target.len())
+        .wrapping_add(msg.len());
     for f in fields {
         if f.key.len() > u8::MAX as usize {
             return None;
         }
         let val_len = f.value.encoded_len()?;
         total = total
-            .checked_add(1)?
-            .checked_add(f.key.len())?
-            .checked_add(val_len)?;
+            .wrapping_add(1)
+            .wrapping_add(f.key.len())
+            .wrapping_add(val_len);
     }
     if total > u16::MAX as usize {
         return None;
@@ -417,7 +438,128 @@ pub(super) fn compute_frame_len(target: &str, msg: &str, fields: &[Field<'_>]) -
     Some(total)
 }
 
-/// Encodes a single field's tag and value bytes via `emit` callback.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(super) const fn make_header_bytes(
+    frame_len: usize,
+    level: Level,
+    ts: u64,
+    span_raw: u64,
+    target_len: usize,
+    msg_len: usize,
+    field_count: usize,
+) -> [u8; RECORD_HEADER_LEN] {
+    let fl = (frame_len as u16).to_le_bytes();
+    let ts_b = ts.to_le_bytes();
+    let sp_b = span_raw.to_le_bytes();
+    let ml = (msg_len as u16).to_le_bytes();
+    [
+        fl[0],
+        fl[1],
+        RECORD_VERSION,
+        level as u8,
+        ts_b[0],
+        ts_b[1],
+        ts_b[2],
+        ts_b[3],
+        ts_b[4],
+        ts_b[5],
+        ts_b[6],
+        ts_b[7],
+        sp_b[0],
+        sp_b[1],
+        sp_b[2],
+        sp_b[3],
+        sp_b[4],
+        sp_b[5],
+        sp_b[6],
+        sp_b[7],
+        target_len as u8,
+        ml[0],
+        ml[1],
+        field_count as u8,
+    ]
+}
+
+/// Encodes an entire validated trace frame into `buf` (which has capacity `>= frame_len`).
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(super) fn encode_frame_into_buf(
+    buf: &mut ByteBuf<'_>,
+    hdr: [u8; RECORD_HEADER_LEN],
+    target: &str,
+    message: &str,
+    fields: &[Field<'_>],
+) {
+    let _ = buf.write_uninit(|w| {
+        w.put_array(hdr)?;
+        w.put_slice(target.as_bytes())?;
+        w.put_slice(message.as_bytes())?;
+        for field in fields {
+            w.put_u8(field.key.len() as u8)?;
+            w.put_slice(field.key.as_bytes())?;
+            match field.value {
+                FieldValue::U64(v) => {
+                    let b = v.to_le_bytes();
+                    w.put_array([TAG_U64, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])?;
+                }
+                FieldValue::I64(v) => {
+                    let b = v.to_le_bytes();
+                    w.put_array([TAG_I64, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])?;
+                }
+                FieldValue::Bool(v) => {
+                    w.put_array([TAG_BOOL, u8::from(v)])?;
+                }
+                FieldValue::Str(s) => {
+                    let len_b = (s.len() as u16).to_le_bytes();
+                    w.put_array([TAG_STR, len_b[0], len_b[1]])?;
+                    w.put_slice(s.as_bytes())?;
+                }
+                FieldValue::Bytes(b) => {
+                    let len_b = (b.len() as u16).to_le_bytes();
+                    w.put_array([TAG_BYTES, len_b[0], len_b[1]])?;
+                    w.put_slice(b)?;
+                }
+                FieldValue::Hex(v) => {
+                    let b = v.to_le_bytes();
+                    w.put_array([TAG_HEX, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])?;
+                }
+                FieldValue::Ipv4(ip) => {
+                    let [o0, o1, o2, o3] = ip.octets();
+                    w.put_array([TAG_IPV4, o0, o1, o2, o3])?;
+                }
+                FieldValue::Ipv6(ip) => {
+                    w.put_u8(TAG_IPV6)?;
+                    w.put_array(ip.octets())?;
+                }
+                FieldValue::SocketAddr(SocketAddr::V4(sa)) => {
+                    let [o0, o1, o2, o3] = sa.ip().octets();
+                    let [p0, p1] = sa.port().to_le_bytes();
+                    w.put_array([TAG_SOCKADDR_V4, o0, o1, o2, o3, p0, p1])?;
+                }
+                FieldValue::SocketAddr(SocketAddr::V6(sa)) => {
+                    let [p0, p1] = sa.port().to_le_bytes();
+                    let [f0, f1, f2, f3] = sa.flowinfo().to_le_bytes();
+                    let [s0, s1, s2, s3] = sa.scope_id().to_le_bytes();
+                    w.put_u8(TAG_SOCKADDR_V6)?;
+                    w.put_array(sa.ip().octets())?;
+                    w.put_array([p0, p1, f0, f1, f2, f3, s0, s1, s2, s3])?;
+                }
+                FieldValue::Duration(d) => {
+                    let b = d.as_nanos().to_le_bytes();
+                    w.put_array([TAG_DURATION, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])?;
+                }
+                FieldValue::Errno(e) => {
+                    let [r0, r1] = e.as_raw().to_le_bytes();
+                    w.put_array([TAG_ERRNO, r0, r1])?;
+                }
+            }
+        }
+        Ok::<(), CapError>(())
+    });
+}
+
+/// Encodes a single field's tag and value bytes via `emit` callback (used on >128B ring wrap).
 #[allow(clippy::cast_possible_truncation)]
 pub(super) fn encode_field<F: FnMut(&[u8])>(field: Field<'_>, emit: &mut F) {
     emit(&[field.key.len() as u8]);
@@ -479,6 +621,95 @@ pub(super) fn encode_field<F: FnMut(&[u8])>(field: Field<'_>, emit: &mut F) {
     }
 }
 
+/// Decodes and formats a complete binary trace frame in a single pass without intermediate re-decoding.
+///
+/// Preserves exact `decode_record` + `format_record_text` error precedence and rollback semantics.
+pub(super) fn decode_and_format_record(
+    frame: &[u8],
+    out: &mut ByteBuf<'_>,
+) -> Result<Result<usize, CapError>, DecodeError> {
+    let mut r = ByteReader::new(frame);
+    let frame_len = usize::from(r.read_u16_le().ok_or(DecodeError::Truncated)?);
+    if frame_len < RECORD_HEADER_LEN || frame_len != frame.len() {
+        return Err(DecodeError::FrameLengthMismatch);
+    }
+
+    let version = r.read_u8().ok_or(DecodeError::Truncated)?;
+    if version != RECORD_VERSION {
+        return Err(DecodeError::UnsupportedVersion(version));
+    }
+
+    let raw_level = r.read_u8().ok_or(DecodeError::Truncated)?;
+    let level = Level::from_u8(raw_level).ok_or(DecodeError::InvalidLevel(raw_level))?;
+    let mono_nanos = r.read_u64_le().ok_or(DecodeError::Truncated)?;
+    let raw_span = r.read_u64_le().ok_or(DecodeError::Truncated)?;
+    let target_len = usize::from(r.read_u8().ok_or(DecodeError::Truncated)?);
+    let msg_len = usize::from(r.read_u16_le().ok_or(DecodeError::Truncated)?);
+    let field_count = r.read_u8().ok_or(DecodeError::Truncated)?;
+
+    let target_bytes = r.read_exact(target_len).ok_or(DecodeError::Truncated)?;
+    let target = str_from_utf8_fast(target_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+    let msg_bytes = r.read_exact(msg_len).ok_or(DecodeError::Truncated)?;
+    let message = str_from_utf8_fast(msg_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+
+    let start = out.len();
+    if write_record_prefix_buf(
+        out,
+        mono_nanos,
+        level,
+        SpanId::new(raw_span),
+        target,
+        message,
+    )
+    .is_err()
+    {
+        out.truncate(start);
+        validate_remaining_fields(&mut r, field_count)?;
+        return Ok(Err(CapError));
+    }
+
+    let mut rem = field_count;
+    while rem > 0 {
+        rem = rem.wrapping_sub(1);
+        let field = match decode_single_field(&mut r) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                out.truncate(start);
+                return Err(err);
+            }
+        };
+        if write_field_buf(out, &field).is_err() {
+            out.truncate(start);
+            validate_remaining_fields(&mut r, rem)?;
+            return Ok(Err(CapError));
+        }
+    }
+
+    if !r.is_empty() {
+        out.truncate(start);
+        return Err(DecodeError::FrameLengthMismatch);
+    }
+
+    if out.put_u8(b'\n').is_err() {
+        out.truncate(start);
+        return Ok(Err(CapError));
+    }
+
+    Ok(Ok(out.len().wrapping_sub(start)))
+}
+
+#[cold]
+fn validate_remaining_fields(r: &mut ByteReader<'_>, mut rem: u8) -> Result<(), DecodeError> {
+    while rem > 0 {
+        rem = rem.wrapping_sub(1);
+        let _ = decode_single_field(r)?;
+    }
+    if !r.is_empty() {
+        return Err(DecodeError::FrameLengthMismatch);
+    }
+    Ok(())
+}
+
 /// Formats a decoded [`RecordView`] as a single compact logfmt line into `buf` without allocation.
 ///
 /// On `CapError`, `buf` is rolled back to its length before the call.
@@ -505,7 +736,7 @@ pub fn format_record_str(rec: &RecordView<'_>, out: &mut FixedStr<'_>) -> Result
         }
         if !rec.target.is_empty() {
             out.try_push_str(" target=")?;
-            out.try_push_str(rec.target)?;
+            write_ident_str(out, rec.target)?;
         }
         out.try_push_str(" msg=")?;
         write_quoted_str(out, rec.message)?;
@@ -514,7 +745,7 @@ pub fn format_record_str(rec: &RecordView<'_>, out: &mut FixedStr<'_>) -> Result
                 return Err(CapError);
             };
             out.try_push_str(" ")?;
-            out.try_push_str(field.key)?;
+            write_ident_str(out, field.key)?;
             out.try_push_str("=")?;
             format_field_value_str(field.value, out)?;
         }
@@ -527,35 +758,88 @@ pub fn format_record_str(rec: &RecordView<'_>, out: &mut FixedStr<'_>) -> Result
     Ok(out.len().wrapping_sub(start))
 }
 
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn write_record_prefix_buf(
+    buf: &mut ByteBuf<'_>,
+    ts_nanos: u64,
+    level: Level,
+    span: Option<SpanId>,
+    target: &str,
+    message: &str,
+) -> Result<(), CapError> {
+    let _ = buf.put_array(*b"ts=")?;
+    let _ = buf.put_dec_u64(ts_nanos)?;
+    match level {
+        Level::Error => {
+            let _ = buf.put_array(*b" level=ERROR")?;
+        }
+        Level::Warn => {
+            let _ = buf.put_array(*b" level=WARN")?;
+        }
+        Level::Info => {
+            let _ = buf.put_array(*b" level=INFO")?;
+        }
+        Level::Debug => {
+            let _ = buf.put_array(*b" level=DEBUG")?;
+        }
+        Level::Trace => {
+            let _ = buf.put_array(*b" level=TRACE")?;
+        }
+    }
+    if let Some(sp) = span {
+        let _ = buf.put_array(*b" span=")?;
+        let _ = buf.put_dec_u64(sp.get())?;
+    }
+    if !target.is_empty() {
+        let _ = buf.put_array(*b" target=")?;
+        write_ident_bytes(buf, target.as_bytes())?;
+    }
+    let _ = buf.put_array(*b" msg=")?;
+    write_quoted_bytes(buf, message.as_bytes())
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn write_field_buf(buf: &mut ByteBuf<'_>, field: &Field<'_>) -> Result<(), CapError> {
+    let key_bytes = field.key.as_bytes();
+    if ident_needs_quoting(key_bytes) {
+        buf.put_u8(b' ')?;
+        write_quoted_bytes(buf, key_bytes)?;
+        buf.put_u8(b'=')?;
+    } else {
+        let _ = buf.write_uninit(|w| {
+            w.put_u8(b' ')?;
+            w.put_slice(key_bytes)?;
+            w.put_u8(b'=')
+        })?;
+    }
+    format_field_value_buf(&field.value, buf)
+}
+
+#[inline]
 fn format_record_text_inner(rec: &RecordView<'_>, buf: &mut ByteBuf<'_>) -> Result<(), CapError> {
-    let _ = buf.put_slice(b"ts=")?;
-    let _ = buf.put_dec_u64(rec.timestamp.as_nanos())?;
-    let _ = buf.put_slice(b" level=")?;
-    let _ = buf.put_slice(rec.level.as_str().as_bytes())?;
-    if let Some(span) = rec.span {
-        let _ = buf.put_slice(b" span=")?;
-        let _ = buf.put_dec_u64(span.get())?;
-    }
-    if !rec.target.is_empty() {
-        let _ = buf.put_slice(b" target=")?;
-        let _ = buf.put_slice(rec.target.as_bytes())?;
-    }
-    let _ = buf.put_slice(b" msg=")?;
-    write_quoted_bytes(buf, rec.message.as_bytes())?;
+    write_record_prefix_buf(
+        buf,
+        rec.timestamp.as_nanos(),
+        rec.level,
+        rec.span,
+        rec.target,
+        rec.message,
+    )?;
     for item in rec.fields() {
         let Ok(field) = item else {
             return Err(CapError);
         };
-        buf.put_u8(b' ')?;
-        let _ = buf.put_slice(field.key.as_bytes())?;
-        buf.put_u8(b'=')?;
-        format_field_value_buf(field.value, buf)?;
+        write_field_buf(buf, &field)?;
     }
     buf.put_u8(b'\n')
 }
 
-fn format_field_value_buf(val: FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<(), CapError> {
-    match val {
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn format_field_value_buf(val: &FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<(), CapError> {
+    match *val {
         FieldValue::U64(v) => {
             let _ = buf.put_dec_u64(v)?;
         }
@@ -563,18 +847,21 @@ fn format_field_value_buf(val: FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<
             let _ = buf.put_dec_i64(v)?;
         }
         FieldValue::Bool(v) => {
-            let _ = buf.put_slice(if v { b"true" } else { b"false" })?;
+            if v {
+                let _ = buf.put_array(*b"true")?;
+            } else {
+                let _ = buf.put_array(*b"false")?;
+            }
         }
         FieldValue::Str(s) => write_quoted_bytes(buf, s.as_bytes())?,
         FieldValue::Bytes(bytes) => {
-            let _ = buf.put_slice(b"0x")?;
+            let _ = buf.put_array(*b"0x")?;
             for &b in bytes {
-                buf.put_u8(hex_nibble(b >> 4))?;
-                buf.put_u8(hex_nibble(b & 0x0f))?;
+                let _ = buf.put_array([hex_nibble(b >> 4), hex_nibble(b & 0x0f)])?;
             }
         }
         FieldValue::Hex(v) => {
-            let _ = buf.put_slice(b"0x")?;
+            let _ = buf.put_array(*b"0x")?;
             let _ = buf.put_hex_u64(v)?;
         }
         FieldValue::Ipv4(ip) => {
@@ -588,10 +875,10 @@ fn format_field_value_buf(val: FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<
         }
         FieldValue::Duration(d) => {
             let _ = buf.put_dec_u64(d.as_nanos())?;
-            let _ = buf.put_slice(b"ns")?;
+            let _ = buf.put_array(*b"ns")?;
         }
         FieldValue::Errno(e) => {
-            let _ = buf.put_slice(b"errno:")?;
+            let _ = buf.put_array(*b"errno:")?;
             let _ = buf.put_dec_u64(u64::from(e.as_raw()))?;
         }
     }
@@ -640,44 +927,203 @@ fn format_field_value_str(val: FieldValue<'_>, out: &mut FixedStr<'_>) -> Result
 
 #[inline]
 const fn hex_nibble(n: u8) -> u8 {
-    if n < 10 { b'0' + n } else { b'a' + (n - 10) }
+    if n < 10 {
+        b'0'.wrapping_add(n)
+    } else {
+        b'a'.wrapping_add(n.wrapping_sub(10))
+    }
+}
+
+const STR_ESCAPE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        #[allow(clippy::cast_possible_truncation)]
+        let b = i as u8;
+        if b < 0x20 || b == b'"' || b == b'\\' || b == 0x7f {
+            let (_, tail) = lut.split_at_mut(i);
+            if let [slot, ..] = tail {
+                *slot = true;
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    lut
+};
+
+const IDENT_QUOTE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        #[allow(clippy::cast_possible_truncation)]
+        let b = i as u8;
+        if b <= b' ' || b == 0x7f || b == b'=' || b == b'"' || b == b'\\' {
+            let (_, tail) = lut.split_at_mut(i);
+            if let [slot, ..] = tail {
+                *slot = true;
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    lut
+};
+
+#[inline]
+const fn byte_needs_escape(b: u8) -> bool {
+    matches!(STR_ESCAPE_LUT.split_at(b as usize).1.first(), Some(&true))
+}
+
+#[inline]
+const fn find_escape_pos(bytes: &[u8]) -> Option<usize> {
+    let mut cur = bytes;
+    let total = bytes.len();
+    while let [b, rest @ ..] = cur {
+        if byte_needs_escape(*b) {
+            return Some(total.wrapping_sub(cur.len()));
+        }
+        cur = rest;
+    }
+    None
+}
+
+#[inline]
+const fn ident_needs_quoting(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut cur = bytes;
+    while let [b, rest @ ..] = cur {
+        if matches!(IDENT_QUOTE_LUT.split_at(*b as usize).1.first(), Some(&true)) {
+            return true;
+        }
+        cur = rest;
+    }
+    false
+}
+
+#[inline]
+fn write_ident_bytes(buf: &mut ByteBuf<'_>, bytes: &[u8]) -> Result<(), CapError> {
+    if ident_needs_quoting(bytes) {
+        write_quoted_bytes(buf, bytes)
+    } else {
+        let _ = buf.put_slice(bytes)?;
+        Ok(())
+    }
+}
+
+#[inline]
+fn write_ident_str(out: &mut FixedStr<'_>, s: &str) -> Result<(), CapError> {
+    if ident_needs_quoting(s.as_bytes()) {
+        write_quoted_str(out, s)
+    } else {
+        out.try_push_str(s)
+    }
 }
 
 fn write_quoted_bytes(buf: &mut ByteBuf<'_>, bytes: &[u8]) -> Result<(), CapError> {
+    let Some(first_esc) = find_escape_pos(bytes) else {
+        return buf
+            .write_uninit(|w| {
+                w.put_u8(b'"')?;
+                w.put_slice(bytes)?;
+                w.put_u8(b'"')
+            })
+            .map(|_| ());
+    };
+
     buf.put_u8(b'"')?;
-    for &b in bytes {
-        match b {
-            b'"' => {
-                let _ = buf.put_slice(b"\\\"")?;
+    let (prefix, mut rem) = bytes.split_at(first_esc);
+    if !prefix.is_empty() {
+        let _ = buf.put_slice(prefix)?;
+    }
+    while !rem.is_empty() {
+        if let Some(esc_pos) = find_escape_pos(rem) {
+            if esc_pos > 0 {
+                let (clean, after_clean) = rem.split_at(esc_pos);
+                let _ = buf.put_slice(clean)?;
+                rem = after_clean;
             }
-            b'\\' => {
-                let _ = buf.put_slice(b"\\\\")?;
+            if let [esc, after_esc @ ..] = rem {
+                match *esc {
+                    b'"' => {
+                        let _ = buf.put_array(*b"\\\"")?;
+                    }
+                    b'\\' => {
+                        let _ = buf.put_array(*b"\\\\")?;
+                    }
+                    b'\n' => {
+                        let _ = buf.put_array(*b"\\n")?;
+                    }
+                    b'\r' => {
+                        let _ = buf.put_array(*b"\\r")?;
+                    }
+                    b'\t' => {
+                        let _ = buf.put_array(*b"\\t")?;
+                    }
+                    ctrl => {
+                        let _ = buf.put_array([
+                            b'\\',
+                            b'x',
+                            hex_nibble(ctrl >> 4),
+                            hex_nibble(ctrl & 0x0f),
+                        ])?;
+                    }
+                }
+                rem = after_esc;
             }
-            b'\n' => {
-                let _ = buf.put_slice(b"\\n")?;
-            }
-            b'\r' => {
-                let _ = buf.put_slice(b"\\r")?;
-            }
-            b'\t' => {
-                let _ = buf.put_slice(b"\\t")?;
-            }
-            _ => buf.put_u8(b)?,
+        } else {
+            let _ = buf.put_slice(rem)?;
+            break;
         }
     }
     buf.put_u8(b'"')
 }
 
 fn write_quoted_str(out: &mut FixedStr<'_>, s: &str) -> Result<(), CapError> {
+    let Some(first_esc) = find_escape_pos(s.as_bytes()) else {
+        out.try_push_str("\"")?;
+        out.try_push_str(s)?;
+        return out.try_push_str("\"");
+    };
+
     out.try_push_str("\"")?;
-    for ch in s.chars() {
-        match ch {
-            '"' => out.try_push_str("\\\"")?,
-            '\\' => out.try_push_str("\\\\")?,
-            '\n' => out.try_push_str("\\n")?,
-            '\r' => out.try_push_str("\\r")?,
-            '\t' => out.try_push_str("\\t")?,
-            c => out.try_push_char(c)?,
+    let Some((prefix, mut rem)) = s.split_at_checked(first_esc) else {
+        return Err(CapError);
+    };
+    if !prefix.is_empty() {
+        out.try_push_str(prefix)?;
+    }
+    while !rem.is_empty() {
+        if let Some(esc_pos) = find_escape_pos(rem.as_bytes()) {
+            if esc_pos > 0 {
+                let Some((clean, after_clean)) = rem.split_at_checked(esc_pos) else {
+                    return Err(CapError);
+                };
+                out.try_push_str(clean)?;
+                rem = after_clean;
+            }
+            let Some((esc_str, after_esc)) = rem.split_at_checked(1) else {
+                return Err(CapError);
+            };
+            if let [esc] = esc_str.as_bytes() {
+                match *esc {
+                    b'"' => out.try_push_str("\\\"")?,
+                    b'\\' => out.try_push_str("\\\\")?,
+                    b'\n' => out.try_push_str("\\n")?,
+                    b'\r' => out.try_push_str("\\r")?,
+                    b'\t' => out.try_push_str("\\t")?,
+                    ctrl => {
+                        let hex_esc = [b'\\', b'x', hex_nibble(ctrl >> 4), hex_nibble(ctrl & 0x0f)];
+                        if let Ok(hex_str) = str::from_utf8(&hex_esc) {
+                            out.try_push_str(hex_str)?;
+                        }
+                    }
+                }
+            }
+            rem = after_esc;
+        } else {
+            out.try_push_str(rem)?;
+            break;
         }
     }
     out.try_push_str("\"")

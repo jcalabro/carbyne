@@ -1,12 +1,13 @@
 use core::fmt;
+use core::mem::MaybeUninit;
 use core::str::FromStr;
 
 use crate::bytes::{ByteBuf, FixedStr};
 use crate::collections::CapError;
 
 use super::ip::{
-    AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, byte_at, parse_ipv4_prefix, parse_ipv6_prefix,
-    parse_u16_dec,
+    AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, parse_ipv4_prefix, parse_ipv6_prefix,
+    parse_prefix_len_dec, slice_has_colon,
 };
 
 /// Error returned when a CIDR prefix length exceeds the address bit width.
@@ -121,27 +122,18 @@ impl Ipv4Net {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
-        let (addr, consumed) = match parse_ipv4_prefix(input) {
+        let (addr, rest) = match parse_ipv4_prefix(input) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
-        if !matches!(byte_at(input, consumed), Some(b'/')) {
+        let [b'/', len_bytes @ ..] = rest else {
             return Err(AddrParseError::InvalidSyntax);
-        }
-        let len_bytes = input.split_at(consumed + 1).1;
-        let raw_len = match parse_u16_dec(len_bytes) {
+        };
+        let prefix_len = match parse_prefix_len_dec(len_bytes, Self::MAX_PREFIX_LEN) {
             Ok(v) => v,
-            Err(AddrParseError::Empty) => return Err(AddrParseError::InvalidPrefixLen),
             Err(e) => return Err(e),
         };
-        if raw_len > Self::MAX_PREFIX_LEN as u16 {
-            return Err(AddrParseError::InvalidPrefixLen);
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        Ok(Self {
-            addr,
-            prefix_len: raw_len as u8,
-        })
+        Ok(Self { addr, prefix_len })
     }
 
     #[inline]
@@ -174,7 +166,10 @@ impl Ipv4Net {
 
 impl fmt::Display for Ipv4Net {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, self.prefix_len)
+        let mut raw = [const { MaybeUninit::<u8>::uninit() }; Self::MAX_STR_LEN];
+        let mut s = FixedStr::from_uninit_slice(&mut raw);
+        let _ = self.write_to_str(&mut s).map_err(|_| fmt::Error)?;
+        f.pad(s.as_str())
     }
 }
 
@@ -301,27 +296,18 @@ impl Ipv6Net {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
-        let (addr, consumed) = match parse_ipv6_prefix(input) {
+        let (addr, rest) = match parse_ipv6_prefix(input) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
-        if !matches!(byte_at(input, consumed), Some(b'/')) {
+        let [b'/', len_bytes @ ..] = rest else {
             return Err(AddrParseError::InvalidSyntax);
-        }
-        let len_bytes = input.split_at(consumed + 1).1;
-        let raw_len = match parse_u16_dec(len_bytes) {
+        };
+        let prefix_len = match parse_prefix_len_dec(len_bytes, Self::MAX_PREFIX_LEN) {
             Ok(v) => v,
-            Err(AddrParseError::Empty) => return Err(AddrParseError::InvalidPrefixLen),
             Err(e) => return Err(e),
         };
-        if raw_len > Self::MAX_PREFIX_LEN as u16 {
-            return Err(AddrParseError::InvalidPrefixLen);
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        Ok(Self {
-            addr,
-            prefix_len: raw_len as u8,
-        })
+        Ok(Self { addr, prefix_len })
     }
 
     #[inline]
@@ -354,7 +340,10 @@ impl Ipv6Net {
 
 impl fmt::Display for Ipv6Net {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, self.prefix_len)
+        let mut raw = [const { MaybeUninit::<u8>::uninit() }; Self::MAX_STR_LEN];
+        let mut s = FixedStr::from_uninit_slice(&mut raw);
+        let _ = self.write_to_str(&mut s).map_err(|_| fmt::Error)?;
+        f.pad(s.as_str())
     }
 }
 
@@ -427,16 +416,7 @@ impl IpNet {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
-        let mut i = 0usize;
-        let mut has_colon = false;
-        while i < input.len() {
-            if matches!(byte_at(input, i), Some(b':')) {
-                has_colon = true;
-                break;
-            }
-            i += 1;
-        }
-        if has_colon {
+        if slice_has_colon(input) {
             match Ipv6Net::parse_bytes(input) {
                 Ok(v6) => Ok(Self::V6(v6)),
                 Err(e) => Err(e),

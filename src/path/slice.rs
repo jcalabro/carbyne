@@ -1,8 +1,9 @@
 use core::ffi::{CStr, c_char};
 use core::fmt;
+use core::iter::FusedIterator;
 use core::str;
 
-use crate::mem::find_byte;
+use crate::mem::{find_byte, rfind_byte};
 
 /// Error returned when validating or constructing a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,7 +26,7 @@ impl fmt::Display for PathError {
             Self::InvalidComponent => "invalid single path component",
             Self::EscapesRoot => "path escapes capability root",
         };
-        f.write_str(msg)
+        f.pad(msg)
     }
 }
 
@@ -116,20 +117,17 @@ impl<'a> PathSlice<'a> {
     }
 
     /// Returns an iterator over lexical components of this path.
-    #[must_use]
     #[inline]
     pub const fn components(self) -> Components<'a> {
         Components::new(self.bytes)
     }
 
-    /// Returns the final normal component of the path, or `None` if the path ends in `/` or `..`.
+    /// Returns the final normal component of the path, or `None` if the path has no normal
+    /// terminal component (e.g. `""`, `"/"`, `"."`, or ending in `".."`).
     #[must_use]
+    #[inline]
     pub fn file_name(self) -> Option<Self> {
-        let mut last = None;
-        for comp in self.components() {
-            last = Some(comp);
-        }
-        match last {
+        match self.components().next_back() {
             Some(Component::Normal(name)) => Some(name),
             _ => None,
         }
@@ -140,10 +138,9 @@ impl<'a> PathSlice<'a> {
     pub fn file_stem(self) -> Option<Self> {
         let name = self.file_name()?;
         let bytes = name.as_bytes();
-        let dot = rfind_byte(bytes, b'.');
-        match dot {
+        match rfind_byte(bytes, b'.') {
             None | Some(0) => Some(name),
-            Some(idx) => bytes.get(..idx).map(Self::from_validated),
+            Some(idx) => Some(Self::from_validated(bytes.split_at(idx).0)),
         }
     }
 
@@ -156,33 +153,20 @@ impl<'a> PathSlice<'a> {
         if dot == 0 {
             return None;
         }
-        bytes.get(dot + 1..).map(Self::from_validated)
+        Some(Self::from_validated(bytes.split_at(dot.wrapping_add(1)).1))
     }
 
     /// Returns the path without its final component, or `None` if there is no parent.
     #[must_use]
+    #[inline]
     pub fn parent(self) -> Option<Self> {
-        if self.bytes.is_empty() {
-            return None;
+        let mut comps = self.components();
+        match comps.next_back()? {
+            Component::Normal(_) | Component::CurDir | Component::ParentDir => {
+                Some(comps.as_path())
+            }
+            Component::RootDir => None,
         }
-        // Strip trailing slashes, keeping a single `/` if the entire path is slashes.
-        let mut end = self.bytes.len();
-        while end > 0 && self.bytes.get(end - 1) == Some(&b'/') {
-            end -= 1;
-        }
-        if end == 0 {
-            // Path was `/` or `///`.
-            return None;
-        }
-        // Strip final component bytes.
-        while end > 0 && self.bytes.get(end - 1) != Some(&b'/') {
-            end -= 1;
-        }
-        // Strip slashes separating parent and final component, preserving leading `/`.
-        while end > 1 && self.bytes.get(end - 1) == Some(&b'/') {
-            end -= 1;
-        }
-        self.bytes.get(..end).map(Self::from_validated)
     }
 
     /// Returns `true` if `self` starts with all components of `base`.
@@ -190,16 +174,25 @@ impl<'a> PathSlice<'a> {
     pub fn starts_with(self, base: Self) -> bool {
         let mut a = self.components();
         let mut b = base.components();
-        loop {
-            match b.next() {
-                None => return true,
-                Some(bc) => {
-                    if a.next() != Some(bc) {
-                        return false;
-                    }
-                }
+        for bc in &mut b {
+            if a.next() != Some(bc) {
+                return false;
             }
         }
+        true
+    }
+
+    /// Returns `true` if `self` ends with all components of `child`.
+    #[must_use]
+    pub fn ends_with(self, child: Self) -> bool {
+        let mut a = self.components();
+        let mut b = child.components();
+        while let Some(bc) = b.next_back() {
+            if a.next_back() != Some(bc) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns `true` if `self` is relative and lexical traversal never escapes depth 0.
@@ -347,20 +340,151 @@ pub enum Component<'a> {
     Normal(PathSlice<'a>),
 }
 
-/// Zero-allocation iterator over the lexical components of a [`PathSlice`].
+impl<'a> Component<'a> {
+    #[must_use]
+    #[inline]
+    pub const fn as_slice(self) -> PathSlice<'a> {
+        match self {
+            Self::RootDir => PathSlice::ROOT,
+            Self::CurDir => PathSlice::from_validated(b"."),
+            Self::ParentDir => PathSlice::from_validated(b".."),
+            Self::Normal(s) => s,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum State {
+    StartDir = 0,
+    Body = 1,
+    Done = 2,
+}
+
+/// Zero-allocation double-ended iterator over the lexical components of a [`PathSlice`].
 #[derive(Debug, Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Components<'a> {
-    rest: &'a [u8],
-    started: bool,
+    path: &'a [u8],
+    has_physical_root: bool,
+    has_cur_dir: bool,
+    front: State,
+    back: State,
 }
 
 impl<'a> Components<'a> {
     #[inline]
     const fn new(bytes: &'a [u8]) -> Self {
+        let has_physical_root = matches!(bytes.first(), Some(&b'/'));
+        let has_cur_dir = !has_physical_root && matches!(bytes, [b'.'] | [b'.', b'/', ..]);
         Self {
-            rest: bytes,
-            started: false,
+            path: bytes,
+            has_physical_root,
+            has_cur_dir,
+            front: State::StartDir,
+            back: State::Body,
         }
+    }
+
+    /// Extracts a [`PathSlice`] corresponding to the portion of the path remaining for iteration.
+    #[must_use]
+    #[inline]
+    pub fn as_path(&self) -> PathSlice<'a> {
+        let mut comps = self.clone();
+        if comps.front == State::Body {
+            comps.trim_left();
+        }
+        if comps.back == State::Body {
+            comps.trim_right();
+        }
+        PathSlice::from_validated(comps.path)
+    }
+
+    #[inline]
+    const fn len_before_body(&self) -> usize {
+        if matches!(self.front, State::StartDir) && (self.has_physical_root || self.has_cur_dir) {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    const fn finished(&self) -> bool {
+        matches!(self.front, State::Done)
+            || matches!(self.back, State::Done)
+            || (self.front as u8) > (self.back as u8)
+    }
+
+    #[inline]
+    const fn parse_single_component(comp: &'a [u8]) -> Option<Component<'a>> {
+        match comp {
+            b"" | b"." => None,
+            b".." => Some(Component::ParentDir),
+            _ => Some(Component::Normal(PathSlice::from_validated(comp))),
+        }
+    }
+
+    #[inline]
+    fn parse_next_component(&self) -> (usize, Option<Component<'a>>) {
+        let (extra, comp) = find_byte(self.path, b'/').map_or((0usize, self.path), |idx| {
+            (1usize, self.path.split_at(idx).0)
+        });
+        (
+            comp.len().wrapping_add(extra),
+            Self::parse_single_component(comp),
+        )
+    }
+
+    #[inline]
+    fn parse_next_component_back(&self, start: usize) -> (usize, Option<Component<'a>>) {
+        let (_, body) = self.path.split_at(start);
+        let (extra, comp) = rfind_byte(body, b'/').map_or((0usize, body), |idx| {
+            (1usize, body.split_at(idx.wrapping_add(1)).1)
+        });
+        (
+            comp.len().wrapping_add(extra),
+            Self::parse_single_component(comp),
+        )
+    }
+
+    #[inline]
+    const fn trim_left(&mut self) {
+        loop {
+            match self.path {
+                [b'/', rest @ ..] | [b'.', b'/', rest @ ..] => self.path = rest,
+                [b'.'] => {
+                    self.path = b"";
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    #[inline]
+    const fn trim_right(&mut self) {
+        let start = self.len_before_body();
+        loop {
+            if self.path.len() <= start {
+                return;
+            }
+            let (_, body) = self.path.split_at(start);
+            let trim_n = match body {
+                [.., b'/'] | [b'.'] => 1usize,
+                [.., b'/', b'.'] => 2usize,
+                _ => return,
+            };
+            let new_len = self.path.len().wrapping_sub(trim_n);
+            self.path = self.path.split_at(new_len).0;
+        }
+    }
+}
+
+impl AsRef<[u8]> for Components<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_path().as_bytes()
     }
 }
 
@@ -368,59 +492,72 @@ impl<'a> Iterator for Components<'a> {
     type Item = Component<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.started {
-            self.started = true;
-            if matches!(self.rest.first(), Some(&b'/')) {
-                self.rest = trim_leading_slashes(self.rest);
-                return Some(Component::RootDir);
-            }
-            // Preserve a single leading `.` component (e.g. `.` or `./a`).
-            if self.rest == b"." {
-                self.rest = b"";
-                return Some(Component::CurDir);
-            }
-            if let Some(after) = self.rest.strip_prefix(b"./") {
-                self.rest = trim_leading_slashes(after);
-                return Some(Component::CurDir);
+        while !self.finished() {
+            match self.front {
+                State::Body => {
+                    self.trim_left();
+                    if self.path.is_empty() {
+                        self.front = State::Done;
+                    } else {
+                        let (size, comp) = self.parse_next_component();
+                        self.path = self.path.split_at(size).1;
+                        if comp.is_some() {
+                            return comp;
+                        }
+                    }
+                }
+                State::StartDir => {
+                    self.front = State::Body;
+                    if self.has_physical_root {
+                        self.path = self.path.split_at(1).1;
+                        return Some(Component::RootDir);
+                    } else if self.has_cur_dir {
+                        self.path = self.path.split_at(1).1;
+                        return Some(Component::CurDir);
+                    }
+                }
+                State::Done => break,
             }
         }
-
-        loop {
-            self.rest = trim_leading_slashes(self.rest);
-            if self.rest.is_empty() {
-                return None;
-            }
-            let seg_end = find_byte(self.rest, b'/').unwrap_or(self.rest.len());
-            let (seg, after) = self.rest.split_at(seg_end);
-            self.rest = after;
-
-            if seg == b"." {
-                continue;
-            }
-            if seg == b".." {
-                return Some(Component::ParentDir);
-            }
-            return Some(Component::Normal(PathSlice::from_validated(seg)));
-        }
+        None
     }
 }
 
-#[inline]
-fn trim_leading_slashes(mut bytes: &[u8]) -> &[u8] {
-    while let Some(rest) = bytes.strip_prefix(b"/") {
-        bytes = rest;
+impl DoubleEndedIterator for Components<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        while !self.finished() {
+            match self.back {
+                State::Body => {
+                    self.trim_right();
+                    let start = self.len_before_body();
+                    if self.path.len() <= start {
+                        self.back = State::StartDir;
+                    } else {
+                        let (size, comp) = self.parse_next_component_back(start);
+                        let new_len = self.path.len().wrapping_sub(size);
+                        self.path = self.path.split_at(new_len).0;
+                        if comp.is_some() {
+                            return comp;
+                        }
+                    }
+                }
+                State::StartDir => {
+                    self.back = State::Done;
+                    if self.has_physical_root {
+                        let new_len = self.path.len().wrapping_sub(1);
+                        self.path = self.path.split_at(new_len).0;
+                        return Some(Component::RootDir);
+                    } else if self.has_cur_dir {
+                        let new_len = self.path.len().wrapping_sub(1);
+                        self.path = self.path.split_at(new_len).0;
+                        return Some(Component::CurDir);
+                    }
+                }
+                State::Done => break,
+            }
+        }
+        None
     }
-    bytes
 }
 
-#[inline]
-fn rfind_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        if bytes.get(i) == Some(&needle) {
-            return Some(i);
-        }
-    }
-    None
-}
+impl FusedIterator for Components<'_> {}

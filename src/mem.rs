@@ -392,6 +392,232 @@ unsafe fn find_byte_aarch64(ptr: *const u8, len: usize, needle: u8) -> Option<us
     if idx == usize::MAX { None } else { Some(idx) }
 }
 
+#[must_use]
+#[inline]
+pub fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let len = haystack.len();
+    if len == 0 {
+        return None;
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `haystack` is valid for reads of `len` initialized bytes.
+    unsafe {
+        rfind_byte_x86(haystack.as_ptr(), len, needle)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    // SAFETY: `haystack` is valid for reads of `len` initialized bytes.
+    unsafe {
+        rfind_byte_aarch64(haystack.as_ptr(), len, needle)
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(miri)),
+        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+    )))]
+    {
+        let mut i = len;
+        while i > 0 {
+            i = i.wrapping_sub(1);
+            // SAFETY: `i < len` within `haystack`.
+            let p = unsafe { haystack.as_ptr().add(i) };
+            // SAFETY: `p` is within readable `haystack`.
+            if unsafe { *p } == needle {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+unsafe fn rfind_byte_x86(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
+    if len < 16 {
+        let mut i = len;
+        while i > 0 {
+            i = i.wrapping_sub(1);
+            // SAFETY: `i < len` within readable `ptr`.
+            let p = unsafe { ptr.add(i) };
+            // SAFETY: `p` is within readable `ptr[..len]`.
+            if unsafe { *p } == needle {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+
+    let splat = u128::from_ne_bytes([needle; 16]);
+    // SAFETY: `len` initialized bytes at `ptr`.
+    let end = unsafe { ptr.add(len) };
+    let idx: usize;
+
+    // 64-byte unrolled reverse SSE2 scan (`x86-64-v1` baseline) using `bsr` to find the
+    // highest match without reading outside `[ptr..ptr+len]`.
+    // SAFETY: `len >= 16` initialized bytes at `ptr`.
+    unsafe {
+        core::arch::asm!(
+            "cmp {rem}, 64",
+            "jb 3f",
+            "2:",
+            "movdqu {v0}, xmmword ptr [{end} - 16]",
+            "movdqu {v1}, xmmword ptr [{end} - 32]",
+            "movdqu {v2}, xmmword ptr [{end} - 48]",
+            "movdqu {v3}, xmmword ptr [{end} - 64]",
+            "pcmpeqb {v0}, {splat}",
+            "pcmpeqb {v1}, {splat}",
+            "pcmpeqb {v2}, {splat}",
+            "pcmpeqb {v3}, {splat}",
+            "por {v0}, {v1}",
+            "por {v2}, {v3}",
+            "por {v0}, {v2}",
+            "pmovmskb {m0:e}, {v0}",
+            "test {m0:e}, {m0:e}",
+            "jnz 3f",
+            "sub {end}, 64",
+            "sub {rem}, 64",
+            "cmp {rem}, 64",
+            "jae 2b",
+            "3:",
+            "cmp {rem}, 16",
+            "jb 4f",
+            "sub {end}, 16",
+            "movdqu {v0}, xmmword ptr [{end}]",
+            "pcmpeqb {v0}, {splat}",
+            "pmovmskb {m0:e}, {v0}",
+            "test {m0:e}, {m0:e}",
+            "jnz 6f",
+            "sub {rem}, 16",
+            "jmp 3b",
+            "4:",
+            "test {rem}, {rem}",
+            "jz 5f",
+            "mov {end}, {base}",
+            "movdqu {v0}, xmmword ptr [{end}]",
+            "pcmpeqb {v0}, {splat}",
+            "pmovmskb {m0:e}, {v0}",
+            "test {m0:e}, {m0:e}",
+            "jnz 6f",
+            "5:",
+            "mov {idx}, -1",
+            "jmp 7f",
+            "6:",
+            "bsr {m0:e}, {m0:e}",
+            "sub {end}, {base}",
+            "lea {idx}, [{end} + {m0}]",
+            "7:",
+            base = in(reg) ptr,
+            end = inout(reg) end => _,
+            rem = inout(reg) len => _,
+            splat = in(xmm_reg) splat,
+            m0 = out(reg) _,
+            idx = out(reg) idx,
+            v0 = out(xmm_reg) _,
+            v1 = out(xmm_reg) _,
+            v2 = out(xmm_reg) _,
+            v3 = out(xmm_reg) _,
+            options(nostack, readonly),
+        );
+    }
+
+    if idx == usize::MAX { None } else { Some(idx) }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+unsafe fn rfind_byte_aarch64(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
+    if len < 16 {
+        let mut i = len;
+        while i > 0 {
+            i = i.wrapping_sub(1);
+            // SAFETY: `i < len` within readable `ptr`.
+            let p = unsafe { ptr.add(i) };
+            // SAFETY: `p` is within readable `ptr[..len]`.
+            if unsafe { *p } == needle {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+
+    // SAFETY: `len` initialized bytes at `ptr`.
+    let end = unsafe { ptr.add(len) };
+    let idx: usize;
+
+    // 64-byte unrolled reverse AdvSIMD scan using `shrn` + `clz` to locate the highest match;
+    // never reads outside `[ptr..ptr+len]`.
+    // SAFETY: `len >= 16` initialized bytes at `ptr`, and `neon` is enabled.
+    unsafe {
+        core::arch::asm!(
+            "dup {splat:v}.16b, {needle:w}",
+            "cmp {rem}, #64",
+            "b.lo 3f",
+            "2:",
+            "ldp {v0:q}, {v1:q}, [{end}, #-64]",
+            "ldp {v2:q}, {v3:q}, [{end}, #-32]",
+            "cmeq {v0:v}.16b, {v0:v}.16b, {splat:v}.16b",
+            "cmeq {v1:v}.16b, {v1:v}.16b, {splat:v}.16b",
+            "cmeq {v2:v}.16b, {v2:v}.16b, {splat:v}.16b",
+            "cmeq {v3:v}.16b, {v3:v}.16b, {splat:v}.16b",
+            "orr {v0:v}.16b, {v0:v}.16b, {v1:v}.16b",
+            "orr {v2:v}.16b, {v2:v}.16b, {v3:v}.16b",
+            "orr {t0:v}.16b, {v0:v}.16b, {v2:v}.16b",
+            "umaxp {t0:v}.16b, {t0:v}.16b, {t0:v}.16b",
+            "fmov {m}, {t0:d}",
+            "cbnz {m}, 3f",
+            "sub {end}, {end}, #64",
+            "sub {rem}, {rem}, #64",
+            "cmp {rem}, #64",
+            "b.hs 2b",
+            "3:",
+            "cmp {rem}, #16",
+            "b.lo 4f",
+            "ldr {v0:q}, [{end}, #-16]!",
+            "cmeq {v0:v}.16b, {v0:v}.16b, {splat:v}.16b",
+            "shrn {v0:v}.8b, {v0:v}.8h, #4",
+            "fmov {m}, {v0:d}",
+            "cbnz {m}, 6f",
+            "sub {rem}, {rem}, #16",
+            "b 3b",
+            "4:",
+            "cbz {rem}, 5f",
+            "mov {end}, {base}",
+            "ldr {v0:q}, [{end}]",
+            "cmeq {v0:v}.16b, {v0:v}.16b, {splat:v}.16b",
+            "shrn {v0:v}.8b, {v0:v}.8h, #4",
+            "fmov {m}, {v0:d}",
+            "cbnz {m}, 6f",
+            "5:",
+            "mov {idx}, #-1",
+            "b 7f",
+            "6:",
+            "clz {m}, {m}",
+            "lsr {m}, {m}, #2",
+            "mov {idx}, #15",
+            "sub {m}, {idx}, {m}",
+            "sub {end}, {end}, {base}",
+            "add {idx}, {end}, {m}",
+            "7:",
+            base = in(reg) ptr,
+            end = inout(reg) end => _,
+            rem = inout(reg) len => _,
+            needle = in(reg) u32::from(needle),
+            m = out(reg) _,
+            idx = out(reg) idx,
+            splat = out(vreg) _,
+            v0 = out(vreg) _,
+            v1 = out(vreg) _,
+            v2 = out(vreg) _,
+            v3 = out(vreg) _,
+            t0 = out(vreg) _,
+            options(nostack, readonly),
+        );
+    }
+
+    if idx == usize::MAX { None } else { Some(idx) }
+}
+
 // Loads overlapping head+tail registers before issuing any stores, keeping `0..=32`
 // byte copies branchless on overlap direction, immune to `Uninit` poison, and
 // pointer-provenance preserving.

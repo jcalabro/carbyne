@@ -568,3 +568,29 @@ impl<T: PartialEq> PartialEq for RingBuf<'_, T> {
 }
 
 impl<T: Eq> Eq for RingBuf<'_, T> {}
+
+impl RingBuf<'_, u8> {
+    /// Writes an exact `frame_len`-byte payload directly into contiguous spare ring space when
+    /// it does not straddle the physical wrap boundary (`s1.len() >= frame_len`), returning
+    /// `Some(())` on zero-copy in-place commit or `None` if wrap-around requires two spans.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) fn try_write_contiguous<F>(&mut self, frame_len: usize, f: F) -> Option<()>
+    where
+        F: FnOnce(&mut crate::bytes::ByteBuf<'_>),
+    {
+        let (s1, _) = self.spare_slices_mut();
+        let target = s1.get_mut(..frame_len)?;
+        let mut buf = crate::bytes::ByteBuf::from_uninit_slice(target);
+        f(&mut buf);
+        let written = buf.into_slice().len();
+        if written != frame_len {
+            return None;
+        }
+        // SAFETY: `buf` initialized all `frame_len` bytes of `s1[..frame_len]` and `frame_len <= self.remaining()`.
+        unsafe {
+            self.advance_tail(frame_len);
+        }
+        Some(())
+    }
+}
