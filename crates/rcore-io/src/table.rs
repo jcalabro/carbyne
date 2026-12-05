@@ -171,14 +171,20 @@ impl<'pool> DmaResource<'pool> {
                         };
                         let (written, out) = fill(dst_init);
                         let n = written.min(target);
-                        #[allow(unsafe_code)]
-                        // SAFETY: `0..n <= target` was initialized above, and `[0..offset]` was pre-initialized.
-                        let whole = unsafe { slice_mut.finish_read(n) };
-                        *self = Self::ReadBuf(whole);
+                        if n > 0 {
+                            #[allow(unsafe_code)]
+                            // SAFETY: `0..n <= target` was initialized above, and `[0..offset]` was pre-initialized.
+                            let whole = unsafe { slice_mut.finish_read(n) };
+                            *self = Self::ReadBuf(whole);
+                        } else {
+                            // Preserve `ReadSlice` (including its `offset`) when 0 bytes were
+                            // written (e.g., parked recv awaiting later `fulfill_rx_fill` or EOF).
+                            *self = Self::ReadSlice(slice_mut);
+                        }
                         out
                     } else {
                         let (_, out) = fill(&mut []);
-                        *self = Self::ReadBuf(slice_mut.into_inner());
+                        *self = Self::ReadSlice(slice_mut);
                         out
                     }
                 } else {

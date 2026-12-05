@@ -15,6 +15,7 @@ members = [
     "crates/rcore-cli",
     "crates/rcore-io",
     "crates/rcore-runtime",
+    "crates/rcore-http",
     "crates/rcore-sim",
     "crates/rcore",
 ]
@@ -43,6 +44,7 @@ rcore-path = { path = "crates/rcore-path" }
 rcore-cli = { path = "crates/rcore-cli" }
 rcore-io = { path = "crates/rcore-io" }
 rcore-runtime = { path = "crates/rcore-runtime" }
+rcore-http = { path = "crates/rcore-http" }
 rcore-sim = { path = "crates/rcore-sim" }
 
 # `.cargo/config.toml` sets `-C panic=abort` uniformly so `--lib`, `--tests`, and `--benches`

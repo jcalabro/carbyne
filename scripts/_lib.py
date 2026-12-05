@@ -23,6 +23,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "hash_suite",
     "text_suite",
     "encoding_suite",
+    "http_suite",
     "determinism_suite",
     "domain_suite",
     "io_suite",

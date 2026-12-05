@@ -29,6 +29,8 @@ pub use rcore_collections as collections;
 pub use rcore_encoding as encoding;
 #[cfg(feature = "hash")]
 pub use rcore_hash as hash;
+#[cfg(feature = "http")]
+pub use rcore_http as http;
 #[cfg(feature = "io")]
 pub use rcore_io as io;
 #[cfg(feature = "net")]

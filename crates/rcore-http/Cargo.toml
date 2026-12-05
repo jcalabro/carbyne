@@ -1,0 +1,50 @@
+[package]
+name = "rcore-http"
+description = "Zero-heap, anti-smuggling HTTP/1.0, HTTP/1.1, and HTTP/2 (RFC 9110/9112/9113/7541) server, client, router, and semantics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true }
+rcore-collections = { workspace = true }
+rcore-bytes = { workspace = true }
+rcore-time = { workspace = true }
+rcore-rand = { workspace = true }
+rcore-text = { workspace = true }
+rcore-encoding = { workspace = true }
+rcore-net = { workspace = true }
+rcore-io = { workspace = true }
+rcore-runtime = { workspace = true }
+
+[dev-dependencies]
+rcore-sim = { workspace = true }
+
+[[bin]]
+name = "rcore_http_server"
+path = "src/bin/rcore_http_server.rs"
+test = false
+bench = false
+
+[[test]]
+name = "http_suite"
+harness = false
+
+[[bench]]
+name = "http_bench"
+harness = false
+
+[lints]
+workspace = true

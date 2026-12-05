@@ -28,6 +28,7 @@ default = [
     "cli",
     "io",
     "runtime",
+    "http",
     "sim",
 ]
 alloc = ["dep:rcore-alloc"]
@@ -38,11 +39,12 @@ rand = ["time", "dep:rcore-rand"]
 hash = ["alloc", "dep:rcore-hash"]
 text = ["bytes", "collections", "dep:rcore-text"]
 encoding = ["text", "dep:rcore-encoding"]
-net = ["bytes", "dep:rcore-net"]
+net = ["bytes", "encoding", "dep:rcore-net"]
 path = ["bytes", "dep:rcore-path"]
 cli = ["bytes", "time", "rand", "dep:rcore-cli"]
 io = ["net", "path", "dep:rcore-io"]
 runtime = ["bytes", "time", "rand", "io", "dep:rcore-runtime"]
+http = ["encoding", "runtime", "dep:rcore-http"]
 sim = ["cli", "runtime", "dep:rcore-sim"]
 
 [dependencies]
@@ -60,6 +62,7 @@ rcore-path = { workspace = true, optional = true }
 rcore-cli = { workspace = true, optional = true }
 rcore-io = { workspace = true, optional = true }
 rcore-runtime = { workspace = true, optional = true }
+rcore-http = { workspace = true, optional = true }
 rcore-sim = { workspace = true, optional = true }
 
 [[test]]

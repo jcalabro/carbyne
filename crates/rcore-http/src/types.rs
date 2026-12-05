@@ -1,0 +1,898 @@
+//! Core validated HTTP value types: [`Version`], [`Method`], [`StatusCode`],
+//! [`HeaderName`], [`HeaderValue`], [`Header`], [`Headers`], and [`HttpLimits`].
+//!
+//! Every header name and value is validated against RFC 9110 grammar on construction,
+//! making CRLF header injection and response splitting impossible by construction.
+
+use core::fmt;
+
+use rcore_bytes::ByteBuf;
+use rcore_collections::{CapError, InlineVec};
+
+/// HTTP protocol version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Version {
+    Http10,
+    Http11,
+    Http2,
+}
+
+impl Version {
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http10 => "HTTP/1.0",
+            Self::Http11 => "HTTP/1.1",
+            Self::Http2 => "HTTP/2.0",
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_bytes(self) -> &'static [u8] {
+        self.as_str().as_bytes()
+    }
+}
+
+/// Validated HTTP request method (RFC 9110 §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Method<'a> {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Connect,
+    Options,
+    Trace,
+    Patch,
+    Extension(&'a str),
+}
+
+impl<'a> Method<'a> {
+    /// Parses a validated HTTP method token (RFC 9110 `tchar+`).
+    pub fn parse(raw: &'a [u8]) -> Result<Self, HeaderError> {
+        if raw.is_empty() {
+            return Err(HeaderError::InvalidMethod);
+        }
+        match raw {
+            b"GET" => Ok(Self::Get),
+            b"HEAD" => Ok(Self::Head),
+            b"POST" => Ok(Self::Post),
+            b"PUT" => Ok(Self::Put),
+            b"DELETE" => Ok(Self::Delete),
+            b"CONNECT" => Ok(Self::Connect),
+            b"OPTIONS" => Ok(Self::Options),
+            b"TRACE" => Ok(Self::Trace),
+            b"PATCH" => Ok(Self::Patch),
+            _ => {
+                if !raw.iter().all(|&b| is_tchar(b)) {
+                    return Err(HeaderError::InvalidMethod);
+                }
+                let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidMethod)?;
+                Ok(Self::Extension(s))
+            }
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'a str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Connect => "CONNECT",
+            Self::Options => "OPTIONS",
+            Self::Trace => "TRACE",
+            Self::Patch => "PATCH",
+            Self::Extension(s) => s,
+        }
+    }
+
+    /// Returns `true` for RFC 9110 §9.2.1 safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`).
+    #[must_use]
+    #[inline]
+    pub const fn is_safe(self) -> bool {
+        matches!(self, Self::Get | Self::Head | Self::Options | Self::Trace)
+    }
+
+    /// Returns `true` for RFC 9110 §9.2.2 idempotent methods.
+    #[must_use]
+    #[inline]
+    pub const fn is_idempotent(self) -> bool {
+        matches!(
+            self,
+            Self::Get | Self::Head | Self::Put | Self::Delete | Self::Options | Self::Trace
+        )
+    }
+}
+
+/// Validated 3-digit HTTP status code (`100..=599`, RFC 9110 §15).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StatusCode(u16);
+
+impl fmt::Debug for StatusCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StatusCode({})", self.0)
+    }
+}
+
+impl fmt::Display for StatusCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.0, self.reason_phrase())
+    }
+}
+
+impl StatusCode {
+    pub const CONTINUE: Self = Self(100);
+    pub const SWITCHING_PROTOCOLS: Self = Self(101);
+    pub const EARLY_HINTS: Self = Self(103);
+
+    pub const OK: Self = Self(200);
+    pub const CREATED: Self = Self(201);
+    pub const ACCEPTED: Self = Self(202);
+    pub const NO_CONTENT: Self = Self(204);
+    pub const RESET_CONTENT: Self = Self(205);
+    pub const PARTIAL_CONTENT: Self = Self(206);
+
+    pub const MOVED_PERMANENTLY: Self = Self(301);
+    pub const FOUND: Self = Self(302);
+    pub const SEE_OTHER: Self = Self(303);
+    pub const NOT_MODIFIED: Self = Self(304);
+    pub const TEMPORARY_REDIRECT: Self = Self(307);
+    pub const PERMANENT_REDIRECT: Self = Self(308);
+
+    pub const BAD_REQUEST: Self = Self(400);
+    pub const UNAUTHORIZED: Self = Self(401);
+    pub const FORBIDDEN: Self = Self(403);
+    pub const NOT_FOUND: Self = Self(404);
+    pub const METHOD_NOT_ALLOWED: Self = Self(405);
+    pub const NOT_ACCEPTABLE: Self = Self(406);
+    pub const REQUEST_TIMEOUT: Self = Self(408);
+    pub const CONFLICT: Self = Self(409);
+    pub const GONE: Self = Self(410);
+    pub const LENGTH_REQUIRED: Self = Self(411);
+    pub const PRECONDITION_FAILED: Self = Self(412);
+    pub const CONTENT_TOO_LARGE: Self = Self(413);
+    pub const URI_TOO_LONG: Self = Self(414);
+    pub const UNSUPPORTED_MEDIA_TYPE: Self = Self(415);
+    pub const RANGE_NOT_SATISFIABLE: Self = Self(416);
+    pub const EXPECTATION_FAILED: Self = Self(417);
+    pub const MISDIRECTED_REQUEST: Self = Self(421);
+    pub const UNPROCESSABLE_CONTENT: Self = Self(422);
+    pub const UPGRADE_REQUIRED: Self = Self(426);
+    pub const PRECONDITION_REQUIRED: Self = Self(428);
+    pub const TOO_MANY_REQUESTS: Self = Self(429);
+    pub const REQUEST_HEADER_FIELDS_TOO_LARGE: Self = Self(431);
+
+    pub const INTERNAL_SERVER_ERROR: Self = Self(500);
+    pub const NOT_IMPLEMENTED: Self = Self(501);
+    pub const BAD_GATEWAY: Self = Self(502);
+    pub const SERVICE_UNAVAILABLE: Self = Self(503);
+    pub const GATEWAY_TIMEOUT: Self = Self(504);
+    pub const HTTP_VERSION_NOT_SUPPORTED: Self = Self(505);
+
+    /// Constructs a validated status code (`100..=599`).
+    #[must_use]
+    #[inline]
+    pub const fn from_u16(code: u16) -> Option<Self> {
+        if code >= 100 && code <= 599 {
+            Some(Self(code))
+        } else {
+            None
+        }
+    }
+
+    /// Parses a 3-digit ASCII status code (`"200"` -> `StatusCode::OK`).
+    #[must_use]
+    pub fn parse_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() != 3 {
+            return None;
+        }
+        let d0 = raw.first()?.wrapping_sub(b'0');
+        let d1 = raw.get(1)?.wrapping_sub(b'0');
+        let d2 = raw.get(2)?.wrapping_sub(b'0');
+        if d0 > 9 || d1 > 9 || d2 > 9 {
+            return None;
+        }
+        Self::from_u16(u16::from(d0) * 100 + u16::from(d1) * 10 + u16::from(d2))
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+
+    /// Formats the 3 ASCII status digits (`b"200"`).
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn to_ascii_bytes(self) -> [u8; 3] {
+        [
+            b'0' + (self.0 / 100) as u8,
+            b'0' + ((self.0 / 10) % 10) as u8,
+            b'0' + (self.0 % 10) as u8,
+        ]
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_informational(self) -> bool {
+        self.0 >= 100 && self.0 < 200
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_success(self) -> bool {
+        self.0 >= 200 && self.0 < 300
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_redirection(self) -> bool {
+        self.0 >= 300 && self.0 < 400
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_client_error(self) -> bool {
+        self.0 >= 400 && self.0 < 500
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_server_error(self) -> bool {
+        self.0 >= 500 && self.0 < 600
+    }
+
+    /// RFC 9110 §6.4.1 / RFC 9112 §6.3: `1xx`, `204`, and `304` responses MUST NOT carry a body.
+    #[must_use]
+    #[inline]
+    pub const fn forbids_body(self) -> bool {
+        self.is_informational() || self.0 == 204 || self.0 == 304
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn reason_phrase(self) -> &'static str {
+        match self.0 {
+            100 => "Continue",
+            101 => "Switching Protocols",
+            103 => "Early Hints",
+            200 => "OK",
+            201 => "Created",
+            202 => "Accepted",
+            204 => "No Content",
+            205 => "Reset Content",
+            206 => "Partial Content",
+            301 => "Moved Permanently",
+            302 => "Found",
+            303 => "See Other",
+            304 => "Not Modified",
+            307 => "Temporary Redirect",
+            308 => "Permanent Redirect",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            406 => "Not Acceptable",
+            408 => "Request Timeout",
+            409 => "Conflict",
+            410 => "Gone",
+            411 => "Length Required",
+            412 => "Precondition Failed",
+            413 => "Content Too Large",
+            414 => "URI Too Long",
+            415 => "Unsupported Media Type",
+            416 => "Range Not Satisfiable",
+            417 => "Expectation Failed",
+            421 => "Misdirected Request",
+            422 => "Unprocessable Content",
+            426 => "Upgrade Required",
+            428 => "Precondition Required",
+            429 => "Too Many Requests",
+            431 => "Request Header Fields Too Large",
+            500 => "Internal Server Error",
+            501 => "Not Implemented",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            505 => "HTTP Version Not Supported",
+            _ => "Unknown",
+        }
+    }
+}
+
+/// Validation error for HTTP method, header name, or header value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeaderError {
+    InvalidMethod,
+    InvalidName,
+    InvalidValue,
+    UppercaseInHttp2,
+    Capacity,
+}
+
+impl From<CapError> for HeaderError {
+    #[inline]
+    fn from(_: CapError) -> Self {
+        Self::Capacity
+    }
+}
+
+/// RFC 9110 §5.6.2 `tchar`: valid token character for HTTP methods & header names.
+#[must_use]
+#[inline]
+pub const fn is_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+/// Valid HTTP/1.x & HTTP/2 header field-value byte (RFC 9110 §5.5: SP, HTAB, VCHAR, obs-text).
+/// Strictly forbids NUL (`0x00`), CR (`0x0D`), LF (`0x0A`), and all other CTL bytes.
+#[must_use]
+#[inline]
+pub const fn is_field_value_byte(b: u8) -> bool {
+    b == b'\t' || (b >= 0x20 && b != 0x7F)
+}
+
+/// Fast enum tag for the most common HTTP headers (`O(1)` comparison without string scans).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WellKnownHeader {
+    Host,
+    ContentLength,
+    ContentType,
+    TransferEncoding,
+    Connection,
+    Upgrade,
+    Http2Settings,
+    Accept,
+    AcceptEncoding,
+    Cookie,
+    SetCookie,
+    ETag,
+    IfMatch,
+    IfNoneMatch,
+    IfModifiedSince,
+    IfUnmodifiedSince,
+    IfRange,
+    Range,
+    ContentRange,
+    CacheControl,
+    Date,
+    LastModified,
+    Location,
+    Allow,
+    Expect,
+    Te,
+    Trailer,
+    Authorization,
+    UserAgent,
+    Server,
+    Vary,
+    RetryAfter,
+    Origin,
+    KeepAlive,
+    ProxyConnection,
+}
+
+impl WellKnownHeader {
+    /// Canonical lowercase wire name (valid for both HTTP/1.x and HTTP/2).
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::ContentLength => "content-length",
+            Self::ContentType => "content-type",
+            Self::TransferEncoding => "transfer-encoding",
+            Self::Connection => "connection",
+            Self::Upgrade => "upgrade",
+            Self::Http2Settings => "http2-settings",
+            Self::Accept => "accept",
+            Self::AcceptEncoding => "accept-encoding",
+            Self::Cookie => "cookie",
+            Self::SetCookie => "set-cookie",
+            Self::ETag => "etag",
+            Self::IfMatch => "if-match",
+            Self::IfNoneMatch => "if-none-match",
+            Self::IfModifiedSince => "if-modified-since",
+            Self::IfUnmodifiedSince => "if-unmodified-since",
+            Self::IfRange => "if-range",
+            Self::Range => "range",
+            Self::ContentRange => "content-range",
+            Self::CacheControl => "cache-control",
+            Self::Date => "date",
+            Self::LastModified => "last-modified",
+            Self::Location => "location",
+            Self::Allow => "allow",
+            Self::Expect => "expect",
+            Self::Te => "te",
+            Self::Trailer => "trailer",
+            Self::Authorization => "authorization",
+            Self::UserAgent => "user-agent",
+            Self::Server => "server",
+            Self::Vary => "vary",
+            Self::RetryAfter => "retry-after",
+            Self::Origin => "origin",
+            Self::KeepAlive => "keep-alive",
+            Self::ProxyConnection => "proxy-connection",
+        }
+    }
+
+    /// Matches a header name case-insensitively in `O(1)` length-bucketed dispatch.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub const fn from_bytes_ignore_case(raw: &[u8]) -> Option<Self> {
+        match raw.len() {
+            2 if raw.eq_ignore_ascii_case(b"te") => Some(Self::Te),
+            4 => {
+                if raw.eq_ignore_ascii_case(b"host") {
+                    Some(Self::Host)
+                } else if raw.eq_ignore_ascii_case(b"date") {
+                    Some(Self::Date)
+                } else if raw.eq_ignore_ascii_case(b"etag") {
+                    Some(Self::ETag)
+                } else if raw.eq_ignore_ascii_case(b"vary") {
+                    Some(Self::Vary)
+                } else {
+                    None
+                }
+            }
+            5 => {
+                if raw.eq_ignore_ascii_case(b"range") {
+                    Some(Self::Range)
+                } else if raw.eq_ignore_ascii_case(b"allow") {
+                    Some(Self::Allow)
+                } else {
+                    None
+                }
+            }
+            6 => {
+                if raw.eq_ignore_ascii_case(b"accept") {
+                    Some(Self::Accept)
+                } else if raw.eq_ignore_ascii_case(b"cookie") {
+                    Some(Self::Cookie)
+                } else if raw.eq_ignore_ascii_case(b"expect") {
+                    Some(Self::Expect)
+                } else if raw.eq_ignore_ascii_case(b"server") {
+                    Some(Self::Server)
+                } else if raw.eq_ignore_ascii_case(b"origin") {
+                    Some(Self::Origin)
+                } else {
+                    None
+                }
+            }
+            7 => {
+                if raw.eq_ignore_ascii_case(b"upgrade") {
+                    Some(Self::Upgrade)
+                } else if raw.eq_ignore_ascii_case(b"trailer") {
+                    Some(Self::Trailer)
+                } else {
+                    None
+                }
+            }
+            8 => {
+                if raw.eq_ignore_ascii_case(b"if-match") {
+                    Some(Self::IfMatch)
+                } else if raw.eq_ignore_ascii_case(b"if-range") {
+                    Some(Self::IfRange)
+                } else if raw.eq_ignore_ascii_case(b"location") {
+                    Some(Self::Location)
+                } else {
+                    None
+                }
+            }
+            10 => {
+                if raw.eq_ignore_ascii_case(b"connection") {
+                    Some(Self::Connection)
+                } else if raw.eq_ignore_ascii_case(b"set-cookie") {
+                    Some(Self::SetCookie)
+                } else if raw.eq_ignore_ascii_case(b"user-agent") {
+                    Some(Self::UserAgent)
+                } else if raw.eq_ignore_ascii_case(b"keep-alive") {
+                    Some(Self::KeepAlive)
+                } else {
+                    None
+                }
+            }
+            11 if raw.eq_ignore_ascii_case(b"retry-after") => Some(Self::RetryAfter),
+            12 => {
+                if raw.eq_ignore_ascii_case(b"content-type") {
+                    Some(Self::ContentType)
+                } else {
+                    None
+                }
+            }
+            13 => {
+                if raw.eq_ignore_ascii_case(b"if-none-match") {
+                    Some(Self::IfNoneMatch)
+                } else if raw.eq_ignore_ascii_case(b"cache-control") {
+                    Some(Self::CacheControl)
+                } else if raw.eq_ignore_ascii_case(b"last-modified") {
+                    Some(Self::LastModified)
+                } else if raw.eq_ignore_ascii_case(b"content-range") {
+                    Some(Self::ContentRange)
+                } else if raw.eq_ignore_ascii_case(b"authorization") {
+                    Some(Self::Authorization)
+                } else {
+                    None
+                }
+            }
+            14 => {
+                if raw.eq_ignore_ascii_case(b"content-length") {
+                    Some(Self::ContentLength)
+                } else if raw.eq_ignore_ascii_case(b"http2-settings") {
+                    Some(Self::Http2Settings)
+                } else {
+                    None
+                }
+            }
+            15 => {
+                if raw.eq_ignore_ascii_case(b"accept-encoding") {
+                    Some(Self::AcceptEncoding)
+                } else {
+                    None
+                }
+            }
+            16 if raw.eq_ignore_ascii_case(b"proxy-connection") => Some(Self::ProxyConnection),
+            17 => {
+                if raw.eq_ignore_ascii_case(b"transfer-encoding") {
+                    Some(Self::TransferEncoding)
+                } else if raw.eq_ignore_ascii_case(b"if-modified-since") {
+                    Some(Self::IfModifiedSince)
+                } else {
+                    None
+                }
+            }
+            19 if raw.eq_ignore_ascii_case(b"if-unmodified-since") => Some(Self::IfUnmodifiedSince),
+            _ => None,
+        }
+    }
+}
+
+/// Validated HTTP header field name (zero-copy; compares ASCII case-insensitively).
+#[derive(Debug, Clone, Copy)]
+pub enum HeaderName<'a> {
+    Known(WellKnownHeader),
+    Custom(&'a str),
+}
+
+impl<'a> HeaderName<'a> {
+    /// Parses a validated HTTP/1.x header field name (RFC 9110 `tchar+`).
+    pub fn parse(raw: &'a [u8]) -> Result<Self, HeaderError> {
+        if raw.is_empty() {
+            return Err(HeaderError::InvalidName);
+        }
+        if let Some(known) = WellKnownHeader::from_bytes_ignore_case(raw) {
+            return Ok(Self::Known(known));
+        }
+        if !raw.iter().all(|&b| is_tchar(b)) {
+            return Err(HeaderError::InvalidName);
+        }
+        let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidName)?;
+        Ok(Self::Custom(s))
+    }
+
+    /// Parses a validated HTTP/2 regular header name (strictly lowercase `tchar+`, RFC 9113 §8.2.1).
+    pub fn parse_h2(raw: &'a [u8]) -> Result<Self, HeaderError> {
+        if raw.is_empty() {
+            return Err(HeaderError::InvalidName);
+        }
+        for &b in raw {
+            if b.is_ascii_uppercase() {
+                return Err(HeaderError::UppercaseInHttp2);
+            }
+            if !is_tchar(b) {
+                return Err(HeaderError::InvalidName);
+            }
+        }
+        if let Some(known) = WellKnownHeader::from_bytes_ignore_case(raw) {
+            return Ok(Self::Known(known));
+        }
+        let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidName)?;
+        Ok(Self::Custom(s))
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn from_known(k: WellKnownHeader) -> Self {
+        Self::Known(k)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_str(&self) -> &'a str {
+        match self {
+            Self::Known(k) => k.as_str(),
+            Self::Custom(s) => s,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_known(&self) -> Option<WellKnownHeader> {
+        match self {
+            Self::Known(k) => Some(*k),
+            Self::Custom(_) => None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn eq_ignore_case(&self, other: &str) -> bool {
+        self.as_str().eq_ignore_ascii_case(other)
+    }
+}
+
+impl PartialEq for HeaderName<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Known(a), Self::Known(b)) => a == b,
+            (Self::Custom(a), Self::Custom(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for HeaderName<'_> {}
+
+/// Validated HTTP header field value (forbids `\r`, `\n`, `\0`, and all CTLs except HTAB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeaderValue<'a>(&'a [u8]);
+
+impl<'a> HeaderValue<'a> {
+    /// Validates `raw` against RFC 9110 §5.5 field-value grammar.
+    pub fn parse(raw: &'a [u8]) -> Result<Self, HeaderError> {
+        if !raw.iter().all(|&b| is_field_value_byte(b)) {
+            return Err(HeaderError::InvalidValue);
+        }
+        Ok(Self(raw))
+    }
+
+    /// Validates an HTTP/2 header field value (RFC 9113 §8.2.1: also forbids leading/trailing SP/HTAB).
+    pub fn parse_h2(raw: &'a [u8]) -> Result<Self, HeaderError> {
+        if matches!(raw.first(), Some(b' ' | b'\t')) || matches!(raw.last(), Some(b' ' | b'\t')) {
+            return Err(HeaderError::InvalidValue);
+        }
+        Self::parse(raw)
+    }
+
+    /// Validates an ASCII/UTF-8 `&str` as a header value.
+    pub fn from_str_checked(s: &'a str) -> Result<Self, HeaderError> {
+        Self::parse(s.as_bytes())
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn as_str(self) -> Option<&'a str> {
+        core::str::from_utf8(self.0).ok()
+    }
+}
+
+/// A validated `(HeaderName, HeaderValue)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header<'a> {
+    pub name: HeaderName<'a>,
+    pub value: HeaderValue<'a>,
+}
+
+impl<'a> Header<'a> {
+    #[must_use]
+    #[inline]
+    pub const fn new(name: HeaderName<'a>, value: HeaderValue<'a>) -> Self {
+        Self { name, value }
+    }
+}
+
+/// Default inline header table capacity (zero-heap, fits in 1.5 KiB on stack).
+pub const DEFAULT_MAX_HEADERS: usize = 64;
+
+/// Fixed-capacity validated HTTP header list (`InlineVec`-backed, zero heap).
+#[derive(Debug, Clone)]
+pub struct Headers<'a, const N: usize = DEFAULT_MAX_HEADERS> {
+    items: InlineVec<Header<'a>, N>,
+}
+
+impl<const N: usize> Default for Headers<'_, N> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a, const N: usize> Headers<'a, N> {
+    #[must_use]
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            items: InlineVec::new(),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_slice(&self) -> &[Header<'a>] {
+        self.items.as_slice()
+    }
+
+    /// Appends a validated header pair.
+    #[inline]
+    pub fn push(&mut self, name: HeaderName<'a>, value: HeaderValue<'a>) -> Result<(), CapError> {
+        self.items
+            .try_push(Header { name, value })
+            .map(|_| ())
+            .map_err(|_| CapError)
+    }
+
+    /// Parses and appends a `(name, value)` pair, validating against RFC 9110.
+    pub fn append(&mut self, name: &'a str, value: &'a str) -> Result<(), HeaderError> {
+        let n = HeaderName::parse(name.as_bytes())?;
+        let v = HeaderValue::from_str_checked(value)?;
+        self.push(n, v).map_err(HeaderError::from)
+    }
+
+    /// Appends a well-known header with a validated value.
+    pub fn append_known(
+        &mut self,
+        name: WellKnownHeader,
+        value: &'a str,
+    ) -> Result<(), HeaderError> {
+        let v = HeaderValue::from_str_checked(value)?;
+        self.push(HeaderName::Known(name), v)
+            .map_err(HeaderError::from)
+    }
+
+    /// Returns the first value matching `known` in `O(n)` enum comparisons.
+    #[must_use]
+    pub fn get_known(&self, known: WellKnownHeader) -> Option<HeaderValue<'a>> {
+        for h in self.items.as_slice() {
+            if h.name.as_known() == Some(known) {
+                return Some(h.value);
+            }
+        }
+        None
+    }
+
+    /// Returns the first value matching `name` (ASCII case-insensitive).
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<HeaderValue<'a>> {
+        if let Some(known) = WellKnownHeader::from_bytes_ignore_case(name.as_bytes()) {
+            return self.get_known(known);
+        }
+        for h in self.items.as_slice() {
+            if h.name.eq_ignore_case(name) {
+                return Some(h.value);
+            }
+        }
+        None
+    }
+
+    /// Counts occurrences of `known`.
+    #[must_use]
+    pub fn count_known(&self, known: WellKnownHeader) -> usize {
+        self.items
+            .as_slice()
+            .iter()
+            .filter(|h| h.name.as_known() == Some(known))
+            .count()
+    }
+
+    /// Iterates over all values matching `known`.
+    pub fn iter_known(&self, known: WellKnownHeader) -> impl Iterator<Item = HeaderValue<'a>> + '_ {
+        self.items
+            .as_slice()
+            .iter()
+            .filter(move |h| h.name.as_known() == Some(known))
+            .map(|h| h.value)
+    }
+
+    /// Writes all headers in HTTP/1.x `name: value\r\n` wire format into `out`.
+    pub fn write_h1_into(&self, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
+        for h in self.items.as_slice() {
+            let _ = out.put_slice(h.name.as_str().as_bytes())?;
+            let _ = out.put_slice(b": ")?;
+            let _ = out.put_slice(h.value.as_bytes())?;
+            let _ = out.put_slice(b"\r\n")?;
+        }
+        Ok(())
+    }
+}
+
+/// Configurable security & resource limits enforced across HTTP/1.x and HTTP/2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpLimits {
+    /// Maximum HTTP/1.x request-line length (`414 URI Too Long` / `400`).
+    pub max_request_line_bytes: usize,
+    /// Maximum total header block bytes (`431 Request Header Fields Too Large`).
+    pub max_header_bytes: usize,
+    /// Maximum header count per message (`431`).
+    pub max_headers: usize,
+    /// Maximum body size accepted by buffered handlers (`413 Content Too Large`).
+    pub max_body_bytes: u64,
+    /// Maximum concurrent streams per HTTP/2 connection (`SETTINGS_MAX_CONCURRENT_STREAMS`).
+    pub h2_max_concurrent_streams: u32,
+    /// Maximum HTTP/2 frame payload size (`16_384..=16_777_215`).
+    pub h2_max_frame_size: u32,
+    /// Maximum HPACK dynamic table size (`SETTINGS_HEADER_TABLE_SIZE`).
+    pub h2_header_table_size: u32,
+    /// Initial HTTP/2 stream flow-control window (`SETTINGS_INITIAL_WINDOW_SIZE`).
+    pub h2_initial_window_size: u32,
+    /// Rapid-reset (`RST_STREAM`) budget per connection before `ENHANCE_YOUR_CALM` (CVE-2023-44487).
+    pub h2_max_rapid_resets: u32,
+    /// Maximum consecutive `CONTINUATION` frames per header block (CVE-2024-27316).
+    pub h2_max_continuation_frames: u16,
+    /// Maximum consecutive zero-length / control-flood frames before `ENHANCE_YOUR_CALM`.
+    pub h2_max_control_flood: u32,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+impl HttpLimits {
+    pub const STANDARD: Self = Self {
+        max_request_line_bytes: 8 * 1024,
+        max_header_bytes: 16 * 1024,
+        max_headers: DEFAULT_MAX_HEADERS,
+        max_body_bytes: 16 * 1024 * 1024,
+        h2_max_concurrent_streams: 128,
+        h2_max_frame_size: 16_384,
+        h2_header_table_size: 4_096,
+        h2_initial_window_size: 65_535,
+        h2_max_rapid_resets: 256,
+        h2_max_continuation_frames: 8,
+        h2_max_control_flood: 1_024,
+    };
+}
