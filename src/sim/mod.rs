@@ -11,6 +11,7 @@ pub mod clock;
 pub mod cluster;
 pub mod explore;
 pub mod fault;
+pub mod flagship;
 pub mod ipc;
 pub mod net;
 pub mod shrink;

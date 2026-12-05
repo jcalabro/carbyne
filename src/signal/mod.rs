@@ -318,7 +318,7 @@ impl SignalCap {
     }
 
     /// Updates the watched [`SignalSet`] on an existing OS `SignalCap` (blocking any newly added
-    /// signals on the calling thread first).
+    /// signals on the calling thread first, restoring the prior mask if `signalfd4` fails).
     #[cfg(target_os = "linux")]
     pub fn reconfigure(&mut self, new_mask: SignalSet) -> Result<(), Errno> {
         if new_mask.is_empty() {
@@ -327,8 +327,11 @@ impl SignalCap {
         let RawIoHandle::OsFd(fd) = self.handle else {
             return Err(Errno::EOPNOTSUPP);
         };
-        let _ = crate::sys::block_signals(new_mask.as_sigset())?;
-        let _ = crate::sys::signalfd_open_or_update(Some(fd), new_mask.as_sigset())?;
+        let prev = crate::sys::block_signals(new_mask.as_sigset())?;
+        if let Err(err) = crate::sys::signalfd_open_or_update(Some(fd), new_mask.as_sigset()) {
+            let _ = crate::sys::clone::restore_sigmask(prev);
+            return Err(err);
+        }
         self.mask = new_mask;
         Ok(())
     }
@@ -352,6 +355,12 @@ impl SignalCap {
         let h = self.handle;
         core::mem::forget(self);
         h
+    }
+
+    /// Asynchronously closes this `SignalCap` on `ctx`'s completion ring (releasing both OS
+    /// `signalfd` descriptors and `SimEngine` virtual signal slots).
+    pub async fn close(self, ctx: ShardCtx<'_>) -> Result<(), Errno> {
+        ctx.close_raw(self.into_raw(), None).await
     }
 
     /// Asynchronously reads `1..=max_records` (`128 B` each) `signalfd_siginfo` records into `buf`

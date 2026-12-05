@@ -20,6 +20,7 @@ use crate::time::{Deadline, Duration};
 use super::cluster::{RunOutcome, SimConfig, SimEngine};
 use super::explore::ScheduleExplorer;
 use super::fault::{FaultFilter, SwarmProfile};
+use super::flagship::run_flagship_seed;
 use super::smp::SimSmp;
 use super::swarm::{SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmRunner, map_sim_memory};
 
@@ -37,6 +38,7 @@ pub enum SimCliMode {
 #[derive(Debug, Clone, Copy)]
 pub struct SimCliOptions {
     pub mode: SimCliMode,
+    pub flagship: bool,
     pub seed: Seed,
     pub seed_u64: u64,
     pub seed_count: u32,
@@ -52,6 +54,7 @@ impl Default for SimCliOptions {
     fn default() -> Self {
         Self {
             mode: SimCliMode::Run,
+            flagship: false,
             seed: Seed::from_u64(0x51A0_2026_0000_0001),
             seed_u64: 0x51A0_2026_0000_0001,
             seed_count: 1,
@@ -84,6 +87,8 @@ const FLAG_EXPLORE: u16 = 8;
 const FLAG_BENCH: u16 = 9;
 const FLAG_QUIET: u16 = 10;
 const FLAG_HELP: u16 = 11;
+const FLAG_FLAGSHIP: u16 = 12;
+const FLAG_CANARY_EVERY: u16 = 13;
 
 /// Static [`FlagSpec`] table for `rcore_sim`, dogfooding `rcore::cli`.
 pub const SIM_CLI_SPECS: &[FlagSpec] = &[
@@ -128,6 +133,19 @@ pub const SIM_CLI_SPECS: &[FlagSpec] = &[
         "threads",
         "T",
         "Parallel worker threads for Swarm campaigns (default: 1)",
+    ),
+    FlagSpec::switch(
+        FLAG_FLAGSHIP,
+        Some(b'f'),
+        "flagship",
+        "Run Milestone 8.2 Flagship Replicated WAL + Sharded Wire/HTTP RPC workload",
+    ),
+    FlagSpec::option(
+        FLAG_CANARY_EVERY,
+        None,
+        "canary-every",
+        "N",
+        "Run Dual-Arena ASLR Canary every Nth seed (0 = disabled)",
     ),
     FlagSpec::switch(
         FLAG_CANARY,
@@ -235,6 +253,17 @@ impl SimCliOptions {
                     opts.threads = parse_u16(val)
                         .ok_or(CliParseError::InvalidNumber)?
                         .clamp(1, 64);
+                }
+                CliItem::Flag {
+                    id: FLAG_FLAGSHIP, ..
+                } => {
+                    opts.flagship = true;
+                }
+                CliItem::Flag {
+                    id: FLAG_CANARY_EVERY,
+                    value: Some(val),
+                } => {
+                    opts.canary_every = parse_u32(val).ok_or(CliParseError::InvalidNumber)?;
                 }
                 CliItem::Flag {
                     id: FLAG_CANARY, ..
@@ -597,13 +626,13 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
         SimCliMode::Explore => run_explore_mode(opts.quiet),
         SimCliMode::Run | SimCliMode::Canary => {
             let mut camp_cfg = SwarmCampaignConfig::new(opts.seed, opts.seed_count);
-            camp_cfg.arena_bytes = (2 * 1024 * 1024usize)
+            camp_cfg.arena_bytes = (4 * 1024 * 1024usize)
                 .saturating_add(
                     (opts.nodes as usize)
                         .saturating_mul((opts.shards as usize).max(1))
-                        .saturating_mul(512 * 1024),
+                        .saturating_mul(768 * 1024),
                 )
-                .max(6 * 1024 * 1024);
+                .max(8 * 1024 * 1024);
             camp_cfg.aslr_canary_every = if opts.mode == SimCliMode::Canary {
                 1
             } else {
@@ -612,12 +641,41 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             camp_cfg.require_buggify_if_seen = opts.seed_count >= 4;
 
             let t0 = crate::monotonic_nanos().unwrap_or(0);
+            let is_flagship = opts.flagship;
             #[cfg(target_os = "linux")]
             let res = SwarmRunner::run_campaign_parallel(
                 camp_cfg,
                 opts.threads,
                 args.page_size(),
                 |arena, s, prof, filt| {
+                    if is_flagship {
+                        run_flagship_seed(
+                            arena,
+                            s,
+                            prof,
+                            filt,
+                            opts.nodes,
+                            opts.shards,
+                            opts.chaos_ms,
+                        )
+                    } else {
+                        run_reference_cluster_seed(
+                            arena,
+                            s,
+                            prof,
+                            filt,
+                            opts.nodes,
+                            opts.shards,
+                            opts.chaos_ms,
+                        )
+                    }
+                },
+            );
+            #[cfg(not(target_os = "linux"))]
+            let res = SwarmRunner::run_campaign(camp_cfg, |arena, s, prof, filt| {
+                if is_flagship {
+                    run_flagship_seed(arena, s, prof, filt, opts.nodes, opts.shards, opts.chaos_ms)
+                } else {
                     run_reference_cluster_seed(
                         arena,
                         s,
@@ -627,19 +685,7 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                         opts.shards,
                         opts.chaos_ms,
                     )
-                },
-            );
-            #[cfg(not(target_os = "linux"))]
-            let res = SwarmRunner::run_campaign(camp_cfg, |arena, s, prof, filt| {
-                run_reference_cluster_seed(
-                    arena,
-                    s,
-                    prof,
-                    filt,
-                    opts.nodes,
-                    opts.shards,
-                    opts.chaos_ms,
-                )
+                }
             });
             let elapsed_ns = crate::monotonic_nanos()
                 .unwrap_or(t0)
@@ -650,13 +696,17 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 Ok(sum) => {
                     if !opts.quiet {
                         out.clear();
+                        let wl = if is_flagship { "flagship" } else { "cluster" };
                         let _ = writeln!(
                             out,
-                            "rcore_sim ok | seed=0x{:016x} seeds={} canaries={} events={} elapsed_ms={} digest=0x{:016x}",
+                            "rcore_sim ok | workload={wl} seed=0x{:016x} seeds={} canaries={} ops={} events={} faults={} buggify={} elapsed_ms={} digest=0x{:016x}",
                             opts.seed_u64,
                             sum.seeds_run,
                             sum.canaries_verified,
+                            sum.watermarks.committed_ops,
                             sum.watermarks.total_events,
+                            sum.watermarks.total_faults(),
+                            sum.watermarks.buggify_sites_fired,
                             elapsed_ns / 1_000_000,
                             sum.campaign_digest,
                         );
@@ -673,9 +723,10 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                         | SwarmFailure::AslrDeterminismLeak { seed, .. } => seed,
                         _ => opts.seed,
                     };
+                    let flag_arg = if is_flagship { " --flagship" } else { "" };
                     let _ = write!(
                         out,
-                        "rcore_sim FAIL: {fail:?}\nreproduce: rcore_sim --seed "
+                        "rcore_sim FAIL: {fail:?}\nreproduce: rcore_sim{flag_arg} --seed "
                     );
                     format_seed_cli_arg(fail_seed, &mut out);
                     let _ = writeln!(

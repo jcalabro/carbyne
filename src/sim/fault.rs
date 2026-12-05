@@ -301,6 +301,15 @@ impl Watermarks {
     pub fn hits(&self, kind: FaultKind) -> u64 {
         self.fault_hits.get(kind as usize).copied().unwrap_or(0)
     }
+
+    #[must_use]
+    pub fn total_faults(&self) -> u64 {
+        let mut s = 0u64;
+        for &h in &self.fault_hits {
+            s = s.saturating_add(h);
+        }
+        s
+    }
 }
 
 /// Optional decision filter used by `FaultShrinker` to selectively suppress recorded fault activations

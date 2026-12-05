@@ -1282,11 +1282,12 @@ impl<'a> SimEngine<'a> {
         }
         let s_u16 = shard_id.as_u16();
         let at_ns = self.wheel.now_ns();
-        let Some((sig_idx, op_key, max_bytes)) = self.ipc.inject_signal(node_id, s_u16, info)
+        let Some((sig_idx, w_shard, op_key, max_bytes)) =
+            self.ipc.inject_signal(node_id, s_u16, info)
         else {
             return;
         };
-        let Some(s_idx) = self.shard_index(node_id, s_u16) else {
+        let Some(s_idx) = self.shard_index(node_id, w_shard) else {
             return;
         };
         let res_opt = {
@@ -1309,7 +1310,7 @@ impl<'a> SimEngine<'a> {
             self.schedule_cqe(
                 at_ns.saturating_add(1),
                 node_id,
-                s_u16,
+                w_shard,
                 op_key,
                 res,
                 CompletionFlags::NONE,

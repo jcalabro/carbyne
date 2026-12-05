@@ -544,7 +544,8 @@
         <li><a href="#roadmap">13. Detailed Implementation Plan</a></li>
         <li><a href="#ms-p5"><span>&nbsp;&nbsp;P5 · Core RT &amp; SimEngine</span> <span class="badge badge-good">DONE</span></a></li>
         <li><a href="#ms-p6"><span>&nbsp;&nbsp;P6 · Multi-Core Shards</span> <span class="badge badge-good">DONE · 6.1–6.3</span></a></li>
-        <li><a href="#ms-p7"><span>&nbsp;&nbsp;P7–P8 · OS &amp; Flagships</span> <span class="badge badge-info">NEXT · 8.1–8.2</span></a></li>
+        <li><a href="#ms-p7"><span>&nbsp;&nbsp;P7 · Non-Linux OS</span> <span class="badge badge-mid">DEFERRED</span></a></li>
+        <li><a href="#ms-p8"><span>&nbsp;&nbsp;P8 · Signals &amp; Flagships</span> <span class="badge badge-good">DONE · 8.1–8.2</span></a></li>
         <li><a href="#testing-proofs">14. Prod &amp; Sim Ironclad Proofs</a></li>
         <li><a href="#decisions">15. Settled Design Decisions</a></li>
         <li><a href="#references">16. External Sources &amp; Citations</a></li>
@@ -2339,30 +2340,52 @@ async fn handle_rpc_conn&lt;'a&gt;(
         </div>
       </article>
 
-      <h3 id="ms-p7">Phases 7 &amp; 8 — Cross-Platform Expansion &amp; Production Flagship Systems</h3>
+      <h3 id="ms-p7">Phase 7 — Cross-Platform Expansion (Deferred Beyond Linux Goal)</h3>
 
       <article class="phase-step">
         <div class="phase-step-head">
-          <h3 style="margin:0;">Milestones 7.1–7.3 (OS Portability) &amp; 8.1–8.2 (Signals, Processes &amp; Reference Engines)</h3>
-          <span class="badge badge-mid">src/sys/{wasm,macos,windows}/ · src/signal/ · src/process/ · tests/e2e_*</span>
+          <h3 style="margin:0;">Milestones 7.1–7.3 (OS Portability — Planned / Deferred)</h3>
+          <span class="badge badge-mid">PLANNED · src/sys/{wasm,macos,windows}/</span>
         </div>
         <div class="ms-cols">
           <div>
-            <h4>What We Are Building &amp; Why</h4>
+            <h4>What Will Be Built Later</h4>
             <ul>
               <li><strong>7.1 <code>wasm32</code> Backend:</strong> Linear-memory <code>MemoryMap</code> + WASI 0.3 completion bridge; verifies <code>SimCluster</code> runs natively inside Wasmtime &amp; browser engines.</li>
               <li><strong>7.2 <code>macOS</code> (<code>aarch64-apple-darwin</code>):</strong> Links solely <code>libSystem.B.dylib</code>; uses <code>mach_vm_map</code>, <code>mach_continuous_time</code>, <code>kqueue</code> (<code>kevent64</code> + <code>EVFILT_USER</code> wakeups) for net/timers, and bounded per-device SPSC workers using <code>F_NOCACHE</code> + <code>F_FULLFSYNC</code> so APFS cache misses never stall shard reactors.</li>
               <li><strong>7.3 <code>Windows</code> (<code>x86_64</code> &amp; <code>aarch64</code>):</strong> Zero-CRT PE linking <code>ntdll.dll</code> / <code>kernel32.dll</code>; uses <code>VirtualAlloc2</code> guard-page placeholders, <code>IoRing</code> for batched file storage, and <code>IOCP</code> / Winsock <code>RIO</code> (<code>GetQueuedCompletionStatusEx</code> + <code>PostQueuedCompletionStatus</code>) for networking and shard wakeups.</li>
-              <li><strong>8.1 Signals, <code>pidfd</code> Subprocesses &amp; CLI:</strong> Masked synchronous <code>signalfd</code> CQEs, race-free <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> child management, and zero-alloc CLI flag parser.</li>
-              <li><strong>8.2 Flagship Dogfood Systems:</strong> (1) Multi-core sharded RPC server + HTTP/wire client, and (2) Replicated crash-safe WAL + deterministic state machine.</li>
             </ul>
           </div>
           <div class="exit-box">
-            <h4>Phases 7 &amp; 8 Exit Criteria</h4>
+            <h4>Phase 7 Exit Criteria (Deferred)</h4>
             <ul class="exit-list">
-              <li><strong>Cross-OS Conformance Parity:</strong> Identical application test suite passes unmodified across Linux, macOS, Windows, Wasmtime, and <code>SimEngine</code>.</li>
-              <li><strong>1,000,000-Seed Flagship Swarm Campaign:</strong> Replicated WAL + sharded RPC engine survives 1M Swarm DST seeds (simultaneous partitions, crashes, torn writes, bitrot, slow shards) with zero safety violations and 100% post-heal convergence.</li>
-              <li><strong>Production Soak &amp; Tail-Latency Signoff:</strong> Multi-hour hardware soak on multi-core NVMe + loopback/NIC traffic incurs <code>0</code> page faults, <code>0</code> leaked leases/fds, and flat P99.9 latency verified under <code>microscope</code>.</li>
+              <li><strong>[DEFERRED] Cross-OS Conformance Parity:</strong> Identical application test suite passes unmodified across macOS, Windows, and Wasmtime alongside Linux and <code>SimEngine</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <h3 id="ms-p8">Phase 8 — Signals, Subprocesses, Zero-Alloc CLI &amp; Production Flagship Systems (Complete)</h3>
+
+      <article class="phase-step">
+        <div class="phase-step-head">
+          <h3 style="margin:0;">Milestones 8.1–8.2 (Signals, <code>pidfd</code> Subprocesses, CLI &amp; Flagship Replicated Engines)</h3>
+          <span class="badge badge-good">DONE · src/{signal,process,cli}/ · src/sim/{ipc,flagship}.rs · tests/e2e_*</span>
+        </div>
+        <div class="ms-cols">
+          <div>
+            <h4>What Was Built &amp; Hardened</h4>
+            <ul>
+              <li><strong>8.1 Signals, <code>pidfd</code> Subprocesses, Zero-Alloc CLI &amp; <code>SimIpc</code>:</strong> Masked synchronous <code>SignalCap</code> over <code>signalfd4</code> CQEs (batch <code>recv_batch</code> + <code>recv_one</code>), capability-oriented <code>ProcessCommand</code> / <code>ChildProcess</code> via <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> + async 2-byte <code>O_CLOEXEC</code> status pipe (with RAII cancellation cleanup, non-blocking reap on drop, and env override deduplication), zero-alloc table-driven <code>rcore::cli</code> + <code>rcore_sim</code> runner, and deterministic <code>SimIpc</code> (standard-signal coalescing, lowest-<code>signo</code> dequeue, cross-shard signal wakeups, and virtual pipes/processes).</li>
+              <li><strong>8.2 Flagship Replicated WAL, State Machine &amp; Dual-Protocol Sharded RPC:</strong> <code>512 B</code> sector-aligned <code>WalRecord</code> + <code>ShardWalEngine</code> (hash-chained sectors, torn-tail truncation vs. mid-log corruption detection, atomic multi-sector streaming checkpoints written before WAL compaction, durable <code>current_term</code> &amp; deduplication table, conflicting follower uncommitted suffix truncation), deterministic <code>KvStateMachine</code>, and dual-protocol <code>40 B</code> binary <code>RRPC</code> (full 64-bit <code>term</code>) + strict RFC-hardened <code>HTTP/1.1</code> stream codec &amp; zero-copy <code>ForeignIoBuf</code> cross-shard router.</li>
+            </ul>
+          </div>
+          <div class="exit-box">
+            <h4>Phase 8 Exit Criteria (Verified)</h4>
+            <ul class="exit-list">
+              <li><strong>[DONE] 1,000,000-Seed Flagship Swarm DST Campaign:</strong> <code>rcore_sim --flagship --seeds 1000000 --canary-every 1000 --threads 24 --chaos-ms 15 --seed 0x51a0202600000001</code> passed 100% in <code>102.0s</code> across <code>1,000</code> Dual-Arena ASLR canaries, <code>19,085,703</code> linearizable committed ops, <code>1,046,527,402</code> discrete events, and <code>253,317,957</code> injected network/storage/crash/bitrot/clock faults (<code>digest=0x28f9676a3b4e9ffd</code>, <code>0</code> safety violations, 100% post-heal convergence).</li>
+              <li><strong>[DONE] Multi-Core Hardware Soak, Tail-Latency &amp; <code>microscope</code> Signoff:</strong> Multi-core Linux <code>ShardedRuntime</code> Flagship Service (3 <code>SchedGroup</code>s + <code>DiskSchedConfig</code> + periodic background checkpointing + <code>SignalCap</code> graceful <code>Gate</code> drain + real disk <code>200 B</code> torn-tail recovery) incurs <code>0</code> minor &amp; <code>0</code> major steady-state page faults, <code>0</code> leaked leases/fds, <code>3.67</code> IPC under <code>microscope</code> (pure <code>io_uring_enter</code> registered ring slot <code>0</code>, zero <code>libc</code>/<code>brk</code>), and <code>7.86 &mu;s</code> P50 / <code>12.39 &mu;s</code> P99 Wire + <code>8.16 &mu;s</code> P50 / <code>9.99 &mu;s</code> P99 HTTP cross-shard RPC latency.</li>
+              <li><strong>[DONE] Stopping Point #5 Adversarial Code Review:</strong> Audited read-only with Claude Opus 5.5; zero memory-safety defects across all <code>unsafe</code> assembly/syscall blocks, and all high-impact recovery, replication fencing, IPC, and process-cleanup findings implemented and regression-tested across Miri (SB+TB) and 33/33 QEMU checks.</li>
             </ul>
           </div>
         </div>

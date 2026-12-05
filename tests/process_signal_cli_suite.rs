@@ -61,6 +61,7 @@ fn fail(code: i32, msg: &[u8]) -> ! {
 // ============================================================================
 
 #[cfg(not(miri))]
+#[allow(clippy::too_many_lines)]
 fn run_child_mode(mode: &[u8], args: ProcessArgs) -> i32 {
     if mode == b"exit-42" {
         return 42;
@@ -115,6 +116,54 @@ fn run_child_mode(mode: &[u8], args: ProcessArgs) -> i32 {
             return 97;
         }
         return 7;
+    }
+    if mode == b"env-override-parent" {
+        // Intermediate child with controlled 2-key env (`RCORE_OVERRIDE=from_parent`, `RCORE_BASE=keep_me`)
+        // that spawns `env-override-leaf` using BOTH `inherit_env_from(args)` and `with_env(...)`.
+        let Ok(mut map) =
+            MemoryMap::with_config(256 * 1024, MapConfig::for_page_size(args.page_size()))
+        else {
+            return 101;
+        };
+        let mut scratch = map.arena();
+        let leaf_argv: &[&[u8]] = &[b"rcore_child", b"--child-mode", b"env-override-leaf"];
+        let overrides: &[&[u8]] = &[b"RCORE_OVERRIDE=from_child"];
+        let cmd = ProcessCommand::new(ExecutableSpec::Path(b"/proc/self/exe"), leaf_argv)
+            .with_env(overrides)
+            .inherit_env_from(args)
+            .stdin(StdioSpec::Null)
+            .stdout(StdioSpec::Null)
+            .stderr(StdioSpec::Null);
+        let Ok(mut spawned) = cmd.spawn_in(&mut scratch) else {
+            return 102;
+        };
+        loop {
+            match spawned.child.try_wait() {
+                Ok(Some(ExitStatus::Exited(c))) => return c,
+                Ok(Some(_)) | Err(_) => return 103,
+                Ok(None) => core::hint::spin_loop(),
+            }
+        }
+    }
+    if mode == b"env-override-leaf" {
+        let mut ov_matches = 0usize;
+        let mut saw_child_val = false;
+        let mut saw_base = false;
+        for entry in args.envs() {
+            if entry.key() == b"RCORE_OVERRIDE" {
+                ov_matches += 1;
+                if entry.value() == Some(&b"from_child"[..]) {
+                    saw_child_val = true;
+                }
+            } else if entry.key() == b"RCORE_BASE" && entry.value() == Some(&b"keep_me"[..]) {
+                saw_base = true;
+            }
+        }
+        return if ov_matches == 1 && saw_child_val && saw_base {
+            9
+        } else {
+            104
+        };
     }
     if mode == b"hang" {
         // Verify child inherited an unblocked signal mask (`SIGTERM` unblocked!) even when parent
@@ -383,12 +432,18 @@ fn verify_simulated_signals_processes_and_pipes() {
         .alloc_val(Cell::new(false))
         .unwrap_or_else(|_| fail(40, b"alloc done_ok failed"));
 
-    // Spawn pipe writer task: writes 2 chunks then closes `pipe_tx` via `ctx.close_raw`!
+    // Spawn pipe writer task: tests 0-byte write (no false EOF), 2 chunks, then `pipe_tx.close(ctx)`.
     if sim
         .spawn_on(0, ShardId::ZERO, async move {
             let Some(mut wbuf) = pool.acquire_one() else {
                 fail(41, b"pool.acquire_one writer failed");
             };
+            wbuf.clear();
+            let (r0, wb0) = pipe_tx.write_all(ctx, wbuf, None).await;
+            wbuf = wb0;
+            if r0.is_err() {
+                fail(41, b"virtual pipe 0-byte write_all failed");
+            }
             let _ = wbuf.put_slice(b"hello_virtual_");
             let (r1, wb1) = pipe_tx.write_all(ctx, wbuf, None).await;
             wbuf = wb1;
@@ -402,7 +457,7 @@ fn verify_simulated_signals_processes_and_pipes() {
             if r2.is_err() {
                 fail(43, b"virtual pipe write 2 failed");
             }
-            let _ = ctx.close_raw(pipe_tx.into_raw(), None).await;
+            let _ = pipe_tx.close(ctx).await;
         })
         .is_err()
     {
@@ -470,7 +525,7 @@ fn verify_simulated_signals_processes_and_pipes() {
             if eof_res != Ok(23) || collected.as_bytes() != b"hello_virtual_pipe_eof!" {
                 fail(49, b"virtual PipeReadCap::read_until_eof mismatch");
             }
-            let _ = ctx.close_raw(pipe_rx.into_raw(), None).await;
+            let _ = pipe_rx.close(ctx).await;
 
             // 4. `vchild_ok.wait` with short deadline must return `Err(Errno::ETIMEDOUT)`:
             let c_dl = Deadline::at(
@@ -489,7 +544,7 @@ fn verify_simulated_signals_processes_and_pipes() {
                 fail(52, b"vchild_sig ExitStatus mismatch");
             }
 
-            let _ = ctx.close_raw(sig_cap.into_raw(), None).await;
+            let _ = sig_cap.close(ctx).await;
             let _ = ctx.close_raw(vchild_ok.raw_pidfd(), None).await;
             let _ = ctx.close_raw(vchild_sig.raw_pidfd(), None).await;
             done_ok.set(true);
@@ -499,12 +554,14 @@ fn verify_simulated_signals_processes_and_pipes() {
         fail(53, b"spawn coordinator failed");
     }
 
-    // Queue 4 signals BEFORE first poll (1 unmasked `SIGUSR2` ignored!) so `recv_batch` reaps all 3 in 1 CQE:
+    // Queue signals in reverse signo order + duplicate standard `SIGUSR1` + unmasked `SIGUSR2` ->
+    // `SimIpc` coalesces the duplicate `SIGUSR1` and dequeues lowest `signo` first (`SIGINT`, `SIGUSR1`, `SIGTERM`):
     for (sig, pid) in [
-        (Signal::SIGINT, 1001),
-        (Signal::SIGUSR2, 9999), // Not in `mask` -> filtered out!
-        (Signal::SIGUSR1, 4242),
         (Signal::SIGTERM, 1003),
+        (Signal::SIGUSR2, 9999),
+        (Signal::SIGUSR1, 4242),
+        (Signal::SIGUSR1, 8888),
+        (Signal::SIGINT, 1001),
     ] {
         sim.inject_signal(
             0,
@@ -597,10 +654,12 @@ fn verify_live_linux_signals_and_processes_tier(
     let _ = reactor.register_io_pool(pool);
     let ctx = reactor.ctx();
 
-    // 1. Live `SignalCap::open_masked` (`SIGUSR1 | SIGUSR2`):
+    // 1. Live `SignalCap::open_masked` (`SIGUSR1 | SIGUSR2 | SIGTERM`, also blocking `SIGTERM`
+    // on the parent so Test D verifies child sigmask reset):
     let Ok(sig_mask) = SignalSet::empty()
         .with(Signal::SIGUSR1)
         .and_then(|s| s.with(Signal::SIGUSR2))
+        .and_then(|s| s.with(Signal::SIGTERM))
     else {
         fail(65, b"SignalSet build failed");
     };
@@ -825,6 +884,44 @@ fn verify_live_linux_signals_and_processes_tier(
         if env_child.child.wait(ctx, None).await != Ok(ExitStatus::Exited(7)) {
             fail(91, b"env-cwd child ExitStatus != Exited(7)");
         }
+
+        // Test C2: `inherit_env_from` + `with_env` key override deduplication:
+        let ov_parent_argv: &[&[u8]] = &[b"rcore_child", b"--child-mode", b"env-override-parent"];
+        let ov_parent_env: &[&[u8]] = &[b"RCORE_OVERRIDE=from_parent", b"RCORE_BASE=keep_me"];
+        let ov_parent_cmd = ProcessCommand::new(ExecutableSpec::Path(self_exe), ov_parent_argv)
+            .with_env(ov_parent_env)
+            .stdin(StdioSpec::Null)
+            .stdout(StdioSpec::Null)
+            .stderr(StdioSpec::Null);
+        let (ov_res, b_ov) = ov_parent_cmd
+            .spawn_async_in(ctx, &mut scratch, buf, None)
+            .await;
+        buf = b_ov;
+        let Ok(mut ov_child) = ov_res else {
+            fail(91, b"spawn_async_in env-override-parent failed");
+        };
+        if ov_child.child.wait(ctx, None).await != Ok(ExitStatus::Exited(9)) {
+            fail(91, b"env-override-parent ExitStatus != Exited(9)");
+        }
+
+        // Test C3: Dropping an unpolled `spawn_async_in` future closes `err_rx`, kills & reaps child,
+        // and returns `IoBuf` to `pool` without leak:
+        {
+            let cancel_argv: &[&[u8]] = &[b"rcore_child", b"--child-mode", b"hang"];
+            let cancel_cmd = ProcessCommand::new(ExecutableSpec::Path(self_exe), cancel_argv)
+                .stdin(StdioSpec::Piped)
+                .stdout(StdioSpec::Null)
+                .stderr(StdioSpec::Null);
+            let unpolled = cancel_cmd.spawn_async_in(ctx, &mut scratch, buf, None);
+            drop(unpolled);
+        }
+        let Some(reacquired) = pool.acquire_one() else {
+            fail(
+                91,
+                b"IoBuf leaked when dropping unpolled spawn_async_in future",
+            );
+        };
+        buf = reacquired;
 
         // Test D: Hang child + `wait` `Deadline` timeout (`ASYNC_CANCEL` on `POLL_ADD`) +
         // `pidfd_send_signal(SIGTERM)` -> `ExitStatus::Signaled(Signal::SIGTERM)`!

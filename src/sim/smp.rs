@@ -617,7 +617,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 };
                 while t_cur != NONE_SLOT {
                     let next = st.pool.get_mut(t_cur as usize).map_or(NONE_SLOT, |slot| {
-                        let _ = slot.value.take();
+                        core::mem::forget(slot.value.take());
                         let n = slot.next;
                         slot.next = st.free_head;
                         n
@@ -627,7 +627,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 }
                 while r_cur != NONE_SLOT {
                     let next = st.pool.get_mut(r_cur as usize).map_or(NONE_SLOT, |slot| {
-                        let _ = slot.value.take();
+                        core::mem::forget(slot.value.take());
                         let n = slot.next;
                         slot.next = st.free_head;
                         n

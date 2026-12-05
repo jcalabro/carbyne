@@ -1190,6 +1190,43 @@ pub fn waitid_pidfd(pidfd: Fd, nohang: bool) -> Result<Option<clone::ChildExitSt
     }
 }
 
+/// Reaps an exited child process by PID (`waitid(P_PID, pid, ..., WEXITED | __WALL)`).
+#[allow(unsafe_code)]
+#[cfg_attr(miri, allow(dead_code))]
+pub(crate) fn reap_pid_blocking(pid: u32) {
+    #[cfg(not(miri))]
+    {
+        const P_PID: usize = 1;
+        const WEXITED: usize = 4;
+        const WALL: usize = 0x4000_0000;
+
+        #[repr(C, align(8))]
+        struct SigInfoBuf([u8; 128]);
+
+        let mut siginfo = SigInfoBuf([0u8; 128]);
+        loop {
+            // SAFETY: `siginfo` is a 128-byte, 8-byte aligned writable `siginfo_t` on stack.
+            let ret = unsafe {
+                arch::syscall_waitid(
+                    P_PID,
+                    pid as usize,
+                    siginfo.0.as_mut_ptr(),
+                    WEXITED | WALL,
+                    core::ptr::null_mut(),
+                )
+            };
+            match decode(ret) {
+                Err(Errno::EINTR) => {}
+                Ok(_) | Err(_) => break,
+            }
+        }
+    }
+    #[cfg(miri)]
+    {
+        let _ = pid;
+    }
+}
+
 /// Low-level child setup & `execveat` parameters passed to [`spawn_execveat_pidfd`].
 #[derive(Clone, Copy)]
 #[cfg_attr(miri, allow(dead_code))]
@@ -1426,6 +1463,7 @@ pub(crate) fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u3
                 Err(err) => {
                     let _ = send_signal_pid(pid_u32, 9);
                     let _ = close_fd(err_rx);
+                    reap_pid_blocking(pid_u32);
                     return Err(err);
                 }
             }

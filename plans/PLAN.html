@@ -568,7 +568,7 @@
         <li><a href="#phase-5"><span>P5 · io_uring &amp; Sim RT</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-6"><span>P6 · Threads &amp; Sync</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-7"><span>P7 · macOS / Win / Wasm</span> <span class="badge badge-plan">DEFERRED</span></a></li>
-        <li><a href="#phase-8"><span>P8 · Signals, Proc &amp; E2E</span> <span class="badge badge-next">NEXT</span></a></li>
+        <li><a href="#phase-8"><span>P8 · Signals, Proc &amp; E2E</span> <span class="badge badge-done">DONE</span></a></li>
       </ul>
       <div class="toc-section">Quality Bar</div>
       <ul>
@@ -598,8 +598,8 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Phases Completed</div>
-          <div class="kpi-value" id="kpi-phases">6 / 9</div>
-          <div class="kpi-note">Layers 0–5 shipped &amp; verified</div>
+          <div class="kpi-value" id="kpi-phases">8 / 9</div>
+          <div class="kpi-note">Linux Layers 0–6 complete; P7 deferred</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Deliverables Tracked</div>
@@ -608,14 +608,14 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Active CI Matrix</div>
-          <div class="kpi-value">60 ELFs · 33 VMs</div>
-          <div class="kpi-note">Miri (SB + TB) + x86_64 &amp; AArch64 QEMU</div>
+          <div class="kpi-value">72 ELFs · 33 VMs</div>
+          <div class="kpi-note">Miri (SB + TB) + x86_64 &amp; AArch64 QEMU + 1M DST</div>
         </div>
       </div>
 
       <div class="progress-bar-wrap">
         <div class="progress-header">
-          <span><strong>Roadmap Completion</strong> (Phases 0–5 complete; Phase 6 next)</span>
+          <span><strong>Roadmap Completion</strong> (Phases 0–6 &amp; 8 Linux complete; Phase 7 non-Linux deferred)</span>
           <span id="progress-label" style="font-family: var(--font-mono);">—</span>
         </div>
         <div class="progress-track">
@@ -1199,12 +1199,12 @@
       </article>
 
       <!-- ==================== PHASE 8 ==================== -->
-      <article class="phase-card" id="phase-8" data-status="next">
+      <article class="phase-card" id="phase-8" data-status="done">
         <div class="phase-head">
           <h3 class="phase-title">Phase 8 — Signals, Child Processes, CLI Ergonomics &amp; Reference Workloads</h3>
           <div class="phase-meta">
-            <span>src/signal/ · src/process/ · src/cli/ · tests/e2e_*</span>
-            <span class="badge badge-next">NEXT UP</span>
+            <span>src/signal/ · src/process/ · src/cli/ · src/sim/{ipc,flagship}.rs · tests/e2e_*</span>
+            <span class="badge badge-done">COMPLETE</span>
           </div>
         </div>
         <div class="phase-cols">
@@ -1218,20 +1218,20 @@
             </p>
             <h4>Concrete Design &amp; Invariants</h4>
             <ul>
-              <li><strong>Deterministic Signal Delivery:</strong> Mask async POSIX signals at thread startup (<code>rt_sigprocmask</code>) and consume them synchronously as ordinary completion events via <code>signalfd</code> + <code>io_uring</code>—eliminating async-signal-safety hazards completely.</li>
-              <li><strong>Capability Process Management:</strong> Spawn child processes via <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> and await exit via <code>pidfd</code> completions on the I/O ring (zero global <code>SIGCHLD</code> races).</li>
-              <li><strong>Zero-Alloc CLI Flag Parser:</strong> Explicit, table/iterator-driven argument parser built directly on <code>ProcessArgs</code> (zero proc-macros, zero heap).</li>
-              <li><strong>Reference Flagship Workloads:</strong> (1) A deterministic replicated write-ahead log / state machine tested under 100,000+ swarm-simulation crash &amp; partition seeds, and (2) a zero-fault <code>io_uring</code> RPC server benchmarked with <code>microscope</code> and PMU counters.</li>
+              <li><strong>Deterministic Signal Delivery:</strong> Mask async POSIX signals at thread startup (<code>rt_sigprocmask</code>) and consume them synchronously as ordinary completion events via <code>signalfd4</code> + <code>io_uring</code> (and coalesced virtual <code>SimIpc</code> signals)—eliminating async-signal-safety hazards completely.</li>
+              <li><strong>Capability Process Management:</strong> Spawn child processes via <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> + async 2-byte <code>O_CLOEXEC</code> status pipe and await exit via <code>pidfd</code> completions on the I/O ring (zero global <code>SIGCHLD</code> races, RAII cancellation cleanup).</li>
+              <li><strong>Zero-Alloc CLI Flag Parser:</strong> Explicit, table/iterator-driven argument parser built directly on <code>ProcessArgs</code> (zero proc-macros, zero heap), driving the single-seed &amp; multi-threaded <code>rcore_sim</code> simulator binary.</li>
+              <li><strong>Reference Flagship Workloads:</strong> (1) Sector-aligned crash-safe replicated WAL + deterministic <code>KvStateMachine</code> passing a <strong>1,000,000-seed Swarm DST campaign</strong> (<code>1,000</code> ASLR canaries, <code>19.09M</code> ops, <code>1.05B</code> events, <code>253.3M</code> faults, <code>0</code> violations), and (2) zero-page-fault multi-core <code>ShardedRuntime</code> <code>RRPC</code> + <code>HTTP/1.1</code> server (<code>7.86 &mu;s</code> Wire P50, <code>8.16 &mu;s</code> HTTP P50, <code>9.99 &mu;s</code> HTTP P99, <code>3.67</code> IPC under <code>microscope</code>).</li>
             </ul>
           </div>
           <div>
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
-              <li><span class="tick tick-todo">TODO</span><span>Masked synchronous signal handling via <code>signalfd</code> / completion ring</span></li>
-              <li><span class="tick tick-todo">TODO</span><span><code>pidfd</code>-based child process spawn, stdio pipe leasing, &amp; async wait</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Zero-allocation CLI flag/option parser over <code>ProcessArgs</code></span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Reference crash-safe WAL + state machine passing 100k-seed swarm simulation</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Reference zero-page-fault <code>io_uring</code> network server + end-to-end latency report</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Masked synchronous signal handling via <code>SignalCap</code> (<code>signalfd4</code> / <code>SimIpc</code> completion ring)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>pidfd</code>-based <code>ProcessCommand</code> / <code>ChildProcess</code> spawn, stdio pipe leasing, &amp; async wait</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Zero-allocation <code>rcore::cli</code> flag/option parser over <code>ProcessArgs</code> + <code>rcore_sim</code> CLI</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Reference crash-safe replicated WAL + <code>KvStateMachine</code> passing <strong>1,000,000-seed</strong> Swarm DST (<code>digest=0x28f9676a3b4e9ffd</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Reference zero-page-fault multi-core <code>ShardedRuntime</code> <code>RRPC</code>/<code>HTTP/1.1</code> server (<code>7.86 &mu;s</code> P50, <code>3.67</code> IPC under <code>microscope</code>)</span></li>
             </ul>
           </div>
         </div>

@@ -7,7 +7,7 @@ use crate::rand::{Rng, Seed};
 
 use super::fault::{FaultFilter, FaultKind, SwarmProfile, Watermarks};
 
-type WorkerResult = Result<(u32, u64, Watermarks), SwarmFailure>;
+type WorkerResult = Result<(u32, u64, Watermarks), (u32, SwarmFailure)>;
 
 /// Maps an anonymous simulation `MemoryMap` aligned to 64 KiB (compatible with both 4K and 64K OS pages).
 pub fn map_sim_memory(bytes: usize) -> Result<MemoryMap, AllocError> {
@@ -291,23 +291,32 @@ impl SwarmRunner {
 
         let next_idx = AtomicU32::new(0);
         let aborted = AtomicBool::new(false);
+        let first_fail_idx = AtomicU32::new(u32::MAX);
         let run_ref = &run_one;
         let next_ref = &next_idx;
         let abort_ref = &aborted;
+        let fail_idx_ref = &first_fail_idx;
 
-        let worker_body = move || -> Result<(u32, u64, Watermarks), SwarmFailure> {
+        let fail_setup = |err: SwarmFailure| -> (u32, SwarmFailure) {
+            abort_ref.store(true, Ordering::Release);
+            let _ = fail_idx_ref.fetch_min(0, Ordering::AcqRel);
+            (0, err)
+        };
+
+        let worker_body = move || -> WorkerResult {
             let map_bytes = cfg.arena_bytes.max(65_536);
             let canary_extra = 8_192usize;
-            let mut primary_map = map_sim_memory(map_bytes).map_err(SwarmFailure::Alloc)?;
+            let mut primary_map =
+                map_sim_memory(map_bytes).map_err(|e| fail_setup(SwarmFailure::Alloc(e)))?;
             let mut scratch = primary_map
                 .arena()
                 .carve_scratch(map_bytes, Align::PAGE_4K)
-                .map_err(SwarmFailure::Alloc)?;
+                .map_err(|e| fail_setup(SwarmFailure::Alloc(e)))?;
 
             let mut canary_map = if cfg.aslr_canary_every > 0 {
                 Some(
                     map_sim_memory(map_bytes.saturating_add(canary_extra))
-                        .map_err(SwarmFailure::Alloc)?,
+                        .map_err(|e| fail_setup(SwarmFailure::Alloc(e)))?,
                 )
             } else {
                 None
@@ -316,11 +325,11 @@ impl SwarmRunner {
                 let mut carena = cmap.arena();
                 let _ = carena
                     .split(4_096, Align::PAGE_4K)
-                    .map_err(SwarmFailure::Alloc)?;
+                    .map_err(|e| fail_setup(SwarmFailure::Alloc(e)))?;
                 Some(
                     carena
                         .carve_scratch(map_bytes.saturating_add(4_096), Align::PAGE_4K)
-                        .map_err(SwarmFailure::Alloc)?,
+                        .map_err(|e| fail_setup(SwarmFailure::Alloc(e)))?,
                 )
             } else {
                 None
@@ -332,16 +341,13 @@ impl SwarmRunner {
             let batch_stride = 32u32;
 
             loop {
-                if abort_ref.load(Ordering::Relaxed) {
-                    break;
-                }
                 let base = next_ref.fetch_add(batch_stride, Ordering::Relaxed);
-                if base >= cfg.seed_count {
+                if base >= cfg.seed_count || base >= fail_idx_ref.load(Ordering::Acquire) {
                     break;
                 }
                 let end = base.saturating_add(batch_stride).min(cfg.seed_count);
                 for idx in base..end {
-                    if abort_ref.load(Ordering::Relaxed) {
+                    if idx >= fail_idx_ref.load(Ordering::Acquire) {
                         break;
                     }
                     let seed = if idx == 0 {
@@ -357,8 +363,9 @@ impl SwarmRunner {
                         match run_ref(&mut scope_a, seed, profile, None) {
                             Ok(r) => r,
                             Err(e) => {
-                                abort_ref.store(true, Ordering::Relaxed);
-                                return Err(e);
+                                let _ = fail_idx_ref.fetch_min(idx, Ordering::AcqRel);
+                                abort_ref.store(true, Ordering::Release);
+                                return Err((idx, e));
                             }
                         }
                     };
@@ -368,25 +375,32 @@ impl SwarmRunner {
                     if check_canary && let Some(ref mut cscratch) = canary_scratch {
                         local_canaries = local_canaries.saturating_add(1);
                         let mut scope_b = cscratch.scope();
-                        let _ = scope_b
-                            .split(192, Align::CACHE_LINE)
-                            .map_err(SwarmFailure::Alloc)?;
+                        let _ = scope_b.split(192, Align::CACHE_LINE).map_err(|e| {
+                            let _ = fail_idx_ref.fetch_min(idx, Ordering::AcqRel);
+                            abort_ref.store(true, Ordering::Release);
+                            (idx, SwarmFailure::Alloc(e))
+                        })?;
                         let res_b = match run_ref(&mut scope_b, seed, profile, None) {
                             Ok(r) => r,
                             Err(e) => {
-                                abort_ref.store(true, Ordering::Relaxed);
-                                return Err(e);
+                                let _ = fail_idx_ref.fetch_min(idx, Ordering::AcqRel);
+                                abort_ref.store(true, Ordering::Release);
+                                return Err((idx, e));
                             }
                         };
                         if seed_out.digest != res_b.digest
                             || seed_out.trace_digest != res_b.trace_digest
                         {
-                            abort_ref.store(true, Ordering::Relaxed);
-                            return Err(SwarmFailure::AslrDeterminismLeak {
-                                seed,
-                                digest_a: seed_out.digest ^ seed_out.trace_digest,
-                                digest_b: res_b.digest ^ res_b.trace_digest,
-                            });
+                            let _ = fail_idx_ref.fetch_min(idx, Ordering::AcqRel);
+                            abort_ref.store(true, Ordering::Release);
+                            return Err((
+                                idx,
+                                SwarmFailure::AslrDeterminismLeak {
+                                    seed,
+                                    digest_a: seed_out.digest ^ seed_out.trace_digest,
+                                    digest_b: res_b.digest ^ res_b.trace_digest,
+                                },
+                            ));
                         }
                     }
 
@@ -396,6 +410,11 @@ impl SwarmRunner {
                         seed_out.digest,
                         seed_out.trace_digest,
                     ));
+                }
+                if abort_ref.load(Ordering::Acquire)
+                    && next_ref.load(Ordering::Relaxed) >= fail_idx_ref.load(Ordering::Acquire)
+                {
+                    break;
                 }
             }
 
@@ -418,23 +437,32 @@ impl SwarmRunner {
                 let Some(st_ref) = st_opt.as_mut() else {
                     continue;
                 };
-                let h = s
-                    .spawn(st_ref, ThreadConfig::new(), worker_body)
-                    .map_err(|_| SwarmFailure::Alloc(AllocError::OutOfMemory))?;
-                if let Some(dst) = handles.get_mut(i) {
-                    *dst = Some(h);
+                if let Ok(h) = s.spawn(st_ref, ThreadConfig::new(), worker_body) {
+                    if let Some(dst) = handles.get_mut(i) {
+                        *dst = Some(h);
+                    }
+                } else {
+                    let _ = fail_idx_ref.fetch_min(0, Ordering::AcqRel);
+                    abort_ref.store(true, Ordering::Release);
+                    return Err(SwarmFailure::Alloc(AllocError::OutOfMemory));
                 }
             }
 
             let main_res = worker_body();
-            let mut first_err: Option<SwarmFailure> = None;
+            let mut best_err: Option<(u32, SwarmFailure)> = None;
+            let mut record_err = |cand: (u32, SwarmFailure)| {
+                if best_err.is_none_or(|(cur_idx, _)| cand.0 < cur_idx) {
+                    best_err = Some(cand);
+                }
+            };
+
             match main_res {
                 Ok((c, d, w)) => {
                     total_canaries = total_canaries.saturating_add(c);
                     campaign_digest = campaign_digest.wrapping_add(d);
                     agg_wm.merge(&w);
                 }
-                Err(e) => first_err = Some(e),
+                Err(e) => record_err(e),
             }
 
             for h in handles.into_iter().flatten() {
@@ -444,20 +472,12 @@ impl SwarmRunner {
                         campaign_digest = campaign_digest.wrapping_add(d);
                         agg_wm.merge(&w);
                     }
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(SwarmFailure::Alloc(AllocError::OutOfMemory));
-                        }
-                    }
+                    Ok(Err(e)) => record_err(e),
+                    Err(_) => record_err((0, SwarmFailure::Alloc(AllocError::OutOfMemory))),
                 }
             }
 
-            first_err.map_or(Ok(()), Err)
+            best_err.map_or(Ok(()), |(_, e)| Err(e))
         });
         scope_out?;
 

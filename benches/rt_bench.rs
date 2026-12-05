@@ -284,6 +284,8 @@ fn main(args: ProcessArgs) -> i32 {
     bench_uring_live(args, clock, trials, full, &mut out);
     #[cfg(not(miri))]
     bench_smp_multicore(args, clock, trials, full, &mut out);
+    #[cfg(not(miri))]
+    bench_flagship_sharded_rpc(args, clock, full, &mut out);
     0
 }
 
@@ -1018,4 +1020,379 @@ fn bench_smp_multicore(
             b" ns/op",
         );
     }
+}
+
+#[cfg(not(miri))]
+#[inline(never)]
+fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out: &mut BenchOut) {
+    use core::cell::RefCell;
+    use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+    use rcore::collections::SlotMap;
+    use rcore::sim::flagship::{
+        DecodePoll, FlagshipClient, FlagshipSmpMsg, KvKey, KvStateMachine, MAX_VAL_LEN,
+        PendingSmpSlot, RpcOp, RpcStatus, StreamAccum, WalOpKind, WalRecord, route_key_hash,
+        try_decode_request_stream,
+    };
+
+    struct BenchShardSlot<'s> {
+        state: KvStateMachine<'s>,
+        pending: SlotMap<'s, PendingSmpSlot<'s>>,
+    }
+
+    let page_size = args.page_size();
+    let probed = TopologyMap::probe().unwrap_or_else(|_| TopologyMap::uniform(2));
+    let n_shards = probed.num_shards().clamp(2, 4);
+    let use_topo = if probed.num_shards() >= n_shards {
+        probed
+    } else {
+        TopologyMap::uniform(n_shards)
+    };
+    let pin = probed.num_shards() >= n_shards;
+
+    let Ok(mut sample_map) =
+        MemoryMap::with_config(512 * 1024, MapConfig::for_page_size(page_size))
+    else {
+        return;
+    };
+    let mut s_arena = sample_map.arena();
+    let num_samples = if full { 512usize } else { 64usize };
+    let Ok(wire_samples) = s_arena.alloc_with(num_samples, |_| AtomicU64::new(0)) else {
+        return;
+    };
+    let Ok(http_samples) = s_arena.alloc_with(num_samples, |_| AtomicU64::new(0)) else {
+        return;
+    };
+    let wire_samples: &_ = wire_samples;
+    let http_samples: &_ = http_samples;
+
+    let scfg = ShardedConfig::with_page_size(page_size, Seed::from_u64(0x8200_B39C))
+        .with_topology(use_topo)
+        .with_max_shards(n_shards)
+        .with_shard_arena_bytes(4 * 1024 * 1024)
+        .with_smp_capacity(128)
+        .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
+        .with_pinning(pin);
+    let Ok(mut maps) = ShardedMaps::new_numa_local(1024 * 1024, &scfg) else {
+        return;
+    };
+
+    let loop_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let Ok((listener, srv_addr)) = rcore::sys::bind_tcp_listener(loop_any, 32, false) else {
+        return;
+    };
+    let RawIoHandle::OsFd(lfd) = listener.into_raw() else {
+        return;
+    };
+    let shared_lfd = AtomicI32::new(lfd.as_raw());
+
+    let _ =
+        ShardedRuntime::run_with_maps::<FlagshipSmpMsg<'_>, (), _>(&mut maps, clock, &scfg, |rt| {
+            let sid = rt.shard_id();
+            let ctx = rt.ctx();
+            let smp = rt.smp();
+            let Some(pool) = rt.io_pool() else {
+                return Err(rcore::Errno::ENOMEM);
+            };
+            let mut sm = KvStateMachine::new_in(rt.arena_mut(), 32, 16, 0x9988_7766)
+                .map_err(|_| rcore::Errno::ENOMEM)?;
+            // Pre-populate deterministic keys across all shards:
+            for idx in 0..8u8 {
+                let name = [b'k', b'0' + idx];
+                if let Some(k) = KvKey::from_slice(&name)
+                    && let Some(rec) = WalRecord::new(
+                        1,
+                        0,
+                        sid.as_u16(),
+                        0,
+                        1,
+                        u64::from(idx) + 1,
+                        WalOpKind::Put,
+                        1,
+                        u64::from(idx) + 1,
+                        0,
+                        k,
+                        b"flagship_bench_value_64b_payload",
+                    )
+                {
+                    let _ = sm.apply(&rec);
+                }
+            }
+            let pending = SlotMap::new_in(rt.arena_mut(), 32).map_err(|_| rcore::Errno::ENOMEM)?;
+            let slot: &_ = rt
+                .alloc_local(RefCell::new(BenchShardSlot { state: sm, pending }))
+                .map_err(|_| rcore::Errno::ENOMEM)?;
+
+            // Spawn cross-shard zero-copy `ForeignIoBuf` router:
+            let _ = rt.spawn(async move {
+                while let Ok((_src, msg)) = smp.recv_any(ctx, None).await {
+                    match msg {
+                        FlagshipSmpMsg::Shutdown => break,
+                        FlagshipSmpMsg::ForwardReq {
+                            origin_shard,
+                            reply_slot,
+                            key,
+                            mut payload_buf,
+                            ..
+                        } => {
+                            payload_buf.clear();
+                            let found = {
+                                let g = slot.borrow();
+                                g.state.get(key.as_bytes()).map(|(v, lsn)| {
+                                    let _ = payload_buf.put_slice(v);
+                                    lsn
+                                })
+                            };
+                            let (st_code, lsn) =
+                                found.map_or((RpcStatus::NotFound, 0), |l| (RpcStatus::Ok, l));
+                            let _ = smp
+                                .send(
+                                    ctx,
+                                    origin_shard,
+                                    FlagshipSmpMsg::ForwardResp {
+                                        reply_slot,
+                                        status: st_code,
+                                        served_shard: sid.as_u16(),
+                                        lsn,
+                                        payload_buf,
+                                    },
+                                    None,
+                                )
+                                .await;
+                        }
+                        FlagshipSmpMsg::ForwardResp {
+                            reply_slot,
+                            status,
+                            served_shard,
+                            lsn,
+                            payload_buf,
+                        } => {
+                            let wk = {
+                                let mut g = slot.borrow_mut();
+                                if let Some(p) = g.pending.get_mut(reply_slot) {
+                                    p.completed = Some((status, served_shard, lsn, payload_buf));
+                                    p.waiter_task
+                                } else {
+                                    smp.return_foreign_buf(payload_buf);
+                                    None
+                                }
+                            };
+                            if let Some(tk) = wk {
+                                let _ = ctx.wake_task_key(tk);
+                            }
+                        }
+                    }
+                }
+            });
+
+            if sid == ShardId::ZERO {
+                let raw_lfd = shared_lfd.swap(-1, Ordering::AcqRel);
+                if raw_lfd < 0 {
+                    return Err(rcore::Errno::EBADF);
+                }
+                let lcap = rcore::io::TcpListenerCap::from_raw(RawIoHandle::OsFd(
+                    rcore::Fd::from_raw(raw_lfd),
+                ));
+                let cli_w = rcore::sys::open_tcp_socket(false)?;
+                let cli_h = rcore::sys::open_tcp_socket(false)?;
+
+                // Acceptor on Shard 0:
+                let _ = rt.spawn(async move {
+                    for _ in 0..2 {
+                        let Ok(conn) = ctx.accept(&lcap, None).await else {
+                            break;
+                        };
+                        let _ = ctx.spawn(async move {
+                            let Some(mut buf) = pool.acquire_one() else {
+                                let _ = ctx.close_raw(conn.into_raw(), None).await;
+                                return;
+                            };
+                            let mut acc = StreamAccum::new();
+                            loop {
+                                while let DecodePoll::Frame { frame, consumed } =
+                                    try_decode_request_stream(acc.as_bytes())
+                                {
+                                    acc.consume(consumed);
+                                    let owner = ctx
+                                        .topology()
+                                        .shard_for_hash(route_key_hash(frame.key.as_bytes()));
+                                    let (st_code, served, lsn) = if owner == ShardId::ZERO {
+                                        buf.clear();
+                                        let f = slot.borrow().state.get(frame.key.as_bytes()).map(
+                                            |(v, l)| {
+                                                let _ = buf.put_slice(v);
+                                                l
+                                            },
+                                        );
+                                        f.map_or((RpcStatus::NotFound, 0u16, 0u64), |l| {
+                                            (RpcStatus::Ok, 0u16, l)
+                                        })
+                                    } else {
+                                        let Ok(rk) =
+                                            slot.borrow_mut().pending.try_insert(PendingSmpSlot {
+                                                waiter_task: ctx.current_task_key(),
+                                                completed: None,
+                                            })
+                                        else {
+                                            break;
+                                        };
+                                        buf.clear();
+                                        let _ = smp
+                                            .send(
+                                                ctx,
+                                                owner,
+                                                FlagshipSmpMsg::ForwardReq {
+                                                    origin_shard: ShardId::ZERO,
+                                                    reply_slot: rk,
+                                                    op: frame.op,
+                                                    client_id: frame.client_id,
+                                                    req_id: frame.req_id,
+                                                    term: 0,
+                                                    lsn: 0,
+                                                    key: frame.key,
+                                                    payload_buf: buf.into_foreign(ShardId::ZERO),
+                                                },
+                                                None,
+                                            )
+                                            .await;
+                                        let (sc, sv, ls, fb) = core::future::poll_fn(|_| {
+                                            let mut g = slot.borrow_mut();
+                                            if let Some(p) = g.pending.get_mut(rk) {
+                                                p.waiter_task = ctx.current_task_key();
+                                                if p.completed.is_some()
+                                                    && let Some(done) = g
+                                                        .pending
+                                                        .remove(rk)
+                                                        .and_then(|x| x.completed)
+                                                {
+                                                    return core::task::Poll::Ready(done);
+                                                }
+                                            }
+                                            core::task::Poll::Pending
+                                        })
+                                        .await;
+                                        let Ok(rb) = fb.try_reclaim_into_pool(pool) else {
+                                            rcore::exit(99);
+                                        };
+                                        buf = rb;
+                                        (sc, sv, ls)
+                                    };
+
+                                    let mut resp = frame;
+                                    resp.status = st_code;
+                                    resp.lsn = lsn;
+                                    let vlen = buf.len().min(MAX_VAL_LEN);
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    {
+                                        resp.val_len = vlen as u16;
+                                    }
+                                    resp.val[..vlen].copy_from_slice(&buf.as_slice()[..vlen]);
+                                    if frame.is_http {
+                                        let _ = resp.encode_http_response(served, &mut buf);
+                                    } else {
+                                        let _ = resp.encode_wire(&mut buf);
+                                    }
+                                    let (sr, b2) = ctx.send_all(&conn, buf, None).await;
+                                    buf = b2;
+                                    if sr.is_err() {
+                                        drop(buf);
+                                        let _ = ctx.close_raw(conn.into_raw(), None).await;
+                                        return;
+                                    }
+                                }
+                                buf.clear();
+                                let (rr, br) = ctx.recv_some(&conn, buf, None).await;
+                                buf = br;
+                                match rr {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let _ = acc.push(&buf.as_slice()[..n]);
+                                    }
+                                }
+                            }
+                            drop(buf);
+                            let _ = ctx.close_raw(conn.into_raw(), None).await;
+                        });
+                    }
+                    let _ = ctx.close_raw(lcap.into_raw(), None).await;
+                });
+
+                // Client benchmark driver (selects a key guaranteed to route to a remote shard != 0!):
+                let _ = rt.spawn(async move {
+                    let mut remote_idx = 0u8;
+                    for idx in 0..8u8 {
+                        let name = [b'k', b'0' + idx];
+                        if ctx.topology().shard_for_hash(route_key_hash(&name)) != ShardId::ZERO {
+                            remote_idx = idx;
+                            break;
+                        }
+                    }
+                    let name = [b'k', b'0' + remote_idx];
+                    let Some(rkey) = KvKey::from_slice(&name) else {
+                        return;
+                    };
+                    let path_bytes = [b'/', b'k', b'v', b'/', b'k', b'0' + remote_idx];
+                    let path_str = core::str::from_utf8(&path_bytes).unwrap_or("/kv/k1");
+
+                    let _ = ctx.connect(&cli_w, srv_addr, None).await;
+                    let _ = ctx.connect(&cli_h, srv_addr, None).await;
+                    let mut wcli = FlagshipClient::new(cli_w, 10);
+                    let mut hcli = FlagshipClient::new(cli_h, 11);
+                    let Some(mut cbuf) = pool.acquire_one() else {
+                        return;
+                    };
+
+                    // Warmup 16 Wire + 16 HTTP cross-shard RPCs:
+                    for _ in 0..16 {
+                        let (_, b1) = wcli.call_wire(ctx, cbuf, RpcOp::Get, rkey, b"", None).await;
+                        let (_, b2) = hcli.call_http(ctx, b1, "GET", path_str, b"", None).await;
+                        cbuf = b2;
+                    }
+
+                    for slot_s in wire_samples {
+                        let t0 = clock.now().as_nanos();
+                        let (_, b1) = wcli.call_wire(ctx, cbuf, RpcOp::Get, rkey, b"", None).await;
+                        cbuf = b1;
+                        slot_s.store(clock.now().as_nanos().saturating_sub(t0), Ordering::Relaxed);
+                    }
+                    for slot_s in http_samples {
+                        let t0 = clock.now().as_nanos();
+                        let (_, b1) = hcli.call_http(ctx, cbuf, "GET", path_str, b"", None).await;
+                        cbuf = b1;
+                        slot_s.store(clock.now().as_nanos().saturating_sub(t0), Ordering::Relaxed);
+                    }
+
+                    drop(cbuf);
+                    wcli.close(ctx).await;
+                    hcli.close(ctx).await;
+                    for peer in 1..n_shards {
+                        let _ = smp
+                            .send(ctx, ShardId::new(peer), FlagshipSmpMsg::Shutdown, None)
+                            .await;
+                    }
+                    smp.mesh().request_shutdown();
+                });
+            }
+
+            let _ = rt.run_until_mesh_shutdown()?;
+            Ok(())
+        });
+
+    let mut w_ns = [0u64; 512];
+    let mut h_ns = [0u64; 512];
+    for i in 0..num_samples {
+        w_ns[i] = wire_samples[i].load(Ordering::Relaxed);
+        h_ns[i] = http_samples[i].load(Ordering::Relaxed);
+    }
+    out.print_hist_ps(
+        b"flagship::wire_xshard_get ",
+        &mut w_ns[..num_samples],
+        1000,
+        b" ns/op",
+    );
+    out.print_hist_ps(
+        b"flagship::http_xshard_get ",
+        &mut h_ns[..num_samples],
+        1000,
+        b" ns/op",
+    );
 }

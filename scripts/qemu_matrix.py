@@ -121,11 +121,13 @@ case " $CMDLINE " in
         [ "$(/opt/rcore/uring_torture_suite)" = "uring_torture_suite ok" ]
         [ "$(/opt/rcore/smp_suite)" = "smp_suite ok" ]
         [ "$(/opt/rcore/process_signal_cli_suite)" = "process_signal_cli_suite ok" ]
+        [ "$(/opt/rcore/e2e_flagship_suite)" = "e2e_flagship_suite ok" ]
         ;;
     *)
         [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
         [ "$(/opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
         [ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
+        [ "$(/opt/rcore/e2e_flagship_suite --quick-vm)" = "e2e_flagship_suite ok" ]
         ;;
 esac
 [ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
@@ -155,6 +157,8 @@ OUT="$(
 [ "$(setuidgid 1000:1000 /opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
 OUT="$(setuidgid 1000:1000 /opt/rcore/process_signal_cli_suite --quick-vm)"
 [ "$OUT" = "process_signal_cli_suite ok" ]
+OUT="$(setuidgid 1000:1000 /opt/rcore/e2e_flagship_suite --quick-vm)"
+[ "$OUT" = "e2e_flagship_suite ok" ]
 
 case " $CMDLINE " in
     *" rcore_expect_la57=1 "*)
@@ -214,6 +218,7 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
 [[ "$(/opt/rcore/smp_suite --quick-vm)" == "smp_suite ok" ]]
 [[ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" == "process_signal_cli_suite ok" ]]
+[[ "$(/opt/rcore/e2e_flagship_suite --quick-vm)" == "e2e_flagship_suite ok" ]]
 OUT="$(
     RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
         /opt/rcore/probe_release --expect-arg gnu_arg
@@ -257,6 +262,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
 [ "$(/opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
 [ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
+[ "$(/opt/rcore/e2e_flagship_suite --quick-vm)" = "e2e_flagship_suite ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
         /opt/rcore/probe_release --expect-arg arm_vm_arg
@@ -625,6 +631,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "rt_conformance_suite",
         "smp_suite",
         "process_signal_cli_suite",
+        "e2e_flagship_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -706,6 +713,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "rt_conformance_suite",
         "smp_suite",
         "process_signal_cli_suite",
+        "e2e_flagship_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -752,6 +760,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "rt_conformance_suite",
         "smp_suite",
         "process_signal_cli_suite",
+        "e2e_flagship_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
@@ -886,6 +895,14 @@ def _run_user_arm64_check(
             require_binary(bins.rel_arm64, "process_signal_cli_suite", context="aarch64 release"),
             "process_signal_cli_suite ok",
         ),
+        (
+            require_binary(bins.rel_arm64, "e2e_flagship_suite", context="aarch64 release"),
+            "e2e_flagship_suite ok",
+        ),
+        (
+            require_binary(bins.rel_arm64, "io_suite", context="aarch64 release"),
+            "io_suite ok",
+        ),
     )
     expected_suites = (
         *(
@@ -899,7 +916,6 @@ def _run_user_arm64_check(
                 "collections_suite",
                 "determinism_suite",
                 "domain_suite",
-                "io_suite",
                 "rt_executor_suite",
                 "sim_suite",
             )

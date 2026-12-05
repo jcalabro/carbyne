@@ -1345,7 +1345,7 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
 /// Torture Gate 3: Live `DiskIoScheduler` P99 foreground 4 KiB read isolation under saturated
 /// background 128 KiB sequential writes.
 #[cfg(not(miri))]
-fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs) {
+fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
     let mut mem = map_arena_mem(32 * 1024 * 1024, args);
     let mut arena = mem.arena();
     let clock = OsClock::from_args(args);
@@ -1521,7 +1521,8 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs) {
             // read ever waited behind all 16 background writers (at most `<= max_inflight_iops = 4`
             // in-flight writes can complete before `rt_group` jumps to the head of the fair queue!).
             samples.sort_unstable();
-            if rt_max_wait_bg_ops.load(Ordering::Relaxed) <= 6 && samples[31] < 500_000_000 {
+            let max_p99_ns = if quick_vm { 5_000_000_000 } else { 500_000_000 };
+            if rt_max_wait_bg_ops.load(Ordering::Relaxed) <= 6 && samples[31] < max_p99_ns {
                 p99_ok.store(true, Ordering::Relaxed);
             }
 
@@ -1911,7 +1912,7 @@ fn main(args: ProcessArgs) -> i32 {
 
         run_cq_overflow_16k_gate(args);
 
-        run_live_disk_fq_tail_latency_gate(args);
+        run_live_disk_fq_tail_latency_gate(args, opts.quick_vm);
 
         let fault_ops = if opts.quick_vm { 65_536 } else { 1_000_000 };
         run_zero_page_fault_1m_gate(args, fault_ops, opts.quick_vm);

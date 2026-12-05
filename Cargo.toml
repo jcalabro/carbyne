@@ -86,6 +86,10 @@ harness = false
 name = "process_signal_cli_suite"
 harness = false
 
+[[test]]
+name = "e2e_flagship_suite"
+harness = false
+
 [[bench]]
 name = "alloc_bench"
 harness = false

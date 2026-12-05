@@ -575,8 +575,9 @@ impl<'a> ShardCtx<'a> {
         TaskId::from_u64(self.state.current_task_raw.get())
     }
 
+    #[must_use]
     #[inline]
-    pub(crate) const fn current_task_key(self) -> Option<SlotKey> {
+    pub const fn current_task_key(self) -> Option<SlotKey> {
         SlotKey::from_u64(self.state.current_task_raw.get())
     }
 

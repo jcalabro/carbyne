@@ -96,6 +96,12 @@ impl PipeReadCap {
         h
     }
 
+    /// Asynchronously closes this pipe handle on `ctx`'s completion ring (releasing both OS fds
+    /// and `SimEngine` virtual pipe slots).
+    pub async fn close(self, ctx: ShardCtx<'_>) -> Result<(), Errno> {
+        ctx.close_raw(self.into_raw(), None).await
+    }
+
     /// Reads `1..=buf.capacity()` bytes from this pipe (`Ok(0)` at `EOF` when all writers close).
     pub async fn read_some<'a>(
         &self,
@@ -181,6 +187,12 @@ impl PipeWriteCap {
     ) -> (Result<(), SendAllError>, IoBuf<'a>) {
         ctx.write_stream_all(self.handle, buf, deadline).await
     }
+
+    /// Asynchronously closes this pipe writer on `ctx`'s completion ring, delivering `EOF` to the
+    /// peer reader on both `LinuxUring` and `SimEngine`.
+    pub async fn close(self, ctx: ShardCtx<'_>) -> Result<(), Errno> {
+        ctx.close_raw(self.into_raw(), None).await
+    }
 }
 
 /// Creates a connected `(PipeReadCap, PipeWriteCap)` `O_CLOEXEC` pipe pair.
@@ -209,7 +221,7 @@ pub enum StdioSpec {
 /// Capability-oriented executable target for [`ProcessCommand`].
 #[derive(Debug, Clone, Copy)]
 pub enum ExecutableSpec<'a> {
-    /// Execute an open [`FileCap`] directly via `execveat(fd, "", ..., AT_EMPTY_PATH)` (TOCTOU-proof).
+    /// Execute an open [`FileCap`] directly via `execveat(fd, "", ..., AT_EMPTY_PATH)`.
     File(&'a FileCap),
     /// Execute `path` relative to `dir` via `execveat(dir_fd, path, ..., 0)`.
     AtDir { dir: &'a DirCap, path: &'a [u8] },
@@ -335,16 +347,16 @@ impl<'a> ProcessCommand<'a> {
         }
     }
 
-    /// Sets explicit `"KEY=VALUE"` environment entries (clean-room environment by default!).
+    /// Sets explicit `"KEY=VALUE"` environment entries. When combined with
+    /// [`Self::inherit_env_from`], keys in `envp` override matching inherited keys.
     #[must_use]
     #[inline]
     pub const fn with_env(mut self, envp: &'a [&'a [u8]]) -> Self {
         self.envp = envp;
-        self.inherit_from = None;
         self
     }
 
-    /// Explicitly inherits the parent's startup environment from `args` (no ambient `environ` global!).
+    /// Explicitly inherits the parent's startup environment from `args`.
     #[must_use]
     #[inline]
     pub const fn inherit_env_from(mut self, args: ProcessArgs) -> Self {
@@ -381,7 +393,7 @@ impl<'a> ProcessCommand<'a> {
     }
 
     /// Overrides the signal mask installed in the child before `execveat` (defaults to
-    /// [`SigSet::empty`] so masked reactor signals do not leak into child processes!).
+    /// [`SigSet::empty`] so masked reactor signals do not leak into child processes).
     #[must_use]
     #[inline]
     pub const fn child_sigmask(mut self, mask: SigSet) -> Self {
@@ -416,6 +428,7 @@ impl<'a> ProcessCommand<'a> {
                 Err(Errno::EINTR) => {}
                 Err(err) => {
                     let _ = crate::sys::close_fd(err_rx);
+                    let _ = pending.child.send_signal(Signal::SIGKILL);
                     let _ = pending.child.reap_after_exec_failure_sync();
                     return Err(SpawnError::Os(err));
                 }
@@ -431,8 +444,9 @@ impl<'a> ProcessCommand<'a> {
     }
 
     /// Spawns the child process and reads the 2-byte `O_CLOEXEC` `execveat` status pipe
-    /// **asynchronously** via `ctx` (`io_uring`), never blocking the shard reactor thread even if
-    /// loading the child ELF binary hits cold storage!
+    /// asynchronously via `ctx` (`io_uring`), never blocking the shard reactor thread.
+    /// Dropping the returned future before completion closes the status pipe, sends `SIGKILL`,
+    /// and reaps the child process.
     #[cfg(target_os = "linux")]
     pub fn spawn_async_in<'b>(
         &self,
@@ -441,21 +455,53 @@ impl<'a> ProcessCommand<'a> {
         buf: IoBuf<'b>,
         deadline: Option<Deadline>,
     ) -> impl Future<Output = (Result<SpawnedChild, SpawnError>, IoBuf<'b>)> + use<'b> {
+        struct PendingSpawnGuard {
+            pending: Option<SpawnedChild>,
+            err_rx: Option<Fd>,
+        }
+
+        impl Drop for PendingSpawnGuard {
+            fn drop(&mut self) {
+                if let Some(rx) = self.err_rx.take()
+                    && rx.as_raw() >= 0
+                {
+                    let _ = crate::sys::close_fd(rx);
+                }
+                if let Some(mut p) = self.pending.take() {
+                    let _ = p.child.send_signal(Signal::SIGKILL);
+                    let _ = p.child.reap_after_exec_failure_sync();
+                }
+            }
+        }
+
         let launch_res = if buf.capacity() < 2 {
             Err(SpawnError::Os(Errno::EINVAL))
         } else {
             self.launch_with_status_pipe(scratch)
+                .map(|(pending, err_rx)| PendingSpawnGuard {
+                    pending: Some(pending),
+                    err_rx: Some(err_rx),
+                })
         };
         async move {
-            let (mut pending, err_rx) = match launch_res {
-                Ok(pair) => pair,
+            let mut guard = match launch_res {
+                Ok(g) => g,
                 Err(err) => return (Err(err), buf),
             };
-            let err_cap = PipeReadCap::from_raw(RawIoHandle::OsFd(err_rx));
+            let Some(rx_fd) = guard.err_rx else {
+                return (Err(SpawnError::Os(Errno::EBADF)), buf);
+            };
             let (read_res, out_buf) = ctx
-                .read_stream(err_cap.raw_handle(), buf, 2, deadline)
+                .read_stream(RawIoHandle::OsFd(rx_fd), buf, 2, deadline)
                 .await;
-            drop(err_cap);
+            if let Some(rx) = guard.err_rx.take()
+                && rx.as_raw() >= 0
+            {
+                let _ = crate::sys::close_fd(rx);
+            }
+            let Some(mut pending) = guard.pending.take() else {
+                return (Err(SpawnError::Os(Errno::EBADF)), out_buf);
+            };
             match read_res {
                 Ok(0) => (Ok(pending), out_buf),
                 Ok(n) if n >= 2 => {
@@ -468,6 +514,7 @@ impl<'a> ProcessCommand<'a> {
                     (Err(SpawnError::Os(Errno::from_raw(raw_err))), out_buf)
                 }
                 Ok(_) => {
+                    let _ = pending.child.send_signal(Signal::SIGKILL);
                     let _ = pending.child.wait(ctx, None).await;
                     (Err(SpawnError::Os(Errno::EPROTO)), out_buf)
                 }
@@ -533,9 +580,19 @@ impl<'a> ProcessCommand<'a> {
             let ptrs = scratch.alloc_with(env_count + 1, |_| core::ptr::null::<u8>())?;
             let mut idx = 0usize;
             for entry in p_args.envs() {
-                // `EnvEntry::as_raw_bytes()` originates from the kernel ELF stack (`NUL`-terminated),
-                // or stage a NUL-terminated copy in `scratch` so `NUL` termination is 100% guaranteed!
-                let c = stage_cstr_in(scratch, entry.as_bytes())?;
+                let entry_bytes = entry.as_bytes();
+                let entry_key = entry_bytes
+                    .split(|&b| b == b'=')
+                    .next()
+                    .unwrap_or(entry_bytes);
+                let overridden = self.envp.iter().any(|&ov| {
+                    let ov_key = ov.split(|&b| b == b'=').next().unwrap_or(ov);
+                    ov_key == entry_key
+                });
+                if overridden {
+                    continue;
+                }
+                let c = stage_cstr_in(scratch, entry_bytes)?;
                 if let Some(slot) = ptrs.get_mut(idx) {
                     *slot = c.as_ptr();
                     idx += 1;
@@ -642,7 +699,7 @@ impl<'a> ProcessCommand<'a> {
 
         let spawn_res = crate::sys::spawn_execveat_pidfd(&raw_spec);
 
-        // Close child-only pipe ends and `/dev/null` in the parent immediately!
+        // Close child-only pipe ends and `/dev/null` in the parent immediately.
         drop(child_stdin_pipe);
         drop(child_stdout_pipe);
         drop(child_stderr_pipe);
@@ -691,6 +748,10 @@ impl Drop for ChildProcess {
         if let RawIoHandle::OsFd(fd) = self.pidfd
             && fd.as_raw() >= 0
         {
+            #[cfg(target_os = "linux")]
+            if self.reaped_status.is_none() {
+                let _ = crate::sys::waitid_pidfd(fd, true);
+            }
             let _ = crate::sys::close_fd(fd);
         }
     }
@@ -720,7 +781,7 @@ impl ChildProcess {
         self.pidfd
     }
 
-    /// Sends `sig` to this child via `pidfd_send_signal(2)` (immune to PID wrap/recycling races!).
+    /// Sends `sig` to this child via `pidfd_send_signal(2)`.
     #[cfg(target_os = "linux")]
     pub fn send_signal(&self, sig: Signal) -> Result<(), Errno> {
         let RawIoHandle::OsFd(fd) = self.pidfd else {
@@ -749,7 +810,7 @@ impl ChildProcess {
     }
 
     /// Asynchronously awaits child termination on `ctx`'s completion ring (`IORING_OP_POLL_ADD` on
-    /// `LinuxUring` or virtual process event on `SimEngine`) with optional `deadline` cancellation!
+    /// `LinuxUring` or virtual process event on `SimEngine`) with optional `deadline` cancellation.
     pub async fn wait(
         &mut self,
         ctx: ShardCtx<'_>,

@@ -36,10 +36,8 @@ struct SimSignalSlot {
     generation: u32,
     mask: SignalSet,
     queue: [SignalInfo; MAX_QUEUED_SIGS],
-    q_head: u8,
     q_len: u8,
-    waiter_key: Option<SlotKey>,
-    waiter_max_bytes: u32,
+    waiter: Option<(u16, SlotKey, u32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,10 +102,8 @@ impl<'a> SimIpc<'a> {
             generation: 1,
             mask: SignalSet::empty(),
             queue: [dummy_sig; MAX_QUEUED_SIGS],
-            q_head: 0,
             q_len: 0,
-            waiter_key: None,
-            waiter_max_bytes: 0,
+            waiter: None,
         })?;
         let procs = arena.alloc_with(MAX_SIM_PROCS, |_| SimProcSlot {
             active: false,
@@ -148,7 +144,7 @@ impl<'a> SimIpc<'a> {
 
     const fn bump_gen(&mut self) -> u32 {
         let g = self.next_gen;
-        self.next_gen = if g >= 0x7FFE { 1 } else { g + 1 };
+        self.next_gen = if g == u32::MAX { 1 } else { g + 1 };
         g
     }
 
@@ -173,10 +169,8 @@ impl<'a> SimIpc<'a> {
             slot.shard_id = shard_id;
             slot.generation = generation;
             slot.mask = mask;
-            slot.q_head = 0;
             slot.q_len = 0;
-            slot.waiter_key = None;
-            slot.waiter_max_bytes = 0;
+            slot.waiter = None;
         }
         let id = IPC_HANDLE_TAG | IPC_SUBKIND_SIGNAL | (idx as u32);
         Ok(SignalCap::from_raw(
@@ -185,14 +179,15 @@ impl<'a> SimIpc<'a> {
         ))
     }
 
-    /// Enqueues `info` onto every matching virtual [`SignalCap`] on `(node_id, shard_id)` and
-    /// returns any parked `(shard_id, op_key, max_bytes)` read waiter to fulfill immediately.
+    /// Enqueues `info` onto every matching virtual [`SignalCap`] on `(node_id, shard_id)`
+    /// (coalescing duplicate standard POSIX signals `1..31` like Linux `signalfd`) and returns
+    /// any parked `(slot_idx, waiter_shard, op_key, max_bytes)` read waiter to fulfill immediately.
     pub fn inject_signal(
         &mut self,
         node_id: u16,
         shard_id: u16,
         info: SignalInfo,
-    ) -> Option<(usize, SlotKey, u32)> {
+    ) -> Option<(usize, u16, SlotKey, u32)> {
         let mut wake_out = None;
         for (idx, slot) in self.signals.iter_mut().enumerate() {
             if !slot.active
@@ -202,23 +197,30 @@ impl<'a> SimIpc<'a> {
             {
                 continue;
             }
-            if (slot.q_len as usize) < MAX_QUEUED_SIGS {
-                let pos = ((slot.q_head as usize) + (slot.q_len as usize)) % MAX_QUEUED_SIGS;
-                if let Some(dst) = slot.queue.get_mut(pos) {
-                    *dst = info;
-                    slot.q_len += 1;
-                }
+            let cur_len = slot.q_len as usize;
+            let coalesced = info.signal.as_u8() < 32
+                && slot
+                    .queue
+                    .get(..cur_len)
+                    .is_some_and(|q| q.iter().any(|existing| existing.signal == info.signal));
+            if !coalesced
+                && cur_len < MAX_QUEUED_SIGS
+                && let Some(dst) = slot.queue.get_mut(cur_len)
+            {
+                *dst = info;
+                slot.q_len += 1;
             }
             if wake_out.is_none()
-                && let Some(op_key) = slot.waiter_key.take()
+                && let Some((w_shard, op_key, max_b)) = slot.waiter.take()
             {
-                wake_out = Some((idx, op_key, slot.waiter_max_bytes));
+                wake_out = Some((idx, w_shard, op_key, max_b));
             }
         }
         wake_out
     }
 
-    /// Drains queued `128 B` `signalfd_siginfo` records from signal slot `idx` into `dst_buf`.
+    /// Drains queued `128 B` `signalfd_siginfo` records from signal slot `idx` into `dst_buf`,
+    /// dequeuing lowest signal numbers first (matching Linux `dequeue_signal`).
     #[allow(clippy::cast_possible_truncation)]
     pub fn drain_signal_records(&mut self, idx: usize, dst_buf: &mut [u8]) -> Result<u32, Errno> {
         let Some(slot) = self.signals.get_mut(idx) else {
@@ -233,17 +235,27 @@ impl<'a> SimIpc<'a> {
         }
         let to_pop = (slot.q_len as usize).min(max_recs);
         for i in 0..to_pop {
-            let pos = ((slot.q_head as usize) + i) % MAX_QUEUED_SIGS;
-            if let Some(&info) = slot.queue.get(pos) {
+            let cur_len = slot.q_len as usize;
+            let mut best_pos = 0usize;
+            for j in 1..cur_len {
+                if let (Some(cand), Some(best)) = (slot.queue.get(j), slot.queue.get(best_pos))
+                    && cand.signal.as_u8() < best.signal.as_u8()
+                {
+                    best_pos = j;
+                }
+            }
+            if let Some(&info) = slot.queue.get(best_pos) {
                 let encoded = info.encode_raw();
                 let off = i * SIGNALFD_SIGINFO_BYTES;
                 if let Some(out_slice) = dst_buf.get_mut(off..off + SIGNALFD_SIGINFO_BYTES) {
                     out_slice.copy_from_slice(&encoded);
                 }
             }
+            if best_pos + 1 < cur_len {
+                slot.queue.copy_within((best_pos + 1)..cur_len, best_pos);
+            }
+            slot.q_len = slot.q_len.saturating_sub(1);
         }
-        slot.q_head = ((slot.q_head as usize + to_pop) % MAX_QUEUED_SIGS) as u8;
-        slot.q_len = slot.q_len.saturating_sub(to_pop as u8);
         Ok((to_pop * SIGNALFD_SIGINFO_BYTES) as u32)
     }
 
@@ -391,8 +403,7 @@ impl<'a> SimIpc<'a> {
                             let res = self.drain_signal_records(idx, read_dst);
                             (Some(res), None)
                         } else {
-                            slot.waiter_key = Some(op_key);
-                            slot.waiter_max_bytes = len;
+                            slot.waiter = Some((shard_id, op_key, len));
                             (None, None)
                         }
                     }
@@ -442,8 +453,11 @@ impl<'a> SimIpc<'a> {
                     return (Some(Err(Errno::EPIPE)), None);
                 }
                 let req = (len as usize).min(write_src.len());
+                if req == 0 {
+                    return (Some(Ok(0)), None);
+                }
                 let space = PIPE_BUF_CAP.saturating_sub(slot.len as usize);
-                if space == 0 && req > 0 {
+                if space == 0 {
                     return (Some(Err(Errno::EAGAIN)), None);
                 }
                 let n_write = req.min(space);
@@ -515,7 +529,7 @@ impl<'a> SimIpc<'a> {
                             return (Some(Err(Errno::EBADF)), None);
                         }
                         slot.active = false;
-                        slot.waiter_key = None;
+                        slot.waiter = None;
                         (Some(Ok(0)), None)
                     }
                     IPC_SUBKIND_PROC => {
@@ -572,10 +586,10 @@ impl<'a> SimIpc<'a> {
         for s in self.signals.iter_mut() {
             if s.active
                 && s.node_id == node_id
-                && s.shard_id == shard_id
-                && s.waiter_key == Some(target_key)
+                && s.waiter
+                    .is_some_and(|(sh, k, _)| sh == shard_id && k == target_key)
             {
-                s.waiter_key = None;
+                s.waiter = None;
                 return true;
             }
         }
@@ -604,7 +618,7 @@ impl<'a> SimIpc<'a> {
         for s in self.signals.iter_mut() {
             if s.node_id == node_id {
                 s.active = false;
-                s.waiter_key = None;
+                s.waiter = None;
             }
         }
         for p in self.procs.iter_mut() {

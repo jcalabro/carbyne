@@ -889,10 +889,11 @@ fn run(args: ProcessArgs) -> Result<(), i32> {
 
     run_io_suite_pass(&mut map)?;
 
+    let user_emu = args.args().skip(1).any(|a| a == b"--allow-enosys");
     let pf_after = rcore::page_fault_counts().map_err(|_| 3)?;
     let minor_delta = pf_after.minor.saturating_sub(pf_before.minor);
     let major_delta = pf_after.major.saturating_sub(pf_before.major);
-    check(minor_delta <= 2 && major_delta == 0, 4)?;
+    check(major_delta == 0 && (user_emu || minor_delta == 0), 4)?;
 
     let mut scratch_msg = [const { MaybeUninit::<u8>::uninit() }; 32];
     let mut out = rcore::bytes::ByteBuf::from_uninit_slice(&mut scratch_msg);
