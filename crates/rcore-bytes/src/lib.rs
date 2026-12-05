@@ -18,6 +18,7 @@ mod byte_buf;
 #[forbid(unsafe_code)]
 mod byte_reader;
 mod fixed_str;
+mod inline_str;
 
 pub use byte_buf::{ByteBuf, CStrError};
 #[doc(hidden)]
@@ -27,6 +28,7 @@ pub use byte_buf::{
 };
 pub use byte_reader::ByteReader;
 pub use fixed_str::FixedStr;
+pub use inline_str::InlineStr;
 
 /// Extension methods on [`rcore_alloc::Arena`] for carving bounded byte and string builders.
 pub trait ArenaBytesExt<'a> {

@@ -25,6 +25,8 @@ pub use rcore_bytes as bytes;
 pub use rcore_cli as cli;
 #[cfg(feature = "collections")]
 pub use rcore_collections as collections;
+#[cfg(feature = "hash")]
+pub use rcore_hash as hash;
 #[cfg(feature = "io")]
 pub use rcore_io as io;
 #[cfg(feature = "net")]

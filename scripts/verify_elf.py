@@ -41,6 +41,9 @@ FUNC_HDR_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
 TRAILING_SYM_RE: Final[re.Pattern[str]] = re.compile(r"\s*<[^>]*>$")
 ALLOWED_ISA_SECTION: Final[str] = ".rcore_isa"
 ALLOWED_ISA_SYMBOL_MARKER: Final[str] = "__rcore_isa_"
+# At `-C opt-level=0` (debug builds), rustc does not inline `core::arch::x86*` intrinsic wrappers
+# into `.rcore_isa` callers, leaving out-of-line stubs in `.text`. Release builds inline all of them.
+DEBUG_CORE_ARCH_STUB_RE: Final[re.Pattern[str]] = re.compile(r"4core9core_arch(?:3x86|6x86_64)")
 
 FORBIDDEN_X86_V2PLUS_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:"
@@ -264,7 +267,7 @@ def _verify_cfi_undefined_regs(tools: LlvmTools, binary: Path, arch: Arch) -> No
         )
 
 
-def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path) -> None:
+def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path, *, is_debug: bool) -> None:
     with subprocess.Popen(
         [
             str(tools.objdump),
@@ -306,6 +309,8 @@ def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path) -> None:
                     continue
                 if current_section == ALLOWED_ISA_SECTION:
                     continue
+                if is_debug and DEBUG_CORE_ARCH_STUB_RE.search(current_sym) is not None:
+                    continue
                 line = TRAILING_SYM_RE.sub("", raw_line.rstrip())
                 match = INSN_LINE_RE.match(line)
                 if match is not None and FORBIDDEN_X86_V2PLUS_RE.search(match.group(1)) is not None:
@@ -323,12 +328,12 @@ def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path) -> None:
         raise ScriptError(f"llvm-objdump failed (exit {rc}) on {binary}: {stderr_text}")
 
 
-def verify_binary(tools: LlvmTools, binary: Path, arch: Arch) -> None:
+def verify_binary(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: bool = False) -> None:
     entry_addr = _verify_readobj_invariants(tools, binary, arch)
     _verify_start_sequence(tools, binary, arch, entry_addr)
     _verify_cfi_undefined_regs(tools, binary, arch)
     if arch is Arch.X86_64:
-        _verify_x86_v1_isa_purity(tools, binary)
+        _verify_x86_v1_isa_purity(tools, binary, is_debug=is_debug)
 
 
 BIN_NAMES: Final[tuple[str, ...]] = ("rcore_sim",)
@@ -341,24 +346,40 @@ def verify_suite_binaries(
     release_arm64: Mapping[str, Path],
 ) -> int:
     tools = resolve_llvm_tools()
-    targets: list[tuple[Path, Arch]] = []
+    targets: list[tuple[Path, Arch, bool]] = []
     for suite in (*SUITE_NAMES, *BIN_NAMES):
         if suite in BIN_NAMES and suite not in debug_x86:
             continue
         targets.extend(
             (
-                (require_binary(debug_x86, suite, context=f"debug {X86_TARGET}"), Arch.X86_64),
-                (require_binary(release_x86, suite, context=f"release {X86_TARGET}"), Arch.X86_64),
-                (require_binary(debug_arm64, suite, context=f"debug {ARM64_TARGET}"), Arch.AARCH64),
+                (
+                    require_binary(debug_x86, suite, context=f"debug {X86_TARGET}"),
+                    Arch.X86_64,
+                    True,
+                ),
+                (
+                    require_binary(release_x86, suite, context=f"release {X86_TARGET}"),
+                    Arch.X86_64,
+                    False,
+                ),
+                (
+                    require_binary(debug_arm64, suite, context=f"debug {ARM64_TARGET}"),
+                    Arch.AARCH64,
+                    True,
+                ),
                 (
                     require_binary(release_arm64, suite, context=f"release {ARM64_TARGET}"),
                     Arch.AARCH64,
+                    False,
                 ),
             )
         )
 
     with ThreadPoolExecutor(max_workers=cpu_workers()) as pool:
-        futures = [pool.submit(verify_binary, tools, binary, arch) for binary, arch in targets]
+        futures = [
+            pool.submit(verify_binary, tools, binary, arch, is_debug=is_debug)
+            for binary, arch, is_debug in targets
+        ]
         for future in futures:
             future.result()
 

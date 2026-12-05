@@ -14,11 +14,11 @@ use rcore_alloc::{Align, AllocError, MemoryMap};
 #[cfg(not(miri))]
 use rcore_alloc::{GuardPolicy, HugePagePolicy, MapConfig, PrefaultPolicy};
 use rcore_bytes::ArenaBytesExt;
-use rcore_bytes::{ByteBuf, ByteReader, CStrError};
+use rcore_bytes::{ByteBuf, ByteReader, CStrError, InlineStr};
 use rcore_collections::ArenaCollectionsExt;
 use rcore_collections::{
-    BitSet, CapError, DisjointError, FastBuildHasher, FastHasher, FixedVec, FullError, RingBuf,
-    SlotKey,
+    BitSet, CapError, DisjointError, FastBuildHasher, FastHasher, FixedVec, FullError, InlineVec,
+    RingBuf, SlotKey,
 };
 use rcore_sys::ProcessArgs;
 
@@ -1490,6 +1490,224 @@ fn test_guard_pages_and_zero_faults(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+// =============================================================================
+// 9. InlineVec & InlineStr (stack-owned value types, Drop, ZST, UTF-8, model fuzz)
+// =============================================================================
+fn test_inline_vec_and_str() -> Result<(), i32> {
+    // InlineVec basics, try_insert, remove, swap_remove, retain, into_array
+    let mut vec = InlineVec::<u32, 4>::new();
+    check(
+        vec.is_empty() && vec.capacity() == 4 && vec.remaining() == 4,
+        900,
+    )?;
+    check(vec.pop().is_none() && vec.remove(0).is_none(), 901)?;
+    let _ = vec.try_push(10).map_err(|_| 902)?;
+    let _ = vec.try_push(30).map_err(|_| 903)?;
+    let _ = vec.try_insert(1, 20).map_err(|_| 904)?;
+    let _ = vec.try_insert(3, 40).map_err(|_| 905)?;
+    check(vec.is_full() && vec.as_slice() == [10, 20, 30, 40], 906)?;
+    check(vec.try_push(50) == Err(FullError(50)), 907)?;
+    check(vec.try_insert(0, 50) == Err(FullError(50)), 908)?;
+
+    let v_clone = vec.clone();
+    check(v_clone == vec && v_clone.cmp(&vec) == Ordering::Equal, 909)?;
+
+    let arr = vec.into_array().map_err(|_| 910)?;
+    check(arr == [10, 20, 30, 40], 911)?;
+
+    let mut v2 = InlineVec::from([1u32, 2, 3, 4]);
+    check(v2.swap_remove(1) == Some(2), 912)?;
+    check(v2.as_slice() == [1, 4, 3], 913)?;
+    check(v2.remove(0) == Some(1), 914)?;
+    check(v2.as_slice() == [4, 3], 915)?;
+    v2.retain(|x| *x == 3);
+    check(v2.as_slice() == [3], 916)?;
+    check(v2.into_array().is_err(), 917)?;
+
+    // Batch ops: try_extend_copied, extend_copied, try_extend_zeroed, try_extend_with
+    let mut vb = InlineVec::<u16, 5>::try_from_slice(&[7, 8]).map_err(|_| 918)?;
+    check(vb.try_extend_copied(&[1, 2, 3, 4]) == Err(CapError), 919)?;
+    check(vb.as_slice() == [7, 8], 920)?;
+    check(vb.extend_copied(&[9, 10, 11, 12]) == 3, 921)?;
+    check(vb.as_slice() == [7, 8, 9, 10, 11], 922)?;
+    vb.clear();
+    let zeroed = vb.try_extend_zeroed(3).map_err(|_| 923)?;
+    check(zeroed == [0, 0, 0], 924)?;
+    let written = vb
+        .try_extend_with(2, |i| u16::try_from(i + 5).unwrap_or(0))
+        .map_err(|_| 925)?;
+    check(written == [5, 6] && vb.as_slice() == [0, 0, 0, 5, 6], 926)?;
+
+    // Drop counting + IntoIter partial drop + ZST drop
+    let drops = Cell::new(0usize);
+    {
+        let mut dv = InlineVec::<DropItem<'_>, 4>::new();
+        for id in 1..=4u64 {
+            let _ = dv
+                .try_push(DropItem { drops: &drops, id })
+                .map_err(|_| 927)?;
+        }
+        let mut it = dv.into_iter();
+        check(it.next().map(|x| x.id) == Some(1), 928)?;
+        check(it.next_back().map(|x| x.id) == Some(4), 929)?;
+        check(drops.get() == 2, 930)?;
+        check(it.len() == 2, 931)?;
+        // Remaining 2 items (ids 2, 3) dropped when `it` drops.
+    }
+    check(drops.get() == 4, 932)?;
+
+    let zst_drops = Cell::new(0usize);
+    {
+        let mut zv = InlineVec::<DropZst<'_>, 3>::new();
+        let _ = zv.try_push(DropZst(&zst_drops)).map_err(|_| 933)?;
+        let _ = zv.try_push(DropZst(&zst_drops)).map_err(|_| 934)?;
+        let _ = zv.remove(0);
+        check(zst_drops.get() == 1, 935)?;
+    }
+    check(zst_drops.get() == 2, 936)?;
+
+    // Zero-capacity InlineVec edge case
+    let mut empty = InlineVec::<u32, 0>::new();
+    check(empty.is_empty() && empty.is_full(), 937)?;
+    check(empty.try_push(1) == Err(FullError(1)), 938)?;
+    check(empty.into_array().is_ok_and(|a| a.is_empty()), 939)?;
+
+    // Randomized differential model against fixed array
+    let mut rng = Rng::new(0x1111_2222_3333_4444);
+    let mut iv = InlineVec::<u32, 16>::new();
+    let mut oracle = [0u32; 16];
+    let mut olen = 0usize;
+    let iters = if cfg!(miri) { 400 } else { 10_000 };
+    for _ in 0..iters {
+        let op = rng.next_usize(6);
+        match op {
+            0 => {
+                let val = u32::try_from(rng.next_usize(1000)).unwrap_or(0);
+                let res = iv.try_push(val);
+                if olen < 16 {
+                    check(res.is_ok(), 940)?;
+                    oracle[olen] = val;
+                    olen += 1;
+                } else {
+                    check(res == Err(FullError(val)), 941)?;
+                }
+            }
+            1 => {
+                let idx = rng.next_usize(olen + 2);
+                let val = u32::try_from(rng.next_usize(1000)).unwrap_or(0);
+                let res = iv.try_insert(idx, val);
+                if olen < 16 && idx <= olen {
+                    check(res.is_ok(), 942)?;
+                    let mut pos = olen;
+                    while pos > idx {
+                        oracle[pos] = oracle[pos - 1];
+                        pos -= 1;
+                    }
+                    oracle[idx] = val;
+                    olen += 1;
+                } else {
+                    check(res == Err(FullError(val)), 943)?;
+                }
+            }
+            2 => {
+                let got = iv.pop();
+                if olen == 0 {
+                    check(got.is_none(), 944)?;
+                } else {
+                    olen -= 1;
+                    check(got == Some(oracle[olen]), 945)?;
+                }
+            }
+            3 => {
+                let idx = rng.next_usize(olen + 2);
+                let got = iv.remove(idx);
+                if idx < olen {
+                    check(got == Some(oracle[idx]), 946)?;
+                    let mut pos = idx;
+                    while pos + 1 < olen {
+                        oracle[pos] = oracle[pos + 1];
+                        pos += 1;
+                    }
+                    olen -= 1;
+                } else {
+                    check(got.is_none(), 947)?;
+                }
+            }
+            4 => {
+                let idx = rng.next_usize(olen + 2);
+                let got = iv.swap_remove(idx);
+                if idx < olen {
+                    check(got == Some(oracle[idx]), 948)?;
+                    olen -= 1;
+                    if idx != olen {
+                        oracle[idx] = oracle[olen];
+                    }
+                } else {
+                    check(got.is_none(), 949)?;
+                }
+            }
+            _ => {
+                let pivot = u32::try_from(rng.next_usize(1000)).unwrap_or(0);
+                iv.retain(|x| *x >= pivot);
+                let mut write_idx = 0usize;
+                for read_idx in 0..olen {
+                    if oracle[read_idx] >= pivot {
+                        oracle[write_idx] = oracle[read_idx];
+                        write_idx += 1;
+                    }
+                }
+                olen = write_idx;
+            }
+        }
+        check(iv.as_slice() == &oracle[..olen], 950)?;
+    }
+
+    // InlineStr tests: UTF-8 boundaries, Copy, numbers, fmt::Write, case conversion
+    let mut s = InlineStr::<16>::try_from_str("Hello").map_err(|_| 951)?;
+    let s_copy = s; // Copy check
+    check(
+        s_copy == "Hello" && s_copy.len() == 5 && s_copy.remaining() == 11,
+        952,
+    )?;
+    s.try_push_str(", ").map_err(|_| 953)?;
+    s.try_push_char('🦀').map_err(|_| 954)?;
+    check(s.as_str() == "Hello, 🦀" && s.len() == 11, 955)?;
+    // Truncate inside 4-byte emoji fails without modifying
+    check(!s.truncate(9) && s.as_str() == "Hello, 🦀", 956)?;
+    check(s.pop() == Some('🦀') && s.as_str() == "Hello, ", 957)?;
+    check(s.truncate(5) && s.as_str() == "Hello", 958)?;
+    s.make_ascii_lowercase();
+    check(s == "hello", 959)?;
+    s.make_ascii_uppercase();
+    check(s == "HELLO", 960)?;
+
+    // Truncated multi-byte push respects UTF-8 char boundaries
+    let trunc = InlineStr::<5>::from_str_truncated("ab🦀cd");
+    check(trunc.as_str() == "ab", 961)?;
+    let trunc2 = InlineStr::<6>::from_str_truncated("ab🦀cd");
+    check(trunc2.as_str() == "ab🦀", 962)?;
+
+    // Numeric & fmt::Write helpers + rollback on overflow
+    let mut num = InlineStr::<24>::new();
+    num.put_dec_i64(i64::MIN).map_err(|_| 963)?;
+    check(num == "-9223372036854775808", 964)?;
+    num.clear();
+    num.put_hex_u64(0xdead_beef).map_err(|_| 965)?;
+    check(num == "deadbeef", 966)?;
+
+    let mut tiny = InlineStr::<3>::new();
+    check(
+        tiny.put_dec_i64(-123) == Err(CapError) && tiny.is_empty(),
+        967,
+    )?;
+    let mut fmt_s = InlineStr::<16>::new();
+    write!(fmt_s, "n={}", 42).map_err(|_| 968)?;
+    check(fmt_s == "n=42", 969)?;
+    check(InlineStr::<4>::try_from_str("12345") == Err(CapError), 970)?;
+
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_fixed_vec(args)?;
     test_ring_buf(args)?;
@@ -1497,6 +1715,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_slot_map(args)?;
     test_fixed_table(args)?;
     test_bytes_and_str(args)?;
+    test_inline_vec_and_str()?;
     test_differential_fuzz(args)?;
     #[cfg(not(miri))]
     test_guard_pages_and_zero_faults(args)?;

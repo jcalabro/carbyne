@@ -18,12 +18,14 @@
 mod bit_set;
 mod fixed_table;
 mod fixed_vec;
+mod inline_vec;
 mod ring_buf;
 mod slot_map;
 
 pub use bit_set::{BitSet, BitSetOnesIter, BitSetZerosIter};
 pub use fixed_table::{FastBuildHasher, FastHasher, FixedTable, FixedTableIter, FixedTableIterMut};
 pub use fixed_vec::FixedVec;
+pub use inline_vec::{InlineVec, InlineVecIntoIter};
 pub use ring_buf::RingBuf;
 pub use slot_map::{DisjointError, SlotKey, SlotMap, SlotMapIter, SlotMapIterMut};
 

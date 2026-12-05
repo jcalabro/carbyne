@@ -1,0 +1,38 @@
+#![no_std]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+    )
+)]
+
+//! Non-cryptographic checksums, fast hashes, and consistent hashing with runtime ISA dispatch.
+//!
+//! Automatically selects hardware-accelerated kernels via [`rcore_sys::CpuFeatures::cached`]
+//! (`SSE4.2` / `AVX2` on `x86_64`, `CRC32` / `NEON` on `aarch64`) while preserving bit-identical
+//! portable fallbacks.
+
+#[forbid(unsafe_code)]
+mod consistent;
+mod crc32;
+mod crc32c;
+#[forbid(unsafe_code)]
+mod siphash;
+mod xxh3;
+
+pub use consistent::{MaglevError, MaglevTable, jump_hash, rendezvous_hash};
+pub use crc32::{Crc32, crc32, crc32_append, crc32_combine, crc32_with_features};
+pub use crc32c::{Crc32c, crc32c, crc32c_append, crc32c_combine, crc32c_with_features};
+pub use siphash::{
+    SipBuildHasher13, SipBuildHasher24, SipHasher13, SipHasher24, siphash13, siphash24,
+};
+pub use xxh3::{
+    Xxh3BuildHasher, Xxh3Hasher64, Xxh3Hasher128, xxh3_64, xxh3_64_with_features,
+    xxh3_64_with_seed, xxh3_128, xxh3_128_with_features, xxh3_128_with_seed,
+};

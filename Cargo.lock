@@ -10,6 +10,7 @@ dependencies = [
  "rcore-bytes",
  "rcore-cli",
  "rcore-collections",
+ "rcore-hash",
  "rcore-io",
  "rcore-net",
  "rcore-path",
@@ -49,6 +50,14 @@ dependencies = [
 
 [[package]]
 name = "rcore-collections"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-sys",
+]
+
+[[package]]
+name = "rcore-hash"
 version = "0.1.0"
 dependencies = [
  "rcore-alloc",

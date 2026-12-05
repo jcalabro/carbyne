@@ -35,6 +35,7 @@ collections = ["alloc", "dep:rcore-collections"]
 bytes = ["collections", "dep:rcore-bytes"]
 time = ["collections", "dep:rcore-time"]
 rand = ["alloc", "dep:rcore-rand"]
+hash = ["alloc", "dep:rcore-hash"]
 net = ["bytes", "dep:rcore-net"]
 path = ["bytes", "dep:rcore-path"]
 cli = ["bytes", "time", "rand", "dep:rcore-cli"]
@@ -49,6 +50,7 @@ rcore-collections = { workspace = true, optional = true }
 rcore-bytes = { workspace = true, optional = true }
 rcore-time = { workspace = true, optional = true }
 rcore-rand = { workspace = true, optional = true }
+rcore-hash = { workspace = true, optional = true }
 rcore-net = { workspace = true, optional = true }
 rcore-path = { workspace = true, optional = true }
 rcore-cli = { workspace = true, optional = true }

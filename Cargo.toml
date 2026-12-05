@@ -7,6 +7,7 @@ members = [
     "crates/rcore-bytes",
     "crates/rcore-time",
     "crates/rcore-rand",
+    "crates/rcore-hash",
     "crates/rcore-net",
     "crates/rcore-path",
     "crates/rcore-cli",
@@ -32,6 +33,7 @@ rcore-collections = { path = "crates/rcore-collections" }
 rcore-bytes = { path = "crates/rcore-bytes" }
 rcore-time = { path = "crates/rcore-time" }
 rcore-rand = { path = "crates/rcore-rand" }
+rcore-hash = { path = "crates/rcore-hash" }
 rcore-net = { path = "crates/rcore-net" }
 rcore-path = { path = "crates/rcore-path" }
 rcore-cli = { path = "crates/rcore-cli" }

@@ -20,6 +20,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "kernel_edge_runner",
     "alloc_suite",
     "collections_suite",
+    "hash_suite",
     "determinism_suite",
     "domain_suite",
     "io_suite",
