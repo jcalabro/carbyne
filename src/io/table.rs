@@ -136,6 +136,61 @@ impl<'pool> DmaResource<'pool> {
         }
     }
 
+    /// Zero-initializes up to `max_len` writable bytes directly inside a `ReadBuf` or `ReadSlice`
+    /// (without any fixed-size stack bounce buffer), invokes `fill(&mut [u8]) -> (bytes_written, R)`,
+    /// and truncates/commits the exact initialized prefix.
+    pub fn fill_simulated_read<R, F>(&mut self, max_len: usize, fill: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> (usize, R),
+    {
+        match self {
+            Self::ReadBuf(buf) => {
+                buf.clear();
+                let target = max_len.min(buf.capacity());
+                let _ = buf.resize_zeroed(target);
+                let (written, out) = fill(buf.as_mut_slice());
+                buf.truncate(written.min(target));
+                out
+            }
+            Self::ReadSlice(_) => {
+                let prev = core::mem::take(self);
+                if let Self::ReadSlice(mut slice_mut) = prev {
+                    let uninit = slice_mut.as_uninit_slice_mut();
+                    let target = max_len.min(uninit.len());
+                    if let Some(dst_uninit) = uninit.get_mut(..target) {
+                        for d in dst_uninit.iter_mut() {
+                            let _ = d.write(0);
+                        }
+                        #[allow(unsafe_code)]
+                        // SAFETY: Every byte in `dst_uninit[0..target]` was initialized to `0` above.
+                        let dst_init = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                dst_uninit.as_mut_ptr().cast::<u8>(),
+                                target,
+                            )
+                        };
+                        let (written, out) = fill(dst_init);
+                        let n = written.min(target);
+                        #[allow(unsafe_code)]
+                        // SAFETY: `0..n <= target` was initialized above, and `[0..offset]` was pre-initialized.
+                        let whole = unsafe { slice_mut.finish_read(n) };
+                        *self = Self::ReadBuf(whole);
+                        out
+                    } else {
+                        let (_, out) = fill(&mut []);
+                        *self = Self::ReadBuf(slice_mut.into_inner());
+                        out
+                    }
+                } else {
+                    fill(&mut []).1
+                }
+            }
+            Self::None | Self::WriteBuf(_) | Self::WriteSlice(_) | Self::ForeignWrite(_) => {
+                fill(&mut []).1
+            }
+        }
+    }
+
     /// Reads simulated outbound write bytes from a `WriteBuf`, `WriteSlice`, or `ForeignWrite`.
     #[must_use]
     pub const fn simulated_write_bytes(&self) -> &[u8] {
@@ -244,6 +299,14 @@ impl DriverDmaView<'_, '_> {
     #[inline]
     pub fn write_simulated_read(&mut self, src: &[u8]) -> usize {
         self.0.write_simulated_read(src)
+    }
+
+    #[inline]
+    pub fn fill_simulated_read<R, F>(&mut self, max_len: usize, fill: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> (usize, R),
+    {
+        self.0.fill_simulated_read(max_len, fill)
     }
 
     #[must_use]
@@ -579,6 +642,14 @@ pub enum CompletionDisposition {
     ZombieReclaimed { key: SlotKey },
 }
 
+/// Descriptor opened by the kernel/simulator whose owning `IoFuture` was cancelled before harvest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OrphanedOpen {
+    pub opcode: OpCode,
+    pub allocate_direct_slot: bool,
+    pub raw_val: u32,
+}
+
 /// Borrowed view yielded by [`InFlightTable::pop_next_staged`] and [`InFlightTable::flush_staged_batch`].
 #[derive(Debug)]
 pub struct StagedOpView<'t, 'pool> {
@@ -593,6 +664,9 @@ pub struct StagedOpView<'t, 'pool> {
 const AUX_EXT_WAKER: u8 = 1 << 0;
 const AUX_IS_NOP: u8 = 1 << 1;
 const AUX_CANCEL_QUEUED: u8 = 1 << 2;
+const AUX_OPENS_HANDLE: u8 = 1 << 3;
+const AUX_DIRECT_SLOT: u8 = 1 << 4;
+const AUX_IS_ACCEPT: u8 = 1 << 5;
 const MS_NONE_U32: u32 = u32::MAX;
 
 #[repr(C)]
@@ -636,6 +710,27 @@ impl HotSlot {
             if sub.op.is_multishot() {
                 flags |= FLAG_MULTISHOT;
             }
+            match sub.op {
+                OpDescriptor::OpenAt2 {
+                    allocate_direct_slot,
+                    ..
+                } => {
+                    aux |= AUX_OPENS_HANDLE;
+                    if allocate_direct_slot {
+                        aux |= AUX_DIRECT_SLOT;
+                    }
+                }
+                OpDescriptor::Accept {
+                    allocate_direct_slot,
+                    ..
+                } => {
+                    aux |= AUX_OPENS_HANDLE | AUX_IS_ACCEPT;
+                    if allocate_direct_slot {
+                        aux |= AUX_DIRECT_SLOT;
+                    }
+                }
+                _ => {}
+            }
         }
         Self {
             waiter_task: None,
@@ -668,6 +763,7 @@ pub struct InFlightTable<'a, 'pool> {
     ext_wakers: &'a mut [Option<Waker>],
     staged_queue: RingBuf<'a, SlotKey>,
     cancel_queue: RingBuf<'a, SlotKey>,
+    orphaned_opens: RingBuf<'a, OrphanedOpen>,
     ms_nodes: &'a mut [MsNode],
     ms_heads: &'a mut [u32],
     ms_tails: &'a mut [u32],
@@ -743,6 +839,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         self.slots.clear();
         self.staged_queue.clear();
         self.cancel_queue.clear();
+        self.orphaned_opens.clear();
         self.ms_free_head = MS_NONE_U32;
         self.ms_bump = 0;
         self.staged_count = 0;
@@ -803,6 +900,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             ])?;
             let _ = RingBuf::<SlotKey>::new_in(&mut probe, ring_cap)?;
             let _ = RingBuf::<SlotKey>::new_in(&mut probe, ring_cap)?;
+            let _ = RingBuf::<OrphanedOpen>::new_in(&mut probe, ring_cap)?;
             probe.ensure_chunks_fit(&[
                 (ms_node_bytes, Align::of::<MsNode>()),
                 (ms_link_bytes, Align::of::<u32>()),
@@ -818,6 +916,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         let ext_wakers = arena.alloc_with(cap, |_| None)?;
         let staged_queue = RingBuf::new_in(arena, ring_cap)?;
         let cancel_queue = RingBuf::new_in(arena, ring_cap)?;
+        let orphaned_opens = RingBuf::new_in(arena, ring_cap)?;
         let ms_nodes = arena.alloc_zeroed::<MsNode>(ring_cap)?;
         let ms_heads = arena.alloc_with(cap, |_| MS_NONE_U32)?;
         let ms_tails = arena.alloc_with(cap, |_| MS_NONE_U32)?;
@@ -831,6 +930,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             ext_wakers,
             staged_queue,
             cancel_queue,
+            orphaned_opens,
             ms_nodes,
             ms_heads,
             ms_tails,
@@ -1477,6 +1577,22 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         None
     }
 
+    /// Pops any newly-opened descriptor (`OpenAt2` / `Accept`) whose owning `IoFuture` was cancelled
+    /// before harvest so the backend reactor (`LinuxUring` / `SimEngine`) can close it without leaking.
+    pub const fn pop_orphaned_open(&mut self) -> Option<OrphanedOpen> {
+        self.orphaned_opens.pop()
+    }
+
+    /// Returns `true` if `key` is currently live in kernel/simulator DMA (`Submitted` or `Zombie`).
+    #[must_use]
+    #[inline]
+    pub const fn is_submitted_or_zombie(&self, key: SlotKey) -> bool {
+        matches!(
+            self.slot_state(key),
+            InFlightSlotState::Submitted | InFlightSlotState::Zombie
+        )
+    }
+
     /// Inspects and populates a live `Submitted` or `Zombie` slot's DMA buffer via [`DriverDmaView`].
     #[allow(unsafe_code)]
     pub fn with_driver_dma<R, F>(&mut self, key: SlotKey, f: F) -> Option<R>
@@ -1604,7 +1720,24 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         ))
     }
 
-    fn drain_multishot_list(&mut self, idx: usize) {
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn record_orphan_if_opened(&mut self, aux: u8, raw_res: i32) {
+        if (aux & AUX_OPENS_HANDLE) != 0 && raw_res >= 0 {
+            let opcode = if (aux & AUX_IS_ACCEPT) != 0 {
+                OpCode::Accept
+            } else {
+                OpCode::OpenAt2
+            };
+            let _ = self.orphaned_opens.try_push(OrphanedOpen {
+                opcode,
+                allocate_direct_slot: (aux & AUX_DIRECT_SLOT) != 0,
+                raw_val: raw_res as u32,
+            });
+        }
+    }
+
+    fn drain_multishot_list(&mut self, idx: usize, aux: u8) {
         let mut cur = self.ms_heads.get(idx).copied().unwrap_or(MS_NONE_U32);
         if cur == MS_NONE_U32 {
             return;
@@ -1616,10 +1749,11 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             *t_slot = MS_NONE_U32;
         }
         while cur != MS_NONE_U32 {
-            let next = self
+            let (raw_res, next) = self
                 .ms_nodes
                 .get(cur as usize)
-                .map_or(MS_NONE_U32, |n| n.next);
+                .map_or((-1, MS_NONE_U32), |n| (n.raw_res, n.next));
+            self.record_orphan_if_opened(aux, raw_res);
             if let Some(recycled) = self.ms_nodes.get_mut(cur as usize) {
                 recycled.next = self.ms_free_head;
             }
@@ -1939,6 +2073,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             return CompletionDisposition::IgnoredInternalOrStale;
         };
         let sf = slot.state_flags;
+        let aux = slot.aux_flags;
         let terminal = if (sf & FLAG_ZC_TX) != 0 {
             let mut next_sf = sf;
             if cqe.flags.is_notif() {
@@ -1958,18 +2093,37 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             true
         };
 
+        if let Ok(val) = cqe.result
+            && !cqe.flags.is_notif()
+            && (aux & AUX_OPENS_HANDLE) != 0
+        {
+            let opcode = if (aux & AUX_IS_ACCEPT) != 0 {
+                OpCode::Accept
+            } else {
+                OpCode::OpenAt2
+            };
+            let _ = self.orphaned_opens.try_push(OrphanedOpen {
+                opcode,
+                allocate_direct_slot: (aux & AUX_DIRECT_SLOT) != 0,
+                raw_val: val,
+            });
+        }
+
         if !terminal {
             return CompletionDisposition::ZombieAwaitingFinalCqe { key };
         }
 
-        let dma_tag = slot.dma_tag;
-        slot.dma_tag = DMA_TAG_NONE;
+        let Some(slot2) = self.slots.get_mut(key) else {
+            return CompletionDisposition::IgnoredInternalOrStale;
+        };
+        let dma_tag = slot2.dma_tag;
+        slot2.dma_tag = DMA_TAG_NONE;
         self.zombie_count = self.zombie_count.wrapping_sub(1);
         if self.track_debug_meta {
             self.clear_meta(idx);
         }
         let _ = self.slots.remove(key);
-        self.drain_multishot_list(idx);
+        self.drain_multishot_list(idx, aux);
         let _ = self.take_dma_raw(idx, dma_tag);
         CompletionDisposition::ZombieReclaimed { key }
     }
@@ -2022,7 +2176,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             self.clear_meta(idx);
         }
         let _ = self.slots.remove(key);
-        self.drain_multishot_list(idx);
+        self.drain_multishot_list(idx, 0);
         let dma = self.take_dma_raw(idx, dma_tag);
         Some((decode_res(raw_res), dma))
     }
@@ -2172,7 +2326,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 *w_slot = None;
             }
             let _ = self.slots.remove(key);
-            self.drain_multishot_list(idx);
+            self.drain_multishot_list(idx, 0);
             let dma = self.take_dma_raw(idx, dma_tag);
             let opt_res = if st == STATE_COMPLETED {
                 Some(decode_res(raw_res))
@@ -2219,6 +2373,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
         let idx = key.index() as usize;
         let sf = slot.state_flags;
+        let aux = slot.aux_flags;
+        let raw_res = slot.raw_res;
         let had_ext = slot.has_ext_waker();
         match sf & STATE_MASK {
             STATE_STAGED => {
@@ -2233,7 +2389,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                     *w_slot = None;
                 }
                 let _ = self.slots.remove(key);
-                self.drain_multishot_list(idx);
+                self.drain_multishot_list(idx, aux);
                 let _ = self.take_dma_raw(idx, dma_tag);
                 CancelAction::ReclaimedStaged
             }
@@ -2249,7 +2405,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                     *w_slot = None;
                 }
                 let _ = self.slots.remove(key);
-                self.drain_multishot_list(idx);
+                self.record_orphan_if_opened(aux, raw_res);
+                self.drain_multishot_list(idx, aux);
                 let _ = self.take_dma_raw(idx, dma_tag);
                 CancelAction::ReclaimedCompleted
             }
@@ -2267,7 +2424,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 {
                     meta.state = InFlightSlotState::Zombie as u8;
                 }
-                self.drain_multishot_list(idx);
+                self.drain_multishot_list(idx, aux);
                 let queued = self.enqueue_cancel_once(key);
                 CancelAction::TransitionedToZombie {
                     cancel_sqe_queued: queued,

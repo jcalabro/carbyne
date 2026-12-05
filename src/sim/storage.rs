@@ -164,6 +164,7 @@ pub struct SimStorage<'a> {
     inodes: &'a mut [Inode],
     root_inodes: &'a mut [u32],
     node_sectors_used: &'a mut [u32],
+    node_sector_quota: &'a mut [u32],
     sectors: &'a mut [SectorSlot],
     sector_bytes: &'a mut [[u8; SECTOR_BYTES]],
     free_sector_head: u32,
@@ -208,14 +209,17 @@ impl<'a> SimStorage<'a> {
             (inodes_bytes, Align::of::<Inode>()),
             (u32_nodes_bytes, Align::of::<u32>()),
             (u32_nodes_bytes, Align::of::<u32>()),
+            (u32_nodes_bytes, Align::of::<u32>()),
             (sec_meta_bytes, Align::of::<SectorSlot>()),
             (sec_data_bytes, Align::of::<[u8; SECTOR_BYTES]>()),
             (handle_bytes, Align::of::<OpenHandleSlot>()),
         ])?;
 
+        let default_quota = cfg.max_sectors_per_node.max(1);
         let inodes = arena.alloc_copied(total_inodes, Inode::empty())?;
         let root_inodes = arena.alloc_zeroed::<u32>(nodes)?;
         let node_sectors_used = arena.alloc_zeroed::<u32>(nodes)?;
+        let node_sector_quota = arena.alloc_copied(nodes, default_quota)?;
         let sectors = arena.alloc_with(sector_cap, |i| SectorSlot {
             refcount: 0,
             next_free: if i + 1 < sector_cap {
@@ -233,11 +237,12 @@ impl<'a> SimStorage<'a> {
                 max_inodes_per_node: inodes_per_node as u16,
                 max_open_handles: handle_cap as u16,
                 sector_pool_cap: sector_cap as u32,
-                max_sectors_per_node: cfg.max_sectors_per_node.max(1),
+                max_sectors_per_node: default_quota,
             },
             inodes,
             root_inodes,
             node_sectors_used,
+            node_sector_quota,
             sectors,
             sector_bytes,
             free_sector_head: 0,
@@ -274,9 +279,9 @@ impl<'a> SimStorage<'a> {
     }
 
     /// Adjusts `node_id`'s maximum sector quota (e.g., to deterministically trigger `Errno::ENOSPC`).
-    pub const fn set_node_sector_quota(&mut self, node_id: u16, max_sectors: u32) {
-        if node_id < self.cfg.num_nodes {
-            self.cfg.max_sectors_per_node = max_sectors;
+    pub fn set_node_sector_quota(&mut self, node_id: u16, max_sectors: u32) {
+        if let Some(q) = self.node_sector_quota.get_mut(node_id as usize) {
+            *q = max_sectors;
         }
     }
 
@@ -319,7 +324,18 @@ impl<'a> SimStorage<'a> {
         }
         self.insert_volatile_dentry(dir_ino, name, sym_ino)?;
         if let Some(d_ino) = self.inodes.get_mut(dir_ino as usize) {
-            d_ino.durable_dentries = d_ino.volatile_dentries;
+            for de in &mut d_ino.durable_dentries {
+                if !de.used {
+                    de.used = true;
+                    de.name_len = name.len() as u8;
+                    de.name.fill(0);
+                    if let Some(dst) = de.name.get_mut(..name.len()) {
+                        dst.copy_from_slice(name);
+                    }
+                    de.inode_idx = sym_ino;
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -443,6 +459,8 @@ impl<'a> SimStorage<'a> {
         for idx in start..end {
             let mut sectors_to_release = [NONE_SECTOR; MAX_SECTORS_PER_FILE];
             let mut rel_len = 0usize;
+            let mut sectors_to_share = [NONE_SECTOR; MAX_SECTORS_PER_FILE];
+            let mut share_len = 0usize;
 
             let is_reg = self
                 .inodes
@@ -452,13 +470,20 @@ impl<'a> SimStorage<'a> {
                 continue;
             }
 
-            // Count dirty sectors on this file.
+            // Collect all dirty sector indices on this file.
+            let mut dirty_indices = [0u8; MAX_SECTORS_PER_FILE];
             let mut dirty_count = 0usize;
             if let Some(ino) = self.inodes.get(idx) {
                 for s in 0..MAX_SECTORS_PER_FILE {
                     let ds = ino.durable_sectors.get(s).copied().unwrap_or(NONE_SECTOR);
                     let vs = ino.volatile_sectors.get(s).copied().unwrap_or(NONE_SECTOR);
                     if ds != vs {
+                        if let Some(slot) = dirty_indices.get_mut(dirty_count) {
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                *slot = s as u8;
+                            }
+                        }
                         dirty_count += 1;
                     }
                 }
@@ -472,19 +497,25 @@ impl<'a> SimStorage<'a> {
                     node_id,
                     idx as u64,
                 );
-            let persist_dirty_budget = if tear_this_file {
-                // Persist a strict proper subset (`1 .. dirty_count`) of dirty 512B sectors!
+            let mut persist_mask = [false; MAX_SECTORS_PER_FILE];
+            if tear_this_file {
+                // Persist a seeded arbitrary proper subset (`1 .. dirty_count`) of dirty 512B sectors
+                // using an isolated `aux_rng` so suppressing `StorageTornWrite` never shifts `faults.rng`!
+                let mut aux = faults.aux_rng(idx as u64);
                 let span = (dirty_count - 1) as u64;
                 #[allow(clippy::cast_possible_truncation)]
-                let extra = faults.rng_mut().range_u64(span).unwrap_or(0) as usize;
-                1 + extra
-            } else {
-                0
-            };
+                let persist_budget = 1 + (aux.range_u64(span).unwrap_or(0) as usize);
+                if let Some(sub) = dirty_indices.get_mut(..dirty_count) {
+                    aux.shuffle(sub);
+                    for &sec_u8 in sub.iter().take(persist_budget) {
+                        if let Some(m) = persist_mask.get_mut(sec_u8 as usize) {
+                            *m = true;
+                        }
+                    }
+                }
+            }
 
-            let mut persisted_so_far = 0usize;
             if let Some(ino) = self.inodes.get_mut(idx) {
-                ino.volatile_nlink = ino.durable_nlink;
                 let mut max_persisted_end = ino.durable_len;
 
                 for s in 0..MAX_SECTORS_PER_FILE {
@@ -493,30 +524,43 @@ impl<'a> SimStorage<'a> {
                     if ds == vs {
                         continue;
                     }
-                    if persisted_so_far < persist_dirty_budget {
-                        // Torn sector survives onto platter!
-                        persisted_so_far += 1;
+                    if persist_mask.get(s).copied().unwrap_or(false) {
+                        // Torn sector survives onto platter (`durable[s] = vs`, `volatile[s] = vs`)!
                         if ds != NONE_SECTOR
                             && let Some(slot) = sectors_to_release.get_mut(rel_len)
                         {
                             *slot = ds;
                             rel_len += 1;
                         }
+                        if vs != NONE_SECTOR
+                            && let Some(slot) = sectors_to_share.get_mut(share_len)
+                        {
+                            *slot = vs;
+                            share_len += 1;
+                        }
                         if let Some(d_slot) = ino.durable_sectors.get_mut(s) {
                             *d_slot = vs;
                         }
-                        let sec_end = ((s + 1) * SECTOR_BYTES) as u64;
-                        let capped = sec_end.min(ino.volatile_len);
-                        if capped > max_persisted_end {
-                            max_persisted_end = capped;
+                        if vs != NONE_SECTOR {
+                            let sec_end = ((s + 1) * SECTOR_BYTES) as u64;
+                            let capped = sec_end.min(ino.volatile_len);
+                            if capped > max_persisted_end {
+                                max_persisted_end = capped;
+                            }
                         }
                     } else {
-                        // Volatile sector lost in power cut!
+                        // Volatile sector lost in power cut (`durable[s] = ds`, `volatile[s] = ds`)!
                         if vs != NONE_SECTOR
                             && let Some(slot) = sectors_to_release.get_mut(rel_len)
                         {
                             *slot = vs;
                             rel_len += 1;
+                        }
+                        if ds != NONE_SECTOR
+                            && let Some(slot) = sectors_to_share.get_mut(share_len)
+                        {
+                            *slot = ds;
+                            share_len += 1;
                         }
                         if let Some(v_slot) = ino.volatile_sectors.get_mut(s) {
                             *v_slot = ds;
@@ -527,22 +571,74 @@ impl<'a> SimStorage<'a> {
                 ino.volatile_len = ino.durable_len;
             }
 
+            for &sec_id in sectors_to_share.iter().take(share_len) {
+                self.share_sector(sec_id);
+            }
             for &sec_id in sectors_to_release.iter().take(rel_len) {
                 self.release_sector(node_id, sec_id);
             }
         }
 
-        // Step 3: Reclaim any orphan inodes that were never synced into any durable directory (`durable_nlink == 0`).
+        // Step 3: Recompute exact reachable durable `nlink` from `node_id`'s root directory tree
+        // and reclaim all unreachable/orphan inodes (including unsynced cross-dir renames & subtrees).
         for idx in start..end {
-            let is_orphan = self
-                .inodes
-                .get(idx)
-                .is_some_and(|ino| ino.kind != InodeKind::Free && ino.durable_nlink == 0);
+            if let Some(ino) = self.inodes.get_mut(idx)
+                && ino.kind != InodeKind::Free
+            {
+                ino.volatile_nlink = if idx == start { 2 } else { 0 };
+                ino.durable_nlink = 0; // Used as "directory scanned" flag (`1` once scanned)
+            }
+        }
+        loop {
+            let mut progressed = false;
+            for idx in start..end {
+                let d_snap = self.inodes.get(idx).and_then(|ino| {
+                    if ino.kind == InodeKind::Directory
+                        && ino.volatile_nlink > 0
+                        && ino.durable_nlink == 0
+                    {
+                        Some(ino.durable_dentries)
+                    } else {
+                        None
+                    }
+                });
+                let Some(dentries) = d_snap else {
+                    continue;
+                };
+                if let Some(dir_ino) = self.inodes.get_mut(idx) {
+                    dir_ino.durable_nlink = 1;
+                }
+                progressed = true;
+                for de in &dentries {
+                    if de.used
+                        && let Some(child) = self.inodes.get_mut(de.inode_idx as usize)
+                        && child.kind != InodeKind::Free
+                    {
+                        child.volatile_nlink = child.volatile_nlink.saturating_add(1);
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        for idx in start..end {
+            let is_orphan = if let Some(ino) = self.inodes.get_mut(idx) {
+                if ino.kind == InodeKind::Free {
+                    false
+                } else {
+                    ino.durable_nlink = ino.volatile_nlink;
+                    ino.durable_nlink == 0
+                }
+            } else {
+                false
+            };
             if is_orphan {
                 #[allow(clippy::cast_possible_truncation)]
                 self.free_inode_completely(node_id, idx as u32);
             }
         }
+        debug_assert!(self.verify_sector_refcounts());
     }
 
     /// Computes a canonical architecture-independent 64-bit FNV-1a digest of all durable platter state.
@@ -652,7 +748,8 @@ impl<'a> SimStorage<'a> {
                 node_id,
                 avail as u64,
             ) {
-            1 + (faults.rng_mut().range_u64((avail - 1) as u64).unwrap_or(0) as usize)
+            let mut aux = faults.aux_rng(eff_offset);
+            1 + (aux.range_u64((avail - 1) as u64).unwrap_or(0) as usize)
         } else {
             avail
         };
@@ -693,8 +790,9 @@ impl<'a> SimStorage<'a> {
                 eff_offset,
             )
         {
-            let byte_pos = faults.rng_mut().range_u64(xfer as u64).unwrap_or(0) as usize;
-            let bit = 1u8 << (faults.rng_mut().range_u64(8).unwrap_or(0) as u8);
+            let mut aux = faults.aux_rng(eff_offset ^ 0xB172_0700);
+            let byte_pos = aux.range_u64(xfer as u64).unwrap_or(0) as usize;
+            let bit = 1u8 << (aux.range_u64(8).unwrap_or(0) as u8);
             if let Some(b) = dma_out.get_mut(byte_pos) {
                 *b ^= bit;
             }
@@ -785,15 +883,18 @@ impl<'a> SimStorage<'a> {
                 node_id,
                 req as u64,
             ) {
-            1 + (faults.rng_mut().range_u64((req - 1) as u64).unwrap_or(0) as usize)
+            let mut aux = faults.aux_rng(eff_offset ^ 0x5402_7000);
+            1 + (aux.range_u64((req - 1) as u64).unwrap_or(0) as usize)
         } else {
             req
         };
 
-        let end_byte = eff_offset.checked_add(xfer as u64).ok_or(Errno::EFBIG)?;
-        if end_byte > (MAX_SECTORS_PER_FILE * SECTOR_BYTES) as u64 {
-            return Err(Errno::ENOSPC);
+        let max_file_bytes = (MAX_SECTORS_PER_FILE * SECTOR_BYTES) as u64;
+        if eff_offset >= max_file_bytes {
+            return Err(Errno::EFBIG);
         }
+        let xfer = xfer.min((max_file_bytes - eff_offset) as usize);
+        let end_byte = eff_offset + (xfer as u64);
 
         // Phantom write (`M3a`): controller acknowledges write while dropping payload!
         let phantom_ppm = faults.profile().storage_phantom_ppm;
@@ -831,7 +932,6 @@ impl<'a> SimStorage<'a> {
         } else {
             eff_offset
         };
-        let actual_end = actual_offset + (xfer as u64);
 
         let mut written = 0usize;
         let first_sec = (actual_offset as usize) / SECTOR_BYTES;
@@ -839,11 +939,19 @@ impl<'a> SimStorage<'a> {
         while written < xfer {
             let pos = (actual_offset as usize) + written;
             let sec_idx = pos / SECTOR_BYTES;
-            last_sec = sec_idx;
             let sec_off = pos % SECTOR_BYTES;
             let chunk = (SECTOR_BYTES - sec_off).min(xfer - written);
 
-            let sid = self.ensure_writable_volatile_sector(node_id, h.inode_idx, sec_idx)?;
+            let sid = match self.ensure_writable_volatile_sector(node_id, h.inode_idx, sec_idx) {
+                Ok(id) => id,
+                Err(err) => {
+                    if written > 0 {
+                        break;
+                    }
+                    return Err(err);
+                }
+            };
+            last_sec = sec_idx;
             if let Some(sec_b) = self.sector_bytes.get_mut(sid as usize)
                 && let Some(dst) = sec_b.get_mut(sec_off..(sec_off + chunk))
                 && let Some(src) = dma_in.get(written..(written + chunk))
@@ -852,6 +960,8 @@ impl<'a> SimStorage<'a> {
             }
             written += chunk;
         }
+        let actual_end = actual_offset + (written as u64);
+        let reported_end = eff_offset + (written as u64);
 
         if let Some(ino) = self.inodes.get_mut(h.inode_idx as usize)
             && actual_end > ino.volatile_len
@@ -862,13 +972,15 @@ impl<'a> SimStorage<'a> {
         // Out-of-order NVMe persistence (`M7`): persist THIS write's sectors immediately to platter
         // even though earlier un-fsynced writes remain only in volatile cache!
         let ooo_ppm = faults.profile().storage_ooo_persist_ppm;
-        if faults.decide_ppm(
-            FaultKind::StorageOutOfOrderPersist,
-            ooo_ppm,
-            at_ns,
-            node_id,
-            actual_offset,
-        ) {
+        if written > 0
+            && faults.decide_ppm(
+                FaultKind::StorageOutOfOrderPersist,
+                ooo_ppm,
+                at_ns,
+                node_id,
+                actual_offset,
+            )
+        {
             for sec_idx in first_sec..=last_sec {
                 self.promote_single_sector_durable(node_id, h.inode_idx, sec_idx);
             }
@@ -882,9 +994,9 @@ impl<'a> SimStorage<'a> {
         if (offset == u64::MAX || h.append)
             && let Some(hm) = self.handles.get_mut(h_idx)
         {
-            hm.cursor = end_byte;
+            hm.cursor = reported_end;
         }
-        Ok(xfer as u32)
+        Ok(written as u32)
     }
 
     fn exec_fsync(
@@ -1592,13 +1704,30 @@ impl<'a> SimStorage<'a> {
         }
     }
 
+    fn share_sector(&mut self, sid: u32) {
+        if sid != NONE_SECTOR
+            && let Some(sec) = self.sectors.get_mut(sid as usize)
+        {
+            if sec.refcount == 0 {
+                let _ = crate::write_stderr_all(b"rcore::sim::storage share_sector on free slot\n");
+                crate::exit(139);
+            }
+            sec.refcount = sec.refcount.saturating_add(1);
+        }
+    }
+
     fn alloc_sector(&mut self, node_id: u16) -> Result<u32, Errno> {
         let used = self
             .node_sectors_used
             .get(node_id as usize)
             .copied()
             .unwrap_or(0);
-        if used >= self.cfg.max_sectors_per_node || self.free_sector_head == NONE_SECTOR {
+        let quota = self
+            .node_sector_quota
+            .get(node_id as usize)
+            .copied()
+            .unwrap_or(self.cfg.max_sectors_per_node);
+        if used >= quota || self.free_sector_head == NONE_SECTOR {
             return Err(Errno::ENOSPC);
         }
         let sid = self.free_sector_head;
@@ -1626,7 +1755,10 @@ impl<'a> SimStorage<'a> {
             return;
         }
         let freed = if let Some(sec) = self.sectors.get_mut(sid as usize) {
-            if sec.refcount > 1 {
+            if sec.refcount == 0 {
+                let _ = crate::write_stderr_all(b"rcore::sim::storage double-free of sector\n");
+                crate::exit(139);
+            } else if sec.refcount > 1 {
                 sec.refcount -= 1;
                 false
             } else {
@@ -1643,6 +1775,51 @@ impl<'a> SimStorage<'a> {
                 *u_slot = u_slot.saturating_sub(1);
             }
         }
+    }
+
+    /// Verifies in a single `O(inodes + sectors)` pass that every sector's `refcount` equals the
+    /// exact sum of references across all live inodes' `durable_sectors` and `volatile_sectors` (`C1`).
+    #[must_use]
+    pub fn verify_sector_refcounts(&self) -> bool {
+        const CHUNK: usize = 512;
+        let total = self.sectors.len();
+        let mut base = 0usize;
+        while base < total {
+            let end = (base + CHUNK).min(total);
+            let mut counts = [0u16; CHUNK];
+            for ino in self.inodes.iter() {
+                if ino.kind == InodeKind::Free {
+                    continue;
+                }
+                for &ds in &ino.durable_sectors {
+                    let idx = ds as usize;
+                    if idx >= base
+                        && idx < end
+                        && let Some(c) = counts.get_mut(idx - base)
+                    {
+                        *c = c.saturating_add(1);
+                    }
+                }
+                for &vs in &ino.volatile_sectors {
+                    let idx = vs as usize;
+                    if idx >= base
+                        && idx < end
+                        && let Some(c) = counts.get_mut(idx - base)
+                    {
+                        *c = c.saturating_add(1);
+                    }
+                }
+            }
+            for sid in base..end {
+                let actual = self.sectors.get(sid).map_or(0, |s| s.refcount);
+                let expected = counts.get(sid - base).copied().unwrap_or(0);
+                if actual != expected {
+                    return false;
+                }
+            }
+            base = end;
+        }
+        true
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -1768,8 +1945,12 @@ impl<'a> SimStorage<'a> {
         is_dir: bool,
     ) -> Result<u32, Errno> {
         for (idx, h) in self.handles.iter_mut().enumerate() {
-            if !h.in_use && h.generation < u16::MAX {
-                let next_gen = h.generation.wrapping_add(1).max(1);
+            if !h.in_use {
+                let next_gen = if h.generation >= RawIoHandle::MAX_VIRTUAL_GENERATION {
+                    1
+                } else {
+                    h.generation.wrapping_add(1).max(1)
+                };
                 *h = OpenHandleSlot {
                     in_use: true,
                     generation: next_gen,

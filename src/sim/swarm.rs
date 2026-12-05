@@ -122,9 +122,9 @@ impl SwarmRunner {
             Option<FaultFilter<'_>>,
         ) -> Result<SingleSeedRun, SwarmFailure>,
     {
-        let pad_bytes = 4_096usize;
+        let pad_bytes = 4_096usize + 192;
         let first_bytes = arena_bytes.max(65_536);
-        let second_bytes = first_bytes.saturating_add(pad_bytes);
+        let second_bytes = first_bytes.saturating_add(8_192);
 
         let mut map_a = map_sim_memory(first_bytes).map_err(SwarmFailure::Alloc)?;
         let mut map_b = map_sim_memory(second_bytes).map_err(SwarmFailure::Alloc)?;
@@ -135,9 +135,8 @@ impl SwarmRunner {
         };
         let res_b = {
             let mut arena_b = map_b.arena();
-            // Shift every subsequent allocation in `arena_b` by 4 KiB relative to `map_b`'s base!
             let _ = arena_b
-                .split(pad_bytes, Align::PAGE_4K)
+                .split(pad_bytes, Align::CACHE_LINE)
                 .map_err(SwarmFailure::Alloc)?;
             run_one(&mut arena_b, seed, profile, None)?
         };
@@ -166,8 +165,8 @@ impl SwarmRunner {
             Option<FaultFilter<'_>>,
         ) -> Result<SingleSeedRun, SwarmFailure>,
     {
-        let pad_bytes = 4_096usize;
         let map_bytes = cfg.arena_bytes.max(65_536);
+        let canary_extra = 8_192usize;
         let mut primary_map = map_sim_memory(map_bytes).map_err(SwarmFailure::Alloc)?;
         let mut scratch = primary_map
             .arena()
@@ -177,18 +176,21 @@ impl SwarmRunner {
         // Pre-allocate the shifted second `MemoryMap` once up front when ASLR canaries are enabled
         // so 1,000,000-seed campaigns perform zero `mmap`/`munmap` syscalls inside the seed loop!
         let mut canary_map = if cfg.aslr_canary_every > 0 {
-            Some(map_sim_memory(map_bytes.saturating_add(pad_bytes)).map_err(SwarmFailure::Alloc)?)
+            Some(
+                map_sim_memory(map_bytes.saturating_add(canary_extra))
+                    .map_err(SwarmFailure::Alloc)?,
+            )
         } else {
             None
         };
         let mut canary_scratch = if let Some(ref mut cmap) = canary_map {
             let mut carena = cmap.arena();
             let _ = carena
-                .split(pad_bytes, Align::PAGE_4K)
+                .split(4_096, Align::PAGE_4K)
                 .map_err(SwarmFailure::Alloc)?;
             Some(
                 carena
-                    .carve_scratch(map_bytes, Align::PAGE_4K)
+                    .carve_scratch(map_bytes.saturating_add(4_096), Align::PAGE_4K)
                     .map_err(SwarmFailure::Alloc)?,
             )
         } else {
@@ -217,6 +219,10 @@ impl SwarmRunner {
             if check_canary && let Some(ref mut cscratch) = canary_scratch {
                 canaries = canaries.saturating_add(1);
                 let mut scope_b = cscratch.scope();
+                // Shift intra-page cache-line offset (`+192`) while preserving `Align::PAGE_4K` base_align!
+                let _ = scope_b
+                    .split(192, Align::CACHE_LINE)
+                    .map_err(SwarmFailure::Alloc)?;
                 let res_b = run_one(&mut scope_b, seed, profile, None)?;
                 if run_res.digest != res_b.digest || run_res.trace_digest != res_b.trace_digest {
                     return Err(SwarmFailure::AslrDeterminismLeak {

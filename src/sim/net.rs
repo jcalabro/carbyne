@@ -132,6 +132,7 @@ enum SockKind {
     TcpListener,
     TcpConnecting,
     TcpEstablished,
+    TcpClosing,
     Udp,
 }
 
@@ -145,6 +146,7 @@ struct PendingWaiter {
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct SocketEntry {
     kind: SockKind,
     generation: u16,
@@ -153,6 +155,7 @@ struct SocketEntry {
     peer_sock: u16,
     peer_gen: u16,
     peer_node: u16,
+    owns_ephemeral_port: bool,
     shutdown_rd: bool,
     shutdown_wr: bool,
     peer_eof: bool,
@@ -160,6 +163,9 @@ struct SocketEntry {
     last_tx_deliver_ns: u64,
     rx_head: usize,
     rx_len: usize,
+    pending_rx_head: u32,
+    pending_rx_tail: u32,
+    pending_rx_off: u16,
     accept_q: [u16; ACCEPT_BACKLOG_CAP],
     accept_head: usize,
     accept_len: usize,
@@ -183,6 +189,7 @@ impl SocketEntry {
             peer_sock: NONE_SOCK,
             peer_gen: 0,
             peer_node: 0,
+            owns_ephemeral_port: false,
             shutdown_rd: false,
             shutdown_wr: false,
             peer_eof: false,
@@ -190,6 +197,9 @@ impl SocketEntry {
             last_tx_deliver_ns: 0,
             rx_head: 0,
             rx_len: 0,
+            pending_rx_head: NONE_PKT,
+            pending_rx_tail: NONE_PKT,
+            pending_rx_off: 0,
             accept_q: [NONE_SOCK; ACCEPT_BACKLOG_CAP],
             accept_head: 0,
             accept_len: 0,
@@ -208,7 +218,10 @@ impl SocketEntry {
 #[derive(Clone, Copy)]
 struct PacketSlot {
     in_use: bool,
+    is_fin: bool,
     next: u32,
+    src_sock: u16,
+    src_gen: u16,
     dst_sock: u16,
     dst_gen: u16,
     len: u16,
@@ -217,7 +230,7 @@ struct PacketSlot {
 /// Action step produced by `SimNet` during submission or wire-event processing.
 #[derive(Debug, Clone, Copy)]
 pub struct NetStepOutput {
-    pub wire_events: [(u64, NetWireEvent); 4],
+    pub wire_events: [(u64, NetWireEvent); 36],
     pub wire_len: usize,
     pub completions: [Option<NetCompletion>; 4],
     pub comp_len: usize,
@@ -234,7 +247,7 @@ impl NetStepOutput {
                     dst_sock: 0,
                     dst_gen: 0,
                 },
-            ); 4],
+            ); 36],
             wire_len: 0,
             completions: [None; 4],
             comp_len: 0,
@@ -333,11 +346,14 @@ impl<'a> SimNet<'a> {
         let rx_buffers = arena.alloc_zeroed::<[u8; SOCK_RX_BUF_BYTES]>(sock_cap)?;
         let packets = arena.alloc_with(pkt_cap, |i| PacketSlot {
             in_use: false,
+            is_fin: false,
             next: if i + 1 < pkt_cap {
                 (i + 1) as u32
             } else {
                 NONE_PKT
             },
+            src_sock: NONE_SOCK,
+            src_gen: 0,
             dst_sock: NONE_SOCK,
             dst_gen: 0,
             len: 0,
@@ -418,7 +434,7 @@ impl<'a> SimNet<'a> {
         }
     }
 
-    /// Flushes any TCP stream segments queued behind a healed `Blackhole` partition.
+    /// Flushes any TCP stream segments (and queued `FIN` markers) held behind a healed `Blackhole` partition.
     pub fn flush_healed_streams(
         &mut self,
         at_ns: u64,
@@ -432,7 +448,8 @@ impl<'a> SimNet<'a> {
                 (
                     s.node_id,
                     s.peer_node,
-                    s.kind == SockKind::TcpEstablished && s.blocked_tx_head != NONE_PKT,
+                    matches!(s.kind, SockKind::TcpEstablished | SockKind::TcpClosing)
+                        && s.blocked_tx_head != NONE_PKT,
                 )
             }) else {
                 continue;
@@ -441,50 +458,78 @@ impl<'a> SimNet<'a> {
                 continue;
             }
             while emitted < out.len() {
-                let pkt_idx = self
-                    .sockets
-                    .get_mut(idx)
-                    .map_or(NONE_PKT, |s| s.blocked_tx_head);
-                if pkt_idx == NONE_PKT {
-                    break;
-                }
-                let Some((next_pkt, dst_sock, dst_gen)) =
-                    self.packets.get_mut(pkt_idx as usize).map(|p| {
-                        let n = p.next;
-                        p.next = NONE_PKT;
-                        (n, p.dst_sock, p.dst_gen)
-                    })
+                let Some(ev_pair) = self.pop_one_blocked_tx(idx, at_ns, src_node, dst_node, faults)
                 else {
                     break;
                 };
-                let raw_lat = self.sample_wire_latency(src_node, dst_node, faults);
-                let deliver_ns = if let Some(s) = self.sockets.get_mut(idx) {
-                    s.blocked_tx_head = next_pkt;
-                    if next_pkt == NONE_PKT {
-                        s.blocked_tx_tail = NONE_PKT;
-                    }
-                    let d = at_ns
-                        .saturating_add(raw_lat)
-                        .max(s.last_tx_deliver_ns.saturating_add(1));
-                    s.last_tx_deliver_ns = d;
-                    d
-                } else {
-                    at_ns.saturating_add(raw_lat)
-                };
                 if let Some(dst) = out.get_mut(emitted) {
-                    *dst = (
-                        deliver_ns,
-                        NetWireEvent::TcpData {
-                            dst_sock,
-                            dst_gen,
-                            pkt_idx,
-                        },
-                    );
+                    *dst = ev_pair;
                     emitted += 1;
                 }
             }
+            if let Some(s) = self.sockets.get_mut(idx)
+                && s.kind == SockKind::TcpClosing
+                && s.blocked_tx_head == NONE_PKT
+            {
+                let gen_keep = s.generation;
+                *s = SocketEntry::empty();
+                s.generation = gen_keep;
+            }
+            if emitted >= out.len() {
+                break;
+            }
         }
         emitted
+    }
+
+    fn pop_one_blocked_tx(
+        &mut self,
+        sock_idx: usize,
+        at_ns: u64,
+        src_node: u16,
+        dst_node: u16,
+        faults: &mut FaultController<'_>,
+    ) -> Option<(u64, NetWireEvent)> {
+        let pkt_idx = self
+            .sockets
+            .get(sock_idx)
+            .map_or(NONE_PKT, |s| s.blocked_tx_head);
+        if pkt_idx == NONE_PKT {
+            return None;
+        }
+        let (next_pkt, dst_sock, dst_gen, is_fin) =
+            self.packets.get_mut(pkt_idx as usize).map(|p| {
+                let n = p.next;
+                p.next = NONE_PKT;
+                (n, p.dst_sock, p.dst_gen, p.is_fin)
+            })?;
+        let raw_lat = self.sample_wire_latency(src_node, dst_node, faults);
+        let deliver_ns = if let Some(s) = self.sockets.get_mut(sock_idx) {
+            s.blocked_tx_head = next_pkt;
+            if next_pkt == NONE_PKT {
+                s.blocked_tx_tail = NONE_PKT;
+            }
+            let d = at_ns
+                .saturating_add(raw_lat)
+                .max(s.last_tx_deliver_ns.saturating_add(1));
+            s.last_tx_deliver_ns = d;
+            d
+        } else {
+            at_ns.saturating_add(raw_lat)
+        };
+        if is_fin {
+            self.free_packet(pkt_idx);
+            Some((deliver_ns, NetWireEvent::TcpFin { dst_sock, dst_gen }))
+        } else {
+            Some((
+                deliver_ns,
+                NetWireEvent::TcpData {
+                    dst_sock,
+                    dst_gen,
+                    pkt_idx,
+                },
+            ))
+        }
     }
 
     /// Binds a listening TCP socket on `(node_id, port)` (`port == 0` assigns an ephemeral port).
@@ -493,15 +538,24 @@ impl<'a> SimNet<'a> {
         node_id: u16,
         port: u16,
     ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
-        let bound_port = if port == 0 {
-            self.alloc_ephemeral_port(node_id, true)?
+        let (bound_port, is_eph) = if port == 0 {
+            (self.alloc_ephemeral_port(node_id, true)?, true)
         } else {
             if self.port_in_use(node_id, port, true) {
                 return Err(Errno::EADDRINUSE);
             }
-            port
+            (port, false)
         };
-        let (idx, generation) = self.alloc_socket(node_id, SockKind::TcpListener, bound_port)?;
+        let Ok((idx, generation)) = self.alloc_socket(node_id, SockKind::TcpListener, bound_port)
+        else {
+            if is_eph && let Some(used) = self.ephemeral_in_use.get_mut(node_id as usize) {
+                *used = used.saturating_sub(1);
+            }
+            return Err(Errno::EMFILE);
+        };
+        if is_eph && let Some(s) = self.sockets.get_mut(idx as usize) {
+            s.owns_ephemeral_port = true;
+        }
         let raw = RawIoHandle::unpack_virtual_u32(RawIoHandle::pack_virtual_u32(
             idx | NET_HANDLE_TAG,
             generation,
@@ -528,15 +582,23 @@ impl<'a> SimNet<'a> {
         node_id: u16,
         port: u16,
     ) -> Result<(UdpSock, SocketAddr), Errno> {
-        let bound_port = if port == 0 {
-            self.alloc_ephemeral_port(node_id, false)?
+        let (bound_port, is_eph) = if port == 0 {
+            (self.alloc_ephemeral_port(node_id, false)?, true)
         } else {
             if self.port_in_use(node_id, port, false) {
                 return Err(Errno::EADDRINUSE);
             }
-            port
+            (port, false)
         };
-        let (idx, generation) = self.alloc_socket(node_id, SockKind::Udp, bound_port)?;
+        let Ok((idx, generation)) = self.alloc_socket(node_id, SockKind::Udp, bound_port) else {
+            if is_eph && let Some(used) = self.ephemeral_in_use.get_mut(node_id as usize) {
+                *used = used.saturating_sub(1);
+            }
+            return Err(Errno::EMFILE);
+        };
+        if is_eph && let Some(s) = self.sockets.get_mut(idx as usize) {
+            s.owns_ephemeral_port = true;
+        }
         let raw = RawIoHandle::unpack_virtual_u32(RawIoHandle::pack_virtual_u32(
             idx | NET_HANDLE_TAG,
             generation,
@@ -683,6 +745,21 @@ impl<'a> SimNet<'a> {
                 if backlog_full {
                     return out;
                 }
+                if self.link_state(dst_node, c_node) == LinkState::Reject {
+                    self.schedule_syn_ack_reply(
+                        at_ns,
+                        dst_node,
+                        c_node,
+                        client_sock,
+                        client_gen,
+                        NONE_SOCK,
+                        0,
+                        false,
+                        faults,
+                        &mut out,
+                    );
+                    return out;
+                }
 
                 let Ok((srv_idx, srv_gen)) =
                     self.alloc_socket(dst_node, SockKind::TcpEstablished, dst_port)
@@ -797,31 +874,43 @@ impl<'a> SimNet<'a> {
                 dst_gen,
                 pkt_idx,
             } => {
-                let valid = self.sockets.get(dst_sock as usize).is_some_and(|s| {
-                    s.generation == dst_gen && s.kind == SockKind::TcpEstablished && !s.shutdown_rd
+                let (src_sock, src_gen, pkt_len) = self
+                    .packets
+                    .get(pkt_idx as usize)
+                    .map_or((NONE_SOCK, 0, 0), |p| {
+                        (p.src_sock, p.src_gen, p.len as usize)
+                    });
+                let sock_state = self.sockets.get(dst_sock as usize).map(|s| {
+                    (
+                        s.generation == dst_gen && s.kind == SockKind::TcpEstablished,
+                        s.shutdown_rd,
+                        s.rx_len > 0,
+                    )
                 });
-                if !valid {
+                let Some((alive_conn, shut_rd, had_rx)) = sock_state else {
+                    self.free_packet(pkt_idx);
+                    return out;
+                };
+                if !alive_conn {
+                    self.free_packet(pkt_idx);
+                    if src_sock != NONE_SOCK {
+                        out.push_wire(
+                            at_ns.saturating_add(1),
+                            NetWireEvent::TcpRst {
+                                dst_sock: src_sock,
+                                dst_gen: src_gen,
+                            },
+                        );
+                    }
+                    return out;
+                }
+                if shut_rd {
                     self.free_packet(pkt_idx);
                     return out;
                 }
-                let pkt_len = self
-                    .packets
-                    .get(pkt_idx as usize)
-                    .map_or(0, |p| p.len as usize);
+
                 if pkt_len > 0 {
-                    // Append into `dst_sock`'s receive stream buffer (coalesces adjacent segments!).
-                    let mut tmp = [0u8; MAX_PACKET_BYTES];
-                    if let Some(p_buf) = self.pkt_buffers.get(pkt_idx as usize)
-                        && let Some(src) = p_buf.get(..pkt_len)
-                        && let Some(dst) = tmp.get_mut(..pkt_len)
-                    {
-                        dst.copy_from_slice(src);
-                    }
-                    let coalesced = self
-                        .sockets
-                        .get(dst_sock as usize)
-                        .is_some_and(|s| s.rx_len > 0);
-                    if coalesced {
+                    if had_rx {
                         let c_ppm = faults.profile().tcp_coalesce_ppm;
                         let _ = faults.decide_ppm(
                             FaultKind::NetTcpCoalesce,
@@ -831,10 +920,29 @@ impl<'a> SimNet<'a> {
                             u64::from(dst_sock),
                         );
                     }
-                    let _ =
-                        self.append_rx_bytes(dst_sock as usize, tmp.get(..pkt_len).unwrap_or(&[]));
+                    let has_pending = self
+                        .sockets
+                        .get(dst_sock as usize)
+                        .is_some_and(|s| s.pending_rx_head != NONE_PKT);
+                    if has_pending {
+                        self.enqueue_pending_rx_pkt(dst_sock as usize, pkt_idx, 0);
+                    } else {
+                        let written = self.append_rx_from_pkt(
+                            dst_sock as usize,
+                            pkt_idx as usize,
+                            0,
+                            pkt_len,
+                        );
+                        if written < pkt_len {
+                            #[allow(clippy::cast_possible_truncation)]
+                            self.enqueue_pending_rx_pkt(dst_sock as usize, pkt_idx, written as u16);
+                        } else {
+                            self.free_packet(pkt_idx);
+                        }
+                    }
+                } else {
+                    self.free_packet(pkt_idx);
                 }
-                self.free_packet(pkt_idx);
 
                 if let Some(w) = self
                     .sockets
@@ -896,7 +1004,9 @@ impl<'a> SimNet<'a> {
                             flags: CompletionFlags::NONE,
                         });
                     }
-                    if let Some(w) = s.wait_recv.take() {
+                    if s.rx_len == 0
+                        && let Some(w) = s.wait_recv.take()
+                    {
                         out.push_comp(NetCompletion {
                             node_id: w.node_id,
                             shard_id: w.shard_id,
@@ -995,10 +1105,10 @@ impl<'a> SimNet<'a> {
             self.sockets.get(s_idx).map_or((0, 0, true, None), |s| {
                 (s.rx_len, s.node_id, s.peer_eof, s.rst_err)
             });
-        if let Some(err) = rst {
-            return Err(err);
-        }
         if avail == 0 {
+            if let Some(err) = rst {
+                return Err(err);
+            }
             return if peer_eof { Ok(0) } else { Err(Errno::EAGAIN) };
         }
         let cap = avail.min(fill.max_len as usize).min(dma_out.len());
@@ -1011,10 +1121,11 @@ impl<'a> SimNet<'a> {
                 node_id,
                 cap as u64,
             ) {
-            match faults.rng_mut().range_u64(4).unwrap_or(0) {
+            let mut aux = faults.aux_rng((s_idx as u64) ^ 0x5011_7000);
+            match aux.range_u64(4).unwrap_or(0) {
                 0 => 1,
                 1 => 7.min(cap - 1).max(1),
-                _ => 1 + (faults.rng_mut().range_u64((cap - 1) as u64).unwrap_or(0) as usize),
+                _ => 1 + (aux.range_u64((cap - 1) as u64).unwrap_or(0) as usize),
             }
         } else {
             cap
@@ -1071,6 +1182,7 @@ impl<'a> SimNet<'a> {
                 peer_gen,
                 peer_node,
                 mut blk_cur,
+                mut prx_cur,
                 udp_snap,
                 udp_head,
                 udp_len,
@@ -1082,19 +1194,21 @@ impl<'a> SimNet<'a> {
                 let pg = s.peer_gen;
                 let pn = s.peer_node;
                 let bh = s.blocked_tx_head;
+                let prx = s.pending_rx_head;
                 let uq = s.udp_q;
                 let uh = s.udp_head;
                 let ul = s.udp_len;
                 let gen_keep = s.generation;
                 *s = SocketEntry::empty();
                 s.generation = gen_keep;
-                (true, ps, pg, pn, bh, uq, uh, ul)
+                (true, ps, pg, pn, bh, prx, uq, uh, ul)
             } else {
                 (
                     false,
                     NONE_SOCK,
                     0,
                     0,
+                    NONE_PKT,
                     NONE_PKT,
                     [NONE_PKT; UDP_QUEUE_CAP],
                     0,
@@ -1112,6 +1226,14 @@ impl<'a> SimNet<'a> {
                     .map_or(NONE_PKT, |p| p.next);
                 self.free_packet(blk_cur);
                 blk_cur = next;
+            }
+            while prx_cur != NONE_PKT {
+                let next = self
+                    .packets
+                    .get(prx_cur as usize)
+                    .map_or(NONE_PKT, |p| p.next);
+                self.free_packet(prx_cur);
+                prx_cur = next;
             }
             for k in 0..udp_len {
                 let pos = (udp_head + k) % UDP_QUEUE_CAP;
@@ -1319,6 +1441,7 @@ impl<'a> SimNet<'a> {
             };
             if let Some(s) = self.sockets.get_mut(s_idx) {
                 s.local_port = eph;
+                s.owns_ephemeral_port = true;
             }
         }
 
@@ -1529,6 +1652,8 @@ impl<'a> SimNet<'a> {
             return;
         }
 
+        let src_gen = self.sockets.get(s_idx).map_or(0, |s| s.generation);
+
         // Legal partial short socket send (`M5`: Unchecked Short Write!).
         let short_ppm = faults.profile().net_short_write_ppm;
         let xfer = if max_bytes > 1
@@ -1539,17 +1664,20 @@ impl<'a> SimNet<'a> {
                 node_id,
                 max_bytes as u64,
             ) {
-            1 + (faults
-                .rng_mut()
-                .range_u64((max_bytes - 1) as u64)
-                .unwrap_or(0) as usize)
+            let mut aux = faults.aux_rng((s_idx as u64) ^ 0x5348_5254);
+            1 + (aux.range_u64((max_bytes - 1) as u64).unwrap_or(0) as usize)
         } else {
             max_bytes
         };
 
-        let Some(pkt_idx) =
-            self.alloc_packet(peer_sock, peer_gen, dma_in.get(..xfer).unwrap_or(&[]))
-        else {
+        let Some(pkt_idx) = self.alloc_packet(
+            s_idx as u16,
+            src_gen,
+            peer_sock,
+            peer_gen,
+            false,
+            dma_in.get(..xfer).unwrap_or(&[]),
+        ) else {
             out.push_comp(NetCompletion {
                 node_id,
                 shard_id,
@@ -1564,48 +1692,57 @@ impl<'a> SimNet<'a> {
         let mut notif_delay_ns = 10u64;
         if link_st == LinkState::Blackhole {
             // Buffer into socket's unacked TX queue while link is Blackholed (delivers in-order if healed!).
-            if let Some(s) = self.sockets.get_mut(s_idx) {
-                let old_t = s.blocked_tx_tail;
-                if old_t == NONE_PKT {
-                    s.blocked_tx_head = pkt_idx;
-                } else if let Some(tp) = self.packets.get_mut(old_t as usize) {
-                    tp.next = pkt_idx;
-                }
-                s.blocked_tx_tail = pkt_idx;
-            }
+            self.enqueue_blocked_tx_pkt(s_idx, pkt_idx);
         } else {
-            let drop_ppm = faults.profile().net_drop_ppm;
-            let dropped = faults.decide_ppm(
-                FaultKind::NetPacketDrop,
-                drop_ppm,
-                at_ns,
-                node_id,
-                xfer as u64,
-            );
-            let raw_lat = self.sample_wire_latency(node_id, peer_node, faults);
-            let eff_lat = if dropped {
-                raw_lat.saturating_mul(4).max(500_000)
+            // Drain any residual `blocked_tx` segments first if link transitioned `Blackhole -> Up` directly!
+            while out.wire_len + 1 < out.wire_events.len() {
+                let Some((d_ns, w_ev)) =
+                    self.pop_one_blocked_tx(s_idx, at_ns, node_id, peer_node, faults)
+                else {
+                    break;
+                };
+                out.push_wire(d_ns, w_ev);
+            }
+            if self
+                .sockets
+                .get(s_idx)
+                .is_some_and(|s| s.blocked_tx_head != NONE_PKT)
+            {
+                self.enqueue_blocked_tx_pkt(s_idx, pkt_idx);
             } else {
-                raw_lat
-            };
-            let deliver_ns = if let Some(s) = self.sockets.get_mut(s_idx) {
-                let d = at_ns
-                    .saturating_add(eff_lat)
-                    .max(s.last_tx_deliver_ns.saturating_add(1));
-                s.last_tx_deliver_ns = d;
-                d
-            } else {
-                at_ns.saturating_add(eff_lat)
-            };
-            notif_delay_ns = deliver_ns.saturating_sub(at_ns).max(2);
-            out.push_wire(
-                deliver_ns,
-                NetWireEvent::TcpData {
-                    dst_sock: peer_sock,
-                    dst_gen: peer_gen,
-                    pkt_idx,
-                },
-            );
+                let drop_ppm = faults.profile().net_drop_ppm;
+                let dropped = faults.decide_ppm(
+                    FaultKind::NetPacketDrop,
+                    drop_ppm,
+                    at_ns,
+                    node_id,
+                    xfer as u64,
+                );
+                let raw_lat = self.sample_wire_latency(node_id, peer_node, faults);
+                let eff_lat = if dropped {
+                    raw_lat.saturating_mul(4).max(500_000)
+                } else {
+                    raw_lat
+                };
+                let deliver_ns = if let Some(s) = self.sockets.get_mut(s_idx) {
+                    let d = at_ns
+                        .saturating_add(eff_lat)
+                        .max(s.last_tx_deliver_ns.saturating_add(1));
+                    s.last_tx_deliver_ns = d;
+                    d
+                } else {
+                    at_ns.saturating_add(eff_lat)
+                };
+                notif_delay_ns = deliver_ns.saturating_sub(at_ns).max(2);
+                out.push_wire(
+                    deliver_ns,
+                    NetWireEvent::TcpData {
+                        dst_sock: peer_sock,
+                        dst_gen: peer_gen,
+                        pkt_idx,
+                    },
+                );
+            }
         }
 
         if zero_copy {
@@ -1680,17 +1817,6 @@ impl<'a> SimNet<'a> {
         else {
             return;
         };
-        if let Some(err) = rst_err {
-            out.push_comp(NetCompletion {
-                node_id,
-                shard_id,
-                op_key,
-                delay_ns: 1,
-                result: Err(err),
-                flags: CompletionFlags::NONE,
-            });
-            return;
-        }
         if kind != SockKind::TcpEstablished {
             out.push_comp(NetCompletion {
                 node_id,
@@ -1714,7 +1840,7 @@ impl<'a> SimNet<'a> {
             return;
         }
 
-        if rx_len > 0 || peer_eof {
+        if rx_len > 0 || peer_eof || rst_err.is_some() {
             let res = self.fulfill_rx_fill(
                 at_ns,
                 NetRxFill {
@@ -1831,8 +1957,14 @@ impl<'a> SimNet<'a> {
                 xfer as u64,
             );
         if !drop_it
-            && let Some(pkt_idx) =
-                self.alloc_packet(NONE_SOCK, 0, dma_in.get(..xfer).unwrap_or(&[]))
+            && let Some(pkt_idx) = self.alloc_packet(
+                NONE_SOCK,
+                0,
+                NONE_SOCK,
+                0,
+                false,
+                dma_in.get(..xfer).unwrap_or(&[]),
+            )
         {
             let mut lat = self.sample_wire_latency(node_id, dst_node, faults);
             let reord_ppm = faults.profile().net_reorder_ppm;
@@ -1862,9 +1994,14 @@ impl<'a> SimNet<'a> {
                 at_ns,
                 node_id,
                 xfer as u64,
-            ) && let Some(dup_pkt) =
-                self.alloc_packet(NONE_SOCK, 0, dma_in.get(..xfer).unwrap_or(&[]))
-            {
+            ) && let Some(dup_pkt) = self.alloc_packet(
+                NONE_SOCK,
+                0,
+                NONE_SOCK,
+                0,
+                false,
+                dma_in.get(..xfer).unwrap_or(&[]),
+            ) {
                 out.push_wire(
                     at_ns.saturating_add(lat + 25_000),
                     NetWireEvent::UdpDatagram {
@@ -1990,7 +2127,7 @@ impl<'a> SimNet<'a> {
             });
             return;
         };
-        let send_fin = if let Some(s) = self.sockets.get_mut(s_idx) {
+        let (send_fin, wake_rd_waiter, rx_nonempty) = if let Some(s) = self.sockets.get_mut(s_idx) {
             if s.kind != SockKind::TcpEstablished {
                 out.push_comp(NetCompletion {
                     node_id,
@@ -2011,26 +2148,47 @@ impl<'a> SimNet<'a> {
                     s.shutdown_wr = true;
                 }
             }
-            if !prev_wr && s.shutdown_wr && s.peer_sock != NONE_SOCK {
-                Some((s.peer_sock, s.peer_gen, s.peer_node, s.last_tx_deliver_ns))
+            let rd_w = if s.shutdown_rd {
+                s.wait_recv.take()
             } else {
                 None
-            }
+            };
+            let fin = if !prev_wr && s.shutdown_wr && s.peer_sock != NONE_SOCK {
+                Some((s.peer_sock, s.peer_gen, s.peer_node, s.generation))
+            } else {
+                None
+            };
+            (fin, rd_w, s.rx_len > 0)
         } else {
-            None
+            (None, None, false)
         };
 
-        if let Some((p_sock, p_gen, p_node, last_ns)) = send_fin
-            && self.link_state(node_id, p_node) == LinkState::Up
-        {
-            let lat = self.sample_wire_latency(node_id, p_node, faults);
-            let deliver_ns = at_ns.saturating_add(lat).max(last_ns.saturating_add(1));
-            out.push_wire(
-                deliver_ns,
-                NetWireEvent::TcpFin {
-                    dst_sock: p_sock,
-                    dst_gen: p_gen,
-                },
+        if let Some(w) = wake_rd_waiter {
+            if rx_nonempty {
+                #[allow(clippy::cast_possible_truncation)]
+                out.push_rx_fill(NetRxFill {
+                    node_id: w.node_id,
+                    shard_id: w.shard_id,
+                    op_key: w.op_key,
+                    sock_idx: s_idx as u16,
+                    max_len: w.req_len,
+                    is_udp: false,
+                });
+            } else {
+                out.push_comp(NetCompletion {
+                    node_id: w.node_id,
+                    shard_id: w.shard_id,
+                    op_key: w.op_key,
+                    delay_ns: 0,
+                    result: Ok(0),
+                    flags: CompletionFlags::NONE,
+                });
+            }
+        }
+
+        if let Some((p_sock, p_gen, p_node, src_gen)) = send_fin {
+            self.emit_or_queue_tcp_fin(
+                s_idx, node_id, src_gen, p_sock, p_gen, p_node, at_ns, faults, out,
             );
         }
 
@@ -2044,6 +2202,66 @@ impl<'a> SimNet<'a> {
         });
     }
 
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    fn emit_or_queue_tcp_fin(
+        &mut self,
+        s_idx: usize,
+        src_node: u16,
+        src_gen: u16,
+        p_sock: u16,
+        p_gen: u16,
+        p_node: u16,
+        at_ns: u64,
+        faults: &mut FaultController<'_>,
+        out: &mut NetStepOutput,
+    ) {
+        let link_st = self.link_state(src_node, p_node);
+        if link_st == LinkState::Reject {
+            return;
+        }
+        if link_st == LinkState::Up {
+            while out.wire_len + 1 < out.wire_events.len() {
+                let Some((d_ns, w_ev)) =
+                    self.pop_one_blocked_tx(s_idx, at_ns, src_node, p_node, faults)
+                else {
+                    break;
+                };
+                out.push_wire(d_ns, w_ev);
+            }
+        }
+        let still_blocked = link_st == LinkState::Blackhole
+            || self
+                .sockets
+                .get(s_idx)
+                .is_some_and(|s| s.blocked_tx_head != NONE_PKT);
+        if still_blocked {
+            if let Some(fin_pkt) =
+                self.alloc_packet(s_idx as u16, src_gen, p_sock, p_gen, true, &[])
+            {
+                self.enqueue_blocked_tx_pkt(s_idx, fin_pkt);
+            }
+        } else {
+            let lat = self.sample_wire_latency(src_node, p_node, faults);
+            let deliver_ns = if let Some(s) = self.sockets.get_mut(s_idx) {
+                let d = at_ns
+                    .saturating_add(lat)
+                    .max(s.last_tx_deliver_ns.saturating_add(1));
+                s.last_tx_deliver_ns = d;
+                d
+            } else {
+                at_ns.saturating_add(lat)
+            };
+            out.push_wire(
+                deliver_ns,
+                NetWireEvent::TcpFin {
+                    dst_sock: p_sock,
+                    dst_gen: p_gen,
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn close_socket_handle(
         &mut self,
         node_id: u16,
@@ -2053,36 +2271,131 @@ impl<'a> SimNet<'a> {
         out: &mut NetStepOutput,
     ) -> Result<u32, Errno> {
         let s_idx = self.lookup_sock_index(node_id, handle)?;
-        let (peer_info, unread_data, was_eph, mut blk_cur, udp_snap, udp_head, udp_len) =
-            if let Some(s) = self.sockets.get_mut(s_idx) {
-                let p_info = if s.kind == SockKind::TcpEstablished && s.peer_sock != NONE_SOCK {
-                    Some((
-                        s.peer_sock,
-                        s.peer_gen,
-                        s.peer_node,
-                        s.shutdown_wr,
-                        s.last_tx_deliver_ns,
-                    ))
-                } else {
-                    None
+        let Some((
+            kind,
+            src_gen,
+            peer_sock,
+            peer_gen,
+            peer_node,
+            already_fin,
+            unread_data,
+            was_eph,
+            accept_q_snap,
+            accept_head,
+            accept_len,
+        )) = self.sockets.get(s_idx).map(|s| {
+            (
+                s.kind,
+                s.generation,
+                s.peer_sock,
+                s.peer_gen,
+                s.peer_node,
+                s.shutdown_wr,
+                s.rx_len > 0 || s.pending_rx_head != NONE_PKT,
+                s.owns_ephemeral_port,
+                s.accept_q,
+                s.accept_head,
+                s.accept_len,
+            )
+        })
+        else {
+            return Err(Errno::EBADF);
+        };
+        if kind == SockKind::TcpClosing {
+            return Err(Errno::EBADF);
+        }
+
+        if was_eph && let Some(used) = self.ephemeral_in_use.get_mut(node_id as usize) {
+            *used = used.saturating_sub(1);
+        }
+
+        // Closing a listener resets and frees every unaccepted connection queued in `accept_q`.
+        if kind == SockKind::TcpListener {
+            for k in 0..accept_len {
+                let pos = (accept_head + k) % ACCEPT_BACKLOG_CAP;
+                let Some(&q_srv) = accept_q_snap.get(pos) else {
+                    continue;
                 };
-                let unread = s.rx_len > 0;
-                let eph = s.local_port >= 49_152;
+                if q_srv == NONE_SOCK {
+                    continue;
+                }
+                let q_peer = self.sockets.get_mut(q_srv as usize).map(|qs| {
+                    let info = (
+                        qs.peer_sock,
+                        qs.peer_gen,
+                        qs.peer_node,
+                        qs.blocked_tx_head,
+                        qs.pending_rx_head,
+                    );
+                    let g = qs.generation;
+                    *qs = SocketEntry::empty();
+                    qs.generation = g;
+                    info
+                });
+                if let Some((qp_sock, qp_gen, qp_node, mut qb, mut qprx)) = q_peer {
+                    while qb != NONE_PKT {
+                        let nx = self.packets.get(qb as usize).map_or(NONE_PKT, |p| p.next);
+                        self.free_packet(qb);
+                        qb = nx;
+                    }
+                    while qprx != NONE_PKT {
+                        let nx = self.packets.get(qprx as usize).map_or(NONE_PKT, |p| p.next);
+                        self.free_packet(qprx);
+                        qprx = nx;
+                    }
+                    if qp_sock != NONE_SOCK && self.link_state(node_id, qp_node) == LinkState::Up {
+                        let lat = self.sample_wire_latency(node_id, qp_node, faults);
+                        out.push_wire(
+                            at_ns.saturating_add(lat),
+                            NetWireEvent::TcpRst {
+                                dst_sock: qp_sock,
+                                dst_gen: qp_gen,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Clean TCP close with unacknowledged/blackholed outbound bytes enters `TcpClosing` (`FIN_WAIT_1`)
+        // until `flush_healed_streams` drains all queued segments + `FIN`!
+        if kind == SockKind::TcpEstablished && peer_sock != NONE_SOCK && !unread_data {
+            if !already_fin {
+                self.emit_or_queue_tcp_fin(
+                    s_idx, node_id, src_gen, peer_sock, peer_gen, peer_node, at_ns, faults, out,
+                );
+            }
+            let keep_closing = self
+                .sockets
+                .get(s_idx)
+                .is_some_and(|s| s.blocked_tx_head != NONE_PKT);
+            if keep_closing {
+                if let Some(s) = self.sockets.get_mut(s_idx) {
+                    s.kind = SockKind::TcpClosing;
+                    s.owns_ephemeral_port = false;
+                    s.shutdown_rd = true;
+                    s.shutdown_wr = true;
+                    s.wait_recv = None;
+                }
+                return Ok(0);
+            }
+        }
+
+        let (mut blk_cur, mut prx_cur, udp_snap, udp_head, udp_len) =
+            if let Some(s) = self.sockets.get_mut(s_idx) {
                 let bh = s.blocked_tx_head;
+                let prx = s.pending_rx_head;
                 let uq = s.udp_q;
                 let uh = s.udp_head;
                 let ul = s.udp_len;
                 let gen_keep = s.generation;
                 *s = SocketEntry::empty();
                 s.generation = gen_keep;
-                (p_info, unread, eph, bh, uq, uh, ul)
+                (bh, prx, uq, uh, ul)
             } else {
                 return Err(Errno::EBADF);
             };
 
-        if was_eph && let Some(used) = self.ephemeral_in_use.get_mut(node_id as usize) {
-            *used = used.saturating_sub(1);
-        }
         while blk_cur != NONE_PKT {
             let next = self
                 .packets
@@ -2091,6 +2404,14 @@ impl<'a> SimNet<'a> {
             self.free_packet(blk_cur);
             blk_cur = next;
         }
+        while prx_cur != NONE_PKT {
+            let next = self
+                .packets
+                .get(prx_cur as usize)
+                .map_or(NONE_PKT, |p| p.next);
+            self.free_packet(prx_cur);
+            prx_cur = next;
+        }
         for k in 0..udp_len {
             let pos = (udp_head + k) % UDP_QUEUE_CAP;
             if let Some(&p_id) = udp_snap.get(pos) {
@@ -2098,29 +2419,19 @@ impl<'a> SimNet<'a> {
             }
         }
 
-        if let Some((p_sock, p_gen, p_node, already_fin, last_ns)) = peer_info
-            && self.link_state(node_id, p_node) == LinkState::Up
+        if kind == SockKind::TcpEstablished
+            && peer_sock != NONE_SOCK
+            && unread_data
+            && self.link_state(node_id, peer_node) == LinkState::Up
         {
-            let lat = self.sample_wire_latency(node_id, p_node, faults);
-            let deliver_ns = at_ns.saturating_add(lat).max(last_ns.saturating_add(1));
-            if unread_data {
-                // Closing a TCP socket with unread data sends RST (exact POSIX/Linux behavior!).
-                out.push_wire(
-                    deliver_ns,
-                    NetWireEvent::TcpRst {
-                        dst_sock: p_sock,
-                        dst_gen: p_gen,
-                    },
-                );
-            } else if !already_fin {
-                out.push_wire(
-                    deliver_ns,
-                    NetWireEvent::TcpFin {
-                        dst_sock: p_sock,
-                        dst_gen: p_gen,
-                    },
-                );
-            }
+            let lat = self.sample_wire_latency(node_id, peer_node, faults);
+            out.push_wire(
+                at_ns.saturating_add(lat),
+                NetWireEvent::TcpRst {
+                    dst_sock: peer_sock,
+                    dst_gen: peer_gen,
+                },
+            );
         }
         Ok(0)
     }
@@ -2157,15 +2468,25 @@ impl<'a> SimNet<'a> {
         );
     }
 
-    fn append_rx_bytes(&mut self, sock_idx: usize, src: &[u8]) -> usize {
+    fn append_rx_from_pkt(
+        &mut self,
+        sock_idx: usize,
+        pkt_idx: usize,
+        pkt_off: usize,
+        pkt_take: usize,
+    ) -> usize {
         let Some((head, cur_len)) = self.sockets.get(sock_idx).map(|s| (s.rx_head, s.rx_len))
         else {
             return 0;
         };
         let space = SOCK_RX_BUF_BYTES.saturating_sub(cur_len);
-        let n = src.len().min(space);
-        if let Some(ring) = self.rx_buffers.get_mut(sock_idx) {
-            for (k, &b) in src.iter().take(n).enumerate() {
+        let n = pkt_take.min(space);
+        if let (Some(p_buf), Some(ring)) = (
+            self.pkt_buffers.get(pkt_idx),
+            self.rx_buffers.get_mut(sock_idx),
+        ) && let Some(src) = p_buf.get(pkt_off..(pkt_off + n))
+        {
+            for (k, &b) in src.iter().enumerate() {
                 let pos = (head + cur_len + k) % SOCK_RX_BUF_BYTES;
                 if let Some(dst) = ring.get_mut(pos) {
                     *dst = b;
@@ -2176,6 +2497,80 @@ impl<'a> SimNet<'a> {
             s.rx_len = cur_len + n;
         }
         n
+    }
+
+    fn enqueue_blocked_tx_pkt(&mut self, sock_idx: usize, pkt_idx: u32) {
+        if let Some(s) = self.sockets.get_mut(sock_idx) {
+            let old_t = s.blocked_tx_tail;
+            if old_t == NONE_PKT {
+                s.blocked_tx_head = pkt_idx;
+            } else if let Some(tp) = self.packets.get_mut(old_t as usize) {
+                tp.next = pkt_idx;
+            }
+            s.blocked_tx_tail = pkt_idx;
+        }
+    }
+
+    fn enqueue_pending_rx_pkt(&mut self, sock_idx: usize, pkt_idx: u32, start_off: u16) {
+        if let Some(s) = self.sockets.get_mut(sock_idx) {
+            let old_t = s.pending_rx_tail;
+            if old_t == NONE_PKT {
+                s.pending_rx_head = pkt_idx;
+                s.pending_rx_off = start_off;
+            } else if let Some(tp) = self.packets.get_mut(old_t as usize) {
+                tp.next = pkt_idx;
+            }
+            s.pending_rx_tail = pkt_idx;
+        }
+    }
+
+    fn replenish_rx_from_pending(&mut self, sock_idx: usize) {
+        while let Some((head_pkt, off_u16, cur_len)) = self
+            .sockets
+            .get(sock_idx)
+            .map(|s| (s.pending_rx_head, s.pending_rx_off, s.rx_len))
+        {
+            if head_pkt == NONE_PKT || cur_len >= SOCK_RX_BUF_BYTES {
+                break;
+            }
+            let pkt_len = self
+                .packets
+                .get(head_pkt as usize)
+                .map_or(0, |p| p.len as usize);
+            let off = off_u16 as usize;
+            let rem = pkt_len.saturating_sub(off);
+            let take = rem.min(SOCK_RX_BUF_BYTES - cur_len);
+            if take > 0 {
+                let _ = self.append_rx_from_pkt(sock_idx, head_pkt as usize, off, take);
+            }
+            let new_off = off + take;
+            if new_off >= pkt_len {
+                let next_p = self
+                    .packets
+                    .get_mut(head_pkt as usize)
+                    .map_or(NONE_PKT, |p| {
+                        let n = p.next;
+                        p.next = NONE_PKT;
+                        n
+                    });
+                if let Some(s) = self.sockets.get_mut(sock_idx) {
+                    s.pending_rx_head = next_p;
+                    s.pending_rx_off = 0;
+                    if next_p == NONE_PKT {
+                        s.pending_rx_tail = NONE_PKT;
+                    }
+                }
+                self.free_packet(head_pkt);
+            } else {
+                if let Some(s) = self.sockets.get_mut(sock_idx) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        s.pending_rx_off = new_off as u16;
+                    }
+                }
+                break;
+            }
+        }
     }
 
     fn pop_rx_bytes(&mut self, sock_idx: usize, dst: &mut [u8]) -> usize {
@@ -2194,6 +2589,7 @@ impl<'a> SimNet<'a> {
             s.rx_head = (head + n) % SOCK_RX_BUF_BYTES;
             s.rx_len = cur_len - n;
         }
+        self.replenish_rx_from_pending(sock_idx);
         n
     }
 
@@ -2335,8 +2731,12 @@ impl<'a> SimNet<'a> {
         local_port: u16,
     ) -> Result<(u16, u16), Errno> {
         for (idx, s) in self.sockets.iter_mut().enumerate() {
-            if s.kind == SockKind::Free && s.generation < u16::MAX {
-                let next_gen = s.generation.wrapping_add(1).max(1);
+            if s.kind == SockKind::Free {
+                let next_gen = if s.generation >= RawIoHandle::MAX_VIRTUAL_GENERATION {
+                    1
+                } else {
+                    s.generation.wrapping_add(1).max(1)
+                };
                 *s = SocketEntry::empty();
                 s.kind = kind;
                 s.generation = next_gen;
@@ -2365,7 +2765,15 @@ impl<'a> SimNet<'a> {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn alloc_packet(&mut self, dst_sock: u16, dst_gen: u16, data: &[u8]) -> Option<u32> {
+    fn alloc_packet(
+        &mut self,
+        src_sock: u16,
+        src_gen: u16,
+        dst_sock: u16,
+        dst_gen: u16,
+        is_fin: bool,
+        data: &[u8],
+    ) -> Option<u32> {
         if self.free_pkt_head == NONE_PKT || data.len() > MAX_PACKET_BYTES {
             return None;
         }
@@ -2373,7 +2781,10 @@ impl<'a> SimNet<'a> {
         let next = self.packets.get_mut(idx as usize).map_or(NONE_PKT, |p| {
             let n = p.next;
             p.in_use = true;
+            p.is_fin = is_fin;
             p.next = NONE_PKT;
+            p.src_sock = src_sock;
+            p.src_gen = src_gen;
             p.dst_sock = dst_sock;
             p.dst_gen = dst_gen;
             p.len = data.len() as u16;

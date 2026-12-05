@@ -33,11 +33,14 @@ impl RawIoHandle {
         matches!(self, Self::DirectSlot { .. })
     }
 
-    /// Packs a 16-bit virtual descriptor slot and 16-bit non-zero generation into a `u32` CQE result.
+    /// Maximum 15-bit virtual generation (`0x7FFE`) so packed `u32` CQE results keep sign bit 31 `0`.
+    pub const MAX_VIRTUAL_GENERATION: u16 = 0x7FFE;
+
+    /// Packs a 16-bit virtual descriptor slot and 15-bit non-zero generation into a `u32` CQE result.
     #[must_use]
     #[inline]
     pub const fn pack_virtual_u32(slot: u16, generation: u16) -> u32 {
-        ((generation as u32) << 16) | (slot as u32)
+        (((generation & 0x7FFF) as u32) << 16) | (slot as u32)
     }
 
     /// Unpacks a `u32` CQE result produced by [`Self::pack_virtual_u32`] into [`Self::Virtual`].
@@ -46,7 +49,7 @@ impl RawIoHandle {
     pub const fn unpack_virtual_u32(packed: u32) -> Self {
         Self::Virtual {
             id: packed & 0xFFFF,
-            generation: packed >> 16,
+            generation: (packed >> 16) & 0x7FFF,
         }
     }
 }

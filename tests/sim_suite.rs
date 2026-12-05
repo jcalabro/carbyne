@@ -157,8 +157,8 @@ fn test_inductive_event_wheel_oracle() {
 
 /// 2. Triple Determinism Proof (Repeatability + Dual-Arena ASLR Canary + Cross-ISA Equivalence).
 fn test_triple_determinism_and_aslr_canary() {
-    const EXPECTED_CROSS_ISA_DIGEST: u64 = 0x148e_d47a_27e2_21f8;
-    const EXPECTED_CROSS_ISA_TRACE_DIGEST: u64 = 0x2666_9133_e7a1_86c0;
+    const EXPECTED_CROSS_ISA_DIGEST: u64 = 0xf417_25e5_3c7e_5340;
+    const EXPECTED_CROSS_ISA_TRACE_DIGEST: u64 = 0xf524_05d4_ee49_cc46;
 
     let canonical_seed = Seed::from_u64(0x51A0_0000_2026_0503);
     let mut prof_rng = Rng::from_seed(canonical_seed.derive(b"sim.swarm_profile", 0));
@@ -759,6 +759,318 @@ fn test_confinement_multishot_sendzc_and_cli() {
     );
 }
 
+/// Stopping Point #2 Adversarial Review Regressions (`C1`, `C2`, `H1`..`H6`, `M1`..`M7`).
+#[allow(clippy::too_many_lines)]
+fn test_adversarial_sp2_regressions() {
+    // 1. `C1` + `C2` + `H1` + `M4`: Sector refcount conservation across sync->overwrite->crash->reboot->overwrite->crash,
+    //    stale `ShardCtx<'a>` safety across reboot, `SimSmp` crash reset, and multi-task fan-in waiters.
+    let Ok(mut map) = map_sim_memory(12 * 1024 * 1024) else {
+        rcore::exit(121);
+    };
+    let mut arena = map.arena();
+    let mut cfg = SimConfig::new(Seed::from_u64(0x5B02_C1C2), 1, 2);
+    cfg.io_buf_size = 16_384; // `M7`: > 4 KiB `IoBuf` capacity (`16 KiB`)!
+    cfg.profile = SwarmProfile::healthy();
+    let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
+        rcore::exit(122);
+    };
+    let Ok(smp_val) = SimSmp::<u64>::new_in(&mut arena, 1, 2, 1) else {
+        rcore::exit(122);
+    };
+    let Ok(smp_mut) = arena.alloc_val(smp_val) else {
+        rcore::exit(122);
+    };
+    let smp: &_ = smp_mut;
+
+    let Some((stale_ctx, stale_pool)) = sim.shard_handles(0, ShardId::new(0)) else {
+        rcore::exit(123);
+    };
+    let Some(held_across_crash_buf) = stale_pool.acquire_one() else {
+        rcore::exit(123);
+    };
+    let Ok(root0) = sim.open_node_root_dir(0) else {
+        rcore::exit(123);
+    };
+
+    // Park a task on `SimSmp::recv` on shard 1 before crashing node 0 (`H1`), while shard 0 writes+syncs+overwrites `a.dat` (`C1`).
+    if let Some((ctx1, _)) = sim.shard_handles(0, ShardId::new(1)) {
+        let _ = sim.spawn_on(0, ShardId::new(1), async move {
+            let _ = smp.recv(ctx1, ShardId::new(0)).await;
+        });
+    }
+    let _ = sim.spawn_on(0, ShardId::new(0), async move {
+        let Some(mut b) = stale_pool.acquire_one() else {
+            return;
+        };
+        let how = OpenHow::new(
+            rcore::path::OpenFlags::RDWR
+                | rcore::path::OpenFlags::CREAT
+                | rcore::path::OpenFlags::TRUNC,
+            FileMode::PRIVATE_FILE,
+            ResolveFlags::BENEATH,
+        )
+        .unwrap_or_else(|_| OpenHow::create_read_write(FileMode::PRIVATE_FILE));
+        let (f_res, b1) = stale_ctx
+            .open_file_at(&root0, b"a.dat", how, None, b, None)
+            .await;
+        b = b1;
+        let Ok(file) = f_res else {
+            return;
+        };
+        let _ = b.resize_zeroed(12_288);
+        b.as_mut_slice().fill(0xAA);
+        let (w1, b2) = stale_ctx.write_all_at(&file, 0, b, None).await;
+        b = b2;
+        if w1.is_err() {
+            return;
+        }
+        let _ = stale_ctx.fsync(&file, false, None).await;
+        let _ = stale_ctx.fsync_dir(&root0, None).await;
+        // Overwrite offset 0 (`rc(A)` drops to 1 while `vs = B`) WITHOUT fsync!
+        b.as_mut_slice()[..512].fill(0xBB);
+        let (_, b3) = stale_ctx.write_at(&file, 0, b, None).await;
+        drop(b3);
+    });
+    let _ = sim.run_with_smp_until(smp, 5_000_000, 10_000);
+
+    // Crash #1 -> `vol[0]` reverts to `A`; `share_sector(A)` MUST restore `rc(A) == 2` (`C1`)!
+    sim.crash_node(0);
+    check(sim.storage().verify_sector_refcounts(), 124);
+    check(sim.reboot_node(0).is_ok(), 125);
+
+    // `C2`: Using `stale_ctx` or dropping `held_across_crash_buf` after `reboot_node` MUST be 100% memory-safe!
+    check(stale_ctx.spawn(async {}).is_err(), 126);
+    drop(held_across_crash_buf);
+
+    // Rebooted node: verify `12_288 B` single-call `read_at` (`M7`), overwrite `a.dat` + allocate `b.dat`, and test 2-sender fan-in on `smp` (`H1` + `M4`)!
+    let Ok(root_reb) = sim.open_node_root_dir(0) else {
+        rcore::exit(127);
+    };
+    let Ok(ok_post_reboot) = arena.alloc_val(Cell::new(false)) else {
+        rcore::exit(127);
+    };
+    let ok_ref: &_ = ok_post_reboot;
+    if let Some((rctx1, _)) = sim.shard_handles(0, ShardId::new(1)) {
+        let _ = sim.spawn_on(0, ShardId::new(1), async move {
+            let v1 = smp.recv(rctx1, ShardId::new(0)).await;
+            let v2 = smp.recv(rctx1, ShardId::new(0)).await;
+            let v3 = smp.recv(rctx1, ShardId::new(0)).await;
+            let _ = smp.send(rctx1, ShardId::new(0), v1 + v2 + v3).await;
+        });
+    }
+    if let Some((rctx0, rpool0)) = sim.shard_handles(0, ShardId::new(0)) {
+        // Two concurrent senders on the capacity-1 SPSC channel (`M4` multi-waiter test).
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let _ = smp.send(rctx0, ShardId::new(1), 10).await;
+            let _ = smp.send(rctx0, ShardId::new(1), 20).await;
+        });
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let _ = smp.send(rctx0, ShardId::new(1), 30).await;
+        });
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let sum = smp.recv(rctx0, ShardId::new(1)).await;
+            if sum != 60 {
+                return;
+            }
+            let Some(mut b) = rpool0.acquire_one() else {
+                return;
+            };
+            let rw_how = OpenHow::new(
+                rcore::path::OpenFlags::RDWR,
+                FileMode::ZERO,
+                ResolveFlags::BENEATH,
+            )
+            .unwrap_or_else(|_| OpenHow::create_read_write(FileMode::PRIVATE_FILE));
+            let (f_res, b1) = rctx0
+                .open_file_at(&root_reb, b"a.dat", rw_how, None, b, None)
+                .await;
+            b = b1;
+            let Ok(file_a) = f_res else {
+                return;
+            };
+            // `M7`: Single `read_at` into `16 KiB` `IoBuf` must return all `12,288` bytes!
+            let (r_res, b2) = rctx0.read_at(&file_a, 0, b, None).await;
+            b = b2;
+            if r_res != Ok(12_288) || !b.as_slice().iter().all(|&x| x == 0xAA) {
+                return;
+            }
+            // Overwrite `a.dat` offset 0 (`EnsureWritable` COW releases 1 ref of `A`), then allocate `b.dat`!
+            b.clear();
+            let _ = b.resize_zeroed(512);
+            b.as_mut_slice().fill(0xCC);
+            let (_, b3) = rctx0.write_at(&file_a, 0, b, None).await;
+            b = b3;
+
+            let how_c = OpenHow::create_read_write(FileMode::PRIVATE_FILE);
+            let (other_open_res, b4) = rctx0
+                .open_file_at(&root_reb, b"b.dat", how_c, None, b, None)
+                .await;
+            b = b4;
+            if let Ok(file_b) = other_open_res {
+                b.clear();
+                let _ = b.resize_zeroed(512);
+                b.as_mut_slice().fill(0xDD);
+                let (_, b5) = rctx0.write_all_at(&file_b, 0, b, None).await;
+                b = b5;
+                let _ = rctx0.fsync(&file_b, false, None).await;
+                let _ = rctx0.fsync_dir(&root_reb, None).await;
+            }
+            drop(b);
+            ok_ref.set(true);
+        });
+    }
+    let _ = sim.run_with_smp_until(smp, 20_000_000, 20_000);
+    check(ok_post_reboot.get(), 128);
+
+    // Crash #2: `a.dat`'s durable bytes MUST STILL be `0xAA` (never overwritten by `b.dat`'s `0xDD`!), and refcounts exact!
+    sim.crash_node(0);
+    check(sim.storage().verify_sector_refcounts(), 129);
+    check(sim.reboot_node(0).is_ok(), 130);
+    let Ok(root_reb2) = sim.open_node_root_dir(0) else {
+        rcore::exit(130);
+    };
+    let Ok(verified_durable) = arena.alloc_val(Cell::new(false)) else {
+        rcore::exit(130);
+    };
+    let vd_ref: &_ = verified_durable;
+    if let Some((ctx_v, pool_v)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let Some(b) = pool_v.acquire_one() else {
+                return;
+            };
+            let (f_res, b1) = ctx_v
+                .open_file_at(&root_reb2, b"a.dat", OpenHow::read_only(), None, b, None)
+                .await;
+            let Ok(fa) = f_res else {
+                return;
+            };
+            let (r_res, b2) = ctx_v.read_at(&fa, 0, b1, None).await;
+            if r_res == Ok(12_288) && b2.as_slice().iter().all(|&x| x == 0xAA) {
+                vd_ref.set(true);
+            }
+        });
+    }
+    let _ = sim.run_until(10_000_000, 10_000);
+    check(
+        verified_durable.get() && sim.storage().verify_sector_refcounts(),
+        131,
+    );
+
+    // 2. `H3` (>16 KiB TCP RX overflow) + `H4` (Blackhole `close` FIN delivery) + `H2` (cancelled Open/SendZc conservation) + `H6` (256-bit CLI seed).
+    let derived = Seed::from_u64(0x1234).derive(b"sim.swarm_seed", 17);
+    let mut hex_arg = [0u8; 66];
+    hex_arg[0] = b'0';
+    hex_arg[1] = b'x';
+    for (i, &byte) in derived.as_bytes().iter().enumerate() {
+        const H: &[u8; 16] = b"0123456789abcdef";
+        hex_arg[2 + i * 2] = H[(byte >> 4) as usize];
+        hex_arg[2 + i * 2 + 1] = H[(byte & 0x0f) as usize];
+    }
+    let Ok(cli256) = SimCliOptions::parse_slice(&[b"rcore_sim", b"--seed", &hex_arg]) else {
+        rcore::exit(132);
+    };
+    check(cli256.seed == derived, 132);
+
+    let mut ncfg = SimConfig::new(Seed::from_u64(0x5B02_4344), 2, 1);
+    ncfg.profile = SwarmProfile::healthy();
+    ncfg.storage.max_open_handles = 12;
+    let Ok(mut nsim) = SimEngine::new_in(&mut arena, ncfg) else {
+        rcore::exit(133);
+    };
+    let Ok((lst, saddr)) = nsim.bind_tcp_listener(0, 9300) else {
+        rcore::exit(133);
+    };
+    let Ok(csock) = nsim.open_tcp_socket(1) else {
+        rcore::exit(133);
+    };
+    let Ok(nroot) = nsim.open_node_root_dir(0) else {
+        rcore::exit(133);
+    };
+    let Ok(stream_ok) = arena.alloc_val(Cell::new(false)) else {
+        rcore::exit(133);
+    };
+    let stream_ok_ref: &_ = stream_ok;
+
+    if let Some((sctx, spool)) = nsim.shard_handles(0, ShardId::new(0)) {
+        let _ = nsim.spawn_on(0, ShardId::new(0), async move {
+            // `H2`: Cancel 24 `open_file_at` futures on a 12-slot handle table without leaking handles!
+            let iters = if cfg!(miri) { 6usize } else { 24usize };
+            for _ in 0..iters {
+                let Some(b) = spool.acquire_one() else {
+                    return;
+                };
+                drop(sctx.open_file_at(&nroot, b"no.txt", OpenHow::read_only(), None, b, None));
+                sctx.yield_now().await;
+            }
+            let Ok(conn) = sctx.accept(&lst, None).await else {
+                return;
+            };
+            // Wait until sender has stuffed 24 KiB (> 16 KiB `SOCK_RX_BUF_BYTES`) AND closed under Blackhole + healed!
+            let _ = sctx.sleep(Duration::from_millis_saturating(20)).await;
+            let Some(mut buf) = spool.acquire_one() else {
+                return;
+            };
+            let mut total = 0usize;
+            loop {
+                let (r, b2) = sctx.recv_some(&conn, buf, None).await;
+                buf = b2;
+                match r {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !buf.as_slice()[..n].iter().all(|&v| v == 0x5A) {
+                            return;
+                        }
+                        total += n;
+                    }
+                    Err(_) => return,
+                }
+            }
+            drop(buf);
+            let _ = sctx.close_raw(conn.into_raw(), None).await;
+            let _ = sctx.close_raw(lst.into_raw(), None).await;
+            let _ = sctx.close_raw(nroot.into_raw(), None).await;
+            if total == 24 * 1024 + 128 {
+                stream_ok_ref.set(true);
+            }
+        });
+    }
+    if let Some((cctx, cpool)) = nsim.shard_handles(1, ShardId::new(0)) {
+        let _ = nsim.spawn_on(1, ShardId::new(0), async move {
+            if cctx.connect(&csock, saddr, None).await.is_err() {
+                return;
+            }
+            let Some(mut buf) = cpool.acquire_one() else {
+                return;
+            };
+            let _ = buf.resize_zeroed(4_096);
+            buf.as_mut_slice().fill(0x5A);
+            for _ in 0..6 {
+                let (sr, b2) = cctx.send_all(&csock, buf, None).await;
+                buf = b2;
+                if sr.is_err() {
+                    return;
+                }
+            }
+            // Wait for test harness to enable Blackhole at 5ms, then send 128B + close!
+            let _ = cctx.sleep(Duration::from_millis_saturating(8)).await;
+            buf.truncate(128);
+            let (_, b3) = cctx.send_all(&csock, buf, None).await;
+            drop(b3);
+            let _ = cctx.close_raw(csock.into_raw(), None).await;
+        });
+    }
+
+    let _ = nsim.run_until(5_000_000, 10_000);
+    nsim.net_mut().set_link_state(1, 0, LinkState::Blackhole);
+    let _ = nsim.run_until(12_000_000, 10_000);
+    nsim.heal_network();
+    let _ = nsim.run_until(50_000_000, 50_000);
+    check(stream_ok.get(), 134);
+    if let Some((_, spool)) = nsim.shard_handles(0, ShardId::new(0)) {
+        check(spool.available() == spool.capacity(), 135);
+    }
+}
+
 fn main(_args: rcore::ProcessArgs) -> i32 {
     test_inductive_event_wheel_oracle();
     test_triple_determinism_and_aslr_canary();
@@ -766,6 +1078,7 @@ fn main(_args: rcore::ProcessArgs) -> i32 {
     test_deadlock_detector_4_shard_cycle();
     test_fault_shrinker_and_dfs_explorer();
     test_confinement_multishot_sendzc_and_cli();
+    test_adversarial_sp2_regressions();
     let _ = rcore::write_stdout_all(b"sim_suite ok\n");
     0
 }

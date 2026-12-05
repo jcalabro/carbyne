@@ -10,6 +10,88 @@ use crate::collections::{FullError, SlotKey};
 use crate::io::ShardId;
 use crate::rt::{ShardCtx, WaitReason};
 
+/// Hook notified by [`super::cluster::SimEngine::crash_node`] so attached SPSC meshes wipe
+/// in-flight messages and parked waiters on power-cord-pull crashes (`H1`).
+pub trait SimCrashListener {
+    fn on_node_crash(&self, node_id: u16);
+}
+
+const MAX_CHAN_WAITERS: usize = 16;
+
+struct WaiterQueue<'a> {
+    items: [Option<(ShardCtx<'a>, SlotKey)>; MAX_CHAN_WAITERS],
+    len: usize,
+}
+
+impl<'a> WaiterQueue<'a> {
+    const fn new() -> Self {
+        Self {
+            items: [None; MAX_CHAN_WAITERS],
+            len: 0,
+        }
+    }
+
+    fn push_unique(&mut self, ctx: ShardCtx<'a>, key: SlotKey) {
+        for slot in self.items.iter_mut().take(self.len) {
+            if slot.is_some_and(|(_, k)| k == key) {
+                *slot = Some((ctx, key));
+                return;
+            }
+        }
+        if let Some(dst) = self.items.get_mut(self.len) {
+            *dst = Some((ctx, key));
+            self.len += 1;
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<(ShardCtx<'a>, SlotKey)> {
+        if self.len == 0 {
+            return None;
+        }
+        let first = self.items.first().copied().flatten();
+        for i in 1..self.len {
+            if let Some(val) = self.items.get(i).copied()
+                && let Some(dst) = self.items.get_mut(i - 1)
+            {
+                *dst = val;
+            }
+        }
+        self.len -= 1;
+        if let Some(last) = self.items.get_mut(self.len) {
+            *last = None;
+        }
+        first
+    }
+
+    fn remove_key(&mut self, key: SlotKey) {
+        let mut pos = None;
+        for (i, slot) in self.items.iter().take(self.len).enumerate() {
+            if slot.is_some_and(|(_, k)| k == key) {
+                pos = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = pos {
+            for i in (idx + 1)..self.len {
+                if let Some(val) = self.items.get(i).copied()
+                    && let Some(dst) = self.items.get_mut(i - 1)
+                {
+                    *dst = val;
+                }
+            }
+            self.len -= 1;
+            if let Some(last) = self.items.get_mut(self.len) {
+                *last = None;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.items.fill(None);
+        self.len = 0;
+    }
+}
+
 /// Event emitted when a cross-shard SPSC message finishes traversing the simulated interconnect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmpDelivery {
@@ -42,6 +124,8 @@ struct PendingDeliveryRing {
     items: [SmpDelivery; 1024],
     head: usize,
     len: usize,
+    woken_senders: [(u16, u16); 256],
+    woken_len: usize,
 }
 
 impl PendingDeliveryRing {
@@ -55,7 +139,31 @@ impl PendingDeliveryRing {
             }; 1024],
             head: 0,
             len: 0,
+            woken_senders: [(0, 0); 256],
+            woken_len: 0,
         }
+    }
+
+    fn push_woken_sender(&mut self, node_id: u16, shard_id: u16) {
+        if self
+            .woken_senders
+            .get(..self.woken_len)
+            .is_some_and(|s| s.contains(&(node_id, shard_id)))
+        {
+            return;
+        }
+        if let Some(slot) = self.woken_senders.get_mut(self.woken_len) {
+            *slot = (node_id, shard_id);
+            self.woken_len += 1;
+        }
+    }
+
+    fn pop_woken_sender(&mut self) -> Option<(u16, u16)> {
+        if self.woken_len == 0 {
+            return None;
+        }
+        self.woken_len -= 1;
+        self.woken_senders.get(self.woken_len).copied()
     }
 
     fn push(&mut self, d: SmpDelivery) -> bool {
@@ -100,8 +208,8 @@ struct ChannelSlot<'a, T> {
     in_use: u32,
     capacity: u32,
     last_delivery_ns: u64,
-    send_waiter: Option<(ShardCtx<'a>, SlotKey)>,
-    recv_waiter: Option<(ShardCtx<'a>, SlotKey)>,
+    send_waiters: WaiterQueue<'a>,
+    recv_waiters: WaiterQueue<'a>,
     _marker: core::marker::PhantomData<T>,
 }
 
@@ -169,8 +277,8 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 in_use: 0,
                 capacity: pair_cap,
                 last_delivery_ns: 0,
-                send_waiter: None,
-                recv_waiter: None,
+                send_waiters: WaiterQueue::new(),
+                recv_waiters: WaiterQueue::new(),
                 _marker: core::marker::PhantomData,
             }
         })?;
@@ -221,6 +329,14 @@ impl<'a, T: 'a> SimSmp<'a, T> {
     pub fn pop_staged_delivery(&self) -> Option<SmpDelivery> {
         let ring = self.pending_deliveries.take()?;
         let out = ring.pop();
+        self.pending_deliveries.set(Some(ring));
+        out
+    }
+
+    /// Pops `(node_id, shard_id)` pairs whose backpressured senders were woken by `try_recv`.
+    pub fn pop_woken_sender_shard(&self) -> Option<(u16, u16)> {
+        let ring = self.pending_deliveries.take()?;
+        let out = ring.pop_woken_sender();
         self.pending_deliveries.set(Some(ring));
         out
     }
@@ -342,7 +458,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 if ch.transit_head == NONE_SLOT {
                     return None;
                 }
-                (ch.transit_head, ch.recv_waiter.take())
+                (ch.transit_head, ch.recv_waiters.pop_front())
             };
             let next_transit = st.pool.get_mut(head_slot as usize).map_or(NONE_SLOT, |s| {
                 let n = s.next;
@@ -385,7 +501,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 if ch.ready_head == NONE_SLOT {
                     return (None, None);
                 }
-                (ch.ready_head, ch.send_waiter.take())
+                (ch.ready_head, ch.send_waiters.pop_front())
             };
             let (val, next_ready) =
                 st.pool
@@ -409,8 +525,11 @@ impl<'a, T: 'a> SimSmp<'a, T> {
 
         if val_opt.is_some()
             && let Some((s_ctx, s_tk)) = send_waiter
+            && s_ctx.wake_task_key(s_tk)
+            && let Some(ring) = self.pending_deliveries.take()
         {
-            let _ = s_ctx.wake_task_key(s_tk);
+            ring.push_woken_sender(s_ctx.node_id(), s_ctx.shard_id().as_u16());
+            self.pending_deliveries.set(Some(ring));
         }
         val_opt
     }
@@ -461,6 +580,18 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                     let _ = ring.push(d);
                 }
             }
+            let mut kept_woken = 0usize;
+            for i in 0..ring.woken_len {
+                if let Some(&(wn, ws)) = ring.woken_senders.get(i)
+                    && wn != node_id
+                {
+                    if let Some(dst) = ring.woken_senders.get_mut(kept_woken) {
+                        *dst = (wn, ws);
+                    }
+                    kept_woken += 1;
+                }
+            }
+            ring.woken_len = kept_woken;
             self.pending_deliveries.set(Some(ring));
         }
 
@@ -480,8 +611,8 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                     ch.ready_head = NONE_SLOT;
                     ch.ready_tail = NONE_SLOT;
                     ch.in_use = 0;
-                    ch.send_waiter = None;
-                    ch.recv_waiter = None;
+                    ch.send_waiters.clear();
+                    ch.recv_waiters.clear();
                     (th, rh)
                 };
                 while t_cur != NONE_SLOT {
@@ -509,12 +640,18 @@ impl<'a, T: 'a> SimSmp<'a, T> {
     }
 }
 
+impl<'a, T: 'a> SimCrashListener for SimSmp<'a, T> {
+    fn on_node_crash(&self, node_id: u16) {
+        self.crash_node(node_id);
+    }
+}
+
 impl<T> Drop for SimSmp<'_, T> {
     fn drop(&mut self) {
         if let Some(guard) = self.inner.take() {
             for ch in guard.channels.iter_mut() {
-                ch.send_waiter = None;
-                ch.recv_waiter = None;
+                ch.send_waiters.clear();
+                ch.recv_waiters.clear();
                 ch.transit_head = NONE_SLOT;
                 ch.transit_tail = NONE_SLOT;
                 ch.ready_head = NONE_SLOT;
@@ -576,7 +713,7 @@ impl<'a, T: 'a> Future for SmpSendFuture<'_, 'a, T> {
                 this.parked_key = Some(tk);
                 this.smp.with_inner(|st| {
                     if let Some(ch) = st.channels.get_mut(c_idx) {
-                        ch.send_waiter = Some((this.src_ctx, tk));
+                        ch.send_waiters.push_unique(this.src_ctx, tk);
                     }
                 });
                 this.src_ctx
@@ -597,10 +734,8 @@ impl<T> Drop for SmpSendFuture<'_, '_, T> {
             )
         {
             self.smp.with_inner(|st| {
-                if let Some(ch) = st.channels.get_mut(c_idx)
-                    && ch.send_waiter.is_some_and(|(_, k)| k == tk)
-                {
-                    ch.send_waiter = None;
+                if let Some(ch) = st.channels.get_mut(c_idx) {
+                    ch.send_waiters.remove_key(tk);
                 }
             });
         }
@@ -644,7 +779,7 @@ impl<'a, T: 'a> Future for SmpRecvFuture<'_, 'a, T> {
             this.parked_key = Some(tk);
             this.smp.with_inner(|st| {
                 if let Some(ch) = st.channels.get_mut(c_idx) {
-                    ch.recv_waiter = Some((this.dst_ctx, tk));
+                    ch.recv_waiters.push_unique(this.dst_ctx, tk);
                 }
             });
             this.dst_ctx
@@ -664,10 +799,8 @@ impl<T> Drop for SmpRecvFuture<'_, '_, T> {
             )
         {
             self.smp.with_inner(|st| {
-                if let Some(ch) = st.channels.get_mut(c_idx)
-                    && ch.recv_waiter.is_some_and(|(_, k)| k == tk)
-                {
-                    ch.recv_waiter = None;
+                if let Some(ch) = st.channels.get_mut(c_idx) {
+                    ch.recv_waiters.remove_key(tk);
                 }
             });
         }

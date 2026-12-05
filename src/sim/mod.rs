@@ -28,7 +28,7 @@ pub use fault::{
 };
 pub use net::{LinkPolicy, LinkState, NET_HANDLE_TAG, NetWireEvent, SimNet, SimNetConfig};
 pub use shrink::{FaultShrinker, MAX_SHRUNK_FAULTS, ShrinkResult};
-pub use smp::{SimSmp, SmpDelivery, SmpRecvFuture, SmpSendFuture};
+pub use smp::{SimCrashListener, SimSmp, SmpDelivery, SmpRecvFuture, SmpSendFuture};
 pub use storage::{
     MAX_DENTRIES_PER_DIR, MAX_NAME_BYTES, MAX_SECTORS_PER_FILE, SECTOR_BYTES, SimStorage,
     SimStorageConfig, decode_statx_buffer,

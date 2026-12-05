@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use core::cell::Cell;
 use core::fmt::Write as _;
 
 use crate::ProcessArgs;
@@ -94,9 +95,14 @@ impl SimCliOptions {
                 return Ok(opts);
             } else if arg == b"--seed" || arg == b"-s" {
                 let val = iter.next().ok_or(CliParseError::MissingValue)?;
-                let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
-                opts.seed_u64 = n;
-                opts.seed = Seed::from_u64(n);
+                if let Some((s256, head_u64)) = parse_seed_256_hex(val) {
+                    opts.seed = s256;
+                    opts.seed_u64 = head_u64;
+                } else {
+                    let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
+                    opts.seed_u64 = n;
+                    opts.seed = Seed::from_u64(n);
+                }
             } else if arg == b"--seeds" || arg == b"-n" {
                 let val = iter.next().ok_or(CliParseError::MissingValue)?;
                 let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
@@ -132,6 +138,53 @@ impl SimCliOptions {
             }
         }
         Ok(opts)
+    }
+}
+
+#[must_use]
+pub fn parse_seed_256_hex(bytes: &[u8]) -> Option<(Seed, u64)> {
+    let hex = bytes
+        .strip_prefix(b"0x")
+        .or_else(|| bytes.strip_prefix(b"0X"))
+        .unwrap_or(bytes);
+    let mut raw = [0u8; 32];
+    let mut nibbles = 0usize;
+    let mut cur_byte = 0u8;
+    for &b in hex {
+        if b == b'_' {
+            continue;
+        }
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        if (nibbles & 1) == 0 {
+            cur_byte = d << 4;
+        } else {
+            let slot = raw.get_mut(nibbles >> 1)?;
+            *slot = cur_byte | d;
+        }
+        nibbles += 1;
+    }
+    if nibbles != 64 {
+        return None;
+    }
+    let head = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    Some((Seed::from_bytes(raw), head))
+}
+
+fn format_seed_cli_arg(seed: Seed, out: &mut ByteBuf<'_>) {
+    const fn nibble_hex(n: u8) -> u8 {
+        if n < 10 { b'0' + n } else { b'a' + (n - 10) }
+    }
+    let _ = out.put_slice(b"0x");
+    for &b in seed.as_bytes() {
+        let _ = out.put_u8(nibble_hex(b >> 4));
+        let _ = out.put_u8(nibble_hex(b & 0x0f));
     }
 }
 
@@ -210,6 +263,11 @@ pub fn run_reference_cluster_seed(
     let smp_val = SimSmp::new_in(arena, nodes, shards, 32).map_err(SwarmFailure::Alloc)?;
     let smp: &SimSmp<'_, u64> = arena.alloc_val(smp_val).map_err(SwarmFailure::Alloc)?;
 
+    let committed_flag = arena
+        .alloc_val(Cell::new(false))
+        .map_err(SwarmFailure::Alloc)?;
+    let comm_ref: &_ = committed_flag;
+
     // Bind TCP RPC listener on Node 0 Shard 0 and persist durable WAL blocks with CRC/FNV frames.
     let Ok((listener, srv_addr)) = sim.bind_tcp_listener(0, 9000) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 1 });
@@ -222,7 +280,7 @@ pub fn run_reference_cluster_seed(
         let _ = sim.spawn_on(
             0,
             ShardId::new(0),
-            run_server_shard0(ctx0, pool0, listener, root_dir_0, smp, shards),
+            run_server_shard0(ctx0, pool0, listener, root_dir_0, smp, shards, comm_ref),
         );
     }
     if shards > 1
@@ -252,7 +310,7 @@ pub fn run_reference_cluster_seed(
         });
     }
 
-    // Phase 2: Heal & Converge.
+    // Phase 2: Heal & Converge (if Chaos faulted the initial attempt, run a clean healed round!).
     sim.heal_network();
     let heal_end_ns = sim.now_ns().saturating_add(500_000_000);
     let out2 = sim.run_with_smp_until(smp, heal_end_ns, 200_000);
@@ -262,8 +320,54 @@ pub fn run_reference_cluster_seed(
             stalled_tasks: rep.stalled_tasks,
         });
     }
+    if sim.total_active_tasks() != 0 {
+        return Err(SwarmFailure::LivenessFailure { seed, code: 3 });
+    }
 
-    sim.note_committed_ops(1);
+    if !committed_flag.get() {
+        let Ok((listener2, srv_addr2)) = sim.bind_tcp_listener(0, 9001) else {
+            return Err(SwarmFailure::LivenessFailure { seed, code: 4 });
+        };
+        let Ok(root_dir_2) = sim.open_node_root_dir(0) else {
+            return Err(SwarmFailure::LivenessFailure { seed, code: 5 });
+        };
+        if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
+            let _ = sim.spawn_on(
+                0,
+                ShardId::new(0),
+                run_server_shard0(ctx0, pool0, listener2, root_dir_2, smp, shards, comm_ref),
+            );
+        }
+        if shards > 1
+            && let Some((ctx0_s1, _)) = sim.shard_handles(0, ShardId::new(1))
+        {
+            let _ = sim.spawn_on(0, ShardId::new(1), run_worker_shard1(ctx0_s1, smp));
+        }
+        if let Ok(cli_sock2) = sim.open_tcp_socket(client_node)
+            && let Some((cli_ctx, cli_pool)) = sim.shard_handles(client_node, ShardId::new(0))
+        {
+            let _ = sim.spawn_on(
+                client_node,
+                ShardId::new(0),
+                run_client_workload(cli_ctx, cli_pool, cli_sock2, srv_addr2),
+            );
+        }
+        let heal_end_ns2 = sim.now_ns().saturating_add(500_000_000);
+        let out3 = sim.run_with_smp_until(smp, heal_end_ns2, 200_000);
+        if let RunOutcome::Deadlocked(rep) = out3 {
+            return Err(SwarmFailure::Deadlocked {
+                seed,
+                stalled_tasks: rep.stalled_tasks,
+            });
+        }
+        if sim.total_active_tasks() != 0 || !committed_flag.get() {
+            return Err(SwarmFailure::LivenessFailure { seed, code: 6 });
+        }
+    }
+
+    if committed_flag.get() {
+        sim.note_committed_ops(1);
+    }
     Ok(SingleSeedRun {
         digest: sim.digest(),
         trace_digest: sim.trace_digest(),
@@ -273,6 +377,7 @@ pub fn run_reference_cluster_seed(
 
 const WORKER_SHUTDOWN: u64 = u64::MAX;
 
+#[allow(clippy::too_many_arguments)]
 async fn run_server_shard0<'a>(
     ctx: ShardCtx<'a>,
     pool: &'a IoPool<'a>,
@@ -280,6 +385,7 @@ async fn run_server_shard0<'a>(
     root_dir: crate::io::DirCap,
     smp: &'a SimSmp<'a, u64>,
     shards: u16,
+    committed_flag: &'a Cell<bool>,
 ) {
     let _ = ctx.buggify("sim_cli.server_boot");
     let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(250));
@@ -346,9 +452,11 @@ async fn run_server_shard0<'a>(
             let _ = buf.put_slice(&received);
             let (w_res, b3) = ctx.write_all_at(&wal_file, 0, buf, dl).await;
             buf = b3;
-            if w_res.is_ok() {
-                let _ = ctx.fsync(&wal_file, false, dl).await;
-                let _ = ctx.fsync_dir(&root_dir, dl).await;
+            if w_res.is_ok()
+                && ctx.fsync(&wal_file, false, dl).await.is_ok()
+                && ctx.fsync_dir(&root_dir, dl).await.is_ok()
+            {
+                committed_flag.set(true);
             }
             let _ = ctx.close_raw(wal_file.into_raw(), None).await;
         }
@@ -496,10 +604,14 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                     };
                     let _ = write!(
                         out,
-                        "rcore_sim FAIL: {fail:?}\nreproduce: rcore_sim --seed 0x{:016x} --nodes {} --shards {}\n",
-                        opts.seed_u64, opts.nodes, opts.shards,
+                        "rcore_sim FAIL: {fail:?}\nreproduce: rcore_sim --seed "
                     );
-                    let _ = fail_seed;
+                    format_seed_cli_arg(fail_seed, &mut out);
+                    let _ = writeln!(
+                        out,
+                        " --nodes {} --shards {} --chaos-ms {}",
+                        opts.nodes, opts.shards, opts.chaos_ms,
+                    );
                     let _ = crate::write_stderr_all(out.as_bytes());
                     1
                 }

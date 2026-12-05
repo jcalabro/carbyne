@@ -5,7 +5,7 @@ use crate::rand::Seed;
 
 use super::fault::{FaultFilter, RecordedFault, SwarmProfile};
 
-const MAX_SHRINK_WORDS: usize = 64; // Supports shrinking up to 4,096 candidate faults per run.
+const MAX_SHRINK_WORDS: usize = 128; // Supports shrinking up to 8,192 candidate faults per run.
 pub const MAX_SHRUNK_FAULTS: usize = 64;
 
 /// Output of [`FaultShrinker::shrink`], isolating a minimal fault subset that still triggers failure.
@@ -59,7 +59,7 @@ impl FaultShrinker {
             &mut [RecordedFault],
         ) -> Result<(bool, u32, usize), AllocError>,
     {
-        let mut captured = [RecordedFault {
+        let mut init_captured = [RecordedFault {
             activation_ord: 0,
             decision_seq: 0,
             at_ns: 0,
@@ -70,11 +70,12 @@ impl FaultShrinker {
 
         let (failed_initially, cand_total, init_rec_len) = {
             let mut scope = scratch.scope();
-            test_run(&mut scope, seed, profile, None, &mut captured)?
+            test_run(&mut scope, seed, profile, None, &mut init_captured)?
         };
         if !failed_initially {
             return Ok(None);
         }
+        let mut captured = init_captured;
 
         let capped_total = cand_total.min((MAX_SHRINK_WORDS * 64) as u32);
         if capped_total == 0 {
@@ -129,7 +130,7 @@ impl FaultShrinker {
         }
 
         // Zeller `ddmin`: partition active ordinal list into `n = 2, 4, ...` chunks, testing complements!
-        let mut active_list = [0u32; MAX_SHRINK_WORDS * 64];
+        let mut active_list = [0u16; MAX_SHRINK_WORDS * 64];
         let mut active_cnt = collect_set_bits(&active_words, capped_total, &mut active_list);
         let mut chunks = 2usize;
 
@@ -150,7 +151,7 @@ impl FaultShrinker {
                     }
                     let mut cand_words = [0u64; MAX_SHRINK_WORDS];
                     for &ord in active_list.get(lo..hi).unwrap_or(&[]) {
-                        set_bit(&mut cand_words, ord, true);
+                        set_bit(&mut cand_words, u32::from(ord), true);
                     }
                     let mut trial_cap = captured;
                     let (still_fails, _, rec_len) = {
@@ -188,7 +189,7 @@ impl FaultShrinker {
                 }
                 let mut cand_words = active_words;
                 for &ord in active_list.get(lo..hi).unwrap_or(&[]) {
-                    set_bit(&mut cand_words, ord, false);
+                    set_bit(&mut cand_words, u32::from(ord), false);
                 }
                 let mut trial_cap = captured;
                 let (still_fails, _, _) = {
@@ -215,27 +216,44 @@ impl FaultShrinker {
             }
         }
 
-        // Final replay under the minimized mask to capture the exact minimal `RecordedFault` trace.
-        let (_, _, final_rec_len) = {
+        // Final replay under the minimized mask to verify reproduction and capture minimal trace.
+        let (final_failed, _, final_rec_len) = {
             let mut scope = scratch.scope();
             let filt = FaultFilter::new(&active_words, capped_total);
             test_run(&mut scope, seed, profile, Some(filt), &mut captured)?
         };
         let _ = Align::PAGE_4K;
 
+        let (eff_count, eff_len, src_slice) = if final_failed {
+            (
+                active_cnt as u32,
+                final_rec_len.min(MAX_SHRUNK_FAULTS),
+                &captured,
+            )
+        } else {
+            (
+                cand_total,
+                init_rec_len.min(MAX_SHRUNK_FAULTS),
+                &init_captured,
+            )
+        };
+
         let mut minimal_faults = [None; MAX_SHRUNK_FAULTS];
-        let m_len = final_rec_len.min(MAX_SHRUNK_FAULTS);
-        for (dst, &src) in minimal_faults.iter_mut().zip(captured.iter()).take(m_len) {
+        for (dst, &src) in minimal_faults
+            .iter_mut()
+            .zip(src_slice.iter())
+            .take(eff_len)
+        {
             *dst = Some(src);
         }
 
         Ok(Some(ShrinkResult {
             seed,
-            initial_fault_count: capped_total,
-            minimal_fault_count: active_cnt as u32,
+            initial_fault_count: cand_total,
+            minimal_fault_count: eff_count,
             trials_executed: trials,
             minimal_faults,
-            minimal_len: m_len,
+            minimal_len: eff_len,
         }))
     }
 }
@@ -253,10 +271,11 @@ fn set_bit(words: &mut [u64; MAX_SHRINK_WORDS], ord: u32, val: bool) {
     }
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn collect_set_bits(
     words: &[u64; MAX_SHRINK_WORDS],
     limit: u32,
-    out: &mut [u32; MAX_SHRINK_WORDS * 64],
+    out: &mut [u16; MAX_SHRINK_WORDS * 64],
 ) -> usize {
     let mut len = 0usize;
     for ord in 0..limit {
@@ -265,7 +284,7 @@ fn collect_set_bits(
         if words.get(wi).is_some_and(|&w| (w & mask) != 0)
             && let Some(dst) = out.get_mut(len)
         {
-            *dst = ord;
+            *dst = ord as u16;
             len += 1;
         }
     }

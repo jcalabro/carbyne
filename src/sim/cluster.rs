@@ -1,16 +1,16 @@
-use core::cell::{Cell, UnsafeCell};
+use core::cell::Cell;
 use core::fmt;
 use core::future::Future;
-use core::mem::{self, MaybeUninit};
-use core::ptr::{self, NonNull};
+use core::mem;
+use core::ptr;
 
 use crate::Errno;
 use crate::alloc::{Align, AllocError, Arena};
 use crate::bytes::ByteBuf;
 use crate::collections::{FullError, SlotKey};
 use crate::io::{
-    Completion, CompletionFlags, DirCap, IoPool, IoPoolConfig, OpDescriptor, ShardId, TcpConn,
-    TcpListenerCap, UdpSock,
+    Completion, CompletionFlags, DirCap, IoPool, IoPoolConfig, OpDescriptor, OrphanedOpen,
+    RawIoHandle, STATX_PATH_OFFSET, ShardId, TcpConn, TcpListenerCap, UdpSock,
 };
 use crate::net::SocketAddr;
 use crate::rand::{Rng, Seed};
@@ -24,7 +24,7 @@ use super::fault::{
     fnv_mix_bytes, fnv_mix_u64,
 };
 use super::net::{NetStepOutput, NetWireEvent, SimNet, SimNetConfig};
-use super::smp::SimSmp;
+use super::smp::{SimCrashListener, SimSmp};
 use super::storage::{SimStorage, SimStorageConfig};
 use super::wheel::{EventToken, EventWheel};
 
@@ -64,7 +64,7 @@ impl SimConfig {
             seed,
             num_nodes: nodes,
             shards_per_node: shards,
-            event_wheel_cap: 2_048,
+            event_wheel_cap: 4_096,
             max_tasks_per_shard: 64,
             max_timers_per_shard: 64,
             max_io_per_shard: 64,
@@ -181,6 +181,10 @@ impl DeadlockReport {
                 self.at_ns, seed_head, self.seed, self.stalled_tasks
             ),
         );
+        if self.edge_len == 0 {
+            let _ = out.put_slice(b"(stalled awaiting external I/O or unscheduled event)\n");
+            return;
+        }
         for (i, e) in self.edges.iter().take(self.edge_len).enumerate() {
             if i > 0 {
                 let _ = out.put_slice(b" -> ");
@@ -220,22 +224,19 @@ pub enum RunOutcome {
 }
 
 struct FaultBridge<'a> {
-    borrowed: Cell<bool>,
     cur_ns: Cell<u64>,
     cur_node: Cell<u16>,
-    ctrl: UnsafeCell<FaultController<'a>>,
+    ctrl: Cell<Option<FaultController<'a>>>,
 }
 
 impl<'a> FaultBridge<'a> {
     #[inline]
-    #[allow(unsafe_code)]
     fn with<R, F: FnOnce(&mut FaultController<'a>) -> R>(&self, f: F) -> R {
-        if self.borrowed.replace(true) {
+        let Some(mut fc) = self.ctrl.take() else {
             crate::exit(137);
-        }
-        // SAFETY: Single-threaded simulation bridge guarded by `self.borrowed`.
-        let out = f(unsafe { &mut *self.ctrl.get() });
-        self.borrowed.set(false);
+        };
+        let out = f(&mut fc);
+        self.ctrl.set(Some(fc));
         out
     }
 }
@@ -263,14 +264,11 @@ struct ShardSimSlot<'a> {
     timer_global_ns: u64,
 }
 
-struct NodePartition<'a> {
-    ptr: NonNull<MaybeUninit<u8>>,
-    cap: usize,
-    virgin_zeroed: bool,
+struct NodePartition {
+    part_bytes: usize,
     online: bool,
     boot_epoch: u32,
     clock: SimNodeClock,
-    _marker: core::marker::PhantomData<&'a mut [MaybeUninit<u8>]>,
 }
 
 #[derive(Clone, Copy)]
@@ -287,8 +285,10 @@ struct StagedCapture {
 pub struct SimEngine<'a> {
     cfg: SimConfig,
     wheel: EventWheel<'a, SimEvent>,
-    nodes: &'a mut [NodePartition<'a>],
+    nodes: &'a mut [NodePartition],
     shards: &'a mut [ShardSimSlot<'a>],
+    reboot_arena: Arena<'a>,
+    smp_listener: Option<&'a dyn SimCrashListener>,
     storage: SimStorage<'a>,
     net: SimNet<'a>,
     fault_bridge: &'a FaultBridge<'a>,
@@ -309,7 +309,7 @@ impl fmt::Debug for SimEngine<'_> {
 
 impl<'a> SimEngine<'a> {
     /// Carves and boots an `M x K` [`SimEngine`] cluster inside `arena` with zero heap allocations.
-    #[allow(unsafe_code, clippy::too_many_lines, clippy::cast_possible_truncation)]
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub fn new_in(arena: &mut Arena<'a>, mut cfg: SimConfig) -> Result<Self, AllocError> {
         cfg.num_nodes = cfg.num_nodes.max(1);
         cfg.shards_per_node = cfg.shards_per_node.max(1);
@@ -321,7 +321,13 @@ impl<'a> SimEngine<'a> {
         let total_shards = n_nodes
             .checked_mul(n_shards)
             .ok_or(AllocError::LayoutOverflow)?;
-        let part_bytes = cfg.node_partition_bytes.max(64 * 1024);
+        let extra_dma_bytes = n_shards
+            .saturating_mul(cfg.io_bufs_per_shard as usize)
+            .saturating_mul((cfg.io_buf_size as usize).saturating_sub(4_096));
+        let part_bytes = cfg
+            .node_partition_bytes
+            .max(64 * 1024)
+            .saturating_add(extra_dma_bytes);
 
         let wheel = EventWheel::new_in(arena, cfg.event_wheel_cap.max(64), 0, SimEvent::SENTINEL)?;
         let storage = SimStorage::new_in(arena, cfg.storage)?;
@@ -334,10 +340,9 @@ impl<'a> SimEngine<'a> {
             cfg.max_buggify_sites,
         )?;
         let fault_bridge: &'a FaultBridge<'a> = arena.alloc_val(FaultBridge {
-            borrowed: Cell::new(false),
             cur_ns: Cell::new(0),
             cur_node: Cell::new(0),
-            ctrl: UnsafeCell::new(fc),
+            ctrl: Cell::new(Some(fc)),
         })?;
         let tracer = Tracer::new_in(
             arena,
@@ -350,21 +355,7 @@ impl<'a> SimEngine<'a> {
         let mut clock_rng = Rng::from_seed(cfg.seed.derive(b"sim.clocks", 0));
         let max_skew = cfg.profile.clock_max_skew_ppm.unsigned_abs();
 
-        let nodes = arena.alloc_with(n_nodes, |_| NodePartition {
-            ptr: NonNull::dangling(),
-            cap: 0,
-            virgin_zeroed: false,
-            online: false,
-            boot_epoch: 0,
-            clock: SimNodeClock::new(0, SimClockConfig::default()),
-            _marker: core::marker::PhantomData,
-        })?;
-        for (i, np) in nodes.iter_mut().enumerate() {
-            let was_virgin = arena.is_virgin_zeroed();
-            let raw_slice =
-                arena.alloc_uninit_aligned::<MaybeUninit<u8>>(part_bytes, Align::PAGE_4K)?;
-            // SAFETY: `raw_slice` is non-empty (`part_bytes >= 64 KiB`) and non-null.
-            let ptr = unsafe { NonNull::new_unchecked(raw_slice.as_mut_ptr().cast()) };
+        let nodes = arena.alloc_with(n_nodes, |i| {
             let skew = if max_skew > 0 {
                 let span = u64::from(max_skew) * 2 + 1;
                 #[allow(clippy::cast_possible_wrap)]
@@ -374,10 +365,8 @@ impl<'a> SimEngine<'a> {
                 0
             };
             let boot_off = clock_rng.range_u64(5_000_000).unwrap_or(0);
-            *np = NodePartition {
-                ptr,
-                cap: part_bytes,
-                virgin_zeroed: was_virgin,
+            NodePartition {
+                part_bytes,
                 online: false,
                 boot_epoch: 0,
                 clock: SimNodeClock::new(
@@ -391,9 +380,8 @@ impl<'a> SimEngine<'a> {
                         },
                     },
                 ),
-                _marker: core::marker::PhantomData,
-            };
-        }
+            }
+        })?;
 
         let shards = arena.alloc_with(total_shards, |_| ShardSimSlot {
             exec: None,
@@ -408,6 +396,8 @@ impl<'a> SimEngine<'a> {
             wheel,
             nodes,
             shards,
+            reboot_arena: Arena::from_raw_parts(&mut [], Align::PAGE_4K, true),
+            smp_listener: None,
             storage,
             net,
             fault_bridge,
@@ -415,7 +405,20 @@ impl<'a> SimEngine<'a> {
         };
 
         for node_id in 0..cfg.num_nodes {
-            engine.boot_node_shards(node_id)?;
+            let mut boot_sub = arena.split(part_bytes, Align::PAGE_4K)?;
+            engine.boot_node_shards_in(node_id, &mut boot_sub)?;
+        }
+
+        // Pre-carve disjoint `'a` reboot arena capacity (leaving caller headroom in `arena`) so
+        // `reboot_node` NEVER aliases any `&'a` references from prior crashed boots (`C2`)!
+        let caller_headroom = 128 * 1024usize;
+        let avail_for_reboots = arena.remaining().saturating_sub(caller_headroom);
+        let desired_reboot_bytes = part_bytes.saturating_mul(4).min(avail_for_reboots);
+        let aligned_reboot_bytes = desired_reboot_bytes & !4_095usize;
+        if aligned_reboot_bytes >= part_bytes
+            && let Ok(reb) = arena.split(aligned_reboot_bytes, Align::PAGE_4K)
+        {
+            engine.reboot_arena = reb;
         }
 
         Ok(engine)
@@ -514,12 +517,32 @@ impl<'a> SimEngine<'a> {
         })
     }
 
-    /// Adjusts `node_id`'s oscillator rate skew in parts-per-million (`-250_000..=+250_000`).
+    /// Adjusts `node_id`'s oscillator rate skew in parts-per-million (`-250_000..=+250_000`)
+    /// and re-synchronizes armed shard timer wakeups on `EventWheel`.
     pub fn set_node_clock_skew_ppm(&mut self, node_id: u16, skew_ppm: i32) {
         let now = self.wheel.now_ns();
         if let Some(np) = self.nodes.get_mut(node_id as usize) {
             np.clock.set_skew_ppm(now, skew_ppm);
         }
+        if self.is_node_online(node_id) {
+            for s in 0..self.cfg.shards_per_node {
+                let Some(s_idx) = self.shard_index(node_id, s) else {
+                    continue;
+                };
+                let next_local = self
+                    .shards
+                    .get(s_idx)
+                    .and_then(|sl| sl.exec.as_ref())
+                    .and_then(ShardExecutor::next_timer_expiry);
+                self.sync_shard_timer_wake(now, node_id, s, s_idx, next_local);
+            }
+        }
+    }
+
+    /// Attaches a [`SimCrashListener`] (such as `&'a SimSmp<'a, T>`) so `crash_node` automatically
+    /// wipes intra-node SPSC queues and parked waiters (`H1`).
+    pub fn attach_smp(&mut self, listener: &'a dyn SimCrashListener) {
+        self.smp_listener = Some(listener);
     }
 
     /// Opens `node_id`'s confined virtual root directory [`DirCap`].
@@ -595,9 +618,13 @@ impl<'a> SimEngine<'a> {
         Ok(())
     }
 
-    /// Drains any newly staged SPSC transit messages from `smp` onto `EventWheel` with `40 ns..250 µs` jitter.
-    pub fn pump_smp<T: 'a>(&mut self, smp: &SimSmp<'a, T>) {
+    /// Drains any newly staged SPSC transit messages and sender backpressure wakeups from `smp` onto `EventWheel`.
+    pub fn pump_smp<T: 'a>(&mut self, smp: &'a SimSmp<'a, T>) {
+        self.smp_listener = Some(smp);
         let now = self.wheel.now_ns();
+        while let Some((wnode, wshard)) = smp.pop_woken_sender_shard() {
+            self.schedule_shard_poll(wnode, wshard, now.saturating_add(1));
+        }
         while let Some(d) = smp.pop_staged_delivery() {
             let lat = self.fault_bridge.with(|fc| {
                 let p = *fc.profile();
@@ -625,7 +652,7 @@ impl<'a> SimEngine<'a> {
                 ShardId::new(d.dst_shard),
                 now.saturating_add(lat),
             );
-            let _ = self.wheel.push(
+            self.push_wheel_checked(
                 deliver_ns,
                 SimEvent::SmpDeliver {
                     node_id: d.node_id,
@@ -639,10 +666,9 @@ impl<'a> SimEngine<'a> {
     /// Simulates an instant power-cord-pull crash of `node_id`:
     /// - Calls `prepare_hard_crash_forget()` + `core::mem::forget` on all shard executors and DMA pools
     ///   (**zero Rust `Drop` destructors run!**).
-    /// - Marks `node_id`'s memory partition uninitialized under Miri.
+    /// - Resets any attached `SimSmp` queues/waiters on `node_id` (`H1`).
     /// - Drops un-`fsync`ed directory dentries (`M1`) and applies `512 B` torn sectors (`M2`) / volatile loss (`M7`).
     /// - Resets all open sockets on `node_id` and schedules `RST` packets to remote peers.
-    #[allow(unsafe_code)]
     pub fn crash_node(&mut self, node_id: u16) {
         let Some(is_on) = self.nodes.get(node_id as usize).map(|n| n.online) else {
             return;
@@ -651,15 +677,11 @@ impl<'a> SimEngine<'a> {
             return;
         }
         let now = self.wheel.now_ns();
-        let _ = self.fault_bridge.with(|fc| {
-            fc.decide_ppm(
-                FaultKind::NodeCrash,
-                1_000_000,
-                now,
-                node_id,
-                u64::from(node_id),
-            )
-        });
+        self.fault_bridge
+            .with(|fc| fc.note_deterministic_event(FaultKind::NodeCrash, now, node_id));
+        if let Some(listener) = self.smp_listener {
+            listener.on_node_crash(node_id);
+        }
 
         let k_shards = self.cfg.shards_per_node;
         for s in 0..k_shards {
@@ -688,23 +710,17 @@ impl<'a> SimEngine<'a> {
                 dst_sock: 0,
                 dst_gen: 0,
             },
-        ); 64];
+        ); 256];
         let rst_cnt = self.fault_bridge.with(|fc| {
             self.storage.crash_node(node_id, now, fc);
             self.net.crash_node(node_id, now, fc, &mut rst_wire)
         });
         for &(at, w_ev) in rst_wire.iter().take(rst_cnt) {
-            let _ = self.wheel.push(at, SimEvent::NetWire(w_ev));
+            self.push_wheel_checked(at, SimEvent::NetWire(w_ev));
         }
 
         if let Some(np) = self.nodes.get_mut(node_id as usize) {
             np.online = false;
-            np.virgin_zeroed = false;
-            #[cfg(miri)]
-            // SAFETY: All values inside `np.ptr[0..np.cap]` were forgotten above and `np` is offline.
-            unsafe {
-                crate::sys::miri_mark_uninit(np.ptr.as_ptr().cast::<u8>(), np.cap);
-            }
         }
 
         self.emit_trace_event(
@@ -714,8 +730,25 @@ impl<'a> SimEngine<'a> {
         );
     }
 
-    /// Reboots a crashed virtual node into its recycled pre-allocated `NodePartition` with zero heap allocation.
+    /// Reboots a crashed virtual node into a fresh disjoint `'a` partition from `reboot_arena` (`C2`).
     pub fn reboot_node(&mut self, node_id: u16) -> Result<(), AllocError> {
+        if self.is_node_online(node_id) {
+            return Ok(());
+        }
+        let part_bytes = self
+            .nodes
+            .get(node_id as usize)
+            .map_or(self.cfg.node_partition_bytes, |n| n.part_bytes);
+        let mut boot_sub = self.reboot_arena.split(part_bytes, Align::PAGE_4K)?;
+        self.reboot_node_in(&mut boot_sub, node_id)
+    }
+
+    /// Reboots a crashed virtual node carving its partition explicitly from `boot_arena`.
+    pub fn reboot_node_in(
+        &mut self,
+        boot_arena: &mut Arena<'a>,
+        node_id: u16,
+    ) -> Result<(), AllocError> {
         if self.is_node_online(node_id) {
             return Ok(());
         }
@@ -732,7 +765,7 @@ impl<'a> SimEngine<'a> {
                 },
             );
         }
-        self.boot_node_shards(node_id)?;
+        self.boot_node_shards_in(node_id, boot_arena)?;
         self.emit_trace_event(
             now,
             "sim.reboot_node",
@@ -741,7 +774,7 @@ impl<'a> SimEngine<'a> {
         Ok(())
     }
 
-    /// Repairs all network partitions, switches to `SwarmProfile::healing()`, and flushes buffered TCP streams.
+    /// Repairs all network partitions, switches to `SwarmProfile::healing()`, and flushes all buffered TCP streams.
     pub fn heal_network(&mut self) {
         let now = self.wheel.now_ns();
         self.net.heal_all_links();
@@ -753,11 +786,16 @@ impl<'a> SimEngine<'a> {
                 dst_gen: 0,
             },
         ); 64];
-        let n = self
-            .fault_bridge
-            .with(|fc| self.net.flush_healed_streams(now, fc, &mut flushed));
-        for &(at, w_ev) in flushed.iter().take(n) {
-            let _ = self.wheel.push(at, SimEvent::NetWire(w_ev));
+        loop {
+            let n = self
+                .fault_bridge
+                .with(|fc| self.net.flush_healed_streams(now, fc, &mut flushed));
+            if n == 0 {
+                break;
+            }
+            for &(at, w_ev) in flushed.iter().take(n) {
+                self.push_wheel_checked(at, SimEvent::NetWire(w_ev));
+            }
         }
         self.emit_trace_event(now, "sim.heal_network", &[]);
     }
@@ -767,19 +805,20 @@ impl<'a> SimEngine<'a> {
         self.run_until_inner::<()>(None, max_time_ns, max_events)
     }
 
-    /// Runs the discrete-event cluster alongside `smp: &SimSmp<'a, T>` up to `max_time_ns` and `max_events`.
+    /// Runs the discrete-event cluster alongside `smp: &'a SimSmp<'a, T>` up to `max_time_ns` and `max_events`.
     pub fn run_with_smp_until<T: 'a>(
         &mut self,
-        smp: &SimSmp<'a, T>,
+        smp: &'a SimSmp<'a, T>,
         max_time_ns: u64,
         max_events: u64,
     ) -> RunOutcome {
+        self.smp_listener = Some(smp);
         self.run_until_inner(Some(smp), max_time_ns, max_events)
     }
 
     fn run_until_inner<T: 'a>(
         &mut self,
-        smp_opt: Option<&SimSmp<'a, T>>,
+        smp_opt: Option<&'a SimSmp<'a, T>>,
         max_time_ns: u64,
         max_events: u64,
     ) -> RunOutcome {
@@ -865,24 +904,19 @@ impl<'a> SimEngine<'a> {
         h
     }
 
-    #[allow(unsafe_code)]
-    fn boot_node_shards(&mut self, node_id: u16) -> Result<(), AllocError> {
-        let (ptr, cap, virgin, epoch, local_now) = {
+    fn boot_node_shards_in(
+        &mut self,
+        node_id: u16,
+        node_arena: &mut Arena<'a>,
+    ) -> Result<(), AllocError> {
+        let (epoch, local_now) = {
             let np = self
                 .nodes
                 .get_mut(node_id as usize)
                 .ok_or(AllocError::OutOfMemory)?;
-            let v = np.virgin_zeroed;
-            np.virgin_zeroed = false;
             np.boot_epoch = np.boot_epoch.wrapping_add(1);
-            (np.ptr, np.cap, v, np.boot_epoch, np.clock.now_instant())
+            (np.boot_epoch, np.clock.now_instant())
         };
-
-        // SAFETY: `node_id` is currently offline (`exec: None`, `io_pool: None`), so zero live
-        // references into `ptr[0..cap]` exist; lifetime is bounded by `'a` (`SimEngine<'a>`).
-        let raw_backing: &'a mut [MaybeUninit<u8>] =
-            unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), cap) };
-        let mut node_arena = Arena::from_raw_parts(raw_backing, Align::PAGE_4K, virgin);
 
         let bridge_ptr = ptr::from_ref(self.fault_bridge).cast::<()>();
         let k_shards = self.cfg.shards_per_node;
@@ -910,13 +944,13 @@ impl<'a> SimEngine<'a> {
             scfg.register_debug_root = false;
             scfg.cpu_clock_fn = None;
 
-            let exec = ShardExecutor::new_in(&mut node_arena, scfg)
-                .map_err(|_| AllocError::OutOfMemory)?;
+            let exec =
+                ShardExecutor::new_in(node_arena, scfg).map_err(|_| AllocError::OutOfMemory)?;
             exec.set_buggify_hook(true, sim_buggify_hook, bridge_ptr);
 
             let pool_cfg = IoPoolConfig::page_4k(self.cfg.io_bufs_per_shard, self.cfg.io_buf_size);
             let pool_val =
-                IoPool::new_in(&mut node_arena, pool_cfg).map_err(|_| AllocError::OutOfMemory)?;
+                IoPool::new_in(node_arena, pool_cfg).map_err(|_| AllocError::OutOfMemory)?;
             let pool_ref: &'a IoPool<'a> = node_arena.alloc_val(pool_val)?;
 
             if let Some(s_idx) = self.shard_index(node_id, s)
@@ -977,34 +1011,36 @@ impl<'a> SimEngine<'a> {
                     });
 
                 // Batch-coalesce simultaneous CQEs for the same `(node_id, shard_id)` at `at_ns`
-                // and optionally permute order under `cqe_permute_ppm`!
+                // by peeking first (`M1`: never pop or re-push unrelated events at `at_ns`!).
                 while cqe_len < cqes.len() {
-                    if self.wheel.peek_next_ns() != Some(at_ns) {
+                    let matches_same_shard = matches!(
+                        self.wheel.peek_at_now(),
+                        Some(&SimEvent::CqeDeliver {
+                            node_id: n2,
+                            shard_id: s2,
+                            ..
+                        }) if n2 == node_id && s2 == shard_id
+                    );
+                    if !matches_same_shard {
                         break;
                     }
-                    let Some((_, next_ev)) = self.wheel.pop_up_to(at_ns) else {
+                    let Some((
+                        _,
+                        SimEvent::CqeDeliver {
+                            op_key_raw: k2,
+                            raw_res: r2,
+                            raw_flags: f2,
+                            ..
+                        },
+                    )) = self.wheel.pop_up_to(at_ns)
+                    else {
                         break;
                     };
-                    if let SimEvent::CqeDeliver {
-                        node_id: n2,
-                        shard_id: s2,
-                        op_key_raw: k2,
-                        raw_res: r2,
-                        raw_flags: f2,
-                    } = next_ev
-                        && n2 == node_id
-                        && s2 == shard_id
+                    if let Some(c2) = decode_sim_cqe(k2, r2, f2)
+                        && let Some(dst) = cqes.get_mut(cqe_len)
                     {
-                        if let Some(c2) = decode_sim_cqe(k2, r2, f2)
-                            && let Some(dst) = cqes.get_mut(cqe_len)
-                        {
-                            *dst = c2;
-                            cqe_len += 1;
-                        }
-                    } else {
-                        // Re-push non-matching same-ns event.
-                        let _ = self.wheel.push(at_ns, next_ev);
-                        break;
+                        *dst = c2;
+                        cqe_len += 1;
                     }
                 }
 
@@ -1019,7 +1055,8 @@ impl<'a> SimEngine<'a> {
                             cqe_len as u64,
                         ) && let Some(sub) = cqes.get_mut(..cqe_len)
                         {
-                            fc.rng_mut().shuffle(sub);
+                            let mut aux = fc.aux_rng(at_ns ^ (u64::from(node_id) << 32));
+                            aux.shuffle(sub);
                         }
                     });
                 }
@@ -1067,56 +1104,98 @@ impl<'a> SimEngine<'a> {
         self.fault_bridge.cur_ns.set(at_ns);
         self.fault_bridge.cur_node.set(node_id);
 
-        let mut cancels: [Option<SlotKey>; 32] = [None; 32];
-        let mut cancel_len = 0usize;
-        let mut staged = [StagedCapture {
-            key: None,
-            op: OpDescriptor::Nop,
-        }; 64];
-        let mut staged_len = 0usize;
+        let mut orphans = [OrphanedOpen {
+            opcode: crate::io::OpCode::Nop,
+            allocate_direct_slot: false,
+            raw_val: 0,
+        }; 32];
+        let mut orphan_len = 0usize;
 
-        let (still_runnable, next_local_timer) = {
+        {
             let Some(exec) = self.shards.get_mut(s_idx).and_then(|sl| sl.exec.as_mut()) else {
                 return;
             };
             let _ = exec.advance_time(local_now);
             let _ = exec.reap_completions(cqes);
             let _ = exec.poll_ready_tasks(self.cfg.poll_budget_per_tick);
-
-            while cancel_len < cancels.len() {
-                let Some(ck) = exec.pop_cancel_request() else {
+            while orphan_len < orphans.len() {
+                let Some(orp) = exec.pop_orphaned_open() else {
                     break;
                 };
-                if let Some(dst) = cancels.get_mut(cancel_len) {
-                    *dst = Some(ck);
-                    cancel_len += 1;
+                if let Some(dst) = orphans.get_mut(orphan_len) {
+                    *dst = orp;
+                    orphan_len += 1;
                 }
             }
+        }
 
-            let _ = exec.flush_staged_io(staged.len(), |view| {
-                if let Some(dst) = staged.get_mut(staged_len) {
-                    *dst = StagedCapture {
-                        key: Some(view.key),
-                        op: view.submission.op,
+        // Close any orphaned descriptors (`OpenAt2` / `Accept`) completed on `Zombie` slots (`H2`).
+        for &orp in orphans.iter().take(orphan_len) {
+            self.close_orphaned_virtual_handle(at_ns, node_id, orp);
+        }
+
+        // Drain ALL queued `ASYNC_CANCEL` requests and ALL staged I/O submissions (`Low` leftover fix).
+        let mut cancels: [Option<SlotKey>; 32] = [None; 32];
+        loop {
+            let mut cancel_len = 0usize;
+            {
+                let Some(exec) = self.shards.get_mut(s_idx).and_then(|sl| sl.exec.as_mut()) else {
+                    return;
+                };
+                while cancel_len < cancels.len() {
+                    let Some(ck) = exec.pop_cancel_request() else {
+                        break;
                     };
-                    staged_len += 1;
+                    if let Some(dst) = cancels.get_mut(cancel_len) {
+                        *dst = Some(ck);
+                        cancel_len += 1;
+                    }
                 }
-            });
+            }
+            if cancel_len == 0 {
+                break;
+            }
+            for ck in cancels.iter().take(cancel_len).flatten() {
+                let _ = self.process_async_cancel(at_ns, node_id, shard_id, s_idx, *ck);
+            }
+        }
 
+        let mut staged = [StagedCapture {
+            key: None,
+            op: OpDescriptor::Nop,
+        }; 64];
+        loop {
+            let mut staged_len = 0usize;
+            {
+                let Some(exec) = self.shards.get_mut(s_idx).and_then(|sl| sl.exec.as_mut()) else {
+                    return;
+                };
+                let _ = exec.flush_staged_io(staged.len(), |view| {
+                    if let Some(dst) = staged.get_mut(staged_len) {
+                        *dst = StagedCapture {
+                            key: Some(view.key),
+                            op: view.submission.op,
+                        };
+                        staged_len += 1;
+                    }
+                });
+            }
+            if staged_len == 0 {
+                break;
+            }
+            for &item in staged.iter().take(staged_len) {
+                if let Some(k) = item.key {
+                    self.execute_flushed_op(at_ns, node_id, shard_id, s_idx, k, item.op);
+                }
+            }
+        }
+
+        let (still_runnable, next_local_timer) = {
+            let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
+                return;
+            };
             (exec.ctx().runnable_tasks() > 0, exec.next_timer_expiry())
         };
-
-        // Process queued `ASYNC_CANCEL` requests.
-        for ck in cancels.iter().take(cancel_len).flatten() {
-            self.process_async_cancel(at_ns, node_id, shard_id, *ck);
-        }
-
-        // Execute newly flushed staged I/O operations.
-        for &item in staged.iter().take(staged_len) {
-            if let Some(k) = item.key {
-                self.execute_flushed_op(at_ns, node_id, shard_id, s_idx, k, item.op);
-            }
-        }
 
         if still_runnable {
             self.schedule_shard_poll(node_id, shard_id, at_ns.saturating_add(50));
@@ -1124,28 +1203,52 @@ impl<'a> SimEngine<'a> {
         self.sync_shard_timer_wake(at_ns, node_id, shard_id, s_idx, next_local_timer);
     }
 
+    fn close_orphaned_virtual_handle(&mut self, at_ns: u64, node_id: u16, orp: OrphanedOpen) {
+        let Some(dummy_key) = SlotKey::from_u64(1u64 << 32) else {
+            return;
+        };
+        let raw = RawIoHandle::unpack_virtual_u32(orp.raw_val);
+        if SimNet::is_net_handle(raw) {
+            let step = self.fault_bridge.with(|fc| {
+                self.net.submit_op(
+                    node_id,
+                    0,
+                    at_ns,
+                    dummy_key,
+                    &OpDescriptor::Close { handle: raw },
+                    &[],
+                    &mut [],
+                    fc,
+                )
+            });
+            for &(deliver_ns, w_ev) in step.wire_events.iter().take(step.wire_len) {
+                self.push_wheel_checked(deliver_ns, SimEvent::NetWire(w_ev));
+            }
+        } else {
+            let _ = self.fault_bridge.with(|fc| {
+                self.storage.execute_op(
+                    node_id,
+                    at_ns,
+                    &OpDescriptor::Close { handle: raw },
+                    0,
+                    &[],
+                    &mut [],
+                    fc,
+                    dummy_key,
+                )
+            });
+        }
+    }
+
     fn process_async_cancel(
         &mut self,
         at_ns: u64,
         node_id: u16,
         shard_id: u16,
+        s_idx: usize,
         target_key: SlotKey,
-    ) {
-        let net_cancelled = self.net.cancel_waiter(node_id, shard_id, target_key);
-        let raw_target = target_key.to_u64();
-        let wheel_cancelled = self.wheel.cancel_matching(|_, ev| {
-            matches!(
-                *ev,
-                SimEvent::CqeDeliver {
-                    node_id: n,
-                    shard_id: s,
-                    op_key_raw: k,
-                    ..
-                } if n == node_id && s == shard_id && k == raw_target
-            )
-        }) > 0;
-
-        if net_cancelled || wheel_cancelled {
+    ) -> Result<u32, Errno> {
+        if self.net.cancel_waiter(node_id, shard_id, target_key) {
             self.schedule_cqe(
                 at_ns.saturating_add(1),
                 node_id,
@@ -1154,6 +1257,19 @@ impl<'a> SimEngine<'a> {
                 Err(Errno::ECANCELED),
                 CompletionFlags::NONE,
             );
+            return Ok(0);
+        }
+        // Already-executed operations keep their real CQEs in `EventWheel` (`H2`: zero SendZc
+        // `NOTIF` leaks, zero Open/Accept handle leaks, and exact Linux `-EALREADY` / `-ENOENT`!).
+        let still_inflight = self
+            .shards
+            .get(s_idx)
+            .and_then(|sl| sl.exec.as_ref())
+            .is_some_and(|ex| ex.with_inflight_table(|t| t.is_submitted_or_zombie(target_key)));
+        if still_inflight {
+            Err(Errno::EALREADY)
+        } else {
+            Err(Errno::ENOENT)
         }
     }
 
@@ -1179,13 +1295,13 @@ impl<'a> SimEngine<'a> {
             return;
         }
         if let OpDescriptor::AsyncCancel { target_key } = op {
-            self.process_async_cancel(at_ns, node_id, shard_id, target_key);
+            let cancel_res = self.process_async_cancel(at_ns, node_id, shard_id, s_idx, target_key);
             self.schedule_cqe(
                 at_ns.saturating_add(1),
                 node_id,
                 shard_id,
                 op_key,
-                Ok(0),
+                cancel_res,
                 CompletionFlags::NONE,
             );
             return;
@@ -1203,8 +1319,6 @@ impl<'a> SimEngine<'a> {
             _ => false,
         };
 
-        let mut scratch_out = [0u8; 4_096];
-
         if is_net {
             let net_out = {
                 let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
@@ -1214,29 +1328,44 @@ impl<'a> SimEngine<'a> {
                 let bridge = self.fault_bridge;
                 exec.with_inflight_table(|table| {
                     table.with_driver_dma(op_key, |_, mut dma_view| {
-                        let dma_in = dma_view.simulated_write_bytes();
-                        let out_cap = dma_view.writable_capacity().min(scratch_out.len());
-                        let step = bridge.with(|fc| {
-                            net_ref.submit_op(
-                                node_id,
-                                shard_id,
-                                at_ns,
-                                op_key,
-                                &op,
-                                dma_in,
-                                scratch_out.get_mut(..out_cap).unwrap_or(&mut []),
-                                fc,
-                            )
-                        });
-                        if let Some(Some(first_c)) = step.completions.first()
-                            && let Ok(n) = first_c.result
-                            && out_cap > 0
-                        {
-                            let len = (n as usize).min(out_cap);
-                            let _ = dma_view
-                                .write_simulated_read(scratch_out.get(..len).unwrap_or(&[]));
+                        let out_cap = dma_view.writable_capacity();
+                        if out_cap > 0 {
+                            dma_view.fill_simulated_read(out_cap, |dst_buf| {
+                                let step = bridge.with(|fc| {
+                                    net_ref.submit_op(
+                                        node_id,
+                                        shard_id,
+                                        at_ns,
+                                        op_key,
+                                        &op,
+                                        &[],
+                                        dst_buf,
+                                        fc,
+                                    )
+                                });
+                                let written = step
+                                    .completions
+                                    .first()
+                                    .and_then(|opt| opt.as_ref())
+                                    .and_then(|c| c.result.ok())
+                                    .map_or(0usize, |n| n as usize);
+                                (written, step)
+                            })
+                        } else {
+                            let dma_in = dma_view.simulated_write_bytes();
+                            bridge.with(|fc| {
+                                net_ref.submit_op(
+                                    node_id,
+                                    shard_id,
+                                    at_ns,
+                                    op_key,
+                                    &op,
+                                    dma_in,
+                                    &mut [],
+                                    fc,
+                                )
+                            })
                         }
-                        step
                     })
                 })
             };
@@ -1246,7 +1375,7 @@ impl<'a> SimEngine<'a> {
             return;
         }
 
-        // Storage execution path.
+        // Storage execution path (direct in-place `IoBuf` write, zero 4 KiB bounce truncation!).
         let plan_opt = {
             let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                 return;
@@ -1256,32 +1385,64 @@ impl<'a> SimEngine<'a> {
             exec.with_inflight_table(|table| {
                 table.with_driver_dma(op_key, |_, mut dma_view| {
                     let dma_addr = dma_view.dma_base_addr();
-                    let dma_in = dma_view.initialized_bytes();
-                    let out_cap = dma_view.writable_capacity().min(scratch_out.len());
-                    let plan = bridge.with(|fc| {
-                        storage_ref.execute_op(
-                            node_id,
-                            at_ns,
-                            &op,
-                            dma_addr,
-                            dma_in,
-                            scratch_out.get_mut(..out_cap).unwrap_or(&mut []),
-                            fc,
-                            op_key,
-                        )
-                    });
-                    if let Ok(n) = plan.result
-                        && out_cap > 0
-                    {
-                        let write_len = if matches!(op, OpDescriptor::Statx { .. }) {
-                            256.min(out_cap)
-                        } else {
-                            (n as usize).min(out_cap)
-                        };
-                        let _ = dma_view
-                            .write_simulated_read(scratch_out.get(..write_len).unwrap_or(&[]));
+                    match op {
+                        OpDescriptor::ReadAt { len, .. } => {
+                            let req = (len as usize).min(dma_view.writable_capacity());
+                            dma_view.fill_simulated_read(req, |dst_buf| {
+                                let plan = bridge.with(|fc| {
+                                    storage_ref.execute_op(
+                                        node_id,
+                                        at_ns,
+                                        &op,
+                                        dma_addr,
+                                        &[],
+                                        dst_buf,
+                                        fc,
+                                        op_key,
+                                    )
+                                });
+                                let written = plan.result.map_or(0usize, |n| n as usize);
+                                (written, plan)
+                            })
+                        }
+                        OpDescriptor::Statx { .. } => {
+                            let mut stat_out = [0u8; STATX_PATH_OFFSET];
+                            let plan = {
+                                let dma_in = dma_view.initialized_bytes();
+                                bridge.with(|fc| {
+                                    storage_ref.execute_op(
+                                        node_id,
+                                        at_ns,
+                                        &op,
+                                        dma_addr,
+                                        dma_in,
+                                        &mut stat_out,
+                                        fc,
+                                        op_key,
+                                    )
+                                })
+                            };
+                            if plan.result.is_ok() {
+                                let _ = dma_view.write_simulated_read(&stat_out);
+                            }
+                            plan
+                        }
+                        _ => {
+                            let dma_in = dma_view.initialized_bytes();
+                            bridge.with(|fc| {
+                                storage_ref.execute_op(
+                                    node_id,
+                                    at_ns,
+                                    &op,
+                                    dma_addr,
+                                    dma_in,
+                                    &mut [],
+                                    fc,
+                                    op_key,
+                                )
+                            })
+                        }
                     }
-                    plan
                 })
             })
         };
@@ -1300,10 +1461,9 @@ impl<'a> SimEngine<'a> {
 
     fn apply_net_step_output(&mut self, at_ns: u64, step: &NetStepOutput) {
         for &(deliver_ns, w_ev) in step.wire_events.iter().take(step.wire_len) {
-            let _ = self.wheel.push(deliver_ns, SimEvent::NetWire(w_ev));
+            self.push_wheel_checked(deliver_ns, SimEvent::NetWire(w_ev));
         }
 
-        let mut scratch_rx = [0u8; 4_096];
         for fill_opt in step.rx_fills.iter().take(step.rx_fill_len) {
             let Some(fill) = *fill_opt else {
                 continue;
@@ -1319,21 +1479,13 @@ impl<'a> SimEngine<'a> {
                 let bridge = self.fault_bridge;
                 exec.with_inflight_table(|table| {
                     table.with_driver_dma(fill.op_key, |_, mut dma_view| {
-                        let cap = dma_view.writable_capacity().min(scratch_rx.len());
-                        let res = bridge.with(|fc| {
-                            net_ref.fulfill_rx_fill(
-                                at_ns,
-                                fill,
-                                scratch_rx.get_mut(..cap).unwrap_or(&mut []),
-                                fc,
-                            )
-                        });
-                        if let Ok(n) = res {
-                            let len = (n as usize).min(cap);
-                            let _ =
-                                dma_view.write_simulated_read(scratch_rx.get(..len).unwrap_or(&[]));
-                        }
-                        res
+                        let cap = (fill.max_len as usize).min(dma_view.writable_capacity());
+                        dma_view.fill_simulated_read(cap, |dst_buf| {
+                            let res =
+                                bridge.with(|fc| net_ref.fulfill_rx_fill(at_ns, fill, dst_buf, fc));
+                            let written = res.map_or(0usize, |n| n as usize);
+                            (written, res)
+                        })
                     })
                 })
             };
@@ -1371,6 +1523,16 @@ impl<'a> SimEngine<'a> {
         }
     }
 
+    #[inline]
+    fn push_wheel_checked(&mut self, at_ns: u64, ev: SimEvent) {
+        if self.wheel.push(at_ns, ev).is_err() {
+            let _ = crate::write_stderr_all(
+                b"rcore::sim::cluster EventWheel capacity exceeded (increase SimConfig::event_wheel_cap)\n",
+            );
+            crate::exit(138);
+        }
+    }
+
     fn schedule_shard_poll(&mut self, node_id: u16, shard_id: u16, at_ns: u64) {
         let Some(s_idx) = self.shard_index(node_id, shard_id) else {
             return;
@@ -1382,12 +1544,8 @@ impl<'a> SimEngine<'a> {
         if already {
             return;
         }
-        if self
-            .wheel
-            .push(at_ns, SimEvent::ShardPoll { node_id, shard_id })
-            .is_ok()
-            && let Some(sl) = self.shards.get_mut(s_idx)
-        {
+        self.push_wheel_checked(at_ns, SimEvent::ShardPoll { node_id, shard_id });
+        if let Some(sl) = self.shards.get_mut(s_idx) {
             sl.poll_scheduled = true;
         }
     }
@@ -1441,11 +1599,16 @@ impl<'a> SimEngine<'a> {
         {
             let _ = self.wheel.cancel(old_tok);
         }
-        if let Ok(tok) = self
+        let Ok(tok) = self
             .wheel
             .push(global_target, SimEvent::TimerWake { node_id, shard_id })
-            && let Some(sl) = self.shards.get_mut(s_idx)
-        {
+        else {
+            let _ = crate::write_stderr_all(
+                b"rcore::sim::cluster EventWheel capacity exceeded on TimerWake\n",
+            );
+            crate::exit(138);
+        };
+        if let Some(sl) = self.shards.get_mut(s_idx) {
             sl.timer_token = Some(tok);
             sl.timer_global_ns = global_target;
         }
@@ -1465,7 +1628,7 @@ impl<'a> SimEngine<'a> {
             Ok(n) => (n.min(i32::MAX as u32)) as i32,
             Err(e) => -i32::from(e.as_raw()),
         };
-        let _ = self.wheel.push(
+        self.push_wheel_checked(
             deliver_ns,
             SimEvent::CqeDeliver {
                 node_id,
@@ -1477,6 +1640,7 @@ impl<'a> SimEngine<'a> {
         );
     }
 
+    #[allow(clippy::too_many_lines)]
     fn build_deadlock_report(&self, stalled_tasks: u32) -> DeadlockReport {
         let mut all_waiting = [WaitCycleEdge {
             node_id: 0,
@@ -1523,56 +1687,60 @@ impl<'a> SimEngine<'a> {
             }
         }
 
-        // Extract causal wait cycle across `JoinTask`, `SmpCall`, and shard-local sync primitives.
+        // Extract causal wait cycle across `JoinTask`, `SmpCall`, and shard-local sync primitives,
+        // probing from EVERY waiting task (`0..w_len`) without fabricating edges (`M2`)!
         let mut cycle = [all_waiting[0]; 16];
         let mut cycle_len = 0usize;
-        if w_len > 0 {
+        for start_idx in 0..w_len {
             let mut visited = [false; 64];
-            let mut cur_idx = 0usize;
-            while cycle_len < cycle.len() {
+            let mut path = [all_waiting[0]; 16];
+            let mut path_len = 0usize;
+            let mut cur_idx = start_idx;
+            let mut found_cycle = false;
+
+            while path_len < path.len() {
                 if let Some(&edge) = all_waiting.get(cur_idx)
-                    && let Some(dst) = cycle.get_mut(cycle_len)
+                    && let Some(dst) = path.get_mut(path_len)
                 {
                     *dst = edge;
-                    cycle_len += 1;
+                    path_len += 1;
                 }
                 if let Some(v) = visited.get_mut(cur_idx) {
-                    if *v {
-                        break;
-                    }
                     *v = true;
                 }
                 let Some(cur) = all_waiting.get(cur_idx).copied() else {
                     break;
                 };
-                let next_opt =
-                    find_successor_waiter(all_waiting.get(..w_len).unwrap_or(&[]), cur_idx, cur);
-                if let Some(nxt) = next_opt {
-                    if visited.get(nxt).copied().unwrap_or(false) {
-                        // Trim prefix before `nxt` so `cycle` holds the pure cycle!
-                        if let Some(target_edge) = all_waiting.get(nxt).copied()
-                            && let Some(pos) = cycle.iter().take(cycle_len).position(|e| {
-                                e.task_key_raw == target_edge.task_key_raw
-                                    && e.shard_id == target_edge.shard_id
-                                    && e.node_id == target_edge.node_id
-                            })
-                        {
-                            let pure_len = cycle_len - pos;
-                            for k in 0..pure_len {
-                                if let Some(val) = cycle.get(pos + k).copied()
-                                    && let Some(d) = cycle.get_mut(k)
-                                {
-                                    *d = val;
-                                }
+                let Some(nxt) =
+                    find_successor_waiter(all_waiting.get(..w_len).unwrap_or(&[]), cur_idx, cur)
+                else {
+                    break;
+                };
+                if visited.get(nxt).copied().unwrap_or(false) {
+                    if let Some(target_edge) = all_waiting.get(nxt).copied()
+                        && let Some(pos) = path.iter().take(path_len).position(|e| {
+                            e.task_key_raw == target_edge.task_key_raw
+                                && e.shard_id == target_edge.shard_id
+                                && e.node_id == target_edge.node_id
+                        })
+                    {
+                        let pure_len = path_len - pos;
+                        for k in 0..pure_len {
+                            if let Some(val) = path.get(pos + k).copied()
+                                && let Some(d) = cycle.get_mut(k)
+                            {
+                                *d = val;
                             }
-                            cycle_len = pure_len;
                         }
-                        break;
+                        cycle_len = pure_len;
+                        found_cycle = true;
                     }
-                    cur_idx = nxt;
-                } else {
                     break;
                 }
+                cur_idx = nxt;
+            }
+            if found_cycle {
+                break;
             }
         }
 
@@ -1666,18 +1834,8 @@ fn find_successor_waiter(
                         && w.shard_id == cur.shard_id
                         && (w.wait_kind != cur.wait_kind || w.resource_id != cur.resource_id)
                 })
-                .or_else(|| {
-                    waiters
-                        .iter()
-                        .enumerate()
-                        .find(|&(i, w)| i != cur_idx && w.node_id == cur.node_id)
-                })
                 .map(|(i, _)| i)
         }
-        _ => waiters
-            .iter()
-            .enumerate()
-            .find(|&(i, _)| i != cur_idx)
-            .map(|(i, _)| i),
+        _ => None,
     }
 }

@@ -28,7 +28,7 @@ pub use op::{
 };
 pub use table::{
     CancelAction, CompletionDisposition, DmaResource, DriverDmaView, InFlightOpMeta,
-    InFlightSlotState, InFlightTable, StageError, StageErrorKind, StagedOpView,
+    InFlightSlotState, InFlightTable, OrphanedOpen, StageError, StageErrorKind, StagedOpView,
 };
 
 /// Zero-indexed logical shard identifier within a node (`0..max_shards`).

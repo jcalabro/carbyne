@@ -278,6 +278,7 @@ pub(crate) struct ShardState<'a> {
     timers_borrowed: Cell<bool>,
     rng_borrowed: Cell<bool>,
     driving: Cell<bool>,
+    crashed: Cell<bool>,
     next_sync_id: Cell<u32>,
     cpu_clock_fn: Option<fn() -> u64>,
     buggify_prob_ppm: Cell<u32>,
@@ -773,6 +774,9 @@ impl<'a> ShardCtx<'a> {
         let spawn_pc = poll_erased::<F> as *const () as usize;
         let vtable = const { task_vtable_for::<F>() };
         let mut spawned = 0usize;
+        if self.state.crashed.get() {
+            return 0;
+        }
 
         if size_of::<F>() <= SMALL_TASK_BYTES {
             let mut popped: [MaybeUninit<u32>; 64] = [const { MaybeUninit::uninit() }; 64];
@@ -975,6 +979,9 @@ impl<'a> ShardCtx<'a> {
         let spawn_pc = poll_erased::<F> as *const () as usize;
         let vtable = const { task_vtable_for::<F>() };
         let mut spawned = 0usize;
+        if self.state.crashed.get() {
+            return 0;
+        }
 
         let mut popped: [MaybeUninit<u32>; 64] = [const { MaybeUninit::uninit() }; 64];
         while spawned < count {
@@ -1168,6 +1175,9 @@ impl<'a> ShardCtx<'a> {
     where
         F: Future<Output = ()> + 'a,
     {
+        if self.state.crashed.get() {
+            return Err(FullError(fut));
+        }
         let span_id = self.state.current_span.get();
         let spawn_pc = poll_erased::<F> as *const () as usize;
         let vtable = const { task_vtable_for::<F>() };
@@ -1235,6 +1245,9 @@ impl<'a> ShardCtx<'a> {
     where
         F: Future<Output = ()> + 'a,
     {
+        if self.state.crashed.get() {
+            return Err(FullError(fut));
+        }
         let span_id = self.state.current_span.get();
         let spawn_pc = poll_erased::<F> as *const () as usize;
         let vtable = const { task_vtable_for::<F>() };
@@ -1396,6 +1409,9 @@ impl<'a> ShardCtx<'a> {
     #[must_use]
     #[inline]
     pub fn wake_task_key(self, task_key: SlotKey) -> bool {
+        if self.state.crashed.get() {
+            return false;
+        }
         if self.state.current_task_raw.get() == task_key.to_u64() {
             self.state.self_yielded.set(true);
             return true;
@@ -2589,6 +2605,7 @@ impl<'a> ShardExecutor<'a> {
             timers_borrowed: Cell::new(false),
             rng_borrowed: Cell::new(false),
             driving: Cell::new(false),
+            crashed: Cell::new(false),
             next_sync_id: Cell::new(1),
             cpu_clock_fn: cfg.cpu_clock_fn,
             buggify_prob_ppm: Cell::new(0),
@@ -2678,6 +2695,7 @@ impl<'a> ShardExecutor<'a> {
     /// destructors, allowing `SimCluster::crash_node` to `core::mem::forget(executor)` and rewind
     /// `Scratch` memory cleanly with zero dangling waker pointers!
     pub fn prepare_hard_crash_forget(&mut self) {
+        self.state.crashed.set(true);
         if let Some(slot) = self.state.debug_slot.take() {
             __RCORE_DEBUG_ROOT.unregister(slot, self.state.debug_header);
         }
@@ -3911,6 +3929,12 @@ impl<'a> ShardExecutor<'a> {
     /// Pops pending `ASYNC_CANCEL` target keys queued by dropped or timed-out `IoFuture`s.
     pub fn pop_cancel_request(&mut self) -> Option<SlotKey> {
         self.state.with_io(InFlightTable::pop_next_cancel_request)
+    }
+
+    /// Pops any newly-opened descriptor (`OpenAt2` / `Accept`) whose owning `IoFuture` was cancelled
+    /// before harvest so the backend reactor (`LinuxUring` / `SimEngine`) can close it cleanly.
+    pub fn pop_orphaned_open(&mut self) -> Option<crate::io::OrphanedOpen> {
+        self.state.with_io(InFlightTable::pop_orphaned_open)
     }
 
     /// Runs ready tasks until the ready queue drains or `max_polls` is reached.

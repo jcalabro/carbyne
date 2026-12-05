@@ -336,6 +336,7 @@ impl<'a> FaultFilter<'a> {
 
 /// Deterministic fault oracle, `ctx.buggify` site table, shrinker recorder, and watermark tracker.
 pub struct FaultController<'a> {
+    base_seed: Seed,
     rng: Rng,
     profile: SwarmProfile,
     decision_seq: u64,
@@ -371,7 +372,7 @@ impl<'a> FaultController<'a> {
     ) -> Result<Self, AllocError> {
         let rec_cap = max_recorded_faults.max(1);
         let site_cap = max_buggify_sites.max(1);
-        let filter_word_cap = rec_cap.max(4_096).div_ceil(64);
+        let filter_word_cap = rec_cap.max(16_384).div_ceil(64);
         let rec_bytes = rec_cap
             .checked_mul(size_of::<RecordedFault>())
             .ok_or(AllocError::LayoutOverflow)?;
@@ -410,6 +411,7 @@ impl<'a> FaultController<'a> {
         let filter_words = arena.alloc_zeroed::<u64>(filter_word_cap)?;
 
         Ok(Self {
+            base_seed: seed,
             rng: Rng::from_seed(seed.derive(b"sim.fault_controller", 0)),
             profile,
             decision_seq: 0,
@@ -459,6 +461,28 @@ impl<'a> FaultController<'a> {
     #[inline]
     pub const fn rng_mut(&mut self) -> &mut Rng {
         &mut self.rng
+    }
+
+    /// Returns an isolated per-decision sub-PRNG derived from `(base_seed, decision_seq, salt)`
+    /// without advancing `self.rng`, so follow-up parameter draws (split lengths, corrupt offsets,
+    /// CQE permutations) never shift downstream fault decisions when a fault is suppressed by [`FaultFilter`].
+    #[must_use]
+    #[inline]
+    pub fn aux_rng(&self, salt: u64) -> Rng {
+        Rng::from_seed(
+            self.base_seed
+                .derive(b"sim.fault_aux", self.decision_seq ^ salt.rotate_left(17)),
+        )
+    }
+
+    /// Records a deterministic non-random fault marker (such as an explicit `crash_node` call)
+    /// into watermarks without consuming a shrinker candidate ordinal.
+    #[inline]
+    pub fn note_deterministic_event(&mut self, kind: FaultKind, at_ns: u64, node_id: u16) {
+        if let Some(cnt) = self.fault_hits.get_mut(kind as usize) {
+            *cnt = cnt.saturating_add(1);
+        }
+        let _ = (at_ns, node_id);
     }
 
     #[inline]

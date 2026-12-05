@@ -315,9 +315,12 @@ impl<'a, E: Copy> EventWheel<'a, E> {
     }
 
     /// Pops the earliest scheduled `(at_ns, payload)` event in `O(1)` amortized time,
-    /// advancing `now_ns()` monotonically to `at_ns`.
+    /// advancing `now_ns()` monotonically to `at_ns` (leaves `now_ns()` unchanged when empty).
     #[inline]
     pub fn pop_next(&mut self) -> Option<(u64, E)> {
+        if self.len == 0 {
+            return None;
+        }
         self.pop_up_to(u64::MAX)
     }
 
@@ -373,6 +376,28 @@ impl<'a, E: Copy> EventWheel<'a, E> {
             self.cur_ns = limit_ns;
             return None;
         }
+    }
+
+    /// Peeks at the FIFO head event scheduled at the exact current `self.now_ns()` without popping.
+    #[must_use]
+    #[inline]
+    pub fn peek_at_now(&self) -> Option<&E> {
+        if self.len == 0 {
+            return None;
+        }
+        let occ0 = self.occupied[0];
+        if occ0 == 0 {
+            return None;
+        }
+        let slot0 = occ0.trailing_zeros() as usize;
+        if ((self.cur_ns & !63) | (slot0 as u64)) != self.cur_ns {
+            return None;
+        }
+        let head = self.heads.first()?.get(slot0).copied()?;
+        if head == NONE_IDX {
+            return None;
+        }
+        self.nodes.get(head as usize).map(|n| &n.payload)
     }
 
     /// Returns a lower-bound or exact timestamp of the next event without popping it.

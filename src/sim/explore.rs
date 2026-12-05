@@ -17,6 +17,7 @@ pub struct ExploreCursor<'c> {
     prefix_len: usize,
     cur_depth: usize,
     effective_len: usize,
+    depth_truncated: bool,
 }
 
 impl ExploreCursor<'_> {
@@ -31,6 +32,7 @@ impl ExploreCursor<'_> {
         }
         let d = self.cur_depth;
         if d >= MAX_EXPLORE_DEPTH {
+            self.depth_truncated = true;
             return 0;
         }
         self.cur_depth = d + 1;
@@ -85,19 +87,25 @@ impl ScheduleExplorer {
         let mut prefix_len = 0usize;
         let mut runs = 0u64;
         let mut max_depth = 0usize;
+        let mut any_truncated = false;
 
         while runs < max_interleavings {
-            let used_len = {
+            let (used_len, truncated) = {
                 let mut scope = scratch.scope();
                 let mut cursor = ExploreCursor {
                     stack: &mut stack,
                     prefix_len,
                     cur_depth: 0,
                     effective_len: prefix_len,
+                    depth_truncated: false,
                 };
                 scenario(&mut scope, &mut cursor)?;
-                cursor.effective_len.min(cursor.cur_depth)
+                (
+                    cursor.effective_len.min(cursor.cur_depth),
+                    cursor.depth_truncated,
+                )
             };
+            any_truncated |= truncated;
             runs = runs.wrapping_add(1);
             if used_len > max_depth {
                 max_depth = used_len;
@@ -123,7 +131,7 @@ impl ScheduleExplorer {
                 return Ok(ExploreSummary {
                     interleavings_explored: runs,
                     max_depth_reached: max_depth,
-                    exhausted_all: true,
+                    exhausted_all: !any_truncated,
                 });
             }
         }
