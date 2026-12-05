@@ -16,6 +16,8 @@ pub use linux::__probe_vdso_elf;
 pub(crate) use linux::OsClockSource;
 #[cfg(all(target_os = "linux", not(miri), not(target_arch = "x86_64")))]
 pub(crate) use linux::ensure_os_page_aligned;
+#[cfg(target_os = "linux")]
+pub use linux::uring;
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) use linux::{
     MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
@@ -24,8 +26,10 @@ pub(crate) use linux::{
 };
 #[cfg(target_os = "linux")]
 pub use linux::{
-    exit, exit_group, getrandom, getrandom_fill, monotonic_nanos, page_fault_counts,
-    realtime_clock, write, write_all,
+    bind_tcp_listener, bind_udp_socket, close_fd, eventfd_create, exit, exit_group, ftruncate_fd,
+    getrandom, getrandom_fill, mkdir_at_sync, monotonic_nanos, open_dir_sync, open_tcp_socket,
+    page_fault_counts, pipe_nonblock, read_fd, realtime_clock, socket_local_addr, unlink_at_sync,
+    write, write_all,
 };
 #[cfg(all(target_os = "linux", miri))]
 pub(crate) use linux::{miri_map_zeroed, miri_mark_uninit, miri_unmap};

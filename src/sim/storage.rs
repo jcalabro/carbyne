@@ -2060,27 +2060,4 @@ pub(crate) fn write_file_stat_bytes(stat: &FileStat, buf: &mut [u8]) {
     }
 }
 
-/// Decodes a `FileStat` from `buf[0..256]` (works identically for both Linux `struct statx` and `SimStorage`!).
-#[must_use]
-pub fn decode_statx_buffer(buf: &[u8]) -> Option<FileStat> {
-    if buf.len() < 56 {
-        return None;
-    }
-    let block_size = u32::from_ne_bytes(buf.get(4..8)?.try_into().ok()?);
-    let nlink = u32::from_ne_bytes(buf.get(16..20)?.try_into().ok()?);
-    let mode_u16 = u16::from_ne_bytes(buf.get(28..30)?.try_into().ok()?);
-    let size = u64::from_ne_bytes(buf.get(40..48)?.try_into().ok()?);
-    let blocks = u64::from_ne_bytes(buf.get(48..56)?.try_into().ok()?);
-
-    let ftype = mode_u16 & 0o170_000;
-    Some(FileStat {
-        size,
-        blocks,
-        block_size,
-        mode: u32::from(mode_u16 & 0o7777),
-        nlink,
-        is_dir: ftype == 0o040_000,
-        is_regular: ftype == 0o100_000,
-        is_symlink: ftype == 0o120_000,
-    })
-}
+pub use crate::io::decode_statx_buffer;

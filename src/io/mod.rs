@@ -23,8 +23,8 @@ pub use cap::{
     DirCap, DirectAlignError, FileCap, RawIoHandle, ShutdownHow, TcpConn, TcpListenerCap, UdpSock,
 };
 pub use op::{
-    Completion, CompletionFlags, FileStat, OpCode, OpDescriptor, STATX_PATH_OFFSET, SendAllError,
-    Submission,
+    Completion, CompletionFlags, FileStat, OpCode, OpDescriptor, STATX_BASIC_STATS,
+    STATX_PATH_OFFSET, SendAllError, Submission, decode_statx_buffer,
 };
 pub use table::{
     CancelAction, CompletionDisposition, DmaResource, DriverDmaView, InFlightOpMeta,

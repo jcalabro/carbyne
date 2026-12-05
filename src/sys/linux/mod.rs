@@ -2,6 +2,7 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+pub mod uring;
 mod vdso;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
@@ -23,9 +24,13 @@ pub(crate) const PROT_READ: usize = 0x1;
 pub(crate) const PROT_WRITE: usize = 0x2;
 
 #[cfg(not(miri))]
+const MAP_SHARED: usize = 0x01;
+#[cfg(not(miri))]
 const MAP_PRIVATE: usize = 0x02;
 #[cfg(not(miri))]
 const MAP_ANONYMOUS: usize = 0x20;
+#[cfg(not(miri))]
+const MAP_POPULATE: usize = 0x0000_8000;
 #[cfg(not(miri))]
 pub(crate) const MAP_HUGETLB: usize = 0x0004_0000;
 #[cfg(not(miri))]
@@ -801,4 +806,449 @@ pub fn page_fault_counts() -> Result<PageFaults, Errno> {
 pub fn __probe_vdso_elf(image: &[u8]) -> Option<usize> {
     // SAFETY: `Some(image.len())` bounds all initial and `PT_LOAD` reads strictly to `image`.
     unsafe { vdso::resolve_clock_gettime_offset(image.as_ptr(), Some(image.len())) }
+}
+
+/// Maps `len` bytes of a kernel ring descriptor `fd` at `offset` with `PROT_READ | PROT_WRITE`
+/// and `MAP_SHARED | MAP_POPULATE`.
+#[cfg(not(miri))]
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+pub(crate) fn mmap_shared_fd(len: usize, fd: Fd, offset: u64) -> Result<NonNull<u8>, Errno> {
+    if fd.as_raw() < 0 || len == 0 {
+        return Err(Errno::EBADF);
+    }
+    let prot = PROT_READ | PROT_WRITE;
+    let flags = MAP_SHARED | MAP_POPULATE;
+    let fd_isize = fd.as_raw() as isize;
+    let off_usize = offset as usize;
+
+    // SAFETY: `MAP_SHARED` without `MAP_FIXED` creates a fresh kernel ring VMA without overlapping
+    // existing Rust allocations.
+    let raw =
+        unsafe { arch::syscall_mmap(core::ptr::null_mut(), len, prot, flags, fd_isize, off_usize) };
+    let signed_addr = raw.addr().cast_signed();
+
+    if (-4095..0).contains(&signed_addr) {
+        let code = u16::try_from(signed_addr.unsigned_abs()).unwrap_or(u16::MAX);
+        return Err(Errno::from_raw(code));
+    }
+
+    NonNull::new(raw).ok_or(Errno::ENOMEM)
+}
+
+/// Closes an owned OS file descriptor (`SYS_CLOSE`).
+///
+/// Note: Per POSIX/Linux semantics, never retry `close(2)` on `EINTR` because the kernel fd table
+/// slot has already been deallocated before signal delivery.
+#[allow(unsafe_code)]
+pub fn close_fd(fd: Fd) -> Result<(), Errno> {
+    if fd.as_raw() < 0 {
+        return Err(Errno::EBADF);
+    }
+    #[cfg(not(miri))]
+    {
+        let raw_fd = fd.as_raw().cast_unsigned() as usize;
+        // SAFETY: `SYS_CLOSE` takes a single file descriptor integer.
+        let ret = unsafe { arch::syscall1(arch::SYS_CLOSE, raw_fd) };
+        match decode(ret) {
+            Ok(_) | Err(Errno::EINTR) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Reads up to `buf.len()` bytes from `fd` (`SYS_READ`).
+#[allow(unsafe_code)]
+pub fn read_fd(fd: Fd, buf: &mut [u8]) -> Result<usize, Errno> {
+    if fd.as_raw() < 0 {
+        return Err(Errno::EBADF);
+    }
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(not(miri))]
+    {
+        let raw_fd = fd.as_raw().cast_unsigned() as usize;
+        // SAFETY: `buf` is writable for `buf.len()` bytes with intact provenance.
+        let ret = unsafe { arch::syscall_read(raw_fd, buf.as_mut_ptr(), buf.len()) };
+        decode(ret)
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Truncates or extends `fd` to `len` bytes (`SYS_FTRUNCATE`).
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+pub fn ftruncate_fd(fd: Fd, len: u64) -> Result<(), Errno> {
+    if fd.as_raw() < 0 {
+        return Err(Errno::EBADF);
+    }
+    if len > isize::MAX as u64 {
+        return Err(Errno::EFBIG);
+    }
+    #[cfg(not(miri))]
+    {
+        let raw_fd = fd.as_raw().cast_unsigned() as usize;
+        // SAFETY: `SYS_FTRUNCATE` takes `(fd, length)` integers.
+        let ret = unsafe { arch::syscall2(arch::SYS_FTRUNCATE, raw_fd, len as usize) };
+        let _ = decode(ret)?;
+        Ok(())
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Creates a non-blocking `O_CLOEXEC` kernel `eventfd` (`SYS_EVENTFD2`).
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub fn eventfd_create() -> Result<Fd, Errno> {
+    #[cfg(not(miri))]
+    {
+        let flags = (crate::path::OpenFlags::CLOEXEC.bits()
+            | crate::path::OpenFlags::NONBLOCK.bits()) as usize;
+        // SAFETY: `eventfd2(0, EFD_CLOEXEC | EFD_NONBLOCK)` takes two integer arguments.
+        let ret = unsafe { arch::syscall2(arch::SYS_EVENTFD2, 0, flags) };
+        let fd_num = decode(ret)?;
+        Ok(Fd::from_raw(fd_num as i32))
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Creates a non-blocking `O_CLOEXEC` unidirectional pipe `(read_fd, write_fd)` (`SYS_PIPE2`).
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+pub fn pipe_nonblock() -> Result<(Fd, Fd), Errno> {
+    #[cfg(not(miri))]
+    {
+        let mut fds = [-1i32; 2];
+        let flags = (crate::path::OpenFlags::CLOEXEC.bits()
+            | crate::path::OpenFlags::NONBLOCK.bits()) as usize;
+        // SAFETY: `fds` points to writable `[i32; 2]` on stack.
+        let ret = unsafe { arch::syscall_pipe2(fds.as_mut_ptr(), flags) };
+        let _ = decode(ret)?;
+        Ok((Fd::from_raw(fds[0]), Fd::from_raw(fds[1])))
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+fn with_stack_c_path<R, F: FnOnce(*const u8) -> Result<R, Errno>>(
+    path: &[u8],
+    f: F,
+) -> Result<R, Errno> {
+    if path.is_empty() || path.contains(&0) {
+        return Err(Errno::EINVAL);
+    }
+    if path.len() >= 4096 {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    let mut scratch = [const { core::mem::MaybeUninit::<u8>::uninit() }; 4096];
+    let mut pb =
+        crate::path::PathBuf::from_uninit_slice(&mut scratch).map_err(|_| Errno::EINVAL)?;
+    pb.set_bytes(path).map_err(|_| Errno::EINVAL)?;
+    f(pb.as_bytes_with_nul().as_ptr())
+}
+
+/// Synchronously opens a bootstrap [`crate::io::DirCap`] via `SYS_OPENAT2`.
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub fn open_dir_sync(
+    base_dir: crate::path::DirFd,
+    path: &[u8],
+    resolve: crate::path::ResolveFlags,
+) -> Result<crate::io::DirCap, Errno> {
+    let how = crate::path::OpenHow::open_dir()
+        .with_resolve(resolve)
+        .map_err(|_| Errno::EINVAL)?;
+    with_stack_c_path(path, |c_ptr| {
+        #[cfg(not(miri))]
+        {
+            let dfd = base_dir.as_raw().cast_unsigned() as usize;
+            let how_ptr = (&raw const how).cast::<u8>();
+            // SAFETY: `c_ptr` is NUL-terminated and `how` is a valid 24-byte `OpenHow`.
+            let ret =
+                unsafe { arch::syscall_openat2(dfd, c_ptr, how_ptr, crate::path::OpenHow::SIZE) };
+            let raw = decode(ret)?;
+            Ok(crate::io::DirCap::from_raw(crate::io::RawIoHandle::OsFd(
+                Fd::from_raw(raw as i32),
+            )))
+        }
+        #[cfg(miri)]
+        {
+            let _ = (base_dir, how, c_ptr);
+            Err(Errno::ENOSYS)
+        }
+    })
+}
+
+/// Synchronously creates a directory relative to `base_dir` (`SYS_MKDIRAT`).
+#[allow(unsafe_code)]
+pub fn mkdir_at_sync(
+    base_dir: crate::path::DirFd,
+    path: &[u8],
+    mode: crate::path::FileMode,
+) -> Result<(), Errno> {
+    with_stack_c_path(path, |c_ptr| {
+        #[cfg(not(miri))]
+        {
+            let dfd = base_dir.as_raw().cast_unsigned() as usize;
+            // SAFETY: `c_ptr` is NUL-terminated.
+            let ret = unsafe { arch::syscall_mkdirat(dfd, c_ptr, mode.bits() as usize) };
+            let _ = decode(ret)?;
+            Ok(())
+        }
+        #[cfg(miri)]
+        {
+            let _ = (base_dir, mode, c_ptr);
+            Err(Errno::ENOSYS)
+        }
+    })
+}
+
+/// Synchronously unlinks a file or empty directory (`AT_REMOVEDIR = 0x200`) relative to `base_dir`.
+#[allow(unsafe_code)]
+pub fn unlink_at_sync(base_dir: crate::path::DirFd, path: &[u8], flags: u32) -> Result<(), Errno> {
+    with_stack_c_path(path, |c_ptr| {
+        #[cfg(not(miri))]
+        {
+            let dfd = base_dir.as_raw().cast_unsigned() as usize;
+            // SAFETY: `c_ptr` is NUL-terminated.
+            let ret = unsafe { arch::syscall_unlinkat(dfd, c_ptr, flags as usize) };
+            let _ = decode(ret)?;
+            Ok(())
+        }
+        #[cfg(miri)]
+        {
+            let _ = (base_dir, flags, c_ptr);
+            Err(Errno::ENOSYS)
+        }
+    })
+}
+
+/// Queries the bound local [`crate::net::SocketAddr`] of `fd` via `SYS_GETSOCKNAME`.
+#[allow(unsafe_code)]
+pub fn socket_local_addr(fd: Fd) -> Result<crate::net::SocketAddr, Errno> {
+    if fd.as_raw() < 0 {
+        return Err(Errno::EBADF);
+    }
+    #[cfg(not(miri))]
+    {
+        let mut storage = crate::net::SockAddrStorage::zeroed();
+        let mut addrlen = crate::net::SockAddrStorage::SIZE;
+        let raw_fd = fd.as_raw().cast_unsigned() as usize;
+        // SAFETY: `storage` (128B) and `addrlen` (4B) are writable on stack.
+        let ret = unsafe {
+            arch::syscall_getsockname(
+                raw_fd,
+                storage.as_mut_bytes().as_mut_ptr(),
+                &raw mut addrlen,
+            )
+        };
+        let _ = decode(ret)?;
+        storage.to_socket_addr(addrlen).map_err(|_| Errno::EINVAL)
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+#[cfg(not(miri))]
+#[allow(unsafe_code)]
+fn set_sockopt_i32(fd: Fd, level: usize, optname: usize, val: i32) -> Result<(), Errno> {
+    let raw_fd = fd.as_raw().cast_unsigned() as usize;
+    let bytes = val.to_ne_bytes();
+    // SAFETY: `bytes` is a valid 4-byte `i32` option value on stack.
+    let ret = unsafe { arch::syscall_setsockopt(raw_fd, level, optname, bytes.as_ptr(), 4) };
+    let _ = decode(ret)?;
+    Ok(())
+}
+
+/// Creates a non-blocking, `O_CLOEXEC`, `TCP_NODELAY` stream socket ready for `ctx.connect(...)`.
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub fn open_tcp_socket(ipv6: bool) -> Result<crate::io::TcpConn, Errno> {
+    #[cfg(not(miri))]
+    {
+        const SOCK_STREAM: usize = 1;
+        const IPPROTO_TCP: usize = 6;
+        const TCP_NODELAY: usize = 1;
+
+        let domain = if ipv6 {
+            usize::from(crate::net::AF_INET6)
+        } else {
+            usize::from(crate::net::AF_INET)
+        };
+        let ty = SOCK_STREAM
+            | (crate::path::OpenFlags::NONBLOCK.bits() as usize)
+            | (crate::path::OpenFlags::CLOEXEC.bits() as usize);
+        // SAFETY: `socket(domain, type, 0)` takes three integer arguments.
+        let ret = unsafe { arch::syscall3(arch::SYS_SOCKET, domain, ty, 0) };
+        let fd = Fd::from_raw(decode(ret)? as i32);
+        if let Err(err) = set_sockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1) {
+            let _ = close_fd(fd);
+            return Err(err);
+        }
+        Ok(crate::io::TcpConn::from_raw(crate::io::RawIoHandle::OsFd(
+            fd,
+        )))
+    }
+    #[cfg(miri)]
+    {
+        let _ = ipv6;
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Binds and listens on a non-blocking `O_CLOEXEC` TCP socket, returning `(TcpListenerCap, bound_addr)`.
+/// Passing port `0` allocates an ephemeral port and queries the actual bound address via `getsockname`.
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub fn bind_tcp_listener(
+    addr: crate::net::SocketAddr,
+    backlog: u32,
+    reuse_port: bool,
+) -> Result<(crate::io::TcpListenerCap, crate::net::SocketAddr), Errno> {
+    #[cfg(not(miri))]
+    {
+        const SOCK_STREAM: usize = 1;
+        const SOL_SOCKET: usize = 1;
+        const SO_REUSEADDR: usize = 2;
+        const SO_REUSEPORT: usize = 15;
+        const IPPROTO_TCP: usize = 6;
+        const TCP_NODELAY: usize = 1;
+
+        let domain = match addr {
+            crate::net::SocketAddr::V4(_) => usize::from(crate::net::AF_INET),
+            crate::net::SocketAddr::V6(_) => usize::from(crate::net::AF_INET6),
+        };
+        let ty = SOCK_STREAM
+            | (crate::path::OpenFlags::NONBLOCK.bits() as usize)
+            | (crate::path::OpenFlags::CLOEXEC.bits() as usize);
+        // SAFETY: `socket(domain, type, 0)` takes three integer arguments.
+        let ret = unsafe { arch::syscall3(arch::SYS_SOCKET, domain, ty, 0) };
+        let fd = Fd::from_raw(decode(ret)? as i32);
+
+        let setup_res = (|| -> Result<crate::net::SocketAddr, Errno> {
+            set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)?;
+            if reuse_port {
+                set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, 1)?;
+            }
+            set_sockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1)?;
+
+            let (storage, socklen) = addr.to_storage();
+            let raw_fd = fd.as_raw().cast_unsigned() as usize;
+            // SAFETY: `storage` is readable for `socklen` bytes on stack.
+            let b_ret = unsafe {
+                arch::syscall_bind(raw_fd, storage.as_bytes().as_ptr(), socklen as usize)
+            };
+            let _ = decode(b_ret)?;
+
+            // SAFETY: `listen(fd, backlog)` takes two integer arguments.
+            let l_ret = unsafe { arch::syscall2(arch::SYS_LISTEN, raw_fd, backlog as usize) };
+            let _ = decode(l_ret)?;
+
+            socket_local_addr(fd)
+        })();
+
+        match setup_res {
+            Ok(bound) => Ok((
+                crate::io::TcpListenerCap::from_raw(crate::io::RawIoHandle::OsFd(fd)),
+                bound,
+            )),
+            Err(err) => {
+                let _ = close_fd(fd);
+                Err(err)
+            }
+        }
+    }
+    #[cfg(miri)]
+    {
+        let _ = (addr, backlog, reuse_port);
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Binds a non-blocking `O_CLOEXEC` UDP datagram socket, returning `(UdpSock, bound_addr)`.
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub fn bind_udp_socket(
+    addr: crate::net::SocketAddr,
+    reuse_port: bool,
+) -> Result<(crate::io::UdpSock, crate::net::SocketAddr), Errno> {
+    #[cfg(not(miri))]
+    {
+        const SOCK_DGRAM: usize = 2;
+        const SOL_SOCKET: usize = 1;
+        const SO_REUSEADDR: usize = 2;
+        const SO_REUSEPORT: usize = 15;
+
+        let domain = match addr {
+            crate::net::SocketAddr::V4(_) => usize::from(crate::net::AF_INET),
+            crate::net::SocketAddr::V6(_) => usize::from(crate::net::AF_INET6),
+        };
+        let ty = SOCK_DGRAM
+            | (crate::path::OpenFlags::NONBLOCK.bits() as usize)
+            | (crate::path::OpenFlags::CLOEXEC.bits() as usize);
+        // SAFETY: `socket(domain, type, 0)` takes three integer arguments.
+        let ret = unsafe { arch::syscall3(arch::SYS_SOCKET, domain, ty, 0) };
+        let fd = Fd::from_raw(decode(ret)? as i32);
+
+        let setup_res = (|| -> Result<crate::net::SocketAddr, Errno> {
+            set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)?;
+            if reuse_port {
+                set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, 1)?;
+            }
+            let (storage, socklen) = addr.to_storage();
+            let raw_fd = fd.as_raw().cast_unsigned() as usize;
+            // SAFETY: `storage` is readable for `socklen` bytes on stack.
+            let b_ret = unsafe {
+                arch::syscall_bind(raw_fd, storage.as_bytes().as_ptr(), socklen as usize)
+            };
+            let _ = decode(b_ret)?;
+            socket_local_addr(fd)
+        })();
+
+        match setup_res {
+            Ok(bound) => Ok((
+                crate::io::UdpSock::from_raw(crate::io::RawIoHandle::OsFd(fd)),
+                bound,
+            )),
+            Err(err) => {
+                let _ = close_fd(fd);
+                Err(err)
+            }
+        }
+    }
+    #[cfg(miri)]
+    {
+        let _ = (addr, reuse_port);
+        Err(Errno::ENOSYS)
+    }
 }

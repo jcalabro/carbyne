@@ -1110,12 +1110,13 @@
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
               <li><span class="tick tick-done">DONE</span><span>Core batch submission/completion types &amp; <code>Lease</code> DMA ownership state machine (<code>rcore::io</code>, <code>3.83 ns/op</code>)</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Raw Linux <code>io_uring</code> syscalls, ring <code>mmap</code>, fixed buffers &amp; fixed files</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Disk ops (<code>openat2</code>, <code>statx</code>, aligned <code>read</code>/<code>write</code>, <code>fsync</code>, <code>fallocate</code>)</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Net ops (<code>socket</code>, <code>bind</code>, <code>listen</code>, multishot <code>accept</code>/<code>recv</code>, <code>send</code>, timeouts)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Raw Linux <code>io_uring</code> syscalls, 3-tier progressive prober (<code>NO_MMAP</code> / <code>SINGLE_MMAP</code> / baseline), fixed/cloned buffers &amp; sparse direct files (<code>rcore::sys::uring</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Disk ops (<code>openat2</code>, <code>statx</code>, aligned <code>read</code>/<code>write</code>, <code>fsync</code>, <code>fallocate</code>, <code>ftruncate</code>, <code>renameat2</code>) + Virtual Finish-Time WFQ <code>DiskIoScheduler</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span>Net ops (<code>socket</code>, <code>bind</code>, <code>listen</code>, multishot <code>accept</code>/<code>recv</code> provided buffer rings, <code>SEND_ZC</code>, UDP, timeouts, <code>MSG_RING</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span>Zero-allocation cooperative task executor over <code>Pool</code> / <code>SlotMap</code> + <code>SchedGroup</code> QoS &amp; shard-local sync (<code>rcore::rt</code>, <code>rcore::sync</code>, <code>7.48 ns/task</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span><code>SimEngine</code> virtual network + crash/torn-write storage model + Swarm test runner + single-seed CLI (<code>rcore::sim</code>, <code>rcore_sim</code>, <code>79.5 Mev/s</code>, <code>8/8</code> Nemesis mutants killed)</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Cancellation soundness tests (Miri + live kernel) &amp; multi-Linux QEMU VM matrix</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Cancellation soundness tests (21/21 Miri + 1M live <code>ASYNC_CANCEL</code> <code>0xDE</code> poison races + 16k CQ overflow + 0 page faults) &amp; 33/33 multi-Linux QEMU VM matrix</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Twin-backend differential conformance suite (<code>LinuxUring</code> vs. <code>SimEngine</code>) &amp; <code>just profile</code> single-shard profiling gate (Milestone 5.5)</span></li>
             </ul>
           </div>
         </div>

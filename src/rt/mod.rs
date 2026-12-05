@@ -5,9 +5,12 @@
 #![allow(clippy::future_not_send)]
 
 pub mod debug;
+pub mod disk_sched;
 pub mod sched;
 pub mod scope;
 pub mod task;
+#[cfg(target_os = "linux")]
+pub mod uring_reactor;
 pub mod waker;
 
 use core::cell::{Cell, UnsafeCell};
@@ -22,8 +25,9 @@ use crate::alloc::{Align, AllocError, Arena};
 use crate::collections::{CapError, FullError, SlotKey, SlotMap};
 use crate::io::{
     CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap, DmaResource, FileCap,
-    InFlightSlotState, InFlightTable, IoBuf, RawIoHandle, SendAllError, ShardId, ShutdownHow,
-    StageError, StageErrorKind, StagedOpView, Submission, TcpConn, TcpListenerCap, UdpSock,
+    FileStat, InFlightSlotState, InFlightTable, IoBuf, RawIoHandle, STATX_BASIC_STATS,
+    STATX_PATH_OFFSET, SendAllError, ShardId, ShutdownHow, StageError, StageErrorKind,
+    StagedOpView, Submission, TcpConn, TcpListenerCap, UdpSock, decode_statx_buffer,
 };
 use crate::net::SocketAddr;
 use crate::path::{FileMode, OpenHow};
@@ -36,6 +40,7 @@ pub use debug::{
     __RCORE_DEBUG_ROOT, DEBUG_ROOT_MAGIC, DEBUG_ROOT_VERSION, DebugRoot, Log2Hist,
     MAX_DEBUG_SHARDS, ShardDebugHeader, TaskExecState, TaskHeader, WaitKind, WaitReason,
 };
+pub use disk_sched::{DiskGroupStats, DiskIoScheduler, DiskSchedConfig, QueuedDiskOp};
 pub use sched::{
     DEFAULT_COOP_BUDGET, DEFAULT_TASK_QUOTA, MAX_SCHED_GROUPS, MIN_COOP_OP_COST_NS,
     SchedGroupConfig, SchedGroupId, shares,
@@ -48,6 +53,8 @@ pub use task::{
     InlineSlabConfig, MAX_INLINE_TASK_BYTES, MEDIUM_TASK_BYTES, SMALL_TASK_BYTES, TASK_SLAB_ALIGN,
     TaskId, TaskPool,
 };
+#[cfg(target_os = "linux")]
+pub use uring_reactor::{UringReactor, UringReactorConfig};
 pub use waker::RemoteWakeNotifyFn;
 
 use sched::GroupScheduler;
@@ -2237,6 +2244,145 @@ impl<'a> ShardCtx<'a> {
         (res.map(|_| ()), out_buf)
     }
 
+    /// Opens a file confined beneath `dir` into a shard-private `io_uring` direct descriptor
+    /// (`IORING_FILE_INDEX_ALLOC`), or a virtual handle under `SimEngine`.
+    pub async fn open_file_direct_at(
+        self,
+        dir: &DirCap,
+        path: &[u8],
+        how: OpenHow,
+        direct_align: Option<Align>,
+        mut scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<FileCap, Errno>, IoBuf<'a>) {
+        let is_virt = matches!(dir.raw_handle(), RawIoHandle::Virtual { .. });
+        let sub = match Submission::open_at2_direct(
+            dir,
+            path,
+            how,
+            direct_align.is_some(),
+            &mut scratch_buf,
+        ) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), scratch_buf),
+        };
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::WriteBuf(scratch_buf), deadline)
+            .await;
+        let Some(out_buf) = dma.into_io_buf() else {
+            crate::exit(134);
+        };
+        let cap_res = res.map(|raw_val| {
+            let h = if is_virt {
+                RawIoHandle::unpack_virtual_u32(raw_val)
+            } else {
+                RawIoHandle::DirectSlot {
+                    slot: raw_val,
+                    generation: 1,
+                }
+            };
+            direct_align.map_or_else(
+                || FileCap::new_buffered(h),
+                |align| FileCap::new_direct(h, align),
+            )
+        });
+        (cap_res, out_buf)
+    }
+
+    /// Queries [`FileStat`] metadata for `path` beneath `dir` via Zombie-safe `Statx`.
+    pub async fn statx(
+        self,
+        dir: &DirCap,
+        path: &[u8],
+        mut scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<FileStat, Errno>, IoBuf<'a>) {
+        let sub = match Submission::statx(dir, path, STATX_BASIC_STATS, 0, &mut scratch_buf) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), scratch_buf),
+        };
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::ReadBuf(scratch_buf), deadline)
+            .await;
+        let Some(mut out_buf) = dma.into_io_buf() else {
+            crate::exit(134);
+        };
+        match res {
+            Ok(_) => {
+                #[allow(unsafe_code)]
+                // SAFETY: Kernel/simulator wrote `struct statx` (`0..256`) prior to posting `Ok` CQE.
+                unsafe {
+                    out_buf.set_init_len(STATX_PATH_OFFSET.min(out_buf.capacity()));
+                }
+                let parsed = decode_statx_buffer(out_buf.as_slice()).ok_or(Errno::EIO);
+                (parsed, out_buf)
+            }
+            Err(err) => (Err(err), out_buf),
+        }
+    }
+
+    /// Truncates or extends `file` to `len` bytes.
+    pub async fn ftruncate(
+        self,
+        file: &FileCap,
+        len: u64,
+        deadline: Option<Deadline>,
+    ) -> Result<(), Errno> {
+        let (res, _) = self
+            .submit_io(
+                Submission::ftruncate(file, len),
+                DmaResource::None,
+                deadline,
+            )
+            .await;
+        res.map(|_| ())
+    }
+
+    /// Pre-allocates `[offset..offset + len]` disk blocks on `file`.
+    pub async fn fallocate(
+        self,
+        file: &FileCap,
+        mode: u32,
+        offset: u64,
+        len: u64,
+        deadline: Option<Deadline>,
+    ) -> Result<(), Errno> {
+        let (res, _) = self
+            .submit_io(
+                Submission::fallocate(file, mode, offset, len),
+                DmaResource::None,
+                deadline,
+            )
+            .await;
+        res.map(|_| ())
+    }
+
+    /// Accepts an inbound connection on `listener` into a shard-private direct descriptor slot
+    /// (or virtual handle under `SimEngine`).
+    pub async fn accept_direct(
+        self,
+        listener: &TcpListenerCap,
+        deadline: Option<Deadline>,
+    ) -> Result<TcpConn, Errno> {
+        let is_virt = matches!(listener.raw_handle(), RawIoHandle::Virtual { .. });
+        let (res, _) = self
+            .submit_io(
+                Submission::accept_direct(listener, false),
+                DmaResource::None,
+                deadline,
+            )
+            .await;
+        let raw_val = res?;
+        let h = if is_virt {
+            RawIoHandle::unpack_virtual_u32(raw_val)
+        } else {
+            RawIoHandle::DirectSlot {
+                slot: raw_val,
+                generation: 1,
+            }
+        };
+        Ok(TcpConn::from_raw(h))
+    }
     /// Closes any consumed capability handle (`file.into_raw()`, `conn.into_raw()`, etc.).
     pub async fn close_raw(
         self,
@@ -2666,6 +2812,57 @@ impl<'a> ShardExecutor<'a> {
     pub fn set_remote_wake_notify(&self, notify_fn: RemoteWakeNotifyFn, notify_ctx: *const ()) {
         self.state
             .with_exec(|ex| ex.wakers.set_remote_notify(notify_fn, notify_ctx));
+    }
+
+    /// Clears any remote wakeup callback and unregisters from `WAKER_REGISTRY`, waiting for any
+    /// concurrent remote `wake()` reader to exit.
+    pub fn clear_remote_wake_notify(&self) {
+        self.state
+            .with_exec(|ex| ex.wakers.clear_remote_notify_and_unregister());
+    }
+
+    /// Returns `true` if external `Waker::wake()` calls are waiting to be drained.
+    #[must_use]
+    #[inline]
+    pub fn has_pending_external_wakers(&self) -> bool {
+        self.state.waker_page.has_pending()
+    }
+
+    /// Number of operations currently `Staged` in userspace inside [`InFlightTable`].
+    #[must_use]
+    #[inline]
+    pub fn staged_io_count(&self) -> u32 {
+        self.state.with_io(|t| t.staged_ops())
+    }
+
+    /// Number of operations currently live in kernel/simulator DMA (`Submitted + Zombie`).
+    #[must_use]
+    #[inline]
+    pub fn inflight_or_zombie_io(&self) -> u32 {
+        self.state.with_io(|t| t.inflight_or_zombie_count())
+    }
+
+    /// Number of free multishot item nodes currently available in [`InFlightTable`].
+    #[must_use]
+    #[inline]
+    pub fn available_multishot_nodes(&self) -> usize {
+        self.state.with_io(|t| t.available_multishot_nodes())
+    }
+
+    /// Cancels all live tasks cleanly (transitioning in-flight `IoFuture`s to `Zombie`) prior to
+    /// ring shutdown.
+    pub fn cancel_all_tasks_for_shutdown(&mut self) {
+        loop {
+            let next_id = self
+                .state
+                .with_exec(|ex| ex.tasks.iter().next().map(|(k, _)| TaskId(k)));
+            let Some(tid) = next_id else {
+                break;
+            };
+            if !self.ctx().cancel_task(tid) {
+                break;
+            }
+        }
     }
 
     /// Earliest scheduled `Instant` in the shard's `TimerWheel`, if any timers are armed.

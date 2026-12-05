@@ -70,6 +70,10 @@ harness = false
 name = "sim_nemesis_gauntlet"
 harness = false
 
+[[test]]
+name = "uring_torture_suite"
+harness = false
+
 [[bench]]
 name = "alloc_bench"
 harness = false

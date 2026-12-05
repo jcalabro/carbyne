@@ -86,6 +86,11 @@ set -eu
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
+mkdir -p /tmp/rcore_full
+mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/rcore_full
+/bin/busybox ip link set lo up 2>/dev/null \\
+    || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
 if [ -w /proc/sys/vm/mmap_min_addr ]; then
     echo 65536 > /proc/sys/vm/mmap_min_addr
@@ -106,6 +111,15 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/rt_executor_suite)" = "rt_executor_suite ok" ]
 [ "$(/opt/rcore/sim_suite)" = "sim_suite ok" ]
 [ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
+CMDLINE="$(cat /proc/cmdline)"
+case " $CMDLINE " in
+    *" rcore_full_uring=1 "*)
+        [ "$(/opt/rcore/uring_torture_suite)" = "uring_torture_suite ok" ]
+        ;;
+    *)
+        [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
+        ;;
+esac
 [ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=vm_env_val RCORE_PROBE_VAR=vm_env_val RCORE_REQUIRE_ARG=vm_arg_val \\
@@ -129,8 +143,8 @@ OUT="$(
 )"
 [ "$OUT" = "entrypoint_abi_probe ok" ]
 [ "$(setuidgid 1000:1000 /opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
+[ "$(setuidgid 1000:1000 /opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
 
-CMDLINE="$(cat /proc/cmdline)"
 case " $CMDLINE " in
     *" rcore_expect_la57=1 "*)
         echo "$CPU_FLAGS" | grep -qw la57
@@ -165,6 +179,11 @@ set -euo pipefail
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+/bin/busybox mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
+/bin/busybox mkdir -p /tmp/rcore_full
+/bin/busybox mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/rcore_full
+/bin/busybox ip link set lo up 2>/dev/null \\
+    || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
 echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/startup_and_mem)" == "startup_and_mem ok" ]]
@@ -176,6 +195,7 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/rt_executor_suite)" == "rt_executor_suite ok" ]]
 [[ "$(/opt/rcore/sim_suite)" == "sim_suite ok" ]]
 [[ "$(/opt/rcore/sim_nemesis_gauntlet)" == "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]]
+[[ "$(/opt/rcore/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
 OUT="$(
     RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
         /opt/rcore/probe_release --expect-arg gnu_arg
@@ -194,6 +214,11 @@ set -eu
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
+mkdir -p /tmp/rcore_full
+mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/rcore_full
+/bin/busybox ip link set lo up 2>/dev/null \\
+    || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
 echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 /opt/rcore/minimal_entry
@@ -206,6 +231,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/rt_executor_suite)" = "rt_executor_suite ok" ]
 [ "$(/opt/rcore/sim_suite)" = "sim_suite ok" ]
 [ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
+[ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
         /opt/rcore/probe_release --expect-arg arm_vm_arg
@@ -537,7 +563,11 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "xargs",
         "setuidgid",
         "env",
+        "echo",
         "sleep",
+        "mkdir",
+        "ip",
+        "ifconfig",
     ):
         (rootfs / "bin" / applet).symlink_to("busybox")
 
@@ -565,6 +595,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "rt_executor_suite",
         "sim_suite",
         "sim_nemesis_gauntlet",
+        "uring_torture_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -642,6 +673,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "rt_executor_suite",
         "sim_suite",
         "sim_nemesis_gauntlet",
+        "uring_torture_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -660,7 +692,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         (rootfs / sub).mkdir(parents=True, exist_ok=True)
 
     _copy_executable(qenv.busybox_arm64, rootfs / "bin" / "busybox")
-    for applet in ("sh", "mount", "uname", "grep", "setuidgid", "sleep"):
+    for applet in ("sh", "mount", "uname", "grep", "setuidgid", "sleep", "mkdir", "ip", "ifconfig"):
         (rootfs / "bin" / applet).symlink_to("busybox")
 
     (rootfs / "etc" / "passwd").write_text(GUEST_USERS, encoding="utf-8")
@@ -684,6 +716,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "rt_executor_suite",
         "sim_suite",
         "sim_nemesis_gauntlet",
+        "uring_torture_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
@@ -801,6 +834,7 @@ def _run_user_arm64_check(
 ) -> CheckOutcome:
     probe = require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release")
     minimal = require_binary(bins.rel_arm64, "minimal_entry", context="aarch64 release")
+    uring_bin = require_binary(bins.rel_arm64, "uring_torture_suite", context="aarch64 release")
     expected_suites = (
         *(
             (
@@ -840,6 +874,11 @@ def _run_user_arm64_check(
             out = run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(suite_bin)]).stdout.strip()
             if out != expected:
                 raise ScriptError(f"qemu-aarch64 ({cpu}) {suite_bin.name} mismatch: {out!r}")
+        uring_out = run_cmd(
+            [qenv.qemu_user_arm64, "-cpu", cpu, str(uring_bin), "--allow-enosys"]
+        ).stdout.strip()
+        if uring_out != "uring_torture_suite ok":
+            raise ScriptError(f"qemu-aarch64 ({cpu}) uring_torture_suite mismatch: {uring_out!r}")
         run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(minimal)])
 
     try:
@@ -905,7 +944,7 @@ def _run_x86_vm_check(
         "-cpu",
         check.cpu,
         "-m",
-        "384M",
+        "512M",
         "-smp",
         "1",
         "-vga",
@@ -950,7 +989,7 @@ def _run_arm64_vm_check(
         "-cpu",
         check.cpu,
         "-m",
-        "384M",
+        "512M",
         "-smp",
         "2",
         "-nodefaults",
@@ -1057,7 +1096,9 @@ def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
                 cpu=fast_cpu,
                 kernel=kernel,
                 initrd=initrds.musl_x86,
-                cmdline="nokaslr rdinit=/init",
+                cmdline=(
+                    "nokaslr rcore_full_uring=1 rdinit=/init" if has_kvm else "nokaslr rdinit=/init"
+                ),
                 expect_marker="RCORE_VM_PASS",
             )
         )

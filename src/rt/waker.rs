@@ -515,7 +515,11 @@ impl<'a> WakerTable<'a> {
         }
     }
 
-    /// Configures the remote wakeup callback prior to cross-thread waker sharing.
+    #[inline]
+    pub(crate) fn clear_remote_notify_and_unregister(&mut self) {
+        self.page.has_notify.store(false, Ordering::Release);
+        self.unregister();
+    }
     #[inline]
     #[allow(unsafe_code)]
     pub(crate) fn set_remote_notify(&self, notify_fn: RemoteWakeNotifyFn, ctx: *const ()) {

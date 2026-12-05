@@ -769,6 +769,7 @@ pub struct InFlightTable<'a, 'pool> {
     ms_tails: &'a mut [u32],
     ms_free_head: u32,
     ms_bump: u32,
+    ms_in_use: u32,
     debug_meta: &'a mut [InFlightOpMeta],
     staged_count: u32,
     submitted_count: u32,
@@ -842,6 +843,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         self.orphaned_opens.clear();
         self.ms_free_head = MS_NONE_U32;
         self.ms_bump = 0;
+        self.ms_in_use = 0;
         self.staged_count = 0;
         self.submitted_count = 0;
         self.completed_count = 0;
@@ -936,6 +938,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             ms_tails,
             ms_free_head: MS_NONE_U32,
             ms_bump: 0,
+            ms_in_use: 0,
             debug_meta,
             staged_count: 0,
             submitted_count: 0,
@@ -1686,6 +1689,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         if let Some(t_slot) = self.ms_tails.get_mut(idx) {
             *t_slot = node_idx;
         }
+        self.ms_in_use = self.ms_in_use.wrapping_add(1);
     }
 
     /// Pops the next queued intermediate `IORING_CQE_F_MORE` completion for a multishot slot `key`.
@@ -1714,6 +1718,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             recycled.next = self.ms_free_head;
         }
         self.ms_free_head = head;
+        self.ms_in_use = self.ms_in_use.saturating_sub(1);
         Some((
             decode_res(node.raw_res),
             CompletionFlags::from_raw(node.raw_flags),
@@ -1758,8 +1763,23 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 recycled.next = self.ms_free_head;
             }
             self.ms_free_head = cur;
+            self.ms_in_use = self.ms_in_use.saturating_sub(1);
             cur = next;
         }
+    }
+
+    /// Number of free multishot item nodes currently available in `self`.
+    #[must_use]
+    #[inline]
+    pub const fn available_multishot_nodes(&self) -> usize {
+        self.ms_nodes.len().saturating_sub(self.ms_in_use as usize)
+    }
+
+    /// Number of operations currently live in kernel/simulator DMA (`Submitted + Zombie`).
+    #[must_use]
+    #[inline]
+    pub const fn inflight_or_zombie_count(&self) -> u32 {
+        self.submitted_count.saturating_add(self.zombie_count)
     }
 
     /// Processes a single [`Completion`] from the kernel or simulator, returning any external

@@ -25,6 +25,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "rt_executor_suite",
     "sim_suite",
     "sim_nemesis_gauntlet",
+    "uring_torture_suite",
 )
 
 

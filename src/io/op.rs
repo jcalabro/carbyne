@@ -12,6 +12,8 @@ use super::cap::{
 
 /// Byte offset inside an `IoBuf` where `Statx` stores its NUL-terminated path (`0..256` receives `struct statx`).
 pub const STATX_PATH_OFFSET: usize = 256;
+/// Standard `statx` field mask (`STATX_BASIC_STATS`).
+pub const STATX_BASIC_STATS: u32 = 0x0000_07FF;
 
 /// Error returned by `send_all` / `write_all` loops when an error or deadline cuts transfer short,
 /// reporting the exact prefix byte count already transferred before failure.
@@ -43,6 +45,31 @@ pub struct FileStat {
     pub is_dir: bool,
     pub is_regular: bool,
     pub is_symlink: bool,
+}
+
+/// Decodes a [`FileStat`] from `buf[0..256]` (compatible with both Linux `struct statx` and `SimStorage`).
+#[must_use]
+pub fn decode_statx_buffer(buf: &[u8]) -> Option<FileStat> {
+    if buf.len() < 56 {
+        return None;
+    }
+    let block_size = u32::from_ne_bytes(buf.get(4..8)?.try_into().ok()?);
+    let nlink = u32::from_ne_bytes(buf.get(16..20)?.try_into().ok()?);
+    let mode_u16 = u16::from_ne_bytes(buf.get(28..30)?.try_into().ok()?);
+    let size = u64::from_ne_bytes(buf.get(40..48)?.try_into().ok()?);
+    let blocks = u64::from_ne_bytes(buf.get(48..56)?.try_into().ok()?);
+
+    let ftype = mode_u16 & 0o170_000;
+    Some(FileStat {
+        size,
+        blocks,
+        block_size,
+        mode: u32::from(mode_u16 & 0o7777),
+        nlink,
+        is_dir: ftype == 0o040_000,
+        is_regular: ftype == 0o100_000,
+        is_symlink: ftype == 0o120_000,
+    })
 }
 
 /// Compact operation opcode tag stored in [`InFlightTable`](super::InFlightTable) and debug metadata.
@@ -369,11 +396,41 @@ impl Submission {
 
     #[must_use]
     #[inline]
+    pub const fn ftruncate(file: &FileCap, len: u64) -> Self {
+        Self::new(OpDescriptor::Ftruncate {
+            handle: file.raw_handle(),
+            len,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn fallocate(file: &FileCap, mode: u32, offset: u64, len: u64) -> Self {
+        Self::new(OpDescriptor::Fallocate {
+            handle: file.raw_handle(),
+            mode,
+            offset,
+            len,
+        })
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn accept(listener: &TcpListenerCap, multishot: bool) -> Self {
         Self::new(OpDescriptor::Accept {
             listener: listener.raw_handle(),
             multishot,
             allocate_direct_slot: false,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn accept_direct(listener: &TcpListenerCap, multishot: bool) -> Self {
+        Self::new(OpDescriptor::Accept {
+            listener: listener.raw_handle(),
+            multishot,
+            allocate_direct_slot: true,
         })
     }
 
@@ -460,6 +517,26 @@ impl Submission {
             path_len,
             direct_io,
             allocate_direct_slot: false,
+        }))
+    }
+
+    /// Writes `path` + trailing NUL into `buf` and returns a Zombie-safe `OpenAt2` submission
+    /// requesting an `io_uring` shard-private direct descriptor (`IORING_FILE_INDEX_ALLOC`).
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn open_at2_direct(
+        dir: &DirCap,
+        path: &[u8],
+        how: OpenHow,
+        direct_io: bool,
+        buf: &mut IoBuf<'_>,
+    ) -> Result<Self, Errno> {
+        let path_len = stage_c_path_into(buf, path)?;
+        Ok(Self::new(OpDescriptor::OpenAt2 {
+            dir: dir.raw_handle(),
+            how,
+            path_len,
+            direct_io,
+            allocate_direct_slot: true,
         }))
     }
 
@@ -671,6 +748,9 @@ impl Completion {
     /// unconditionally rejects!).
     pub const INTERNAL_CANCEL_USER_DATA: u64 = 0x0000_0000_FFFF_FFFE;
     pub const INTERNAL_WAKEUP_USER_DATA: u64 = 0x0000_0000_FFFF_FFFD;
+    pub const INTERNAL_ORPHAN_CLOSE_USER_DATA: u64 = 0x0000_0000_FFFF_FFFC;
+    pub const INTERNAL_EVENTFD_USER_DATA: u64 = 0x0000_0000_FFFF_FFFB;
+    pub const INTERNAL_TIMEOUT_USER_DATA: u64 = 0x0000_0000_FFFF_FFFA;
 
     #[must_use]
     #[inline]

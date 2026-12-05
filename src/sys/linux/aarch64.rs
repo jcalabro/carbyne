@@ -6,6 +6,20 @@ use core::arch::asm;
 use core::arch::global_asm;
 
 #[cfg(not(miri))]
+pub(super) const SYS_EVENTFD2: usize = 19;
+#[cfg(not(miri))]
+pub(super) const SYS_MKDIRAT: usize = 34;
+#[cfg(not(miri))]
+pub(super) const SYS_UNLINKAT: usize = 35;
+#[cfg(not(miri))]
+pub(super) const SYS_FTRUNCATE: usize = 46;
+#[cfg(not(miri))]
+pub(super) const SYS_CLOSE: usize = 57;
+#[cfg(not(miri))]
+pub(super) const SYS_PIPE2: usize = 59;
+#[cfg(not(miri))]
+pub(super) const SYS_READ: usize = 63;
+#[cfg(not(miri))]
 pub(super) const SYS_WRITE: usize = 64;
 #[cfg(not(miri))]
 pub(super) const SYS_EXIT: usize = 93;
@@ -15,6 +29,16 @@ pub(super) const SYS_EXIT_GROUP: usize = 94;
 pub(super) const SYS_CLOCK_GETTIME: usize = 113;
 #[cfg(not(miri))]
 pub(super) const SYS_GETRUSAGE: usize = 165;
+#[cfg(not(miri))]
+pub(super) const SYS_SOCKET: usize = 198;
+#[cfg(not(miri))]
+pub(super) const SYS_BIND: usize = 200;
+#[cfg(not(miri))]
+pub(super) const SYS_LISTEN: usize = 201;
+#[cfg(not(miri))]
+pub(super) const SYS_GETSOCKNAME: usize = 204;
+#[cfg(not(miri))]
+pub(super) const SYS_SETSOCKOPT: usize = 208;
 #[cfg(not(miri))]
 pub(super) const SYS_MUNMAP: usize = 215;
 #[cfg(not(miri))]
@@ -29,6 +53,14 @@ pub(super) const SYS_MADVISE: usize = 233;
 pub(super) const SYS_GETRANDOM: usize = 278;
 #[cfg(not(miri))]
 pub(super) const SYS_MLOCK2: usize = 284;
+#[cfg(not(miri))]
+pub(super) const SYS_IO_URING_SETUP: usize = 425;
+#[cfg(not(miri))]
+pub(super) const SYS_IO_URING_ENTER: usize = 426;
+#[cfg(not(miri))]
+pub(super) const SYS_IO_URING_REGISTER: usize = 427;
+#[cfg(not(miri))]
+pub(super) const SYS_OPENAT2: usize = 437;
 
 #[cfg(all(not(test), not(miri)))]
 unsafe extern "C" {
@@ -341,6 +373,267 @@ pub(super) unsafe fn syscall_getrandom(buf: *mut u8, len: usize, flags: usize) -
             inlateout("x0") buf => ret,
             in("x1") len,
             in("x2") flags
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_read(fd: usize, buf: *mut u8, len: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller guarantees `[buf..buf + len]` is writable for the syscall duration.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_READ,
+            inlateout("x0") fd => ret,
+            in("x1") buf,
+            in("x2") len
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            inlateout("x0") a1 => ret,
+            in("x1") a2
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller upholds the Linux AArch64 syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            inlateout("x0") a1 => ret,
+            in("x1") a2,
+            in("x2") a3
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_pipe2(fds: *mut i32, flags: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller guarantees `fds` points to writable `[i32; 2]`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_PIPE2,
+            inlateout("x0") fds => ret,
+            in("x1") flags
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_openat2(
+    dfd: usize,
+    filename: *const u8,
+    how: *const u8,
+    size: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes NUL-terminated `filename` and valid `OpenHow` of `size` bytes.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_OPENAT2,
+            inlateout("x0") dfd => ret,
+            in("x1") filename,
+            in("x2") how,
+            in("x3") size
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_mkdirat(dfd: usize, pathname: *const u8, mode: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes NUL-terminated `pathname`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_MKDIRAT,
+            inlateout("x0") dfd => ret,
+            in("x1") pathname,
+            in("x2") mode
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_unlinkat(dfd: usize, pathname: *const u8, flags: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes NUL-terminated `pathname`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_UNLINKAT,
+            inlateout("x0") dfd => ret,
+            in("x1") pathname,
+            in("x2") flags
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_bind(fd: usize, addr: *const u8, addrlen: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes readable `[addr..addr + addrlen]`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_BIND,
+            inlateout("x0") fd => ret,
+            in("x1") addr,
+            in("x2") addrlen
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_getsockname(fd: usize, addr: *mut u8, addrlen: *mut u32) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes writable `addr` and `addrlen`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_GETSOCKNAME,
+            inlateout("x0") fd => ret,
+            in("x1") addr,
+            in("x2") addrlen
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_setsockopt(
+    fd: usize,
+    level: usize,
+    optname: usize,
+    optval: *const u8,
+    optlen: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes readable `[optval..optval + optlen]`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_SETSOCKOPT,
+            inlateout("x0") fd => ret,
+            in("x1") level,
+            in("x2") optname,
+            in("x3") optval,
+            in("x4") optlen
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_io_uring_setup(entries: usize, params: *mut u8) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes writable `IoUringParams` pointer `params` with intact provenance.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_IO_URING_SETUP,
+            inlateout("x0") entries => ret,
+            in("x1") params
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_io_uring_enter(
+    fd: usize,
+    to_submit: usize,
+    min_complete: usize,
+    flags: usize,
+    arg: *const u8,
+    argsz: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller upholds the `io_uring_enter(2)` contract for `fd`, SQ/CQ rings, and `arg`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_IO_URING_ENTER,
+            inlateout("x0") fd => ret,
+            in("x1") to_submit,
+            in("x2") min_complete,
+            in("x3") flags,
+            in("x4") arg,
+            in("x5") argsz
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_io_uring_register(
+    fd: usize,
+    opcode: usize,
+    arg: *mut u8,
+    nr_args: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller upholds the `io_uring_register(2)` contract for `opcode` and `(arg, nr_args)`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_IO_URING_REGISTER,
+            inlateout("x0") fd => ret,
+            in("x1") opcode,
+            in("x2") arg,
+            in("x3") nr_args
         );
     }
 

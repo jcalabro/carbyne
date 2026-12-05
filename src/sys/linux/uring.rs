@@ -1,0 +1,3221 @@
+//! Freestanding zero-`libc` Linux `io_uring` completion driver (`x86_64` & `aarch64`).
+//!
+//! Implements progressive 3-tier capability probing, `NO_MMAP` arena-carved rings, fixed/cloned
+//! DMA buffers, direct descriptors, provided buffer rings, and lossless `IORING_SQ_CQ_OVERFLOW`.
+
+#![allow(unsafe_code)]
+#![cfg_attr(miri, allow(dead_code, unused_variables))]
+
+use core::fmt;
+use core::mem::{align_of, offset_of, size_of};
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+
+use crate::alloc::{Align, AllocError, Arena, Zeroable};
+use crate::collections::{RingBuf, SlotKey};
+use crate::io::{
+    Completion, CompletionFlags, IoPool, KernelIoVec, OpDescriptor, OrphanedOpen, RawIoHandle,
+    STATX_BASIC_STATS, StagedOpView, Submission,
+};
+use crate::net::SockAddrStorage;
+use crate::path::OpenHow;
+use crate::rt::RuntimeError;
+use crate::time::Duration;
+use crate::{Errno, Fd};
+
+// ============================================================================
+// Linux 7.1+ `io_uring` UAPI Constants (`include/uapi/linux/io_uring.h`)
+// ============================================================================
+
+pub const IOSQE_FIXED_FILE: u8 = 1 << 0;
+pub const IOSQE_IO_DRAIN: u8 = 1 << 1;
+pub const IOSQE_IO_LINK: u8 = 1 << 2;
+pub const IOSQE_IO_HARDLINK: u8 = 1 << 3;
+pub const IOSQE_ASYNC: u8 = 1 << 4;
+pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
+pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
+
+pub const IORING_FILE_INDEX_ALLOC: u32 = !0u32;
+
+pub const IORING_SETUP_CQSIZE: u32 = 1 << 3;
+pub const IORING_SETUP_CLAMP: u32 = 1 << 4;
+pub const IORING_SETUP_SUBMIT_ALL: u32 = 1 << 7;
+pub const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+pub const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+pub const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+pub const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+pub const IORING_SETUP_NO_MMAP: u32 = 1 << 14;
+pub const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
+
+pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+pub const IORING_FEAT_NODROP: u32 = 1 << 1;
+pub const IORING_FEAT_SUBMIT_STABLE: u32 = 1 << 2;
+pub const IORING_FEAT_RW_CUR_POS: u32 = 1 << 3;
+pub const IORING_FEAT_FAST_POLL: u32 = 1 << 5;
+pub const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
+pub const IORING_FEAT_REG_REG_RING: u32 = 1 << 13;
+pub const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
+pub const IORING_FEAT_NO_IOWAIT: u32 = 1 << 17;
+
+pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
+pub const IORING_SQ_TASKRUN: u32 = 1 << 2;
+
+pub const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+pub const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
+pub const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+pub const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
+pub const IORING_ENTER_NO_IOWAIT: u32 = 1 << 7;
+
+pub const IORING_OFF_SQ_RING: u64 = 0;
+pub const IORING_OFF_CQ_RING: u64 = 0x0800_0000;
+pub const IORING_OFF_SQES: u64 = 0x1000_0000;
+
+pub const IORING_OP_NOP: u8 = 0;
+pub const IORING_OP_READV: u8 = 1;
+pub const IORING_OP_WRITEV: u8 = 2;
+pub const IORING_OP_FSYNC: u8 = 3;
+pub const IORING_OP_READ_FIXED: u8 = 4;
+pub const IORING_OP_WRITE_FIXED: u8 = 5;
+pub const IORING_OP_SENDMSG: u8 = 9;
+pub const IORING_OP_RECVMSG: u8 = 10;
+pub const IORING_OP_TIMEOUT: u8 = 11;
+pub const IORING_OP_ACCEPT: u8 = 13;
+pub const IORING_OP_ASYNC_CANCEL: u8 = 14;
+pub const IORING_OP_CONNECT: u8 = 16;
+pub const IORING_OP_FALLOCATE: u8 = 17;
+pub const IORING_OP_CLOSE: u8 = 19;
+pub const IORING_OP_STATX: u8 = 21;
+pub const IORING_OP_READ: u8 = 22;
+pub const IORING_OP_WRITE: u8 = 23;
+pub const IORING_OP_SEND: u8 = 26;
+pub const IORING_OP_RECV: u8 = 27;
+pub const IORING_OP_OPENAT2: u8 = 28;
+pub const IORING_OP_SHUTDOWN: u8 = 34;
+pub const IORING_OP_RENAMEAT: u8 = 35;
+pub const IORING_OP_UNLINKAT: u8 = 36;
+pub const IORING_OP_MKDIRAT: u8 = 37;
+pub const IORING_OP_MSG_RING: u8 = 40;
+pub const IORING_OP_SOCKET: u8 = 45;
+pub const IORING_OP_SEND_ZC: u8 = 47;
+pub const IORING_OP_FIXED_FD_INSTALL: u8 = 54;
+pub const IORING_OP_FTRUNCATE: u8 = 55;
+pub const IORING_OP_BIND: u8 = 56;
+pub const IORING_OP_LISTEN: u8 = 57;
+
+pub const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
+pub const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+pub const IORING_ACCEPT_MULTISHOT: u16 = 1 << 0;
+pub const IORING_RECV_MULTISHOT: u16 = 1 << 1;
+pub const IORING_RECVSEND_FIXED_BUF: u16 = 1 << 2;
+pub const IORING_MSG_DATA: u64 = 0;
+
+pub const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+pub const IORING_CQE_F_MORE: u32 = 1 << 1;
+pub const IORING_CQE_F_SOCK_NONEMPTY: u32 = 1 << 2;
+pub const IORING_CQE_F_NOTIF: u32 = 1 << 3;
+pub const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
+pub const IORING_CQE_F_SKIP: u32 = 1 << 5;
+
+pub const IORING_REGISTER_BUFFERS: u32 = 0;
+pub const IORING_UNREGISTER_BUFFERS: u32 = 1;
+pub const IORING_REGISTER_FILES: u32 = 2;
+pub const IORING_UNREGISTER_FILES: u32 = 3;
+pub const IORING_REGISTER_PROBE: u32 = 8;
+pub const IORING_REGISTER_FILES2: u32 = 13;
+pub const IORING_REGISTER_BUFFERS2: u32 = 15;
+pub const IORING_REGISTER_RING_FDS: u32 = 20;
+pub const IORING_REGISTER_PBUF_RING: u32 = 22;
+pub const IORING_UNREGISTER_PBUF_RING: u32 = 23;
+pub const IORING_REGISTER_FILE_ALLOC_RANGE: u32 = 25;
+pub const IORING_REGISTER_CLONE_BUFFERS: u32 = 30;
+pub const IORING_REGISTER_SEND_MSG_RING: u32 = 31;
+pub const IORING_REGISTER_USE_REGISTERED_RING: u32 = 1 << 31;
+
+pub const IORING_RSRC_REGISTER_SPARSE: u32 = 1 << 0;
+pub const IO_URING_OP_SUPPORTED: u16 = 1 << 0;
+pub const IOU_PBUF_RING_INC: u16 = 2;
+
+const MSG_NOSIGNAL: u32 = 0x4000;
+const UIO_MAXIOV: usize = 1024;
+const PBUF_BGID_DEFAULT: u16 = 0;
+
+// ============================================================================
+// Kernel UAPI `#[repr(C)]` Structures & Compile-Time Layout Proofs
+// ============================================================================
+
+/// 64-byte `struct io_uring_sqe` submission queue entry.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringSqe {
+    pub opcode: u8,
+    pub flags: u8,
+    pub ioprio: u16,
+    pub fd: i32,
+    pub off: u64,
+    pub addr: u64,
+    pub len: u32,
+    pub op_flags: u32,
+    pub user_data: u64,
+    pub buf_index: u16,
+    pub personality: u16,
+    pub file_index: u32,
+    pub addr3: u64,
+    pub pad2: u64,
+}
+
+// SAFETY: `IoUringSqe` consists exclusively of primitive integer fields.
+unsafe impl Zeroable for IoUringSqe {}
+
+impl IoUringSqe {
+    #[must_use]
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            opcode: 0,
+            flags: 0,
+            ioprio: 0,
+            fd: 0,
+            off: 0,
+            addr: 0,
+            len: 0,
+            op_flags: 0,
+            user_data: 0,
+            buf_index: 0,
+            personality: 0,
+            file_index: 0,
+            addr3: 0,
+            pad2: 0,
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<IoUringSqe>() == 64);
+    assert!(align_of::<IoUringSqe>() == 8);
+    assert!(offset_of!(IoUringSqe, opcode) == 0);
+    assert!(offset_of!(IoUringSqe, flags) == 1);
+    assert!(offset_of!(IoUringSqe, ioprio) == 2);
+    assert!(offset_of!(IoUringSqe, fd) == 4);
+    assert!(offset_of!(IoUringSqe, off) == 8);
+    assert!(offset_of!(IoUringSqe, addr) == 16);
+    assert!(offset_of!(IoUringSqe, len) == 24);
+    assert!(offset_of!(IoUringSqe, op_flags) == 28);
+    assert!(offset_of!(IoUringSqe, user_data) == 32);
+    assert!(offset_of!(IoUringSqe, buf_index) == 40);
+    assert!(offset_of!(IoUringSqe, personality) == 42);
+    assert!(offset_of!(IoUringSqe, file_index) == 44);
+    assert!(offset_of!(IoUringSqe, addr3) == 48);
+    assert!(offset_of!(IoUringSqe, pad2) == 56);
+};
+
+/// 16-byte `struct io_uring_cqe` completion queue entry.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoUringCqe {
+    pub user_data: u64,
+    pub res: i32,
+    pub flags: u32,
+}
+
+// SAFETY: `IoUringCqe` consists exclusively of primitive integer fields.
+unsafe impl Zeroable for IoUringCqe {}
+
+const _: () = {
+    assert!(size_of::<IoUringCqe>() == 16);
+    assert!(align_of::<IoUringCqe>() == 8);
+    assert!(offset_of!(IoUringCqe, user_data) == 0);
+    assert!(offset_of!(IoUringCqe, res) == 8);
+    assert!(offset_of!(IoUringCqe, flags) == 12);
+};
+
+/// 40-byte `struct io_sqring_offsets`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoSqringOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    pub flags: u32,
+    pub dropped: u32,
+    pub array: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+/// 40-byte `struct io_cqring_offsets`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoCqringOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    pub overflow: u32,
+    pub cqes: u32,
+    pub flags: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+/// 120-byte `struct io_uring_params`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringParams {
+    pub sq_entries: u32,
+    pub cq_entries: u32,
+    pub flags: u32,
+    pub sq_thread_cpu: u32,
+    pub sq_thread_idle: u32,
+    pub features: u32,
+    pub wq_fd: u32,
+    pub resv: [u32; 3],
+    pub sq_off: IoSqringOffsets,
+    pub cq_off: IoCqringOffsets,
+}
+
+const _: () = {
+    assert!(size_of::<IoSqringOffsets>() == 40);
+    assert!(size_of::<IoCqringOffsets>() == 40);
+    assert!(size_of::<IoUringParams>() == 120);
+    assert!(offset_of!(IoUringParams, sq_off) == 40);
+    assert!(offset_of!(IoUringParams, cq_off) == 80);
+    assert!(offset_of!(IoUringParams, sq_off) + offset_of!(IoSqringOffsets, user_addr) == 0x48);
+    assert!(offset_of!(IoUringParams, cq_off) + offset_of!(IoCqringOffsets, user_addr) == 0x70);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringProbeOp {
+    pub op: u8,
+    pub resv: u8,
+    pub flags: u16,
+    pub resv2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IoUringProbe64 {
+    pub last_op: u8,
+    pub ops_len: u8,
+    pub resv: u16,
+    pub resv2: [u32; 3],
+    pub ops: [IoUringProbeOp; 64],
+}
+
+const _: () = {
+    assert!(size_of::<IoUringProbeOp>() == 8);
+    assert!(size_of::<IoUringProbe64>() == 16 + 64 * 8);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KernelTimespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringGeteventsArg {
+    pub sigmask: u64,
+    pub sigmask_sz: u32,
+    pub min_wait_usec: u32,
+    pub ts: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringRsrcRegister {
+    pub nr: u32,
+    pub flags: u32,
+    pub resv2: u64,
+    pub data: u64,
+    pub tags: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringRsrcUpdate {
+    pub offset: u32,
+    pub resv: u32,
+    pub data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringCloneBuffers {
+    pub src_fd: u32,
+    pub flags: u32,
+    pub src_off: u32,
+    pub dst_off: u32,
+    pub nr: u32,
+    pub pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringFileIndexRange {
+    pub off: u32,
+    pub len: u32,
+    pub resv: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringBuf {
+    pub addr: u64,
+    pub len: u32,
+    pub bid: u16,
+    pub resv: u16,
+}
+
+// SAFETY: `IoUringBuf` consists exclusively of primitive integer fields.
+unsafe impl Zeroable for IoUringBuf {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoUringBufReg {
+    pub ring_addr: u64,
+    pub ring_entries: u32,
+    pub bgid: u16,
+    pub flags: u16,
+    pub min_left: u32,
+    pub resv: [u32; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatxTimestamp {
+    pub tv_sec: i64,
+    pub tv_nsec: u32,
+    pub reserved: i32,
+}
+
+/// 256-byte `struct statx` verified against `include/uapi/linux/stat.h` AND `SimStorage`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxStatx {
+    pub stx_mask: u32,
+    pub stx_blksize: u32,
+    pub stx_attributes: u64,
+    pub stx_nlink: u32,
+    pub stx_uid: u32,
+    pub stx_gid: u32,
+    pub stx_mode: u16,
+    pub spare0: [u16; 1],
+    pub stx_ino: u64,
+    pub stx_size: u64,
+    pub stx_blocks: u64,
+    pub stx_attributes_mask: u64,
+    pub stx_atime: StatxTimestamp,
+    pub stx_btime: StatxTimestamp,
+    pub stx_ctime: StatxTimestamp,
+    pub stx_mtime: StatxTimestamp,
+    pub stx_rdev_major: u32,
+    pub stx_rdev_minor: u32,
+    pub stx_dev_major: u32,
+    pub stx_dev_minor: u32,
+    pub stx_mnt_id: u64,
+    pub stx_dio_mem_align: u32,
+    pub stx_dio_offset_align: u32,
+    pub stx_subvol: u64,
+    pub stx_atomic_write_unit_min: u32,
+    pub stx_atomic_write_unit_max: u32,
+    pub stx_atomic_write_segments_max: u32,
+    pub stx_dio_read_offset_align: u32,
+    pub stx_atomic_write_unit_max_opt: u32,
+    pub spare2: [u32; 1],
+    pub spare3: [u64; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct LinuxMsgHdr {
+    msg_name: *mut u8,
+    msg_namelen: u32,
+    pad0: u32,
+    msg_iov: *mut KernelIoVec,
+    msg_iovlen: usize,
+    msg_control: *mut u8,
+    msg_controllen: usize,
+    msg_flags: i32,
+    pad1: i32,
+}
+
+const _: () = {
+    assert!(size_of::<KernelTimespec>() == 16);
+    assert!(size_of::<IoUringGeteventsArg>() == 24);
+    assert!(size_of::<IoUringRsrcRegister>() == 32);
+    assert!(size_of::<IoUringRsrcUpdate>() == 16);
+    assert!(size_of::<IoUringCloneBuffers>() == 32);
+    assert!(size_of::<IoUringFileIndexRange>() == 16);
+    assert!(size_of::<IoUringBuf>() == 16);
+    assert!(size_of::<IoUringBufReg>() == 40);
+    assert!(size_of::<LinuxStatx>() == 256);
+    assert!(offset_of!(LinuxStatx, stx_blksize) == 4);
+    assert!(offset_of!(LinuxStatx, stx_nlink) == 16);
+    assert!(offset_of!(LinuxStatx, stx_mode) == 28);
+    assert!(offset_of!(LinuxStatx, stx_size) == 40);
+    assert!(offset_of!(LinuxStatx, stx_blocks) == 48);
+    assert!(size_of::<LinuxMsgHdr>() == 56);
+};
+
+// ============================================================================
+// 3-Tier Capability Probing & Deterministic Test Masking
+// ============================================================================
+
+/// Selected Linux `io_uring` capability tier after startup probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UringTier {
+    /// Linux 6.12 – 7.3+: `NO_MMAP | NO_SQARRAY | DEFER_TASKRUN | SINGLE_ISSUER | min_wait_usec`.
+    Tier1Optimal,
+    /// Linux 6.1 – 6.11 LTS: `SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN` + `SINGLE_MMAP` + multishot.
+    Tier2ModernLts,
+    /// Linux 5.10 / 5.15 LTS floor: `CQSIZE | CLAMP`, single-shot auto-rearm, `eventfd` wakeup.
+    Tier3Baseline,
+}
+
+/// Outcome of registering an [`IoPool`] with [`LinuxUring`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufRegMode {
+    /// No pool registered yet.
+    None,
+    /// Locked via `IORING_REGISTER_BUFFERS` / `BUFFERS2` (`READ_FIXED` / `WRITE_FIXED` active).
+    PinnedFixed,
+    /// Cloned zero-copy from a peer shard's ring via `IORING_REGISTER_CLONE_BUFFERS` (6.12+).
+    ClonedFixed,
+    /// Unpinned fallback (`RLIMIT_MEMLOCK` exceeded or disabled by [`KernelCapMask`]).
+    UnpinnedFallback,
+}
+
+/// Capability mask allowing tests to force Tier 1, Tier 2, Tier 3, memlock fallback, or `ENOSYS`
+/// deterministically on any host kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KernelCapMask(u32);
+
+impl KernelCapMask {
+    const ALLOW_RING_SETUP: u32 = 1 << 0;
+    const ALLOW_NO_MMAP: u32 = 1 << 1;
+    const ALLOW_NO_SQARRAY: u32 = 1 << 2;
+    const ALLOW_SINGLE_ISSUER: u32 = 1 << 3;
+    const ALLOW_DEFER_TASKRUN: u32 = 1 << 4;
+    const ALLOW_COOP_TASKRUN: u32 = 1 << 5;
+    const ALLOW_REGISTERED_RING: u32 = 1 << 6;
+    const ALLOW_NO_IOWAIT: u32 = 1 << 7;
+    const ALLOW_MIN_TIMEOUT: u32 = 1 << 8;
+    const ALLOW_EXT_ARG: u32 = 1 << 9;
+    const ALLOW_FIXED_BUFFERS: u32 = 1 << 10;
+    const ALLOW_CLONE_BUFFERS: u32 = 1 << 11;
+    const ALLOW_SPARSE_FILES: u32 = 1 << 12;
+    const ALLOW_PBUF_RING: u32 = 1 << 13;
+    const ALLOW_PBUF_INC: u32 = 1 << 14;
+    const ALLOW_MULTISHOT_ACCEPT: u32 = 1 << 15;
+    const ALLOW_MULTISHOT_RECV: u32 = 1 << 16;
+    const ALLOW_RECVSEND_FIXED: u32 = 1 << 17;
+    const ALLOW_SEND_ZC: u32 = 1 << 18;
+    const ALLOW_MSG_RING: u32 = 1 << 19;
+    const ALLOW_OP_FTRUNCATE: u32 = 1 << 20;
+
+    /// Enables full automatic probing up to Tier 1 Optimal.
+    pub const ALL: Self = Self(0x001F_FFFF);
+
+    /// Alias for [`Self::ALL`] used when asserting Tier-1 selection on 6.12+ kernels.
+    pub const TIER1_OPTIMAL: Self = Self::ALL;
+
+    /// Masks off 6.5+/6.12+ features to exercise the exact Tier-2 Modern LTS (`SINGLE_MMAP` +
+    /// standard `PBUF_RING` + `MSG_RING`) path even on 7.x hosts.
+    pub const TIER2_MODERN_LTS: Self = Self(
+        Self::ALLOW_RING_SETUP
+            | Self::ALLOW_SINGLE_ISSUER
+            | Self::ALLOW_DEFER_TASKRUN
+            | Self::ALLOW_COOP_TASKRUN
+            | Self::ALLOW_EXT_ARG
+            | Self::ALLOW_FIXED_BUFFERS
+            | Self::ALLOW_SPARSE_FILES
+            | Self::ALLOW_PBUF_RING
+            | Self::ALLOW_MULTISHOT_ACCEPT
+            | Self::ALLOW_MULTISHOT_RECV
+            | Self::ALLOW_SEND_ZC
+            | Self::ALLOW_MSG_RING,
+    );
+
+    /// Masks off 5.18+/6.x features to exercise the exact Tier-3 Baseline (`CQSIZE | CLAMP`,
+    /// single-shot multishot auto-rearm, `-1` file table, `eventfd` wakeup, `ftruncate` syscall
+    /// fallback) even on 7.x hosts.
+    pub const TIER3_BASELINE: Self =
+        Self(Self::ALLOW_RING_SETUP | Self::ALLOW_EXT_ARG | Self::ALLOW_FIXED_BUFFERS);
+
+    /// Simulates a pre-`io_uring` or seccomp-restricted kernel returning `ENOSYS`.
+    pub const SIMULATE_ENOSYS: Self = Self(0);
+
+    #[must_use]
+    #[inline]
+    pub const fn without_fixed_buffers(self) -> Self {
+        Self(self.0 & !(Self::ALLOW_FIXED_BUFFERS | Self::ALLOW_CLONE_BUFFERS))
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn without_ext_arg(self) -> Self {
+        Self(self.0 & !Self::ALLOW_EXT_ARG)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn without_send_zc(self) -> Self {
+        Self(self.0 & !Self::ALLOW_SEND_ZC)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn without_ftruncate(self) -> Self {
+        Self(self.0 & !Self::ALLOW_OP_FTRUNCATE)
+    }
+
+    #[inline]
+    const fn allows(self, bit: u32) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
+impl Default for KernelCapMask {
+    #[inline]
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Concrete kernel capabilities discovered at ring initialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ProbedCaps {
+    pub tier: UringTier,
+    pub no_mmap: bool,
+    pub no_sqarray: bool,
+    pub single_issuer: bool,
+    pub defer_taskrun: bool,
+    pub coop_taskrun: bool,
+    pub registered_ring: bool,
+    pub no_iowait: bool,
+    pub min_timeout: bool,
+    pub ext_arg: bool,
+    pub pbuf_ring: bool,
+    pub pbuf_inc: bool,
+    pub clone_buffers: bool,
+    pub sparse_files: bool,
+    pub direct_descriptors: bool,
+    pub multishot_accept: bool,
+    pub multishot_recv: bool,
+    pub recvsend_fixed_buf: bool,
+    pub op_send_zc: bool,
+    pub op_msg_ring: bool,
+    pub op_ftruncate: bool,
+    pub op_socket: bool,
+    pub op_bind_listen: bool,
+}
+
+/// Configuration for carving and initializing a [`LinuxUring`] instance.
+#[derive(Debug, Clone, Copy)]
+pub struct UringConfig {
+    /// Requested SQ ring entries (`8..=32768`, rounded up to power of two).
+    pub sq_entries: u32,
+    /// Requested CQ ring entries (`>= sq_entries`, rounded up to power of two; e.g. `128` for CQ overflow torture).
+    pub cq_entries: u32,
+    /// Maximum concurrent `InFlightTable` slots for pinned kernel `OpSidecar` descriptors.
+    pub max_inflight_ops: u32,
+    /// Shard-private direct descriptor table capacity (`0` disables direct descriptor table).
+    pub direct_file_capacity: u32,
+    /// Optional provided buffer ring entry count (`0` disables, otherwise power-of-two `<= 16384`).
+    pub pbuf_entries: u16,
+    /// Optional sub-batch coalescing wait window in microseconds on Tier 1 (`IORING_FEAT_MIN_TIMEOUT`).
+    pub min_wait_usec: u32,
+    /// Capability filter (`KernelCapMask::ALL` in production).
+    pub cap_mask: KernelCapMask,
+}
+
+impl UringConfig {
+    #[must_use]
+    pub const fn new(sq_entries: u32, max_inflight_ops: u32) -> Self {
+        let sq = if sq_entries < 8 { 8 } else { sq_entries };
+        Self {
+            sq_entries: sq,
+            cq_entries: sq.saturating_mul(2),
+            max_inflight_ops: if max_inflight_ops == 0 {
+                256
+            } else {
+                max_inflight_ops
+            },
+            direct_file_capacity: 256,
+            pbuf_entries: 0,
+            min_wait_usec: 0,
+            cap_mask: KernelCapMask::ALL,
+        }
+    }
+}
+
+impl Default for UringConfig {
+    #[inline]
+    fn default() -> Self {
+        Self::new(256, 256)
+    }
+}
+
+// ============================================================================
+// Provided Buffer Ring (`IORING_REGISTER_PBUF_RING` + Tier-3 Software Fallback)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct SwProvidedBuf {
+    addr: u64,
+    len: u32,
+    bid: u16,
+}
+
+#[repr(C)]
+struct PbufSlotShared {
+    addr: u64,
+    len: u32,
+    bid: u16,
+    tail: AtomicU16,
+}
+
+const _: () = {
+    assert!(size_of::<PbufSlotShared>() == 16);
+    assert!(align_of::<PbufSlotShared>() == 8);
+    assert!(offset_of!(PbufSlotShared, tail) == 14);
+};
+
+/// Arena-carved provided buffer group (`bgid = 0`) supporting kernel `IOU_PBUF_RING_INC` (Tier 1),
+/// standard `IORING_REGISTER_PBUF_RING` (Tier 2), and transparent userspace selection (Tier 3 / Miri).
+pub struct ProvidedBufGroup<'a> {
+    ring_base: NonNull<PbufSlotShared>,
+    mask: u16,
+    capacity: u16,
+    bgid: u16,
+    local_tail: u16,
+    kernel_registered: bool,
+    incremental: bool,
+    sw_ring: Option<RingBuf<'a, SwProvidedBuf>>,
+    _marker: core::marker::PhantomData<&'a mut [IoUringBuf]>,
+}
+
+impl fmt::Debug for ProvidedBufGroup<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProvidedBufGroup")
+            .field("capacity", &self.capacity)
+            .field("bgid", &self.bgid)
+            .field("kernel_registered", &self.kernel_registered)
+            .field("incremental", &self.incremental)
+            .finish()
+    }
+}
+
+impl<'a> ProvidedBufGroup<'a> {
+    /// Carves a power-of-two `io_uring_buf_ring` from `arena` without issuing syscalls (Miri-safe!).
+    #[allow(clippy::cast_ptr_alignment)]
+    pub fn new_unregistered_in(
+        arena: &mut Arena<'a>,
+        entries: u16,
+        bgid: u16,
+        with_sw_fallback: bool,
+    ) -> Result<Self, AllocError> {
+        if entries == 0 || !entries.is_power_of_two() || entries > 16_384 {
+            return Err(AllocError::LayoutOverflow);
+        }
+        let ring_align = arena.base_alignment().min(Align::PAGE_64K);
+        let byte_len = (entries as usize)
+            .checked_mul(size_of::<PbufSlotShared>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        let (raw_ring, was_zeroed) = arena.split_raw(byte_len, ring_align)?;
+        if !was_zeroed {
+            for b in &mut *raw_ring {
+                let _ = b.write(0);
+            }
+        }
+        // `raw_ring` is aligned to `ring_align >= 4096 >= 8`.
+        let ptr = raw_ring.as_mut_ptr().cast::<PbufSlotShared>();
+        let ring_base = NonNull::new(ptr).ok_or(AllocError::OutOfMemory)?;
+        let sw_ring = if with_sw_fallback {
+            Some(RingBuf::new_in(arena, entries as usize)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            ring_base,
+            mask: entries - 1,
+            capacity: entries,
+            bgid,
+            local_tail: 0,
+            kernel_registered: false,
+            incremental: false,
+            sw_ring,
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn capacity(&self) -> u16 {
+        self.capacity
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn bgid(&self) -> u16 {
+        self.bgid
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_incremental(&self) -> bool {
+        self.incremental
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_kernel_registered(&self) -> bool {
+        self.kernel_registered
+    }
+
+    /// Publishes one DMA buffer `(bid, ptr, len)` into the provided buffer ring without ever
+    /// overwriting `bufs[0].resv` (`ring->tail` at byte offset `14`).
+    pub fn publish_one(&mut self, bid: u16, ptr: *mut u8, len: u32) {
+        let slot = (self.local_tail & self.mask) as usize;
+        // SAFETY: `slot < self.capacity` within `self.ring_base`.
+        let entry_ptr = unsafe { self.ring_base.as_ptr().add(slot) };
+        // SAFETY: `entry_ptr` points to a valid `PbufSlotShared`; project `addr` without touching `tail`.
+        let addr_ptr = unsafe { &raw mut (*entry_ptr).addr };
+        // SAFETY: Aligned `u64` write to `entry.addr`.
+        unsafe {
+            ptr::write(addr_ptr, ptr.addr() as u64);
+        }
+        // SAFETY: Project `len: u32` without touching `tail`.
+        let len_ptr = unsafe { &raw mut (*entry_ptr).len };
+        // SAFETY: Aligned `u32` write to `entry.len`.
+        unsafe {
+            ptr::write(len_ptr, len);
+        }
+        // SAFETY: Project `bid: u16` without touching `tail`.
+        let bid_ptr = unsafe { &raw mut (*entry_ptr).bid };
+        // SAFETY: Aligned `u16` write to `entry.bid`.
+        unsafe {
+            ptr::write(bid_ptr, bid);
+        }
+
+        let new_tail = self.local_tail.wrapping_add(1);
+        self.local_tail = new_tail;
+
+        // SAFETY: Entry 0's `tail` field (`offset 14`) is the shared `AtomicU16` ring tail.
+        let tail_ref = unsafe { &(*self.ring_base.as_ptr()).tail };
+        tail_ref.store(new_tail, Ordering::Release);
+
+        if let Some(sw) = &mut self.sw_ring {
+            let _ = sw.try_push(SwProvidedBuf {
+                addr: ptr.addr() as u64,
+                len,
+                bid,
+            });
+        }
+    }
+
+    /// Reads the shared `tail` word at `bufs[0].resv` (byte offset 14) and `(addr, len, bid)` at `slot`
+    /// for Miri & conformance verification.
+    #[must_use]
+    pub fn debug_slot(&self, slot: u16) -> Option<(u16, u64, u32, u16)> {
+        if slot >= self.capacity {
+            return None;
+        }
+        // SAFETY: Entry 0's `tail` field is the initialized `AtomicU16` ring tail.
+        let tail_ref = unsafe { &(*self.ring_base.as_ptr()).tail };
+        let tail = tail_ref.load(Ordering::Acquire);
+        // SAFETY: `slot < self.capacity`.
+        let entry_ptr = unsafe { self.ring_base.as_ptr().add(slot as usize) };
+        // SAFETY: Project `addr`.
+        let addr_p = unsafe { &raw const (*entry_ptr).addr };
+        // SAFETY: Initialized `u64`.
+        let addr = unsafe { ptr::read(addr_p) };
+        // SAFETY: Project `len`.
+        let len_p = unsafe { &raw const (*entry_ptr).len };
+        // SAFETY: Initialized `u32`.
+        let len = unsafe { ptr::read(len_p) };
+        // SAFETY: Project `bid`.
+        let bid_p = unsafe { &raw const (*entry_ptr).bid };
+        // SAFETY: Initialized `u16`.
+        let bid = unsafe { ptr::read(bid_p) };
+        Some((tail, addr, len, bid))
+    }
+
+    fn pop_sw_buf(&mut self) -> Option<SwProvidedBuf> {
+        self.sw_ring.as_mut().and_then(RingBuf::pop)
+    }
+}
+
+// ============================================================================
+// Pinned Per-Slot Kernel Operation Sidecars & Tier-3 Multishot Rearm State
+// ============================================================================
+
+struct OpSidecar {
+    open_how: OpenHow,
+    addr: SockAddrStorage,
+    addr_len: u32,
+    iov: KernelIoVec,
+    msg: LinuxMsgHdr,
+}
+
+impl OpSidecar {
+    const fn zeroed() -> Self {
+        Self {
+            open_how: OpenHow::read_only(),
+            addr: SockAddrStorage::zeroed(),
+            addr_len: 0,
+            iov: KernelIoVec {
+                iov_base: ptr::null_mut(),
+                iov_len: 0,
+            },
+            msg: LinuxMsgHdr {
+                msg_name: ptr::null_mut(),
+                msg_namelen: 0,
+                pad0: 0,
+                msg_iov: ptr::null_mut(),
+                msg_iovlen: 0,
+                msg_control: ptr::null_mut(),
+                msg_controllen: 0,
+                msg_flags: 0,
+                pad1: 0,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RearmKind {
+    None,
+    Accept {
+        key: SlotKey,
+        listener: RawIoHandle,
+        allocate_direct_slot: bool,
+    },
+    RecvProvided {
+        key: SlotKey,
+        sock: RawIoHandle,
+        flags: u32,
+        active_bid: u16,
+    },
+}
+
+// ============================================================================
+// Shared-Memory SQ/CQ Ring Pointers (Identical for `NO_MMAP`, `MMAP`, & Miri!)
+// ============================================================================
+
+struct RingPointers {
+    sq_head: *const AtomicU32,
+    sq_tail: *const AtomicU32,
+    sq_flags: *const AtomicU32,
+    sq_array: Option<*mut u32>,
+    sqes: *mut IoUringSqe,
+    sq_mask: u32,
+    sq_entries: u32,
+    local_sq_tail: u32,
+    cq_head: *const AtomicU32,
+    cq_tail: *const AtomicU32,
+    cq_overflow: *const AtomicU32,
+    cqes: *mut IoUringCqe,
+    cq_mask: u32,
+    cq_entries: u32,
+}
+
+impl RingPointers {
+    #[inline]
+    fn unsubmitted_sqes(&self) -> u32 {
+        // SAFETY: `sq_head` points to live shared ring header `AtomicU32`.
+        let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+        self.local_sq_tail.wrapping_sub(head)
+    }
+
+    #[inline]
+    fn sq_space(&self) -> u32 {
+        self.sq_entries.saturating_sub(self.unsubmitted_sqes())
+    }
+
+    #[inline]
+    fn push_sqe(&mut self, sqe: IoUringSqe) -> bool {
+        if self.sq_space() == 0 {
+            return false;
+        }
+        let idx = (self.local_sq_tail & self.sq_mask) as usize;
+        // SAFETY: `idx < self.sq_entries` within `self.sqes`.
+        let dst = unsafe { self.sqes.add(idx) };
+        // SAFETY: Exclusive userspace write to unsubmitted SQE slot before `sq_tail` Release store.
+        unsafe {
+            ptr::write(dst, sqe);
+        }
+        if let Some(arr) = self.sq_array {
+            // SAFETY: `idx < self.sq_entries` within `sq_array`.
+            let arr_slot = unsafe { arr.add(idx) };
+            #[allow(clippy::cast_possible_truncation)]
+            // SAFETY: Valid `u32` slot in `sq_array`.
+            unsafe {
+                ptr::write(arr_slot, idx as u32);
+            }
+        }
+        self.local_sq_tail = self.local_sq_tail.wrapping_add(1);
+        true
+    }
+
+    #[inline]
+    fn flush_sq_tail(&self) -> u32 {
+        // SAFETY: `sq_tail` points to live shared ring `AtomicU32`.
+        let ktail_ref = unsafe { &*self.sq_tail };
+        let prev_ktail = ktail_ref.load(Ordering::Relaxed);
+        if prev_ktail != self.local_sq_tail {
+            ktail_ref.store(self.local_sq_tail, Ordering::Release);
+        }
+        // SAFETY: `sq_head` points to live shared ring `AtomicU32`.
+        let khead = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+        self.local_sq_tail.wrapping_sub(khead)
+    }
+
+    #[inline]
+    fn sq_flags_bits(&self) -> u32 {
+        // SAFETY: `sq_flags` points to live shared ring `AtomicU32`.
+        unsafe { (*self.sq_flags).load(Ordering::Acquire) }
+    }
+
+    #[inline]
+    fn cq_ready(&self) -> u32 {
+        // SAFETY: `cq_head` points to live shared ring `AtomicU32`.
+        let head = unsafe { (*self.cq_head).load(Ordering::Relaxed) };
+        // SAFETY: `cq_tail` points to live shared ring `AtomicU32`.
+        let tail = unsafe { (*self.cq_tail).load(Ordering::Acquire) };
+        tail.wrapping_sub(head)
+    }
+
+    #[inline]
+    fn cq_overflow_count(&self) -> u32 {
+        // SAFETY: `cq_overflow` points to live shared ring `AtomicU32`.
+        unsafe { (*self.cq_overflow).load(Ordering::Relaxed) }
+    }
+
+    #[inline]
+    fn pop_raw_cqe(&self) -> Option<IoUringCqe> {
+        // SAFETY: `cq_head` points to live shared ring `AtomicU32`.
+        let head_ref = unsafe { &*self.cq_head };
+        // SAFETY: `cq_tail` points to live shared ring `AtomicU32`.
+        let tail_ref = unsafe { &*self.cq_tail };
+        loop {
+            let head = head_ref.load(Ordering::Relaxed);
+            let tail = tail_ref.load(Ordering::Acquire);
+            if head == tail {
+                return None;
+            }
+            let idx = (head & self.cq_mask) as usize;
+            // SAFETY: `idx < self.cq_entries` within `self.cqes`, published before `tail` Acquire load.
+            let cqe_ptr = unsafe { self.cqes.add(idx) };
+            // SAFETY: Kernel initialized `cqe_ptr` prior to advancing `cq_tail`.
+            let cqe = unsafe { ptr::read(cqe_ptr) };
+            head_ref.store(head.wrapping_add(1), Ordering::Release);
+            if (cqe.flags & IORING_CQE_F_SKIP) != 0 {
+                continue;
+            }
+            return Some(cqe);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MappedRegion {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+/// Miri-verifiable pure-memory mock ring harness exercising the exact `RingPointers` SQ/CQ
+/// shared-memory head/tail/mask/SQE/CQE protocol over `Arena` memory without OS syscalls.
+pub struct MockSharedRing<'a> {
+    ptrs: RingPointers,
+    _marker: core::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl fmt::Debug for MockSharedRing<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockSharedRing")
+            .field("sq_entries", &self.ptrs.sq_entries)
+            .field("cq_entries", &self.ptrs.cq_entries)
+            .finish()
+    }
+}
+
+impl<'a> MockSharedRing<'a> {
+    /// Carves a mock `NO_MMAP` ring layout (`64B` header + `IoUringCqe`s + `IoUringSqe`s) from `arena`.
+    pub fn new_in(
+        arena: &mut Arena<'a>,
+        sq_entries: u32,
+        cq_entries: u32,
+        with_sq_array: bool,
+    ) -> Result<Self, AllocError> {
+        if !sq_entries.is_power_of_two() || !cq_entries.is_power_of_two() {
+            return Err(AllocError::LayoutOverflow);
+        }
+        let sqes = arena.alloc_zeroed::<IoUringSqe>(sq_entries as usize)?;
+        let hdr_u32 = arena.alloc_zeroed::<AtomicU32>(16)?;
+        let cqes = arena.alloc_zeroed::<IoUringCqe>(cq_entries as usize)?;
+        let sq_arr = if with_sq_array {
+            Some(arena.alloc_zeroed::<u32>(sq_entries as usize)?.as_mut_ptr())
+        } else {
+            None
+        };
+        let hdr_base = hdr_u32.as_mut_ptr().cast_const();
+        // SAFETY: `hdr_u32` has 16 `AtomicU32` elements (`0..16`).
+        let sq_tail = unsafe { hdr_base.add(1) };
+        // SAFETY: Index 2 within `hdr_u32[..16]`.
+        let sq_flags = unsafe { hdr_base.add(2) };
+        // SAFETY: Index 4 within `hdr_u32[..16]`.
+        let cq_head = unsafe { hdr_base.add(4) };
+        // SAFETY: Index 5 within `hdr_u32[..16]`.
+        let cq_tail = unsafe { hdr_base.add(5) };
+        // SAFETY: Index 6 within `hdr_u32[..16]`.
+        let cq_overflow = unsafe { hdr_base.add(6) };
+        Ok(Self {
+            ptrs: RingPointers {
+                sq_head: hdr_base,
+                sq_tail,
+                sq_flags,
+                sq_array: sq_arr,
+                sqes: sqes.as_mut_ptr(),
+                sq_mask: sq_entries - 1,
+                sq_entries,
+                local_sq_tail: 0,
+                cq_head,
+                cq_tail,
+                cq_overflow,
+                cqes: cqes.as_mut_ptr(),
+                cq_mask: cq_entries - 1,
+                cq_entries,
+            },
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    pub fn push_sqe(&mut self, sqe: IoUringSqe) -> bool {
+        self.ptrs.push_sqe(sqe)
+    }
+
+    #[must_use]
+    pub fn flush_sq(&self) -> u32 {
+        self.ptrs.flush_sq_tail()
+    }
+
+    /// Simulates the kernel consuming one submitted SQE and posting a corresponding CQE.
+    pub fn simulate_kernel_turn<F: FnMut(IoUringSqe) -> IoUringCqe>(
+        &mut self,
+        mut handler: F,
+    ) -> u32 {
+        // SAFETY: Valid `AtomicU32` in `hdr_u32`.
+        let sq_head_ref = unsafe { &*self.ptrs.sq_head };
+        // SAFETY: Valid `AtomicU32` in `hdr_u32`.
+        let sq_tail = unsafe { (*self.ptrs.sq_tail).load(Ordering::Acquire) };
+        // SAFETY: Valid `AtomicU32` in `hdr_u32`.
+        let cq_head = unsafe { (*self.ptrs.cq_head).load(Ordering::Acquire) };
+        // SAFETY: Valid `AtomicU32` in `hdr_u32`.
+        let cq_tail_ref = unsafe { &*self.ptrs.cq_tail };
+        let mut cq_tail = cq_tail_ref.load(Ordering::Relaxed);
+        let mut sq_head = sq_head_ref.load(Ordering::Relaxed);
+        let mut processed = 0u32;
+
+        while sq_head != sq_tail {
+            if cq_tail.wrapping_sub(cq_head) >= self.ptrs.cq_entries {
+                break;
+            }
+            let raw_pos = (sq_head & self.ptrs.sq_mask) as usize;
+            let sqe_idx = if let Some(arr) = self.ptrs.sq_array {
+                // SAFETY: `raw_pos < sq_entries` in `sq_array`.
+                let idx_p = unsafe { arr.add(raw_pos) };
+                // SAFETY: Initialized by `push_sqe`.
+                (unsafe { ptr::read(idx_p) } & self.ptrs.sq_mask) as usize
+            } else {
+                raw_pos
+            };
+            // SAFETY: `sqe_idx < sq_entries` in `sqes`.
+            let sqe_p = unsafe { self.ptrs.sqes.add(sqe_idx) };
+            // SAFETY: Written before `sq_tail` Release store.
+            let sqe = unsafe { ptr::read(sqe_p) };
+            sq_head = sq_head.wrapping_add(1);
+
+            let cqe = handler(sqe);
+            let cqe_idx = (cq_tail & self.ptrs.cq_mask) as usize;
+            // SAFETY: `cqe_idx < cq_entries` in `cqes` (`*mut` derived from `alloc_zeroed` slice).
+            let cqe_p = unsafe { self.ptrs.cqes.add(cqe_idx) };
+            // SAFETY: Unoccupied CQE slot (`cq_tail - cq_head < cq_entries`).
+            unsafe {
+                ptr::write(cqe_p, cqe);
+            }
+            cq_tail = cq_tail.wrapping_add(1);
+            processed = processed.wrapping_add(1);
+        }
+
+        sq_head_ref.store(sq_head, Ordering::Release);
+        cq_tail_ref.store(cq_tail, Ordering::Release);
+        processed
+    }
+
+    #[must_use]
+    pub fn pop_cqe(&self) -> Option<Completion> {
+        let raw = self.ptrs.pop_raw_cqe()?;
+        Some(Completion::from_raw_cqe(raw.user_data, raw.res, raw.flags))
+    }
+}
+
+// ============================================================================
+// Production Freestanding `LinuxUring` Driver
+// ============================================================================
+
+/// Single-shard freestanding Linux `io_uring` driver carved from an [`Arena`].
+pub struct LinuxUring<'a> {
+    ring_fd: Fd,
+    enter_ring_id: u32,
+    enter_base_flags: u32,
+    register_op_flag: u32,
+    caps: ProbedCaps,
+    ptrs: RingPointers,
+    mmap_regions: [Option<MappedRegion>; 3],
+    buf_reg_mode: BufRegMode,
+    reg_slab_base: usize,
+    reg_slab_len: usize,
+    reg_buf_count: u32,
+    direct_file_cap: u32,
+    min_wait_usec: u32,
+    eventfd: Option<Fd>,
+    eventfd_buf: &'a mut u64,
+    timeout_ts: &'a mut KernelTimespec,
+    pbuf: Option<ProvidedBufGroup<'a>>,
+    sidecars: &'a mut [OpSidecar],
+    rearms: &'a mut [RearmKind],
+    pending_rearms: RingBuf<'a, SlotKey>,
+    synthetic_cqes: RingBuf<'a, Completion>,
+    closed: bool,
+}
+
+impl fmt::Debug for LinuxUring<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinuxUring")
+            .field("ring_fd", &self.ring_fd)
+            .field("tier", &self.caps.tier)
+            .field("sq_entries", &self.ptrs.sq_entries)
+            .field("cq_entries", &self.ptrs.cq_entries)
+            .field("buf_reg_mode", &self.buf_reg_mode)
+            .field("direct_file_cap", &self.direct_file_cap)
+            .finish()
+    }
+}
+
+impl Drop for LinuxUring<'_> {
+    fn drop(&mut self) {
+        self.shutdown_ring();
+    }
+}
+
+impl<'a> LinuxUring<'a> {
+    /// Probes kernel `io_uring` support under `cfg.cap_mask` and carves a complete `LinuxUring`
+    /// instance from `arena`. Returns [`RuntimeError::UnsupportedKernel`] on `ENOSYS`/`EPERM`.
+    #[allow(clippy::too_many_lines)]
+    pub fn new_in(arena: &mut Arena<'a>, cfg: UringConfig) -> Result<Self, RuntimeError> {
+        if !cfg.cap_mask.allows(KernelCapMask::ALLOW_RING_SETUP) {
+            return Err(RuntimeError::UnsupportedKernel);
+        }
+        #[cfg(miri)]
+        {
+            let _ = arena;
+            return Err(RuntimeError::UnsupportedKernel);
+        }
+
+        #[cfg(not(miri))]
+        {
+            let sq_req = cfg
+                .sq_entries
+                .max(8)
+                .checked_next_power_of_two()
+                .ok_or(AllocError::LayoutOverflow)?;
+            let cq_req = cfg
+                .cq_entries
+                .max(sq_req)
+                .checked_next_power_of_two()
+                .ok_or(AllocError::LayoutOverflow)?;
+            let max_ops = cfg.max_inflight_ops.max(1) as usize;
+            let ring_cap = max_ops
+                .checked_next_power_of_two()
+                .ok_or(AllocError::LayoutOverflow)?;
+
+            let eventfd_buf = arena.alloc_val(0u64)?;
+            let timeout_ts = arena.alloc_val(KernelTimespec::default())?;
+            let sidecars = arena.alloc_with(max_ops, |_| OpSidecar::zeroed())?;
+            let rearms = arena.alloc_with(max_ops, |_| RearmKind::None)?;
+            let pending_rearms = RingBuf::new_in(arena, ring_cap)?;
+            let synthetic_cqes = RingBuf::new_in(arena, ring_cap.max(64))?;
+
+            let (ring_fd, params, ptrs, mmap_regions, used_no_mmap) =
+                Self::setup_progressive(arena, sq_req, cq_req, cfg.cap_mask)?;
+
+            let init_res = (|| -> Result<Self, RuntimeError> {
+                let probe = Self::query_probe(ring_fd);
+                let mask = cfg.cap_mask;
+
+                let has_op = |op: u8, fallback: bool| -> bool {
+                    probe.as_ref().map_or(fallback, |p| {
+                        (op <= p.last_op)
+                            && p.ops
+                                .get(op as usize)
+                                .is_some_and(|e| (e.flags & IO_URING_OP_SUPPORTED) != 0)
+                    })
+                };
+
+                let no_sqarray = (params.flags & IORING_SETUP_NO_SQARRAY) != 0;
+                let single_issuer = (params.flags & IORING_SETUP_SINGLE_ISSUER) != 0;
+                let defer_taskrun = (params.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
+                let coop_taskrun = (params.flags & IORING_SETUP_COOP_TASKRUN) != 0;
+                let min_timeout = mask.allows(KernelCapMask::ALLOW_MIN_TIMEOUT)
+                    && (params.features & IORING_FEAT_MIN_TIMEOUT) != 0;
+                let no_iowait = mask.allows(KernelCapMask::ALLOW_NO_IOWAIT)
+                    && (params.features & IORING_FEAT_NO_IOWAIT) != 0;
+                let ext_arg = mask.allows(KernelCapMask::ALLOW_EXT_ARG)
+                    && (params.features & IORING_FEAT_EXT_ARG) != 0;
+
+                let (enter_ring_id, registered_ring) = if mask
+                    .allows(KernelCapMask::ALLOW_REGISTERED_RING)
+                    && (params.features & IORING_FEAT_REG_REG_RING) != 0
+                {
+                    Self::try_register_ring_fd(ring_fd).map_or_else(
+                        || (ring_fd.as_raw().cast_unsigned(), false),
+                        |idx| (idx, true),
+                    )
+                } else {
+                    (ring_fd.as_raw().cast_unsigned(), false)
+                };
+
+                let mut enter_base_flags = 0u32;
+                let register_op_flag = if registered_ring {
+                    enter_base_flags |= IORING_ENTER_REGISTERED_RING;
+                    IORING_REGISTER_USE_REGISTERED_RING
+                } else {
+                    0u32
+                };
+                if no_iowait {
+                    enter_base_flags |= IORING_ENTER_NO_IOWAIT;
+                }
+
+                let tier = if used_no_mmap && no_sqarray && min_timeout {
+                    UringTier::Tier1Optimal
+                } else if defer_taskrun || coop_taskrun || single_issuer {
+                    UringTier::Tier2ModernLts
+                } else {
+                    UringTier::Tier3Baseline
+                };
+
+                let op_send_zc = mask.allows(KernelCapMask::ALLOW_SEND_ZC)
+                    && has_op(IORING_OP_SEND_ZC, tier != UringTier::Tier3Baseline);
+                let op_msg_ring = mask.allows(KernelCapMask::ALLOW_MSG_RING)
+                    && has_op(IORING_OP_MSG_RING, tier != UringTier::Tier3Baseline);
+                let op_ftruncate = mask.allows(KernelCapMask::ALLOW_OP_FTRUNCATE)
+                    && has_op(IORING_OP_FTRUNCATE, false);
+                let op_socket = has_op(IORING_OP_SOCKET, false);
+                let op_bind_listen =
+                    has_op(IORING_OP_BIND, false) && has_op(IORING_OP_LISTEN, false);
+                let recvsend_fixed_buf =
+                    mask.allows(KernelCapMask::ALLOW_RECVSEND_FIXED) && min_timeout;
+
+                let (direct_file_cap, sparse_files) = if cfg.direct_file_capacity > 0 {
+                    Self::setup_direct_files(
+                        arena,
+                        enter_ring_id,
+                        register_op_flag,
+                        cfg.direct_file_capacity,
+                        mask.allows(KernelCapMask::ALLOW_SPARSE_FILES),
+                    )
+                } else {
+                    (0, false)
+                };
+
+                let pbuf = if cfg.pbuf_entries > 0 {
+                    let mut group = ProvidedBufGroup::new_unregistered_in(
+                        arena,
+                        cfg.pbuf_entries,
+                        PBUF_BGID_DEFAULT,
+                        !mask.allows(KernelCapMask::ALLOW_PBUF_RING),
+                    )?;
+                    if mask.allows(KernelCapMask::ALLOW_PBUF_RING) {
+                        Self::register_pbuf_group(
+                            enter_ring_id,
+                            register_op_flag,
+                            &mut group,
+                            mask.allows(KernelCapMask::ALLOW_PBUF_INC),
+                        );
+                    }
+                    Some(group)
+                } else {
+                    None
+                };
+
+                let pbuf_ring = pbuf
+                    .as_ref()
+                    .is_some_and(ProvidedBufGroup::is_kernel_registered);
+                let pbuf_inc = pbuf.as_ref().is_some_and(ProvidedBufGroup::is_incremental);
+                let multishot_accept = mask.allows(KernelCapMask::ALLOW_MULTISHOT_ACCEPT)
+                    && has_op(IORING_OP_ACCEPT, true)
+                    && tier != UringTier::Tier3Baseline;
+                let multishot_recv = mask.allows(KernelCapMask::ALLOW_MULTISHOT_RECV)
+                    && pbuf_ring
+                    && tier != UringTier::Tier3Baseline;
+
+                let eventfd = if op_msg_ring && no_iowait {
+                    None
+                } else {
+                    Some(super::eventfd_create().map_err(|_| RuntimeError::UnsupportedKernel)?)
+                };
+
+                let caps = ProbedCaps {
+                    tier,
+                    no_mmap: used_no_mmap,
+                    no_sqarray,
+                    single_issuer,
+                    defer_taskrun,
+                    coop_taskrun,
+                    registered_ring,
+                    no_iowait,
+                    min_timeout,
+                    ext_arg,
+                    pbuf_ring,
+                    pbuf_inc,
+                    clone_buffers: mask.allows(KernelCapMask::ALLOW_CLONE_BUFFERS) && min_timeout,
+                    sparse_files,
+                    direct_descriptors: direct_file_cap > 0,
+                    multishot_accept,
+                    multishot_recv,
+                    recvsend_fixed_buf,
+                    op_send_zc,
+                    op_msg_ring,
+                    op_ftruncate,
+                    op_socket,
+                    op_bind_listen,
+                };
+
+                let mut ring = Self {
+                    ring_fd,
+                    enter_ring_id,
+                    enter_base_flags,
+                    register_op_flag,
+                    caps,
+                    ptrs,
+                    mmap_regions,
+                    buf_reg_mode: if mask.allows(KernelCapMask::ALLOW_FIXED_BUFFERS) {
+                        BufRegMode::None
+                    } else {
+                        BufRegMode::UnpinnedFallback
+                    },
+                    reg_slab_base: 0,
+                    reg_slab_len: 0,
+                    reg_buf_count: 0,
+                    direct_file_cap,
+                    min_wait_usec: if min_timeout { cfg.min_wait_usec } else { 0 },
+                    eventfd,
+                    eventfd_buf,
+                    timeout_ts,
+                    pbuf,
+                    sidecars,
+                    rearms,
+                    pending_rearms,
+                    synthetic_cqes,
+                    closed: false,
+                };
+
+                if ring.eventfd.is_some() {
+                    ring.arm_eventfd_read();
+                    let _ = ring.submit_nonblocking();
+                }
+
+                Ok(ring)
+            })();
+
+            match init_res {
+                Ok(ring) => Ok(ring),
+                Err(err) => {
+                    for region in mmap_regions.into_iter().flatten() {
+                        // SAFETY: `region` was mapped exclusively for this failed ring setup.
+                        let _ = unsafe { super::munmap_region(region.ptr, region.len) };
+                    }
+                    let _ = super::close_fd(ring_fd);
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Closes the kernel `io_uring` fd (and any Tier-2/3 ring mappings or Tier-3 `eventfd`) idempotently.
+    pub fn shutdown_ring(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+
+        #[cfg(not(miri))]
+        {
+            if let Some(pbuf) = &self.pbuf
+                && pbuf.kernel_registered
+            {
+                let mut reg = IoUringBufReg {
+                    ring_addr: 0,
+                    ring_entries: 0,
+                    bgid: pbuf.bgid,
+                    flags: 0,
+                    min_left: 0,
+                    resv: [0; 5],
+                };
+                let _ = Self::raw_register(
+                    self.enter_ring_id,
+                    IORING_UNREGISTER_PBUF_RING | self.register_op_flag,
+                    (&raw mut reg).cast::<u8>(),
+                    1,
+                );
+            }
+
+            if matches!(
+                self.buf_reg_mode,
+                BufRegMode::PinnedFixed | BufRegMode::ClonedFixed
+            ) {
+                let _ = Self::raw_register(
+                    self.enter_ring_id,
+                    IORING_UNREGISTER_BUFFERS | self.register_op_flag,
+                    ptr::null_mut(),
+                    0,
+                );
+            }
+
+            if let Some(efd) = self.eventfd.take() {
+                let _ = super::close_fd(efd);
+            }
+
+            for slot in &mut self.mmap_regions {
+                if let Some(region) = slot.take() {
+                    // SAFETY: `region` is exclusively owned by `self` and never dereferenced after `closed = true`.
+                    let _ = unsafe { super::munmap_region(region.ptr, region.len) };
+                }
+            }
+
+            if self.ring_fd.as_raw() >= 0 {
+                let _ = super::close_fd(self.ring_fd);
+            }
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn tier(&self) -> UringTier {
+        self.caps.tier
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn caps(&self) -> &ProbedCaps {
+        &self.caps
+    }
+
+    /// Raw POSIX `ring_fd` for cross-shard `IORING_OP_MSG_RING` (`flags = 0`) and `CLONE_BUFFERS`.
+    #[must_use]
+    #[inline]
+    pub const fn raw_ring_fd(&self) -> Fd {
+        self.ring_fd
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn buf_reg_mode(&self) -> BufRegMode {
+        self.buf_reg_mode
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn sq_entries(&self) -> u32 {
+        self.ptrs.sq_entries
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn cq_entries(&self) -> u32 {
+        self.ptrs.cq_entries
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn provided_buf_group_mut(&mut self) -> Option<&mut ProvidedBufGroup<'a>> {
+        self.pbuf.as_mut()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn provided_buf_group(&self) -> Option<&ProvidedBufGroup<'a>> {
+        self.pbuf.as_ref()
+    }
+
+    /// Registers `pool`'s fixed DMA buffers with this ring (`IORING_REGISTER_BUFFERS` / `BUFFERS2`),
+    /// falling back transparently to [`BufRegMode::UnpinnedFallback`] when `RLIMIT_MEMLOCK` returns
+    /// `ENOMEM`/`EPERM` or when masked by [`KernelCapMask::without_fixed_buffers`].
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn register_io_pool(&mut self, pool: &IoPool<'_>) -> Result<BufRegMode, Errno> {
+        if self.buf_reg_mode == BufRegMode::UnpinnedFallback {
+            return Ok(BufRegMode::UnpinnedFallback);
+        }
+        #[cfg(not(miri))]
+        {
+            let iovecs = pool.kernel_iovecs();
+            if iovecs.is_empty() {
+                return Ok(BufRegMode::None);
+            }
+            let (slab_ptr, slab_len) = pool.slab_region();
+            let reg_res = if iovecs.len() <= UIO_MAXIOV {
+                Self::raw_register(
+                    self.enter_ring_id,
+                    IORING_REGISTER_BUFFERS | self.register_op_flag,
+                    iovecs.as_ptr().cast_mut().cast::<u8>(),
+                    iovecs.len(),
+                )
+            } else {
+                let mut rsrc = IoUringRsrcRegister {
+                    nr: iovecs.len() as u32,
+                    flags: 0,
+                    resv2: 0,
+                    data: iovecs.as_ptr().addr() as u64,
+                    tags: 0,
+                };
+                Self::raw_register(
+                    self.enter_ring_id,
+                    IORING_REGISTER_BUFFERS2 | self.register_op_flag,
+                    (&raw mut rsrc).cast::<u8>(),
+                    size_of::<IoUringRsrcRegister>(),
+                )
+            };
+
+            match reg_res {
+                Ok(_) => {
+                    self.buf_reg_mode = BufRegMode::PinnedFixed;
+                    self.reg_slab_base = slab_ptr.as_ptr().addr();
+                    self.reg_slab_len = slab_len;
+                    self.reg_buf_count = iovecs.len() as u32;
+                    Ok(BufRegMode::PinnedFixed)
+                }
+                Err(Errno::ENOMEM | Errno::EPERM | Errno::EAGAIN | Errno::EINVAL) => {
+                    self.buf_reg_mode = BufRegMode::UnpinnedFallback;
+                    self.reg_slab_base = 0;
+                    self.reg_slab_len = 0;
+                    self.reg_buf_count = 0;
+                    Ok(BufRegMode::UnpinnedFallback)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        #[cfg(miri)]
+        {
+            let _ = pool;
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Clones locked DMA buffer registrations from `src_ring` (`IORING_REGISTER_CLONE_BUFFERS`,
+    /// Linux 6.12+) without double-charging `RLIMIT_MEMLOCK`, falling back to `register_io_pool`
+    /// on pre-6.12 kernels.
+    pub fn clone_or_register_io_pool(
+        &mut self,
+        src_ring: &LinuxUring<'_>,
+        pool: &IoPool<'_>,
+    ) -> Result<BufRegMode, Errno> {
+        #[cfg(not(miri))]
+        {
+            if self.caps.clone_buffers
+                && matches!(
+                    src_ring.buf_reg_mode,
+                    BufRegMode::PinnedFixed | BufRegMode::ClonedFixed
+                )
+                && self.buf_reg_mode != BufRegMode::UnpinnedFallback
+            {
+                let mut clone_arg = IoUringCloneBuffers {
+                    src_fd: src_ring.raw_ring_fd().as_raw().cast_unsigned(),
+                    flags: 0,
+                    src_off: 0,
+                    dst_off: 0,
+                    nr: src_ring.reg_buf_count,
+                    pad: [0; 3],
+                };
+                if Self::raw_register(
+                    self.enter_ring_id,
+                    IORING_REGISTER_CLONE_BUFFERS | self.register_op_flag,
+                    (&raw mut clone_arg).cast::<u8>(),
+                    1,
+                )
+                .is_ok()
+                {
+                    self.buf_reg_mode = BufRegMode::ClonedFixed;
+                    self.reg_slab_base = src_ring.reg_slab_base;
+                    self.reg_slab_len = src_ring.reg_slab_len;
+                    self.reg_buf_count = src_ring.reg_buf_count;
+                    return Ok(BufRegMode::ClonedFixed);
+                }
+                self.caps.clone_buffers = false;
+            }
+        }
+        self.register_io_pool(pool)
+    }
+
+    /// Wakes a potentially sleeping ring from a remote thread (`IORING_REGISTER_SEND_MSG_RING` on
+    /// Tier 1/2, or `eventfd` write on Tier 3 / <6.11).
+    pub fn wake_from_remote(&self) -> Result<(), Errno> {
+        if let Some(efd) = self.eventfd {
+            let one = 1u64.to_ne_bytes();
+            return match super::write(efd, &one) {
+                Ok(_) | Err(Errno::EAGAIN) => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
+        #[cfg(not(miri))]
+        {
+            let mut sqe = IoUringSqe {
+                opcode: IORING_OP_MSG_RING,
+                fd: self.ring_fd.as_raw(),
+                addr: IORING_MSG_DATA,
+                off: Completion::INTERNAL_WAKEUP_USER_DATA,
+                ..IoUringSqe::zeroed()
+            };
+            let _ = Self::raw_register(
+                u32::MAX,
+                IORING_REGISTER_SEND_MSG_RING,
+                (&raw mut sqe).cast::<u8>(),
+                1,
+            )?;
+            Ok(())
+        }
+        #[cfg(miri)]
+        {
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Pushes an in-ring `IORING_OP_MSG_RING` (`IORING_MSG_DATA`) SQE targeting `target_ring_fd`.
+    /// Available on Tier 1 and Tier 2 (`caps().op_msg_ring == true`, Linux `5.18+`).
+    pub fn push_msg_ring_data(
+        &mut self,
+        target_ring_fd: Fd,
+        data: u32,
+        target_user_data: u64,
+    ) -> bool {
+        let sqe = IoUringSqe {
+            opcode: IORING_OP_MSG_RING,
+            fd: target_ring_fd.as_raw(),
+            addr: IORING_MSG_DATA,
+            len: data,
+            off: target_user_data,
+            user_data: Completion::INTERNAL_WAKEUP_USER_DATA,
+            ..IoUringSqe::zeroed()
+        };
+        self.ptrs.push_sqe(sqe)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn sq_space_remaining(&self) -> usize {
+        self.ptrs.sq_space() as usize
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn pending_sqes(&self) -> u32 {
+        self.ptrs.unsubmitted_sqes()
+    }
+
+    /// Kernel `rings->cq_overflow` counter (number of CQEs dropped due to kernel `ENOMEM`;
+    /// `0` whenever `IORING_FEAT_NODROP` buffers overflowed CQEs losslessly).
+    #[must_use]
+    #[inline]
+    pub fn cq_overflow_count(&self) -> u32 {
+        self.ptrs.cq_overflow_count()
+    }
+
+    /// Returns `true` when the kernel has buffered excess CQEs in `ctx->cq_overflow_list`
+    /// (`IORING_SQ_CQ_OVERFLOW` set in shared `sq_flags`).
+    #[must_use]
+    #[inline]
+    pub fn is_cq_overflowing(&self) -> bool {
+        (self.ptrs.sq_flags_bits() & IORING_SQ_CQ_OVERFLOW) != 0
+    }
+
+    /// Returns `true` if synthetic CQEs, kernel CQ entries, Tier-3 rearms, or kernel
+    /// `IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN` flags are waiting to be serviced.
+    #[must_use]
+    #[inline]
+    pub fn has_pending_cqes_or_overflow(&self) -> bool {
+        !self.synthetic_cqes.is_empty()
+            || !self.pending_rearms.is_empty()
+            || self.ptrs.cq_ready() > 0
+            || (self.ptrs.sq_flags_bits() & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn needs_kernel_enter(&self) -> bool {
+        self.ptrs.unsubmitted_sqes() > 0
+            || (self.ptrs.sq_flags_bits() & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0
+    }
+
+    /// Enqueues an immediate userspace `Completion` (used for userspace-cancelled `DiskIoScheduler`
+    /// ops or pre-6.9 synchronous `ftruncate` fallback).
+    #[inline]
+    pub fn push_synthetic_cqe(&mut self, cqe: Completion) -> bool {
+        self.synthetic_cqes.try_push(cqe).is_ok()
+    }
+
+    /// Queues an `IORING_OP_ASYNC_CANCEL` SQE for `target_key` (and clears any Tier-3 auto-rearm).
+    pub fn push_async_cancel(&mut self, target_key: SlotKey) -> bool {
+        if let Some(rearm) = self.rearms.get_mut(target_key.index() as usize) {
+            *rearm = RearmKind::None;
+        }
+        let sqe = IoUringSqe {
+            opcode: IORING_OP_ASYNC_CANCEL,
+            fd: -1,
+            addr: target_key.to_u64(),
+            op_flags: if self.caps.tier == UringTier::Tier3Baseline {
+                0
+            } else {
+                IORING_ASYNC_CANCEL_ALL
+            },
+            user_data: Completion::INTERNAL_CANCEL_USER_DATA,
+            ..IoUringSqe::zeroed()
+        };
+        self.ptrs.push_sqe(sqe)
+    }
+
+    /// Closes an [`OrphanedOpen`] descriptor whose owning `IoFuture` was cancelled before harvest.
+    #[allow(clippy::cast_possible_wrap)]
+    pub fn close_orphaned_open(&mut self, orphan: OrphanedOpen) {
+        let mut sqe = IoUringSqe {
+            opcode: IORING_OP_CLOSE,
+            user_data: Completion::INTERNAL_ORPHAN_CLOSE_USER_DATA,
+            ..IoUringSqe::zeroed()
+        };
+        if orphan.allocate_direct_slot {
+            sqe.fd = 0;
+            sqe.file_index = orphan.raw_val.saturating_add(1);
+        } else {
+            sqe.fd = orphan.raw_val as i32;
+        }
+        if !self.ptrs.push_sqe(sqe) && !orphan.allocate_direct_slot {
+            let _ = super::close_fd(Fd::from_raw(orphan.raw_val as i32));
+        }
+    }
+
+    /// Encodes and stages a [`StagedOpView`] into the SQ ring.
+    pub fn push_staged_op(&mut self, view: &StagedOpView<'_, '_>) -> bool {
+        self.push_raw_op(
+            view.key,
+            &view.submission,
+            view.dma_ptr,
+            view.dma_len,
+            view.buf_index,
+        )
+    }
+
+    /// Encodes and stages a raw `(key, submission, dma_ptr, dma_len, buf_index)` tuple into the SQ ring.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap
+    )]
+    pub fn push_raw_op(
+        &mut self,
+        key: SlotKey,
+        sub: &Submission,
+        dma_ptr: *mut u8,
+        dma_len: u32,
+        buf_index: Option<u16>,
+    ) -> bool {
+        if self.ptrs.sq_space() == 0 {
+            return false;
+        }
+
+        let slot_idx = key.index() as usize;
+        let mut sqe = IoUringSqe {
+            user_data: key.to_u64(),
+            ..IoUringSqe::zeroed()
+        };
+
+        match sub.op {
+            OpDescriptor::Nop => {
+                sqe.opcode = IORING_OP_NOP;
+                sqe.fd = -1;
+            }
+            OpDescriptor::ReadAt {
+                handle,
+                offset,
+                len,
+                ..
+            } => {
+                let Some((fd, fl)) = Self::encode_target_handle(handle) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.off = offset;
+                sqe.addr = dma_ptr.addr() as u64;
+                sqe.len = len.min(dma_len);
+                if let Some(bi) = self.fixed_buf_index_for(dma_ptr, buf_index) {
+                    sqe.opcode = IORING_OP_READ_FIXED;
+                    sqe.buf_index = bi;
+                } else {
+                    sqe.opcode = IORING_OP_READ;
+                }
+            }
+            OpDescriptor::WriteAt {
+                handle,
+                offset,
+                len,
+                ..
+            } => {
+                let Some((fd, fl)) = Self::encode_target_handle(handle) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.off = offset;
+                sqe.addr = dma_ptr.addr() as u64;
+                sqe.len = len.min(dma_len);
+                if let Some(bi) = self.fixed_buf_index_for(dma_ptr, buf_index) {
+                    sqe.opcode = IORING_OP_WRITE_FIXED;
+                    sqe.buf_index = bi;
+                } else {
+                    sqe.opcode = IORING_OP_WRITE;
+                }
+            }
+            OpDescriptor::Fsync { handle, datasync } => {
+                let Some((fd, fl)) = Self::encode_target_handle(handle) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_FSYNC;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.op_flags = if datasync { IORING_FSYNC_DATASYNC } else { 0 };
+            }
+            OpDescriptor::Fallocate {
+                handle,
+                mode,
+                offset,
+                len,
+            } => {
+                let Some((fd, fl)) = Self::encode_target_handle(handle) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_FALLOCATE;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.off = offset;
+                sqe.addr = len;
+                sqe.len = mode;
+            }
+            OpDescriptor::Ftruncate { handle, len } => {
+                if self.caps.op_ftruncate {
+                    let Some((fd, fl)) = Self::encode_target_handle(handle) else {
+                        return self.fail_bad_handle(key);
+                    };
+                    sqe.opcode = IORING_OP_FTRUNCATE;
+                    sqe.fd = fd;
+                    sqe.flags = fl;
+                    sqe.off = len;
+                } else {
+                    let res = match handle {
+                        RawIoHandle::OsFd(fd) => super::ftruncate_fd(fd, len).map(|()| 0),
+                        RawIoHandle::DirectSlot { .. } => Err(Errno::EOPNOTSUPP),
+                        RawIoHandle::Virtual { .. } => Err(Errno::EBADF),
+                    };
+                    return self
+                        .synthetic_cqes
+                        .try_push(Completion::for_key(key, res, CompletionFlags::NONE))
+                        .is_ok();
+                }
+            }
+            OpDescriptor::OpenAt2 {
+                dir,
+                how,
+                direct_io,
+                allocate_direct_slot,
+                ..
+            } => {
+                let RawIoHandle::OsFd(dfd) = dir else {
+                    return self.fail_bad_handle(key);
+                };
+                let Some(sc) = self.sidecars.get_mut(slot_idx) else {
+                    return self.fail_bad_handle(key);
+                };
+                sc.open_how = if direct_io { how.with_direct() } else { how };
+                sqe.opcode = IORING_OP_OPENAT2;
+                sqe.fd = dfd.as_raw();
+                sqe.addr = dma_ptr.addr() as u64;
+                sqe.len = OpenHow::SIZE as u32;
+                sqe.off = (&raw const sc.open_how).addr() as u64;
+                if allocate_direct_slot {
+                    if !self.caps.direct_descriptors {
+                        return self.push_synthetic_cqe(Completion::for_key(
+                            key,
+                            Err(Errno::ENFILE),
+                            CompletionFlags::NONE,
+                        ));
+                    }
+                    // Linux `io_openat2_prep` rejects `O_CLOEXEC` when installing into the ring's
+                    // fixed file table (`file_slot != 0`), because direct descriptors are scoped
+                    // to the `O_CLOEXEC` ring fd and never enter the POSIX fd table.
+                    sc.open_how.flags &= !crate::path::OpenFlags::CLOEXEC.bits();
+                    sqe.file_index = IORING_FILE_INDEX_ALLOC;
+                }
+            }
+            OpDescriptor::Statx {
+                dir,
+                mask,
+                flags,
+                path_offset,
+                ..
+            } => {
+                let RawIoHandle::OsFd(dfd) = dir else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_STATX;
+                sqe.fd = dfd.as_raw();
+                sqe.addr = (dma_ptr.addr() as u64).wrapping_add(u64::from(path_offset));
+                sqe.len = if mask == 0 { STATX_BASIC_STATS } else { mask };
+                sqe.op_flags = flags;
+                sqe.off = dma_ptr.addr() as u64;
+            }
+            OpDescriptor::UnlinkAt { dir, flags, .. } => {
+                let RawIoHandle::OsFd(dfd) = dir else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_UNLINKAT;
+                sqe.fd = dfd.as_raw();
+                sqe.addr = dma_ptr.addr() as u64;
+                sqe.op_flags = flags;
+            }
+            OpDescriptor::MkdirAt { dir, mode, .. } => {
+                let RawIoHandle::OsFd(dfd) = dir else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_MKDIRAT;
+                sqe.fd = dfd.as_raw();
+                sqe.addr = dma_ptr.addr() as u64;
+                sqe.len = mode.bits();
+            }
+            OpDescriptor::RenameAt2 {
+                old_dir,
+                new_dir,
+                new_offset,
+                flags,
+                ..
+            } => {
+                let (RawIoHandle::OsFd(old_dfd), RawIoHandle::OsFd(new_dfd)) = (old_dir, new_dir)
+                else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_RENAMEAT;
+                sqe.fd = old_dfd.as_raw();
+                sqe.addr = dma_ptr.addr() as u64;
+                sqe.len = new_dfd.as_raw().cast_unsigned();
+                sqe.off = (dma_ptr.addr() as u64).wrapping_add(u64::from(new_offset));
+                sqe.op_flags = flags;
+            }
+            OpDescriptor::Close { handle } => {
+                sqe.opcode = IORING_OP_CLOSE;
+                match handle {
+                    RawIoHandle::OsFd(fd) => {
+                        sqe.fd = fd.as_raw();
+                    }
+                    RawIoHandle::DirectSlot { slot, .. } => {
+                        sqe.fd = 0;
+                        sqe.file_index = slot.saturating_add(1);
+                    }
+                    RawIoHandle::Virtual { .. } => return self.fail_bad_handle(key),
+                }
+            }
+            OpDescriptor::Accept {
+                listener,
+                multishot,
+                allocate_direct_slot,
+            } => {
+                let Some((fd, fl)) = Self::encode_target_handle(listener) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_ACCEPT;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                let nonblock = crate::path::OpenFlags::NONBLOCK.bits() as u32;
+                let cloexec = crate::path::OpenFlags::CLOEXEC.bits() as u32;
+                if allocate_direct_slot {
+                    if !self.caps.direct_descriptors {
+                        return self.push_synthetic_cqe(Completion::for_key(
+                            key,
+                            Err(Errno::ENFILE),
+                            CompletionFlags::NONE,
+                        ));
+                    }
+                    sqe.file_index = IORING_FILE_INDEX_ALLOC;
+                    sqe.op_flags = nonblock;
+                } else {
+                    sqe.op_flags = cloexec | nonblock;
+                }
+
+                if !multishot
+                    && !dma_ptr.is_null()
+                    && dma_len >= SockAddrStorage::SIZE
+                    && let Some(sc) = self.sidecars.get_mut(slot_idx)
+                {
+                    sc.addr_len = SockAddrStorage::SIZE;
+                    sqe.addr = dma_ptr.addr() as u64;
+                    sqe.off = (&raw mut sc.addr_len).addr() as u64;
+                }
+
+                if multishot {
+                    if self.caps.multishot_accept {
+                        sqe.ioprio = IORING_ACCEPT_MULTISHOT;
+                    } else if let Some(rearm) = self.rearms.get_mut(slot_idx) {
+                        *rearm = RearmKind::Accept {
+                            key,
+                            listener,
+                            allocate_direct_slot,
+                        };
+                    }
+                }
+            }
+            OpDescriptor::Connect { sock, peer } => {
+                let Some((fd, fl)) = Self::encode_target_handle(sock) else {
+                    return self.fail_bad_handle(key);
+                };
+                let Some(sc) = self.sidecars.get_mut(slot_idx) else {
+                    return self.fail_bad_handle(key);
+                };
+                let (storage, socklen) = peer.to_storage();
+                sc.addr = storage;
+                sqe.opcode = IORING_OP_CONNECT;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.addr = (&raw const sc.addr).addr() as u64;
+                sqe.off = u64::from(socklen);
+            }
+            OpDescriptor::Recv {
+                sock,
+                len,
+                flags,
+                multishot,
+            } => {
+                let Some((fd, fl)) = Self::encode_target_handle(sock) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_RECV;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.op_flags = flags;
+                if multishot {
+                    if self.caps.multishot_recv {
+                        let bgid = self
+                            .pbuf
+                            .as_ref()
+                            .map_or(PBUF_BGID_DEFAULT, ProvidedBufGroup::bgid);
+                        sqe.flags |= IOSQE_BUFFER_SELECT;
+                        sqe.ioprio = IORING_RECV_MULTISHOT;
+                        sqe.buf_index = bgid;
+                    } else if let Some(sw_buf) =
+                        self.pbuf.as_mut().and_then(ProvidedBufGroup::pop_sw_buf)
+                    {
+                        sqe.addr = sw_buf.addr;
+                        sqe.len = sw_buf.len;
+                        if let Some(rearm) = self.rearms.get_mut(slot_idx) {
+                            *rearm = RearmKind::RecvProvided {
+                                key,
+                                sock,
+                                flags,
+                                active_bid: sw_buf.bid,
+                            };
+                        }
+                    } else {
+                        return self.push_synthetic_cqe(Completion::for_key(
+                            key,
+                            Err(Errno::ENOBUFS),
+                            CompletionFlags::NONE,
+                        ));
+                    }
+                } else {
+                    // Single-shot copied socket recv executes directly in taskwork context under
+                    // `DEFER_TASKRUN` / `COOP_TASKRUN` without `pin_user_pages`; omitting
+                    // `IORING_RECVSEND_FIXED_BUF` avoids `-EINVAL` on pre-7.0 `io_recv_prep`.
+                    sqe.addr = dma_ptr.addr() as u64;
+                    sqe.len = len.min(dma_len);
+                }
+            }
+            OpDescriptor::Send {
+                sock,
+                len,
+                flags,
+                zero_copy,
+            } => {
+                let Some((fd, fl)) = Self::encode_target_handle(sock) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.addr = dma_ptr.addr() as u64;
+                sqe.len = len.min(dma_len);
+                sqe.op_flags = flags | MSG_NOSIGNAL;
+                if zero_copy && self.caps.op_send_zc {
+                    sqe.opcode = IORING_OP_SEND_ZC;
+                    if self.caps.recvsend_fixed_buf
+                        && let Some(bi) = self.fixed_buf_index_for(dma_ptr, buf_index)
+                    {
+                        sqe.ioprio |= IORING_RECVSEND_FIXED_BUF;
+                        sqe.buf_index = bi;
+                    }
+                } else {
+                    sqe.opcode = IORING_OP_SEND;
+                }
+            }
+            OpDescriptor::SendTo {
+                sock,
+                peer,
+                len,
+                flags,
+            } => {
+                let Some((fd, fl)) = Self::encode_target_handle(sock) else {
+                    return self.fail_bad_handle(key);
+                };
+                let Some(sc) = self.sidecars.get_mut(slot_idx) else {
+                    return self.fail_bad_handle(key);
+                };
+                let (storage, socklen) = peer.to_storage();
+                sc.addr = storage;
+                sc.iov = KernelIoVec {
+                    iov_base: dma_ptr,
+                    iov_len: len.min(dma_len) as usize,
+                };
+                sc.msg = LinuxMsgHdr {
+                    msg_name: sc.addr.as_mut_bytes().as_mut_ptr(),
+                    msg_namelen: socklen,
+                    pad0: 0,
+                    msg_iov: &raw mut sc.iov,
+                    msg_iovlen: 1,
+                    msg_control: ptr::null_mut(),
+                    msg_controllen: 0,
+                    msg_flags: 0,
+                    pad1: 0,
+                };
+                sqe.opcode = IORING_OP_SENDMSG;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.addr = (&raw const sc.msg).addr() as u64;
+                sqe.len = 1;
+                sqe.op_flags = flags | MSG_NOSIGNAL;
+            }
+            OpDescriptor::RecvFrom { sock, len, flags } => {
+                let Some((fd, fl)) = Self::encode_target_handle(sock) else {
+                    return self.fail_bad_handle(key);
+                };
+                let Some(sc) = self.sidecars.get_mut(slot_idx) else {
+                    return self.fail_bad_handle(key);
+                };
+                sc.addr = SockAddrStorage::zeroed();
+                sc.iov = KernelIoVec {
+                    iov_base: dma_ptr,
+                    iov_len: len.min(dma_len) as usize,
+                };
+                sc.msg = LinuxMsgHdr {
+                    msg_name: sc.addr.as_mut_bytes().as_mut_ptr(),
+                    msg_namelen: SockAddrStorage::SIZE,
+                    pad0: 0,
+                    msg_iov: &raw mut sc.iov,
+                    msg_iovlen: 1,
+                    msg_control: ptr::null_mut(),
+                    msg_controllen: 0,
+                    msg_flags: 0,
+                    pad1: 0,
+                };
+                sqe.opcode = IORING_OP_RECVMSG;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.addr = (&raw mut sc.msg).addr() as u64;
+                sqe.len = 1;
+                sqe.op_flags = flags;
+            }
+            OpDescriptor::Shutdown { sock, how } => {
+                let Some((fd, fl)) = Self::encode_target_handle(sock) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_SHUTDOWN;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.len = how as u32;
+            }
+            OpDescriptor::MsgRing {
+                target_ring_fd,
+                user_data,
+                val,
+            } => {
+                if !self.caps.op_msg_ring {
+                    return self.push_synthetic_cqe(Completion::for_key(
+                        key,
+                        Err(Errno::EOPNOTSUPP),
+                        CompletionFlags::NONE,
+                    ));
+                }
+                sqe.opcode = IORING_OP_MSG_RING;
+                sqe.flags = 0; // Must NEVER pass `IOSQE_FIXED_FILE` on a ring fd!
+                sqe.fd = target_ring_fd.as_raw();
+                sqe.addr = IORING_MSG_DATA;
+                sqe.off = user_data;
+                sqe.len = val.cast_unsigned();
+            }
+            OpDescriptor::AsyncCancel { target_key } => {
+                if let Some(rearm) = self.rearms.get_mut(target_key.index() as usize) {
+                    *rearm = RearmKind::None;
+                }
+                sqe.opcode = IORING_OP_ASYNC_CANCEL;
+                sqe.fd = -1;
+                sqe.addr = target_key.to_u64();
+                sqe.op_flags = if self.caps.tier == UringTier::Tier3Baseline {
+                    0
+                } else {
+                    IORING_ASYNC_CANCEL_ALL
+                };
+            }
+        }
+
+        self.ptrs.push_sqe(sqe)
+    }
+
+    /// Reaps up to `out.len()` completions, automatically flushing kernel `IORING_SQ_CQ_OVERFLOW`
+    /// and `IORING_SQ_TASKRUN` lists without dropping a single event.
+    pub fn reap_batch(&mut self, out: &mut [Completion]) -> Result<usize, Errno> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+
+        while count < out.len() {
+            if let Some(syn) = self.synthetic_cqes.pop() {
+                if let Some(dst) = out.get_mut(count) {
+                    *dst = syn;
+                    count = count.wrapping_add(1);
+                }
+                continue;
+            }
+
+            if let Some(raw_cqe) = self.ptrs.pop_raw_cqe() {
+                if raw_cqe.user_data == Completion::INTERNAL_EVENTFD_USER_DATA {
+                    if raw_cqe.res >= 0 {
+                        self.arm_eventfd_read();
+                    }
+                    continue;
+                }
+                if raw_cqe.user_data == Completion::INTERNAL_TIMEOUT_USER_DATA {
+                    continue;
+                }
+
+                let mut comp =
+                    Completion::from_raw_cqe(raw_cqe.user_data, raw_cqe.res, raw_cqe.flags);
+                self.intercept_tier3_rearm(&mut comp);
+
+                if let Some(dst) = out.get_mut(count) {
+                    *dst = comp;
+                    count = count.wrapping_add(1);
+                }
+                continue;
+            }
+
+            if (self.ptrs.sq_flags_bits() & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0 {
+                self.flush_overflow_or_taskrun()?;
+                if self.ptrs.cq_ready() > 0 {
+                    continue;
+                }
+            }
+            break;
+        }
+
+        self.drain_pending_rearms()?;
+        Ok(count)
+    }
+
+    /// Submits all staged SQEs (and flushes deferred taskwork / CQ overflow if flagged) without blocking.
+    pub fn submit_nonblocking(&mut self) -> Result<usize, Errno> {
+        self.drain_pending_rearms()?;
+        let to_submit = self.ptrs.flush_sq_tail();
+        let mut total_submitted = 0usize;
+        let mut rem = to_submit;
+        loop {
+            let sq_flags = self.ptrs.sq_flags_bits();
+            let need_getevents = (sq_flags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0
+                || (self.caps.defer_taskrun && rem > 0);
+            if rem == 0 && !need_getevents {
+                return Ok(total_submitted);
+            }
+            let mut flags = self.enter_base_flags;
+            if need_getevents {
+                flags |= IORING_ENTER_GETEVENTS;
+            }
+            if (sq_flags & IORING_SQ_NEED_WAKEUP) != 0 {
+                flags |= IORING_ENTER_SQ_WAKEUP;
+            }
+            let n = self.enter_loop(rem, 0, flags, ptr::null(), 0)?;
+            total_submitted = total_submitted.wrapping_add(n);
+            let after_rem = self.ptrs.unsubmitted_sqes();
+            if after_rem == 0 {
+                return Ok(total_submitted);
+            }
+            // Pre-6.15 kernels stop `io_submit_sqes` early while `IORING_SQ_CQ_OVERFLOW` cannot
+            // flush into a full CQ ring (and `IORING_ENTER_GETEVENTS` masks `-EBUSY` into `Ok(0)`).
+            // Surface `Err(Errno::EBUSY)` whenever staged SQEs stall so the caller reaps CQEs.
+            if after_rem >= rem {
+                return Err(Errno::EBUSY);
+            }
+            rem = after_rem;
+        }
+    }
+
+    /// Submits staged SQEs and waits for at least `min_complete` events or `timeout` expiry.
+    #[allow(clippy::cast_possible_wrap)]
+    pub fn submit_and_wait(
+        &mut self,
+        min_complete: u32,
+        timeout: Option<Duration>,
+    ) -> Result<usize, Errno> {
+        self.drain_pending_rearms()?;
+
+        if min_complete == 0 || timeout == Some(Duration::ZERO) {
+            return self.submit_nonblocking();
+        }
+
+        if let Some(dur) = timeout {
+            let secs = dur.as_secs().min(i64::MAX as u64) as i64;
+            let nsecs = i64::from(dur.subsec_nanos());
+            *self.timeout_ts = KernelTimespec {
+                tv_sec: secs,
+                tv_nsec: nsecs,
+            };
+
+            if self.caps.ext_arg {
+                let to_submit = self.ptrs.flush_sq_tail();
+                let arg = IoUringGeteventsArg {
+                    sigmask: 0,
+                    sigmask_sz: 0,
+                    min_wait_usec: self.min_wait_usec,
+                    ts: (&raw const *self.timeout_ts).addr() as u64,
+                };
+                let mut flags =
+                    self.enter_base_flags | IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG;
+                if (self.ptrs.sq_flags_bits() & IORING_SQ_NEED_WAKEUP) != 0 {
+                    flags |= IORING_ENTER_SQ_WAKEUP;
+                }
+                return match self.enter_once(
+                    to_submit,
+                    min_complete,
+                    flags,
+                    (&raw const arg).cast::<u8>(),
+                    size_of::<IoUringGeteventsArg>(),
+                ) {
+                    Ok(n) => Ok(n),
+                    Err(Errno::ETIME | Errno::EINTR) => Ok(0),
+                    Err(err) => Err(err),
+                };
+            }
+
+            // Tier-3 fallback when `IORING_FEAT_EXT_ARG` is masked off: push standalone `IORING_OP_TIMEOUT` SQE.
+            if self.ptrs.sq_space() == 0 {
+                let _ = self.submit_nonblocking()?;
+            }
+            let t_sqe = IoUringSqe {
+                opcode: IORING_OP_TIMEOUT,
+                fd: -1,
+                addr: (&raw const *self.timeout_ts).addr() as u64,
+                len: 1,
+                user_data: Completion::INTERNAL_TIMEOUT_USER_DATA,
+                ..IoUringSqe::zeroed()
+            };
+            let _ = self.ptrs.push_sqe(t_sqe);
+        }
+
+        let to_submit = self.ptrs.flush_sq_tail();
+        let mut flags = self.enter_base_flags | IORING_ENTER_GETEVENTS;
+        if self.min_wait_usec > 0 && self.caps.ext_arg {
+            let arg = IoUringGeteventsArg {
+                sigmask: 0,
+                sigmask_sz: 0,
+                min_wait_usec: self.min_wait_usec,
+                ts: 0,
+            };
+            flags |= IORING_ENTER_EXT_ARG;
+            return match self.enter_once(
+                to_submit,
+                min_complete,
+                flags,
+                (&raw const arg).cast::<u8>(),
+                size_of::<IoUringGeteventsArg>(),
+            ) {
+                Ok(n) => Ok(n),
+                Err(Errno::ETIME | Errno::EINTR) => Ok(0),
+                Err(err) => Err(err),
+            };
+        }
+
+        match self.enter_once(to_submit, min_complete, flags, ptr::null(), 0) {
+            Ok(n) => Ok(n),
+            Err(Errno::ETIME | Errno::EINTR) => Ok(0),
+            Err(err) => Err(err),
+        }
+    }
+
+    // ========================================================================
+    // Internal Setup, Probing & Rearm Helpers
+    // ========================================================================
+
+    #[inline]
+    #[allow(clippy::cast_possible_wrap)]
+    const fn encode_target_handle(handle: RawIoHandle) -> Option<(i32, u8)> {
+        match handle {
+            RawIoHandle::OsFd(fd) => Some((fd.as_raw(), 0)),
+            RawIoHandle::DirectSlot { slot, .. } => Some((slot as i32, IOSQE_FIXED_FILE)),
+            RawIoHandle::Virtual { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn fixed_buf_index_for(&self, dma_ptr: *mut u8, buf_index: Option<u16>) -> Option<u16> {
+        let bi = buf_index?;
+        if !matches!(
+            self.buf_reg_mode,
+            BufRegMode::PinnedFixed | BufRegMode::ClonedFixed
+        ) {
+            return None;
+        }
+        if u32::from(bi) >= self.reg_buf_count || dma_ptr.is_null() {
+            return None;
+        }
+        let off = dma_ptr.addr().wrapping_sub(self.reg_slab_base);
+        if off < self.reg_slab_len {
+            Some(bi)
+        } else {
+            None
+        }
+    }
+
+    fn fail_bad_handle(&mut self, key: SlotKey) -> bool {
+        self.push_synthetic_cqe(Completion::for_key(
+            key,
+            Err(Errno::EBADF),
+            CompletionFlags::NONE,
+        ))
+    }
+
+    fn arm_eventfd_read(&mut self) {
+        let Some(efd) = self.eventfd else {
+            return;
+        };
+        let sqe = IoUringSqe {
+            opcode: IORING_OP_READ,
+            fd: efd.as_raw(),
+            addr: (&raw mut *self.eventfd_buf).addr() as u64,
+            len: 8,
+            off: u64::MAX,
+            user_data: Completion::INTERNAL_EVENTFD_USER_DATA,
+            ..IoUringSqe::zeroed()
+        };
+        let _ = self.ptrs.push_sqe(sqe);
+    }
+
+    fn intercept_tier3_rearm(&mut self, comp: &mut Completion) {
+        let Some(key) = comp.slot_key() else {
+            return;
+        };
+        let slot_idx = key.index() as usize;
+        let Some(rearm_slot) = self.rearms.get_mut(slot_idx) else {
+            return;
+        };
+        match *rearm_slot {
+            RearmKind::Accept { key: r_key, .. } if r_key == key => {
+                if comp.result.is_ok() {
+                    comp.flags = comp.flags.union(CompletionFlags::MORE);
+                    let _ = self.pending_rearms.try_push(key);
+                } else {
+                    *rearm_slot = RearmKind::None;
+                }
+            }
+            RearmKind::RecvProvided {
+                key: r_key,
+                active_bid,
+                ..
+            } if r_key == key => match comp.result {
+                Ok(n) if n > 0 => {
+                    comp.flags = comp
+                        .flags
+                        .union(CompletionFlags::MORE)
+                        .with_provided_buffer_id(active_bid);
+                    let _ = self.pending_rearms.try_push(key);
+                }
+                Ok(_) | Err(_) => {
+                    *rearm_slot = RearmKind::None;
+                }
+            },
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn drain_pending_rearms(&mut self) -> Result<(), Errno> {
+        while let Some(&key) = self.pending_rearms.as_slices().0.first() {
+            if self.ptrs.sq_space() == 0 {
+                let to_submit = self.ptrs.flush_sq_tail();
+                if to_submit == 0 {
+                    break;
+                }
+                let _ = self.enter_loop(to_submit, 0, self.enter_base_flags, ptr::null(), 0)?;
+                if self.ptrs.sq_space() == 0 {
+                    break;
+                }
+            }
+            let _ = self.pending_rearms.pop();
+            let slot_idx = key.index() as usize;
+            let kind = self
+                .rearms
+                .get(slot_idx)
+                .copied()
+                .unwrap_or(RearmKind::None);
+            match kind {
+                RearmKind::Accept {
+                    key: r_key,
+                    listener,
+                    allocate_direct_slot,
+                } if r_key == key => {
+                    let Some((fd, fl)) = Self::encode_target_handle(listener) else {
+                        continue;
+                    };
+                    let nonblock = crate::path::OpenFlags::NONBLOCK.bits() as u32;
+                    let cloexec = crate::path::OpenFlags::CLOEXEC.bits() as u32;
+                    let (file_index, op_flags) = if allocate_direct_slot {
+                        (IORING_FILE_INDEX_ALLOC, nonblock)
+                    } else {
+                        (0, cloexec | nonblock)
+                    };
+                    let sqe = IoUringSqe {
+                        opcode: IORING_OP_ACCEPT,
+                        fd,
+                        flags: fl,
+                        file_index,
+                        op_flags,
+                        user_data: key.to_u64(),
+                        ..IoUringSqe::zeroed()
+                    };
+                    let _ = self.ptrs.push_sqe(sqe);
+                }
+                RearmKind::RecvProvided {
+                    key: r_key,
+                    sock,
+                    flags,
+                    ..
+                } if r_key == key => {
+                    if let Some(sw_buf) = self.pbuf.as_mut().and_then(ProvidedBufGroup::pop_sw_buf)
+                    {
+                        if let Some(r_slot) = self.rearms.get_mut(slot_idx) {
+                            *r_slot = RearmKind::RecvProvided {
+                                key,
+                                sock,
+                                flags,
+                                active_bid: sw_buf.bid,
+                            };
+                        }
+                        if let Some((fd, fl)) = Self::encode_target_handle(sock) {
+                            let sqe = IoUringSqe {
+                                opcode: IORING_OP_RECV,
+                                fd,
+                                flags: fl,
+                                addr: sw_buf.addr,
+                                len: sw_buf.len,
+                                op_flags: flags,
+                                user_data: key.to_u64(),
+                                ..IoUringSqe::zeroed()
+                            };
+                            let _ = self.ptrs.push_sqe(sqe);
+                        }
+                    } else {
+                        if let Some(r_slot) = self.rearms.get_mut(slot_idx) {
+                            *r_slot = RearmKind::None;
+                        }
+                        let _ = self.synthetic_cqes.try_push(Completion::for_key(
+                            key,
+                            Err(Errno::ENOBUFS),
+                            CompletionFlags::NONE,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_overflow_or_taskrun(&self) -> Result<(), Errno> {
+        let flags = self.enter_base_flags | IORING_ENTER_GETEVENTS;
+        let _ = self.enter_loop(0, 0, flags, ptr::null(), 0)?;
+        Ok(())
+    }
+
+    fn enter_loop(
+        &self,
+        to_submit: u32,
+        min_complete: u32,
+        flags: u32,
+        arg: *const u8,
+        argsz: usize,
+    ) -> Result<usize, Errno> {
+        let mut rem_submit = to_submit;
+        let mut total = 0usize;
+        loop {
+            match self.enter_once(rem_submit, min_complete, flags, arg, argsz) {
+                Ok(n) => {
+                    total = total.wrapping_add(n);
+                    return Ok(total);
+                }
+                Err(Errno::EINTR) => {
+                    rem_submit = self.ptrs.unsubmitted_sqes();
+                    if rem_submit == 0 && min_complete == 0 && (flags & IORING_ENTER_GETEVENTS) == 0
+                    {
+                        return Ok(total);
+                    }
+                }
+                Err(Errno::EBUSY) if rem_submit == 0 && min_complete == 0 => return Ok(total),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    #[inline]
+    fn enter_once(
+        &self,
+        to_submit: u32,
+        min_complete: u32,
+        flags: u32,
+        arg: *const u8,
+        argsz: usize,
+    ) -> Result<usize, Errno> {
+        #[cfg(not(miri))]
+        {
+            // SAFETY: `self.enter_ring_id` and ring memory remain live until `self.closed`.
+            let ret = unsafe {
+                super::arch::syscall_io_uring_enter(
+                    self.enter_ring_id as usize,
+                    to_submit as usize,
+                    min_complete as usize,
+                    flags as usize,
+                    arg,
+                    argsz,
+                )
+            };
+            super::decode(ret)
+        }
+        #[cfg(miri)]
+        {
+            let _ = (to_submit, min_complete, flags, arg, argsz);
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[inline]
+    fn raw_setup(entries: u32, params: &mut IoUringParams) -> Result<Fd, Errno> {
+        // SAFETY: `params` is a valid writable 120-byte `IoUringParams`.
+        let ret = unsafe {
+            super::arch::syscall_io_uring_setup(entries as usize, (&raw mut *params).cast::<u8>())
+        };
+        let raw = super::decode(ret)?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        Ok(Fd::from_raw(raw as i32))
+    }
+
+    #[cfg(not(miri))]
+    #[inline]
+    fn raw_register(
+        ring_id: u32,
+        opcode: u32,
+        arg: *mut u8,
+        nr_args: usize,
+    ) -> Result<usize, Errno> {
+        // SAFETY: Caller passes valid `(opcode, arg, nr_args)` per `io_uring_register(2)`.
+        let ret = unsafe {
+            super::arch::syscall_io_uring_register(ring_id as usize, opcode as usize, arg, nr_args)
+        };
+        super::decode(ret)
+    }
+
+    #[cfg(not(miri))]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::type_complexity,
+        clippy::cast_ptr_alignment
+    )]
+    fn setup_progressive(
+        arena: &mut Arena<'a>,
+        sq_req: u32,
+        cq_req: u32,
+        mask: KernelCapMask,
+    ) -> Result<
+        (
+            Fd,
+            IoUringParams,
+            RingPointers,
+            [Option<MappedRegion>; 3],
+            bool,
+        ),
+        RuntimeError,
+    > {
+        // Attempt 1: Tier 1 (`NO_MMAP` + optional `NO_SQARRAY` carved directly from `arena`).
+        if mask.allows(KernelCapMask::ALLOW_NO_MMAP) {
+            let ring_align = arena.base_alignment().min(Align::PAGE_64K);
+            let page = ring_align.as_usize();
+            let try_no_sqarr = mask.allows(KernelCapMask::ALLOW_NO_SQARRAY);
+
+            for no_sqarr in [try_no_sqarr, false] {
+                if !try_no_sqarr && no_sqarr {
+                    continue;
+                }
+                let sqes_raw = (sq_req as usize)
+                    .saturating_mul(size_of::<IoUringSqe>())
+                    .saturating_add(if no_sqarr {
+                        0
+                    } else {
+                        (sq_req as usize).saturating_mul(size_of::<u32>())
+                    });
+                let sqes_len = sqes_raw.div_ceil(page).saturating_mul(page);
+                let rings_raw = 64usize
+                    .saturating_add((cq_req as usize).saturating_mul(size_of::<IoUringCqe>()))
+                    .saturating_add(if no_sqarr {
+                        0
+                    } else {
+                        (sq_req as usize).saturating_mul(size_of::<u32>())
+                    });
+                let rings_len = rings_raw.div_ceil(page).saturating_mul(page);
+                let total_len = sqes_len.saturating_add(rings_len);
+
+                if arena.ensure_chunks_fit(&[(total_len, ring_align)]).is_ok() {
+                    let mut sub = arena.split(total_len, ring_align)?;
+                    let (mem_slice, was_zeroed) = sub.split_raw(total_len, ring_align)?;
+                    if !was_zeroed {
+                        for b in &mut *mem_slice {
+                            let _ = b.write(0);
+                        }
+                    }
+                    let base_ptr = mem_slice.as_mut_ptr().cast::<u8>();
+                    // SAFETY: `sqes_len <= total_len` within `mem_slice`.
+                    let rings_ptr = unsafe { base_ptr.add(sqes_len) };
+
+                    let mut flags = IORING_SETUP_CQSIZE
+                        | IORING_SETUP_CLAMP
+                        | IORING_SETUP_SUBMIT_ALL
+                        | IORING_SETUP_NO_MMAP;
+                    if no_sqarr {
+                        flags |= IORING_SETUP_NO_SQARRAY;
+                    }
+                    if mask.allows(KernelCapMask::ALLOW_SINGLE_ISSUER) {
+                        flags |= IORING_SETUP_SINGLE_ISSUER;
+                    }
+                    if mask.allows(KernelCapMask::ALLOW_DEFER_TASKRUN) {
+                        flags |= IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+                    } else if mask.allows(KernelCapMask::ALLOW_COOP_TASKRUN) {
+                        flags |= IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+                    }
+
+                    let mut params = IoUringParams {
+                        cq_entries: cq_req,
+                        flags,
+                        ..IoUringParams::default()
+                    };
+                    params.sq_off.user_addr = base_ptr.addr() as u64;
+                    params.cq_off.user_addr = rings_ptr.addr() as u64;
+
+                    match Self::raw_setup(sq_req, &mut params) {
+                        Ok(fd) => {
+                            let ptrs = Self::build_ring_pointers(
+                                &params,
+                                rings_ptr,
+                                rings_ptr,
+                                base_ptr.cast::<IoUringSqe>(),
+                            );
+                            return Ok((fd, params, ptrs, [None, None, None], true));
+                        }
+                        Err(Errno::ENOSYS | Errno::EPERM) => {
+                            return Err(RuntimeError::UnsupportedKernel);
+                        }
+                        Err(_) => {
+                            if !no_sqarr {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Attempts 2..4: Kernel `mmap` rings (Tier 2 Modern LTS -> Coop -> Tier 3 Baseline).
+        let base_f = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_SUBMIT_ALL;
+        let candidates: [u32; 3] = [
+            if mask.allows(KernelCapMask::ALLOW_DEFER_TASKRUN)
+                && mask.allows(KernelCapMask::ALLOW_SINGLE_ISSUER)
+            {
+                base_f
+                    | IORING_SETUP_SINGLE_ISSUER
+                    | IORING_SETUP_DEFER_TASKRUN
+                    | IORING_SETUP_TASKRUN_FLAG
+            } else {
+                0
+            },
+            if mask.allows(KernelCapMask::ALLOW_COOP_TASKRUN) {
+                base_f
+                    | (if mask.allows(KernelCapMask::ALLOW_SINGLE_ISSUER) {
+                        IORING_SETUP_SINGLE_ISSUER
+                    } else {
+                        0
+                    })
+                    | IORING_SETUP_COOP_TASKRUN
+                    | IORING_SETUP_TASKRUN_FLAG
+            } else {
+                0
+            },
+            IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP,
+        ];
+
+        for &cand_flags in &candidates {
+            if cand_flags == 0 {
+                continue;
+            }
+            let mut params = IoUringParams {
+                cq_entries: cq_req,
+                flags: cand_flags,
+                ..IoUringParams::default()
+            };
+            match Self::raw_setup(sq_req, &mut params) {
+                Ok(fd) => {
+                    if let Ok((ptrs, regions)) = Self::mmap_kernel_rings(fd, &params) {
+                        return Ok((fd, params, ptrs, regions, false));
+                    }
+                    let _ = super::close_fd(fd);
+                    return Err(RuntimeError::Alloc(AllocError::OutOfMemory));
+                }
+                Err(Errno::ENOSYS | Errno::EPERM) => {
+                    return Err(RuntimeError::UnsupportedKernel);
+                }
+                Err(_) => {}
+            }
+        }
+
+        Err(RuntimeError::UnsupportedKernel)
+    }
+
+    #[cfg(not(miri))]
+    fn mmap_kernel_rings(
+        fd: Fd,
+        params: &IoUringParams,
+    ) -> Result<(RingPointers, [Option<MappedRegion>; 3]), Errno> {
+        let no_sqarr = (params.flags & IORING_SETUP_NO_SQARRAY) != 0;
+        let sq_ring_sz = if no_sqarr {
+            (params.sq_off.flags as usize).saturating_add(16)
+        } else {
+            (params.sq_off.array as usize)
+                .saturating_add((params.sq_entries as usize).saturating_mul(size_of::<u32>()))
+        };
+        let cq_ring_sz = (params.cq_off.cqes as usize)
+            .saturating_add((params.cq_entries as usize).saturating_mul(size_of::<IoUringCqe>()));
+        let sqes_sz = (params.sq_entries as usize).saturating_mul(size_of::<IoUringSqe>());
+
+        let mut regions: [Option<MappedRegion>; 3] = [None, None, None];
+        let single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+
+        let (sq_ptr, cq_ptr) = if single_mmap {
+            let map_sz = sq_ring_sz.max(cq_ring_sz);
+            let p = super::mmap_shared_fd(map_sz, fd, IORING_OFF_SQ_RING)?;
+            regions[0] = Some(MappedRegion {
+                ptr: p,
+                len: map_sz,
+            });
+            (p.as_ptr(), p.as_ptr())
+        } else {
+            let sp = super::mmap_shared_fd(sq_ring_sz, fd, IORING_OFF_SQ_RING)?;
+            regions[0] = Some(MappedRegion {
+                ptr: sp,
+                len: sq_ring_sz,
+            });
+            let cp = match super::mmap_shared_fd(cq_ring_sz, fd, IORING_OFF_CQ_RING) {
+                Ok(p) => p,
+                Err(err) => {
+                    // SAFETY: Unmaps `sp` on partial setup error.
+                    let _ = unsafe { super::munmap_region(sp, sq_ring_sz) };
+                    return Err(err);
+                }
+            };
+            regions[1] = Some(MappedRegion {
+                ptr: cp,
+                len: cq_ring_sz,
+            });
+            (sp.as_ptr(), cp.as_ptr())
+        };
+
+        let sqes_nn = match super::mmap_shared_fd(sqes_sz, fd, IORING_OFF_SQES) {
+            Ok(p) => p,
+            Err(err) => {
+                for r in regions.into_iter().flatten() {
+                    // SAFETY: Unmaps ring mappings on partial setup error.
+                    let _ = unsafe { super::munmap_region(r.ptr, r.len) };
+                }
+                return Err(err);
+            }
+        };
+        regions[2] = Some(MappedRegion {
+            ptr: sqes_nn,
+            len: sqes_sz,
+        });
+
+        let ptrs = Self::build_ring_pointers(params, sq_ptr, cq_ptr, sqes_nn.as_ptr().cast());
+        Ok((ptrs, regions))
+    }
+
+    #[cfg(not(miri))]
+    #[allow(clippy::cast_ptr_alignment)]
+    fn build_ring_pointers(
+        params: &IoUringParams,
+        sq_base: *mut u8,
+        cq_base: *mut u8,
+        sqes_ptr: *mut IoUringSqe,
+    ) -> RingPointers {
+        let no_sqarr = (params.flags & IORING_SETUP_NO_SQARRAY) != 0;
+        // SAFETY: Kernel-populated byte offsets inside mapped/carved SQ ring region.
+        let sq_head = unsafe { sq_base.add(params.sq_off.head as usize).cast::<AtomicU32>() };
+        // SAFETY: Valid `tail` offset inside SQ ring.
+        let sq_tail = unsafe { sq_base.add(params.sq_off.tail as usize).cast::<AtomicU32>() };
+        // SAFETY: Valid `ring_mask` offset inside SQ ring.
+        let sq_mask_p = unsafe { sq_base.add(params.sq_off.ring_mask as usize).cast::<u32>() };
+        // SAFETY: Valid `ring_entries` offset inside SQ ring.
+        let sq_ent_p = unsafe {
+            sq_base
+                .add(params.sq_off.ring_entries as usize)
+                .cast::<u32>()
+        };
+        // SAFETY: Valid `flags` offset inside SQ ring.
+        let sq_flags = unsafe {
+            sq_base
+                .add(params.sq_off.flags as usize)
+                .cast::<AtomicU32>()
+        };
+        // SAFETY: Valid `u32` reads from kernel-initialized ring header.
+        let sq_mask = unsafe { ptr::read(sq_mask_p) };
+        // SAFETY: Valid `u32` read from kernel-initialized ring header.
+        let sq_entries = unsafe { ptr::read(sq_ent_p) };
+
+        let sq_array = if no_sqarr {
+            None
+        } else {
+            // SAFETY: Valid `array` offset inside SQ ring (`sq_entries` `u32` elements).
+            let arr = unsafe { sq_base.add(params.sq_off.array as usize).cast::<u32>() };
+            for i in 0..(sq_entries as usize) {
+                // SAFETY: `i < sq_entries` inside `sq_array`.
+                let slot = unsafe { arr.add(i) };
+                #[allow(clippy::cast_possible_truncation)]
+                // SAFETY: Initializes identity mapping `array[i] = i`.
+                unsafe {
+                    ptr::write(slot, i as u32);
+                }
+            }
+            Some(arr)
+        };
+
+        // SAFETY: Valid `head` offset inside CQ ring.
+        let cq_head = unsafe { cq_base.add(params.cq_off.head as usize).cast::<AtomicU32>() };
+        // SAFETY: Valid `tail` offset inside CQ ring.
+        let cq_tail = unsafe { cq_base.add(params.cq_off.tail as usize).cast::<AtomicU32>() };
+        // SAFETY: Valid `ring_mask` offset inside CQ ring.
+        let cq_mask_p = unsafe { cq_base.add(params.cq_off.ring_mask as usize).cast::<u32>() };
+        // SAFETY: Valid `ring_entries` offset inside CQ ring.
+        let cq_ent_p = unsafe {
+            cq_base
+                .add(params.cq_off.ring_entries as usize)
+                .cast::<u32>()
+        };
+        // SAFETY: Valid `overflow` offset inside CQ ring.
+        let cq_overflow = unsafe {
+            cq_base
+                .add(params.cq_off.overflow as usize)
+                .cast::<AtomicU32>()
+        };
+        // SAFETY: Valid `cqes` array offset inside CQ ring.
+        let cqes = unsafe {
+            cq_base
+                .add(params.cq_off.cqes as usize)
+                .cast::<IoUringCqe>()
+        };
+        // SAFETY: Valid `u32` read from kernel-initialized CQ header.
+        let cq_mask = unsafe { ptr::read(cq_mask_p) };
+        // SAFETY: Valid `u32` read from kernel-initialized CQ header.
+        let cq_entries = unsafe { ptr::read(cq_ent_p) };
+
+        RingPointers {
+            sq_head,
+            sq_tail,
+            sq_flags,
+            sq_array,
+            sqes: sqes_ptr,
+            sq_mask,
+            sq_entries,
+            local_sq_tail: 0,
+            cq_head,
+            cq_tail,
+            cq_overflow,
+            cqes,
+            cq_mask,
+            cq_entries,
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn query_probe(ring_fd: Fd) -> Option<IoUringProbe64> {
+        let mut probe = IoUringProbe64 {
+            last_op: 0,
+            ops_len: 0,
+            resv: 0,
+            resv2: [0; 3],
+            ops: [IoUringProbeOp::default(); 64],
+        };
+        Self::raw_register(
+            ring_fd.as_raw().cast_unsigned(),
+            IORING_REGISTER_PROBE,
+            (&raw mut probe).cast::<u8>(),
+            64,
+        )
+        .ok()
+        .map(|_| probe)
+    }
+
+    #[cfg(not(miri))]
+    fn try_register_ring_fd(ring_fd: Fd) -> Option<u32> {
+        let raw = ring_fd.as_raw().cast_unsigned();
+        let mut up = IoUringRsrcUpdate {
+            offset: u32::MAX,
+            resv: 0,
+            data: u64::from(raw),
+        };
+        let n = Self::raw_register(raw, IORING_REGISTER_RING_FDS, (&raw mut up).cast::<u8>(), 1)
+            .ok()?;
+        if n == 1 && up.offset != u32::MAX {
+            Some(up.offset)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn setup_direct_files(
+        arena: &mut Arena<'a>,
+        enter_ring_id: u32,
+        reg_flag: u32,
+        cap: u32,
+        allow_sparse: bool,
+    ) -> (u32, bool) {
+        if allow_sparse {
+            let mut rsrc = IoUringRsrcRegister {
+                nr: cap,
+                flags: IORING_RSRC_REGISTER_SPARSE,
+                resv2: 0,
+                data: 0,
+                tags: 0,
+            };
+            if Self::raw_register(
+                enter_ring_id,
+                IORING_REGISTER_FILES2 | reg_flag,
+                (&raw mut rsrc).cast::<u8>(),
+                size_of::<IoUringRsrcRegister>(),
+            )
+            .is_ok()
+            {
+                let mut range = IoUringFileIndexRange {
+                    off: 0,
+                    len: cap,
+                    resv: 0,
+                };
+                let _ = Self::raw_register(
+                    enter_ring_id,
+                    IORING_REGISTER_FILE_ALLOC_RANGE | reg_flag,
+                    (&raw mut range).cast::<u8>(),
+                    size_of::<IoUringFileIndexRange>(),
+                );
+                return (cap, true);
+            }
+        }
+
+        // Tier-3 baseline fallback (`IORING_REGISTER_FILES` with `-1` array).
+        let clamped = cap.min(512);
+        if let Ok(neg_ones) = arena.alloc_with(clamped as usize, |_| -1i32)
+            && Self::raw_register(
+                enter_ring_id,
+                IORING_REGISTER_FILES | reg_flag,
+                neg_ones.as_mut_ptr().cast::<u8>(),
+                neg_ones.len(),
+            )
+            .is_ok()
+        {
+            return (clamped, false);
+        }
+        (0, false)
+    }
+
+    #[cfg(not(miri))]
+    fn register_pbuf_group(
+        enter_ring_id: u32,
+        reg_flag: u32,
+        group: &mut ProvidedBufGroup<'a>,
+        allow_inc: bool,
+    ) {
+        if allow_inc {
+            let mut reg_inc = IoUringBufReg {
+                ring_addr: group.ring_base.as_ptr().addr() as u64,
+                ring_entries: u32::from(group.capacity),
+                bgid: group.bgid,
+                flags: IOU_PBUF_RING_INC,
+                min_left: 0,
+                resv: [0; 5],
+            };
+            if Self::raw_register(
+                enter_ring_id,
+                IORING_REGISTER_PBUF_RING | reg_flag,
+                (&raw mut reg_inc).cast::<u8>(),
+                1,
+            )
+            .is_ok()
+            {
+                group.kernel_registered = true;
+                group.incremental = true;
+                return;
+            }
+        }
+
+        let mut reg_std = IoUringBufReg {
+            ring_addr: group.ring_base.as_ptr().addr() as u64,
+            ring_entries: u32::from(group.capacity),
+            bgid: group.bgid,
+            flags: 0,
+            min_left: 0,
+            resv: [0; 5],
+        };
+        if Self::raw_register(
+            enter_ring_id,
+            IORING_REGISTER_PBUF_RING | reg_flag,
+            (&raw mut reg_std).cast::<u8>(),
+            1,
+        )
+        .is_ok()
+        {
+            group.kernel_registered = true;
+            group.incremental = false;
+        }
+    }
+}
