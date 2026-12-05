@@ -23,11 +23,12 @@ pub use cap::{
     DirCap, DirectAlignError, FileCap, RawIoHandle, ShutdownHow, TcpConn, TcpListenerCap, UdpSock,
 };
 pub use op::{
-    Completion, CompletionFlags, FileStat, OpCode, OpDescriptor, SendAllError, Submission,
+    Completion, CompletionFlags, FileStat, OpCode, OpDescriptor, STATX_PATH_OFFSET, SendAllError,
+    Submission,
 };
 pub use table::{
-    CancelAction, CompletionDisposition, DmaResource, InFlightOpMeta, InFlightSlotState,
-    InFlightTable, StageError, StagedOpView,
+    CancelAction, CompletionDisposition, DmaResource, DriverDmaView, InFlightOpMeta,
+    InFlightSlotState, InFlightTable, StageError, StageErrorKind, StagedOpView,
 };
 
 /// Zero-indexed logical shard identifier within a node (`0..max_shards`).

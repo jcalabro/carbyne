@@ -6,7 +6,9 @@ use core::task::{Context, Poll};
 
 use crate::Errno;
 use crate::collections::{FullError, SlotKey};
-use crate::io::{CancelAction, DmaResource, IoBuf, SendAllError, Submission, TcpConn};
+use crate::io::{
+    CancelAction, CompletionFlags, DmaResource, IoBuf, SendAllError, Submission, TcpConn,
+};
 use crate::time::{Deadline, Instant, TimerToken};
 
 use super::debug::WaitReason;
@@ -497,4 +499,103 @@ pub async fn send_all_on_conn<'a>(
 #[cold]
 fn buf_fallback_unreachable<'a>() -> IoBuf<'a> {
     crate::exit(134)
+}
+
+/// Asynchronous stream handle for multishot completion operations (`Accept { multishot: true, .. }`,
+/// provided-buffer `Recv { multishot: true, .. }`).
+///
+/// Delivers every intermediate `IORING_CQE_F_MORE` item in exact arrival order, followed by the
+/// terminal completion (without `F_MORE`), and transitions the slot to `Zombie` (`ASYNC_CANCEL`) on `Drop`.
+#[must_use = "dropping IoMultishot immediately cancels the multishot operation"]
+pub struct IoMultishot<'a> {
+    pub(crate) ctx: ShardCtx<'a>,
+    pub(crate) op_key: Option<SlotKey>,
+    pub(crate) immediate_err: Option<Errno>,
+    pub(crate) io_opcode: u8,
+    pub(crate) handle_id: i32,
+}
+
+impl fmt::Debug for IoMultishot<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IoMultishot")
+            .field("op_key", &self.op_key)
+            .finish()
+    }
+}
+
+impl IoMultishot<'_> {
+    /// Awaits the next multishot completion item (`Some((res, flags))`), or returns `None` once
+    /// the multishot operation has terminated.
+    ///
+    /// If `deadline` expires before an item arrives, returns `Some((Err(Errno::ETIMEDOUT), CompletionFlags::NONE))`
+    /// while leaving the multishot operation active for subsequent `next()` calls.
+    pub async fn next(
+        &mut self,
+        deadline: Option<Deadline>,
+    ) -> Option<(Result<u32, Errno>, CompletionFlags)> {
+        if let Some(err) = self.immediate_err.take() {
+            return Some((Err(err), CompletionFlags::NONE));
+        }
+        let mut timer_token: Option<TimerToken> = None;
+        let out = poll_fn(|cx| {
+            let Some(key) = self.op_key else {
+                return Poll::Ready(None);
+            };
+            if let Some(item) = self.ctx.pop_io_multishot_item(key) {
+                let _ = self.ctx.consume_coop_budget();
+                return Poll::Ready(Some(item));
+            }
+            if let Some((res, _)) = self.ctx.try_take_io_completed(key) {
+                self.op_key = None;
+                let _ = self.ctx.consume_coop_budget();
+                return Poll::Ready(Some((res, CompletionFlags::NONE)));
+            }
+            if let Some(dl) = deadline {
+                let expired = if let Some(tok) = timer_token {
+                    if self.ctx.take_timer_fired(tok) {
+                        timer_token = None;
+                        true
+                    } else {
+                        dl.is_expired(self.ctx.now())
+                    }
+                } else {
+                    dl.is_expired(self.ctx.now())
+                };
+                if expired {
+                    return Poll::Ready(Some((Err(Errno::ETIMEDOUT), CompletionFlags::NONE)));
+                }
+                if timer_token.is_none() {
+                    timer_token = self.ctx.register_timer(
+                        dl.instant(),
+                        self.ctx.current_task_key(),
+                        Some(cx.waker()),
+                    );
+                } else if let Some(tok) = timer_token {
+                    self.ctx
+                        .update_timer_waiter(tok, self.ctx.current_task_key(), cx.waker());
+                }
+            }
+            self.ctx
+                .register_io_waiter(key, self.ctx.current_task_key(), cx.waker());
+            self.ctx.set_current_wait_reason(WaitReason::io(
+                key.to_u64(),
+                self.io_opcode,
+                self.handle_id,
+            ));
+            Poll::Pending
+        })
+        .await;
+        if let Some(tok) = timer_token.take() {
+            self.ctx.cancel_timer(tok);
+        }
+        out
+    }
+}
+
+impl Drop for IoMultishot<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.op_key.take() {
+            let _ = self.ctx.drop_io_future(key);
+        }
+    }
 }

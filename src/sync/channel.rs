@@ -202,6 +202,16 @@ impl<'a, T: 'a> LocalChannel<'a, T> {
         ring_capacity: usize,
         max_waiters: u32,
     ) -> Result<Self, AllocError> {
+        Self::new_with_id_in(arena, next_chan_id(), ring_capacity, max_waiters)
+    }
+
+    /// Carves a bounded `LocalChannel<T>` with an explicit deterministic `id`.
+    pub fn new_with_id_in(
+        arena: &mut Arena<'a>,
+        id: u64,
+        ring_capacity: usize,
+        max_waiters: u32,
+    ) -> Result<Self, AllocError> {
         let ring_cap = ring_capacity
             .max(1)
             .checked_next_power_of_two()
@@ -226,7 +236,7 @@ impl<'a, T: 'a> LocalChannel<'a, T> {
         }))?;
 
         Ok(Self {
-            id: next_chan_id(),
+            id,
             inner,
             _not_send: PhantomData,
         })
@@ -439,10 +449,13 @@ impl<'a, T: 'a> Future for ChannelSendFuture<'a, T> {
             return Poll::Ready(Err(ChannelSendError::Closed(val)));
         }
 
-        // Try pushing if space is available AND cooperative budget allows!
+        // Try pushing if space is available, FIFO order allows, AND cooperative budget allows!
         let can_try_push = {
             let b = this.chan.inner.borrow();
-            !b.ring.is_full() && (this.waiter_key.is_some() || b.send_waiters.head.is_none())
+            let is_notified = this
+                .waiter_key
+                .is_some_and(|wk| b.send_waiters.nodes.get(wk).is_some_and(|w| w.notified));
+            !b.ring.is_full() && (is_notified || b.send_waiters.head.is_none())
         };
 
         if can_try_push {
@@ -590,7 +603,10 @@ impl<'a, T: 'a> Future for ChannelRecvFuture<'a, T> {
 
         let can_pop = {
             let b = self.chan.inner.borrow();
-            !b.ring.is_empty() && (self.waiter_key.is_some() || b.recv_waiters.head.is_none())
+            let is_notified = self
+                .waiter_key
+                .is_some_and(|wk| b.recv_waiters.nodes.get(wk).is_some_and(|w| w.notified));
+            !b.ring.is_empty() && (is_notified || b.recv_waiters.head.is_none())
         };
 
         if can_pop {

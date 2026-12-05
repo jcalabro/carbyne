@@ -342,6 +342,53 @@ impl<'a> GroupScheduler<'a> {
         true
     }
 
+    #[inline]
+    pub(crate) fn remaining_in_group(&self, group_id: SchedGroupId) -> usize {
+        let g_idx = if group_id.as_usize() < self.groups.len() {
+            group_id.as_usize()
+        } else {
+            0
+        };
+        self.groups.get(g_idx).map_or(0, |g| g.ready.remaining())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn compact_group_ring<P>(&mut self, group_id: SchedGroupId, is_live_queued: P)
+    where
+        P: Fn(u64) -> bool,
+    {
+        let g_idx = if group_id.as_usize() < self.groups.len() {
+            group_id.as_usize()
+        } else {
+            0
+        };
+        let Some(grp) = self.groups.get_mut(g_idx) else {
+            return;
+        };
+        let len = grp.ready.len();
+        let mut stale_removed = 0u32;
+        for _ in 0..len {
+            let Some(item) = grp.ready.pop() else {
+                break;
+            };
+            if is_live_queued(item.raw_key) {
+                let _ = grp.ready.try_push(item);
+            } else {
+                stale_removed = stale_removed.wrapping_add(1);
+            }
+        }
+        if stale_removed > 0 {
+            self.queued_cancels = self.queued_cancels.saturating_sub(stale_removed);
+        }
+        if grp.ready.is_empty() {
+            self.active_group_mask &= !(1u8 << g_idx);
+            if self.active_group_mask == 0 {
+                self.queued_cancels = 0;
+            }
+        }
+    }
+
     /// Selects the runnable `SchedGroupId` with the lowest `vruntime` (tie-breaking in favor of
     /// higher `shares`, then lower `SchedGroupId`).
     #[inline]

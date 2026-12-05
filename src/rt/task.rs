@@ -151,8 +151,8 @@ pub(crate) unsafe fn drop_erased<F>(frame_ptr: *mut ()) {
 struct SizeClassSlab<const N: usize> {
     frames_base: NonNull<AlignedFrame<N>>,
     free_indices: NonNull<u32>,
-    free_top: u32,
-    bump_next: u32,
+    free_top: Cell<u32>,
+    bump_next: Cell<u32>,
     capacity: u32,
 }
 
@@ -164,8 +164,8 @@ impl<const N: usize> SizeClassSlab<N> {
             return Ok(Self {
                 frames_base: NonNull::dangling(),
                 free_indices: NonNull::dangling(),
-                free_top: 0,
-                bump_next: 0,
+                free_top: Cell::new(0),
+                bump_next: Cell::new(0),
                 capacity: 0,
             });
         }
@@ -186,8 +186,8 @@ impl<const N: usize> SizeClassSlab<N> {
         Ok(Self {
             frames_base,
             free_indices,
-            free_top: 0,
-            bump_next: 0,
+            free_top: Cell::new(0),
+            bump_next: Cell::new(0),
             capacity,
         })
     }
@@ -195,25 +195,29 @@ impl<const N: usize> SizeClassSlab<N> {
     #[inline]
     const fn available(&self) -> u32 {
         self.free_top
-            .wrapping_add(self.capacity.wrapping_sub(self.bump_next))
+            .get()
+            .wrapping_add(self.capacity.wrapping_sub(self.bump_next.get()))
     }
 
     #[inline]
     #[allow(unsafe_code)]
-    fn alloc_raw(&mut self) -> Option<(u32, *mut ())> {
-        let idx = if self.free_top != 0 {
-            let next_top = self.free_top.wrapping_sub(1);
-            self.free_top = next_top;
+    fn alloc_raw(&self) -> Option<(u32, *mut ())> {
+        let top = self.free_top.get();
+        let idx = if top != 0 {
+            let next_top = top.wrapping_sub(1);
+            self.free_top.set(next_top);
             // SAFETY: `next_top < capacity` holds a previously freed slot index.
             let p = unsafe { self.free_indices.as_ptr().add(next_top as usize) };
             // SAFETY: `p` was initialized on `free_raw`.
             unsafe { ptr::read(p) }
-        } else if self.bump_next < self.capacity {
-            let idx = self.bump_next;
-            self.bump_next = idx.wrapping_add(1);
-            idx
         } else {
-            return None;
+            let bump = self.bump_next.get();
+            if bump < self.capacity {
+                self.bump_next.set(bump.wrapping_add(1));
+                bump
+            } else {
+                return None;
+            }
         };
 
         // SAFETY: `idx < self.capacity` within `frames_base`; raw pointer arithmetic avoids `&mut` slice retags.
@@ -224,8 +228,8 @@ impl<const N: usize> SizeClassSlab<N> {
     }
 
     #[inline]
-    #[allow(unsafe_code, clippy::missing_const_for_fn)]
-    fn free_raw(&mut self, idx: u32) {
+    #[allow(unsafe_code)]
+    fn free_raw(&self, idx: u32) {
         #[cfg(miri)]
         if idx < self.capacity {
             // SAFETY: `idx < self.capacity` and the future in this slot has already been dropped.
@@ -237,19 +241,19 @@ impl<const N: usize> SizeClassSlab<N> {
                 crate::sys::miri_mark_uninit(byte_ptr.cast::<u8>(), N);
             }
         }
-        let top = self.free_top;
+        let top = self.free_top.get();
         // SAFETY: `top < capacity` because each active slot is freed at most once.
         let dst = unsafe { self.free_indices.as_ptr().add(top as usize) };
         // SAFETY: `dst` is writable within `free_indices`.
         unsafe {
             ptr::write(dst, idx);
         }
-        self.free_top = top.wrapping_add(1);
+        self.free_top.set(top.wrapping_add(1));
     }
 
     #[inline]
     #[allow(unsafe_code, clippy::cast_possible_truncation)]
-    fn free_batch(&mut self, indices: &[u32]) {
+    fn free_batch(&self, indices: &[u32]) {
         if indices.is_empty() {
             return;
         }
@@ -259,7 +263,7 @@ impl<const N: usize> SizeClassSlab<N> {
         }
         #[cfg(not(miri))]
         {
-            let top = self.free_top as usize;
+            let top = self.free_top.get() as usize;
             // SAFETY: `top + indices.len() <= capacity`.
             let dst = unsafe { self.free_indices.as_ptr().add(top) };
             // SAFETY: Non-overlapping copy of `u32` slot indices into `free_indices`.
@@ -270,7 +274,7 @@ impl<const N: usize> SizeClassSlab<N> {
                     indices.len().wrapping_mul(size_of::<u32>()),
                 )
             };
-            self.free_top = (top.wrapping_add(indices.len())) as u32;
+            self.free_top.set((top.wrapping_add(indices.len())) as u32);
         }
     }
 }
@@ -338,7 +342,7 @@ impl InlineTaskSlabs {
     #[inline]
     #[allow(unsafe_code)]
     pub(crate) fn write_future<F: Future<Output = ()>>(
-        &mut self,
+        &self,
         fut: F,
     ) -> Result<(SlabOrigin, u32, *mut ()), FullError<F>> {
         const {
@@ -394,7 +398,7 @@ impl InlineTaskSlabs {
     }
 
     #[inline]
-    pub(crate) fn free_slot(&mut self, origin: SlabOrigin, slab_idx: u32) {
+    pub(crate) fn free_slot(&self, origin: SlabOrigin, slab_idx: u32) {
         match origin {
             SlabOrigin::InlineSmall => self.small.free_raw(slab_idx),
             SlabOrigin::InlineMedium => self.medium.free_raw(slab_idx),
@@ -404,37 +408,52 @@ impl InlineTaskSlabs {
     }
 
     #[inline]
-    pub(crate) fn free_small_batch(&mut self, indices: &[u32]) {
+    pub(crate) fn free_small_batch(&self, indices: &[u32]) {
         self.small.free_batch(indices);
     }
 
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn begin_small_batch(&mut self, max_count: usize) -> SmallBatchCursor {
+    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    pub(crate) fn begin_small_batch(
+        &self,
+        max_count: usize,
+        popped: &mut [MaybeUninit<u32>; 64],
+    ) -> SmallBatchCursor {
         let avail = self.small.available() as usize;
-        let count = max_count.min(avail);
+        let count = max_count.min(64).min(avail);
         if count == 0 {
             return SmallBatchCursor {
                 frames_base: self.small.frames_base,
-                free_indices: self.small.free_indices,
-                pos: 0,
                 from_free: 0,
                 cur_bump: 0,
                 count: 0,
             };
         }
-        let top_cur = self.small.free_top as usize;
+        let top_cur = self.small.free_top.get() as usize;
         let from_free = count.min(top_cur);
-        self.small.free_top = top_cur.wrapping_sub(from_free) as u32;
+        let new_top = top_cur.wrapping_sub(from_free);
+        self.small.free_top.set(new_top as u32);
+        if from_free > 0 {
+            // SAFETY: `free_indices[new_top..top_cur]` holds `from_free <= 64` initialized `u32` indices.
+            let src = unsafe { self.small.free_indices.as_ptr().add(new_top) };
+            // SAFETY: Non-overlapping copy into stack `popped[0..from_free]`.
+            let _ = unsafe {
+                crate::mem::copy_nonoverlapping_bytes(
+                    popped.as_mut_ptr().cast::<u8>(),
+                    src.cast::<u8>(),
+                    from_free.wrapping_mul(size_of::<u32>()),
+                )
+            };
+        }
         let from_bump = count.wrapping_sub(from_free);
-        let cur_bump = self.small.bump_next;
+        let cur_bump = self.small.bump_next.get();
         if from_bump > 0 {
-            self.small.bump_next = cur_bump.wrapping_add(from_bump as u32);
+            self.small
+                .bump_next
+                .set(cur_bump.wrapping_add(from_bump as u32));
         }
         SmallBatchCursor {
             frames_base: self.small.frames_base,
-            free_indices: self.small.free_indices,
-            pos: top_cur,
             from_free,
             cur_bump,
             count,
@@ -442,10 +461,9 @@ impl InlineTaskSlabs {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct SmallBatchCursor {
     frames_base: NonNull<AlignedFrame<SMALL_TASK_BYTES>>,
-    free_indices: NonNull<u32>,
-    pos: usize,
     from_free: usize,
     cur_bump: u32,
     pub(crate) count: usize,
@@ -454,32 +472,39 @@ pub(crate) struct SmallBatchCursor {
 impl SmallBatchCursor {
     #[inline]
     #[allow(unsafe_code)]
-    pub(crate) fn next_and_write<F: Future<Output = ()>>(
-        &mut self,
-        step: usize,
-        fut: F,
-    ) -> (u32, *mut ()) {
+    pub(crate) fn slot_at(&self, popped: &[MaybeUninit<u32>; 64], step: usize) -> (u32, *mut ()) {
         let idx = if step < self.from_free {
-            self.pos = self.pos.wrapping_sub(1);
-            // SAFETY: `self.pos < capacity` holds a valid freed slot index.
-            let p = unsafe { self.free_indices.as_ptr().add(self.pos) };
-            // SAFETY: Initialized on free.
-            unsafe { ptr::read(p) }
+            let rev = self.from_free.wrapping_sub(1).wrapping_sub(step);
+            // SAFETY: `rev < self.from_free <= 64` was initialized by `begin_small_batch`.
+            let slot = unsafe { popped.get_unchecked(rev) };
+            // SAFETY: Initialized `u32`.
+            unsafe { slot.assume_init() }
         } else {
-            let b = self.cur_bump;
-            self.cur_bump = b.wrapping_add(1);
-            b
+            #[allow(clippy::cast_possible_truncation)]
+            let off = step.wrapping_sub(self.from_free) as u32;
+            self.cur_bump.wrapping_add(off)
         };
         // SAFETY: `idx < capacity`.
         let slot_ptr = unsafe { self.frames_base.as_ptr().add(idx as usize) };
         // SAFETY: `ptr::addr_of!` avoids intermediate `&` reference retag.
         let cell_ptr = unsafe { ptr::addr_of!((*slot_ptr).bytes) };
         let raw_ptr = UnsafeCell::raw_get(cell_ptr).cast::<()>();
+        (idx, raw_ptr)
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) fn write_at<F: Future<Output = ()>>(
+        &self,
+        popped: &[MaybeUninit<u32>; 64],
+        step: usize,
+        fut: F,
+    ) {
+        let (_, raw_ptr) = self.slot_at(popped, step);
         // SAFETY: `raw_ptr` has capacity `256 >= size_of::<F>()` and 64B alignment.
         unsafe {
             ptr::write(raw_ptr.cast::<F>(), fut);
         }
-        (idx, raw_ptr)
     }
 }
 
@@ -702,17 +727,19 @@ impl<'a, F: Future<Output = ()> + 'a> TaskPool<'a, F> {
     }
 
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn begin_batch(&self, max_count: usize) -> (PoolBatchCursor<F>, &'a TaskPoolCommon) {
+    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    pub(crate) fn begin_batch(
+        &self,
+        max_count: usize,
+        popped: &mut [MaybeUninit<u32>; 64],
+    ) -> (PoolBatchCursor<F>, &'a TaskPoolCommon) {
         let c = self.common;
         let avail = (c.capacity.wrapping_sub(c.in_use.get())) as usize;
-        let count = max_count.min(avail);
+        let count = max_count.min(64).min(avail);
         if count == 0 {
             return (
                 PoolBatchCursor {
                     slots_base: self.slots_base,
-                    free_indices: c.free_indices,
-                    pos: 0,
                     from_free: 0,
                     cur_bump: 0,
                     count: 0,
@@ -722,7 +749,20 @@ impl<'a, F: Future<Output = ()> + 'a> TaskPool<'a, F> {
         }
         let top_cur = c.free_top.get() as usize;
         let from_free = count.min(top_cur);
-        c.free_top.set(top_cur.wrapping_sub(from_free) as u32);
+        let new_top = top_cur.wrapping_sub(from_free);
+        c.free_top.set(new_top as u32);
+        if from_free > 0 {
+            // SAFETY: `free_indices[new_top..top_cur]` holds `from_free <= 64` initialized `u32` indices.
+            let src = unsafe { c.free_indices.as_ptr().add(new_top) };
+            // SAFETY: Non-overlapping copy into stack `popped[0..from_free]`.
+            let _ = unsafe {
+                crate::mem::copy_nonoverlapping_bytes(
+                    popped.as_mut_ptr().cast::<u8>(),
+                    src.cast::<u8>(),
+                    from_free.wrapping_mul(size_of::<u32>()),
+                )
+            };
+        }
         let from_bump = count.wrapping_sub(from_free);
         let cur_bump = c.bump_next.get();
         if from_bump > 0 {
@@ -732,8 +772,6 @@ impl<'a, F: Future<Output = ()> + 'a> TaskPool<'a, F> {
         (
             PoolBatchCursor {
                 slots_base: self.slots_base,
-                free_indices: c.free_indices,
-                pos: top_cur,
                 from_free,
                 cur_bump,
                 count,
@@ -745,8 +783,6 @@ impl<'a, F: Future<Output = ()> + 'a> TaskPool<'a, F> {
 
 pub(crate) struct PoolBatchCursor<F> {
     slots_base: NonNull<TaskPoolSlot<F>>,
-    free_indices: NonNull<u32>,
-    pos: usize,
     from_free: usize,
     cur_bump: u32,
     pub(crate) count: usize,
@@ -755,27 +791,33 @@ pub(crate) struct PoolBatchCursor<F> {
 impl<F> PoolBatchCursor<F> {
     #[inline]
     #[allow(unsafe_code)]
-    pub(crate) fn next_and_write(&mut self, step: usize, fut: F) -> (u32, *mut ()) {
+    pub(crate) fn slot_at(&self, popped: &[MaybeUninit<u32>; 64], step: usize) -> (u32, *mut ()) {
         let idx = if step < self.from_free {
-            self.pos = self.pos.wrapping_sub(1);
-            // SAFETY: `self.pos < capacity` holds an initialized returned slot index.
-            let p = unsafe { self.free_indices.as_ptr().add(self.pos) };
-            // SAFETY: Initialized on release.
-            unsafe { ptr::read(p) }
+            let rev = self.from_free.wrapping_sub(1).wrapping_sub(step);
+            // SAFETY: `rev < self.from_free <= 64` was initialized by `begin_batch`.
+            let slot = unsafe { popped.get_unchecked(rev) };
+            // SAFETY: Initialized `u32`.
+            unsafe { slot.assume_init() }
         } else {
-            let b = self.cur_bump;
-            self.cur_bump = b.wrapping_add(1);
-            b
+            #[allow(clippy::cast_possible_truncation)]
+            let off = step.wrapping_sub(self.from_free) as u32;
+            self.cur_bump.wrapping_add(off)
         };
         // SAFETY: `idx < capacity` inside `slots_base`.
         let slot_ptr = unsafe { self.slots_base.as_ptr().add(idx as usize) };
         // SAFETY: `ptr::addr_of!` avoids intermediate `&` reference retag.
         let cell_ptr = unsafe { ptr::addr_of!((*slot_ptr).frame) };
         let raw_ptr = UnsafeCell::raw_get(cell_ptr).cast::<()>();
+        (idx, raw_ptr)
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) fn write_at(&self, popped: &[MaybeUninit<u32>; 64], step: usize, fut: F) {
+        let (_, raw_ptr) = self.slot_at(popped, step);
         // SAFETY: Uniquely owned aligned slot for `F`.
         unsafe {
             ptr::write(raw_ptr.cast::<F>(), fut);
         }
-        (idx, raw_ptr)
     }
 }

@@ -13,7 +13,8 @@ use core::task::{Context, Poll};
 
 use rcore::alloc::{Align, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
 use rcore::io::{
-    Completion, CompletionFlags, FileCap, IoPoolConfig, RawIoHandle, ShardId, TcpConn,
+    Completion, CompletionFlags, FileCap, IoPoolConfig, RawIoHandle, ShardId, Submission, TcpConn,
+    TcpListenerCap,
 };
 use rcore::rand::Seed;
 use rcore::rt::{
@@ -197,7 +198,7 @@ fn test_slabs_pinning_and_pool(map: &mut MemoryMap) -> Result<(), i32> {
     let mut cfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(0x5201));
     cfg.max_tasks = 16;
     cfg.inline_slabs = InlineSlabConfig::new(2, 2, 2);
-    let exec = arena.carve_shard_executor(cfg).map_err(|_| 10)?;
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 10)?;
     let ctx = exec.ctx();
     check(ctx.available_inline_task_slots() == 6, 11)?;
 
@@ -325,7 +326,7 @@ fn test_scopes_combinators_and_dma_deadlines(map: &mut MemoryMap) -> Result<(), 
     let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0x5202));
     cfg.max_tasks = 64;
     cfg.inline_slabs = InlineSlabConfig::new(48, 8, 8);
-    let exec = arena.carve_shard_executor(cfg).map_err(|_| 40)?;
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 40)?;
     let ctx = exec.ctx();
     let sem = arena.carve_semaphore(2, 16).map_err(|_| 41)?;
     let io_pool_val = arena
@@ -511,7 +512,7 @@ fn test_qos_anti_starvation(map: &mut MemoryMap) -> Result<(), i32> {
     cfg.max_tasks = 32;
     cfg.pure_virtual_vruntime = true;
     cfg.default_shares = shares::BACKGROUND;
-    let exec = arena.carve_shard_executor(cfg).map_err(|_| 80)?;
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 80)?;
     let ctx = exec.ctx();
 
     let bg_group = ctx
@@ -633,7 +634,7 @@ fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
     cfg.max_tasks = 128;
     cfg.max_timers = 256;
     cfg.inline_slabs = InlineSlabConfig::new(96, 16, 16);
-    let exec = arena.carve_shard_executor(cfg).map_err(|_| 100)?;
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 100)?;
     let ctx = exec.ctx();
 
     // 1. `Gate` lifecycle: enter, close waits for guards, post-close rejects with GateClosedError.
@@ -851,7 +852,7 @@ fn test_wakers_debug_root_and_hard_crash(map: &mut MemoryMap) -> Result<(), i32>
 
     let mut arena = map.arena();
     let cfg = ShardConfig::new(ShardId::new(4), Seed::from_u64(0x5205));
-    let exec = arena.carve_shard_executor(cfg).map_err(|_| 140)?;
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 140)?;
     exec.set_remote_wake_notify(on_remote_wake, ptr::without_provenance(3));
     let ctx = exec.ctx();
 
@@ -893,17 +894,20 @@ fn test_wakers_debug_root_and_hard_crash(map: &mut MemoryMap) -> Result<(), i32>
     let _ = exec.poll_ready_tasks(8);
     // Inspect `h_sem`'s `TaskHeader` inside `ShardDebugHeader`!
     let mut saw_sem_wait = false;
-    for th in exec.task_headers_snapshot() {
-        if th.task_key_raw == h_sem.task_id().to_u64() {
-            check(th.state == TaskExecState::Waiting as u8, 147)?;
-            let wr = th.wait_reason();
-            check(
-                wr.kind == WaitKind::Semaphore as u8 && wr.primary_id == sem.id(),
-                148,
-            )?;
-            saw_sem_wait = true;
+    exec.with_task_headers(|headers| -> Result<(), i32> {
+        for th in headers {
+            if th.task_key_raw == h_sem.task_id().to_u64() {
+                check(th.state == TaskExecState::Waiting as u8, 147)?;
+                let wr = th.wait_reason();
+                check(
+                    wr.kind == WaitKind::Semaphore as u8 && wr.primary_id == sem.id(),
+                    148,
+                )?;
+                saw_sem_wait = true;
+            }
         }
-    }
+        Ok(())
+    })?;
     check(saw_sem_wait, 149)?;
 
     // Fire external `Waker` (`wake_by_ref` + `clone` + `wake` deduplication!).
@@ -996,7 +1000,7 @@ fn test_nursery_and_stationary_fifo_invariants(map: &mut MemoryMap) -> Result<()
     cfg.max_tasks = 256;
     cfg.inline_slabs = InlineSlabConfig::new(200, 32, 16);
     cfg.register_debug_root = false;
-    let exec = arena.carve_shard_executor(cfg).map_err(|_| 170)?;
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 170)?;
     let ctx = exec.ctx();
 
     // 1. Interleave `spawn_batch_with(8)` + single `spawn` + `spawn_batch_with(8)` -> exact FIFO `0..17`!
@@ -1078,6 +1082,326 @@ fn test_nursery_and_stationary_fifo_invariants(map: &mut MemoryMap) -> Result<()
     Ok(())
 }
 
+/// Adversarial Stopping Point #1 regression suite verifying:
+/// 1) `C1`: Waking `96` (`> 64`) external `Waker`s before a single drain loses zero wakeups,
+/// 2) `C3`: Re-entrant `ctx.spawn` inside `spawn_batch_with`'s `make_fut` + excess future drops on capacity overflow,
+/// 3) `C4`: `Waker` outliving hard crash + `Scratch` memory overwrite (`0xAA`) is 100% UAF-free, AND stale-generation `Waker` never spuriously polls a reused slot,
+/// 4) `H1`: Scoped sibling tasks completing in the fast-burst "all done" batch leave sibling `A` linked so `TaskScope::drop` cancels `A`,
+/// 5) `H2`: `> 2 * max_tasks` `spawn`+`cancel_task` tombstone storm in a single poll compacts cleanly without stranding tasks,
+/// 6) `H7`: `IoMultishot` delivers intermediate `CompletionFlags::MORE` items in exact FIFO order,
+/// 7) `M3` & `M7`: `SemaphorePermit::forget_permits` invalidates oversized queued waiters (`EINVAL`), and `LocalChannel` preserves strict FIFO under spurious wakes.
+fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
+    let mut arena = map.arena();
+    let woken_96 = Cell::new(0u32);
+    let waker_box: &[Cell<Option<core::task::Waker>>] =
+        arena.alloc_with(96, |_| Cell::new(None)).map_err(|_| 190)?;
+    let reentrant_children = Cell::new(0u32);
+    let spurious_polls = Cell::new(0u32);
+    let stale_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
+    let scope_a_dropped = Cell::new(0usize);
+    let tombstone_survivor = Cell::new(false);
+    let ms_received: &[Cell<u32>] = arena.alloc_with(8, |_| Cell::new(0u32)).map_err(|_| 190)?;
+    let ms_count = Cell::new(0usize);
+    let forget_big_res: Cell<Option<Errno>> = Cell::new(None);
+    let forget_small_ok = Cell::new(false);
+    let chan_fifo_first = Cell::new(0u32);
+    let second_waiter_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
+
+    let mut cfg = ShardConfig::new(ShardId::new(12), Seed::from_u64(0xA11_CE51));
+    cfg.max_tasks = 128;
+    cfg.inline_slabs = InlineSlabConfig::new(112, 8, 8);
+    cfg.register_debug_root = false;
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 191)?;
+    let ctx = exec.ctx();
+
+    // 1. C1: Wake 96 (> 64) tasks via external `Waker::wake()` before a single drain!
+    let woken_ref = &woken_96;
+    let n96 = ctx.spawn_batch_with(96, |i| async move {
+        let mut parked = false;
+        poll_fn(|cx| {
+            if parked {
+                woken_ref.set(woken_ref.get() + 1);
+                Poll::Ready(())
+            } else {
+                parked = true;
+                if let Some(slot) = waker_box.get(i) {
+                    slot.set(Some(cx.waker().clone()));
+                }
+                Poll::Pending
+            }
+        })
+        .await;
+    });
+    check(n96 == 96, 192)?;
+    let _ = exec.poll_ready_tasks(128);
+    check(woken_96.get() == 0, 193)?;
+    for slot in waker_box {
+        if let Some(w) = slot.take() {
+            w.wake();
+        }
+    }
+    let (_, done_96) = exec.poll_ready_tasks(256);
+    check(done_96 == 96 && woken_96.get() == 96, 194)?;
+
+    // 2. C3: Re-entrant `ctx.spawn` & `ctx.rand_u64` inside `spawn_batch_with`'s `make_fut`!
+    let rc_ref = &reentrant_children;
+    let n_outer = ctx.spawn_batch_with(8, |_| {
+        let _ = ctx.rand_u64();
+        if let Ok(h) = ctx.spawn(async move {
+            rc_ref.set(rc_ref.get() + 1);
+        }) {
+            h.detach();
+        }
+        async move {
+            rc_ref.set(rc_ref.get() + 10);
+        }
+    });
+    check(n_outer == 8, 195)?;
+    let (_, done_re) = exec.poll_ready_tasks(64);
+    check(done_re == 16 && reentrant_children.get() == 88, 196)?;
+
+    // 3. C4b: Generational `Waker` prevents spurious poll when slot is reused by a newer task!
+    let stale_ref = &stale_waker;
+    ctx.spawn(async move {
+        poll_fn(|cx| {
+            stale_ref.set(Some(cx.waker().clone()));
+            Poll::Ready(())
+        })
+        .await;
+    })
+    .map_err(|_| 197)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    let old_w = stale_waker.take().ok_or(198)?;
+
+    let sp_ref = &spurious_polls;
+    let h_new = ctx
+        .spawn(async move {
+            poll_fn(|_| {
+                sp_ref.set(sp_ref.get() + 1);
+                Poll::<()>::Pending
+            })
+            .await;
+        })
+        .map_err(|_| 199)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(spurious_polls.get() == 1, 200)?;
+    // Waking `old_w` from the dead generation MUST NOT wake `h_new`!
+    old_w.wake_by_ref();
+    old_w.wake();
+    let _ = exec.poll_ready_tasks(8);
+    check(spurious_polls.get() == 1, 201)?;
+    let _ = h_new.cancel();
+
+    // 4. H1: Scoped siblings `B` & `C` complete in fast-burst "all done" batch while sibling `A` stays live, then `scope` drops!
+    {
+        let scope = ctx.create_scope().map_err(|_| 202)?;
+        let scope_drop_ref = &scope_a_dropped;
+        scope
+            .spawn(async move {
+                let _guard = DropCounter(scope_drop_ref);
+                let _ = ctx.sleep(Duration::from_secs_saturating(60)).await;
+            })
+            .map_err(|_| 203)?
+            .detach();
+        // Poll `A` once so `A` parks on timer (`Waiting`).
+        let _ = exec.poll_ready_tasks(4);
+        check(scope.active_tasks() == 1 && scope_a_dropped.get() == 0, 204)?;
+
+        // Spawn siblings `B` and `C` which both finish immediately in one fast-burst "all done" batch!
+        scope.spawn(async {}).map_err(|_| 205)?.detach();
+        scope.spawn(async {}).map_err(|_| 206)?.detach();
+        let (_, done_bc) = exec.poll_ready_tasks(8);
+        check(done_bc == 2 && scope.active_tasks() == 1, 207)?;
+        // Dropping `scope` MUST still find and cancel `A`!
+    }
+    check(scope_a_dropped.get() == 1 && ctx.active_tasks() == 0, 208)?;
+
+    // 5. H2: Tombstone storm (`> 2 * max_tasks` = 400 spawn+cancel pairs in 1 poll) compacts ready ring cleanly!
+    let surv_ref = &tombstone_survivor;
+    ctx.spawn(async move {
+        for _ in 0..400 {
+            if let Ok(h) = ctx.spawn(async {}) {
+                let _ = h.cancel();
+            }
+        }
+        if let Ok(h_live) = ctx.spawn(async move {
+            surv_ref.set(true);
+        }) {
+            h_live.detach();
+        }
+    })
+    .map_err(|_| 209)?
+    .detach();
+    let _ = exec.poll_ready_tasks(32);
+    check(tombstone_survivor.get(), 210)?;
+
+    // 6. H7: `IoMultishot` delivers intermediate `MORE` CQEs in FIFO order + terminal CQE!
+    let listener = TcpListenerCap::from_raw(RawIoHandle::Virtual {
+        id: 88,
+        generation: 1,
+    });
+    let ms_cnt_ref = &ms_count;
+    ctx.spawn(async move {
+        let mut stream = ctx.submit_multishot(Submission::accept(&listener, true));
+        while let Some((res, flags)) = stream.next(None).await {
+            if let Ok(fd_num) = res {
+                let idx = ms_cnt_ref.get();
+                if let Some(slot) = ms_received.get(idx) {
+                    slot.set(fd_num);
+                    ms_cnt_ref.set(idx + 1);
+                }
+            }
+            if !flags.has_more() {
+                break;
+            }
+        }
+    })
+    .map_err(|_| 211)?
+    .detach();
+    let _ = exec.poll_ready_tasks(4);
+    let mut ms_key_opt = None;
+    let _ = exec.flush_staged_io(4, |v| {
+        ms_key_opt = Some(v.key);
+    });
+    let ms_key = ms_key_opt.ok_or(212)?;
+    let _ = exec.reap_completions(&[
+        Completion::for_key(ms_key, Ok(10), CompletionFlags::MORE),
+        Completion::for_key(ms_key, Ok(11), CompletionFlags::MORE),
+        Completion::for_key(ms_key, Ok(12), CompletionFlags::MORE),
+        Completion::for_key(ms_key, Ok(13), CompletionFlags::NONE),
+    ]);
+    let _ = exec.poll_ready_tasks(16);
+    check(
+        ms_count.get() == 4
+            && ms_received.first().map(Cell::get) == Some(10)
+            && ms_received.get(1).map(Cell::get) == Some(11)
+            && ms_received.get(2).map(Cell::get) == Some(12)
+            && ms_received.get(3).map(Cell::get) == Some(13),
+        213,
+    )?;
+
+    // 7. M3 & M7: `SemaphorePermit::forget_permits` invalidates oversized waiter (`EINVAL`) + `LocalChannel` spurious-wake FIFO!
+    let sem_f = arena.carve_semaphore(4, 8).map_err(|_| 214)?;
+    let p_hold = sem_f.try_acquire(3).ok_or(215)?; // 1 available, 3 held (total = 4)
+    let big_res_ref = &forget_big_res;
+    let small_ok_ref = &forget_small_ok;
+    ctx.spawn(async move {
+        big_res_ref.set(sem_f.acquire(ctx, 4, None).await.err());
+    })
+    .map_err(|_| 216)?
+    .detach();
+    ctx.spawn(async move {
+        if sem_f.acquire(ctx, 1, None).await.is_ok() {
+            small_ok_ref.set(true);
+        }
+    })
+    .map_err(|_| 217)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    check(
+        forget_big_res.get().is_none() && !forget_small_ok.get(),
+        218,
+    )?;
+    // Permanently forget `p_hold`'s 3 permits (`new_total == 1 < 4`): head waiter needing 4 fails
+    // immediately with `EINVAL`, and `drain_satisfiable_head` grants the 1 available permit to the second waiter!
+    p_hold.forget_permits();
+    let _ = exec.poll_ready_tasks(8);
+    check(
+        forget_big_res.get() == Some(Errno::EINVAL) && forget_small_ok.get(),
+        220,
+    )?;
+
+    let chan_f = arena.carve_local_channel::<u32>(2, 8).map_err(|_| 221)?;
+    let cf_ref = &chan_fifo_first;
+    let tail_waker_ref = &second_waiter_waker;
+    // Receiver 1 (head)
+    ctx.spawn(async move {
+        if let Ok(Some(v)) = chan_f.recv(ctx, None).await
+            && cf_ref.get() == 0
+        {
+            cf_ref.set(100 + v);
+        }
+    })
+    .map_err(|_| 222)?
+    .detach();
+    // Receiver 2 (tail — captures its waker so we can spuriously wake it before Receiver 1 runs!)
+    ctx.spawn(async move {
+        let mut captured = false;
+        let mut recv_fut = core::pin::pin!(chan_f.recv(ctx, None));
+        let out = poll_fn(|cx| {
+            if !captured {
+                captured = true;
+                tail_waker_ref.set(Some(cx.waker().clone()));
+            }
+            recv_fut.as_mut().poll(cx)
+        })
+        .await;
+        if let Ok(Some(v)) = out
+            && cf_ref.get() == 0
+        {
+            cf_ref.set(200 + v);
+        }
+    })
+    .map_err(|_| 223)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    // Push 1 item into `ring` WITHOUT notifying via `send`? Wait: `try_send` notifies Receiver 1 (head).
+    // Even if Receiver 2's external waker is fired FIRST and polled when Receiver 1 hasn't popped yet,
+    // Receiver 2 (`notified == false`) MUST NOT steal the item ahead of Receiver 1!
+    chan_f.try_send(7).map_err(|_| 224)?;
+    if let Some(w2) = second_waiter_waker.take() {
+        w2.wake();
+    }
+    let _ = exec.poll_ready_tasks(8);
+    check(chan_fifo_first.get() == 107, 225)?;
+    chan_f.close();
+    let _ = exec.poll_ready_tasks(8);
+
+    drop(exec);
+
+    // 8. C4a: `Waker` outliving `prepare_hard_crash_forget` + `Scratch` memory overwrite (`0xAA`) is 100% UAF-free!
+    let mut crash_scratch = arena
+        .carve_scratch(512 * 1024, Align::PAGE_4K)
+        .map_err(|_| 226)?;
+    let leaked_crash_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
+    {
+        let mut sc = crash_scratch.scope();
+        let mut c_cfg = ShardConfig::new(ShardId::new(9), Seed::from_u64(0x9999));
+        c_cfg.max_tasks = 16;
+        c_cfg.inline_slabs = InlineSlabConfig::new(8, 4, 4);
+        c_cfg.register_debug_root = false;
+        let mut c_exec = sc.carve_shard_executor(c_cfg).map_err(|_| 227)?;
+        let c_ctx = c_exec.ctx();
+        let lw_ref = &leaked_crash_waker;
+        c_ctx
+            .spawn(async move {
+                poll_fn(|cx| {
+                    lw_ref.set(Some(cx.waker().clone()));
+                    Poll::<()>::Pending
+                })
+                .await;
+            })
+            .map_err(|_| 228)?
+            .detach();
+        let _ = c_exec.poll_ready_tasks(4);
+        c_exec.prepare_hard_crash_forget();
+        core::mem::forget(c_exec);
+    }
+    // Overwrite the entire rewound scratch memory with `0xAA` to detonate any dangling arena pointer!
+    {
+        let mut sc2 = crash_scratch.scope();
+        let poison = sc2.alloc_with(256 * 1024, |_| 0xAAu8).map_err(|_| 229)?;
+        let _ = core::hint::black_box(poison);
+    }
+    let survivor_waker = leaked_crash_waker.take().ok_or(230)?;
+    let cloned_after_crash = survivor_waker.clone();
+    cloned_after_crash.wake_by_ref();
+    survivor_waker.wake();
+
+    Ok(())
+}
+
 #[cfg(not(miri))]
 #[inline(never)]
 #[allow(clippy::large_stack_arrays)]
@@ -1113,6 +1437,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
     test_sync_primitives_and_fuzz(&mut map)?;
     test_wakers_debug_root_and_hard_crash(&mut map)?;
     test_nursery_and_stationary_fifo_invariants(&mut map)?;
+    test_adversarial_sp1_gauntlet(&mut map)?;
 
     #[cfg(not(miri))]
     {

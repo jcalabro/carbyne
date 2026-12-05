@@ -26,9 +26,11 @@ enum WaiterState {
     Waiting { needed: u32 },
     Granted { permits: u32 },
     Closed,
+    Invalid,
 }
 
-struct SemWaiter {
+struct SemWaiter<'a> {
+    ctx: ShardCtx<'a>,
     state: WaiterState,
     waiter_task: Option<SlotKey>,
     ext_waker: Option<Waker>,
@@ -45,7 +47,7 @@ struct SemInner<'a> {
     head: Option<SlotKey>,
     tail: Option<SlotKey>,
     keys_by_slot: &'a mut [Option<SlotKey>],
-    waiters: SlotMap<'a, SemWaiter>,
+    waiters: SlotMap<'a, SemWaiter<'a>>,
 }
 
 /// `!Send` shard-local FIFO async semaphore (`0` atomics on acquire/release, strict permit conservation).
@@ -81,11 +83,21 @@ impl<'a> Semaphore<'a> {
         initial_permits: u32,
         max_waiters: u32,
     ) -> Result<Self, AllocError> {
+        Self::new_with_id_in(arena, next_sem_id(), initial_permits, max_waiters)
+    }
+
+    /// Carves a bounded `Semaphore` with an explicit deterministic `id` (e.g. `u64::from(ctx.alloc_sync_id())`).
+    pub fn new_with_id_in(
+        arena: &mut Arena<'a>,
+        id: u64,
+        initial_permits: u32,
+        max_waiters: u32,
+    ) -> Result<Self, AllocError> {
         let cap = max_waiters.max(1);
         {
             let mut probe = arena.checkpoint();
             let _ = probe.alloc_with(cap as usize, |_| None::<SlotKey>)?;
-            let _ = SlotMap::<SemWaiter>::new_in(&mut probe, cap)?;
+            let _ = SlotMap::<SemWaiter<'a>>::new_in(&mut probe, cap)?;
         }
 
         let keys_by_slot = arena.alloc_with(cap as usize, |_| None)?;
@@ -103,7 +115,7 @@ impl<'a> Semaphore<'a> {
         }))?;
 
         Ok(Self {
-            id: next_sem_id(),
+            id,
             inner,
             _not_send: PhantomData,
         })
@@ -184,7 +196,7 @@ impl<'a> Semaphore<'a> {
     }
 
     /// Closes the semaphore and wakes all pending waiters with `Err(Errno::ECANCELED)`.
-    pub fn close(&self, ctx: ShardCtx<'a>) {
+    pub fn close(&self, _ctx: ShardCtx<'a>) {
         loop {
             let woken = {
                 let mut b = self.inner.borrow_mut();
@@ -193,23 +205,22 @@ impl<'a> Semaphore<'a> {
                     break;
                 };
                 let _ = Self::unlink_waiter_locked(&mut b, hk);
-                if let Some(w) = b.waiters.get_mut(hk) {
+                b.waiters.get_mut(hk).map(|w| {
                     w.state = WaiterState::Closed;
-                    (w.waiter_task.take(), w.ext_waker.take())
-                } else {
-                    (None, None)
-                }
+                    (w.ctx, w.waiter_task.take(), w.ext_waker.take())
+                })
             };
-            if let Some(tk) = woken.0 {
-                let _ = ctx.wake_task_key(tk);
-            }
-            if let Some(ext) = woken.1 {
-                ext.wake();
+            if let Some((w_ctx, tk_opt, ext_opt)) = woken {
+                if let Some(tk) = tk_opt {
+                    let _ = w_ctx.wake_task_key(tk);
+                } else if let Some(ext) = ext_opt {
+                    ext.wake();
+                }
             }
         }
     }
 
-    fn release_permits(&self, count: u32, ctx_opt: Option<ShardCtx<'a>>) {
+    fn release_permits(&self, count: u32) {
         if count == 0 {
             return;
         }
@@ -217,10 +228,10 @@ impl<'a> Semaphore<'a> {
             let mut b = self.inner.borrow_mut();
             b.available = b.available.wrapping_add(count);
         }
-        self.drain_satisfiable_head(ctx_opt);
+        self.drain_satisfiable_head();
     }
 
-    fn drain_satisfiable_head(&self, ctx_opt: Option<ShardCtx<'a>>) {
+    fn drain_satisfiable_head(&self) {
         loop {
             let next_wake = {
                 let mut b = self.inner.borrow_mut();
@@ -234,23 +245,30 @@ impl<'a> Semaphore<'a> {
                     let _ = Self::unlink_waiter_locked(&mut b, hk);
                     continue;
                 };
-                if b.available < needed {
+                if needed > b.total_permits {
+                    let _ = Self::unlink_waiter_locked(&mut b, hk);
+                    b.waiters.get_mut(hk).map(|w| {
+                        w.state = WaiterState::Invalid;
+                        (w.ctx, w.waiter_task.take(), w.ext_waker.take())
+                    })
+                } else if b.available < needed {
                     break;
-                }
-                b.available = b.available.wrapping_sub(needed);
-                b.granted_pending = b.granted_pending.wrapping_add(needed);
-                let _ = Self::unlink_waiter_locked(&mut b, hk);
-                if let Some(w) = b.waiters.get_mut(hk) {
-                    w.state = WaiterState::Granted { permits: needed };
-                    (w.waiter_task.take(), w.ext_waker.take())
                 } else {
-                    (None, None)
+                    b.available = b.available.wrapping_sub(needed);
+                    b.granted_pending = b.granted_pending.wrapping_add(needed);
+                    let _ = Self::unlink_waiter_locked(&mut b, hk);
+                    b.waiters.get_mut(hk).map(|w| {
+                        w.state = WaiterState::Granted { permits: needed };
+                        (w.ctx, w.waiter_task.take(), w.ext_waker.take())
+                    })
                 }
             };
-            if let (Some(ctx), Some(tk)) = (ctx_opt, next_wake.0) {
-                let _ = ctx.wake_task_key(tk);
-            } else if let Some(ext) = next_wake.1 {
-                ext.wake();
+            if let Some((w_ctx, tk_opt, ext_opt)) = next_wake {
+                if let Some(tk) = tk_opt {
+                    let _ = w_ctx.wake_task_key(tk);
+                } else if let Some(ext) = ext_opt {
+                    ext.wake();
+                }
             }
         }
     }
@@ -348,9 +366,51 @@ impl SemaphorePermit<'_> {
     pub fn forget_permits(mut self) {
         let c = self.count;
         self.count = 0;
-        let mut b = self.sem.inner.borrow_mut();
-        b.active_permits = b.active_permits.wrapping_sub(c);
-        b.total_permits = b.total_permits.wrapping_sub(c);
+        let _ = self.ctx_opt;
+        let new_total = {
+            let mut b = self.sem.inner.borrow_mut();
+            b.active_permits = b.active_permits.wrapping_sub(c);
+            b.total_permits = b.total_permits.wrapping_sub(c);
+            b.total_permits
+        };
+        // Fail any queued waiter whose `needed > new_total` so it cannot block the queue forever!
+        loop {
+            let invalid_wake = {
+                let mut b = self.sem.inner.borrow_mut();
+                let mut cur = b.head;
+                let mut found = None;
+                while let Some(k) = cur {
+                    let next_idx = b.waiters.get(k).map_or(NONE_U32, |w| w.next_slot);
+                    if b.waiters.get(k).is_some_and(|w| {
+                        matches!(w.state, WaiterState::Waiting { needed } if needed > new_total)
+                    }) {
+                        found = Some(k);
+                        break;
+                    }
+                    cur = if next_idx == NONE_U32 {
+                        None
+                    } else {
+                        b.keys_by_slot.get(next_idx as usize).copied().flatten()
+                    };
+                }
+                let Some(bad_k) = found else {
+                    break;
+                };
+                let _ = Semaphore::unlink_waiter_locked(&mut b, bad_k);
+                b.waiters.get_mut(bad_k).map(|w| {
+                    w.state = WaiterState::Invalid;
+                    (w.ctx, w.waiter_task.take(), w.ext_waker.take())
+                })
+            };
+            if let Some((w_ctx, tk_opt, ext_opt)) = invalid_wake {
+                if let Some(tk) = tk_opt {
+                    let _ = w_ctx.wake_task_key(tk);
+                } else if let Some(ext) = ext_opt {
+                    ext.wake();
+                }
+            }
+        }
+        self.sem.drain_satisfiable_head();
     }
 }
 
@@ -362,7 +422,7 @@ impl Drop for SemaphorePermit<'_> {
                 let mut b = self.sem.inner.borrow_mut();
                 b.active_permits = b.active_permits.wrapping_sub(self.count);
             }
-            self.sem.release_permits(self.count, self.ctx_opt);
+            self.sem.release_permits(self.count);
         }
     }
 }
@@ -442,6 +502,21 @@ impl<'a> SemaphoreAcquire<'a> {
                 }
                 Some(Poll::Ready(Err(Errno::ECANCELED)))
             }
+            Some(WaiterState::Invalid) => {
+                {
+                    let mut b = self.sem.inner.borrow_mut();
+                    let _ = b.waiters.remove(wk);
+                    if let Some(ks) = b.keys_by_slot.get_mut(wk.index() as usize) {
+                        *ks = None;
+                    }
+                }
+                self.waiter_key = None;
+                self.done = true;
+                if let Some(tok) = self.timer_token.take() {
+                    self.ctx.cancel_timer(tok);
+                }
+                Some(Poll::Ready(Err(Errno::EINVAL)))
+            }
             Some(WaiterState::Waiting { .. }) => {
                 if let Some(dl) = self.deadline {
                     if self.check_deadline_expired(dl) {
@@ -508,6 +583,7 @@ impl<'a> SemaphoreAcquire<'a> {
 
             let cur_tk = self.ctx.current_task_key();
             let Ok(wk) = b.waiters.try_insert(SemWaiter {
+                ctx: self.ctx,
                 state: WaiterState::Waiting { needed: self.count },
                 waiter_task: cur_tk,
                 ext_waker: Some(cx.waker().clone()),
@@ -567,9 +643,9 @@ impl<'a> SemaphoreAcquire<'a> {
             was_head
         };
         if refund > 0 {
-            self.sem.release_permits(refund, Some(self.ctx));
+            self.sem.release_permits(refund);
         } else if unlinked_head {
-            self.sem.drain_satisfiable_head(Some(self.ctx));
+            self.sem.drain_satisfiable_head();
         }
     }
 }

@@ -158,7 +158,8 @@ impl<'a, V> SlotMap<'a, V> {
     #[must_use]
     #[inline]
     pub const fn remaining(&self) -> u32 {
-        self.capacity().wrapping_sub(self.len)
+        self.free_top
+            .wrapping_add(self.capacity().wrapping_sub(self.bump_next))
     }
 
     #[must_use]
@@ -170,7 +171,7 @@ impl<'a, V> SlotMap<'a, V> {
     #[must_use]
     #[inline]
     pub const fn is_full(&self) -> bool {
-        self.len == self.capacity()
+        self.remaining() == 0
     }
 
     #[must_use]
@@ -191,7 +192,7 @@ impl<'a, V> SlotMap<'a, V> {
     #[inline]
     #[allow(unsafe_code)]
     pub fn try_insert(&mut self, value: V) -> Result<SlotKey, FullError<V>> {
-        if self.len == self.capacity() {
+        if self.is_full() {
             return Err(FullError(value));
         }
 
@@ -540,12 +541,14 @@ impl<'a, V> SlotMap<'a, V> {
         let val = unsafe { ptr::read(val_ptr.cast::<V>()) };
         Self::poison_value(val_ptr);
 
-        let top = self.free_top as usize;
-        // SAFETY: `self.free_top < self.free_stack.len()` because at most `capacity` slots exist.
-        let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
-        // SAFETY: `free_ptr` is valid within `self.free_stack`.
-        let _ = unsafe { (*free_ptr).write(idx) };
-        self.free_top = self.free_top.wrapping_add(1);
+        if next_gen != 0 {
+            let top = self.free_top as usize;
+            // SAFETY: `self.free_top < self.free_stack.len()` because at most `capacity` slots exist.
+            let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
+            // SAFETY: `free_ptr` is valid within `self.free_stack`.
+            let _ = unsafe { (*free_ptr).write(idx) };
+            self.free_top = self.free_top.wrapping_add(1);
+        }
         self.len = self.len.wrapping_sub(1);
 
         Some(val)
@@ -580,20 +583,23 @@ impl<'a, V> SlotMap<'a, V> {
                 // SAFETY: `gens[0..bump_next]` are initialized.
                 let cur_gen = unsafe { *gen_ptr };
                 if cur_gen == key.generation.get() {
+                    let next_gen = cur_gen.wrapping_add(1);
                     // SAFETY: `gen_ptr` is valid within `self.gens`.
                     unsafe {
-                        *gen_ptr = cur_gen.wrapping_add(1);
+                        *gen_ptr = next_gen;
                     }
                     // SAFETY: `idx < bump_next <= self.values.len()`.
                     let val_ptr = unsafe { vals_base.add(idx as usize) };
                     Self::poison_value(val_ptr);
-                    // SAFETY: `top < self.free_stack.len()` because at most `capacity` live slots exist.
-                    let free_ptr = unsafe { free_base.add(top) };
-                    // SAFETY: `free_ptr` is valid within `self.free_stack`.
-                    unsafe {
-                        *free_ptr = idx;
+                    if next_gen != 0 {
+                        // SAFETY: `top < self.free_stack.len()` because at most `capacity` live slots exist.
+                        let free_ptr = unsafe { free_base.add(top) };
+                        // SAFETY: `free_ptr` is valid within `self.free_stack`.
+                        unsafe {
+                            *free_ptr = idx;
+                        }
+                        top = top.wrapping_add(1);
                     }
-                    top = top.wrapping_add(1);
                     removed = removed.wrapping_add(1);
                 }
             }
@@ -643,22 +649,25 @@ impl<'a, V> SlotMap<'a, V> {
                 // SAFETY: `gens[0..bump_next]` are initialized.
                 let cur_gen = unsafe { *gen_ptr };
                 if cur_gen == key.generation.get() {
+                    let next_gen = cur_gen.wrapping_add(1);
                     // SAFETY: `gen_ptr` is valid within `self.gens`.
                     unsafe {
-                        *gen_ptr = cur_gen.wrapping_add(1);
+                        *gen_ptr = next_gen;
                     }
                     // SAFETY: `idx < bump_next <= self.values.len()`.
                     let val_ptr = unsafe { vals_base.add(idx as usize) };
                     // SAFETY: `cur_gen == key.generation` proved `values[idx]` was live.
                     let val = unsafe { ptr::read(val_ptr.cast::<V>()) };
                     Self::poison_value(val_ptr);
-                    // SAFETY: `top < self.free_stack.len()`.
-                    let free_ptr = unsafe { free_base.add(top) };
-                    // SAFETY: `free_ptr` is valid within `self.free_stack`.
-                    unsafe {
-                        *free_ptr = idx;
+                    if next_gen != 0 {
+                        // SAFETY: `top < self.free_stack.len()`.
+                        let free_ptr = unsafe { free_base.add(top) };
+                        // SAFETY: `free_ptr` is valid within `self.free_stack`.
+                        unsafe {
+                            *free_ptr = idx;
+                        }
+                        top = top.wrapping_add(1);
                     }
-                    top = top.wrapping_add(1);
                     removed = removed.wrapping_add(1);
                     on_removed(key, val);
                 }
@@ -719,22 +728,25 @@ impl<'a, V> SlotMap<'a, V> {
                 // SAFETY: `gens[0..bump_next]` are initialized.
                 let cur_gen = unsafe { *gen_ptr };
                 if cur_gen == key_gen {
+                    let next_gen = cur_gen.wrapping_add(1);
                     // SAFETY: `gen_ptr` is valid within `self.gens`.
                     unsafe {
-                        *gen_ptr = cur_gen.wrapping_add(1);
+                        *gen_ptr = next_gen;
                     }
                     // SAFETY: `idx < bump_next <= self.values.len()`.
                     let val_ptr = unsafe { vals_base.add(idx as usize) };
                     // SAFETY: `cur_gen == key_gen` (odd live generation) proved `values[idx]` was live.
                     let val = unsafe { ptr::read(val_ptr.cast::<V>()) };
                     Self::poison_value(val_ptr);
-                    // SAFETY: `top < self.free_stack.len()`.
-                    let free_ptr = unsafe { free_base.add(top) };
-                    // SAFETY: `free_ptr` is valid within `self.free_stack`.
-                    unsafe {
-                        *free_ptr = idx;
+                    if next_gen != 0 {
+                        // SAFETY: `top < self.free_stack.len()`.
+                        let free_ptr = unsafe { free_base.add(top) };
+                        // SAFETY: `free_ptr` is valid within `self.free_stack`.
+                        unsafe {
+                            *free_ptr = idx;
+                        }
+                        top = top.wrapping_add(1);
                     }
-                    top = top.wrapping_add(1);
                     removed = removed.wrapping_add(1);
                     on_removed(val);
                 }
@@ -776,12 +788,14 @@ impl<'a, V> SlotMap<'a, V> {
         let val = unsafe { ptr::read(val_ptr.cast::<V>()) };
         Self::poison_value(val_ptr);
 
-        let top = self.free_top as usize;
-        // SAFETY: `self.free_top < self.free_stack.len()` because at most `capacity` slots exist.
-        let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
-        // SAFETY: `free_ptr` is valid within `self.free_stack`.
-        let _ = unsafe { (*free_ptr).write(idx) };
-        self.free_top = self.free_top.wrapping_add(1);
+        if next_gen != 0 {
+            let top = self.free_top as usize;
+            // SAFETY: `self.free_top < self.free_stack.len()` because at most `capacity` slots exist.
+            let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
+            // SAFETY: `free_ptr` is valid within `self.free_stack`.
+            let _ = unsafe { (*free_ptr).write(idx) };
+            self.free_top = self.free_top.wrapping_add(1);
+        }
         self.len = self.len.wrapping_sub(1);
 
         Some(val)
@@ -840,20 +854,23 @@ impl<'a, V> SlotMap<'a, V> {
                     // SAFETY: `cur_gen == key.generation` (odd) proves `val_ptr` is initialized.
                     let should_remove = pred(unsafe { &*val_ptr.cast::<V>() });
                     if should_remove {
+                        let next_gen = cur_gen.wrapping_add(1);
                         // SAFETY: `gen_ptr` is valid within `self.gens`.
                         unsafe {
-                            *gen_ptr = cur_gen.wrapping_add(1);
+                            *gen_ptr = next_gen;
                         }
                         // SAFETY: `val_ptr` was live; move ownership out before poisoning.
                         let val = unsafe { ptr::read(val_ptr.cast::<V>()) };
                         Self::poison_value(val_ptr);
-                        // SAFETY: `guard.top < free_stack.len()` because at most `capacity` live slots exist.
-                        let free_ptr = unsafe { free_base.add(guard.top) };
-                        // SAFETY: `free_ptr` is valid within `self.free_stack`.
-                        unsafe {
-                            *free_ptr = idx;
+                        if next_gen != 0 {
+                            // SAFETY: `guard.top < free_stack.len()` because at most `capacity` live slots exist.
+                            let free_ptr = unsafe { free_base.add(guard.top) };
+                            // SAFETY: `free_ptr` is valid within `self.free_stack`.
+                            unsafe {
+                                *free_ptr = idx;
+                            }
+                            guard.top = guard.top.wrapping_add(1);
                         }
-                        guard.top = guard.top.wrapping_add(1);
                         guard.removed = guard.removed.wrapping_add(1);
                         on_removed(i, key, val);
                     }
@@ -881,14 +898,17 @@ impl<'a, V> SlotMap<'a, V> {
             if (g & 1) != 0 {
                 // Update generation, `free_stack`, and `len` prior to `drop_in_place` so an
                 // unwinding destructor cannot double-drop or leave `self` inconsistent.
+                let next_g = g.wrapping_add(1);
                 // SAFETY: `gen_ptr` is valid within `self.gens`.
-                let _ = unsafe { (*gen_ptr).write(g.wrapping_add(1)) };
-                let top = self.free_top as usize;
-                // SAFETY: `top < self.free_stack.len()`.
-                let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
-                // SAFETY: `free_ptr` is valid within `self.free_stack`.
-                let _ = unsafe { (*free_ptr).write(i as u32) };
-                self.free_top = self.free_top.wrapping_add(1);
+                let _ = unsafe { (*gen_ptr).write(next_g) };
+                if next_g != 0 {
+                    let top = self.free_top as usize;
+                    // SAFETY: `top < self.free_stack.len()`.
+                    let free_ptr = unsafe { self.free_stack.as_mut_ptr().add(top) };
+                    // SAFETY: `free_ptr` is valid within `self.free_stack`.
+                    let _ = unsafe { (*free_ptr).write(i as u32) };
+                    self.free_top = self.free_top.wrapping_add(1);
+                }
                 self.len = self.len.wrapping_sub(1);
 
                 // SAFETY: `i < high <= self.values.len()`.

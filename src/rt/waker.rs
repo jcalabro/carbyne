@@ -1,150 +1,499 @@
 use core::cell::UnsafeCell;
-use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, RawWaker, RawWakerVTable, Waker};
 
 use crate::alloc::{AllocError, Arena};
 
+/// Maximum concurrent live shards/sim-executors registered for external `core::task::Waker` dispatch.
+#[cfg(target_pointer_width = "64")]
+pub const MAX_WAKER_SHARDS: usize = 512;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_WAKER_SHARDS: usize = 64;
+
+/// Maximum `max_tasks` per shard representable in packed strict-provenance `RawWaker` words.
+#[cfg(target_pointer_width = "64")]
+pub const MAX_WAKER_SLOTS_PER_SHARD: u32 = 65_535;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_WAKER_SLOTS_PER_SHARD: u32 = 4_095;
+
+#[cfg(target_pointer_width = "64")]
+const MAX_EPOCH: u32 = 0x00FF_FFFF;
+#[cfg(target_pointer_width = "32")]
+const MAX_EPOCH: u32 = 0x0000_00FF;
+
+const ALIVE_BIT: usize = 1;
+const READER_STRIDE: usize = 2;
+const SLOT_TAG_MASK: u32 = 0x0000_FFFF;
+const SLOT_WOKEN_BIT: u32 = 0x0001_0000;
+
 /// Optional cross-thread wakeup hook invoked when an external `Waker::wake()` fires on a sleeping shard.
 pub type RemoteWakeNotifyFn = fn(*const ());
 
-/// Shared header for a shard's arena-carved [`WakerSlot`] table.
+/// Type-erased target stored in [`WAKER_REGISTRY`] while a shard is live.
 #[repr(C)]
 pub(crate) struct WakerPage<'a> {
     remote_words: &'a [AtomicU64],
+    slot_state: &'a [AtomicU32],
     has_pending: AtomicBool,
+    ever_used: AtomicBool,
     has_notify: AtomicBool,
     notify: UnsafeCell<Option<(RemoteWakeNotifyFn, *const ())>>,
 }
 
-// SAFETY: `WakerPage` uses only `AtomicU64` and `AtomicBool` across threads; `notify_ctx` is only
-// set by thread-safe Phase 6 `SmpMesh` / reactor wakeup hooks.
+// SAFETY: `WakerPage` uses atomics across threads; `notify` is guarded by `has_notify` `Release`/`Acquire`.
 #[allow(unsafe_code)]
 unsafe impl Send for WakerPage<'_> {}
-// SAFETY: Shared references perform only atomic bitset operations.
+// SAFETY: Shared references perform only atomic operations.
 #[allow(unsafe_code)]
 unsafe impl Sync for WakerPage<'_> {}
 
-impl WakerPage<'_> {
-    #[inline]
-    pub(crate) fn has_pending(&self) -> bool {
-        self.has_pending.load(Ordering::Acquire)
+struct RegistrySlot {
+    readers_alive: AtomicUsize,
+    epoch: AtomicU32,
+    claimed: AtomicBool,
+    page: AtomicPtr<WakerPage<'static>>,
+}
+
+impl RegistrySlot {
+    const fn new() -> Self {
+        Self {
+            readers_alive: AtomicUsize::new(0),
+            epoch: AtomicU32::new(0),
+            claimed: AtomicBool::new(false),
+            page: AtomicPtr::new(ptr::null_mut()),
+        }
     }
 }
 
-/// 16-byte arena-pinned waker descriptor (`1` per task slot in the shard).
-///
-/// Passing `&waker_slots[idx]` as `RawWaker::data` preserves full Miri strict provenance without
-/// integer-to-pointer casts, makes `Waker::clone` and `Waker::drop` **zero-atomic no-ops**, and
-/// keeps cross-thread `Waker: Send + Sync` 100% sound via `WakerPage`'s atomic bitset.
-#[repr(C)]
-pub(crate) struct WakerSlot {
-    page: NonNull<WakerPage<'static>>,
-    slot_index: u32,
-    _pad: u32,
+struct WakerRegistry {
+    next_hint: AtomicUsize,
+    slots: [RegistrySlot; MAX_WAKER_SHARDS],
 }
 
-// SAFETY: `WakerSlot` is immutable after arena initialization and delegates to `Sync` `WakerPage`.
-#[allow(unsafe_code)]
-unsafe impl Send for WakerSlot {}
-// SAFETY: `WakerSlot` is immutable after arena initialization.
-#[allow(unsafe_code)]
-unsafe impl Sync for WakerSlot {}
+static WAKER_REGISTRY: WakerRegistry = WakerRegistry {
+    next_hint: AtomicUsize::new(0),
+    slots: [const { RegistrySlot::new() }; MAX_WAKER_SHARDS],
+};
+
+impl WakerRegistry {
+    fn register(&self, page: NonNull<WakerPage<'static>>) -> Option<(u16, u32)> {
+        let start = self.next_hint.fetch_add(1, Ordering::Relaxed);
+        for off in 0..MAX_WAKER_SHARDS {
+            let idx = start.wrapping_add(off) & (MAX_WAKER_SHARDS - 1);
+            let Some(slot) = self.slots.get(idx) else {
+                continue;
+            };
+            if slot
+                .claimed
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                let prev_epoch = slot.epoch.load(Ordering::Relaxed);
+                if prev_epoch >= MAX_EPOCH {
+                    // Permanently retired slot; leave `claimed == true` so epoch never wraps.
+                    continue;
+                }
+                let next_epoch = prev_epoch.wrapping_add(1);
+                slot.epoch.store(next_epoch, Ordering::Relaxed);
+                slot.page.store(page.as_ptr(), Ordering::Release);
+                slot.readers_alive.store(ALIVE_BIT, Ordering::Release);
+                #[allow(clippy::cast_possible_truncation)]
+                return Some((idx as u16, next_epoch));
+            }
+        }
+        None
+    }
+
+    fn unregister(&self, reg_idx: u16) {
+        let Some(slot) = self.slots.get(reg_idx as usize) else {
+            return;
+        };
+        let prev = slot.readers_alive.fetch_and(!ALIVE_BIT, Ordering::AcqRel);
+        if (prev & ALIVE_BIT) == 0 {
+            return;
+        }
+        // Wait for any in-flight `waker_wake_by_ref` / `waker_clone` readers to exit before freeing `'a`.
+        while (slot.readers_alive.load(Ordering::Acquire) & !ALIVE_BIT) != 0 {
+            core::hint::spin_loop();
+        }
+        slot.page.store(ptr::null_mut(), Ordering::Release);
+        if slot.epoch.load(Ordering::Relaxed) < MAX_EPOCH {
+            slot.claimed.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    fn with_pinned_page<R, F: FnOnce(&WakerPage<'static>) -> R>(
+        &self,
+        reg_idx: usize,
+        expected_epoch: u32,
+        f: F,
+    ) -> Option<R> {
+        let slot = self.slots.get(reg_idx)?;
+        let prev = slot
+            .readers_alive
+            .fetch_add(READER_STRIDE, Ordering::Acquire);
+        if (prev & ALIVE_BIT) == 0 {
+            let _ = slot
+                .readers_alive
+                .fetch_sub(READER_STRIDE, Ordering::Release);
+            return None;
+        }
+        if slot.epoch.load(Ordering::Acquire) != expected_epoch {
+            let _ = slot
+                .readers_alive
+                .fetch_sub(READER_STRIDE, Ordering::Release);
+            return None;
+        }
+        let ptr = slot.page.load(Ordering::Acquire);
+        let out = if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ALIVE_BIT` was set for `expected_epoch` while `readers_alive >= READER_STRIDE`,
+            // which blocks `unregister` from releasing the shard `Arena` until `fetch_sub` below.
+            Some(f(unsafe { &*ptr }))
+        };
+        let _ = slot
+            .readers_alive
+            .fetch_sub(READER_STRIDE, Ordering::Release);
+        out
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+const fn pack_waker_word(reg_idx: u16, epoch: u32, slot_idx: u16, gen_odd_or_zero: u16) -> usize {
+    let gen_tag = if gen_odd_or_zero == 0 {
+        0usize
+    } else {
+        (((gen_odd_or_zero >> 1) & 0x3FFF) as usize).wrapping_add(1)
+    };
+    (reg_idx as usize)
+        | ((slot_idx as usize) << 9)
+        | (gen_tag << 25)
+        | (((epoch & MAX_EPOCH) as usize) << 40)
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn unpack_waker_word(word: usize) -> (usize, u32, usize, u16) {
+    let reg_idx = word & 0x1FF;
+    let slot_idx = (word >> 9) & 0xFFFF;
+    let gen_tag = ((word >> 25) & 0x7FFF) as u16;
+    let epoch = ((word >> 40) & 0x00FF_FFFF) as u32;
+    (reg_idx, epoch, slot_idx, gen_tag)
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn encode_slot_gen_tag(gen_u32: u32) -> u16 {
+    (((gen_u32 as u16) >> 1) & 0x3FFF).wrapping_add(1)
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+const fn pack_waker_word(reg_idx: u16, epoch: u32, slot_idx: u16, gen_odd_or_zero: u16) -> usize {
+    let gen_tag = if gen_odd_or_zero == 0 {
+        0usize
+    } else {
+        (((gen_odd_or_zero >> 1) & 0x1F) as usize).wrapping_add(1)
+    };
+    ((reg_idx as usize) & 0x3F)
+        | (((slot_idx as usize) & 0xFFF) << 6)
+        | (gen_tag << 18)
+        | (((epoch & MAX_EPOCH) as usize) << 24)
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+const fn unpack_waker_word(word: usize) -> (usize, u32, usize, u16) {
+    let reg_idx = word & 0x3F;
+    let slot_idx = (word >> 6) & 0xFFF;
+    let gen_tag = ((word >> 18) & 0x3F) as u16;
+    let epoch = ((word >> 24) & 0xFF) as u32;
+    (reg_idx, epoch, slot_idx, gen_tag)
+}
+
+#[cfg(target_pointer_width = "32")]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn encode_slot_gen_tag(gen_u32: u32) -> u16 {
+    (((gen_u32 as u16) >> 1) & 0x1F).wrapping_add(1)
+}
 
 static SHARD_WAKER_VTABLE: RawWakerVTable =
     RawWakerVTable::new(waker_clone, waker_wake, waker_wake_by_ref, waker_drop);
 
-#[allow(unsafe_code)]
-unsafe fn waker_clone(data: *const ()) -> RawWaker {
-    RawWaker::new(data, &SHARD_WAKER_VTABLE)
-}
-
-#[allow(unsafe_code)]
-unsafe fn waker_wake(data: *const ()) {
-    // SAFETY: `data` was created from a valid `&WakerSlot` in `WakerTable`.
-    unsafe {
-        waker_wake_by_ref(data);
+fn waker_clone(data: *const ()) -> RawWaker {
+    let word = data.addr();
+    let (reg_idx, epoch, slot_idx, gen_tag) = unpack_waker_word(word);
+    if gen_tag != 0 {
+        return RawWaker::new(data, &SHARD_WAKER_VTABLE);
     }
+    // Cloning from `&Context::waker()` (`gen_tag == 0`) snapshots the live task's generation tag
+    // so the cloned `Waker` can never spuriously wake a future task that reuses `slot_idx`.
+    let snapped = WAKER_REGISTRY
+        .with_pinned_page(reg_idx, epoch, |page| {
+            if !page.ever_used.load(Ordering::Relaxed) {
+                page.ever_used.store(true, Ordering::Release);
+            }
+            page.slot_state
+                .get(slot_idx)
+                .map_or(0, |s| (s.load(Ordering::Acquire) & SLOT_TAG_MASK) as u16)
+        })
+        .unwrap_or(0);
+    #[allow(clippy::cast_possible_truncation)]
+    let new_word = if snapped == 0 {
+        // Mark with dead sentinel epoch `0` so waking after retirement is a guaranteed no-op.
+        pack_waker_word(reg_idx as u16, 0, slot_idx as u16, 0)
+    } else {
+        let odd_gen = (snapped.wrapping_sub(1) << 1) | 1;
+        pack_waker_word(reg_idx as u16, epoch, slot_idx as u16, odd_gen)
+    };
+    RawWaker::new(ptr::without_provenance(new_word), &SHARD_WAKER_VTABLE)
 }
 
-#[allow(unsafe_code)]
-unsafe fn waker_wake_by_ref(data: *const ()) {
-    // SAFETY: `data` points to an initialized `WakerSlot` valid for the shard's lifetime.
-    let slot = unsafe { &*data.cast::<WakerSlot>() };
-    // SAFETY: `slot.page` points to the owning `WakerPage` in the same shard `Arena`.
-    let page = unsafe { slot.page.as_ref() };
-    let idx = slot.slot_index as usize;
-    let wi = idx >> 6;
-    let bit = 1u64 << (idx & 63);
-    if let Some(word) = page.remote_words.get(wi) {
-        let prev = word.fetch_or(bit, Ordering::Release);
-        if (prev & bit) == 0 {
+fn waker_wake(data: *const ()) {
+    waker_wake_by_ref(data);
+}
+
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+fn waker_wake_by_ref(data: *const ()) {
+    let word = data.addr();
+    let (reg_idx, epoch, slot_idx, gen_tag) = unpack_waker_word(word);
+    if epoch == 0 {
+        return;
+    }
+    let _ = WAKER_REGISTRY.with_pinned_page(reg_idx, epoch, |page| {
+        if !page.ever_used.load(Ordering::Relaxed) {
+            page.ever_used.store(true, Ordering::Release);
+        }
+        let Some(state_cell) = page.slot_state.get(slot_idx) else {
+            return;
+        };
+        let mut s = state_cell.load(Ordering::Relaxed);
+        loop {
+            let cur_tag = (s & SLOT_TAG_MASK) as u16;
+            if cur_tag == 0 || (gen_tag != 0 && cur_tag != gen_tag) {
+                return;
+            }
+            if (s & SLOT_WOKEN_BIT) != 0 {
+                return;
+            }
+            match state_cell.compare_exchange_weak(
+                s,
+                s | SLOT_WOKEN_BIT,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => s = actual,
+            }
+        }
+        let wi = slot_idx >> 6;
+        let bit = 1u64 << (slot_idx & 63);
+        if let Some(w_cell) = page.remote_words.get(wi) {
+            let prev = w_cell.fetch_or(bit, Ordering::Release);
             page.has_pending.store(true, Ordering::Release);
-            if page.has_notify.load(Ordering::Acquire) {
-                // SAFETY: `notify` is written once during shard setup before `has_notify` is published
-                // with `Ordering::Release`, synchronizing with the `Acquire` load above.
+            if (prev & bit) == 0 && page.has_notify.load(Ordering::Acquire) {
+                // SAFETY: `notify` is initialized before `has_notify` is published with `Release`.
                 let hook = unsafe { *page.notify.get() };
                 if let Some((notify, ctx)) = hook {
                     notify(ctx);
                 }
             }
         }
-    }
+    });
 }
 
 const fn waker_drop(_data: *const ()) {}
+
+impl WakerPage<'_> {
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn ever_used(&self) -> bool {
+        self.ever_used.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bind_task_slot(&self, slot_idx: u32, generation: u32) {
+        if let Some(s) = self.slot_state.get(slot_idx as usize) {
+            s.store(
+                u32::from(encode_slot_gen_tag(generation)),
+                Ordering::Release,
+            );
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_task_slot(&self, slot_idx: u32) {
+        if let Some(s) = self.slot_state.get(slot_idx as usize) {
+            s.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn take_valid_woken(&self, slot_idx: u32) -> bool {
+        self.slot_state.get(slot_idx as usize).is_some_and(|s| {
+            (s.fetch_and(!SLOT_WOKEN_BIT, Ordering::Acquire) & SLOT_WOKEN_BIT) != 0
+        })
+    }
+
+    /// Drains up to `out.len()` woken slot indices without losing any remaining set bits!
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn drain_woken_batch(&self, out: &mut [u32]) -> usize {
+        if out.is_empty() || !self.has_pending.swap(false, Ordering::Acquire) {
+            return 0;
+        }
+        let cap = out.len();
+        let mut count = 0usize;
+        let mut more_remain = false;
+
+        for (wi, word) in self.remote_words.iter().enumerate() {
+            if count >= cap {
+                if word.load(Ordering::Relaxed) != 0 {
+                    more_remain = true;
+                    break;
+                }
+                continue;
+            }
+            let cur = word.load(Ordering::Relaxed);
+            if cur == 0 {
+                continue;
+            }
+            let rem_cap = cap.wrapping_sub(count);
+            let base = (wi << 6) as u32;
+            if (cur.count_ones() as usize) <= rem_cap {
+                let mut bits = word.swap(0, Ordering::Acquire);
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    let slot_idx = base | tz;
+                    if count < cap {
+                        if self.take_valid_woken(slot_idx)
+                            && let Some(dst) = out.get_mut(count)
+                        {
+                            *dst = slot_idx;
+                            count = count.wrapping_add(1);
+                        }
+                    } else {
+                        // Concurrent bit arrived between `count_ones` and `swap(0)`: re-set remaining bits!
+                        let _ = word.fetch_or(bits, Ordering::Release);
+                        more_remain = true;
+                        break;
+                    }
+                    bits &= bits - 1;
+                }
+            } else {
+                let mut mask_to_clear = 0u64;
+                let mut scan = cur;
+                while scan != 0 && count < cap {
+                    let tz = scan.trailing_zeros();
+                    let bit = 1u64 << tz;
+                    scan &= !bit;
+                    mask_to_clear |= bit;
+                    let slot_idx = base | tz;
+                    if self.take_valid_woken(slot_idx)
+                        && let Some(dst) = out.get_mut(count)
+                    {
+                        *dst = slot_idx;
+                        count = count.wrapping_add(1);
+                    }
+                }
+                let prev = word.fetch_and(!mask_to_clear, Ordering::Acquire);
+                if (prev & !mask_to_clear) != 0 {
+                    more_remain = true;
+                }
+            }
+        }
+
+        if more_remain {
+            self.has_pending.store(true, Ordering::Release);
+        }
+        count
+    }
+}
 
 /// Arena-allocated table of zero-refcount [`Waker`] and [`Context`] slots for a shard executor.
 pub(crate) struct WakerTable<'a> {
     page: &'a WakerPage<'a>,
     wakers: &'a [Waker],
     contexts: &'a [UnsafeCell<Context<'a>>],
+    reg_idx: u16,
+    registered: bool,
 }
 
 impl<'a> WakerTable<'a> {
     #[allow(unsafe_code, clippy::cast_possible_truncation)]
     pub(crate) fn new_in(arena: &mut Arena<'a>, max_tasks: u32) -> Result<Self, AllocError> {
+        if max_tasks > MAX_WAKER_SLOTS_PER_SHARD {
+            return Err(AllocError::LayoutOverflow);
+        }
         let cap = max_tasks as usize;
         let word_count = cap.div_ceil(64);
 
         {
             let mut probe = arena.checkpoint();
             let _ = probe.alloc_with(word_count, |_| AtomicU64::new(0))?;
+            let _ = probe.alloc_with(cap, |_| AtomicU32::new(0))?;
             let _ = probe.alloc_val(WakerPage {
                 remote_words: &[],
+                slot_state: &[],
                 has_pending: AtomicBool::new(false),
+                ever_used: AtomicBool::new(false),
                 has_notify: AtomicBool::new(false),
                 notify: UnsafeCell::new(None),
             })?;
-            let _ = probe.alloc_uninit::<WakerSlot>(cap)?;
             let _ = probe.alloc_uninit::<Waker>(cap)?;
             let _ = probe.alloc_uninit::<UnsafeCell<Context<'a>>>(cap)?;
         }
 
         let remote_words: &'a [AtomicU64] = arena.alloc_with(word_count, |_| AtomicU64::new(0))?;
+        let slot_state: &'a [AtomicU32] = arena.alloc_with(cap, |_| AtomicU32::new(0))?;
         let page: &'a WakerPage<'a> = arena.alloc_val(WakerPage {
             remote_words,
+            slot_state,
             has_pending: AtomicBool::new(false),
+            ever_used: AtomicBool::new(false),
             has_notify: AtomicBool::new(false),
             notify: UnsafeCell::new(None),
         })?;
         let page_nn: NonNull<WakerPage<'static>> = NonNull::from(page).cast();
-        let slots: &'a [WakerSlot] = arena.alloc_with(cap, |i| WakerSlot {
-            page: page_nn,
-            slot_index: i as u32,
-            _pad: 0,
-        })?;
-        let wakers: &'a [Waker] = arena.alloc_with(cap, |i| {
-            let slot_ptr = slots.get(i).map_or(core::ptr::null(), core::ptr::from_ref);
-            let raw = RawWaker::new(slot_ptr.cast::<()>(), &SHARD_WAKER_VTABLE);
-            // SAFETY: `SHARD_WAKER_VTABLE` upholds the `RawWaker` contract over immutable arena `WakerSlot`s.
+        let Some((reg_idx, epoch)) = WAKER_REGISTRY.register(page_nn) else {
+            return Err(AllocError::OutOfMemory);
+        };
+
+        let wakers: &'a [Waker] = match arena.alloc_with(cap, |i| {
+            let word = pack_waker_word(reg_idx, epoch, i as u16, 0);
+            let raw = RawWaker::new(ptr::without_provenance(word), &SHARD_WAKER_VTABLE);
+            // SAFETY: `SHARD_WAKER_VTABLE` upholds the `RawWaker` contract via `WAKER_REGISTRY` epoch pinning.
             unsafe { Waker::from_raw(raw) }
-        })?;
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                WAKER_REGISTRY.unregister(reg_idx);
+                return Err(e);
+            }
+        };
+
         let contexts: &'a [UnsafeCell<Context<'a>>] = if let Some(first_w) = wakers.first() {
-            arena.alloc_with(cap, |i| {
+            match arena.alloc_with(cap, |i| {
                 let w = wakers.get(i).unwrap_or(first_w);
                 UnsafeCell::new(Context::from_waker(w))
-            })?
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    WAKER_REGISTRY.unregister(reg_idx);
+                    return Err(e);
+                }
+            }
         } else {
             &[]
         };
@@ -153,7 +502,17 @@ impl<'a> WakerTable<'a> {
             page,
             wakers,
             contexts,
+            reg_idx,
+            registered: true,
         })
+    }
+
+    #[inline]
+    pub(crate) fn unregister(&mut self) {
+        if self.registered {
+            self.registered = false;
+            WAKER_REGISTRY.unregister(self.reg_idx);
+        }
     }
 
     /// Configures the remote wakeup callback prior to cross-thread waker sharing.
@@ -190,28 +549,10 @@ impl<'a> WakerTable<'a> {
     pub(crate) fn has_pending(&self) -> bool {
         self.page.has_pending.load(Ordering::Acquire)
     }
+}
 
-    /// Drains all indices woken through `core::task::Waker::wake()` in deterministic ascending slot order.
-    #[inline]
-    #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn drain_woken<F: FnMut(u32)>(&self, mut on_slot: F) -> usize {
-        if !self.page.has_pending.swap(false, Ordering::Acquire) {
-            return 0;
-        }
-        let mut count = 0usize;
-        for (wi, word) in self.page.remote_words.iter().enumerate() {
-            if word.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let mut bits = word.swap(0, Ordering::Acquire);
-            let base = (wi << 6) as u32;
-            while bits != 0 {
-                let tz = bits.trailing_zeros();
-                bits &= bits - 1;
-                on_slot(base | tz);
-                count = count.wrapping_add(1);
-            }
-        }
-        count
+impl Drop for WakerTable<'_> {
+    fn drop(&mut self) {
+        self.unregister();
     }
 }

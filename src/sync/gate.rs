@@ -31,6 +31,7 @@ struct GateInner<'a> {
     holders: usize,
     closing: bool,
     waiters: SlotMap<'a, GateCloseWaiter<'a>>,
+    fallback_waiter: Option<GateCloseWaiter<'a>>,
 }
 
 /// `!Send` Seastar-style structured shutdown barrier (`seastar::gate`).
@@ -58,15 +59,25 @@ impl fmt::Debug for Gate<'_> {
 impl<'a> Gate<'a> {
     /// Carves a `Gate` supporting up to `max_close_waiters` concurrent `close().await` callers.
     pub fn new_in(arena: &mut Arena<'a>, max_close_waiters: u32) -> Result<Self, AllocError> {
+        Self::new_with_id_in(arena, next_gate_id(), max_close_waiters)
+    }
+
+    /// Carves a `Gate` with an explicit deterministic `id`.
+    pub fn new_with_id_in(
+        arena: &mut Arena<'a>,
+        id: u64,
+        max_close_waiters: u32,
+    ) -> Result<Self, AllocError> {
         let cap = max_close_waiters.max(1);
         let waiters = SlotMap::new_in(arena, cap)?;
         let inner = arena.alloc_val(RefCell::new(GateInner {
             holders: 0,
             closing: false,
             waiters,
+            fallback_waiter: None,
         }))?;
         Ok(Self {
-            id: next_gate_id(),
+            id,
             inner,
             _not_send: PhantomData,
         })
@@ -118,6 +129,14 @@ impl<'a> Gate<'a> {
     }
 
     fn notify_all_closed(&self) {
+        let fb = self.inner.borrow_mut().fallback_waiter.take();
+        if let Some(mut w) = fb {
+            if let Some(tk) = w.waiter_task.take() {
+                let _ = w.ctx.wake_task_key(tk);
+            } else if let Some(ext) = w.ext_waker.take() {
+                ext.wake();
+            }
+        }
         loop {
             let next_w = {
                 let mut b = self.inner.borrow_mut();
@@ -206,7 +225,11 @@ impl Future for GateCloseFuture<'_> {
         }) {
             self.waiter_key = Some(wk);
         } else {
-            cx.waker().wake_by_ref();
+            b.fallback_waiter = Some(GateCloseWaiter {
+                ctx: self.ctx,
+                waiter_task: cur_tk,
+                ext_waker: Some(cx.waker().clone()),
+            });
         }
         drop(b);
         self.ctx

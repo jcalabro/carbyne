@@ -79,6 +79,16 @@ impl<T> fmt::Debug for LocalMutex<'_, T> {
 impl<'a, T: 'a> LocalMutex<'a, T> {
     /// Carves a `LocalMutex<T>` protecting `value` with up to `max_waiters` queued tasks.
     pub fn new_in(arena: &mut Arena<'a>, value: T, max_waiters: u32) -> Result<Self, AllocError> {
+        Self::new_with_id_in(arena, next_mutex_id(), value, max_waiters)
+    }
+
+    /// Carves a `LocalMutex<T>` with an explicit deterministic `id`.
+    pub fn new_with_id_in(
+        arena: &mut Arena<'a>,
+        id: u64,
+        value: T,
+        max_waiters: u32,
+    ) -> Result<Self, AllocError> {
         let cap = max_waiters.max(1);
         {
             let mut probe = arena.checkpoint();
@@ -101,7 +111,7 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
         let data = arena.alloc_val(UnsafeCell::new(value))?;
 
         Ok(Self {
-            id: next_mutex_id(),
+            id,
             meta,
             data,
             _not_send: PhantomData,

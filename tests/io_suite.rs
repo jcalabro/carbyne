@@ -8,12 +8,11 @@ use core::mem::MaybeUninit;
 use rcore::alloc::{
     Align, AllocError, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy,
 };
-use rcore::collections::FullError;
 use rcore::io::{
     CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap, DirectAlignError,
     DmaResource, FileCap, ForeignIoBuf, ForeignLease, ForeignLocalLease, InFlightSlotState, IoBuf,
     IoBufRangeError, IoPool, IoPoolConfig, IoPoolError, IoSlice, IoSliceMut, OpCode, RawIoHandle,
-    ShardId, Submission, TcpConn, TcpListenerCap, UdpSock,
+    ShardId, StageError, StageErrorKind, Submission, TcpConn, TcpListenerCap, UdpSock,
 };
 use rcore::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use rcore::{Errno, Fd, ProcessArgs};
@@ -322,11 +321,7 @@ fn test_foreign_lease_conservation(map: &mut MemoryMap) -> Result<(), i32> {
         let slot = i & 63;
         if let Some(foreign) = held[slot].take() {
             if i.is_multiple_of(4) {
-                // Reclaim on wrong shard fails and hands `ForeignIoBuf` back intact.
-                let Err(foreign) = foreign.try_reclaim_local(ShardId::new(7)) else {
-                    return Err(72);
-                };
-                // Reclaim into wrong pool also fails safely.
+                // Reclaim into wrong pool fails safely and hands `ForeignIoBuf` back intact.
                 let Err(foreign) = foreign.try_reclaim_into_pool(&pool_b) else {
                     return Err(73);
                 };
@@ -372,7 +367,7 @@ fn test_foreign_lease_conservation(map: &mut MemoryMap) -> Result<(), i32> {
         check(lease.tag == k, 85)?;
         let foreign = lease.into_foreign(ShardId::new(2));
         if (k & 1) == 0 {
-            let local = foreign.try_reclaim_local(ShardId::new(2)).map_err(|_| 86)?;
+            let local = foreign.try_reclaim_into_pool(&typed_pool).map_err(|_| 86)?;
             drop(local);
         } else {
             drop(foreign);
@@ -411,14 +406,48 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
 
     let mut extra = pool.acquire_one().ok_or(96)?;
     extra.put_slice(b"unharmed-payload").map_err(|_| 97)?;
-    let Err(FullError(recovered_dma)) =
-        table.stage(Submission::nop(), DmaResource::WriteBuf(extra))
+    let Err(StageError {
+        kind: StageErrorKind::Full,
+        dma: recovered_dma,
+    }) = table.stage(Submission::nop(), DmaResource::WriteBuf(extra))
     else {
         return Err(98);
     };
     let recovered_buf = recovered_dma.into_io_buf().ok_or(99)?;
     check(recovered_buf.as_slice() == b"unharmed-payload", 100)?;
     drop(recovered_buf);
+
+    // Also verify DMA length/direction cross-checking (`InvalidDma`) returns buffer untouched!
+    let conn_val = TcpConn::from_raw(RawIoHandle::Virtual {
+        id: 55,
+        generation: 1,
+    });
+    let mut mismatch_buf = pool.acquire_one().ok_or(96)?;
+    mismatch_buf.put_slice(b"safe-buf").map_err(|_| 97)?;
+    // Oversized read length (`4096 > 512`) rejected synchronously!
+    let Err(StageError {
+        kind: StageErrorKind::InvalidDma,
+        dma: returned_1,
+    }) = table.stage(
+        Submission::recv(&conn_val, 4096, 0, false),
+        DmaResource::ReadBuf(mismatch_buf),
+    )
+    else {
+        return Err(98);
+    };
+    let mismatch_buf = returned_1.into_io_buf().ok_or(99)?;
+    // Wrong direction (`WriteBuf` passed to `recv`) rejected synchronously!
+    let Err(StageError {
+        kind: StageErrorKind::InvalidDma,
+        dma: returned_2,
+    }) = table.stage(
+        Submission::recv(&conn_val, 8, 0, false),
+        DmaResource::WriteBuf(mismatch_buf),
+    )
+    else {
+        return Err(98);
+    };
+    drop(returned_2);
 
     for k in keys.into_iter().flatten() {
         check(
@@ -555,7 +584,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                             )
                         }
                         _ => table.stage(
-                            Submission::recv(&conn, 512, 0, true),
+                            Submission::recv(&conn, 512, 0, false),
                             DmaResource::ReadBuf(buf),
                         ),
                     };
@@ -607,7 +636,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                 if let Some(k) = tracked[idx] {
                     let st = table.slot_state(k);
                     if matches!(st, InFlightSlotState::Submitted | InFlightSlotState::Zombie) {
-                        let cqe_opt = table.with_driver_dma(k, |sub, dma| {
+                        let cqe_opt = table.with_driver_dma(k, |sub, mut dma| {
                             let is_zc = sub.op.is_zero_copy_tx();
                             let is_ms = sub.op.is_multishot();
                             if !is_zc && !is_ms {

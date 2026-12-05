@@ -22,9 +22,9 @@ use crate::Errno;
 use crate::alloc::{AllocError, Arena};
 use crate::collections::{CapError, FullError, SlotKey, SlotMap};
 use crate::io::{
-    CancelAction, Completion, CompletionDisposition, DmaResource, FileCap, InFlightSlotState,
-    InFlightTable, IoBuf, SendAllError, ShardId, ShutdownHow, StagedOpView, Submission, TcpConn,
-    TcpListenerCap, UdpSock,
+    CancelAction, Completion, CompletionDisposition, CompletionFlags, DmaResource, FileCap,
+    InFlightSlotState, InFlightTable, IoBuf, SendAllError, ShardId, ShutdownHow, StageError,
+    StageErrorKind, StagedOpView, Submission, TcpConn, TcpListenerCap, UdpSock,
 };
 use crate::net::SocketAddr;
 use crate::rand::{Rng, Seed};
@@ -40,7 +40,8 @@ pub use sched::{
     SchedGroupConfig, SchedGroupId, shares,
 };
 pub use scope::{
-    Either, IoFuture, Sleep, TaskHandle, TaskScope, YieldNow, race, send_all_on_conn, with_deadline,
+    Either, IoFuture, IoMultishot, Sleep, TaskHandle, TaskScope, YieldNow, race, send_all_on_conn,
+    with_deadline,
 };
 pub use task::{
     InlineSlabConfig, MAX_INLINE_TASK_BYTES, MEDIUM_TASK_BYTES, SMALL_TASK_BYTES, TASK_SLAB_ALIGN,
@@ -102,6 +103,7 @@ pub struct ShardConfig {
     pub coop_budget: u16,
     pub pure_virtual_vruntime: bool,
     pub register_debug_root: bool,
+    pub cpu_clock_fn: Option<fn() -> u64>,
 }
 
 impl ShardConfig {
@@ -123,6 +125,7 @@ impl ShardConfig {
             coop_budget: DEFAULT_COOP_BUDGET,
             pure_virtual_vruntime: false,
             register_debug_root: true,
+            cpu_clock_fn: None,
         }
     }
 }
@@ -164,16 +167,16 @@ const _: () = assert!(size_of::<TaskMeta<'_>>() == 32);
 struct TaskColdMeta {
     join_waiter_task: Option<SlotKey>,
     scope_key: Option<ScopeKey>,
-    scope_prev: u32,
-    scope_next: u32,
+    scope_prev: Option<SlotKey>,
+    scope_next: Option<SlotKey>,
 }
 
 impl TaskColdMeta {
     const EMPTY: Self = Self {
         join_waiter_task: None,
         scope_key: None,
-        scope_prev: NONE_U32,
-        scope_next: NONE_U32,
+        scope_prev: None,
+        scope_next: None,
     };
 }
 
@@ -199,7 +202,7 @@ struct ExecCore<'a> {
     scopes: SlotMap<'a, ScopeEntry>,
     scope_ext_wakers: &'a mut [Option<Waker>],
     sched: GroupScheduler<'a>,
-    slabs: InlineTaskSlabs,
+    slabs: &'a InlineTaskSlabs,
     headers: &'a mut [TaskHeader],
     wakers: WakerTable<'a>,
 }
@@ -269,16 +272,29 @@ pub(crate) struct ShardState<'a> {
     nursery_len: Cell<u8>,
     pure_virtual_vruntime: bool,
     buggify_enabled: Cell<bool>,
-    #[cfg(debug_assertions)]
     exec_borrowed: Cell<bool>,
+    io_borrowed: Cell<bool>,
+    timers_borrowed: Cell<bool>,
+    rng_borrowed: Cell<bool>,
+    driving: Cell<bool>,
+    next_sync_id: Cell<u32>,
+    cpu_clock_fn: Option<fn() -> u64>,
     buggify_prob_ppm: Cell<u32>,
     buggify_hook: Cell<Option<(BuggifyHookFn, *const ())>>,
     debug_slot: Cell<Option<usize>>,
+    slabs: &'a InlineTaskSlabs,
     exec: UnsafeCell<ExecCore<'a>>,
     fast_burst: UnsafeCell<FastBurstState>,
     timers: UnsafeCell<TimerCore<'a>>,
     io: UnsafeCell<InFlightTable<'a, 'a>>,
     rng: UnsafeCell<Rng>,
+}
+
+#[cold]
+#[inline(never)]
+fn borrow_violation_abort() -> ! {
+    let _ = crate::write_stderr_all(b"rcore::rt re-entrant borrow violation\n");
+    crate::exit(134)
 }
 
 impl<'a> ShardState<'a> {
@@ -291,20 +307,12 @@ impl<'a> ShardState<'a> {
         if self.nursery_len.get() != 0 {
             self.flush_nursery_cold();
         }
-        #[cfg(debug_assertions)]
-        {
-            assert!(
-                !self.exec_borrowed.replace(true),
-                "re-entrant borrow of ExecCore"
-            );
+        if self.exec_borrowed.replace(true) {
+            borrow_violation_abort();
         }
-        // SAFETY: `!Send` shard-local single-threaded access; `with_exec` is never held across
-        // user `Future::poll`, `Drop`, or `Waker::wake`.
+        // SAFETY: `!Send` shard-local single-threaded access enforced by release-active `exec_borrowed`.
         let out = f(unsafe { &mut *self.exec.get() });
-        #[cfg(debug_assertions)]
-        {
-            self.exec_borrowed.set(false);
-        }
+        self.exec_borrowed.set(false);
         out
     }
 
@@ -317,22 +325,15 @@ impl<'a> ShardState<'a> {
         if self.in_fast_burst.get() {
             self.sync_fast_burst_cold();
         }
-        #[cfg(debug_assertions)]
-        {
-            assert!(
-                !self.exec_borrowed.replace(true),
-                "re-entrant borrow of ExecCore"
-            );
+        if self.exec_borrowed.replace(true) {
+            borrow_violation_abort();
         }
-        // SAFETY: Single-threaded `!Send` shard; `in_fast_burst` is `false` so both cells are unborrowed.
+        // SAFETY: Single-threaded `!Send` shard enforced by `exec_borrowed`; `in_fast_burst` is `false`.
         let ex = unsafe { &mut *self.exec.get() };
         // SAFETY: Disjoint `UnsafeCell` on the same `!Send` shard.
         let fb = unsafe { &mut *self.fast_burst.get() };
         let out = f(ex, fb);
-        #[cfg(debug_assertions)]
-        {
-            self.exec_borrowed.set(false);
-        }
+        self.exec_borrowed.set(false);
         out
     }
 
@@ -344,20 +345,17 @@ impl<'a> ShardState<'a> {
         if n == 0 {
             return;
         }
-        #[cfg(debug_assertions)]
-        assert!(
-            !self.exec_borrowed.replace(true),
-            "re-entrant borrow of ExecCore"
-        );
-        // SAFETY: Single-threaded `!Send` shard; `in_fast_burst` is `false`.
+        if self.exec_borrowed.replace(true) {
+            borrow_violation_abort();
+        }
+        // SAFETY: Single-threaded `!Send` shard enforced by `exec_borrowed`.
         let ex = unsafe { &mut *self.exec.get() };
         // SAFETY: `fast_burst` is unborrowed here.
         let fb = unsafe { &*self.fast_burst.get() };
         // SAFETY: `fb.items[0..n]` holds live `ReadyItem`s placed by batch spawn.
         let items =
             unsafe { core::slice::from_raw_parts(fb.items.as_ptr().cast::<ReadyItem>(), n) };
-        ex.sched.spill_nursery_to_default_ring(items);
-        #[cfg(debug_assertions)]
+        ShardCtx::spill_nursery_in_exec(ex, items);
         self.exec_borrowed.set(false);
     }
 
@@ -366,12 +364,10 @@ impl<'a> ShardState<'a> {
     #[allow(unsafe_code)]
     fn sync_fast_burst_cold(&self) {
         self.in_fast_burst.set(false);
-        #[cfg(debug_assertions)]
-        assert!(
-            !self.exec_borrowed.replace(true),
-            "re-entrant borrow of ExecCore"
-        );
-        // SAFETY: Single-threaded `!Send` shard; called before entering user `with_exec` closure.
+        if self.exec_borrowed.replace(true) {
+            borrow_violation_abort();
+        }
+        // SAFETY: Single-threaded `!Send` shard enforced by `exec_borrowed`.
         let ex = unsafe { &mut *self.exec.get() };
         // SAFETY: `fast_burst` is only accessed on this shard thread.
         let fb = unsafe { &*self.fast_burst.get() };
@@ -398,7 +394,7 @@ impl<'a> ShardState<'a> {
         let live_cons = (cur.wrapping_add(1)) as u32;
         if fb.from_nursery {
             if let Some(rem_tail) = items_slice.get(cur.wrapping_add(1)..) {
-                ex.sched.spill_nursery_to_default_ring(rem_tail);
+                ShardCtx::spill_nursery_in_exec(ex, rem_tail);
             }
             ex.sched.consume_nursery(live_cons);
         } else {
@@ -410,7 +406,15 @@ impl<'a> ShardState<'a> {
             ex.sched.consume_default_front(raw_cons, live_cons);
         }
 
-        let (_, ext_wakers, ext_len) = ShardExecutor::commit_fast_outcomes_in_exec(ex, fb, cur, 0);
+        let mut ext_out: [MaybeUninit<Waker>; 16] = [const { MaybeUninit::uninit() }; 16];
+        let (_, ext_len) = ShardExecutor::commit_fast_mixed_in_exec(
+            ex,
+            self.waker_page,
+            fb,
+            items_slice.get(..cur).unwrap_or(&[]),
+            1,
+            &mut ext_out,
+        );
         if let Some(cur_item) = items_slice.get(cur)
             && let Some(cur_key) = SlotKey::from_u64(cur_item.raw_key)
             && let Some(meta) = ex.tasks.get_mut(cur_key)
@@ -422,10 +426,11 @@ impl<'a> ShardState<'a> {
             }
         }
         ex.sched.set_running_group(Some(SchedGroupId::DEFAULT));
-        #[cfg(debug_assertions)]
         self.exec_borrowed.set(false);
 
-        for w in ext_wakers.into_iter().take(ext_len).flatten() {
+        for slot in ext_out.iter_mut().take(ext_len) {
+            // SAFETY: `ext_out[0..ext_len]` was initialized by `commit_fast_outcomes_in_exec`.
+            let w = unsafe { slot.assume_init_read() };
             w.wake();
         }
     }
@@ -433,22 +438,37 @@ impl<'a> ShardState<'a> {
     #[inline]
     #[allow(unsafe_code)]
     fn with_timers<R, F: FnOnce(&mut TimerCore<'a>) -> R>(&self, f: F) -> R {
-        // SAFETY: `!Send` shard-local single-threaded access; never held across user closures/wakers.
-        f(unsafe { &mut *self.timers.get() })
+        if self.timers_borrowed.replace(true) {
+            borrow_violation_abort();
+        }
+        // SAFETY: `!Send` shard-local single-threaded access enforced by `timers_borrowed`.
+        let out = f(unsafe { &mut *self.timers.get() });
+        self.timers_borrowed.set(false);
+        out
     }
 
     #[inline]
     #[allow(unsafe_code)]
     pub(crate) fn with_io<R, F: FnOnce(&mut InFlightTable<'a, 'a>) -> R>(&self, f: F) -> R {
-        // SAFETY: `!Send` shard-local single-threaded access; never held across user closures.
-        f(unsafe { &mut *self.io.get() })
+        if self.io_borrowed.replace(true) {
+            borrow_violation_abort();
+        }
+        // SAFETY: `!Send` shard-local single-threaded access enforced by `io_borrowed`.
+        let out = f(unsafe { &mut *self.io.get() });
+        self.io_borrowed.set(false);
+        out
     }
 
     #[inline]
     #[allow(unsafe_code)]
     fn with_rng<R, F: FnOnce(&mut Rng) -> R>(&self, f: F) -> R {
-        // SAFETY: `!Send` shard-local single-threaded access.
-        f(unsafe { &mut *self.rng.get() })
+        if self.rng_borrowed.replace(true) {
+            borrow_violation_abort();
+        }
+        // SAFETY: `!Send` shard-local single-threaded access enforced by `rng_borrowed`.
+        let out = f(unsafe { &mut *self.rng.get() });
+        self.rng_borrowed.set(false);
+        out
     }
 }
 
@@ -720,8 +740,18 @@ impl<'a> ShardCtx<'a> {
         self.spawn_from_pool_internal(pool, group, None, fut)
     }
 
-    /// Batch-spawns `count` inline futures produced by `make_fut(i)` in a single shard borrow,
-    /// returning the number of tasks spawned (`<= count`).
+    /// Allocates a deterministic shard-local primitive ID (`1, 2, ...`, never process-global)
+    /// for `Semaphore`, `Gate`, `LocalMutex`, and `LocalChannel` wait-graph diagnostics.
+    #[must_use]
+    #[inline]
+    pub fn alloc_sync_id(self) -> u32 {
+        let id = self.state.next_sync_id.get();
+        self.state.next_sync_id.set(id.wrapping_add(1).max(1));
+        id
+    }
+
+    /// Batch-spawns `count` inline futures produced by `make_fut(i)` with zero `ExecCore` borrows
+    /// held across `make_fut` or `Drop`, returning the number of tasks spawned (`<= count`).
     #[allow(clippy::too_many_lines)]
     pub fn spawn_batch_with<F, G>(self, count: usize, mut make_fut: G) -> usize
     where
@@ -741,37 +771,42 @@ impl<'a> ShardCtx<'a> {
         let span_id = self.state.current_span.get();
         let spawn_pc = poll_erased::<F> as *const () as usize;
         let vtable = const { task_vtable_for::<F>() };
+        let mut spawned = 0usize;
 
-        self.state.with_exec_and_fast_burst(|ex, fb| {
-            let mut spawned = 0usize;
-            if size_of::<F>() <= SMALL_TASK_BYTES && ex.sched.group_count() <= 1 {
-                while spawned < count {
-                    let rem_tasks = ex.tasks.remaining() as usize;
-                    let chunk_req = (count.wrapping_sub(spawned)).min(64).min(rem_tasks);
-                    if chunk_req == 0 {
-                        break;
+        if size_of::<F>() <= SMALL_TASK_BYTES {
+            let mut popped: [MaybeUninit<u32>; 64] = [const { MaybeUninit::uninit() }; 64];
+            while spawned < count {
+                let chunk_req = count.wrapping_sub(spawned).min(64);
+                let cur = self.state.slabs.begin_small_batch(chunk_req, &mut popped);
+                if cur.count == 0 {
+                    break;
+                }
+                let got = cur.count;
+                let base = spawned;
+
+                for k in 0..got {
+                    cur.write_at(&popped, k, make_fut(base.wrapping_add(k)));
+                }
+
+                let committed = self.state.with_exec_and_fast_burst(|ex, fb| {
+                    if ex.sched.group_count() > 1 {
+                        return 0;
                     }
-                    let base = spawned;
-                    let mut cur = ex.slabs.begin_small_batch(chunk_req);
-                    let got = cur.count;
-                    if got == 0 {
-                        break;
-                    }
-                    let n_cur = self.state.nursery_len.get() as usize;
-                    let use_nursery = ex.sched.is_default_ring_empty()
-                        && ex.sched.queued_cancels() == 0
-                        && n_cur.wrapping_add(got) <= 64;
-                    if use_nursery {
-                        #[allow(unsafe_code)]
-                        // SAFETY: `n_cur + got <= 64`.
-                        let dst_base = unsafe { fb.items.as_mut_ptr().add(n_cur) };
-                        if ex
-                            .tasks
-                            .insert_count_with(got, |k, raw| {
-                                let (s_idx, f_ptr) =
-                                    cur.next_and_write(k, make_fut(base.wrapping_add(k)));
+                    let commit_n = got.min(ex.tasks.remaining() as usize);
+                    if commit_n > 0 {
+                        let n_cur = self.state.nursery_len.get() as usize;
+                        let use_nursery = ex.sched.group_count() <= 1
+                            && ex.sched.is_default_ring_empty()
+                            && ex.sched.queued_cancels() == 0
+                            && n_cur.wrapping_add(commit_n) <= 64;
+                        if use_nursery {
+                            #[allow(unsafe_code)]
+                            // SAFETY: `n_cur + commit_n <= 64`.
+                            let dst_base = unsafe { fb.items.as_mut_ptr().add(n_cur) };
+                            let _ = ex.tasks.insert_count_with(commit_n, |k, raw| {
+                                let (s_idx, f_ptr) = cur.slot_at(&popped, k);
                                 #[allow(unsafe_code)]
-                                // SAFETY: `0 <= k < got` within `fb.items`.
+                                // SAFETY: `0 <= k < commit_n` within `fb.items`.
                                 let r_ptr = unsafe { dst_base.add(k) };
                                 #[allow(unsafe_code)]
                                 // SAFETY: Uninitialized slot in `fb.items`.
@@ -791,55 +826,62 @@ impl<'a> ShardCtx<'a> {
                                     flags: META_QUEUED,
                                     _pad: 0,
                                 }
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        #[allow(unsafe_code)]
-                        // SAFETY: `dst_base[0..got]` was initialized inside `insert_count_with`.
-                        let ready_slice = unsafe {
-                            core::slice::from_raw_parts(dst_base.cast::<ReadyItem>(), got)
-                        };
-                        #[allow(clippy::cast_possible_truncation)]
-                        for item in ready_slice {
-                            if let Some(hdr) = ex.headers.get_mut((item.raw_key as u32) as usize) {
-                                hdr.init_spawned_fast(
-                                    item.raw_key,
-                                    0,
-                                    SlabOrigin::InlineSmall as u8,
-                                    spawn_pc,
-                                    span_id,
-                                );
-                            }
-                        }
-                        #[allow(clippy::cast_possible_truncation)]
-                        {
-                            self.state.nursery_len.set((n_cur.wrapping_add(got)) as u8);
-                            ex.sched.note_nursery_enqueue(got as u32);
-                        }
-                    } else {
-                        if n_cur > 0 {
+                            });
                             #[allow(unsafe_code)]
-                            // SAFETY: `fb.items[0..n_cur]` holds live nursery `ReadyItem`s.
-                            let spill = unsafe {
-                                core::slice::from_raw_parts(
-                                    fb.items.as_ptr().cast::<ReadyItem>(),
-                                    n_cur,
-                                )
+                            // SAFETY: `dst_base[0..commit_n]` was initialized inside `insert_count_with`.
+                            let ready_slice = unsafe {
+                                core::slice::from_raw_parts(dst_base.cast::<ReadyItem>(), commit_n)
                             };
-                            ex.sched.spill_nursery_to_default_ring(spill);
-                            self.state.nursery_len.set(0);
-                        }
-                        let sched_ref = &mut ex.sched;
-                        let headers_ref = &mut *ex.headers;
-                        if ex
-                            .tasks
-                            .insert_count_with(got, |k, raw| {
-                                let (s_idx, f_ptr) =
-                                    cur.next_and_write(k, make_fut(base.wrapping_add(k)));
+                            let waker_page = self.state.waker_page;
+                            #[allow(clippy::cast_possible_truncation)]
+                            for item in ready_slice {
+                                let idx_u32 = item.raw_key as u32;
+                                let gen_u32 = (item.raw_key >> 32) as u32;
+                                waker_page.bind_task_slot(idx_u32, gen_u32);
+                                if let Some(hdr) = ex.headers.get_mut(idx_u32 as usize) {
+                                    hdr.init_spawned_fast(
+                                        item.raw_key,
+                                        0,
+                                        SlabOrigin::InlineSmall as u8,
+                                        spawn_pc,
+                                        span_id,
+                                    );
+                                }
+                            }
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                self.state
+                                    .nursery_len
+                                    .set((n_cur.wrapping_add(commit_n)) as u8);
+                                ex.sched.note_nursery_enqueue(commit_n as u32);
+                            }
+                        } else {
+                            if n_cur > 0 {
+                                #[allow(unsafe_code)]
+                                // SAFETY: `fb.items[0..n_cur]` holds live nursery `ReadyItem`s.
+                                let spill = unsafe {
+                                    core::slice::from_raw_parts(
+                                        fb.items.as_ptr().cast::<ReadyItem>(),
+                                        n_cur,
+                                    )
+                                };
+                                Self::spill_nursery_in_exec(ex, spill);
+                                self.state.nursery_len.set(0);
+                            }
+                            if ex.sched.remaining_in_group(SchedGroupId::DEFAULT) < commit_n {
+                                Self::compact_ring_in_exec(ex, SchedGroupId::DEFAULT);
+                            }
+                            let sched_ref = &mut ex.sched;
+                            let headers_ref = &mut *ex.headers;
+                            let waker_page = self.state.waker_page;
+                            let _ = ex.tasks.insert_count_with(commit_n, |k, raw| {
+                                let (s_idx, f_ptr) = cur.slot_at(&popped, k);
                                 #[allow(clippy::cast_possible_truncation)]
-                                if let Some(hdr) = headers_ref.get_mut((raw as u32) as usize) {
+                                let idx_u32 = raw as u32;
+                                #[allow(clippy::cast_possible_truncation)]
+                                let gen_u32 = (raw >> 32) as u32;
+                                waker_page.bind_task_slot(idx_u32, gen_u32);
+                                if let Some(hdr) = headers_ref.get_mut(idx_u32 as usize) {
                                     hdr.init_spawned_fast(
                                         raw,
                                         0,
@@ -866,82 +908,57 @@ impl<'a> ShardCtx<'a> {
                                     flags: META_QUEUED,
                                     _pad: 0,
                                 }
-                            })
-                            .is_err()
-                        {
-                            break;
+                            });
                         }
+                        self.state
+                            .debug_header
+                            .active_tasks
+                            .store(ex.tasks.len(), Ordering::Relaxed);
                     }
-                    spawned = spawned.wrapping_add(got);
-                    if got < chunk_req {
-                        break;
+                    commit_n
+                });
+
+                if committed < got {
+                    for k in committed..got {
+                        let (s_idx, f_ptr) = cur.slot_at(&popped, k);
+                        #[allow(unsafe_code)]
+                        // SAFETY: `f_ptr` was initialized by `cur.write_at` and not committed.
+                        unsafe {
+                            ptr::drop_in_place(f_ptr.cast::<F>());
+                        }
+                        self.state.slabs.free_slot(SlabOrigin::InlineSmall, s_idx);
                     }
-                }
-            }
-
-            if spawned < count && self.state.nursery_len.get() != 0 {
-                let n_cur = self.state.nursery_len.replace(0) as usize;
-                #[allow(unsafe_code)]
-                // SAFETY: `fb.items[0..n_cur]` holds live nursery `ReadyItem`s.
-                let spill = unsafe {
-                    core::slice::from_raw_parts(fb.items.as_ptr().cast::<ReadyItem>(), n_cur)
-                };
-                ex.sched.spill_nursery_to_default_ring(spill);
-            }
-
-            // Cascade fallback for larger inline frames or spillover into medium/large slabs.
-            while spawned < count {
-                if ex.tasks.is_full() {
+                    spawned = spawned.wrapping_add(committed);
                     break;
                 }
-                let fut = make_fut(spawned);
-                let Ok((origin, slab_idx, frame_ptr)) = ex.slabs.write_future(fut) else {
-                    break;
-                };
-                let meta = TaskMeta {
-                    frame_ptr,
-                    vtable,
-                    pool_common: None,
-                    slab_idx,
-                    origin,
-                    group: SchedGroupId::DEFAULT,
-                    flags: META_QUEUED,
-                    _pad: 0,
-                };
-                let Ok(task_key) = ex.tasks.try_insert(meta) else {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `frame_ptr` was just initialized above.
-                    unsafe {
-                        ptr::drop_in_place(frame_ptr.cast::<F>());
-                    }
-                    ex.slabs.free_slot(origin, slab_idx);
-                    break;
-                };
-                Self::register_fast_unscoped(
-                    ex,
-                    task_key,
-                    frame_ptr,
-                    poll_erased::<F>,
-                    SchedGroupId::DEFAULT,
-                    origin,
-                    spawn_pc,
-                    span_id,
-                );
-                spawned = spawned.wrapping_add(1);
+                spawned = spawned.wrapping_add(committed);
             }
+        }
 
-            if spawned > 0 {
-                self.state
-                    .debug_header
-                    .active_tasks
-                    .store(ex.tasks.len(), Ordering::Relaxed);
+        while spawned < count {
+            let can_try = self
+                .state
+                .with_exec(|ex| !ex.tasks.is_full() && ex.slabs.available_total() > 0);
+            if !can_try {
+                break;
             }
-            spawned
-        })
+            let fut = make_fut(spawned);
+            match self.spawn_scoped_internal(SchedGroupId::DEFAULT, None, fut) {
+                Ok(handle) => {
+                    handle.detach();
+                    spawned = spawned.wrapping_add(1);
+                }
+                Err(FullError(unspawned)) => {
+                    drop(unspawned);
+                    break;
+                }
+            }
+        }
+        spawned
     }
 
-    /// Batch-spawns `count` homogeneous futures into `pool` produced by `make_fut(i)` in a single
-    /// shard borrow, returning the number of tasks spawned (`<= count`).
+    /// Batch-spawns `count` homogeneous futures into `pool` produced by `make_fut(i)` with zero
+    /// `ExecCore` borrows held across `make_fut` or `Drop`, returning the count spawned (`<= count`).
     #[allow(clippy::too_many_lines)]
     pub fn spawn_from_pool_batch_with<F, G>(
         self,
@@ -956,68 +973,73 @@ impl<'a> ShardCtx<'a> {
         let span_id = self.state.current_span.get();
         let spawn_pc = poll_erased::<F> as *const () as usize;
         let vtable = const { task_vtable_for::<F>() };
-        self.state.with_exec_and_fast_burst(|ex, fb| {
-            let mut spawned = 0usize;
-            if ex.sched.group_count() <= 1 {
-                while spawned < count {
-                    let rem_tasks = ex.tasks.remaining() as usize;
-                    let chunk_req = (count.wrapping_sub(spawned)).min(64).min(rem_tasks);
-                    if chunk_req == 0 {
-                        break;
-                    }
-                    let base = spawned;
-                    let (mut cur, pool_common) = pool.begin_batch(chunk_req);
-                    let got = cur.count;
-                    if got == 0 {
-                        break;
-                    }
+        let mut spawned = 0usize;
+
+        let mut popped: [MaybeUninit<u32>; 64] = [const { MaybeUninit::uninit() }; 64];
+        while spawned < count {
+            let chunk_req = count.wrapping_sub(spawned).min(64);
+            let (cur, pool_common) = pool.begin_batch(chunk_req, &mut popped);
+            if cur.count == 0 {
+                break;
+            }
+            let got = cur.count;
+            let base = spawned;
+
+            for k in 0..got {
+                cur.write_at(&popped, k, make_fut(base.wrapping_add(k)));
+            }
+
+            let committed = self.state.with_exec_and_fast_burst(|ex, fb| {
+                if ex.sched.group_count() > 1 {
+                    return 0;
+                }
+                let commit_n = got.min(ex.tasks.remaining() as usize);
+                if commit_n > 0 {
                     let n_cur = self.state.nursery_len.get() as usize;
-                    let use_nursery = ex.sched.is_default_ring_empty()
+                    let use_nursery = ex.sched.group_count() <= 1
+                        && ex.sched.is_default_ring_empty()
                         && ex.sched.queued_cancels() == 0
-                        && n_cur.wrapping_add(got) <= 64;
+                        && n_cur.wrapping_add(commit_n) <= 64;
                     if use_nursery {
                         #[allow(unsafe_code)]
-                        // SAFETY: `n_cur + got <= 64`.
+                        // SAFETY: `n_cur + commit_n <= 64`.
                         let dst_base = unsafe { fb.items.as_mut_ptr().add(n_cur) };
-                        if ex
-                            .tasks
-                            .insert_count_with(got, |k, raw| {
-                                let (s_idx, f_ptr) =
-                                    cur.next_and_write(k, make_fut(base.wrapping_add(k)));
-                                #[allow(unsafe_code)]
-                                // SAFETY: `0 <= k < got` within `fb.items`.
-                                let r_ptr = unsafe { dst_base.add(k) };
-                                #[allow(unsafe_code)]
-                                // SAFETY: Uninitialized slot in `fb.items`.
-                                let r_dst = unsafe { &mut *r_ptr };
-                                let _ = r_dst.write(ReadyItem {
-                                    raw_key: raw,
-                                    frame_ptr: f_ptr,
-                                    poll_fn: poll_erased::<F>,
-                                });
-                                TaskMeta {
-                                    frame_ptr: f_ptr,
-                                    vtable,
-                                    pool_common: Some(pool_common),
-                                    slab_idx: s_idx,
-                                    origin: SlabOrigin::TypedPool,
-                                    group: SchedGroupId::DEFAULT,
-                                    flags: META_QUEUED,
-                                    _pad: 0,
-                                }
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
+                        let _ = ex.tasks.insert_count_with(commit_n, |k, raw| {
+                            let (s_idx, f_ptr) = cur.slot_at(&popped, k);
+                            #[allow(unsafe_code)]
+                            // SAFETY: `0 <= k < commit_n` within `fb.items`.
+                            let r_ptr = unsafe { dst_base.add(k) };
+                            #[allow(unsafe_code)]
+                            // SAFETY: Uninitialized slot in `fb.items`.
+                            let r_dst = unsafe { &mut *r_ptr };
+                            let _ = r_dst.write(ReadyItem {
+                                raw_key: raw,
+                                frame_ptr: f_ptr,
+                                poll_fn: poll_erased::<F>,
+                            });
+                            TaskMeta {
+                                frame_ptr: f_ptr,
+                                vtable,
+                                pool_common: Some(pool_common),
+                                slab_idx: s_idx,
+                                origin: SlabOrigin::TypedPool,
+                                group: SchedGroupId::DEFAULT,
+                                flags: META_QUEUED,
+                                _pad: 0,
+                            }
+                        });
                         #[allow(unsafe_code)]
-                        // SAFETY: `dst_base[0..got]` was initialized inside `insert_count_with`.
+                        // SAFETY: `dst_base[0..commit_n]` was initialized inside `insert_count_with`.
                         let ready_slice = unsafe {
-                            core::slice::from_raw_parts(dst_base.cast::<ReadyItem>(), got)
+                            core::slice::from_raw_parts(dst_base.cast::<ReadyItem>(), commit_n)
                         };
+                        let waker_page = self.state.waker_page;
                         #[allow(clippy::cast_possible_truncation)]
                         for item in ready_slice {
-                            if let Some(hdr) = ex.headers.get_mut((item.raw_key as u32) as usize) {
+                            let idx_u32 = item.raw_key as u32;
+                            let gen_u32 = (item.raw_key >> 32) as u32;
+                            waker_page.bind_task_slot(idx_u32, gen_u32);
+                            if let Some(hdr) = ex.headers.get_mut(idx_u32 as usize) {
                                 hdr.init_spawned_fast(
                                     item.raw_key,
                                     0,
@@ -1029,8 +1051,10 @@ impl<'a> ShardCtx<'a> {
                         }
                         #[allow(clippy::cast_possible_truncation)]
                         {
-                            self.state.nursery_len.set((n_cur.wrapping_add(got)) as u8);
-                            ex.sched.note_nursery_enqueue(got as u32);
+                            self.state
+                                .nursery_len
+                                .set((n_cur.wrapping_add(commit_n)) as u8);
+                            ex.sched.note_nursery_enqueue(commit_n as u32);
                         }
                     } else {
                         if n_cur > 0 {
@@ -1042,114 +1066,95 @@ impl<'a> ShardCtx<'a> {
                                     n_cur,
                                 )
                             };
-                            ex.sched.spill_nursery_to_default_ring(spill);
+                            Self::spill_nursery_in_exec(ex, spill);
                             self.state.nursery_len.set(0);
+                        }
+                        if ex.sched.remaining_in_group(SchedGroupId::DEFAULT) < commit_n {
+                            Self::compact_ring_in_exec(ex, SchedGroupId::DEFAULT);
                         }
                         let sched_ref = &mut ex.sched;
                         let headers_ref = &mut *ex.headers;
-                        if ex
-                            .tasks
-                            .insert_count_with(got, |k, raw| {
-                                let (s_idx, f_ptr) =
-                                    cur.next_and_write(k, make_fut(base.wrapping_add(k)));
-                                #[allow(clippy::cast_possible_truncation)]
-                                if let Some(hdr) = headers_ref.get_mut((raw as u32) as usize) {
-                                    hdr.init_spawned_fast(
-                                        raw,
-                                        0,
-                                        SlabOrigin::TypedPool as u8,
-                                        spawn_pc,
-                                        span_id,
-                                    );
-                                }
-                                let _ = sched_ref.enqueue_unqueued(
-                                    SchedGroupId::DEFAULT,
-                                    ReadyItem {
-                                        raw_key: raw,
-                                        frame_ptr: f_ptr,
-                                        poll_fn: poll_erased::<F>,
-                                    },
+                        let waker_page = self.state.waker_page;
+                        let _ = ex.tasks.insert_count_with(commit_n, |k, raw| {
+                            let (s_idx, f_ptr) = cur.slot_at(&popped, k);
+                            #[allow(clippy::cast_possible_truncation)]
+                            let idx_u32 = raw as u32;
+                            #[allow(clippy::cast_possible_truncation)]
+                            let gen_u32 = (raw >> 32) as u32;
+                            waker_page.bind_task_slot(idx_u32, gen_u32);
+                            if let Some(hdr) = headers_ref.get_mut(idx_u32 as usize) {
+                                hdr.init_spawned_fast(
+                                    raw,
+                                    0,
+                                    SlabOrigin::TypedPool as u8,
+                                    spawn_pc,
+                                    span_id,
                                 );
-                                TaskMeta {
+                            }
+                            let _ = sched_ref.enqueue_unqueued(
+                                SchedGroupId::DEFAULT,
+                                ReadyItem {
+                                    raw_key: raw,
                                     frame_ptr: f_ptr,
-                                    vtable,
-                                    pool_common: Some(pool_common),
-                                    slab_idx: s_idx,
-                                    origin: SlabOrigin::TypedPool,
-                                    group: SchedGroupId::DEFAULT,
-                                    flags: META_QUEUED,
-                                    _pad: 0,
-                                }
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
+                                    poll_fn: poll_erased::<F>,
+                                },
+                            );
+                            TaskMeta {
+                                frame_ptr: f_ptr,
+                                vtable,
+                                pool_common: Some(pool_common),
+                                slab_idx: s_idx,
+                                origin: SlabOrigin::TypedPool,
+                                group: SchedGroupId::DEFAULT,
+                                flags: META_QUEUED,
+                                _pad: 0,
+                            }
+                        });
                     }
-                    spawned = spawned.wrapping_add(got);
-                    if got < chunk_req {
-                        break;
-                    }
+                    self.state
+                        .debug_header
+                        .active_tasks
+                        .store(ex.tasks.len(), Ordering::Relaxed);
                 }
-            } else {
-                if self.state.nursery_len.get() != 0 {
-                    let n_cur = self.state.nursery_len.replace(0) as usize;
+                commit_n
+            });
+
+            if committed < got {
+                for k in committed..got {
+                    let (s_idx, f_ptr) = cur.slot_at(&popped, k);
                     #[allow(unsafe_code)]
-                    // SAFETY: `fb.items[0..n_cur]` holds live nursery `ReadyItem`s.
-                    let spill = unsafe {
-                        core::slice::from_raw_parts(fb.items.as_ptr().cast::<ReadyItem>(), n_cur)
-                    };
-                    ex.sched.spill_nursery_to_default_ring(spill);
-                }
-                while spawned < count {
-                    if ex.tasks.is_full() || pool.available() == 0 {
-                        break;
+                    // SAFETY: `f_ptr` was initialized by `cur.write_at` and not committed.
+                    unsafe {
+                        ptr::drop_in_place(f_ptr.cast::<F>());
                     }
-                    let fut = make_fut(spawned);
-                    let Ok((slab_idx, frame_ptr, pool_common)) = pool.alloc_and_write(fut) else {
-                        break;
-                    };
-                    let meta = TaskMeta {
-                        frame_ptr,
-                        vtable,
-                        pool_common: Some(pool_common),
-                        slab_idx,
-                        origin: SlabOrigin::TypedPool,
-                        group: SchedGroupId::DEFAULT,
-                        flags: META_QUEUED,
-                        _pad: 0,
-                    };
-                    let Ok(task_key) = ex.tasks.try_insert(meta) else {
-                        #[allow(unsafe_code)]
-                        // SAFETY: `frame_ptr` was just initialized above.
-                        unsafe {
-                            ptr::drop_in_place(frame_ptr.cast::<F>());
-                        }
-                        pool_common.release_slot(slab_idx);
-                        break;
-                    };
-                    Self::register_fast_unscoped(
-                        ex,
-                        task_key,
-                        frame_ptr,
-                        poll_erased::<F>,
-                        SchedGroupId::DEFAULT,
-                        SlabOrigin::TypedPool,
-                        spawn_pc,
-                        span_id,
-                    );
+                    pool_common.release_slot(s_idx);
+                }
+                spawned = spawned.wrapping_add(committed);
+                break;
+            }
+            spawned = spawned.wrapping_add(committed);
+        }
+
+        while spawned < count {
+            let can_try = self
+                .state
+                .with_exec(|ex| !ex.tasks.is_full() && pool.available() > 0);
+            if !can_try {
+                break;
+            }
+            let fut = make_fut(spawned);
+            match self.spawn_from_pool_internal(pool, SchedGroupId::DEFAULT, None, fut) {
+                Ok(handle) => {
+                    handle.detach();
                     spawned = spawned.wrapping_add(1);
                 }
+                Err(FullError(unspawned)) => {
+                    drop(unspawned);
+                    break;
+                }
             }
-
-            if spawned > 0 {
-                self.state
-                    .debug_header
-                    .active_tasks
-                    .store(ex.tasks.len(), Ordering::Relaxed);
-            }
-            spawned
-        })
+        }
+        spawned
     }
 
     #[inline]
@@ -1200,6 +1205,7 @@ impl<'a> ShardCtx<'a> {
 
             Self::finish_spawn_registration(
                 ex,
+                self.state.waker_page,
                 self.state.debug_header,
                 task_key,
                 frame_ptr,
@@ -1266,6 +1272,7 @@ impl<'a> ShardCtx<'a> {
 
             Self::finish_spawn_registration(
                 ex,
+                self.state.waker_page,
                 self.state.debug_header,
                 task_key,
                 frame_ptr,
@@ -1284,9 +1291,38 @@ impl<'a> ShardCtx<'a> {
     }
 
     #[inline]
+    fn compact_ring_in_exec(ex: &mut ExecCore<'a>, group: SchedGroupId) {
+        let tasks = &ex.tasks;
+        ex.sched.compact_group_ring(group, |raw| {
+            SlotKey::from_u64(raw)
+                .is_some_and(|k| tasks.get(k).is_some_and(|m| (m.flags & META_QUEUED) != 0))
+        });
+    }
+
+    #[inline]
+    fn spill_nursery_in_exec(ex: &mut ExecCore<'a>, items: &[ReadyItem]) {
+        if items.is_empty() {
+            return;
+        }
+        if ex.sched.remaining_in_group(SchedGroupId::DEFAULT) < items.len() {
+            Self::compact_ring_in_exec(ex, SchedGroupId::DEFAULT);
+        }
+        ex.sched.spill_nursery_to_default_ring(items);
+    }
+
+    #[inline]
+    fn enqueue_item_in_exec(ex: &mut ExecCore<'a>, group: SchedGroupId, item: ReadyItem) -> bool {
+        if ex.sched.remaining_in_group(group) == 0 {
+            Self::compact_ring_in_exec(ex, group);
+        }
+        ex.sched.enqueue_unqueued(group, item)
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn register_fast_unscoped(
         ex: &mut ExecCore<'a>,
+        waker_page: &WakerPage<'a>,
         task_key: SlotKey,
         frame_ptr: *mut (),
         poll_fn: ErasedPollFn,
@@ -1297,10 +1333,12 @@ impl<'a> ShardCtx<'a> {
     ) {
         let slot_idx = task_key.index() as usize;
         let raw_key = task_key.to_u64();
+        waker_page.bind_task_slot(task_key.index(), task_key.generation().get());
         if let Some(hdr) = ex.headers.get_mut(slot_idx) {
             hdr.init_spawned_fast(raw_key, group.as_u8(), origin as u8, spawn_pc, span_id);
         }
-        let _ = ex.sched.enqueue_unqueued(
+        let _ = Self::enqueue_item_in_exec(
+            ex,
             group,
             ReadyItem {
                 raw_key,
@@ -1314,6 +1352,7 @@ impl<'a> ShardCtx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn finish_spawn_registration(
         ex: &mut ExecCore<'a>,
+        waker_page: &WakerPage<'a>,
         dbg: &ShardDebugHeader,
         task_key: SlotKey,
         frame_ptr: *mut (),
@@ -1325,28 +1364,27 @@ impl<'a> ShardCtx<'a> {
         scope_key: Option<ScopeKey>,
     ) {
         Self::register_fast_unscoped(
-            ex, task_key, frame_ptr, poll_fn, group, origin, spawn_pc, span_id,
+            ex, waker_page, task_key, frame_ptr, poll_fn, group, origin, spawn_pc, span_id,
         );
         if let Some(sk) = scope_key {
             let slot_idx = task_key.index() as usize;
-            let mut next_idx = NONE_U32;
+            let mut old_head = None;
             if let Some(scope_entry) = ex.scopes.get_mut(sk) {
-                let old_head = scope_entry.head;
+                old_head = scope_entry.head;
                 scope_entry.head = Some(task_key);
                 scope_entry.live_count = scope_entry.live_count.wrapping_add(1);
-                if let Some(old_k) = old_head {
-                    next_idx = old_k.index();
-                    if let Some(old_cm) = ex.cold_meta.get_mut(old_k.index() as usize) {
-                        old_cm.scope_prev = task_key.index();
-                    }
+                if let Some(old_k) = old_head
+                    && let Some(old_cm) = ex.cold_meta.get_mut(old_k.index() as usize)
+                {
+                    old_cm.scope_prev = Some(task_key);
                 }
             }
             if let Some(cm) = ex.cold_meta.get_mut(slot_idx) {
                 *cm = TaskColdMeta {
                     join_waiter_task: None,
                     scope_key: Some(sk),
-                    scope_prev: NONE_U32,
-                    scope_next: next_idx,
+                    scope_prev: None,
+                    scope_next: old_head,
                 };
             }
         }
@@ -1366,20 +1404,26 @@ impl<'a> ShardCtx<'a> {
 
     #[inline]
     fn wake_in_exec(ex: &mut ExecCore<'a>, task_key: SlotKey) -> bool {
-        let Some(meta) = ex.tasks.get_mut(task_key) else {
-            return false;
+        let (group, item) = {
+            let Some(meta) = ex.tasks.get_mut(task_key) else {
+                return false;
+            };
+            if (meta.flags & META_QUEUED) != 0 {
+                return false;
+            }
+            (
+                meta.group,
+                ReadyItem {
+                    raw_key: task_key.to_u64(),
+                    frame_ptr: meta.frame_ptr,
+                    poll_fn: meta.vtable.poll_fn,
+                },
+            )
         };
-        if (meta.flags & META_QUEUED) != 0 {
-            return false;
-        }
-        let group = meta.group;
-        let item = ReadyItem {
-            raw_key: task_key.to_u64(),
-            frame_ptr: meta.frame_ptr,
-            poll_fn: meta.vtable.poll_fn,
-        };
-        if ex.sched.enqueue_unqueued(group, item) {
-            meta.flags |= META_QUEUED;
+        if Self::enqueue_item_in_exec(ex, group, item) {
+            if let Some(meta) = ex.tasks.get_mut(task_key) {
+                meta.flags |= META_QUEUED;
+            }
             if let Some(hdr) = ex.headers.get_mut(task_key.index() as usize) {
                 hdr.state = TaskExecState::Runnable as u8;
                 hdr.clear_wait_reason();
@@ -1501,11 +1545,17 @@ impl<'a> ShardCtx<'a> {
             if self.cancel_task(TaskId(child_key)) {
                 cancelled = cancelled.wrapping_add(1);
             } else {
-                // Child is the currently executing task (marked `cancel_requested`); unlink from scope
-                // so `cancel_scope_children` terminates cleanly and drops it immediately upon poll exit.
-                let _ = self
-                    .state
-                    .with_exec(|ex| Self::unlink_from_scope(ex, child_key, Some(scope_key)));
+                self.state.with_exec(|ex| {
+                    let _ = Self::unlink_from_scope(ex, child_key, Some(scope_key));
+                    if let Some(sc) = ex.scopes.get_mut(scope_key)
+                        && sc.head == Some(child_key)
+                    {
+                        sc.head = ex
+                            .cold_meta
+                            .get(child_key.index() as usize)
+                            .and_then(|cm| cm.scope_next);
+                    }
+                });
             }
         }
         cancelled
@@ -1533,42 +1583,44 @@ impl<'a> ShardCtx<'a> {
         let Some(sk) = scope_key_opt else {
             return (None, None);
         };
-        let Some(meta) = ex.tasks.get_mut(task_key) else {
-            return (None, None);
-        };
-        if (meta.flags & META_SCOPED) == 0 {
-            return (None, None);
+        if let Some(meta) = ex.tasks.get_mut(task_key) {
+            if (meta.flags & META_SCOPED) == 0 {
+                return (None, None);
+            }
+            meta.flags &= !META_SCOPED;
         }
+        Self::unlink_scope_cold_links(ex, task_key, sk)
+    }
+
+    fn unlink_scope_cold_links(
+        ex: &mut ExecCore<'a>,
+        task_key: SlotKey,
+        sk: ScopeKey,
+    ) -> (Option<SlotKey>, Option<Waker>) {
         let slot_idx = task_key.index() as usize;
-        let Some((prev_idx, next_idx)) = ex.cold_meta.get_mut(slot_idx).and_then(|cm| {
+        let Some((prev_key, next_key)) = ex.cold_meta.get_mut(slot_idx).and_then(|cm| {
             if cm.scope_key != Some(sk) {
                 return None;
             }
-            let p = cm.scope_prev;
-            let n = cm.scope_next;
+            let p = cm.scope_prev.take();
+            let n = cm.scope_next.take();
             cm.scope_key = None;
-            cm.scope_prev = NONE_U32;
-            cm.scope_next = NONE_U32;
             Some((p, n))
         }) else {
             return (None, None);
         };
-        meta.flags &= !META_SCOPED;
-
-        let next_key = Self::slot_key_from_hdr(ex, next_idx);
-        let prev_key = Self::slot_key_from_hdr(ex, prev_idx);
 
         if let Some(pk) = prev_key
-            && ex.tasks.contains_key(pk)
             && let Some(p_cm) = ex.cold_meta.get_mut(pk.index() as usize)
+            && p_cm.scope_key == Some(sk)
         {
-            p_cm.scope_next = next_idx;
+            p_cm.scope_next = next_key;
         }
         if let Some(nk) = next_key
-            && ex.tasks.contains_key(nk)
             && let Some(n_cm) = ex.cold_meta.get_mut(nk.index() as usize)
+            && n_cm.scope_key == Some(sk)
         {
-            n_cm.scope_prev = prev_idx;
+            n_cm.scope_prev = prev_key;
         }
 
         let Some(scope) = ex.scopes.get_mut(sk) else {
@@ -1650,6 +1702,7 @@ impl<'a> ShardCtx<'a> {
             if (removed.flags & META_QUEUED) != 0 {
                 ex.sched.dec_runnable_on_cancel();
             }
+            self.state.waker_page.clear_task_slot(id.0.index());
             if let Some(hdr) = ex.headers.get_mut(slot_idx) {
                 hdr.mark_free();
             }
@@ -1739,11 +1792,12 @@ impl<'a> ShardCtx<'a> {
                 slot.active_gen = gen_u32;
                 slot.fired_gen = 0;
             }
-            if waiter_task.is_none()
-                && let Some(w) = ext_waker
-                && let Some(w_slot) = tm.ext_wakers.get_mut(idx)
-            {
-                *w_slot = Some(w.clone());
+            if let Some(w_slot) = tm.ext_wakers.get_mut(idx) {
+                if waiter_task.is_none() {
+                    *w_slot = ext_waker.cloned();
+                } else {
+                    *w_slot = None;
+                }
             }
             Some(tok)
         })
@@ -1858,16 +1912,25 @@ impl<'a> ShardCtx<'a> {
                 io_opcode,
                 handle_id,
             },
-            Err(FullError(returned_dma)) => IoFuture {
-                ctx: self,
-                op_key: None,
-                immediate: Some((Err(Errno::EAGAIN), returned_dma)),
-                deadline: None,
-                timer_token: None,
-                cancel_requested_on_timeout: false,
-                io_opcode,
-                handle_id,
-            },
+            Err(StageError {
+                kind,
+                dma: returned_dma,
+            }) => {
+                let err = match kind {
+                    StageErrorKind::Full => Errno::EAGAIN,
+                    StageErrorKind::InvalidDma => Errno::EINVAL,
+                };
+                IoFuture {
+                    ctx: self,
+                    op_key: None,
+                    immediate: Some((Err(err), returned_dma)),
+                    deadline: None,
+                    timer_token: None,
+                    cancel_requested_on_timeout: false,
+                    io_opcode,
+                    handle_id,
+                }
+            }
         }
     }
 
@@ -2134,6 +2197,55 @@ impl<'a> ShardCtx<'a> {
     pub(crate) fn drop_io_future(self, key: SlotKey) -> CancelAction {
         self.state.with_io(|table| table.cancel_or_drop(key))
     }
+
+    /// Stages a multishot [`Submission`] (`Accept { multishot: true, .. }` or provided-buffer
+    /// `Recv { multishot: true, .. }`) and returns an [`IoMultishot`] stream handle.
+    pub fn submit_multishot(self, mut submission: Submission) -> IoMultishot<'a> {
+        if submission.sched_group == 0 {
+            submission.sched_group = self.current_sched_group().as_u8();
+        }
+        let io_opcode = submission.op.opcode() as u8;
+        let handle_id = submission.op.primary_handle_debug_id();
+        if !submission.op.is_multishot() {
+            return IoMultishot {
+                ctx: self,
+                op_key: None,
+                immediate_err: Some(Errno::EINVAL),
+                io_opcode,
+                handle_id,
+            };
+        }
+        match self
+            .state
+            .with_io(|table| table.stage(submission, DmaResource::None))
+        {
+            Ok(key) => IoMultishot {
+                ctx: self,
+                op_key: Some(key),
+                immediate_err: None,
+                io_opcode,
+                handle_id,
+            },
+            Err(StageError { kind, .. }) => IoMultishot {
+                ctx: self,
+                op_key: None,
+                immediate_err: Some(match kind {
+                    StageErrorKind::Full => Errno::EAGAIN,
+                    StageErrorKind::InvalidDma => Errno::EINVAL,
+                }),
+                io_opcode,
+                handle_id,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop_io_multishot_item(
+        self,
+        key: SlotKey,
+    ) -> Option<(Result<u32, Errno>, CompletionFlags)> {
+        self.state.with_io(|table| table.pop_multishot_cqe(key))
+    }
 }
 
 /// Single-shard cooperative executor & 5-stage deterministic reactor carved from a startup [`Arena`].
@@ -2159,6 +2271,7 @@ impl fmt::Debug for ShardExecutor<'_> {
 
 impl<'a> ShardExecutor<'a> {
     /// Carves a complete `ShardExecutor` from `arena` with zero heap allocations.
+    #[allow(clippy::too_many_lines)]
     pub fn new_in(arena: &mut Arena<'a>, cfg: ShardConfig) -> Result<Self, RuntimeError> {
         if cfg.max_tasks == 0 {
             return Err(RuntimeError::ZeroCapacity);
@@ -2175,7 +2288,8 @@ impl<'a> ShardExecutor<'a> {
         let scopes = SlotMap::new_in(arena, max_scopes)?;
         let scope_ext_wakers = arena.alloc_with(max_scopes as usize, |_| None)?;
         let sched = GroupScheduler::new_in(arena, max_tasks, cfg.default_shares)?;
-        let slabs = InlineTaskSlabs::new_in(arena, cfg.inline_slabs)?;
+        let slabs_val = InlineTaskSlabs::new_in(arena, cfg.inline_slabs)?;
+        let slabs: &'a InlineTaskSlabs = arena.alloc_val(slabs_val)?;
         let headers = arena.alloc_zeroed::<TaskHeader>(max_tasks as usize)?;
         let wakers = WakerTable::new_in(arena, max_tasks)?;
 
@@ -2231,11 +2345,17 @@ impl<'a> ShardExecutor<'a> {
             nursery_len: Cell::new(0),
             pure_virtual_vruntime: cfg.pure_virtual_vruntime,
             buggify_enabled: Cell::new(false),
-            #[cfg(debug_assertions)]
             exec_borrowed: Cell::new(false),
+            io_borrowed: Cell::new(false),
+            timers_borrowed: Cell::new(false),
+            rng_borrowed: Cell::new(false),
+            driving: Cell::new(false),
+            next_sync_id: Cell::new(1),
+            cpu_clock_fn: cfg.cpu_clock_fn,
             buggify_prob_ppm: Cell::new(0),
             buggify_hook: Cell::new(None),
             debug_slot: Cell::new(reg_slot),
+            slabs,
             exec: UnsafeCell::new(ExecCore {
                 tasks,
                 cold_meta,
@@ -2298,12 +2418,13 @@ impl<'a> ShardExecutor<'a> {
         self.state.with_timers(|tm| tm.wheel.next_expiry())
     }
 
-    /// Contiguous `#[repr(C)]` [`TaskHeader`] slice for Glass-Box / deadlock inspection.
-    #[must_use]
-    #[allow(unsafe_code)]
-    pub fn task_headers_snapshot(&self) -> &[TaskHeader] {
-        // SAFETY: Shared read while no `&mut ExecCore` borrow is active on this single thread.
-        unsafe { (*self.state.exec.get()).headers }
+    /// Scoped read-only inspection of the shard's contiguous `#[repr(C)]` [`TaskHeader`] array
+    /// for Glass-Box / deadlock analysis (guarded by `exec_borrowed` so task mutations cannot alias).
+    pub fn with_task_headers<R, F>(&self, f: F) -> R
+    where
+        F: FnOnce(&[TaskHeader]) -> R,
+    {
+        self.state.with_exec(|ex| f(ex.headers))
     }
 
     /// Exclusive access to the shard's [`InFlightTable`] for completion drivers (`LinuxUring`, `SimEngine`, etc.).
@@ -2314,12 +2435,14 @@ impl<'a> ShardExecutor<'a> {
         self.state.with_io(f)
     }
 
-    /// Deregisters `__RCORE_DEBUG_ROOT` without running task or buffer `Drop` destructors, allowing
-    /// `SimCluster::crash_node` to `core::mem::forget(executor)` and rewind `Scratch` memory cleanly!
+    /// Deregisters `__RCORE_DEBUG_ROOT` and `WAKER_REGISTRY` without running task or buffer `Drop`
+    /// destructors, allowing `SimCluster::crash_node` to `core::mem::forget(executor)` and rewind
+    /// `Scratch` memory cleanly with zero dangling waker pointers!
     pub fn prepare_hard_crash_forget(&mut self) {
         if let Some(slot) = self.state.debug_slot.take() {
             __RCORE_DEBUG_ROOT.unregister(slot, self.state.debug_header);
         }
+        self.state.with_exec(|ex| ex.wakers.unregister());
         self.cleaned_up = true;
     }
 
@@ -2330,7 +2453,10 @@ impl<'a> ShardExecutor<'a> {
     /// **Stage 1:** Updates `cached_now` and batch-expires all timers `<= now` into ready task queues.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
-    pub fn advance_time(&self, now: Instant) -> usize {
+    pub fn advance_time(&mut self, now: Instant) -> usize {
+        if self.state.driving.replace(true) {
+            borrow_violation_abort();
+        }
         let cur = self.state.cached_now.get();
         let next_now = if now > cur { now } else { cur };
         self.state.cached_now.set(next_now);
@@ -2351,20 +2477,22 @@ impl<'a> ShardExecutor<'a> {
                     let raw = tok.to_u64();
                     let idx = (raw as u32) as usize;
                     let gen_u32 = (raw >> 32) as u32;
-                    let local_w = if let Some(slot) = tm.slots.get_mut(idx)
+                    let (local_w, ext_w) = if let Some(slot) = tm.slots.get_mut(idx)
                         && slot.active_gen == gen_u32
                     {
                         slot.fired_gen = gen_u32;
                         slot.active_gen = 0;
-                        slot.waiter_task.take()
+                        let lw = slot.waiter_task.take();
+                        let ew = tm.ext_wakers.get_mut(idx).and_then(Option::take);
+                        (lw, ew)
                     } else {
-                        None
+                        (None, None)
                     };
                     if let Some(dst) = to_wake_local.get_mut(b_idx) {
                         *dst = local_w;
                     }
                     if let Some(dst) = to_wake_ext.get_mut(b_idx) {
-                        *dst = tm.ext_wakers.get_mut(idx).and_then(Option::take);
+                        *dst = ext_w;
                     }
                 }
                 count
@@ -2391,24 +2519,30 @@ impl<'a> ShardExecutor<'a> {
                 break;
             }
         }
+        self.state.driving.set(false);
         total_expired
     }
 
     /// **Stage 2:** Drains any external `Waker::wake()` bits and processes a batch of kernel/sim CQEs.
     #[must_use]
-    pub fn reap_completions(&self, cqes: &[Completion]) -> usize {
+    pub fn reap_completions(&mut self, cqes: &[Completion]) -> usize {
         let _ = self.drain_external_wakers();
         if cqes.is_empty() {
             return 0;
         }
+        if self.state.driving.replace(true) {
+            borrow_violation_abort();
+        }
         let mut wake_keys = [None; 64];
-        let mut wake_len = 0usize;
+        let mut ext_wakers: [Option<Waker>; 64] = [const { None }; 64];
         let mut total = 0usize;
 
         for chunk in cqes.chunks(64) {
-            wake_len = 0;
+            let mut wake_len = 0usize;
+            let mut ext_len = 0usize;
             self.state.with_io(|table| {
-                table.complete_batch(chunk, |disp| {
+                for &cqe in chunk {
+                    let (disp, ext_w) = table.complete_cqe_deferred_waker(cqe);
                     total = total.wrapping_add(1);
                     match disp {
                         CompletionDisposition::CompletedWake {
@@ -2426,7 +2560,13 @@ impl<'a> ShardExecutor<'a> {
                         }
                         _ => {}
                     }
-                });
+                    if let Some(w) = ext_w
+                        && let Some(dst) = ext_wakers.get_mut(ext_len)
+                    {
+                        *dst = Some(w);
+                        ext_len = ext_len.wrapping_add(1);
+                    }
+                }
             });
             if wake_len > 0 {
                 self.state.with_exec(|ex| {
@@ -2437,42 +2577,56 @@ impl<'a> ShardExecutor<'a> {
                     }
                 });
             }
+            for w_slot in ext_wakers.iter_mut().take(ext_len) {
+                if let Some(w) = w_slot.take() {
+                    w.wake();
+                }
+            }
         }
-        let _ = wake_len;
+        self.state.driving.set(false);
         total
     }
 
-    /// Drains any tasks woken through `core::task::Waker::wake()`.
+    /// Drains all tasks woken through `core::task::Waker::wake()` without losing wakes past 64.
     #[must_use]
     #[inline]
-    pub fn drain_external_wakers(&self) -> usize {
-        self.state.with_exec(|ex| {
-            if !ex.wakers.has_pending() {
-                return 0;
+    pub fn drain_external_wakers(&mut self) -> usize {
+        if !self.state.waker_page.has_pending() {
+            return 0;
+        }
+        self.drain_external_wakers_inner()
+    }
+
+    #[inline(never)]
+    fn drain_external_wakers_inner(&self) -> usize {
+        let mut total = 0usize;
+        let mut woken_slots = [0u32; 64];
+        loop {
+            let count = self.state.waker_page.drain_woken_batch(&mut woken_slots);
+            if count == 0 {
+                break;
             }
-            let mut woken_slots = [0u32; 64];
-            let mut count = 0usize;
-            let total = ex.wakers.drain_woken(|slot_idx| {
-                if let Some(dst) = woken_slots.get_mut(count) {
-                    *dst = slot_idx;
-                    count = count.wrapping_add(1);
+            total = total.wrapping_add(count);
+            self.state.with_exec(|ex| {
+                for &slot_idx in woken_slots.iter().take(count) {
+                    if let Some(tk) = ShardCtx::slot_key_from_hdr(ex, slot_idx) {
+                        let _ = ShardCtx::wake_in_exec(ex, tk);
+                    }
                 }
             });
-            for &slot_idx in woken_slots.iter().take(count) {
-                if let Some(tk) = ShardCtx::slot_key_from_hdr(ex, slot_idx) {
-                    let _ = ShardCtx::wake_in_exec(ex, tk);
-                }
-            }
-            total
-        })
+        }
+        total
     }
 
     /// **Stage 3:** Polls up to `max_polls` runnable tasks across `SchedGroup`s ordered by `vruntime`.
     /// Returns `(polled_count, completed_count)`.
     #[must_use]
-    pub fn poll_ready_tasks(&self, max_polls: usize) -> (usize, usize) {
+    pub fn poll_ready_tasks(&mut self, max_polls: usize) -> (usize, usize) {
+        if self.state.driving.replace(true) {
+            borrow_violation_abort();
+        }
         if self.state.waker_page.has_pending() {
-            let _ = self.drain_external_wakers();
+            let _ = self.drain_external_wakers_inner();
         }
         let dbg = self.state.debug_header;
         let epoch = dbg.tick_epoch.load(Ordering::Relaxed).wrapping_add(1);
@@ -2490,7 +2644,7 @@ impl<'a> ShardExecutor<'a> {
                 polled = polled.wrapping_add(fb_polled);
                 completed = completed.wrapping_add(fb_completed);
                 if self.state.waker_page.has_pending() {
-                    let _ = self.drain_external_wakers();
+                    let _ = self.drain_external_wakers_inner();
                 }
                 continue;
             }
@@ -2502,7 +2656,7 @@ impl<'a> ShardExecutor<'a> {
             polled = polled.wrapping_add(step_polled);
             completed = completed.wrapping_add(step_completed);
             if self.state.waker_page.has_pending() {
-                let _ = self.drain_external_wakers();
+                let _ = self.drain_external_wakers_inner();
             }
         }
 
@@ -2510,13 +2664,16 @@ impl<'a> ShardExecutor<'a> {
             let live = self.state.with_exec(|ex| ex.tasks.len());
             dbg.active_tasks.store(live, Ordering::Relaxed);
         }
+        self.state.driving.set(false);
         (polled, completed)
     }
 
     #[inline(never)]
     fn poll_ready_multi_group_step(&self, rem_budget: usize) -> (usize, usize) {
+        const TASK_QUOTA_CPU_NS: u64 = 500_000;
         let coop_cfg = self.state.coop_budget_cfg;
         let pure_virt = self.state.pure_virtual_vruntime;
+        let clock_fn = self.state.cpu_clock_fn;
         let first_step = self.state.with_exec(|ex| {
             let single_group = ex.sched.group_count() <= 1;
             let (group_id, quota) = ex.sched.pick_next_group()?;
@@ -2530,6 +2687,7 @@ impl<'a> ShardExecutor<'a> {
         let mut burst = 0usize;
         let mut completed = 0usize;
         let mut burst_cost_ns = 0u64;
+        let mut burst_cpu_ns = 0u64;
         self.state.current_group.set(group_id);
 
         loop {
@@ -2538,26 +2696,52 @@ impl<'a> ShardExecutor<'a> {
             self.state.coop_remaining.set(coop_cfg);
             self.state.self_yielded.set(false);
 
+            let start_ns = clock_fn.map_or(0, |f| {
+                let t = f();
+                self.state
+                    .debug_header
+                    .poll_start_ns
+                    .store(t, Ordering::Relaxed);
+                t
+            });
+
             let mut task_cx = Context::from_waker(cur_job.waker);
             #[allow(unsafe_code)]
             // SAFETY: `frame_ptr` is pinned in its `UnsafeCell` slot; `ExecCore` is NOT borrowed!
             let poll_res = unsafe { (cur_job.poll_fn)(cur_job.frame_ptr, &mut task_cx) };
+
+            let elapsed_ns = clock_fn.map_or(0, |f| {
+                let dt = f().saturating_sub(start_ns);
+                self.state
+                    .debug_header
+                    .poll_start_ns
+                    .store(0, Ordering::Relaxed);
+                self.state.debug_header.poll_ns_hist.record(dt);
+                dt
+            });
 
             let coop_used = coop_cfg.saturating_sub(self.state.coop_remaining.get());
             let self_yield = self.state.self_yielded.replace(false);
             self.state.current_task_raw.set(0);
 
             burst = burst.wrapping_add(1);
+            burst_cpu_ns = burst_cpu_ns.wrapping_add(elapsed_ns);
             if single_group {
-                burst_cost_ns = burst_cost_ns
-                    .wrapping_add(u64::from(coop_used.max(1)).wrapping_mul(MIN_COOP_OP_COST_NS));
+                let min_c = u64::from(coop_used.max(1)).wrapping_mul(MIN_COOP_OP_COST_NS);
+                burst_cost_ns = burst_cost_ns.wrapping_add(if pure_virt {
+                    min_c
+                } else {
+                    elapsed_ns.max(min_c)
+                });
             }
-            let want_next_in_burst = burst < burst_limit;
+            let want_next_in_burst =
+                burst < burst_limit && (pure_virt || burst_cpu_ns < TASK_QUOTA_CPU_NS);
 
             let next_job_opt = match poll_res {
                 Poll::Pending => self.finish_pending_and_pop_next(
                     group_id,
                     task_key,
+                    elapsed_ns,
                     coop_used,
                     pure_virt,
                     single_group,
@@ -2569,6 +2753,7 @@ impl<'a> ShardExecutor<'a> {
                     self.retire_completed_and_pop_next(
                         group_id,
                         task_key,
+                        elapsed_ns,
                         coop_used,
                         pure_virt,
                         single_group,
@@ -2713,6 +2898,7 @@ impl<'a> ShardExecutor<'a> {
 
         loop {
             let mut pass_all_yield = true;
+            let mut pass_all_done = true;
             // SAFETY: Single-threaded `!Send` shard.
             unsafe {
                 let fb = &mut *state.fast_burst.get();
@@ -2757,6 +2943,7 @@ impl<'a> ShardExecutor<'a> {
                                 let _ = self.finish_pending_and_pop_next(
                                     SchedGroupId::DEFAULT,
                                     tk,
+                                    0,
                                     coop_used,
                                     pure_virt,
                                     true,
@@ -2769,6 +2956,7 @@ impl<'a> ShardExecutor<'a> {
                                 let _ = self.retire_completed_and_pop_next(
                                     SchedGroupId::DEFAULT,
                                     tk,
+                                    0,
                                     coop_used,
                                     pure_virt,
                                     true,
@@ -2789,9 +2977,13 @@ impl<'a> ShardExecutor<'a> {
                 }
 
                 let out_tag = match res {
-                    Poll::Pending if self_yield => FAST_OUT_YIELD,
+                    Poll::Pending if self_yield => {
+                        pass_all_done = false;
+                        FAST_OUT_YIELD
+                    }
                     Poll::Pending => {
                         pass_all_yield = false;
+                        pass_all_done = false;
                         FAST_OUT_WAIT
                     }
                     Poll::Ready(()) => {
@@ -2841,7 +3033,7 @@ impl<'a> ShardExecutor<'a> {
                         }
                     }
                     if from_nursery {
-                        ex.sched.spill_nursery_to_default_ring(items_slice);
+                        ShardCtx::spill_nursery_in_exec(ex, items_slice);
                     }
                     ex.sched
                         .charge_poll_batch(SchedGroupId::DEFAULT, polled as u32, burst_cost_ns);
@@ -2849,7 +3041,8 @@ impl<'a> ShardExecutor<'a> {
                 return Some((polled, 0));
             }
 
-            let (completed, ext_wakers, ext_len) = state.with_exec(|ex| {
+            let mut ext_out: [MaybeUninit<Waker>; 16] = [const { MaybeUninit::uninit() }; 16];
+            let (completed, ext_len) = state.with_exec(|ex| {
                 if from_nursery {
                     ex.sched.consume_nursery(job_count as u32);
                 } else {
@@ -2858,12 +3051,23 @@ impl<'a> ShardExecutor<'a> {
                 }
                 // SAFETY: Single-threaded `!Send` shard.
                 let fb = unsafe { &*state.fast_burst.get() };
-                let r = Self::commit_fast_outcomes_in_exec(ex, fb, job_count, prior_yield_passes);
+                let r = Self::commit_fast_outcomes_in_exec(
+                    ex,
+                    state.waker_page,
+                    fb,
+                    job_count,
+                    prior_yield_passes,
+                    pass_all_yield,
+                    pass_all_done,
+                    &mut ext_out,
+                );
                 ex.sched
                     .charge_poll_batch(SchedGroupId::DEFAULT, polled as u32, burst_cost_ns);
                 r
             });
-            for w in ext_wakers.into_iter().take(ext_len).flatten() {
+            for slot in ext_out.iter_mut().take(ext_len) {
+                // SAFETY: `ext_out[0..ext_len]` was initialized by `commit_fast_outcomes_in_exec`.
+                let w = unsafe { slot.assume_init_read() };
                 w.wake();
             }
             return Some((polled, completed));
@@ -2883,15 +3087,25 @@ impl<'a> ShardExecutor<'a> {
         c
     }
 
-    #[allow(unsafe_code, clippy::too_many_lines, clippy::cast_possible_truncation)]
+    #[inline]
+    #[allow(
+        unsafe_code,
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation
+    )]
     fn commit_fast_outcomes_in_exec(
         ex: &mut ExecCore<'a>,
+        waker_page: &WakerPage<'a>,
         fb: &FastBurstState,
         count: usize,
         extra_yield_polls: u32,
-    ) -> (usize, [Option<Waker>; 16], usize) {
+        all_yield: bool,
+        all_done: bool,
+        ext_out: &mut [MaybeUninit<Waker>; 16],
+    ) -> (usize, usize) {
         if count == 0 {
-            return (0, [const { None }; 16], 0);
+            return (0, 0);
         }
         let poll_delta = extra_yield_polls.wrapping_add(1);
         // SAFETY: `fb.items[0..count]` was initialized by `try_poll_fast_burst`.
@@ -2899,11 +3113,7 @@ impl<'a> ShardExecutor<'a> {
             unsafe { core::slice::from_raw_parts(fb.items.as_ptr().cast::<ReadyItem>(), count) };
 
         // Fast homogeneous Case 1: All `count` tasks yielded (`0` stack arrays, `0` SlotMap mutations!).
-        if fb
-            .outcomes
-            .get(..count)
-            .is_some_and(|s| s.iter().all(|&o| o == FAST_OUT_YIELD))
-        {
+        if all_yield {
             for item in items_slice {
                 let slot_idx = (item.raw_key as u32) as usize;
                 if let Some(hdr) = ex.headers.get_mut(slot_idx) {
@@ -2912,16 +3122,15 @@ impl<'a> ShardExecutor<'a> {
                     hdr.wait_kind = WaitKind::Yielded as u8;
                 }
             }
+            if ex.sched.remaining_in_group(SchedGroupId::DEFAULT) < items_slice.len() {
+                ShardCtx::compact_ring_in_exec(ex, SchedGroupId::DEFAULT);
+            }
             let _ = ex.sched.enqueue_batch_default(items_slice);
-            return (0, [const { None }; 16], 0);
+            return (0, 0);
         }
 
         // Fast homogeneous Case 2: All `count` tasks completed (`SlotMap::remove_by_raw_with`!).
-        if fb
-            .outcomes
-            .get(..count)
-            .is_some_and(|s| s.iter().all(|&o| o == FAST_OUT_DONE))
-        {
+        if all_done {
             let mut small_free: [MaybeUninit<u32>; 64] = [const { MaybeUninit::uninit() }; 64];
             let mut small_free_len = 0usize;
             let mut pool_free_target: Option<&'a TaskPoolCommon> = None;
@@ -2929,7 +3138,7 @@ impl<'a> ShardExecutor<'a> {
             let mut pool_free_len = 0usize;
             let mut has_any_cold = false;
 
-            let slabs_ref = &mut ex.slabs;
+            let slabs_ref = ex.slabs;
             let removed_count = ex.tasks.remove_by_raw_with(
                 items_slice,
                 |it| it.raw_key,
@@ -2965,9 +3174,13 @@ impl<'a> ShardExecutor<'a> {
                 },
             );
 
+            let clear_wakers = waker_page.ever_used();
             for item in items_slice {
-                let slot_idx = (item.raw_key as u32) as usize;
-                if let Some(hdr) = ex.headers.get_mut(slot_idx) {
+                let idx_u32 = item.raw_key as u32;
+                if clear_wakers {
+                    waker_page.clear_task_slot(idx_u32);
+                }
+                if let Some(hdr) = ex.headers.get_mut(idx_u32 as usize) {
                     hdr.mark_free();
                 }
             }
@@ -2990,12 +3203,28 @@ impl<'a> ShardExecutor<'a> {
             }
 
             if !has_any_cold {
-                return (removed_count, [const { None }; 16], 0);
+                return (removed_count, 0);
             }
-            let (ext_wakers, ext_len) = Self::drain_cold_completions_in_exec(ex, items_slice);
-            return (removed_count, ext_wakers, ext_len);
+            let ext_len = Self::drain_cold_completions_in_exec(ex, items_slice, ext_out);
+            return (removed_count, ext_len);
         }
 
+        Self::commit_fast_mixed_in_exec(ex, waker_page, fb, items_slice, poll_delta, ext_out)
+    }
+
+    #[inline(never)]
+    #[allow(unsafe_code, clippy::too_many_lines)]
+    fn commit_fast_mixed_in_exec(
+        ex: &mut ExecCore<'a>,
+        waker_page: &WakerPage<'a>,
+        fb: &FastBurstState,
+        items_slice: &[ReadyItem],
+        poll_delta: u32,
+        ext_out: &mut [MaybeUninit<Waker>; 16],
+    ) -> (usize, usize) {
+        if items_slice.is_empty() {
+            return (0, 0);
+        }
         // Mixed outcome batch fallback.
         let mut yield_items: [MaybeUninit<ReadyItem>; 64] = [const { MaybeUninit::uninit() }; 64];
         let mut yield_len = 0usize;
@@ -3007,7 +3236,6 @@ impl<'a> ShardExecutor<'a> {
         let mut completed = 0usize;
         let mut local_wakes: [MaybeUninit<SlotKey>; 64] = [const { MaybeUninit::uninit() }; 64];
         let mut local_wake_len = 0usize;
-        let mut ext_wakers: [Option<Waker>; 16] = [const { None }; 16];
         let mut ext_len = 0usize;
 
         for (i, &item) in items_slice.iter().enumerate() {
@@ -3074,11 +3302,12 @@ impl<'a> ShardExecutor<'a> {
                                 removed.flags,
                                 &mut local_wakes,
                                 &mut local_wake_len,
-                                &mut ext_wakers,
+                                ext_out,
                                 &mut ext_len,
                             );
                         }
                     }
+                    waker_page.clear_task_slot(tk.index());
                     if let Some(hdr) = ex.headers.get_mut(slot_idx) {
                         hdr.mark_free();
                     }
@@ -3104,6 +3333,9 @@ impl<'a> ShardExecutor<'a> {
             pool.release_batch(s);
         }
         if yield_len > 0 {
+            if ex.sched.remaining_in_group(SchedGroupId::DEFAULT) < yield_len {
+                ShardCtx::compact_ring_in_exec(ex, SchedGroupId::DEFAULT);
+            }
             // SAFETY: `yield_items[0..yield_len]` initialized above.
             let ys = unsafe {
                 core::slice::from_raw_parts(yield_items.as_ptr().cast::<ReadyItem>(), yield_len)
@@ -3117,7 +3349,7 @@ impl<'a> ShardExecutor<'a> {
             let tk = unsafe { tk_mu.assume_init() };
             let _ = ShardCtx::wake_in_exec(ex, tk);
         }
-        (completed, ext_wakers, ext_len)
+        (completed, ext_len)
     }
 
     #[cold]
@@ -3126,10 +3358,10 @@ impl<'a> ShardExecutor<'a> {
     fn drain_cold_completions_in_exec(
         ex: &mut ExecCore<'a>,
         items: &[ReadyItem],
-    ) -> ([Option<Waker>; 16], usize) {
+        ext_out: &mut [MaybeUninit<Waker>; 16],
+    ) -> usize {
         let mut local_wakes: [MaybeUninit<SlotKey>; 64] = [const { MaybeUninit::uninit() }; 64];
         let mut local_wake_len = 0usize;
-        let mut ext_wakers: [Option<Waker>; 16] = [const { None }; 16];
         let mut ext_len = 0usize;
         for item in items {
             if let Some(tk) = SlotKey::from_u64(item.raw_key) {
@@ -3139,7 +3371,7 @@ impl<'a> ShardExecutor<'a> {
                     META_HAS_COLD,
                     &mut local_wakes,
                     &mut local_wake_len,
-                    &mut ext_wakers,
+                    ext_out,
                     &mut ext_len,
                 );
             }
@@ -3151,7 +3383,7 @@ impl<'a> ShardExecutor<'a> {
             let wk = unsafe { wk_mu.assume_init() };
             let _ = ShardCtx::wake_in_exec(ex, wk);
         }
-        (ext_wakers, ext_len)
+        ext_len
     }
 
     #[cold]
@@ -3162,45 +3394,39 @@ impl<'a> ShardExecutor<'a> {
         flags: u8,
         local_wakes: &mut [MaybeUninit<SlotKey>; 64],
         local_wake_len: &mut usize,
-        ext_wakers: &mut [Option<Waker>; 16],
+        ext_out: &mut [MaybeUninit<Waker>; 16],
         ext_len: &mut usize,
     ) {
         let slot_idx = tk.index() as usize;
-        if let Some(cm) = ex.cold_meta.get_mut(slot_idx) {
-            let sk_opt = cm.scope_key.take();
-            let prev = cm.scope_prev;
-            let next = cm.scope_next;
-            cm.scope_prev = NONE_U32;
-            cm.scope_next = NONE_U32;
-            let jw = cm.join_waiter_task.take();
-
-            if sk_opt.is_some() {
-                let (sw, sext) = Self::unlink_removed_from_scope(ex, tk, sk_opt, prev, next);
-                if let Some(s_tk) = sw
-                    && let Some(lw) = local_wakes.get_mut(*local_wake_len)
-                {
-                    let _ = lw.write(s_tk);
-                    *local_wake_len = local_wake_len.wrapping_add(1);
-                }
-                if let Some(w) = sext
-                    && let Some(dst) = ext_wakers.get_mut(*ext_len)
-                {
-                    *dst = Some(w);
-                    *ext_len = ext_len.wrapping_add(1);
-                }
-            }
-            if let Some(j_tk) = jw
+        let (sk_opt, jw) = ex.cold_meta.get_mut(slot_idx).map_or((None, None), |cm| {
+            (cm.scope_key, cm.join_waiter_task.take())
+        });
+        if let Some(sk) = sk_opt {
+            let (sw, sext) = ShardCtx::unlink_scope_cold_links(ex, tk, sk);
+            if let Some(s_tk) = sw
                 && let Some(lw) = local_wakes.get_mut(*local_wake_len)
             {
-                let _ = lw.write(j_tk);
+                let _ = lw.write(s_tk);
                 *local_wake_len = local_wake_len.wrapping_add(1);
             }
+            if let Some(w) = sext
+                && let Some(dst) = ext_out.get_mut(*ext_len)
+            {
+                let _ = dst.write(w);
+                *ext_len = ext_len.wrapping_add(1);
+            }
+        }
+        if let Some(j_tk) = jw
+            && let Some(lw) = local_wakes.get_mut(*local_wake_len)
+        {
+            let _ = lw.write(j_tk);
+            *local_wake_len = local_wake_len.wrapping_add(1);
         }
         if (flags & META_EXT_JOIN) != 0
             && let Some(w) = ex.join_ext_wakers.get_mut(slot_idx).and_then(Option::take)
-            && let Some(dst) = ext_wakers.get_mut(*ext_len)
+            && let Some(dst) = ext_out.get_mut(*ext_len)
         {
-            *dst = Some(w);
+            let _ = dst.write(w);
             *ext_len = ext_len.wrapping_add(1);
         }
     }
@@ -3243,6 +3469,7 @@ impl<'a> ShardExecutor<'a> {
         &self,
         group_id: SchedGroupId,
         task_key: SlotKey,
+        elapsed_ns: u64,
         coop_used: u16,
         pure_virt: bool,
         single_group: bool,
@@ -3251,29 +3478,46 @@ impl<'a> ShardExecutor<'a> {
     ) -> Option<NextJob<'a>> {
         let (cancel_after_poll, next_job) = self.state.with_exec(|ex| {
             if !single_group {
-                ex.sched.charge_poll(group_id, 0, coop_used, pure_virt);
+                ex.sched
+                    .charge_poll(group_id, elapsed_ns, coop_used, pure_virt);
             }
             let slot_idx = task_key.index() as usize;
             let mut cancel_req = false;
             let mut yielded_enq = false;
+            let mut self_yield_item = None;
             if let Some(meta) = ex.tasks.get_mut(task_key) {
                 meta.flags &= !META_RUNNING;
                 if (meta.flags & META_CANCEL_REQ) != 0 {
                     cancel_req = true;
                 } else if self_yield && (meta.flags & META_QUEUED) == 0 {
-                    let item = ReadyItem {
-                        raw_key: task_key.to_u64(),
-                        frame_ptr: meta.frame_ptr,
-                        poll_fn: meta.vtable.poll_fn,
-                    };
-                    if ex.sched.enqueue_unqueued(meta.group, item) {
-                        meta.flags |= META_QUEUED;
-                        yielded_enq = true;
-                    }
+                    self_yield_item = Some((
+                        meta.group,
+                        ReadyItem {
+                            raw_key: task_key.to_u64(),
+                            frame_ptr: meta.frame_ptr,
+                            poll_fn: meta.vtable.poll_fn,
+                        },
+                    ));
                 }
+            }
+            if let Some((grp, item)) = self_yield_item
+                && ShardCtx::enqueue_item_in_exec(ex, grp, item)
+            {
+                if let Some(meta) = ex.tasks.get_mut(task_key) {
+                    meta.flags |= META_QUEUED;
+                }
+                yielded_enq = true;
             }
             if let Some(hdr) = ex.headers.get_mut(slot_idx) {
                 hdr.poll_count = hdr.poll_count.wrapping_add(1);
+                if elapsed_ns > 0 {
+                    hdr.total_cpu_ns = hdr.total_cpu_ns.saturating_add(elapsed_ns);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let max_u32 = elapsed_ns.min(u64::from(u32::MAX)) as u32;
+                    if max_u32 > hdr.max_poll_ns {
+                        hdr.max_poll_ns = max_u32;
+                    }
+                }
                 if yielded_enq {
                     hdr.state = TaskExecState::Runnable as u8;
                     hdr.wait_kind = WaitKind::Yielded as u8;
@@ -3300,11 +3544,12 @@ impl<'a> ShardExecutor<'a> {
     }
 
     #[inline(always)]
-    #[allow(clippy::inline_always)]
+    #[allow(clippy::inline_always, clippy::too_many_arguments)]
     fn retire_completed_and_pop_next(
         &self,
         group_id: SchedGroupId,
         task_key: SlotKey,
+        elapsed_ns: u64,
         coop_used: u16,
         pure_virt: bool,
         single_group: bool,
@@ -3313,7 +3558,8 @@ impl<'a> ShardExecutor<'a> {
         // Note: `poll_erased` already dropped `F` in place upon `Poll::Ready(())`!
         let (next_job, join_ext, scope_ext) = self.state.with_exec(|ex| {
             if !single_group {
-                ex.sched.charge_poll(group_id, 0, coop_used, pure_virt);
+                ex.sched
+                    .charge_poll(group_id, elapsed_ns, coop_used, pure_virt);
             }
             ex.sched.set_running_group(None);
             let Some(removed) = ex.tasks.remove(task_key) else {
@@ -3327,6 +3573,7 @@ impl<'a> ShardExecutor<'a> {
             if (removed.flags & META_QUEUED) != 0 {
                 ex.sched.dec_runnable_on_cancel();
             }
+            self.state.waker_page.clear_task_slot(task_key.index());
             let slot_idx = task_key.index() as usize;
             if let Some(hdr) = ex.headers.get_mut(slot_idx) {
                 hdr.mark_free();
@@ -3334,21 +3581,11 @@ impl<'a> ShardExecutor<'a> {
             let mut scope_ext = None;
             let mut join_ext = None;
             if (removed.flags & META_HAS_COLD) != 0 {
-                let mut jw = None;
-                let mut sk_opt = None;
-                let mut prev = NONE_U32;
-                let mut next = NONE_U32;
-                if let Some(cm) = ex.cold_meta.get_mut(slot_idx) {
-                    jw = cm.join_waiter_task.take();
-                    sk_opt = cm.scope_key.take();
-                    prev = cm.scope_prev;
-                    next = cm.scope_next;
-                    cm.scope_prev = NONE_U32;
-                    cm.scope_next = NONE_U32;
-                }
-                if sk_opt.is_some() {
-                    let (sw, sext) =
-                        Self::unlink_removed_from_scope(ex, task_key, sk_opt, prev, next);
+                let (jw, sk_opt) = ex.cold_meta.get_mut(slot_idx).map_or((None, None), |cm| {
+                    (cm.join_waiter_task.take(), cm.scope_key)
+                });
+                if let Some(sk) = sk_opt {
+                    let (sw, sext) = ShardCtx::unlink_scope_cold_links(ex, task_key, sk);
                     scope_ext = sext;
                     if let Some(s_tk) = sw {
                         let _ = ShardCtx::wake_in_exec(ex, s_tk);
@@ -3417,65 +3654,29 @@ impl<'a> ShardExecutor<'a> {
         }
     }
 
-    fn unlink_removed_from_scope(
-        ex: &mut ExecCore<'a>,
-        task_key: SlotKey,
-        scope_key_opt: Option<ScopeKey>,
-        prev_idx: u32,
-        next_idx: u32,
-    ) -> (Option<SlotKey>, Option<Waker>) {
-        let Some(sk) = scope_key_opt else {
-            return (None, None);
-        };
-        let next_key = ShardCtx::slot_key_from_hdr(ex, next_idx);
-        let prev_key = ShardCtx::slot_key_from_hdr(ex, prev_idx);
-        if let Some(pk) = prev_key
-            && ex.tasks.contains_key(pk)
-            && let Some(p_cm) = ex.cold_meta.get_mut(pk.index() as usize)
-        {
-            p_cm.scope_next = next_idx;
-        }
-        if let Some(nk) = next_key
-            && ex.tasks.contains_key(nk)
-            && let Some(n_cm) = ex.cold_meta.get_mut(nk.index() as usize)
-        {
-            n_cm.scope_prev = prev_idx;
-        }
-        let Some(scope) = ex.scopes.get_mut(sk) else {
-            return (None, None);
-        };
-        if scope.head == Some(task_key) {
-            scope.head = next_key;
-        }
-        scope.live_count = scope.live_count.saturating_sub(1);
-        if scope.live_count == 0 {
-            let local_w = scope.waiter_task.take();
-            let ext_w = ex
-                .scope_ext_wakers
-                .get_mut(sk.index() as usize)
-                .and_then(Option::take);
-            return (local_w, ext_w);
-        }
-        (None, None)
-    }
-
     /// **Stage 4/5:** Flushes up to `max_ops` staged I/O submissions to the backend driver.
-    pub fn flush_staged_io<F>(&self, max_ops: usize, emit: F) -> usize
+    pub fn flush_staged_io<F>(&mut self, max_ops: usize, emit: F) -> usize
     where
         F: FnMut(StagedOpView<'_, 'a>),
     {
-        self.state
-            .with_io(|table| table.flush_staged_batch(max_ops, emit))
+        if self.state.driving.replace(true) {
+            borrow_violation_abort();
+        }
+        let n = self
+            .state
+            .with_io(|table| table.flush_staged_batch(max_ops, emit));
+        self.state.driving.set(false);
+        n
     }
 
     /// Pops pending `ASYNC_CANCEL` target keys queued by dropped or timed-out `IoFuture`s.
-    pub fn pop_cancel_request(&self) -> Option<SlotKey> {
+    pub fn pop_cancel_request(&mut self) -> Option<SlotKey> {
         self.state.with_io(InFlightTable::pop_next_cancel_request)
     }
 
     /// Runs ready tasks until the ready queue drains or `max_polls` is reached.
     #[must_use]
-    pub fn drain_ready(&self, max_polls: usize) -> (usize, usize) {
+    pub fn drain_ready(&mut self, max_polls: usize) -> (usize, usize) {
         self.poll_ready_tasks(max_polls)
     }
 
@@ -3500,6 +3701,8 @@ impl<'a> ShardExecutor<'a> {
                 break;
             }
         }
+
+        self.state.with_exec(|ex| ex.wakers.unregister());
 
         // Reclaim all remaining `InFlightTable` DMA leases cleanly before `Arena` tears down.
         self.state.with_io(InFlightTable::clear_and_reclaim_all);

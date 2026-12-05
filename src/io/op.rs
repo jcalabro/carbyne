@@ -5,9 +5,13 @@ use crate::net::SocketAddr;
 use crate::path::{FileMode, OpenHow};
 use crate::{Errno, Fd};
 
+use super::buf::IoBuf;
 use super::cap::{
-    DirectAlignError, FileCap, RawIoHandle, ShutdownHow, TcpConn, TcpListenerCap, UdpSock,
+    DirCap, DirectAlignError, FileCap, RawIoHandle, ShutdownHow, TcpConn, TcpListenerCap, UdpSock,
 };
+
+/// Byte offset inside an `IoBuf` where `Statx` stores its NUL-terminated path (`0..256` receives `struct statx`).
+pub const STATX_PATH_OFFSET: usize = 256;
 
 /// Error returned by `send_all` / `write_all` loops when an error or deadline cuts transfer short,
 /// reporting the exact prefix byte count already transferred before failure.
@@ -101,30 +105,46 @@ pub enum OpDescriptor {
     /// Truncates or extends a file (`IORING_OP_FTRUNCATE`).
     Ftruncate { handle: RawIoHandle, len: u64 },
     /// Capability-confined file open (`IORING_OP_OPENAT2`).
-    /// `path_hash_or_id` carries an arena path slot index; raw C-string pointer is passed by the
-    /// live caller frame pinned for the duration of the op.
+    /// The NUL-terminated relative path (`path_len` non-NUL bytes + `0x00`) resides at `[0..=path_len]`
+    /// inside the operation's `WriteBuf`/`WriteSlice` `DmaResource` so it stays pinned through `Zombie`.
     OpenAt2 {
         dir: RawIoHandle,
         how: OpenHow,
+        path_len: u16,
         direct_io: bool,
         allocate_direct_slot: bool,
     },
     /// Queries file metadata (`IORING_OP_STATX`).
+    /// Bytes `[0..256]` of the `ReadBuf` receive `struct statx` / [`FileStat`]; bytes
+    /// `[path_offset..=path_offset + path_len]` hold the NUL-terminated path.
     Statx {
         dir: RawIoHandle,
         mask: u32,
         flags: u32,
+        path_offset: u16,
+        path_len: u16,
     },
-    /// Unlinks a file or empty directory (`IORING_OP_UNLINKAT`).
-    UnlinkAt { dir: RawIoHandle, flags: u32 },
-    /// Atomically renames a path (`IORING_OP_RENAMEAT`).
+    /// Unlinks a file or empty directory (`IORING_OP_UNLINKAT`); NUL-terminated path in `WriteBuf`.
+    UnlinkAt {
+        dir: RawIoHandle,
+        path_len: u16,
+        flags: u32,
+    },
+    /// Atomically renames `old_path\0` (`[0..=old_len]`) to `new_path\0` (`[new_offset..=new_offset + new_len]`) in `WriteBuf`.
     RenameAt2 {
         old_dir: RawIoHandle,
         new_dir: RawIoHandle,
+        old_len: u16,
+        new_offset: u16,
+        new_len: u16,
         flags: u32,
     },
-    /// Creates a directory (`IORING_OP_MKDIRAT`).
-    MkdirAt { dir: RawIoHandle, mode: FileMode },
+    /// Creates a directory (`IORING_OP_MKDIRAT`); NUL-terminated path in `WriteBuf`.
+    MkdirAt {
+        dir: RawIoHandle,
+        path_len: u16,
+        mode: FileMode,
+    },
     /// Closes an OS or direct descriptor (`IORING_OP_CLOSE`).
     Close { handle: RawIoHandle },
     /// Accepts incoming TCP connection(s) (`IORING_OP_ACCEPT`, single or multishot).
@@ -414,6 +434,145 @@ impl Submission {
     pub const fn close_raw(handle: RawIoHandle) -> Self {
         Self::new(OpDescriptor::Close { handle })
     }
+
+    /// Writes `path` + trailing NUL into `buf` and returns a Zombie-safe `OpenAt2` submission.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn open_at2(
+        dir: &DirCap,
+        path: &[u8],
+        how: OpenHow,
+        direct_io: bool,
+        buf: &mut IoBuf<'_>,
+    ) -> Result<Self, Errno> {
+        let path_len = stage_c_path_into(buf, path)?;
+        Ok(Self::new(OpDescriptor::OpenAt2 {
+            dir: dir.raw_handle(),
+            how,
+            path_len,
+            direct_io,
+            allocate_direct_slot: false,
+        }))
+    }
+
+    /// Stages `[0..256]` zeroed `statx` output area + `[256..=256 + path_len]` NUL-terminated path into `buf`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn statx(
+        dir: &DirCap,
+        path: &[u8],
+        mask: u32,
+        flags: u32,
+        buf: &mut IoBuf<'_>,
+    ) -> Result<Self, Errno> {
+        if path.contains(&0)
+            || path.len() > (u16::MAX as usize).saturating_sub(STATX_PATH_OFFSET + 1)
+        {
+            return Err(Errno::EINVAL);
+        }
+        let total = STATX_PATH_OFFSET
+            .checked_add(path.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Errno::EINVAL)?;
+        if total > buf.capacity() {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        buf.clear();
+        buf.resize_zeroed(STATX_PATH_OFFSET)
+            .map_err(|_| Errno::ENOMEM)?;
+        buf.put_slice(path).map_err(|_| Errno::ENOMEM)?;
+        buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
+        Ok(Self::new(OpDescriptor::Statx {
+            dir: dir.raw_handle(),
+            mask,
+            flags,
+            path_offset: STATX_PATH_OFFSET as u16,
+            path_len: path.len() as u16,
+        }))
+    }
+
+    /// Writes `path` + trailing NUL into `buf` and returns a Zombie-safe `UnlinkAt` submission.
+    pub fn unlink_at(
+        dir: &DirCap,
+        path: &[u8],
+        flags: u32,
+        buf: &mut IoBuf<'_>,
+    ) -> Result<Self, Errno> {
+        let path_len = stage_c_path_into(buf, path)?;
+        Ok(Self::new(OpDescriptor::UnlinkAt {
+            dir: dir.raw_handle(),
+            path_len,
+            flags,
+        }))
+    }
+
+    /// Writes `path` + trailing NUL into `buf` and returns a Zombie-safe `MkdirAt` submission.
+    pub fn mkdir_at(
+        dir: &DirCap,
+        path: &[u8],
+        mode: FileMode,
+        buf: &mut IoBuf<'_>,
+    ) -> Result<Self, Errno> {
+        let path_len = stage_c_path_into(buf, path)?;
+        Ok(Self::new(OpDescriptor::MkdirAt {
+            dir: dir.raw_handle(),
+            path_len,
+            mode,
+        }))
+    }
+
+    /// Writes `old_path\0new_path\0` into `buf` and returns a Zombie-safe `RenameAt2` submission.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn rename_at2(
+        old_dir: &DirCap,
+        old_path: &[u8],
+        new_dir: &DirCap,
+        new_path: &[u8],
+        flags: u32,
+        buf: &mut IoBuf<'_>,
+    ) -> Result<Self, Errno> {
+        if old_path.is_empty()
+            || new_path.is_empty()
+            || old_path.contains(&0)
+            || new_path.contains(&0)
+        {
+            return Err(Errno::EINVAL);
+        }
+        let new_offset = old_path.len().checked_add(1).ok_or(Errno::EINVAL)?;
+        let total = new_offset
+            .checked_add(new_path.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Errno::EINVAL)?;
+        if total > u16::MAX as usize || total > buf.capacity() {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        buf.clear();
+        buf.put_slice(old_path).map_err(|_| Errno::ENOMEM)?;
+        buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
+        buf.put_slice(new_path).map_err(|_| Errno::ENOMEM)?;
+        buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
+        Ok(Self::new(OpDescriptor::RenameAt2 {
+            old_dir: old_dir.raw_handle(),
+            new_dir: new_dir.raw_handle(),
+            old_len: old_path.len() as u16,
+            new_offset: new_offset as u16,
+            new_len: new_path.len() as u16,
+            flags,
+        }))
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn stage_c_path_into(buf: &mut IoBuf<'_>, path: &[u8]) -> Result<u16, Errno> {
+    if path.is_empty() || path.contains(&0) {
+        return Err(Errno::EINVAL);
+    }
+    let total = path.len().checked_add(1).ok_or(Errno::EINVAL)?;
+    if total > u16::MAX as usize || total > buf.capacity() {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    buf.clear();
+    buf.put_slice(path).map_err(|_| Errno::ENOMEM)?;
+    buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
+    Ok(path.len() as u16)
 }
 
 /// Portable completion flags corresponding to `io_uring` `cqe.flags`.

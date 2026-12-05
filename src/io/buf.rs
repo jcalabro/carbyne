@@ -5,7 +5,7 @@ use core::mem::{self, ManuallyDrop, MaybeUninit};
 use core::ops::{Bound, Deref, DerefMut, RangeBounds};
 use core::ptr::{self, NonNull};
 use core::slice;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::alloc::{Align, AllocError, Arena};
 use crate::collections::CapError;
@@ -13,6 +13,7 @@ use crate::collections::CapError;
 use super::ShardId;
 
 const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
+const MAX_KERNEL_IO_BYTES: usize = 0x7FFF_F000;
 
 /// Kernel ABI-exact `struct iovec` (`16` bytes on 64-bit, `8` bytes on 32-bit) for
 /// `IORING_REGISTER_BUFFERS` and `readv`/`writev`.
@@ -111,7 +112,7 @@ struct IoPoolInner<'a> {
     free_top: Cell<u32>,
     bump_next: Cell<u32>,
     returned_words: &'a [AtomicU64],
-    pending_foreign: AtomicU32,
+    has_returned: AtomicBool,
     in_flight_foreign: AtomicU32,
     poison_byte: Cell<Option<u8>>,
     buf_size: u32,
@@ -177,13 +178,13 @@ impl IoPoolInner<'_> {
         let bit = 1u64 << (idx & 63);
         if let Some(word) = self.returned_words.get(wi) {
             let _ = word.fetch_or(bit, Ordering::Release);
-            let _ = self.pending_foreign.fetch_add(1, Ordering::Release);
+            self.has_returned.store(true, Ordering::Release);
         }
     }
 
     #[inline]
     fn reap_foreign(&self) -> usize {
-        if self.pending_foreign.load(Ordering::Acquire) == 0 {
+        if !self.has_returned.load(Ordering::Acquire) {
             return 0;
         }
         self.reap_foreign_slow()
@@ -193,6 +194,9 @@ impl IoPoolInner<'_> {
     #[inline(never)]
     #[allow(unsafe_code, clippy::cast_possible_truncation)]
     fn reap_foreign_slow(&self) -> usize {
+        if !self.has_returned.swap(false, Ordering::Acquire) {
+            return 0;
+        }
         let mut reaped = 0u32;
         let mut top = self.free_top.get();
         let stack_base = self.free_indices.as_ptr();
@@ -222,7 +226,6 @@ impl IoPoolInner<'_> {
 
         if reaped > 0 {
             self.free_top.set(top);
-            let _ = self.pending_foreign.fetch_sub(reaped, Ordering::Relaxed);
             let _ = self.in_flight_foreign.fetch_sub(reaped, Ordering::Relaxed);
         }
         reaped as usize
@@ -280,7 +283,8 @@ impl<'a> IoPool<'a> {
         }
         let align_bytes = config.align.as_usize();
         let buf_bytes = config.buf_size as usize;
-        if buf_bytes == 0 || (buf_bytes & (align_bytes - 1)) != 0 {
+        if buf_bytes == 0 || buf_bytes > MAX_KERNEL_IO_BYTES || (buf_bytes & (align_bytes - 1)) != 0
+        {
             return Err(IoPoolError::InvalidBufferSize);
         }
 
@@ -336,7 +340,7 @@ impl<'a> IoPool<'a> {
                 free_top: Cell::new(0),
                 bump_next: Cell::new(0),
                 returned_words,
-                pending_foreign: AtomicU32::new(0),
+                has_returned: AtomicBool::new(false),
                 in_flight_foreign: AtomicU32::new(0),
                 poison_byte: Cell::new(config.poison_on_release),
                 buf_size: config.buf_size,
@@ -1227,7 +1231,7 @@ impl<'pool> IoSliceMut<'pool> {
 /// Cross-shard `Send` wrapper for a zero-copy [`IoBuf`] leased on `origin` shard (`seastar::foreign_ptr` analog).
 ///
 /// Occupies 16 bytes on 64-bit (`Option<ForeignIoBuf>` is also 16 bytes).
-/// If returned to `origin` shard, [`Self::try_reclaim_local`] unwraps back into a zero-atomic
+/// If returned to its home shard, [`Self::try_reclaim_into_pool`] unwraps back into a zero-atomic
 /// [`IoBuf`] in `O(1)`. If dropped on any shard or OS thread, `Drop` publishes its `buf_index`
 /// to `origin`'s wait-free 64-way atomic return bitset so `origin`'s non-atomic freelist is
 /// never touched off-thread.
@@ -1243,8 +1247,8 @@ const _: () = {
 };
 
 // SAFETY: `ForeignIoBuf` uniquely owns `[slot_ptr..slot_ptr + capacity]` and never accesses non-atomic
-// `Cell` fields on `pool` unless `try_reclaim_local` proves execution is back on `origin`.
-// Off-shard `Drop` uses only `AtomicU64::fetch_or(Release)` and `AtomicU32::fetch_add(Release)`.
+// `Cell` fields on `pool` unless `try_reclaim_into_pool` proves ownership via `!Sync` `&IoPool`.
+// Off-shard `Drop` uses only `AtomicU64::fetch_or(Release)` and `AtomicBool::store(Release)`.
 #[allow(unsafe_code)]
 unsafe impl Send for ForeignIoBuf<'_> {}
 
@@ -1360,28 +1364,7 @@ impl<'pool> ForeignIoBuf<'pool> {
         self.set_len_u32(0);
     }
 
-    /// Reclaims this buffer as a zero-atomic local [`IoBuf`] when back on `current_shard == self.origin()`.
-    ///
-    /// Note: Callers in multi-threaded mode must pass the true executing `ShardId` from `ShardCtx::shard_id()`.
-    /// For complete cross-pool safety even if two pools share a `ShardId` number across independent tests,
-    /// prefer [`Self::try_reclaim_into_pool`].
-    pub fn try_reclaim_local(self, current_shard: ShardId) -> Result<IoBuf<'pool>, Self> {
-        if current_shard != self.origin() {
-            return Err(self);
-        }
-        let manual = ManuallyDrop::new(self);
-        let _ = manual
-            .pool
-            .in_flight_foreign
-            .fetch_sub(1, Ordering::Relaxed);
-        Ok(IoBuf {
-            pool: manual.pool,
-            meta: manual.meta & 0x0000_FFFF_FFFF_FFFF,
-            _not_send: PhantomData,
-        })
-    }
-
-    /// Reclaims this buffer directly into its verified home [`IoPool`] (`0` SPSC hops, `100%` pool-identity checked).
+    /// Reclaims this buffer directly into its verified home [`IoPool`] (`0` SPSC hops, `100%` pool-identity & thread-affinity checked via `!Sync` `&IoPool`).
     pub fn try_reclaim_into_pool(
         self,
         home_pool: &'pool IoPool<'pool>,
@@ -1435,7 +1418,7 @@ struct ForeignPoolInner<'a, T> {
     free_top: Cell<u32>,
     bump_next: Cell<u32>,
     returned_words: &'a [AtomicU64],
-    pending_foreign: AtomicU32,
+    has_returned: AtomicBool,
     in_flight_foreign: AtomicU32,
     slot_stride: usize,
     capacity: u32,
@@ -1493,13 +1476,13 @@ impl<T> ForeignPoolInner<'_, T> {
         let bit = 1u64 << (idx & 63);
         if let Some(word) = self.returned_words.get(wi) {
             let _ = word.fetch_or(bit, Ordering::Release);
-            let _ = self.pending_foreign.fetch_add(1, Ordering::Release);
+            self.has_returned.store(true, Ordering::Release);
         }
     }
 
     #[inline]
     fn reap_foreign(&self) -> usize {
-        if self.pending_foreign.load(Ordering::Acquire) == 0 {
+        if !self.has_returned.load(Ordering::Acquire) {
             return 0;
         }
         self.reap_foreign_slow()
@@ -1509,6 +1492,9 @@ impl<T> ForeignPoolInner<'_, T> {
     #[inline(never)]
     #[allow(unsafe_code, clippy::cast_possible_truncation)]
     fn reap_foreign_slow(&self) -> usize {
+        if !self.has_returned.swap(false, Ordering::Acquire) {
+            return 0;
+        }
         let mut reaped = 0u32;
         let mut top = self.free_top.get();
         let stack_base = self.free_indices.as_ptr();
@@ -1548,7 +1534,6 @@ impl<T> ForeignPoolInner<'_, T> {
 
         if reaped > 0 {
             self.free_top.set(top);
-            let _ = self.pending_foreign.fetch_sub(reaped, Ordering::Relaxed);
             let _ = self.in_flight_foreign.fetch_sub(reaped, Ordering::Relaxed);
         }
         reaped as usize
@@ -1642,7 +1627,7 @@ impl<'a, T> ForeignPool<'a, T> {
                 free_top: Cell::new(0),
                 bump_next: Cell::new(0),
                 returned_words,
-                pending_foreign: AtomicU32::new(0),
+                has_returned: AtomicBool::new(false),
                 in_flight_foreign: AtomicU32::new(0),
                 slot_stride,
                 capacity,
@@ -1875,27 +1860,7 @@ impl<'pool, T> ForeignLease<'pool, T> {
         self.slot_index
     }
 
-    /// Reclaims this handle as a zero-atomic [`ForeignLocalLease`] when back on `origin` shard.
-    pub fn try_reclaim_local(
-        self,
-        current_shard: ShardId,
-    ) -> Result<ForeignLocalLease<'pool, T>, Self> {
-        if current_shard != self.origin {
-            return Err(self);
-        }
-        let manual = ManuallyDrop::new(self);
-        let _ = manual
-            .pool
-            .in_flight_foreign
-            .fetch_sub(1, Ordering::Relaxed);
-        Ok(ForeignLocalLease {
-            pool: manual.pool,
-            ptr: manual.ptr,
-            slot_index: manual.slot_index,
-        })
-    }
-
-    /// Reclaims this handle directly into its verified home [`ForeignPool`].
+    /// Reclaims this handle directly into its verified home [`ForeignPool`] (`!Sync` thread-affinity checked).
     pub fn try_reclaim_into_pool(
         self,
         home_pool: &'pool ForeignPool<'pool, T>,

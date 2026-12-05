@@ -278,7 +278,7 @@ fn bench_rt_and_sync(
     cfg.max_tasks = 128;
     cfg.inline_slabs = InlineSlabConfig::new(128, 16, 16);
     cfg.register_debug_root = false;
-    let Ok(exec) = arena.carve_shard_executor(cfg) else {
+    let Ok(mut exec) = arena.carve_shard_executor(cfg) else {
         return;
     };
     let ctx = exec.ctx();
@@ -307,8 +307,11 @@ fn bench_rt_and_sync(
     for s in &mut samples[..trials] {
         let t0 = clock.now().as_nanos();
         for _ in 0..batches {
-            let _ = ctx.spawn_batch_with(64, |_| make_yield_task(ctx, &counter));
-            let _ = exec.poll_ready_tasks(128);
+            let n = ctx.spawn_batch_with(64, |_| make_yield_task(ctx, &counter));
+            let (_, done) = exec.poll_ready_tasks(128);
+            if n != 64 || done != 64 {
+                rcore::exit(20);
+            }
         }
         let _ = black_box(counter.get());
         *s = clock.now().as_nanos().saturating_sub(t0);
@@ -324,9 +327,12 @@ fn bench_rt_and_sync(
     for s in &mut samples[..trials] {
         let t0 = clock.now().as_nanos();
         for _ in 0..batches {
-            let _ =
+            let n =
                 ctx.spawn_from_pool_batch_with(&task_pool, 64, |_| make_yield_task(ctx, &counter));
-            let _ = exec.poll_ready_tasks(128);
+            let (_, done) = exec.poll_ready_tasks(128);
+            if n != 64 || done != 64 {
+                rcore::exit(21);
+            }
         }
         let _ = black_box(counter.get());
         *s = clock.now().as_nanos().saturating_sub(t0);
@@ -347,7 +353,10 @@ fn bench_rt_and_sync(
                     h.detach();
                 }
             }
-            let _ = exec.poll_ready_tasks(128);
+            let (_, done) = exec.poll_ready_tasks(128);
+            if done != 64 {
+                rcore::exit(22);
+            }
         }
         let _ = black_box(counter.get());
         *s = clock.now().as_nanos().saturating_sub(t0);
