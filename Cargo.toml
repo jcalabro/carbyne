@@ -48,6 +48,10 @@ harness = false
 name = "domain_suite"
 harness = false
 
+[[test]]
+name = "io_suite"
+harness = false
+
 [[bench]]
 name = "alloc_bench"
 harness = false
@@ -64,6 +68,10 @@ harness = false
 name = "domain_bench"
 harness = false
 
+[[bench]]
+name = "rt_bench"
+harness = false
+
 # `.cargo/config.toml` sets `-C panic=abort` uniformly so `--lib`, `--tests`, and `--benches`
 # share a single `librcore` compilation unit without Cargo profile flag-hash splits.
 [profile.release]
@@ -74,6 +82,11 @@ overflow-checks = true
 
 [profile.bench]
 inherits = "release"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false
 
 [lints.rust]
 future_incompatible = { level = "deny", priority = -1 }

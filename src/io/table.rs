@@ -1,0 +1,1831 @@
+use core::fmt;
+use core::mem::MaybeUninit;
+use core::ptr;
+use core::task::Waker;
+
+use crate::Errno;
+use crate::alloc::{Align, AllocError, Arena, Zeroable};
+use crate::collections::{CapError, FullError, RingBuf, SlotKey, SlotMap};
+
+use super::buf::{ForeignIoBuf, IoBuf, IoSlice, IoSliceMut, RawIoLease};
+use super::op::{Completion, CompletionFlags, OpCode, OpDescriptor, Submission};
+
+const STATE_MASK: u8 = 0b0000_0111;
+const STATE_STAGED: u8 = 1;
+const STATE_SUBMITTED: u8 = 2;
+const STATE_COMPLETED: u8 = 3;
+const STATE_ZOMBIE: u8 = 4;
+
+const FLAG_ZC_TX: u8 = 1 << 3;
+const FLAG_MULTISHOT: u8 = 1 << 4;
+const FLAG_GOT_PRIMARY: u8 = 1 << 5;
+const FLAG_EXPECT_NOTIF: u8 = 1 << 6;
+const FLAG_GOT_NOTIF: u8 = 1 << 7;
+
+#[inline]
+#[allow(clippy::cast_possible_wrap)]
+const fn encode_res(res: Result<u32, Errno>) -> i32 {
+    match res {
+        Ok(n) => n as i32,
+        Err(err) => -(err.as_raw() as i32),
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn decode_res(raw: i32) -> Result<u32, Errno> {
+    if raw >= 0 {
+        Ok(raw.cast_unsigned())
+    } else {
+        let neg = raw.wrapping_neg().cast_unsigned();
+        let code = if neg > u16::MAX as u32 {
+            u16::MAX
+        } else {
+            neg as u16
+        };
+        Err(Errno::from_raw(code))
+    }
+}
+
+/// DMA buffer ownership attached to an [`InFlightTable`] operation.
+#[derive(Debug, Default)]
+pub enum DmaResource<'pool> {
+    /// Operation carries no leased `IoPool` buffer (e.g. `Nop`, `Fsync`, `Close`, `Accept`).
+    #[default]
+    None,
+    /// Full [`IoBuf`] target for DMA read/recv (device writes into `[0..capacity()]`).
+    ReadBuf(IoBuf<'pool>),
+    /// Full [`IoBuf`] source for DMA write/send (device reads from `[0..len()]`).
+    WriteBuf(IoBuf<'pool>),
+    /// Sub-window [`IoSliceMut`] target for positioned DMA read/recv.
+    ReadSlice(IoSliceMut<'pool>),
+    /// Sub-window [`IoSlice`] source for partial/offset DMA write/send.
+    WriteSlice(IoSlice<'pool>),
+    /// Cross-shard [`ForeignIoBuf`] source for zero-copy transmit (`SEND_ZC`) without payload copy.
+    ForeignWrite(ForeignIoBuf<'pool>),
+}
+
+impl<'pool> DmaResource<'pool> {
+    #[must_use]
+    #[inline]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Fixed-buffer registration index on the local shard's [`super::buf::IoPool`] (`None` for
+    /// `None` and cross-shard `ForeignWrite`).
+    #[must_use]
+    #[inline]
+    pub const fn buf_index(&self) -> Option<u16> {
+        match self {
+            Self::None | Self::ForeignWrite(_) => None,
+            Self::ReadBuf(b) | Self::WriteBuf(b) => Some(b.buf_index()),
+            Self::ReadSlice(s) => Some(s.buf_index()),
+            Self::WriteSlice(s) => Some(s.buf_index()),
+        }
+    }
+
+    /// Raw `(ptr, byte_len)` span exposed to kernel SQE setup.
+    #[must_use]
+    #[inline]
+    pub const fn raw_dma_span(&mut self) -> (*mut u8, u32) {
+        #[allow(clippy::cast_possible_truncation)]
+        match self {
+            Self::None => (ptr::null_mut(), 0),
+            Self::ReadBuf(b) => (b.as_mut_ptr(), b.capacity() as u32),
+            Self::WriteBuf(b) => (b.as_ptr().cast_mut(), b.len() as u32),
+            Self::ReadSlice(s) => (s.as_mut_ptr(), s.capacity() as u32),
+            Self::WriteSlice(s) => (s.as_ptr().cast_mut(), s.len() as u32),
+            Self::ForeignWrite(fb) => (fb.as_ptr().cast_mut(), fb.len() as u32),
+        }
+    }
+
+    /// Copies simulated inbound read bytes into a `ReadBuf` or `ReadSlice` safely, updating
+    /// initialized length and returning the byte count written.
+    pub fn write_simulated_read(&mut self, src: &[u8]) -> usize {
+        match self {
+            Self::ReadBuf(buf) => {
+                buf.clear();
+                let n = src.len().min(buf.capacity());
+                if let Some(prefix) = src.get(..n) {
+                    let _ = buf.put_slice(prefix);
+                }
+                n
+            }
+            Self::ReadSlice(slice_mut) => {
+                let uninit = slice_mut.as_uninit_slice_mut();
+                let n = src.len().min(uninit.len());
+                if let (Some(dst), Some(prefix)) = (uninit.get_mut(..n), src.get(..n)) {
+                    for (d, &b) in dst.iter_mut().zip(prefix.iter()) {
+                        let _ = d.write(b);
+                    }
+                }
+                n
+            }
+            Self::None | Self::WriteBuf(_) | Self::WriteSlice(_) | Self::ForeignWrite(_) => 0,
+        }
+    }
+
+    /// Reads simulated outbound write bytes from a `WriteBuf`, `WriteSlice`, or `ForeignWrite`.
+    #[must_use]
+    pub const fn simulated_write_bytes(&self) -> &[u8] {
+        match self {
+            Self::WriteBuf(buf) => buf.as_slice(),
+            Self::WriteSlice(slice_ro) => slice_ro.as_slice(),
+            Self::ForeignWrite(fb) => fb.as_slice(),
+            Self::None | Self::ReadBuf(_) | Self::ReadSlice(_) => &[],
+        }
+    }
+
+    /// Commits `bytes_transferred` after a real kernel DMA read initialized `[0..bytes_transferred]`
+    /// of the target buffer or slice.
+    ///
+    /// # Safety
+    ///
+    /// For `ReadBuf` / `ReadSlice`, the kernel must have initialized at least `bytes_transferred`
+    /// bytes starting at the target DMA address (and for `ReadSlice`, `[0..slice.offset()]` must
+    /// already be initialized).
+    #[inline]
+    #[allow(unsafe_code)]
+    pub unsafe fn commit_kernel_read(&mut self, bytes_transferred: usize) {
+        match self {
+            Self::ReadBuf(buf) => {
+                let capped = bytes_transferred.min(buf.capacity());
+                // SAFETY: Caller guarantees kernel DMA initialized `[0..capped]`.
+                unsafe {
+                    buf.set_init_len(capped);
+                }
+            }
+            Self::ReadSlice(_) => {
+                let prev = core::mem::take(self);
+                if let Self::ReadSlice(s) = prev {
+                    let capped = bytes_transferred.min(s.capacity());
+                    // SAFETY: Caller guarantees `[0..offset + capped]` is initialized.
+                    let whole = unsafe { s.finish_read(capped) };
+                    *self = Self::ReadBuf(whole);
+                }
+            }
+            Self::None | Self::WriteBuf(_) | Self::WriteSlice(_) | Self::ForeignWrite(_) => {}
+        }
+    }
+
+    /// Unwraps a local `IoBuf`/`IoSlice`/`IoSliceMut` variant back into its owned [`IoBuf`].
+    #[must_use]
+    #[inline]
+    pub fn into_io_buf(self) -> Option<IoBuf<'pool>> {
+        match self {
+            Self::None | Self::ForeignWrite(_) => None,
+            Self::ReadBuf(b) | Self::WriteBuf(b) => Some(b),
+            Self::ReadSlice(s) => Some(s.into_inner()),
+            Self::WriteSlice(s) => Some(s.into_inner()),
+        }
+    }
+
+    /// Unwraps a `ForeignWrite` variant back into its owned [`ForeignIoBuf`].
+    #[must_use]
+    #[inline]
+    pub fn into_foreign_buf(self) -> Option<ForeignIoBuf<'pool>> {
+        match self {
+            Self::ForeignWrite(fb) => Some(fb),
+            _ => None,
+        }
+    }
+}
+
+/// Tag stored in `HotSlot::dma_tag` selecting how the 16-byte `RawIoLease` + optional `(u32, u32)`
+/// slice window reconstructs [`DmaResource`].
+const DMA_TAG_NONE: u8 = 0;
+const DMA_TAG_READ_BUF: u8 = 1;
+const DMA_TAG_WRITE_BUF: u8 = 2;
+const DMA_TAG_READ_SLICE: u8 = 3;
+const DMA_TAG_WRITE_SLICE: u8 = 4;
+const DMA_TAG_FOREIGN_WRITE: u8 = 5;
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn decompose_dma(res: DmaResource<'_>) -> (u8, Option<RawIoLease<'_>>, Option<(u32, u32)>) {
+    match res {
+        DmaResource::None => (DMA_TAG_NONE, None, None),
+        DmaResource::ReadBuf(b) => (DMA_TAG_READ_BUF, Some(RawIoLease::from_io_buf(b)), None),
+        DmaResource::WriteBuf(b) => (DMA_TAG_WRITE_BUF, Some(RawIoLease::from_io_buf(b)), None),
+        DmaResource::ReadSlice(s) => {
+            let win = (s.offset() as u32, s.capacity() as u32);
+            (
+                DMA_TAG_READ_SLICE,
+                Some(RawIoLease::from_io_buf(s.into_inner())),
+                Some(win),
+            )
+        }
+        DmaResource::WriteSlice(s) => {
+            let win = (s.offset() as u32, s.len() as u32);
+            (
+                DMA_TAG_WRITE_SLICE,
+                Some(RawIoLease::from_io_buf(s.into_inner())),
+                Some(win),
+            )
+        }
+        DmaResource::ForeignWrite(fb) => (
+            DMA_TAG_FOREIGN_WRITE,
+            Some(RawIoLease::from_foreign_buf(fb)),
+            None,
+        ),
+    }
+}
+
+#[inline]
+fn reconstruct_dma(lease: RawIoLease<'_>, tag: u8, win: (u32, u32)) -> DmaResource<'_> {
+    if tag == DMA_TAG_READ_BUF {
+        return DmaResource::ReadBuf(lease.into_io_buf());
+    }
+    match tag {
+        DMA_TAG_WRITE_BUF => DmaResource::WriteBuf(lease.into_io_buf()),
+        DMA_TAG_FOREIGN_WRITE => DmaResource::ForeignWrite(lease.into_foreign_buf()),
+        DMA_TAG_READ_SLICE => {
+            let off = win.0 as usize;
+            let end = off.wrapping_add(win.1 as usize);
+            match lease.into_io_buf().slice_mut(off..end) {
+                Ok(s) => DmaResource::ReadSlice(s),
+                Err((_, orig)) => DmaResource::ReadBuf(orig),
+            }
+        }
+        DMA_TAG_WRITE_SLICE => {
+            let off = win.0 as usize;
+            let end = off.wrapping_add(win.1 as usize);
+            match lease.into_io_buf().slice(off..end) {
+                Ok(s) => DmaResource::WriteSlice(s),
+                Err((_, orig)) => DmaResource::WriteBuf(orig),
+            }
+        }
+        _ => DmaResource::ReadBuf(lease.into_io_buf()),
+    }
+}
+
+#[inline]
+#[allow(unsafe_code)]
+const fn lease_span_and_index(
+    lease: RawIoLease<'_>,
+    tag: u8,
+    win: (u32, u32),
+) -> (Option<u16>, *mut u8, u32) {
+    let base = lease.slot_ptr();
+    match tag {
+        DMA_TAG_READ_BUF => (Some(lease.buf_index()), base, lease.buf_capacity()),
+        DMA_TAG_WRITE_BUF => (Some(lease.buf_index()), base, lease.len()),
+        DMA_TAG_FOREIGN_WRITE => (None, base, lease.len()),
+        DMA_TAG_READ_SLICE | DMA_TAG_WRITE_SLICE => {
+            // SAFETY: `win.0 + win.1 <= buf_capacity` was validated when `IoSlice`/`IoSliceMut` was created.
+            let p = unsafe { base.add(win.0 as usize) };
+            (Some(lease.buf_index()), p, win.1)
+        }
+        _ => (None, ptr::null_mut(), 0),
+    }
+}
+
+/// Public lifecycle state of a slot in [`InFlightTable`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InFlightSlotState {
+    Free = 0,
+    Staged = 1,
+    Submitted = 2,
+    Completed = 3,
+    Zombie = 4,
+}
+
+impl InFlightSlotState {
+    #[inline]
+    const fn from_bits(state_flags: u8) -> Self {
+        match state_flags & STATE_MASK {
+            STATE_STAGED => Self::Staged,
+            STATE_SUBMITTED => Self::Submitted,
+            STATE_COMPLETED => Self::Completed,
+            STATE_ZOMBIE => Self::Zombie,
+            _ => Self::Free,
+        }
+    }
+}
+
+/// Contiguous `#[repr(C)]` Glass-Box diagnostic entry for external `microscope` inspection.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlightOpMeta {
+    pub key_raw: u64,
+    pub offset_or_arg: u64,
+    pub handle_id: i32,
+    pub bytes: u32,
+    pub buf_index: u16,
+    pub opcode: u8,
+    pub state: u8,
+    pub sched_group: u8,
+    pub flags: u8,
+    pub reserved: u16,
+}
+
+const _: () = assert!(size_of::<InFlightOpMeta>() == 32);
+
+// SAFETY: All fields of `InFlightOpMeta` are primitive integers where all-zeros represents `Free`.
+#[allow(unsafe_code)]
+unsafe impl Zeroable for InFlightOpMeta {}
+
+/// Error returned when staging into a full [`InFlightTable`], returning caller's [`DmaResource`] intact.
+pub type StageError<'pool> = FullError<DmaResource<'pool>>;
+
+/// Outcome of cancelling or dropping an operation in [`InFlightTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CancelAction {
+    /// Key was already completed/reclaimed or stale.
+    NotFound,
+    /// Operation was still `Staged` in userspace and reclaimed immediately without kernel cancel.
+    ReclaimedStaged,
+    /// Operation had already `Completed` and was reclaimed immediately.
+    ReclaimedCompleted,
+    /// Operation is live in kernel DMA; transitioned to `Zombie` and queued `ASYNC_CANCEL`.
+    TransitionedToZombie { cancel_sqe_queued: bool },
+}
+
+/// Outcome of feeding a [`Completion`] into [`InFlightTable::complete_cqe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionDisposition {
+    /// Internal runtime CQE (`ASYNC_CANCEL` ack or `MSG_RING` wakeup) or stale key.
+    IgnoredInternalOrStale,
+    /// Multi-CQE operation (`SEND_ZC` awaiting `F_NOTIF`) recorded partial progress; DMA stays pinned.
+    PendingMoreCqes,
+    /// Intermediate `F_MORE` item on a multishot operation; wakes waiter while keeping slot `Submitted`.
+    MultishotItem {
+        key: SlotKey,
+        result: Result<u32, Errno>,
+        flags: CompletionFlags,
+        waiter_task: Option<SlotKey>,
+    },
+    /// Operation reached `Completed`; caller task should be woken to harvest `(Result, DmaResource)`.
+    CompletedWake {
+        key: SlotKey,
+        waiter_task: Option<SlotKey>,
+    },
+    /// `Zombie` operation received a non-final CQE (`F_MORE`); buffer remains pinned!
+    ZombieAwaitingFinalCqe { key: SlotKey },
+    /// `Zombie` operation received its terminal CQE; slot & `IoBuf` were safely reclaimed!
+    ZombieReclaimed { key: SlotKey },
+}
+
+/// Borrowed view yielded by [`InFlightTable::pop_next_staged`] and [`InFlightTable::flush_staged_batch`].
+#[derive(Debug)]
+pub struct StagedOpView<'t, 'pool> {
+    pub key: SlotKey,
+    pub submission: Submission,
+    pub dma_ptr: *mut u8,
+    pub dma_len: u32,
+    pub buf_index: Option<u16>,
+    _marker: core::marker::PhantomData<&'t mut DmaResource<'pool>>,
+}
+
+/// 16-byte `Copy` Struct-of-Arrays hot entry inside `SlotMap` (`4` entries per 64B cache line).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct HotSlot {
+    waiter_task: Option<SlotKey>,
+    raw_res: i32,
+    state_flags: u8,
+    dma_tag: u8,
+    has_ext_waker: bool,
+    is_nop: bool,
+}
+
+const _: () = assert!(size_of::<HotSlot>() == 16);
+
+impl HotSlot {
+    #[inline]
+    const fn new_staged(sub: &Submission, dma_tag: u8) -> Self {
+        let is_nop = matches!(sub.op, OpDescriptor::Nop);
+        let mut flags = STATE_STAGED;
+        if !is_nop {
+            if sub.op.is_zero_copy_tx() {
+                flags |= FLAG_ZC_TX;
+            }
+            if sub.op.is_multishot() {
+                flags |= FLAG_MULTISHOT;
+            }
+        }
+        Self {
+            waiter_task: None,
+            raw_res: 0,
+            state_flags: flags,
+            dma_tag,
+            has_ext_waker: false,
+            is_nop,
+        }
+    }
+}
+
+/// Arena-backed Struct-of-Arrays completion table enforcing the 4-state DMA soundness state
+/// machine (`Staged -> Submitted -> Completed | Zombie`).
+pub struct InFlightTable<'a, 'pool> {
+    slots: SlotMap<'a, HotSlot>,
+    dmas: &'a mut [MaybeUninit<RawIoLease<'pool>>],
+    slice_windows: &'a mut [(u32, u32)],
+    submissions: &'a mut [MaybeUninit<Submission>],
+    ext_wakers: &'a mut [Option<Waker>],
+    staged_queue: RingBuf<'a, SlotKey>,
+    cancel_queue: RingBuf<'a, SlotKey>,
+    debug_meta: &'a mut [InFlightOpMeta],
+    staged_count: u32,
+    submitted_count: u32,
+    completed_count: u32,
+    zombie_count: u32,
+    track_debug_meta: bool,
+}
+
+impl fmt::Debug for InFlightTable<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InFlightTable")
+            .field("capacity", &self.capacity())
+            .field("len", &self.len())
+            .field("staged", &self.staged_count)
+            .field("submitted", &self.submitted_count)
+            .field("completed", &self.completed_count)
+            .field("zombies", &self.zombie_count)
+            .finish()
+    }
+}
+
+impl Drop for InFlightTable<'_, '_> {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        for (key, slot) in &self.slots {
+            let idx = key.index() as usize;
+            if slot.dma_tag != DMA_TAG_NONE
+                && let Some(d_slot) = self.dmas.get_mut(idx)
+            {
+                // SAFETY: `slot.dma_tag != DMA_TAG_NONE` on a live `SlotMap` entry guarantees initialization.
+                let lease = unsafe { d_slot.assume_init_read() };
+                let win = self.slice_windows.get(idx).copied().unwrap_or((0, 0));
+                let _ = reconstruct_dma(lease, slot.dma_tag, win);
+            }
+            if slot.has_ext_waker
+                && let Some(w_slot) = self.ext_wakers.get_mut(idx)
+            {
+                let _ = w_slot.take();
+            }
+        }
+    }
+}
+
+impl<'a, 'pool> InFlightTable<'a, 'pool> {
+    /// Carves an `InFlightTable` for up to `capacity` concurrent operations from `arena`.
+    /// Leaves `arena` unmodified on error.
+    pub fn new_in(arena: &mut Arena<'a>, capacity: u32) -> Result<Self, AllocError> {
+        let cap = capacity as usize;
+        let ring_cap = if cap == 0 {
+            0
+        } else {
+            cap.checked_next_power_of_two()
+                .ok_or(AllocError::LayoutOverflow)?
+        };
+        let dma_bytes = cap
+            .checked_mul(size_of::<RawIoLease<'pool>>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        let win_bytes = cap
+            .checked_mul(size_of::<(u32, u32)>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        let sub_bytes = cap
+            .checked_mul(size_of::<Submission>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        let waker_bytes = cap
+            .checked_mul(size_of::<Option<Waker>>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        let meta_bytes = cap
+            .checked_mul(size_of::<InFlightOpMeta>())
+            .ok_or(AllocError::LayoutOverflow)?;
+
+        {
+            let mut probe = arena.checkpoint();
+            let _ = SlotMap::<HotSlot>::new_in(&mut probe, capacity)?;
+            probe.ensure_chunks_fit(&[
+                (dma_bytes, Align::of::<RawIoLease<'pool>>()),
+                (win_bytes, Align::of::<(u32, u32)>()),
+                (sub_bytes, Align::of::<Submission>()),
+                (waker_bytes, Align::of::<Option<Waker>>()),
+            ])?;
+            let _ = RingBuf::<SlotKey>::new_in(&mut probe, ring_cap)?;
+            let _ = RingBuf::<SlotKey>::new_in(&mut probe, ring_cap)?;
+            probe.ensure_chunks_fit(&[(meta_bytes, Align::of::<InFlightOpMeta>())])?;
+        }
+
+        let slots = SlotMap::new_in(arena, capacity)?;
+        let dmas = arena.alloc_uninit::<RawIoLease<'pool>>(cap)?;
+        let slice_windows = arena.alloc_with(cap, |_| (0u32, 0u32))?;
+        let submissions = arena.alloc_uninit::<Submission>(cap)?;
+        let ext_wakers = arena.alloc_with(cap, |_| None)?;
+        let staged_queue = RingBuf::new_in(arena, ring_cap)?;
+        let cancel_queue = RingBuf::new_in(arena, ring_cap)?;
+        let debug_meta = arena.alloc_zeroed::<InFlightOpMeta>(cap)?;
+
+        Ok(Self {
+            slots,
+            dmas,
+            slice_windows,
+            submissions,
+            ext_wakers,
+            staged_queue,
+            cancel_queue,
+            debug_meta,
+            staged_count: 0,
+            submitted_count: 0,
+            completed_count: 0,
+            zombie_count: 0,
+            track_debug_meta: false,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn capacity(&self) -> u32 {
+        self.slots.capacity()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> u32 {
+        self.slots.len()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn remaining(&self) -> u32 {
+        self.slots.remaining()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_full(&self) -> bool {
+        self.slots.is_full()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn staged_ops(&self) -> u32 {
+        self.staged_count
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn submitted_ops(&self) -> u32 {
+        self.submitted_count
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn completed_ops(&self) -> u32 {
+        self.completed_count
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn zombie_ops(&self) -> u32 {
+        self.zombie_count
+    }
+
+    /// Enables or disables eager per-op [`InFlightOpMeta`] writes on every hot transition
+    /// (`snapshot_debug_metadata` always populates the full Glass-Box table on demand).
+    #[inline]
+    pub const fn set_debug_meta_tracking(&mut self, enabled: bool) {
+        self.track_debug_meta = enabled;
+    }
+
+    /// Rebuilds and returns the contiguous `#[repr(C)]` [`InFlightOpMeta`] slice for Glass-Box /
+    /// `microscope` inspection from the live Struct-of-Arrays tables.
+    #[allow(unsafe_code)]
+    pub fn snapshot_debug_metadata(&mut self) -> &[InFlightOpMeta] {
+        for entry in self.debug_meta.iter_mut() {
+            entry.state = InFlightSlotState::Free as u8;
+            entry.key_raw = 0;
+        }
+        for (key, slot) in &self.slots {
+            let idx = key.index() as usize;
+            let sub = if slot.is_nop {
+                Submission::nop()
+            } else if let Some(s_slot) = self.submissions.get(idx) {
+                // SAFETY: `!is_nop` guarantees `submissions[idx]` was initialized at `stage`.
+                unsafe { s_slot.assume_init_read() }
+            } else {
+                Submission::nop()
+            };
+            let buf_idx = if slot.dma_tag != DMA_TAG_NONE
+                && slot.dma_tag != DMA_TAG_FOREIGN_WRITE
+                && let Some(d_slot) = self.dmas.get(idx)
+            {
+                // SAFETY: `slot.dma_tag != DMA_TAG_NONE` guarantees `dmas[idx]` is initialized.
+                unsafe { d_slot.assume_init_ref() }.buf_index()
+            } else {
+                u16::MAX
+            };
+            if let Some(m_slot) = self.debug_meta.get_mut(idx) {
+                Self::fill_meta_entry(
+                    m_slot,
+                    key,
+                    &sub,
+                    buf_idx,
+                    InFlightSlotState::from_bits(slot.state_flags),
+                );
+            }
+        }
+        self.debug_meta
+    }
+
+    /// Contiguous `#[repr(C)]` metadata slice for external `process_vm_readv` snapshots.
+    #[must_use]
+    #[inline]
+    pub const fn debug_metadata(&self) -> &[InFlightOpMeta] {
+        self.debug_meta
+    }
+
+    /// Queries the public state of `key` (`Free` if stale or absent).
+    #[must_use]
+    #[inline]
+    pub const fn slot_state(&self, key: SlotKey) -> InFlightSlotState {
+        let Some(slot) = self.slots.get(key) else {
+            return InFlightSlotState::Free;
+        };
+        InFlightSlotState::from_bits(slot.state_flags)
+    }
+
+    /// Stages `submission` and takes ownership of `dma`.
+    ///
+    /// On `FullError`, returns `dma` completely untouched to the caller.
+    #[inline]
+    pub fn stage(
+        &mut self,
+        submission: Submission,
+        dma: DmaResource<'pool>,
+    ) -> Result<SlotKey, StageError<'pool>> {
+        if self.slots.is_full() || self.staged_queue.is_full() {
+            return Err(FullError(dma));
+        }
+
+        let buf_idx = dma.buf_index().unwrap_or(u16::MAX);
+        let (dma_tag, lease_opt, win_opt) = decompose_dma(dma);
+        let hot = HotSlot::new_staged(&submission, dma_tag);
+        let Ok(key) = self.slots.try_insert(hot) else {
+            let recovered = lease_opt.map_or(DmaResource::None, |l| {
+                reconstruct_dma(l, dma_tag, win_opt.unwrap_or((0, 0)))
+            });
+            return Err(FullError(recovered));
+        };
+        let idx = key.index() as usize;
+        if let Some(lease) = lease_opt
+            && let Some(d_slot) = self.dmas.get_mut(idx)
+        {
+            let _ = d_slot.write(lease);
+        }
+        if let Some(win) = win_opt
+            && let Some(w_slot) = self.slice_windows.get_mut(idx)
+        {
+            *w_slot = win;
+        }
+        if !hot.is_nop
+            && let Some(s_slot) = self.submissions.get_mut(idx)
+        {
+            let _ = s_slot.write(submission);
+        }
+
+        let _ = self.staged_queue.try_push(key);
+        self.staged_count = self.staged_count.wrapping_add(1);
+        if self.track_debug_meta {
+            self.write_meta(key, &submission, buf_idx, InFlightSlotState::Staged);
+        }
+        Ok(key)
+    }
+
+    /// Single-pass all-or-nothing batch staging of `keys_out.len()` operations using 16-byte
+    /// `HotSlot` + 16-byte `RawIoLease` writes and a single `RingBuf::enqueue_copied` commit.
+    pub fn stage_batch_with<'b, F>(
+        &mut self,
+        keys_out: &'b mut [MaybeUninit<SlotKey>],
+        mut init: F,
+    ) -> Result<&'b mut [SlotKey], CapError>
+    where
+        F: FnMut(usize) -> (Submission, DmaResource<'pool>),
+    {
+        let n = keys_out.len();
+        if n > self.staged_queue.remaining() {
+            return Err(CapError);
+        }
+
+        let dmas = &mut *self.dmas;
+        let wins = &mut *self.slice_windows;
+        let subs = &mut *self.submissions;
+        let debug_meta = &mut *self.debug_meta;
+        let track_meta = self.track_debug_meta;
+
+        let keys = self.slots.insert_batch_keyed_with(keys_out, |i, key| {
+            let (sub, dma) = init(i);
+            let idx = key.index() as usize;
+            let buf_idx = dma.buf_index().unwrap_or(u16::MAX);
+            let (dma_tag, lease_opt, win_opt) = decompose_dma(dma);
+            let hot = HotSlot::new_staged(&sub, dma_tag);
+            if let Some(lease) = lease_opt
+                && let Some(d_slot) = dmas.get_mut(idx)
+            {
+                let _ = d_slot.write(lease);
+            }
+            if let Some(win) = win_opt
+                && let Some(w_slot) = wins.get_mut(idx)
+            {
+                *w_slot = win;
+            }
+            if !hot.is_nop
+                && let Some(s_slot) = subs.get_mut(idx)
+            {
+                let _ = s_slot.write(sub);
+            }
+            if track_meta && let Some(m_slot) = debug_meta.get_mut(idx) {
+                Self::fill_meta_entry(m_slot, key, &sub, buf_idx, InFlightSlotState::Staged);
+            }
+            hot
+        })?;
+
+        let _ = self.staged_queue.enqueue_copied(keys);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.staged_count = self.staged_count.wrapping_add(n as u32);
+        }
+        Ok(keys)
+    }
+
+    /// Zero-enum-overhead batch staging directly from `&mut [Option<IoBuf<'pool>>]` (the slice layout
+    /// produced by [`super::buf::IoPool::acquire_batch`]). Consumes each `Some(IoBuf)` in `bufs` as
+    /// `ReadBuf` (`is_write == false`) or `WriteBuf` (`is_write == true`).
+    #[inline]
+    pub fn stage_buf_batch<'b, F>(
+        &mut self,
+        keys_out: &'b mut [MaybeUninit<SlotKey>],
+        bufs: &mut [Option<IoBuf<'pool>>],
+        is_write: bool,
+        mut make_sub: F,
+    ) -> Result<&'b mut [SlotKey], CapError>
+    where
+        F: FnMut(usize, Option<u16>) -> Submission,
+    {
+        let n = keys_out.len();
+        if bufs.len() < n || n > self.staged_queue.remaining() {
+            return Err(CapError);
+        }
+
+        let tag_if_some = if is_write {
+            DMA_TAG_WRITE_BUF
+        } else {
+            DMA_TAG_READ_BUF
+        };
+        let dmas = &mut *self.dmas;
+        let subs = &mut *self.submissions;
+        let debug_meta = &mut *self.debug_meta;
+        let track_meta = self.track_debug_meta;
+
+        let keys = self.slots.insert_batch_keyed_with(keys_out, |i, key| {
+            let idx = key.index() as usize;
+            let taken = bufs.get_mut(i).and_then(Option::take);
+            let (dma_tag, buf_idx_opt) = taken.map_or((DMA_TAG_NONE, None), |buf| {
+                let b_idx = buf.buf_index();
+                if let Some(d_slot) = dmas.get_mut(idx) {
+                    let _ = d_slot.write(RawIoLease::from_io_buf(buf));
+                }
+                (tag_if_some, Some(b_idx))
+            });
+            let sub = make_sub(i, buf_idx_opt);
+            let hot = HotSlot::new_staged(&sub, dma_tag);
+            if !hot.is_nop
+                && let Some(s_slot) = subs.get_mut(idx)
+            {
+                let _ = s_slot.write(sub);
+            }
+            if track_meta && let Some(m_slot) = debug_meta.get_mut(idx) {
+                Self::fill_meta_entry(
+                    m_slot,
+                    key,
+                    &sub,
+                    buf_idx_opt.unwrap_or(u16::MAX),
+                    InFlightSlotState::Staged,
+                );
+            }
+            hot
+        })?;
+
+        let _ = self.staged_queue.enqueue_copied(keys);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.staged_count = self.staged_count.wrapping_add(n as u32);
+        }
+        Ok(keys)
+    }
+
+    /// Single-pass direct batch submission of `keys_out.len()` `IoBuf` operations straight into
+    /// `Submitted` state (`0` `staged_queue` ring detour, `0` second `SlotMap` lookup), invoking
+    /// `emit_sqe(batch_idx, StagedOpView)` as each slot is allocated.
+    #[inline]
+    pub fn submit_buf_batch<'b, F, E>(
+        &mut self,
+        keys_out: &'b mut [MaybeUninit<SlotKey>],
+        bufs: &mut [Option<IoBuf<'pool>>],
+        is_write: bool,
+        mut make_sub: F,
+        mut emit_sqe: E,
+    ) -> Result<&'b mut [SlotKey], CapError>
+    where
+        F: FnMut(usize, Option<u16>) -> Submission,
+        E: FnMut(usize, StagedOpView<'_, 'pool>),
+    {
+        let n = keys_out.len();
+        if bufs.len() < n {
+            return Err(CapError);
+        }
+
+        let tag_if_some = if is_write {
+            DMA_TAG_WRITE_BUF
+        } else {
+            DMA_TAG_READ_BUF
+        };
+        let dmas = &mut *self.dmas;
+        let subs = &mut *self.submissions;
+        let debug_meta = &mut *self.debug_meta;
+        let track_meta = self.track_debug_meta;
+
+        let keys = self.slots.insert_batch_keyed_with(keys_out, |i, key| {
+            let idx = key.index() as usize;
+            let taken = bufs.get_mut(i).and_then(Option::take);
+            let (dma_tag, buf_idx_opt, dma_ptr, dma_len) =
+                taken.map_or((DMA_TAG_NONE, None, ptr::null_mut(), 0), |buf| {
+                    let lease = RawIoLease::from_io_buf(buf);
+                    let b_idx = lease.buf_index();
+                    let span_len = if is_write {
+                        lease.len()
+                    } else {
+                        lease.buf_capacity()
+                    };
+                    let ptr_raw = lease.slot_ptr();
+                    if let Some(d_slot) = dmas.get_mut(idx) {
+                        let _ = d_slot.write(lease);
+                    }
+                    (tag_if_some, Some(b_idx), ptr_raw, span_len)
+                });
+            let sub = make_sub(i, buf_idx_opt);
+            let mut hot = HotSlot::new_staged(&sub, dma_tag);
+            hot.state_flags = (hot.state_flags & !STATE_MASK) | STATE_SUBMITTED;
+            if !hot.is_nop
+                && let Some(s_slot) = subs.get_mut(idx)
+            {
+                let _ = s_slot.write(sub);
+            }
+            if track_meta && let Some(m_slot) = debug_meta.get_mut(idx) {
+                Self::fill_meta_entry(
+                    m_slot,
+                    key,
+                    &sub,
+                    buf_idx_opt.unwrap_or(u16::MAX),
+                    InFlightSlotState::Submitted,
+                );
+            }
+            emit_sqe(
+                i,
+                StagedOpView {
+                    key,
+                    submission: sub,
+                    dma_ptr,
+                    dma_len,
+                    buf_index: buf_idx_opt,
+                    _marker: core::marker::PhantomData,
+                },
+            );
+            hot
+        })?;
+
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.submitted_count = self.submitted_count.wrapping_add(n as u32);
+        }
+        Ok(keys)
+    }
+
+    /// Registers or updates the shard-local `TaskKey` and/or external `Waker` waiting on `key`.
+    #[inline]
+    pub fn register_waiter(
+        &mut self,
+        key: SlotKey,
+        waiter_task: Option<SlotKey>,
+        ext_waker: Option<Waker>,
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(key) else {
+            return false;
+        };
+        slot.waiter_task = waiter_task;
+        if let Some(new_w) = ext_waker {
+            slot.has_ext_waker = true;
+            if let Some(w_slot) = self.ext_wakers.get_mut(key.index() as usize) {
+                match w_slot {
+                    Some(old_w) if old_w.will_wake(&new_w) => {}
+                    other => *other = Some(new_w),
+                }
+            }
+        }
+        true
+    }
+
+    /// Pops the next `Staged` operation and transitions it to `Submitted` (live DMA!).
+    #[allow(unsafe_code)]
+    pub fn pop_next_staged(&mut self) -> Option<StagedOpView<'_, 'pool>> {
+        while let Some(key) = self.staged_queue.pop() {
+            if let Some(slot) = self.slots.get_mut(key)
+                && (slot.state_flags & STATE_MASK) == STATE_STAGED
+            {
+                slot.state_flags = (slot.state_flags & !STATE_MASK) | STATE_SUBMITTED;
+                let is_nop = slot.is_nop;
+                let dma_tag = slot.dma_tag;
+                self.staged_count = self.staged_count.wrapping_sub(1);
+                self.submitted_count = self.submitted_count.wrapping_add(1);
+
+                let idx = key.index() as usize;
+                let submission = if is_nop {
+                    Submission::nop()
+                } else if let Some(s_slot) = self.submissions.get(idx) {
+                    // SAFETY: `!is_nop` guarantees `submissions[idx]` was initialized at `stage`.
+                    unsafe { s_slot.assume_init_read() }
+                } else {
+                    Submission::nop()
+                };
+
+                let (buf_index, dma_ptr, dma_len) = if dma_tag != DMA_TAG_NONE
+                    && let Some(d_slot) = self.dmas.get(idx)
+                {
+                    // SAFETY: `dma_tag != DMA_TAG_NONE` guarantees `dmas[idx]` was initialized.
+                    let lease = unsafe { d_slot.assume_init_read() };
+                    let win = if dma_tag == DMA_TAG_READ_SLICE || dma_tag == DMA_TAG_WRITE_SLICE {
+                        self.slice_windows.get(idx).copied().unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    lease_span_and_index(lease, dma_tag, win)
+                } else {
+                    (None, ptr::null_mut(), 0)
+                };
+
+                if self.track_debug_meta
+                    && let Some(meta) = self.debug_meta.get_mut(idx)
+                {
+                    meta.state = InFlightSlotState::Submitted as u8;
+                }
+
+                return Some(StagedOpView {
+                    key,
+                    submission,
+                    dma_ptr,
+                    dma_len,
+                    buf_index,
+                    _marker: core::marker::PhantomData,
+                });
+            }
+        }
+        None
+    }
+
+    /// Batch-flushes up to `max_ops` `Staged` operations in-place directly from `staged_queue`
+    /// (`0` intermediate stack copies), transitioning each to `Submitted` and invoking `emit(StagedOpView)`.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn flush_staged_batch<F>(&mut self, max_ops: usize, mut emit: F) -> usize
+    where
+        F: FnMut(StagedOpView<'_, 'pool>),
+    {
+        if max_ops == 0 || self.staged_queue.is_empty() {
+            return 0;
+        }
+
+        let (s1, s2) = self.staged_queue.as_slices();
+        let take1 = s1.len().min(max_ops);
+        let take2 = s2.len().min(max_ops.wrapping_sub(take1));
+        let scanned = take1.wrapping_add(take2);
+        let mut flushed = 0u32;
+
+        let slots = &mut self.slots;
+        let dmas = &*self.dmas;
+        let wins = &*self.slice_windows;
+        let subs = &*self.submissions;
+        let debug_meta = &mut *self.debug_meta;
+        let track_meta = self.track_debug_meta;
+
+        let mut flush_slice = |slice_part: &[SlotKey]| {
+            for &key in slice_part {
+                if let Some(slot) = slots.get_mut(key)
+                    && (slot.state_flags & STATE_MASK) == STATE_STAGED
+                {
+                    slot.state_flags = (slot.state_flags & !STATE_MASK) | STATE_SUBMITTED;
+                    let is_nop = slot.is_nop;
+                    let dma_tag = slot.dma_tag;
+                    flushed = flushed.wrapping_add(1);
+
+                    let idx = key.index() as usize;
+                    if track_meta && let Some(meta) = debug_meta.get_mut(idx) {
+                        meta.state = InFlightSlotState::Submitted as u8;
+                    }
+                    let submission = if is_nop {
+                        Submission::nop()
+                    } else if let Some(s_slot) = subs.get(idx) {
+                        // SAFETY: `!is_nop` guarantees `submissions[idx]` was initialized at `stage`.
+                        unsafe { s_slot.assume_init_read() }
+                    } else {
+                        Submission::nop()
+                    };
+                    let (buf_index, dma_ptr, dma_len) = if dma_tag != DMA_TAG_NONE
+                        && let Some(d_slot) = dmas.get(idx)
+                    {
+                        // SAFETY: `dma_tag != DMA_TAG_NONE` guarantees `dmas[idx]` was initialized.
+                        let lease = unsafe { d_slot.assume_init_read() };
+                        let win = if dma_tag == DMA_TAG_READ_SLICE || dma_tag == DMA_TAG_WRITE_SLICE
+                        {
+                            wins.get(idx).copied().unwrap_or((0, 0))
+                        } else {
+                            (0, 0)
+                        };
+                        lease_span_and_index(lease, dma_tag, win)
+                    } else {
+                        (None, ptr::null_mut(), 0)
+                    };
+                    emit(StagedOpView {
+                        key,
+                        submission,
+                        dma_ptr,
+                        dma_len,
+                        buf_index,
+                        _marker: core::marker::PhantomData,
+                    });
+                }
+            }
+        };
+
+        if let Some(part1) = s1.get(..take1) {
+            flush_slice(part1);
+        }
+        if take2 > 0
+            && let Some(part2) = s2.get(..take2)
+        {
+            flush_slice(part2);
+        }
+
+        let _ = self.staged_queue.consume_front(scanned);
+        self.staged_count = self.staged_count.wrapping_sub(flushed);
+        self.submitted_count = self.submitted_count.wrapping_add(flushed);
+        flushed as usize
+    }
+
+    /// Pops the next target `SlotKey` requiring a kernel `IORING_OP_ASYNC_CANCEL` SQE.
+    pub const fn pop_next_cancel_request(&mut self) -> Option<SlotKey> {
+        while let Some(key) = self.cancel_queue.pop() {
+            if matches!(self.slot_state(key), InFlightSlotState::Zombie) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// Inspects and mutates a live `Submitted` or `Zombie` slot's `DmaResource` via closure.
+    #[allow(unsafe_code)]
+    pub fn with_driver_dma<R, F>(&mut self, key: SlotKey, f: F) -> Option<R>
+    where
+        F: FnOnce(&Submission, &mut DmaResource<'pool>) -> R,
+    {
+        let slot = self.slots.get_mut(key)?;
+        let st = slot.state_flags & STATE_MASK;
+        if st != STATE_SUBMITTED && st != STATE_ZOMBIE {
+            return None;
+        }
+        let idx = key.index() as usize;
+        let sub = if slot.is_nop {
+            Submission::nop()
+        } else if let Some(s_slot) = self.submissions.get(idx) {
+            // SAFETY: `!is_nop` guarantees `submissions[idx]` was initialized at `stage`.
+            unsafe { s_slot.assume_init_read() }
+        } else {
+            Submission::nop()
+        };
+
+        let old_tag = slot.dma_tag;
+        let mut temp_res = if old_tag != DMA_TAG_NONE
+            && let Some(d_slot) = self.dmas.get_mut(idx)
+        {
+            slot.dma_tag = DMA_TAG_NONE;
+            // SAFETY: `old_tag != DMA_TAG_NONE` guarantees `dmas[idx]` is initialized; `slot.dma_tag`
+            // was just reset to `DMA_TAG_NONE` before running `f` for unwind safety.
+            let lease = unsafe { d_slot.assume_init_read() };
+            let win = if old_tag == DMA_TAG_READ_SLICE || old_tag == DMA_TAG_WRITE_SLICE {
+                self.slice_windows.get(idx).copied().unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            reconstruct_dma(lease, old_tag, win)
+        } else {
+            DmaResource::None
+        };
+
+        let out = f(&sub, &mut temp_res);
+        let (new_tag, new_lease, new_win) = decompose_dma(temp_res);
+        if let Some(slot_after) = self.slots.get_mut(key) {
+            slot_after.dma_tag = new_tag;
+            if let Some(lease) = new_lease
+                && let Some(d_slot) = self.dmas.get_mut(idx)
+            {
+                let _ = d_slot.write(lease);
+            }
+            if let Some(win) = new_win
+                && let Some(w_slot) = self.slice_windows.get_mut(idx)
+            {
+                *w_slot = win;
+            }
+        }
+        Some(out)
+    }
+
+    /// Processes a single [`Completion`] from the kernel or simulator (`16`-byte hot-slot update!).
+    #[inline]
+    pub fn complete_cqe(&mut self, cqe: Completion) -> CompletionDisposition {
+        let Some(key) = cqe.slot_key() else {
+            return CompletionDisposition::IgnoredInternalOrStale;
+        };
+        let Some(slot) = self.slots.get_mut(key) else {
+            return CompletionDisposition::IgnoredInternalOrStale;
+        };
+
+        let sf = slot.state_flags;
+        // Fast path: standard single-shot `Submitted` op (neither `ZC_TX` nor `MULTISHOT`).
+        if sf == STATE_SUBMITTED {
+            slot.raw_res = encode_res(cqe.result);
+            slot.state_flags = STATE_COMPLETED;
+            let waiter_task = slot.waiter_task.take();
+            let had_ext = slot.has_ext_waker;
+            slot.has_ext_waker = false;
+
+            self.submitted_count = self.submitted_count.wrapping_sub(1);
+            self.completed_count = self.completed_count.wrapping_add(1);
+
+            let idx = key.index() as usize;
+            if self.track_debug_meta
+                && let Some(meta) = self.debug_meta.get_mut(idx)
+            {
+                meta.state = InFlightSlotState::Completed as u8;
+            }
+            if had_ext
+                && let Some(w_slot) = self.ext_wakers.get_mut(idx)
+                && let Some(w) = w_slot.take()
+            {
+                w.wake();
+            }
+            return CompletionDisposition::CompletedWake { key, waiter_task };
+        }
+
+        self.complete_cqe_slow(key, cqe)
+    }
+
+    /// Processes a batch of [`Completion`]s, hoisting `SlotMap` pointers and counter updates into
+    /// registers across the entire batch.
+    #[inline]
+    pub fn complete_batch<F>(&mut self, cqes: &[Completion], mut on_disp: F)
+    where
+        F: FnMut(CompletionDisposition),
+    {
+        if self.track_debug_meta {
+            for &cqe in cqes {
+                on_disp(self.complete_cqe(cqe));
+            }
+            return;
+        }
+
+        let mut fast_done = 0u32;
+        for (i, &cqe) in cqes.iter().enumerate() {
+            let Some(key) = cqe.slot_key() else {
+                on_disp(CompletionDisposition::IgnoredInternalOrStale);
+                continue;
+            };
+            if let Some(slot) = self.slots.get_mut(key) {
+                if slot.state_flags == STATE_SUBMITTED && !slot.has_ext_waker {
+                    slot.raw_res = encode_res(cqe.result);
+                    slot.state_flags = STATE_COMPLETED;
+                    let waiter_task = slot.waiter_task.take();
+                    fast_done = fast_done.wrapping_add(1);
+                    on_disp(CompletionDisposition::CompletedWake { key, waiter_task });
+                    continue;
+                }
+            } else {
+                on_disp(CompletionDisposition::IgnoredInternalOrStale);
+                continue;
+            }
+            if fast_done > 0 {
+                self.submitted_count = self.submitted_count.wrapping_sub(fast_done);
+                self.completed_count = self.completed_count.wrapping_add(fast_done);
+            }
+            if let Some(rest) = cqes.get(i..) {
+                self.complete_batch_fallback(rest, on_disp);
+            }
+            return;
+        }
+        if fast_done > 0 {
+            self.submitted_count = self.submitted_count.wrapping_sub(fast_done);
+            self.completed_count = self.completed_count.wrapping_add(fast_done);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn complete_batch_fallback<F>(&mut self, rest: &[Completion], mut on_disp: F)
+    where
+        F: FnMut(CompletionDisposition),
+    {
+        for &cqe in rest {
+            on_disp(self.complete_cqe(cqe));
+        }
+    }
+
+    /// Single-pass CQE batch reaper for single-shot `IoBuf` operations: retires live `Submitted`
+    /// `SlotMap` slots and reclaims their [`IoBuf`]s directly from CQEs (`1` `SlotMap` lookup per CQE),
+    /// while falling back cleanly to [`Self::complete_cqe`] for `Zombie`, `SEND_ZC`, or `MULTISHOT` slots.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn reap_cqe_buf_batch<F>(&mut self, cqes: &[Completion], mut on_reaped: F) -> usize
+    where
+        F: FnMut(usize, SlotKey, Result<u32, Errno>, Option<IoBuf<'pool>>, Option<SlotKey>),
+    {
+        if self.track_debug_meta {
+            return self.reap_cqe_fallback_slice(0, cqes, on_reaped);
+        }
+
+        let mut reaped = 0u32;
+        for (i, &cqe) in cqes.iter().enumerate() {
+            let Some(key) = cqe.slot_key() else {
+                continue;
+            };
+            if let Some(slot) = self.slots.take_if(key, |s| {
+                s.state_flags == STATE_SUBMITTED
+                    && !s.has_ext_waker
+                    && s.dma_tag != DMA_TAG_FOREIGN_WRITE
+            }) {
+                reaped = reaped.wrapping_add(1);
+                let idx = key.index() as usize;
+                let buf_opt = if slot.dma_tag != DMA_TAG_NONE
+                    && let Some(d_slot) = self.dmas.get_mut(idx)
+                {
+                    // SAFETY: `slot` was just removed from `SlotMap` with `dma_tag != DMA_TAG_NONE`.
+                    let lease = unsafe { d_slot.assume_init_read() };
+                    #[cfg(miri)]
+                    // SAFETY: `d_slot` was just moved out and has no active references.
+                    unsafe {
+                        crate::sys::miri_mark_uninit(
+                            d_slot.as_mut_ptr().cast::<u8>(),
+                            size_of::<RawIoLease<'pool>>(),
+                        );
+                    }
+                    Some(lease.into_io_buf())
+                } else {
+                    None
+                };
+                on_reaped(i, key, cqe.result, buf_opt, slot.waiter_task);
+                continue;
+            }
+            self.submitted_count = self.submitted_count.wrapping_sub(reaped);
+            let extra = cqes
+                .get(i..)
+                .map_or(0, |rest| self.reap_cqe_fallback_slice(i, rest, on_reaped));
+            return (reaped as usize).wrapping_add(extra);
+        }
+        self.submitted_count = self.submitted_count.wrapping_sub(reaped);
+        reaped as usize
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    fn reap_cqe_fallback_slice<F>(
+        &mut self,
+        base_idx: usize,
+        rest: &[Completion],
+        mut on_reaped: F,
+    ) -> usize
+    where
+        F: FnMut(usize, SlotKey, Result<u32, Errno>, Option<IoBuf<'pool>>, Option<SlotKey>),
+    {
+        let mut count = 0usize;
+        for (off, &cqe) in rest.iter().enumerate() {
+            let disp = self.complete_cqe(cqe);
+            if let CompletionDisposition::CompletedWake { key, waiter_task } = disp
+                && let Some((res, dma)) = self.take_completed(key)
+            {
+                if let DmaResource::ForeignWrite(fb) = dma {
+                    drop(fb);
+                } else {
+                    on_reaped(
+                        base_idx.wrapping_add(off),
+                        key,
+                        res,
+                        dma.into_io_buf(),
+                        waiter_task,
+                    );
+                }
+                count = count.wrapping_add(1);
+            }
+        }
+        count
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn complete_cqe_slow(&mut self, key: SlotKey, cqe: Completion) -> CompletionDisposition {
+        let Some(slot) = self.slots.get_mut(key) else {
+            return CompletionDisposition::IgnoredInternalOrStale;
+        };
+        let idx = key.index() as usize;
+        let sf = slot.state_flags;
+        match sf & STATE_MASK {
+            STATE_SUBMITTED => {
+                if (sf & FLAG_ZC_TX) != 0 {
+                    if cqe.flags.is_notif() {
+                        slot.state_flags |= FLAG_GOT_NOTIF;
+                        if (slot.state_flags & FLAG_GOT_PRIMARY) == 0 {
+                            return CompletionDisposition::PendingMoreCqes;
+                        }
+                    } else {
+                        slot.raw_res = encode_res(cqe.result);
+                        let mut next_sf = sf | FLAG_GOT_PRIMARY;
+                        if cqe.flags.has_more() {
+                            next_sf |= FLAG_EXPECT_NOTIF;
+                        }
+                        slot.state_flags = next_sf;
+                        if (next_sf & FLAG_EXPECT_NOTIF) != 0 && (next_sf & FLAG_GOT_NOTIF) == 0 {
+                            return CompletionDisposition::PendingMoreCqes;
+                        }
+                    }
+
+                    slot.state_flags = (slot.state_flags & !STATE_MASK) | STATE_COMPLETED;
+                    let waiter_task = slot.waiter_task.take();
+                    let had_ext = slot.has_ext_waker;
+                    slot.has_ext_waker = false;
+                    self.submitted_count = self.submitted_count.wrapping_sub(1);
+                    self.completed_count = self.completed_count.wrapping_add(1);
+                    if self.track_debug_meta
+                        && let Some(meta) = self.debug_meta.get_mut(idx)
+                    {
+                        meta.state = InFlightSlotState::Completed as u8;
+                    }
+                    if had_ext
+                        && let Some(w_slot) = self.ext_wakers.get_mut(idx)
+                        && let Some(w) = w_slot.take()
+                    {
+                        w.wake();
+                    }
+                    return CompletionDisposition::CompletedWake { key, waiter_task };
+                }
+
+                if cqe.flags.has_more() {
+                    let waiter_task = slot.waiter_task;
+                    if slot.has_ext_waker
+                        && let Some(Some(w)) = self.ext_wakers.get(idx)
+                    {
+                        w.wake_by_ref();
+                    }
+                    return CompletionDisposition::MultishotItem {
+                        key,
+                        result: cqe.result,
+                        flags: cqe.flags,
+                        waiter_task,
+                    };
+                }
+
+                slot.raw_res = encode_res(cqe.result);
+                slot.state_flags = (sf & !STATE_MASK) | STATE_COMPLETED;
+                let waiter_task = slot.waiter_task.take();
+                let had_ext = slot.has_ext_waker;
+                slot.has_ext_waker = false;
+                self.submitted_count = self.submitted_count.wrapping_sub(1);
+                self.completed_count = self.completed_count.wrapping_add(1);
+                if self.track_debug_meta
+                    && let Some(meta) = self.debug_meta.get_mut(idx)
+                {
+                    meta.state = InFlightSlotState::Completed as u8;
+                }
+                if had_ext
+                    && let Some(w_slot) = self.ext_wakers.get_mut(idx)
+                    && let Some(w) = w_slot.take()
+                {
+                    w.wake();
+                }
+                CompletionDisposition::CompletedWake { key, waiter_task }
+            }
+            STATE_ZOMBIE => self.complete_zombie_cqe(key, idx, cqe),
+            _ => CompletionDisposition::IgnoredInternalOrStale,
+        }
+    }
+
+    fn complete_zombie_cqe(
+        &mut self,
+        key: SlotKey,
+        idx: usize,
+        cqe: Completion,
+    ) -> CompletionDisposition {
+        let Some(slot) = self.slots.get_mut(key) else {
+            return CompletionDisposition::IgnoredInternalOrStale;
+        };
+        let sf = slot.state_flags;
+        let terminal = if (sf & FLAG_ZC_TX) != 0 {
+            let mut next_sf = sf;
+            if cqe.flags.is_notif() {
+                next_sf |= FLAG_GOT_NOTIF;
+            } else {
+                next_sf |= FLAG_GOT_PRIMARY;
+                if cqe.flags.has_more() {
+                    next_sf |= FLAG_EXPECT_NOTIF;
+                }
+            }
+            slot.state_flags = next_sf;
+            (next_sf & FLAG_GOT_PRIMARY) != 0
+                && ((next_sf & FLAG_EXPECT_NOTIF) == 0 || (next_sf & FLAG_GOT_NOTIF) != 0)
+        } else if (sf & FLAG_MULTISHOT) != 0 {
+            !cqe.flags.has_more()
+        } else {
+            true
+        };
+
+        if !terminal {
+            return CompletionDisposition::ZombieAwaitingFinalCqe { key };
+        }
+
+        let dma_tag = slot.dma_tag;
+        slot.dma_tag = DMA_TAG_NONE;
+        self.zombie_count = self.zombie_count.wrapping_sub(1);
+        if self.track_debug_meta {
+            self.clear_meta(idx);
+        }
+        let _ = self.slots.remove(key);
+        let _ = self.take_dma_raw(idx, dma_tag);
+        CompletionDisposition::ZombieReclaimed { key }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    fn take_dma_raw(&mut self, idx: usize, dma_tag: u8) -> DmaResource<'pool> {
+        if dma_tag == DMA_TAG_NONE {
+            return DmaResource::None;
+        }
+        let Some(d_slot) = self.dmas.get_mut(idx) else {
+            return DmaResource::None;
+        };
+        // SAFETY: Caller verified `dma_tag != DMA_TAG_NONE` and cleared/retired the owning `HotSlot`.
+        let lease = unsafe { d_slot.assume_init_read() };
+        #[cfg(miri)]
+        // SAFETY: `d_slot` was just moved out and has no active references.
+        unsafe {
+            crate::sys::miri_mark_uninit(
+                d_slot.as_mut_ptr().cast::<u8>(),
+                size_of::<RawIoLease<'pool>>(),
+            );
+        }
+        let win = if dma_tag == DMA_TAG_READ_SLICE || dma_tag == DMA_TAG_WRITE_SLICE {
+            self.slice_windows.get(idx).copied().unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        reconstruct_dma(lease, dma_tag, win)
+    }
+
+    /// Harvests a `Completed` operation, removing its 16-byte `HotSlot` (`0` `memcpy`!) and moving
+    /// its [`DmaResource`] back to the caller.
+    #[inline]
+    pub fn take_completed(
+        &mut self,
+        key: SlotKey,
+    ) -> Option<(Result<u32, Errno>, DmaResource<'pool>)> {
+        let slot = self.slots.get_mut(key)?;
+        if (slot.state_flags & STATE_MASK) != STATE_COMPLETED {
+            return None;
+        }
+        let raw_res = slot.raw_res;
+        let dma_tag = slot.dma_tag;
+        slot.dma_tag = DMA_TAG_NONE;
+        let idx = key.index() as usize;
+
+        self.completed_count = self.completed_count.wrapping_sub(1);
+        if self.track_debug_meta {
+            self.clear_meta(idx);
+        }
+        let _ = self.slots.remove(key);
+        let dma = self.take_dma_raw(idx, dma_tag);
+        Some((decode_res(raw_res), dma))
+    }
+
+    /// Single-pass batch harvest of completed `keys`, retiring `SlotMap` entries and reconstructing
+    /// [`DmaResource`] handles in one loop without double generation lookups.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn take_completed_batch<F>(&mut self, keys: &[SlotKey], mut on_item: F) -> usize
+    where
+        F: FnMut(usize, Result<u32, Errno>, DmaResource<'pool>),
+    {
+        let dmas = &mut *self.dmas;
+        let wins = &*self.slice_windows;
+        let debug_meta = &mut *self.debug_meta;
+        let track_meta = self.track_debug_meta;
+
+        let removed = self.slots.remove_batch_if(
+            keys,
+            |slot| (slot.state_flags & STATE_MASK) == STATE_COMPLETED,
+            |i, key, slot| {
+                let idx = key.index() as usize;
+                let res = decode_res(slot.raw_res);
+                let dma_tag = slot.dma_tag;
+                let dma = if dma_tag != DMA_TAG_NONE
+                    && let Some(d_slot) = dmas.get_mut(idx)
+                {
+                    // SAFETY: `slot` was just removed from `SlotMap` with `dma_tag != DMA_TAG_NONE`.
+                    let lease = unsafe { d_slot.assume_init_read() };
+                    #[cfg(miri)]
+                    // SAFETY: `d_slot` was just moved out and has no active references.
+                    unsafe {
+                        crate::sys::miri_mark_uninit(
+                            d_slot.as_mut_ptr().cast::<u8>(),
+                            size_of::<RawIoLease<'pool>>(),
+                        );
+                    }
+                    let win = if dma_tag == DMA_TAG_READ_SLICE || dma_tag == DMA_TAG_WRITE_SLICE {
+                        wins.get(idx).copied().unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    reconstruct_dma(lease, dma_tag, win)
+                } else {
+                    DmaResource::None
+                };
+                if track_meta && let Some(entry) = debug_meta.get_mut(idx) {
+                    entry.state = InFlightSlotState::Free as u8;
+                    entry.key_raw = 0;
+                }
+                on_item(i, res, dma);
+            },
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.completed_count = self.completed_count.wrapping_sub(removed as u32);
+        }
+        removed
+    }
+
+    /// Zero-enum-overhead single-pass batch harvest of completed `IoBuf` operations directly back
+    /// into `bufs_out` (`&mut [Option<IoBuf<'pool>>]`, ready for immediate inspection or
+    /// [`super::buf::IoPool::release_batch`]) and `results_out`.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn take_completed_bufs(
+        &mut self,
+        keys: &[SlotKey],
+        bufs_out: &mut [Option<IoBuf<'pool>>],
+        results_out: &mut [Result<u32, Errno>],
+    ) -> usize {
+        let dmas = &mut *self.dmas;
+        let debug_meta = &mut *self.debug_meta;
+        let track_meta = self.track_debug_meta;
+
+        let removed = self.slots.remove_batch_if(
+            keys,
+            |slot| (slot.state_flags & STATE_MASK) == STATE_COMPLETED,
+            |i, key, slot| {
+                let idx = key.index() as usize;
+                let res = decode_res(slot.raw_res);
+                if let Some(r_dst) = results_out.get_mut(i) {
+                    *r_dst = res;
+                }
+                let dma_tag = slot.dma_tag;
+                if dma_tag != DMA_TAG_NONE
+                    && let Some(d_slot) = dmas.get_mut(idx)
+                {
+                    // SAFETY: `slot` was just removed from `SlotMap` with `dma_tag != DMA_TAG_NONE`.
+                    let lease = unsafe { d_slot.assume_init_read() };
+                    #[cfg(miri)]
+                    // SAFETY: `d_slot` was just moved out and has no active references.
+                    unsafe {
+                        crate::sys::miri_mark_uninit(
+                            d_slot.as_mut_ptr().cast::<u8>(),
+                            size_of::<RawIoLease<'pool>>(),
+                        );
+                    }
+                    if dma_tag == DMA_TAG_FOREIGN_WRITE {
+                        drop(lease.into_foreign_buf());
+                    } else if let Some(b_dst) = bufs_out.get_mut(i) {
+                        *b_dst = Some(lease.into_io_buf());
+                    } else {
+                        drop(lease.into_io_buf());
+                    }
+                }
+                if track_meta && let Some(entry) = debug_meta.get_mut(idx) {
+                    entry.state = InFlightSlotState::Free as u8;
+                    entry.key_raw = 0;
+                }
+            },
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.completed_count = self.completed_count.wrapping_sub(removed as u32);
+        }
+        removed
+    }
+
+    /// Cancels a `Staged` or `Completed` operation AND returns its `DmaResource` directly to the caller
+    /// if the kernel does not currently own DMA (i.e. not `Submitted` / `Zombie`).
+    pub fn cancel_and_try_reclaim(
+        &mut self,
+        key: SlotKey,
+    ) -> Result<(Option<Result<u32, Errno>>, DmaResource<'pool>), CancelAction> {
+        let Some(slot_mut) = self.slots.get_mut(key) else {
+            return Err(CancelAction::NotFound);
+        };
+        let st = slot_mut.state_flags & STATE_MASK;
+        let raw_res = slot_mut.raw_res;
+        let had_ext = slot_mut.has_ext_waker;
+        let idx = key.index() as usize;
+
+        if st == STATE_STAGED || st == STATE_COMPLETED {
+            let dma_tag = slot_mut.dma_tag;
+            slot_mut.dma_tag = DMA_TAG_NONE;
+            slot_mut.has_ext_waker = false;
+            if st == STATE_STAGED {
+                self.staged_count = self.staged_count.wrapping_sub(1);
+            } else {
+                self.completed_count = self.completed_count.wrapping_sub(1);
+            }
+            if self.track_debug_meta {
+                self.clear_meta(idx);
+            }
+            if had_ext && let Some(w_slot) = self.ext_wakers.get_mut(idx) {
+                *w_slot = None;
+            }
+            let _ = self.slots.remove(key);
+            let dma = self.take_dma_raw(idx, dma_tag);
+            let opt_res = if st == STATE_COMPLETED {
+                Some(decode_res(raw_res))
+            } else {
+                None
+            };
+            return Ok((opt_res, dma));
+        }
+        Err(self.cancel_or_drop(key))
+    }
+
+    /// Invoked by `IoFuture::drop` or timeout cancellation.
+    pub fn cancel_or_drop(&mut self, key: SlotKey) -> CancelAction {
+        let Some(slot) = self.slots.get_mut(key) else {
+            return CancelAction::NotFound;
+        };
+
+        let idx = key.index() as usize;
+        let sf = slot.state_flags;
+        let had_ext = slot.has_ext_waker;
+        match sf & STATE_MASK {
+            STATE_STAGED => {
+                let dma_tag = slot.dma_tag;
+                slot.dma_tag = DMA_TAG_NONE;
+                slot.has_ext_waker = false;
+                self.staged_count = self.staged_count.wrapping_sub(1);
+                if self.track_debug_meta {
+                    self.clear_meta(idx);
+                }
+                if had_ext && let Some(w_slot) = self.ext_wakers.get_mut(idx) {
+                    *w_slot = None;
+                }
+                let _ = self.slots.remove(key);
+                let _ = self.take_dma_raw(idx, dma_tag);
+                CancelAction::ReclaimedStaged
+            }
+            STATE_COMPLETED => {
+                let dma_tag = slot.dma_tag;
+                slot.dma_tag = DMA_TAG_NONE;
+                slot.has_ext_waker = false;
+                self.completed_count = self.completed_count.wrapping_sub(1);
+                if self.track_debug_meta {
+                    self.clear_meta(idx);
+                }
+                if had_ext && let Some(w_slot) = self.ext_wakers.get_mut(idx) {
+                    *w_slot = None;
+                }
+                let _ = self.slots.remove(key);
+                let _ = self.take_dma_raw(idx, dma_tag);
+                CancelAction::ReclaimedCompleted
+            }
+            STATE_SUBMITTED => {
+                slot.waiter_task = None;
+                slot.has_ext_waker = false;
+                slot.state_flags = (sf & !STATE_MASK) | STATE_ZOMBIE;
+                if had_ext && let Some(w_slot) = self.ext_wakers.get_mut(idx) {
+                    *w_slot = None;
+                }
+                self.submitted_count = self.submitted_count.wrapping_sub(1);
+                self.zombie_count = self.zombie_count.wrapping_add(1);
+                if self.track_debug_meta
+                    && let Some(meta) = self.debug_meta.get_mut(idx)
+                {
+                    meta.state = InFlightSlotState::Zombie as u8;
+                }
+                let queued = self.cancel_queue.try_push(key).is_ok();
+                CancelAction::TransitionedToZombie {
+                    cancel_sqe_queued: queued,
+                }
+            }
+            STATE_ZOMBIE => CancelAction::TransitionedToZombie {
+                cancel_sqe_queued: false,
+            },
+            _ => CancelAction::NotFound,
+        }
+    }
+
+    #[inline]
+    fn write_meta(
+        &mut self,
+        key: SlotKey,
+        sub: &Submission,
+        buf_index: u16,
+        state: InFlightSlotState,
+    ) {
+        if let Some(entry) = self.debug_meta.get_mut(key.index() as usize) {
+            Self::fill_meta_entry(entry, key, sub, buf_index, state);
+        }
+    }
+
+    #[inline]
+    fn fill_meta_entry(
+        entry: &mut InFlightOpMeta,
+        key: SlotKey,
+        sub: &Submission,
+        buf_index: u16,
+        state: InFlightSlotState,
+    ) {
+        if matches!(sub.op, OpDescriptor::Nop) {
+            *entry = InFlightOpMeta {
+                key_raw: key.to_u64(),
+                offset_or_arg: 0,
+                handle_id: -1,
+                bytes: 0,
+                buf_index,
+                opcode: OpCode::Nop as u8,
+                state: state as u8,
+                sched_group: sub.sched_group,
+                flags: 0,
+                reserved: 0,
+            };
+            return;
+        }
+        let opcode: OpCode = sub.op.opcode();
+        let (offset_or_arg, bytes) = match sub.op {
+            OpDescriptor::ReadAt { offset, len, .. }
+            | OpDescriptor::WriteAt { offset, len, .. } => (offset, len),
+            OpDescriptor::Fallocate { offset, len, .. } =>
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                (offset, len as u32)
+            }
+            OpDescriptor::Ftruncate { len, .. } => (len, 0),
+            OpDescriptor::Recv { len, .. }
+            | OpDescriptor::Send { len, .. }
+            | OpDescriptor::SendTo { len, .. }
+            | OpDescriptor::RecvFrom { len, .. } => (0, len),
+            OpDescriptor::AsyncCancel { target_key } => (target_key.to_u64(), 0),
+            OpDescriptor::MsgRing { user_data, .. } => (user_data, 0),
+            OpDescriptor::Nop
+            | OpDescriptor::Fsync { .. }
+            | OpDescriptor::OpenAt2 { .. }
+            | OpDescriptor::Statx { .. }
+            | OpDescriptor::UnlinkAt { .. }
+            | OpDescriptor::RenameAt2 { .. }
+            | OpDescriptor::MkdirAt { .. }
+            | OpDescriptor::Close { .. }
+            | OpDescriptor::Accept { .. }
+            | OpDescriptor::Connect { .. }
+            | OpDescriptor::Shutdown { .. } => (0, 0),
+        };
+        *entry = InFlightOpMeta {
+            key_raw: key.to_u64(),
+            offset_or_arg,
+            handle_id: sub.op.primary_handle_debug_id(),
+            bytes,
+            buf_index,
+            opcode: opcode as u8,
+            state: state as u8,
+            sched_group: sub.sched_group,
+            flags: u8::from(sub.op.is_zero_copy_tx()) | (u8::from(sub.op.is_multishot()) << 1),
+            reserved: 0,
+        };
+    }
+
+    #[inline]
+    fn clear_meta(&mut self, idx: usize) {
+        if let Some(entry) = self.debug_meta.get_mut(idx) {
+            entry.state = InFlightSlotState::Free as u8;
+            entry.key_raw = 0;
+        }
+    }
+}

@@ -272,6 +272,34 @@ impl<'a> Arena<'a> {
         crate::trace::Tracer::new_in(self, min_capacity_bytes, clock, max_level, overflow)
     }
 
+    /// Carves a sector/page-aligned [`crate::io::IoPool`] from this arena.
+    #[inline]
+    pub fn carve_io_pool(
+        &mut self,
+        config: crate::io::IoPoolConfig,
+    ) -> Result<crate::io::IoPool<'a>, crate::io::IoPoolError> {
+        crate::io::IoPool::new_in(self, config)
+    }
+
+    /// Carves a cross-shard-capable [`crate::io::ForeignPool`] from this arena.
+    #[inline]
+    pub fn carve_foreign_pool<T>(
+        &mut self,
+        capacity: u32,
+        align: Align,
+    ) -> Result<crate::io::ForeignPool<'a, T>, AllocError> {
+        crate::io::ForeignPool::new_in(self, capacity, align)
+    }
+
+    /// Carves an [`crate::io::InFlightTable`] for up to `capacity` concurrent I/O operations.
+    #[inline]
+    pub fn carve_inflight_table<'pool>(
+        &mut self,
+        capacity: u32,
+    ) -> Result<crate::io::InFlightTable<'a, 'pool>, AllocError> {
+        crate::io::InFlightTable::new_in(self, capacity)
+    }
+
     /// Creates a lexical sub-scope over the unallocated remainder of `self`.
     ///
     /// Earlier `'a` allocations from `self` remain live and usable while the checkpoint scope is

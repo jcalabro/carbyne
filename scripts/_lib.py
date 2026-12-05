@@ -21,6 +21,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "collections_suite",
     "determinism_suite",
     "domain_suite",
+    "io_suite",
 )
 
 

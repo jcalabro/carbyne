@@ -24,6 +24,7 @@ use core::sync::atomic::{
     AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
 };
 
+use crate::io::ShardId;
 use crate::rand::Seed;
 use crate::time::{Deadline, Duration, Instant, TimerToken, UnixTimestamp};
 use crate::{Errno, Fd, PageFaults};
@@ -41,6 +42,8 @@ pub struct Align(usize);
 impl Align {
     pub const BYTE: Self = Self(1);
     pub const CACHE_LINE: Self = Self(64);
+    pub const CACHE_LINE_128: Self = Self(128);
+    pub const SECTOR_512: Self = Self(512);
     pub const PAGE_4K: Self = Self(4096);
     pub const PAGE_16K: Self = Self(16_384);
     pub const PAGE_64K: Self = Self(65_536);
@@ -268,3 +271,7 @@ unsafe impl Zeroable for Fd {}
 // SAFETY: `PageFaults` is `#[repr(C)]` `{ minor: u64, major: u64 }`.
 #[allow(unsafe_code)]
 unsafe impl Zeroable for PageFaults {}
+
+// SAFETY: `ShardId` is `#[repr(transparent)]` over `u16` (`0` = `ShardId::ZERO`).
+#[allow(unsafe_code)]
+unsafe impl Zeroable for ShardId {}

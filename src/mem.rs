@@ -2171,6 +2171,17 @@ pub(crate) unsafe fn c_string_len(s: *const u8) -> usize {
     }
 }
 
+#[cfg(all(target_os = "linux", not(miri)))]
+static AUXV_HWCAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(target_os = "linux", not(miri)))]
+static AUXV_HWCAP2: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(target_os = "linux", not(test), not(miri)))]
+pub(crate) fn init_auxv_hwcaps(hwcap: usize, hwcap2: usize) {
+    AUXV_HWCAP.store(hwcap, core::sync::atomic::Ordering::Relaxed);
+    AUXV_HWCAP2.store(hwcap2, core::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(all(not(test), not(miri)))]
 pub use symbols::__rcore_mem_anchor;
 
@@ -2224,5 +2235,17 @@ mod symbols {
     #[unsafe(no_mangle)]
     extern "C" fn rust_eh_personality() -> ! {
         crate::exit(101)
+    }
+
+    /// Freestanding `getauxval` queried by `libcompiler_builtins` on `AArch64` (`init_have_lse_atomics`
+    /// and `__init_cpu_features`) when linking outline atomics without `libc`.
+    #[cfg(target_os = "linux")]
+    #[unsafe(no_mangle)]
+    extern "C" fn getauxval(kind: usize) -> usize {
+        match kind {
+            16 => super::AUXV_HWCAP.load(core::sync::atomic::Ordering::Relaxed),
+            26 => super::AUXV_HWCAP2.load(core::sync::atomic::Ordering::Relaxed),
+            _ => 0,
+        }
     }
 }

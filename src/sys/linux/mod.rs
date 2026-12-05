@@ -65,6 +65,11 @@ extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
     // the kernel ELF loader and remains valid for the entire lifetime of the process.
     let args = unsafe { crate::ProcessArgs::from_raw_stack(initial_sp) };
 
+    crate::mem::init_auxv_hwcaps(
+        args.aux_value(crate::AuxKey::HWCAP).unwrap_or(0),
+        args.aux_value(crate::AuxKey::HWCAP2).unwrap_or(0),
+    );
+
     // SAFETY: `__rcore_main` is defined by `rcore::entry!` with `extern "Rust"` ABI.
     let code = unsafe { __rcore_main(args) };
 
