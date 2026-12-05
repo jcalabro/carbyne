@@ -28,8 +28,8 @@ pub(crate) use linux::{
 pub use linux::{
     bind_tcp_listener, bind_udp_socket, close_fd, eventfd_create, exit, exit_group, ftruncate_fd,
     getrandom, getrandom_fill, mkdir_at_sync, monotonic_nanos, open_dir_sync, open_tcp_socket,
-    page_fault_counts, pipe_nonblock, read_fd, realtime_clock, socket_local_addr, unlink_at_sync,
-    write, write_all,
+    page_fault_counts, pipe_nonblock, read_fd, realtime_clock, socket_local_addr, symlink_at_sync,
+    unlink_at_sync, write, write_all,
 };
 #[cfg(all(target_os = "linux", miri))]
 pub(crate) use linux::{miri_map_zeroed, miri_mark_uninit, miri_unmap};

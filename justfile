@@ -46,6 +46,10 @@ miri:
 bench:
     RCORE_BENCH=full cargo test --release --target {{host_target}} --benches
 
+# Build with full LTO + DWARF + frame pointers + ELF build-id and run runtime benchmarks for microscope
+profile *args:
+    RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C relocation-model=static -C panic=abort -C force-frame-pointers=yes -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=--gc-sections -C link-arg=-z -C link-arg=noexecstack -C link-arg=-z -C link-arg=max-page-size=65536 -C link-arg=--build-id=sha1" RCORE_BENCH=full cargo test --profile profiling --target {{host_target}} --bench rt_bench {{args}}
+
 # Drive the deterministic multi-node x multi-shard simulator CLI from a single seed
 sim *args:
     cargo run --release --target {{host_target}} --bin rcore_sim -- {{args}}

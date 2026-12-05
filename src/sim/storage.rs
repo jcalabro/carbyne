@@ -1201,6 +1201,10 @@ impl<'a> SimStorage<'a> {
         let (parent_ino, leaf_name) =
             self.resolve_parent_confined(dir_h.inode_idx, path, resolve)?;
         let existing = self.find_volatile_dentry(parent_ino, leaf_name);
+        if existing.is_some() && flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL)
+        {
+            return Err(Errno::EEXIST);
+        }
 
         let target_ino = if let Some(found_ino) = existing {
             let kind = self
@@ -1211,11 +1215,12 @@ impl<'a> SimStorage<'a> {
                 if resolve.contains(ResolveFlags::NO_SYMLINKS) || nofollow_leaf {
                     return Err(Errno::ELOOP);
                 }
-                let sym_target = self.read_symlink_bytes(found_ino);
+                let (sym_buf, sym_len) = self.read_symlink_bytes(found_ino);
+                let sym_slice = sym_buf.get(..sym_len).unwrap_or(&[]);
                 let (sym_parent, sym_leaf) = self.resolve_From_base_confined(
                     dir_h.inode_idx,
                     parent_ino,
-                    &sym_target,
+                    sym_slice,
                     resolve,
                 )?;
                 self.find_volatile_dentry(sym_parent, sym_leaf)
@@ -1247,11 +1252,6 @@ impl<'a> SimStorage<'a> {
             }
             new_ino
         };
-
-        if existing.is_some() && flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL)
-        {
-            return Err(Errno::EEXIST);
-        }
 
         let kind = self
             .inodes
@@ -1436,6 +1436,23 @@ impl<'a> SimStorage<'a> {
                 let _ = self.remove_volatile_dentry(old_parent, old_leaf);
                 return Ok(0);
             }
+            let src_is_dir = self
+                .inodes
+                .get(src_ino as usize)
+                .is_some_and(|i| i.kind == InodeKind::Directory);
+            let dst_is_dir = self
+                .inodes
+                .get(dst_ino as usize)
+                .is_some_and(|i| i.kind == InodeKind::Directory);
+            if !src_is_dir && dst_is_dir {
+                return Err(Errno::EISDIR);
+            }
+            if src_is_dir && !dst_is_dir {
+                return Err(Errno::ENOTDIR);
+            }
+            if src_is_dir && dst_is_dir && !self.is_volatile_dir_empty(dst_ino) {
+                return Err(Errno::ENOTEMPTY);
+            }
             let _ = self.remove_volatile_dentry(new_parent, new_leaf);
             if let Some(d_ino) = self.inodes.get_mut(dst_ino as usize) {
                 d_ino.volatile_nlink = d_ino.volatile_nlink.saturating_sub(1);
@@ -1606,7 +1623,8 @@ impl<'a> SimStorage<'a> {
                     if resolve.contains(ResolveFlags::NO_SYMLINKS) {
                         return Err(Errno::ELOOP);
                     }
-                    let target = self.read_symlink_bytes(child_ino);
+                    let (target_buf, target_len) = self.read_symlink_bytes(child_ino);
+                    let target = target_buf.get(..target_len).unwrap_or(&[]);
                     if target.first() == Some(&b'/') || target.starts_with(b"..") {
                         return Err(Errno::EXDEV);
                     }
@@ -1618,10 +1636,12 @@ impl<'a> SimStorage<'a> {
         }
     }
 
-    fn read_symlink_bytes(&self, ino_idx: u32) -> [u8; MAX_SYMLINK_BYTES] {
+    fn read_symlink_bytes(&self, ino_idx: u32) -> ([u8; MAX_SYMLINK_BYTES], usize) {
         self.inodes
             .get(ino_idx as usize)
-            .map_or([0; MAX_SYMLINK_BYTES], |i| i.symlink_target)
+            .map_or(([0; MAX_SYMLINK_BYTES], 0), |i| {
+                (i.symlink_target, i.symlink_len as usize)
+            })
     }
 
     const fn check_direct_align(offset: u64, len: u32, buf_addr: usize) -> Result<(), Errno> {

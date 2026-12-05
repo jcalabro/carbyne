@@ -565,8 +565,8 @@
         <li><a href="#phase-2"><span>P2 · Collections &amp; Bytes</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-3"><span>P3 · Time, Rand &amp; Caps</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-4"><span>P4 · Net, Path &amp; Trace</span> <span class="badge badge-done">DONE</span></a></li>
-        <li><a href="#phase-5"><span>P5 · io_uring &amp; Sim RT</span> <span class="badge badge-next">NEXT</span></a></li>
-        <li><a href="#phase-6"><span>P6 · Threads &amp; Sync</span> <span class="badge badge-plan">PLAN</span></a></li>
+        <li><a href="#phase-5"><span>P5 · io_uring &amp; Sim RT</span> <span class="badge badge-done">DONE</span></a></li>
+        <li><a href="#phase-6"><span>P6 · Threads &amp; Sync</span> <span class="badge badge-next">NEXT</span></a></li>
         <li><a href="#phase-7"><span>P7 · macOS / Win / Wasm</span> <span class="badge badge-plan">PLAN</span></a></li>
         <li><a href="#phase-8"><span>P8 · Signals, Proc &amp; E2E</span> <span class="badge badge-plan">PLAN</span></a></li>
       </ul>
@@ -598,8 +598,8 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Phases Completed</div>
-          <div class="kpi-value" id="kpi-phases">5 / 9</div>
-          <div class="kpi-note">Layers 0–4 shipped &amp; verified on main</div>
+          <div class="kpi-value" id="kpi-phases">6 / 9</div>
+          <div class="kpi-note">Layers 0–5 shipped &amp; verified</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Deliverables Tracked</div>
@@ -608,14 +608,14 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">Active CI Matrix</div>
-          <div class="kpi-value">44 ELFs · 33 VMs</div>
+          <div class="kpi-value">60 ELFs · 33 VMs</div>
           <div class="kpi-note">Miri (SB + TB) + x86_64 &amp; AArch64 QEMU</div>
         </div>
       </div>
 
       <div class="progress-bar-wrap">
         <div class="progress-header">
-          <span><strong>Roadmap Completion</strong> (Phases 0–4 complete; Phase 5 next)</span>
+          <span><strong>Roadmap Completion</strong> (Phases 0–5 complete; Phase 6 next)</span>
           <span id="progress-label" style="font-family: var(--font-mono);">—</span>
         </div>
         <div class="progress-track">
@@ -1080,12 +1080,12 @@
       </article>
 
       <!-- ==================== PHASE 5 ==================== -->
-      <article class="phase-card" id="phase-5" data-status="next">
+      <article class="phase-card" id="phase-5" data-status="done">
         <div class="phase-head">
           <h3 class="phase-title">Phase 5 — Batch Completion I/O &amp; Deterministic Simulation Runtime</h3>
           <div class="phase-meta">
             <span>src/io/ · src/rt/ · src/sim/</span>
-            <span class="badge badge-next">NEXT UP</span>
+            <span class="badge badge-done">COMPLETE</span>
           </div>
         </div>
         <div class="phase-cols">
@@ -1116,19 +1116,19 @@
               <li><span class="tick tick-done">DONE</span><span>Zero-allocation cooperative task executor over <code>Pool</code> / <code>SlotMap</code> + <code>SchedGroup</code> QoS &amp; shard-local sync (<code>rcore::rt</code>, <code>rcore::sync</code>, <code>7.48 ns/task</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span><code>SimEngine</code> virtual network + crash/torn-write storage model + Swarm test runner + single-seed CLI (<code>rcore::sim</code>, <code>rcore_sim</code>, <code>79.5 Mev/s</code>, <code>8/8</code> Nemesis mutants killed)</span></li>
               <li><span class="tick tick-done">DONE</span><span>Cancellation soundness tests (21/21 Miri + 1M live <code>ASYNC_CANCEL</code> <code>0xDE</code> poison races + 16k CQ overflow + 0 page faults) &amp; 33/33 multi-Linux QEMU VM matrix</span></li>
-              <li><span class="tick tick-next">NEXT</span><span>Twin-backend differential conformance suite (<code>LinuxUring</code> vs. <code>SimEngine</code>) &amp; <code>just profile</code> single-shard profiling gate (Milestone 5.5)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Twin-backend differential conformance suite (68/68 scenarios across <code>LinuxUring</code> Tiers 1–3 &amp; <code>SimEngine</code>) + <code>just profile</code> &amp; <code>microscope</code> gate (<code>23.14 ns/op</code> NOP, <code>0</code> failed syscalls)</span></li>
             </ul>
           </div>
         </div>
       </article>
 
       <!-- ==================== PHASE 6 ==================== -->
-      <article class="phase-card" id="phase-6" data-status="planned">
+      <article class="phase-card" id="phase-6" data-status="next">
         <div class="phase-head">
           <h3 class="phase-title">Phase 6 — Thread-Per-Core Execution &amp; Simulatable Sync (<code>thread</code>, <code>sync</code>)</h3>
           <div class="phase-meta">
             <span>src/thread/ · src/sync/</span>
-            <span class="badge badge-plan">PLANNED</span>
+            <span class="badge badge-next">NEXT UP</span>
           </div>
         </div>
         <div class="phase-cols">
@@ -1151,7 +1151,7 @@
           <div>
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
-              <li><span class="tick tick-todo">TODO</span><span>Raw <code>clone3</code> + guard-paged <code>MemoryMap</code> thread spawner &amp; join handle</span></li>
+              <li><span class="tick tick-next">NEXT</span><span>Raw <code>clone3</code> + guard-paged <code>MemoryMap</code> thread spawner &amp; join handle</span></li>
               <li><span class="tick tick-todo">TODO</span><span><code>sched_setaffinity</code> CPU pinning &amp; core-mask bitset</span></li>
               <li><span class="tick tick-todo">TODO</span><span>Raw <code>futex</code> &amp; batch <code>futex_waitv</code> wrappers + lightweight <code>Event</code> / <code>Mutex</code></span></li>
               <li><span class="tick tick-todo">TODO</span><span>Cache-line-padded bounded batch SPSC &amp; MPSC channels</span></li>

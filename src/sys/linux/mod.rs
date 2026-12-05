@@ -1042,6 +1042,32 @@ pub fn unlink_at_sync(base_dir: crate::path::DirFd, path: &[u8], flags: u32) -> 
     })
 }
 
+/// Synchronously creates a symbolic link `link_path` inside `new_dir` pointing to `target`.
+#[allow(unsafe_code)]
+pub fn symlink_at_sync(
+    target: &[u8],
+    new_dir: crate::path::DirFd,
+    link_path: &[u8],
+) -> Result<(), Errno> {
+    with_stack_c_path(target, |target_ptr| {
+        with_stack_c_path(link_path, |link_ptr| {
+            #[cfg(not(miri))]
+            {
+                let dfd = new_dir.as_raw().cast_unsigned() as usize;
+                // SAFETY: `target_ptr` and `link_ptr` are NUL-terminated stack buffers.
+                let ret = unsafe { arch::syscall_symlinkat(target_ptr, dfd, link_ptr) };
+                let _ = decode(ret)?;
+                Ok(())
+            }
+            #[cfg(miri)]
+            {
+                let _ = (new_dir, target_ptr, link_ptr);
+                Err(Errno::ENOSYS)
+            }
+        })
+    })
+}
+
 /// Queries the bound local [`crate::net::SocketAddr`] of `fd` via `SYS_GETSOCKNAME`.
 #[allow(unsafe_code)]
 pub fn socket_local_addr(fd: Fd) -> Result<crate::net::SocketAddr, Errno> {

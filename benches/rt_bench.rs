@@ -18,6 +18,17 @@ use rcore::rt::{InlineSlabConfig, ShardConfig, ShardCtx, TaskPool};
 use rcore::sim::EventWheel;
 use rcore::time::{Clock, OsClock};
 
+#[cfg(not(miri))]
+use rcore::io::{IoPool, RawIoHandle};
+#[cfg(not(miri))]
+use rcore::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(not(miri))]
+use rcore::path::{DirFd, FileMode, OpenHow, ResolveFlags};
+#[cfg(not(miri))]
+use rcore::rt::{DiskSchedConfig, UringReactor, UringReactorConfig};
+#[cfg(not(miri))]
+use rcore::sys::uring::{LinuxUring, UringConfig};
+
 rcore::entry!(main);
 
 struct BenchOut {
@@ -258,6 +269,8 @@ fn main(args: ProcessArgs) -> i32 {
     bench_io_seam(&mut map, clock, trials, batches, &mut out);
     bench_rt_and_sync(&mut map, clock, trials, batches, &mut out);
     bench_sim_wheel(&mut map, clock, trials, batches, &mut out);
+    #[cfg(not(miri))]
+    bench_uring_live(args, clock, trials, full, &mut out);
     0
 }
 
@@ -453,4 +466,281 @@ fn bench_sim_wheel(
         ops_per_trial,
         b" ps/ev",
     );
+}
+
+#[cfg(not(miri))]
+#[inline(never)]
+fn bench_uring_live(
+    args: ProcessArgs,
+    clock: OsClock,
+    trials: usize,
+    full: bool,
+    out: &mut BenchOut,
+) {
+    let mut cfg = MapConfig::for_args(&args);
+    cfg.min_align = Align::PAGE_64K;
+    cfg.guard = GuardPolicy::Pages(1);
+    cfg.huge_pages = HugePagePolicy::None;
+    cfg.prefault = PrefaultPolicy::PopulateWrite;
+    let Ok(mut map) = MemoryMap::with_config(16 * 1024 * 1024, cfg) else {
+        return;
+    };
+    let mut arena = map.arena();
+
+    // 1. Live `LinuxUring` batched-64 NOP throughput (`<= 25 ns/op` gate on modern x86_64).
+    let mut ring_cfg = UringConfig::new(128, 128);
+    ring_cfg.direct_file_capacity = 0;
+    let Ok(mut ring) = LinuxUring::new_in(&mut arena, ring_cfg) else {
+        return;
+    };
+    let mut cqe_buf = [Completion {
+        user_data: 0,
+        result: Ok(0),
+        flags: CompletionFlags::NONE,
+    }; 64];
+    let mut samples = [0u64; 64];
+    let ring_batches = if full { 500u64 } else { 32u64 };
+
+    // Warm up 8 batches.
+    run_uring_nop_loop(&mut ring, &mut cqe_buf, 8);
+
+    for s in &mut samples[..trials] {
+        let t0 = clock.now().as_nanos();
+        run_uring_nop_loop(&mut ring, &mut cqe_buf, ring_batches);
+        *s = clock.now().as_nanos().saturating_sub(t0);
+    }
+    out.print_hist_ps(
+        b"uring::nop_batch64        ",
+        &mut samples[..trials],
+        ring_batches * 64,
+        b" ps/op",
+    );
+    drop(ring);
+
+    // 2. Live `UringReactor` pipelined loopback TCP 64-byte RPC echo + 4 KiB WAL write.
+    let mut arena2 = map.arena();
+    let Ok(pool_v) = IoPool::new_in(&mut arena2, IoPoolConfig::page_4k(64, 4096)) else {
+        return;
+    };
+    let Ok(io_pool) = arena2.alloc_val(pool_v) else {
+        return;
+    };
+    let io_pool: &_ = io_pool;
+
+    let mut s_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0xB39C_5501));
+    s_cfg.max_tasks = 32;
+    s_cfg.max_inflight_io = 128;
+    s_cfg.register_debug_root = false;
+    let r_cfg = UringReactorConfig::new(s_cfg).with_disk_sched(DiskSchedConfig::disabled());
+    let Ok(mut reactor) = UringReactor::new_in(&mut arena2, clock, r_cfg) else {
+        return;
+    };
+    let _ = reactor.register_io_pool(io_pool);
+
+    let loop_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let Ok((listener, bound_addr)) = rcore::sys::bind_tcp_listener(loop_any, 16, false) else {
+        return;
+    };
+    let Ok(cli_raw) = rcore::sys::open_tcp_socket(false) else {
+        return;
+    };
+    let Ok(cli_conn) = arena2.alloc_val(cli_raw) else {
+        return;
+    };
+    let cli_conn: &_ = cli_conn;
+
+    let rpc_rounds = if full { 256usize } else { 32usize };
+    let Ok(rpc_samples) = arena2.alloc_val([const { Cell::new(0u64) }; 256]) else {
+        return;
+    };
+    let rpc_samples: &_ = rpc_samples;
+
+    let ctx = reactor.ctx();
+    let listener_raw = listener.raw_handle();
+    let _ = reactor.spawn(async move {
+        let l = rcore::io::TcpListenerCap::from_raw(listener_raw);
+        let Ok(srv) = ctx.accept_direct(&l, None).await else {
+            return;
+        };
+        let Some(mut sbuf) = io_pool.acquire_one() else {
+            return;
+        };
+        loop {
+            let (rr, b1) = ctx.recv_some(&srv, sbuf, None).await;
+            sbuf = b1;
+            match rr {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let _ = sbuf.resize_zeroed(n);
+                    let (sr, b2) = ctx.send_all(&srv, sbuf, None).await;
+                    sbuf = b2;
+                    if sr.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(sbuf);
+        let _ = ctx.close_raw(srv.into_raw(), None).await;
+    });
+
+    let _ = reactor.spawn(async move {
+        if ctx.connect(cli_conn, bound_addr, None).await.is_err() {
+            return;
+        }
+        let Some(mut tx) = io_pool.acquire_one() else {
+            return;
+        };
+        let Some(mut rx) = io_pool.acquire_one() else {
+            return;
+        };
+        for idx in 0..rpc_rounds {
+            let t0 = clock.now().as_nanos();
+            tx.clear();
+            let _ = tx.put_slice(&[0x55u8; 64]);
+            let (sr, tx2) = ctx.send_all(cli_conn, tx, None).await;
+            tx = tx2;
+            if sr.is_err() {
+                break;
+            }
+            let mut got = 0usize;
+            while got < 64 {
+                let (rr, rx2) = ctx.recv_some(cli_conn, rx, None).await;
+                rx = rx2;
+                match rr {
+                    Ok(n) if n > 0 => got += n,
+                    _ => break,
+                }
+            }
+            if let Some(cell) = rpc_samples.get(idx) {
+                cell.set(clock.now().as_nanos().saturating_sub(t0));
+            }
+        }
+        drop(tx);
+        drop(rx);
+        let _ = ctx
+            .shutdown(cli_conn, rcore::io::ShutdownHow::Write, None)
+            .await;
+    });
+
+    let _ = reactor.run_until_done();
+    let _ = rcore::sys::close_fd(match cli_conn.raw_handle() {
+        RawIoHandle::OsFd(fd) => fd,
+        _ => rcore::Fd::from_raw(-1),
+    });
+    let _ = rcore::sys::close_fd(match listener_raw {
+        RawIoHandle::OsFd(fd) => fd,
+        _ => rcore::Fd::from_raw(-1),
+    });
+
+    let mut rpc_ns = [0u64; 256];
+    for i in 0..rpc_rounds {
+        rpc_ns[i] = rpc_samples[i].get();
+    }
+    out.print_hist_ps(
+        b"uring::tcp_rpc_echo_64b   ",
+        &mut rpc_ns[..rpc_rounds],
+        1000,
+        b" ns/op",
+    );
+
+    // 3. 4 KiB WAL sequential write throughput via `UringReactor` (`WRITE_FIXED`).
+    let mut wal_path = *b"/tmp/rcore_wal_bench_00000000";
+    let mut ent = [0u8; 4];
+    let _ = rcore::sys::getrandom_fill(&mut ent);
+    let hex = b"0123456789abcdef";
+    for (i, &b) in ent.iter().enumerate() {
+        wal_path[21 + i * 2] = hex[(b >> 4) as usize];
+        wal_path[22 + i * 2] = hex[(b & 0xF) as usize];
+    }
+    let _ = rcore::sys::mkdir_at_sync(DirFd::AT_FDCWD, &wal_path, FileMode::PRIVATE_DIR);
+    if let Ok(wdir_v) = rcore::sys::open_dir_sync(DirFd::AT_FDCWD, &wal_path, ResolveFlags::NONE)
+        && let Ok(wdir) = arena2.alloc_val(wdir_v)
+    {
+        let wdir: &_ = wdir;
+        let wal_rounds = if full { 256usize } else { 32usize };
+        let Ok(wal_samples) = arena2.alloc_val([const { Cell::new(0u64) }; 256]) else {
+            return;
+        };
+        let wal_samples: &_ = wal_samples;
+        let _ = reactor.spawn(async move {
+            let Some(mut wbuf) = io_pool.acquire_one() else {
+                return;
+            };
+            let (fo, wb) = ctx
+                .open_file_direct_at(
+                    wdir,
+                    b"wal.seg",
+                    OpenHow::create_read_write(FileMode::PRIVATE_FILE),
+                    None,
+                    wbuf,
+                    None,
+                )
+                .await;
+            wbuf = wb;
+            let Ok(wf) = fo else {
+                drop(wbuf);
+                return;
+            };
+            let _ = ctx
+                .fallocate(&wf, 0, 0, (wal_rounds * 4096) as u64, None)
+                .await;
+            let _ = wbuf.resize_zeroed(4096);
+            wbuf.as_mut_slice().fill(0xA7);
+            for i in 0..wal_rounds {
+                let t0 = clock.now().as_nanos();
+                let (wr, wb2) = ctx.write_at(&wf, (i * 4096) as u64, wbuf, None).await;
+                wbuf = wb2;
+                if wr != Ok(4096) {
+                    break;
+                }
+                if let Some(c) = wal_samples.get(i) {
+                    c.set(clock.now().as_nanos().saturating_sub(t0));
+                }
+            }
+            let _ = ctx.fsync(&wf, true, None).await;
+            let _ = ctx.close_raw(wf.into_raw(), None).await;
+            let (_, wb3) = ctx.unlink_at(wdir, b"wal.seg", 0, wbuf, None).await;
+            drop(wb3);
+        });
+        let _ = reactor.run_until_done();
+        if let RawIoHandle::OsFd(fd) = wdir.raw_handle() {
+            let _ = rcore::sys::close_fd(fd);
+        }
+        let _ = rcore::sys::unlink_at_sync(DirFd::AT_FDCWD, &wal_path, 0x200);
+
+        let mut wal_ns = [0u64; 256];
+        for i in 0..wal_rounds {
+            wal_ns[i] = wal_samples[i].get();
+        }
+        out.print_hist_ps(
+            b"uring::wal_write_fixed_4k ",
+            &mut wal_ns[..wal_rounds],
+            1000,
+            b" ns/op",
+        );
+    }
+}
+
+#[cfg(not(miri))]
+#[inline(never)]
+fn run_uring_nop_loop(ring: &mut LinuxUring<'_>, cqe_buf: &mut [Completion; 64], batches: u64) {
+    for _ in 0..batches {
+        for i in 0..64u32 {
+            let Some(k) = SlotKey::from_u64((1u64 << 32) | u64::from(i)) else {
+                return;
+            };
+            let _ = ring.push_nop(k);
+        }
+        let _ = ring.submit_and_wait(64, None);
+        let mut reaped = 0usize;
+        while reaped < 64 {
+            match ring.reap_batch(cqe_buf) {
+                Ok(n) if n > 0 => reaped += n,
+                _ => {
+                    let _ = ring.submit_and_wait(1, None);
+                }
+            }
+        }
+    }
 }

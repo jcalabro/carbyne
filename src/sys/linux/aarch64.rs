@@ -12,6 +12,8 @@ pub(super) const SYS_MKDIRAT: usize = 34;
 #[cfg(not(miri))]
 pub(super) const SYS_UNLINKAT: usize = 35;
 #[cfg(not(miri))]
+pub(super) const SYS_SYMLINKAT: usize = 36;
+#[cfg(not(miri))]
 pub(super) const SYS_FTRUNCATE: usize = 46;
 #[cfg(not(miri))]
 pub(super) const SYS_CLOSE: usize = 57;
@@ -610,6 +612,28 @@ pub(super) unsafe fn syscall_io_uring_enter(
             in("x3") flags,
             in("x4") arg,
             in("x5") argsz
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_symlinkat(
+    target: *const u8,
+    newdirfd: usize,
+    linkpath: *const u8,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes NUL-terminated `target` and `linkpath` pointers with intact provenance.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_SYMLINKAT,
+            inlateout("x0") target => ret,
+            in("x1") newdirfd,
+            in("x2") linkpath
         );
     }
 

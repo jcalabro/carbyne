@@ -36,12 +36,14 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "sim_suite",
     "sim_nemesis_gauntlet",
     "uring_torture_suite",
+    "rt_conformance_suite",
 )
 
 DUAL_MODEL_SUITES_LPT: Final[tuple[str, ...]] = (
     "rt_executor_suite",
     "sim_nemesis_gauntlet",
     "sim_suite",
+    "rt_conformance_suite",
     "uring_torture_suite",
     "io_suite",
     "determinism_suite",

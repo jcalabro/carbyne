@@ -125,6 +125,7 @@ pub const IORING_REGISTER_PROBE: u32 = 8;
 pub const IORING_REGISTER_FILES2: u32 = 13;
 pub const IORING_REGISTER_BUFFERS2: u32 = 15;
 pub const IORING_REGISTER_RING_FDS: u32 = 20;
+pub const IORING_UNREGISTER_RING_FDS: u32 = 21;
 pub const IORING_REGISTER_PBUF_RING: u32 = 22;
 pub const IORING_UNREGISTER_PBUF_RING: u32 = 23;
 pub const IORING_REGISTER_FILE_ALLOC_RANGE: u32 = 25;
@@ -137,8 +138,10 @@ pub const IO_URING_OP_SUPPORTED: u16 = 1 << 0;
 pub const IOU_PBUF_RING_INC: u16 = 2;
 
 const MSG_NOSIGNAL: u32 = 0x4000;
-const UIO_MAXIOV: usize = 1024;
 const PBUF_BGID_DEFAULT: u16 = 0;
+const FIXED_SLAB_CHUNK_SHIFT: usize = 30;
+const FIXED_SLAB_CHUNK_BYTES: usize = 1usize << FIXED_SLAB_CHUNK_SHIFT;
+const MAX_FIXED_SLAB_CHUNKS: usize = 64;
 
 // ============================================================================
 // Kernel UAPI `#[repr(C)]` Structures & Compile-Time Layout Proofs
@@ -918,6 +921,7 @@ struct RingPointers {
     sq_mask: u32,
     sq_entries: u32,
     local_sq_tail: u32,
+    cached_sq_head: u32,
     cq_head: *const AtomicU32,
     cq_tail: *const AtomicU32,
     cq_overflow: *const AtomicU32,
@@ -940,32 +944,34 @@ impl RingPointers {
     }
 
     #[inline]
+    fn has_sq_space(&mut self) -> bool {
+        if self.local_sq_tail.wrapping_sub(self.cached_sq_head) < self.sq_entries {
+            return true;
+        }
+        // SAFETY: `sq_head` points to live shared ring header `AtomicU32`.
+        self.cached_sq_head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+        self.local_sq_tail.wrapping_sub(self.cached_sq_head) < self.sq_entries
+    }
+
+    #[inline]
     fn push_sqe(&mut self, sqe: IoUringSqe) -> bool {
-        if self.sq_space() == 0 {
+        if !self.has_sq_space() {
             return false;
         }
         let idx = (self.local_sq_tail & self.sq_mask) as usize;
-        // SAFETY: `idx < self.sq_entries` within `self.sqes`.
+        // SAFETY: `idx < self.sq_entries` within `self.sqes`; `cached_sq_head` Acquire load proved slot is free.
         let dst = unsafe { self.sqes.add(idx) };
-        // SAFETY: Exclusive userspace write to unsubmitted SQE slot before `sq_tail` Release store.
+        // SAFETY: Exclusive userspace write to unsubmitted SQE slot before `sq_tail` Release store;
+        // `sq_array` (when present) is pre-initialized to the identity map `array[i] = i` once at setup.
         unsafe {
             ptr::write(dst, sqe);
-        }
-        if let Some(arr) = self.sq_array {
-            // SAFETY: `idx < self.sq_entries` within `sq_array`.
-            let arr_slot = unsafe { arr.add(idx) };
-            #[allow(clippy::cast_possible_truncation)]
-            // SAFETY: Valid `u32` slot in `sq_array`.
-            unsafe {
-                ptr::write(arr_slot, idx as u32);
-            }
         }
         self.local_sq_tail = self.local_sq_tail.wrapping_add(1);
         true
     }
 
     #[inline]
-    fn flush_sq_tail(&self) -> u32 {
+    fn flush_sq_tail(&mut self) -> u32 {
         // SAFETY: `sq_tail` points to live shared ring `AtomicU32`.
         let ktail_ref = unsafe { &*self.sq_tail };
         let prev_ktail = ktail_ref.load(Ordering::Relaxed);
@@ -974,6 +980,7 @@ impl RingPointers {
         }
         // SAFETY: `sq_head` points to live shared ring `AtomicU32`.
         let khead = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+        self.cached_sq_head = khead;
         self.local_sq_tail.wrapping_sub(khead)
     }
 
@@ -1061,7 +1068,14 @@ impl<'a> MockSharedRing<'a> {
         let hdr_u32 = arena.alloc_zeroed::<AtomicU32>(16)?;
         let cqes = arena.alloc_zeroed::<IoUringCqe>(cq_entries as usize)?;
         let sq_arr = if with_sq_array {
-            Some(arena.alloc_zeroed::<u32>(sq_entries as usize)?.as_mut_ptr())
+            let arr = arena.alloc_zeroed::<u32>(sq_entries as usize)?;
+            for (i, slot) in arr.iter_mut().enumerate() {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *slot = i as u32;
+                }
+            }
+            Some(arr.as_mut_ptr())
         } else {
             None
         };
@@ -1086,6 +1100,7 @@ impl<'a> MockSharedRing<'a> {
                 sq_mask: sq_entries - 1,
                 sq_entries,
                 local_sq_tail: 0,
+                cached_sq_head: 0,
                 cq_head,
                 cq_tail,
                 cq_overflow,
@@ -1102,7 +1117,7 @@ impl<'a> MockSharedRing<'a> {
     }
 
     #[must_use]
-    pub fn flush_sq(&self) -> u32 {
+    pub fn flush_sq(&mut self) -> u32 {
         self.ptrs.flush_sq_tail()
     }
 
@@ -1191,6 +1206,7 @@ pub struct LinuxUring<'a> {
     pbuf: Option<ProvidedBufGroup<'a>>,
     sidecars: &'a mut [OpSidecar],
     rearms: &'a mut [RearmKind],
+    active_rearms: u32,
     pending_rearms: RingBuf<'a, SlotKey>,
     synthetic_cqes: RingBuf<'a, Completion>,
     closed: bool,
@@ -1256,6 +1272,7 @@ impl<'a> LinuxUring<'a> {
             let (ring_fd, params, ptrs, mmap_regions, used_no_mmap) =
                 Self::setup_progressive(arena, sq_req, cq_req, cfg.cap_mask)?;
 
+            let mut registered_ring_slot: Option<u32> = None;
             let init_res = (|| -> Result<Self, RuntimeError> {
                 let probe = Self::query_probe(ring_fd);
                 let mask = cfg.cap_mask;
@@ -1286,7 +1303,10 @@ impl<'a> LinuxUring<'a> {
                 {
                     Self::try_register_ring_fd(ring_fd).map_or_else(
                         || (ring_fd.as_raw().cast_unsigned(), false),
-                        |idx| (idx, true),
+                        |idx| {
+                            registered_ring_slot = Some(idx);
+                            (idx, true)
+                        },
                     )
                 } else {
                     (ring_fd.as_raw().cast_unsigned(), false)
@@ -1422,6 +1442,7 @@ impl<'a> LinuxUring<'a> {
                     pbuf,
                     sidecars,
                     rearms,
+                    active_rearms: 0,
                     pending_rearms,
                     synthetic_cqes,
                     closed: false,
@@ -1438,6 +1459,9 @@ impl<'a> LinuxUring<'a> {
             match init_res {
                 Ok(ring) => Ok(ring),
                 Err(err) => {
+                    if let Some(slot) = registered_ring_slot {
+                        Self::unregister_ring_fd(ring_fd, slot);
+                    }
                     for region in mmap_regions.into_iter().flatten() {
                         // SAFETY: `region` was mapped exclusively for this failed ring setup.
                         let _ = unsafe { super::munmap_region(region.ptr, region.len) };
@@ -1489,6 +1513,15 @@ impl<'a> LinuxUring<'a> {
                 );
             }
 
+            if self.direct_file_cap > 0 {
+                let _ = Self::raw_register(
+                    self.enter_ring_id,
+                    IORING_UNREGISTER_FILES | self.register_op_flag,
+                    ptr::null_mut(),
+                    0,
+                );
+            }
+
             if let Some(efd) = self.eventfd.take() {
                 let _ = super::close_fd(efd);
             }
@@ -1498,6 +1531,10 @@ impl<'a> LinuxUring<'a> {
                     // SAFETY: `region` is exclusively owned by `self` and never dereferenced after `closed = true`.
                     let _ = unsafe { super::munmap_region(region.ptr, region.len) };
                 }
+            }
+
+            if self.caps.registered_ring {
+                Self::unregister_ring_fd(self.ring_fd, self.enter_ring_id);
             }
 
             if self.ring_fd.as_raw() >= 0 {
@@ -1555,7 +1592,8 @@ impl<'a> LinuxUring<'a> {
         self.pbuf.as_ref()
     }
 
-    /// Registers `pool`'s fixed DMA buffers with this ring (`IORING_REGISTER_BUFFERS` / `BUFFERS2`),
+    /// Registers `pool`'s contiguous DMA slab with this ring (`IORING_REGISTER_BUFFERS` in `<= 1 GiB`
+    /// extents so 2 MiB Transparent Huge Pages are never multiply-accounted across `N` buffer `iovec`s),
     /// falling back transparently to [`BufRegMode::UnpinnedFallback`] when `RLIMIT_MEMLOCK` returns
     /// `ENOMEM`/`EPERM` or when masked by [`KernelCapMask::without_fixed_buffers`].
     #[allow(clippy::cast_possible_truncation)]
@@ -1565,40 +1603,42 @@ impl<'a> LinuxUring<'a> {
         }
         #[cfg(not(miri))]
         {
-            let iovecs = pool.kernel_iovecs();
-            if iovecs.is_empty() {
+            let (slab_ptr, slab_len) = pool.slab_region();
+            if slab_len == 0 {
                 return Ok(BufRegMode::None);
             }
-            let (slab_ptr, slab_len) = pool.slab_region();
-            let reg_res = if iovecs.len() <= UIO_MAXIOV {
-                Self::raw_register(
-                    self.enter_ring_id,
-                    IORING_REGISTER_BUFFERS | self.register_op_flag,
-                    iovecs.as_ptr().cast_mut().cast::<u8>(),
-                    iovecs.len(),
-                )
-            } else {
-                let mut rsrc = IoUringRsrcRegister {
-                    nr: iovecs.len() as u32,
-                    flags: 0,
-                    resv2: 0,
-                    data: iovecs.as_ptr().addr() as u64,
-                    tags: 0,
+            let chunk_count = slab_len.div_ceil(FIXED_SLAB_CHUNK_BYTES);
+            if chunk_count > MAX_FIXED_SLAB_CHUNKS {
+                self.buf_reg_mode = BufRegMode::UnpinnedFallback;
+                return Ok(BufRegMode::UnpinnedFallback);
+            }
+            let mut slab_iovs = [KernelIoVec {
+                iov_base: ptr::null_mut(),
+                iov_len: 0,
+            }; MAX_FIXED_SLAB_CHUNKS];
+            for (i, iov) in slab_iovs.iter_mut().take(chunk_count).enumerate() {
+                let off = i * FIXED_SLAB_CHUNK_BYTES;
+                let len = (slab_len - off).min(FIXED_SLAB_CHUNK_BYTES);
+                // SAFETY: `off + len <= slab_len` within `slab_ptr`.
+                let base = unsafe { slab_ptr.as_ptr().add(off) };
+                *iov = KernelIoVec {
+                    iov_base: base,
+                    iov_len: len,
                 };
-                Self::raw_register(
-                    self.enter_ring_id,
-                    IORING_REGISTER_BUFFERS2 | self.register_op_flag,
-                    (&raw mut rsrc).cast::<u8>(),
-                    size_of::<IoUringRsrcRegister>(),
-                )
-            };
+            }
+            let reg_res = Self::raw_register(
+                self.enter_ring_id,
+                IORING_REGISTER_BUFFERS | self.register_op_flag,
+                slab_iovs.as_mut_ptr().cast::<u8>(),
+                chunk_count,
+            );
 
             match reg_res {
                 Ok(_) => {
                     self.buf_reg_mode = BufRegMode::PinnedFixed;
                     self.reg_slab_base = slab_ptr.as_ptr().addr();
                     self.reg_slab_len = slab_len;
-                    self.reg_buf_count = iovecs.len() as u32;
+                    self.reg_buf_count = chunk_count as u32;
                     Ok(BufRegMode::PinnedFixed)
                 }
                 Err(Errno::ENOMEM | Errno::EPERM | Errno::EAGAIN | Errno::EINVAL) => {
@@ -1771,8 +1811,8 @@ impl<'a> LinuxUring<'a> {
 
     /// Queues an `IORING_OP_ASYNC_CANCEL` SQE for `target_key` (and clears any Tier-3 auto-rearm).
     pub fn push_async_cancel(&mut self, target_key: SlotKey) -> bool {
-        if let Some(rearm) = self.rearms.get_mut(target_key.index() as usize) {
-            *rearm = RearmKind::None;
+        if self.active_rearms != 0 {
+            self.set_rearm(target_key.index() as usize, RearmKind::None);
         }
         let sqe = IoUringSqe {
             opcode: IORING_OP_ASYNC_CANCEL,
@@ -1808,7 +1848,19 @@ impl<'a> LinuxUring<'a> {
         }
     }
 
+    /// Stages an `IORING_OP_NOP` SQE for `key` directly onto the submission ring.
+    #[inline]
+    pub fn push_nop(&mut self, key: SlotKey) -> bool {
+        self.ptrs.push_sqe(IoUringSqe {
+            opcode: IORING_OP_NOP,
+            fd: -1,
+            user_data: key.to_u64(),
+            ..IoUringSqe::zeroed()
+        })
+    }
+
     /// Encodes and stages a [`StagedOpView`] into the SQ ring.
+    #[inline]
     pub fn push_staged_op(&mut self, view: &StagedOpView<'_, '_>) -> bool {
         self.push_raw_op(
             view.key,
@@ -1833,11 +1885,14 @@ impl<'a> LinuxUring<'a> {
         dma_len: u32,
         buf_index: Option<u16>,
     ) -> bool {
-        if self.ptrs.sq_space() == 0 {
+        if !self.ptrs.has_sq_space() {
             return false;
         }
 
         let slot_idx = key.index() as usize;
+        if self.active_rearms != 0 {
+            self.set_rearm(slot_idx, RearmKind::None);
+        }
         let mut sqe = IoUringSqe {
             user_data: key.to_u64(),
             ..IoUringSqe::zeroed()
@@ -1862,7 +1917,7 @@ impl<'a> LinuxUring<'a> {
                 sqe.off = offset;
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = len.min(dma_len);
-                if let Some(bi) = self.fixed_buf_index_for(dma_ptr, buf_index) {
+                if let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index) {
                     sqe.opcode = IORING_OP_READ_FIXED;
                     sqe.buf_index = bi;
                 } else {
@@ -1883,7 +1938,7 @@ impl<'a> LinuxUring<'a> {
                 sqe.off = offset;
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = len.min(dma_len);
-                if let Some(bi) = self.fixed_buf_index_for(dma_ptr, buf_index) {
+                if let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index) {
                     sqe.opcode = IORING_OP_WRITE_FIXED;
                     sqe.buf_index = bi;
                 } else {
@@ -2076,12 +2131,15 @@ impl<'a> LinuxUring<'a> {
                 if multishot {
                     if self.caps.multishot_accept {
                         sqe.ioprio = IORING_ACCEPT_MULTISHOT;
-                    } else if let Some(rearm) = self.rearms.get_mut(slot_idx) {
-                        *rearm = RearmKind::Accept {
-                            key,
-                            listener,
-                            allocate_direct_slot,
-                        };
+                    } else {
+                        self.set_rearm(
+                            slot_idx,
+                            RearmKind::Accept {
+                                key,
+                                listener,
+                                allocate_direct_slot,
+                            },
+                        );
                     }
                 }
             }
@@ -2127,14 +2185,15 @@ impl<'a> LinuxUring<'a> {
                     {
                         sqe.addr = sw_buf.addr;
                         sqe.len = sw_buf.len;
-                        if let Some(rearm) = self.rearms.get_mut(slot_idx) {
-                            *rearm = RearmKind::RecvProvided {
+                        self.set_rearm(
+                            slot_idx,
+                            RearmKind::RecvProvided {
                                 key,
                                 sock,
                                 flags,
                                 active_bid: sw_buf.bid,
-                            };
-                        }
+                            },
+                        );
                     } else {
                         return self.push_synthetic_cqe(Completion::for_key(
                             key,
@@ -2167,7 +2226,7 @@ impl<'a> LinuxUring<'a> {
                 if zero_copy && self.caps.op_send_zc {
                     sqe.opcode = IORING_OP_SEND_ZC;
                     if self.caps.recvsend_fixed_buf
-                        && let Some(bi) = self.fixed_buf_index_for(dma_ptr, buf_index)
+                        && let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index)
                     {
                         sqe.ioprio |= IORING_RECVSEND_FIXED_BUF;
                         sqe.buf_index = bi;
@@ -2271,8 +2330,8 @@ impl<'a> LinuxUring<'a> {
                 sqe.len = val.cast_unsigned();
             }
             OpDescriptor::AsyncCancel { target_key } => {
-                if let Some(rearm) = self.rearms.get_mut(target_key.index() as usize) {
-                    *rearm = RearmKind::None;
+                if self.active_rearms != 0 {
+                    self.set_rearm(target_key.index() as usize, RearmKind::None);
                 }
                 sqe.opcode = IORING_OP_ASYNC_CANCEL;
                 sqe.fd = -1;
@@ -2290,43 +2349,83 @@ impl<'a> LinuxUring<'a> {
 
     /// Reaps up to `out.len()` completions, automatically flushing kernel `IORING_SQ_CQ_OVERFLOW`
     /// and `IORING_SQ_TASKRUN` lists without dropping a single event.
+    #[inline]
     pub fn reap_batch(&mut self, out: &mut [Completion]) -> Result<usize, Errno> {
         if out.is_empty() {
             return Ok(0);
         }
         let mut count = 0usize;
 
-        while count < out.len() {
-            if let Some(syn) = self.synthetic_cqes.pop() {
+        loop {
+            while count < out.len() {
+                let Some(syn) = self.synthetic_cqes.pop() else {
+                    break;
+                };
                 if let Some(dst) = out.get_mut(count) {
                     *dst = syn;
                     count = count.wrapping_add(1);
                 }
-                continue;
+            }
+            if count >= out.len() {
+                break;
             }
 
-            if let Some(raw_cqe) = self.ptrs.pop_raw_cqe() {
-                if raw_cqe.user_data == Completion::INTERNAL_EVENTFD_USER_DATA {
-                    if raw_cqe.res >= 0 {
-                        self.arm_eventfd_read();
-                    }
+            // Batch-amortized hardware CQ drain: one `Acquire` load of `cq_tail` and one
+            // `Release` store to `cq_head` across the entire contiguous CQE burst.
+            // SAFETY: `cq_head` points to live shared ring `AtomicU32`.
+            let head_ref = unsafe { &*self.ptrs.cq_head };
+            // SAFETY: `cq_tail` points to live shared ring `AtomicU32`.
+            let tail_ref = unsafe { &*self.ptrs.cq_tail };
+            let start_head = head_ref.load(Ordering::Relaxed);
+            let tail = tail_ref.load(Ordering::Acquire);
+            let mut head = start_head;
+            let mask = self.ptrs.cq_mask;
+            let cqes_base = self.ptrs.cqes;
+            let mut rearm_eventfd = false;
+
+            while head != tail && count < out.len() {
+                let idx = (head & mask) as usize;
+                // SAFETY: `idx < cq_entries` within `cqes_base`, published before `tail` Acquire load.
+                let cqe_ptr = unsafe { cqes_base.add(idx) };
+                // SAFETY: Kernel initialized `cqe_ptr` prior to advancing `cq_tail`.
+                let raw_cqe = unsafe { ptr::read(cqe_ptr) };
+                head = head.wrapping_add(1);
+
+                if (raw_cqe.flags & IORING_CQE_F_SKIP) != 0
+                    || raw_cqe.user_data == Completion::INTERNAL_TIMEOUT_USER_DATA
+                {
                     continue;
                 }
-                if raw_cqe.user_data == Completion::INTERNAL_TIMEOUT_USER_DATA {
+                if raw_cqe.user_data == Completion::INTERNAL_EVENTFD_USER_DATA {
+                    if raw_cqe.res >= 0 {
+                        rearm_eventfd = true;
+                    }
                     continue;
                 }
 
                 let mut comp =
                     Completion::from_raw_cqe(raw_cqe.user_data, raw_cqe.res, raw_cqe.flags);
-                self.intercept_tier3_rearm(&mut comp);
-
+                if self.active_rearms != 0 {
+                    self.intercept_tier3_rearm(&mut comp);
+                }
                 if let Some(dst) = out.get_mut(count) {
                     *dst = comp;
                     count = count.wrapping_add(1);
                 }
-                continue;
             }
 
+            if head != start_head {
+                head_ref.store(head, Ordering::Release);
+            }
+            if rearm_eventfd {
+                self.arm_eventfd_read();
+            }
+            if count >= out.len() {
+                break;
+            }
+            if self.ptrs.cq_ready() > 0 {
+                continue;
+            }
             if (self.ptrs.sq_flags_bits() & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0 {
                 self.flush_overflow_or_taskrun()?;
                 if self.ptrs.cq_ready() > 0 {
@@ -2336,13 +2435,18 @@ impl<'a> LinuxUring<'a> {
             break;
         }
 
-        self.drain_pending_rearms()?;
+        if !self.pending_rearms.is_empty() {
+            self.drain_pending_rearms()?;
+        }
         Ok(count)
     }
 
     /// Submits all staged SQEs (and flushes deferred taskwork / CQ overflow if flagged) without blocking.
+    #[inline]
     pub fn submit_nonblocking(&mut self) -> Result<usize, Errno> {
-        self.drain_pending_rearms()?;
+        if !self.pending_rearms.is_empty() {
+            self.drain_pending_rearms()?;
+        }
         let to_submit = self.ptrs.flush_sq_tail();
         let mut total_submitted = 0usize;
         let mut rem = to_submit;
@@ -2377,13 +2481,16 @@ impl<'a> LinuxUring<'a> {
     }
 
     /// Submits staged SQEs and waits for at least `min_complete` events or `timeout` expiry.
+    #[inline]
     #[allow(clippy::cast_possible_wrap)]
     pub fn submit_and_wait(
         &mut self,
         min_complete: u32,
         timeout: Option<Duration>,
     ) -> Result<usize, Errno> {
-        self.drain_pending_rearms()?;
+        if !self.pending_rearms.is_empty() {
+            self.drain_pending_rearms()?;
+        }
 
         if min_complete == 0 || timeout == Some(Duration::ZERO) {
             return self.submit_nonblocking();
@@ -2483,20 +2590,32 @@ impl<'a> LinuxUring<'a> {
     }
 
     #[inline]
-    fn fixed_buf_index_for(&self, dma_ptr: *mut u8, buf_index: Option<u16>) -> Option<u16> {
-        let bi = buf_index?;
+    #[allow(clippy::cast_possible_truncation)]
+    fn fixed_buf_index_for(
+        &self,
+        dma_ptr: *mut u8,
+        xfer_len: u32,
+        buf_index: Option<u16>,
+    ) -> Option<u16> {
+        let _ = buf_index?;
         if !matches!(
             self.buf_reg_mode,
             BufRegMode::PinnedFixed | BufRegMode::ClonedFixed
-        ) {
-            return None;
-        }
-        if u32::from(bi) >= self.reg_buf_count || dma_ptr.is_null() {
+        ) || dma_ptr.is_null()
+        {
             return None;
         }
         let off = dma_ptr.addr().wrapping_sub(self.reg_slab_base);
-        if off < self.reg_slab_len {
-            Some(bi)
+        let end = off.checked_add(xfer_len as usize)?;
+        if end > self.reg_slab_len {
+            return None;
+        }
+        let chunk = off >> FIXED_SLAB_CHUNK_SHIFT;
+        if xfer_len > 0 && ((end - 1) >> FIXED_SLAB_CHUNK_SHIFT) != chunk {
+            return None;
+        }
+        if (chunk as u32) < self.reg_buf_count {
+            Some(chunk as u16)
         } else {
             None
         }
@@ -2526,21 +2645,36 @@ impl<'a> LinuxUring<'a> {
         let _ = self.ptrs.push_sqe(sqe);
     }
 
+    #[inline]
+    fn set_rearm(&mut self, slot_idx: usize, kind: RearmKind) {
+        let Some(slot) = self.rearms.get_mut(slot_idx) else {
+            return;
+        };
+        let was_active = !matches!(*slot, RearmKind::None);
+        let now_active = !matches!(kind, RearmKind::None);
+        *slot = kind;
+        if !was_active && now_active {
+            self.active_rearms = self.active_rearms.saturating_add(1);
+        } else if was_active && !now_active {
+            self.active_rearms = self.active_rearms.saturating_sub(1);
+        }
+    }
+
     fn intercept_tier3_rearm(&mut self, comp: &mut Completion) {
         let Some(key) = comp.slot_key() else {
             return;
         };
         let slot_idx = key.index() as usize;
-        let Some(rearm_slot) = self.rearms.get_mut(slot_idx) else {
+        let Some(kind) = self.rearms.get(slot_idx).copied() else {
             return;
         };
-        match *rearm_slot {
+        match kind {
             RearmKind::Accept { key: r_key, .. } if r_key == key => {
                 if comp.result.is_ok() {
                     comp.flags = comp.flags.union(CompletionFlags::MORE);
                     let _ = self.pending_rearms.try_push(key);
                 } else {
-                    *rearm_slot = RearmKind::None;
+                    self.set_rearm(slot_idx, RearmKind::None);
                 }
             }
             RearmKind::RecvProvided {
@@ -2556,7 +2690,7 @@ impl<'a> LinuxUring<'a> {
                     let _ = self.pending_rearms.try_push(key);
                 }
                 Ok(_) | Err(_) => {
-                    *rearm_slot = RearmKind::None;
+                    self.set_rearm(slot_idx, RearmKind::None);
                 }
             },
             _ => {}
@@ -2618,14 +2752,15 @@ impl<'a> LinuxUring<'a> {
                 } if r_key == key => {
                     if let Some(sw_buf) = self.pbuf.as_mut().and_then(ProvidedBufGroup::pop_sw_buf)
                     {
-                        if let Some(r_slot) = self.rearms.get_mut(slot_idx) {
-                            *r_slot = RearmKind::RecvProvided {
+                        self.set_rearm(
+                            slot_idx,
+                            RearmKind::RecvProvided {
                                 key,
                                 sock,
                                 flags,
                                 active_bid: sw_buf.bid,
-                            };
-                        }
+                            },
+                        );
                         if let Some((fd, fl)) = Self::encode_target_handle(sock) {
                             let sqe = IoUringSqe {
                                 opcode: IORING_OP_RECV,
@@ -2640,9 +2775,7 @@ impl<'a> LinuxUring<'a> {
                             let _ = self.ptrs.push_sqe(sqe);
                         }
                     } else {
-                        if let Some(r_slot) = self.rearms.get_mut(slot_idx) {
-                            *r_slot = RearmKind::None;
-                        }
+                        self.set_rearm(slot_idx, RearmKind::None);
                         let _ = self.synthetic_cqes.try_push(Completion::for_key(
                             key,
                             Err(Errno::ENOBUFS),
@@ -3059,6 +3192,9 @@ impl<'a> LinuxUring<'a> {
         // SAFETY: Valid `u32` read from kernel-initialized CQ header.
         let cq_entries = unsafe { ptr::read(cq_ent_p) };
 
+        // SAFETY: Valid `AtomicU32` read of initial `sq_head`.
+        let initial_sq_head = unsafe { (*sq_head).load(Ordering::Acquire) };
+
         RingPointers {
             sq_head,
             sq_tail,
@@ -3067,7 +3203,8 @@ impl<'a> LinuxUring<'a> {
             sqes: sqes_ptr,
             sq_mask,
             sq_entries,
-            local_sq_tail: 0,
+            local_sq_tail: initial_sq_head,
+            cached_sq_head: initial_sq_head,
             cq_head,
             cq_tail,
             cq_overflow,
@@ -3114,6 +3251,21 @@ impl<'a> LinuxUring<'a> {
     }
 
     #[cfg(not(miri))]
+    fn unregister_ring_fd(ring_fd: Fd, slot_offset: u32) {
+        let mut up = IoUringRsrcUpdate {
+            offset: slot_offset,
+            resv: 0,
+            data: 0,
+        };
+        let _ = Self::raw_register(
+            ring_fd.as_raw().cast_unsigned(),
+            IORING_UNREGISTER_RING_FDS,
+            (&raw mut up).cast::<u8>(),
+            1,
+        );
+    }
+
+    #[cfg(not(miri))]
     fn setup_direct_files(
         arena: &mut Arena<'a>,
         enter_ring_id: u32,
@@ -3146,7 +3298,7 @@ impl<'a> LinuxUring<'a> {
                     enter_ring_id,
                     IORING_REGISTER_FILE_ALLOC_RANGE | reg_flag,
                     (&raw mut range).cast::<u8>(),
-                    size_of::<IoUringFileIndexRange>(),
+                    0,
                 );
                 return (cap, true);
             }

@@ -74,6 +74,10 @@ harness = false
 name = "uring_torture_suite"
 harness = false
 
+[[test]]
+name = "rt_conformance_suite"
+harness = false
+
 [[bench]]
 name = "alloc_bench"
 harness = false

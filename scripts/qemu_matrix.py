@@ -111,6 +111,7 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/rt_executor_suite)" = "rt_executor_suite ok" ]
 [ "$(/opt/rcore/sim_suite)" = "sim_suite ok" ]
 [ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
+[ "$(/opt/rcore/rt_conformance_suite)" = "rt_conformance_suite ok (68/68 scenarios)" ]
 CMDLINE="$(cat /proc/cmdline)"
 case " $CMDLINE " in
     *" rcore_full_uring=1 "*)
@@ -195,6 +196,7 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/rt_executor_suite)" == "rt_executor_suite ok" ]]
 [[ "$(/opt/rcore/sim_suite)" == "sim_suite ok" ]]
 [[ "$(/opt/rcore/sim_nemesis_gauntlet)" == "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]]
+[[ "$(/opt/rcore/rt_conformance_suite)" == "rt_conformance_suite ok (68/68 scenarios)" ]]
 [[ "$(/opt/rcore/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
 OUT="$(
     RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
@@ -231,6 +233,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/rt_executor_suite)" = "rt_executor_suite ok" ]
 [ "$(/opt/rcore/sim_suite)" = "sim_suite ok" ]
 [ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
+[ "$(/opt/rcore/rt_conformance_suite)" = "rt_conformance_suite ok (68/68 scenarios)" ]
 [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
@@ -596,6 +599,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "sim_suite",
         "sim_nemesis_gauntlet",
         "uring_torture_suite",
+        "rt_conformance_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -674,6 +678,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "sim_suite",
         "sim_nemesis_gauntlet",
         "uring_torture_suite",
+        "rt_conformance_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -717,6 +722,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "sim_suite",
         "sim_nemesis_gauntlet",
         "uring_torture_suite",
+        "rt_conformance_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
@@ -835,6 +841,7 @@ def _run_user_arm64_check(
     probe = require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release")
     minimal = require_binary(bins.rel_arm64, "minimal_entry", context="aarch64 release")
     uring_bin = require_binary(bins.rel_arm64, "uring_torture_suite", context="aarch64 release")
+    conf_bin = require_binary(bins.rel_arm64, "rt_conformance_suite", context="aarch64 release")
     expected_suites = (
         *(
             (
@@ -879,6 +886,11 @@ def _run_user_arm64_check(
         ).stdout.strip()
         if uring_out != "uring_torture_suite ok":
             raise ScriptError(f"qemu-aarch64 ({cpu}) uring_torture_suite mismatch: {uring_out!r}")
+        conf_out = run_cmd(
+            [qenv.qemu_user_arm64, "-cpu", cpu, str(conf_bin), "--allow-enosys"]
+        ).stdout.strip()
+        if conf_out != "rt_conformance_suite ok (68/68 scenarios)":
+            raise ScriptError(f"qemu-aarch64 ({cpu}) rt_conformance_suite mismatch: {conf_out!r}")
         run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(minimal)])
 
     try:
