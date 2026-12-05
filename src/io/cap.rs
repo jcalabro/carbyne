@@ -32,6 +32,23 @@ impl RawIoHandle {
     pub const fn is_fixed_slot(self) -> bool {
         matches!(self, Self::DirectSlot { .. })
     }
+
+    /// Packs a 16-bit virtual descriptor slot and 16-bit non-zero generation into a `u32` CQE result.
+    #[must_use]
+    #[inline]
+    pub const fn pack_virtual_u32(slot: u16, generation: u16) -> u32 {
+        ((generation as u32) << 16) | (slot as u32)
+    }
+
+    /// Unpacks a `u32` CQE result produced by [`Self::pack_virtual_u32`] into [`Self::Virtual`].
+    #[must_use]
+    #[inline]
+    pub const fn unpack_virtual_u32(packed: u32) -> Self {
+        Self::Virtual {
+            id: packed & 0xFFFF,
+            generation: packed >> 16,
+        }
+    }
 }
 
 /// Error returned synchronously when an `O_DIRECT` file operation violates sector/page alignment.

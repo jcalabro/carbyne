@@ -134,6 +134,11 @@ impl<'a, C: Clock> Tracer<'a, C> {
         &self.clock
     }
 
+    #[inline]
+    pub const fn clock_mut(&mut self) -> &mut C {
+        &mut self.clock
+    }
+
     #[must_use]
     #[inline]
     pub const fn max_level(&self) -> Level {

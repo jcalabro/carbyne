@@ -302,6 +302,9 @@ def verify_binary(tools: LlvmTools, binary: Path, arch: Arch) -> None:
         _verify_x86_v1_isa_purity(tools, binary)
 
 
+BIN_NAMES: Final[tuple[str, ...]] = ("rcore_sim",)
+
+
 def verify_suite_binaries(
     debug_x86: Mapping[str, Path],
     release_x86: Mapping[str, Path],
@@ -310,7 +313,9 @@ def verify_suite_binaries(
 ) -> int:
     tools = resolve_llvm_tools()
     targets: list[tuple[Path, Arch]] = []
-    for suite in SUITE_NAMES:
+    for suite in (*SUITE_NAMES, *BIN_NAMES):
+        if suite in BIN_NAMES and suite not in debug_x86:
+            continue
         targets.extend(
             (
                 (require_binary(debug_x86, suite, context=f"debug {X86_TARGET}"), Arch.X86_64),
@@ -338,6 +343,7 @@ def main() -> int:
         X86_TARGET,
         "--target",
         ARM64_TARGET,
+        "--bins",
         "--tests",
         "--message-format=json",
     ]

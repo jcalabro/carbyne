@@ -104,6 +104,8 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/rcore/io_suite)" = "io_suite ok" ]
 [ "$(/opt/rcore/rt_executor_suite)" = "rt_executor_suite ok" ]
+[ "$(/opt/rcore/sim_suite)" = "sim_suite ok" ]
+[ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
 [ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=vm_env_val RCORE_PROBE_VAR=vm_env_val RCORE_REQUIRE_ARG=vm_arg_val \\
@@ -172,6 +174,8 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/domain_suite)" == "domain_suite ok" ]]
 [[ "$(/opt/rcore/io_suite)" == "io_suite ok" ]]
 [[ "$(/opt/rcore/rt_executor_suite)" == "rt_executor_suite ok" ]]
+[[ "$(/opt/rcore/sim_suite)" == "sim_suite ok" ]]
+[[ "$(/opt/rcore/sim_nemesis_gauntlet)" == "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]]
 OUT="$(
     RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
         /opt/rcore/probe_release --expect-arg gnu_arg
@@ -200,6 +204,8 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/rcore/io_suite)" = "io_suite ok" ]
 [ "$(/opt/rcore/rt_executor_suite)" = "rt_executor_suite ok" ]
+[ "$(/opt/rcore/sim_suite)" = "sim_suite ok" ]
+[ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
 OUT="$(
     RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
         /opt/rcore/probe_release --expect-arg arm_vm_arg
@@ -557,6 +563,8 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "domain_suite",
         "io_suite",
         "rt_executor_suite",
+        "sim_suite",
+        "sim_nemesis_gauntlet",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -632,6 +640,8 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "domain_suite",
         "io_suite",
         "rt_executor_suite",
+        "sim_suite",
+        "sim_nemesis_gauntlet",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -672,6 +682,8 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "domain_suite",
         "io_suite",
         "rt_executor_suite",
+        "sim_suite",
+        "sim_nemesis_gauntlet",
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
@@ -789,20 +801,27 @@ def _run_user_arm64_check(
 ) -> CheckOutcome:
     probe = require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release")
     minimal = require_binary(bins.rel_arm64, "minimal_entry", context="aarch64 release")
-    expected_suites = tuple(
+    expected_suites = (
+        *(
+            (
+                require_binary(bins.rel_arm64, name, context="aarch64 release"),
+                f"{name} ok",
+            )
+            for name in (
+                "startup_and_mem",
+                "alloc_suite",
+                "collections_suite",
+                "determinism_suite",
+                "domain_suite",
+                "io_suite",
+                "rt_executor_suite",
+                "sim_suite",
+            )
+        ),
         (
-            require_binary(bins.rel_arm64, name, context="aarch64 release"),
-            f"{name} ok",
-        )
-        for name in (
-            "startup_and_mem",
-            "alloc_suite",
-            "collections_suite",
-            "determinism_suite",
-            "domain_suite",
-            "io_suite",
-            "rt_executor_suite",
-        )
+            require_binary(bins.rel_arm64, "sim_nemesis_gauntlet", context="aarch64 release"),
+            "sim_nemesis_gauntlet ok (8/8 mutants killed)",
+        ),
     )
     probe_env = {
         "RCORE_EXPECT_ENV": "arm_ok",
@@ -886,7 +905,7 @@ def _run_x86_vm_check(
         "-cpu",
         check.cpu,
         "-m",
-        "256M",
+        "384M",
         "-smp",
         "1",
         "-vga",
@@ -931,7 +950,7 @@ def _run_arm64_vm_check(
         "-cpu",
         check.cpu,
         "-m",
-        "256M",
+        "384M",
         "-smp",
         "2",
         "-nodefaults",

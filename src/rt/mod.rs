@@ -18,17 +18,18 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, Waker};
 
-use crate::Errno;
-use crate::alloc::{AllocError, Arena};
+use crate::alloc::{Align, AllocError, Arena};
 use crate::collections::{CapError, FullError, SlotKey, SlotMap};
 use crate::io::{
-    CancelAction, Completion, CompletionDisposition, CompletionFlags, DmaResource, FileCap,
-    InFlightSlotState, InFlightTable, IoBuf, SendAllError, ShardId, ShutdownHow, StageError,
-    StageErrorKind, StagedOpView, Submission, TcpConn, TcpListenerCap, UdpSock,
+    CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap, DmaResource, FileCap,
+    InFlightSlotState, InFlightTable, IoBuf, RawIoHandle, SendAllError, ShardId, ShutdownHow,
+    StageError, StageErrorKind, StagedOpView, Submission, TcpConn, TcpListenerCap, UdpSock,
 };
 use crate::net::SocketAddr;
+use crate::path::{FileMode, OpenHow};
 use crate::rand::{Rng, Seed};
 use crate::time::{Deadline, Duration, Instant, TimerToken, TimerWheel, TimerWheelError};
+use crate::{Errno, Fd};
 use core::mem::MaybeUninit;
 
 pub use debug::{
@@ -2006,6 +2007,232 @@ impl<'a> ShardCtx<'a> {
         res.map(|_| ())
     }
 
+    /// Flushes directory metadata (`fsync(dir_fd)`), ensuring newly created/renamed/unlinked dentries
+    /// survive power loss on both real filesystems and `SimStorage`.
+    pub async fn fsync_dir(self, dir: &DirCap, deadline: Option<Deadline>) -> Result<(), Errno> {
+        let (res, _) = self
+            .submit_io(Submission::fsync_dir(dir), DmaResource::None, deadline)
+            .await;
+        res.map(|_| ())
+    }
+
+    /// Writes all `buf.len()` bytes to `file` starting at `offset` across any short buffered writes.
+    pub async fn write_all_at(
+        self,
+        file: &FileCap,
+        offset: u64,
+        mut buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<(), SendAllError>, IoBuf<'a>) {
+        let total = buf.len();
+        let mut sent = 0usize;
+        while sent < total {
+            let slice = match buf.slice(sent..total) {
+                Ok(s) => s,
+                Err((_, recovered)) => {
+                    return (
+                        Err(SendAllError {
+                            errno: Errno::EINVAL,
+                            bytes_sent: sent,
+                        }),
+                        recovered,
+                    );
+                }
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let sub_res = Submission::write_at(
+                file,
+                offset.saturating_add(sent as u64),
+                slice.len() as u32,
+                slice.as_ptr().addr(),
+            );
+            let Ok(sub) = sub_res else {
+                return (
+                    Err(SendAllError {
+                        errno: Errno::EINVAL,
+                        bytes_sent: sent,
+                    }),
+                    slice.into_inner(),
+                );
+            };
+            let (res, dma) = self
+                .submit_io(sub, DmaResource::WriteSlice(slice), deadline)
+                .await;
+            let Some(recovered) = dma.into_io_buf() else {
+                crate::exit(134);
+            };
+            buf = recovered;
+            match res {
+                Ok(0) => {
+                    return (
+                        Err(SendAllError {
+                            errno: Errno::EIO,
+                            bytes_sent: sent,
+                        }),
+                        buf,
+                    );
+                }
+                Ok(n) => sent = sent.saturating_add(n as usize),
+                Err(errno) => {
+                    return (
+                        Err(SendAllError {
+                            errno,
+                            bytes_sent: sent,
+                        }),
+                        buf,
+                    );
+                }
+            }
+        }
+        (Ok(()), buf)
+    }
+
+    /// Opens a file confined beneath `dir` via Zombie-safe `OpenAt2` path staging, returning `(Result<FileCap, Errno>, IoBuf)`.
+    pub async fn open_file_at(
+        self,
+        dir: &DirCap,
+        path: &[u8],
+        how: OpenHow,
+        direct_align: Option<Align>,
+        mut scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<FileCap, Errno>, IoBuf<'a>) {
+        let is_virt = matches!(dir.raw_handle(), RawIoHandle::Virtual { .. });
+        let sub =
+            match Submission::open_at2(dir, path, how, direct_align.is_some(), &mut scratch_buf) {
+                Ok(s) => s,
+                Err(e) => return (Err(e), scratch_buf),
+            };
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::WriteBuf(scratch_buf), deadline)
+            .await;
+        let Some(out_buf) = dma.into_io_buf() else {
+            crate::exit(134);
+        };
+        let cap_res = res.map(|raw_val| {
+            let h = decode_returned_handle(is_virt, raw_val);
+            direct_align.map_or_else(
+                || FileCap::new_buffered(h),
+                |align| FileCap::new_direct(h, align),
+            )
+        });
+        (cap_res, out_buf)
+    }
+
+    /// Opens a subdirectory confined beneath `dir` via `OpenAt2`.
+    pub async fn open_dir_at(
+        self,
+        dir: &DirCap,
+        path: &[u8],
+        how: OpenHow,
+        mut scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<DirCap, Errno>, IoBuf<'a>) {
+        let is_virt = matches!(dir.raw_handle(), RawIoHandle::Virtual { .. });
+        let sub = match Submission::open_at2(dir, path, how, false, &mut scratch_buf) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), scratch_buf),
+        };
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::WriteBuf(scratch_buf), deadline)
+            .await;
+        let Some(out_buf) = dma.into_io_buf() else {
+            crate::exit(134);
+        };
+        (
+            res.map(|v| DirCap::from_raw(decode_returned_handle(is_virt, v))),
+            out_buf,
+        )
+    }
+
+    /// Unlinks a relative path beneath `dir`.
+    pub async fn unlink_at(
+        self,
+        dir: &DirCap,
+        path: &[u8],
+        flags: u32,
+        mut scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<(), Errno>, IoBuf<'a>) {
+        let sub = match Submission::unlink_at(dir, path, flags, &mut scratch_buf) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), scratch_buf),
+        };
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::WriteBuf(scratch_buf), deadline)
+            .await;
+        let Some(out_buf) = dma.into_io_buf() else {
+            crate::exit(134);
+        };
+        (res.map(|_| ()), out_buf)
+    }
+
+    /// Atomically renames `old_path` in `old_dir` to `new_path` in `new_dir`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rename_at2(
+        self,
+        old_dir: &DirCap,
+        old_path: &[u8],
+        new_dir: &DirCap,
+        new_path: &[u8],
+        flags: u32,
+        mut scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<(), Errno>, IoBuf<'a>) {
+        let sub = match Submission::rename_at2(
+            old_dir,
+            old_path,
+            new_dir,
+            new_path,
+            flags,
+            &mut scratch_buf,
+        ) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), scratch_buf),
+        };
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::WriteBuf(scratch_buf), deadline)
+            .await;
+        let Some(out_buf) = dma.into_io_buf() else {
+            crate::exit(134);
+        };
+        (res.map(|_| ()), out_buf)
+    }
+
+    /// Creates a directory beneath `dir`.
+    pub async fn mkdir_at(
+        self,
+        dir: &DirCap,
+        path: &[u8],
+        mode: FileMode,
+        mut scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<(), Errno>, IoBuf<'a>) {
+        let sub = match Submission::mkdir_at(dir, path, mode, &mut scratch_buf) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), scratch_buf),
+        };
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::WriteBuf(scratch_buf), deadline)
+            .await;
+        let Some(out_buf) = dma.into_io_buf() else {
+            crate::exit(134);
+        };
+        (res.map(|_| ()), out_buf)
+    }
+
+    /// Closes any consumed capability handle (`file.into_raw()`, `conn.into_raw()`, etc.).
+    pub async fn close_raw(
+        self,
+        handle: RawIoHandle,
+        deadline: Option<Deadline>,
+    ) -> Result<(), Errno> {
+        let (res, _) = self
+            .submit_io(Submission::close_raw(handle), DmaResource::None, deadline)
+            .await;
+        res.map(|_| ())
+    }
+
     /// Receives `0..=buf.capacity()` bytes on `conn`, setting `buf.len()` to bytes read on `Ok(n)`.
     pub async fn recv_some(
         self,
@@ -2062,6 +2289,18 @@ impl<'a> ShardCtx<'a> {
         deadline: Option<Deadline>,
     ) -> (Result<(), SendAllError>, IoBuf<'a>) {
         send_all_on_conn(self, conn, buf, deadline, false).await
+    }
+
+    /// Accepts an inbound connection on `listener`, returning a typed [`TcpConn`] across both
+    /// OS (`LinuxUring`/`kqueue`/`IOCP`) and virtual (`SimEngine`) backends.
+    pub async fn accept(
+        self,
+        listener: &TcpListenerCap,
+        deadline: Option<Deadline>,
+    ) -> Result<TcpConn, Errno> {
+        let is_virt = matches!(listener.raw_handle(), RawIoHandle::Virtual { .. });
+        let raw_val = self.accept_raw(listener, deadline).await?;
+        Ok(TcpConn::from_raw(decode_returned_handle(is_virt, raw_val)))
     }
 
     /// Accepts an inbound connection on `listener`, returning the raw accepted fd/slot result.
@@ -3712,5 +3951,15 @@ impl<'a> ShardExecutor<'a> {
 impl Drop for ShardExecutor<'_> {
     fn drop(&mut self) {
         self.cleanup_all_tasks();
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_possible_wrap)]
+const fn decode_returned_handle(is_virt: bool, raw_val: u32) -> RawIoHandle {
+    if is_virt {
+        RawIoHandle::unpack_virtual_u32(raw_val)
+    } else {
+        RawIoHandle::OsFd(Fd::from_raw(raw_val as i32))
     }
 }

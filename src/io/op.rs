@@ -360,6 +360,15 @@ impl Submission {
 
     #[must_use]
     #[inline]
+    pub const fn fsync_dir(dir: &DirCap) -> Self {
+        Self::new(OpDescriptor::Fsync {
+            handle: dir.raw_handle(),
+            datasync: false,
+        })
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn accept(listener: &TcpListenerCap, multishot: bool) -> Self {
         Self::new(OpDescriptor::Accept {
             listener: listener.raw_handle(),

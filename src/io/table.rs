@@ -112,15 +112,25 @@ impl<'pool> DmaResource<'pool> {
                 }
                 n
             }
-            Self::ReadSlice(slice_mut) => {
-                let uninit = slice_mut.as_uninit_slice_mut();
-                let n = src.len().min(uninit.len());
-                if let (Some(dst), Some(prefix)) = (uninit.get_mut(..n), src.get(..n)) {
-                    for (d, &b) in dst.iter_mut().zip(prefix.iter()) {
-                        let _ = d.write(b);
+            Self::ReadSlice(_) => {
+                let prev = core::mem::take(self);
+                if let Self::ReadSlice(mut slice_mut) = prev {
+                    let uninit = slice_mut.as_uninit_slice_mut();
+                    let n = src.len().min(uninit.len());
+                    if let (Some(dst), Some(prefix)) = (uninit.get_mut(..n), src.get(..n)) {
+                        for (d, &b) in dst.iter_mut().zip(prefix.iter()) {
+                            let _ = d.write(b);
+                        }
                     }
+                    #[allow(unsafe_code)]
+                    // SAFETY: `0..n` was just initialized above, and `IoSliceMut::slice_mut`
+                    // verified `[0..offset]` was already initialized.
+                    let whole = unsafe { slice_mut.finish_read(n) };
+                    *self = Self::ReadBuf(whole);
+                    n
+                } else {
+                    0
                 }
-                n
             }
             Self::None | Self::WriteBuf(_) | Self::WriteSlice(_) | Self::ForeignWrite(_) => 0,
         }
@@ -240,6 +250,38 @@ impl DriverDmaView<'_, '_> {
     #[inline]
     pub const fn simulated_write_bytes(&self) -> &[u8] {
         self.0.simulated_write_bytes()
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn initialized_bytes(&self) -> &[u8] {
+        match &*self.0 {
+            DmaResource::ReadBuf(b) | DmaResource::WriteBuf(b) => b.as_slice(),
+            DmaResource::WriteSlice(s) => s.as_slice(),
+            DmaResource::ForeignWrite(fb) => fb.as_slice(),
+            DmaResource::None | DmaResource::ReadSlice(_) => &[],
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn writable_capacity(&self) -> usize {
+        match self.0.writable_len() {
+            Some(cap) => cap,
+            None => 0,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn dma_base_addr(&self) -> usize {
+        match &*self.0 {
+            DmaResource::None => 0,
+            DmaResource::ReadBuf(b) | DmaResource::WriteBuf(b) => b.base_addr(),
+            DmaResource::ReadSlice(s) => s.addr(),
+            DmaResource::WriteSlice(s) => s.as_ptr().addr(),
+            DmaResource::ForeignWrite(fb) => fb.as_ptr().addr(),
+        }
     }
 
     /// Commits `bytes_transferred` after a real kernel DMA read initialized `[0..bytes_transferred]`.

@@ -13,8 +13,9 @@ use rcore::alloc::{Align, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, Pre
 use rcore::bytes::ByteBuf;
 use rcore::collections::SlotKey;
 use rcore::io::{Completion, CompletionFlags, IoBuf, IoPoolConfig, ShardId, Submission};
-use rcore::rand::Seed;
+use rcore::rand::{Rng, Seed};
 use rcore::rt::{InlineSlabConfig, ShardConfig, ShardCtx, TaskPool};
+use rcore::sim::EventWheel;
 use rcore::time::{Clock, OsClock};
 
 rcore::entry!(main);
@@ -256,6 +257,7 @@ fn main(args: ProcessArgs) -> i32 {
     }
     bench_io_seam(&mut map, clock, trials, batches, &mut out);
     bench_rt_and_sync(&mut map, clock, trials, batches, &mut out);
+    bench_sim_wheel(&mut map, clock, trials, batches, &mut out);
     0
 }
 
@@ -409,5 +411,46 @@ fn bench_rt_and_sync(
         &mut samples[..trials],
         batches * 64,
         b" ps/op",
+    );
+}
+
+#[inline(never)]
+fn bench_sim_wheel(
+    map: &mut MemoryMap,
+    clock: OsClock,
+    trials: usize,
+    batches: u64,
+    out: &mut BenchOut,
+) {
+    let mut arena = map.arena();
+    let Ok(mut wheel) = EventWheel::new_in(&mut arena, 8_192, 0, 0u64) else {
+        return;
+    };
+    let mut rng = Rng::from_seed(Seed::from_u64(0x51A0_B39C));
+    for i in 0..4_096u64 {
+        let delta = 1 + (rng.next_u64() & 0x3FFF);
+        let _ = wheel.push(delta, i);
+    }
+
+    let mut samples = [0u64; 64];
+    let ops_per_trial = batches * 64;
+    for s in &mut samples[..trials] {
+        let mut acc = 0u64;
+        let t0 = clock.now().as_nanos();
+        for i in 0..ops_per_trial {
+            if let Some((at_ns, payload)) = wheel.pop_next() {
+                acc = acc.wrapping_add(payload);
+                let delta = 1 + (rng.next_u64() & 0x3FFF);
+                let _ = wheel.push(at_ns.wrapping_add(delta), i);
+            }
+        }
+        let _ = black_box(acc);
+        *s = clock.now().as_nanos().saturating_sub(t0);
+    }
+    out.print_hist_ps(
+        b"sim::event_wheel_4096     ",
+        &mut samples[..trials],
+        ops_per_trial,
+        b" ps/ev",
     );
 }

@@ -6,8 +6,8 @@ default:
 
 # Build debug and release artifacts across supported Linux architectures
 build:
-    cargo build --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --tests
-    cargo build --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --tests
+    cargo build --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
+    cargo build --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
 
 # Run debug and release integration tests on the host architecture
 test:
@@ -16,19 +16,19 @@ test:
 
 # Format all Rust and Python code
 fmt:
-    printf '%s\n' src/lib.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt
+    printf '%s\n' src/lib.rs src/bin/*.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt
     bash ./scripts/with-nix-env.sh default ty ruff format scripts/*.py
 
 # Check Rust and Python formatting without modifying files
 fmt-check:
-    printf '%s\n' src/lib.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt --check
+    printf '%s\n' src/lib.rs src/bin/*.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt --check
     bash ./scripts/with-nix-env.sh default ty ruff format --check scripts/*.py
 
 # Lint and typecheck all Rust and Python code with all warnings denied
 lint:
     bash ./scripts/with-nix-env.sh default ty ruff check scripts/*.py
     bash ./scripts/with-nix-env.sh default ty ty check --include-scripts scripts/*.py
-    cargo clippy --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --tests --benches -- -D warnings
+    cargo clippy --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches -- -D warnings
 
 # Statically verify ELF headers, ABI notes, W^X, CFI frames, and baseline ISA purity
 verify-elf:
@@ -45,6 +45,10 @@ miri:
 # Run full release allocator, collections, and determinism performance benchmarks
 bench:
     RCORE_BENCH=full cargo test --release --target {{host_target}} --benches
+
+# Drive the deterministic multi-node x multi-shard simulator CLI from a single seed
+sim *args:
+    cargo run --release --target {{host_target}} --bin rcore_sim -- {{args}}
 
 # Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
 test-qemu:

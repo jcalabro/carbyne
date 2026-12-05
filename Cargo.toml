@@ -16,6 +16,12 @@ test = false
 doctest = false
 bench = false
 
+[[bin]]
+name = "rcore_sim"
+path = "src/bin/rcore_sim.rs"
+test = false
+bench = false
+
 [[test]]
 name = "minimal_entry"
 harness = false
@@ -54,6 +60,14 @@ harness = false
 
 [[test]]
 name = "rt_executor_suite"
+harness = false
+
+[[test]]
+name = "sim_suite"
+harness = false
+
+[[test]]
+name = "sim_nemesis_gauntlet"
 harness = false
 
 [[bench]]

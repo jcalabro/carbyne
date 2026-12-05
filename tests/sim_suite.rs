@@ -1,0 +1,773 @@
+#![no_std]
+#![no_main]
+
+use core::cell::Cell;
+
+use rcore::Errno;
+use rcore::alloc::Align;
+use rcore::bytes::ByteBuf;
+use rcore::io::{CompletionFlags, DmaResource, RawIoHandle, ShardId, ShutdownHow, Submission};
+use rcore::path::{FileMode, OpenHow, ResolveFlags};
+use rcore::rand::{Rng, Seed};
+use rcore::rt::ShardConfig;
+use rcore::sim::{
+    EventToken, EventWheel, FaultFilter, FaultKind, FaultShrinker, LinkState, RecordedFault,
+    RunOutcome, ScheduleExplorer, SimCliMode, SimCliOptions, SimConfig, SimEngine, SimSmp,
+    SwarmCampaignConfig, SwarmFailure, SwarmProfile, SwarmRunner, decode_statx_buffer,
+    map_sim_memory, parse_u64_dec_or_hex,
+};
+use rcore::time::{Deadline, Duration};
+
+fn check(cond: bool, code: i32) {
+    if !cond {
+        rcore::exit(code);
+    }
+}
+
+/// Exhaustive oracle comparing the Inductive 6-Level Bitmask `EventWheel` against a sorted
+/// `(at_ns, insertion_seq)` ground-truth reference across multi-level cascades, >68.7s overflow,
+/// simultaneous-timestamp FIFO ties, and random `EventToken` cancellations.
+#[allow(clippy::too_many_lines)]
+fn test_inductive_event_wheel_oracle() {
+    #[derive(Clone, Copy)]
+    struct RefEv {
+        alive: bool,
+        at_ns: u64,
+        seq: u64,
+        tok: Option<EventToken>,
+    }
+
+    let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
+        rcore::exit(10);
+    };
+    let mut arena = map.arena();
+    let Ok(mut wheel) = EventWheel::new_in(&mut arena, 2048, 0, 0u64) else {
+        rcore::exit(11);
+    };
+
+    let Ok(oracle) = arena.alloc_with(2048, |_| RefEv {
+        alive: false,
+        at_ns: 0,
+        seq: 0,
+        tok: None,
+    }) else {
+        rcore::exit(12);
+    };
+
+    let mut rng = Rng::from_seed(Seed::from_u64(0xBEEF_6464_0001));
+    let mut next_seq = 1u64;
+    let total_steps = if cfg!(miri) { 300usize } else { 6_000usize };
+    let mut live_cnt = 0usize;
+
+    for _ in 0..total_steps {
+        let op = rng.range_u64(10).unwrap_or(0);
+        if (op < 6 || live_cnt == 0) && live_cnt < 512 {
+            let cur = wheel.now_ns();
+            let delta = match rng.range_u64(6).unwrap_or(0) {
+                0 => 0,
+                1 => rng.range_u64(64).unwrap_or(0),
+                2 => rng.range_u64(4_096).unwrap_or(0),
+                3 => rng.range_u64(1 << 20).unwrap_or(0),
+                4 => rng.range_u64(1 << 35).unwrap_or(0),
+                _ => (1u64 << 36) + rng.range_u64(1_000_000).unwrap_or(0),
+            };
+            let target_ns = cur.saturating_add(delta);
+            let seq = next_seq;
+            next_seq += 1;
+
+            let Ok(tok) = wheel.push(target_ns, seq) else {
+                rcore::exit(13);
+            };
+            if let Some(slot) = oracle.iter_mut().find(|e| !e.alive) {
+                *slot = RefEv {
+                    alive: true,
+                    at_ns: target_ns,
+                    seq,
+                    tok: Some(tok),
+                };
+                live_cnt += 1;
+            }
+        } else if op == 6 && live_cnt > 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            let k = (rng.range_u64(live_cnt as u64).unwrap_or(0)) as usize;
+            let mut seen = 0usize;
+            for slot in oracle.iter_mut() {
+                if slot.alive {
+                    if seen == k {
+                        slot.alive = false;
+                        live_cnt -= 1;
+                        if let Some(tok) = slot.tok.take() {
+                            let cancelled = wheel.cancel(tok);
+                            check(cancelled == Some((slot.at_ns, slot.seq)), 14);
+                            check(wheel.cancel(tok).is_none(), 15);
+                        }
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+        } else {
+            let mut best_idx = None;
+            for (idx, e) in oracle.iter().enumerate() {
+                if !e.alive {
+                    continue;
+                }
+                match best_idx {
+                    None => best_idx = Some(idx),
+                    Some(bi) => {
+                        if (e.at_ns, e.seq) < (oracle[bi].at_ns, oracle[bi].seq) {
+                            best_idx = Some(idx);
+                        }
+                    }
+                }
+            }
+            let popped = wheel.pop_next();
+            match best_idx {
+                None => check(popped.is_none(), 16),
+                Some(bi) => {
+                    let exp = oracle[bi];
+                    oracle[bi].alive = false;
+                    live_cnt -= 1;
+                    check(popped == Some((exp.at_ns, exp.seq)), 17);
+                }
+            }
+        }
+    }
+
+    while live_cnt > 0 {
+        let mut best_idx = 0usize;
+        let mut found = false;
+        for (idx, e) in oracle.iter().enumerate() {
+            if e.alive
+                && (!found || (e.at_ns, e.seq) < (oracle[best_idx].at_ns, oracle[best_idx].seq))
+            {
+                best_idx = idx;
+                found = true;
+            }
+        }
+        check(found, 18);
+        let exp = oracle[best_idx];
+        oracle[best_idx].alive = false;
+        live_cnt -= 1;
+        let got = wheel.pop_next();
+        check(got == Some((exp.at_ns, exp.seq)), 19);
+    }
+    check(wheel.pop_next().is_none(), 20);
+}
+
+/// 2. Triple Determinism Proof (Repeatability + Dual-Arena ASLR Canary + Cross-ISA Equivalence).
+fn test_triple_determinism_and_aslr_canary() {
+    const EXPECTED_CROSS_ISA_DIGEST: u64 = 0x148e_d47a_27e2_21f8;
+    const EXPECTED_CROSS_ISA_TRACE_DIGEST: u64 = 0x2666_9133_e7a1_86c0;
+
+    let canonical_seed = Seed::from_u64(0x51A0_0000_2026_0503);
+    let mut prof_rng = Rng::from_seed(canonical_seed.derive(b"sim.swarm_profile", 0));
+    let profile = SwarmProfile::from_swarm_rng(&mut prof_rng);
+
+    let first = SwarmRunner::verify_dual_arena_canary(
+        canonical_seed,
+        profile,
+        5 * 1024 * 1024,
+        |arena, s, prof, filt| {
+            rcore::sim::cli::run_reference_cluster_seed(arena, s, prof, filt, 2, 2, 25)
+        },
+    );
+    let Ok(base_run) = first else {
+        rcore::exit(30);
+    };
+    check(base_run.digest == EXPECTED_CROSS_ISA_DIGEST, 31);
+    check(base_run.trace_digest == EXPECTED_CROSS_ISA_TRACE_DIGEST, 31);
+
+    let repeats = if cfg!(miri) { 3usize } else { 64usize };
+    let Ok(mut map) = map_sim_memory(6 * 1024 * 1024) else {
+        rcore::exit(32);
+    };
+    let Ok(mut scratch) = map.arena().carve_scratch(5 * 1024 * 1024, Align::PAGE_4K) else {
+        rcore::exit(33);
+    };
+    for _ in 0..repeats {
+        let mut scope = scratch.scope();
+        let Ok(r) = rcore::sim::cli::run_reference_cluster_seed(
+            &mut scope,
+            canonical_seed,
+            profile,
+            None,
+            2,
+            2,
+            25,
+        ) else {
+            rcore::exit(34);
+        };
+        check(r.digest == base_run.digest, 35);
+        check(r.trace_digest == base_run.trace_digest, 36);
+    }
+}
+
+/// 3. Hard Power-Cord-Pull Crash (`Drop` MUST NEVER RUN!) + Remote TCP `ECONNRESET` + Clean Reboot.
+fn test_hard_power_cord_pull_crash_and_reboot() {
+    struct MustNeverDropInCrash;
+    impl Drop for MustNeverDropInCrash {
+        fn drop(&mut self) {
+            rcore::exit(99);
+        }
+    }
+
+    let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
+        rcore::exit(40);
+    };
+    let mut arena = map.arena();
+    let cfg = SimConfig::new(Seed::from_u64(0xC8A5_4001), 2, 1);
+    let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
+        rcore::exit(41);
+    };
+
+    let Ok(peer_saw_rst) = arena.alloc_val(Cell::new(false)) else {
+        rcore::exit(42);
+    };
+    let Ok(reboot_served) = arena.alloc_val(Cell::new(false)) else {
+        rcore::exit(42);
+    };
+    let Ok((listener1, addr1)) = sim.bind_tcp_listener(1, 7000) else {
+        rcore::exit(42);
+    };
+
+    if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::new(0)) {
+        let _ = sim.spawn_on(1, ShardId::new(0), async move {
+            let guard = MustNeverDropInCrash;
+            let Ok(conn) = ctx1.accept(&listener1, None).await else {
+                core::mem::forget(guard);
+                return;
+            };
+            let Some(buf) = pool1.acquire_one() else {
+                core::mem::forget(guard);
+                return;
+            };
+            let _ = ctx1.recv_some(&conn, buf, None).await;
+            core::mem::forget(guard);
+        });
+    }
+
+    let Ok(cli0) = sim.open_tcp_socket(0) else {
+        rcore::exit(43);
+    };
+    let rst_ref: &_ = peer_saw_rst;
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            if ctx0.connect(&cli0, addr1, None).await.is_ok()
+                && let Some(buf) = pool0.acquire_one()
+            {
+                let (res, b2) = ctx0.recv_some(&cli0, buf, None).await;
+                drop(b2);
+                if res == Err(Errno::ECONNRESET) {
+                    rst_ref.set(true);
+                }
+            }
+            let _ = ctx0.close_raw(cli0.into_raw(), None).await;
+        });
+    }
+
+    let _ = sim.run_until(5_000_000, 10_000);
+    sim.crash_node(1);
+    check(!sim.is_node_online(1), 44);
+
+    let _ = sim.run_until(10_000_000, 10_000);
+    check(peer_saw_rst.get(), 45);
+
+    check(sim.reboot_node(1).is_ok(), 46);
+    check(sim.is_node_online(1), 47);
+
+    let served_ref: &_ = reboot_served;
+    let Ok((listener1_new, addr1_new)) = sim.bind_tcp_listener(1, 7000) else {
+        rcore::exit(48);
+    };
+    if let Some((ctx1_new, _)) = sim.shard_handles(1, ShardId::new(0)) {
+        let _ = sim.spawn_on(1, ShardId::new(0), async move {
+            if let Ok(c) = ctx1_new.accept(&listener1_new, None).await {
+                served_ref.set(true);
+                let _ = ctx1_new.close_raw(c.into_raw(), None).await;
+            }
+            let _ = ctx1_new.close_raw(listener1_new.into_raw(), None).await;
+        });
+    }
+    let Ok(cli0_new) = sim.open_tcp_socket(0) else {
+        rcore::exit(49);
+    };
+    if let Some((ctx0_new, _)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let _ = ctx0_new.connect(&cli0_new, addr1_new, None).await;
+            let _ = ctx0_new.close_raw(cli0_new.into_raw(), None).await;
+        });
+    }
+    let out = sim.run_until(20_000_000, 10_000);
+    check(matches!(out, RunOutcome::Quiescent { .. }), 50);
+    check(reboot_served.get(), 51);
+}
+
+/// 4. Automatic 4-Shard SPSC + `Semaphore` Deadlock Cycle Detector.
+fn test_deadlock_detector_4_shard_cycle() {
+    let dead_seed = Seed::from_u64(0xDEAD_10CC_4444);
+    let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
+        rcore::exit(60);
+    };
+    let mut arena = map.arena();
+    let cfg = SimConfig::new(dead_seed, 1, 4);
+    let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
+        rcore::exit(61);
+    };
+    let Ok(smp_val) = SimSmp::<u32>::new_in(&mut arena, 1, 4, 8) else {
+        rcore::exit(62);
+    };
+    let Ok(smp) = arena.alloc_val(smp_val) else {
+        rcore::exit(63);
+    };
+
+    let Some((ctx0_for_id, _)) = sim.shard_handles(0, ShardId::new(0)) else {
+        rcore::exit(64);
+    };
+    let sem_id = ctx0_for_id.alloc_sync_id();
+    let Ok(sem0_val) = rcore::sync::Semaphore::new_with_id_in(&mut arena, u64::from(sem_id), 1, 8)
+    else {
+        rcore::exit(64);
+    };
+    let Ok(sem0) = arena.alloc_val(sem0_val) else {
+        rcore::exit(65);
+    };
+    let smp_ref: &_ = smp;
+    let sem_ref: &_ = sem0;
+
+    for s in 0..4u16 {
+        let prev_shard = ShardId::new((s + 3) % 4);
+        let next_shard = ShardId::new((s + 1) % 4);
+        if let Some((ctx, _)) = sim.shard_handles(0, ShardId::new(s)) {
+            if s == 0 {
+                // Task A acquires `sem0`'s sole permit, then blocks awaiting SPSC reply from Shard 3.
+                let _ = sim.spawn_on(0, ShardId::new(0), async move {
+                    let Ok(_permit) = sem_ref.acquire(ctx, 1, None).await else {
+                        return;
+                    };
+                    let _ = smp_ref.recv(ctx, ShardId::new(3)).await;
+                });
+                // Task B blocks on `sem0` (`WaitKind::Semaphore`) before sending to Shard 1!
+                let _ = sim.spawn_on(0, ShardId::new(0), async move {
+                    let Ok(_permit) = sem_ref.acquire(ctx, 1, None).await else {
+                        return;
+                    };
+                    let _ = smp_ref.send(ctx, next_shard, 1).await;
+                });
+            } else {
+                let _ = sim.spawn_on(0, ShardId::new(s), async move {
+                    let v = smp_ref.recv(ctx, prev_shard).await;
+                    let _ = smp_ref.send(ctx, next_shard, v + 1).await;
+                });
+            }
+        }
+    }
+
+    let outcome = sim.run_with_smp_until(smp_ref, 100_000_000, 10_000);
+    let RunOutcome::Deadlocked(report) = outcome else {
+        rcore::exit(66);
+    };
+    check(report.seed == dead_seed, 67);
+    check(report.stalled_tasks == 5, 68);
+    check(report.edge_len >= 2, 69);
+
+    let mut text_storage = [core::mem::MaybeUninit::uninit(); 1024];
+    let mut text = ByteBuf::from_uninit_slice(&mut text_storage);
+    report.format_into(&mut text);
+    let s = text.as_bytes();
+    check(s.starts_with(b"DEADLOCK DETECTED"), 70);
+    check(s.windows(5).any(|w| w == b"Seed("), 71);
+}
+
+/// Automated Zeller `ddmin` Fault-Schedule Shrinker (Proof S2 Gate C) & DFS Explorer (Proof S5).
+#[allow(clippy::too_many_lines)]
+fn test_fault_shrinker_and_dfs_explorer() {
+    let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
+        rcore::exit(80);
+    };
+    let Ok(mut scratch) = map.arena().carve_scratch(2 * 1024 * 1024, Align::PAGE_4K) else {
+        rcore::exit(81);
+    };
+
+    let mut prof = SwarmProfile::healthy();
+    prof.buggify_ppm = 500_000;
+    prof.storage_bitrot_ppm = 450_000;
+
+    let mut failing_seed = Seed::from_u64(0x5481_9999);
+    for cand in 0..64u64 {
+        let s = Seed::from_u64(0x5481_9999 + cand);
+        let mut scope = scratch.scope();
+        let Ok(mut fc) = rcore::sim::FaultController::new_in(&mut scope, s, prof, 128, 32) else {
+            rcore::exit(81);
+        };
+        let mut hit = false;
+        for step in 0..32u64 {
+            let _ = fc.eval_buggify(0x1000 + step, step * 100, 0);
+            if fc.decide_ppm(
+                FaultKind::StorageBitrot,
+                prof.storage_bitrot_ppm,
+                step * 100,
+                0,
+                step * 512,
+            ) && step == 8
+            {
+                hit = true;
+            }
+        }
+        if hit && fc.candidate_fault_count() >= 10 {
+            failing_seed = s;
+            break;
+        }
+    }
+
+    let shrink_res = FaultShrinker::shrink(
+        &mut scratch,
+        failing_seed,
+        prof,
+        128,
+        |arena, s, p, filt: Option<FaultFilter<'_>>, out_rec: &mut [RecordedFault]| {
+            let mut fc = rcore::sim::FaultController::new_in(arena, s, p, 128, 32)?;
+            fc.set_filter(filt);
+            let mut corrupted = false;
+            for step in 0..32u64 {
+                let _ = fc.eval_buggify(0x1000 + step, step * 100, 0);
+                if fc.decide_ppm(
+                    FaultKind::StorageBitrot,
+                    p.storage_bitrot_ppm,
+                    step * 100,
+                    0,
+                    step * 512,
+                ) && step == 8
+                {
+                    corrupted = true;
+                }
+            }
+            let src = fc.recorded_faults();
+            let n = src.len().min(out_rec.len());
+            out_rec[..n].copy_from_slice(&src[..n]);
+            Ok((corrupted, fc.candidate_fault_count(), n))
+        },
+    );
+
+    let Ok(Some(shrunk)) = shrink_res else {
+        rcore::exit(82);
+    };
+    check(shrunk.initial_fault_count >= 10, 83);
+    check(shrunk.minimal_fault_count == 1, 84);
+    check(shrunk.minimal_len == 1, 85);
+    let Some(sole_fault) = shrunk.minimal_faults[0] else {
+        rcore::exit(86);
+    };
+    check(sole_fault.kind == FaultKind::StorageBitrot, 87);
+    check(sole_fault.detail == 8 * 512, 88);
+
+    let exp_res = ScheduleExplorer::explore_all(&mut scratch, 256, |arena, cursor| {
+        let mut scfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(1));
+        scfg.max_tasks = 16;
+        scfg.max_scopes = 4;
+        scfg.max_timers = 16;
+        scfg.max_inflight_io = 16;
+        scfg.inline_slabs = rcore::rt::InlineSlabConfig::new(16, 4, 2);
+        scfg.register_debug_root = false;
+        let Ok(mut exec) = arena.carve_shard_executor(scfg) else {
+            return Err(89);
+        };
+        let Ok(pool) = arena.carve_io_pool(rcore::io::IoPoolConfig::sector_512(4, 512)) else {
+            return Err(90);
+        };
+        let pool_ref: &_ = arena.alloc_val(pool).map_err(|_| 91)?;
+        let ctx = exec.ctx();
+
+        let cancel_before_flush = cursor.fork_bool();
+        let cqe_wins_race = cursor.fork_bool();
+        let deadline_mode = cursor.choose(3);
+
+        let dl = if deadline_mode == 0 {
+            None
+        } else {
+            Deadline::after(ctx.now(), Duration::from_nanos(100))
+        };
+        let Ok(h) = ctx.spawn(async move {
+            let Some(b) = pool_ref.acquire_one() else {
+                return;
+            };
+            let (_, b2) = ctx
+                .submit_io(Submission::nop(), DmaResource::ReadBuf(b), dl)
+                .await;
+            drop(b2.into_io_buf());
+        }) else {
+            return Err(92);
+        };
+
+        let _ = exec.poll_ready_tasks(8);
+        if cancel_before_flush {
+            let _ = h.cancel();
+            let _ = exec.poll_ready_tasks(8);
+        }
+
+        let mut flushed_key = None;
+        let _ = exec.flush_staged_io(8, |v| flushed_key = Some(v.key));
+
+        if !cancel_before_flush && deadline_mode == 2 {
+            let _ = exec.advance_time(rcore::time::Instant::from_nanos(200));
+            let _ = exec.poll_ready_tasks(8);
+        }
+
+        if let Some(fk) = flushed_key {
+            let res = if cqe_wins_race {
+                Ok(0)
+            } else {
+                Err(Errno::ECANCELED)
+            };
+            let _ = exec.reap_completions(&[rcore::io::Completion::for_key(
+                fk,
+                res,
+                CompletionFlags::NONE,
+            )]);
+            let _ = exec.poll_ready_tasks(8);
+        }
+        drop(exec);
+        if pool_ref.available() != 4 {
+            return Err(93);
+        }
+        Ok(())
+    });
+
+    let Ok(summary) = exp_res else {
+        rcore::exit(94);
+    };
+    check(summary.exhausted_all, 95);
+    check(summary.interleavings_explored == 12, 96);
+}
+
+/// Capability Path Confinement (`RESOLVE_BENEATH`, `NO_SYMLINKS`), `O_DIRECT`, `Statx`,
+/// Multishot `Accept`, Two-Stage `SEND_ZC` (`NOTIF`), UDP, and CLI Parser checks.
+#[allow(clippy::too_many_lines)]
+fn test_confinement_multishot_sendzc_and_cli() {
+    check(
+        parse_u64_dec_or_hex(b"0xdead_beef") == Some(0xdead_beef),
+        100,
+    );
+    check(parse_u64_dec_or_hex(b"12345") == Some(12345), 101);
+    check(parse_u64_dec_or_hex(b"0x").is_none(), 102);
+
+    let Ok(parsed) = SimCliOptions::parse_slice(&[b"rcore_sim", b"--seed", b"0x1234", b"--canary"])
+    else {
+        rcore::exit(103);
+    };
+    check(parsed.mode == SimCliMode::Canary, 104);
+    check(parsed.seed == Seed::from_u64(0x1234), 105);
+
+    let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
+        rcore::exit(106);
+    };
+    let mut arena = map.arena();
+    let cfg = SimConfig::new(Seed::from_u64(0x7777), 2, 1);
+    let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
+        rcore::exit(107);
+    };
+
+    let Ok(root0) = sim.open_node_root_dir(0) else {
+        rcore::exit(108);
+    };
+    check(
+        sim.storage_mut()
+            .create_symlink(0, &root0, b"escape_link", b"../secret")
+            .is_ok(),
+        109,
+    );
+    sim.net_mut().set_link_state(0, 1, LinkState::Blackhole);
+    check(sim.net().link_state(0, 1) == LinkState::Blackhole, 110);
+    check(sim.net().link_state(1, 0) == LinkState::Up, 111);
+    sim.net_mut().heal_all_links();
+
+    let Ok((ms_listener, ms_addr)) = sim.bind_tcp_listener(0, 8181) else {
+        rcore::exit(112);
+    };
+    let Ok((udp_srv, udp_srv_addr)) = sim.bind_udp_socket(0, 8282) else {
+        rcore::exit(113);
+    };
+    let Ok((udp_cli, _)) = sim.bind_udp_socket(1, 0) else {
+        rcore::exit(114);
+    };
+
+    let Ok(done_flags) = arena.alloc_val(Cell::new(0u32)) else {
+        rcore::exit(114);
+    };
+    let flags_ref: &_ = done_flags;
+
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let Some(mut buf) = pool0.acquire_one() else {
+                return;
+            };
+            let (esc1, b1) = ctx0
+                .open_file_at(
+                    &root0,
+                    b"../etc/passwd",
+                    OpenHow::read_only(),
+                    None,
+                    buf,
+                    None,
+                )
+                .await;
+            buf = b1;
+            if esc1 == Err(Errno::EXDEV) {
+                flags_ref.set(flags_ref.get() | 1);
+            }
+
+            let (esc2, b2) = ctx0
+                .open_file_at(
+                    &root0,
+                    b"escape_link",
+                    OpenHow::read_only(),
+                    None,
+                    buf,
+                    None,
+                )
+                .await;
+            buf = b2;
+            let Ok(no_sym_how) = OpenHow::read_only()
+                .with_resolve(ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS)
+            else {
+                return;
+            };
+            let (esc3, b3) = ctx0
+                .open_file_at(&root0, b"escape_link", no_sym_how, None, buf, None)
+                .await;
+            buf = b3;
+            if esc2 == Err(Errno::EXDEV) && esc3 == Err(Errno::ELOOP) {
+                flags_ref.set(flags_ref.get() | 2);
+            }
+
+            let direct_how = OpenHow::create_read_write(FileMode::PRIVATE_FILE).with_direct();
+            let (f_res, b4) = ctx0
+                .open_file_at(
+                    &root0,
+                    b"direct.bin",
+                    direct_how,
+                    Some(Align::SECTOR_512),
+                    buf,
+                    None,
+                )
+                .await;
+            buf = b4;
+            if let Ok(dfile) = f_res {
+                buf.clear();
+                let _ = buf.resize_zeroed(512);
+                let (w_res, b5) = ctx0.write_at(&dfile, 0, buf, None).await;
+                buf = b5;
+                if w_res == Ok(512) {
+                    flags_ref.set(flags_ref.get() | 4);
+                }
+                let _ = ctx0.close_raw(dfile.into_raw(), None).await;
+            }
+
+            if let Ok(st_sub) = Submission::statx(&root0, b"direct.bin", 0x7FF, 0, &mut buf) {
+                let (st_res, dma) = ctx0
+                    .submit_io(st_sub, DmaResource::ReadBuf(buf), None)
+                    .await;
+                let Some(rb) = dma.into_io_buf() else {
+                    return;
+                };
+                buf = rb;
+                if st_res.is_ok()
+                    && let Some(stat) = decode_statx_buffer(buf.as_slice())
+                    && stat.is_regular
+                    && stat.size == 512
+                {
+                    flags_ref.set(flags_ref.get() | 8);
+                }
+            }
+
+            let mut ms = ctx0.submit_multishot(Submission::accept(&ms_listener, true));
+            if let Some((Ok(raw1), _)) = ms.next(None).await
+                && let Some((Ok(raw2), _)) = ms.next(None).await
+            {
+                let c1 = rcore::io::TcpConn::from_raw(RawIoHandle::unpack_virtual_u32(raw1));
+                let c2 = rcore::io::TcpConn::from_raw(RawIoHandle::unpack_virtual_u32(raw2));
+                let (r1, b6) = ctx0.recv_some(&c1, buf, None).await;
+                buf = b6;
+                if r1.is_ok() {
+                    flags_ref.set(flags_ref.get() | 16);
+                }
+                let _ = ctx0.close_raw(c1.into_raw(), None).await;
+                let _ = ctx0.close_raw(c2.into_raw(), None).await;
+            }
+            drop(ms);
+
+            let (u_res, b7) = ctx0.recv_from(&udp_srv, buf, None).await;
+            buf = b7;
+            if u_res == Ok(4) && buf.as_slice().get(..4) == Some(b"PING") {
+                flags_ref.set(flags_ref.get() | 32);
+            }
+
+            drop(buf);
+            let _ = ctx0.close_raw(udp_srv.into_raw(), None).await;
+            let _ = ctx0.close_raw(ms_listener.into_raw(), None).await;
+            let _ = ctx0.close_raw(root0.into_raw(), None).await;
+        });
+    }
+
+    let Ok(c_sock1) = sim.open_tcp_socket(1) else {
+        rcore::exit(115);
+    };
+    let Ok(c_sock2) = sim.open_tcp_socket(1) else {
+        rcore::exit(116);
+    };
+    if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::new(0)) {
+        let _ = sim.spawn_on(1, ShardId::new(0), async move {
+            let Some(mut b) = pool1.acquire_one() else {
+                return;
+            };
+            if ctx1.connect(&c_sock1, ms_addr, None).await.is_ok() {
+                b.clear();
+                let _ = b.put_slice(b"HELLO_ZC");
+                let (zc_res, b_ret) = ctx1.send_some(&c_sock1, b, None, true).await;
+                b = b_ret;
+                check(zc_res.is_ok(), 117);
+                let _ = ctx1.shutdown(&c_sock1, ShutdownHow::Write, None).await;
+            }
+            let _ = ctx1.connect(&c_sock2, ms_addr, None).await;
+            b.clear();
+            let _ = b.put_slice(b"PING");
+            let (_, b_udp) = ctx1.send_to(&udp_cli, udp_srv_addr, b, None).await;
+            drop(b_udp);
+            let _ = ctx1.close_raw(udp_cli.into_raw(), None).await;
+            let _ = ctx1.close_raw(c_sock1.into_raw(), None).await;
+            let _ = ctx1.close_raw(c_sock2.into_raw(), None).await;
+        });
+    }
+
+    let out = sim.run_until(50_000_000, 50_000);
+    check(matches!(out, RunOutcome::Quiescent { .. }), 118);
+    check(done_flags.get() == 0b11_1111, 119);
+
+    let mut vac_cfg = SwarmCampaignConfig::new(Seed::from_u64(0x99), 1);
+    vac_cfg.aslr_canary_every = 0;
+    vac_cfg.arena_bytes = 2 * 1024 * 1024;
+    let vac_res = SwarmRunner::run_campaign(vac_cfg, |_a, _s, _p, _f| {
+        Ok(rcore::sim::SingleSeedRun {
+            digest: 1,
+            trace_digest: 1,
+            watermarks: rcore::sim::Watermarks::new(),
+        })
+    });
+    check(
+        matches!(vac_res, Err(SwarmFailure::VacuousZeroCommits)),
+        120,
+    );
+}
+
+fn main(_args: rcore::ProcessArgs) -> i32 {
+    test_inductive_event_wheel_oracle();
+    test_triple_determinism_and_aslr_canary();
+    test_hard_power_cord_pull_crash_and_reboot();
+    test_deadlock_detector_4_shard_cycle();
+    test_fault_shrinker_and_dfs_explorer();
+    test_confinement_multishot_sendzc_and_cli();
+    let _ = rcore::write_stdout_all(b"sim_suite ok\n");
+    0
+}
+
+rcore::entry!(main);

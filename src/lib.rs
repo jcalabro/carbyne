@@ -24,6 +24,7 @@ pub mod net;
 pub mod path;
 pub mod rand;
 pub mod rt;
+pub mod sim;
 pub mod sync;
 pub mod sys;
 pub mod time;

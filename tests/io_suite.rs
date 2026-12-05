@@ -856,6 +856,16 @@ fn prewarm_stack(depth: usize) {
     }
 }
 
+#[inline(never)]
+fn run_io_suite_pass(map: &mut MemoryMap) -> Result<(), i32> {
+    test_io_pool_and_slices(map)?;
+    test_direct_alignment_and_caps()?;
+    test_foreign_lease_conservation(map)?;
+    test_full_ring_zero_drop_and_zombie_fuzz(map)?;
+    test_batch_buf_pipeline_and_foreign_zombie(map)?;
+    Ok(())
+}
+
 fn run(args: ProcessArgs) -> Result<(), i32> {
     #[cfg(not(miri))]
     prewarm_stack(8);
@@ -871,20 +881,13 @@ fn run(args: ProcessArgs) -> Result<(), i32> {
     };
     let mut map = MemoryMap::with_config(2 * 1024 * 1024, config).map_err(|_| 1)?;
 
-    // Warm `.text` instruction pages once before measuring steady-state zero-page-fault execution.
+    // Warm `.text` and QEMU TCG JIT translation blocks once before measuring steady-state zero-page-fault execution.
     #[cfg(not(miri))]
-    {
-        test_io_pool_and_slices(&mut map)?;
-        test_direct_alignment_and_caps()?;
-    }
+    run_io_suite_pass(&mut map)?;
 
     let pf_before = rcore::page_fault_counts().map_err(|_| 2)?;
 
-    test_io_pool_and_slices(&mut map)?;
-    test_direct_alignment_and_caps()?;
-    test_foreign_lease_conservation(&mut map)?;
-    test_full_ring_zero_drop_and_zombie_fuzz(&mut map)?;
-    test_batch_buf_pipeline_and_foreign_zombie(&mut map)?;
+    run_io_suite_pass(&mut map)?;
 
     let pf_after = rcore::page_fault_counts().map_err(|_| 3)?;
     let minor_delta = pf_after.minor.saturating_sub(pf_before.minor);

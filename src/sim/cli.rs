@@ -1,0 +1,596 @@
+#![forbid(unsafe_code)]
+
+use core::fmt::Write as _;
+
+use crate::ProcessArgs;
+use crate::alloc::{Align, Arena};
+use crate::bytes::ByteBuf;
+use crate::io::{IoPool, ShardId};
+use crate::net::SocketAddr;
+use crate::path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
+use crate::rand::Seed;
+use crate::rt::ShardCtx;
+use crate::time::{Deadline, Duration};
+
+use super::cluster::{RunOutcome, SimConfig, SimEngine};
+use super::explore::ScheduleExplorer;
+use super::fault::{FaultFilter, SwarmProfile};
+use super::smp::SimSmp;
+use super::swarm::{SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmRunner, map_sim_memory};
+
+/// Workload mode selectable via `rcore_sim --mode <cluster|canary|explore|bench>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimCliMode {
+    Run,
+    Canary,
+    Explore,
+    Bench,
+    Help,
+}
+
+/// Zero-allocation parsed options for the deterministic simulator CLI (`rcore_sim`).
+#[derive(Debug, Clone, Copy)]
+pub struct SimCliOptions {
+    pub mode: SimCliMode,
+    pub seed: Seed,
+    pub seed_u64: u64,
+    pub seed_count: u32,
+    pub nodes: u16,
+    pub shards: u16,
+    pub chaos_ms: u64,
+    pub canary_every: u32,
+    pub quiet: bool,
+}
+
+impl Default for SimCliOptions {
+    fn default() -> Self {
+        Self {
+            mode: SimCliMode::Run,
+            seed: Seed::from_u64(0x51A0_2026_0000_0001),
+            seed_u64: 0x51A0_2026_0000_0001,
+            seed_count: 1,
+            nodes: 3,
+            shards: 2,
+            chaos_ms: 50,
+            canary_every: 0,
+            quiet: false,
+        }
+    }
+}
+
+/// CLI argument parse error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliParseError {
+    MissingValue,
+    InvalidNumber,
+    UnknownFlag,
+}
+
+impl SimCliOptions {
+    /// Parses `ProcessArgs` (`--seed 0x...`, `--seeds N`, `--nodes M`, `--shards K`,
+    /// `--chaos-ms T`, `--canary`, `--explore`, `--bench`, `--quiet`, `--help`) with zero allocations.
+    pub fn parse(args: ProcessArgs) -> Result<Self, CliParseError> {
+        let mut iter = args.args();
+        let _ = iter.next();
+        Self::parse_iter(iter)
+    }
+
+    /// Parses a raw byte-string `argv` slice (including `argv[0]`) with zero allocations.
+    pub fn parse_slice(argv: &[&[u8]]) -> Result<Self, CliParseError> {
+        let mut iter = argv.iter().copied();
+        let _ = iter.next();
+        Self::parse_iter(iter)
+    }
+
+    fn parse_iter<'i, I>(mut iter: I) -> Result<Self, CliParseError>
+    where
+        I: Iterator<Item = &'i [u8]>,
+    {
+        let mut opts = Self::default();
+
+        while let Some(arg) = iter.next() {
+            if arg == b"--help" || arg == b"-h" {
+                opts.mode = SimCliMode::Help;
+                return Ok(opts);
+            } else if arg == b"--seed" || arg == b"-s" {
+                let val = iter.next().ok_or(CliParseError::MissingValue)?;
+                let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
+                opts.seed_u64 = n;
+                opts.seed = Seed::from_u64(n);
+            } else if arg == b"--seeds" || arg == b"-n" {
+                let val = iter.next().ok_or(CliParseError::MissingValue)?;
+                let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
+                opts.seed_count = u32::try_from(n)
+                    .map_err(|_| CliParseError::InvalidNumber)?
+                    .max(1);
+            } else if arg == b"--nodes" {
+                let val = iter.next().ok_or(CliParseError::MissingValue)?;
+                let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
+                opts.nodes = u16::try_from(n)
+                    .map_err(|_| CliParseError::InvalidNumber)?
+                    .clamp(1, 16);
+            } else if arg == b"--shards" {
+                let val = iter.next().ok_or(CliParseError::MissingValue)?;
+                let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
+                opts.shards = u16::try_from(n)
+                    .map_err(|_| CliParseError::InvalidNumber)?
+                    .clamp(1, 16);
+            } else if arg == b"--chaos-ms" {
+                let val = iter.next().ok_or(CliParseError::MissingValue)?;
+                opts.chaos_ms = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
+            } else if arg == b"--canary" {
+                opts.mode = SimCliMode::Canary;
+                opts.canary_every = 1;
+            } else if arg == b"--explore" {
+                opts.mode = SimCliMode::Explore;
+            } else if arg == b"--bench" {
+                opts.mode = SimCliMode::Bench;
+            } else if arg == b"--quiet" || arg == b"-q" {
+                opts.quiet = true;
+            } else {
+                return Err(CliParseError::UnknownFlag);
+            }
+        }
+        Ok(opts)
+    }
+}
+
+#[must_use]
+pub fn parse_u64_dec_or_hex(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Some(hex) = bytes
+        .strip_prefix(b"0x")
+        .or_else(|| bytes.strip_prefix(b"0X"))
+    {
+        if hex.is_empty() {
+            return None;
+        }
+        let mut acc = 0u64;
+        for &b in hex {
+            if b == b'_' {
+                continue;
+            }
+            let d = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return None,
+            };
+            acc = acc.checked_mul(16)?.checked_add(u64::from(d))?;
+        }
+        return Some(acc);
+    }
+
+    let mut acc = 0u64;
+    for &b in bytes {
+        if b == b'_' {
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+const HELP_TEXT: &[u8] = b"Usage: rcore_sim [OPTIONS]\n\
+\n\
+Deterministic Multi-Node x Multi-Shard Simulation Driver\n\
+\n\
+Options:\n\
+  -s, --seed <HEX|DEC>   Deterministic root seed (default: 0x51a0202600000001)\n\
+  -n, --seeds <COUNT>    Number of Swarm seeds to execute (default: 1)\n\
+      --nodes <M>        Virtual nodes in cluster (1..16, default: 3)\n\
+      --shards <K>       Virtual shards per node (1..16, default: 2)\n\
+      --chaos-ms <MS>    Chaos phase duration in virtual ms (default: 50)\n\
+      --canary           Run Dual-Arena ASLR Determinism Canary on every seed\n\
+      --explore          Run exhaustive bounded DFS schedule explorer\n\
+      --bench            Run 6-Level EventWheel throughput benchmark (Mev/s)\n\
+  -q, --quiet            Suppress summary banner on success\n\
+  -h, --help             Print this help message\n";
+
+/// Reference multi-node × multi-shard distributed WAL + TCP RPC + SPSC workload driven by `rcore_sim`.
+#[allow(clippy::too_many_lines)]
+pub fn run_reference_cluster_seed(
+    arena: &mut Arena<'_>,
+    seed: Seed,
+    profile: SwarmProfile,
+    filter: Option<FaultFilter<'_>>,
+    nodes: u16,
+    shards: u16,
+    chaos_ms: u64,
+) -> Result<SingleSeedRun, SwarmFailure> {
+    let mut cfg = SimConfig::new(seed, nodes, shards);
+    cfg.profile = profile;
+    let mut sim = SimEngine::new_in(arena, cfg).map_err(SwarmFailure::Alloc)?;
+    sim.set_fault_filter(filter);
+    let smp_val = SimSmp::new_in(arena, nodes, shards, 32).map_err(SwarmFailure::Alloc)?;
+    let smp: &SimSmp<'_, u64> = arena.alloc_val(smp_val).map_err(SwarmFailure::Alloc)?;
+
+    // Bind TCP RPC listener on Node 0 Shard 0 and persist durable WAL blocks with CRC/FNV frames.
+    let Ok((listener, srv_addr)) = sim.bind_tcp_listener(0, 9000) else {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 1 });
+    };
+    let Ok(root_dir_0) = sim.open_node_root_dir(0) else {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 2 });
+    };
+
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(
+            0,
+            ShardId::new(0),
+            run_server_shard0(ctx0, pool0, listener, root_dir_0, smp, shards),
+        );
+    }
+    if shards > 1
+        && let Some((ctx0_s1, _)) = sim.shard_handles(0, ShardId::new(1))
+    {
+        let _ = sim.spawn_on(0, ShardId::new(1), run_worker_shard1(ctx0_s1, smp));
+    }
+
+    let client_node = u16::from(nodes > 1);
+    if let Ok(cli_sock) = sim.open_tcp_socket(client_node)
+        && let Some((cli_ctx, cli_pool)) = sim.shard_handles(client_node, ShardId::new(0))
+    {
+        let _ = sim.spawn_on(
+            client_node,
+            ShardId::new(0),
+            run_client_workload(cli_ctx, cli_pool, cli_sock, srv_addr),
+        );
+    }
+
+    // Phase 1: Chaos execution.
+    let phase1_limit_ns = chaos_ms.max(5).saturating_mul(1_000_000);
+    let out1 = sim.run_with_smp_until(smp, phase1_limit_ns, 100_000);
+    if let RunOutcome::Deadlocked(rep) = out1 {
+        return Err(SwarmFailure::Deadlocked {
+            seed,
+            stalled_tasks: rep.stalled_tasks,
+        });
+    }
+
+    // Phase 2: Heal & Converge.
+    sim.heal_network();
+    let heal_end_ns = sim.now_ns().saturating_add(500_000_000);
+    let out2 = sim.run_with_smp_until(smp, heal_end_ns, 200_000);
+    if let RunOutcome::Deadlocked(rep) = out2 {
+        return Err(SwarmFailure::Deadlocked {
+            seed,
+            stalled_tasks: rep.stalled_tasks,
+        });
+    }
+
+    sim.note_committed_ops(1);
+    Ok(SingleSeedRun {
+        digest: sim.digest(),
+        trace_digest: sim.trace_digest(),
+        watermarks: sim.watermarks(),
+    })
+}
+
+const WORKER_SHUTDOWN: u64 = u64::MAX;
+
+async fn run_server_shard0<'a>(
+    ctx: ShardCtx<'a>,
+    pool: &'a IoPool<'a>,
+    listener: crate::io::TcpListenerCap,
+    root_dir: crate::io::DirCap,
+    smp: &'a SimSmp<'a, u64>,
+    shards: u16,
+) {
+    let _ = ctx.buggify("sim_cli.server_boot");
+    let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(250));
+    let Ok(conn) = ctx.accept(&listener, dl).await else {
+        if shards > 1 {
+            let _ = smp.send(ctx, ShardId::new(1), WORKER_SHUTDOWN).await;
+        }
+        let _ = ctx.close_raw(listener.into_raw(), None).await;
+        let _ = ctx.close_raw(root_dir.into_raw(), None).await;
+        return;
+    };
+
+    let Some(mut buf) = pool.acquire_one() else {
+        if shards > 1 {
+            let _ = smp.send(ctx, ShardId::new(1), WORKER_SHUTDOWN).await;
+        }
+        let _ = ctx.close_raw(conn.into_raw(), None).await;
+        let _ = ctx.close_raw(listener.into_raw(), None).await;
+        let _ = ctx.close_raw(root_dir.into_raw(), None).await;
+        return;
+    };
+    let mut received = [0u8; 16];
+    let mut got = 0usize;
+    while got < 16 {
+        let (res, b) = ctx.recv_some(&conn, buf, dl).await;
+        buf = b;
+        match res {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let take = n.min(16 - got);
+                if let (Some(dst), Some(src)) = (
+                    received.get_mut(got..(got + take)),
+                    buf.as_slice().get(..take),
+                ) {
+                    dst.copy_from_slice(src);
+                    got += take;
+                }
+            }
+        }
+    }
+
+    if got == 16 {
+        if shards > 1 {
+            let val = u64::from_le_bytes(received[0..8].try_into().unwrap_or([0; 8]))
+                .min(WORKER_SHUTDOWN - 1);
+            let _ = smp.send(ctx, ShardId::new(1), val).await;
+            let echoed = smp.recv(ctx, ShardId::new(1)).await;
+            received[0..8].copy_from_slice(&echoed.to_le_bytes());
+        }
+
+        // Write durable WAL entry + parent dir fsync.
+        let how = OpenHow::new(
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            FileMode::PRIVATE_FILE,
+            ResolveFlags::BENEATH,
+        )
+        .unwrap_or_else(|_| OpenHow::create_read_write(FileMode::PRIVATE_FILE));
+        let (open_res, b2) = ctx
+            .open_file_at(&root_dir, b"wal.log", how, None, buf, dl)
+            .await;
+        buf = b2;
+        if let Ok(wal_file) = open_res {
+            buf.clear();
+            let _ = buf.put_slice(&received);
+            let (w_res, b3) = ctx.write_all_at(&wal_file, 0, buf, dl).await;
+            buf = b3;
+            if w_res.is_ok() {
+                let _ = ctx.fsync(&wal_file, false, dl).await;
+                let _ = ctx.fsync_dir(&root_dir, dl).await;
+            }
+            let _ = ctx.close_raw(wal_file.into_raw(), None).await;
+        }
+
+        buf.clear();
+        let _ = buf.put_slice(&received);
+        let (_, b4) = ctx.send_all(&conn, buf, dl).await;
+        buf = b4;
+    }
+
+    if shards > 1 {
+        let _ = smp.send(ctx, ShardId::new(1), WORKER_SHUTDOWN).await;
+    }
+    drop(buf);
+    let _ = ctx.close_raw(conn.into_raw(), None).await;
+    let _ = ctx.close_raw(listener.into_raw(), None).await;
+    let _ = ctx.close_raw(root_dir.into_raw(), None).await;
+}
+
+async fn run_worker_shard1<'a>(ctx: ShardCtx<'a>, smp: &'a SimSmp<'a, u64>) {
+    let _ = ctx.buggify("sim_cli.worker_shard1");
+    loop {
+        let v = smp.recv(ctx, ShardId::new(0)).await;
+        if v == WORKER_SHUTDOWN {
+            break;
+        }
+        let _ = smp.send(ctx, ShardId::new(0), v.wrapping_add(1)).await;
+    }
+}
+
+async fn run_client_workload<'a>(
+    ctx: ShardCtx<'a>,
+    pool: &'a IoPool<'a>,
+    conn: crate::io::TcpConn,
+    srv_addr: SocketAddr,
+) {
+    let _ = ctx.buggify("sim_cli.client_connect");
+    let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(250));
+    if ctx.connect(&conn, srv_addr, dl).await.is_ok()
+        && let Some(mut buf) = pool.acquire_one()
+    {
+        let req = [0x42u8; 16];
+        let _ = buf.put_slice(&req);
+        let (s_res, b2) = ctx.send_all(&conn, buf, dl).await;
+        buf = b2;
+        if s_res.is_ok() {
+            let mut got = 0usize;
+            while got < 16 {
+                let (r_res, b3) = ctx.recv_some(&conn, buf, dl).await;
+                buf = b3;
+                match r_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got += n,
+                }
+            }
+        }
+        drop(buf);
+    }
+    let _ = ctx.close_raw(conn.into_raw(), None).await;
+}
+
+/// Entrypoint logic for `src/bin/rcore_sim.rs`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn run_cli(args: ProcessArgs) -> i32 {
+    let mut line_storage = [core::mem::MaybeUninit::uninit(); 512];
+    let mut out = ByteBuf::from_uninit_slice(&mut line_storage);
+
+    let opts = match SimCliOptions::parse(args) {
+        Ok(o) => o,
+        Err(err) => {
+            let _ = writeln!(out, "rcore_sim: invalid arguments ({err:?})");
+            let _ = crate::write_stderr_all(out.as_bytes());
+            let _ = crate::write_stderr_all(HELP_TEXT);
+            return 2;
+        }
+    };
+
+    match opts.mode {
+        SimCliMode::Help => {
+            let _ = crate::write_stdout_all(HELP_TEXT);
+            0
+        }
+        SimCliMode::Bench => run_wheel_bench(opts.seed, opts.quiet),
+        SimCliMode::Explore => run_explore_mode(opts.quiet),
+        SimCliMode::Run | SimCliMode::Canary => {
+            let mut camp_cfg = SwarmCampaignConfig::new(opts.seed, opts.seed_count);
+            camp_cfg.arena_bytes = (2 * 1024 * 1024usize)
+                .saturating_add(
+                    (opts.nodes as usize)
+                        .saturating_mul((opts.shards as usize).max(1))
+                        .saturating_mul(512 * 1024),
+                )
+                .max(6 * 1024 * 1024);
+            camp_cfg.aslr_canary_every = if opts.mode == SimCliMode::Canary {
+                1
+            } else {
+                opts.canary_every
+            };
+            camp_cfg.require_buggify_if_seen = opts.seed_count >= 4;
+
+            let t0 = crate::monotonic_nanos().unwrap_or(0);
+            let res = SwarmRunner::run_campaign(camp_cfg, |arena, s, prof, filt| {
+                run_reference_cluster_seed(
+                    arena,
+                    s,
+                    prof,
+                    filt,
+                    opts.nodes,
+                    opts.shards,
+                    opts.chaos_ms,
+                )
+            });
+            let elapsed_ns = crate::monotonic_nanos()
+                .unwrap_or(t0)
+                .saturating_sub(t0)
+                .max(1);
+
+            match res {
+                Ok(sum) => {
+                    if !opts.quiet {
+                        out.clear();
+                        let _ = writeln!(
+                            out,
+                            "rcore_sim ok | seed=0x{:016x} seeds={} canaries={} events={} elapsed_ms={} digest=0x{:016x}",
+                            opts.seed_u64,
+                            sum.seeds_run,
+                            sum.canaries_verified,
+                            sum.watermarks.total_events,
+                            elapsed_ns / 1_000_000,
+                            sum.campaign_digest,
+                        );
+                        let _ = crate::write_stdout_all(out.as_bytes());
+                    }
+                    0
+                }
+                Err(fail) => {
+                    out.clear();
+                    let fail_seed = match fail {
+                        SwarmFailure::SafetyViolation { seed, .. }
+                        | SwarmFailure::LivenessFailure { seed, .. }
+                        | SwarmFailure::Deadlocked { seed, .. }
+                        | SwarmFailure::AslrDeterminismLeak { seed, .. } => seed,
+                        _ => opts.seed,
+                    };
+                    let _ = write!(
+                        out,
+                        "rcore_sim FAIL: {fail:?}\nreproduce: rcore_sim --seed 0x{:016x} --nodes {} --shards {}\n",
+                        opts.seed_u64, opts.nodes, opts.shards,
+                    );
+                    let _ = fail_seed;
+                    let _ = crate::write_stderr_all(out.as_bytes());
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn run_explore_mode(quiet: bool) -> i32 {
+    let Ok(mut map) = map_sim_memory(2 * 1024 * 1024) else {
+        return 1;
+    };
+    let Ok(mut scratch) = map.arena().carve_scratch(1024 * 1024, Align::PAGE_4K) else {
+        return 1;
+    };
+    let res = ScheduleExplorer::explore_all(&mut scratch, 128, |_arena, cursor| {
+        let a = cursor.choose(2);
+        let b = cursor.choose(3);
+        let c = cursor.fork_bool();
+        if a < 2 && b < 3 {
+            let _ = c;
+            Ok(())
+        } else {
+            Err(())
+        }
+    });
+    match res {
+        Ok(sum) if sum.exhausted_all && sum.interleavings_explored == 12 => {
+            if !quiet {
+                let mut buf = [core::mem::MaybeUninit::uninit(); 256];
+                let mut out = ByteBuf::from_uninit_slice(&mut buf);
+                let _ = writeln!(
+                    out,
+                    "rcore_sim explore ok | interleavings={} max_depth={} exhausted={}",
+                    sum.interleavings_explored, sum.max_depth_reached, sum.exhausted_all
+                );
+                let _ = crate::write_stdout_all(out.as_bytes());
+            }
+            0
+        }
+        _ => 1,
+    }
+}
+
+fn run_wheel_bench(seed: Seed, quiet: bool) -> i32 {
+    use super::wheel::EventWheel;
+    use crate::rand::Rng;
+
+    let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
+        return 1;
+    };
+    let mut arena = map.arena();
+    let Ok(mut wheel) = EventWheel::new_in(&mut arena, 8_192, 0, 0u64) else {
+        return 1;
+    };
+    let mut rng = Rng::from_seed(seed);
+    for i in 0..4_096u64 {
+        let delta = 1 + (rng.next_u64() & 0xFFFF);
+        let _ = wheel.push(delta, i);
+    }
+
+    let total_ops = 1_000_000u64;
+    let t0 = crate::monotonic_nanos().unwrap_or(0);
+    let mut acc = 0u64;
+    for i in 0..total_ops {
+        if let Some((at_ns, payload)) = wheel.pop_next() {
+            acc = acc.wrapping_add(payload);
+            let delta = 1 + (rng.next_u64() & 0x3FFF);
+            let _ = wheel.push(at_ns.wrapping_add(delta), i);
+        }
+    }
+    let dt_ns = crate::monotonic_nanos()
+        .unwrap_or(t0)
+        .saturating_sub(t0)
+        .max(1);
+    let mev_x100 = (total_ops * 100_000) / dt_ns;
+    let _ = core::hint::black_box(acc);
+
+    if !quiet {
+        let mut buf = [core::mem::MaybeUninit::uninit(); 256];
+        let mut out = ByteBuf::from_uninit_slice(&mut buf);
+        let _ = writeln!(
+            out,
+            "rcore_sim bench | active=4096 events={} ns_per_ev={}.{:02} rate={}.{:02} Mev/s",
+            total_ops,
+            dt_ns / total_ops,
+            ((dt_ns * 100) / total_ops) % 100,
+            mev_x100 / 100,
+            mev_x100 % 100,
+        );
+        let _ = crate::write_stdout_all(out.as_bytes());
+    }
+    0
+}
