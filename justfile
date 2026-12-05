@@ -6,13 +6,13 @@ default:
 
 # Tier 1 inner loop (~0.5-2.5s): clippy + host tests for a single crate
 fast crate:
-    cargo clippy -p {{crate}} --target {{host_target}} --lib --bins --tests --benches -- -D warnings
-    cargo test -p {{crate}} --target {{host_target}} --tests
+    bash ./scripts/with-nix-env.sh default mold cargo clippy -p {{crate}} --target {{host_target}} --lib --bins --tests --benches -- -D warnings
+    bash ./scripts/with-nix-env.sh default mold cargo test -p {{crate}} --target {{host_target}} --tests
 
 # Tier 2 crate sign-off (~2-6s): dual-arch clippy + fast-opt tests + Stacked Borrows Miri on one crate
 verify-crate crate:
-    cargo clippy -p {{crate}} --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches -- -D warnings
-    cargo test --profile fast-opt -p {{crate}} --target {{host_target}} --tests
+    bash ./scripts/with-nix-env.sh default mold cargo clippy -p {{crate}} --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches -- -D warnings
+    bash ./scripts/with-nix-env.sh default mold cargo test --profile fast-opt -p {{crate}} --target {{host_target}} --tests
     bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --sb-only --package {{crate}}
 
 # Format only modified Rust files (<0.1s) for fast inner-loop commits
@@ -27,13 +27,13 @@ check-features:
 
 # Build debug and release artifacts across supported Linux architectures
 build:
-    cargo build --workspace --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
-    cargo build --workspace --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
+    bash ./scripts/with-nix-env.sh default mold cargo build --workspace --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
+    bash ./scripts/with-nix-env.sh default mold cargo build --workspace --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
 
 # Run debug and release integration tests across the workspace on the host architecture
 test:
-    cargo test --workspace --target {{host_target}} --tests
-    cargo test --workspace --release --target {{host_target}} --tests
+    bash ./scripts/with-nix-env.sh default mold cargo test --workspace --target {{host_target}} --tests
+    bash ./scripts/with-nix-env.sh default mold cargo test --workspace --release --target {{host_target}} --tests
 
 # Format all Rust and Python code
 fmt:
@@ -65,15 +65,15 @@ miri:
 
 # Run full release performance benchmarks across the workspace
 bench:
-    RCORE_BENCH=full cargo test --workspace --release --target {{host_target}} --benches
+    bash ./scripts/with-nix-env.sh default mold env RCORE_BENCH=full cargo test --workspace --release --target {{host_target}} --benches
 
 # Build with full LTO + DWARF + frame pointers + ELF build-id and run a benchmark for microscope
 profile crate="rcore-sim" bench="rt_bench" *args="":
-    RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C relocation-model=static -C panic=abort -C force-frame-pointers=yes -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=--gc-sections -C link-arg=-z -C link-arg=noexecstack -C link-arg=-z -C link-arg=max-page-size=65536 -C link-arg=--build-id=sha1" RCORE_BENCH=full cargo test --profile profiling --target {{host_target}} -p {{crate}} --bench {{bench}} {{args}}
+    bash ./scripts/with-nix-env.sh default mold env RUSTFLAGS="-C linker-flavor=ld -C target-feature=+crt-static -C relocation-model=static -C panic=abort -C force-frame-pointers=yes -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=--gc-sections -C link-arg=-z -C link-arg=noexecstack -C link-arg=-z -C link-arg=max-page-size=65536 -C link-arg=--build-id=sha1" RCORE_BENCH=full cargo test --profile profiling --target {{host_target}} -p {{crate}} --bench {{bench}} {{args}}
 
 # Drive the deterministic multi-node x multi-shard simulator CLI from a single seed
 sim *args:
-    cargo run --release -p rcore-sim --target {{host_target}} --bin rcore_sim -- {{args}}
+    bash ./scripts/with-nix-env.sh default mold cargo run --release -p rcore-sim --target {{host_target}} --bin rcore_sim -- {{args}}
 
 # Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
 test-qemu:

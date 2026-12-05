@@ -1,7 +1,7 @@
 [target.x86_64-unknown-linux-gnu]
-linker = "ld.lld"
+linker = "mold"
 rustflags = [
-  "-C", "linker-flavor=ld.lld",
+  "-C", "linker-flavor=ld",
   "-C", "target-feature=+crt-static",
   "-C", "relocation-model=static",
   "-C", "panic=abort",
@@ -16,9 +16,9 @@ rustflags = [
 ]
 
 [target.aarch64-unknown-linux-gnu]
-linker = "ld.lld"
+linker = "mold"
 rustflags = [
-  "-C", "linker-flavor=ld.lld",
+  "-C", "linker-flavor=ld",
   "-C", "target-feature=+crt-static",
   "-C", "relocation-model=static",
   "-C", "panic=abort",

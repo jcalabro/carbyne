@@ -55,6 +55,7 @@
               pkgs.ty
               pkgs.just
               pkgs.lld
+              pkgs.mold-unwrapped
             ];
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
@@ -67,6 +68,7 @@
               pkgs.uv
               pkgs.just
               pkgs.lld
+              pkgs.mold-unwrapped
             ];
           } // pythonEnv);
         } // pkgs.lib.optionalAttrs isLinux {
@@ -77,6 +79,7 @@
               pkgs.uv
               pkgs.just
               pkgs.lld
+              pkgs.mold-unwrapped
               pkgs.qemu_test
               pkgs.qemu-user
               pkgs.cpio
