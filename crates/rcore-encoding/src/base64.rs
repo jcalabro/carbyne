@@ -91,6 +91,13 @@ impl Base64Config {
         base.checked_add(tail)
     }
 
+    /// Upper bound on decoded byte length for an encoded input of `encoded_len` bytes.
+    #[must_use]
+    #[inline]
+    pub const fn decoded_len_upper_bound(self, encoded_len: usize) -> usize {
+        (encoded_len / 4) * 3 + (encoded_len % 4).saturating_sub(1)
+    }
+
     /// Encodes `src` into `out` in 64-byte batches, rolling back `out` on [`CapError`].
     #[allow(clippy::indexing_slicing)]
     pub fn encode(self, src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError> {

@@ -14,44 +14,46 @@ pub enum HexDecodeError {
     Capacity,
 }
 
+/// Exact encoded hex byte length (`input_len * 2`, or `None` on overflow).
+#[must_use]
+#[inline]
+pub const fn encoded_len(input_len: usize) -> Option<usize> {
+    input_len.checked_mul(2)
+}
+
 /// Encodes `src` as lowercase hexadecimal into `out`, rolling back on [`CapError`].
-pub fn encode_lower(src: &[u8], out: &mut ByteBuf<'_>) -> Result<(), CapError> {
+pub fn encode_lower(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError> {
     encode_with_lut(src, out, HEX_LOWER)
 }
 
 /// Encodes `src` as uppercase hexadecimal into `out`, rolling back on [`CapError`].
-pub fn encode_upper(src: &[u8], out: &mut ByteBuf<'_>) -> Result<(), CapError> {
+pub fn encode_upper(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError> {
     encode_with_lut(src, out, HEX_UPPER)
 }
 
-fn encode_with_lut(src: &[u8], out: &mut ByteBuf<'_>, lut: &[u8; 16]) -> Result<(), CapError> {
-    let needed = src.len().checked_mul(2).ok_or(CapError)?;
+#[allow(clippy::indexing_slicing)]
+fn encode_with_lut(src: &[u8], out: &mut ByteBuf<'_>, lut: &[u8; 16]) -> Result<usize, CapError> {
+    let needed = encoded_len(src.len()).ok_or(CapError)?;
     if needed > out.remaining() {
         return Err(CapError);
     }
     let mut chunk = [0u8; 64];
-    let mut pos = 0usize;
-    while pos < src.len() {
-        let take = (src.len() - pos).min(32);
-        let slice = src.get(pos..pos + take).unwrap_or(&[]);
-        for (i, &b) in slice.iter().enumerate() {
-            if let (Some(&hi), Some(&lo)) =
-                (lut.get((b >> 4) as usize), lut.get((b & 0x0F) as usize))
-            {
-                if let Some(d0) = chunk.get_mut(i * 2) {
-                    *d0 = hi;
-                }
-                if let Some(d1) = chunk.get_mut(i * 2 + 1) {
-                    *d1 = lo;
-                }
-            }
+    let (blocks, tail) = src.as_chunks::<32>();
+    for block in blocks {
+        for (dst, &b) in chunk.as_chunks_mut::<2>().0.iter_mut().zip(block.iter()) {
+            dst[0] = lut[(b >> 4) as usize];
+            dst[1] = lut[(b & 0x0F) as usize];
         }
-        if let Some(encoded) = chunk.get(..take * 2) {
-            let _ = out.put_slice(encoded)?;
-        }
-        pos += take;
+        let _ = out.put_slice(&chunk)?;
     }
-    Ok(())
+    if !tail.is_empty() {
+        for (dst, &b) in chunk.as_chunks_mut::<2>().0.iter_mut().zip(tail.iter()) {
+            dst[0] = lut[(b >> 4) as usize];
+            dst[1] = lut[(b & 0x0F) as usize];
+        }
+        let _ = out.put_slice(&chunk[..tail.len() * 2])?;
+    }
+    Ok(needed)
 }
 
 #[inline]

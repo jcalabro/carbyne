@@ -8,7 +8,6 @@ use core::mem::MaybeUninit;
 use rcore_alloc::{AllocError, Arena};
 use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_collections::{CapError, InlineVec};
-use rcore_sys::invariant;
 use rcore_text::{
     SourceSpan, format_f64, memchr3, parse_f64, parse_i64_ascii, parse_u64_ascii, validate_utf8,
 };
@@ -32,6 +31,8 @@ pub enum JsonErrorKind {
     TrailingCharacters,
     TypeMismatch,
     MissingField,
+    DuplicateKey,
+    InvalidWriterState,
     NonFiniteFloat,
     Capacity,
     Alloc,
@@ -89,12 +90,69 @@ pub enum JsonKind {
     Object,
 }
 
+/// Validated RFC 8259 JSON number token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JsonNumber<'a>(&'a str);
+
+impl<'a> JsonNumber<'a> {
+    /// Validates `raw` against the strict RFC 8259 JSON number grammar.
+    pub fn parse(raw: &'a str) -> Result<Self, JsonError> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() {
+            return Err(JsonError::at(JsonErrorKind::InvalidNumber, 0));
+        }
+        let end = scan_json_number_bytes(bytes, 0).map_err(|err| {
+            if err.kind == JsonErrorKind::UnexpectedEof {
+                JsonError {
+                    kind: JsonErrorKind::InvalidNumber,
+                    span: err.span,
+                }
+            } else {
+                err
+            }
+        })?;
+        if end != bytes.len() {
+            return Err(JsonError::at(JsonErrorKind::InvalidNumber, end));
+        }
+        Ok(Self(raw))
+    }
+
+    /// Raw validated ASCII number slice.
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+
+    /// Parses this number as an exact `i64`.
+    #[must_use]
+    #[inline]
+    pub fn as_i64(self) -> Option<i64> {
+        parse_i64_ascii(self.0.as_bytes()).ok()
+    }
+
+    /// Parses this number as an exact `u64`.
+    #[must_use]
+    #[inline]
+    pub fn as_u64(self) -> Option<u64> {
+        parse_u64_ascii(self.0.as_bytes()).ok()
+    }
+
+    /// Parses this number as a finite IEEE-754 `f64` (returns `None` on overflow to `±Inf`).
+    #[must_use]
+    #[inline]
+    pub fn as_f64(self) -> Option<f64> {
+        parse_f64(self.0.as_bytes()).ok().filter(|v| v.is_finite())
+    }
+}
+
 /// Zero-copy JSON string token (raw interior slice between quotes, without surrounding `"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsonRawStr<'a> {
     raw: &'a str,
     has_escapes: bool,
     offset: usize,
+    unescaped_len: usize,
 }
 
 impl<'a> JsonRawStr<'a> {
@@ -112,6 +170,20 @@ impl<'a> JsonRawStr<'a> {
         self.has_escapes
     }
 
+    /// Byte offset of the string contents within the source document.
+    #[must_use]
+    #[inline]
+    pub const fn offset(self) -> usize {
+        self.offset
+    }
+
+    /// Exact UTF-8 byte length after unescaping.
+    #[must_use]
+    #[inline]
+    pub const fn unescaped_len(self) -> usize {
+        self.unescaped_len
+    }
+
     /// Zero-copy borrow if the string has no escape sequences.
     #[must_use]
     #[inline]
@@ -123,20 +195,16 @@ impl<'a> JsonRawStr<'a> {
         }
     }
 
-    /// Compares this JSON string against an unescaped literal without allocating.
+    /// Compares this JSON string against an unescaped literal without allocating or length limits.
     #[must_use]
     pub fn eq_str(self, target: &str) -> bool {
+        if self.unescaped_len != target.len() {
+            return false;
+        }
         if !self.has_escapes {
             return self.raw == target;
         }
-        let mut raw = [const { MaybeUninit::<u8>::uninit() }; 256];
-        if target.len() <= raw.len() {
-            let mut buf = ByteBuf::from_uninit_slice(&mut raw);
-            if self.unescape_into(&mut buf).is_ok() {
-                return buf.as_bytes() == target.as_bytes();
-            }
-        }
-        false
+        eq_escaped_str(self.raw.as_bytes(), target.as_bytes())
     }
 
     /// Unescapes this JSON string into `out` (fast `put_slice` copy if no escapes).
@@ -156,15 +224,85 @@ impl<'a> JsonRawStr<'a> {
         res
     }
 
-    /// Returns a zero-copy `&'a str` when unescaped, or allocates the unescaped string in `arena`.
+    /// Returns a zero-copy `&'a str` when unescaped, or allocates the exact unescaped string in `arena`.
     pub fn into_str_in(self, arena: &mut Arena<'a>) -> Result<&'a str, JsonError> {
         if !self.has_escapes {
             return Ok(self.raw);
         }
-        let mut buf = ByteBuf::new_in(arena, self.raw.len())?;
+        let mut buf = ByteBuf::new_in(arena, self.unescaped_len)?;
         let _ = self.unescape_into(&mut buf)?;
         let slice = buf.into_slice();
         validate_utf8(slice).map_err(|_| JsonError::at(JsonErrorKind::InvalidUtf8, self.offset))
+    }
+}
+
+/// 256-level container kind and element-presence bitsets (zero heap).
+#[derive(Debug, Clone, Copy)]
+struct ContainerBits {
+    is_object: [u64; 4],
+    has_elem: [u64; 4],
+}
+
+impl ContainerBits {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            is_object: [0; 4],
+            has_elem: [0; 4],
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, depth: usize, is_obj: bool) {
+        let word = depth >> 6;
+        let mask = 1u64 << (depth & 63);
+        if let Some(w) = self.is_object.get_mut(word) {
+            if is_obj {
+                *w |= mask;
+            } else {
+                *w &= !mask;
+            }
+        }
+        if let Some(w) = self.has_elem.get_mut(word) {
+            *w &= !mask;
+        }
+    }
+
+    #[inline]
+    const fn is_object(&self, depth: usize) -> bool {
+        let word = depth >> 6;
+        let mask = 1u64 << (depth & 63);
+        if word < 4 {
+            #[allow(clippy::indexing_slicing)]
+            {
+                (self.is_object[word] & mask) != 0
+            }
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    const fn has_elem(&self, depth: usize) -> bool {
+        let word = depth >> 6;
+        let mask = 1u64 << (depth & 63);
+        if word < 4 {
+            #[allow(clippy::indexing_slicing)]
+            {
+                (self.has_elem[word] & mask) != 0
+            }
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn set_has_elem(&mut self, depth: usize) {
+        let word = depth >> 6;
+        let mask = 1u64 << (depth & 63);
+        if let Some(w) = self.has_elem.get_mut(word) {
+            *w |= mask;
+        }
     }
 }
 
@@ -179,6 +317,7 @@ pub struct JsonReader<'a> {
     pos: usize,
     depth: usize,
     max_depth: usize,
+    containers: ContainerBits,
 }
 
 impl<'a> JsonReader<'a> {
@@ -186,24 +325,28 @@ impl<'a> JsonReader<'a> {
     #[must_use]
     #[inline]
     pub const fn new(input: &'a [u8]) -> Self {
-        Self::with_max_depth(input, DEFAULT_MAX_DEPTH)
-    }
-
-    /// Creates a new `JsonReader` with an explicit nesting depth budget (clamped to `256`).
-    #[must_use]
-    #[inline]
-    pub const fn with_max_depth(input: &'a [u8], max_depth: usize) -> Self {
-        let cap = if max_depth > MAX_ALLOWED_DEPTH {
-            MAX_ALLOWED_DEPTH
-        } else {
-            max_depth
-        };
         Self {
             input,
             pos: 0,
             depth: 0,
-            max_depth: cap,
+            max_depth: DEFAULT_MAX_DEPTH,
+            containers: ContainerBits::new(),
         }
+    }
+
+    /// Creates a new `JsonReader` with an explicit nesting depth budget (`<= MAX_ALLOWED_DEPTH`).
+    #[inline]
+    pub const fn with_max_depth(input: &'a [u8], max_depth: usize) -> Result<Self, JsonError> {
+        if max_depth > MAX_ALLOWED_DEPTH {
+            return Err(JsonError::at(JsonErrorKind::MaxDepthExceeded, 0));
+        }
+        Ok(Self {
+            input,
+            pos: 0,
+            depth: 0,
+            max_depth,
+            containers: ContainerBits::new(),
+        })
     }
 
     /// Current byte cursor offset within the input.
@@ -246,11 +389,26 @@ impl<'a> JsonReader<'a> {
     pub fn read_null(&mut self) -> Result<(), JsonError> {
         self.skip_ws();
         let start = self.pos;
+        let Some(&first) = self.input.get(start) else {
+            return Err(JsonError::at(JsonErrorKind::UnexpectedEof, start));
+        };
+        if first != b'n' {
+            return Err(JsonError::at(JsonErrorKind::TypeMismatch, start));
+        }
         if self.input.get(start..start + 4) == Some(b"null".as_slice()) {
             self.pos += 4;
             Ok(())
+        } else if self
+            .input
+            .get(start..)
+            .is_some_and(|rem| b"null".starts_with(rem))
+        {
+            Err(JsonError::at(
+                JsonErrorKind::UnexpectedEof,
+                self.input.len(),
+            ))
         } else {
-            Err(JsonError::at(JsonErrorKind::TypeMismatch, start))
+            Err(JsonError::at(JsonErrorKind::UnexpectedByte, start))
         }
     }
 
@@ -258,14 +416,45 @@ impl<'a> JsonReader<'a> {
     pub fn read_bool(&mut self) -> Result<bool, JsonError> {
         self.skip_ws();
         let start = self.pos;
-        if self.input.get(start..start + 4) == Some(b"true".as_slice()) {
-            self.pos += 4;
-            Ok(true)
-        } else if self.input.get(start..start + 5) == Some(b"false".as_slice()) {
-            self.pos += 5;
-            Ok(false)
-        } else {
-            Err(JsonError::at(JsonErrorKind::TypeMismatch, start))
+        let Some(&first) = self.input.get(start) else {
+            return Err(JsonError::at(JsonErrorKind::UnexpectedEof, start));
+        };
+        match first {
+            b't' => {
+                if self.input.get(start..start + 4) == Some(b"true".as_slice()) {
+                    self.pos += 4;
+                    Ok(true)
+                } else if self
+                    .input
+                    .get(start..)
+                    .is_some_and(|rem| b"true".starts_with(rem))
+                {
+                    Err(JsonError::at(
+                        JsonErrorKind::UnexpectedEof,
+                        self.input.len(),
+                    ))
+                } else {
+                    Err(JsonError::at(JsonErrorKind::UnexpectedByte, start))
+                }
+            }
+            b'f' => {
+                if self.input.get(start..start + 5) == Some(b"false".as_slice()) {
+                    self.pos += 5;
+                    Ok(false)
+                } else if self
+                    .input
+                    .get(start..)
+                    .is_some_and(|rem| b"false".starts_with(rem))
+                {
+                    Err(JsonError::at(
+                        JsonErrorKind::UnexpectedEof,
+                        self.input.len(),
+                    ))
+                } else {
+                    Err(JsonError::at(JsonErrorKind::UnexpectedByte, start))
+                }
+            }
+            _ => Err(JsonError::at(JsonErrorKind::TypeMismatch, start)),
         }
     }
 
@@ -273,73 +462,30 @@ impl<'a> JsonReader<'a> {
     fn read_number_raw_bytes(&mut self) -> Result<&'a [u8], JsonError> {
         self.skip_ws();
         let start = self.pos;
-        let mut i = start;
-
-        // Optional leading minus (RFC 8259 forbids leading `+`).
-        if self.input.get(i).copied() == Some(b'-') {
-            i += 1;
-        }
-
-        // Integer part: `0` or `[1-9][0-9]*`
-        match self.input.get(i).copied() {
-            Some(b'0') => {
-                i += 1;
-                if matches!(self.input.get(i).copied(), Some(b'0'..=b'9')) {
-                    return Err(JsonError::at(JsonErrorKind::InvalidNumber, i));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                i += 1;
-                while matches!(self.input.get(i).copied(), Some(b'0'..=b'9')) {
-                    i += 1;
-                }
-            }
-            Some(_) => return Err(JsonError::at(JsonErrorKind::InvalidNumber, i)),
-            None => return Err(JsonError::at(JsonErrorKind::UnexpectedEof, i)),
-        }
-
-        // Optional fraction: `.` followed by `>= 1` digit
-        if self.input.get(i).copied() == Some(b'.') {
-            i += 1;
-            let frac_start = i;
-            while matches!(self.input.get(i).copied(), Some(b'0'..=b'9')) {
-                i += 1;
-            }
-            if i == frac_start {
-                return Err(JsonError::at(JsonErrorKind::InvalidNumber, i));
-            }
-        }
-
-        // Optional exponent: `e|E [+-]? [0-9]+`
-        if matches!(self.input.get(i).copied(), Some(b'e' | b'E')) {
-            i += 1;
-            if matches!(self.input.get(i).copied(), Some(b'+' | b'-')) {
-                i += 1;
-            }
-            let exp_start = i;
-            while matches!(self.input.get(i).copied(), Some(b'0'..=b'9')) {
-                i += 1;
-            }
-            if i == exp_start {
-                return Err(JsonError::at(JsonErrorKind::InvalidNumber, i));
-            }
-        }
-
-        let slice = self.input.get(start..i).unwrap_or(&[]);
-        self.pos = i;
+        let end = scan_json_number_bytes(self.input, start)?;
+        let slice = self.input.get(start..end).unwrap_or(&[]);
+        self.pos = end;
         Ok(slice)
     }
 
     /// Validates and consumes a strict RFC 8259 JSON number, returning its raw ASCII slice.
     pub fn read_number_raw(&mut self) -> Result<&'a str, JsonError> {
+        self.skip_ws();
         let start = self.pos;
         let slice = self.read_number_raw_bytes()?;
         core::str::from_utf8(slice).map_err(|_| JsonError::at(JsonErrorKind::InvalidUtf8, start))
     }
 
+    /// Validates and consumes a strict RFC 8259 JSON number as a [`JsonNumber`].
+    #[inline]
+    pub fn read_number(&mut self) -> Result<JsonNumber<'a>, JsonError> {
+        self.read_number_raw().map(JsonNumber)
+    }
+
     /// Parses a JSON integer into `i64`.
     #[inline]
     pub fn read_i64(&mut self) -> Result<i64, JsonError> {
+        self.skip_ws();
         let start = self.pos;
         let raw = self.read_number_raw_bytes()?;
         parse_i64_ascii(raw)
@@ -360,11 +506,10 @@ impl<'a> JsonReader<'a> {
                 self.pos = start + 1;
                 return Ok(0);
             }
-            return Err(JsonError::at(JsonErrorKind::InvalidNumber, start));
-        }
-        if first.is_ascii_digit() {
+        } else if first.is_ascii_digit() {
             let mut acc = u64::from(first - b'0');
             let mut i = start + 1;
+            let mut fast_ok = true;
             while let Some(&b) = self.input.get(i) {
                 let d = b.wrapping_sub(b'0');
                 if d <= 9 {
@@ -372,25 +517,36 @@ impl<'a> JsonReader<'a> {
                         .checked_mul(10)
                         .and_then(|v| v.checked_add(u64::from(d)))
                     else {
-                        return Err(JsonError::at(JsonErrorKind::InvalidNumber, start));
+                        fast_ok = false;
+                        break;
                     };
                     acc = next_acc;
                     i += 1;
                 } else if matches!(b, b'.' | b'e' | b'E') {
-                    return Err(JsonError::at(JsonErrorKind::InvalidNumber, i));
+                    fast_ok = false;
+                    break;
                 } else {
                     break;
                 }
             }
-            self.pos = i;
-            return Ok(acc);
+            if fast_ok {
+                self.pos = i;
+                return Ok(acc);
+            }
         }
-        Err(JsonError::at(JsonErrorKind::InvalidNumber, start))
+        // Fallback: validate exact number grammar and match `read_i64` error span/cursor.
+        let raw = self.read_number_raw_bytes()?;
+        Err(JsonError::span(
+            JsonErrorKind::InvalidNumber,
+            start,
+            raw.len(),
+        ))
     }
 
     /// Parses a JSON number into an exact IEEE-754 `f64` (Eisel-Lemire + exact fallback).
     #[inline]
     pub fn read_f64(&mut self) -> Result<f64, JsonError> {
+        self.skip_ws();
         let start = self.pos;
         let raw = self.read_number_raw_bytes()?;
         let val = parse_f64(raw)
@@ -428,7 +584,6 @@ impl<'a> JsonReader<'a> {
             let b = self.input[i];
             if b == b'"' {
                 let raw_bytes = &self.input[content_start..i];
-                // All bytes were strictly `< 0x80` (`>= 0x20`), so UTF-8 validation is trivial.
                 let raw_str = core::str::from_utf8(raw_bytes)
                     .map_err(|_| JsonError::at(JsonErrorKind::InvalidUtf8, content_start))?;
                 self.pos = i + 1;
@@ -436,6 +591,7 @@ impl<'a> JsonReader<'a> {
                     raw: raw_str,
                     has_escapes: false,
                     offset: content_start,
+                    unescaped_len: raw_str.len(),
                 });
             }
             if b < 0x20 {
@@ -475,29 +631,25 @@ impl<'a> JsonReader<'a> {
                 let raw_str = validate_utf8(raw_bytes).map_err(|e| {
                     JsonError::at(JsonErrorKind::InvalidUtf8, content_start + e.valid_up_to)
                 })?;
-                if has_escapes {
-                    validate_json_escapes(raw_bytes, content_start)?;
-                }
+                let unescaped_len = if has_escapes {
+                    validate_json_escapes(raw_bytes, content_start)?
+                } else {
+                    raw_str.len()
+                };
                 self.pos = i + 1;
                 return Ok(JsonRawStr {
                     raw: raw_str,
                     has_escapes,
                     offset: content_start,
+                    unescaped_len,
                 });
             }
             if b == b'\\' {
                 has_escapes = true;
-                let Some(&esc) = self.input.get(i + 1) else {
+                if self.input.get(i + 1).is_none() {
                     return Err(JsonError::at(JsonErrorKind::UnexpectedEof, i + 1));
-                };
-                if esc == b'u' {
-                    if i + 6 > self.input.len() {
-                        return Err(JsonError::at(JsonErrorKind::InvalidEscape, i));
-                    }
-                    i += 6;
-                } else {
-                    i += 2;
                 }
+                i += 2;
             } else {
                 return Err(JsonError::at(JsonErrorKind::ControlCharInString, i));
             }
@@ -527,20 +679,17 @@ impl<'a> JsonReader<'a> {
         if self.depth >= self.max_depth {
             return Err(JsonError::at(JsonErrorKind::MaxDepthExceeded, pos));
         }
+        self.containers.push(self.depth, true);
         self.depth += 1;
         self.pos += 1;
         Ok(())
     }
 
     /// Advances to the next object key (`Some(key)`) or consumes `}` (`None`).
-    ///
-    /// Pass `first = true` on the first call after [`Self::begin_object`]; this method updates
-    /// `*first = false` and enforces `,` separators and `:` after each key.
-    pub fn next_object_key(
-        &mut self,
-        first: &mut bool,
-    ) -> Result<Option<JsonRawStr<'a>>, JsonError> {
-        invariant!(self.depth > 0);
+    pub fn next_object_key(&mut self) -> Result<Option<JsonRawStr<'a>>, JsonError> {
+        if self.depth == 0 || !self.containers.is_object(self.depth - 1) {
+            return Err(JsonError::at(JsonErrorKind::TypeMismatch, self.pos));
+        }
         self.skip_ws();
         let pos = self.pos;
         let Some(&b) = self.input.get(pos) else {
@@ -551,9 +700,8 @@ impl<'a> JsonReader<'a> {
             self.depth -= 1;
             return Ok(None);
         }
-        if *first {
-            *first = false;
-        } else {
+        let top = self.depth - 1;
+        if self.containers.has_elem(top) {
             if b != b',' {
                 return Err(JsonError::at(JsonErrorKind::UnexpectedByte, pos));
             }
@@ -577,6 +725,7 @@ impl<'a> JsonReader<'a> {
             ));
         }
         self.pos += 1;
+        self.containers.set_has_elem(top);
         Ok(Some(key))
     }
 
@@ -597,14 +746,17 @@ impl<'a> JsonReader<'a> {
         if self.depth >= self.max_depth {
             return Err(JsonError::at(JsonErrorKind::MaxDepthExceeded, pos));
         }
+        self.containers.push(self.depth, false);
         self.depth += 1;
         self.pos += 1;
         Ok(())
     }
 
     /// Advances to the next array element (`true`) or consumes `]` (`false`).
-    pub fn next_array_item(&mut self, first: &mut bool) -> Result<bool, JsonError> {
-        invariant!(self.depth > 0);
+    pub fn next_array_item(&mut self) -> Result<bool, JsonError> {
+        if self.depth == 0 || self.containers.is_object(self.depth - 1) {
+            return Err(JsonError::at(JsonErrorKind::TypeMismatch, self.pos));
+        }
         self.skip_ws();
         let pos = self.pos;
         let Some(&b) = self.input.get(pos) else {
@@ -615,9 +767,8 @@ impl<'a> JsonReader<'a> {
             self.depth -= 1;
             return Ok(false);
         }
-        if *first {
-            *first = false;
-        } else {
+        let top = self.depth - 1;
+        if self.containers.has_elem(top) {
             if b != b',' {
                 return Err(JsonError::at(JsonErrorKind::UnexpectedByte, pos));
             }
@@ -628,6 +779,7 @@ impl<'a> JsonReader<'a> {
                 return Err(JsonError::at(JsonErrorKind::UnexpectedByte, self.pos));
             }
         }
+        self.containers.set_has_elem(top);
         Ok(true)
     }
 
@@ -649,16 +801,14 @@ impl<'a> JsonReader<'a> {
             }
             JsonKind::Array => {
                 self.begin_array()?;
-                let mut first = true;
-                while self.next_array_item(&mut first)? {
+                while self.next_array_item()? {
                     self.skip_value()?;
                 }
                 Ok(())
             }
             JsonKind::Object => {
                 self.begin_object()?;
-                let mut first = true;
-                while self.next_object_key(&mut first)?.is_some() {
+                while self.next_object_key()?.is_some() {
                     self.skip_value()?;
                 }
                 Ok(())
@@ -666,15 +816,73 @@ impl<'a> JsonReader<'a> {
         }
     }
 
-    /// Verifies that only trailing whitespace remains after the root JSON value.
+    /// Verifies all containers are closed and only trailing whitespace remains.
     pub fn finish(&mut self) -> Result<(), JsonError> {
         self.skip_ws();
+        if self.depth != 0 {
+            return Err(JsonError::at(JsonErrorKind::UnexpectedEof, self.pos));
+        }
         if self.pos != self.input.len() {
             return Err(JsonError::at(JsonErrorKind::TrailingCharacters, self.pos));
         }
-        invariant!(self.depth == 0);
         Ok(())
     }
+}
+
+fn scan_json_number_bytes(input: &[u8], start: usize) -> Result<usize, JsonError> {
+    let mut i = start;
+
+    // Optional leading minus (RFC 8259 forbids leading `+`).
+    if input.get(i).copied() == Some(b'-') {
+        i += 1;
+    }
+
+    // Integer part: `0` or `[1-9][0-9]*`
+    match input.get(i).copied() {
+        Some(b'0') => {
+            i += 1;
+            if matches!(input.get(i).copied(), Some(b'0'..=b'9')) {
+                return Err(JsonError::at(JsonErrorKind::InvalidNumber, i));
+            }
+        }
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while matches!(input.get(i).copied(), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        Some(_) => return Err(JsonError::at(JsonErrorKind::InvalidNumber, i)),
+        None => return Err(JsonError::at(JsonErrorKind::UnexpectedEof, i)),
+    }
+
+    // Optional fraction: `.` followed by `>= 1` digit
+    if input.get(i).copied() == Some(b'.') {
+        i += 1;
+        let frac_start = i;
+        while matches!(input.get(i).copied(), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+        if i == frac_start {
+            return Err(JsonError::at(JsonErrorKind::InvalidNumber, i));
+        }
+    }
+
+    // Optional exponent: `e|E [+-]? [0-9]+`
+    if matches!(input.get(i).copied(), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(input.get(i).copied(), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while matches!(input.get(i).copied(), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+        if i == exp_start {
+            return Err(JsonError::at(JsonErrorKind::InvalidNumber, i));
+        }
+    }
+
+    Ok(i)
 }
 
 #[inline]
@@ -704,11 +912,13 @@ const fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-fn validate_json_escapes(raw: &[u8], base_off: usize) -> Result<(), JsonError> {
+fn validate_json_escapes(raw: &[u8], base_off: usize) -> Result<usize, JsonError> {
     let mut i = 0usize;
+    let mut out_len = 0usize;
     while i < raw.len() {
         let b = raw.get(i).copied().unwrap_or(0);
         if b != b'\\' {
+            out_len += 1;
             i += 1;
             continue;
         }
@@ -717,6 +927,7 @@ fn validate_json_escapes(raw: &[u8], base_off: usize) -> Result<(), JsonError> {
         };
         match esc {
             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                out_len += 1;
                 i += 2;
             }
             b'u' => {
@@ -732,11 +943,18 @@ fn validate_json_escapes(raw: &[u8], base_off: usize) -> Result<(), JsonError> {
                         return Err(JsonError::at(JsonErrorKind::InvalidSurrogate, base_off + i));
                     }
                     i += 6;
+                    out_len += 4;
                 } else if (0xDC00..=0xDFFF).contains(&code) {
                     return Err(JsonError::at(
                         JsonErrorKind::InvalidSurrogate,
                         base_off + i - 6,
                     ));
+                } else if code <= 0x007F {
+                    out_len += 1;
+                } else if code <= 0x07FF {
+                    out_len += 2;
+                } else {
+                    out_len += 3;
                 }
             }
             _ => {
@@ -744,7 +962,7 @@ fn validate_json_escapes(raw: &[u8], base_off: usize) -> Result<(), JsonError> {
             }
         }
     }
-    Ok(())
+    Ok(out_len)
 }
 
 fn parse_u_escape(raw: &[u8], slash_idx: usize, base_off: usize) -> Result<u16, JsonError> {
@@ -768,6 +986,87 @@ fn parse_u_escape(raw: &[u8], slash_idx: usize, base_off: usize) -> Result<u16, 
         .ok_or_else(|| JsonError::at(JsonErrorKind::InvalidEscape, base_off + slash_idx))
 }
 
+fn eq_escaped_str(raw: &[u8], target: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < raw.len() {
+        let Some(&b) = raw.get(i) else {
+            return false;
+        };
+        if b != b'\\' {
+            let run_start = i;
+            i += 1;
+            while i < raw.len() && raw.get(i).copied() != Some(b'\\') {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if raw.get(run_start..i) != target.get(j..j + run_len) {
+                return false;
+            }
+            j += run_len;
+            continue;
+        }
+        let Some(&esc) = raw.get(i + 1) else {
+            return false;
+        };
+        let simple = match esc {
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            b'/' => Some(b'/'),
+            b'b' => Some(0x08),
+            b'f' => Some(0x0C),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            _ => None,
+        };
+        if let Some(ch) = simple {
+            if target.get(j).copied() != Some(ch) {
+                return false;
+            }
+            i += 2;
+            j += 1;
+            continue;
+        }
+        if esc != b'u' {
+            return false;
+        }
+        let Ok(code) = parse_u_escape(raw, i, 0) else {
+            return false;
+        };
+        i += 6;
+        let scalar = if (0xD800..=0xDBFF).contains(&code) {
+            if raw.get(i..i + 2) != Some(b"\\u".as_slice()) {
+                return false;
+            }
+            let Ok(lo) = parse_u_escape(raw, i, 0) else {
+                return false;
+            };
+            if !(0xDC00..=0xDFFF).contains(&lo) {
+                return false;
+            }
+            i += 6;
+            let cp = 0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(lo) - 0xDC00);
+            let Some(ch) = char::from_u32(cp) else {
+                return false;
+            };
+            ch
+        } else {
+            let Some(ch) = char::from_u32(u32::from(code)) else {
+                return false;
+            };
+            ch
+        };
+        let mut enc = [0u8; 4];
+        let s = scalar.encode_utf8(&mut enc).as_bytes();
+        if target.get(j..j + s.len()) != Some(s) {
+            return false;
+        }
+        j += s.len();
+    }
+    j == target.len()
+}
+
 fn unescape_json_bytes(
     raw: &[u8],
     base_off: usize,
@@ -776,11 +1075,20 @@ fn unescape_json_bytes(
     let start_len = out.len();
     let mut i = 0usize;
     while i < raw.len() {
-        let b = raw.get(i).copied().unwrap_or(0);
+        let Some(&b) = raw.get(i) else {
+            break;
+        };
         if b != b'\\' {
-            out.put_u8(b)
-                .map_err(|_| JsonError::at(JsonErrorKind::Capacity, base_off + i))?;
+            let run_start = i;
             i += 1;
+            while i < raw.len() && raw.get(i).copied() != Some(b'\\') {
+                i += 1;
+            }
+            if let Some(run) = raw.get(run_start..i) {
+                let _ = out
+                    .put_slice(run)
+                    .map_err(|_| JsonError::at(JsonErrorKind::Capacity, base_off + run_start))?;
+            }
             continue;
         }
         let esc = raw
@@ -861,71 +1169,150 @@ fn unescape_json_bytes(
 pub struct JsonWriter<'a, 'b> {
     out: &'b mut ByteBuf<'a>,
     depth: usize,
-    needs_comma: [bool; 64],
-    expect_value_after_key: bool,
+    max_depth: usize,
+    containers: ContainerBits,
+    expect_value: bool,
+    root_done: bool,
 }
 
 impl<'a, 'b> JsonWriter<'a, 'b> {
-    /// Creates a compact JSON writer targeting `out`.
+    /// Creates a compact JSON writer targeting `out` with [`MAX_ALLOWED_DEPTH`] (`256`).
     #[must_use]
     #[inline]
     pub const fn new(out: &'b mut ByteBuf<'a>) -> Self {
         Self {
             out,
             depth: 0,
-            needs_comma: [false; 64],
-            expect_value_after_key: false,
+            max_depth: MAX_ALLOWED_DEPTH,
+            containers: ContainerBits::new(),
+            expect_value: false,
+            root_done: false,
+        }
+    }
+
+    /// Creates a compact JSON writer with an explicit nesting depth budget (`<= MAX_ALLOWED_DEPTH`).
+    #[inline]
+    pub const fn with_max_depth(
+        out: &'b mut ByteBuf<'a>,
+        max_depth: usize,
+    ) -> Result<Self, JsonError> {
+        if max_depth > MAX_ALLOWED_DEPTH {
+            return Err(JsonError::at(JsonErrorKind::MaxDepthExceeded, 0));
+        }
+        Ok(Self {
+            out,
+            depth: 0,
+            max_depth,
+            containers: ContainerBits::new(),
+            expect_value: false,
+            root_done: false,
+        })
+    }
+
+    #[inline]
+    const fn check_value_slot(&self) -> Result<bool, JsonError> {
+        if self.depth == 0 {
+            if self.root_done {
+                return Err(JsonError::at(JsonErrorKind::InvalidWriterState, 0));
+            }
+            return Ok(false);
+        }
+        let top = self.depth - 1;
+        if self.containers.is_object(top) {
+            if !self.expect_value {
+                return Err(JsonError::at(JsonErrorKind::InvalidWriterState, 0));
+            }
+            Ok(false)
+        } else {
+            Ok(self.containers.has_elem(top))
         }
     }
 
     #[inline]
-    fn before_value(&mut self) -> Result<(), JsonError> {
-        if self.expect_value_after_key {
-            self.expect_value_after_key = false;
-            return Ok(());
+    fn commit_value_slot(&mut self) {
+        if self.depth == 0 {
+            self.root_done = true;
+        } else if self.containers.is_object(self.depth - 1) {
+            self.expect_value = false;
+        } else {
+            self.containers.set_has_elem(self.depth - 1);
         }
-        if self.depth > 0
-            && let Some(slot) = self.needs_comma.get_mut(self.depth - 1)
-        {
-            if *slot {
-                self.out.put_u8(b',')?;
-            } else {
-                *slot = true;
-            }
+    }
+
+    #[inline]
+    fn write_value<F>(&mut self, emit: F) -> Result<(), JsonError>
+    where
+        F: FnOnce(&mut ByteBuf<'a>) -> Result<(), JsonError>,
+    {
+        let need_comma = self.check_value_slot()?;
+        let saved = self.out.len();
+        if need_comma && self.out.put_u8(b',').is_err() {
+            self.out.truncate(saved);
+            return Err(JsonError::at(JsonErrorKind::Capacity, 0));
         }
+        if let Err(err) = emit(self.out) {
+            self.out.truncate(saved);
+            return Err(err);
+        }
+        self.commit_value_slot();
+        Ok(())
+    }
+
+    #[inline]
+    fn begin_container(&mut self, is_obj: bool, open: u8) -> Result<(), JsonError> {
+        let need_comma = self.check_value_slot()?;
+        if self.depth >= self.max_depth {
+            return Err(JsonError::at(JsonErrorKind::MaxDepthExceeded, 0));
+        }
+        let saved = self.out.len();
+        if need_comma && self.out.put_u8(b',').is_err() {
+            self.out.truncate(saved);
+            return Err(JsonError::at(JsonErrorKind::Capacity, 0));
+        }
+        if self.out.put_u8(open).is_err() {
+            self.out.truncate(saved);
+            return Err(JsonError::at(JsonErrorKind::Capacity, 0));
+        }
+        self.commit_value_slot();
+        self.containers.push(self.depth, is_obj);
+        self.depth += 1;
         Ok(())
     }
 
     /// Writes `null`.
     #[inline]
     pub fn write_null(&mut self) -> Result<(), JsonError> {
-        self.before_value()?;
-        let _ = self.out.put_slice(b"null")?;
-        Ok(())
+        self.write_value(|out| {
+            let _ = out.put_slice(b"null")?;
+            Ok(())
+        })
     }
 
     /// Writes `true` or `false`.
     #[inline]
     pub fn write_bool(&mut self, v: bool) -> Result<(), JsonError> {
-        self.before_value()?;
-        let _ = self.out.put_slice(if v { b"true" } else { b"false" })?;
-        Ok(())
+        self.write_value(|out| {
+            let _ = out.put_slice(if v { b"true" } else { b"false" })?;
+            Ok(())
+        })
     }
 
     /// Writes a signed integer `i64`.
     #[inline]
     pub fn write_i64(&mut self, v: i64) -> Result<(), JsonError> {
-        self.before_value()?;
-        let _ = self.out.put_dec_i64(v)?;
-        Ok(())
+        self.write_value(|out| {
+            let _ = out.put_dec_i64(v)?;
+            Ok(())
+        })
     }
 
     /// Writes an unsigned integer `u64`.
     #[inline]
     pub fn write_u64(&mut self, v: u64) -> Result<(), JsonError> {
-        self.before_value()?;
-        let _ = self.out.put_dec_u64(v)?;
-        Ok(())
+        self.write_value(|out| {
+            let _ = out.put_dec_u64(v)?;
+            Ok(())
+        })
     }
 
     /// Writes a finite `f64` using Ryu shortest round-trip formatting.
@@ -935,88 +1322,103 @@ impl<'a, 'b> JsonWriter<'a, 'b> {
         if !v.is_finite() {
             return Err(JsonError::at(JsonErrorKind::NonFiniteFloat, 0));
         }
-        self.before_value()?;
-        format_f64(self.out, v)?;
-        Ok(())
+        self.write_value(|out| {
+            format_f64(out, v)?;
+            Ok(())
+        })
     }
 
-    /// Writes a raw pre-validated JSON number slice (used by DOM serialization).
+    /// Writes a pre-validated [`JsonNumber`] token.
     #[inline]
-    pub fn write_raw_number(&mut self, raw: &str) -> Result<(), JsonError> {
-        self.before_value()?;
-        let _ = self.out.put_slice(raw.as_bytes())?;
-        Ok(())
+    pub fn write_raw_number(&mut self, num: JsonNumber<'_>) -> Result<(), JsonError> {
+        self.write_value(|out| {
+            let _ = out.put_slice(num.as_str().as_bytes())?;
+            Ok(())
+        })
+    }
+
+    /// Writes a pre-validated raw JSON string token without re-escaping.
+    #[inline]
+    pub fn write_raw_str(&mut self, s: JsonRawStr<'_>) -> Result<(), JsonError> {
+        self.write_value(|out| {
+            out.put_u8(b'"')?;
+            let _ = out.put_slice(s.raw().as_bytes())?;
+            out.put_u8(b'"')?;
+            Ok(())
+        })
     }
 
     /// Writes an escaped JSON string value.
     #[inline]
     pub fn write_str(&mut self, s: &str) -> Result<(), JsonError> {
-        self.before_value()?;
-        write_escaped_str(self.out, s)
+        self.write_value(|out| write_escaped_str(out, s))
     }
 
     /// Begins a JSON object `{`.
     #[inline]
     pub fn begin_object(&mut self) -> Result<(), JsonError> {
-        self.before_value()?;
-        if self.depth >= self.needs_comma.len() {
-            return Err(JsonError::at(JsonErrorKind::MaxDepthExceeded, 0));
-        }
-        self.out.put_u8(b'{')?;
-        if let Some(slot) = self.needs_comma.get_mut(self.depth) {
-            *slot = false;
-        }
-        self.depth += 1;
-        Ok(())
+        self.begin_container(true, b'{')
     }
 
     /// Writes an object member key followed by `:`.
     #[inline]
     pub fn key(&mut self, name: &str) -> Result<(), JsonError> {
-        invariant!(self.depth > 0 && !self.expect_value_after_key);
-        if let Some(slot) = self.needs_comma.get_mut(self.depth - 1) {
-            if *slot {
-                self.out.put_u8(b',')?;
-            } else {
-                *slot = true;
-            }
+        if self.depth == 0 || !self.containers.is_object(self.depth - 1) || self.expect_value {
+            return Err(JsonError::at(JsonErrorKind::InvalidWriterState, 0));
         }
-        write_escaped_str(self.out, name)?;
-        self.out.put_u8(b':')?;
-        self.expect_value_after_key = true;
+        let top = self.depth - 1;
+        let saved = self.out.len();
+        if self.containers.has_elem(top) && self.out.put_u8(b',').is_err() {
+            self.out.truncate(saved);
+            return Err(JsonError::at(JsonErrorKind::Capacity, 0));
+        }
+        if let Err(err) = write_escaped_str(self.out, name) {
+            self.out.truncate(saved);
+            return Err(err);
+        }
+        if self.out.put_u8(b':').is_err() {
+            self.out.truncate(saved);
+            return Err(JsonError::at(JsonErrorKind::Capacity, 0));
+        }
+        self.containers.set_has_elem(top);
+        self.expect_value = true;
         Ok(())
     }
 
     /// Ends the current JSON object `}`.
     #[inline]
     pub fn end_object(&mut self) -> Result<(), JsonError> {
-        invariant!(self.depth > 0 && !self.expect_value_after_key);
-        self.depth -= 1;
+        if self.depth == 0 || !self.containers.is_object(self.depth - 1) || self.expect_value {
+            return Err(JsonError::at(JsonErrorKind::InvalidWriterState, 0));
+        }
         self.out.put_u8(b'}')?;
+        self.depth -= 1;
         Ok(())
     }
 
     /// Begins a JSON array `[`.
     #[inline]
     pub fn begin_array(&mut self) -> Result<(), JsonError> {
-        self.before_value()?;
-        if self.depth >= self.needs_comma.len() {
-            return Err(JsonError::at(JsonErrorKind::MaxDepthExceeded, 0));
-        }
-        self.out.put_u8(b'[')?;
-        if let Some(slot) = self.needs_comma.get_mut(self.depth) {
-            *slot = false;
-        }
-        self.depth += 1;
-        Ok(())
+        self.begin_container(false, b'[')
     }
 
     /// Ends the current JSON array `]`.
     #[inline]
     pub fn end_array(&mut self) -> Result<(), JsonError> {
-        invariant!(self.depth > 0 && !self.expect_value_after_key);
-        self.depth -= 1;
+        if self.depth == 0 || self.containers.is_object(self.depth - 1) || self.expect_value {
+            return Err(JsonError::at(JsonErrorKind::InvalidWriterState, 0));
+        }
         self.out.put_u8(b']')?;
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// Verifies that one complete root JSON value was written with all containers closed.
+    #[inline]
+    pub const fn finish(&self) -> Result<(), JsonError> {
+        if self.depth != 0 || !self.root_done || self.expect_value {
+            return Err(JsonError::at(JsonErrorKind::InvalidWriterState, 0));
+        }
         Ok(())
     }
 
@@ -1028,19 +1430,16 @@ impl<'a, 'b> JsonWriter<'a, 'b> {
     }
 }
 
+#[allow(clippy::indexing_slicing)]
 fn write_escaped_str(out: &mut ByteBuf<'_>, s: &str) -> Result<(), JsonError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.put_u8(b'"')?;
     let bytes = s.as_bytes();
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes.get(i).copied().unwrap_or(0);
+    for (i, &b) in bytes.iter().enumerate() {
         if b == b'"' || b == b'\\' || b < 0x20 {
-            if i > start
-                && let Some(run) = bytes.get(start..i)
-            {
-                let _ = out.put_slice(run)?;
+            if i > start {
+                let _ = out.put_slice(&bytes[start..i])?;
             }
             match b {
                 b'"' => {
@@ -1065,19 +1464,16 @@ fn write_escaped_str(out: &mut ByteBuf<'_>, s: &str) -> Result<(), JsonError> {
                     let _ = out.put_slice(b"\\t")?;
                 }
                 ctrl => {
-                    let hi = HEX.get((ctrl >> 4) as usize).copied().unwrap_or(b'0');
-                    let lo = HEX.get((ctrl & 0x0F) as usize).copied().unwrap_or(b'0');
+                    let hi = HEX[(ctrl >> 4) as usize];
+                    let lo = HEX[(ctrl & 0x0F) as usize];
                     let _ = out.put_slice(&[b'\\', b'u', b'0', b'0', hi, lo])?;
                 }
             }
             start = i + 1;
         }
-        i += 1;
     }
-    if start < bytes.len()
-        && let Some(tail) = bytes.get(start..)
-    {
-        let _ = out.put_slice(tail)?;
+    if start < bytes.len() {
+        let _ = out.put_slice(&bytes[start..])?;
     }
     out.put_u8(b'"')?;
     Ok(())
@@ -1087,12 +1483,23 @@ fn write_escaped_str(out: &mut ByteBuf<'_>, s: &str) -> Result<(), JsonError> {
 // Layer B: Caller-Arena DOM (`JsonValue<'a>`)
 // =============================================================================
 
+/// Policy for handling duplicate keys in JSON objects during DOM parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DuplicateKeyPolicy {
+    /// Reject duplicate object keys with [`JsonErrorKind::DuplicateKey`].
+    Reject,
+    /// Overwrite the earlier entry with the later value in place.
+    LastWins,
+    /// Preserve every `(key, value)` entry in wire order.
+    KeepAll,
+}
+
 /// Thin `Arena`-backed JSON DOM node (`24` bytes on 64-bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonValue<'a> {
     Null,
     Bool(bool),
-    Number(&'a str),
+    Number(JsonNumber<'a>),
     Str(&'a str),
     Array(&'a [Self]),
     Object(&'a [(&'a str, Self)]),
@@ -1127,7 +1534,7 @@ impl<'a> JsonValue<'a> {
 
     #[must_use]
     #[inline]
-    pub const fn as_number_str(self) -> Option<&'a str> {
+    pub const fn as_number(self) -> Option<JsonNumber<'a>> {
         match self {
             Self::Number(n) => Some(n),
             _ => None,
@@ -1136,23 +1543,29 @@ impl<'a> JsonValue<'a> {
 
     #[must_use]
     #[inline]
+    pub const fn as_number_str(self) -> Option<&'a str> {
+        match self {
+            Self::Number(n) => Some(n.as_str()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
     pub fn as_i64(self) -> Option<i64> {
-        let s = self.as_number_str()?;
-        parse_i64_ascii(s.as_bytes()).ok()
+        self.as_number()?.as_i64()
     }
 
     #[must_use]
     #[inline]
     pub fn as_u64(self) -> Option<u64> {
-        let s = self.as_number_str()?;
-        parse_u64_ascii(s.as_bytes()).ok()
+        self.as_number()?.as_u64()
     }
 
     #[must_use]
     #[inline]
     pub fn as_f64(self) -> Option<f64> {
-        let s = self.as_number_str()?;
-        parse_f64(s.as_bytes()).ok()
+        self.as_number()?.as_f64()
     }
 
     #[must_use]
@@ -1197,7 +1610,7 @@ impl<'a> JsonValue<'a> {
         match self {
             Self::Null => writer.write_null(),
             Self::Bool(b) => writer.write_bool(b),
-            Self::Number(raw) => writer.write_raw_number(raw),
+            Self::Number(num) => writer.write_raw_number(num),
             Self::Str(s) => writer.write_str(s),
             Self::Array(items) => {
                 writer.begin_array()?;
@@ -1218,7 +1631,8 @@ impl<'a> JsonValue<'a> {
     }
 }
 
-/// Parses a complete RFC 8259 JSON document into a dense [`JsonValue`] DOM inside `arena`.
+/// Parses a complete RFC 8259 JSON document into a dense [`JsonValue`] DOM inside `arena`,
+/// rejecting duplicate object keys with [`JsonErrorKind::DuplicateKey`].
 ///
 /// Uses `scratch` for temporary container staging during recursive parsing; on return, `arena`
 /// contains only the final compact DOM slices and unescaped strings.
@@ -1228,8 +1642,20 @@ pub fn parse_value_in<'a>(
     input: &'a [u8],
     max_depth: usize,
 ) -> Result<JsonValue<'a>, JsonError> {
-    let mut reader = JsonReader::with_max_depth(input, max_depth);
-    let val = parse_dom_node(&mut reader, arena, scratch)?;
+    parse_value_in_with_policy(arena, scratch, input, max_depth, DuplicateKeyPolicy::Reject)
+}
+
+/// Parses a complete RFC 8259 JSON document into a dense [`JsonValue`] DOM inside `arena`
+/// using an explicit [`DuplicateKeyPolicy`].
+pub fn parse_value_in_with_policy<'a>(
+    arena: &mut Arena<'a>,
+    scratch: &mut Arena<'_>,
+    input: &'a [u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+) -> Result<JsonValue<'a>, JsonError> {
+    let mut reader = JsonReader::with_max_depth(input, max_depth)?;
+    let val = parse_dom_node(&mut reader, arena, scratch, dup_policy)?;
     reader.finish()?;
     Ok(val)
 }
@@ -1251,6 +1677,7 @@ fn parse_dom_node<'a>(
     reader: &mut JsonReader<'a>,
     arena: &mut Arena<'a>,
     scratch: &mut Arena<'_>,
+    dup_policy: DuplicateKeyPolicy,
 ) -> Result<JsonValue<'a>, JsonError> {
     match reader.peek_kind()? {
         JsonKind::Null => {
@@ -1258,13 +1685,13 @@ fn parse_dom_node<'a>(
             Ok(JsonValue::Null)
         }
         JsonKind::Bool => Ok(JsonValue::Bool(reader.read_bool()?)),
-        JsonKind::Number => Ok(JsonValue::Number(reader.read_number_raw()?)),
+        JsonKind::Number => Ok(JsonValue::Number(reader.read_number()?)),
         JsonKind::String => {
             let raw = reader.read_raw_str()?;
             Ok(JsonValue::Str(raw.into_str_in(arena)?))
         }
-        JsonKind::Array => parse_dom_array(reader, arena, scratch),
-        JsonKind::Object => parse_dom_object(reader, arena, scratch),
+        JsonKind::Array => parse_dom_array(reader, arena, scratch, dup_policy),
+        JsonKind::Object => parse_dom_object(reader, arena, scratch, dup_policy),
     }
 }
 
@@ -1272,23 +1699,23 @@ fn parse_dom_array<'a>(
     reader: &mut JsonReader<'a>,
     arena: &mut Arena<'a>,
     scratch: &mut Arena<'_>,
+    dup_policy: DuplicateKeyPolicy,
 ) -> Result<JsonValue<'a>, JsonError> {
     reader.begin_array()?;
-    let mut inline: InlineVec<JsonValue<'a>, 16> = InlineVec::new();
-    let mut first = true;
+    let mut inline: InlineVec<JsonValue<'a>, 4> = InlineVec::new();
     let mut spilled = false;
     let mut spill_list: Option<&mut [JsonValue<'a>]> = None;
     let mut spill_len = 0usize;
 
     let mut sc = scratch.checkpoint();
-    while reader.next_array_item(&mut first)? {
-        let elem = parse_dom_node(reader, arena, &mut sc)?;
+    while reader.next_array_item()? {
+        let elem = parse_dom_node(reader, arena, &mut sc, dup_policy)?;
         if !spilled {
             if inline.try_push(elem).is_ok() {
                 continue;
             }
             spilled = true;
-            let buf = sc.alloc_copied(64, JsonValue::Null)?;
+            let buf = sc.alloc_copied(16, JsonValue::Null)?;
             if let Some(dst) = buf.get_mut(..inline.len()) {
                 dst.copy_from_slice(inline.as_slice());
             }
@@ -1332,25 +1759,65 @@ fn parse_dom_object<'a>(
     reader: &mut JsonReader<'a>,
     arena: &mut Arena<'a>,
     scratch: &mut Arena<'_>,
+    dup_policy: DuplicateKeyPolicy,
 ) -> Result<JsonValue<'a>, JsonError> {
     reader.begin_object()?;
-    let mut inline: InlineVec<(&'a str, JsonValue<'a>), 16> = InlineVec::new();
-    let mut first = true;
+    let mut inline: InlineVec<(&'a str, JsonValue<'a>), 4> = InlineVec::new();
     let mut spilled = false;
     let mut spill_list: Option<&mut [(&'a str, JsonValue<'a>)]> = None;
     let mut spill_len = 0usize;
 
     let mut sc = scratch.checkpoint();
-    while let Some(raw_key) = reader.next_object_key(&mut first)? {
+    while let Some(raw_key) = reader.next_object_key()? {
+        match dup_policy {
+            DuplicateKeyPolicy::Reject => {
+                let existing = if spilled {
+                    spill_list
+                        .as_deref()
+                        .and_then(|b| b.get(..spill_len))
+                        .unwrap_or(&[])
+                } else {
+                    inline.as_slice()
+                };
+                if existing.iter().any(|&(k, _)| raw_key.eq_str(k)) {
+                    return Err(JsonError::at(JsonErrorKind::DuplicateKey, raw_key.offset()));
+                }
+            }
+            DuplicateKeyPolicy::LastWins => {
+                let existing = if spilled {
+                    spill_list
+                        .as_deref()
+                        .and_then(|b| b.get(..spill_len))
+                        .unwrap_or(&[])
+                } else {
+                    inline.as_slice()
+                };
+                if let Some(dup_idx) = existing.iter().position(|&(k, _)| raw_key.eq_str(k)) {
+                    let val = parse_dom_node(reader, arena, &mut sc, dup_policy)?;
+                    if spilled {
+                        if let Some(slot) =
+                            spill_list.as_deref_mut().and_then(|b| b.get_mut(dup_idx))
+                        {
+                            slot.1 = val;
+                        }
+                    } else if let Some(slot) = inline.as_mut_slice().get_mut(dup_idx) {
+                        slot.1 = val;
+                    }
+                    continue;
+                }
+            }
+            DuplicateKeyPolicy::KeepAll => {}
+        }
+
         let key = raw_key.into_str_in(arena)?;
-        let val = parse_dom_node(reader, arena, &mut sc)?;
+        let val = parse_dom_node(reader, arena, &mut sc, dup_policy)?;
         let pair = (key, val);
         if !spilled {
             if inline.try_push(pair).is_ok() {
                 continue;
             }
             spilled = true;
-            let buf = sc.alloc_copied(64, ("", JsonValue::Null))?;
+            let buf = sc.alloc_copied(16, ("", JsonValue::Null))?;
             if let Some(dst) = buf.get_mut(..inline.len()) {
                 dst.copy_from_slice(inline.as_slice());
             }
@@ -1463,6 +1930,7 @@ impl JsonEncode for i32 {
 impl<'a> JsonDecode<'a> for i32 {
     #[inline]
     fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
+        r.skip_ws();
         let pos = r.position();
         Self::try_from(r.read_i64()?).map_err(|_| JsonError::at(JsonErrorKind::InvalidNumber, pos))
     }
@@ -1478,6 +1946,7 @@ impl JsonEncode for u32 {
 impl<'a> JsonDecode<'a> for u32 {
     #[inline]
     fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
+        r.skip_ws();
         let pos = r.position();
         Self::try_from(r.read_u64()?).map_err(|_| JsonError::at(JsonErrorKind::InvalidNumber, pos))
     }
@@ -1493,6 +1962,7 @@ impl JsonEncode for u16 {
 impl<'a> JsonDecode<'a> for u16 {
     #[inline]
     fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
+        r.skip_ws();
         let pos = r.position();
         Self::try_from(r.read_u64()?).map_err(|_| JsonError::at(JsonErrorKind::InvalidNumber, pos))
     }
@@ -1508,6 +1978,7 @@ impl JsonEncode for u8 {
 impl<'a> JsonDecode<'a> for u8 {
     #[inline]
     fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
+        r.skip_ws();
         let pos = r.position();
         Self::try_from(r.read_u64()?).map_err(|_| JsonError::at(JsonErrorKind::InvalidNumber, pos))
     }
@@ -1524,6 +1995,34 @@ impl<'a> JsonDecode<'a> for f64 {
     #[inline]
     fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
         r.read_f64()
+    }
+}
+
+impl JsonEncode for JsonNumber<'_> {
+    #[inline]
+    fn json_encode(&self, w: &mut JsonWriter<'_, '_>) -> Result<(), JsonError> {
+        w.write_raw_number(*self)
+    }
+}
+
+impl<'a> JsonDecode<'a> for JsonNumber<'a> {
+    #[inline]
+    fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
+        r.read_number()
+    }
+}
+
+impl JsonEncode for JsonRawStr<'_> {
+    #[inline]
+    fn json_encode(&self, w: &mut JsonWriter<'_, '_>) -> Result<(), JsonError> {
+        w.write_raw_str(*self)
+    }
+}
+
+impl<'a> JsonDecode<'a> for JsonRawStr<'a> {
+    #[inline]
+    fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
+        r.read_raw_str()
     }
 }
 
@@ -1551,6 +2050,9 @@ impl<const N: usize> JsonEncode for InlineStr<N> {
 impl<'a, const N: usize> JsonDecode<'a> for InlineStr<N> {
     fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
         let raw = r.read_raw_str()?;
+        if raw.unescaped_len > N {
+            return Err(JsonError::at(JsonErrorKind::Capacity, raw.offset));
+        }
         if let Some(s) = raw.as_unescaped() {
             return Self::try_from_str(s)
                 .map_err(|_| JsonError::at(JsonErrorKind::Capacity, raw.offset));
@@ -1605,8 +2107,8 @@ impl<'a, T: JsonDecode<'a>, const N: usize> JsonDecode<'a> for InlineVec<T, N> {
     fn json_decode(r: &mut JsonReader<'a>) -> Result<Self, JsonError> {
         r.begin_array()?;
         let mut out = Self::new();
-        let mut first = true;
-        while r.next_array_item(&mut first)? {
+        while r.next_array_item()? {
+            r.skip_ws();
             let pos = r.position();
             let elem = T::json_decode(r)?;
             if out.try_push(elem).is_err() {
@@ -1621,13 +2123,25 @@ impl<'a, T: JsonDecode<'a>, const N: usize> JsonDecode<'a> for InlineVec<T, N> {
 #[inline]
 pub fn to_byte_buf<T: JsonEncode>(value: &T, out: &mut ByteBuf<'_>) -> Result<(), JsonError> {
     let mut w = JsonWriter::new(out);
-    value.json_encode(&mut w)
+    value.json_encode(&mut w)?;
+    w.finish()
 }
 
-/// Decodes a complete JSON document from `input` into `T` via Layer C [`JsonDecode`].
+/// Decodes a complete JSON document from `input` into `T` via Layer C [`JsonDecode`]
+/// using [`DEFAULT_MAX_DEPTH`].
 #[inline]
 pub fn from_bytes<'a, T: JsonDecode<'a>>(input: &'a [u8]) -> Result<T, JsonError> {
-    let mut r = JsonReader::new(input);
+    from_bytes_with_max_depth(input, DEFAULT_MAX_DEPTH)
+}
+
+/// Decodes a complete JSON document from `input` into `T` via Layer C [`JsonDecode`]
+/// with an explicit nesting depth budget (`<= MAX_ALLOWED_DEPTH`).
+#[inline]
+pub fn from_bytes_with_max_depth<'a, T: JsonDecode<'a>>(
+    input: &'a [u8],
+    max_depth: usize,
+) -> Result<T, JsonError> {
+    let mut r = JsonReader::with_max_depth(input, max_depth)?;
     let val = T::json_decode(&mut r)?;
     r.finish()?;
     Ok(val)
@@ -1635,11 +2149,21 @@ pub fn from_bytes<'a, T: JsonDecode<'a>>(input: &'a [u8]) -> Result<T, JsonError
 
 /// Declarative Layer C `macro_rules!` generating zero-alloc [`JsonEncode`] and [`JsonDecode`]
 /// implementations expanding directly into Layer A [`JsonWriter`] / [`JsonReader`] calls.
+///
+/// Supports optional JSON wire-name renames (`field: Type => "wire-name"`) and optional
+/// borrowed struct lifetimes (`MyStruct<'a> { ... }`). Rejects duplicate keys with
+/// [`JsonErrorKind::DuplicateKey`].
 #[macro_export]
 macro_rules! json_struct {
+    (@key $field:ident) => {
+        stringify!($field)
+    };
+    (@key $field:ident => $json_name:literal) => {
+        $json_name
+    };
     (
         $name:ident {
-            $( $field:ident : $ty:ty ),* $(,)?
+            $( $field:ident : $ty:ty $( => $json_name:literal )? ),* $(,)?
         }
     ) => {
         impl $crate::json::JsonEncode for $name {
@@ -1649,7 +2173,7 @@ macro_rules! json_struct {
             ) -> core::result::Result<(), $crate::json::JsonError> {
                 w.begin_object()?;
                 $(
-                    w.field(stringify!($field), &self.$field)?;
+                    w.field($crate::json_struct!(@key $field $( => $json_name )?), &self.$field)?;
                 )*
                 w.end_object()
             }
@@ -1659,16 +2183,22 @@ macro_rules! json_struct {
             fn json_decode(
                 r: &mut $crate::json::JsonReader<'a>,
             ) -> core::result::Result<Self, $crate::json::JsonError> {
+                r.skip_ws();
                 let obj_start = r.position();
                 r.begin_object()?;
                 $(
                     let mut $field: core::option::Option<$ty> = core::option::Option::None;
                 )*
-                let mut first = true;
-                while let core::option::Option::Some(key) = r.next_object_key(&mut first)? {
+                while let core::option::Option::Some(key) = r.next_object_key()? {
                     match key.as_unescaped() {
                         $(
-                            core::option::Option::Some(stringify!($field)) => {
+                            core::option::Option::Some($crate::json_struct!(@key $field $( => $json_name )?)) => {
+                                if $field.is_some() {
+                                    return core::result::Result::Err($crate::json::JsonError::at(
+                                        $crate::json::JsonErrorKind::DuplicateKey,
+                                        key.offset(),
+                                    ));
+                                }
                                 $field = core::option::Option::Some(
                                     <$ty as $crate::json::JsonDecode<'a>>::json_decode(r)?
                                 );
@@ -1677,7 +2207,13 @@ macro_rules! json_struct {
                         _ => {
                             let mut matched = false;
                             $(
-                                if !matched && key.eq_str(stringify!($field)) {
+                                if !matched && key.eq_str($crate::json_struct!(@key $field $( => $json_name )?)) {
+                                    if $field.is_some() {
+                                        return core::result::Result::Err($crate::json::JsonError::at(
+                                            $crate::json::JsonErrorKind::DuplicateKey,
+                                            key.offset(),
+                                        ));
+                                    }
                                     $field = core::option::Option::Some(
                                         <$ty as $crate::json::JsonDecode<'a>>::json_decode(r)?
                                     );
@@ -1696,6 +2232,88 @@ macro_rules! json_struct {
                             core::option::Option::Some(v) => v,
                             core::option::Option::None => {
                                 <$ty as $crate::json::JsonDecode<'a>>::json_missing_default()
+                                    .ok_or_else(|| $crate::json::JsonError::at(
+                                        $crate::json::JsonErrorKind::MissingField,
+                                        obj_start,
+                                    ))?
+                            }
+                        },
+                    )*
+                })
+            }
+        }
+    };
+    (
+        $name:ident < $lt:lifetime > {
+            $( $field:ident : $ty:ty $( => $json_name:literal )? ),* $(,)?
+        }
+    ) => {
+        impl $crate::json::JsonEncode for $name<'_> {
+            fn json_encode(
+                &self,
+                w: &mut $crate::json::JsonWriter<'_, '_>,
+            ) -> core::result::Result<(), $crate::json::JsonError> {
+                w.begin_object()?;
+                $(
+                    w.field($crate::json_struct!(@key $field $( => $json_name )?), &self.$field)?;
+                )*
+                w.end_object()
+            }
+        }
+
+        impl<$lt> $crate::json::JsonDecode<$lt> for $name<$lt> {
+            fn json_decode(
+                r: &mut $crate::json::JsonReader<$lt>,
+            ) -> core::result::Result<Self, $crate::json::JsonError> {
+                r.skip_ws();
+                let obj_start = r.position();
+                r.begin_object()?;
+                $(
+                    let mut $field: core::option::Option<$ty> = core::option::Option::None;
+                )*
+                while let core::option::Option::Some(key) = r.next_object_key()? {
+                    match key.as_unescaped() {
+                        $(
+                            core::option::Option::Some($crate::json_struct!(@key $field $( => $json_name )?)) => {
+                                if $field.is_some() {
+                                    return core::result::Result::Err($crate::json::JsonError::at(
+                                        $crate::json::JsonErrorKind::DuplicateKey,
+                                        key.offset(),
+                                    ));
+                                }
+                                $field = core::option::Option::Some(
+                                    <$ty as $crate::json::JsonDecode<$lt>>::json_decode(r)?
+                                );
+                            }
+                        )*
+                        _ => {
+                            let mut matched = false;
+                            $(
+                                if !matched && key.eq_str($crate::json_struct!(@key $field $( => $json_name )?)) {
+                                    if $field.is_some() {
+                                        return core::result::Result::Err($crate::json::JsonError::at(
+                                            $crate::json::JsonErrorKind::DuplicateKey,
+                                            key.offset(),
+                                        ));
+                                    }
+                                    $field = core::option::Option::Some(
+                                        <$ty as $crate::json::JsonDecode<$lt>>::json_decode(r)?
+                                    );
+                                    matched = true;
+                                }
+                            )*
+                            if !matched {
+                                r.skip_value()?;
+                            }
+                        }
+                    }
+                }
+                core::result::Result::Ok(Self {
+                    $(
+                        $field: match $field {
+                            core::option::Option::Some(v) => v,
+                            core::option::Option::None => {
+                                <$ty as $crate::json::JsonDecode<$lt>>::json_missing_default()
                                     .ok_or_else(|| $crate::json::JsonError::at(
                                         $crate::json::JsonErrorKind::MissingField,
                                         obj_start,

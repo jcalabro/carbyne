@@ -100,8 +100,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..iters {
         let mut r = JsonReader::new(black_box(payload));
         let _ = r.begin_object();
-        let mut first = true;
-        while let Ok(Some(k)) = r.next_object_key(&mut first) {
+        while let Ok(Some(k)) = r.next_object_key() {
             match k.as_unescaped() {
                 Some("id" | "qty") => acc ^= r.read_u64().unwrap_or(0),
                 Some("buy") => acc ^= u64::from(r.read_bool().unwrap_or(false)),

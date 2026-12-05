@@ -42,10 +42,13 @@ impl EncodeSet {
         while i < allow_extra.len() {
             #[allow(clippy::indexing_slicing)]
             let c = allow_extra[i];
-            if c < 64 {
-                lo |= 1u64 << c;
-            } else if c < 128 {
-                hi |= 1u64 << (c - 64);
+            // Never permit `%` unescaped or non-ASCII bytes.
+            if c != b'%' {
+                if c < 64 {
+                    lo |= 1u64 << c;
+                } else if c < 128 {
+                    hi |= 1u64 << (c - 64);
+                }
             }
             i += 1;
         }
@@ -76,19 +79,56 @@ pub const PATH_SEGMENT: EncodeSet = EncodeSet::new(b"!$&'()*+,;=:@");
 pub const PATH: EncodeSet = EncodeSet::new(b"!$&'()*+,;=:@/");
 /// URI query set (allows `/` and `?` plus sub-delims).
 pub const QUERY: EncodeSet = EncodeSet::new(b"!$&'()*+,;=:@/?");
+/// URI query key/value component set (excludes `&`, `=`, `+` so pair splitting stays unambiguous).
+pub const QUERY_VALUE: EncodeSet = EncodeSet::new(b"!$'()*,;:@/?");
 
 /// Percent-encodes `src` into `out` using `set`, rolling back `out` on [`CapError`].
+#[allow(clippy::indexing_slicing)]
 pub fn encode(src: &[u8], set: EncodeSet, out: &mut ByteBuf<'_>) -> Result<usize, CapError> {
     let saved = out.len();
-    for &b in src {
+    let mut run_start = 0usize;
+    for (i, &b) in src.iter().enumerate() {
         if set.is_unencoded(b) {
+            continue;
+        }
+        if i > run_start && out.put_slice(&src[run_start..i]).is_err() {
+            out.truncate(saved);
+            return Err(CapError);
+        }
+        let hi = HEX_UPPER[(b >> 4) as usize];
+        let lo = HEX_UPPER[(b & 0x0F) as usize];
+        if out.put_slice(&[b'%', hi, lo]).is_err() {
+            out.truncate(saved);
+            return Err(CapError);
+        }
+        run_start = i + 1;
+    }
+    if run_start < src.len() && out.put_slice(&src[run_start..]).is_err() {
+        out.truncate(saved);
+        return Err(CapError);
+    }
+    Ok(out.len() - saved)
+}
+
+/// Encodes `src` per WHATWG `application/x-www-form-urlencoded` (`' '` -> `'+'`, unescaped
+/// `A-Z`, `a-z`, `0-9`, `*`, `-`, `.`, `_`). Rolls back `out` on [`CapError`].
+#[allow(clippy::indexing_slicing)]
+pub fn encode_form(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError> {
+    let saved = out.len();
+    for &b in src {
+        if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') {
             if out.put_u8(b).is_err() {
                 out.truncate(saved);
                 return Err(CapError);
             }
+        } else if b == b' ' {
+            if out.put_u8(b'+').is_err() {
+                out.truncate(saved);
+                return Err(CapError);
+            }
         } else {
-            let hi = HEX_UPPER.get((b >> 4) as usize).copied().unwrap_or(b'0');
-            let lo = HEX_UPPER.get((b & 0x0F) as usize).copied().unwrap_or(b'0');
+            let hi = HEX_UPPER[(b >> 4) as usize];
+            let lo = HEX_UPPER[(b & 0x0F) as usize];
             if out.put_slice(&[b'%', hi, lo]).is_err() {
                 out.truncate(saved);
                 return Err(CapError);
@@ -108,7 +148,10 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Strictly percent-decodes `src` into `out`, rejecting malformed `%` escapes.
+/// Percent-decodes `%XX` escapes in `src` into `out`, rejecting malformed `%` sequences.
+///
+/// Unescaped bytes pass through verbatim; callers decoding URI paths should normalize or reject
+/// decoded separators (e.g. `%2F`, `%00`) explicitly.
 pub fn decode(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, PercentDecodeError> {
     decode_inner(src, out, false)
 }
