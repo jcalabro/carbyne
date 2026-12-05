@@ -22,14 +22,25 @@ mod chacha_simd;
 #[forbid(unsafe_code)]
 mod dist;
 #[forbid(unsafe_code)]
+pub mod id;
+#[forbid(unsafe_code)]
 mod rng;
 #[forbid(unsafe_code)]
 mod seed;
 
 pub use dist::{Zipf, ZipfError, swarm_weights, weighted_index};
+pub use id::{IdParseError, Ulid, Uuid};
 pub use rng::{ChaCha8Rng, Rng, RngCore};
 pub use seed::Seed;
 
 // SAFETY: `Seed` is `#[repr(transparent)]` over `[u8; 32]`.
 #[allow(unsafe_code)]
 unsafe impl rcore_alloc::Zeroable for Seed {}
+
+// SAFETY: `Uuid` is `#[repr(transparent)]` over `[u8; 16]` (all-zeros is `Uuid::NIL`).
+#[allow(unsafe_code)]
+unsafe impl rcore_alloc::Zeroable for Uuid {}
+
+// SAFETY: `Ulid` is `#[repr(transparent)]` over `u128` (all-zeros is `Ulid::NIL`).
+#[allow(unsafe_code)]
+unsafe impl rcore_alloc::Zeroable for Ulid {}

@@ -15,6 +15,8 @@
 //! Strongly typed time primitives, explicit [`Clock`] capability, and arena-backed [`TimerWheel`].
 
 #[forbid(unsafe_code)]
+pub mod civil;
+#[forbid(unsafe_code)]
 mod clock;
 #[forbid(unsafe_code)]
 mod duration;
@@ -23,6 +25,10 @@ mod instant;
 #[forbid(unsafe_code)]
 mod wheel;
 
+pub use civil::{
+    Date, DateTime, HlcTimestamp, HybridLogicalClock, TimeOfDay, TimeParseError, UtcOffset,
+    Weekday, format_http_date, format_http_date_into, parse_http_date,
+};
 pub use clock::{Clock, ManualClock, OsClock};
 pub use duration::Duration;
 pub use instant::{Deadline, Instant, UnixTimestamp};

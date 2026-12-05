@@ -156,6 +156,7 @@ name = "rcore-time"
 version = "0.1.0"
 dependencies = [
  "rcore-alloc",
+ "rcore-bytes",
  "rcore-collections",
  "rcore-sys",
 ]

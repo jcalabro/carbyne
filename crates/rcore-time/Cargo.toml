@@ -20,6 +20,7 @@ bench = false
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
 rcore-collections = { workspace = true }
+rcore-bytes = { workspace = true }
 
 [lints]
 workspace = true

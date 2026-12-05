@@ -19,11 +19,11 @@ bench = false
 [dependencies]
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
+rcore-collections = { workspace = true }
+rcore-bytes = { workspace = true }
+rcore-time = { workspace = true }
 
 [dev-dependencies]
-rcore-bytes = { workspace = true }
-rcore-collections = { workspace = true }
-rcore-time = { workspace = true }
 
 [[test]]
 name = "determinism_suite"

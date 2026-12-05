@@ -944,6 +944,7 @@ fn main(args: ProcessArgs) -> i32 {
         .and_then(|()| test_chacha8_vectors_and_counter_wrap())
         .and_then(|()| test_rand_statistics_and_distributions())
         .and_then(|()| test_zipf_continuity_and_extremes())
+        .and_then(|()| test_civil_and_ids())
         .and_then(|()| test_vdso_elf_parser_and_fuzz())
     {
         return code;
@@ -1493,6 +1494,153 @@ fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
             work[pos] = orig[pos];
         }
     }
+
+    Ok(())
+}
+
+fn test_civil_and_ids() -> Result<(), i32> {
+    use core::mem::MaybeUninit;
+    use rcore_bytes::ByteBuf;
+    use rcore_rand::{IdParseError, Ulid, Uuid};
+    use rcore_time::{
+        Date, DateTime, HlcTimestamp, HybridLogicalClock, TimeOfDay, UtcOffset, Weekday,
+        format_http_date, parse_http_date,
+    };
+
+    // 1. Howard Hinnant O(1) civil calendar round-trip across leap centuries & 100k days
+    check(Date::is_leap_year(2000) && !Date::is_leap_year(1900), 600)?;
+    check(Date::is_leap_year(2024) && !Date::is_leap_year(2100), 601)?;
+    check(Date::new(2023, 2, 29).is_none(), 602)?;
+    check(Date::new(2024, 2, 29).is_some(), 603)?;
+    let epoch = Date::new(1970, 1, 1).ok_or(604)?;
+    check(
+        epoch.days_since_unix_epoch() == 0 && epoch.weekday() == Weekday::Thu,
+        605,
+    )?;
+
+    let span = if cfg!(miri) { 400i64 } else { 150_000i64 };
+    let mut prev_date = Date::from_days_since_unix_epoch(-span).ok_or(606)?;
+    let mut d = -span + 1;
+    while d <= span {
+        let cur = Date::from_days_since_unix_epoch(d).ok_or(607)?;
+        check(cur.days_since_unix_epoch() == d, 608)?;
+        check(cur > prev_date, 609)?;
+        prev_date = cur;
+        d += if cfg!(miri) { 17 } else { 1 };
+    }
+
+    // 2. RFC 3339 format + parse round-trip (UTC, fractional nanos, +/- offsets)
+    let dt = DateTime::parse_rfc3339(b"2026-12-05T15:33:21.123456789-05:00").map_err(|_| 610)?;
+    check(
+        dt.date == Date::new(2026, 12, 5).ok_or(611)?
+            && dt.time == TimeOfDay::new(15, 33, 21, 123_456_789).ok_or(612)?
+            && dt.offset == UtcOffset::from_hm(true, 5, 0).ok_or(613)?,
+        614,
+    )?;
+    let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+    dt.format_rfc3339(&mut buf).map_err(|_| 615)?;
+    check(
+        buf.as_bytes() == b"2026-12-05T15:33:21.123456789-05:00",
+        616,
+    )?;
+
+    let unix_ts = dt.to_unix().ok_or(617)?;
+    let utc = DateTime::from_unix_utc(unix_ts).ok_or(618)?;
+    check(utc.time.hour() == 20 && utc.time.minute() == 33, 619)?;
+    buf.clear();
+    utc.format_rfc3339(&mut buf).map_err(|_| 620)?;
+    check(buf.as_bytes() == b"2026-12-05T20:33:21.123456789Z", 621)?;
+    check(
+        DateTime::parse_rfc3339(b"2026-02-30T00:00:00Z").is_err(),
+        622,
+    )?;
+
+    // 3. RFC 9110 HTTP-Date: all 3 formats must parse to the exact same UnixTimestamp
+    let t_imf = parse_http_date(b"Sun, 06 Nov 1994 08:49:37 GMT").map_err(|_| 625)?;
+    let t_850 = parse_http_date(b"Sunday, 06-Nov-94 08:49:37 GMT").map_err(|_| 626)?;
+    let t_asc = parse_http_date(b"Sun Nov  6 08:49:37 1994").map_err(|_| 627)?;
+    check(
+        t_imf == t_850 && t_850 == t_asc && t_imf.secs() == 784_111_777,
+        628,
+    )?;
+    let formatted = format_http_date(t_imf).ok_or(629)?;
+    check(&formatted == b"Sun, 06 Nov 1994 08:49:37 GMT", 630)?;
+    check(parse_http_date(b"garbage date").is_err(), 631)?;
+
+    // 4. Hybrid Logical Clock monotonicity & causal merge
+    let mut hlc = HybridLogicalClock::new();
+    let t1 = hlc.tick(1000).ok_or(632)?;
+    let t2 = hlc.tick(1000).ok_or(633)?;
+    let t3 = hlc.tick(999).ok_or(634)?; // wall clock went backwards
+    check(
+        t1 < t2 && t2 < t3 && t3.physical_ms() == 1000 && t3.logical() == 2,
+        635,
+    )?;
+    let remote = HlcTimestamp::new(1050, 7).ok_or(636)?;
+    let t4 = hlc.observe(1001, remote).ok_or(637)?;
+    check(
+        t4 > remote && t4.physical_ms() == 1050 && t4.logical() == 8,
+        638,
+    )?;
+
+    // 5. UUID v4, v7, monotonic v7 & parsing
+    let mut rng = Rng::from_u64(0xCAFE_BABE_1234_5678);
+    let u4 = Uuid::new_v4(&mut rng);
+    check(u4.version() == 4 && (u4.as_bytes()[8] & 0xC0) == 0x80, 640)?;
+    let u4_str = u4.format_hyphenated();
+    let u4_parsed =
+        Uuid::parse_str(core::str::from_utf8(&u4_str).map_err(|_| 641)?).map_err(|_| 642)?;
+    check(u4_parsed == u4, 643)?;
+    let u4_simple = u4.format_simple();
+    check(
+        Uuid::parse_str(core::str::from_utf8(&u4_simple).map_err(|_| 644)?).map_err(|_| 645)? == u4,
+        646,
+    )?;
+    check(
+        Uuid::parse_str("urn:uuid:00000000-0000-0000-0000-000000000000") == Ok(Uuid::NIL),
+        647,
+    )?;
+    check(
+        Uuid::parse_str("{ffffffff-ffff-ffff-ffff-ffffffffffff}") == Ok(Uuid::MAX),
+        648,
+    )?;
+
+    let ts_id = UnixTimestamp::from_millis(1_700_000_000_123);
+    let mut prev_v7 = Uuid::new_v7(ts_id, &mut rng);
+    check(
+        prev_v7.version() == 7 && prev_v7.timestamp_ms_v7() == 1_700_000_000_123,
+        649,
+    )?;
+    for _ in 0..32 {
+        let next_v7 = Uuid::new_v7_monotonic(ts_id, prev_v7, &mut rng);
+        check(next_v7 > prev_v7 && next_v7.version() == 7, 650)?;
+        prev_v7 = next_v7;
+    }
+
+    // 6. ULID generation, monotonicity, Crockford Base32 round-trip & overflow rejection
+    let mut prev_ulid = Ulid::new(ts_id, &mut rng);
+    check(prev_ulid.timestamp_ms() == 1_700_000_000_123, 651)?;
+    let ulid_buf = prev_ulid.format_str();
+    let ulid_parsed =
+        Ulid::parse_str(core::str::from_utf8(&ulid_buf).map_err(|_| 652)?).map_err(|_| 653)?;
+    check(ulid_parsed == prev_ulid, 654)?;
+    for _ in 0..32 {
+        let next = Ulid::new_monotonic(ts_id, prev_ulid, &mut rng).ok_or(655)?;
+        check(
+            next > prev_ulid && next.format_str() > prev_ulid.format_str(),
+            656,
+        )?;
+        prev_ulid = next;
+    }
+    check(
+        Ulid::parse_str("7ZZZZZZZZZZZZZZZZZZZZZZZZZ") == Ok(Ulid::from_u128(u128::MAX)),
+        657,
+    )?;
+    check(
+        Ulid::parse_str("80000000000000000000000000") == Err(IdParseError::Overflow),
+        658,
+    )?;
 
     Ok(())
 }
