@@ -77,6 +77,12 @@ pub struct QueuedDiskOp {
 }
 
 #[derive(Clone, Copy, Default)]
+struct QueuedKeyEntry {
+    key_raw: u64,
+    group_idx: u8,
+}
+
+#[derive(Clone, Copy, Default)]
 struct InflightTicket {
     key_raw: u64,
     bytes: u32,
@@ -84,6 +90,7 @@ struct InflightTicket {
 
 struct DiskGroupQueue<'a> {
     ring: RingBuf<'a, QueuedDiskOp>,
+    live_count: u32,
     vruntime: u64,
     shares: u16,
     dispatched_ops: u64,
@@ -105,7 +112,7 @@ pub struct DiskIoScheduler<'a> {
     cfg: DiskSchedConfig,
     groups: [DiskGroupQueue<'a>; MAX_SCHED_GROUPS],
     active_mask: u8,
-    queued_keys: &'a mut [u64],
+    queued_keys: &'a mut [QueuedKeyEntry],
     inflight_tickets: &'a mut [InflightTicket],
     queued_live: u32,
     inflight_iops: u32,
@@ -147,6 +154,7 @@ impl<'a> DiskIoScheduler<'a> {
 
         let make_q = |ring: RingBuf<'a, QueuedDiskOp>| DiskGroupQueue {
             ring,
+            live_count: 0,
             vruntime: 0,
             shares: shares_clamped,
             dispatched_ops: 0,
@@ -154,7 +162,7 @@ impl<'a> DiskIoScheduler<'a> {
         };
 
         let slot_cap = max_inflight_io.max(1) as usize;
-        let queued_keys = arena.alloc_zeroed::<u64>(slot_cap)?;
+        let queued_keys = arena.alloc_with(slot_cap, |_| QueuedKeyEntry::default())?;
         let inflight_tickets = arena.alloc_with(slot_cap, |_| InflightTicket::default())?;
 
         Ok(Self {
@@ -215,7 +223,7 @@ impl<'a> DiskIoScheduler<'a> {
         Some(DiskGroupStats {
             shares: gq.shares,
             vruntime: gq.vruntime,
-            queued_ops: gq.ring.len(),
+            queued_ops: gq.live_count as usize,
             dispatched_ops: gq.dispatched_ops,
             dispatched_bytes: gq.dispatched_bytes,
         })
@@ -277,6 +285,7 @@ impl<'a> DiskIoScheduler<'a> {
     }
 
     /// Enqueues a raw disk operation tuple (also usable directly in standalone Miri tests).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn enqueue_raw(
         &mut self,
         key: SlotKey,
@@ -289,10 +298,25 @@ impl<'a> DiskIoScheduler<'a> {
         let (bytes_ticket, virtual_cost) = self.compute_cost(&submission.op, dma_len);
         let min_vrt = self.min_active_vruntime();
 
+        let queued_keys = &*self.queued_keys;
         let Some(gq) = self.groups.get_mut(g_idx) else {
             return false;
         };
-        let was_empty = (self.active_mask & (1u8 << g_idx)) == 0;
+        if gq.ring.is_full() && (gq.live_count as usize) < gq.ring.capacity() {
+            let old_len = gq.ring.len();
+            for _ in 0..old_len {
+                let Some(entry) = gq.ring.pop() else {
+                    break;
+                };
+                let is_live = queued_keys
+                    .get(entry.key.index() as usize)
+                    .is_some_and(|qk| qk.key_raw == entry.key.to_u64());
+                if is_live {
+                    let _ = gq.ring.try_push(entry);
+                }
+            }
+        }
+        let was_empty = gq.live_count == 0;
         if gq
             .ring
             .try_push(QueuedDiskOp {
@@ -309,12 +333,19 @@ impl<'a> DiskIoScheduler<'a> {
         {
             return false;
         }
-        if was_empty && let Some(m) = min_vrt {
-            gq.vruntime = gq.vruntime.max(m);
+        if was_empty
+            && let Some(m) = min_vrt
+            && (gq.vruntime.wrapping_sub(m) as i64) < 0
+        {
+            gq.vruntime = m;
         }
+        gq.live_count = gq.live_count.saturating_add(1);
         self.active_mask |= 1u8 << g_idx;
         if let Some(q_slot) = self.queued_keys.get_mut(key.index() as usize) {
-            *q_slot = key.to_u64();
+            *q_slot = QueuedKeyEntry {
+                key_raw: key.to_u64(),
+                group_idx: g_idx as u8,
+            };
         }
         self.queued_live = self.queued_live.wrapping_add(1);
         true
@@ -334,13 +365,28 @@ impl<'a> DiskIoScheduler<'a> {
             return false;
         }
         if let Some(q_slot) = self.queued_keys.get_mut(idx)
-            && *q_slot == raw
+            && q_slot.key_raw == raw
         {
-            *q_slot = 0;
+            let g_idx = q_slot.group_idx as usize;
+            q_slot.key_raw = 0;
             self.queued_live = self.queued_live.saturating_sub(1);
+            if let Some(gq) = self.groups.get_mut(g_idx) {
+                gq.live_count = gq.live_count.saturating_sub(1);
+                if gq.live_count == 0 {
+                    self.active_mask &= !(1u8 << g_idx);
+                }
+            }
             return true;
         }
         false
+    }
+
+    /// Returns `true` if an admissible queued disk operation is ready to be popped right now.
+    pub fn has_admissible_ready(&mut self) -> bool {
+        let Some((_, op)) = self.pick_earliest_vfinish_group() else {
+            return false;
+        };
+        self.can_admit(op.bytes_ticket)
     }
 
     /// Pops the next admissible [`QueuedDiskOp`] ordered by Virtual Finish-Time WFQ
@@ -354,7 +400,8 @@ impl<'a> DiskIoScheduler<'a> {
 
         let gq = self.groups.get_mut(g_idx)?;
         let popped = gq.ring.pop()?;
-        if gq.ring.is_empty() {
+        gq.live_count = gq.live_count.saturating_sub(1);
+        if gq.live_count == 0 {
             self.active_mask &= !(1u8 << g_idx);
         }
         let sh = u64::from(gq.shares.max(1));
@@ -367,7 +414,7 @@ impl<'a> DiskIoScheduler<'a> {
 
         let slot_idx = popped.key.index() as usize;
         if let Some(q_slot) = self.queued_keys.get_mut(slot_idx) {
-            *q_slot = 0;
+            q_slot.key_raw = 0;
         }
         if let Some(t_slot) = self.inflight_tickets.get_mut(slot_idx) {
             *t_slot = InflightTicket {
@@ -417,22 +464,24 @@ impl<'a> DiskIoScheduler<'a> {
     }
 
     #[inline]
+    #[allow(clippy::cast_possible_wrap)]
     fn min_active_vruntime(&self) -> Option<u64> {
         let mut mask = self.active_mask;
-        if mask == 0 {
-            return None;
-        }
-        let mut min_v = u64::MAX;
+        let mut min_v: Option<u64> = None;
         while mask != 0 {
             let g = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if let Some(gq) = self.groups.get(g)
-                && gq.vruntime < min_v
+                && gq.live_count > 0
             {
-                min_v = gq.vruntime;
+                min_v = Some(match min_v {
+                    None => gq.vruntime,
+                    Some(cur) if (gq.vruntime.wrapping_sub(cur) as i64) < 0 => gq.vruntime,
+                    Some(cur) => cur,
+                });
             }
         }
-        Some(min_v)
+        min_v
     }
 
     #[inline]
@@ -472,7 +521,7 @@ impl<'a> DiskIoScheduler<'a> {
         while let Some(&front) = gq.ring.as_slices().0.first() {
             let live = queued_keys
                 .get(front.key.index() as usize)
-                .is_some_and(|&raw| raw == front.key.to_u64());
+                .is_some_and(|qk| qk.key_raw == front.key.to_u64());
             if live {
                 return Some(front);
             }

@@ -4123,9 +4123,41 @@ impl<'a> ShardExecutor<'a> {
         n
     }
 
+    /// **Stage 4/5:** Backpressure-aware staged I/O flush; stops without losing operations when `emit` returns `false`.
+    pub fn try_flush_staged_io<F>(&mut self, max_ops: usize, emit: F) -> usize
+    where
+        F: FnMut(StagedOpView<'_, 'a>) -> bool,
+    {
+        if self.state.driving.replace(true) {
+            borrow_violation_abort();
+        }
+        let n = self
+            .state
+            .with_io(|table| table.try_flush_staged_batch(max_ops, emit));
+        self.state.driving.set(false);
+        n
+    }
+
+    /// Peeks the next pending `ASYNC_CANCEL` target key without consuming it until dispatched.
+    pub fn peek_cancel_request(&mut self) -> Option<SlotKey> {
+        self.state.with_io(InFlightTable::peek_next_cancel_request)
+    }
+
+    /// Consumes the head `ASYNC_CANCEL` request after [`Self::peek_cancel_request`] succeeded.
+    pub fn consume_cancel_request(&mut self) -> Option<SlotKey> {
+        self.state.with_io(InFlightTable::consume_cancel_request)
+    }
+
     /// Pops pending `ASYNC_CANCEL` target keys queued by dropped or timed-out `IoFuture`s.
     pub fn pop_cancel_request(&mut self) -> Option<SlotKey> {
         self.state.with_io(InFlightTable::pop_next_cancel_request)
+    }
+
+    /// Peeks any newly-opened descriptor (`OpenAt2` / `Accept`) whose owning `IoFuture` was cancelled
+    /// before harvest without removing it until SQ space is available.
+    #[must_use]
+    pub fn peek_orphaned_open(&self) -> Option<crate::io::OrphanedOpen> {
+        self.state.with_io(|table| table.peek_orphaned_open())
     }
 
     /// Pops any newly-opened descriptor (`OpenAt2` / `Accept`) whose owning `IoFuture` was cancelled

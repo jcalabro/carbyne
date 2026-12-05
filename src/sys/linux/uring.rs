@@ -9,10 +9,10 @@
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU16, AtomicU32, Ordering};
 
 use crate::alloc::{Align, AllocError, Arena, Zeroable};
-use crate::collections::{RingBuf, SlotKey};
+use crate::collections::{BitSet, RingBuf, SlotKey};
 use crate::io::{
     Completion, CompletionFlags, IoPool, KernelIoVec, OpDescriptor, OrphanedOpen, RawIoHandle,
     STATX_BASIC_STATS, StagedOpView, Submission,
@@ -632,6 +632,10 @@ pub struct UringConfig {
     pub direct_file_capacity: u32,
     /// Optional provided buffer ring entry count (`0` disables, otherwise power-of-two `<= 16384`).
     pub pbuf_entries: u16,
+    /// Opt-in incremental provided-buffer consumption (`IOU_PBUF_RING_INC`, Linux 6.12+).
+    /// When `false` (default), each completion consumes a whole buffer; when `true`, the kernel
+    /// packs multiple receives into one buffer and sets [`CompletionFlags::BUF_MORE`] until full.
+    pub pbuf_incremental: bool,
     /// Optional sub-batch coalescing wait window in microseconds on Tier 1 (`IORING_FEAT_MIN_TIMEOUT`).
     pub min_wait_usec: u32,
     /// Capability filter (`KernelCapMask::ALL` in production).
@@ -652,6 +656,7 @@ impl UringConfig {
             },
             direct_file_capacity: 256,
             pbuf_entries: 0,
+            pbuf_incremental: false,
             min_wait_usec: 0,
             cap_mask: KernelCapMask::ALL,
         }
@@ -698,8 +703,10 @@ pub struct ProvidedBufGroup<'a> {
     capacity: u16,
     bgid: u16,
     local_tail: u16,
+    in_ring_count: u16,
     kernel_registered: bool,
     incremental: bool,
+    inc_offsets: &'a mut [u32],
     sw_ring: Option<RingBuf<'a, SwProvidedBuf>>,
     _marker: core::marker::PhantomData<&'a mut [IoUringBuf]>,
 }
@@ -740,6 +747,7 @@ impl<'a> ProvidedBufGroup<'a> {
         // `raw_ring` is aligned to `ring_align >= 4096 >= 8`.
         let ptr = raw_ring.as_mut_ptr().cast::<PbufSlotShared>();
         let ring_base = NonNull::new(ptr).ok_or(AllocError::OutOfMemory)?;
+        let inc_offsets = arena.alloc_zeroed::<u32>(entries as usize)?;
         let sw_ring = if with_sw_fallback {
             Some(RingBuf::new_in(arena, entries as usize)?)
         } else {
@@ -751,8 +759,10 @@ impl<'a> ProvidedBufGroup<'a> {
             capacity: entries,
             bgid,
             local_tail: 0,
+            in_ring_count: 0,
             kernel_registered: false,
             incremental: false,
+            inc_offsets,
             sw_ring,
             _marker: core::marker::PhantomData,
         })
@@ -782,9 +792,34 @@ impl<'a> ProvidedBufGroup<'a> {
         self.kernel_registered
     }
 
+    #[must_use]
+    #[inline]
+    pub const fn available_in_ring(&self) -> u16 {
+        self.in_ring_count
+    }
+
     /// Publishes one DMA buffer `(bid, ptr, len)` into the provided buffer ring without ever
-    /// overwriting `bufs[0].resv` (`ring->tail` at byte offset `14`).
-    pub fn publish_one(&mut self, bid: u16, ptr: *mut u8, len: u32) {
+    /// overwriting `bufs[0].resv` (`ring->tail` at byte offset `14`), returning `false` if the
+    /// ring already holds `capacity` unconsumed buffers.
+    pub fn try_publish_one(&mut self, bid: u16, ptr: *mut u8, len: u32) -> bool {
+        if self.in_ring_count >= self.capacity {
+            return false;
+        }
+        if let Some(sw) = &mut self.sw_ring
+            && sw
+                .try_push(SwProvidedBuf {
+                    addr: ptr.addr() as u64,
+                    len,
+                    bid,
+                })
+                .is_err()
+        {
+            return false;
+        }
+        if let Some(off_slot) = self.inc_offsets.get_mut(bid as usize) {
+            *off_slot = 0;
+        }
+
         let slot = (self.local_tail & self.mask) as usize;
         // SAFETY: `slot < self.capacity` within `self.ring_base`.
         let entry_ptr = unsafe { self.ring_base.as_ptr().add(slot) };
@@ -809,17 +844,47 @@ impl<'a> ProvidedBufGroup<'a> {
 
         let new_tail = self.local_tail.wrapping_add(1);
         self.local_tail = new_tail;
+        self.in_ring_count = self.in_ring_count.saturating_add(1);
 
         // SAFETY: Entry 0's `tail` field (`offset 14`) is the shared `AtomicU16` ring tail.
         let tail_ref = unsafe { &(*self.ring_base.as_ptr()).tail };
         tail_ref.store(new_tail, Ordering::Release);
+        true
+    }
 
+    /// Publishes one DMA buffer `(bid, ptr, len)` when space is available in the ring.
+    pub fn publish_one(&mut self, bid: u16, ptr: *mut u8, len: u32) {
+        let _ = self.try_publish_one(bid, ptr, len);
+    }
+
+    /// Accounts an incremental or whole-buffer completion consuming `bytes` from `bid`
+    /// (`buf_more = cqe.flags.has_buffer_more()`), returning `(start_offset, end_offset)` inside `bid`.
+    pub fn consume_cqe_window(&mut self, bid: u16, bytes: u32, buf_more: bool) -> (usize, usize) {
+        let cur_off = self.inc_offsets.get(bid as usize).copied().unwrap_or(0);
+        let start = cur_off as usize;
+        let end = start.saturating_add(bytes as usize);
+        if buf_more && self.incremental {
+            if let Some(slot) = self.inc_offsets.get_mut(bid as usize) {
+                *slot = cur_off.saturating_add(bytes);
+            }
+        } else if let Some(slot) = self.inc_offsets.get_mut(bid as usize) {
+            *slot = 0;
+        }
+        (start, end)
+    }
+
+    /// Retires one slot in pure-userspace/Miri tests where no kernel `reap_batch` runs.
+    pub const fn retire_mock_slot(&mut self) {
         if let Some(sw) = &mut self.sw_ring {
-            let _ = sw.try_push(SwProvidedBuf {
-                addr: ptr.addr() as u64,
-                len,
-                bid,
-            });
+            let _ = sw.pop();
+        }
+        self.in_ring_count = self.in_ring_count.saturating_sub(1);
+    }
+
+    #[inline]
+    const fn on_kernel_buffer_retired(&mut self, _bid: u16, buf_more: bool) {
+        if !(buf_more && self.incremental) {
+            self.in_ring_count = self.in_ring_count.saturating_sub(1);
         }
     }
 
@@ -852,6 +917,12 @@ impl<'a> ProvidedBufGroup<'a> {
 
     fn pop_sw_buf(&mut self) -> Option<SwProvidedBuf> {
         self.sw_ring.as_mut().and_then(RingBuf::pop)
+    }
+
+    fn return_unused_sw_buf(&mut self, buf: SwProvidedBuf) {
+        if let Some(sw) = &mut self.sw_ring {
+            let _ = sw.try_push(buf);
+        }
     }
 }
 
@@ -899,13 +970,83 @@ enum RearmKind {
         key: SlotKey,
         listener: RawIoHandle,
         allocate_direct_slot: bool,
+        in_kernel: bool,
     },
     RecvProvided {
         key: SlotKey,
         sock: RawIoHandle,
         flags: u32,
-        active_bid: u16,
+        active_buf: Option<SwProvidedBuf>,
+        in_kernel: bool,
     },
+}
+
+/// Thread-safe (`Sync`) wakeup descriptor carved in `Arena<'a>` so remote shard wakeups
+/// (`ShardCtx::wake_by_key`) never alias `&mut LinuxUring<'a>`.
+pub struct RemoteWakeHandle {
+    ring_fd: AtomicI32,
+    eventfd: AtomicI32,
+}
+
+impl fmt::Debug for RemoteWakeHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteWakeHandle")
+            .field("ring_fd", &self.ring_fd.load(Ordering::Relaxed))
+            .field("eventfd", &self.eventfd.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl RemoteWakeHandle {
+    const fn new(ring_fd: i32, eventfd: i32) -> Self {
+        Self {
+            ring_fd: AtomicI32::new(ring_fd),
+            eventfd: AtomicI32::new(eventfd),
+        }
+    }
+
+    fn disable(&self) {
+        self.eventfd.store(-1, Ordering::Release);
+        self.ring_fd.store(-1, Ordering::Release);
+    }
+
+    /// Wakes a sleeping target ring from any thread (`eventfd` write when configured, otherwise
+    /// `IORING_REGISTER_SEND_MSG_RING`).
+    pub fn wake(&self) -> Result<(), Errno> {
+        let efd = self.eventfd.load(Ordering::Acquire);
+        if efd >= 0 {
+            let one = 1u64.to_ne_bytes();
+            return match super::write(Fd::from_raw(efd), &one) {
+                Ok(_) | Err(Errno::EAGAIN) => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
+        let rfd = self.ring_fd.load(Ordering::Acquire);
+        if rfd < 0 {
+            return Err(Errno::EBADF);
+        }
+        #[cfg(not(miri))]
+        {
+            let mut sqe = IoUringSqe {
+                opcode: IORING_OP_MSG_RING,
+                fd: rfd,
+                addr: IORING_MSG_DATA,
+                off: Completion::INTERNAL_WAKEUP_USER_DATA,
+                ..IoUringSqe::zeroed()
+            };
+            let _ = LinuxUring::raw_register(
+                u32::MAX,
+                IORING_REGISTER_SEND_MSG_RING,
+                (&raw mut sqe).cast::<u8>(),
+                1,
+            )?;
+            Ok(())
+        }
+        #[cfg(miri)]
+        {
+            Err(Errno::ENOSYS)
+        }
+    }
 }
 
 // ============================================================================
@@ -1186,6 +1327,7 @@ impl<'a> MockSharedRing<'a> {
 // ============================================================================
 
 /// Single-shard freestanding Linux `io_uring` driver carved from an [`Arena`].
+#[allow(clippy::struct_excessive_bools)]
 pub struct LinuxUring<'a> {
     ring_fd: Fd,
     enter_ring_id: u32,
@@ -1201,15 +1343,22 @@ pub struct LinuxUring<'a> {
     direct_file_cap: u32,
     min_wait_usec: u32,
     eventfd: Option<Fd>,
+    eventfd_armed: bool,
+    timeout_armed: bool,
+    wake_handle: &'a RemoteWakeHandle,
     eventfd_buf: &'a mut u64,
     timeout_ts: &'a mut KernelTimespec,
     pbuf: Option<ProvidedBufGroup<'a>>,
+    tier3_direct_bits: Option<BitSet<'a>>,
+    tier3_pending_direct: &'a mut [u32],
+    active_tier3_direct: u32,
     sidecars: &'a mut [OpSidecar],
     rearms: &'a mut [RearmKind],
     active_rearms: u32,
     pending_rearms: RingBuf<'a, SlotKey>,
     synthetic_cqes: RingBuf<'a, Completion>,
     closed: bool,
+    leaked_on_wedge: bool,
 }
 
 impl fmt::Debug for LinuxUring<'_> {
@@ -1264,6 +1413,7 @@ impl<'a> LinuxUring<'a> {
 
             let eventfd_buf = arena.alloc_val(0u64)?;
             let timeout_ts = arena.alloc_val(KernelTimespec::default())?;
+            let tier3_pending_direct = arena.alloc_with(max_ops, |_| u32::MAX)?;
             let sidecars = arena.alloc_with(max_ops, |_| OpSidecar::zeroed())?;
             let rearms = arena.alloc_with(max_ops, |_| RearmKind::None)?;
             let pending_rearms = RingBuf::new_in(arena, ring_cap)?;
@@ -1354,6 +1504,11 @@ impl<'a> LinuxUring<'a> {
                 } else {
                     (0, false)
                 };
+                let tier3_direct_bits = if !sparse_files && direct_file_cap > 0 {
+                    Some(BitSet::new_in(arena, direct_file_cap as usize)?)
+                } else {
+                    None
+                };
 
                 let pbuf = if cfg.pbuf_entries > 0 {
                     let mut group = ProvidedBufGroup::new_unregistered_in(
@@ -1367,7 +1522,7 @@ impl<'a> LinuxUring<'a> {
                             enter_ring_id,
                             register_op_flag,
                             &mut group,
-                            mask.allows(KernelCapMask::ALLOW_PBUF_INC),
+                            cfg.pbuf_incremental && mask.allows(KernelCapMask::ALLOW_PBUF_INC),
                         );
                     }
                     Some(group)
@@ -1391,6 +1546,10 @@ impl<'a> LinuxUring<'a> {
                 } else {
                     Some(super::eventfd_create().map_err(|_| RuntimeError::UnsupportedKernel)?)
                 };
+                let wake_handle = arena.alloc_val(RemoteWakeHandle::new(
+                    ring_fd.as_raw(),
+                    eventfd.map_or(-1, Fd::as_raw),
+                ))?;
 
                 let caps = ProbedCaps {
                     tier,
@@ -1437,15 +1596,22 @@ impl<'a> LinuxUring<'a> {
                     direct_file_cap,
                     min_wait_usec: if min_timeout { cfg.min_wait_usec } else { 0 },
                     eventfd,
+                    eventfd_armed: false,
+                    timeout_armed: false,
+                    wake_handle,
                     eventfd_buf,
                     timeout_ts,
                     pbuf,
+                    tier3_direct_bits,
+                    tier3_pending_direct,
+                    active_tier3_direct: 0,
                     sidecars,
                     rearms,
                     active_rearms: 0,
                     pending_rearms,
                     synthetic_cqes,
                     closed: false,
+                    leaked_on_wedge: false,
                 };
 
                 if ring.eventfd.is_some() {
@@ -1473,12 +1639,21 @@ impl<'a> LinuxUring<'a> {
         }
     }
 
+    /// Marks the ring as wedged if kernel cancellation failed to drain during teardown,
+    /// deliberately keeping `ring_fd` and kernel ring mappings alive rather than unmapping under DMA.
+    pub fn leak_on_wedged_shutdown(&mut self) {
+        self.wake_handle.disable();
+        self.leaked_on_wedge = true;
+        self.closed = true;
+    }
+
     /// Closes the kernel `io_uring` fd (and any Tier-2/3 ring mappings or Tier-3 `eventfd`) idempotently.
     pub fn shutdown_ring(&mut self) {
-        if self.closed {
+        if self.closed || self.leaked_on_wedge {
             return;
         }
         self.closed = true;
+        self.wake_handle.disable();
 
         #[cfg(not(miri))]
         {
@@ -1555,6 +1730,52 @@ impl<'a> LinuxUring<'a> {
         &self.caps
     }
 
+    /// Shared `Sync` handle for waking this ring from remote threads without aliasing `&mut LinuxUring`.
+    #[must_use]
+    #[inline]
+    pub const fn remote_wake_handle(&self) -> &'a RemoteWakeHandle {
+        self.wake_handle
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn has_internal_inflight(&self) -> bool {
+        self.eventfd_armed || self.timeout_armed
+    }
+
+    /// Cancels internal `eventfd` / Tier-3 `timeout` SQEs prior to synchronous ring shutdown drain.
+    pub fn cancel_internal_sqes_for_shutdown(&mut self) -> bool {
+        let mut ok = true;
+        if self.eventfd_armed {
+            ok &= self.ptrs.push_sqe(IoUringSqe {
+                opcode: IORING_OP_ASYNC_CANCEL,
+                fd: -1,
+                addr: Completion::INTERNAL_EVENTFD_USER_DATA,
+                op_flags: if self.caps.tier == UringTier::Tier3Baseline {
+                    0
+                } else {
+                    IORING_ASYNC_CANCEL_ALL
+                },
+                user_data: Completion::INTERNAL_CANCEL_USER_DATA,
+                ..IoUringSqe::zeroed()
+            });
+        }
+        if self.timeout_armed {
+            ok &= self.ptrs.push_sqe(IoUringSqe {
+                opcode: IORING_OP_ASYNC_CANCEL,
+                fd: -1,
+                addr: Completion::INTERNAL_TIMEOUT_USER_DATA,
+                op_flags: if self.caps.tier == UringTier::Tier3Baseline {
+                    0
+                } else {
+                    IORING_ASYNC_CANCEL_ALL
+                },
+                user_data: Completion::INTERNAL_CANCEL_USER_DATA,
+                ..IoUringSqe::zeroed()
+            });
+        }
+        ok
+    }
     /// Raw POSIX `ring_fd` for cross-shard `IORING_OP_MSG_RING` (`flags = 0`) and `CLONE_BUFFERS`.
     #[must_use]
     #[inline]
@@ -1597,7 +1818,7 @@ impl<'a> LinuxUring<'a> {
     /// falling back transparently to [`BufRegMode::UnpinnedFallback`] when `RLIMIT_MEMLOCK` returns
     /// `ENOMEM`/`EPERM` or when masked by [`KernelCapMask::without_fixed_buffers`].
     #[allow(clippy::cast_possible_truncation)]
-    pub fn register_io_pool(&mut self, pool: &IoPool<'_>) -> Result<BufRegMode, Errno> {
+    pub fn register_io_pool(&mut self, pool: &'a IoPool<'a>) -> Result<BufRegMode, Errno> {
         if self.buf_reg_mode == BufRegMode::UnpinnedFallback {
             return Ok(BufRegMode::UnpinnedFallback);
         }
@@ -1664,15 +1885,18 @@ impl<'a> LinuxUring<'a> {
     pub fn clone_or_register_io_pool(
         &mut self,
         src_ring: &LinuxUring<'_>,
-        pool: &IoPool<'_>,
+        pool: &'a IoPool<'a>,
     ) -> Result<BufRegMode, Errno> {
         #[cfg(not(miri))]
         {
+            let (slab_ptr, slab_len) = pool.slab_region();
             if self.caps.clone_buffers
                 && matches!(
                     src_ring.buf_reg_mode,
                     BufRegMode::PinnedFixed | BufRegMode::ClonedFixed
                 )
+                && src_ring.reg_slab_base == slab_ptr.as_ptr().addr()
+                && src_ring.reg_slab_len == slab_len
                 && self.buf_reg_mode != BufRegMode::UnpinnedFallback
             {
                 let mut clone_arg = IoUringCloneBuffers {
@@ -1705,35 +1929,9 @@ impl<'a> LinuxUring<'a> {
 
     /// Wakes a potentially sleeping ring from a remote thread (`IORING_REGISTER_SEND_MSG_RING` on
     /// Tier 1/2, or `eventfd` write on Tier 3 / <6.11).
+    #[inline]
     pub fn wake_from_remote(&self) -> Result<(), Errno> {
-        if let Some(efd) = self.eventfd {
-            let one = 1u64.to_ne_bytes();
-            return match super::write(efd, &one) {
-                Ok(_) | Err(Errno::EAGAIN) => Ok(()),
-                Err(err) => Err(err),
-            };
-        }
-        #[cfg(not(miri))]
-        {
-            let mut sqe = IoUringSqe {
-                opcode: IORING_OP_MSG_RING,
-                fd: self.ring_fd.as_raw(),
-                addr: IORING_MSG_DATA,
-                off: Completion::INTERNAL_WAKEUP_USER_DATA,
-                ..IoUringSqe::zeroed()
-            };
-            let _ = Self::raw_register(
-                u32::MAX,
-                IORING_REGISTER_SEND_MSG_RING,
-                (&raw mut sqe).cast::<u8>(),
-                1,
-            )?;
-            Ok(())
-        }
-        #[cfg(miri)]
-        {
-            Err(Errno::ENOSYS)
-        }
+        self.wake_handle.wake()
     }
 
     /// Pushes an in-ring `IORING_OP_MSG_RING` (`IORING_MSG_DATA`) SQE targeting `target_ring_fd`.
@@ -1809,10 +2007,63 @@ impl<'a> LinuxUring<'a> {
         self.synthetic_cqes.try_push(cqe).is_ok()
     }
 
-    /// Queues an `IORING_OP_ASYNC_CANCEL` SQE for `target_key` (and clears any Tier-3 auto-rearm).
+    /// Queues an `IORING_OP_ASYNC_CANCEL` SQE for `target_key` (and cleanly terminates any Tier-3
+    /// multishot rearm that is currently between kernel submissions).
     pub fn push_async_cancel(&mut self, target_key: SlotKey) -> bool {
         if self.active_rearms != 0 {
-            self.set_rearm(target_key.index() as usize, RearmKind::None);
+            let slot_idx = target_key.index() as usize;
+            if let Some(kind) = self.rearms.get(slot_idx).copied() {
+                match kind {
+                    RearmKind::Accept {
+                        key: r_key,
+                        in_kernel,
+                        ..
+                    } if r_key == target_key => {
+                        if !in_kernel {
+                            if !self.push_synthetic_cqe(Completion::for_key(
+                                target_key,
+                                Err(Errno::ECANCELED),
+                                CompletionFlags::NONE,
+                            )) {
+                                return false;
+                            }
+                            self.set_rearm(slot_idx, RearmKind::None);
+                            return true;
+                        }
+                        self.set_rearm(slot_idx, RearmKind::None);
+                    }
+                    RearmKind::RecvProvided {
+                        key: r_key,
+                        active_buf,
+                        in_kernel,
+                        ..
+                    } if r_key == target_key => {
+                        if !in_kernel {
+                            if !self.push_synthetic_cqe(Completion::for_key(
+                                target_key,
+                                Err(Errno::ECANCELED),
+                                CompletionFlags::NONE,
+                            )) {
+                                return false;
+                            }
+                            if let Some(buf) = active_buf
+                                && let Some(pbuf) = &mut self.pbuf
+                            {
+                                pbuf.return_unused_sw_buf(buf);
+                            }
+                            self.set_rearm(slot_idx, RearmKind::None);
+                            return true;
+                        }
+                        if let Some(buf) = active_buf
+                            && let Some(pbuf) = &mut self.pbuf
+                        {
+                            pbuf.return_unused_sw_buf(buf);
+                        }
+                        self.set_rearm(slot_idx, RearmKind::None);
+                    }
+                    _ => {}
+                }
+            }
         }
         let sqe = IoUringSqe {
             opcode: IORING_OP_ASYNC_CANCEL,
@@ -1829,9 +2080,11 @@ impl<'a> LinuxUring<'a> {
         self.ptrs.push_sqe(sqe)
     }
 
-    /// Closes an [`OrphanedOpen`] descriptor whose owning `IoFuture` was cancelled before harvest.
+    /// Attempts to stage a close SQE for an [`OrphanedOpen`]. Returns `Some(true)` if an SQE was
+    /// staged (`INTERNAL_ORPHAN_CLOSE_USER_DATA`), `Some(false)` if closed synchronously via `close_fd`,
+    /// or `None` if the SQ ring was full for a direct-descriptor slot (caller retains `orphan`!).
     #[allow(clippy::cast_possible_wrap)]
-    pub fn close_orphaned_open(&mut self, orphan: OrphanedOpen) {
+    pub fn try_close_orphaned_open(&mut self, orphan: OrphanedOpen) -> Option<bool> {
         let mut sqe = IoUringSqe {
             opcode: IORING_OP_CLOSE,
             user_data: Completion::INTERNAL_ORPHAN_CLOSE_USER_DATA,
@@ -1840,12 +2093,28 @@ impl<'a> LinuxUring<'a> {
         if orphan.allocate_direct_slot {
             sqe.fd = 0;
             sqe.file_index = orphan.raw_val.saturating_add(1);
+            if self.ptrs.push_sqe(sqe) {
+                if let Some(bits) = &mut self.tier3_direct_bits {
+                    let _ = bits.clear_bit(orphan.raw_val as usize);
+                }
+                Some(true)
+            } else {
+                None
+            }
         } else {
             sqe.fd = orphan.raw_val as i32;
+            if self.ptrs.push_sqe(sqe) {
+                Some(true)
+            } else {
+                let _ = super::close_fd(Fd::from_raw(orphan.raw_val as i32));
+                Some(false)
+            }
         }
-        if !self.ptrs.push_sqe(sqe) && !orphan.allocate_direct_slot {
-            let _ = super::close_fd(Fd::from_raw(orphan.raw_val as i32));
-        }
+    }
+
+    /// Closes an [`OrphanedOpen`] descriptor whose owning `IoFuture` was cancelled before harvest.
+    pub fn close_orphaned_open(&mut self, orphan: OrphanedOpen) {
+        let _ = self.try_close_orphaned_open(orphan);
     }
 
     /// Stages an `IORING_OP_NOP` SQE for `key` directly onto the submission ring.
@@ -1980,6 +2249,9 @@ impl<'a> LinuxUring<'a> {
                     sqe.flags = fl;
                     sqe.off = len;
                 } else {
+                    if self.synthetic_cqes.is_full() {
+                        return false;
+                    }
                     let res = match handle {
                         RawIoHandle::OsFd(fd) => super::ftruncate_fd(fd, len).map(|()| 0),
                         RawIoHandle::DirectSlot { .. } => Err(Errno::EOPNOTSUPP),
@@ -2022,7 +2294,14 @@ impl<'a> LinuxUring<'a> {
                     // fixed file table (`file_slot != 0`), because direct descriptors are scoped
                     // to the `O_CLOEXEC` ring fd and never enter the POSIX fd table.
                     sc.open_how.flags &= !crate::path::OpenFlags::CLOEXEC.bits();
-                    sqe.file_index = IORING_FILE_INDEX_ALLOC;
+                    let Some(fidx) = self.claim_direct_file_index(slot_idx) else {
+                        return self.push_synthetic_cqe(Completion::for_key(
+                            key,
+                            Err(Errno::ENFILE),
+                            CompletionFlags::NONE,
+                        ));
+                    };
+                    sqe.file_index = fidx;
                 }
             }
             OpDescriptor::Statx {
@@ -2087,6 +2366,9 @@ impl<'a> LinuxUring<'a> {
                     RawIoHandle::DirectSlot { slot, .. } => {
                         sqe.fd = 0;
                         sqe.file_index = slot.saturating_add(1);
+                        if let Some(bits) = &mut self.tier3_direct_bits {
+                            let _ = bits.clear_bit(slot as usize);
+                        }
                     }
                     RawIoHandle::Virtual { .. } => return self.fail_bad_handle(key),
                 }
@@ -2112,7 +2394,14 @@ impl<'a> LinuxUring<'a> {
                             CompletionFlags::NONE,
                         ));
                     }
-                    sqe.file_index = IORING_FILE_INDEX_ALLOC;
+                    let Some(fidx) = self.claim_direct_file_index(slot_idx) else {
+                        return self.push_synthetic_cqe(Completion::for_key(
+                            key,
+                            Err(Errno::ENFILE),
+                            CompletionFlags::NONE,
+                        ));
+                    };
+                    sqe.file_index = fidx;
                     sqe.op_flags = nonblock;
                 } else {
                     sqe.op_flags = cloexec | nonblock;
@@ -2138,6 +2427,7 @@ impl<'a> LinuxUring<'a> {
                                 key,
                                 listener,
                                 allocate_direct_slot,
+                                in_kernel: true,
                             },
                         );
                     }
@@ -2191,7 +2481,8 @@ impl<'a> LinuxUring<'a> {
                                 key,
                                 sock,
                                 flags,
-                                active_bid: sw_buf.bid,
+                                active_buf: Some(sw_buf),
+                                in_kernel: true,
                             },
                         );
                     } else {
@@ -2331,7 +2622,75 @@ impl<'a> LinuxUring<'a> {
             }
             OpDescriptor::AsyncCancel { target_key } => {
                 if self.active_rearms != 0 {
-                    self.set_rearm(target_key.index() as usize, RearmKind::None);
+                    let t_idx = target_key.index() as usize;
+                    if let Some(kind) = self.rearms.get(t_idx).copied() {
+                        match kind {
+                            RearmKind::Accept {
+                                key: r_key,
+                                in_kernel,
+                                ..
+                            } if r_key == target_key => {
+                                if !in_kernel {
+                                    if self.synthetic_cqes.len().saturating_add(2)
+                                        > self.synthetic_cqes.capacity()
+                                    {
+                                        return false;
+                                    }
+                                    let _ = self.push_synthetic_cqe(Completion::for_key(
+                                        target_key,
+                                        Err(Errno::ECANCELED),
+                                        CompletionFlags::NONE,
+                                    ));
+                                    let _ = self.push_synthetic_cqe(Completion::for_key(
+                                        key,
+                                        Ok(1),
+                                        CompletionFlags::NONE,
+                                    ));
+                                    self.set_rearm(t_idx, RearmKind::None);
+                                    return true;
+                                }
+                                self.set_rearm(t_idx, RearmKind::None);
+                            }
+                            RearmKind::RecvProvided {
+                                key: r_key,
+                                active_buf,
+                                in_kernel,
+                                ..
+                            } if r_key == target_key => {
+                                if !in_kernel {
+                                    if self.synthetic_cqes.len().saturating_add(2)
+                                        > self.synthetic_cqes.capacity()
+                                    {
+                                        return false;
+                                    }
+                                    let _ = self.push_synthetic_cqe(Completion::for_key(
+                                        target_key,
+                                        Err(Errno::ECANCELED),
+                                        CompletionFlags::NONE,
+                                    ));
+                                    let _ = self.push_synthetic_cqe(Completion::for_key(
+                                        key,
+                                        Ok(1),
+                                        CompletionFlags::NONE,
+                                    ));
+                                    if let Some(buf) = active_buf
+                                        && let Some(pbuf) = &mut self.pbuf
+                                    {
+                                        pbuf.return_unused_sw_buf(buf);
+                                    }
+                                    self.set_rearm(t_idx, RearmKind::None);
+                                    return true;
+                                }
+                                if let Some(buf) = active_buf
+                                    && let Some(pbuf) = &mut self.pbuf
+                                {
+                                    pbuf.return_unused_sw_buf(buf);
+                                }
+                                self.set_rearm(t_idx, RearmKind::None);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 sqe.opcode = IORING_OP_ASYNC_CANCEL;
                 sqe.fd = -1;
@@ -2391,13 +2750,16 @@ impl<'a> LinuxUring<'a> {
                 let raw_cqe = unsafe { ptr::read(cqe_ptr) };
                 head = head.wrapping_add(1);
 
-                if (raw_cqe.flags & IORING_CQE_F_SKIP) != 0
-                    || raw_cqe.user_data == Completion::INTERNAL_TIMEOUT_USER_DATA
-                {
+                if (raw_cqe.flags & IORING_CQE_F_SKIP) != 0 {
+                    continue;
+                }
+                if raw_cqe.user_data == Completion::INTERNAL_TIMEOUT_USER_DATA {
+                    self.timeout_armed = false;
                     continue;
                 }
                 if raw_cqe.user_data == Completion::INTERNAL_EVENTFD_USER_DATA {
-                    if raw_cqe.res >= 0 {
+                    self.eventfd_armed = false;
+                    if raw_cqe.res != -i32::from(Errno::ECANCELED.as_raw()) && !self.closed {
                         rearm_eventfd = true;
                     }
                     continue;
@@ -2405,8 +2767,15 @@ impl<'a> LinuxUring<'a> {
 
                 let mut comp =
                     Completion::from_raw_cqe(raw_cqe.user_data, raw_cqe.res, raw_cqe.flags);
+                if self.active_tier3_direct != 0 {
+                    self.finish_tier3_direct_open(&mut comp);
+                }
                 if self.active_rearms != 0 {
                     self.intercept_tier3_rearm(&mut comp);
+                } else if let Some(bid) = comp.flags.provided_buffer_id()
+                    && let Some(pbuf) = &mut self.pbuf
+                {
+                    pbuf.on_kernel_buffer_retired(bid, comp.flags.has_buffer_more());
                 }
                 if let Some(dst) = out.get_mut(count) {
                     *dst = comp;
@@ -2444,6 +2813,9 @@ impl<'a> LinuxUring<'a> {
     /// Submits all staged SQEs (and flushes deferred taskwork / CQ overflow if flagged) without blocking.
     #[inline]
     pub fn submit_nonblocking(&mut self) -> Result<usize, Errno> {
+        if self.eventfd.is_some() && !self.eventfd_armed && !self.closed {
+            self.arm_eventfd_read();
+        }
         if !self.pending_rearms.is_empty() {
             self.drain_pending_rearms()?;
         }
@@ -2488,6 +2860,9 @@ impl<'a> LinuxUring<'a> {
         min_complete: u32,
         timeout: Option<Duration>,
     ) -> Result<usize, Errno> {
+        if self.eventfd.is_some() && !self.eventfd_armed && !self.closed {
+            self.arm_eventfd_read();
+        }
         if !self.pending_rearms.is_empty() {
             self.drain_pending_rearms()?;
         }
@@ -2530,8 +2905,22 @@ impl<'a> LinuxUring<'a> {
                 };
             }
 
-            // Tier-3 fallback when `IORING_FEAT_EXT_ARG` is masked off: push standalone `IORING_OP_TIMEOUT` SQE.
-            if self.ptrs.sq_space() == 0 {
+            // Tier-3 fallback when `IORING_FEAT_EXT_ARG` is masked off: push standalone `IORING_OP_TIMEOUT` SQE
+            // with `off = min_complete` so the kernel auto-retires the timeout as soon as `min_complete` CQEs arrive.
+            if self.timeout_armed {
+                if !self.ptrs.has_sq_space() {
+                    let _ = self.submit_nonblocking()?;
+                }
+                let _ = self.ptrs.push_sqe(IoUringSqe {
+                    opcode: IORING_OP_ASYNC_CANCEL,
+                    fd: -1,
+                    addr: Completion::INTERNAL_TIMEOUT_USER_DATA,
+                    user_data: Completion::INTERNAL_CANCEL_USER_DATA,
+                    ..IoUringSqe::zeroed()
+                });
+                let _ = self.submit_nonblocking()?;
+            }
+            if !self.ptrs.has_sq_space() {
                 let _ = self.submit_nonblocking()?;
             }
             let t_sqe = IoUringSqe {
@@ -2539,10 +2928,14 @@ impl<'a> LinuxUring<'a> {
                 fd: -1,
                 addr: (&raw const *self.timeout_ts).addr() as u64,
                 len: 1,
+                off: u64::from(min_complete),
                 user_data: Completion::INTERNAL_TIMEOUT_USER_DATA,
                 ..IoUringSqe::zeroed()
             };
-            let _ = self.ptrs.push_sqe(t_sqe);
+            if !self.ptrs.push_sqe(t_sqe) {
+                return Err(Errno::EBUSY);
+            }
+            self.timeout_armed = true;
         }
 
         let to_submit = self.ptrs.flush_sq_tail();
@@ -2621,7 +3014,53 @@ impl<'a> LinuxUring<'a> {
         }
     }
 
+    #[inline]
+    fn claim_direct_file_index(&mut self, slot_idx: usize) -> Option<u32> {
+        let Some(bits) = &mut self.tier3_direct_bits else {
+            return Some(IORING_FILE_INDEX_ALLOC);
+        };
+        let mut out = [0u32; 1];
+        if bits.claim_next_zeros(&mut out) != 1 {
+            return None;
+        }
+        let direct_slot = out[0];
+        if let Some(pend) = self.tier3_pending_direct.get_mut(slot_idx) {
+            *pend = direct_slot;
+            self.active_tier3_direct = self.active_tier3_direct.saturating_add(1);
+        }
+        Some(direct_slot.saturating_add(1))
+    }
+
+    fn finish_tier3_direct_open(&mut self, comp: &mut Completion) {
+        let Some(key) = comp.slot_key() else {
+            return;
+        };
+        let slot_idx = key.index() as usize;
+        let Some(pend) = self.tier3_pending_direct.get_mut(slot_idx) else {
+            return;
+        };
+        let direct_slot = *pend;
+        if direct_slot == u32::MAX {
+            return;
+        }
+        *pend = u32::MAX;
+        self.active_tier3_direct = self.active_tier3_direct.saturating_sub(1);
+        match comp.result {
+            Ok(_) => {
+                comp.result = Ok(direct_slot);
+            }
+            Err(_) => {
+                if let Some(bits) = &mut self.tier3_direct_bits {
+                    let _ = bits.clear_bit(direct_slot as usize);
+                }
+            }
+        }
+    }
+
     fn fail_bad_handle(&mut self, key: SlotKey) -> bool {
+        if self.synthetic_cqes.is_full() {
+            return false;
+        }
         self.push_synthetic_cqe(Completion::for_key(
             key,
             Err(Errno::EBADF),
@@ -2630,6 +3069,9 @@ impl<'a> LinuxUring<'a> {
     }
 
     fn arm_eventfd_read(&mut self) {
+        if self.eventfd_armed || self.closed {
+            return;
+        }
         let Some(efd) = self.eventfd else {
             return;
         };
@@ -2642,7 +3084,9 @@ impl<'a> LinuxUring<'a> {
             user_data: Completion::INTERNAL_EVENTFD_USER_DATA,
             ..IoUringSqe::zeroed()
         };
-        let _ = self.ptrs.push_sqe(sqe);
+        if self.ptrs.push_sqe(sqe) {
+            self.eventfd_armed = true;
+        }
     }
 
     #[inline]
@@ -2662,16 +3106,40 @@ impl<'a> LinuxUring<'a> {
 
     fn intercept_tier3_rearm(&mut self, comp: &mut Completion) {
         let Some(key) = comp.slot_key() else {
+            if let Some(bid) = comp.flags.provided_buffer_id()
+                && let Some(pbuf) = &mut self.pbuf
+            {
+                pbuf.on_kernel_buffer_retired(bid, comp.flags.has_buffer_more());
+            }
             return;
         };
         let slot_idx = key.index() as usize;
         let Some(kind) = self.rearms.get(slot_idx).copied() else {
+            if let Some(bid) = comp.flags.provided_buffer_id()
+                && let Some(pbuf) = &mut self.pbuf
+            {
+                pbuf.on_kernel_buffer_retired(bid, comp.flags.has_buffer_more());
+            }
             return;
         };
         match kind {
-            RearmKind::Accept { key: r_key, .. } if r_key == key => {
+            RearmKind::Accept {
+                key: r_key,
+                listener,
+                allocate_direct_slot,
+                ..
+            } if r_key == key => {
                 if comp.result.is_ok() {
                     comp.flags = comp.flags.union(CompletionFlags::MORE);
+                    self.set_rearm(
+                        slot_idx,
+                        RearmKind::Accept {
+                            key,
+                            listener,
+                            allocate_direct_slot,
+                            in_kernel: false,
+                        },
+                    );
                     let _ = self.pending_rearms.try_push(key);
                 } else {
                     self.set_rearm(slot_idx, RearmKind::None);
@@ -2679,25 +3147,53 @@ impl<'a> LinuxUring<'a> {
             }
             RearmKind::RecvProvided {
                 key: r_key,
-                active_bid,
+                sock,
+                flags,
+                active_buf,
                 ..
             } if r_key == key => match comp.result {
                 Ok(n) if n > 0 => {
-                    comp.flags = comp
-                        .flags
-                        .union(CompletionFlags::MORE)
-                        .with_provided_buffer_id(active_bid);
+                    if let Some(buf) = active_buf {
+                        comp.flags = comp
+                            .flags
+                            .union(CompletionFlags::MORE)
+                            .with_provided_buffer_id(buf.bid);
+                        if let Some(pbuf) = &mut self.pbuf {
+                            pbuf.on_kernel_buffer_retired(buf.bid, false);
+                        }
+                    }
+                    self.set_rearm(
+                        slot_idx,
+                        RearmKind::RecvProvided {
+                            key,
+                            sock,
+                            flags,
+                            active_buf: None,
+                            in_kernel: false,
+                        },
+                    );
                     let _ = self.pending_rearms.try_push(key);
                 }
                 Ok(_) | Err(_) => {
+                    if let Some(buf) = active_buf
+                        && let Some(pbuf) = &mut self.pbuf
+                    {
+                        pbuf.return_unused_sw_buf(buf);
+                    }
                     self.set_rearm(slot_idx, RearmKind::None);
                 }
             },
-            _ => {}
+            _ => {
+                if let Some(bid) = comp.flags.provided_buffer_id()
+                    && let Some(pbuf) = &mut self.pbuf
+                {
+                    pbuf.on_kernel_buffer_retired(bid, comp.flags.has_buffer_more());
+                }
+            }
         }
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     fn drain_pending_rearms(&mut self) -> Result<(), Errno> {
         while let Some(&key) = self.pending_rearms.as_slices().0.first() {
             if self.ptrs.sq_space() == 0 {
@@ -2722,14 +3218,25 @@ impl<'a> LinuxUring<'a> {
                     key: r_key,
                     listener,
                     allocate_direct_slot,
+                    ..
                 } if r_key == key => {
                     let Some((fd, fl)) = Self::encode_target_handle(listener) else {
+                        self.set_rearm(slot_idx, RearmKind::None);
                         continue;
                     };
                     let nonblock = crate::path::OpenFlags::NONBLOCK.bits() as u32;
                     let cloexec = crate::path::OpenFlags::CLOEXEC.bits() as u32;
                     let (file_index, op_flags) = if allocate_direct_slot {
-                        (IORING_FILE_INDEX_ALLOC, nonblock)
+                        let Some(fidx) = self.claim_direct_file_index(slot_idx) else {
+                            self.set_rearm(slot_idx, RearmKind::None);
+                            let _ = self.synthetic_cqes.try_push(Completion::for_key(
+                                key,
+                                Err(Errno::ENFILE),
+                                CompletionFlags::NONE,
+                            ));
+                            continue;
+                        };
+                        (fidx, nonblock)
                     } else {
                         (0, cloexec | nonblock)
                     };
@@ -2742,7 +3249,17 @@ impl<'a> LinuxUring<'a> {
                         user_data: key.to_u64(),
                         ..IoUringSqe::zeroed()
                     };
-                    let _ = self.ptrs.push_sqe(sqe);
+                    if self.ptrs.push_sqe(sqe) {
+                        self.set_rearm(
+                            slot_idx,
+                            RearmKind::Accept {
+                                key,
+                                listener,
+                                allocate_direct_slot,
+                                in_kernel: true,
+                            },
+                        );
+                    }
                 }
                 RearmKind::RecvProvided {
                     key: r_key,
@@ -2752,15 +3269,6 @@ impl<'a> LinuxUring<'a> {
                 } if r_key == key => {
                     if let Some(sw_buf) = self.pbuf.as_mut().and_then(ProvidedBufGroup::pop_sw_buf)
                     {
-                        self.set_rearm(
-                            slot_idx,
-                            RearmKind::RecvProvided {
-                                key,
-                                sock,
-                                flags,
-                                active_bid: sw_buf.bid,
-                            },
-                        );
                         if let Some((fd, fl)) = Self::encode_target_handle(sock) {
                             let sqe = IoUringSqe {
                                 opcode: IORING_OP_RECV,
@@ -2772,7 +3280,23 @@ impl<'a> LinuxUring<'a> {
                                 user_data: key.to_u64(),
                                 ..IoUringSqe::zeroed()
                             };
-                            let _ = self.ptrs.push_sqe(sqe);
+                            if self.ptrs.push_sqe(sqe) {
+                                self.set_rearm(
+                                    slot_idx,
+                                    RearmKind::RecvProvided {
+                                        key,
+                                        sock,
+                                        flags,
+                                        active_buf: Some(sw_buf),
+                                        in_kernel: true,
+                                    },
+                                );
+                            } else if let Some(pbuf) = &mut self.pbuf {
+                                pbuf.return_unused_sw_buf(sw_buf);
+                            }
+                        } else if let Some(pbuf) = &mut self.pbuf {
+                            pbuf.return_unused_sw_buf(sw_buf);
+                            self.set_rearm(slot_idx, RearmKind::None);
                         }
                     } else {
                         self.set_rearm(slot_idx, RearmKind::None);
@@ -2903,44 +3427,54 @@ impl<'a> LinuxUring<'a> {
         ),
         RuntimeError,
     > {
-        // Attempt 1: Tier 1 (`NO_MMAP` + optional `NO_SQARRAY` carved directly from `arena`).
+        // Attempt 1: Tier 1 (`NO_MMAP` + optional `NO_SQARRAY` carved once from `arena` without waste).
         if mask.allows(KernelCapMask::ALLOW_NO_MMAP) {
             let ring_align = arena.base_alignment().min(Align::PAGE_64K);
             let page = ring_align.as_usize();
             let try_no_sqarr = mask.allows(KernelCapMask::ALLOW_NO_SQARRAY);
+            let sqarr_bytes = (sq_req as usize).saturating_mul(size_of::<u32>());
+            let max_sqes_len = (sq_req as usize)
+                .saturating_mul(size_of::<IoUringSqe>())
+                .saturating_add(sqarr_bytes)
+                .div_ceil(page)
+                .saturating_mul(page);
+            let max_rings_len = 64usize
+                .saturating_add((cq_req as usize).saturating_mul(size_of::<IoUringCqe>()))
+                .saturating_add(sqarr_bytes)
+                .div_ceil(page)
+                .saturating_mul(page);
+            let max_total_len = max_sqes_len.saturating_add(max_rings_len);
 
-            for no_sqarr in [try_no_sqarr, false] {
-                if !try_no_sqarr && no_sqarr {
-                    continue;
+            if arena
+                .ensure_chunks_fit(&[(max_total_len, ring_align)])
+                .is_ok()
+            {
+                let mut sub = arena.split(max_total_len, ring_align)?;
+                let (mem_slice, was_zeroed) = sub.split_raw(max_total_len, ring_align)?;
+                if !was_zeroed {
+                    for b in &mut *mem_slice {
+                        let _ = b.write(0);
+                    }
                 }
-                let sqes_raw = (sq_req as usize)
-                    .saturating_mul(size_of::<IoUringSqe>())
-                    .saturating_add(if no_sqarr {
-                        0
-                    } else {
-                        (sq_req as usize).saturating_mul(size_of::<u32>())
-                    });
-                let sqes_len = sqes_raw.div_ceil(page).saturating_mul(page);
-                let rings_raw = 64usize
-                    .saturating_add((cq_req as usize).saturating_mul(size_of::<IoUringCqe>()))
-                    .saturating_add(if no_sqarr {
-                        0
-                    } else {
-                        (sq_req as usize).saturating_mul(size_of::<u32>())
-                    });
-                let rings_len = rings_raw.div_ceil(page).saturating_mul(page);
-                let total_len = sqes_len.saturating_add(rings_len);
+                let base_ptr = mem_slice.as_mut_ptr().cast::<u8>();
+                let mut dirtied = false;
 
-                if arena.ensure_chunks_fit(&[(total_len, ring_align)]).is_ok() {
-                    let mut sub = arena.split(total_len, ring_align)?;
-                    let (mem_slice, was_zeroed) = sub.split_raw(total_len, ring_align)?;
-                    if !was_zeroed {
+                for no_sqarr in [try_no_sqarr, false] {
+                    if !try_no_sqarr && no_sqarr {
+                        continue;
+                    }
+                    if dirtied {
                         for b in &mut *mem_slice {
                             let _ = b.write(0);
                         }
                     }
-                    let base_ptr = mem_slice.as_mut_ptr().cast::<u8>();
-                    // SAFETY: `sqes_len <= total_len` within `mem_slice`.
+                    dirtied = true;
+
+                    let sqes_raw = (sq_req as usize)
+                        .saturating_mul(size_of::<IoUringSqe>())
+                        .saturating_add(if no_sqarr { 0 } else { sqarr_bytes });
+                    let sqes_len = sqes_raw.div_ceil(page).saturating_mul(page);
+                    // SAFETY: `sqes_len <= max_sqes_len <= max_total_len` within `mem_slice`.
                     let rings_ptr = unsafe { base_ptr.add(sqes_len) };
 
                     let mut flags = IORING_SETUP_CQSIZE
@@ -2986,8 +3520,6 @@ impl<'a> LinuxUring<'a> {
                             }
                         }
                     }
-                } else {
-                    break;
                 }
             }
         }

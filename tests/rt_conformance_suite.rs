@@ -46,7 +46,7 @@ use rcore::sys::uring::{KernelCapMask, UringTier};
 #[cfg(not(miri))]
 use rcore::time::OsClock;
 
-const SCENARIO_COUNT: usize = 68;
+const SCENARIO_COUNT: usize = 76;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -363,9 +363,7 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
     buf = b;
     report.record(20, r20.map(|n| n as u64), 0);
 
-    // S21: `ftruncate` on `RDONLY` handle -> `EINVAL` or `EBADF` (Linux VFS returns `EINVAL`, wait — let's check!)
-    // Actually on Linux VFS `do_ftruncate`: `! (file->f_mode & FMODE_WRITE)` returns `-EINVAL`!
-    // Let's test `ftruncate` on `bad_file` (`EBADF`) in S21, and `fallocate` on `ro_file` (`EBADF`) in S22!
+    // S21: `ftruncate` on invalid `EBADF` handle -> `EBADF`; S22: `fallocate` on `RDONLY` handle -> `EBADF`
     let r21 = ctx.ftruncate(&env.bad_file, 0, None).await;
     report.record(21, r21.map(|()| 0), 0);
 
@@ -651,20 +649,8 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
     let (_, b) = ctx
         .unlink_at(env.quota_dir, b"quota_fill.bin", 0, buf, None)
         .await;
-    buf = b;
-    report.record(47, s47_res, 0);
-
-    // Clean up filesystem entries inside `root`.
-    let (_, b) = ctx.unlink_at(root, b"sub/c.bin", 0, buf, None).await;
-    buf = b;
-    let (_, b) = ctx.unlink_at(root, b"sub", 0x200, buf, None).await;
-    buf = b;
-    let (_, b) = ctx.unlink_at(root, b"sub2", 0x200, buf, None).await;
-    buf = b;
-    let (_, b) = ctx.unlink_at(root, b"sym_out", 0, buf, None).await;
-    buf = b;
-    let (_, b) = ctx.unlink_at(root, b"sym_in", 0, buf, None).await;
     drop(b);
+    report.record(47, s47_res, 0);
 
     // ========================================================================
     // Group C: TCP, `SEND_ZC`, Half-Close, `EPIPE`, `ECONNRESET`, `ECONNREFUSED`, Multishot, UDP
@@ -1057,6 +1043,189 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
         sum_ch += v;
     }
     report.record(67, r67, sum_ch);
+
+    // S68..S75: Extended VFS differential fidelity scenarios!
+    let Some(mut vbuf) = pool.acquire_one() else {
+        fail_scenario(72, b"acquire vbuf for S68..S75 failed", 68);
+    };
+
+    // S68: `ftruncate` on valid `O_RDONLY` regular file handle -> `EINVAL`
+    let (ro68_res, b) = ctx
+        .open_file_at(root, b"sub/c.bin", OpenHow::read_only(), None, vbuf, None)
+        .await;
+    vbuf = b;
+    let Ok(ro68) = ro68_res else {
+        fail_scenario(72, b"open sub/c.bin read_only failed", 68);
+    };
+    let r68 = ctx.ftruncate(&ro68, 0, None).await;
+    report.record(68, r68.map(|()| 0), 0);
+    let _ = ctx.close_raw(ro68.into_raw(), None).await;
+
+    // S69 & S70: `fallocate(len=0)` -> `EINVAL`, and `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE (0x03)`
+    let (punch_res, b) = ctx
+        .open_file_at(
+            root,
+            b"sub/punch.bin",
+            OpenHow::create_read_write(FileMode::PRIVATE_FILE),
+            None,
+            vbuf,
+            None,
+        )
+        .await;
+    vbuf = b;
+    let Ok(punch_f) = punch_res else {
+        fail_scenario(73, b"open sub/punch.bin failed", 69);
+    };
+    let r69 = ctx.fallocate(&punch_f, 0, 0, 0, None).await;
+    report.record(69, r69.map(|()| 0), 0);
+
+    let _ = vbuf.resize_zeroed(4096);
+    for (i, slot) in vbuf.as_mut_slice().iter_mut().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *slot = (i as u8).wrapping_mul(13).wrapping_add(5);
+        }
+    }
+    let (_, b) = ctx.write_at(&punch_f, 0, vbuf, None).await;
+    vbuf = b;
+    let r70 = ctx.fallocate(&punch_f, 0x03, 0, 4096, None).await;
+    let (st70, b) = ctx.statx(root, b"sub/punch.bin", vbuf, None).await;
+    let (_, dg70, b) = read_exact_digest(ctx, &punch_f, 0, 4096, b).await;
+    vbuf = b;
+    let _ = ctx.close_raw(punch_f.into_raw(), None).await;
+    let (_, b) = ctx.unlink_at(root, b"sub/punch.bin", 0, vbuf, None).await;
+    vbuf = b;
+    report.record(70, r70.and_then(|()| st70.map(|s| s.size)), dg70);
+
+    // S71: `open_file_at("sub/c.bin/", read_only)` trailing slash on regular file -> `ENOTDIR`
+    let (r71, b) = ctx
+        .open_file_at(root, b"sub/c.bin/", OpenHow::read_only(), None, vbuf, None)
+        .await;
+    vbuf = b;
+    report.record(71, r71.map(|_| 1), 0);
+
+    // S72: `statx(root, b"", flags=0)` empty path without `AT_EMPTY_PATH` -> `ENOENT`
+    let Ok(sub72) = Submission::statx(root, b"", rcore::io::STATX_BASIC_STATS, 0, &mut vbuf) else {
+        fail_scenario(74, b"Submission::statx S72 failed", 72);
+    };
+    let (res72, dma72) = ctx
+        .submit_io(sub72, rcore::io::DmaResource::ReadBuf(vbuf), None)
+        .await;
+    let Some(recovered72) = dma72.into_io_buf() else {
+        fail_scenario(74, b"into_io_buf S72 failed", 72);
+    };
+    vbuf = recovered72;
+    report.record(72, res72.map(u64::from), 0);
+
+    // S73: `statx(root, b"", AT_EMPTY_PATH = 0x1000)` -> `Ok(1)` (`is_dir == true`)
+    let Ok(sub73) = Submission::statx(root, b"", rcore::io::STATX_BASIC_STATS, 0x1000, &mut vbuf)
+    else {
+        fail_scenario(74, b"Submission::statx S73 failed", 73);
+    };
+    let (res73, dma73) = ctx
+        .submit_io(sub73, rcore::io::DmaResource::ReadBuf(vbuf), None)
+        .await;
+    let Some(mut recovered73) = dma73.into_io_buf() else {
+        fail_scenario(74, b"into_io_buf S73 failed", 73);
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Kernel/simulator wrote `statx` header into `0..STATX_PATH_OFFSET`.
+    unsafe {
+        recovered73.set_init_len(rcore::io::STATX_PATH_OFFSET);
+    }
+    let s73 = res73.and_then(|_| {
+        rcore::io::decode_statx_buffer(recovered73.as_slice())
+            .ok_or(Errno::EINVAL)
+            .map(|st| u64::from(st.is_dir))
+    });
+    vbuf = recovered73;
+    report.record(73, s73, 0);
+
+    // S74: `statx` on confined symlink `sym_c -> sub/c.bin`: default follows (`is_regular, 4096`),
+    // `AT_SYMLINK_NOFOLLOW (0x100)` stats symlink itself (`is_symlink == true`)!
+    let (st_follow, b) = ctx.statx(root, b"sym_c", vbuf, None).await;
+    vbuf = b;
+    let Ok(sub74) = Submission::statx(
+        root,
+        b"sym_c",
+        rcore::io::STATX_BASIC_STATS,
+        0x0100,
+        &mut vbuf,
+    ) else {
+        fail_scenario(75, b"Submission::statx S74 failed", 74);
+    };
+    let (res74_nf, dma74) = ctx
+        .submit_io(sub74, rcore::io::DmaResource::ReadBuf(vbuf), None)
+        .await;
+    let Some(mut recovered74) = dma74.into_io_buf() else {
+        fail_scenario(75, b"into_io_buf S74 failed", 74);
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `statx` wrote `0..STATX_PATH_OFFSET`.
+    unsafe {
+        recovered74.set_init_len(rcore::io::STATX_PATH_OFFSET);
+    }
+    let nf_is_sym = res74_nf.is_ok()
+        && rcore::io::decode_statx_buffer(recovered74.as_slice()).is_some_and(|s| s.is_symlink);
+    vbuf = recovered74;
+    let s74 = match st_follow {
+        Ok(sf) if sf.is_regular && nf_is_sym => Ok(sf.size),
+        Ok(_) => Err(Errno::EINVAL),
+        Err(e) => Err(e),
+    };
+    report.record(74, s74, 0);
+
+    // S75: `rename_at2` with `RENAME_EXCHANGE = 2` atomically exchanging `sub/ex1` (512B) & `sub/ex2` (1024B)
+    let (ex1_r, b) = ctx
+        .open_file_at(
+            root,
+            b"sub/ex1",
+            OpenHow::create_read_write(FileMode::PRIVATE_FILE),
+            None,
+            vbuf,
+            None,
+        )
+        .await;
+    let (ex2_r, b) = ctx
+        .open_file_at(
+            root,
+            b"sub/ex2",
+            OpenHow::create_read_write(FileMode::PRIVATE_FILE),
+            None,
+            b,
+            None,
+        )
+        .await;
+    vbuf = b;
+    if let (Ok(f1), Ok(f2)) = (ex1_r, ex2_r) {
+        let _ = ctx.ftruncate(&f1, 512, None).await;
+        let _ = ctx.ftruncate(&f2, 1024, None).await;
+        let _ = ctx.close_raw(f1.into_raw(), None).await;
+        let _ = ctx.close_raw(f2.into_raw(), None).await;
+    }
+    let (rx75, b) = ctx
+        .rename_at2(root, b"sub/ex1", root, b"sub/ex2", 2, vbuf, None)
+        .await;
+    vbuf = b;
+    let (st_ex1, b) = ctx.statx(root, b"sub/ex1", vbuf, None).await;
+    vbuf = b;
+    let (st_ex2, b) = ctx.statx(root, b"sub/ex2", vbuf, None).await;
+    vbuf = b;
+    let (_, b) = ctx.unlink_at(root, b"sub/ex1", 0, vbuf, None).await;
+    let (_, b) = ctx.unlink_at(root, b"sub/ex2", 0, b, None).await;
+    let (_, b) = ctx.unlink_at(root, b"sub/c.bin", 0, b, None).await;
+    let (_, b) = ctx.unlink_at(root, b"sub", 0x200, b, None).await;
+    let (_, b) = ctx.unlink_at(root, b"sub2", 0x200, b, None).await;
+    let (_, b) = ctx.unlink_at(root, b"sym_out", 0, b, None).await;
+    let (_, b) = ctx.unlink_at(root, b"sym_in", 0, b, None).await;
+    let (_, b) = ctx.unlink_at(root, b"sym_c", 0, b, None).await;
+    drop(b);
+    let s75 = match (rx75, st_ex1, st_ex2) {
+        (Ok(()), Ok(s1), Ok(s2)) if s1.size == 1024 && s2.size == 512 => Ok(s1.size + s2.size),
+        (Err(e), _, _) => Err(e),
+        _ => Err(Errno::EIO),
+    };
+    report.record(75, s75, 0);
 }
 
 async fn read_exact_digest<'a>(
@@ -1221,6 +1390,10 @@ fn run_sim_conformance(
         || engine
             .storage_mut()
             .create_symlink(0, &root_dir_val, b"sym_in", b"sub/a.bin")
+            .is_err()
+        || engine
+            .storage_mut()
+            .create_symlink(0, &root_dir_val, b"sym_c", b"sub/c.bin")
             .is_err()
     {
         fail(89, b"SimStorage::create_symlink failed");
@@ -1424,21 +1597,12 @@ fn run_uring_conformance(
     let root_dfd = DirFd::from_fd(raw_root_fd);
     if rcore::sys::symlink_at_sync(b"../outside", root_dfd, b"sym_out").is_err()
         || rcore::sys::symlink_at_sync(b"sub/a.bin", root_dfd, b"sym_in").is_err()
+        || rcore::sys::symlink_at_sync(b"sub/c.bin", root_dfd, b"sym_c").is_err()
     {
         fail(120, b"symlink_at_sync failed");
     }
 
-    // If `/tmp/rcore_full` (64K tmpfs in QEMU VMs) is mounted, use it directly for S47 `ENOSPC`!
-    // Otherwise (on unrestricted host `/tmp`), synthesize a closed/read-only check or mount check?
-    // Wait: let's check if `/tmp/rcore_full` exists; if NOT (e.g. developer host `/tmp` with GBs free),
-    // how should S47 deterministically hit `ENOSPC` on an unprivileged host without `mount`?
-    // Look at `SimStorage::exec_write_at` vs Linux: `/dev/full`!!
-    // WAIT A SECOND!! ON EVERY LINUX HOST AND EVERY LINUX VM (`devtmpfs`), WRITING TO `/dev/full`
-    // ALWAYS RETURNS `Err(Errno::ENOSPC)` DETERMINISTICALLY WITHOUT ROOT MOUNT PRIVILEGES!!
-    // Let's check `/tmp/rcore_full` first (testing real 64K `tmpfs` block exhaustion in all 33 QEMU VMs!),
-    // and if `/tmp/rcore_full` is not mounted on a developer laptop, fall back to `/dev` + symlink
-    // `quota_fill.bin -> /dev/full`? No, `RESOLVE_BENEATH` blocks `/dev/full` symlink, so if `/tmp/rcore_full`
-    // is absent on host, we can open `/dev` (`ResolveFlags::NONE`) and write to `"full"`!
+    // Use `/tmp/rcore_full` (64K tmpfs in QEMU VMs) when mounted, falling back to `/dev/full` on unprivileged hosts.
     let (quota_dir_val, quota_is_dev_full) =
         rcore::sys::open_dir_sync(DirFd::AT_FDCWD, b"/tmp/rcore_full", ResolveFlags::NONE)
             .map_or_else(
@@ -1530,6 +1694,13 @@ fn run_uring_conformance(
     if let RawIoHandle::OsFd(qfd) = quota_dir.raw_handle() {
         let _ = rcore::sys::close_fd(qfd);
     }
+    let _ = rcore::sys::unlink_at_sync(root_dfd, b"quota_fill.bin", 0);
+    let _ = rcore::sys::unlink_at_sync(root_dfd, b"sub/c.bin", 0);
+    let _ = rcore::sys::unlink_at_sync(root_dfd, b"sub", 0x200);
+    let _ = rcore::sys::unlink_at_sync(root_dfd, b"sub2", 0x200);
+    let _ = rcore::sys::unlink_at_sync(root_dfd, b"sym_out", 0);
+    let _ = rcore::sys::unlink_at_sync(root_dfd, b"sym_in", 0);
+    let _ = rcore::sys::unlink_at_sync(root_dfd, b"sym_c", 0);
     let _ = rcore::sys::close_fd(raw_root_fd);
     let _ = rcore::sys::unlink_at_sync(DirFd::AT_FDCWD, dir_path, 0x200);
 
@@ -1760,6 +1931,14 @@ fn verify_expected_golden(golden: &[ScenarioRecord; SCENARIO_COUNT]) {
         (65, Ok(1)),
         (66, Err(Errno::ETIMEDOUT)),
         (67, Err(Errno::ETIMEDOUT)),
+        (68, Err(Errno::EINVAL)),
+        (69, Err(Errno::EINVAL)),
+        (70, Ok(4096)),
+        (71, Err(Errno::ENOTDIR)),
+        (72, Err(Errno::ENOENT)),
+        (73, Ok(1)),
+        (74, Ok(4096)),
+        (75, Ok(1536)),
     ];
     for &(idx, exp) in checks {
         if golden[idx].status != exp {
@@ -1805,7 +1984,7 @@ fn main(args: ProcessArgs) -> i32 {
         match run_uring_conformance(args, KernelCapMask::TIER1_OPTIMAL, None, 1) {
             Ok(t1) => assert_parity(&golden_sim, &t1, b"LinuxUring(Tier1/Auto)"),
             Err(RuntimeError::UnsupportedKernel) if allow_enosys => {
-                let _ = write_stdout_all(b"rt_conformance_suite ok (68/68 scenarios)\n");
+                let _ = write_stdout_all(b"rt_conformance_suite ok (76/76 scenarios)\n");
                 return 0;
             }
             Err(_) => fail(
@@ -1837,7 +2016,7 @@ fn main(args: ProcessArgs) -> i32 {
         verify_live_debug_root_wait_table(args);
     }
 
-    if write_stdout_all(b"rt_conformance_suite ok (68/68 scenarios)\n").is_err() {
+    if write_stdout_all(b"rt_conformance_suite ok (76/76 scenarios)\n").is_err() {
         return 1;
     }
     0

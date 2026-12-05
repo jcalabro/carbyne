@@ -1480,10 +1480,24 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     /// Batch-flushes up to `max_ops` `Staged` operations in-place directly from `staged_queue`
     /// (`0` intermediate stack copies), transitioning each to `Submitted` and invoking `emit(StagedOpView)`.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn flush_staged_batch<F>(&mut self, max_ops: usize, mut emit: F) -> usize
     where
         F: FnMut(StagedOpView<'_, 'pool>),
+    {
+        self.try_flush_staged_batch(max_ops, |view| {
+            emit(view);
+            true
+        })
+    }
+
+    /// Batch-flushes up to `max_ops` `Staged` operations while `emit` accepts each [`StagedOpView`].
+    /// If `emit` returns `false`, the operation remains in `Staged` state at the head of `staged_queue`
+    /// so zero operations are ever lost under kernel ring backpressure.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn try_flush_staged_batch<F>(&mut self, max_ops: usize, mut emit: F) -> usize
+    where
+        F: FnMut(StagedOpView<'_, 'pool>) -> bool,
     {
         if max_ops == 0 || self.staged_queue.is_empty() {
             return 0;
@@ -1492,7 +1506,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         let (s1, s2) = self.staged_queue.as_slices();
         let take1 = s1.len().min(max_ops);
         let take2 = s2.len().min(max_ops.wrapping_sub(take1));
-        let scanned = take1.wrapping_add(take2);
+        let mut consumed = 0usize;
         let mut flushed = 0u32;
 
         let slots = &mut self.slots;
@@ -1502,20 +1516,15 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         let debug_meta = &mut *self.debug_meta;
         let track_meta = self.track_debug_meta;
 
-        let mut flush_slice = |slice_part: &[SlotKey]| {
+        let mut flush_slice = |slice_part: &[SlotKey]| -> bool {
             for &key in slice_part {
                 if let Some(slot) = slots.get_mut(key)
                     && (slot.state_flags & STATE_MASK) == STATE_STAGED
                 {
-                    slot.state_flags = (slot.state_flags & !STATE_MASK) | STATE_SUBMITTED;
                     let is_nop = slot.is_nop();
                     let dma_tag = slot.dma_tag;
-                    flushed = flushed.wrapping_add(1);
-
                     let idx = key.index() as usize;
-                    if track_meta && let Some(meta) = debug_meta.get_mut(idx) {
-                        meta.state = InFlightSlotState::Submitted as u8;
-                    }
+
                     let submission = if is_nop {
                         Submission::nop()
                     } else if let Some(s_slot) = subs.get(idx) {
@@ -1540,7 +1549,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                         (None, ptr::null_mut(), 0)
                     };
                     let dma_len = clamp_view_dma_len(&submission, raw_span_len);
-                    emit(StagedOpView {
+                    let accepted = emit(StagedOpView {
                         key,
                         submission,
                         dma_ptr,
@@ -1548,36 +1557,66 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                         buf_index,
                         _marker: core::marker::PhantomData,
                     });
+                    if !accepted {
+                        return true;
+                    }
+
+                    slot.state_flags = (slot.state_flags & !STATE_MASK) | STATE_SUBMITTED;
+                    flushed = flushed.wrapping_add(1);
+                    if track_meta && let Some(meta) = debug_meta.get_mut(idx) {
+                        meta.state = InFlightSlotState::Submitted as u8;
+                    }
                 }
+                consumed = consumed.wrapping_add(1);
             }
+            false
         };
 
-        if let Some(part1) = s1.get(..take1) {
-            flush_slice(part1);
-        }
-        if take2 > 0
+        let halted = s1.get(..take1).is_some_and(&mut flush_slice);
+        if !halted
+            && take2 > 0
             && let Some(part2) = s2.get(..take2)
         {
-            flush_slice(part2);
+            let _ = flush_slice(part2);
         }
 
-        let _ = self.staged_queue.consume_front(scanned);
+        let _ = self.staged_queue.consume_front(consumed);
         self.staged_count = self.staged_count.wrapping_sub(flushed);
         self.submitted_count = self.submitted_count.wrapping_add(flushed);
         flushed as usize
     }
 
-    /// Pops the next target `SlotKey` requiring a kernel `IORING_OP_ASYNC_CANCEL` SQE.
-    pub const fn pop_next_cancel_request(&mut self) -> Option<SlotKey> {
-        while let Some(key) = self.cancel_queue.pop() {
-            if let Some(slot) = self.slots.get_mut(key) {
+    /// Peeks the next live target `SlotKey` requiring cancellation, pruning already-retired keys.
+    pub const fn peek_next_cancel_request(&mut self) -> Option<SlotKey> {
+        while let Some(&key) = self.cancel_queue.as_slices().0.first() {
+            if let Some(slot) = self.slots.get(key) {
                 let st = slot.state_flags & STATE_MASK;
                 if st == STATE_ZOMBIE || st == STATE_SUBMITTED {
                     return Some(key);
                 }
             }
+            let _ = self.cancel_queue.pop();
         }
         None
+    }
+
+    /// Pops the head of `cancel_queue` after [`Self::peek_next_cancel_request`] was dispatched.
+    pub const fn consume_cancel_request(&mut self) -> Option<SlotKey> {
+        self.cancel_queue.pop()
+    }
+
+    /// Pops the next target `SlotKey` requiring a kernel `IORING_OP_ASYNC_CANCEL` SQE.
+    pub fn pop_next_cancel_request(&mut self) -> Option<SlotKey> {
+        let key = self.peek_next_cancel_request()?;
+        let _ = self.cancel_queue.pop();
+        Some(key)
+    }
+
+    /// Peeks any newly-opened descriptor (`OpenAt2` / `Accept`) whose owning `IoFuture` was cancelled
+    /// before harvest without removing it until the backend has SQ space to close it.
+    #[must_use]
+    pub const fn peek_orphaned_open(&self) -> Option<OrphanedOpen> {
+        self.orphaned_opens.as_slices().0.first().copied()
     }
 
     /// Pops any newly-opened descriptor (`OpenAt2` / `Accept`) whose owning `IoFuture` was cancelled

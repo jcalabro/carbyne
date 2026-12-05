@@ -8,7 +8,8 @@ use crate::alloc::Arena;
 use crate::collections::FullError;
 use crate::io::{Completion, IoPool};
 use crate::sys::uring::{
-    BufRegMode, KernelCapMask, LinuxUring, ProvidedBufGroup, UringConfig, UringTier,
+    BufRegMode, KernelCapMask, LinuxUring, ProvidedBufGroup, RemoteWakeHandle, UringConfig,
+    UringTier,
 };
 use crate::time::{Clock, Duration, Instant, OsClock};
 use crate::{Errno, Fd};
@@ -65,10 +66,10 @@ fn remote_wake_uring_trampoline(ctx: *const ()) {
     if ctx.is_null() {
         return;
     }
-    // SAFETY: `ctx` points to `&'a LinuxUring<'a>` allocated in `Arena<'a>`, valid until
-    // `UringReactor::drop` clears `remote_wake_notify` prior to `shutdown_ring()`.
-    let ring = unsafe { &*ctx.cast::<LinuxUring<'_>>() };
-    let _ = ring.wake_from_remote();
+    // SAFETY: `ctx` points to `&'a RemoteWakeHandle` (`Sync`, containing only `AtomicI32` fields)
+    // carved in `Arena<'a>`; never aliases `&mut LinuxUring<'a>`.
+    let handle = unsafe { &*ctx.cast::<RemoteWakeHandle>() };
+    let _ = handle.wake();
 }
 
 /// Complete single-shard Linux `io_uring` reactor executing the 5-stage deterministic tick loop.
@@ -96,15 +97,7 @@ impl fmt::Debug for UringReactor<'_> {
 
 impl Drop for UringReactor<'_> {
     fn drop(&mut self) {
-        self.executor.clear_remote_wake_notify();
-        self.executor.cancel_all_tasks_for_shutdown();
-        while let Some(cancel_key) = self.executor.pop_cancel_request() {
-            if !self.disk_sched.cancel_queued(cancel_key) {
-                let _ = self.ring.push_async_cancel(cancel_key);
-            }
-        }
-        let _ = self.ring.submit_nonblocking();
-        self.ring.shutdown_ring();
+        self.shutdown_and_drain();
     }
 }
 
@@ -158,8 +151,8 @@ impl<'a> UringReactor<'a> {
             }
         };
 
-        let ring_const_ptr = (&raw const *ring).cast::<()>();
-        executor.set_remote_wake_notify(remote_wake_uring_trampoline, ring_const_ptr);
+        let wake_ptr = core::ptr::from_ref(ring.remote_wake_handle()).cast::<()>();
+        executor.set_remote_wake_notify(remote_wake_uring_trampoline, wake_ptr);
 
         Ok(Self {
             executor,
@@ -230,16 +223,17 @@ impl<'a> UringReactor<'a> {
         self.ring.provided_buf_group_mut()
     }
 
-    /// Registers `pool` with the underlying `LinuxUring` (`PinnedFixed` or `UnpinnedFallback`).
-    pub fn register_io_pool(&mut self, pool: &IoPool<'_>) -> Result<BufRegMode, Errno> {
+    /// Registers `pool` with the underlying `LinuxUring` (`PinnedFixed` or `UnpinnedFallback`),
+    /// statically requiring `pool` to live at least as long as `'a`.
+    pub fn register_io_pool(&mut self, pool: &'a IoPool<'a>) -> Result<BufRegMode, Errno> {
         self.ring.register_io_pool(pool)
     }
 
-    /// Clones locked buffer registrations from `src_ring` (6.12+) or falls back to `register_io_pool`.
+    /// Clones locked buffer registrations from `src_ring` (6.13+) or falls back to `register_io_pool`.
     pub fn clone_or_register_io_pool(
         &mut self,
         src_ring: &LinuxUring<'_>,
-        pool: &IoPool<'_>,
+        pool: &'a IoPool<'a>,
     ) -> Result<BufRegMode, Errno> {
         self.ring.clone_or_register_io_pool(src_ring, pool)
     }
@@ -261,6 +255,7 @@ impl<'a> UringReactor<'a> {
             && self.executor.staged_io_count() == 0
             && self.executor.inflight_or_zombie_io() == 0
             && self.disk_sched.queued_count() == 0
+            && self.executor.peek_orphaned_open().is_none()
             && self.pending_orphan_closes == 0
             && !self.ring.has_pending_cqes_or_overflow()
             && self.ring.pending_sqes() == 0
@@ -305,7 +300,112 @@ impl<'a> UringReactor<'a> {
         Ok(ticks)
     }
 
+    /// Synchronously cancels all remaining tasks and drains every in-flight kernel DMA operation,
+    /// `OpSidecar`, `Zombie` buffer lease, and internal ring SQE before closing `ring_fd` so the
+    /// kernel can never write into reused/unmapped `Arena` or `IoPool` memory after teardown.
+    pub fn shutdown_and_drain(&mut self) {
+        self.executor.clear_remote_wake_notify();
+        self.executor.cancel_all_tasks_for_shutdown();
+
+        let mut cancelled_internal = false;
+        let mut guard_rounds = 0u32;
+
+        loop {
+            let _ = self.drain_cancel_requests();
+            let _ = self.drain_orphaned_opens();
+
+            if !cancelled_internal
+                && self.executor.peek_cancel_request().is_none()
+                && (!self.ring.has_internal_inflight()
+                    || self.ring.cancel_internal_sqes_for_shutdown())
+            {
+                cancelled_internal = true;
+            }
+
+            let _ = self.reap_stage();
+
+            let done = self.executor.inflight_or_zombie_io() == 0
+                && self.executor.peek_cancel_request().is_none()
+                && self.executor.peek_orphaned_open().is_none()
+                && self.pending_orphan_closes == 0
+                && !self.ring.has_pending_cqes_or_overflow()
+                && !self.ring.has_internal_inflight();
+
+            if done {
+                self.ring.shutdown_ring();
+                return;
+            }
+
+            guard_rounds = guard_rounds.saturating_add(1);
+            if guard_rounds > 500 {
+                // Pathological hung kernel device (> 5s): keep `ring_fd` + mappings alive rather
+                // than unmapping/reusing memory under active kernel DMA.
+                self.ring.leak_on_wedged_shutdown();
+                return;
+            }
+
+            let _ = self
+                .ring
+                .submit_and_wait(1, Some(Duration::from_millis_saturating(10)));
+        }
+    }
+
+    fn drain_orphaned_opens(&mut self) -> Result<(), Errno> {
+        while let Some(orphan) = self.executor.peek_orphaned_open() {
+            if self.ring.sq_space_remaining() == 0 {
+                match self.ring.submit_nonblocking() {
+                    Ok(_) => {}
+                    Err(Errno::EBUSY) => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            let Some(staged_sqe) = self.ring.try_close_orphaned_open(orphan) else {
+                break;
+            };
+            let _ = self.executor.pop_orphaned_open();
+            if staged_sqe {
+                self.pending_orphan_closes = self.pending_orphan_closes.wrapping_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_cancel_requests(&mut self) -> Result<usize, Errno> {
+        let mut pushed = 0usize;
+        while let Some(cancel_key) = self.executor.peek_cancel_request() {
+            if self.disk_sched.cancel_queued(cancel_key) {
+                if self.ring.push_synthetic_cqe(Completion::for_key(
+                    cancel_key,
+                    Err(Errno::ECANCELED),
+                    crate::io::CompletionFlags::NONE,
+                )) {
+                    let _ = self.executor.consume_cancel_request();
+                    continue;
+                }
+                // `synthetic_cqes` temporarily full; wait until next reap pass.
+                break;
+            }
+            if self.ring.sq_space_remaining() == 0 {
+                match self.ring.submit_nonblocking() {
+                    Ok(_) => {}
+                    Err(Errno::EBUSY) => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            if self.ring.push_async_cancel(cancel_key) {
+                let _ = self.executor.consume_cancel_request();
+                pushed = pushed.wrapping_add(1);
+            } else {
+                break;
+            }
+        }
+        Ok(pushed)
+    }
+
     fn reap_stage(&mut self) -> Result<usize, Errno> {
+        if self.ring.cq_overflow_count() > 0 {
+            return Err(Errno::ENOMEM);
+        }
         let _ = self.executor.drain_external_wakers();
         let ms_headroom = self.executor.available_multishot_nodes();
         let budget = self.max_reap_per_tick.min(ms_headroom.max(1));
@@ -338,17 +438,7 @@ impl<'a> UringReactor<'a> {
             }
         }
 
-        while let Some(orphan) = self.executor.pop_orphaned_open() {
-            if self.ring.sq_space_remaining() == 0 {
-                let _ = self.ring.submit_nonblocking()?;
-            }
-            let prev_sq = self.ring.pending_sqes();
-            self.ring.close_orphaned_open(orphan);
-            if self.ring.pending_sqes() > prev_sq {
-                self.pending_orphan_closes = self.pending_orphan_closes.wrapping_add(1);
-            }
-        }
-
+        self.drain_orphaned_opens()?;
         Ok(total_reaped)
     }
 
@@ -368,28 +458,15 @@ impl<'a> UringReactor<'a> {
     }
 
     fn flush_stage(&mut self) -> Result<usize, Errno> {
-        let mut pushed = 0usize;
-
-        while let Some(cancel_key) = self.executor.pop_cancel_request() {
-            if self.disk_sched.cancel_queued(cancel_key) {
-                let _ = self.ring.push_synthetic_cqe(Completion::for_key(
-                    cancel_key,
-                    Err(Errno::ECANCELED),
-                    crate::io::CompletionFlags::NONE,
-                ));
-                continue;
-            }
-            if self.ring.sq_space_remaining() == 0 {
-                let _ = self.ring.submit_nonblocking()?;
-            }
-            if self.ring.push_async_cancel(cancel_key) {
-                pushed = pushed.wrapping_add(1);
-            }
-        }
+        let mut pushed = self.drain_cancel_requests()?;
 
         while self.executor.staged_io_count() > 0 {
             if !self.disk_sched.is_enabled() && self.ring.sq_space_remaining() == 0 {
-                let _ = self.ring.submit_nonblocking()?;
+                match self.ring.submit_nonblocking() {
+                    Ok(_) => {}
+                    Err(Errno::EBUSY) => break,
+                    Err(err) => return Err(err),
+                }
                 if self.ring.sq_space_remaining() == 0 {
                     break;
                 }
@@ -403,30 +480,37 @@ impl<'a> UringReactor<'a> {
                 break;
             }
 
-            let mut need_submit = false;
+            let mut stalled = false;
             let ring = &mut *self.ring;
             let ds = &mut self.disk_sched;
-            let n = self.executor.flush_staged_io(batch_limit, |view| {
+            let n = self.executor.try_flush_staged_io(batch_limit, |view| {
                 if ds.should_schedule(&view.submission.op) {
-                    let _ = ds.enqueue(&view);
+                    if ds.enqueue(&view) {
+                        true
+                    } else {
+                        stalled = true;
+                        false
+                    }
                 } else {
                     if ring.sq_space_remaining() == 0 {
                         let _ = ring.submit_nonblocking();
                     }
                     if ring.push_staged_op(&view) {
                         pushed = pushed.wrapping_add(1);
+                        true
                     } else {
-                        need_submit = true;
+                        stalled = true;
+                        false
                     }
                 }
             });
-            if n == 0 || need_submit {
+            if n == 0 || stalled {
                 break;
             }
         }
 
         if self.disk_sched.is_enabled() {
-            while self.disk_sched.queued_count() > 0 {
+            while self.disk_sched.has_admissible_ready() {
                 if self.ring.sq_space_remaining() == 0 {
                     match self.ring.submit_nonblocking() {
                         Ok(_) => {}
@@ -448,20 +532,26 @@ impl<'a> UringReactor<'a> {
                     op.buf_index,
                 ) {
                     pushed = pushed.wrapping_add(1);
+                } else {
+                    // Re-enqueue so the ticket is never lost if `synthetic_cqes` was full.
+                    self.disk_sched.on_cqe(Completion::for_key(
+                        op.key,
+                        Err(Errno::EAGAIN),
+                        crate::io::CompletionFlags::NONE,
+                    ));
+                    let _ = self.disk_sched.enqueue_raw(
+                        op.key,
+                        op.submission,
+                        op.dma_ptr,
+                        op.dma_len,
+                        op.buf_index,
+                    );
+                    break;
                 }
             }
         }
 
-        while self.ring.sq_space_remaining() > 0
-            && let Some(orphan) = self.executor.pop_orphaned_open()
-        {
-            let prev_sq = self.ring.pending_sqes();
-            self.ring.close_orphaned_open(orphan);
-            if self.ring.pending_sqes() > prev_sq {
-                self.pending_orphan_closes = self.pending_orphan_closes.wrapping_add(1);
-            }
-        }
-
+        self.drain_orphaned_opens()?;
         Ok(pushed)
     }
 
@@ -482,7 +572,11 @@ impl<'a> UringReactor<'a> {
 
         let live_io = self.executor.inflight_or_zombie_io();
         let active_tasks = self.executor.ctx().active_tasks();
-        if active_tasks == 0 && live_io == 0 && self.pending_orphan_closes == 0 {
+        if active_tasks == 0
+            && live_io == 0
+            && self.pending_orphan_closes == 0
+            && self.executor.peek_orphaned_open().is_none()
+        {
             if self.ring.needs_kernel_enter() {
                 match self.ring.submit_nonblocking() {
                     Ok(_) | Err(Errno::EBUSY) => {}

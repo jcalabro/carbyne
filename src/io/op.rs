@@ -676,6 +676,8 @@ impl CompletionFlags {
     pub const SOCK_NONEMPTY: Self = Self(1 << 2);
     /// Secondary notification CQE releasing zero-copy TX DMA (`IORING_CQE_F_NOTIF` = `1 << 3`).
     pub const NOTIF: Self = Self(1 << 3);
+    /// Provided buffer still has remaining unconsumed bytes in incremental mode (`IORING_CQE_F_BUF_MORE` = `1 << 4`).
+    pub const BUF_MORE: Self = Self(1 << 4);
 
     #[must_use]
     #[inline]
@@ -711,6 +713,12 @@ impl CompletionFlags {
     #[inline]
     pub const fn is_notif(self) -> bool {
         self.contains(Self::NOTIF)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn has_buffer_more(self) -> bool {
+        self.contains(Self::BUF_MORE)
     }
 
     /// Extracts the 16-bit provided buffer ID when [`Self::BUFFER`] is set.

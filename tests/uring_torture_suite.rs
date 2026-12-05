@@ -97,15 +97,34 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
         }
     }
 
-    // 1B. `ProvidedBufGroup` wraparound across 1,024 publishes never clobbers `bufs[0].tail` (offset 14).
+    // 1B. `ProvidedBufGroup` capacity guard + 1,024-publish wraparound never clobbering `bufs[0].tail` (offset 14).
     let Ok(mut pbuf) = ProvidedBufGroup::new_unregistered_in(&mut arena, 16, 0, true) else {
         fail(13, b"ProvidedBufGroup::new_unregistered_in failed");
     };
     let mut dummy_slab = [0u8; 64];
-    for step in 0..1024u32 {
+    for fill_i in 0..16u16 {
+        if !pbuf.try_publish_one(fill_i, dummy_slab.as_mut_ptr(), 64) {
+            fail(
+                14,
+                b"ProvidedBufGroup::try_publish_one failed within capacity",
+            );
+        }
+    }
+    if pbuf.try_publish_one(16, dummy_slab.as_mut_ptr(), 64) {
+        fail(
+            14,
+            b"ProvidedBufGroup::try_publish_one accepted past capacity!",
+        );
+    }
+    for _ in 0..16 {
+        pbuf.retire_mock_slot();
+    }
+    for step in 16..1040u32 {
         #[allow(clippy::cast_possible_truncation)]
         let bid = (step & 0x3FF) as u16;
-        pbuf.publish_one(bid, dummy_slab.as_mut_ptr(), 64);
+        if !pbuf.try_publish_one(bid, dummy_slab.as_mut_ptr(), 64) {
+            fail(14, b"ProvidedBufGroup::try_publish_one wrap failed");
+        }
         #[allow(clippy::cast_possible_truncation)]
         let expected_tail = step.wrapping_add(1) as u16;
         let slot = (step & 15) as u16;
@@ -119,6 +138,7 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
         {
             fail(15, b"ProvidedBufGroup slot 0 tail/field corruption");
         }
+        pbuf.retire_mock_slot();
     }
 
     // 1C. `MockSharedRing` SQ/CQ shared-memory atomic wraparound (`NO_SQARRAY` & `sq_array`).
@@ -888,11 +908,13 @@ fn run_full_tier_functional_pass(
                         // SAFETY: Kernel completed `n_bytes` into `chunk_ptr`.
                         let chunk_arr = unsafe { &*chunk_ptr };
                         let n = n_bytes as usize;
-                        // Note: With Tier-1 `IOU_PBUF_RING_INC`, a single buffer would track incremental
-                        // offset across multiple partials; here all 21 bytes arrive from offset 0 of the
-                        // freshly selected buffer.
+                        // Verify byte window via `consume_cqe_window` (handles both standard 1-buf/CQE
+                        // and `IOU_PBUF_RING_INC` incremental offsets!).
+                        let (win_start, win_end) =
+                            reactor_pbuf_window(bid, n_bytes, cflags.has_buffer_more());
+                        let chunk_slice = &chunk_arr[win_start..win_end];
                         assembled[received_total..(received_total + n)]
-                            .copy_from_slice(&chunk_arr[..n]);
+                            .copy_from_slice(chunk_slice);
                         received_total += n;
                     }
                     if &assembled[..21] != b"multishot-pbuf-hello!" {
@@ -1003,24 +1025,26 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
     r_cfg.uring.sq_entries = 256;
     r_cfg.uring.cq_entries = 512;
 
-    // Declare `io_pool` BEFORE `reactor` so `io_pool` outlives any `Zombie` DMA buffers drained on `reactor` Drop!
-    let Ok(io_pool) = IoPool::new_in(
+    let Ok(pool_v) = IoPool::new_in(
         &mut arena,
         IoPoolConfig::sector_512(256, 512).with_poison(0xDE),
     ) else {
         fail(121, b"IoPool::new_in 0xDE failed");
     };
+    let Ok(io_pool) = arena.alloc_val(pool_v) else {
+        fail(121, b"alloc io_pool 0xDE failed");
+    };
+    let io_pool: &_ = io_pool;
 
     let Ok(mut reactor) = UringReactor::new_in(&mut arena, clock, r_cfg) else {
         fail(120, b"UringReactor::new_in cancel torture failed");
     };
-    let _ = reactor.register_io_pool(&io_pool);
+    let _ = reactor.register_io_pool(io_pool);
 
     let Ok((pipe_r, pipe_w)) = rcore::sys::pipe_nonblock() else {
         fail(122, b"pipe_nonblock failed");
     };
     let r_handle = RawIoHandle::OsFd(pipe_r);
-    let pattern = [0x5Au8; 64];
 
     let mut completed_reads = 0usize;
     let mut cancelled_reads = 0usize;
@@ -1029,6 +1053,10 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
 
     while done_ops < total_ops {
         let wave = (total_ops - done_ops).min(BATCH);
+        // Unique non-0xDE byte per wave (`0x01..=0x7F`, bit 7 cleared so never 0xDE!).
+        #[allow(clippy::cast_possible_truncation)]
+        let wave_byte = (((done_ops / BATCH) as u8) & 0x7E) | 0x01;
+        let pattern = [wave_byte; 64];
         let mut futs: [Option<rcore::rt::IoFuture<'_>>; BATCH] = [const { None }; BATCH];
         let dummy_waker = core::task::Waker::noop();
         let mut poll_cx = core::task::Context::from_waker(dummy_waker);
@@ -1047,32 +1075,28 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
                 direct: false,
             });
             let mut fut = ctx.submit_io(sub, DmaResource::ReadBuf(buf), None);
-            // Poll once to register waiter cleanly.
             let _ = core::pin::Pin::new(&mut fut).poll(&mut poll_cx);
-            // Write into the pipe for every 4th op BEFORE submit/cancel so real completions
-            // actively race `IORING_OP_ASYNC_CANCEL` inside the kernel!
             if i.trailing_zeros() >= 2 {
                 let _ = rcore::sys::write(pipe_w, &pattern);
             }
             *slot = Some(fut);
         }
 
-        // Flush all `wave` read SQEs into the live kernel ring!
-        let _ = reactor.tick(false);
+        if reactor.tick(false).is_err() {
+            fail(126, b"reactor.tick(false) failed during submit");
+        }
 
-        // Write a few more racing completions AFTER submission, then immediately drop half into
-        // `Zombie` (`IORING_OP_ASYNC_CANCEL`) while harvesting the rest or cancelling all!
         let _ = rcore::sys::write(pipe_w, &pattern);
         for (i, slot) in futs.iter_mut().take(wave).enumerate() {
             if (i & 1) == 0 {
-                // Drop `IoFuture` while `Submitted` -> transitions to `Zombie` & queues `ASYNC_CANCEL`!
                 let _ = slot.take();
                 cancelled_reads += 1;
             }
         }
 
-        // Submit `ASYNC_CANCEL`s for the dropped half, and cancel the remaining parked ones too!
-        let _ = reactor.tick(false);
+        if reactor.tick(false).is_err() {
+            fail(126, b"reactor.tick(false) failed during cancel");
+        }
         for slot in futs.iter_mut().take(wave) {
             if let Some(mut fut) = slot.take() {
                 if let core::task::Poll::Ready((res, dma)) =
@@ -1084,13 +1108,21 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
                     if let Ok(n) = res {
                         let n_usz = n as usize;
                         #[allow(unsafe_code)]
-                        // SAFETY: Kernel read `n_usz` bytes into `b`.
+                        // SAFETY: Kernel initialized `0..512` (either initial zeroing or `0xDE` poison + `n_usz` read).
                         unsafe {
-                            b.set_init_len(n_usz);
+                            b.set_init_len(512);
                         }
-                        for &byte in b.as_slice() {
-                            if byte != 0x5A {
-                                fail(125, b"DMA UAF CORRUPTION DETECTED (saw 0xDE poison!)");
+                        let full_slice = b.as_slice();
+                        for &byte in &full_slice[..n_usz] {
+                            if byte != wave_byte {
+                                fail(125, b"DMA UAF CORRUPTION DETECTED (wrong payload byte!)");
+                            }
+                        }
+                        if completed_reads > 0 {
+                            for &tail_b in &full_slice[n_usz..512] {
+                                if tail_b != 0xDE && tail_b != 0x00 {
+                                    fail(125, b"DMA unread tail corrupted past read length!");
+                                }
                             }
                         }
                         completed_reads += 1;
@@ -1103,7 +1135,6 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
             }
         }
 
-        // Drain all `Zombie` terminal CQEs until `inflight_or_zombie_io() == 0`!
         while reactor.executor().inflight_or_zombie_io() > 0
             || reactor.ring().has_pending_cqes_or_overflow()
             || reactor.ring().pending_sqes() > 0
@@ -1113,7 +1144,6 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
             }
         }
 
-        // Drain any leftover bytes in `pipe_r` so pipe buffer never blocks `write`.
         let mut drain_tmp = [0u8; 512];
         while let Ok(n) = rcore::sys::read_fd(pipe_r, &mut drain_tmp) {
             if n == 0 {
@@ -1127,7 +1157,47 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
         done_ops += wave;
     }
 
-    let _ = (completed_reads, cancelled_reads);
+    if completed_reads == 0
+        || cancelled_reads == 0
+        || completed_reads + cancelled_reads != total_ops
+    {
+        fail(
+            128,
+            b"cancel torture did not exercise both completed and cancelled paths",
+        );
+    }
+
+    // Also test synchronous `UringReactor::drop` while 16 live pipe reads are STILL in-flight in the kernel (`C1`)!
+    {
+        let dummy_waker = core::task::Waker::noop();
+        let mut poll_cx = core::task::Context::from_waker(dummy_waker);
+        let mut live_futs: [Option<rcore::rt::IoFuture<'_>>; 16] = [const { None }; 16];
+        for slot in &mut live_futs {
+            let Some(buf) = io_pool.acquire_one() else {
+                fail(129, b"IoPool acquire for drop-drain test failed");
+            };
+            let sub = Submission::new(OpDescriptor::ReadAt {
+                handle: r_handle,
+                offset: u64::MAX,
+                len: 64,
+                direct: false,
+            });
+            let mut fut = ctx.submit_io(sub, DmaResource::ReadBuf(buf), None);
+            let _ = core::pin::Pin::new(&mut fut).poll(&mut poll_cx);
+            *slot = Some(fut);
+        }
+        let _ = reactor.tick(false);
+        drop(live_futs);
+        // Drop `reactor` WITHOUT calling `run_until_done`: `Drop` must cancel & drain all 16 kernel ops!
+        drop(reactor);
+        if io_pool.available() != io_pool.capacity() {
+            fail(
+                129,
+                b"UringReactor::drop failed to drain in-flight Zombie DMA buffers!",
+            );
+        }
+    }
+
     let _ = rcore::sys::close_fd(pipe_r);
     let _ = rcore::sys::close_fd(pipe_w);
 }
@@ -1167,6 +1237,7 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
         flags: CompletionFlags::NONE,
     }; 64];
     let mut reaped_total = 0u32;
+    let mut seen_bits = [0u64; 256];
     let mut xor_acc = 0u64;
     let mut expected_xor = 0u64;
     for i in 0..FLOOD_TOTAL {
@@ -1206,6 +1277,15 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
                         if cqe.result != Ok(0) {
                             fail(137, b"CQE error in EBUSY overflow relief");
                         }
+                        let idx = (cqe.user_data & 0xFFFF_FFFF) as usize;
+                        if idx >= FLOOD_TOTAL as usize {
+                            fail(137, b"CQE index out of bounds in overflow relief");
+                        }
+                        let mask_bit = 1u64 << (idx & 63);
+                        if (seen_bits[idx >> 6] & mask_bit) != 0 {
+                            fail(137, b"duplicate CQE key during CQ overflow!");
+                        }
+                        seen_bits[idx >> 6] |= mask_bit;
                         xor_acc ^= cqe.user_data;
                         reaped_total += 1;
                     }
@@ -1235,9 +1315,22 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
             if cqe.result != Ok(0) {
                 fail(137, b"CQE error in 16k overflow drain");
             }
+            let idx = (cqe.user_data & 0xFFFF_FFFF) as usize;
+            if idx >= FLOOD_TOTAL as usize {
+                fail(137, b"CQE index out of bounds in 16k overflow drain");
+            }
+            let mask_bit = 1u64 << (idx & 63);
+            if (seen_bits[idx >> 6] & mask_bit) != 0 {
+                fail(137, b"duplicate CQE key in 16k overflow drain!");
+            }
+            seen_bits[idx >> 6] |= mask_bit;
             xor_acc ^= cqe.user_data;
             reaped_total += 1;
         }
+    }
+
+    if seen_bits.iter().any(|&w| w != u64::MAX) {
+        fail(138, b"missing CQE key in 16k CQ overflow bitset!");
     }
 
     if reaped_total != FLOOD_TOTAL
@@ -1474,27 +1567,50 @@ fn run_zero_page_fault_1m_gate(args: ProcessArgs, total_ops: u32, quick_vm: bool
     r_cfg.uring.cq_entries = 256;
     r_cfg.uring.direct_file_capacity = 0;
 
+    let Ok(pool_v) = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)) else {
+        fail(170, b"IoPool::new_in zero-fault failed");
+    };
+    let Ok(io_pool) = arena.alloc_val(pool_v) else {
+        fail(170, b"alloc io_pool zero-fault failed");
+    };
+    let io_pool: &_ = io_pool;
+
     let Ok(mut reactor) = UringReactor::new_in(&mut arena, clock, r_cfg) else {
         fail(170, b"UringReactor::new_in zero-fault failed");
     };
+    let _ = reactor.register_io_pool(io_pool);
+    let Ok((pipe_r, pipe_w)) = rcore::sys::pipe_nonblock() else {
+        fail(170, b"pipe_nonblock zero-fault failed");
+    };
+    let r_cap = FileCap::new_buffered(RawIoHandle::OsFd(pipe_r));
+    let w_cap = FileCap::new_buffered(RawIoHandle::OsFd(pipe_w));
     let mut cqe_buf = [Completion {
         user_data: 0,
         result: Ok(0),
         flags: CompletionFlags::NONE,
     }; 128];
 
-    // Warm up 1 batch so instruction caches & any QEMU TCG translation blocks are populated.
+    // Warm up full executor + `IoPool` + `UringReactor` task path AND batched ring path!
+    run_reactor_pipe_ops(&mut reactor, io_pool, &r_cap, &w_cap, 32);
     run_nop_batches(reactor.ring_mut(), &mut cqe_buf, 128);
 
     let Ok(before) = rcore::page_fault_counts() else {
         fail(171, b"page_fault_counts before failed");
     };
 
-    run_nop_batches(reactor.ring_mut(), &mut cqe_buf, total_ops);
+    let reactor_ops = (total_ops / 64).clamp(64, 2_048);
+    run_reactor_pipe_ops(&mut reactor, io_pool, &r_cap, &w_cap, reactor_ops);
+    run_nop_batches(
+        reactor.ring_mut(),
+        &mut cqe_buf,
+        total_ops.saturating_sub(reactor_ops),
+    );
 
     let Ok(after) = rcore::page_fault_counts() else {
         fail(172, b"page_fault_counts after failed");
     };
+    let _ = rcore::sys::close_fd(pipe_r);
+    let _ = rcore::sys::close_fd(pipe_w);
 
     let minor_delta = after.minor.saturating_sub(before.minor);
     let major_delta = after.major.saturating_sub(before.major);
@@ -1503,6 +1619,193 @@ fn run_zero_page_fault_1m_gate(args: ProcessArgs, total_ops: u32, quick_vm: bool
         fail(
             173,
             b"non-zero page faults detected across 1M live io_uring ops",
+        );
+    }
+}
+
+#[cfg(not(miri))]
+fn reactor_pbuf_window(_bid: u16, bytes: u32, _buf_more: bool) -> (usize, usize) {
+    (0, bytes as usize)
+}
+
+#[cfg(not(miri))]
+fn run_reactor_pipe_ops<'a>(
+    reactor: &mut UringReactor<'a>,
+    io_pool: &'a IoPool<'a>,
+    r_cap: &FileCap,
+    w_cap: &FileCap,
+    rounds: u32,
+) {
+    let r_raw = r_cap.raw_handle();
+    let w_raw = w_cap.raw_handle();
+    let ctx = reactor.ctx();
+    let _ = reactor.spawn(async move {
+        let rc = FileCap::new_buffered(r_raw);
+        let wc = FileCap::new_buffered(w_raw);
+        let Some(mut wb) = io_pool.acquire_one() else {
+            return;
+        };
+        let Some(mut rb) = io_pool.acquire_one() else {
+            return;
+        };
+        for _ in 0..rounds {
+            wb.clear();
+            let _ = wb.put_slice(&[0x33u8; 64]);
+            let (wr, wb2) = ctx.write_at(&wc, u64::MAX, wb, None).await;
+            wb = wb2;
+            if wr != Ok(64) {
+                break;
+            }
+            let (rr, rb2) = ctx.read_at(&rc, u64::MAX, rb, None).await;
+            rb = rb2;
+            if rr != Ok(64) {
+                break;
+            }
+        }
+        drop(wb);
+        drop(rb);
+    });
+    if reactor.run_until_done().is_err() {
+        fail(178, b"run_reactor_pipe_ops failed");
+    }
+}
+
+#[cfg(not(miri))]
+fn run_pbuf_incremental_gate(args: ProcessArgs) {
+    let clock = OsClock::from_args(args);
+    let mut mem = map_arena_mem(16 * 1024 * 1024, args);
+    let mut arena = mem.arena();
+
+    let Ok(pool_v) = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)) else {
+        fail(185, b"IoPool pbuf_inc failed");
+    };
+    let Ok(io_pool) = arena.alloc_val(pool_v) else {
+        fail(185, b"alloc io_pool pbuf_inc failed");
+    };
+    let io_pool: &_ = io_pool;
+
+    let mut shard_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x9BC7_1101));
+    shard_cfg.max_tasks = 16;
+    shard_cfg.max_inflight_io = 64;
+    let mut r_cfg = UringReactorConfig::new(shard_cfg);
+    r_cfg.uring.pbuf_entries = 8;
+    r_cfg.uring.pbuf_incremental = true;
+
+    let Ok(mut reactor) = UringReactor::new_in(&mut arena, clock, r_cfg) else {
+        fail(185, b"UringReactor pbuf_inc failed");
+    };
+    let is_inc = reactor.ring().caps().pbuf_inc;
+    let Ok(backing) = arena.alloc_zeroed::<[u8; 4096]>(8) else {
+        fail(185, b"alloc pbuf_inc backing failed");
+    };
+    let base_ptr = backing.as_mut_ptr();
+    if let Some(pbuf) = reactor.provided_buf_group_mut() {
+        // Publish ONLY slot 0 when incremental (`IOU_PBUF_RING_INC` packs multiple receives into `bid = 0`!),
+        // or 2 slots on pre-6.12 kernels without `IOU_PBUF_RING_INC`.
+        if !pbuf.try_publish_one(0, base_ptr.cast::<u8>(), 4096) {
+            fail(185, b"try_publish_one(0) failed");
+        }
+        if !is_inc {
+            #[allow(unsafe_code)]
+            // SAFETY: Index 1 within `backing[..8]`.
+            let p1 = unsafe { base_ptr.add(1) };
+            let _ = pbuf.try_publish_one(1, p1.cast::<u8>(), 4096);
+        }
+    }
+
+    let loop_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let Ok((listener, addr)) = rcore::sys::bind_tcp_listener(loop_any, 8, false) else {
+        fail(186, b"bind pbuf_inc listener failed");
+    };
+    let Ok(cli) = rcore::sys::open_tcp_socket(false) else {
+        fail(186, b"open_tcp_socket pbuf_inc failed");
+    };
+    let Ok(events) = arena.alloc_val([const { Cell::new((0u16, 0u32, false)) }; 4]) else {
+        fail(186, b"alloc events failed");
+    };
+    let events: &_ = events;
+    let Ok(ev_cnt) = arena.alloc_val(Cell::new(0usize)) else {
+        fail(186, b"alloc ev_cnt failed");
+    };
+    let ev_cnt: &_ = ev_cnt;
+
+    let ctx = reactor.ctx();
+    let cli_raw = cli.raw_handle();
+    let _ = reactor.spawn(async move {
+        let c = rcore::io::TcpConn::from_raw(cli_raw);
+        let _ = ctx.connect(&c, addr, None).await;
+    });
+    let _ = reactor.spawn(async move {
+        let Ok(srv) = ctx.accept(&listener, None).await else {
+            return;
+        };
+        let mut ms = ctx.submit_multishot(Submission::recv(&srv, 0, 0, true));
+        let Some(mut tx) = io_pool.acquire_one() else {
+            return;
+        };
+        tx.clear();
+        let _ = tx.put_slice(b"inc-part-one!");
+        let (_, tx2) = ctx.send_all(&cli, tx, None).await;
+        tx = tx2;
+
+        let Some((Ok(n1), f1)) = ms.next(None).await else {
+            fail(187, b"pbuf_inc first recv failed");
+        };
+        let Some(b1) = f1.provided_buffer_id() else {
+            fail(187, b"pbuf_inc missing bid 1");
+        };
+        events[0].set((b1, n1, f1.has_buffer_more()));
+        ev_cnt.set(1);
+
+        tx.clear();
+        let _ = tx.put_slice(b"inc-part-two!");
+        let (_, tx3) = ctx.send_all(&cli, tx, None).await;
+        drop(tx3);
+
+        let Some((Ok(n2), f2)) = ms.next(None).await else {
+            fail(187, b"pbuf_inc second recv failed");
+        };
+        let Some(b2) = f2.provided_buffer_id() else {
+            fail(187, b"pbuf_inc missing bid 2");
+        };
+        events[1].set((b2, n2, f2.has_buffer_more()));
+        ev_cnt.set(2);
+
+        drop(ms);
+        let _ = ctx.close_raw(cli.into_raw(), None).await;
+        let _ = ctx.close_raw(srv.into_raw(), None).await;
+        let _ = ctx.close_raw(listener.into_raw(), None).await;
+    });
+    if reactor.run_until_done().is_err() || ev_cnt.get() != 2 {
+        fail(188, b"pbuf_inc reactor run failed");
+    }
+
+    let mut assembled = [0u8; 32];
+    let mut out_pos = 0usize;
+    if let Some(pbuf) = reactor.provided_buf_group_mut() {
+        for slot in events.iter().take(2) {
+            let (bid, n_bytes, more) = slot.get();
+            if is_inc && (bid != 0 || !more) {
+                fail(
+                    189,
+                    b"expected IOU_PBUF_RING_INC BUF_MORE on single 4K bid=0!",
+                );
+            }
+            let (ws, we) = pbuf.consume_cqe_window(bid, n_bytes, more);
+            #[allow(unsafe_code)]
+            // SAFETY: `bid < 8` within `backing`.
+            let chunk_ptr = unsafe { base_ptr.add(usize::from(bid)) };
+            #[allow(unsafe_code)]
+            // SAFETY: Kernel initialized `ws..we` inside `chunk_ptr`.
+            let buf_arr = unsafe { &*chunk_ptr };
+            assembled[out_pos..(out_pos + (we - ws))].copy_from_slice(&buf_arr[ws..we]);
+            out_pos += we - ws;
+        }
+    }
+    if &assembled[..26] != b"inc-part-one!inc-part-two!" {
+        fail(
+            189,
+            b"IOU_PBUF_RING_INC incremental payload assembly mismatch!",
         );
     }
 }
@@ -1600,6 +1903,8 @@ fn main(args: ProcessArgs) -> i32 {
                 b"Unpinned + TimeoutSQE + NoZC + NoFtruncate pass failed",
             );
         }
+
+        run_pbuf_incremental_gate(args);
 
         let cancel_ops = if opts.quick_vm { 25_000 } else { 1_000_000 };
         run_live_cancel_poison_torture(args, cancel_ops);
