@@ -35,16 +35,19 @@ use rcore::rt::{ShardConfig, UringReactor, UringReactorConfig};
 #[cfg(not(miri))]
 use rcore::signal::send_signal_to_calling_thread;
 use rcore::signal::{Signal, SignalError, SignalInfo, SignalSet};
-use rcore::sim::{SimCliMode, SimCliOptions, SimConfig, SimEngine, map_sim_memory};
 #[cfg(not(miri))]
-use rcore::sim::{SwarmCampaignConfig, SwarmRunner, run_cli as sim_run_cli};
+use rcore::sim::run_cli as sim_run_cli;
+use rcore::sim::{
+    SimCliMode, SimCliOptions, SimConfig, SimEngine, SwarmCampaignConfig, SwarmProgress,
+    SwarmProgressReporter, SwarmRunner, format_progress_line, map_sim_memory, parse_stats_interval,
+};
 #[cfg(not(miri))]
 use rcore::sys::clone::restore_sigmask;
 #[cfg(not(miri))]
 use rcore::sys::uring::KernelCapMask;
 #[cfg(not(miri))]
 use rcore::time::{Clock, OsClock};
-use rcore::time::{Deadline, Duration};
+use rcore::time::{Deadline, Duration, ManualClock};
 #[cfg(not(miri))]
 use rcore::{AuxKey, Fd};
 use rcore::{Errno, ProcessArgs};
@@ -357,6 +360,8 @@ fn verify_cli_parser_and_codecs() {
         b"-n8",
         b"--threads",
         b"4",
+        b"--stats-every",
+        b"5",
         b"--canary",
         b"-q",
     ]) else {
@@ -365,10 +370,138 @@ fn verify_cli_parser_and_codecs() {
     if sim_opts.seed_u64 != 0x1234
         || sim_opts.seed_count != 8
         || sim_opts.threads != 4
+        || sim_opts.stats_interval != Duration::from_secs_saturating(5)
         || sim_opts.mode != SimCliMode::Canary
         || !sim_opts.quiet
     {
         fail(28, b"SimCliOptions parsed field mismatch");
+    }
+
+    // Default `--stats-every` is disabled (`Duration::ZERO`), and `s`/`ms`/`0` suffixes parse cleanly:
+    if SimCliOptions::default().stats_interval != Duration::ZERO
+        || parse_stats_interval(b"0") != Some(Duration::ZERO)
+        || parse_stats_interval(b"0ms") != Some(Duration::ZERO)
+        || parse_stats_interval(b"2") != Some(Duration::from_secs_saturating(2))
+        || parse_stats_interval(b"3s") != Some(Duration::from_secs_saturating(3))
+        || parse_stats_interval(b"250ms") != Some(Duration::from_millis_saturating(250))
+        || parse_stats_interval(b"").is_some()
+        || parse_stats_interval(b"ms").is_some()
+        || parse_stats_interval(b"bad").is_some()
+        || SimCliOptions::parse_slice(&[b"rcore_sim", b"--stats-every"]).is_ok()
+    {
+        fail(29, b"parse_stats_interval validation failed");
+    }
+
+    let sample_prog = SwarmProgress {
+        elapsed: Duration::from_millis_saturating(2_500),
+        seeds_completed: 250,
+        seed_count: 1_000,
+        canaries_verified: 25,
+        committed_ops: 4_800,
+        total_events: 2_500_000,
+        total_faults: 600_000,
+        storage_faults: 120_000,
+        net_faults: 410_000,
+        node_crashes: 40,
+    };
+    out.clear();
+    format_progress_line(&sample_prog, &mut out);
+    let rendered = parse_utf8(out.as_bytes()).unwrap_or("");
+    if !rendered.contains("rcore_sim [   2.5s] seeds=250/1000 (25.0%) rate=100/s")
+        || !rendered.contains("ops=4800 events=2500000 (1.00 Mev/s)")
+        || !rendered.contains("faults=600000 (disk=120000 net=410000 crashes=40) canaries=25")
+    {
+        fail(29, b"format_progress_line output mismatch");
+    }
+}
+
+fn verify_swarm_progress_reporting_portable() {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use rcore::sim::{FaultKind, SingleSeedRun, Watermarks};
+
+    let base = Seed::from_u64(0x9090_2026);
+    let mut cfg = SwarmCampaignConfig::new(base, 6);
+    cfg.arena_bytes = 256 * 1024;
+    cfg.aslr_canary_every = 2;
+
+    let synth_seed = |arena: &mut rcore::alloc::Arena<'_>, s: Seed| {
+        let _ = arena.alloc_val([0xA5u8; 64]);
+        let tag = u64::from_le_bytes([
+            s.as_bytes()[0],
+            s.as_bytes()[1],
+            s.as_bytes()[2],
+            s.as_bytes()[3],
+            s.as_bytes()[4],
+            s.as_bytes()[5],
+            s.as_bytes()[6],
+            s.as_bytes()[7],
+        ]);
+        let mut wm = Watermarks::new();
+        wm.committed_ops = 10 + (tag & 7);
+        wm.total_events = 1_000 + (tag & 0xFF);
+        wm.fault_hits[FaultKind::StorageTornWrite as usize] = 3;
+        wm.fault_hits[FaultKind::NetTcpSplit as usize] = 5;
+        wm.fault_hits[FaultKind::NodeCrash as usize] = 1;
+        wm.buggify_sites_seen = 2;
+        wm.buggify_sites_fired = 1;
+        Ok(SingleSeedRun {
+            digest: tag ^ 0xCAFE_BABE_1234_5678,
+            trace_digest: tag.rotate_left(17),
+            watermarks: wm,
+        })
+    };
+
+    let Ok(baseline) =
+        SwarmRunner::run_campaign(cfg, |arena, s, _prof, _filt| synth_seed(arena, s))
+    else {
+        fail(110, b"baseline SwarmRunner::run_campaign failed");
+    };
+
+    let mclock = ManualClock::at_epoch();
+    let ticks = AtomicU32::new(0);
+    let last_seeds = AtomicU32::new(0);
+    let last_events = AtomicU64::new(0);
+    let on_prog = |p: &SwarmProgress| {
+        let prev_s = last_seeds.swap(p.seeds_completed, Ordering::Relaxed);
+        let prev_e = last_events.swap(p.total_events, Ordering::Relaxed);
+        if p.seeds_completed <= prev_s
+            || p.total_events <= prev_e
+            || p.seed_count != 6
+            || p.storage_faults == 0
+            || p.net_faults == 0
+            || p.node_crashes == 0
+        {
+            fail(111, b"non-monotonic or zero-fault SwarmProgress snapshot");
+        }
+        let _ = ticks.fetch_add(1, Ordering::Relaxed);
+    };
+    let rep = SwarmProgressReporter {
+        clock: &mclock,
+        interval: Duration::SECOND,
+        on_progress: &on_prog,
+    };
+    let Ok(with_prog) = SwarmRunner::run_campaign_with_progress(
+        cfg,
+        |arena, s, _prof, _filt| {
+            // `aslr_canary_every = 2` invokes `run_one` twice on even indices (`+600ms`), once on odd (`+300ms`):
+            // seed0: 600ms, seed1: 900ms, seed2: 1500ms [tick 1], seed3: 1800ms,
+            // seed4: 2400ms, seed5: 2700ms [tick 2].
+            let _ = mclock.advance(Duration::from_millis_saturating(300));
+            synth_seed(arena, s)
+        },
+        Some(rep),
+    ) else {
+        fail(112, b"SwarmRunner::run_campaign_with_progress failed");
+    };
+
+    if ticks.load(Ordering::Relaxed) != 2
+        || with_prog.campaign_digest != baseline.campaign_digest
+        || with_prog.watermarks != baseline.watermarks
+    {
+        fail(
+            113,
+            b"SwarmProgress sequential tick count or digest mismatch",
+        );
     }
 }
 
@@ -982,7 +1115,11 @@ fn verify_live_linux_signals_and_processes_tier(
 }
 
 #[cfg(not(miri))]
-fn verify_parallel_swarm_determinism(page_size: usize) {
+#[allow(clippy::too_many_lines)]
+fn verify_parallel_swarm_determinism(args: ProcessArgs, clock: OsClock) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    let page_size = args.page_size();
     let base = Seed::from_u64(0x8181_9999);
     let mut cfg = SwarmCampaignConfig::new(base, 24);
     cfg.arena_bytes = 6 * 1024 * 1024;
@@ -993,29 +1130,142 @@ fn verify_parallel_swarm_determinism(page_size: usize) {
     }) else {
         fail(105, b"sequential SwarmRunner::run_campaign failed");
     };
-    let Ok(par_sum) =
-        SwarmRunner::run_campaign_parallel(cfg, 4, page_size, |arena, s, prof, filt| {
+    let par_ticks = AtomicU32::new(0);
+    let on_par_prog = |p: &SwarmProgress| {
+        if p.seeds_completed == 0 || p.seeds_completed > p.seed_count {
+            fail(106, b"invalid parallel SwarmProgress bounds");
+        }
+        let _ = par_ticks.fetch_add(1, Ordering::Relaxed);
+    };
+    let par_rep = SwarmProgressReporter {
+        clock: &clock,
+        interval: Duration::NANOSECOND,
+        on_progress: &on_par_prog,
+    };
+    let Ok(par_sum) = SwarmRunner::run_campaign_parallel_with_progress(
+        cfg,
+        4,
+        page_size,
+        |arena, s, prof, filt| {
             rcore::sim::cli::run_reference_cluster_seed(arena, s, prof, filt, 3, 2, 15)
-        })
-    else {
-        fail(106, b"parallel SwarmRunner::run_campaign_parallel failed");
+        },
+        Some(par_rep),
+    ) else {
+        fail(
+            106,
+            b"parallel SwarmRunner::run_campaign_parallel_with_progress failed",
+        );
     };
 
-    if seq_sum.campaign_digest != par_sum.campaign_digest
+    if par_ticks.load(Ordering::Relaxed) == 0
+        || seq_sum.campaign_digest != par_sum.campaign_digest
         || seq_sum.canaries_verified != par_sum.canaries_verified
         || seq_sum.watermarks.total_events != par_sum.watermarks.total_events
     {
         fail(
             107,
-            b"run_campaign_parallel digest or watermarks diverged from single-threaded run_campaign!",
+            b"run_campaign_parallel_with_progress digest or watermarks diverged!",
         );
     }
 
-    let _ = &sim_run_cli;
+    // End-to-end subprocess check invoking `sim_run_cli` with `--stats-every 1ms`:
+    let Ok(mut map) = MemoryMap::with_config(512 * 1024, MapConfig::for_page_size(page_size))
+    else {
+        fail(108, b"MemoryMap for sim_run_cli subprocess failed");
+    };
+    let mut scratch = map.arena();
+    let sim_argv: &[&[u8]] = &[
+        b"rcore_sim",
+        b"-f",
+        b"-n",
+        b"16",
+        b"-j",
+        b"2",
+        b"--chaos-ms",
+        b"15",
+        b"--stats-every",
+        b"1ms",
+    ];
+    let sim_env: &[&[u8]] = &[b"RCORE_TEST_SIM_CLI=1"];
+    let cmd = ProcessCommand::new(ExecutableSpec::Path(b"/proc/self/exe"), sim_argv)
+        .with_env(sim_env)
+        .stdin(StdioSpec::Null)
+        .stdout(StdioSpec::Piped)
+        .stderr(StdioSpec::Null);
+    if let Ok(mut spawned) = cmd.spawn_in(&mut scratch)
+        && let Some(out_pipe) = spawned.stdout.take()
+    {
+        let rcore::io::RawIoHandle::OsFd(rfd) = out_pipe.into_raw() else {
+            fail(108, b"expected OsFd stdout pipe");
+        };
+        // Drain child stdout all the way to EOF (`Ok(0)`) so closing `rfd` never sends `SIGPIPE`
+        // when debug builds emit >4 KiB of 1ms progress lines!
+        let mut head_buf = [0u8; 2048];
+        let mut head_len = 0usize;
+        let mut tail_buf = [0u8; 2048];
+        let mut tail_len = 0usize;
+        let mut chunk = [0u8; 512];
+        loop {
+            match rcore::sys::read_fd(rfd, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let bytes = chunk.get(..n).unwrap_or(&[]);
+                    if head_len < head_buf.len() {
+                        let copy_n = (head_buf.len() - head_len).min(bytes.len());
+                        if let Some(d) = head_buf.get_mut(head_len..head_len + copy_n)
+                            && let Some(s) = bytes.get(..copy_n)
+                        {
+                            d.copy_from_slice(s);
+                        }
+                        head_len += copy_n;
+                    }
+                    if bytes.len() >= tail_buf.len() {
+                        if let Some(s) = bytes.get(bytes.len() - tail_buf.len()..) {
+                            tail_buf.copy_from_slice(s);
+                            tail_len = tail_buf.len();
+                        }
+                    } else {
+                        let keep = (tail_buf.len() - bytes.len()).min(tail_len);
+                        if keep > 0 {
+                            tail_buf.copy_within(tail_len - keep..tail_len, 0);
+                        }
+                        if let Some(d) = tail_buf.get_mut(keep..keep + bytes.len()) {
+                            d.copy_from_slice(bytes);
+                        }
+                        tail_len = keep + bytes.len();
+                    }
+                }
+                Err(Errno::EINTR) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = rcore::sys::close_fd(rfd);
+        loop {
+            match spawned.child.try_wait() {
+                Ok(Some(ExitStatus::Exited(0))) => break,
+                Ok(Some(_)) | Err(_) => fail(109, b"sim_run_cli child exited non-zero"),
+                Ok(None) => core::hint::spin_loop(),
+            }
+        }
+        let head_str = parse_utf8(head_buf.get(..head_len).unwrap_or(&[])).unwrap_or("");
+        let tail_str = parse_utf8(tail_buf.get(..tail_len).unwrap_or(&[])).unwrap_or("");
+        if !head_str.contains("rcore_sim [") || !tail_str.contains("rcore_sim ok |") {
+            fail(
+                109,
+                b"sim_run_cli child missing periodic progress or final summary",
+            );
+        }
+    }
+
     let _ = AuxKey::EXECFN;
 }
 
 fn main(args: ProcessArgs) -> i32 {
+    #[cfg(not(miri))]
+    if args.env(b"RCORE_TEST_SIM_CLI") == Some(b"1") {
+        return sim_run_cli(args);
+    }
+
     let mut iter = args.args().skip(1);
     let mut allow_enosys = false;
     let mut quick_vm = false;
@@ -1037,6 +1287,7 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     verify_cli_parser_and_codecs();
+    verify_swarm_progress_reporting_portable();
     verify_simulated_signals_processes_and_pipes();
 
     #[cfg(not(miri))]
@@ -1057,7 +1308,7 @@ fn main(args: ProcessArgs) -> i32 {
             }
         }
         if !allow_enosys {
-            verify_parallel_swarm_determinism(args.page_size());
+            verify_parallel_swarm_determinism(args, clock);
         }
     }
 

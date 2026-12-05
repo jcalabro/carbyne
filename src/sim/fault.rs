@@ -310,6 +310,44 @@ impl Watermarks {
         }
         s
     }
+
+    #[must_use]
+    pub fn storage_faults(&self) -> u64 {
+        const KINDS: [FaultKind; 8] = [
+            FaultKind::StorageTornWrite,
+            FaultKind::StorageBitrot,
+            FaultKind::StorageMisdirectedWrite,
+            FaultKind::StoragePhantomWrite,
+            FaultKind::StorageOutOfOrderPersist,
+            FaultKind::StorageShortTransfer,
+            FaultKind::StorageIoError,
+            FaultKind::StorageNoSpace,
+        ];
+        let mut s = 0u64;
+        for k in KINDS {
+            s = s.saturating_add(self.hits(k));
+        }
+        s
+    }
+
+    #[must_use]
+    pub fn net_faults(&self) -> u64 {
+        const KINDS: [FaultKind; 8] = [
+            FaultKind::NetPacketDrop,
+            FaultKind::NetPacketReorder,
+            FaultKind::NetPacketDuplicate,
+            FaultKind::NetTcpSplit,
+            FaultKind::NetTcpCoalesce,
+            FaultKind::NetShortWrite,
+            FaultKind::NetReset,
+            FaultKind::NetworkPartition,
+        ];
+        let mut s = 0u64;
+        for k in KINDS {
+            s = s.saturating_add(self.hits(k));
+        }
+        s
+    }
 }
 
 /// Optional decision filter used by `FaultShrinker` to selectively suppress recorded fault activations

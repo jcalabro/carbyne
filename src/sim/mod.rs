@@ -20,7 +20,10 @@ pub mod storage;
 pub mod swarm;
 pub mod wheel;
 
-pub use cli::{CliParseError, SimCliMode, SimCliOptions, parse_u64_dec_or_hex, run_cli};
+pub use cli::{
+    CliParseError, SimCliMode, SimCliOptions, format_progress_line, parse_stats_interval,
+    parse_u64_dec_or_hex, run_cli,
+};
 pub use clock::{SimClockConfig, SimNodeClock};
 pub use cluster::{DeadlockReport, RunOutcome, SimConfig, SimEngine, SimEvent, WaitCycleEdge};
 pub use explore::{ExploreCursor, ExploreSummary, MAX_EXPLORE_DEPTH, ScheduleExplorer};
@@ -37,6 +40,7 @@ pub use storage::{
     SimStorageConfig, decode_statx_buffer,
 };
 pub use swarm::{
-    SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmRunner, SwarmSummary, map_sim_memory,
+    SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmProgress, SwarmProgressReporter,
+    SwarmRunner, SwarmSummary, map_sim_memory,
 };
 pub use wheel::{EventToken, EventWheel};

@@ -15,14 +15,17 @@ use crate::net::SocketAddr;
 use crate::path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
 use crate::rand::Seed;
 use crate::rt::ShardCtx;
-use crate::time::{Deadline, Duration};
+use crate::time::{Clock, Deadline, Duration, OsClock};
 
 use super::cluster::{RunOutcome, SimConfig, SimEngine};
 use super::explore::ScheduleExplorer;
 use super::fault::{FaultFilter, SwarmProfile};
 use super::flagship::run_flagship_seed;
 use super::smp::SimSmp;
-use super::swarm::{SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmRunner, map_sim_memory};
+use super::swarm::{
+    SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmProgress, SwarmProgressReporter,
+    SwarmRunner, map_sim_memory,
+};
 
 /// Workload mode selectable via `rcore_sim --mode <cluster|canary|explore|bench>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,7 @@ pub struct SimCliOptions {
     pub shards: u16,
     pub chaos_ms: u64,
     pub canary_every: u32,
+    pub stats_interval: Duration,
     pub threads: u16,
     pub quiet: bool,
 }
@@ -62,6 +66,7 @@ impl Default for SimCliOptions {
             shards: 2,
             chaos_ms: 50,
             canary_every: 0,
+            stats_interval: Duration::ZERO,
             threads: 1,
             quiet: false,
         }
@@ -89,6 +94,7 @@ const FLAG_QUIET: u16 = 10;
 const FLAG_HELP: u16 = 11;
 const FLAG_FLAGSHIP: u16 = 12;
 const FLAG_CANARY_EVERY: u16 = 13;
+const FLAG_STATS_EVERY: u16 = 14;
 
 /// Static [`FlagSpec`] table for `rcore_sim`, dogfooding `rcore::cli`.
 pub const SIM_CLI_SPECS: &[FlagSpec] = &[
@@ -152,6 +158,13 @@ pub const SIM_CLI_SPECS: &[FlagSpec] = &[
         None,
         "canary",
         "Run Dual-Arena ASLR Determinism Canary on every seed",
+    ),
+    FlagSpec::option(
+        FLAG_STATS_EVERY,
+        None,
+        "stats-every",
+        "SEC",
+        "Print live stats summary every N seconds, e.g. 1, 5, 500ms (0 = disabled)",
     ),
     FlagSpec::switch(
         FLAG_EXPLORE,
@@ -272,6 +285,13 @@ impl SimCliOptions {
                     opts.canary_every = 1;
                 }
                 CliItem::Flag {
+                    id: FLAG_STATS_EVERY,
+                    value: Some(val),
+                } => {
+                    opts.stats_interval =
+                        parse_stats_interval(val).ok_or(CliParseError::InvalidNumber)?;
+                }
+                CliItem::Flag {
                     id: FLAG_EXPLORE, ..
                 } => {
                     opts.mode = SimCliMode::Explore;
@@ -312,6 +332,55 @@ fn format_seed_cli_arg(seed: Seed, out: &mut ByteBuf<'_>) {
 #[inline]
 pub fn parse_u64_dec_or_hex(bytes: &[u8]) -> Option<u64> {
     parse_u64(bytes)
+}
+
+/// Parses `--stats-every <SEC>` where plain integers denote seconds (`1`, `5`, `0`) and explicit
+/// `s` / `ms` suffixes (`2s`, `500ms`) select seconds or milliseconds.
+#[must_use]
+pub fn parse_stats_interval(bytes: &[u8]) -> Option<Duration> {
+    if let Some(ms_raw) = bytes.strip_suffix(b"ms") {
+        let ms = parse_u64(ms_raw)?;
+        Duration::from_millis(ms)
+    } else if let Some(s_raw) = bytes.strip_suffix(b"s") {
+        let secs = parse_u64(s_raw)?;
+        Duration::from_secs(secs)
+    } else {
+        let secs = parse_u64(bytes)?;
+        Duration::from_secs(secs)
+    }
+}
+
+/// Formats a single-line human-readable periodic progress summary into `out` with zero allocations.
+pub fn format_progress_line(prog: &SwarmProgress, out: &mut ByteBuf<'_>) {
+    let elapsed_ms = prog.elapsed.as_millis();
+    let secs_whole = elapsed_ms / 1_000;
+    let secs_tenths = (elapsed_ms % 1_000) / 100;
+    let pct_x10 = if prog.seed_count > 0 {
+        (u64::from(prog.seeds_completed) * 1_000) / u64::from(prog.seed_count)
+    } else {
+        0
+    };
+    let span_nanos = u128::from(prog.elapsed.as_nanos().max(1));
+    let seeds_per_sec = (u128::from(prog.seeds_completed) * 1_000_000_000) / span_nanos;
+    let mev_x100 = (u128::from(prog.total_events) * 100_000) / span_nanos;
+
+    let _ = writeln!(
+        out,
+        "rcore_sim [{secs_whole:>4}.{secs_tenths}s] seeds={}/{} ({}.{}%) rate={seeds_per_sec}/s | ops={} events={} ({}.{:02} Mev/s) faults={} (disk={} net={} crashes={}) canaries={}",
+        prog.seeds_completed,
+        prog.seed_count,
+        pct_x10 / 10,
+        pct_x10 % 10,
+        prog.committed_ops,
+        prog.total_events,
+        mev_x100 / 100,
+        mev_x100 % 100,
+        prog.total_faults,
+        prog.storage_faults,
+        prog.net_faults,
+        prog.node_crashes,
+        prog.canaries_verified,
+    );
 }
 
 fn write_sim_help(stream: fn(&[u8]) -> Result<(), crate::Errno>) {
@@ -640,10 +709,27 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             };
             camp_cfg.require_buggify_if_seen = opts.seed_count >= 4;
 
-            let t0 = crate::monotonic_nanos().unwrap_or(0);
+            let clock = OsClock::from_args(args);
+            let t0 = clock.now();
             let is_flagship = opts.flagship;
+            let emit_progress = |prog: &SwarmProgress| {
+                let mut pbuf = [core::mem::MaybeUninit::uninit(); 320];
+                let mut pout = ByteBuf::from_uninit_slice(&mut pbuf);
+                format_progress_line(prog, &mut pout);
+                let _ = crate::write_stdout_all(pout.as_bytes());
+            };
+            let reporter = if !opts.quiet && !opts.stats_interval.is_zero() {
+                Some(SwarmProgressReporter {
+                    clock: &clock,
+                    interval: opts.stats_interval,
+                    on_progress: &emit_progress,
+                })
+            } else {
+                None
+            };
+
             #[cfg(target_os = "linux")]
-            let res = SwarmRunner::run_campaign_parallel(
+            let res = SwarmRunner::run_campaign_parallel_with_progress(
                 camp_cfg,
                 opts.threads,
                 args.page_size(),
@@ -670,27 +756,37 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                         )
                     }
                 },
+                reporter,
             );
             #[cfg(not(target_os = "linux"))]
-            let res = SwarmRunner::run_campaign(camp_cfg, |arena, s, prof, filt| {
-                if is_flagship {
-                    run_flagship_seed(arena, s, prof, filt, opts.nodes, opts.shards, opts.chaos_ms)
-                } else {
-                    run_reference_cluster_seed(
-                        arena,
-                        s,
-                        prof,
-                        filt,
-                        opts.nodes,
-                        opts.shards,
-                        opts.chaos_ms,
-                    )
-                }
-            });
-            let elapsed_ns = crate::monotonic_nanos()
-                .unwrap_or(t0)
-                .saturating_sub(t0)
-                .max(1);
+            let res = SwarmRunner::run_campaign_with_progress(
+                camp_cfg,
+                |arena, s, prof, filt| {
+                    if is_flagship {
+                        run_flagship_seed(
+                            arena,
+                            s,
+                            prof,
+                            filt,
+                            opts.nodes,
+                            opts.shards,
+                            opts.chaos_ms,
+                        )
+                    } else {
+                        run_reference_cluster_seed(
+                            arena,
+                            s,
+                            prof,
+                            filt,
+                            opts.nodes,
+                            opts.shards,
+                            opts.chaos_ms,
+                        )
+                    }
+                },
+                reporter,
+            );
+            let elapsed_ns = clock.now().saturating_duration_since(t0).as_nanos().max(1);
 
             match res {
                 Ok(sum) => {

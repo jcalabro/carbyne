@@ -4,6 +4,7 @@ use crate::alloc::{
     Align, AllocError, Arena, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy,
 };
 use crate::rand::{Rng, Seed};
+use crate::time::{Clock, Duration, OsClock};
 
 use super::fault::{FaultFilter, FaultKind, SwarmProfile, Watermarks};
 
@@ -101,6 +102,77 @@ pub struct SwarmSummary {
     pub watermarks: Watermarks,
 }
 
+/// Point-in-time live telemetry snapshot emitted periodically during a [`SwarmRunner`] campaign.
+///
+/// Observation-only: progress reporting never touches simulation clocks, RNG streams, fault
+/// schedules, watermarks, or `campaign_digest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwarmProgress {
+    pub elapsed: Duration,
+    pub seeds_completed: u32,
+    pub seed_count: u32,
+    pub canaries_verified: u32,
+    pub committed_ops: u64,
+    pub total_events: u64,
+    pub total_faults: u64,
+    pub storage_faults: u64,
+    pub net_faults: u64,
+    pub node_crashes: u64,
+}
+
+/// Optional periodic progress reporter for [`SwarmRunner`] campaigns.
+pub struct SwarmProgressReporter<'a, C: Clock + ?Sized> {
+    pub clock: &'a C,
+    pub interval: Duration,
+    pub on_progress: &'a (dyn Fn(&SwarmProgress) + Sync),
+}
+
+impl<C: Clock + ?Sized> core::fmt::Debug for SwarmProgressReporter<'_, C> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SwarmProgressReporter")
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Clock + ?Sized> Clone for SwarmProgressReporter<'_, C> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: Clock + ?Sized> Copy for SwarmProgressReporter<'_, C> {}
+
+#[cfg(target_os = "linux")]
+#[repr(align(128))]
+struct WorkerLiveStats {
+    seeds_done: core::sync::atomic::AtomicU32,
+    canaries_done: core::sync::atomic::AtomicU32,
+    committed_ops: core::sync::atomic::AtomicU64,
+    total_events: core::sync::atomic::AtomicU64,
+    total_faults: core::sync::atomic::AtomicU64,
+    storage_faults: core::sync::atomic::AtomicU64,
+    net_faults: core::sync::atomic::AtomicU64,
+    node_crashes: core::sync::atomic::AtomicU64,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerLiveStats {
+    const fn new() -> Self {
+        Self {
+            seeds_done: core::sync::atomic::AtomicU32::new(0),
+            canaries_done: core::sync::atomic::AtomicU32::new(0),
+            committed_ops: core::sync::atomic::AtomicU64::new(0),
+            total_events: core::sync::atomic::AtomicU64::new(0),
+            total_faults: core::sync::atomic::AtomicU64::new(0),
+            storage_faults: core::sync::atomic::AtomicU64::new(0),
+            net_faults: core::sync::atomic::AtomicU64::new(0),
+            node_crashes: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
 /// Orchestrates multi-seed Swarm DST campaigns, Dual-Arena ASLR Canaries, and Proof S4 Watermark gates.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SwarmRunner;
@@ -157,7 +229,7 @@ impl SwarmRunner {
     /// (plus Dual-Arena ASLR Canaries and Proof S4 anti-vacuity watermark assertions).
     pub fn run_campaign<F>(
         cfg: SwarmCampaignConfig,
-        mut run_one: F,
+        run_one: F,
     ) -> Result<SwarmSummary, SwarmFailure>
     where
         F: FnMut(
@@ -166,6 +238,26 @@ impl SwarmRunner {
             SwarmProfile,
             Option<FaultFilter<'_>>,
         ) -> Result<SingleSeedRun, SwarmFailure>,
+    {
+        Self::run_campaign_with_progress(cfg, run_one, None::<SwarmProgressReporter<'_, OsClock>>)
+    }
+
+    /// Runs `cfg.seed_count` deterministic Swarm seeds sequentially with an optional periodic
+    /// [`SwarmProgressReporter`].
+    #[allow(clippy::too_many_lines)]
+    pub fn run_campaign_with_progress<F, C>(
+        cfg: SwarmCampaignConfig,
+        mut run_one: F,
+        reporter: Option<SwarmProgressReporter<'_, C>>,
+    ) -> Result<SwarmSummary, SwarmFailure>
+    where
+        F: FnMut(
+            &mut Arena<'_>,
+            Seed,
+            SwarmProfile,
+            Option<FaultFilter<'_>>,
+        ) -> Result<SingleSeedRun, SwarmFailure>,
+        C: Clock + ?Sized,
     {
         let map_bytes = cfg.arena_bytes.max(65_536);
         let canary_extra = 8_192usize;
@@ -198,6 +290,10 @@ impl SwarmRunner {
         } else {
             None
         };
+
+        let active_rep = reporter.filter(|r| !r.interval.is_zero());
+        let start_inst = active_rep.map(|r| r.clock.now());
+        let mut next_report_ns = active_rep.map_or(u64::MAX, |r| r.interval.as_nanos());
 
         let mut agg_watermarks = Watermarks::new();
         let mut campaign_digest = 0xcbf2_9ce4_8422_2325u64;
@@ -241,6 +337,29 @@ impl SwarmRunner {
                 run_res.digest,
                 run_res.trace_digest,
             ));
+
+            if let (Some(rep), Some(t0)) = (active_rep, start_inst) {
+                let elapsed = rep.clock.now().saturating_duration_since(t0);
+                let elapsed_ns = elapsed.as_nanos();
+                if elapsed_ns >= next_report_ns {
+                    let step_ns = rep.interval.as_nanos().max(1);
+                    let skips = ((elapsed_ns - next_report_ns) / step_ns).saturating_add(1);
+                    next_report_ns = next_report_ns.saturating_add(skips.saturating_mul(step_ns));
+                    let snap = SwarmProgress {
+                        elapsed,
+                        seeds_completed: idx.saturating_add(1),
+                        seed_count: cfg.seed_count,
+                        canaries_verified: canaries,
+                        committed_ops: agg_watermarks.committed_ops,
+                        total_events: agg_watermarks.total_events,
+                        total_faults: agg_watermarks.total_faults(),
+                        storage_faults: agg_watermarks.storage_faults(),
+                        net_faults: agg_watermarks.net_faults(),
+                        node_crashes: agg_watermarks.hits(FaultKind::NodeCrash),
+                    };
+                    (rep.on_progress)(&snap);
+                }
+            }
         }
 
         validate_watermarks(&cfg, &agg_watermarks)?;
@@ -257,7 +376,6 @@ impl SwarmRunner {
     /// `clone3` OS threads with dynamic batch work-stealing, producing the **exact same bit-for-bit
     /// `campaign_digest` and `Watermarks`** as [`Self::run_campaign`].
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_lines)]
     pub fn run_campaign_parallel<F>(
         cfg: SwarmCampaignConfig,
         threads: u16,
@@ -273,12 +391,42 @@ impl SwarmRunner {
             ) -> Result<SingleSeedRun, SwarmFailure>
             + Sync,
     {
+        Self::run_campaign_parallel_with_progress(
+            cfg,
+            threads,
+            page_size,
+            run_one,
+            None::<SwarmProgressReporter<'_, OsClock>>,
+        )
+    }
+
+    /// Executes `cfg.seed_count` Swarm seeds in parallel across `threads` (`1..=64`) freestanding
+    /// `clone3` OS threads with optional lock-free periodic [`SwarmProgressReporter`] snapshots.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_lines)]
+    pub fn run_campaign_parallel_with_progress<F, C>(
+        cfg: SwarmCampaignConfig,
+        threads: u16,
+        page_size: usize,
+        run_one: F,
+        reporter: Option<SwarmProgressReporter<'_, C>>,
+    ) -> Result<SwarmSummary, SwarmFailure>
+    where
+        F: Fn(
+                &mut Arena<'_>,
+                Seed,
+                SwarmProfile,
+                Option<FaultFilter<'_>>,
+            ) -> Result<SingleSeedRun, SwarmFailure>
+            + Sync,
+        C: Clock + Sync + ?Sized,
+    {
         use crate::thread::{self, ThreadConfig, ThreadStack};
-        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
         let num_threads = (threads.clamp(1, 64) as usize).min(cfg.seed_count.max(1) as usize);
         if num_threads <= 1 {
-            return Self::run_campaign(cfg, &run_one);
+            return Self::run_campaign_with_progress(cfg, &run_one, reporter);
         }
 
         let mut stacks: [Option<ThreadStack>; 64] = [const { None }; 64];
@@ -289,6 +437,12 @@ impl SwarmRunner {
             );
         }
 
+        let active_rep = reporter.filter(|r| !r.interval.is_zero());
+        let start_inst = active_rep.map(|r| r.clock.now());
+        let next_report_ns = AtomicU64::new(active_rep.map_or(u64::MAX, |r| r.interval.as_nanos()));
+        let report_lock = AtomicBool::new(false);
+        let live_stats: [WorkerLiveStats; 64] = [const { WorkerLiveStats::new() }; 64];
+
         let next_idx = AtomicU32::new(0);
         let aborted = AtomicBool::new(false);
         let first_fail_idx = AtomicU32::new(u32::MAX);
@@ -296,6 +450,9 @@ impl SwarmRunner {
         let next_ref = &next_idx;
         let abort_ref = &aborted;
         let fail_idx_ref = &first_fail_idx;
+        let next_rep_ref = &next_report_ns;
+        let rep_lock_ref = &report_lock;
+        let live_ref = &live_stats;
 
         let fail_setup = |err: SwarmFailure| -> (u32, SwarmFailure) {
             abort_ref.store(true, Ordering::Release);
@@ -303,7 +460,7 @@ impl SwarmRunner {
             (0, err)
         };
 
-        let worker_body = move || -> WorkerResult {
+        let worker_body = |worker_id: usize| -> WorkerResult {
             let map_bytes = cfg.arena_bytes.max(65_536);
             let canary_extra = 8_192usize;
             let mut primary_map =
@@ -338,6 +495,8 @@ impl SwarmRunner {
             let mut local_wm = Watermarks::new();
             let mut local_digest = 0u64;
             let mut local_canaries = 0u32;
+            let mut local_seeds = 0u32;
+            let mut local_faults = 0u64;
             let batch_stride = 32u32;
 
             loop {
@@ -410,6 +569,88 @@ impl SwarmRunner {
                         seed_out.digest,
                         seed_out.trace_digest,
                     ));
+
+                    if let (Some(rep), Some(t0)) = (active_rep, start_inst) {
+                        local_seeds = local_seeds.saturating_add(1);
+                        local_faults =
+                            local_faults.saturating_add(seed_out.watermarks.total_faults());
+                        if let Some(slot) = live_ref.get(worker_id) {
+                            slot.seeds_done.store(local_seeds, Ordering::Relaxed);
+                            slot.canaries_done.store(local_canaries, Ordering::Relaxed);
+                            slot.committed_ops
+                                .store(local_wm.committed_ops, Ordering::Relaxed);
+                            slot.total_events
+                                .store(local_wm.total_events, Ordering::Relaxed);
+                            slot.total_faults.store(local_faults, Ordering::Relaxed);
+                            slot.storage_faults
+                                .store(local_wm.storage_faults(), Ordering::Relaxed);
+                            slot.net_faults
+                                .store(local_wm.net_faults(), Ordering::Relaxed);
+                            slot.node_crashes
+                                .store(local_wm.hits(FaultKind::NodeCrash), Ordering::Relaxed);
+                        }
+
+                        let elapsed = rep.clock.now().saturating_duration_since(t0);
+                        let elapsed_ns = elapsed.as_nanos();
+                        if elapsed_ns >= next_rep_ref.load(Ordering::Relaxed)
+                            && !abort_ref.load(Ordering::Relaxed)
+                            && rep_lock_ref
+                                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                                .is_ok()
+                        {
+                            let cur_target = next_rep_ref.load(Ordering::Relaxed);
+                            if elapsed_ns >= cur_target && !abort_ref.load(Ordering::Relaxed) {
+                                let step_ns = rep.interval.as_nanos().max(1);
+                                let skips = ((elapsed_ns - cur_target) / step_ns).saturating_add(1);
+                                next_rep_ref.store(
+                                    cur_target.saturating_add(skips.saturating_mul(step_ns)),
+                                    Ordering::Release,
+                                );
+
+                                let mut sum_seeds = 0u32;
+                                let mut sum_canaries = 0u32;
+                                let mut sum_ops = 0u64;
+                                let mut sum_events = 0u64;
+                                let mut sum_faults = 0u64;
+                                let mut sum_disk = 0u64;
+                                let mut sum_net = 0u64;
+                                let mut sum_crashes = 0u64;
+                                for slot in live_ref.iter().take(num_threads) {
+                                    sum_seeds = sum_seeds
+                                        .saturating_add(slot.seeds_done.load(Ordering::Relaxed));
+                                    sum_canaries = sum_canaries
+                                        .saturating_add(slot.canaries_done.load(Ordering::Relaxed));
+                                    sum_ops = sum_ops
+                                        .saturating_add(slot.committed_ops.load(Ordering::Relaxed));
+                                    sum_events = sum_events
+                                        .saturating_add(slot.total_events.load(Ordering::Relaxed));
+                                    sum_faults = sum_faults
+                                        .saturating_add(slot.total_faults.load(Ordering::Relaxed));
+                                    sum_disk = sum_disk.saturating_add(
+                                        slot.storage_faults.load(Ordering::Relaxed),
+                                    );
+                                    sum_net = sum_net
+                                        .saturating_add(slot.net_faults.load(Ordering::Relaxed));
+                                    sum_crashes = sum_crashes
+                                        .saturating_add(slot.node_crashes.load(Ordering::Relaxed));
+                                }
+                                let snap = SwarmProgress {
+                                    elapsed,
+                                    seeds_completed: sum_seeds.min(cfg.seed_count),
+                                    seed_count: cfg.seed_count,
+                                    canaries_verified: sum_canaries,
+                                    committed_ops: sum_ops,
+                                    total_events: sum_events,
+                                    total_faults: sum_faults,
+                                    storage_faults: sum_disk,
+                                    net_faults: sum_net,
+                                    node_crashes: sum_crashes,
+                                };
+                                (rep.on_progress)(&snap);
+                            }
+                            rep_lock_ref.store(false, Ordering::Release);
+                        }
+                    }
                 }
                 if abort_ref.load(Ordering::Acquire)
                     && next_ref.load(Ordering::Relaxed) >= fail_idx_ref.load(Ordering::Acquire)
@@ -420,6 +661,7 @@ impl SwarmRunner {
 
             Ok((local_canaries, local_digest, local_wm))
         };
+        let worker_body_ref = &worker_body;
 
         let mut agg_wm = Watermarks::new();
         let mut campaign_digest = 0xcbf2_9ce4_8422_2325u64;
@@ -437,7 +679,10 @@ impl SwarmRunner {
                 let Some(st_ref) = st_opt.as_mut() else {
                     continue;
                 };
-                if let Ok(h) = s.spawn(st_ref, ThreadConfig::new(), worker_body) {
+                let worker_id = i + 1;
+                if let Ok(h) = s.spawn(st_ref, ThreadConfig::new(), move || {
+                    worker_body_ref(worker_id)
+                }) {
                     if let Some(dst) = handles.get_mut(i) {
                         *dst = Some(h);
                     }
@@ -448,7 +693,7 @@ impl SwarmRunner {
                 }
             }
 
-            let main_res = worker_body();
+            let main_res = worker_body_ref(0);
             let mut best_err: Option<(u32, SwarmFailure)> = None;
             let mut record_err = |cand: (u32, SwarmFailure)| {
                 if best_err.is_none_or(|(cur_idx, _)| cand.0 < cur_idx) {
