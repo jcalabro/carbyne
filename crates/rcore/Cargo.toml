@@ -37,6 +37,7 @@ time = ["bytes", "dep:rcore-time"]
 rand = ["time", "dep:rcore-rand"]
 hash = ["alloc", "dep:rcore-hash"]
 text = ["bytes", "collections", "dep:rcore-text"]
+encoding = ["text", "dep:rcore-encoding"]
 net = ["bytes", "dep:rcore-net"]
 path = ["bytes", "dep:rcore-path"]
 cli = ["bytes", "time", "rand", "dep:rcore-cli"]
@@ -53,6 +54,7 @@ rcore-time = { workspace = true, optional = true }
 rcore-rand = { workspace = true, optional = true }
 rcore-hash = { workspace = true, optional = true }
 rcore-text = { workspace = true, optional = true }
+rcore-encoding = { workspace = true, optional = true }
 rcore-net = { workspace = true, optional = true }
 rcore-path = { workspace = true, optional = true }
 rcore-cli = { workspace = true, optional = true }

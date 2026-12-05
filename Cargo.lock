@@ -10,6 +10,7 @@ dependencies = [
  "rcore-bytes",
  "rcore-cli",
  "rcore-collections",
+ "rcore-encoding",
  "rcore-hash",
  "rcore-io",
  "rcore-net",
@@ -55,6 +56,17 @@ version = "0.1.0"
 dependencies = [
  "rcore-alloc",
  "rcore-sys",
+]
+
+[[package]]
+name = "rcore-encoding"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-sys",
+ "rcore-text",
 ]
 
 [[package]]
