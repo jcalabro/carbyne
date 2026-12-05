@@ -9,11 +9,15 @@ fast crate:
     cargo clippy -p {{crate}} --target {{host_target}} --lib --bins --tests --benches -- -D warnings
     cargo test -p {{crate}} --target {{host_target}} --tests
 
-# Tier 2 crate sign-off (~5-20s): dual-arch clippy + release tests + Miri on one crate
+# Tier 2 crate sign-off (~2-6s): dual-arch clippy + fast-opt tests + Stacked Borrows Miri on one crate
 verify-crate crate:
     cargo clippy -p {{crate}} --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches -- -D warnings
-    cargo test --release -p {{crate}} --target {{host_target}} --tests
-    bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --package {{crate}}
+    cargo test --profile fast-opt -p {{crate}} --target {{host_target}} --tests
+    bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --sb-only --package {{crate}}
+
+# Format only modified Rust files (<0.1s) for fast inner-loop commits
+fmt-diff:
+    git status --porcelain -- 'crates/*.rs' | awk '{print $NF}' | xargs -r -P0 -n4 rustfmt --edition 2024
 
 # Verify umbrella crate compiles with --no-default-features and selective feature subsets
 check-features:

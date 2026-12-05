@@ -123,51 +123,64 @@ def _run_miri_job(
     )
 
 
-def _parse_package_filter(argv: list[str]) -> str | None:
-    if not argv:
-        return None
-    if argv[0] == "--package" and len(argv[1:]) == 1:
-        return argv[1]
-    raise ScriptError(f"unsupported arguments to run_miri.py: {' '.join(argv)}")
+def _parse_args(argv: list[str]) -> tuple[tuple[str, ...], bool]:
+    packages: list[str] = []
+    sb_only = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--package":
+            if i + 1 >= len(argv):
+                raise ScriptError("--package requires a crate name")
+            packages.append(argv[i + 1])
+            i += 2
+        elif arg == "--sb-only":
+            sb_only = True
+            i += 1
+        else:
+            raise ScriptError(f"unsupported arguments to run_miri.py: {' '.join(argv)}")
+    return (tuple(packages), sb_only)
 
 
-def _build_jobs(launchers: Mapping[str, Path]) -> list[MiriJob]:
+def _build_jobs(launchers: Mapping[str, Path], *, sb_only: bool) -> list[MiriJob]:
     # Submit longest suites first so workers finish evenly across CPU cores.
     jobs: list[MiriJob] = []
     if "smp_suite" in launchers:
-        jobs.extend(
-            (
-                MiriJob(
-                    label="stacked-borrows :: smp_suite [weak-mem 16 seeds]",
-                    miri_flags=f"{SB_FLAGS} -Zmiri-many-seeds=0..16",
-                    launcher=launchers["smp_suite"],
-                    extra_args=("--miri-weak-mem",),
-                ),
+        jobs.append(
+            MiriJob(
+                label="stacked-borrows :: smp_suite [weak-mem 16 seeds]",
+                miri_flags=f"{SB_FLAGS} -Zmiri-many-seeds=0..16",
+                launcher=launchers["smp_suite"],
+                extra_args=("--miri-weak-mem",),
+            )
+        )
+        if not sb_only:
+            jobs.append(
                 MiriJob(
                     label="tree-borrows    :: smp_suite [weak-mem 16 seeds]",
                     miri_flags=f"{TB_FLAGS} -Zmiri-many-seeds=0..16",
                     launcher=launchers["smp_suite"],
                     extra_args=("--miri-weak-mem",),
-                ),
+                )
             )
-        )
     for suite in DUAL_MODEL_SUITES_LPT:
         if suite not in launchers:
             continue
-        jobs.extend(
-            (
-                MiriJob(
-                    label=f"stacked-borrows :: {suite}",
-                    miri_flags=SB_FLAGS,
-                    launcher=launchers[suite],
-                ),
+        jobs.append(
+            MiriJob(
+                label=f"stacked-borrows :: {suite}",
+                miri_flags=SB_FLAGS,
+                launcher=launchers[suite],
+            )
+        )
+        if not sb_only:
+            jobs.append(
                 MiriJob(
                     label=f"tree-borrows    :: {suite}",
                     miri_flags=TB_FLAGS,
                     launcher=launchers[suite],
-                ),
+                )
             )
-        )
     if "minimal_entry" in launchers:
         jobs.append(
             MiriJob(
@@ -183,7 +196,7 @@ def main() -> int:
     cargo = require_tool("cargo")
     miri = require_tool("miri")
     cargo_miri = require_tool("cargo-miri")
-    package_filter = _parse_package_filter(sys.argv[1:])
+    packages, sb_only = _parse_args(sys.argv[1:])
 
     env = _base_miri_env()
     sysroot = run_cmd(
@@ -201,27 +214,27 @@ def main() -> int:
     build_env["MIRIFLAGS"] = SB_FLAGS
 
     build_cmd = [cargo, "miri", "test", "--no-run", "--message-format=json"]
-    if package_filter is not None:
-        build_cmd.extend(["-p", package_filter, "--tests"])
+    if packages:
+        for pkg in packages:
+            build_cmd.extend(["-p", pkg])
+        build_cmd.append("--tests")
     else:
         build_cmd.extend(["--workspace", "--tests"])
 
     build_out = run_cmd(build_cmd, env=build_env, unset_env=UNSET_ENV).stdout
     binaries = parse_cargo_binaries(build_out)
     selected_suites = (
-        tuple(s for s in STACKED_SUITES if s in binaries)
-        if package_filter is not None
-        else STACKED_SUITES
+        tuple(s for s in STACKED_SUITES if s in binaries) if packages else STACKED_SUITES
     )
     if not selected_suites:
-        print(f"miri ok (0 miri suites in package {package_filter})")
+        print(f"miri ok (0 miri suites in packages {', '.join(packages)})")
         return 0
 
     launchers = {
         suite: require_binary(binaries, suite, context="miri --no-run", require_executable=False)
         for suite in selected_suites
     }
-    jobs = _build_jobs(launchers)
+    jobs = _build_jobs(launchers, sb_only=sb_only)
 
     with ThreadPoolExecutor(max_workers=cpu_workers()) as pool:
         futures = [pool.submit(_run_miri_job, cargo_miri, env, job) for job in jobs]
@@ -240,7 +253,8 @@ def main() -> int:
     if failed:
         return 1
 
-    print(f"miri ok ({len(results)} strict-provenance Stacked & Tree Borrows runs passed)")
+    mode = "Stacked Borrows" if sb_only else "Stacked & Tree Borrows"
+    print(f"miri ok ({len(results)} strict-provenance {mode} runs passed)")
     return 0
 
 

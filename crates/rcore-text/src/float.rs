@@ -1304,6 +1304,13 @@ pub fn parse_f32(bytes: &[u8]) -> Result<f32, FloatParseError> {
         return Err(FloatParseError::Empty);
     }
     if let Some(v) = parse_special_f64(bytes) {
+        if v.is_nan() {
+            return Ok(if v.is_sign_negative() {
+                f32::from_bits(0xFFC0_0000)
+            } else {
+                f32::from_bits(0x7FC0_0000)
+            });
+        }
         #[allow(clippy::cast_possible_truncation)]
         return Ok(v as f32);
     }

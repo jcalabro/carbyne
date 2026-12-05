@@ -377,19 +377,23 @@ fn test_floats() -> Result<(), i32> {
 
     // Review #1 H2 & L5 regressions: `format_f32` exact shortest decimals (small subnormals/powers of 2)
     // and `-nan` sign handling.
-    let f32_regressions: &[f32] = &[
-        0.1,
-        0.2,
-        0.3,
-        1.0,
-        1e-10,
-        1e-30,
-        1e-38,
-        f32::MIN_POSITIVE,
-        f32::from_bits(1),
-        f32::from_bits(0x0000_00FF),
-        f32::MAX,
-    ];
+    let f32_regressions: &[f32] = if cfg!(miri) {
+        &[0.1, 1.0, f32::MAX]
+    } else {
+        &[
+            0.1,
+            0.2,
+            0.3,
+            1.0,
+            1e-10,
+            1e-30,
+            1e-38,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x0000_00FF),
+            f32::MAX,
+        ]
+    };
     let mut fmt_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
     for &v in f32_regressions {
         check_f32_roundtrip(v, 335)?;
