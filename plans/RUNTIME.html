@@ -543,8 +543,8 @@
       <ul>
         <li><a href="#roadmap">13. Detailed Implementation Plan</a></li>
         <li><a href="#ms-p5"><span>&nbsp;&nbsp;P5 · Core RT &amp; SimEngine</span> <span class="badge badge-good">DONE</span></a></li>
-        <li><a href="#ms-p6"><span>&nbsp;&nbsp;P6 · Multi-Core Shards</span> <span class="badge badge-info">NEXT · 6.1–6.3</span></a></li>
-        <li><a href="#ms-p7"><span>&nbsp;&nbsp;P7–P8 · OS &amp; Flagships</span> <span class="badge badge-mid">7.1–8.2</span></a></li>
+        <li><a href="#ms-p6"><span>&nbsp;&nbsp;P6 · Multi-Core Shards</span> <span class="badge badge-good">DONE · 6.1–6.3</span></a></li>
+        <li><a href="#ms-p7"><span>&nbsp;&nbsp;P7–P8 · OS &amp; Flagships</span> <span class="badge badge-info">NEXT · 8.1–8.2</span></a></li>
         <li><a href="#testing-proofs">14. Prod &amp; Sim Ironclad Proofs</a></li>
         <li><a href="#decisions">15. Settled Design Decisions</a></li>
         <li><a href="#references">16. External Sources &amp; Citations</a></li>
@@ -2316,24 +2316,24 @@ async fn handle_rpc_conn&lt;'a&gt;(
       <article class="phase-step">
         <div class="phase-step-head">
           <h3 style="margin:0;">Milestones 6.1 – 6.3 — Zero-<code>pthread</code> Threads, <code>TopologyMap</code> &amp; Lock-Free <code>SmpMesh</code></h3>
-          <span class="badge badge-good">src/thread/ · src/sys/linux/{clone,futex,topology}.rs · src/sync/smp.rs</span>
+          <span class="badge badge-good">DONE · src/thread/ · src/sys/linux/{clone,futex,topology}.rs · src/sync/smp.rs · src/rt/sharded.rs</span>
         </div>
         <div class="ms-cols">
           <div>
             <h4>What We Are Building &amp; Why</h4>
             <ul>
-              <li><strong>6.1 Freestanding <code>clone3</code> Thread Spawner &amp; <code>futex2</code>:</strong> Raw assembly <code>clone3</code> trampoline (<code>x86_64</code> &amp; <code>aarch64</code>) using explicit guard-paged <code>MemoryMap</code> stacks, masked async signals, clean per-thread <code>sys_exit</code>, and <code>CLONE_PIDFD</code> / futex join—zero <code>libpthread</code> TLS/atexit bloat.</li>
-              <li><strong>6.2 Hybrid CPU/CCX/NUMA <code>TopologyMap</code>:</strong> Parses sysfs cache/core/frequency domains, defaults to 1 shard per physical core (skipping SMT siblings), pins each thread via <code>sched_setaffinity</code> <em>before</em> allocating and pre-faulting its shard <code>MemoryMap</code> (guaranteeing local NUMA page placement!), and constructs a capacity-weighted shard hash ring + optional <code>SO_ATTACH_REUSEPORT_CBPF</code> socket steering.</li>
-              <li><strong>6.3 Hardware <code>SmpMesh</code>, Dekker Sleep/Wake &amp; <code>Sharded&lt;S&gt;</code>:</strong> Carves the <em>N &times; N</em> mesh of <code>128 B</code>-isolated SPSC rings + <code>ForeignLease</code> return rings; implements end-of-tick batch tail commits (<code>372 ps/msg</code>), the <code>SeqCst</code> Dekker <code>AWAKE</code>/<code>SLEEPING</code> state machine with <code>IORING_OP_MSG_RING</code> (<code>eventfd</code> on Tier 3) wakeups, and <code>Sharded&lt;S&gt;</code> cross-core bootstrap/map-reduce/drain.</li>
+              <li><strong>6.1 Freestanding <code>clone3</code> Thread Spawner &amp; <code>futex2</code>:</strong> Raw assembly <code>clone3</code> trampoline + automatic <code>SYS_CLONE</code> fallback on <code>ENOSYS</code> (<code>x86_64</code> &amp; <code>aarch64</code>) using explicit guard-paged <code>MemoryMap</code> stacks, masked async signals, clean per-thread <code>sys_exit</code>, <code>CLONE_CHILD_CLEARTID</code> shared-key futex join, <code>futex_waitv</code> (<code>futex2</code>), and <code>thread::scope</code>—zero <code>libpthread</code> TLS/atexit bloat.</li>
+              <li><strong>6.2 Hybrid CPU/CCX/NUMA <code>TopologyMap</code>:</strong> Parses sysfs cache/core/frequency/CPPC domains, defaults to 1 shard per physical core (skipping SMT siblings with cgroup/taskset fallback), pins each thread via <code>sched_setaffinity</code> <em>before</em> allocating and pre-faulting its shard <code>MemoryMap</code> via <code>ShardedMaps</code> (guaranteeing local NUMA page placement and unified cross-shard <code>'s</code> lifetime!), and constructs a 1024-slot Smooth Weighted Round-Robin shard hash ring + optional <code>SO_ATTACH_REUSEPORT_CBPF</code> socket steering.</li>
+              <li><strong>6.3 Hardware <code>SmpMesh</code>, Dekker Sleep/Wake &amp; <code>ShardedRuntime</code>:</strong> Carves the <em>N &times; N</em> mesh of <code>128 B</code>-isolated SPSC rings (strictly separating shared atomics from producer/consumer private L1 cache lines) + <code>ForeignIoBuf</code> return hooks; implements end-of-tick batch tail commits (<code>285 ps/msg</code> p50, <code>3.57 Gop/s</code> peak!), the <code>SeqCst</code> Dekker <code>AWAKE</code>/<code>SLEEPING</code>/<code>WAKING</code> state machine with <code>IORING_OP_MSG_RING</code> (<code>IOSQE_CQE_SKIP_SUCCESS</code>, <code>eventfd</code> on Tier 3) wakeups, and <code>ShardedRuntime</code> two-phase cross-core bootstrap/drain.</li>
             </ul>
           </div>
           <div class="exit-box">
-            <h4>Phase 6 Exit Criteria</h4>
+            <h4>Phase 6 Exit Criteria (Verified)</h4>
             <ul class="exit-list">
-              <li><strong>Zero-Lost-Wakeup Formal &amp; Miri Proof:</strong> Exhaustive interleaving check + Miri C++20 weak-memory concurrency stress of the Dekker <code>SLEEPING</code> / <code>pending_senders_mask</code> protocol proves 0 lost wakeups and 0 deadlocks.</li>
-              <li><strong>Weak-Ordered <code>aarch64</code> + <code>x86_64</code> SMP QEMU Gate:</strong> Passes 8-vCPU SMP stress tests across all QEMU kernels (<code>aarch64</code> exercises real <code>ldar</code>/<code>stlr</code>/<code>dmb ish</code> hardware barriers).</li>
-              <li><strong>Multi-Core Scaling &amp; Isolation Gate:</strong> Scales linearly across all physical cores (<code>&gt; 2 Gop/s</code> batched intra-CCX SPSC, <code>&lt; 2 &mu;s</code> p50 sleep wake), <code>0</code> minor/major page faults in steady state, and <code>PROT_NONE</code> guard-page fault cleanly catches deliberate thread stack overflow.</li>
-              <li><strong>Drop-In Compatibility:</strong> Phase 5 user code runs across <code>N</code> hardware shards with zero code modifications.</li>
+              <li><strong>[DONE] Zero-Lost-Wakeup Formal &amp; Miri Proof:</strong> Exhaustive DFS interleaving check (both 3-thread Dekker and multi-message Shared-L1 fastpath models) + 27/27 Miri runs including 16-seed C++20 weak-memory concurrency exploration under both Stacked &amp; Tree Borrows prove 0 lost wakeups, 0 UB, and 0 deadlocks.</li>
+              <li><strong>[DONE] Weak-Ordered <code>aarch64</code> + <code>x86_64</code> SMP QEMU Gate:</strong> Passes all 33/33 QEMU hardware/kernel/OS checks including 8-vCPU <code>x86_64</code> KVM across Linux <code>6.1</code>–<code>7.3</code>, 8-vCPU <code>aarch64</code> multi-threaded TCG (<code>ldar</code>/<code>stlr</code>/<code>dmb ish</code> on Cortex-A53 &amp; Armv9 Max BTI+PAC+SVE), and <code>qemu-aarch64</code> user-mode.</li>
+              <li><strong>[DONE] Multi-Core Scaling, <code>microscope</code> &amp; Isolation Gate:</strong> Sustains <code>285 ps/msg</code> p50 (<code>280 ps/msg</code> min = <code>3.57 Gop/s</code>, beating <code>&gt; 2 Gop/s</code>), <code>70.9 ns</code> min L3 CCX RTT, and <code>1.73–1.80 &mu;s</code> p50 <code>MSG_RING</code> sleeping-shard wakeup (beating <code>&lt; 2 &mu;s</code>); incurs <code>0</code> minor/major page faults in steady state, <code>0</code> unexpected failed syscalls under <code>microscope --syscalls</code>, and <code>PROT_NONE</code> guard-page fault cleanly traps deliberate thread stack overflow with <code>SIGSEGV = 11</code>.</li>
+              <li><strong>[DONE] Drop-In Compatibility:</strong> Phase 5 <code>ShardCtx</code> user code runs across <code>N</code> hardware shards across Tiers 1, 2, and 3 with zero code modifications.</li>
             </ul>
           </div>
         </div>

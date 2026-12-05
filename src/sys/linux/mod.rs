@@ -2,6 +2,9 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+pub mod clone;
+pub mod futex;
+pub mod topology;
 pub mod uring;
 mod vdso;
 #[cfg(target_arch = "x86_64")]

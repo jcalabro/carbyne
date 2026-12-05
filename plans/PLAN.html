@@ -566,9 +566,9 @@
         <li><a href="#phase-3"><span>P3 · Time, Rand &amp; Caps</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-4"><span>P4 · Net, Path &amp; Trace</span> <span class="badge badge-done">DONE</span></a></li>
         <li><a href="#phase-5"><span>P5 · io_uring &amp; Sim RT</span> <span class="badge badge-done">DONE</span></a></li>
-        <li><a href="#phase-6"><span>P6 · Threads &amp; Sync</span> <span class="badge badge-next">NEXT</span></a></li>
-        <li><a href="#phase-7"><span>P7 · macOS / Win / Wasm</span> <span class="badge badge-plan">PLAN</span></a></li>
-        <li><a href="#phase-8"><span>P8 · Signals, Proc &amp; E2E</span> <span class="badge badge-plan">PLAN</span></a></li>
+        <li><a href="#phase-6"><span>P6 · Threads &amp; Sync</span> <span class="badge badge-done">DONE</span></a></li>
+        <li><a href="#phase-7"><span>P7 · macOS / Win / Wasm</span> <span class="badge badge-plan">DEFERRED</span></a></li>
+        <li><a href="#phase-8"><span>P8 · Signals, Proc &amp; E2E</span> <span class="badge badge-next">NEXT</span></a></li>
       </ul>
       <div class="toc-section">Quality Bar</div>
       <ul>
@@ -1123,12 +1123,12 @@
       </article>
 
       <!-- ==================== PHASE 6 ==================== -->
-      <article class="phase-card" id="phase-6" data-status="next">
+      <article class="phase-card" id="phase-6" data-status="done">
         <div class="phase-head">
           <h3 class="phase-title">Phase 6 — Thread-Per-Core Execution &amp; Simulatable Sync (<code>thread</code>, <code>sync</code>)</h3>
           <div class="phase-meta">
-            <span>src/thread/ · src/sync/</span>
-            <span class="badge badge-next">NEXT UP</span>
+            <span>src/thread/ · src/sys/linux/{clone,futex,topology}.rs · src/sync/smp.rs · src/rt/sharded.rs</span>
+            <span class="badge badge-done">COMPLETE</span>
           </div>
         </div>
         <div class="phase-cols">
@@ -1142,20 +1142,20 @@
             </p>
             <h4>Concrete Design &amp; Invariants</h4>
             <ul>
-              <li><strong>Zero-<code>pthread</code> Linux Threads:</strong> Spawned via raw <code>clone3</code> using an explicit caller-supplied <code>MemoryMap</code> stack (with leading/trailing <code>PROT_NONE</code> guard pages), explicit TLS pointer if needed, clean per-thread <code>sys_exit</code>, and join notification via kernel <code>pidfd</code> or futex word.</li>
-              <li><strong>CPU Topology &amp; Pinning:</strong> Explicit <code>sched_setaffinity</code> and hybrid-core topology discovery so shards pin cleanly to homogeneous cores.</li>
-              <li><strong>Batch Channels &amp; Futexes:</strong> Cache-line-isolated (<code>Align::CACHE_LINE</code>) bounded SPSC/MPSC <code>RingBuf</code> channels transferring batches of messages or cross-pool <code>Lease</code>s, backed by <code>futex</code> / <code>futex_waitv</code> (batch wait) and plugged into <code>io_uring</code> (<code>IORING_OP_FUTEX_WAIT</code> on Linux 6.7+).</li>
-              <li><strong>Deterministic Interleaving Seam:</strong> Thin yield/atomic hook enabling single-threaded deterministic schedule exploration of multi-worker protocols from a seed.</li>
+              <li><strong>Zero-<code>pthread</code> Linux Threads:</strong> Spawned via raw <code>clone3</code> (with automatic <code>SYS_CLONE</code> fallback on <code>ENOSYS</code>) using an explicit caller-supplied <code>MemoryMap</code> stack (with leading/trailing <code>PROT_NONE</code> guard pages), masked async signals, clean per-thread <code>sys_exit</code>, <code>thread::scope</code>, and join notification via shared-key kernel <code>CLONE_CHILD_CLEARTID</code> futex word.</li>
+              <li><strong>CPU Topology &amp; NUMA-Local Pinning:</strong> Explicit <code>sched_setaffinity</code>, sysfs hybrid P/E &amp; L3-CCX/NUMA <code>TopologyMap</code>, 1024-slot SWRR partition ring, <code>SO_ATTACH_REUSEPORT_CBPF</code> steering, and <code>ShardedMaps</code> first-touch per-CPU <code>MADV_POPULATE_WRITE</code> pre-faulting.</li>
+              <li><strong>Batch SPSC Mesh &amp; Futexes:</strong> <code>128 B</code> cache-line-pair-isolated <em>N &times; N</em> SPSC <code>SmpMesh</code> (<code>285 ps/msg</code> p50, <code>3.57 Gop/s</code> peak) transferring batches of messages or cross-shard <code>ForeignIoBuf</code> leases, backed by <code>futex</code> / <code>futex_waitv</code> (<code>futex2</code>) and <code>IORING_OP_MSG_RING</code> (<code>1.73 &mu;s</code> p50 sleep wake).</li>
+              <li><strong>Formal &amp; Weak-Memory Verification:</strong> Exhaustive DFS Dekker interleaving proof + 27/27 Miri runs (including 16-seed C++20 weak-memory Stacked &amp; Tree Borrows) + 33/33 QEMU matrix (8-vCPU <code>x86_64</code> KVM &amp; 8-vCPU <code>aarch64</code> weak-memory TCG).</li>
             </ul>
           </div>
           <div>
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
-              <li><span class="tick tick-next">NEXT</span><span>Raw <code>clone3</code> + guard-paged <code>MemoryMap</code> thread spawner &amp; join handle</span></li>
-              <li><span class="tick tick-todo">TODO</span><span><code>sched_setaffinity</code> CPU pinning &amp; core-mask bitset</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Raw <code>futex</code> &amp; batch <code>futex_waitv</code> wrappers + lightweight <code>Event</code> / <code>Mutex</code></span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Cache-line-padded bounded batch SPSC &amp; MPSC channels</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Deterministic interleaving scheduler backend for concurrent state-machine tests</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Raw <code>clone3</code> (+ <code>SYS_CLONE</code> fallback) + guard-paged <code>MemoryMap</code> thread spawner, <code>thread::scope</code> &amp; <code>SIGSEGV</code> guard trap proof</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>sched_setaffinity</code> CPU pinning, hybrid P/E &amp; CCX/NUMA <code>TopologyMap</code>, SWRR ring &amp; <code>SO_ATTACH_REUSEPORT_CBPF</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span>Raw <code>futex</code> &amp; batch <code>futex_waitv</code> (<code>futex2</code>) wrappers + <code>FutexBarrier</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>128 B</code> cache-line-isolated bounded batch SPSC <code>SmpMesh</code> (<code>285 ps/msg</code> p50), <code>ForeignIoBuf</code> return &amp; <code>ShardedRuntime</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span>Exhaustive formal Dekker DFS proof + 16-seed Miri weak-memory (SB+TB) + 33/33 8-vCPU QEMU matrix + <code>microscope</code> audit</span></li>
             </ul>
           </div>
         </div>
@@ -1199,12 +1199,12 @@
       </article>
 
       <!-- ==================== PHASE 8 ==================== -->
-      <article class="phase-card" id="phase-8" data-status="planned">
+      <article class="phase-card" id="phase-8" data-status="next">
         <div class="phase-head">
           <h3 class="phase-title">Phase 8 — Signals, Child Processes, CLI Ergonomics &amp; Reference Workloads</h3>
           <div class="phase-meta">
-            <span>src/signal/ · src/process/ · tests/e2e_*</span>
-            <span class="badge badge-plan">PLANNED</span>
+            <span>src/signal/ · src/process/ · src/cli/ · tests/e2e_*</span>
+            <span class="badge badge-next">NEXT UP</span>
           </div>
         </div>
         <div class="phase-cols">

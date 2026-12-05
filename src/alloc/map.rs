@@ -89,6 +89,7 @@ pub struct MemoryMap {
     usable_len: usize,
     page_size: usize,
     base_align: Align,
+    has_guard: bool,
     virgin_zeroed: bool,
 }
 
@@ -211,6 +212,13 @@ impl MemoryMap {
         self.base_align
     }
 
+    /// Returns `true` if this mapping was created with leading and trailing `PROT_NONE` guard pages.
+    #[must_use]
+    #[inline]
+    pub const fn has_guard_pages(&self) -> bool {
+        self.has_guard
+    }
+
     /// Borrows the entire mapping mutably and returns the root [`Arena`] allocator.
     ///
     /// Calling `arena()` a second time after an earlier `Arena` (and all slices/pools carved
@@ -238,6 +246,27 @@ impl MemoryMap {
         let slice = unsafe { slice::from_raw_parts_mut(ptr, self.usable_len) };
 
         Arena::from_raw_parts(slice, self.base_align, virgin)
+    }
+
+    /// Internal raw `(usable_ptr, usable_len)` accessor for `ThreadStack` so thread stacks and
+    /// control blocks derive directly from the root allocation provenance without materializing
+    /// an intermediate `&mut [MaybeUninit<u8>]` slice across thread lifetimes.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) const fn raw_usable_region(&mut self) -> (NonNull<u8>, usize) {
+        #[cfg(miri)]
+        let virgin = self.virgin_zeroed;
+        self.virgin_zeroed = false;
+
+        #[cfg(miri)]
+        if !virgin {
+            // SAFETY: `&mut self` guarantees exclusive ownership before a new thread is spawned.
+            unsafe {
+                crate::sys::miri_mark_uninit(self.usable_ptr.as_ptr(), self.usable_len);
+            }
+        }
+
+        (self.usable_ptr, self.usable_len)
     }
 
     /// Explicitly unmaps the region and returns any OS error (`Drop` also unmaps if omitted).
@@ -367,6 +396,7 @@ impl MemoryMap {
             usable_len,
             page_size: config.page_size,
             base_align,
+            has_guard: guard_bytes > 0,
             virgin_zeroed: true,
         })
     }
@@ -436,6 +466,7 @@ impl MemoryMap {
             usable_len,
             page_size: config.page_size,
             base_align,
+            has_guard: guard_bytes > 0,
             virgin_zeroed: true,
         })
     }

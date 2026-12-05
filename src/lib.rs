@@ -27,6 +27,8 @@ pub mod rt;
 pub mod sim;
 pub mod sync;
 pub mod sys;
+#[cfg(target_os = "linux")]
+pub mod thread;
 pub mod time;
 pub mod trace;
 

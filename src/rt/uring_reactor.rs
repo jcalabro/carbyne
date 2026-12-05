@@ -6,7 +6,8 @@ use core::future::Future;
 
 use crate::alloc::Arena;
 use crate::collections::FullError;
-use crate::io::{Completion, IoPool};
+use crate::io::{Completion, IoPool, ShardId};
+use crate::sync::smp::{SleepDecision, SmpReactorBinding};
 use crate::sys::uring::{
     BufRegMode, KernelCapMask, LinuxUring, ProvidedBufGroup, RemoteWakeHandle, UringConfig,
     UringTier,
@@ -83,6 +84,8 @@ pub struct UringReactor<'a> {
     max_reap_per_tick: usize,
     synced_groups: u8,
     pending_orphan_closes: u32,
+    smp_binding: Option<SmpReactorBinding>,
+    foreign_pool: Option<&'a IoPool<'a>>,
 }
 
 impl fmt::Debug for UringReactor<'_> {
@@ -164,6 +167,8 @@ impl<'a> UringReactor<'a> {
             max_reap_per_tick: reap_cap,
             synced_groups: 1,
             pending_orphan_closes: 0,
+            smp_binding: None,
+            foreign_pool: None,
         })
     }
 
@@ -224,9 +229,12 @@ impl<'a> UringReactor<'a> {
     }
 
     /// Registers `pool` with the underlying `LinuxUring` (`PinnedFixed` or `UnpinnedFallback`),
-    /// statically requiring `pool` to live at least as long as `'a`.
+    /// statically requiring `pool` to live at least as long as `'a` and automatically reaping
+    /// cross-shard `ForeignIoBuf` returns in Stage 2.
     pub fn register_io_pool(&mut self, pool: &'a IoPool<'a>) -> Result<BufRegMode, Errno> {
-        self.ring.register_io_pool(pool)
+        let mode = self.ring.register_io_pool(pool)?;
+        self.foreign_pool = Some(pool);
+        Ok(mode)
     }
 
     /// Clones locked buffer registrations from `src_ring` (6.13+) or falls back to `register_io_pool`.
@@ -235,7 +243,25 @@ impl<'a> UringReactor<'a> {
         src_ring: &LinuxUring<'_>,
         pool: &'a IoPool<'a>,
     ) -> Result<BufRegMode, Errno> {
-        self.ring.clone_or_register_io_pool(src_ring, pool)
+        let mode = self.ring.clone_or_register_io_pool(src_ring, pool)?;
+        self.foreign_pool = Some(pool);
+        Ok(mode)
+    }
+
+    /// Binds a cross-shard [`SmpReactorBinding`] so Stage 2 drains inbound SPSC notifications,
+    /// Stage 4 batch-commits outbound SPSC rings + `MSG_RING` wakeups, and Stage 5 runs the
+    /// `SeqCst` Dekker sleep check.
+    #[inline]
+    pub const fn bind_smp(&mut self, binding: SmpReactorBinding) {
+        self.smp_binding = Some(binding);
+    }
+
+    /// Unbinds any attached [`SmpReactorBinding`] prior to shutdown teardown.
+    #[inline]
+    pub fn unbind_smp(&mut self) {
+        if let Some(smp) = self.smp_binding.take() {
+            smp.detach();
+        }
     }
 
     /// Spawns a shard-local task onto the default `SchedGroup`.
@@ -259,10 +285,27 @@ impl<'a> UringReactor<'a> {
             && self.pending_orphan_closes == 0
             && !self.ring.has_pending_cqes_or_overflow()
             && self.ring.pending_sqes() == 0
+            && !self
+                .smp_binding
+                .as_ref()
+                .is_some_and(SmpReactorBinding::has_pending_work)
     }
 
     /// Executes one full 5-stage deterministic reactor tick.
+    #[inline]
     pub fn tick(&mut self, allow_block: bool) -> Result<TickStats, Errno> {
+        self.tick_inner(allow_block, false)
+    }
+
+    /// Executes one full 5-stage deterministic reactor tick while parking in Stage 5 when bound to
+    /// an active [`SmpMesh`](crate::sync::SmpMesh) even if local `active_tasks == 0`, waking at
+    /// 0% CPU on `IORING_OP_MSG_RING` or `request_shutdown()`.
+    #[inline]
+    pub fn tick_for_mesh(&mut self, allow_block: bool) -> Result<TickStats, Errno> {
+        self.tick_inner(allow_block, true)
+    }
+
+    fn tick_inner(&mut self, allow_block: bool, park_on_smp: bool) -> Result<TickStats, Errno> {
         // Stage 1: Sample vDSO clock once & batch-expire due `TimerWheel` timers.
         let now = self.clock.now();
         let expired_timers = self.executor.advance_time(now);
@@ -279,7 +322,7 @@ impl<'a> UringReactor<'a> {
         let flushed_io = self.flush_stage()?;
 
         // Stage 5: Single `io_uring_enter` syscall (non-blocking if work remains, or timed wait).
-        self.enter_stage(allow_block)?;
+        self.enter_stage(allow_block, park_on_smp)?;
 
         Ok(TickStats {
             expired_timers,
@@ -304,6 +347,7 @@ impl<'a> UringReactor<'a> {
     /// `OpSidecar`, `Zombie` buffer lease, and internal ring SQE before closing `ring_fd` so the
     /// kernel can never write into reused/unmapped `Arena` or `IoPool` memory after teardown.
     pub fn shutdown_and_drain(&mut self) {
+        self.unbind_smp();
         self.executor.clear_remote_wake_notify();
         self.executor.cancel_all_tasks_for_shutdown();
 
@@ -322,7 +366,7 @@ impl<'a> UringReactor<'a> {
                 cancelled_internal = true;
             }
 
-            let _ = self.reap_stage();
+            let _ = self.reap_stage_inner(true);
 
             let done = self.executor.inflight_or_zombie_io() == 0
                 && self.executor.peek_cancel_request().is_none()
@@ -402,9 +446,20 @@ impl<'a> UringReactor<'a> {
         Ok(pushed)
     }
 
+    #[inline]
     fn reap_stage(&mut self) -> Result<usize, Errno> {
-        if self.ring.cq_overflow_count() > 0 {
+        self.reap_stage_inner(false)
+    }
+
+    fn reap_stage_inner(&mut self, ignore_dropped_overflow: bool) -> Result<usize, Errno> {
+        if !ignore_dropped_overflow && self.ring.cq_overflow_count() > 0 {
             return Err(Errno::ENOMEM);
+        }
+        if let Some(pool) = self.foreign_pool {
+            let _ = pool.reap_foreign();
+        }
+        if let Some(smp) = &self.smp_binding {
+            let _ = smp.poll_inbound();
         }
         let _ = self.executor.drain_external_wakers();
         let ms_headroom = self.executor.available_multishot_nodes();
@@ -422,15 +477,37 @@ impl<'a> UringReactor<'a> {
             if n == 0 {
                 break;
             }
-            if let Some(got) = buf_window.get(..n) {
-                for &cqe in got {
+            if let Some(got) = buf_window.get_mut(..n) {
+                let mut out_idx = 0usize;
+                for i in 0..got.len() {
+                    let Some(&cqe) = got.get(i) else {
+                        continue;
+                    };
                     if cqe.user_data == Completion::INTERNAL_ORPHAN_CLOSE_USER_DATA {
                         self.pending_orphan_closes = self.pending_orphan_closes.saturating_sub(1);
+                    } else if (cqe.user_data & LinuxUring::MSG_RING_SENT_MASK)
+                        == LinuxUring::MSG_RING_SENT_PREFIX
+                    {
+                        if cqe.result.is_err()
+                            && let Some(smp) = &self.smp_binding
+                        {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let dst = ShardId::new((cqe.user_data & 0xFFFF) as u16);
+                            smp.on_msg_ring_error(dst);
+                        }
                     } else {
                         self.disk_sched.on_cqe(cqe);
+                        if let Some(dst_slot) = got.get_mut(out_idx) {
+                            *dst_slot = cqe;
+                        }
+                        out_idx = out_idx.wrapping_add(1);
                     }
                 }
-                let _ = self.executor.reap_completions(got);
+                if let Some(exec_slice) = got.get(..out_idx)
+                    && !exec_slice.is_empty()
+                {
+                    let _ = self.executor.reap_completions(exec_slice);
+                }
             }
             total_reaped = total_reaped.wrapping_add(n);
             if n < rem {
@@ -551,14 +628,21 @@ impl<'a> UringReactor<'a> {
             }
         }
 
+        if let Some(smp) = &self.smp_binding {
+            let _ = smp.flush_outbound(self.ring);
+        }
         self.drain_orphaned_opens()?;
         Ok(pushed)
     }
 
-    fn enter_stage(&mut self, allow_block: bool) -> Result<(), Errno> {
+    fn enter_stage(&mut self, allow_block: bool, park_on_smp: bool) -> Result<(), Errno> {
         let has_local_work = self.executor.ctx().runnable_tasks() > 0
             || self.executor.has_pending_external_wakers()
-            || self.ring.has_pending_cqes_or_overflow();
+            || self.ring.has_pending_cqes_or_overflow()
+            || self
+                .smp_binding
+                .as_ref()
+                .is_some_and(SmpReactorBinding::has_pending_work);
 
         if !allow_block || has_local_work {
             if self.ring.needs_kernel_enter() {
@@ -572,7 +656,10 @@ impl<'a> UringReactor<'a> {
 
         let live_io = self.executor.inflight_or_zombie_io();
         let active_tasks = self.executor.ctx().active_tasks();
-        if active_tasks == 0
+        let keep_parking_on_smp =
+            park_on_smp && self.smp_binding.as_ref().is_some_and(|s| !s.is_shutdown());
+        if !keep_parking_on_smp
+            && active_tasks == 0
             && live_io == 0
             && self.pending_orphan_closes == 0
             && self.executor.peek_orphaned_open().is_none()
@@ -586,8 +673,12 @@ impl<'a> UringReactor<'a> {
             return Ok(());
         }
 
-        let wait_timeout = if active_tasks == 0 {
-            Some(Duration::from_millis_saturating(20))
+        let base_timeout = if active_tasks == 0 {
+            if keep_parking_on_smp && live_io == 0 && self.pending_orphan_closes == 0 {
+                None
+            } else {
+                Some(Duration::from_millis_saturating(20))
+            }
         } else if let Some(exp) = self.executor.next_timer_expiry() {
             let cur_now = self.clock.now();
             exp.checked_duration_since(cur_now).or(Some(Duration::ZERO))
@@ -595,7 +686,32 @@ impl<'a> UringReactor<'a> {
             None
         };
 
-        match self.ring.submit_and_wait(1, wait_timeout) {
+        // Bound wait to <= 1 ms while cross-shard `ForeignIoBuf` leases are outstanding so plain
+        // `Drop` returns (`Treiber` stack without `MSG_RING`) are reaped promptly.
+        let wait_timeout = if self.foreign_pool.is_some_and(|p| p.foreign_in_flight() > 0) {
+            let cap = Duration::from_millis_saturating(1);
+            Some(base_timeout.map_or(cap, |t| t.min(cap)))
+        } else {
+            base_timeout
+        };
+
+        if let Some(smp) = &self.smp_binding
+            && smp.prepare_sleep() == SleepDecision::AbortDrain
+        {
+            if self.ring.needs_kernel_enter() {
+                match self.ring.submit_nonblocking() {
+                    Ok(_) | Err(Errno::EBUSY) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(());
+        }
+
+        let enter_res = self.ring.submit_and_wait(1, wait_timeout);
+        if let Some(smp) = &self.smp_binding {
+            smp.finish_sleep();
+        }
+        match enter_res {
             Ok(_) | Err(Errno::EBUSY) => Ok(()),
             Err(err) => Err(err),
         }

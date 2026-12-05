@@ -73,8 +73,8 @@ ARM64_KERNEL_FAULT_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 PID1_TIMEOUT_SEC: Final[float] = 60.0
-X86_VM_TIMEOUT_SEC: Final[float] = 90.0
-ARM64_VM_TIMEOUT_SEC: Final[float] = 120.0
+X86_VM_TIMEOUT_SEC: Final[float] = 120.0
+ARM64_VM_TIMEOUT_SEC: Final[float] = 180.0
 SERIAL_TAIL_LINES: Final[int] = 60
 USER_SUBPOOL_WORKERS: Final[int] = 4
 
@@ -94,6 +94,9 @@ mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/rcore_full
 
 if [ -w /proc/sys/vm/mmap_min_addr ]; then
     echo 65536 > /proc/sys/vm/mmap_min_addr
+fi
+if [ -w /proc/sys/debug/exception-trace ]; then
+    echo 0 > /proc/sys/debug/exception-trace
 fi
 
 UNAME_R="$(uname -r)"
@@ -116,9 +119,11 @@ CMDLINE="$(cat /proc/cmdline)"
 case " $CMDLINE " in
     *" rcore_full_uring=1 "*)
         [ "$(/opt/rcore/uring_torture_suite)" = "uring_torture_suite ok" ]
+        [ "$(/opt/rcore/smp_suite)" = "smp_suite ok" ]
         ;;
     *)
         [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
+        [ "$(/opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
         ;;
 esac
 [ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
@@ -145,6 +150,7 @@ OUT="$(
 [ "$OUT" = "entrypoint_abi_probe ok" ]
 [ "$(setuidgid 1000:1000 /opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
 [ "$(setuidgid 1000:1000 /opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
+[ "$(setuidgid 1000:1000 /opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
 
 case " $CMDLINE " in
     *" rcore_expect_la57=1 "*)
@@ -171,6 +177,7 @@ case " $CMDLINE " in
 esac
 
 echo "RCORE_VM_PASS"
+/bin/busybox usleep 50000 2>/dev/null || sleep 1
 echo o > /proc/sysrq-trigger
 sleep 2
 """
@@ -186,6 +193,9 @@ set -euo pipefail
 /bin/busybox ip link set lo up 2>/dev/null \\
     || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
+if [[ -w /proc/sys/debug/exception-trace ]]; then
+    echo 0 > /proc/sys/debug/exception-trace
+fi
 echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/startup_and_mem)" == "startup_and_mem ok" ]]
 [[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
@@ -198,6 +208,7 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/sim_nemesis_gauntlet)" == "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]]
 [[ "$(/opt/rcore/rt_conformance_suite)" == "rt_conformance_suite ok (76/76 scenarios)" ]]
 [[ "$(/opt/rcore/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
+[[ "$(/opt/rcore/smp_suite --quick-vm)" == "smp_suite ok" ]]
 OUT="$(
     RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
         /opt/rcore/probe_release --expect-arg gnu_arg
@@ -207,6 +218,7 @@ OUT="$(
 [[ "$(/bin/chroot --userspec=1000:1000 / /opt/rcore/probe_release)" == "entrypoint_abi_probe ok" ]]
 
 echo "RCORE_GNU_OS_PASS"
+/bin/busybox usleep 50000 2>/dev/null || /bin/sleep 1
 echo o > /proc/sysrq-trigger
 /bin/sleep 2
 """
@@ -222,6 +234,9 @@ mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/rcore_full
 /bin/busybox ip link set lo up 2>/dev/null \\
     || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
+if [ -w /proc/sys/debug/exception-trace ]; then
+    echo 0 > /proc/sys/debug/exception-trace
+fi
 echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 /opt/rcore/minimal_entry
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
@@ -235,6 +250,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
 [ "$(/opt/rcore/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
 [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
+[ "$(/opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
         /opt/rcore/probe_release --expect-arg arm_vm_arg
@@ -249,6 +265,7 @@ if grep -m1 '^Features' /proc/cpuinfo | grep -qw sve; then
 fi
 
 echo "RCORE_ARM64_VM_PASS"
+/bin/busybox usleep 50000 2>/dev/null || sleep 1
 echo o > /proc/sysrq-trigger
 sleep 2
 """
@@ -600,6 +617,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "sim_nemesis_gauntlet",
         "uring_torture_suite",
         "rt_conformance_suite",
+        "smp_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -679,6 +697,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "sim_nemesis_gauntlet",
         "uring_torture_suite",
         "rt_conformance_suite",
+        "smp_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -723,6 +742,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "sim_nemesis_gauntlet",
         "uring_torture_suite",
         "rt_conformance_suite",
+        "smp_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
@@ -842,6 +862,7 @@ def _run_user_arm64_check(
     minimal = require_binary(bins.rel_arm64, "minimal_entry", context="aarch64 release")
     uring_bin = require_binary(bins.rel_arm64, "uring_torture_suite", context="aarch64 release")
     conf_bin = require_binary(bins.rel_arm64, "rt_conformance_suite", context="aarch64 release")
+    smp_bin = require_binary(bins.rel_arm64, "smp_suite", context="aarch64 release")
     expected_suites = (
         *(
             (
@@ -891,6 +912,11 @@ def _run_user_arm64_check(
         ).stdout.strip()
         if conf_out != "rt_conformance_suite ok (76/76 scenarios)":
             raise ScriptError(f"qemu-aarch64 ({cpu}) rt_conformance_suite mismatch: {conf_out!r}")
+        smp_out = run_cmd(
+            [qenv.qemu_user_arm64, "-cpu", cpu, str(smp_bin), "--allow-enosys"]
+        ).stdout.strip()
+        if smp_out != "smp_suite ok":
+            raise ScriptError(f"qemu-aarch64 ({cpu}) smp_suite mismatch: {smp_out!r}")
         run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(minimal)])
 
     try:
@@ -949,6 +975,8 @@ def _run_x86_vm_check(
 ) -> CheckOutcome:
     serial_log = work_dir / f"vm-{check.check_id}.log"
     extra_kargs = "pci=off i8042.noaux i8042.nokbd " if check.accel == "tcg" else ""
+    smp_cpus = "8" if check.accel == "kvm" else "1"
+    mem_mb = "768M" if check.accel == "kvm" else "512M"
     cmd = [
         qenv.qemu_sys_x86,
         "-accel",
@@ -956,9 +984,9 @@ def _run_x86_vm_check(
         "-cpu",
         check.cpu,
         "-m",
-        "512M",
+        mem_mb,
         "-smp",
-        "1",
+        smp_cpus,
         "-vga",
         "none",
         "-nic",
@@ -1001,9 +1029,9 @@ def _run_arm64_vm_check(
         "-cpu",
         check.cpu,
         "-m",
-        "512M",
+        "768M",
         "-smp",
-        "2",
+        "8",
         "-nodefaults",
         "-no-user-config",
         "-display",

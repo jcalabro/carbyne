@@ -8,6 +8,8 @@ pub mod debug;
 pub mod disk_sched;
 pub mod sched;
 pub mod scope;
+#[cfg(target_os = "linux")]
+pub mod sharded;
 pub mod task;
 #[cfg(target_os = "linux")]
 pub mod uring_reactor;
@@ -36,6 +38,11 @@ use crate::time::{Deadline, Duration, Instant, TimerToken, TimerWheel, TimerWhee
 use crate::{Errno, Fd};
 use core::mem::MaybeUninit;
 
+#[cfg(target_os = "linux")]
+pub use crate::sys::topology::{
+    CoreInfo, CpuSet, ReusePortSteer, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap,
+    attach_reuseport_cbpf, parse_cpu_list,
+};
 pub use debug::{
     __RCORE_DEBUG_ROOT, DEBUG_ROOT_MAGIC, DEBUG_ROOT_VERSION, DebugRoot, Log2Hist,
     MAX_DEBUG_SHARDS, ShardDebugHeader, TaskExecState, TaskHeader, WaitKind, WaitReason,
@@ -49,6 +56,8 @@ pub use scope::{
     Either, IoFuture, IoMultishot, Sleep, TaskHandle, TaskScope, YieldNow, race, send_all_on_conn,
     with_deadline,
 };
+#[cfg(target_os = "linux")]
+pub use sharded::{ShardRuntime, ShardedConfig, ShardedError, ShardedMaps, ShardedRuntime};
 pub use task::{
     InlineSlabConfig, MAX_INLINE_TASK_BYTES, MEDIUM_TASK_BYTES, SMALL_TASK_BYTES, TASK_SLAB_ALIGN,
     TaskId, TaskPool,
@@ -290,6 +299,8 @@ pub(crate) struct ShardState<'a> {
     cpu_clock_fn: Option<fn() -> u64>,
     buggify_prob_ppm: Cell<u32>,
     buggify_hook: Cell<Option<(BuggifyHookFn, *const ())>>,
+    #[cfg(target_os = "linux")]
+    topology: Cell<&'a TopologyMap>,
     debug_slot: Cell<Option<usize>>,
     slabs: &'a InlineTaskSlabs,
     exec: UnsafeCell<ExecCore<'a>>,
@@ -503,6 +514,27 @@ impl fmt::Debug for ShardCtx<'_> {
 }
 
 impl<'a> ShardCtx<'a> {
+    #[inline]
+    pub(crate) const fn raw_state_ptr(self) -> *const () {
+        ptr::from_ref(self.state).cast::<()>()
+    }
+
+    /// Reconstructs a `ShardCtx` from a non-null `ShardState` pointer on the owning shard thread.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must point to a live `ShardState<'a>` on the current shard thread.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) const unsafe fn from_raw_state_ptr(raw: *const ()) -> Self {
+        // SAFETY: Caller guarantees `raw` points to a live `ShardState<'a>` on this shard thread.
+        let state_ref = unsafe { &*raw.cast::<ShardState<'a>>() };
+        Self {
+            state: state_ref,
+            _not_send: PhantomData,
+        }
+    }
+
     #[must_use]
     #[inline]
     pub const fn node_id(self) -> u16 {
@@ -513,6 +545,14 @@ impl<'a> ShardCtx<'a> {
     #[inline]
     pub const fn shard_id(self) -> ShardId {
         self.state.shard_id
+    }
+
+    /// Hardware or simulated [`TopologyMap`] (`ctx.topology().shard_for_hash(h)`) for this node.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    #[inline]
+    pub const fn topology(self) -> &'a TopologyMap {
+        self.state.topology.get()
     }
 
     /// Cached monotonic tick timestamp (`0` syscalls during task polling).
@@ -2756,6 +2796,8 @@ impl<'a> ShardExecutor<'a> {
             cpu_clock_fn: cfg.cpu_clock_fn,
             buggify_prob_ppm: Cell::new(0),
             buggify_hook: Cell::new(None),
+            #[cfg(target_os = "linux")]
+            topology: Cell::new(&SINGLE_SHARD_TOPOLOGY),
             debug_slot: Cell::new(reg_slot),
             slabs,
             exec: UnsafeCell::new(ExecCore {
@@ -2794,6 +2836,13 @@ impl<'a> ShardExecutor<'a> {
             state: self.state,
             _not_send: PhantomData,
         }
+    }
+
+    /// Binds the node's [`TopologyMap`] so `ctx.topology().shard_for_hash(...)` routes across all shards.
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub fn set_topology(&self, topology: &'a TopologyMap) {
+        self.state.topology.set(topology);
     }
 
     /// Enables or disables `ctx.buggify("site")` with uniform probability in parts-per-million (`0..=1_000_000`).

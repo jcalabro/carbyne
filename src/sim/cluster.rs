@@ -287,6 +287,8 @@ pub struct SimEngine<'a> {
     wheel: EventWheel<'a, SimEvent>,
     nodes: &'a mut [NodePartition],
     shards: &'a mut [ShardSimSlot<'a>],
+    #[cfg(target_os = "linux")]
+    node_topology: &'a crate::rt::TopologyMap,
     reboot_arena: Arena<'a>,
     smp_listener: Option<&'a dyn SimCrashListener>,
     storage: SimStorage<'a>,
@@ -391,11 +393,17 @@ impl<'a> SimEngine<'a> {
             timer_global_ns: u64::MAX,
         })?;
 
+        #[cfg(target_os = "linux")]
+        let node_topology =
+            arena.alloc_val(crate::rt::TopologyMap::uniform(cfg.shards_per_node))?;
+
         let mut engine = Self {
             cfg,
             wheel,
             nodes,
             shards,
+            #[cfg(target_os = "linux")]
+            node_topology,
             reboot_arena: Arena::from_raw_parts(&mut [], Align::PAGE_4K, true),
             smp_listener: None,
             storage,
@@ -946,6 +954,8 @@ impl<'a> SimEngine<'a> {
 
             let exec =
                 ShardExecutor::new_in(node_arena, scfg).map_err(|_| AllocError::OutOfMemory)?;
+            #[cfg(target_os = "linux")]
+            exec.set_topology(self.node_topology);
             exec.set_buggify_hook(true, sim_buggify_hook, bridge_ptr);
 
             let pool_cfg = IoPoolConfig::page_4k(self.cfg.io_bufs_per_shard, self.cfg.io_buf_size);

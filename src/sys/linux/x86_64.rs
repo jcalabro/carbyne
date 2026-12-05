@@ -1,9 +1,7 @@
 #![allow(unsafe_code)]
 
 #[cfg(not(miri))]
-use core::arch::asm;
-#[cfg(all(not(test), not(miri)))]
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 
 #[cfg(not(miri))]
 pub(super) const SYS_READ: usize = 0;
@@ -17,6 +15,8 @@ pub(super) const SYS_MMAP: usize = 9;
 pub(super) const SYS_MPROTECT: usize = 10;
 #[cfg(not(miri))]
 pub(super) const SYS_MUNMAP: usize = 11;
+#[cfg(not(miri))]
+pub(super) const SYS_RT_SIGPROCMASK: usize = 14;
 #[cfg(not(miri))]
 pub(super) const SYS_MADVISE: usize = 28;
 #[cfg(not(miri))]
@@ -38,9 +38,19 @@ pub(super) const SYS_GETRUSAGE: usize = 98;
 #[cfg(not(miri))]
 pub(super) const SYS_MLOCK: usize = 149;
 #[cfg(not(miri))]
+pub(super) const SYS_GETTID: usize = 186;
+#[cfg(not(miri))]
+pub(super) const SYS_FUTEX: usize = 202;
+#[cfg(not(miri))]
+pub(super) const SYS_SCHED_SETAFFINITY: usize = 203;
+#[cfg(not(miri))]
+pub(super) const SYS_SCHED_GETAFFINITY: usize = 204;
+#[cfg(not(miri))]
 pub(super) const SYS_CLOCK_GETTIME: usize = 228;
 #[cfg(not(miri))]
 pub(super) const SYS_EXIT_GROUP: usize = 231;
+#[cfg(not(miri))]
+pub(super) const SYS_WAITID: usize = 247;
 #[cfg(not(miri))]
 pub(super) const SYS_MKDIRAT: usize = 258;
 #[cfg(not(miri))]
@@ -62,7 +72,11 @@ pub(super) const SYS_IO_URING_ENTER: usize = 426;
 #[cfg(not(miri))]
 pub(super) const SYS_IO_URING_REGISTER: usize = 427;
 #[cfg(not(miri))]
+pub(super) const SYS_CLONE3: usize = 435;
+#[cfg(not(miri))]
 pub(super) const SYS_OPENAT2: usize = 437;
+#[cfg(not(miri))]
+pub(super) const SYS_FUTEX_WAITV: usize = 449;
 
 #[cfg(all(not(test), not(miri)))]
 unsafe extern "C" {
@@ -736,6 +750,276 @@ pub(super) unsafe fn syscall_io_uring_register(
             in("rsi") opcode,
             in("rdx") arg,
             in("r10") nr_args,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+// ============================================================================
+// Phase 6: Freestanding `clone3` Thread Trampoline, `futex`, Signals & Affinity
+// ============================================================================
+
+#[cfg(not(miri))]
+unsafe extern "C" {
+    pub(super) fn __rcore_clone3_spawn(cl_args: *const u8, size: usize) -> isize;
+    pub(super) fn __rcore_clone_fallback(
+        flags: usize,
+        child_sp: *mut u8,
+        tid_ptr: *mut u32,
+    ) -> isize;
+}
+
+#[cfg(not(miri))]
+global_asm!(
+    ".section .text.__rcore_clone3_spawn, \"ax\", @progbits",
+    ".globl __rcore_clone3_spawn",
+    ".type __rcore_clone3_spawn, @function",
+    ".p2align 4",
+    "__rcore_clone3_spawn:",
+    ".cfi_startproc",
+    "endbr64",
+    "mov eax, 435", // SYS_CLONE3 (`rdi = cl_args`, `rsi = size`)
+    "syscall",
+    "test rax, rax",
+    "jz .Lrcore_clone3_child",
+    "ret", // Parent: returns child `tid > 0` or `-errno < 0`
+    ".globl __rcore_clone_fallback",
+    ".type __rcore_clone_fallback, @function",
+    "__rcore_clone_fallback:",
+    "endbr64",
+    "mov r10, rdx", // `child_tid = tid_ptr` (`rdi = flags`, `rsi = child_sp`, `rdx = parent_tid`)
+    "xor r8d, r8d", // `tls = 0`
+    "mov eax, 56",  // SYS_CLONE fallback when seccomp / emulator blocks `clone3` with `ENOSYS`
+    "syscall",
+    "test rax, rax",
+    "jz .Lrcore_clone3_child",
+    "ret",
+    ".Lrcore_clone3_child:",
+    ".cfi_undefined rip",
+    ".cfi_undefined rbp",
+    "xor ebp, ebp", // System V AMD64 outermost frame marker
+    "cld",          // System V AMD64 `RFLAGS.DF = 0`
+    "pop rsi",      // `entry_fn`: `extern "C" fn(*mut u8) -> i32`
+    "pop rdi",      // `arg`: `*mut u8` (`rsp` is now 16-byte aligned!)
+    "call rsi",     // `(rsp + 8) % 16 == 0` on entry to `entry_fn`
+    "mov edi, eax", // Per-thread exit status
+    "mov eax, 60",  // SYS_EXIT (terminates only this thread, triggering `CLONE_CHILD_CLEARTID`)
+    "syscall",
+    "ud2", // Architectural `#UD` trap if seccomp blocked `SYS_EXIT`
+    ".cfi_endproc",
+    ".size __rcore_clone3_spawn, . - __rcore_clone3_spawn",
+    ".section .note.GNU-stack, \"\", @progbits",
+    ".previous",
+);
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall0(nr: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller upholds the Linux x86_64 0-argument syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_rt_sigprocmask(
+    how: usize,
+    set: *const u8,
+    oldset: *mut u8,
+    sigsetsize: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes valid 8-byte `kernel_sigset_t` pointers (or null).
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_RT_SIGPROCMASK => ret,
+            in("rdi") how,
+            in("rsi") set,
+            in("rdx") oldset,
+            in("r10") sigsetsize,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_futex(
+    uaddr: *const u32,
+    futex_op: usize,
+    val: u32,
+    timeout: *const u8,
+    uaddr2: *const u32,
+    val3: u32,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller upholds the `futex(2)` contract for `uaddr`, `futex_op`, and `timeout`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_FUTEX => ret,
+            in("rdi") uaddr,
+            in("rsi") futex_op,
+            in("rdx") usize::try_from(val).unwrap_or(0),
+            in("r10") timeout,
+            in("r8") uaddr2,
+            in("r9") usize::try_from(val3).unwrap_or(0),
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_futex_waitv(
+    waiters: *const u8,
+    nr_futexes: usize,
+    flags: usize,
+    timeout: *const u8,
+    clockid: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes valid `FutexWaitv` slice and optional `KernelTimespec`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_FUTEX_WAITV => ret,
+            in("rdi") waiters,
+            in("rsi") nr_futexes,
+            in("rdx") flags,
+            in("r10") timeout,
+            in("r8") clockid,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_sched_setaffinity(
+    pid: usize,
+    cpusetsize: usize,
+    mask: *const u8,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes readable `[mask..mask + cpusetsize]`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_SCHED_SETAFFINITY => ret,
+            in("rdi") pid,
+            in("rsi") cpusetsize,
+            in("rdx") mask,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack, readonly),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_sched_getaffinity(
+    pid: usize,
+    cpusetsize: usize,
+    mask: *mut u8,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes writable `[mask..mask + cpusetsize]`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_SCHED_GETAFFINITY => ret,
+            in("rdi") pid,
+            in("rsi") cpusetsize,
+            in("rdx") mask,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_clone3_process(cl_args: *const u8, size: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes a non-`CLONE_VM` `CloneArgs` so the child process inherits a COW copy
+    // of the current thread stack and may safely return from inline `asm!`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_CLONE3 => ret,
+            in("rdi") cl_args,
+            in("rsi") size,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_waitid(
+    which: usize,
+    upid: usize,
+    infop: *mut u8,
+    options: usize,
+    rusage: *mut u8,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes writable `siginfo_t` (`>= 128` bytes) and optional `Rusage`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_WAITID => ret,
+            in("rdi") which,
+            in("rsi") upid,
+            in("rdx") infop,
+            in("r10") options,
+            in("r8") rusage,
             out("rcx") _,
             out("r11") _,
             options(nostack),

@@ -53,6 +53,7 @@ pub const IORING_FEAT_SUBMIT_STABLE: u32 = 1 << 2;
 pub const IORING_FEAT_RW_CUR_POS: u32 = 1 << 3;
 pub const IORING_FEAT_FAST_POLL: u32 = 1 << 5;
 pub const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
+pub const IORING_FEAT_CQE_SKIP: u32 = 1 << 11;
 pub const IORING_FEAT_REG_REG_RING: u32 = 1 << 13;
 pub const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
 pub const IORING_FEAT_NO_IOWAIT: u32 = 1 << 17;
@@ -614,6 +615,7 @@ pub struct ProbedCaps {
     pub recvsend_fixed_buf: bool,
     pub op_send_zc: bool,
     pub op_msg_ring: bool,
+    pub cqe_skip_success: bool,
     pub op_ftruncate: bool,
     pub op_socket: bool,
     pub op_bind_listen: bool,
@@ -1131,6 +1133,16 @@ impl RingPointers {
         unsafe { (*self.sq_flags).load(Ordering::Acquire) }
     }
 
+    /// Clears `IORING_SQ_TASKRUN` prior to issuing `io_uring_enter(..., IORING_ENTER_GETEVENTS)` so
+    /// a cross-core `io_req_local_work_add` (`llist_add` -> `atomic_or(IORING_SQ_TASKRUN)`) racing
+    /// with `io_run_local_work` (`llist_del_all` -> `atomic_andnot`) never strands `IORING_SQ_TASKRUN`
+    /// set on an already-drained `work_llist`.
+    #[inline]
+    fn clear_taskrun_flag(&self) {
+        // SAFETY: `sq_flags` points to live shared ring `AtomicU32` in writable ring memory.
+        let _ = unsafe { (*self.sq_flags).fetch_and(!IORING_SQ_TASKRUN, Ordering::AcqRel) };
+    }
+
     #[inline]
     fn cq_ready(&self) -> u32 {
         // SAFETY: `cq_head` points to live shared ring `AtomicU32`.
@@ -1572,6 +1584,7 @@ impl<'a> LinuxUring<'a> {
                     recvsend_fixed_buf,
                     op_send_zc,
                     op_msg_ring,
+                    cqe_skip_success: (params.features & IORING_FEAT_CQE_SKIP) != 0,
                     op_ftruncate,
                     op_socket,
                     op_bind_listen,
@@ -1949,6 +1962,39 @@ impl<'a> LinuxUring<'a> {
             len: data,
             off: target_user_data,
             user_data: Completion::INTERNAL_WAKEUP_USER_DATA,
+            ..IoUringSqe::zeroed()
+        };
+        self.ptrs.push_sqe(sqe)
+    }
+
+    /// Stages a cross-shard sleeping-peer wakeup via `IORING_OP_MSG_RING` (`flags = CQE_SKIP_SUCCESS`
+    /// when supported, `0` extra syscalls — piggybacks on Stage 5's `io_uring_enter`).
+    ///
+    /// Note: Never passes `IOSQE_FIXED_FILE` on a peer `ring_fd` because Linux rejects registering
+    /// an `io_uring` fd inside another ring's fixed-file table (`-EBADF`).
+    /// Reserved upper-48-bit tag (`0xFFFF_FFF0_0000_0000 | dst_shard`) on sender-side
+    /// `IORING_OP_MSG_RING` SQEs so sender CQE reaping can detect failed `MSG_RING` deliveries
+    /// and trigger `eventfd`/`futex` fallback for `dst_shard`.
+    pub const MSG_RING_SENT_PREFIX: u64 = 0xFFFF_FFF0_0000_0000;
+    pub const MSG_RING_SENT_MASK: u64 = 0xFFFF_FFFF_FFFF_0000;
+
+    #[inline]
+    pub fn push_wakeup_msg_ring(&mut self, target_ring_fd: Fd, dst_shard: u16) -> bool {
+        if !self.caps.op_msg_ring || target_ring_fd.as_raw() < 0 {
+            return false;
+        }
+        let sqe = IoUringSqe {
+            opcode: IORING_OP_MSG_RING,
+            flags: if self.caps.cqe_skip_success {
+                IOSQE_CQE_SKIP_SUCCESS
+            } else {
+                0
+            },
+            fd: target_ring_fd.as_raw(),
+            addr: IORING_MSG_DATA,
+            len: 0,
+            off: Completion::INTERNAL_WAKEUP_USER_DATA,
+            user_data: Self::MSG_RING_SENT_PREFIX | u64::from(dst_shard),
             ..IoUringSqe::zeroed()
         };
         self.ptrs.push_sqe(sqe)
@@ -2764,6 +2810,11 @@ impl<'a> LinuxUring<'a> {
                     }
                     continue;
                 }
+                if (raw_cqe.user_data & Self::MSG_RING_SENT_MASK) == Self::MSG_RING_SENT_PREFIX
+                    && raw_cqe.res >= 0
+                {
+                    continue;
+                }
 
                 let mut comp =
                     Completion::from_raw_cqe(raw_cqe.user_data, raw_cqe.res, raw_cqe.flags);
@@ -2854,7 +2905,7 @@ impl<'a> LinuxUring<'a> {
 
     /// Submits staged SQEs and waits for at least `min_complete` events or `timeout` expiry.
     #[inline]
-    #[allow(clippy::cast_possible_wrap)]
+    #[allow(clippy::cast_possible_wrap, clippy::too_many_lines)]
     pub fn submit_and_wait(
         &mut self,
         min_complete: u32,
@@ -3316,6 +3367,12 @@ impl<'a> LinuxUring<'a> {
     fn flush_overflow_or_taskrun(&self) -> Result<(), Errno> {
         let flags = self.enter_base_flags | IORING_ENTER_GETEVENTS;
         let _ = self.enter_loop(0, 0, flags, ptr::null(), 0)?;
+        if self.ptrs.cq_ready() == 0 && (self.ptrs.sq_flags_bits() & IORING_SQ_TASKRUN) != 0 {
+            // Cross-core `MSG_RING` race left `IORING_SQ_TASKRUN` set after `work_llist` already
+            // drained; clear the stranded flag and re-poll once so no concurrent work is missed.
+            self.ptrs.clear_taskrun_flag();
+            let _ = self.enter_loop(0, 0, flags, ptr::null(), 0)?;
+        }
         Ok(())
     }
 

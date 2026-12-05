@@ -1,9 +1,7 @@
 #![allow(unsafe_code)]
 
 #[cfg(not(miri))]
-use core::arch::asm;
-#[cfg(all(not(test), not(miri)))]
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 
 #[cfg(not(miri))]
 pub(super) const SYS_EVENTFD2: usize = 19;
@@ -28,9 +26,21 @@ pub(super) const SYS_EXIT: usize = 93;
 #[cfg(not(miri))]
 pub(super) const SYS_EXIT_GROUP: usize = 94;
 #[cfg(not(miri))]
+pub(super) const SYS_WAITID: usize = 95;
+#[cfg(not(miri))]
+pub(super) const SYS_FUTEX: usize = 98;
+#[cfg(not(miri))]
 pub(super) const SYS_CLOCK_GETTIME: usize = 113;
 #[cfg(not(miri))]
+pub(super) const SYS_SCHED_SETAFFINITY: usize = 122;
+#[cfg(not(miri))]
+pub(super) const SYS_SCHED_GETAFFINITY: usize = 123;
+#[cfg(not(miri))]
+pub(super) const SYS_RT_SIGPROCMASK: usize = 135;
+#[cfg(not(miri))]
 pub(super) const SYS_GETRUSAGE: usize = 165;
+#[cfg(not(miri))]
+pub(super) const SYS_GETTID: usize = 178;
 #[cfg(not(miri))]
 pub(super) const SYS_SOCKET: usize = 198;
 #[cfg(not(miri))]
@@ -62,7 +72,11 @@ pub(super) const SYS_IO_URING_ENTER: usize = 426;
 #[cfg(not(miri))]
 pub(super) const SYS_IO_URING_REGISTER: usize = 427;
 #[cfg(not(miri))]
+pub(super) const SYS_CLONE3: usize = 435;
+#[cfg(not(miri))]
 pub(super) const SYS_OPENAT2: usize = 437;
+#[cfg(not(miri))]
+pub(super) const SYS_FUTEX_WAITV: usize = 449;
 
 #[cfg(all(not(test), not(miri)))]
 unsafe extern "C" {
@@ -658,6 +672,258 @@ pub(super) unsafe fn syscall_io_uring_register(
             in("x1") opcode,
             in("x2") arg,
             in("x3") nr_args
+        );
+    }
+
+    ret
+}
+
+// ============================================================================
+// Phase 6: Freestanding `clone3` Thread Trampoline, `futex`, Signals & Affinity
+// ============================================================================
+
+#[cfg(not(miri))]
+unsafe extern "C" {
+    pub(super) fn __rcore_clone3_spawn(cl_args: *const u8, size: usize) -> isize;
+    pub(super) fn __rcore_clone_fallback(
+        flags: usize,
+        child_sp: *mut u8,
+        tid_ptr: *mut u32,
+    ) -> isize;
+}
+
+#[cfg(not(miri))]
+global_asm!(
+    ".section .text.__rcore_clone3_spawn, \"ax\", @progbits",
+    ".globl __rcore_clone3_spawn",
+    ".type __rcore_clone3_spawn, @function",
+    ".p2align 2",
+    "__rcore_clone3_spawn:",
+    ".cfi_startproc",
+    "hint #34",     // Armv8.5-A `bti c`
+    "mov x8, #435", // SYS_CLONE3 (`x0 = cl_args`, `x1 = size`)
+    "svc #0",
+    "cbz x0, .Lrcore_clone3_child",
+    "ret", // Parent: returns child `tid > 0` or `-errno < 0`
+    ".globl __rcore_clone_fallback",
+    ".type __rcore_clone_fallback, @function",
+    "__rcore_clone_fallback:",
+    "hint #34",     // Armv8.5-A `bti c`
+    "mov x4, x2",   // `CONFIG_CLONE_BACKWARDS`: `x4 = child_tid`, `x2 = parent_tid`
+    "mov x3, #0",   // `x3 = tls` (`0`)
+    "mov x8, #220", // SYS_CLONE fallback when seccomp / `qemu-user` returns `ENOSYS` for `clone3`
+    "svc #0",
+    "cbz x0, .Lrcore_clone3_child",
+    "ret",
+    ".Lrcore_clone3_child:",
+    ".cfi_undefined x30",
+    ".cfi_undefined x29",
+    "mov x29, #0",           // AAPCS64 outermost FP = 0
+    "mov x30, #0",           // AAPCS64 LR = 0
+    "ldp x1, x0, [sp], #16", // `x1 = entry_fn`, `x0 = arg`, `sp` advances atomically by 16B
+    "blr x1",                // `extern "C" fn(*mut u8) -> i32` with 16-byte aligned `sp`
+    "mov x8, #93",           // SYS_EXIT (per-thread exit, triggering `CLONE_CHILD_CLEARTID`)
+    "svc #0",
+    "udf #0", // Architectural trap if seccomp blocked `SYS_EXIT`
+    ".cfi_endproc",
+    ".size __rcore_clone3_spawn, . - __rcore_clone3_spawn",
+    ".section .note.GNU-stack, \"\", @progbits",
+    ".previous",
+);
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall0(nr: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller upholds the Linux AArch64 0-argument syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            lateout("x0") ret
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_rt_sigprocmask(
+    how: usize,
+    set: *const u8,
+    oldset: *mut u8,
+    sigsetsize: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes valid 8-byte `kernel_sigset_t` pointers (or null).
+    unsafe {
+        svc_call!(
+            in("x8") SYS_RT_SIGPROCMASK,
+            inlateout("x0") how => ret,
+            in("x1") set,
+            in("x2") oldset,
+            in("x3") sigsetsize
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_futex(
+    uaddr: *const u32,
+    futex_op: usize,
+    val: u32,
+    timeout: *const u8,
+    uaddr2: *const u32,
+    val3: u32,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller upholds the `futex(2)` contract for `uaddr`, `futex_op`, and `timeout`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_FUTEX,
+            inlateout("x0") uaddr => ret,
+            in("x1") futex_op,
+            in("x2") usize::try_from(val).unwrap_or(0),
+            in("x3") timeout,
+            in("x4") uaddr2,
+            in("x5") usize::try_from(val3).unwrap_or(0)
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_futex_waitv(
+    waiters: *const u8,
+    nr_futexes: usize,
+    flags: usize,
+    timeout: *const u8,
+    clockid: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes valid `FutexWaitv` slice and optional `KernelTimespec`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_FUTEX_WAITV,
+            inlateout("x0") waiters => ret,
+            in("x1") nr_futexes,
+            in("x2") flags,
+            in("x3") timeout,
+            in("x4") clockid
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_sched_setaffinity(
+    pid: usize,
+    cpusetsize: usize,
+    mask: *const u8,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes readable `[mask..mask + cpusetsize]`.
+    #[cfg(not(target_feature = "sve"))]
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") SYS_SCHED_SETAFFINITY,
+            inlateout("x0") pid => ret,
+            in("x1") cpusetsize,
+            in("x2") mask,
+            options(nostack, readonly),
+        );
+    }
+
+    // SAFETY: Same contract with SVE clobbers.
+    #[cfg(target_feature = "sve")]
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") SYS_SCHED_SETAFFINITY,
+            inlateout("x0") pid => ret,
+            in("x1") cpusetsize,
+            in("x2") mask,
+            clobber_abi("C"),
+            options(nostack, readonly),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_sched_getaffinity(
+    pid: usize,
+    cpusetsize: usize,
+    mask: *mut u8,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes writable `[mask..mask + cpusetsize]`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_SCHED_GETAFFINITY,
+            inlateout("x0") pid => ret,
+            in("x1") cpusetsize,
+            in("x2") mask
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_clone3_process(cl_args: *const u8, size: usize) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes a non-`CLONE_VM` `CloneArgs` so the child process inherits a COW copy
+    // of the current thread stack and may safely return from inline `asm!`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_CLONE3,
+            inlateout("x0") cl_args => ret,
+            in("x1") size
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_waitid(
+    which: usize,
+    upid: usize,
+    infop: *mut u8,
+    options: usize,
+    rusage: *mut u8,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes writable `siginfo_t` (`>= 128` bytes) and optional `Rusage`.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_WAITID,
+            inlateout("x0") which => ret,
+            in("x1") upid,
+            in("x2") infop,
+            in("x3") options,
+            in("x4") rusage
         );
     }
 

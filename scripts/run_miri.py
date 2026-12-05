@@ -37,9 +37,11 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "sim_nemesis_gauntlet",
     "uring_torture_suite",
     "rt_conformance_suite",
+    "smp_suite",
 )
 
 DUAL_MODEL_SUITES_LPT: Final[tuple[str, ...]] = (
+    "smp_suite",
     "rt_executor_suite",
     "sim_nemesis_gauntlet",
     "sim_suite",
@@ -63,6 +65,7 @@ class MiriJob:
     label: str
     miri_flags: str
     launcher: Path
+    extra_args: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +96,7 @@ def _run_miri_job(
 
     t0 = time.perf_counter_ns()
     proc = run_cmd(
-        [cargo_miri, "runner", str(job.launcher)],
+        [cargo_miri, "runner", str(job.launcher), *job.extra_args],
         env=job_env,
         unset_env=UNSET_ENV,
         check_rc=False,
@@ -140,7 +143,20 @@ def main() -> int:
     }
 
     # Submit longest suites first so workers finish evenly across CPU cores.
-    jobs: list[MiriJob] = []
+    jobs: list[MiriJob] = [
+        MiriJob(
+            label="stacked-borrows :: smp_suite [weak-mem 16 seeds]",
+            miri_flags=f"{SB_FLAGS} -Zmiri-many-seeds=0..16",
+            launcher=launchers["smp_suite"],
+            extra_args=("--miri-weak-mem",),
+        ),
+        MiriJob(
+            label="tree-borrows    :: smp_suite [weak-mem 16 seeds]",
+            miri_flags=f"{TB_FLAGS} -Zmiri-many-seeds=0..16",
+            launcher=launchers["smp_suite"],
+            extra_args=("--miri-weak-mem",),
+        ),
+    ]
     for suite in DUAL_MODEL_SUITES_LPT:
         jobs.extend(
             (

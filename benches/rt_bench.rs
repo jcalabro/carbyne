@@ -25,9 +25,20 @@ use rcore::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 #[cfg(not(miri))]
 use rcore::path::{DirFd, FileMode, OpenHow, ResolveFlags};
 #[cfg(not(miri))]
-use rcore::rt::{DiskSchedConfig, UringReactor, UringReactorConfig};
+use rcore::rt::{
+    DiskSchedConfig, ShardedConfig, ShardedMaps, ShardedRuntime, TopologyConfig, TopologyMap,
+    UringReactor, UringReactorConfig,
+};
+#[cfg(not(miri))]
+use rcore::sync::SmpMesh;
+#[cfg(not(miri))]
+use rcore::sys::topology::set_thread_affinity;
 #[cfg(not(miri))]
 use rcore::sys::uring::{LinuxUring, UringConfig};
+#[cfg(not(miri))]
+use rcore::thread::{self, ThreadConfig, ThreadStack};
+#[cfg(not(miri))]
+use rcore::time::Duration;
 
 rcore::entry!(main);
 
@@ -271,6 +282,8 @@ fn main(args: ProcessArgs) -> i32 {
     bench_sim_wheel(&mut map, clock, trials, batches, &mut out);
     #[cfg(not(miri))]
     bench_uring_live(args, clock, trials, full, &mut out);
+    #[cfg(not(miri))]
+    bench_smp_multicore(args, clock, trials, full, &mut out);
     0
 }
 
@@ -742,5 +755,267 @@ fn run_uring_nop_loop(ring: &mut LinuxUring<'_>, cqe_buf: &mut [Completion; 64],
                 }
             }
         }
+    }
+}
+
+#[cfg(not(miri))]
+#[allow(clippy::cast_possible_truncation)]
+#[inline(never)]
+fn bench_smp_multicore(
+    args: ProcessArgs,
+    clock: OsClock,
+    trials: usize,
+    full: bool,
+    out: &mut BenchOut,
+) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let page_size = args.page_size();
+    let topo =
+        TopologyMap::probe_with_config(TopologyConfig::physical_cores_only().with_max_shards(2))
+            .unwrap_or_else(|_| TopologyMap::uniform(2));
+    let pin = topo.num_shards() >= 2;
+    let use_topo = if pin { topo } else { TopologyMap::uniform(2) };
+
+    let Ok(mut map) = MemoryMap::with_config(8 * 1024 * 1024, MapConfig::for_page_size(page_size))
+    else {
+        return;
+    };
+    let mut arena = map.arena();
+    let Ok(mesh_val) = SmpMesh::<u64>::new_in(&mut arena, 2, 4096) else {
+        return;
+    };
+    let Ok(mesh) = arena.alloc_val(mesh_val) else {
+        return;
+    };
+    let (Some(ep0), Some(ep1)) = (
+        mesh.claim_endpoint(ShardId::ZERO),
+        mesh.claim_endpoint(ShardId::new(1)),
+    ) else {
+        return;
+    };
+    let Ok(mut st1) = ThreadStack::new(64 * 1024, page_size) else {
+        return;
+    };
+
+    if pin && let Some(c0) = use_topo.core_for_shard(ShardId::ZERO) {
+        let _ = set_thread_affinity(&c0.cpuset());
+    }
+
+    let stream_batches = if full { 4_000u64 } else { 256u64 };
+    let rtt_rounds = if full { 16_384u64 } else { 1_024u64 };
+    let phase_gate = AtomicU64::new(0);
+    let done_gate = AtomicU64::new(0);
+
+    let mut stream_samples = [0u64; 64];
+    let mut rtt_samples = [0u64; 64];
+
+    let mut worker_cfg = ThreadConfig::new();
+    if pin && let Some(c1) = use_topo.core_for_shard(ShardId::new(1)) {
+        worker_cfg = worker_cfg.with_affinity(c1.cpuset(), false);
+    }
+
+    thread::scope(|s| {
+        let pg = &phase_gate;
+        let dg = &done_gate;
+        let Ok(h1) = s.spawn(&mut st1, worker_cfg, move || {
+            let smp1 = ep1.local();
+            let mut sum = 0u64;
+
+            // Warmup + `trials` stream trials (`1..=trials + 1`).
+            let total_stream_runs = (trials + 1) as u64;
+            let msgs_per_run = (stream_batches * 64) as usize;
+            for run in 1..=total_stream_runs {
+                while pg.load(Ordering::Acquire) < run {
+                    core::hint::spin_loop();
+                }
+                let mut got = 0usize;
+                while got < msgs_per_run {
+                    let n = smp1.drain_slice_copy(ShardId::ZERO, 256, |slice| {
+                        for &v in slice {
+                            sum = sum.wrapping_add(v);
+                        }
+                    });
+                    if n == 0 {
+                        core::hint::spin_loop();
+                    } else {
+                        got += n;
+                    }
+                }
+                dg.store(run, Ordering::Release);
+            }
+
+            // Warmup + `trials` ping-pong RTT trials.
+            for run in 1..=total_stream_runs {
+                let tag = total_stream_runs + run;
+                while pg.load(Ordering::Acquire) < tag {
+                    core::hint::spin_loop();
+                }
+                for _ in 0..rtt_rounds {
+                    let mut val = 0u64;
+                    while smp1.drain_from(ShardId::ZERO, 1, |v| val = v) == 0 {
+                        core::hint::spin_loop();
+                    }
+                    while smp1.try_send(ShardId::ZERO, val.wrapping_add(1)).is_err() {
+                        core::hint::spin_loop();
+                    }
+                }
+                dg.store(tag, Ordering::Release);
+            }
+            sum
+        }) else {
+            return;
+        };
+
+        let smp0 = ep0.local();
+        let tx_batch = [1u64; 64];
+        let total_stream_runs = (trials + 1) as u64;
+        let msgs_per_run = (stream_batches * 64) as usize;
+
+        for run in 1..=total_stream_runs {
+            phase_gate.store(run, Ordering::Release);
+            let t0 = clock.now().as_nanos();
+            let mut sent = 0usize;
+            while sent < msgs_per_run {
+                let mut tick_staged = 0usize;
+                for _ in 0..4 {
+                    if sent >= msgs_per_run {
+                        break;
+                    }
+                    let chunk = (msgs_per_run - sent).min(64);
+                    let n = smp0.stage_batch_copy(ShardId::new(1), &tx_batch[..chunk]);
+                    if n == 0 {
+                        break;
+                    }
+                    sent += n;
+                    tick_staged += n;
+                }
+                if tick_staged > 0 {
+                    let _ = smp0.flush_staged();
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+            while done_gate.load(Ordering::Acquire) < run {
+                core::hint::spin_loop();
+            }
+            let elapsed = clock.now().as_nanos().saturating_sub(t0);
+            if run >= 2
+                && let Some(slot) = stream_samples.get_mut((run - 2) as usize)
+            {
+                *slot = elapsed;
+            }
+        }
+
+        for run in 1..=total_stream_runs {
+            let tag = total_stream_runs + run;
+            phase_gate.store(tag, Ordering::Release);
+            let t0 = clock.now().as_nanos();
+            let mut token = 1u64;
+            for _ in 0..rtt_rounds {
+                while smp0.try_send(ShardId::new(1), token).is_err() {
+                    core::hint::spin_loop();
+                }
+                while smp0.drain_from(ShardId::new(1), 1, |v| token = v) == 0 {
+                    core::hint::spin_loop();
+                }
+            }
+            let _ = black_box(token);
+            while done_gate.load(Ordering::Acquire) < tag {
+                core::hint::spin_loop();
+            }
+            let elapsed = clock.now().as_nanos().saturating_sub(t0);
+            if run >= 2
+                && let Some(slot) = rtt_samples.get_mut((run - 2) as usize)
+            {
+                *slot = elapsed;
+            }
+        }
+
+        let _ = h1.join();
+    });
+
+    out.print_hist_ps(
+        b"smp::spsc_stream_batch64  ",
+        &mut stream_samples[..trials],
+        stream_batches * 64,
+        b" ps/msg",
+    );
+    out.print_hist_ps(
+        b"smp::spsc_pingpong_rtt    ",
+        &mut rtt_samples[..trials],
+        rtt_rounds,
+        b" ps/rtt",
+    );
+
+    // 3. Sleeping-shard `IORING_OP_MSG_RING` wake latency (`P0` wakes `P1` parked in `io_uring_enter`).
+    let mut wake_ns = [0u64; 256];
+    let wake_rounds = (if full { 256usize } else { 32usize }).min(wake_ns.len());
+    let Ok(wake_samples) = arena.alloc_val([const { AtomicU64::new(0) }; 256]) else {
+        return;
+    };
+    let wake_samples: &_ = wake_samples;
+    let scfg = ShardedConfig::with_page_size(page_size, Seed::from_u64(0x6006_BEEF))
+        .with_topology(use_topo)
+        .with_shard_arena_bytes(2 * 1024 * 1024)
+        .with_smp_capacity(64)
+        .with_io_pool(None)
+        .with_pinning(pin);
+    if let Ok(mut maps) = ShardedMaps::new_numa_local(1024 * 1024, &scfg)
+        && ShardedRuntime::run_with_maps::<u64, (), _>(&mut maps, clock, &scfg, |rt| {
+            let sid = rt.shard_id();
+            let ctx = rt.ctx();
+            let smp = rt.smp();
+            if sid == ShardId::ZERO {
+                let _ = rt.spawn(async move {
+                    // Warm up 4 rounds, then record `wake_rounds` sleeping-shard wakeups.
+                    for idx in 0..(wake_rounds + 4) {
+                        while !smp.mesh().is_shard_sleeping(ShardId::new(1)) {
+                            let _ = ctx.sleep(Duration::from_micros_saturating(2)).await;
+                        }
+                        // Settle 5 us so Shard 1 is parked inside `io_uring_enter` (`cqring_wait`)
+                        // without entering deep laptop ACPI C2/CC6 voltage power-down.
+                        let _ = ctx.sleep(Duration::from_micros_saturating(5)).await;
+                        let t0 = clock.now().as_nanos();
+                        let _ = smp.send(ctx, ShardId::new(1), t0, None).await;
+                        let _ = smp.recv(ctx, ShardId::new(1), None).await;
+                        if idx >= 4
+                            && let Some(slot) = wake_samples.get(idx - 4)
+                        {
+                            // Slot already recorded one-way wake latency on Shard 1!
+                            let _ = slot;
+                        }
+                    }
+                    smp.mesh().request_shutdown();
+                });
+            } else {
+                let _ = rt.spawn(async move {
+                    let mut idx = 0usize;
+                    while let Ok(t0) = smp.recv(ctx, ShardId::ZERO, None).await {
+                        let t1 = clock.now().as_nanos();
+                        if idx >= 4
+                            && let Some(slot) = wake_samples.get(idx - 4)
+                        {
+                            slot.store(t1.saturating_sub(t0), Ordering::Relaxed);
+                        }
+                        idx += 1;
+                        let _ = smp.send(ctx, ShardId::ZERO, t1, None).await;
+                    }
+                });
+            }
+            let _ = rt.run_until_mesh_shutdown()?;
+            Ok(())
+        })
+        .is_ok()
+    {
+        for i in 0..wake_rounds {
+            wake_ns[i] = wake_samples[i].load(Ordering::Relaxed);
+        }
+        out.print_hist_ps(
+            b"smp::msg_ring_sleep_wake  ",
+            &mut wake_ns[..wake_rounds],
+            1000,
+            b" ns/op",
+        );
     }
 }
