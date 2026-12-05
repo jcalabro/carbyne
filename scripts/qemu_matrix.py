@@ -106,6 +106,7 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 
 /opt/rcore/minimal_entry
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
+[ "$(/opt/rcore/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
@@ -206,6 +207,7 @@ if [[ -w /proc/sys/debug/exception-trace ]]; then
 fi
 echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/startup_and_mem)" == "startup_and_mem ok" ]]
+[[ "$(/opt/rcore/cpu_and_invariant_suite)" == "cpu_and_invariant_suite ok" ]]
 [[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
 [[ "$(/opt/rcore/collections_suite)" == "collections_suite ok" ]]
 [[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
@@ -250,6 +252,7 @@ fi
 echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 /opt/rcore/minimal_entry
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
+[ "$(/opt/rcore/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
@@ -446,6 +449,7 @@ class IsaBuildSpec:
     target_dir: Path
     rustflags: str
     target_triple: str
+    package: str
     test_name: str
     dest_path: Path
 
@@ -460,6 +464,8 @@ def _build_single_isa_binary(cargo: str, spec: IsaBuildSpec) -> Path:
             "--release",
             "--target",
             spec.target_triple,
+            "-p",
+            spec.package,
             "--test",
             spec.test_name,
             "--message-format=json",
@@ -481,6 +487,7 @@ def _build_all_binaries(qenv: QemuEnv, work_dir: Path) -> BuiltBinaries:
     _log_step("Building x86_64 (debug + release), aarch64 (release + SVE), and ISA-level binaries")
 
     base_args = [
+        "--workspace",
         "--offline",
         "--locked",
         "--target",
@@ -501,6 +508,7 @@ def _build_all_binaries(qenv: QemuEnv, work_dir: Path) -> BuiltBinaries:
             target_dir=REPO_ROOT / "target" / f"isa-x86-{lvl}",
             rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=x86-64-{lvl}",
             target_triple=X86_TARGET,
+            package="rcore-sys",
             test_name="entrypoint_abi_probe",
             dest_path=work_dir / f"probe-x86-64-{lvl}",
         )
@@ -510,6 +518,7 @@ def _build_all_binaries(qenv: QemuEnv, work_dir: Path) -> BuiltBinaries:
         target_dir=REPO_ROOT / "target" / "isa-arm-sve",
         rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=neoverse-v1 -C target-feature=+sve",
         target_triple=ARM64_TARGET,
+        package="rcore",
         test_name="kernel_edge_runner",
         dest_path=work_dir / "kernel_edge_runner_sve",
     )
@@ -619,6 +628,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "kernel_edge_runner",
         "minimal_entry",
         "startup_and_mem",
+        "cpu_and_invariant_suite",
         "alloc_suite",
         "collections_suite",
         "determinism_suite",
@@ -701,6 +711,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
     for suite in (
         "kernel_edge_runner",
         "startup_and_mem",
+        "cpu_and_invariant_suite",
         "alloc_suite",
         "collections_suite",
         "determinism_suite",
@@ -748,6 +759,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "kernel_edge_runner",
         "minimal_entry",
         "startup_and_mem",
+        "cpu_and_invariant_suite",
         "alloc_suite",
         "collections_suite",
         "determinism_suite",
@@ -839,6 +851,7 @@ def _run_user_x86_check(
     check: UserX86Check,
 ) -> CheckOutcome:
     probe = require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release")
+    cpu_suite = require_binary(bins.rel_x86, "cpu_and_invariant_suite", context="x86_64 release")
     env = {
         "RCORE_EXPECT_ENV": "u_ok",
         "RCORE_PROBE_VAR": "u_ok",
@@ -861,6 +874,11 @@ def _run_user_x86_check(
         ).stdout.strip()
         if out != "entrypoint_abi_probe ok":
             raise ScriptError(f"qemu-x86_64 ({cpu}) unexpected output: {out!r}")
+        cpu_out = run_cmd(
+            [qenv.qemu_user_x86, "-cpu", cpu, "-B", "0x10000000", str(cpu_suite)],
+        ).stdout.strip()
+        if cpu_out != "cpu_and_invariant_suite ok":
+            raise ScriptError(f"qemu-x86_64 ({cpu}) cpu_and_invariant_suite failed: {cpu_out!r}")
 
     try:
         with ThreadPoolExecutor(max_workers=USER_SUBPOOL_WORKERS) as pool:
@@ -912,6 +930,7 @@ def _run_user_arm64_check(
             )
             for name in (
                 "startup_and_mem",
+                "cpu_and_invariant_suite",
                 "alloc_suite",
                 "collections_suite",
                 "determinism_suite",

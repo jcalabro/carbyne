@@ -931,7 +931,7 @@
         <article class="crate-card" data-ring="r0">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-sys</h3>
-            <div class="crate-badges"><span class="badge badge-done">RING 0</span><span class="badge badge-next">REFACTOR + CPU</span></div>
+            <div class="crate-badges"><span class="badge badge-done">RING 0</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
             Freestanding <code>_start</code> &amp; <code>entry!</code>, Linux syscalls (<code>x86_64</code>/<code>aarch64</code>),
@@ -948,7 +948,7 @@
         <article class="crate-card" data-ring="r1">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-alloc</h3>
-            <div class="crate-badges"><span class="badge badge-done">RING 1</span><span class="badge badge-next">REFACTOR</span></div>
+            <div class="crate-badges"><span class="badge badge-done">RING 1</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
             Up-front pre-faulted <code>MemoryMap</code> (guard pages, THP/HugeTLB, <code>MADV_POPULATE_WRITE</code>,
@@ -963,7 +963,7 @@
         <article class="crate-card" data-ring="r2">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-bytes</h3>
-            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-next">REFACTOR + EXPAND</span></div>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-done">M1 SPLIT</span><span class="badge badge-next">EXPAND M2/M3</span></div>
           </div>
           <p class="crate-desc">
             Existing <code>ByteBuf</code>, <code>ByteReader</code>, <code>FixedStr</code> +
@@ -977,7 +977,7 @@
         <article class="crate-card" data-ring="r2">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-collections</h3>
-            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-next">REFACTOR + EXPAND</span></div>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-done">M1 SPLIT</span><span class="badge badge-next">EXPAND M2/M3</span></div>
           </div>
           <p class="crate-desc">
             Existing <code>FixedVec</code>, <code>RingBuf</code>, <code>BitSet</code>, <code>SlotMap</code>, <code>FixedTable</code> +
@@ -1042,7 +1042,7 @@
         <article class="crate-card" data-ring="r3">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-time</h3>
-            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-next">REFACTOR + CIVIL</span></div>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M1 SPLIT</span><span class="badge badge-next">CIVIL M2</span></div>
           </div>
           <p class="crate-desc">
             Existing <code>Duration</code>, <code>Instant</code>, <code>Deadline</code>, <code>UnixTimestamp</code>, <code>Clock</code>
@@ -1057,7 +1057,7 @@
         <article class="crate-card" data-ring="r3">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-rand</h3>
-            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-next">REFACTOR + ID</span></div>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M1 SPLIT</span><span class="badge badge-next">ID M2</span></div>
           </div>
           <p class="crate-desc">
             Existing explicit <code>Seed</code>, <code>Rng</code> (Xoshiro256++), <code>ChaCha8Rng</code> (SIMD), <code>Zipf</code>,
@@ -1129,7 +1129,7 @@
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-net</h3>
-            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-next">REFACTOR + URI</span></div>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M1 SPLIT</span><span class="badge badge-next">URI M2</span></div>
           </div>
           <p class="crate-desc">
             Pure data-plane networking (zero syscalls): existing <code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>SocketAddr</code>,
@@ -1143,7 +1143,7 @@
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-path</h3>
-            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-next">REFACTOR</span></div>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
             Existing zero-alloc NUL-free <code>FilePath</code>, <code>PathSlice</code>, inline-NUL-terminated <code>PathBuf</code>,
@@ -1168,7 +1168,7 @@
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-cli</h3>
-            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-next">REFACTOR + TUI</span></div>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M1 SPLIT</span><span class="badge badge-plan">TUI M4</span></div>
           </div>
           <p class="crate-desc">
             Existing zero-alloc table-driven <code>ArgParser</code> &amp; <code>FlagSpec</code> +
@@ -1182,7 +1182,7 @@
         <article class="crate-card" data-ring="r5">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-io</h3>
-            <div class="crate-badges"><span class="badge badge-next">RING 5</span><span class="badge badge-next">REFACTOR + STREAM</span></div>
+            <div class="crate-badges"><span class="badge badge-next">RING 5</span><span class="badge badge-done">M1 SPLIT</span><span class="badge badge-next">STREAM M2</span></div>
           </div>
           <p class="crate-desc">
             Existing <code>IoPool</code>, <code>IoBuf</code>, <code>ForeignIoBuf</code>, <code>InFlightTable</code> (Zombie DMA safety),
@@ -1196,7 +1196,7 @@
         <article class="crate-card" data-ring="r5">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-runtime</h3>
-            <div class="crate-badges"><span class="badge badge-next">RING 5</span><span class="badge badge-next">REFACTOR (WAS rt)</span></div>
+            <div class="crate-badges"><span class="badge badge-next">RING 5</span><span class="badge badge-done">M1 DONE (WAS rt)</span></div>
           </div>
           <p class="crate-desc">
             Renamed from <code>rt</code>: <code>ShardExecutor</code>, <code>ShardCtx</code>, <code>SchedGroup</code> QoS,
@@ -1264,7 +1264,7 @@
         <article class="crate-card" data-ring="r6">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-sim</h3>
-            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-next">REFACTOR</span></div>
+            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
             Single-seeded deterministic simulation engine: <code>SimEngine</code>, <code>SimNet</code>, <code>SimStorage</code>,
@@ -1278,7 +1278,7 @@
         <article class="crate-card" data-ring="r7">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore (Umbrella Facade)</h3>
-            <div class="crate-badges"><span class="badge badge-purple">RING 7</span><span class="badge badge-next">FACADE</span></div>
+            <div class="crate-badges"><span class="badge badge-purple">RING 7</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
             Thin zero-code facade re-exporting workspace crates behind ergonomic Cargo features
@@ -1587,7 +1587,7 @@ rcore_sys::invariant!(self.write_pos &lt;= self.capacity);</code></pre>
       </p>
 
       <pre><code># 1. Build with LTO + DWARF + frame pointers + build-id for accurate symbolization &amp; unwinding
-just profile &lt;bench-name&gt;
+just profile &lt;crate&gt; &lt;bench-name&gt;
 
 # 2. Capture high-rate CPU cycles, instructions, branch-misses, and cache-misses
 microscope record --preset max --event cycles        -o /tmp/cycles.usprof   -- &lt;bench-bin&gt; --full
@@ -1665,37 +1665,44 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
     <section id="roadmap">
       <h2>10. Ordered Implementation Roadmap (Milestones M1 – M6)</h2>
 
-      <article class="phase-card" data-status="next">
+      <article class="phase-card" data-status="done">
         <div class="phase-head">
           <h3 class="phase-title">M1 — Multi-Crate Workspace Refactor, <code>rcore-runtime</code> &amp; Runtime <code>CpuFeatures</code></h3>
-          <span class="badge badge-next">NEXT UP · RINGS 0–5</span>
+          <span class="badge badge-done">DONE · 13 CRATES LIVE</span>
         </div>
         <div class="phase-cols">
           <div>
-            <h4>Goal</h4>
+            <h4>Goal &amp; Verification Proof</h4>
             <p>
-              Split the existing single-crate repo cleanly into the workspace crates (<code>rcore-sys</code>, <code>rcore-alloc</code>,
-              <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-time</code>, <code>rcore-rand</code>,
+              Split the existing single-crate repo cleanly into 13 workspace crates (<code>rcore-sys</code>, <code>rcore-alloc</code>,
+              <code>rcore-collections</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>,
               <code>rcore-net</code>, <code>rcore-path</code>, <code>rcore-cli</code>, <code>rcore-io</code>,
-              <code>rcore-runtime</code>, <code>rcore-sim</code>, <code>rcore</code> facade), wire fast per-crate <code>just</code>
-              loops, and add startup-cached <code>CpuFeatures</code> dispatch + <code>verify_elf.py</code> multi-version ISA audit.
+              <code>rcore-runtime</code>, <code>rcore-sim</code>, and feature-gated <code>rcore</code> facade), wired fast
+              per-crate <code>just</code> loops, and landed startup-cached <code>CpuFeatures</code> dispatch, always-on
+              <code>invariant!</code> assertions, and <code>.rcore_isa</code> multi-version ELF auditing.
+            </p>
+            <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.45rem;">
+              <strong>Verified:</strong> <code>just fast rcore-sys</code> in <strong>0.45s</strong>; <code>just verify-crate rcore-sys</code>
+              in <strong>5.79s</strong>; <strong>76/76</strong> static ELFs audited (<code>x86-64-v1</code> baseline + <code>.rcore_isa</code>);
+              <strong>33/33</strong> Miri Stacked+Tree Borrows runs; <strong>33/33</strong> QEMU hardware/kernel/OS VM checks;
+              release <code>invariant!</code> trap verified (<code>SIGILL</code> + cold zero-fmt stderr).
             </p>
           </div>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick tick-next">M1.1</span><span>Workspace <code>Cargo.toml</code> + crate split preserving 100% existing tests, Miri, ELF, and QEMU green</span></li>
-              <li><span class="tick tick-next">M1.2</span><span><code>rcore-sys::cpu::CpuFeatures</code> (<code>CPUID</code> x86_64 + <code>AT_HWCAP</code>/<code>AT_HWCAP2</code> aarch64) &amp; always-on <code>rcore_sys::invariant!</code> (cold stderr + trap)</span></li>
-              <li><span class="tick tick-next">M1.3</span><span>Update <code>justfile</code>, <code>verify_elf.py</code>, <code>run_miri.py</code>, and <code>qemu_matrix.py</code> for fast per-crate &amp; multi-version verification</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M1.1:</strong> Workspace <code>Cargo.toml</code> + 13-crate split (including <code>rcore-runtime</code> &amp; <code>--no-default-features</code> facade) with 100% tests, Miri, ELF, and QEMU green</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M1.2:</strong> <code>rcore-sys::cpu::CpuFeatures</code> (<code>CPUID</code>+<code>XGETBV</code> x86_64, <code>AT_HWCAP</code>/<code>AT_HWCAP2</code> aarch64) &amp; always-on <code>rcore_sys::invariant!</code> / <code>invariant_eq!</code> / <code>invariant_ne!</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M1.3:</strong> Updated <code>justfile</code> (<code>fast</code>, <code>verify-crate</code>, <code>check-features</code>, <code>profile</code>), <code>verify_elf.py</code> (<code>.rcore_isa</code>), <code>run_miri.py</code> (<code>--package</code>), and <code>qemu_matrix.py</code></span></li>
             </ul>
           </div>
         </div>
       </article>
 
-      <article class="phase-card">
+      <article class="phase-card" data-status="next">
         <div class="phase-head">
           <h3 class="phase-title">M2 — Simple HTTP Server Vertical Slice &amp; <code>flagship</code> Dogfooding</h3>
-          <span class="badge badge-plan">FIRST VERTICAL SLICE</span>
+          <span class="badge badge-next">NEXT UP · FIRST VERTICAL SLICE</span>
         </div>
         <div class="phase-cols">
           <div>
@@ -1709,11 +1716,11 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick">M2.1</span><span><code>InlineVec&lt;T, N&gt;</code> &amp; <code>InlineStr&lt;N&gt;</code>; <code>rcore-hash</code> (<code>Crc32c</code>, <code>Crc32</code>, <code>XxHash3</code>, <code>SipHash</code> w/ HW dispatch)</span></li>
-              <li><span class="tick">M2.2</span><span><code>rcore-text</code> core (Go <code>strings</code> toolkit, SIMD <code>memchr2/3</code>/<code>memmem</code>/UTF-8, Ryu/Eisel-Lemire floats, <code>SourceSpan</code>)</span></li>
-              <li><span class="tick">M2.3</span><span><code>rcore-time::civil</code> (RFC 3339 &amp; HTTP-Date) + <code>rcore-rand::id</code> (<code>Uuid</code> v4/v7, <code>Ulid</code>)</span></li>
-              <li><span class="tick">M2.4</span><span><code>rcore-encoding</code> core (<code>hex</code>, <code>base64</code>, <code>percent</code>, <code>varint</code>, A+B+C <strong>JSON</strong> + compile-time/size benchmark)</span></li>
-              <li><span class="tick">M2.5</span><span><code>rcore-net::uri</code> + <code>rcore-io::stream</code> (<code>BufStream</code>/<code>FrameCodec</code>) + <code>rcore-http</code> (HTTP/1.1 server/client, <code>RadixRouter</code>, SSE, <code>Cookie</code>, <code>MediaType</code>, <code>ConnPool</code>) + <code>flagship</code> refactor</span></li>
+              <li><span class="tick tick-next">M2.1</span><span><code>InlineVec&lt;T, N&gt;</code> &amp; <code>InlineStr&lt;N&gt;</code>; <code>rcore-hash</code> (<code>Crc32c</code>, <code>Crc32</code>, <code>XxHash3</code>, <code>SipHash</code> w/ HW dispatch)</span></li>
+              <li><span class="tick tick-next">M2.2</span><span><code>rcore-text</code> core (Go <code>strings</code> toolkit, SIMD <code>memchr2/3</code>/<code>memmem</code>/UTF-8, Ryu/Eisel-Lemire floats, <code>SourceSpan</code>)</span></li>
+              <li><span class="tick tick-next">M2.3</span><span><code>rcore-time::civil</code> (RFC 3339 &amp; HTTP-Date) + <code>rcore-rand::id</code> (<code>Uuid</code> v4/v7, <code>Ulid</code>)</span></li>
+              <li><span class="tick tick-next">M2.4</span><span><code>rcore-encoding</code> core (<code>hex</code>, <code>base64</code>, <code>percent</code>, <code>varint</code>, A+B+C <strong>JSON</strong> + compile-time/size benchmark)</span></li>
+              <li><span class="tick tick-next">M2.5</span><span><code>rcore-net::uri</code> + <code>rcore-io::stream</code> (<code>BufStream</code>/<code>FrameCodec</code>) + <code>rcore-http</code> (HTTP/1.1 server/client, <code>RadixRouter</code>, SSE, <code>Cookie</code>, <code>MediaType</code>, <code>ConnPool</code>) + <code>flagship</code> refactor</span></li>
             </ul>
           </div>
         </div>

@@ -1,0 +1,34 @@
+[package]
+name = "rcore-io"
+description = "OS-independent batch completion I/O primitives, Lease-owned DMA buffers, and Zombie cancellation safety"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true }
+rcore-collections = { workspace = true }
+rcore-net = { workspace = true }
+rcore-path = { workspace = true }
+
+[dev-dependencies]
+rcore-bytes = { workspace = true }
+
+[[test]]
+name = "io_suite"
+harness = false
+
+[lints]
+workspace = true

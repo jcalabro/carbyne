@@ -1,0 +1,36 @@
+[package]
+name = "rcore-sys"
+description = "Freestanding no_std/no_main entry, syscalls, SIMD memory primitives, runtime CpuFeatures, and always-on invariants"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[[test]]
+name = "minimal_entry"
+harness = false
+
+[[test]]
+name = "startup_and_mem"
+harness = false
+
+[[test]]
+name = "entrypoint_abi_probe"
+harness = false
+
+[[test]]
+name = "cpu_and_invariant_suite"
+harness = false
+
+[lints]
+workspace = true

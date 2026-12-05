@@ -4,33 +4,50 @@ host_target := arch() + "-unknown-linux-gnu"
 default:
     @just --list
 
+# Tier 1 inner loop (~0.5-2.5s): clippy + host tests for a single crate
+fast crate:
+    cargo clippy -p {{crate}} --target {{host_target}} --lib --bins --tests --benches -- -D warnings
+    cargo test -p {{crate}} --target {{host_target}} --tests
+
+# Tier 2 crate sign-off (~5-20s): dual-arch clippy + release tests + Miri on one crate
+verify-crate crate:
+    cargo clippy -p {{crate}} --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches -- -D warnings
+    cargo test --release -p {{crate}} --target {{host_target}} --tests
+    bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --package {{crate}}
+
+# Verify umbrella crate compiles with --no-default-features and selective feature subsets
+check-features:
+    cargo check -p rcore --no-default-features --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+    cargo check -p rcore --no-default-features --features alloc,collections,bytes --target {{host_target}}
+    cargo check -p rcore --no-default-features --features runtime --target {{host_target}}
+
 # Build debug and release artifacts across supported Linux architectures
 build:
-    cargo build --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
-    cargo build --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
+    cargo build --workspace --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
+    cargo build --workspace --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests
 
-# Run debug and release integration tests on the host architecture
+# Run debug and release integration tests across the workspace on the host architecture
 test:
-    cargo test --target {{host_target}} --tests
-    cargo test --release --target {{host_target}} --tests
+    cargo test --workspace --target {{host_target}} --tests
+    cargo test --workspace --release --target {{host_target}} --tests
 
 # Format all Rust and Python code
 fmt:
-    printf '%s\n' src/lib.rs src/bin/*.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt
+    find crates -name '*.rs' -print0 | xargs -0 -P0 -n4 rustfmt --edition 2024
     bash ./scripts/with-nix-env.sh default ty ruff format scripts/*.py
 
 # Check Rust and Python formatting without modifying files
 fmt-check:
-    printf '%s\n' src/lib.rs src/bin/*.rs tests/*.rs benches/*.rs | xargs -P0 -n1 rustfmt --check
+    find crates -name '*.rs' -print0 | xargs -0 -P0 -n4 rustfmt --edition 2024 --check
     bash ./scripts/with-nix-env.sh default ty ruff format --check scripts/*.py
 
 # Lint and typecheck all Rust and Python code with all warnings denied
 lint:
     bash ./scripts/with-nix-env.sh default ty ruff check scripts/*.py
     bash ./scripts/with-nix-env.sh default ty ty check --include-scripts scripts/*.py
-    cargo clippy --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches -- -D warnings
+    cargo clippy --workspace --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches -- -D warnings
 
-# Statically verify ELF headers, ABI notes, W^X, CFI frames, and baseline ISA purity
+# Statically verify ELF headers, ABI notes, W^X, CFI frames, and multi-version ISA purity
 verify-elf:
     bash ./scripts/with-nix-env.sh default ty uv run --no-project --script ./scripts/verify_elf.py
 
@@ -38,33 +55,34 @@ verify-elf:
 miri-inner:
     uv run --no-project --script ./scripts/run_miri.py
 
-# Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across test suites
+# Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across workspace test suites
 miri:
     bash ./scripts/with-nix-env.sh miri cargo-miri just miri-inner
 
-# Run full release allocator, collections, and determinism performance benchmarks
+# Run full release performance benchmarks across the workspace
 bench:
-    RCORE_BENCH=full cargo test --release --target {{host_target}} --benches
+    RCORE_BENCH=full cargo test --workspace --release --target {{host_target}} --benches
 
-# Build with full LTO + DWARF + frame pointers + ELF build-id and run runtime benchmarks for microscope
-profile *args:
-    RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C relocation-model=static -C panic=abort -C force-frame-pointers=yes -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=--gc-sections -C link-arg=-z -C link-arg=noexecstack -C link-arg=-z -C link-arg=max-page-size=65536 -C link-arg=--build-id=sha1" RCORE_BENCH=full cargo test --profile profiling --target {{host_target}} --bench rt_bench {{args}}
+# Build with full LTO + DWARF + frame pointers + ELF build-id and run a benchmark for microscope
+profile crate="rcore-sim" bench="rt_bench" *args="":
+    RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C relocation-model=static -C panic=abort -C force-frame-pointers=yes -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=--gc-sections -C link-arg=-z -C link-arg=noexecstack -C link-arg=-z -C link-arg=max-page-size=65536 -C link-arg=--build-id=sha1" RCORE_BENCH=full cargo test --profile profiling --target {{host_target}} -p {{crate}} --bench {{bench}} {{args}}
 
 # Drive the deterministic multi-node x multi-shard simulator CLI from a single seed
 sim *args:
-    cargo run --release --target {{host_target}} --bin rcore_sim -- {{args}}
+    cargo run --release -p rcore-sim --target {{host_target}} --bin rcore_sim -- {{args}}
 
 # Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
 test-qemu:
     bash ./scripts/with-nix-env.sh qemu qemu-system-x86_64 uv run --no-project --script ./scripts/qemu_matrix.py
 
-# Run all fast checks (format, lint, build, test, ELF verification)
+# Run all fast checks (format, lint, features, build, test, ELF verification)
 check:
     #!/usr/bin/env bash
     set -euo pipefail
     just fmt-check &
     fmt_pid=$!
     just lint
+    just check-features
     just build
     just test
     just verify-elf

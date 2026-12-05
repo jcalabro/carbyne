@@ -1,0 +1,37 @@
+[package]
+name = "rcore-rand"
+description = "Explicit seeded deterministic randomness, fast PRNGs, and swarm distributions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true }
+
+[dev-dependencies]
+rcore-bytes = { workspace = true }
+rcore-collections = { workspace = true }
+rcore-time = { workspace = true }
+
+[[test]]
+name = "determinism_suite"
+harness = false
+
+[[bench]]
+name = "determinism_bench"
+harness = false
+
+[lints]
+workspace = true

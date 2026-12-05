@@ -1,0 +1,64 @@
+[package]
+name = "rcore"
+description = "Umbrella facade for the rcore freestanding no_std, no_main Rust core library workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["no-std", "core", "runtime"]
+categories = ["no-std"]
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[features]
+default = [
+    "alloc",
+    "collections",
+    "bytes",
+    "time",
+    "rand",
+    "net",
+    "path",
+    "cli",
+    "io",
+    "runtime",
+    "sim",
+]
+alloc = ["dep:rcore-alloc"]
+collections = ["alloc", "dep:rcore-collections"]
+bytes = ["collections", "dep:rcore-bytes"]
+time = ["collections", "dep:rcore-time"]
+rand = ["alloc", "dep:rcore-rand"]
+net = ["bytes", "dep:rcore-net"]
+path = ["bytes", "dep:rcore-path"]
+cli = ["bytes", "time", "rand", "dep:rcore-cli"]
+io = ["net", "path", "dep:rcore-io"]
+runtime = ["bytes", "time", "rand", "io", "dep:rcore-runtime"]
+sim = ["cli", "runtime", "dep:rcore-sim"]
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true, optional = true }
+rcore-collections = { workspace = true, optional = true }
+rcore-bytes = { workspace = true, optional = true }
+rcore-time = { workspace = true, optional = true }
+rcore-rand = { workspace = true, optional = true }
+rcore-net = { workspace = true, optional = true }
+rcore-path = { workspace = true, optional = true }
+rcore-cli = { workspace = true, optional = true }
+rcore-io = { workspace = true, optional = true }
+rcore-runtime = { workspace = true, optional = true }
+rcore-sim = { workspace = true, optional = true }
+
+[[test]]
+name = "kernel_edge_runner"
+harness = false
+
+[lints]
+workspace = true

@@ -1,117 +1,46 @@
-[package]
-name = "rcore"
+[workspace]
+resolver = "3"
+members = [
+    "crates/rcore-sys",
+    "crates/rcore-alloc",
+    "crates/rcore-collections",
+    "crates/rcore-bytes",
+    "crates/rcore-time",
+    "crates/rcore-rand",
+    "crates/rcore-net",
+    "crates/rcore-path",
+    "crates/rcore-cli",
+    "crates/rcore-io",
+    "crates/rcore-runtime",
+    "crates/rcore-sim",
+    "crates/rcore",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
-description = "A no_std, no_main Rust core library"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jcalabro/rcore"
 keywords = ["no-std", "core", "runtime"]
 categories = ["no-std"]
-autotests = false
-autobenches = false
 
-[lib]
-test = false
-doctest = false
-bench = false
-
-[[bin]]
-name = "rcore_sim"
-path = "src/bin/rcore_sim.rs"
-test = false
-bench = false
-
-[[test]]
-name = "minimal_entry"
-harness = false
-
-[[test]]
-name = "startup_and_mem"
-harness = false
-
-[[test]]
-name = "entrypoint_abi_probe"
-harness = false
-
-[[test]]
-name = "kernel_edge_runner"
-harness = false
-
-[[test]]
-name = "alloc_suite"
-harness = false
-
-[[test]]
-name = "collections_suite"
-harness = false
-
-[[test]]
-name = "determinism_suite"
-harness = false
-
-[[test]]
-name = "domain_suite"
-harness = false
-
-[[test]]
-name = "io_suite"
-harness = false
-
-[[test]]
-name = "rt_executor_suite"
-harness = false
-
-[[test]]
-name = "sim_suite"
-harness = false
-
-[[test]]
-name = "sim_nemesis_gauntlet"
-harness = false
-
-[[test]]
-name = "uring_torture_suite"
-harness = false
-
-[[test]]
-name = "rt_conformance_suite"
-harness = false
-
-[[test]]
-name = "smp_suite"
-harness = false
-
-[[test]]
-name = "process_signal_cli_suite"
-harness = false
-
-[[test]]
-name = "e2e_flagship_suite"
-harness = false
-
-[[bench]]
-name = "alloc_bench"
-harness = false
-
-[[bench]]
-name = "collections_bench"
-harness = false
-
-[[bench]]
-name = "determinism_bench"
-harness = false
-
-[[bench]]
-name = "domain_bench"
-harness = false
-
-[[bench]]
-name = "rt_bench"
-harness = false
+[workspace.dependencies]
+rcore-sys = { path = "crates/rcore-sys" }
+rcore-alloc = { path = "crates/rcore-alloc" }
+rcore-collections = { path = "crates/rcore-collections" }
+rcore-bytes = { path = "crates/rcore-bytes" }
+rcore-time = { path = "crates/rcore-time" }
+rcore-rand = { path = "crates/rcore-rand" }
+rcore-net = { path = "crates/rcore-net" }
+rcore-path = { path = "crates/rcore-path" }
+rcore-cli = { path = "crates/rcore-cli" }
+rcore-io = { path = "crates/rcore-io" }
+rcore-runtime = { path = "crates/rcore-runtime" }
+rcore-sim = { path = "crates/rcore-sim" }
 
 # `.cargo/config.toml` sets `-C panic=abort` uniformly so `--lib`, `--tests`, and `--benches`
-# share a single `librcore` compilation unit without Cargo profile flag-hash splits.
+# share a single compilation unit without Cargo profile flag-hash splits.
 [profile.release]
 lto = true
 codegen-units = 1
@@ -126,7 +55,7 @@ inherits = "release"
 debug = true
 strip = false
 
-[lints.rust]
+[workspace.lints.rust]
 future_incompatible = { level = "deny", priority = -1 }
 rust_2018_idioms = { level = "deny", priority = -1 }
 unused = { level = "deny", priority = -1 }
@@ -141,7 +70,7 @@ missing_debug_implementations = "deny"
 ffi_unwind_calls = "deny"
 elided_lifetimes_in_paths = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 cargo = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
@@ -152,6 +81,7 @@ missing_panics_doc = "allow"
 missing_safety_doc = "deny"
 module_name_repetitions = "allow"
 multiple_crate_versions = "allow"
+redundant_pub_crate = "allow"
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 dbg_macro = "deny"

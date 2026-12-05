@@ -16,6 +16,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "minimal_entry",
     "startup_and_mem",
     "entrypoint_abi_probe",
+    "cpu_and_invariant_suite",
     "kernel_edge_runner",
     "alloc_suite",
     "collections_suite",

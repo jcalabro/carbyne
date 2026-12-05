@@ -1,0 +1,25 @@
+[package]
+name = "rcore-path"
+description = "Zero-allocation NUL-free paths, inline-NUL-terminated PathBuf, and capability FS flags"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true }
+rcore-bytes = { workspace = true }
+
+[lints]
+workspace = true

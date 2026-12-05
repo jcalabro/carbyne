@@ -5,3 +5,137 @@ version = 4
 [[package]]
 name = "rcore"
 version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-cli",
+ "rcore-collections",
+ "rcore-io",
+ "rcore-net",
+ "rcore-path",
+ "rcore-rand",
+ "rcore-runtime",
+ "rcore-sim",
+ "rcore-sys",
+ "rcore-time",
+]
+
+[[package]]
+name = "rcore-alloc"
+version = "0.1.0"
+dependencies = [
+ "rcore-sys",
+]
+
+[[package]]
+name = "rcore-bytes"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-collections",
+ "rcore-sys",
+]
+
+[[package]]
+name = "rcore-cli"
+version = "0.1.0"
+dependencies = [
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-rand",
+ "rcore-sys",
+ "rcore-time",
+]
+
+[[package]]
+name = "rcore-collections"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-sys",
+]
+
+[[package]]
+name = "rcore-io"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-net",
+ "rcore-path",
+ "rcore-sys",
+]
+
+[[package]]
+name = "rcore-net"
+version = "0.1.0"
+dependencies = [
+ "rcore-bytes",
+ "rcore-collections",
+]
+
+[[package]]
+name = "rcore-path"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-sys",
+]
+
+[[package]]
+name = "rcore-rand"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-sys",
+ "rcore-time",
+]
+
+[[package]]
+name = "rcore-runtime"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-io",
+ "rcore-net",
+ "rcore-path",
+ "rcore-rand",
+ "rcore-sys",
+ "rcore-time",
+]
+
+[[package]]
+name = "rcore-sim"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-cli",
+ "rcore-collections",
+ "rcore-io",
+ "rcore-net",
+ "rcore-path",
+ "rcore-rand",
+ "rcore-runtime",
+ "rcore-sys",
+ "rcore-time",
+]
+
+[[package]]
+name = "rcore-sys"
+version = "0.1.0"
+
+[[package]]
+name = "rcore-time"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-collections",
+ "rcore-sys",
+]

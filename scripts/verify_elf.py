@@ -36,7 +36,11 @@ ENTRY_HEX_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]+")
 RWE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9_])RWE(?![A-Za-z0-9_])")
 GNU_STACK_RW_RE: Final[re.Pattern[str]] = re.compile(r"RW(?:\s|$)")
 INSN_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[0-9a-fA-F]+:\s*(.+)$")
+SECTION_HDR_RE: Final[re.Pattern[str]] = re.compile(r"^Disassembly of section ([^:]+):")
+FUNC_HDR_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
 TRAILING_SYM_RE: Final[re.Pattern[str]] = re.compile(r"\s*<[^>]*>$")
+ALLOWED_ISA_SECTION: Final[str] = ".rcore_isa"
+ALLOWED_ISA_SYMBOL_MARKER: Final[str] = "__rcore_isa_"
 
 FORBIDDEN_X86_V2PLUS_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:"
@@ -44,6 +48,8 @@ FORBIDDEN_X86_V2PLUS_RE: Final[re.Pattern[str]] = re.compile(
     r"|(?:vmov|vpxor|vpor|vpand|vpcmpeq|vpmin|vpmax|vpbroadcast|vpshuf|vzero|vfmadd)[a-z0-9]*"
     r"|popcnt|crc32|lzcnt|pshufb|palignr|pcmpeqq|pcmpistri|pcmpestrm|pcmpestri|pcmpistrm"
     r"|roundps|roundpd|andn|bextr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|movbe"
+    r"|xgetbv|aesenc|aesenclast|aesdec|aesdeclast|aesimc|aeskeygenassist|pclmulqdq"
+    r"|sha256[a-z0-9]*|sha1[a-z0-9]*"
     r")\b"
 )
 
@@ -275,12 +281,35 @@ def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path) -> None:
         errors="replace",
     ) as proc:
         offending_line: str | None = None
+        current_section = ""
+        current_sym = ""
         if proc.stdout is not None:
             for raw_line in proc.stdout:
+                sec_match = SECTION_HDR_RE.match(raw_line)
+                if sec_match is not None:
+                    current_section = sec_match.group(1)
+                    current_sym = ""
+                    continue
+                hdr_match = FUNC_HDR_RE.match(raw_line)
+                if hdr_match is not None:
+                    current_sym = hdr_match.group(1)
+                    if (
+                        current_section == ALLOWED_ISA_SECTION
+                        and current_sym != ALLOWED_ISA_SECTION
+                        and ALLOWED_ISA_SYMBOL_MARKER not in current_sym
+                    ):
+                        offending_line = (
+                            f"non-dispatched symbol in {ALLOWED_ISA_SECTION}: {current_sym}"
+                        )
+                        proc.terminate()
+                        break
+                    continue
+                if current_section == ALLOWED_ISA_SECTION:
+                    continue
                 line = TRAILING_SYM_RE.sub("", raw_line.rstrip())
                 match = INSN_LINE_RE.match(line)
                 if match is not None and FORBIDDEN_X86_V2PLUS_RE.search(match.group(1)) is not None:
-                    offending_line = line.strip()
+                    offending_line = f"{current_section} {current_sym}: {line.strip()}"
                     proc.terminate()
                     break
         stderr_text = proc.stderr.read().strip() if proc.stderr is not None else ""
@@ -339,6 +368,7 @@ def verify_suite_binaries(
 def main() -> int:
     cargo = require_tool("cargo")
     common_args = [
+        "--workspace",
         "--target",
         X86_TARGET,
         "--target",

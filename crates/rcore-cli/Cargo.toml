@@ -1,0 +1,27 @@
+[package]
+name = "rcore-cli"
+description = "Zero-allocation table-driven command-line argument parser and help formatter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-collections = { workspace = true }
+rcore-bytes = { workspace = true }
+rcore-time = { workspace = true }
+rcore-rand = { workspace = true }
+
+[lints]
+workspace = true
