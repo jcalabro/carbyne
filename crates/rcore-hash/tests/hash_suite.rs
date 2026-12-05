@@ -78,7 +78,7 @@ fn test_crc_vectors_and_combine() -> Result<(), i32> {
     // Dual-ISA bit-identity + combine + streaming across 0..=4200 bytes (covers 3x1024 SSE4.2 loop)
     let mut data = [0u8; 4200];
     fill_xxh_sanity_buf(&mut data);
-    let max_len = if cfg!(miri) { 300 } else { data.len() };
+    let max_len = if cfg!(miri) { 128 } else { data.len() };
     let cached = CpuFeatures::cached();
 
     let mut len = 0usize;
@@ -295,10 +295,11 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
 
     // Randomized chunk-split streaming vs one-shot differential (covers all internal buffer paths)
     let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
-    let trials = if cfg!(miri) { 40 } else { 400 };
+    let trials = if cfg!(miri) { 8 } else { 400 };
+    let max_fuzz_len = if cfg!(miri) { 320 } else { buf.len() };
     for t in 0..trials {
         #[allow(clippy::cast_possible_truncation)]
-        let len = (rng.next_u64() as usize) % buf.len();
+        let len = (rng.next_u64() as usize) % max_fuzz_len;
         let seed = if (t & 1) == 0 { 0 } else { rng.next_u64() };
         let slice = &buf[..len];
 

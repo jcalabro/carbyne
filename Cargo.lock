@@ -18,6 +18,7 @@ dependencies = [
  "rcore-runtime",
  "rcore-sim",
  "rcore-sys",
+ "rcore-text",
  "rcore-time",
 ]
 
@@ -139,6 +140,16 @@ dependencies = [
 [[package]]
 name = "rcore-sys"
 version = "0.1.0"
+
+[[package]]
+name = "rcore-text"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-sys",
+]
 
 [[package]]
 name = "rcore-time"
