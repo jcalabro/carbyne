@@ -1,0 +1,1942 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rcore — Multi-Crate Standard Library Architecture &amp; Dependency Plan</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-elev: #151b23;
+      --bg-card: #161d27;
+      --bg-code: #0b0f14;
+      --border: #2a3441;
+      --border-subtle: #1f2733;
+      --text: #e6edf3;
+      --text-muted: #9198a1;
+      --text-dim: #6e7681;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.12);
+      --done: #3fb950;
+      --done-bg: rgba(63, 185, 80, 0.14);
+      --next: #d29922;
+      --next-bg: rgba(210, 153, 34, 0.15);
+      --plan: #8b949e;
+      --plan-bg: rgba(139, 148, 158, 0.14);
+      --warn: #f85149;
+      --warn-bg: rgba(248, 81, 73, 0.12);
+      --purple: #bc8cff;
+      --purple-bg: rgba(188, 140, 255, 0.14);
+      --cyan: #39c5cf;
+      --cyan-bg: rgba(57, 197, 207, 0.13);
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --bg-elev: #ffffff;
+        --bg-card: #ffffff;
+        --bg-code: #f1f5f9;
+        --border: #cbd5e1;
+        --border-subtle: #e2e8f0;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --text-dim: #64748b;
+        --accent: #0969da;
+        --accent-soft: rgba(9, 105, 218, 0.09);
+        --done: #1a7f37;
+        --done-bg: rgba(26, 127, 55, 0.11);
+        --next: #9a6700;
+        --next-bg: rgba(154, 103, 0, 0.12);
+        --plan: #57606a;
+        --plan-bg: rgba(87, 96, 106, 0.11);
+        --warn: #cf222e;
+        --warn-bg: rgba(207, 34, 46, 0.09);
+        --purple: #8250df;
+        --purple-bg: rgba(130, 80, 223, 0.10);
+        --cyan: #0e7490;
+        --cyan-bg: rgba(14, 116, 144, 0.10);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.62;
+      font-size: 15px;
+    }
+
+    body { margin: 0; padding: 0; }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    code, pre {
+      font-family: var(--font-mono);
+      font-size: 0.89em;
+    }
+
+    code {
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      padding: 0.12em 0.38em;
+      border-radius: 4px;
+    }
+
+    pre {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.15rem;
+      overflow-x: auto;
+      line-height: 1.46;
+      margin: 0.85rem 0;
+    }
+
+    pre code {
+      background: none;
+      border: 0;
+      padding: 0;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 285px minmax(0, 1fr);
+      max-width: 1540px;
+      margin: 0 auto;
+    }
+
+    aside.toc {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      padding: 1.5rem 1.25rem;
+      border-right: 1px solid var(--border);
+      background: var(--bg-elev);
+    }
+
+    .brand {
+      font-family: var(--font-mono);
+      font-size: 1.15rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .brand-sub {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin: 0.25rem 0 1.25rem;
+      line-height: 1.4;
+    }
+
+    .toc-section {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-dim);
+      margin: 1.15rem 0 0.45rem;
+    }
+
+    aside.toc ul { list-style: none; padding: 0; margin: 0; }
+    aside.toc li { margin: 0.14rem 0; }
+
+    aside.toc a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+      padding: 0.3rem 0.5rem;
+      border-radius: 6px;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+    }
+
+    aside.toc a:hover {
+      background: var(--accent-soft);
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    main { padding: 2.25rem 3rem 5rem; min-width: 0; }
+
+    header.hero {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.85rem;
+      margin-bottom: 2.25rem;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      color: var(--done);
+      margin-bottom: 0.45rem;
+    }
+
+    h1 {
+      font-size: 2rem;
+      line-height: 1.2;
+      margin: 0 0 0.85rem;
+      letter-spacing: -0.02em;
+    }
+
+    .lead {
+      font-size: 1.02rem;
+      color: var(--text-muted);
+      max-width: 82ch;
+      margin: 0 0 1.4rem;
+    }
+
+    h2 {
+      font-size: 1.42rem;
+      margin: 2.75rem 0 0.85rem;
+      padding-bottom: 0.45rem;
+      border-bottom: 1px solid var(--border);
+      letter-spacing: -0.015em;
+    }
+
+    h3 { font-size: 1.1rem; margin: 1.5rem 0 0.5rem; }
+
+    h4 {
+      font-size: 0.88rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin: 0.85rem 0 0.4rem;
+    }
+
+    p { margin: 0.55rem 0 0.85rem; }
+    ul, ol { margin: 0.45rem 0 0.95rem; padding-left: 1.35rem; }
+    li { margin: 0.3rem 0; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 0.85rem;
+      margin: 1.25rem 0 0;
+    }
+
+    .kpi {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.95rem 1.05rem;
+    }
+
+    .kpi-label {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      font-weight: 700;
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 1.28rem;
+      font-weight: 700;
+      margin: 0.2rem 0 0.15rem;
+    }
+
+    .kpi-note { font-size: 0.8rem; color: var(--text-muted); }
+
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 0.12rem 0.46rem;
+      border-radius: 999px;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    .badge-done { color: var(--done); background: var(--done-bg); }
+    .badge-next { color: var(--next); background: var(--next-bg); }
+    .badge-plan { color: var(--plan); background: var(--plan-bg); }
+    .badge-purple { color: var(--purple); background: var(--purple-bg); }
+    .badge-cyan { color: var(--cyan); background: var(--cyan-bg); }
+    .badge-warn { color: var(--warn); background: var(--warn-bg); }
+
+    .callout {
+      background: var(--accent-soft);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 8px;
+      padding: 1rem 1.2rem;
+      margin: 1.15rem 0;
+      font-size: 0.94rem;
+    }
+
+    .callout-done { background: var(--done-bg); border-left-color: var(--done); }
+    .callout-warn { background: var(--warn-bg); border-left-color: var(--warn); }
+    .callout-purple { background: var(--purple-bg); border-left-color: var(--purple); }
+    .callout-title { font-weight: 700; margin-bottom: 0.35rem; color: var(--text); }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1rem 0 1.4rem;
+      font-size: 0.89rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 0.62rem 0.85rem;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--bg-elev);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+    }
+
+    tr:last-child td { border-bottom: 0; }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 0.95rem;
+      margin: 1rem 0 1.4rem;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.05rem 1.2rem;
+    }
+
+    .card h3 { margin-top: 0; font-size: 1rem; }
+    .card p { margin: 0.45rem 0 0; color: var(--text-muted); font-size: 0.9rem; }
+
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      align-items: center;
+      margin: 1rem 0 1.25rem;
+    }
+
+    .filter-btn {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      padding: 0.34rem 0.72rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .filter-btn:hover,
+    .filter-btn.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .crate-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(430px, 1fr));
+      gap: 1rem;
+      margin: 0.85rem 0 1.5rem;
+    }
+
+    .crate-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.15rem 1.3rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+
+    .crate-card[data-ring="r0"],
+    .crate-card[data-ring="r1"] { border-left: 4px solid var(--done); }
+    .crate-card[data-ring="r2"],
+    .crate-card[data-ring="r3"] { border-left: 4px solid var(--accent); }
+    .crate-card[data-ring="r4"],
+    .crate-card[data-ring="r5"] { border-left: 4px solid var(--next); }
+    .crate-card[data-ring="r6"],
+    .crate-card[data-ring="r7"] { border-left: 4px solid var(--purple); }
+
+    .crate-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 0.6rem;
+    }
+
+    .crate-title {
+      font-family: var(--font-mono);
+      font-size: 0.99rem;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .crate-badges { display: flex; gap: 0.35rem; flex-wrap: wrap; justify-content: flex-end; }
+    .crate-desc { font-size: 0.89rem; color: var(--text-muted); margin: 0; }
+
+    .crate-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem 1rem;
+      font-size: 0.79rem;
+      color: var(--text-dim);
+      border-top: 1px dashed var(--border-subtle);
+      padding-top: 0.5rem;
+      margin-top: auto;
+    }
+
+    .crate-meta strong { color: var(--text-muted); }
+
+    .phase-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 1.3rem 1.5rem;
+      margin-bottom: 1.25rem;
+    }
+
+    .phase-card[data-status="next"] { border-left-color: var(--next); }
+    .phase-card[data-status="done"] { border-left-color: var(--done); }
+
+    .phase-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 0.7rem;
+      margin-bottom: 0.85rem;
+    }
+
+    .phase-title { font-size: 1.14rem; font-weight: 700; margin: 0; }
+
+    .phase-cols {
+      display: grid;
+      grid-template-columns: 1.05fr 1.1fr;
+      gap: 1.3rem;
+    }
+
+    .checklist { list-style: none; padding: 0; margin: 0.35rem 0 0; }
+
+    .checklist li {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.5rem;
+      padding: 0.3rem 0;
+      border-bottom: 1px dashed var(--border-subtle);
+      font-size: 0.88rem;
+    }
+
+    .checklist li:last-child { border-bottom: 0; }
+
+    .tick {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 0.05rem 0.36rem;
+      border-radius: 4px;
+      margin-top: 0.14rem;
+      flex-shrink: 0;
+      color: var(--plan);
+      background: var(--plan-bg);
+    }
+
+    .tick-next { color: var(--next); background: var(--next-bg); }
+    .tick-done { color: var(--done); background: var(--done-bg); }
+
+    .svg-diagram {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.1rem;
+      margin: 1.1rem 0;
+      overflow-x: auto;
+    }
+
+    .svg-diagram svg {
+      display: block;
+      margin: 0 auto;
+      max-width: 100%;
+      height: auto;
+    }
+
+    footer {
+      margin-top: 3.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--text-dim);
+      font-size: 0.82rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.toc {
+        position: static;
+        height: auto;
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+      main { padding: 1.5rem 1.25rem 3.5rem; }
+      .phase-cols, .crate-grid { grid-template-columns: 1fr; }
+    }
+
+    @media print {
+      aside.toc, .filter-bar { display: none; }
+      .layout { display: block; }
+      main { padding: 0; }
+      .crate-card, .phase-card { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="brand">rcore :: workspace</div>
+    <div class="brand-sub">Multi-Crate Standard Library Architecture &amp; Dependency Plan</div>
+    <nav>
+      <div class="toc-section">Purpose &amp; Decisions</div>
+      <ul>
+        <li><a href="#why">1. Why &amp; Project Goals</a></li>
+        <li><a href="#decisions">2. Locked Architectural Decisions</a></li>
+        <li><a href="#comparison">3. Cross-Language Benchmark</a></li>
+        <li><a href="#dag">4. Dependency Rings &amp; Crate DAG</a></li>
+      </ul>
+      <div class="toc-section">Workspace Catalog</div>
+      <ul>
+        <li><a href="#crates"><span>5. Full Crate Specifications</span> <span class="badge badge-done" id="toc-crates">26</span></a></li>
+        <li><a href="#codecs">6. Unified Codec Pattern (A+B+C)</a></li>
+        <li><a href="#crypto-bar">7. In-House Crypto Verification Bar</a></li>
+        <li><a href="#testing-perf">8. Assertions, Testing &amp; <code>microscope</code></a></li>
+        <li><a href="#feedback">9. Fast Feedback Loops &amp; Budgets</a></li>
+      </ul>
+      <div class="toc-section">Execution &amp; Beyond</div>
+      <ul>
+        <li><a href="#roadmap">10. Ordered Build Roadmap (M1–M6)</a></li>
+        <li><a href="#horizon">11. Future Ecosystem Horizon</a></li>
+        <li><a href="#antigoals">12. Explicit Anti-Goals</a></li>
+      </ul>
+    </nav>
+  </aside>
+
+  <main>
+    <header class="hero">
+      <div class="eyebrow">LOCKED ARCHITECTURE SPECIFICATION · ZERO EXTERNAL RUNTIME DEPS</div>
+      <h1><code>rcore</code> — Multi-Crate Standard Library &amp; Dependency Plan</h1>
+      <p class="lead">
+        Refactors <code>rcore</code> into a modular, zero-dependency Cargo workspace built strictly from the inner-most
+        core outward—delivering batteries-included ergonomics rivaling Go, Zig, Odin, and Python while preserving
+        explicit pre-faulted memory, deterministic simulation under <code>rcore-sim</code>, runtime hardware ISA dispatch,
+        and sub-second developer feedback loops.
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Runtime Dependencies</div>
+          <div class="kpi-value">0 crates / 0 libc</div>
+          <div class="kpi-note">Including 100% in-house constant-time crypto</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Workspace Crates</div>
+          <div class="kpi-value" id="kpi-crates">26 crates</div>
+          <div class="kpi-note">8 strict DAG rings + <code>rcore</code> feature facade</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Target Workloads</div>
+          <div class="kpi-value">Full-Stack Systems</div>
+          <div class="kpi-note">HTTP, DBs, storage, net, GUIs, debuggers, CLIs</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Inner Feedback Loop</div>
+          <div class="kpi-value">&lt; 2s check/test</div>
+          <div class="kpi-note">Per-crate incremental builds + tiered CI gates</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================== -->
+    <section id="why">
+      <h2>1. Why We Are Doing This &amp; Project Goals</h2>
+      <p>
+        The first phase of <code>rcore</code> proved that a freestanding <code>#![no_std]</code>, <code>#![no_main]</code>,
+        zero-<code>libc</code> foundation can replace Rust's <code>std</code> and <code>alloc</code> with pre-faulted up-front
+        memory (<code>MemoryMap</code>/<code>Arena</code>/<code>Pool</code>), DMA-safe completion I/O (<code>io_uring</code>),
+        and single-seeded deterministic simulation (<code>SimEngine</code>).
+      </p>
+      <p>
+        <strong>Why expand horizontally now?</strong> A low-level substrate alone is not enough to write millions of lines
+        of production software—HTTP servers, databases, storage engines, network systems, GUIs, debuggers, and CLIs—without
+        facing a bad trade-off:
+      </p>
+      <ul>
+        <li><strong>Pulling in mainstream crates</strong> re-introduces implicit global heap allocations, ambient clocks/entropy/DNS, proc-macro compile bloat, transitive dependency sprawl, and untestable nondeterminism—undoing the guarantees <code>rcore</code> was built for.</li>
+        <li><strong>Hand-rolling utilities per application</strong> wastes engineering time and duplicates fragile code (our own <code>flagship</code> workload already had to hand-roll an HTTP/1.1 parser, TCP stream framing, inline byte keys, and a custom WAL checksum).</li>
+      </ul>
+
+      <div class="callout callout-done">
+        <div class="callout-title">The Core Bet</div>
+        By building a <strong>world-class, batteries-included standard library</strong> directly on top of <code>rcore</code>'s
+        explicit memory management, completion I/O, and deterministic simulation primitives, we make safety, tail-latency
+        performance, exhaustive testability, and rapid development iteration speed <em>reinforce</em> each other—establishing
+        clean, reusable patterns that future database drivers, network protocols, and observability libraries can inherit effortlessly.
+      </div>
+
+      <h3>Six Concrete Project Goals</h3>
+      <div class="card-grid">
+        <div class="card">
+          <h3>1. Reliability &amp; Correctness by Construction</h3>
+          <p>
+            Zero hidden heap allocations, zero OOM aborts, zero panics/indexing, zero UB (verified under Miri Stacked + Tree Borrows),
+            and adversarial hardening across every parser, compressor, cipher, and protocol.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>2. Total Deterministic Testability</h3>
+          <p>
+            Every time-dependent, random, cryptographic, storage, or networked component accepts explicit capabilities
+            (<code>Clock</code>, <code>Rng</code>, <code>IoBuf</code>, <code>TcpConn</code>/<code>UdpSock</code>) so full services—including
+            HTTP, DNS, TLS, and WALs—run deterministically from a 64-bit seed in <code>rcore-sim</code>.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>3. Uncompromised Performance &amp; Portability</h3>
+          <p>
+            Batch- and SIMD-first implementations with runtime hardware ISA dispatch (<code>CPUID</code> / <code>AT_HWCAP</code>)
+            plus portable baseline fallbacks, zero demand page faults in steady state, and zero <code>libc</code> / dynamic-linker overhead.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>4. Batteries-Included Ergonomics (Zero External Deps)</h3>
+          <p>
+            Deliver the daily productivity developers love in Go, Zig, Odin, and Python—collections, strings/encodings,
+            JSON/TOML/YAML/CBOR/CSV, compression, crypto, HTTP, DNS, TLS, math/GUI geometry, metrics, and debugging tools—with
+            <strong>0 external runtime dependencies</strong>.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>5. Modular Composition &amp; Fast Feedback Loops</h3>
+          <p>
+            Organize everything into an acyclic multi-crate workspace so callers compile only what they use, inner-loop
+            edit/lint/test cycles complete in <strong>0.5–2.5 seconds</strong>, and heavy verification runs cleanly in tiered gates.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>6. Repeatable Patterns for Future Expansion</h3>
+          <p>
+            Use this standard library as the reference blueprint (explicit budgets, <code>IoBuf</code> framing, A+B+C codecs,
+            5-gate crypto verification) so future database wire drivers, SSH/FTP/QUIC/gRPC protocols, and OTLP/Prometheus/StatsD
+            o11y libraries follow one coherent, high-quality idiom.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="decisions">
+      <h2>2. Locked Architectural Decisions</h2>
+      <div class="card-grid">
+        <div class="card">
+          <h3>1. Multi-Crate Workspace + Umbrella Facade</h3>
+          <p>
+            Refactor all existing code and all new stdlib domains into cohesive, orthogonal crates in a single Cargo
+            workspace (using <code>rcore-runtime</code> rather than <code>rcore-rt</code>). Callers pick only the crates
+            they need (or use <code>rcore</code> with Cargo features), and existing workloads (<code>flagship</code>)
+            dogfood the new crates directly—zero duplicated HTTP parsers or ad-hoc checksums.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>2. 100% In-House Zero-Dep Cryptography</h3>
+          <p>
+            No RustCrypto or external transitive dependency graphs. <code>rcore-crypto</code> implements modern,
+            constant-time primitives (<code>subtle</code>, <code>Secret&lt;T&gt;</code>, BLAKE3, SHA-2, HMAC/HKDF,
+            ChaCha20-Poly1305, fixsliced/AES-NI AES-256-GCM, X25519, Ed25519, Argon2id, plus ECDSA-P256/RSA-verify for
+            public TLS) verified by NIST/Wycheproof vectors, differential oracle fuzzing, Valgrind/<code>ctgrind</code>,
+            and Dudect timing tests.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>3. Unified Codec Ergonomics (A + B + C)</h3>
+          <p>
+            Every structured format (<strong>JSON, TOML, YAML 1.2 Core Schema, CBOR, CSV</strong>) follows one uniform
+            three-tier pattern: (<strong>A</strong>) zero-alloc streaming pull-parser &amp; writer, (<strong>B</strong>)
+            thin <code>Arena</code>/<code>Scratch</code> DOM, and (<strong>C</strong>) tiny declarative <code>macro_rules!</code>
+            codec helpers (zero proc-macros)—empirically measured for compile time, <code>.text</code> size, and throughput.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>4. Best-Available Runtime ISA Dispatch</h3>
+          <p>
+            <code>rcore-sys::cpu::CpuFeatures</code> detects hardware capabilities once at startup via <code>CPUID</code>
+            (<code>x86_64</code>: SSE4.2, AVX2, AVX-512, AES-NI, PCLMUL, SHA-NI) and <code>AT_HWCAP</code>/<code>AT_HWCAP2</code>
+            from <code>ProcessArgs::auxv</code> (<code>aarch64</code>: CRC32, AES, PMULL, SHA2, NEON), dispatching to
+            <code>#[target_feature]</code> kernels while always preserving portable baseline fallbacks.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>5. Stdlib Expansion Before Multi-Platform (Phase 7)</h3>
+          <p>
+            Build out the pure-Rust stdlib and Linux completion protocols first—starting with the workspace refactor
+            and a <strong>Simple HTTP Server Vertical Slice</strong>—before Phase 7 (macOS, Windows, Wasm). Because Rings
+            1–4 are 100% OS-independent, every new codec, collection, crypto, and math crate ports for free later.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>6. Fast Feedback Loops as a First-Class Requirement</h3>
+          <p>
+            Development iteration speed is a core driver of quality. The crate DAG minimizes recompilation blast radius
+            so per-crate <code>check</code>/<code>clippy</code>/<code>test</code> finishes in ~1–3 seconds, while heavy
+            verification (72-ELF audit, 33-VM QEMU matrix, 1M-seed Swarm DST, Dudect/ctgrind) runs cleanly in tiered gates.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>7. TigerStyle High Assertion Density (Always On)</h3>
+          <p>
+            Every non-trivial function asserts its internal preconditions, postconditions, and state invariants via
+            <code>rcore_sys::invariant!</code>—<strong>always active in production builds</strong> (never stripped like
+            <code>debug_assert!</code>), while strictly returning typed <code>Result::Err</code> on invalid user input,
+            network/disk faults, or capacity limits.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="comparison">
+      <h2>3. Cross-Language Standard Library Benchmark</h2>
+      <p>
+        We synthesize the strongest ideas from ecosystems celebrated for their standard libraries while stripping away
+        implicit allocations, global state, reflection, and legacy traps:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 14%;">Domain</th>
+            <th style="width: 16%;">Go <code>std</code></th>
+            <th style="width: 17%;">Zig <code>std</code></th>
+            <th style="width: 15%;">Odin / Python / .NET</th>
+            <th style="width: 16%;">Rust (<code>std</code> + ecosystem)</th>
+            <th style="width: 22%;"><code>rcore</code> Synthesis</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Strings &amp; Encodings</strong></td>
+            <td><code>strings</code>, <code>bytes</code>, <code>unicode/utf8</code>, <code>strconv</code></td>
+            <td><code>std.mem</code>, <code>std.unicode</code>, <code>std.fmt</code></td>
+            <td>Python <code>str</code>, .NET UTF-16/Latin-1</td>
+            <td><code>memchr</code>, <code>ryu</code>, <code>fast-float</code>, <code>encoding_rs</code></td>
+            <td><code>rcore-text</code>: Go <code>strings</code> toolkit, UTF-8/16/32/Latin-1/Win1252, SIMD search, Ryu/Eisel-Lemire, <code>SourceSpan</code>, RE2 regex.</td>
+          </tr>
+          <tr>
+            <td><strong>Collections</strong></td>
+            <td><code>container/heap</code>, <code>ring</code></td>
+            <td><code>BoundedArray</code>, <code>ArrayHashMap</code>, <code>PriorityQueue</code>, <code>MultiArrayList</code></td>
+            <td>Odin <code>lru</code>, <code>small_array</code></td>
+            <td><code>BTreeMap</code>, <code>indexmap</code>, <code>arrayvec</code>, <code>lasso</code></td>
+            <td><code>rcore-collections</code>: <code>InlineVec</code>, <code>BTreeMap</code>, <code>DaryHeap</code>, <code>OrderedTable</code>, <code>LruCache</code>, <code>StringInterner</code>, Bloom/Xor/HLL/Radix/CSR.</td>
+          </tr>
+          <tr>
+            <td><strong>Formats</strong></td>
+            <td><code>encoding/{json,csv,hex,base64,binary}</code></td>
+            <td><code>std.json</code> (stream+arena), <code>std.base64</code>, <code>std.leb128</code></td>
+            <td>Odin <code>cbor</code>/<code>csv</code>, Python <code>tomllib</code></td>
+            <td><code>serde</code>, <code>serde_json</code>, <code>toml</code>, <code>ciborium</code></td>
+            <td><code>rcore-encoding</code>: Hex/Base64/Base32/Base58/Percent/Varint + uniform A+B+C JSON, TOML, strict YAML 1.2, CBOR, CSV.</td>
+          </tr>
+          <tr>
+            <td><strong>Hash &amp; Crypto</strong></td>
+            <td><code>hash/crc32</code>, <code>crypto/*</code>, <code>crypto/tls</code></td>
+            <td><code>std.hash</code>, <code>std.crypto</code> (BLAKE3, X25519, Ed25519, TLS 1.3)</td>
+            <td>Odin <code>core:crypto</code></td>
+            <td><code>crc32fast</code>, <code>blake3</code>, <code>rustls</code>, <code>subtle</code></td>
+            <td><code>rcore-hash</code> + <code>rcore-crypto</code> + <code>rcore-tls</code>: 0 external deps, HW-dispatched, constant-time verified, 100% simulatable.</td>
+          </tr>
+          <tr>
+            <td><strong>Math &amp; GUI</strong></td>
+            <td><code>math</code>, <code>math/big</code></td>
+            <td><code>std.math</code> (pure libm)</td>
+            <td>Odin <code>linalg</code>, .NET <code>Decimal</code></td>
+            <td><code>libm</code>, <code>glam</code>, <code>rust_decimal</code></td>
+            <td><code>rcore-math</code>: pure <code>no_std</code> libm, <code>U256</code>/<code>U512</code>, <code>Decimal</code>, GUI <code>Vec2..4</code>/<code>Mat3..4</code>/<code>Rect</code>/<code>Color</code>, <code>pdqsort</code>/radix/Merkle.</td>
+          </tr>
+          <tr>
+            <td><strong>Net &amp; Web</strong></td>
+            <td><code>net/http</code> (ServeMux), <code>net/url</code>, pure-Go DNS</td>
+            <td><code>std.http</code>, <code>std.Uri</code></td>
+            <td>Odin DNS wire</td>
+            <td><code>hyper</code>, <code>httparse</code>, <code>url</code>, <code>hickory-dns</code></td>
+            <td><code>rcore-http</code> (HTTP/1.1 + RadixRouter + SSE + WS + ConnPool), <code>rcore-dns</code>, <code>rcore-tls</code>—all runnable in <code>rcore-sim</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Storage, Debug &amp; Ops</strong></td>
+            <td><code>compress/gzip</code>, <code>archive/tar</code>, <code>log/slog</code></td>
+            <td><code>std.compress/{flate,zstd}</code>, <code>std.tar</code></td>
+            <td>Abseil/Folly telemetry &amp; rate limiting</td>
+            <td><code>lz4_flex</code>, <code>hdrhistogram</code>, <code>governor</code></td>
+            <td><code>rcore-compress</code>, <code>rcore-storage</code> (WAL), <code>rcore-debug</code> (hexdump/diff/ELF), <code>rcore-metrics</code> (<code>HdrHist</code>), <code>rcore-resilience</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="dag">
+      <h2>4. Strict Dependency Order (Inner-Most Core &rarr; Outward Rings)</h2>
+      <p>
+        Every crate belongs to exactly one dependency ring. <strong>Crates in Ring <em>N</em> may ONLY depend on crates in
+        Rings <code>0..N</code></strong>—never sideways within a ring unless strictly acyclic, and never upward. Implementing
+        inner rings first ensures every outer crate reuses battle-tested primitives and compiles in parallel.
+      </p>
+
+      <div class="svg-diagram">
+        <svg viewBox="0 0 1020 590" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="rcore multi-crate workspace dependency rings">
+          <defs>
+            <style>
+              .r-core { fill: rgba(63, 185, 80, 0.12); stroke: #3fb950; stroke-width: 1.5; rx: 8; }
+              .r-mid  { fill: rgba(88, 166, 255, 0.12); stroke: #58a6ff; stroke-width: 1.5; rx: 8; }
+              .r-rt   { fill: rgba(210, 153, 34, 0.13); stroke: #d29922; stroke-width: 1.6; rx: 8; }
+              .r-hi   { fill: rgba(188, 140, 255, 0.13); stroke: #bc8cff; stroke-width: 1.6; rx: 8; }
+              .r-fac  { fill: rgba(57, 197, 207, 0.12); stroke: #39c5cf; stroke-width: 1.6; stroke-dasharray: 5 3; rx: 8; }
+              .t-ring { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #9198a1; }
+              .t-name { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e6edf3; }
+              .t-sub  { font: 11px ui-sans-serif, -apple-system, sans-serif; fill: #9198a1; }
+              @media (prefers-color-scheme: light) {
+                .t-name { fill: #0f172a; }
+                .t-sub  { fill: #475569; }
+                .t-ring { fill: #64748b; }
+              }
+            </style>
+          </defs>
+
+          <!-- Ring 7: Facade & Flagship Apps -->
+          <rect class="r-fac" x="18" y="14" width="984" height="54"/>
+          <text class="t-ring" x="32" y="34">RING 7 · FACADE &amp; DOGFOOD</text>
+          <text class="t-name" x="250" y="35">rcore (feature-gated umbrella re-export)   ·   rcore-flagship (WAL + HTTP/RRPC ref workloads)   ·   rcore-sim-cli</text>
+          <text class="t-sub" x="250" y="53">Zero duplicated parsers or checksums — dogfoods rcore-http, rcore-hash, rcore-storage, rcore-encoding, rcore-runtime, rcore-sim</text>
+
+          <!-- Ring 6: High-Level Protocols & Storage -->
+          <rect class="r-hi" x="18" y="80" width="984" height="62"/>
+          <text class="t-ring" x="32" y="100">RING 6 · PROTOCOLS &amp; SIM</text>
+          <text class="t-name" x="250" y="101">rcore-http (HTTP/1.1, Router, SSE, WS, ConnPool)  ·  rcore-dns  ·  rcore-tls (TLS 1.3)  ·  rcore-storage (WAL)  ·  rcore-sim</text>
+          <text class="t-sub" x="250" y="121">All async protocols run identically on LinuxUring and rcore-sim (deterministic fault injection, 1B TCP splits, crash recovery)</text>
+
+          <!-- Ring 5: Completion I/O & Async Runtime -->
+          <rect class="r-rt" x="18" y="154" width="984" height="62"/>
+          <text class="t-ring" x="32" y="174">RING 5 · COMPLETION RT</text>
+          <text class="t-name" x="250" y="175">rcore-io (IoPool, IoBuf, InFlightTable, BufStream/FrameCodec, signal, process)   &rarr;   rcore-runtime (Executor, Sharded, sync, thread, trace)</text>
+          <text class="t-sub" x="250" y="195">Completion seam separating OS drivers (io_uring, clone3, futex) from pure application/protocol code</text>
+
+          <!-- Ring 4: Pure Domain, Codecs, Crypto, Compression & CLI -->
+          <rect class="r-rt" x="18" y="228" width="984" height="66"/>
+          <text class="t-ring" x="32" y="248">RING 4 · PURE STDLIB</text>
+          <text class="t-name" x="250" y="249">rcore-encoding (hex/b64/varint/json/toml/yaml/cbor/csv)  ·  rcore-crypto  ·  rcore-compress (lz4/deflate/zstd/tar)</text>
+          <text class="t-name" x="250" y="268">rcore-net (IP/CIDR/Uri/LPM/DNS-wire)  ·  rcore-path  ·  rcore-cli (ArgParser/ANSI/Tables/semver)  ·  rcore-debug (hexdump/diff/ELF)</text>
+          <text class="t-sub" x="250" y="284">100% OS-independent · Zero syscalls · Compiles in parallel across all CPU cores</text>
+
+          <!-- Ring 3: Time, Rand, Hash, Text, Metrics & Resilience -->
+          <rect class="r-mid" x="18" y="306" width="984" height="66"/>
+          <text class="t-ring" x="32" y="326">RING 3 · CORE SERVICES</text>
+          <text class="t-name" x="250" y="327">rcore-text (Go strings, UTF-8/16/32/Latin1, SIMD memmem, Ryu/Eisel-Lemire, SourceSpan, glob/regex)</text>
+          <text class="t-name" x="250" y="346">rcore-hash (CRC32C/XXH3/SipHash/ConsistentHash)  ·  rcore-time (civil/RFC3339/HLC)  ·  rcore-rand (+Uuid/Ulid)  ·  rcore-ops (metrics/resilience)</text>
+          <text class="t-sub" x="250" y="362">Shared pure engines consumed by Ring 4–6 formats, protocols, and runtimes</text>
+
+          <!-- Ring 2: Collections, Bytes & Pure Math/Algo -->
+          <rect class="r-mid" x="18" y="384" width="984" height="62"/>
+          <text class="t-ring" x="32" y="404">RING 2 · DATA &amp; MATH</text>
+          <text class="t-name" x="250" y="405">rcore-collections (Fixed/InlineVec, RingBuf, BitSet, SlotMap, Fixed/OrderedTable, DaryHeap, BTree, LRU, Interner, Bloom/HLL/Radix/CSR)</text>
+          <text class="t-name" x="250" y="424">rcore-bytes (ByteBuf, ByteReader, FixedStr, InlineStr, BitReader/Writer, Delta/RLE)   ·   rcore-math (libm, U256, Decimal, GUI Geom/Color, algo)</text>
+
+          <!-- Ring 1: Pre-Faulted Static Memory -->
+          <rect class="r-core" x="18" y="458" width="984" height="52"/>
+          <text class="t-ring" x="32" y="478">RING 1 · MEMORY</text>
+          <text class="t-name" x="250" y="479">rcore-alloc (MemoryMap, GuardPolicy, HugePage, Arena, Scratch, Pool, Lease, Align, Zeroable)</text>
+          <text class="t-sub" x="250" y="497">Up-front pre-faulted allocation substrate — zero global allocator, zero page faults in steady state</text>
+
+          <!-- Ring 0: Freestanding OS/CPU Substrate -->
+          <rect class="r-core" x="18" y="522" width="984" height="54"/>
+          <text class="t-ring" x="32" y="542">RING 0 · SUBSTRATE</text>
+          <text class="t-name" x="250" y="543">rcore-sys (_start, raw syscalls x86_64/aarch64, SIMD mem, ProcessArgs, runtime CpuFeatures, vdso, clone3, futex, uring, topology)</text>
+          <text class="t-sub" x="250" y="562">Freestanding #![no_std] / #![no_main] entry &amp; hardware feature detection (CPUID + AT_HWCAP)</text>
+        </svg>
+      </div>
+
+      <h3>Rough Build Order Rationale (Inner-Most First &rarr; Fast Vertical Slice)</h3>
+      <ol>
+        <li><strong>Rings 0–1 first (<code>rcore-sys</code> + <code>rcore-alloc</code>):</strong> Extract existing low-level modules and add <code>CpuFeatures</code> (CPUID + <code>AT_HWCAP</code>) so every higher crate has a single canonical way to dispatch hardware instructions.</li>
+        <li><strong>Ring 2 next (<code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-math</code>):</strong> Add <code>InlineVec</code>/<code>InlineStr</code> and <code>BitReader</code>/<code>BitWriter</code> early so Ring 3–6 APIs use owned inline keys/strings from day one instead of refactoring later.</li>
+        <li><strong>Ring 3 core engines (<code>rcore-hash</code>, <code>rcore-text</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-ops</code>):</strong> Build SIMD text search, float codecs (Ryu/Eisel-Lemire), string encoding conversions, <code>SourceSpan</code> diagnostics, CRC32C/XXH3/SipHash, RFC 3339/HTTP-Date, and UUID/ULID—every Ring 4 format and protocol depends on these.</li>
+        <li><strong>Ring 4–6 HTTP Server Vertical Slice early:</strong> Once Rings 0–3 core pieces exist, immediately deliver <code>rcore-encoding</code> (hex/base64/percent/JSON), <code>rcore-net</code> (<code>Uri</code>), <code>rcore-io</code> (<code>BufStream</code>), <code>rcore-runtime</code>, and <code>rcore-http</code>—and dogfood it in <code>flagship</code>!</li>
+        <li><strong>Fill out Rings 2–6 breadth in parallel waves:</strong> Remaining collections (<code>BTreeMap</code>, <code>LruCache</code>, <code>BloomFilter</code>, etc.), formats (<code>toml</code>, <code>yaml</code>, <code>cbor</code>, <code>csv</code>, <code>regex</code>), compression (<code>lz4</code>, <code>deflate</code>/<code>gzip</code>, <code>zstd</code>, <code>tar</code>), <code>rcore-crypto</code>, <code>rcore-dns</code>, <code>rcore-tls</code>, <code>rcore-storage</code>, <code>rcore-debug</code>, and GUI math/color.</li>
+      </ol>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="crates">
+      <h2>5. Full Workspace Crate Specifications</h2>
+      <p>
+        Filter the workspace crates by dependency ring to inspect responsibilities, direct dependencies, and status:
+      </p>
+
+      <div class="filter-bar" aria-label="Filter crates by ring">
+        <span style="font-size: 0.82rem; color: var(--text-muted); margin-right: 0.25rem;">Filter by ring:</span>
+        <button class="filter-btn active" data-ring-filter="all" type="button">All Crates</button>
+        <button class="filter-btn" data-ring-filter="r0-1" type="button">Rings 0–1 · Substrate</button>
+        <button class="filter-btn" data-ring-filter="r2-3" type="button">Rings 2–3 · Data, Text &amp; Services</button>
+        <button class="filter-btn" data-ring-filter="r4-5" type="button">Rings 4–5 · Codecs, Crypto &amp; RT</button>
+        <button class="filter-btn" data-ring-filter="r6-7" type="button">Rings 6–7 · Protocols, Sim &amp; Facade</button>
+      </div>
+
+      <div class="crate-grid">
+        <!-- RING 0 -->
+        <article class="crate-card" data-ring="r0">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-sys</h3>
+            <div class="crate-badges"><span class="badge badge-done">RING 0</span><span class="badge badge-next">REFACTOR + CPU</span></div>
+          </div>
+          <p class="crate-desc">
+            Freestanding <code>_start</code> &amp; <code>entry!</code>, Linux syscalls (<code>x86_64</code>/<code>aarch64</code>),
+            SIMD <code>mem</code> routines, <code>ProcessArgs</code> (<code>argv</code>/<code>envp</code>/<code>auxv</code>),
+            vDSO clock, <code>clone3</code>, <code>futex</code>/<code>futex_waitv</code>, <code>io_uring</code> raw ABI,
+            <code>TopologyMap</code>, <strong>NEW: <code>cpu::CpuFeatures</code></strong> (startup-cached <code>CPUID</code>
+            + <code>AT_HWCAP</code>/<code>AT_HWCAP2</code> runtime dispatch), and <strong>NEW: <code>invariant!</code></strong>
+            (always-on production assertions with <code>#[cold] #[inline(never)]</code> trap path).
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> none (<code>core</code> only)</span><span><strong>Unsafe:</strong> Isolated &amp; Miri/QEMU audited</span></div>
+        </article>
+
+        <!-- RING 1 -->
+        <article class="crate-card" data-ring="r1">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-alloc</h3>
+            <div class="crate-badges"><span class="badge badge-done">RING 1</span><span class="badge badge-next">REFACTOR</span></div>
+          </div>
+          <p class="crate-desc">
+            Up-front pre-faulted <code>MemoryMap</code> (guard pages, THP/HugeTLB, <code>MADV_POPULATE_WRITE</code>,
+            <code>mlock</code>), permanent <code>Arena</code> + sub-arena <code>split</code> + virgin-zero tracking,
+            scoped <code>Scratch</code>, batch <code>Pool&lt;T&gt;</code> &amp; niche-optimized <code>Lease</code>,
+            <code>Align</code>, <code>Zeroable</code>, <code>AllocError</code>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code></span><span><strong>Tests:</strong> Miri SB+TB, 0 page faults</span></div>
+        </article>
+
+        <!-- RING 2 -->
+        <article class="crate-card" data-ring="r2">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-bytes</h3>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-next">REFACTOR + EXPAND</span></div>
+          </div>
+          <p class="crate-desc">
+            Existing <code>ByteBuf</code>, <code>ByteReader</code>, <code>FixedStr</code> +
+            <strong>NEW:</strong> owned stack-value <strong><code>InlineStr&lt;N&gt;</code></strong>,
+            arbitrary 1..=64-bit <strong><code>BitReader</code> / <code>BitWriter</code></strong> (LSB/MSB),
+            and columnar integer codecs (<strong>Delta, BitPack, RLE</strong>) for storage &amp; compression.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code></span><span><strong>Focus:</strong> Wire/bit/UTF-8 primitives</span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r2">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-collections</h3>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-next">REFACTOR + EXPAND</span></div>
+          </div>
+          <p class="crate-desc">
+            Existing <code>FixedVec</code>, <code>RingBuf</code>, <code>BitSet</code>, <code>SlotMap</code>, <code>FixedTable</code> +
+            <strong>NEW:</strong> <code>InlineVec&lt;T, N&gt;</code>, <code>FixedSet</code>, <code>OrderedTable</code> (insertion-ordered),
+            <code>DaryHeap</code> (4-ary), <code>BTreeMap</code>/<code>BTreeSet</code> (32-bit index nodes), <code>LruCache</code>/<code>S3FifoCache</code>,
+            <code>StringInterner</code>/<code>Sym</code>, <code>BloomFilter</code>/<code>XorFilter</code>, <code>HyperLogLog</code>,
+            <code>CountMinSketch</code>, <code>SmallBitSet</code>, <code>EnumSet</code>/<code>EnumMap</code>, <code>RadixTree</code>,
+            <code>CsrGraph</code>, and index-based <code>IntrusiveList</code>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code></span><span><strong>Safety:</strong> Bounded, deterministic, 0 OOM aborts</span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r2">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-math</h3>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-plan">NEW</span></div>
+          </div>
+          <p class="crate-desc">
+            Pure <code>#![no_std]</code> bit-reproducible IEEE-754 <strong><code>libm</code></strong> (<code>sqrt</code>, <code>ln</code>,
+            <code>log2</code>, <code>exp</code>, <code>pow</code>, <code>sin</code>, <code>cos</code>, <code>atan2</code>, <code>floor</code>/<code>ceil</code>/<code>round</code>),
+            fixed-width <strong><code>U256</code>/<code>U512</code></strong>, exact 128-bit <strong><code>Decimal</code></strong>,
+            GUI <strong>2D/3D Geometry &amp; Linear Algebra</strong> (<code>Vec2..4</code>, <code>Mat3..4</code>, <code>Point</code>,
+            <code>Size</code>, <code>Rect</code>, <code>Insets</code>, <code>Transform2D</code>), <strong><code>Color</code></strong>
+            (<code>Rgba8</code>, <code>LinearRgba</code>, <code>Hsl</code>/<code>Oklab</code>, sRGB, blend, <code>#RRGGBB</code>),
+            and <strong><code>algo</code></strong> (<code>pdqsort</code>, scratch stable sort, radix sort, <code>quickselect</code>, topological sort).
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code></span><span><strong>OS Coupling:</strong> 0% (pure math)</span></div>
+        </article>
+
+        <!-- RING 3 -->
+        <article class="crate-card" data-ring="r3">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-hash</h3>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-next">NEW · M2</span></div>
+          </div>
+          <p class="crate-desc">
+            Standard non-cryptographic checksums &amp; hashes with runtime <code>CpuFeatures</code> dispatch + portable fallback:
+            <strong><code>Crc32c</code></strong> (Castagnoli: SSE4.2 / ARMv8-CRC / slicing-by-8), <strong><code>Crc32</code></strong>
+            (IEEE), <strong><code>XxHash3</code></strong> (64/128-bit: AVX2/SSE2/NEON), <strong><code>SipHash13</code>/<code>24</code></strong>
+            (HashDoS-safe <code>BuildHasher</code>), and deterministic consistent hashing (<strong><code>JumpHash</code>, <code>Maglev</code>, <code>Rendezvous</code></strong>).
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code></span><span><strong>Replaces:</strong> ad-hoc <code>checksum64</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r3">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-text</h3>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-next">NEW · M2</span></div>
+          </div>
+          <p class="crate-desc">
+            Go <code>strings</code>-class zero-alloc utilities (<code>split*</code>, <code>lines</code>, <code>fields</code>, <code>trim*</code>,
+            <code>replace</code>, <code>join</code>, <code>escape</code>/<code>unescape</code>, UTF-8-safe <code>truncate_char_boundary</code>);
+            <strong>encoding conversions</strong> (UTF-8 &harr; UTF-16 LE/BE strict+WTF-8, UTF-32, Latin-1/Win-1252 SIMD, lossy UTF-8, BOM/CRLF,
+            compact <code>char_width</code>); SIMD <code>memchr2/3</code> &amp; <code>memmem</code>; exact float codecs
+            (<strong>Ryu/Dragonbox</strong> &amp; <strong>Eisel-Lemire</strong>); human units (<code>ByteSize</code>, pretty <code>Duration</code>);
+            shared <strong><code>SourceSpan</code></strong> diagnostic formatter; plus <strong><code>glob</code></strong> &amp; Arena-backed
+            linear-time <strong>Thompson NFA/DFA <code>regex</code></strong>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code></span><span><strong>Guarantee:</strong> Zero ReDoS, 0 heap</span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r3">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-time</h3>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-next">REFACTOR + CIVIL</span></div>
+          </div>
+          <p class="crate-desc">
+            Existing <code>Duration</code>, <code>Instant</code>, <code>Deadline</code>, <code>UnixTimestamp</code>, <code>Clock</code>
+            (<code>OsClock</code>/<code>ManualClock</code>), <code>TimerWheel</code> +
+            <strong>NEW:</strong> O(1) Hinnant <strong><code>civil</code></strong> calendar (<code>Date</code>, <code>TimeOfDay</code>,
+            <code>DateTime</code>, <code>UtcOffset</code>), zero-alloc <strong>RFC 3339 / ISO 8601</strong> &amp; <strong>RFC 9110 HTTP-Date</strong>
+            codecs, pure caller-buffer TZif v2/v3 parser, and <strong><code>Hlc</code></strong> (Hybrid Logical Clock) / Lamport clock.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-bytes</code></span><span><strong>Determinism:</strong> Explicit <code>Clock</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r3">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-rand</h3>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-next">REFACTOR + ID</span></div>
+          </div>
+          <p class="crate-desc">
+            Existing explicit <code>Seed</code>, <code>Rng</code> (Xoshiro256++), <code>ChaCha8Rng</code> (SIMD), <code>Zipf</code>,
+            <code>swarm_weights</code> + <strong>NEW:</strong> <code>id</code> module with <strong><code>Uuid</code></strong> (v4, v5, v7)
+            and <strong><code>Ulid</code></strong> constructed strictly from explicit <code>(&amp;Clock, &amp;mut Rng)</code>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-math</code></span><span><strong>Determinism:</strong> 100% seed-replayable</span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r3">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-ops</h3>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-plan">NEW</span></div>
+          </div>
+          <p class="crate-desc">
+            Observability &amp; reliability primitives: fixed-memory sub-bucketed <strong><code>HdrHist</code></strong> (mergeable across
+            shards, exact p50/p95/p99/p99.9), <code>Counter</code>, <code>Gauge</code>, <code>Ewma</code>, OpenMetrics/Prometheus
+            text formatter into <code>ByteBuf</code>; plus deterministic <strong><code>Gcra</code> / <code>TokenBucket</code></strong> rate
+            limiters (explicit <code>Instant</code>), jittered <strong><code>Backoff</code></strong> (explicit <code>Rng</code>), and
+            <strong><code>CircuitBreaker</code></strong>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code></span><span><strong>Zero ambient timers</strong></span></div>
+        </article>
+
+        <!-- RING 4 -->
+        <article class="crate-card" data-ring="r4">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-encoding</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-next">NEW · M2/M3</span></div>
+          </div>
+          <p class="crate-desc">
+            SIMD/batch binary-to-text &amp; wire codecs (<strong>Hex, Base64 Std/URL/NoPad, Base32/Crockford, Base58/Base62, Percent, LEB128/ZigZag/PrefixVarint</strong>)
+            plus unified <strong>A + B + C</strong> structured codecs (streaming pull-parser/writer + Arena DOM + tiny <code>macro_rules!</code>):
+            <strong>JSON (RFC 8259)</strong>, <strong>TOML</strong>, <strong>YAML 1.2 Core Schema</strong> (bounded depth &amp; alias limits,
+            zero YAML 1.1 footguns), <strong>CBOR (RFC 8949)</strong>, and <strong>CSV (RFC 4180)</strong>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-text</code></span><span><strong>Errors:</strong> Rich <code>SourceSpan</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r4">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-compress</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-plan">NEW</span></div>
+          </div>
+          <p class="crate-desc">
+            Caller-workspace zero-allocation compression &amp; archives: <strong>LZ4</strong> (block + frame),
+            <strong>Deflate / Gzip / Zlib</strong> (RFC 1950–1952), <strong>Zstd</strong> (RFC 8878), and streaming path-safe
+            <strong>USTAR/PAX <code>tar</code></strong> (validated via <code>rcore-path</code> to reject traversal).
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-hash</code>, <code>rcore-path</code></span><span><strong>Workspace:</strong> Caller <code>Scratch</code>/<code>IoBuf</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r4">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-crypto</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-warn">100% IN-HOUSE</span></div>
+          </div>
+          <p class="crate-desc">
+            Zero-dependency modern constant-time cryptography: <strong><code>subtle</code></strong> (<code>Choice</code>, <code>ct_eq</code>,
+            <code>ct_select</code>, asm barriers) &amp; <strong><code>Secret&lt;T&gt;</code></strong> (volatile zeroize);
+            <strong>BLAKE3</strong> (+ <code>MerkleTree</code>), <strong>SHA-256/512</strong>, <strong>HMAC</strong>, <strong>HKDF</strong>;
+            in-place <strong>(X)ChaCha20-Poly1305</strong> &amp; <strong>AES-256-GCM</strong> (fixsliced soft + AES-NI/ARMv8 HW);
+            <strong>X25519</strong>, <strong>Ed25519</strong>, <strong>Argon2id</strong>; plus verification-only <strong>ECDSA-P256</strong>
+            &amp; <strong>RSA-PSS/PKCS1v15</strong> and minimal <strong>ASN.1 DER</strong> for X.509/TLS.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-rand</code>, <code>rcore-math</code></span><span><strong>5-Gate Crypto Audit</strong></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r4">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-net</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-next">REFACTOR + URI</span></div>
+          </div>
+          <p class="crate-desc">
+            Pure data-plane networking (zero syscalls): existing <code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>SocketAddr</code>,
+            <code>IpNet</code> CIDR, raw <code>sockaddr</code> + <strong>NEW:</strong> RFC 3986 <strong><code>Uri</code></strong> &amp;
+            <code>QueryIter</code>, <strong>IP Prefix Trie</strong> (longest-prefix match), RFC 1035 <strong>DNS wire codec</strong>,
+            and pure caller-buffer <code>/etc/hosts</code> &amp; <code>/etc/resolv.conf</code> parsers.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-encoding</code></span><span><strong>OS Coupling:</strong> 0%</span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r4">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-path</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-next">REFACTOR</span></div>
+          </div>
+          <p class="crate-desc">
+            Existing zero-alloc NUL-free <code>FilePath</code>, <code>PathSlice</code>, inline-NUL-terminated <code>PathBuf</code>,
+            component normalization, and capability FS flags (<code>DirFd</code>, <code>OpenHow</code>, <code>RESOLVE_BENEATH</code> default).
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code></span><span><strong>Safety:</strong> <code>#![forbid(unsafe_code)]</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r4">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-debug</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-plan">NEW</span></div>
+          </div>
+          <p class="crate-desc">
+            Debugger &amp; diagnostic toolkit: canonical <code>xxd</code>-style <strong>Hexdump</strong> &amp; annotated byte-diff
+            formatters, Scratch-backed <strong>Myers / Patience diff</strong> over slices &amp; text lines, and zero-copy
+            <strong><code>Elf64View</code></strong> (sections, program headers, symbols, DWARF LEB128/line helpers).
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-text</code>, <code>rcore-encoding</code></span><span><strong>Zero heap</strong></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r4">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-cli</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-next">REFACTOR + TUI</span></div>
+          </div>
+          <p class="crate-desc">
+            Existing zero-alloc table-driven <code>ArgParser</code> &amp; <code>FlagSpec</code> +
+            <strong>NEW:</strong> <strong><code>SemVer</code> 2.0</strong>, layered config binder (CLI + <code>Envs</code> + TOML/YAML),
+            <strong>ANSI / TrueColor escape writer</strong>, and aligned <strong>Table / Progress / Sparkline</strong> renderers into <code>ByteBuf</code>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-text</code>, <code>rcore-encoding</code></span></div>
+        </article>
+
+        <!-- RING 5 -->
+        <article class="crate-card" data-ring="r5">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-io</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 5</span><span class="badge badge-next">REFACTOR + STREAM</span></div>
+          </div>
+          <p class="crate-desc">
+            Existing <code>IoPool</code>, <code>IoBuf</code>, <code>ForeignIoBuf</code>, <code>InFlightTable</code> (Zombie DMA safety),
+            <code>DirCap</code>, <code>FileCap</code>, <code>TcpConn</code>, <code>TcpListenerCap</code>, <code>UdpSock</code>,
+            <code>SignalCap</code>, <code>ChildProcess</code> + <strong>NEW:</strong> <strong><code>BufStream</code> &amp; <code>FrameCodec</code></strong>
+            (delimited lines, <code>read_exact</code>, length-prefixed framing over <code>Lease</code>-owned <code>IoBuf</code>s).
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-collections</code>, <code>rcore-bytes</code>, <code>rcore-net</code>, <code>rcore-path</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r5">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-runtime</h3>
+            <div class="crate-badges"><span class="badge badge-next">RING 5</span><span class="badge badge-next">REFACTOR (WAS rt)</span></div>
+          </div>
+          <p class="crate-desc">
+            Renamed from <code>rt</code>: <code>ShardExecutor</code>, <code>ShardCtx</code>, <code>SchedGroup</code> QoS,
+            <code>TaskScope</code>, <code>UringReactor</code>, <code>DiskIoScheduler</code>, <code>ShardedRuntime</code>,
+            <code>__RCORE_DEBUG_ROOT</code>, shard-local <code>sync</code> + <code>SmpMesh</code>, <code>thread</code> (<code>clone3</code>),
+            and structured <code>trace</code> + <strong>NEW: <code>slog</code>-style JSON/console log formatters</strong>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-collections</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-io</code>, <code>rcore-ops</code></span></div>
+        </article>
+
+        <!-- RING 6 -->
+        <article class="crate-card" data-ring="r6">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-http</h3>
+            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-next">NEW · M2 FIRST SLICE</span></div>
+          </div>
+          <p class="crate-desc">
+            Strict RFC 9110/9112 sans-I/O state machine + async <code>TcpConn</code> server &amp; keep-alive client (rejects
+            request smuggling / ambiguous CL+TE by construction), chunked transfer encoding, Arena-backed
+            <strong><code>RadixRouter</code></strong> (<code>/users/:id/*rest</code>), <strong><code>Cookie</code></strong>,
+            <strong><code>MediaType</code></strong> / <code>multipart</code> / form codecs, <strong><code>Range</code>/<code>ETag</code></strong>,
+            <strong>Server-Sent Events (SSE)</strong>, bounded <strong><code>ConnPool</code></strong>, and RFC 6455 <strong>WebSocket</strong>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-io</code>, <code>rcore-runtime</code>, <code>rcore-net</code>, <code>rcore-time</code>, <code>rcore-text</code>, <code>rcore-encoding</code></span><span><strong>Sim-ready</strong></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r6">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-dns</h3>
+            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-plan">NEW</span></div>
+          </div>
+          <p class="crate-desc">
+            Async zero-allocation DNS stub resolver built over <code>rcore-io::UdpSock</code> (with TCP fallback on TC bit),
+            <code>rcore-net::dns</code> wire codecs, explicit <code>Clock</code> timeouts/TTLs, explicit <code>Rng</code> TXIDs,
+            and bounded <code>LruCache</code>—100% simulatable under <code>rcore-sim</code>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-collections</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-net</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r6">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-tls</h3>
+            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-warn">100% IN-HOUSE</span></div>
+          </div>
+          <p class="crate-desc">
+            Pure-Rust sans-I/O &amp; async <strong>TLS 1.3 (RFC 8446)</strong> client/server + strict minimal X.509/ASN.1 DER
+            chain verifier built over <code>rcore-crypto</code> and <code>IoBuf</code> slices. Supports internal Ed25519 mTLS and
+            public-CA ECDSA-P256/RSA verification; deterministically fault-tested under <code>rcore-sim</code>.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-crypto</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r6">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-storage</h3>
+            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-plan">NEW</span></div>
+          </div>
+          <p class="crate-desc">
+            Reusable sector-aligned, CRC32C-checksummed, hash-chained, torn-write-safe <strong><code>RecordLog</code> / <code>Wal</code></strong>
+            and atomic checkpointing primitives (generalizing <code>flagship</code>'s storage engine for any database or consensus service).
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-hash</code>, <code>rcore-path</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r6">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-sim</h3>
+            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-next">REFACTOR</span></div>
+          </div>
+          <p class="crate-desc">
+            Single-seeded deterministic simulation engine: <code>SimEngine</code>, <code>SimNet</code>, <code>SimStorage</code>,
+            <code>SimSmp</code>, <code>SimIpc</code>, <code>SwarmRunner</code>, shrinker, and <code>rcore_sim</code> CLI.
+            Isolated as its own crate so production binaries don't even compile simulation code unless requested.
+          </p>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-collections</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-io</code>, <code>rcore-runtime</code>, <code>rcore-cli</code></span></div>
+        </article>
+
+        <!-- RING 7 -->
+        <article class="crate-card" data-ring="r7">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore (Umbrella Facade)</h3>
+            <div class="crate-badges"><span class="badge badge-purple">RING 7</span><span class="badge badge-next">FACADE</span></div>
+          </div>
+          <p class="crate-desc">
+            Thin zero-code facade re-exporting workspace crates behind ergonomic Cargo features
+            (<code>default = ["runtime", "collections", "bytes", "time", "rand", "net", "path"]</code>; opt-in
+            <code>http</code>, <code>encoding</code>, <code>text</code>, <code>hash</code>, <code>crypto</code>, <code>tls</code>,
+            <code>dns</code>, <code>compress</code>, <code>math</code>, <code>ops</code>, <code>debug</code>, <code>storage</code>,
+            <code>cli</code>, <code>sim</code>).
+          </p>
+          <div class="crate-meta"><span><strong>Usage:</strong> Depend on individual crates OR <code>rcore</code> features</span></div>
+        </article>
+
+        <article class="crate-card" data-ring="r7">
+          <div class="crate-head">
+            <h3 class="crate-title">crates/rcore-flagship</h3>
+            <div class="crate-badges"><span class="badge badge-purple">RING 7</span><span class="badge badge-next">E2E DOGFOOD</span></div>
+          </div>
+          <p class="crate-desc">
+            Refactored replicated WAL + multi-core <code>ShardedRuntime</code> HTTP/RRPC reference service and 1,000,000-seed
+            Swarm DST gauntlet—dogfooding <code>rcore-http</code>, <code>rcore-hash</code>, <code>rcore-storage</code>,
+            <code>rcore-encoding</code>, <code>rcore-runtime</code>, and <code>rcore-sim</code> with zero hand-rolled duplicates.
+          </p>
+          <div class="crate-meta"><span><strong>Role:</strong> Continuous E2E consumer &amp; perf regression suite</span></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="codecs">
+      <h2>6. Unified Codec Pattern (A + B + C) Across JSON, TOML, YAML, CBOR &amp; CSV</h2>
+      <p>
+        Every structured format in <code>rcore-encoding</code> exposes the exact same three composable layers—zero proc-macros,
+        zero global allocations, and shared <code>SourceSpan</code> error reporting:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 16%;">Layer</th>
+            <th style="width: 28%;">Mechanism</th>
+            <th style="width: 28%;">Formats Covered</th>
+            <th style="width: 28%;">Memory &amp; Safety Invariant</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Layer A · Streaming</strong></td>
+            <td>Zero-copy pull-parser (<code>Scanner</code>/<code>Reader</code>) + structured <code>Writer</code> into <code>ByteBuf</code>/<code>IoBuf</code>.</td>
+            <td>JSON, TOML, YAML 1.2 Core, CBOR, CSV</td>
+            <td><code>O(depth)</code> bounded stack state (explicit <code>max_depth</code>); zero heap; handles multi-GB streams.</td>
+          </tr>
+          <tr>
+            <td><strong>Layer B · Arena DOM</strong></td>
+            <td>Thin <code>Value&lt;'a&gt;</code> tree parsed into caller-supplied <code>Arena</code> or scoped <code>Scratch</code>.</td>
+            <td>JSON, TOML, YAML 1.2 Core, CBOR</td>
+            <td>O(1) bulk free on <code>Scratch</code> drop; order-independent field lookups; strict alias/expansion caps on YAML.</td>
+          </tr>
+          <tr>
+            <td><strong>Layer C · <code>macro_rules!</code></strong></td>
+            <td>Tiny (~50 LOC) opt-in declarative macros (<code>codec_struct!</code> / format-specific wrappers) expanding straight into Layer A calls.</td>
+            <td>JSON, TOML, YAML, CBOR, CSV rows</td>
+            <td>Zero proc-macros (no <code>syn</code>/<code>quote</code>); zero vtables; hand-written Layer A escape hatch for complex/versioned types.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="callout callout-done">
+        <div class="callout-title">Empirical Measurement Gate for Layer C Macros</div>
+        When landing <code>rcore-encoding</code>, we explicitly benchmark and verify three metrics comparing hand-written Layer A,
+        Layer B DOM, and Layer C <code>macro_rules!</code> across representative 10-struct and 50-struct schemas:
+        (1) clean &amp; incremental compile time (<code>cargo check</code> / <code>cargo build --release</code>),
+        (2) <code>.text</code> code size via <code>llvm-size</code>, and (3) encode/decode throughput (MB/s) &amp; retired instructions under <code>microscope</code>.
+      </div>
+
+      <div class="callout">
+        <div class="callout-title">YAML Done Safely: Strict YAML 1.2 Core Schema</div>
+        YAML is notorious for YAML 1.1 implicit typing bugs (<code>NO</code> &rarr; <code>false</code>, sexagesimal numbers)
+        and billion-laughs anchor bombs. <code>rcore-encoding::yaml</code> implements strictly the <strong>YAML 1.2 Core Schema</strong>
+        with explicit <code>max_depth</code>, <code>max_anchors</code>, and <code>max_expanded_nodes</code> budgets—delivering
+        ergonomic config/manifest parsing with zero DoS vectors and zero hidden allocations.
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="crypto-bar">
+      <h2>7. In-House Cryptography Verification Bar (<code>rcore-crypto</code> &amp; <code>rcore-tls</code>)</h2>
+      <p>
+        Writing zero-dependency cryptography in-house removes 30+ transitive crates and lets every cipher operate natively on
+        <code>IoBuf</code>, <code>Arena</code>, <code>Secret&lt;T&gt;</code>, and deterministic <code>Rng</code>. To make it
+        production-trustworthy, <code>rcore-crypto</code> enforces a <strong>5-gate cryptographic verification bar</strong>:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 22%;">Crypto Gate</th>
+            <th style="width: 32%;">Tool / Method</th>
+            <th style="width: 46%;">What It Proves</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Official + Wycheproof Vectors</strong></td>
+            <td>NIST CAVP, RFC 8439/7748/8032/5869/9106, BLAKE3, Project Wycheproof</td>
+            <td>Exact spec compliance plus resistance to non-canonical Curve25519 points, small-order keys, malleable signatures, and GCM counter-wrap bugs.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Differential Oracle Fuzz</strong></td>
+            <td>Test-only harness vs. OpenSSL / Python <code>cryptography</code></td>
+            <td>Millions of randomized keys, nonces, AADs, chunk splits, and message lengths match battle-tested reference oracles bit-for-bit (0 runtime deps).</td>
+          </tr>
+          <tr>
+            <td><strong>3. Taint Constant-Time Audit</strong></td>
+            <td>Valgrind / <code>ctgrind</code> secret-memory tainting</td>
+            <td>Marks secret keys/plaintexts as undefined under Valgrind so <em>any</em> secret-dependent branch or secret-indexed memory load triggers an immediate failure.</td>
+          </tr>
+          <tr>
+            <td><strong>4. Statistical Timing &amp; ASM Audit</strong></td>
+            <td>Dudect (Welch's <em>t</em>-test) + <code>microscope</code> disassembly scan</td>
+            <td>Empirically verifies zero timing divergence on real x86_64/AArch64 silicon and proves LLVM kept <code>Choice</code> masks branchless (no accidental <code>je</code>/<code>b.eq</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>5. Miri + Zeroize + SimEngine</strong></td>
+            <td>Miri (SB+TB), stack/arena wipe checks, 1M-seed <code>rcore-sim</code> TLS faults</td>
+            <td>Zero UB, verified memory scrubbing on <code>Secret&lt;T&gt;</code> drop, and TLS 1.3 handshake/record resilience under packet loss, 1B splits, bit-flips, and clock skew.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="testing-perf">
+      <h2>8. Production Assertions, Testing Methodology &amp; <code>microscope</code> Performance Engineering</h2>
+      <p>
+        Assertions, adversarial testing, and microarchitectural profiling work together as one system.
+        High production assertion density turns every fuzz test, swarm run, and 1M-seed simulation into an immediate
+        invariant oracle—catching bugs at the exact instruction where an internal assumption breaks.
+      </p>
+
+      <h3>A. TigerStyle High Assertion Density (Always On in Production)</h3>
+      <p>
+        <code>rcore</code> keeps <code>deny(clippy::panic)</code>, <code>deny(clippy::unwrap_used)</code>, and
+        <code>deny(clippy::indexing_slicing)</code> crate-wide so accidental implicit panics on bad input or bounds remain
+        impossible. For <strong>internal programmer invariants</strong>, we introduce a dedicated, always-on primitive
+        in <code>rcore-sys</code>:
+      </p>
+      <pre><code>// Always compiled in debug AND release/production builds (never stripped like debug_assert!).
+// Hot path is a single predicted-not-taken branch; failure jumps to #[cold] #[inline(never)]
+// which writes "rcore invariant failed: &lt;expr&gt; at &lt;file&gt;:&lt;line&gt;\n" to stderr (zero core::fmt bloat)
+// and traps (ud2 / brk) so `microscope --core` captures the exact crash frame (and Miri fails cleanly).
+rcore_sys::invariant!(self.read_pos &lt;= self.write_pos);
+rcore_sys::invariant!(self.write_pos &lt;= self.capacity);</code></pre>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 24%;">Assertion Rule</th>
+            <th style="width: 38%;">Always Assert (<code>invariant!</code> — Programmer Bug)</th>
+            <th style="width: 38%;">Never Assert (<code>Result::Err</code> — External / Runtime)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Strict Boundary</strong></td>
+            <td>Internal preconditions &amp; postconditions, cursor ordering (<code>head &lt;= tail &lt;= cap</code>), slot/budget conservation (<code>used + free == total</code>), valid state-machine transitions, pointer/sector alignment, loop progress bounds.</td>
+            <td>Untrusted user/wire input (malformed JSON/TOML/YAML/HTTP/DNS/TLS/UTF-8), full containers/arenas (<code>AllocError</code>, <code>CapError</code>, <code>FullError</code>), OS/IO errors (<code>EIO</code>, <code>ENOSPC</code>, broken sockets), expired deadlines.</td>
+          </tr>
+          <tr>
+            <td><strong>Density &amp; Pairing</strong></td>
+            <td colspan="2">
+              Target <strong>&ge; 2 assertions per non-trivial function</strong>: assert preconditions on entry, postconditions on exit,
+              <strong>positive &amp; negative space</strong> (both what must hold and what must not), and <strong>paired assertions</strong>
+              at two independent points (e.g., assert wire-frame invariants both on write/encode and on read/decode). Pair with
+              compile-time <code>const</code> assertions and <code>overflow-checks = true</code> in release.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Zero Hot-Path Penalty</strong></td>
+            <td colspan="2">
+              Because the failure handler is <code>#[cold] #[inline(never)]</code> with zero <code>core::fmt</code> machinery,
+              <code>microscope --disassemble</code> keeps hot loops clean. If a benchmark ever proves an inner-loop assertion
+              is measurable, <em>hoist</em> it to the batch boundary—never delete it or downgrade it to <code>debug_assert!</code>.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>B. Testing Hierarchy (Sparing Unit Tests; Deep Adversarial Verification)</h3>
+      <p>
+        <strong>We use unit tests sparingly</strong> (only for simple boundary constants, RFC vectors, or layout assertions)
+        and instead prove correctness through five high-leverage verification disciplines on every module:
+      </p>
+      <div class="card-grid">
+        <div class="card">
+          <h3>1. Property-Based &amp; Differential Model Testing</h3>
+          <p>
+            Every container, math type, text utility, and codec is driven through <strong>100k–1M+ randomized operations</strong>
+            and compared step-by-step against a simple reference oracle (under pathological hash collisions, full-capacity
+            <code>FullError</code>/<code>CapError</code> saturation, wraparounds, and algebraic round-trip laws: encode &harr; decode,
+            UTF-8 &harr; UTF-16/32, civil date monotonicity, <code>libm</code> &lt; 1 ULP across <code>NaN</code>/subnormals/<code>±Inf</code>).
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>2. Hostile &amp; Guard-Page Fuzz Testing</h3>
+          <p>
+            Every parser, decompressor, and wire decoder (JSON, TOML, YAML 1.2, CBOR, CSV, URI, HTTP/1.1, DNS, LZ4/Deflate/Zstd,
+            Regex, ELF, DER/X.509) is hammered with adversarial inputs (smuggling, anchor bombs, compression-pointer loops,
+            zip bombs, pathological regexes) AND placed <strong><code>0..=129</code> bytes before hardware <code>PROT_NONE</code>
+            guard pages</strong> so any SIMD over-read immediately traps.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>3. Swarm Testing (Configuration Randomization)</h3>
+          <p>
+            Instead of testing one fixed parameter set, every simulation and stateful fuzz harness uses <code>rcore-rand::swarm_weights</code>
+            to randomly vary buffer capacities, slab counts, TCP MSS/splits, fault probabilities, concurrency limits, and
+            clock skew per seed—rapidly uncovering multi-feature interaction bugs that static tests miss.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>4. Deterministic Simulation Testing (<code>rcore-sim</code>)</h3>
+          <p>
+            All event-loop network &amp; filesystem protocols (<code>BufStream</code>, <code>rcore-http</code>, <code>rcore-dns</code>,
+            <code>rcore-tls</code>, <code>rcore-storage</code>) run bit-for-bit deterministically from a <code>u64</code> seed under
+            simulated packet drops, reordering, 1-byte TCP fragmentation, asymmetric partitions, torn sector writes,
+            <code>EIO</code>/<code>ENOSPC</code>, power-loss crashes, and automatic seed shrinking on failure.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>5. Miri &amp; Dual-ISA Hardware Matrix</h3>
+          <p>
+            Miri (Stacked + Tree Borrows, strict provenance, symbolic alignment, uninit poison) audits every crate with
+            <code>unsafe</code>; QEMU executes both <strong>baseline fallback CPUs</strong> (<code>Opteron_G1</code>,
+            <code>Cortex-A53</code>) and <strong>accelerated CPUs</strong> (<code>SapphireRapids</code>, <code>EPYC-Turin</code>,
+            <code>Neoverse</code>) across Linux 6.1–7.3, proving bit-identical outputs across every ISA dispatch path.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>6. Sparing, Targeted Unit Tests</h3>
+          <p>
+            Small unit tests are reserved strictly for trivial invariants where randomized testing adds no signal: compile-time
+            <code>size_of</code>/<code>align_of</code> assertions, exact RFC/NIST reference test vectors, and error-message
+            <code>SourceSpan</code> formatting snapshots.
+          </p>
+        </div>
+      </div>
+
+      <h3>C. Required Verification Matrix by Crate Category</h3>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 22%;">Crate Category</th>
+            <th style="width: 20%;">Property / Model</th>
+            <th style="width: 20%;">Fuzz / Guard-Page</th>
+            <th style="width: 18%;">Swarm / DST</th>
+            <th style="width: 20%;">Bench &amp; <code>microscope</code></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Collections &amp; Bytes</strong><br>(<code>rcore-collections</code>, <code>rcore-bytes</code>)</td>
+            <td>1M-op stateful model diff, collision &amp; full-cap stress</td>
+            <td>SIMD boundary fuzz before <code>PROT_NONE</code> pages</td>
+            <td>Swarm capacity &amp; op-mix profiles + Miri SB/TB</td>
+            <td>ns/op + batch throughput + <code>size_of</code>/cache-miss audit</td>
+          </tr>
+          <tr>
+            <td><strong>Text &amp; Codecs</strong><br>(<code>rcore-text</code>, <code>rcore-encoding</code>)</td>
+            <td>Round-trip &amp; canonical invariants; A vs B vs C equivalence</td>
+            <td>Hostile JSON/TOML/YAML/CBOR/CSV + ReDoS linear-time proof</td>
+            <td>Swarm chunk-split streaming &amp; tiny-buffer backpressure</td>
+            <td>GB/s parse/emit + A/B/C compile time &amp; <code>.text</code> size</td>
+          </tr>
+          <tr>
+            <td><strong>Hash, Compress &amp; Math</strong><br>(<code>rcore-hash</code>, <code>rcore-compress</code>, <code>rcore-math</code>)</td>
+            <td>Dual-ISA bit-identity (fallback vs AVX2/SSE4.2/ARMv8), &lt;1 ULP</td>
+            <td>Corrupt/truncated/zip-bomb compressed streams</td>
+            <td>Swarm window sizes &amp; input entropy distributions</td>
+            <td>GB/s + cycles/byte + <code>microscope --disassemble</code></td>
+          </tr>
+          <tr>
+            <td><strong>Cryptography</strong><br>(<code>rcore-crypto</code>)</td>
+            <td>NIST/RFC/BLAKE3/Wycheproof + OpenSSL diff oracle</td>
+            <td>Malleability, non-canonical points, tag/nonce edge fuzz</td>
+            <td>Valgrind/<code>ctgrind</code> taint + Dudect timing + Miri</td>
+            <td>cycles/byte + branchless ASM verification</td>
+          </tr>
+          <tr>
+            <td><strong>I/O, Runtime, Protocols &amp; Storage</strong><br>(<code>io</code>, <code>runtime</code>, <code>http</code>, <code>dns</code>, <code>tls</code>, <code>storage</code>)</td>
+            <td>Twin-backend conformance (<code>LinuxUring</code> &harr; <code>rcore-sim</code>)</td>
+            <td>HTTP smuggling, DNS pointer loops, TLS bit-flips, 1B TCP splits</td>
+            <td>100k–1M-seed Swarm DST (network partitions + disk crashes)</td>
+            <td>p50/p99/p99.9 latency, IPC, 0 page faults, 0 failed syscalls</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>D. Benchmarking, Memory-Footprint Budgets &amp; <code>microscope</code> Profiling Workflow</h3>
+      <p>
+        Every crate ships a freestanding <code>#![no_std]</code> benchmark binary supporting fast smoke mode
+        (<code>~10 ms</code>) and full multi-trial mode (<code>RCORE_BENCH=full</code> reporting <code>min / p50 / p99 / p99.9 / max</code>
+        latency, GB/s or Mop/s throughput, peak <code>Arena</code> bytes, and page-fault delta). Before signing off any
+        module, we profile and tune its hot paths with <strong><a href="https://github.com/microscope-dev/microscope">microscope</a></strong>:
+      </p>
+
+      <pre><code># 1. Build with LTO + DWARF + frame pointers + build-id for accurate symbolization &amp; unwinding
+just profile &lt;bench-name&gt;
+
+# 2. Capture high-rate CPU cycles, instructions, branch-misses, and cache-misses
+microscope record --preset max --event cycles        -o /tmp/cycles.usprof   -- &lt;bench-bin&gt; --full
+microscope record --preset max --event branch-misses -o /tmp/branches.usprof -- &lt;bench-bin&gt; --full
+microscope record --preset max --event cache-misses  -o /tmp/cache.usprof    -- &lt;bench-bin&gt; --full
+
+# 3. Prove ZERO steady-state page faults and ZERO unexpected/failed syscalls
+microscope record --event page-faults --period 1 --syscalls counts -o /tmp/sys.usprof -- &lt;bench-bin&gt; --full
+microscope report --syscalls --summary /tmp/sys.usprof
+
+# 4. Inspect profile-annotated Intel disassembly for SIMD vectorization, spills, &amp; stray branches
+microscope report --disassemble &lt;hot_symbol&gt; --lines --focus &lt;hot_symbol&gt; /tmp/cycles.usprof
+
+# 5. Prove every optimization with differential before/after profiles
+microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
+
+      <div class="callout">
+        <div class="callout-title">Memory Efficiency Discipline (As Little Memory As Possible)</div>
+        <ul>
+          <li><strong>Compile-time struct budgets:</strong> Hot data types and internal nodes (e.g., <code>BTreeMap</code> 32-bit index nodes, <code>SlotKey</code>, <code>HttpRequest</code> headers, <code>JsonToken</code>) carry explicit <code>const _: () = assert!(size_of::&lt;T&gt;() &lt;= ...);</code> layout guards.</li>
+          <li><strong>Exact Arena/Scratch watermarks:</strong> Benchmarks and property tests assert exact peak <code>arena.used()</code> bytes—verifying streaming codecs stay <code>O(1)</code> / <code>O(depth)</code> and DOM/cache overhead stays tight.</li>
+          <li><strong>Binary size tracking:</strong> Track <code>.text</code> / <code>.rodata</code> / <code>.bss</code> via <code>llvm-size</code> per crate (including A vs B vs C serialization macro footprints) so performance gains never come from uncontrolled code bloat.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="feedback">
+      <h2>9. Fast Feedback Loops &amp; Build-Speed Discipline</h2>
+      <p>
+        Fast feedback loops are a multiplier on software quality for both humans and autonomous agents. The workspace layout
+        and <code>justfile</code> are explicitly engineered into three concentric speed tiers so common edits never wait on
+        whole-repo rebuilds:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 20%;">Loop Tier</th>
+            <th style="width: 24%;">Target Latency</th>
+            <th style="width: 30%;">Commands</th>
+            <th style="width: 26%;">Scope</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Tier 1 · Inner Edit Loop</strong></td>
+            <td><strong>0.5 – 2.5 seconds</strong></td>
+            <td><code>just fast &lt;crate&gt;</code><br>(<code>cargo clippy -p &lt;crate&gt;</code> + targeted test binary)</td>
+            <td>Single leaf crate compile, strict lints, and fast integration/property suite.</td>
+          </tr>
+          <tr>
+            <td><strong>Tier 2 · Crate Sign-Off</strong></td>
+            <td><strong>5 – 20 seconds</strong></td>
+            <td><code>just verify-crate &lt;crate&gt;</code><br>(Miri SB+TB on crate + cross-target check <code>x86_64</code>/<code>aarch64</code> + release bench smoke)</td>
+            <td>Proves UB-freedom, dual-arch cleanliness, and perf sanity before moving to the next crate.</td>
+          </tr>
+          <tr>
+            <td><strong>Tier 3 · Full Release Gate</strong></td>
+            <td><strong>1 – 4 minutes</strong></td>
+            <td><code>just verify-all</code><br>(full workspace lint, <code>verify_elf.py</code> ISA audit, 33-VM QEMU matrix, Swarm DST, crypto Dudect/ctgrind)</td>
+            <td>Milestone completion &amp; pre-merge proof across real kernels and CPU microarchitectures.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <ul>
+        <li><strong>Zero Proc-Macro Tax:</strong> Avoiding proc-macros and <code>build.rs</code> scripts across all workspace crates keeps cold builds fast and incremental rebuilds near-instant.</li>
+        <li><strong>Thin Dependency Edges:</strong> Leaf crates like <code>rcore-hash</code>, <code>rcore-text</code>, <code>rcore-math</code>, and <code>rcore-encoding</code> never depend on <code>rcore-runtime</code> or <code>rcore-sim</code>—editing a codec or container never recompiles the <code>io_uring</code> reactor or simulator.</li>
+        <li><strong>Shared Target Cache &amp; Feature-Gated Facade:</strong> Uniform <code>.cargo/config.toml</code> flags prevent Cargo profile hash-splits between lib, test, and bench builds.</li>
+        <li><strong>Updated <code>verify_elf.py</code> ISA Rule:</strong> Enforces strict <code>x86-64-v1</code> purity on all baseline functions while permitting explicitly allowlisted <code>#[target_feature]</code> runtime-dispatched kernels, verified by executing every binary on QEMU <code>Opteron_G1</code> (fallback) and <code>SapphireRapids</code> (accelerated).</li>
+      </ul>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="roadmap">
+      <h2>10. Ordered Implementation Roadmap (Milestones M1 – M6)</h2>
+
+      <article class="phase-card" data-status="next">
+        <div class="phase-head">
+          <h3 class="phase-title">M1 — Multi-Crate Workspace Refactor, <code>rcore-runtime</code> &amp; Runtime <code>CpuFeatures</code></h3>
+          <span class="badge badge-next">NEXT UP · RINGS 0–5</span>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Goal</h4>
+            <p>
+              Split the existing single-crate repo cleanly into the workspace crates (<code>rcore-sys</code>, <code>rcore-alloc</code>,
+              <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-time</code>, <code>rcore-rand</code>,
+              <code>rcore-net</code>, <code>rcore-path</code>, <code>rcore-cli</code>, <code>rcore-io</code>,
+              <code>rcore-runtime</code>, <code>rcore-sim</code>, <code>rcore</code> facade), wire fast per-crate <code>just</code>
+              loops, and add startup-cached <code>CpuFeatures</code> dispatch + <code>verify_elf.py</code> multi-version ISA audit.
+            </p>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-next">M1.1</span><span>Workspace <code>Cargo.toml</code> + crate split preserving 100% existing tests, Miri, ELF, and QEMU green</span></li>
+              <li><span class="tick tick-next">M1.2</span><span><code>rcore-sys::cpu::CpuFeatures</code> (<code>CPUID</code> x86_64 + <code>AT_HWCAP</code>/<code>AT_HWCAP2</code> aarch64) &amp; always-on <code>rcore_sys::invariant!</code> (cold stderr + trap)</span></li>
+              <li><span class="tick tick-next">M1.3</span><span>Update <code>justfile</code>, <code>verify_elf.py</code>, <code>run_miri.py</code>, and <code>qemu_matrix.py</code> for fast per-crate &amp; multi-version verification</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <h3 class="phase-title">M2 — Simple HTTP Server Vertical Slice &amp; <code>flagship</code> Dogfooding</h3>
+          <span class="badge badge-plan">FIRST VERTICAL SLICE</span>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Goal</h4>
+            <p>
+              Build the core inner crates needed to write ergonomic, blazing-fast, <code>rcore-sim</code>-testable HTTP/JSON
+              services end-to-end—and immediately refactor <code>rcore-flagship</code> to delete its hand-rolled HTTP parser
+              and <code>checksum64</code> in favor of <code>rcore-http</code> and <code>rcore-hash</code>.
+            </p>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick">M2.1</span><span><code>InlineVec&lt;T, N&gt;</code> &amp; <code>InlineStr&lt;N&gt;</code>; <code>rcore-hash</code> (<code>Crc32c</code>, <code>Crc32</code>, <code>XxHash3</code>, <code>SipHash</code> w/ HW dispatch)</span></li>
+              <li><span class="tick">M2.2</span><span><code>rcore-text</code> core (Go <code>strings</code> toolkit, SIMD <code>memchr2/3</code>/<code>memmem</code>/UTF-8, Ryu/Eisel-Lemire floats, <code>SourceSpan</code>)</span></li>
+              <li><span class="tick">M2.3</span><span><code>rcore-time::civil</code> (RFC 3339 &amp; HTTP-Date) + <code>rcore-rand::id</code> (<code>Uuid</code> v4/v7, <code>Ulid</code>)</span></li>
+              <li><span class="tick">M2.4</span><span><code>rcore-encoding</code> core (<code>hex</code>, <code>base64</code>, <code>percent</code>, <code>varint</code>, A+B+C <strong>JSON</strong> + compile-time/size benchmark)</span></li>
+              <li><span class="tick">M2.5</span><span><code>rcore-net::uri</code> + <code>rcore-io::stream</code> (<code>BufStream</code>/<code>FrameCodec</code>) + <code>rcore-http</code> (HTTP/1.1 server/client, <code>RadixRouter</code>, SSE, <code>Cookie</code>, <code>MediaType</code>, <code>ConnPool</code>) + <code>flagship</code> refactor</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <h3 class="phase-title">M3 — Extended Collections, Text Encodings &amp; Full Codec Suite (TOML, YAML, CBOR, CSV)</h3>
+          <span class="badge badge-plan">RINGS 2–4</span>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Goal</h4>
+            <p>
+              Round out ordered/eviction/probabilistic data structures, full string encoding conversions, linear-time regex,
+              and the rest of the A+B+C structured text/binary formats.
+            </p>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick">M3.1</span><span><code>FixedSet</code>, <code>OrderedTable</code>, <code>DaryHeap</code>, <code>BTreeMap</code>/<code>BTreeSet</code>, <code>LruCache</code>/<code>S3Fifo</code>, <code>StringInterner</code>, <code>Bloom</code>/<code>Xor</code>/<code>Hll</code>/<code>Cms</code>, <code>RadixTree</code>, <code>CsrGraph</code>, <code>SmallBitSet</code>/<code>EnumMap</code></span></li>
+              <li><span class="tick">M3.2</span><span><code>rcore-text::enc</code> (UTF-8/16/32/Latin-1/Win-1252, BOM/CRLF, <code>char_width</code>) + <code>glob</code> &amp; linear-time Thompson NFA/DFA <code>regex</code></span></li>
+              <li><span class="tick">M3.3</span><span><code>rcore-encoding</code> A+B+C codecs for <strong>TOML</strong>, <strong>YAML 1.2 Core</strong>, <strong>CBOR</strong>, <strong>CSV</strong> + <code>Base32</code>/<code>Base58</code>/<code>Base62</code></span></li>
+              <li><span class="tick">M3.4</span><span><code>rcore-bytes</code> <code>BitReader</code>/<code>BitWriter</code> + Delta/BitPack/RLE</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <h3 class="phase-title">M4 — Pure Math, GUI Primitives, Compression, Ops, Debug &amp; CLI Ergonomics</h3>
+          <span class="badge badge-plan">RINGS 2–4</span>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Goal</h4>
+            <p>
+              Equip <code>rcore</code> for databases, storage engines, GUIs, debuggers, and polished CLIs.
+            </p>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick">M4.1</span><span><code>rcore-math</code>: pure <code>libm</code>, <code>U256</code>/<code>U512</code>, <code>Decimal</code>, GUI Geometry/Linalg &amp; <code>Color</code>, <code>algo</code> (<code>pdqsort</code>, scratch stable sort, radix sort, topo sort)</span></li>
+              <li><span class="tick">M4.2</span><span><code>rcore-compress</code>: <code>lz4</code> (block+frame), <code>deflate</code>/<code>gzip</code>/<code>zlib</code>, <code>zstd</code>, path-safe <code>tar</code></span></li>
+              <li><span class="tick">M4.3</span><span><code>rcore-ops</code> (<code>HdrHist</code>, OpenMetrics, <code>Gcra</code>/<code>TokenBucket</code>, <code>Backoff</code>, <code>CircuitBreaker</code>) + <code>rcore-runtime</code> structured JSON/console log formatters</span></li>
+              <li><span class="tick">M4.4</span><span><code>rcore-debug</code> (Hexdump, Myers/Patience diff, <code>Elf64View</code>) + <code>rcore-cli</code> (ANSI/TrueColor, tables/sparklines, <code>SemVer</code>, layered config)</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <h3 class="phase-title">M5 — In-House Constant-Time Cryptography (<code>rcore-crypto</code>)</h3>
+          <span class="badge badge-warn">5-GATE CRYPTO AUDIT</span>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Goal</h4>
+            <p>
+              Build zero-dependency, hardware-accelerated, constant-time primitives verified against Wycheproof, differential
+              reference oracles, Valgrind/<code>ctgrind</code>, and Dudect.
+            </p>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick">M5.1</span><span><code>subtle</code> (<code>Choice</code>, <code>ct_eq</code>, <code>ct_select</code>, asm barriers) &amp; <code>Secret&lt;T&gt;</code></span></li>
+              <li><span class="tick">M5.2</span><span><code>BLAKE3</code> (+ <code>MerkleTree</code>), <code>SHA-256</code>, <code>SHA-512</code>, <code>HMAC</code>, <code>HKDF</code>, <code>Argon2id</code></span></li>
+              <li><span class="tick">M5.3</span><span>In-place <code>(X)ChaCha20-Poly1305</code> &amp; <code>AES-256-GCM</code> (fixsliced soft + AES-NI/ARMv8 HW)</span></li>
+              <li><span class="tick">M5.4</span><span><code>X25519</code>, <code>Ed25519</code>, verification-only <code>ECDSA-P256</code> &amp; <code>RSA-PSS/PKCS1v15</code>, minimal ASN.1 DER</span></li>
+              <li><span class="tick">M5.5</span><span>Full 5-gate crypto verification harness (Wycheproof + OpenSSL differential + <code>ctgrind</code> + Dudect + Miri)</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <h3 class="phase-title">M6 — Simulatable DNS, TLS 1.3, WebSocket &amp; Reusable Storage WAL</h3>
+          <span class="badge badge-purple">RING 6 COMPLETE</span>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Goal</h4>
+            <p>
+              Complete the production networking and storage stack—every protocol running identically over <code>LinuxUring</code>
+              and <code>rcore-sim</code>.
+            </p>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick">M6.1</span><span><code>rcore-net</code> IP Prefix Trie (LPM) + DNS wire codec + <code>rcore-dns</code> async cached stub resolver</span></li>
+              <li><span class="tick">M6.2</span><span><code>rcore-tls</code> sans-I/O &amp; async TLS 1.3 + X.509 verifier (1M-seed <code>rcore-sim</code> fault gauntlet)</span></li>
+              <li><span class="tick">M6.3</span><span><code>rcore-http::ws</code> (RFC 6455 WebSocket) + HTTPS integration</span></li>
+              <li><span class="tick">M6.4</span><span><code>rcore-storage</code> reusable CRC32C hash-chained <code>RecordLog</code>/<code>Wal</code> + <code>flagship</code> dogfooding</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="horizon">
+      <h2>11. Future Ecosystem Horizon (Built on These Core Patterns)</h2>
+      <p>
+        This workspace is the foundation and best-practice template (explicit <code>Arena</code>/<code>Pool</code> budgets,
+        <code>IoBuf</code> zero-copy DMA, runtime <code>CpuFeatures</code>, uniform A+B+C codecs, and <code>rcore-sim</code>
+        determinism) for a broader world-class ecosystem we will expand into over time:
+      </p>
+      <div class="card-grid">
+        <div class="card">
+          <h3>Database Wire-Protocol Drivers</h3>
+          <p>
+            Zero-alloc async clients &amp; servers for <strong>PostgreSQL</strong> (<code>pgwire</code> v3),
+            <strong>MySQL / MariaDB</strong>, <strong>Redis</strong> (<code>RESP2</code>/<code>RESP3</code>),
+            <strong>ClickHouse</strong>, <strong>NATS</strong>, and <strong>Kafka</strong>—all deterministically testable
+            against network partitions and connection resets in <code>rcore-sim</code>.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>Network &amp; Systems Protocols</h3>
+          <p>
+            <strong>HTTP/2 &amp; HTTP/3 (QUIC)</strong>, <strong>gRPC / Protobuf</strong>, <strong>SSH-2 / SFTP</strong>
+            (directly over <code>rcore-crypto</code>), <strong>FTP</strong>, <strong>SMTP / IMAP</strong>,
+            <strong>MQTT</strong>, <strong>WireGuard</strong> (<code>Noise_IKpsk2</code>), <strong>NTP</strong>, and <strong>Syslog</strong>.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>Observability (o11y) Libraries</h3>
+          <p>
+            <strong>OpenTelemetry (OTLP)</strong> batch exporters (traces, metrics, logs), <strong>Prometheus</strong>
+            scrape &amp; remote-write, <strong>StatsD / DogStatsD</strong> UDP batch emitters, W3C <code>traceparent</code>
+            propagation, and continuous <code>pprof</code> CPU/memory profiling.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>GUI, Debugger &amp; Platform Expansion</h3>
+          <p>
+            <strong>Phase 7 Multi-Platform</strong> (macOS, Windows, Wasm), 2D vector/glyph rendering &amp; Wayland/DRM/input
+            protocols, full <strong>DWARF v5</strong> symbolizer + <code>ptrace</code>/eBPF debugger backends, and TUI layout engines.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="antigoals">
+      <h2>12. Explicit Anti-Goals (Guardrails Against Bloat)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 24%;">Excluded</th>
+            <th style="width: 76%;">Rationale</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Full ICU / CLDR &amp; Ambient Locales</strong></td>
+            <td>Megabytes of tables and global mutable locale state. Keep UTF-8/16/32/Latin-1/Win-1252, ASCII fast paths, and compact ~2 KiB display-width tables.</td>
+          </tr>
+          <tr>
+            <td><strong>Proc-Macro / Reflection Frameworks</strong></td>
+            <td>Zero <code>syn</code>/<code>quote</code> proc-macro crates. Use explicit streaming APIs, Arena DOMs, and tiny declarative <code>macro_rules!</code> helpers.</td>
+          </tr>
+          <tr>
+            <td><strong>Legacy / Broken Crypto &amp; TLS &lt; 1.3</strong></td>
+            <td>No MD5, RC4, DES, CBC, or TLS 1.0–1.2 (except SHA-1 isolated strictly if required by RFC 6455 WebSocket handshake).</td>
+          </tr>
+          <tr>
+            <td><strong>YAML 1.1 Implicit-Typing Footguns &amp; XML/SOAP</strong></td>
+            <td>YAML strictly targets YAML 1.2 Core Schema with explicit alias/depth bounds; XML/XSLT stays out of core.</td>
+          </tr>
+          <tr>
+            <td><strong>Blocking Sync I/O Wrappers</strong></td>
+            <td>Never add ambient blocking <code>File::open</code> or <code>getaddrinfo</code> wrappers that bypass <code>rcore-io</code> and break <code>rcore-sim</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      <span><code>rcore</code> · Multi-Crate Standard Library Architecture &amp; Dependency Plan</span>
+      <span>Self-contained HTML · Zero external assets</span>
+    </footer>
+  </main>
+</div>
+
+<script>
+  (function () {
+    const cards = Array.from(document.querySelectorAll(".crate-card"));
+    const kpiCrates = document.getElementById("kpi-crates");
+    const tocCrates = document.getElementById("toc-crates");
+    if (kpiCrates) kpiCrates.textContent = cards.length + " crates";
+    if (tocCrates) tocCrates.textContent = String(cards.length);
+
+    const groups = {
+      "all": () => true,
+      "r0-1": r => r === "r0" || r === "r1",
+      "r2-3": r => r === "r2" || r === "r3",
+      "r4-5": r => r === "r4" || r === "r5",
+      "r6-7": r => r === "r6" || r === "r7",
+    };
+
+    const buttons = Array.from(document.querySelectorAll(".filter-btn"));
+    buttons.forEach(btn => {
+      btn.addEventListener("click", () => {
+        buttons.forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const pred = groups[btn.dataset.ringFilter] || groups["all"];
+        cards.forEach(c => {
+          c.style.display = pred(c.dataset.ring) ? "" : "none";
+        });
+      });
+    });
+  })();
+</script>
+</body>
+</html>
