@@ -27,7 +27,7 @@ mod wheel;
 
 pub use civil::{
     Date, DateTime, HlcTimestamp, HybridLogicalClock, TimeOfDay, TimeParseError, UtcOffset,
-    Weekday, format_http_date, format_http_date_into, parse_http_date,
+    Weekday, format_http_date, format_http_date_into, parse_http_date, parse_http_date_with_pivot,
 };
 pub use clock::{Clock, ManualClock, OsClock};
 pub use duration::Duration;

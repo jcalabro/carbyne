@@ -1504,7 +1504,7 @@ fn test_civil_and_ids() -> Result<(), i32> {
     use rcore_rand::{IdParseError, Ulid, Uuid};
     use rcore_time::{
         Date, DateTime, HlcTimestamp, HybridLogicalClock, TimeOfDay, UtcOffset, Weekday,
-        format_http_date, parse_http_date,
+        format_http_date, parse_http_date, parse_http_date_with_pivot,
     };
 
     // 1. Howard Hinnant O(1) civil calendar round-trip across leap centuries & 100k days
@@ -1612,8 +1612,72 @@ fn test_civil_and_ids() -> Result<(), i32> {
         prev_v7.version() == 7 && prev_v7.timestamp_ms_v7() == 1_700_000_000_123,
         649,
     )?;
+    // Review #1 L2, L1, M8 regressions
+    check(
+        Weekday::from_days_since_unix_epoch(i64::MAX)
+            == Weekday::from_days_since_unix_epoch(i64::MAX % 7),
+        660,
+    )?;
+    check(UtcOffset::from_seconds(90).is_none(), 661)?;
+    check(UtcOffset::from_seconds(-3600).is_some(), 662)?;
+    let leap = DateTime::parse_rfc3339(b"2016-12-31T23:59:60Z").map_err(|_| 663)?;
+    check(leap.time.second() == 59, 664)?;
+
+    // Review #1 M4 & L4 regressions: RFC 850 rolling 50-year pivot & strict full weekday name
+    let pivot_2095 = DateTime {
+        date: Date::new(2095, 1, 1).ok_or(665)?,
+        time: TimeOfDay::MIDNIGHT,
+        offset: UtcOffset::UTC,
+    }
+    .to_unix()
+    .ok_or(666)?;
+    let t_2105 = parse_http_date_with_pivot(b"Monday, 05-Jan-05 00:00:00 GMT", pivot_2095)
+        .map_err(|_| 667)?;
+    check(
+        DateTime::from_unix_utc(t_2105).ok_or(668)?.date.year() == 2105,
+        669,
+    )?;
+    check(
+        parse_http_date(b"Blahday, 06-Nov-94 08:49:37 GMT").is_err(),
+        670,
+    )?;
+
+    // Review #1 M5 regression: bounded HLC drift rejects far-future remote timestamp without mutating state
+    let before_hlc = hlc.last();
+    let far_future = HlcTimestamp::new(100_000, 0).ok_or(671)?;
+    check(hlc.observe_bounded(1050, far_future, 5_000).is_none(), 672)?;
+    check(hlc.last() == before_hlc, 673)?;
+
+    // Review #1 M2, L3, L8 regressions: UUIDv7 monotonic Option/non-v7/exhaustion, u48 saturation, URN/braced parsing
+    check(
+        Uuid::parse_str("URN:UUID:00000000-0000-0000-0000-000000000000") == Ok(Uuid::NIL),
+        674,
+    )?;
+    check(
+        Uuid::parse_str("urn:uuid:00000000000000000000000000000000").is_err(),
+        675,
+    )?;
+    check(
+        Uuid::parse_str("{00000000000000000000000000000000}").is_err(),
+        676,
+    )?;
+    check(Uuid::new_v7_monotonic(ts_id, u4, &mut rng).is_none(), 677)?;
+    let max_v7 = Uuid::from_bytes([
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xBF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF,
+    ]);
+    check(
+        Uuid::new_v7_monotonic(ts_id, max_v7, &mut rng).is_none(),
+        678,
+    )?;
+    let huge_ts = UnixTimestamp::from_secs(i64::MAX / 2);
+    check(
+        Uuid::new_v7(huge_ts, &mut rng).timestamp_ms_v7() == 0xFFFF_FFFF_FFFF,
+        679,
+    )?;
+
     for _ in 0..32 {
-        let next_v7 = Uuid::new_v7_monotonic(ts_id, prev_v7, &mut rng);
+        let next_v7 = Uuid::new_v7_monotonic(ts_id, prev_v7, &mut rng).ok_or(650)?;
         check(next_v7 > prev_v7 && next_v7.version() == 7, 650)?;
         prev_v7 = next_v7;
     }

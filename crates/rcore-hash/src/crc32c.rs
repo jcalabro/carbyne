@@ -62,6 +62,8 @@ pub fn crc32c_with_features(crc: u32, data: &[u8], features: CpuFeatures) -> u32
     if data.is_empty() {
         return crc;
     }
+    // Intersect with detected hardware capabilities so safe callers can never forge unsupported ISAs.
+    let features = features.intersection(CpuFeatures::cached());
 
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     if features.has_x86_sse42() {

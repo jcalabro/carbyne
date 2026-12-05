@@ -918,6 +918,7 @@ pub fn xxh3_64_with_seed(data: &[u8], seed: u64) -> u64 {
 /// Computes the 64-bit XXH3 hash of `data` with explicit `seed` and [`CpuFeatures`].
 #[must_use]
 pub fn xxh3_64_with_features(data: &[u8], seed: u64, features: CpuFeatures) -> u64 {
+    let features = features.intersection(CpuFeatures::cached());
     if data.len() <= 16 {
         return len_0to16_64b(data, &DEFAULT_SECRET, seed);
     }
@@ -1142,6 +1143,7 @@ pub fn xxh3_128_with_seed(data: &[u8], seed: u64) -> u128 {
 /// Computes the 128-bit XXH3 hash of `data` with explicit `seed` and [`CpuFeatures`].
 #[must_use]
 pub fn xxh3_128_with_features(data: &[u8], seed: u64, features: CpuFeatures) -> u128 {
+    let features = features.intersection(CpuFeatures::cached());
     if data.len() <= 16 {
         return len_0to16_128b(data, &DEFAULT_SECRET, seed);
     }
@@ -1199,6 +1201,10 @@ impl Xxh3State {
         } else {
             init_custom_secret(seed)
         };
+        Self::with_precomputed_secret(seed, secret)
+    }
+
+    const fn with_precomputed_secret(seed: u64, secret: [u8; SECRET_DEFAULT_SIZE]) -> Self {
         Self {
             acc: INIT_ACC,
             secret,
@@ -1533,17 +1539,30 @@ impl Xxh3Hasher128 {
     }
 }
 
-/// Explicit-seed [`BuildHasher`] producing [`Xxh3Hasher64`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Explicit-seed [`BuildHasher`] producing [`Xxh3Hasher64`] (precomputes custom secret once).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Xxh3BuildHasher {
     seed: u64,
+    secret: [u8; SECRET_DEFAULT_SIZE],
+}
+
+impl Default for Xxh3BuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl Xxh3BuildHasher {
     #[must_use]
     #[inline]
-    pub const fn new(seed: u64) -> Self {
-        Self { seed }
+    pub fn new(seed: u64) -> Self {
+        let secret = if seed == 0 {
+            DEFAULT_SECRET
+        } else {
+            init_custom_secret(seed)
+        };
+        Self { seed, secret }
     }
 }
 
@@ -1552,6 +1571,8 @@ impl BuildHasher for Xxh3BuildHasher {
 
     #[inline]
     fn build_hasher(&self) -> Xxh3Hasher64 {
-        Xxh3Hasher64::with_seed(self.seed)
+        Xxh3Hasher64 {
+            state: Xxh3State::with_precomputed_secret(self.seed, self.secret),
+        }
     }
 }

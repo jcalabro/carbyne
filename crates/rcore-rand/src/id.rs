@@ -99,11 +99,17 @@ impl Uuid {
     }
 
     /// Generates a strictly monotonic `UUIDv7` relative to `prev` even within the same millisecond.
+    ///
+    /// Returns `None` if `prev` is not a version-7 UUID or if the 48-bit timestamp + 74-bit counter
+    /// is completely exhausted.
     #[must_use]
-    pub fn new_v7_monotonic(ts: UnixTimestamp, prev: Self, rng: &mut impl RngCore) -> Self {
+    pub fn new_v7_monotonic(ts: UnixTimestamp, prev: Self, rng: &mut impl RngCore) -> Option<Self> {
+        if prev.version() != 7 {
+            return None;
+        }
         let candidate = Self::new_v7(ts, rng);
         if candidate > prev {
-            return candidate;
+            return Some(candidate);
         }
         // Increment 12-bit rand_a + 62-bit rand_b while preserving version/variant bits.
         let prev_ms = prev.timestamp_ms_v7();
@@ -117,8 +123,10 @@ impl Uuid {
             (prev_ms, rand_a, rand_b + 1)
         } else if rand_a < 0x0FFF {
             (prev_ms, rand_a + 1, 0)
+        } else if prev_ms < 0xFFFF_FFFF_FFFF {
+            (prev_ms + 1, 0, 0)
         } else {
-            (prev_ms.saturating_add(1) & 0xFFFF_FFFF_FFFF, 0, 0)
+            return None;
         };
 
         let mut bytes = [0u8; 16];
@@ -141,7 +149,7 @@ impl Uuid {
         bytes[13] = b_be[5];
         bytes[14] = b_be[6];
         bytes[15] = b_be[7];
-        Self(bytes)
+        Some(Self(bytes))
     }
 
     /// Extracts the 48-bit Unix millisecond timestamp from a `UUIDv7`.
@@ -198,16 +206,22 @@ impl Uuid {
     }
 
     /// Parses hyphenated, simple 32-hex, `{braced}`, or `urn:uuid:...` UUID strings.
+    /// Braced and URN forms require the canonical 36-character hyphenated representation.
     pub fn parse_str(s: &str) -> Result<Self, IdParseError> {
         let mut bytes = s.as_bytes();
-        if let Some(rest) = bytes.strip_prefix(b"urn:uuid:") {
-            bytes = rest;
+        let mut allow_simple = true;
+        if let Some(prefix) = bytes.get(..9)
+            && prefix.eq_ignore_ascii_case(b"urn:uuid:")
+        {
+            bytes = bytes.get(9..).unwrap_or(&[]);
+            allow_simple = false;
         } else if let Some(inner) = bytes.strip_prefix(b"{").and_then(|b| b.strip_suffix(b"}")) {
             bytes = inner;
+            allow_simple = false;
         }
 
         let mut out = [0u8; 16];
-        if bytes.len() == 32 {
+        if allow_simple && bytes.len() == 32 {
             for (i, slot) in out.iter_mut().enumerate() {
                 let hi = hex_val(
                     bytes
@@ -415,7 +429,11 @@ const fn unix_ts_to_u48_ms(ts: UnixTimestamp) -> u64 {
     let ms = (secs as u64)
         .saturating_mul(1_000)
         .saturating_add((ts.subsec_nanos() / 1_000_000) as u64);
-    ms & 0xFFFF_FFFF_FFFF
+    if ms > 0xFFFF_FFFF_FFFF {
+        0xFFFF_FFFF_FFFF
+    } else {
+        ms
+    }
 }
 
 #[inline]

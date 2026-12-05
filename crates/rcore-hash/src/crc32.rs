@@ -62,6 +62,7 @@ pub fn crc32_with_features(crc: u32, data: &[u8], features: CpuFeatures) -> u32 
     if data.is_empty() {
         return crc;
     }
+    let features = features.intersection(CpuFeatures::cached());
 
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     if features.has_arm_crc32() {

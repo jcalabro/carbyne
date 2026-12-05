@@ -330,6 +330,7 @@ pub fn memchr(haystack: &[u8], needle: u8) -> Option<usize> {
 #[must_use]
 #[inline]
 pub fn memchr_with_features(haystack: &[u8], needle: u8, features: CpuFeatures) -> Option<usize> {
+    let features = features.intersection(CpuFeatures::cached());
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         if haystack.len() >= 32 && features.has_x86_avx2() {
@@ -390,6 +391,7 @@ pub fn memchr2_with_features(
     n2: u8,
     features: CpuFeatures,
 ) -> Option<usize> {
+    let features = features.intersection(CpuFeatures::cached());
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         if haystack.len() >= 32 && features.has_x86_avx2() {
@@ -424,6 +426,7 @@ pub fn memchr3_with_features(
     n3: u8,
     features: CpuFeatures,
 ) -> Option<usize> {
+    let features = features.intersection(CpuFeatures::cached());
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         if haystack.len() >= 32 && features.has_x86_avx2() {
@@ -595,6 +598,9 @@ pub fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             false_positives += 1;
             if false_positives >= 32 {
                 let rem = haystack.get(idx + 1..)?;
+                if rem.len() < needle.len() {
+                    return None;
+                }
                 return memmem_two_way(rem, needle).map(|off| idx + 1 + off);
             }
         }
@@ -603,7 +609,7 @@ pub fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Finds the last occurrence of `needle` in `haystack`.
+/// Finds the last occurrence of `needle` in `haystack` (SIMD fast path + linear Two-Way fallback).
 #[must_use]
 pub fn rmemmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -619,13 +625,32 @@ pub fn rmemmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let last = needle.last().copied()?;
     let last_off = needle.len() - 1;
     let mut end = haystack.len() - last_off;
+    let mut false_positives = 0usize;
     while end > 0 {
         let prefix = haystack.get(..end)?;
         let idx = memrchr(prefix, first)?;
-        if haystack.get(idx + last_off).copied() == Some(last)
-            && haystack.get(idx..idx + needle.len()) == Some(needle)
-        {
-            return Some(idx);
+        if haystack.get(idx + last_off).copied() == Some(last) {
+            if haystack.get(idx..idx + needle.len()) == Some(needle) {
+                return Some(idx);
+            }
+            false_positives += 1;
+            if false_positives >= 32 {
+                // Linear-time fallback: scan forward through the remaining prefix `[0..idx + last_off]`
+                // with `memmem_two_way`, tracking the rightmost match in `O(n + m)`.
+                let bound = idx + last_off;
+                let mut cur = 0usize;
+                let mut rightmost = None;
+                while cur + needle.len() <= bound {
+                    let slice = haystack.get(cur..bound)?;
+                    let Some(rel) = memmem_two_way(slice, needle) else {
+                        break;
+                    };
+                    let found = cur + rel;
+                    rightmost = Some(found);
+                    cur = found + 1;
+                }
+                return rightmost;
+            }
         }
         end = idx;
     }

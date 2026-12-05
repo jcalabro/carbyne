@@ -315,7 +315,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
     let mut vr_is_trailing_zeros = false;
 
     if e2 >= 0 {
-        let q = log10_pow2(e2);
+        let q = log10_pow2(e2).saturating_sub(u32::from(e2 > 3));
         e10 = q as i32;
         let k = DOUBLE_POW5_INV_BITCOUNT + pow5bits(q as i32) - 1;
         #[allow(clippy::cast_sign_loss)]
@@ -332,7 +332,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
             }
         }
     } else {
-        let q = log10_pow5(-e2);
+        let q = log10_pow5(-e2).saturating_sub(u32::from(-e2 > 1));
         e10 = q as i32 + e2;
         let i = -e2 - q as i32;
         let k = pow5bits(i) - DOUBLE_POW5_BITCOUNT;
@@ -762,27 +762,26 @@ fn try_eisel_lemire_f64(w: u64, q: i64) -> Option<f64> {
     #[allow(clippy::cast_possible_truncation)]
     let lo = mid as u64;
 
-    // Ambiguity check: if lower bits are all 1s near rounding boundary, defer to exact fallback.
+    // Ambiguity check: `POW5_SPLIT`/`POW5_INV_SPLIT` carry 125 bits (bottom 3 bits of `p5_lo` are 0),
+    // so `hi:lo` can sit up to ~16 units of `lo` below the exact 192-bit product. Defer to the exact
+    // `StackDecimal` fallback whenever `lo` is within 16 of carrying across the sticky/round boundary.
     #[allow(clippy::cast_possible_truncation)]
     let upperbit = (hi >> 63) as i32;
     let shift = upperbit + 64 - 53 - 2; // 9 or 10
-    if (hi & ((1u64 << shift) - 1)) == ((1u64 << shift) - 1) && lo == u64::MAX {
-        return None;
-    }
-    let half_mask = (1u64 << shift) - 1;
-    let rem = hi & half_mask;
-    // Check if we are within 1 ULP of a halfway tie (including `p5` truncation error of +/- 1).
-    let halfway = 1u64 << (shift - 1);
-    if (rem == halfway || rem == halfway.wrapping_sub(1) || rem == halfway.wrapping_add(1))
-        && (lo <= 2 || lo >= u64::MAX - 2)
-    {
+    let low_mask = (1u64 << shift) - 1;
+    let rem = hi & low_mask;
+    if (rem == low_mask && lo >= u64::MAX - 16) || (rem == 0 && lo <= 16) {
         return None;
     }
 
     let mut m = hi >> (upperbit + 9); // 54 bits (53 mantissa + 1 round bit)
     let mut exp2 = ((217_706i64 * q) >> 16) + 63 - i64::from(lz) + i64::from(upperbit) + 1023;
-    // Check exact midpoint tie on the 54-bit significand
-    if (m & 1) == 1 && (hi & ((1u64 << (upperbit + 9)) - 1)) == 0 && lo == 0 {
+    // Defer exact midpoint ties (including `±16` `lo` margin) to exact fallback.
+    let round_mask = (1u64 << (upperbit + 9)) - 1;
+    let round_rem = hi & round_mask;
+    if (m & 1) == 1
+        && (round_rem == 0 && lo <= 16 || round_rem == round_mask && lo >= u64::MAX - 16)
+    {
         return None;
     }
     // Reject subnormal boundary or overflow edge to exact fallback for simplicity and 100% accuracy.
@@ -804,6 +803,64 @@ fn try_eisel_lemire_f64(w: u64, q: i64) -> Option<f64> {
     #[allow(clippy::cast_sign_loss)]
     let bits = ((exp2 as u64) << 52) | (m & ((1u64 << 52) - 1));
     Some(f64::from_bits(bits))
+}
+
+/// Fast Eisel-Lemire 128-bit `f32` conversion (zero double-rounding).
+fn try_eisel_lemire_f32(w: u64, q: i64) -> Option<f32> {
+    if !(-65..=45).contains(&q) || w == 0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let q32 = q as i32;
+    let (p5_hi, p5_lo) = eisel_lemire_pow5(q32)?;
+
+    let lz = w.leading_zeros();
+    let w_norm = w << lz;
+
+    let prod_hi = u128::from(w_norm) * u128::from(p5_hi);
+    let prod_lo = u128::from(w_norm) * u128::from(p5_lo);
+    let mid = (prod_hi & u128::from(u64::MAX)) + (prod_lo >> 64);
+    let upper = (prod_hi >> 64) + (mid >> 64);
+    #[allow(clippy::cast_possible_truncation)]
+    let hi = upper as u64;
+    #[allow(clippy::cast_possible_truncation)]
+    let lo = mid as u64;
+
+    #[allow(clippy::cast_possible_truncation)]
+    let upperbit = (hi >> 63) as i32;
+    let shift = upperbit + 64 - 24 - 2; // 38 or 39
+    let low_mask = (1u64 << shift) - 1;
+    let rem = hi & low_mask;
+    if (rem == low_mask && lo >= u64::MAX - 16) || (rem == 0 && lo <= 16) {
+        return None;
+    }
+
+    let mut m = hi >> (upperbit + 38); // 25 bits (24 mantissa + 1 round bit)
+    let mut exp2 = ((217_706i64 * q) >> 16) + 63 - i64::from(lz) + i64::from(upperbit) + 127;
+    let round_mask = (1u64 << (upperbit + 38)) - 1;
+    let round_rem = hi & round_mask;
+    if (m & 1) == 1
+        && (round_rem == 0 && lo <= 16 || round_rem == round_mask && lo >= u64::MAX - 16)
+    {
+        return None;
+    }
+    if exp2 <= 0 || exp2 >= 255 {
+        return None;
+    }
+
+    m += m & 1;
+    m >>= 1;
+    if m >= (1u64 << 24) {
+        m >>= 1;
+        exp2 += 1;
+        if exp2 >= 255 {
+            return None;
+        }
+    }
+
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let bits = ((exp2 as u32) << 23) | ((m as u32) & ((1u32 << 23) - 1));
+    Some(f32::from_bits(bits))
 }
 
 /// Exact zero-heap multiprecision decimal representation (`<= 768` significant decimal digits on stack)
@@ -836,7 +893,7 @@ impl StackDecimal {
                 continue;
             }
             started = true;
-            int_count += 1;
+            int_count = int_count.saturating_add(1);
             if dec.len < 768 {
                 if let Some(slot) = dec.digits.get_mut(dec.len) {
                     *slot = d;
@@ -851,7 +908,7 @@ impl StackDecimal {
         for &b in p.frac_digits {
             let d = b.wrapping_sub(b'0');
             if !started && d == 0 {
-                leading_frac_zeros += 1;
+                leading_frac_zeros = leading_frac_zeros.saturating_add(1);
                 continue;
             }
             started = true;
@@ -1203,11 +1260,11 @@ const fn parse_special_f64(bytes: &[u8]) -> Option<f64> {
     if bytes.eq_ignore_ascii_case(b"-inf") || bytes.eq_ignore_ascii_case(b"-infinity") {
         return Some(f64::NEG_INFINITY);
     }
-    if bytes.eq_ignore_ascii_case(b"nan")
-        || bytes.eq_ignore_ascii_case(b"+nan")
-        || bytes.eq_ignore_ascii_case(b"-nan")
-    {
+    if bytes.eq_ignore_ascii_case(b"nan") || bytes.eq_ignore_ascii_case(b"+nan") {
         return Some(f64::NAN);
+    }
+    if bytes.eq_ignore_ascii_case(b"-nan") {
+        return Some(-f64::NAN);
     }
     None
 }
@@ -1254,6 +1311,12 @@ pub fn parse_f32(bytes: &[u8]) -> Result<f32, FloatParseError> {
     let parsed = parse_decimal_syntax(bytes)?;
     if parsed.mantissa == 0 {
         return Ok(if parsed.neg { -0.0 } else { 0.0 });
+    }
+
+    if !parsed.truncated
+        && let Some(val) = try_eisel_lemire_f32(parsed.mantissa, parsed.exp10)
+    {
+        return Ok(if parsed.neg { -val } else { val });
     }
 
     // Exact direct `f32` conversion avoids double-rounding from `f64 -> f32`.

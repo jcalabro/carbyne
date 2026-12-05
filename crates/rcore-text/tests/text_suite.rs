@@ -107,6 +107,21 @@ fn test_search_and_utf8() -> Result<(), i32> {
     p_hay[150] = b'x';
     check(memmem(&p_hay, b"abababababx") == Some(140), 118)?;
 
+    // Review #1 C2 regression: `memmem` after 32 mismatches must not underflow when `rem < needle`.
+    check(memmem(&[b'a'; 34], b"aba").is_none(), 130)?;
+    check(memmem(&[b'a'; 35], b"aaaa").is_some(), 131)?;
+
+    // Review #1 H3 regression: `rmemmem` linear-time Two-Way fallback on pathological reverse inputs.
+    let mut rev_patho = [b'a'; 200];
+    rev_patho[5] = b'b';
+    let mut rev_needle = [b'a'; 10];
+    rev_needle[0] = b'b';
+    check(rmemmem(&rev_patho, &rev_needle) == Some(5), 132)?;
+    rev_patho[5] = b'a';
+    check(rmemmem(&rev_patho, &rev_needle).is_none(), 133)?;
+    check(rmemmem(&p_hay, b"xababababab").is_none(), 134)?;
+    check(rmemmem(&[b'a'; 34], b"aba").is_none(), 135)?;
+
     // find_crlf
     check(find_crlf(b"GET / HTTP/1.1\r\nHost: a\r\n") == Some(14), 119)?;
     check(find_crlf(b"no\rcrlf\nhere\r").is_none(), 120)?;
@@ -358,6 +373,43 @@ fn test_floats() -> Result<(), i32> {
         #[allow(clippy::cast_possible_truncation)]
         let bits = rng.next_u64() as u32;
         check_f32_roundtrip(f32::from_bits(bits), 330)?;
+    }
+
+    // Review #1 H2 & L5 regressions: `format_f32` exact shortest decimals (small subnormals/powers of 2)
+    // and `-nan` sign handling.
+    let f32_regressions: &[f32] = &[
+        0.1,
+        0.2,
+        0.3,
+        1.0,
+        1e-10,
+        1e-30,
+        1e-38,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x0000_00FF),
+        f32::MAX,
+    ];
+    let mut fmt_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
+    for &v in f32_regressions {
+        check_f32_roundtrip(v, 335)?;
+        let mut fbuf = ByteBuf::from_uninit_slice(&mut fmt_raw);
+        format_f32(&mut fbuf, v).map_err(|_| 336)?;
+        check(fbuf.len() <= 16, 337)?;
+    }
+    let neg_nan = parse_f64(b"-nan").map_err(|_| 338)?;
+    check(neg_nan.is_nan() && neg_nan.is_sign_negative(), 339)?;
+    let neg_nan32 = parse_f32(b"-NaN").map_err(|_| 340)?;
+    check(neg_nan32.is_nan() && neg_nan32.is_sign_negative(), 341)?;
+
+    // Review #1 L6 regression: `format_diagnostic` on mid-UTF-8 byte offsets must never panic.
+    {
+        let mut raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+        let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+        let src = "hello 🦀 world\n";
+        let mid_emoji = SourceSpan::new(7, 8);
+        format_diagnostic(&mut buf, src, mid_emoji, "bad").map_err(|_| 342)?;
+        check(!buf.is_empty(), 343)?;
     }
 
     Ok(())

@@ -316,6 +316,9 @@ impl<T, const N: usize> InlineVec<T, N> {
     {
         invariant!(self.len <= N);
         let old_len = self.len;
+        // Set `len = 0` before calling `keep` so unwinding (in downstream non-abort builds)
+        // can never double-drop already-moved or dropped elements.
+        self.len = 0;
         let base = self.buf.as_mut_ptr();
         let mut read = 0usize;
         let mut write = 0usize;

@@ -4,6 +4,7 @@ use rcore_bytes::ByteBuf;
 use rcore_collections::CapError;
 
 use crate::search::{memchr, memrchr};
+use crate::strings::floor_char_boundary;
 
 /// Compact 8-byte half-open byte span within a source buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -79,7 +80,7 @@ impl fmt::Display for LineCol {
 /// Resolves `byte_offset` in `source` to 1-based `(line, col)` coordinates.
 #[must_use]
 pub fn resolve_line_col(source: &str, byte_offset: usize) -> LineCol {
-    let clamped = byte_offset.min(source.len());
+    let clamped = floor_char_boundary(source, byte_offset.min(source.len()));
     let prefix = source.as_bytes().get(..clamped).unwrap_or(&[]);
 
     let mut line = 1u32;
@@ -128,7 +129,7 @@ fn format_diagnostic_inner(
     span: SourceSpan,
     message: &str,
 ) -> Result<(), CapError> {
-    let start = span.start().min(source.len());
+    let start = floor_char_boundary(source, span.start().min(source.len()));
     let lc = resolve_line_col(source, start);
 
     // Header: `error[line:col]: message\n`
@@ -176,7 +177,7 @@ fn format_diagnostic_inner(
     for _ in 0..col_offset {
         let _ = out.put_slice(b" ")?;
     }
-    let span_end = span.end().min(line_end).max(start);
+    let span_end = floor_char_boundary(source, span.end().min(line_end)).max(start);
     let highlight_chars = source
         .get(start..span_end)
         .map_or(1, |s| s.chars().count().max(1));

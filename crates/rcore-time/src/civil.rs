@@ -49,8 +49,8 @@ impl Weekday {
     #[must_use]
     #[inline]
     pub const fn from_days_since_unix_epoch(days: i64) -> Self {
-        // 1970-01-01 was Thursday (4).
-        match (days + 4).rem_euclid(7) {
+        // 1970-01-01 was Thursday (4); reduce first to avoid `days + 4` overflow near `i64::MAX`.
+        match (days.rem_euclid(7) + 4) % 7 {
             0 => Self::Sun,
             1 => Self::Mon,
             2 => Self::Tue,
@@ -250,7 +250,7 @@ impl TimeOfDay {
     }
 }
 
-/// Signed UTC offset in whole seconds (`-86_399..=86_399`).
+/// Signed UTC offset in whole-minute increments (`-86_340..=86_340`, `-23:59..=+23:59`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UtcOffset {
     seconds: i32,
@@ -259,10 +259,11 @@ pub struct UtcOffset {
 impl UtcOffset {
     pub const UTC: Self = Self { seconds: 0 };
 
+    /// Constructs a UTC offset from signed seconds; must be a whole minute in `-23:59..=+23:59`.
     #[must_use]
     #[inline]
     pub const fn from_seconds(seconds: i32) -> Option<Self> {
-        if seconds < -86_399 || seconds > 86_399 {
+        if seconds < -86_340 || seconds > 86_340 || seconds % 60 != 0 {
             return None;
         }
         Some(Self { seconds })
@@ -491,7 +492,10 @@ impl DateTime {
 
         #[allow(clippy::cast_possible_wrap)]
         let date = Date::new(year as i32, month, day).ok_or(TimeParseError::OutOfRange)?;
-        let time = TimeOfDay::new(hour, minute, second, nanos).ok_or(TimeParseError::OutOfRange)?;
+        // RFC 3339 permits leap second `60`; clamp to `59` for POSIX/Unix time compatibility.
+        let clamped_sec = if second == 60 { 59 } else { second };
+        let time =
+            TimeOfDay::new(hour, minute, clamped_sec, nanos).ok_or(TimeParseError::OutOfRange)?;
         Ok(Self { date, time, offset })
     }
 }
@@ -550,11 +554,52 @@ pub fn format_http_date_into(ts: UnixTimestamp, out: &mut ByteBuf<'_>) -> Result
     Ok(())
 }
 
+/// Parses any of the three RFC 9110 §5.6.7 HTTP-Date formats using a default 2019 pivot
+/// (`70..=99 -> 1970..=1999`, `00..=69 -> 2000..=2069`) for obsolete RFC 850 2-digit years.
+///
+/// Prefer [`parse_http_date_with_pivot`] when an explicit `Clock` is available.
+pub fn parse_http_date(input: &[u8]) -> Result<UnixTimestamp, TimeParseError> {
+    // 2019-01-01T00:00:00Z -> rolling 50-year window maps 70..=99 -> 19xx and 00..=69 -> 20xx.
+    parse_http_date_with_pivot(input, UnixTimestamp::from_secs(1_546_300_800))
+}
+
+#[inline]
+const fn utc_parts_to_unix(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Result<UnixTimestamp, TimeParseError> {
+    let clamped_sec = if second == 60 { 59 } else { second };
+    let Some(date) = Date::new(year, month, day) else {
+        return Err(TimeParseError::OutOfRange);
+    };
+    let Some(time) = TimeOfDay::new(hour, minute, clamped_sec, 0) else {
+        return Err(TimeParseError::OutOfRange);
+    };
+    match (DateTime {
+        date,
+        time,
+        offset: UtcOffset::UTC,
+    })
+    .to_unix()
+    {
+        Some(ts) => Ok(ts),
+        None => Err(TimeParseError::OutOfRange),
+    }
+}
+
 /// Parses any of the three RFC 9110 §5.6.7 HTTP-Date formats:
 /// 1. IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
-/// 2. Obsolete RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT`
+/// 2. Obsolete RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT` (resolved via RFC 9110 §5.6.7 rolling
+///    50-year window relative to `now`)
 /// 3. ANSI C `asctime()`: `Sun Nov  6 08:49:37 1994`
-pub fn parse_http_date(input: &[u8]) -> Result<UnixTimestamp, TimeParseError> {
+pub fn parse_http_date_with_pivot(
+    input: &[u8],
+    now: UnixTimestamp,
+) -> Result<UnixTimestamp, TimeParseError> {
     // 1. IMF-fixdate (29 bytes): `Sun, 06 Nov 1994 08:49:37 GMT`
     if input.len() == 29
         && input.get(3..5) == Some(b", ".as_slice())
@@ -573,19 +618,12 @@ pub fn parse_http_date(input: &[u8]) -> Result<UnixTimestamp, TimeParseError> {
         let minute = parse_2(input, 20)?;
         let second = parse_2(input, 23)?;
         #[allow(clippy::cast_possible_wrap)]
-        let date = Date::new(year as i32, month, day).ok_or(TimeParseError::OutOfRange)?;
-        let time = TimeOfDay::new(hour, minute, second, 0).ok_or(TimeParseError::OutOfRange)?;
-        return DateTime {
-            date,
-            time,
-            offset: UtcOffset::UTC,
-        }
-        .to_unix()
-        .ok_or(TimeParseError::OutOfRange);
+        return utc_parts_to_unix(year as i32, month, day, hour, minute, second);
     }
 
     // 2. Obsolete RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT`
     if let Some(comma) = input.iter().position(|&b| b == b',') {
+        let day_name = input.get(..comma).unwrap_or(&[]);
         let rest = input.get(comma + 1..).unwrap_or(&[]);
         if rest.len() == 23
             && rest.first().copied() == Some(b' ')
@@ -596,26 +634,25 @@ pub fn parse_http_date(input: &[u8]) -> Result<UnixTimestamp, TimeParseError> {
             && rest.get(16).copied() == Some(b':')
             && rest.get(19..23) == Some(b" GMT".as_slice())
         {
+            let _ = parse_weekday_full(day_name)?;
             let day = parse_2(rest, 1)?;
             let month = parse_month3(rest.get(4..7).unwrap_or(&[]))?;
             let yy = parse_2(rest, 8)?;
-            let year = if yy >= 70 {
-                1900 + i32::from(yy)
-            } else {
-                2000 + i32::from(yy)
-            };
-            let hour = parse_2(rest, 11)?;
-            let minute = parse_2(rest, 14)?;
-            let second = parse_2(rest, 17)?;
-            let date = Date::new(year, month, day).ok_or(TimeParseError::OutOfRange)?;
-            let time = TimeOfDay::new(hour, minute, second, 0).ok_or(TimeParseError::OutOfRange)?;
-            return DateTime {
-                date,
-                time,
-                offset: UtcOffset::UTC,
+            let now_year = DateTime::from_unix_utc(now).map_or(2019, |dt| dt.date.year);
+            let mut year = now_year.div_euclid(100) * 100 + i32::from(yy);
+            if year - now_year > 50 {
+                year -= 100;
+            } else if now_year - year > 50 {
+                year += 100;
             }
-            .to_unix()
-            .ok_or(TimeParseError::OutOfRange);
+            return utc_parts_to_unix(
+                year,
+                month,
+                day,
+                parse_2(rest, 11)?,
+                parse_2(rest, 14)?,
+                parse_2(rest, 17)?,
+            );
         }
     }
 
@@ -639,20 +676,15 @@ pub fn parse_http_date(input: &[u8]) -> Result<UnixTimestamp, TimeParseError> {
         } else {
             parse_2(input, 8)?
         };
-        let hour = parse_2(input, 11)?;
-        let minute = parse_2(input, 14)?;
-        let second = parse_2(input, 17)?;
-        let year = parse_4(input, 20)?;
         #[allow(clippy::cast_possible_wrap)]
-        let date = Date::new(year as i32, month, day).ok_or(TimeParseError::OutOfRange)?;
-        let time = TimeOfDay::new(hour, minute, second, 0).ok_or(TimeParseError::OutOfRange)?;
-        return DateTime {
-            date,
-            time,
-            offset: UtcOffset::UTC,
-        }
-        .to_unix()
-        .ok_or(TimeParseError::OutOfRange);
+        return utc_parts_to_unix(
+            parse_4(input, 20)? as i32,
+            month,
+            day,
+            parse_2(input, 11)?,
+            parse_2(input, 14)?,
+            parse_2(input, 17)?,
+        );
     }
 
     Err(TimeParseError::InvalidFormat)
@@ -748,10 +780,27 @@ impl HybridLogicalClock {
     }
 
     /// Advances the local HLC upon receiving `remote` at local physical time `wall_ms`.
+    ///
+    /// For untrusted peers, prefer [`Self::observe_bounded`] to reject excessive future clock skew.
     #[must_use]
     pub const fn observe(&mut self, wall_ms: u64, remote: HlcTimestamp) -> Option<HlcTimestamp> {
+        self.observe_bounded(wall_ms, remote, u64::MAX)
+    }
+
+    /// Advances the local HLC upon receiving `remote`, returning `None` (without mutating `self`)
+    /// if `remote.physical_ms()` exceeds `wall_ms + max_drift_ms` or the logical counter overflows.
+    #[must_use]
+    pub const fn observe_bounded(
+        &mut self,
+        wall_ms: u64,
+        remote: HlcTimestamp,
+        max_drift_ms: u64,
+    ) -> Option<HlcTimestamp> {
         let prev_ms = self.last.physical_ms();
         let rem_ms = remote.physical_ms();
+        if rem_ms > wall_ms.saturating_add(max_drift_ms) {
+            return None;
+        }
         let max_ms = if wall_ms >= prev_ms && wall_ms >= rem_ms {
             wall_ms
         } else if prev_ms >= rem_ms {
@@ -870,6 +919,20 @@ const fn parse_weekday3(slice: &[u8]) -> Result<Weekday, TimeParseError> {
         b"Thu" => Ok(Weekday::Thu),
         b"Fri" => Ok(Weekday::Fri),
         b"Sat" => Ok(Weekday::Sat),
+        _ => Err(TimeParseError::InvalidFormat),
+    }
+}
+
+#[inline]
+const fn parse_weekday_full(slice: &[u8]) -> Result<Weekday, TimeParseError> {
+    match slice {
+        b"Sunday" => Ok(Weekday::Sun),
+        b"Monday" => Ok(Weekday::Mon),
+        b"Tuesday" => Ok(Weekday::Tue),
+        b"Wednesday" => Ok(Weekday::Wed),
+        b"Thursday" => Ok(Weekday::Thu),
+        b"Friday" => Ok(Weekday::Fri),
+        b"Saturday" => Ok(Weekday::Sat),
         _ => Err(TimeParseError::InvalidFormat),
     }
 }

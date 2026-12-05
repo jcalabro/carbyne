@@ -126,35 +126,40 @@ impl<'a> MaglevTable<'a> {
             *slot = u32::MAX;
         }
 
-        let offsets = scratch.alloc_zeroed::<usize>(n)?;
-        let skips = scratch.alloc_zeroed::<usize>(n)?;
-        let next = scratch.alloc_zeroed::<usize>(n)?;
+        let offsets = scratch.alloc_zeroed::<u64>(n)?;
+        let skips = scratch.alloc_zeroed::<u64>(n)?;
+        let next = scratch.alloc_zeroed::<u64>(n)?;
+        let m_u64 = m as u64;
 
         for (i, &bid) in backend_ids.iter().enumerate() {
             let h1 = mix64(bid ^ 0x517c_c1b7_2722_0a95);
             let h2 = mix64(bid ^ 0x9e37_79b9_7f4a_7c15);
-            #[allow(clippy::cast_possible_truncation)]
-            let off = (h1 % (m as u64)) as usize;
-            #[allow(clippy::cast_possible_truncation)]
-            let skip = (h2 % ((m - 1) as u64)) as usize + 1;
+            let off = h1 % m_u64;
+            let skip = (h2 % (m_u64 - 1)) + 1;
             if let Some(o) = offsets.get_mut(i) {
                 *o = off;
             }
             if let Some(s) = skips.get_mut(i) {
                 *s = skip;
             }
+            if let Some(nxt) = next.get_mut(i) {
+                *nxt = off;
+            }
         }
 
         let mut filled = 0usize;
         while filled < m {
             for i in 0..n {
-                let off = offsets.get(i).copied().unwrap_or(0);
                 let skip = skips.get(i).copied().unwrap_or(1);
-                let mut cur = next.get(i).copied().unwrap_or(0);
-                let mut candidate = (off + cur.wrapping_mul(skip)) % m;
+                let mut candidate_u64 = next.get(i).copied().unwrap_or(0);
+                #[allow(clippy::cast_possible_truncation)]
+                let mut candidate = candidate_u64 as usize;
                 while table.get(candidate).copied().unwrap_or(0) != u32::MAX {
-                    cur = cur.wrapping_add(1);
-                    candidate = (off + cur.wrapping_mul(skip)) % m;
+                    candidate_u64 = (candidate_u64 + skip) % m_u64;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        candidate = candidate_u64 as usize;
+                    }
                 }
                 if let Some(slot) = table.get_mut(candidate) {
                     #[allow(clippy::cast_possible_truncation)]
@@ -163,7 +168,7 @@ impl<'a> MaglevTable<'a> {
                     }
                 }
                 if let Some(nxt) = next.get_mut(i) {
-                    *nxt = cur.wrapping_add(1);
+                    *nxt = (candidate_u64 + skip) % m_u64;
                 }
                 filled += 1;
                 if filled == m {
