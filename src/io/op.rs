@@ -393,6 +393,24 @@ impl Submission {
 
     #[must_use]
     #[inline]
+    pub const fn connect(conn: &TcpConn, peer: SocketAddr) -> Self {
+        Self::new(OpDescriptor::Connect {
+            sock: conn.raw_handle(),
+            peer,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn shutdown(conn: &TcpConn, how: ShutdownHow) -> Self {
+        Self::new(OpDescriptor::Shutdown {
+            sock: conn.raw_handle(),
+            how,
+        })
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn close_raw(handle: RawIoHandle) -> Self {
         Self::new(OpDescriptor::Close { handle })
     }

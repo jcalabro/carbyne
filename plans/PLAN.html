@@ -1113,8 +1113,8 @@
               <li><span class="tick tick-todo">TODO</span><span>Raw Linux <code>io_uring</code> syscalls, ring <code>mmap</code>, fixed buffers &amp; fixed files</span></li>
               <li><span class="tick tick-todo">TODO</span><span>Disk ops (<code>openat2</code>, <code>statx</code>, aligned <code>read</code>/<code>write</code>, <code>fsync</code>, <code>fallocate</code>)</span></li>
               <li><span class="tick tick-todo">TODO</span><span>Net ops (<code>socket</code>, <code>bind</code>, <code>listen</code>, multishot <code>accept</code>/<code>recv</code>, <code>send</code>, timeouts)</span></li>
-              <li><span class="tick tick-todo">TODO</span><span>Zero-allocation cooperative task executor over <code>Pool</code> / <code>SlotMap</code></span></li>
-              <li><span class="tick tick-todo">TODO</span><span><code>SimEngine</code> virtual network + crash/torn-write storage model + Swarm test runner</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Zero-allocation cooperative task executor over <code>Pool</code> / <code>SlotMap</code> + <code>SchedGroup</code> QoS &amp; shard-local sync (<code>rcore::rt</code>, <code>rcore::sync</code>, <code>7.48 ns/task</code>)</span></li>
+              <li><span class="tick tick-next">NEXT</span><span><code>SimEngine</code> virtual network + crash/torn-write storage model + Swarm test runner + single-seed CLI</span></li>
               <li><span class="tick tick-todo">TODO</span><span>Cancellation soundness tests (Miri + live kernel) &amp; multi-Linux QEMU VM matrix</span></li>
             </ul>
           </div>

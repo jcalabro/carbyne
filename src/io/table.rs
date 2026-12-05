@@ -449,8 +449,17 @@ impl fmt::Debug for InFlightTable<'_, '_> {
 }
 
 impl Drop for InFlightTable<'_, '_> {
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
+        self.clear_and_reclaim_all();
+    }
+}
+
+impl<'a, 'pool> InFlightTable<'a, 'pool> {
+    /// Drops all remaining DMA leases (`Staged`, `Submitted`, `Completed`, or `Zombie`), clears
+    /// pending queues, and leaves `self` valid and empty while advancing `SlotMap` generations.
+    #[allow(unsafe_code)]
+    pub fn clear_and_reclaim_all(&mut self) {
+        let track_meta = self.track_debug_meta;
         for (key, slot) in &self.slots {
             let idx = key.index() as usize;
             if slot.dma_tag != DMA_TAG_NONE
@@ -458,6 +467,14 @@ impl Drop for InFlightTable<'_, '_> {
             {
                 // SAFETY: `slot.dma_tag != DMA_TAG_NONE` on a live `SlotMap` entry guarantees initialization.
                 let lease = unsafe { d_slot.assume_init_read() };
+                #[cfg(miri)]
+                // SAFETY: `d_slot` was just moved out.
+                unsafe {
+                    crate::sys::miri_mark_uninit(
+                        d_slot.as_mut_ptr().cast::<u8>(),
+                        size_of::<RawIoLease<'pool>>(),
+                    );
+                }
                 let win = self.slice_windows.get(idx).copied().unwrap_or((0, 0));
                 let _ = reconstruct_dma(lease, slot.dma_tag, win);
             }
@@ -466,11 +483,20 @@ impl Drop for InFlightTable<'_, '_> {
             {
                 let _ = w_slot.take();
             }
+            if track_meta && let Some(entry) = self.debug_meta.get_mut(idx) {
+                entry.state = InFlightSlotState::Free as u8;
+                entry.key_raw = 0;
+            }
         }
+        self.slots.clear();
+        self.staged_queue.clear();
+        self.cancel_queue.clear();
+        self.staged_count = 0;
+        self.submitted_count = 0;
+        self.completed_count = 0;
+        self.zombie_count = 0;
     }
-}
 
-impl<'a, 'pool> InFlightTable<'a, 'pool> {
     /// Carves an `InFlightTable` for up to `capacity` concurrent operations from `arena`.
     /// Leaves `arena` unmodified on error.
     pub fn new_in(arena: &mut Arena<'a>, capacity: u32) -> Result<Self, AllocError> {
@@ -1084,7 +1110,10 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     /// Pops the next target `SlotKey` requiring a kernel `IORING_OP_ASYNC_CANCEL` SQE.
     pub const fn pop_next_cancel_request(&mut self) -> Option<SlotKey> {
         while let Some(key) = self.cancel_queue.pop() {
-            if matches!(self.slot_state(key), InFlightSlotState::Zombie) {
+            if matches!(
+                self.slot_state(key),
+                InFlightSlotState::Zombie | InFlightSlotState::Submitted
+            ) {
                 return Some(key);
             }
         }
@@ -1675,6 +1704,18 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             return Ok((opt_res, dma));
         }
         Err(self.cancel_or_drop(key))
+    }
+
+    /// Requests asynchronous cancellation of a `Submitted` operation while preserving its
+    /// `waiter_task` and `Submitted` state so a deadline-expired `IoFuture` can safely await the
+    /// kernel's cancellation CQE (`-ECANCELED`) and return the owned DMA buffer without UAF.
+    #[inline]
+    pub fn request_cancel_keep_waiter(&mut self, key: SlotKey) -> bool {
+        if self.slot_state(key) == InFlightSlotState::Submitted {
+            self.cancel_queue.try_push(key).is_ok()
+        } else {
+            false
+        }
     }
 
     /// Invoked by `IoFuture::drop` or timeout cancellation.

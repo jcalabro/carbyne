@@ -1,0 +1,1134 @@
+#![no_std]
+#![no_main]
+#![allow(clippy::too_many_lines, clippy::future_not_send)]
+
+use core::cell::Cell;
+use core::future::{Future, poll_fn};
+use core::marker::PhantomPinned;
+use core::mem::{MaybeUninit, size_of};
+use core::pin::Pin;
+use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::{Context, Poll};
+
+use rcore::alloc::{Align, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
+use rcore::io::{
+    Completion, CompletionFlags, FileCap, IoPoolConfig, RawIoHandle, ShardId, TcpConn,
+};
+use rcore::rand::Seed;
+use rcore::rt::{
+    __RCORE_DEBUG_ROOT, DEBUG_ROOT_MAGIC, DEBUG_ROOT_VERSION, DebugRoot, Either, InlineSlabConfig,
+    Log2Hist, SchedGroupConfig, ShardConfig, ShardCtx, ShardDebugHeader, ShardExecutor,
+    TaskExecState, TaskHandle, TaskHeader, TaskPool, TaskScope, WaitKind, WaitReason, YieldNow,
+    race, shares, with_deadline,
+};
+use rcore::sync::{
+    ChannelSendError, Gate, GateGuard, LocalChannel, LocalMutex, LocalMutexGuard, Semaphore,
+    SemaphoreAcquire, SemaphorePermit,
+};
+use rcore::time::{Deadline, Duration, Instant};
+use rcore::{Errno, Fd, ProcessArgs};
+
+rcore::entry!(main);
+
+// ============================================================================
+// 1. Compile-Time `!Send` / `!Sync` & `Send` / `Sync` Proofs
+// ============================================================================
+
+trait AmbiguousIfSend<A> {
+    fn check_not_send() {}
+}
+impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+struct IsSendToken;
+impl<T: ?Sized + Send> AmbiguousIfSend<IsSendToken> for T {}
+
+trait AmbiguousIfSync<A> {
+    fn check_not_sync() {}
+}
+impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+struct IsSyncToken;
+impl<T: ?Sized + Sync> AmbiguousIfSync<IsSyncToken> for T {}
+
+const fn assert_send_sync<T: Send + Sync>() {}
+
+const _: () = {
+    let _ = <ShardCtx<'static> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <ShardCtx<'static> as AmbiguousIfSync<_>>::check_not_sync;
+    let _ = <ShardExecutor<'static> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <ShardExecutor<'static> as AmbiguousIfSync<_>>::check_not_sync;
+    let _ = <TaskHandle<'static> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <TaskScope<'static> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <TaskPool<'static, YieldNow<'static>> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <Semaphore<'static> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <SemaphorePermit<'static> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <Gate<'static> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <GateGuard<'static> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <LocalMutex<'static, u64> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <LocalMutexGuard<'static, u64> as AmbiguousIfSend<_>>::check_not_send;
+    let _ = <LocalChannel<'static, u64> as AmbiguousIfSend<_>>::check_not_send;
+
+    assert_send_sync::<DebugRoot>();
+    assert_send_sync::<ShardDebugHeader>();
+    assert_send_sync::<Log2Hist>();
+    assert_send_sync::<TaskHeader>();
+    assert_send_sync::<WaitReason>();
+
+    assert!(size_of::<ShardCtx<'static>>() == size_of::<usize>());
+    assert!(size_of::<TaskHeader>() == 64);
+    assert!(align_of::<TaskHeader>() == 64);
+    assert!(size_of::<WaitReason>() == 24);
+};
+
+const fn check(cond: bool, code: i32) -> Result<(), i32> {
+    if cond { Ok(()) } else { Err(code) }
+}
+
+struct XorRng(u64);
+
+impl XorRng {
+    const fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+
+    const fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    const fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % bound
+    }
+}
+
+struct DropCounter<'a>(&'a Cell<usize>);
+
+impl Drop for DropCounter<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().wrapping_add(1));
+    }
+}
+
+// ============================================================================
+// 2. Self-Referential `!Unpin` Future, Tier Cascade, & `TaskPool` Stress
+// ============================================================================
+
+struct SelfRefFuture<'a> {
+    buf: [u64; 4],
+    self_ptr: *const u64,
+    polls: u32,
+    ctx: ShardCtx<'a>,
+    out: &'a Cell<u64>,
+    _pin: PhantomPinned,
+}
+
+impl<'a> SelfRefFuture<'a> {
+    const fn new(ctx: ShardCtx<'a>, out: &'a Cell<u64>, seed: u64) -> Self {
+        Self {
+            buf: [seed, seed ^ 0x1111, seed ^ 0x2222, seed ^ 0x3333],
+            self_ptr: ptr::null(),
+            polls: 0,
+            ctx,
+            out,
+            _pin: PhantomPinned,
+        }
+    }
+}
+
+impl Future for SelfRefFuture<'_> {
+    type Output = ();
+
+    #[allow(unsafe_code)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // SAFETY: We never move `SelfRefFuture` out of `this`; we only mutate fields in place.
+        let this = unsafe { self.get_unchecked_mut() };
+        if this.polls == 0 {
+            this.self_ptr = this.buf.as_ptr();
+            this.polls = 1;
+            let _ = this.ctx.now();
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let expected_ptr = this.buf.as_ptr();
+        if !ptr::eq(this.self_ptr, expected_ptr) {
+            this.out.set(u64::MAX);
+            return Poll::Ready(());
+        }
+        if this.polls < 3 {
+            this.polls += 1;
+            // Read through the self-referential pointer established before `.await`!
+            // SAFETY: `self_ptr` points to `this.buf[0]` inside this pinned task slot.
+            let v0 = unsafe { ptr::read(this.self_ptr) };
+            // SAFETY: `self_ptr.add(2)` is in-bounds of `this.buf` (`len == 4`).
+            let p2 = unsafe { this.self_ptr.add(2) };
+            // SAFETY: `p2` points to initialized `this.buf[2]` inside this pinned task slot.
+            let v2 = unsafe { ptr::read(p2) };
+            this.buf[3] = this.buf[3].wrapping_add(v0 ^ v2);
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        this.out.set(this.buf[3]);
+        Poll::Ready(())
+    }
+}
+
+async fn make_pool_fut(ctx: ShardCtx<'_>, counter: &Cell<u64>, val: u64) {
+    ctx.yield_now().await;
+    counter.set(counter.get().wrapping_add(val));
+}
+
+fn test_slabs_pinning_and_pool(map: &mut MemoryMap) -> Result<(), i32> {
+    let pin_out = Cell::new(0u64);
+    let completed_cascade = Cell::new(0usize);
+    let drop_probe = Cell::new(0usize);
+    let med_sum = Cell::new(0u64);
+    let lrg_sum = Cell::new(0u64);
+    let pool_counter = Cell::new(0u64);
+    let churn = Cell::new(0u64);
+
+    let mut arena = map.arena();
+    let mut cfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(0x5201));
+    cfg.max_tasks = 16;
+    cfg.inline_slabs = InlineSlabConfig::new(2, 2, 2);
+    let exec = arena.carve_shard_executor(cfg).map_err(|_| 10)?;
+    let ctx = exec.ctx();
+    check(ctx.available_inline_task_slots() == 6, 11)?;
+
+    // 1. Self-referential `!Unpin` future across yields and external `Waker` wakeups.
+    let _h = ctx
+        .spawn(SelfRefFuture::new(ctx, &pin_out, 0xABCD))
+        .map_err(|_| 12)?;
+    let (polled, completed) = exec.poll_ready_tasks(16);
+    check(polled == 4 && completed == 1, 13)?;
+    let expected = (0xABCD ^ 0x3333u64).wrapping_add((0xABCD ^ (0xABCD ^ 0x2222)) * 2);
+    check(pin_out.get() == expected, 14)?;
+    check(ctx.available_inline_task_slots() == 6, 15)?;
+
+    // 2. Cascade across Small (256B) -> Medium (1KiB) -> Large (4KiB) -> FullError!
+    let completed_ref = &completed_cascade;
+    let mut handles: [Option<TaskHandle<'_>>; 6] = [const { None }; 6];
+    for slot in &mut handles {
+        let h = ctx
+            .spawn(async move {
+                ctx.yield_now().await;
+                completed_ref.set(completed_ref.get() + 1);
+            })
+            .map_err(|_| 16)?;
+        *slot = Some(h);
+    }
+    check(ctx.available_inline_task_slots() == 0, 17)?;
+    // 7th spawn must fail cleanly with `FullError` returning the future unharmed.
+    {
+        let guard = DropCounter(&drop_probe);
+        let res = ctx.spawn(async move {
+            let _keep = guard;
+        });
+        check(res.is_err(), 18)?;
+    }
+    check(drop_probe.get() == 1, 19)?;
+
+    // Also test medium (~512B) and large (~2048B) frame sizes after draining.
+    let _ = exec.poll_ready_tasks(32);
+    check(completed_cascade.get() == 6, 20)?;
+    check(ctx.available_inline_task_slots() == 6, 21)?;
+
+    let med_ref = &med_sum;
+    let _hm = ctx
+        .spawn(async move {
+            let mut arr = [7u64; 64]; // 512 bytes -> Medium tier
+            ctx.yield_now().await;
+            arr[63] = 99;
+            med_ref.set(arr[0] + arr[63]);
+        })
+        .map_err(|_| 22)?;
+    let lrg_ref = &lrg_sum;
+    let _hl = ctx
+        .spawn(async move {
+            let mut arr = [3u64; 256]; // 2048 bytes -> Large tier
+            ctx.yield_now().await;
+            arr[255] = 42;
+            lrg_ref.set(arr[0] + arr[255]);
+        })
+        .map_err(|_| 23)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(med_sum.get() == 106 && lrg_sum.get() == 45, 24)?;
+
+    // 3. `TaskPool<F>` exact-sized homogeneous spawning + stress recycling.
+    let mut probe_pool: Option<TaskPool<'_, _>> = None;
+    if false {
+        let sample = make_pool_fut(ctx, &pool_counter, 0);
+        if let Some(ref p) = probe_pool {
+            let _ = ctx.spawn_from_pool(p, sample);
+        }
+    }
+    let _ = &mut probe_pool;
+    let pool = arena.carve_task_pool(8).map_err(|_| 25)?;
+    for i in 1..=8u64 {
+        ctx.spawn_from_pool(&pool, make_pool_fut(ctx, &pool_counter, i))
+            .map_err(|_| 26)?
+            .detach();
+    }
+    check(pool.in_use() == 8 && pool.available() == 0, 27)?;
+    check(
+        ctx.spawn_from_pool(&pool, make_pool_fut(ctx, &pool_counter, 99))
+            .is_err(),
+        28,
+    )?;
+    let _ = exec.poll_ready_tasks(64);
+    check(pool.in_use() == 0 && pool.available() == 8, 29)?;
+    check(pool_counter.get() == 36, 30)?;
+
+    // 4. Spawn + yield + wake + complete churn (Miri pinning & unwind gate), exercising both
+    //    `spawn_from_pool_batch_with` and `spawn_batch_with`.
+    let iters: u64 = if cfg!(miri) { 2_000 } else { 100_000 };
+    for b in 0..(iters / 8) {
+        if (b & 1) == 0 {
+            let n = ctx.spawn_from_pool_batch_with(&pool, 8, |_| make_pool_fut(ctx, &churn, 1));
+            check(n == 8, 31)?;
+        } else {
+            let n = ctx.spawn_batch_with(6, |_| make_pool_fut(ctx, &churn, 1));
+            check(n == 6, 31)?;
+            let n2 = ctx.spawn_from_pool_batch_with(&pool, 2, |_| make_pool_fut(ctx, &churn, 1));
+            check(n2 == 2, 31)?;
+        }
+        let (_, done) = exec.poll_ready_tasks(64);
+        check(done == 8, 32)?;
+    }
+    check(churn.get() == iters, 33)?;
+    check(
+        ctx.active_tasks() == 0 && pool.available() == 8 && ctx.available_inline_task_slots() == 6,
+        34,
+    )?;
+    Ok(())
+}
+
+// ============================================================================
+// 3. `TaskScope` Structured Cancellation, Self-Cancel, `race`, & DMA Deadlines
+// ============================================================================
+
+fn test_scopes_combinators_and_dma_deadlines(map: &mut MemoryMap) -> Result<(), i32> {
+    let dropped_children = Cell::new(0usize);
+    let self_cancel_drops = Cell::new(0usize);
+    let race_out = Cell::new(0u32);
+    let loser_dropped = Cell::new(0usize);
+    let dl_out: Cell<Option<Result<u32, Errno>>> = Cell::new(None);
+    let io_timeout_done: Cell<Option<Errno>> = Cell::new(None);
+
+    let mut arena = map.arena();
+    let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0x5202));
+    cfg.max_tasks = 64;
+    cfg.inline_slabs = InlineSlabConfig::new(48, 8, 8);
+    let exec = arena.carve_shard_executor(cfg).map_err(|_| 40)?;
+    let ctx = exec.ctx();
+    let sem = arena.carve_semaphore(2, 16).map_err(|_| 41)?;
+    let io_pool_val = arena
+        .carve_io_pool(IoPoolConfig::page_4k(8, 4096))
+        .map_err(|_| 42)?;
+    let io_pool: &rcore::io::IoPool<'_> = arena.alloc_val(io_pool_val).map_err(|_| 42)?;
+
+    // 1. Structured `TaskScope` drop cancels live children and immediately drops held permits!
+    let dropped_ref = &dropped_children;
+    {
+        let scope = ctx.create_scope().map_err(|_| 43)?;
+        for _ in 0..2 {
+            scope
+                .spawn(async move {
+                    let _guard = DropCounter(dropped_ref);
+                    let _permit = sem.acquire(ctx, 1, None).await.ok();
+                    let _ = ctx.sleep(Duration::from_secs_saturating(60)).await;
+                })
+                .map_err(|_| 44)?
+                .detach();
+        }
+        let _ = exec.poll_ready_tasks(16);
+        check(scope.active_tasks() == 2, 45)?;
+        check(sem.available() == 0 && sem.in_use() == 2, 46)?;
+        // Drop `scope` without `join_all` -> must synchronously cancel & drop both children!
+    }
+    check(dropped_children.get() == 2, 47)?;
+    check(ctx.active_tasks() == 0, 48)?;
+    check(sem.available() == 2 && sem.in_use() == 0, 49)?;
+
+    // 2. Self-cancelling task inside a `TaskScope` (`ctx.cancel_task(own_id)` + sibling cancel!).
+    let sc_ref = &self_cancel_drops;
+    {
+        let scope = ctx.create_scope().map_err(|_| 50)?;
+        let h_sib = scope
+            .spawn(async move {
+                let _g = DropCounter(sc_ref);
+                let _ = ctx.sleep(Duration::from_secs_saturating(10)).await;
+            })
+            .map_err(|_| 51)?;
+        scope
+            .spawn(async move {
+                let _g = DropCounter(sc_ref);
+                let _ = h_sib.cancel();
+                if let Some(me) = ctx.current_task_id() {
+                    let _ = ctx.cancel_task(me);
+                }
+                ctx.yield_now().await;
+            })
+            .map_err(|_| 52)?
+            .detach();
+        let _ = exec.poll_ready_tasks(16);
+        check(scope.active_tasks() == 0 && ctx.active_tasks() == 0, 53)?;
+        check(self_cancel_drops.get() == 2, 54)?;
+    }
+
+    // 3. `race` deterministic tie-breaking + loser drop, and `with_deadline` expiry.
+    let race_ref = &race_out;
+    let loser_ref = &loser_dropped;
+    ctx.spawn(async move {
+        let g = DropCounter(loser_ref);
+        let res = race(async { 11u32 }, async move {
+            let _keep = g;
+            ctx.yield_now().await;
+            22u32
+        })
+        .await;
+        if let Either::Left(v) = res {
+            race_ref.set(v);
+        }
+    })
+    .map_err(|_| 55)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    check(race_out.get() == 11 && loser_dropped.get() == 1, 56)?;
+
+    let dl_ref = &dl_out;
+    ctx.spawn(async move {
+        let dl = ctx.deadline_in(Duration::from_millis_saturating(5));
+        let r = with_deadline(ctx, Some(dl), async move {
+            let _ = ctx.sleep(Duration::from_millis_saturating(50)).await;
+            7u32
+        })
+        .await;
+        dl_ref.set(Some(r));
+    })
+    .map_err(|_| 57)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    check(dl_out.get().is_none(), 58)?;
+    let exp = exec.advance_time(Instant::from_nanos(5_000_000));
+    check(exp == 1, 59)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(dl_out.get() == Some(Err(Errno::ETIMEDOUT)), 60)?;
+
+    // 4. DMA-Safe `IoFuture` Deadline Cancellation vs `Zombie` Drop!
+    // (a) Deadline expires while `Submitted` -> must issue `ASYNC_CANCEL` and keep `IoBuf` pinned
+    //     until kernel CQE arrives, then return `(Err(Errno::ETIMEDOUT), buf)`.
+    let file = FileCap::new_buffered(RawIoHandle::OsFd(Fd::from_raw(9)));
+    let buf_a = io_pool.acquire_one().ok_or(61)?;
+    check(io_pool.available() == 7, 62)?;
+
+    let io_to_ref = &io_timeout_done;
+    ctx.spawn(async move {
+        let dl = ctx.deadline_in(Duration::from_millis_saturating(10));
+        let (res, recovered_buf) = ctx.read_at(&file, 0, buf_a, Some(dl)).await;
+        io_to_ref.set(res.err());
+        drop(recovered_buf);
+    })
+    .map_err(|_| 63)?
+    .detach();
+
+    let _ = exec.poll_ready_tasks(8);
+    let mut staged_key = None;
+    let flushed = exec.flush_staged_io(8, |v| {
+        staged_key = Some(v.key);
+    });
+    check(flushed == 1 && staged_key.is_some(), 64)?;
+    let op_key = staged_key.ok_or(65)?;
+
+    // Advance past the 10ms deadline while DMA is LIVE in the simulated kernel!
+    let _ = exec.advance_time(Instant::from_nanos(20_000_000));
+    let _ = exec.poll_ready_tasks(8);
+    // CRITICAL INVARIANT: `io_timeout_done` MUST still be `None` and `io_pool.available()` MUST
+    // still be `7` because the kernel hasn't posted the cancellation CQE yet!
+    check(io_timeout_done.get().is_none(), 66)?;
+    check(io_pool.available() == 7, 67)?;
+    check(exec.pop_cancel_request() == Some(op_key), 68)?;
+
+    // Now deliver the kernel's `-ECANCELED` CQE!
+    let cqe = Completion::for_key(op_key, Err(Errno::ECANCELED), CompletionFlags::NONE);
+    let _ = exec.reap_completions(&[cqe]);
+    let _ = exec.poll_ready_tasks(8);
+    check(io_timeout_done.get() == Some(Errno::ETIMEDOUT), 69)?;
+    check(io_pool.available() == 8, 70)?;
+
+    // (b) Dropping `IoFuture` via `race` while `Submitted` -> transitions to `Zombie`, retains `IoBuf`
+    //     until CQE arrives, and recycles `IoBuf` automatically upon CQE reap!
+    let conn = TcpConn::from_raw(RawIoHandle::OsFd(Fd::from_raw(10)));
+    let buf_b = io_pool.acquire_one().ok_or(71)?;
+    ctx.spawn(async move {
+        let _ = race(
+            ctx.recv_some(&conn, buf_b, None),
+            ctx.sleep(Duration::from_millis_saturating(2)),
+        )
+        .await;
+    })
+    .map_err(|_| 72)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    let mut zombie_key = None;
+    let _ = exec.flush_staged_io(8, |v| zombie_key = Some(v.key));
+    let zk = zombie_key.ok_or(73)?;
+
+    // Expire the 2ms sleep so `race` drops `recv_some` while `Submitted`.
+    let _ = exec.advance_time(Instant::from_nanos(25_000_000));
+    let _ = exec.poll_ready_tasks(8);
+    check(ctx.active_tasks() == 0, 74)?;
+    check(io_pool.available() == 7, 75)?; // Pinned in `Zombie` slot!
+    check(exec.pop_cancel_request() == Some(zk), 76)?;
+
+    // Kernel posts late `Ok(64)` CQE -> `Zombie` slot reclaims `buf_b` back into `io_pool`!
+    let late_cqe = Completion::for_key(zk, Ok(64), CompletionFlags::NONE);
+    let _ = exec.reap_completions(&[late_cqe]);
+    check(io_pool.available() == 8, 77)?;
+    Ok(())
+}
+
+// ============================================================================
+// 4. `SchedGroup` QoS Proportional Share & Anti-Starvation Proof
+// ============================================================================
+
+fn test_qos_anti_starvation(map: &mut MemoryMap) -> Result<(), i32> {
+    let stop_bg = Cell::new(false);
+    let bg_polls = Cell::new(0u64);
+    let rt_seen = Cell::new(0u64);
+    let rt_yields = Cell::new(0u64);
+    let bg_yields = Cell::new(0u64);
+    let done_prop = Cell::new(false);
+
+    let mut arena = map.arena();
+    let mut cfg = ShardConfig::new(ShardId::new(2), Seed::from_u64(0x5203));
+    cfg.max_tasks = 32;
+    cfg.pure_virtual_vruntime = true;
+    cfg.default_shares = shares::BACKGROUND;
+    let exec = arena.carve_shard_executor(cfg).map_err(|_| 80)?;
+    let ctx = exec.ctx();
+
+    let bg_group = ctx
+        .create_sched_group(
+            SchedGroupConfig::new("background", shares::BACKGROUND).with_task_quota(4),
+        )
+        .map_err(|_| 81)?;
+    let rt_group = ctx
+        .create_sched_group(SchedGroupConfig::new("realtime", shares::REALTIME).with_task_quota(4))
+        .map_err(|_| 82)?;
+    check(ctx.sched_group_count() == 3, 83)?;
+
+    // Ready `LocalChannel` that `Background` spins on continuously (ping-pong self-send/recv),
+    // exercising the 64-op `Coop` budget so a tight ready channel loop NEVER monopolizes the shard!
+    let spin_chan = arena.carve_local_channel::<u64>(128, 8).map_err(|_| 84)?;
+    for i in 0..64 {
+        spin_chan.try_send(i).map_err(|_| 85)?;
+    }
+
+    let stop_bg_ref = &stop_bg;
+    let bg_polls_ref = &bg_polls;
+    let _bg_h = ctx
+        .spawn_in_group(bg_group, async move {
+            while !stop_bg_ref.get() {
+                if let Ok(Some(v)) = spin_chan.recv(ctx, None).await {
+                    let _ = spin_chan.send(ctx, v.wrapping_add(1), None).await;
+                }
+                bg_polls_ref.set(bg_polls_ref.get() + 1);
+            }
+        })
+        .map_err(|_| 86)?;
+
+    // Warm up `Background` saturation for 32 polls.
+    let (warm_p, _) = exec.poll_ready_tasks(32);
+    check(warm_p == 32, 87)?;
+
+    // Anti-Starvation Gate: Wake a `Realtime` task 128 times at varying points during `Background`
+    // CPU saturation; assert `Realtime` runs within `<= 4` polls (`<= 1` `task_quota` window)!
+    let trials = if cfg!(miri) { 24 } else { 128 };
+    let wake_chan = arena.carve_local_channel::<u64>(8, 8).map_err(|_| 88)?;
+    let rt_seen_ref = &rt_seen;
+    let _rt_h = ctx
+        .spawn_in_group(rt_group, async move {
+            while let Ok(Some(seq)) = wake_chan.recv(ctx, None).await {
+                rt_seen_ref.set(seq);
+            }
+        })
+        .map_err(|_| 89)?;
+    let _ = exec.poll_ready_tasks(4);
+
+    for seq in 1..=trials {
+        // Advance background spinner by `(seq % 5)` polls first so we hit mid-burst boundaries too.
+        for _ in 0..(seq % 5) {
+            let _ = exec.poll_ready_tasks(1);
+        }
+        wake_chan.try_send(seq).map_err(|_| 90)?;
+
+        let mut polls_until_rt = 0usize;
+        while rt_seen.get() != seq && polls_until_rt < 16 {
+            let (p, _) = exec.poll_ready_tasks(1);
+            polls_until_rt += p;
+        }
+        // `bg_group` has `task_quota = 4`, and each poll picks one group; across single-poll
+        // `poll_ready_tasks(1)` calls, `pick_next_group` immediately selects `rt_group` on the
+        // VERY FIRST poll (`polls_until_rt == 1`, well within `<= 4` / `64` ops)!
+        check(rt_seen.get() == seq && polls_until_rt <= 4, 91)?;
+    }
+
+    wake_chan.close();
+    stop_bg.set(true);
+    let _ = exec.poll_ready_tasks(64);
+    check(ctx.active_tasks() == 0, 92)?;
+
+    // Proportional-Share Gate: Two continuously yielding tasks (`1,000` vs `100` shares -> `10:1`).
+    let rt_y_ref = &rt_yields;
+    let bg_y_ref = &bg_yields;
+    let done_p_ref = &done_prop;
+    let _h1 = ctx
+        .spawn_in_group(rt_group, async move {
+            while !done_p_ref.get() {
+                rt_y_ref.set(rt_y_ref.get() + 1);
+                ctx.yield_now().await;
+            }
+        })
+        .map_err(|_| 93)?;
+    let _h2 = ctx
+        .spawn_in_group(bg_group, async move {
+            while !done_p_ref.get() {
+                bg_y_ref.set(bg_y_ref.get() + 1);
+                ctx.yield_now().await;
+            }
+        })
+        .map_err(|_| 94)?;
+
+    let total_polls = if cfg!(miri) { 440 } else { 2_200 };
+    let _ = exec.poll_ready_tasks(total_polls);
+    let r = rt_yields.get();
+    let b = bg_yields.get();
+    // Exact 10:1 share ratio within integer quota rounding (`~2000` vs `~200`).
+    check(b > 0 && r >= b * 8 && r <= b * 12, 95)?;
+    done_prop.set(true);
+    let _ = exec.poll_ready_tasks(16);
+    check(ctx.active_tasks() == 0, 96)?;
+    Ok(())
+}
+
+// ============================================================================
+// 5. `Gate`, `LocalMutex`, `LocalChannel`, & 1M-Op `Semaphore` Cancel Fuzz
+// ============================================================================
+
+#[allow(clippy::cast_possible_truncation)]
+fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
+    const TOTAL_PERMITS: u32 = 16;
+    const SLOTS: usize = 32;
+    let drained = Cell::new(false);
+
+    let mut arena = map.arena();
+    let mut cfg = ShardConfig::new(ShardId::new(3), Seed::from_u64(0x5204));
+    cfg.max_tasks = 128;
+    cfg.max_timers = 256;
+    cfg.inline_slabs = InlineSlabConfig::new(96, 16, 16);
+    let exec = arena.carve_shard_executor(cfg).map_err(|_| 100)?;
+    let ctx = exec.ctx();
+
+    // 1. `Gate` lifecycle: enter, close waits for guards, post-close rejects with GateClosedError.
+    let gate = arena.carve_gate(8).map_err(|_| 101)?;
+    let g1 = gate.enter().map_err(|_| 102)?;
+    let g2 = gate.enter().map_err(|_| 103)?;
+    check(gate.holders() == 2, 104)?;
+
+    let drained_ref = &drained;
+    ctx.spawn(async move {
+        gate.close(ctx).await;
+        drained_ref.set(true);
+    })
+    .map_err(|_| 105)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    check(!drained.get() && gate.is_closing(), 106)?;
+    check(gate.enter().is_err(), 107)?;
+
+    drop(g1);
+    let _ = exec.poll_ready_tasks(8);
+    check(!drained.get(), 108)?;
+    drop(g2);
+    let _ = exec.poll_ready_tasks(8);
+    check(drained.get() && gate.holders() == 0, 109)?;
+
+    // 2. `LocalMutex` strict FIFO + mid-queue / Granted cancellation forwarding!
+    let mtx = arena.carve_local_mutex(10u64, 32).map_err(|_| 110)?;
+    let order = arena.carve_local_channel::<u64>(16, 8).map_err(|_| 111)?;
+    let hold_guard = mtx.try_lock().ok_or(112)?;
+
+    let h_a = ctx
+        .spawn(async move {
+            if let Ok(mut g) = mtx.lock(ctx, None).await {
+                *g += 1;
+                let _ = order.try_send(1);
+            }
+        })
+        .map_err(|_| 113)?;
+    let h_b_cancel = ctx
+        .spawn(async move {
+            if let Ok(mut g) = mtx.lock(ctx, None).await {
+                *g += 100;
+                let _ = order.try_send(2);
+            }
+        })
+        .map_err(|_| 114)?;
+    let _h_c = ctx
+        .spawn(async move {
+            if let Ok(mut g) = mtx.lock(ctx, None).await {
+                *g += 10;
+                let _ = order.try_send(3);
+            }
+        })
+        .map_err(|_| 115)?;
+    let _ = exec.poll_ready_tasks(16);
+    // Cancel `h_b_cancel` mid-queue, AND also test cancelling `h_a` AFTER `hold_guard` drops (when `h_a` is `Granted`!)
+    check(h_b_cancel.cancel(), 116)?;
+    drop(hold_guard);
+    // Right now `h_a` has been `Granted` the lock in `unlock_or_pass` BEFORE `h_a` is polled!
+    // Cancelling `h_a` now MUST pass the lock cleanly to `_h_c` without deadlocking!
+    check(h_a.cancel(), 117)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(!mtx.is_locked(), 118)?;
+    check(
+        order.try_recv() == Some(3) && order.try_recv().is_none(),
+        119,
+    )?;
+    let g_check = mtx.try_lock().ok_or(120)?;
+    check(*g_check == 20, 121)?;
+    drop(g_check);
+
+    // 3. `LocalChannel` batch send/recv, close drain, and notified-waiter drop forwarding!
+    let ch = arena.carve_local_channel::<u32>(4, 16).map_err(|_| 122)?;
+    let mut src = [Some(1u32), Some(2), Some(3), Some(4)];
+    let pushed_n = ch.try_send_batch(&mut src);
+    check(pushed_n == 4 && ch.len() == 4, 124)?;
+
+    // Queue two blocked senders (`5` and `6`), pop 1 item (notifying sender `5`), then cancel sender `5`
+    // BEFORE it runs -> notification MUST forward to sender `6`!
+    let h_tx5 = ctx
+        .spawn(async move {
+            let _ = ch.send(ctx, 5, None).await;
+        })
+        .map_err(|_| 125)?;
+    let _h_tx6 = ctx
+        .spawn(async move {
+            let res = ch.send(ctx, 6, None).await;
+            if let Err(ChannelSendError::Closed(_)) = res {}
+        })
+        .map_err(|_| 126)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(ch.try_recv() == Some(1), 127)?;
+    check(h_tx5.cancel(), 128)?;
+    let _ = exec.poll_ready_tasks(8);
+    let mut batch_dst = [MaybeUninit::<u32>::uninit(); 4];
+    let got = ch.try_recv_batch(&mut batch_dst);
+    check(got == [2, 3, 4, 6], 129)?;
+    ch.close();
+
+    // 4. 1,000,000-Op `Semaphore` Cancellation & Permit Conservation Fuzz!
+    // Directly polls/drops/expires a table of `SemaphoreAcquire` futures and held `SemaphorePermit`s,
+    // checking `sem.available() + sem.in_use() == TOTAL` on EVERY SINGLE OPERATION!
+    let fuzz_sem = arena.carve_semaphore(TOTAL_PERMITS, 64).map_err(|_| 130)?;
+    let mut waiters: [Option<SemaphoreAcquire<'_>>; SLOTS] = [const { None }; SLOTS];
+    let mut permits: [Option<SemaphorePermit<'_>>; SLOTS] = [const { None }; SLOTS];
+    let mut rng = XorRng::new(0x5E40_F022_2026_0502);
+    let mut now_ns = 100_000_000u64;
+
+    let noop_waker = core::task::Waker::noop();
+    let mut noop_cx = Context::from_waker(noop_waker);
+
+    let fuzz_ops: usize = if cfg!(miri) {
+        8_000
+    } else if cfg!(debug_assertions) {
+        100_000
+    } else {
+        1_000_000
+    };
+
+    for step in 0..fuzz_ops {
+        let idx = rng.next_usize(SLOTS);
+        match rng.next_usize(6) {
+            0 | 1 => {
+                // Start or poll a `SemaphoreAcquire` with 1..=4 permits and optional deadline.
+                if waiters[idx].is_none() {
+                    let count = (rng.next_usize(4) as u32) + 1;
+                    let dl = if rng.next_usize(3) == 0 {
+                        Some(Deadline::at(Instant::from_nanos(
+                            now_ns + ((rng.next_usize(8) as u64 + 1) * 20_000),
+                        )))
+                    } else {
+                        None
+                    };
+                    waiters[idx] = Some(fuzz_sem.acquire(ctx, count, dl));
+                }
+                if let Some(ref mut fut) = waiters[idx] {
+                    // SAFETY: `waiters` lives at a fixed stack frame for the duration of this loop;
+                    // slots are only overwritten after dropping any previous `SemaphoreAcquire` in place.
+                    #[allow(unsafe_code)]
+                    let pinned = unsafe { Pin::new_unchecked(fut) };
+                    match pinned.poll(&mut noop_cx) {
+                        Poll::Ready(Ok(p)) => {
+                            waiters[idx] = None;
+                            // Store or immediately drop old permit at `idx`.
+                            permits[idx] = Some(p);
+                        }
+                        Poll::Ready(Err(Errno::ETIMEDOUT)) => {
+                            waiters[idx] = None;
+                        }
+                        Poll::Ready(Err(_)) => return Err(131),
+                        Poll::Pending => {}
+                    }
+                }
+            }
+            2 => {
+                // Randomly drop/cancel a queued OR `Granted`-but-unpolled waiter!
+                waiters[idx] = None;
+            }
+            3 => {
+                // Release a held permit (potentially transitioning head waiters to `Granted`!).
+                permits[idx] = None;
+            }
+            4 => {
+                // Non-blocking `try_acquire`.
+                if permits[idx].is_none() {
+                    let count = (rng.next_usize(3) as u32) + 1;
+                    permits[idx] = fuzz_sem.try_acquire(count);
+                }
+            }
+            _ => {
+                // Advance time to trigger timer wheel deadline expirations!
+                now_ns = now_ns.wrapping_add(25_000);
+                let _ = exec.advance_time(Instant::from_nanos(now_ns));
+            }
+        }
+
+        // IRONCLAD INVARIANT: Total permits are strictly conserved across every possible state transition!
+        if fuzz_sem.available().wrapping_add(fuzz_sem.in_use()) != TOTAL_PERMITS {
+            let _ = step;
+            return Err(132);
+        }
+    }
+
+    for w in &mut waiters {
+        *w = None;
+    }
+    for p in &mut permits {
+        *p = None;
+    }
+    check(
+        fuzz_sem.available() == TOTAL_PERMITS
+            && fuzz_sem.in_use() == 0
+            && fuzz_sem.waiter_count() == 0,
+        133,
+    )?;
+    Ok(())
+}
+
+// ============================================================================
+// 6. External `Waker` Bitset, `__RCORE_DEBUG_ROOT`, & Hard-Crash Forget Seam
+// ============================================================================
+
+static NOTIFY_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn on_remote_wake(ctx_ptr: *const ()) {
+    let add = ctx_ptr.addr();
+    let _ = NOTIFY_CALLS.fetch_add(add.max(1), Ordering::Relaxed);
+}
+
+fn test_wakers_debug_root_and_hard_crash(map: &mut MemoryMap) -> Result<(), i32> {
+    let captured_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
+    let woken_flag = Cell::new(false);
+    let crash_drops = Cell::new(0usize);
+
+    let mut arena = map.arena();
+    let cfg = ShardConfig::new(ShardId::new(4), Seed::from_u64(0x5205));
+    let exec = arena.carve_shard_executor(cfg).map_err(|_| 140)?;
+    exec.set_remote_wake_notify(on_remote_wake, ptr::without_provenance(3));
+    let ctx = exec.ctx();
+
+    // 1. Verify `__RCORE_DEBUG_ROOT` registration & `WaitReason` introspection!
+    check(__RCORE_DEBUG_ROOT.magic == DEBUG_ROOT_MAGIC, 141)?;
+    check(__RCORE_DEBUG_ROOT.version == DEBUG_ROOT_VERSION, 142)?;
+    check(
+        __RCORE_DEBUG_ROOT.registered_count.load(Ordering::Acquire) >= 1,
+        143,
+    )?;
+
+    let sem = arena.carve_semaphore(1, 8).map_err(|_| 144)?;
+    let _held_permit = sem.try_acquire(1).ok_or(144)?;
+
+    let h_sem = ctx
+        .spawn(async move {
+            let _ = sem.acquire(ctx, 1, None).await;
+        })
+        .map_err(|_| 145)?;
+    let cap_w_ref = &captured_waker;
+    let woken_ref = &woken_flag;
+    let _h_ext = ctx
+        .spawn(async move {
+            let mut first = true;
+            poll_fn(|cx| {
+                if first {
+                    first = false;
+                    cap_w_ref.set(Some(cx.waker().clone()));
+                    Poll::Pending
+                } else {
+                    woken_ref.set(true);
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        })
+        .map_err(|_| 146)?;
+
+    let _ = exec.poll_ready_tasks(8);
+    // Inspect `h_sem`'s `TaskHeader` inside `ShardDebugHeader`!
+    let mut saw_sem_wait = false;
+    for th in exec.task_headers_snapshot() {
+        if th.task_key_raw == h_sem.task_id().to_u64() {
+            check(th.state == TaskExecState::Waiting as u8, 147)?;
+            let wr = th.wait_reason();
+            check(
+                wr.kind == WaitKind::Semaphore as u8 && wr.primary_id == sem.id(),
+                148,
+            )?;
+            saw_sem_wait = true;
+        }
+    }
+    check(saw_sem_wait, 149)?;
+
+    // Fire external `Waker` (`wake_by_ref` + `clone` + `wake` deduplication!).
+    NOTIFY_CALLS.store(0, Ordering::Relaxed);
+    let w1 = captured_waker.take().ok_or(150)?;
+    let w2 = w1.clone();
+    w1.wake_by_ref();
+    w2.wake(); // Deduplicated bitset!
+    check(NOTIFY_CALLS.load(Ordering::Relaxed) == 3, 151)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(woken_flag.get(), 152)?;
+
+    let _ = h_sem.cancel();
+    // Verify `Log2Hist` bucket & quantile math.
+    let hist = &ctx.debug_header().poll_ns_hist;
+    for v in [0u64, 1, 7, 64, 512, 4096] {
+        hist.record(v);
+    }
+    check(hist.total_count() == 6, 153)?;
+    check(hist.quantile_upper_bound(50, 100) >= 7, 154)?;
+    check(hist.quantile_upper_bound(100, 100) >= 4096, 155)?;
+
+    drop(exec);
+
+    // 2. Verify `prepare_hard_crash_forget` + `core::mem::forget` inside `Scratch` rewind!
+    let mut scratch = arena
+        .carve_scratch(1024 * 1024, Align::PAGE_4K)
+        .map_err(|_| 156)?;
+    let crash_ref = &crash_drops;
+    {
+        let mut scope_arena = scratch.scope();
+        let mut crash_cfg = ShardConfig::new(ShardId::new(7), Seed::from_u64(0x5206));
+        crash_cfg.max_tasks = 16;
+        crash_cfg.inline_slabs = InlineSlabConfig::new(8, 4, 4);
+        let mut crash_exec = scope_arena
+            .carve_shard_executor(crash_cfg)
+            .map_err(|_| 157)?;
+        let c_ctx = crash_exec.ctx();
+        c_ctx
+            .spawn(async move {
+                let _must_not_drop_on_power_cut = DropCounter(crash_ref);
+                let _ = c_ctx.sleep(Duration::from_secs_saturating(300)).await;
+            })
+            .map_err(|_| 158)?
+            .detach();
+        let _ = crash_exec.poll_ready_tasks(4);
+
+        // Simulate abrupt power-cord pull: unregister debug slot ONLY, forget executor without running task Drops!
+        crash_exec.prepare_hard_crash_forget();
+        core::mem::forget(crash_exec);
+    }
+    // Task `Drop` must NOT have executed during hard power loss!
+    check(crash_drops.get() == 0, 159)?;
+    check(
+        __RCORE_DEBUG_ROOT.registered_count.load(Ordering::Acquire) == 0,
+        160,
+    )?;
+
+    Ok(())
+}
+
+/// Tests all L1 ready-nursery & stationary-FIFO fast-burst edge transitions:
+/// 1) Batch + single-item interleaving preserves strict FIFO order (`0..18`),
+/// 2) Mid-poll `spawn` during a stationary yield pass (`sync_fast_burst_cold` with `from_nursery` & `prior_yield_passes > 0`),
+/// 3) Partial `poll_ready_tasks(80)` budget stop on a 64-task nursery batch,
+/// 4) Overflow batch (`> 64` tasks) spilling cleanly to the ring.
+fn test_nursery_and_stationary_fifo_invariants(map: &mut MemoryMap) -> Result<(), i32> {
+    let mut arena = map.arena();
+    let seq = Cell::new(0usize);
+    let order_ok = Cell::new(true);
+    let write_step = Cell::new(0usize);
+    let done_count = Cell::new(0u32);
+    let log = arena.alloc_with(16, |_| Cell::new(0u32)).map_err(|_| 175)?;
+
+    let record = |expected: usize| {
+        if seq.get() != expected {
+            order_ok.set(false);
+        }
+        seq.set(expected + 1);
+    };
+    let push_evt = |tag: u32| {
+        let idx = write_step.get();
+        if let Some(slot) = log.get(idx) {
+            slot.set(tag);
+            write_step.set(idx + 1);
+        }
+    };
+
+    let mut cfg = ShardConfig::new(ShardId::new(11), Seed::from_u64(0xCAFE_1111));
+    cfg.max_tasks = 256;
+    cfg.inline_slabs = InlineSlabConfig::new(200, 32, 16);
+    cfg.register_debug_root = false;
+    let exec = arena.carve_shard_executor(cfg).map_err(|_| 170)?;
+    let ctx = exec.ctx();
+
+    // 1. Interleave `spawn_batch_with(8)` + single `spawn` + `spawn_batch_with(8)` -> exact FIFO `0..17`!
+    let n1 = ctx.spawn_batch_with(8, |i| async move {
+        record(i);
+    });
+    check(n1 == 8, 171)?;
+    ctx.spawn(async move {
+        record(8);
+    })
+    .map_err(|_| 172)?
+    .detach();
+    let n2 = ctx.spawn_batch_with(8, |i| async move {
+        record(9 + i);
+    });
+    check(n2 == 8, 173)?;
+    let (p1, c1) = exec.poll_ready_tasks(64);
+    check(
+        p1 == 17 && c1 == 17 && seq.get() == 17 && order_ok.get(),
+        174,
+    )?;
+
+    // 2. Stationary yield pass (`prior_yield_passes = 1`) interrupted mid-Pass-1 by `ctx.spawn`!
+    let spawned_four = ctx.spawn_batch_with(4, |i| async move {
+        ctx.yield_now().await;
+        if i == 1 {
+            // Spawns task `4` mid-poll on Pass 1 -> must enqueue AFTER `[T2, T3]`!
+            if let Ok(h) = ctx.spawn(async move {
+                push_evt(99);
+            }) {
+                h.detach();
+            }
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let tag = ((i + 1) * 10) as u32;
+        push_evt(tag);
+    });
+    check(spawned_four == 4, 176)?;
+    let (_, c2) = exec.poll_ready_tasks(32);
+    check(c2 == 5 && write_step.get() == 5, 177)?;
+    // Expected Pass 1 completion order: T0 (10), T1 (20), T2 (30), T3 (40), then child (99).
+    check(
+        log.first().map(Cell::get) == Some(10)
+            && log.get(1).map(Cell::get) == Some(20)
+            && log.get(2).map(Cell::get) == Some(30)
+            && log.get(3).map(Cell::get) == Some(40)
+            && log.get(4).map(Cell::get) == Some(99),
+        178,
+    )?;
+
+    // 3. Partial `poll_ready_tasks(80)` on a 64-task yielding nursery batch (`64` yield + `16` complete, then `48` complete).
+    let done_ref = &done_count;
+    let n64 = ctx.spawn_batch_with(64, |_| async move {
+        ctx.yield_now().await;
+        done_ref.set(done_ref.get() + 1);
+    });
+    check(n64 == 64, 179)?;
+    let (p_part1, c_part1) = exec.poll_ready_tasks(80);
+    check(
+        p_part1 == 80 && c_part1 == 16 && done_count.get() == 16,
+        180,
+    )?;
+    let (p_part2, c_part2) = exec.poll_ready_tasks(80);
+    check(
+        p_part2 == 48 && c_part2 == 48 && done_count.get() == 64,
+        181,
+    )?;
+
+    // 4. Overflow batch (`150 > 64`) spilling cleanly through nursery -> ring.
+    done_count.set(0);
+    let n150 = ctx.spawn_batch_with(150, |_| async move {
+        ctx.yield_now().await;
+        done_ref.set(done_ref.get() + 1);
+    });
+    check(n150 == 150, 182)?;
+    let (p_big, c_big) = exec.poll_ready_tasks(512);
+    check(p_big == 300 && c_big == 150 && done_count.get() == 150, 183)?;
+
+    Ok(())
+}
+
+#[cfg(not(miri))]
+#[inline(never)]
+#[allow(clippy::large_stack_arrays)]
+fn prewarm_stack() {
+    let mut scratch = [0u8; 65536];
+    for b in scratch.iter_mut().step_by(4096) {
+        *b = 1;
+    }
+    let _ = core::hint::black_box(&scratch);
+}
+
+fn run_all(args: ProcessArgs) -> Result<(), i32> {
+    #[cfg(not(miri))]
+    prewarm_stack();
+
+    let cfg = MapConfig {
+        page_size: args.page_size(),
+        min_align: Align::PAGE_4K,
+        guard: GuardPolicy::Pages(1),
+        huge_pages: HugePagePolicy::Transparent,
+        prefault: PrefaultPolicy::PopulateWrite,
+        lock_in_ram: false,
+        exclude_core_dump: true,
+    };
+    let mut map = MemoryMap::with_config(8 * 1024 * 1024, cfg).map_err(|_| 1)?;
+
+    #[cfg(not(miri))]
+    let pf_before = rcore::page_fault_counts().map_err(|_| 2)?;
+
+    test_slabs_pinning_and_pool(&mut map)?;
+    test_scopes_combinators_and_dma_deadlines(&mut map)?;
+    test_qos_anti_starvation(&mut map)?;
+    test_sync_primitives_and_fuzz(&mut map)?;
+    test_wakers_debug_root_and_hard_crash(&mut map)?;
+    test_nursery_and_stationary_fifo_invariants(&mut map)?;
+
+    #[cfg(not(miri))]
+    {
+        let pf_after = rcore::page_fault_counts().map_err(|_| 3)?;
+        check(pf_after.major == pf_before.major, 4)?;
+    }
+
+    Ok(())
+}
+
+fn main(args: ProcessArgs) -> i32 {
+    if let Err(code) = run_all(args) {
+        return code;
+    }
+    if rcore::write_stdout_all(b"rt_executor_suite ok\n").is_err() {
+        return 99;
+    }
+    0
+}

@@ -1,9 +1,10 @@
 #![no_std]
 #![no_main]
-#![allow(clippy::too_many_lines)]
+#![allow(clippy::too_many_lines, clippy::future_not_send)]
 
 //! Freestanding `#![no_std]` performance benchmark suite for `rcore::io`, `rcore::rt`, `rcore::sync`, and `rcore::sim`.
 
+use core::cell::Cell;
 use core::hint::black_box;
 use core::mem::MaybeUninit;
 
@@ -11,7 +12,9 @@ use rcore::ProcessArgs;
 use rcore::alloc::{Align, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
 use rcore::bytes::ByteBuf;
 use rcore::collections::SlotKey;
-use rcore::io::{Completion, CompletionFlags, IoBuf, IoPoolConfig, Submission};
+use rcore::io::{Completion, CompletionFlags, IoBuf, IoPoolConfig, ShardId, Submission};
+use rcore::rand::Seed;
+use rcore::rt::{InlineSlabConfig, ShardConfig, ShardCtx, TaskPool};
 use rcore::time::{Clock, OsClock};
 
 rcore::entry!(main);
@@ -242,7 +245,7 @@ fn main(args: ProcessArgs) -> i32 {
     let mut out = BenchOut::new();
     if full {
         // Ramp CPU P-state to boost frequency before sampling sub-nanosecond loops.
-        let warm_deadline = clock.now().as_nanos().saturating_add(25_000_000);
+        let warm_deadline = clock.now().as_nanos().saturating_add(150_000_000);
         let mut acc = 1u64;
         while clock.now().as_nanos() < warm_deadline {
             for _ in 0..4096 {
@@ -252,5 +255,150 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = black_box(acc);
     }
     bench_io_seam(&mut map, clock, trials, batches, &mut out);
+    bench_rt_and_sync(&mut map, clock, trials, batches, &mut out);
     0
+}
+
+async fn make_yield_task(ctx: ShardCtx<'_>, done: &Cell<u64>) {
+    ctx.yield_now().await;
+    done.set(done.get().wrapping_add(1));
+}
+
+#[inline(never)]
+fn bench_rt_and_sync(
+    map: &mut MemoryMap,
+    clock: OsClock,
+    trials: usize,
+    batches: u64,
+    out: &mut BenchOut,
+) {
+    let counter = Cell::new(0u64);
+    let mut arena = map.arena();
+    let mut cfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(0xBEEF_5200));
+    cfg.max_tasks = 128;
+    cfg.inline_slabs = InlineSlabConfig::new(128, 16, 16);
+    cfg.register_debug_root = false;
+    let Ok(exec) = arena.carve_shard_executor(cfg) else {
+        return;
+    };
+    let ctx = exec.ctx();
+
+    let mut probe_pool: Option<TaskPool<'_, _>> = None;
+    if false {
+        let f = make_yield_task(ctx, &counter);
+        if let Some(ref p) = probe_pool {
+            let _ = ctx.spawn_from_pool(p, f);
+        }
+    }
+    let _ = &mut probe_pool;
+    let Ok(task_pool) = arena.carve_task_pool(64) else {
+        return;
+    };
+    let Ok(sem) = arena.carve_semaphore(64, 64) else {
+        return;
+    };
+    let Ok(chan) = arena.carve_local_channel::<u64>(64, 16) else {
+        return;
+    };
+
+    let mut samples = [0u64; 64];
+
+    // 1. Inline slab: batch-64 task spawn + yield + wake + complete!
+    for s in &mut samples[..trials] {
+        let t0 = clock.now().as_nanos();
+        for _ in 0..batches {
+            let _ = ctx.spawn_batch_with(64, |_| make_yield_task(ctx, &counter));
+            let _ = exec.poll_ready_tasks(128);
+        }
+        let _ = black_box(counter.get());
+        *s = clock.now().as_nanos().saturating_sub(t0);
+    }
+    out.print_hist_ps(
+        b"rt::inline_spawn_yield_64 ",
+        &mut samples[..trials],
+        batches * 64,
+        b" ps/op",
+    );
+
+    // 2. Typed `TaskPool<F>`: batch-64 task spawn + yield + wake + complete!
+    for s in &mut samples[..trials] {
+        let t0 = clock.now().as_nanos();
+        for _ in 0..batches {
+            let _ =
+                ctx.spawn_from_pool_batch_with(&task_pool, 64, |_| make_yield_task(ctx, &counter));
+            let _ = exec.poll_ready_tasks(128);
+        }
+        let _ = black_box(counter.get());
+        *s = clock.now().as_nanos().saturating_sub(t0);
+    }
+    out.print_hist_ps(
+        b"rt::pool_spawn_yield_64   ",
+        &mut samples[..trials],
+        batches * 64,
+        b" ps/op",
+    );
+
+    // 2b. Single-item `ctx.spawn_from_pool` + yield + wake + complete!
+    for s in &mut samples[..trials] {
+        let t0 = clock.now().as_nanos();
+        for _ in 0..batches {
+            for _ in 0..64 {
+                if let Ok(h) = ctx.spawn_from_pool(&task_pool, make_yield_task(ctx, &counter)) {
+                    h.detach();
+                }
+            }
+            let _ = exec.poll_ready_tasks(128);
+        }
+        let _ = black_box(counter.get());
+        *s = clock.now().as_nanos().saturating_sub(t0);
+    }
+    out.print_hist_ps(
+        b"rt::single_spawn_yield_64 ",
+        &mut samples[..trials],
+        batches * 64,
+        b" ps/op",
+    );
+
+    // 3. Uncontended `Semaphore` try_acquire + release.
+    for s in &mut samples[..trials] {
+        let t0 = clock.now().as_nanos();
+        for _ in 0..batches {
+            for _ in 0..64 {
+                let p = sem.try_acquire(black_box(1));
+                let _ = black_box(&p);
+                drop(p);
+            }
+        }
+        *s = clock.now().as_nanos().saturating_sub(t0);
+    }
+    out.print_hist_ps(
+        b"sync::sem_uncontended_64  ",
+        &mut samples[..trials],
+        batches * 64,
+        b" ps/op",
+    );
+
+    // 4. Bounded `LocalChannel` 64-item batch send + batch receive.
+    let mut tx_src = [None; 64];
+    let mut rx_dst = [MaybeUninit::<u64>::uninit(); 64];
+    for s in &mut samples[..trials] {
+        let mut sum = 0u64;
+        let t0 = clock.now().as_nanos();
+        for _ in 0..batches {
+            for (i, slot) in tx_src.iter_mut().enumerate() {
+                *slot = Some(black_box(i as u64));
+            }
+            let sent = chan.try_send_batch(&mut tx_src);
+            let slice = chan.try_recv_batch(&mut rx_dst);
+            sum = sum.wrapping_add((sent ^ slice.len()) as u64);
+        }
+        let _ = black_box(sum);
+        *s = clock.now().as_nanos().saturating_sub(t0);
+    }
+    out.print_hist_ps(
+        b"sync::channel_batch64     ",
+        &mut samples[..trials],
+        batches * 64,
+        b" ps/op",
+    );
 }

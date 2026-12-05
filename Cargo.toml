@@ -52,6 +52,10 @@ harness = false
 name = "io_suite"
 harness = false
 
+[[test]]
+name = "rt_executor_suite"
+harness = false
+
 [[bench]]
 name = "alloc_bench"
 harness = false

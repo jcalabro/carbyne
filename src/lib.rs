@@ -23,6 +23,8 @@ pub mod mem;
 pub mod net;
 pub mod path;
 pub mod rand;
+pub mod rt;
+pub mod sync;
 pub mod sys;
 pub mod time;
 pub mod trace;

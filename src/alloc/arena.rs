@@ -300,6 +300,63 @@ impl<'a> Arena<'a> {
         crate::io::InFlightTable::new_in(self, capacity)
     }
 
+    /// Carves a homogeneous zero-padding [`crate::rt::TaskPool`] for up to `capacity` tasks of type `F`.
+    #[inline]
+    pub fn carve_task_pool<F: Future<Output = ()> + 'a>(
+        &mut self,
+        capacity: u32,
+    ) -> Result<crate::rt::TaskPool<'a, F>, AllocError> {
+        crate::rt::TaskPool::new_in(self, capacity)
+    }
+
+    /// Carves a [`crate::rt::ShardExecutor`] from this arena.
+    #[inline]
+    pub fn carve_shard_executor(
+        &mut self,
+        config: crate::rt::ShardConfig,
+    ) -> Result<crate::rt::ShardExecutor<'a>, crate::rt::RuntimeError> {
+        crate::rt::ShardExecutor::new_in(self, config)
+    }
+
+    /// Carves a shard-local FIFO [`crate::sync::Semaphore`].
+    #[inline]
+    pub fn carve_semaphore(
+        &mut self,
+        initial_permits: u32,
+        max_waiters: u32,
+    ) -> Result<crate::sync::Semaphore<'a>, AllocError> {
+        crate::sync::Semaphore::new_in(self, initial_permits, max_waiters)
+    }
+
+    /// Carves a shard-local shutdown [`crate::sync::Gate`].
+    #[inline]
+    pub fn carve_gate(
+        &mut self,
+        max_close_waiters: u32,
+    ) -> Result<crate::sync::Gate<'a>, AllocError> {
+        crate::sync::Gate::new_in(self, max_close_waiters)
+    }
+
+    /// Carves a shard-local FIFO [`crate::sync::LocalMutex`].
+    #[inline]
+    pub fn carve_local_mutex<T: 'a>(
+        &mut self,
+        value: T,
+        max_waiters: u32,
+    ) -> Result<crate::sync::LocalMutex<'a, T>, AllocError> {
+        crate::sync::LocalMutex::new_in(self, value, max_waiters)
+    }
+
+    /// Carves a bounded shard-local [`crate::sync::LocalChannel`].
+    #[inline]
+    pub fn carve_local_channel<T: 'a>(
+        &mut self,
+        ring_capacity: usize,
+        max_waiters: u32,
+    ) -> Result<crate::sync::LocalChannel<'a, T>, AllocError> {
+        crate::sync::LocalChannel::new_in(self, ring_capacity, max_waiters)
+    }
+
     /// Creates a lexical sub-scope over the unallocated remainder of `self`.
     ///
     /// Earlier `'a` allocations from `self` remain live and usable while the checkpoint scope is
@@ -324,6 +381,29 @@ impl<'a> Arena<'a> {
             base_align: self.base_align,
             is_virgin_zeroed: virgin,
         }
+    }
+
+    /// Allocates and initializes a single value `T` in this arena.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn alloc_val<T>(&mut self, value: T) -> Result<&'a mut T, AllocError> {
+        if size_of::<T>() == 0 {
+            let eff_align = Align::of::<T>();
+            if eff_align > self.base_align {
+                return Err(AllocError::AlignmentExceedsBase);
+            }
+            let dangling = ptr::without_provenance_mut::<T>(eff_align.as_usize());
+            // SAFETY: `T` is zero-sized and `dangling` is non-null and aligned to `align_of::<T>()`.
+            return Ok(unsafe { &mut *dangling });
+        }
+        let slot = self.alloc_uninit::<T>(1)?;
+        let ptr = slot.as_mut_ptr().cast::<T>();
+        // SAFETY: `ptr` is aligned and points to a uniquely owned uninitialized `T` slot.
+        unsafe {
+            ptr::write(ptr, value);
+        }
+        // SAFETY: `ptr` was just initialized above.
+        Ok(unsafe { &mut *ptr })
     }
 
     /// Batch-allocates `count` zero-initialized elements of `T`.

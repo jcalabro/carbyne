@@ -32,9 +32,11 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "determinism_suite",
     "domain_suite",
     "io_suite",
+    "rt_executor_suite",
 )
 
 DUAL_MODEL_SUITES_LPT: Final[tuple[str, ...]] = (
+    "rt_executor_suite",
     "io_suite",
     "determinism_suite",
     "domain_suite",
