@@ -20,11 +20,9 @@ bench = false
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
 rcore-collections = { workspace = true }
+rcore-bytes = { workspace = true }
 rcore-net = { workspace = true }
 rcore-path = { workspace = true }
-
-[dev-dependencies]
-rcore-bytes = { workspace = true }
 
 [[test]]
 name = "io_suite"

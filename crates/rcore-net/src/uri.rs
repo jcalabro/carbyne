@@ -1,0 +1,683 @@
+//! Zero-copy RFC 3986 URI parser, RFC 9112 HTTP request-target classifier,
+//! RFC 3986 §5.2.4 path dot-segment normalization, and query-string iteration.
+
+use core::fmt;
+
+use rcore_bytes::ByteBuf;
+use rcore_collections::CapError;
+use rcore_encoding::percent::{PercentDecodeError, decode_form};
+
+use crate::{Ipv4Addr, Ipv6Addr};
+
+/// Error returned when parsing a URI, authority, or HTTP request-target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UriError {
+    Empty,
+    InvalidScheme,
+    InvalidAuthority,
+    InvalidHost,
+    InvalidPort,
+    InvalidPath,
+    InvalidQuery,
+    InvalidFragment,
+    InvalidPercentEncoding,
+    InvalidTargetForm,
+}
+
+impl fmt::Display for UriError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::Empty => "empty URI",
+            Self::InvalidScheme => "invalid URI scheme",
+            Self::InvalidAuthority => "invalid URI authority",
+            Self::InvalidHost => "invalid URI host",
+            Self::InvalidPort => "invalid URI port",
+            Self::InvalidPath => "invalid URI path",
+            Self::InvalidQuery => "invalid URI query",
+            Self::InvalidFragment => "invalid URI fragment",
+            Self::InvalidPercentEncoding => "invalid percent-encoding in URI",
+            Self::InvalidTargetForm => "invalid HTTP request-target form",
+        };
+        f.pad(msg)
+    }
+}
+
+/// Parsed URI host component (RFC 3986 §3.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Host<'a> {
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+    RegName(&'a str),
+}
+
+impl Host<'_> {
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        match self {
+            Self::RegName(s) => s.is_empty(),
+            Self::Ipv4(_) | Self::Ipv6(_) => false,
+        }
+    }
+}
+
+/// Parsed URI authority component (`[userinfo "@"] host [":" port]`, RFC 3986 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Authority<'a> {
+    raw: &'a str,
+    userinfo: Option<&'a str>,
+    host: Host<'a>,
+    host_raw: &'a str,
+    port: Option<u16>,
+}
+
+impl<'a> Authority<'a> {
+    /// Parses an RFC 3986 authority (`[userinfo@]host[:port]`).
+    ///
+    /// Also suitable for validating HTTP `Host` headers and HTTP/2 `:authority` (callers that
+    /// forbid `userinfo` per RFC 9110 §7.2 should reject `auth.userinfo().is_some()`).
+    pub fn parse(raw: &'a str) -> Result<Self, UriError> {
+        if raw.is_empty() {
+            return Err(UriError::InvalidAuthority);
+        }
+        let bytes = raw.as_bytes();
+        let (userinfo, host_port) = if let Some(at) = bytes.iter().position(|&b| b == b'@') {
+            let ui = raw.get(..at).ok_or(UriError::InvalidAuthority)?;
+            validate_userinfo(ui.as_bytes())?;
+            (
+                Some(ui),
+                raw.get(at + 1..).ok_or(UriError::InvalidAuthority)?,
+            )
+        } else {
+            (None, raw)
+        };
+
+        let (host, host_raw, port) = parse_host_port(host_port)?;
+        Ok(Self {
+            raw,
+            userinfo,
+            host,
+            host_raw,
+            port,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_str(&self) -> &'a str {
+        self.raw
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn userinfo(&self) -> Option<&'a str> {
+        self.userinfo
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn host(&self) -> Host<'a> {
+        self.host
+    }
+
+    /// Raw host slice (includes brackets for IPv6 literals, e.g. `"[::1]"`).
+    #[must_use]
+    #[inline]
+    pub const fn host_str(&self) -> &'a str {
+        self.host_raw
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn port(&self) -> Option<u16> {
+        self.port
+    }
+}
+
+/// RFC 9112 §3.2 HTTP request-target form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UriForm {
+    /// `/path?query` (most HTTP/1.x & HTTP/2 requests).
+    Origin,
+    /// `http://example.com/path?query` (proxy requests & general URIs).
+    Absolute,
+    /// `example.com:443` (`CONNECT`).
+    Authority,
+    /// `*` (`OPTIONS *`).
+    Asterisk,
+    /// General RFC 3986 relative reference (not starting with `/`).
+    Relative,
+}
+
+/// Zero-copy validated RFC 3986 URI reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Uri<'a> {
+    raw: &'a str,
+    scheme: Option<&'a str>,
+    authority: Option<Authority<'a>>,
+    path: &'a str,
+    query: Option<&'a str>,
+    fragment: Option<&'a str>,
+}
+
+impl<'a> Uri<'a> {
+    /// Parses a general RFC 3986 URI or relative reference without allocation.
+    pub fn parse(raw: &'a str) -> Result<Self, UriError> {
+        if raw.is_empty() {
+            return Err(UriError::Empty);
+        }
+
+        // Strip `#fragment` first.
+        let (before_frag, fragment) = match raw.as_bytes().iter().position(|&b| b == b'#') {
+            Some(pos) => {
+                let frag = raw.get(pos + 1..).ok_or(UriError::InvalidFragment)?;
+                validate_query_or_frag(frag.as_bytes(), UriError::InvalidFragment)?;
+                (raw.get(..pos).ok_or(UriError::InvalidFragment)?, Some(frag))
+            }
+            None => (raw, None),
+        };
+
+        // Strip `?query`.
+        let (before_query, query) = match before_frag.as_bytes().iter().position(|&b| b == b'?') {
+            Some(pos) => {
+                let q = before_frag.get(pos + 1..).ok_or(UriError::InvalidQuery)?;
+                validate_query_or_frag(q.as_bytes(), UriError::InvalidQuery)?;
+                (
+                    before_frag.get(..pos).ok_or(UriError::InvalidQuery)?,
+                    Some(q),
+                )
+            }
+            None => (before_frag, None),
+        };
+
+        // Detect `scheme ":"` before any `/`.
+        let (scheme, after_scheme) = detect_scheme(before_query)?;
+
+        // Detect `"//" authority` followed by path.
+        let (authority, path) = if let Some(rest) = after_scheme.strip_prefix("//") {
+            let auth_end = rest
+                .as_bytes()
+                .iter()
+                .position(|&b| b == b'/')
+                .unwrap_or(rest.len());
+            let auth_str = rest.get(..auth_end).ok_or(UriError::InvalidAuthority)?;
+            let auth = Authority::parse(auth_str)?;
+            let path = rest.get(auth_end..).unwrap_or("");
+            validate_path(path.as_bytes())?;
+            (Some(auth), path)
+        } else {
+            validate_path(after_scheme.as_bytes())?;
+            (None, after_scheme)
+        };
+
+        Ok(Self {
+            raw,
+            scheme,
+            authority,
+            path,
+            query,
+            fragment,
+        })
+    }
+
+    /// Parses a strict RFC 9112 §3.2 HTTP request-target (`origin-form`, `absolute-form`,
+    /// `authority-form`, or `asterisk-form`).
+    ///
+    /// Rejects `#fragment`, empty targets, and malformed forms.
+    pub fn parse_http_target(raw: &'a str) -> Result<(Self, UriForm), UriError> {
+        if raw.is_empty() {
+            return Err(UriError::Empty);
+        }
+        if raw.as_bytes().contains(&b'#') {
+            return Err(UriError::InvalidFragment);
+        }
+
+        // 1. asterisk-form: `*`
+        if raw == "*" {
+            return Ok((
+                Self {
+                    raw,
+                    scheme: None,
+                    authority: None,
+                    path: "*",
+                    query: None,
+                    fragment: None,
+                },
+                UriForm::Asterisk,
+            ));
+        }
+
+        // 2. origin-form: starts with `/` (must NOT be `//authority` network-path ref in origin-form?
+        // RFC 9112 §3.2.1 allows `absolute-path = 1*( "/" segment )`, so `//foo` is valid path with
+        // empty first segment, NOT an authority!).
+        if raw.starts_with('/') {
+            let (path, query) = if let Some(pos) = raw.as_bytes().iter().position(|&b| b == b'?') {
+                let p = raw.get(..pos).ok_or(UriError::InvalidPath)?;
+                let q = raw.get(pos + 1..).ok_or(UriError::InvalidQuery)?;
+                validate_path(p.as_bytes())?;
+                validate_query_or_frag(q.as_bytes(), UriError::InvalidQuery)?;
+                (p, Some(q))
+            } else {
+                validate_path(raw.as_bytes())?;
+                (raw, None)
+            };
+            return Ok((
+                Self {
+                    raw,
+                    scheme: None,
+                    authority: None,
+                    path,
+                    query,
+                    fragment: None,
+                },
+                UriForm::Origin,
+            ));
+        }
+
+        // 3. absolute-form: `scheme "://" ...`
+        if raw.contains("://") {
+            let uri = Self::parse(raw)?;
+            if uri.scheme.is_none() || uri.authority.is_none() {
+                return Err(UriError::InvalidTargetForm);
+            }
+            return Ok((uri, UriForm::Absolute));
+        }
+
+        // 4. authority-form (`CONNECT`): `host:port` (no userinfo, mandatory port, no `/`, no `?`)
+        if !raw.contains('/') && !raw.contains('?') {
+            let auth = Authority::parse(raw)?;
+            if auth.userinfo().is_some() || auth.port().is_none() {
+                return Err(UriError::InvalidTargetForm);
+            }
+            return Ok((
+                Self {
+                    raw,
+                    scheme: None,
+                    authority: Some(auth),
+                    path: "",
+                    query: None,
+                    fragment: None,
+                },
+                UriForm::Authority,
+            ));
+        }
+
+        Err(UriError::InvalidTargetForm)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_str(&self) -> &'a str {
+        self.raw
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn scheme(&self) -> Option<&'a str> {
+        self.scheme
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn authority(&self) -> Option<Authority<'a>> {
+        self.authority
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn path(&self) -> &'a str {
+        self.path
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn query(&self) -> Option<&'a str> {
+        self.query
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn fragment(&self) -> Option<&'a str> {
+        self.fragment
+    }
+
+    /// Default port for well-known schemes (`http`/`ws` = `80`, `https`/`wss` = `443`).
+    #[must_use]
+    #[inline]
+    pub fn default_port(&self) -> Option<u16> {
+        let s = self.scheme?;
+        if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("ws") {
+            Some(80)
+        } else if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss") {
+            Some(443)
+        } else {
+            None
+        }
+    }
+
+    /// Explicit authority port if present, otherwise [`Self::default_port`].
+    #[must_use]
+    #[inline]
+    pub fn effective_port(&self) -> Option<u16> {
+        self.authority
+            .and_then(|a| a.port())
+            .or_else(|| self.default_port())
+    }
+
+    /// Iterates raw `(key, value)` pairs split by `&` and `=` over this URI's query string.
+    #[must_use]
+    #[inline]
+    pub const fn query_pairs(&self) -> QueryIter<'a> {
+        QueryIter {
+            rest: match self.query {
+                Some(q) => q,
+                None => "",
+            },
+        }
+    }
+
+    /// Writes this URI's raw representation into `out`.
+    #[inline]
+    pub fn format_into(&self, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
+        let _ = out.put_slice(self.raw.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// Zero-copy iterator over `key=value` pairs in a URI query string.
+#[derive(Debug, Clone)]
+pub struct QueryIter<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for QueryIter<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.rest.is_empty() {
+                return None;
+            }
+            let (pair, next_rest) = match self.rest.as_bytes().iter().position(|&b| b == b'&') {
+                Some(idx) => (
+                    self.rest.get(..idx).unwrap_or(""),
+                    self.rest.get(idx + 1..).unwrap_or(""),
+                ),
+                None => (self.rest, ""),
+            };
+            self.rest = next_rest;
+            if pair.is_empty() {
+                continue;
+            }
+            let kv = pair
+                .as_bytes()
+                .iter()
+                .position(|&b| b == b'=')
+                .map_or((pair, ""), |eq| {
+                    (
+                        pair.get(..eq).unwrap_or(""),
+                        pair.get(eq + 1..).unwrap_or(""),
+                    )
+                });
+            return Some(kv);
+        }
+    }
+}
+
+/// Decodes a `application/x-www-form-urlencoded` query key or value (`+` -> space, `%XX` -> byte).
+#[inline]
+pub fn decode_query_component(
+    raw: &[u8],
+    out: &mut ByteBuf<'_>,
+) -> Result<usize, PercentDecodeError> {
+    decode_form(raw, out)
+}
+
+/// Normalizes a URI path according to RFC 3986 §5.2.4 (`remove_dot_segments`) into `out`.
+///
+/// Resolves `.` and `..` segments without ever escaping above the root `/`.
+pub fn normalize_path(path: &str, out: &mut ByteBuf<'_>) -> Result<usize, CapError> {
+    let saved = out.len();
+    let mut input = path;
+
+    while !input.is_empty() {
+        // A: leading `../` or `./` -> strip
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("/./") {
+            // B: `/./` -> `/`
+            input = &input[2..];
+            let _ = rest;
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            // C: `/../` -> `/` and pop last segment from output
+            input = &input[3..];
+            pop_last_segment(out, saved);
+        } else if input == "/.." {
+            input = "/";
+            pop_last_segment(out, saved);
+        } else if input == "." || input == ".." {
+            // D: `.` or `..` -> empty
+            input = "";
+        } else {
+            // E: move first path segment (including leading `/` if present) to output
+            let search_start = usize::from(input.starts_with('/'));
+            let seg_end = input
+                .as_bytes()
+                .get(search_start..)
+                .and_then(|s| s.iter().position(|&b| b == b'/'))
+                .map_or(input.len(), |rel| search_start + rel);
+            let seg = input.get(..seg_end).unwrap_or("");
+            if out.put_slice(seg.as_bytes()).is_err() {
+                out.truncate(saved);
+                return Err(CapError);
+            }
+            input = input.get(seg_end..).unwrap_or("");
+        }
+    }
+
+    Ok(out.len() - saved)
+}
+
+fn pop_last_segment(out: &mut ByteBuf<'_>, floor: usize) {
+    let written = out.as_bytes().get(floor..).unwrap_or(&[]);
+    match written.iter().rposition(|&b| b == b'/') {
+        Some(rel) => out.truncate(floor + rel),
+        None => out.truncate(floor),
+    }
+}
+
+// =============================================================================
+// RFC 3986 character-class & component validators
+// =============================================================================
+
+fn detect_scheme(s: &str) -> Result<(Option<&str>, &str), UriError> {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            if idx == 0 {
+                return Err(UriError::InvalidScheme);
+            }
+            let scheme = s.get(..idx).ok_or(UriError::InvalidScheme)?;
+            let rest = s.get(idx + 1..).ok_or(UriError::InvalidScheme)?;
+            return Ok((Some(scheme), rest));
+        }
+        if b == b'/' || b == b'?' || b == b'#' {
+            return Ok((None, s));
+        }
+        let valid = if idx == 0 {
+            b.is_ascii_alphabetic()
+        } else {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+        };
+        if !valid {
+            return Ok((None, s));
+        }
+    }
+    Ok((None, s))
+}
+
+fn parse_host_port(raw: &str) -> Result<(Host<'_>, &'_ str, Option<u16>), UriError> {
+    if raw.is_empty() {
+        return Err(UriError::InvalidHost);
+    }
+
+    // Bracketed IPv6 literal: `[...]` optionally followed by `:port`
+    if raw.starts_with('[') {
+        let close = raw
+            .as_bytes()
+            .iter()
+            .position(|&b| b == b']')
+            .ok_or(UriError::InvalidHost)?;
+        let inner = raw.get(1..close).ok_or(UriError::InvalidHost)?;
+        let ipv6 = Ipv6Addr::parse_bytes(inner.as_bytes()).map_err(|_| UriError::InvalidHost)?;
+        let host_raw = raw.get(..=close).ok_or(UriError::InvalidHost)?;
+        let tail = raw.get(close + 1..).unwrap_or("");
+        let port = parse_optional_port(tail)?;
+        return Ok((Host::Ipv6(ipv6), host_raw, port));
+    }
+
+    // Reject stray brackets in non-IPv6 hosts.
+    if raw.as_bytes().iter().any(|&b| b == b'[' || b == b']') {
+        return Err(UriError::InvalidHost);
+    }
+
+    // Split optional `:port` (at most one `:` allowed in host:port).
+    let (host_str, port) = match raw.as_bytes().iter().position(|&b| b == b':') {
+        Some(colon) => {
+            let h = raw.get(..colon).ok_or(UriError::InvalidHost)?;
+            let tail = raw.get(colon..).ok_or(UriError::InvalidPort)?;
+            (h, parse_optional_port(tail)?)
+        }
+        None => (raw, None),
+    };
+
+    if host_str.is_empty() {
+        return Err(UriError::InvalidHost);
+    }
+
+    validate_reg_name(host_str.as_bytes())?;
+    let host =
+        Ipv4Addr::parse_bytes(host_str.as_bytes()).map_or(Host::RegName(host_str), Host::Ipv4);
+    Ok((host, host_str, port))
+}
+
+fn parse_optional_port(tail: &str) -> Result<Option<u16>, UriError> {
+    if tail.is_empty() {
+        return Ok(None);
+    }
+    let Some(digits) = tail.strip_prefix(':') else {
+        return Err(UriError::InvalidPort);
+    };
+    if digits.is_empty() {
+        // RFC 3986 §3.2.3 allows empty port (`host:`), equivalent to omitted port.
+        return Ok(None);
+    }
+    let mut val = 0u32;
+    for &b in digits.as_bytes() {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return Err(UriError::InvalidPort);
+        }
+        val = val * 10 + u32::from(d);
+        if val > u32::from(u16::MAX) {
+            return Err(UriError::InvalidPort);
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(Some(val as u16))
+}
+
+#[inline]
+const fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+#[inline]
+const fn is_sub_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+    )
+}
+
+#[inline]
+const fn is_pchar_non_pct(b: u8) -> bool {
+    is_unreserved(b) || is_sub_delim(b) || b == b':' || b == b'@'
+}
+
+fn validate_pct_seq(bytes: &[u8], i: usize) -> Result<(), UriError> {
+    let Some(&h1) = bytes.get(i + 1) else {
+        return Err(UriError::InvalidPercentEncoding);
+    };
+    let Some(&h2) = bytes.get(i + 2) else {
+        return Err(UriError::InvalidPercentEncoding);
+    };
+    if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
+        return Err(UriError::InvalidPercentEncoding);
+    }
+    Ok(())
+}
+
+fn validate_userinfo(bytes: &[u8]) -> Result<(), UriError> {
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            validate_pct_seq(bytes, i)?;
+            i += 3;
+        } else if is_unreserved(b) || is_sub_delim(b) || b == b':' {
+            i += 1;
+        } else {
+            return Err(UriError::InvalidAuthority);
+        }
+    }
+    Ok(())
+}
+
+fn validate_reg_name(bytes: &[u8]) -> Result<(), UriError> {
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            validate_pct_seq(bytes, i)?;
+            i += 3;
+        } else if is_unreserved(b) || is_sub_delim(b) {
+            i += 1;
+        } else {
+            return Err(UriError::InvalidHost);
+        }
+    }
+    Ok(())
+}
+
+fn validate_path(bytes: &[u8]) -> Result<(), UriError> {
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            validate_pct_seq(bytes, i)?;
+            i += 3;
+        } else if is_pchar_non_pct(b) || b == b'/' {
+            i += 1;
+        } else {
+            return Err(UriError::InvalidPath);
+        }
+    }
+    Ok(())
+}
+
+fn validate_query_or_frag(bytes: &[u8], err: UriError) -> Result<(), UriError> {
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            validate_pct_seq(bytes, i)?;
+            i += 3;
+        } else if is_pchar_non_pct(b) || b == b'/' || b == b'?' {
+            i += 1;
+        } else {
+            return Err(err);
+        }
+    }
+    Ok(())
+}

@@ -27,6 +27,8 @@ mod cap;
 mod op;
 #[cfg(target_os = "linux")]
 pub mod os;
+#[forbid(unsafe_code)]
+pub mod stream;
 mod table;
 
 pub use buf::{
@@ -46,6 +48,7 @@ pub use os::{
     socket_local_addr, symlink_at_sync, unlink_at_sync,
 };
 pub use rcore_sys::ShardId;
+pub use stream::{DecodeOutcome, FrameDecoder, FrameEncoder, FrameStatus, StreamBuf, WriteBuf};
 pub use table::{
     CancelAction, CompletionDisposition, DmaResource, DriverDmaView, InFlightOpMeta,
     InFlightSlotState, InFlightTable, OrphanedOpen, StageError, StageErrorKind, StagedOpView,

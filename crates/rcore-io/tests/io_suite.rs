@@ -9,13 +9,16 @@ use rcore_alloc::{
     Align, AllocError, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy,
 };
 use rcore_io::{
-    ArenaIoExt, CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap,
-    DirectAlignError, DmaResource, FileCap, ForeignIoBuf, ForeignLease, ForeignLocalLease,
-    InFlightSlotState, IoBuf, IoBufRangeError, IoPool, IoPoolConfig, IoPoolError, IoSlice,
-    IoSliceMut, OpCode, RawIoHandle, ShardId, StageError, StageErrorKind, Submission, TcpConn,
-    TcpListenerCap, UdpSock,
+    ArenaIoExt, CancelAction, Completion, CompletionDisposition, CompletionFlags, DecodeOutcome,
+    DirCap, DirectAlignError, DmaResource, FileCap, ForeignIoBuf, ForeignLease, ForeignLocalLease,
+    FrameDecoder, FrameStatus, InFlightSlotState, IoBuf, IoBufRangeError, IoPool, IoPoolConfig,
+    IoPoolError, IoSlice, IoSliceMut, OpCode, RawIoHandle, ShardId, StageError, StageErrorKind,
+    StreamBuf, Submission, TcpConn, TcpListenerCap, UdpSock, WriteBuf,
 };
-use rcore_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use rcore_net::{
+    Authority, Host, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, Uri, UriError, UriForm,
+    decode_query_component, normalize_path,
+};
 use rcore_sys::{Errno, Fd, ProcessArgs};
 
 rcore_sys::entry!(main);
@@ -857,6 +860,136 @@ fn prewarm_stack(depth: usize) {
     }
 }
 
+struct LineDecoder;
+
+impl FrameDecoder for LineDecoder {
+    type Item = usize;
+    type Error = ();
+
+    fn decode(&mut self, src: &[u8]) -> Result<DecodeOutcome<Self::Item>, Self::Error> {
+        src.iter().position(|&b| b == b'\n').map_or_else(
+            || Ok(DecodeOutcome::NeedMore(1)),
+            |pos| {
+                Ok(DecodeOutcome::Complete {
+                    item: pos,
+                    consumed: pos + 1,
+                })
+            },
+        )
+    }
+}
+
+fn test_uri_and_stream_buf(map: &mut MemoryMap) -> Result<(), i32> {
+    // 1. RFC 3986 URI parsing: IPv6, IPv4, RegName, userinfo, query, fragment
+    let u =
+        Uri::parse("https://user:pw@[2001:db8::1]:8443/a/b?k=v+1&x=%2F#frag").map_err(|_| 181)?;
+    check(u.scheme() == Some("https"), 182)?;
+    let auth = u.authority().ok_or(183)?;
+    check(
+        auth.userinfo() == Some("user:pw")
+            && auth.host() == Host::Ipv6(Ipv6Addr::parse_bytes(b"2001:db8::1").map_err(|_| 184)?)
+            && auth.host_str() == "[2001:db8::1]"
+            && auth.port() == Some(8443)
+            && u.effective_port() == Some(8443),
+        185,
+    )?;
+    check(
+        u.path() == "/a/b" && u.query() == Some("k=v+1&x=%2F") && u.fragment() == Some("frag"),
+        186,
+    )?;
+    let mut qp = u.query_pairs();
+    check(qp.next() == Some(("k", "v+1")), 187)?;
+    check(qp.next() == Some(("x", "%2F")), 188)?;
+    check(qp.next().is_none(), 189)?;
+
+    let mut qraw = [const { MaybeUninit::<u8>::uninit() }; 32];
+    let mut qbuf = rcore_bytes::ByteBuf::from_uninit_slice(&mut qraw);
+    let _ = decode_query_component(b"v+1%20%2F", &mut qbuf).map_err(|_| 190)?;
+    check(qbuf.as_bytes() == b"v 1 /", 191)?;
+
+    // 2. RFC 9112 §3.2 all 4 HTTP request-target forms + rejections
+    let (u_orig, f_orig) = Uri::parse_http_target("/api/v1?a=1").map_err(|_| 192)?;
+    check(f_orig == UriForm::Origin && u_orig.path() == "/api/v1", 193)?;
+    let (u_abs, f_abs) = Uri::parse_http_target("http://127.0.0.1/index").map_err(|_| 194)?;
+    check(
+        f_abs == UriForm::Absolute
+            && u_abs.effective_port() == Some(80)
+            && u_abs.authority().map(|a| a.host()) == Some(Host::Ipv4(Ipv4Addr::LOCALHOST)),
+        195,
+    )?;
+    let (u_auth, f_auth) = Uri::parse_http_target("example.com:443").map_err(|_| 196)?;
+    check(
+        f_auth == UriForm::Authority && u_auth.effective_port() == Some(443),
+        197,
+    )?;
+    let (_, f_ast) = Uri::parse_http_target("*").map_err(|_| 198)?;
+    check(f_ast == UriForm::Asterisk, 199)?;
+    check(
+        Uri::parse_http_target("/bad#frag") == Err(UriError::InvalidFragment),
+        200,
+    )?;
+    check(
+        Uri::parse_http_target("/bad%2G") == Err(UriError::InvalidPercentEncoding),
+        201,
+    )?;
+    check(
+        Authority::parse("example.com:99999") == Err(UriError::InvalidPort),
+        202,
+    )?;
+
+    // 3. RFC 3986 §5.2.4 remove_dot_segments path traversal prevention
+    let mut praw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let cases: &[(&str, &[u8])] = &[
+        ("/a/b/c/./../../g", b"/a/g"),
+        ("/../../../etc/passwd", b"/etc/passwd"),
+        ("/a/b/..", b"/a/"),
+        ("/a/b/.", b"/a/b/"),
+        ("mid/content=5/../6", b"mid/6"),
+    ];
+    for &(inp, exp) in cases {
+        let mut pbuf = rcore_bytes::ByteBuf::from_uninit_slice(&mut praw);
+        let n = normalize_path(inp, &mut pbuf).map_err(|_| 203)?;
+        check(n == exp.len() && pbuf.as_bytes() == exp, 204)?;
+    }
+
+    // 4. StreamBuf & WriteBuf over DMA IoBufs
+    let mut arena = map.arena();
+    let pool = arena
+        .carve_io_pool(IoPoolConfig::sector_512(4, 512))
+        .map_err(|_| 205)?;
+    let mut sb = StreamBuf::new(pool.acquire_one().ok_or(206)?);
+    sb.push_slice(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .map_err(|_| 207)?;
+    check(
+        sb.peek_line_crlf(64) == FrameStatus::Ready(b"GET / HTTP/1.1".as_slice()),
+        208,
+    )?;
+    sb.consume(16);
+    check(
+        sb.peek_until(b'\n', 32) == FrameStatus::Ready(b"Host: x\r\n".as_slice()),
+        209,
+    )?;
+    let mut dec = LineDecoder;
+    check(sb.decode(&mut dec) == Ok(Some(8)), 210)?;
+    check(sb.readable() == b"\r\n", 211)?;
+    let tail = sb.take_recv_tail().ok_or(212)?;
+    let recovered = tail.into_inner();
+    sb.restore_buf(recovered);
+    sb.consume(2);
+    check(sb.is_empty() && sb.spare_tail() == 512, 213)?;
+
+    let mut wb = WriteBuf::new(pool.acquire_one().ok_or(214)?);
+    wb.put_slice(b"HTTP/1.1 200 OK\r\n").map_err(|_| 215)?;
+    let send_slice = wb.take_send_slice().ok_or(216)?;
+    check(send_slice.len() == 17, 217)?;
+    wb.restore_after_send(send_slice.into_inner(), 10);
+    check(wb.pending() == b"00 OK\r\n", 218)?;
+    wb.advance(7);
+    check(wb.is_empty(), 219)?;
+
+    Ok(())
+}
+
 #[inline(never)]
 fn run_io_suite_pass(map: &mut MemoryMap) -> Result<(), i32> {
     test_io_pool_and_slices(map)?;
@@ -864,6 +997,7 @@ fn run_io_suite_pass(map: &mut MemoryMap) -> Result<(), i32> {
     test_foreign_lease_conservation(map)?;
     test_full_ring_zero_drop_and_zombie_fuzz(map)?;
     test_batch_buf_pipeline_and_foreign_zombie(map)?;
+    test_uri_and_stream_buf(map)?;
     Ok(())
 }
 

@@ -19,6 +19,7 @@ bench = false
 [dependencies]
 rcore-collections = { workspace = true }
 rcore-bytes = { workspace = true }
+rcore-encoding = { workspace = true }
 
 [lints]
 workspace = true

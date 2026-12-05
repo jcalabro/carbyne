@@ -95,6 +95,7 @@ version = "0.1.0"
 dependencies = [
  "rcore-bytes",
  "rcore-collections",
+ "rcore-encoding",
 ]
 
 [[package]]
