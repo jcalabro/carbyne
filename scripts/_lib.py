@@ -28,6 +28,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "uring_torture_suite",
     "rt_conformance_suite",
     "smp_suite",
+    "process_signal_cli_suite",
 )
 
 

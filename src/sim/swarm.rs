@@ -7,6 +7,8 @@ use crate::rand::{Rng, Seed};
 
 use super::fault::{FaultFilter, FaultKind, SwarmProfile, Watermarks};
 
+type WorkerResult = Result<(u32, u64, Watermarks), SwarmFailure>;
+
 /// Maps an anonymous simulation `MemoryMap` aligned to 64 KiB (compatible with both 4K and 64K OS pages).
 pub fn map_sim_memory(bytes: usize) -> Result<MemoryMap, AllocError> {
     let cfg = MapConfig {
@@ -234,27 +236,14 @@ impl SwarmRunner {
             }
 
             agg_watermarks.merge(&run_res.watermarks);
-            campaign_digest ^= run_res.digest;
-            campaign_digest = campaign_digest.wrapping_mul(0x0100_0000_01b3);
-            campaign_digest ^= run_res.trace_digest;
-            campaign_digest = campaign_digest.wrapping_mul(0x0100_0000_01b3);
+            campaign_digest = campaign_digest.wrapping_add(fold_seed_digest(
+                idx,
+                run_res.digest,
+                run_res.trace_digest,
+            ));
         }
 
-        if cfg.require_nonzero_commits && agg_watermarks.committed_ops == 0 {
-            return Err(SwarmFailure::VacuousZeroCommits);
-        }
-        if cfg.require_buggify_if_seen
-            && agg_watermarks.buggify_sites_seen > 0
-            && agg_watermarks.buggify_sites_fired == 0
-        {
-            return Err(SwarmFailure::VacuousBuggifyNeverFired);
-        }
-        for kind in FaultKind::ALL {
-            let bit = 1u32 << (kind as u8);
-            if (cfg.required_fault_mask & bit) != 0 && agg_watermarks.hits(kind) == 0 {
-                return Err(SwarmFailure::VacuousMissingFault(kind));
-            }
-        }
+        validate_watermarks(&cfg, &agg_watermarks)?;
 
         Ok(SwarmSummary {
             seeds_run: cfg.seed_count,
@@ -263,4 +252,261 @@ impl SwarmRunner {
             watermarks: agg_watermarks,
         })
     }
+
+    /// Executes `cfg.seed_count` Swarm seeds in parallel across `threads` (`1..=64`) freestanding
+    /// `clone3` OS threads with dynamic batch work-stealing, producing the **exact same bit-for-bit
+    /// `campaign_digest` and `Watermarks`** as [`Self::run_campaign`].
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_lines)]
+    pub fn run_campaign_parallel<F>(
+        cfg: SwarmCampaignConfig,
+        threads: u16,
+        page_size: usize,
+        run_one: F,
+    ) -> Result<SwarmSummary, SwarmFailure>
+    where
+        F: Fn(
+                &mut Arena<'_>,
+                Seed,
+                SwarmProfile,
+                Option<FaultFilter<'_>>,
+            ) -> Result<SingleSeedRun, SwarmFailure>
+            + Sync,
+    {
+        use crate::thread::{self, ThreadConfig, ThreadStack};
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        let num_threads = (threads.clamp(1, 64) as usize).min(cfg.seed_count.max(1) as usize);
+        if num_threads <= 1 {
+            return Self::run_campaign(cfg, &run_one);
+        }
+
+        let mut stacks: [Option<ThreadStack>; 64] = [const { None }; 64];
+        for slot in stacks.iter_mut().take(num_threads.saturating_sub(1)) {
+            *slot = Some(
+                ThreadStack::new(256 * 1024, page_size)
+                    .map_err(|_| SwarmFailure::Alloc(AllocError::OutOfMemory))?,
+            );
+        }
+
+        let next_idx = AtomicU32::new(0);
+        let aborted = AtomicBool::new(false);
+        let run_ref = &run_one;
+        let next_ref = &next_idx;
+        let abort_ref = &aborted;
+
+        let worker_body = move || -> Result<(u32, u64, Watermarks), SwarmFailure> {
+            let map_bytes = cfg.arena_bytes.max(65_536);
+            let canary_extra = 8_192usize;
+            let mut primary_map = map_sim_memory(map_bytes).map_err(SwarmFailure::Alloc)?;
+            let mut scratch = primary_map
+                .arena()
+                .carve_scratch(map_bytes, Align::PAGE_4K)
+                .map_err(SwarmFailure::Alloc)?;
+
+            let mut canary_map = if cfg.aslr_canary_every > 0 {
+                Some(
+                    map_sim_memory(map_bytes.saturating_add(canary_extra))
+                        .map_err(SwarmFailure::Alloc)?,
+                )
+            } else {
+                None
+            };
+            let mut canary_scratch = if let Some(ref mut cmap) = canary_map {
+                let mut carena = cmap.arena();
+                let _ = carena
+                    .split(4_096, Align::PAGE_4K)
+                    .map_err(SwarmFailure::Alloc)?;
+                Some(
+                    carena
+                        .carve_scratch(map_bytes.saturating_add(4_096), Align::PAGE_4K)
+                        .map_err(SwarmFailure::Alloc)?,
+                )
+            } else {
+                None
+            };
+
+            let mut local_wm = Watermarks::new();
+            let mut local_digest = 0u64;
+            let mut local_canaries = 0u32;
+            let batch_stride = 32u32;
+
+            loop {
+                if abort_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                let base = next_ref.fetch_add(batch_stride, Ordering::Relaxed);
+                if base >= cfg.seed_count {
+                    break;
+                }
+                let end = base.saturating_add(batch_stride).min(cfg.seed_count);
+                for idx in base..end {
+                    if abort_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let seed = if idx == 0 {
+                        cfg.base_seed
+                    } else {
+                        cfg.base_seed.derive(b"sim.swarm_seed", u64::from(idx))
+                    };
+                    let mut prof_rng = Rng::from_seed(seed.derive(b"sim.swarm_profile", 0));
+                    let profile = SwarmProfile::from_swarm_rng(&mut prof_rng);
+
+                    let seed_out = {
+                        let mut scope_a = scratch.scope();
+                        match run_ref(&mut scope_a, seed, profile, None) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                abort_ref.store(true, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    };
+
+                    let check_canary =
+                        cfg.aslr_canary_every > 0 && (idx % cfg.aslr_canary_every) == 0;
+                    if check_canary && let Some(ref mut cscratch) = canary_scratch {
+                        local_canaries = local_canaries.saturating_add(1);
+                        let mut scope_b = cscratch.scope();
+                        let _ = scope_b
+                            .split(192, Align::CACHE_LINE)
+                            .map_err(SwarmFailure::Alloc)?;
+                        let res_b = match run_ref(&mut scope_b, seed, profile, None) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                abort_ref.store(true, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        };
+                        if seed_out.digest != res_b.digest
+                            || seed_out.trace_digest != res_b.trace_digest
+                        {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            return Err(SwarmFailure::AslrDeterminismLeak {
+                                seed,
+                                digest_a: seed_out.digest ^ seed_out.trace_digest,
+                                digest_b: res_b.digest ^ res_b.trace_digest,
+                            });
+                        }
+                    }
+
+                    local_wm.merge(&seed_out.watermarks);
+                    local_digest = local_digest.wrapping_add(fold_seed_digest(
+                        idx,
+                        seed_out.digest,
+                        seed_out.trace_digest,
+                    ));
+                }
+            }
+
+            Ok((local_canaries, local_digest, local_wm))
+        };
+
+        let mut agg_wm = Watermarks::new();
+        let mut campaign_digest = 0xcbf2_9ce4_8422_2325u64;
+        let mut total_canaries = 0u32;
+
+        let scope_out: Result<(), SwarmFailure> = thread::scope(|s| {
+            let mut handles: [Option<thread::ScopeJoinHandle<'_, WorkerResult>>; 64] =
+                [const { None }; 64];
+
+            for (i, st_opt) in stacks
+                .iter_mut()
+                .take(num_threads.saturating_sub(1))
+                .enumerate()
+            {
+                let Some(st_ref) = st_opt.as_mut() else {
+                    continue;
+                };
+                let h = s
+                    .spawn(st_ref, ThreadConfig::new(), worker_body)
+                    .map_err(|_| SwarmFailure::Alloc(AllocError::OutOfMemory))?;
+                if let Some(dst) = handles.get_mut(i) {
+                    *dst = Some(h);
+                }
+            }
+
+            let main_res = worker_body();
+            let mut first_err: Option<SwarmFailure> = None;
+            match main_res {
+                Ok((c, d, w)) => {
+                    total_canaries = total_canaries.saturating_add(c);
+                    campaign_digest = campaign_digest.wrapping_add(d);
+                    agg_wm.merge(&w);
+                }
+                Err(e) => first_err = Some(e),
+            }
+
+            for h in handles.into_iter().flatten() {
+                match h.join() {
+                    Ok(Ok((c, d, w))) => {
+                        total_canaries = total_canaries.saturating_add(c);
+                        campaign_digest = campaign_digest.wrapping_add(d);
+                        agg_wm.merge(&w);
+                    }
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(SwarmFailure::Alloc(AllocError::OutOfMemory));
+                        }
+                    }
+                }
+            }
+
+            first_err.map_or(Ok(()), Err)
+        });
+        scope_out?;
+
+        validate_watermarks(&cfg, &agg_wm)?;
+
+        Ok(SwarmSummary {
+            seeds_run: cfg.seed_count,
+            canaries_verified: total_canaries,
+            campaign_digest,
+            watermarks: agg_wm,
+        })
+    }
+}
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn fold_seed_digest(seed_idx: u32, digest: u64, trace_digest: u64) -> u64 {
+    let k0 = (seed_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ digest;
+    let k1 = (seed_idx as u64)
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        .wrapping_add(1)
+        ^ trace_digest;
+    splitmix64(k0).wrapping_add(splitmix64(k1).rotate_left(29))
+}
+
+fn validate_watermarks(
+    cfg: &SwarmCampaignConfig,
+    agg_watermarks: &Watermarks,
+) -> Result<(), SwarmFailure> {
+    if cfg.require_nonzero_commits && agg_watermarks.committed_ops == 0 {
+        return Err(SwarmFailure::VacuousZeroCommits);
+    }
+    if cfg.require_buggify_if_seen
+        && agg_watermarks.buggify_sites_seen > 0
+        && agg_watermarks.buggify_sites_fired == 0
+    {
+        return Err(SwarmFailure::VacuousBuggifyNeverFired);
+    }
+    for kind in FaultKind::ALL {
+        let bit = 1u32 << (kind as u8);
+        if (cfg.required_fault_mask & bit) != 0 && agg_watermarks.hits(kind) == 0 {
+            return Err(SwarmFailure::VacuousMissingFault(kind));
+        }
+    }
+    Ok(())
 }

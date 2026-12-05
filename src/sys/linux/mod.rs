@@ -949,6 +949,498 @@ pub fn pipe_nonblock() -> Result<(Fd, Fd), Errno> {
     }
 }
 
+/// Creates a standard `O_CLOEXEC` unidirectional pipe `(read_fd, write_fd)` (`SYS_PIPE2`).
+///
+/// Omits `O_NONBLOCK` so child processes inherit standard POSIX blocking stdio while `io_uring`
+/// uses `IOCB_NOWAIT` + poll natively on the parent end.
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+pub fn pipe_cloexec() -> Result<(Fd, Fd), Errno> {
+    #[cfg(not(miri))]
+    {
+        let mut fds = [-1i32; 2];
+        let flags = crate::path::OpenFlags::CLOEXEC.bits() as usize;
+        // SAFETY: `fds` points to writable `[i32; 2]` on stack.
+        let ret = unsafe { arch::syscall_pipe2(fds.as_mut_ptr(), flags) };
+        let _ = decode(ret)?;
+        Ok((Fd::from_raw(fds[0]), Fd::from_raw(fds[1])))
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Returns the calling process ID (`TGID`) via `SYS_GETPID`.
+#[must_use]
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+pub fn current_pid() -> u32 {
+    #[cfg(not(miri))]
+    {
+        // SAFETY: `SYS_GETPID` takes zero arguments and always succeeds.
+        let ret = unsafe { arch::syscall0(arch::SYS_GETPID) };
+        ret.cast_unsigned() as u32
+    }
+    #[cfg(miri)]
+    {
+        1
+    }
+}
+
+/// Returns the parent process ID via `SYS_GETPPID`.
+#[must_use]
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+pub fn parent_pid() -> u32 {
+    #[cfg(not(miri))]
+    {
+        // SAFETY: `SYS_GETPPID` takes zero arguments and always succeeds.
+        let ret = unsafe { arch::syscall0(arch::SYS_GETPPID) };
+        ret.cast_unsigned() as u32
+    }
+    #[cfg(miri)]
+    {
+        0
+    }
+}
+
+/// Blocks the signals in `set` on the calling thread (`SIG_BLOCK`), returning the previous [`clone::SigSet`].
+#[allow(unsafe_code)]
+pub fn block_signals(set: clone::SigSet) -> Result<clone::SigSet, Errno> {
+    #[cfg(not(miri))]
+    {
+        const SIG_BLOCK: usize = 0;
+        let mut prev = clone::SigSet::empty();
+        // SAFETY: `set` and `prev` are 8-byte `kernel_sigset_t` stack buffers.
+        let ret = unsafe {
+            arch::syscall_rt_sigprocmask(
+                SIG_BLOCK,
+                (&raw const set).cast::<u8>(),
+                (&raw mut prev).cast::<u8>(),
+                8,
+            )
+        };
+        let _ = decode(ret)?;
+        Ok(prev)
+    }
+    #[cfg(miri)]
+    {
+        let _ = set;
+        Ok(clone::SigSet::empty())
+    }
+}
+
+/// Opens a new `SFD_NONBLOCK | SFD_CLOEXEC` `signalfd4` (`existing == None`) or reconfigures an
+/// existing `signalfd` in place (`existing == Some(fd)`).
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub fn signalfd_open_or_update(existing: Option<Fd>, mask: clone::SigSet) -> Result<Fd, Errno> {
+    #[cfg(not(miri))]
+    {
+        let ufd = match existing {
+            Some(fd) if fd.as_raw() >= 0 => fd.as_raw().cast_unsigned() as usize,
+            Some(_) => return Err(Errno::EBADF),
+            None => usize::MAX, // `(unsigned int)-1` / `-1isize as usize`
+        };
+        let flags = (crate::path::OpenFlags::CLOEXEC.bits()
+            | crate::path::OpenFlags::NONBLOCK.bits()) as usize;
+        // SAFETY: `mask` is a valid 8-byte `kernel_sigset_t` on stack.
+        let ret = unsafe { arch::syscall_signalfd4(ufd, (&raw const mask).cast::<u8>(), 8, flags) };
+        let raw = decode(ret)?;
+        Ok(Fd::from_raw(raw as i32))
+    }
+    #[cfg(miri)]
+    {
+        let _ = (existing, mask);
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Sends signal `signo` to process `pid` via `SYS_KILL`.
+#[allow(unsafe_code)]
+pub fn send_signal_pid(pid: u32, signo: u32) -> Result<(), Errno> {
+    if pid == 0 || signo == 0 || signo > 64 {
+        return Err(Errno::EINVAL);
+    }
+    #[cfg(not(miri))]
+    {
+        // SAFETY: `kill(pid, sig)` takes two integer arguments.
+        let ret = unsafe { arch::syscall2(arch::SYS_KILL, pid as usize, signo as usize) };
+        let _ = decode(ret)?;
+        Ok(())
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Sends signal `signo` to `thread_id` inside `group_pid` via `SYS_TGKILL`.
+#[allow(unsafe_code)]
+pub fn send_signal_thread(group_pid: u32, thread_id: u32, signo: u32) -> Result<(), Errno> {
+    if group_pid == 0 || thread_id == 0 || signo == 0 || signo > 64 {
+        return Err(Errno::EINVAL);
+    }
+    #[cfg(not(miri))]
+    {
+        // SAFETY: `tgkill(tgid, tid, sig)` takes three integer arguments.
+        let ret = unsafe {
+            arch::syscall3(
+                arch::SYS_TGKILL,
+                group_pid as usize,
+                thread_id as usize,
+                signo as usize,
+            )
+        };
+        let _ = decode(ret)?;
+        Ok(())
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Sends signal `signo` to the process referenced by `pidfd` via `SYS_PIDFD_SEND_SIGNAL` (race-free
+/// against PID wrap/reuse).
+#[allow(unsafe_code)]
+pub fn pidfd_send_signal(pidfd: Fd, signo: u32) -> Result<(), Errno> {
+    if pidfd.as_raw() < 0 || signo == 0 || signo > 64 {
+        return Err(Errno::EINVAL);
+    }
+    #[cfg(not(miri))]
+    {
+        let raw_fd = pidfd.as_raw().cast_unsigned() as usize;
+        // SAFETY: `info = null`, `flags = 0` sends `signo` directly via `pidfd_send_signal(2)`.
+        let ret = unsafe {
+            arch::syscall_pidfd_send_signal(raw_fd, signo as usize, core::ptr::null(), 0)
+        };
+        let _ = decode(ret)?;
+        Ok(())
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Reaps an exited child process via `waitid(P_PIDFD, pidfd, ..., WEXITED | __WALL)`.
+/// When `nohang == true` and the child is still running, returns `Ok(None)`.
+#[allow(unsafe_code)]
+pub fn waitid_pidfd(pidfd: Fd, nohang: bool) -> Result<Option<clone::ChildExitStatus>, Errno> {
+    if pidfd.as_raw() < 0 {
+        return Err(Errno::EBADF);
+    }
+    #[cfg(not(miri))]
+    {
+        const P_PIDFD: usize = 3;
+        const WNOHANG: usize = 1;
+        const WEXITED: usize = 4;
+        const WALL: usize = 0x4000_0000;
+        const CLD_EXITED: i32 = 1;
+        const CLD_KILLED: i32 = 2;
+        const CLD_DUMPED: i32 = 3;
+
+        #[repr(C, align(8))]
+        struct SigInfoBuf([u8; 128]);
+
+        let raw_fd = pidfd.as_raw().cast_unsigned() as usize;
+        let opts = WEXITED | WALL | if nohang { WNOHANG } else { 0 };
+        let mut siginfo = SigInfoBuf([0u8; 128]);
+        loop {
+            // SAFETY: `siginfo` is a 128-byte, 8-byte aligned writable `siginfo_t` on stack.
+            let ret = unsafe {
+                arch::syscall_waitid(
+                    P_PIDFD,
+                    raw_fd,
+                    siginfo.0.as_mut_ptr(),
+                    opts,
+                    core::ptr::null_mut(),
+                )
+            };
+            match decode(ret) {
+                Ok(_) => break,
+                Err(Errno::EINTR) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        let si_signo = i32::from_ne_bytes([siginfo.0[0], siginfo.0[1], siginfo.0[2], siginfo.0[3]]);
+        if si_signo == 0 {
+            return Ok(None);
+        }
+        let si_code =
+            i32::from_ne_bytes([siginfo.0[8], siginfo.0[9], siginfo.0[10], siginfo.0[11]]);
+        let si_status =
+            i32::from_ne_bytes([siginfo.0[24], siginfo.0[25], siginfo.0[26], siginfo.0[27]]);
+
+        if si_code == CLD_EXITED {
+            Ok(Some(clone::ChildExitStatus::Exited(si_status)))
+        } else if si_code == CLD_KILLED || si_code == CLD_DUMPED {
+            Ok(Some(clone::ChildExitStatus::Signaled(si_status)))
+        } else {
+            Err(Errno::EPROTO)
+        }
+    }
+    #[cfg(miri)]
+    {
+        let _ = nohang;
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Low-level child setup & `execveat` parameters passed to [`spawn_execveat_pidfd`].
+#[derive(Clone, Copy)]
+#[cfg_attr(miri, allow(dead_code))]
+pub(crate) struct RawProcessSpawnSpec<'a> {
+    pub exec_dfd: i32,
+    pub exec_path_cstr: &'a [u8],
+    pub exec_flags: u32,
+    pub argv_ptrs: &'a [*const u8],
+    pub envp_ptrs: &'a [*const u8],
+    pub stdin_fd: Option<Fd>,
+    pub stdout_fd: Option<Fd>,
+    pub stderr_fd: Option<Fd>,
+    pub cwd_fd: Option<Fd>,
+    pub child_sigmask: clone::SigSet,
+    pub pdeathsig: Option<u32>,
+}
+
+/// Spawns an isolated child process via `clone3(CLONE_PIDFD)` (with `SYS_CLONE` + `SYS_PIDFD_OPEN`
+/// fallback), applies stdio/cwd/sigmask/`PR_SET_PDEATHSIG` inside the child, calls `execveat`, and
+/// returns `(pid, pidfd, exec_err_read_fd)`.
+///
+/// Reading `exec_err_read_fd` yields `0` bytes (`EOF`) when `execveat` succeeded (`O_CLOEXEC`), or
+/// `2` little-endian bytes encoding the child's `Errno` if setup/`execveat` failed.
+#[allow(
+    unsafe_code,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub(crate) fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, Fd), Errno> {
+    if spec.exec_path_cstr.last().copied() != Some(0) {
+        return Err(Errno::EINVAL);
+    }
+    if spec.argv_ptrs.last().copied() != Some(core::ptr::null())
+        || spec.envp_ptrs.last().copied() != Some(core::ptr::null())
+    {
+        return Err(Errno::EINVAL);
+    }
+
+    #[cfg(not(miri))]
+    {
+        const F_DUPFD_CLOEXEC: usize = 1030;
+        const PR_SET_PDEATHSIG: usize = 1;
+
+        let (err_rx, err_tx) = pipe_cloexec()?;
+        let expected_ppid = current_pid();
+        let mut raw_pidfd: i32 = -1;
+
+        let cl_args = clone::CloneArgs {
+            flags: clone::CLONE_PIDFD,
+            pidfd: (&raw mut raw_pidfd).addr() as u64,
+            exit_signal: 0,
+            ..clone::CloneArgs::default()
+        };
+
+        // SAFETY: Non-`CLONE_VM` `clone3(CLONE_PIDFD)` forks a COW address-space copy.
+        let ret = unsafe {
+            arch::syscall_clone3_process(
+                (&raw const cl_args).cast::<u8>(),
+                clone::CLONE_ARGS_SIZE_VER0,
+            )
+        };
+        let mut used_fallback_no_pidfd = false;
+        let child_res = match decode(ret) {
+            Ok(pid) => Ok(pid),
+            Err(Errno::ENOSYS | Errno::EPERM) => {
+                let flags_with_pidfd = usize::try_from(clone::CLONE_PIDFD).unwrap_or(0);
+                // SAFETY: Non-`CLONE_VM` `SYS_CLONE` fallback with `CLONE_PIDFD`.
+                let fb_ret =
+                    unsafe { arch::syscall_clone_process(flags_with_pidfd, &raw mut raw_pidfd) };
+                match decode(fb_ret) {
+                    Ok(pid) => Ok(pid),
+                    Err(Errno::EINVAL | Errno::ENOSYS) => {
+                        used_fallback_no_pidfd = true;
+                        // SAFETY: Plain `clone(0)` + parent `pidfd_open` fallback.
+                        let plain_ret =
+                            unsafe { arch::syscall_clone_process(0, core::ptr::null_mut()) };
+                        decode(plain_ret)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        let pid_usize = match child_res {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = close_fd(err_rx);
+                let _ = close_fd(err_tx);
+                return Err(err);
+            }
+        };
+
+        if pid_usize == 0 {
+            // === Child process (single-threaded COW copy; zero heap, only raw syscalls) ===
+            let _ = close_fd(err_rx);
+            let mut err_report_fd = err_tx;
+            let child_err = (|| -> Errno {
+                if let Some(sig) = spec.pdeathsig {
+                    // SAFETY: `prctl(PR_SET_PDEATHSIG, sig)` takes integer arguments.
+                    let pr =
+                        unsafe { arch::syscall2(arch::SYS_PRCTL, PR_SET_PDEATHSIG, sig as usize) };
+                    if let Err(e) = decode(pr) {
+                        return e;
+                    }
+                    if parent_pid() != expected_ppid {
+                        exit_group(128 + (sig as i32));
+                    }
+                }
+
+                if let Err(e) = clone::restore_sigmask(spec.child_sigmask) {
+                    return e;
+                }
+
+                if let Some(cwd) = spec.cwd_fd {
+                    if cwd.as_raw() < 0 {
+                        return Errno::EBADF;
+                    }
+                    // SAFETY: `fchdir(fd)` takes one unsigned fd argument.
+                    let fc = unsafe {
+                        arch::syscall1(arch::SYS_FCHDIR, cwd.as_raw().cast_unsigned() as usize)
+                    };
+                    if let Err(e) = decode(fc) {
+                        return e;
+                    }
+                }
+
+                // Relocate `err_tx`, `exec_dfd`, and any source stdio fd in `0..=2` above `2`
+                // via `F_DUPFD_CLOEXEC(min_fd = 3)` so `dup3` onto `0/1/2` never clobbers a source!
+                let dup_above_2 = |fd: i32| -> Result<i32, Errno> {
+                    if fd < 0 {
+                        return Ok(fd);
+                    }
+                    if fd >= 3 {
+                        return Ok(fd);
+                    }
+                    // SAFETY: `fcntl(fd, F_DUPFD_CLOEXEC, 3)` takes three integer arguments.
+                    let r = unsafe {
+                        arch::syscall3(
+                            arch::SYS_FCNTL,
+                            fd.cast_unsigned() as usize,
+                            F_DUPFD_CLOEXEC,
+                            3,
+                        )
+                    };
+                    decode(r).map(|v| v as i32)
+                };
+
+                let safe_err_tx = match dup_above_2(err_tx.as_raw()) {
+                    Ok(fd) => fd,
+                    Err(e) => return e,
+                };
+                err_report_fd = Fd::from_raw(safe_err_tx);
+                let safe_exec_dfd = if spec.exec_dfd >= 0 {
+                    match dup_above_2(spec.exec_dfd) {
+                        Ok(fd) => fd,
+                        Err(e) => return e,
+                    }
+                } else {
+                    spec.exec_dfd
+                };
+
+                let targets = [
+                    (0i32, spec.stdin_fd),
+                    (1i32, spec.stdout_fd),
+                    (2i32, spec.stderr_fd),
+                ];
+                let mut safe_sources = [-1i32; 3];
+                for (i, &(_target_fd, src_opt)) in targets.iter().enumerate() {
+                    if let Some(src_fd) = src_opt {
+                        let raw_s = src_fd.as_raw();
+                        if raw_s < 0 {
+                            return Errno::EBADF;
+                        }
+                        // Relocate above 2 (also clears `O_CLOEXEC` if `raw_s == target_fd`).
+                        let relocated = match dup_above_2(raw_s) {
+                            Ok(fd) => fd,
+                            Err(e) => return e,
+                        };
+                        if let Some(slot) = safe_sources.get_mut(i) {
+                            *slot = relocated;
+                        }
+                    }
+                }
+
+                for (i, &(target_fd, src_opt)) in targets.iter().enumerate() {
+                    if src_opt.is_some() {
+                        let src_raw = safe_sources.get(i).copied().unwrap_or(-1);
+                        // SAFETY: `dup3(oldfd, newfd, 0)` installs `target_fd` without `O_CLOEXEC`.
+                        let dr = unsafe {
+                            arch::syscall3(
+                                arch::SYS_DUP3,
+                                src_raw.cast_unsigned() as usize,
+                                target_fd.cast_unsigned() as usize,
+                                0,
+                            )
+                        };
+                        if let Err(e) = decode(dr) {
+                            return e;
+                        }
+                    }
+                }
+
+                // SAFETY: `execveat` replaces the child process image (or returns `-errno`).
+                let ex_ret = unsafe {
+                    arch::syscall_execveat(
+                        safe_exec_dfd.cast_unsigned() as usize,
+                        spec.exec_path_cstr.as_ptr(),
+                        spec.argv_ptrs.as_ptr(),
+                        spec.envp_ptrs.as_ptr(),
+                        spec.exec_flags as usize,
+                    )
+                };
+                match decode(ex_ret) {
+                    Ok(_) => Errno::EINVAL,
+                    Err(e) => e,
+                }
+            })();
+
+            let code_bytes = child_err.as_raw().to_le_bytes();
+            let _ = write_all(err_report_fd, &code_bytes);
+            exit_group(127)
+        }
+
+        // === Parent process ===
+        let _ = close_fd(err_tx);
+        let pid_u32 = pid_usize as u32;
+        if used_fallback_no_pidfd || raw_pidfd < 0 {
+            // SAFETY: `pidfd_open(pid, 0)` opens a `CLOEXEC` pidfd for `pid_usize`.
+            let pf_ret = unsafe { arch::syscall2(arch::SYS_PIDFD_OPEN, pid_usize, 0) };
+            match decode(pf_ret) {
+                Ok(fd_u) => raw_pidfd = fd_u as i32,
+                Err(err) => {
+                    let _ = send_signal_pid(pid_u32, 9);
+                    let _ = close_fd(err_rx);
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok((pid_u32, Fd::from_raw(raw_pidfd), err_rx))
+    }
+
+    #[cfg(miri)]
+    {
+        let _ = spec;
+        Err(Errno::ENOSYS)
+    }
+}
+
 fn with_stack_c_path<R, F: FnOnce(*const u8) -> Result<R, Errno>>(
     path: &[u8],
     f: F,
@@ -964,6 +1456,42 @@ fn with_stack_c_path<R, F: FnOnce(*const u8) -> Result<R, Errno>>(
         crate::path::PathBuf::from_uninit_slice(&mut scratch).map_err(|_| Errno::EINVAL)?;
     pb.set_bytes(path).map_err(|_| Errno::EINVAL)?;
     f(pb.as_bytes_with_nul().as_ptr())
+}
+
+/// Opens `/dev/null` `O_RDWR | O_CLOEXEC` via `SYS_OPENAT2` for child `StdioSpec::Null` redirection.
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+pub fn open_dev_null_rdwr() -> Result<Fd, Errno> {
+    #[cfg(not(miri))]
+    {
+        let zero_mode = crate::path::FileMode::from_bits(0).ok_or(Errno::EINVAL)?;
+        let how = crate::path::OpenHow::new(
+            crate::path::OpenFlags::RDWR | crate::path::OpenFlags::CLOEXEC,
+            zero_mode,
+            crate::path::ResolveFlags::NONE,
+        )
+        .map_err(|_| Errno::EINVAL)?;
+        let dfd = crate::path::DirFd::AT_FDCWD.as_raw().cast_unsigned() as usize;
+        let path_c = b"/dev/null\0";
+        // SAFETY: `path_c` is NUL-terminated and `how` is a valid 24-byte `OpenHow`.
+        let ret = unsafe {
+            arch::syscall_openat2(
+                dfd,
+                path_c.as_ptr(),
+                (&raw const how).cast::<u8>(),
+                crate::path::OpenHow::SIZE,
+            )
+        };
+        let raw = decode(ret)?;
+        Ok(Fd::from_raw(raw as i32))
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
 }
 
 /// Synchronously opens a bootstrap [`crate::io::DirCap`] via `SYS_OPENAT2`.

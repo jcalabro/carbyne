@@ -2464,6 +2464,127 @@ impl<'a> ShardCtx<'a> {
         }
     }
 
+    /// Awaits poll readiness (`POLLIN` / `POLLOUT` / `POLLHUP`) on `handle`, returning the
+    /// triggered poll event mask (`revents`).
+    pub async fn poll_ready(
+        self,
+        handle: RawIoHandle,
+        events: u32,
+        deadline: Option<Deadline>,
+    ) -> Result<u32, Errno> {
+        let (res, _) = self
+            .submit_io(
+                Submission::poll_add(handle, events),
+                DmaResource::None,
+                deadline,
+            )
+            .await;
+        res
+    }
+
+    /// Reads `1..=max_len` bytes from a non-seekable stream descriptor (`pipe`, `signalfd`) at
+    /// `offset = u64::MAX` into `buf`.
+    pub async fn read_stream(
+        self,
+        handle: RawIoHandle,
+        mut buf: IoBuf<'a>,
+        max_len: usize,
+        deadline: Option<Deadline>,
+    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+        buf.clear();
+        let req = max_len.min(buf.capacity());
+        #[allow(clippy::cast_possible_truncation)]
+        let sub = Submission::new(crate::io::OpDescriptor::ReadAt {
+            handle,
+            offset: u64::MAX,
+            len: req as u32,
+            direct: false,
+        });
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::ReadBuf(buf), deadline)
+            .await;
+        let Some(mut out_buf) = dma.into_io_buf() else {
+            crate::exit(134);
+        };
+        match res {
+            Ok(n) => {
+                let capped = (n as usize).min(out_buf.capacity());
+                #[allow(unsafe_code)]
+                // SAFETY: Kernel/simulator initialized `[0..capped]` before posting `Ok(n)` CQE.
+                unsafe {
+                    out_buf.set_init_len(capped);
+                }
+                (Ok(capped), out_buf)
+            }
+            Err(err) => (Err(err), out_buf),
+        }
+    }
+
+    /// Writes all `buf.len()` bytes to a non-seekable stream descriptor (`pipe`) across any
+    /// partial writes, returning exact `bytes_sent` on error or timeout.
+    pub async fn write_stream_all(
+        self,
+        handle: RawIoHandle,
+        mut buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<(), SendAllError>, IoBuf<'a>) {
+        let total = buf.len();
+        let mut written = 0usize;
+        while written < total {
+            let rem = total - written;
+            let slice = match buf.slice(written..total) {
+                Ok(s) => s,
+                Err((_, recovered_buf)) => {
+                    return (
+                        Err(SendAllError {
+                            errno: Errno::EINVAL,
+                            bytes_sent: written,
+                        }),
+                        recovered_buf,
+                    );
+                }
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let sub = Submission::new(crate::io::OpDescriptor::WriteAt {
+                handle,
+                offset: u64::MAX,
+                len: rem as u32,
+                direct: false,
+            });
+            let (res, dma) = self
+                .submit_io(sub, DmaResource::WriteSlice(slice), deadline)
+                .await;
+            let Some(recovered) = dma.into_io_buf() else {
+                crate::exit(134);
+            };
+            buf = recovered;
+            match res {
+                Ok(0) => {
+                    return (
+                        Err(SendAllError {
+                            errno: Errno::EPIPE,
+                            bytes_sent: written,
+                        }),
+                        buf,
+                    );
+                }
+                Ok(n) => {
+                    written = written.saturating_add(n as usize);
+                }
+                Err(errno) => {
+                    return (
+                        Err(SendAllError {
+                            errno,
+                            bytes_sent: written,
+                        }),
+                        buf,
+                    );
+                }
+            }
+        }
+        (Ok(()), buf)
+    }
+
     /// Sends `1..=buf.len()` bytes on `conn` (explicit partial-write primitive; prefer [`Self::send_all`]).
     pub async fn send_some(
         self,

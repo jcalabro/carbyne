@@ -23,11 +23,15 @@ pub(crate) use linux::{
     mprotect_region, munmap_region,
 };
 #[cfg(target_os = "linux")]
+pub(crate) use linux::{RawProcessSpawnSpec, spawn_execveat_pidfd};
+#[cfg(target_os = "linux")]
 pub use linux::{
-    bind_tcp_listener, bind_udp_socket, close_fd, eventfd_create, exit, exit_group, ftruncate_fd,
-    getrandom, getrandom_fill, mkdir_at_sync, monotonic_nanos, open_dir_sync, open_tcp_socket,
-    page_fault_counts, pipe_nonblock, read_fd, realtime_clock, socket_local_addr, symlink_at_sync,
-    unlink_at_sync, write, write_all,
+    bind_tcp_listener, bind_udp_socket, block_signals, close_fd, current_pid, eventfd_create, exit,
+    exit_group, ftruncate_fd, getrandom, getrandom_fill, mkdir_at_sync, monotonic_nanos,
+    open_dev_null_rdwr, open_dir_sync, open_tcp_socket, page_fault_counts, parent_pid,
+    pidfd_send_signal, pipe_cloexec, pipe_nonblock, read_fd, realtime_clock, send_signal_pid,
+    send_signal_thread, signalfd_open_or_update, socket_local_addr, symlink_at_sync,
+    unlink_at_sync, waitid_pidfd, write, write_all,
 };
 #[cfg(target_os = "linux")]
 pub use linux::{clone, futex, topology, uring};

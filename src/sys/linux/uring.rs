@@ -78,6 +78,7 @@ pub const IORING_OP_WRITEV: u8 = 2;
 pub const IORING_OP_FSYNC: u8 = 3;
 pub const IORING_OP_READ_FIXED: u8 = 4;
 pub const IORING_OP_WRITE_FIXED: u8 = 5;
+pub const IORING_OP_POLL_ADD: u8 = 6;
 pub const IORING_OP_SENDMSG: u8 = 9;
 pub const IORING_OP_RECVMSG: u8 = 10;
 pub const IORING_OP_TIMEOUT: u8 = 11;
@@ -2232,7 +2233,9 @@ impl<'a> LinuxUring<'a> {
                 sqe.off = offset;
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = len.min(dma_len);
-                if let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index) {
+                if offset != u64::MAX
+                    && let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index)
+                {
                     sqe.opcode = IORING_OP_READ_FIXED;
                     sqe.buf_index = bi;
                 } else {
@@ -2253,7 +2256,9 @@ impl<'a> LinuxUring<'a> {
                 sqe.off = offset;
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = len.min(dma_len);
-                if let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index) {
+                if offset != u64::MAX
+                    && let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index)
+                {
                     sqe.opcode = IORING_OP_WRITE_FIXED;
                     sqe.buf_index = bi;
                 } else {
@@ -2665,6 +2670,15 @@ impl<'a> LinuxUring<'a> {
                 sqe.addr = IORING_MSG_DATA;
                 sqe.off = user_data;
                 sqe.len = val.cast_unsigned();
+            }
+            OpDescriptor::PollAdd { handle, events } => {
+                let Some((fd, fl)) = Self::encode_target_handle(handle) else {
+                    return self.fail_bad_handle(key);
+                };
+                sqe.opcode = IORING_OP_POLL_ADD;
+                sqe.fd = fd;
+                sqe.flags = fl;
+                sqe.op_flags = events;
             }
             OpDescriptor::AsyncCancel { target_key } => {
                 if self.active_rearms != 0 {

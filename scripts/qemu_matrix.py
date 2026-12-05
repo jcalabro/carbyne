@@ -120,10 +120,12 @@ case " $CMDLINE " in
     *" rcore_full_uring=1 "*)
         [ "$(/opt/rcore/uring_torture_suite)" = "uring_torture_suite ok" ]
         [ "$(/opt/rcore/smp_suite)" = "smp_suite ok" ]
+        [ "$(/opt/rcore/process_signal_cli_suite)" = "process_signal_cli_suite ok" ]
         ;;
     *)
         [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
         [ "$(/opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
+        [ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
         ;;
 esac
 [ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
@@ -151,6 +153,8 @@ OUT="$(
 [ "$(setuidgid 1000:1000 /opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
 [ "$(setuidgid 1000:1000 /opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
 [ "$(setuidgid 1000:1000 /opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
+OUT="$(setuidgid 1000:1000 /opt/rcore/process_signal_cli_suite --quick-vm)"
+[ "$OUT" = "process_signal_cli_suite ok" ]
 
 case " $CMDLINE " in
     *" rcore_expect_la57=1 "*)
@@ -209,6 +213,7 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/rt_conformance_suite)" == "rt_conformance_suite ok (76/76 scenarios)" ]]
 [[ "$(/opt/rcore/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
 [[ "$(/opt/rcore/smp_suite --quick-vm)" == "smp_suite ok" ]]
+[[ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" == "process_signal_cli_suite ok" ]]
 OUT="$(
     RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
         /opt/rcore/probe_release --expect-arg gnu_arg
@@ -251,6 +256,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
 [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
 [ "$(/opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
+[ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
 OUT="$(
     RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
         /opt/rcore/probe_release --expect-arg arm_vm_arg
@@ -618,6 +624,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "uring_torture_suite",
         "rt_conformance_suite",
         "smp_suite",
+        "process_signal_cli_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -698,6 +705,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "uring_torture_suite",
         "rt_conformance_suite",
         "smp_suite",
+        "process_signal_cli_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -743,6 +751,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "uring_torture_suite",
         "rt_conformance_suite",
         "smp_suite",
+        "process_signal_cli_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
@@ -860,9 +869,24 @@ def _run_user_arm64_check(
 ) -> CheckOutcome:
     probe = require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release")
     minimal = require_binary(bins.rel_arm64, "minimal_entry", context="aarch64 release")
-    uring_bin = require_binary(bins.rel_arm64, "uring_torture_suite", context="aarch64 release")
-    conf_bin = require_binary(bins.rel_arm64, "rt_conformance_suite", context="aarch64 release")
-    smp_bin = require_binary(bins.rel_arm64, "smp_suite", context="aarch64 release")
+    enosys_suites = (
+        (
+            require_binary(bins.rel_arm64, "uring_torture_suite", context="aarch64 release"),
+            "uring_torture_suite ok",
+        ),
+        (
+            require_binary(bins.rel_arm64, "rt_conformance_suite", context="aarch64 release"),
+            "rt_conformance_suite ok (76/76 scenarios)",
+        ),
+        (
+            require_binary(bins.rel_arm64, "smp_suite", context="aarch64 release"),
+            "smp_suite ok",
+        ),
+        (
+            require_binary(bins.rel_arm64, "process_signal_cli_suite", context="aarch64 release"),
+            "process_signal_cli_suite ok",
+        ),
+    )
     expected_suites = (
         *(
             (
@@ -902,21 +926,12 @@ def _run_user_arm64_check(
             out = run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(suite_bin)]).stdout.strip()
             if out != expected:
                 raise ScriptError(f"qemu-aarch64 ({cpu}) {suite_bin.name} mismatch: {out!r}")
-        uring_out = run_cmd(
-            [qenv.qemu_user_arm64, "-cpu", cpu, str(uring_bin), "--allow-enosys"]
-        ).stdout.strip()
-        if uring_out != "uring_torture_suite ok":
-            raise ScriptError(f"qemu-aarch64 ({cpu}) uring_torture_suite mismatch: {uring_out!r}")
-        conf_out = run_cmd(
-            [qenv.qemu_user_arm64, "-cpu", cpu, str(conf_bin), "--allow-enosys"]
-        ).stdout.strip()
-        if conf_out != "rt_conformance_suite ok (76/76 scenarios)":
-            raise ScriptError(f"qemu-aarch64 ({cpu}) rt_conformance_suite mismatch: {conf_out!r}")
-        smp_out = run_cmd(
-            [qenv.qemu_user_arm64, "-cpu", cpu, str(smp_bin), "--allow-enosys"]
-        ).stdout.strip()
-        if smp_out != "smp_suite ok":
-            raise ScriptError(f"qemu-aarch64 ({cpu}) smp_suite mismatch: {smp_out!r}")
+        for suite_bin, expected in enosys_suites:
+            out = run_cmd(
+                [qenv.qemu_user_arm64, "-cpu", cpu, str(suite_bin), "--allow-enosys"]
+            ).stdout.strip()
+            if out != expected:
+                raise ScriptError(f"qemu-aarch64 ({cpu}) {suite_bin.name} mismatch: {out!r}")
         run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(minimal)])
 
     try:

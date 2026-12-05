@@ -15,6 +15,7 @@
 pub mod alloc;
 mod args;
 pub mod bytes;
+pub mod cli;
 pub mod collections;
 pub mod io;
 
@@ -22,8 +23,10 @@ pub mod io;
 pub mod mem;
 pub mod net;
 pub mod path;
+pub mod process;
 pub mod rand;
 pub mod rt;
+pub mod signal;
 pub mod sim;
 pub mod sync;
 pub mod sys;

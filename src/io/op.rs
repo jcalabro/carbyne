@@ -72,6 +72,13 @@ pub fn decode_statx_buffer(buf: &[u8]) -> Option<FileStat> {
     })
 }
 
+/// Readiness event interest bitmasks for [`OpDescriptor::PollAdd`] (`include/uapi/asm-generic/poll.h`).
+pub const POLLIN: u32 = 0x0001;
+pub const POLLPRI: u32 = 0x0002;
+pub const POLLOUT: u32 = 0x0004;
+pub const POLLERR: u32 = 0x0008;
+pub const POLLHUP: u32 = 0x0010;
+
 /// Compact operation opcode tag stored in [`InFlightTable`](super::InFlightTable) and debug metadata.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,6 +106,7 @@ pub enum OpCode {
     Shutdown = 20,
     MsgRing = 21,
     AsyncCancel = 22,
+    PollAdd = 23,
 }
 
 /// OS-neutral completion operation descriptor staged into [`InFlightTable`](super::InFlightTable).
@@ -219,6 +227,9 @@ pub enum OpDescriptor {
     },
     /// Cancels an in-flight operation by its `SlotKey` (`IORING_OP_ASYNC_CANCEL`).
     AsyncCancel { target_key: SlotKey },
+    /// Awaits readiness events (`POLLIN` / `POLLOUT` / `POLLHUP`) on a pollable descriptor
+    /// (`PidFd`, `SignalFd`, pipe, or socket via `IORING_OP_POLL_ADD`).
+    PollAdd { handle: RawIoHandle, events: u32 },
 }
 
 impl OpDescriptor {
@@ -255,6 +266,7 @@ impl OpDescriptor {
             Self::Shutdown { .. } => OpCode::Shutdown,
             Self::MsgRing { .. } => OpCode::MsgRing,
             Self::AsyncCancel { .. } => OpCode::AsyncCancel,
+            Self::PollAdd { .. } => OpCode::PollAdd,
         }
     }
 
@@ -296,7 +308,8 @@ impl OpDescriptor {
             | Self::Fsync { handle, .. }
             | Self::Fallocate { handle, .. }
             | Self::Ftruncate { handle, .. }
-            | Self::Close { handle } => handle.debug_id(),
+            | Self::Close { handle }
+            | Self::PollAdd { handle, .. } => handle.debug_id(),
             Self::OpenAt2 { dir, .. }
             | Self::Statx { dir, .. }
             | Self::UnlinkAt { dir, .. }
@@ -338,6 +351,12 @@ impl Submission {
     #[inline]
     pub const fn nop() -> Self {
         Self::new(OpDescriptor::Nop)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn poll_add(handle: RawIoHandle, events: u32) -> Self {
+        Self::new(OpDescriptor::PollAdd { handle, events })
     }
 
     /// Constructs a validated file read submission, checking `O_DIRECT` alignment synchronously.

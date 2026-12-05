@@ -236,14 +236,15 @@ impl<'a> DiskIoScheduler<'a> {
         if !self.cfg.enabled {
             return false;
         }
-        matches!(
-            op,
-            OpDescriptor::ReadAt { .. }
-                | OpDescriptor::WriteAt { .. }
-                | OpDescriptor::Fsync { .. }
-                | OpDescriptor::Fallocate { .. }
-                | OpDescriptor::Ftruncate { .. }
-        )
+        match *op {
+            OpDescriptor::ReadAt { offset, .. } | OpDescriptor::WriteAt { offset, .. } => {
+                offset != u64::MAX
+            }
+            OpDescriptor::Fsync { .. }
+            | OpDescriptor::Fallocate { .. }
+            | OpDescriptor::Ftruncate { .. } => true,
+            _ => false,
+        }
     }
 
     /// Computes `(bytes_ticket, virtual_cost)` for `op`.

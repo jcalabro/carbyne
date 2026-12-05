@@ -20,6 +20,8 @@ pub(super) const SYS_RT_SIGPROCMASK: usize = 14;
 #[cfg(not(miri))]
 pub(super) const SYS_MADVISE: usize = 28;
 #[cfg(not(miri))]
+pub(super) const SYS_GETPID: usize = 39;
+#[cfg(not(miri))]
 pub(super) const SYS_SOCKET: usize = 41;
 #[cfg(not(miri))]
 pub(super) const SYS_BIND: usize = 49;
@@ -30,13 +32,25 @@ pub(super) const SYS_GETSOCKNAME: usize = 51;
 #[cfg(not(miri))]
 pub(super) const SYS_SETSOCKOPT: usize = 54;
 #[cfg(not(miri))]
+pub(super) const SYS_CLONE: usize = 56;
+#[cfg(not(miri))]
 pub(super) const SYS_EXIT: usize = 60;
+#[cfg(not(miri))]
+pub(super) const SYS_KILL: usize = 62;
+#[cfg(not(miri))]
+pub(super) const SYS_FCNTL: usize = 72;
 #[cfg(not(miri))]
 pub(super) const SYS_FTRUNCATE: usize = 77;
 #[cfg(not(miri))]
+pub(super) const SYS_FCHDIR: usize = 81;
+#[cfg(not(miri))]
 pub(super) const SYS_GETRUSAGE: usize = 98;
 #[cfg(not(miri))]
+pub(super) const SYS_GETPPID: usize = 110;
+#[cfg(not(miri))]
 pub(super) const SYS_MLOCK: usize = 149;
+#[cfg(not(miri))]
+pub(super) const SYS_PRCTL: usize = 157;
 #[cfg(not(miri))]
 pub(super) const SYS_GETTID: usize = 186;
 #[cfg(not(miri))]
@@ -50,6 +64,8 @@ pub(super) const SYS_CLOCK_GETTIME: usize = 228;
 #[cfg(not(miri))]
 pub(super) const SYS_EXIT_GROUP: usize = 231;
 #[cfg(not(miri))]
+pub(super) const SYS_TGKILL: usize = 234;
+#[cfg(not(miri))]
 pub(super) const SYS_WAITID: usize = 247;
 #[cfg(not(miri))]
 pub(super) const SYS_MKDIRAT: usize = 258;
@@ -58,19 +74,29 @@ pub(super) const SYS_UNLINKAT: usize = 263;
 #[cfg(not(miri))]
 pub(super) const SYS_SYMLINKAT: usize = 266;
 #[cfg(not(miri))]
+pub(super) const SYS_SIGNALFD4: usize = 289;
+#[cfg(not(miri))]
 pub(super) const SYS_EVENTFD2: usize = 290;
+#[cfg(not(miri))]
+pub(super) const SYS_DUP3: usize = 292;
 #[cfg(not(miri))]
 pub(super) const SYS_PIPE2: usize = 293;
 #[cfg(not(miri))]
 pub(super) const SYS_GETRANDOM: usize = 318;
 #[cfg(not(miri))]
+pub(super) const SYS_EXECVEAT: usize = 322;
+#[cfg(not(miri))]
 pub(super) const SYS_MLOCK2: usize = 325;
+#[cfg(not(miri))]
+pub(super) const SYS_PIDFD_SEND_SIGNAL: usize = 424;
 #[cfg(not(miri))]
 pub(super) const SYS_IO_URING_SETUP: usize = 425;
 #[cfg(not(miri))]
 pub(super) const SYS_IO_URING_ENTER: usize = 426;
 #[cfg(not(miri))]
 pub(super) const SYS_IO_URING_REGISTER: usize = 427;
+#[cfg(not(miri))]
+pub(super) const SYS_PIDFD_OPEN: usize = 434;
 #[cfg(not(miri))]
 pub(super) const SYS_CLONE3: usize = 435;
 #[cfg(not(miri))]
@@ -1020,6 +1046,116 @@ pub(super) unsafe fn syscall_waitid(
             in("rdx") infop,
             in("r10") options,
             in("r8") rusage,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_signalfd4(
+    ufd: usize,
+    user_mask: *const u8,
+    sizemask: usize,
+    flags: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes a valid 8-byte `kernel_sigset_t` pointer `user_mask`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_SIGNALFD4 => ret,
+            in("rdi") ufd,
+            in("rsi") user_mask,
+            in("rdx") sizemask,
+            in("r10") flags,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack, readonly),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_execveat(
+    dfd: usize,
+    filename: *const u8,
+    argv: *const *const u8,
+    envp: *const *const u8,
+    flags: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes NUL-terminated `filename`, `argv`, and `envp` pointer arrays.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_EXECVEAT => ret,
+            in("rdi") dfd,
+            in("rsi") filename,
+            in("rdx") argv,
+            in("r10") envp,
+            in("r8") flags,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack, readonly),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_pidfd_send_signal(
+    pidfd: usize,
+    sig: usize,
+    info: *const u8,
+    flags: usize,
+) -> isize {
+    let ret: isize;
+
+    // SAFETY: Caller passes valid `pidfd` and optional `siginfo_t`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_PIDFD_SEND_SIGNAL => ret,
+            in("rdi") pidfd,
+            in("rsi") sig,
+            in("rdx") info,
+            in("r10") flags,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack, readonly),
+        );
+    }
+
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_clone_process(flags_and_sig: usize, pidfd_out: *mut i32) -> isize {
+    let ret: isize;
+
+    // SAFETY: Non-`CLONE_VM` `clone(flags_and_sig, 0, pidfd_out, 0, 0)` forks a COW stack copy.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_CLONE => ret,
+            in("rdi") flags_and_sig,
+            in("rsi") 0usize,
+            in("rdx") pidfd_out,
+            in("r10") 0usize,
+            in("r8") 0usize,
             out("rcx") _,
             out("r11") _,
             options(nostack),

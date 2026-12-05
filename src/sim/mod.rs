@@ -11,6 +11,7 @@ pub mod clock;
 pub mod cluster;
 pub mod explore;
 pub mod fault;
+pub mod ipc;
 pub mod net;
 pub mod shrink;
 pub mod smp;
@@ -26,6 +27,7 @@ pub use fault::{
     FAULT_KIND_COUNT, FaultController, FaultFilter, FaultKind, RecordedFault, SwarmProfile,
     Watermarks,
 };
+pub use ipc::{IPC_HANDLE_TAG, IpcCompletion, SimIpc};
 pub use net::{LinkPolicy, LinkState, NET_HANDLE_TAG, NetWireEvent, SimNet, SimNetConfig};
 pub use shrink::{FaultShrinker, MAX_SHRUNK_FAULTS, ShrinkResult};
 pub use smp::{SimCrashListener, SimSmp, SmpDelivery, SmpRecvFuture, SmpSendFuture};

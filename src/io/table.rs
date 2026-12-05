@@ -426,7 +426,8 @@ fn validate_submission_dma(sub: &Submission, dma: &DmaResource<'_>) -> bool {
         | OpDescriptor::Connect { .. }
         | OpDescriptor::Shutdown { .. }
         | OpDescriptor::MsgRing { .. }
-        | OpDescriptor::AsyncCancel { .. } => dma.is_none(),
+        | OpDescriptor::AsyncCancel { .. }
+        | OpDescriptor::PollAdd { .. } => dma.is_none(),
     }
 }
 
@@ -2548,6 +2549,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             | OpDescriptor::RecvFrom { len, .. } => (0, len),
             OpDescriptor::AsyncCancel { target_key } => (target_key.to_u64(), 0),
             OpDescriptor::MsgRing { user_data, .. } => (user_data, 0),
+            OpDescriptor::PollAdd { events, .. } => (u64::from(events), 0),
             OpDescriptor::Nop
             | OpDescriptor::Fsync { .. }
             | OpDescriptor::OpenAt2 { .. }

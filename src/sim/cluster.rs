@@ -23,6 +23,7 @@ use super::fault::{
     FaultController, FaultFilter, FaultKind, RecordedFault, SwarmProfile, Watermarks,
     fnv_mix_bytes, fnv_mix_u64,
 };
+use super::ipc::SimIpc;
 use super::net::{NetStepOutput, NetWireEvent, SimNet, SimNetConfig};
 use super::smp::{SimCrashListener, SimSmp};
 use super::storage::{SimStorage, SimStorageConfig};
@@ -293,6 +294,7 @@ pub struct SimEngine<'a> {
     smp_listener: Option<&'a dyn SimCrashListener>,
     storage: SimStorage<'a>,
     net: SimNet<'a>,
+    ipc: SimIpc<'a>,
     fault_bridge: &'a FaultBridge<'a>,
     tracer: Tracer<'a, SimNodeClock>,
 }
@@ -334,6 +336,7 @@ impl<'a> SimEngine<'a> {
         let wheel = EventWheel::new_in(arena, cfg.event_wheel_cap.max(64), 0, SimEvent::SENTINEL)?;
         let storage = SimStorage::new_in(arena, cfg.storage)?;
         let net = SimNet::new_in(arena, cfg.net)?;
+        let ipc = SimIpc::new_in(arena)?;
         let fc = FaultController::new_in(
             arena,
             cfg.seed,
@@ -408,6 +411,7 @@ impl<'a> SimEngine<'a> {
             smp_listener: None,
             storage,
             net,
+            ipc,
             fault_bridge,
             tracer,
         };
@@ -710,6 +714,8 @@ impl<'a> SimEngine<'a> {
 
         // Cancel all wheel events targeting `node_id`.
         let _ = self.wheel.cancel_matching(|_, ev| ev.targets_node(node_id));
+
+        self.ipc.on_node_crash(node_id);
 
         // Storage & network crash transitions.
         let mut rst_wire = [(
@@ -1250,6 +1256,109 @@ impl<'a> SimEngine<'a> {
         }
     }
 
+    /// Opens a deterministic virtual [`crate::signal::SignalCap`] on `(node_id, shard_id)`.
+    pub fn open_signal_cap(
+        &mut self,
+        node_id: u16,
+        shard_id: ShardId,
+        mask: crate::signal::SignalSet,
+    ) -> Result<crate::signal::SignalCap, Errno> {
+        if !self.is_node_online(node_id) {
+            return Err(Errno::ENODEV);
+        }
+        self.ipc.open_signal_cap(node_id, shard_id.as_u16(), mask)
+    }
+
+    /// Deterministically delivers `info` to any virtual [`crate::signal::SignalCap`] watching
+    /// `info.signal` on `(node_id, shard_id)`.
+    pub fn inject_signal(
+        &mut self,
+        node_id: u16,
+        shard_id: ShardId,
+        info: crate::signal::SignalInfo,
+    ) {
+        if !self.is_node_online(node_id) {
+            return;
+        }
+        let s_u16 = shard_id.as_u16();
+        let at_ns = self.wheel.now_ns();
+        let Some((sig_idx, op_key, max_bytes)) = self.ipc.inject_signal(node_id, s_u16, info)
+        else {
+            return;
+        };
+        let Some(s_idx) = self.shard_index(node_id, s_u16) else {
+            return;
+        };
+        let res_opt = {
+            let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
+                return;
+            };
+            let ipc_ref = &mut self.ipc;
+            exec.with_inflight_table(|table| {
+                table.with_driver_dma(op_key, |_, mut dma_view| {
+                    let cap = (max_bytes as usize).min(dma_view.writable_capacity());
+                    dma_view.fill_simulated_read(cap, |dst_buf| {
+                        let res = ipc_ref.drain_signal_records(sig_idx, dst_buf);
+                        let written = res.map_or(0usize, |n| n as usize);
+                        (written, res)
+                    })
+                })
+            })
+        };
+        if let Some(res) = res_opt {
+            self.schedule_cqe(
+                at_ns.saturating_add(1),
+                node_id,
+                s_u16,
+                op_key,
+                res,
+                CompletionFlags::NONE,
+            );
+        }
+    }
+
+    /// Spawns a deterministic virtual [`crate::process::ChildProcess`] (`PidFd`) on `node_id`.
+    pub fn spawn_virtual_process(
+        &mut self,
+        node_id: u16,
+    ) -> Result<crate::process::ChildProcess, Errno> {
+        if !self.is_node_online(node_id) {
+            return Err(Errno::ENODEV);
+        }
+        self.ipc.spawn_virtual_process(node_id)
+    }
+
+    /// Transitions a virtual [`crate::process::ChildProcess`] to `status`, waking any awaiting
+    /// `child.wait(ctx, deadline)`.
+    pub fn complete_virtual_process(
+        &mut self,
+        raw_pidfd: RawIoHandle,
+        status: crate::process::ExitStatus,
+    ) {
+        let at_ns = self.wheel.now_ns();
+        if let Some(comp) = self.ipc.complete_virtual_process(raw_pidfd, status) {
+            self.schedule_cqe(
+                at_ns.saturating_add(1),
+                comp.node_id,
+                comp.shard_id,
+                comp.op_key,
+                comp.result,
+                comp.flags,
+            );
+        }
+    }
+
+    /// Creates a connected virtual `(PipeReadCap, PipeWriteCap)` stream pair on `node_id`.
+    pub fn open_pipe_pair(
+        &mut self,
+        node_id: u16,
+    ) -> Result<(crate::process::PipeReadCap, crate::process::PipeWriteCap), Errno> {
+        if !self.is_node_online(node_id) {
+            return Err(Errno::ENODEV);
+        }
+        self.ipc.open_pipe_pair(node_id)
+    }
+
     fn process_async_cancel(
         &mut self,
         at_ns: u64,
@@ -1258,7 +1367,9 @@ impl<'a> SimEngine<'a> {
         s_idx: usize,
         target_key: SlotKey,
     ) -> Result<u32, Errno> {
-        if self.net.cancel_waiter(node_id, shard_id, target_key) {
+        if self.net.cancel_waiter(node_id, shard_id, target_key)
+            || self.ipc.cancel_waiter(node_id, shard_id, target_key)
+        {
             self.schedule_cqe(
                 at_ns.saturating_add(1),
                 node_id,
@@ -1314,6 +1425,87 @@ impl<'a> SimEngine<'a> {
                 cancel_res,
                 CompletionFlags::NONE,
             );
+            return;
+        }
+
+        let is_ipc = match op {
+            OpDescriptor::PollAdd { handle, .. }
+            | OpDescriptor::ReadAt { handle, .. }
+            | OpDescriptor::WriteAt { handle, .. }
+            | OpDescriptor::Close { handle } => SimIpc::is_ipc_handle(handle),
+            _ => false,
+        };
+
+        if is_ipc {
+            let ipc_step = {
+                let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
+                    return;
+                };
+                let ipc_ref = &mut self.ipc;
+                exec.with_inflight_table(|table| {
+                    table.with_driver_dma(op_key, |_, mut dma_view| {
+                        let out_cap = dma_view.writable_capacity();
+                        if out_cap > 0 {
+                            dma_view.fill_simulated_read(out_cap, |dst_buf| {
+                                let pair =
+                                    ipc_ref.submit_op(node_id, shard_id, op_key, &op, &[], dst_buf);
+                                let written = match pair.0 {
+                                    Some(Ok(n)) => n as usize,
+                                    _ => 0,
+                                };
+                                (written, pair)
+                            })
+                        } else {
+                            let dma_in = dma_view.simulated_write_bytes();
+                            ipc_ref.submit_op(node_id, shard_id, op_key, &op, dma_in, &mut [])
+                        }
+                    })
+                })
+            };
+            if let Some((imm_res_opt, wake_rx_opt)) = ipc_step {
+                if let Some(imm_res) = imm_res_opt {
+                    self.schedule_cqe(
+                        at_ns.saturating_add(1),
+                        node_id,
+                        shard_id,
+                        op_key,
+                        imm_res,
+                        CompletionFlags::NONE,
+                    );
+                }
+                if let Some((pipe_idx, rx_shard, rx_key, max_b)) = wake_rx_opt
+                    && let Some(rx_s_idx) = self.shard_index(node_id, rx_shard)
+                {
+                    let rx_res_opt = {
+                        let Some(rx_exec) =
+                            self.shards.get(rx_s_idx).and_then(|sl| sl.exec.as_ref())
+                        else {
+                            return;
+                        };
+                        let ipc_ref = &mut self.ipc;
+                        rx_exec.with_inflight_table(|table| {
+                            table.with_driver_dma(rx_key, |_, mut dma_view| {
+                                let cap = (max_b as usize).min(dma_view.writable_capacity());
+                                dma_view.fill_simulated_read(cap, |dst_buf| {
+                                    let res = ipc_ref.drain_pipe_bytes(pipe_idx, dst_buf);
+                                    let written = res.map_or(0usize, |n| n as usize);
+                                    (written, res)
+                                })
+                            })
+                        })
+                    };
+                    if let Some(rx_res) = rx_res_opt {
+                        self.schedule_cqe(
+                            at_ns.saturating_add(1),
+                            node_id,
+                            rx_shard,
+                            rx_key,
+                            rx_res,
+                            CompletionFlags::NONE,
+                        );
+                    }
+                }
+            }
             return;
         }
 

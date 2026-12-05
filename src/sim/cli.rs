@@ -6,6 +6,10 @@ use core::fmt::Write as _;
 use crate::ProcessArgs;
 use crate::alloc::{Align, Arena};
 use crate::bytes::ByteBuf;
+use crate::cli::{
+    ArgParser, CliError, CliItem, FlagSpec, format_help, parse_seed as cli_parse_seed,
+    parse_seed_256_hex as cli_parse_seed_256_hex, parse_u16, parse_u32, parse_u64,
+};
 use crate::io::{IoPool, ShardId};
 use crate::net::SocketAddr;
 use crate::path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
@@ -40,6 +44,7 @@ pub struct SimCliOptions {
     pub shards: u16,
     pub chaos_ms: u64,
     pub canary_every: u32,
+    pub threads: u16,
     pub quiet: bool,
 }
 
@@ -54,6 +59,7 @@ impl Default for SimCliOptions {
             shards: 2,
             chaos_ms: 50,
             canary_every: 0,
+            threads: 1,
             quiet: false,
         }
     }
@@ -67,74 +73,189 @@ pub enum CliParseError {
     UnknownFlag,
 }
 
+const FLAG_SEED: u16 = 1;
+const FLAG_SEEDS: u16 = 2;
+const FLAG_NODES: u16 = 3;
+const FLAG_SHARDS: u16 = 4;
+const FLAG_CHAOS_MS: u16 = 5;
+const FLAG_THREADS: u16 = 6;
+const FLAG_CANARY: u16 = 7;
+const FLAG_EXPLORE: u16 = 8;
+const FLAG_BENCH: u16 = 9;
+const FLAG_QUIET: u16 = 10;
+const FLAG_HELP: u16 = 11;
+
+/// Static [`FlagSpec`] table for `rcore_sim`, dogfooding `rcore::cli`.
+pub const SIM_CLI_SPECS: &[FlagSpec] = &[
+    FlagSpec::option(
+        FLAG_SEED,
+        Some(b's'),
+        "seed",
+        "HEX|DEC",
+        "Deterministic root seed (default: 0x51a0202600000001)",
+    ),
+    FlagSpec::option(
+        FLAG_SEEDS,
+        Some(b'n'),
+        "seeds",
+        "COUNT",
+        "Number of Swarm seeds to execute (default: 1)",
+    ),
+    FlagSpec::option(
+        FLAG_NODES,
+        None,
+        "nodes",
+        "M",
+        "Virtual nodes in cluster (1..16, default: 3)",
+    ),
+    FlagSpec::option(
+        FLAG_SHARDS,
+        None,
+        "shards",
+        "K",
+        "Virtual shards per node (1..16, default: 2)",
+    ),
+    FlagSpec::option(
+        FLAG_CHAOS_MS,
+        None,
+        "chaos-ms",
+        "MS",
+        "Chaos phase duration in virtual ms (default: 50)",
+    ),
+    FlagSpec::option(
+        FLAG_THREADS,
+        Some(b'j'),
+        "threads",
+        "T",
+        "Parallel worker threads for Swarm campaigns (default: 1)",
+    ),
+    FlagSpec::switch(
+        FLAG_CANARY,
+        None,
+        "canary",
+        "Run Dual-Arena ASLR Determinism Canary on every seed",
+    ),
+    FlagSpec::switch(
+        FLAG_EXPLORE,
+        None,
+        "explore",
+        "Run exhaustive bounded DFS schedule explorer",
+    ),
+    FlagSpec::switch(
+        FLAG_BENCH,
+        None,
+        "bench",
+        "Run 6-Level EventWheel throughput benchmark (Mev/s)",
+    ),
+    FlagSpec::switch(
+        FLAG_QUIET,
+        Some(b'q'),
+        "quiet",
+        "Suppress summary banner on success",
+    ),
+    FlagSpec::switch(FLAG_HELP, Some(b'h'), "help", "Print this help message"),
+];
+
 impl SimCliOptions {
     /// Parses `ProcessArgs` (`--seed 0x...`, `--seeds N`, `--nodes M`, `--shards K`,
-    /// `--chaos-ms T`, `--canary`, `--explore`, `--bench`, `--quiet`, `--help`) with zero allocations.
+    /// `--chaos-ms T`, `--threads J`, `--canary`, `--explore`, `--bench`, `--quiet`, `--help`)
+    /// with zero allocations via [`crate::cli::ArgParser`].
     pub fn parse(args: ProcessArgs) -> Result<Self, CliParseError> {
-        let mut iter = args.args();
-        let _ = iter.next();
-        Self::parse_iter(iter)
+        let mut parser = ArgParser::from_process_args(args, SIM_CLI_SPECS);
+        Self::parse_with_parser(&mut parser)
     }
 
     /// Parses a raw byte-string `argv` slice (including `argv[0]`) with zero allocations.
     pub fn parse_slice(argv: &[&[u8]]) -> Result<Self, CliParseError> {
-        let mut iter = argv.iter().copied();
-        let _ = iter.next();
-        Self::parse_iter(iter)
+        let mut parser = ArgParser::from_slice(argv, SIM_CLI_SPECS);
+        Self::parse_with_parser(&mut parser)
     }
 
-    fn parse_iter<'i, I>(mut iter: I) -> Result<Self, CliParseError>
+    fn parse_with_parser<'a, I>(parser: &mut ArgParser<'_, 'a, I>) -> Result<Self, CliParseError>
     where
-        I: Iterator<Item = &'i [u8]>,
+        I: Iterator<Item = &'a [u8]>,
     {
         let mut opts = Self::default();
 
-        while let Some(arg) = iter.next() {
-            if arg == b"--help" || arg == b"-h" {
-                opts.mode = SimCliMode::Help;
-                return Ok(opts);
-            } else if arg == b"--seed" || arg == b"-s" {
-                let val = iter.next().ok_or(CliParseError::MissingValue)?;
-                if let Some((s256, head_u64)) = parse_seed_256_hex(val) {
-                    opts.seed = s256;
-                    opts.seed_u64 = head_u64;
-                } else {
-                    let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
-                    opts.seed_u64 = n;
-                    opts.seed = Seed::from_u64(n);
+        while let Some(step) = parser.next_item() {
+            let item = step.map_err(|err| match err {
+                CliError::MissingValue { .. } => CliParseError::MissingValue,
+                CliError::InvalidValue { .. } => CliParseError::InvalidNumber,
+                CliError::UnknownLongFlag(_)
+                | CliError::UnknownShortFlag(_)
+                | CliError::UnexpectedValue { .. }
+                | CliError::UnexpectedPositional(_) => CliParseError::UnknownFlag,
+            })?;
+
+            match item {
+                CliItem::Flag { id: FLAG_HELP, .. } => {
+                    opts.mode = SimCliMode::Help;
+                    return Ok(opts);
                 }
-            } else if arg == b"--seeds" || arg == b"-n" {
-                let val = iter.next().ok_or(CliParseError::MissingValue)?;
-                let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
-                opts.seed_count = u32::try_from(n)
-                    .map_err(|_| CliParseError::InvalidNumber)?
-                    .max(1);
-            } else if arg == b"--nodes" {
-                let val = iter.next().ok_or(CliParseError::MissingValue)?;
-                let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
-                opts.nodes = u16::try_from(n)
-                    .map_err(|_| CliParseError::InvalidNumber)?
-                    .clamp(1, 16);
-            } else if arg == b"--shards" {
-                let val = iter.next().ok_or(CliParseError::MissingValue)?;
-                let n = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
-                opts.shards = u16::try_from(n)
-                    .map_err(|_| CliParseError::InvalidNumber)?
-                    .clamp(1, 16);
-            } else if arg == b"--chaos-ms" {
-                let val = iter.next().ok_or(CliParseError::MissingValue)?;
-                opts.chaos_ms = parse_u64_dec_or_hex(val).ok_or(CliParseError::InvalidNumber)?;
-            } else if arg == b"--canary" {
-                opts.mode = SimCliMode::Canary;
-                opts.canary_every = 1;
-            } else if arg == b"--explore" {
-                opts.mode = SimCliMode::Explore;
-            } else if arg == b"--bench" {
-                opts.mode = SimCliMode::Bench;
-            } else if arg == b"--quiet" || arg == b"-q" {
-                opts.quiet = true;
-            } else {
-                return Err(CliParseError::UnknownFlag);
+                CliItem::Flag {
+                    id: FLAG_SEED,
+                    value: Some(val),
+                } => {
+                    let (seed, head) = cli_parse_seed(val).ok_or(CliParseError::InvalidNumber)?;
+                    opts.seed = seed;
+                    opts.seed_u64 = head;
+                }
+                CliItem::Flag {
+                    id: FLAG_SEEDS,
+                    value: Some(val),
+                } => {
+                    opts.seed_count = parse_u32(val).ok_or(CliParseError::InvalidNumber)?.max(1);
+                }
+                CliItem::Flag {
+                    id: FLAG_NODES,
+                    value: Some(val),
+                } => {
+                    opts.nodes = parse_u16(val)
+                        .ok_or(CliParseError::InvalidNumber)?
+                        .clamp(1, 16);
+                }
+                CliItem::Flag {
+                    id: FLAG_SHARDS,
+                    value: Some(val),
+                } => {
+                    opts.shards = parse_u16(val)
+                        .ok_or(CliParseError::InvalidNumber)?
+                        .clamp(1, 16);
+                }
+                CliItem::Flag {
+                    id: FLAG_CHAOS_MS,
+                    value: Some(val),
+                } => {
+                    opts.chaos_ms = parse_u64(val).ok_or(CliParseError::InvalidNumber)?;
+                }
+                CliItem::Flag {
+                    id: FLAG_THREADS,
+                    value: Some(val),
+                } => {
+                    opts.threads = parse_u16(val)
+                        .ok_or(CliParseError::InvalidNumber)?
+                        .clamp(1, 64);
+                }
+                CliItem::Flag {
+                    id: FLAG_CANARY, ..
+                } => {
+                    opts.mode = SimCliMode::Canary;
+                    opts.canary_every = 1;
+                }
+                CliItem::Flag {
+                    id: FLAG_EXPLORE, ..
+                } => {
+                    opts.mode = SimCliMode::Explore;
+                }
+                CliItem::Flag { id: FLAG_BENCH, .. } => {
+                    opts.mode = SimCliMode::Bench;
+                }
+                CliItem::Flag { id: FLAG_QUIET, .. } => {
+                    opts.quiet = true;
+                }
+                CliItem::Flag { .. } | CliItem::Positional(_) => {
+                    return Err(CliParseError::UnknownFlag);
+                }
             }
         }
         Ok(opts)
@@ -142,39 +263,9 @@ impl SimCliOptions {
 }
 
 #[must_use]
+#[inline]
 pub fn parse_seed_256_hex(bytes: &[u8]) -> Option<(Seed, u64)> {
-    let hex = bytes
-        .strip_prefix(b"0x")
-        .or_else(|| bytes.strip_prefix(b"0X"))
-        .unwrap_or(bytes);
-    let mut raw = [0u8; 32];
-    let mut nibbles = 0usize;
-    let mut cur_byte = 0u8;
-    for &b in hex {
-        if b == b'_' {
-            continue;
-        }
-        let d = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => return None,
-        };
-        if (nibbles & 1) == 0 {
-            cur_byte = d << 4;
-        } else {
-            let slot = raw.get_mut(nibbles >> 1)?;
-            *slot = cur_byte | d;
-        }
-        nibbles += 1;
-    }
-    if nibbles != 64 {
-        return None;
-    }
-    let head = u64::from_le_bytes([
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]);
-    Some((Seed::from_bytes(raw), head))
+    cli_parse_seed_256_hex(bytes)
 }
 
 fn format_seed_cli_arg(seed: Seed, out: &mut ByteBuf<'_>) {
@@ -189,61 +280,23 @@ fn format_seed_cli_arg(seed: Seed, out: &mut ByteBuf<'_>) {
 }
 
 #[must_use]
+#[inline]
 pub fn parse_u64_dec_or_hex(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    if let Some(hex) = bytes
-        .strip_prefix(b"0x")
-        .or_else(|| bytes.strip_prefix(b"0X"))
-    {
-        if hex.is_empty() {
-            return None;
-        }
-        let mut acc = 0u64;
-        for &b in hex {
-            if b == b'_' {
-                continue;
-            }
-            let d = match b {
-                b'0'..=b'9' => b - b'0',
-                b'a'..=b'f' => b - b'a' + 10,
-                b'A'..=b'F' => b - b'A' + 10,
-                _ => return None,
-            };
-            acc = acc.checked_mul(16)?.checked_add(u64::from(d))?;
-        }
-        return Some(acc);
-    }
-
-    let mut acc = 0u64;
-    for &b in bytes {
-        if b == b'_' {
-            continue;
-        }
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(acc)
+    parse_u64(bytes)
 }
 
-const HELP_TEXT: &[u8] = b"Usage: rcore_sim [OPTIONS]\n\
-\n\
-Deterministic Multi-Node x Multi-Shard Simulation Driver\n\
-\n\
-Options:\n\
-  -s, --seed <HEX|DEC>   Deterministic root seed (default: 0x51a0202600000001)\n\
-  -n, --seeds <COUNT>    Number of Swarm seeds to execute (default: 1)\n\
-      --nodes <M>        Virtual nodes in cluster (1..16, default: 3)\n\
-      --shards <K>       Virtual shards per node (1..16, default: 2)\n\
-      --chaos-ms <MS>    Chaos phase duration in virtual ms (default: 50)\n\
-      --canary           Run Dual-Arena ASLR Determinism Canary on every seed\n\
-      --explore          Run exhaustive bounded DFS schedule explorer\n\
-      --bench            Run 6-Level EventWheel throughput benchmark (Mev/s)\n\
-  -q, --quiet            Suppress summary banner on success\n\
-  -h, --help             Print this help message\n";
+fn write_sim_help(stream: fn(&[u8]) -> Result<(), crate::Errno>) {
+    let mut help_mem = [core::mem::MaybeUninit::uninit(); 2048];
+    let mut help_buf = ByteBuf::from_uninit_slice(&mut help_mem);
+    let _ = format_help(
+        b"rcore_sim",
+        "Deterministic Multi-Node x Multi-Shard Simulation Driver",
+        "[OPTIONS]",
+        SIM_CLI_SPECS,
+        &mut help_buf,
+    );
+    let _ = stream(help_buf.as_bytes());
+}
 
 /// Reference multi-node × multi-shard distributed WAL + TCP RPC + SPSC workload driven by `rcore_sim`.
 #[allow(clippy::too_many_lines)]
@@ -530,14 +583,14 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
         Err(err) => {
             let _ = writeln!(out, "rcore_sim: invalid arguments ({err:?})");
             let _ = crate::write_stderr_all(out.as_bytes());
-            let _ = crate::write_stderr_all(HELP_TEXT);
+            write_sim_help(crate::write_stderr_all);
             return 2;
         }
     };
 
     match opts.mode {
         SimCliMode::Help => {
-            let _ = crate::write_stdout_all(HELP_TEXT);
+            write_sim_help(crate::write_stdout_all);
             0
         }
         SimCliMode::Bench => run_wheel_bench(opts.seed, opts.quiet),
@@ -559,6 +612,24 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             camp_cfg.require_buggify_if_seen = opts.seed_count >= 4;
 
             let t0 = crate::monotonic_nanos().unwrap_or(0);
+            #[cfg(target_os = "linux")]
+            let res = SwarmRunner::run_campaign_parallel(
+                camp_cfg,
+                opts.threads,
+                args.page_size(),
+                |arena, s, prof, filt| {
+                    run_reference_cluster_seed(
+                        arena,
+                        s,
+                        prof,
+                        filt,
+                        opts.nodes,
+                        opts.shards,
+                        opts.chaos_ms,
+                    )
+                },
+            );
+            #[cfg(not(target_os = "linux"))]
             let res = SwarmRunner::run_campaign(camp_cfg, |arena, s, prof, filt| {
                 run_reference_cluster_seed(
                     arena,
