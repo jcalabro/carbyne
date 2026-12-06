@@ -2487,6 +2487,62 @@ impl<'a> ShardCtx<'a> {
         }
     }
 
+    /// Receives bytes from `conn` directly into the writable tail of `stream` via zero-copy DMA.
+    /// Returns `Err(Errno::ENOBUFS)` if `stream` has no remaining capacity even after compaction.
+    pub async fn recv_into_stream(
+        self,
+        conn: &TcpConn,
+        stream: &mut rcore_io::StreamBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> Result<usize, Errno> {
+        let Some(tail) = stream.take_recv_tail() else {
+            return Err(Errno::ENOBUFS);
+        };
+        let tail_len = tail.capacity();
+        let Ok(tail_u32) = u32::try_from(tail_len) else {
+            stream.restore_buf(tail.into_inner());
+            return Err(Errno::EINVAL);
+        };
+        let sub = Submission::recv(conn, tail_u32, 0, false);
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::ReadSlice(tail), deadline)
+            .await;
+        match (res, dma) {
+            (Ok(n), DmaResource::ReadBuf(buf)) => {
+                let added = n as usize;
+                stream.restore_buf(buf);
+                if added > tail_len {
+                    return Err(Errno::EIO);
+                }
+                Ok(added)
+            }
+            (Ok(n), DmaResource::ReadSlice(slice_mut)) => {
+                let added = n as usize;
+                if added > tail_len {
+                    stream.restore_buf(slice_mut.into_inner());
+                    return Err(Errno::EIO);
+                }
+                #[allow(unsafe_code)]
+                // SAFETY: Kernel DMA initialized `added <= tail_len` bytes starting at `slice_mut.offset()`.
+                let buf = unsafe { slice_mut.finish_read(added) };
+                stream.restore_buf(buf);
+                Ok(added)
+            }
+            (Err(e), dma) => {
+                if let Some(buf) = dma.into_io_buf() {
+                    stream.restore_buf(buf);
+                }
+                Err(e)
+            }
+            (Ok(_), dma) => {
+                if let Some(buf) = dma.into_io_buf() {
+                    stream.restore_buf(buf);
+                }
+                Err(Errno::EIO)
+            }
+        }
+    }
+
     /// Awaits poll readiness (`POLLIN` / `POLLOUT` / `POLLHUP`) on `handle`, returning the
     /// triggered poll event mask (`revents`).
     pub async fn poll_ready(

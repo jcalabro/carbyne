@@ -15,13 +15,14 @@
 #![no_main]
 
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use rcore_alloc::{Align, MemoryMap};
+use rcore_alloc::MemoryMap;
 use rcore_bytes::ByteBuf;
 use rcore_encoding::json::JsonWriter;
 use rcore_http::{
-    ConnState, RadixRouter, Request, ResponseBuilder, RouteMatch, ServerConfig, StatusCode,
-    WellKnownHeader, serve_connection,
+    HttpServer, RadixRouter, Request, ResponseBuilder, RouteParams, ServerConfig, StatusCode,
+    WellKnownHeader,
 };
 use rcore_io::{IoPoolConfig, bind_tcp_listener};
 use rcore_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -30,9 +31,11 @@ use rcore_runtime::signal::{Signal, SignalCap, SignalSet};
 use rcore_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
 use rcore_sys::{Errno, ProcessArgs};
 use rcore_text::parse_u64_ascii;
-use rcore_time::{Duration, OsClock};
+use rcore_time::OsClock;
 
 rcore_sys::entry!(main);
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 enum Route {
@@ -53,53 +56,47 @@ fn build_router() -> RadixRouter<Route, 16> {
     r
 }
 
-fn handle_request(
-    router: &RadixRouter<Route, 16>,
+fn handle_route(
+    route: Route,
+    params: &RouteParams<'_>,
     req: &Request<'_>,
     res: &mut ResponseBuilder<'_>,
 ) {
-    match router.lookup(req.method, req.path) {
-        RouteMatch::Matched { handler, params } => match handler {
-            Route::Root => res.text(StatusCode::OK, "hello from rcore-http\n"),
-            Route::Health => res.json_bytes(StatusCode::OK, br#"{"status":"ok"}"#),
-            Route::Json => {
-                res.set_status(StatusCode::OK);
-                let _ = res.header_known(WellKnownHeader::ContentType, "application/json");
-                let mut w = JsonWriter::new(res.body_buf());
-                let _ = w.begin_object();
-                let _ = w.key("server");
-                let _ = w.write_str("rcore-http");
-                let _ = w.key("protocol");
-                let _ = w.write_str(req.version.as_str());
-                let _ = w.key("ok");
-                let _ = w.write_bool(true);
-                let _ = w.end_object();
-            }
-            Route::User => {
-                let id = params.get("id").unwrap_or("unknown");
-                res.set_status(StatusCode::OK);
-                let _ = res.header_known(WellKnownHeader::ContentType, "application/json");
-                let mut w = JsonWriter::new(res.body_buf());
-                let _ = w.begin_object();
-                let _ = w.key("id");
-                let _ = w.write_str(id);
-                let _ = w.end_object();
-            }
-            Route::Echo => {
-                res.set_status(StatusCode::OK);
-                let _ = res.header_known(WellKnownHeader::ContentType, "application/octet-stream");
-                let _ = res.write_body(req.body);
-            }
-        },
-        RouteMatch::MethodNotAllowed { allowed } => {
-            res.method_not_allowed(allowed);
+    match route {
+        Route::Root => res.text(StatusCode::OK, "hello from rcore-http\n"),
+        Route::Health => res.json_bytes(StatusCode::OK, br#"{"status":"ok"}"#),
+        Route::Json => {
+            res.set_status(StatusCode::OK);
+            let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");
+            let mut w = JsonWriter::new(res.body_buf());
+            let _ = w.begin_object();
+            let _ = w.key("server");
+            let _ = w.write_str("rcore-http");
+            let _ = w.key("protocol");
+            let _ = w.write_str(req.version.as_str());
+            let _ = w.key("ok");
+            let _ = w.write_bool(true);
+            let _ = w.end_object();
         }
-        RouteMatch::NotFound => res.text(StatusCode::NOT_FOUND, "not found\n"),
+        Route::User => {
+            let id = params.get("id").unwrap_or("unknown");
+            res.set_status(StatusCode::OK);
+            let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");
+            let mut w = JsonWriter::new(res.body_buf());
+            let _ = w.begin_object();
+            let _ = w.key("id");
+            let _ = w.write_str(id);
+            let _ = w.end_object();
+        }
+        Route::Echo => {
+            res.set_status(StatusCode::OK);
+            let _ = res.set_header_known(WellKnownHeader::ContentType, "application/octet-stream");
+            let _ = res.write_body(req.body);
+        }
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn main(args: ProcessArgs) -> i32 {
+fn parse_cli(args: &ProcessArgs) -> (u16, u16) {
     let mut port: u16 = 8080;
     let mut max_shards: u16 = 4;
 
@@ -136,13 +133,17 @@ fn main(args: ProcessArgs) -> i32 {
             }
         }
     }
+    (port, max_shards)
+}
+
+fn main(args: ProcessArgs) -> i32 {
+    let (port, max_shards) = parse_cli(&args);
 
     let clock = OsClock::from_args(args);
     let mut cfg = ShardedConfig::for_args(&args, Seed::from_u64(0x4854_5450_2026));
     cfg.max_shards = Some(max_shards);
-    // 64 MiB per shard covers 128 pre-allocated ConnState slots + 256 x 32 KiB DMA buffers.
-    cfg.shard_arena_bytes = 64 * 1024 * 1024;
-    // 32 KiB buffers comfortably fit full 16 KiB HTTP/2 frames + 9 B header + 24 B preface.
+    // 24 MiB per shard covers 128 pre-allocated HTTP/2 sessions + 256 x 32 KiB DMA buffers.
+    cfg.shard_arena_bytes = 24 * 1024 * 1024;
     cfg.io_pool = Some(IoPoolConfig::page_4k(256, 32 * 1024));
     cfg.reactor.uring.sq_entries = 512;
     cfg.reactor.shard.max_inflight_io = 512;
@@ -172,25 +173,25 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = rcore_sys::write_stdout_all(msg.as_bytes());
         }
 
-        // Pre-allocate shard-local `Pool<ConnState>` for 128 concurrent connections per shard.
-        let conn_pool = shard
+        let server_val =
+            HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 128)
+                .map_err(|_| Errno::ENOMEM)?;
+        let server: &_ = shard
             .arena_mut()
-            .carve_pool_aligned::<ConnState>(128, Align::CACHE_LINE)
+            .alloc_val(server_val)
             .map_err(|_| Errno::ENOMEM)?;
-        let conn_pool_ref: &_ = shard
-            .arena_mut()
-            .alloc_val(conn_pool)
-            .map_err(|_| Errno::ENOMEM)?;
-        let router_ref: &_ = shard
+        let router: &_ = shard
             .arena_mut()
             .alloc_val(build_router())
             .map_err(|_| Errno::ENOMEM)?;
-        let http_cfg = ServerConfig::STANDARD;
+        let clock_ref: &_ = shard
+            .arena_mut()
+            .alloc_val(clock)
+            .map_err(|_| Errno::ENOMEM)?;
 
         let ctx = shard.reactor().ctx();
 
-        // Watch SIGINT / SIGTERM on shard 0 via signalfd for clean shutdown
-        // (ShardedRuntime masks async signals across worker threads so signalfd handles them).
+        // Watch SIGINT / SIGTERM on shard 0 via signalfd for graceful drain across all shards.
         let mut term_set = SignalSet::empty();
         let _ = term_set.insert(Signal::SIGINT);
         let _ = term_set.insert(Signal::SIGTERM);
@@ -201,48 +202,25 @@ fn main(args: ProcessArgs) -> i32 {
                 if let Some(buf) = io_pool.acquire_one() {
                     let (res, _buf) = sig_cap.recv_one(ctx, buf, None).await;
                     if res.is_ok() {
-                        rcore_sys::exit(0);
+                        SHUTDOWN.store(true, Ordering::Release);
                     }
                 }
             });
         }
 
         let _ = shard.spawn(async move {
-            loop {
-                match ctx.accept(&listener, None).await {
-                    Ok(conn) => {
-                        let Some(mut state_slot) = conn_pool_ref.acquire_one_uninit() else {
-                            let _ = ctx.close_raw(conn.raw_handle(), None).await;
-                            continue;
-                        };
-                        let raw_handle = conn.raw_handle();
-                        let spawned = ctx.spawn(async move {
-                            let state = ConnState::init_in(&mut state_slot);
-                            let mut h = |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
-                                handle_request(router_ref, req, res);
-                            };
-                            let _ = serve_connection(
-                                ctx, conn, io_pool, &http_cfg, &clock, state, &mut h,
-                            )
-                            .await;
-                        });
-                        if spawned.is_err() {
-                            let _ = ctx.close_raw(raw_handle, None).await;
-                        }
-                    }
-                    Err(Errno::EAGAIN | Errno::EINTR | Errno::ECONNABORTED) => {}
-                    Err(
-                        Errno::EMFILE
-                        | Errno::ENFILE
-                        | Errno::ENOBUFS
-                        | Errno::ENOMEM
-                        | Errno::EPROTO,
-                    ) => {
-                        let _ = ctx.sleep(Duration::from_nanos(10_000_000)).await;
-                    }
-                    Err(_) => break,
-                }
-            }
+            server
+                .serve_listener(
+                    ctx,
+                    &listener,
+                    clock_ref,
+                    Some(&SHUTDOWN),
+                    None,
+                    |req, res| {
+                        router.dispatch(req, res, handle_route);
+                    },
+                )
+                .await;
         });
 
         let _ = shard.run_until_done()?;

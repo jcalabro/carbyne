@@ -7,7 +7,7 @@ use core::mem::MaybeUninit;
 use rcore_bytes::ByteBuf;
 use rcore_http::{
     DEFAULT_MAX_HEADERS, H2Connection, H2Role, Headers, HttpLimits, Method, RadixRouter,
-    StatusCode, Version, encode_response_head, parse_request_head,
+    RouteParams, RouteResult, StatusCode, Version, encode_response_head, parse_request_head_into,
 };
 use rcore_sys::{ProcessArgs, monotonic_nanos};
 
@@ -58,15 +58,16 @@ fn main(args: ProcessArgs) -> i32 {
     let iters: u64 = if full { 500_000 } else { 2_000 };
     let limits = HttpLimits::STANDARD;
 
-    // 1. HTTP/1.1 request parse throughput
+    // 1. HTTP/1.1 request parse throughput (`parse_request_head_into`)
     let req_bytes = b"GET /users/42?expand=profile HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: oha/1.0\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n";
     let mut acc = 0usize;
+    let mut req_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
     let t0 = monotonic_nanos().unwrap_or(0);
     for _ in 0..iters {
-        if let Ok(rcore_http::H1ParseStatus::Complete { head, head_len }) =
-            parse_request_head::<DEFAULT_MAX_HEADERS>(black_box(req_bytes), &limits)
+        if let Ok(rcore_http::H1ParseStatus::Complete { head_len, .. }) =
+            parse_request_head_into(black_box(req_bytes), &mut req_hdrs, &limits)
         {
-            acc ^= head_len ^ head.headers.len();
+            acc ^= head_len ^ req_hdrs.len();
         }
     }
     let dt0 = monotonic_nanos().unwrap_or(0).saturating_sub(t0).max(1);
@@ -109,10 +110,15 @@ fn main(args: ProcessArgs) -> i32 {
     let _ = router.get("/health", 2);
     let _ = router.get("/api/v1/users/:id/orders/:oid", 3);
     let _ = router.get("/files/*rest", 4);
+    let mut params = RouteParams::new();
     let t2 = monotonic_nanos().unwrap_or(0);
     for _ in 0..iters {
-        let m = router.lookup(Method::Get, black_box("/api/v1/users/991/orders/42"));
-        if let rcore_http::RouteMatch::Matched { handler, params } = m {
+        let m = router.lookup_into(
+            Method::Get,
+            black_box("/api/v1/users/991/orders/42"),
+            &mut params,
+        );
+        if let RouteResult::Matched(handler) = m {
             acc ^= (handler as usize) ^ params.len();
         }
     }

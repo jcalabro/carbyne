@@ -97,6 +97,20 @@ pub enum BodyFraming {
     Tunnel,
 }
 
+/// Compact parsed HTTP/1.x request metadata (headers stored in caller-supplied [`Headers`]).
+#[derive(Debug, Clone, Copy)]
+pub struct RequestMeta<'a> {
+    pub method: Method<'a>,
+    pub target: Uri<'a>,
+    pub target_form: UriForm,
+    pub version: Version,
+    pub host: Option<Authority<'a>>,
+    pub framing: BodyFraming,
+    pub keep_alive: bool,
+    pub expect_continue: bool,
+    pub h2c_upgrade: bool,
+}
+
 /// Parsed HTTP/1.x request head (zero-copy borrows from the connection's read buffer).
 #[derive(Debug)]
 pub struct RequestHead<'a, const N: usize = DEFAULT_MAX_HEADERS> {
@@ -123,13 +137,16 @@ pub struct ResponseHead<'a, const N: usize = DEFAULT_MAX_HEADERS> {
     pub keep_alive: bool,
 }
 
-/// Parses an HTTP/1.0 or HTTP/1.1 request head from `buf`, enforcing RFC 9112 anti-smuggling rules.
+/// Parses an HTTP/1.0 or HTTP/1.1 request head into caller-owned `headers`, avoiding
+/// returning a multi-kilobyte [`Headers`] array by value on the hot path.
 ///
-/// Also detects HTTP/2 prior-knowledge (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) before rejecting.
-pub fn parse_request_head<'a, const N: usize>(
+/// Enforces RFC 9112 anti-smuggling rules and detects HTTP/2 prior-knowledge prefaces.
+pub fn parse_request_head_into<'a, const N: usize>(
     buf: &'a [u8],
+    headers: &mut Headers<'a, N>,
     limits: &HttpLimits,
-) -> Result<H1ParseStatus<RequestHead<'a, N>>, H1Error> {
+) -> Result<H1ParseStatus<RequestMeta<'a>>, H1Error> {
+    headers.clear();
     if buf.is_empty() {
         return Ok(H1ParseStatus::NeedMore);
     }
@@ -170,37 +187,38 @@ pub fn parse_request_head<'a, const N: usize>(
     let req_line = work.get(..req_line_end).unwrap_or(&[]);
 
     // Parse `METHOD SP request-target SP HTTP/1.(0|1)`.
-    // Note: `Method::parse`, `Uri::parse_http_target`, and `parse_h1_version` strictly forbid `\r` and `\n`.
     let (method, target, target_form, version) = parse_request_line(req_line)?;
 
-    // Parse header lines until empty line `\r\n`.
-    let mut headers = Headers::<N>::new();
+    // Parse header lines in one pass, tracking seen/duplicate well-known header bitmasks.
     let header_start = req_line_end + 2;
-    let Some(rel_head_len) = parse_headers_block(work, header_start, limits, &mut headers)? else {
+    let Some((rel_head_len, seen, dups)) =
+        parse_headers_block(work, header_start, limits, headers)?
+    else {
         return Ok(H1ParseStatus::NeedMore);
     };
     let head_len = prefix_skip + rel_head_len;
 
     // Validate `Host` header (RFC 9112 §3.2).
-    let host = validate_request_host(version, target, target_form, &headers)?;
+    let host = validate_request_host(version, target, target_form, headers, seen, dups)?;
 
     // Validate body framing (RFC 9112 §6.3 anti-smuggling).
-    let framing = determine_request_framing(version, &headers, limits)?;
+    let framing = determine_request_framing(version, headers, seen, dups, limits)?;
 
     // Validate `Expect` header (RFC 9110 §10.1.1: servers MUST ignore Expect from HTTP/1.0).
-    let expect_continue = version == Version::Http11 && validate_expect(&headers)?;
+    let expect_continue = version == Version::Http11
+        && (seen & WellKnownHeader::Expect.bit()) != 0
+        && validate_expect(headers)?;
 
     // Connection persistence & `Upgrade: h2c` detection.
-    let (keep_alive, h2c_upgrade) = inspect_connection_and_upgrade(version, &headers);
+    let (keep_alive, h2c_upgrade) = inspect_connection_and_upgrade(version, headers, seen, dups);
 
     Ok(H1ParseStatus::Complete {
-        head: RequestHead {
+        head: RequestMeta {
             method,
             target,
             target_form,
             version,
             host,
-            headers,
             framing,
             keep_alive,
             expect_continue,
@@ -210,7 +228,36 @@ pub fn parse_request_head<'a, const N: usize>(
     })
 }
 
-/// Parses an HTTP/1.0 or HTTP/1.1 response head (for [`crate::client::HttpClient`]).
+/// Parses an HTTP/1.0 or HTTP/1.1 request head from `buf`, enforcing RFC 9112 anti-smuggling rules.
+///
+/// Also detects HTTP/2 prior-knowledge (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) before rejecting.
+pub fn parse_request_head<'a, const N: usize>(
+    buf: &'a [u8],
+    limits: &HttpLimits,
+) -> Result<H1ParseStatus<RequestHead<'a, N>>, H1Error> {
+    let mut headers = Headers::<N>::new();
+    match parse_request_head_into(buf, &mut headers, limits)? {
+        H1ParseStatus::NeedMore => Ok(H1ParseStatus::NeedMore),
+        H1ParseStatus::H2PriorKnowledge => Ok(H1ParseStatus::H2PriorKnowledge),
+        H1ParseStatus::Complete { head, head_len } => Ok(H1ParseStatus::Complete {
+            head: RequestHead {
+                method: head.method,
+                target: head.target,
+                target_form: head.target_form,
+                version: head.version,
+                host: head.host,
+                headers,
+                framing: head.framing,
+                keep_alive: head.keep_alive,
+                expect_continue: head.expect_continue,
+                h2c_upgrade: head.h2c_upgrade,
+            },
+            head_len,
+        }),
+    }
+}
+
+/// Parses an HTTP/1.0 or HTTP/1.1 response head (for [`crate::client`]).
 pub fn parse_response_head<'a, const N: usize>(
     buf: &'a [u8],
     request_method: Method<'_>,
@@ -235,12 +282,22 @@ pub fn parse_response_head<'a, const N: usize>(
     let (version, status, reason) = parse_status_line(line)?;
 
     let mut headers = Headers::<N>::new();
-    let Some(head_len) = parse_headers_block(buf, line_end + 2, limits, &mut headers)? else {
+    let Some((head_len, seen, dups)) =
+        parse_headers_block(buf, line_end + 2, limits, &mut headers)?
+    else {
         return Ok(H1ParseStatus::NeedMore);
     };
 
-    let framing = determine_response_framing(version, status, request_method, &headers, limits)?;
-    let (keep_alive, _) = inspect_connection_and_upgrade(version, &headers);
+    let framing = determine_response_framing(
+        version,
+        status,
+        request_method,
+        &headers,
+        seen,
+        dups,
+        limits,
+    )?;
+    let (keep_alive, _) = inspect_connection_and_upgrade(version, &headers, seen, dups);
 
     Ok(H1ParseStatus::Complete {
         head: ResponseHead {
@@ -790,13 +847,16 @@ fn parse_h1_version(bytes: &[u8]) -> Result<Version, H1Error> {
     }
 }
 
+#[allow(clippy::indexing_slicing)]
 fn parse_headers_block<'a, const N: usize>(
     buf: &'a [u8],
     start: usize,
     limits: &HttpLimits,
     headers: &mut Headers<'a, N>,
-) -> Result<Option<usize>, H1Error> {
+) -> Result<Option<(usize, u64, u64)>, H1Error> {
     let mut pos = start;
+    let mut seen = 0u64;
+    let mut dups = 0u64;
     loop {
         let rem = buf.get(pos..).unwrap_or(&[]);
         let Some(crlf) = find_crlf(rem) else {
@@ -812,20 +872,31 @@ fn parse_headers_block<'a, const N: usize>(
             return Err(H1Error::HeadersTooLarge);
         }
         if crlf == 0 {
-            return Ok(Some(pos + 2));
+            return Ok(Some((pos + 2, seen, dups)));
         }
         let line = rem.get(..crlf).unwrap_or(&[]);
         // RFC 9112 §5.2: reject obsolete line folding (`obs-fold`).
         if matches!(line.first().copied(), Some(b' ' | b'\t')) {
             return Err(H1Error::ObsFoldForbidden);
         }
-        let colon = rcore_text::memchr(line, b':').ok_or(H1Error::InvalidHeaderName)?;
+        // Header names are short (typically 4..20 bytes); a tight scalar scan beats SIMD dispatch.
+        let mut colon = 0usize;
+        while colon < line.len() && line[colon] != b':' {
+            colon += 1;
+        }
+        if colon == line.len() {
+            return Err(H1Error::InvalidHeaderName);
+        }
         let raw_name = line.get(..colon).unwrap_or(&[]);
         let raw_val = trim_ascii_ws(line.get(colon + 1..).unwrap_or(&[]));
 
-        // `HeaderName::parse` and `HeaderValue::parse` strictly forbid `\r`, `\n`, NUL, and all CTLs.
         let name = HeaderName::parse(raw_name).map_err(|_| H1Error::InvalidHeaderName)?;
         let value = HeaderValue::parse(raw_val).map_err(|_| H1Error::InvalidHeaderValue)?;
+        if let HeaderName::Known(k) = name {
+            let bit = k.bit();
+            dups |= seen & bit;
+            seen |= bit;
+        }
         if headers.len() >= limits.max_headers {
             return Err(H1Error::TooManyHeaders);
         }
@@ -856,12 +927,14 @@ fn validate_request_host<'a, const N: usize>(
     target: Uri<'a>,
     target_form: UriForm,
     headers: &Headers<'a, N>,
+    seen: u64,
+    dups: u64,
 ) -> Result<Option<Authority<'a>>, H1Error> {
-    let count = headers.count_known(WellKnownHeader::Host);
-    if count > 1 {
+    let host_bit = WellKnownHeader::Host.bit();
+    if (dups & host_bit) != 0 {
         return Err(H1Error::DuplicateHost);
     }
-    if count == 0 {
+    if (seen & host_bit) == 0 {
         return if version == Version::Http11 {
             Err(H1Error::MissingHost)
         } else {
@@ -898,21 +971,26 @@ fn validate_request_host<'a, const N: usize>(
 fn determine_request_framing<const N: usize>(
     version: Version,
     headers: &Headers<'_, N>,
+    seen: u64,
+    dups: u64,
     limits: &HttpLimits,
 ) -> Result<BodyFraming, H1Error> {
-    let te_count = headers.count_known(WellKnownHeader::TransferEncoding);
-    let cl_count = headers.count_known(WellKnownHeader::ContentLength);
+    let has_te = (seen & WellKnownHeader::TransferEncoding.bit()) != 0;
+    let has_cl = (seen & WellKnownHeader::ContentLength.bit()) != 0;
 
-    if te_count > 0 && cl_count > 0 {
+    if has_te && has_cl {
         return Err(H1Error::ConflictingFraming);
     }
-    if te_count > 0 {
+    if has_te {
         if version == Version::Http10 {
             return Err(H1Error::TransferEncodingInHttp10);
         }
         return validate_transfer_encoding(headers);
     }
-    if cl_count > 0 {
+    if has_cl {
+        if (dups & WellKnownHeader::ContentLength.bit()) != 0 {
+            return Err(H1Error::ConflictingFraming);
+        }
         let len = parse_strict_content_length(headers)?;
         if len > limits.max_body_bytes {
             return Err(H1Error::BodyTooLarge);
@@ -931,6 +1009,8 @@ fn determine_response_framing<const N: usize>(
     status: StatusCode,
     request_method: Method<'_>,
     headers: &Headers<'_, N>,
+    seen: u64,
+    dups: u64,
     limits: &HttpLimits,
 ) -> Result<BodyFraming, H1Error> {
     if request_method == Method::Connect && status.is_success() {
@@ -939,18 +1019,21 @@ fn determine_response_framing<const N: usize>(
     if request_method == Method::Head || status.forbids_body() {
         return Ok(BodyFraming::None);
     }
-    let te_count = headers.count_known(WellKnownHeader::TransferEncoding);
-    let cl_count = headers.count_known(WellKnownHeader::ContentLength);
-    if te_count > 0 && cl_count > 0 {
+    let has_te = (seen & WellKnownHeader::TransferEncoding.bit()) != 0;
+    let has_cl = (seen & WellKnownHeader::ContentLength.bit()) != 0;
+    if has_te && has_cl {
         return Err(H1Error::ConflictingFraming);
     }
-    if te_count > 0 {
+    if has_te {
         if version == Version::Http10 {
             return Err(H1Error::TransferEncodingInHttp10);
         }
         return validate_transfer_encoding(headers);
     }
-    if cl_count > 0 {
+    if has_cl {
+        if (dups & WellKnownHeader::ContentLength.bit()) != 0 {
+            return Err(H1Error::ConflictingFraming);
+        }
         let len = parse_strict_content_length(headers)?;
         if len > limits.max_body_bytes {
             return Err(H1Error::BodyTooLarge);
@@ -996,10 +1079,6 @@ fn validate_transfer_encoding<const N: usize>(
 }
 
 fn parse_strict_content_length<const N: usize>(headers: &Headers<'_, N>) -> Result<u64, H1Error> {
-    // Reject duplicate `Content-Length` headers completely to eliminate request-smuggling differentials.
-    if headers.count_known(WellKnownHeader::ContentLength) != 1 {
-        return Err(H1Error::ConflictingFraming);
-    }
     let val = headers
         .get_known(WellKnownHeader::ContentLength)
         .ok_or(H1Error::InvalidContentLength)?;
@@ -1025,23 +1104,35 @@ fn validate_expect<const N: usize>(headers: &Headers<'_, N>) -> Result<bool, H1E
 fn inspect_connection_and_upgrade<const N: usize>(
     version: Version,
     headers: &Headers<'_, N>,
+    seen: u64,
+    dups: u64,
 ) -> (bool, bool) {
+    let conn_bit = WellKnownHeader::Connection.bit();
+    let upg_bit = WellKnownHeader::Upgrade.bit();
+    let h2s_bit = WellKnownHeader::Http2Settings.bit();
+
+    if (seen & (conn_bit | upg_bit | h2s_bit)) == 0 {
+        return (version != Version::Http10, false);
+    }
+
     let mut saw_close = false;
     let mut saw_keep_alive = false;
     let mut conn_upgrade = false;
     let mut conn_h2_settings = false;
 
-    for val in headers.iter_known(WellKnownHeader::Connection) {
-        for tok in val.as_bytes().split(|&b| b == b',') {
-            let t = trim_ascii_ws(tok);
-            if t.eq_ignore_ascii_case(b"close") {
-                saw_close = true;
-            } else if t.eq_ignore_ascii_case(b"keep-alive") {
-                saw_keep_alive = true;
-            } else if t.eq_ignore_ascii_case(b"upgrade") {
-                conn_upgrade = true;
-            } else if t.eq_ignore_ascii_case(b"http2-settings") {
-                conn_h2_settings = true;
+    if (seen & conn_bit) != 0 {
+        for val in headers.iter_known(WellKnownHeader::Connection) {
+            for tok in val.as_bytes().split(|&b| b == b',') {
+                let t = trim_ascii_ws(tok);
+                if t.eq_ignore_ascii_case(b"close") {
+                    saw_close = true;
+                } else if t.eq_ignore_ascii_case(b"keep-alive") {
+                    saw_keep_alive = true;
+                } else if t.eq_ignore_ascii_case(b"upgrade") {
+                    conn_upgrade = true;
+                } else if t.eq_ignore_ascii_case(b"http2-settings") {
+                    conn_h2_settings = true;
+                }
             }
         }
     }
@@ -1052,17 +1143,17 @@ fn inspect_connection_and_upgrade<const N: usize>(
         Version::Http2 => true,
     };
 
-    let upgrade_is_h2c = headers.iter_known(WellKnownHeader::Upgrade).any(|v| {
-        v.as_bytes()
-            .split(|&b| b == b',')
-            .any(|p| trim_ascii_ws(p).eq_ignore_ascii_case(b"h2c"))
-    });
-    let has_settings = headers.count_known(WellKnownHeader::Http2Settings) == 1;
     let h2c_upgrade = version == Version::Http11
-        && upgrade_is_h2c
         && conn_upgrade
         && conn_h2_settings
-        && has_settings;
+        && (seen & upg_bit) != 0
+        && (seen & h2s_bit) != 0
+        && (dups & h2s_bit) == 0
+        && headers.iter_known(WellKnownHeader::Upgrade).any(|v| {
+            v.as_bytes()
+                .split(|&b| b == b',')
+                .any(|p| trim_ascii_ws(p).eq_ignore_ascii_case(b"h2c"))
+        });
 
     (keep_alive, h2c_upgrade)
 }

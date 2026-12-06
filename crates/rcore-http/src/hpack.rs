@@ -14,11 +14,11 @@ use crate::hpack_table::{
 };
 use crate::types::StatusCode;
 
-/// Fixed byte storage capacity for the dynamic table (8 KiB).
-const DYN_DATA_CAP: usize = 8192;
+/// Fixed byte storage capacity for the dynamic table (4 KiB, RFC 9113 default).
+const DYN_DATA_CAP: usize = 4096;
 
-/// Fixed descriptor ring capacity for the dynamic table (power of 2; `256 * 32 == 8192`).
-const DYN_ENTRIES_CAP: usize = 256;
+/// Fixed descriptor ring capacity for the dynamic table (power of 2; `128 * 32 == 4096`).
+const DYN_ENTRIES_CAP: usize = 128;
 const DYN_ENTRIES_MASK: usize = DYN_ENTRIES_CAP - 1;
 
 /// Per-entry RFC 7541 §4.1 overhead in octets.
@@ -433,22 +433,37 @@ impl DynamicTable {
     }
 
     /// Searches dynamic entries newest-to-oldest for `(exact_hpack_idx, name_hpack_idx)`.
+    #[inline]
     fn find(&self, name: &[u8], value: &[u8]) -> (Option<u32>, Option<u32>) {
+        let Ok(nlen) = u16::try_from(name.len()) else {
+            return (None, None);
+        };
+        let vlen = u16::try_from(value.len()).ok();
         let mut name_match: Option<u32> = None;
         for dyn_idx in 0..self.len {
-            let Some((entry_name, entry_value)) = self.get(dyn_idx) else {
+            let slot = (self.head + self.len - 1 - dyn_idx) & DYN_ENTRIES_MASK;
+            let Some(&entry) = self.entries.get(slot) else {
                 break;
             };
-            if entry_name == name {
-                let Ok(hpack_idx) = u32::try_from(STATIC_TABLE_LEN + 1 + dyn_idx) else {
-                    break;
-                };
-                if entry_value == value {
+            if entry.name_len != nlen {
+                continue;
+            }
+            let start = usize::from(entry.offset);
+            let mid = start + usize::from(entry.name_len);
+            if self.data.get(start..mid) != Some(name) {
+                continue;
+            }
+            let Ok(hpack_idx) = u32::try_from(STATIC_TABLE_LEN + 1 + dyn_idx) else {
+                break;
+            };
+            if vlen == Some(entry.value_len) {
+                let end = mid + usize::from(entry.value_len);
+                if self.data.get(mid..end) == Some(value) {
                     return (Some(hpack_idx), Some(hpack_idx));
                 }
-                if name_match.is_none() {
-                    name_match = Some(hpack_idx);
-                }
+            }
+            if name_match.is_none() {
+                name_match = Some(hpack_idx);
             }
         }
         (None, name_match)

@@ -208,8 +208,12 @@ fn test_io_pool_and_slices(map: &mut MemoryMap) -> Result<(), i32> {
         let _ = dst.write(byte);
     }
     // SAFETY: `[0..15]` was initialized above and `[15..20]` was just written.
-    let b0 = unsafe { rw.finish_read(5) };
+    let mut b0 = unsafe { rw.finish_read(5) };
     check(b0.as_slice() == b"hello-rcore-dma-2026", 40)?;
+    b0.write_with(|bb| {
+        let _ = bb.put_slice(b"-direct");
+    });
+    check(b0.as_slice() == b"hello-rcore-dma-2026-direct", 40)?;
 
     let b0_raw_ptr = b0.as_ptr();
     drop(b0);

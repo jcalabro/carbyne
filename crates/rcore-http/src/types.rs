@@ -373,6 +373,22 @@ const TCHAR_LUT: [u8; 256] = {
 };
 
 #[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
+const H2_NAME_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_uppercase() {
+            lut[i] = 2;
+        } else if TCHAR_LUT[i] != 0 {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
+#[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
 const FIELD_VAL_BAD_LUT: [u8; 256] = {
     let mut lut = [0u8; 256];
     let mut i = 0usize;
@@ -558,6 +574,13 @@ impl WellKnownHeader {
             _ => None,
         }
     }
+    /// Bitmask bit for `O(1)` header-presence tracking during parsing.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn bit(self) -> u64 {
+        1u64 << (self as u8)
+    }
+
     /// Returns `true` for framing or hop-by-hop headers owned by the HTTP transport layer.
     #[must_use]
     #[inline]
@@ -618,17 +641,24 @@ impl<'a> HeaderName<'a> {
     }
 
     /// Parses a validated HTTP/2 regular header name (strictly lowercase `tchar+`, RFC 9113 §8.2.1).
+    #[inline]
+    #[allow(clippy::indexing_slicing)]
     pub fn parse_h2(raw: &'a [u8]) -> Result<Self, HeaderError> {
         if raw.is_empty() {
             return Err(HeaderError::InvalidName);
         }
+        let mut flags = 0u8;
+        let mut ok = 1u8;
         for &b in raw {
-            if b.is_ascii_uppercase() {
-                return Err(HeaderError::UppercaseInHttp2);
-            }
-            if !is_tchar(b) {
-                return Err(HeaderError::InvalidName);
-            }
+            let v = H2_NAME_LUT[usize::from(b)];
+            flags |= v;
+            ok &= v;
+        }
+        if (flags & 2) != 0 {
+            return Err(HeaderError::UppercaseInHttp2);
+        }
+        if ok == 0 {
+            return Err(HeaderError::InvalidName);
         }
         if let Some(known) = WellKnownHeader::from_bytes_ignore_case(raw) {
             return Ok(Self::Known(known));
@@ -641,6 +671,13 @@ impl<'a> HeaderName<'a> {
     #[inline]
     pub const fn from_known(k: WellKnownHeader) -> Self {
         Self::Known(k)
+    }
+
+    /// Internal constructor for a custom header name already validated by RFC 9110/9113 rules.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn from_validated_custom(s: &'a str) -> Self {
+        Self::Custom(CustomHeaderName(s))
     }
 
     #[must_use]
@@ -711,6 +748,13 @@ impl<'a> HeaderValue<'a> {
     /// Validates an ASCII/UTF-8 `&str` as a header value.
     pub fn from_str_checked(s: &'a str) -> Result<Self, HeaderError> {
         Self::parse(s.as_bytes())
+    }
+
+    /// Internal constructor for bytes already validated against RFC 9110/9113 field-value rules.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn from_validated_bytes(raw: &'a [u8]) -> Self {
+        Self(raw)
     }
 
     #[must_use]
@@ -812,6 +856,19 @@ impl<'a, const N: usize> Headers<'a, N> {
         value: &'a str,
     ) -> Result<(), HeaderError> {
         let v = HeaderValue::from_str_checked(value)?;
+        self.push(HeaderName::Known(name), v)
+            .map_err(HeaderError::from)
+    }
+
+    /// Replaces the first occurrence of `name` with `value`, or appends if absent.
+    pub fn set_known(&mut self, name: WellKnownHeader, value: &'a str) -> Result<(), HeaderError> {
+        let v = HeaderValue::from_str_checked(value)?;
+        for h in self.items.as_mut_slice() {
+            if h.name.as_known() == Some(name) {
+                h.value = v;
+                return Ok(());
+            }
+        }
         self.push(HeaderName::Known(name), v)
             .map_err(HeaderError::from)
     }

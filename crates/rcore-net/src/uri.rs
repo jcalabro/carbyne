@@ -74,12 +74,51 @@ pub struct Authority<'a> {
 impl<'a> Authority<'a> {
     /// Parses an HTTP `Host` / `:authority` value: rejects userinfo (`@`) and percent-encoded
     /// characters (`%`) in reg-names to eliminate host-confusion & SSRF differentials.
+    #[allow(clippy::indexing_slicing)]
     pub fn parse_http_host(raw: &'a str) -> Result<Self, UriError> {
-        let auth = Self::parse(raw)?;
-        if auth.userinfo().is_some() || auth.host_str().contains('%') {
+        let bytes = raw.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return Err(UriError::InvalidAuthority);
+        };
+        if first == b'[' {
+            let (host, host_raw, port) = parse_host_port(raw)?;
+            return Ok(Self {
+                raw,
+                userinfo: None,
+                host,
+                host_raw,
+                port,
+            });
+        }
+        // Single-pass scan for plain reg-name/IPv4 (forbids `@`, `%`, whitespace, CTLs).
+        let mut i = 0usize;
+        while i < bytes.len() && (URI_CHAR_FLAGS[usize::from(bytes[i])] & URI_REG_NAME) != 0 {
+            i += 1;
+        }
+        if i == 0 {
             return Err(UriError::InvalidHost);
         }
-        Ok(auth)
+        let (host_raw, port) = if i == bytes.len() {
+            (raw, None)
+        } else if bytes[i] == b':' {
+            let h = raw.get(..i).ok_or(UriError::InvalidHost)?;
+            let tail = raw.get(i..).ok_or(UriError::InvalidPort)?;
+            (h, parse_optional_port(tail)?)
+        } else {
+            return Err(UriError::InvalidHost);
+        };
+        let host = if first.is_ascii_digit() {
+            Ipv4Addr::parse_bytes(host_raw.as_bytes()).map_or(Host::RegName(host_raw), Host::Ipv4)
+        } else {
+            Host::RegName(host_raw)
+        };
+        Ok(Self {
+            raw,
+            userinfo: None,
+            host,
+            host_raw,
+            port,
+        })
     }
 
     /// Parses an RFC 3986 authority (`[userinfo@]host[:port]`).
@@ -234,15 +273,62 @@ impl<'a> Uri<'a> {
     /// `authority-form`, or `asterisk-form`).
     ///
     /// Rejects `#fragment`, empty targets, and malformed forms.
+    #[allow(clippy::indexing_slicing)]
     pub fn parse_http_target(raw: &'a str) -> Result<(Self, UriForm), UriError> {
-        if raw.is_empty() {
+        let bytes = raw.as_bytes();
+        let Some(&first) = bytes.first() else {
             return Err(UriError::Empty);
+        };
+
+        // 1. origin-form (99% fast path): starts with `/`, validated in a single pass.
+        if first == b'/' {
+            let mut i = 1usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if (URI_CHAR_FLAGS[usize::from(b)] & URI_PATH) != 0 {
+                    i += 1;
+                } else if b == b'?' {
+                    let path = raw.get(..i).ok_or(UriError::InvalidPath)?;
+                    let query = raw.get(i + 1..).ok_or(UriError::InvalidQuery)?;
+                    validate_http_query(query.as_bytes())?;
+                    return Ok((
+                        Self {
+                            raw,
+                            scheme: None,
+                            authority: None,
+                            path,
+                            query: Some(query),
+                            fragment: None,
+                        },
+                        UriForm::Origin,
+                    ));
+                } else if b == b'%' {
+                    validate_pct_seq(bytes, i)?;
+                    i += 3;
+                } else if b == b'#' {
+                    return Err(UriError::InvalidFragment);
+                } else {
+                    return Err(UriError::InvalidPath);
+                }
+            }
+            return Ok((
+                Self {
+                    raw,
+                    scheme: None,
+                    authority: None,
+                    path: raw,
+                    query: None,
+                    fragment: None,
+                },
+                UriForm::Origin,
+            ));
         }
-        if raw.as_bytes().contains(&b'#') {
+
+        if bytes.contains(&b'#') {
             return Err(UriError::InvalidFragment);
         }
 
-        // 1. asterisk-form: `*`
+        // 2. asterisk-form: `*`
         if raw == "*" {
             return Ok((
                 Self {
@@ -254,33 +340,6 @@ impl<'a> Uri<'a> {
                     fragment: None,
                 },
                 UriForm::Asterisk,
-            ));
-        }
-
-        // 2. origin-form: starts with `/` (must NOT be `//authority` network-path ref in origin-form?
-        // RFC 9112 §3.2.1 allows `absolute-path = 1*( "/" segment )`, so `//foo` is valid path with
-        // empty first segment, NOT an authority!).
-        if raw.starts_with('/') {
-            let (path, query) = if let Some(pos) = raw.as_bytes().iter().position(|&b| b == b'?') {
-                let p = raw.get(..pos).ok_or(UriError::InvalidPath)?;
-                let q = raw.get(pos + 1..).ok_or(UriError::InvalidQuery)?;
-                validate_path(p.as_bytes())?;
-                validate_query_or_frag(q.as_bytes(), UriError::InvalidQuery)?;
-                (p, Some(q))
-            } else {
-                validate_path(raw.as_bytes())?;
-                (raw, None)
-            };
-            return Ok((
-                Self {
-                    raw,
-                    scheme: None,
-                    authority: None,
-                    path,
-                    query,
-                    fragment: None,
-                },
-                UriForm::Origin,
             ));
         }
 
@@ -735,4 +794,24 @@ fn validate_path(bytes: &[u8]) -> Result<(), UriError> {
 #[inline]
 fn validate_query_or_frag(bytes: &[u8], err: UriError) -> Result<(), UriError> {
     validate_class_with_pct(bytes, URI_QUERY, err)
+}
+
+#[inline]
+#[allow(clippy::indexing_slicing)]
+fn validate_http_query(bytes: &[u8]) -> Result<(), UriError> {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (URI_CHAR_FLAGS[usize::from(b)] & URI_QUERY) != 0 {
+            i += 1;
+        } else if b == b'%' {
+            validate_pct_seq(bytes, i)?;
+            i += 3;
+        } else if b == b'#' {
+            return Err(UriError::InvalidFragment);
+        } else {
+            return Err(UriError::InvalidQuery);
+        }
+    }
+    Ok(())
 }

@@ -1,36 +1,46 @@
-//! Unified async HTTP/1.0, HTTP/1.1, and HTTP/2 (`h2c` prior-knowledge + `Upgrade: h2c`) server
-//! running identically over `LinuxUring` (`ShardedRuntime`) and `rcore-sim` (`SimEngine`).
+//! Unified `#![forbid(unsafe_code)]` async HTTP/1.0, HTTP/1.1, and HTTP/2 (`h2c` prior-knowledge
+//! and `Upgrade: h2c`) server running identically over `LinuxUring` (`ShardedRuntime`) and
+//! `rcore-sim` (`SimEngine`).
 //!
-//! Zero heap allocations in steady state: each connection borrows a pre-faulted [`ConnState`]
-//! (typically leased from a shard-local `rcore_alloc::Pool<ConnState>`) and two DMA [`IoBuf`]s
-//! from [`IoPool`]. That keeps the async `serve_connection` future compact (`< 1 KiB`), fitting
-//! inside the runtime's inline task slabs for hundreds of concurrent connections per shard.
+//! Zero heap allocations in steady state: [`HttpServer`] reserves its shard-local scratch and
+//! optional HTTP/2 session pool once at startup from an [`Arena`]. HTTP/1.x connections consume
+//! zero protocol-state slots beyond their leased DMA [`IoBuf`]s, keeping connection futures
+//! compact (`<= 1 KiB`) inside the runtime's medium inline task slabs.
 
+use core::cell::{Cell, RefCell};
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use rcore_alloc::{Align, AllocError, Arena, Lease, Pool};
 use rcore_bytes::ByteBuf;
 use rcore_collections::{CapError, InlineVec};
-use rcore_io::{DmaResource, IoBuf, IoPool, ShutdownHow, StreamBuf, Submission, TcpConn};
+use rcore_io::{IoBuf, IoPool, ShutdownHow, StreamBuf, TcpConn, TcpListenerCap};
 use rcore_net::Uri;
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
-use rcore_time::{Clock, Deadline, Duration, UnixTimestamp, format_http_date};
+use rcore_time::{Clock, Deadline, Duration, Instant, UnixTimestamp, format_http_date};
 
 use crate::h1::{
     BodyFraming, ChunkStep, ChunkedDecoder, H1Error, H1ParseStatus, decode_http2_settings_header,
-    encode_response_head, parse_request_head,
+    encode_response_head, parse_request_head_into,
 };
-use crate::h2::{FrameHeader, H2Connection, H2ErrorCode, H2Event, H2RequestHeaders, H2Role};
+use crate::h2::{
+    FrameHeader, H2Connection, H2ErrorCode, H2Event, H2Role, H2Span, H2StoredHeader, H2StoredName,
+};
 use crate::router::MethodMask;
 use crate::types::{
     DEFAULT_MAX_HEADERS, HeaderError, HeaderName, HeaderValue, Headers, HttpLimits, Method,
     StatusCode, Version, WellKnownHeader,
 };
 
-/// Cached 29-byte RFC 9110 IMF-fixdate header updated at most once per Unix second.
+/// Default shard-local synchronous response body scratch size (`16 KiB`).
+const DEFAULT_RESP_SCRATCH_BYTES: usize = 16_384;
+
+/// Cached 29-byte RFC 9110 IMF-fixdate header updated at most once per second.
 #[derive(Debug, Clone, Copy)]
 pub struct DateCache {
-    last_sec: i64,
+    last_mono_sec: u64,
+    last_unix_sec: i64,
     formatted: [u8; 29],
     valid: bool,
 }
@@ -46,23 +56,48 @@ impl DateCache {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            last_sec: i64::MIN,
+            last_mono_sec: u64::MAX,
+            last_unix_sec: i64::MIN,
             formatted: [0u8; 29],
             valid: false,
         }
     }
 
-    /// Returns the cached 29-byte IMF-fixdate for `now`, formatting only when the second ticks.
+    /// Returns the cached 29-byte IMF-fixdate for `now`, formatting only when the Unix second ticks.
     #[inline]
     pub fn get(&mut self, now: UnixTimestamp) -> Option<&[u8; 29]> {
         let sec = now.secs();
-        if !self.valid || self.last_sec != sec {
+        if !self.valid || self.last_unix_sec != sec {
             let fmt = format_http_date(now)?;
             self.formatted = fmt;
-            self.last_sec = sec;
+            self.last_unix_sec = sec;
             self.valid = true;
         }
         Some(&self.formatted)
+    }
+
+    /// Returns the cached 29-byte IMF-fixdate keyed by monotonic second `mono_now`, avoiding
+    /// per-request `CLOCK_REALTIME` vDSO calls on the hot path.
+    #[inline]
+    pub fn get_for_instant<C: Clock + ?Sized>(
+        &mut self,
+        mono_now: Instant,
+        clock: &C,
+    ) -> Option<[u8; 29]> {
+        let mono_sec = mono_now.as_nanos() / 1_000_000_000;
+        if self.valid && self.last_mono_sec == mono_sec {
+            return Some(self.formatted);
+        }
+        let unix_now = clock.unix_now();
+        let unix_sec = unix_now.secs();
+        if !self.valid || self.last_unix_sec != unix_sec {
+            let fmt = format_http_date(unix_now)?;
+            self.formatted = fmt;
+            self.last_unix_sec = unix_sec;
+            self.valid = true;
+        }
+        self.last_mono_sec = mono_sec;
+        Some(self.formatted)
     }
 }
 
@@ -80,6 +115,8 @@ pub struct ServerConfig {
     pub max_requests_per_conn: u32,
     /// Automatically emit RFC 9110 `date:` response header from explicit [`Clock`].
     pub emit_date_header: bool,
+    /// Maximum buffered response body bytes in [`ResponseBuilder`] (`16 KiB` default).
+    pub max_response_body_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -96,6 +133,7 @@ impl ServerConfig {
         write_timeout: Duration::from_nanos(10_000_000_000),
         max_requests_per_conn: 0,
         emit_date_header: true,
+        max_response_body_bytes: DEFAULT_RESP_SCRATCH_BYTES,
     };
 }
 
@@ -176,6 +214,20 @@ impl<'a> ResponseBuilder<'a> {
         self.headers.append_known(name, value)
     }
 
+    /// Sets (replaces or appends) a well-known response header.
+    /// Rejects transport-managed framing/hop-by-hop headers (`HeaderError::ServerManaged`).
+    #[inline]
+    pub fn set_header_known(
+        &mut self,
+        name: WellKnownHeader,
+        value: &'a str,
+    ) -> Result<(), HeaderError> {
+        if name.is_transport_managed() {
+            return Err(HeaderError::ServerManaged);
+        }
+        self.headers.set_known(name, value)
+    }
+
     /// Mutable access to the body [`ByteBuf`] for streaming writers (e.g. `JsonWriter`, `SseEvent`).
     #[inline]
     pub const fn body_buf(&mut self) -> &mut ByteBuf<'a> {
@@ -189,7 +241,8 @@ impl<'a> ResponseBuilder<'a> {
         self.status = status;
         let _ = self
             .headers
-            .append_known(WellKnownHeader::ContentType, "text/plain; charset=utf-8");
+            .set_known(WellKnownHeader::ContentType, "text/plain; charset=utf-8");
+        self.body.clear();
         self.static_body = Some(text.as_bytes());
     }
 
@@ -199,7 +252,8 @@ impl<'a> ResponseBuilder<'a> {
         self.status = status;
         let _ = self
             .headers
-            .append_known(WellKnownHeader::ContentType, "application/json");
+            .set_known(WellKnownHeader::ContentType, "application/json");
+        self.body.clear();
         self.static_body = Some(json);
     }
 
@@ -250,538 +304,1236 @@ pub struct ConnStats {
 }
 
 /// Pending HTTP/2 request awaiting remaining `DATA` frames before handler dispatch.
-struct PendingH2Req {
-    headers: H2RequestHeaders,
-    body_len: usize,
-    body: [u8; 4096],
+///
+/// Header strings live at `buf[..body_start]` and accumulated `DATA` payload at `buf[body_start..]`,
+/// so each slot holds only a leased [`IoBuf`] + compact spans (zero 4 KiB inline body arrays).
+struct PendingH2Req<'a> {
+    stream_id: u32,
+    method: H2Span,
+    path: H2Span,
+    headers: InlineVec<H2StoredHeader, DEFAULT_MAX_HEADERS>,
+    body_start: usize,
+    buf: IoBuf<'a>,
 }
 
-/// Pending HTTP/2 response body awaiting flow-control window or output buffer space.
-struct PendingH2Resp {
+/// Pending HTTP/2 response body awaiting peer flow-control window or output buffer space.
+struct PendingH2Resp<'a> {
     stream_id: u32,
     sent: usize,
-    len: usize,
-    body: [u8; 16_384],
+    body: IoBuf<'a>,
 }
 
-/// All initialized protocol state of a connection (split from raw scratch so `init_in` is
-/// verified exhaustive at compile time via `_assert_conn_proto_fields`).
-struct ConnProto {
-    date_cache: DateCache,
-    h1_head_len: usize,
-    h2: Option<H2Connection>,
-    pending_h2: InlineVec<PendingH2Req, 4>,
-    pending_h2_resp: InlineVec<PendingH2Resp, 4>,
+/// Per-HTTP/2-connection state leased from [`HttpServer`]'s optional `h2_pool` only when a
+/// connection actually speaks HTTP/2 (`h2c` prior knowledge or `Upgrade: h2c`).
+struct H2Session<'a> {
+    conn: H2Connection,
+    pending_reqs: InlineVec<PendingH2Req<'a>, 4>,
+    pending_resps: InlineVec<PendingH2Resp<'a>, 4>,
 }
 
-/// Compile-time guard: adding any field to `ConnProto` fails to compile until `ConnState::init_in`
-/// initializes it too.
-const fn assert_conn_proto_fields(p: &ConnProto) {
-    let ConnProto {
-        date_cache: _,
-        h1_head_len: _,
-        h2: _,
-        pending_h2: _,
-        pending_h2_resp: _,
-    } = p;
+impl H2Session<'_> {
+    fn new(limits: HttpLimits) -> Self {
+        Self {
+            conn: H2Connection::new(H2Role::Server, limits),
+            pending_reqs: InlineVec::new(),
+            pending_resps: InlineVec::new(),
+        }
+    }
 }
 
-/// Pre-allocated per-connection scratch & HTTP/2 protocol state.
+/// Shard-local HTTP/1.0 + HTTP/1.1 + HTTP/2 (`h2c`) server runtime.
 ///
-/// Intended to be carved once at startup in a shard-local `rcore_alloc::Pool<ConnState>` so
-/// every connection task's `Future` frame stays compact with zero heap allocations.
-pub struct ConnState {
-    proto: ConnProto,
-    resp_body_scratch: [MaybeUninit<u8>; 16_384],
-    req_body_scratch: [MaybeUninit<u8>; 16_384],
-    h1_head_scratch: [MaybeUninit<u8>; 16_384],
-    hdr_encode_scratch: [MaybeUninit<u8>; 4_096],
-    h2_out_scratch: [MaybeUninit<u8>; 20_480],
+/// Pre-allocates its synchronous response scratch and optional HTTP/2 session pool once from
+/// an [`Arena`]. Shared across all connections on a single shard with zero locks and zero `unsafe`.
+pub struct HttpServer<'a> {
+    cfg: ServerConfig,
+    io_pool: &'a IoPool<'a>,
+    h2_pool: Option<Pool<'a, H2Session<'a>>>,
+    date_cache: Cell<DateCache>,
+    resp_scratch: RefCell<&'a mut [MaybeUninit<u8>]>,
+    active_conns: Cell<u32>,
 }
 
-impl core::fmt::Debug for ConnState {
+impl core::fmt::Debug for HttpServer<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ConnState")
-            .field("has_h2", &self.proto.h2.is_some())
-            .field("pending_h2", &self.proto.pending_h2.len())
-            .field("pending_h2_resp", &self.proto.pending_h2_resp.len())
+        f.debug_struct("HttpServer")
+            .field("active_conns", &self.active_conns.get())
+            .field("h2_in_use", &self.active_h2_connections())
+            .field("h2_capacity", &self.h2_capacity())
             .finish_non_exhaustive()
     }
 }
 
-impl ConnState {
-    /// Initializes a `ConnState` directly inside an uninitialized slot (e.g. from
-    /// `Pool::acquire_one_uninit`) with zero large stack temporaries.
-    #[allow(unsafe_code)]
-    pub fn init_in(slot: &mut MaybeUninit<Self>) -> &mut Self {
-        let base = slot.as_mut_ptr();
-        // SAFETY: `base` points to valid uninitialized storage for `Self`.
-        let p_proto = unsafe { &raw mut (*base).proto };
+struct ActiveConnGuard<'s> {
+    counter: &'s Cell<u32>,
+}
 
-        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
-        let p_date = unsafe { &raw mut (*p_proto).date_cache };
-        // SAFETY: `p_date` points to uninitialized `DateCache` field.
-        unsafe { p_date.write(DateCache::new()) };
+impl Drop for ActiveConnGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.counter.set(self.counter.get().saturating_sub(1));
+    }
+}
 
-        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
-        let p_hlen = unsafe { &raw mut (*p_proto).h1_head_len };
-        // SAFETY: `p_hlen` points to uninitialized `usize` field.
-        unsafe { p_hlen.write(0) };
+impl<'a> HttpServer<'a> {
+    /// Carves a shard-local `HttpServer` from `arena`.
+    ///
+    /// Pass `max_h2_conns = 0` for HTTP/1.x-only servers (zero HTTP/2 memory reserved), or the
+    /// maximum number of concurrent HTTP/2 connections to support on this shard.
+    pub fn new_in(
+        arena: &mut Arena<'a>,
+        io_pool: &'a IoPool<'a>,
+        cfg: ServerConfig,
+        max_h2_conns: u32,
+    ) -> Result<Self, AllocError> {
+        let scratch_len = cfg.max_response_body_bytes.max(512);
+        let resp_scratch = arena.alloc_uninit::<u8>(scratch_len)?;
+        let h2_pool = if max_h2_conns > 0 {
+            Some(arena.carve_pool_aligned::<H2Session<'a>>(max_h2_conns, Align::CACHE_LINE)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            cfg,
+            io_pool,
+            h2_pool,
+            date_cache: Cell::new(DateCache::new()),
+            resp_scratch: RefCell::new(resp_scratch),
+            active_conns: Cell::new(0),
+        })
+    }
 
-        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
-        let p_h2 = unsafe { &raw mut (*p_proto).h2 };
-        // SAFETY: `p_h2` points to uninitialized `Option<H2Connection>` field.
-        unsafe { p_h2.write(None) };
+    #[must_use]
+    #[inline]
+    pub const fn config(&self) -> &ServerConfig {
+        &self.cfg
+    }
 
-        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
-        let p_pending = unsafe { &raw mut (*p_proto).pending_h2 };
-        // SAFETY: `p_pending` points to uninitialized `InlineVec<PendingH2Req, 4>` field.
-        unsafe { p_pending.write(InlineVec::new()) };
+    #[must_use]
+    #[inline]
+    pub const fn io_pool(&self) -> &'a IoPool<'a> {
+        self.io_pool
+    }
 
-        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
-        let p_pending_resp = unsafe { &raw mut (*p_proto).pending_h2_resp };
-        // SAFETY: `p_pending_resp` points to uninitialized `InlineVec<PendingH2Resp, 4>` field.
-        unsafe { p_pending_resp.write(InlineVec::new()) };
+    #[must_use]
+    #[inline]
+    pub const fn active_connections(&self) -> u32 {
+        self.active_conns.get()
+    }
 
-        // SAFETY: `proto` is fully initialized above; all remaining fields are `[MaybeUninit<u8>; N]`.
-        let out = unsafe { slot.assume_init_mut() };
-        assert_conn_proto_fields(&out.proto);
+    #[must_use]
+    #[inline]
+    pub fn active_h2_connections(&self) -> usize {
+        self.h2_pool.as_ref().map_or(0, Pool::in_use)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn h2_capacity(&self) -> usize {
+        self.h2_pool.as_ref().map_or(0, Pool::capacity)
+    }
+
+    #[inline]
+    fn cached_date<C: Clock + ?Sized>(&self, mono_now: Instant, clock: &C) -> Option<[u8; 29]> {
+        if !self.cfg.emit_date_header {
+            return None;
+        }
+        let mut cache = self.date_cache.get();
+        let out = cache.get_for_instant(mono_now, clock);
+        self.date_cache.set(cache);
         out
     }
 
-    /// Resets transient protocol state for connection reuse across `Pool` leases.
-    pub fn reset(&mut self) {
-        self.proto.h1_head_len = 0;
-        self.proto.h2 = None;
-        self.proto.pending_h2.clear();
-        self.proto.pending_h2_resp.clear();
-    }
-}
-
-struct TxSlot<'a> {
-    buf: Option<IoBuf<'a>>,
-}
-
-impl<'a> TxSlot<'a> {
-    const fn new(buf: IoBuf<'a>) -> Self {
-        Self { buf: Some(buf) }
-    }
-
-    async fn send_two_all(
-        &mut self,
+    /// Accepts and serves connections on `listener` until `shutdown` becomes `true` (if provided)
+    /// or `max_conns` connections have been accepted (if provided).
+    ///
+    /// Handles transient `accept` errors, `EMFILE` backoff, spawn-failure FD cleanup, and
+    /// graceful drain of active connections before returning.
+    pub async fn serve_listener<C, F>(
+        &'a self,
         ctx: ShardCtx<'a>,
-        conn: &TcpConn,
-        a: &[u8],
-        b: &[u8],
-        deadline: Option<Deadline>,
-    ) -> bool {
-        let Some(mut buf) = self.buf.take() else {
-            return false;
-        };
-        buf.clear();
-        if a.len() + b.len() <= buf.capacity() {
-            let _ = buf.put_slice(a);
-            let _ = buf.put_slice(b);
-            let (res, returned) = ctx.send_all(conn, buf, deadline).await;
-            self.buf = Some(returned);
-            return res.is_ok();
-        }
-        self.buf = Some(buf);
-        if !self.send_slice_all(ctx, conn, a, deadline).await {
-            return false;
-        }
-        self.send_slice_all(ctx, conn, b, deadline).await
-    }
-
-    async fn send_slice_all(
-        &mut self,
-        ctx: ShardCtx<'a>,
-        conn: &TcpConn,
-        data: &[u8],
-        deadline: Option<Deadline>,
-    ) -> bool {
-        if data.is_empty() {
-            return true;
-        }
-        let Some(mut buf) = self.buf.take() else {
-            return false;
-        };
-        let mut off = 0usize;
-        while off < data.len() {
-            buf.clear();
-            let take = (data.len() - off).min(buf.capacity());
-            let _ = buf.put_slice(data.get(off..off + take).unwrap_or(&[]));
-            let (res, returned) = ctx.send_all(conn, buf, deadline).await;
-            buf = returned;
-            if res.is_err() {
-                self.buf = Some(buf);
-                return false;
+        listener: &TcpListenerCap,
+        clock: &'a C,
+        shutdown: Option<&AtomicBool>,
+        max_conns: Option<u64>,
+        handler: F,
+    ) where
+        C: Clock + ?Sized,
+        F: Fn(&Request<'_>, &mut ResponseBuilder<'_>) + Copy + 'a,
+    {
+        let mut accepted = 0u64;
+        loop {
+            if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+                break;
             }
-            off += take;
+            if max_conns.is_some_and(|limit| accepted >= limit) {
+                break;
+            }
+            let accept_dl =
+                shutdown.map(|_| Deadline::after(ctx.now(), Duration::from_nanos(50_000_000)));
+            match ctx.accept(listener, accept_dl.flatten()).await {
+                Ok(conn) => {
+                    accepted += 1;
+                    let raw_handle = conn.raw_handle();
+                    let spawned = ctx.spawn(async move {
+                        let mut h = handler;
+                        let _ = self.serve_connection(ctx, conn, clock, &mut h).await;
+                    });
+                    if spawned.is_err() {
+                        let _ = ctx.close_raw(raw_handle, None).await;
+                    }
+                }
+                Err(
+                    Errno::EAGAIN
+                    | Errno::EINTR
+                    | Errno::ECONNABORTED
+                    | Errno::ETIMEDOUT
+                    | Errno::ECANCELED,
+                ) => {}
+                Err(
+                    Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM | Errno::EPROTO,
+                ) => {
+                    let _ = ctx.sleep(Duration::from_nanos(10_000_000)).await;
+                }
+                Err(_) => break,
+            }
         }
-        self.buf = Some(buf);
-        true
+
+        // Wait briefly for in-flight connections to drain cleanly on shutdown.
+        if shutdown.is_some() {
+            for _ in 0..40 {
+                if self.active_connections() == 0 {
+                    break;
+                }
+                let _ = ctx.sleep(Duration::from_nanos(25_000_000)).await;
+            }
+        }
     }
-}
 
-/// Serves a single accepted [`TcpConn`] through its full lifetime across HTTP/1.0, HTTP/1.1,
-/// HTTP/2 prior-knowledge (`h2c`), and HTTP/1.1 `Upgrade: h2c`.
-///
-/// Works identically on real Linux `io_uring` shards and deterministic `rcore-sim` virtual networks.
-#[allow(clippy::too_many_lines, clippy::similar_names)]
-pub async fn serve_connection<'a, C, F>(
-    ctx: ShardCtx<'a>,
-    conn: TcpConn,
-    pool: &'a IoPool<'a>,
-    cfg: &ServerConfig,
-    clock: &C,
-    state: &mut ConnState,
-    handler: &mut F,
-) -> ConnStats
-where
-    C: Clock + ?Sized,
-    F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
-{
-    state.reset();
-    let mut stats = ConnStats::default();
-    let Some(read_buf) = pool.acquire_one() else {
-        let _ = ctx.close_raw(conn.raw_handle(), None).await;
-        return stats;
-    };
-    let Some(tx_raw) = pool.acquire_one() else {
-        drop(read_buf);
-        let _ = ctx.close_raw(conn.raw_handle(), None).await;
-        return stats;
-    };
+    /// Serves a single accepted [`TcpConn`] through its full lifetime across HTTP/1.0, HTTP/1.1,
+    /// HTTP/2 prior-knowledge (`h2c`), and HTTP/1.1 `Upgrade: h2c`.
+    #[allow(clippy::too_many_lines)]
+    pub async fn serve_connection<C, F>(
+        &self,
+        ctx: ShardCtx<'a>,
+        conn: TcpConn,
+        clock: &C,
+        handler: &mut F,
+    ) -> ConnStats
+    where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        self.active_conns
+            .set(self.active_conns.get().saturating_add(1));
+        let _active_guard = ActiveConnGuard {
+            counter: &self.active_conns,
+        };
 
-    let mut tx = TxSlot::new(tx_raw);
-    let mut stream = StreamBuf::new(read_buf);
+        let mut stats = ConnStats::default();
+        let Some(read_buf) = self.io_pool.acquire_one() else {
+            let _ = ctx.close_raw(conn.raw_handle(), None).await;
+            return stats;
+        };
+        let Some(tx_raw) = self.io_pool.acquire_one() else {
+            drop(read_buf);
+            let _ = ctx.close_raw(conn.raw_handle(), None).await;
+            return stats;
+        };
 
-    'conn: loop {
-        let mut is_first_bytes = stream.is_empty();
-        let mut read_deadline = Deadline::after(
-            ctx.now(),
-            if stats.requests_served == 0 {
-                cfg.header_read_timeout
-            } else {
-                cfg.idle_keepalive_timeout
-            },
-        );
+        let mut tx = TxSlot::new(tx_raw);
+        let mut stream = StreamBuf::new(read_buf);
 
-        // 1. Wait until a complete HTTP/1.x head, HTTP/2 preface, or parse error arrives.
-        let step = loop {
-            if !stream.is_empty() {
-                match parse_request_head::<DEFAULT_MAX_HEADERS>(stream.readable(), &cfg.limits) {
-                    Ok(H1ParseStatus::NeedMore) => {}
-                    Ok(H1ParseStatus::H2PriorKnowledge) => break H1HeadAction::H2PriorKnowledge,
-                    Err(err) => break H1HeadAction::Error(err),
-                    Ok(H1ParseStatus::Complete { head, head_len }) => {
-                        // HTTP/1.1 `Upgrade: h2c` (RFC 9113 §3.2) for bodyless requests.
-                        if head.h2c_upgrade
-                            && head.framing == BodyFraming::None
-                            && let Some(upgraded_len) = try_prepare_h2c_upgrade(
-                                &head.headers,
-                                head.method,
-                                head.target,
-                                cfg,
-                                clock,
-                                state,
-                                handler,
+        'conn: loop {
+            let mut is_first_bytes = stream.is_empty();
+            let mut read_deadline = Deadline::after(
+                ctx.now(),
+                if stats.requests_served == 0 {
+                    self.cfg.header_read_timeout
+                } else {
+                    self.cfg.idle_keepalive_timeout
+                },
+            );
+
+            // 1. Wait until a complete HTTP/1.x head, HTTP/2 preface, or parse error arrives.
+            let step = loop {
+                if !stream.is_empty() {
+                    let act = self.try_step_h1_head(
+                        &stream,
+                        &mut tx,
+                        ctx.now(),
+                        clock,
+                        stats.requests_served,
+                        handler,
+                    );
+                    if let Some(action) = act {
+                        break action;
+                    }
+                }
+                match ctx
+                    .recv_into_stream(&conn, &mut stream, read_deadline)
+                    .await
+                {
+                    Ok(0) => break H1HeadAction::Close,
+                    Ok(_) => {
+                        if is_first_bytes {
+                            is_first_bytes = false;
+                            read_deadline =
+                                Deadline::after(ctx.now(), self.cfg.header_read_timeout);
+                        }
+                    }
+                    Err(Errno::ENOBUFS) => break H1HeadAction::Error(H1Error::HeadersTooLarge),
+                    Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
+                        if !is_first_bytes {
+                            self.send_simple_error(
+                                ctx,
+                                &conn,
+                                &mut tx,
+                                Version::Http11,
+                                StatusCode::REQUEST_TIMEOUT,
                             )
-                        {
-                            break H1HeadAction::UpgradeH2c {
-                                head_len,
-                                upgraded_len,
-                            };
+                            .await;
                         }
-
-                        let version = head.version;
-                        let is_head_req = head.method == Method::Head;
-                        let framing = head.framing;
-                        let keep_alive = head.keep_alive
-                            && (cfg.max_requests_per_conn == 0
-                                || stats.requests_served + 1
-                                    < u64::from(cfg.max_requests_per_conn));
-
-                        if framing == BodyFraming::None {
-                            // Zero-copy request borrow -> encode response synchronously before `.await`.
-                            let req = Request {
-                                version,
-                                method: head.method,
-                                target: head.target,
-                                path: head.target.path(),
-                                query: head.target.query(),
-                                headers: &head.headers,
-                                body: &[],
-                            };
-                            let encoded = encode_h1_response_sync(
-                                version,
-                                is_head_req,
-                                keep_alive,
-                                cfg,
-                                clock,
-                                state,
-                                &req,
-                                handler,
-                            );
-                            break H1HeadAction::SendPrepared {
-                                head_len,
-                                expect_continue: head.expect_continue,
-                                keep_alive,
-                                encoded,
-                            };
-                        }
-
-                        // Request has a body: preserve exact raw head bytes in `h1_head_scratch`
-                        // so nothing (URI, method, headers) is ever truncated or rewritten.
-                        let raw_head = stream.readable().get(..head_len).unwrap_or(&[]);
-                        let mut hcopy = ByteBuf::from_uninit_slice(&mut state.h1_head_scratch);
-                        if hcopy.put_slice(raw_head).is_err() {
-                            break H1HeadAction::Error(H1Error::HeadersTooLarge);
-                        }
-                        state.proto.h1_head_len = hcopy.len();
-                        break H1HeadAction::ReadBody {
-                            head_len,
-                            version,
-                            is_head_req,
-                            framing,
-                            keep_alive,
-                            expect_continue: head.expect_continue,
-                        };
+                        break H1HeadAction::Close;
                     }
+                    Err(_) => break H1HeadAction::Close,
                 }
-            }
-            match recv_more(ctx, &conn, &mut stream, read_deadline).await {
-                Ok(0) => break H1HeadAction::Close,
-                Ok(_) => {
-                    if is_first_bytes {
-                        // Switch from keep-alive idle timeout to tight header-read timeout once bytes start.
-                        is_first_bytes = false;
-                        read_deadline = Deadline::after(ctx.now(), cfg.header_read_timeout);
-                    }
-                }
-                Err(Errno::ENOBUFS) => break H1HeadAction::Error(H1Error::HeadersTooLarge),
-                Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
-                    if !is_first_bytes {
-                        send_simple_error(
-                            ctx,
-                            &conn,
-                            &mut tx,
-                            state,
-                            Version::Http11,
-                            StatusCode::REQUEST_TIMEOUT,
-                            cfg.write_timeout,
-                        )
-                        .await;
-                    }
-                    break H1HeadAction::Close;
-                }
-                Err(_) => break H1HeadAction::Close,
-            }
-        };
+            };
 
-        match step {
-            H1HeadAction::Close => break 'conn,
-            H1HeadAction::H2PriorKnowledge => {
-                stats.upgraded_to_h2 = true;
-                state.proto.h2 = Some(H2Connection::new(H2Role::Server, cfg.limits));
-                serve_h2_loop(
-                    ctx,
-                    &conn,
-                    &mut stream,
-                    &mut tx,
-                    cfg,
-                    clock,
-                    state,
-                    true,
-                    &mut stats,
-                    handler,
-                )
-                .await;
-                break 'conn;
-            }
-            H1HeadAction::Error(err) => {
-                stats.protocol_errors = stats.protocol_errors.saturating_add(1);
-                send_simple_error(
-                    ctx,
-                    &conn,
-                    &mut tx,
-                    state,
-                    Version::Http11,
-                    err.status_code(),
-                    cfg.write_timeout,
-                )
-                .await;
-                break 'conn;
-            }
-            H1HeadAction::UpgradeH2c {
-                head_len,
-                upgraded_len,
-            } => {
-                stream.consume(head_len);
-                let wdl = Deadline::after(ctx.now(), cfg.write_timeout);
-                #[allow(unsafe_code)]
-                // SAFETY: `try_prepare_h2c_upgrade` initialized `h2_out_scratch[..upgraded_len]`.
-                let out_bytes = state
-                    .h2_out_scratch
-                    .get(..upgraded_len)
-                    .map_or(&[][..], |s| unsafe { assume_init_slice(s) });
-                if !tx.send_slice_all(ctx, &conn, out_bytes, wdl).await {
-                    break 'conn;
-                }
-                stats.requests_served += 1;
-                stats.upgraded_to_h2 = true;
-                serve_h2_loop(
-                    ctx,
-                    &conn,
-                    &mut stream,
-                    &mut tx,
-                    cfg,
-                    clock,
-                    state,
-                    false,
-                    &mut stats,
-                    handler,
-                )
-                .await;
-                break 'conn;
-            }
-            H1HeadAction::SendPrepared {
-                head_len,
-                expect_continue,
-                keep_alive,
-                encoded,
-            } => {
-                stream.consume(head_len);
-                let wdl = Deadline::after(ctx.now(), cfg.write_timeout);
-                if expect_continue
-                    && !tx
-                        .send_slice_all(ctx, &conn, b"HTTP/1.1 100 Continue\r\n\r\n", wdl)
-                        .await
-                {
-                    break 'conn;
-                }
-                let Some(prep) = encoded else {
-                    break 'conn;
-                };
-                if !send_prepared_h1(ctx, &conn, &mut tx, state, prep, wdl).await {
-                    break 'conn;
-                }
-                stats.requests_served += 1;
-                if !keep_alive {
-                    break 'conn;
-                }
-            }
-            H1HeadAction::ReadBody {
-                head_len,
-                version,
-                is_head_req,
-                framing,
-                keep_alive,
-                expect_continue,
-            } => {
-                stream.consume(head_len);
-                // Check Content-Length against limits BEFORE emitting `100 Continue`.
-                if let BodyFraming::ContentLength(total) = framing
-                    && (total > cfg.limits.max_body_bytes
-                        || total > (state.req_body_scratch.len() as u64))
-                {
-                    stats.protocol_errors = stats.protocol_errors.saturating_add(1);
-                    send_simple_error(
+            match step {
+                H1HeadAction::Close => break 'conn,
+                H1HeadAction::H2PriorKnowledge => {
+                    let Some(pool) = &self.h2_pool else {
+                        break 'conn;
+                    };
+                    let Some(mut session) = pool.acquire_one(H2Session::new(self.cfg.limits))
+                    else {
+                        break 'conn;
+                    };
+                    stats.upgraded_to_h2 = true;
+                    self.serve_h2_loop(
                         ctx,
                         &conn,
+                        &mut stream,
                         &mut tx,
-                        state,
-                        version,
-                        StatusCode::CONTENT_TOO_LARGE,
-                        cfg.write_timeout,
+                        clock,
+                        &mut session,
+                        true,
+                        &mut stats,
+                        handler,
                     )
                     .await;
                     break 'conn;
                 }
-                if expect_continue {
-                    let wdl = Deadline::after(ctx.now(), cfg.write_timeout);
-                    if !tx
-                        .send_slice_all(ctx, &conn, b"HTTP/1.1 100 Continue\r\n\r\n", wdl)
-                        .await
-                    {
+                H1HeadAction::Error(err) => {
+                    stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                    self.send_simple_error(ctx, &conn, &mut tx, Version::Http11, err.status_code())
+                        .await;
+                    break 'conn;
+                }
+                H1HeadAction::UpgradeH2c {
+                    head_len,
+                    mut session,
+                } => {
+                    stream.consume(head_len);
+                    let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                    if !tx.flush_current(ctx, &conn, wdl).await {
                         break 'conn;
                     }
-                }
-                let body_res = {
-                    let mut req_body = ByteBuf::from_uninit_slice(&mut state.req_body_scratch);
-                    read_h1_body(
+                    stats.requests_served += 1;
+                    stats.upgraded_to_h2 = true;
+                    self.serve_h2_loop(
                         ctx,
                         &conn,
                         &mut stream,
-                        framing,
-                        cfg.limits.max_body_bytes,
-                        cfg.header_read_timeout,
-                        &mut req_body,
+                        &mut tx,
+                        clock,
+                        &mut session,
+                        false,
+                        &mut stats,
+                        handler,
                     )
-                    .await
-                };
-                match body_res {
-                    Ok(body_len) => {
-                        let prep = dispatch_h1_with_body(
-                            version,
-                            is_head_req,
-                            keep_alive,
-                            body_len,
-                            cfg,
-                            clock,
-                            state,
-                            handler,
-                        );
-                        let Some(prep) = prep else {
-                            break 'conn;
-                        };
-                        let wdl = Deadline::after(ctx.now(), cfg.write_timeout);
-                        if !send_prepared_h1(ctx, &conn, &mut tx, state, prep, wdl).await {
+                    .await;
+                    break 'conn;
+                }
+                H1HeadAction::SendDirect {
+                    consume_len,
+                    expect_continue,
+                    keep_alive,
+                    overflow,
+                } => {
+                    stream.consume(consume_len);
+                    let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                    if expect_continue {
+                        // Send `100 Continue` using a temporary buffer if needed, or before response.
+                        // (Note: expect_continue on bodyless requests is rare; handle cleanly.)
+                        if !tx
+                            .send_prefix_then_current(
+                                ctx,
+                                &conn,
+                                b"HTTP/1.1 100 Continue\r\n\r\n",
+                                self.io_pool,
+                                wdl,
+                            )
+                            .await
+                        {
                             break 'conn;
                         }
-                        stats.requests_served += 1;
-                        if !keep_alive {
-                            break 'conn;
-                        }
+                    } else if !tx.flush_current(ctx, &conn, wdl).await {
+                        break 'conn;
                     }
-                    Err(status) => {
+                    if let Some(extra) = overflow
+                        && !tx.send_owned(ctx, &conn, extra, wdl).await
+                    {
+                        break 'conn;
+                    }
+                    stats.requests_served += 1;
+                    if !keep_alive {
+                        break 'conn;
+                    }
+                }
+                H1HeadAction::ReadBody {
+                    head_len,
+                    version,
+                    is_head_req,
+                    framing,
+                    keep_alive,
+                    expect_continue,
+                } => {
+                    if let BodyFraming::ContentLength(total) = framing
+                        && (total > self.cfg.limits.max_body_bytes
+                            || total > (self.io_pool.buf_size() as u64))
+                    {
+                        stream.consume(head_len);
                         stats.protocol_errors = stats.protocol_errors.saturating_add(1);
-                        send_simple_error(
+                        self.send_simple_error(
                             ctx,
                             &conn,
                             &mut tx,
-                            state,
                             version,
-                            status,
-                            cfg.write_timeout,
+                            StatusCode::CONTENT_TOO_LARGE,
                         )
                         .await;
                         break 'conn;
                     }
+
+                    let Some(mut head_buf) = self.io_pool.acquire_one() else {
+                        break 'conn;
+                    };
+                    if head_buf
+                        .put_slice(stream.readable().get(..head_len).unwrap_or(&[]))
+                        .is_err()
+                    {
+                        stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                        self.send_simple_error(
+                            ctx,
+                            &conn,
+                            &mut tx,
+                            version,
+                            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        )
+                        .await;
+                        break 'conn;
+                    }
+                    stream.consume(head_len);
+
+                    if expect_continue {
+                        let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                        if let Some(tb) = tx.buf_mut() {
+                            tb.clear();
+                            let _ = tb.put_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+                        }
+                        if !tx.flush_current(ctx, &conn, wdl).await {
+                            break 'conn;
+                        }
+                    }
+
+                    let Some(mut body_buf) = self.io_pool.acquire_one() else {
+                        break 'conn;
+                    };
+                    let body_res = read_h1_body(
+                        ctx,
+                        &conn,
+                        &mut stream,
+                        framing,
+                        self.cfg.limits.max_body_bytes,
+                        self.cfg.header_read_timeout,
+                        &mut body_buf,
+                    )
+                    .await;
+                    match body_res {
+                        Ok(()) => {
+                            let Ok(overflow) = self.dispatch_h1_with_body(
+                                head_buf.as_slice(),
+                                body_buf.as_slice(),
+                                version,
+                                is_head_req,
+                                keep_alive,
+                                ctx.now(),
+                                clock,
+                                &mut tx,
+                                handler,
+                            ) else {
+                                break 'conn;
+                            };
+                            drop(body_buf);
+                            drop(head_buf);
+                            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                            if !tx.flush_current(ctx, &conn, wdl).await {
+                                break 'conn;
+                            }
+                            if let Some(extra) = overflow
+                                && !tx.send_owned(ctx, &conn, extra, wdl).await
+                            {
+                                break 'conn;
+                            }
+                            stats.requests_served += 1;
+                            if !keep_alive {
+                                break 'conn;
+                            }
+                        }
+                        Err(err_status) => {
+                            drop(body_buf);
+                            drop(head_buf);
+                            stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                            self.send_simple_error(ctx, &conn, &mut tx, version, err_status)
+                                .await;
+                            break 'conn;
+                        }
+                    }
                 }
+            }
+        }
+
+        let _ = ctx.shutdown(&conn, ShutdownHow::Write, None).await;
+        let _ = ctx.close_raw(conn.raw_handle(), None).await;
+        stats
+    }
+
+    /// Synchronous HTTP/1.x head parser + fast-path zero-copy response encoder.
+    /// Kept non-async so `Headers<64>` and `ResponseBuilder` are never captured in the `Future`.
+    fn try_step_h1_head<'s, C, F>(
+        &'s self,
+        stream: &StreamBuf<'a>,
+        tx: &mut TxSlot<'a>,
+        mono_now: Instant,
+        clock: &C,
+        requests_served: u64,
+        handler: &mut F,
+    ) -> Option<H1HeadAction<'s, 'a>>
+    where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        let readable = stream.readable();
+        let mut req_headers = Headers::<DEFAULT_MAX_HEADERS>::new();
+        match parse_request_head_into(readable, &mut req_headers, &self.cfg.limits) {
+            Ok(H1ParseStatus::NeedMore) => None,
+            Ok(H1ParseStatus::H2PriorKnowledge) => Some(H1HeadAction::H2PriorKnowledge),
+            Err(err) => Some(H1HeadAction::Error(err)),
+            Ok(H1ParseStatus::Complete { head, head_len }) => {
+                // HTTP/1.1 `Upgrade: h2c` (RFC 9113 §3.2) for bodyless requests.
+                if head.h2c_upgrade
+                    && head.framing == BodyFraming::None
+                    && let Some(session) = self.try_prepare_h2c_upgrade(
+                        &req_headers,
+                        head.method,
+                        head.target,
+                        mono_now,
+                        clock,
+                        tx,
+                        handler,
+                    )
+                {
+                    return Some(H1HeadAction::UpgradeH2c { head_len, session });
+                }
+
+                let version = head.version;
+                let is_head_req = head.method == Method::Head;
+                let framing = head.framing;
+                let keep_alive = head.keep_alive
+                    && (self.cfg.max_requests_per_conn == 0
+                        || requests_served + 1 < u64::from(self.cfg.max_requests_per_conn));
+
+                // Fast path: bodyless OR complete Content-Length body already resident in `stream`.
+                let inline_body_len = match framing {
+                    BodyFraming::None => Some(0usize),
+                    BodyFraming::ContentLength(n) if !head.expect_continue => usize::try_from(n)
+                        .ok()
+                        .filter(|&bl| readable.len() >= head_len.saturating_add(bl)),
+                    _ => None,
+                };
+
+                if let Some(body_len) = inline_body_len {
+                    let body = readable.get(head_len..head_len + body_len).unwrap_or(&[]);
+                    let req = Request {
+                        version,
+                        method: head.method,
+                        target: head.target,
+                        path: head.target.path(),
+                        query: head.target.query(),
+                        headers: &req_headers,
+                        body,
+                    };
+                    let Ok(overflow) = self.encode_h1_response_direct(
+                        version,
+                        is_head_req,
+                        keep_alive,
+                        mono_now,
+                        clock,
+                        tx,
+                        &req,
+                        handler,
+                    ) else {
+                        return Some(H1HeadAction::Close);
+                    };
+                    return Some(H1HeadAction::SendDirect {
+                        consume_len: head_len + body_len,
+                        expect_continue: head.expect_continue,
+                        keep_alive,
+                        overflow,
+                    });
+                }
+
+                Some(H1HeadAction::ReadBody {
+                    head_len,
+                    version,
+                    is_head_req,
+                    framing,
+                    keep_alive,
+                    expect_continue: head.expect_continue,
+                })
             }
         }
     }
 
-    let _ = ctx.shutdown(&conn, ShutdownHow::Write, None).await;
-    let _ = ctx.close_raw(conn.raw_handle(), None).await;
-    stats
+    #[allow(clippy::too_many_arguments)]
+    fn try_prepare_h2c_upgrade<'s, C, F>(
+        &'s self,
+        headers: &Headers<'_, DEFAULT_MAX_HEADERS>,
+        method: Method<'_>,
+        target: Uri<'_>,
+        mono_now: Instant,
+        clock: &C,
+        tx: &mut TxSlot<'a>,
+        handler: &mut F,
+    ) -> Option<Lease<'s, H2Session<'a>>>
+    where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        let h2_pool = self.h2_pool.as_ref()?;
+        let mut settings_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+        let mut settings_buf = ByteBuf::from_uninit_slice(&mut settings_raw);
+        let _ = decode_http2_settings_header(headers, &mut settings_buf).ok()?;
+
+        let mut session = h2_pool.acquire_one(H2Session::new(self.cfg.limits))?;
+        session
+            .conn
+            .apply_upgrade_settings(settings_buf.as_bytes())
+            .ok()?;
+        session.conn.open_upgraded_stream_1().ok()?;
+
+        let tx_buf = tx.buf_mut()?;
+        tx_buf.clear();
+
+        let date_hdr = self.cached_date(mono_now, clock);
+        let mut scratch_guard = self.resp_scratch.borrow_mut();
+        let mut resp_b = ResponseBuilder::new(&mut scratch_guard);
+        let req = Request {
+            version: Version::Http11,
+            method,
+            target,
+            path: target.path(),
+            query: target.query(),
+            headers,
+            body: &[],
+        };
+        handler(&req, &mut resp_b);
+
+        let ok = tx_buf.write_with(|out| {
+            if out
+                .put_slice(
+                    b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: h2c\r\n\r\n",
+                )
+                .is_err()
+                || session.conn.encode_local_settings(out).is_err()
+            {
+                return false;
+            }
+            let _ = finish_h2_response_into(
+                &mut session,
+                self.io_pool,
+                1,
+                method == Method::Head,
+                date_hdr.as_ref(),
+                &resp_b,
+                out,
+            );
+            true
+        });
+        if !ok {
+            tx_buf.clear();
+            return None;
+        }
+        Some(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_h1_response_direct<C, F>(
+        &self,
+        version: Version,
+        is_head_req: bool,
+        keep_alive: bool,
+        mono_now: Instant,
+        clock: &C,
+        tx: &mut TxSlot<'a>,
+        req: &Request<'_>,
+        handler: &mut F,
+    ) -> Result<Option<IoBuf<'a>>, ()>
+    where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        let mut scratch_guard = self.resp_scratch.borrow_mut();
+        let mut resp_b = ResponseBuilder::new(&mut scratch_guard);
+        handler(req, &mut resp_b);
+
+        let body_bytes = resp_b.body_bytes();
+        let body_len = body_bytes.len();
+        let emit_body = !is_head_req && !resp_b.status().forbids_body() && body_len > 0;
+        let date_hdr = self.cached_date(mono_now, clock);
+
+        let tx_buf = tx.buf_mut().ok_or(())?;
+        tx_buf.clear();
+
+        let head_res = tx_buf.write_with(|out| {
+            with_response_headers(&resp_b, |hdrs| {
+                encode_response_head(
+                    version,
+                    resp_b.status(),
+                    hdrs,
+                    Some(body_len as u64),
+                    false,
+                    keep_alive,
+                    date_hdr.as_ref(),
+                    out,
+                )
+            })
+        });
+        if head_res.is_err() {
+            return Err(());
+        }
+
+        if !emit_body {
+            return Ok(None);
+        }
+
+        if body_bytes.len() <= tx_buf.remaining() {
+            let _ = tx_buf.put_slice(body_bytes);
+            return Ok(None);
+        }
+
+        // Body exceeds single `tx_buf`: fill `tx_buf` and stage remainder in one leased `IoBuf`.
+        let fit = tx_buf.remaining();
+        let _ = tx_buf.put_slice(body_bytes.get(..fit).unwrap_or(&[]));
+        let tail = body_bytes.get(fit..).unwrap_or(&[]);
+        let mut extra = self.io_pool.acquire_one().ok_or(())?;
+        extra.put_slice(tail).map_err(|_| ())?;
+        Ok(Some(extra))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_h1_with_body<C, F>(
+        &self,
+        raw_head: &[u8],
+        body_slice: &[u8],
+        version: Version,
+        is_head_req: bool,
+        keep_alive: bool,
+        mono_now: Instant,
+        clock: &C,
+        tx: &mut TxSlot<'a>,
+        handler: &mut F,
+    ) -> Result<Option<IoBuf<'a>>, ()>
+    where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        let mut req_headers = Headers::<DEFAULT_MAX_HEADERS>::new();
+        let Ok(H1ParseStatus::Complete { head, .. }) =
+            parse_request_head_into(raw_head, &mut req_headers, &self.cfg.limits)
+        else {
+            return Err(());
+        };
+        let req = Request {
+            version,
+            method: head.method,
+            target: head.target,
+            path: head.target.path(),
+            query: head.target.query(),
+            headers: &req_headers,
+            body: body_slice,
+        };
+        self.encode_h1_response_direct(
+            version,
+            is_head_req,
+            keep_alive,
+            mono_now,
+            clock,
+            tx,
+            &req,
+            handler,
+        )
+    }
+
+    async fn send_simple_error(
+        &self,
+        ctx: ShardCtx<'a>,
+        conn: &TcpConn,
+        tx: &mut TxSlot<'a>,
+        version: Version,
+        status: StatusCode,
+    ) {
+        let ok = tx.buf_mut().is_some_and(|tx_buf| {
+            tx_buf.clear();
+            let empty_hdrs = Headers::<1>::new();
+            tx_buf
+                .write_with(|out| {
+                    encode_response_head(
+                        version,
+                        status,
+                        &empty_hdrs,
+                        Some(0),
+                        false,
+                        false,
+                        None,
+                        out,
+                    )
+                })
+                .is_ok()
+        });
+        if ok {
+            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+            let _ = tx.flush_current(ctx, conn, wdl).await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_h2_loop<C, F>(
+        &self,
+        ctx: ShardCtx<'a>,
+        conn: &TcpConn,
+        stream: &mut StreamBuf<'a>,
+        tx: &mut TxSlot<'a>,
+        clock: &C,
+        session: &mut H2Session<'a>,
+        send_initial_settings: bool,
+        stats: &mut ConnStats,
+        handler: &mut F,
+    ) where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        if send_initial_settings {
+            let ok = tx.buf_mut().is_some_and(|tb| {
+                tb.clear();
+                tb.write_with(|out| session.conn.encode_local_settings(out))
+                    .is_ok()
+            });
+            if ok {
+                let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                if !tx.flush_current(ctx, conn, wdl).await {
+                    return;
+                }
+            }
+        }
+
+        loop {
+            let (has_out, conn_closed, more_pending_send) =
+                self.drain_h2_batch(stream, tx, ctx.now(), clock, session, stats, handler);
+
+            if has_out {
+                let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                if !tx.flush_current(ctx, conn, wdl).await {
+                    return;
+                }
+            }
+
+            if conn_closed {
+                return;
+            }
+
+            if more_pending_send {
+                continue;
+            }
+
+            if stream.readable_len() >= 9
+                && let Some(fh) = FrameHeader::decode(stream.readable())
+                && stream.readable_len() >= 9 + (fh.length as usize)
+            {
+                continue;
+            }
+
+            let rdl = Deadline::after(ctx.now(), self.cfg.idle_keepalive_timeout);
+            match ctx.recv_into_stream(conn, stream, rdl).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn drain_h2_batch<C, F>(
+        &self,
+        stream: &mut StreamBuf<'a>,
+        tx: &mut TxSlot<'a>,
+        mono_now: Instant,
+        clock: &C,
+        session: &mut H2Session<'a>,
+        stats: &mut ConnStats,
+        handler: &mut F,
+    ) -> (bool, bool, bool)
+    where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        let Some(tx_buf) = tx.buf_mut() else {
+            return (false, true, false);
+        };
+        tx_buf.clear();
+
+        let (conn_closed, more_pending) = tx_buf.write_with(|out_buf| {
+            let mut conn_closed = false;
+            let mut more_pending =
+                flush_pending_h2_resps(&mut session.pending_resps, &mut session.conn, out_buf);
+
+            loop {
+                let Ok((consumed, event)) = session.conn.step(stream.readable(), out_buf) else {
+                    stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                    conn_closed = true;
+                    break;
+                };
+                match event {
+                    Some(H2Event::Data {
+                        stream_id,
+                        offset,
+                        len,
+                        end_stream,
+                    }) => {
+                        if let Some(pos) = session
+                            .pending_reqs
+                            .as_slice()
+                            .iter()
+                            .position(|p| p.stream_id == stream_id)
+                        {
+                            let data = stream
+                                .readable()
+                                .get(offset..offset.saturating_add(len))
+                                .unwrap_or(&[]);
+                            let mut overflow = false;
+                            if let Some(entry) = session.pending_reqs.as_mut_slice().get_mut(pos) {
+                                let cur_body = entry.buf.len().saturating_sub(entry.body_start);
+                                if (cur_body.saturating_add(data.len()) as u64)
+                                    > self.cfg.limits.max_body_bytes
+                                    || entry.buf.put_slice(data).is_err()
+                                {
+                                    overflow = true;
+                                }
+                            }
+                            if consumed > 0 {
+                                stream.consume(consumed);
+                            }
+                            if overflow {
+                                let _ = session.pending_reqs.swap_remove(pos);
+                                let _ = session.conn.send_rst_stream(
+                                    stream_id,
+                                    H2ErrorCode::EnhanceYourCalm,
+                                    out_buf,
+                                );
+                            } else if end_stream
+                                && let Some(done) = session.pending_reqs.swap_remove(pos)
+                            {
+                                let date_hdr = self.cached_date(mono_now, clock);
+                                if !self.dispatch_h2_pending(
+                                    session,
+                                    &done,
+                                    date_hdr.as_ref(),
+                                    out_buf,
+                                    handler,
+                                ) {
+                                    conn_closed = true;
+                                    break;
+                                }
+                                stats.requests_served += 1;
+                            }
+                        } else if consumed > 0 {
+                            stream.consume(consumed);
+                        }
+                    }
+                    other => {
+                        if consumed > 0 {
+                            stream.consume(consumed);
+                        }
+                        match other {
+                            Some(H2Event::RequestHeaders {
+                                stream_id,
+                                end_stream,
+                            }) => {
+                                if end_stream {
+                                    let date_hdr = self.cached_date(mono_now, clock);
+                                    if !self.dispatch_h2_last_request(
+                                        session,
+                                        date_hdr.as_ref(),
+                                        out_buf,
+                                        handler,
+                                    ) {
+                                        conn_closed = true;
+                                        break;
+                                    }
+                                    stats.requests_served += 1;
+                                } else if !self.queue_pending_h2_req(session, stream_id, out_buf) {
+                                    let _ = session.conn.send_rst_stream(
+                                        stream_id,
+                                        H2ErrorCode::RefusedStream,
+                                        out_buf,
+                                    );
+                                }
+                            }
+                            Some(H2Event::Trailers { stream_id }) => {
+                                if let Some(pos) = session
+                                    .pending_reqs
+                                    .as_slice()
+                                    .iter()
+                                    .position(|p| p.stream_id == stream_id)
+                                    && let Some(done) = session.pending_reqs.swap_remove(pos)
+                                {
+                                    let date_hdr = self.cached_date(mono_now, clock);
+                                    if !self.dispatch_h2_pending(
+                                        session,
+                                        &done,
+                                        date_hdr.as_ref(),
+                                        out_buf,
+                                        handler,
+                                    ) {
+                                        conn_closed = true;
+                                        break;
+                                    }
+                                    stats.requests_served += 1;
+                                }
+                            }
+                            Some(H2Event::StreamReset { stream_id, .. }) => {
+                                if let Some(pos) = session
+                                    .pending_reqs
+                                    .as_slice()
+                                    .iter()
+                                    .position(|p| p.stream_id == stream_id)
+                                {
+                                    let _ = session.pending_reqs.swap_remove(pos);
+                                }
+                                if let Some(pos) = session
+                                    .pending_resps
+                                    .as_slice()
+                                    .iter()
+                                    .position(|p| p.stream_id == stream_id)
+                                {
+                                    let _ = session.pending_resps.swap_remove(pos);
+                                }
+                            }
+                            Some(H2Event::GoAway { .. }) => {
+                                conn_closed = true;
+                                break;
+                            }
+                            Some(
+                                H2Event::SettingsApplied
+                                | H2Event::PingAck(_)
+                                | H2Event::ResponseHeaders { .. },
+                            ) => {
+                                if !session.pending_resps.is_empty() {
+                                    more_pending |= flush_pending_h2_resps(
+                                        &mut session.pending_resps,
+                                        &mut session.conn,
+                                        out_buf,
+                                    );
+                                }
+                            }
+                            Some(H2Event::Data { .. }) => {}
+                            None => {
+                                if consumed > 0 && !session.pending_resps.is_empty() {
+                                    more_pending |= flush_pending_h2_resps(
+                                        &mut session.pending_resps,
+                                        &mut session.conn,
+                                        out_buf,
+                                    );
+                                }
+                                if consumed == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if out_buf.remaining() < 4096 {
+                    more_pending |= !session.pending_resps.is_empty();
+                    break;
+                }
+            }
+            (conn_closed, more_pending)
+        });
+
+        (!tx_buf.is_empty(), conn_closed, more_pending)
+    }
+
+    fn queue_pending_h2_req(
+        &self,
+        session: &mut H2Session<'a>,
+        stream_id: u32,
+        _out_buf: &mut ByteBuf<'_>,
+    ) -> bool {
+        if session.pending_reqs.is_full() {
+            return false;
+        }
+        let Some(req_hdrs) = session.conn.last_request_headers() else {
+            return false;
+        };
+        let Some(mut buf) = self.io_pool.acquire_one() else {
+            return false;
+        };
+        if buf.put_slice(req_hdrs.storage.as_slice()).is_err() {
+            return false;
+        }
+        let body_start = buf.len();
+        let entry = PendingH2Req {
+            stream_id,
+            method: req_hdrs.method,
+            path: req_hdrs.path,
+            headers: req_hdrs.headers.clone(),
+            body_start,
+            buf,
+        };
+        session.pending_reqs.try_push(entry).is_ok()
+    }
+
+    fn dispatch_h2_last_request<F>(
+        &self,
+        session: &mut H2Session<'a>,
+        date_hdr: Option<&[u8; 29]>,
+        out_buf: &mut ByteBuf<'_>,
+        handler: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        let mut scratch_guard = self.resp_scratch.borrow_mut();
+        let mut resp_b = ResponseBuilder::new(&mut scratch_guard);
+        let (stream_id, is_head) = {
+            let Some(req_hdrs) = session.conn.last_request_headers() else {
+                return false;
+            };
+            let sid = req_hdrs.stream_id;
+            let ran = {
+                let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+                req_hdrs.populate_headers(&mut hdrs);
+                run_h2_handler(
+                    req_hdrs.method().as_bytes(),
+                    req_hdrs.path(),
+                    &hdrs,
+                    &[],
+                    &mut resp_b,
+                    handler,
+                )
+            };
+            let Some(is_head) = ran else {
+                let _ = session
+                    .conn
+                    .send_rst_stream(sid, H2ErrorCode::ProtocolError, out_buf);
+                return true;
+            };
+            (sid, is_head)
+        };
+        finish_h2_response_into(
+            session,
+            self.io_pool,
+            stream_id,
+            is_head,
+            date_hdr,
+            &resp_b,
+            out_buf,
+        )
+    }
+
+    fn dispatch_h2_pending<F>(
+        &self,
+        session: &mut H2Session<'a>,
+        done: &PendingH2Req<'a>,
+        date_hdr: Option<&[u8; 29]>,
+        out_buf: &mut ByteBuf<'_>,
+        handler: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        let raw = done.buf.as_slice();
+        let hdr_bytes = raw.get(..done.body_start).unwrap_or(&[]);
+        let body = raw.get(done.body_start..).unwrap_or(&[]);
+        let m_bytes = span_bytes(hdr_bytes, done.method);
+        let Ok(path_str) = core::str::from_utf8(span_bytes(hdr_bytes, done.path)) else {
+            let _ =
+                session
+                    .conn
+                    .send_rst_stream(done.stream_id, H2ErrorCode::ProtocolError, out_buf);
+            return true;
+        };
+
+        let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+        for h in done.headers.as_slice() {
+            let name = match h.name {
+                H2StoredName::Known(k) => HeaderName::Known(k),
+                H2StoredName::Custom(s) => HeaderName::from_validated_custom(
+                    core::str::from_utf8(span_bytes(hdr_bytes, s)).unwrap_or(""),
+                ),
+            };
+            let _ = hdrs.push(
+                name,
+                HeaderValue::from_validated_bytes(span_bytes(hdr_bytes, h.value)),
+            );
+        }
+
+        let mut scratch_guard = self.resp_scratch.borrow_mut();
+        let mut resp_b = ResponseBuilder::new(&mut scratch_guard);
+        let Some(is_head) = run_h2_handler(m_bytes, path_str, &hdrs, body, &mut resp_b, handler)
+        else {
+            let _ =
+                session
+                    .conn
+                    .send_rst_stream(done.stream_id, H2ErrorCode::ProtocolError, out_buf);
+            return true;
+        };
+        finish_h2_response_into(
+            session,
+            self.io_pool,
+            done.stream_id,
+            is_head,
+            date_hdr,
+            &resp_b,
+            out_buf,
+        )
+    }
 }
 
-enum H1HeadAction {
+enum H1HeadAction<'s, 'a> {
     Close,
     H2PriorKnowledge,
     Error(H1Error),
     UpgradeH2c {
         head_len: usize,
-        upgraded_len: usize,
+        session: Lease<'s, H2Session<'a>>,
     },
-    SendPrepared {
-        head_len: usize,
+    SendDirect {
+        consume_len: usize,
         expect_continue: bool,
         keep_alive: bool,
-        encoded: Option<PreparedH1>,
+        overflow: Option<IoBuf<'a>>,
     },
     ReadBody {
         head_len: usize,
@@ -793,392 +1545,192 @@ enum H1HeadAction {
     },
 }
 
-struct PreparedH1 {
-    head_len: usize,
-    body_len: usize,
-    emit_body: bool,
+struct TxSlot<'a> {
+    buf: Option<IoBuf<'a>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_prepare_h2c_upgrade<C, F>(
-    headers: &Headers<'_, DEFAULT_MAX_HEADERS>,
-    method: Method<'_>,
-    target: Uri<'_>,
-    cfg: &ServerConfig,
-    clock: &C,
-    state: &mut ConnState,
-    handler: &mut F,
-) -> Option<usize>
+impl<'a> TxSlot<'a> {
+    const fn new(buf: IoBuf<'a>) -> Self {
+        Self { buf: Some(buf) }
+    }
+
+    #[inline]
+    const fn buf_mut(&mut self) -> Option<&mut IoBuf<'a>> {
+        self.buf.as_mut()
+    }
+
+    async fn flush_current(
+        &mut self,
+        ctx: ShardCtx<'a>,
+        conn: &TcpConn,
+        deadline: Option<Deadline>,
+    ) -> bool {
+        let Some(buf) = self.buf.take() else {
+            return false;
+        };
+        if buf.is_empty() {
+            self.buf = Some(buf);
+            return true;
+        }
+        let (res, returned) = ctx.send_all(conn, buf, deadline).await;
+        self.buf = Some(returned);
+        res.is_ok()
+    }
+
+    async fn send_prefix_then_current(
+        &mut self,
+        ctx: ShardCtx<'a>,
+        conn: &TcpConn,
+        prefix: &[u8],
+        io_pool: &'a IoPool<'a>,
+        deadline: Option<Deadline>,
+    ) -> bool {
+        let Some(mut tmp) = io_pool.acquire_one() else {
+            return false;
+        };
+        if tmp.put_slice(prefix).is_err() {
+            return false;
+        }
+        let (res, _ret) = ctx.send_all(conn, tmp, deadline).await;
+        if res.is_err() {
+            return false;
+        }
+        self.flush_current(ctx, conn, deadline).await
+    }
+
+    async fn send_owned(
+        &self,
+        ctx: ShardCtx<'a>,
+        conn: &TcpConn,
+        buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> bool {
+        let (res, _ret) = ctx.send_all(conn, buf, deadline).await;
+        res.is_ok()
+    }
+}
+
+#[inline]
+fn span_bytes(buf: &[u8], span: H2Span) -> &[u8] {
+    let s = usize::from(span.start);
+    buf.get(s..s.saturating_add(usize::from(span.len)))
+        .unwrap_or(&[])
+}
+
+fn with_response_headers<R, F>(resp_b: &ResponseBuilder<'_>, f: F) -> R
 where
-    C: Clock + ?Sized,
+    F: FnOnce(&Headers<'_, 32>) -> R,
+{
+    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
+    if let Some(mask) = resp_b.allow_mask
+        && mask.format_allow(&mut allow_buf).is_ok()
+        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
+    {
+        let mut with_allow = resp_b.headers().clone();
+        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
+        f(&with_allow)
+    } else {
+        f(resp_b.headers())
+    }
+}
+
+fn run_h2_handler<F>(
+    method_bytes: &[u8],
+    path_str: &str,
+    hdrs: &Headers<'_, DEFAULT_MAX_HEADERS>,
+    body: &[u8],
+    resp_b: &mut ResponseBuilder<'_>,
+    handler: &mut F,
+) -> Option<bool>
+where
     F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
 {
-    // Validate HTTP2-Settings and open upgraded stream 1 BEFORE running `handler` so a rejected
-    // upgrade falls back cleanly to HTTP/1.1 without invoking `handler` twice.
-    let mut settings_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
-    let mut settings_buf = ByteBuf::from_uninit_slice(&mut settings_raw);
-    let _ = decode_http2_settings_header(headers, &mut settings_buf).ok()?;
-
-    let mut h2 = H2Connection::new(H2Role::Server, cfg.limits);
-    h2.apply_upgrade_settings(settings_buf.as_bytes()).ok()?;
-    h2.open_upgraded_stream_1().ok()?;
-
-    let mut out = ByteBuf::from_uninit_slice(&mut state.h2_out_scratch);
-    let _ = out
-        .put_slice(
-            b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: h2c\r\n\r\n",
-        )
-        .ok()?;
-    h2.encode_local_settings(&mut out).ok()?;
-
-    let mut resp_b = ResponseBuilder::new(&mut state.resp_body_scratch);
+    let method = Method::parse(method_bytes).ok()?;
+    let (target, _) = Uri::parse_http_target(path_str).ok()?;
     let req = Request {
-        version: Version::Http11,
+        version: Version::Http2,
         method,
         target,
         path: target.path(),
         query: target.query(),
-        headers,
-        body: &[],
+        headers: hdrs,
+        body,
     };
-    handler(&req, &mut resp_b);
+    handler(&req, resp_b);
+    Some(method == Method::Head)
+}
 
-    let date_hdr = if cfg.emit_date_header {
-        state.proto.date_cache.get(clock.unix_now())
-    } else {
-        None
-    };
+fn finish_h2_response_into<'a>(
+    session: &mut H2Session<'a>,
+    io_pool: &'a IoPool<'a>,
+    stream_id: u32,
+    is_head: bool,
+    date_hdr: Option<&[u8; 29]>,
+    resp_b: &ResponseBuilder<'_>,
+    out_buf: &mut ByteBuf<'_>,
+) -> bool {
     let resp_body = resp_b.body_bytes();
-    let end_stream =
-        method == Method::Head || resp_body.is_empty() || resp_b.status().forbids_body();
-    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
-    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
-    let hdr_res = if let Some(mask) = resp_b.allow_mask
-        && mask.format_allow(&mut allow_buf).is_ok()
-        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
-    {
-        let mut with_allow = resp_b.headers().clone();
-        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
-        h2.send_response_headers(
-            1,
+    let emit_body = !is_head && !resp_b.status().forbids_body();
+    let end_stream = !emit_body || resp_body.is_empty();
+    let hdr_res = with_response_headers(resp_b, |hdrs| {
+        session.conn.send_response_headers(
+            stream_id,
             resp_b.status(),
-            &with_allow,
+            hdrs,
             date_hdr,
             Some(resp_body.len() as u64),
             end_stream,
-            &mut out,
+            out_buf,
         )
-    } else {
-        h2.send_response_headers(
-            1,
-            resp_b.status(),
-            resp_b.headers(),
-            date_hdr,
-            Some(resp_body.len() as u64),
-            end_stream,
-            &mut out,
-        )
-    };
+    });
     if hdr_res.is_err() {
-        let _ = h2.send_goaway(1, H2ErrorCode::InternalError, &mut out);
-        state.proto.h2 = Some(h2);
-        return Some(out.len());
+        let _ = session.conn.send_goaway(
+            session.conn.last_peer_stream_id(),
+            H2ErrorCode::InternalError,
+            out_buf,
+        );
+        return false;
     }
     if !end_stream {
-        let sent = h2.send_data(1, resp_body, true, &mut out).unwrap_or(0);
+        let sent = session
+            .conn
+            .send_data(stream_id, resp_body, true, out_buf)
+            .unwrap_or(0);
         if sent < resp_body.len() {
-            queue_pending_h2_resp(
-                &mut state.proto.pending_h2_resp,
-                &mut h2,
-                1,
-                resp_body,
-                sent,
-                &mut out,
-            );
+            queue_pending_h2_resp(session, io_pool, stream_id, resp_body, sent, out_buf);
         }
     }
-    let total = out.len();
-    state.proto.h2 = Some(h2);
-    Some(total)
+    true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_h1_response_sync<C, F>(
-    version: Version,
-    is_head_req: bool,
-    keep_alive: bool,
-    cfg: &ServerConfig,
-    clock: &C,
-    state: &mut ConnState,
-    req: &Request<'_>,
-    handler: &mut F,
-) -> Option<PreparedH1>
-where
-    C: Clock + ?Sized,
-    F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
-{
-    let mut resp_b = ResponseBuilder::new(&mut state.resp_body_scratch);
-    handler(req, &mut resp_b);
-
-    let static_slice = resp_b.static_body;
-    let body_len = static_slice.map_or(resp_b.body.len(), <[u8]>::len);
-    let emit_body = !is_head_req && !resp_b.status().forbids_body() && body_len > 0;
-    let date_hdr = if cfg.emit_date_header {
-        state.proto.date_cache.get(clock.unix_now())
-    } else {
-        None
-    };
-
-    let mut hdr_buf = ByteBuf::from_uninit_slice(&mut state.hdr_encode_scratch);
-    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
-    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
-    if let Some(mask) = resp_b.allow_mask
-        && mask.format_allow(&mut allow_buf).is_ok()
-        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
+fn queue_pending_h2_resp<'a>(
+    session: &mut H2Session<'a>,
+    io_pool: &'a IoPool<'a>,
+    stream_id: u32,
+    resp_body: &[u8],
+    sent: usize,
+    out_buf: &mut ByteBuf<'_>,
+) {
+    let rem = resp_body.get(sent..).unwrap_or(&[]);
+    if !session.pending_resps.is_full()
+        && let Some(mut body) = io_pool.acquire_one()
+        && body.put_slice(rem).is_ok()
     {
-        let mut with_allow = resp_b.headers().clone();
-        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
-        encode_response_head(
-            version,
-            resp_b.status(),
-            &with_allow,
-            Some(body_len as u64),
-            false,
-            keep_alive,
-            date_hdr,
-            &mut hdr_buf,
-        )
-        .ok()?;
+        let _ = session.pending_resps.try_push(PendingH2Resp {
+            stream_id,
+            sent: 0,
+            body,
+        });
     } else {
-        encode_response_head(
-            version,
-            resp_b.status(),
-            resp_b.headers(),
-            Some(body_len as u64),
-            false,
-            keep_alive,
-            date_hdr,
-            &mut hdr_buf,
-        )
-        .ok()?;
-    }
-    let head_len = hdr_buf.len();
-
-    if emit_body && let Some(s) = static_slice {
-        resp_b.body.clear();
-        let _ = resp_b.body.put_slice(s).ok()?;
-    }
-
-    Some(PreparedH1 {
-        head_len,
-        body_len,
-        emit_body,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_h1_with_body<C, F>(
-    version: Version,
-    is_head_req: bool,
-    keep_alive: bool,
-    body_len: usize,
-    cfg: &ServerConfig,
-    clock: &C,
-    state: &mut ConnState,
-    handler: &mut F,
-) -> Option<PreparedH1>
-where
-    C: Clock + ?Sized,
-    F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
-{
-    // Re-parse exact preserved raw head bytes from `h1_head_scratch` (zero truncation).
-    #[allow(unsafe_code)]
-    // SAFETY: `h1_head_scratch[..state.proto.h1_head_len]` was written in `H1HeadAction::ReadBody`.
-    let raw_head = state
-        .h1_head_scratch
-        .get(..state.proto.h1_head_len)
-        .map_or(&[][..], |s| unsafe { assume_init_slice(s) });
-    let Ok(H1ParseStatus::Complete { head, .. }) =
-        parse_request_head::<DEFAULT_MAX_HEADERS>(raw_head, &cfg.limits)
-    else {
-        return None;
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: `req_body_scratch[..body_len]` was initialized by `read_h1_body`.
-    let body_slice = state
-        .req_body_scratch
-        .get(..body_len)
-        .map_or(&[][..], |s| unsafe { assume_init_slice(s) });
-
-    let mut resp_b = ResponseBuilder::new(&mut state.resp_body_scratch);
-    let req = Request {
-        version,
-        method: head.method,
-        target: head.target,
-        path: head.target.path(),
-        query: head.target.query(),
-        headers: &head.headers,
-        body: body_slice,
-    };
-    handler(&req, &mut resp_b);
-
-    let static_slice = resp_b.static_body;
-    let resp_len = static_slice.map_or(resp_b.body.len(), <[u8]>::len);
-    let emit_body = !is_head_req && !resp_b.status().forbids_body() && resp_len > 0;
-    let date_hdr = if cfg.emit_date_header {
-        state.proto.date_cache.get(clock.unix_now())
-    } else {
-        None
-    };
-
-    let mut hdr_buf = ByteBuf::from_uninit_slice(&mut state.hdr_encode_scratch);
-    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
-    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
-    if let Some(mask) = resp_b.allow_mask
-        && mask.format_allow(&mut allow_buf).is_ok()
-        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
-    {
-        let mut with_allow = resp_b.headers().clone();
-        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
-        encode_response_head(
-            version,
-            resp_b.status(),
-            &with_allow,
-            Some(resp_len as u64),
-            false,
-            keep_alive,
-            date_hdr,
-            &mut hdr_buf,
-        )
-        .ok()?;
-    } else {
-        encode_response_head(
-            version,
-            resp_b.status(),
-            resp_b.headers(),
-            Some(resp_len as u64),
-            false,
-            keep_alive,
-            date_hdr,
-            &mut hdr_buf,
-        )
-        .ok()?;
-    }
-    let head_len = hdr_buf.len();
-
-    if emit_body && let Some(s) = static_slice {
-        resp_b.body.clear();
-        let _ = resp_b.body.put_slice(s).ok()?;
-    }
-
-    Some(PreparedH1 {
-        head_len,
-        body_len: resp_len,
-        emit_body,
-    })
-}
-
-async fn send_prepared_h1<'a>(
-    ctx: ShardCtx<'a>,
-    conn: &TcpConn,
-    tx: &mut TxSlot<'a>,
-    state: &ConnState,
-    prep: PreparedH1,
-    deadline: Option<Deadline>,
-) -> bool {
-    #[allow(unsafe_code)]
-    // SAFETY: `hdr_encode_scratch[..prep.head_len]` was written by `encode_response_head`.
-    let head_bytes = state
-        .hdr_encode_scratch
-        .get(..prep.head_len)
-        .map_or(&[][..], |s| unsafe { assume_init_slice(s) });
-    if prep.emit_body {
-        #[allow(unsafe_code)]
-        // SAFETY: `resp_body_scratch[..prep.body_len]` was written by `ResponseBuilder`.
-        let body_bytes = state
-            .resp_body_scratch
-            .get(..prep.body_len)
-            .map_or(&[][..], |s| unsafe { assume_init_slice(s) });
-        tx.send_two_all(ctx, conn, head_bytes, body_bytes, deadline)
-            .await
-    } else {
-        tx.send_slice_all(ctx, conn, head_bytes, deadline).await
+        let _ = session
+            .conn
+            .send_rst_stream(stream_id, H2ErrorCode::InternalError, out_buf);
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::similar_names
-)]
-async fn serve_h2_loop<'a, C, F>(
-    ctx: ShardCtx<'a>,
-    conn: &TcpConn,
-    stream: &mut StreamBuf<'a>,
-    tx: &mut TxSlot<'a>,
-    cfg: &ServerConfig,
-    clock: &C,
-    state: &mut ConnState,
-    send_initial_settings: bool,
-    stats: &mut ConnStats,
-    handler: &mut F,
-) where
-    C: Clock + ?Sized,
-    F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
-{
-    if send_initial_settings && let Some(h2) = state.proto.h2.as_ref() {
-        let mut init_buf = ByteBuf::from_uninit_slice(&mut state.hdr_encode_scratch);
-        if h2.encode_local_settings(&mut init_buf).is_ok() {
-            let wdl = Deadline::after(ctx.now(), cfg.write_timeout);
-            if !tx.send_slice_all(ctx, conn, init_buf.as_bytes(), wdl).await {
-                return;
-            }
-        }
-    }
-
-    loop {
-        let (out_len, conn_closed, more_pending_send) =
-            drain_h2_batch(stream, cfg, clock, state, stats, handler);
-
-        if out_len > 0 {
-            let wdl = Deadline::after(ctx.now(), cfg.write_timeout);
-            #[allow(unsafe_code)]
-            // SAFETY: `drain_h2_batch` initialized `h2_out_scratch[..out_len]`.
-            let slice = state
-                .h2_out_scratch
-                .get(..out_len)
-                .map_or(&[][..], |s| unsafe { assume_init_slice(s) });
-            if !tx.send_slice_all(ctx, conn, slice, wdl).await {
-                return;
-            }
-        }
-
-        if conn_closed {
-            return;
-        }
-
-        if more_pending_send {
-            continue;
-        }
-
-        if stream.readable_len() >= 9
-            && let Some(fh) = FrameHeader::decode(stream.readable())
-            && stream.readable_len() >= 9 + (fh.length as usize)
-        {
-            continue;
-        }
-
-        let rdl = Deadline::after(ctx.now(), cfg.idle_keepalive_timeout);
-        match recv_more(ctx, conn, stream, rdl).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-    }
-}
-
-/// Resumes queued partial HTTP/2 response bodies as send window / output buffer space becomes available.
 fn flush_pending_h2_resps(
-    pending: &mut InlineVec<PendingH2Resp, 4>,
+    pending: &mut InlineVec<PendingH2Resp<'_>, 4>,
     h2: &mut H2Connection,
     out_buf: &mut ByteBuf<'_>,
 ) -> bool {
@@ -1188,14 +1740,14 @@ fn flush_pending_h2_resps(
         let mut finished = false;
         let mut remove = false;
         if let Some(entry) = pending.as_mut_slice().get_mut(idx) {
-            let rem = entry.body.get(entry.sent..entry.len).unwrap_or(&[]);
+            let rem = entry.body.as_slice().get(entry.sent..).unwrap_or(&[]);
             if rem.is_empty() {
                 finished = true;
             } else {
                 match h2.send_data(entry.stream_id, rem, true, out_buf) {
                     Ok(n) => {
                         entry.sent += n;
-                        if entry.sent >= entry.len {
+                        if entry.sent >= entry.body.len() {
                             finished = true;
                         } else if n > 0 && h2.stream_send_window(entry.stream_id) > 0 {
                             needs_more_out = true;
@@ -1219,438 +1771,6 @@ fn flush_pending_h2_resps(
     needs_more_out
 }
 
-fn queue_pending_h2_resp(
-    pending: &mut InlineVec<PendingH2Resp, 4>,
-    h2: &mut H2Connection,
-    stream_id: u32,
-    resp_body: &[u8],
-    sent: usize,
-    out_buf: &mut ByteBuf<'_>,
-) {
-    let mut entry = PendingH2Resp {
-        stream_id,
-        sent,
-        len: resp_body.len().min(16_384),
-        body: [0u8; 16_384],
-    };
-    let copy_len = entry.len;
-    if let (Some(dst), Some(src)) = (entry.body.get_mut(..copy_len), resp_body.get(..copy_len)) {
-        dst.copy_from_slice(src);
-    }
-    if pending.try_push(entry).is_err() {
-        let _ = h2.send_rst_stream(stream_id, H2ErrorCode::InternalError, out_buf);
-    }
-}
-
-#[allow(clippy::similar_names, clippy::too_many_lines)]
-fn drain_h2_batch<C, F>(
-    stream: &mut StreamBuf<'_>,
-    cfg: &ServerConfig,
-    clock: &C,
-    state: &mut ConnState,
-    stats: &mut ConnStats,
-    handler: &mut F,
-) -> (usize, bool, bool)
-where
-    C: Clock + ?Sized,
-    F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
-{
-    let Some(h2) = state.proto.h2.as_mut() else {
-        return (0, true, false);
-    };
-    let mut out_buf = ByteBuf::from_uninit_slice(&mut state.h2_out_scratch);
-    let mut conn_closed = false;
-
-    let mut more_pending =
-        flush_pending_h2_resps(&mut state.proto.pending_h2_resp, h2, &mut out_buf);
-
-    loop {
-        let Ok((consumed, event)) = h2.step(stream.readable(), &mut out_buf) else {
-            stats.protocol_errors = stats.protocol_errors.saturating_add(1);
-            conn_closed = true;
-            break;
-        };
-        match event {
-            Some(H2Event::Data {
-                stream_id,
-                offset,
-                len,
-                end_stream,
-            }) => {
-                // Zero-copy slice from `stream.readable()` BEFORE `stream.consume(consumed)`.
-                if let Some(pos) = state
-                    .proto
-                    .pending_h2
-                    .as_slice()
-                    .iter()
-                    .position(|p| p.headers.stream_id == stream_id)
-                {
-                    let data = stream
-                        .readable()
-                        .get(offset..offset.saturating_add(len))
-                        .unwrap_or(&[]);
-                    let copy_n = data.len();
-                    let mut overflow = false;
-                    if let Some(entry) = state.proto.pending_h2.as_mut_slice().get_mut(pos) {
-                        if entry.body_len + copy_n > entry.body.len() {
-                            overflow = true;
-                        } else if let (Some(dst), Some(src)) = (
-                            entry.body.get_mut(entry.body_len..entry.body_len + copy_n),
-                            data.get(..copy_n),
-                        ) {
-                            dst.copy_from_slice(src);
-                            entry.body_len += copy_n;
-                        }
-                    }
-                    if consumed > 0 {
-                        stream.consume(consumed);
-                    }
-                    if overflow {
-                        let _ = state.proto.pending_h2.swap_remove(pos);
-                        let _ = h2.send_rst_stream(
-                            stream_id,
-                            H2ErrorCode::EnhanceYourCalm,
-                            &mut out_buf,
-                        );
-                    } else if end_stream && let Some(done) = state.proto.pending_h2.swap_remove(pos)
-                    {
-                        if !dispatch_h2_request(
-                            h2,
-                            &done.headers,
-                            done.body.get(..done.body_len).unwrap_or(&[]),
-                            cfg,
-                            &mut state.proto.date_cache,
-                            clock.unix_now(),
-                            &mut state.resp_body_scratch,
-                            &mut state.proto.pending_h2_resp,
-                            &mut out_buf,
-                            handler,
-                        ) {
-                            conn_closed = true;
-                            break;
-                        }
-                        stats.requests_served += 1;
-                    }
-                } else if consumed > 0 {
-                    stream.consume(consumed);
-                }
-            }
-            other => {
-                if consumed > 0 {
-                    stream.consume(consumed);
-                }
-                match other {
-                    Some(H2Event::RequestHeaders {
-                        stream_id,
-                        end_stream,
-                    }) => {
-                        if end_stream {
-                            if !dispatch_h2_last_request(
-                                h2,
-                                cfg,
-                                &mut state.proto.date_cache,
-                                clock.unix_now(),
-                                &mut state.resp_body_scratch,
-                                &mut state.proto.pending_h2_resp,
-                                &mut out_buf,
-                                handler,
-                            ) {
-                                conn_closed = true;
-                                break;
-                            }
-                            stats.requests_served += 1;
-                        } else {
-                            let p = PendingH2Req {
-                                headers: h2.last_request_headers().clone(),
-                                body_len: 0,
-                                body: [0u8; 4096],
-                            };
-                            if state.proto.pending_h2.try_push(p).is_err() {
-                                let _ = h2.send_rst_stream(
-                                    stream_id,
-                                    H2ErrorCode::RefusedStream,
-                                    &mut out_buf,
-                                );
-                            }
-                        }
-                    }
-                    Some(H2Event::Trailers { stream_id }) => {
-                        if let Some(pos) = state
-                            .proto
-                            .pending_h2
-                            .as_slice()
-                            .iter()
-                            .position(|p| p.headers.stream_id == stream_id)
-                            && let Some(done) = state.proto.pending_h2.swap_remove(pos)
-                        {
-                            if !dispatch_h2_request(
-                                h2,
-                                &done.headers,
-                                done.body.get(..done.body_len).unwrap_or(&[]),
-                                cfg,
-                                &mut state.proto.date_cache,
-                                clock.unix_now(),
-                                &mut state.resp_body_scratch,
-                                &mut state.proto.pending_h2_resp,
-                                &mut out_buf,
-                                handler,
-                            ) {
-                                conn_closed = true;
-                                break;
-                            }
-                            stats.requests_served += 1;
-                        }
-                    }
-                    Some(H2Event::StreamReset { stream_id, .. }) => {
-                        if let Some(pos) = state
-                            .proto
-                            .pending_h2
-                            .as_slice()
-                            .iter()
-                            .position(|p| p.headers.stream_id == stream_id)
-                        {
-                            let _ = state.proto.pending_h2.swap_remove(pos);
-                        }
-                        if let Some(pos) = state
-                            .proto
-                            .pending_h2_resp
-                            .as_slice()
-                            .iter()
-                            .position(|p| p.stream_id == stream_id)
-                        {
-                            let _ = state.proto.pending_h2_resp.swap_remove(pos);
-                        }
-                    }
-                    Some(H2Event::GoAway { .. }) => {
-                        conn_closed = true;
-                        break;
-                    }
-                    Some(
-                        H2Event::SettingsApplied
-                        | H2Event::PingAck(_)
-                        | H2Event::ResponseHeaders { .. },
-                    ) => {
-                        if !state.proto.pending_h2_resp.is_empty() {
-                            more_pending |= flush_pending_h2_resps(
-                                &mut state.proto.pending_h2_resp,
-                                h2,
-                                &mut out_buf,
-                            );
-                        }
-                    }
-                    Some(H2Event::Data { .. }) => {}
-                    None => {
-                        if consumed > 0 && !state.proto.pending_h2_resp.is_empty() {
-                            more_pending |= flush_pending_h2_resps(
-                                &mut state.proto.pending_h2_resp,
-                                h2,
-                                &mut out_buf,
-                            );
-                        }
-                        if consumed == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if out_buf.remaining() < 4096 {
-            more_pending |= !state.proto.pending_h2_resp.is_empty();
-            break;
-        }
-    }
-
-    (out_buf.len(), conn_closed, more_pending)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_h2_last_request<F>(
-    h2: &mut H2Connection,
-    cfg: &ServerConfig,
-    date_cache: &mut DateCache,
-    now_unix: UnixTimestamp,
-    body_scratch: &mut [MaybeUninit<u8>],
-    pending_resp: &mut InlineVec<PendingH2Resp, 4>,
-    out_buf: &mut ByteBuf<'_>,
-    handler: &mut F,
-) -> bool
-where
-    F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
-{
-    let stream_id;
-    let is_head;
-    let mut resp_b = ResponseBuilder::new(body_scratch);
-    {
-        let req_hdrs = h2.last_request_headers();
-        stream_id = req_hdrs.stream_id;
-        let Ok(method) = Method::parse(req_hdrs.method.as_bytes()) else {
-            let _ = h2.send_rst_stream(stream_id, H2ErrorCode::ProtocolError, out_buf);
-            return true;
-        };
-        let Ok((target, _)) = Uri::parse_http_target(req_hdrs.path.as_str()) else {
-            let _ = h2.send_rst_stream(stream_id, H2ErrorCode::ProtocolError, out_buf);
-            return true;
-        };
-        let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
-        for (k, v) in req_hdrs.regular_headers.as_slice() {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::parse(k.as_bytes()),
-                HeaderValue::parse(v.as_bytes()),
-            ) {
-                let _ = hdrs.push(hn, hv);
-            }
-        }
-        is_head = method == Method::Head;
-        let req = Request {
-            version: Version::Http2,
-            method,
-            target,
-            path: target.path(),
-            query: target.query(),
-            headers: &hdrs,
-            body: &[],
-        };
-        handler(&req, &mut resp_b);
-    }
-    finish_h2_response(
-        h2,
-        stream_id,
-        is_head,
-        cfg,
-        date_cache,
-        now_unix,
-        &resp_b,
-        pending_resp,
-        out_buf,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_h2_request<F>(
-    h2: &mut H2Connection,
-    req_hdrs: &H2RequestHeaders,
-    body: &[u8],
-    cfg: &ServerConfig,
-    date_cache: &mut DateCache,
-    now_unix: UnixTimestamp,
-    body_scratch: &mut [MaybeUninit<u8>],
-    pending_resp: &mut InlineVec<PendingH2Resp, 4>,
-    out_buf: &mut ByteBuf<'_>,
-    handler: &mut F,
-) -> bool
-where
-    F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
-{
-    let Ok(method) = Method::parse(req_hdrs.method.as_bytes()) else {
-        let _ = h2.send_rst_stream(req_hdrs.stream_id, H2ErrorCode::ProtocolError, out_buf);
-        return true;
-    };
-    let Ok((target, _)) = Uri::parse_http_target(req_hdrs.path.as_str()) else {
-        let _ = h2.send_rst_stream(req_hdrs.stream_id, H2ErrorCode::ProtocolError, out_buf);
-        return true;
-    };
-    let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
-    for (k, v) in req_hdrs.regular_headers.as_slice() {
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::parse(k.as_bytes()),
-            HeaderValue::parse(v.as_bytes()),
-        ) {
-            let _ = hdrs.push(hn, hv);
-        }
-    }
-    let is_head = method == Method::Head;
-
-    let mut resp_b = ResponseBuilder::new(body_scratch);
-    let req = Request {
-        version: Version::Http2,
-        method,
-        target,
-        path: target.path(),
-        query: target.query(),
-        headers: &hdrs,
-        body,
-    };
-    handler(&req, &mut resp_b);
-    finish_h2_response(
-        h2,
-        req_hdrs.stream_id,
-        is_head,
-        cfg,
-        date_cache,
-        now_unix,
-        &resp_b,
-        pending_resp,
-        out_buf,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_h2_response(
-    h2: &mut H2Connection,
-    stream_id: u32,
-    is_head: bool,
-    cfg: &ServerConfig,
-    date_cache: &mut DateCache,
-    now_unix: UnixTimestamp,
-    resp_b: &ResponseBuilder<'_>,
-    pending_resp: &mut InlineVec<PendingH2Resp, 4>,
-    out_buf: &mut ByteBuf<'_>,
-) -> bool {
-    let resp_body = resp_b.body_bytes();
-    let emit_body = !is_head && !resp_b.status().forbids_body();
-    let date_hdr = if cfg.emit_date_header {
-        date_cache.get(now_unix)
-    } else {
-        None
-    };
-    let end_stream = !emit_body || resp_body.is_empty();
-    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
-    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
-    let hdr_res = if let Some(mask) = resp_b.allow_mask
-        && mask.format_allow(&mut allow_buf).is_ok()
-        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
-    {
-        let mut with_allow = resp_b.headers().clone();
-        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
-        h2.send_response_headers(
-            stream_id,
-            resp_b.status(),
-            &with_allow,
-            date_hdr,
-            Some(resp_body.len() as u64),
-            end_stream,
-            out_buf,
-        )
-    } else {
-        h2.send_response_headers(
-            stream_id,
-            resp_b.status(),
-            resp_b.headers(),
-            date_hdr,
-            Some(resp_body.len() as u64),
-            end_stream,
-            out_buf,
-        )
-    };
-    if hdr_res.is_err() {
-        let _ = h2.send_goaway(
-            h2.last_peer_stream_id(),
-            H2ErrorCode::InternalError,
-            out_buf,
-        );
-        return false;
-    }
-    if !end_stream {
-        let sent = h2
-            .send_data(stream_id, resp_body, true, out_buf)
-            .unwrap_or(0);
-        if sent < resp_body.len() {
-            queue_pending_h2_resp(pending_resp, h2, stream_id, resp_body, sent, out_buf);
-        }
-    }
-    true
-}
-
 async fn read_h1_body<'a>(
     ctx: ShardCtx<'a>,
     conn: &TcpConn,
@@ -1658,11 +1778,11 @@ async fn read_h1_body<'a>(
     framing: BodyFraming,
     max_body_bytes: u64,
     timeout: Duration,
-    out: &mut ByteBuf<'_>,
-) -> Result<usize, StatusCode> {
+    out: &mut IoBuf<'a>,
+) -> Result<(), StatusCode> {
     let deadline = Deadline::after(ctx.now(), timeout);
     match framing {
-        BodyFraming::None | BodyFraming::CloseDelimited | BodyFraming::Tunnel => Ok(0),
+        BodyFraming::None | BodyFraming::CloseDelimited | BodyFraming::Tunnel => Ok(()),
         BodyFraming::ContentLength(total) => {
             if total > max_body_bytes || total > (out.remaining() as u64) {
                 return Err(StatusCode::CONTENT_TOO_LARGE);
@@ -1671,13 +1791,12 @@ async fn read_h1_body<'a>(
             while out.len() < target {
                 if !stream.is_empty() {
                     let take = (target - out.len()).min(stream.readable_len());
-                    let _ = out
-                        .put_slice(stream.readable().get(..take).unwrap_or(&[]))
+                    out.put_slice(stream.readable().get(..take).unwrap_or(&[]))
                         .map_err(|_| StatusCode::CONTENT_TOO_LARGE)?;
                     stream.consume(take);
                     continue;
                 }
-                match recv_more(ctx, conn, stream, deadline).await {
+                match ctx.recv_into_stream(conn, stream, deadline).await {
                     Ok(0) => return Err(StatusCode::BAD_REQUEST),
                     Ok(_) => {}
                     Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
@@ -1686,27 +1805,30 @@ async fn read_h1_body<'a>(
                     Err(_) => return Err(StatusCode::BAD_REQUEST),
                 }
             }
-            Ok(out.len())
+            Ok(())
         }
         BodyFraming::Chunked => {
             let mut dec = ChunkedDecoder::new(max_body_bytes);
             loop {
-                match dec.decode(stream.readable(), out) {
+                let step = out.write_with(|bb| dec.decode(stream.readable(), bb));
+                match step {
                     Ok(ChunkStep::Done { consumed }) => {
                         stream.consume(consumed);
-                        return Ok(out.len());
+                        return Ok(());
                     }
                     Ok(ChunkStep::Progress { consumed, .. }) => {
                         stream.consume(consumed);
                     }
-                    Ok(ChunkStep::NeedMore) => match recv_more(ctx, conn, stream, deadline).await {
-                        Ok(0) => return Err(StatusCode::BAD_REQUEST),
-                        Ok(_) => {}
-                        Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
-                            return Err(StatusCode::REQUEST_TIMEOUT);
+                    Ok(ChunkStep::NeedMore) => {
+                        match ctx.recv_into_stream(conn, stream, deadline).await {
+                            Ok(0) => return Err(StatusCode::BAD_REQUEST),
+                            Ok(_) => {}
+                            Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
+                                return Err(StatusCode::REQUEST_TIMEOUT);
+                            }
+                            Err(_) => return Err(StatusCode::BAD_REQUEST),
                         }
-                        Err(_) => return Err(StatusCode::BAD_REQUEST),
-                    },
+                    }
                     Ok(ChunkStep::OutputFull) => return Err(StatusCode::CONTENT_TOO_LARGE),
                     Err(H1Error::BodyTooLarge | H1Error::Capacity) => {
                         return Err(StatusCode::CONTENT_TOO_LARGE);
@@ -1716,109 +1838,4 @@ async fn read_h1_body<'a>(
             }
         }
     }
-}
-
-async fn send_simple_error<'a>(
-    ctx: ShardCtx<'a>,
-    conn: &TcpConn,
-    tx: &mut TxSlot<'a>,
-    state: &mut ConnState,
-    version: Version,
-    status: StatusCode,
-    timeout: Duration,
-) {
-    let encoded_len = {
-        let mut hdr_buf = ByteBuf::from_uninit_slice(&mut state.hdr_encode_scratch);
-        let empty_hdrs = Headers::<1>::new();
-        if encode_response_head(
-            version,
-            status,
-            &empty_hdrs,
-            Some(0),
-            false,
-            false,
-            None,
-            &mut hdr_buf,
-        )
-        .is_ok()
-        {
-            Some(hdr_buf.len())
-        } else {
-            None
-        }
-    };
-    if let Some(n) = encoded_len {
-        #[allow(unsafe_code)]
-        // SAFETY: `hdr_encode_scratch[..n]` was just initialized by `encode_response_head`.
-        let bytes = state
-            .hdr_encode_scratch
-            .get(..n)
-            .map_or(&[][..], |s| unsafe { assume_init_slice(s) });
-        let wdl = Deadline::after(ctx.now(), timeout);
-        let _ = tx.send_slice_all(ctx, conn, bytes, wdl).await;
-    }
-}
-
-/// Zero-copy DMA receive directly into the writable tail of `stream`.
-async fn recv_more<'a>(
-    ctx: ShardCtx<'a>,
-    conn: &TcpConn,
-    stream: &mut StreamBuf<'a>,
-    deadline: Option<Deadline>,
-) -> Result<usize, Errno> {
-    let Some(tail) = stream.take_recv_tail() else {
-        return Err(Errno::ENOBUFS);
-    };
-    let tail_len = tail.capacity();
-    let Ok(tail_u32) = u32::try_from(tail_len) else {
-        stream.restore_buf(tail.into_inner());
-        return Err(Errno::EINVAL);
-    };
-    let sub = Submission::recv(conn, tail_u32, 0, false);
-    let (res, dma) = ctx
-        .submit_io(sub, DmaResource::ReadSlice(tail), deadline)
-        .await;
-    match (res, dma) {
-        (Ok(n), DmaResource::ReadBuf(buf)) => {
-            let added = n as usize;
-            stream.restore_buf(buf);
-            if added > tail_len {
-                return Err(Errno::EIO);
-            }
-            Ok(added)
-        }
-        (Ok(n), DmaResource::ReadSlice(slice_mut)) => {
-            let added = n as usize;
-            if added > tail_len {
-                stream.restore_buf(slice_mut.into_inner());
-                return Err(Errno::EIO);
-            }
-            #[allow(unsafe_code)]
-            // SAFETY: Kernel DMA initialized `added <= tail_len` bytes starting at `slice_mut.offset()`.
-            let buf = unsafe { slice_mut.finish_read(added) };
-            stream.restore_buf(buf);
-            Ok(added)
-        }
-        (Err(e), dma) => {
-            if let Some(buf) = dma.into_io_buf() {
-                stream.restore_buf(buf);
-            }
-            Err(e)
-        }
-        (Ok(_), dma) => {
-            if let Some(buf) = dma.into_io_buf() {
-                stream.restore_buf(buf);
-            }
-            Err(Errno::EIO)
-        }
-    }
-}
-
-/// # Safety
-/// Every byte in `s` must have been initialized prior to calling this function.
-#[inline]
-#[allow(unsafe_code)]
-const unsafe fn assume_init_slice(s: &[MaybeUninit<u8>]) -> &[u8] {
-    // SAFETY: Guaranteed by caller contract.
-    unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), s.len()) }
 }

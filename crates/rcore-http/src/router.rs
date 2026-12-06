@@ -1,7 +1,8 @@
-//! Zero-allocation-per-request compressed radix router (`RadixRouter`).
+//! Zero-allocation-per-request HTTP router (`RadixRouter`).
 //!
-//! Built once at startup into a fixed-capacity array / arena slice:
-//! - Static > `:param` > `*wildcard` segment priority
+//! Built once at startup into fixed-capacity inline storage sorted by lexicographic precedence:
+//! - Per-segment priority: `Static > :param > ExactEnd > *wildcard`
+//! - `O(1)` single-slice comparison fast path for static routes
 //! - Automatic `405 Method Not Allowed` with exact `Allow:` mask
 //! - Automatic `HEAD` fallback to `GET` handlers
 //! - Zero heap allocations on lookup (`RouteParams` stored in `InlineVec`)
@@ -9,7 +10,22 @@
 use rcore_bytes::ByteBuf;
 use rcore_collections::{CapError, InlineVec};
 
-use crate::types::Method;
+use crate::types::{Method, StatusCode};
+
+/// Error returned when registering a route on [`RadixRouter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteError {
+    /// Router reached its compile-time `MAX_ROUTES` capacity.
+    Capacity,
+    /// An overlapping `(method, pattern)` route is already registered.
+    DuplicateRoute,
+    /// A `*wildcard` segment appeared before the final segment of the pattern.
+    MidPathWildcard,
+    /// Pattern exceeded the maximum of 12 path segments.
+    TooManySegments,
+    /// Pattern exceeded `MAX_ROUTE_PARAMS` (`8`) captures.
+    TooManyParams,
+}
 
 /// Bitmask of standard HTTP methods for fast `Allow:` header generation & method dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -111,6 +127,11 @@ impl<'a> RouteParams<'a> {
         }
     }
 
+    #[inline]
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
     #[must_use]
     #[inline]
     pub const fn len(&self) -> usize {
@@ -135,7 +156,18 @@ impl<'a> RouteParams<'a> {
     }
 }
 
-/// Result of routing `(Method, path)` through a [`RadixRouter`].
+/// Compact register-sized routing outcome returned by [`RadixRouter::lookup_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteResult<H> {
+    /// Matched handler (any captures were written into the caller's `RouteParams`).
+    Matched(H),
+    /// Path exists for other HTTP methods (`405 Method Not Allowed` with `Allow:`).
+    MethodNotAllowed { allowed: MethodMask },
+    /// No route matched (`404 Not Found`).
+    NotFound,
+}
+
+/// Result of routing `(Method, path)` through [`RadixRouter::lookup`].
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum RouteMatch<'a, H> {
@@ -154,17 +186,51 @@ enum SegmentKind {
     Wildcard(&'static str),
 }
 
+impl SegmentKind {
+    /// Structural equivalence ignoring capture parameter names (`/:id` == `/:uid`).
+    const fn structurally_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Static(a), Self::Static(b)) => {
+                a.len() == b.len() && bytes_eq(a.as_bytes(), b.as_bytes())
+            }
+            (Self::Param(_), Self::Param(_)) | (Self::Wildcard(_), Self::Wildcard(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        #[allow(clippy::indexing_slicing)]
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RouteEntry<H: Copy> {
     method: MethodMask,
+    trimmed_pattern: &'static str,
+    is_static: bool,
     segments: [SegmentKind; 12],
     seg_len: u8,
-    /// Per-segment lexicographic precedence key (2 bits/segment, MSB = segment 0: Static=3, Param=2, Wildcard=1).
+    /// Per-segment lexicographic precedence key (2 bits/segment, MSB = segment 0:
+    /// Static=3, Param=2, ExactEnd=1, Wildcard=0).
     priority: u32,
     handler: H,
 }
 
 /// Fixed-capacity zero-heap HTTP router supporting static, `:param`, and `*wildcard` routes.
+///
+/// Entries are maintained in strictly descending precedence order so exact matches terminate early,
+/// and static routes execute a single byte-slice comparison without segment splitting.
 #[derive(Debug)]
 pub struct RadixRouter<H: Copy, const MAX_ROUTES: usize = 64> {
     routes: InlineVec<RouteEntry<H>, MAX_ROUTES>,
@@ -189,198 +255,289 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
     /// Registers `(method, pattern, handler)`.
     ///
     /// Pattern syntax: `/static`, `/users/:id`, `/files/*rest` (max 12 segments, max 8 params).
-    /// Rejects mid-path wildcards (`/a/*x/b`), >8 params, and overlapping duplicate patterns.
+    /// Rejects mid-path wildcards (`/a/*x/b`), >8 params, and structurally overlapping duplicates.
     pub fn add(
         &mut self,
         method: MethodMask,
         pattern: &'static str,
         handler: H,
-    ) -> Result<(), CapError> {
+    ) -> Result<(), RouteError> {
         let mut segments = [SegmentKind::Static(""); 12];
         let mut seg_len = 0usize;
         let mut param_count = 0usize;
-        let mut priority = 0u32;
+        // Initialize every 2-bit slot to `1` (`ExactEnd`) so exact paths beat `*wildcard` (`0`).
+        let mut priority = 0x0055_5555u32;
         let mut saw_wildcard = false;
+        let mut is_static = true;
 
         let trimmed = pattern.strip_prefix('/').unwrap_or(pattern);
         if !trimmed.is_empty() {
             for part in trimmed.split('/') {
                 if saw_wildcard {
-                    // Reject segments after `*wildcard` (e.g. `/a/*x/b`).
-                    return Err(CapError);
+                    return Err(RouteError::MidPathWildcard);
                 }
                 let Some(slot) = segments.get_mut(seg_len) else {
-                    return Err(CapError);
+                    return Err(RouteError::TooManySegments);
                 };
                 let shift = (11 - seg_len) * 2;
+                priority &= !(3u32 << shift);
                 if let Some(name) = part.strip_prefix('*') {
                     if !name.is_empty() {
                         param_count += 1;
                     }
                     *slot = SegmentKind::Wildcard(name);
-                    priority |= 1u32 << shift;
                     saw_wildcard = true;
+                    is_static = false;
                 } else if let Some(name) = part.strip_prefix(':') {
                     param_count += 1;
                     *slot = SegmentKind::Param(name);
                     priority |= 2u32 << shift;
+                    is_static = false;
                 } else {
                     *slot = SegmentKind::Static(part);
                     priority |= 3u32 << shift;
                 }
                 if param_count > MAX_ROUTE_PARAMS {
-                    return Err(CapError);
+                    return Err(RouteError::TooManyParams);
                 }
                 seg_len += 1;
             }
         }
 
-        // Reject overlapping duplicate `(method, pattern)` registrations.
+        // Reject structurally overlapping duplicate `(method, pattern)` registrations.
         for existing in self.routes.as_slice() {
             if usize::from(existing.seg_len) == seg_len
-                && existing.segments.get(..seg_len) == segments.get(..seg_len)
                 && (existing.method.0 & method.0) != 0
+                && segments_structurally_eq(&existing.segments, &segments, seg_len)
             {
-                return Err(CapError);
+                return Err(RouteError::DuplicateRoute);
             }
         }
 
         #[allow(clippy::cast_possible_truncation)]
         let entry = RouteEntry {
             method,
+            trimmed_pattern: trimmed,
+            is_static,
             segments,
             seg_len: seg_len as u8,
             priority,
             handler,
         };
+
+        // Insert in descending `priority` order so lookup exits on the first exact match.
+        let insert_pos = self
+            .routes
+            .as_slice()
+            .iter()
+            .position(|e| entry.priority > e.priority)
+            .unwrap_or(self.routes.len());
         self.routes
-            .try_push(entry)
+            .try_insert(insert_pos, entry)
             .map(|_| ())
-            .map_err(|_| CapError)
+            .map_err(|_| RouteError::Capacity)
     }
 
     /// Convenience helper for registering a `GET` route.
-    pub fn get(&mut self, pattern: &'static str, handler: H) -> Result<(), CapError> {
+    pub fn get(&mut self, pattern: &'static str, handler: H) -> Result<(), RouteError> {
         self.add(MethodMask::GET, pattern, handler)
     }
 
     /// Convenience helper for registering a `POST` route.
-    pub fn post(&mut self, pattern: &'static str, handler: H) -> Result<(), CapError> {
+    pub fn post(&mut self, pattern: &'static str, handler: H) -> Result<(), RouteError> {
         self.add(MethodMask::POST, pattern, handler)
     }
 
     /// Convenience helper for registering a `PUT` route.
-    pub fn put(&mut self, pattern: &'static str, handler: H) -> Result<(), CapError> {
+    pub fn put(&mut self, pattern: &'static str, handler: H) -> Result<(), RouteError> {
         self.add(MethodMask::PUT, pattern, handler)
     }
 
     /// Convenience helper for registering a `DELETE` route.
-    pub fn delete(&mut self, pattern: &'static str, handler: H) -> Result<(), CapError> {
+    pub fn delete(&mut self, pattern: &'static str, handler: H) -> Result<(), RouteError> {
         self.add(MethodMask::DELETE, pattern, handler)
     }
 
-    /// Matches `(method, path)` with per-segment `static > :param > *wildcard` precedence.
-    /// Automatically falls back `HEAD` to `GET` if no explicit `HEAD` handler exists.
+    /// Matches `(method, path)` in descending precedence order, writing any captured parameters
+    /// directly into `params` (zero `RouteParams` copy on static matches).
     #[must_use]
-    pub fn lookup<'a>(&self, method: Method<'_>, path: &'a str) -> RouteMatch<'a, H> {
+    pub fn lookup_into<'a>(
+        &self,
+        method: Method<'_>,
+        path: &'a str,
+        params: &mut RouteParams<'a>,
+    ) -> RouteResult<H> {
+        params.clear();
         let req_mask = MethodMask::from_method(method).unwrap_or(MethodMask::EMPTY);
+        let trimmed = path.strip_prefix('/').unwrap_or(path);
         let mut allowed = MethodMask::EMPTY;
-        let mut best: Option<(u32, bool, H, RouteParams<'a>)> = None;
+        let mut head_fallback: Option<(u32, H)> = None;
 
         for entry in self.routes.as_slice() {
-            let Some(params) = match_route(entry, path) else {
-                continue;
-            };
-            allowed = allowed.union(entry.method);
+            // Once a HEAD->GET fallback is found, only routes with equal priority can override it.
+            if let Some((fb_prio, fb_handler)) = head_fallback
+                && entry.priority < fb_prio
+            {
+                return RouteResult::Matched(fb_handler);
+            }
 
-            let exact = !req_mask.is_empty() && entry.method.contains(req_mask);
-            let head_fallback =
-                !exact && req_mask == MethodMask::HEAD && entry.method.contains(MethodMask::GET);
-            if !exact && !head_fallback {
+            let matched = if entry.is_static {
+                trimmed == entry.trimmed_pattern
+            } else {
+                match_segments(entry, trimmed, None)
+            };
+            if !matched {
                 continue;
             }
 
-            let better = match &best {
-                None => true,
-                Some((bp, bexact, _, _)) => {
-                    entry.priority > *bp || (entry.priority == *bp && exact && !*bexact)
+            let exact = !req_mask.is_empty() && entry.method.contains(req_mask);
+            if exact {
+                if !entry.is_static {
+                    params.clear();
+                    let _ = match_segments(entry, trimmed, Some(params));
                 }
-            };
-            if better {
-                best = Some((entry.priority, exact, entry.handler, params));
+                return RouteResult::Matched(entry.handler);
+            }
+
+            if head_fallback.is_none()
+                && req_mask == MethodMask::HEAD
+                && entry.method.contains(MethodMask::GET)
+            {
+                if !entry.is_static {
+                    params.clear();
+                    let _ = match_segments(entry, trimmed, Some(params));
+                }
+                head_fallback = Some((entry.priority, entry.handler));
+            } else {
+                allowed = allowed.union(entry.method);
             }
         }
 
-        if let Some((_, _, handler, params)) = best {
-            RouteMatch::Matched { handler, params }
+        if let Some((_, fb_handler)) = head_fallback {
+            RouteResult::Matched(fb_handler)
         } else if !allowed.is_empty() {
-            RouteMatch::MethodNotAllowed { allowed }
+            RouteResult::MethodNotAllowed { allowed }
         } else {
-            RouteMatch::NotFound
+            RouteResult::NotFound
+        }
+    }
+
+    /// Matches `(method, path)` with per-segment `Static > :param > ExactEnd > *wildcard`
+    /// precedence and automatic `HEAD` -> `GET` fallback.
+    #[must_use]
+    pub fn lookup<'a>(&self, method: Method<'_>, path: &'a str) -> RouteMatch<'a, H> {
+        let mut params = RouteParams::new();
+        match self.lookup_into(method, path, &mut params) {
+            RouteResult::Matched(handler) => RouteMatch::Matched { handler, params },
+            RouteResult::MethodNotAllowed { allowed } => RouteMatch::MethodNotAllowed { allowed },
+            RouteResult::NotFound => RouteMatch::NotFound,
+        }
+    }
+
+    /// Dispatches `req` through this router, invoking `on_match` on hit or automatically writing
+    /// `405 Method Not Allowed` (with `Allow:`) / `404 Not Found` into `res`.
+    #[inline]
+    pub fn dispatch<F>(
+        &self,
+        req: &crate::server::Request<'_>,
+        res: &mut crate::server::ResponseBuilder<'_>,
+        on_match: F,
+    ) where
+        F: FnOnce(
+            H,
+            &RouteParams<'_>,
+            &crate::server::Request<'_>,
+            &mut crate::server::ResponseBuilder<'_>,
+        ),
+    {
+        let mut params = RouteParams::new();
+        match self.lookup_into(req.method, req.path, &mut params) {
+            RouteResult::Matched(handler) => on_match(handler, &params, req, res),
+            RouteResult::MethodNotAllowed { allowed } => res.method_not_allowed(allowed),
+            RouteResult::NotFound => res.text(StatusCode::NOT_FOUND, "not found\n"),
         }
     }
 }
 
-fn match_route<'a, H: Copy>(entry: &RouteEntry<H>, path: &'a str) -> Option<RouteParams<'a>> {
-    let mut params = RouteParams::new();
-    let trimmed = path.strip_prefix('/').unwrap_or(path);
-    let seg_count = usize::from(entry.seg_len);
-
-    if seg_count == 0 {
-        return if trimmed.is_empty() {
-            Some(params)
-        } else {
-            None
+fn segments_structurally_eq(a: &[SegmentKind; 12], b: &[SegmentKind; 12], len: usize) -> bool {
+    for i in 0..len {
+        let (Some(&sa), Some(&sb)) = (a.get(i), b.get(i)) else {
+            return false;
         };
+        if !sa.structurally_eq(sb) {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_segments<'a, H: Copy>(
+    entry: &RouteEntry<H>,
+    trimmed: &'a str,
+    mut params: Option<&mut RouteParams<'a>>,
+) -> bool {
+    let seg_count = usize::from(entry.seg_len);
+    if seg_count == 0 {
+        return trimmed.is_empty();
     }
 
-    let mut rest: Option<&str> = if trimmed.is_empty() {
+    let mut rest: Option<&'a str> = if trimmed.is_empty() {
         None
     } else {
         Some(trimmed)
     };
     for idx in 0..seg_count {
-        let kind = *entry.segments.get(idx)?;
+        let Some(&kind) = entry.segments.get(idx) else {
+            return false;
+        };
         match kind {
             SegmentKind::Wildcard(name) => {
-                let tail = rest.unwrap_or("");
-                if !name.is_empty() {
-                    let _ = params.items.try_push((name, tail));
+                if let Some(p) = params.as_deref_mut()
+                    && !name.is_empty()
+                {
+                    let _ = p.items.try_push((name, rest.unwrap_or("")));
                 }
-                return Some(params);
+                return true;
             }
             SegmentKind::Static(lit) => {
-                let cur = rest?;
+                let Some(cur) = rest else {
+                    return false;
+                };
                 let (seg, next_rest) = split_next_segment(cur);
                 if seg != lit {
-                    return None;
+                    return false;
                 }
                 rest = next_rest;
             }
             SegmentKind::Param(name) => {
-                let cur = rest?;
+                let Some(cur) = rest else {
+                    return false;
+                };
                 let (seg, next_rest) = split_next_segment(cur);
                 if seg.is_empty() {
-                    return None;
+                    return false;
                 }
-                let _ = params.items.try_push((name, seg));
+                if let Some(p) = params.as_deref_mut() {
+                    let _ = p.items.try_push((name, seg));
+                }
                 rest = next_rest;
             }
         }
     }
 
-    if rest.is_none() { Some(params) } else { None }
+    rest.is_none()
 }
 
 #[inline]
 fn split_next_segment(s: &str) -> (&str, Option<&str>) {
-    s.as_bytes()
-        .iter()
-        .position(|&b| b == b'/')
-        .map_or((s, None), |slash| {
-            (
-                s.get(..slash).unwrap_or(""),
-                Some(s.get(slash + 1..).unwrap_or("")),
-            )
-        })
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    #[allow(clippy::indexing_slicing)]
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            return (s.get(..i).unwrap_or(""), Some(s.get(i + 1..).unwrap_or("")));
+        }
+        i += 1;
+    }
+    (s, None)
 }

@@ -929,6 +929,27 @@ impl<'pool> IoBuf<'pool> {
         unsafe { slice::from_raw_parts_mut(p.cast::<MaybeUninit<u8>>(), rem) }
     }
 
+    /// Appends bytes directly into spare DMA capacity via [`rcore_bytes::ByteBuf`] without copying.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn write_with<R, F>(&mut self, f: F) -> R
+    where
+        F: FnOnce(&mut rcore_bytes::ByteBuf<'_>) -> R,
+    {
+        let start = self.len();
+        let (res, written) = {
+            let mut bb = rcore_bytes::ByteBuf::from_uninit_slice(self.spare_capacity_mut());
+            let r = f(&mut bb);
+            let w = bb.into_slice().len();
+            (r, w)
+        };
+        // SAFETY: `ByteBuf` initialized `written <= self.remaining()` bytes starting at `start`.
+        unsafe {
+            self.set_init_len(start + written);
+        }
+        res
+    }
+
     /// Resets initialized length to `0` in `O(1)`.
     #[inline]
     pub const fn clear(&mut self) {
