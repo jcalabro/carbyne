@@ -1,4 +1,6 @@
-use core::cell::{RefCell, UnsafeCell};
+#![forbid(unsafe_code)]
+
+use core::cell::{RefCell, RefMut};
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -51,7 +53,7 @@ struct MutexMeta<'a> {
 pub struct LocalMutex<'a, T> {
     id: u64,
     meta: &'a RefCell<MutexMeta<'a>>,
-    data: &'a UnsafeCell<T>,
+    data: &'a RefCell<T>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -95,7 +97,7 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
             let _ = probe.alloc_with(cap as usize, |_| None::<SlotKey>)?;
             let _ = SlotMap::<MutexWaiter<'a>>::new_in(&mut probe, cap)?;
             let _ = probe.alloc_uninit::<RefCell<MutexMeta<'a>>>(1)?;
-            let _ = probe.alloc_uninit::<UnsafeCell<T>>(1)?;
+            let _ = probe.alloc_uninit::<RefCell<T>>(1)?;
         }
 
         let keys_by_slot = arena.alloc_with(cap as usize, |_| None)?;
@@ -108,7 +110,7 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
             keys_by_slot,
             waiters,
         }))?;
-        let data = arena.alloc_val(UnsafeCell::new(value))?;
+        let data = arena.alloc_val(RefCell::new(value))?;
 
         Ok(Self {
             id,
@@ -143,11 +145,12 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
         if m.locked || m.head.is_some() {
             return None;
         }
+        let guard = self.data.try_borrow_mut().ok()?;
         m.locked = true;
         m.owner_task_raw = 0;
         Some(LocalMutexGuard {
-            mutex: self,
-            active: true,
+            guard,
+            _unlock: UnlockOnDrop { mutex: self },
             _not_send: PhantomData,
         })
     }
@@ -263,10 +266,23 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
     }
 }
 
-/// RAII guard providing exclusive `&mut T` access to a [`LocalMutex`].
-pub struct LocalMutexGuard<'a, T> {
+struct UnlockOnDrop<'a, T> {
     mutex: LocalMutex<'a, T>,
-    active: bool,
+}
+
+impl<T> Drop for UnlockOnDrop<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.mutex.unlock_or_pass();
+    }
+}
+
+/// RAII guard providing exclusive `&mut T` access to a [`LocalMutex`].
+///
+/// Field drop order guarantees `guard` releases the `RefCell` borrow before `_unlock` hands off the lock.
+pub struct LocalMutexGuard<'a, T> {
+    guard: RefMut<'a, T>,
+    _unlock: UnlockOnDrop<'a, T>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -280,29 +296,15 @@ impl<T> Deref for LocalMutexGuard<'_, T> {
     type Target = T;
 
     #[inline]
-    #[allow(unsafe_code)]
     fn deref(&self) -> &T {
-        // SAFETY: `LocalMutexGuard` holds the exclusive lock on `self.mutex.data`.
-        unsafe { &*self.mutex.data.get() }
+        &self.guard
     }
 }
 
 impl<T> DerefMut for LocalMutexGuard<'_, T> {
     #[inline]
-    #[allow(unsafe_code)]
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: `LocalMutexGuard` holds the exclusive lock on `self.mutex.data`.
-        unsafe { &mut *self.mutex.data.get() }
-    }
-}
-
-impl<T> Drop for LocalMutexGuard<'_, T> {
-    #[inline]
-    fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            self.mutex.unlock_or_pass();
-        }
+        &mut self.guard
     }
 }
 
@@ -366,9 +368,13 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                     self.ctx.cancel_timer(tok);
                 }
                 let _ = self.ctx.consume_coop_budget();
+                let Ok(guard) = self.mutex.data.try_borrow_mut() else {
+                    self.mutex.unlock_or_pass();
+                    return Some(Poll::Ready(Err(Errno::EBUSY)));
+                };
                 Some(Poll::Ready(Ok(LocalMutexGuard {
-                    mutex: self.mutex,
-                    active: true,
+                    guard,
+                    _unlock: UnlockOnDrop { mutex: self.mutex },
                     _not_send: PhantomData,
                 })))
             }
@@ -427,12 +433,16 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                     }
                     return Poll::Pending;
                 }
+                let Ok(guard) = self.mutex.data.try_borrow_mut() else {
+                    self.done = true;
+                    return Poll::Ready(Err(Errno::EBUSY));
+                };
                 m.locked = true;
                 m.owner_task_raw = cur_raw;
                 self.done = true;
                 return Poll::Ready(Ok(LocalMutexGuard {
-                    mutex: self.mutex,
-                    active: true,
+                    guard,
+                    _unlock: UnlockOnDrop { mutex: self.mutex },
                     _not_send: PhantomData,
                 }));
             }

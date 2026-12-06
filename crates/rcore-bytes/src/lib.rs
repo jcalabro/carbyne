@@ -50,7 +50,6 @@ impl<'a> ArenaBytesExt<'a> for rcore_alloc::Arena<'a> {
 
 /// Safely writes an exact `frame_len` payload into contiguous spare space of `ring` via [`ByteBuf`].
 #[inline]
-#[allow(unsafe_code)]
 pub fn try_write_ring_contiguous<F>(
     ring: &mut rcore_collections::RingBuf<'_, u8>,
     frame_len: usize,
@@ -59,13 +58,9 @@ pub fn try_write_ring_contiguous<F>(
 where
     F: FnOnce(&mut ByteBuf<'_>),
 {
-    // SAFETY: `ByteBuf` initializes every byte in `0..buf.len()`, so returning `buf.into_slice().len()`
-    // guarantees all `frame_len` bytes of `target` are initialized whenever `written == frame_len`.
-    unsafe {
-        ring.try_write_contiguous_uninit(frame_len, |target| {
-            let mut buf = ByteBuf::from_uninit_slice(target);
-            f(&mut buf);
-            buf.into_slice().len()
-        })
-    }
+    ring.try_write_contiguous_init(frame_len, |target| {
+        let mut buf = ByteBuf::from_uninit_slice(target);
+        f(&mut buf);
+        buf.into_slice()
+    })
 }

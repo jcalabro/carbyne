@@ -4,8 +4,10 @@
 use core::fmt;
 
 #[cfg(not(miri))]
-use super::arch;
+use super::arch::{self, Arg};
 use crate::{Errno, Fd, ShardId};
+#[cfg(not(miri))]
+use core::ffi::CStr;
 
 /// Maximum OS CPU IDs tracked in a [`CpuSet`] (`1024` bits = `128` bytes, matching `CPU_SETSIZE`).
 pub const MAX_CPUS: usize = 1024;
@@ -204,7 +206,12 @@ pub fn get_thread_affinity() -> Result<CpuSet, Errno> {
         let mut set = CpuSet::empty();
         // SAFETY: `set` is a writable 128-byte, 8-byte aligned `cpu_set_t` buffer.
         let ret = unsafe {
-            arch::syscall_sched_getaffinity(0, size_of::<CpuSet>(), (&raw mut set).cast::<u8>())
+            arch::syscall3(
+                arch::SYS_SCHED_GETAFFINITY,
+                Arg::int(0),
+                Arg::int(size_of::<CpuSet>()),
+                Arg::mut_ptr(&raw mut set),
+            )
         };
         match super::decode(ret) {
             Ok(_) => Ok(set),
@@ -216,10 +223,11 @@ pub fn get_thread_affinity() -> Result<CpuSet, Errno> {
                 let mut wide = WideCpuSet([0u64; 128]);
                 // SAFETY: `wide` is a writable 1024-byte, 8-byte aligned buffer on stack.
                 let wide_ret = unsafe {
-                    arch::syscall_sched_getaffinity(
-                        0,
-                        size_of::<WideCpuSet>(),
-                        (&raw mut wide).cast::<u8>(),
+                    arch::syscall3(
+                        arch::SYS_SCHED_GETAFFINITY,
+                        Arg::int(0),
+                        Arg::int(size_of::<WideCpuSet>()),
+                        Arg::mut_ptr(&raw mut wide),
                     )
                 };
                 let _ = super::decode(wide_ret)?;
@@ -251,7 +259,12 @@ pub fn set_thread_affinity(mask: &CpuSet) -> Result<(), Errno> {
     {
         // SAFETY: `mask` is a readable 128-byte, 8-byte aligned `cpu_set_t` buffer.
         let ret = unsafe {
-            arch::syscall_sched_setaffinity(0, size_of::<CpuSet>(), (&raw const *mask).cast::<u8>())
+            arch::syscall3_ro(
+                arch::SYS_SCHED_SETAFFINITY,
+                Arg::int(0),
+                Arg::int(size_of::<CpuSet>()),
+                Arg::ptr(&raw const *mask),
+            )
         };
         let _ = super::decode(ret)?;
         Ok(())
@@ -997,33 +1010,15 @@ impl SmallPath {
         self.push_bytes(tmp.get(pos..).unwrap_or(b"0"))
     }
 
-    const fn as_c_ptr(&self) -> *const u8 {
-        self.buf.as_ptr()
+    fn as_cstr(&self) -> Option<&CStr> {
+        let bytes = self.buf.get(..=self.len)?;
+        CStr::from_bytes_with_nul(bytes).ok()
     }
 }
 
 #[cfg(not(miri))]
-#[allow(
-    unsafe_code,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap
-)]
-fn read_sysfs_c_path(c_path: *const u8, out: &mut [u8]) -> Option<usize> {
-    let how = super::RawOpenHow {
-        flags: super::O_CLOEXEC as u64,
-        mode: 0,
-        resolve: 0,
-    };
-    // SAFETY: `c_path` is NUL-terminated and `how` is a valid 24-byte `open_how`.
-    let fd = unsafe {
-        super::openat2_raw(
-            super::AT_FDCWD_RAW,
-            c_path,
-            (&raw const how).cast::<u8>(),
-            size_of::<super::RawOpenHow>(),
-        )
-    }
-    .ok()?;
+fn read_sysfs_c_path(c_path: &CStr, out: &mut [u8]) -> Option<usize> {
+    let fd = super::openat2_raw(super::AT_FDCWD_RAW, c_path, super::O_CLOEXEC as u64, 0, 0).ok()?;
     let n_res = super::read_fd(fd, out);
     let _ = super::close_fd(fd);
     n_res.ok()
@@ -1036,7 +1031,7 @@ fn read_sysfs_cpuset(path_no_nul: &[u8]) -> Option<CpuSet> {
         return None;
     }
     let mut buf = [0u8; 4096];
-    let n = read_sysfs_c_path(sp.as_c_ptr(), &mut buf)?;
+    let n = read_sysfs_c_path(sp.as_cstr()?, &mut buf)?;
     if n >= buf.len() {
         return None;
     }
@@ -1053,7 +1048,7 @@ fn read_cpu_attr_u64(cpu_id: u16, suffix: &[u8]) -> Option<u64> {
         return None;
     }
     let mut buf = [0u8; 64];
-    let n = read_sysfs_c_path(sp.as_c_ptr(), &mut buf)?;
+    let n = read_sysfs_c_path(sp.as_cstr()?, &mut buf)?;
     if n >= buf.len() {
         return None;
     }
@@ -1070,7 +1065,7 @@ fn read_cpu_attr_cpuset(cpu_id: u16, suffix: &[u8]) -> Option<CpuSet> {
         return None;
     }
     let mut buf = [0u8; 4096];
-    let n = read_sysfs_c_path(sp.as_c_ptr(), &mut buf)?;
+    let n = read_sysfs_c_path(sp.as_cstr()?, &mut buf)?;
     if n >= buf.len() {
         return None;
     }
@@ -1092,7 +1087,7 @@ fn probe_numa_cpu_table() -> [u16; MAX_CPUS] {
             continue;
         }
         let mut buf = [0u8; 4096];
-        let Some(n) = read_sysfs_c_path(sp.as_c_ptr(), &mut buf) else {
+        let Some(n) = sp.as_cstr().and_then(|p| read_sysfs_c_path(p, &mut buf)) else {
             continue;
         };
         if n >= buf.len() {
@@ -1279,12 +1274,13 @@ pub fn attach_reuseport_cbpf(fd: Fd, steer: ReusePortSteer) -> Result<(), Errno>
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
         // SAFETY: `prog` and `insns` live on stack for the duration of `setsockopt`.
         let ret = unsafe {
-            arch::syscall_setsockopt(
-                raw_fd,
-                SOL_SOCKET,
-                SO_ATTACH_REUSEPORT_CBPF,
-                (&raw const prog).cast::<u8>(),
-                size_of::<SockFprog>(),
+            arch::syscall5_ro(
+                arch::SYS_SETSOCKOPT,
+                Arg::int(raw_fd),
+                Arg::int(SOL_SOCKET),
+                Arg::int(SO_ATTACH_REUSEPORT_CBPF),
+                Arg::ptr(&raw const prog),
+                Arg::int(size_of::<SockFprog>()),
             )
         };
         let _ = super::decode(ret)?;

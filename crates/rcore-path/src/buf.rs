@@ -236,7 +236,6 @@ impl<'a> PathBuf<'a> {
         self.normalize_impl(src, true)
     }
 
-    #[allow(unsafe_code)]
     fn normalize_impl(&mut self, src: PathSlice<'_>, confine: bool) -> Result<(), PathError> {
         const STACK_NORM_MAX: usize = 512;
 
@@ -322,10 +321,7 @@ impl<'a> PathBuf<'a> {
             let new_len = rem_out.len().wrapping_sub(seg_len);
             let (before, dst_seg) = rem_out.split_at_mut(new_len);
             rem_out = before;
-            let dst_ptr = dst_seg.as_mut_ptr().cast::<u8>();
-            let src_ptr = seg.as_ptr();
-            // SAFETY: `dst_seg` (`seg_len` bytes in `tmp`) and `seg` are valid and disjoint.
-            let _ = unsafe { rcore_sys::mem::copy_nonoverlapping_bytes(dst_ptr, src_ptr, seg_len) };
+            let _ = rcore_sys::mem::copy_bytes_to_uninit(dst_seg, seg);
             wrote_any = true;
         }
 
@@ -364,19 +360,11 @@ impl<'a> PathBuf<'a> {
             return Err(PathError::CapacityExceeded);
         }
 
-        let total_with_nul = final_len.wrapping_add(1);
         self.inner.clear();
-        let dst_ptr = self.inner.spare_capacity_mut().as_mut_ptr().cast::<u8>();
         let (_, init_slice) = tmp.split_at(start_idx);
-        let src_ptr = init_slice.as_ptr().cast::<u8>();
-        // SAFETY: `tmp[start_idx..=512]` (`total_with_nul` bytes) was fully initialized above,
-        // and `self.inner` has `>= total_with_nul` writable spare bytes disjoint from `tmp`.
-        let _ =
-            unsafe { rcore_sys::mem::copy_nonoverlapping_bytes(dst_ptr, src_ptr, total_with_nul) };
-        // SAFETY: `0..total_with_nul` was initialized by `copy_nonoverlapping_bytes`.
-        unsafe {
-            self.inner.set_len(total_with_nul);
-        }
+        // SAFETY: `tmp[start_idx..=512]` was fully initialized above.
+        let init_bytes = unsafe { init_slice.assume_init_ref() };
+        let _ = self.inner.put_slice(init_bytes);
         Ok(())
     }
 
@@ -452,7 +440,6 @@ impl<'a> PathBuf<'a> {
     }
 }
 
-#[allow(unsafe_code)]
 fn write_normalized_backward(
     dst: &mut [MaybeUninit<u8>],
     src: PathSlice<'_>,
@@ -480,14 +467,7 @@ fn write_normalized_backward(
                     let new_len = rem.len().wrapping_sub(seg_len);
                     let (before, dst_seg) = rem.split_at_mut(new_len);
                     rem = before;
-                    if seg_len > 0 {
-                        let dst_ptr = dst_seg.as_mut_ptr().cast::<u8>();
-                        let src_ptr = seg_bytes.as_ptr();
-                        // SAFETY: `dst_seg` and `seg_bytes` are disjoint valid `seg_len`-byte slices.
-                        let _ = unsafe {
-                            rcore_sys::mem::copy_nonoverlapping_bytes(dst_ptr, src_ptr, seg_len)
-                        };
-                    }
+                    let _ = rcore_sys::mem::copy_bytes_to_uninit(dst_seg, seg_bytes);
                     if let [before_sep @ .., sep] = rem {
                         let _ = sep.write(b'/');
                         rem = before_sep;

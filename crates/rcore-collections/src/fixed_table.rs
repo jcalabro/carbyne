@@ -3,11 +3,10 @@ use core::fmt;
 use core::hash::{BuildHasher, Hash, Hasher};
 use core::iter::FusedIterator;
 use core::mem::{self, MaybeUninit};
-use core::ptr;
 
 use rcore_alloc::{Align, AllocError, Arena};
 
-use super::FullError;
+use super::{FullError, uninit_buf};
 
 const MAX_ALLOC_BYTES: usize = isize::MAX as usize;
 const GROUP_WIDTH: usize = 16;
@@ -32,22 +31,6 @@ const fn folded_mul(a: u64, b: u64) -> u64 {
     let lo = prod as u64;
     let hi = (prod >> 64) as u64;
     lo ^ hi
-}
-
-#[inline]
-#[allow(unsafe_code)]
-const unsafe fn read_le_u32(ptr: *const u8) -> u64 {
-    let arr_ptr = ptr.cast::<[u8; 4]>();
-    // SAFETY: Caller guarantees `ptr` is valid for 4 readable bytes (`[u8; 4]` has align 1).
-    u32::from_le_bytes(unsafe { ptr::read(arr_ptr) }) as u64
-}
-
-#[inline]
-#[allow(unsafe_code)]
-const unsafe fn read_le_u64(ptr: *const u8) -> u64 {
-    let arr_ptr = ptr.cast::<[u8; 8]>();
-    // SAFETY: Caller guarantees `ptr` is valid for 8 readable bytes (`[u8; 8]` has align 1).
-    u64::from_le_bytes(unsafe { ptr::read(arr_ptr) })
 }
 
 /// Deterministic, explicitly seeded 64-bit hasher (no `Default` implementation).
@@ -81,42 +64,53 @@ impl Hasher for FastHasher {
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     fn write(&mut self, bytes: &[u8]) {
         let len = bytes.len();
-        let p = bytes.as_ptr();
 
         if len <= 16 {
             let (a, b) = if len >= 9 {
-                // SAFETY: `9 <= len <= 16`, so `[0..8]` is readable.
-                let lo = unsafe { read_le_u64(p) };
-                // SAFETY: `len - 8 < len`.
-                let hi_ptr = unsafe { p.add(len.wrapping_sub(8)) };
-                // SAFETY: `hi_ptr` has 8 readable bytes.
-                let hi = unsafe { read_le_u64(hi_ptr) };
+                let lo = bytes
+                    .first_chunk::<8>()
+                    .copied()
+                    .map_or(0, u64::from_le_bytes);
+                let hi = bytes
+                    .last_chunk::<8>()
+                    .copied()
+                    .map_or(0, u64::from_le_bytes);
                 (lo, hi)
             } else if len >= 4 {
-                // SAFETY: `4 <= len <= 8`, so `[0..4]` is readable.
-                let lo = unsafe { read_le_u32(p) };
-                // SAFETY: `len - 4 < len`.
-                let hi_ptr = unsafe { p.add(len.wrapping_sub(4)) };
-                // SAFETY: `hi_ptr` has 4 readable bytes.
-                let hi = unsafe { read_le_u32(hi_ptr) };
+                let lo = u64::from(
+                    bytes
+                        .first_chunk::<4>()
+                        .copied()
+                        .map_or(0, u32::from_le_bytes),
+                );
+                let hi = u64::from(
+                    bytes
+                        .last_chunk::<4>()
+                        .copied()
+                        .map_or(0, u32::from_le_bytes),
+                );
                 ((lo << 32) | hi, 0)
-            } else if len > 0 {
-                // SAFETY: `1 <= len <= 3`, so `p` is readable.
-                let b0 = u64::from(unsafe { *p });
-                // SAFETY: `(len >> 1) < len`.
-                let p1 = unsafe { p.add(len >> 1) };
-                // SAFETY: `p1` is readable.
-                let b1 = u64::from(unsafe { *p1 });
-                // SAFETY: `(len - 1) < len`.
-                let p2 = unsafe { p.add(len.wrapping_sub(1)) };
-                // SAFETY: `p2` is readable.
-                let b2 = u64::from(unsafe { *p2 });
-                ((b0 << 16) | (b1 << 8) | b2, 0)
             } else {
-                (0, 0)
+                match bytes {
+                    [b0] => {
+                        let b0 = u64::from(*b0);
+                        ((b0 << 16) | (b0 << 8) | b0, 0)
+                    }
+                    [b0, b1] => {
+                        let b0 = u64::from(*b0);
+                        let b1 = u64::from(*b1);
+                        ((b0 << 16) | (b1 << 8) | b1, 0)
+                    }
+                    [b0, b1, b2] => {
+                        let b0 = u64::from(*b0);
+                        let b1 = u64::from(*b1);
+                        let b2 = u64::from(*b2);
+                        ((b0 << 16) | (b1 << 8) | b2, 0)
+                    }
+                    _ => (0, 0),
+                }
             };
 
             let s = self
@@ -131,30 +125,24 @@ impl Hasher for FastHasher {
             .state
             .wrapping_add(Self::K1)
             .wrapping_add((len as u64).wrapping_mul(Self::K3));
-        let mut cur = p;
-        let mut rem = len;
-        while rem > 16 {
-            // SAFETY: `rem > 16` readable bytes remain starting at `cur`.
-            let a = unsafe { read_le_u64(cur) };
-            // SAFETY: `cur + 8` is in bounds of `bytes`.
-            let cur_hi = unsafe { cur.add(8) };
-            // SAFETY: `cur_hi[..8]` is within `bytes`.
-            let b = unsafe { read_le_u64(cur_hi) };
-            acc = folded_mul(acc ^ a, Self::K2 ^ b) ^ Self::K3;
-            // SAFETY: `cur + 16` is in bounds of `bytes`.
-            cur = unsafe { cur.add(16) };
-            rem = rem.wrapping_sub(16);
+        if let Some(prefix) = bytes.get(..len.wrapping_sub(1)) {
+            let (chunks, _) = prefix.as_chunks::<16>();
+            for chunk in chunks {
+                if let [lo_b, hi_b] = chunk.as_chunks::<8>().0 {
+                    let a = u64::from_le_bytes(*lo_b);
+                    let b = u64::from_le_bytes(*hi_b);
+                    acc = folded_mul(acc ^ a, Self::K2 ^ b) ^ Self::K3;
+                }
+            }
         }
 
-        // SAFETY: `len > 16`, so `len - 16` is in bounds.
-        let tail_lo_ptr = unsafe { p.add(len.wrapping_sub(16)) };
-        // SAFETY: `[len-16..len-8]` is readable.
-        let tail_lo = unsafe { read_le_u64(tail_lo_ptr) };
-        // SAFETY: `len - 8` is in bounds.
-        let tail_hi_ptr = unsafe { p.add(len.wrapping_sub(8)) };
-        // SAFETY: `[len-8..len]` is readable.
-        let tail_hi = unsafe { read_le_u64(tail_hi_ptr) };
-        self.state = acc ^ folded_mul(acc ^ tail_lo, Self::K3 ^ tail_hi);
+        if let Some(tail) = bytes.last_chunk::<16>()
+            && let [lo_b, hi_b] = tail.as_chunks::<8>().0
+        {
+            let tail_lo = u64::from_le_bytes(*lo_b);
+            let tail_hi = u64::from_le_bytes(*hi_b);
+            self.state = acc ^ folded_mul(acc ^ tail_lo, Self::K3 ^ tail_hi);
+        }
     }
 
     #[inline]
@@ -255,7 +243,7 @@ impl BuildHasher for FastBuildHasher {
 // 16-Byte SIMD Group Probing (SSE2 on x86_64, AdvSIMD on AArch64, SWAR/scalar fallback)
 // -----------------------------------------------------------------------------
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
 mod group {
     use core::arch::x86_64::{
         __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
@@ -318,47 +306,62 @@ mod group {
         }
     }
 
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    fn match_byte_sse2(v: __m128i, byte: u8) -> BitMask {
+        let splat = _mm_set1_epi8(byte.cast_signed());
+        let cmp = _mm_cmpeq_epi8(v, splat);
+        BitMask(_mm_movemask_epi8(cmp) as u16)
+    }
+
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    fn match_empty_sse2(v: __m128i) -> BitMask {
+        let zero = _mm_setzero_si128();
+        let cmp = _mm_cmpeq_epi8(v, zero);
+        BitMask(_mm_movemask_epi8(cmp) as u16)
+    }
+
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    fn match_empty_or_deleted_sse2(v: __m128i) -> BitMask {
+        // Occupied bytes have MSB = 1; empty (0x00) and tombstone (0x01) have MSB = 0.
+        let occupied = _mm_movemask_epi8(v) as u16;
+        BitMask(!occupied)
+    }
+
     impl Group {
         /// # Safety
         /// `ptr` must be valid for an unaligned 16-byte read.
         #[inline]
         #[allow(unsafe_code)]
-        pub(super) unsafe fn load_unaligned(ptr: *const u8) -> Self {
-            // SAFETY: Caller guarantees `ptr` is valid for 16 readable bytes.
+        pub(super) unsafe fn load_ptr(ptr: *const u8) -> Self {
+            // SAFETY: Caller guarantees `ptr` is valid for an unaligned 16-byte read.
             Self(unsafe { _mm_loadu_si128(ptr.cast()) })
         }
 
         #[inline]
-        #[allow(unsafe_code, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        #[allow(unsafe_code)]
         pub(super) fn match_byte(self, byte: u8) -> BitMask {
-            // SAFETY: Baseline `x86_64` supports SSE2.
-            let splat = unsafe { _mm_set1_epi8(byte.cast_signed()) };
-            // SAFETY: Pure SSE2 register op.
-            let cmp = unsafe { _mm_cmpeq_epi8(self.0, splat) };
-            // SAFETY: Pure SSE2 register op.
-            let mask = unsafe { _mm_movemask_epi8(cmp) };
-            BitMask(mask as u16)
+            // SAFETY: Module is gated on `target_feature = "sse2"`.
+            unsafe { match_byte_sse2(self.0, byte) }
         }
 
         #[inline]
-        #[allow(unsafe_code, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        #[allow(unsafe_code)]
         pub(super) fn match_empty(self) -> BitMask {
-            // SAFETY: Baseline `x86_64` supports SSE2.
-            let zero = unsafe { _mm_setzero_si128() };
-            // SAFETY: Pure SSE2 register op.
-            let cmp = unsafe { _mm_cmpeq_epi8(self.0, zero) };
-            // SAFETY: Pure SSE2 register op.
-            let mask = unsafe { _mm_movemask_epi8(cmp) };
-            BitMask(mask as u16)
+            // SAFETY: Module is gated on `target_feature = "sse2"`.
+            unsafe { match_empty_sse2(self.0) }
         }
 
         #[inline]
-        #[allow(unsafe_code, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        #[allow(unsafe_code)]
         pub(super) fn match_empty_or_deleted(self) -> BitMask {
-            // Occupied bytes have MSB = 1; empty (0x00) and tombstone (0x01) have MSB = 0.
-            // SAFETY: Pure SSE2 register op.
-            let occupied = unsafe { _mm_movemask_epi8(self.0) } as u16;
-            BitMask(!occupied)
+            // SAFETY: Module is gated on `target_feature = "sse2"`.
+            unsafe { match_empty_or_deleted_sse2(self.0) }
         }
     }
 }
@@ -419,18 +422,38 @@ mod group {
         }
     }
 
+    #[target_feature(enable = "neon")]
     #[inline]
-    #[allow(unsafe_code)]
     fn narrow_mask(cmp: uint8x16_t) -> BitMask {
-        // SAFETY: Pure AdvSIMD register op.
-        let cmp_u16 = unsafe { vreinterpretq_u16_u8(cmp) };
-        // SAFETY: Pure AdvSIMD register op.
-        let narrow = unsafe { vshrn_n_u16(cmp_u16, 4) };
-        // SAFETY: Pure AdvSIMD register op.
-        let u64_vec = unsafe { vreinterpret_u64_u8(narrow) };
-        // SAFETY: Pure AdvSIMD register op.
-        let bits = unsafe { vget_lane_u64(u64_vec, 0) };
+        let cmp_u16 = vreinterpretq_u16_u8(cmp);
+        let narrow = vshrn_n_u16::<4>(cmp_u16);
+        let u64_vec = vreinterpret_u64_u8(narrow);
+        let bits = vget_lane_u64::<0>(u64_vec);
         BitMask(bits & BITMASK_MASK)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn match_byte_neon(v: uint8x16_t, byte: u8) -> BitMask {
+        let splat = vdupq_n_u8(byte);
+        let cmp = vceqq_u8(v, splat);
+        narrow_mask(cmp)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn match_empty_neon(v: uint8x16_t) -> BitMask {
+        let cmp = vceqzq_u8(v);
+        narrow_mask(cmp)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn match_empty_or_deleted_neon(v: uint8x16_t) -> BitMask {
+        // Empty (`0x00`) and tombstone (`0x01`) have MSB = 0 (`>= 0` as `i8`).
+        let signed = vreinterpretq_s8_u8(v);
+        let avail_cmp = vcgezq_s8(signed);
+        narrow_mask(avail_cmp)
     }
 
     impl Group {
@@ -438,49 +461,39 @@ mod group {
         /// `ptr` must be valid for an unaligned 16-byte read.
         #[inline]
         #[allow(unsafe_code)]
-        pub(super) unsafe fn load_unaligned(ptr: *const u8) -> Self {
-            // SAFETY: Caller guarantees `ptr` is valid for 16 readable bytes.
+        pub(super) unsafe fn load_ptr(ptr: *const u8) -> Self {
+            // SAFETY: Caller guarantees `ptr` is valid for an unaligned 16-byte read.
             Self(unsafe { vld1q_u8(ptr) })
         }
 
         #[inline]
         #[allow(unsafe_code)]
         pub(super) fn match_byte(self, byte: u8) -> BitMask {
-            // SAFETY: Pure AdvSIMD register op.
-            let splat = unsafe { vdupq_n_u8(byte) };
-            // SAFETY: Pure AdvSIMD register op.
-            let cmp = unsafe { vceqq_u8(self.0, splat) };
-            narrow_mask(cmp)
+            // SAFETY: Module is gated on `target_feature = "neon"`.
+            unsafe { match_byte_neon(self.0, byte) }
         }
 
         #[inline]
         #[allow(unsafe_code)]
         pub(super) fn match_empty(self) -> BitMask {
-            // SAFETY: Pure AdvSIMD register op.
-            let cmp = unsafe { vceqzq_u8(self.0) };
-            narrow_mask(cmp)
+            // SAFETY: Module is gated on `target_feature = "neon"`.
+            unsafe { match_empty_neon(self.0) }
         }
 
         #[inline]
         #[allow(unsafe_code)]
         pub(super) fn match_empty_or_deleted(self) -> BitMask {
-            // Empty (`0x00`) and tombstone (`0x01`) have MSB = 0 (`>= 0` as `i8`).
-            // SAFETY: Pure AdvSIMD register op.
-            let signed = unsafe { vreinterpretq_s8_u8(self.0) };
-            // SAFETY: Pure AdvSIMD register op.
-            let avail_cmp = unsafe { vcgezq_s8(signed) };
-            narrow_mask(avail_cmp)
+            // SAFETY: Module is gated on `target_feature = "neon"`.
+            unsafe { match_empty_or_deleted_neon(self.0) }
         }
     }
 }
 
 #[cfg(not(any(
-    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "x86_64", target_feature = "sse2", not(miri)),
     all(target_arch = "aarch64", target_feature = "neon", not(miri)),
 )))]
 mod group {
-    use core::ptr;
-
     #[derive(Clone, Copy)]
     pub(super) struct Group([u8; 16]);
 
@@ -542,13 +555,9 @@ mod group {
         /// `ptr` must be valid for an unaligned 16-byte read.
         #[inline]
         #[allow(unsafe_code)]
-        pub(super) unsafe fn load_unaligned(ptr: *const u8) -> Self {
-            let mut bytes = [0u8; 16];
-            // SAFETY: Caller guarantees `ptr` is valid for 16 readable bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), 16);
-            }
-            Self(bytes)
+        pub(super) unsafe fn load_ptr(ptr: *const u8) -> Self {
+            // SAFETY: Caller guarantees `ptr` is valid for an unaligned 16-byte read.
+            Self(unsafe { ptr.cast::<[u8; 16]>().read_unaligned() })
         }
 
         #[inline]
@@ -587,7 +596,6 @@ use group::Group;
 pub struct FixedTable<'a, K, V, S = FastBuildHasher> {
     ctrl: &'a mut [u8],
     slots: &'a mut [MaybeUninit<(K, V)>],
-    bucket_mask: usize,
     max_entries: usize,
     len: usize,
     growth_left: usize,
@@ -640,7 +648,6 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
             return Ok(Self {
                 ctrl: &mut [],
                 slots: &mut [],
-                bucket_mask: 0,
                 max_entries: 0,
                 len: 0,
                 growth_left: 0,
@@ -670,7 +677,6 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
         Ok(Self {
             ctrl,
             slots,
-            bucket_mask: buckets - 1,
             max_entries: capacity,
             len: 0,
             growth_left: max_load_for_buckets(buckets),
@@ -720,8 +726,12 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
         &self.hasher
     }
 
+    #[inline]
+    const fn bucket_mask(&self) -> usize {
+        self.slots.len().wrapping_sub(1)
+    }
+
     /// Drops all live entries and resets control bytes to `0x00` (`CTRL_EMPTY`).
-    #[allow(unsafe_code)]
     pub fn clear(&mut self) {
         let buckets = self.slots.len();
         if buckets == 0 {
@@ -762,44 +772,37 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
             return;
         }
         let buckets = self.slots.len();
-        let mut i = 0usize;
-        while i < buckets {
-            // SAFETY: `i < buckets < self.ctrl.len()`.
-            let c_ptr = unsafe { self.ctrl.as_ptr().add(i) };
-            // SAFETY: `c_ptr` is within `self.ctrl`.
-            let c = unsafe { *c_ptr };
-            if is_occupied(c) {
-                // Mark `CTRL_EMPTY` and decrement `len` prior to `drop_in_place` so an
+        for i in 0..buckets {
+            if self.ctrl.get(i).copied().is_some_and(is_occupied) {
+                // Mark `CTRL_EMPTY` and decrement `len` prior to drop so an
                 // unwinding destructor cannot double-drop this bucket.
                 self.set_ctrl(i, CTRL_EMPTY);
                 self.len = self.len.wrapping_sub(1);
 
-                // SAFETY: `i < buckets == self.slots.len()`.
-                let slot = unsafe { self.slots.as_mut_ptr().add(i) };
-                if mem::needs_drop::<(K, V)>() {
-                    // SAFETY: Occupied control byte guaranteed `slots[i]` was initialized.
-                    unsafe {
-                        ptr::drop_in_place(slot.cast::<(K, V)>());
+                if let Some(slot) = self.slots.get_mut(i) {
+                    if mem::needs_drop::<(K, V)>() {
+                        // SAFETY: Occupied control byte guaranteed `slots[i]` was initialized.
+                        unsafe {
+                            slot.assume_init_drop();
+                        }
                     }
+                    uninit_buf::poison_slot(slot);
                 }
-                Self::poison_slot(slot);
 
                 if self.len == 0 {
                     break;
                 }
             }
-            i = i.wrapping_add(1);
         }
     }
 
     #[must_use]
     #[inline]
     pub const fn iter(&self) -> FixedTableIter<'_, K, V> {
+        let buckets = self.slots.len();
         FixedTableIter {
-            ctrl: self.ctrl,
+            ctrl: self.ctrl.split_at(buckets).0,
             slots: self.slots,
-            idx: 0,
-            buckets: self.slots.len(),
             remaining: self.len,
         }
     }
@@ -809,10 +812,8 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
     pub const fn iter_mut(&mut self) -> FixedTableIterMut<'_, K, V> {
         let buckets = self.slots.len();
         FixedTableIterMut {
-            ctrl: self.ctrl,
+            ctrl: self.ctrl.split_at(buckets).0,
             slots: self.slots,
-            idx: 0,
-            buckets,
             remaining: self.len,
         }
     }
@@ -820,46 +821,22 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
     #[inline]
     #[allow(unsafe_code)]
     fn load_group(&self, pos: usize) -> Group {
-        debug_assert!(pos < self.slots.len());
-        // SAFETY: `pos < buckets`, so `[pos..pos + 16]` lies within `self.ctrl[..buckets + 16]`.
+        debug_assert!(pos.wrapping_add(GROUP_WIDTH) <= self.ctrl.len());
+        // SAFETY: Every caller passes `pos < self.slots.len()`, and `self.ctrl.len() == self.slots.len() + GROUP_WIDTH`.
         let ptr = unsafe { self.ctrl.as_ptr().add(pos) };
-        // SAFETY: `ptr` is valid for an unaligned 16-byte read.
-        unsafe { Group::load_unaligned(ptr) }
+        // SAFETY: `ptr` has at least `GROUP_WIDTH` (16) readable bytes inside `self.ctrl`.
+        unsafe { Group::load_ptr(ptr) }
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     fn set_ctrl(&mut self, index: usize, byte: u8) {
-        let mask = self.bucket_mask;
+        let mask = self.bucket_mask();
         let mirror = (index.wrapping_sub(GROUP_WIDTH) & mask).wrapping_add(GROUP_WIDTH);
-        let base = self.ctrl.as_mut_ptr();
-        // SAFETY: `index < buckets < self.ctrl.len()`.
-        let p1 = unsafe { base.add(index) };
-        // SAFETY: `p1` is within `self.ctrl`.
-        unsafe {
-            *p1 = byte;
+        if let Some(c) = self.ctrl.get_mut(index) {
+            *c = byte;
         }
-        // SAFETY: `mirror < buckets + GROUP_WIDTH == self.ctrl.len()`.
-        let p2 = unsafe { base.add(mirror) };
-        // SAFETY: `p2` is within `self.ctrl`.
-        unsafe {
-            *p2 = byte;
-        }
-    }
-
-    #[inline]
-    #[allow(unsafe_code)]
-    const fn poison_slot(slot: *mut MaybeUninit<(K, V)>) {
-        #[cfg(miri)]
-        if size_of::<(K, V)>() > 0 {
-            // SAFETY: `slot` uniquely owns an uninitialized `MaybeUninit<(K, V)>`.
-            unsafe {
-                rcore_sys::sys::miri_mark_uninit(slot.cast::<u8>(), size_of::<(K, V)>());
-            }
-        }
-        #[cfg(not(miri))]
-        {
-            let _ = slot;
+        if let Some(c) = self.ctrl.get_mut(mirror) {
+            *c = byte;
         }
     }
 }
@@ -884,10 +861,9 @@ where
         Q: Hash + Eq + ?Sized,
     {
         let idx = self.find_index(key)?;
-        // SAFETY: `find_index` returned an occupied bucket index `< self.slots.len()`.
-        let slot = unsafe { self.slots.as_ptr().add(idx) };
-        // SAFETY: Occupied bucket holds an initialized `(K, V)`.
-        Some(unsafe { &(*slot.cast::<(K, V)>()).1 })
+        let slot = self.slots.get(idx)?;
+        // SAFETY: `find_index` returned an occupied bucket holding an initialized `(K, V)`.
+        Some(unsafe { &slot.assume_init_ref().1 })
     }
 
     /// Looks up `key` and returns a mutable reference to its value.
@@ -900,10 +876,9 @@ where
         Q: Hash + Eq + ?Sized,
     {
         let idx = self.find_index(key)?;
-        // SAFETY: `find_index` returned an occupied bucket index `< self.slots.len()`.
-        let slot = unsafe { self.slots.as_mut_ptr().add(idx) };
-        // SAFETY: Occupied bucket holds an initialized `(K, V)`.
-        Some(unsafe { &mut (*slot.cast::<(K, V)>()).1 })
+        let slot = self.slots.get_mut(idx)?;
+        // SAFETY: `find_index` returned an occupied bucket holding an initialized `(K, V)`.
+        Some(unsafe { &mut slot.assume_init_mut().1 })
     }
 
     /// Returns `true` if `key` is present in the table.
@@ -920,7 +895,6 @@ where
     /// Inserts `(key, value)`. If `key` already exists, replaces its value and returns `Ok(Some(old))`.
     /// If the table is at `capacity()`, returns `Err(FullError((key, value)))` intact.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, FullError<(K, V)>> {
         if self.max_entries == 0 {
             return Err(FullError((key, value)));
@@ -928,7 +902,7 @@ where
 
         let hash = self.hash_key(&key);
         let tag = h2_tag(hash);
-        let mask = self.bucket_mask;
+        let mask = self.bucket_mask();
         let pos = hash_h1(hash) & mask;
         let grp = self.load_group(pos);
 
@@ -941,17 +915,13 @@ where
         {
             let avail_bit = grp.match_empty_or_deleted().trailing_zeros();
             let insert_idx = pos.wrapping_add(avail_bit) & mask;
-            // SAFETY: `insert_idx < buckets < self.ctrl.len()`.
-            let old_ptr = unsafe { self.ctrl.as_ptr().add(insert_idx) };
-            // SAFETY: `old_ptr` is within `self.ctrl`.
-            if unsafe { *old_ptr } == CTRL_EMPTY {
+            if self.ctrl.get(insert_idx).copied() == Some(CTRL_EMPTY) {
                 self.growth_left = self.growth_left.wrapping_sub(1);
             }
             self.set_ctrl(insert_idx, tag);
-            // SAFETY: `insert_idx < buckets == self.slots.len()`.
-            let slot = unsafe { self.slots.as_mut_ptr().add(insert_idx) };
-            // SAFETY: `slot` is uninitialized and within `self.slots`.
-            let _ = unsafe { (*slot).write((key, value)) };
+            if let Some(slot) = self.slots.get_mut(insert_idx) {
+                let _ = slot.write((key, value));
+            }
             self.len = self.len.wrapping_add(1);
             return Ok(None);
         }
@@ -969,7 +939,7 @@ where
         key: K,
         value: V,
     ) -> Result<Option<V>, FullError<(K, V)>> {
-        let mask = self.bucket_mask;
+        let mask = self.bucket_mask();
         let mut stride = 0usize;
         let mut first_avail = usize::MAX;
 
@@ -978,13 +948,13 @@ where
 
             for bit in grp.match_byte(tag) {
                 let idx = pos.wrapping_add(bit) & mask;
-                // SAFETY: `idx < buckets == self.slots.len()`.
-                let slot = unsafe { self.slots.as_mut_ptr().add(idx) };
-                // SAFETY: `tag` has MSB=1 so `slots[idx]` is initialized.
-                let entry = unsafe { &mut *slot.cast::<(K, V)>() };
-                if entry.0 == key {
-                    let old = mem::replace(&mut entry.1, value);
-                    return Ok(Some(old));
+                if let Some(slot) = self.slots.get_mut(idx) {
+                    // SAFETY: `tag` has MSB=1 so `slots[idx]` is initialized.
+                    let entry = unsafe { slot.assume_init_mut() };
+                    if entry.0 == key {
+                        let old = mem::replace(&mut entry.1, value);
+                        return Ok(Some(old));
+                    }
                 }
             }
 
@@ -1009,10 +979,7 @@ where
         let insert_idx = if first_avail == usize::MAX {
             self.rehash_and_claim_slot(hash)
         } else {
-            // SAFETY: `first_avail < buckets < self.ctrl.len()`.
-            let old_ptr = unsafe { self.ctrl.as_ptr().add(first_avail) };
-            // SAFETY: `old_ptr` is within `self.ctrl`.
-            let old_ctrl = unsafe { *old_ptr };
+            let old_ctrl = self.ctrl.get(first_avail).copied().unwrap_or(CTRL_EMPTY);
             if old_ctrl == CTRL_EMPTY {
                 if self.growth_left == 0 {
                     self.rehash_and_claim_slot(hash)
@@ -1026,10 +993,9 @@ where
         };
 
         self.set_ctrl(insert_idx, tag);
-        // SAFETY: `insert_idx < buckets == self.slots.len()`.
-        let slot = unsafe { self.slots.as_mut_ptr().add(insert_idx) };
-        // SAFETY: `slot` is uninitialized and within `self.slots`.
-        let _ = unsafe { (*slot).write((key, value)) };
+        if let Some(slot) = self.slots.get_mut(insert_idx) {
+            let _ = slot.write((key, value));
+        }
         self.len = self.len.wrapping_add(1);
 
         Ok(None)
@@ -1052,7 +1018,7 @@ where
         Q: Hash + Eq + ?Sized,
     {
         let idx = self.find_index(key)?;
-        let mask = self.bucket_mask;
+        let mask = self.bucket_mask();
 
         // If the 16-byte window straddling `idx` already has an `EMPTY` terminator close enough
         // that no probe group could have skipped past `idx`, revert directly to `CTRL_EMPTY`.
@@ -1075,11 +1041,10 @@ where
             self.set_ctrl(idx, CTRL_TOMBSTONE);
         }
 
-        // SAFETY: `idx < buckets == self.slots.len()`.
-        let slot = unsafe { self.slots.as_mut_ptr().add(idx) };
+        let slot = self.slots.get_mut(idx)?;
         // SAFETY: `find_index` proved `slots[idx]` was occupied; we move `(K, V)` out.
-        let (_k, v) = unsafe { ptr::read(slot.cast::<(K, V)>()) };
-        Self::poison_slot(slot);
+        let (_k, v) = unsafe { slot.assume_init_read() };
+        uninit_buf::poison_slot(slot);
         self.len = self.len.wrapping_sub(1);
 
         Some(v)
@@ -1093,60 +1058,34 @@ where
         if buckets == 0 {
             return;
         }
-        let mask = self.bucket_mask;
+        let mask = self.bucket_mask();
 
-        // Pass 1: TOMBSTONE -> EMPTY, OCCUPIED -> TOMBSTONE (pending relocation).
-        let mut i = 0usize;
-        while i < buckets {
-            // SAFETY: `i < buckets < self.ctrl.len()`.
-            let p = unsafe { self.ctrl.as_mut_ptr().add(i) };
-            // SAFETY: `p` is within `self.ctrl`.
-            let c = unsafe { *p };
-            let next = if is_occupied(c) {
+        // Pass 1: TOMBSTONE -> EMPTY, OCCUPIED -> TOMBSTONE (pending relocation),
+        // then mirror `ctrl[0..GROUP_WIDTH]` to `ctrl[buckets..buckets + GROUP_WIDTH]`.
+        let (main_ctrl, mirror_ctrl) = self.ctrl.split_at_mut(buckets);
+        for c in main_ctrl.iter_mut() {
+            *c = if is_occupied(*c) {
                 CTRL_TOMBSTONE
             } else {
                 CTRL_EMPTY
             };
-            // SAFETY: `p` is within `self.ctrl`.
-            unsafe {
-                *p = next;
-            }
-            i = i.wrapping_add(1);
         }
-
-        // Mirror `ctrl[0..GROUP_WIDTH]` to `ctrl[buckets..buckets + GROUP_WIDTH]`.
-        let mut m = 0usize;
-        while m < GROUP_WIDTH {
-            // SAFETY: `m < GROUP_WIDTH <= buckets`.
-            let src = unsafe { self.ctrl.as_ptr().add(m) };
-            // SAFETY: `src` is within `self.ctrl`.
-            let b = unsafe { *src };
-            // SAFETY: `buckets + m < self.ctrl.len()`.
-            let dst = unsafe { self.ctrl.as_mut_ptr().add(buckets.wrapping_add(m)) };
-            // SAFETY: `dst` is within `self.ctrl`.
-            unsafe {
-                *dst = b;
-            }
-            m = m.wrapping_add(1);
+        if let (Some(src_head), Some(dst_mirror)) = (
+            main_ctrl.get(..GROUP_WIDTH),
+            mirror_ctrl.get_mut(..GROUP_WIDTH),
+        ) {
+            dst_mirror.copy_from_slice(src_head);
         }
 
         // Pass 2: Relocate every `CTRL_TOMBSTONE` entry to its optimal probe group.
-        let mut idx = 0usize;
-        while idx < buckets {
-            // SAFETY: `idx < buckets < self.ctrl.len()`.
-            let cur_ptr = unsafe { self.ctrl.as_ptr().add(idx) };
-            // SAFETY: `cur_ptr` is within `self.ctrl`.
-            if unsafe { *cur_ptr } != CTRL_TOMBSTONE {
-                idx = idx.wrapping_add(1);
+        for idx in 0..buckets {
+            if self.ctrl.get(idx).copied() != Some(CTRL_TOMBSTONE) {
                 continue;
             }
 
-            loop {
-                // SAFETY: `idx < buckets == self.slots.len()`.
-                let slot_i = unsafe { self.slots.as_mut_ptr().add(idx) };
+            while let Some(slot_i) = self.slots.get(idx) {
                 // SAFETY: `ctrl[idx] == CTRL_TOMBSTONE` means `slots[idx]` holds an un-relocated live `(K, V)`.
-                let key_ref = unsafe { &(*slot_i.cast::<(K, V)>()).0 };
-                let hash = self.hash_key(key_ref);
+                let hash = self.hash_key(unsafe { &slot_i.assume_init_ref().0 });
                 let tag = h2_tag(hash);
                 let h1 = hash_h1(hash) & mask;
                 let new_idx = self.find_insert_slot(hash);
@@ -1158,34 +1097,21 @@ where
                     break;
                 }
 
-                // SAFETY: `new_idx < buckets < self.ctrl.len()`.
-                let target_ptr = unsafe { self.ctrl.as_ptr().add(new_idx) };
-                // SAFETY: `target_ptr` is within `self.ctrl`.
-                let target_ctrl = unsafe { *target_ptr };
+                let target_ctrl = self.ctrl.get(new_idx).copied().unwrap_or(CTRL_EMPTY);
                 if target_ctrl == CTRL_EMPTY {
                     self.set_ctrl(new_idx, tag);
                     self.set_ctrl(idx, CTRL_EMPTY);
-                    // SAFETY: `new_idx < buckets == self.slots.len()`.
-                    let slot_new = unsafe { self.slots.as_mut_ptr().add(new_idx) };
-                    // SAFETY: `idx != new_idx` (since `ctrl[idx] == TOMBSTONE != EMPTY`).
-                    unsafe {
-                        ptr::copy_nonoverlapping(slot_i, slot_new, 1);
+                    self.slots.swap(idx, new_idx);
+                    if let Some(vacated) = self.slots.get_mut(idx) {
+                        uninit_buf::poison_slot(vacated);
                     }
-                    Self::poison_slot(slot_i);
                     break;
                 }
 
                 // `target_ctrl == CTRL_TOMBSTONE`: swap and continue relocating the displaced entry.
                 self.set_ctrl(new_idx, tag);
-                // SAFETY: `new_idx < buckets == self.slots.len()`.
-                let slot_new = unsafe { self.slots.as_mut_ptr().add(new_idx) };
-                // SAFETY: Both `slot_i` and `slot_new` hold live `(K, V)` entries.
-                unsafe {
-                    ptr::swap(slot_i, slot_new);
-                }
+                self.slots.swap(idx, new_idx);
             }
-
-            idx = idx.wrapping_add(1);
         }
 
         self.growth_left = max_load_for_buckets(buckets).wrapping_sub(self.len);
@@ -1204,7 +1130,7 @@ where
 
         let hash = self.hash_key(key);
         let tag = h2_tag(hash);
-        let mask = self.bucket_mask;
+        let mask = self.bucket_mask();
         let mut pos = hash_h1(hash) & mask;
         let mut stride = 0usize;
 
@@ -1213,12 +1139,12 @@ where
 
             for bit in grp.match_byte(tag) {
                 let idx = pos.wrapping_add(bit) & mask;
-                // SAFETY: `idx < buckets == self.slots.len()`.
-                let slot = unsafe { self.slots.as_ptr().add(idx) };
-                // SAFETY: `tag` has MSB=1 so `slots[idx]` is initialized.
-                let k = unsafe { &(*slot.cast::<(K, V)>()).0 };
-                if k.borrow() == key {
-                    return Some(idx);
+                if let Some(slot) = self.slots.get(idx) {
+                    // SAFETY: `tag` has MSB=1 so `slots[idx]` is initialized.
+                    let k = unsafe { &slot.assume_init_ref().0 };
+                    if k.borrow() == key {
+                        return Some(idx);
+                    }
                 }
             }
 
@@ -1232,9 +1158,8 @@ where
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     fn find_insert_slot(&self, hash: u64) -> usize {
-        let mask = self.bucket_mask;
+        let mask = self.bucket_mask();
         let mut pos = hash_h1(hash) & mask;
         let mut stride = 0usize;
 
@@ -1253,8 +1178,6 @@ where
 pub struct FixedTableIter<'a, K, V> {
     ctrl: &'a [u8],
     slots: &'a [MaybeUninit<(K, V)>],
-    idx: usize,
-    buckets: usize,
     remaining: usize,
 }
 
@@ -1272,18 +1195,14 @@ impl<'a, K, V> Iterator for FixedTableIter<'a, K, V> {
     #[inline]
     #[allow(unsafe_code)]
     fn next(&mut self) -> Option<Self::Item> {
-        while self.idx < self.buckets {
-            let i = self.idx;
-            self.idx = i.wrapping_add(1);
-            // SAFETY: `i < self.buckets < self.ctrl.len()`.
-            let c_ptr = unsafe { self.ctrl.as_ptr().add(i) };
-            // SAFETY: `c_ptr` is within `self.ctrl`.
-            let c = unsafe { *c_ptr };
+        while let (Some((&c, rest_c)), Some((slot, rest_s))) =
+            (self.ctrl.split_first(), self.slots.split_first())
+        {
+            self.ctrl = rest_c;
+            self.slots = rest_s;
             if is_occupied(c) {
-                // SAFETY: `i < self.buckets == self.slots.len()`.
-                let slot = unsafe { self.slots.as_ptr().add(i) };
-                // SAFETY: Occupied control byte guarantees `slots[i]` is initialized.
-                let (k, v) = unsafe { &*slot.cast::<(K, V)>() };
+                // SAFETY: Occupied control byte guarantees `slot` is initialized.
+                let (k, v) = unsafe { slot.assume_init_ref() };
                 self.remaining = self.remaining.wrapping_sub(1);
                 return Some((k, v));
             }
@@ -1304,8 +1223,6 @@ impl<K, V> FusedIterator for FixedTableIter<'_, K, V> {}
 pub struct FixedTableIterMut<'a, K, V> {
     ctrl: &'a [u8],
     slots: &'a mut [MaybeUninit<(K, V)>],
-    idx: usize,
-    buckets: usize,
     remaining: usize,
 }
 
@@ -1323,18 +1240,15 @@ impl<'a, K, V> Iterator for FixedTableIterMut<'a, K, V> {
     #[inline]
     #[allow(unsafe_code)]
     fn next(&mut self) -> Option<Self::Item> {
-        while self.idx < self.buckets {
-            let i = self.idx;
-            self.idx = i.wrapping_add(1);
-            // SAFETY: `i < self.buckets < self.ctrl.len()`.
-            let c_ptr = unsafe { self.ctrl.as_ptr().add(i) };
-            // SAFETY: `c_ptr` is within `self.ctrl`.
-            let c = unsafe { *c_ptr };
+        while let Some((&c, rest_c)) = self.ctrl.split_first() {
+            let slots = mem::take(&mut self.slots);
+            let (slot, rest_s) = slots.split_first_mut()?;
+            self.ctrl = rest_c;
+            self.slots = rest_s;
             if is_occupied(c) {
-                // SAFETY: `i < self.buckets == self.slots.len()`. Each `i` is yielded at most once.
-                let slot = unsafe { self.slots.as_mut_ptr().add(i) };
-                // SAFETY: Occupied control byte guarantees `slots[i]` is initialized.
-                let (k, v) = unsafe { &mut *slot.cast::<(K, V)>() };
+                // SAFETY: Occupied control byte guarantees `slot` is initialized; `split_first_mut`
+                // proves disjointness for lifetime `'a`.
+                let (k, v) = unsafe { slot.assume_init_mut() };
                 self.remaining = self.remaining.wrapping_sub(1);
                 return Some((&*k, v));
             }

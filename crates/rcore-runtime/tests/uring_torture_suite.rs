@@ -1705,18 +1705,14 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
     let Ok(backing) = arena.alloc_zeroed::<[u8; 4096]>(8) else {
         fail(185, b"alloc pbuf_inc backing failed");
     };
-    let base_ptr = backing.as_mut_ptr();
     if let Some(pbuf) = reactor.provided_buf_group_mut() {
         // Publish ONLY slot 0 when incremental (`IOU_PBUF_RING_INC` packs multiple receives into `bid = 0`!),
         // or 2 slots on pre-6.12 kernels without `IOU_PBUF_RING_INC`.
-        if !pbuf.try_publish_one(0, base_ptr.cast::<u8>(), 4096) {
+        if !pbuf.try_publish_one(0, backing[0].as_mut_ptr(), 4096) {
             fail(185, b"try_publish_one(0) failed");
         }
         if !is_inc {
-            #[allow(unsafe_code)]
-            // SAFETY: Index 1 within `backing[..8]`.
-            let p1 = unsafe { base_ptr.add(1) };
-            let _ = pbuf.try_publish_one(1, p1.cast::<u8>(), 4096);
+            let _ = pbuf.try_publish_one(1, backing[1].as_mut_ptr(), 4096);
         }
     }
 
@@ -1799,12 +1795,7 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
                 );
             }
             let (ws, we) = pbuf.consume_cqe_window(bid, n_bytes, more);
-            #[allow(unsafe_code)]
-            // SAFETY: `bid < 8` within `backing`.
-            let chunk_ptr = unsafe { base_ptr.add(usize::from(bid)) };
-            #[allow(unsafe_code)]
-            // SAFETY: Kernel initialized `ws..we` inside `chunk_ptr`.
-            let buf_arr = unsafe { &*chunk_ptr };
+            let buf_arr = &backing[usize::from(bid)];
             assembled[out_pos..(out_pos + (we - ws))].copy_from_slice(&buf_arr[ws..we]);
             out_pos += we - ws;
         }

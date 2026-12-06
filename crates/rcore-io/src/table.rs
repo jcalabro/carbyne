@@ -114,18 +114,8 @@ impl<'pool> DmaResource<'pool> {
             }
             Self::ReadSlice(_) => {
                 let prev = core::mem::take(self);
-                if let Self::ReadSlice(mut slice_mut) = prev {
-                    let uninit = slice_mut.as_uninit_slice_mut();
-                    let n = src.len().min(uninit.len());
-                    if let (Some(dst), Some(prefix)) = (uninit.get_mut(..n), src.get(..n)) {
-                        for (d, &b) in dst.iter_mut().zip(prefix.iter()) {
-                            let _ = d.write(b);
-                        }
-                    }
-                    #[allow(unsafe_code)]
-                    // SAFETY: `0..n` was just initialized above, and `IoSliceMut::slice_mut`
-                    // verified `[0..offset]` was already initialized.
-                    let whole = unsafe { slice_mut.finish_read(n) };
+                if let Self::ReadSlice(slice_mut) = prev {
+                    let (n, whole) = slice_mut.write_from_slice(src);
                     *self = Self::ReadBuf(whole);
                     n
                 } else {
@@ -154,39 +144,13 @@ impl<'pool> DmaResource<'pool> {
             }
             Self::ReadSlice(_) => {
                 let prev = core::mem::take(self);
-                if let Self::ReadSlice(mut slice_mut) = prev {
-                    let uninit = slice_mut.as_uninit_slice_mut();
-                    let target = max_len.min(uninit.len());
-                    if let Some(dst_uninit) = uninit.get_mut(..target) {
-                        for d in dst_uninit.iter_mut() {
-                            let _ = d.write(0);
-                        }
-                        #[allow(unsafe_code)]
-                        // SAFETY: Every byte in `dst_uninit[0..target]` was initialized to `0` above.
-                        let dst_init = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                dst_uninit.as_mut_ptr().cast::<u8>(),
-                                target,
-                            )
-                        };
-                        let (written, out) = fill(dst_init);
-                        let n = written.min(target);
-                        if n > 0 {
-                            #[allow(unsafe_code)]
-                            // SAFETY: `0..n <= target` was initialized above, and `[0..offset]` was pre-initialized.
-                            let whole = unsafe { slice_mut.finish_read(n) };
-                            *self = Self::ReadBuf(whole);
-                        } else {
-                            // Preserve `ReadSlice` (including its `offset`) when 0 bytes were
-                            // written (e.g., parked recv awaiting later `fulfill_rx_fill` or EOF).
-                            *self = Self::ReadSlice(slice_mut);
-                        }
-                        out
-                    } else {
-                        let (_, out) = fill(&mut []);
-                        *self = Self::ReadSlice(slice_mut);
-                        out
-                    }
+                if let Self::ReadSlice(slice_mut) = prev {
+                    let (out, next) = slice_mut.fill_zeroed_with(max_len, fill);
+                    *self = match next {
+                        Ok(whole) => Self::ReadBuf(whole),
+                        Err(orig) => Self::ReadSlice(orig),
+                    };
+                    out
                 } else {
                     fill(&mut []).1
                 }
@@ -529,7 +493,6 @@ fn reconstruct_dma(lease: RawIoLease<'_>, tag: u8, win: (u32, u32)) -> DmaResour
 }
 
 #[inline]
-#[allow(unsafe_code)]
 const fn lease_span_and_index(
     lease: RawIoLease<'_>,
     tag: u8,
@@ -541,8 +504,7 @@ const fn lease_span_and_index(
         DMA_TAG_WRITE_BUF => (Some(lease.buf_index()), base, lease.len()),
         DMA_TAG_FOREIGN_WRITE => (None, base, lease.len()),
         DMA_TAG_READ_SLICE | DMA_TAG_WRITE_SLICE => {
-            // SAFETY: `win.0 + win.1 <= buf_capacity` was validated when `IoSlice`/`IoSliceMut` was created.
-            let p = unsafe { base.add(win.0 as usize) };
+            let p = base.wrapping_add(win.0 as usize);
             (Some(lease.buf_index()), p, win.1)
         }
         _ => (None, ptr::null_mut(), 0),
@@ -764,9 +726,9 @@ impl HotSlot {
 /// machine (`Staged -> Submitted -> Completed | Zombie`).
 pub struct InFlightTable<'a, 'pool> {
     slots: SlotMap<'a, HotSlot>,
-    dmas: &'a mut [MaybeUninit<RawIoLease<'pool>>],
+    dmas: &'a mut [Option<RawIoLease<'pool>>],
     slice_windows: &'a mut [(u32, u32)],
-    submissions: &'a mut [MaybeUninit<Submission>],
+    submissions: &'a mut [Submission],
     ext_wakers: &'a mut [Option<Waker>],
     staged_queue: RingBuf<'a, SlotKey>,
     cancel_queue: RingBuf<'a, SlotKey>,
@@ -807,25 +769,14 @@ impl Drop for InFlightTable<'_, '_> {
 impl<'a, 'pool> InFlightTable<'a, 'pool> {
     /// Drops all remaining DMA leases (`Staged`, `Submitted`, `Completed`, or `Zombie`) after the
     /// underlying completion ring / simulation node has quiesced, leaving `self` valid and empty.
-    #[allow(unsafe_code)]
     #[doc(hidden)]
     pub fn clear_and_reclaim_all(&mut self) {
         let track_meta = self.track_debug_meta;
         for (key, slot) in &self.slots {
             let idx = key.index() as usize;
             if slot.dma_tag != DMA_TAG_NONE
-                && let Some(d_slot) = self.dmas.get_mut(idx)
+                && let Some(lease) = self.dmas.get_mut(idx).and_then(Option::take)
             {
-                // SAFETY: `slot.dma_tag != DMA_TAG_NONE` on a live `SlotMap` entry guarantees initialization.
-                let lease = unsafe { d_slot.assume_init_read() };
-                #[cfg(miri)]
-                // SAFETY: `d_slot` was just moved out.
-                unsafe {
-                    rcore_sys::sys::miri_mark_uninit(
-                        d_slot.as_mut_ptr().cast::<u8>(),
-                        size_of::<RawIoLease<'pool>>(),
-                    );
-                }
                 let win = self.slice_windows.get(idx).copied().unwrap_or((0, 0));
                 let _ = reconstruct_dma(lease, slot.dma_tag, win);
             }
@@ -920,9 +871,9 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         }
 
         let slots = SlotMap::new_in(arena, capacity)?;
-        let dmas = arena.alloc_uninit::<RawIoLease<'pool>>(cap)?;
+        let dmas = arena.alloc_with(cap, |_| None)?;
         let slice_windows = arena.alloc_with(cap, |_| (0u32, 0u32))?;
-        let submissions = arena.alloc_uninit::<Submission>(cap)?;
+        let submissions = arena.alloc_with(cap, |_| Submission::nop())?;
         let ext_wakers = arena.alloc_with(cap, |_| None)?;
         let staged_queue = RingBuf::new_in(arena, ring_cap)?;
         let cancel_queue = RingBuf::new_in(arena, ring_cap)?;
@@ -1019,7 +970,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
     /// Rebuilds and returns the contiguous `#[repr(C)]` [`InFlightOpMeta`] slice for Glass-Box /
     /// `microscope` inspection from the live Struct-of-Arrays tables.
-    #[allow(unsafe_code)]
     pub fn snapshot_debug_metadata(&mut self) -> &[InFlightOpMeta] {
         for entry in self.debug_meta.iter_mut() {
             entry.state = InFlightSlotState::Free as u8;
@@ -1029,18 +979,17 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             let idx = key.index() as usize;
             let sub = if slot.is_nop() {
                 Submission::nop()
-            } else if let Some(s_slot) = self.submissions.get(idx) {
-                // SAFETY: `!is_nop` guarantees `submissions[idx]` was initialized at `stage`.
-                unsafe { s_slot.assume_init_read() }
             } else {
-                Submission::nop()
+                self.submissions
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_else(Submission::nop)
             };
             let buf_idx = if slot.dma_tag != DMA_TAG_NONE
                 && slot.dma_tag != DMA_TAG_FOREIGN_WRITE
-                && let Some(d_slot) = self.dmas.get(idx)
+                && let Some(lease) = self.dmas.get(idx).copied().flatten()
             {
-                // SAFETY: `slot.dma_tag != DMA_TAG_NONE` guarantees `dmas[idx]` is initialized.
-                unsafe { d_slot.assume_init_ref() }.buf_index()
+                lease.buf_index()
             } else {
                 u16::MAX
             };
@@ -1118,10 +1067,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             });
         };
         let idx = key.index() as usize;
-        if let Some(lease) = lease_opt
-            && let Some(d_slot) = self.dmas.get_mut(idx)
-        {
-            let _ = d_slot.write(lease);
+        if let Some(d_slot) = self.dmas.get_mut(idx) {
+            *d_slot = lease_opt;
         }
         if let Some(win) = win_opt
             && let Some(w_slot) = self.slice_windows.get_mut(idx)
@@ -1131,7 +1078,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         if !hot.is_nop()
             && let Some(s_slot) = self.submissions.get_mut(idx)
         {
-            let _ = s_slot.write(submission);
+            *s_slot = submission;
         }
 
         let _ = self.staged_queue.try_push(key);
@@ -1212,10 +1159,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             let buf_idx = dma.buf_index().unwrap_or(u16::MAX);
             let (dma_tag, lease_opt, win_opt) = decompose_dma(dma);
             let hot = HotSlot::new_staged(&sub, dma_tag);
-            if let Some(lease) = lease_opt
-                && let Some(d_slot) = dmas.get_mut(idx)
-            {
-                let _ = d_slot.write(lease);
+            if let Some(d_slot) = dmas.get_mut(idx) {
+                *d_slot = lease_opt;
             }
             if let Some(win) = win_opt
                 && let Some(w_slot) = wins.get_mut(idx)
@@ -1225,7 +1170,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             if !hot.is_nop()
                 && let Some(s_slot) = subs.get_mut(idx)
             {
-                let _ = s_slot.write(sub);
+                *s_slot = sub;
             }
             if track_meta && let Some(m_slot) = debug_meta.get_mut(idx) {
                 Self::fill_meta_entry(m_slot, key, &sub, buf_idx, InFlightSlotState::Staged);
@@ -1285,7 +1230,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             let (dma_tag, buf_idx_opt) = taken.map_or((DMA_TAG_NONE, None), |buf| {
                 let b_idx = buf.buf_index();
                 if let Some(d_slot) = dmas.get_mut(idx) {
-                    let _ = d_slot.write(RawIoLease::from_io_buf(buf));
+                    *d_slot = Some(RawIoLease::from_io_buf(buf));
                 }
                 (tag_if_some, Some(b_idx))
             });
@@ -1294,7 +1239,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             if !hot.is_nop()
                 && let Some(s_slot) = subs.get_mut(idx)
             {
-                let _ = s_slot.write(sub);
+                *s_slot = sub;
             }
             if track_meta && let Some(m_slot) = debug_meta.get_mut(idx) {
                 Self::fill_meta_entry(
@@ -1361,7 +1306,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                     };
                     let ptr_raw = lease.slot_ptr();
                     if let Some(d_slot) = dmas.get_mut(idx) {
-                        let _ = d_slot.write(lease);
+                        *d_slot = Some(lease);
                     }
                     (tag_if_some, Some(b_idx), ptr_raw, span_len)
                 });
@@ -1371,7 +1316,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             if !hot.is_nop()
                 && let Some(s_slot) = subs.get_mut(idx)
             {
-                let _ = s_slot.write(sub);
+                *s_slot = sub;
             }
             if track_meta && let Some(m_slot) = debug_meta.get_mut(idx) {
                 Self::fill_meta_entry(
@@ -1428,7 +1373,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     }
 
     /// Pops the next `Staged` operation and transitions it to `Submitted` (live DMA!).
-    #[allow(unsafe_code)]
     pub fn pop_next_staged(&mut self) -> Option<StagedOpView<'_, 'pool>> {
         while let Some(key) = self.staged_queue.pop() {
             if let Some(slot) = self.slots.get_mut(key)
@@ -1443,18 +1387,16 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 let idx = key.index() as usize;
                 let submission = if is_nop {
                     Submission::nop()
-                } else if let Some(s_slot) = self.submissions.get(idx) {
-                    // SAFETY: `!is_nop` guarantees `submissions[idx]` was initialized at `stage`.
-                    unsafe { s_slot.assume_init_read() }
                 } else {
-                    Submission::nop()
+                    self.submissions
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(Submission::nop)
                 };
 
                 let (buf_index, dma_ptr, raw_span_len) = if dma_tag != DMA_TAG_NONE
-                    && let Some(d_slot) = self.dmas.get(idx)
+                    && let Some(lease) = self.dmas.get(idx).copied().flatten()
                 {
-                    // SAFETY: `dma_tag != DMA_TAG_NONE` guarantees `dmas[idx]` was initialized.
-                    let lease = unsafe { d_slot.assume_init_read() };
                     let win = if dma_tag == DMA_TAG_READ_SLICE || dma_tag == DMA_TAG_WRITE_SLICE {
                         self.slice_windows.get(idx).copied().unwrap_or((0, 0))
                     } else {
@@ -1502,7 +1444,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     /// If `emit` returns `false`, the operation remains in `Staged` state at the head of `staged_queue`
     /// so zero operations are ever lost under kernel ring backpressure.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn try_flush_staged_batch<F>(&mut self, max_ops: usize, mut emit: F) -> usize
     where
         F: FnMut(StagedOpView<'_, 'pool>) -> bool,
@@ -1535,17 +1476,12 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
                     let submission = if is_nop {
                         Submission::nop()
-                    } else if let Some(s_slot) = subs.get(idx) {
-                        // SAFETY: `!is_nop` guarantees `submissions[idx]` was initialized at `stage`.
-                        unsafe { s_slot.assume_init_read() }
                     } else {
-                        Submission::nop()
+                        subs.get(idx).copied().unwrap_or_else(Submission::nop)
                     };
                     let (buf_index, dma_ptr, raw_span_len) = if dma_tag != DMA_TAG_NONE
-                        && let Some(d_slot) = dmas.get(idx)
+                        && let Some(lease) = dmas.get(idx).copied().flatten()
                     {
-                        // SAFETY: `dma_tag != DMA_TAG_NONE` guarantees `dmas[idx]` was initialized.
-                        let lease = unsafe { d_slot.assume_init_read() };
                         let win = if dma_tag == DMA_TAG_READ_SLICE || dma_tag == DMA_TAG_WRITE_SLICE
                         {
                             wins.get(idx).copied().unwrap_or((0, 0))
@@ -1644,7 +1580,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     }
 
     /// Inspects and populates a live `Submitted` or `Zombie` slot's DMA buffer via [`DriverDmaView`].
-    #[allow(unsafe_code)]
     pub fn with_driver_dma<R, F>(&mut self, key: SlotKey, f: F) -> Option<R>
     where
         F: FnOnce(&Submission, DriverDmaView<'_, 'pool>) -> R,
@@ -1657,21 +1592,18 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         let idx = key.index() as usize;
         let sub = if slot.is_nop() {
             Submission::nop()
-        } else if let Some(s_slot) = self.submissions.get(idx) {
-            // SAFETY: `!is_nop` guarantees `submissions[idx]` was initialized at `stage`.
-            unsafe { s_slot.assume_init_read() }
         } else {
-            Submission::nop()
+            self.submissions
+                .get(idx)
+                .copied()
+                .unwrap_or_else(Submission::nop)
         };
 
         let old_tag = slot.dma_tag;
         let mut temp_res = if old_tag != DMA_TAG_NONE
-            && let Some(d_slot) = self.dmas.get_mut(idx)
+            && let Some(lease) = self.dmas.get_mut(idx).and_then(Option::take)
         {
             slot.dma_tag = DMA_TAG_NONE;
-            // SAFETY: `old_tag != DMA_TAG_NONE` guarantees `dmas[idx]` is initialized; `slot.dma_tag`
-            // was just reset to `DMA_TAG_NONE` before running `f`.
-            let lease = unsafe { d_slot.assume_init_read() };
             let win = if old_tag == DMA_TAG_READ_SLICE || old_tag == DMA_TAG_WRITE_SLICE {
                 self.slice_windows.get(idx).copied().unwrap_or((0, 0))
             } else {
@@ -1686,10 +1618,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         let (new_tag, new_lease, new_win) = decompose_dma(temp_res);
         if let Some(slot_after) = self.slots.get_mut(key) {
             slot_after.dma_tag = new_tag;
-            if let Some(lease) = new_lease
-                && let Some(d_slot) = self.dmas.get_mut(idx)
-            {
-                let _ = d_slot.write(lease);
+            if let Some(d_slot) = self.dmas.get_mut(idx) {
+                *d_slot = new_lease;
             }
             if let Some(win) = new_win
                 && let Some(w_slot) = self.slice_windows.get_mut(idx)
@@ -1947,7 +1877,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     /// `SlotMap` slots and reclaims their [`IoBuf`]s directly from CQEs (`1` `SlotMap` lookup per CQE),
     /// while falling back cleanly to [`Self::complete_cqe`] for `Zombie`, `SEND_ZC`, or `MULTISHOT` slots.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn reap_cqe_buf_batch<F>(&mut self, cqes: &[Completion], mut on_reaped: F) -> usize
     where
         F: FnMut(usize, SlotKey, Result<u32, Errno>, Option<IoBuf<'pool>>, Option<SlotKey>),
@@ -1969,18 +1898,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 reaped = reaped.wrapping_add(1);
                 let idx = key.index() as usize;
                 let buf_opt = if slot.dma_tag != DMA_TAG_NONE
-                    && let Some(d_slot) = self.dmas.get_mut(idx)
+                    && let Some(lease) = self.dmas.get_mut(idx).and_then(Option::take)
                 {
-                    // SAFETY: `slot` was just removed from `SlotMap` with `dma_tag != DMA_TAG_NONE`.
-                    let lease = unsafe { d_slot.assume_init_read() };
-                    #[cfg(miri)]
-                    // SAFETY: `d_slot` was just moved out and has no active references.
-                    unsafe {
-                        rcore_sys::sys::miri_mark_uninit(
-                            d_slot.as_mut_ptr().cast::<u8>(),
-                            size_of::<RawIoLease<'pool>>(),
-                        );
-                    }
                     Some(lease.into_io_buf())
                 } else {
                     None
@@ -2000,7 +1919,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
     #[cold]
     #[inline(never)]
-    #[allow(unsafe_code)]
     fn reap_cqe_fallback_slice<F>(
         &mut self,
         base_idx: usize,
@@ -2196,24 +2114,13 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     fn take_dma_raw(&mut self, idx: usize, dma_tag: u8) -> DmaResource<'pool> {
         if dma_tag == DMA_TAG_NONE {
             return DmaResource::None;
         }
-        let Some(d_slot) = self.dmas.get_mut(idx) else {
+        let Some(lease) = self.dmas.get_mut(idx).and_then(Option::take) else {
             return DmaResource::None;
         };
-        // SAFETY: Caller verified `dma_tag != DMA_TAG_NONE` and cleared/retired the owning `HotSlot`.
-        let lease = unsafe { d_slot.assume_init_read() };
-        #[cfg(miri)]
-        // SAFETY: `d_slot` was just moved out and has no active references.
-        unsafe {
-            rcore_sys::sys::miri_mark_uninit(
-                d_slot.as_mut_ptr().cast::<u8>(),
-                size_of::<RawIoLease<'pool>>(),
-            );
-        }
         let win = if dma_tag == DMA_TAG_READ_SLICE || dma_tag == DMA_TAG_WRITE_SLICE {
             self.slice_windows.get(idx).copied().unwrap_or((0, 0))
         } else {
@@ -2251,7 +2158,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     /// Single-pass batch harvest of completed `keys`, retiring `SlotMap` entries and reconstructing
     /// [`DmaResource`] handles in one loop without double generation lookups.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn take_completed_batch<F>(&mut self, keys: &[SlotKey], mut on_item: F) -> usize
     where
         F: FnMut(usize, Result<u32, Errno>, DmaResource<'pool>),
@@ -2269,18 +2175,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 let res = decode_res(slot.raw_res);
                 let dma_tag = slot.dma_tag;
                 let dma = if dma_tag != DMA_TAG_NONE
-                    && let Some(d_slot) = dmas.get_mut(idx)
+                    && let Some(lease) = dmas.get_mut(idx).and_then(Option::take)
                 {
-                    // SAFETY: `slot` was just removed from `SlotMap` with `dma_tag != DMA_TAG_NONE`.
-                    let lease = unsafe { d_slot.assume_init_read() };
-                    #[cfg(miri)]
-                    // SAFETY: `d_slot` was just moved out and has no active references.
-                    unsafe {
-                        rcore_sys::sys::miri_mark_uninit(
-                            d_slot.as_mut_ptr().cast::<u8>(),
-                            size_of::<RawIoLease<'pool>>(),
-                        );
-                    }
                     let win = if dma_tag == DMA_TAG_READ_SLICE || dma_tag == DMA_TAG_WRITE_SLICE {
                         wins.get(idx).copied().unwrap_or((0, 0))
                     } else {
@@ -2308,7 +2204,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     /// into `bufs_out` (`&mut [Option<IoBuf<'pool>>]`, ready for immediate inspection or
     /// [`super::buf::IoPool::release_batch`]) and `results_out`.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn take_completed_bufs(
         &mut self,
         keys: &[SlotKey],
@@ -2330,18 +2225,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 }
                 let dma_tag = slot.dma_tag;
                 if dma_tag != DMA_TAG_NONE
-                    && let Some(d_slot) = dmas.get_mut(idx)
+                    && let Some(lease) = dmas.get_mut(idx).and_then(Option::take)
                 {
-                    // SAFETY: `slot` was just removed from `SlotMap` with `dma_tag != DMA_TAG_NONE`.
-                    let lease = unsafe { d_slot.assume_init_read() };
-                    #[cfg(miri)]
-                    // SAFETY: `d_slot` was just moved out and has no active references.
-                    unsafe {
-                        rcore_sys::sys::miri_mark_uninit(
-                            d_slot.as_mut_ptr().cast::<u8>(),
-                            size_of::<RawIoLease<'pool>>(),
-                        );
-                    }
                     if dma_tag == DMA_TAG_FOREIGN_WRITE {
                         drop(lease.into_foreign_buf());
                     } else if let Some(b_dst) = bufs_out.get_mut(i) {

@@ -1,6 +1,4 @@
 use rcore_sys::CpuFeatures;
-#[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
-use rcore_sys::invariant;
 
 /// Reflected Castagnoli CRC-32C polynomial (`x^32 + x^28 + ... + 1`).
 const POLY: u32 = 0x82F6_3B78;
@@ -304,42 +302,37 @@ fn shift_4096(v: u32) -> u32 {
 #[target_feature(enable = "sse4.2")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment)]
-unsafe fn __rcore_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
+#[allow(unsafe_code)]
+fn __rcore_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
     use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
 
     const LANE_BYTES: usize = 4096;
     const BLOCK_BYTES: usize = LANE_BYTES * 3;
 
-    let mut ptr = data.as_ptr();
-    let mut rem = data.len();
     let mut crc = u64::from(!init);
+    let (blocks, rem) = data.as_chunks::<BLOCK_BYTES>();
 
     // 3-way parallel `crc32q` hides the 3-cycle latency of hardware CRC32 on x86_64.
-    while rem >= BLOCK_BYTES {
+    for block in blocks {
+        let [l0, l1, l2] = block.as_chunks::<LANE_BYTES>().0 else {
+            continue;
+        };
+        let (Some(w0s), Some(w1s), Some(w2s)) = (
+            l0.as_chunks::<8>().0.as_array::<{ LANE_BYTES / 8 }>(),
+            l1.as_chunks::<8>().0.as_array::<{ LANE_BYTES / 8 }>(),
+            l2.as_chunks::<8>().0.as_array::<{ LANE_BYTES / 8 }>(),
+        ) else {
+            continue;
+        };
         let mut c0 = crc;
         let mut c1 = 0u64;
         let mut c2 = 0u64;
 
-        let mut i = 0usize;
-        while i < LANE_BYTES {
-            // SAFETY: `i < 4096` and `rem >= 12288`.
-            let p0 = unsafe { ptr.add(i) };
-            // SAFETY: `p0` has 8 readable bytes.
-            let w0 = unsafe { p0.cast::<u64>().read_unaligned() };
-            // SAFETY: `i + 4096 < 8192` and `rem >= 12288`.
-            let p1 = unsafe { ptr.add(i + LANE_BYTES) };
-            // SAFETY: `p1` has 8 readable bytes.
-            let w1 = unsafe { p1.cast::<u64>().read_unaligned() };
-            // SAFETY: `i + 8192 < 12288` and `rem >= 12288`.
-            let p2 = unsafe { ptr.add(i + LANE_BYTES * 2) };
-            // SAFETY: `p2` has 8 readable bytes.
-            let w2 = unsafe { p2.cast::<u64>().read_unaligned() };
-
-            c0 = _mm_crc32_u64(c0, w0);
-            c1 = _mm_crc32_u64(c1, w1);
-            c2 = _mm_crc32_u64(c2, w2);
-            i += 8;
+        #[allow(clippy::indexing_slicing)]
+        for i in 0..(LANE_BYTES / 8) {
+            c0 = _mm_crc32_u64(c0, u64::from_le_bytes(w0s[i]));
+            c1 = _mm_crc32_u64(c1, u64::from_le_bytes(w1s[i]));
+            c2 = _mm_crc32_u64(c2, u64::from_le_bytes(w2s[i]));
         }
 
         #[allow(clippy::cast_possible_truncation)]
@@ -347,33 +340,19 @@ unsafe fn __rcore_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
         #[allow(clippy::cast_possible_truncation)]
         let merged = shift_4096(combined01) ^ (c2 as u32);
         crc = u64::from(merged);
-
-        // SAFETY: `rem >= BLOCK_BYTES`.
-        ptr = unsafe { ptr.add(BLOCK_BYTES) };
-        rem -= BLOCK_BYTES;
     }
 
-    while rem >= 8 {
-        // SAFETY: `rem >= 8`.
-        let word = unsafe { ptr.cast::<u64>().read_unaligned() };
-        crc = _mm_crc32_u64(crc, word);
-        // SAFETY: `rem >= 8`.
-        ptr = unsafe { ptr.add(8) };
-        rem -= 8;
+    let (words, tail) = rem.as_chunks::<8>();
+    for &w in words {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(w));
     }
 
     #[allow(clippy::cast_possible_truncation)]
     let mut crc32 = crc as u32;
-    while rem > 0 {
-        // SAFETY: `rem > 0`.
-        let byte = unsafe { ptr.read() };
+    for &byte in tail {
         crc32 = _mm_crc32_u8(crc32, byte);
-        // SAFETY: `rem > 0`.
-        ptr = unsafe { ptr.add(1) };
-        rem -= 1;
     }
 
-    invariant!(rem == 0);
     !crc32
 }
 
@@ -382,46 +361,26 @@ unsafe fn __rcore_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "crc")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment)]
-unsafe fn __rcore_isa_arm_crc32c(init: u32, data: &[u8]) -> u32 {
+#[allow(unsafe_code)]
+fn __rcore_isa_arm_crc32c(init: u32, data: &[u8]) -> u32 {
     use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
 
-    let mut ptr = data.as_ptr();
-    let mut rem = data.len();
     let mut crc = !init;
-
-    while rem >= 8 {
-        // SAFETY: `rem >= 8`.
-        let word = unsafe { ptr.cast::<u64>().read_unaligned() };
-        crc = __crc32cd(crc, word);
-        // SAFETY: `rem >= 8`.
-        ptr = unsafe { ptr.add(8) };
-        rem -= 8;
+    let (chunks, mut rem) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        crc = __crc32cd(crc, u64::from_le_bytes(chunk));
     }
-    if rem >= 4 {
-        // SAFETY: `rem >= 4`.
-        let word = unsafe { ptr.cast::<u32>().read_unaligned() };
-        crc = __crc32cw(crc, word);
-        // SAFETY: `rem >= 4`.
-        ptr = unsafe { ptr.add(4) };
-        rem -= 4;
+    if let Some((&w, rest)) = rem.split_first_chunk::<4>() {
+        crc = __crc32cw(crc, u32::from_le_bytes(w));
+        rem = rest;
     }
-    if rem >= 2 {
-        // SAFETY: `rem >= 2`.
-        let half = unsafe { ptr.cast::<u16>().read_unaligned() };
-        crc = __crc32ch(crc, half);
-        // SAFETY: `rem >= 2`.
-        ptr = unsafe { ptr.add(2) };
-        rem -= 2;
+    if let Some((&h, rest)) = rem.split_first_chunk::<2>() {
+        crc = __crc32ch(crc, u16::from_le_bytes(h));
+        rem = rest;
     }
-    if rem == 1 {
-        // SAFETY: `rem == 1`.
-        let byte = unsafe { ptr.read() };
-        crc = __crc32cb(crc, byte);
-        rem = 0;
+    if let Some((&b, _)) = rem.split_first() {
+        crc = __crc32cb(crc, b);
     }
-
-    invariant!(rem == 0);
     !crc
 }
 

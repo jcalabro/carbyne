@@ -1,5 +1,6 @@
 //! Typed Linux bootstrap capability constructors built over [`rcore_sys::sys`] raw syscalls.
 
+use core::ffi::CStr;
 use core::mem::MaybeUninit;
 
 use rcore_net::SocketAddr;
@@ -16,7 +17,7 @@ use rcore_sys::{Errno, Fd};
 use crate::RawIoHandle;
 use crate::{DirCap, TcpConn, TcpListenerCap, UdpSock};
 
-fn with_stack_c_path<R, F: FnOnce(*const u8) -> Result<R, Errno>>(
+fn with_stack_c_path<R, F: FnOnce(&CStr) -> Result<R, Errno>>(
     path: &[u8],
     f: F,
 ) -> Result<R, Errno> {
@@ -29,78 +30,69 @@ fn with_stack_c_path<R, F: FnOnce(*const u8) -> Result<R, Errno>>(
     let mut scratch = [const { MaybeUninit::<u8>::uninit() }; 4096];
     let mut pb = PathBuf::from_uninit_slice(&mut scratch).map_err(|_| Errno::EINVAL)?;
     pb.set_bytes(path).map_err(|_| Errno::EINVAL)?;
-    f(pb.as_bytes_with_nul().as_ptr())
+    f(pb.as_cstr())
 }
 
 /// Synchronously opens a bootstrap [`DirCap`] via `SYS_OPENAT2`.
-#[allow(unsafe_code)]
 pub fn open_dir_sync(base_dir: DirFd, path: &[u8], resolve: ResolveFlags) -> Result<DirCap, Errno> {
     let how = OpenHow::open_dir()
         .with_resolve(resolve)
         .map_err(|_| Errno::EINVAL)?;
-    with_stack_c_path(path, |c_ptr| {
+    with_stack_c_path(path, |c_path| {
         #[cfg(not(miri))]
         {
-            let how_ptr = (&raw const how).cast::<u8>();
-            // SAFETY: `c_ptr` is NUL-terminated and `how` is a valid 24-byte `OpenHow`.
-            let fd = unsafe { sys::openat2_raw(base_dir.as_raw(), c_ptr, how_ptr, OpenHow::SIZE) }?;
+            let fd = sys::openat2_raw(base_dir.as_raw(), c_path, how.flags, how.mode, how.resolve)?;
             Ok(DirCap::from_raw(RawIoHandle::OsFd(fd)))
         }
         #[cfg(miri)]
         {
-            let _ = (base_dir, how, c_ptr);
+            let _ = (base_dir, how, c_path);
             Err(Errno::ENOSYS)
         }
     })
 }
 
 /// Synchronously creates a directory relative to `base_dir` (`SYS_MKDIRAT`).
-#[allow(unsafe_code)]
 pub fn mkdir_at_sync(base_dir: DirFd, path: &[u8], mode: FileMode) -> Result<(), Errno> {
-    with_stack_c_path(path, |c_ptr| {
+    with_stack_c_path(path, |c_path| {
         #[cfg(not(miri))]
         {
-            // SAFETY: `c_ptr` is NUL-terminated.
-            unsafe { sys::mkdirat_raw(base_dir.as_raw(), c_ptr, mode.bits()) }
+            sys::mkdirat_raw(base_dir.as_raw(), c_path, mode.bits())
         }
         #[cfg(miri)]
         {
-            let _ = (base_dir, mode, c_ptr);
+            let _ = (base_dir, mode, c_path);
             Err(Errno::ENOSYS)
         }
     })
 }
 
 /// Synchronously unlinks a file or empty directory (`AT_REMOVEDIR = 0x200`) relative to `base_dir`.
-#[allow(unsafe_code)]
 pub fn unlink_at_sync(base_dir: DirFd, path: &[u8], flags: u32) -> Result<(), Errno> {
-    with_stack_c_path(path, |c_ptr| {
+    with_stack_c_path(path, |c_path| {
         #[cfg(not(miri))]
         {
-            // SAFETY: `c_ptr` is NUL-terminated.
-            unsafe { sys::unlinkat_raw(base_dir.as_raw(), c_ptr, flags) }
+            sys::unlinkat_raw(base_dir.as_raw(), c_path, flags)
         }
         #[cfg(miri)]
         {
-            let _ = (base_dir, flags, c_ptr);
+            let _ = (base_dir, flags, c_path);
             Err(Errno::ENOSYS)
         }
     })
 }
 
 /// Synchronously creates a symbolic link `link_path` inside `new_dir` pointing to `target`.
-#[allow(unsafe_code)]
 pub fn symlink_at_sync(target: &[u8], new_dir: DirFd, link_path: &[u8]) -> Result<(), Errno> {
-    with_stack_c_path(target, |target_ptr| {
-        with_stack_c_path(link_path, |link_ptr| {
+    with_stack_c_path(target, |target_c| {
+        with_stack_c_path(link_path, |link_c| {
             #[cfg(not(miri))]
             {
-                // SAFETY: `target_ptr` and `link_ptr` are NUL-terminated stack buffers.
-                unsafe { sys::symlinkat_raw(target_ptr, new_dir.as_raw(), link_ptr) }
+                sys::symlinkat_raw(target_c, new_dir.as_raw(), link_c)
             }
             #[cfg(miri)]
             {
-                let _ = (new_dir, target_ptr, link_ptr);
+                let _ = (new_dir, target_c, link_c);
                 Err(Errno::ENOSYS)
             }
         })

@@ -28,7 +28,9 @@ const SLOT_TAG_MASK: u32 = 0x0000_FFFF;
 const SLOT_WOKEN_BIT: u32 = 0x0001_0000;
 
 /// Optional cross-thread wakeup hook invoked when an external `Waker::wake()` fires on a sleeping shard.
-pub type RemoteWakeNotifyFn = fn(*const ());
+pub trait RemoteWakeNotify: Sync {
+    fn notify(&self);
+}
 
 /// Type-erased target stored in [`WAKER_REGISTRY`] while a shard is live.
 #[repr(C)]
@@ -37,16 +39,9 @@ pub(crate) struct WakerPage<'a> {
     slot_state: &'a [AtomicU32],
     has_pending: AtomicBool,
     ever_used: AtomicBool,
-    has_notify: AtomicBool,
-    notify: UnsafeCell<Option<(RemoteWakeNotifyFn, *const ())>>,
+    notify_enabled: AtomicBool,
+    notify: Option<&'a dyn RemoteWakeNotify>,
 }
-
-// SAFETY: `WakerPage` uses atomics across threads; `notify` is guarded by `has_notify` `Release`/`Acquire`.
-#[allow(unsafe_code)]
-unsafe impl Send for WakerPage<'_> {}
-// SAFETY: Shared references perform only atomic operations.
-#[allow(unsafe_code)]
-unsafe impl Sync for WakerPage<'_> {}
 
 struct RegistrySlot {
     readers_alive: AtomicUsize,
@@ -261,7 +256,7 @@ fn waker_wake(data: *const ()) {
     waker_wake_by_ref(data);
 }
 
-#[allow(unsafe_code, clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 fn waker_wake_by_ref(data: *const ()) {
     let word = data.addr();
     let (reg_idx, epoch, slot_idx, gen_tag) = unpack_waker_word(word);
@@ -299,12 +294,11 @@ fn waker_wake_by_ref(data: *const ()) {
         if let Some(w_cell) = page.remote_words.get(wi) {
             let prev = w_cell.fetch_or(bit, Ordering::Release);
             page.has_pending.store(true, Ordering::Release);
-            if (prev & bit) == 0 && page.has_notify.load(Ordering::Acquire) {
-                // SAFETY: `notify` is initialized before `has_notify` is published with `Release`.
-                let hook = unsafe { *page.notify.get() };
-                if let Some((notify, ctx)) = hook {
-                    notify(ctx);
-                }
+            if (prev & bit) == 0
+                && page.notify_enabled.load(Ordering::Acquire)
+                && let Some(notify) = page.notify
+            {
+                notify.notify();
             }
         }
     });
@@ -432,12 +426,17 @@ pub(crate) struct WakerTable<'a> {
 
 impl<'a> WakerTable<'a> {
     #[allow(unsafe_code, clippy::cast_possible_truncation)]
-    pub(crate) fn new_in(arena: &mut Arena<'a>, max_tasks: u32) -> Result<Self, AllocError> {
+    pub(crate) fn new_in(
+        arena: &mut Arena<'a>,
+        max_tasks: u32,
+        notify: Option<&'a dyn RemoteWakeNotify>,
+    ) -> Result<Self, AllocError> {
         if max_tasks > MAX_WAKER_SLOTS_PER_SHARD {
             return Err(AllocError::LayoutOverflow);
         }
         let cap = max_tasks as usize;
         let word_count = cap.div_ceil(64);
+        let notify_enabled = notify.is_some();
 
         {
             let mut probe = arena.checkpoint();
@@ -448,8 +447,8 @@ impl<'a> WakerTable<'a> {
                 slot_state: &[],
                 has_pending: AtomicBool::new(false),
                 ever_used: AtomicBool::new(false),
-                has_notify: AtomicBool::new(false),
-                notify: UnsafeCell::new(None),
+                notify_enabled: AtomicBool::new(notify_enabled),
+                notify,
             })?;
             let _ = probe.alloc_uninit::<Waker>(cap)?;
             let _ = probe.alloc_uninit::<UnsafeCell<Context<'a>>>(cap)?;
@@ -462,8 +461,8 @@ impl<'a> WakerTable<'a> {
             slot_state,
             has_pending: AtomicBool::new(false),
             ever_used: AtomicBool::new(false),
-            has_notify: AtomicBool::new(false),
-            notify: UnsafeCell::new(None),
+            notify_enabled: AtomicBool::new(notify_enabled),
+            notify,
         })?;
         let page_nn: NonNull<WakerPage<'static>> = NonNull::from(page).cast();
         let Some((reg_idx, epoch)) = WAKER_REGISTRY.register(page_nn) else {
@@ -517,18 +516,8 @@ impl<'a> WakerTable<'a> {
 
     #[inline]
     pub(crate) fn clear_remote_notify_and_unregister(&mut self) {
-        self.page.has_notify.store(false, Ordering::Release);
+        self.page.notify_enabled.store(false, Ordering::Release);
         self.unregister();
-    }
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) fn set_remote_notify(&self, notify_fn: RemoteWakeNotifyFn, ctx: *const ()) {
-        self.page.has_notify.store(false, Ordering::Release);
-        // SAFETY: Called on the owning shard during initialization before remote threads wake slots.
-        unsafe {
-            *self.page.notify.get() = Some((notify_fn, ctx));
-        }
-        self.page.has_notify.store(true, Ordering::Release);
     }
 
     #[must_use]

@@ -206,47 +206,90 @@ fn scramble_acc_scalar(acc: &mut [u64; 8], secret: &[u8]) {
     }
 }
 
-/// Baseline SSE2 `accumulate_512` (`x86-64-v1` compliant).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
+fn load_m128i(bytes: &[u8; 16]) -> core::arch::x86_64::__m128i {
+    // SAFETY: `bytes` has 16 readable bytes for an unaligned load.
+    unsafe { core::arch::x86_64::_mm_loadu_si128(bytes.as_ptr().cast()) }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+#[allow(unsafe_code, clippy::cast_ptr_alignment)]
+fn load_acc_m128i(acc: &[u64; 2]) -> core::arch::x86_64::__m128i {
+    // SAFETY: `acc` holds 2 `u64`s (16 readable bytes).
+    unsafe { core::arch::x86_64::_mm_loadu_si128(acc.as_ptr().cast()) }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
+#[allow(unsafe_code, clippy::cast_ptr_alignment)]
+fn store_acc_m128i(acc: &mut [u64; 2], v: core::arch::x86_64::__m128i) {
+    // SAFETY: `acc` holds 2 writable `u64`s (16 writable bytes).
+    unsafe { core::arch::x86_64::_mm_storeu_si128(acc.as_mut_ptr().cast(), v) }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline]
+#[allow(unsafe_code, clippy::cast_ptr_alignment)]
+fn __rcore_isa_avx2_load_m256i(bytes: &[u8; 32]) -> core::arch::x86_64::__m256i {
+    // SAFETY: `bytes` has 32 readable bytes for an unaligned load.
+    unsafe { core::arch::x86_64::_mm256_loadu_si256(bytes.as_ptr().cast()) }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline]
+#[allow(unsafe_code, clippy::cast_ptr_alignment)]
+fn __rcore_isa_avx2_load_acc_m256i(acc: &[u64; 4]) -> core::arch::x86_64::__m256i {
+    // SAFETY: `acc` holds 4 `u64`s (32 readable bytes).
+    unsafe { core::arch::x86_64::_mm256_loadu_si256(acc.as_ptr().cast()) }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline]
+#[allow(unsafe_code, clippy::cast_ptr_alignment)]
+fn __rcore_isa_avx2_store_acc_m256i(acc: &mut [u64; 4], v: core::arch::x86_64::__m256i) {
+    // SAFETY: `acc` holds 4 writable `u64`s (32 writable bytes).
+    unsafe { core::arch::x86_64::_mm256_storeu_si256(acc.as_mut_ptr().cast(), v) }
+}
+
+/// Baseline SSE2 `accumulate_512` (`x86-64-v1` compliant).
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[inline]
 fn accumulate_512_sse2(acc: &mut [u64; 8], input: &[u8], secret: &[u8]) {
-    use core::arch::x86_64::{
-        __m128i, _mm_add_epi64, _mm_loadu_si128, _mm_mul_epu32, _mm_shuffle_epi32,
-        _mm_storeu_si128, _mm_xor_si128,
-    };
+    use core::arch::x86_64::{_mm_add_epi64, _mm_mul_epu32, _mm_shuffle_epi32, _mm_xor_si128};
 
     invariant!(input.len() >= STRIPE_LEN && secret.len() >= STRIPE_LEN);
-    let acc_ptr = acc.as_mut_ptr().cast::<__m128i>();
-    let in_ptr = input.as_ptr().cast::<__m128i>();
-    let sec_ptr = secret.as_ptr().cast::<__m128i>();
+    let in_chunks = input.as_chunks::<16>().0;
+    let sec_chunks = secret.as_chunks::<16>().0;
+    let acc_chunks = acc.as_chunks_mut::<2>().0;
 
-    let mut i = 0usize;
-    while i < 4 {
-        // SAFETY: `i < 4` -> within 64-byte `input`.
-        let p_in = unsafe { in_ptr.add(i) };
-        // SAFETY: `p_in` has 16 readable bytes.
-        let data_vec = unsafe { _mm_loadu_si128(p_in) };
-        // SAFETY: `i < 4` -> within 64-byte `secret`.
-        let p_sec = unsafe { sec_ptr.add(i) };
-        // SAFETY: `p_sec` has 16 readable bytes.
-        let key_vec = unsafe { _mm_loadu_si128(p_sec) };
+    for ((acc_pair, in_chunk), sec_chunk) in acc_chunks
+        .iter_mut()
+        .zip(in_chunks.iter())
+        .zip(sec_chunks.iter())
+    {
+        let data_vec = load_m128i(in_chunk);
+        let key_vec = load_m128i(sec_chunk);
         let data_key = _mm_xor_si128(data_vec, key_vec);
         let data_key_lo = _mm_shuffle_epi32::<0x31>(data_key);
         let product = _mm_mul_epu32(data_key, data_key_lo);
         let data_swap = _mm_shuffle_epi32::<0x4E>(data_vec);
-        // SAFETY: `i < 4` -> within 64-byte `acc`.
-        let p_acc = unsafe { acc_ptr.add(i) };
-        // SAFETY: `p_acc` has 16 readable bytes.
-        let acc_vec = unsafe { _mm_loadu_si128(p_acc) };
+        let acc_vec = load_acc_m128i(acc_pair);
         let sum = _mm_add_epi64(acc_vec, data_swap);
         let res = _mm_add_epi64(product, sum);
-        // SAFETY: `p_acc` has 16 writable bytes.
-        unsafe {
-            _mm_storeu_si128(p_acc, res);
-        }
-        i += 1;
+        store_acc_m128i(acc_pair, res);
     }
 }
 
@@ -254,43 +297,67 @@ fn accumulate_512_sse2(acc: &mut [u64; 8], input: &[u8], secret: &[u8]) {
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
 #[inline]
-#[allow(unsafe_code, clippy::cast_ptr_alignment)]
 fn scramble_acc_sse2(acc: &mut [u64; 8], secret: &[u8]) {
     use core::arch::x86_64::{
-        __m128i, _mm_add_epi64, _mm_loadu_si128, _mm_mul_epu32, _mm_set1_epi32, _mm_shuffle_epi32,
-        _mm_slli_epi64, _mm_srli_epi64, _mm_storeu_si128, _mm_xor_si128,
+        _mm_add_epi64, _mm_mul_epu32, _mm_set1_epi32, _mm_shuffle_epi32, _mm_slli_epi64,
+        _mm_srli_epi64, _mm_xor_si128,
     };
 
     invariant!(secret.len() >= STRIPE_LEN);
-    let acc_ptr = acc.as_mut_ptr().cast::<__m128i>();
-    let sec_ptr = secret.as_ptr().cast::<__m128i>();
     #[allow(clippy::cast_possible_wrap)]
     let prime32 = _mm_set1_epi32(PRIME32_1 as i32);
+    let sec_chunks = secret.as_chunks::<16>().0;
+    let acc_chunks = acc.as_chunks_mut::<2>().0;
 
-    let mut i = 0usize;
-    while i < 4 {
-        // SAFETY: `i < 4` -> within 64-byte `acc`.
-        let p_acc = unsafe { acc_ptr.add(i) };
-        // SAFETY: `p_acc` has 16 readable bytes.
-        let acc_vec = unsafe { _mm_loadu_si128(p_acc) };
+    for (acc_pair, sec_chunk) in acc_chunks.iter_mut().zip(sec_chunks.iter()) {
+        let acc_vec = load_acc_m128i(acc_pair);
         let shifted = _mm_srli_epi64::<47>(acc_vec);
         let data_vec = _mm_xor_si128(acc_vec, shifted);
-        // SAFETY: `i < 4` -> within 64-byte `secret`.
-        let p_sec = unsafe { sec_ptr.add(i) };
-        // SAFETY: `p_sec` has 16 readable bytes.
-        let key_vec = unsafe { _mm_loadu_si128(p_sec) };
+        let key_vec = load_m128i(sec_chunk);
         let data_key = _mm_xor_si128(data_vec, key_vec);
 
         let data_key_hi = _mm_shuffle_epi32::<0x31>(data_key);
         let prod_lo = _mm_mul_epu32(data_key, prime32);
         let prod_hi = _mm_mul_epu32(data_key_hi, prime32);
         let res = _mm_add_epi64(prod_lo, _mm_slli_epi64::<32>(prod_hi));
-        // SAFETY: `p_acc` has 16 writable bytes.
-        unsafe {
-            _mm_storeu_si128(p_acc, res);
-        }
-        i += 1;
+        store_acc_m128i(acc_pair, res);
     }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline]
+#[allow(unsafe_code)]
+fn __rcore_isa_avx2_accumulate_stripe(
+    a0: &mut core::arch::x86_64::__m256i,
+    a1: &mut core::arch::x86_64::__m256i,
+    stripe: &[u8; STRIPE_LEN],
+    sec: &[u8; STRIPE_LEN],
+) {
+    use core::arch::x86_64::{
+        _mm256_add_epi64, _mm256_mul_epu32, _mm256_shuffle_epi32, _mm256_srli_epi64,
+        _mm256_xor_si256,
+    };
+
+    let [in0, in1] = stripe.as_chunks::<32>().0 else {
+        return;
+    };
+    let [sec0, sec1] = sec.as_chunks::<32>().0 else {
+        return;
+    };
+
+    let d0 = __rcore_isa_avx2_load_m256i(in0);
+    let k0 = __rcore_isa_avx2_load_m256i(sec0);
+    let dk0 = _mm256_xor_si256(d0, k0);
+    let p0 = _mm256_mul_epu32(dk0, _mm256_srli_epi64::<32>(dk0));
+    *a0 = _mm256_add_epi64(_mm256_add_epi64(*a0, _mm256_shuffle_epi32::<0x4E>(d0)), p0);
+
+    let d1 = __rcore_isa_avx2_load_m256i(in1);
+    let k1 = __rcore_isa_avx2_load_m256i(sec1);
+    let dk1 = _mm256_xor_si256(d1, k1);
+    let p1 = _mm256_mul_epu32(dk1, _mm256_srli_epi64::<32>(dk1));
+    *a1 = _mm256_add_epi64(_mm256_add_epi64(*a1, _mm256_shuffle_epi32::<0x4E>(d1)), p1);
 }
 
 /// AVX2-accelerated stripe loop in `.rcore_isa`.
@@ -298,76 +365,34 @@ fn scramble_acc_sse2(acc: &mut [u64; 8], secret: &[u8]) {
 #[target_feature(enable = "avx2")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment)]
-unsafe fn __rcore_isa_avx2_xxh3_accumulate_loop(
+#[allow(unsafe_code)]
+fn __rcore_isa_avx2_xxh3_accumulate_loop(
     acc: &mut [u64; 8],
     input: &[u8],
     secret: &[u8],
     nb_stripes: usize,
 ) {
-    use core::arch::x86_64::{
-        __m256i, _mm256_add_epi64, _mm256_loadu_si256, _mm256_mul_epu32, _mm256_shuffle_epi32,
-        _mm256_srli_epi64, _mm256_storeu_si256, _mm256_xor_si256,
-    };
-
     invariant!(input.len() >= nb_stripes * STRIPE_LEN);
     invariant!(secret.len() >= (nb_stripes - 1) * SECRET_CONSUME_RATE + STRIPE_LEN);
 
-    let acc_ptr = acc.as_mut_ptr().cast::<__m256i>();
-    // SAFETY: `acc` holds 8 `u64`s = 2 `__m256i` vectors.
-    let acc_ptr1 = unsafe { acc_ptr.add(1) };
-    // SAFETY: `acc_ptr` has 32 readable bytes.
-    let mut a0 = unsafe { _mm256_loadu_si256(acc_ptr) };
-    // SAFETY: `acc_ptr1` has 32 readable bytes.
-    let mut a1 = unsafe { _mm256_loadu_si256(acc_ptr1) };
+    let [acc0, acc1] = acc.as_chunks_mut::<4>().0 else {
+        return;
+    };
+    let mut a0 = __rcore_isa_avx2_load_acc_m256i(acc0);
+    let mut a1 = __rcore_isa_avx2_load_acc_m256i(acc1);
 
-    let mut n = 0usize;
-    while n < nb_stripes {
-        let in_off = n * STRIPE_LEN;
-        let sec_off = n * SECRET_CONSUME_RATE;
-
-        // SAFETY: `in_off + 64 <= input.len()`.
-        let in_ptr = unsafe { input.as_ptr().add(in_off) }.cast::<__m256i>();
-        // SAFETY: `sec_off + 64 <= secret.len()`.
-        let sec_ptr = unsafe { secret.as_ptr().add(sec_off) }.cast::<__m256i>();
-
-        // Lane 0 (elements 0..4)
-        // SAFETY: `in_ptr` has 32 readable bytes.
-        let d0 = unsafe { _mm256_loadu_si256(in_ptr) };
-        // SAFETY: `sec_ptr` has 32 readable bytes.
-        let k0 = unsafe { _mm256_loadu_si256(sec_ptr) };
-        let dk0 = _mm256_xor_si256(d0, k0);
-        let dk0_hi = _mm256_srli_epi64::<32>(dk0);
-        let p0 = _mm256_mul_epu32(dk0, dk0_hi);
-        let s0 = _mm256_shuffle_epi32::<0x4E>(d0);
-        a0 = _mm256_add_epi64(_mm256_add_epi64(a0, s0), p0);
-
-        // Lane 1 (elements 4..8)
-        // SAFETY: `in_ptr.add(1)` is within the 64-byte stripe.
-        let in_ptr1 = unsafe { in_ptr.add(1) };
-        // SAFETY: `in_ptr1` has 32 readable bytes.
-        let d1 = unsafe { _mm256_loadu_si256(in_ptr1) };
-        // SAFETY: `sec_ptr.add(1)` is within the 64-byte secret slice.
-        let sec_ptr1 = unsafe { sec_ptr.add(1) };
-        // SAFETY: `sec_ptr1` has 32 readable bytes.
-        let k1 = unsafe { _mm256_loadu_si256(sec_ptr1) };
-        let dk1 = _mm256_xor_si256(d1, k1);
-        let dk1_hi = _mm256_srli_epi64::<32>(dk1);
-        let p1 = _mm256_mul_epu32(dk1, dk1_hi);
-        let s1 = _mm256_shuffle_epi32::<0x4E>(d1);
-        a1 = _mm256_add_epi64(_mm256_add_epi64(a1, s1), p1);
-
-        n += 1;
+    let stripes = input.as_chunks::<STRIPE_LEN>().0;
+    for (n, stripe) in stripes.iter().take(nb_stripes).enumerate() {
+        if let Some(sec) = secret
+            .get(n * SECRET_CONSUME_RATE..)
+            .and_then(<[u8]>::first_chunk::<STRIPE_LEN>)
+        {
+            __rcore_isa_avx2_accumulate_stripe(&mut a0, &mut a1, stripe, sec);
+        }
     }
 
-    // SAFETY: `acc_ptr` points to 32 writable bytes.
-    unsafe {
-        _mm256_storeu_si256(acc_ptr, a0);
-    }
-    // SAFETY: `acc_ptr1` points to bytes 32..64 of `acc`.
-    unsafe {
-        _mm256_storeu_si256(acc_ptr1, a1);
-    }
+    __rcore_isa_avx2_store_acc_m256i(acc0, a0);
+    __rcore_isa_avx2_store_acc_m256i(acc1, a1);
 }
 
 /// AVX2-accelerated `scramble_acc` in `.rcore_isa`.
@@ -375,87 +400,94 @@ unsafe fn __rcore_isa_avx2_xxh3_accumulate_loop(
 #[target_feature(enable = "avx2")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment)]
-unsafe fn __rcore_isa_avx2_xxh3_scramble_acc(acc: &mut [u64; 8], secret: &[u8]) {
+#[allow(unsafe_code)]
+fn __rcore_isa_avx2_xxh3_scramble_acc(acc: &mut [u64; 8], secret: &[u8]) {
     use core::arch::x86_64::{
-        __m256i, _mm256_add_epi64, _mm256_loadu_si256, _mm256_mul_epu32, _mm256_set1_epi32,
-        _mm256_slli_epi64, _mm256_srli_epi64, _mm256_storeu_si256, _mm256_xor_si256,
+        _mm256_add_epi64, _mm256_mul_epu32, _mm256_set1_epi32, _mm256_slli_epi64,
+        _mm256_srli_epi64, _mm256_xor_si256,
     };
 
     invariant!(secret.len() >= STRIPE_LEN);
-    let acc_ptr = acc.as_mut_ptr().cast::<__m256i>();
-    let sec_ptr = secret.as_ptr().cast::<__m256i>();
     #[allow(clippy::cast_possible_wrap)]
     let prime32 = _mm256_set1_epi32(PRIME32_1 as i32);
+    let sec_chunks = secret.as_chunks::<32>().0;
+    let acc_chunks = acc.as_chunks_mut::<4>().0;
 
-    let mut i = 0usize;
-    while i < 2 {
-        // SAFETY: `i < 2` -> within 64-byte `acc`.
-        let p_acc = unsafe { acc_ptr.add(i) };
-        // SAFETY: `p_acc` has 32 readable bytes.
-        let acc_vec = unsafe { _mm256_loadu_si256(p_acc) };
+    for (acc_quad, sec_chunk) in acc_chunks.iter_mut().zip(sec_chunks.iter()) {
+        let acc_vec = __rcore_isa_avx2_load_acc_m256i(acc_quad);
         let shifted = _mm256_srli_epi64::<47>(acc_vec);
         let data_vec = _mm256_xor_si256(acc_vec, shifted);
-        // SAFETY: `i < 2` -> within 64-byte `secret`.
-        let p_sec = unsafe { sec_ptr.add(i) };
-        // SAFETY: `p_sec` has 32 readable bytes.
-        let key_vec = unsafe { _mm256_loadu_si256(p_sec) };
+        let key_vec = __rcore_isa_avx2_load_m256i(sec_chunk);
         let data_key = _mm256_xor_si256(data_vec, key_vec);
 
         let data_key_hi = _mm256_srli_epi64::<32>(data_key);
         let prod_lo = _mm256_mul_epu32(data_key, prime32);
         let prod_hi = _mm256_mul_epu32(data_key_hi, prime32);
         let res = _mm256_add_epi64(prod_lo, _mm256_slli_epi64::<32>(prod_hi));
-        // SAFETY: `p_acc` has 32 writable bytes.
-        unsafe {
-            _mm256_storeu_si256(p_acc, res);
-        }
-        i += 1;
+        __rcore_isa_avx2_store_acc_m256i(acc_quad, res);
     }
+}
+
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(unsafe_code)]
+fn load_u64x2_bytes(bytes: &[u8; 16]) -> core::arch::aarch64::uint64x2_t {
+    // SAFETY: `bytes` has 16 readable bytes for an unaligned NEON load.
+    let raw = unsafe { core::arch::aarch64::vld1q_u8(bytes.as_ptr()) };
+    core::arch::aarch64::vreinterpretq_u64_u8(raw)
+}
+
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(unsafe_code)]
+fn load_acc_u64x2(acc: &[u64; 2]) -> core::arch::aarch64::uint64x2_t {
+    // SAFETY: `acc` holds 2 readable `u64`s.
+    unsafe { core::arch::aarch64::vld1q_u64(acc.as_ptr()) }
+}
+
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(unsafe_code)]
+fn store_acc_u64x2(acc: &mut [u64; 2], v: core::arch::aarch64::uint64x2_t) {
+    // SAFETY: `acc` holds 2 writable `u64`s.
+    unsafe { core::arch::aarch64::vst1q_u64(acc.as_mut_ptr(), v) }
 }
 
 /// Baseline NEON `accumulate_512` on `aarch64`.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
 #[inline]
-#[allow(unsafe_code)]
 fn accumulate_512_neon(acc: &mut [u64; 8], input: &[u8], secret: &[u8]) {
     use core::arch::aarch64::{
-        vaddq_u64, veorq_u64, vextq_u64, vget_high_u32, vget_low_u32, vld1q_u8, vld1q_u64,
-        vmlal_u32, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vst1q_u64, vuzp1q_u32, vuzp2q_u32,
+        vaddq_u64, veorq_u64, vextq_u64, vget_high_u32, vget_low_u32, vmlal_u32,
+        vreinterpretq_u32_u64, vuzp1q_u32, vuzp2q_u32,
     };
 
     invariant!(input.len() >= STRIPE_LEN && secret.len() >= STRIPE_LEN);
-    let mut i = 0usize;
-    while i < 4 {
-        let off = i * 16;
-        // SAFETY: `off + 16 <= 64 <= input.len()`.
-        let p_in = unsafe { input.as_ptr().add(off) };
-        // SAFETY: `p_in` has 16 readable bytes.
-        let data_bytes = unsafe { vld1q_u8(p_in) };
-        let data_vec = vreinterpretq_u64_u8(data_bytes);
-        // SAFETY: `off + 16 <= 64 <= secret.len()`.
-        let p_sec = unsafe { secret.as_ptr().add(off) };
-        // SAFETY: `p_sec` has 16 readable bytes.
-        let key_bytes = unsafe { vld1q_u8(p_sec) };
-        let key_vec = vreinterpretq_u64_u8(key_bytes);
+    let in_chunks = input.as_chunks::<16>().0;
+    let sec_chunks = secret.as_chunks::<16>().0;
+    let acc_chunks = acc.as_chunks_mut::<2>().0;
+
+    for ((acc_pair, in_chunk), sec_chunk) in acc_chunks
+        .iter_mut()
+        .zip(in_chunks.iter())
+        .zip(sec_chunks.iter())
+    {
+        let data_vec = load_u64x2_bytes(in_chunk);
+        let key_vec = load_u64x2_bytes(sec_chunk);
 
         let data_key = vreinterpretq_u32_u64(veorq_u64(data_vec, key_vec));
         let lo = vget_low_u32(vuzp1q_u32(data_key, data_key));
         let hi = vget_high_u32(vuzp2q_u32(data_key, data_key));
         let data_swap = vextq_u64::<1>(data_vec, data_vec);
 
-        // SAFETY: `i * 2 + 2 <= 8`.
-        let acc_ptr = unsafe { acc.as_mut_ptr().add(i * 2) };
-        // SAFETY: `acc_ptr` holds 2 `u64`s.
-        let acc_vec = unsafe { vld1q_u64(acc_ptr) };
+        let acc_vec = load_acc_u64x2(acc_pair);
         let sum = vaddq_u64(acc_vec, data_swap);
         let res = vmlal_u32(sum, lo, hi);
-        // SAFETY: `acc_ptr` holds 2 writable `u64`s.
-        unsafe {
-            vst1q_u64(acc_ptr, res);
-        }
-        i += 1;
+        store_acc_u64x2(acc_pair, res);
     }
 }
 
@@ -564,161 +596,100 @@ fn scramble_acc(acc: &mut [u64; 8], secret: &[u8], features: CpuFeatures) {
 #[target_feature(enable = "avx2")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment)]
-unsafe fn __rcore_isa_avx2_xxh3_hash_long_loop(
+#[allow(unsafe_code)]
+fn __rcore_isa_avx2_xxh3_hash_long_loop(
     acc: &mut [u64; 8],
     input: &[u8],
     secret: &[u8; SECRET_DEFAULT_SIZE],
 ) {
     use core::arch::x86_64::{
-        __m256i, _mm256_add_epi64, _mm256_loadu_si256, _mm256_mul_epu32, _mm256_set1_epi32,
-        _mm256_shuffle_epi32, _mm256_slli_epi64, _mm256_srli_epi64, _mm256_storeu_si256,
-        _mm256_xor_si256,
+        _mm256_add_epi64, _mm256_mul_epu32, _mm256_set1_epi32, _mm256_slli_epi64,
+        _mm256_srli_epi64, _mm256_xor_si256,
     };
 
-    invariant!(input.len() > MIDSIZE_MAX);
-    let block_len = STRIPE_LEN * NB_STRIPES_PER_BLOCK;
-    let nb_blocks = (input.len() - 1) / block_len;
+    const BLOCK_LEN: usize = STRIPE_LEN * NB_STRIPES_PER_BLOCK;
 
-    let acc_ptr = acc.as_mut_ptr().cast::<__m256i>();
-    // SAFETY: `acc` holds 8 `u64`s = 2 `__m256i` vectors.
-    let acc_ptr1 = unsafe { acc_ptr.add(1) };
-    // SAFETY: `acc_ptr` has 32 readable bytes.
-    let mut a0 = unsafe { _mm256_loadu_si256(acc_ptr) };
-    // SAFETY: `acc_ptr1` has 32 readable bytes.
-    let mut a1 = unsafe { _mm256_loadu_si256(acc_ptr1) };
+    invariant!(input.len() > MIDSIZE_MAX);
+    let nb_blocks = (input.len() - 1) / BLOCK_LEN;
+
+    let [acc0, acc1] = acc.as_chunks_mut::<4>().0 else {
+        return;
+    };
+    let mut a0 = __rcore_isa_avx2_load_acc_m256i(acc0);
+    let mut a1 = __rcore_isa_avx2_load_acc_m256i(acc1);
 
     #[allow(clippy::cast_possible_wrap)]
     let prime32 = _mm256_set1_epi32(PRIME32_1 as i32);
-    // SAFETY: `SECRET_DEFAULT_SIZE - STRIPE_LEN == 128`, within 192-byte `secret`.
-    let last_sec0 =
-        unsafe { secret.as_ptr().add(SECRET_DEFAULT_SIZE - STRIPE_LEN) }.cast::<__m256i>();
-    // SAFETY: `last_sec0.add(1)` is offset 160, within 192-byte `secret`.
-    let last_sec1 = unsafe { last_sec0.add(1) };
-    // SAFETY: `last_sec0` has 32 readable bytes.
-    let lsk0 = unsafe { _mm256_loadu_si256(last_sec0) };
-    // SAFETY: `last_sec1` has 32 readable bytes.
-    let lsk1 = unsafe { _mm256_loadu_si256(last_sec1) };
+    let Some(last_sec) = secret
+        .get(SECRET_DEFAULT_SIZE - STRIPE_LEN..)
+        .and_then(<[u8]>::first_chunk::<STRIPE_LEN>)
+    else {
+        return;
+    };
+    let [last_s0, last_s1] = last_sec.as_chunks::<32>().0 else {
+        return;
+    };
+    let lsk0 = __rcore_isa_avx2_load_m256i(last_s0);
+    let lsk1 = __rcore_isa_avx2_load_m256i(last_s1);
 
-    let mut blk_idx = 0usize;
-    while blk_idx < nb_blocks {
-        let blk_base = blk_idx * block_len;
-        let mut s = 0usize;
-        while s < NB_STRIPES_PER_BLOCK {
-            // SAFETY: `blk_base + s * 64 + 64 <= input.len()`.
-            let in_p0 = unsafe { input.as_ptr().add(blk_base + s * STRIPE_LEN) }.cast::<__m256i>();
-            // SAFETY: `in_p0.add(1)` is within the 64-byte stripe.
-            let in_p1 = unsafe { in_p0.add(1) };
-            // SAFETY: `s * 8 + 64 <= 192`.
-            let sec_p0 = unsafe { secret.as_ptr().add(s * SECRET_CONSUME_RATE) }.cast::<__m256i>();
-            // SAFETY: `sec_p0.add(1)` is within 192-byte `secret`.
-            let sec_p1 = unsafe { sec_p0.add(1) };
+    if let Some(full_blocks_bytes) = input.get(..nb_blocks * BLOCK_LEN) {
+        let blocks = full_blocks_bytes.as_chunks::<BLOCK_LEN>().0;
+        for block in blocks {
+            let stripes = block.as_chunks::<STRIPE_LEN>().0;
+            for (s, stripe) in stripes.iter().enumerate() {
+                if let Some(sec) = secret
+                    .get(s * SECRET_CONSUME_RATE..)
+                    .and_then(<[u8]>::first_chunk::<STRIPE_LEN>)
+                {
+                    __rcore_isa_avx2_accumulate_stripe(&mut a0, &mut a1, stripe, sec);
+                }
+            }
 
-            // SAFETY: `in_p0` has 32 readable bytes.
-            let d0 = unsafe { _mm256_loadu_si256(in_p0) };
-            // SAFETY: `sec_p0` has 32 readable bytes.
-            let k0 = unsafe { _mm256_loadu_si256(sec_p0) };
-            let dk0 = _mm256_xor_si256(d0, k0);
-            let p0 = _mm256_mul_epu32(dk0, _mm256_srli_epi64::<32>(dk0));
-            a0 = _mm256_add_epi64(_mm256_add_epi64(a0, _mm256_shuffle_epi32::<0x4E>(d0)), p0);
-
-            // SAFETY: `in_p1` has 32 readable bytes.
-            let d1 = unsafe { _mm256_loadu_si256(in_p1) };
-            // SAFETY: `sec_p1` has 32 readable bytes.
-            let k1 = unsafe { _mm256_loadu_si256(sec_p1) };
-            let dk1 = _mm256_xor_si256(d1, k1);
-            let p1 = _mm256_mul_epu32(dk1, _mm256_srli_epi64::<32>(dk1));
-            a1 = _mm256_add_epi64(_mm256_add_epi64(a1, _mm256_shuffle_epi32::<0x4E>(d1)), p1);
-
-            s += 1;
+            // Inline scramble_acc directly in registers.
+            let sc0 = _mm256_xor_si256(_mm256_xor_si256(a0, _mm256_srli_epi64::<47>(a0)), lsk0);
+            a0 = _mm256_add_epi64(
+                _mm256_mul_epu32(sc0, prime32),
+                _mm256_slli_epi64::<32>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(sc0), prime32)),
+            );
+            let sc1 = _mm256_xor_si256(_mm256_xor_si256(a1, _mm256_srli_epi64::<47>(a1)), lsk1);
+            a1 = _mm256_add_epi64(
+                _mm256_mul_epu32(sc1, prime32),
+                _mm256_slli_epi64::<32>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(sc1), prime32)),
+            );
         }
-
-        // Inline scramble_acc directly in registers!
-        let sc0 = _mm256_xor_si256(_mm256_xor_si256(a0, _mm256_srli_epi64::<47>(a0)), lsk0);
-        a0 = _mm256_add_epi64(
-            _mm256_mul_epu32(sc0, prime32),
-            _mm256_slli_epi64::<32>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(sc0), prime32)),
-        );
-        let sc1 = _mm256_xor_si256(_mm256_xor_si256(a1, _mm256_srli_epi64::<47>(a1)), lsk1);
-        a1 = _mm256_add_epi64(
-            _mm256_mul_epu32(sc1, prime32),
-            _mm256_slli_epi64::<32>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(sc1), prime32)),
-        );
-
-        blk_idx += 1;
     }
 
-    let nb_stripes = ((input.len() - 1) - (block_len * nb_blocks)) / STRIPE_LEN;
-    let tail_base = nb_blocks * block_len;
-    let mut s = 0usize;
-    while s < nb_stripes {
-        // SAFETY: `tail_base + s * 64 + 64 <= input.len()`.
-        let in_p0 = unsafe { input.as_ptr().add(tail_base + s * STRIPE_LEN) }.cast::<__m256i>();
-        // SAFETY: `in_p0.add(1)` is within the 64-byte stripe.
-        let in_p1 = unsafe { in_p0.add(1) };
-        // SAFETY: `s * 8 + 64 <= 192`.
-        let sec_p0 = unsafe { secret.as_ptr().add(s * SECRET_CONSUME_RATE) }.cast::<__m256i>();
-        // SAFETY: `sec_p0.add(1)` is within 192-byte `secret`.
-        let sec_p1 = unsafe { sec_p0.add(1) };
-
-        // SAFETY: `in_p0` has 32 readable bytes.
-        let d0 = unsafe { _mm256_loadu_si256(in_p0) };
-        // SAFETY: `sec_p0` has 32 readable bytes.
-        let k0 = unsafe { _mm256_loadu_si256(sec_p0) };
-        let dk0 = _mm256_xor_si256(d0, k0);
-        let p0 = _mm256_mul_epu32(dk0, _mm256_srli_epi64::<32>(dk0));
-        a0 = _mm256_add_epi64(_mm256_add_epi64(a0, _mm256_shuffle_epi32::<0x4E>(d0)), p0);
-
-        // SAFETY: `in_p1` has 32 readable bytes.
-        let d1 = unsafe { _mm256_loadu_si256(in_p1) };
-        // SAFETY: `sec_p1` has 32 readable bytes.
-        let k1 = unsafe { _mm256_loadu_si256(sec_p1) };
-        let dk1 = _mm256_xor_si256(d1, k1);
-        let p1 = _mm256_mul_epu32(dk1, _mm256_srli_epi64::<32>(dk1));
-        a1 = _mm256_add_epi64(_mm256_add_epi64(a1, _mm256_shuffle_epi32::<0x4E>(d1)), p1);
-
-        s += 1;
+    let tail_base = nb_blocks * BLOCK_LEN;
+    let nb_stripes = ((input.len() - 1) - tail_base) / STRIPE_LEN;
+    if let Some(tail) = input.get(tail_base..) {
+        for (s, stripe) in tail
+            .as_chunks::<STRIPE_LEN>()
+            .0
+            .iter()
+            .take(nb_stripes)
+            .enumerate()
+        {
+            if let Some(sec) = secret
+                .get(s * SECRET_CONSUME_RATE..)
+                .and_then(<[u8]>::first_chunk::<STRIPE_LEN>)
+            {
+                __rcore_isa_avx2_accumulate_stripe(&mut a0, &mut a1, stripe, sec);
+            }
+        }
     }
 
     // Final overlapping stripe
-    // SAFETY: `input.len() >= 64`.
-    let last_in0 = unsafe { input.as_ptr().add(input.len() - STRIPE_LEN) }.cast::<__m256i>();
-    // SAFETY: `last_in0.add(1)` is within the final 64 bytes of `input`.
-    let last_in1 = unsafe { last_in0.add(1) };
-    // SAFETY: `SECRET_DEFAULT_SIZE - STRIPE_LEN - SECRET_LASTACC_START == 121`, `121 + 64 <= 192`.
-    let last_acc_s0 = unsafe {
+    if let (Some(last_stripe), Some(last_acc_sec)) = (
+        input.last_chunk::<STRIPE_LEN>(),
         secret
-            .as_ptr()
-            .add(SECRET_DEFAULT_SIZE - STRIPE_LEN - SECRET_LASTACC_START)
+            .get(SECRET_DEFAULT_SIZE - STRIPE_LEN - SECRET_LASTACC_START..)
+            .and_then(<[u8]>::first_chunk::<STRIPE_LEN>),
+    ) {
+        __rcore_isa_avx2_accumulate_stripe(&mut a0, &mut a1, last_stripe, last_acc_sec);
     }
-    .cast::<__m256i>();
-    // SAFETY: `last_acc_s0.add(1)` is offset 153, `153 + 32 <= 192`.
-    let last_acc_s1 = unsafe { last_acc_s0.add(1) };
 
-    // SAFETY: `last_in0` has 32 readable bytes.
-    let d0 = unsafe { _mm256_loadu_si256(last_in0) };
-    // SAFETY: `last_acc_s0` has 32 readable bytes.
-    let k0 = unsafe { _mm256_loadu_si256(last_acc_s0) };
-    let dk0 = _mm256_xor_si256(d0, k0);
-    let p0 = _mm256_mul_epu32(dk0, _mm256_srli_epi64::<32>(dk0));
-    a0 = _mm256_add_epi64(_mm256_add_epi64(a0, _mm256_shuffle_epi32::<0x4E>(d0)), p0);
-
-    // SAFETY: `last_in1` has 32 readable bytes.
-    let d1 = unsafe { _mm256_loadu_si256(last_in1) };
-    // SAFETY: `last_acc_s1` has 32 readable bytes.
-    let k1 = unsafe { _mm256_loadu_si256(last_acc_s1) };
-    let dk1 = _mm256_xor_si256(d1, k1);
-    let p1 = _mm256_mul_epu32(dk1, _mm256_srli_epi64::<32>(dk1));
-    a1 = _mm256_add_epi64(_mm256_add_epi64(a1, _mm256_shuffle_epi32::<0x4E>(d1)), p1);
-
-    // SAFETY: `acc_ptr` points to 32 writable bytes.
-    unsafe {
-        _mm256_storeu_si256(acc_ptr, a0);
-    }
-    // SAFETY: `acc_ptr1` points to bytes 32..64 of `acc`.
-    unsafe {
-        _mm256_storeu_si256(acc_ptr1, a1);
-    }
+    __rcore_isa_avx2_store_acc_m256i(acc0, a0);
+    __rcore_isa_avx2_store_acc_m256i(acc1, a1);
 }
 
 #[inline]

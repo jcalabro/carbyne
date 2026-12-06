@@ -288,9 +288,21 @@ impl MemoryMap {
     ) -> Result<Self, MapError> {
         use rcore_sys::sys as imp;
 
+        struct UnmapGuard {
+            ptr: NonNull<u8>,
+            len: usize,
+        }
+
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                // SAFETY: `UnmapGuard` exclusively owns `[ptr..ptr + len]` until disarmed via `forget`.
+                let _ = unsafe { imp::munmap_region(self.ptr, self.len) };
+            }
+        }
+
         let target_align = base_align.as_usize();
 
-        let (raw_ptr, raw_len, usable_ptr) = if is_explicit_hugetlb {
+        let (guard, usable_ptr) = if is_explicit_hugetlb {
             let extra = match config.huge_pages {
                 HugePagePolicy::Explicit2Mb => imp::MAP_HUGETLB | imp::MAP_HUGE_2MB,
                 HugePagePolicy::Explicit1Gb => imp::MAP_HUGETLB | imp::MAP_HUGE_1GB,
@@ -298,11 +310,23 @@ impl MemoryMap {
             };
             let ptr = imp::mmap_anonymous(usable_len, imp::PROT_READ | imp::PROT_WRITE, extra)
                 .map_err(MapError::Sys)?;
-            (ptr, usable_len, ptr)
+            (
+                UnmapGuard {
+                    ptr,
+                    len: usable_len,
+                },
+                ptr,
+            )
         } else if guard_bytes == 0 && target_align <= 4096 {
             let ptr = imp::mmap_anonymous(usable_len, imp::PROT_READ | imp::PROT_WRITE, 0)
                 .map_err(MapError::Sys)?;
-            (ptr, usable_len, ptr)
+            (
+                UnmapGuard {
+                    ptr,
+                    len: usable_len,
+                },
+                ptr,
+            )
         } else {
             // Linux guarantees at least 4 KiB alignment from `mmap`; over-reserve assuming 4 KiB
             // even when `config.page_size` is larger so `lead_pad + usable_len + guard_bytes`
@@ -318,44 +342,31 @@ impl MemoryMap {
             }
 
             let raw = imp::mmap_anonymous(reserve_len, imp::PROT_NONE, 0).map_err(MapError::Sys)?;
+            let guard = UnmapGuard {
+                ptr: raw,
+                len: reserve_len,
+            };
             let raw_addr = raw.as_ptr().addr();
             let aligned_usable = raw_addr
                 .checked_add(guard_bytes)
-                .and_then(|min_usable| round_up_pow2(min_usable, target_align));
-            let Some(aligned_usable) = aligned_usable else {
-                // SAFETY: `raw` was just mapped for `reserve_len` bytes.
-                let _ = unsafe { imp::munmap_region(raw, reserve_len) };
-                return Err(MapError::InvalidConfig);
-            };
+                .and_then(|min_usable| round_up_pow2(min_usable, target_align))
+                .ok_or(MapError::InvalidConfig)?;
             let lead_pad = aligned_usable - raw_addr;
             let end_offset = lead_pad
                 .checked_add(usable_len)
                 .and_then(|n| n.checked_add(guard_bytes));
             if end_offset.is_none_or(|end| end > reserve_len) {
-                // SAFETY: `raw` was just mapped for `reserve_len` bytes.
-                let _ = unsafe { imp::munmap_region(raw, reserve_len) };
                 return Err(MapError::InvalidConfig);
             }
 
             // SAFETY: `lead_pad + usable_len + guard_bytes <= reserve_len <= MAX_ALLOC_BYTES`.
-            let usable_raw = unsafe { raw.as_ptr().add(lead_pad) };
-            let Some(usable) = NonNull::new(usable_raw) else {
-                // SAFETY: `raw` was just mapped for `reserve_len` bytes.
-                let _ = unsafe { imp::munmap_region(raw, reserve_len) };
-                return Err(MapError::Sys(Errno::ENOMEM));
-            };
+            let usable = unsafe { raw.add(lead_pad) };
 
             // SAFETY: `[usable..usable + usable_len]` is page-aligned inside `raw`.
-            let mprot_res = unsafe {
-                imp::mprotect_region(usable, usable_len, imp::PROT_READ | imp::PROT_WRITE)
-            };
-            if let Err(err) = mprot_res {
-                // SAFETY: Clean up full reserved VMA before returning error.
-                let _ = unsafe { imp::munmap_region(raw, reserve_len) };
-                return Err(MapError::Sys(err));
-            }
+            unsafe { imp::mprotect_region(usable, usable_len, imp::PROT_READ | imp::PROT_WRITE) }
+                .map_err(MapError::Sys)?;
 
-            (raw, reserve_len, usable)
+            (guard, usable)
         };
 
         if config.huge_pages == HugePagePolicy::Transparent
@@ -372,24 +383,20 @@ impl MemoryMap {
             let _ = unsafe { imp::madvise_region(usable_ptr, usable_len, imp::MADV_DONTDUMP) };
         }
 
-        if config.prefault == PrefaultPolicy::PopulateWrite
-            && let Err(err) = Self::prefault_writable(usable_ptr, usable_len)
-        {
-            // SAFETY: Unmap owned reservation on startup pre-fault failure (e.g. `ENOMEM`).
-            let _ = unsafe { imp::munmap_region(raw_ptr, raw_len) };
-            return Err(MapError::Sys(err));
+        if config.prefault == PrefaultPolicy::PopulateWrite {
+            Self::prefault_writable(usable_ptr, usable_len).map_err(MapError::Sys)?;
         }
 
         if config.lock_in_ram {
             let on_fault = config.prefault == PrefaultPolicy::Lazy;
             // SAFETY: `[usable_ptr..+usable_len]` is an owned writable mapping.
-            let lock_res = unsafe { imp::mlock_region(usable_ptr, usable_len, on_fault) };
-            if let Err(err) = lock_res {
-                // SAFETY: Unmap owned reservation on `mlock` failure.
-                let _ = unsafe { imp::munmap_region(raw_ptr, raw_len) };
-                return Err(MapError::Sys(err));
-            }
+            unsafe { imp::mlock_region(usable_ptr, usable_len, on_fault) }
+                .map_err(MapError::Sys)?;
         }
+
+        let raw_ptr = guard.ptr;
+        let raw_len = guard.len;
+        core::mem::forget(guard);
 
         Ok(Self {
             raw_ptr,
@@ -419,17 +426,17 @@ impl MemoryMap {
                     // Fallback for kernels < 5.14, user-mode emulators, or strict seccomp filters:
                     // write `0` once per 4 KiB page (minimum Linux page size) so every PTE/PMD is
                     // faulted writable even if `config.page_size` exceeds the host OS page size.
-                    let base = ptr.as_ptr();
-                    let mut offset = 0usize;
-
-                    while offset < len {
-                        // SAFETY: `offset < len` within `[ptr..ptr + len]`.
-                        let page_ptr = unsafe { base.add(offset) };
-                        // SAFETY: Volatile zero-byte write faults page writable without changing zero state.
-                        unsafe {
-                            core::ptr::write_volatile(page_ptr, 0u8);
+                    // SAFETY: `[ptr..ptr + len]` is an exclusively owned writable mapping.
+                    let pages = unsafe {
+                        slice::from_raw_parts_mut(ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
+                    };
+                    for page in pages.chunks_mut(4096) {
+                        if let Some(first) = page.first_mut() {
+                            // SAFETY: Volatile zero-byte write faults page writable without changing zero state.
+                            unsafe {
+                                core::ptr::write_volatile(first.as_mut_ptr(), 0u8);
+                            }
                         }
-                        offset = offset.wrapping_add(4096);
                     }
 
                     return Ok(());

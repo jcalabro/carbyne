@@ -5,42 +5,15 @@
 //! tests (including under Miri with strict provenance) can exercise every routine
 //! without `unsafe` at call sites.
 
-#![allow(unsafe_code)]
-
 use core::cmp::Ordering;
 use core::ffi::CStr;
+use core::mem::MaybeUninit;
 use core::ptr;
-
-#[repr(C, packed)]
-struct Unaligned<T>(T);
-
-#[cfg(any(
-    miri,
-    not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon")
-    ))
-))]
-#[inline]
-const unsafe fn read_unaligned_u128(p: *const u8) -> u128 {
-    // SAFETY: Caller guarantees `p` is readable for 16 initialized bytes.
-    unsafe { ptr::read(p.cast::<Unaligned<u128>>()) }.0
-}
-
-#[inline]
-const unsafe fn read_unaligned_u64(p: *const u8) -> u64 {
-    // SAFETY: Caller guarantees `p` is readable for 8 initialized bytes.
-    unsafe { ptr::read(p.cast::<Unaligned<u64>>()) }.0
-}
-
-#[inline]
-const unsafe fn read_unaligned_u32(p: *const u8) -> u32 {
-    // SAFETY: Caller guarantees `p` is readable for 4 initialized bytes.
-    unsafe { ptr::read(p.cast::<Unaligned<u32>>()) }.0
-}
+use core::slice;
 
 /// Copies `dst.len().min(src.len())` bytes from `src` to `dst` and returns the count copied.
 #[must_use]
+#[allow(unsafe_code)]
 pub fn copy_nonoverlapping(dst: &mut [u8], src: &[u8]) -> usize {
     let n = dst.len().min(src.len());
 
@@ -53,6 +26,7 @@ pub fn copy_nonoverlapping(dst: &mut [u8], src: &[u8]) -> usize {
 /// `dst_start..dst_start + len`, handling overlap. Returns `false` if either range is
 /// out of bounds.
 #[must_use]
+#[allow(unsafe_code)]
 pub fn copy_within(buf: &mut [u8], src_start: usize, dst_start: usize, len: usize) -> bool {
     let src_in_bounds = src_start
         .checked_add(len)
@@ -82,6 +56,7 @@ pub fn copy_within(buf: &mut [u8], src_start: usize, dst_start: usize, len: usiz
 /// both uninitialized padding bytes and pointer provenance.
 #[doc(hidden)]
 #[must_use]
+#[allow(unsafe_code)]
 pub fn copy_elements_within<T: Copy>(
     buf: &mut [T],
     src_start: usize,
@@ -117,9 +92,36 @@ pub fn copy_elements_within<T: Copy>(
 }
 
 /// Fills `dst` with the low 8 bits of `c` (`memset` semantics).
+#[allow(unsafe_code)]
 pub fn fill(dst: &mut [u8], c: i32) {
     // SAFETY: `dst` is valid for writes of `dst.len()` bytes.
     let _ = unsafe { fill_bytes(dst.as_mut_ptr(), c, dst.len()) };
+}
+
+/// Initializes every byte of `dst` with the low 8 bits of `c` (`memset` semantics) and returns the
+/// initialized `&mut [u8]` slice.
+#[inline]
+#[allow(unsafe_code)]
+pub fn fill_uninit(dst: &mut [MaybeUninit<u8>], c: i32) -> &mut [u8] {
+    // SAFETY: `dst` is valid for writes of `dst.len()` bytes.
+    let _ = unsafe { fill_bytes(dst.as_mut_ptr().cast::<u8>(), c, dst.len()) };
+    // SAFETY: `fill_bytes` initialized all `dst.len()` bytes above.
+    unsafe { dst.assume_init_mut() }
+}
+
+/// Copies `min(dst.len(), src.len())` bytes from `src` into `dst` using the inlined `rcore-sys`
+/// byte copy kernel (avoiding an opaque `extern "C" memcpy` call) and returns the initialized prefix.
+#[inline]
+#[allow(unsafe_code)]
+pub fn copy_bytes_to_uninit<'a>(dst: &'a mut [MaybeUninit<u8>], src: &[u8]) -> &'a mut [u8] {
+    let n = dst.len().min(src.len());
+    if n > 0 {
+        // SAFETY: `dst` and `src` are disjoint valid slices of at least `n` bytes.
+        let _ =
+            unsafe { copy_nonoverlapping_bytes(dst.as_mut_ptr().cast::<u8>(), src.as_ptr(), n) };
+    }
+    // SAFETY: `dst[..n]` was just initialized from `src[..n]`.
+    unsafe { dst.split_at_mut(n).0.assume_init_mut() }
 }
 
 /// Lexicographically compares unsigned byte slices `s1` and `s2`, returning `< 0`, `0`, or `> 0`.
@@ -128,6 +130,7 @@ pub fn fill(dst: &mut [u8], c: i32) {
 /// difference `i32::from(b1) - i32::from(b2)`; if one slice is a prefix of the other, breaks
 /// ties by length.
 #[must_use]
+#[allow(unsafe_code)]
 pub fn compare(s1: &[u8], s2: &[u8]) -> i32 {
     let n = s1.len().min(s2.len());
 
@@ -148,6 +151,7 @@ pub fn compare(s1: &[u8], s2: &[u8]) -> i32 {
 /// NUL-terminated [`CStr`] prefix together with the remaining suffix past the NUL byte.
 #[must_use]
 #[inline]
+#[allow(unsafe_code)]
 pub fn split_cstr_prefix(bytes: &[u8]) -> Option<(&CStr, &[u8])> {
     let nul_idx = find_byte(bytes, 0)?;
     let (cstr_bytes, rest) = bytes.split_at_checked(nul_idx.wrapping_add(1))?;
@@ -159,6 +163,7 @@ pub fn split_cstr_prefix(bytes: &[u8]) -> Option<(&CStr, &[u8])> {
 
 /// Computes the byte length of `s` excluding its NUL terminator (`strlen` semantics).
 #[must_use]
+#[allow(unsafe_code)]
 pub fn c_str_len(s: &CStr) -> usize {
     // SAFETY: `CStr` guarantees a valid NUL-terminated sequence of initialized bytes.
     unsafe { c_string_len(s.as_ptr().cast::<u8>()) }
@@ -176,55 +181,31 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    // SAFETY: `haystack` is valid for reads of `len` initialized bytes.
-    unsafe {
-        find_byte_x86(haystack.as_ptr(), len, needle)
+    if len >= 16 {
+        // SAFETY: `haystack` is valid for reads of `len >= 16` initialized bytes.
+        #[allow(unsafe_code)]
+        return unsafe { find_byte_x86(haystack.as_ptr(), len, needle) };
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    // SAFETY: `haystack` is valid for reads of `len` initialized bytes.
-    unsafe {
-        find_byte_aarch64(haystack.as_ptr(), len, needle)
+    if len >= 16 {
+        // SAFETY: `haystack` is valid for reads of `len >= 16` initialized bytes.
+        #[allow(unsafe_code)]
+        return unsafe { find_byte_aarch64(haystack.as_ptr(), len, needle) };
     }
 
-    #[cfg(not(any(
-        all(target_arch = "x86_64", not(miri)),
-        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
-    )))]
-    {
-        let mut i = 0usize;
-        while i < len {
-            // SAFETY: `i < len` within `haystack`.
-            let p = unsafe { haystack.as_ptr().add(i) };
-            // SAFETY: `p` is within readable `haystack`.
-            let b = unsafe { *p };
-            if b == needle {
-                return Some(i);
-            }
-            i = i.wrapping_add(1);
+    for (i, &b) in haystack.iter().enumerate() {
+        if b == needle {
+            return Some(i);
         }
-        None
     }
+    None
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn find_byte_x86(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
-    if len < 16 {
-        let mut i = 0usize;
-        while i < len {
-            // SAFETY: `i < len` within readable `ptr`.
-            let p = unsafe { ptr.add(i) };
-            // SAFETY: `p` is within readable `ptr[..len]`.
-            let b = unsafe { *p };
-            if b == needle {
-                return Some(i);
-            }
-            i = i.wrapping_add(1);
-        }
-        return None;
-    }
-
     let splat = u128::from_ne_bytes([needle; 16]);
     let idx: usize;
 
@@ -301,22 +282,8 @@ unsafe fn find_byte_x86(ptr: *const u8, len: usize, needle: u8) -> Option<usize>
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn find_byte_aarch64(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
-    if len < 16 {
-        let mut i = 0usize;
-        while i < len {
-            // SAFETY: `i < len` within readable `ptr`.
-            let p = unsafe { ptr.add(i) };
-            // SAFETY: `p` is within readable `ptr[..len]`.
-            let b = unsafe { *p };
-            if b == needle {
-                return Some(i);
-            }
-            i = i.wrapping_add(1);
-        }
-        return None;
-    }
-
     let idx: usize;
 
     // 64-byte unrolled AdvSIMD `cmeq` + `orr` + `umaxp` loop, stepping 16 bytes with `shrn`
@@ -401,56 +368,34 @@ pub fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    // SAFETY: `haystack` is valid for reads of `len` initialized bytes.
-    unsafe {
-        rfind_byte_x86(haystack.as_ptr(), len, needle)
+    if len >= 16 {
+        let range = haystack.as_ptr_range();
+        // SAFETY: `haystack` is valid for reads of `len >= 16` initialized bytes (`range.start..range.end`).
+        #[allow(unsafe_code)]
+        return unsafe { rfind_byte_x86(range.start, range.end, len, needle) };
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    // SAFETY: `haystack` is valid for reads of `len` initialized bytes.
-    unsafe {
-        rfind_byte_aarch64(haystack.as_ptr(), len, needle)
+    if len >= 16 {
+        let range = haystack.as_ptr_range();
+        // SAFETY: `haystack` is valid for reads of `len >= 16` initialized bytes (`range.start..range.end`).
+        #[allow(unsafe_code)]
+        return unsafe { rfind_byte_aarch64(range.start, range.end, len, needle) };
     }
 
-    #[cfg(not(any(
-        all(target_arch = "x86_64", not(miri)),
-        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
-    )))]
-    {
-        let mut i = len;
-        while i > 0 {
-            i = i.wrapping_sub(1);
-            // SAFETY: `i < len` within `haystack`.
-            let p = unsafe { haystack.as_ptr().add(i) };
-            // SAFETY: `p` is within readable `haystack`.
-            if unsafe { *p } == needle {
-                return Some(i);
-            }
+    for (i, &b) in haystack.iter().enumerate().rev() {
+        if b == needle {
+            return Some(i);
         }
-        None
     }
+    None
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
-unsafe fn rfind_byte_x86(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
-    if len < 16 {
-        let mut i = len;
-        while i > 0 {
-            i = i.wrapping_sub(1);
-            // SAFETY: `i < len` within readable `ptr`.
-            let p = unsafe { ptr.add(i) };
-            // SAFETY: `p` is within readable `ptr[..len]`.
-            if unsafe { *p } == needle {
-                return Some(i);
-            }
-        }
-        return None;
-    }
-
+#[allow(unsafe_code)]
+unsafe fn rfind_byte_x86(ptr: *const u8, end: *const u8, len: usize, needle: u8) -> Option<usize> {
     let splat = u128::from_ne_bytes([needle; 16]);
-    // SAFETY: `len` initialized bytes at `ptr`.
-    let end = unsafe { ptr.add(len) };
     let idx: usize;
 
     // 64-byte unrolled reverse SSE2 scan (`x86-64-v1` baseline) using `bsr` to find the
@@ -526,23 +471,13 @@ unsafe fn rfind_byte_x86(ptr: *const u8, len: usize, needle: u8) -> Option<usize
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
-unsafe fn rfind_byte_aarch64(ptr: *const u8, len: usize, needle: u8) -> Option<usize> {
-    if len < 16 {
-        let mut i = len;
-        while i > 0 {
-            i = i.wrapping_sub(1);
-            // SAFETY: `i < len` within readable `ptr`.
-            let p = unsafe { ptr.add(i) };
-            // SAFETY: `p` is within readable `ptr[..len]`.
-            if unsafe { *p } == needle {
-                return Some(i);
-            }
-        }
-        return None;
-    }
-
-    // SAFETY: `len` initialized bytes at `ptr`.
-    let end = unsafe { ptr.add(len) };
+#[allow(unsafe_code)]
+unsafe fn rfind_byte_aarch64(
+    ptr: *const u8,
+    end: *const u8,
+    len: usize,
+    needle: u8,
+) -> Option<usize> {
     let idx: usize;
 
     // 64-byte unrolled reverse AdvSIMD scan using `shrn` + `clz` to locate the highest match;
@@ -624,6 +559,7 @@ unsafe fn rfind_byte_aarch64(ptr: *const u8, len: usize, needle: u8) -> Option<u
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_small_up_to_32_x86(dst: *mut u8, src: *const u8, n: usize) {
     if n >= 16 {
         // SAFETY: `16 <= n <= 32`; both 16-byte loads precede both stores.
@@ -699,6 +635,7 @@ unsafe fn copy_small_up_to_32_x86(dst: *mut u8, src: *const u8, n: usize) {
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_small_lt16_aarch64(dst: *mut u8, src: *const u8, n: usize) {
     if n >= 8 {
         // SAFETY: `8 <= n < 16`; both 8-byte loads precede both stores.
@@ -770,6 +707,7 @@ unsafe fn copy_small_lt16_aarch64(dst: *mut u8, src: *const u8, n: usize) {
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_small_up_to_32_aarch64(dst: *mut u8, src: *const u8, n: usize) {
     if n >= 16 {
         #[cfg(target_feature = "neon")]
@@ -826,6 +764,7 @@ unsafe fn copy_small_up_to_32_aarch64(dst: *mut u8, src: *const u8, n: usize) {
 /// Forward large copy (`n > 32`) on `AArch64`; valid for both `memcpy` and forward `memmove` (`dst < src`).
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_large_forward_aarch64(dst: *mut u8, src: *const u8, n: usize) {
     #[cfg(target_feature = "neon")]
     // SAFETY: `n > 32`, and `dst` does not lie in `(src..src + n)`. Saving the final 16 bytes
@@ -906,6 +845,7 @@ unsafe fn copy_large_forward_aarch64(dst: *mut u8, src: *const u8, n: usize) {
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_nonoverlapping_x86(dst: *mut u8, src: *const u8, n: usize) {
     if n <= 32 {
         // SAFETY: Valid `n`-byte ranges.
@@ -1005,6 +945,7 @@ unsafe fn copy_nonoverlapping_x86(dst: *mut u8, src: *const u8, n: usize) {
 ///
 /// `src` and `dst` must be valid for reads/writes of `n` bytes respectively and must not overlap.
 #[doc(hidden)]
+#[allow(unsafe_code)]
 pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == 0 {
         return dst;
@@ -1042,8 +983,8 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
         // SAFETY: Non-overlapping valid ranges of `n` `MaybeUninit<u8>` bytes.
         unsafe {
             ptr::copy_nonoverlapping(
-                src.cast::<core::mem::MaybeUninit<u8>>(),
-                dst.cast::<core::mem::MaybeUninit<u8>>(),
+                src.cast::<MaybeUninit<u8>>(),
+                dst.cast::<MaybeUninit<u8>>(),
                 n,
             );
         }
@@ -1081,6 +1022,7 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_overlapping_x86(dst: *mut u8, src: *const u8, n: usize) {
     if n <= 32 {
         // SAFETY: Valid `1..=32` byte ranges; all loads precede all stores.
@@ -1154,6 +1096,7 @@ unsafe fn copy_overlapping_x86(dst: *mut u8, src: *const u8, n: usize) {
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_overlapping_aarch64(dst: *mut u8, src: *const u8, n: usize) {
     if n <= 32 {
         // SAFETY: Valid `1..=32` byte ranges; all loads precede all stores.
@@ -1253,6 +1196,7 @@ unsafe fn copy_overlapping_aarch64(dst: *mut u8, src: *const u8, n: usize) {
 /// If `n > 0`, `src` must be valid for reads of `n` bytes and `dst` must be valid
 /// for writes of `n` bytes.
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == 0 || ptr::eq(dst.cast_const(), src) {
         return dst;
@@ -1282,8 +1226,8 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
         // SAFETY: Both `[src..src+n]` and `[dst..dst+n]` are valid for `n` bytes.
         unsafe {
             ptr::copy(
-                src.cast::<core::mem::MaybeUninit<u8>>(),
-                dst.cast::<core::mem::MaybeUninit<u8>>(),
+                src.cast::<MaybeUninit<u8>>(),
+                dst.cast::<MaybeUninit<u8>>(),
                 n,
             );
         }
@@ -1341,6 +1285,7 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn fill_small_up_to_32_x86(dst: *mut u8, byte: u8, n: usize) {
     let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
     if n >= 16 {
@@ -1400,6 +1345,7 @@ unsafe fn fill_small_up_to_32_x86(dst: *mut u8, byte: u8, n: usize) {
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn fill_bytes_x86(dst: *mut u8, byte: u8, n: usize) {
     if n <= 32 {
         // SAFETY: `1 <= n <= 32` writable at `dst`.
@@ -1463,6 +1409,7 @@ unsafe fn fill_bytes_x86(dst: *mut u8, byte: u8, n: usize) {
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn fill_bytes_aarch64(dst: *mut u8, byte: u8, n: usize) {
     let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
     if n < 16 {
@@ -1561,6 +1508,7 @@ unsafe fn fill_bytes_aarch64(dst: *mut u8, byte: u8, n: usize) {
 ///
 /// `dst` must be valid for writes of `n` bytes.
 #[doc(hidden)]
+#[allow(unsafe_code)]
 pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     if n == 0 {
         return dst;
@@ -1663,68 +1611,60 @@ const fn diff_u32(w1: u32, w2: u32) -> i32 {
 }
 
 #[inline]
-unsafe fn compare_lt16(s1: *const u8, s2: *const u8, n: usize) -> i32 {
-    if n >= 8 {
-        // SAFETY: `8 <= n < 16` readable at `s1`.
-        let a0 = unsafe { read_unaligned_u64(s1) };
-        // SAFETY: `8 <= n < 16` readable at `s2`.
-        let b0 = unsafe { read_unaligned_u64(s2) };
+fn compare_lt16(a: &[u8], b: &[u8]) -> i32 {
+    if let (Some(&c1), Some(&c2)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
+        let a0 = u64::from_ne_bytes(c1);
+        let b0 = u64::from_ne_bytes(c2);
         if a0 != b0 {
             return diff_u64(a0, b0);
         }
-
-        // SAFETY: `n - 8 < n` in bounds of `s1`.
-        let p1 = unsafe { s1.add(n - 8) };
-        // SAFETY: `n - 8 < n` in bounds of `s2`.
-        let p2 = unsafe { s2.add(n - 8) };
-        // SAFETY: `p1` readable for 8 bytes.
-        let a1 = unsafe { read_unaligned_u64(p1) };
-        // SAFETY: `p2` readable for 8 bytes.
-        let b1 = unsafe { read_unaligned_u64(p2) };
-        return if a1 == b1 { 0 } else { diff_u64(a1, b1) };
+        if let (Some(&t1), Some(&t2)) = (a.last_chunk::<8>(), b.last_chunk::<8>()) {
+            let a1 = u64::from_ne_bytes(t1);
+            let b1 = u64::from_ne_bytes(t2);
+            return if a1 == b1 { 0 } else { diff_u64(a1, b1) };
+        }
+        return 0;
     }
 
-    if n >= 4 {
-        // SAFETY: `4 <= n < 8` readable at `s1`.
-        let a0 = unsafe { read_unaligned_u32(s1) };
-        // SAFETY: `4 <= n < 8` readable at `s2`.
-        let b0 = unsafe { read_unaligned_u32(s2) };
+    if let (Some(&c1), Some(&c2)) = (a.first_chunk::<4>(), b.first_chunk::<4>()) {
+        let a0 = u32::from_ne_bytes(c1);
+        let b0 = u32::from_ne_bytes(c2);
         if a0 != b0 {
             return diff_u32(a0, b0);
         }
-
-        // SAFETY: `n - 4 < n` in bounds of `s1`.
-        let p1 = unsafe { s1.add(n - 4) };
-        // SAFETY: `n - 4 < n` in bounds of `s2`.
-        let p2 = unsafe { s2.add(n - 4) };
-        // SAFETY: `p1` readable for 4 bytes.
-        let a1 = unsafe { read_unaligned_u32(p1) };
-        // SAFETY: `p2` readable for 4 bytes.
-        let b1 = unsafe { read_unaligned_u32(p2) };
-        return if a1 == b1 { 0 } else { diff_u32(a1, b1) };
-    }
-
-    let mut i = 0usize;
-    while i < n {
-        // SAFETY: `i < n` in bounds of `s1`.
-        let p1 = unsafe { s1.add(i) };
-        // SAFETY: `p1` readable.
-        let b1 = unsafe { *p1 };
-        // SAFETY: `i < n` in bounds of `s2`.
-        let p2 = unsafe { s2.add(i) };
-        // SAFETY: `p2` readable.
-        let b2 = unsafe { *p2 };
-        if b1 != b2 {
-            return i32::from(b1) - i32::from(b2);
+        if let (Some(&t1), Some(&t2)) = (a.last_chunk::<4>(), b.last_chunk::<4>()) {
+            let a1 = u32::from_ne_bytes(t1);
+            let b1 = u32::from_ne_bytes(t2);
+            return if a1 == b1 { 0 } else { diff_u32(a1, b1) };
         }
-        i = i.wrapping_add(1);
+        return 0;
     }
 
-    0
+    match (a, b) {
+        ([a0], [b0]) => i32::from(*a0) - i32::from(*b0),
+        ([a0, a1], [b0, b1]) => {
+            if a0 == b0 {
+                i32::from(*a1) - i32::from(*b1)
+            } else {
+                i32::from(*a0) - i32::from(*b0)
+            }
+        }
+        ([a0, a1, a2], [b0, b1, b2]) => {
+            if a0 != b0 {
+                i32::from(*a0) - i32::from(*b0)
+            } else if a1 != b1 {
+                i32::from(*a1) - i32::from(*b1)
+            } else {
+                i32::from(*a2) - i32::from(*b2)
+            }
+        }
+        _ => 0,
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn compare_ge16_x86(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     let ret: i32;
 
@@ -1815,6 +1755,7 @@ unsafe fn compare_ge16_x86(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn compare_ge16_aarch64(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     let ret: i32;
 
@@ -1911,40 +1852,30 @@ unsafe fn compare_ge16_aarch64(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     ))
 ))]
 #[inline]
-unsafe fn compare_ge16_portable(s1: *const u8, s2: *const u8, n: usize) -> i32 {
-    let mut i = 0usize;
-    while n.wrapping_sub(i) > 16 {
-        // SAFETY: `i + 16 < n`.
-        let p1 = unsafe { s1.add(i) };
-        // SAFETY: `i + 16 < n`.
-        let p2 = unsafe { s2.add(i) };
-        // SAFETY: Readable 16B.
-        let a = unsafe { read_unaligned_u128(p1) };
-        // SAFETY: Readable 16B.
-        let b = unsafe { read_unaligned_u128(p2) };
+fn compare_ge16_portable(s1: &[u8], s2: &[u8]) -> i32 {
+    let (c1, _) = s1.as_chunks::<16>();
+    let (c2, _) = s2.as_chunks::<16>();
+    for (&chunk1, &chunk2) in c1.iter().zip(c2.iter()) {
+        let a = u128::from_ne_bytes(chunk1);
+        let b = u128::from_ne_bytes(chunk2);
         if a != b {
             return diff_u128(a, b);
         }
 
         #[cfg(not(miri))]
         // SAFETY: Prevents lowering to recursive `memcmp`/`bcmp`.
+        #[allow(unsafe_code)]
         unsafe {
             core::arch::asm!("", options(nomem, nostack, preserves_flags));
         }
-
-        i = i.wrapping_add(16);
     }
 
-    // SAFETY: `n >= 16`.
-    let t1 = unsafe { s1.add(n - 16) };
-    // SAFETY: `n >= 16`.
-    let t2 = unsafe { s2.add(n - 16) };
-    // SAFETY: Readable 16B.
-    let aw = unsafe { read_unaligned_u128(t1) };
-    // SAFETY: Readable 16B.
-    let bw = unsafe { read_unaligned_u128(t2) };
-
-    if aw == bw { 0 } else { diff_u128(aw, bw) }
+    if let (Some(&t1), Some(&t2)) = (s1.last_chunk::<16>(), s2.last_chunk::<16>()) {
+        let aw = u128::from_ne_bytes(t1);
+        let bw = u128::from_ne_bytes(t2);
+        return if aw == bw { 0 } else { diff_u128(aw, bw) };
+    }
+    0
 }
 
 /// Lexicographically compares `n` unsigned bytes at `s1` and `s2` (`memcmp` semantics).
@@ -1954,14 +1885,18 @@ unsafe fn compare_ge16_portable(s1: *const u8, s2: *const u8, n: usize) -> i32 {
 /// If `n > 0`, `s1` and `s2` must each be valid for reads of `n` initialized bytes.
 #[must_use]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     if n == 0 || ptr::eq(s1, s2) {
         return 0;
     }
 
     if n < 16 {
-        // SAFETY: `1 <= n < 16` initialized bytes at `s1` and `s2`.
-        return unsafe { compare_lt16(s1, s2, n) };
+        // SAFETY: `1 <= n < 16` initialized bytes at `s1`.
+        let a = unsafe { slice::from_raw_parts(s1, n) };
+        // SAFETY: `1 <= n < 16` initialized bytes at `s2`.
+        let b = unsafe { slice::from_raw_parts(s2, n) };
+        return compare_lt16(a, b);
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -1983,14 +1918,18 @@ unsafe fn compare_bytes(s1: *const u8, s2: *const u8, n: usize) -> i32 {
             all(target_arch = "aarch64", target_feature = "neon")
         ))
     ))]
-    // SAFETY: `n >= 16` initialized bytes at `s1` and `s2`.
-    unsafe {
-        compare_ge16_portable(s1, s2, n)
+    {
+        // SAFETY: `n >= 16` initialized bytes at `s1`.
+        let a = unsafe { slice::from_raw_parts(s1, n) };
+        // SAFETY: `n >= 16` initialized bytes at `s2`.
+        let b = unsafe { slice::from_raw_parts(s2, n) };
+        compare_ge16_portable(a, b)
     }
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn c_string_len_x86(s: *const u8) -> usize {
     let len: usize;
 
@@ -2088,6 +2027,7 @@ unsafe fn c_string_len_x86(s: *const u8) -> usize {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
+#[allow(unsafe_code)]
 unsafe fn c_string_len_aarch64(s: *const u8) -> usize {
     let len: usize;
 
@@ -2148,6 +2088,7 @@ unsafe fn c_string_len_aarch64(s: *const u8) -> usize {
 ///
 /// `s` must point to a valid NUL-terminated byte sequence within a single allocated object.
 #[doc(hidden)]
+#[allow(unsafe_code)]
 pub unsafe fn c_string_len(s: *const u8) -> usize {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     // SAFETY: Caller upholds valid NUL-terminated string `s`.
@@ -2204,6 +2145,7 @@ pub(crate) fn init_auxv_hwcaps(hwcap: usize, hwcap2: usize) {
 pub use symbols::__rcore_mem_anchor;
 
 #[cfg(all(not(test), not(miri)))]
+#[allow(unsafe_code)]
 mod symbols {
     use core::ffi::{c_char, c_int, c_void};
 

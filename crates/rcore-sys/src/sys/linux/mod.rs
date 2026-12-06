@@ -14,6 +14,10 @@ use aarch64 as arch;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use x86_64 as arch;
 
+#[cfg(not(miri))]
+use arch::Arg;
+use core::ffi::CStr;
+use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use super::{Errno, Fd, PageFaults};
@@ -211,7 +215,14 @@ pub fn write(fd: Fd, buf: &[u8]) -> Result<usize, Errno> {
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
 
         // SAFETY: `buf` is valid for reads of `buf.len()` bytes with intact provenance.
-        let ret = unsafe { arch::syscall_write(raw_fd, buf.as_ptr(), buf.len()) };
+        let ret = unsafe {
+            arch::syscall3_ro(
+                arch::SYS_WRITE,
+                Arg::int(raw_fd),
+                Arg::ptr(buf.as_ptr()),
+                Arg::int(buf.len()),
+            )
+        };
 
         decode(ret)
     }
@@ -263,7 +274,7 @@ pub fn exit_group(code: i32) -> ! {
 
         // Terminate all threads in the process (`exit_group(2)`).
         // SAFETY: `SYS_EXIT_GROUP` takes a single exit status integer.
-        let _ = unsafe { arch::syscall1(arch::SYS_EXIT_GROUP, raw_code) };
+        let _ = unsafe { arch::syscall1(arch::SYS_EXIT_GROUP, Arg::int(raw_code)) };
 
         // Fall back to single-thread `exit(2)` if a seccomp filter or minimal kernel
         // rejected `exit_group` with `ENOSYS`/`EPERM`.
@@ -283,7 +294,7 @@ pub fn exit(code: i32) -> ! {
         let raw_code = code.cast_unsigned() as usize;
 
         // SAFETY: `SYS_EXIT` takes a single exit status integer.
-        let _ = unsafe { arch::syscall1(arch::SYS_EXIT, raw_code) };
+        let _ = unsafe { arch::syscall1(arch::SYS_EXIT, Arg::int(raw_code)) };
 
         // If a hostile seccomp policy prevented even `SYS_EXIT` from terminating the
         // task, trap deterministically (`SIGILL`) rather than invoking `noreturn` UB.
@@ -338,7 +349,14 @@ pub fn ensure_os_page_aligned(page_size: usize) -> Result<(), Errno> {
 
     // SAFETY: `mprotect(addr, 0, PROT_NONE)` with `len == 0` performs a pure kernel `PAGE_MASK`
     // alignment check in `do_mprotect_pkey` without modifying any VMA or memory permissions.
-    let ret = unsafe { arch::syscall_mprotect(probe_addr, 0, PROT_NONE) };
+    let ret = unsafe {
+        arch::syscall3(
+            arch::SYS_MPROTECT,
+            Arg::mut_ptr(probe_addr),
+            Arg::int(0),
+            Arg::int(PROT_NONE),
+        )
+    };
 
     match decode(ret) {
         Ok(_) | Err(Errno::ENOSYS | Errno::EPERM | Errno::EACCES) => Ok(()),
@@ -360,7 +378,14 @@ pub fn ensure_os_page_aligned(page_size: usize) -> Result<(), Errno> {
 /// `ptr` and `len` must specify a valid page-aligned mapped memory range.
 pub unsafe fn mprotect_region(ptr: NonNull<u8>, len: usize, prot: usize) -> Result<(), Errno> {
     // SAFETY: Caller guarantees `[ptr..ptr + len]` is a valid owned page-aligned mapping span.
-    let ret = unsafe { arch::syscall_mprotect(ptr.as_ptr(), len, prot) };
+    let ret = unsafe {
+        arch::syscall3(
+            arch::SYS_MPROTECT,
+            Arg::mut_ptr(ptr.as_ptr()),
+            Arg::int(len),
+            Arg::int(prot),
+        )
+    };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -380,7 +405,14 @@ pub unsafe fn mprotect_region(ptr: NonNull<u8>, len: usize, prot: usize) -> Resu
 /// `ptr` and `len` must specify a valid mapped memory range.
 pub unsafe fn madvise_region(ptr: NonNull<u8>, len: usize, advice: usize) -> Result<(), Errno> {
     // SAFETY: Caller guarantees `[ptr..ptr + len]` is owned and `advice` preserves memory safety.
-    let ret = unsafe { arch::syscall_madvise(ptr.as_ptr(), len, advice) };
+    let ret = unsafe {
+        arch::syscall3(
+            arch::SYS_MADVISE,
+            Arg::mut_ptr(ptr.as_ptr()),
+            Arg::int(len),
+            Arg::int(advice),
+        )
+    };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -402,13 +434,22 @@ pub unsafe fn mlock_region(ptr: NonNull<u8>, len: usize, on_fault: bool) -> Resu
     let flags = if on_fault { MLOCK_ONFAULT } else { 0 };
 
     // SAFETY: `mlock2(addr, len, flags)` pins pages without altering memory contents.
-    let ret = unsafe { arch::syscall_mlock2(ptr.as_ptr(), len, flags) };
+    let ret = unsafe {
+        arch::syscall3(
+            arch::SYS_MLOCK2,
+            Arg::mut_ptr(ptr.as_ptr()),
+            Arg::int(len),
+            Arg::int(flags),
+        )
+    };
 
     match decode(ret) {
         Ok(_) => Ok(()),
         Err(Errno::ENOSYS | Errno::EINVAL | Errno::EPERM | Errno::EOPNOTSUPP) => {
             // SAFETY: Fallback `mlock(addr, len)` for pre-4.4 kernels or container seccomp filters.
-            let legacy = unsafe { arch::syscall_mlock(ptr.as_ptr(), len) };
+            let legacy = unsafe {
+                arch::syscall2(arch::SYS_MLOCK, Arg::mut_ptr(ptr.as_ptr()), Arg::int(len))
+            };
             let _ = decode(legacy)?;
             Ok(())
         }
@@ -431,7 +472,8 @@ pub unsafe fn mlock_region(ptr: NonNull<u8>, len: usize, on_fault: bool) -> Resu
 /// `ptr` and `len` must specify a valid mapped region that is no longer referenced anywhere.
 pub unsafe fn munmap_region(ptr: NonNull<u8>, len: usize) -> Result<(), Errno> {
     // SAFETY: Caller guarantees exclusive ownership and no live borrows into `[ptr..ptr + len]`.
-    let ret = unsafe { arch::syscall_munmap(ptr.as_ptr(), len) };
+    let ret =
+        unsafe { arch::syscall2(arch::SYS_MUNMAP, Arg::mut_ptr(ptr.as_ptr()), Arg::int(len)) };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -504,22 +546,14 @@ pub const unsafe fn miri_mark_uninit(ptr: *mut u8, len: usize) {
     const CHUNK: usize = 65_536;
     static UNINIT_SLAB: [MaybeUninit<u8>; CHUNK] = [MaybeUninit::uninit(); CHUNK];
 
-    let dst = ptr.cast::<MaybeUninit<u8>>();
-    let src = UNINIT_SLAB.as_ptr();
-    let mut offset = 0usize;
-
-    while offset < len {
-        let rem = len - offset;
-        let step = if rem < CHUNK { rem } else { CHUNK };
-
-        // SAFETY: `offset + step <= len` within caller's writable allocation.
-        let target = unsafe { dst.add(offset) };
-        // SAFETY: `UNINIT_SLAB` and `target` do not overlap and both cover `step` bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src, target, step);
-        }
-
-        offset += step;
+    // SAFETY: Caller guarantees `[ptr, ptr + len)` is valid for writes with no aliasing refs.
+    let mut dst = unsafe { core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), len) };
+    while !dst.is_empty() {
+        let step = if dst.len() < CHUNK { dst.len() } else { CHUNK };
+        let (head, tail) = dst.split_at_mut(step);
+        let (src, _) = UNINIT_SLAB.split_at(step);
+        head.copy_from_slice(src);
+        dst = tail;
     }
 }
 
@@ -564,7 +598,7 @@ impl OsClockSource {
         {
             if let Some(ehdr) = args.aux_ptr(crate::AuxKey::SYSINFO_EHDR) {
                 // SAFETY: Exercises the full vDSO ELF64 parser under Miri when `AT_SYSINFO_EHDR` is present.
-                let _ = unsafe { vdso::resolve_clock_gettime_offset(ehdr, None) };
+                let _ = unsafe { vdso::resolve_clock_gettime_offset(ehdr) };
             }
             Self {}
         }
@@ -584,7 +618,6 @@ impl OsClockSource {
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     pub fn monotonic_nanos(self) -> Result<u64, Errno> {
         #[cfg(not(miri))]
         {
@@ -613,7 +646,6 @@ impl OsClockSource {
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     pub fn realtime_clock(self) -> Result<(i64, u32), Errno> {
         #[cfg(not(miri))]
         {
@@ -634,14 +666,16 @@ fn read_clock(
     clock_id: usize,
     vdso_fn: Option<vdso::VdsoClockGettime>,
 ) -> Result<(i64, u32), Errno> {
-    let mut ts = core::mem::MaybeUninit::<vdso::Timespec>::uninit();
-    let ts_ptr = ts.as_mut_ptr();
+    let mut ts = vdso::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
 
     let mut used_vdso = false;
     if let Some(f) = vdso_fn {
         let id_i32 = i32::try_from(clock_id).map_err(|_| Errno::EINVAL)?;
-        // SAFETY: `f` is the validated kernel vDSO `clock_gettime` function and `ts_ptr` is writable.
-        let ret = unsafe { f(id_i32, ts_ptr) };
+        // SAFETY: `f` is the validated kernel vDSO `clock_gettime` function and `&raw mut ts` is writable.
+        let ret = unsafe { f(id_i32, &raw mut ts) };
         if ret == 0 {
             used_vdso = true;
         } else if ret != -i32::from(Errno::ENOSYS.as_raw()) {
@@ -651,13 +685,17 @@ fn read_clock(
     }
 
     if !used_vdso {
-        // SAFETY: Passes writable `ts_ptr` with intact provenance directly into `asm!`.
-        let ret = unsafe { arch::syscall_clock_gettime(clock_id, ts_ptr.cast::<u8>()) };
+        // SAFETY: Passes writable `&raw mut ts` with intact provenance directly into `asm!`.
+        let ret = unsafe {
+            arch::syscall2(
+                arch::SYS_CLOCK_GETTIME,
+                Arg::int(clock_id),
+                Arg::mut_ptr(&raw mut ts),
+            )
+        };
         let _ = decode(ret)?;
     }
 
-    // SAFETY: Either `f` returned `0` or `syscall_clock_gettime` succeeded, initializing `ts`.
-    let ts = unsafe { ts.assume_init() };
     let nsecs_u64 = ts.tv_nsec.cast_unsigned();
     if nsecs_u64 >= 1_000_000_000 {
         return Err(Errno::EINVAL);
@@ -668,7 +706,6 @@ fn read_clock(
 
 /// Returns monotonic elapsed nanoseconds from `CLOCK_MONOTONIC` (matching `io_uring`, `timerfd`,
 /// and `futex` monotonic clock domains).
-#[allow(unsafe_code)]
 pub fn monotonic_nanos() -> Result<u64, Errno> {
     #[cfg(not(miri))]
     {
@@ -685,7 +722,6 @@ pub fn monotonic_nanos() -> Result<u64, Errno> {
 }
 
 /// Returns wall-clock `(secs, subsec_nanos)` since `1970-01-01T00:00:00Z` from `CLOCK_REALTIME`.
-#[allow(unsafe_code)]
 pub fn realtime_clock() -> Result<(i64, u32), Errno> {
     #[cfg(not(miri))]
     {
@@ -714,7 +750,14 @@ pub fn getrandom(buf: &mut [u8]) -> Result<usize, Errno> {
     #[cfg(not(miri))]
     {
         // SAFETY: `buf` is valid for writes of `buf.len()` bytes with intact provenance.
-        let ret = unsafe { arch::syscall_getrandom(buf.as_mut_ptr(), buf.len(), 0) };
+        let ret = unsafe {
+            arch::syscall3(
+                arch::SYS_GETRANDOM,
+                Arg::mut_ptr(buf.as_mut_ptr()),
+                Arg::int(buf.len()),
+                Arg::int(0),
+            )
+        };
         decode(ret)
     }
 
@@ -816,7 +859,13 @@ pub fn page_fault_counts() -> Result<PageFaults, Errno> {
         };
 
         // SAFETY: Passes writable `&raw mut ru` with intact provenance directly into `asm!`.
-        let ret = unsafe { arch::syscall_getrusage(RUSAGE_SELF, (&raw mut ru).cast::<u8>()) };
+        let ret = unsafe {
+            arch::syscall2(
+                arch::SYS_GETRUSAGE,
+                Arg::int(RUSAGE_SELF),
+                Arg::mut_ptr(&raw mut ru),
+            )
+        };
         let _ = decode(ret)?;
 
         let minor = u64::try_from(ru.ru_minflt).map_err(|_| Errno::EINVAL)?;
@@ -835,10 +884,8 @@ pub fn page_fault_counts() -> Result<PageFaults, Errno> {
 /// byte slice, exposing the exact production ELF64 parser to deterministic & Miri fuzz suites.
 #[must_use]
 #[doc(hidden)]
-#[allow(unsafe_code)]
 pub fn __probe_vdso_elf(image: &[u8]) -> Option<usize> {
-    // SAFETY: `Some(image.len())` bounds all initial and `PT_LOAD` reads strictly to `image`.
-    unsafe { vdso::resolve_clock_gettime_offset(image.as_ptr(), Some(image.len())) }
+    vdso::resolve_clock_gettime_offset_from_slice(image)
 }
 
 /// Maps `len` bytes of a kernel ring descriptor `fd` at `offset` with `PROT_READ | PROT_WRITE`
@@ -881,7 +928,7 @@ pub fn close_fd(fd: Fd) -> Result<(), Errno> {
     {
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
         // SAFETY: `SYS_CLOSE` takes a single file descriptor integer.
-        let ret = unsafe { arch::syscall1(arch::SYS_CLOSE, raw_fd) };
+        let ret = unsafe { arch::syscall1(arch::SYS_CLOSE, Arg::int(raw_fd)) };
         match decode(ret) {
             Ok(_) | Err(Errno::EINTR) => Ok(()),
             Err(err) => Err(err),
@@ -906,7 +953,14 @@ pub fn read_fd(fd: Fd, buf: &mut [u8]) -> Result<usize, Errno> {
     {
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
         // SAFETY: `buf` is writable for `buf.len()` bytes with intact provenance.
-        let ret = unsafe { arch::syscall_read(raw_fd, buf.as_mut_ptr(), buf.len()) };
+        let ret = unsafe {
+            arch::syscall3(
+                arch::SYS_READ,
+                Arg::int(raw_fd),
+                Arg::mut_ptr(buf.as_mut_ptr()),
+                Arg::int(buf.len()),
+            )
+        };
         decode(ret)
     }
     #[cfg(miri)]
@@ -928,7 +982,13 @@ pub fn ftruncate_fd(fd: Fd, len: u64) -> Result<(), Errno> {
     {
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
         // SAFETY: `SYS_FTRUNCATE` takes `(fd, length)` integers.
-        let ret = unsafe { arch::syscall2(arch::SYS_FTRUNCATE, raw_fd, len as usize) };
+        let ret = unsafe {
+            arch::syscall2(
+                arch::SYS_FTRUNCATE,
+                Arg::int(raw_fd),
+                Arg::int(len as usize),
+            )
+        };
         let _ = decode(ret)?;
         Ok(())
     }
@@ -949,7 +1009,7 @@ pub fn eventfd_create() -> Result<Fd, Errno> {
     {
         let flags = O_CLOEXEC | O_NONBLOCK;
         // SAFETY: `eventfd2(0, EFD_CLOEXEC | EFD_NONBLOCK)` takes two integer arguments.
-        let ret = unsafe { arch::syscall2(arch::SYS_EVENTFD2, 0, flags) };
+        let ret = unsafe { arch::syscall2(arch::SYS_EVENTFD2, Arg::int(0), Arg::int(flags)) };
         let fd_num = decode(ret)?;
         Ok(Fd::from_raw(fd_num as i32))
     }
@@ -967,7 +1027,13 @@ pub fn pipe_nonblock() -> Result<(Fd, Fd), Errno> {
         let mut fds = [-1i32; 2];
         let flags = O_CLOEXEC | O_NONBLOCK;
         // SAFETY: `fds` points to writable `[i32; 2]` on stack.
-        let ret = unsafe { arch::syscall_pipe2(fds.as_mut_ptr(), flags) };
+        let ret = unsafe {
+            arch::syscall2(
+                arch::SYS_PIPE2,
+                Arg::mut_ptr(fds.as_mut_ptr()),
+                Arg::int(flags),
+            )
+        };
         let _ = decode(ret)?;
         Ok((Fd::from_raw(fds[0]), Fd::from_raw(fds[1])))
     }
@@ -988,7 +1054,13 @@ pub fn pipe_cloexec() -> Result<(Fd, Fd), Errno> {
         let mut fds = [-1i32; 2];
         let flags = O_CLOEXEC;
         // SAFETY: `fds` points to writable `[i32; 2]` on stack.
-        let ret = unsafe { arch::syscall_pipe2(fds.as_mut_ptr(), flags) };
+        let ret = unsafe {
+            arch::syscall2(
+                arch::SYS_PIPE2,
+                Arg::mut_ptr(fds.as_mut_ptr()),
+                Arg::int(flags),
+            )
+        };
         let _ = decode(ret)?;
         Ok((Fd::from_raw(fds[0]), Fd::from_raw(fds[1])))
     }
@@ -1039,11 +1111,12 @@ pub fn block_signals(set: clone::SigSet) -> Result<clone::SigSet, Errno> {
         let mut prev = clone::SigSet::empty();
         // SAFETY: `set` and `prev` are 8-byte `kernel_sigset_t` stack buffers.
         let ret = unsafe {
-            arch::syscall_rt_sigprocmask(
-                SIG_BLOCK,
-                (&raw const set).cast::<u8>(),
-                (&raw mut prev).cast::<u8>(),
-                8,
+            arch::syscall4(
+                arch::SYS_RT_SIGPROCMASK,
+                Arg::int(SIG_BLOCK),
+                Arg::ptr(&raw const set),
+                Arg::mut_ptr(&raw mut prev),
+                Arg::int(8),
             )
         };
         let _ = decode(ret)?;
@@ -1073,7 +1146,15 @@ pub fn signalfd_open_or_update(existing: Option<Fd>, mask: clone::SigSet) -> Res
         };
         let flags = O_CLOEXEC | O_NONBLOCK;
         // SAFETY: `mask` is a valid 8-byte `kernel_sigset_t` on stack.
-        let ret = unsafe { arch::syscall_signalfd4(ufd, (&raw const mask).cast::<u8>(), 8, flags) };
+        let ret = unsafe {
+            arch::syscall4_ro(
+                arch::SYS_SIGNALFD4,
+                Arg::int(ufd),
+                Arg::ptr(&raw const mask),
+                Arg::int(8),
+                Arg::int(flags),
+            )
+        };
         let raw = decode(ret)?;
         Ok(Fd::from_raw(raw as i32))
     }
@@ -1093,7 +1174,13 @@ pub fn send_signal_pid(pid: u32, signo: u32) -> Result<(), Errno> {
     #[cfg(not(miri))]
     {
         // SAFETY: `kill(pid, sig)` takes two integer arguments.
-        let ret = unsafe { arch::syscall2(arch::SYS_KILL, pid as usize, signo as usize) };
+        let ret = unsafe {
+            arch::syscall2(
+                arch::SYS_KILL,
+                Arg::int(pid as usize),
+                Arg::int(signo as usize),
+            )
+        };
         let _ = decode(ret)?;
         Ok(())
     }
@@ -1115,9 +1202,9 @@ pub fn send_signal_thread(group_pid: u32, thread_id: u32, signo: u32) -> Result<
         let ret = unsafe {
             arch::syscall3(
                 arch::SYS_TGKILL,
-                group_pid as usize,
-                thread_id as usize,
-                signo as usize,
+                Arg::int(group_pid as usize),
+                Arg::int(thread_id as usize),
+                Arg::int(signo as usize),
             )
         };
         let _ = decode(ret)?;
@@ -1141,7 +1228,13 @@ pub fn pidfd_send_signal(pidfd: Fd, signo: u32) -> Result<(), Errno> {
         let raw_fd = pidfd.as_raw().cast_unsigned() as usize;
         // SAFETY: `info = null`, `flags = 0` sends `signo` directly via `pidfd_send_signal(2)`.
         let ret = unsafe {
-            arch::syscall_pidfd_send_signal(raw_fd, signo as usize, core::ptr::null(), 0)
+            arch::syscall4_ro(
+                arch::SYS_PIDFD_SEND_SIGNAL,
+                Arg::int(raw_fd),
+                Arg::int(signo as usize),
+                Arg::ptr(core::ptr::null::<u8>()),
+                Arg::int(0),
+            )
         };
         let _ = decode(ret)?;
         Ok(())
@@ -1178,12 +1271,13 @@ pub fn waitid_pidfd(pidfd: Fd, nohang: bool) -> Result<Option<clone::ChildExitSt
         loop {
             // SAFETY: `siginfo` is a 128-byte, 8-byte aligned writable `siginfo_t` on stack.
             let ret = unsafe {
-                arch::syscall_waitid(
-                    P_PIDFD,
-                    raw_fd,
-                    siginfo.0.as_mut_ptr(),
-                    opts,
-                    core::ptr::null_mut(),
+                arch::syscall5(
+                    arch::SYS_WAITID,
+                    Arg::int(P_PIDFD),
+                    Arg::int(raw_fd),
+                    Arg::mut_ptr(siginfo.0.as_mut_ptr()),
+                    Arg::int(opts),
+                    Arg::mut_ptr(core::ptr::null_mut::<u8>()),
                 )
             };
             match decode(ret) {
@@ -1234,12 +1328,13 @@ pub(crate) fn reap_pid_blocking(pid: u32) {
         loop {
             // SAFETY: `siginfo` is a 128-byte, 8-byte aligned writable `siginfo_t` on stack.
             let ret = unsafe {
-                arch::syscall_waitid(
-                    P_PID,
-                    pid as usize,
-                    siginfo.0.as_mut_ptr(),
-                    WEXITED | WALL,
-                    core::ptr::null_mut(),
+                arch::syscall5(
+                    arch::SYS_WAITID,
+                    Arg::int(P_PID),
+                    Arg::int(pid as usize),
+                    Arg::mut_ptr(siginfo.0.as_mut_ptr()),
+                    Arg::int(WEXITED | WALL),
+                    Arg::mut_ptr(core::ptr::null_mut::<u8>()),
                 )
             };
             match decode(ret) {
@@ -1254,16 +1349,48 @@ pub(crate) fn reap_pid_blocking(pid: u32) {
     }
 }
 
+/// ABI-compatible pointer to a NUL-terminated C string valid for `'a` (or `NULL` terminator).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct CStrPtr<'a> {
+    ptr: *const u8,
+    _borrow: PhantomData<&'a CStr>,
+}
+
+impl<'a> CStrPtr<'a> {
+    /// NULL sentinel used to terminate `argv` and `envp` pointer tables.
+    pub const NULL: Self = Self {
+        ptr: core::ptr::null(),
+        _borrow: PhantomData,
+    };
+
+    /// Wraps a borrowed NUL-terminated [`CStr`] as a raw ABI pointer.
+    #[must_use]
+    #[inline]
+    pub const fn from_cstr(s: &'a CStr) -> Self {
+        Self {
+            ptr: s.as_ptr().cast::<u8>(),
+            _borrow: PhantomData,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_null(self) -> bool {
+        self.ptr.is_null()
+    }
+}
+
 /// Low-level child setup & `execveat` parameters passed to [`spawn_execveat_pidfd`].
 #[derive(Clone, Copy)]
 #[cfg_attr(miri, allow(dead_code))]
 #[derive(Debug)]
 pub struct RawProcessSpawnSpec<'a> {
     pub exec_dfd: i32,
-    pub exec_path_cstr: &'a [u8],
+    pub exec_path: &'a CStr,
     pub exec_flags: u32,
-    pub argv_ptrs: &'a [*const u8],
-    pub envp_ptrs: &'a [*const u8],
+    pub argv_ptrs: &'a [CStrPtr<'a>],
+    pub envp_ptrs: &'a [CStrPtr<'a>],
     pub stdin_fd: Option<Fd>,
     pub stdout_fd: Option<Fd>,
     pub stderr_fd: Option<Fd>,
@@ -1286,11 +1413,8 @@ pub struct RawProcessSpawnSpec<'a> {
     clippy::cast_possible_wrap
 )]
 pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, Fd), Errno> {
-    if spec.exec_path_cstr.last().copied() != Some(0) {
-        return Err(Errno::EINVAL);
-    }
-    if spec.argv_ptrs.last().copied() != Some(core::ptr::null())
-        || spec.envp_ptrs.last().copied() != Some(core::ptr::null())
+    if !spec.argv_ptrs.last().is_some_and(|p| p.is_null())
+        || !spec.envp_ptrs.last().is_some_and(|p| p.is_null())
     {
         return Err(Errno::EINVAL);
     }
@@ -1313,9 +1437,10 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
 
         // SAFETY: Non-`CLONE_VM` `clone3(CLONE_PIDFD)` forks a COW address-space copy.
         let ret = unsafe {
-            arch::syscall_clone3_process(
-                (&raw const cl_args).cast::<u8>(),
-                clone::CLONE_ARGS_SIZE_VER0,
+            arch::syscall2(
+                arch::SYS_CLONE3,
+                Arg::ptr(&raw const cl_args),
+                Arg::int(clone::CLONE_ARGS_SIZE_VER0),
             )
         };
         let mut used_fallback_no_pidfd = false;
@@ -1324,15 +1449,31 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
             Err(Errno::ENOSYS | Errno::EPERM) => {
                 let flags_with_pidfd = usize::try_from(clone::CLONE_PIDFD).unwrap_or(0);
                 // SAFETY: Non-`CLONE_VM` `SYS_CLONE` fallback with `CLONE_PIDFD`.
-                let fb_ret =
-                    unsafe { arch::syscall_clone_process(flags_with_pidfd, &raw mut raw_pidfd) };
+                let fb_ret = unsafe {
+                    arch::syscall5(
+                        arch::SYS_CLONE,
+                        Arg::int(flags_with_pidfd),
+                        Arg::int(0),
+                        Arg::mut_ptr(&raw mut raw_pidfd),
+                        Arg::int(0),
+                        Arg::int(0),
+                    )
+                };
                 match decode(fb_ret) {
                     Ok(pid) => Ok(pid),
                     Err(Errno::EINVAL | Errno::ENOSYS) => {
                         used_fallback_no_pidfd = true;
                         // SAFETY: Plain `clone(0)` + parent `pidfd_open` fallback.
-                        let plain_ret =
-                            unsafe { arch::syscall_clone_process(0, core::ptr::null_mut()) };
+                        let plain_ret = unsafe {
+                            arch::syscall5(
+                                arch::SYS_CLONE,
+                                Arg::int(0),
+                                Arg::int(0),
+                                Arg::mut_ptr(core::ptr::null_mut::<i32>()),
+                                Arg::int(0),
+                                Arg::int(0),
+                            )
+                        };
                         decode(plain_ret)
                     }
                     Err(err) => Err(err),
@@ -1357,8 +1498,13 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
             let child_err = (|| -> Errno {
                 if let Some(sig) = spec.pdeathsig {
                     // SAFETY: `prctl(PR_SET_PDEATHSIG, sig)` takes integer arguments.
-                    let pr =
-                        unsafe { arch::syscall2(arch::SYS_PRCTL, PR_SET_PDEATHSIG, sig as usize) };
+                    let pr = unsafe {
+                        arch::syscall2(
+                            arch::SYS_PRCTL,
+                            Arg::int(PR_SET_PDEATHSIG),
+                            Arg::int(sig as usize),
+                        )
+                    };
                     if let Err(e) = decode(pr) {
                         return e;
                     }
@@ -1377,7 +1523,10 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                     }
                     // SAFETY: `fchdir(fd)` takes one unsigned fd argument.
                     let fc = unsafe {
-                        arch::syscall1(arch::SYS_FCHDIR, cwd.as_raw().cast_unsigned() as usize)
+                        arch::syscall1(
+                            arch::SYS_FCHDIR,
+                            Arg::int(cwd.as_raw().cast_unsigned() as usize),
+                        )
                     };
                     if let Err(e) = decode(fc) {
                         return e;
@@ -1397,9 +1546,9 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                     let r = unsafe {
                         arch::syscall3(
                             arch::SYS_FCNTL,
-                            fd.cast_unsigned() as usize,
-                            F_DUPFD_CLOEXEC,
-                            3,
+                            Arg::int(fd.cast_unsigned() as usize),
+                            Arg::int(F_DUPFD_CLOEXEC),
+                            Arg::int(3),
                         )
                     };
                     decode(r).map(|v| v as i32)
@@ -1449,9 +1598,9 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                         let dr = unsafe {
                             arch::syscall3(
                                 arch::SYS_DUP3,
-                                src_raw.cast_unsigned() as usize,
-                                target_fd.cast_unsigned() as usize,
-                                0,
+                                Arg::int(src_raw.cast_unsigned() as usize),
+                                Arg::int(target_fd.cast_unsigned() as usize),
+                                Arg::int(0),
                             )
                         };
                         if let Err(e) = decode(dr) {
@@ -1460,14 +1609,16 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                     }
                 }
 
-                // SAFETY: `execveat` replaces the child process image (or returns `-errno`).
+                // SAFETY: `exec_path` is a valid `&CStr`, `argv_ptrs` and `envp_ptrs` are
+                // NULL-terminated arrays of valid `CStrPtr<'_>`s.
                 let ex_ret = unsafe {
-                    arch::syscall_execveat(
-                        safe_exec_dfd.cast_unsigned() as usize,
-                        spec.exec_path_cstr.as_ptr(),
-                        spec.argv_ptrs.as_ptr(),
-                        spec.envp_ptrs.as_ptr(),
-                        spec.exec_flags as usize,
+                    arch::syscall5_ro(
+                        arch::SYS_EXECVEAT,
+                        Arg::int(safe_exec_dfd.cast_unsigned() as usize),
+                        Arg::ptr(spec.exec_path.as_ptr()),
+                        Arg::ptr(spec.argv_ptrs.as_ptr()),
+                        Arg::ptr(spec.envp_ptrs.as_ptr()),
+                        Arg::int(spec.exec_flags as usize),
                     )
                 };
                 match decode(ex_ret) {
@@ -1486,7 +1637,8 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
         let pid_u32 = pid_usize as u32;
         if used_fallback_no_pidfd || raw_pidfd < 0 {
             // SAFETY: `pidfd_open(pid, 0)` opens a `CLOEXEC` pidfd for `pid_usize`.
-            let pf_ret = unsafe { arch::syscall2(arch::SYS_PIDFD_OPEN, pid_usize, 0) };
+            let pf_ret =
+                unsafe { arch::syscall2(arch::SYS_PIDFD_OPEN, Arg::int(pid_usize), Arg::int(0)) };
             match decode(pf_ret) {
                 Ok(fd_u) => raw_pidfd = fd_u as i32,
                 Err(err) => {
@@ -1516,76 +1668,90 @@ struct RawOpenHow {
     resolve: u64,
 }
 
-/// Raw `SYS_OPENAT2` wrapper accepting a NUL-terminated path pointer and `open_how` buffer.
-///
-/// # Safety
-///
-/// `path_c` must point to a valid NUL-terminated byte string and `how_ptr` must be readable for
-/// `how_size` bytes.
+/// Safe `SYS_OPENAT2` wrapper accepting a validated [`CStr`] path and `open_how` fields.
 #[cfg(not(miri))]
 #[allow(
     unsafe_code,
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap
 )]
-pub unsafe fn openat2_raw(
+pub fn openat2_raw(
     dir_fd: i32,
-    path_c: *const u8,
-    how_ptr: *const u8,
-    how_size: usize,
+    path: &CStr,
+    flags: u64,
+    mode: u64,
+    resolve: u64,
 ) -> Result<Fd, Errno> {
     let dfd = dir_fd.cast_unsigned() as usize;
-    // SAFETY: Caller guarantees valid `path_c` and `how_ptr`/`how_size`.
-    let ret = unsafe { arch::syscall_openat2(dfd, path_c, how_ptr, how_size) };
+    let how = RawOpenHow {
+        flags,
+        mode,
+        resolve,
+    };
+    // SAFETY: `path` is a valid NUL-terminated `CStr` and `how` is a valid 24-byte `open_how`.
+    let ret = unsafe {
+        arch::syscall4_ro(
+            arch::SYS_OPENAT2,
+            Arg::int(dfd),
+            Arg::ptr(path.as_ptr()),
+            Arg::ptr(&raw const how),
+            Arg::int(size_of::<RawOpenHow>()),
+        )
+    };
     let raw = decode(ret)?;
     Ok(Fd::from_raw(raw as i32))
 }
 
-/// Raw `SYS_MKDIRAT` wrapper accepting a NUL-terminated path pointer.
-///
-/// # Safety
-///
-/// `path_c` must point to a valid NUL-terminated byte string.
+/// Safe `SYS_MKDIRAT` wrapper accepting a validated [`CStr`] path.
 #[cfg(not(miri))]
 #[allow(unsafe_code)]
-pub unsafe fn mkdirat_raw(dir_fd: i32, path_c: *const u8, mode: u32) -> Result<(), Errno> {
+pub fn mkdirat_raw(dir_fd: i32, path: &CStr, mode: u32) -> Result<(), Errno> {
     let dfd = dir_fd.cast_unsigned() as usize;
-    // SAFETY: Caller guarantees valid NUL-terminated `path_c`.
-    let ret = unsafe { arch::syscall_mkdirat(dfd, path_c, mode as usize) };
+    // SAFETY: `path` is a valid NUL-terminated `CStr`.
+    let ret = unsafe {
+        arch::syscall3_ro(
+            arch::SYS_MKDIRAT,
+            Arg::int(dfd),
+            Arg::ptr(path.as_ptr()),
+            Arg::int(mode as usize),
+        )
+    };
     let _ = decode(ret)?;
     Ok(())
 }
 
-/// Raw `SYS_UNLINKAT` wrapper accepting a NUL-terminated path pointer.
-///
-/// # Safety
-///
-/// `path_c` must point to a valid NUL-terminated byte string.
+/// Safe `SYS_UNLINKAT` wrapper accepting a validated [`CStr`] path.
 #[cfg(not(miri))]
 #[allow(unsafe_code)]
-pub unsafe fn unlinkat_raw(dir_fd: i32, path_c: *const u8, flags: u32) -> Result<(), Errno> {
+pub fn unlinkat_raw(dir_fd: i32, path: &CStr, flags: u32) -> Result<(), Errno> {
     let dfd = dir_fd.cast_unsigned() as usize;
-    // SAFETY: Caller guarantees valid NUL-terminated `path_c`.
-    let ret = unsafe { arch::syscall_unlinkat(dfd, path_c, flags as usize) };
+    // SAFETY: `path` is a valid NUL-terminated `CStr`.
+    let ret = unsafe {
+        arch::syscall3_ro(
+            arch::SYS_UNLINKAT,
+            Arg::int(dfd),
+            Arg::ptr(path.as_ptr()),
+            Arg::int(flags as usize),
+        )
+    };
     let _ = decode(ret)?;
     Ok(())
 }
 
-/// Raw `SYS_SYMLINKAT` wrapper accepting NUL-terminated `target_c` and `link_c` pointers.
-///
-/// # Safety
-///
-/// `target_c` and `link_c` must point to valid NUL-terminated byte strings.
+/// Safe `SYS_SYMLINKAT` wrapper accepting validated [`CStr`] target and link paths.
 #[cfg(not(miri))]
 #[allow(unsafe_code)]
-pub unsafe fn symlinkat_raw(
-    target_c: *const u8,
-    new_dir_fd: i32,
-    link_c: *const u8,
-) -> Result<(), Errno> {
+pub fn symlinkat_raw(target: &CStr, new_dir_fd: i32, link: &CStr) -> Result<(), Errno> {
     let dfd = new_dir_fd.cast_unsigned() as usize;
-    // SAFETY: Caller guarantees valid NUL-terminated `target_c` and `link_c`.
-    let ret = unsafe { arch::syscall_symlinkat(target_c, dfd, link_c) };
+    // SAFETY: `target` and `link` are valid NUL-terminated `CStr`s.
+    let ret = unsafe {
+        arch::syscall3_ro(
+            arch::SYS_SYMLINKAT,
+            Arg::ptr(target.as_ptr()),
+            Arg::int(dfd),
+            Arg::ptr(link.as_ptr()),
+        )
+    };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1599,7 +1765,14 @@ pub unsafe fn symlinkat_raw(
 )]
 pub fn socket_raw(domain: usize, ty: usize, protocol: usize) -> Result<Fd, Errno> {
     // SAFETY: `socket(domain, type, protocol)` takes three integer arguments.
-    let ret = unsafe { arch::syscall3(arch::SYS_SOCKET, domain, ty, protocol) };
+    let ret = unsafe {
+        arch::syscall3(
+            arch::SYS_SOCKET,
+            Arg::int(domain),
+            Arg::int(ty),
+            Arg::int(protocol),
+        )
+    };
     Ok(Fd::from_raw(decode(ret)? as i32))
 }
 
@@ -1612,7 +1785,16 @@ pub fn setsockopt_raw(fd: Fd, level: usize, optname: usize, val: &[u8]) -> Resul
     }
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `val` is readable for `val.len()` bytes.
-    let ret = unsafe { arch::syscall_setsockopt(raw_fd, level, optname, val.as_ptr(), val.len()) };
+    let ret = unsafe {
+        arch::syscall5_ro(
+            arch::SYS_SETSOCKOPT,
+            Arg::int(raw_fd),
+            Arg::int(level),
+            Arg::int(optname),
+            Arg::ptr(val.as_ptr()),
+            Arg::int(val.len()),
+        )
+    };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1626,7 +1808,14 @@ pub fn bind_raw(fd: Fd, addr: &[u8]) -> Result<(), Errno> {
     }
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `addr` is readable for `addr.len()` bytes.
-    let ret = unsafe { arch::syscall_bind(raw_fd, addr.as_ptr(), addr.len()) };
+    let ret = unsafe {
+        arch::syscall3_ro(
+            arch::SYS_BIND,
+            Arg::int(raw_fd),
+            Arg::ptr(addr.as_ptr()),
+            Arg::int(addr.len()),
+        )
+    };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1640,7 +1829,13 @@ pub fn listen_raw(fd: Fd, backlog: u32) -> Result<(), Errno> {
     }
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `listen(fd, backlog)` takes two integer arguments.
-    let ret = unsafe { arch::syscall2(arch::SYS_LISTEN, raw_fd, backlog as usize) };
+    let ret = unsafe {
+        arch::syscall2(
+            arch::SYS_LISTEN,
+            Arg::int(raw_fd),
+            Arg::int(backlog as usize),
+        )
+    };
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1655,7 +1850,14 @@ pub fn getsockname_raw(fd: Fd, out: &mut [u8]) -> Result<u32, Errno> {
     let mut addrlen = u32::try_from(out.len()).unwrap_or(u32::MAX);
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `out` is writable for `addrlen` bytes and `addrlen` is writable on stack.
-    let ret = unsafe { arch::syscall_getsockname(raw_fd, out.as_mut_ptr(), &raw mut addrlen) };
+    let ret = unsafe {
+        arch::syscall3(
+            arch::SYS_GETSOCKNAME,
+            Arg::int(raw_fd),
+            Arg::mut_ptr(out.as_mut_ptr()),
+            Arg::mut_ptr(&raw mut addrlen),
+        )
+    };
     let _ = decode(ret)?;
     Ok(addrlen)
 }
@@ -1673,7 +1875,13 @@ pub fn getsockname_raw(fd: Fd, out: &mut [u8]) -> Result<u32, Errno> {
 )]
 pub unsafe fn io_uring_setup_raw(entries: u32, params_ptr: *mut u8) -> Result<Fd, Errno> {
     // SAFETY: Caller guarantees `params_ptr` points to a valid writable `io_uring_params`.
-    let ret = unsafe { arch::syscall_io_uring_setup(entries as usize, params_ptr) };
+    let ret = unsafe {
+        arch::syscall2(
+            arch::SYS_IO_URING_SETUP,
+            Arg::int(entries as usize),
+            Arg::mut_ptr(params_ptr),
+        )
+    };
     let raw = decode(ret)?;
     Ok(Fd::from_raw(raw as i32))
 }
@@ -1695,13 +1903,14 @@ pub unsafe fn io_uring_enter_raw(
 ) -> Result<usize, Errno> {
     // SAFETY: Caller guarantees `arg`/`argsz` validity for `flags`.
     let ret = unsafe {
-        arch::syscall_io_uring_enter(
-            ring_id as usize,
-            to_submit as usize,
-            min_complete as usize,
-            flags as usize,
-            arg,
-            argsz,
+        arch::syscall6(
+            arch::SYS_IO_URING_ENTER,
+            Arg::int(ring_id as usize),
+            Arg::int(to_submit as usize),
+            Arg::int(min_complete as usize),
+            Arg::int(flags as usize),
+            Arg::ptr(arg),
+            Arg::int(argsz),
         )
     };
     decode(ret)
@@ -1721,31 +1930,29 @@ pub unsafe fn io_uring_register_raw(
     nr_args: usize,
 ) -> Result<usize, Errno> {
     // SAFETY: Caller guarantees `arg`/`nr_args` match `opcode`.
-    let ret =
-        unsafe { arch::syscall_io_uring_register(ring_id as usize, opcode as usize, arg, nr_args) };
+    let ret = unsafe {
+        arch::syscall4(
+            arch::SYS_IO_URING_REGISTER,
+            Arg::int(ring_id as usize),
+            Arg::int(opcode as usize),
+            Arg::mut_ptr(arg),
+            Arg::int(nr_args),
+        )
+    };
     decode(ret)
 }
 
 /// Opens `/dev/null` `O_RDWR | O_CLOEXEC` via `SYS_OPENAT2` for child `StdioSpec::Null` redirection.
-#[allow(unsafe_code)]
 pub fn open_dev_null_rdwr() -> Result<Fd, Errno> {
     #[cfg(not(miri))]
     {
-        let how = RawOpenHow {
-            flags: O_RDWR | (O_CLOEXEC as u64),
-            mode: 0,
-            resolve: 0,
-        };
-        let path_c = b"/dev/null\0";
-        // SAFETY: `path_c` is NUL-terminated and `how` is a valid 24-byte `open_how`.
-        unsafe {
-            openat2_raw(
-                AT_FDCWD_RAW,
-                path_c.as_ptr(),
-                (&raw const how).cast::<u8>(),
-                size_of::<RawOpenHow>(),
-            )
-        }
+        openat2_raw(
+            AT_FDCWD_RAW,
+            c"/dev/null",
+            O_RDWR | (O_CLOEXEC as u64),
+            0,
+            0,
+        )
     }
     #[cfg(miri)]
     {

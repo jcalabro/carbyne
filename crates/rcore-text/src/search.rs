@@ -103,113 +103,96 @@ fn memchr3_scalar(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
-#[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::cast_possible_wrap)]
-fn memchr_sse2(haystack: &[u8], n1: u8) -> Option<usize> {
-    use core::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-    };
+#[inline]
+#[allow(unsafe_code, clippy::cast_ptr_alignment)]
+fn load_m128i(chunk: &[u8; 16]) -> core::arch::x86_64::__m128i {
+    // SAFETY: `chunk` has 16 readable bytes for an unaligned load.
+    unsafe { core::arch::x86_64::_mm_loadu_si128(chunk.as_ptr().cast()) }
+}
 
-    let len = haystack.len();
-    let base = haystack.as_ptr();
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline]
+#[allow(unsafe_code, clippy::cast_ptr_alignment)]
+fn __rcore_isa_avx2_load_m256i(chunk: &[u8; 32]) -> core::arch::x86_64::__m256i {
+    // SAFETY: `chunk` has 32 readable bytes for an unaligned load.
+    unsafe { core::arch::x86_64::_mm256_loadu_si256(chunk.as_ptr().cast()) }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+#[allow(clippy::cast_possible_wrap)]
+fn memchr_sse2(haystack: &[u8], n1: u8) -> Option<usize> {
+    use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_movemask_epi8, _mm_set1_epi8};
+
     let v1 = _mm_set1_epi8(n1 as i8);
-    let mut i = 0usize;
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len`.
-        let ptr = unsafe { base.add(i) }.cast::<__m128i>();
-        // SAFETY: `ptr` has 16 readable bytes.
-        let chunk = unsafe { _mm_loadu_si128(ptr) };
-        let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v1));
+    let (chunks, rem) = haystack.as_chunks::<16>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(load_m128i(chunk), v1));
         if mask != 0 {
-            return Some(i + mask.trailing_zeros() as usize);
+            return Some(ci * 16 + mask.trailing_zeros() as usize);
         }
-        i += 16;
     }
-    while i < len {
-        // SAFETY: `i < len`.
-        let p = unsafe { base.add(i) };
-        // SAFETY: `p` points to a readable byte inside `haystack`.
-        if unsafe { *p } == n1 {
-            return Some(i);
+    let base = chunks.len() * 16;
+    for (i, &b) in rem.iter().enumerate() {
+        if b == n1 {
+            return Some(base + i);
         }
-        i += 1;
     }
     None
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
-#[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::cast_possible_wrap)]
+#[allow(clippy::cast_possible_wrap)]
 fn memchr2_sse2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> {
-    use core::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-    };
+    use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8};
 
-    let len = haystack.len();
-    let base = haystack.as_ptr();
     let v1 = _mm_set1_epi8(n1 as i8);
     let v2 = _mm_set1_epi8(n2 as i8);
-    let mut i = 0usize;
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len`.
-        let ptr = unsafe { base.add(i) }.cast::<__m128i>();
-        // SAFETY: `ptr` has 16 readable bytes.
-        let chunk = unsafe { _mm_loadu_si128(ptr) };
-        let eq = _mm_or_si128(_mm_cmpeq_epi8(chunk, v1), _mm_cmpeq_epi8(chunk, v2));
+    let (chunks, rem) = haystack.as_chunks::<16>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let vec = load_m128i(chunk);
+        let eq = _mm_or_si128(_mm_cmpeq_epi8(vec, v1), _mm_cmpeq_epi8(vec, v2));
         let mask = _mm_movemask_epi8(eq);
         if mask != 0 {
-            return Some(i + mask.trailing_zeros() as usize);
+            return Some(ci * 16 + mask.trailing_zeros() as usize);
         }
-        i += 16;
     }
-    while i < len {
-        // SAFETY: `i < len`.
-        let p = unsafe { base.add(i) };
-        // SAFETY: `p` points to a readable byte inside `haystack`.
-        let b = unsafe { *p };
+    let base = chunks.len() * 16;
+    for (i, &b) in rem.iter().enumerate() {
         if b == n1 || b == n2 {
-            return Some(i);
+            return Some(base + i);
         }
-        i += 1;
     }
     None
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
-#[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::cast_possible_wrap)]
+#[allow(clippy::cast_possible_wrap)]
 fn memchr3_sse2(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
-    use core::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-    };
+    use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8};
 
-    let len = haystack.len();
-    let base = haystack.as_ptr();
     let v1 = _mm_set1_epi8(n1 as i8);
     let v2 = _mm_set1_epi8(n2 as i8);
     let v3 = _mm_set1_epi8(n3 as i8);
-    let mut i = 0usize;
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len`.
-        let ptr = unsafe { base.add(i) }.cast::<__m128i>();
-        // SAFETY: `ptr` has 16 readable bytes.
-        let chunk = unsafe { _mm_loadu_si128(ptr) };
-        let eq12 = _mm_or_si128(_mm_cmpeq_epi8(chunk, v1), _mm_cmpeq_epi8(chunk, v2));
-        let eq = _mm_or_si128(eq12, _mm_cmpeq_epi8(chunk, v3));
+    let (chunks, rem) = haystack.as_chunks::<16>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let vec = load_m128i(chunk);
+        let eq12 = _mm_or_si128(_mm_cmpeq_epi8(vec, v1), _mm_cmpeq_epi8(vec, v2));
+        let eq = _mm_or_si128(eq12, _mm_cmpeq_epi8(vec, v3));
         let mask = _mm_movemask_epi8(eq);
         if mask != 0 {
-            return Some(i + mask.trailing_zeros() as usize);
+            return Some(ci * 16 + mask.trailing_zeros() as usize);
         }
-        i += 16;
     }
-    while i < len {
-        // SAFETY: `i < len`.
-        let p = unsafe { base.add(i) };
-        // SAFETY: `p` points to a readable byte inside `haystack`.
-        let b = unsafe { *p };
+    let base = chunks.len() * 16;
+    for (i, &b) in rem.iter().enumerate() {
         if b == n1 || b == n2 || b == n3 {
-            return Some(i);
+            return Some(base + i);
         }
-        i += 1;
     }
     None
 }
@@ -218,101 +201,72 @@ fn memchr3_sse2(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
 #[target_feature(enable = "avx2")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::cast_possible_wrap)]
-unsafe fn __rcore_isa_avx2_memchr(haystack: &[u8], n1: u8) -> Option<usize> {
-    use core::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
-    };
+#[allow(unsafe_code, clippy::cast_possible_wrap)]
+fn __rcore_isa_avx2_memchr(haystack: &[u8], n1: u8) -> Option<usize> {
+    use core::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_movemask_epi8, _mm256_set1_epi8};
 
-    let len = haystack.len();
-    let base = haystack.as_ptr();
     let v1 = _mm256_set1_epi8(n1 as i8);
-    let mut i = 0usize;
-    while i + 32 <= len {
-        // SAFETY: `i + 32 <= len`.
-        let ptr = unsafe { base.add(i) }.cast::<__m256i>();
-        // SAFETY: `ptr` has 32 readable bytes.
-        let chunk = unsafe { _mm256_loadu_si256(ptr) };
-        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v1));
+    let (chunks, rem) = haystack.as_chunks::<32>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(__rcore_isa_avx2_load_m256i(chunk), v1));
         if mask != 0 {
-            return Some(i + mask.trailing_zeros() as usize);
+            return Some(ci * 32 + mask.trailing_zeros() as usize);
         }
-        i += 32;
     }
-    if let Some(tail) = haystack.get(i..) {
-        return memchr_sse2(tail, n1).map(|off| i + off);
-    }
-    None
+    let base = chunks.len() * 32;
+    memchr_sse2(rem, n1).map(|off| base + off)
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::cast_possible_wrap)]
-unsafe fn __rcore_isa_avx2_memchr2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> {
+#[allow(unsafe_code, clippy::cast_possible_wrap)]
+fn __rcore_isa_avx2_memchr2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> {
     use core::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
-        _mm256_set1_epi8,
+        _mm256_cmpeq_epi8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
     };
 
-    let len = haystack.len();
-    let base = haystack.as_ptr();
     let v1 = _mm256_set1_epi8(n1 as i8);
     let v2 = _mm256_set1_epi8(n2 as i8);
-    let mut i = 0usize;
-    while i + 32 <= len {
-        // SAFETY: `i + 32 <= len`.
-        let ptr = unsafe { base.add(i) }.cast::<__m256i>();
-        // SAFETY: `ptr` has 32 readable bytes.
-        let chunk = unsafe { _mm256_loadu_si256(ptr) };
-        let eq = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v1), _mm256_cmpeq_epi8(chunk, v2));
+    let (chunks, rem) = haystack.as_chunks::<32>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let vec = __rcore_isa_avx2_load_m256i(chunk);
+        let eq = _mm256_or_si256(_mm256_cmpeq_epi8(vec, v1), _mm256_cmpeq_epi8(vec, v2));
         let mask = _mm256_movemask_epi8(eq);
         if mask != 0 {
-            return Some(i + mask.trailing_zeros() as usize);
+            return Some(ci * 32 + mask.trailing_zeros() as usize);
         }
-        i += 32;
     }
-    if let Some(tail) = haystack.get(i..) {
-        return memchr2_sse2(tail, n1, n2).map(|off| i + off);
-    }
-    None
+    let base = chunks.len() * 32;
+    memchr2_sse2(rem, n1, n2).map(|off| base + off)
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::cast_possible_wrap)]
-unsafe fn __rcore_isa_avx2_memchr3(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
+#[allow(unsafe_code, clippy::cast_possible_wrap)]
+fn __rcore_isa_avx2_memchr3(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
     use core::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
-        _mm256_set1_epi8,
+        _mm256_cmpeq_epi8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
     };
 
-    let len = haystack.len();
-    let base = haystack.as_ptr();
     let v1 = _mm256_set1_epi8(n1 as i8);
     let v2 = _mm256_set1_epi8(n2 as i8);
     let v3 = _mm256_set1_epi8(n3 as i8);
-    let mut i = 0usize;
-    while i + 32 <= len {
-        // SAFETY: `i + 32 <= len`.
-        let ptr = unsafe { base.add(i) }.cast::<__m256i>();
-        // SAFETY: `ptr` has 32 readable bytes.
-        let chunk = unsafe { _mm256_loadu_si256(ptr) };
-        let eq12 = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v1), _mm256_cmpeq_epi8(chunk, v2));
-        let eq = _mm256_or_si256(eq12, _mm256_cmpeq_epi8(chunk, v3));
+    let (chunks, rem) = haystack.as_chunks::<32>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let vec = __rcore_isa_avx2_load_m256i(chunk);
+        let eq12 = _mm256_or_si256(_mm256_cmpeq_epi8(vec, v1), _mm256_cmpeq_epi8(vec, v2));
+        let eq = _mm256_or_si256(eq12, _mm256_cmpeq_epi8(vec, v3));
         let mask = _mm256_movemask_epi8(eq);
         if mask != 0 {
-            return Some(i + mask.trailing_zeros() as usize);
+            return Some(ci * 32 + mask.trailing_zeros() as usize);
         }
-        i += 32;
     }
-    if let Some(tail) = haystack.get(i..) {
-        return memchr3_sse2(tail, n1, n2, n3).map(|off| i + off);
-    }
-    None
+    let base = chunks.len() * 32;
+    memchr3_sse2(rem, n1, n2, n3).map(|off| base + off)
 }
 
 // =============================================================================
@@ -681,144 +635,13 @@ pub fn is_ascii(bytes: &[u8]) -> bool {
     true
 }
 
-/// Validates `bytes` as strict RFC 3629 UTF-8 with an 8-byte SWAR ASCII fast-skip.
-#[allow(clippy::too_many_lines)]
+/// Validates `bytes` as strict RFC 3629 UTF-8.
+#[inline]
 pub fn validate_utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        // Fast-skip 8 ASCII bytes at a time.
-        while i + 8 <= len {
-            let mut word = [0u8; 8];
-            if let Some(s) = bytes.get(i..i + 8) {
-                word.copy_from_slice(s);
-            }
-            if (u64::from_le_bytes(word) & 0x8080_8080_8080_8080) != 0 {
-                break;
-            }
-            i += 8;
-        }
-        if i >= len {
-            break;
-        }
-
-        let b0 = bytes.get(i).copied().unwrap_or(0);
-        if b0 < 0x80 {
-            i += 1;
-            continue;
-        }
-
-        // 2-byte sequence: 0xC2..=0xDF, 0x80..=0xBF
-        if (0xC2..=0xDF).contains(&b0) {
-            let Some(&b1) = bytes.get(i + 1) else {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: None,
-                });
-            };
-            if (b1 & 0xC0) != 0x80 {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: Some(1),
-                });
-            }
-            i += 2;
-            continue;
-        }
-
-        // 3-byte sequence: 0xE0..=0xEF (rejects overlongs & UTF-16 surrogates U+D800..=U+DFFF)
-        if (0xE0..=0xEF).contains(&b0) {
-            let Some(&b1) = bytes.get(i + 1) else {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: None,
-                });
-            };
-            let b1_ok = match b0 {
-                0xE0 => (0xA0..=0xBF).contains(&b1),
-                0xED => (0x80..=0x9F).contains(&b1),
-                _ => (0x80..=0xBF).contains(&b1),
-            };
-            if !b1_ok {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: Some(1),
-                });
-            }
-            let Some(&b2) = bytes.get(i + 2) else {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: None,
-                });
-            };
-            if (b2 & 0xC0) != 0x80 {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: Some(2),
-                });
-            }
-            i += 3;
-            continue;
-        }
-
-        // 4-byte sequence: 0xF0..=0xF4 (U+10000..=U+10FFFF)
-        if (0xF0..=0xF4).contains(&b0) {
-            let Some(&b1) = bytes.get(i + 1) else {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: None,
-                });
-            };
-            let b1_ok = match b0 {
-                0xF0 => (0x90..=0xBF).contains(&b1),
-                0xF4 => (0x80..=0x8F).contains(&b1),
-                _ => (0x80..=0xBF).contains(&b1),
-            };
-            if !b1_ok {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: Some(1),
-                });
-            }
-            let Some(&b2) = bytes.get(i + 2) else {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: None,
-                });
-            };
-            if (b2 & 0xC0) != 0x80 {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: Some(2),
-                });
-            }
-            let Some(&b3) = bytes.get(i + 3) else {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: None,
-                });
-            };
-            if (b3 & 0xC0) != 0x80 {
-                return Err(Utf8Error {
-                    valid_up_to: i,
-                    error_len: Some(3),
-                });
-            }
-            i += 4;
-            continue;
-        }
-
-        return Err(Utf8Error {
-            valid_up_to: i,
-            error_len: Some(1),
-        });
-    }
-
-    invariant!(i == len);
-    // SAFETY: Every byte sequence in `0..len` passed strict RFC 3629 UTF-8 validation.
-    #[allow(unsafe_code)]
-    Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
+    core::str::from_utf8(bytes).map_err(|e| Utf8Error {
+        valid_up_to: e.valid_up_to(),
+        error_len: e.error_len().and_then(|n| u8::try_from(n).ok()),
+    })
 }
 
 /// Fast ASCII case-insensitive byte-slice equality.

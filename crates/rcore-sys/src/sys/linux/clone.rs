@@ -10,7 +10,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 #[cfg(not(miri))]
-use super::arch;
+use super::arch::{self, Arg};
 #[cfg(not(miri))]
 use super::futex::FutexWord;
 use crate::Errno;
@@ -172,11 +172,12 @@ pub fn mask_async_signals() -> Result<SigSet, Errno> {
         let mut prev = SigSet::empty();
         // SAFETY: `mask` and `prev` are valid 8-byte `kernel_sigset_t` buffers on stack.
         let ret = unsafe {
-            arch::syscall_rt_sigprocmask(
-                SIG_BLOCK,
-                (&raw const mask).cast::<u8>(),
-                (&raw mut prev).cast::<u8>(),
-                KERNEL_SIGSET_BYTES,
+            arch::syscall4(
+                arch::SYS_RT_SIGPROCMASK,
+                Arg::int(SIG_BLOCK),
+                Arg::ptr(&raw const mask),
+                Arg::mut_ptr(&raw mut prev),
+                Arg::int(KERNEL_SIGSET_BYTES),
             )
         };
         let _ = super::decode(ret)?;
@@ -196,11 +197,12 @@ pub fn restore_sigmask(mask: SigSet) -> Result<(), Errno> {
     {
         // SAFETY: `mask` is a valid 8-byte `kernel_sigset_t` on stack.
         let ret = unsafe {
-            arch::syscall_rt_sigprocmask(
-                SIG_SETMASK,
-                (&raw const mask).cast::<u8>(),
-                ptr::null_mut(),
-                KERNEL_SIGSET_BYTES,
+            arch::syscall4(
+                arch::SYS_RT_SIGPROCMASK,
+                Arg::int(SIG_SETMASK),
+                Arg::ptr(&raw const mask),
+                Arg::mut_ptr(ptr::null_mut::<u8>()),
+                Arg::int(KERNEL_SIGSET_BYTES),
             )
         };
         let _ = super::decode(ret)?;
@@ -264,19 +266,14 @@ pub unsafe fn spawn_clone3_thread(
     let child_sp_offset = stack_len - 16;
     // SAFETY: `child_sp_offset + 16 == stack_len` inside caller's exclusively owned stack mapping,
     // and both `stack_base` and `child_sp_offset` are 16-byte aligned (`usize`-aligned).
-    let bootstrap_frame = unsafe { stack_base.as_ptr().add(child_sp_offset) }.cast::<*mut u8>();
+    let bootstrap_frame =
+        unsafe { stack_base.as_ptr().add(child_sp_offset) }.cast::<[*mut u8; 2]>();
 
     // Write `[entry_fn, arg]` at `[stack_top - 16, stack_top - 8]`, preserving `arg` provenance.
     let fn_word = ptr::without_provenance_mut::<u8>(entry_fn as usize);
-    // SAFETY: `bootstrap_frame[0]` is valid and 8-byte aligned.
+    // SAFETY: `bootstrap_frame` is valid and 16-byte aligned for `[fn_word, arg]`.
     unsafe {
-        ptr::write(bootstrap_frame, fn_word);
-    }
-    // SAFETY: `bootstrap_frame + 1` is inside `[stack_top - 16 .. stack_top]`.
-    let arg_slot = unsafe { bootstrap_frame.add(1) };
-    // SAFETY: `arg_slot` is valid and 8-byte aligned.
-    unsafe {
-        ptr::write(arg_slot, arg);
+        ptr::write(bootstrap_frame, [fn_word, arg]);
     }
 
     tid_futex.store(TID_STARTING_SENTINEL, Ordering::Release);
@@ -363,7 +360,11 @@ where
         // SAFETY: `flags == 0` (no `CLONE_VM`) gives the child process an independent COW copy
         // of the calling thread's stack, so inline `asm!` returns safely in both parent and child.
         let ret = unsafe {
-            arch::syscall_clone3_process((&raw const cl_args).cast::<u8>(), CLONE_ARGS_SIZE_VER0)
+            arch::syscall2(
+                arch::SYS_CLONE3,
+                Arg::ptr(&raw const cl_args),
+                Arg::int(CLONE_ARGS_SIZE_VER0),
+            )
         };
         let pid = super::decode(ret)?;
         if pid == 0 {
@@ -375,7 +376,14 @@ where
         loop {
             // SAFETY: `siginfo` is a 128-byte, 8-byte aligned writable `siginfo_t` buffer.
             let w_ret = unsafe {
-                arch::syscall_waitid(P_PID, pid, siginfo.0.as_mut_ptr(), WEXITED, ptr::null_mut())
+                arch::syscall5(
+                    arch::SYS_WAITID,
+                    Arg::int(P_PID),
+                    Arg::int(pid),
+                    Arg::mut_ptr(siginfo.0.as_mut_ptr()),
+                    Arg::int(WEXITED),
+                    Arg::mut_ptr(ptr::null_mut::<u8>()),
+                )
             };
             match super::decode(w_ret) {
                 Ok(_) => break,
@@ -403,4 +411,48 @@ where
         let _ = child_fn;
         Err(Errno::ENOSYS)
     }
+}
+
+/// Miri-only OS thread spawn shim encapsulating Miri's `extern "Rust"` intrinsic.
+///
+/// # Safety
+///
+/// `arg` must be valid to send to and dereference on the spawned thread running `entry`.
+#[cfg(miri)]
+#[doc(hidden)]
+#[allow(unsafe_code)]
+pub unsafe fn miri_spawn_thread(entry: extern "Rust" fn(*mut u8), arg: *mut u8) -> usize {
+    unsafe extern "Rust" {
+        fn miri_thread_spawn(f: extern "Rust" fn(*mut u8), arg: *mut u8) -> usize;
+    }
+    // SAFETY: Caller guarantees `arg` is valid for `entry` on the spawned thread.
+    unsafe { miri_thread_spawn(entry, arg) }
+}
+
+/// Miri-only OS thread join shim encapsulating Miri's `extern "Rust"` intrinsic.
+///
+/// # Safety
+///
+/// `native_id` must be a live unjoined thread handle returned by [`miri_spawn_thread`].
+#[cfg(miri)]
+#[doc(hidden)]
+#[allow(unsafe_code)]
+pub unsafe fn miri_join_thread(native_id: usize) -> bool {
+    unsafe extern "Rust" {
+        fn miri_thread_join(id: usize) -> bool;
+    }
+    // SAFETY: Caller guarantees `native_id` is a live unjoined Miri thread ID.
+    unsafe { miri_thread_join(native_id) }
+}
+
+/// Miri-only cooperative thread yield shim.
+#[cfg(miri)]
+#[doc(hidden)]
+#[allow(unsafe_code)]
+pub fn miri_yield_thread() {
+    unsafe extern "C" {
+        fn sched_yield() -> i32;
+    }
+    // SAFETY: Cooperative yield into Miri's thread scheduler.
+    let _ = unsafe { sched_yield() };
 }

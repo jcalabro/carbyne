@@ -223,25 +223,11 @@ impl<'a> Arena<'a> {
 
     /// Allocates and initializes a single value `T` in this arena.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn alloc_val<T>(&mut self, value: T) -> Result<&'a mut T, AllocError> {
-        if size_of::<T>() == 0 {
-            let eff_align = Align::of::<T>();
-            if eff_align > self.base_align {
-                return Err(AllocError::AlignmentExceedsBase);
-            }
-            let dangling = ptr::without_provenance_mut::<T>(eff_align.as_usize());
-            // SAFETY: `T` is zero-sized and `dangling` is non-null and aligned to `align_of::<T>()`.
-            return Ok(unsafe { &mut *dangling });
-        }
-        let slot = self.alloc_uninit::<T>(1)?;
-        let ptr = slot.as_mut_ptr().cast::<T>();
-        // SAFETY: `ptr` is aligned and points to a uniquely owned uninitialized `T` slot.
-        unsafe {
-            ptr::write(ptr, value);
-        }
-        // SAFETY: `ptr` was just initialized above.
-        Ok(unsafe { &mut *ptr })
+        let Some(slot) = self.alloc_uninit::<T>(1)?.first_mut() else {
+            return Err(AllocError::OutOfMemory);
+        };
+        Ok(slot.write(value))
     }
 
     /// Batch-allocates `count` zero-initialized elements of `T`.
@@ -273,13 +259,11 @@ impl<'a> Arena<'a> {
 
         let byte_len = checked_slice_bytes::<T>(count)?;
         let (raw, was_virgin_zeroed) = self.split_raw(byte_len, eff_align)?;
-        let ptr = raw.as_mut_ptr().cast::<T>();
-
         if !was_virgin_zeroed {
-            // SAFETY: `ptr` is uniquely valid for `byte_len` bytes.
-            let _ = unsafe { rcore_sys::mem::fill_bytes(ptr.cast::<u8>(), 0, byte_len) };
+            let _ = rcore_sys::mem::fill_uninit(raw, 0);
         }
 
+        let ptr = raw.as_mut_ptr().cast::<T>();
         // SAFETY: `ptr` is aligned to `eff_align >= align_of::<T>()` and `count` elements are zeroed (`T: Zeroable`).
         Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
     }
@@ -304,23 +288,13 @@ impl<'a> Arena<'a> {
         align: Align,
     ) -> Result<&'a mut [T], AllocError> {
         let uninit = self.alloc_uninit_aligned::<T>(count, align)?;
-        let ptr = uninit.as_mut_ptr().cast::<T>();
-
         if size_of::<T>() > 0 {
-            let mut i = 0usize;
-            while i < count {
-                // SAFETY: `i < count` within aligned `ptr`.
-                let dst = unsafe { ptr.add(i) };
-                // SAFETY: `dst` is valid and aligned to `eff_align >= align_of::<T>()`.
-                unsafe {
-                    ptr::write(dst, value);
-                }
-                i = i.wrapping_add(1);
+            for slot in uninit.iter_mut() {
+                let _ = slot.write(value);
             }
         }
-
-        // SAFETY: All `count` elements at `ptr` have been initialized.
-        Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
+        // SAFETY: All `count` elements in `uninit` were initialized above (or `T` is zero-sized).
+        Ok(unsafe { uninit.assume_init_mut() })
     }
 
     /// Batch-allocates `count` elements initialized by `init(index)`.
@@ -333,58 +307,17 @@ impl<'a> Arena<'a> {
     }
 
     /// Batch-allocates `count` elements aligned to `max(align_of::<T>(), align)` initialized by `init(index)`.
-    #[allow(unsafe_code)]
     pub fn alloc_with_aligned<T, F>(
         &mut self,
         count: usize,
         align: Align,
-        mut init: F,
+        init: F,
     ) -> Result<&'a mut [T], AllocError>
     where
         F: FnMut(usize) -> T,
     {
-        struct InitGuard<T> {
-            ptr: *mut T,
-            initialized: usize,
-        }
-
-        impl<T> Drop for InitGuard<T> {
-            fn drop(&mut self) {
-                if mem::needs_drop::<T>() && self.initialized > 0 {
-                    let slice = ptr::slice_from_raw_parts_mut(self.ptr, self.initialized);
-                    // SAFETY: `0..initialized` elements were written prior to unwind.
-                    unsafe {
-                        ptr::drop_in_place(slice);
-                    }
-                }
-            }
-        }
-
         let uninit = self.alloc_uninit_aligned::<T>(count, align)?;
-        let ptr = uninit.as_mut_ptr().cast::<T>();
-        let mut guard = InitGuard {
-            ptr,
-            initialized: 0,
-        };
-
-        let mut idx = 0usize;
-        while idx < count {
-            let val = init(idx);
-            // SAFETY: `idx < count` within uniquely owned `guard.ptr`.
-            let dst = unsafe { guard.ptr.add(idx) };
-            // SAFETY: `dst` is valid and aligned to `T`.
-            unsafe {
-                ptr::write(dst, val);
-            }
-            idx = idx.wrapping_add(1);
-            guard.initialized = idx;
-        }
-
-        let final_ptr = guard.ptr;
-        mem::forget(guard);
-
-        // SAFETY: All `count` elements have been initialized.
-        Ok(unsafe { slice::from_raw_parts_mut(final_ptr, count) })
+        Ok(super::init_slice_with(uninit, init))
     }
 
     /// Batch-allocates `count` uninitialized `MaybeUninit<T>` slots in `O(1)`.

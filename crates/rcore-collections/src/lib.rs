@@ -21,6 +21,7 @@ mod fixed_vec;
 mod inline_vec;
 mod ring_buf;
 mod slot_map;
+mod uninit_buf;
 
 pub use bit_set::{BitSet, BitSetOnesIter, BitSetZerosIter};
 pub use fixed_table::{FastBuildHasher, FastHasher, FixedTable, FixedTableIter, FixedTableIterMut};

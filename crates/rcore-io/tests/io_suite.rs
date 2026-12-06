@@ -2,8 +2,8 @@
 #![no_main]
 #![allow(clippy::too_many_lines)]
 
-use core::cell::Cell;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rcore_alloc::{
     Align, AllocError, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy,
@@ -88,17 +88,13 @@ impl XorRng {
 
 #[derive(Debug)]
 struct TrackedPayload<'a> {
-    drops: &'a Cell<usize>,
+    drops: &'a AtomicUsize,
     tag: u64,
 }
 
-// SAFETY: Single-threaded simulation test verifies drop conservation on foreign leases.
-#[allow(unsafe_code)]
-unsafe impl Send for TrackedPayload<'_> {}
-
 impl Drop for TrackedPayload<'_> {
     fn drop(&mut self) {
-        self.drops.set(self.drops.get() + 1);
+        let _ = self.drops.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -361,7 +357,7 @@ fn test_foreign_lease_conservation(map: &mut MemoryMap) -> Result<(), i32> {
     check(pool_a.in_use() == 0, 82)?;
 
     // Also verify typed `ForeignPool<TrackedPayload>` runs destructors exactly once!
-    let drops = Cell::new(0usize);
+    let drops = AtomicUsize::new(0);
     let typed_pool = arena
         .carve_foreign_pool::<TrackedPayload<'_>>(16, Align::CACHE_LINE)
         .map_err(|_| 83)?;
@@ -381,7 +377,7 @@ fn test_foreign_lease_conservation(map: &mut MemoryMap) -> Result<(), i32> {
             drop(foreign);
         }
     }
-    check(drops.get() == 32, 87)?;
+    check(drops.load(Ordering::Relaxed) == 32, 87)?;
     check(
         typed_pool.available() == 16 && typed_pool.foreign_in_flight() == 0,
         88,

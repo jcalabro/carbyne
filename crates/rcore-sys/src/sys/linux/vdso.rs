@@ -6,7 +6,7 @@
 
 #[cfg(not(miri))]
 use core::mem;
-use core::ptr;
+use core::slice;
 
 #[cfg(not(miri))]
 #[repr(C)]
@@ -54,27 +54,22 @@ const MAX_LOAD_SEGS: usize = 8;
 const MAX_DYN_ENTRIES: usize = 256;
 const MAX_SYMS: usize = 1024;
 
-#[repr(C)]
+const ELF64_EHDR_SIZE: usize = 64;
+const ELF64_PHDR_SIZE: usize = 56;
+const ELF64_DYN_SIZE: usize = 16;
+const ELF64_SYM_SIZE: usize = 24;
+
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_field_names)]
 struct Elf64Ehdr {
     e_ident: [u8; 16],
     e_type: u16,
     e_machine: u16,
-    e_version: u32,
-    e_entry: u64,
     e_phoff: u64,
-    e_shoff: u64,
-    e_flags: u32,
-    e_ehsize: u16,
     e_phentsize: u16,
     e_phnum: u16,
-    e_shentsize: u16,
-    e_shnum: u16,
-    e_shstrndx: u16,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_field_names)]
 struct Elf64Phdr {
@@ -82,86 +77,167 @@ struct Elf64Phdr {
     p_flags: u32,
     p_offset: u64,
     p_vaddr: u64,
-    p_paddr: u64,
     p_filesz: u64,
     p_memsz: u64,
-    p_align: u64,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct Elf64Dyn {
     d_tag: i64,
     d_val: u64,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_field_names)]
 struct Elf64Sym {
     st_name: u32,
     st_info: u8,
-    st_other: u8,
     st_shndx: u16,
     st_value: u64,
-    st_size: u64,
 }
 
-const _: () = {
-    assert!(size_of::<Elf64Ehdr>() == 64);
-    assert!(size_of::<Elf64Phdr>() == 56);
-    assert!(size_of::<Elf64Dyn>() == 16);
-    assert!(size_of::<Elf64Sym>() == 24);
-};
+#[inline]
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let chunk: &[u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(*chunk))
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let chunk: &[u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(*chunk))
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let chunk: &[u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(*chunk))
+}
+
+#[inline]
+fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
+    let chunk: &[u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(i64::from_le_bytes(*chunk))
+}
+
+fn parse_ehdr(bytes: &[u8]) -> Option<Elf64Ehdr> {
+    let hdr = bytes.get(..ELF64_EHDR_SIZE)?;
+    let e_ident: [u8; 16] = hdr.get(..16)?.try_into().ok()?;
+    Some(Elf64Ehdr {
+        e_ident,
+        e_type: read_u16_le(hdr, 16)?,
+        e_machine: read_u16_le(hdr, 18)?,
+        e_phoff: read_u64_le(hdr, 32)?,
+        e_phentsize: read_u16_le(hdr, 54)?,
+        e_phnum: read_u16_le(hdr, 56)?,
+    })
+}
+
+fn parse_phdr(bytes: &[u8], off: usize) -> Option<Elf64Phdr> {
+    if !off.is_multiple_of(8) {
+        return None;
+    }
+    let slice = bytes.get(off..off.checked_add(ELF64_PHDR_SIZE)?)?;
+    Some(Elf64Phdr {
+        p_type: read_u32_le(slice, 0)?,
+        p_flags: read_u32_le(slice, 4)?,
+        p_offset: read_u64_le(slice, 8)?,
+        p_vaddr: read_u64_le(slice, 16)?,
+        p_filesz: read_u64_le(slice, 32)?,
+        p_memsz: read_u64_le(slice, 40)?,
+    })
+}
 
 #[derive(Clone, Copy)]
-struct LoadSeg {
+struct LoadSeg<'a> {
     start: usize,
     end: usize,
     flags: u32,
+    data: &'a [u8],
 }
 
-struct LoadMap {
-    segs: [LoadSeg; MAX_LOAD_SEGS],
+struct LoadMap<'a> {
+    segs: [LoadSeg<'a>; MAX_LOAD_SEGS],
     len: usize,
 }
 
-impl LoadMap {
+impl<'a> LoadMap<'a> {
     const fn new() -> Self {
         Self {
             segs: [LoadSeg {
                 start: 0,
                 end: 0,
                 flags: 0,
+                data: &[],
             }; MAX_LOAD_SEGS],
             len: 0,
         }
     }
 
-    fn push(&mut self, start: usize, end: usize, flags: u32) -> bool {
+    fn push(&mut self, start: usize, end: usize, flags: u32, data: &'a [u8]) -> bool {
         let Some(slot) = self.segs.get_mut(self.len) else {
             return false;
         };
-        *slot = LoadSeg { start, end, flags };
+        *slot = LoadSeg {
+            start,
+            end,
+            flags,
+            data,
+        };
         self.len += 1;
         true
     }
 
-    fn contains_range(&self, off: usize, size: usize) -> bool {
-        let Some(end) = off.checked_add(size) else {
-            return false;
-        };
+    fn slice_at(&self, off: usize, size: usize) -> Option<&'a [u8]> {
+        let end = off.checked_add(size)?;
         let mut i = 0usize;
         while i < self.len {
             if let Some(seg) = self.segs.get(i)
                 && off >= seg.start
                 && end <= seg.end
             {
-                return true;
+                let rel = off - seg.start;
+                return seg.data.get(rel..rel.checked_add(size)?);
             }
             i += 1;
         }
-        false
+        None
+    }
+
+    fn contains_range(&self, off: usize, size: usize) -> bool {
+        self.slice_at(off, size).is_some()
+    }
+
+    fn read_u32(&self, off: usize) -> Option<u32> {
+        if !off.is_multiple_of(4) {
+            return None;
+        }
+        let s = self.slice_at(off, 4)?;
+        read_u32_le(s, 0)
+    }
+
+    fn read_dyn(&self, off: usize) -> Option<Elf64Dyn> {
+        if !off.is_multiple_of(8) {
+            return None;
+        }
+        let s = self.slice_at(off, ELF64_DYN_SIZE)?;
+        Some(Elf64Dyn {
+            d_tag: read_i64_le(s, 0)?,
+            d_val: read_u64_le(s, 8)?,
+        })
+    }
+
+    fn read_sym(&self, off: usize) -> Option<Elf64Sym> {
+        if !off.is_multiple_of(8) {
+            return None;
+        }
+        let s = self.slice_at(off, ELF64_SYM_SIZE)?;
+        Some(Elf64Sym {
+            st_name: read_u32_le(s, 0)?,
+            st_info: *s.get(4)?,
+            st_shndx: read_u16_le(s, 6)?,
+            st_value: read_u64_le(s, 8)?,
+        })
     }
 
     fn contains_exec_offset(&self, off: usize) -> bool {
@@ -185,58 +261,9 @@ impl LoadMap {
     }
 }
 
-/// Reads a `T` at byte offset `off` inside `[base .. base + page_limit)` during bootstrap header scan.
-///
-/// # Safety
-///
-/// `[base .. base + page_limit)` must be readable memory belonging to the vDSO ELF header page.
-#[allow(unsafe_code)]
-unsafe fn read_initial<T: Copy>(base: *const u8, page_limit: usize, off: usize) -> Option<T> {
-    let end = off.checked_add(size_of::<T>())?;
-    if end > page_limit {
-        return None;
-    }
-
-    // SAFETY: `off + size_of::<T>() <= page_limit` lies within the initial vDSO page.
-    let ptr = unsafe { base.add(off) }.cast::<T>();
-    if !ptr.is_aligned() {
-        return None;
-    }
-
-    // SAFETY: `ptr` is aligned and valid for reads of `T` within the immutable vDSO mapping.
-    Some(unsafe { ptr::read(ptr) })
-}
-
-/// Reads a `T` at byte offset `off` from `base` if aligned and covered by a `PT_LOAD` segment.
-///
-/// # Safety
-///
-/// All segments recorded in `load_map` must be readable offsets from `base`.
-#[allow(unsafe_code)]
-unsafe fn read_at<T: Copy>(base: *const u8, load_map: &LoadMap, off: usize) -> Option<T> {
-    if !load_map.contains_range(off, size_of::<T>()) {
-        return None;
-    }
-
-    // SAFETY: `[off .. off + size_of::<T>())` lies within a validated `PT_LOAD` segment of `base`.
-    let ptr = unsafe { base.add(off) }.cast::<T>();
-    if !ptr.is_aligned() {
-        return None;
-    }
-
-    // SAFETY: `ptr` is aligned and valid for reads of `T` within the immutable vDSO mapping.
-    Some(unsafe { ptr::read(ptr) })
-}
-
 /// Checks whether the NUL-terminated string at `strtab_off + name_off` equals `TARGET_SYM`.
-///
-/// # Safety
-///
-/// All segments recorded in `load_map` must be readable offsets from `base`.
-#[allow(unsafe_code)]
-unsafe fn sym_name_matches(
-    base: *const u8,
-    load_map: &LoadMap,
+fn sym_name_matches(
+    load_map: &LoadMap<'_>,
     strtab_off: usize,
     strsz: usize,
     name_off: usize,
@@ -252,29 +279,14 @@ unsafe fn sym_name_matches(
     let Some(start) = strtab_off.checked_add(name_off) else {
         return false;
     };
-    if !load_map.contains_range(start, needed) {
+    let Some(bytes) = load_map.slice_at(start, needed) else {
         return false;
-    }
+    };
 
-    let mut i = 0usize;
-    while i < TARGET_SYM.len() {
-        // SAFETY: `[start .. start + needed)` lies within a validated `PT_LOAD` segment.
-        let p = unsafe { base.add(start + i) };
-        // SAFETY: `p` is within the readable vDSO mapping.
-        let b = unsafe { *p };
-        let Some(&expected) = TARGET_SYM.get(i) else {
-            return false;
-        };
-        if b != expected {
-            return false;
-        }
-        i += 1;
-    }
-
-    // SAFETY: `start + TARGET_SYM.len() < start + needed` is covered by `load_map`.
-    let nul_p = unsafe { base.add(start + TARGET_SYM.len()) };
-    // SAFETY: `nul_p` is within the readable vDSO mapping.
-    unsafe { *nul_p == 0 }
+    let Some((prefix, nul)) = bytes.split_at_checked(TARGET_SYM.len()) else {
+        return false;
+    };
+    prefix == TARGET_SYM && nul == [0]
 }
 
 /// Converts a dynamic-tag pointer (`d_val`) to a byte offset from `ehdr`, supporting both
@@ -283,7 +295,7 @@ fn dyn_ptr_to_offset(
     d_val: u64,
     base_vaddr: u64,
     ehdr_addr: u64,
-    load_map: &LoadMap,
+    load_map: &LoadMap<'_>,
 ) -> Option<usize> {
     if let Some(rel) = d_val.checked_sub(base_vaddr)
         && let Ok(off) = usize::try_from(rel)
@@ -332,29 +344,18 @@ const fn gnu_hash(name: &[u8]) -> u32 {
     h
 }
 
-/// Resolves the validated byte offset of the vDSO `clock_gettime` entry point from `ehdr`.
-///
-/// When `backing_limit` is `Some(len)`, all reads are additionally bounded to `len` bytes from
-/// `ehdr` so arbitrary in-memory test/fuzz buffers can be parsed safely under Miri.
-///
-/// # Safety
-///
-/// - When `backing_limit` is `Some(len)`, `[ehdr .. ehdr + len)` must be valid for reads.
-/// - When `backing_limit` is `None`, if `ehdr` is non-null and 8-byte aligned it must point to
-///   an OS-mapped ELF64 vDSO image whose initial 4 KiB page and `PT_LOAD` segments are readable.
-#[allow(unsafe_code, clippy::too_many_lines)]
-pub(crate) unsafe fn resolve_clock_gettime_offset(
-    ehdr: *const u8,
-    backing_limit: Option<usize>,
-) -> Option<usize> {
-    if ehdr.is_null() || !ehdr.addr().is_multiple_of(align_of::<Elf64Ehdr>()) {
-        return None;
-    }
-
-    let initial_limit = backing_limit.map_or(MIN_PAGE_BYTES, |len| len.min(MIN_PAGE_BYTES));
-
-    // SAFETY: `ehdr` is non-null, aligned, and readable up to `initial_limit`.
-    let header = unsafe { read_initial::<Elf64Ehdr>(ehdr, initial_limit, 0) }?;
+/// Validates and parses the header + program headers from `initial_page`, invokes `map_seg` to
+/// materialize each validated `PT_LOAD` slice, and resolves `TARGET_SYM`'s executable offset.
+#[allow(clippy::too_many_lines)]
+fn resolve_clock_gettime_offset_with<'a, F>(
+    initial_page: &'a [u8],
+    ehdr_addr: u64,
+    mut map_seg: F,
+) -> Option<usize>
+where
+    F: FnMut(usize, usize) -> Option<&'a [u8]>,
+{
+    let header = parse_ehdr(initial_page)?;
 
     if header.e_ident[0] != 0x7f
         || header.e_ident[1] != b'E'
@@ -364,7 +365,7 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
         || header.e_ident[EI_DATA] != ELFDATA2LSB
         || header.e_type != ET_DYN
         || header.e_machine != EXPECTED_MACHINE
-        || usize::from(header.e_phentsize) != size_of::<Elf64Phdr>()
+        || usize::from(header.e_phentsize) != ELF64_PHDR_SIZE
     {
         return None;
     }
@@ -375,9 +376,9 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
     }
 
     let phoff = usize::try_from(header.e_phoff).ok()?;
-    let ph_bytes = phnum.checked_mul(size_of::<Elf64Phdr>())?;
+    let ph_bytes = phnum.checked_mul(ELF64_PHDR_SIZE)?;
     let ph_table_end = phoff.checked_add(ph_bytes)?;
-    if ph_table_end > initial_limit {
+    if ph_table_end > initial_page.len() {
         return None;
     }
 
@@ -387,11 +388,9 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
     let mut dyn_filesz: usize = 0;
 
     for idx in 0..phnum {
-        let off = phoff + idx * size_of::<Elf64Phdr>();
-        // SAFETY: `ph_table_end <= initial_limit` lies within the readable header prefix.
-        let ph = unsafe { read_initial::<Elf64Phdr>(ehdr, ph_table_end, off) }?;
-        if ph.p_type == PT_LOAD && ph.p_offset == 0 && ph.p_filesz >= size_of::<Elf64Ehdr>() as u64
-        {
+        let off = phoff + idx * ELF64_PHDR_SIZE;
+        let ph = parse_phdr(initial_page, off)?;
+        if ph.p_type == PT_LOAD && ph.p_offset == 0 && ph.p_filesz >= ELF64_EHDR_SIZE as u64 {
             if base_vaddr.is_some() {
                 return None;
             }
@@ -407,9 +406,8 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
     // Pass 2: record all `PT_LOAD` segments whose file offset matches their VA offset from `ehdr`.
     let mut load_map = LoadMap::new();
     for idx in 0..phnum {
-        let off = phoff + idx * size_of::<Elf64Phdr>();
-        // SAFETY: `ph_table_end <= initial_limit` lies within the readable header prefix.
-        let ph = unsafe { read_initial::<Elf64Phdr>(ehdr, ph_table_end, off) }?;
+        let off = phoff + idx * ELF64_PHDR_SIZE;
+        let ph = parse_phdr(initial_page, off)?;
         if ph.p_type == PT_LOAD {
             if ph.p_filesz > ph.p_memsz {
                 return None;
@@ -423,10 +421,8 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
             let start = usize::try_from(rel).ok()?;
             let len = usize::try_from(ph.p_filesz).ok()?;
             let end = start.checked_add(len)?;
-            if backing_limit.is_some_and(|cap| end > cap) {
-                return None;
-            }
-            if !load_map.push(start, end, ph.p_flags) {
+            let data = map_seg(start, len)?;
+            if !load_map.push(start, end, ph.p_flags, data) {
                 return None;
             }
         }
@@ -440,8 +436,7 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
     if !load_map.contains_range(dyn_off, dyn_filesz) {
         return None;
     }
-    let dyn_count = (dyn_filesz / size_of::<Elf64Dyn>()).min(MAX_DYN_ENTRIES);
-    let ehdr_addr = ehdr.addr() as u64;
+    let dyn_count = (dyn_filesz / ELF64_DYN_SIZE).min(MAX_DYN_ENTRIES);
 
     let mut strtab_off: Option<usize> = None;
     let mut symtab_off: Option<usize> = None;
@@ -451,9 +446,8 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
     let mut gnu_hash_off: Option<usize> = None;
 
     for idx in 0..dyn_count {
-        let off = dyn_off.checked_add(idx.checked_mul(size_of::<Elf64Dyn>())?)?;
-        // SAFETY: `[dyn_off .. dyn_off + dyn_filesz)` is verified inside `load_map`.
-        let dyn_entry = unsafe { read_at::<Elf64Dyn>(ehdr, &load_map, off) }?;
+        let off = dyn_off.checked_add(idx.checked_mul(ELF64_DYN_SIZE)?)?;
+        let dyn_entry = load_map.read_dyn(off)?;
 
         match dyn_entry.d_tag {
             DT_NULL => break,
@@ -481,21 +475,16 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
     if !load_map.contains_range(strtab_off, strsz) {
         return None;
     }
-    if syment.is_some_and(|s| s != size_of::<Elf64Sym>()) {
+    if syment.is_some_and(|s| s != ELF64_SYM_SIZE) {
         return None;
     }
 
     // Prefer SysV `DT_HASH`; fall back to `DT_GNU_HASH` (also if `DT_HASH` misses or fails).
     let matched_sym = hash_off
-        .and_then(|h_off| {
-            // SAFETY: Every read inside `lookup_sysv` is checked against `load_map`.
-            unsafe { lookup_sysv(ehdr, &load_map, symtab_off, strtab_off, strsz, h_off) }
-        })
+        .and_then(|h_off| lookup_sysv(&load_map, symtab_off, strtab_off, strsz, h_off))
         .or_else(|| {
-            gnu_hash_off.and_then(|gh_off| {
-                // SAFETY: Every read inside `lookup_gnu` is checked against `load_map`.
-                unsafe { lookup_gnu(ehdr, &load_map, symtab_off, strtab_off, strsz, gh_off) }
-            })
+            gnu_hash_off
+                .and_then(|gh_off| lookup_gnu(&load_map, symtab_off, strtab_off, strsz, gh_off))
         })?;
 
     if matched_sym.st_shndx == 0 || (matched_sym.st_info & 0x0f) != STT_FUNC {
@@ -510,6 +499,43 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
     Some(fn_off)
 }
 
+/// Safe slice-based vDSO ELF64 resolver for fuzz/Miri probing.
+pub(crate) fn resolve_clock_gettime_offset_from_slice(image: &[u8]) -> Option<usize> {
+    if !image.as_ptr().addr().is_multiple_of(8) {
+        return None;
+    }
+    let initial_limit = image.len().min(MIN_PAGE_BYTES);
+    let initial_page = image.get(..initial_limit)?;
+    let ehdr_addr = image.as_ptr().addr() as u64;
+    resolve_clock_gettime_offset_with(initial_page, ehdr_addr, |start, len| {
+        image.get(start..start.checked_add(len)?)
+    })
+}
+
+/// Resolves the validated byte offset of the vDSO `clock_gettime` entry point from `ehdr`.
+///
+/// # Safety
+///
+/// If `ehdr` is non-null and 8-byte aligned, it must point to an OS-mapped ELF64 vDSO image whose
+/// initial 4 KiB page and `PT_LOAD` segments are readable and immutable.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn resolve_clock_gettime_offset(ehdr: *const u8) -> Option<usize> {
+    if ehdr.is_null() || !ehdr.addr().is_multiple_of(8) {
+        return None;
+    }
+
+    // SAFETY: Caller guarantees the initial 4 KiB vDSO header page at `ehdr` is readable.
+    let initial_page = unsafe { slice::from_raw_parts(ehdr, MIN_PAGE_BYTES) };
+    let ehdr_addr = ehdr.addr() as u64;
+
+    resolve_clock_gettime_offset_with(initial_page, ehdr_addr, |start, len| {
+        // SAFETY: Validated `PT_LOAD` segment offset inside the kernel vDSO mapping.
+        let seg_ptr = unsafe { ehdr.add(start) };
+        // SAFETY: Validated `PT_LOAD` file-backed byte range inside the immutable vDSO mapping.
+        Some(unsafe { slice::from_raw_parts(seg_ptr, len) })
+    })
+}
+
 /// Resolves the Linux vDSO `clock_gettime` entry point from `AT_SYSINFO_EHDR`.
 ///
 /// # Safety
@@ -520,7 +546,7 @@ pub(crate) unsafe fn resolve_clock_gettime_offset(
 #[allow(unsafe_code)]
 pub(crate) unsafe fn resolve_clock_gettime(ehdr: *const u8) -> Option<VdsoClockGettime> {
     // SAFETY: `ehdr` is the kernel-supplied `'static` vDSO mapping.
-    let fn_off = unsafe { resolve_clock_gettime_offset(ehdr, None) }?;
+    let fn_off = unsafe { resolve_clock_gettime_offset(ehdr) }?;
 
     // SAFETY: `fn_off` lies within a validated `PF_X` `PT_LOAD` segment of `ehdr`.
     let fn_ptr = unsafe { ehdr.add(fn_off) };
@@ -530,21 +556,15 @@ pub(crate) unsafe fn resolve_clock_gettime(ehdr: *const u8) -> Option<VdsoClockG
     Some(unsafe { mem::transmute::<*const u8, VdsoClockGettime>(fn_ptr) })
 }
 
-#[allow(unsafe_code)]
-unsafe fn lookup_sysv(
-    base: *const u8,
-    load_map: &LoadMap,
+fn lookup_sysv(
+    load_map: &LoadMap<'_>,
     symtab_off: usize,
     strtab_off: usize,
     strsz: usize,
     hash_off: usize,
 ) -> Option<Elf64Sym> {
-    // SAFETY: Checked against `load_map`.
-    let nbucket = usize::try_from(unsafe { read_at::<u32>(base, load_map, hash_off) }?).ok()?;
-    // SAFETY: Checked against `load_map`.
-    let nchain =
-        usize::try_from(unsafe { read_at::<u32>(base, load_map, hash_off.checked_add(4)?) }?)
-            .ok()?;
+    let nbucket = usize::try_from(load_map.read_u32(hash_off)?).ok()?;
+    let nchain = usize::try_from(load_map.read_u32(hash_off.checked_add(4)?)?).ok()?;
 
     if nbucket == 0 || nchain == 0 || nchain > MAX_SYMS {
         return None;
@@ -557,51 +577,36 @@ unsafe fn lookup_sysv(
     let bucket_idx = h % nbucket;
     let entry_off = buckets_off.checked_add(bucket_idx.checked_mul(4)?)?;
 
-    // SAFETY: Checked against `load_map`.
-    let mut sym_idx =
-        usize::try_from(unsafe { read_at::<u32>(base, load_map, entry_off) }?).ok()?;
+    let mut sym_idx = usize::try_from(load_map.read_u32(entry_off)?).ok()?;
 
     let mut steps = 0usize;
     while sym_idx != 0 && sym_idx < nchain && steps < nchain {
-        let sym_off = symtab_off.checked_add(sym_idx.checked_mul(size_of::<Elf64Sym>())?)?;
-        // SAFETY: Checked against `load_map`.
-        let sym = unsafe { read_at::<Elf64Sym>(base, load_map, sym_off) }?;
+        let sym_off = symtab_off.checked_add(sym_idx.checked_mul(ELF64_SYM_SIZE)?)?;
+        let sym = load_map.read_sym(sym_off)?;
         let name_off = usize::try_from(sym.st_name).ok()?;
 
-        // SAFETY: Checked against `load_map` and `strsz`.
-        if unsafe { sym_name_matches(base, load_map, strtab_off, strsz, name_off) } {
+        if sym_name_matches(load_map, strtab_off, strsz, name_off) {
             return Some(sym);
         }
 
         let next_off = chains_off.checked_add(sym_idx.checked_mul(4)?)?;
-        // SAFETY: Checked against `load_map`.
-        sym_idx = usize::try_from(unsafe { read_at::<u32>(base, load_map, next_off) }?).ok()?;
+        sym_idx = usize::try_from(load_map.read_u32(next_off)?).ok()?;
         steps += 1;
     }
 
     None
 }
 
-#[allow(unsafe_code)]
-unsafe fn lookup_gnu(
-    base: *const u8,
-    load_map: &LoadMap,
+fn lookup_gnu(
+    load_map: &LoadMap<'_>,
     symtab_off: usize,
     strtab_off: usize,
     strsz: usize,
     gnu_hash_off: usize,
 ) -> Option<Elf64Sym> {
-    // SAFETY: Checked against `load_map`.
-    let nbuckets =
-        usize::try_from(unsafe { read_at::<u32>(base, load_map, gnu_hash_off) }?).ok()?;
-    // SAFETY: Checked against `load_map`.
-    let symoffset =
-        usize::try_from(unsafe { read_at::<u32>(base, load_map, gnu_hash_off.checked_add(4)?) }?)
-            .ok()?;
-    // SAFETY: Checked against `load_map`.
-    let bloom_size =
-        usize::try_from(unsafe { read_at::<u32>(base, load_map, gnu_hash_off.checked_add(8)?) }?)
-            .ok()?;
+    let nbuckets = usize::try_from(load_map.read_u32(gnu_hash_off)?).ok()?;
+    let symoffset = usize::try_from(load_map.read_u32(gnu_hash_off.checked_add(4)?)?).ok()?;
+    let bloom_size = usize::try_from(load_map.read_u32(gnu_hash_off.checked_add(8)?)?).ok()?;
 
     if nbuckets == 0 || bloom_size == 0 {
         return None;
@@ -615,9 +620,7 @@ unsafe fn lookup_gnu(
     let bucket_idx = usize::try_from(h).ok()? % nbuckets;
     let entry_off = buckets_off.checked_add(bucket_idx.checked_mul(4)?)?;
 
-    // SAFETY: Checked against `load_map`.
-    let mut sym_idx =
-        usize::try_from(unsafe { read_at::<u32>(base, load_map, entry_off) }?).ok()?;
+    let mut sym_idx = usize::try_from(load_map.read_u32(entry_off)?).ok()?;
     if sym_idx < symoffset {
         return None;
     }
@@ -626,17 +629,14 @@ unsafe fn lookup_gnu(
     while steps < MAX_SYMS {
         let cur_chain_off =
             chains_off.checked_add(sym_idx.checked_sub(symoffset)?.checked_mul(4)?)?;
-        // SAFETY: Checked against `load_map`.
-        let chain_val = unsafe { read_at::<u32>(base, load_map, cur_chain_off) }?;
+        let chain_val = load_map.read_u32(cur_chain_off)?;
 
         if (chain_val | 1) == (h | 1) {
-            let sym_off = symtab_off.checked_add(sym_idx.checked_mul(size_of::<Elf64Sym>())?)?;
-            // SAFETY: Checked against `load_map`.
-            let sym = unsafe { read_at::<Elf64Sym>(base, load_map, sym_off) }?;
+            let sym_off = symtab_off.checked_add(sym_idx.checked_mul(ELF64_SYM_SIZE)?)?;
+            let sym = load_map.read_sym(sym_off)?;
             let name_off = usize::try_from(sym.st_name).ok()?;
 
-            // SAFETY: Checked against `load_map` and `strsz`.
-            if unsafe { sym_name_matches(base, load_map, strtab_off, strsz, name_off) } {
+            if sym_name_matches(load_map, strtab_off, strsz, name_off) {
                 return Some(sym);
             }
         }

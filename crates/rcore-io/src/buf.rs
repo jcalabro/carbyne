@@ -108,7 +108,7 @@ pub enum IoBufRangeError {
 /// Shared interior metadata for [`IoPool`], [`IoBuf`], and [`ForeignIoBuf`].
 struct IoPoolInner<'a> {
     slots_base: NonNull<u8>,
-    free_indices: NonNull<u16>,
+    free_indices: &'a [Cell<u16>],
     free_top: Cell<u32>,
     bump_next: Cell<u32>,
     returned_words: &'a [AtomicU64],
@@ -133,9 +133,7 @@ impl IoPoolInner<'_> {
     const fn slot_ptr(&self, idx: u16) -> NonNull<u8> {
         let byte_off = (idx as usize).wrapping_mul(self.buf_size as usize);
         // SAFETY: `idx < self.capacity` and `capacity * buf_size <= MAX_ALLOC_BYTES` inside `slots_base`.
-        let raw = unsafe { self.slots_base.as_ptr().add(byte_off) };
-        // SAFETY: `slots_base` is non-null and `byte_off` does not wrap.
-        unsafe { NonNull::new_unchecked(raw) }
+        unsafe { self.slots_base.add(byte_off) }
     }
 
     #[cold]
@@ -157,19 +155,15 @@ impl IoPoolInner<'_> {
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     fn return_local(&self, idx: u16) {
         if self.poison_byte.get().is_some() || cfg!(miri) {
             self.poison_slot(self.slot_ptr(idx));
         }
         let top = self.free_top.get();
-        // SAFETY: `top < capacity` because at most `capacity` unique buffers exist.
-        let dst = unsafe { self.free_indices.as_ptr().add(top as usize) };
-        // SAFETY: `dst` points to a valid `u16` slot in `free_indices`.
-        unsafe {
-            ptr::write(dst, idx);
+        if let Some(cell) = self.free_indices.get(top as usize) {
+            cell.set(idx);
+            self.free_top.set(top.wrapping_add(1));
         }
-        self.free_top.set(top.wrapping_add(1));
     }
 
     #[inline]
@@ -192,14 +186,13 @@ impl IoPoolInner<'_> {
 
     #[cold]
     #[inline(never)]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     fn reap_foreign_slow(&self) -> usize {
         if !self.has_returned.swap(false, Ordering::Acquire) {
             return 0;
         }
         let mut reaped = 0u32;
         let mut top = self.free_top.get();
-        let stack_base = self.free_indices.as_ptr();
 
         for (wi, word_cell) in self.returned_words.iter().enumerate() {
             if word_cell.load(Ordering::Relaxed) == 0 {
@@ -213,14 +206,11 @@ impl IoPoolInner<'_> {
                 let idx = word_base | tz;
                 let slot_ptr = self.slot_ptr(idx);
                 self.poison_slot(slot_ptr);
-                // SAFETY: `top < capacity` because each bit represents one uniquely returned buffer.
-                let dst = unsafe { stack_base.add(top as usize) };
-                // SAFETY: `dst` is writable within `free_indices[..capacity]`.
-                unsafe {
-                    ptr::write(dst, idx);
+                if let Some(cell) = self.free_indices.get(top as usize) {
+                    cell.set(idx);
+                    top = top.wrapping_add(1);
+                    reaped = reaped.wrapping_add(1);
                 }
-                top = top.wrapping_add(1);
-                reaped = reaped.wrapping_add(1);
             }
         }
 
@@ -315,18 +305,16 @@ impl<'a> IoPool<'a> {
         ])?;
 
         let (raw_slab, _) = arena.split_raw(slab_bytes, config.align)?;
-        // SAFETY: `raw_slab.as_mut_ptr()` is non-null and aligned to `config.align`.
-        let slots_base = unsafe { NonNull::new_unchecked(raw_slab.as_mut_ptr().cast::<u8>()) };
+        let slots_base = NonNull::from_mut(raw_slab).cast::<u8>();
 
-        let raw_free = arena.alloc_uninit::<u16>(cap)?;
-        // SAFETY: `raw_free.as_mut_ptr()` is non-null and aligned to `u16`.
-        let free_indices = unsafe { NonNull::new_unchecked(raw_free.as_mut_ptr().cast::<u16>()) };
+        let raw_free = arena.alloc_zeroed::<u16>(cap)?;
+        let free_indices = Cell::from_mut(raw_free).as_slice_of_cells();
 
         let returned_words = arena.alloc_zeroed::<AtomicU64>(word_count)?;
         let iovecs = arena.alloc_with::<KernelIoVec, _>(cap, |i| {
             let off = i.wrapping_mul(buf_bytes);
             // SAFETY: `off + buf_bytes <= slab_bytes` within `slots_base`.
-            let ptr = unsafe { slots_base.as_ptr().add(off) };
+            let ptr = unsafe { slots_base.add(off) }.as_ptr();
             KernelIoVec {
                 iov_base: ptr,
                 iov_len: buf_bytes,
@@ -437,17 +425,15 @@ impl<'a> IoPool<'a> {
     /// Acquires one empty (`len == 0`) DMA buffer, or `None` if all slots are in use.
     #[must_use]
     #[inline]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn acquire_one(&self) -> Option<IoBuf<'_>> {
         let top = self.inner.free_top.get();
         if top != 0 {
             let new_top = top.wrapping_sub(1);
-            self.inner.free_top.set(new_top);
-            // SAFETY: `new_top < top <= capacity` is initialized in `free_indices`.
-            let idx_ptr = unsafe { self.inner.free_indices.as_ptr().add(new_top as usize) };
-            // SAFETY: `idx_ptr` points to a returned `u16` slot index.
-            let idx = unsafe { ptr::read(idx_ptr) };
-            return Some(IoBuf::new_empty(&self.inner, idx));
+            if let Some(cell) = self.inner.free_indices.get(new_top as usize) {
+                self.inner.free_top.set(new_top);
+                return Some(IoBuf::new_empty(&self.inner, cell.get()));
+            }
         }
 
         let next = self.inner.bump_next.get();
@@ -466,18 +452,14 @@ impl<'a> IoPool<'a> {
 
     #[cold]
     #[inline(never)]
-    #[allow(unsafe_code)]
     fn acquire_one_after_reap(&self) -> Option<IoBuf<'_>> {
         let top = self.inner.free_top.get();
         if top == 0 {
             return None;
         }
         let new_top = top.wrapping_sub(1);
+        let idx = self.inner.free_indices.get(new_top as usize)?.get();
         self.inner.free_top.set(new_top);
-        // SAFETY: `new_top < top <= capacity`.
-        let idx_ptr = unsafe { self.inner.free_indices.as_ptr().add(new_top as usize) };
-        // SAFETY: `idx_ptr` was populated by `reap_foreign`.
-        let idx = unsafe { ptr::read(idx_ptr) };
         Some(IoBuf::new_empty(&self.inner, idx))
     }
 
@@ -503,48 +485,36 @@ impl<'a> IoPool<'a> {
             return 0;
         }
 
-        let out_ptr = out.as_mut_ptr();
-        let stack_base = self.inner.free_indices.as_ptr();
         let inner_ref: &'p IoPoolInner<'p> = &self.inner;
-
+        let (out_active, _) = out.split_at_mut(count);
         let from_stack = count.min(stack_top);
+        let (stack_out, bump_out) = out_active.split_at_mut(from_stack);
+
         if from_stack > 0 {
             let new_top = stack_top.wrapping_sub(from_stack);
-            self.inner.free_top.set(new_top as u32);
-            let mut i = 0usize;
-            let mut pos = stack_top;
-            while i < from_stack {
-                pos = pos.wrapping_sub(1);
-                // SAFETY: `pos < stack_top <= capacity`.
-                let idx_ptr = unsafe { stack_base.add(pos) };
-                // SAFETY: `idx_ptr` holds an initialized returned `u16` index.
-                let idx = unsafe { ptr::read(idx_ptr) };
-                // SAFETY: `i < count <= out.len()` and `out` has only `None` entries.
-                let dst = unsafe { out_ptr.add(i) };
-                // SAFETY: `dst` is writable.
-                unsafe {
-                    ptr::write(dst, Some(IoBuf::new_empty(inner_ref, idx)));
+            if let Some(src_cells) = self.inner.free_indices.get(new_top..stack_top) {
+                self.inner.free_top.set(new_top as u32);
+                for (dst, cell) in stack_out.iter_mut().zip(src_cells.iter().rev()) {
+                    // SAFETY: `out` was verified all-`None` above, so overwriting via `ptr::write`
+                    // avoids per-element `Option<IoBuf>` drop glue without leaking.
+                    unsafe {
+                        ptr::write(dst, Some(IoBuf::new_empty(inner_ref, cell.get())));
+                    }
                 }
-                i = i.wrapping_add(1);
             }
         }
 
-        if count > from_stack {
-            let from_bump = count.wrapping_sub(from_stack);
+        if !bump_out.is_empty() {
             self.inner
                 .bump_next
-                .set((bump_cur.wrapping_add(from_bump)) as u32);
-            let mut i = from_stack;
+                .set((bump_cur.wrapping_add(bump_out.len())) as u32);
             let mut cur_idx = bump_cur as u16;
-            while i < count {
-                // SAFETY: `i < count <= out.len()`.
-                let dst = unsafe { out_ptr.add(i) };
-                // SAFETY: `dst` is writable.
+            for dst in bump_out {
+                // SAFETY: `out` was verified all-`None` above; `ptr::write` avoids drop glue.
                 unsafe {
                     ptr::write(dst, Some(IoBuf::new_empty(inner_ref, cur_idx)));
                 }
                 cur_idx = cur_idx.wrapping_add(1);
-                i = i.wrapping_add(1);
             }
         }
 
@@ -573,7 +543,6 @@ impl<'a> IoPool<'a> {
 
     /// Releases all `Some(IoBuf)` entries in `bufs` in batch and returns the count released.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn release_batch(&self, bufs: &mut [Option<IoBuf<'_>>]) -> usize {
         if bufs.is_empty() {
             return 0;
@@ -583,7 +552,7 @@ impl<'a> IoPool<'a> {
         }
 
         let mut top = self.inner.free_top.get();
-        let stack_base = self.inner.free_indices.as_ptr();
+        let stack = self.inner.free_indices;
         let self_id = self.inner.owner_id;
         let mut released = 0usize;
 
@@ -592,13 +561,10 @@ impl<'a> IoPool<'a> {
                 let manual = ManuallyDrop::new(buf);
                 let idx = manual.buf_index();
                 if manual.pool.owner_id == self_id {
-                    // SAFETY: `top < capacity` because at most `capacity` unique leases exist.
-                    let dst = unsafe { stack_base.add(top as usize) };
-                    // SAFETY: `dst` is writable within `free_indices`.
-                    unsafe {
-                        ptr::write(dst, idx);
+                    if let Some(cell) = stack.get(top as usize) {
+                        cell.set(idx);
+                        top = top.wrapping_add(1);
                     }
-                    top = top.wrapping_add(1);
                 } else {
                     self.inner.free_top.set(top);
                     Self::return_cross_pool(&manual);
@@ -633,10 +599,9 @@ impl<'a> IoPool<'a> {
 
     #[cold]
     #[inline(never)]
-    #[allow(unsafe_code)]
     fn release_batch_slow(&self, bufs: &mut [Option<IoBuf<'_>>]) -> usize {
         let mut top = self.inner.free_top.get();
-        let stack_base = self.inner.free_indices.as_ptr();
+        let stack = self.inner.free_indices;
         let self_id = self.inner.owner_id;
         let mut released = 0usize;
 
@@ -646,13 +611,10 @@ impl<'a> IoPool<'a> {
                 let idx = manual.buf_index();
                 if manual.pool.owner_id == self_id {
                     self.inner.poison_slot(self.inner.slot_ptr(idx));
-                    // SAFETY: `top < capacity` because at most `capacity` unique leases exist.
-                    let dst = unsafe { stack_base.add(top as usize) };
-                    // SAFETY: `dst` is writable within `free_indices`.
-                    unsafe {
-                        ptr::write(dst, idx);
+                    if let Some(cell) = stack.get(top as usize) {
+                        cell.set(idx);
+                        top = top.wrapping_add(1);
                     }
-                    top = top.wrapping_add(1);
                 } else {
                     self.inner.free_top.set(top);
                     manual.pool.return_local(idx);
@@ -667,41 +629,22 @@ impl<'a> IoPool<'a> {
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     const fn find_first_some(bufs: &[Option<IoBuf<'_>>]) -> usize {
-        let len = bufs.len();
-        let base = bufs.as_ptr();
         let mut i = 0usize;
-        while len.wrapping_sub(i) >= 4 {
-            // SAFETY: `i + 3 < len` within `bufs`.
-            let p0 = unsafe { base.add(i) };
-            // SAFETY: `p0` is initialized.
-            let s0 = unsafe { (&*p0).is_some() };
-            // SAFETY: `i + 1 < len`.
-            let p1 = unsafe { base.add(i.wrapping_add(1)) };
-            // SAFETY: `p1` is initialized.
-            let s1 = unsafe { (&*p1).is_some() };
-            // SAFETY: `i + 2 < len`.
-            let p2 = unsafe { base.add(i.wrapping_add(2)) };
-            // SAFETY: `p2` is initialized.
-            let s2 = unsafe { (&*p2).is_some() };
-            // SAFETY: `i + 3 < len`.
-            let p3 = unsafe { base.add(i.wrapping_add(3)) };
-            // SAFETY: `p3` is initialized.
-            let s3 = unsafe { (&*p3).is_some() };
-            if s0 | s1 | s2 | s3 {
+        let mut rem = bufs;
+        while let Some(([a, b, c, d], rest)) = rem.split_first_chunk::<4>() {
+            if a.is_some() | b.is_some() | c.is_some() | d.is_some() {
                 break;
             }
             i = i.wrapping_add(4);
+            rem = rest;
         }
-        while i < len {
-            // SAFETY: `i < len` within `bufs`.
-            let p = unsafe { base.add(i) };
-            // SAFETY: `p` is initialized.
-            if unsafe { (&*p).is_some() } {
+        while let Some((head, rest)) = rem.split_first() {
+            if head.is_some() {
                 break;
             }
             i = i.wrapping_add(1);
+            rem = rest;
         }
         i
     }
@@ -916,22 +859,26 @@ impl<'pool> IoBuf<'pool> {
         unsafe { slice::from_raw_parts_mut(self.as_mut_ptr(), self.len()) }
     }
 
+    #[inline]
+    #[allow(unsafe_code)]
+    const fn as_uninit_full_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: `&mut self` uniquely owns `self.capacity()` writable bytes at `self.as_mut_ptr()`.
+        unsafe {
+            slice::from_raw_parts_mut(self.as_mut_ptr().cast::<MaybeUninit<u8>>(), self.capacity())
+        }
+    }
+
     /// Returns the uninitialized spare suffix `[len()..capacity()]` for in-place writes.
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub const fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<u8>] {
         let cur = self.len();
-        let rem = self.remaining();
-        // SAFETY: `cur <= capacity()` inside this slot.
-        let p = unsafe { self.as_mut_ptr().add(cur) };
-        // SAFETY: `[cur..cur + rem]` is uniquely owned writable memory.
-        unsafe { slice::from_raw_parts_mut(p.cast::<MaybeUninit<u8>>(), rem) }
+        self.as_uninit_full_mut().split_at_mut(cur).1
     }
 
     /// Appends bytes directly into spare DMA capacity via [`rcore_bytes::ByteBuf`] without copying.
     #[inline]
-    #[allow(unsafe_code)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn write_with<R, F>(&mut self, f: F) -> R
     where
         F: FnOnce(&mut rcore_bytes::ByteBuf<'_>) -> R,
@@ -943,10 +890,7 @@ impl<'pool> IoBuf<'pool> {
             let w = bb.into_slice().len();
             (r, w)
         };
-        // SAFETY: `ByteBuf` initialized `written <= self.remaining()` bytes starting at `start`.
-        unsafe {
-            self.set_init_len(start + written);
-        }
+        self.set_len_u32(start.wrapping_add(written) as u32);
         res
     }
 
@@ -967,18 +911,14 @@ impl<'pool> IoBuf<'pool> {
 
     /// Appends `src` into spare capacity, returning `Err(CapError)` without partial writes if full.
     #[inline]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn put_slice(&mut self, src: &[u8]) -> Result<(), CapError> {
         if src.len() > self.remaining() {
             return Err(CapError);
         }
         if !src.is_empty() {
             let cur = self.len_u32();
-            // SAFETY: `cur + src.len() <= capacity()`.
-            let dst = unsafe { self.as_mut_ptr().add(cur as usize) };
-            // SAFETY: `dst` and `src` do not overlap (`&mut self` uniquely owns this slot).
-            let _ =
-                unsafe { rcore_sys::mem::copy_nonoverlapping_bytes(dst, src.as_ptr(), src.len()) };
+            let _ = rcore_sys::mem::copy_bytes_to_uninit(self.spare_capacity_mut(), src);
             self.set_len_u32(cur.wrapping_add(src.len() as u32));
         }
         Ok(())
@@ -986,17 +926,18 @@ impl<'pool> IoBuf<'pool> {
 
     /// Zero-fills `[0..new_len]` (`new_len <= capacity()`) and sets `len` to `new_len`.
     #[inline]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn resize_zeroed(&mut self, new_len: usize) -> Result<(), CapError> {
         if new_len > self.capacity() {
             return Err(CapError);
         }
         let cur = self.len();
-        if new_len > cur {
-            // SAFETY: `cur < new_len <= capacity()`.
-            let dst = unsafe { self.as_mut_ptr().add(cur) };
-            // SAFETY: `[cur..new_len]` is uniquely owned writable memory.
-            let _ = unsafe { rcore_sys::mem::fill_bytes(dst, 0, new_len.wrapping_sub(cur)) };
+        if new_len > cur
+            && let Some(dst) = self
+                .spare_capacity_mut()
+                .get_mut(..new_len.wrapping_sub(cur))
+        {
+            let _ = rcore_sys::mem::fill_uninit(dst, 0);
         }
         self.set_len_u32(new_len as u32);
         Ok(())
@@ -1131,18 +1072,19 @@ impl<'pool> IoSlice<'pool> {
 
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub const fn as_ptr(&self) -> *const u8 {
-        // SAFETY: `offset + sub_len <= buf.len() <= buf.capacity()`.
-        unsafe { self.buf.as_ptr().add(self.offset as usize) }
+        self.buf.as_ptr().wrapping_add(self.offset as usize)
     }
 
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub const fn as_slice(&self) -> &[u8] {
-        // SAFETY: `[offset .. offset + sub_len]` lies within `buf`'s initialized prefix.
-        unsafe { slice::from_raw_parts(self.as_ptr(), self.sub_len as usize) }
+        self.buf
+            .as_slice()
+            .split_at(self.offset as usize)
+            .1
+            .split_at(self.sub_len as usize)
+            .0
     }
 
     /// Unwraps this window and returns the full underlying [`IoBuf`] with all bytes intact.
@@ -1194,31 +1136,27 @@ impl<'pool> IoSliceMut<'pool> {
 
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub const fn as_ptr(&self) -> *const u8 {
-        // SAFETY: `offset + sub_cap <= buf.capacity()`.
-        unsafe { self.buf.as_ptr().add(self.offset as usize) }
+        self.buf.as_ptr().wrapping_add(self.offset as usize)
     }
 
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub const fn as_mut_ptr(&mut self) -> *mut u8 {
-        // SAFETY: `offset + sub_cap <= buf.capacity()`.
-        unsafe { self.buf.as_mut_ptr().add(self.offset as usize) }
+        self.buf.as_mut_ptr().wrapping_add(self.offset as usize)
     }
 
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub const fn as_uninit_slice_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-        // SAFETY: `[offset .. offset + sub_cap]` is uniquely owned writable space inside `buf`.
-        unsafe {
-            slice::from_raw_parts_mut(
-                self.as_mut_ptr().cast::<MaybeUninit<u8>>(),
-                self.sub_cap as usize,
-            )
-        }
+        let offset = self.offset as usize;
+        let sub_cap = self.sub_cap as usize;
+        self.buf
+            .as_uninit_full_mut()
+            .split_at_mut(offset)
+            .1
+            .split_at_mut(sub_cap)
+            .0
     }
 
     /// Unwraps this window and returns the full underlying [`IoBuf`].
@@ -1226,6 +1164,60 @@ impl<'pool> IoSliceMut<'pool> {
     #[inline]
     pub fn into_inner(self) -> IoBuf<'pool> {
         self.buf
+    }
+
+    /// Copies up to `self.capacity()` bytes from `src` into this window, initializes any gap before
+    /// `self.offset()` if needed, updates the underlying buffer length, and returns `(written, buf)`.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn write_from_slice(mut self, src: &[u8]) -> (usize, IoBuf<'pool>) {
+        let offset = self.offset as usize;
+        if offset > self.buf.len() {
+            let _ = self.buf.resize_zeroed(offset);
+        }
+        let uninit = self.as_uninit_slice_mut();
+        let n = rcore_sys::mem::copy_bytes_to_uninit(uninit, src).len();
+        let end = offset.wrapping_add(n);
+        if end > self.buf.len() {
+            self.buf.set_len_u32(end as u32);
+        }
+        (n, self.buf)
+    }
+
+    /// Zero-initializes up to `max_len` bytes in this window, invokes `fill`, and commits the
+    /// resulting initialized prefix into `Ok(IoBuf)` when `written > 0` (preserving `Err(self)` on `0`).
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn fill_zeroed_with<R, F>(
+        mut self,
+        max_len: usize,
+        fill: F,
+    ) -> (R, Result<IoBuf<'pool>, Self>)
+    where
+        F: FnOnce(&mut [u8]) -> (usize, R),
+    {
+        let target = max_len.min(self.capacity());
+        let (written, out) = if let Some(dst_uninit) = self.as_uninit_slice_mut().get_mut(..target)
+        {
+            let dst_init = rcore_sys::mem::fill_uninit(dst_uninit, 0);
+            fill(dst_init)
+        } else {
+            fill(&mut [])
+        };
+        let n = written.min(target);
+        if n > 0 {
+            let offset = self.offset as usize;
+            if offset > self.buf.len() {
+                let _ = self.buf.resize_zeroed(offset);
+            }
+            let end = offset.wrapping_add(n);
+            if end > self.buf.len() {
+                self.buf.set_len_u32(end as u32);
+            }
+            (out, Ok(self.buf))
+        } else {
+            (out, Err(self))
+        }
     }
 
     /// Marks `[0 .. offset + bytes_read]` initialized (assuming `[0..offset]` was already initialized)
@@ -1237,15 +1229,12 @@ impl<'pool> IoSliceMut<'pool> {
     /// and `[self.offset() .. self.offset() + bytes_read]` must have been initialized by DMA.
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, clippy::cast_possible_truncation)]
     pub unsafe fn finish_read(mut self, bytes_read: usize) -> IoBuf<'pool> {
         let end = (self.offset as usize).wrapping_add(bytes_read);
         debug_assert!(end <= self.buf.capacity());
         if end > self.buf.len() {
-            // SAFETY: Caller guarantees `[0..end]` is initialized and `end <= buf.capacity()`.
-            unsafe {
-                self.buf.set_init_len(end);
-            }
+            self.buf.set_len_u32(end as u32);
         }
         self.buf
     }
@@ -1365,7 +1354,16 @@ impl<'pool> ForeignIoBuf<'pool> {
     }
 
     #[inline]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(unsafe_code)]
+    const fn as_uninit_full_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: `&mut self` uniquely owns `self.capacity()` writable bytes at `self.as_mut_ptr()`.
+        unsafe {
+            slice::from_raw_parts_mut(self.as_mut_ptr().cast::<MaybeUninit<u8>>(), self.capacity())
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn put_slice(&mut self, src: &[u8]) -> Result<(), CapError> {
         let cur = self.len_u32();
         let rem = (self.pool.buf_size.wrapping_sub(cur)) as usize;
@@ -1373,11 +1371,8 @@ impl<'pool> ForeignIoBuf<'pool> {
             return Err(CapError);
         }
         if !src.is_empty() {
-            // SAFETY: `cur + src.len() <= capacity()`.
-            let dst = unsafe { self.as_mut_ptr().add(cur as usize) };
-            // SAFETY: Non-overlapping write into uniquely owned buffer.
-            let _ =
-                unsafe { rcore_sys::mem::copy_nonoverlapping_bytes(dst, src.as_ptr(), src.len()) };
+            let spare = self.as_uninit_full_mut().split_at_mut(cur as usize).1;
+            let _ = rcore_sys::mem::copy_bytes_to_uninit(spare, src);
             self.set_len_u32(cur.wrapping_add(src.len() as u32));
         }
         Ok(())
@@ -1438,7 +1433,7 @@ impl Drop for ForeignIoBuf<'_> {
 
 struct ForeignPoolInner<'a, T> {
     slots_base: NonNull<u8>,
-    free_indices: NonNull<u32>,
+    free_indices: &'a [Cell<u32>],
     free_top: Cell<u32>,
     bump_next: Cell<u32>,
     returned_words: &'a [AtomicU64],
@@ -1463,18 +1458,16 @@ impl<T> ForeignPoolInner<'_, T> {
             return self.slots_base.cast::<T>();
         }
         let off = (idx as usize).wrapping_mul(self.slot_stride);
-        // SAFETY: `idx < capacity` inside `slots_base`.
-        let raw = unsafe { self.slots_base.as_ptr().add(off) };
-        // SAFETY: `slots_base` is non-null and aligned to `T`.
-        unsafe { NonNull::new_unchecked(raw.cast::<T>()) }
+        // SAFETY: `idx < capacity` inside `slots_base`, aligned to `T`.
+        unsafe { self.slots_base.add(off) }.cast::<T>()
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     fn return_raw_local(&self, idx: u32, raw_ptr: NonNull<T>) {
         #[cfg(miri)]
         if size_of::<T>() > 0 {
             // SAFETY: `T` was already dropped and `raw_ptr` is uniquely owned.
+            #[allow(unsafe_code)]
             unsafe {
                 rcore_sys::sys::miri_mark_uninit(raw_ptr.as_ptr().cast::<u8>(), size_of::<T>());
             }
@@ -1485,13 +1478,10 @@ impl<T> ForeignPoolInner<'_, T> {
         }
 
         let top = self.free_top.get();
-        // SAFETY: `top < capacity`.
-        let dst = unsafe { self.free_indices.as_ptr().add(top as usize) };
-        // SAFETY: `dst` is writable within `free_indices`.
-        unsafe {
-            ptr::write(dst, idx);
+        if let Some(cell) = self.free_indices.get(top as usize) {
+            cell.set(idx);
+            self.free_top.set(top.wrapping_add(1));
         }
-        self.free_top.set(top.wrapping_add(1));
     }
 
     #[inline]
@@ -1514,14 +1504,13 @@ impl<T> ForeignPoolInner<'_, T> {
 
     #[cold]
     #[inline(never)]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     fn reap_foreign_slow(&self) -> usize {
         if !self.has_returned.swap(false, Ordering::Acquire) {
             return 0;
         }
         let mut reaped = 0u32;
         let mut top = self.free_top.get();
-        let stack_base = self.free_indices.as_ptr();
 
         for (wi, word_cell) in self.returned_words.iter().enumerate() {
             if word_cell.load(Ordering::Relaxed) == 0 {
@@ -1537,6 +1526,7 @@ impl<T> ForeignPoolInner<'_, T> {
                 #[cfg(miri)]
                 if size_of::<T>() > 0 {
                     // SAFETY: Foreign dropper already executed `drop_in_place` before `fetch_or(Release)`.
+                    #[allow(unsafe_code)]
                     unsafe {
                         rcore_sys::sys::miri_mark_uninit(ptr.as_ptr().cast::<u8>(), size_of::<T>());
                     }
@@ -1545,14 +1535,11 @@ impl<T> ForeignPoolInner<'_, T> {
                 {
                     let _ = ptr;
                 }
-                // SAFETY: `top < capacity`.
-                let dst = unsafe { stack_base.add(top as usize) };
-                // SAFETY: `dst` is writable within `free_indices`.
-                unsafe {
-                    ptr::write(dst, idx);
+                if let Some(cell) = self.free_indices.get(top as usize) {
+                    cell.set(idx);
+                    top = top.wrapping_add(1);
+                    reaped = reaped.wrapping_add(1);
                 }
-                top = top.wrapping_add(1);
-                reaped = reaped.wrapping_add(1);
             }
         }
 
@@ -1581,7 +1568,6 @@ impl<T> fmt::Debug for ForeignPool<'_, T> {
 }
 
 impl<'a, T> ForeignPool<'a, T> {
-    #[allow(unsafe_code)]
     pub fn new_in(
         arena: &mut Arena<'a>,
         capacity: u32,
@@ -1624,23 +1610,14 @@ impl<'a, T> ForeignPool<'a, T> {
         ])?;
 
         let slots_base = if slab_bytes == 0 {
-            // SAFETY: `eff_align.as_usize() >= 1` is non-null.
-            unsafe {
-                NonNull::new_unchecked(ptr::without_provenance_mut::<u8>(eff_align.as_usize()))
-            }
+            NonNull::without_provenance(eff_align.as_non_zero())
         } else {
             let (raw, _) = arena.split_raw(slab_bytes, eff_align)?;
-            // SAFETY: `raw.as_mut_ptr()` is non-null.
-            unsafe { NonNull::new_unchecked(raw.as_mut_ptr().cast::<u8>()) }
+            NonNull::from_mut(raw).cast::<u8>()
         };
 
-        let free_indices = if cap == 0 {
-            NonNull::<u32>::dangling()
-        } else {
-            let raw_free = arena.alloc_uninit::<u32>(cap)?;
-            // SAFETY: `raw_free.as_mut_ptr()` is non-null and aligned to `u32`.
-            unsafe { NonNull::new_unchecked(raw_free.as_mut_ptr().cast::<u32>()) }
-        };
+        let raw_free = arena.alloc_zeroed::<u32>(cap)?;
+        let free_indices = Cell::from_mut(raw_free).as_slice_of_cells();
 
         let returned_words = arena.alloc_zeroed::<AtomicU64>(word_count)?;
 
@@ -1717,16 +1694,14 @@ impl<'a, T> ForeignPool<'a, T> {
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     fn acquire_slot_index(&self) -> Option<u32> {
         let top = self.inner.free_top.get();
         if top != 0 {
             let new_top = top.wrapping_sub(1);
-            self.inner.free_top.set(new_top);
-            // SAFETY: `new_top < top <= capacity`.
-            let p = unsafe { self.inner.free_indices.as_ptr().add(new_top as usize) };
-            // SAFETY: `p` holds an initialized returned slot index.
-            return Some(unsafe { ptr::read(p) });
+            if let Some(cell) = self.inner.free_indices.get(new_top as usize) {
+                self.inner.free_top.set(new_top);
+                return Some(cell.get());
+            }
         }
 
         let next = self.inner.bump_next.get();
@@ -1739,11 +1714,10 @@ impl<'a, T> ForeignPool<'a, T> {
             let top2 = self.inner.free_top.get();
             if top2 != 0 {
                 let new_top = top2.wrapping_sub(1);
-                self.inner.free_top.set(new_top);
-                // SAFETY: `new_top < top2 <= capacity`.
-                let p = unsafe { self.inner.free_indices.as_ptr().add(new_top as usize) };
-                // SAFETY: `p` was populated by `reap_foreign`.
-                return Some(unsafe { ptr::read(p) });
+                if let Some(cell) = self.inner.free_indices.get(new_top as usize) {
+                    self.inner.free_top.set(new_top);
+                    return Some(cell.get());
+                }
             }
         }
 

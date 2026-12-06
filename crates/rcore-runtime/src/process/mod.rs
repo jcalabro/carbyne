@@ -534,12 +534,13 @@ impl<'a> ProcessCommand<'a> {
         &self,
         scratch: &mut Arena<'_>,
     ) -> Result<(SpawnedChild, Fd), SpawnError> {
-        let (exec_dfd, exec_path_cstr, exec_flags): (i32, &[u8], u32) = match self.executable {
+        let (exec_dfd, exec_path, exec_flags): (i32, &core::ffi::CStr, u32) = match self.executable
+        {
             ExecutableSpec::File(fcap) => {
                 let RawIoHandle::OsFd(fd) = fcap.raw_handle() else {
                     return Err(SpawnError::Os(Errno::EBADF));
                 };
-                (fd.as_raw(), b"\0", AT_EMPTY_PATH)
+                (fd.as_raw(), c"", AT_EMPTY_PATH)
             }
             ExecutableSpec::AtDir { dir, path } => {
                 let RawIoHandle::OsFd(dfd) = dir.raw_handle() else {
@@ -570,7 +571,7 @@ impl<'a> ProcessCommand<'a> {
         };
         let argv_ptrs = stage_cstr_table_in(scratch, use_argv)?;
 
-        let envp_ptrs: &[*const u8] = if let Some(p_args) = self.inherit_from {
+        let envp_ptrs: &[rcore_sys::sys::CStrPtr<'_>] = if let Some(p_args) = self.inherit_from {
             let env_count = p_args.envs().len().saturating_add(self.envp.len());
             let extra_ptrs = if self.envp.is_empty() {
                 &[][..]
@@ -578,7 +579,7 @@ impl<'a> ProcessCommand<'a> {
                 let ep = stage_cstr_table_in(scratch, self.envp)?;
                 ep.get(..ep.len().saturating_sub(1)).unwrap_or(&[])
             };
-            let ptrs = scratch.alloc_with(env_count + 1, |_| core::ptr::null::<u8>())?;
+            let ptrs = scratch.alloc_with(env_count + 1, |_| rcore_sys::sys::CStrPtr::NULL)?;
             let mut idx = 0usize;
             for entry in p_args.envs() {
                 let entry_bytes = entry.as_bytes();
@@ -595,7 +596,7 @@ impl<'a> ProcessCommand<'a> {
                 }
                 let c = stage_cstr_in(scratch, entry_bytes)?;
                 if let Some(slot) = ptrs.get_mut(idx) {
-                    *slot = c.as_ptr();
+                    *slot = rcore_sys::sys::CStrPtr::from_cstr(c);
                     idx += 1;
                 }
             }
@@ -606,7 +607,7 @@ impl<'a> ProcessCommand<'a> {
                 }
             }
             if let Some(term) = ptrs.get_mut(idx) {
-                *term = core::ptr::null();
+                *term = rcore_sys::sys::CStrPtr::NULL;
             }
             ptrs.get(..=idx).unwrap_or(&[])
         } else {
@@ -686,7 +687,7 @@ impl<'a> ProcessCommand<'a> {
 
         let raw_spec = rcore_sys::sys::RawProcessSpawnSpec {
             exec_dfd,
-            exec_path_cstr,
+            exec_path,
             exec_flags,
             argv_ptrs,
             envp_ptrs,
@@ -853,28 +854,30 @@ impl ChildProcess {
     }
 }
 
-fn stage_cstr_in<'s>(scratch: &mut Arena<'s>, raw: &[u8]) -> Result<&'s [u8], SpawnError> {
+fn stage_cstr_in<'s>(
+    scratch: &mut Arena<'s>,
+    raw: &[u8],
+) -> Result<&'s core::ffi::CStr, SpawnError> {
     if raw.contains(&0) {
         return Err(SpawnError::InteriorNul);
     }
     let buf = scratch.alloc_with(raw.len() + 1, |i| raw.get(i).copied().unwrap_or(0))?;
-    Ok(buf)
+    core::ffi::CStr::from_bytes_with_nul(buf).map_err(|_| SpawnError::InteriorNul)
 }
 
 fn stage_cstr_table_in<'s>(
     scratch: &mut Arena<'s>,
     items: &[&[u8]],
-) -> Result<&'s [*const u8], SpawnError> {
-    let mut staged_slices = scratch.alloc_with(items.len() + 1, |_| core::ptr::null::<u8>())?;
+) -> Result<&'s [rcore_sys::sys::CStrPtr<'s>], SpawnError> {
+    let staged_slices = scratch.alloc_with(items.len() + 1, |_| rcore_sys::sys::CStrPtr::NULL)?;
     for (idx, &item) in items.iter().enumerate() {
         let c = stage_cstr_in(scratch, item)?;
         if let Some(slot) = staged_slices.get_mut(idx) {
-            *slot = c.as_ptr();
+            *slot = rcore_sys::sys::CStrPtr::from_cstr(c);
         }
     }
     if let Some(last) = staged_slices.last_mut() {
-        *last = core::ptr::null();
+        *last = rcore_sys::sys::CStrPtr::NULL;
     }
-    let _ = &mut staged_slices;
     Ok(staged_slices)
 }

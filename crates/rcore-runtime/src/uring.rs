@@ -3,9 +3,9 @@
 //! Implements progressive 3-tier capability probing, `NO_MMAP` arena-carved rings, fixed/cloned
 //! DMA buffers, direct descriptors, provided buffer rings, and lossless `IORING_SQ_CQ_OVERFLOW`.
 
-#![allow(unsafe_code)]
 #![cfg_attr(miri, allow(dead_code, unused_variables))]
 
+use core::cell::Cell;
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::{self, NonNull};
@@ -170,6 +170,7 @@ pub struct IoUringSqe {
 }
 
 // SAFETY: `IoUringSqe` consists exclusively of primitive integer fields.
+#[allow(unsafe_code)]
 unsafe impl Zeroable for IoUringSqe {}
 
 impl IoUringSqe {
@@ -224,6 +225,7 @@ pub struct IoUringCqe {
 }
 
 // SAFETY: `IoUringCqe` consists exclusively of primitive integer fields.
+#[allow(unsafe_code)]
 unsafe impl Zeroable for IoUringCqe {}
 
 const _: () = {
@@ -377,6 +379,7 @@ pub struct IoUringBuf {
 }
 
 // SAFETY: `IoUringBuf` consists exclusively of primitive integer fields.
+#[allow(unsafe_code)]
 unsafe impl Zeroable for IoUringBuf {}
 
 #[repr(C)]
@@ -686,11 +689,15 @@ struct SwProvidedBuf {
 
 #[repr(C)]
 struct PbufSlotShared {
-    addr: u64,
-    len: u32,
-    bid: u16,
+    addr: Cell<u64>,
+    len: Cell<u32>,
+    bid: Cell<u16>,
     tail: AtomicU16,
 }
+
+// SAFETY: All-zero bytes form a valid `PbufSlotShared` (`Cell` scalars + `AtomicU16`).
+#[allow(unsafe_code)]
+unsafe impl Zeroable for PbufSlotShared {}
 
 const _: () = {
     assert!(size_of::<PbufSlotShared>() == 16);
@@ -701,7 +708,7 @@ const _: () = {
 /// Arena-carved provided buffer group (`bgid = 0`) supporting kernel `IOU_PBUF_RING_INC` (Tier 1),
 /// standard `IORING_REGISTER_PBUF_RING` (Tier 2), and transparent userspace selection (Tier 3 / Miri).
 pub struct ProvidedBufGroup<'a> {
-    ring_base: NonNull<PbufSlotShared>,
+    ring: &'a [PbufSlotShared],
     mask: u16,
     capacity: u16,
     bgid: u16,
@@ -711,7 +718,6 @@ pub struct ProvidedBufGroup<'a> {
     incremental: bool,
     inc_offsets: &'a mut [u32],
     sw_ring: Option<RingBuf<'a, SwProvidedBuf>>,
-    _marker: core::marker::PhantomData<&'a mut [IoUringBuf]>,
 }
 
 impl fmt::Debug for ProvidedBufGroup<'_> {
@@ -727,7 +733,6 @@ impl fmt::Debug for ProvidedBufGroup<'_> {
 
 impl<'a> ProvidedBufGroup<'a> {
     /// Carves a power-of-two `io_uring_buf_ring` from `arena` without issuing syscalls (Miri-safe!).
-    #[allow(clippy::cast_ptr_alignment)]
     pub fn new_unregistered_in(
         arena: &mut Arena<'a>,
         entries: u16,
@@ -738,18 +743,7 @@ impl<'a> ProvidedBufGroup<'a> {
             return Err(AllocError::LayoutOverflow);
         }
         let ring_align = arena.base_alignment().min(Align::PAGE_64K);
-        let byte_len = (entries as usize)
-            .checked_mul(size_of::<PbufSlotShared>())
-            .ok_or(AllocError::LayoutOverflow)?;
-        let (raw_ring, was_zeroed) = arena.split_raw(byte_len, ring_align)?;
-        if !was_zeroed {
-            for b in &mut *raw_ring {
-                let _ = b.write(0);
-            }
-        }
-        // `raw_ring` is aligned to `ring_align >= 4096 >= 8`.
-        let ptr = raw_ring.as_mut_ptr().cast::<PbufSlotShared>();
-        let ring_base = NonNull::new(ptr).ok_or(AllocError::OutOfMemory)?;
+        let ring = arena.alloc_zeroed_aligned::<PbufSlotShared>(entries as usize, ring_align)?;
         let inc_offsets = arena.alloc_zeroed::<u32>(entries as usize)?;
         let sw_ring = if with_sw_fallback {
             Some(RingBuf::new_in(arena, entries as usize)?)
@@ -757,7 +751,7 @@ impl<'a> ProvidedBufGroup<'a> {
             None
         };
         Ok(Self {
-            ring_base,
+            ring,
             mask: entries - 1,
             capacity: entries,
             bgid,
@@ -767,7 +761,6 @@ impl<'a> ProvidedBufGroup<'a> {
             incremental: false,
             inc_offsets,
             sw_ring,
-            _marker: core::marker::PhantomData,
         })
     }
 
@@ -824,34 +817,19 @@ impl<'a> ProvidedBufGroup<'a> {
         }
 
         let slot = (self.local_tail & self.mask) as usize;
-        // SAFETY: `slot < self.capacity` within `self.ring_base`.
-        let entry_ptr = unsafe { self.ring_base.as_ptr().add(slot) };
-        // SAFETY: `entry_ptr` points to a valid `PbufSlotShared`; project `addr` without touching `tail`.
-        let addr_ptr = unsafe { &raw mut (*entry_ptr).addr };
-        // SAFETY: Aligned `u64` write to `entry.addr`.
-        unsafe {
-            ptr::write(addr_ptr, ptr.addr() as u64);
-        }
-        // SAFETY: Project `len: u32` without touching `tail`.
-        let len_ptr = unsafe { &raw mut (*entry_ptr).len };
-        // SAFETY: Aligned `u32` write to `entry.len`.
-        unsafe {
-            ptr::write(len_ptr, len);
-        }
-        // SAFETY: Project `bid: u16` without touching `tail`.
-        let bid_ptr = unsafe { &raw mut (*entry_ptr).bid };
-        // SAFETY: Aligned `u16` write to `entry.bid`.
-        unsafe {
-            ptr::write(bid_ptr, bid);
+        if let Some(entry) = self.ring.get(slot) {
+            entry.addr.set(ptr.addr() as u64);
+            entry.len.set(len);
+            entry.bid.set(bid);
         }
 
         let new_tail = self.local_tail.wrapping_add(1);
         self.local_tail = new_tail;
         self.in_ring_count = self.in_ring_count.saturating_add(1);
 
-        // SAFETY: Entry 0's `tail` field (`offset 14`) is the shared `AtomicU16` ring tail.
-        let tail_ref = unsafe { &(*self.ring_base.as_ptr()).tail };
-        tail_ref.store(new_tail, Ordering::Release);
+        if let Some(head) = self.ring.first() {
+            head.tail.store(new_tail, Ordering::Release);
+        }
         true
     }
 
@@ -895,27 +873,9 @@ impl<'a> ProvidedBufGroup<'a> {
     /// for Miri & conformance verification.
     #[must_use]
     pub fn debug_slot(&self, slot: u16) -> Option<(u16, u64, u32, u16)> {
-        if slot >= self.capacity {
-            return None;
-        }
-        // SAFETY: Entry 0's `tail` field is the initialized `AtomicU16` ring tail.
-        let tail_ref = unsafe { &(*self.ring_base.as_ptr()).tail };
-        let tail = tail_ref.load(Ordering::Acquire);
-        // SAFETY: `slot < self.capacity`.
-        let entry_ptr = unsafe { self.ring_base.as_ptr().add(slot as usize) };
-        // SAFETY: Project `addr`.
-        let addr_p = unsafe { &raw const (*entry_ptr).addr };
-        // SAFETY: Initialized `u64`.
-        let addr = unsafe { ptr::read(addr_p) };
-        // SAFETY: Project `len`.
-        let len_p = unsafe { &raw const (*entry_ptr).len };
-        // SAFETY: Initialized `u32`.
-        let len = unsafe { ptr::read(len_p) };
-        // SAFETY: Project `bid`.
-        let bid_p = unsafe { &raw const (*entry_ptr).bid };
-        // SAFETY: Initialized `u16`.
-        let bid = unsafe { ptr::read(bid_p) };
-        Some((tail, addr, len, bid))
+        let tail = self.ring.first()?.tail.load(Ordering::Acquire);
+        let entry = self.ring.get(slot as usize)?;
+        Some((tail, entry.addr.get(), entry.len.get(), entry.bid.get()))
     }
 
     fn pop_sw_buf(&mut self) -> Option<SwProvidedBuf> {
@@ -989,6 +949,13 @@ enum RearmKind {
 pub struct RemoteWakeHandle {
     ring_fd: AtomicI32,
     eventfd: AtomicI32,
+}
+
+impl crate::waker::RemoteWakeNotify for RemoteWakeHandle {
+    #[inline]
+    fn notify(&self) {
+        let _ = self.wake();
+    }
 }
 
 impl fmt::Debug for RemoteWakeHandle {
@@ -1076,6 +1043,7 @@ struct RingPointers {
 
 impl RingPointers {
     #[inline]
+    #[allow(unsafe_code)]
     fn unsubmitted_sqes(&self) -> u32 {
         // SAFETY: `sq_head` points to live shared ring header `AtomicU32`.
         let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
@@ -1088,6 +1056,7 @@ impl RingPointers {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn has_sq_space(&mut self) -> bool {
         if self.local_sq_tail.wrapping_sub(self.cached_sq_head) < self.sq_entries {
             return true;
@@ -1098,6 +1067,7 @@ impl RingPointers {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn push_sqe(&mut self, sqe: IoUringSqe) -> bool {
         if !self.has_sq_space() {
             return false;
@@ -1115,6 +1085,7 @@ impl RingPointers {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn flush_sq_tail(&mut self) -> u32 {
         // SAFETY: `sq_tail` points to live shared ring `AtomicU32`.
         let ktail_ref = unsafe { &*self.sq_tail };
@@ -1129,6 +1100,7 @@ impl RingPointers {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn sq_flags_bits(&self) -> u32 {
         // SAFETY: `sq_flags` points to live shared ring `AtomicU32`.
         unsafe { (*self.sq_flags).load(Ordering::Acquire) }
@@ -1139,12 +1111,14 @@ impl RingPointers {
     /// with `io_run_local_work` (`llist_del_all` -> `atomic_andnot`) never strands `IORING_SQ_TASKRUN`
     /// set on an already-drained `work_llist`.
     #[inline]
+    #[allow(unsafe_code)]
     fn clear_taskrun_flag(&self) {
         // SAFETY: `sq_flags` points to live shared ring `AtomicU32` in writable ring memory.
         let _ = unsafe { (*self.sq_flags).fetch_and(!IORING_SQ_TASKRUN, Ordering::AcqRel) };
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn cq_ready(&self) -> u32 {
         // SAFETY: `cq_head` points to live shared ring `AtomicU32`.
         let head = unsafe { (*self.cq_head).load(Ordering::Relaxed) };
@@ -1154,34 +1128,55 @@ impl RingPointers {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn cq_overflow_count(&self) -> u32 {
         // SAFETY: `cq_overflow` points to live shared ring `AtomicU32`.
         unsafe { (*self.cq_overflow).load(Ordering::Relaxed) }
     }
 
+    /// Batch-amortized CQ drain: one `Acquire` load of `cq_tail` and one `Release` store to `cq_head`.
+    /// Stops early when `on_cqe(raw)` returns `false`.
     #[inline]
-    fn pop_raw_cqe(&self) -> Option<IoUringCqe> {
+    #[allow(unsafe_code)]
+    fn drain_cqes<F: FnMut(IoUringCqe) -> bool>(&self, mut on_cqe: F) {
         // SAFETY: `cq_head` points to live shared ring `AtomicU32`.
         let head_ref = unsafe { &*self.cq_head };
         // SAFETY: `cq_tail` points to live shared ring `AtomicU32`.
         let tail_ref = unsafe { &*self.cq_tail };
-        loop {
-            let head = head_ref.load(Ordering::Relaxed);
-            let tail = tail_ref.load(Ordering::Acquire);
-            if head == tail {
-                return None;
-            }
-            let idx = (head & self.cq_mask) as usize;
+        let start_head = head_ref.load(Ordering::Relaxed);
+        let tail = tail_ref.load(Ordering::Acquire);
+        let mut head = start_head;
+        let mask = self.cq_mask;
+        let cqes_base = self.cqes;
+
+        while head != tail {
+            let idx = (head & mask) as usize;
             // SAFETY: `idx < self.cq_entries` within `self.cqes`, published before `tail` Acquire load.
-            let cqe_ptr = unsafe { self.cqes.add(idx) };
+            let cqe_ptr = unsafe { cqes_base.add(idx) };
             // SAFETY: Kernel initialized `cqe_ptr` prior to advancing `cq_tail`.
-            let cqe = unsafe { ptr::read(cqe_ptr) };
-            head_ref.store(head.wrapping_add(1), Ordering::Release);
-            if (cqe.flags & IORING_CQE_F_SKIP) != 0 {
-                continue;
+            let raw_cqe = unsafe { ptr::read(cqe_ptr) };
+            head = head.wrapping_add(1);
+            if !on_cqe(raw_cqe) {
+                break;
             }
-            return Some(cqe);
         }
+        if head != start_head {
+            head_ref.store(head, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn pop_raw_cqe(&self) -> Option<IoUringCqe> {
+        let mut found = None;
+        self.drain_cqes(|cqe| {
+            if (cqe.flags & IORING_CQE_F_SKIP) != 0 {
+                true
+            } else {
+                found = Some(cqe);
+                false
+            }
+        });
+        found
     }
 }
 
@@ -1189,6 +1184,15 @@ impl RingPointers {
 struct MappedRegion {
     ptr: NonNull<u8>,
     len: usize,
+}
+
+impl MappedRegion {
+    #[cfg(not(miri))]
+    #[allow(unsafe_code)]
+    fn unmap(self) {
+        // SAFETY: `self` is an exclusively owned `io_uring` mmap region being released once.
+        let _ = unsafe { rcore_sys::sys::munmap_region(self.ptr, self.len) };
+    }
 }
 
 /// Miri-verifiable pure-memory mock ring harness exercising the exact `RingPointers` SQ/CQ
@@ -1233,31 +1237,33 @@ impl<'a> MockSharedRing<'a> {
         } else {
             None
         };
-        let hdr_base = hdr_u32.as_mut_ptr().cast_const();
-        // SAFETY: `hdr_u32` has 16 `AtomicU32` elements (`0..16`).
-        let sq_tail = unsafe { hdr_base.add(1) };
-        // SAFETY: Index 2 within `hdr_u32[..16]`.
-        let sq_flags = unsafe { hdr_base.add(2) };
-        // SAFETY: Index 4 within `hdr_u32[..16]`.
-        let cq_head = unsafe { hdr_base.add(4) };
-        // SAFETY: Index 5 within `hdr_u32[..16]`.
-        let cq_tail = unsafe { hdr_base.add(5) };
-        // SAFETY: Index 6 within `hdr_u32[..16]`.
-        let cq_overflow = unsafe { hdr_base.add(6) };
+        let [
+            sq_head,
+            sq_tail,
+            sq_flags,
+            _,
+            cq_head,
+            cq_tail,
+            cq_overflow,
+            ..,
+        ] = &*hdr_u32
+        else {
+            return Err(AllocError::LayoutOverflow);
+        };
         Ok(Self {
             ptrs: RingPointers {
-                sq_head: hdr_base,
-                sq_tail,
-                sq_flags,
+                sq_head: ptr::from_ref(sq_head),
+                sq_tail: ptr::from_ref(sq_tail),
+                sq_flags: ptr::from_ref(sq_flags),
                 sq_array: sq_arr,
                 sqes: sqes.as_mut_ptr(),
                 sq_mask: sq_entries - 1,
                 sq_entries,
                 local_sq_tail: 0,
                 cached_sq_head: 0,
-                cq_head,
-                cq_tail,
-                cq_overflow,
+                cq_head: ptr::from_ref(cq_head),
+                cq_tail: ptr::from_ref(cq_tail),
+                cq_overflow: ptr::from_ref(cq_overflow),
                 cqes: cqes.as_mut_ptr(),
                 cq_mask: cq_entries - 1,
                 cq_entries,
@@ -1276,6 +1282,7 @@ impl<'a> MockSharedRing<'a> {
     }
 
     /// Simulates the kernel consuming one submitted SQE and posting a corresponding CQE.
+    #[allow(unsafe_code)]
     pub fn simulate_kernel_turn<F: FnMut(IoUringSqe) -> IoUringCqe>(
         &mut self,
         mut handler: F,
@@ -1646,8 +1653,7 @@ impl<'a> LinuxUring<'a> {
                         Self::unregister_ring_fd(ring_fd, slot);
                     }
                     for region in mmap_regions.into_iter().flatten() {
-                        // SAFETY: `region` was mapped exclusively for this failed ring setup.
-                        let _ = unsafe { rcore_sys::sys::munmap_region(region.ptr, region.len) };
+                        region.unmap();
                     }
                     let _ = rcore_sys::sys::close_fd(ring_fd);
                     Err(err)
@@ -1720,8 +1726,7 @@ impl<'a> LinuxUring<'a> {
 
             for slot in &mut self.mmap_regions {
                 if let Some(region) = slot.take() {
-                    // SAFETY: `region` is exclusively owned by `self` and never dereferenced after `closed = true`.
-                    let _ = unsafe { rcore_sys::sys::munmap_region(region.ptr, region.len) };
+                    region.unmap();
                 }
             }
 
@@ -1857,8 +1862,7 @@ impl<'a> LinuxUring<'a> {
             for (i, iov) in slab_iovs.iter_mut().take(chunk_count).enumerate() {
                 let off = i * FIXED_SLAB_CHUNK_BYTES;
                 let len = (slab_len - off).min(FIXED_SLAB_CHUNK_BYTES);
-                // SAFETY: `off + len <= slab_len` within `slab_ptr`.
-                let base = unsafe { slab_ptr.as_ptr().add(off) };
+                let base = slab_ptr.as_ptr().wrapping_add(off);
                 *iov = KernelIoVec {
                     iov_base: base,
                     iov_len: len,
@@ -2792,27 +2796,16 @@ impl<'a> LinuxUring<'a> {
                 break;
             }
 
-            // Batch-amortized hardware CQ drain: one `Acquire` load of `cq_tail` and one
-            // `Release` store to `cq_head` across the entire contiguous CQE burst.
-            // SAFETY: `cq_head` points to live shared ring `AtomicU32`.
-            let head_ref = unsafe { &*self.ptrs.cq_head };
-            // SAFETY: `cq_tail` points to live shared ring `AtomicU32`.
-            let tail_ref = unsafe { &*self.ptrs.cq_tail };
-            let start_head = head_ref.load(Ordering::Relaxed);
-            let tail = tail_ref.load(Ordering::Acquire);
-            let mut head = start_head;
-            let mask = self.ptrs.cq_mask;
-            let cqes_base = self.ptrs.cqes;
             let mut rearm_eventfd = false;
+            let mut raw_batch: rcore_collections::InlineVec<IoUringCqe, 64> =
+                rcore_collections::InlineVec::new();
+            let batch_cap = out.len().wrapping_sub(count).min(64);
+            self.ptrs.drain_cqes(|raw_cqe| {
+                let _ = raw_batch.try_push(raw_cqe);
+                raw_batch.len() < batch_cap
+            });
 
-            while head != tail && count < out.len() {
-                let idx = (head & mask) as usize;
-                // SAFETY: `idx < cq_entries` within `cqes_base`, published before `tail` Acquire load.
-                let cqe_ptr = unsafe { cqes_base.add(idx) };
-                // SAFETY: Kernel initialized `cqe_ptr` prior to advancing `cq_tail`.
-                let raw_cqe = unsafe { ptr::read(cqe_ptr) };
-                head = head.wrapping_add(1);
-
+            for &raw_cqe in raw_batch.as_slice() {
                 if (raw_cqe.flags & IORING_CQE_F_SKIP) != 0 {
                     continue;
                 }
@@ -2851,9 +2844,6 @@ impl<'a> LinuxUring<'a> {
                 }
             }
 
-            if head != start_head {
-                head_ref.store(head, Ordering::Release);
-            }
             if rearm_eventfd {
                 self.arm_eventfd_read();
             }
@@ -3423,6 +3413,7 @@ impl<'a> LinuxUring<'a> {
     }
 
     #[inline]
+    #[cfg_attr(not(miri), allow(unsafe_code))]
     fn enter_once(
         &self,
         to_submit: u32,
@@ -3454,6 +3445,7 @@ impl<'a> LinuxUring<'a> {
 
     #[cfg(not(miri))]
     #[inline]
+    #[allow(unsafe_code)]
     fn raw_setup(entries: u32, params: &mut IoUringParams) -> Result<Fd, Errno> {
         // SAFETY: `params` is a valid writable 120-byte `IoUringParams`.
         unsafe { rcore_sys::sys::io_uring_setup_raw(entries, (&raw mut *params).cast::<u8>()) }
@@ -3461,6 +3453,7 @@ impl<'a> LinuxUring<'a> {
 
     #[cfg(not(miri))]
     #[inline]
+    #[allow(unsafe_code)]
     fn raw_register(
         ring_id: u32,
         opcode: u32,
@@ -3521,7 +3514,6 @@ impl<'a> LinuxUring<'a> {
                         let _ = b.write(0);
                     }
                 }
-                let base_ptr = mem_slice.as_mut_ptr().cast::<u8>();
                 let mut dirtied = false;
 
                 for no_sqarr in [try_no_sqarr, false] {
@@ -3539,8 +3531,12 @@ impl<'a> LinuxUring<'a> {
                         .saturating_mul(size_of::<IoUringSqe>())
                         .saturating_add(if no_sqarr { 0 } else { sqarr_bytes });
                     let sqes_len = sqes_raw.div_ceil(page).saturating_mul(page);
-                    // SAFETY: `sqes_len <= max_sqes_len <= max_total_len` within `mem_slice`.
-                    let rings_ptr = unsafe { base_ptr.add(sqes_len) };
+                    let Some((sqes_part, rings_part)) = mem_slice.split_at_mut_checked(sqes_len)
+                    else {
+                        break;
+                    };
+                    let base_ptr = sqes_part.as_mut_ptr().cast::<u8>();
+                    let rings_ptr = rings_part.as_mut_ptr().cast::<u8>();
 
                     let mut flags = IORING_SETUP_CQSIZE
                         | IORING_SETUP_CLAMP
@@ -3680,8 +3676,11 @@ impl<'a> LinuxUring<'a> {
             let cp = match rcore_sys::sys::mmap_shared_fd(cq_ring_sz, fd, IORING_OFF_CQ_RING) {
                 Ok(p) => p,
                 Err(err) => {
-                    // SAFETY: Unmaps `sp` on partial setup error.
-                    let _ = unsafe { rcore_sys::sys::munmap_region(sp, sq_ring_sz) };
+                    MappedRegion {
+                        ptr: sp,
+                        len: sq_ring_sz,
+                    }
+                    .unmap();
                     return Err(err);
                 }
             };
@@ -3696,8 +3695,7 @@ impl<'a> LinuxUring<'a> {
             Ok(p) => p,
             Err(err) => {
                 for r in regions.into_iter().flatten() {
-                    // SAFETY: Unmaps ring mappings on partial setup error.
-                    let _ = unsafe { rcore_sys::sys::munmap_region(r.ptr, r.len) };
+                    r.unmap();
                 }
                 return Err(err);
             }
@@ -3712,7 +3710,25 @@ impl<'a> LinuxUring<'a> {
     }
 
     #[cfg(not(miri))]
-    #[allow(clippy::cast_ptr_alignment)]
+    #[inline]
+    #[allow(unsafe_code, clippy::cast_ptr_alignment)]
+    const unsafe fn ring_field_ptr<T>(base: *mut u8, offset: u32) -> *mut T {
+        // SAFETY: Caller guarantees `offset` lies within the mapped/carved ring header and is aligned for `T`.
+        unsafe { base.add(offset as usize).cast::<T>() }
+    }
+
+    #[cfg(not(miri))]
+    #[inline]
+    #[allow(unsafe_code)]
+    const unsafe fn read_ring_u32(base: *mut u8, offset: u32) -> u32 {
+        // SAFETY: Caller guarantees `offset` points to an initialized `u32` in the ring header.
+        let p = unsafe { Self::ring_field_ptr::<u32>(base, offset) };
+        // SAFETY: Aligned kernel-initialized `u32`.
+        unsafe { ptr::read(p) }
+    }
+
+    #[cfg(not(miri))]
+    #[allow(unsafe_code)]
     fn build_ring_pointers(
         params: &IoUringParams,
         sq_base: *mut u8,
@@ -3721,73 +3737,45 @@ impl<'a> LinuxUring<'a> {
     ) -> RingPointers {
         let no_sqarr = (params.flags & IORING_SETUP_NO_SQARRAY) != 0;
         // SAFETY: Kernel-populated byte offsets inside mapped/carved SQ ring region.
-        let sq_head = unsafe { sq_base.add(params.sq_off.head as usize).cast::<AtomicU32>() };
+        let sq_head = unsafe { Self::ring_field_ptr::<AtomicU32>(sq_base, params.sq_off.head) };
         // SAFETY: Valid `tail` offset inside SQ ring.
-        let sq_tail = unsafe { sq_base.add(params.sq_off.tail as usize).cast::<AtomicU32>() };
-        // SAFETY: Valid `ring_mask` offset inside SQ ring.
-        let sq_mask_p = unsafe { sq_base.add(params.sq_off.ring_mask as usize).cast::<u32>() };
-        // SAFETY: Valid `ring_entries` offset inside SQ ring.
-        let sq_ent_p = unsafe {
-            sq_base
-                .add(params.sq_off.ring_entries as usize)
-                .cast::<u32>()
-        };
+        let sq_tail = unsafe { Self::ring_field_ptr::<AtomicU32>(sq_base, params.sq_off.tail) };
         // SAFETY: Valid `flags` offset inside SQ ring.
-        let sq_flags = unsafe {
-            sq_base
-                .add(params.sq_off.flags as usize)
-                .cast::<AtomicU32>()
-        };
-        // SAFETY: Valid `u32` reads from kernel-initialized ring header.
-        let sq_mask = unsafe { ptr::read(sq_mask_p) };
-        // SAFETY: Valid `u32` read from kernel-initialized ring header.
-        let sq_entries = unsafe { ptr::read(sq_ent_p) };
+        let sq_flags = unsafe { Self::ring_field_ptr::<AtomicU32>(sq_base, params.sq_off.flags) };
+        // SAFETY: Kernel-initialized `ring_mask` and `ring_entries` header fields.
+        let sq_mask = unsafe { Self::read_ring_u32(sq_base, params.sq_off.ring_mask) };
+        // SAFETY: Kernel-initialized `ring_entries` header field.
+        let sq_entries = unsafe { Self::read_ring_u32(sq_base, params.sq_off.ring_entries) };
 
         let sq_array = if no_sqarr {
             None
         } else {
             // SAFETY: Valid `array` offset inside SQ ring (`sq_entries` `u32` elements).
-            let arr = unsafe { sq_base.add(params.sq_off.array as usize).cast::<u32>() };
-            for i in 0..(sq_entries as usize) {
-                // SAFETY: `i < sq_entries` inside `sq_array`.
-                let slot = unsafe { arr.add(i) };
+            let arr = unsafe { Self::ring_field_ptr::<u32>(sq_base, params.sq_off.array) };
+            // SAFETY: `sq_array` spans `sq_entries` exclusive `u32` entries at setup.
+            let arr_slice = unsafe { core::slice::from_raw_parts_mut(arr, sq_entries as usize) };
+            for (i, slot) in arr_slice.iter_mut().enumerate() {
                 #[allow(clippy::cast_possible_truncation)]
-                // SAFETY: Initializes identity mapping `array[i] = i`.
-                unsafe {
-                    ptr::write(slot, i as u32);
+                {
+                    *slot = i as u32;
                 }
             }
             Some(arr)
         };
 
-        // SAFETY: Valid `head` offset inside CQ ring.
-        let cq_head = unsafe { cq_base.add(params.cq_off.head as usize).cast::<AtomicU32>() };
+        // SAFETY: Valid `head`, `tail`, `overflow`, `cqes` offsets inside CQ ring.
+        let cq_head = unsafe { Self::ring_field_ptr::<AtomicU32>(cq_base, params.cq_off.head) };
         // SAFETY: Valid `tail` offset inside CQ ring.
-        let cq_tail = unsafe { cq_base.add(params.cq_off.tail as usize).cast::<AtomicU32>() };
-        // SAFETY: Valid `ring_mask` offset inside CQ ring.
-        let cq_mask_p = unsafe { cq_base.add(params.cq_off.ring_mask as usize).cast::<u32>() };
-        // SAFETY: Valid `ring_entries` offset inside CQ ring.
-        let cq_ent_p = unsafe {
-            cq_base
-                .add(params.cq_off.ring_entries as usize)
-                .cast::<u32>()
-        };
+        let cq_tail = unsafe { Self::ring_field_ptr::<AtomicU32>(cq_base, params.cq_off.tail) };
         // SAFETY: Valid `overflow` offset inside CQ ring.
-        let cq_overflow = unsafe {
-            cq_base
-                .add(params.cq_off.overflow as usize)
-                .cast::<AtomicU32>()
-        };
+        let cq_overflow =
+            unsafe { Self::ring_field_ptr::<AtomicU32>(cq_base, params.cq_off.overflow) };
         // SAFETY: Valid `cqes` array offset inside CQ ring.
-        let cqes = unsafe {
-            cq_base
-                .add(params.cq_off.cqes as usize)
-                .cast::<IoUringCqe>()
-        };
-        // SAFETY: Valid `u32` read from kernel-initialized CQ header.
-        let cq_mask = unsafe { ptr::read(cq_mask_p) };
-        // SAFETY: Valid `u32` read from kernel-initialized CQ header.
-        let cq_entries = unsafe { ptr::read(cq_ent_p) };
+        let cqes = unsafe { Self::ring_field_ptr::<IoUringCqe>(cq_base, params.cq_off.cqes) };
+        // SAFETY: Kernel-initialized `ring_mask` and `ring_entries` CQ header fields.
+        let cq_mask = unsafe { Self::read_ring_u32(cq_base, params.cq_off.ring_mask) };
+        // SAFETY: Kernel-initialized `ring_entries` CQ header field.
+        let cq_entries = unsafe { Self::read_ring_u32(cq_base, params.cq_off.ring_entries) };
 
         // SAFETY: Valid `AtomicU32` read of initial `sq_head`.
         let initial_sq_head = unsafe { (*sq_head).load(Ordering::Acquire) };
@@ -3926,7 +3914,7 @@ impl<'a> LinuxUring<'a> {
     ) {
         if allow_inc {
             let mut reg_inc = IoUringBufReg {
-                ring_addr: group.ring_base.as_ptr().addr() as u64,
+                ring_addr: group.ring.as_ptr().addr() as u64,
                 ring_entries: u32::from(group.capacity),
                 bgid: group.bgid,
                 flags: IOU_PBUF_RING_INC,
@@ -3948,7 +3936,7 @@ impl<'a> LinuxUring<'a> {
         }
 
         let mut reg_std = IoUringBufReg {
-            ring_addr: group.ring_base.as_ptr().addr() as u64,
+            ring_addr: group.ring.as_ptr().addr() as u64,
             ring_entries: u32::from(group.capacity),
             bgid: group.bgid,
             flags: 0,

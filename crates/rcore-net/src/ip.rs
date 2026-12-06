@@ -896,7 +896,7 @@ const fn write_u8_dec_slice(rem: &mut [u8], v: u8) -> &mut [u8] {
 
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-pub(super) fn write_u16_dec_uninit_slice(
+pub(super) const fn write_u16_dec_uninit_slice(
     rem: &mut [MaybeUninit<u8>],
     v: u16,
 ) -> Result<&mut [MaybeUninit<u8>], CapError> {
@@ -946,7 +946,7 @@ pub(super) fn write_u32_dec_uninit(w: &mut UninitWriter<'_>, mut v: u32) -> Resu
 }
 
 #[inline]
-fn write_u8_dec_uninit_slice(
+const fn write_u8_dec_uninit_slice(
     rem: &mut [MaybeUninit<u8>],
     v: u8,
 ) -> Result<&mut [MaybeUninit<u8>], CapError> {
@@ -1082,7 +1082,7 @@ const fn write_u16_hex_slice(rem: &mut [u8], v: u16) -> &mut [u8] {
 }
 
 #[inline]
-fn write_u16_hex_uninit_slice(
+const fn write_u16_hex_uninit_slice(
     rem: &mut [MaybeUninit<u8>],
     v: u16,
 ) -> Result<&mut [MaybeUninit<u8>], CapError> {

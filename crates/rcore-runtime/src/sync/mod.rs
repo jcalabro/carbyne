@@ -17,6 +17,6 @@ pub use rcore_io::{ForeignIoBuf, ForeignLease, ForeignLocalLease, ForeignPool};
 pub use sem::{Semaphore, SemaphoreAcquire, SemaphorePermit};
 #[cfg(target_os = "linux")]
 pub use smp::{
-    SleepDecision, SmpEndpoint, SmpLocal, SmpMesh, SmpReactorBinding, SmpRecvAnyFuture,
+    SleepDecision, SmpEndpoint, SmpLocal, SmpMesh, SmpReactorHooks, SmpRecvAnyFuture,
     SmpRecvFuture, SmpSendError, SmpSendFuture,
 };

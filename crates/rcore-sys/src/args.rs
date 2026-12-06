@@ -137,51 +137,15 @@ impl<'a> StackArgs<'a> {
         // SAFETY: `argv` starts immediately after `argc` within the same ELF stack frame.
         let argv_start = unsafe { initial_sp.add(1) }.cast::<*const u8>();
 
-        let mut arg_count = 0usize;
-        while arg_count < raw_argc {
-            // SAFETY: Bounded by `raw_argc` and stopped early if a broken loader inserted NULL.
-            let slot = unsafe { argv_start.add(arg_count) };
-            // SAFETY: `slot` is an aligned pointer slot inside the `argv` array.
-            let ptr = unsafe { *slot };
-
-            if ptr.is_null() {
-                break;
-            }
-
-            arg_count = arg_count.wrapping_add(1);
-        }
-
-        // Advance to the actual `NULL` terminator of `argv` even if `raw_argc` was truncated.
-        let mut cursor = arg_count;
-        loop {
-            // SAFETY: ELF `argv` is guaranteed to be terminated by a `NULL` slot.
-            let slot = unsafe { argv_start.add(cursor) };
-            // SAFETY: `slot` lies within the `argv` array up to its `NULL` terminator.
-            let ptr = unsafe { *slot };
-
-            if ptr.is_null() {
-                break;
-            }
-
-            cursor = cursor.wrapping_add(1);
-        }
+        // SAFETY: ELF `argv` is terminated by a `NULL` slot.
+        let cursor = unsafe { scan_null_terminated(argv_start) };
+        let arg_count = cursor.min(raw_argc);
 
         // SAFETY: `envp` begins immediately past `argv`'s `NULL` terminator.
         let envp_start = unsafe { argv_start.add(cursor.wrapping_add(1)) };
 
-        let mut env_count = 0usize;
-        loop {
-            // SAFETY: ELF `envp` is terminated by a `NULL` slot.
-            let slot = unsafe { envp_start.add(env_count) };
-            // SAFETY: `slot` lies within `envp` up to its `NULL` terminator.
-            let ptr = unsafe { *slot };
-
-            if ptr.is_null() {
-                break;
-            }
-
-            env_count = env_count.wrapping_add(1);
-        }
+        // SAFETY: ELF `envp` is terminated by a `NULL` slot.
+        let env_count = unsafe { scan_null_terminated(envp_start) };
 
         // SAFETY: `auxv` begins immediately past `envp`'s `NULL` terminator and is `usize`-aligned.
         let auxv_start = unsafe { envp_start.add(env_count.wrapping_add(1)) }.cast::<RawAuxEntry>();
@@ -250,7 +214,6 @@ impl<'a> StackArgs<'a> {
     }
 
     #[must_use]
-    #[allow(unsafe_code)]
     pub fn env(self, key: &[u8]) -> Option<&'a [u8]> {
         if key.is_empty()
             || crate::mem::find_byte(key, b'=').is_some()
@@ -259,39 +222,11 @@ impl<'a> StackArgs<'a> {
             return None;
         }
 
-        let key_len = key.len();
-        let key_ptr = key.as_ptr();
-
-        'entries: for entry in self.envp {
-            let p = entry.ptr;
-            let mut i = 0usize;
-
-            // Compare prefix up to `key_len` without computing `strlen` on non-matching values;
-            // since `key` contains no `0`, any NUL byte in `p` mismatches `kb` and stops in bounds.
-            while i < key_len {
-                // SAFETY: `i < key_len` within `key`.
-                let kp = unsafe { key_ptr.add(i) };
-                // SAFETY: `kp` is a valid byte within `key`.
-                let kb = unsafe { *kp };
-                // SAFETY: `p` is NUL-terminated and no prior byte in `0..i` was `0`.
-                let ep = unsafe { p.add(i) };
-                // SAFETY: `ep` points to an initialized byte in `entry`.
-                let eb = unsafe { *ep };
-                if eb != kb {
-                    continue 'entries;
-                }
-                i = i.wrapping_add(1);
-            }
-
-            // SAFETY: All `0..key_len` bytes were non-NUL, so `key_len` is in bounds of `p`.
-            let sep_ptr = unsafe { p.add(key_len) };
-            // SAFETY: `sep_ptr` points to an initialized byte (possibly the NUL terminator).
-            let sep = unsafe { *sep_ptr };
-            if sep == b'=' {
-                // SAFETY: `p.add(key_len + 1)` points to the NUL-terminated value string for `'a`.
-                let val_ptr = unsafe { p.add(key_len.wrapping_add(1)) };
-                // SAFETY: Valid NUL-terminated string for `'a`.
-                return Some(unsafe { cstr_bytes(val_ptr) });
+        for entry in self.envs() {
+            if let Some(rest) = entry.as_bytes().strip_prefix(key)
+                && let Some(val) = rest.strip_prefix(b"=")
+            {
+                return Some(val);
             }
         }
 
@@ -653,6 +588,27 @@ impl DoubleEndedIterator for AuxEntries<'_> {
 
 impl ExactSizeIterator for AuxEntries<'_> {}
 impl FusedIterator for AuxEntries<'_> {}
+
+/// Counts non-null pointer slots preceding the `NULL` terminator at `start`.
+///
+/// # Safety
+///
+/// `start` must be an aligned pointer to a `NULL`-terminated array of `*const u8`.
+#[inline]
+#[allow(unsafe_code)]
+const unsafe fn scan_null_terminated(start: *const *const u8) -> usize {
+    let mut count = 0usize;
+    loop {
+        // SAFETY: Caller guarantees a `NULL` terminator lies within the array.
+        let slot = unsafe { start.add(count) };
+        // SAFETY: `slot` is an aligned readable pointer slot.
+        let ptr = unsafe { *slot };
+        if ptr.is_null() {
+            return count;
+        }
+        count = count.wrapping_add(1);
+    }
+}
 
 /// Computes the slice preceding the first NUL byte using `rcore::mem::c_string_len`.
 ///

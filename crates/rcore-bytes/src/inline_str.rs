@@ -110,10 +110,8 @@ impl<const N: usize> InlineStr<N> {
     /// Returns the initialized UTF-8 bytes.
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub const fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `self.len <= N` is maintained by every mutator.
-        unsafe { core::slice::from_raw_parts(self.buf.as_ptr(), self.len) }
+        self.buf.split_at(self.len).0
     }
 
     /// Returns the string as `&str`.
@@ -130,10 +128,26 @@ impl<const N: usize> InlineStr<N> {
     #[inline]
     #[allow(unsafe_code)]
     pub const fn as_mut_str(&mut self) -> &mut str {
-        // SAFETY: `self.len <= N` and `0..self.len` is valid UTF-8.
-        let bytes = unsafe { core::slice::from_raw_parts_mut(self.buf.as_mut_ptr(), self.len) };
-        // SAFETY: Every mutation preserves UTF-8 validity.
+        let bytes = self.buf.split_at_mut(self.len).0;
+        // SAFETY: Every mutation preserves UTF-8 validity in `0..self.len`.
         unsafe { str::from_utf8_unchecked_mut(bytes) }
+    }
+
+    /// Internal helper for pushing already-ASCII byte slices without re-validating UTF-8.
+    #[inline]
+    fn try_push_ascii_bytes(&mut self, src: &[u8]) -> Result<(), CapError> {
+        invariant!(self.len <= N);
+        debug_assert!(src.is_ascii());
+        if src.len() > self.remaining() {
+            return Err(CapError);
+        }
+        let end = self.len.wrapping_add(src.len());
+        if let Some(dst) = self.buf.get_mut(self.len..end) {
+            dst.copy_from_slice(src);
+        }
+        self.len = end;
+        invariant!(self.len <= N);
+        Ok(())
     }
 
     /// All-or-nothing append of `s`. Leaves `self` untouched on [`CapError`].
@@ -222,12 +236,8 @@ impl<const N: usize> InlineStr<N> {
                 dst.copy_from_slice(pair);
             }
         }
-        tmp.get(i..).map_or(Ok(()), |digits| {
-            // SAFETY: `digits` contains only ASCII `'0'..='9'`.
-            #[allow(unsafe_code)]
-            let s = unsafe { str::from_utf8_unchecked(digits) };
-            self.try_push_str(s)
-        })
+        tmp.get(i..)
+            .map_or(Ok(()), |digits| self.try_push_ascii_bytes(digits))
     }
 
     /// Appends `v` formatted as signed base-10 ASCII digits.
@@ -260,12 +270,8 @@ impl<const N: usize> InlineStr<N> {
                 break;
             }
         }
-        tmp.get(i..).map_or(Ok(()), |digits| {
-            // SAFETY: `digits` contains only lowercase ASCII hex bytes.
-            #[allow(unsafe_code)]
-            let s = unsafe { str::from_utf8_unchecked(digits) };
-            self.try_push_str(s)
-        })
+        tmp.get(i..)
+            .map_or(Ok(()), |digits| self.try_push_ascii_bytes(digits))
     }
 
     /// Shortens the string to `new_len` bytes if `new_len` is a valid UTF-8 char boundary.

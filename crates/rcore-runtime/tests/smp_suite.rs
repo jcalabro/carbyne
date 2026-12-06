@@ -556,19 +556,14 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
 #[allow(unconditional_recursion, clippy::cast_possible_truncation)]
 fn deliberate_stack_overflow(depth: u64) -> u64 {
     let mut frame = [0u8; 4096];
-    #[allow(unsafe_code)]
-    // SAFETY: `frame` is a live 4 KiB stack array.
-    unsafe {
-        core::ptr::write_volatile(frame.as_mut_ptr(), (depth & 0xFF) as u8);
-    }
+    frame[0] = (depth & 0xFF) as u8;
+    let frame_ref = core::hint::black_box(&mut frame);
     let next = if depth < 1_000_000 {
         deliberate_stack_overflow(depth + 1)
     } else {
         0
     };
-    #[allow(unsafe_code)]
-    // SAFETY: `frame` is initialized at index 0.
-    let read_back = unsafe { core::ptr::read_volatile(frame.as_ptr()) };
+    let read_back = core::hint::black_box(frame_ref[0]);
     next.wrapping_add(u64::from(read_back))
 }
 

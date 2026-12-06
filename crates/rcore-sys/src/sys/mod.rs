@@ -16,6 +16,8 @@ pub use linux::__probe_vdso_elf;
 pub use linux::OsClockSource;
 #[cfg(all(target_os = "linux", not(miri), not(target_arch = "x86_64")))]
 pub use linux::ensure_os_page_aligned;
+#[cfg(target_os = "linux")]
+pub use linux::{CStrPtr, RawProcessSpawnSpec, spawn_execveat_pidfd};
 #[cfg(all(target_os = "linux", not(miri)))]
 pub use linux::{
     MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
@@ -24,8 +26,6 @@ pub use linux::{
     mlock_region, mmap_anonymous, mmap_shared_fd, mprotect_region, munmap_region, openat2_raw,
     setsockopt_raw, socket_raw, symlinkat_raw, unlinkat_raw,
 };
-#[cfg(target_os = "linux")]
-pub use linux::{RawProcessSpawnSpec, spawn_execveat_pidfd};
 #[cfg(target_os = "linux")]
 pub use linux::{
     block_signals, close_fd, current_pid, eventfd_create, exit, exit_group, ftruncate_fd,

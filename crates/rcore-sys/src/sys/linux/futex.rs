@@ -6,7 +6,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(not(miri))]
-use super::arch;
+use super::arch::{self, Arg};
 use crate::Errno;
 
 #[cfg(not(miri))]
@@ -209,13 +209,14 @@ fn raw_futex_wait(
             .map_or(ptr::null(), |t| ptr::from_ref(t).cast::<u8>());
         // SAFETY: `word` is a valid 4-byte aligned `AtomicU32` and `ts_ptr` is null or valid for 16B.
         let ret = unsafe {
-            arch::syscall_futex(
-                ptr::from_ref(word).cast::<u32>(),
-                op,
-                expected,
-                ts_ptr,
-                ptr::null(),
-                0,
+            arch::syscall6(
+                arch::SYS_FUTEX,
+                Arg::ptr(ptr::from_ref(word)),
+                Arg::int(op),
+                Arg::int(expected as usize),
+                Arg::ptr(ts_ptr),
+                Arg::ptr(ptr::null::<u8>()),
+                Arg::int(0),
             )
         };
         super::decode(ret).map(|_| ())
@@ -224,10 +225,6 @@ fn raw_futex_wait(
     #[cfg(miri)]
     {
         let _ = private;
-        unsafe extern "C" {
-            fn sched_yield() -> i32;
-        }
-
         let start_epoch = MIRI_FUTEX_EPOCH.load(Ordering::Relaxed);
         // Use `Ordering::Relaxed` so Miri's C++20 weak-memory checker flags any missing fences in callers.
         if word.load(Ordering::Relaxed) != expected {
@@ -238,8 +235,7 @@ fn raw_futex_wait(
                 return Err(Errno::ETIMEDOUT);
             }
             for _ in 0..4 {
-                // SAFETY: Cooperative yield into Miri's thread scheduler.
-                let _ = unsafe { sched_yield() };
+                super::clone::miri_yield_thread();
                 if word.load(Ordering::Relaxed) != expected
                     || MIRI_FUTEX_EPOCH.load(Ordering::Relaxed) != start_epoch
                 {
@@ -251,8 +247,7 @@ fn raw_futex_wait(
         while word.load(Ordering::Relaxed) == expected
             && MIRI_FUTEX_EPOCH.load(Ordering::Relaxed) == start_epoch
         {
-            // SAFETY: Cooperative yield into Miri's thread scheduler.
-            let _ = unsafe { sched_yield() };
+            super::clone::miri_yield_thread();
         }
         Ok(())
     }
@@ -264,13 +259,14 @@ fn raw_futex_wake(word: &AtomicU32, count: u32) -> Result<usize, Errno> {
     {
         // SAFETY: `word` is a valid 4-byte aligned `AtomicU32`.
         let ret = unsafe {
-            arch::syscall_futex(
-                ptr::from_ref(word).cast::<u32>(),
-                FUTEX_WAKE_PRIVATE,
-                count,
-                ptr::null(),
-                ptr::null(),
-                0,
+            arch::syscall6(
+                arch::SYS_FUTEX,
+                Arg::ptr(ptr::from_ref(word)),
+                Arg::int(FUTEX_WAKE_PRIVATE),
+                Arg::int(count as usize),
+                Arg::ptr(ptr::null::<u8>()),
+                Arg::ptr(ptr::null::<u8>()),
+                Arg::int(0),
             )
         };
         super::decode(ret)
@@ -319,12 +315,13 @@ pub fn futex_waitv_nanos(
         // Note: `futex_waitv` reads `uaddr` integers from `waiters`, so callers keep the referenced
         // `FutexWord`s alive across this call.
         let ret = unsafe {
-            arch::syscall_futex_waitv(
-                waiters.as_ptr().cast::<u8>(),
-                waiters.len(),
-                0,
-                ts_ptr,
-                clock_id,
+            arch::syscall5(
+                arch::SYS_FUTEX_WAITV,
+                Arg::ptr(waiters.as_ptr()),
+                Arg::int(waiters.len()),
+                Arg::int(0),
+                Arg::ptr(ts_ptr),
+                Arg::int(clock_id),
             )
         };
         super::decode(ret)

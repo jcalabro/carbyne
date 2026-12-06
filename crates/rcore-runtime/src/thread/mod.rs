@@ -178,16 +178,55 @@ struct StackCommon {
     drop_unharvested_fn: unsafe fn(*mut Self),
 }
 
+/// Single-slot cross-thread transfer cell synchronized externally by `clone3` / `futex` atomics.
+#[repr(transparent)]
+struct TransferCell<T>(UnsafeCell<MaybeUninit<T>>);
+
+impl<T> TransferCell<T> {
+    const fn uninit() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::uninit()))
+    }
+
+    const fn new(val: T) -> Self {
+        Self(UnsafeCell::new(MaybeUninit::new(val)))
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    const unsafe fn write(&self, val: T) {
+        // SAFETY: Caller guarantees exclusive uninitialized access.
+        unsafe {
+            ptr::write(self.0.get(), MaybeUninit::new(val));
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    const unsafe fn take(&self) -> T {
+        // SAFETY: Caller guarantees exclusive ownership of an initialized `T` read once.
+        unsafe { ptr::read(self.0.get().cast::<T>()) }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    unsafe fn drop_in_place(&self) {
+        // SAFETY: Caller guarantees exclusive ownership of an initialized `T` dropped once.
+        unsafe {
+            ptr::drop_in_place(self.0.get().cast::<T>());
+        }
+    }
+}
+
 #[repr(C)]
 struct ThreadOutputFrame<T> {
     common: StackCommon,
-    output: UnsafeCell<MaybeUninit<T>>,
+    output: TransferCell<T>,
 }
 
 #[repr(C)]
 struct ThreadControl<T, F> {
     frame: ThreadOutputFrame<T>,
-    func: UnsafeCell<MaybeUninit<F>>,
+    func: TransferCell<F>,
 }
 
 #[allow(unsafe_code)]
@@ -199,12 +238,9 @@ unsafe fn drop_unharvested_impl<T>(common_ptr: *mut StackCommon) {
         return;
     }
     if frame.common.state.load(Ordering::Acquire) == STATE_FINISHED_OK {
-        let out_ptr = frame.output.get();
-        // SAFETY: `out_ptr` points to `MaybeUninit<T>` inside `frame`.
-        let out_mut = unsafe { &mut *out_ptr };
         // SAFETY: Child initialized `output` before storing `STATE_FINISHED_OK` with `Release`.
         unsafe {
-            out_mut.assume_init_drop();
+            frame.output.drop_in_place();
         }
     }
 }
@@ -220,10 +256,8 @@ where
     let ctrl = unsafe { &*ctrl_ptr };
 
     // Take `func` onto this thread's own stack immediately so `f` drops even if affinity fails.
-    // SAFETY: `ctrl.func` holds `MaybeUninit<F>` written by parent.
-    let func_uninit = unsafe { ptr::read(ctrl.func.get()) };
-    // SAFETY: Parent initialized `func` prior to `clone3` / `pthread_create`.
-    let func = unsafe { func_uninit.assume_init() };
+    // SAFETY: Parent initialized `func` prior to `clone3` / Miri thread spawn.
+    let func = unsafe { ctrl.func.take() };
 
     if ctrl.frame.common.has_affinity
         && let Err(err) = set_thread_affinity(&ctrl.frame.common.affinity)
@@ -245,7 +279,7 @@ where
     let out = func();
     // SAFETY: Exclusive write to `output` before `Release` store to `common.state`.
     unsafe {
-        ptr::write(ctrl.frame.output.get(), MaybeUninit::new(out));
+        ctrl.frame.output.write(out);
     }
     ctrl.frame
         .common
@@ -290,24 +324,17 @@ unsafe fn join_os_thread(common_ptr: *mut StackCommon) {
 
     #[cfg(miri)]
     {
-        unsafe extern "Rust" {
-            fn miri_thread_join(id: usize) -> bool;
-        }
-        unsafe extern "C" {
-            fn sched_yield() -> i32;
-        }
         if !common.joined.swap(true, Ordering::AcqRel) {
             let encoded = common.miri_thread_id.load(Ordering::Acquire);
             if encoded != 0 {
                 let native = encoded - 1;
-                // SAFETY: Single winner joins the live Miri thread created by `miri_thread_spawn`.
-                let _ = unsafe { miri_thread_join(native) };
+                // SAFETY: Single winner joins the live Miri thread created by `miri_spawn_thread`.
+                let _ = unsafe { rcore_sys::sys::clone::miri_join_thread(native) };
             }
             common.miri_join_done.store(true, Ordering::Release);
         } else {
             while !common.miri_join_done.load(Ordering::Acquire) {
-                // SAFETY: Cooperative yield while sibling caller finishes `miri_thread_join`.
-                let _ = unsafe { sched_yield() };
+                rcore_sys::sys::clone::miri_yield_thread();
             }
         }
     }
@@ -334,10 +361,8 @@ unsafe fn harvest_result<T>(common_ptr: *mut StackCommon) -> Result<T, ThreadErr
     if already_harvested || st != STATE_FINISHED_OK {
         return Err(ThreadError::Spawn(Errno::EINVAL));
     }
-    // SAFETY: `frame.output` holds `MaybeUninit<T>`.
-    let out_uninit = unsafe { ptr::read(frame.output.get()) };
     // SAFETY: Single winner of `harvested.swap(true)` when `st == STATE_FINISHED_OK`.
-    let val = unsafe { out_uninit.assume_init() };
+    let val = unsafe { frame.output.take() };
     Ok(val)
 }
 
@@ -386,12 +411,8 @@ where
 
     let ctrl_offset = ctrl_addr - base_addr;
     // SAFETY: `ctrl_offset + ctrl_size <= usable_len` and `ctrl_addr` is aligned to `ctrl_align`.
-    let ctrl_ptr = unsafe {
-        usable_base
-            .as_ptr()
-            .add(ctrl_offset)
-            .cast::<ThreadControl<T, F>>()
-    };
+    let ctrl_nn = unsafe { usable_base.add(ctrl_offset) }.cast::<ThreadControl<T, F>>();
+    let ctrl_ptr = ctrl_nn.as_ptr();
 
     let (has_aff, aff_mask) = config
         .affinity
@@ -420,35 +441,33 @@ where
                         next_drained: AtomicPtr::new(ptr::null_mut()),
                         drop_unharvested_fn: drop_unharvested_impl::<T>,
                     },
-                    output: UnsafeCell::new(MaybeUninit::uninit()),
+                    output: TransferCell::uninit(),
                 },
-                func: UnsafeCell::new(MaybeUninit::new(f)),
+                func: TransferCell::new(f),
             },
         );
     }
 
+    // SAFETY: `ctrl_ptr` was just initialized above.
+    let ctrl = unsafe { &*ctrl_ptr };
+    let common_nn = ctrl_nn.cast::<StackCommon>();
+
     #[cfg(not(miri))]
     {
-        // SAFETY: `ctrl_ptr` was just initialized above.
-        let tid_ref = unsafe { &(*ctrl_ptr).frame.common.tid_futex };
-        // SAFETY: `tid_ref` is initialized and `[usable_base..+stack_len]` is disjoint from `ctrl_ptr`.
+        // SAFETY: `tid_futex` is initialized and `[usable_base..+stack_len]` is disjoint from `ctrl_ptr`.
         let spawn_res = unsafe {
             rcore_sys::sys::clone::spawn_clone3_thread(
                 usable_base,
                 stack_len,
-                tid_ref,
+                &ctrl.frame.common.tid_futex,
                 raw_clone3_entry::<T, F>,
                 ctrl_ptr.cast::<u8>(),
             )
         };
         if let Err(err) = spawn_res {
             // Recover `f` intact so the caller never loses resources on `EAGAIN` / `ENOMEM`.
-            // SAFETY: `ctrl_ptr` is valid and no child thread started.
-            let func_cell = unsafe { (*ctrl_ptr).func.get() };
-            // SAFETY: Reads `MaybeUninit<F>` written above.
-            let func_uninit = unsafe { ptr::read(func_cell) };
-            // SAFETY: `func` was initialized above and never consumed.
-            let recovered_f = unsafe { func_uninit.assume_init() };
+            // SAFETY: No child thread started, so `ctrl.func` holds initialized `f`.
+            let recovered_f = unsafe { ctrl.func.take() };
             return Err((ThreadError::Spawn(err), recovered_f));
         }
     }
@@ -456,18 +475,16 @@ where
     #[cfg(miri)]
     {
         let _ = stack_len;
-        unsafe extern "Rust" {
-            fn miri_thread_spawn(f: extern "Rust" fn(*mut u8), arg: *mut u8) -> usize;
-        }
-        // SAFETY: Spawns a concurrent Miri thread executing `raw_miri_entry::<T, F>` with zero `libc`.
-        let native_id = unsafe { miri_thread_spawn(raw_miri_entry::<T, F>, ctrl_ptr.cast::<u8>()) };
-        // SAFETY: `ctrl_ptr` is valid; `miri_thread_join` reads `miri_thread_id` via `Acquire`.
-        let id_cell = unsafe { &(*ctrl_ptr).frame.common.miri_thread_id };
-        id_cell.store(native_id.wrapping_add(1), Ordering::Release);
+        // SAFETY: Spawns a concurrent Miri thread executing `raw_miri_entry::<T, F>`.
+        let native_id = unsafe {
+            rcore_sys::sys::clone::miri_spawn_thread(raw_miri_entry::<T, F>, ctrl_ptr.cast::<u8>())
+        };
+        ctrl.frame
+            .common
+            .miri_thread_id
+            .store(native_id.wrapping_add(1), Ordering::Release);
     }
 
-    // SAFETY: `ctrl_ptr` is non-null and `common` is its `#[repr(C)]` first field.
-    let common_nn = unsafe { NonNull::new_unchecked(ctrl_ptr.cast::<StackCommon>()) };
     Ok(common_nn)
 }
 
@@ -584,16 +601,14 @@ impl Drop for ScopeDropGuard<'_> {
             }
             while !cur.is_null() {
                 // SAFETY: `cur` lives inside a `&'scope mut ThreadStack` that outlives `ScopeDropGuard`.
-                let next = unsafe { (*cur).next_scoped.load(Ordering::Relaxed) };
+                let cur_ref = unsafe { &*cur };
+                let next = cur_ref.next_scoped.load(Ordering::Relaxed);
                 // SAFETY: Waits until kernel `CLONE_CHILD_CLEARTID` (`0`) without touching `output`
                 // yet (a sibling scoped thread might still be harvesting `cur` via `ScopeJoinHandle`).
                 unsafe {
                     join_os_thread(cur);
                 }
-                // SAFETY: `next_drained` is mutated exclusively on this thread inside `ScopeDropGuard::drop`.
-                unsafe {
-                    (*cur).next_drained.store(all_joined, Ordering::Relaxed);
-                }
+                cur_ref.next_drained.store(all_joined, Ordering::Relaxed);
                 all_joined = cur;
                 cur = next;
             }
@@ -604,9 +619,9 @@ impl Drop for ScopeDropGuard<'_> {
         let mut node = all_joined;
         while !node.is_null() {
             // SAFETY: `node` remains valid until `'scope` ends after `ScopeDropGuard::drop`.
-            let next = unsafe { (*node).next_drained.load(Ordering::Relaxed) };
-            // SAFETY: Valid function pointer initialized in `spawn_into_stack_raw`.
-            let drop_fn = unsafe { (*node).drop_unharvested_fn };
+            let node_ref = unsafe { &*node };
+            let next = node_ref.next_drained.load(Ordering::Relaxed);
+            let drop_fn = node_ref.drop_unharvested_fn;
             // SAFETY: Single-winner `harvested.swap(true, AcqRel)` drops unharvested `T` at most once.
             unsafe {
                 drop_fn(node);

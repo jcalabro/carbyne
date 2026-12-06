@@ -1,13 +1,14 @@
+#![forbid(unsafe_code)]
+
 //! Single-shard 5-stage deterministic Linux `io_uring` reactor driving [`ShardExecutor`],
 //! calibrated [`DiskIoScheduler`], and [`LinuxUring`].
 
 use core::fmt;
 use core::future::Future;
 
-use crate::sync::smp::{SleepDecision, SmpReactorBinding};
+use crate::sync::smp::{SleepDecision, SmpReactorHooks};
 use crate::uring::{
-    BufRegMode, KernelCapMask, LinuxUring, ProvidedBufGroup, RemoteWakeHandle, UringConfig,
-    UringTier,
+    BufRegMode, KernelCapMask, LinuxUring, ProvidedBufGroup, UringConfig, UringTier,
 };
 use rcore_alloc::Arena;
 use rcore_collections::FullError;
@@ -62,17 +63,6 @@ impl UringReactorConfig {
     }
 }
 
-#[allow(unsafe_code)]
-fn remote_wake_uring_trampoline(ctx: *const ()) {
-    if ctx.is_null() {
-        return;
-    }
-    // SAFETY: `ctx` points to `&'a RemoteWakeHandle` (`Sync`, containing only `AtomicI32` fields)
-    // carved in `Arena<'a>`; never aliases `&mut LinuxUring<'a>`.
-    let handle = unsafe { &*ctx.cast::<RemoteWakeHandle>() };
-    let _ = handle.wake();
-}
-
 /// Complete single-shard Linux `io_uring` reactor executing the 5-stage deterministic tick loop.
 pub struct UringReactor<'a> {
     executor: ShardExecutor<'a>,
@@ -84,7 +74,7 @@ pub struct UringReactor<'a> {
     max_reap_per_tick: usize,
     synced_groups: u8,
     pending_orphan_closes: u32,
-    smp_binding: Option<SmpReactorBinding>,
+    smp_binding: Option<&'a dyn SmpReactorHooks>,
     foreign_pool: Option<&'a IoPool<'a>>,
 }
 
@@ -119,8 +109,10 @@ impl<'a> UringReactor<'a> {
         // Probe and construct `LinuxUring` FIRST so `ENOSYS` fails cleanly before registering globals.
         let ring_val = LinuxUring::new_in(arena, cfg.uring)?;
         let ring = arena.alloc_val(ring_val)?;
+        let wake_handle = ring.remote_wake_handle();
 
-        let executor = match ShardExecutor::new_in(arena, cfg.shard) {
+        let executor = match ShardExecutor::new_in_with_notify(arena, cfg.shard, Some(wake_handle))
+        {
             Ok(ex) => ex,
             Err(err) => {
                 ring.shutdown_ring();
@@ -153,9 +145,6 @@ impl<'a> UringReactor<'a> {
                 return Err(RuntimeError::Alloc(err));
             }
         };
-
-        let wake_ptr = core::ptr::from_ref(ring.remote_wake_handle()).cast::<()>();
-        executor.set_remote_wake_notify(remote_wake_uring_trampoline, wake_ptr);
 
         Ok(Self {
             executor,
@@ -248,15 +237,16 @@ impl<'a> UringReactor<'a> {
         Ok(mode)
     }
 
-    /// Binds a cross-shard [`SmpReactorBinding`] so Stage 2 drains inbound SPSC notifications,
-    /// Stage 4 batch-commits outbound SPSC rings + `MSG_RING` wakeups, and Stage 5 runs the
-    /// `SeqCst` Dekker sleep check.
+    /// Binds a cross-shard [`SmpReactorHooks`] implementation so Stage 2 drains inbound SPSC
+    /// notifications, Stage 4 batch-commits outbound SPSC rings + `MSG_RING` wakeups, and Stage 5
+    /// runs the `SeqCst` Dekker sleep check.
     #[inline]
-    pub const fn bind_smp(&mut self, binding: SmpReactorBinding) {
+    pub fn bind_smp(&mut self, binding: &'a dyn SmpReactorHooks) {
+        binding.attach();
         self.smp_binding = Some(binding);
     }
 
-    /// Unbinds any attached [`SmpReactorBinding`] prior to shutdown teardown.
+    /// Unbinds any attached [`SmpReactorHooks`] prior to shutdown teardown.
     #[inline]
     pub fn unbind_smp(&mut self) {
         if let Some(smp) = self.smp_binding.take() {
@@ -287,8 +277,7 @@ impl<'a> UringReactor<'a> {
             && self.ring.pending_sqes() == 0
             && !self
                 .smp_binding
-                .as_ref()
-                .is_some_and(SmpReactorBinding::has_pending_work)
+                .is_some_and(SmpReactorHooks::has_pending_work)
     }
 
     /// Executes one full 5-stage deterministic reactor tick.
@@ -641,8 +630,7 @@ impl<'a> UringReactor<'a> {
             || self.ring.has_pending_cqes_or_overflow()
             || self
                 .smp_binding
-                .as_ref()
-                .is_some_and(SmpReactorBinding::has_pending_work);
+                .is_some_and(SmpReactorHooks::has_pending_work);
 
         if !allow_block || has_local_work {
             if self.ring.needs_kernel_enter() {

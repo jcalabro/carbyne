@@ -1,7 +1,7 @@
 //! Hardware `N × N` lock-free batched SPSC [`SmpMesh`] with `128 B` cache-line-pair isolation
 //! and `SeqCst` Dekker `AWAKE` / `SLEEPING` cross-shard wakeups (`IORING_OP_MSG_RING` / `eventfd` / `futex`).
 
-use core::cell::{Cell, UnsafeCell};
+use core::cell::{Cell, RefCell, UnsafeCell};
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -15,7 +15,7 @@ use core::task::{Context, Poll};
 use crate::uring::{LinuxUring, RemoteWakeHandle};
 use crate::{ShardCtx, WaitReason};
 use rcore_alloc::{Align, AllocError, Arena};
-use rcore_collections::{FullError, SlotKey, SlotMap};
+use rcore_collections::{FixedVec, FullError, SlotKey, SlotMap};
 use rcore_io::{ForeignIoBuf, ShardId};
 use rcore_sys::Errno;
 #[cfg(target_os = "linux")]
@@ -197,6 +197,33 @@ impl WaiterQueue {
     }
 }
 
+#[inline]
+fn with_waiter_queue<R>(cell: &Cell<WaiterQueue>, f: impl FnOnce(&mut WaiterQueue) -> R) -> R {
+    let mut q = cell.get();
+    let out = f(&mut q);
+    cell.set(q);
+    out
+}
+
+#[inline]
+fn wake_all_in_cell(cell: &Cell<WaiterQueue>, pool: &mut SlotMap<'_, WaiterNode>) -> usize {
+    let mut q = cell.replace(WaiterQueue::new());
+    q.wake_all(pool)
+}
+
+#[inline]
+fn clear_all_in_cell(cell: &Cell<WaiterQueue>, pool: &mut SlotMap<'_, WaiterNode>) {
+    let mut q = cell.replace(WaiterQueue::new());
+    q.clear_all(pool);
+}
+
+#[inline]
+fn write_copy_span<M: Copy>(dst: &mut [MaybeUninit<M>], src: &[M]) {
+    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+        let _ = d.write(v);
+    }
+}
+
 /// Producer state for one unidirectional `(src -> dst)` SPSC ring (`256 B` total):
 /// - Bytes `0..128`: `tail_published` (shared cross-core line read by Consumer).
 /// - Bytes `128..256`: `local_tail`, `committed_tail`, `cached_head`, `busy`, `send_waiters` (100% private to Producer L1!).
@@ -204,11 +231,11 @@ impl WaiterQueue {
 struct ProducerLine {
     tail_published: AtomicU32,
     _pad_shared: [u8; 124],
-    local_tail: UnsafeCell<u32>,
-    committed_tail: UnsafeCell<u32>,
-    cached_head: UnsafeCell<u32>,
-    busy: UnsafeCell<Cell<bool>>,
-    send_waiters: UnsafeCell<WaiterQueue>,
+    local_tail: Cell<u32>,
+    committed_tail: Cell<u32>,
+    cached_head: Cell<u32>,
+    busy: Cell<bool>,
+    send_waiters: Cell<WaiterQueue>,
 }
 
 /// Consumer state for one unidirectional `(src -> dst)` SPSC ring (`256 B` total):
@@ -219,10 +246,10 @@ struct ConsumerLine {
     head_published: AtomicU32,
     sender_waiting: AtomicBool,
     _pad_shared: [u8; 123],
-    local_head: UnsafeCell<u32>,
-    cached_tail: UnsafeCell<u32>,
-    busy: UnsafeCell<Cell<bool>>,
-    recv_waiters: UnsafeCell<WaiterQueue>,
+    local_head: Cell<u32>,
+    cached_tail: Cell<u32>,
+    busy: Cell<bool>,
+    recv_waiters: Cell<WaiterQueue>,
 }
 
 /// `128 B`-isolated per-shard inbound notification block (bytes `0..128` shared across cores;
@@ -240,10 +267,10 @@ struct ShardNode<'a> {
     remote_wake: AtomicPtr<RemoteWakeHandle>,
     wakeups_received: AtomicU64,
     _pad_shared: [u8; 80],
-    dirty_outbound: UnsafeCell<u64>,
-    rr_cursor: UnsafeCell<u16>,
-    any_recv_waiters: UnsafeCell<WaiterQueue>,
-    waiter_pool: UnsafeCell<SlotMap<'a, WaiterNode>>,
+    dirty_outbound: Cell<u64>,
+    rr_cursor: Cell<u16>,
+    any_recv_waiters: Cell<WaiterQueue>,
+    waiter_pool: RefCell<SlotMap<'a, WaiterNode>>,
 }
 
 const _: () = {
@@ -376,12 +403,140 @@ impl<M> SmpMesh<'_, M> {
         let cell_ptr = unsafe { ring_base.add((ring_pos & self.ring_mask) as usize) };
         UnsafeCell::raw_get(cell_ptr)
     }
+
+    /// # Safety
+    /// Caller must hold exclusive producer ownership of slots `[start .. start + len)` in `chan_idx`,
+    /// with `start + len <= self.ring_cap`.
+    #[inline]
+    #[allow(unsafe_code, clippy::mut_from_ref)]
+    const unsafe fn ring_span_mut(
+        &self,
+        chan_idx: usize,
+        start: usize,
+        len: usize,
+    ) -> &mut [MaybeUninit<M>] {
+        // SAFETY: Caller guarantees `start + len <= ring_cap`.
+        let ptr = UnsafeCell::raw_get(unsafe { self.chan_ring_base(chan_idx).add(start) });
+        // SAFETY: Exclusive producer span within the ring slab.
+        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership of slots `[start .. start + len)` in `chan_idx`,
+    /// with `start + len <= self.ring_cap`.
+    #[inline]
+    #[allow(unsafe_code)]
+    const unsafe fn ring_span_ref(
+        &self,
+        chan_idx: usize,
+        start: usize,
+        len: usize,
+    ) -> &[MaybeUninit<M>] {
+        // SAFETY: Caller guarantees `start + len <= ring_cap`.
+        let ptr =
+            UnsafeCell::raw_get(unsafe { self.chan_ring_base(chan_idx).add(start) }).cast_const();
+        // SAFETY: Exclusive consumer span within the ring slab.
+        unsafe { core::slice::from_raw_parts(ptr, len) }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership of initialized `Copy` slots `[start .. start + len)`.
+    #[inline]
+    #[allow(unsafe_code)]
+    const unsafe fn ring_span_init(&self, chan_idx: usize, start: usize, len: usize) -> &[M] {
+        // SAFETY: Caller guarantees `start + len <= ring_cap`.
+        let ptr = UnsafeCell::raw_get(unsafe { self.chan_ring_base(chan_idx).add(start) })
+            .cast::<M>()
+            .cast_const();
+        // SAFETY: Exclusive consumer span of initialized `M` elements.
+        unsafe { core::slice::from_raw_parts(ptr, len) }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive producer ownership of `items.len()` slots starting at `start` (mod `ring_cap`).
+    #[inline]
+    #[allow(unsafe_code)]
+    unsafe fn write_ring_copy_spans(&self, chan_idx: usize, start: usize, items: &[M])
+    where
+        M: Copy,
+    {
+        let cap = self.ring_cap as usize;
+        let first = items.len().min(cap - start);
+        let (src0, src1) = items.split_at(first);
+        // SAFETY: `[start .. start + first)` is producer-owned within `[0..cap]`.
+        let dst0 = unsafe { self.ring_span_mut(chan_idx, start, first) };
+        write_copy_span(dst0, src0);
+        if !src1.is_empty() {
+            // SAFETY: `[0 .. src1.len())` is producer-owned wraparound span within `[0..cap]`.
+            let dst1 = unsafe { self.ring_span_mut(chan_idx, 0, src1.len()) };
+            write_copy_span(dst1, src1);
+        }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership of `dst.len()` initialized slots starting at `start`.
+    #[inline]
+    #[allow(unsafe_code)]
+    unsafe fn move_ring_spans_to_uninit(
+        &self,
+        chan_idx: usize,
+        start: usize,
+        dst: &mut [MaybeUninit<M>],
+    ) {
+        let cap = self.ring_cap as usize;
+        let first = dst.len().min(cap - start);
+        let (dst0, dst1) = dst.split_at_mut(first);
+        // SAFETY: `[start .. start + first)` holds initialized consumer-owned slots.
+        let src0 = unsafe { self.ring_span_ref(chan_idx, start, first) };
+        for (d, s) in dst0.iter_mut().zip(src0.iter()) {
+            // SAFETY: Slot was initialized by producer and is read once.
+            let _ = d.write(unsafe { s.assume_init_read() });
+        }
+        if !dst1.is_empty() {
+            // SAFETY: `[0 .. dst1.len())` holds initialized wraparound consumer-owned slots.
+            let src1 = unsafe { self.ring_span_ref(chan_idx, 0, dst1.len()) };
+            for (d, s) in dst1.iter_mut().zip(src1.iter()) {
+                // SAFETY: Slot was initialized by producer and is read once.
+                let _ = d.write(unsafe { s.assume_init_read() });
+            }
+        }
+    }
+
+    /// # Safety
+    /// Caller must hold exclusive consumer ownership of `count` initialized slots starting at `start`.
+    #[inline]
+    #[allow(unsafe_code)]
+    unsafe fn drain_ring_spans<F: FnMut(M)>(
+        &self,
+        chan_idx: usize,
+        start: usize,
+        count: usize,
+        f: &mut F,
+    ) {
+        let cap = self.ring_cap as usize;
+        let first = count.min(cap - start);
+        let second = count - first;
+        // SAFETY: `[start .. start + first)` holds initialized consumer-owned slots.
+        let src0 = unsafe { self.ring_span_ref(chan_idx, start, first) };
+        for s in src0 {
+            // SAFETY: Slot was initialized by producer and is moved out once.
+            f(unsafe { s.assume_init_read() });
+        }
+        if second > 0 {
+            // SAFETY: `[0 .. second)` holds initialized wraparound consumer-owned slots.
+            let src1 = unsafe { self.ring_span_ref(chan_idx, 0, second) };
+            for s in src1 {
+                // SAFETY: Slot was initialized by producer and is moved out once.
+                f(unsafe { s.assume_init_read() });
+            }
+        }
+    }
 }
 
 impl<'a, M: Send + 'a> SmpMesh<'a, M> {
     /// Carves an `N × N` SPSC mesh from `arena` (`1 <= num_shards <= 64`, `ring_capacity` rounded
     /// up to a power of two `>= 2`). Leaves `arena` untouched on allocation failure.
-    #[allow(unsafe_code, clippy::cast_possible_truncation, clippy::too_many_lines)]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     pub fn new_in(
         arena: &mut Arena<'a>,
         num_shards: u16,
@@ -423,10 +578,10 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
             let mut probe = arena.checkpoint();
             let _ = probe.alloc_uninit::<ProducerLine>(chan_count)?;
             let _ = probe.alloc_uninit::<ConsumerLine>(chan_count)?;
+            let _ = probe.alloc_uninit::<ShardNode<'a>>(n)?;
             for _ in 0..n {
                 let _ = SlotMap::<WaiterNode>::new_in(&mut probe, SHARD_WAITER_CAPACITY)?;
             }
-            let _ = probe.alloc_uninit::<ShardNode<'a>>(n)?;
             let _ = probe.alloc_uninit::<AtomicBool>(1)?;
             if total_slot_bytes > 0 {
                 let _ = probe.split_raw(total_slot_bytes, slot_align)?;
@@ -436,26 +591,26 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         let producers = arena.alloc_with(chan_count, |_| ProducerLine {
             tail_published: AtomicU32::new(0),
             _pad_shared: [0u8; 124],
-            local_tail: UnsafeCell::new(0),
-            committed_tail: UnsafeCell::new(0),
-            cached_head: UnsafeCell::new(0),
-            busy: UnsafeCell::new(Cell::new(false)),
-            send_waiters: UnsafeCell::new(WaiterQueue::new()),
+            local_tail: Cell::new(0),
+            committed_tail: Cell::new(0),
+            cached_head: Cell::new(0),
+            busy: Cell::new(false),
+            send_waiters: Cell::new(WaiterQueue::new()),
         })?;
         let consumers = arena.alloc_with(chan_count, |_| ConsumerLine {
             head_published: AtomicU32::new(0),
             sender_waiting: AtomicBool::new(false),
             _pad_shared: [0u8; 123],
-            local_head: UnsafeCell::new(0),
-            cached_tail: UnsafeCell::new(0),
-            busy: UnsafeCell::new(Cell::new(false)),
-            recv_waiters: UnsafeCell::new(WaiterQueue::new()),
+            local_head: Cell::new(0),
+            cached_tail: Cell::new(0),
+            busy: Cell::new(false),
+            recv_waiters: Cell::new(WaiterQueue::new()),
         })?;
 
-        let shards_uninit = arena.alloc_uninit::<ShardNode<'a>>(n)?;
-        for slot in shards_uninit.iter_mut() {
+        let mut shards_vec = FixedVec::<ShardNode<'a>>::new_in(arena, n)?;
+        for _ in 0..n {
             let wpool = SlotMap::new_in(arena, SHARD_WAITER_CAPACITY)?;
-            let _ = slot.write(ShardNode {
+            let _ = shards_vec.try_push(ShardNode {
                 pending_senders_mask: AtomicU64::new(0),
                 space_freed_mask: AtomicU64::new(0),
                 sleep_state: FutexWord::new(STATE_AWAKE),
@@ -466,15 +621,13 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
                 remote_wake: AtomicPtr::new(ptr::null_mut()),
                 wakeups_received: AtomicU64::new(0),
                 _pad_shared: [0u8; 80],
-                dirty_outbound: UnsafeCell::new(0),
-                rr_cursor: UnsafeCell::new(0),
-                any_recv_waiters: UnsafeCell::new(WaiterQueue::new()),
-                waiter_pool: UnsafeCell::new(wpool),
+                dirty_outbound: Cell::new(0),
+                rr_cursor: Cell::new(0),
+                any_recv_waiters: Cell::new(WaiterQueue::new()),
+                waiter_pool: RefCell::new(wpool),
             });
         }
-        let shards_ptr = shards_uninit.as_ptr().cast::<ShardNode<'a>>();
-        // SAFETY: All `n` elements of `shards_uninit` were initialized above.
-        let shards = unsafe { core::slice::from_raw_parts(shards_ptr, n) };
+        let shards: &'a [ShardNode<'a>] = shards_vec.into_slice();
 
         let shutdown_flag = arena.alloc_val(AtomicBool::new(false))?;
 
@@ -482,8 +635,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
             NonNull::dangling()
         } else {
             let (raw_slab, _) = arena.split_raw(total_slot_bytes, slot_align)?;
-            // SAFETY: `raw_slab.as_mut_ptr()` is non-null and aligned to `slot_align`.
-            unsafe { NonNull::new_unchecked(raw_slab.as_mut_ptr().cast::<u8>()) }
+            NonNull::from(raw_slab).cast::<u8>()
         };
 
         Ok(Self {
@@ -637,17 +789,13 @@ impl<M> Drop for SmpMesh<'_, M> {
             else {
                 continue;
             };
-            // SAFETY: `&mut self` guarantees exclusive access across the entire mesh at teardown.
-            let tail = unsafe { *prod.local_tail.get() };
-            // SAFETY: Exclusive access at teardown.
-            let mut head = unsafe { *cons.local_head.get() };
+            let tail = prod.local_tail.get();
+            let mut head = cons.local_head.get();
             while head != tail {
                 let slot_p = self.slot_ptr(c_idx, head);
-                // SAFETY: `slot_p` is valid within `slots_base`.
-                let slot_mut = unsafe { &mut *slot_p };
-                // SAFETY: `[local_head .. local_tail)` holds initialized unread `M` values.
+                // SAFETY: `slot_p` is valid and `[local_head .. local_tail)` holds initialized `M`.
                 unsafe {
-                    slot_mut.assume_init_drop();
+                    ptr::drop_in_place(slot_p.cast::<M>());
                 }
                 head = head.wrapping_add(1);
             }
@@ -675,7 +823,6 @@ impl<M> fmt::Debug for SmpEndpoint<'_, '_, M> {
 }
 
 impl<M> Drop for SmpEndpoint<'_, '_, M> {
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
         if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
             node.auto_flush_bound.store(false, Ordering::Release);
@@ -683,26 +830,19 @@ impl<M> Drop for SmpEndpoint<'_, '_, M> {
             #[cfg(target_os = "linux")]
             node.remote_wake.store(ptr::null_mut(), Ordering::Release);
             node.sleep_state.store(STATE_AWAKE, Ordering::Release);
-            // Clear any shard-local waiter references before releasing `claimed`.
-            // SAFETY: Exclusive ownership of `self.shard` prior to `claimed.store(false, Release)`.
-            let wpool = unsafe { &mut *node.waiter_pool.get() };
-            // SAFETY: Exclusive ownership on `self.shard`.
-            let any_w = unsafe { &mut *node.any_recv_waiters.get() };
-            any_w.clear_all(wpool);
+            let mut wpool = node.waiter_pool.borrow_mut();
+            clear_all_in_cell(&node.any_recv_waiters, &mut wpool);
             let n = self.mesh.num_shards as usize;
             let me = self.shard.as_usize();
             for peer in 0..n {
                 if let Some(prod) = self.mesh.producers.get(me * n + peer) {
-                    // SAFETY: Exclusive producer ownership for `me`.
-                    let sw = unsafe { &mut *prod.send_waiters.get() };
-                    sw.clear_all(wpool);
+                    clear_all_in_cell(&prod.send_waiters, &mut wpool);
                 }
                 if let Some(cons) = self.mesh.consumers.get(peer * n + me) {
-                    // SAFETY: Exclusive consumer ownership for `me`.
-                    let rw = unsafe { &mut *cons.recv_waiters.get() };
-                    rw.clear_all(wpool);
+                    clear_all_in_cell(&cons.recv_waiters, &mut wpool);
                 }
             }
+            drop(wpool);
             node.claimed.store(false, Ordering::Release);
         }
     }
@@ -733,16 +873,10 @@ impl<'mesh, 'a, M: Send + 'a> SmpEndpoint<'mesh, 'a, M> {
         }
     }
 
-    /// Registers this shard's `LinuxUring` descriptor and `Sync` `RemoteWakeHandle` so sleeping
-    /// wakeups use zero-SQE `IORING_OP_MSG_RING` (or `eventfd` on Tier 3).
-    ///
-    /// # Safety
-    ///
-    /// `remote_wake` must remain valid until [`Self::unbind_uring_wakeup`] or
-    /// [`SmpMesh::disable_all_kernel_wakeups`] is called prior to dropping the shard's `Arena`.
+    /// Registers this shard's `LinuxUring` descriptor and `Sync` `RemoteWakeHandle` (living for
+    /// `'a`, matching the mesh arena) so sleeping wakeups use `IORING_OP_MSG_RING` or `eventfd`.
     #[cfg(target_os = "linux")]
-    #[allow(unsafe_code)]
-    pub unsafe fn bind_uring_wakeup(&self, ring_fd: Fd, remote_wake: &RemoteWakeHandle) {
+    pub fn bind_uring_wakeup(&self, ring_fd: Fd, remote_wake: &'a RemoteWakeHandle) {
         if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
             node.remote_wake
                 .store(ptr::from_ref(remote_wake).cast_mut(), Ordering::Release);
@@ -756,33 +890,6 @@ impl<'mesh, 'a, M: Send + 'a> SmpEndpoint<'mesh, 'a, M> {
         if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
             node.ring_fd.store(-1, Ordering::Release);
             node.remote_wake.store(ptr::null_mut(), Ordering::Release);
-        }
-    }
-
-    /// Creates a type-erased [`SmpReactorBinding`] so [`crate::UringReactor`] drives Stage 2
-    /// inbound drains, Stage 4 outbound batch commits + `MSG_RING` wakeups, and Stage 5 Dekker sleep.
-    ///
-    /// # Safety
-    ///
-    /// `self` must remain live at a **stable memory address** (not moved or dropped) until
-    /// [`crate::UringReactor::unbind_smp`] or `UringReactor::drop`.
-    #[cfg(target_os = "linux")]
-    #[must_use]
-    #[allow(unsafe_code)]
-    pub unsafe fn reactor_binding_raw(&self) -> SmpReactorBinding {
-        if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
-            node.auto_flush_bound.store(true, Ordering::Release);
-        }
-        SmpReactorBinding {
-            ctx: ptr::from_ref(self).cast::<()>(),
-            poll_inbound_fn: reactor_poll_inbound_trampoline::<M>,
-            flush_outbound_fn: reactor_flush_outbound_trampoline::<M>,
-            has_pending_work_fn: reactor_has_pending_trampoline::<M>,
-            is_shutdown_fn: reactor_is_shutdown_trampoline::<M>,
-            on_msg_ring_error_fn: reactor_on_msg_ring_error_trampoline::<M>,
-            prepare_sleep_fn: reactor_prepare_sleep_trampoline::<M>,
-            finish_sleep_fn: reactor_finish_sleep_trampoline::<M>,
-            detach_fn: reactor_detach_trampoline::<M>,
         }
     }
 
@@ -803,137 +910,69 @@ impl<'mesh, 'a, M: Send + 'a> SmpEndpoint<'mesh, 'a, M> {
     }
 }
 
-/// Type-erased Stage 2 / Stage 4 / Stage 5 hook binding an [`SmpEndpoint`] to a [`crate::UringReactor`].
+/// Stage 2 / Stage 4 / Stage 5 hooks binding an [`SmpEndpoint`] to a [`crate::UringReactor`].
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
-pub struct SmpReactorBinding {
-    ctx: *const (),
-    poll_inbound_fn: fn(*const ()) -> usize,
-    flush_outbound_fn: fn(*const (), &mut LinuxUring<'_>) -> usize,
-    has_pending_work_fn: fn(*const ()) -> bool,
-    is_shutdown_fn: fn(*const ()) -> bool,
-    on_msg_ring_error_fn: fn(*const (), ShardId),
-    prepare_sleep_fn: fn(*const ()) -> SleepDecision,
-    finish_sleep_fn: fn(*const ()),
-    detach_fn: fn(*const ()),
+pub trait SmpReactorHooks {
+    fn poll_inbound(&self) -> usize;
+    fn flush_outbound(&self, ring: &mut LinuxUring<'_>) -> usize;
+    fn has_pending_work(&self) -> bool;
+    fn is_shutdown(&self) -> bool;
+    fn on_msg_ring_error(&self, dst: ShardId);
+    fn prepare_sleep(&self) -> SleepDecision;
+    fn finish_sleep(&self);
+    fn attach(&self);
+    fn detach(&self);
 }
 
 #[cfg(target_os = "linux")]
-impl fmt::Debug for SmpReactorBinding {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SmpReactorBinding").finish_non_exhaustive()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl SmpReactorBinding {
+impl<'a, M: Send + 'a> SmpReactorHooks for SmpEndpoint<'_, 'a, M> {
     #[inline]
-    pub(crate) fn poll_inbound(&self) -> usize {
-        (self.poll_inbound_fn)(self.ctx)
+    fn poll_inbound(&self) -> usize {
+        self.local().poll_inbound_waiters()
     }
 
     #[inline]
-    pub(crate) fn flush_outbound(&self, ring: &mut LinuxUring<'_>) -> usize {
-        (self.flush_outbound_fn)(self.ctx, ring)
-    }
-
-    #[must_use]
-    #[inline]
-    pub(crate) fn has_pending_work(&self) -> bool {
-        (self.has_pending_work_fn)(self.ctx)
-    }
-
-    #[must_use]
-    #[inline]
-    pub(crate) fn is_shutdown(&self) -> bool {
-        (self.is_shutdown_fn)(self.ctx)
+    fn flush_outbound(&self, ring: &mut LinuxUring<'_>) -> usize {
+        self.local().flush_staged_with_ring(ring)
     }
 
     #[inline]
-    pub(crate) fn on_msg_ring_error(&self, dst: ShardId) {
-        (self.on_msg_ring_error_fn)(self.ctx, dst);
-    }
-
-    #[must_use]
-    #[inline]
-    pub(crate) fn prepare_sleep(&self) -> SleepDecision {
-        (self.prepare_sleep_fn)(self.ctx)
+    fn has_pending_work(&self) -> bool {
+        self.local().has_unflushed_or_inbound()
     }
 
     #[inline]
-    pub(crate) fn finish_sleep(&self) {
-        (self.finish_sleep_fn)(self.ctx);
+    fn is_shutdown(&self) -> bool {
+        self.mesh.is_shutdown_requested()
     }
 
     #[inline]
-    pub(crate) fn detach(&self) {
-        (self.detach_fn)(self.ctx);
+    fn on_msg_ring_error(&self, dst: ShardId) {
+        self.mesh.fallback_wake_peer(dst);
     }
-}
 
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn reactor_poll_inbound_trampoline<M: Send>(ctx: *const ()) -> usize {
-    // SAFETY: `ctx` points to live `SmpEndpoint` bound for `'ep` on the owning shard thread.
-    let ep = unsafe { &*ctx.cast::<SmpEndpoint<'_, '_, M>>() };
-    ep.local().poll_inbound_waiters()
-}
+    #[inline]
+    fn prepare_sleep(&self) -> SleepDecision {
+        self.local().prepare_sleep()
+    }
 
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn reactor_flush_outbound_trampoline<M: Send>(ctx: *const (), ring: &mut LinuxUring<'_>) -> usize {
-    // SAFETY: `ctx` points to live `SmpEndpoint` bound for `'ep` on the owning shard thread.
-    let ep = unsafe { &*ctx.cast::<SmpEndpoint<'_, '_, M>>() };
-    ep.local().flush_staged_with_ring(ring)
-}
+    #[inline]
+    fn finish_sleep(&self) {
+        self.local().finish_sleep();
+    }
 
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn reactor_has_pending_trampoline<M: Send>(ctx: *const ()) -> bool {
-    // SAFETY: `ctx` points to live `SmpEndpoint` bound for `'ep` on the owning shard thread.
-    let ep = unsafe { &*ctx.cast::<SmpEndpoint<'_, '_, M>>() };
-    ep.local().has_unflushed_or_inbound()
-}
+    #[inline]
+    fn attach(&self) {
+        if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+            node.auto_flush_bound.store(true, Ordering::Release);
+        }
+    }
 
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn reactor_is_shutdown_trampoline<M: Send>(ctx: *const ()) -> bool {
-    // SAFETY: `ctx` points to live `SmpEndpoint` bound for `'ep` on the owning shard thread.
-    let ep = unsafe { &*ctx.cast::<SmpEndpoint<'_, '_, M>>() };
-    ep.mesh.is_shutdown_requested()
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn reactor_on_msg_ring_error_trampoline<M: Send>(ctx: *const (), dst: ShardId) {
-    // SAFETY: `ctx` points to live `SmpEndpoint` bound for `'ep` on the owning shard thread.
-    let ep = unsafe { &*ctx.cast::<SmpEndpoint<'_, '_, M>>() };
-    ep.mesh.fallback_wake_peer(dst);
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn reactor_prepare_sleep_trampoline<M: Send>(ctx: *const ()) -> SleepDecision {
-    // SAFETY: `ctx` points to live `SmpEndpoint` bound for `'ep` on the owning shard thread.
-    let ep = unsafe { &*ctx.cast::<SmpEndpoint<'_, '_, M>>() };
-    ep.local().prepare_sleep()
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn reactor_finish_sleep_trampoline<M: Send>(ctx: *const ()) {
-    // SAFETY: `ctx` points to live `SmpEndpoint` bound for `'ep` on the owning shard thread.
-    let ep = unsafe { &*ctx.cast::<SmpEndpoint<'_, '_, M>>() };
-    ep.local().finish_sleep();
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn reactor_detach_trampoline<M: Send>(ctx: *const ()) {
-    // SAFETY: `ctx` points to live `SmpEndpoint` bound for `'ep` on the owning shard thread.
-    let ep = unsafe { &*ctx.cast::<SmpEndpoint<'_, '_, M>>() };
-    if let Some(node) = ep.mesh.shards.get(ep.shard.as_usize()) {
-        node.auto_flush_bound.store(false, Ordering::Release);
+    #[inline]
+    fn detach(&self) {
+        if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+            node.auto_flush_bound.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -998,21 +1037,15 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return Err(FullError(msg));
         };
 
-        // SAFETY: Exclusive producer access on `self.shard`.
-        let Some(_busy) = try_enter_busy(unsafe { &*prod.busy.get() }) else {
+        let Some(_busy) = try_enter_busy(&prod.busy) else {
             return Err(FullError(msg));
         };
 
-        // SAFETY: `SmpLocal` proves exclusive producer access on `self.shard`.
-        let tail = unsafe { *prod.local_tail.get() };
-        // SAFETY: Exclusive producer access.
-        let mut cached_head = unsafe { *prod.cached_head.get() };
+        let tail = prod.local_tail.get();
+        let mut cached_head = prod.cached_head.get();
         if tail.wrapping_sub(cached_head) >= self.mesh.ring_cap {
             cached_head = cons.head_published.load(Ordering::Acquire);
-            // SAFETY: Exclusive producer access.
-            unsafe {
-                *prod.cached_head.get() = cached_head;
-            }
+            prod.cached_head.set(cached_head);
             if tail.wrapping_sub(cached_head) >= self.mesh.ring_cap {
                 return Err(FullError(msg));
             }
@@ -1023,14 +1056,10 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         unsafe {
             ptr::write(slot_p, MaybeUninit::new(msg));
         }
-        // SAFETY: Exclusive producer update of `local_tail`.
-        unsafe {
-            *prod.local_tail.get() = tail.wrapping_add(1);
-        }
-        // SAFETY: Exclusive owner of `my_node.dirty_outbound`.
-        unsafe {
-            *my_node.dirty_outbound.get() |= 1u64 << dst.as_u16();
-        }
+        prod.local_tail.set(tail.wrapping_add(1));
+        my_node
+            .dirty_outbound
+            .set(my_node.dirty_outbound.get() | (1u64 << dst.as_u16()));
         Ok(())
     }
 
@@ -1066,23 +1095,17 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return 0;
         };
 
-        // SAFETY: Exclusive producer access on `self.shard`.
-        let Some(_busy) = try_enter_busy(unsafe { &*prod.busy.get() }) else {
+        let Some(_busy) = try_enter_busy(&prod.busy) else {
             return 0;
         };
 
-        // SAFETY: Exclusive producer access on `self.shard`.
-        let tail = unsafe { *prod.local_tail.get() };
-        // SAFETY: Exclusive producer access.
-        let mut cached_head = unsafe { *prod.cached_head.get() };
+        let tail = prod.local_tail.get();
+        let mut cached_head = prod.cached_head.get();
         let cap = self.mesh.ring_cap;
         let mut free = cap.saturating_sub(tail.wrapping_sub(cached_head)) as usize;
         if free < count {
             cached_head = cons.head_published.load(Ordering::Acquire);
-            // SAFETY: Exclusive producer access.
-            unsafe {
-                *prod.cached_head.get() = cached_head;
-            }
+            prod.cached_head.set(cached_head);
             free = cap.saturating_sub(tail.wrapping_sub(cached_head)) as usize;
         }
 
@@ -1091,57 +1114,18 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return 0;
         }
 
-        let ring_base = self.mesh.chan_ring_base(c_idx);
         let start = (tail & self.mesh.ring_mask) as usize;
-        let cap_usize = cap as usize;
-        let first = to_write.min(cap_usize - start);
-        let second = to_write - first;
-
-        // SAFETY: `[start .. start + first]` is within `[0..cap]` and exclusively owned by producer.
-        let dst0 = UnsafeCell::raw_get(unsafe { ring_base.add(start) }).cast::<M>();
-        let src0 = items.as_ptr();
-        let mut i = 0usize;
-        while i < first {
-            // SAFETY: `i < first <= items.len()`.
-            let sp = unsafe { src0.add(i) };
-            // SAFETY: `sp` points to an initialized `M` in `items`.
-            let v = unsafe { *sp };
-            // SAFETY: `start + i < cap` within ring slot slab.
-            let dp = unsafe { dst0.add(i) };
-            // SAFETY: Exclusive write to ring slot `start + i`.
+        if let Some(src) = items.get(..to_write) {
+            // SAFETY: `to_write <= free` guarantees exclusive producer ownership of `[start .. +to_write)`.
             unsafe {
-                ptr::write(dp, v);
-            }
-            i += 1;
-        }
-        if second > 0 {
-            let dst1 = UnsafeCell::raw_get(ring_base).cast::<M>();
-            // SAFETY: `first + second == to_write <= items.len()`.
-            let src1 = unsafe { src0.add(first) };
-            let mut j = 0usize;
-            while j < second {
-                // SAFETY: `j < second` within `items`.
-                let sp = unsafe { src1.add(j) };
-                // SAFETY: `sp` points to an initialized `M` in `items`.
-                let v = unsafe { *sp };
-                // SAFETY: `j < second <= cap` within wraparound ring slot slab.
-                let dp = unsafe { dst1.add(j) };
-                // SAFETY: Exclusive write to wraparound ring slot `j`.
-                unsafe {
-                    ptr::write(dp, v);
-                }
-                j += 1;
+                self.mesh.write_ring_copy_spans(c_idx, start, src);
             }
         }
 
-        // SAFETY: Exclusive producer update of `local_tail`.
-        unsafe {
-            *prod.local_tail.get() = tail.wrapping_add(to_write as u32);
-        }
-        // SAFETY: Exclusive owner of `my_node.dirty_outbound`.
-        unsafe {
-            *my_node.dirty_outbound.get() |= 1u64 << dst.as_u16();
-        }
+        prod.local_tail.set(tail.wrapping_add(to_write as u32));
+        my_node
+            .dirty_outbound
+            .set(my_node.dirty_outbound.get() | (1u64 << dst.as_u16()));
         to_write
     }
 
@@ -1167,23 +1151,17 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return 0;
         };
 
-        // SAFETY: Exclusive producer access on `self.shard`.
-        let Some(_busy) = try_enter_busy(unsafe { &*prod.busy.get() }) else {
+        let Some(_busy) = try_enter_busy(&prod.busy) else {
             return 0;
         };
 
-        // SAFETY: Exclusive producer access on `self.shard`.
-        let tail = unsafe { *prod.local_tail.get() };
-        // SAFETY: Exclusive producer access.
-        let mut cached_head = unsafe { *prod.cached_head.get() };
+        let tail = prod.local_tail.get();
+        let mut cached_head = prod.cached_head.get();
         let cap = self.mesh.ring_cap;
         let mut free = cap.saturating_sub(tail.wrapping_sub(cached_head)) as usize;
         if free < count {
             cached_head = cons.head_published.load(Ordering::Acquire);
-            // SAFETY: Exclusive producer access.
-            unsafe {
-                *prod.cached_head.get() = cached_head;
-            }
+            prod.cached_head.set(cached_head);
             free = cap.saturating_sub(tail.wrapping_sub(cached_head)) as usize;
         }
 
@@ -1192,60 +1170,17 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return 0;
         }
 
-        let ring_base = self.mesh.chan_ring_base(c_idx);
         let start = (tail & self.mesh.ring_mask) as usize;
-        let cap_usize = cap as usize;
-        let first = to_write.min(cap_usize - start);
-        let second = to_write - first;
-
-        // Inline element loop (rather than `ptr::copy_nonoverlapping` -> `call memcpy`) so LLVM
-        // emits inline 128-bit `movups` vector loads/stores with zero indirect-call overhead.
-        // SAFETY: `[start .. start + first]` is within `[0..cap]` and exclusively owned by producer.
-        let dst0 = UnsafeCell::raw_get(unsafe { ring_base.add(start) }).cast::<M>();
-        let src0 = items.as_ptr();
-        let mut i = 0usize;
-        while i < first {
-            // SAFETY: `i < first <= items.len()`.
-            let sp = unsafe { src0.add(i) };
-            // SAFETY: `sp` points to an initialized `M` in `items`.
-            let v = unsafe { *sp };
-            // SAFETY: `start + i < cap` within ring slot slab.
-            let dp = unsafe { dst0.add(i) };
-            // SAFETY: Exclusive write to ring slot `start + i`.
+        if let Some(src) = items.get(..to_write) {
+            // SAFETY: `to_write <= free` guarantees exclusive producer ownership of `[start .. +to_write)`.
             unsafe {
-                ptr::write(dp, v);
-            }
-            i += 1;
-        }
-        if second > 0 {
-            let dst1 = UnsafeCell::raw_get(ring_base).cast::<M>();
-            // SAFETY: `first + second == to_write <= items.len()`.
-            let src1 = unsafe { src0.add(first) };
-            let mut j = 0usize;
-            while j < second {
-                // SAFETY: `j < second` within `items`.
-                let sp = unsafe { src1.add(j) };
-                // SAFETY: `sp` points to an initialized `M` in `items`.
-                let v = unsafe { *sp };
-                // SAFETY: `j < second <= cap` within wraparound ring slot slab.
-                let dp = unsafe { dst1.add(j) };
-                // SAFETY: Exclusive write to ring slot `j`.
-                unsafe {
-                    ptr::write(dp, v);
-                }
-                j += 1;
+                self.mesh.write_ring_copy_spans(c_idx, start, src);
             }
         }
 
         let new_tail = tail.wrapping_add(to_write as u32);
-        // SAFETY: Exclusive producer update of `local_tail`.
-        unsafe {
-            *prod.local_tail.get() = new_tail;
-        }
-        // SAFETY: Exclusive producer update of `committed_tail`.
-        unsafe {
-            *prod.committed_tail.get() = new_tail;
-        }
+        prod.local_tail.set(new_tail);
+        prod.committed_tail.set(new_tail);
         prod.tail_published.store(new_tail, Ordering::Release);
         self.notify_peer_after_publish(dst, None);
         to_write
@@ -1271,25 +1206,19 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return 0;
         };
 
-        // SAFETY: Exclusive producer access on `self.shard`; guards against re-entrant `gen_fn`.
-        let Some(_busy) = try_enter_busy(unsafe { &*prod.busy.get() }) else {
+        let Some(_busy) = try_enter_busy(&prod.busy) else {
             return 0;
         };
 
-        // SAFETY: Exclusive producer access on `self.shard`.
-        let mut tail = unsafe { *prod.local_tail.get() };
-        // SAFETY: Exclusive producer access.
-        let mut cached_head = unsafe { *prod.cached_head.get() };
+        let mut tail = prod.local_tail.get();
+        let mut cached_head = prod.cached_head.get();
         let mut free = (self
             .mesh
             .ring_cap
             .saturating_sub(tail.wrapping_sub(cached_head))) as usize;
         if free < count {
             cached_head = cons.head_published.load(Ordering::Acquire);
-            // SAFETY: Exclusive producer access.
-            unsafe {
-                *prod.cached_head.get() = cached_head;
-            }
+            prod.cached_head.set(cached_head);
             free = (self
                 .mesh
                 .ring_cap
@@ -1301,17 +1230,13 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return 0;
         }
 
-        let ring_base = self.mesh.chan_ring_base(c_idx);
-        let mask = self.mesh.ring_mask;
         let mut written = 0usize;
         while written < to_write {
             let Some(val) = gen_fn(written) else {
                 break;
             };
-            // SAFETY: `(tail & mask) < ring_cap` and `written < free` guarantees exclusive ownership.
-            let cell_p = unsafe { ring_base.add((tail & mask) as usize) };
-            let slot_p = UnsafeCell::raw_get(cell_p);
-            // SAFETY: Exclusive write to uninitialized ring slot.
+            let slot_p = self.mesh.slot_ptr(c_idx, tail);
+            // SAFETY: `written < free` guarantees exclusive write to uninitialized ring slot.
             unsafe {
                 ptr::write(slot_p, MaybeUninit::new(val));
             }
@@ -1320,14 +1245,8 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         }
 
         if written > 0 {
-            // SAFETY: Exclusive producer update of `local_tail` and `committed_tail`.
-            unsafe {
-                *prod.local_tail.get() = tail;
-            }
-            // SAFETY: Exclusive producer update.
-            unsafe {
-                *prod.committed_tail.get() = tail;
-            }
+            prod.local_tail.set(tail);
+            prod.committed_tail.set(tail);
             prod.tail_published.store(tail, Ordering::Release);
             self.notify_peer_after_publish(dst, None);
         }
@@ -1338,19 +1257,14 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
     /// dirty peer), waking any `SLEEPING` peers via `RemoteWakeHandle` / `FutexWord`.
     #[must_use]
     #[inline]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn flush_staged(self) -> usize {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return 0;
         };
-        // SAFETY: Exclusive access to `dirty_outbound` on `self.shard`.
-        let mut dirty = unsafe { *my_node.dirty_outbound.get() };
+        let mut dirty = my_node.dirty_outbound.replace(0);
         if dirty == 0 {
             return 0;
-        }
-        // SAFETY: Exclusive reset of `dirty_outbound`.
-        unsafe {
-            *my_node.dirty_outbound.get() = 0;
         }
         let mut committed_msgs = 0usize;
         while dirty != 0 {
@@ -1365,19 +1279,14 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
     /// Stage-4 flush variant staging in-ring `IORING_OP_MSG_RING` SQEs onto `ring` for `SLEEPING` peers.
     #[cfg(target_os = "linux")]
     #[inline]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn flush_staged_with_ring(self, ring: &mut LinuxUring<'_>) -> usize {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return 0;
         };
-        // SAFETY: Exclusive access to `dirty_outbound` on `self.shard`.
-        let mut dirty = unsafe { *my_node.dirty_outbound.get() };
+        let mut dirty = my_node.dirty_outbound.replace(0);
         if dirty == 0 {
             return 0;
-        }
-        // SAFETY: Exclusive reset of `dirty_outbound`.
-        unsafe {
-            *my_node.dirty_outbound.get() = 0;
         }
         let mut committed_msgs = 0usize;
         while dirty != 0 {
@@ -1390,7 +1299,6 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
     }
 
     #[inline]
-    #[allow(unsafe_code)]
     fn commit_peer(self, dst: ShardId, ring: Option<&mut LinuxUring<'_>>) -> usize {
         let Some(c_idx) = self.mesh.chan_idx(self.shard, dst) else {
             return 0;
@@ -1398,18 +1306,13 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(prod) = self.mesh.producers.get(c_idx) else {
             return 0;
         };
-        // SAFETY: Exclusive producer access on `self.shard`.
-        let tail = unsafe { *prod.local_tail.get() };
-        // SAFETY: Exclusive producer access.
-        let prev = unsafe { *prod.committed_tail.get() };
+        let tail = prod.local_tail.get();
+        let prev = prod.committed_tail.get();
         let delta = tail.wrapping_sub(prev) as usize;
         if delta == 0 {
             return 0;
         }
-        // SAFETY: Exclusive producer update.
-        unsafe {
-            *prod.committed_tail.get() = tail;
-        }
+        prod.committed_tail.set(tail);
         prod.tail_published.store(tail, Ordering::Release);
         self.notify_peer_after_publish(dst, ring);
         delta
@@ -1497,56 +1400,40 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return 0;
         };
 
-        // SAFETY: Exclusive consumer access on `self.shard`; guards against re-entrant `f(slice)`.
-        let Some(_busy) = try_enter_busy(unsafe { &*cons.busy.get() }) else {
+        let Some(_busy) = try_enter_busy(&cons.busy) else {
             return 0;
         };
 
-        // SAFETY: Exclusive consumer access on `self.shard`.
-        let head = unsafe { *cons.local_head.get() };
-        // SAFETY: Exclusive consumer access.
-        let mut cached_tail = unsafe { *cons.cached_tail.get() };
+        let head = cons.local_head.get();
+        let mut cached_tail = cons.cached_tail.get();
         let mut avail = cached_tail.wrapping_sub(head) as usize;
         if avail < max_items {
             cached_tail = prod.tail_published.load(Ordering::Acquire);
             if cached_tail == head {
                 return 0;
             }
-            // SAFETY: Exclusive consumer access.
-            unsafe {
-                *cons.cached_tail.get() = cached_tail;
-            }
+            cons.cached_tail.set(cached_tail);
             avail = cached_tail.wrapping_sub(head) as usize;
         }
 
         let to_read = avail.min(max_items);
-        let ring_base = self.mesh.chan_ring_base(c_idx);
         let start = (head & self.mesh.ring_mask) as usize;
         let cap_usize = self.mesh.ring_cap as usize;
         let first = to_read.min(cap_usize - start);
         let second = to_read - first;
 
-        // SAFETY: `[start .. start + first]` was initialized by producer prior to `tail_published`,
-        // and producer cannot touch these slots until `head_published` advances below.
-        let ptr0 = UnsafeCell::raw_get(unsafe { ring_base.add(start) })
-            .cast::<M>()
-            .cast_const();
-        // SAFETY: Valid contiguous initialized slice of `first` `Copy` elements.
-        let slice0 = unsafe { core::slice::from_raw_parts(ptr0, first) };
+        // SAFETY: `[start .. start + first)` was initialized by producer prior to `tail_published`.
+        let slice0 = unsafe { self.mesh.ring_span_init(c_idx, start, first) };
         f(slice0);
 
         if second > 0 {
-            let ptr1 = UnsafeCell::raw_get(ring_base).cast::<M>().cast_const();
-            // SAFETY: Valid contiguous initialized wraparound slice of `second` `Copy` elements.
-            let slice1 = unsafe { core::slice::from_raw_parts(ptr1, second) };
+            // SAFETY: `[0 .. second)` was initialized by producer prior to `tail_published`.
+            let slice1 = unsafe { self.mesh.ring_span_init(c_idx, 0, second) };
             f(slice1);
         }
 
         let new_head = head.wrapping_add(to_read as u32);
-        // SAFETY: Exclusive consumer update of `local_head`.
-        unsafe {
-            *cons.local_head.get() = new_head;
-        }
+        cons.local_head.set(new_head);
         cons.head_published.store(new_head, Ordering::Release);
         core::sync::atomic::fence(Ordering::SeqCst);
 
@@ -1566,7 +1453,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
     }
 
     /// Batch-receives up to `dst.len()` messages from `(src -> self.shard)` in at most two
-    /// contiguous SIMD `copy_nonoverlapping` spans, returning the initialized prefix slice.
+    /// contiguous spans, returning the initialized prefix slice.
     #[must_use]
     #[inline]
     #[allow(unsafe_code, clippy::cast_possible_truncation)]
@@ -1585,22 +1472,16 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return &mut [];
         };
 
-        // SAFETY: Exclusive consumer access on `self.shard`.
-        let Some(_busy) = try_enter_busy(unsafe { &*cons.busy.get() }) else {
+        let Some(_busy) = try_enter_busy(&cons.busy) else {
             return &mut [];
         };
 
-        // SAFETY: Exclusive consumer access on `self.shard`.
-        let head = unsafe { *cons.local_head.get() };
-        // SAFETY: Exclusive consumer access.
-        let mut cached_tail = unsafe { *cons.cached_tail.get() };
+        let head = cons.local_head.get();
+        let mut cached_tail = cons.cached_tail.get();
         let mut avail = cached_tail.wrapping_sub(head) as usize;
         if avail < max_items {
             cached_tail = prod.tail_published.load(Ordering::Acquire);
-            // SAFETY: Exclusive consumer access.
-            unsafe {
-                *cons.cached_tail.get() = cached_tail;
-            }
+            cons.cached_tail.set(cached_tail);
             avail = cached_tail.wrapping_sub(head) as usize;
             if avail == 0 {
                 return &mut [];
@@ -1608,54 +1489,16 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         }
 
         let to_read = avail.min(max_items);
-        let ring_base = self.mesh.chan_ring_base(c_idx);
         let start = (head & self.mesh.ring_mask) as usize;
-        let cap_usize = self.mesh.ring_cap as usize;
-        let first = to_read.min(cap_usize - start);
-        let second = to_read - first;
-
-        // SAFETY: `[start .. start + first]` was initialized by producer prior to `tail_published`.
-        let src0 = UnsafeCell::raw_get(unsafe { ring_base.add(start) }).cast_const();
-        let dst0 = dst.as_mut_ptr();
-        let mut i = 0usize;
-        while i < first {
-            // SAFETY: `i < first` in initialized ring span.
-            let sp = unsafe { src0.add(i) };
-            // SAFETY: `sp` points to an initialized `MaybeUninit<M>` in ring span.
-            let v = unsafe { ptr::read(sp) };
-            // SAFETY: `i < first <= dst.len()`.
-            let dp = unsafe { dst0.add(i) };
-            // SAFETY: `dp` is within caller's destination slice.
-            unsafe {
-                ptr::write(dp, v);
-            }
-            i += 1;
-        }
-        if second > 0 {
-            let src1 = UnsafeCell::raw_get(ring_base).cast_const();
-            // SAFETY: `first + second == to_read <= dst.len()`.
-            let dst1 = unsafe { dst0.add(first) };
-            let mut j = 0usize;
-            while j < second {
-                // SAFETY: `j < second` in initialized wraparound ring span.
-                let sp = unsafe { src1.add(j) };
-                // SAFETY: `sp` points to an initialized `MaybeUninit<M>`.
-                let v = unsafe { ptr::read(sp) };
-                // SAFETY: `first + j < to_read <= dst.len()`.
-                let dp = unsafe { dst1.add(j) };
-                // SAFETY: `dp` is within caller's destination slice.
-                unsafe {
-                    ptr::write(dp, v);
-                }
-                j += 1;
-            }
+        let init_prefix = dst.get_mut(..to_read).unwrap_or(&mut []);
+        // SAFETY: `to_read <= avail` guarantees initialized consumer-owned slots starting at `start`.
+        unsafe {
+            self.mesh
+                .move_ring_spans_to_uninit(c_idx, start, init_prefix);
         }
 
         let new_head = head.wrapping_add(to_read as u32);
-        // SAFETY: Exclusive consumer update of `local_head`.
-        unsafe {
-            *cons.local_head.get() = new_head;
-        }
+        cons.local_head.set(new_head);
         cons.head_published.store(new_head, Ordering::Release);
         core::sync::atomic::fence(Ordering::SeqCst);
 
@@ -1671,9 +1514,8 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             }
         }
 
-        let init_prefix = dst.get_mut(..to_read).unwrap_or(&mut []);
-        // SAFETY: All `to_read` elements in `init_prefix` were copied from initialized ring slots.
-        unsafe { &mut *(ptr::from_mut(init_prefix) as *mut [M]) }
+        // SAFETY: All `to_read` elements in `init_prefix` were initialized above.
+        unsafe { init_prefix.assume_init_mut() }
     }
 
     /// Drains up to `max_items` messages from `(src -> self.shard)` with **1 `Acquire` load** of
@@ -1698,22 +1540,16 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return 0;
         };
 
-        // SAFETY: Exclusive consumer access on `self.shard`; guards against re-entrant `f(msg)`.
-        let Some(_busy) = try_enter_busy(unsafe { &*cons.busy.get() }) else {
+        let Some(_busy) = try_enter_busy(&cons.busy) else {
             return 0;
         };
 
-        // SAFETY: Exclusive consumer access on `self.shard`.
-        let head = unsafe { *cons.local_head.get() };
-        // SAFETY: Exclusive consumer access.
-        let mut cached_tail = unsafe { *cons.cached_tail.get() };
+        let head = cons.local_head.get();
+        let mut cached_tail = cons.cached_tail.get();
         let mut avail = cached_tail.wrapping_sub(head) as usize;
         if avail < max_items {
             cached_tail = prod.tail_published.load(Ordering::Acquire);
-            // SAFETY: Exclusive consumer access.
-            unsafe {
-                *cons.cached_tail.get() = cached_tail;
-            }
+            cons.cached_tail.set(cached_tail);
             avail = cached_tail.wrapping_sub(head) as usize;
             if avail == 0 {
                 return 0;
@@ -1721,38 +1557,14 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         }
 
         let to_read = avail.min(max_items);
-        let ring_base = self.mesh.chan_ring_base(c_idx);
         let start = (head & self.mesh.ring_mask) as usize;
-        let cap_usize = self.mesh.ring_cap as usize;
-        let first = to_read.min(cap_usize - start);
-        let second = to_read - first;
-
-        for idx in start..(start + first) {
-            // SAFETY: `idx < cap` and `to_read <= avail` proven by `tail_published` Acquire load.
-            let cell_p = unsafe { ring_base.add(idx) };
-            let slot_p = UnsafeCell::raw_get(cell_p).cast_const();
-            // SAFETY: Slot was initialized by producer prior to advancing `tail_published`.
-            let uninit_val = unsafe { ptr::read(slot_p) };
-            // SAFETY: Initialized `M`.
-            let msg = unsafe { uninit_val.assume_init() };
-            f(msg);
-        }
-        for idx in 0..second {
-            // SAFETY: `idx < second < cap` and `to_read <= avail`.
-            let cell_p = unsafe { ring_base.add(idx) };
-            let slot_p = UnsafeCell::raw_get(cell_p).cast_const();
-            // SAFETY: Slot was initialized by producer prior to advancing `tail_published`.
-            let uninit_val = unsafe { ptr::read(slot_p) };
-            // SAFETY: Initialized `M`.
-            let msg = unsafe { uninit_val.assume_init() };
-            f(msg);
+        // SAFETY: `to_read <= avail` guarantees initialized consumer-owned slots starting at `start`.
+        unsafe {
+            self.mesh.drain_ring_spans(c_idx, start, to_read, &mut f);
         }
 
         let new_head = head.wrapping_add(to_read as u32);
-        // SAFETY: Exclusive consumer update of `local_head`.
-        unsafe {
-            *cons.local_head.get() = new_head;
-        }
+        cons.local_head.set(new_head);
         // Store `head_published` with `Release` (buffered `mov` rather than shared-line `xchg`!)
         // followed by a thread-local `SeqCst` fence (`lock or [rsp], 0`) before checking `sender_waiting`.
         cons.head_published.store(new_head, Ordering::Release);
@@ -1776,22 +1588,17 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
     /// Pops one message from any peer shard using fair round-robin cursor scheduling.
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub fn try_recv_any(self) -> Option<(ShardId, M)> {
         let my_node = self.mesh.shards.get(self.shard.as_usize())?;
         let n = self.mesh.num_shards;
         if n == 0 {
             return None;
         }
-        // SAFETY: Exclusive access to `rr_cursor` on `self.shard`.
-        let start = unsafe { *my_node.rr_cursor.get() } % n;
+        let start = my_node.rr_cursor.get() % n;
         for step in 0..n {
             let cand = ShardId::new((start + step) % n);
             if let Some(msg) = self.try_recv(cand) {
-                // SAFETY: Exclusive update of `rr_cursor`.
-                unsafe {
-                    *my_node.rr_cursor.get() = (cand.as_u16() + 1) % n;
-                }
+                my_node.rr_cursor.set((cand.as_u16() + 1) % n);
                 return Some((cand, msg));
             }
         }
@@ -1801,7 +1608,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
     /// Stage-2 inbound poll: atomically swaps `pending_senders_mask` and `space_freed_mask`, waking
     /// any parked [`SmpRecvFuture`], [`SmpRecvAnyFuture`], and backpressured [`SmpSendFuture`] tasks.
     #[must_use]
-    #[allow(unsafe_code, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn poll_inbound_waiters(self) -> usize {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return 0;
@@ -1810,16 +1617,13 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let n = self.mesh.num_shards as usize;
         let me = self.shard.as_usize();
 
-        // SAFETY: Exclusive shard-local access to `waiter_pool`.
-        let wpool = unsafe { &mut *my_node.waiter_pool.get() };
+        let mut wpool = my_node.waiter_pool.borrow_mut();
 
         let mut senders = my_node.pending_senders_mask.swap(0, Ordering::SeqCst);
         if senders != 0 {
             // Pair with sender's `fence(SeqCst)` when `my_bit` was already set under C++20 memory model.
             core::sync::atomic::fence(Ordering::SeqCst);
-            // SAFETY: Exclusive access to `any_recv_waiters` on `self.shard`.
-            let any_w = unsafe { &mut *my_node.any_recv_waiters.get() };
-            woken = woken.wrapping_add(any_w.wake_all(wpool));
+            woken = woken.wrapping_add(wake_all_in_cell(&my_node.any_recv_waiters, &mut wpool));
 
             while senders != 0 {
                 let src_idx = senders.trailing_zeros() as usize;
@@ -1827,9 +1631,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
                 if src_idx < n
                     && let Some(cons) = self.mesh.consumers.get(src_idx * n + me)
                 {
-                    // SAFETY: Exclusive consumer access on `self.shard`.
-                    let rw = unsafe { &mut *cons.recv_waiters.get() };
-                    woken = woken.wrapping_add(rw.wake_all(wpool));
+                    woken = woken.wrapping_add(wake_all_in_cell(&cons.recv_waiters, &mut wpool));
                 }
             }
         }
@@ -1843,28 +1645,20 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
                 if dst_idx < n
                     && let Some(prod) = self.mesh.producers.get(me * n + dst_idx)
                 {
-                    // SAFETY: Exclusive producer access on `self.shard`.
-                    let sw = unsafe { &mut *prod.send_waiters.get() };
-                    woken = woken.wrapping_add(sw.wake_all(wpool));
+                    woken = woken.wrapping_add(wake_all_in_cell(&prod.send_waiters, &mut wpool));
                 }
             }
         }
 
         if self.mesh.is_shutdown_requested() {
             // Wake ALL parked `recv_any`, `recv`, AND `send` tasks so they observe `is_shutdown_requested()`.
-            // SAFETY: Exclusive access on `self.shard`.
-            let any_w = unsafe { &mut *my_node.any_recv_waiters.get() };
-            woken = woken.wrapping_add(any_w.wake_all(wpool));
+            woken = woken.wrapping_add(wake_all_in_cell(&my_node.any_recv_waiters, &mut wpool));
             for peer_idx in 0..n {
                 if let Some(cons) = self.mesh.consumers.get(peer_idx * n + me) {
-                    // SAFETY: Exclusive consumer access on `self.shard`.
-                    let rw = unsafe { &mut *cons.recv_waiters.get() };
-                    woken = woken.wrapping_add(rw.wake_all(wpool));
+                    woken = woken.wrapping_add(wake_all_in_cell(&cons.recv_waiters, &mut wpool));
                 }
                 if let Some(prod) = self.mesh.producers.get(me * n + peer_idx) {
-                    // SAFETY: Exclusive producer access on `self.shard`.
-                    let sw = unsafe { &mut *prod.send_waiters.get() };
-                    woken = woken.wrapping_add(sw.wake_all(wpool));
+                    woken = woken.wrapping_add(wake_all_in_cell(&prod.send_waiters, &mut wpool));
                 }
             }
         }
@@ -1874,14 +1668,11 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
 
     #[must_use]
     #[inline]
-    #[allow(unsafe_code)]
     pub fn has_unflushed_or_inbound(self) -> bool {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return false;
         };
-        // SAFETY: Exclusive read of `dirty_outbound` on `self.shard`.
-        let dirty = unsafe { *my_node.dirty_outbound.get() };
-        dirty != 0
+        my_node.dirty_outbound.get() != 0
             || my_node.pending_senders_mask.load(Ordering::Acquire) != 0
             || my_node.space_freed_mask.load(Ordering::Acquire) != 0
     }
@@ -2010,7 +1801,6 @@ impl<M> fmt::Debug for SmpSendFuture<'_, '_, '_, '_, M> {
 }
 
 impl<M> SmpSendFuture<'_, '_, '_, '_, M> {
-    #[allow(unsafe_code)]
     fn cleanup_wait(&mut self) {
         if let Some(tok) = self.timer_tok.take() {
             self.ctx.cancel_timer(tok);
@@ -2022,11 +1812,8 @@ impl<M> SmpSendFuture<'_, '_, '_, '_, M> {
                 self.local.mesh.shards.get(self.local.shard.as_usize()),
             )
         {
-            // SAFETY: `self.local` proves exclusive producer & waiter_pool access on `self.local.shard`.
-            let wpool = unsafe { &mut *my_node.waiter_pool.get() };
-            // SAFETY: Exclusive producer access on `self.local.shard`.
-            let sw = unsafe { &mut *prod.send_waiters.get() };
-            sw.remove(wpool, slot);
+            let mut wpool = my_node.waiter_pool.borrow_mut();
+            with_waiter_queue(&prod.send_waiters, |sw| sw.remove(&mut wpool, slot));
         }
     }
 }
@@ -2040,7 +1827,7 @@ impl<M> Drop for SmpSendFuture<'_, '_, '_, '_, M> {
 impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
     type Output = Result<(), SmpSendError<M>>;
 
-    #[allow(unsafe_code, clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let Some(m) = this.msg.take() else {
@@ -2101,11 +1888,13 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
 
                 // Register unique per-future waiter slot, publish `sender_waiting = true (SeqCst)`,
                 // then Dekker re-check `head_published (SeqCst)` and `shutdown_flag (SeqCst)`!
-                // SAFETY: Exclusive shard-local access on `this.local.shard`.
-                let wpool = unsafe { &mut *my_node.waiter_pool.get() };
-                // SAFETY: Exclusive producer access on `this.local.shard`.
-                let sw = unsafe { &mut *prod.send_waiters.get() };
-                if !sw.register(wpool, &mut this.parked_slot, this.ctx, tk) {
+                let registered = {
+                    let mut wpool = my_node.waiter_pool.borrow_mut();
+                    with_waiter_queue(&prod.send_waiters, |sw| {
+                        sw.register(&mut wpool, &mut this.parked_slot, this.ctx, tk)
+                    })
+                };
+                if !registered {
                     cx.waker().wake_by_ref();
                 }
 
@@ -2117,8 +1906,7 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                 }
 
                 let fresh_head = cons.head_published.load(Ordering::SeqCst);
-                // SAFETY: Exclusive producer access.
-                let cur_tail = unsafe { *prod.local_tail.get() };
+                let cur_tail = prod.local_tail.get();
                 let mut msg_to_park = unmoved;
                 if cur_tail.wrapping_sub(fresh_head) < this.local.mesh.ring_cap {
                     match this.local.stage_send(this.dst, msg_to_park) {
@@ -2135,8 +1923,7 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                             this.cleanup_wait();
                             // Only clear `sender_waiting` if NO other sender futures remain parked
                             // on this channel (avoiding stranding sibling sender tasks!).
-                            // SAFETY: Exclusive producer access on `this.local.shard`.
-                            if unsafe { (*prod.send_waiters.get()).is_empty() } {
+                            if prod.send_waiters.get().is_empty() {
                                 cons.sender_waiting.store(false, Ordering::SeqCst);
                             }
                             this.ctx.set_current_wait_reason(WaitReason::NONE);
@@ -2191,7 +1978,6 @@ impl<M> fmt::Debug for SmpRecvFuture<'_, '_, '_, '_, M> {
 }
 
 impl<M> SmpRecvFuture<'_, '_, '_, '_, M> {
-    #[allow(unsafe_code)]
     fn cleanup_wait(&mut self) {
         if let Some(tok) = self.timer_tok.take() {
             self.ctx.cancel_timer(tok);
@@ -2203,11 +1989,8 @@ impl<M> SmpRecvFuture<'_, '_, '_, '_, M> {
                 self.local.mesh.shards.get(self.local.shard.as_usize()),
             )
         {
-            // SAFETY: Exclusive consumer & waiter_pool access on `self.local.shard`.
-            let wpool = unsafe { &mut *my_node.waiter_pool.get() };
-            // SAFETY: Exclusive consumer access on `self.local.shard`.
-            let rw = unsafe { &mut *cons.recv_waiters.get() };
-            rw.remove(wpool, slot);
+            let mut wpool = my_node.waiter_pool.borrow_mut();
+            with_waiter_queue(&cons.recv_waiters, |rw| rw.remove(&mut wpool, slot));
         }
     }
 }
@@ -2221,7 +2004,6 @@ impl<M> Drop for SmpRecvFuture<'_, '_, '_, '_, M> {
 impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
     type Output = Result<M, Errno>;
 
-    #[allow(unsafe_code)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.ctx.shard_id() != this.local.shard {
@@ -2264,11 +2046,13 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
             return Poll::Ready(Err(Errno::EINVAL));
         };
 
-        // SAFETY: Exclusive consumer & waiter_pool access on `this.local.shard`.
-        let wpool = unsafe { &mut *my_node.waiter_pool.get() };
-        // SAFETY: Exclusive consumer access on `this.local.shard`.
-        let rw = unsafe { &mut *cons.recv_waiters.get() };
-        if !rw.register(wpool, &mut this.parked_slot, this.ctx, tk) {
+        let registered = {
+            let mut wpool = my_node.waiter_pool.borrow_mut();
+            with_waiter_queue(&cons.recv_waiters, |rw| {
+                rw.register(&mut wpool, &mut this.parked_slot, this.ctx, tk)
+            })
+        };
+        if !registered {
             cx.waker().wake_by_ref();
         }
 
@@ -2321,7 +2105,6 @@ impl<M> fmt::Debug for SmpRecvAnyFuture<'_, '_, '_, '_, M> {
 }
 
 impl<M> SmpRecvAnyFuture<'_, '_, '_, '_, M> {
-    #[allow(unsafe_code)]
     fn cleanup_wait(&mut self) {
         if let Some(tok) = self.timer_tok.take() {
             self.ctx.cancel_timer(tok);
@@ -2329,11 +2112,8 @@ impl<M> SmpRecvAnyFuture<'_, '_, '_, '_, M> {
         if let Some(slot) = self.parked_slot.take()
             && let Some(my_node) = self.local.mesh.shards.get(self.local.shard.as_usize())
         {
-            // SAFETY: Exclusive access to `waiter_pool` & `any_recv_waiters` on `self.local.shard`.
-            let wpool = unsafe { &mut *my_node.waiter_pool.get() };
-            // SAFETY: Exclusive access on `self.local.shard`.
-            let aw = unsafe { &mut *my_node.any_recv_waiters.get() };
-            aw.remove(wpool, slot);
+            let mut wpool = my_node.waiter_pool.borrow_mut();
+            with_waiter_queue(&my_node.any_recv_waiters, |aw| aw.remove(&mut wpool, slot));
         }
     }
 }
@@ -2347,7 +2127,6 @@ impl<M> Drop for SmpRecvAnyFuture<'_, '_, '_, '_, M> {
 impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
     type Output = Result<(ShardId, M), Errno>;
 
-    #[allow(unsafe_code)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.ctx.shard_id() != this.local.shard {
@@ -2384,11 +2163,13 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
             return Poll::Ready(Err(Errno::EINVAL));
         };
 
-        // SAFETY: Exclusive access on `this.local.shard`.
-        let wpool = unsafe { &mut *my_node.waiter_pool.get() };
-        // SAFETY: Exclusive access on `this.local.shard`.
-        let aw = unsafe { &mut *my_node.any_recv_waiters.get() };
-        if !aw.register(wpool, &mut this.parked_slot, this.ctx, tk) {
+        let registered = {
+            let mut wpool = my_node.waiter_pool.borrow_mut();
+            with_waiter_queue(&my_node.any_recv_waiters, |aw| {
+                aw.register(&mut wpool, &mut this.parked_slot, this.ctx, tk)
+            })
+        };
+        if !registered {
             cx.waker().wake_by_ref();
         }
 

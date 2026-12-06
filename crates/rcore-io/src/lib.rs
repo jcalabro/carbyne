@@ -25,6 +25,7 @@ mod buf;
 mod cap;
 #[forbid(unsafe_code)]
 mod op;
+#[forbid(unsafe_code)]
 #[cfg(target_os = "linux")]
 pub mod os;
 #[forbid(unsafe_code)]

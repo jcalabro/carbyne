@@ -842,10 +842,15 @@ fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
 
 static NOTIFY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-fn on_remote_wake(ctx_ptr: *const ()) {
-    let add = ctx_ptr.addr();
-    let _ = NOTIFY_CALLS.fetch_add(add.max(1), Ordering::Relaxed);
+struct TestWakeNotifier(usize);
+
+impl rcore_runtime::RemoteWakeNotify for TestWakeNotifier {
+    fn notify(&self) {
+        let _ = NOTIFY_CALLS.fetch_add(self.0.max(1), Ordering::Relaxed);
+    }
 }
+
+static TEST_WAKE_NOTIFIER: TestWakeNotifier = TestWakeNotifier(3);
 
 fn test_wakers_debug_root_and_hard_crash(map: &mut MemoryMap) -> Result<(), i32> {
     let captured_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
@@ -854,8 +859,8 @@ fn test_wakers_debug_root_and_hard_crash(map: &mut MemoryMap) -> Result<(), i32>
 
     let mut arena = map.arena();
     let cfg = ShardConfig::new(ShardId::new(4), Seed::from_u64(0x5205));
-    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 140)?;
-    exec.set_remote_wake_notify(on_remote_wake, ptr::without_provenance(3));
+    let mut exec = ShardExecutor::new_in_with_notify(&mut arena, cfg, Some(&TEST_WAKE_NOTIFIER))
+        .map_err(|_| 140)?;
     let ctx = exec.ctx();
 
     // 1. Verify `__RCORE_DEBUG_ROOT` registration & `WaitReason` introspection!

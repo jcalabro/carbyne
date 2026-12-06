@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Multi-core share-nothing Linux runtime launcher (`ShardedMaps`, `ShardedRuntime` & `ShardRuntime`).
 //!
 //! Spawns `1..=N` freestanding `clone3` shard threads, pins each thread via `sched_setaffinity`
@@ -5,12 +7,9 @@
 //! fixed `IoPool`s and the `128 B`-isolated [`SmpMesh`], and enforces a two-phase shutdown
 //! rendezvous so no peer ever sends `MSG_RING` to a closed `ring_fd`.
 
-use core::cell::UnsafeCell;
 use core::fmt;
 use core::future::Future;
-use core::mem::{ManuallyDrop, MaybeUninit, needs_drop};
-use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::sync::smp::{SmpEndpoint, SmpLocal, SmpMesh};
 use crate::thread::{
@@ -21,7 +20,7 @@ use rcore_alloc::{
     Align, AllocError, Arena, GuardPolicy, HugePagePolicy, MapConfig, MapError, MemoryMap,
     PrefaultPolicy,
 };
-use rcore_collections::FullError;
+use rcore_collections::{FixedVec, FullError};
 use rcore_io::{IoPool, IoPoolConfig, IoPoolError, ShardId};
 use rcore_rand::Seed;
 use rcore_sys::sys::clone::{SigSet, mask_async_signals, restore_sigmask};
@@ -214,23 +213,18 @@ impl fmt::Debug for ShardedMaps {
     }
 }
 
-struct NumaMapInitSync<'a> {
+struct NumaMapInitConfig<'a> {
     topology: &'a TopologyMap,
     shard_bytes: usize,
     page_size: usize,
     pin_threads: bool,
-    slots: &'a [UnsafeCell<Option<Result<MemoryMap, ShardedError>>>],
 }
-
-// SAFETY: Each thread `idx` writes exclusively to `slots[idx]` before `thread_scope` joins.
-#[allow(unsafe_code)]
-unsafe impl Sync for NumaMapInitSync<'_> {}
 
 impl ShardedMaps {
     /// Discovers hardware topology, allocates `N - 1` guard-paged [`ThreadStack`]s, and maps +
     /// `MADV_POPULATE_WRITE`-prefaults every shard's [`MemoryMap`] **on its pinned physical CPU**
     /// for guaranteed first-touch NUMA locality.
-    #[allow(unsafe_code, clippy::too_many_lines, clippy::cast_possible_truncation)]
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub fn new_numa_local(
         coord_arena_bytes: usize,
         config: &ShardedConfig,
@@ -262,59 +256,77 @@ impl ShardedMaps {
             saved_sigmask: None,
         };
 
-        let result_slots: [UnsafeCell<Option<Result<MemoryMap, ShardedError>>>; MAX_SHARDS] =
-            [const { UnsafeCell::new(None) }; MAX_SHARDS];
-        let sync = NumaMapInitSync {
+        let init_cfg = NumaMapInitConfig {
             topology: &topology,
             shard_bytes: config.shard_arena_bytes,
             page_size: config.page_size,
             pin_threads: config.pin_threads,
-            slots: &result_slots,
         };
-        let sync_ref = &sync;
+        let cfg_ref = &init_cfg;
 
-        thread_scope(|s| -> Result<(), ShardedError> {
-            let mut handles: [Option<crate::thread::ScopeJoinHandle<'_, ()>>; MAX_SHARDS] =
-                [const { None }; MAX_SHARDS];
-            for (w_idx, st_opt) in worker_stacks
-                .iter_mut()
-                .take(n.saturating_sub(1))
-                .enumerate()
-            {
-                let Some(st_ref) = st_opt.as_mut() else {
-                    continue;
-                };
-                let sid = ShardId::new((w_idx + 1) as u16);
-                let h = s
-                    .spawn(st_ref, ThreadConfig::new(), move || {
-                        map_one_shard_numa(sid, sync_ref);
-                    })
-                    .map_err(|(e, _)| ShardedError::Thread(e))?;
-                if let Some(dst) = handles.get_mut(w_idx) {
-                    *dst = Some(h);
-                }
-            }
-
-            map_one_shard_numa(ShardId::ZERO, sync_ref);
-
-            for h in handles.into_iter().flatten() {
-                h.join()?;
-            }
-            Ok(())
-        })?;
-
-        let mut shard_maps: [Option<MemoryMap>; MAX_SHARDS] = [const { None }; MAX_SHARDS];
-        for (idx, cell) in result_slots.into_iter().take(n).enumerate() {
-            match cell.into_inner() {
-                Some(Ok(m)) => {
-                    if let Some(dst) = shard_maps.get_mut(idx) {
-                        *dst = Some(m);
+        let shard_maps = thread_scope(
+            |s| -> Result<[Option<MemoryMap>; MAX_SHARDS], ShardedError> {
+                let mut handles: [Option<
+                    crate::thread::ScopeJoinHandle<'_, Result<MemoryMap, ShardedError>>,
+                >; MAX_SHARDS] = [const { None }; MAX_SHARDS];
+                for (w_idx, st_opt) in worker_stacks
+                    .iter_mut()
+                    .take(n.saturating_sub(1))
+                    .enumerate()
+                {
+                    let Some(st_ref) = st_opt.as_mut() else {
+                        continue;
+                    };
+                    let sid = ShardId::new((w_idx + 1) as u16);
+                    let h = s
+                        .spawn(st_ref, ThreadConfig::new(), move || {
+                            map_one_shard_numa(sid, cfg_ref)
+                        })
+                        .map_err(|(e, _)| ShardedError::Thread(e))?;
+                    if let Some(dst) = handles.get_mut(w_idx) {
+                        *dst = Some(h);
                     }
                 }
-                Some(Err(e)) => return Err(e),
-                None => return Err(ShardedError::Topology(Errno::EINVAL)),
-            }
-        }
+
+                let mut maps: [Option<MemoryMap>; MAX_SHARDS] = [const { None }; MAX_SHARDS];
+                let res0 = map_one_shard_numa(ShardId::ZERO, cfg_ref);
+                let mut first_err: Option<ShardedError> = None;
+                match res0 {
+                    Ok(m) => {
+                        if let Some(dst) = maps.first_mut() {
+                            *dst = Some(m);
+                        }
+                    }
+                    Err(e) => first_err = Some(e),
+                }
+
+                for (w_idx, h_opt) in handles.into_iter().take(n.saturating_sub(1)).enumerate() {
+                    if let Some(h) = h_opt {
+                        match h.join() {
+                            Ok(Ok(m)) => {
+                                if let Some(dst) = maps.get_mut(w_idx + 1) {
+                                    *dst = Some(m);
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(ShardedError::Thread(e));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(maps)
+            },
+        )?;
 
         Ok(Self {
             topology,
@@ -337,33 +349,27 @@ impl ShardedMaps {
     }
 }
 
-#[allow(unsafe_code)]
-fn map_one_shard_numa(sid: ShardId, sync: &NumaMapInitSync<'_>) {
-    let res = (|| -> Result<MemoryMap, ShardedError> {
-        let core = sync
-            .topology
-            .core_for_shard(sid)
-            .ok_or(ShardedError::Topology(Errno::EINVAL))?;
-        if sync.pin_threads {
-            set_thread_affinity(&core.cpuset()).map_err(ShardedError::Topology)?;
-        }
-        let mcfg = MapConfig {
-            page_size: sync.page_size,
-            min_align: Align::PAGE_4K,
-            guard: GuardPolicy::Pages(1),
-            huge_pages: HugePagePolicy::Transparent,
-            prefault: PrefaultPolicy::PopulateWrite,
-            lock_in_ram: false,
-            exclude_core_dump: true,
-        };
-        MemoryMap::with_config(sync.shard_bytes, mcfg).map_err(ShardedError::Map)
-    })();
-    if let Some(slot) = sync.slots.get(sid.as_usize()) {
-        // SAFETY: Disjoint index `sid` written once prior to `thread_scope` join.
-        unsafe {
-            ptr::write(slot.get(), Some(res));
-        }
+fn map_one_shard_numa(
+    sid: ShardId,
+    cfg: &NumaMapInitConfig<'_>,
+) -> Result<MemoryMap, ShardedError> {
+    let core = cfg
+        .topology
+        .core_for_shard(sid)
+        .ok_or(ShardedError::Topology(Errno::EINVAL))?;
+    if cfg.pin_threads {
+        set_thread_affinity(&core.cpuset()).map_err(ShardedError::Topology)?;
     }
+    let mcfg = MapConfig {
+        page_size: cfg.page_size,
+        min_align: Align::PAGE_4K,
+        guard: GuardPolicy::Pages(1),
+        huge_pages: HugePagePolicy::Transparent,
+        prefault: PrefaultPolicy::PopulateWrite,
+        lock_in_ram: false,
+        exclude_core_dump: true,
+    };
+    MemoryMap::with_config(cfg.shard_bytes, mcfg).map_err(ShardedError::Map)
 }
 
 /// Per-shard runtime environment passed by value to the workload closure on each pinned core.
@@ -375,7 +381,7 @@ pub struct ShardRuntime<'s, M> {
     core_info: CoreInfo,
     topology: &'s TopologyMap,
     endpoint: &'s SmpEndpoint<'s, 's, M>,
-    reactor: ManuallyDrop<UringReactor<'s>>,
+    reactor: UringReactor<'s>,
     io_pool: Option<&'s IoPool<'s>>,
     buf_reg_mode: BufRegMode,
     arena: Arena<'s>,
@@ -412,7 +418,7 @@ impl<'s, M: Send + 's> ShardRuntime<'s, M> {
 
     #[must_use]
     #[inline]
-    pub fn ctx(&self) -> ShardCtx<'s> {
+    pub const fn ctx(&self) -> ShardCtx<'s> {
         self.reactor.ctx()
     }
 
@@ -456,12 +462,12 @@ impl<'s, M: Send + 's> ShardRuntime<'s, M> {
 
     #[must_use]
     #[inline]
-    pub fn reactor(&self) -> &UringReactor<'s> {
+    pub const fn reactor(&self) -> &UringReactor<'s> {
         &self.reactor
     }
 
     #[inline]
-    pub fn reactor_mut(&mut self) -> &mut UringReactor<'s> {
+    pub const fn reactor_mut(&mut self) -> &mut UringReactor<'s> {
         &mut self.reactor
     }
 
@@ -493,57 +499,23 @@ impl<'s, M: Send + 's> ShardRuntime<'s, M> {
     }
 }
 
-struct SharedLaunchState<'s, M, R> {
+enum ShardOutcome<R> {
+    Ok(R),
+    InitErr(ShardedError),
+    InitAborted,
+    WorkErr(ShardedError),
+}
+
+struct SharedLaunchState<'s, M> {
     topology: &'s TopologyMap,
     mesh: &'s SmpMesh<'s, M>,
-    endpoints: &'s [SmpEndpoint<'s, 's, M>],
     clock: OsClock,
     config: ShardedConfig,
     ready_barrier: FutexBarrier,
     done_barrier: FutexBarrier,
     teardown_barrier: FutexBarrier,
     has_init_err: AtomicBool,
-    init_err: UnsafeCell<MaybeUninit<ShardedError>>,
-    has_work_err: AtomicBool,
-    work_err: UnsafeCell<MaybeUninit<ShardedError>>,
-    output_init_mask: AtomicU64,
     finished_count: AtomicU32,
-    outputs: &'s [UnsafeCell<MaybeUninit<R>>],
-}
-
-// SAFETY: Error slots are guarded by single-winner `AtomicBool` CAS; `endpoints[sid]` and
-// `outputs[sid]` are accessed exclusively by shard `sid`.
-#[allow(unsafe_code)]
-unsafe impl<M: Send, R: Send> Sync for SharedLaunchState<'_, M, R> {}
-
-impl<M, R> SharedLaunchState<'_, M, R> {
-    #[allow(unsafe_code)]
-    fn record_init_err(&self, err: ShardedError) {
-        if self
-            .has_init_err
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // SAFETY: Single winner of `has_init_err` CAS writes `init_err` before `ready_barrier`.
-            unsafe {
-                ptr::write(self.init_err.get(), MaybeUninit::new(err));
-            }
-        }
-    }
-
-    #[allow(unsafe_code)]
-    fn record_work_err(&self, err: ShardedError) {
-        if self
-            .has_work_err
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // SAFETY: Single winner of `has_work_err` CAS writes `work_err` before `done_barrier`.
-            unsafe {
-                ptr::write(self.work_err.get(), MaybeUninit::new(err));
-            }
-        }
-    }
 }
 
 struct CallerAffinityRestore {
@@ -577,7 +549,7 @@ impl ShardedRuntime {
     ///
     /// Because `'s` is the concrete borrow lifetime of `maps`, `M` can carry zero-copy
     /// [`rcore_io::ForeignIoBuf<'s>`] or [`rcore_io::ForeignLease<'s, T>`] handles directly!
-    #[allow(unsafe_code, clippy::too_many_lines, clippy::cast_possible_truncation)]
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub fn run_with_maps<'s, M, R, F>(
         maps: &'s mut ShardedMaps,
         clock: OsClock,
@@ -591,23 +563,93 @@ impl ShardedRuntime {
     {
         let num_shards = maps.topology.num_shards().clamp(1, MAX_SHARDS as u16);
         let n = num_shards as usize;
-
         let mut coord_arena = maps.coord_map.arena();
-        let topology_ref = coord_arena.alloc_val(maps.topology)?;
-        let mesh_val = SmpMesh::new_in(&mut coord_arena, num_shards, config.smp_ring_capacity)?;
-        let mesh_ref = coord_arena.alloc_val(mesh_val)?;
-        let endpoints_slice = coord_arena.alloc_with(n, |idx| {
-            let sid = ShardId::new(idx as u16);
-            mesh_ref
-                .claim_endpoint(sid)
-                .unwrap_or_else(|| rcore_sys::exit(137))
-        })?;
-        let out_cells =
-            coord_arena.alloc_with(n, |_| UnsafeCell::new(MaybeUninit::<R>::uninit()))?;
+        let mut out_vec = FixedVec::<R>::new_in(&mut coord_arena, n)?;
+        Self::run_with_maps_inner(
+            &maps.topology,
+            &mut coord_arena,
+            &mut maps.shard_maps,
+            &mut maps.worker_stacks,
+            &mut out_vec,
+            clock,
+            config,
+            shard_fn,
+        )?;
+        Ok(out_vec.into_slice())
+    }
 
-        // Extract `N` disjoint shard `Arena<'s>` slices from `maps.shard_maps[0..n]`.
+    /// One-shot convenience launcher mapping NUMA-local [`ShardedMaps`] automatically, executing
+    /// `shard_fn`, and storing the `N` per-shard outputs directly into `out_arena`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn run<'out, M, R, F>(
+        out_arena: &mut Arena<'out>,
+        clock: OsClock,
+        config: ShardedConfig,
+        shard_fn: F,
+    ) -> Result<&'out mut [R], ShardedError>
+    where
+        M: Send + 'static,
+        R: Send + 'static,
+        F: for<'s> Fn(&mut ShardRuntime<'s, M>) -> Result<R, Errno> + Sync,
+    {
+        let base_est = config
+            .topology
+            .as_ref()
+            .map_or(MAX_SHARDS as u16, TopologyMap::num_shards);
+        let n_est = config.max_shards.map_or(base_est, |m| base_est.min(m));
+        let coord_bytes = SmpMesh::<M>::estimate_arena_bytes(n_est, config.smp_ring_capacity)
+            .saturating_add(512 * 1024)
+            .max(2 * 1024 * 1024);
+        let mut maps = ShardedMaps::new_numa_local(coord_bytes, &config)?;
+        let num_shards = maps.topology.num_shards().clamp(1, MAX_SHARDS as u16);
+        let n = num_shards as usize;
+        let mut out_vec = FixedVec::<R>::new_in(out_arena, n)?;
+        {
+            let mut coord_arena = maps.coord_map.arena();
+            Self::run_with_maps_inner(
+                &maps.topology,
+                &mut coord_arena,
+                &mut maps.shard_maps,
+                &mut maps.worker_stacks,
+                &mut out_vec,
+                clock,
+                &config,
+                shard_fn,
+            )?;
+        }
+        Ok(out_vec.into_slice())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation
+    )]
+    fn run_with_maps_inner<'s, M, R, F>(
+        topology: &TopologyMap,
+        coord_arena: &mut Arena<'s>,
+        shard_maps: &'s mut [Option<MemoryMap>; MAX_SHARDS],
+        worker_stacks: &mut [Option<ThreadStack>; MAX_SHARDS],
+        out_vec: &mut FixedVec<'_, R>,
+        clock: OsClock,
+        config: &ShardedConfig,
+        shard_fn: F,
+    ) -> Result<(), ShardedError>
+    where
+        M: Send + 's,
+        R: Send + 's,
+        F: Fn(&mut ShardRuntime<'s, M>) -> Result<R, Errno> + Sync,
+    {
+        let num_shards = topology.num_shards().clamp(1, MAX_SHARDS as u16);
+        let n = num_shards as usize;
+
+        let topology_ref = coord_arena.alloc_val(*topology)?;
+        let mesh_val = SmpMesh::new_in(coord_arena, num_shards, config.smp_ring_capacity)?;
+        let mesh_ref = coord_arena.alloc_val(mesh_val)?;
+
+        // Extract `N` disjoint shard `Arena<'s>` slices from `shard_maps[0..n]`.
         let mut shard_arenas: [Option<Arena<'s>>; MAX_SHARDS] = [const { None }; MAX_SHARDS];
-        for (idx, map_opt) in maps.shard_maps.iter_mut().take(n).enumerate() {
+        for (idx, map_opt) in shard_maps.iter_mut().take(n).enumerate() {
             let m = map_opt
                 .as_mut()
                 .ok_or(ShardedError::Topology(Errno::EINVAL))?;
@@ -635,28 +677,21 @@ impl ShardedRuntime {
         let shared = SharedLaunchState {
             topology: topology_ref,
             mesh: mesh_ref,
-            endpoints: endpoints_slice,
             clock,
             config: *config,
             ready_barrier: FutexBarrier::new(party_count),
             done_barrier: FutexBarrier::new(party_count),
             teardown_barrier: FutexBarrier::new(party_count),
             has_init_err: AtomicBool::new(false),
-            init_err: UnsafeCell::new(MaybeUninit::uninit()),
-            has_work_err: AtomicBool::new(false),
-            work_err: UnsafeCell::new(MaybeUninit::uninit()),
-            output_init_mask: AtomicU64::new(0),
             finished_count: AtomicU32::new(0),
-            outputs: out_cells,
         };
 
         let shard_fn_ref = &shard_fn;
         let shared_ref = &shared;
-        let worker_stacks = &mut maps.worker_stacks;
 
-        let scope_res: Result<(), ShardedError> = thread_scope(|s| {
-            let mut handles: [Option<crate::thread::ScopeJoinHandle<'_, ()>>; MAX_SHARDS] =
-                [const { None }; MAX_SHARDS];
+        thread_scope(|s| -> Result<(), ShardedError> {
+            let mut handles: [Option<crate::thread::ScopeJoinHandle<'_, ShardOutcome<R>>>;
+                MAX_SHARDS] = [const { None }; MAX_SHARDS];
 
             for (w_idx, stack_opt) in worker_stacks
                 .iter_mut()
@@ -664,12 +699,14 @@ impl ShardedRuntime {
                 .enumerate()
             {
                 let Some(stack_ref) = stack_opt.as_mut() else {
+                    shared_ref.has_init_err.store(true, Ordering::Release);
                     let unspawned = party_count.saturating_sub(w_idx as u32);
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
                     return Err(ShardedError::Topology(Errno::EINVAL));
                 };
                 let Some(worker_arena) = shard_arenas.get_mut(w_idx + 1).and_then(Option::take)
                 else {
+                    shared_ref.has_init_err.store(true, Ordering::Release);
                     let unspawned = party_count.saturating_sub(w_idx as u32);
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
                     return Err(ShardedError::Topology(Errno::EINVAL));
@@ -677,6 +714,7 @@ impl ShardedRuntime {
                 let sid = ShardId::new((w_idx + 1) as u16);
                 let default_core = SINGLE_SHARD_TOPOLOGY.core_for_shard(ShardId::ZERO).copied();
                 let Some(core) = topology_ref.core_for_shard(sid).copied().or(default_core) else {
+                    shared_ref.has_init_err.store(true, Ordering::Release);
                     let unspawned = party_count.saturating_sub(w_idx as u32);
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
                     return Err(ShardedError::Topology(Errno::EINVAL));
@@ -687,7 +725,7 @@ impl ShardedRuntime {
                     ThreadConfig::new()
                 };
                 match s.spawn(stack_ref, tcfg, move || {
-                    run_one_shard(sid, worker_arena, shared_ref, shard_fn_ref);
+                    run_one_shard(sid, worker_arena, shared_ref, shard_fn_ref)
                 }) {
                     Ok(h) => {
                         if let Some(dst) = handles.get_mut(w_idx) {
@@ -695,7 +733,7 @@ impl ShardedRuntime {
                         }
                     }
                     Err((terr, _)) => {
-                        shared_ref.record_init_err(ShardedError::Thread(terr));
+                        shared_ref.has_init_err.store(true, Ordering::Release);
                         let unspawned = party_count.saturating_sub(w_idx as u32);
                         shared_ref.ready_barrier.arrive_aborted(unspawned);
                         return Err(ShardedError::Thread(terr));
@@ -703,116 +741,88 @@ impl ShardedRuntime {
                 }
             }
 
-            if let Some(arena0) = shard_arenas.first_mut().and_then(Option::take) {
-                run_one_shard(ShardId::ZERO, arena0, shared_ref, shard_fn_ref);
+            let res0 = shard_arenas.first_mut().and_then(Option::take).map_or_else(
+                || {
+                    shared_ref.has_init_err.store(true, Ordering::Release);
+                    let _ = shared_ref.ready_barrier.wait();
+                    ShardOutcome::InitErr(ShardedError::Topology(Errno::EINVAL))
+                },
+                |arena0| run_one_shard(ShardId::ZERO, arena0, shared_ref, shard_fn_ref),
+            );
+
+            let mut init_err: Option<ShardedError> = None;
+            let mut work_err: Option<ShardedError> = None;
+
+            match res0 {
+                ShardOutcome::Ok(val) => {
+                    let _ = out_vec.try_push(val);
+                }
+                ShardOutcome::InitErr(e) => init_err = Some(e),
+                ShardOutcome::InitAborted => {}
+                ShardOutcome::WorkErr(e) => work_err = Some(e),
             }
 
             for h in handles.into_iter().flatten() {
-                h.join()?;
-            }
-            Ok(())
-        });
-        scope_res?;
-
-        if shared.has_init_err.load(Ordering::Acquire) {
-            // SAFETY: Initialized by the winning thread before returning.
-            let uninit_e = unsafe { ptr::read(shared.init_err.get()) };
-            // SAFETY: Guaranteed initialized when `has_init_err == true`.
-            return Err(unsafe { uninit_e.assume_init() });
-        }
-        if shared.has_work_err.load(Ordering::Acquire) {
-            if needs_drop::<R>() {
-                let mut mask = shared.output_init_mask.load(Ordering::Acquire);
-                while mask != 0 {
-                    let idx = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    if let Some(cell) = out_cells.get(idx) {
-                        let ptr_mut = cell.get();
-                        // SAFETY: `ptr_mut` points to `MaybeUninit<R>` initialized by shard `idx`.
-                        let slot_mut = unsafe { &mut *ptr_mut };
-                        // SAFETY: Initialized once before `done_barrier`.
-                        unsafe {
-                            slot_mut.assume_init_drop();
+                match h.join() {
+                    Ok(ShardOutcome::Ok(val)) => {
+                        if init_err.is_none() && work_err.is_none() {
+                            let _ = out_vec.try_push(val);
+                        }
+                    }
+                    Ok(ShardOutcome::InitErr(e)) => {
+                        if init_err.is_none() {
+                            init_err = Some(e);
+                        }
+                    }
+                    Ok(ShardOutcome::InitAborted) => {}
+                    Ok(ShardOutcome::WorkErr(e)) => {
+                        if work_err.is_none() {
+                            work_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if init_err.is_none() {
+                            init_err = Some(ShardedError::Thread(e));
                         }
                     }
                 }
             }
-            // SAFETY: Initialized by the winning thread before `done_barrier`.
-            let uninit_e = unsafe { ptr::read(shared.work_err.get()) };
-            // SAFETY: Guaranteed initialized when `has_work_err == true`.
-            return Err(unsafe { uninit_e.assume_init() });
-        }
 
-        let raw_ptr = out_cells.as_ptr().cast::<R>().cast_mut();
-        // SAFETY: Every shard `0..n` wrote `Ok(R)` into `out_cells[i]` before `done_barrier`.
-        let initialized_slice = unsafe { core::slice::from_raw_parts_mut(raw_ptr, n) };
-        Ok(initialized_slice)
-    }
-
-    /// One-shot convenience launcher mapping NUMA-local [`ShardedMaps`] automatically, executing
-    /// `shard_fn`, and copying the `N` per-shard outputs into `out_arena`.
-    pub fn run<'out, M, R, F>(
-        out_arena: &mut Arena<'out>,
-        clock: OsClock,
-        config: ShardedConfig,
-        shard_fn: F,
-    ) -> Result<&'out mut [R], ShardedError>
-    where
-        M: Send + 'static,
-        R: Send + 'static,
-        F: for<'s> Fn(&mut ShardRuntime<'s, M>) -> Result<R, Errno> + Sync,
-    {
-        #[allow(clippy::cast_possible_truncation)]
-        let base_est = config
-            .topology
-            .as_ref()
-            .map_or(MAX_SHARDS as u16, TopologyMap::num_shards);
-        let n_est = config.max_shards.map_or(base_est, |m| base_est.min(m));
-        let coord_bytes = SmpMesh::<M>::estimate_arena_bytes(n_est, config.smp_ring_capacity)
-            .saturating_add(size_of::<R>().saturating_mul(n_est as usize))
-            .saturating_add(512 * 1024)
-            .max(2 * 1024 * 1024);
-        let mut maps = ShardedMaps::new_numa_local(coord_bytes, &config)?;
-        let res_slice = Self::run_with_maps::<M, R, _>(&mut maps, clock, &config, shard_fn)?;
-        let n = res_slice.len();
-        let raw_out = out_arena.alloc_uninit::<R>(n)?;
-        for (dst, src) in raw_out.iter_mut().zip(res_slice.iter_mut()) {
-            #[allow(unsafe_code)]
-            // SAFETY: Moves each initialized `R` out of `maps.coord_map` once before `maps` drops.
-            let val = unsafe { ptr::read(src) };
-            let _ = dst.write(val);
-        }
-        #[allow(unsafe_code)]
-        let ptr_r = raw_out.as_mut_ptr().cast::<R>();
-        #[allow(unsafe_code)]
-        // SAFETY: All `n` elements in `raw_out` were initialized above.
-        Ok(unsafe { core::slice::from_raw_parts_mut(ptr_r, n) })
+            if let Some(e) = init_err {
+                return Err(e);
+            }
+            if let Some(e) = work_err {
+                return Err(e);
+            }
+            Ok(())
+        })
     }
 }
 
-#[allow(unsafe_code, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 fn run_one_shard<'s, M, R, F>(
     sid: ShardId,
     mut arena: Arena<'s>,
-    shared: &SharedLaunchState<'s, M, R>,
+    shared: &SharedLaunchState<'s, M>,
     shard_fn: &F,
-) where
+) -> ShardOutcome<R>
+where
     M: Send + 's,
     R: Send + 's,
     F: Fn(&mut ShardRuntime<'s, M>) -> Result<R, Errno> + Sync,
 {
     let Some(&core_info) = shared.topology.core_for_shard(sid) else {
-        shared.record_init_err(ShardedError::Topology(Errno::EINVAL));
+        shared.has_init_err.store(true, Ordering::Release);
         let _ = shared.ready_barrier.wait();
-        return;
+        return ShardOutcome::InitErr(ShardedError::Topology(Errno::EINVAL));
     };
 
     if shared.config.pin_threads
         && let Err(err) = set_thread_affinity(&core_info.cpuset())
     {
-        shared.record_init_err(ShardedError::Topology(err));
+        shared.has_init_err.store(true, Ordering::Release);
         let _ = shared.ready_barrier.wait();
-        return;
+        return ShardOutcome::InitErr(ShardedError::Topology(err));
     }
 
     let mut rcfg = shared.config.reactor;
@@ -822,18 +832,19 @@ fn run_one_shard<'s, M, R, F>(
     let mut reactor = match UringReactor::new_in(&mut arena, shared.clock, rcfg) {
         Ok(r) => r,
         Err(rerr) => {
-            shared.record_init_err(ShardedError::Reactor {
+            shared.has_init_err.store(true, Ordering::Release);
+            let _ = shared.ready_barrier.wait();
+            return ShardOutcome::InitErr(ShardedError::Reactor {
                 shard: sid,
                 err: rerr,
             });
-            let _ = shared.ready_barrier.wait();
-            return;
         }
     };
     reactor.executor().set_topology(shared.topology);
 
     let mut io_pool_ref = None;
     let mut buf_reg_mode = BufRegMode::None;
+    let mut local_init_err: Option<ShardedError> = None;
     if !shared.has_init_err.load(Ordering::Acquire)
         && let Some(pcfg) = shared.config.io_pool
     {
@@ -845,45 +856,51 @@ fn run_one_shard<'s, M, R, F>(
                         io_pool_ref = Some(&*pref);
                     }
                     Err(err) => {
-                        shared.record_init_err(ShardedError::Topology(err));
+                        local_init_err = Some(ShardedError::Topology(err));
+                        shared.has_init_err.store(true, Ordering::Release);
                     }
                 },
                 Err(aerr) => {
-                    shared.record_init_err(ShardedError::IoPool {
+                    local_init_err = Some(ShardedError::IoPool {
                         shard: sid,
                         err: IoPoolError::Alloc(aerr),
                     });
+                    shared.has_init_err.store(true, Ordering::Release);
                 }
             },
             Err(perr) => {
-                shared.record_init_err(ShardedError::IoPool {
+                local_init_err = Some(ShardedError::IoPool {
                     shard: sid,
                     err: perr,
                 });
+                shared.has_init_err.store(true, Ordering::Release);
             }
         }
     }
 
-    let Some(endpoint_ref) = shared.endpoints.get(sid.as_usize()) else {
-        shared.record_init_err(ShardedError::MeshAlloc(AllocError::OutOfMemory));
+    let Some(ep) = shared.mesh.claim_endpoint(sid) else {
+        shared.has_init_err.store(true, Ordering::Release);
         let _ = shared.ready_barrier.wait();
-        return;
+        return ShardOutcome::InitErr(ShardedError::MeshAlloc(AllocError::OutOfMemory));
+    };
+    let endpoint_ref = match arena.alloc_val(ep) {
+        Ok(ep_ref) => &*ep_ref,
+        Err(aerr) => {
+            shared.has_init_err.store(true, Ordering::Release);
+            let _ = shared.ready_barrier.wait();
+            return ShardOutcome::InitErr(ShardedError::MeshAlloc(aerr));
+        }
     };
 
-    // SAFETY: `reactor`'s `RemoteWakeHandle` lives in `arena` (`'s`), which outlives `teardown_barrier`.
-    unsafe {
-        endpoint_ref.bind_uring_wakeup(reactor.raw_ring_fd(), reactor.ring().remote_wake_handle());
-    }
-    // SAFETY: `endpoint_ref` lives for `'s` and is unbound before `reactor` drops.
-    let binding = unsafe { endpoint_ref.reactor_binding_raw() };
-    reactor.bind_smp(binding);
+    endpoint_ref.bind_uring_wakeup(reactor.raw_ring_fd(), reactor.ring().remote_wake_handle());
+    reactor.bind_smp(endpoint_ref);
 
     let _ = shared.ready_barrier.wait();
     if shared.has_init_err.load(Ordering::Acquire) {
         shared.mesh.disable_all_kernel_wakeups();
         endpoint_ref.unbind_uring_wakeup();
         reactor.unbind_smp();
-        return;
+        return local_init_err.map_or(ShardOutcome::InitAborted, ShardOutcome::InitErr);
     }
 
     let mut rt = ShardRuntime {
@@ -891,30 +908,19 @@ fn run_one_shard<'s, M, R, F>(
         core_info,
         topology: shared.topology,
         endpoint: endpoint_ref,
-        reactor: ManuallyDrop::new(reactor),
+        reactor,
         io_pool: io_pool_ref,
         buf_reg_mode,
         arena,
     };
 
-    let res = shard_fn(&mut rt);
-    match res {
-        Ok(val) => {
-            if let Some(out_cell) = shared.outputs.get(sid.as_usize()) {
-                // SAFETY: Exclusive slot `outputs[sid]` written once prior to `done_barrier`.
-                unsafe {
-                    ptr::write(out_cell.get(), MaybeUninit::new(val));
-                }
-                let _ = shared
-                    .output_init_mask
-                    .fetch_or(1u64 << sid.as_u16(), Ordering::Release);
-            }
-        }
+    let outcome = match shard_fn(&mut rt) {
+        Ok(val) => ShardOutcome::Ok(val),
         Err(err) => {
-            shared.record_work_err(ShardedError::Workload { shard: sid, err });
             shared.mesh.request_shutdown();
+            ShardOutcome::WorkErr(ShardedError::Workload { shard: sid, err })
         }
-    }
+    };
 
     let prev_fin = shared.finished_count.fetch_add(1, Ordering::AcqRel);
     if prev_fin.wrapping_add(1) == u32::from(shared.topology.num_shards()) {
@@ -930,11 +936,10 @@ fn run_one_shard<'s, M, R, F>(
 
     let _ = shared.teardown_barrier.wait();
 
-    // SAFETY: All peers have cleared `ring_fd` / `RemoteWakeHandle` across `teardown_barrier`;
-    // now synchronously drain & close this shard's `UringReactor`!
-    unsafe {
-        ManuallyDrop::drop(&mut rt.reactor);
-    }
+    // All peers have cleared `ring_fd` / `RemoteWakeHandle` across `teardown_barrier`;
+    // dropping `rt` synchronously drains & closes this shard's `UringReactor`.
+    drop(rt);
+    outcome
 }
 
 #[inline]

@@ -2,7 +2,6 @@ use core::cell::Cell;
 use core::fmt;
 use core::future::Future;
 use core::mem;
-use core::ptr;
 
 use rcore_alloc::{Align, AllocError, Arena};
 use rcore_bytes::ByteBuf;
@@ -15,7 +14,7 @@ use rcore_net::SocketAddr;
 use rcore_rand::{Rng, Seed};
 use rcore_runtime::trace::{Field, Level, OverflowPolicy, SpanId, Tracer};
 use rcore_runtime::{
-    InlineSlabConfig, ShardConfig, ShardCtx, ShardExecutor, TaskExecState, WaitKind,
+    BuggifyHook, InlineSlabConfig, ShardConfig, ShardCtx, ShardExecutor, TaskExecState, WaitKind,
 };
 use rcore_sys::Errno;
 use rcore_time::{Duration, Instant};
@@ -244,19 +243,15 @@ impl<'a> FaultBridge<'a> {
     }
 }
 
-#[allow(unsafe_code)]
-fn sim_buggify_hook(raw_ctx: *const (), site: &'static str, _rng: &mut Rng) -> bool {
-    if raw_ctx.is_null() {
-        return false;
+impl BuggifyHook for FaultBridge<'_> {
+    fn eval(&self, site: &'static str, _rng: &mut Rng) -> bool {
+        let mut site_hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &b in site.as_bytes() {
+            site_hash ^= u64::from(b);
+            site_hash = site_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.with(|fc| fc.eval_buggify(site_hash, self.cur_ns.get(), self.cur_node.get()))
     }
-    let mut site_hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in site.as_bytes() {
-        site_hash ^= u64::from(b);
-        site_hash = site_hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    // SAFETY: `raw_ctx` points to the arena-pinned `&'a FaultBridge<'a>` living as long as `SimEngine`.
-    let bridge = unsafe { &*raw_ctx.cast::<FaultBridge<'_>>() };
-    bridge.with(|fc| fc.eval_buggify(site_hash, bridge.cur_ns.get(), bridge.cur_node.get()))
 }
 
 struct ShardSimSlot<'a> {
@@ -934,7 +929,6 @@ impl<'a> SimEngine<'a> {
             (np.boot_epoch, np.clock.now_instant())
         };
 
-        let bridge_ptr = ptr::from_ref(self.fault_bridge).cast::<()>();
         let k_shards = self.cfg.shards_per_node;
 
         for s in 0..k_shards {
@@ -964,7 +958,7 @@ impl<'a> SimEngine<'a> {
                 ShardExecutor::new_in(node_arena, scfg).map_err(|_| AllocError::OutOfMemory)?;
             #[cfg(target_os = "linux")]
             exec.set_topology(self.node_topology);
-            exec.set_buggify_hook(true, sim_buggify_hook, bridge_ptr);
+            exec.set_buggify_hook(true, self.fault_bridge);
 
             let pool_cfg = IoPoolConfig::page_4k(self.cfg.io_bufs_per_shard, self.cfg.io_buf_size);
             let pool_val =

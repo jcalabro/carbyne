@@ -1,6 +1,4 @@
 use rcore_sys::CpuFeatures;
-#[cfg(all(not(miri), target_arch = "aarch64"))]
-use rcore_sys::invariant;
 
 /// Reflected IEEE 802.3 CRC-32 polynomial (used by gzip, zlib, Ethernet, PNG).
 const POLY: u32 = 0xEDB8_8320;
@@ -192,46 +190,26 @@ pub const fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
 #[target_feature(enable = "crc")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
-#[allow(unsafe_code, clippy::cast_ptr_alignment)]
-unsafe fn __rcore_isa_arm_crc32(init: u32, data: &[u8]) -> u32 {
+#[allow(unsafe_code)]
+fn __rcore_isa_arm_crc32(init: u32, data: &[u8]) -> u32 {
     use core::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
 
-    let mut ptr = data.as_ptr();
-    let mut rem = data.len();
     let mut crc = !init;
-
-    while rem >= 8 {
-        // SAFETY: `rem >= 8`.
-        let word = unsafe { ptr.cast::<u64>().read_unaligned() };
-        crc = __crc32d(crc, word);
-        // SAFETY: `rem >= 8`.
-        ptr = unsafe { ptr.add(8) };
-        rem -= 8;
+    let (chunks, mut rem) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        crc = __crc32d(crc, u64::from_le_bytes(chunk));
     }
-    if rem >= 4 {
-        // SAFETY: `rem >= 4`.
-        let word = unsafe { ptr.cast::<u32>().read_unaligned() };
-        crc = __crc32w(crc, word);
-        // SAFETY: `rem >= 4`.
-        ptr = unsafe { ptr.add(4) };
-        rem -= 4;
+    if let Some((&w, rest)) = rem.split_first_chunk::<4>() {
+        crc = __crc32w(crc, u32::from_le_bytes(w));
+        rem = rest;
     }
-    if rem >= 2 {
-        // SAFETY: `rem >= 2`.
-        let half = unsafe { ptr.cast::<u16>().read_unaligned() };
-        crc = __crc32h(crc, half);
-        // SAFETY: `rem >= 2`.
-        ptr = unsafe { ptr.add(2) };
-        rem -= 2;
+    if let Some((&h, rest)) = rem.split_first_chunk::<2>() {
+        crc = __crc32h(crc, u16::from_le_bytes(h));
+        rem = rest;
     }
-    if rem == 1 {
-        // SAFETY: `rem == 1`.
-        let byte = unsafe { ptr.read() };
-        crc = __crc32b(crc, byte);
-        rem = 0;
+    if let Some((&b, _)) = rem.split_first() {
+        crc = __crc32b(crc, b);
     }
-
-    invariant!(rem == 0);
     !crc
 }
 

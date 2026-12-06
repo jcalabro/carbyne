@@ -2,6 +2,8 @@
 
 #[cfg(not(miri))]
 use core::arch::{asm, global_asm};
+#[cfg(not(miri))]
+use core::ptr;
 
 #[cfg(not(miri))]
 pub(super) const SYS_READ: usize = 0;
@@ -192,53 +194,245 @@ pub(super) fn trap() -> ! {
 }
 
 // ============================================================================
-// Linux x86_64 Raw System Call Wrappers (`syscall` ABI)
+// Linux x86_64 Raw System Call Primitives (`syscall` ABI)
 // ============================================================================
 //
-// Pointer-accepting syscalls pass raw `*const u8` / `*mut u8` operands directly
-// into `asm!` rather than stripping provenance via `.addr()`, preserving Rust
-// Strict Provenance and preventing LLVM from dead-store-eliminating or
-// constant-folding user buffers across syscalls under LTO.
+// All pointer arguments pass through `Arg(*const u8)` directly into `asm!`
+// rather than stripping provenance via `.addr()`, preserving Rust Strict
+// Provenance and preventing LLVM from dead-store-eliminating or constant-
+// folding user buffers across syscalls under LTO.
+
+#[cfg(not(miri))]
+#[derive(Clone, Copy)]
+pub(super) struct Arg(*const u8);
+
+#[cfg(not(miri))]
+impl Arg {
+    #[inline]
+    pub(super) const fn int(v: usize) -> Self {
+        Self(ptr::without_provenance(v))
+    }
+
+    #[inline]
+    pub(super) const fn ptr<T>(p: *const T) -> Self {
+        Self(p.cast::<u8>())
+    }
+
+    #[inline]
+    pub(super) const fn mut_ptr<T>(p: *mut T) -> Self {
+        Self(p.cast::<u8>())
+    }
+}
 
 #[cfg(not(miri))]
 #[inline]
-pub(super) unsafe fn syscall1(nr: usize, a1: usize) -> isize {
+pub(super) unsafe fn syscall0(nr: usize) -> isize {
     let ret: isize;
-
-    // SAFETY: Caller upholds the Linux x86_64 syscall contract for `nr`.
+    // SAFETY: Caller upholds the Linux x86_64 0-argument syscall contract for `nr`.
     unsafe {
         asm!(
             "syscall",
             inlateout("rax") nr => ret,
-            in("rdi") a1,
             out("rcx") _,
             out("r11") _,
             options(nostack),
         );
     }
-
     ret
 }
 
 #[cfg(not(miri))]
 #[inline]
-pub(super) unsafe fn syscall_write(fd: usize, buf: *const u8, len: usize) -> isize {
+pub(super) unsafe fn syscall1(nr: usize, a1: Arg) -> isize {
     let ret: isize;
-
-    // SAFETY: Caller guarantees `[buf..buf + len]` is readable for the syscall duration.
+    // SAFETY: Caller upholds the Linux x86_64 1-argument syscall contract for `nr`.
     unsafe {
         asm!(
             "syscall",
-            inlateout("rax") SYS_WRITE => ret,
-            in("rdi") fd,
-            in("rsi") buf,
-            in("rdx") len,
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall2(nr: usize, a1: Arg, a2: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 2-argument syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            in("rsi") a2.0,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall3(nr: usize, a1: Arg, a2: Arg, a3: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 3-argument syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            in("rsi") a2.0,
+            in("rdx") a3.0,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall3_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 3-argument read-only syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            in("rsi") a2.0,
+            in("rdx") a3.0,
             out("rcx") _,
             out("r11") _,
             options(nostack, readonly),
         );
     }
+    ret
+}
 
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall4(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 4-argument syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            in("rsi") a2.0,
+            in("rdx") a3.0,
+            in("r10") a4.0,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall4_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 4-argument read-only syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            in("rsi") a2.0,
+            in("rdx") a3.0,
+            in("r10") a4.0,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack, readonly),
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall5(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg, a5: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 5-argument syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            in("rsi") a2.0,
+            in("rdx") a3.0,
+            in("r10") a4.0,
+            in("r8") a5.0,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall5_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg, a5: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 5-argument read-only syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            in("rsi") a2.0,
+            in("rdx") a3.0,
+            in("r10") a4.0,
+            in("r8") a5.0,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack, readonly),
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn syscall6(
+    nr: usize,
+    a1: Arg,
+    a2: Arg,
+    a3: Arg,
+    a4: Arg,
+    a5: Arg,
+    a6: Arg,
+) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux x86_64 6-argument syscall contract for `nr`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a1.0,
+            in("rsi") a2.0,
+            in("rdx") a3.0,
+            in("r10") a4.0,
+            in("r8") a5.0,
+            in("r9") a6.0,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
     ret
 }
 
@@ -253,540 +447,28 @@ pub(super) unsafe fn syscall_mmap(
     offset: usize,
 ) -> *mut u8 {
     let ret: *mut u8;
-
     // SAFETY: Caller upholds the Linux x86_64 `mmap(2)` syscall contract.
     unsafe {
         asm!(
             "syscall",
-            inlateout("rax") SYS_MMAP => ret,
+            in("rax") SYS_MMAP,
             in("rdi") addr,
             in("rsi") len,
             in("rdx") prot,
             in("r10") flags,
             in("r8") fd,
             in("r9") offset,
+            lateout("rax") ret,
             out("rcx") _,
             out("r11") _,
             options(nostack),
         );
     }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_mprotect(addr: *mut u8, len: usize, prot: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller guarantees `[addr..addr + len]` is a valid page-aligned owned span.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_MPROTECT => ret,
-            in("rdi") addr,
-            in("rsi") len,
-            in("rdx") prot,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_munmap(addr: *mut u8, len: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller guarantees exclusive ownership and no live references into `[addr..addr + len]`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_MUNMAP => ret,
-            in("rdi") addr,
-            in("rsi") len,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_madvise(addr: *mut u8, len: usize, advice: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller guarantees `[addr..addr + len]` is owned and `advice` is memory-safe.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_MADVISE => ret,
-            in("rdi") addr,
-            in("rsi") len,
-            in("rdx") advice,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_mlock2(addr: *mut u8, len: usize, flags: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller guarantees `[addr..addr + len]` is an owned mapping.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_MLOCK2 => ret,
-            in("rdi") addr,
-            in("rsi") len,
-            in("rdx") flags,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_mlock(addr: *mut u8, len: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller guarantees `[addr..addr + len]` is an owned mapping.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_MLOCK => ret,
-            in("rdi") addr,
-            in("rsi") len,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_clock_gettime(clock_id: usize, tp: *mut u8) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes a valid writable `Timespec` pointer `tp` with intact provenance.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_CLOCK_GETTIME => ret,
-            in("rdi") clock_id,
-            in("rsi") tp,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_getrusage(who: usize, usage: *mut u8) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes a valid writable `Rusage` pointer `usage` with intact provenance.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_GETRUSAGE => ret,
-            in("rdi") who,
-            in("rsi") usage,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_getrandom(buf: *mut u8, len: usize, flags: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller guarantees `[buf..buf + len]` is writable for the syscall duration.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_GETRANDOM => ret,
-            in("rdi") buf,
-            in("rsi") len,
-            in("rdx") flags,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_read(fd: usize, buf: *mut u8, len: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller guarantees `[buf..buf + len]` is writable for the syscall duration.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_READ => ret,
-            in("rdi") fd,
-            in("rsi") buf,
-            in("rdx") len,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller upholds the Linux x86_64 syscall contract for `nr`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_pipe2(fds: *mut i32, flags: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller guarantees `fds` points to writable `[i32; 2]`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_PIPE2 => ret,
-            in("rdi") fds,
-            in("rsi") flags,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_openat2(
-    dfd: usize,
-    filename: *const u8,
-    how: *const u8,
-    size: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes NUL-terminated `filename` and valid `OpenHow` of `size` bytes.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_OPENAT2 => ret,
-            in("rdi") dfd,
-            in("rsi") filename,
-            in("rdx") how,
-            in("r10") size,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_mkdirat(dfd: usize, pathname: *const u8, mode: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes NUL-terminated `pathname`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_MKDIRAT => ret,
-            in("rdi") dfd,
-            in("rsi") pathname,
-            in("rdx") mode,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_unlinkat(dfd: usize, pathname: *const u8, flags: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes NUL-terminated `pathname`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_UNLINKAT => ret,
-            in("rdi") dfd,
-            in("rsi") pathname,
-            in("rdx") flags,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_bind(fd: usize, addr: *const u8, addrlen: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes readable `[addr..addr + addrlen]`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_BIND => ret,
-            in("rdi") fd,
-            in("rsi") addr,
-            in("rdx") addrlen,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_getsockname(fd: usize, addr: *mut u8, addrlen: *mut u32) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes writable `addr` and `addrlen`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_GETSOCKNAME => ret,
-            in("rdi") fd,
-            in("rsi") addr,
-            in("rdx") addrlen,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_setsockopt(
-    fd: usize,
-    level: usize,
-    optname: usize,
-    optval: *const u8,
-    optlen: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes readable `[optval..optval + optlen]`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_SETSOCKOPT => ret,
-            in("rdi") fd,
-            in("rsi") level,
-            in("rdx") optname,
-            in("r10") optval,
-            in("r8") optlen,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_io_uring_setup(entries: usize, params: *mut u8) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes writable `IoUringParams` pointer `params` with intact provenance.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_IO_URING_SETUP => ret,
-            in("rdi") entries,
-            in("rsi") params,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_io_uring_enter(
-    fd: usize,
-    to_submit: usize,
-    min_complete: usize,
-    flags: usize,
-    arg: *const u8,
-    argsz: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller upholds the `io_uring_enter(2)` contract for `fd`, SQ/CQ rings, and `arg`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_IO_URING_ENTER => ret,
-            in("rdi") fd,
-            in("rsi") to_submit,
-            in("rdx") min_complete,
-            in("r10") flags,
-            in("r8") arg,
-            in("r9") argsz,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_symlinkat(
-    target: *const u8,
-    newdirfd: usize,
-    linkpath: *const u8,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes NUL-terminated `target` and `linkpath` pointers with intact provenance.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_SYMLINKAT => ret,
-            in("rdi") target,
-            in("rsi") newdirfd,
-            in("rdx") linkpath,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_io_uring_register(
-    fd: usize,
-    opcode: usize,
-    arg: *mut u8,
-    nr_args: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller upholds the `io_uring_register(2)` contract for `opcode` and `(arg, nr_args)`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_IO_URING_REGISTER => ret,
-            in("rdi") fd,
-            in("rsi") opcode,
-            in("rdx") arg,
-            in("r10") nr_args,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
     ret
 }
 
 // ============================================================================
-// Phase 6: Freestanding `clone3` Thread Trampoline, `futex`, Signals & Affinity
+// Freestanding `clone3` Thread Trampoline
 // ============================================================================
 
 #[cfg(not(miri))]
@@ -841,326 +523,3 @@ global_asm!(
     ".section .note.GNU-stack, \"\", @progbits",
     ".previous",
 );
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall0(nr: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller upholds the Linux x86_64 0-argument syscall contract for `nr`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") nr => ret,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_rt_sigprocmask(
-    how: usize,
-    set: *const u8,
-    oldset: *mut u8,
-    sigsetsize: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes valid 8-byte `kernel_sigset_t` pointers (or null).
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_RT_SIGPROCMASK => ret,
-            in("rdi") how,
-            in("rsi") set,
-            in("rdx") oldset,
-            in("r10") sigsetsize,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_futex(
-    uaddr: *const u32,
-    futex_op: usize,
-    val: u32,
-    timeout: *const u8,
-    uaddr2: *const u32,
-    val3: u32,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller upholds the `futex(2)` contract for `uaddr`, `futex_op`, and `timeout`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_FUTEX => ret,
-            in("rdi") uaddr,
-            in("rsi") futex_op,
-            in("rdx") usize::try_from(val).unwrap_or(0),
-            in("r10") timeout,
-            in("r8") uaddr2,
-            in("r9") usize::try_from(val3).unwrap_or(0),
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_futex_waitv(
-    waiters: *const u8,
-    nr_futexes: usize,
-    flags: usize,
-    timeout: *const u8,
-    clockid: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes valid `FutexWaitv` slice and optional `KernelTimespec`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_FUTEX_WAITV => ret,
-            in("rdi") waiters,
-            in("rsi") nr_futexes,
-            in("rdx") flags,
-            in("r10") timeout,
-            in("r8") clockid,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_sched_setaffinity(
-    pid: usize,
-    cpusetsize: usize,
-    mask: *const u8,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes readable `[mask..mask + cpusetsize]`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_SCHED_SETAFFINITY => ret,
-            in("rdi") pid,
-            in("rsi") cpusetsize,
-            in("rdx") mask,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_sched_getaffinity(
-    pid: usize,
-    cpusetsize: usize,
-    mask: *mut u8,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes writable `[mask..mask + cpusetsize]`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_SCHED_GETAFFINITY => ret,
-            in("rdi") pid,
-            in("rsi") cpusetsize,
-            in("rdx") mask,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_clone3_process(cl_args: *const u8, size: usize) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes a non-`CLONE_VM` `CloneArgs` so the child process inherits a COW copy
-    // of the current thread stack and may safely return from inline `asm!`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_CLONE3 => ret,
-            in("rdi") cl_args,
-            in("rsi") size,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_waitid(
-    which: usize,
-    upid: usize,
-    infop: *mut u8,
-    options: usize,
-    rusage: *mut u8,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes writable `siginfo_t` (`>= 128` bytes) and optional `Rusage`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_WAITID => ret,
-            in("rdi") which,
-            in("rsi") upid,
-            in("rdx") infop,
-            in("r10") options,
-            in("r8") rusage,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_signalfd4(
-    ufd: usize,
-    user_mask: *const u8,
-    sizemask: usize,
-    flags: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes a valid 8-byte `kernel_sigset_t` pointer `user_mask`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_SIGNALFD4 => ret,
-            in("rdi") ufd,
-            in("rsi") user_mask,
-            in("rdx") sizemask,
-            in("r10") flags,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_execveat(
-    dfd: usize,
-    filename: *const u8,
-    argv: *const *const u8,
-    envp: *const *const u8,
-    flags: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes NUL-terminated `filename`, `argv`, and `envp` pointer arrays.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_EXECVEAT => ret,
-            in("rdi") dfd,
-            in("rsi") filename,
-            in("rdx") argv,
-            in("r10") envp,
-            in("r8") flags,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_pidfd_send_signal(
-    pidfd: usize,
-    sig: usize,
-    info: *const u8,
-    flags: usize,
-) -> isize {
-    let ret: isize;
-
-    // SAFETY: Caller passes valid `pidfd` and optional `siginfo_t`.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_PIDFD_SEND_SIGNAL => ret,
-            in("rdi") pidfd,
-            in("rsi") sig,
-            in("rdx") info,
-            in("r10") flags,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack, readonly),
-        );
-    }
-
-    ret
-}
-
-#[cfg(not(miri))]
-#[inline]
-pub(super) unsafe fn syscall_clone_process(flags_and_sig: usize, pidfd_out: *mut i32) -> isize {
-    let ret: isize;
-
-    // SAFETY: Non-`CLONE_VM` `clone(flags_and_sig, 0, pidfd_out, 0, 0)` forks a COW stack copy.
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") SYS_CLONE => ret,
-            in("rdi") flags_and_sig,
-            in("rsi") 0usize,
-            in("rdx") pidfd_out,
-            in("r10") 0usize,
-            in("r8") 0usize,
-            out("rcx") _,
-            out("r11") _,
-            options(nostack),
-        );
-    }
-
-    ret
-}
