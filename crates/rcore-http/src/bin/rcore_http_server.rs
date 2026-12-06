@@ -26,6 +26,7 @@ use rcore_http::{
 use rcore_io::{IoPoolConfig, bind_tcp_listener};
 use rcore_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use rcore_rand::Seed;
+use rcore_runtime::signal::{SignalCap, SignalSet};
 use rcore_runtime::{ShardedConfig, ShardedRuntime};
 use rcore_sys::{Errno, ProcessArgs};
 use rcore_text::parse_u64_ascii;
@@ -91,16 +92,13 @@ fn handle_request(
             }
         },
         RouteMatch::MethodNotAllowed { allowed } => {
-            res.set_status(StatusCode::METHOD_NOT_ALLOWED);
-            let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
-            let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
-            let _ = allowed.format_allow(&mut allow_buf);
-            res.empty(StatusCode::METHOD_NOT_ALLOWED);
+            res.method_not_allowed(allowed);
         }
         RouteMatch::NotFound => res.text(StatusCode::NOT_FOUND, "not found\n"),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn main(args: ProcessArgs) -> i32 {
     let mut port: u16 = 8080;
     let mut max_shards: u16 = 4;
@@ -167,6 +165,20 @@ fn main(args: ProcessArgs) -> i32 {
         let http_cfg = ServerConfig::STANDARD;
 
         let ctx = shard.reactor().ctx();
+
+        // Watch SIGTERM / SIGINT / SIGHUP / SIGQUIT on shard 0 via signalfd for clean shutdown
+        // (ShardedRuntime masks async signals across worker threads so signalfd handles them).
+        if shard.shard_id().as_u16() == 0
+            && let Ok((sig_cap, _)) = SignalCap::open_masked(SignalSet::shutdown_and_reload())
+        {
+            let _ = shard.spawn(async move {
+                if let Some(buf) = io_pool.acquire_one() {
+                    let (_res, _buf) = sig_cap.recv_one(ctx, buf, None).await;
+                }
+                rcore_sys::exit(0);
+            });
+        }
+
         let _ = shard.spawn(async move {
             loop {
                 match ctx.accept(&listener, None).await {

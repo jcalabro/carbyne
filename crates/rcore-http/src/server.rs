@@ -21,6 +21,7 @@ use crate::h1::{
     encode_response_head, parse_request_head,
 };
 use crate::h2::{FrameHeader, H2Connection, H2ErrorCode, H2Event, H2RequestHeaders, H2Role};
+use crate::router::MethodMask;
 use crate::types::{
     DEFAULT_MAX_HEADERS, HeaderError, HeaderName, HeaderValue, Headers, HttpLimits, Method,
     StatusCode, Version, WellKnownHeader,
@@ -117,6 +118,7 @@ pub struct ResponseBuilder<'a> {
     headers: Headers<'a, 32>,
     body: ByteBuf<'a>,
     static_body: Option<&'a [u8]>,
+    allow_mask: Option<MethodMask>,
 }
 
 impl<'a> ResponseBuilder<'a> {
@@ -129,6 +131,7 @@ impl<'a> ResponseBuilder<'a> {
             headers: Headers::new(),
             body: ByteBuf::from_uninit_slice(body_backing),
             static_body: None,
+            allow_mask: None,
         }
     }
 
@@ -190,6 +193,15 @@ impl<'a> ResponseBuilder<'a> {
     #[inline]
     pub fn empty(&mut self, status: StatusCode) {
         self.status = status;
+        self.body.clear();
+        self.static_body = Some(&[]);
+    }
+
+    /// Sets `405 Method Not Allowed` with an RFC 9110 `Allow` header built from `allowed`.
+    #[inline]
+    pub fn method_not_allowed(&mut self, allowed: MethodMask) {
+        self.status = StatusCode::METHOD_NOT_ALLOWED;
+        self.allow_mask = Some(allowed);
         self.body.clear();
         self.static_body = Some(&[]);
     }
@@ -774,21 +786,37 @@ where
         None
     };
     let resp_body = resp_b.body_bytes();
-    let mut full_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
-    for h in resp_b.headers().as_slice() {
-        let _ = full_hdrs.push(h.name, h.value);
-    }
     let end_stream = resp_body.is_empty() || resp_b.status().forbids_body();
-    h2.send_response_headers(
-        1,
-        resp_b.status(),
-        &full_hdrs,
-        date_hdr,
-        Some(resp_body.len() as u64),
-        end_stream,
-        &mut out,
-    )
-    .ok()?;
+    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
+    if let Some(mask) = resp_b.allow_mask
+        && mask.format_allow(&mut allow_buf).is_ok()
+        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
+    {
+        let mut with_allow = resp_b.headers().clone();
+        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
+        h2.send_response_headers(
+            1,
+            resp_b.status(),
+            &with_allow,
+            date_hdr,
+            Some(resp_body.len() as u64),
+            end_stream,
+            &mut out,
+        )
+        .ok()?;
+    } else {
+        h2.send_response_headers(
+            1,
+            resp_b.status(),
+            resp_b.headers(),
+            date_hdr,
+            Some(resp_body.len() as u64),
+            end_stream,
+            &mut out,
+        )
+        .ok()?;
+    }
     if !end_stream {
         let _ = h2.send_data(1, resp_body, true, &mut out).ok()?;
     }
@@ -825,21 +853,38 @@ where
     };
 
     let mut hdr_buf = ByteBuf::from_uninit_slice(&mut state.hdr_encode_scratch);
-    let mut full_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
-    for h in resp_b.headers().as_slice() {
-        let _ = full_hdrs.push(h.name, h.value);
+    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
+    if let Some(mask) = resp_b.allow_mask
+        && mask.format_allow(&mut allow_buf).is_ok()
+        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
+    {
+        let mut with_allow = resp_b.headers().clone();
+        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
+        encode_response_head(
+            version,
+            resp_b.status(),
+            &with_allow,
+            Some(body_len as u64),
+            false,
+            keep_alive,
+            date_hdr,
+            &mut hdr_buf,
+        )
+        .ok()?;
+    } else {
+        encode_response_head(
+            version,
+            resp_b.status(),
+            resp_b.headers(),
+            Some(body_len as u64),
+            false,
+            keep_alive,
+            date_hdr,
+            &mut hdr_buf,
+        )
+        .ok()?;
     }
-    encode_response_head(
-        version,
-        resp_b.status(),
-        &full_hdrs,
-        Some(body_len as u64),
-        false,
-        keep_alive,
-        date_hdr,
-        &mut hdr_buf,
-    )
-    .ok()?;
     let head_len = hdr_buf.len();
 
     // If handler supplied a static slice, copy into `resp_body_scratch` so `PreparedH1` is lifetime-free.
@@ -909,21 +954,38 @@ where
     };
 
     let mut hdr_buf = ByteBuf::from_uninit_slice(&mut state.hdr_encode_scratch);
-    let mut full_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
-    for h in resp_b.headers().as_slice() {
-        let _ = full_hdrs.push(h.name, h.value);
+    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
+    if let Some(mask) = resp_b.allow_mask
+        && mask.format_allow(&mut allow_buf).is_ok()
+        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
+    {
+        let mut with_allow = resp_b.headers().clone();
+        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
+        encode_response_head(
+            version,
+            resp_b.status(),
+            &with_allow,
+            Some(resp_len as u64),
+            false,
+            keep_alive,
+            date_hdr,
+            &mut hdr_buf,
+        )
+        .ok()?;
+    } else {
+        encode_response_head(
+            version,
+            resp_b.status(),
+            resp_b.headers(),
+            Some(resp_len as u64),
+            false,
+            keep_alive,
+            date_hdr,
+            &mut hdr_buf,
+        )
+        .ok()?;
     }
-    encode_response_head(
-        version,
-        resp_b.status(),
-        &full_hdrs,
-        Some(resp_len as u64),
-        false,
-        keep_alive,
-        date_hdr,
-        &mut hdr_buf,
-    )
-    .ok()?;
     let head_len = hdr_buf.len();
 
     if emit_body && let Some(s) = static_slice {
@@ -1055,12 +1117,13 @@ where
             stream.consume(consumed);
         }
         match event {
-            Some(H2Event::RequestHeaders(req_hdrs)) => {
-                if req_hdrs.end_stream {
-                    dispatch_h2_request(
+            Some(H2Event::RequestHeaders {
+                stream_id,
+                end_stream,
+            }) => {
+                if end_stream {
+                    dispatch_h2_last_request(
                         h2,
-                        &req_hdrs,
-                        &[],
                         cfg,
                         &mut state.date_cache,
                         clock.unix_now(),
@@ -1070,14 +1133,14 @@ where
                     );
                     stats.requests_served += 1;
                 } else {
-                    let sid = req_hdrs.stream_id;
                     let p = PendingH2Req {
-                        headers: req_hdrs,
+                        headers: h2.last_request_headers().clone(),
                         body_len: 0,
                         body: [0u8; 4096],
                     };
                     if state.pending_h2.try_push(p).is_err() {
-                        let _ = h2.send_rst_stream(sid, H2ErrorCode::RefusedStream, &mut out_buf);
+                        let _ =
+                            h2.send_rst_stream(stream_id, H2ErrorCode::RefusedStream, &mut out_buf);
                     }
                 }
             }
@@ -1165,7 +1228,9 @@ where
                 conn_closed = true;
                 break;
             }
-            Some(H2Event::SettingsApplied | H2Event::PingAck(_) | H2Event::ResponseHeaders(_)) => {}
+            Some(
+                H2Event::SettingsApplied | H2Event::PingAck(_) | H2Event::ResponseHeaders { .. },
+            ) => {}
             None => {
                 if consumed == 0 {
                     break;
@@ -1178,6 +1243,53 @@ where
     }
 
     (out_buf.len(), conn_closed)
+}
+
+/// Fast-path HTTP/2 request dispatch reading directly from `h2.last_request_headers()` with zero header struct clone.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_h2_last_request<F>(
+    h2: &mut H2Connection,
+    cfg: &ServerConfig,
+    date_cache: &mut DateCache,
+    now_unix: UnixTimestamp,
+    body_scratch: &mut [MaybeUninit<u8>],
+    out_buf: &mut ByteBuf<'_>,
+    handler: &mut F,
+) where
+    F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+{
+    let stream_id;
+    let is_head;
+    let mut resp_b = ResponseBuilder::new(body_scratch);
+    {
+        let req_hdrs = h2.last_request_headers();
+        stream_id = req_hdrs.stream_id;
+        let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+        for (k, v) in req_hdrs.regular_headers.as_slice() {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::parse(k.as_bytes()),
+                HeaderValue::parse(v.as_bytes()),
+            ) {
+                let _ = hdrs.push(hn, hv);
+            }
+        }
+        let method = Method::parse(req_hdrs.method.as_bytes()).unwrap_or(Method::Get);
+        is_head = method == Method::Head;
+        let target = Uri::parse(req_hdrs.path.as_str()).unwrap_or_else(|_| unreachable_root());
+        let req = Request {
+            version: Version::Http2,
+            method,
+            target,
+            path: target.path(),
+            query: target.query(),
+            headers: &hdrs,
+            body: &[],
+        };
+        handler(&req, &mut resp_b);
+    }
+    finish_h2_response(
+        h2, stream_id, is_head, cfg, date_cache, now_unix, &resp_b, out_buf,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1218,7 +1330,29 @@ fn dispatch_h2_request<F>(
         body,
     };
     handler(&req, &mut resp_b);
+    finish_h2_response(
+        h2,
+        req_hdrs.stream_id,
+        is_head,
+        cfg,
+        date_cache,
+        now_unix,
+        &resp_b,
+        out_buf,
+    );
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finish_h2_response(
+    h2: &mut H2Connection,
+    stream_id: u32,
+    is_head: bool,
+    cfg: &ServerConfig,
+    date_cache: &mut DateCache,
+    now_unix: UnixTimestamp,
+    resp_b: &ResponseBuilder<'_>,
+    out_buf: &mut ByteBuf<'_>,
+) {
     let resp_body = resp_b.body_bytes();
     let emit_body = !is_head && !resp_b.status().forbids_body();
     let date_hdr = if cfg.emit_date_header {
@@ -1226,22 +1360,37 @@ fn dispatch_h2_request<F>(
     } else {
         None
     };
-    let mut full_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
-    for h in resp_b.headers().as_slice() {
-        let _ = full_hdrs.push(h.name, h.value);
-    }
     let end_stream = !emit_body || resp_body.is_empty();
-    let _ = h2.send_response_headers(
-        req_hdrs.stream_id,
-        resp_b.status(),
-        &full_hdrs,
-        date_hdr,
-        Some(resp_body.len() as u64),
-        end_stream,
-        out_buf,
-    );
+    let mut allow_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut allow_buf = ByteBuf::from_uninit_slice(&mut allow_raw);
+    if let Some(mask) = resp_b.allow_mask
+        && mask.format_allow(&mut allow_buf).is_ok()
+        && let Ok(allow_str) = core::str::from_utf8(allow_buf.as_bytes())
+    {
+        let mut with_allow = resp_b.headers().clone();
+        let _ = with_allow.append_known(WellKnownHeader::Allow, allow_str);
+        let _ = h2.send_response_headers(
+            stream_id,
+            resp_b.status(),
+            &with_allow,
+            date_hdr,
+            Some(resp_body.len() as u64),
+            end_stream,
+            out_buf,
+        );
+    } else {
+        let _ = h2.send_response_headers(
+            stream_id,
+            resp_b.status(),
+            resp_b.headers(),
+            date_hdr,
+            Some(resp_body.len() as u64),
+            end_stream,
+            out_buf,
+        );
+    }
     if !end_stream {
-        let _ = h2.send_data(req_hdrs.stream_id, resp_body, true, out_buf);
+        let _ = h2.send_data(stream_id, resp_body, true, out_buf);
     }
 }
 

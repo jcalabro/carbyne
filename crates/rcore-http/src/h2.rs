@@ -228,7 +228,23 @@ pub struct H2RequestHeaders {
     pub regular_headers: InlineVec<(InlineStr<48>, InlineStr<128>), 16>,
 }
 
-/// Decoded HTTP/2 response headers delivered to [`H2Role::Client`].
+impl H2RequestHeaders {
+    #[must_use]
+    const fn empty() -> Self {
+        Self {
+            stream_id: 0,
+            method: InlineStr::new(),
+            scheme: InlineStr::new(),
+            authority: InlineStr::new(),
+            path: InlineStr::new(),
+            content_length: None,
+            end_stream: false,
+            regular_headers: InlineVec::new(),
+        }
+    }
+}
+
+/// Decoded HTTP/2 response headers stored inside [`H2Connection::last_response_headers`].
 #[derive(Debug, Clone)]
 pub struct H2ResponseHeaders {
     pub stream_id: u32,
@@ -238,14 +254,34 @@ pub struct H2ResponseHeaders {
     pub regular_headers: InlineVec<(InlineStr<48>, InlineStr<128>), 16>,
 }
 
-/// Events emitted by [`H2Connection::step`] to the async server/client driver.
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
+impl H2ResponseHeaders {
+    #[must_use]
+    const fn empty() -> Self {
+        Self {
+            stream_id: 0,
+            status: StatusCode::OK,
+            content_length: None,
+            end_stream: false,
+            regular_headers: InlineVec::new(),
+        }
+    }
+}
+
+/// Compact `Copy` events emitted by [`H2Connection::step`] to the async server/client driver.
+///
+/// Header details live inside [`H2Connection::last_request_headers`] /
+/// [`H2Connection::last_response_headers`] and payload bytes live in [`H2Connection::last_data`],
+/// avoiding multi-kilobyte stack copies on every frame step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H2Event {
-    /// Complete validated request header block received (server role).
-    RequestHeaders(H2RequestHeaders),
-    /// Complete validated response header block received (client role).
-    ResponseHeaders(H2ResponseHeaders),
+    /// Complete validated request header block received (server role); inspect via [`H2Connection::last_request_headers`].
+    RequestHeaders { stream_id: u32, end_stream: bool },
+    /// Complete validated response header block received (client role); inspect via [`H2Connection::last_response_headers`].
+    ResponseHeaders {
+        stream_id: u32,
+        status: StatusCode,
+        end_stream: bool,
+    },
     /// Stream trailers received (with `END_STREAM`).
     Trailers { stream_id: u32 },
     /// Application `DATA` chunk received (`payload` is copied/sliced from frame).
@@ -311,6 +347,9 @@ pub struct H2Connection {
     // Last decoded `DATA` payload slice copy (avoids lifetime coupling with `src`).
     last_data_buf: [u8; 8_192],
     last_data_len: usize,
+    // Last decoded request/response headers stored in-place (zero return-value memcpy).
+    last_req_headers: H2RequestHeaders,
+    last_resp_headers: H2ResponseHeaders,
 }
 
 impl core::fmt::Debug for H2Connection {
@@ -372,6 +411,8 @@ impl H2Connection {
             header_block_len: 0,
             last_data_buf: [0; 8_192],
             last_data_len: 0,
+            last_req_headers: H2RequestHeaders::empty(),
+            last_resp_headers: H2ResponseHeaders::empty(),
         }
     }
 
@@ -410,6 +451,20 @@ impl H2Connection {
     #[inline]
     pub fn last_data(&self) -> &[u8] {
         self.last_data_buf.get(..self.last_data_len).unwrap_or(&[])
+    }
+
+    /// Accesses the decoded request headers of the most recently emitted [`H2Event::RequestHeaders`].
+    #[must_use]
+    #[inline]
+    pub const fn last_request_headers(&self) -> &H2RequestHeaders {
+        &self.last_req_headers
+    }
+
+    /// Accesses the decoded response headers of the most recently emitted [`H2Event::ResponseHeaders`].
+    #[must_use]
+    #[inline]
+    pub const fn last_response_headers(&self) -> &H2ResponseHeaders {
+        &self.last_resp_headers
     }
 
     /// Writes the initial preface (for `Client`) and initial `SETTINGS` frame into `out`.
@@ -589,13 +644,13 @@ impl H2Connection {
 
     /// Opens a new client stream and encodes an HTTP/2 request header block (`HEADERS` + optional `CONTINUATION`).
     #[allow(clippy::too_many_arguments)]
-    pub fn send_request_headers(
+    pub fn send_request_headers<const N: usize>(
         &mut self,
         method: Method<'_>,
         scheme: &str,
         authority: &str,
         path: &str,
-        headers: &Headers<'_>,
+        headers: &Headers<'_, N>,
         end_stream: bool,
         out: &mut ByteBuf<'_>,
     ) -> Result<u32, CapError> {
@@ -652,11 +707,11 @@ impl H2Connection {
 
     /// Encodes an HTTP/2 server response header block (`:status` + headers) into `out`.
     #[allow(clippy::too_many_arguments)]
-    pub fn send_response_headers(
+    pub fn send_response_headers<const N: usize>(
         &mut self,
         stream_id: u32,
         status: StatusCode,
-        headers: &Headers<'_>,
+        headers: &Headers<'_, N>,
         date_header: Option<&[u8; 29]>,
         body_len: Option<u64>,
         end_stream: bool,
@@ -1193,7 +1248,8 @@ impl H2Connection {
         let mut content_length: Option<u64> = None;
         let mut saw_regular = false;
         let mut cookie_buf = InlineStr::<128>::new();
-        let mut regular_headers: InlineVec<(InlineStr<48>, InlineStr<128>), 16> = InlineVec::new();
+        self.last_req_headers.regular_headers.clear();
+        let req_regular = &mut self.last_req_headers.regular_headers;
 
         let dec_res = self.hpack_dec.decode(block, |name, value| {
             if name.starts_with(b":") {
@@ -1274,7 +1330,7 @@ impl H2Connection {
                     InlineStr::<128>::try_from_str(vs),
                 )
             {
-                let _ = regular_headers.try_push((nk, vk));
+                let _ = req_regular.try_push((nk, vk));
             }
             Ok(())
         });
@@ -1293,7 +1349,10 @@ impl H2Connection {
         if !cookie_buf.is_empty()
             && let Ok(ck) = InlineStr::<48>::try_from_str("cookie")
         {
-            let _ = regular_headers.try_push((ck, cookie_buf));
+            let _ = self
+                .last_req_headers
+                .regular_headers
+                .try_push((ck, cookie_buf));
         }
 
         // Validate mandatory pseudo-headers (RFC 9113 §8.3.1).
@@ -1334,16 +1393,18 @@ impl H2Connection {
             }
         }
 
-        Ok(Some(H2Event::RequestHeaders(H2RequestHeaders {
+        self.last_req_headers.stream_id = stream_id;
+        self.last_req_headers.method = m;
+        self.last_req_headers.scheme = sc;
+        self.last_req_headers.authority = authority.unwrap_or_default();
+        self.last_req_headers.path = pa;
+        self.last_req_headers.content_length = content_length;
+        self.last_req_headers.end_stream = end_stream;
+
+        Ok(Some(H2Event::RequestHeaders {
             stream_id,
-            method: m,
-            scheme: sc,
-            authority: authority.unwrap_or_default(),
-            path: pa,
-            content_length,
             end_stream,
-            regular_headers,
-        })))
+        }))
     }
 
     fn decode_response_block(
@@ -1356,7 +1417,8 @@ impl H2Connection {
         let mut status: Option<StatusCode> = None;
         let mut content_length: Option<u64> = None;
         let mut saw_regular = false;
-        let mut regular_headers: InlineVec<(InlineStr<48>, InlineStr<128>), 16> = InlineVec::new();
+        self.last_resp_headers.regular_headers.clear();
+        let resp_regular = &mut self.last_resp_headers.regular_headers;
 
         let dec_res = self.hpack_dec.decode(block, |name, value| {
             if name.starts_with(b":") {
@@ -1378,7 +1440,7 @@ impl H2Connection {
                     InlineStr::<128>::try_from_str(vs),
                 )
             {
-                let _ = regular_headers.try_push((nk, vk));
+                let _ = resp_regular.try_push((nk, vk));
             }
             Ok(())
         });
@@ -1416,13 +1478,16 @@ impl H2Connection {
             }
         }
 
-        Ok(Some(H2Event::ResponseHeaders(H2ResponseHeaders {
+        self.last_resp_headers.stream_id = stream_id;
+        self.last_resp_headers.status = st_code;
+        self.last_resp_headers.content_length = content_length;
+        self.last_resp_headers.end_stream = end_stream;
+
+        Ok(Some(H2Event::ResponseHeaders {
             stream_id,
             status: st_code,
-            content_length,
             end_stream,
-            regular_headers,
-        })))
+        }))
     }
 
     fn handle_priority(
@@ -1811,9 +1876,9 @@ fn validate_h2_regular_header(
     Ok(known)
 }
 
-fn encode_regular_headers_hpack(
+fn encode_regular_headers_hpack<const N: usize>(
     enc: &mut HpackEncoder,
-    headers: &Headers<'_>,
+    headers: &Headers<'_, N>,
     out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
     for h in headers.as_slice() {

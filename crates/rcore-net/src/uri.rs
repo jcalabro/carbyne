@@ -540,12 +540,8 @@ fn parse_host_port(raw: &str) -> Result<(Host<'_>, &'_ str, Option<u16>), UriErr
         return Ok((Host::Ipv6(ipv6), host_raw, port));
     }
 
-    // Reject stray brackets in non-IPv6 hosts.
-    if raw.as_bytes().iter().any(|&b| b == b'[' || b == b']') {
-        return Err(UriError::InvalidHost);
-    }
-
     // Split optional `:port` (at most one `:` allowed in host:port).
+    // Note: stray `[` / `]` are rejected by `validate_reg_name` / `parse_optional_port`.
     let (host_str, port) = match raw.as_bytes().iter().position(|&b| b == b':') {
         Some(colon) => {
             let h = raw.get(..colon).ok_or(UriError::InvalidHost)?;
@@ -560,8 +556,11 @@ fn parse_host_port(raw: &str) -> Result<(Host<'_>, &'_ str, Option<u16>), UriErr
     }
 
     validate_reg_name(host_str.as_bytes())?;
-    let host =
-        Ipv4Addr::parse_bytes(host_str.as_bytes()).map_or(Host::RegName(host_str), Host::Ipv4);
+    let host = if host_str.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        Ipv4Addr::parse_bytes(host_str.as_bytes()).map_or(Host::RegName(host_str), Host::Ipv4)
+    } else {
+        Host::RegName(host_str)
+    };
     Ok((host, host_str, port))
 }
 
@@ -591,24 +590,43 @@ fn parse_optional_port(tail: &str) -> Result<Option<u16>, UriError> {
     Ok(Some(val as u16))
 }
 
-#[inline]
-const fn is_unreserved(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
-}
+const URI_REG_NAME: u8 = 1 << 0; // unreserved | sub-delims
+const URI_USERINFO: u8 = 1 << 1; // unreserved | sub-delims | ':'
+const URI_PATH: u8 = 1 << 2; // pchar (non-pct) | '/'
+const URI_QUERY: u8 = 1 << 3; // pchar (non-pct) | '/' | '?'
+
+/// Single 256-byte RFC 3986 character-class bitmask table (L1-resident, 1 load per byte).
+#[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
+const URI_CHAR_FLAGS: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        let sub_delim = matches!(
+            b,
+            b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+        );
+        let mut f = 0u8;
+        if unreserved || sub_delim {
+            f |= URI_REG_NAME | URI_USERINFO | URI_PATH | URI_QUERY;
+        }
+        if b == b':' {
+            f |= URI_USERINFO | URI_PATH | URI_QUERY;
+        }
+        if b == b'@' || b == b'/' {
+            f |= URI_PATH | URI_QUERY;
+        }
+        if b == b'?' {
+            f |= URI_QUERY;
+        }
+        lut[i] = f;
+        i += 1;
+    }
+    lut
+};
 
 #[inline]
-const fn is_sub_delim(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
-    )
-}
-
-#[inline]
-const fn is_pchar_non_pct(b: u8) -> bool {
-    is_unreserved(b) || is_sub_delim(b) || b == b':' || b == b'@'
-}
-
 fn validate_pct_seq(bytes: &[u8], i: usize) -> Result<(), UriError> {
     let Some(&h1) = bytes.get(i + 1) else {
         return Err(UriError::InvalidPercentEncoding);
@@ -622,62 +640,39 @@ fn validate_pct_seq(bytes: &[u8], i: usize) -> Result<(), UriError> {
     Ok(())
 }
 
-fn validate_userinfo(bytes: &[u8]) -> Result<(), UriError> {
+#[inline]
+#[allow(clippy::indexing_slicing)]
+fn validate_class_with_pct(bytes: &[u8], mask: u8, err: UriError) -> Result<(), UriError> {
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
-        if b == b'%' {
+        if (URI_CHAR_FLAGS[usize::from(b)] & mask) != 0 {
+            i += 1;
+        } else if b == b'%' {
             validate_pct_seq(bytes, i)?;
             i += 3;
-        } else if is_unreserved(b) || is_sub_delim(b) || b == b':' {
-            i += 1;
-        } else {
-            return Err(UriError::InvalidAuthority);
-        }
-    }
-    Ok(())
-}
-
-fn validate_reg_name(bytes: &[u8]) -> Result<(), UriError> {
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'%' {
-            validate_pct_seq(bytes, i)?;
-            i += 3;
-        } else if is_unreserved(b) || is_sub_delim(b) {
-            i += 1;
-        } else {
-            return Err(UriError::InvalidHost);
-        }
-    }
-    Ok(())
-}
-
-fn validate_path(bytes: &[u8]) -> Result<(), UriError> {
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'%' {
-            validate_pct_seq(bytes, i)?;
-            i += 3;
-        } else if is_pchar_non_pct(b) || b == b'/' {
-            i += 1;
-        } else {
-            return Err(UriError::InvalidPath);
-        }
-    }
-    Ok(())
-}
-
-fn validate_query_or_frag(bytes: &[u8], err: UriError) -> Result<(), UriError> {
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'%' {
-            validate_pct_seq(bytes, i)?;
-            i += 3;
-        } else if is_pchar_non_pct(b) || b == b'/' || b == b'?' {
-            i += 1;
         } else {
             return Err(err);
         }
     }
     Ok(())
+}
+
+#[inline]
+fn validate_userinfo(bytes: &[u8]) -> Result<(), UriError> {
+    validate_class_with_pct(bytes, URI_USERINFO, UriError::InvalidAuthority)
+}
+
+#[inline]
+fn validate_reg_name(bytes: &[u8]) -> Result<(), UriError> {
+    validate_class_with_pct(bytes, URI_REG_NAME, UriError::InvalidHost)
+}
+
+#[inline]
+fn validate_path(bytes: &[u8]) -> Result<(), UriError> {
+    validate_class_with_pct(bytes, URI_PATH, UriError::InvalidPath)
+}
+
+#[inline]
+fn validate_query_or_frag(bytes: &[u8], err: UriError) -> Result<(), UriError> {
+    validate_class_with_pct(bytes, URI_QUERY, err)
 }

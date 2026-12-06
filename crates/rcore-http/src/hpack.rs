@@ -695,23 +695,163 @@ impl HpackDecoder {
 // HpackEncoder (RFC 7541 §4.2 & §6)
 // =============================================================================
 
-/// Searches the static table (`1..=61`) for `(exact_hpack_idx, name_hpack_idx)`.
+/// Searches RFC 7541 Appendix A static table in `O(1)` length-bucketed dispatch.
+/// Returns `(exact_index, name_only_index)` (both 1-based `1..=61`).
+#[allow(clippy::too_many_lines)]
 fn find_static(name: &[u8], value: &[u8]) -> (Option<u32>, Option<u32>) {
-    let mut name_match: Option<u32> = None;
-    for (i, &(entry_name, entry_value)) in STATIC_TABLE.iter().enumerate() {
-        if entry_name == name {
-            let Ok(hpack_idx) = u32::try_from(i + 1) else {
-                break;
-            };
-            if entry_value == value {
-                return (Some(hpack_idx), Some(hpack_idx));
-            }
-            if name_match.is_none() {
-                name_match = Some(hpack_idx);
+    match name.len() {
+        3 => {
+            if name == b"age" {
+                (if value.is_empty() { Some(21) } else { None }, Some(21))
+            } else if name == b"via" {
+                (if value.is_empty() { Some(60) } else { None }, Some(60))
+            } else {
+                (None, None)
             }
         }
+        4 => match name {
+            b"date" => (if value.is_empty() { Some(33) } else { None }, Some(33)),
+            b"etag" => (if value.is_empty() { Some(34) } else { None }, Some(34)),
+            b"from" => (if value.is_empty() { Some(37) } else { None }, Some(37)),
+            b"host" => (if value.is_empty() { Some(38) } else { None }, Some(38)),
+            b"link" => (if value.is_empty() { Some(45) } else { None }, Some(45)),
+            b"vary" => (if value.is_empty() { Some(59) } else { None }, Some(59)),
+            _ => (None, None),
+        },
+        5 => match name {
+            b":path" => match value {
+                b"/" => (Some(4), Some(4)),
+                b"/index.html" => (Some(5), Some(5)),
+                _ => (None, Some(4)),
+            },
+            b"allow" => (if value.is_empty() { Some(22) } else { None }, Some(22)),
+            b"range" => (if value.is_empty() { Some(50) } else { None }, Some(50)),
+            _ => (None, None),
+        },
+        6 => match name {
+            b"accept" => (if value.is_empty() { Some(19) } else { None }, Some(19)),
+            b"cookie" => (if value.is_empty() { Some(32) } else { None }, Some(32)),
+            b"expect" => (if value.is_empty() { Some(35) } else { None }, Some(35)),
+            b"server" => (if value.is_empty() { Some(54) } else { None }, Some(54)),
+            _ => (None, None),
+        },
+        7 => match name {
+            b":method" => match value {
+                b"GET" => (Some(2), Some(2)),
+                b"POST" => (Some(3), Some(3)),
+                _ => (None, Some(2)),
+            },
+            b":scheme" => match value {
+                b"http" => (Some(6), Some(6)),
+                b"https" => (Some(7), Some(7)),
+                _ => (None, Some(6)),
+            },
+            b":status" => match value {
+                b"200" => (Some(8), Some(8)),
+                b"204" => (Some(9), Some(9)),
+                b"206" => (Some(10), Some(10)),
+                b"304" => (Some(11), Some(11)),
+                b"400" => (Some(12), Some(12)),
+                b"404" => (Some(13), Some(13)),
+                b"500" => (Some(14), Some(14)),
+                _ => (None, Some(8)),
+            },
+            b"expires" => (if value.is_empty() { Some(36) } else { None }, Some(36)),
+            b"referer" => (if value.is_empty() { Some(51) } else { None }, Some(51)),
+            b"refresh" => (if value.is_empty() { Some(52) } else { None }, Some(52)),
+            _ => (None, None),
+        },
+        8 => match name {
+            b"if-match" => (if value.is_empty() { Some(39) } else { None }, Some(39)),
+            b"if-range" => (if value.is_empty() { Some(42) } else { None }, Some(42)),
+            b"location" => (if value.is_empty() { Some(46) } else { None }, Some(46)),
+            _ => (None, None),
+        },
+        10 => match name {
+            b":authority" => (if value.is_empty() { Some(1) } else { None }, Some(1)),
+            b"set-cookie" => (if value.is_empty() { Some(55) } else { None }, Some(55)),
+            b"user-agent" => (if value.is_empty() { Some(58) } else { None }, Some(58)),
+            _ => (None, None),
+        },
+        11 => {
+            if name == b"retry-after" {
+                (if value.is_empty() { Some(53) } else { None }, Some(53))
+            } else {
+                (None, None)
+            }
+        }
+        12 => match name {
+            b"content-type" => (if value.is_empty() { Some(31) } else { None }, Some(31)),
+            b"max-forwards" => (if value.is_empty() { Some(47) } else { None }, Some(47)),
+            _ => (None, None),
+        },
+        13 => match name {
+            b"accept-ranges" => (if value.is_empty() { Some(18) } else { None }, Some(18)),
+            b"authorization" => (if value.is_empty() { Some(23) } else { None }, Some(23)),
+            b"cache-control" => (if value.is_empty() { Some(24) } else { None }, Some(24)),
+            b"content-range" => (if value.is_empty() { Some(30) } else { None }, Some(30)),
+            b"if-none-match" => (if value.is_empty() { Some(41) } else { None }, Some(41)),
+            b"last-modified" => (if value.is_empty() { Some(44) } else { None }, Some(44)),
+            _ => (None, None),
+        },
+        14 => match name {
+            b"accept-charset" => (if value.is_empty() { Some(15) } else { None }, Some(15)),
+            b"content-length" => (if value.is_empty() { Some(28) } else { None }, Some(28)),
+            _ => (None, None),
+        },
+        15 => match name {
+            b"accept-encoding" => (
+                if value == b"gzip, deflate" {
+                    Some(16)
+                } else {
+                    None
+                },
+                Some(16),
+            ),
+            b"accept-language" => (if value.is_empty() { Some(17) } else { None }, Some(17)),
+            _ => (None, None),
+        },
+        16 => match name {
+            b"content-encoding" => (if value.is_empty() { Some(26) } else { None }, Some(26)),
+            b"content-language" => (if value.is_empty() { Some(27) } else { None }, Some(27)),
+            b"content-location" => (if value.is_empty() { Some(29) } else { None }, Some(29)),
+            b"www-authenticate" => (if value.is_empty() { Some(61) } else { None }, Some(61)),
+            _ => (None, None),
+        },
+        17 => match name {
+            b"if-modified-since" => (if value.is_empty() { Some(40) } else { None }, Some(40)),
+            b"transfer-encoding" => (if value.is_empty() { Some(57) } else { None }, Some(57)),
+            _ => (None, None),
+        },
+        18 => {
+            if name == b"proxy-authenticate" {
+                (if value.is_empty() { Some(48) } else { None }, Some(48))
+            } else {
+                (None, None)
+            }
+        }
+        19 => match name {
+            b"content-disposition" => (if value.is_empty() { Some(25) } else { None }, Some(25)),
+            b"if-unmodified-since" => (if value.is_empty() { Some(43) } else { None }, Some(43)),
+            b"proxy-authorization" => (if value.is_empty() { Some(49) } else { None }, Some(49)),
+            _ => (None, None),
+        },
+        25 => {
+            if name == b"strict-transport-security" {
+                (if value.is_empty() { Some(56) } else { None }, Some(56))
+            } else {
+                (None, None)
+            }
+        }
+        27 => {
+            if name == b"access-control-allow-origin" {
+                (if value.is_empty() { Some(20) } else { None }, Some(20))
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
     }
-    (None, name_match)
 }
 
 /// Encodes an HPACK string literal, using Huffman when `huffman` is set and strictly shorter.

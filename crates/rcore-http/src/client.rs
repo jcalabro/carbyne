@@ -288,10 +288,15 @@ pub async fn http2_request<'a>(
                             stream.consume(consumed);
                         }
                         match ev {
-                            Some(H2Event::ResponseHeaders(rh)) if rh.stream_id == stream_id => {
-                                resp_status = Some(rh.status);
+                            Some(H2Event::ResponseHeaders {
+                                stream_id: sid,
+                                status,
+                                end_stream,
+                            }) if sid == stream_id => {
+                                resp_status = Some(status);
                                 resp_headers.clear();
-                                for (k, v) in rh.regular_headers.as_slice() {
+                                for (k, v) in h2.last_response_headers().regular_headers.as_slice()
+                                {
                                     if let (Ok(nk), Ok(vk)) = (
                                         InlineStr::<32>::try_from_str(k.as_str()),
                                         InlineStr::<96>::try_from_str(v.as_str()),
@@ -299,7 +304,7 @@ pub async fn http2_request<'a>(
                                         let _ = resp_headers.try_push((nk, vk));
                                     }
                                 }
-                                if rh.end_stream {
+                                if end_stream {
                                     done = true;
                                     break;
                                 }

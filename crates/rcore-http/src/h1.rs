@@ -154,11 +154,9 @@ pub fn parse_request_head<'a, const N: usize>(
         return Err(H1Error::UriTooLong);
     }
     let req_line = buf.get(..req_line_end).unwrap_or(&[]);
-    if req_line.contains(&b'\n') || req_line.contains(&b'\r') {
-        return Err(H1Error::MalformedRequestLine);
-    }
 
     // Parse `METHOD SP request-target SP HTTP/1.(0|1)`.
+    // Note: `Method::parse`, `Uri::parse_http_target`, and `parse_h1_version` strictly forbid `\r` and `\n`.
     let (method, target, target_form, version) = parse_request_line(req_line)?;
 
     // Parse header lines until empty line `\r\n`.
@@ -266,10 +264,10 @@ pub fn decode_http2_settings_header(
 
 /// Encodes an HTTP/1.x status line + headers + `Content-Length` / `Transfer-Encoding` + `\r\n`.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_response_head(
+pub fn encode_response_head<const N: usize>(
     version: Version,
     status: StatusCode,
-    headers: &Headers<'_>,
+    headers: &Headers<'_, N>,
     body_len: Option<u64>,
     chunked: bool,
     keep_alive: bool,
@@ -296,10 +294,10 @@ pub fn encode_response_head(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_response_head_inner(
+fn encode_response_head_inner<const N: usize>(
     version: Version,
     status: StatusCode,
-    headers: &Headers<'_>,
+    headers: &Headers<'_, N>,
     body_len: Option<u64>,
     chunked: bool,
     keep_alive: bool,
@@ -356,12 +354,12 @@ fn encode_response_head_inner(
 }
 
 /// Encodes an HTTP/1.x request head (`METHOD target HTTP/1.x\r\n` + headers + `\r\n`).
-pub fn encode_request_head(
+pub fn encode_request_head<const N: usize>(
     method: Method<'_>,
     target: &str,
     version: Version,
     host: Option<&str>,
-    headers: &Headers<'_>,
+    headers: &Headers<'_, N>,
     body_len: Option<u64>,
     out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
@@ -373,12 +371,12 @@ pub fn encode_request_head(
     Ok(())
 }
 
-fn encode_request_head_inner(
+fn encode_request_head_inner<const N: usize>(
     method: Method<'_>,
     target: &str,
     version: Version,
     host: Option<&str>,
-    headers: &Headers<'_>,
+    headers: &Headers<'_, N>,
     body_len: Option<u64>,
     out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
@@ -469,6 +467,7 @@ impl ChunkedDecoder {
     }
 
     /// Incrementally decodes chunked bytes from `src` into `out` (returns `ChunkStep`).
+    #[allow(clippy::too_many_lines)]
     pub fn decode(&mut self, src: &[u8], out: &mut ByteBuf<'_>) -> Result<ChunkStep, H1Error> {
         let mut consumed = 0usize;
         let mut written = 0usize;
@@ -727,20 +726,15 @@ fn parse_headers_block<'a, const N: usize>(
             return Ok(Some(pos + 2));
         }
         let line = rem.get(..crlf).unwrap_or(&[]);
-        if line.contains(&b'\n') || line.contains(&b'\r') {
-            return Err(H1Error::InvalidHeaderValue);
-        }
         // RFC 9112 §5.2: reject obsolete line folding (`obs-fold`).
         if matches!(line.first().copied(), Some(b' ' | b'\t')) {
             return Err(H1Error::ObsFoldForbidden);
         }
-        let colon = line
-            .iter()
-            .position(|&b| b == b':')
-            .ok_or(H1Error::InvalidHeaderName)?;
+        let colon = rcore_text::memchr(line, b':').ok_or(H1Error::InvalidHeaderName)?;
         let raw_name = line.get(..colon).unwrap_or(&[]);
         let raw_val = trim_ascii_ws(line.get(colon + 1..).unwrap_or(&[]));
 
+        // `HeaderName::parse` and `HeaderValue::parse` strictly forbid `\r`, `\n`, NUL, and all CTLs.
         let name = HeaderName::parse(raw_name).map_err(|_| H1Error::InvalidHeaderName)?;
         let value = HeaderValue::parse(raw_val).map_err(|_| H1Error::InvalidHeaderValue)?;
         if headers.len() >= limits.max_headers {

@@ -326,38 +326,68 @@ impl From<CapError> for HeaderError {
     }
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
+const TCHAR_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+                | b'0'..=b'9'
+                | b'A'..=b'Z'
+                | b'a'..=b'z'
+        ) {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
+#[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
+const FIELD_VAL_BAD_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if !(b == b'\t' || (b >= 0x20 && b != 0x7F)) {
+            lut[i] = 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
 /// RFC 9110 §5.6.2 `tchar`: valid token character for HTTP methods & header names.
 #[must_use]
 #[inline]
+#[allow(clippy::indexing_slicing)]
 pub const fn is_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
+    TCHAR_LUT[b as usize] != 0
 }
 
 /// Valid HTTP/1.x & HTTP/2 header field-value byte (RFC 9110 §5.5: SP, HTAB, VCHAR, obs-text).
 /// Strictly forbids NUL (`0x00`), CR (`0x0D`), LF (`0x0A`), and all other CTL bytes.
 #[must_use]
 #[inline]
+#[allow(clippy::indexing_slicing)]
 pub const fn is_field_value_byte(b: u8) -> bool {
-    b == b'\t' || (b >= 0x20 && b != 0x7F)
+    FIELD_VAL_BAD_LUT[b as usize] == 0
 }
 
 /// Fast enum tag for the most common HTTP headers (`O(1)` comparison without string scans).
@@ -445,132 +475,73 @@ impl WellKnownHeader {
         }
     }
 
-    /// Matches a header name case-insensitively in `O(1)` length-bucketed dispatch.
+    /// Matches a header name case-insensitively in `O(1)` `(len, first_byte)` dispatch.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
+    #[inline]
     pub const fn from_bytes_ignore_case(raw: &[u8]) -> Option<Self> {
-        match raw.len() {
-            2 if raw.eq_ignore_ascii_case(b"te") => Some(Self::Te),
-            4 => {
-                if raw.eq_ignore_ascii_case(b"host") {
-                    Some(Self::Host)
-                } else if raw.eq_ignore_ascii_case(b"date") {
-                    Some(Self::Date)
-                } else if raw.eq_ignore_ascii_case(b"etag") {
-                    Some(Self::ETag)
-                } else if raw.eq_ignore_ascii_case(b"vary") {
-                    Some(Self::Vary)
-                } else {
-                    None
-                }
-            }
-            5 => {
-                if raw.eq_ignore_ascii_case(b"range") {
-                    Some(Self::Range)
-                } else if raw.eq_ignore_ascii_case(b"allow") {
-                    Some(Self::Allow)
-                } else {
-                    None
-                }
-            }
-            6 => {
-                if raw.eq_ignore_ascii_case(b"accept") {
-                    Some(Self::Accept)
-                } else if raw.eq_ignore_ascii_case(b"cookie") {
-                    Some(Self::Cookie)
-                } else if raw.eq_ignore_ascii_case(b"expect") {
-                    Some(Self::Expect)
-                } else if raw.eq_ignore_ascii_case(b"server") {
-                    Some(Self::Server)
-                } else if raw.eq_ignore_ascii_case(b"origin") {
-                    Some(Self::Origin)
-                } else {
-                    None
-                }
-            }
-            7 => {
-                if raw.eq_ignore_ascii_case(b"upgrade") {
-                    Some(Self::Upgrade)
-                } else if raw.eq_ignore_ascii_case(b"trailer") {
-                    Some(Self::Trailer)
-                } else {
-                    None
-                }
-            }
-            8 => {
+        let Some(&first) = raw.first() else {
+            return None;
+        };
+        match (raw.len(), first | 0x20) {
+            (2, b't') if raw.eq_ignore_ascii_case(b"te") => Some(Self::Te),
+            (4, b'h') if raw.eq_ignore_ascii_case(b"host") => Some(Self::Host),
+            (4, b'd') if raw.eq_ignore_ascii_case(b"date") => Some(Self::Date),
+            (4, b'e') if raw.eq_ignore_ascii_case(b"etag") => Some(Self::ETag),
+            (4, b'v') if raw.eq_ignore_ascii_case(b"vary") => Some(Self::Vary),
+            (5, b'r') if raw.eq_ignore_ascii_case(b"range") => Some(Self::Range),
+            (5, b'a') if raw.eq_ignore_ascii_case(b"allow") => Some(Self::Allow),
+            (6, b'a') if raw.eq_ignore_ascii_case(b"accept") => Some(Self::Accept),
+            (6, b'c') if raw.eq_ignore_ascii_case(b"cookie") => Some(Self::Cookie),
+            (6, b'e') if raw.eq_ignore_ascii_case(b"expect") => Some(Self::Expect),
+            (6, b's') if raw.eq_ignore_ascii_case(b"server") => Some(Self::Server),
+            (6, b'o') if raw.eq_ignore_ascii_case(b"origin") => Some(Self::Origin),
+            (7, b'u') if raw.eq_ignore_ascii_case(b"upgrade") => Some(Self::Upgrade),
+            (7, b't') if raw.eq_ignore_ascii_case(b"trailer") => Some(Self::Trailer),
+            (8, b'i') => {
                 if raw.eq_ignore_ascii_case(b"if-match") {
                     Some(Self::IfMatch)
                 } else if raw.eq_ignore_ascii_case(b"if-range") {
                     Some(Self::IfRange)
-                } else if raw.eq_ignore_ascii_case(b"location") {
-                    Some(Self::Location)
                 } else {
                     None
                 }
             }
-            10 => {
-                if raw.eq_ignore_ascii_case(b"connection") {
-                    Some(Self::Connection)
-                } else if raw.eq_ignore_ascii_case(b"set-cookie") {
-                    Some(Self::SetCookie)
-                } else if raw.eq_ignore_ascii_case(b"user-agent") {
-                    Some(Self::UserAgent)
-                } else if raw.eq_ignore_ascii_case(b"keep-alive") {
-                    Some(Self::KeepAlive)
-                } else {
-                    None
-                }
-            }
-            11 if raw.eq_ignore_ascii_case(b"retry-after") => Some(Self::RetryAfter),
-            12 => {
-                if raw.eq_ignore_ascii_case(b"content-type") {
-                    Some(Self::ContentType)
-                } else {
-                    None
-                }
-            }
-            13 => {
-                if raw.eq_ignore_ascii_case(b"if-none-match") {
-                    Some(Self::IfNoneMatch)
-                } else if raw.eq_ignore_ascii_case(b"cache-control") {
+            (8, b'l') if raw.eq_ignore_ascii_case(b"location") => Some(Self::Location),
+            (10, b'c') if raw.eq_ignore_ascii_case(b"connection") => Some(Self::Connection),
+            (10, b's') if raw.eq_ignore_ascii_case(b"set-cookie") => Some(Self::SetCookie),
+            (10, b'u') if raw.eq_ignore_ascii_case(b"user-agent") => Some(Self::UserAgent),
+            (10, b'k') if raw.eq_ignore_ascii_case(b"keep-alive") => Some(Self::KeepAlive),
+            (11, b'r') if raw.eq_ignore_ascii_case(b"retry-after") => Some(Self::RetryAfter),
+            (12, b'c') if raw.eq_ignore_ascii_case(b"content-type") => Some(Self::ContentType),
+            (13, b'i') if raw.eq_ignore_ascii_case(b"if-none-match") => Some(Self::IfNoneMatch),
+            (13, b'l') if raw.eq_ignore_ascii_case(b"last-modified") => Some(Self::LastModified),
+            (13, b'a') if raw.eq_ignore_ascii_case(b"authorization") => Some(Self::Authorization),
+            (13, b'c') => {
+                if raw.eq_ignore_ascii_case(b"cache-control") {
                     Some(Self::CacheControl)
-                } else if raw.eq_ignore_ascii_case(b"last-modified") {
-                    Some(Self::LastModified)
                 } else if raw.eq_ignore_ascii_case(b"content-range") {
                     Some(Self::ContentRange)
-                } else if raw.eq_ignore_ascii_case(b"authorization") {
-                    Some(Self::Authorization)
                 } else {
                     None
                 }
             }
-            14 => {
-                if raw.eq_ignore_ascii_case(b"content-length") {
-                    Some(Self::ContentLength)
-                } else if raw.eq_ignore_ascii_case(b"http2-settings") {
-                    Some(Self::Http2Settings)
-                } else {
-                    None
-                }
+            (14, b'c') if raw.eq_ignore_ascii_case(b"content-length") => Some(Self::ContentLength),
+            (14, b'h') if raw.eq_ignore_ascii_case(b"http2-settings") => Some(Self::Http2Settings),
+            (15, b'a') if raw.eq_ignore_ascii_case(b"accept-encoding") => {
+                Some(Self::AcceptEncoding)
             }
-            15 => {
-                if raw.eq_ignore_ascii_case(b"accept-encoding") {
-                    Some(Self::AcceptEncoding)
-                } else {
-                    None
-                }
+            (16, b'p') if raw.eq_ignore_ascii_case(b"proxy-connection") => {
+                Some(Self::ProxyConnection)
             }
-            16 if raw.eq_ignore_ascii_case(b"proxy-connection") => Some(Self::ProxyConnection),
-            17 => {
-                if raw.eq_ignore_ascii_case(b"transfer-encoding") {
-                    Some(Self::TransferEncoding)
-                } else if raw.eq_ignore_ascii_case(b"if-modified-since") {
-                    Some(Self::IfModifiedSince)
-                } else {
-                    None
-                }
+            (17, b't') if raw.eq_ignore_ascii_case(b"transfer-encoding") => {
+                Some(Self::TransferEncoding)
             }
-            19 if raw.eq_ignore_ascii_case(b"if-unmodified-since") => Some(Self::IfUnmodifiedSince),
+            (17, b'i') if raw.eq_ignore_ascii_case(b"if-modified-since") => {
+                Some(Self::IfModifiedSince)
+            }
+            (19, b'i') if raw.eq_ignore_ascii_case(b"if-unmodified-since") => {
+                Some(Self::IfUnmodifiedSince)
+            }
             _ => None,
         }
     }
@@ -585,6 +556,8 @@ pub enum HeaderName<'a> {
 
 impl<'a> HeaderName<'a> {
     /// Parses a validated HTTP/1.x header field name (RFC 9110 `tchar+`).
+    #[inline]
+    #[allow(clippy::indexing_slicing)]
     pub fn parse(raw: &'a [u8]) -> Result<Self, HeaderError> {
         if raw.is_empty() {
             return Err(HeaderError::InvalidName);
@@ -592,7 +565,11 @@ impl<'a> HeaderName<'a> {
         if let Some(known) = WellKnownHeader::from_bytes_ignore_case(raw) {
             return Ok(Self::Known(known));
         }
-        if !raw.iter().all(|&b| is_tchar(b)) {
+        let mut ok = 1u8;
+        for &b in raw {
+            ok &= TCHAR_LUT[usize::from(b)];
+        }
+        if ok == 0 {
             return Err(HeaderError::InvalidName);
         }
         let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidName)?;
@@ -669,8 +646,14 @@ pub struct HeaderValue<'a>(&'a [u8]);
 
 impl<'a> HeaderValue<'a> {
     /// Validates `raw` against RFC 9110 §5.5 field-value grammar.
+    #[inline]
+    #[allow(clippy::indexing_slicing)]
     pub fn parse(raw: &'a [u8]) -> Result<Self, HeaderError> {
-        if !raw.iter().all(|&b| is_field_value_byte(b)) {
+        let mut bad = 0u8;
+        for &b in raw {
+            bad |= FIELD_VAL_BAD_LUT[usize::from(b)];
+        }
+        if bad != 0 {
             return Err(HeaderError::InvalidValue);
         }
         Ok(Self(raw))

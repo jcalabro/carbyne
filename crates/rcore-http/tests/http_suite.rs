@@ -397,11 +397,16 @@ fn test_h2_state_machine_and_cves() -> Result<(), i32> {
 
     s_out.clear();
     let (n_hdr, ev_hdr) = server.step(c_out.as_bytes(), &mut s_out).map_err(|_| 310)?;
-    let Some(H2Event::RequestHeaders(rh)) = ev_hdr else {
+    let Some(H2Event::RequestHeaders {
+        stream_id: rh_sid,
+        end_stream: rh_es,
+    }) = ev_hdr
+    else {
         return Err(311);
     };
+    let rh = server.last_request_headers();
     check(
-        rh.stream_id == 1 && rh.method == "POST" && rh.path == "/submit" && !rh.end_stream,
+        rh_sid == 1 && rh.stream_id == 1 && rh.method == "POST" && rh.path == "/submit" && !rh_es,
         312,
     )?;
     // Verify RFC 9113 §8.2.3 cookie joining (`"a=1; b=2"`)

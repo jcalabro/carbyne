@@ -6,8 +6,8 @@ use core::mem::MaybeUninit;
 
 use rcore_bytes::ByteBuf;
 use rcore_http::{
-    CLIENT_PREFACE, DEFAULT_MAX_HEADERS, H2Connection, H2Role, Headers, HttpLimits, Method,
-    RadixRouter, StatusCode, Version, encode_response_head, parse_request_head,
+    DEFAULT_MAX_HEADERS, H2Connection, H2Role, Headers, HttpLimits, Method, RadixRouter,
+    StatusCode, Version, encode_response_head, parse_request_head,
 };
 use rcore_sys::{ProcessArgs, monotonic_nanos};
 
@@ -132,10 +132,41 @@ fn main(args: ProcessArgs) -> i32 {
     let mut c_out = ByteBuf::from_uninit_slice(&mut c_raw);
     let mut s_out = ByteBuf::from_uninit_slice(&mut s_raw);
     let _ = client.write_initial_preface(&mut c_out);
-    let _ = server.step(c_out.as_bytes(), &mut s_out);
-    let _ = server.step(&c_out.as_bytes()[CLIENT_PREFACE.len()..], &mut s_out);
+    let _ = server.encode_local_settings(&mut s_out);
+    // Complete handshake on both client and server.
+    let mut off = 0usize;
+    while off < c_out.len() {
+        let mut tmp_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+        let mut tmp = ByteBuf::from_uninit_slice(&mut tmp_raw);
+        let Ok((n, _)) = server.step(&c_out.as_bytes()[off..], &mut tmp) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        off += n;
+        let _ = s_out.put_slice(tmp.as_bytes());
+    }
+    let mut soff = 0usize;
+    while soff < s_out.len() {
+        let mut tmp_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+        let mut tmp = ByteBuf::from_uninit_slice(&mut tmp_raw);
+        let Ok((n, _)) = client.step(&s_out.as_bytes()[soff..], &mut tmp) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        soff += n;
+        if !tmp.is_empty() {
+            let mut drop_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+            let mut drop_buf = ByteBuf::from_uninit_slice(&mut drop_raw);
+            let _ = server.step(tmp.as_bytes(), &mut drop_buf);
+        }
+    }
     let empty_h = Headers::<DEFAULT_MAX_HEADERS>::new();
 
+    let mut completed = 0u64;
     let t3 = monotonic_nanos().unwrap_or(0);
     for _ in 0..h2_iters {
         c_out.clear();
@@ -160,13 +191,38 @@ fn main(args: ProcessArgs) -> i32 {
                 &mut s_out,
             );
             let _ = server.send_data(sid, br#"{"status":"ok"}"#, true, &mut s_out);
+            let mut pos = 0usize;
+            while pos < s_out.len() {
+                c_out.clear();
+                let Ok((n, ev)) = client.step(&s_out.as_bytes()[pos..], &mut c_out) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                pos += n;
+                if matches!(
+                    ev,
+                    Some(rcore_http::H2Event::Data {
+                        end_stream: true,
+                        ..
+                    })
+                ) {
+                    completed += 1;
+                }
+                if !c_out.is_empty() {
+                    let mut tmp_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+                    let mut tmp = ByteBuf::from_uninit_slice(&mut tmp_raw);
+                    let _ = server.step(c_out.as_bytes(), &mut tmp);
+                }
+            }
             acc ^= s_out.len();
         }
     }
     let dt3 = monotonic_nanos().unwrap_or(0).saturating_sub(t3).max(1);
     report(
         b"h2_stream_roundtrip",
-        u64::try_from(u128::from(h2_iters) * 1_000_000_000 / u128::from(dt3)).unwrap_or(0),
+        u64::try_from(u128::from(completed) * 1_000_000_000 / u128::from(dt3)).unwrap_or(0),
         b" streams/s",
     );
 
