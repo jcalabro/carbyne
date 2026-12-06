@@ -9,10 +9,11 @@ use core::mem::MaybeUninit;
 use rcore_bytes::{BitWriter, ByteBuf};
 use rcore_collections::CapError;
 
+use crate::h2::{CachedH2Header, classify_h2_header};
 use crate::hpack_table::{
     HUFFMAN_DFA, HUFFMAN_FLAG_EMIT, HUFFMAN_FLAG_FAIL, HUFFMAN_TABLE, STATIC_TABLE,
 };
-use crate::types::StatusCode;
+use crate::types::{StatusCode, WellKnownHeader};
 
 /// Fixed byte storage capacity for the dynamic table (4 KiB, RFC 9113 default).
 const DYN_DATA_CAP: usize = 4096;
@@ -26,6 +27,30 @@ const ENTRY_OVERHEAD: usize = 32;
 
 /// Number of static table entries (RFC 7541 Appendix A).
 const STATIC_TABLE_LEN: usize = STATIC_TABLE.len();
+
+/// Pre-validated HTTP/2 header classifications for `STATIC_TABLE` (`1..=61`).
+#[allow(clippy::indexing_slicing)]
+const STATIC_H2_HEADER: [CachedH2Header; STATIC_TABLE_LEN] = {
+    let mut out = [CachedH2Header::Invalid; STATIC_TABLE_LEN];
+    let mut i = 0;
+    while i < STATIC_TABLE_LEN {
+        let (name, _) = STATIC_TABLE[i];
+        out[i] = match i + 1 {
+            // `:authority: ""` fails `Authority::parse_http_host`; `transfer-encoding` is forbidden.
+            1 | 57 => CachedH2Header::Invalid,
+            2 | 3 => CachedH2Header::PseudoMethod,
+            4 | 5 => CachedH2Header::PseudoPath,
+            6 | 7 => CachedH2Header::PseudoScheme,
+            8..=14 => CachedH2Header::PseudoStatus,
+            _ => match WellKnownHeader::from_bytes_ignore_case(name) {
+                Some(k) => CachedH2Header::Known(k),
+                None => CachedH2Header::Custom,
+            },
+        };
+        i += 1;
+    }
+    out
+};
 
 /// Stack scratch buffer capacity for Huffman-decoded and dynamic-copied header strings.
 const DECODE_SCRATCH_CAP: usize = 16_384;
@@ -231,18 +256,45 @@ pub fn huffman_decode(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, HpackE
 // Dynamic Table (RFC 7541 §4)
 // =============================================================================
 
+const DYN_HINT_CAP: usize = 64;
+const DYN_HINT_MASK: usize = DYN_HINT_CAP - 1;
+const DYN_HINT_EMPTY: u8 = 0xFF;
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn hpack_tag(bytes: &[u8]) -> u32 {
+    let len = bytes.len();
+    let Some(&first) = bytes.first() else {
+        return 0;
+    };
+    let last = bytes.last().copied().unwrap_or(first);
+    let mid = bytes.get(len >> 1).copied().unwrap_or(first);
+    let qtr = bytes.get(len >> 2).copied().unwrap_or(first);
+    let packed =
+        u32::from(first) | (u32::from(mid) << 8) | (u32::from(last) << 16) | (u32::from(qtr) << 24);
+    packed.wrapping_mul(0x9E37_79B1) ^ (len as u32)
+}
+
 #[derive(Clone, Copy)]
 struct DynEntry {
     offset: u16,
     name_len: u16,
     value_len: u16,
+    h2_header: CachedH2Header,
+    name_tag: u32,
+    val_tag: u32,
 }
+
+const _: () = assert!(size_of::<DynEntry>() == 16);
 
 impl DynEntry {
     const EMPTY: Self = Self {
         offset: 0,
         name_len: 0,
         value_len: 0,
+        h2_header: CachedH2Header::Invalid,
+        name_tag: 0,
+        val_tag: 0,
     };
 }
 
@@ -253,6 +305,7 @@ impl DynEntry {
 struct DynamicTable {
     data: [u8; DYN_DATA_CAP],
     entries: [DynEntry; DYN_ENTRIES_CAP],
+    exact_hint: [u8; DYN_HINT_CAP],
     head: usize,
     len: usize,
     used_start: usize,
@@ -267,6 +320,7 @@ impl DynamicTable {
         Self {
             data: [0u8; DYN_DATA_CAP],
             entries: [DynEntry::EMPTY; DYN_ENTRIES_CAP],
+            exact_hint: [DYN_HINT_EMPTY; DYN_HINT_CAP],
             head: 0,
             len: 0,
             used_start: 0,
@@ -300,6 +354,7 @@ impl DynamicTable {
         self.used_start = 0;
         self.used_end = 0;
         self.size = 0;
+        self.exact_hint = [DYN_HINT_EMPTY; DYN_HINT_CAP];
     }
 
     fn evict_one(&mut self) {
@@ -350,7 +405,12 @@ impl DynamicTable {
     /// Inserts `(name, value)` as the newest entry per RFC 7541 §4.4.
     ///
     /// An entry larger than `self.max_size` empties the table and succeeds per §4.4.
-    fn insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), HpackError> {
+    fn insert(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+        h2_header: CachedH2Header,
+    ) -> Result<(), HpackError> {
         let Some(raw_len) = name.len().checked_add(value.len()) else {
             self.clear();
             return Ok(());
@@ -392,12 +452,27 @@ impl DynamicTable {
         let value_len = u16::try_from(value.len()).map_err(|_| HpackError::Capacity)?;
 
         let slot = (self.head + self.len) & DYN_ENTRIES_MASK;
+        let name_tag = hpack_tag(name);
+        let val_tag = hpack_tag(value);
         let entry_slot = self.entries.get_mut(slot).ok_or(HpackError::Capacity)?;
         *entry_slot = DynEntry {
             offset,
             name_len,
             value_len,
+            h2_header,
+            name_tag,
+            val_tag,
         };
+        let exact_hash = name_tag ^ val_tag.rotate_left(13);
+        if let Some(h) = self
+            .exact_hint
+            .get_mut((exact_hash as usize) & DYN_HINT_MASK)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *h = slot as u8;
+            }
+        }
 
         self.used_end = end;
         self.len += 1;
@@ -405,46 +480,115 @@ impl DynamicTable {
         Ok(())
     }
 
-    /// Returns dynamic entry at `dyn_index` (`0` = newest, `len - 1` = oldest).
-    fn get(&self, dyn_index: usize) -> Option<(&[u8], &[u8])> {
+    /// Returns dynamic entry `(name, value, h2_header)` at `dyn_index` (`0` = newest).
+    #[inline]
+    fn get_h2(&self, dyn_index: usize) -> Option<(&[u8], &[u8], CachedH2Header)> {
         if dyn_index >= self.len {
             return None;
         }
-        let slot = (self.head + self.len - 1 - dyn_index) & DYN_ENTRIES_MASK;
+        let slot = self
+            .head
+            .wrapping_add(self.len)
+            .wrapping_sub(1)
+            .wrapping_sub(dyn_index)
+            & DYN_ENTRIES_MASK;
         let entry = *self.entries.get(slot)?;
         let start = usize::from(entry.offset);
-        let mid = start + usize::from(entry.name_len);
-        let end = mid + usize::from(entry.value_len);
-        Some((self.data.get(start..mid)?, self.data.get(mid..end)?))
+        let nlen = usize::from(entry.name_len);
+        let end = start + nlen + usize::from(entry.value_len);
+        let pair = self.data.get(start..end)?;
+        let (name, value) = pair.split_at_checked(nlen)?;
+        Some((name, value, entry.h2_header))
+    }
+
+    /// Returns dynamic entry at `dyn_index` (`0` = newest, `len - 1` = oldest).
+    fn get(&self, dyn_index: usize) -> Option<(&[u8], &[u8])> {
+        let (name, value, _) = self.get_h2(dyn_index)?;
+        Some((name, value))
     }
 
     /// Searches dynamic entries newest-to-oldest for `(exact_hpack_idx, name_hpack_idx)`.
     #[inline]
     fn find(&self, name: &[u8], value: &[u8]) -> (Option<u32>, Option<u32>) {
+        if self.len == 0 {
+            return (None, None);
+        }
         let Ok(nlen) = u16::try_from(name.len()) else {
             return (None, None);
         };
         let vlen = u16::try_from(value.len()).ok();
+        let name_tag = hpack_tag(name);
+        let val_tag = hpack_tag(value);
+
+        // O(1) direct-mapped exact-match probe before scanning the ring.
+        if let Some(vl) = vlen {
+            let exact_hash = name_tag ^ val_tag.rotate_left(13);
+            let hint_slot = usize::from(
+                self.exact_hint
+                    .get((exact_hash as usize) & DYN_HINT_MASK)
+                    .copied()
+                    .unwrap_or(DYN_HINT_EMPTY),
+            );
+            if hint_slot < DYN_ENTRIES_CAP {
+                let age = hint_slot.wrapping_sub(self.head) & DYN_ENTRIES_MASK;
+                if age < self.len
+                    && let Some(&entry) = self.entries.get(hint_slot)
+                    && entry.name_len == nlen
+                    && entry.value_len == vl
+                    && entry.name_tag == name_tag
+                    && entry.val_tag == val_tag
+                {
+                    let start = usize::from(entry.offset);
+                    let mid = start + usize::from(nlen);
+                    let end = mid + usize::from(vl);
+                    if self.data.get(start..mid).is_some_and(|s| s == name)
+                        && self.data.get(mid..end).is_some_and(|s| s == value)
+                    {
+                        let dyn_idx = self.len - 1 - age;
+                        if let Ok(hpack_idx) = u32::try_from(STATIC_TABLE_LEN + 1 + dyn_idx) {
+                            return (Some(hpack_idx), Some(hpack_idx));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.find_linear(name, value, nlen, vlen, name_tag, val_tag)
+    }
+
+    #[inline(never)]
+    fn find_linear(
+        &self,
+        name: &[u8],
+        value: &[u8],
+        nlen: u16,
+        vlen: Option<u16>,
+        name_tag: u32,
+        val_tag: u32,
+    ) -> (Option<u32>, Option<u32>) {
         let mut name_match: Option<u32> = None;
         for dyn_idx in 0..self.len {
             let slot = (self.head + self.len - 1 - dyn_idx) & DYN_ENTRIES_MASK;
             let Some(&entry) = self.entries.get(slot) else {
                 break;
             };
-            if entry.name_len != nlen {
+            if entry.name_len != nlen || entry.name_tag != name_tag {
                 continue;
             }
             let start = usize::from(entry.offset);
-            let mid = start + usize::from(entry.name_len);
-            if self.data.get(start..mid) != Some(name) {
+            let mid = start + usize::from(nlen);
+            if self.data.get(start..mid).is_none_or(|s| s != name) {
                 continue;
             }
             let Ok(hpack_idx) = u32::try_from(STATIC_TABLE_LEN + 1 + dyn_idx) else {
                 break;
             };
-            if vlen == Some(entry.value_len) {
-                let end = mid + usize::from(entry.value_len);
-                if self.data.get(mid..end) == Some(value) {
+            if let Some(vl) = vlen
+                && entry.value_len == vl
+                && entry.val_tag == val_tag
+            {
+                let end = mid + usize::from(vl);
+                if self.data.get(mid..end).is_some_and(|s| s == value) {
                     return (Some(hpack_idx), Some(hpack_idx));
                 }
             }
@@ -537,20 +681,27 @@ impl HpackDecoder {
         self.table.size()
     }
 
-    /// Looks up a 1-based HPACK index across static (`1..=61`) and dynamic (`62..`) tables.
-    fn lookup_index(&self, index: u32) -> Result<(&[u8], &[u8]), HpackError> {
+    /// Looks up a 1-based HPACK index across static (`1..=61`) and dynamic (`62..`) tables
+    /// along with its pre-validated HTTP/2 header classification.
+    #[inline]
+    fn lookup_index_h2(&self, index: u32) -> Result<(&[u8], &[u8], CachedH2Header), HpackError> {
         let idx = usize::try_from(index).map_err(|_| HpackError::InvalidIndex)?;
         if idx == 0 {
             return Err(HpackError::InvalidIndex);
         }
         if idx <= STATIC_TABLE_LEN {
-            return STATIC_TABLE
+            let (name, value) = STATIC_TABLE
                 .get(idx - 1)
                 .copied()
-                .ok_or(HpackError::InvalidIndex);
+                .ok_or(HpackError::InvalidIndex)?;
+            let kind = STATIC_H2_HEADER
+                .get(idx - 1)
+                .copied()
+                .ok_or(HpackError::InvalidIndex)?;
+            return Ok((name, value, kind));
         }
         self.table
-            .get(idx - STATIC_TABLE_LEN - 1)
+            .get_h2(idx - STATIC_TABLE_LEN - 1)
             .ok_or(HpackError::InvalidIndex)
     }
 
@@ -590,26 +741,31 @@ impl HpackDecoder {
         ))
     }
 
-    /// Decodes a literal header representation (incremental, without indexing, or never indexed).
-    fn decode_literal<E, F>(
+    /// Cold path for literal header representations (incremental, without indexing, or never indexed).
+    /// Keeps the 16 KiB `scratch_mem` array off the hot stack frame of [`Self::decode_h2`].
+    #[cold]
+    #[inline(never)]
+    fn decode_literal_cold<E, F>(
         &mut self,
         block: &[u8],
         pos: &mut usize,
         prefix_bits: u8,
         incremental: bool,
-        scratch: &mut ByteBuf<'_>,
+        first_cb_err: &mut Option<E>,
         on_header: &mut F,
-    ) -> Result<(), HpackDecodeErr<E>>
+    ) -> Result<(), HpackError>
     where
-        F: FnMut(&[u8], &[u8]) -> Result<(), E>,
+        F: FnMut(&[u8], &[u8], CachedH2Header) -> Result<(), E>,
     {
-        scratch.clear();
+        let mut scratch_mem = [MaybeUninit::<u8>::uninit(); DECODE_SCRATCH_CAP];
+        let mut scratch = ByteBuf::from_uninit_slice(&mut scratch_mem);
+
         let rest = block.get(*pos..).ok_or(HpackError::Truncated)?;
         let (name_idx, consumed) = decode_int(rest, prefix_bits)?;
         *pos += consumed;
 
         let name_ref = if name_idx == 0 {
-            Self::decode_string(block, pos, scratch)?
+            Self::decode_string(block, pos, &mut scratch)?
         } else {
             let idx = usize::try_from(name_idx).map_err(|_| HpackError::InvalidIndex)?;
             if idx <= STATIC_TABLE_LEN {
@@ -632,8 +788,7 @@ impl HpackDecoder {
             }
         };
 
-        let val_ref = Self::decode_string(block, pos, scratch)?;
-
+        let val_ref = Self::decode_string(block, pos, &mut scratch)?;
         let scratch_bytes = scratch.as_bytes();
         let name = name_ref
             .resolve(scratch_bytes)
@@ -642,11 +797,17 @@ impl HpackDecoder {
             .resolve(scratch_bytes)
             .ok_or(HpackError::HeaderBlockTooLarge)?;
 
+        let kind = classify_h2_header(name, value);
         if incremental {
-            self.table.insert(name, value)?;
+            self.table.insert(name, value, kind)?;
         }
 
-        on_header(name, value).map_err(HpackDecodeErr::Callback)
+        if first_cb_err.is_none()
+            && let Err(e) = on_header(name, value, kind)
+        {
+            *first_cb_err = Some(e);
+        }
+        Ok(())
     }
 
     /// Decodes a complete HPACK header block, invoking `on_header(name, value)` for each field.
@@ -658,9 +819,19 @@ impl HpackDecoder {
     where
         F: FnMut(&[u8], &[u8]) -> Result<(), E>,
     {
-        let mut scratch_mem = [MaybeUninit::<u8>::uninit(); DECODE_SCRATCH_CAP];
-        let mut scratch = ByteBuf::from_uninit_slice(&mut scratch_mem);
+        self.decode_h2(block, |name, value, _| on_header(name, value))
+    }
 
+    /// Decodes a complete HPACK header block with cached HTTP/2 header validation.
+    #[inline]
+    pub(crate) fn decode_h2<E, F>(
+        &mut self,
+        block: &[u8],
+        mut on_header: F,
+    ) -> Result<(), HpackDecodeErr<E>>
+    where
+        F: FnMut(&[u8], &[u8], CachedH2Header) -> Result<(), E>,
+    {
         let mut pos: usize = 0;
         let mut seen_header = false;
         let mut first_cb_err: Option<E> = None;
@@ -669,27 +840,22 @@ impl HpackDecoder {
             if (first & 0x80) != 0 {
                 // RFC 7541 §6.1: Indexed Header Field (`1xxxxxxx`).
                 seen_header = true;
-                let rest = block.get(pos..).ok_or(HpackError::Truncated)?;
-                let (index, consumed) = decode_int(rest, 7)?;
-                pos += consumed;
-                let (name, value) = self.lookup_index(index)?;
+                let low = first & 0x7f;
+                let index = if low < 0x7f {
+                    pos += 1;
+                    u32::from(low)
+                } else {
+                    let rest = block.get(pos..).ok_or(HpackError::Truncated)?;
+                    let (idx, consumed) = decode_int(rest, 7)?;
+                    pos += consumed;
+                    idx
+                };
+                let (name, value, kind) = self.lookup_index_h2(index)?;
                 if first_cb_err.is_none()
-                    && let Err(e) = on_header(name, value)
+                    && let Err(e) = on_header(name, value, kind)
                 {
                     first_cb_err = Some(e);
                 }
-            } else if (first & 0xc0) == 0x40 {
-                // RFC 7541 §6.2.1: Literal Header Field with Incremental Indexing (`01xxxxxx`).
-                seen_header = true;
-                let mut cb = |n: &[u8], v: &[u8]| {
-                    if first_cb_err.is_none()
-                        && let Err(e) = on_header(n, v)
-                    {
-                        first_cb_err = Some(e);
-                    }
-                    Ok::<(), E>(())
-                };
-                self.decode_literal(block, &mut pos, 6, true, &mut scratch, &mut cb)?;
             } else if (first & 0xe0) == 0x20 {
                 // RFC 7541 §6.3: Dynamic Table Size Update (`001xxxxx`).
                 if seen_header {
@@ -705,17 +871,21 @@ impl HpackDecoder {
                 }
                 self.table.set_max_size(new_size);
             } else {
-                // RFC 7541 §6.2.2 (`0000xxxx` Without Indexing) and §6.2.3 (`0001xxxx` Never Indexed).
+                // RFC 7541 §6.2.1 (`01xxxxxx`), §6.2.2 (`0000xxxx`), and §6.2.3 (`0001xxxx`).
                 seen_header = true;
-                let mut cb = |n: &[u8], v: &[u8]| {
-                    if first_cb_err.is_none()
-                        && let Err(e) = on_header(n, v)
-                    {
-                        first_cb_err = Some(e);
-                    }
-                    Ok::<(), E>(())
+                let (prefix_bits, incremental) = if (first & 0xc0) == 0x40 {
+                    (6, true)
+                } else {
+                    (4, false)
                 };
-                self.decode_literal(block, &mut pos, 4, false, &mut scratch, &mut cb)?;
+                self.decode_literal_cold(
+                    block,
+                    &mut pos,
+                    prefix_bits,
+                    incremental,
+                    &mut first_cb_err,
+                    &mut on_header,
+                )?;
             }
         }
 
@@ -987,6 +1157,42 @@ impl HpackEncoder {
         Ok(())
     }
 
+    /// Encodes an indexed header field (`1xxxxxxx`, RFC 7541 §6.1) with a single-byte fast path.
+    #[inline]
+    fn encode_indexed_fast(idx: u32, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
+        if idx < 127 {
+            #[allow(clippy::cast_possible_truncation)]
+            return out.put_u8(0x80 | (idx as u8));
+        }
+        encode_int(7, 0x80, idx, out)
+    }
+
+    /// Encodes the `:method` pseudo-header, using static-table indices `2` (`GET`) and `3` (`POST`).
+    #[inline]
+    pub fn encode_method(&mut self, method: &str, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
+        if self.pending_final_size.is_none() {
+            match method.as_bytes() {
+                b"GET" => return out.put_u8(0x82),
+                b"POST" => return out.put_u8(0x83),
+                _ => {}
+            }
+        }
+        self.encode_header(b":method", method.as_bytes(), false, true, out)
+    }
+
+    /// Encodes the `:scheme` pseudo-header, using static-table indices `6` (`http`) and `7` (`https`).
+    #[inline]
+    pub fn encode_scheme(&mut self, scheme: &str, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
+        if self.pending_final_size.is_none() {
+            match scheme.as_bytes() {
+                b"http" => return out.put_u8(0x86),
+                b"https" => return out.put_u8(0x87),
+                _ => {}
+            }
+        }
+        self.encode_header(b":scheme", scheme.as_bytes(), false, true, out)
+    }
+
     /// Encodes the `:status` pseudo-header, using static-table indices `8..=14` for common
     /// status codes (`200`, `204`, `206`, `304`, `400`, `404`, `500`) and literal indexed name `8`
     /// for all others.
@@ -995,6 +1201,9 @@ impl HpackEncoder {
         status: StatusCode,
         out: &mut ByteBuf<'_>,
     ) -> Result<(), CapError> {
+        if self.pending_final_size.is_none() && status.as_u16() == 200 {
+            return out.put_u8(0x88);
+        }
         let start_len = out.len();
         let saved_min = self.pending_min_size;
         let saved_final = self.pending_final_size;
@@ -1069,16 +1278,44 @@ impl HpackEncoder {
         huffman: bool,
         out: &mut ByteBuf<'_>,
     ) -> Result<(), CapError> {
-        self.flush_pending_size_updates(out)?;
+        if self.pending_final_size.is_some() {
+            self.flush_pending_size_updates(out)?;
+        }
 
         let (static_exact, static_name) = find_static(name, value);
-        let (dyn_exact, dyn_name) = if static_exact.is_some() && !sensitive {
-            (None, None)
-        } else {
-            self.table.find(name, value)
-        };
-        let name_idx = static_name.or(dyn_name);
+        if !sensitive {
+            if let Some(idx) = static_exact {
+                return Self::encode_indexed_fast(idx, out);
+            }
+            let (dyn_exact, dyn_name) = self.table.find(name, value);
+            if let Some(idx) = dyn_exact {
+                return Self::encode_indexed_fast(idx, out);
+            }
+            return self.encode_literal_cold(
+                name,
+                value,
+                static_name.or(dyn_name),
+                false,
+                huffman,
+                out,
+            );
+        }
 
+        let (_, dyn_name) = self.table.find(name, value);
+        self.encode_literal_cold(name, value, static_name.or(dyn_name), true, huffman, out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn encode_literal_cold(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+        name_idx: Option<u32>,
+        sensitive: bool,
+        huffman: bool,
+        out: &mut ByteBuf<'_>,
+    ) -> Result<(), CapError> {
         if sensitive {
             // RFC 7541 §6.2.3: Literal Header Field Never Indexed (`0001xxxx`).
             if let Some(idx) = name_idx {
@@ -1088,11 +1325,6 @@ impl HpackEncoder {
                 encode_string(name, huffman, out)?;
             }
             return encode_string(value, huffman, out);
-        }
-
-        if let Some(idx) = static_exact.or(dyn_exact) {
-            // RFC 7541 §6.1: Indexed Header Field (`1xxxxxxx`).
-            return encode_int(7, 0x80, idx, out);
         }
 
         let entry_size = name
@@ -1111,7 +1343,7 @@ impl HpackEncoder {
             }
             encode_string(value, huffman, out)?;
             // Insert only after wire bytes succeeded so `CapError` leaves encoder state untouched.
-            let _ = self.table.insert(name, value);
+            let _ = self.table.insert(name, value, CachedH2Header::Invalid);
             Ok(())
         } else {
             // RFC 7541 §6.2.2: Literal Header Field without Indexing (`0000xxxx`).

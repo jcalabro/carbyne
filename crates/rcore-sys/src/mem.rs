@@ -13,6 +13,7 @@ use core::slice;
 
 /// Copies `dst.len().min(src.len())` bytes from `src` to `dst` and returns the count copied.
 #[must_use]
+#[inline]
 #[allow(unsafe_code)]
 pub fn copy_nonoverlapping(dst: &mut [u8], src: &[u8]) -> usize {
     let n = dst.len().min(src.len());
@@ -1610,7 +1611,8 @@ const fn diff_u32(w1: u32, w2: u32) -> i32 {
     (b1 as i32) - (b2 as i32)
 }
 
-#[inline]
+#[inline(always)]
+#[allow(clippy::inline_always)]
 fn compare_lt16(a: &[u8], b: &[u8]) -> i32 {
     if let (Some(&c1), Some(&c2)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
         let a0 = u64::from_ne_bytes(c1);
