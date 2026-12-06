@@ -25,8 +25,12 @@ use core::cell::RefCell;
 use core::fmt::Write as _;
 
 use rcore_alloc::{Align, AllocError, Arena};
-use rcore_bytes::ByteBuf;
+use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_collections::{CapError, FixedTable, SlotKey, SlotMap};
+use rcore_http::{
+    BodyFraming, H1ParseStatus, Headers, HttpLimits, Method, StatusCode, Version,
+    encode_request_head, encode_response_head, parse_request_head, parse_response_head,
+};
 use rcore_io::{DirCap, FileCap, ForeignIoBuf, IoBuf, IoPool, ShardId, TcpConn, TcpListenerCap};
 use rcore_net::SocketAddr;
 use rcore_path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
@@ -77,31 +81,11 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Computes a portable, endian-explicit 64-bit avalanche checksum over `bytes` keyed by `seed`.
+/// Computes a portable, endian-explicit 64-bit checksum over `bytes` keyed by `seed` via `rcore-hash` (`XXH3`).
 #[must_use]
+#[inline]
 pub fn checksum64(seed: u64, bytes: &[u8]) -> u64 {
-    let mut acc = splitmix64(seed ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let mut idx = 0usize;
-    while idx + 8 <= bytes.len() {
-        let mut word_bytes = [0u8; 8];
-        if let Some(src) = bytes.get(idx..idx + 8) {
-            word_bytes.copy_from_slice(src);
-        }
-        let w = u64::from_le_bytes(word_bytes);
-        acc = splitmix64(acc ^ w);
-        idx += 8;
-    }
-    if idx < bytes.len() {
-        let mut tail = [0u8; 8];
-        if let Some(rem) = bytes.get(idx..)
-            && let Some(dst) = tail.get_mut(..rem.len())
-        {
-            dst.copy_from_slice(rem);
-        }
-        let w = u64::from_le_bytes(tail);
-        acc = splitmix64(acc ^ w ^ 0xD6E8_FEB8_6659_FD93);
-    }
-    acc
+    rcore_hash::xxh3_64_with_seed(bytes, seed)
 }
 
 /// Deterministic 64-bit key hash used with `TopologyMap::shard_for_hash`.
@@ -2523,35 +2507,45 @@ impl RpcFrame {
         Ok(total + 8)
     }
 
-    /// Encodes a standard HTTP/1.1 response into `dst`.
+    /// Encodes a standard HTTP/1.1 response into `dst` via `rcore-http`.
     pub fn encode_http_response(
         &self,
         served_shard: u16,
         dst: &mut IoBuf<'_>,
     ) -> Result<usize, CapError> {
-        let (code, reason) = match self.status {
-            RpcStatus::Ok => (200u16, "OK"),
-            RpcStatus::Created => (201u16, "Created"),
-            RpcStatus::NotFound => (404u16, "Not Found"),
-            RpcStatus::Overloaded | RpcStatus::StaleTerm => (503u16, "Service Unavailable"),
-            RpcStatus::BadRequest => (400u16, "Bad Request"),
-            RpcStatus::InternalError => (500u16, "Internal Server Error"),
+        let status = match self.status {
+            RpcStatus::Ok => StatusCode::OK,
+            RpcStatus::Created => StatusCode::CREATED,
+            RpcStatus::NotFound => StatusCode::NOT_FOUND,
+            RpcStatus::Overloaded | RpcStatus::StaleTerm => StatusCode::SERVICE_UNAVAILABLE,
+            RpcStatus::BadRequest => StatusCode::BAD_REQUEST,
+            RpcStatus::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = self.value_bytes();
-        let conn_hdr = if self.keep_alive {
-            "keep-alive"
-        } else {
-            "close"
-        };
+        let mut shard_s = InlineStr::<8>::new();
+        let mut req_s = InlineStr::<24>::new();
+        let mut lsn_s = InlineStr::<24>::new();
+        let _ = write!(shard_s, "{served_shard}");
+        let _ = write!(req_s, "{}", self.req_id);
+        let _ = write!(lsn_s, "{}", self.lsn);
+
+        let mut hdrs = Headers::<8>::new();
+        let _ = hdrs.append("x-rcore-shard", shard_s.as_str());
+        let _ = hdrs.append("x-rcore-req-id", req_s.as_str());
+        let _ = hdrs.append("x-rcore-lsn", lsn_s.as_str());
+
         let mut hdr_mem = [core::mem::MaybeUninit::uninit(); 256];
         let mut hdr = ByteBuf::from_uninit_slice(&mut hdr_mem);
-        let _ = write!(
-            hdr,
-            "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\nX-RCore-Shard: {served_shard}\r\nX-RCore-Req-Id: {}\r\nX-RCore-Lsn: {}\r\n\r\n",
-            body.len(),
-            self.req_id,
-            self.lsn,
-        );
+        encode_response_head(
+            Version::Http11,
+            status,
+            &hdrs,
+            Some(body.len() as u64),
+            false,
+            self.keep_alive,
+            None,
+            &mut hdr,
+        )?;
         dst.clear();
         dst.put_slice(hdr.as_bytes())?;
         dst.put_slice(body)?;
@@ -2643,110 +2637,84 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
         };
     }
 
-    // HTTP/1.1 request parser (`GET /healthz`, `GET /kv/<key>`, `PUT /kv/<key>`, `DELETE /kv/<key>`):
-    let Some(hdr_end) = find_crlf_crlf(buf) else {
-        if buf.len() >= 512 {
-            return DecodePoll::ProtocolError;
+    // HTTP/1.1 request parser via `rcore-http` (`GET /healthz`, `GET|PUT|DELETE /kv/<key>`):
+    let limits = HttpLimits {
+        max_request_line_bytes: 512,
+        max_header_bytes: 512,
+        max_headers: 16,
+        max_body_bytes: MAX_VAL_LEN as u64,
+        ..HttpLimits::STANDARD
+    };
+    let (head, head_len) = match parse_request_head::<16>(buf, &limits) {
+        Ok(H1ParseStatus::Complete { head, head_len }) => (head, head_len),
+        Ok(H1ParseStatus::NeedMore) => {
+            return if buf.len() >= 512 {
+                DecodePoll::ProtocolError
+            } else {
+                DecodePoll::NeedMoreBytes
+            };
         }
-        return DecodePoll::NeedMoreBytes;
+        Ok(H1ParseStatus::H2PriorKnowledge) | Err(_) => return DecodePoll::ProtocolError,
     };
-    let hdr_bytes = buf.get(..hdr_end).unwrap_or(&[]);
-    let Some(line_end) = find_crlf(hdr_bytes) else {
-        return DecodePoll::ProtocolError;
-    };
-    let req_line = hdr_bytes.get(..line_end).unwrap_or(&[]);
-    let mut parts = req_line.split(|&b| b == b' ');
-    let Some(method) = parts.next() else {
-        return DecodePoll::ProtocolError;
-    };
-    let Some(target) = parts.next() else {
-        return DecodePoll::ProtocolError;
-    };
-    let Some(version) = parts.next() else {
-        return DecodePoll::ProtocolError;
-    };
-    if parts.next().is_some() || (version != b"HTTP/1.1" && version != b"HTTP/1.0") {
-        return DecodePoll::ProtocolError;
-    }
 
-    let mut content_len = 0usize;
-    let mut seen_content_len = false;
-    let mut keep_alive = version == b"HTTP/1.1";
-    let mut req_id = 0u64;
-    let mut client_id = 0u32;
-    let mut http_term = 0u64;
-
-    let mut scan = line_end + 2;
-    while scan < hdr_bytes.len() {
-        let rest = hdr_bytes.get(scan..).unwrap_or(&[]);
-        let rel_end = find_crlf(rest).unwrap_or(rest.len());
-        let line = rest.get(..rel_end).unwrap_or(&[]);
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            return DecodePoll::ProtocolError;
-        };
-        let name = line.get(..colon).unwrap_or(&[]);
-        let raw_val = trim_ascii_ws(line.get(colon + 1..).unwrap_or(&[]));
-        if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
-            return DecodePoll::ProtocolError;
-        } else if name.eq_ignore_ascii_case(b"Content-Length") {
-            if seen_content_len {
-                return DecodePoll::ProtocolError;
-            }
-            let Some(cl) = parse_strict_decimal_u64(raw_val).and_then(|v| usize::try_from(v).ok())
-            else {
+    let content_len = match head.framing {
+        BodyFraming::None => 0usize,
+        BodyFraming::ContentLength(n) => {
+            let Ok(cl) = usize::try_from(n) else {
                 return DecodePoll::ProtocolError;
             };
             if cl > MAX_VAL_LEN {
                 return DecodePoll::ProtocolError;
             }
-            seen_content_len = true;
-            content_len = cl;
-        } else if name.eq_ignore_ascii_case(b"Connection") {
-            if raw_val.eq_ignore_ascii_case(b"close") {
-                keep_alive = false;
-            } else if raw_val.eq_ignore_ascii_case(b"keep-alive") {
-                keep_alive = true;
-            }
-        } else if name.eq_ignore_ascii_case(b"X-Client-Id") {
-            let Some(cid) = parse_strict_decimal_u64(raw_val).and_then(|v| u32::try_from(v).ok())
+            cl
+        }
+        BodyFraming::Chunked | BodyFraming::CloseDelimited => return DecodePoll::ProtocolError,
+    };
+
+    let mut req_id = 0u64;
+    let mut client_id = 0u32;
+    let mut http_term = 0u64;
+    for h in head.headers.as_slice() {
+        let name = h.name.as_str();
+        let val = h.value.as_bytes();
+        if name.eq_ignore_ascii_case("x-client-id") {
+            let Some(cid) = rcore_text::parse_u64_ascii(val)
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
             else {
                 return DecodePoll::ProtocolError;
             };
             client_id = cid;
-        } else if name.eq_ignore_ascii_case(b"X-Request-Id") {
-            let Some(rid) = parse_strict_decimal_u64(raw_val) else {
+        } else if name.eq_ignore_ascii_case("x-request-id") {
+            let Ok(rid) = rcore_text::parse_u64_ascii(val) else {
                 return DecodePoll::ProtocolError;
             };
             req_id = rid;
-        } else if name.eq_ignore_ascii_case(b"X-Term") {
-            let Some(t) = parse_strict_decimal_u64(raw_val) else {
+        } else if name.eq_ignore_ascii_case("x-term") {
+            let Ok(t) = rcore_text::parse_u64_ascii(val) else {
                 return DecodePoll::ProtocolError;
             };
             http_term = t;
         }
-        scan += rel_end + 2;
     }
 
-    let body_start = hdr_end + 4;
-    let total = body_start + content_len;
+    let total = head_len + content_len;
     if buf.len() < total {
         return DecodePoll::NeedMoreBytes;
     }
 
-    let (op, key) = if method == b"GET" && target == b"/healthz" {
+    let path = head.target.path();
+    let (op, key) = if head.method == Method::Get && path == "/healthz" {
         (RpcOp::Health, KvKey::EMPTY)
-    } else if let Some(raw_k) = target.strip_prefix(b"/kv/") {
+    } else if let Some(raw_k) = path.as_bytes().strip_prefix(b"/kv/") {
         let Some(k) = KvKey::from_slice(raw_k) else {
             return DecodePoll::ProtocolError;
         };
-        let m_op = if method == b"GET" {
-            RpcOp::Get
-        } else if method == b"PUT" {
-            RpcOp::Put
-        } else if method == b"DELETE" {
-            RpcOp::Delete
-        } else {
-            return DecodePoll::ProtocolError;
+        let m_op = match head.method {
+            Method::Get => RpcOp::Get,
+            Method::Put => RpcOp::Put,
+            Method::Delete => RpcOp::Delete,
+            _ => return DecodePoll::ProtocolError,
         };
         (m_op, k)
     } else {
@@ -2755,7 +2723,7 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
 
     let mut val = [0u8; MAX_VAL_LEN];
     if content_len > 0
-        && let Some(bs) = buf.get(body_start..total)
+        && let Some(bs) = buf.get(head_len..total)
         && let Some(vd) = val.get_mut(..content_len)
     {
         vd.copy_from_slice(bs);
@@ -2765,7 +2733,7 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
     DecodePoll::Frame {
         frame: RpcFrame {
             is_http: true,
-            keep_alive,
+            keep_alive: head.keep_alive,
             op,
             status: RpcStatus::Ok,
             client_id,
@@ -2780,7 +2748,7 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
     }
 }
 
-/// Decodes an HTTP/1.1 client response (`HTTP/1.1 <status> ...\r\nContent-Length: <N>\r\n\r\n<body>`).
+/// Decodes an HTTP/1.1 client response via `rcore-http`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedHttpResponse {
     pub status_code: u16,
@@ -2795,66 +2763,62 @@ pub struct DecodedHttpResponse {
 
 #[must_use]
 pub fn try_decode_http_response(buf: &[u8]) -> Option<DecodedHttpResponse> {
-    let hdr_end = find_crlf_crlf(buf)?;
-    let hdr_bytes = buf.get(..hdr_end)?;
-    let line_end = find_crlf(hdr_bytes)?;
-    let status_line = hdr_bytes.get(..line_end)?;
-    let mut parts = status_line.split(|&b| b == b' ');
-    let ver = parts.next()?;
-    if ver != b"HTTP/1.1" && ver != b"HTTP/1.0" {
+    let limits = HttpLimits {
+        max_request_line_bytes: 512,
+        max_header_bytes: 512,
+        max_headers: 16,
+        max_body_bytes: MAX_VAL_LEN as u64,
+        ..HttpLimits::STANDARD
+    };
+    let H1ParseStatus::Complete { head, head_len } =
+        parse_response_head::<16>(buf, Method::Get, &limits).ok()?
+    else {
         return None;
-    }
-    let status_code =
-        parse_strict_decimal_u64(parts.next()?).and_then(|v| u16::try_from(v).ok())?;
+    };
 
-    let mut content_len = 0usize;
-    let mut seen_content_len = false;
+    let content_len = match head.framing {
+        BodyFraming::None => 0usize,
+        BodyFraming::ContentLength(n) => {
+            let cl = usize::try_from(n).ok()?;
+            if cl > MAX_VAL_LEN {
+                return None;
+            }
+            cl
+        }
+        BodyFraming::Chunked | BodyFraming::CloseDelimited => return None,
+    };
+
     let mut served_shard = 0u16;
     let mut has_req_id = false;
     let mut req_id = 0u64;
     let mut lsn = 0u64;
-    let mut scan = line_end + 2;
-    while scan < hdr_bytes.len() {
-        let rest = hdr_bytes.get(scan..)?;
-        let rel_end = find_crlf(rest).unwrap_or(rest.len());
-        let line = rest.get(..rel_end)?;
-        let colon = line.iter().position(|&b| b == b':')?;
-        let name = line.get(..colon)?;
-        let val = trim_ascii_ws(line.get(colon + 1..)?);
-        if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
-            return None;
-        } else if name.eq_ignore_ascii_case(b"Content-Length") {
-            if seen_content_len {
-                return None;
-            }
-            content_len = parse_strict_decimal_u64(val).and_then(|v| usize::try_from(v).ok())?;
-            seen_content_len = true;
-        } else if name.eq_ignore_ascii_case(b"X-RCore-Shard") {
-            served_shard = parse_strict_decimal_u64(val).and_then(|v| u16::try_from(v).ok())?;
-        } else if name.eq_ignore_ascii_case(b"X-RCore-Req-Id") {
-            req_id = parse_strict_decimal_u64(val)?;
+    for h in head.headers.as_slice() {
+        let name = h.name.as_str();
+        let val = h.value.as_bytes();
+        if name.eq_ignore_ascii_case("x-rcore-shard") {
+            served_shard = rcore_text::parse_u64_ascii(val)
+                .ok()
+                .and_then(|v| u16::try_from(v).ok())?;
+        } else if name.eq_ignore_ascii_case("x-rcore-req-id") {
+            req_id = rcore_text::parse_u64_ascii(val).ok()?;
             has_req_id = true;
-        } else if name.eq_ignore_ascii_case(b"X-RCore-Lsn") {
-            lsn = parse_strict_decimal_u64(val)?;
+        } else if name.eq_ignore_ascii_case("x-rcore-lsn") {
+            lsn = rcore_text::parse_u64_ascii(val).ok()?;
         }
-        scan += rel_end + 2;
     }
-    if content_len > MAX_VAL_LEN {
-        return None;
-    }
-    let body_start = hdr_end + 4;
-    let total = body_start + content_len;
+
+    let total = head_len + content_len;
     if buf.len() < total {
         return None;
     }
     let mut body = [0u8; MAX_VAL_LEN];
     if content_len > 0 {
         body.get_mut(..content_len)?
-            .copy_from_slice(buf.get(body_start..total)?);
+            .copy_from_slice(buf.get(head_len..total)?);
     }
     #[allow(clippy::cast_possible_truncation)]
     Some(DecodedHttpResponse {
-        status_code,
+        status_code: head.status.as_u16(),
         served_shard,
         has_req_id,
         req_id,
@@ -2863,46 +2827,6 @@ pub fn try_decode_http_response(buf: &[u8]) -> Option<DecodedHttpResponse> {
         body,
         consumed: total,
     })
-}
-
-fn parse_strict_decimal_u64(raw: &[u8]) -> Option<u64> {
-    if raw.is_empty() {
-        return None;
-    }
-    let mut acc = 0u64;
-    for &b in raw {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(acc)
-}
-
-fn find_crlf(b: &[u8]) -> Option<usize> {
-    b.windows(2).position(|w| w == b"\r\n")
-}
-
-fn find_crlf_crlf(b: &[u8]) -> Option<usize> {
-    b.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-const fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = s.split_first() {
-        if first == b' ' || first == b'\t' {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = s.split_last() {
-        if last == b' ' || last == b'\t' {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 /// Bounded per-connection stream accumulator (`512 B`) that handles arbitrary TCP segmentation.
@@ -3144,15 +3068,34 @@ impl FlagshipClient {
         self.next_seq = self.next_seq.wrapping_add(1);
         buf.clear();
         {
+            let Ok(parsed_method) = Method::parse(method.as_bytes()) else {
+                return (Err(Errno::EINVAL), buf);
+            };
+            let mut cid_s = InlineStr::<16>::new();
+            let mut seq_s = InlineStr::<24>::new();
+            let mut term_s = InlineStr::<24>::new();
+            let _ = write!(cid_s, "{}", self.client_id);
+            let _ = write!(seq_s, "{seq}");
+            let _ = write!(term_s, "{term}");
+            let mut hdrs = Headers::<8>::new();
+            let _ = hdrs.append("x-client-id", cid_s.as_str());
+            let _ = hdrs.append("x-request-id", seq_s.as_str());
+            let _ = hdrs.append("x-term", term_s.as_str());
             let mut hdr_mem = [core::mem::MaybeUninit::uninit(); 256];
             let mut hdr = ByteBuf::from_uninit_slice(&mut hdr_mem);
-            let _ = write!(
-                hdr,
-                "{method} {path} HTTP/1.1\r\nHost: rcore\r\nConnection: keep-alive\r\nX-Client-Id: {}\r\nX-Request-Id: {seq}\r\nX-Term: {term}\r\nContent-Length: {}\r\n\r\n",
-                self.client_id,
-                body.len(),
-            );
-            if buf.put_slice(hdr.as_bytes()).is_err() || buf.put_slice(body).is_err() {
+            if encode_request_head(
+                parsed_method,
+                path,
+                Version::Http11,
+                Some("rcore"),
+                &hdrs,
+                Some(body.len() as u64),
+                &mut hdr,
+            )
+            .is_err()
+                || buf.put_slice(hdr.as_bytes()).is_err()
+                || buf.put_slice(body).is_err()
+            {
                 return (Err(Errno::ENOMEM), buf);
             }
         }

@@ -27,6 +27,8 @@ rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
 rcore-collections = { workspace = true }
 rcore-bytes = { workspace = true }
+rcore-hash = { workspace = true }
+rcore-text = { workspace = true }
 rcore-time = { workspace = true }
 rcore-rand = { workspace = true }
 rcore-net = { workspace = true }
@@ -34,6 +36,7 @@ rcore-path = { workspace = true }
 rcore-cli = { workspace = true }
 rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }
+rcore-http = { workspace = true }
 
 [[test]]
 name = "sim_suite"

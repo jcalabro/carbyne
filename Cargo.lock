@@ -160,12 +160,15 @@ dependencies = [
  "rcore-bytes",
  "rcore-cli",
  "rcore-collections",
+ "rcore-hash",
+ "rcore-http",
  "rcore-io",
  "rcore-net",
  "rcore-path",
  "rcore-rand",
  "rcore-runtime",
  "rcore-sys",
+ "rcore-text",
  "rcore-time",
 ]
 
