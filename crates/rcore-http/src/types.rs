@@ -574,6 +574,50 @@ impl WellKnownHeader {
             _ => None,
         }
     }
+    /// Exact lowercase match against well-known header names (for RFC 9113 HTTP/2 fast path).
+    #[must_use]
+    #[inline]
+    pub const fn from_bytes_exact(raw: &[u8]) -> Option<Self> {
+        match raw {
+            b"te" => Some(Self::Te),
+            b"host" => Some(Self::Host),
+            b"date" => Some(Self::Date),
+            b"etag" => Some(Self::ETag),
+            b"vary" => Some(Self::Vary),
+            b"range" => Some(Self::Range),
+            b"allow" => Some(Self::Allow),
+            b"accept" => Some(Self::Accept),
+            b"cookie" => Some(Self::Cookie),
+            b"expect" => Some(Self::Expect),
+            b"server" => Some(Self::Server),
+            b"origin" => Some(Self::Origin),
+            b"upgrade" => Some(Self::Upgrade),
+            b"trailer" => Some(Self::Trailer),
+            b"if-match" => Some(Self::IfMatch),
+            b"if-range" => Some(Self::IfRange),
+            b"location" => Some(Self::Location),
+            b"connection" => Some(Self::Connection),
+            b"set-cookie" => Some(Self::SetCookie),
+            b"user-agent" => Some(Self::UserAgent),
+            b"keep-alive" => Some(Self::KeepAlive),
+            b"retry-after" => Some(Self::RetryAfter),
+            b"content-type" => Some(Self::ContentType),
+            b"if-none-match" => Some(Self::IfNoneMatch),
+            b"last-modified" => Some(Self::LastModified),
+            b"authorization" => Some(Self::Authorization),
+            b"cache-control" => Some(Self::CacheControl),
+            b"content-range" => Some(Self::ContentRange),
+            b"content-length" => Some(Self::ContentLength),
+            b"http2-settings" => Some(Self::Http2Settings),
+            b"accept-encoding" => Some(Self::AcceptEncoding),
+            b"proxy-connection" => Some(Self::ProxyConnection),
+            b"transfer-encoding" => Some(Self::TransferEncoding),
+            b"if-modified-since" => Some(Self::IfModifiedSince),
+            b"if-unmodified-since" => Some(Self::IfUnmodifiedSince),
+            _ => None,
+        }
+    }
+
     /// Bitmask bit for `O(1)` header-presence tracking during parsing.
     #[must_use]
     #[inline]
@@ -647,6 +691,10 @@ impl<'a> HeaderName<'a> {
         if raw.is_empty() {
             return Err(HeaderError::InvalidName);
         }
+        // All `WellKnownHeader` names are lowercase valid `tchar+`, so exact match skips the LUT scan.
+        if let Some(known) = WellKnownHeader::from_bytes_exact(raw) {
+            return Ok(Self::Known(known));
+        }
         let mut flags = 0u8;
         let mut ok = 1u8;
         for &b in raw {
@@ -659,9 +707,6 @@ impl<'a> HeaderName<'a> {
         }
         if ok == 0 {
             return Err(HeaderError::InvalidName);
-        }
-        if let Some(known) = WellKnownHeader::from_bytes_ignore_case(raw) {
-            return Ok(Self::Known(known));
         }
         let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidName)?;
         Ok(Self::Custom(CustomHeaderName(s)))

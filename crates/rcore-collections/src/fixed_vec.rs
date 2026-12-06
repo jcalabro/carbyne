@@ -118,11 +118,12 @@ impl<'a, T> FixedVec<'a, T> {
     /// Appends `value`, returning it intact inside [`FullError`] if the vector is full.
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<&mut T, FullError<T>> {
-        let Some(slot) = self.buf.get_mut(self.len) else {
+        let idx = self.len;
+        let Some(slot) = self.buf.get_mut(idx) else {
             return Err(FullError(value));
         };
         let written = slot.write(value);
-        self.len = self.len.wrapping_add(1);
+        self.len = idx.wrapping_add(1);
         Ok(written)
     }
 

@@ -141,13 +141,12 @@ impl<T, const N: usize> InlineVec<T, N> {
     /// Appends `value`, returning it intact inside [`FullError`] if full.
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<&mut T, FullError<T>> {
-        invariant!(self.len <= N);
-        let Some(slot) = self.buf.get_mut(self.len) else {
+        let idx = self.len;
+        let Some(slot) = self.buf.get_mut(idx) else {
             return Err(FullError(value));
         };
         let written = slot.write(value);
-        self.len = self.len.wrapping_add(1);
-        invariant!(self.len <= N);
+        self.len = idx.wrapping_add(1);
         Ok(written)
     }
 
@@ -271,14 +270,13 @@ impl<T: Copy, const N: usize> InlineVec<T, N> {
     /// All-or-nothing batch append of `src`. Leaves `self` untouched on [`CapError`].
     #[inline]
     pub fn try_extend_copied(&mut self, src: &[T]) -> Result<&mut [T], CapError> {
-        invariant!(self.len <= N);
+        let len = self.len;
         let count = src.len();
-        let Some(dst) = self.buf.split_at_mut(self.len).1.get_mut(..count) else {
+        let Some(dst) = self.buf.split_at_mut(len).1.get_mut(..count) else {
             return Err(CapError);
         };
         let written = dst.write_copy_of_slice(src);
-        self.len = self.len.wrapping_add(count);
-        invariant!(self.len <= N);
+        self.len = len.wrapping_add(count);
         Ok(written)
     }
 
@@ -297,13 +295,12 @@ impl<T: Zeroable, const N: usize> InlineVec<T, N> {
     /// All-or-nothing batch append of `count` zeroed elements.
     #[inline]
     pub fn try_extend_zeroed(&mut self, count: usize) -> Result<&mut [T], CapError> {
-        invariant!(self.len <= N);
-        let Some(dst) = self.buf.split_at_mut(self.len).1.get_mut(..count) else {
+        let len = self.len;
+        let Some(dst) = self.buf.split_at_mut(len).1.get_mut(..count) else {
             return Err(CapError);
         };
         let written = rcore_alloc::zero_init_slice(dst);
-        self.len = self.len.wrapping_add(count);
-        invariant!(self.len <= N);
+        self.len = len.wrapping_add(count);
         Ok(written)
     }
 }
