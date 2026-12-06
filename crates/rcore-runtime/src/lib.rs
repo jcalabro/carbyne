@@ -63,6 +63,7 @@ pub use debug::{
     MAX_DEBUG_SHARDS, ShardDebugHeader, TaskExecState, TaskHeader, WaitKind, WaitReason,
 };
 pub use disk_sched::{DiskGroupStats, DiskIoScheduler, DiskSchedConfig, QueuedDiskOp};
+pub use rcore_ops as ops;
 #[cfg(target_os = "linux")]
 pub use rcore_sys::sys::topology::{
     CoreInfo, CpuSet, ReusePortSteer, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap,

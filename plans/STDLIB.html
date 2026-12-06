@@ -993,7 +993,7 @@
         <article class="crate-card" data-ring="r2">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-math</h3>
-            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-plan">NEW</span></div>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
             Pure <code>#![no_std]</code> bit-reproducible IEEE-754 <strong><code>libm</code></strong> (<code>sqrt</code>, <code>ln</code>,
@@ -1070,7 +1070,7 @@
         <article class="crate-card" data-ring="r3">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-ops</h3>
-            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-plan">NEW</span></div>
+            <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
             Observability &amp; reliability primitives: fixed-memory sub-bucketed <strong><code>HdrHist</code></strong> (mergeable across
@@ -1100,7 +1100,7 @@
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-compress</h3>
-            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-plan">NEW</span></div>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
             Caller-workspace zero-allocation compression &amp; archives: <strong>LZ4</strong> (block + frame),
@@ -1155,7 +1155,7 @@
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-debug</h3>
-            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-plan">NEW</span></div>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
             Debugger &amp; diagnostic toolkit: canonical <code>xxd</code>-style <strong>Hexdump</strong> &amp; annotated byte-diff
@@ -1168,7 +1168,7 @@
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-cli</h3>
-            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M1 SPLIT</span><span class="badge badge-plan">TUI M4</span></div>
+            <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
             Existing zero-alloc table-driven <code>ArgParser</code> &amp; <code>FlagSpec</code> +
@@ -1776,34 +1776,52 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
         </div>
       </article>
 
-      <article class="phase-card" data-status="next">
+      <article class="phase-card" data-status="done">
         <div class="phase-head">
           <h3 class="phase-title">M4 — Pure Math, GUI Primitives, Compression, Ops, Debug &amp; CLI Ergonomics</h3>
-          <span class="badge badge-next">NEXT UP · RINGS 2–4</span>
+          <span class="badge badge-done">DONE · RINGS 2–4</span>
         </div>
         <div class="phase-cols">
           <div>
-            <h4>Goal</h4>
+            <h4>Goal &amp; Verified Outcomes</h4>
             <p>
-              Equip <code>rcore</code> for databases, storage engines, GUIs, debuggers, and polished CLIs.
+              Equipped <code>rcore</code> for databases, storage engines, GUIs, debuggers, and polished CLIs —
+              100% <code>#![forbid(unsafe_code)]</code> across all four new crates (<code>rcore-math</code>,
+              <code>rcore-compress</code>, <code>rcore-ops</code>, <code>rcore-debug</code>), <code>rcore-hash</code>
+              additions (<code>Adler32</code>, <code>Xxh32</code>, <code>Xxh64</code>), <code>rcore-runtime::trace</code>
+              formatters, and <code>rcore-cli</code> enhancements.
+            </p>
+            <p>
+              <strong>Verified (release &amp; <code>microscope</code>):</strong>
+              <code>libm::sqrt</code> <strong>13.02 ns/op</strong> (zero-division Newton + single-mul <code>u128</code> exact 0.5-ULP check: <code>-62.5%</code> latency, <code>-87.2%</code> branch-misses, <code>-24.2%</code> total <code>math_bench</code> cycles, IPC <code>2.30 &rarr; 3.23</code>),
+              <code>decimal_mul</code> <strong>6 ns</strong>, <code>u256_mul_div</code> <strong>30 ns</strong>, <code>pdqsort_4k_u64</code> <strong>32 &micro;s</strong>;
+              <code>lz4_block_decomp</code> <strong>18,685 MB/s</strong> (3.05x), <code>lz4_block_comp</code> <strong>4,580 MB/s</strong>,
+              <code>deflate_inflate</code> <strong>4,756 MB/s</strong>, <code>deflate_comp</code> <strong>1,906 MB/s</strong> (5.76x),
+              <code>zstd_decomp</code> <strong>3,848 MB/s</strong>, <code>zstd_comp</code> <strong>1,603 MB/s</strong>
+              (<code>-44.4%</code> total cycles, <code>-55.4%</code> branch-misses via backported safe <code>FixedVec::try_extend_from_within</code>, SWAR <code>common_prefix_len</code>, O(1) LUTs, 64-bit <code>RevBitReader</code>; bidirectional Python 3.14 <code>zlib</code>/<code>gzip</code>/<code>compression.zstd</code>/<code>tarfile</code> oracle verified);
+              <code>hdr_hist_record</code> <strong>1.17 ns</strong>, <code>gcra_check_at</code> <strong>1.26 ns</strong>, <code>circuit_allow_ok</code> <strong>0.20 ns</strong> (IPC <code>7.07</code>, <code>0.00%</code> branch-misses, zero steady-state page faults);
+              <code>myers_512_5pct</code> <strong>6.33 &micro;s</strong> (2.03x), <code>patience_512_5pct</code> <strong>8.68 &micro;s</strong> (1.56x), <code>hexdump_16k</code> <strong>24.3 &micro;s</strong> (2.60x);
+              <code>semver_parse_match</code> <strong>78 ns</strong>, <code>strip_ansi_line</code> <strong>31 ns</strong>, <code>render_table_3x4</code> <strong>650 ns</strong>.
+              Dogfooded across <code>rcore-rand</code>, <code>rcore-collections</code>, <code>rcore-runtime</code>, <code>rcore-http</code> (<code>/metrics</code>), <code>rcore-sim</code>, and <code>rcore-bytes</code>; fixed parallel <code>rustfmt</code> child-module race in <code>justfile</code>;
+              100% CI, 116 verified static ELFs, 53/53 Miri SB+TB runs, and 33/33 QEMU x86_64/aarch64 checks green.
             </p>
           </div>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick">M4.1</span><span><code>rcore-math</code>: pure <code>libm</code>, <code>U256</code>/<code>U512</code>, <code>Decimal</code>, GUI Geometry/Linalg &amp; <code>Color</code>, <code>algo</code> (<code>pdqsort</code>, scratch stable sort, radix sort, topo sort)</span></li>
-              <li><span class="tick">M4.2</span><span><code>rcore-compress</code>: <code>lz4</code> (block+frame), <code>deflate</code>/<code>gzip</code>/<code>zlib</code>, <code>zstd</code>, path-safe <code>tar</code></span></li>
-              <li><span class="tick">M4.3</span><span><code>rcore-ops</code> (<code>HdrHist</code>, OpenMetrics, <code>Gcra</code>/<code>TokenBucket</code>, <code>Backoff</code>, <code>CircuitBreaker</code>) + <code>rcore-runtime</code> structured JSON/console log formatters</span></li>
-              <li><span class="tick">M4.4</span><span><code>rcore-debug</code> (Hexdump, Myers/Patience diff, <code>Elf64View</code>) + <code>rcore-cli</code> (ANSI/TrueColor, tables/sparklines, <code>SemVer</code>, layered config)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M4.1:</strong> <code>rcore-math</code>: pure <code>libm</code> (exact 0.5-ULP <code>sqrt</code>, Payne-Hanek trig up to <code>1e300</code>), <code>U256</code>/<code>U512</code>, <code>Decimal</code>, GUI Geometry/Linalg &amp; <code>Color</code> (sRGB/HSL/Oklab/Oklch), <code>algo</code> (<code>pdqsort</code>, scratch stable sort, radix sort, quickselect, Kahn topo sort)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M4.2:</strong> <code>rcore-hash</code> (<code>Adler32</code>, <code>Xxh32</code>, <code>Xxh64</code>) + <code>rcore-compress</code>: <code>lz4</code> (block+frame v1.6.4), <code>deflate</code>/<code>gzip</code>/<code>zlib</code> (RFC 1950–1952), <code>zstd</code> (RFC 8878), path-safe USTAR/PAX <code>tar</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M4.3:</strong> <code>rcore-ops</code> (<code>HdrHist</code>, <code>Counter</code>/<code>Gauge</code>/<code>Ewma</code> + OpenMetrics, deterministic <code>Gcra</code>/<code>TokenBucket</code>, jittered <code>Backoff</code>, <code>CircuitBreaker</code>) + <code>rcore-runtime::trace</code> structured JSON &amp; console log formatters</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M4.4:</strong> <code>rcore-debug</code> (canonical hexdump, byte-diff, linear-space Myers/Patience + unified diff, zero-copy <code>Elf64View</code> + DWARF <code>.debug_line</code>) + <code>rcore-cli</code> (strict <code>SemVer</code> 2.0 + <code>VersionReq</code>, ANSI/TrueColor + <code>NO_COLOR</code>/<code>strip_ansi</code>, Unicode-width tables/progress/sparklines, layered TOML/YAML/Env/CLI config)</span></li>
             </ul>
           </div>
         </div>
       </article>
 
-      <article class="phase-card">
+      <article class="phase-card" data-status="next">
         <div class="phase-head">
           <h3 class="phase-title">M5 — In-House Constant-Time Cryptography (<code>rcore-crypto</code>)</h3>
-          <span class="badge badge-warn">5-GATE CRYPTO AUDIT</span>
+          <span class="badge badge-next">NEXT UP · 5-GATE CRYPTO AUDIT</span>
         </div>
         <div class="phase-cols">
           <div>

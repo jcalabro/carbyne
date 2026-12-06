@@ -21,6 +21,7 @@ rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
 rcore-collections = { workspace = true }
 rcore-bytes = { workspace = true }
+rcore-math = { workspace = true }
 rcore-time = { workspace = true }
 
 [dev-dependencies]

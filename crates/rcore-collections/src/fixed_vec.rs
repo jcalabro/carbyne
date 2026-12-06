@@ -223,6 +223,64 @@ impl<'a, T> FixedVec<'a, T> {
         Ok(arr)
     }
 
+    /// All-or-nothing append of `len` elements copied from `self[self.len() - dist..]`.
+    ///
+    /// Handles overlapping RLE matches (`dist < len`) in place via logarithmic period doubling
+    /// with zero intermediate buffers and zero `unsafe`.
+    #[inline]
+    pub fn try_extend_from_within(&mut self, dist: usize, len: usize) -> Result<(), CapError>
+    where
+        T: Copy,
+    {
+        if dist == 0 || dist > self.len {
+            return Err(CapError);
+        }
+        let Some(new_len) = self.len.checked_add(len) else {
+            return Err(CapError);
+        };
+        if new_len > self.buf.len() {
+            return Err(CapError);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+
+        let cur = self.len;
+        let (init, spare) = self.buf.split_at_mut(cur);
+        let Some(out) = spare.get_mut(..len) else {
+            return Err(CapError);
+        };
+
+        if dist == 1 {
+            if let Some(&val) = init.get(cur - 1) {
+                out.fill(val);
+            }
+        } else if dist >= len {
+            let start = cur - dist;
+            if let Some(src) = init.get(start..start + len) {
+                out.copy_from_slice(src);
+            }
+        } else {
+            // Overlapping match: copy initial `dist` elements, then double in-place inside `out`.
+            let start = cur - dist;
+            if let (Some(src), Some(first)) = (init.get(start..cur), out.get_mut(..dist)) {
+                first.copy_from_slice(src);
+            }
+            let mut written = dist;
+            while written < len {
+                let step = written.min(len - written);
+                let (filled, rest) = out.split_at_mut(written);
+                if let (Some(src), Some(target)) = (filled.get(..step), rest.get_mut(..step)) {
+                    target.copy_from_slice(src);
+                }
+                written += step;
+            }
+        }
+
+        self.len = new_len;
+        Ok(())
+    }
+
     /// All-or-nothing batch append of `count` zeroed elements.
     #[inline]
     pub fn try_extend_zeroed(&mut self, count: usize) -> Result<&mut [T], CapError>

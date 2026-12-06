@@ -1332,6 +1332,69 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+fn test_slog_json_and_console() -> Result<(), i32> {
+    let clock = ManualClock::at_epoch();
+    let _ = clock.advance(Duration::from_nanos(42_000));
+    let mut ring_raw = [const { MaybeUninit::<u8>::uninit() }; 1024];
+    let mut tr = Tracer::from_uninit_slice(
+        &mut ring_raw,
+        &clock,
+        Level::Trace,
+        OverflowPolicy::DropNewest,
+    )
+    .ok_or(380)?;
+
+    let _ = tr.warn(
+        SpanId::new(7),
+        "rcore::http",
+        "bad \"quote\"\\line\n\x01",
+        &[
+            Field::u64("status", 503),
+            Field::bool("retry", true),
+            Field::str("path", "/api/v1"),
+        ],
+    );
+
+    let mut out_raw = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut out = ByteBuf::from_uninit_slice(&mut out_raw);
+    let n_json = tr.drain_json(&mut out, &mut []).map_err(|_| 381)?;
+    check(n_json == 1 && tr.is_empty(), 382)?;
+    let js = core::str::from_utf8(out.as_bytes()).map_err(|_| 383)?;
+    check(
+        js == "{\"ts_ns\":42000,\"level\":\"WARN\",\"span\":7,\"target\":\"rcore::http\",\"msg\":\"bad \\\"quote\\\"\\\\line\\n\\u0001\",\"status\":503,\"retry\":true,\"path\":\"/api/v1\"}\n",
+        384,
+    )?;
+
+    // Console plain & ANSI
+    let _ = tr.info(
+        None,
+        "net",
+        "ready",
+        &[Field::u64("port", 8080), Field::str("mode", "h2c")],
+    );
+    out.clear();
+    let n_con = tr
+        .drain_console(&mut out, &mut [], false)
+        .map_err(|_| 385)?;
+    check(n_con == 1, 386)?;
+    let plain = core::str::from_utf8(out.as_bytes()).map_err(|_| 387)?;
+    check(
+        plain == "42000ns INFO  net: ready port=8080 mode=h2c\n",
+        388,
+    )?;
+
+    let _ = tr.error(None, "wal", "corrupt", &[Field::i64("code", -5)]);
+    out.clear();
+    let n_ansi = tr.drain_console(&mut out, &mut [], true).map_err(|_| 389)?;
+    check(n_ansi == 1, 390)?;
+    let colored = core::str::from_utf8(out.as_bytes()).map_err(|_| 391)?;
+    check(
+        colored.contains("\x1b[1;31mERROR\x1b[0m") && colored.contains("\x1b[36mcode\x1b[0m=-5"),
+        392,
+    )?;
+    Ok(())
+}
+
 fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = test_ipv4() {
         return code;
@@ -1346,6 +1409,9 @@ fn main(args: ProcessArgs) -> i32 {
         return code;
     }
     if let Err(code) = test_trace_sink() {
+        return code;
+    }
+    if let Err(code) = test_slog_json_and_console() {
         return code;
     }
     if let Err(code) = test_deterministic_fuzz() {

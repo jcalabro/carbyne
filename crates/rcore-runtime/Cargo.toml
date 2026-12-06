@@ -23,9 +23,13 @@ rcore-collections = { workspace = true }
 rcore-bytes = { workspace = true }
 rcore-time = { workspace = true }
 rcore-rand = { workspace = true }
+rcore-ops = { workspace = true }
 rcore-net = { workspace = true }
 rcore-path = { workspace = true }
 rcore-io = { workspace = true }
+
+[dev-dependencies]
+rcore-math = { workspace = true }
 
 [[test]]
 name = "domain_suite"

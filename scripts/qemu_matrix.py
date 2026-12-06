@@ -108,11 +108,16 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
 [ "$(/opt/rcore/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
+[ "$(/opt/rcore/math_suite)" = "math_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
 [ "$(/opt/rcore/collections_ext_suite)" = "collections_ext_suite ok" ]
 [ "$(/opt/rcore/hash_suite)" = "hash_suite ok" ]
 [ "$(/opt/rcore/text_suite)" = "text_suite ok" ]
 [ "$(/opt/rcore/encoding_suite)" = "encoding_suite ok" ]
+[ "$(/opt/rcore/compress_suite)" = "compress_suite ok" ]
+[ "$(/opt/rcore/ops_suite)" = "ops_suite ok" ]
+[ "$(/opt/rcore/debug_suite)" = "debug_suite ok" ]
+[ "$(/opt/rcore/cli_suite)" = "cli_suite ok" ]
 [ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
@@ -214,11 +219,16 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/startup_and_mem)" == "startup_and_mem ok" ]]
 [[ "$(/opt/rcore/cpu_and_invariant_suite)" == "cpu_and_invariant_suite ok" ]]
 [[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
+[[ "$(/opt/rcore/math_suite)" == "math_suite ok" ]]
 [[ "$(/opt/rcore/collections_suite)" == "collections_suite ok" ]]
 [[ "$(/opt/rcore/collections_ext_suite)" == "collections_ext_suite ok" ]]
 [[ "$(/opt/rcore/hash_suite)" == "hash_suite ok" ]]
 [[ "$(/opt/rcore/text_suite)" == "text_suite ok" ]]
 [[ "$(/opt/rcore/encoding_suite)" == "encoding_suite ok" ]]
+[[ "$(/opt/rcore/compress_suite)" == "compress_suite ok" ]]
+[[ "$(/opt/rcore/ops_suite)" == "ops_suite ok" ]]
+[[ "$(/opt/rcore/debug_suite)" == "debug_suite ok" ]]
+[[ "$(/opt/rcore/cli_suite)" == "cli_suite ok" ]]
 [[ "$(/opt/rcore/http_suite)" == "http_suite ok" ]]
 [[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
 [[ "$(/opt/rcore/domain_suite)" == "domain_suite ok" ]]
@@ -264,11 +274,16 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
 [ "$(/opt/rcore/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
+[ "$(/opt/rcore/math_suite)" = "math_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
 [ "$(/opt/rcore/collections_ext_suite)" = "collections_ext_suite ok" ]
 [ "$(/opt/rcore/hash_suite)" = "hash_suite ok" ]
 [ "$(/opt/rcore/text_suite)" = "text_suite ok" ]
 [ "$(/opt/rcore/encoding_suite)" = "encoding_suite ok" ]
+[ "$(/opt/rcore/compress_suite)" = "compress_suite ok" ]
+[ "$(/opt/rcore/ops_suite)" = "ops_suite ok" ]
+[ "$(/opt/rcore/debug_suite)" = "debug_suite ok" ]
+[ "$(/opt/rcore/cli_suite)" = "cli_suite ok" ]
 [ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
@@ -645,11 +660,16 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "startup_and_mem",
         "cpu_and_invariant_suite",
         "alloc_suite",
+        "math_suite",
         "collections_suite",
         "collections_ext_suite",
         "hash_suite",
         "text_suite",
         "encoding_suite",
+        "compress_suite",
+        "ops_suite",
+        "debug_suite",
+        "cli_suite",
         "http_suite",
         "determinism_suite",
         "domain_suite",
@@ -733,11 +753,16 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "startup_and_mem",
         "cpu_and_invariant_suite",
         "alloc_suite",
+        "math_suite",
         "collections_suite",
         "collections_ext_suite",
         "hash_suite",
         "text_suite",
         "encoding_suite",
+        "compress_suite",
+        "ops_suite",
+        "debug_suite",
+        "cli_suite",
         "http_suite",
         "determinism_suite",
         "domain_suite",
@@ -786,11 +811,16 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "startup_and_mem",
         "cpu_and_invariant_suite",
         "alloc_suite",
+        "math_suite",
         "collections_suite",
         "collections_ext_suite",
         "hash_suite",
         "text_suite",
         "encoding_suite",
+        "compress_suite",
+        "ops_suite",
+        "debug_suite",
+        "cli_suite",
         "http_suite",
         "determinism_suite",
         "domain_suite",
@@ -966,11 +996,16 @@ def _run_user_arm64_check(
                 "startup_and_mem",
                 "cpu_and_invariant_suite",
                 "alloc_suite",
+                "math_suite",
                 "collections_suite",
                 "collections_ext_suite",
                 "hash_suite",
                 "text_suite",
                 "encoding_suite",
+                "compress_suite",
+                "ops_suite",
+                "debug_suite",
+                "cli_suite",
                 "determinism_suite",
                 "domain_suite",
                 "rt_executor_suite",

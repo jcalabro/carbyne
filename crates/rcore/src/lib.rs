@@ -25,6 +25,10 @@ pub use rcore_bytes as bytes;
 pub use rcore_cli as cli;
 #[cfg(feature = "collections")]
 pub use rcore_collections as collections;
+#[cfg(feature = "compress")]
+pub use rcore_compress as compress;
+#[cfg(feature = "debug")]
+pub use rcore_debug as debug;
 #[cfg(feature = "encoding")]
 pub use rcore_encoding as encoding;
 #[cfg(feature = "hash")]
@@ -33,8 +37,12 @@ pub use rcore_hash as hash;
 pub use rcore_http as http;
 #[cfg(feature = "io")]
 pub use rcore_io as io;
+#[cfg(feature = "math")]
+pub use rcore_math as math;
 #[cfg(feature = "net")]
 pub use rcore_net as net;
+#[cfg(feature = "ops")]
+pub use rcore_ops as ops;
 #[cfg(feature = "path")]
 pub use rcore_path as path;
 #[cfg(feature = "rand")]

@@ -5,13 +5,17 @@ members = [
     "crates/rcore-alloc",
     "crates/rcore-collections",
     "crates/rcore-bytes",
+    "crates/rcore-math",
     "crates/rcore-time",
     "crates/rcore-rand",
+    "crates/rcore-ops",
     "crates/rcore-hash",
     "crates/rcore-text",
     "crates/rcore-encoding",
+    "crates/rcore-compress",
     "crates/rcore-net",
     "crates/rcore-path",
+    "crates/rcore-debug",
     "crates/rcore-cli",
     "crates/rcore-io",
     "crates/rcore-runtime",
@@ -34,13 +38,17 @@ rcore-sys = { path = "crates/rcore-sys" }
 rcore-alloc = { path = "crates/rcore-alloc" }
 rcore-collections = { path = "crates/rcore-collections" }
 rcore-bytes = { path = "crates/rcore-bytes" }
+rcore-math = { path = "crates/rcore-math" }
 rcore-time = { path = "crates/rcore-time" }
 rcore-rand = { path = "crates/rcore-rand" }
+rcore-ops = { path = "crates/rcore-ops" }
 rcore-hash = { path = "crates/rcore-hash" }
 rcore-text = { path = "crates/rcore-text" }
 rcore-encoding = { path = "crates/rcore-encoding" }
+rcore-compress = { path = "crates/rcore-compress" }
 rcore-net = { path = "crates/rcore-net" }
 rcore-path = { path = "crates/rcore-path" }
+rcore-debug = { path = "crates/rcore-debug" }
 rcore-cli = { path = "crates/rcore-cli" }
 rcore-io = { path = "crates/rcore-io" }
 rcore-runtime = { path = "crates/rcore-runtime" }

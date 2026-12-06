@@ -10,11 +10,15 @@ dependencies = [
  "rcore-bytes",
  "rcore-cli",
  "rcore-collections",
+ "rcore-compress",
+ "rcore-debug",
  "rcore-encoding",
  "rcore-hash",
  "rcore-http",
  "rcore-io",
+ "rcore-math",
  "rcore-net",
+ "rcore-ops",
  "rcore-path",
  "rcore-rand",
  "rcore-runtime",
@@ -44,10 +48,13 @@ dependencies = [
 name = "rcore-cli"
 version = "0.1.0"
 dependencies = [
+ "rcore-alloc",
  "rcore-bytes",
  "rcore-collections",
+ "rcore-encoding",
  "rcore-rand",
  "rcore-sys",
+ "rcore-text",
  "rcore-time",
 ]
 
@@ -56,7 +63,31 @@ name = "rcore-collections"
 version = "0.1.0"
 dependencies = [
  "rcore-alloc",
+ "rcore-math",
  "rcore-sys",
+]
+
+[[package]]
+name = "rcore-compress"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-hash",
+ "rcore-path",
+ "rcore-sys",
+]
+
+[[package]]
+name = "rcore-debug"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-encoding",
+ "rcore-sys",
+ "rcore-text",
 ]
 
 [[package]]
@@ -110,12 +141,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcore-math"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-sys",
+]
+
+[[package]]
 name = "rcore-net"
 version = "0.1.0"
 dependencies = [
  "rcore-bytes",
  "rcore-collections",
  "rcore-encoding",
+]
+
+[[package]]
+name = "rcore-ops"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-rand",
+ "rcore-sys",
+ "rcore-time",
 ]
 
 [[package]]
@@ -134,6 +184,7 @@ dependencies = [
  "rcore-alloc",
  "rcore-bytes",
  "rcore-collections",
+ "rcore-math",
  "rcore-sys",
  "rcore-time",
 ]
@@ -146,7 +197,9 @@ dependencies = [
  "rcore-bytes",
  "rcore-collections",
  "rcore-io",
+ "rcore-math",
  "rcore-net",
+ "rcore-ops",
  "rcore-path",
  "rcore-rand",
  "rcore-sys",
@@ -164,6 +217,7 @@ dependencies = [
  "rcore-hash",
  "rcore-http",
  "rcore-io",
+ "rcore-math",
  "rcore-net",
  "rcore-path",
  "rcore-rand",

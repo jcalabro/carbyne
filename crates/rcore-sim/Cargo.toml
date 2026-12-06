@@ -38,6 +38,9 @@ rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }
 rcore-http = { workspace = true }
 
+[dev-dependencies]
+rcore-math = { workspace = true }
+
 [[test]]
 name = "sim_suite"
 harness = false

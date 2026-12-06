@@ -15,7 +15,7 @@
 #![no_main]
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rcore_alloc::MemoryMap;
 use rcore_bytes::ByteBuf;
@@ -27,6 +27,7 @@ use rcore_http::{
 use rcore_io::{IoPoolConfig, bind_tcp_listener};
 use rcore_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use rcore_rand::Seed;
+use rcore_runtime::ops::{Counter, OpenMetricsWriter};
 use rcore_runtime::signal::{Signal, SignalCap, SignalSet};
 use rcore_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
 use rcore_sys::{Errno, ProcessArgs};
@@ -36,11 +37,13 @@ use rcore_time::OsClock;
 rcore_sys::entry!(main);
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 enum Route {
     Root,
     Health,
+    Metrics,
     Json,
     User,
     Echo,
@@ -50,6 +53,7 @@ fn build_router() -> RadixRouter<Route, 16> {
     let mut r = RadixRouter::new();
     let _ = r.get("/", Route::Root);
     let _ = r.get("/health", Route::Health);
+    let _ = r.get("/metrics", Route::Metrics);
     let _ = r.get("/json", Route::Json);
     let _ = r.get("/users/:id", Route::User);
     let _ = r.post("/echo", Route::Echo);
@@ -62,9 +66,20 @@ fn handle_route(
     req: &Request<'_>,
     res: &mut ResponseBuilder<'_>,
 ) {
+    let total = HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
     match route {
         Route::Root => res.text(StatusCode::OK, "hello from rcore-http\n"),
         Route::Health => res.json_bytes(StatusCode::OK, br#"{"status":"ok"}"#),
+        Route::Metrics => {
+            res.set_status(StatusCode::OK);
+            let _ = res.set_header_known(
+                WellKnownHeader::ContentType,
+                "text/plain; version=0.0.4; charset=utf-8",
+            );
+            let mut w = OpenMetricsWriter::new(res.body_buf());
+            let _ = w.write_counter("rcore_http_requests_total", &[], Counter::new(total));
+            let _ = w.finish();
+        }
         Route::Json => {
             res.set_status(StatusCode::OK);
             let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");

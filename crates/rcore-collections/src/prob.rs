@@ -388,29 +388,6 @@ impl<'a> XorFilter<'a> {
 // HyperLogLog
 // =============================================================================
 
-/// Pure `no_std` natural logarithm `ln(x)` for `x > 0.0` (accurate to `< 1e-12`).
-fn ln_f64_approx(x: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let bits = x.to_bits();
-    let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
-    // Normalize mantissa `m` into `[1.0, 2.0)` then into `[sqrt(0.5), sqrt(2.0)]`.
-    let mut m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
-    let mut k = f64::from(exp);
-    if m > core::f64::consts::SQRT_2 {
-        m *= 0.5;
-        k += 1.0;
-    }
-    let t = (m - 1.0) / (m + 1.0);
-    let t2 = t * t;
-    let poly = t
-        * (1.0
-            + t2 * (1.0 / 3.0
-                + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0 + t2 * (1.0 / 11.0))))));
-    2.0 * poly + k * core::f64::consts::LN_2
-}
-
 /// Fixed-memory `HyperLogLog` cardinality estimator (`precision` in `4..=16`, `2^p` byte registers).
 pub struct HyperLogLog<'a> {
     registers: &'a mut [u8],
@@ -506,7 +483,7 @@ impl<'a> HyperLogLog<'a> {
         }
         let raw_est = alpha * m_f * m_f / inv_sum;
         let est = if raw_est <= 2.5 * m_f && zeros > 0 {
-            m_f * ln_f64_approx(m_f / (zeros as f64))
+            m_f * rcore_math::libm::ln(m_f / (zeros as f64))
         } else {
             raw_est
         };

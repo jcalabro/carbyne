@@ -439,10 +439,83 @@ fn test_simd_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+fn test_adler32_xxh32_xxh64() -> Result<(), i32> {
+    const PRIME32: u32 = 2_654_435_761;
+    const PRIME64: u64 = 2_654_435_761;
+
+    // Official RFC 1950 / zlib Adler-32 vectors
+    check(rcore_hash::adler32(b"") == 0x0000_0001, 600)?;
+    check(rcore_hash::adler32(b"Wikipedia") == 0x11E6_0398, 601)?;
+    check(rcore_hash::adler32(b"123456789") == 0x091E_01DE, 602)?;
+
+    // Official Yann Collet xxHash sanity buffer vectors (PRIME = 2654435761)
+    let mut buf = [0u8; 256];
+    fill_xxh_sanity_buf(&mut buf);
+
+    check(rcore_hash::xxh32(&buf[..0], 0) == 0x02CC_5D05, 610)?;
+    check(rcore_hash::xxh32(&buf[..0], PRIME32) == 0x36B7_8AE7, 611)?;
+    check(rcore_hash::xxh32(&buf[..1], 0) == 0xCF65_B03E, 612)?;
+    check(rcore_hash::xxh32(&buf[..1], PRIME32) == 0xB454_5AA4, 613)?;
+    check(rcore_hash::xxh32(&buf[..14], 0) == 0x1208_E7E2, 614)?;
+    check(rcore_hash::xxh32(&buf[..14], PRIME32) == 0x6AF1_D1FE, 615)?;
+    check(rcore_hash::xxh32(&buf[..222], 0) == 0x5BD1_1DBD, 616)?;
+    check(rcore_hash::xxh32(&buf[..222], PRIME32) == 0x5880_3C5F, 617)?;
+
+    check(
+        rcore_hash::xxh64(&buf[..0], 0) == 0xEF46_DB37_51D8_E999,
+        620,
+    )?;
+    check(
+        rcore_hash::xxh64(&buf[..0], PRIME64) == 0xAC75_FDA2_929B_17EF,
+        621,
+    )?;
+    check(
+        rcore_hash::xxh64(&buf[..1], 0) == 0xE934_A84A_DB05_2768,
+        622,
+    )?;
+    check(
+        rcore_hash::xxh64(&buf[..1], PRIME64) == 0x5014_6076_43A9_B4C3,
+        623,
+    )?;
+    check(
+        rcore_hash::xxh64(&buf[..14], 0) == 0x8282_DCC4_994E_35C8,
+        624,
+    )?;
+    check(
+        rcore_hash::xxh64(&buf[..14], PRIME64) == 0xC3BD_6BF6_3DEB_6DF0,
+        625,
+    )?;
+    check(
+        rcore_hash::xxh64(&buf[..222], 0) == 0xB641_AE8C_B691_C174,
+        626,
+    )?;
+    check(
+        rcore_hash::xxh64(&buf[..222], PRIME64) == 0x20CB_8AB7_AE10_C14A,
+        627,
+    )?;
+
+    // Streaming equivalence across arbitrary split sizes
+    for &split in &[1usize, 3, 7, 16, 31, 32, 63] {
+        let mut a = rcore_hash::Adler32::new();
+        let mut h32 = rcore_hash::Xxh32::new(PRIME32);
+        let mut h64 = rcore_hash::Xxh64::new(PRIME64);
+        for chunk in buf[..222].chunks(split) {
+            a.update(chunk);
+            h32.update(chunk);
+            h64.update(chunk);
+        }
+        check(a.finish() == rcore_hash::adler32(&buf[..222]), 630)?;
+        check(h32.finish() == rcore_hash::xxh32(&buf[..222], PRIME32), 631)?;
+        check(h64.finish() == rcore_hash::xxh64(&buf[..222], PRIME64), 632)?;
+    }
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_crc_vectors_and_combine()?;
     test_siphash_vectors()?;
     test_xxh3_vectors_and_streaming()?;
+    test_adler32_xxh32_xxh64()?;
     test_consistent_hashing(args)?;
     #[cfg(not(miri))]
     test_simd_guard_pages(args)?;

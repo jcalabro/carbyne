@@ -5,9 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+mod format;
 mod record;
 mod sink;
 
+pub use format::{LogFormat, format_record_console, format_record_json};
 pub use record::{
     DecodeError, Field, FieldIter, FieldValue, Level, RECORD_HEADER_LEN, RECORD_VERSION,
     RecordView, SpanId, decode_record, format_record_str, format_record_text,

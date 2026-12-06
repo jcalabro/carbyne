@@ -29,6 +29,16 @@ use rcore_rand::Seed;
 use rcore_sys::ProcessArgs;
 use rcore_time::Duration;
 
+pub mod ansi;
+pub mod config;
+pub mod render;
+pub mod semver;
+
+pub use ansi::{AnsiColor, AnsiWriter, ColorMode, Style, strip_ansi, visible_display_width};
+pub use config::{ConfigEntry, ConfigError, ConfigSource, LayeredConfig};
+pub use render::{Align, BorderStyle, format_progress_bar, format_sparkline, render_table};
+pub use semver::{Comparator, ComparatorOp, SemVerError, Version, VersionReq};
+
 /// Whether a [`FlagSpec`] takes no value or requires an explicit value argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueArity {

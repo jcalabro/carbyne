@@ -100,18 +100,8 @@ fn push_padded(buf: &mut ByteBuf<'_>, val: u64, width: usize) {
     let _ = buf.put_slice(digits);
 }
 
-const fn sort_u64(samples: &mut [u64]) {
-    let mut i = 1usize;
-    while i < samples.len() {
-        let key = samples[i];
-        let mut j = i;
-        while j > 0 && samples[j - 1] > key {
-            samples[j] = samples[j - 1];
-            j -= 1;
-        }
-        samples[j] = key;
-        i += 1;
-    }
+fn sort_u64(samples: &mut [u64]) {
+    rcore_math::algo::pdqsort(samples);
 }
 
 fn is_full_mode(args: ProcessArgs) -> bool {

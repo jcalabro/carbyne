@@ -220,6 +220,14 @@ impl<'a> ByteBuf<'a> {
         Ok(written)
     }
 
+    /// All-or-nothing append of `len` bytes copied from `self[self.len() - dist..]` (LZ77 match).
+    ///
+    /// Supports overlapping runs (`dist < len`) directly in-place with zero `unsafe`.
+    #[inline]
+    pub fn try_extend_from_within(&mut self, dist: usize, len: usize) -> Result<(), CapError> {
+        self.inner.try_extend_from_within(dist, len)
+    }
+
     /// All-or-nothing append of `count` zero bytes.
     #[inline]
     pub fn put_zeroes(&mut self, count: usize) -> Result<&mut [u8], CapError> {

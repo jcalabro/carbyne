@@ -19,6 +19,7 @@ bench = false
 [dependencies]
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
+rcore-math = { workspace = true }
 
 [[test]]
 name = "collections_ext_suite"

@@ -6,6 +6,7 @@ use rcore_bytes::ByteBuf;
 use rcore_collections::{CapError, RingBuf};
 use rcore_time::Clock;
 
+use super::format::{LogFormat, decode_and_format_with};
 use super::record::{
     DecodeError, Field, Level, RECORD_HEADER_LEN, SpanId, compute_frame_len,
     decode_and_format_record, encode_field, encode_frame_into_buf, make_header_bytes,
@@ -496,6 +497,77 @@ impl<'a, C: Clock> Tracer<'a, C> {
             }
         }
         Ok(count)
+    }
+
+    /// Drains records from the ring using the selected [`LogFormat`] (`Logfmt`, `Json`, or `Console`).
+    pub fn drain_with_format(
+        &mut self,
+        out: &mut ByteBuf<'_>,
+        scratch: &mut [u8],
+        format: LogFormat,
+    ) -> Result<usize, DecodeError> {
+        if format == LogFormat::Logfmt {
+            return self.drain_formatted(out, scratch);
+        }
+        let mut count = 0usize;
+        while !self.ring.is_empty() {
+            if self.partial_frame_rem != 0 {
+                return Err(DecodeError::Truncated);
+            }
+            let Some(frame_len) = self.peek_front_frame_len() else {
+                return Err(DecodeError::Truncated);
+            };
+            if frame_len < RECORD_HEADER_LEN || frame_len > self.ring.len() {
+                return Err(DecodeError::FrameLengthMismatch);
+            }
+
+            let fmt_res = {
+                let (s1, _) = self.ring.as_slices();
+                if s1.len() >= frame_len {
+                    decode_and_format_with(s1.split_at(frame_len).0, out, format)?
+                } else if let Some(buf) = scratch.get_mut(..frame_len) {
+                    self.copy_front_prefix(buf);
+                    decode_and_format_with(buf, out, format)?
+                } else if frame_len <= WRAP_STACK_BUF_LEN {
+                    let mut stack = [0u8; WRAP_STACK_BUF_LEN];
+                    let buf = stack.split_at_mut(frame_len).0;
+                    self.copy_front_prefix(buf);
+                    decode_and_format_with(buf, out, format)?
+                } else {
+                    break;
+                }
+            };
+
+            match fmt_res {
+                Ok(_) => {
+                    let _ = self.ring.consume_front(frame_len);
+                    count = count.wrapping_add(1);
+                }
+                Err(CapError) => break,
+            }
+        }
+        Ok(count)
+    }
+
+    /// Drains records formatted as `slog`-style RFC 8259 JSON lines (NDJSON) into `out`.
+    #[inline]
+    pub fn drain_json(
+        &mut self,
+        out: &mut ByteBuf<'_>,
+        scratch: &mut [u8],
+    ) -> Result<usize, DecodeError> {
+        self.drain_with_format(out, scratch, LogFormat::Json)
+    }
+
+    /// Drains records formatted as `slog`-style console lines into `out`.
+    #[inline]
+    pub fn drain_console(
+        &mut self,
+        out: &mut ByteBuf<'_>,
+        scratch: &mut [u8],
+        color: bool,
+    ) -> Result<usize, DecodeError> {
+        self.drain_with_format(out, scratch, LogFormat::Console { color })
     }
 
     #[inline]

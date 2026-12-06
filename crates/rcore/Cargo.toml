@@ -19,10 +19,17 @@ bench = false
 [features]
 default = [
     "alloc",
+    "math",
     "collections",
     "bytes",
     "time",
     "rand",
+    "hash",
+    "text",
+    "encoding",
+    "compress",
+    "ops",
+    "debug",
     "net",
     "path",
     "cli",
@@ -32,24 +39,29 @@ default = [
     "sim",
 ]
 alloc = ["dep:rcore-alloc"]
-collections = ["alloc", "dep:rcore-collections"]
+math = ["alloc", "dep:rcore-math"]
+collections = ["alloc", "math", "dep:rcore-collections"]
 bytes = ["collections", "dep:rcore-bytes"]
 time = ["bytes", "dep:rcore-time"]
-rand = ["time", "dep:rcore-rand"]
+rand = ["time", "math", "dep:rcore-rand"]
 hash = ["alloc", "dep:rcore-hash"]
 text = ["bytes", "collections", "dep:rcore-text"]
 encoding = ["text", "time", "dep:rcore-encoding"]
+compress = ["bytes", "hash", "path", "dep:rcore-compress"]
+ops = ["alloc", "bytes", "collections", "time", "rand", "dep:rcore-ops"]
+debug = ["bytes", "collections", "text", "encoding", "dep:rcore-debug"]
 net = ["bytes", "encoding", "dep:rcore-net"]
 path = ["bytes", "dep:rcore-path"]
-cli = ["bytes", "time", "rand", "dep:rcore-cli"]
+cli = ["bytes", "text", "time", "rand", "encoding", "dep:rcore-cli"]
 io = ["net", "path", "dep:rcore-io"]
-runtime = ["bytes", "time", "rand", "io", "dep:rcore-runtime"]
+runtime = ["bytes", "time", "rand", "ops", "io", "dep:rcore-runtime"]
 http = ["encoding", "runtime", "dep:rcore-http"]
 sim = ["cli", "runtime", "dep:rcore-sim"]
 
 [dependencies]
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true, optional = true }
+rcore-math = { workspace = true, optional = true }
 rcore-collections = { workspace = true, optional = true }
 rcore-bytes = { workspace = true, optional = true }
 rcore-time = { workspace = true, optional = true }
@@ -57,6 +69,9 @@ rcore-rand = { workspace = true, optional = true }
 rcore-hash = { workspace = true, optional = true }
 rcore-text = { workspace = true, optional = true }
 rcore-encoding = { workspace = true, optional = true }
+rcore-compress = { workspace = true, optional = true }
+rcore-ops = { workspace = true, optional = true }
+rcore-debug = { workspace = true, optional = true }
 rcore-net = { workspace = true, optional = true }
 rcore-path = { workspace = true, optional = true }
 rcore-cli = { workspace = true, optional = true }

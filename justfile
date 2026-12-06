@@ -17,12 +17,13 @@ verify-crate crate:
 
 # Format only modified Rust files (<0.1s) for fast inner-loop commits
 fmt-diff:
-    git status --porcelain -- 'crates/*.rs' | awk '{print $NF}' | xargs -r -P0 -n4 rustfmt --edition 2024
+    git status --porcelain -- 'crates/*.rs' | awk '{print $NF}' | xargs -r rustfmt --edition 2024
 
 # Verify umbrella crate compiles with --no-default-features and selective feature subsets
 check-features:
     cargo check -p rcore --no-default-features --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
     cargo check -p rcore --no-default-features --features alloc,collections,bytes --target {{host_target}}
+    cargo check -p rcore --no-default-features --features math,compress,ops,debug --target {{host_target}}
     cargo check -p rcore --no-default-features --features runtime --target {{host_target}}
 
 # Build debug and release artifacts across supported Linux architectures
@@ -35,9 +36,9 @@ test:
     bash ./scripts/with-nix-env.sh default mold cargo test --workspace --target {{host_target}} --tests
     bash ./scripts/with-nix-env.sh default mold cargo test --workspace --release --target {{host_target}} --tests
 
-# Format all Rust and Python code
+# Format all Rust and Python code (single rustfmt invocation avoids parallel child-mod write races)
 fmt:
-    find crates -name '*.rs' -print0 | xargs -0 -P0 -n4 rustfmt --edition 2024
+    find crates -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
     bash ./scripts/with-nix-env.sh default ty ruff format scripts/*.py
 
 # Check Rust and Python formatting without modifying files
