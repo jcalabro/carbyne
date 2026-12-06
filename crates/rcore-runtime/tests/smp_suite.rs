@@ -1509,16 +1509,16 @@ fn verify_sharded_runtime_tier(
             };
 
             if sid == ShardId::ZERO {
-                // Shard 0 acts as RPC coordinator:
-                // Phase 1: Pause 2ms first so Shards 1..N genuinely park inside `io_uring_enter`
-                // (`STATE_SLEEPING`), exercising real `IORING_OP_MSG_RING` (and Tier-3 `eventfd`) wakeups!
+                // Shard 0 acts as RPC coordinator with concurrent sender and receiver tasks so
+                // bounded SPSC rings never deadlock when `n_shards == 2` (`rpcs_per_client > ring_cap`).
                 let done_sum: &_ = rt
                     .alloc_local(core::cell::Cell::new(0u64))
                     .map_err(|_| Errno::ENOMEM)?;
                 let _ = rt.spawn(async move {
+                    // Pause 2ms first so Shards 1..N park in `STATE_SLEEPING`, exercising real
+                    // `IORING_OP_MSG_RING` (and Tier-3 `eventfd`) wakeups.
                     let _ = ctx.sleep(Duration::from_millis_saturating(2)).await;
 
-                    let mut acc = 0u64;
                     for i in 0..rpcs_per_client {
                         let owner = ctx
                             .topology()
@@ -1559,14 +1559,16 @@ fn verify_sharded_runtime_tier(
                                 .await;
                         }
 
-                        // Every 64 ops, sleep 500us on `TimerWheel` so peers go back to `SLEEPING`
-                        // and get woken again via `MSG_RING` / `eventfd`!
-                        if (i & 63) == 63 {
+                        // Every 64 ops, sleep 400us on `TimerWheel` so peers re-enter `SLEEPING`
+                        // and get woken again via `MSG_RING` / `eventfd`.
+                        if (i & 63) == 63 && i + 1 < rpcs_per_client {
                             let _ = ctx.sleep(Duration::from_micros_saturating(400)).await;
                         }
                     }
+                });
 
-                    // Collect all `rpcs_per_client` replies!
+                let _ = rt.spawn(async move {
+                    let mut acc = 0u64;
                     for _ in 0..rpcs_per_client {
                         match smp.recv_any(ctx, None).await {
                             Ok((_, RpcWire::Pong { req_id, from })) => {
@@ -1606,6 +1608,7 @@ fn verify_sharded_runtime_tier(
                     );
                 }
 
+                let _ = pool.reap_foreign();
                 if pool.available() != pool.capacity() || pool.foreign_in_flight() != 0 {
                     fail(127, b"Shard 0 IoPool lease leak at shutdown!");
                 }
