@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Warms the pinned Nix dev shells and the build cache so the orb snapshot
+# starts with everything `just check` and `just miri` need.
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+timed() {
+    local name=$1 began=$SECONDS
+    shift
+    "$@"
+    printf 'setup: %s took %ds\n' "$name" $((SECONDS - began))
+}
+
+timed default-shell bash ./scripts/with-nix-env.sh default just true
+# A small package builds the Miri sysroot with run_miri.py's environment.
+timed miri-sysroot bash ./scripts/with-nix-env.sh miri cargo-miri \
+    uv run --no-project --script ./scripts/run_miri.py --package rcore-time
+timed build bash ./scripts/with-nix-env.sh default just just build

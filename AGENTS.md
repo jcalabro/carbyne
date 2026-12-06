@@ -29,3 +29,13 @@ And some of the more concrete ideas I have are:
 - We have an async runtime ourselves that is based on the latest and greatest kernel APIs (ie io_uring on linux) and build it in such a way that we can fully swap it out for a deterministic simulation tester (like tigerbeetle and foundationdb). All IO must be accounted for and must be fully deterministically simulatable under test from an input seed (network, disk, time, locks, etc.)
 - We test our library using a variety of techniques (at least integration tests, e2e user acceptance tests, fuzz tests, property tests, swarm tests, and performance benchmarks). We use unit tests every so often, but sparingly
 - We keep our commenting very simple and free of LLM-slop language. Comments should explain complex behavior at a high level, not state the obvious, and they should be very short
+
+## Running commands
+
+Every tool is pinned in the Nix flake, and agent shells do not load direnv, so the tools on `PATH` are the wrong versions. Run project commands inside the flake's dev shell with `scripts/with-nix-env.sh <shell> <probe-binary> <command...>`:
+
+- `bash ./scripts/with-nix-env.sh default just just check` runs all fast checks; CI runs the same recipe.
+- `bash ./scripts/with-nix-env.sh default just just fast <crate>` is the inner loop for one crate, and `just verify-crate <crate>` signs a crate off.
+- `just miri` and `just test-qemu` load their own dev shells; run them the same way through the `default` shell.
+
+Run `just --list` inside the dev shell for every recipe.

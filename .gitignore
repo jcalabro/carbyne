@@ -30,3 +30,6 @@ rustc-ice-*.txt
 __pycache__/
 *.py[cod]
 .ruff_cache/
+
+# Amp
+.amp/portals/
