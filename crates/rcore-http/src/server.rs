@@ -276,7 +276,7 @@ struct ConnProto {
 
 /// Compile-time guard: adding any field to `ConnProto` fails to compile until `ConnState::init_in`
 /// initializes it too.
-const fn _assert_conn_proto_fields(p: &ConnProto) {
+const fn assert_conn_proto_fields(p: &ConnProto) {
     let ConnProto {
         date_cache: _,
         h1_head_len: _,
@@ -315,21 +315,37 @@ impl ConnState {
     #[allow(unsafe_code)]
     pub fn init_in(slot: &mut MaybeUninit<Self>) -> &mut Self {
         let base = slot.as_mut_ptr();
-        // SAFETY: `base` points to valid uninitialized storage for `Self`; every field of
-        // `ConnProto` (checked by `_assert_conn_proto_fields`) is initialized in place without
-        // constructing a combined 150+ KiB `ConnProto` stack temporary.
-        unsafe {
-            let p_proto = &raw mut (*base).proto;
-            (&raw mut (*p_proto).date_cache).write(DateCache::new());
-            (&raw mut (*p_proto).h1_head_len).write(0);
-            (&raw mut (*p_proto).h2).write(None);
-            (&raw mut (*p_proto).pending_h2).write(InlineVec::new());
-            (&raw mut (*p_proto).pending_h2_resp).write(InlineVec::new());
-        }
+        // SAFETY: `base` points to valid uninitialized storage for `Self`.
+        let p_proto = unsafe { &raw mut (*base).proto };
+
+        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
+        let p_date = unsafe { &raw mut (*p_proto).date_cache };
+        // SAFETY: `p_date` points to uninitialized `DateCache` field.
+        unsafe { p_date.write(DateCache::new()) };
+
+        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
+        let p_hlen = unsafe { &raw mut (*p_proto).h1_head_len };
+        // SAFETY: `p_hlen` points to uninitialized `usize` field.
+        unsafe { p_hlen.write(0) };
+
+        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
+        let p_h2 = unsafe { &raw mut (*p_proto).h2 };
+        // SAFETY: `p_h2` points to uninitialized `Option<H2Connection>` field.
+        unsafe { p_h2.write(None) };
+
+        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
+        let p_pending = unsafe { &raw mut (*p_proto).pending_h2 };
+        // SAFETY: `p_pending` points to uninitialized `InlineVec<PendingH2Req, 4>` field.
+        unsafe { p_pending.write(InlineVec::new()) };
+
+        // SAFETY: `p_proto` is uniquely owned and aligned for `ConnProto`.
+        let p_pending_resp = unsafe { &raw mut (*p_proto).pending_h2_resp };
+        // SAFETY: `p_pending_resp` points to uninitialized `InlineVec<PendingH2Resp, 4>` field.
+        unsafe { p_pending_resp.write(InlineVec::new()) };
 
         // SAFETY: `proto` is fully initialized above; all remaining fields are `[MaybeUninit<u8>; N]`.
         let out = unsafe { slot.assume_init_mut() };
-        _assert_conn_proto_fields(&out.proto);
+        assert_conn_proto_fields(&out.proto);
         out
     }
 

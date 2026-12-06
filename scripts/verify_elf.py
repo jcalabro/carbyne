@@ -26,7 +26,7 @@ from _lib import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
 X86_TARGET: Final[str] = "x86_64-unknown-linux-gnu"
 ARM64_TARGET: Final[str] = "aarch64-unknown-linux-gnu"
@@ -42,7 +42,7 @@ TRAILING_SYM_RE: Final[re.Pattern[str]] = re.compile(r"\s*<[^>]*>$")
 ALLOWED_ISA_SECTION: Final[str] = ".rcore_isa"
 ALLOWED_ISA_SYMBOL_MARKER: Final[str] = "__rcore_isa_"
 # At `-C opt-level=0` (debug builds), rustc does not inline `core::arch::x86*` intrinsic wrappers
-# into `.rcore_isa` callers, leaving out-of-line stubs in `.text`. Release builds inline all of them.
+# into `.rcore_isa` callers, leaving stubs in `.text`. Release builds inline all of them.
 DEBUG_CORE_ARCH_STUB_RE: Final[re.Pattern[str]] = re.compile(r"4core9core_arch(?:3x86|6x86_64)")
 
 FORBIDDEN_X86_V2PLUS_RE: Final[re.Pattern[str]] = re.compile(
@@ -267,6 +267,36 @@ def _verify_cfi_undefined_regs(tools: LlvmTools, binary: Path, arch: Arch) -> No
         )
 
 
+def _scan_x86_v1_disasm(lines: Iterable[str], *, is_debug: bool) -> str | None:
+    current_section = ""
+    current_sym = ""
+    for raw_line in lines:
+        sec_match = SECTION_HDR_RE.match(raw_line)
+        if sec_match is not None:
+            current_section = sec_match.group(1)
+            current_sym = ""
+            continue
+        hdr_match = FUNC_HDR_RE.match(raw_line)
+        if hdr_match is not None:
+            current_sym = hdr_match.group(1)
+            if (
+                current_section == ALLOWED_ISA_SECTION
+                and current_sym != ALLOWED_ISA_SECTION
+                and ALLOWED_ISA_SYMBOL_MARKER not in current_sym
+            ):
+                return f"non-dispatched symbol in {ALLOWED_ISA_SECTION}: {current_sym}"
+            continue
+        if current_section == ALLOWED_ISA_SECTION or (
+            is_debug and DEBUG_CORE_ARCH_STUB_RE.search(current_sym) is not None
+        ):
+            continue
+        line = TRAILING_SYM_RE.sub("", raw_line.rstrip())
+        match = INSN_LINE_RE.match(line)
+        if match is not None and FORBIDDEN_X86_V2PLUS_RE.search(match.group(1)) is not None:
+            return f"{current_section} {current_sym}: {line.strip()}"
+    return None
+
+
 def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path, *, is_debug: bool) -> None:
     with subprocess.Popen(
         [
@@ -283,40 +313,11 @@ def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path, *, is_debug: bool)
         encoding="utf-8",
         errors="replace",
     ) as proc:
-        offending_line: str | None = None
-        current_section = ""
-        current_sym = ""
-        if proc.stdout is not None:
-            for raw_line in proc.stdout:
-                sec_match = SECTION_HDR_RE.match(raw_line)
-                if sec_match is not None:
-                    current_section = sec_match.group(1)
-                    current_sym = ""
-                    continue
-                hdr_match = FUNC_HDR_RE.match(raw_line)
-                if hdr_match is not None:
-                    current_sym = hdr_match.group(1)
-                    if (
-                        current_section == ALLOWED_ISA_SECTION
-                        and current_sym != ALLOWED_ISA_SECTION
-                        and ALLOWED_ISA_SYMBOL_MARKER not in current_sym
-                    ):
-                        offending_line = (
-                            f"non-dispatched symbol in {ALLOWED_ISA_SECTION}: {current_sym}"
-                        )
-                        proc.terminate()
-                        break
-                    continue
-                if current_section == ALLOWED_ISA_SECTION:
-                    continue
-                if is_debug and DEBUG_CORE_ARCH_STUB_RE.search(current_sym) is not None:
-                    continue
-                line = TRAILING_SYM_RE.sub("", raw_line.rstrip())
-                match = INSN_LINE_RE.match(line)
-                if match is not None and FORBIDDEN_X86_V2PLUS_RE.search(match.group(1)) is not None:
-                    offending_line = f"{current_section} {current_sym}: {line.strip()}"
-                    proc.terminate()
-                    break
+        offending_line = (
+            _scan_x86_v1_disasm(proc.stdout, is_debug=is_debug) if proc.stdout is not None else None
+        )
+        if offending_line is not None:
+            proc.terminate()
         stderr_text = proc.stderr.read().strip() if proc.stderr is not None else ""
         rc = proc.wait()
 
