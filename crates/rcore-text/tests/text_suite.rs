@@ -24,8 +24,10 @@ const fn check(cond: bool, code: i32) -> Result<(), i32> {
     if cond { Ok(()) } else { Err(code) }
 }
 
+#[cfg(not(miri))]
 struct XorShift(u64);
 
+#[cfg(not(miri))]
 impl XorShift {
     const fn new(seed: u64) -> Self {
         Self(seed ^ 0x9E37_79B9_7F4A_7C15)
@@ -361,18 +363,20 @@ fn test_floats() -> Result<(), i32> {
     )?;
     check(parse_f64(b".") == Err(FloatParseError::InvalidSyntax), 319)?;
 
-    // Randomized round-trip across f64 & f32 bit patterns
-    let mut rng = XorShift::new(0x1234_5678_9ABC_DEF0);
-    let n64 = if cfg!(miri) { 8 } else { 20_000 };
-    for _ in 0..n64 {
-        let bits = rng.next_u64();
-        check_f64_roundtrip(f64::from_bits(bits), 320)?;
-    }
-    let n32 = if cfg!(miri) { 8 } else { 10_000 };
-    for _ in 0..n32 {
-        #[allow(clippy::cast_possible_truncation)]
-        let bits = rng.next_u64() as u32;
-        check_f32_roundtrip(f32::from_bits(bits), 330)?;
+    // Randomized round-trip across f64 & f32 bit patterns (float.rs is `#![forbid(unsafe_code)]`;
+    // extreme random exponents hit arbitrary-precision fallback which is slow under Miri).
+    #[cfg(not(miri))]
+    {
+        let mut rng = XorShift::new(0x1234_5678_9ABC_DEF0);
+        for _ in 0..20_000 {
+            let bits = rng.next_u64();
+            check_f64_roundtrip(f64::from_bits(bits), 320)?;
+        }
+        for _ in 0..10_000 {
+            #[allow(clippy::cast_possible_truncation)]
+            let bits = rng.next_u64() as u32;
+            check_f32_roundtrip(f32::from_bits(bits), 330)?;
+        }
     }
 
     // Review #1 H2 & L5 regressions: `format_f32` exact shortest decimals (small subnormals/powers of 2)
