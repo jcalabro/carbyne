@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -238,25 +238,26 @@ def main() -> int:
     }
     jobs = _build_jobs(launchers, sb_only=sb_only)
 
+    failed = False
+    completed = 0
     with ThreadPoolExecutor(max_workers=cpu_workers()) as pool:
         futures = [pool.submit(_run_miri_job, cargo_miri, env, job) for job in jobs]
-        results = [future.result() for future in futures]
-
-    failed = False
-    for res in results:
-        if res.ok:
-            print(f"  [MIRI PASS {res.elapsed_ms:5d} ms] {res.job.label}")
-        else:
-            failed = True
-            print(f"  [MIRI FAIL] {res.job.label}", file=sys.stderr)
-            if res.output:
-                print(res.output, file=sys.stderr)
+        for future in as_completed(futures):
+            res = future.result()
+            completed += 1
+            if res.ok:
+                print(f"  [MIRI PASS {res.elapsed_ms:6d} ms] {res.job.label}", flush=True)
+            else:
+                failed = True
+                print(f"  [MIRI FAIL] {res.job.label}", file=sys.stderr, flush=True)
+                if res.output:
+                    print(res.output, file=sys.stderr, flush=True)
 
     if failed:
         return 1
 
     mode = "Stacked Borrows" if sb_only else "Stacked & Tree Borrows"
-    print(f"miri ok ({len(results)} strict-provenance {mode} runs passed)")
+    print(f"miri ok ({completed} strict-provenance {mode} runs passed)", flush=True)
     return 0
 
 

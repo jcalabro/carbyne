@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 BASE_RUSTFLAGS: Final[str] = (
-    "-C linker-flavor=ld.lld "
+    "-C linker-flavor=ld "
     "-C target-feature=+crt-static "
     "-C relocation-model=static "
     "-C panic=abort "
