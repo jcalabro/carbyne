@@ -93,10 +93,13 @@ impl MethodMask {
     }
 }
 
+/// Maximum number of `:param` / `*wildcard` captures per route.
+pub const MAX_ROUTE_PARAMS: usize = 8;
+
 /// Captured route parameters (`:id`, `*rest`) for a single matched request.
 #[derive(Debug, Clone, Default)]
 pub struct RouteParams<'a> {
-    items: InlineVec<(&'static str, &'a str), 8>,
+    items: InlineVec<(&'static str, &'a str), MAX_ROUTE_PARAMS>,
 }
 
 impl<'a> RouteParams<'a> {
@@ -156,7 +159,8 @@ struct RouteEntry<H: Copy> {
     method: MethodMask,
     segments: [SegmentKind; 12],
     seg_len: u8,
-    priority: u16,
+    /// Per-segment lexicographic precedence key (2 bits/segment, MSB = segment 0: Static=3, Param=2, Wildcard=1).
+    priority: u32,
     handler: H,
 }
 
@@ -184,7 +188,8 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
 
     /// Registers `(method, pattern, handler)`.
     ///
-    /// Pattern syntax: `/static`, `/users/:id`, `/files/*rest` (max 12 segments).
+    /// Pattern syntax: `/static`, `/users/:id`, `/files/*rest` (max 12 segments, max 8 params).
+    /// Rejects mid-path wildcards (`/a/*x/b`), >8 params, and overlapping duplicate patterns.
     pub fn add(
         &mut self,
         method: MethodMask,
@@ -193,27 +198,50 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
     ) -> Result<(), CapError> {
         let mut segments = [SegmentKind::Static(""); 12];
         let mut seg_len = 0usize;
-        let mut priority = 0u16;
+        let mut param_count = 0usize;
+        let mut priority = 0u32;
+        let mut saw_wildcard = false;
 
         let trimmed = pattern.strip_prefix('/').unwrap_or(pattern);
         if !trimmed.is_empty() {
             for part in trimmed.split('/') {
+                if saw_wildcard {
+                    // Reject segments after `*wildcard` (e.g. `/a/*x/b`).
+                    return Err(CapError);
+                }
                 let Some(slot) = segments.get_mut(seg_len) else {
                     return Err(CapError);
                 };
+                let shift = (11 - seg_len) * 2;
                 if let Some(name) = part.strip_prefix('*') {
+                    if !name.is_empty() {
+                        param_count += 1;
+                    }
                     *slot = SegmentKind::Wildcard(name);
-                    priority += 1;
-                    seg_len += 1;
-                    break;
+                    priority |= 1u32 << shift;
+                    saw_wildcard = true;
                 } else if let Some(name) = part.strip_prefix(':') {
+                    param_count += 1;
                     *slot = SegmentKind::Param(name);
-                    priority += 10;
+                    priority |= 2u32 << shift;
                 } else {
                     *slot = SegmentKind::Static(part);
-                    priority += 100;
+                    priority |= 3u32 << shift;
+                }
+                if param_count > MAX_ROUTE_PARAMS {
+                    return Err(CapError);
                 }
                 seg_len += 1;
+            }
+        }
+
+        // Reject overlapping duplicate `(method, pattern)` registrations.
+        for existing in self.routes.as_slice() {
+            if usize::from(existing.seg_len) == seg_len
+                && existing.segments.get(..seg_len) == segments.get(..seg_len)
+                && (existing.method.0 & method.0) != 0
+            {
+                return Err(CapError);
             }
         }
 
@@ -251,13 +279,13 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
         self.add(MethodMask::DELETE, pattern, handler)
     }
 
-    /// Matches `(method, path)` with `static > :param > *wildcard` precedence.
+    /// Matches `(method, path)` with per-segment `static > :param > *wildcard` precedence.
     /// Automatically falls back `HEAD` to `GET` if no explicit `HEAD` handler exists.
     #[must_use]
     pub fn lookup<'a>(&self, method: Method<'_>, path: &'a str) -> RouteMatch<'a, H> {
         let req_mask = MethodMask::from_method(method).unwrap_or(MethodMask::EMPTY);
         let mut allowed = MethodMask::EMPTY;
-        let mut best: Option<(u16, bool, H, RouteParams<'a>)> = None;
+        let mut best: Option<(u32, bool, H, RouteParams<'a>)> = None;
 
         for entry in self.routes.as_slice() {
             let Some(params) = match_route(entry, path) else {
@@ -306,31 +334,32 @@ fn match_route<'a, H: Copy>(entry: &RouteEntry<H>, path: &'a str) -> Option<Rout
         };
     }
 
-    let mut rest = trimmed;
+    let mut rest: Option<&str> = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    };
     for idx in 0..seg_count {
         let kind = *entry.segments.get(idx)?;
         match kind {
             SegmentKind::Wildcard(name) => {
+                let tail = rest.unwrap_or("");
                 if !name.is_empty() {
-                    let _ = params.items.try_push((name, rest));
+                    let _ = params.items.try_push((name, tail));
                 }
                 return Some(params);
             }
             SegmentKind::Static(lit) => {
-                if rest.is_empty() {
-                    return None;
-                }
-                let (seg, next_rest) = split_next_segment(rest);
+                let cur = rest?;
+                let (seg, next_rest) = split_next_segment(cur);
                 if seg != lit {
                     return None;
                 }
                 rest = next_rest;
             }
             SegmentKind::Param(name) => {
-                if rest.is_empty() {
-                    return None;
-                }
-                let (seg, next_rest) = split_next_segment(rest);
+                let cur = rest?;
+                let (seg, next_rest) = split_next_segment(cur);
                 if seg.is_empty() {
                     return None;
                 }
@@ -340,18 +369,18 @@ fn match_route<'a, H: Copy>(entry: &RouteEntry<H>, path: &'a str) -> Option<Rout
         }
     }
 
-    if rest.is_empty() { Some(params) } else { None }
+    if rest.is_none() { Some(params) } else { None }
 }
 
 #[inline]
-fn split_next_segment(s: &str) -> (&str, &str) {
+fn split_next_segment(s: &str) -> (&str, Option<&str>) {
     s.as_bytes()
         .iter()
         .position(|&b| b == b'/')
-        .map_or((s, ""), |slash| {
+        .map_or((s, None), |slash| {
             (
                 s.get(..slash).unwrap_or(""),
-                s.get(slash + 1..).unwrap_or(""),
+                Some(s.get(slash + 1..).unwrap_or("")),
             )
         })
 }

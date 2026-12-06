@@ -72,6 +72,16 @@ pub struct Authority<'a> {
 }
 
 impl<'a> Authority<'a> {
+    /// Parses an HTTP `Host` / `:authority` value: rejects userinfo (`@`) and percent-encoded
+    /// characters (`%`) in reg-names to eliminate host-confusion & SSRF differentials.
+    pub fn parse_http_host(raw: &'a str) -> Result<Self, UriError> {
+        let auth = Self::parse(raw)?;
+        if auth.userinfo().is_some() || auth.host_str().contains('%') {
+            return Err(UriError::InvalidHost);
+        }
+        Ok(auth)
+    }
+
     /// Parses an RFC 3986 authority (`[userinfo@]host[:port]`).
     ///
     /// Also suitable for validating HTTP `Host` headers and HTTP/2 `:authority` (callers that
@@ -274,19 +284,22 @@ impl<'a> Uri<'a> {
             ));
         }
 
-        // 3. absolute-form: `scheme "://" ...`
+        // 3. absolute-form: `scheme "://" ...` (RFC 9110 §4.2.4 forbids userinfo)
         if raw.contains("://") {
             let uri = Self::parse(raw)?;
-            if uri.scheme.is_none() || uri.authority.is_none() {
+            let Some(auth) = uri.authority else {
+                return Err(UriError::InvalidTargetForm);
+            };
+            if uri.scheme.is_none() || auth.userinfo().is_some() || auth.host_str().contains('%') {
                 return Err(UriError::InvalidTargetForm);
             }
             return Ok((uri, UriForm::Absolute));
         }
 
-        // 4. authority-form (`CONNECT`): `host:port` (no userinfo, mandatory port, no `/`, no `?`)
+        // 4. authority-form (`CONNECT`): `host:port` (no userinfo, no `%`, mandatory port, no `/`, no `?`)
         if !raw.contains('/') && !raw.contains('?') {
-            let auth = Authority::parse(raw)?;
-            if auth.userinfo().is_some() || auth.port().is_none() {
+            let auth = Authority::parse_http_host(raw)?;
+            if auth.port().is_none() {
                 return Err(UriError::InvalidTargetForm);
             }
             return Ok((
@@ -435,43 +448,57 @@ pub fn decode_query_component(
 
 /// Normalizes a URI path according to RFC 3986 §5.2.4 (`remove_dot_segments`) into `out`.
 ///
-/// Resolves `.` and `..` segments without ever escaping above the root `/`.
+/// Resolves `.` and `..` segments (including percent-encoded `%2e` / `%2E` dot segments per
+/// RFC 3986 §6.2.2.2) without ever escaping above the root `/`.
 pub fn normalize_path(path: &str, out: &mut ByteBuf<'_>) -> Result<usize, CapError> {
     let saved = out.len();
     let mut input = path;
 
     while !input.is_empty() {
-        // A: leading `../` or `./` -> strip
-        if let Some(rest) = input.strip_prefix("../") {
-            input = rest;
-        } else if let Some(rest) = input.strip_prefix("./") {
-            input = rest;
-        } else if let Some(rest) = input.strip_prefix("/./") {
-            // B: `/./` -> `/`
-            input = &input[2..];
-            let _ = rest;
-        } else if input == "/." {
-            input = "/";
-        } else if input.starts_with("/../") {
-            // C: `/../` -> `/` and pop last segment from output
-            input = &input[3..];
-            pop_last_segment(out, saved);
-        } else if input == "/.." {
-            input = "/";
-            pop_last_segment(out, saved);
-        } else if input == "." || input == ".." {
-            // D: `.` or `..` -> empty
-            input = "";
+        let leading_slash = input.starts_with('/');
+        let seg_start = usize::from(leading_slash);
+        let seg_end = input
+            .as_bytes()
+            .get(seg_start..)
+            .and_then(|s| s.iter().position(|&b| b == b'/'))
+            .map_or(input.len(), |rel| seg_start + rel);
+        let seg_body = input.get(seg_start..seg_end).unwrap_or("");
+        let has_next_slash = seg_end < input.len();
+
+        if is_single_dot_seg(seg_body) {
+            if leading_slash && !has_next_slash {
+                if out.put_slice(b"/").is_err() {
+                    out.truncate(saved);
+                    return Err(CapError);
+                }
+                break;
+            }
+            input = if leading_slash {
+                input.get(seg_end..).unwrap_or("")
+            } else {
+                input
+                    .get(seg_end + usize::from(has_next_slash)..)
+                    .unwrap_or("")
+            };
+        } else if is_double_dot_seg(seg_body) {
+            if leading_slash {
+                pop_last_segment(out, saved);
+                if !has_next_slash {
+                    if out.put_slice(b"/").is_err() {
+                        out.truncate(saved);
+                        return Err(CapError);
+                    }
+                    break;
+                }
+                input = input.get(seg_end..).unwrap_or("");
+            } else {
+                input = input
+                    .get(seg_end + usize::from(has_next_slash)..)
+                    .unwrap_or("");
+            }
         } else {
-            // E: move first path segment (including leading `/` if present) to output
-            let search_start = usize::from(input.starts_with('/'));
-            let seg_end = input
-                .as_bytes()
-                .get(search_start..)
-                .and_then(|s| s.iter().position(|&b| b == b'/'))
-                .map_or(input.len(), |rel| search_start + rel);
-            let seg = input.get(..seg_end).unwrap_or("");
-            if out.put_slice(seg.as_bytes()).is_err() {
+            let full_seg = input.get(..seg_end).unwrap_or("");
+            if out.put_slice(full_seg.as_bytes()).is_err() {
                 out.truncate(saved);
                 return Err(CapError);
             }
@@ -480,6 +507,39 @@ pub fn normalize_path(path: &str, out: &mut ByteBuf<'_>) -> Result<usize, CapErr
     }
 
     Ok(out.len() - saved)
+}
+
+#[inline]
+fn is_single_dot_seg(s: &str) -> bool {
+    s == "." || s.eq_ignore_ascii_case("%2e")
+}
+
+#[inline]
+fn is_double_dot_seg(s: &str) -> bool {
+    let b = s.as_bytes();
+    let Some(rest) = strip_dot_atom(b) else {
+        return false;
+    };
+    let Some(tail) = strip_dot_atom(rest) else {
+        return false;
+    };
+    tail.is_empty()
+}
+
+#[inline]
+fn strip_dot_atom(b: &[u8]) -> Option<&[u8]> {
+    if let Some(rest) = b.strip_prefix(b".") {
+        return Some(rest);
+    }
+    if b.len() >= 3
+        && b.first() == Some(&b'%')
+        && b.get(1) == Some(&b'2')
+        && matches!(b.get(2), Some(b'e' | b'E'))
+    {
+        b.get(3..)
+    } else {
+        None
+    }
 }
 
 fn pop_last_segment(out: &mut ByteBuf<'_>, floor: usize) {

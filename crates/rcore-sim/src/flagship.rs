@@ -2668,7 +2668,9 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
             }
             cl
         }
-        BodyFraming::Chunked | BodyFraming::CloseDelimited => return DecodePoll::ProtocolError,
+        BodyFraming::Chunked | BodyFraming::CloseDelimited | BodyFraming::Tunnel => {
+            return DecodePoll::ProtocolError;
+        }
     };
 
     let mut req_id = 0u64;
@@ -2785,7 +2787,7 @@ pub fn try_decode_http_response(buf: &[u8]) -> Option<DecodedHttpResponse> {
             }
             cl
         }
-        BodyFraming::Chunked | BodyFraming::CloseDelimited => return None,
+        BodyFraming::Chunked | BodyFraming::CloseDelimited | BodyFraming::Tunnel => return None,
     };
 
     let mut served_shard = 0u16;

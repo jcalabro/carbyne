@@ -500,19 +500,25 @@ impl HpackDecoder {
     /// (e.g. HTTP/2 `SETTINGS_HEADER_TABLE_SIZE`, default `4096`).
     #[must_use]
     pub const fn new(max_protocol_table_size: usize) -> Self {
+        let clamped = if max_protocol_table_size > DYN_DATA_CAP {
+            DYN_DATA_CAP
+        } else {
+            max_protocol_table_size
+        };
         Self {
-            table: DynamicTable::new(max_protocol_table_size),
-            max_protocol_table_size,
+            table: DynamicTable::new(clamped),
+            max_protocol_table_size: clamped,
         }
     }
 
-    /// Updates the protocol-configured maximum dynamic table size limit.
+    /// Updates the protocol-configured maximum dynamic table size limit (clamped to `DYN_DATA_CAP`).
     ///
     /// If the current active table size exceeds `max_size`, it is reduced and excess entries evicted.
     pub fn set_max_protocol_table_size(&mut self, max_size: usize) {
-        self.max_protocol_table_size = max_size;
-        if self.table.max_size() > max_size {
-            self.table.set_max_size(max_size);
+        let clamped = max_size.min(DYN_DATA_CAP);
+        self.max_protocol_table_size = clamped;
+        if self.table.max_size() > clamped {
+            self.table.set_max_size(clamped);
         }
     }
 
@@ -643,6 +649,10 @@ impl HpackDecoder {
     }
 
     /// Decodes a complete HPACK header block, invoking `on_header(name, value)` for each field.
+    ///
+    /// Per RFC 9113 §4.3, a callback (stream-level) error NEVER aborts HPACK decoding mid-block:
+    /// all remaining representations are still decoded so the dynamic table stays synchronized
+    /// with the peer, and the first callback error is returned after the block completes.
     pub fn decode<E, F>(&mut self, block: &[u8], mut on_header: F) -> Result<(), HpackDecodeErr<E>>
     where
         F: FnMut(&[u8], &[u8]) -> Result<(), E>,
@@ -652,6 +662,7 @@ impl HpackDecoder {
 
         let mut pos: usize = 0;
         let mut seen_header = false;
+        let mut first_cb_err: Option<E> = None;
 
         while let Some(&first) = block.get(pos) {
             if (first & 0x80) != 0 {
@@ -661,11 +672,23 @@ impl HpackDecoder {
                 let (index, consumed) = decode_int(rest, 7)?;
                 pos += consumed;
                 let (name, value) = self.lookup_index(index)?;
-                on_header(name, value).map_err(HpackDecodeErr::Callback)?;
+                if first_cb_err.is_none()
+                    && let Err(e) = on_header(name, value)
+                {
+                    first_cb_err = Some(e);
+                }
             } else if (first & 0xc0) == 0x40 {
                 // RFC 7541 §6.2.1: Literal Header Field with Incremental Indexing (`01xxxxxx`).
                 seen_header = true;
-                self.decode_literal(block, &mut pos, 6, true, &mut scratch, &mut on_header)?;
+                let mut cb = |n: &[u8], v: &[u8]| {
+                    if first_cb_err.is_none()
+                        && let Err(e) = on_header(n, v)
+                    {
+                        first_cb_err = Some(e);
+                    }
+                    Ok::<(), E>(())
+                };
+                self.decode_literal(block, &mut pos, 6, true, &mut scratch, &mut cb)?;
             } else if (first & 0xe0) == 0x20 {
                 // RFC 7541 §6.3: Dynamic Table Size Update (`001xxxxx`).
                 if seen_header {
@@ -683,10 +706,21 @@ impl HpackDecoder {
             } else {
                 // RFC 7541 §6.2.2 (`0000xxxx` Without Indexing) and §6.2.3 (`0001xxxx` Never Indexed).
                 seen_header = true;
-                self.decode_literal(block, &mut pos, 4, false, &mut scratch, &mut on_header)?;
+                let mut cb = |n: &[u8], v: &[u8]| {
+                    if first_cb_err.is_none()
+                        && let Err(e) = on_header(n, v)
+                    {
+                        first_cb_err = Some(e);
+                    }
+                    Ok::<(), E>(())
+                };
+                self.decode_literal(block, &mut pos, 4, false, &mut scratch, &mut cb)?;
             }
         }
 
+        if let Some(e) = first_cb_err {
+            return Err(HpackDecodeErr::Callback(e));
+        }
         Ok(())
     }
 }

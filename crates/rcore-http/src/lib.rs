@@ -49,7 +49,7 @@ pub use h2::{
 pub use hpack::{
     HpackDecodeErr, HpackDecoder, HpackEncoder, HpackError, huffman_decode, huffman_encode,
 };
-pub use router::{MethodMask, RadixRouter, RouteMatch, RouteParams};
+pub use router::{MAX_ROUTE_PARAMS, MethodMask, RadixRouter, RouteMatch, RouteParams};
 pub use semantics::{
     ByteRange, CacheControl, CookieIter, ETag, MediaType, PreconditionResult, RangeOutcome,
     SameSite, SetCookie, SseEvent, etag_list_matches, evaluate_if_range, evaluate_preconditions,
@@ -59,6 +59,6 @@ pub use server::{
     ConnState, ConnStats, DateCache, Request, ResponseBuilder, ServerConfig, serve_connection,
 };
 pub use types::{
-    DEFAULT_MAX_HEADERS, Header, HeaderError, HeaderName, HeaderValue, Headers, HttpLimits, Method,
-    StatusCode, Version, WellKnownHeader,
+    CustomHeaderName, DEFAULT_MAX_HEADERS, ExtensionMethod, Header, HeaderError, HeaderName,
+    HeaderValue, Headers, HttpLimits, Method, StatusCode, Version, WellKnownHeader,
 };

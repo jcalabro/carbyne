@@ -108,32 +108,67 @@ pub async fn http1_request<'a>(
     }
     drop(tx_buf);
 
-    // Receive and parse response head.
+    // Receive and parse response head (skipping intermediate 1xx informational responses except 101).
     let mut stream = StreamBuf::new(rx_buf);
-    let (resp_ver, resp_status, resp_hdrs, framing, keep_alive, head_len) = loop {
+    let (resp_ver, resp_status, resp_hdrs, framing, keep_alive) = loop {
         if !stream.is_empty() {
-            match parse_response_head::<DEFAULT_MAX_HEADERS>(stream.readable(), method, limits) {
-                Ok(H1ParseStatus::Complete { head, head_len }) => {
-                    let mut owned: InlineVec<(InlineStr<32>, InlineStr<96>), 8> = InlineVec::new();
-                    for h in head.headers.as_slice() {
-                        if let Ok(nk) = InlineStr::<32>::try_from_str(h.name.as_str())
-                            && let Some(vs) = h.value.as_str()
-                            && let Ok(vk) = InlineStr::<96>::try_from_str(vs)
+            #[allow(clippy::large_enum_variant)]
+            enum ParseAction {
+                NeedMore,
+                SkipInfo(usize),
+                Done(
+                    usize,
+                    Version,
+                    StatusCode,
+                    InlineVec<(InlineStr<32>, InlineStr<96>), 8>,
+                    BodyFraming,
+                    bool,
+                ),
+            }
+            let action =
+                match parse_response_head::<DEFAULT_MAX_HEADERS>(stream.readable(), method, limits)
+                {
+                    Ok(H1ParseStatus::Complete { head, head_len }) => {
+                        if head.status.is_informational()
+                            && head.status != StatusCode::SWITCHING_PROTOCOLS
                         {
-                            let _ = owned.try_push((nk, vk));
+                            ParseAction::SkipInfo(head_len)
+                        } else {
+                            let mut owned: InlineVec<(InlineStr<32>, InlineStr<96>), 8> =
+                                InlineVec::new();
+                            for h in head.headers.as_slice() {
+                                if let Ok(nk) = InlineStr::<32>::try_from_str(h.name.as_str())
+                                    && let Some(vs) = h.value.as_str()
+                                    && let Ok(vk) = InlineStr::<96>::try_from_str(vs)
+                                {
+                                    let _ = owned.try_push((nk, vk));
+                                }
+                            }
+                            ParseAction::Done(
+                                head_len,
+                                head.version,
+                                head.status,
+                                owned,
+                                head.framing,
+                                head.keep_alive,
+                            )
                         }
                     }
-                    break (
-                        head.version,
-                        head.status,
-                        owned,
-                        head.framing,
-                        head.keep_alive,
-                        head_len,
-                    );
+                    Ok(H1ParseStatus::NeedMore | H1ParseStatus::H2PriorKnowledge) => {
+                        ParseAction::NeedMore
+                    }
+                    Err(e) => return Err(ClientError::Protocol(e)),
+                };
+            match action {
+                ParseAction::NeedMore => {}
+                ParseAction::SkipInfo(head_len) => {
+                    stream.consume(head_len);
+                    continue;
                 }
-                Ok(H1ParseStatus::NeedMore | H1ParseStatus::H2PriorKnowledge) => {}
-                Err(e) => return Err(ClientError::Protocol(e)),
+                ParseAction::Done(head_len, ver, st, owned, fr, ka) => {
+                    stream.consume(head_len);
+                    break (ver, st, owned, fr, ka);
+                }
             }
         }
         let n = client_recv_more(ctx, conn, &mut stream, deadline)
@@ -143,11 +178,10 @@ pub async fn http1_request<'a>(
             return Err(ClientError::UnexpectedEof);
         }
     };
-    stream.consume(head_len);
 
     let start_len = resp_body_out.len();
     match framing {
-        BodyFraming::None => {}
+        BodyFraming::None | BodyFraming::Tunnel => {}
         BodyFraming::ContentLength(total) => {
             let need = usize::try_from(total).map_err(|_| ClientError::Capacity)?;
             while resp_body_out.len() - start_len < need {
@@ -185,6 +219,7 @@ pub async fn http1_request<'a>(
                             return Err(ClientError::UnexpectedEof);
                         }
                     }
+                    Ok(ChunkStep::OutputFull) => return Err(ClientError::Capacity),
                     Err(e) => return Err(ClientError::Protocol(e)),
                 }
             }
@@ -283,59 +318,69 @@ pub async fn http2_request<'a>(
             let mut out_buf = ByteBuf::from_uninit_slice(&mut out_raw);
             loop {
                 match h2.step(stream.readable(), &mut out_buf) {
-                    Ok((consumed, ev)) => {
-                        if consumed > 0 {
-                            stream.consume(consumed);
+                    Ok((consumed, ev)) => match ev {
+                        Some(H2Event::Data {
+                            stream_id: sid,
+                            offset,
+                            len,
+                            end_stream,
+                        }) if sid == stream_id => {
+                            let d = stream
+                                .readable()
+                                .get(offset..offset.saturating_add(len))
+                                .unwrap_or(&[]);
+                            let _ = resp_body_out
+                                .put_slice(d)
+                                .map_err(|_| ClientError::Capacity)?;
+                            if consumed > 0 {
+                                stream.consume(consumed);
+                            }
+                            if end_stream {
+                                done = true;
+                                break;
+                            }
                         }
-                        match ev {
-                            Some(H2Event::ResponseHeaders {
-                                stream_id: sid,
-                                status,
-                                end_stream,
-                            }) if sid == stream_id => {
-                                resp_status = Some(status);
-                                resp_headers.clear();
-                                for (k, v) in h2.last_response_headers().regular_headers.as_slice()
-                                {
-                                    if let (Ok(nk), Ok(vk)) = (
-                                        InlineStr::<32>::try_from_str(k.as_str()),
-                                        InlineStr::<96>::try_from_str(v.as_str()),
-                                    ) {
-                                        let _ = resp_headers.try_push((nk, vk));
+                        other => {
+                            if consumed > 0 {
+                                stream.consume(consumed);
+                            }
+                            match other {
+                                Some(H2Event::ResponseHeaders {
+                                    stream_id: sid,
+                                    status,
+                                    end_stream,
+                                }) if sid == stream_id => {
+                                    resp_status = Some(status);
+                                    resp_headers.clear();
+                                    for (k, v) in
+                                        h2.last_response_headers().regular_headers.as_slice()
+                                    {
+                                        if let (Ok(nk), Ok(vk)) = (
+                                            InlineStr::<32>::try_from_str(k.as_str()),
+                                            InlineStr::<96>::try_from_str(v.as_str()),
+                                        ) {
+                                            let _ = resp_headers.try_push((nk, vk));
+                                        }
+                                    }
+                                    if end_stream {
+                                        done = true;
+                                        break;
                                     }
                                 }
-                                if end_stream {
-                                    done = true;
-                                    break;
+                                Some(H2Event::StreamReset {
+                                    stream_id: sid,
+                                    error,
+                                }) if sid == stream_id => {
+                                    return Err(ClientError::H2Protocol(error));
                                 }
-                            }
-                            Some(H2Event::Data {
-                                stream_id: sid,
-                                len,
-                                end_stream,
-                            }) if sid == stream_id => {
-                                let d = h2.last_data().get(..len).unwrap_or(&[]);
-                                let _ = resp_body_out
-                                    .put_slice(d)
-                                    .map_err(|_| ClientError::Capacity)?;
-                                if end_stream {
-                                    done = true;
-                                    break;
+                                Some(H2Event::GoAway { error, .. }) => {
+                                    return Err(ClientError::H2Protocol(error));
                                 }
+                                None if consumed == 0 => break,
+                                _ => {}
                             }
-                            Some(H2Event::StreamReset {
-                                stream_id: sid,
-                                error,
-                            }) if sid == stream_id => {
-                                return Err(ClientError::H2Protocol(error));
-                            }
-                            Some(H2Event::GoAway { error, .. }) => {
-                                return Err(ClientError::H2Protocol(error));
-                            }
-                            None if consumed == 0 => break,
-                            _ => {}
                         }
-                    }
+                    },
                     Err(ce) => return Err(ClientError::H2Protocol(ce.code)),
                 }
             }
@@ -364,12 +409,13 @@ pub async fn http2_request<'a>(
         }
     }
 
+    let status = resp_status.ok_or(ClientError::H2Protocol(H2ErrorCode::ProtocolError))?;
     Ok(ClientResponse {
         version: Version::Http2,
-        status: resp_status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        status,
         headers: resp_headers,
         body_len: resp_body_out.len() - start_len,
-        keep_alive: true,
+        keep_alive: false,
     })
 }
 

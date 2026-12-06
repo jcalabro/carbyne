@@ -19,17 +19,16 @@ use rcore_http::{
     DEFAULT_MAX_HEADERS, ETag, FrameHeader, H1Error, H1ParseStatus, H2Connection, H2ErrorCode,
     H2Event, H2Role, HeaderError, HeaderName, HeaderValue, Headers, HpackDecoder, HpackEncoder,
     HpackError, HttpLimits, MediaType, Method, MethodMask, PreconditionResult, RadixRouter,
-    RangeOutcome, RouteMatch, SameSite, SetCookie, SseEvent, StatusCode, Version, WellKnownHeader,
-    encode_chunk, encode_chunk_end, encode_response_head, evaluate_if_range,
-    evaluate_preconditions, huffman_decode, huffman_encode, negotiate_accept, parse_byte_ranges,
-    parse_request_head,
+    RangeOutcome, ResponseBuilder, RouteMatch, SameSite, SetCookie, SseEvent, StatusCode, Version,
+    WellKnownHeader, encode_chunk, encode_chunk_end, encode_request_head, encode_response_head,
+    evaluate_if_range, evaluate_preconditions, huffman_decode, huffman_encode, negotiate_accept,
+    parse_byte_ranges, parse_request_head, parse_response_head,
 };
 #[cfg(not(miri))]
-use rcore_http::{
-    Request, ResponseBuilder, ServerConfig, http1_request, http2_request, serve_connection,
-};
+use rcore_http::{Request, ServerConfig, http1_request, http2_request, serve_connection};
 #[cfg(not(miri))]
 use rcore_io::ShardId;
+use rcore_net::{Authority, normalize_path};
 #[cfg(not(miri))]
 use rcore_rand::Seed;
 #[cfg(not(miri))]
@@ -209,7 +208,7 @@ fn test_h1_parsing_and_anti_smuggling() -> Result<(), i32> {
                 feed.clear();
                 let _ = feed.put_slice(&tmp[..rem_len]);
             }
-            ChunkStep::NeedMore => {}
+            ChunkStep::NeedMore | ChunkStep::OutputFull => {}
         }
     }
     check(done && dec_out.as_bytes() == b"hello chunked world", 159)?;
@@ -418,18 +417,18 @@ fn test_h2_state_machine_and_cves() -> Result<(), i32> {
         .map(|(_, v)| v.as_str());
     check(joined_cookie == Some("a=1; b=2"), 313)?;
 
-    let (_, ev_data) = server
-        .step(&c_out.as_bytes()[n_hdr..], &mut s_out)
-        .map_err(|_| 314)?;
+    let data_src = &c_out.as_bytes()[n_hdr..];
+    let (_, ev_data) = server.step(data_src, &mut s_out).map_err(|_| 314)?;
     check(
         matches!(
             ev_data,
             Some(H2Event::Data {
                 stream_id: 1,
+                offset,
                 len: 5,
                 end_stream: true
-            })
-        ) && server.last_data() == b"hello",
+            }) if &data_src[offset..offset + 5] == b"hello"
+        ),
         315,
     )?;
 
@@ -1058,11 +1057,446 @@ fn test_sim_e2e_h1_and_h2(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+fn test_review3_h1_uri_router_semantics() -> Result<(), i32> {
+    let limits = HttpLimits::STANDARD;
+
+    // 1. encode_request_head: reject CRLF target, bad host, missing Host on HTTP/1.1, Http2, CL/TE
+    let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut out = ByteBuf::from_uninit_slice(&mut raw);
+    let empty_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+    check(
+        encode_request_head(
+            Method::Get,
+            "/ok\r\nEvil: 1",
+            Version::Http11,
+            Some("example.com"),
+            &empty_hdrs,
+            None,
+            &mut out,
+        )
+        .is_err(),
+        700,
+    )?;
+    check(
+        encode_request_head(
+            Method::Get,
+            "/ok",
+            Version::Http11,
+            Some("user@evil.com"),
+            &empty_hdrs,
+            None,
+            &mut out,
+        )
+        .is_err(),
+        701,
+    )?;
+    check(
+        encode_request_head(
+            Method::Get,
+            "/ok",
+            Version::Http11,
+            None,
+            &empty_hdrs,
+            None,
+            &mut out,
+        )
+        .is_err(),
+        702,
+    )?;
+    check(
+        encode_request_head(
+            Method::Get,
+            "/ok",
+            Version::Http2,
+            Some("example.com"),
+            &empty_hdrs,
+            None,
+            &mut out,
+        )
+        .is_err(),
+        703,
+    )?;
+    let mut cl_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+    cl_hdrs
+        .append_known(WellKnownHeader::ContentLength, "5")
+        .map_err(|_| 704)?;
+    check(
+        encode_request_head(
+            Method::Post,
+            "/ok",
+            Version::Http11,
+            Some("example.com"),
+            &cl_hdrs,
+            Some(5),
+            &mut out,
+        )
+        .is_err(),
+        705,
+    )?;
+
+    // 2. encode_response_head & ResponseBuilder reject transport-managed headers & H1.0 chunked
+    check(
+        encode_response_head(
+            Version::Http11,
+            StatusCode::OK,
+            &cl_hdrs,
+            Some(5),
+            false,
+            true,
+            None,
+            &mut out,
+        )
+        .is_err(),
+        706,
+    )?;
+    check(
+        encode_response_head(
+            Version::Http10,
+            StatusCode::OK,
+            &empty_hdrs,
+            None,
+            true,
+            false,
+            None,
+            &mut out,
+        )
+        .is_err(),
+        707,
+    )?;
+    let mut b_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut rb = ResponseBuilder::new(&mut b_raw);
+    check(
+        rb.header("Content-Length", "99") == Err(HeaderError::ServerManaged),
+        708,
+    )?;
+    check(
+        rb.header_known(WellKnownHeader::TransferEncoding, "chunked")
+            == Err(HeaderError::ServerManaged),
+        709,
+    )?;
+    check(
+        rb.header("Connection", "keep-alive") == Err(HeaderError::ServerManaged),
+        710,
+    )?;
+
+    // 3. CONNECT 200 -> BodyFraming::Tunnel & keep_alive = false
+    let conn_resp = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+    let H1ParseStatus::Complete { head, .. } =
+        parse_response_head::<DEFAULT_MAX_HEADERS>(conn_resp, Method::Connect, &limits)
+            .map_err(|_| 711)?
+    else {
+        return Err(712);
+    };
+    check(head.framing == BodyFraming::Tunnel && !head.keep_alive, 713)?;
+
+    // 4. Leading CRLF tolerated (1 only), 2 rejected; Version::Http2 string is "HTTP/2"
+    let lead_crlf = b"\r\nGET / HTTP/1.1\r\nHost: a.com\r\n\r\n";
+    check(
+        matches!(
+            parse_request_head::<DEFAULT_MAX_HEADERS>(lead_crlf, &limits),
+            Ok(H1ParseStatus::Complete { .. })
+        ),
+        714,
+    )?;
+    check(Version::Http2.as_str() == "HTTP/2", 715)?;
+
+    // 5. ChunkedDecoder: reject leading whitespace, reject bad chunk ext, enforce OutputFull
+    let mut cdec = ChunkedDecoder::new(1024);
+    let mut c_raw = [const { MaybeUninit::<u8>::uninit() }; 4];
+    let mut c_out = ByteBuf::from_uninit_slice(&mut c_raw);
+    check(cdec.decode(b" 5\r\nhello\r\n", &mut c_out).is_err(), 716)?;
+    let mut cdec2 = ChunkedDecoder::new(1024);
+    check(
+        cdec2
+            .decode(b"5;bad\x07ext\r\nhello\r\n", &mut c_out)
+            .is_err(),
+        717,
+    )?;
+    let mut cdec3 = ChunkedDecoder::new(1024);
+    let step = cdec3
+        .decode(b"5\r\nhello\r\n0\r\n\r\n", &mut c_out)
+        .map_err(|_| 718)?;
+    check(matches!(step, ChunkStep::Progress { written: 4, .. }), 719)?;
+    let step2 = cdec3
+        .decode(b"o\r\n0\r\n\r\n", &mut c_out)
+        .map_err(|_| 720)?;
+    check(matches!(step2, ChunkStep::OutputFull), 721)?;
+
+    // 6. URI normalize_path %2e%2e traversal defense & Authority::parse_http_host
+    let mut p_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+    let mut p_buf = ByteBuf::from_uninit_slice(&mut p_raw);
+    let _ = normalize_path("/static/%2e%2e/secret", &mut p_buf).map_err(|_| 722)?;
+    check(p_buf.as_bytes() == b"/secret", 723)?;
+    p_buf.clear();
+    let _ = normalize_path("/a/%2E/%2e%2E/b", &mut p_buf).map_err(|_| 724)?;
+    check(p_buf.as_bytes() == b"/b", 725)?;
+    check(Authority::parse_http_host("user@example.com").is_err(), 726)?;
+    check(Authority::parse_http_host("exa%20mple.com").is_err(), 727)?;
+    check(Authority::parse_http_host("example.com:8080").is_ok(), 728)?;
+
+    // 7. RadixRouter: /a/:b beats /:a/b; trailing slash distinct; >8 params & mid-wildcard rejected
+    let mut r = RadixRouter::<u32, 16>::new();
+    r.add(MethodMask::GET, "/:x/profile", 1).map_err(|_| 729)?;
+    r.add(MethodMask::GET, "/users/:id", 2).map_err(|_| 730)?;
+    r.add(MethodMask::GET, "/users", 3).map_err(|_| 731)?;
+    r.add(MethodMask::GET, "/users/", 4).map_err(|_| 732)?;
+    check(
+        matches!(
+            r.lookup(Method::Get, "/users/profile"),
+            RouteMatch::Matched { handler: 2, .. }
+        ),
+        733,
+    )?;
+    check(
+        matches!(
+            r.lookup(Method::Get, "/users"),
+            RouteMatch::Matched { handler: 3, .. }
+        ),
+        734,
+    )?;
+    check(
+        matches!(
+            r.lookup(Method::Get, "/users/"),
+            RouteMatch::Matched { handler: 4, .. }
+        ),
+        735,
+    )?;
+    // Mid-path wildcard rejected
+    check(r.add(MethodMask::GET, "/a/*mid/b", 5).is_err(), 736)?;
+    // Duplicate route rejected
+    check(r.add(MethodMask::GET, "/users", 6).is_err(), 737)?;
+    // >8 params rejected
+    check(
+        r.add(MethodMask::GET, "/:a/:b/:c/:d/:e/:f/:g/:h/:i", 7)
+            .is_err(),
+        738,
+    )?;
+
+    // 8. Semantics: SSE CRLF injection rejected, SetCookie ';' rejected, range amplification guard, ETag list
+    out.clear();
+    let bad_sse = SseEvent {
+        event: Some("ok\r\ndata: injected"),
+        id: None,
+        retry_ms: None,
+        data: "hi",
+    };
+    check(bad_sse.write_into(&mut out).is_err(), 739)?;
+    out.clear();
+    let multi_sse = SseEvent {
+        event: Some("msg"),
+        id: Some("1"),
+        retry_ms: None,
+        data: "a\r\nb\rc\nd",
+    };
+    multi_sse.write_into(&mut out).map_err(|_| 740)?;
+    check(
+        out.as_bytes() == b"event: msg\nid: 1\ndata: a\ndata: b\ndata: c\ndata: d\n\n",
+        741,
+    )?;
+
+    out.clear();
+    let bad_cookie = SetCookie::new("sid", "abc; Path=/admin");
+    check(bad_cookie.format_into(&mut out).is_err(), 742)?;
+    out.clear();
+    let mut del_cookie = SetCookie::new("sid", "");
+    del_cookie.max_age = Some(-5);
+    del_cookie.format_into(&mut out).map_err(|_| 743)?;
+    check(out.as_bytes() == b"sid=; Max-Age=0", 744)?;
+
+    // Range amplification defense (overlapping ranges summing > total_len -> Ignore)
+    check(
+        matches!(
+            parse_byte_ranges(b"BYTES=0-99,0-99", 100),
+            RangeOutcome::Ignore
+        ),
+        745,
+    )?;
+    check(
+        matches!(
+            parse_byte_ranges(b"BYTES=0-9", 100),
+            RangeOutcome::Satisfiable(ref rs) if rs.len() == 1
+        ),
+        746,
+    )?;
+
+    // Quote-aware ETag list with comma inside quotes + fail-closed non-UTF-8 If-Match
+    let et = ETag::parse(r#""a,b""#).ok_or(747)?;
+    check(
+        rcore_http::etag_list_matches(r#""x", "a,b""#, Some(et), true),
+        748,
+    )?;
+    let mut bad_im = Headers::<8>::new();
+    let non_utf8 = HeaderValue::parse(b"\xff\xfe").map_err(|_| 749)?;
+    bad_im
+        .push(HeaderName::Known(WellKnownHeader::IfMatch), non_utf8)
+        .map_err(|_| 750)?;
+    check(
+        evaluate_preconditions(
+            Method::Put,
+            &bad_im,
+            Some(et),
+            None,
+            UnixTimestamp::from_secs(1_700_000_000),
+        ) == PreconditionResult::PreconditionFailed,
+        751,
+    )?;
+
+    Ok(())
+}
+
+fn test_review3_hpack_and_h2() -> Result<(), i32> {
+    let limits = HttpLimits::STANDARD;
+
+    // 1. HPACK decoder keeps dynamic table synchronized even when callback returns Err mid-block
+    let mut enc = HpackEncoder::new(4096);
+    let mut dec = HpackDecoder::new(4096);
+    let mut b1_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut b1 = ByteBuf::from_uninit_slice(&mut b1_raw);
+    enc.encode_header(b"x-bad", b"trigger", true, false, &mut b1)
+        .map_err(|_| 760)?;
+    enc.encode_header(b"x-sync", b"value-after-err", true, false, &mut b1)
+        .map_err(|_| 761)?;
+
+    let res = dec.decode(b1.as_bytes(), |n, _| {
+        if n == b"x-bad" {
+            return Err(42u32);
+        }
+        Ok(())
+    });
+    check(
+        matches!(res, Err(rcore_http::HpackDecodeErr::Callback(42))),
+        762,
+    )?;
+
+    // Next block references `x-sync` from dynamic table — proves table stayed in sync!
+    let mut b2_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+    let mut b2 = ByteBuf::from_uninit_slice(&mut b2_raw);
+    enc.encode_header(b"x-sync", b"value-after-err", true, false, &mut b2)
+        .map_err(|_| 763)?;
+    let mut saw_sync = false;
+    dec.decode::<(), _>(b2.as_bytes(), |n, v| {
+        if n == b"x-sync" && v == b"value-after-err" {
+            saw_sync = true;
+        }
+        Ok(())
+    })
+    .map_err(|_| 764)?;
+    check(saw_sync, 765)?;
+
+    // 2. Zero-copy H2 DATA frame > 8 KiB (12 KiB payload)
+    let mut client = H2Connection::new(H2Role::Client, limits);
+    let mut server = H2Connection::new(H2Role::Server, limits);
+    client.mark_preface_verified();
+    server.mark_preface_verified();
+
+    let mut c_raw = [const { MaybeUninit::<u8>::uninit() }; 16_384];
+    let mut s_raw = [const { MaybeUninit::<u8>::uninit() }; 4_096];
+    let mut c_out = ByteBuf::from_uninit_slice(&mut c_raw);
+    let mut s_out = ByteBuf::from_uninit_slice(&mut s_raw);
+    let hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+    let sid = client
+        .send_request_headers(
+            Method::Post,
+            "http",
+            "example.com",
+            "/big",
+            &hdrs,
+            false,
+            &mut c_out,
+        )
+        .map_err(|_| 766)?;
+    let (n_hdr, ev) = server.step(c_out.as_bytes(), &mut s_out).map_err(|_| 767)?;
+    check(
+        n_hdr == c_out.len()
+            && matches!(
+                ev,
+                Some(H2Event::RequestHeaders {
+                    stream_id,
+                    end_stream: false
+                }) if stream_id == sid
+            ),
+        768,
+    )?;
+
+    c_out.clear();
+    s_out.clear();
+    let big_payload = [0xABu8; 12_000];
+    let sent = client
+        .send_data(sid, &big_payload, true, &mut c_out)
+        .map_err(|_| 769)?;
+    check(sent == 12_000, 770)?;
+    let (dn, ev_big) = server.step(c_out.as_bytes(), &mut s_out).map_err(|_| 771)?;
+    check(
+        dn == c_out.len()
+            && matches!(
+                ev_big,
+                Some(H2Event::Data {
+                    stream_id,
+                    offset,
+                    len: 12_000,
+                    end_stream: true
+                }) if stream_id == sid
+                    && &c_out.as_bytes()[offset..offset + 12_000] == big_payload.as_slice()
+            ),
+        772,
+    )?;
+
+    // 3. :path with CRLF & host != :authority rejected as stream reset
+    let mut bad_h_enc = HpackEncoder::new(4096);
+    c_out.clear();
+    s_out.clear();
+    let mut hb_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut hb = ByteBuf::from_uninit_slice(&mut hb_raw);
+    bad_h_enc
+        .encode_header(b":method", b"GET", false, false, &mut hb)
+        .map_err(|_| 773)?;
+    bad_h_enc
+        .encode_header(b":scheme", b"http", false, false, &mut hb)
+        .map_err(|_| 774)?;
+    bad_h_enc
+        .encode_header(b":authority", b"good.com", false, false, &mut hb)
+        .map_err(|_| 775)?;
+    bad_h_enc
+        .encode_header(b":path", b"/ok", false, false, &mut hb)
+        .map_err(|_| 776)?;
+    bad_h_enc
+        .encode_header(b"host", b"evil.com", false, false, &mut hb)
+        .map_err(|_| 777)?;
+    let mut s_check = H2Connection::new(H2Role::Server, limits);
+    s_check.mark_preface_verified();
+    #[allow(clippy::cast_possible_truncation)]
+    let fh = FrameHeader {
+        length: hb.len() as u32,
+        frame_type: FRAME_HEADERS,
+        flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+        stream_id: 1,
+    };
+    fh.encode(&mut c_out).map_err(|_| 778)?;
+    let _ = c_out.put_slice(hb.as_bytes()).map_err(|_| 779)?;
+    let (_, ev_mismatch) = s_check
+        .step(c_out.as_bytes(), &mut s_out)
+        .map_err(|_| 780)?;
+    check(
+        matches!(
+            ev_mismatch,
+            Some(H2Event::StreamReset {
+                stream_id: 1,
+                error: H2ErrorCode::ProtocolError
+            })
+        ),
+        781,
+    )?;
+
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_h1_parsing_and_anti_smuggling()?;
     test_hpack_rfc7541()?;
     test_h2_state_machine_and_cves()?;
     test_router_and_semantics()?;
+    test_review3_h1_uri_router_semantics()?;
+    test_review3_hpack_and_h2()?;
     test_conn_state_init_in_miri();
     #[cfg(not(miri))]
     test_sim_e2e_h1_and_h2(args)?;

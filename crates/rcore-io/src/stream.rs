@@ -128,10 +128,10 @@ impl<'pool> StreamBuf<'pool> {
 
     /// Advances the read cursor by `n` bytes (clamped to `readable_len()`).
     /// Resets the buffer to offset `0` in `O(1)` when completely drained.
+    /// Does not modify `read_pos` if the backing [`IoBuf`] is currently detached for DMA.
     #[inline]
     pub fn consume(&mut self, n: usize) {
         let Some(buf) = &mut self.buf else {
-            self.read_pos = 0;
             return;
         };
         let avail = buf.len().saturating_sub(self.read_pos);
@@ -144,9 +144,9 @@ impl<'pool> StreamBuf<'pool> {
     }
 
     /// Shifts any unread bytes `[read_pos..len]` to offset `0` to reclaim prefix space for DMA.
+    /// No-op if the backing [`IoBuf`] is currently detached for DMA.
     pub fn compact(&mut self) {
         let Some(buf) = &mut self.buf else {
-            self.read_pos = 0;
             return;
         };
         if self.read_pos == 0 {
@@ -165,10 +165,11 @@ impl<'pool> StreamBuf<'pool> {
     }
 
     /// Discards all buffered bytes without releasing the underlying [`IoBuf`].
+    /// No-op if the backing [`IoBuf`] is currently detached for DMA.
     #[inline]
     pub const fn clear(&mut self) {
-        self.read_pos = 0;
         if let Some(buf) = &mut self.buf {
+            self.read_pos = 0;
             buf.clear();
         }
     }
@@ -220,6 +221,7 @@ impl<'pool> StreamBuf<'pool> {
     /// Restores the [`IoBuf`] after an async DMA receive operation completes.
     #[inline]
     pub fn restore_buf(&mut self, buf: IoBuf<'pool>) {
+        debug_assert!(self.read_pos <= buf.len());
         self.buf = Some(buf);
     }
 
@@ -239,7 +241,9 @@ impl<'pool> StreamBuf<'pool> {
             }
             i += 1;
         }
-        if data.len() > max_len {
+        if data.len() >= max_len.saturating_add(2)
+            || (data.len() == max_len.saturating_add(1) && data.last().copied() != Some(b'\r'))
+        {
             FrameStatus::ExceededLimit
         } else {
             FrameStatus::NeedMore
@@ -389,11 +393,24 @@ impl<'pool> WriteBuf<'pool> {
         }
     }
 
-    /// Moves the full [`IoBuf`] out (useful when `sent_pos == 0` with `ShardCtx::send_all`).
+    /// Moves the full [`IoBuf`] out (compacting first if `sent_pos > 0` so already-sent
+    /// bytes are never retransmitted).
     #[must_use]
     #[inline]
-    pub const fn take_buf(&mut self) -> Option<IoBuf<'pool>> {
-        self.buf.take()
+    pub fn take_buf(&mut self) -> Option<IoBuf<'pool>> {
+        let mut buf = self.buf.take()?;
+        if self.sent_pos > 0 {
+            let total = buf.len();
+            if self.sent_pos >= total {
+                buf.clear();
+            } else {
+                let rem = total - self.sent_pos;
+                buf.as_mut_slice().copy_within(self.sent_pos..total, 0);
+                buf.truncate(rem);
+            }
+            self.sent_pos = 0;
+        }
+        Some(buf)
     }
 
     /// Restores the [`IoBuf`] and advances `sent_pos` by `bytes_sent`.

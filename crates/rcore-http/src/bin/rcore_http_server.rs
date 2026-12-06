@@ -26,11 +26,11 @@ use rcore_http::{
 use rcore_io::{IoPoolConfig, bind_tcp_listener};
 use rcore_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use rcore_rand::Seed;
-use rcore_runtime::signal::{SignalCap, SignalSet};
-use rcore_runtime::{ShardedConfig, ShardedRuntime};
+use rcore_runtime::signal::{Signal, SignalCap, SignalSet};
+use rcore_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
 use rcore_sys::{Errno, ProcessArgs};
 use rcore_text::parse_u64_ascii;
-use rcore_time::OsClock;
+use rcore_time::{Duration, OsClock};
 
 rcore_sys::entry!(main);
 
@@ -104,27 +104,50 @@ fn main(args: ProcessArgs) -> i32 {
     let mut max_shards: u16 = 4;
 
     let mut arg_iter = args.args().skip(1);
-    if let Some(p_arg) = arg_iter.next()
-        && let Ok(v) = parse_u64_ascii(p_arg)
-        && let Ok(p16) = u16::try_from(v)
-    {
-        port = p16;
-    }
-    if let Some(s_arg) = arg_iter.next()
-        && let Ok(v) = parse_u64_ascii(s_arg)
-        && let Ok(s16) = u16::try_from(v)
-        && s16 >= 1
-    {
-        max_shards = s16;
+    let mut pos_idx = 0u8;
+    while let Some(arg) = arg_iter.next() {
+        if arg == b"--port" || arg == b"-p" {
+            if let Some(val) = arg_iter.next()
+                && let Ok(v) = parse_u64_ascii(val)
+                && let Ok(p16) = u16::try_from(v)
+            {
+                port = p16;
+            }
+        } else if arg == b"--shards" || arg == b"-s" {
+            if let Some(val) = arg_iter.next()
+                && let Ok(v) = parse_u64_ascii(val)
+                && let Ok(s16) = u16::try_from(v)
+                && s16 >= 1
+            {
+                max_shards = s16;
+            }
+        } else if let Ok(v) = parse_u64_ascii(arg) {
+            if pos_idx == 0
+                && let Ok(p16) = u16::try_from(v)
+            {
+                port = p16;
+                pos_idx = 1;
+            } else if pos_idx == 1
+                && let Ok(s16) = u16::try_from(v)
+                && s16 >= 1
+            {
+                max_shards = s16;
+                pos_idx = 2;
+            }
+        }
     }
 
     let clock = OsClock::from_args(args);
     let mut cfg = ShardedConfig::for_args(&args, Seed::from_u64(0x4854_5450_2026));
     cfg.max_shards = Some(max_shards);
-    cfg.shard_arena_bytes = 32 * 1024 * 1024;
-    cfg.io_pool = Some(IoPoolConfig::page_4k(512, 16 * 1024));
+    // 64 MiB per shard covers 128 pre-allocated ConnState slots + 256 x 32 KiB DMA buffers.
+    cfg.shard_arena_bytes = 64 * 1024 * 1024;
+    // 32 KiB buffers comfortably fit full 16 KiB HTTP/2 frames + 9 B header + 24 B preface.
+    cfg.io_pool = Some(IoPoolConfig::page_4k(256, 32 * 1024));
     cfg.reactor.uring.sq_entries = 512;
     cfg.reactor.shard.max_inflight_io = 512;
+    cfg.reactor.shard.max_tasks = 256;
+    cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(64, 160, 160);
 
     let Ok(mut out_map) = MemoryMap::new(64 * 1024, &args) else {
         let _ = rcore_sys::write_stderr_all(b"failed to map output arena\n");
@@ -166,16 +189,21 @@ fn main(args: ProcessArgs) -> i32 {
 
         let ctx = shard.reactor().ctx();
 
-        // Watch SIGTERM / SIGINT / SIGHUP / SIGQUIT on shard 0 via signalfd for clean shutdown
+        // Watch SIGINT / SIGTERM on shard 0 via signalfd for clean shutdown
         // (ShardedRuntime masks async signals across worker threads so signalfd handles them).
+        let mut term_set = SignalSet::empty();
+        let _ = term_set.insert(Signal::SIGINT);
+        let _ = term_set.insert(Signal::SIGTERM);
         if shard.shard_id().as_u16() == 0
-            && let Ok((sig_cap, _)) = SignalCap::open_masked(SignalSet::shutdown_and_reload())
+            && let Ok((sig_cap, _)) = SignalCap::open_masked(term_set)
         {
             let _ = shard.spawn(async move {
                 if let Some(buf) = io_pool.acquire_one() {
-                    let (_res, _buf) = sig_cap.recv_one(ctx, buf, None).await;
+                    let (res, _buf) = sig_cap.recv_one(ctx, buf, None).await;
+                    if res.is_ok() {
+                        rcore_sys::exit(0);
+                    }
                 }
-                rcore_sys::exit(0);
             });
         }
 
@@ -187,7 +215,8 @@ fn main(args: ProcessArgs) -> i32 {
                             let _ = ctx.close_raw(conn.raw_handle(), None).await;
                             continue;
                         };
-                        let _ = ctx.spawn(async move {
+                        let raw_handle = conn.raw_handle();
+                        let spawned = ctx.spawn(async move {
                             let state = ConnState::init_in(&mut state_slot);
                             let mut h = |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
                                 handle_request(router_ref, req, res);
@@ -197,8 +226,20 @@ fn main(args: ProcessArgs) -> i32 {
                             )
                             .await;
                         });
+                        if spawned.is_err() {
+                            let _ = ctx.close_raw(raw_handle, None).await;
+                        }
                     }
                     Err(Errno::EAGAIN | Errno::EINTR | Errno::ECONNABORTED) => {}
+                    Err(
+                        Errno::EMFILE
+                        | Errno::ENFILE
+                        | Errno::ENOBUFS
+                        | Errno::ENOMEM
+                        | Errno::EPROTO,
+                    ) => {
+                        let _ = ctx.sleep(Duration::from_nanos(10_000_000)).await;
+                    }
                     Err(_) => break,
                 }
             }

@@ -1219,6 +1219,7 @@ impl<'pool> IoSliceMut<'pool> {
     #[allow(unsafe_code)]
     pub unsafe fn finish_read(mut self, bytes_read: usize) -> IoBuf<'pool> {
         let end = (self.offset as usize).wrapping_add(bytes_read);
+        debug_assert!(end <= self.buf.capacity());
         if end > self.buf.len() {
             // SAFETY: Caller guarantees `[0..end]` is initialized and `end <= buf.capacity()`.
             unsafe {

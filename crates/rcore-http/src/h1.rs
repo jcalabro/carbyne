@@ -93,6 +93,8 @@ pub enum BodyFraming {
     Chunked,
     /// HTTP/1.x response terminated by peer EOF (valid only for responses without CL/TE).
     CloseDelimited,
+    /// `CONNECT` 2xx response switches the connection into a raw byte tunnel (RFC 9112 §6.3).
+    Tunnel,
 }
 
 /// Parsed HTTP/1.x request head (zero-copy borrows from the connection's read buffer).
@@ -132,20 +134,32 @@ pub fn parse_request_head<'a, const N: usize>(
         return Ok(H1ParseStatus::NeedMore);
     }
 
+    // RFC 9112 §2.2: ignore at most one leading empty line (`\r\n`) before the request line.
+    let (prefix_skip, work) = if let Some(rest) = buf.strip_prefix(b"\r\n") {
+        if rest.is_empty() {
+            return Ok(H1ParseStatus::NeedMore);
+        }
+        (2usize, rest)
+    } else {
+        (0usize, buf)
+    };
+
     // Check for HTTP/2 prior-knowledge preface before HTTP/1.x parsing.
-    if buf.starts_with(H2_PREFACE) {
-        return Ok(H1ParseStatus::H2PriorKnowledge);
-    }
-    if buf.len() < H2_PREFACE.len() && H2_PREFACE.starts_with(buf) {
-        return Ok(H1ParseStatus::NeedMore);
+    if prefix_skip == 0 {
+        if work.starts_with(H2_PREFACE) {
+            return Ok(H1ParseStatus::H2PriorKnowledge);
+        }
+        if work.len() < H2_PREFACE.len() && H2_PREFACE.starts_with(work) {
+            return Ok(H1ParseStatus::NeedMore);
+        }
     }
 
     // Find end of request line (`CRLF`); reject bare LF before first CRLF.
-    let Some(req_line_end) = find_crlf(buf) else {
-        if buf.contains(&b'\n') {
+    let Some(req_line_end) = find_crlf(work) else {
+        if work.contains(&b'\n') {
             return Err(H1Error::MalformedRequestLine);
         }
-        if buf.len() > limits.max_request_line_bytes {
+        if work.len() > limits.max_request_line_bytes {
             return Err(H1Error::UriTooLong);
         }
         return Ok(H1ParseStatus::NeedMore);
@@ -153,7 +167,7 @@ pub fn parse_request_head<'a, const N: usize>(
     if req_line_end > limits.max_request_line_bytes {
         return Err(H1Error::UriTooLong);
     }
-    let req_line = buf.get(..req_line_end).unwrap_or(&[]);
+    let req_line = work.get(..req_line_end).unwrap_or(&[]);
 
     // Parse `METHOD SP request-target SP HTTP/1.(0|1)`.
     // Note: `Method::parse`, `Uri::parse_http_target`, and `parse_h1_version` strictly forbid `\r` and `\n`.
@@ -162,9 +176,10 @@ pub fn parse_request_head<'a, const N: usize>(
     // Parse header lines until empty line `\r\n`.
     let mut headers = Headers::<N>::new();
     let header_start = req_line_end + 2;
-    let Some(head_len) = parse_headers_block(buf, header_start, limits, &mut headers)? else {
+    let Some(rel_head_len) = parse_headers_block(work, header_start, limits, &mut headers)? else {
         return Ok(H1ParseStatus::NeedMore);
     };
+    let head_len = prefix_skip + rel_head_len;
 
     // Validate `Host` header (RFC 9112 §3.2).
     let host = validate_request_host(version, target, target_form, &headers)?;
@@ -172,8 +187,8 @@ pub fn parse_request_head<'a, const N: usize>(
     // Validate body framing (RFC 9112 §6.3 anti-smuggling).
     let framing = determine_request_framing(version, &headers, limits)?;
 
-    // Validate `Expect` header (RFC 9110 §10.1.1).
-    let expect_continue = validate_expect(&headers)?;
+    // Validate `Expect` header (RFC 9110 §10.1.1: servers MUST ignore Expect from HTTP/1.0).
+    let expect_continue = version == Version::Http11 && validate_expect(&headers)?;
 
     // Connection persistence & `Upgrade: h2c` detection.
     let (keep_alive, h2c_upgrade) = inspect_connection_and_upgrade(version, &headers);
@@ -213,6 +228,9 @@ pub fn parse_response_head<'a, const N: usize>(
         }
         return Ok(H1ParseStatus::NeedMore);
     };
+    if line_end > limits.max_request_line_bytes {
+        return Err(H1Error::MalformedStatusLine);
+    }
     let line = buf.get(..line_end).unwrap_or(&[]);
     let (version, status, reason) = parse_status_line(line)?;
 
@@ -231,7 +249,9 @@ pub fn parse_response_head<'a, const N: usize>(
             reason,
             headers,
             framing,
-            keep_alive: keep_alive && framing != BodyFraming::CloseDelimited,
+            keep_alive: keep_alive
+                && status != StatusCode::SWITCHING_PROTOCOLS
+                && !matches!(framing, BodyFraming::CloseDelimited | BodyFraming::Tunnel),
         },
         head_len,
     })
@@ -239,8 +259,8 @@ pub fn parse_response_head<'a, const N: usize>(
 
 /// Decodes the base64url `HTTP2-Settings` header payload (RFC 9113 §3.2.1) into `out`.
 /// Payload length must be a non-empty multiple of 6 bytes (one or more 6-byte H2 settings).
-pub fn decode_http2_settings_header(
-    headers: &Headers<'_>,
+pub fn decode_http2_settings_header<const N: usize>(
+    headers: &Headers<'_, N>,
     out: &mut ByteBuf<'_>,
 ) -> Result<usize, H1Error> {
     if headers.count_known(WellKnownHeader::Http2Settings) != 1 {
@@ -252,7 +272,7 @@ pub fn decode_http2_settings_header(
     let n = URL_SAFE_NO_PAD
         .decode(val.as_bytes(), out)
         .map_err(|_| H1Error::InvalidH2cUpgrade)?;
-    if !n.is_multiple_of(6) {
+    if n == 0 || !n.is_multiple_of(6) {
         return Err(H1Error::InvalidH2cUpgrade);
     }
     Ok(n)
@@ -304,6 +324,18 @@ fn encode_response_head_inner<const N: usize>(
     date_header: Option<&[u8; 29]>,
     out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
+    // Reject framing/hop-by-hop headers in caller-provided headers so the encoder owns framing.
+    if headers.as_slice().iter().any(|h| {
+        h.name
+            .as_known()
+            .is_some_and(WellKnownHeader::is_transport_managed)
+    }) {
+        return Err(CapError);
+    }
+    if chunked && version == Version::Http10 {
+        return Err(CapError);
+    }
+
     let ver_bytes = match version {
         Version::Http10 => b"HTTP/1.0 ",
         Version::Http11 | Version::Http2 => b"HTTP/1.1 ",
@@ -324,29 +356,24 @@ fn encode_response_head_inner<const N: usize>(
         let _ = out.put_slice(b"\r\n")?;
     }
 
+    let mut effective_keep_alive = keep_alive;
     if !status.forbids_body() {
-        if chunked && version == Version::Http11 {
-            if headers
-                .get_known(WellKnownHeader::TransferEncoding)
-                .is_none()
-            {
-                let _ = out.put_slice(b"transfer-encoding: chunked\r\n")?;
-            }
-        } else if let Some(len) = body_len
-            && headers.get_known(WellKnownHeader::ContentLength).is_none()
-        {
+        if chunked {
+            let _ = out.put_slice(b"transfer-encoding: chunked\r\n")?;
+        } else if let Some(len) = body_len {
             let _ = out.put_slice(b"content-length: ")?;
             put_u64(out, len)?;
             let _ = out.put_slice(b"\r\n")?;
+        } else {
+            // Close-delimited body cannot be kept alive.
+            effective_keep_alive = false;
         }
     }
 
-    if headers.get_known(WellKnownHeader::Connection).is_none() {
-        if version == Version::Http11 && !keep_alive {
-            let _ = out.put_slice(b"connection: close\r\n")?;
-        } else if version == Version::Http10 && keep_alive {
-            let _ = out.put_slice(b"connection: keep-alive\r\n")?;
-        }
+    if version != Version::Http10 && !effective_keep_alive {
+        let _ = out.put_slice(b"connection: close\r\n")?;
+    } else if version == Version::Http10 && effective_keep_alive {
+        let _ = out.put_slice(b"connection: keep-alive\r\n")?;
     }
 
     let _ = out.put_slice(b"\r\n")?;
@@ -354,6 +381,7 @@ fn encode_response_head_inner<const N: usize>(
 }
 
 /// Encodes an HTTP/1.x request head (`METHOD target HTTP/1.x\r\n` + headers + `\r\n`).
+/// Validates `target` and `host` to prevent CRLF injection / request splitting.
 pub fn encode_request_head<const N: usize>(
     method: Method<'_>,
     target: &str,
@@ -380,6 +408,29 @@ fn encode_request_head_inner<const N: usize>(
     body_len: Option<u64>,
     out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
+    // Reject HTTP/2 version on H1 encoder, invalid targets, and CRLF injection in target/host.
+    if version == Version::Http2
+        || target.is_empty()
+        || !target.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return Err(CapError);
+    }
+    if headers.as_slice().iter().any(|h| {
+        matches!(
+            h.name.as_known(),
+            Some(WellKnownHeader::ContentLength | WellKnownHeader::TransferEncoding)
+        )
+    }) {
+        return Err(CapError);
+    }
+    if let Some(h) = host {
+        if Authority::parse_http_host(h).is_err() {
+            return Err(CapError);
+        }
+    } else if version == Version::Http11 && headers.get_known(WellKnownHeader::Host).is_none() {
+        return Err(CapError);
+    }
+
     let _ = out.put_slice(method.as_str().as_bytes())?;
     out.put_u8(b' ')?;
     let _ = out.put_slice(target.as_bytes())?;
@@ -397,9 +448,7 @@ fn encode_request_head_inner<const N: usize>(
 
     headers.write_h1_into(out)?;
 
-    if let Some(len) = body_len
-        && headers.get_known(WellKnownHeader::ContentLength).is_none()
-    {
+    if let Some(len) = body_len {
         let _ = out.put_slice(b"content-length: ")?;
         put_u64(out, len)?;
         let _ = out.put_slice(b"\r\n")?;
@@ -429,6 +478,10 @@ pub struct ChunkedDecoder {
     total_decoded: u64,
     max_body_bytes: u64,
     max_line_bytes: usize,
+    overhead_bytes: usize,
+    max_overhead_bytes: usize,
+    trailer_count: usize,
+    max_trailers: usize,
 }
 
 /// Outcome of one [`ChunkedDecoder::decode`] step.
@@ -440,6 +493,8 @@ pub enum ChunkStep {
     Done { consumed: usize },
     /// Need more input bytes before advancing.
     NeedMore,
+    /// Output buffer `out` is full; drain `out` and call again without consuming more input.
+    OutputFull,
 }
 
 impl ChunkedDecoder {
@@ -451,6 +506,10 @@ impl ChunkedDecoder {
             total_decoded: 0,
             max_body_bytes,
             max_line_bytes: 4096,
+            overhead_bytes: 0,
+            max_overhead_bytes: 16 * 1024,
+            trailer_count: 0,
+            max_trailers: 64,
         }
     }
 
@@ -487,8 +546,18 @@ impl ChunkedDecoder {
                             ChunkStep::NeedMore
                         });
                     };
+                    if crlf > self.max_line_bytes {
+                        return Err(H1Error::InvalidChunkedEncoding);
+                    }
                     let line = rem.get(..crlf).unwrap_or(&[]);
                     let chunk_size = parse_chunk_size_line(line)?;
+                    // Bound total chunk-extension overhead across the stream (CVE-2023-39326).
+                    if let Some(semi) = line.iter().position(|&b| b == b';') {
+                        self.overhead_bytes = self.overhead_bytes.saturating_add(line.len() - semi);
+                        if self.overhead_bytes > self.max_overhead_bytes {
+                            return Err(H1Error::InvalidChunkedEncoding);
+                        }
+                    }
                     consumed += crlf + 2;
                     if chunk_size == 0 {
                         self.state = ChunkState::Trailers;
@@ -513,11 +582,11 @@ impl ChunkedDecoder {
                     }
                     let cap = out.remaining();
                     if cap == 0 {
-                        return if consumed > 0 || written > 0 {
-                            Ok(ChunkStep::Progress { consumed, written })
+                        return Ok(if consumed > 0 || written > 0 {
+                            ChunkStep::Progress { consumed, written }
                         } else {
-                            Err(H1Error::Capacity)
-                        };
+                            ChunkStep::OutputFull
+                        });
                     }
                     let take = usize::try_from(left)
                         .unwrap_or(usize::MAX)
@@ -560,10 +629,20 @@ impl ChunkedDecoder {
                             ChunkStep::NeedMore
                         });
                     };
+                    if crlf > self.max_line_bytes {
+                        return Err(H1Error::InvalidChunkedEncoding);
+                    }
                     if crlf == 0 {
                         consumed += 2;
                         self.state = ChunkState::Done;
                         return Ok(ChunkStep::Done { consumed });
+                    }
+                    self.trailer_count += 1;
+                    self.overhead_bytes = self.overhead_bytes.saturating_add(crlf + 2);
+                    if self.trailer_count > self.max_trailers
+                        || self.overhead_bytes > self.max_overhead_bytes
+                    {
+                        return Err(H1Error::InvalidChunkedEncoding);
                     }
                     // Validate trailer header syntax (`name: value`) even when discarded.
                     let line = rem.get(..crlf).unwrap_or(&[]);
@@ -593,10 +672,20 @@ pub fn encode_chunk(data: &[u8], out: &mut ByteBuf<'_>) -> Result<(), CapError> 
 }
 
 /// Encodes the terminal HTTP/1.1 chunk (`0\r\n` + optional trailers + `\r\n`).
-pub fn encode_chunk_end(
-    trailers: Option<&Headers<'_>>,
+pub fn encode_chunk_end<const N: usize>(
+    trailers: Option<&Headers<'_, N>>,
     out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
+    if let Some(t) = trailers
+        && t.as_slice().iter().any(|h| {
+            h.name.as_known().is_some_and(|k| {
+                k.is_transport_managed()
+                    || matches!(k, WellKnownHeader::Host | WellKnownHeader::Authorization)
+            })
+        })
+    {
+        return Err(CapError);
+    }
     let saved = out.len();
     if out.put_slice(b"0\r\n").is_err() {
         out.truncate(saved);
@@ -784,16 +873,24 @@ fn validate_request_host<'a, const N: usize>(
         .get_known(WellKnownHeader::Host)
         .and_then(HeaderValue::as_str)
         .ok_or(H1Error::InvalidHost)?;
-    let auth = Authority::parse(raw_host).map_err(|_| H1Error::InvalidHost)?;
-    if auth.userinfo().is_some() {
-        return Err(H1Error::InvalidHost);
-    }
+    let auth = Authority::parse_http_host(raw_host).map_err(|_| H1Error::InvalidHost)?;
     if target_form == UriForm::Absolute
         && let Some(t_auth) = target.authority()
-        && (!t_auth.host_str().eq_ignore_ascii_case(auth.host_str())
-            || t_auth.port() != auth.port())
     {
-        return Err(H1Error::HostTargetMismatch);
+        let default_port = target.scheme().and_then(|s| {
+            if s.eq_ignore_ascii_case("http") {
+                Some(80u16)
+            } else if s.eq_ignore_ascii_case("https") {
+                Some(443u16)
+            } else {
+                None
+            }
+        });
+        if !t_auth.host_str().eq_ignore_ascii_case(auth.host_str())
+            || t_auth.port().or(default_port) != auth.port().or(default_port)
+        {
+            return Err(H1Error::HostTargetMismatch);
+        }
     }
     Ok(Some(auth))
 }
@@ -836,6 +933,9 @@ fn determine_response_framing<const N: usize>(
     headers: &Headers<'_, N>,
     limits: &HttpLimits,
 ) -> Result<BodyFraming, H1Error> {
+    if request_method == Method::Connect && status.is_success() {
+        return Ok(BodyFraming::Tunnel);
+    }
     if request_method == Method::Head || status.forbids_body() {
         return Ok(BodyFraming::None);
     }
@@ -971,34 +1071,113 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<u64, H1Error> {
     if line.is_empty() {
         return Err(H1Error::InvalidChunkedEncoding);
     }
-    let hex_part = match line.iter().position(|&b| b == b';') {
-        Some(semi) => {
-            // Validate chunk-ext bytes (no CTLs).
-            let ext = line.get(semi + 1..).unwrap_or(&[]);
-            if ext.iter().any(|&b| b < 0x20 && b != b'\t' || b == 0x7F) {
-                return Err(H1Error::InvalidChunkedEncoding);
-            }
-            trim_ascii_ws(line.get(..semi).unwrap_or(&[]))
-        }
-        None => line,
-    };
-    if hex_part.is_empty() || hex_part.len() > 16 {
-        return Err(H1Error::InvalidChunkedEncoding);
-    }
+    // RFC 9112 §7.1: chunk-size MUST start with a hex digit (no leading whitespace!).
+    let mut i = 0usize;
     let mut val = 0u64;
-    for &b in hex_part {
+    let mut digits = 0usize;
+    while let Some(&b) = line.get(i) {
         let d = match b {
             b'0'..=b'9' => u64::from(b - b'0'),
             b'a'..=b'f' => u64::from(b - b'a' + 10),
             b'A'..=b'F' => u64::from(b - b'A' + 10),
-            _ => return Err(H1Error::InvalidChunkedEncoding),
+            _ => break,
         };
+        digits += 1;
+        if digits > 16 {
+            return Err(H1Error::InvalidChunkedEncoding);
+        }
         val = val
             .checked_shl(4)
             .and_then(|v| v.checked_add(d))
             .ok_or(H1Error::InvalidChunkedEncoding)?;
+        i += 1;
+    }
+    if digits == 0 {
+        return Err(H1Error::InvalidChunkedEncoding);
+    }
+    // Validate optional chunk extensions (`*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`).
+    while let Some(&b) = line.get(i) {
+        if b == b' ' || b == b'\t' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i < line.len() {
+        if line.get(i) != Some(&b';') {
+            return Err(H1Error::InvalidChunkedEncoding);
+        }
+        validate_chunk_extensions(line.get(i..).unwrap_or(&[]))?;
     }
     Ok(val)
+}
+
+fn validate_chunk_extensions(mut rem: &[u8]) -> Result<(), H1Error> {
+    while !rem.is_empty() {
+        rem = rem
+            .strip_prefix(b";")
+            .ok_or(H1Error::InvalidChunkedEncoding)?;
+        rem = strip_leading_bws(rem);
+        let name_len = rem
+            .iter()
+            .take_while(|&&b| crate::types::is_tchar(b))
+            .count();
+        if name_len == 0 {
+            return Err(H1Error::InvalidChunkedEncoding);
+        }
+        rem = strip_leading_bws(rem.get(name_len..).unwrap_or(&[]));
+        if let Some(after_eq) = rem.strip_prefix(b"=") {
+            rem = strip_leading_bws(after_eq);
+            if let Some(mut q) = rem.strip_prefix(b"\"") {
+                let mut closed = false;
+                while let Some((&b, tail)) = q.split_first() {
+                    if b == b'\\' {
+                        let Some((&esc, tail2)) = tail.split_first() else {
+                            return Err(H1Error::InvalidChunkedEncoding);
+                        };
+                        if !(esc == b'\t' || (esc >= 0x20 && esc != 0x7F)) {
+                            return Err(H1Error::InvalidChunkedEncoding);
+                        }
+                        q = tail2;
+                    } else if b == b'"' {
+                        q = tail;
+                        closed = true;
+                        break;
+                    } else if b == b'\t' || (b >= 0x20 && b != 0x7F) {
+                        q = tail;
+                    } else {
+                        return Err(H1Error::InvalidChunkedEncoding);
+                    }
+                }
+                if !closed {
+                    return Err(H1Error::InvalidChunkedEncoding);
+                }
+                rem = strip_leading_bws(q);
+            } else {
+                let vlen = rem
+                    .iter()
+                    .take_while(|&&b| crate::types::is_tchar(b))
+                    .count();
+                if vlen == 0 {
+                    return Err(H1Error::InvalidChunkedEncoding);
+                }
+                rem = strip_leading_bws(rem.get(vlen..).unwrap_or(&[]));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+const fn strip_leading_bws(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first == b' ' || first == b'\t' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 #[allow(clippy::indexing_slicing)]

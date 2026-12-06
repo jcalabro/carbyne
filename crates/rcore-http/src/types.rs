@@ -24,7 +24,7 @@ impl Version {
         match self {
             Self::Http10 => "HTTP/1.0",
             Self::Http11 => "HTTP/1.1",
-            Self::Http2 => "HTTP/2.0",
+            Self::Http2 => "HTTP/2",
         }
     }
 
@@ -32,6 +32,18 @@ impl Version {
     #[inline]
     pub const fn as_bytes(self) -> &'static [u8] {
         self.as_str().as_bytes()
+    }
+}
+
+/// Validated non-standard HTTP method token (`tchar+`, cannot be forged unvalidated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExtensionMethod<'a>(&'a str);
+
+impl<'a> ExtensionMethod<'a> {
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'a str {
+        self.0
     }
 }
 
@@ -47,7 +59,7 @@ pub enum Method<'a> {
     Options,
     Trace,
     Patch,
-    Extension(&'a str),
+    Extension(ExtensionMethod<'a>),
 }
 
 impl<'a> Method<'a> {
@@ -71,7 +83,7 @@ impl<'a> Method<'a> {
                     return Err(HeaderError::InvalidMethod);
                 }
                 let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidMethod)?;
-                Ok(Self::Extension(s))
+                Ok(Self::Extension(ExtensionMethod(s)))
             }
         }
     }
@@ -89,7 +101,7 @@ impl<'a> Method<'a> {
             Self::Options => "OPTIONS",
             Self::Trace => "TRACE",
             Self::Patch => "PATCH",
-            Self::Extension(s) => s,
+            Self::Extension(s) => s.as_str(),
         }
     }
 
@@ -316,6 +328,7 @@ pub enum HeaderError {
     InvalidName,
     InvalidValue,
     UppercaseInHttp2,
+    ServerManaged,
     Capacity,
 }
 
@@ -545,13 +558,41 @@ impl WellKnownHeader {
             _ => None,
         }
     }
+    /// Returns `true` for framing or hop-by-hop headers owned by the HTTP transport layer.
+    #[must_use]
+    #[inline]
+    pub const fn is_transport_managed(self) -> bool {
+        matches!(
+            self,
+            Self::ContentLength
+                | Self::TransferEncoding
+                | Self::Connection
+                | Self::KeepAlive
+                | Self::ProxyConnection
+                | Self::Upgrade
+                | Self::Te
+                | Self::Trailer
+        )
+    }
+}
+
+/// Validated custom HTTP header name (`tchar+`, guaranteed not to collide with [`WellKnownHeader`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CustomHeaderName<'a>(&'a str);
+
+impl<'a> CustomHeaderName<'a> {
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
 }
 
 /// Validated HTTP header field name (zero-copy; compares ASCII case-insensitively).
 #[derive(Debug, Clone, Copy)]
 pub enum HeaderName<'a> {
     Known(WellKnownHeader),
-    Custom(&'a str),
+    Custom(CustomHeaderName<'a>),
 }
 
 impl<'a> HeaderName<'a> {
@@ -573,7 +614,7 @@ impl<'a> HeaderName<'a> {
             return Err(HeaderError::InvalidName);
         }
         let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidName)?;
-        Ok(Self::Custom(s))
+        Ok(Self::Custom(CustomHeaderName(s)))
     }
 
     /// Parses a validated HTTP/2 regular header name (strictly lowercase `tchar+`, RFC 9113 §8.2.1).
@@ -593,7 +634,7 @@ impl<'a> HeaderName<'a> {
             return Ok(Self::Known(known));
         }
         let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidName)?;
-        Ok(Self::Custom(s))
+        Ok(Self::Custom(CustomHeaderName(s)))
     }
 
     #[must_use]
@@ -607,7 +648,7 @@ impl<'a> HeaderName<'a> {
     pub const fn as_str(&self) -> &'a str {
         match self {
             Self::Known(k) => k.as_str(),
-            Self::Custom(s) => s,
+            Self::Custom(s) => s.as_str(),
         }
     }
 
@@ -632,7 +673,7 @@ impl PartialEq for HeaderName<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Known(a), Self::Known(b)) => a == b,
-            (Self::Custom(a), Self::Custom(b)) => a.eq_ignore_ascii_case(b),
+            (Self::Custom(a), Self::Custom(b)) => a.as_str().eq_ignore_ascii_case(b.as_str()),
             _ => false,
         }
     }

@@ -54,7 +54,7 @@ impl<'a> ETag<'a> {
     }
 }
 
-/// Checks if `header_val` (comma-separated entity-tags or `*`) matches `current`.
+/// Checks if `header_val` (quote-aware comma-separated entity-tags or `*`) matches `current`.
 #[must_use]
 pub fn etag_list_matches(header_val: &str, current: Option<ETag<'_>>, strong: bool) -> bool {
     let trimmed = header_val.trim_matches(|c| c == ' ' || c == '\t');
@@ -64,7 +64,31 @@ pub fn etag_list_matches(header_val: &str, current: Option<ETag<'_>>, strong: bo
     let Some(cur) = current else {
         return false;
     };
-    for part in trimmed.split(',') {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while bytes
+            .get(i)
+            .is_some_and(|&b| b == b' ' || b == b'\t' || b == b',')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+            } else if b == b',' && !in_quotes {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        let part = trimmed.get(start..i).unwrap_or("");
         if let Some(cand) = ETag::parse(part) {
             let hit = if strong {
                 cand.strong_eq(cur)
@@ -103,12 +127,19 @@ pub fn evaluate_preconditions<const N: usize>(
     last_modified: Option<UnixTimestamp>,
     now: UnixTimestamp,
 ) -> PreconditionResult {
-    // Step 1: If-Match (strong comparison)
-    if let Some(im) = headers
-        .get_known(WellKnownHeader::IfMatch)
-        .and_then(crate::types::HeaderValue::as_str)
-    {
-        if !etag_list_matches(im, etag, true) {
+    // Step 1: If-Match (strong comparison across all If-Match header lines; fail closed on non-UTF-8)
+    let mut saw_if_match = false;
+    let mut if_match_ok = false;
+    for val in headers.iter_known(WellKnownHeader::IfMatch) {
+        saw_if_match = true;
+        if let Some(s) = val.as_str()
+            && etag_list_matches(s, etag, true)
+        {
+            if_match_ok = true;
+        }
+    }
+    if saw_if_match {
+        if !if_match_ok {
             return PreconditionResult::PreconditionFailed;
         }
     } else if let Some(ius) = headers.get_known(WellKnownHeader::IfUnmodifiedSince) {
@@ -122,12 +153,19 @@ pub fn evaluate_preconditions<const N: usize>(
         }
     }
 
-    // Step 3: If-None-Match (weak comparison)
-    if let Some(inm) = headers
-        .get_known(WellKnownHeader::IfNoneMatch)
-        .and_then(crate::types::HeaderValue::as_str)
-    {
-        if etag_list_matches(inm, etag, false) {
+    // Step 3: If-None-Match (weak comparison across all If-None-Match header lines)
+    let mut saw_if_none_match = false;
+    let mut if_none_match_hit = false;
+    for val in headers.iter_known(WellKnownHeader::IfNoneMatch) {
+        saw_if_none_match = true;
+        if let Some(s) = val.as_str()
+            && etag_list_matches(s, etag, false)
+        {
+            if_none_match_hit = true;
+        }
+    }
+    if saw_if_none_match {
+        if if_none_match_hit {
             return if matches!(method, Method::Get | Method::Head) {
                 PreconditionResult::NotModified
             } else {
@@ -140,9 +178,10 @@ pub fn evaluate_preconditions<const N: usize>(
             last_modified,
             parse_http_date_with_pivot(ims.as_bytes(), now),
         )
+        && cond_ts.secs() <= now.secs()
         && lm.secs() <= cond_ts.secs()
     {
-        // Step 4: If-Modified-Since (only on GET/HEAD when If-None-Match is absent)
+        // Step 4: If-Modified-Since (only on GET/HEAD when If-None-Match is absent; ignore future dates)
         return PreconditionResult::NotModified;
     }
 
@@ -235,17 +274,25 @@ pub enum RangeOutcome {
 #[must_use]
 pub fn parse_byte_ranges(header_val: &[u8], total_len: u64) -> RangeOutcome {
     let trimmed = trim_ascii_ws(header_val);
-    let Some(spec) = trimmed.strip_prefix(b"bytes=") else {
+    let Some(prefix) = trimmed.get(..6) else {
         return RangeOutcome::Ignore;
     };
+    if !prefix.eq_ignore_ascii_case(b"bytes=") {
+        return RangeOutcome::Ignore;
+    }
+    let spec = trimmed.get(6..).unwrap_or(&[]);
     if spec.is_empty() {
         return RangeOutcome::Ignore;
     }
     let mut out: InlineVec<ByteRange, 16> = InlineVec::new();
     let mut any_valid_spec = false;
+    let mut total_range_bytes = 0u64;
 
     for part in spec.split(|&b| b == b',') {
         let p = trim_ascii_ws(part);
+        if p.is_empty() {
+            continue;
+        }
         let Some(dash) = p.iter().position(|&b| b == b'-') else {
             return RangeOutcome::Ignore;
         };
@@ -301,11 +348,12 @@ pub fn parse_byte_ranges(header_val: &[u8], total_len: u64) -> RangeOutcome {
             }
         };
 
-        if let Some(r) = resolved
-            && out.try_push(r).is_err()
-        {
-            // Too many ranges -> ignore Range header to defend against range-amplification DoS.
-            return RangeOutcome::Ignore;
+        if let Some(r) = resolved {
+            total_range_bytes = total_range_bytes.saturating_add(r.len());
+            // Defend against overlapping range-amplification DoS (RFC 9110 §14.2).
+            if total_range_bytes > total_len || out.try_push(r).is_err() {
+                return RangeOutcome::Ignore;
+            }
         }
     }
 
@@ -425,27 +473,39 @@ impl<'a> SetCookie<'a> {
     }
 
     fn format_inner(self, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
+        if self.name.is_empty() || !self.name.bytes().all(crate::types::is_tchar) {
+            return Err(CapError);
+        }
+        if !is_valid_cookie_value(self.value.as_bytes()) {
+            return Err(CapError);
+        }
         let _ = out.put_slice(self.name.as_bytes())?;
         out.put_u8(b'=')?;
         let _ = out.put_slice(self.value.as_bytes())?;
         if let Some(p) = self.path {
+            if !is_valid_cookie_attr(p.as_bytes()) {
+                return Err(CapError);
+            }
             let _ = out.put_slice(b"; Path=")?;
             let _ = out.put_slice(p.as_bytes())?;
         }
         if let Some(d) = self.domain {
+            if !is_valid_cookie_attr(d.as_bytes()) {
+                return Err(CapError);
+            }
             let _ = out.put_slice(b"; Domain=")?;
             let _ = out.put_slice(d.as_bytes())?;
         }
         if let Some(age) = self.max_age {
             let _ = out.put_slice(b"; Max-Age=")?;
-            if age < 0 {
-                out.put_u8(b'-')?;
+            if age <= 0 {
+                out.put_u8(b'0')?;
+            } else {
+                put_u64(out, age.unsigned_abs())?;
             }
-            put_u64(out, age.unsigned_abs())?;
         }
-        if let Some(exp) = self.expires
-            && let Some(fmt) = format_http_date(exp)
-        {
+        if let Some(exp) = self.expires {
+            let fmt = format_http_date(exp).ok_or(CapError)?;
             let _ = out.put_slice(b"; Expires=")?;
             let _ = out.put_slice(&fmt)?;
         }
@@ -466,6 +526,30 @@ impl<'a> SetCookie<'a> {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn is_valid_cookie_value(bytes: &[u8]) -> bool {
+    let inner = if bytes.len() >= 2 && bytes.first() == Some(&b'"') && bytes.last() == Some(&b'"') {
+        bytes.get(1..bytes.len() - 1).unwrap_or(&[])
+    } else {
+        bytes
+    };
+    inner.iter().all(|&b| {
+        b == 0x21
+            || (0x23..=0x2B).contains(&b)
+            || (0x2D..=0x3A).contains(&b)
+            || (0x3C..=0x5B).contains(&b)
+            || (0x5D..=0x7E).contains(&b)
+    })
+}
+
+#[inline]
+fn is_valid_cookie_attr(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| (0x20..=0x7E).contains(&b) && b != b';')
 }
 
 // =============================================================================
@@ -698,11 +782,17 @@ impl SseEvent<'_> {
 
     fn write_inner(&self, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
         if let Some(ev) = self.event {
+            if ev.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(CapError);
+            }
             let _ = out.put_slice(b"event: ")?;
             let _ = out.put_slice(ev.as_bytes())?;
             out.put_u8(b'\n')?;
         }
         if let Some(id) = self.id {
+            if id.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(CapError);
+            }
             let _ = out.put_slice(b"id: ")?;
             let _ = out.put_slice(id.as_bytes())?;
             out.put_u8(b'\n')?;
@@ -712,12 +802,29 @@ impl SseEvent<'_> {
             put_u64(out, retry)?;
             out.put_u8(b'\n')?;
         }
-        for line in self.data.split('\n') {
-            let clean = line.strip_suffix('\r').unwrap_or(line);
-            let _ = out.put_slice(b"data: ")?;
-            let _ = out.put_slice(clean.as_bytes())?;
-            out.put_u8(b'\n')?;
+        // Split `data` on CRLF, CR, and LF per WHATWG SSE specification to prevent field injection.
+        let bytes = self.data.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes.get(i).copied().unwrap_or(0);
+            if b == b'\r' || b == b'\n' {
+                let _ = out.put_slice(b"data: ")?;
+                let _ = out.put_slice(bytes.get(start..i).unwrap_or(&[]))?;
+                out.put_u8(b'\n')?;
+                if b == b'\r' && bytes.get(i + 1).copied() == Some(b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            } else {
+                i += 1;
+            }
         }
+        let _ = out.put_slice(b"data: ")?;
+        let _ = out.put_slice(bytes.get(start..).unwrap_or(&[]))?;
+        out.put_u8(b'\n')?;
         out.put_u8(b'\n')
     }
 }
