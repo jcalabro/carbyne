@@ -6,7 +6,7 @@
 use core::fmt;
 use core::mem::MaybeUninit;
 
-use rcore_bytes::ByteBuf;
+use rcore_bytes::{BitWriter, ByteBuf};
 use rcore_collections::CapError;
 
 use crate::hpack_table::{
@@ -172,35 +172,21 @@ fn huffman_encoded_len(src: &[u8]) -> Option<usize> {
 /// Huffman-encodes `src` into `out`, padding any trailing partial octet with `1` bits (EOS prefix).
 ///
 /// Returns the number of bytes written. Atomic: on [`CapError`], `out` is left unmodified.
-#[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
+#[allow(clippy::indexing_slicing)]
 pub fn huffman_encode(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError> {
     let encoded_len = huffman_encoded_len(src).ok_or(CapError)?;
     if out.remaining() < encoded_len {
         return Err(CapError);
     }
 
-    let mut acc: u64 = 0;
-    let mut nbits: u32 = 0;
-
+    let mut bw = BitWriter::new_msb(out);
     for &b in src {
         // `b` is `u8` (`0..=255`), always in bounds of `HUFFMAN_TABLE` (`257` entries).
         let (code, bits) = HUFFMAN_TABLE[usize::from(b)];
-        let blen = u32::from(bits);
-        acc = (acc << blen) | u64::from(code);
-        nbits += blen;
-        while nbits >= 8 {
-            nbits -= 8;
-            out.put_u8(((acc >> nbits) & 0xff) as u8)?;
-        }
+        bw.write_bits(u64::from(code), u32::from(bits))
+            .map_err(|_| CapError)?;
     }
-
-    if nbits > 0 {
-        let pad = 8 - nbits;
-        let last = (((acc << pad) | ((1u64 << pad) - 1)) & 0xff) as u8;
-        out.put_u8(last)?;
-    }
-
-    Ok(encoded_len)
+    bw.finish_one_padded().map_err(|_| CapError)
 }
 
 /// Decodes an RFC 7541 Huffman-encoded byte slice into `out` via the 4-bit nibble DFA.

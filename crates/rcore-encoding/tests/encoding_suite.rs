@@ -7,21 +7,29 @@ use core::mem::MaybeUninit;
 use rcore_alloc::{Align, Arena, MemoryMap};
 use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_collections::{CapError, InlineVec};
+use rcore_encoding::base32::{self, Base32Error};
+use rcore_encoding::base58::{self, Base58Error};
+use rcore_encoding::base62::{self, Base62Error};
 use rcore_encoding::base64::{self, Base64Config, Base64Error};
+use rcore_encoding::cbor::{self, CborErrorKind, CborOptions, CborReader, CborValue, CborWriter};
+use rcore_encoding::csv::{self, CsvConfig, CsvErrorKind, CsvReader, CsvWriter};
 use rcore_encoding::hex::{self, HexDecodeError};
 use rcore_encoding::json::{
     DEFAULT_MAX_DEPTH, DuplicateKeyPolicy, JsonErrorKind, JsonNumber, JsonRawStr, JsonReader,
     JsonValue, JsonWriter, MAX_ALLOWED_DEPTH, from_bytes, from_bytes_with_max_depth,
     parse_value_in, parse_value_in_with_policy, to_byte_buf,
 };
-use rcore_encoding::json_struct;
 use rcore_encoding::percent::{self, EncodeSet, PercentDecodeError};
+use rcore_encoding::toml::{self, TomlDatetime, TomlErrorKind, TomlReader, TomlValue};
 use rcore_encoding::varint::{
     VarintError, decode_prefix_varint, decode_sleb128, decode_sleb128_i32, decode_uleb128,
     decode_uleb128_u32, encode_prefix_varint, encode_sleb128, encode_uleb128, zigzag_decode_i32,
     zigzag_decode_i64, zigzag_encode_i32, zigzag_encode_i64,
 };
+use rcore_encoding::yaml::{self, YamlErrorKind, YamlEvent, YamlLimits, YamlReader, YamlValue};
+use rcore_encoding::{cbor_struct, csv_row, json_struct, toml_struct, yaml_struct};
 use rcore_sys::ProcessArgs;
+use rcore_time::civil::{Date, DateTime, TimeOfDay, UtcOffset};
 
 rcore_sys::entry!(main);
 
@@ -1333,14 +1341,1067 @@ fn test_differential_and_properties(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct CsvTrade {
+    id: u64,
+    symbol: InlineStr<16>,
+    price: f64,
+    active: bool,
+    note: Option<InlineStr<32>>,
+}
+
+csv_row!(CsvTrade {
+    id: u64,
+    symbol: InlineStr<16>,
+    price: f64,
+    active: bool,
+    note: Option<InlineStr<32>>,
+});
+
+#[derive(Debug, Clone, PartialEq)]
+struct CborPacket {
+    id: u64,
+    delta: i64,
+    name: InlineStr<32>,
+    ratio: f64,
+    flag: bool,
+    opt: Option<u32>,
+}
+
+cbor_struct!(CborPacket {
+    id: u64,
+    delta: i64,
+    name: InlineStr<32> => "n",
+    ratio: f64,
+    flag: bool,
+    opt: Option<u32>,
+});
+
+#[derive(Debug, Clone, PartialEq)]
+struct TomlSub {
+    port: u32,
+    tls: bool,
+}
+
+toml_struct!(TomlSub {
+    port: u32,
+    tls: bool,
+});
+
+#[derive(Debug, Clone, PartialEq)]
+struct TomlCfg {
+    title: InlineStr<32>,
+    workers: u64,
+    ratio: f64,
+    enabled: bool,
+    server: TomlSub,
+    note: Option<InlineStr<32>>,
+}
+
+toml_struct!(TomlCfg {
+    title: InlineStr<32>,
+    workers: u64,
+    ratio: f64,
+    enabled: bool,
+    server: TomlSub,
+    note: Option<InlineStr<32>>,
+});
+
+#[derive(Debug, Clone, PartialEq)]
+struct YamlSub {
+    host: InlineStr<32>,
+    port: u32,
+}
+
+yaml_struct!(YamlSub {
+    host: InlineStr<32>,
+    port: u32,
+});
+
+#[derive(Debug, Clone, PartialEq)]
+struct YamlCfg {
+    service: InlineStr<32>,
+    replicas: u64,
+    ratio: f64,
+    debug: bool,
+    endpoint: YamlSub,
+    tag: Option<InlineStr<16>>,
+}
+
+yaml_struct!(YamlCfg {
+    service: InlineStr<32> => "svc",
+    replicas: u64,
+    ratio: f64,
+    debug: bool,
+    endpoint: YamlSub,
+    tag: Option<InlineStr<16>>,
+});
+
+fn test_base32_base58_base62() -> Result<(), i32> {
+    let mut raw1 = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut raw2 = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut enc = ByteBuf::from_uninit_slice(&mut raw1);
+    let mut dec = ByteBuf::from_uninit_slice(&mut raw2);
+
+    // 1. RFC 4648 §10 Base32 Standard & Base32Hex test vectors
+    let rfc_std: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"f", b"MY======"),
+        (b"fo", b"MZXQ===="),
+        (b"foo", b"MZXW6==="),
+        (b"foob", b"MZXW6YQ="),
+        (b"fooba", b"MZXW6YTB"),
+        (b"foobar", b"MZXW6YTBOI======"),
+    ];
+    let rfc_hex: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"f", b"CO======"),
+        (b"fo", b"CPNG===="),
+        (b"foo", b"CPNMU==="),
+        (b"foob", b"CPNMUOG="),
+        (b"fooba", b"CPNMUOJ1"),
+        (b"foobar", b"CPNMUOJ1E8======"),
+    ];
+    for (&(plain, exp_std), &(_, exp_hex)) in rfc_std.iter().zip(rfc_hex.iter()) {
+        for &(cfg, expected) in &[
+            (base32::RFC4648, Some(exp_std)),
+            (base32::RFC4648_NO_PAD, None),
+            (base32::RFC4648_HEX, Some(exp_hex)),
+            (base32::RFC4648_HEX_NO_PAD, None),
+            (base32::CROCKFORD, None),
+        ] {
+            enc.clear();
+            dec.clear();
+            let elen = cfg.encode(plain, &mut enc).map_err(|_| 1000)?;
+            check(cfg.encoded_len(plain.len()) == Some(elen), 1001)?;
+            check(cfg.decoded_len_upper_bound(elen) >= plain.len(), 1002)?;
+            if let Some(exp) = expected {
+                check(enc.as_bytes() == exp, 1003)?;
+            }
+            let dlen = cfg.decode(enc.as_bytes(), &mut dec).map_err(|_| 1004)?;
+            check(dlen == plain.len() && dec.as_bytes() == plain, 1005)?;
+        }
+    }
+
+    // Crockford normalization: case-insensitive, I/i/L/l -> 1, O/o -> 0, hyphens ignored
+    enc.clear();
+    let _ = base32::CROCKFORD
+        .encode(b"\x08\x42\x10\x84\x21", &mut enc)
+        .map_err(|_| 1006)?;
+    dec.clear();
+    let _ = base32::CROCKFORD
+        .decode(b"1010-1010", &mut dec)
+        .map_err(|_| 1007)?;
+    let mut dec2_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut dec2 = ByteBuf::from_uninit_slice(&mut dec2_raw);
+    let _ = base32::CROCKFORD
+        .decode(b"iOlO-Io1o", &mut dec2)
+        .map_err(|_| 1008)?;
+    check(dec.as_bytes() == dec2.as_bytes() && dec.len() == 5, 1009)?;
+    check(
+        base32::CROCKFORD.decode(b"MY======", &mut dec) == Err(Base32Error::InvalidPadding),
+        1010,
+    )?;
+
+    // Non-canonical trailing bits rejection (e.g. "MZ======" has trailing bit 1 set)
+    dec.clear();
+    check(
+        base32::RFC4648.decode(b"MZ======", &mut dec) == Err(Base32Error::NonCanonicalTrailingBits),
+        1011,
+    )?;
+    check(
+        base32::RFC4648_NO_PAD.decode(b"MZ", &mut dec)
+            == Err(Base32Error::NonCanonicalTrailingBits),
+        1012,
+    )?;
+    check(
+        base32::RFC4648.decode(b"MZXR====", &mut dec) == Err(Base32Error::NonCanonicalTrailingBits),
+        1013,
+    )?;
+    check(
+        base32::RFC4648_NO_PAD.decode(b"A", &mut dec) == Err(Base32Error::InvalidLength),
+        1014,
+    )?;
+    check(
+        base32::RFC4648_NO_PAD.decode(b"AAA", &mut dec) == Err(Base32Error::InvalidLength),
+        1015,
+    )?;
+    check(
+        base32::RFC4648_NO_PAD.decode(b"AAAAAA", &mut dec) == Err(Base32Error::InvalidLength),
+        1016,
+    )?;
+    check(
+        base32::RFC4648.decode(b"MY===!===", &mut dec) == Err(Base32Error::InvalidLength),
+        1017,
+    )?;
+    check(
+        base32::RFC4648.decode(b"MZXW6!==", &mut dec) == Err(Base32Error::InvalidPadding),
+        1018,
+    )?;
+    check(
+        base32::RFC4648.decode(b"MZXW!===", &mut dec)
+            == Err(Base32Error::InvalidChar { offset: 4 }),
+        1019,
+    )?;
+
+    // 2. Base58 Bitcoin & Ripple official test vectors
+    let b58_btc: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"\x00", b"1"),
+        (b"\x00\x00\x00", b"111"),
+        (b"Hello World!", b"2NEpo7TZRRrLZSi2U"),
+        (
+            b"The quick brown fox jumps over the lazy dog.",
+            b"USm3fpXnKG5EUBx2ndxBDMPVciP5hGey2Jh4NDv6gmeo1LkMeiKrLJUUBk6Z",
+        ),
+        (b"\x00\x00\x28\x7f\xb4\xcd", b"11233QC4"),
+    ];
+    for &(plain, expected) in b58_btc {
+        enc.clear();
+        dec.clear();
+        let n = base58::BITCOIN.encode(plain, &mut enc).map_err(|_| 1020)?;
+        check(n == expected.len() && enc.as_bytes() == expected, 1021)?;
+        let d = base58::BITCOIN
+            .decode(enc.as_bytes(), &mut dec)
+            .map_err(|_| 1022)?;
+        check(d == plain.len() && dec.as_bytes() == plain, 1023)?;
+
+        // Ripple alphabet round-trip
+        enc.clear();
+        dec.clear();
+        let _ = base58::RIPPLE.encode(plain, &mut enc).map_err(|_| 1024)?;
+        let d2 = base58::RIPPLE
+            .decode(enc.as_bytes(), &mut dec)
+            .map_err(|_| 1025)?;
+        check(d2 == plain.len() && dec.as_bytes() == plain, 1026)?;
+    }
+    // Bitcoin '0', 'O', 'I', 'l' are invalid
+    check(
+        base58::BITCOIN.decode(b"1230", &mut dec) == Err(Base58Error::InvalidChar { offset: 3 }),
+        1027,
+    )?;
+    check(
+        base58::BITCOIN.decode(b"1O2", &mut dec) == Err(Base58Error::InvalidChar { offset: 1 }),
+        1028,
+    )?;
+
+    // 3. Base62 u64, u128, and byte slices
+    for &v in &[0u64, 1, 9, 10, 35, 36, 61, 62, 63, 3843, 3844, u64::MAX] {
+        enc.clear();
+        let n = base62::encode_u64(v, &mut enc).map_err(|_| 1030)?;
+        check(n == enc.len(), 1031)?;
+        let got = base62::decode_u64(enc.as_bytes()).map_err(|_| 1032)?;
+        check(got == v, 1033)?;
+    }
+    check(
+        base62::decode_u64(b"ZZZZZZZZZZZZ") == Err(Base62Error::Overflow),
+        1034,
+    )?;
+    check(base62::decode_u64(b"") == Err(Base62Error::Empty), 1035)?;
+    check(
+        base62::decode_u64(b"12!3") == Err(Base62Error::InvalidChar { offset: 2 }),
+        1036,
+    )?;
+    for &v in &[0u128, 1, 61, 62, u128::from(u64::MAX), u128::MAX] {
+        enc.clear();
+        let _ = base62::encode_u128(v, &mut enc).map_err(|_| 1037)?;
+        let got = base62::decode_u128(enc.as_bytes()).map_err(|_| 1038)?;
+        check(got == v, 1039)?;
+    }
+    check(
+        base62::decode_u128(b"ZZZZZZZZZZZZZZZZZZZZZZZZ") == Err(Base62Error::Overflow),
+        1040,
+    )?;
+
+    // Random byte-slice round-trips for Base32, Base58, Base62
+    let mut rng = Rng::new(0xB325_8620);
+    let rounds = if cfg!(miri) { 12 } else { 64 };
+    for _ in 0..rounds {
+        let len = rng.next_range(48);
+        let mut msg = [0u8; 48];
+        for b in &mut msg[..len] {
+            *b = rng.next_u8();
+        }
+        let s = &msg[..len];
+        for cfg in [base32::RFC4648, base32::CROCKFORD] {
+            enc.clear();
+            dec.clear();
+            let _ = cfg.encode(s, &mut enc).map_err(|_| 1041)?;
+            let _ = cfg.decode(enc.as_bytes(), &mut dec).map_err(|_| 1042)?;
+            check(dec.as_bytes() == s, 1043)?;
+        }
+        enc.clear();
+        dec.clear();
+        let _ = base58::BITCOIN.encode(s, &mut enc).map_err(|_| 1044)?;
+        let _ = base58::BITCOIN
+            .decode(enc.as_bytes(), &mut dec)
+            .map_err(|_| 1045)?;
+        check(dec.as_bytes() == s, 1046)?;
+
+        enc.clear();
+        dec.clear();
+        let _ = base62::encode_bytes(s, &mut enc).map_err(|_| 1047)?;
+        let _ = base62::decode_bytes(enc.as_bytes(), &mut dec).map_err(|_| 1048)?;
+        check(dec.as_bytes() == s, 1049)?;
+    }
+
+    Ok(())
+}
+
+fn test_csv_rfc4180(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(), i32> {
+    let mut arena = arena.checkpoint();
+    let mut scratch = scratch.checkpoint();
+
+    // 1. RFC 4180 edge cases: quoted commas, doubled quotes, embedded CRLF, trailing empty field
+    let sample = b"a,\"b,c\",\"d\"\"e\",\"line1\r\nline2\",\r\n1,2,3,4,5\n";
+    let mut r = CsvReader::new(sample);
+    check(r.next_row().map_err(|_| 1199)?, 1200)?;
+    let f0 = r.next_field().map_err(|_| 1201)?.ok_or(1202)?;
+    let f1 = r.next_field().map_err(|_| 1203)?.ok_or(1204)?;
+    let f2 = r.next_field().map_err(|_| 1205)?.ok_or(1206)?;
+    let f3 = r.next_field().map_err(|_| 1207)?.ok_or(1208)?;
+    let f4 = r.next_field().map_err(|_| 1209)?.ok_or(1210)?;
+    check(r.next_field().map_err(|_| 1211)?.is_none(), 1212)?;
+    check(f0.as_unescaped() == Some("a"), 1213)?;
+    check(f1.as_unescaped() == Some("b,c"), 1214)?;
+    let mut f2_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
+    let mut f2_buf = ByteBuf::from_uninit_slice(&mut f2_raw);
+    let _ = f2.unescape_into(&mut f2_buf).map_err(|_| 1215)?;
+    check(
+        f2.as_unescaped().is_none() && f2_buf.as_bytes() == b"d\"e",
+        1216,
+    )?;
+    check(f3.as_unescaped() == Some("line1\r\nline2"), 1217)?;
+    check(f4.as_unescaped() == Some(""), 1218)?;
+
+    // Layer B CsvTable
+    let table = csv::parse_table_in(&mut arena, &mut scratch, sample, CsvConfig::RFC4180, false)
+        .map_err(|_| 1219)?;
+    check(table.row_count() == 2, 1220)?;
+    check(table.get(0, 2) == Some("d\"e"), 1221)?;
+    check(table.get(0, 4) == Some(""), 1222)?;
+    check(table.get(1, 4) == Some("5"), 1223)?;
+
+    // Rejections: unclosed quote, unexpected quote, column mismatch
+    check(
+        csv::parse_table_in(
+            &mut arena,
+            &mut scratch,
+            b"a,\"unclosed",
+            CsvConfig::RFC4180,
+            false,
+        )
+        .is_err_and(|e| e.kind == CsvErrorKind::UnclosedQuote),
+        1224,
+    )?;
+    check(
+        csv::parse_table_in(
+            &mut arena,
+            &mut scratch,
+            b"a,b\"c,d\n",
+            CsvConfig::RFC4180,
+            false,
+        )
+        .is_err_and(|e| e.kind == CsvErrorKind::UnexpectedQuote),
+        1225,
+    )?;
+    check(
+        csv::parse_table_in(
+            &mut arena,
+            &mut scratch,
+            b"a,b\n1,2,3\n",
+            CsvConfig::RFC4180,
+            false,
+        )
+        .is_err_and(|e| e.kind == CsvErrorKind::ColumnCountMismatch),
+        1226,
+    )?;
+
+    // Layer C `csv_row!` round-trip with quoting & Option<T>
+    let t1 = CsvTrade {
+        id: 77,
+        symbol: InlineStr::try_from_str("BTC,USD").map_err(|_| 1230)?,
+        price: 94_125.5,
+        active: true,
+        note: Some(InlineStr::try_from_str("say \"hi\"").map_err(|_| 1231)?),
+    };
+    let t2 = CsvTrade {
+        id: 78,
+        symbol: InlineStr::try_from_str("ETH").map_err(|_| 1232)?,
+        price: 3100.25,
+        active: false,
+        note: None,
+    };
+    let mut raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+    {
+        let mut w = CsvWriter::new(&mut buf);
+        csv::CsvEncodeRow::csv_encode_row(&t1, &mut w).map_err(|_| 1233)?;
+        csv::CsvEncodeRow::csv_encode_row(&t2, &mut w).map_err(|_| 1234)?;
+    }
+    let mut rr = CsvReader::new(buf.as_bytes());
+    check(rr.next_row().map_err(|_| 1234)?, 1235)?;
+    let got1: CsvTrade = csv::CsvDecodeRow::csv_decode_row(&mut rr).map_err(|_| 1236)?;
+    check(got1 == t1, 1237)?;
+    check(rr.next_row().map_err(|_| 1237)?, 1238)?;
+    let got2: CsvTrade = csv::CsvDecodeRow::csv_decode_row(&mut rr).map_err(|_| 1239)?;
+    check(got2 == t2, 1240)?;
+    check(!rr.next_row().map_err(|_| 1240)?, 1241)?;
+
+    // TSV custom delimiter + header lookup
+    let tsv = b"x\ty\tz\n1\t2\t3\n";
+    let tsv_tbl = csv::parse_table_in(&mut arena, &mut scratch, tsv, CsvConfig::TSV, true)
+        .map_err(|_| 1242)?;
+    check(
+        tsv_tbl.row_count() == 1 && tsv_tbl.get_by_header(0, "z") == Some("3"),
+        1243,
+    )?;
+
+    Ok(())
+}
+
+fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(), i32> {
+    let mut arena = arena.checkpoint();
+    let mut scratch = scratch.checkpoint();
+    let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut out = ByteBuf::from_uninit_slice(&mut raw);
+
+    // 1. Official RFC 8949 Appendix A integer vectors
+    let u_vecs: &[(u64, &[u8])] = &[
+        (0, &[0x00]),
+        (1, &[0x01]),
+        (10, &[0x0a]),
+        (23, &[0x17]),
+        (24, &[0x18, 0x18]),
+        (25, &[0x18, 0x19]),
+        (100, &[0x18, 0x64]),
+        (1000, &[0x19, 0x03, 0xe8]),
+        (1_000_000, &[0x1a, 0x00, 0x0f, 0x42, 0x40]),
+        (
+            1_000_000_000_000,
+            &[0x1b, 0x00, 0x00, 0x00, 0xe8, 0xd4, 0xa5, 0x10, 0x00],
+        ),
+        (
+            u64::MAX,
+            &[0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ),
+    ];
+    for &(val, wire) in u_vecs {
+        out.clear();
+        CborWriter::new(&mut out).write_u64(val).map_err(|_| 1300)?;
+        check(out.as_bytes() == wire, 1301)?;
+        let mut r = CborReader::with_options(wire, CborOptions::DETERMINISTIC);
+        check(r.read_u64().map_err(|_| 1302)? == val, 1303)?;
+        r.finish().map_err(|_| 1304)?;
+    }
+
+    let i_vecs: &[(i64, &[u8])] = &[
+        (-1, &[0x20]),
+        (-10, &[0x29]),
+        (-100, &[0x38, 0x63]),
+        (-1000, &[0x39, 0x03, 0xe7]),
+        (
+            i64::MIN,
+            &[0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ),
+    ];
+    for &(val, wire) in i_vecs {
+        out.clear();
+        CborWriter::new(&mut out).write_i64(val).map_err(|_| 1305)?;
+        check(out.as_bytes() == wire, 1306)?;
+        let mut r = CborReader::with_options(wire, CborOptions::DETERMINISTIC);
+        check(r.read_i64().map_err(|_| 1307)? == val, 1308)?;
+        r.finish().map_err(|_| 1309)?;
+    }
+    // -2^64 (Negative(u64::MAX)) via read_i128 and DOM
+    let neg_max = &[0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let mut r_neg = CborReader::new(neg_max);
+    check(
+        r_neg.read_i128().map_err(|_| 1310)? == -18_446_744_073_709_551_616i128,
+        1311,
+    )?;
+
+    // 2. Official RFC 8949 Appendix A IEEE 754 binary16/32/64 float vectors & preferred encoding
+    let f16_vecs: &[(u16, f64)] = &[
+        (0x0000, 0.0),
+        (0x8000, -0.0),
+        (0x3c00, 1.0),
+        (0x3e00, 1.5),
+        (0x7bff, 65_504.0),
+        (0x0001, 5.960_464_477_539_063e-8),
+        (0x0400, 0.000_061_035_156_25),
+        (0xc400, -4.0),
+        (0x7c00, f64::INFINITY),
+        (0xfc00, f64::NEG_INFINITY),
+    ];
+    for &(bits16, val) in f16_vecs {
+        let got = cbor::f16_to_f64(bits16);
+        check(got.to_bits() == val.to_bits(), 1312)?;
+        check(cbor::f64_to_f16_exact(val) == Some(bits16), 1313)?;
+        out.clear();
+        CborWriter::new(&mut out)
+            .write_f64_preferred(val)
+            .map_err(|_| 1314)?;
+        let [hi, lo] = bits16.to_be_bytes();
+        let expected_wire = [0xf9, hi, lo];
+        check(out.as_bytes() == expected_wire, 1315)?;
+        let mut r = CborReader::with_options(out.as_bytes(), CborOptions::DETERMINISTIC);
+        check(
+            r.read_f64().map_err(|_| 1316)?.to_bits() == val.to_bits(),
+            1317,
+        )?;
+    }
+    check(cbor::f16_to_f64(0x7e00).is_nan(), 1318)?;
+    out.clear();
+    CborWriter::new(&mut out)
+        .write_f64_preferred(100_000.0)
+        .map_err(|_| 1319)?;
+    check(out.as_bytes() == [0xfa, 0x47, 0xc3, 0x50, 0x00], 1320)?;
+    out.clear();
+    CborWriter::new(&mut out)
+        .write_f64_preferred(1.1)
+        .map_err(|_| 1321)?;
+    check(
+        out.as_bytes() == [0xfb, 0x3f, 0xf1, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a],
+        1322,
+    )?;
+
+    // 3. Indefinite-length byte string, text string, array, map + tags
+    let indef_bytes = &[0x5f, 0x42, 0x01, 0x02, 0x43, 0x03, 0x04, 0x05, 0xff];
+    let val_indef_b =
+        cbor::parse_value_in(&mut arena, &mut scratch, indef_bytes, CborOptions::DEFAULT)
+            .map_err(|_| 1325)?;
+    check(val_indef_b == CborValue::Bytes(&[1, 2, 3, 4, 5]), 1326)?;
+
+    let indef_text = &[
+        0x7f, 0x65, b's', b't', b'r', b'e', b'a', 0x64, b'm', b'i', b'n', b'g', 0xff,
+    ];
+    let val_indef_t =
+        cbor::parse_value_in(&mut arena, &mut scratch, indef_text, CborOptions::DEFAULT)
+            .map_err(|_| 1327)?;
+    check(val_indef_t == CborValue::Text("streaming"), 1328)?;
+
+    let indef_arr = &[0x9f, 0x01, 0x9f, 0x02, 0x03, 0xff, 0x82, 0x04, 0x05, 0xff];
+    let val_indef_a =
+        cbor::parse_value_in(&mut arena, &mut scratch, indef_arr, CborOptions::DEFAULT)
+            .map_err(|_| 1329)?;
+    check(val_indef_a.as_array().is_some_and(|a| a.len() == 3), 1330)?;
+
+    // Deterministic mode rejections (non-canonical int, indefinite, unsorted map keys)
+    check(
+        cbor::parse_value_in(
+            &mut arena,
+            &mut scratch,
+            &[0x18, 0x00],
+            CborOptions::DETERMINISTIC,
+        )
+        .is_err_and(|e| e.kind == CborErrorKind::NonCanonical),
+        1331,
+    )?;
+    check(
+        cbor::parse_value_in(
+            &mut arena,
+            &mut scratch,
+            indef_arr,
+            CborOptions::DETERMINISTIC,
+        )
+        .is_err_and(|e| e.kind == CborErrorKind::IndefiniteNotAllowed),
+        1332,
+    )?;
+    // Unsorted map {2: 0, 1: 0} -> rejected in deterministic mode, accepted in default
+    let unsorted_map = &[0xa2, 0x02, 0x00, 0x01, 0x00];
+    check(
+        cbor::parse_value_in(
+            &mut arena,
+            &mut scratch,
+            unsorted_map,
+            CborOptions::DETERMINISTIC,
+        )
+        .is_err_and(|e| e.kind == CborErrorKind::NonCanonical),
+        1333,
+    )?;
+    let parsed_u =
+        cbor::parse_value_in(&mut arena, &mut scratch, unsorted_map, CborOptions::DEFAULT)
+            .map_err(|_| 1334)?;
+    out.clear();
+    cbor::write_value_deterministic(&parsed_u, &mut out, &mut scratch).map_err(|_| 1335)?;
+    check(out.as_bytes() == [0xa2, 0x01, 0x00, 0x02, 0x00], 1336)?;
+
+    // 4. Layer C `cbor_struct!` round-trip + Layer B DOM equivalence
+    let pkt = CborPacket {
+        id: 42_000,
+        delta: -999,
+        name: InlineStr::try_from_str("hello-cbor").map_err(|_| 1340)?,
+        ratio: 1.5,
+        flag: true,
+        opt: Some(7),
+    };
+    out.clear();
+    cbor::to_byte_buf(&pkt, &mut out).map_err(|_| 1341)?;
+    let got_pkt: CborPacket = cbor::from_bytes(out.as_bytes()).map_err(|_| 1342)?;
+    check(got_pkt == pkt, 1343)?;
+    let dom = cbor::parse_value_in(
+        &mut arena,
+        &mut scratch,
+        out.as_bytes(),
+        CborOptions::DEFAULT,
+    )
+    .map_err(|_| 1344)?;
+    check(
+        dom.get_text("n").and_then(CborValue::as_str) == Some("hello-cbor"),
+        1345,
+    )?;
+    check(
+        dom.get_text("delta").and_then(CborValue::as_i64) == Some(-999),
+        1346,
+    )?;
+
+    // Mutation differential test: Layer A skip_value vs Layer B parse_value_in
+    let mut rng = Rng::new(0xCB04_2026);
+    let fuzz_n = if cfg!(miri) { 24 } else { 200 };
+    let mut mut_buf = [0u8; 128];
+    let base_len = out.len().min(128);
+    for _ in 0..fuzz_n {
+        mut_buf[..base_len].copy_from_slice(&out.as_bytes()[..base_len]);
+        let mut cur_len = base_len;
+        for _ in 0..rng.next_range(5) {
+            if cur_len == 0 {
+                break;
+            }
+            if rng.next_range(3) == 0 {
+                cur_len = rng.next_range(cur_len);
+            } else {
+                mut_buf[rng.next_range(cur_len)] = rng.next_u8();
+            }
+        }
+        let mutated = &mut_buf[..cur_len];
+        let mut rd = CborReader::new(mutated);
+        let skip_ok = rd.skip_value().and_then(|()| rd.finish()).is_ok();
+        let mut ac = arena.checkpoint();
+        let dom_ok =
+            cbor::parse_value_in(&mut ac, &mut scratch, mutated, CborOptions::DEFAULT).is_ok();
+        check(skip_ok == dom_ok, 1350)?;
+    }
+
+    Ok(())
+}
+
+fn test_toml_v100(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(), i32> {
+    let mut arena = arena.checkpoint();
+    let mut scratch = scratch.checkpoint();
+
+    let doc_src = br#"
+# TOML v1.0.0 comprehensive test
+title = "TOML \"Example\" \u0041 \U0001F980"
+literal = 'C:\Users\nodejs\templates'
+multi_basic = """
+The quick brown \
+  fox jumps."""
+multi_lit = '''
+raw\nline'''
+dec_int = +1_000_000
+neg_min = -9223372036854775808
+hex_int = 0xdead_beef
+oct_int = 0o755
+bin_int = 0b1101_0110
+flt = 3.14_15
+exp = 5e+22
+pos_inf = inf
+neg_inf = -inf
+nan_val = nan
+flag = true
+odt = 1979-05-27T07:32:00Z
+odt_space = 1979-05-27 00:32:00.999999-07:00
+ldt = 1979-05-27T07:32:00
+ld = 1979-05-27
+lt = 07:32:00.5
+inline_nested = { a.b = 1, a.c = 2, "x y" = [10, 20] }
+
+[owner.info]
+name = "Tom"
+
+[[products]]
+name = "Hammer"
+sku = 738594937
+
+[[products]]
+name = "Nail"
+sku = 284758393
+"#;
+
+    let doc = toml::parse_document_in(&mut arena, &mut scratch, doc_src).map_err(|_| 1500)?;
+    check(
+        doc.get("title").and_then(TomlValue::as_str) == Some("TOML \"Example\" A 🦀"),
+        1501,
+    )?;
+    check(
+        doc.get("literal").and_then(TomlValue::as_str) == Some(r"C:\Users\nodejs\templates"),
+        1502,
+    )?;
+    check(
+        doc.get("multi_basic").and_then(TomlValue::as_str) == Some("The quick brown fox jumps."),
+        1503,
+    )?;
+    check(
+        doc.get("multi_lit").and_then(TomlValue::as_str) == Some(r"raw\nline"),
+        1504,
+    )?;
+    check(
+        doc.get("dec_int").and_then(TomlValue::as_i64) == Some(1_000_000),
+        1505,
+    )?;
+    check(
+        doc.get("neg_min").and_then(TomlValue::as_i64) == Some(i64::MIN),
+        1506,
+    )?;
+    check(
+        doc.get("hex_int").and_then(TomlValue::as_i64) == Some(0xdead_beef),
+        1507,
+    )?;
+    check(
+        doc.get("oct_int").and_then(TomlValue::as_i64) == Some(0o755),
+        1508,
+    )?;
+    check(
+        doc.get("bin_int").and_then(TomlValue::as_i64) == Some(0b1101_0110),
+        1509,
+    )?;
+    check(
+        doc.get("pos_inf").and_then(TomlValue::as_f64) == Some(f64::INFINITY),
+        1510,
+    )?;
+    check(
+        doc.get("neg_inf").and_then(TomlValue::as_f64) == Some(f64::NEG_INFINITY),
+        1511,
+    )?;
+    check(
+        doc.get("nan_val")
+            .and_then(TomlValue::as_f64)
+            .is_some_and(f64::is_nan),
+        1512,
+    )?;
+    check(
+        doc.get("odt").and_then(TomlValue::as_datetime)
+            == Some(TomlDatetime::OffsetDateTime(DateTime {
+                date: Date::new(1979, 5, 27).ok_or(1513)?,
+                time: TimeOfDay::new(7, 32, 0, 0).ok_or(1514)?,
+                offset: UtcOffset::UTC,
+            })),
+        1515,
+    )?;
+    check(
+        doc.get("odt_space").and_then(TomlValue::as_datetime)
+            == Some(TomlDatetime::OffsetDateTime(DateTime {
+                date: Date::new(1979, 5, 27).ok_or(1516)?,
+                time: TimeOfDay::new(0, 32, 0, 999_999_000).ok_or(1517)?,
+                offset: UtcOffset::from_hm(true, 7, 0).ok_or(1518)?,
+            })),
+        1519,
+    )?;
+    check(
+        doc.get("ld").and_then(TomlValue::as_datetime)
+            == Some(TomlDatetime::LocalDate(Date::new(1979, 5, 27).ok_or(1520)?)),
+        1521,
+    )?;
+    check(
+        doc.get("lt").and_then(TomlValue::as_datetime)
+            == Some(TomlDatetime::LocalTime(
+                TimeOfDay::new(7, 32, 0, 500_000_000).ok_or(1522)?,
+            )),
+        1523,
+    )?;
+    check(
+        doc.get("inline_nested")
+            .and_then(|t| t.get("a"))
+            .and_then(|t| t.get("c"))
+            .and_then(TomlValue::as_i64)
+            == Some(2),
+        1524,
+    )?;
+    check(
+        doc.get("owner")
+            .and_then(|t| t.get("info"))
+            .and_then(|t| t.get("name"))
+            .and_then(TomlValue::as_str)
+            == Some("Tom"),
+        1525,
+    )?;
+    let prods = doc
+        .get("products")
+        .and_then(TomlValue::as_array)
+        .ok_or(1526)?;
+    check(
+        prods.len() == 2 && prods[1].get("name").and_then(TomlValue::as_str) == Some("Nail"),
+        1527,
+    )?;
+
+    // Layer A streaming reader sanity
+    let mut tr = TomlReader::new(b"a = 1\n[b]\nc = 2\n").map_err(|_| 1528)?;
+    let mut ev_count = 0usize;
+    while tr
+        .next_event(&mut arena, &mut scratch)
+        .map_err(|_| 1529)?
+        .is_some()
+    {
+        ev_count += 1;
+    }
+    check(ev_count == 3, 1530)?;
+
+    // Invalid TOML v1.0.0 rejections
+    let bad_toml: &[(&[u8], TomlErrorKind)] = &[
+        (b"a = 1\na = 2\n", TomlErrorKind::DuplicateKey),
+        (b"[a]\nx = 1\n[a]\ny = 2\n", TomlErrorKind::TableRedefined),
+        (b"a = { b = 1 }\na.c = 2\n", TomlErrorKind::TableRedefined),
+        (b"a = { b = 1, }\n", TomlErrorKind::InvalidInlineTable),
+        (b"x = 01\n", TomlErrorKind::InvalidNumber),
+        (b"x = 1__0\n", TomlErrorKind::InvalidNumber),
+        (b"x = \"\\uD800\"\n", TomlErrorKind::InvalidEscape),
+        (b"x = \"line1\nline2\"\n", TomlErrorKind::InvalidString),
+        (b"d = 2024-02-30\n", TomlErrorKind::InvalidDatetime),
+    ];
+    for (idx, &(src, kind)) in bad_toml.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let code = 1540 + idx as i32;
+        check(
+            toml::parse_document_in(&mut arena, &mut scratch, src).is_err_and(|e| e.kind == kind),
+            code,
+        )?;
+    }
+
+    // Layer C `toml_struct!` round-trip (with nested table & Option<T>)
+    let cfg = TomlCfg {
+        title: InlineStr::try_from_str("rcore-node").map_err(|_| 1560)?,
+        workers: 16,
+        ratio: 0.75,
+        enabled: true,
+        server: TomlSub {
+            port: 8443,
+            tls: true,
+        },
+        note: None,
+    };
+    let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+    toml::to_byte_buf(&cfg, &mut buf).map_err(|_| 1561)?;
+    let got: TomlCfg =
+        toml::from_bytes_in(&mut arena, &mut scratch, buf.as_bytes()).map_err(|_| 1562)?;
+    check(got == cfg, 1563)?;
+
+    Ok(())
+}
+
+fn test_yaml_12_core(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(), i32> {
+    let mut arena = arena.checkpoint();
+    let mut scratch = scratch.checkpoint();
+
+    // 1. Strict YAML 1.2 Core Schema: NO YAML 1.1 sexagesimal/booleans/octal-010 quirks!
+    for &not_bool in &["yes", "no", "on", "off", "y", "n", "Yes", "NO", "ON", "OFF"] {
+        check(
+            yaml::resolve_core_scalar(not_bool) == YamlValue::Str(not_bool),
+            1700,
+        )?;
+    }
+    check(
+        yaml::resolve_core_scalar("true") == YamlValue::Bool(true),
+        1701,
+    )?;
+    check(
+        yaml::resolve_core_scalar("True") == YamlValue::Bool(true),
+        1702,
+    )?;
+    check(
+        yaml::resolve_core_scalar("FALSE") == YamlValue::Bool(false),
+        1703,
+    )?;
+    check(yaml::resolve_core_scalar("null") == YamlValue::Null, 1704)?;
+    check(yaml::resolve_core_scalar("~") == YamlValue::Null, 1705)?;
+    check(yaml::resolve_core_scalar("010") == YamlValue::Int(10), 1706)?;
+    check(yaml::resolve_core_scalar("0o10") == YamlValue::Int(8), 1707)?;
+    check(
+        yaml::resolve_core_scalar("0x10") == YamlValue::Int(16),
+        1708,
+    )?;
+    check(
+        yaml::resolve_core_scalar(".inf").as_f64() == Some(f64::INFINITY),
+        1709,
+    )?;
+    check(
+        yaml::resolve_core_scalar("-.Inf").as_f64() == Some(f64::NEG_INFINITY),
+        1710,
+    )?;
+    check(
+        yaml::resolve_core_scalar(".NaN")
+            .as_f64()
+            .is_some_and(f64::is_nan),
+        1711,
+    )?;
+
+    // 2. Comprehensive YAML 1.2 document: markers, anchors, aliases, block scalars, flow, compact seq-of-maps
+    let doc_src = br#"---
+country: NO
+dec_not_oct: 010
+oct: 0o755
+hex: 0xFF
+defaults: &def
+  timeout: 30
+  retries: 3
+prod: *def
+items:
+- name: alpha
+  count: 1
+- name: beta
+  count: 2
+flow_map: {k1: [1, 2, true], k2: "hi\n\"there\""}
+lit_strip: |-
+  line1
+  line2
+fold_clip: >
+  hello
+  world
+...
+"#;
+    let doc = yaml::parse_document_in(&mut arena, &mut scratch, doc_src, YamlLimits::DEFAULT)
+        .map_err(|_| 1720)?;
+    check(
+        doc.get("country").and_then(YamlValue::as_str) == Some("NO"),
+        1721,
+    )?;
+    check(
+        doc.get("dec_not_oct").and_then(YamlValue::as_i64) == Some(10),
+        1722,
+    )?;
+    check(
+        doc.get("oct").and_then(YamlValue::as_i64) == Some(0o755),
+        1723,
+    )?;
+    check(
+        doc.get("hex").and_then(YamlValue::as_i64) == Some(255),
+        1724,
+    )?;
+    check(
+        doc.get("prod")
+            .and_then(|m| m.get("timeout"))
+            .and_then(YamlValue::as_i64)
+            == Some(30),
+        1725,
+    )?;
+    let items = doc.get("items").and_then(YamlValue::as_seq).ok_or(1726)?;
+    check(
+        items.len() == 2 && items[1].get("name").and_then(YamlValue::as_str) == Some("beta"),
+        1727,
+    )?;
+    check(
+        doc.get("flow_map")
+            .and_then(|m| m.get("k2"))
+            .and_then(YamlValue::as_str)
+            == Some("hi\n\"there\""),
+        1728,
+    )?;
+    check(
+        doc.get("lit_strip").and_then(YamlValue::as_str) == Some("line1\nline2"),
+        1729,
+    )?;
+    check(
+        doc.get("fold_clip").and_then(YamlValue::as_str) == Some("hello world\n"),
+        1730,
+    )?;
+
+    // Layer A streaming event reader
+    {
+        let mut yr_sc = arena.checkpoint();
+        let mut yr = YamlReader::new_in(&mut yr_sc, &mut scratch, doc_src, YamlLimits::DEFAULT)
+            .map_err(|_| 1730)?;
+        check(yr.next_event() == Some(YamlEvent::MapStart), 1731)?;
+        let mut events = 1usize;
+        while yr.next_event().is_some() {
+            events += 1;
+        }
+        check(events > 20, 1732)?;
+    }
+
+    // 3. Adversarial Billion Laughs anchor bomb MUST be stopped by MaxExpandedNodesExceeded
+    let bomb = br#"
+a: &a ["lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol", "lol"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+"#;
+    check(
+        yaml::parse_document_in(&mut arena, &mut scratch, bomb, YamlLimits::DEFAULT)
+            .is_err_and(|e| e.kind == YamlErrorKind::MaxExpandedNodesExceeded),
+        1740,
+    )?;
+
+    // Other strict rejections: unknown alias, tab indentation, duplicate key
+    check(
+        yaml::parse_document_in(
+            &mut arena,
+            &mut scratch,
+            b"x: *missing\n",
+            YamlLimits::DEFAULT,
+        )
+        .is_err_and(|e| e.kind == YamlErrorKind::UnknownAlias),
+        1741,
+    )?;
+    check(
+        yaml::parse_document_in(
+            &mut arena,
+            &mut scratch,
+            b"a:\n\tb: 1\n",
+            YamlLimits::DEFAULT,
+        )
+        .is_err_and(|e| e.kind == YamlErrorKind::TabIndentation),
+        1742,
+    )?;
+    check(
+        yaml::parse_document_in(
+            &mut arena,
+            &mut scratch,
+            b"a: 1\na: 2\n",
+            YamlLimits::DEFAULT,
+        )
+        .is_err_and(|e| e.kind == YamlErrorKind::DuplicateKey),
+        1743,
+    )?;
+
+    // 4. Layer C `yaml_struct!` round-trip (nested struct, rename, Option<T>)
+    let ycfg = YamlCfg {
+        service: InlineStr::try_from_str("edge-proxy").map_err(|_| 1750)?,
+        replicas: 4,
+        ratio: 0.25,
+        debug: false,
+        endpoint: YamlSub {
+            host: InlineStr::try_from_str("127.0.0.1").map_err(|_| 1751)?,
+            port: 9090,
+        },
+        tag: Some(InlineStr::try_from_str("v1").map_err(|_| 1752)?),
+    };
+    let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
+    let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+    yaml::to_byte_buf(&ycfg, &mut buf).map_err(|_| 1753)?;
+    let mut ycfg_sc = arena.checkpoint();
+    let got: YamlCfg = yaml::from_bytes_in(
+        &mut ycfg_sc,
+        &mut scratch,
+        buf.as_bytes(),
+        YamlLimits::DEFAULT,
+    )
+    .map_err(|_| 1754)?;
+    check(got == ycfg, 1755)?;
+
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_hex_and_percent()?;
     test_base64_exhaustive()?;
+    test_base32_base58_base62()?;
     test_varints_exhaustive()?;
     #[cfg(miri)]
     let (map_bytes, scratch_bytes) = (64 * 1024, 32 * 1024);
     #[cfg(not(miri))]
-    let (map_bytes, scratch_bytes) = (256 * 1024, 128 * 1024);
+    let (map_bytes, scratch_bytes) = (512 * 1024, 256 * 1024);
     let mut map = MemoryMap::new(map_bytes, args).map_err(|_| 300)?;
     let mut arena = map.arena();
     let mut scratch = arena
@@ -1350,6 +2411,10 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_json_corpus_and_state_machines(&mut arena, &mut scratch)?;
     test_json_depth_boundaries(&mut arena, &mut scratch)?;
     test_differential_and_properties(&mut arena, &mut scratch)?;
+    test_csv_rfc4180(&mut arena, &mut scratch)?;
+    test_cbor_rfc8949(&mut arena, &mut scratch)?;
+    test_toml_v100(&mut arena, &mut scratch)?;
+    test_yaml_12_core(&mut arena, &mut scratch)?;
     Ok(())
 }
 

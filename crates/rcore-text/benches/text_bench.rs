@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![allow(clippy::too_many_lines)]
 
 use core::hint::black_box;
 use core::mem::MaybeUninit;
@@ -7,6 +8,9 @@ use core::mem::MaybeUninit;
 use rcore_alloc::MemoryMap;
 use rcore_bytes::ByteBuf;
 use rcore_sys::{ProcessArgs, monotonic_nanos};
+use rcore_text::enc::{latin1_to_utf8, utf8_to_utf16le, utf16le_to_utf8};
+use rcore_text::glob::glob_match_path;
+use rcore_text::regex::Regex;
 use rcore_text::{find_crlf, format_f64, memchr, parse_f64, validate_utf8};
 
 rcore_sys::entry!(main);
@@ -124,6 +128,61 @@ fn main(args: ProcessArgs) -> i32 {
     }
     let dt4 = monotonic_nanos().unwrap_or(0).saturating_sub(t4);
     report(b"eisel_lemire_parse_f64", dt4 / f_iters.max(1), b" ns/op");
+
+    // 6. Latin-1 -> UTF-8 & UTF-16LE roundtrip (4 KiB)
+    let enc_iters = if full { 50_000u64 } else { 500u64 };
+    let mut enc_raw = [const { MaybeUninit::<u8>::uninit() }; 8192];
+    let mut enc_raw2 = [const { MaybeUninit::<u8>::uninit() }; 8192];
+    let t5 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..enc_iters {
+        let mut eb = ByteBuf::from_uninit_slice(&mut enc_raw);
+        let _ = latin1_to_utf8(black_box(&data[..4096]), &mut eb);
+        acc ^= eb.len();
+    }
+    let dt5 = monotonic_nanos().unwrap_or(0).saturating_sub(t5);
+    report(
+        b"latin1_to_utf8_4k",
+        u64::try_from(u128::from(enc_iters * 4096) * 1_000 / u128::from(dt5.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    let utf8_sample = core::str::from_utf8(&data[..2048]).unwrap_or("");
+    let t6 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..enc_iters {
+        let mut b1 = ByteBuf::from_uninit_slice(&mut enc_raw);
+        let mut b2 = ByteBuf::from_uninit_slice(&mut enc_raw2);
+        let _ = utf8_to_utf16le(black_box(utf8_sample), &mut b1);
+        let _ = utf16le_to_utf8(b1.as_bytes(), &mut b2);
+        acc ^= b2.len();
+    }
+    let dt6 = monotonic_nanos().unwrap_or(0).saturating_sub(t6);
+    report(
+        b"utf16le_2k_roundtrip",
+        u64::try_from(u128::from(enc_iters * 2048) * 1_000 / u128::from(dt6.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    // 7. Glob & Regex find (SIMD prefix-accelerated + ReDoS-safe NFA)
+    if let Ok(re) = Regex::compile_in(&mut arena, r"HTTP/1\.[01] \d{3}") {
+        let rx_iters = if full { 200_000u64 } else { 1_000u64 };
+        let line = "GET /api/v1/orders?limit=50 HTTP/1.1 200 OK\r\n";
+        let t7 = monotonic_nanos().unwrap_or(0);
+        for _ in 0..rx_iters {
+            acc ^= re.find(black_box(line)).map_or(0, |m| m.end());
+        }
+        let dt7 = monotonic_nanos().unwrap_or(0).saturating_sub(t7);
+        report(b"regex_find_http_line", dt7 / rx_iters.max(1), b" ns/op");
+
+        let t8 = monotonic_nanos().unwrap_or(0);
+        for _ in 0..rx_iters {
+            acc ^= usize::from(glob_match_path(
+                black_box("crates/**/src/*.rs"),
+                black_box("crates/rcore-text/src/regex.rs"),
+            ));
+        }
+        let dt8 = monotonic_nanos().unwrap_or(0).saturating_sub(t8);
+        report(b"glob_match_path", dt8 / rx_iters.max(1), b" ns/op");
+    }
 
     let _ = black_box(acc);
     0

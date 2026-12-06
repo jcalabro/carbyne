@@ -14,7 +14,19 @@ use rcore_alloc::{Align, AllocError, MemoryMap};
 #[cfg(not(miri))]
 use rcore_alloc::{GuardPolicy, HugePagePolicy, MapConfig, PrefaultPolicy};
 use rcore_bytes::ArenaBytesExt;
-use rcore_bytes::{ByteBuf, ByteReader, CStrError, InlineStr};
+use rcore_bytes::columnar::{
+    self, ColumnarError, bit_width_u32, bit_width_u64, bitpack_decode_u32, bitpack_decode_u64,
+    bitpack_encode_u32, bitpack_encode_u64, delta_bitpack_decode_i64, delta_bitpack_decode_u64,
+    delta_bitpack_encode_i64, delta_bitpack_encode_u64, delta_decode_i32_in_place,
+    delta_decode_i64_in_place, delta_decode_u32_in_place, delta_decode_u64_in_place,
+    delta_encode_i32_in_place, delta_encode_i64_in_place, delta_encode_u32_in_place,
+    delta_encode_u64_in_place, rle_bitpack_decode_u32, rle_bitpack_decode_u64,
+    rle_bitpack_encode_u32, rle_bitpack_encode_u64, rle_decode_bytes, rle_encode_bytes,
+    zigzag_decode_i32, zigzag_decode_i64, zigzag_encode_i32, zigzag_encode_i64,
+};
+use rcore_bytes::{
+    BitError, BitOrder, BitReader, BitWriter, ByteBuf, ByteReader, CStrError, InlineStr,
+};
 use rcore_collections::ArenaCollectionsExt;
 use rcore_collections::{
     BitSet, CapError, DisjointError, FastBuildHasher, FastHasher, FixedVec, FullError, InlineVec,
@@ -1708,6 +1720,352 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
     Ok(())
 }
 
+// =============================================================================
+// 10. BitReader / BitWriter & Columnar Codecs (M3.4)
+// =============================================================================
+fn test_bit_io_and_columnar() -> Result<(), i32> {
+    // 1. Exact bit patterns in both LSB and MSB orders
+    for order in [BitOrder::Lsb, BitOrder::Msb] {
+        let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+        let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+        {
+            let mut bw = BitWriter::new(&mut buf, order);
+            check(bw.order() == order, 1001)?;
+            check(bw.write_bits(0, 65) == Err(BitError::InvalidWidth), 1002)?;
+            bw.write_bits(0x5, 3).map_err(|_| 1003)?;
+            bw.write_bit(true).map_err(|_| 1004)?;
+            bw.write_bits(0xDEAD_BEEF_CAFE_BABE, 64).map_err(|_| 1005)?;
+            bw.write_bits(0, 0).map_err(|_| 1006)?;
+            bw.write_bits(0x123_4567_89AB_CDEF, 59).map_err(|_| 1007)?;
+            bw.write_aligned_bytes(b"SYNC").map_err(|_| 1008)?;
+            bw.write_bits(0b101, 3).map_err(|_| 1009)?;
+            let written = bw.finish_one_padded().map_err(|_| 1010)?;
+            check(written == buf.len(), 1011)?;
+        }
+
+        let mut br = BitReader::new(buf.as_bytes(), order);
+        check(br.order() == order && br.bit_position() == 0, 1012)?;
+        check(br.read_bits(65) == Err(BitError::InvalidWidth), 1013)?;
+        check(br.peek_bits(3) == Ok(0x5), 1014)?;
+        check(br.read_bits(3) == Ok(0x5), 1015)?;
+        check(br.read_bit() == Ok(true), 1016)?;
+        check(br.peek_bits(64) == Ok(0xDEAD_BEEF_CAFE_BABE), 1017)?;
+        check(br.read_bits(64) == Ok(0xDEAD_BEEF_CAFE_BABE), 1018)?;
+        check(br.read_bits(0) == Ok(0), 1019)?;
+        check(
+            br.read_bits(59) == Ok(0x123_4567_89AB_CDEF & ((1u64 << 59) - 1)),
+            1020,
+        )?;
+        check(br.read_aligned_bytes(4) == Ok(b"SYNC".as_slice()), 1021)?;
+        check(br.read_bits(3) == Ok(0b101), 1022)?;
+        // Remaining 5 padding bits must all be 1s from `finish_one_padded`
+        check(br.align_to_byte() == 0b1_1111, 1023)?;
+        check(
+            br.is_empty() && br.read_bit() == Err(BitError::UnexpectedEof),
+            1024,
+        )?;
+    }
+
+    // 2. Randomized variable-width (0..=64) round-trip + skip_bits + exact-capacity check
+    let mut rng = Rng::new(0xB17_C0DE);
+    let trials = if cfg!(miri) { 12 } else { 200 };
+    for order in [BitOrder::Lsb, BitOrder::Msb] {
+        for _ in 0..trials {
+            let mut widths = [0u32; 64];
+            let mut vals = [0u64; 64];
+            let mut total_bits = 0usize;
+            for i in 0..64 {
+                let w = (rng.next_u64() % 65) as u32;
+                let mask = if w == 64 {
+                    u64::MAX
+                } else if w == 0 {
+                    0
+                } else {
+                    (1u64 << w) - 1
+                };
+                widths[i] = w;
+                vals[i] = rng.next_u64() & mask;
+                total_bits += w as usize;
+            }
+            let exact_bytes = total_bits.div_ceil(8);
+            let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
+            // Exact capacity fit check
+            let mut exact_buf = ByteBuf::from_uninit_slice(&mut raw[..exact_bytes]);
+            {
+                let mut bw = BitWriter::new(&mut exact_buf, order);
+                for i in 0..64 {
+                    bw.write_bits(vals[i], widths[i]).map_err(|_| 1025)?;
+                }
+                check(bw.bits_written() == total_bits, 1026)?;
+                let n = bw.finish_zero_padded().map_err(|_| 1027)?;
+                check(n == exact_bytes, 1028)?;
+            }
+
+            let mut br = BitReader::new(exact_buf.as_bytes(), order);
+            for i in 0..64 {
+                if i % 7 == 0 && widths[i] > 0 {
+                    check(br.peek_bits(widths[i]) == Ok(vals[i]), 1029)?;
+                }
+                check(br.read_bits(widths[i]) == Ok(vals[i]), 1030)?;
+            }
+            check(br.align_to_byte() == 0, 1031)?;
+            check(br.is_empty(), 1032)?;
+
+            // Verify skip_bits jumps to exact position
+            let mut br2 = BitReader::new(exact_buf.as_bytes(), order);
+            let mut skipped = 0usize;
+            for &w in &widths[..32] {
+                skipped += w as usize;
+            }
+            br2.skip_bits(skipped).map_err(|_| 1033)?;
+            check(br2.bit_position() == skipped, 1034)?;
+            for i in 32..64 {
+                check(br2.read_bits(widths[i]) == Ok(vals[i]), 1035)?;
+            }
+        }
+    }
+
+    // 3. ZigZag & bit_width exact edges
+    for v in [0i32, -1, 1, -2, 2, i32::MIN, i32::MAX, -123_456, 789_012] {
+        check(zigzag_decode_i32(zigzag_encode_i32(v)) == v, 1040)?;
+    }
+    for v in [0i64, -1, 1, -2, 2, i64::MIN, i64::MAX, -9_876_543_210, 42] {
+        check(zigzag_decode_i64(zigzag_encode_i64(v)) == v, 1041)?;
+    }
+    check(
+        bit_width_u32(0) == 0 && bit_width_u32(1) == 1 && bit_width_u32(u32::MAX) == 32,
+        1042,
+    )?;
+    check(
+        bit_width_u64(0) == 0 && bit_width_u64(1) == 1 && bit_width_u64(u64::MAX) == 64,
+        1043,
+    )?;
+
+    // 4. BitPack exhaustive widths 0..=32 (u32) and 0..=64 (u64)
+    let mut enc_raw = [const { MaybeUninit::<u8>::uninit() }; 2048];
+    for width in 0u8..=32 {
+        let mask = if width == 32 {
+            u32::MAX
+        } else if width == 0 {
+            0
+        } else {
+            (1u32 << width) - 1
+        };
+        let mut src = [0u32; 37];
+        for s in &mut src {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *s = (rng.next_u64() as u32) & mask;
+            }
+        }
+        let mut enc = ByteBuf::from_uninit_slice(&mut enc_raw);
+        let written = bitpack_encode_u32(&src, width, &mut enc).map_err(|_| 1045)?;
+        check(
+            written == columnar::bitpack_encoded_len(src.len(), width).unwrap_or(usize::MAX),
+            1046,
+        )?;
+        let mut dec = [0xFFFF_FFFFu32; 37];
+        let consumed = bitpack_decode_u32(enc.as_bytes(), width, &mut dec).map_err(|_| 1047)?;
+        check(consumed == written && dec == src, 1048)?;
+    }
+    // Out-of-range value & invalid width errors
+    let mut enc = ByteBuf::from_uninit_slice(&mut enc_raw);
+    check(
+        bitpack_encode_u32(&[8], 3, &mut enc) == Err(ColumnarError::ValueOutOfRange),
+        1049,
+    )?;
+    check(
+        bitpack_encode_u32(&[0], 33, &mut enc) == Err(ColumnarError::InvalidBitWidth),
+        1050,
+    )?;
+    check(
+        bitpack_encode_u64(&[16], 4, &mut enc) == Err(ColumnarError::ValueOutOfRange),
+        1051,
+    )?;
+    check(
+        bitpack_encode_u64(&[0], 65, &mut enc) == Err(ColumnarError::InvalidBitWidth),
+        1052,
+    )?;
+
+    // Non-zero trailing padding bit rejected
+    check(
+        bitpack_decode_u32(&[0x80], 3, &mut [0u32; 1]) == Err(ColumnarError::Malformed),
+        1053,
+    )?;
+
+    for width in 0u8..=64 {
+        let mask = if width == 64 {
+            u64::MAX
+        } else if width == 0 {
+            0
+        } else {
+            (1u64 << width) - 1
+        };
+        let mut src = [0u64; 33];
+        for s in &mut src {
+            *s = rng.next_u64() & mask;
+        }
+        enc.clear();
+        let written = bitpack_encode_u64(&src, width, &mut enc).map_err(|_| 1054)?;
+        let mut dec = [u64::MAX; 33];
+        let consumed = bitpack_decode_u64(enc.as_bytes(), width, &mut dec).map_err(|_| 1055)?;
+        check(consumed == written && dec == src, 1056)?;
+    }
+
+    // 5. In-place delta transforms & Frame-of-Reference Delta-BitPack
+    let mut d32 = [10u32, 0, u32::MAX, 5, 5, 100];
+    let d32_orig = d32;
+    delta_encode_u32_in_place(&mut d32);
+    delta_decode_u32_in_place(&mut d32);
+    check(d32 == d32_orig, 1060)?;
+
+    let mut s32 = [i32::MIN, i32::MAX, 0, -1, 1, -42];
+    let s32_orig = s32;
+    delta_encode_i32_in_place(&mut s32);
+    delta_decode_i32_in_place(&mut s32);
+    check(s32 == s32_orig, 1061)?;
+
+    let mut d64 = [0u64, u64::MAX, 1, u64::MAX / 2, 100, 100];
+    let d64_orig = d64;
+    delta_encode_u64_in_place(&mut d64);
+    delta_decode_u64_in_place(&mut d64);
+    check(d64 == d64_orig, 1062)?;
+
+    let mut s64 = [i64::MIN, i64::MAX, -1, 0, 1, i64::MIN];
+    let s64_orig = s64;
+    delta_encode_i64_in_place(&mut s64);
+    delta_decode_i64_in_place(&mut s64);
+    check(s64 == s64_orig, 1063)?;
+
+    // Constant-stride monotonic timestamps compress to width == 0 (18 bytes for 100 values!)
+    let mut ts = [0u64; 100];
+    for (i, slot) in ts.iter_mut().enumerate() {
+        *slot = 1_700_000_000_000 + (i as u64) * 1_000;
+    }
+    enc.clear();
+    let ts_bytes = delta_bitpack_encode_u64(&ts, &mut enc).map_err(|_| 1064)?;
+    check(ts_bytes <= 20, 1065)?;
+    let mut ts_out = [0u64; 100];
+    let (n_dec, used) = delta_bitpack_decode_u64(enc.as_bytes(), &mut ts_out).map_err(|_| 1066)?;
+    check(n_dec == 100 && used == ts_bytes && ts_out == ts, 1067)?;
+
+    // Extreme u64/i64 boundary round-trips (empty, 1-elem, full-range wrap)
+    for slice in [
+        &[][..],
+        &[42u64][..],
+        &[0u64, u64::MAX, 0, u64::MAX, 1, u64::MAX - 1][..],
+    ] {
+        enc.clear();
+        let w = delta_bitpack_encode_u64(slice, &mut enc).map_err(|_| 1068)?;
+        let mut out = [0u64; 8];
+        let (cnt, used) = delta_bitpack_decode_u64(enc.as_bytes(), &mut out).map_err(|_| 1069)?;
+        check(
+            cnt == slice.len() && used == w && &out[..cnt] == slice,
+            1070,
+        )?;
+    }
+    for slice in [
+        &[][..],
+        &[i64::MIN][..],
+        &[i64::MIN, i64::MAX, i64::MIN, 0, -5, -10, -15][..],
+    ] {
+        enc.clear();
+        let w = delta_bitpack_encode_i64(slice, &mut enc).map_err(|_| 1071)?;
+        let mut out = [0i64; 8];
+        let (cnt, used) = delta_bitpack_decode_i64(enc.as_bytes(), &mut out).map_err(|_| 1072)?;
+        check(
+            cnt == slice.len() && used == w && &out[..cnt] == slice,
+            1073,
+        )?;
+    }
+
+    // 6. Byte RLE (empty, single, 2-repeat literal, 3-repeat run, 130+ split, random)
+    let mut rle_in = [0u8; 300];
+    for (i, b) in rle_in.iter_mut().enumerate() {
+        *b = if i < 150 {
+            b'A'
+        } else if i < 200 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (i as u8).wrapping_mul(37)
+            }
+        } else {
+            0xFF
+        };
+    }
+    enc.clear();
+    let rle_written = rle_encode_bytes(&rle_in, &mut enc).map_err(|_| 1075)?;
+    check(rle_written < 100, 1076)?;
+    let mut dec_raw = [const { MaybeUninit::<u8>::uninit() }; 320];
+    let mut dec_buf = ByteBuf::from_uninit_slice(&mut dec_raw);
+    let rle_dec = rle_decode_bytes(enc.as_bytes(), &mut dec_buf).map_err(|_| 1077)?;
+    check(
+        rle_dec == rle_in.len() && dec_buf.as_bytes() == rle_in,
+        1078,
+    )?;
+    // Truncated byte RLE errors atomically
+    let saved_len = dec_buf.len();
+    check(
+        rle_decode_bytes(&[0x85], &mut dec_buf) == Err(ColumnarError::UnexpectedEof),
+        1079,
+    )?;
+    check(dec_buf.len() == saved_len, 1080)?;
+
+    // 7. Hybrid RLE/BitPack for u32 & u64 (all-zero, constant, mixed runs+random, full width)
+    let mut h32 = [0u32; 128];
+    for (i, slot) in h32.iter_mut().enumerate() {
+        *slot = if i < 40 {
+            7
+        } else if i < 64 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (i as u32) * 3
+            }
+        } else if i < 100 {
+            1023
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (rng.next_u64() as u32) & 0x3FF
+            }
+        };
+    }
+    enc.clear();
+    let h32_w = rle_bitpack_encode_u32(&h32, &mut enc).map_err(|_| 1082)?;
+    let mut h32_out = [0u32; 128];
+    let (h32_cnt, h32_used) =
+        rle_bitpack_decode_u32(enc.as_bytes(), &mut h32_out).map_err(|_| 1083)?;
+    check(h32_cnt == 128 && h32_used == h32_w && h32_out == h32, 1084)?;
+
+    let mut h64 = [0u64; 96];
+    for (i, slot) in h64.iter_mut().enumerate() {
+        *slot = if i < 32 {
+            u64::MAX
+        } else if i < 64 {
+            rng.next_u64()
+        } else {
+            0xDEAD_BEEF
+        };
+    }
+    enc.clear();
+    let h64_w = rle_bitpack_encode_u64(&h64, &mut enc).map_err(|_| 1085)?;
+    let mut h64_out = [0u64; 96];
+    let (h64_cnt, h64_used) =
+        rle_bitpack_decode_u64(enc.as_bytes(), &mut h64_out).map_err(|_| 1086)?;
+    check(h64_cnt == 96 && h64_used == h64_w && h64_out == h64, 1087)?;
+
+    // All-zero and empty hybrid RLE/BitPack
+    for z in [&[][..], &[0u32; 32][..]] {
+        enc.clear();
+        let w = rle_bitpack_encode_u32(z, &mut enc).map_err(|_| 1088)?;
+        let mut out = [99u32; 32];
+        let (cnt, used) = rle_bitpack_decode_u32(enc.as_bytes(), &mut out).map_err(|_| 1089)?;
+        check(cnt == z.len() && used == w && &out[..cnt] == z, 1090)?;
+    }
+
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_fixed_vec(args)?;
     test_ring_buf(args)?;
@@ -1716,6 +2074,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_fixed_table(args)?;
     test_bytes_and_str(args)?;
     test_inline_vec_and_str()?;
+    test_bit_io_and_columnar()?;
     test_differential_fuzz(args)?;
     #[cfg(not(miri))]
     test_guard_pages_and_zero_faults(args)?;

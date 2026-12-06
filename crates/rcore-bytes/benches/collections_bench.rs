@@ -14,7 +14,11 @@ use core::mem::MaybeUninit;
 
 use rcore_alloc::{Align, MemoryMap};
 use rcore_bytes::ArenaBytesExt;
-use rcore_bytes::{ByteBuf, ByteReader};
+use rcore_bytes::columnar::{
+    bitpack_decode_u32, bitpack_encode_u32, delta_bitpack_decode_u64, delta_bitpack_encode_u64,
+    rle_bitpack_decode_u32, rle_bitpack_encode_u32,
+};
+use rcore_bytes::{BitReader, BitWriter, ByteBuf, ByteReader};
 use rcore_collections::ArenaCollectionsExt;
 use rcore_collections::SlotKey;
 use rcore_sys::ProcessArgs;
@@ -432,6 +436,107 @@ fn bench_bytes(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(),
     Ok(())
 }
 
+fn bench_bit_io_and_columnar(full: bool, out: &mut BenchOut) -> Result<(), i32> {
+    let trials = if full { 64usize } else { 4usize };
+    let iters = if full { 4_096u64 } else { 16u64 };
+
+    let mut vals32 = [0u32; 256];
+    let mut vals64 = [0u64; 256];
+    let mut dec32 = [0u32; 256];
+    let mut dec64 = [0u64; 256];
+    for i in 0..256 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            vals32[i] = ((i * 31 + 7) & 0x1FFF) as u32;
+        }
+        vals64[i] = 1_700_000_000_000 + (i as u64) * 1_000 + ((i as u64) & 7);
+    }
+
+    let mut raw = [const { MaybeUninit::<u8>::uninit() }; 2048];
+    let mut bp_ps = [0u64; 256];
+    let mut delta_ps = [0u64; 256];
+    let mut rle_ps = [0u64; 256];
+    let mut bitio_ps = [0u64; 256];
+
+    for t in 0..trials {
+        let t0 = rcore_sys::monotonic_nanos().map_err(|_| 70)?;
+        for _ in 0..iters {
+            let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+            let _ = bitpack_encode_u32(black_box(&vals32), 13, &mut buf);
+            let _ = bitpack_decode_u32(buf.as_bytes(), 13, black_box(&mut dec32));
+        }
+        let t1 = rcore_sys::monotonic_nanos().map_err(|_| 71)?;
+        bp_ps[t] = (t1.saturating_sub(t0) * 1000) / (iters * 256);
+
+        let t2 = rcore_sys::monotonic_nanos().map_err(|_| 72)?;
+        for _ in 0..iters {
+            let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+            let _ = delta_bitpack_encode_u64(black_box(&vals64), &mut buf);
+            let _ = delta_bitpack_decode_u64(buf.as_bytes(), black_box(&mut dec64));
+        }
+        let t3 = rcore_sys::monotonic_nanos().map_err(|_| 73)?;
+        delta_ps[t] = (t3.saturating_sub(t2) * 1000) / (iters * 256);
+
+        let t4 = rcore_sys::monotonic_nanos().map_err(|_| 74)?;
+        for _ in 0..iters {
+            let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+            let _ = rle_bitpack_encode_u32(black_box(&vals32), &mut buf);
+            let _ = rle_bitpack_decode_u32(buf.as_bytes(), black_box(&mut dec32));
+        }
+        let t5 = rcore_sys::monotonic_nanos().map_err(|_| 75)?;
+        rle_ps[t] = (t5.saturating_sub(t4) * 1000) / (iters * 256);
+
+        let t6 = rcore_sys::monotonic_nanos().map_err(|_| 76)?;
+        for _ in 0..iters {
+            let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+            {
+                let mut bw = BitWriter::new_msb(&mut buf);
+                for &v in black_box(&vals32) {
+                    let _ = bw.write_bits(u64::from(v), 13);
+                }
+                let _ = bw.finish_one_padded();
+            }
+            let mut br = BitReader::new_msb(buf.as_bytes());
+            let mut acc = 0u64;
+            for _ in 0..256 {
+                acc ^= br.read_bits(13).unwrap_or(0);
+            }
+            let _ = black_box(acc);
+        }
+        let t7 = rcore_sys::monotonic_nanos().map_err(|_| 77)?;
+        bitio_ps[t] = (t7.saturating_sub(t6) * 1000) / (iters * 256);
+    }
+
+    if full {
+        out.print_hist(
+            b"bitpack_u32_13b_rt_256    ",
+            &mut bp_ps[..trials],
+            1,
+            b"ps/el",
+        );
+        out.print_hist(
+            b"delta_bitpack_u64_rt_256  ",
+            &mut delta_ps[..trials],
+            1,
+            b"ps/el",
+        );
+        out.print_hist(
+            b"rle_bitpack_u32_rt_256    ",
+            &mut rle_ps[..trials],
+            1,
+            b"ps/el",
+        );
+        out.print_hist(
+            b"bit_io_msb_13b_rt_256     ",
+            &mut bitio_ps[..trials],
+            1,
+            b"ps/el",
+        );
+    }
+
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     let full = is_full_mode(args);
     let mut out = BenchOut::new();
@@ -439,6 +544,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     bench_bitset_and_slotmap(args, full, &mut out)?;
     bench_fixed_table(args, full, &mut out)?;
     bench_bytes(args, full, &mut out)?;
+    bench_bit_io_and_columnar(full, &mut out)?;
     Ok(())
 }
 

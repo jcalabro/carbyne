@@ -1,7 +1,7 @@
 //! RFC 3986 percent-encoding and `application/x-www-form-urlencoded` codecs.
 
 use rcore_bytes::ByteBuf;
-use rcore_collections::CapError;
+use rcore_collections::{CapError, SmallBitSet};
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -15,26 +15,20 @@ pub enum PercentDecodeError {
 /// Bitset of ASCII bytes that pass through unescaped (RFC 3986).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeSet {
-    safe_lo: u64,
-    safe_hi: u64,
+    safe: SmallBitSet<2>,
 }
 
 impl EncodeSet {
     #[must_use]
     pub const fn new(allow_extra: &[u8]) -> Self {
-        let mut lo = 0u64;
-        let mut hi = 0u64;
+        let mut safe = SmallBitSet::<2>::new();
         // RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~"
         let mut b = 0u8;
         while b < 128 {
             let unreserved =
                 b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_' || b == b'~';
             if unreserved {
-                if b < 64 {
-                    lo |= 1u64 << b;
-                } else {
-                    hi |= 1u64 << (b - 64);
-                }
+                let _ = safe.try_set(b as usize);
             }
             b += 1;
         }
@@ -42,32 +36,19 @@ impl EncodeSet {
         while i < allow_extra.len() {
             #[allow(clippy::indexing_slicing)]
             let c = allow_extra[i];
-            // Never permit `%` unescaped or non-ASCII bytes.
+            // Never permit `%` unescaped or non-ASCII bytes (`SmallBitSet<2>` rejects >= 128).
             if c != b'%' {
-                if c < 64 {
-                    lo |= 1u64 << c;
-                } else if c < 128 {
-                    hi |= 1u64 << (c - 64);
-                }
+                let _ = safe.try_set(c as usize);
             }
             i += 1;
         }
-        Self {
-            safe_lo: lo,
-            safe_hi: hi,
-        }
+        Self { safe }
     }
 
     #[must_use]
     #[inline]
     pub const fn is_unencoded(self, b: u8) -> bool {
-        if b < 64 {
-            (self.safe_lo & (1u64 << b)) != 0
-        } else if b < 128 {
-            (self.safe_hi & (1u64 << (b - 64))) != 0
-        } else {
-            false
-        }
+        self.safe.test(b as usize)
     }
 }
 

@@ -851,11 +851,11 @@ where
         self.hasher.hash_one(key)
     }
 
-    /// Looks up `key` and returns a shared reference to its value.
+    /// Looks up `key` and returns shared references to its `(K, V)` entry.
     #[must_use]
     #[inline]
     #[allow(unsafe_code)]
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -863,7 +863,19 @@ where
         let idx = self.find_index(key)?;
         let slot = self.slots.get(idx)?;
         // SAFETY: `find_index` returned an occupied bucket holding an initialized `(K, V)`.
-        Some(unsafe { &slot.assume_init_ref().1 })
+        let (k, v) = unsafe { slot.assume_init_ref() };
+        Some((k, v))
+    }
+
+    /// Looks up `key` and returns a shared reference to its value.
+    #[must_use]
+    #[inline]
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.get_key_value(key).map(|(_, v)| v)
     }
 
     /// Looks up `key` and returns a mutable reference to its value.
@@ -1009,10 +1021,10 @@ where
         self.find_insert_slot(hash)
     }
 
-    /// Removes `key` from the table and returns its value, or `None` if absent.
+    /// Removes `key` from the table and returns its `(K, V)` entry, or `None` if absent.
     #[inline]
     #[allow(unsafe_code)]
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -1043,11 +1055,21 @@ where
 
         let slot = self.slots.get_mut(idx)?;
         // SAFETY: `find_index` proved `slots[idx]` was occupied; we move `(K, V)` out.
-        let (_k, v) = unsafe { slot.assume_init_read() };
+        let pair = unsafe { slot.assume_init_read() };
         uninit_buf::poison_slot(slot);
         self.len = self.len.wrapping_sub(1);
 
-        Some(v)
+        Some(pair)
+    }
+
+    /// Removes `key` from the table and returns its value, or `None` if absent.
+    #[inline]
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.remove_entry(key).map(|(_, v)| v)
     }
 
     /// Compacts tombstones back to `CTRL_EMPTY` and relocates displaced entries in-place

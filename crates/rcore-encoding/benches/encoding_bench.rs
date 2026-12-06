@@ -1,17 +1,24 @@
 #![no_std]
 #![no_main]
-#![allow(clippy::too_many_lines)]
+#![allow(clippy::too_many_lines, clippy::similar_names)]
 
 use core::hint::black_box;
 use core::mem::MaybeUninit;
 
 use rcore_alloc::{Align, MemoryMap};
 use rcore_bytes::{ByteBuf, InlineStr};
+use rcore_encoding::base32;
+use rcore_encoding::base58;
+use rcore_encoding::base62;
 use rcore_encoding::base64;
+use rcore_encoding::cbor::{self, CborOptions, CborReader, CborValue};
+use rcore_encoding::csv::{self, CsvConfig, CsvReader, CsvWriter};
 use rcore_encoding::json::{
     DEFAULT_MAX_DEPTH, JsonReader, JsonValue, JsonWriter, from_bytes, parse_value_in, to_byte_buf,
 };
-use rcore_encoding::json_struct;
+use rcore_encoding::toml::{self, TomlValue};
+use rcore_encoding::yaml::{self, YamlLimits, YamlValue};
+use rcore_encoding::{cbor_struct, csv_row, json_struct, toml_struct, yaml_struct};
 use rcore_sys::{ProcessArgs, monotonic_nanos};
 
 rcore_sys::entry!(main);
@@ -27,6 +34,42 @@ struct BenchOrder {
 }
 
 json_struct!(BenchOrder {
+    id: u64,
+    user: InlineStr<32>,
+    symbol: InlineStr<16>,
+    price: f64,
+    qty: u32,
+    buy: bool,
+});
+
+csv_row!(BenchOrder {
+    id: u64,
+    user: InlineStr<32>,
+    symbol: InlineStr<16>,
+    price: f64,
+    qty: u32,
+    buy: bool,
+});
+
+cbor_struct!(BenchOrder {
+    id: u64,
+    user: InlineStr<32>,
+    symbol: InlineStr<16>,
+    price: f64,
+    qty: u32,
+    buy: bool,
+});
+
+toml_struct!(BenchOrder {
+    id: u64,
+    user: InlineStr<32>,
+    symbol: InlineStr<16>,
+    price: f64,
+    qty: u32,
+    buy: bool,
+});
+
+yaml_struct!(BenchOrder {
     id: u64,
     user: InlineStr<32>,
     symbol: InlineStr<16>,
@@ -192,6 +235,241 @@ fn main(args: ProcessArgs) -> i32 {
     report(
         b"base64_4k_roundtrip",
         u64::try_from(u128::from(b64_iters * 4096) * 1_000 / u128::from(dt4.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    // 6. Base32 encode/decode throughput (4 KiB)
+    let mut b32_enc_raw = [const { MaybeUninit::<u8>::uninit() }; 7000];
+    let t5 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..b64_iters {
+        let mut eb = ByteBuf::from_uninit_slice(&mut b32_enc_raw);
+        let mut db = ByteBuf::from_uninit_slice(&mut b64_dec_raw);
+        let _ = base32::RFC4648.encode(black_box(&src), &mut eb);
+        let _ = base32::RFC4648.decode(eb.as_bytes(), &mut db);
+        acc ^= db.len() as u64;
+    }
+    let dt5 = monotonic_nanos().unwrap_or(0).saturating_sub(t5);
+    report(
+        b"base32_4k_roundtrip",
+        u64::try_from(u128::from(b64_iters * 4096) * 1_000 / u128::from(dt5.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    // 7. Base58 & Base62 (32-byte key / hash round-trip)
+    let key32 = [0x5Au8; 32];
+    let mut small_enc = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let mut small_dec = [const { MaybeUninit::<u8>::uninit() }; 64];
+    let k_iters = iters / 4;
+    let t6 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..k_iters {
+        let mut eb = ByteBuf::from_uninit_slice(&mut small_enc);
+        let mut db = ByteBuf::from_uninit_slice(&mut small_dec);
+        let _ = base58::BITCOIN.encode(black_box(&key32), &mut eb);
+        let _ = base58::BITCOIN.decode(eb.as_bytes(), &mut db);
+        acc ^= db.len() as u64;
+    }
+    let dt6 = monotonic_nanos().unwrap_or(0).saturating_sub(t6);
+    report(b"base58_32b_roundtrip", dt6 / k_iters.max(1), b" ns/op");
+
+    let t7 = monotonic_nanos().unwrap_or(0);
+    for i in 0..iters {
+        let mut eb = ByteBuf::from_uninit_slice(&mut small_enc);
+        let _ = base62::encode_u64(black_box(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)), &mut eb);
+        acc ^= base62::decode_u64(eb.as_bytes()).unwrap_or(0);
+    }
+    let dt7 = monotonic_nanos().unwrap_or(0).saturating_sub(t7);
+    report(b"base62_u64_roundtrip", dt7 / iters.max(1), b" ns/op");
+
+    // 8. CSV Layer A / B / C
+    let mut csv_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut csv_buf = ByteBuf::from_uninit_slice(&mut csv_raw);
+    {
+        let mut cw = CsvWriter::new(&mut csv_buf);
+        let _ = csv::CsvEncodeRow::csv_encode_row(&sample, &mut cw);
+    }
+    let csv_bytes = csv_buf.as_bytes();
+    let csv_total = iters * (csv_bytes.len() as u64);
+    let t8 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..iters {
+        let mut r = CsvReader::new(black_box(csv_bytes));
+        if r.next_row().unwrap_or(false)
+            && let Ok(o) = <BenchOrder as csv::CsvDecodeRow>::csv_decode_row(&mut r)
+        {
+            acc ^= o.id ^ u64::from(o.qty);
+        }
+    }
+    let dt8 = monotonic_nanos().unwrap_or(0).saturating_sub(t8);
+    report(
+        b"csv_layerC_macro_decode",
+        u64::try_from(u128::from(csv_total) * 1_000 / u128::from(dt8.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    let t8b = monotonic_nanos().unwrap_or(0);
+    for _ in 0..(iters / 2) {
+        let mut doc_sc = arena.checkpoint();
+        if let Ok(tbl) = csv::parse_table_in(
+            &mut doc_sc,
+            &mut scratch,
+            black_box(csv_bytes),
+            CsvConfig::RFC4180,
+            false,
+        ) {
+            acc ^= tbl.row_count() as u64;
+        }
+    }
+    let dt8b = monotonic_nanos().unwrap_or(0).saturating_sub(t8b);
+    report(
+        b"csv_layerB_table_decode",
+        u64::try_from(
+            u128::from((iters / 2) * (csv_bytes.len() as u64)) * 1_000 / u128::from(dt8b.max(1)),
+        )
+        .unwrap_or(0),
+        b" MB/s",
+    );
+
+    // 9. CBOR Layer A / B / C
+    let mut cbor_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut cbor_buf = ByteBuf::from_uninit_slice(&mut cbor_raw);
+    let _ = cbor::to_byte_buf(&sample, &mut cbor_buf);
+    let cbor_bytes = cbor_buf.as_bytes();
+    let cbor_total = iters * (cbor_bytes.len() as u64);
+
+    let t9a = monotonic_nanos().unwrap_or(0);
+    for _ in 0..iters {
+        let mut r = CborReader::new(black_box(cbor_bytes));
+        if let Ok(Some(len)) = r.begin_map() {
+            for _ in 0..len {
+                match r.read_text() {
+                    Ok("id" | "qty") => acc ^= r.read_u64().unwrap_or(0),
+                    Ok("buy") => acc ^= u64::from(r.read_bool().unwrap_or(false)),
+                    Ok("price") => acc ^= r.read_f64().unwrap_or(0.0).to_bits(),
+                    _ => {
+                        let _ = r.skip_value();
+                    }
+                }
+            }
+        }
+    }
+    let dt9a = monotonic_nanos().unwrap_or(0).saturating_sub(t9a);
+    report(
+        b"cbor_layerA_stream_decode",
+        u64::try_from(u128::from(cbor_total) * 1_000 / u128::from(dt9a.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    let t9b = monotonic_nanos().unwrap_or(0);
+    for _ in 0..iters {
+        let mut doc_sc = arena.checkpoint();
+        if let Ok(v) = cbor::parse_value_in(
+            &mut doc_sc,
+            &mut scratch,
+            black_box(cbor_bytes),
+            CborOptions::DEFAULT,
+        ) {
+            acc ^= v.get_text("id").and_then(CborValue::as_u64).unwrap_or(0);
+        }
+    }
+    let dt9b = monotonic_nanos().unwrap_or(0).saturating_sub(t9b);
+    report(
+        b"cbor_layerB_dom_decode",
+        u64::try_from(u128::from(cbor_total) * 1_000 / u128::from(dt9b.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    let t9c = monotonic_nanos().unwrap_or(0);
+    for _ in 0..iters {
+        if let Ok(o) = cbor::from_bytes::<BenchOrder>(black_box(cbor_bytes)) {
+            acc ^= o.id ^ u64::from(o.qty);
+        }
+    }
+    let dt9c = monotonic_nanos().unwrap_or(0).saturating_sub(t9c);
+    report(
+        b"cbor_layerC_macro_decode",
+        u64::try_from(u128::from(cbor_total) * 1_000 / u128::from(dt9c.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    // 10. TOML Layer B & C
+    let mut toml_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut toml_buf = ByteBuf::from_uninit_slice(&mut toml_raw);
+    let _ = toml::to_byte_buf(&sample, &mut toml_buf);
+    let toml_bytes = toml_buf.as_bytes();
+    let struct_iters = iters / 4;
+    let toml_total = struct_iters * (toml_bytes.len() as u64);
+
+    let t10 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..struct_iters {
+        let mut doc_sc = arena.checkpoint();
+        if let Ok(v) = toml::parse_document_in(&mut doc_sc, &mut scratch, black_box(toml_bytes)) {
+            acc ^= v.get("id").and_then(TomlValue::as_u64).unwrap_or(0);
+        }
+    }
+    let dt10 = monotonic_nanos().unwrap_or(0).saturating_sub(t10);
+    report(
+        b"toml_layerB_dom_decode",
+        u64::try_from(u128::from(toml_total) * 1_000 / u128::from(dt10.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    let t10c = monotonic_nanos().unwrap_or(0);
+    for _ in 0..struct_iters {
+        let mut doc_sc = arena.checkpoint();
+        if let Ok(o) =
+            toml::from_bytes_in::<BenchOrder>(&mut doc_sc, &mut scratch, black_box(toml_bytes))
+        {
+            acc ^= o.id ^ u64::from(o.qty);
+        }
+    }
+    let dt10c = monotonic_nanos().unwrap_or(0).saturating_sub(t10c);
+    report(
+        b"toml_layerC_macro_decode",
+        u64::try_from(u128::from(toml_total) * 1_000 / u128::from(dt10c.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    // 11. YAML Layer B & C
+    let mut yaml_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut yaml_buf = ByteBuf::from_uninit_slice(&mut yaml_raw);
+    let _ = yaml::to_byte_buf(&sample, &mut yaml_buf);
+    let yaml_bytes = yaml_buf.as_bytes();
+    let yaml_total = struct_iters * (yaml_bytes.len() as u64);
+
+    let t11 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..struct_iters {
+        let mut doc_sc = arena.checkpoint();
+        if let Ok(v) = yaml::parse_document_in(
+            &mut doc_sc,
+            &mut scratch,
+            black_box(yaml_bytes),
+            YamlLimits::DEFAULT,
+        ) {
+            acc ^= v.get("id").and_then(YamlValue::as_u64).unwrap_or(0);
+        }
+    }
+    let dt11 = monotonic_nanos().unwrap_or(0).saturating_sub(t11);
+    report(
+        b"yaml_layerB_dom_decode",
+        u64::try_from(u128::from(yaml_total) * 1_000 / u128::from(dt11.max(1))).unwrap_or(0),
+        b" MB/s",
+    );
+
+    let t11c = monotonic_nanos().unwrap_or(0);
+    for _ in 0..struct_iters {
+        let mut doc_sc = arena.checkpoint();
+        if let Ok(o) = yaml::from_bytes_in::<BenchOrder>(
+            &mut doc_sc,
+            &mut scratch,
+            black_box(yaml_bytes),
+            YamlLimits::DEFAULT,
+        ) {
+            acc ^= o.id ^ u64::from(o.qty);
+        }
+    }
+    let dt11c = monotonic_nanos().unwrap_or(0).saturating_sub(t11c);
+    report(
+        b"yaml_layerC_macro_decode",
+        u64::try_from(u128::from(yaml_total) * 1_000 / u128::from(dt11c.max(1))).unwrap_or(0),
         b" MB/s",
     );
 

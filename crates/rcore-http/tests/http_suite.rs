@@ -1984,8 +1984,15 @@ fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
         Ok(1)
     });
 
-    check(res.is_ok(), 601)?;
-    Ok(())
+    let allow_enosys = args.args().skip(1).any(|a| a == b"--allow-enosys");
+    match res {
+        Ok(_) => Ok(()),
+        Err(rcore_runtime::ShardedError::Reactor {
+            err: rcore_runtime::RuntimeError::UnsupportedKernel,
+            ..
+        }) if allow_enosys => Ok(()),
+        Err(_) => Err(601),
+    }
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {

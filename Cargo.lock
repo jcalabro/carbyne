@@ -68,6 +68,7 @@ dependencies = [
  "rcore-collections",
  "rcore-sys",
  "rcore-text",
+ "rcore-time",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 [package]
 name = "rcore-encoding"
-description = "Zero-allocation binary-to-text, varint, and unified A+B+C structured data codecs (JSON)"
+description = "Zero-allocation binary-to-text, varint, and unified A+B+C structured data codecs (JSON, TOML, YAML 1.2, CBOR, CSV)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,6 +21,7 @@ rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
 rcore-collections = { workspace = true }
 rcore-bytes = { workspace = true }
+rcore-time = { workspace = true }
 rcore-text = { workspace = true }
 
 [[test]]

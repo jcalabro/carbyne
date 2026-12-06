@@ -1239,7 +1239,7 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
         flags: CompletionFlags::NONE,
     }; 64];
     let mut reaped_total = 0u32;
-    let mut seen_bits = [0u64; 256];
+    let mut seen_bits = rcore_collections::SmallBitSet::<256>::new();
     let mut xor_acc = 0u64;
     let mut expected_xor = 0u64;
     for i in 0..FLOOD_TOTAL {
@@ -1280,14 +1280,12 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
                             fail(137, b"CQE error in EBUSY overflow relief");
                         }
                         let idx = (cqe.user_data & 0xFFFF_FFFF) as usize;
-                        if idx >= FLOOD_TOTAL as usize {
-                            fail(137, b"CQE index out of bounds in overflow relief");
+                        if seen_bits.try_set(idx) != Ok(false) {
+                            fail(
+                                137,
+                                b"duplicate or out-of-bounds CQE key during CQ overflow!",
+                            );
                         }
-                        let mask_bit = 1u64 << (idx & 63);
-                        if (seen_bits[idx >> 6] & mask_bit) != 0 {
-                            fail(137, b"duplicate CQE key during CQ overflow!");
-                        }
-                        seen_bits[idx >> 6] |= mask_bit;
                         xor_acc ^= cqe.user_data;
                         reaped_total += 1;
                     }
@@ -1318,20 +1316,18 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
                 fail(137, b"CQE error in 16k overflow drain");
             }
             let idx = (cqe.user_data & 0xFFFF_FFFF) as usize;
-            if idx >= FLOOD_TOTAL as usize {
-                fail(137, b"CQE index out of bounds in 16k overflow drain");
+            if seen_bits.try_set(idx) != Ok(false) {
+                fail(
+                    137,
+                    b"duplicate or out-of-bounds CQE key in 16k overflow drain!",
+                );
             }
-            let mask_bit = 1u64 << (idx & 63);
-            if (seen_bits[idx >> 6] & mask_bit) != 0 {
-                fail(137, b"duplicate CQE key in 16k overflow drain!");
-            }
-            seen_bits[idx >> 6] |= mask_bit;
             xor_acc ^= cqe.user_data;
             reaped_total += 1;
         }
     }
 
-    if seen_bits.iter().any(|&w| w != u64::MAX) {
+    if seen_bits.count_ones() != FLOOD_TOTAL as usize {
         fail(138, b"missing CQE key in 16k CQ overflow bitset!");
     }
 

@@ -14,12 +14,17 @@
 
 //! Explicit, bounds-checked byte builders, zero-copy readers, and bounded UTF-8 strings.
 
+#[forbid(unsafe_code)]
+mod bit_io;
 mod byte_buf;
 #[forbid(unsafe_code)]
 mod byte_reader;
+#[forbid(unsafe_code)]
+pub mod columnar;
 mod fixed_str;
 mod inline_str;
 
+pub use bit_io::{BitError, BitOrder, BitReader, BitWriter};
 pub use byte_buf::{ByteBuf, CStrError};
 #[doc(hidden)]
 pub use byte_buf::{
@@ -27,6 +32,7 @@ pub use byte_buf::{
     str_from_utf8_fast,
 };
 pub use byte_reader::ByteReader;
+pub use columnar::ColumnarError;
 pub use fixed_str::FixedStr;
 pub use inline_str::InlineStr;
 

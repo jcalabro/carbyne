@@ -19,6 +19,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "cpu_and_invariant_suite",
     "kernel_edge_runner",
     "alloc_suite",
+    "collections_ext_suite",
     "collections_suite",
     "hash_suite",
     "text_suite",

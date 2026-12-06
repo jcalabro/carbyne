@@ -17,9 +17,15 @@
 //! [`SourceSpan`] diagnostics.
 
 #[forbid(unsafe_code)]
+pub mod enc;
+#[forbid(unsafe_code)]
 pub mod float;
 #[forbid(unsafe_code)]
+pub mod glob;
+#[forbid(unsafe_code)]
 mod pow5_table;
+#[forbid(unsafe_code)]
+pub mod regex;
 pub mod search;
 #[forbid(unsafe_code)]
 pub mod span;
@@ -28,7 +34,10 @@ pub mod strings;
 #[forbid(unsafe_code)]
 pub mod units;
 
+pub use enc::{Bom, EncError, char_display_width, detect_bom, str_display_width, strip_bom};
 pub use float::{FloatParseError, format_f32, format_f64, parse_f32, parse_f64};
+pub use glob::{glob_match, glob_match_path};
+pub use regex::{Captures, FindIter, Match, Regex, RegexError};
 pub use search::{
     Utf8Error, eq_ignore_ascii_case, find_crlf, is_ascii, memchr, memchr2, memchr3, memmem,
     memrchr, rmemmem, validate_utf8,

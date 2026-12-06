@@ -4,10 +4,16 @@
 
 use core::mem::MaybeUninit;
 
+use rcore_alloc::MemoryMap;
 #[cfg(not(miri))]
-use rcore_alloc::{GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
+use rcore_alloc::{GuardPolicy, HugePagePolicy, MapConfig, PrefaultPolicy};
 use rcore_bytes::ByteBuf;
 use rcore_sys::{CpuFeatures, ProcessArgs};
+use rcore_text::enc::{
+    self, Bom, EncError, char_display_width, detect_bom, str_display_width, strip_bom,
+};
+use rcore_text::glob::{glob_match, glob_match_path};
+use rcore_text::regex::{Regex, RegexError};
 use rcore_text::search::{memchr_with_features, memchr2_with_features, memchr3_with_features};
 use rcore_text::{
     FloatParseError, IntParseError, LineCol, SourceSpan, ceil_char_boundary, cut, cut_last,
@@ -456,13 +462,267 @@ fn test_simd_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
+    // 1. BOM detection & stripping (including UTF-32LE vs UTF-16LE prefix ambiguity)
+    check(
+        detect_bom(&[0xEF, 0xBB, 0xBF, b'a']) == Some(Bom::Utf8),
+        500,
+    )?;
+    check(
+        detect_bom(&[0xFF, 0xFE, 0x00, 0x00, 1]) == Some(Bom::Utf32Le),
+        501,
+    )?;
+    check(
+        detect_bom(&[0x00, 0x00, 0xFE, 0xFF]) == Some(Bom::Utf32Be),
+        502,
+    )?;
+    check(
+        detect_bom(&[0xFF, 0xFE, b'a', 0]) == Some(Bom::Utf16Le),
+        503,
+    )?;
+    check(
+        detect_bom(&[0xFE, 0xFF, 0, b'a']) == Some(Bom::Utf16Be),
+        504,
+    )?;
+    check(
+        strip_bom(b"\xEF\xBB\xBFhello") == (Some(Bom::Utf8), b"hello".as_slice()),
+        505,
+    )?;
+
+    // 2. UTF-8 <-> UTF-16LE/BE strict + WTF-8 unpaired-surrogate round-trip
+    let sample = "Hello, 世界 🦀 €!";
+    let mut raw1 = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut raw2 = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut b1 = ByteBuf::from_uninit_slice(&mut raw1);
+    let mut b2 = ByteBuf::from_uninit_slice(&mut raw2);
+    let _ = enc::utf8_to_utf16le(sample, &mut b1).map_err(|_| 510)?;
+    let _ = enc::utf16le_to_utf8(b1.as_bytes(), &mut b2).map_err(|_| 511)?;
+    check(b2.as_bytes() == sample.as_bytes(), 512)?;
+
+    b1.clear();
+    b2.clear();
+    let _ = enc::utf8_to_utf16be(sample, &mut b1).map_err(|_| 513)?;
+    let _ = enc::utf16be_to_utf8(b1.as_bytes(), &mut b2).map_err(|_| 514)?;
+    check(b2.as_bytes() == sample.as_bytes(), 515)?;
+
+    // Strict rejects lone surrogate & odd length
+    check(
+        enc::utf16le_to_utf8(&[0x00, 0xD8], &mut b2)
+            == Err(EncError::InvalidSurrogate { offset: 0 }),
+        516,
+    )?;
+    check(
+        enc::utf16le_to_utf8(&[0x41], &mut b2) == Err(EncError::OddLength),
+        517,
+    )?;
+
+    // WTF-8 preserves lone high + lone low surrogates separated by ASCII, while combining valid pairs
+    let odd_utf16 = [
+        0x41u8, 0x00, // 'A'
+        0x00, 0xD8, // lone high surrogate U+D800
+        0x42, 0x00, // 'B'
+        0x00, 0xDC, // lone low surrogate U+DC00
+        0x3D, 0xD8, 0x80, 0xDD, // valid surrogate pair U+1F580
+    ];
+    b1.clear();
+    b2.clear();
+    let _ = enc::utf16le_to_wtf8(&odd_utf16, &mut b1).map_err(|_| 518)?;
+    let _ = enc::wtf8_to_utf16le(b1.as_bytes(), &mut b2).map_err(|_| 519)?;
+    check(b2.as_bytes() == odd_utf16, 520)?;
+    // Non-canonical WTF-8 (adjacent high + low 3-byte surrogates) MUST be rejected
+    let bad_wtf8 = [0xED, 0xA0, 0x80, 0xED, 0xB0, 0x80];
+    check(
+        enc::wtf8_to_utf16le(&bad_wtf8, &mut b2) == Err(EncError::InvalidSurrogate { offset: 3 }),
+        521,
+    )?;
+
+    // 3. UTF-32LE / UTF-32BE round-trip + invalid code point rejection
+    b1.clear();
+    b2.clear();
+    let _ = enc::utf8_to_utf32le(sample, &mut b1).map_err(|_| 522)?;
+    let _ = enc::utf32le_to_utf8(b1.as_bytes(), &mut b2).map_err(|_| 523)?;
+    check(b2.as_bytes() == sample.as_bytes(), 524)?;
+    check(
+        enc::utf32le_to_utf8(&[0x00, 0xD8, 0x00, 0x00], &mut b2)
+            == Err(EncError::InvalidCodePoint { offset: 0 }),
+        525,
+    )?;
+
+    // 4. Latin-1 & Windows-1252 (exact WHATWG vectors)
+    let latin1_in = b"ASCII-long-prefix-1234567890!\xE9\xFF";
+    b1.clear();
+    b2.clear();
+    let _ = enc::latin1_to_utf8(latin1_in, &mut b1).map_err(|_| 530)?;
+    check(
+        b1.as_bytes() == "ASCII-long-prefix-1234567890!éÿ".as_bytes(),
+        531,
+    )?;
+    let s1 = core::str::from_utf8(b1.as_bytes()).map_err(|_| 532)?;
+    let _ = enc::utf8_to_latin1(s1, &mut b2).map_err(|_| 533)?;
+    check(b2.as_bytes() == latin1_in, 534)?;
+    check(
+        enc::utf8_to_latin1("€", &mut b2) == Err(EncError::Unmappable { offset: 0 }),
+        535,
+    )?;
+
+    // Win-1252: 0x80 = €, 0x93/0x94 = smart quotes “”, 0x99 = ™, 0x9F = Ÿ
+    let win_in = b"Price: \x80100 \x93ok\x94\x99 \x9F";
+    b1.clear();
+    b2.clear();
+    let _ = enc::win1252_to_utf8(win_in, &mut b1).map_err(|_| 536)?;
+    check(b1.as_bytes() == "Price: €100 “ok”™ Ÿ".as_bytes(), 537)?;
+    let s2 = core::str::from_utf8(b1.as_bytes()).map_err(|_| 538)?;
+    let _ = enc::utf8_to_win1252(s2, &mut b2).map_err(|_| 539)?;
+    check(b2.as_bytes() == win_in, 540)?;
+
+    // 5. Lossy UTF-8 (Unicode Chapter 3 §3.9 Table 3-8/3-9/3-10 maximal subpart vectors!)
+    // `F0 90 80` (truncated 4-byte valid prefix) -> SINGLE U+FFFD!
+    // `C0 AF` (overlong 2-byte) -> TWO U+FFFD!
+    // `E0 80 AF` (overlong 3-byte) -> THREE U+FFFD!
+    b1.clear();
+    let _ = enc::utf8_lossy_into(b"a\xF0\x90\x80b", &mut b1).map_err(|_| 541)?;
+    check(b1.as_bytes() == "a\u{FFFD}b".as_bytes(), 542)?;
+    b1.clear();
+    let _ = enc::utf8_lossy_into(b"\xC0\xAF", &mut b1).map_err(|_| 543)?;
+    check(b1.as_bytes() == "\u{FFFD}\u{FFFD}".as_bytes(), 544)?;
+    b1.clear();
+    let _ = enc::utf8_lossy_into(b"\xE0\x80\xAF", &mut b1).map_err(|_| 545)?;
+    check(b1.as_bytes() == "\u{FFFD}\u{FFFD}\u{FFFD}".as_bytes(), 546)?;
+
+    // 6. CRLF <-> LF normalization
+    b1.clear();
+    let _ = enc::normalize_lf_into(b"a\r\nb\rc\nd", &mut b1).map_err(|_| 547)?;
+    check(b1.as_bytes() == b"a\nb\nc\nd", 548)?;
+    b2.clear();
+    let _ = enc::normalize_crlf_into(b"a\r\nb\nc\rd", &mut b2).map_err(|_| 549)?;
+    check(b2.as_bytes() == b"a\r\nb\r\nc\r\nd", 550)?;
+
+    // 7. Compact Unicode char_display_width & str_display_width
+    check(char_display_width('A') == Some(1), 551)?;
+    check(char_display_width('\0') == Some(0), 552)?;
+    check(char_display_width('\x07').is_none(), 553)?;
+    check(char_display_width('\u{0301}') == Some(0), 554)?; // combining acute accent
+    check(char_display_width('界') == Some(2), 555)?;
+    check(char_display_width('🦀') == Some(2), 556)?;
+    check(str_display_width("e\u{0301}界🦀!") == 1 + 2 + 2 + 1, 557)?;
+
+    // 8. Glob matching (flat + path mode + pathological ReDoS-proof stress)
+    check(
+        glob_match("*.rs", "main.rs") && !glob_match("*.rs", "main.txt"),
+        560,
+    )?;
+    check(
+        glob_match("a?c[0-9][!a-z]", "aXc7Z") && !glob_match("a?c[0-9][!a-z]", "aXc7a"),
+        561,
+    )?;
+    check(
+        glob_match(r"foo\*bar", "foo*bar") && !glob_match(r"foo\*bar", "fooxbar"),
+        562,
+    )?;
+    check(glob_match_path("src/**/*.rs", "src/lib.rs"), 563)?;
+    check(glob_match_path("src/**/*.rs", "src/a/b/c/mod.rs"), 564)?;
+    check(!glob_match_path("src/*.rs", "src/a/mod.rs"), 565)?;
+    // Pathological backtracking trap completes instantly in O(n*m):
+    check(
+        !glob_match(
+            "*a*a*a*a*a*a*a*a*a*a*b",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        566,
+    )?;
+
+    // 9. Linear-time Thompson NFA & PikeVM Regex
+    let mut map = MemoryMap::new(512 * 1024, args).map_err(|_| 570)?;
+    let mut arena = map.arena();
+
+    // Captures + leftmost-first alternation + quantifiers + flags + anchors + word boundaries
+    let re_date = Regex::compile_in(&mut arena, r"(\d{4})-(\d{2})-(\d{2})").map_err(|_| 571)?;
+    let caps = re_date.captures("ts=2026-12-06T00:00Z").ok_or(572)?;
+    check(caps.len() == 4, 573)?;
+    check(caps.get(0).map(|m| m.as_str()) == Some("2026-12-06"), 574)?;
+    check(caps.get(1).map(|m| m.as_str()) == Some("2026"), 575)?;
+    check(caps.get(2).map(|m| m.as_str()) == Some("12"), 576)?;
+    check(caps.get(3).map(|m| m.as_str()) == Some("06"), 577)?;
+
+    // Greedy vs non-greedy + leftmost-first semantics
+    let re_greedy = Regex::compile_in(&mut arena, "<.+>").map_err(|_| 578)?;
+    let re_lazy = Regex::compile_in(&mut arena, "<.+?>").map_err(|_| 579)?;
+    check(
+        re_greedy.find("<a><b>").map(|m| m.as_str()) == Some("<a><b>"),
+        580,
+    )?;
+    check(
+        re_lazy.find("<a><b>").map(|m| m.as_str()) == Some("<a>"),
+        581,
+    )?;
+
+    let re_alt = Regex::compile_in(&mut arena, "a|ab").map_err(|_| 582)?;
+    check(re_alt.find("ab").map(|m| m.as_str()) == Some("a"), 583)?;
+    let re_alt2 = Regex::compile_in(&mut arena, "ab|a").map_err(|_| 584)?;
+    check(re_alt2.find("ab").map(|m| m.as_str()) == Some("ab"), 585)?;
+
+    // Case-insensitive + multiline + word boundaries + Unicode
+    let re_ci = Regex::compile_in(&mut arena, r"(?i)\bhello\b").map_err(|_| 586)?;
+    check(
+        re_ci.is_match("say HeLLo world") && !re_ci.is_match("say helloworld"),
+        587,
+    )?;
+    let re_ml = Regex::compile_in(&mut arena, r"(?m)^line\d+$").map_err(|_| 588)?;
+    check(
+        re_ml.find("foo\nline42\nbar").map(|m| m.as_str()) == Some("line42"),
+        589,
+    )?;
+    let re_uni = Regex::compile_in(&mut arena, r"[α-ω]+").map_err(|_| 590)?;
+    check(
+        re_uni.find("123βγδ456").map(|m| m.as_str()) == Some("βγδ"),
+        591,
+    )?;
+
+    // find_iter & replace_all_into
+    let re_num = Regex::compile_in(&mut arena, r"\d+").map_err(|_| 592)?;
+    let mut sum = 0usize;
+    for m in re_num.find_iter("a10b20c30") {
+        sum += m.as_str().len();
+    }
+    check(sum == 6, 593)?;
+    b1.clear();
+    let _ = re_num
+        .replace_all_into("a10b20c", "#", &mut b1)
+        .map_err(|_| 594)?;
+    check(b1.as_bytes() == b"a#b#c", 595)?;
+
+    // ReDoS linear-time proof: `a?^24 a^24` & `(a+)+b` complete in microseconds (would hang backtracking engines!)
+    let re_redos1 = Regex::compile_in(&mut arena, "(a+)+b").map_err(|_| 596)?;
+    check(
+        !re_redos1.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"),
+        597,
+    )?;
+    let re_redos2 = Regex::compile_in(
+        &mut arena,
+        "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa",
+    )
+    .map_err(|_| 598)?;
+    check(re_redos2.is_match("aaaaaaaaaaaaaaaaaaaa"), 599)?;
+
+    // Bounded repeat rejection
+    check(
+        matches!(
+            Regex::compile_in(&mut arena, "a{999999}"),
+            Err(RegexError::InvalidRepeat { .. })
+        ),
+        600,
+    )?;
+
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_search_and_utf8()?;
     test_strings_units_span()?;
     test_floats()?;
+    test_encodings_glob_and_regex(args)?;
     #[cfg(not(miri))]
     test_simd_guard_pages(args)?;
-    let _ = args;
     Ok(())
 }
 
@@ -473,7 +733,12 @@ fn main(args: ProcessArgs) -> i32 {
             0
         }
         Err(code) => {
-            let _ = rcore_sys::write_stderr_all(b"text_suite fail\n");
+            let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
+            let mut b = ByteBuf::from_uninit_slice(&mut raw);
+            let _ = b.put_slice(b"text_suite fail code=");
+            let _ = b.put_dec_i64(i64::from(code));
+            let _ = b.put_slice(b"\n");
+            let _ = rcore_sys::write_stderr_all(b.as_bytes());
             code
         }
     }

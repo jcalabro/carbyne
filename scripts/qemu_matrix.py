@@ -109,6 +109,11 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
+[ "$(/opt/rcore/collections_ext_suite)" = "collections_ext_suite ok" ]
+[ "$(/opt/rcore/hash_suite)" = "hash_suite ok" ]
+[ "$(/opt/rcore/text_suite)" = "text_suite ok" ]
+[ "$(/opt/rcore/encoding_suite)" = "encoding_suite ok" ]
+[ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/rcore/io_suite)" = "io_suite ok" ]
@@ -210,6 +215,11 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/cpu_and_invariant_suite)" == "cpu_and_invariant_suite ok" ]]
 [[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
 [[ "$(/opt/rcore/collections_suite)" == "collections_suite ok" ]]
+[[ "$(/opt/rcore/collections_ext_suite)" == "collections_ext_suite ok" ]]
+[[ "$(/opt/rcore/hash_suite)" == "hash_suite ok" ]]
+[[ "$(/opt/rcore/text_suite)" == "text_suite ok" ]]
+[[ "$(/opt/rcore/encoding_suite)" == "encoding_suite ok" ]]
+[[ "$(/opt/rcore/http_suite)" == "http_suite ok" ]]
 [[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
 [[ "$(/opt/rcore/domain_suite)" == "domain_suite ok" ]]
 [[ "$(/opt/rcore/io_suite)" == "io_suite ok" ]]
@@ -255,6 +265,11 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
 [ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
 [ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
+[ "$(/opt/rcore/collections_ext_suite)" = "collections_ext_suite ok" ]
+[ "$(/opt/rcore/hash_suite)" = "hash_suite ok" ]
+[ "$(/opt/rcore/text_suite)" = "text_suite ok" ]
+[ "$(/opt/rcore/encoding_suite)" = "encoding_suite ok" ]
+[ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/rcore/io_suite)" = "io_suite ok" ]
@@ -631,6 +646,11 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "cpu_and_invariant_suite",
         "alloc_suite",
         "collections_suite",
+        "collections_ext_suite",
+        "hash_suite",
+        "text_suite",
+        "encoding_suite",
+        "http_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
@@ -714,6 +734,11 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "cpu_and_invariant_suite",
         "alloc_suite",
         "collections_suite",
+        "collections_ext_suite",
+        "hash_suite",
+        "text_suite",
+        "encoding_suite",
+        "http_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
@@ -762,6 +787,11 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "cpu_and_invariant_suite",
         "alloc_suite",
         "collections_suite",
+        "collections_ext_suite",
+        "hash_suite",
+        "text_suite",
+        "encoding_suite",
+        "http_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
@@ -921,6 +951,10 @@ def _run_user_arm64_check(
             require_binary(bins.rel_arm64, "io_suite", context="aarch64 release"),
             "io_suite ok",
         ),
+        (
+            require_binary(bins.rel_arm64, "http_suite", context="aarch64 release"),
+            "http_suite ok",
+        ),
     )
     expected_suites = (
         *(
@@ -933,6 +967,10 @@ def _run_user_arm64_check(
                 "cpu_and_invariant_suite",
                 "alloc_suite",
                 "collections_suite",
+                "collections_ext_suite",
+                "hash_suite",
+                "text_suite",
+                "encoding_suite",
                 "determinism_suite",
                 "domain_suite",
                 "rt_executor_suite",

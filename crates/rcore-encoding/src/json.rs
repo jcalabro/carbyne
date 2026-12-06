@@ -7,7 +7,8 @@ use core::mem::MaybeUninit;
 
 use rcore_alloc::{AllocError, Arena};
 use rcore_bytes::{ByteBuf, InlineStr};
-use rcore_collections::{CapError, InlineVec};
+use rcore_collections::{CapError, InlineVec, SmallBitSet};
+use rcore_text::enc::decode_surrogate_pair;
 use rcore_text::{
     SourceSpan, format_f64, memchr3, parse_f64, parse_i64_ascii, parse_u64_ascii, validate_utf8,
 };
@@ -239,70 +240,42 @@ impl<'a> JsonRawStr<'a> {
 /// 256-level container kind and element-presence bitsets (zero heap).
 #[derive(Debug, Clone, Copy)]
 struct ContainerBits {
-    is_object: [u64; 4],
-    has_elem: [u64; 4],
+    is_object: SmallBitSet<4>,
+    has_elem: SmallBitSet<4>,
 }
 
 impl ContainerBits {
     #[inline]
     const fn new() -> Self {
         Self {
-            is_object: [0; 4],
-            has_elem: [0; 4],
+            is_object: SmallBitSet::new(),
+            has_elem: SmallBitSet::new(),
         }
     }
 
     #[inline]
-    fn push(&mut self, depth: usize, is_obj: bool) {
-        let word = depth >> 6;
-        let mask = 1u64 << (depth & 63);
-        if let Some(w) = self.is_object.get_mut(word) {
-            if is_obj {
-                *w |= mask;
-            } else {
-                *w &= !mask;
-            }
+    const fn push(&mut self, depth: usize, is_obj: bool) {
+        if is_obj {
+            let _ = self.is_object.try_set(depth);
+        } else {
+            let _ = self.is_object.try_clear(depth);
         }
-        if let Some(w) = self.has_elem.get_mut(word) {
-            *w &= !mask;
-        }
+        let _ = self.has_elem.try_clear(depth);
     }
 
     #[inline]
     const fn is_object(&self, depth: usize) -> bool {
-        let word = depth >> 6;
-        let mask = 1u64 << (depth & 63);
-        if word < 4 {
-            #[allow(clippy::indexing_slicing)]
-            {
-                (self.is_object[word] & mask) != 0
-            }
-        } else {
-            false
-        }
+        self.is_object.test(depth)
     }
 
     #[inline]
     const fn has_elem(&self, depth: usize) -> bool {
-        let word = depth >> 6;
-        let mask = 1u64 << (depth & 63);
-        if word < 4 {
-            #[allow(clippy::indexing_slicing)]
-            {
-                (self.has_elem[word] & mask) != 0
-            }
-        } else {
-            false
-        }
+        self.has_elem.test(depth)
     }
 
     #[inline]
-    fn set_has_elem(&mut self, depth: usize) {
-        let word = depth >> 6;
-        let mask = 1u64 << (depth & 63);
-        if let Some(w) = self.has_elem.get_mut(word) {
-            *w |= mask;
-        }
+    const fn set_has_elem(&mut self, depth: usize) {
+        let _ = self.has_elem.try_set(depth);
     }
 }
 
@@ -939,7 +912,7 @@ fn validate_json_escapes(raw: &[u8], base_off: usize) -> Result<usize, JsonError
                         return Err(JsonError::at(JsonErrorKind::InvalidSurrogate, base_off + i));
                     }
                     let lo = parse_u_escape(raw, i, base_off)?;
-                    if !(0xDC00..=0xDFFF).contains(&lo) {
+                    if decode_surrogate_pair(code, lo).is_none() {
                         return Err(JsonError::at(JsonErrorKind::InvalidSurrogate, base_off + i));
                     }
                     i += 6;
@@ -1042,14 +1015,10 @@ fn eq_escaped_str(raw: &[u8], target: &[u8]) -> bool {
             let Ok(lo) = parse_u_escape(raw, i, 0) else {
                 return false;
             };
-            if !(0xDC00..=0xDFFF).contains(&lo) {
-                return false;
-            }
-            i += 6;
-            let cp = 0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(lo) - 0xDC00);
-            let Some(ch) = char::from_u32(cp) else {
+            let Some(ch) = decode_surrogate_pair(code, lo) else {
                 return false;
             };
+            i += 6;
             ch
         } else {
             let Some(ch) = char::from_u32(u32::from(code)) else {
@@ -1136,15 +1105,11 @@ fn unescape_json_bytes(
                         return Err(JsonError::at(JsonErrorKind::InvalidSurrogate, base_off + i));
                     }
                     let lo = parse_u_escape(raw, i, base_off)?;
-                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                        return Err(JsonError::at(JsonErrorKind::InvalidSurrogate, base_off + i));
-                    }
-                    i += 6;
-                    let cp =
-                        0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(lo) - 0xDC00);
-                    char::from_u32(cp).ok_or_else(|| {
+                    let ch = decode_surrogate_pair(code, lo).ok_or_else(|| {
                         JsonError::at(JsonErrorKind::InvalidSurrogate, base_off + i)
-                    })?
+                    })?;
+                    i += 6;
+                    ch
                 } else {
                     char::from_u32(u32::from(code)).ok_or_else(|| {
                         JsonError::at(JsonErrorKind::InvalidSurrogate, base_off + i)
@@ -1229,7 +1194,7 @@ impl<'a, 'b> JsonWriter<'a, 'b> {
     }
 
     #[inline]
-    fn commit_value_slot(&mut self) {
+    const fn commit_value_slot(&mut self) {
         if self.depth == 0 {
             self.root_done = true;
         } else if self.containers.is_object(self.depth - 1) {

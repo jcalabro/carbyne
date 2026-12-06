@@ -1269,7 +1269,60 @@ const fn parse_special_f64(bytes: &[u8]) -> Option<f64> {
     None
 }
 
-/// Parses an ASCII floating-point string into an exact IEEE-754 `f64` (Eisel-Lemire + exact fallback).
+/// Exact IEEE-754 `f64` powers of 10 (`10^0..=10^22`, all `< 2^53` mantissa bits -> 0 rounding error).
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Exact IEEE-754 `f32` powers of 10 (`10^0..=10^10`, all `< 2^24` mantissa bits -> 0 rounding error).
+const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+
+/// Clinger (1990) single-instruction exact IEEE-754 fast path for `f64`.
+#[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
+fn try_clinger_f64(w: u64, q: i64) -> Option<f64> {
+    if w > ((1u64 << 53) - 1) {
+        return None;
+    }
+    if (0..=22).contains(&q) {
+        let p = POW10_F64.get(q as usize).copied()?;
+        return Some((w as f64) * p);
+    }
+    if (-22..0).contains(&q) {
+        let p = POW10_F64.get((-q) as usize).copied()?;
+        return Some((w as f64) / p);
+    }
+    None
+}
+
+/// Clinger (1990) single-instruction exact IEEE-754 fast path for `f32`.
+#[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
+fn try_clinger_f32(w: u64, q: i64) -> Option<f32> {
+    if w > ((1u64 << 24) - 1) {
+        return None;
+    }
+    if (0..=10).contains(&q) {
+        let p = POW10_F32.get(q as usize).copied()?;
+        return Some((w as f32) * p);
+    }
+    if (-10..0).contains(&q) {
+        let p = POW10_F32.get((-q) as usize).copied()?;
+        return Some((w as f32) / p);
+    }
+    None
+}
+
+/// Parses an ASCII floating-point string into an exact IEEE-754 `f64` (Clinger + Eisel-Lemire + exact fallback).
 pub fn parse_f64(bytes: &[u8]) -> Result<f64, FloatParseError> {
     if bytes.is_empty() {
         return Err(FloatParseError::Empty);
@@ -1283,10 +1336,13 @@ pub fn parse_f64(bytes: &[u8]) -> Result<f64, FloatParseError> {
         return Ok(if parsed.neg { -0.0 } else { 0.0 });
     }
 
-    if !parsed.truncated
-        && let Some(val) = try_eisel_lemire_f64(parsed.mantissa, parsed.exp10)
-    {
-        return Ok(if parsed.neg { -val } else { val });
+    if !parsed.truncated {
+        if let Some(val) = try_clinger_f64(parsed.mantissa, parsed.exp10) {
+            return Ok(if parsed.neg { -val } else { val });
+        }
+        if let Some(val) = try_eisel_lemire_f64(parsed.mantissa, parsed.exp10) {
+            return Ok(if parsed.neg { -val } else { val });
+        }
     }
 
     let mut dec = StackDecimal::from_parsed(&parsed);
@@ -1320,10 +1376,13 @@ pub fn parse_f32(bytes: &[u8]) -> Result<f32, FloatParseError> {
         return Ok(if parsed.neg { -0.0 } else { 0.0 });
     }
 
-    if !parsed.truncated
-        && let Some(val) = try_eisel_lemire_f32(parsed.mantissa, parsed.exp10)
-    {
-        return Ok(if parsed.neg { -val } else { val });
+    if !parsed.truncated {
+        if let Some(val) = try_clinger_f32(parsed.mantissa, parsed.exp10) {
+            return Ok(if parsed.neg { -val } else { val });
+        }
+        if let Some(val) = try_eisel_lemire_f32(parsed.mantissa, parsed.exp10) {
+            return Ok(if parsed.neg { -val } else { val });
+        }
     }
 
     // Exact direct `f32` conversion avoids double-rounding from `f64 -> f32`.
