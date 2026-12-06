@@ -1025,7 +1025,8 @@ def _run_x86_vm_check(
 ) -> CheckOutcome:
     serial_log = work_dir / f"vm-{check.check_id}.log"
     extra_kargs = "pci=off i8042.noaux i8042.nokbd " if check.accel == "tcg" else ""
-    smp_cpus = "8" if check.accel == "kvm" else "1"
+    host_cpus = os.cpu_count() or 2
+    smp_cpus = str(max(2, min(8, host_cpus))) if check.accel == "kvm" else "1"
     mem_mb = "768M" if check.accel == "kvm" else "512M"
     cmd = [
         qenv.qemu_sys_x86,

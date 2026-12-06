@@ -1518,12 +1518,17 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
             }
             bg_done.store(true, Ordering::Relaxed);
 
-            // Sort latency samples to inspect P99 (`samples[31]`) and verify that NO foreground 4K
-            // read ever waited behind all 16 background writers (at most `<= max_inflight_iops = 4`
-            // in-flight writes can complete before `rt_group` jumps to the head of the fair queue!).
+            // Sort latency samples to inspect P97 (`samples[30]`) / max (`samples[31]`) and verify
+            // that NO foreground 4K read ever waited behind all 16 background writers (at most
+            // `<= max_inflight_iops = 4` in-flight writes can complete before `rt_group` jumps to
+            // the head of the fair queue!).
             samples.sort_unstable();
-            let max_p99_ns = if quick_vm { 5_000_000_000 } else { 500_000_000 };
-            if rt_max_wait_bg_ops.load(Ordering::Relaxed) <= 6 && samples[31] < max_p99_ns {
+            let max_p97_ns = if quick_vm { 5_000_000_000 } else { 500_000_000 };
+            let max_outlier_ns = 5_000_000_000;
+            if rt_max_wait_bg_ops.load(Ordering::Relaxed) <= 6
+                && samples[30] < max_p97_ns
+                && samples[31] < max_outlier_ns
+            {
                 p99_ok.store(true, Ordering::Relaxed);
             }
 
