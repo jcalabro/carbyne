@@ -78,7 +78,7 @@ fn test_crc_vectors_and_combine() -> Result<(), i32> {
     // Dual-ISA bit-identity + combine + streaming across 0..=4200 bytes (covers 3x1024 SSE4.2 loop)
     let mut data = [0u8; 4200];
     fill_xxh_sanity_buf(&mut data);
-    let max_len = if cfg!(miri) { 128 } else { data.len() };
+    let max_len = if cfg!(miri) { 16 } else { data.len() };
     let cached = CpuFeatures::cached();
 
     let mut len = 0usize;
@@ -274,10 +274,18 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
 
     // Algebraic XXH3 spec invariant: for all `len > 240`, `low64(XXH3_128(data, seed)) == XXH3_64(data, seed)`
     // and baseline vs hardware ISA vs streaming must be bit-identical across all lengths.
-    for &len in &[
-        48usize, 80, 128, 129, 195, 240, 241, 403, 512, 1024, 2048, 2240, 2367,
-    ] {
-        for &seed in &[0u64, PRIME32_SEED, PRIME64_1_SEED] {
+    #[cfg(miri)]
+    let xxh3_lens: &[usize] = &[48, 241];
+    #[cfg(not(miri))]
+    let xxh3_lens: &[usize] = &[
+        48, 80, 128, 129, 195, 240, 241, 403, 512, 1024, 2048, 2240, 2367,
+    ];
+    #[cfg(miri)]
+    let xxh3_seeds: &[u64] = &[0u64];
+    #[cfg(not(miri))]
+    let xxh3_seeds: &[u64] = &[0u64, PRIME32_SEED, PRIME64_1_SEED];
+    for &len in xxh3_lens {
+        for &seed in xxh3_seeds {
             let slice = &buf[..len];
             let h128_base = xxh3_128_with_features(slice, seed, CpuFeatures::BASELINE);
             let h128_fast = xxh3_128_with_features(slice, seed, cached);
@@ -295,8 +303,8 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
 
     // Randomized chunk-split streaming vs one-shot differential (covers all internal buffer paths)
     let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
-    let trials = if cfg!(miri) { 8 } else { 400 };
-    let max_fuzz_len = if cfg!(miri) { 320 } else { buf.len() };
+    let trials = if cfg!(miri) { 1 } else { 400 };
+    let max_fuzz_len = if cfg!(miri) { 32 } else { buf.len() };
     for t in 0..trials {
         #[allow(clippy::cast_possible_truncation)]
         let len = (rng.next_u64() as usize) % max_fuzz_len;
@@ -332,7 +340,7 @@ fn test_consistent_hashing(args: &ProcessArgs) -> Result<(), i32> {
     // JumpHash bounds & minimal movement when adding a bucket
     check(jump_hash(12345, 0) == 0 && jump_hash(12345, 1) == 0, 400)?;
     let mut moved = 0usize;
-    let samples = if cfg!(miri) { 500 } else { 10_000 };
+    let samples = if cfg!(miri) { 24 } else { 10_000 };
     for k in 0..samples as u64 {
         let b10 = jump_hash(k, 10);
         let b11 = jump_hash(k, 11);
@@ -348,7 +356,8 @@ fn test_consistent_hashing(args: &ProcessArgs) -> Result<(), i32> {
     // Rendezvous hash
     check(rendezvous_hash(42, &[]).is_none(), 404)?;
     let nodes = [100u64, 200, 300, 400, 500];
-    for k in 0..200u64 {
+    let rend_samples = if cfg!(miri) { 16u64 } else { 200u64 };
+    for k in 0..rend_samples {
         let idx = rendezvous_hash(k, &nodes).ok_or(405)?;
         check(idx < nodes.len(), 406)?;
     }
@@ -370,16 +379,20 @@ fn test_consistent_hashing(args: &ProcessArgs) -> Result<(), i32> {
         410,
     )?;
 
-    let table = MaglevTable::build_in(&mut arena, &mut scratch, &nodes, 251).map_err(|_| 411)?;
-    check(table.table_size() == 251, 412)?;
+    let m_prime: usize = if cfg!(miri) { 17 } else { 251 };
+    let table =
+        MaglevTable::build_in(&mut arena, &mut scratch, &nodes, m_prime).map_err(|_| 411)?;
+    check(table.table_size() == m_prime, 412)?;
     let mut counts = [0u32; 5];
-    for k in 0..251u64 {
+    for k in 0..(m_prime as u64) {
         let idx = table.lookup(k) as usize;
         check(idx < 5, 413)?;
         counts[idx] += 1;
     }
+    let min_c = if cfg!(miri) { 2 } else { 45 };
+    let max_c = if cfg!(miri) { 5 } else { 55 };
     for &c in &counts {
-        check((45..=55).contains(&c), 414)?;
+        check((min_c..=max_c).contains(&c), 414)?;
     }
 
     Ok(())

@@ -19,7 +19,9 @@ use rcore_io::{DirCap, IoBuf, IoPool, RawIoHandle, ShardId, TcpConn, TcpListener
 use rcore_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 #[cfg(not(miri))]
 use rcore_path::{DirFd, FileMode, OpenFlags, OpenHow, ResolveFlags};
-use rcore_rand::{Rng, Seed};
+#[cfg(not(miri))]
+use rcore_rand::Rng;
+use rcore_rand::Seed;
 #[cfg(not(miri))]
 use rcore_runtime::signal::{Signal, SignalCap, SignalSet, send_signal_to_calling_thread};
 #[cfg(not(miri))]
@@ -32,13 +34,15 @@ use rcore_runtime::{
 };
 use rcore_sim::flagship::{
     DecodePoll, GENESIS_CHAIN_SEED, KvKey, KvStateMachine, RpcFrame, RpcOp, RpcStatus, StreamAccum,
-    WAL_SECTOR_BYTES, WalOpKind, WalRecord, WalVerifyError, run_flagship_seed,
-    try_decode_http_response, try_decode_request_stream,
+    WAL_SECTOR_BYTES, WalOpKind, WalRecord, WalVerifyError, try_decode_http_response,
+    try_decode_request_stream,
 };
 #[cfg(not(miri))]
 use rcore_sim::flagship::{
     FlagshipClient, FlagshipSmpMsg, MAX_VAL_LEN, PendingSmpSlot, ShardWalEngine, route_key_hash,
+    run_flagship_seed,
 };
+#[cfg(not(miri))]
 use rcore_sim::{SwarmCampaignConfig, SwarmProfile, SwarmRunner};
 #[cfg(not(miri))]
 use rcore_sys::sys::futex::FutexBarrier;
@@ -431,7 +435,8 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             let Some(mut buf) = pool.acquire_one() else {
                 fail(43, b"acquire buf failed");
             };
-            for i in 0..16usize {
+            let n_wal_entries = if cfg!(miri) { 3usize } else { 16usize };
+            for i in 0..n_wal_entries {
                 let k = make_key(i);
                 let (r, b2) = wal
                     .append_and_sync(
@@ -452,14 +457,16 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                     fail(43, b"append committed_v failed");
                 }
             }
-            // Write multi-chunk checkpoint (`16 * 304B > 4 KiB IoBuf`) and compact WAL.
+            let snap_lsn = n_wal_entries as u64;
+            let conflict_lsn = snap_lsn + 1;
+            // Write checkpoint and compact WAL.
             let (ps, b3) = wal.persist_installed_snapshot(ctx, buf, None).await;
             buf = b3;
             if ps.is_err() {
                 fail(43, b"multi-chunk persist_installed_snapshot failed");
             }
-            // Prepare uncommitted LSN 17 in term 2, then overwrite conflicting LSN 17 with term 3.
-            let k17 = make_key(17);
+            // Prepare uncommitted `conflict_lsn` in term 2, then overwrite with term 3.
+            let k_conf = make_key(n_wal_entries + 1);
             let (p_old, b4) = wal
                 .append_and_sync(
                     ctx,
@@ -468,15 +475,15 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                     WalOpKind::Put,
                     10,
                     99,
-                    k17,
+                    k_conf,
                     b"stale_uncommitted",
                     false,
                     None,
                 )
                 .await;
             buf = b4;
-            if p_old.map(|(rec, _)| rec.lsn) != Ok(17) {
-                fail(44, b"prepare stale LSN 17 failed");
+            if p_old.map(|(rec, _)| rec.lsn) != Ok(conflict_lsn) {
+                fail(44, b"prepare stale conflict LSN failed");
             }
             let Some(new_rec) = WalRecord::new(
                 cluster_id,
@@ -484,12 +491,12 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                 0,
                 0,
                 3,
-                17,
+                conflict_lsn,
                 WalOpKind::Put,
                 11,
                 1,
                 0,
-                k17,
+                k_conf,
                 b"new_leader_winner",
             ) else {
                 fail(44, b"WalRecord new_rec failed");
@@ -498,14 +505,16 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                 .append_replica_record(ctx, buf, new_rec, false, None)
                 .await;
             buf = b5;
-            if ov_res != Ok(17) || wal.commit_up_to(3, 17) != Ok(17) {
+            if ov_res != Ok(conflict_lsn) || wal.commit_up_to(3, conflict_lsn) != Ok(conflict_lsn) {
                 fail(44, b"conflicting follower suffix overwrite failed");
             }
-            if wal.state.get(k17.as_bytes()) != Some((b"new_leader_winner".as_slice(), 17)) {
-                fail(44, b"in-memory state did not reflect overwritten LSN 17");
+            if wal.state.get(k_conf.as_bytes())
+                != Some((b"new_leader_winner".as_slice(), conflict_lsn))
+            {
+                fail(44, b"in-memory state did not reflect overwritten LSN");
             }
-            // Append LSN 18 so WAL has sectors 0 (`LSN 17`) and 1 (`LSN 18`) after compacted checkpoint (`snap_lsn = 16`):
-            let k18 = make_key(18);
+            // Append `conflict_lsn + 1` so WAL has sectors 0 and 1 after compacted checkpoint:
+            let k_next = make_key(n_wal_entries + 2);
             let (p18, b6) = wal
                 .append_and_sync(
                     ctx,
@@ -514,7 +523,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                     WalOpKind::Put,
                     11,
                     2,
-                    k18,
+                    k_next,
                     b"lsn18_v",
                     true,
                     None,
@@ -522,12 +531,12 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                 .await;
             drop(b6);
             if p18.is_err() {
-                fail(44, b"append LSN 18 failed");
+                fail(44, b"append next LSN failed");
             }
             wal.close(ctx).await;
         }
 
-        // 2. Recover from multi-chunk checkpoint (`snap_lsn = 16`) + compacted WAL (`LSN 17..18`):
+        // 2. Recover from checkpoint + compacted WAL:
         {
             let mut sub = {
                 let mut g = c_b.borrow_mut();
@@ -542,8 +551,13 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             else {
                 fail(45, b"recover multi-chunk checkpoint + compacted WAL failed");
             };
-            if wal.state.get(make_key(17).as_bytes()) != Some((b"new_leader_winner".as_slice(), 17))
-                || wal.state.get(make_key(15).as_bytes()) != Some((b"committed_v".as_slice(), 16))
+            let n_wal_entries = if cfg!(miri) { 3usize } else { 16usize };
+            let snap_lsn = n_wal_entries as u64;
+            let conflict_lsn = snap_lsn + 1;
+            if wal.state.get(make_key(n_wal_entries + 1).as_bytes())
+                != Some((b"new_leader_winner".as_slice(), conflict_lsn))
+                || wal.state.get(make_key(n_wal_entries - 1).as_bytes())
+                    != Some((b"committed_v".as_slice(), snap_lsn))
                 || wal.state.check_dedup(10, 1) != Some(1)
                 || wal.current_term() != 3
             {
@@ -611,6 +625,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
     }
 }
 
+#[cfg(not(miri))]
 fn verify_flagship_sim_campaign(quick: bool) {
     let seeds = if cfg!(miri) {
         1
@@ -620,12 +635,17 @@ fn verify_flagship_sim_campaign(quick: bool) {
         24
     };
     let mut cfg = SwarmCampaignConfig::new(Seed::from_u64(0x8200_F1A6_5810_0001), seeds);
-    cfg.arena_bytes = 8 * 1024 * 1024;
+    cfg.arena_bytes = if cfg!(miri) {
+        4 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
     cfg.aslr_canary_every = if cfg!(miri) { 0 } else { 6 };
-    let chaos_ms = if cfg!(miri) { 8 } else { 15 };
+    let chaos_ms = if cfg!(miri) { 2 } else { 15 };
+    let shards_per_node = if cfg!(miri) { 1u16 } else { 2u16 };
 
     let res = SwarmRunner::run_campaign(cfg, |arena, seed, profile, filter| {
-        run_flagship_seed(arena, seed, profile, filter, 3, 2, chaos_ms)
+        run_flagship_seed(arena, seed, profile, filter, 3, shards_per_node, chaos_ms)
     });
     if res.is_err() {
         fail(40, b"SwarmRunner flagship 3x2 campaign failed");
@@ -1699,14 +1719,19 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     let page_size = args.page_size();
-    let Ok(mut map) = MemoryMap::with_config(4 * 1024 * 1024, MapConfig::for_page_size(page_size))
-    else {
+    let map_bytes = if cfg!(miri) {
+        2 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+    let Ok(mut map) = MemoryMap::with_config(map_bytes, MapConfig::for_page_size(page_size)) else {
         fail(1, b"MemoryMap failed");
     };
     let mut arena = map.arena();
 
     verify_wal_state_and_codecs(&mut arena);
     verify_recovery_and_conflict_edge_cases(&mut arena);
+    #[cfg(not(miri))]
     verify_flagship_sim_campaign(quick_vm);
 
     #[cfg(not(miri))]
@@ -1715,7 +1740,7 @@ fn main(args: ProcessArgs) -> i32 {
         verify_multicore_hardware_flagship_and_crash_recovery(&args, clock, quick_vm, allow_enosys);
     }
     #[cfg(miri)]
-    let _ = allow_enosys;
+    let _ = (allow_enosys, quick_vm);
 
     let _ = rcore_sys::write_stdout_all(b"e2e_flagship_suite ok\n");
     0

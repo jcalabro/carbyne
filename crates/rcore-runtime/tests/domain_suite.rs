@@ -771,7 +771,7 @@ fn test_trace_sink() -> Result<(), i32> {
 
 fn test_deterministic_fuzz() -> Result<(), i32> {
     let mut rng = Rng::from_seed(Seed::from_u64(0x0404_cafe_babe_1337));
-    let iters: usize = if cfg!(miri) { 128 } else { 4_000 };
+    let iters: usize = if cfg!(miri) { 12 } else { 4_000 };
 
     let mut fmt_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
 

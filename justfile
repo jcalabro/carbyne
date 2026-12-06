@@ -47,9 +47,15 @@ fmt-check:
 
 # Lint and typecheck all Rust and Python code with all warnings denied
 lint:
-    bash ./scripts/with-nix-env.sh default ty ruff check scripts/*.py
-    bash ./scripts/with-nix-env.sh default ty ty check --include-scripts scripts/*.py
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash ./scripts/with-nix-env.sh default ty ruff check scripts/*.py &
+    ruff_pid=$!
+    bash ./scripts/with-nix-env.sh default ty ty check --include-scripts scripts/*.py &
+    ty_pid=$!
     cargo clippy --workspace --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches -- -D warnings
+    wait "$ruff_pid"
+    wait "$ty_pid"
 
 # Statically verify ELF headers, ABI notes, W^X, CFI frames, and multi-version ISA purity
 verify-elf:
@@ -62,6 +68,10 @@ miri-inner:
 # Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across workspace test suites
 miri:
     bash ./scripts/with-nix-env.sh miri cargo-miri just miri-inner
+
+# Fast workspace Miri pass (Stacked Borrows only across all crates, ~15-25s)
+miri-fast:
+    bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --sb-only
 
 # Run full release performance benchmarks across the workspace
 bench:

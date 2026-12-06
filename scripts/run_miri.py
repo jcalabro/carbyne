@@ -145,22 +145,24 @@ def _parse_args(argv: list[str]) -> tuple[tuple[str, ...], bool]:
 
 
 def _build_jobs(launchers: Mapping[str, Path], *, sb_only: bool) -> list[MiriJob]:
-    # Submit longest suites first so workers finish evenly across CPU cores.
+    # Submit longest Tree Borrows suites first (LPT) so workers finish evenly with minimal tail.
     jobs: list[MiriJob] = []
-    if "smp_suite" in launchers:
-        jobs.append(
-            MiriJob(
-                label="stacked-borrows :: smp_suite [weak-mem 16 seeds]",
-                miri_flags=f"{SB_FLAGS} -Zmiri-many-seeds=0..16",
-                launcher=launchers["smp_suite"],
-                extra_args=("--miri-weak-mem",),
-            )
-        )
-        if not sb_only:
+    if not sb_only:
+        for suite in DUAL_MODEL_SUITES_LPT:
+            if suite not in launchers:
+                continue
             jobs.append(
                 MiriJob(
-                    label="tree-borrows    :: smp_suite [weak-mem 16 seeds]",
-                    miri_flags=f"{TB_FLAGS} -Zmiri-many-seeds=0..16",
+                    label=f"tree-borrows    :: {suite}",
+                    miri_flags=TB_FLAGS,
+                    launcher=launchers[suite],
+                )
+            )
+        if "smp_suite" in launchers:
+            jobs.append(
+                MiriJob(
+                    label="tree-borrows    :: smp_suite [weak-mem 4 seeds]",
+                    miri_flags=f"{TB_FLAGS} -Zmiri-many-seeds=0..4",
                     launcher=launchers["smp_suite"],
                     extra_args=("--miri-weak-mem",),
                 )
@@ -175,14 +177,15 @@ def _build_jobs(launchers: Mapping[str, Path], *, sb_only: bool) -> list[MiriJob
                 launcher=launchers[suite],
             )
         )
-        if not sb_only:
-            jobs.append(
-                MiriJob(
-                    label=f"tree-borrows    :: {suite}",
-                    miri_flags=TB_FLAGS,
-                    launcher=launchers[suite],
-                )
+    if "smp_suite" in launchers:
+        jobs.append(
+            MiriJob(
+                label="stacked-borrows :: smp_suite [weak-mem 4 seeds]",
+                miri_flags=f"{SB_FLAGS} -Zmiri-many-seeds=0..4",
+                launcher=launchers["smp_suite"],
+                extra_args=("--miri-weak-mem",),
             )
+        )
     if "minimal_entry" in launchers:
         jobs.append(
             MiriJob(

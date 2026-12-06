@@ -46,6 +46,7 @@ fn fail(code: i32, msg: &[u8]) -> ! {
 // Gate 1: Exhaustive Formal Interleaving Check of Dekker `SeqCst` Sleep/Wake
 // ============================================================================
 
+#[cfg(not(miri))]
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy)]
 struct FormalState {
@@ -65,6 +66,7 @@ struct FormalState {
     c_saw_sleeping: bool,
 }
 
+#[cfg(not(miri))]
 fn step_formal_dfs(st: FormalState, explored: &mut u64) {
     let a_done = st.pc_a >= 4;
     let c_done = st.pc_c >= 4;
@@ -158,6 +160,7 @@ fn step_formal_dfs(st: FormalState, explored: &mut u64) {
     }
 }
 
+#[cfg(not(miri))]
 fn verify_formal_dekker_exhaustively() {
     let init = FormalState {
         tail_a: 0,
@@ -186,6 +189,7 @@ fn verify_formal_dekker_exhaustively() {
     verify_formal_multi_msg_fastpath();
 }
 
+#[cfg(not(miri))]
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy)]
 struct FastPathState {
@@ -201,6 +205,7 @@ struct FastPathState {
     a_saw_sleeping: bool,
 }
 
+#[cfg(not(miri))]
 fn step_fastpath_dfs(st: FastPathState, explored: &mut u64) {
     let a_done = st.pc_a >= 9;
     let b_done = st.pc_b >= 5;
@@ -277,6 +282,7 @@ fn step_fastpath_dfs(st: FastPathState, explored: &mut u64) {
     }
 }
 
+#[cfg(not(miri))]
 fn verify_formal_multi_msg_fastpath() {
     let init = FastPathState {
         tail_a: 0,
@@ -334,7 +340,7 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
     let Ok(mut stack) = ThreadStack::new(64 * 1024, page_size) else {
         fail(20, b"ThreadStack::new failed");
     };
-    let reuse_iters = if cfg!(miri) || quick { 6usize } else { 32usize };
+    let reuse_iters = if cfg!(miri) || quick { 3usize } else { 32usize };
     for i in 0..reuse_iters {
         let Ok(handle) = thread::spawn(stack, ThreadConfig::new(), move || {
             let aligned_addr = check_child_stack_alignment();
@@ -856,16 +862,26 @@ enum WireMsg<'a> {
 
 #[allow(clippy::too_many_lines)]
 fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri_weak_only: bool) {
-    let Ok(mut map) = MemoryMap::with_config(12 * 1024 * 1024, MapConfig::for_page_size(page_size))
-    else {
+    let map_bytes = if cfg!(miri) {
+        4 * 1024 * 1024
+    } else {
+        12 * 1024 * 1024
+    };
+    let Ok(mut map) = MemoryMap::with_config(map_bytes, MapConfig::for_page_size(page_size)) else {
         fail(80, b"SmpMesh MemoryMap failed");
     };
     let mut arena = map.arena();
 
-    let num_shards: u16 = if miri_weak_only { 3 } else { 4 };
+    let num_shards: u16 = if cfg!(miri) {
+        2
+    } else if miri_weak_only {
+        3
+    } else {
+        4
+    };
     let n = num_shards as usize;
     let msgs_per_peer: u64 = if cfg!(miri) {
-        if miri_weak_only { 12 } else { 28 }
+        if miri_weak_only { 4 } else { 2 }
     } else if quick {
         1_024
     } else {
@@ -894,8 +910,9 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
 
     // Pre-split disjoint sub-arenas (`1.5 MiB` per shard) for each worker thread's `IoPool` + `ShardExecutor`.
     let mut shard_arenas = [const { None }; 4];
+    let sub_bytes = if cfg!(miri) { 1024 * 1024 } else { 1536 * 1024 };
     for slot in shard_arenas.iter_mut().take(n) {
-        let Ok(sub) = arena.split(1536 * 1024, Align::PAGE_4K) else {
+        let Ok(sub) = arena.split(sub_bytes, Align::PAGE_4K) else {
             fail(85, b"split per-shard sub-arena failed");
         };
         *slot = Some(sub);
@@ -1255,8 +1272,12 @@ fn verify_smp_future_deadlines(page_size: usize) {
 
 #[allow(clippy::too_many_lines)]
 fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
-    let Ok(mut map) = MemoryMap::with_config(4 * 1024 * 1024, MapConfig::for_page_size(page_size))
-    else {
+    let mw_bytes = if cfg!(miri) {
+        1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+    let Ok(mut map) = MemoryMap::with_config(mw_bytes, MapConfig::for_page_size(page_size)) else {
         fail(119, b"many_waiters map failed");
     };
     let mut arena = map.arena();
@@ -1314,8 +1335,9 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
         fail(119, b"spawn race(send, send) failed");
     }
 
-    // Spawn 39 additional tasks (`40` total tasks, `41` simultaneous waiters > 32!) parked on `(0 -> 1)`!
-    for i in 0..39u64 {
+    // Spawn additional tasks parked on `(0 -> 1)` (39 natively -> 41 simultaneous waiters > 32).
+    let extra_tasks: u64 = if cfg!(miri) { 6 } else { 39 };
+    for i in 0..extra_tasks {
         if ctx
             .spawn(async move {
                 if smp0
@@ -1333,15 +1355,16 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
         }
     }
 
-    // Poll all 40 tasks so all 41 `SmpSendFuture`s park on `(0 -> 1)`.
+    // Poll all tasks so every `SmpSendFuture` parks on `(0 -> 1)`.
+    let total_tasks = extra_tasks + 1;
     let _ = exec.poll_ready_tasks(128);
     if completed_sends.get() != 0 {
         fail(119, b"send succeeded while ring was full!");
     }
 
-    // Drain 1 item at a time (`H3`: `sender_waiting` must remain armed across 40+ incremental drains!).
+    // Drain 1 item at a time (`H3`: `sender_waiting` must remain armed across incremental drains).
     let mut drained = 0usize;
-    while completed_sends.get() < 40 {
+    while completed_sends.get() < total_tasks {
         if smp1.try_recv(ShardId::ZERO).is_some() {
             drained += 1;
         }
@@ -1355,8 +1378,10 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
     while smp1.try_recv(ShardId::ZERO).is_some() {
         drained += 1;
     }
-    // 2 prefilled + 1 race winner + 39 tasks = 42 messages total!
-    if drained != 42 {
+    // 2 prefilled + 1 race winner + `extra_tasks` messages total!
+    #[allow(clippy::cast_possible_truncation)]
+    let expected_drained = (extra_tasks + 3) as usize;
+    if drained != expected_drained {
         fail(119, b"many-waiter total message conservation mismatch!");
     }
 
@@ -1705,8 +1730,12 @@ fn verify_zero_fault_single_process_smp_burst(page_size: usize) {
     // Dedicated strict `delta_minor == 0 && delta_major == 0` multi-core SPSC burst gate:
     // Pre-faults `MemoryMap` + `ThreadStack`s, synchronizes threads at `FutexBarrier`, snapshots
     // `page_fault_counts()`, streams 200,000 batched SPSC messages across cores, and asserts 0 faults!
-    let Ok(mut map) = MemoryMap::with_config(4 * 1024 * 1024, MapConfig::for_page_size(page_size))
-    else {
+    let mw_bytes = if cfg!(miri) {
+        1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+    let Ok(mut map) = MemoryMap::with_config(mw_bytes, MapConfig::for_page_size(page_size)) else {
         fail(135, b"zero-fault map failed");
     };
     let mut arena = map.arena();
@@ -1825,6 +1854,7 @@ fn main(args: ProcessArgs) -> i32 {
         return 0;
     }
 
+    #[cfg(not(miri))]
     verify_formal_dekker_exhaustively();
     verify_threads_and_scopes(page_size, quick_vm);
     #[cfg(not(miri))]

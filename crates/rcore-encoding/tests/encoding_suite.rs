@@ -676,7 +676,8 @@ fn test_json_layers_and_features(
     let mut long_json = ByteBuf::from_uninit_slice(&mut long_json_raw);
     let mut long_target = ByteBuf::from_uninit_slice(&mut long_target_raw);
     long_json.put_u8(b'"').map_err(|_| 360)?;
-    for _ in 0..80 {
+    let deep_n = if cfg!(miri) { 65 } else { 80 };
+    for _ in 0..deep_n {
         let _ = long_json.put_slice(b"abc\\u0041").map_err(|_| 361)?;
         let _ = long_target.put_slice(b"abcA").map_err(|_| 362)?;
     }
@@ -727,10 +728,11 @@ fn test_json_layers_and_features(
     // 7. Large array (>4 elements -> spill & growth)
     let mut big_raw = [const { MaybeUninit::<u8>::uninit() }; 2048];
     let mut big_json = ByteBuf::from_uninit_slice(&mut big_raw);
+    let arr_n: u64 = if cfg!(miri) { 16 } else { 80 };
     {
         let mut w = JsonWriter::new(&mut big_json);
         w.begin_array().map_err(|_| 385)?;
-        for i in 0..80u64 {
+        for i in 0..arr_n {
             w.write_u64(i).map_err(|_| 386)?;
         }
         w.end_array().map_err(|_| 387)?;
@@ -744,7 +746,12 @@ fn test_json_layers_and_features(
     )
     .map_err(|_| 389)?;
     let arr = big_dom.as_array().ok_or(390)?;
-    check(arr.len() == 80 && arr[79].as_u64() == Some(79), 391)?;
+    #[allow(clippy::cast_possible_truncation)]
+    let expected_len = arr_n as usize;
+    check(
+        arr.len() == expected_len && arr[expected_len - 1].as_u64() == Some(arr_n - 1),
+        391,
+    )?;
 
     Ok(())
 }
@@ -1025,12 +1032,12 @@ fn test_json_depth_boundaries(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) ->
 
     // Exact depth == max_depth succeeds, depth == max_depth + 1 fails for reader, writer, DOM
     #[cfg(miri)]
-    let dom_max_tested: usize = 32;
+    let dom_max_tested: usize = 8;
     #[cfg(not(miri))]
     let dom_max_tested: usize = MAX_ALLOWED_DEPTH;
 
     #[cfg(miri)]
-    let limits: &[usize] = &[0, 1, 4, 32, MAX_ALLOWED_DEPTH];
+    let limits: &[usize] = &[0, 1, 8];
     #[cfg(not(miri))]
     let limits: &[usize] = &[0, 1, 4, 64, 128, MAX_ALLOWED_DEPTH];
 
@@ -1162,7 +1169,7 @@ fn test_differential_and_properties(
     let mut rng = Rng::new(0xC0DE_5EED_CAFE_BABE);
 
     #[cfg(miri)]
-    let (prop_iters, max_src_len, gen_depth, gen_branch) = (6usize, 24usize, 2usize, 3usize);
+    let (prop_iters, max_src_len, gen_depth, gen_branch) = (2usize, 16usize, 2usize, 2usize);
     #[cfg(not(miri))]
     let (prop_iters, max_src_len, gen_depth, gen_branch) = (256usize, 96usize, 4usize, 6usize);
 

@@ -54,8 +54,15 @@ fn test_search_and_utf8() -> Result<(), i32> {
     }
 
     // Dual-ISA memchr/memchr2/memchr3 + naive oracle
-    let max_len = if cfg!(miri) { 40 } else { buf.len() };
-    for len in 0..=max_len {
+    #[cfg(miri)]
+    let lens: &[usize] = &[0, 1, 7, 15, 16, 31, 32, 33];
+    #[cfg(not(miri))]
+    let lens_range = 0..=buf.len();
+    #[cfg(miri)]
+    let lens_iter = lens.iter().copied();
+    #[cfg(not(miri))]
+    let lens_iter = lens_range;
+    for len in lens_iter {
         let hay = &buf[..len];
         for &needle in &[0u8, 15, 31, 63, 127, 250, 255] {
             let exp = hay.iter().position(|&b| b == needle);

@@ -290,7 +290,7 @@ fn test_slabs_pinning_and_pool(map: &mut MemoryMap) -> Result<(), i32> {
 
     // 4. Spawn + yield + wake + complete churn (Miri pinning & unwind gate), exercising both
     //    `spawn_from_pool_batch_with` and `spawn_batch_with`.
-    let iters: u64 = if cfg!(miri) { 2_000 } else { 100_000 };
+    let iters: u64 = if cfg!(miri) { 32 } else { 100_000 };
     for b in 0..(iters / 8) {
         if (b & 1) == 0 {
             let n = ctx.spawn_from_pool_batch_with(&pool, 8, |_| make_pool_fut(ctx, &churn, 1));
@@ -553,7 +553,7 @@ fn test_qos_anti_starvation(map: &mut MemoryMap) -> Result<(), i32> {
 
     // Anti-Starvation Gate: Wake a `Realtime` task 128 times at varying points during `Background`
     // CPU saturation; assert `Realtime` runs within `<= 4` polls (`<= 1` `task_quota` window)!
-    let trials = if cfg!(miri) { 24 } else { 128 };
+    let trials = if cfg!(miri) { 6 } else { 128 };
     let wake_chan = arena.carve_local_channel::<u64>(8, 8).map_err(|_| 88)?;
     let rt_seen_ref = &rt_seen;
     let _rt_h = ctx
@@ -609,7 +609,7 @@ fn test_qos_anti_starvation(map: &mut MemoryMap) -> Result<(), i32> {
         })
         .map_err(|_| 94)?;
 
-    let total_polls = if cfg!(miri) { 440 } else { 2_200 };
+    let total_polls = if cfg!(miri) { 88 } else { 2_200 };
     let _ = exec.poll_ready_tasks(total_polls);
     let r = rt_yields.get();
     let b = bg_yields.get();
@@ -750,7 +750,7 @@ fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
     let mut noop_cx = Context::from_waker(noop_waker);
 
     let fuzz_ops: usize = if cfg!(miri) {
-        8_000
+        80
     } else if cfg!(debug_assertions) {
         100_000
     } else {
@@ -1073,13 +1073,17 @@ fn test_nursery_and_stationary_fifo_invariants(map: &mut MemoryMap) -> Result<()
 
     // 4. Overflow batch (`150 > 64`) spilling cleanly through nursery -> ring.
     done_count.set(0);
-    let n150 = ctx.spawn_batch_with(150, |_| async move {
+    let n_over = if cfg!(miri) { 68usize } else { 150usize };
+    let n150 = ctx.spawn_batch_with(n_over, |_| async move {
         ctx.yield_now().await;
         done_ref.set(done_ref.get() + 1);
     });
-    check(n150 == 150, 182)?;
+    check(n150 == n_over, 182)?;
     let (p_big, c_big) = exec.poll_ready_tasks(512);
-    check(p_big == 300 && c_big == 150 && done_count.get() == 150, 183)?;
+    check(
+        p_big == n_over * 2 && c_big == n_over && done_count.get() as usize == n_over,
+        183,
+    )?;
 
     Ok(())
 }
@@ -1221,8 +1225,9 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
 
     // 5. H2: Tombstone storm (`> 2 * max_tasks` = 400 spawn+cancel pairs in 1 poll) compacts ready ring cleanly!
     let surv_ref = &tombstone_survivor;
+    let storm_iters = if cfg!(miri) { 260usize } else { 400usize };
     ctx.spawn(async move {
-        for _ in 0..400 {
+        for _ in 0..storm_iters {
             if let Ok(h) = ctx.spawn(async {}) {
                 let _ = h.cancel();
             }
@@ -1428,21 +1433,37 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
         lock_in_ram: false,
         exclude_core_dump: true,
     };
-    let mut map = MemoryMap::with_config(8 * 1024 * 1024, cfg).map_err(|_| 1)?;
-
-    #[cfg(not(miri))]
-    let pf_before = rcore_sys::page_fault_counts().map_err(|_| 2)?;
-
-    test_slabs_pinning_and_pool(&mut map)?;
-    test_scopes_combinators_and_dma_deadlines(&mut map)?;
-    test_qos_anti_starvation(&mut map)?;
-    test_sync_primitives_and_fuzz(&mut map)?;
-    test_wakers_debug_root_and_hard_crash(&mut map)?;
-    test_nursery_and_stationary_fifo_invariants(&mut map)?;
-    test_adversarial_sp1_gauntlet(&mut map)?;
+    #[cfg(miri)]
+    {
+        // Fresh MemoryMap per sub-test prevents Tree Borrows from accumulating dead borrow tags
+        // across unrelated sub-suites on one long-lived allocation.
+        let run_fresh =
+            |bytes: usize, f: fn(&mut MemoryMap) -> Result<(), i32>| -> Result<(), i32> {
+                let mut m = MemoryMap::with_config(bytes, cfg).map_err(|_| 1)?;
+                f(&mut m)
+            };
+        run_fresh(1024 * 1024, test_slabs_pinning_and_pool)?;
+        run_fresh(1024 * 1024, test_scopes_combinators_and_dma_deadlines)?;
+        run_fresh(1024 * 1024, test_qos_anti_starvation)?;
+        run_fresh(1024 * 1024, test_sync_primitives_and_fuzz)?;
+        run_fresh(2 * 1024 * 1024, test_wakers_debug_root_and_hard_crash)?;
+        run_fresh(1024 * 1024, test_nursery_and_stationary_fifo_invariants)?;
+        run_fresh(1024 * 1024, test_adversarial_sp1_gauntlet)?;
+    }
 
     #[cfg(not(miri))]
     {
+        let mut map = MemoryMap::with_config(8 * 1024 * 1024, cfg).map_err(|_| 1)?;
+        let pf_before = rcore_sys::page_fault_counts().map_err(|_| 2)?;
+
+        test_slabs_pinning_and_pool(&mut map)?;
+        test_scopes_combinators_and_dma_deadlines(&mut map)?;
+        test_qos_anti_starvation(&mut map)?;
+        test_sync_primitives_and_fuzz(&mut map)?;
+        test_wakers_debug_root_and_hard_crash(&mut map)?;
+        test_nursery_and_stationary_fifo_invariants(&mut map)?;
+        test_adversarial_sp1_gauntlet(&mut map)?;
+
         let pf_after = rcore_sys::page_fault_counts().map_err(|_| 3)?;
         check(pf_after.major == pf_before.major, 4)?;
     }

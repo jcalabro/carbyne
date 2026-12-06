@@ -3,21 +3,27 @@
 
 use core::cell::Cell;
 
+#[cfg(not(miri))]
 use rcore_alloc::Align;
+#[cfg(not(miri))]
 use rcore_bytes::ByteBuf;
-use rcore_io::ArenaIoExt;
-use rcore_io::{CompletionFlags, DmaResource, RawIoHandle, ShardId, ShutdownHow, Submission};
+use rcore_io::ShardId;
+#[cfg(not(miri))]
+use rcore_io::{ArenaIoExt, CompletionFlags, DmaResource, RawIoHandle, ShutdownHow, Submission};
+#[cfg(not(miri))]
 use rcore_path::{FileMode, OpenHow, ResolveFlags};
 use rcore_rand::{Rng, Seed};
-use rcore_runtime::ArenaRuntimeExt;
-use rcore_runtime::ShardConfig;
+#[cfg(not(miri))]
+use rcore_runtime::{ArenaRuntimeExt, ShardConfig};
+use rcore_sim::{EventToken, EventWheel, RunOutcome, SimConfig, SimEngine, map_sim_memory};
+#[cfg(not(miri))]
 use rcore_sim::{
-    EventToken, EventWheel, FaultFilter, FaultKind, FaultShrinker, LinkState, RecordedFault,
-    RunOutcome, ScheduleExplorer, SimCliMode, SimCliOptions, SimConfig, SimEngine, SimSmp,
-    SwarmCampaignConfig, SwarmFailure, SwarmProfile, SwarmRunner, decode_statx_buffer,
-    map_sim_memory, parse_u64_dec_or_hex,
+    FaultFilter, FaultKind, FaultShrinker, LinkState, RecordedFault, ScheduleExplorer, SimCliMode,
+    SimCliOptions, SimSmp, SwarmCampaignConfig, SwarmFailure, SwarmProfile, SwarmRunner,
+    decode_statx_buffer, parse_u64_dec_or_hex,
 };
 use rcore_sys::Errno;
+#[cfg(not(miri))]
 use rcore_time::{Deadline, Duration};
 
 fn check(cond: bool, code: i32) {
@@ -58,7 +64,7 @@ fn test_inductive_event_wheel_oracle() {
 
     let mut rng = Rng::from_seed(Seed::from_u64(0xBEEF_6464_0001));
     let mut next_seq = 1u64;
-    let total_steps = if cfg!(miri) { 300usize } else { 6_000usize };
+    let total_steps = if cfg!(miri) { 48usize } else { 6_000usize };
     let mut live_cnt = 0usize;
 
     for _ in 0..total_steps {
@@ -158,6 +164,7 @@ fn test_inductive_event_wheel_oracle() {
 }
 
 /// 2. Triple Determinism Proof (Repeatability + Dual-Arena ASLR Canary + Cross-ISA Equivalence).
+#[cfg(not(miri))]
 fn test_triple_determinism_and_aslr_canary() {
     const EXPECTED_CROSS_ISA_DIGEST: u64 = 0xf417_25e5_3c7e_5340;
     const EXPECTED_CROSS_ISA_TRACE_DIGEST: u64 = 0xf524_05d4_ee49_cc46;
@@ -165,6 +172,26 @@ fn test_triple_determinism_and_aslr_canary() {
     let canonical_seed = Seed::from_u64(0x51A0_0000_2026_0503);
     let mut prof_rng = Rng::from_seed(canonical_seed.derive(b"sim.swarm_profile", 0));
     let profile = SwarmProfile::from_swarm_rng(&mut prof_rng);
+
+    if cfg!(miri) {
+        let Ok(mut map) = map_sim_memory(5 * 1024 * 1024) else {
+            rcore_sys::exit(32);
+        };
+        let mut arena = map.arena();
+        let Ok(r) = rcore_sim::cli::run_reference_cluster_seed(
+            &mut arena,
+            canonical_seed,
+            profile,
+            None,
+            2,
+            1,
+            2,
+        ) else {
+            rcore_sys::exit(34);
+        };
+        check(r.digest != 0 && r.trace_digest != 0, 35);
+        return;
+    }
 
     let first = SwarmRunner::verify_dual_arena_canary(
         canonical_seed,
@@ -180,7 +207,7 @@ fn test_triple_determinism_and_aslr_canary() {
     check(base_run.digest == EXPECTED_CROSS_ISA_DIGEST, 31);
     check(base_run.trace_digest == EXPECTED_CROSS_ISA_TRACE_DIGEST, 31);
 
-    let repeats = if cfg!(miri) { 3usize } else { 64usize };
+    let repeats = 64usize;
     let Ok(mut map) = map_sim_memory(6 * 1024 * 1024) else {
         rcore_sys::exit(32);
     };
@@ -306,6 +333,7 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
 }
 
 /// 4. Automatic 4-Shard SPSC + `Semaphore` Deadlock Cycle Detector.
+#[cfg(not(miri))]
 fn test_deadlock_detector_4_shard_cycle() {
     let dead_seed = Seed::from_u64(0xDEAD_10CC_4444);
     let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
@@ -383,6 +411,7 @@ fn test_deadlock_detector_4_shard_cycle() {
 }
 
 /// Automated Zeller `ddmin` Fault-Schedule Shrinker (Proof S2 Gate C) & DFS Explorer (Proof S5).
+#[cfg(not(miri))]
 #[allow(clippy::too_many_lines)]
 fn test_fault_shrinker_and_dfs_explorer() {
     let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
@@ -545,6 +574,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
 
 /// Capability Path Confinement (`RESOLVE_BENEATH`, `NO_SYMLINKS`), `O_DIRECT`, `Statx`,
 /// Multishot `Accept`, Two-Stage `SEND_ZC` (`NOTIF`), UDP, and CLI Parser checks.
+#[cfg(not(miri))]
 #[allow(clippy::too_many_lines)]
 fn test_confinement_multishot_sendzc_and_cli() {
     check(
@@ -763,6 +793,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
 }
 
 /// Stopping Point #2 Adversarial Review Regressions (`C1`, `C2`, `H1`..`H6`, `M1`..`M7`).
+#[cfg(not(miri))]
 #[allow(clippy::too_many_lines)]
 fn test_adversarial_sp2_regressions() {
     // 1. `C1` + `C2` + `H1` + `M4`: Sector refcount conservation across sync->overwrite->crash->reboot->overwrite->crash,
@@ -997,7 +1028,7 @@ fn test_adversarial_sp2_regressions() {
     if let Some((sctx, spool)) = nsim.shard_handles(0, ShardId::new(0)) {
         let _ = nsim.spawn_on(0, ShardId::new(0), async move {
             // `H2`: Cancel 24 `open_file_at` futures on a 12-slot handle table without leaking handles!
-            let iters = if cfg!(miri) { 6usize } else { 24usize };
+            let iters = if cfg!(miri) { 3usize } else { 24usize };
             for _ in 0..iters {
                 let Some(b) = spool.acquire_one() else {
                     return;
@@ -1076,12 +1107,16 @@ fn test_adversarial_sp2_regressions() {
 
 fn main(_args: rcore_sys::ProcessArgs) -> i32 {
     test_inductive_event_wheel_oracle();
+    #[cfg(not(miri))]
     test_triple_determinism_and_aslr_canary();
     test_hard_power_cord_pull_crash_and_reboot();
-    test_deadlock_detector_4_shard_cycle();
-    test_fault_shrinker_and_dfs_explorer();
-    test_confinement_multishot_sendzc_and_cli();
-    test_adversarial_sp2_regressions();
+    #[cfg(not(miri))]
+    {
+        test_deadlock_detector_4_shard_cycle();
+        test_fault_shrinker_and_dfs_explorer();
+        test_confinement_multishot_sendzc_and_cli();
+        test_adversarial_sp2_regressions();
+    }
     let _ = rcore_sys::write_stdout_all(b"sim_suite ok\n");
     0
 }

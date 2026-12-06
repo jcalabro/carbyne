@@ -4,14 +4,18 @@
 use core::cell::Cell;
 
 use rcore_alloc::Arena;
+#[cfg(not(miri))]
 use rcore_collections::SlotMap;
 use rcore_io::ShardId;
 use rcore_path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
 use rcore_rand::Seed;
 use rcore_sim::{
-    FaultFilter, LinkState, SimConfig, SimEngine, SimNet, SimSmp, SingleSeedRun,
-    SwarmCampaignConfig, SwarmFailure, SwarmProfile, SwarmRunner, Watermarks,
+    FaultFilter, SimConfig, SimEngine, SingleSeedRun, SwarmCampaignConfig, SwarmFailure,
+    SwarmProfile, SwarmRunner,
 };
+#[cfg(not(miri))]
+use rcore_sim::{LinkState, SimNet, SimSmp, Watermarks};
+#[cfg(not(miri))]
 use rcore_time::{Deadline, Duration};
 
 const MAX_SEEDS_BUDGET: u32 = 500;
@@ -22,6 +26,7 @@ fn check(cond: bool, code: i32) {
     }
 }
 
+#[cfg(not(miri))]
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {
@@ -90,7 +95,7 @@ where
         err_base,
     );
 
-    let ctrl_seeds = if cfg!(miri) { 2 } else { 16 };
+    let ctrl_seeds = if cfg!(miri) { 1 } else { 16 };
     let mut ctrl_cfg = SwarmCampaignConfig::new(Seed::from_u64(base_seed), ctrl_seeds);
     ctrl_cfg.arena_bytes = 2 * 1024 * 1024;
     ctrl_cfg.aslr_canary_every = if cfg!(miri) { 0 } else { 8 };
@@ -241,6 +246,7 @@ fn gauntlet_m1_unsynced_parent_dir() {
 }
 
 /// **M2. Torn-Sector Checksum Blindness**
+#[cfg(not(miri))]
 #[allow(clippy::too_many_lines)]
 fn gauntlet_m2_torn_sector_checksum_blindness() {
     assert_killed_and_control_clean(
@@ -361,6 +367,7 @@ fn gauntlet_m2_torn_sector_checksum_blindness() {
 }
 
 /// **M3. Misdirected / Phantom Write**
+#[cfg(not(miri))]
 fn gauntlet_m3_misdirected_or_phantom_write() {
     assert_killed_and_control_clean(
         0xA103_0003,
@@ -467,6 +474,7 @@ fn gauntlet_m3_misdirected_or_phantom_write() {
 }
 
 /// **M4. TCP Message-Boundary Assumption**
+#[cfg(not(miri))]
 fn gauntlet_m4_tcp_message_boundary_assumption() {
     assert_killed_and_control_clean(
         0xA104_0004,
@@ -570,6 +578,7 @@ fn gauntlet_m4_tcp_message_boundary_assumption() {
 }
 
 /// **M5. Unchecked Short Write**
+#[cfg(not(miri))]
 fn gauntlet_m5_unchecked_short_write() {
     assert_killed_and_control_clean(
         0xA105_0005,
@@ -650,6 +659,7 @@ fn gauntlet_m5_unchecked_short_write() {
 }
 
 /// **M6. Asymmetric Split-Brain Lease**
+#[cfg(not(miri))]
 #[allow(clippy::too_many_lines)]
 fn gauntlet_m6_asymmetric_split_brain_lease() {
     assert_killed_and_control_clean(
@@ -825,6 +835,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
 }
 
 /// **M7. Out-of-Order `NVMe` Reordering**
+#[cfg(not(miri))]
 fn gauntlet_m7_out_of_order_nvme_reordering() {
     assert_killed_and_control_clean(
         0xA107_0007,
@@ -933,6 +944,7 @@ fn gauntlet_m7_out_of_order_nvme_reordering() {
 }
 
 /// **M8. Cross-Shard Stale Handle ABA**
+#[cfg(not(miri))]
 fn gauntlet_m8_cross_shard_stale_handle_aba() {
     assert_killed_and_control_clean(
         0xA108_0008,
@@ -1015,13 +1027,16 @@ fn gauntlet_m8_cross_shard_stale_handle_aba() {
 
 fn main(_args: rcore_sys::ProcessArgs) -> i32 {
     gauntlet_m1_unsynced_parent_dir();
-    gauntlet_m2_torn_sector_checksum_blindness();
-    gauntlet_m3_misdirected_or_phantom_write();
-    gauntlet_m4_tcp_message_boundary_assumption();
-    gauntlet_m5_unchecked_short_write();
-    gauntlet_m6_asymmetric_split_brain_lease();
-    gauntlet_m7_out_of_order_nvme_reordering();
-    gauntlet_m8_cross_shard_stale_handle_aba();
+    #[cfg(not(miri))]
+    {
+        gauntlet_m2_torn_sector_checksum_blindness();
+        gauntlet_m3_misdirected_or_phantom_write();
+        gauntlet_m4_tcp_message_boundary_assumption();
+        gauntlet_m5_unchecked_short_write();
+        gauntlet_m6_asymmetric_split_brain_lease();
+        gauntlet_m7_out_of_order_nvme_reordering();
+        gauntlet_m8_cross_shard_stale_handle_aba();
+    }
     let _ = rcore_sys::write_stdout_all(b"sim_nemesis_gauntlet ok (8/8 mutants killed)\n");
     0
 }

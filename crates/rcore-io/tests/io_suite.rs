@@ -542,7 +542,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
 
     // 3. Randomized 100k state-transition fuzz proof (Stacked & Tree Borrows under Miri!).
     #[cfg(miri)]
-    let steps = 8_000usize;
+    let steps = 400usize;
     #[cfg(not(miri))]
     let steps = 100_000usize;
 

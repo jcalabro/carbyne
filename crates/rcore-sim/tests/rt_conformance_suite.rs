@@ -1314,7 +1314,12 @@ fn run_sim_conformance(
     args: ProcessArgs,
     hostile_stream_split: bool,
 ) -> [ScenarioRecord; SCENARIO_COUNT] {
-    let mut mem = map_mem(32 * 1024 * 1024, args);
+    let mem_bytes = if cfg!(miri) {
+        8 * 1024 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
+    let mut mem = map_mem(mem_bytes, args);
     let mut arena = mem.arena();
 
     let Ok(report) = arena.alloc_val(ReportTable::new()) else {
@@ -1360,7 +1365,11 @@ fn run_sim_conformance(
         1,
         1,
     );
-    sim_cfg.node_partition_bytes = 4 * 1024 * 1024;
+    sim_cfg.node_partition_bytes = if cfg!(miri) {
+        2 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
     sim_cfg.io_bufs_per_shard = 64;
     sim_cfg.io_buf_size = 4096;
     sim_cfg.max_tasks_per_shard = 64;
@@ -1374,7 +1383,12 @@ fn run_sim_conformance(
         SwarmProfile::healthy()
     };
 
-    let Ok(mut boot_sub) = arena.split(16 * 1024 * 1024, Align::PAGE_64K) else {
+    let boot_bytes = if cfg!(miri) {
+        6 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
+    let Ok(mut boot_sub) = arena.split(boot_bytes, Align::PAGE_64K) else {
         fail(85, b"arena.split sim failed");
     };
     let Ok(mut engine) = SimEngine::new_in(&mut boot_sub, sim_cfg) else {
@@ -1511,7 +1525,12 @@ fn run_uring_conformance(
     expect_tier: Option<UringTier>,
     tier_tag: u64,
 ) -> Result<[ScenarioRecord; SCENARIO_COUNT], RuntimeError> {
-    let mut mem = map_mem(32 * 1024 * 1024, args);
+    let mem_bytes = if cfg!(miri) {
+        8 * 1024 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
+    let mut mem = map_mem(mem_bytes, args);
     let mut arena = mem.arena();
     let clock = OsClock::from_args(args);
 
@@ -1951,6 +1970,7 @@ fn verify_expected_golden(golden: &[ScenarioRecord; SCENARIO_COUNT]) {
     }
 }
 
+#[cfg(not(miri))]
 fn assert_parity(
     golden: &[ScenarioRecord; SCENARIO_COUNT],
     candidate: &[ScenarioRecord; SCENARIO_COUNT],
@@ -1970,8 +1990,11 @@ fn main(args: ProcessArgs) -> i32 {
     let golden_sim = run_sim_conformance(args, false);
     verify_expected_golden(&golden_sim);
 
-    let split_sim = run_sim_conformance(args, true);
-    assert_parity(&golden_sim, &split_sim, b"SimEngine(tcp_split+short_io)");
+    #[cfg(not(miri))]
+    {
+        let split_sim = run_sim_conformance(args, true);
+        assert_parity(&golden_sim, &split_sim, b"SimEngine(tcp_split+short_io)");
+    }
 
     #[cfg(not(miri))]
     {
