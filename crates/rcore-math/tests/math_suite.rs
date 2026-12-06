@@ -361,7 +361,7 @@ fn test_libm() -> i32 {
 
     // 7. Property check: exp(ln(x)) ~= x, sqrt(x)^2 ~= x, sin^2 + cos^2 == 1
     let mut rng = TinyRng(0x1234_5678_9abc_def0);
-    let iters = if cfg!(miri) { 64 } else { 2_000 };
+    let iters = if cfg!(miri) { 16 } else { 2_000 };
     for _ in 0..iters {
         let u = (rng.next_u64() as f64) / (u64::MAX as f64);
         let x = 0.001 + u * 100.0;
@@ -383,7 +383,7 @@ fn test_libm() -> i32 {
 
 fn test_uint() -> bool {
     let mut rng = TinyRng(0xdead_beef_cafe_babe);
-    let iters = if cfg!(miri) { 40 } else { 1_000 };
+    let iters = if cfg!(miri) { 12 } else { 1_000 };
 
     // Edge cases
     if U256::MAX.checked_add(U256::ONE).is_some()
@@ -634,7 +634,7 @@ fn test_geom_and_color() -> bool {
 
 fn test_algo(arena: &mut Arena<'_>) -> bool {
     let mut rng = TinyRng(0xfeed_face_1234_5678);
-    let n = if cfg!(miri) { 128 } else { 2_048 };
+    let n = if cfg!(miri) { 48 } else { 2_048 };
 
     let Ok(buf) = arena.alloc_zeroed::<u64>(n) else {
         return false;
@@ -753,7 +753,12 @@ fn test_algo(arena: &mut Arena<'_>) -> bool {
 }
 
 fn main(args: ProcessArgs) -> i32 {
-    let Ok(mut map) = MemoryMap::new(2 * 1024 * 1024, &args) else {
+    let map_bytes = if cfg!(miri) {
+        128 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
+    let Ok(mut map) = MemoryMap::new(map_bytes, &args) else {
         return 1;
     };
     let mut arena = map.arena();

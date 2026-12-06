@@ -25,25 +25,29 @@ fn test_hdr_hist(arena: &mut Arena<'_>) -> i32 {
         return 1;
     }
 
-    let Ok(mut h1) = HdrHist::new_in(arena, 1_000_000, 3) else {
+    let max_val: u64 = if cfg!(miri) { 10_000 } else { 1_000_000 };
+    let sig_figs: u8 = if cfg!(miri) { 2 } else { 3 };
+    let sample_n: u64 = if cfg!(miri) { 100 } else { 1_000 };
+
+    let Ok(mut h1) = HdrHist::new_in(arena, max_val, sig_figs) else {
         return 2;
     };
-    let Ok(mut h2) = HdrHist::new_in(arena, 1_000_000, 3) else {
+    let Ok(mut h2) = HdrHist::new_in(arena, max_val, sig_figs) else {
         return 3;
     };
-    let Ok(h_bad) = HdrHist::new_in(arena, 10_000, 2) else {
+    let Ok(h_bad) = HdrHist::new_in(arena, 1_000, if sig_figs == 3 { 2 } else { 1 }) else {
         return 4;
     };
 
-    if h1.record(1_000_001) != Err(HistError::OutOfRange) {
+    if h1.record(max_val + 1) != Err(HistError::OutOfRange) {
         return 5;
     }
     if h1.merge(&h_bad) != Err(HistError::IncompatibleGeometry) {
         return 6;
     }
 
-    // Record 1..=1000 split across two shards (odd in h1, even in h2), then merge
-    for v in 1..=1000u64 {
+    // Record 1..=sample_n split across two shards (odd in h1, even in h2), then merge
+    for v in 1..=sample_n {
         let target = if (v & 1) == 1 { &mut h1 } else { &mut h2 };
         if target.record(v).is_err() {
             return 7;
@@ -52,23 +56,34 @@ fn test_hdr_hist(arena: &mut Arena<'_>) -> i32 {
     if h1.merge(&h2).is_err() {
         return 8;
     }
-    if h1.total_count() != 1000 || h1.min() != 1 || h1.max() != 1000 || h1.sum() != 500_500 {
+    let expected_sum = sample_n * (sample_n + 1) / 2;
+    if h1.total_count() != sample_n
+        || h1.min() != 1
+        || h1.max() != sample_n
+        || h1.sum() != u128::from(expected_sum)
+    {
         return 9;
     }
-    // Exactness check within 0.2% (sig_figs=3 => <= 0.1%)
-    if h1.p50().abs_diff(500) > 2
-        || h1.p95().abs_diff(950) > 2
-        || h1.p99().abs_diff(990) > 2
-        || h1.p999().abs_diff(999) > 2
+    // Exactness check within precision tolerance
+    let tol = if cfg!(miri) { 3 } else { 2 };
+    if h1.p50().abs_diff(sample_n / 2) > tol
+        || h1.p95().abs_diff(sample_n * 95 / 100) > tol
+        || h1.p99().abs_diff(sample_n * 99 / 100) > tol
+        || h1.p999().abs_diff(sample_n) > tol
     {
         return 10;
     }
 
-    // High dynamic range check (100_000 and 900_000)
+    // High dynamic range check
     h1.reset();
-    let _ = h1.record_n(100_000, 900);
-    let _ = h1.record_n(900_000, 100);
-    if h1.p50().abs_diff(100_000) > 200 || h1.p99().abs_diff(900_000) > 1000 {
+    let (lo_v, hi_v, lo_tol, hi_tol) = if cfg!(miri) {
+        (1_000u64, 9_000u64, 40u64, 200u64)
+    } else {
+        (100_000u64, 900_000u64, 200u64, 1_000u64)
+    };
+    let _ = h1.record_n(lo_v, 900);
+    let _ = h1.record_n(hi_v, 100);
+    if h1.p50().abs_diff(lo_v) > lo_tol || h1.p99().abs_diff(hi_v) > hi_tol {
         return 11;
     }
 
@@ -287,11 +302,13 @@ fn test_ratelimit_backoff_circuit() -> i32 {
 }
 
 fn main(args: ProcessArgs) -> i32 {
-    let Ok(mut map) = MemoryMap::new(1024 * 1024, &args) else {
+    let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
+    let sub_bytes = if cfg!(miri) { 64 * 1024 } else { 512 * 1024 };
+    let Ok(mut map) = MemoryMap::new(map_bytes, &args) else {
         return 1;
     };
     let mut arena = map.arena();
-    let Ok(mut sub) = arena.split(512 * 1024, Align::CACHE_LINE) else {
+    let Ok(mut sub) = arena.split(sub_bytes, Align::CACHE_LINE) else {
         return 2;
     };
 

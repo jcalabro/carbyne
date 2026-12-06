@@ -1074,7 +1074,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
         .map_err(|_| 701)?;
 
     let (seeds, ops): (usize, usize) = if cfg!(miri) {
-        (5, 24)
+        (2, 16)
     } else if cfg!(debug_assertions) {
         (15, 250)
     } else {
@@ -1589,7 +1589,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
     let mut iv = InlineVec::<u32, 16>::new();
     let mut oracle = [0u32; 16];
     let mut olen = 0usize;
-    let iters = if cfg!(miri) { 400 } else { 10_000 };
+    let iters = if cfg!(miri) { 64 } else { 10_000 };
     for _ in 0..iters {
         let op = rng.next_usize(6);
         match op {

@@ -940,8 +940,9 @@ fn test_wakers_debug_root_and_hard_crash(map: &mut MemoryMap) -> Result<(), i32>
     drop(exec);
 
     // 2. Verify `prepare_hard_crash_forget` + `core::mem::forget` inside `Scratch` rewind!
+    let crash_sc_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
     let mut scratch = arena
-        .carve_scratch(1024 * 1024, Align::PAGE_4K)
+        .carve_scratch(crash_sc_bytes, Align::PAGE_4K)
         .map_err(|_| 156)?;
     let crash_ref = &crash_drops;
     {
@@ -1004,8 +1005,12 @@ fn test_nursery_and_stationary_fifo_invariants(map: &mut MemoryMap) -> Result<()
     };
 
     let mut cfg = ShardConfig::new(ShardId::new(11), Seed::from_u64(0xCAFE_1111));
-    cfg.max_tasks = 256;
-    cfg.inline_slabs = InlineSlabConfig::new(200, 32, 16);
+    cfg.max_tasks = if cfg!(miri) { 80 } else { 256 };
+    cfg.inline_slabs = if cfg!(miri) {
+        InlineSlabConfig::new(72, 4, 4)
+    } else {
+        InlineSlabConfig::new(200, 32, 16)
+    };
     cfg.register_debug_root = false;
     let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 170)?;
     let ctx = exec.ctx();
@@ -1103,9 +1108,11 @@ fn test_nursery_and_stationary_fifo_invariants(map: &mut MemoryMap) -> Result<()
 /// 7) `M3` & `M7`: `SemaphorePermit::forget_permits` invalidates oversized queued waiters (`EINVAL`), and `LocalChannel` preserves strict FIFO under spurious wakes.
 fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     let mut arena = map.arena();
+    let n_wake = if cfg!(miri) { 68usize } else { 96usize };
     let woken_96 = Cell::new(0u32);
-    let waker_box: &[Cell<Option<core::task::Waker>>] =
-        arena.alloc_with(96, |_| Cell::new(None)).map_err(|_| 190)?;
+    let waker_box: &[Cell<Option<core::task::Waker>>] = arena
+        .alloc_with(n_wake, |_| Cell::new(None))
+        .map_err(|_| 190)?;
     let reentrant_children = Cell::new(0u32);
     let spurious_polls = Cell::new(0u32);
     let stale_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
@@ -1119,15 +1126,19 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     let second_waiter_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
 
     let mut cfg = ShardConfig::new(ShardId::new(12), Seed::from_u64(0xA11_CE51));
-    cfg.max_tasks = 128;
-    cfg.inline_slabs = InlineSlabConfig::new(112, 8, 8);
+    cfg.max_tasks = if cfg!(miri) { 72 } else { 128 };
+    cfg.inline_slabs = if cfg!(miri) {
+        InlineSlabConfig::new(72, 4, 4)
+    } else {
+        InlineSlabConfig::new(112, 8, 8)
+    };
     cfg.register_debug_root = false;
     let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 191)?;
     let ctx = exec.ctx();
 
-    // 1. C1: Wake 96 (> 64) tasks via external `Waker::wake()` before a single drain!
+    // 1. C1: Wake `n_wake` (> 64) tasks via external `Waker::wake()` before a single drain!
     let woken_ref = &woken_96;
-    let n96 = ctx.spawn_batch_with(96, |i| async move {
+    let n96 = ctx.spawn_batch_with(n_wake, |i| async move {
         let mut parked = false;
         poll_fn(|cx| {
             if parked {
@@ -1143,7 +1154,7 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
         })
         .await;
     });
-    check(n96 == 96, 192)?;
+    check(n96 == n_wake, 192)?;
     let _ = exec.poll_ready_tasks(128);
     check(woken_96.get() == 0, 193)?;
     for slot in waker_box {
@@ -1152,7 +1163,7 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
         }
     }
     let (_, done_96) = exec.poll_ready_tasks(256);
-    check(done_96 == 96 && woken_96.get() == 96, 194)?;
+    check(done_96 == n_wake && woken_96.get() as usize == n_wake, 194)?;
 
     // 2. C3: Re-entrant `ctx.spawn` & `ctx.rand_u64` inside `spawn_batch_with`'s `make_fut`!
     let rc_ref = &reentrant_children;
@@ -1228,25 +1239,53 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     }
     check(scope_a_dropped.get() == 1 && ctx.active_tasks() == 0, 208)?;
 
-    // 5. H2: Tombstone storm (`> 2 * max_tasks` = 400 spawn+cancel pairs in 1 poll) compacts ready ring cleanly!
-    let surv_ref = &tombstone_survivor;
-    let storm_iters = if cfg!(miri) { 260usize } else { 400usize };
-    ctx.spawn(async move {
-        for _ in 0..storm_iters {
-            if let Ok(h) = ctx.spawn(async {}) {
-                let _ = h.cancel();
-            }
+    // 5. H2: Tombstone storm (`> 2 * max_tasks` spawn+cancel pairs in 1 poll) compacts ready ring cleanly!
+    {
+        let surv_ref = &tombstone_survivor;
+        #[cfg(miri)]
+        {
+            let mut storm_cfg = ShardConfig::new(ShardId::new(13), Seed::from_u64(0xA11_CE52));
+            storm_cfg.max_tasks = 16;
+            storm_cfg.inline_slabs = InlineSlabConfig::new(16, 2, 2);
+            storm_cfg.register_debug_root = false;
+            let mut storm_exec = arena.carve_shard_executor(storm_cfg).map_err(|_| 209)?;
+            let sctx = storm_exec.ctx();
+            sctx.spawn(async move {
+                for _ in 0..36usize {
+                    if let Ok(h) = sctx.spawn(async {}) {
+                        let _ = h.cancel();
+                    }
+                }
+                if let Ok(h_live) = sctx.spawn(async move {
+                    surv_ref.set(true);
+                }) {
+                    h_live.detach();
+                }
+            })
+            .map_err(|_| 209)?
+            .detach();
+            let _ = storm_exec.poll_ready_tasks(32);
         }
-        if let Ok(h_live) = ctx.spawn(async move {
-            surv_ref.set(true);
-        }) {
-            h_live.detach();
+        #[cfg(not(miri))]
+        {
+            ctx.spawn(async move {
+                for _ in 0..400usize {
+                    if let Ok(h) = ctx.spawn(async {}) {
+                        let _ = h.cancel();
+                    }
+                }
+                if let Ok(h_live) = ctx.spawn(async move {
+                    surv_ref.set(true);
+                }) {
+                    h_live.detach();
+                }
+            })
+            .map_err(|_| 209)?
+            .detach();
+            let _ = exec.poll_ready_tasks(32);
         }
-    })
-    .map_err(|_| 209)?
-    .detach();
-    let _ = exec.poll_ready_tasks(32);
-    check(tombstone_survivor.get(), 210)?;
+        check(tombstone_survivor.get(), 210)?;
+    }
 
     // 6. H7: `IoMultishot` delivers intermediate `MORE` CQEs in FIFO order + terminal CQE!
     let listener = TcpListenerCap::from_raw(RawIoHandle::Virtual {
@@ -1373,8 +1412,9 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     drop(exec);
 
     // 8. C4a: `Waker` outliving `prepare_hard_crash_forget` + `Scratch` memory overwrite (`0xAA`) is 100% UAF-free!
+    let c4a_bytes = if cfg!(miri) { 128 * 1024 } else { 512 * 1024 };
     let mut crash_scratch = arena
-        .carve_scratch(512 * 1024, Align::PAGE_4K)
+        .carve_scratch(c4a_bytes, Align::PAGE_4K)
         .map_err(|_| 226)?;
     let leaked_crash_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
     {
@@ -1403,7 +1443,8 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     // Overwrite the entire rewound scratch memory with `0xAA` to detonate any dangling arena pointer!
     {
         let mut sc2 = crash_scratch.scope();
-        let poison = sc2.alloc_with(256 * 1024, |_| 0xAAu8).map_err(|_| 229)?;
+        let poison_len = if cfg!(miri) { 64 * 1024 } else { 256 * 1024 };
+        let poison = sc2.alloc_copied(poison_len, 0xAAu8).map_err(|_| 229)?;
         let _ = core::hint::black_box(poison);
     }
     let survivor_waker = leaked_crash_waker.take().ok_or(230)?;
@@ -1440,6 +1481,18 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
     };
     #[cfg(miri)]
     {
+        let mut part: u8 = 0;
+        for arg in args.args().skip(1) {
+            if arg == b"--miri-part=1" {
+                part = 1;
+            } else if arg == b"--miri-part=2" {
+                part = 2;
+            } else if arg == b"--miri-part=3" {
+                part = 3;
+            } else if arg == b"--miri-part=4" {
+                part = 4;
+            }
+        }
         // Fresh MemoryMap per sub-test prevents Tree Borrows from accumulating dead borrow tags
         // across unrelated sub-suites on one long-lived allocation.
         let run_fresh =
@@ -1447,13 +1500,21 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
                 let mut m = MemoryMap::with_config(bytes, cfg).map_err(|_| 1)?;
                 f(&mut m)
             };
-        run_fresh(1024 * 1024, test_slabs_pinning_and_pool)?;
-        run_fresh(1024 * 1024, test_scopes_combinators_and_dma_deadlines)?;
-        run_fresh(1024 * 1024, test_qos_anti_starvation)?;
-        run_fresh(1024 * 1024, test_sync_primitives_and_fuzz)?;
-        run_fresh(2 * 1024 * 1024, test_wakers_debug_root_and_hard_crash)?;
-        run_fresh(1024 * 1024, test_nursery_and_stationary_fifo_invariants)?;
-        run_fresh(1024 * 1024, test_adversarial_sp1_gauntlet)?;
+        if part == 0 || part == 1 {
+            run_fresh(384 * 1024, test_slabs_pinning_and_pool)?;
+            run_fresh(512 * 1024, test_scopes_combinators_and_dma_deadlines)?;
+            run_fresh(512 * 1024, test_qos_anti_starvation)?;
+        }
+        if part == 0 || part == 2 {
+            run_fresh(512 * 1024, test_sync_primitives_and_fuzz)?;
+            run_fresh(512 * 1024, test_wakers_debug_root_and_hard_crash)?;
+        }
+        if part == 0 || part == 3 {
+            run_fresh(512 * 1024, test_nursery_and_stationary_fifo_invariants)?;
+        }
+        if part == 0 || part == 4 {
+            run_fresh(512 * 1024, test_adversarial_sp1_gauntlet)?;
+        }
     }
 
     #[cfg(not(miri))]

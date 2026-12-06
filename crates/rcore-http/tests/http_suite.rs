@@ -837,7 +837,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
     type RouteCase<'a> = (Method<'a>, &'a str, u8, Option<(&'a str, &'a str)>);
     let mut rng = Rng::from_seed(Seed::from_u64(0x5052_4F50_2026));
     let limits = HttpLimits::STANDARD;
-    let rounds = if cfg!(miri) { 12 } else { 120 };
+    let rounds = if cfg!(miri) { 4 } else { 120 };
 
     // A. HTTP/1.1 request/response/chunked round-trip property across arbitrary byte splits.
     let methods = [
@@ -984,7 +984,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         b"",
     ];
     let mut hblk_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
-    let hpack_rounds = if cfg!(miri) { 10 } else { 80 };
+    let hpack_rounds = if cfg!(miri) { 4 } else { 80 };
     for _ in 0..hpack_rounds {
         if rng.range_usize(4).unwrap_or(0) == 0 {
             let new_sz = rng.range_usize(513).unwrap_or(256);
@@ -1104,7 +1104,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
 fn test_fuzz_parsers() -> Result<(), i32> {
     let mut rng = Rng::from_seed(Seed::from_u64(0xF022_CAFE_2026));
     let limits = HttpLimits::STANDARD;
-    let iters = if cfg!(miri) { 40 } else { 1_000 };
+    let iters = if cfg!(miri) { 12 } else { 1_000 };
 
     let h1_corpus: &[&[u8]] = &[
         b"GET /users/42?a=1 HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n",

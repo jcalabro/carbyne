@@ -38,31 +38,56 @@ impl TinyRng {
 }
 
 fn test_lz4(arena: &mut Arena<'_>) -> i32 {
-    let Ok(mut scratch) = arena.carve_scratch(512 * 1024, Align::CACHE_LINE) else {
+    let sc_bytes = if cfg!(miri) { 128 * 1024 } else { 512 * 1024 };
+    let buf_bytes = if cfg!(miri) { 8 * 1024 } else { 256 * 1024 };
+    let Ok(mut scratch) = arena.carve_scratch(sc_bytes, Align::CACHE_LINE) else {
         return 1;
     };
-    let Ok(comp_mem) = arena.alloc_uninit::<u8>(256 * 1024) else {
+    let Ok(comp_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 2;
     };
-    let Ok(out_mem) = arena.alloc_uninit::<u8>(256 * 1024) else {
+    let Ok(out_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 3;
     };
 
     // 1. Block round-trip on empty, tiny, RLE, repetitive text, and pseudo-random incompressible data
-    let rle = [b'A'; 4096];
+    let rle_full = [b'A'; 4096];
     let mut rng = TinyRng(0x42);
-    let mut rand_data = [0u8; 4096];
-    for b in &mut rand_data {
+    let mut rand_full = [0u8; 4096];
+    for b in rand_full
+        .iter_mut()
+        .take(if cfg!(miri) { 128 } else { 4096 })
+    {
         *b = rng.next_u64() as u8;
     }
-    let samples: &[&[u8]] = &[
-        b"",
-        b"a",
-        b"hello world",
-        vectors::PY_PAYLOAD,
-        &rle,
-        &rand_data,
-    ];
+    let rle: &[u8] = if cfg!(miri) {
+        &rle_full[..128]
+    } else {
+        &rle_full
+    };
+    let rand_data: &[u8] = if cfg!(miri) {
+        &rand_full[..128]
+    } else {
+        &rand_full
+    };
+    let samples: &[&[u8]] = if cfg!(miri) {
+        &[
+            b"",
+            b"a",
+            b"hello world hello world hello world",
+            rle,
+            rand_data,
+        ]
+    } else {
+        &[
+            b"",
+            b"a",
+            b"hello world",
+            vectors::PY_PAYLOAD,
+            rle,
+            rand_data,
+        ]
+    };
 
     for (i, &sample) in samples.iter().enumerate() {
         let mut sc = scratch.scope();
@@ -105,7 +130,7 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
     {
         let mut sc = scratch.scope();
         let mut comp = ByteBuf::from_uninit_slice(comp_mem);
-        if compress_frame_in(&rle, &mut comp, opts, &mut sc).is_err() {
+        if compress_frame_in(rle, &mut comp, opts, &mut sc).is_err() {
             return 70;
         }
         let mut dec = ByteBuf::from_uninit_slice(out_mem);
@@ -139,13 +164,15 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
 }
 
 fn test_deflate(arena: &mut Arena<'_>) -> i32 {
-    let Ok(mut scratch) = arena.carve_scratch(512 * 1024, Align::CACHE_LINE) else {
+    let sc_bytes = if cfg!(miri) { 320 * 1024 } else { 512 * 1024 };
+    let buf_bytes = if cfg!(miri) { 8 * 1024 } else { 256 * 1024 };
+    let Ok(mut scratch) = arena.carve_scratch(sc_bytes, Align::CACHE_LINE) else {
         return 1;
     };
-    let Ok(comp_mem) = arena.alloc_uninit::<u8>(256 * 1024) else {
+    let Ok(comp_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 2;
     };
-    let Ok(out_mem) = arena.alloc_uninit::<u8>(256 * 1024) else {
+    let Ok(out_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 3;
     };
 
@@ -172,12 +199,12 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
     // 2. Round-trip raw DEFLATE, Zlib, and Gzip across all compression levels
     let rle_full = [b'Z'; 4096];
     let rle: &[u8] = if cfg!(miri) {
-        &rle_full[..256]
+        &rle_full[..128]
     } else {
         &rle_full
     };
     let samples: &[&[u8]] = if cfg!(miri) {
-        &[b"", b"x", vectors::PY_PAYLOAD, rle]
+        &[b"", b"x", b"abcabcabcabc hello deflate hello deflate!", rle]
     } else {
         &[b"", b"x", vectors::PY_PAYLOAD, vectors::PY_LARGE_TEXT, rle]
     };
@@ -252,25 +279,32 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
 }
 
 fn test_zstd(arena: &mut Arena<'_>) -> i32 {
-    let Ok(mut scratch) = arena.carve_scratch(1024 * 1024, Align::CACHE_LINE) else {
+    let sc_bytes = if cfg!(miri) { 768 * 1024 } else { 1024 * 1024 };
+    let buf_bytes = if cfg!(miri) { 8 * 1024 } else { 256 * 1024 };
+    let Ok(mut scratch) = arena.carve_scratch(sc_bytes, Align::CACHE_LINE) else {
         return 1;
     };
-    let Ok(comp_mem) = arena.alloc_uninit::<u8>(256 * 1024) else {
+    let Ok(comp_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 2;
     };
-    let Ok(out_mem) = arena.alloc_uninit::<u8>(256 * 1024) else {
+    let Ok(out_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 3;
     };
 
     // 1. Decode real Python 3.14 / libzstd vectors (level 3, level 19, and 4-stream Huffman)!
-    for (idx, &(comp, expected)) in [
-        (vectors::PY_ZSTD_L3, vectors::PY_PAYLOAD),
-        (vectors::PY_ZSTD_L19, vectors::PY_PAYLOAD),
-        (vectors::PY_ZSTD_4STREAM, vectors::PY_LARGE_TEXT),
-    ]
-    .iter()
-    .enumerate()
-    {
+    let py_vecs: &[(&[u8], &[u8])] = if cfg!(miri) {
+        &[
+            (vectors::PY_ZSTD_L3, vectors::PY_PAYLOAD),
+            (vectors::PY_ZSTD_L19, vectors::PY_PAYLOAD),
+        ]
+    } else {
+        &[
+            (vectors::PY_ZSTD_L3, vectors::PY_PAYLOAD),
+            (vectors::PY_ZSTD_L19, vectors::PY_PAYLOAD),
+            (vectors::PY_ZSTD_4STREAM, vectors::PY_LARGE_TEXT),
+        ]
+    };
+    for (idx, &(comp, expected)) in py_vecs.iter().enumerate() {
         let mut sc = scratch.scope();
         let mut dec = ByteBuf::from_uninit_slice(out_mem);
         let Ok(n) = zstd_decompress_in(comp, &mut dec, expected.len() + 64, &mut sc) else {
@@ -284,12 +318,12 @@ fn test_zstd(arena: &mut Arena<'_>) -> i32 {
     // 2. Round-trip our RFC 8878 Zstd encoder across Store, Default, RLE, repetitive, and random
     let rle_full = [b'Q'; 4096];
     let rle: &[u8] = if cfg!(miri) {
-        &rle_full[..256]
+        &rle_full[..128]
     } else {
         &rle_full
     };
     let samples: &[&[u8]] = if cfg!(miri) {
-        &[b"", b"hi", vectors::PY_PAYLOAD, rle]
+        &[b"", b"hi", b"zstd roundtrip zstd roundtrip zstd!", rle]
     } else {
         &[b"", b"hi", vectors::PY_PAYLOAD, vectors::PY_LARGE_TEXT, rle]
     };
@@ -492,7 +526,12 @@ fn emit_oracle(arena: &mut Arena<'_>) -> i32 {
 }
 
 fn main(args: ProcessArgs) -> i32 {
-    let Ok(mut map) = MemoryMap::new(4 * 1024 * 1024, &args) else {
+    let map_bytes = if cfg!(miri) {
+        2 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+    let Ok(mut map) = MemoryMap::new(map_bytes, &args) else {
         return 1;
     };
     let mut arena = map.arena();

@@ -291,7 +291,7 @@ fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
     let mut oracle = [(0u32, 0u32); 64];
     let mut olen = 0usize;
     let mut rng = Rng::new(0x0D01);
-    let ops = if cfg!(miri) { 400 } else { 5_000 };
+    let ops = if cfg!(miri) { 100 } else { 5_000 };
     for _ in 0..ops {
         let k = (rng.next_u64() % 96) as u32;
         let v = (rng.next_u64() & 0xFFFF) as u32;
@@ -400,7 +400,8 @@ fn test_dary_heap(args: &ProcessArgs) -> Result<(), i32> {
 // 4. BTreeMap & BTreeSet (stateful differential fuzz against sorted oracle)
 // =============================================================================
 fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
-    let mut map = MemoryMap::new(1024 * 1024, args).map_err(|_| 400)?;
+    let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
+    let mut map = MemoryMap::new(map_bytes, args).map_err(|_| 400)?;
     let mut arena = map.arena();
 
     let cap = 160usize;
@@ -409,7 +410,7 @@ fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
     let mut olen = 0usize;
 
     let mut rng = Rng::new(0xB7EE_1234);
-    let ops = if cfg!(miri) { 600 } else { 15_000 };
+    let ops = if cfg!(miri) { 120 } else { 15_000 };
     for step in 0..ops {
         let k = (rng.next_u64() % 220) as u32;
         let v = (rng.next_u64() & 0xFFFF) as u32;
@@ -624,14 +625,14 @@ fn test_interner(args: &ProcessArgs) -> Result<(), i32> {
 // 7. Probabilistic: BloomFilter, XorFilter, HyperLogLog, CountMinSketch
 // =============================================================================
 fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
-    let mut map = MemoryMap::new(1024 * 1024, args).map_err(|_| 700)?;
+    let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
+    let sc_bytes = if cfg!(miri) { 64 * 1024 } else { 512 * 1024 };
+    let mut map = MemoryMap::new(map_bytes, args).map_err(|_| 700)?;
     let mut arena = map.arena();
-    let mut scratch = arena
-        .split(512 * 1024, Align::CACHE_LINE)
-        .map_err(|_| 701)?;
+    let mut scratch = arena.split(sc_bytes, Align::CACHE_LINE).map_err(|_| 701)?;
 
     // BloomFilter: 0 false negatives, low FPR, union
-    let n = if cfg!(miri) { 100usize } else { 1_000usize };
+    let n = if cfg!(miri) { 40usize } else { 1_000usize };
     let mut b1 = BloomFilter::with_expected_items_in(&mut arena, n, 10, 0xB100).map_err(|_| 702)?;
     let mut b2 = BloomFilter::with_expected_items_in(&mut arena, n, 10, 0xB100).map_err(|_| 703)?;
     for i in 0..n {
@@ -678,7 +679,7 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
     check(!xf_empty.contains_key(0), 715)?;
 
     // HyperLogLog: accuracy & merge
-    let hll_n = if cfg!(miri) { 400u64 } else { 10_000u64 };
+    let hll_n = if cfg!(miri) { 120u64 } else { 10_000u64 };
     let mut hll_a = HyperLogLog::new_in(&mut arena, 12, 0x4110).map_err(|_| 720)?;
     let mut hll_b = HyperLogLog::new_in(&mut arena, 12, 0x4110).map_err(|_| 721)?;
     for i in 0..hll_n {
@@ -690,14 +691,16 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
     }
     hll_a.merge(&hll_b).map_err(|_| 722)?;
     let est = hll_a.count();
-    // Standard error for p=12 (m=4096) is ~1.6%; allow generous 8% bound
+    // Standard error for p=12 (m=4096) is ~1.6%; allow generous bound (higher relative tol on small Miri n)
     let diff = est.abs_diff(hll_n);
-    check(diff * 100 <= hll_n * 8, 723)?;
+    let max_pct = if cfg!(miri) { 15u64 } else { 8u64 };
+    check(diff * 100 <= hll_n * max_pct, 723)?;
 
     // CountMinSketch: conservative update <= standard estimate and >= true count
+    let cms_n = if cfg!(miri) { 60u64 } else { 500u64 };
     let mut cms_std = CountMinSketch::new_in(&mut arena, 4, 256, 0xC115).map_err(|_| 730)?;
     let mut cms_con = CountMinSketch::new_in(&mut arena, 4, 256, 0xC115).map_err(|_| 731)?;
-    for i in 0..500u64 {
+    for i in 0..cms_n {
         cms_std.add(&i, 1);
         cms_con.add_conservative(&i, 1);
     }

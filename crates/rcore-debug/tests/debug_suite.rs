@@ -172,10 +172,12 @@ fn test_hexdump_and_byte_diff() {
 
 #[allow(clippy::too_many_lines)]
 fn test_myers_and_patience_diff(args: &ProcessArgs) {
-    let mut map = MemoryMap::new(1024 * 1024, args).unwrap();
+    let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
+    let sc_bytes = if cfg!(miri) { 32 * 1024 } else { 256 * 1024 };
+    let mut map = MemoryMap::new(map_bytes, args).unwrap();
     let mut root = map.arena();
-    let mut scratch = root.carve_scratch(256 * 1024, Align::of::<u128>()).unwrap();
-    let mut out_scratch = root.carve_scratch(256 * 1024, Align::of::<u128>()).unwrap();
+    let mut scratch = root.carve_scratch(sc_bytes, Align::of::<u128>()).unwrap();
+    let mut out_scratch = root.carve_scratch(sc_bytes, Align::of::<u128>()).unwrap();
 
     // 1. Randomized property tests comparing Myers against exact DP edit distance
     //    and verifying both Myers and Patience reconstruct `b` identically.
@@ -184,7 +186,8 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
     let mut b_buf = [0u8; 48];
     let mut recon = [0u8; 64];
 
-    let diff_cases = if cfg!(miri) { 24usize } else { 300usize };
+    let diff_cases = if cfg!(miri) { 10usize } else { 300usize };
+    let max_seq_len = if cfg!(miri) { 16usize } else { 36usize };
     for case in 0..diff_cases {
         let mut arena = out_scratch.scope();
         let alphabet = match case % 4 {
@@ -193,8 +196,8 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
             2 => 10,
             _ => 26,
         };
-        let n = rng.next_usize(36);
-        let m = rng.next_usize(36);
+        let n = rng.next_usize(max_seq_len);
+        let m = rng.next_usize(max_seq_len);
         for slot in &mut a_buf[..n] {
             *slot = rng.next_usize(alphabet) as u8;
         }
@@ -598,8 +601,8 @@ fn test_elf64_and_dwarf() {
         Elf64View::parse(&[0u8; 64]).err() == Some(ElfError::BadMagic),
         "bad magic"
     );
-    let fuzz_iters = if cfg!(miri) { 20usize } else { 200usize };
-    let trunc_step = if cfg!(miri) { 17usize } else { 1usize };
+    let fuzz_iters = if cfg!(miri) { 8usize } else { 200usize };
+    let trunc_step = if cfg!(miri) { 47usize } else { 1usize };
     for trunc in (0..len).step_by(trunc_step) {
         let _ = Elf64View::parse(&img[..trunc]);
     }

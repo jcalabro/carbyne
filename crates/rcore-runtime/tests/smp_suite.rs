@@ -1832,6 +1832,7 @@ fn main(args: ProcessArgs) -> i32 {
     let mut quick_vm = false;
     let mut allow_enosys = false;
     let mut miri_weak_only = false;
+    let mut miri_part: u8 = 0;
 
     for arg in args.args().skip(1) {
         if arg == b"--quick-vm" {
@@ -1841,6 +1842,10 @@ fn main(args: ProcessArgs) -> i32 {
             quick_vm = true;
         } else if arg == b"--miri-weak-mem" {
             miri_weak_only = true;
+        } else if arg == b"--miri-part=1" {
+            miri_part = 1;
+        } else if arg == b"--miri-part=2" {
+            miri_part = 2;
         }
     }
 
@@ -1852,16 +1857,20 @@ fn main(args: ProcessArgs) -> i32 {
         return 0;
     }
 
-    #[cfg(not(miri))]
-    verify_formal_dekker_exhaustively();
-    verify_threads_and_scopes(page_size, quick_vm);
-    #[cfg(not(miri))]
-    if !allow_enosys {
-        verify_guard_page_stack_overflow(page_size);
+    if miri_part == 0 || miri_part == 1 {
+        #[cfg(not(miri))]
+        verify_formal_dekker_exhaustively();
+        verify_threads_and_scopes(page_size, quick_vm);
+        #[cfg(not(miri))]
+        if !allow_enosys {
+            verify_guard_page_stack_overflow(page_size);
+        }
+        verify_futex_and_waitv(page_size);
+        verify_topology_and_reuseport();
     }
-    verify_futex_and_waitv(page_size);
-    verify_topology_and_reuseport();
-    verify_smp_weak_memory_and_foreign_leases(page_size, quick_vm, false);
+    if miri_part == 0 || miri_part == 2 {
+        verify_smp_weak_memory_and_foreign_leases(page_size, quick_vm, false);
+    }
 
     #[cfg(not(miri))]
     {
