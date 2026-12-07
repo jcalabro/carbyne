@@ -211,11 +211,14 @@ pub enum OpDescriptor {
         len: u32,
         flags: u32,
     },
-    /// Receives a UDP datagram.
+    /// Receives a UDP datagram. When `with_peer` is `true`, the first
+    /// `SockAddrStorage::SIZE` (128) bytes of the `ReadBuf` receive the
+    /// sender's `SockAddrStorage` and the payload starts at byte offset 128.
     RecvFrom {
         sock: RawIoHandle,
         len: u32,
         flags: u32,
+        with_peer: bool,
     },
     /// Shuts down half or both directions of a socket (`IORING_OP_SHUTDOWN`).
     Shutdown { sock: RawIoHandle, how: ShutdownHow },
@@ -493,6 +496,18 @@ impl Submission {
             sock: sock.raw_handle(),
             len,
             flags,
+            with_peer: false,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn recv_from_peer(sock: &UdpSock, len: u32, flags: u32) -> Self {
+        Self::new(OpDescriptor::RecvFrom {
+            sock: sock.raw_handle(),
+            len,
+            flags,
+            with_peer: true,
         })
     }
 

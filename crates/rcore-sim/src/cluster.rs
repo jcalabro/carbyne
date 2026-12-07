@@ -785,6 +785,12 @@ impl<'a> SimEngine<'a> {
         Ok(())
     }
 
+    /// Configures extra directional wire latency (in nanoseconds) on `(src_node -> dst_node)`.
+    pub fn set_link_latency(&mut self, src_node: u16, dst_node: u16, extra_latency_ns: u64) {
+        self.net
+            .set_link_latency(src_node, dst_node, extra_latency_ns);
+    }
+
     /// Repairs all network partitions, switches to `SwarmProfile::healing()`, and flushes all buffered TCP streams.
     pub fn heal_network(&mut self) {
         let now = self.wheel.now_ns();
@@ -1548,12 +1554,25 @@ impl<'a> SimEngine<'a> {
                                         fc,
                                     )
                                 });
+                                let peer_prefix = matches!(
+                                    op,
+                                    OpDescriptor::RecvFrom {
+                                        with_peer: true,
+                                        ..
+                                    }
+                                );
                                 let written = step
                                     .completions
                                     .first()
                                     .and_then(|opt| opt.as_ref())
                                     .and_then(|c| c.result.ok())
-                                    .map_or(0usize, |n| n as usize);
+                                    .map_or(0usize, |n| {
+                                        (n as usize).saturating_add(if peer_prefix {
+                                            rcore_net::SockAddrStorage::SIZE as usize
+                                        } else {
+                                            0
+                                        })
+                                    });
                                 (written, step)
                             })
                         } else {
@@ -1684,11 +1703,19 @@ impl<'a> SimEngine<'a> {
                 let bridge = self.fault_bridge;
                 exec.with_inflight_table(|table| {
                     table.with_driver_dma(fill.op_key, |_, mut dma_view| {
-                        let cap = (fill.max_len as usize).min(dma_view.writable_capacity());
+                        let prefix = if fill.with_peer {
+                            rcore_net::SockAddrStorage::SIZE as usize
+                        } else {
+                            0
+                        };
+                        let cap = (fill.max_len as usize)
+                            .saturating_add(prefix)
+                            .min(dma_view.writable_capacity());
                         dma_view.fill_simulated_read(cap, |dst_buf| {
                             let res =
                                 bridge.with(|fc| net_ref.fulfill_rx_fill(at_ns, fill, dst_buf, fc));
-                            let written = res.map_or(0usize, |n| n as usize);
+                            let written =
+                                res.map_or(0usize, |n| (n as usize).saturating_add(prefix));
                             (written, res)
                         })
                     })

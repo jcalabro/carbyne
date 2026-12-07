@@ -5,7 +5,9 @@ use rcore_collections::SlotKey;
 use rcore_io::{
     CompletionFlags, OpDescriptor, RawIoHandle, ShutdownHow, TcpConn, TcpListenerCap, UdpSock,
 };
-use rcore_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use rcore_net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SockAddrStorage, SocketAddr, SocketAddrV4, SocketAddrV6,
+};
 use rcore_sys::Errno;
 
 use super::fault::{FaultController, FaultKind};
@@ -123,6 +125,7 @@ pub struct NetRxFill {
     pub sock_idx: u16,
     pub max_len: u32,
     pub is_udp: bool,
+    pub with_peer: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +146,7 @@ struct PendingWaiter {
     op_key: SlotKey,
     req_len: u32,
     multishot: bool,
+    with_peer: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -225,6 +229,7 @@ struct PacketSlot {
     dst_sock: u16,
     dst_gen: u16,
     len: u16,
+    src_addr: SocketAddr,
 }
 
 /// Action step produced by `SimNet` during submission or wire-event processing.
@@ -357,6 +362,7 @@ impl<'a> SimNet<'a> {
             dst_sock: NONE_SOCK,
             dst_gen: 0,
             len: 0,
+            src_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
         })?;
         let pkt_buffers = arena.alloc_zeroed::<[u8; MAX_PACKET_BYTES]>(pkt_cap)?;
 
@@ -397,6 +403,34 @@ impl<'a> SimNet<'a> {
             Ipv4Addr::new(10, 0, (n >> 8) as u8, (n & 0xFF) as u8),
             port,
         ))
+    }
+
+    /// Canonical virtual IPv6 ULA address `fd00::(node_id + 1)` assigned to `node_id`.
+    #[must_use]
+    #[inline]
+    pub const fn node_ipv6(node_id: u16) -> IpAddr {
+        let n = node_id.saturating_add(1);
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, n))
+    }
+
+    /// Canonical virtual IPv6 [`SocketAddr`] for `(node_id, port)`.
+    #[must_use]
+    #[inline]
+    pub const fn node_addr_v6(node_id: u16, port: u16) -> SocketAddr {
+        let n = node_id.saturating_add(1);
+        SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, n),
+            port,
+            0,
+            0,
+        ))
+    }
+
+    /// Configures extra directional wire latency (in nanoseconds) on `(src_node -> dst_node)`.
+    pub fn set_link_latency(&mut self, src_node: u16, dst_node: u16, extra_latency_ns: u64) {
+        if let Some(lp) = self.link_mut(src_node, dst_node) {
+            lp.extra_latency_ns = extra_latency_ns;
+        }
     }
 
     #[must_use]
@@ -662,8 +696,15 @@ impl<'a> SimNet<'a> {
                     node_id, shard_id, at_ns, op_key, sock, peer, len, dma_in, faults, &mut out,
                 );
             }
-            OpDescriptor::RecvFrom { sock, len, .. } => {
-                self.submit_recv_from(node_id, shard_id, op_key, sock, len, dma_out, &mut out);
+            OpDescriptor::RecvFrom {
+                sock,
+                len,
+                with_peer,
+                ..
+            } => {
+                self.submit_recv_from(
+                    node_id, shard_id, op_key, sock, len, with_peer, dma_out, &mut out,
+                );
             }
             OpDescriptor::Shutdown { sock, how } => {
                 self.submit_shutdown(
@@ -956,6 +997,7 @@ impl<'a> SimNet<'a> {
                         sock_idx: dst_sock,
                         max_len: w.req_len,
                         is_udp: false,
+                        with_peer: false,
                     });
                 }
             }
@@ -983,6 +1025,7 @@ impl<'a> SimNet<'a> {
                                 sock_idx: dst_sock,
                                 max_len: w.req_len,
                                 is_udp: false,
+                                with_peer: false,
                             });
                         }
                     }
@@ -1054,6 +1097,7 @@ impl<'a> SimNet<'a> {
                         sock_idx: u_idx as u16,
                         max_len: w.req_len,
                         is_udp: true,
+                        with_peer: w.with_peer,
                     });
                 }
             }
@@ -1085,20 +1129,9 @@ impl<'a> SimNet<'a> {
             let Some(p_idx) = pkt_idx else {
                 return Ok(0);
             };
-            let copied = self.packets.get(p_idx as usize).map_or(0, |pkt| {
-                let n = (pkt.len as usize)
-                    .min(fill.max_len as usize)
-                    .min(dma_out.len());
-                if let Some(p_buf) = self.pkt_buffers.get(p_idx as usize)
-                    && let Some(src) = p_buf.get(..n)
-                    && let Some(dst) = dma_out.get_mut(..n)
-                {
-                    dst.copy_from_slice(src);
-                }
-                n
-            });
+            let copied = self.copy_udp_packet_to_dma(p_idx, fill.max_len, fill.with_peer, dma_out);
             self.free_packet(p_idx);
-            return Ok(copied as u32);
+            return copied;
         }
 
         let (avail, node_id, peer_eof, rst) =
@@ -1359,6 +1392,7 @@ impl<'a> SimNet<'a> {
                 op_key,
                 req_len: 0,
                 multishot,
+                with_peer: false,
             });
         }
     }
@@ -1467,6 +1501,7 @@ impl<'a> SimNet<'a> {
                 op_key,
                 req_len: 0,
                 multishot: false,
+                with_peer: false,
             });
             s.generation
         } else {
@@ -1688,6 +1723,19 @@ impl<'a> SimNet<'a> {
             });
             return;
         };
+        let bitflip_ppm = faults.profile().net_bitflip_ppm;
+        if bitflip_ppm > 0
+            && xfer > 0
+            && faults.decide_ppm(
+                FaultKind::NetBitFlip,
+                bitflip_ppm,
+                at_ns,
+                node_id,
+                xfer as u64,
+            )
+        {
+            self.inject_packet_bitflip(pkt_idx, faults);
+        }
 
         let mut notif_delay_ns = 10u64;
         if link_st == LinkState::Blackhole {
@@ -1850,6 +1898,7 @@ impl<'a> SimNet<'a> {
                     sock_idx: s_idx as u16,
                     max_len: len,
                     is_udp: false,
+                    with_peer: false,
                 },
                 dma_out,
                 faults,
@@ -1872,6 +1921,7 @@ impl<'a> SimNet<'a> {
                 op_key,
                 req_len: len,
                 multishot: false,
+                with_peer: false,
             });
         }
     }
@@ -1946,6 +1996,32 @@ impl<'a> SimNet<'a> {
             return;
         }
 
+        let src_port = self.sockets.get(s_idx).map_or(0, |s| s.local_port);
+        let src_addr = match peer {
+            SocketAddr::V4(v4) => {
+                let ip = if v4.ip().is_loopback() {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    match Self::node_ip(node_id) {
+                        IpAddr::V4(ip4) => ip4,
+                        IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
+                    }
+                };
+                SocketAddr::V4(SocketAddrV4::new(ip, src_port))
+            }
+            SocketAddr::V6(v6) => {
+                let ip = if v6.ip().is_loopback() {
+                    Ipv6Addr::LOCALHOST
+                } else {
+                    match Self::node_ipv6(node_id) {
+                        IpAddr::V6(ip6) => ip6,
+                        IpAddr::V4(_) => Ipv6Addr::LOCALHOST,
+                    }
+                };
+                SocketAddr::V6(SocketAddrV6::new(ip, src_port, 0, 0))
+            }
+        };
+
         // UDP drop or blackhole silently discards datagram while `send_to` returns `Ok(xfer)`!
         let drop_ppm = faults.profile().net_drop_ppm;
         let drop_it = link_st == LinkState::Blackhole
@@ -1966,6 +2042,22 @@ impl<'a> SimNet<'a> {
                 dma_in.get(..xfer).unwrap_or(&[]),
             )
         {
+            if let Some(pkt) = self.packets.get_mut(pkt_idx as usize) {
+                pkt.src_addr = src_addr;
+            }
+            let bitflip_ppm = faults.profile().net_bitflip_ppm;
+            if bitflip_ppm > 0
+                && xfer > 0
+                && faults.decide_ppm(
+                    FaultKind::NetBitFlip,
+                    bitflip_ppm,
+                    at_ns,
+                    node_id,
+                    xfer as u64,
+                )
+            {
+                self.inject_packet_bitflip(pkt_idx, faults);
+            }
             let mut lat = self.sample_wire_latency(node_id, dst_node, faults);
             let reord_ppm = faults.profile().net_reorder_ppm;
             if faults.decide_ppm(
@@ -2002,6 +2094,9 @@ impl<'a> SimNet<'a> {
                 false,
                 dma_in.get(..xfer).unwrap_or(&[]),
             ) {
+                if let Some(pkt) = self.packets.get_mut(dup_pkt as usize) {
+                    pkt.src_addr = src_addr;
+                }
                 out.push_wire(
                     at_ns.saturating_add(lat + 25_000),
                     NetWireEvent::UdpDatagram {
@@ -2031,6 +2126,7 @@ impl<'a> SimNet<'a> {
         op_key: SlotKey,
         sock: RawIoHandle,
         len: u32,
+        with_peer: bool,
         dma_out: &mut [u8],
         out: &mut NetStepOutput,
     ) {
@@ -2069,25 +2165,17 @@ impl<'a> SimNet<'a> {
                 s.udp_len -= 1;
                 Some(p)
             });
-            let mut copied = 0usize;
-            if let Some(p_idx) = p_opt {
-                if let Some(pkt) = self.packets.get(p_idx as usize) {
-                    copied = (pkt.len as usize).min(len as usize).min(dma_out.len());
-                    if let Some(p_buf) = self.pkt_buffers.get(p_idx as usize)
-                        && let Some(src) = p_buf.get(..copied)
-                        && let Some(dst) = dma_out.get_mut(..copied)
-                    {
-                        dst.copy_from_slice(src);
-                    }
-                }
+            let result = p_opt.map_or(Ok(0), |p_idx| {
+                let r = self.copy_udp_packet_to_dma(p_idx, len, with_peer, dma_out);
                 self.free_packet(p_idx);
-            }
+                r
+            });
             out.push_comp(NetCompletion {
                 node_id,
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Ok(copied as u32),
+                result,
                 flags: CompletionFlags::NONE,
             });
             return;
@@ -2100,6 +2188,7 @@ impl<'a> SimNet<'a> {
                 op_key,
                 req_len: len,
                 multishot: false,
+                with_peer,
             });
         }
     }
@@ -2173,6 +2262,7 @@ impl<'a> SimNet<'a> {
                     sock_idx: s_idx as u16,
                     max_len: w.req_len,
                     is_udp: false,
+                    with_peer: false,
                 });
             } else {
                 out.push_comp(NetCompletion {
@@ -2645,16 +2735,29 @@ impl<'a> SimNet<'a> {
                         }
                     }
                 }
-                None
             }
             IpAddr::V6(v6) => {
                 if v6.is_loopback() {
-                    Some(caller_node)
-                } else {
-                    None
+                    return Some(caller_node);
+                }
+                let segs = v6.segments();
+                if segs[0] == 0xfd00
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0
+                    && segs[6] == 0
+                    && segs[7] >= 1
+                {
+                    let node_id = segs[7] - 1;
+                    if node_id < self.cfg.num_nodes {
+                        return Some(node_id);
+                    }
                 }
             }
         }
+        None
     }
 
     fn link(&self, src_node: u16, dst_node: u16) -> Option<&LinkPolicy> {
@@ -2807,6 +2910,61 @@ impl<'a> SimNet<'a> {
         }
         self.free_pkt_head = next;
         Some(idx)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn copy_udp_packet_to_dma(
+        &self,
+        p_idx: u32,
+        max_len: u32,
+        with_peer: bool,
+        dma_out: &mut [u8],
+    ) -> Result<u32, Errno> {
+        let Some(pkt) = self.packets.get(p_idx as usize) else {
+            return Ok(0);
+        };
+        let prefix = if with_peer {
+            SockAddrStorage::SIZE as usize
+        } else {
+            0
+        };
+        if with_peer {
+            if dma_out.len() < prefix {
+                return Err(Errno::EINVAL);
+            }
+            let (storage, _) = pkt.src_addr.to_storage();
+            if let Some(dst_hdr) = dma_out.get_mut(..prefix) {
+                dst_hdr.copy_from_slice(storage.as_bytes());
+            }
+        }
+        let avail_out = dma_out.len().saturating_sub(prefix);
+        let copied = (pkt.len as usize).min(max_len as usize).min(avail_out);
+        if let Some(p_buf) = self.pkt_buffers.get(p_idx as usize)
+            && let Some(src) = p_buf.get(..copied)
+            && let Some(dst) = dma_out.get_mut(prefix..prefix + copied)
+        {
+            dst.copy_from_slice(src);
+        }
+        Ok(copied as u32)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn inject_packet_bitflip(&mut self, pkt_idx: u32, faults: &FaultController<'_>) {
+        let len = self
+            .packets
+            .get(pkt_idx as usize)
+            .map_or(0usize, |p| p.len as usize);
+        if len == 0 {
+            return;
+        }
+        let mut aux = faults.aux_rng(u64::from(pkt_idx) ^ 0x4249_5446);
+        let byte_idx = aux.range_u64(len as u64).unwrap_or(0) as usize;
+        let bit_idx = (aux.range_u64(8).unwrap_or(0) as u8) & 7;
+        if let Some(p_buf) = self.pkt_buffers.get_mut(pkt_idx as usize)
+            && let Some(byte) = p_buf.get_mut(byte_idx)
+        {
+            *byte ^= 1u8 << bit_idx;
+        }
     }
 
     fn free_packet(&mut self, pkt_idx: u32) {

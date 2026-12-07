@@ -970,14 +970,29 @@ fn run_full_tier_functional_pass(
             if st_r != Ok(21) {
                 fail(112, b"UDP send_to failed");
             }
-            let (rf_r, u_rx2) = ctx.recv_from(&udp_b, u_rx, None).await;
+            let (rf_r, mut u_rx2) = ctx.recv_from(&udp_b, u_rx, None).await;
             if rf_r != Ok(21) || u_rx2.as_slice() != b"rcore-udp-datagram-ok" {
                 fail(113, b"UDP recv_from mismatch");
             }
-            drop(u_rx2);
+            let Some(mut u_tx_p) = io_pool.acquire_one() else {
+                fail(110, b"acquire u_tx_p failed");
+            };
+            let _ = u_tx_p.put_slice(b"rcore-udp-peer-addr-ok!!");
+            let (st_p, u_tx_p2) = ctx.send_to(&udp_a, addr_b, u_tx_p, None).await;
+            drop(u_tx_p2);
+            if st_p != Ok(24) {
+                fail(112, b"UDP send_to peer failed");
+            }
+            u_rx2.clear();
+            let (rp_r, u_rx3) = ctx.recv_from_peer(&udp_b, u_rx2, None).await;
+            match rp_r {
+                Ok((24, peer))
+                    if peer == addr_a && u_rx3.as_slice() == b"rcore-udp-peer-addr-ok!!" => {}
+                _ => fail(113, b"UDP recv_from_peer mismatch"),
+            }
+            drop(u_rx3);
             let _ = ctx.close_raw(udp_a.into_raw(), None).await;
             let _ = ctx.close_raw(udp_b.into_raw(), None).await;
-            let _ = addr_a;
 
             net_done.set(true);
         })

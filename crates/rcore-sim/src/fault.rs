@@ -27,9 +27,10 @@ pub enum FaultKind {
     NetworkPartition = 17,
     CqePermute = 18,
     Buggify = 19,
+    NetBitFlip = 20,
 }
 
-pub const FAULT_KIND_COUNT: usize = 20;
+pub const FAULT_KIND_COUNT: usize = 21;
 
 impl FaultKind {
     pub const ALL: [Self; FAULT_KIND_COUNT] = [
@@ -53,6 +54,7 @@ impl FaultKind {
         Self::NetworkPartition,
         Self::CqePermute,
         Self::Buggify,
+        Self::NetBitFlip,
     ];
 
     #[must_use]
@@ -79,6 +81,7 @@ impl FaultKind {
             Self::NetworkPartition => "network_partition",
             Self::CqePermute => "cqe_permute",
             Self::Buggify => "buggify",
+            Self::NetBitFlip => "net_bitflip",
         }
     }
 }
@@ -95,6 +98,7 @@ pub struct SwarmProfile {
     pub net_reorder_ppm: u32,
     pub net_duplicate_ppm: u32,
     pub net_rst_ppm: u32,
+    pub net_bitflip_ppm: u32,
     pub tcp_split_ppm: u32,
     pub tcp_coalesce_ppm: u32,
     pub net_short_write_ppm: u32,
@@ -138,6 +142,7 @@ impl SwarmProfile {
             net_reorder_ppm: 0,
             net_duplicate_ppm: 0,
             net_rst_ppm: 0,
+            net_bitflip_ppm: 0,
             tcp_split_ppm: 350_000,       // 35% legal stream slicing
             tcp_coalesce_ppm: 350_000,    // 35% legal segment coalescing
             net_short_write_ppm: 250_000, // 25% legal partial socket send
@@ -205,6 +210,7 @@ impl SwarmProfile {
             net_reorder_ppm: pick_tier(rng, &weights),
             net_duplicate_ppm: pick_tier(rng, &weights) / 2,
             net_rst_ppm: pick_disk_err(rng, &err_weights),
+            net_bitflip_ppm: 0,
             tcp_split_ppm: 250_000 + (rng.range_u64(550_000).unwrap_or(0) as u32),
             tcp_coalesce_ppm: 250_000 + (rng.range_u64(550_000).unwrap_or(0) as u32),
             net_short_write_ppm: 200_000 + (rng.range_u64(500_000).unwrap_or(0) as u32),

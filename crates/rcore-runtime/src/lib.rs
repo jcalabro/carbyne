@@ -2704,6 +2704,70 @@ impl<'a> ShardCtx<'a> {
         self.submit_read_buf(sub, buf, deadline).await
     }
 
+    /// Receives a datagram on `sock` into `buf`, returning both the payload length and sender
+    /// [`SocketAddr`]. `buf.capacity()` must be at least 128 bytes (`SockAddrStorage::SIZE`);
+    /// on success `buf.as_slice()` contains the exact `n`-byte datagram payload.
+    pub async fn recv_from_peer(
+        self,
+        sock: &UdpSock,
+        mut buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<(usize, SocketAddr), Errno>, IoBuf<'a>) {
+        let prefix = rcore_net::SockAddrStorage::SIZE as usize;
+        if buf.capacity() < prefix {
+            return (Err(Errno::EINVAL), buf);
+        }
+        buf.clear();
+        if buf.resize_zeroed(prefix).is_err() {
+            return (Err(Errno::EINVAL), buf);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let payload_cap = (buf.capacity() - prefix) as u32;
+        let sub = Submission::recv_from_peer(sock, payload_cap, 0);
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::ReadBuf(buf), deadline)
+            .await;
+        let Some(mut out_buf) = dma.into_io_buf() else {
+            rcore_sys::exit(134);
+        };
+        let n = match res {
+            Ok(n) => n as usize,
+            Err(e) => {
+                out_buf.clear();
+                return (Err(e), out_buf);
+            }
+        };
+        let Some(total) = prefix.checked_add(n) else {
+            out_buf.clear();
+            return (Err(Errno::EIO), out_buf);
+        };
+        if total > out_buf.capacity() {
+            out_buf.clear();
+            return (Err(Errno::EIO), out_buf);
+        }
+        if out_buf.len() < total {
+            #[allow(unsafe_code)]
+            // SAFETY: The kernel `IORING_OP_RECVMSG` DMA wrote `n` payload bytes starting at
+            // offset `prefix` after `[0..prefix]` was zero-initialized prior to submission.
+            unsafe {
+                out_buf.set_init_len(total);
+            }
+        }
+        let mut storage = rcore_net::SockAddrStorage::zeroed();
+        if let Some(addr_bytes) = out_buf.as_slice().get(..prefix) {
+            storage.as_mut_bytes().copy_from_slice(addr_bytes);
+        }
+        let Ok(peer) = storage.to_socket_addr(rcore_net::SockAddrStorage::SIZE) else {
+            out_buf.clear();
+            return (Err(Errno::EAFNOSUPPORT), out_buf);
+        };
+        if n > 0 {
+            out_buf.as_mut_slice().copy_within(prefix..total, 0);
+        }
+        out_buf.truncate(n);
+        (Ok((n, peer)), out_buf)
+    }
+
     #[inline]
     pub(crate) fn try_take_io_completed(
         self,

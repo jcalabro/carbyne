@@ -15,12 +15,15 @@ use rcore_path::{FileMode, OpenHow, ResolveFlags};
 use rcore_rand::{Rng, Seed};
 #[cfg(not(miri))]
 use rcore_runtime::{ArenaRuntimeExt, ShardConfig};
-use rcore_sim::{EventToken, EventWheel, RunOutcome, SimConfig, SimEngine, map_sim_memory};
+use rcore_sim::{
+    EventToken, EventWheel, FaultKind, RunOutcome, SimConfig, SimEngine, SwarmProfile,
+    map_sim_memory,
+};
 #[cfg(not(miri))]
 use rcore_sim::{
-    FaultFilter, FaultKind, FaultShrinker, LinkState, RecordedFault, ScheduleExplorer, SimCliMode,
-    SimCliOptions, SimSmp, SwarmCampaignConfig, SwarmFailure, SwarmProfile, SwarmRunner,
-    decode_statx_buffer, parse_u64_dec_or_hex,
+    FaultFilter, FaultShrinker, LinkState, RecordedFault, ScheduleExplorer, SimCliMode,
+    SimCliOptions, SimSmp, SwarmCampaignConfig, SwarmFailure, SwarmRunner, decode_statx_buffer,
+    parse_u64_dec_or_hex,
 };
 use rcore_sys::Errno;
 #[cfg(not(miri))]
@@ -1294,11 +1297,73 @@ fn test_deterministic_pq_crypto_over_sim_net() {
     check(h1 == h2, 142);
 }
 
+fn test_sim_udp_peer_bitflip_and_ipv6() {
+    let Ok(mut mem) = map_sim_memory(4 * 1024 * 1024) else {
+        rcore_sys::exit(151);
+    };
+    let mut arena = mem.arena();
+    let mut cfg = SimConfig::new(Seed::from_u64(0x600D_0006), 2, 1);
+    cfg.profile = SwarmProfile::healthy();
+    cfg.profile.net_bitflip_ppm = 1_000_000; // Deterministic 100% single-bit flip check.
+    cfg.io_bufs_per_shard = 8;
+    let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
+        rcore_sys::exit(152);
+    };
+    sim.set_link_latency(1, 0, 500_000);
+    let Ok((udp_srv, _)) = sim.bind_udp_socket(0, 5353) else {
+        rcore_sys::exit(153);
+    };
+    let Ok((udp_cli, cli_addr)) = sim.bind_udp_socket(1, 0) else {
+        rcore_sys::exit(154);
+    };
+    let srv_v6_addr = rcore_sim::SimNet::node_addr_v6(0, 5353);
+    let expected_cli_v6 = rcore_sim::SimNet::node_addr_v6(1, cli_addr.port());
+    let ok_flag = arena.alloc_val(Cell::new(0u32)).unwrap();
+    let ok_ref: &_ = ok_flag;
+
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let Some(buf) = pool0.acquire_one() else {
+                return;
+            };
+            let (res, buf2) = ctx0.recv_from_peer(&udp_srv, buf, None).await;
+            if let Ok((16, peer)) = res {
+                // Verify IPv6 peer address matches sender AND exactly 1 bit was flipped!
+                let orig = b"0123456789abcdef";
+                let mut diff_bits = 0u32;
+                for (&a, &b) in orig.iter().zip(buf2.as_slice().iter()) {
+                    diff_bits += (a ^ b).count_ones();
+                }
+                if peer == expected_cli_v6 && diff_bits == 1 {
+                    ok_ref.set(1);
+                }
+            }
+            drop(buf2);
+            let _ = ctx0.close_raw(udp_srv.into_raw(), None).await;
+        });
+    }
+    if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::new(0)) {
+        let _ = sim.spawn_on(1, ShardId::new(0), async move {
+            let Some(mut buf) = pool1.acquire_one() else {
+                return;
+            };
+            let _ = buf.put_slice(b"0123456789abcdef");
+            let (_res, buf2) = ctx1.send_to(&udp_cli, srv_v6_addr, buf, None).await;
+            drop(buf2);
+            let _ = ctx1.close_raw(udp_cli.into_raw(), None).await;
+        });
+    }
+    let _ = sim.run_until(50_000_000, 10_000);
+    check(ok_flag.get() == 1, 155);
+    check(sim.watermarks().hits(FaultKind::NetBitFlip) >= 1, 156);
+}
+
 fn main(_args: rcore_sys::ProcessArgs) -> i32 {
     test_inductive_event_wheel_oracle();
     #[cfg(not(miri))]
     test_triple_determinism_and_aslr_canary();
     test_hard_power_cord_pull_crash_and_reboot();
+    test_sim_udp_peer_bitflip_and_ipv6();
     #[cfg(not(miri))]
     {
         test_deadlock_detector_4_shard_cycle();

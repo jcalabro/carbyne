@@ -2620,29 +2620,62 @@ impl<'a> LinuxUring<'a> {
                 sqe.len = 1;
                 sqe.op_flags = flags | MSG_NOSIGNAL;
             }
-            OpDescriptor::RecvFrom { sock, len, flags } => {
+            OpDescriptor::RecvFrom {
+                sock,
+                len,
+                flags,
+                with_peer,
+            } => {
                 let Some((fd, fl)) = Self::encode_target_handle(sock) else {
                     return self.fail_bad_handle(key);
                 };
                 let Some(sc) = self.sidecars.get_mut(slot_idx) else {
                     return self.fail_bad_handle(key);
                 };
-                sc.addr = SockAddrStorage::zeroed();
-                sc.iov = KernelIoVec {
-                    iov_base: dma_ptr,
-                    iov_len: len.min(dma_len) as usize,
-                };
-                sc.msg = LinuxMsgHdr {
-                    msg_name: sc.addr.as_mut_bytes().as_mut_ptr(),
-                    msg_namelen: SockAddrStorage::SIZE,
-                    pad0: 0,
-                    msg_iov: &raw mut sc.iov,
-                    msg_iovlen: 1,
-                    msg_control: ptr::null_mut(),
-                    msg_controllen: 0,
-                    msg_flags: 0,
-                    pad1: 0,
-                };
+                if with_peer {
+                    let prefix = SockAddrStorage::SIZE;
+                    if dma_len < prefix {
+                        return self.push_synthetic_cqe(Completion::for_key(
+                            key,
+                            Err(Errno::EINVAL),
+                            CompletionFlags::NONE,
+                        ));
+                    }
+                    let payload_cap = dma_len - prefix;
+                    let payload_ptr = dma_ptr.wrapping_add(prefix as usize);
+                    sc.iov = KernelIoVec {
+                        iov_base: payload_ptr,
+                        iov_len: len.min(payload_cap) as usize,
+                    };
+                    sc.msg = LinuxMsgHdr {
+                        msg_name: dma_ptr,
+                        msg_namelen: prefix,
+                        pad0: 0,
+                        msg_iov: &raw mut sc.iov,
+                        msg_iovlen: 1,
+                        msg_control: ptr::null_mut(),
+                        msg_controllen: 0,
+                        msg_flags: 0,
+                        pad1: 0,
+                    };
+                } else {
+                    sc.addr = SockAddrStorage::zeroed();
+                    sc.iov = KernelIoVec {
+                        iov_base: dma_ptr,
+                        iov_len: len.min(dma_len) as usize,
+                    };
+                    sc.msg = LinuxMsgHdr {
+                        msg_name: sc.addr.as_mut_bytes().as_mut_ptr(),
+                        msg_namelen: SockAddrStorage::SIZE,
+                        pad0: 0,
+                        msg_iov: &raw mut sc.iov,
+                        msg_iovlen: 1,
+                        msg_control: ptr::null_mut(),
+                        msg_controllen: 0,
+                        msg_flags: 0,
+                        pad1: 0,
+                    };
+                }
                 sqe.opcode = IORING_OP_RECVMSG;
                 sqe.fd = fd;
                 sqe.flags = fl;
