@@ -17,9 +17,22 @@ doctest = false
 bench = false
 
 [dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true }
 rcore-collections = { workspace = true }
 rcore-bytes = { workspace = true }
 rcore-encoding = { workspace = true }
+
+[dev-dependencies]
+rcore-rand = { workspace = true }
+
+[[test]]
+name = "net_suite"
+harness = false
+
+[[bench]]
+name = "net_bench"
+harness = false
 
 [lints]
 workspace = true

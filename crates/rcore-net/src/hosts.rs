@@ -1,0 +1,307 @@
+//! Pure caller-buffer parsers for `/etc/hosts` and `/etc/resolv.conf`.
+//!
+//! Zero syscalls, zero heap allocations, deterministic across Linux and `rcore-sim`.
+
+use rcore_bytes::InlineStr;
+use rcore_collections::InlineVec;
+
+use crate::dns::MAX_DNS_TEXT_NAME_LEN;
+use crate::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+
+/// Default DNS server port (RFC 1035).
+pub const DNS_PORT: u16 = 53;
+/// Maximum nameservers retained from `/etc/resolv.conf`.
+pub const MAX_RESOLV_NAMESERVERS: usize = 8;
+/// Maximum search domains retained from `/etc/resolv.conf`.
+pub const MAX_RESOLV_SEARCH_DOMAINS: usize = 6;
+
+/// One parsed entry from `/etc/hosts` (`ip` + whitespace-separated hostnames).
+#[derive(Debug, Clone, Copy)]
+pub struct HostsLine<'a> {
+    pub ip: IpAddr,
+    rest: &'a str,
+}
+
+impl<'a> HostsLine<'a> {
+    /// Iterates over all canonical names and aliases on this `/etc/hosts` line.
+    #[must_use]
+    #[inline]
+    pub const fn names(&self) -> HostsNameIter<'a> {
+        HostsNameIter { rem: self.rest }
+    }
+}
+
+/// Iterator over hostnames on a single `/etc/hosts` line.
+#[derive(Debug, Clone)]
+pub struct HostsNameIter<'a> {
+    rem: &'a str,
+}
+
+impl<'a> Iterator for HostsNameIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.rem.trim_start_matches([' ', '\t']);
+        if s.is_empty() {
+            self.rem = "";
+            return None;
+        }
+        let end = s.find([' ', '\t']).unwrap_or(s.len());
+        let (tok, tail) = s.split_at(end);
+        self.rem = tail;
+        Some(tok)
+    }
+}
+
+/// Zero-allocation streaming iterator over valid entries in `/etc/hosts` text.
+#[derive(Debug, Clone)]
+pub struct HostsIter<'a> {
+    rem: &'a [u8],
+}
+
+impl<'a> HostsIter<'a> {
+    #[must_use]
+    #[inline]
+    pub const fn new(content: &'a [u8]) -> Self {
+        Self { rem: content }
+    }
+}
+
+impl<'a> Iterator for HostsIter<'a> {
+    type Item = HostsLine<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.rem.is_empty() {
+            let line = next_line(&mut self.rem);
+            let stripped = strip_comment(line, b'#');
+            let Ok(text) = core::str::from_utf8(stripped) else {
+                continue;
+            };
+            let trimmed = text.trim_matches([' ', '\t', '\r']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(ws) = trimmed.find([' ', '\t']) else {
+                continue;
+            };
+            let (ip_tok, rest) = trimmed.split_at(ws);
+            let ip_no_zone = ip_tok.split('%').next().unwrap_or(ip_tok);
+            let Ok(ip) = IpAddr::parse_str(ip_no_zone) else {
+                continue;
+            };
+            let rest_trimmed = rest.trim_matches([' ', '\t']);
+            if rest_trimmed.is_empty() {
+                continue;
+            }
+            return Some(HostsLine {
+                ip,
+                rest: rest_trimmed,
+            });
+        }
+        None
+    }
+}
+
+/// Looks up `hostname` (ASCII case-insensitive, trailing `.` normalized) in `/etc/hosts` bytes,
+/// appending unique matching IPs in file order into `out` and returning the number added.
+pub fn lookup_hosts<const N: usize>(
+    content: &[u8],
+    hostname: &str,
+    out: &mut InlineVec<IpAddr, N>,
+) -> usize {
+    let needle = hostname.strip_suffix('.').unwrap_or(hostname);
+    if needle.is_empty() {
+        return 0;
+    }
+    let start_len = out.len();
+    for entry in HostsIter::new(content) {
+        let matched = entry.names().any(|alias| {
+            let norm = alias.strip_suffix('.').unwrap_or(alias);
+            norm.eq_ignore_ascii_case(needle)
+        });
+        if matched && !out.as_slice().contains(&entry.ip) && out.try_push(entry.ip).is_err() {
+            break;
+        }
+    }
+    out.len().saturating_sub(start_len)
+}
+
+/// Parsed `/etc/resolv.conf` stub resolver configuration (zero heap allocation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvConfig {
+    pub nameservers: InlineVec<SocketAddr, MAX_RESOLV_NAMESERVERS>,
+    pub search: InlineVec<InlineStr<MAX_DNS_TEXT_NAME_LEN>, MAX_RESOLV_SEARCH_DOMAINS>,
+    pub ndots: u8,
+    pub timeout_secs: u8,
+    pub attempts: u8,
+    pub rotate: bool,
+    pub use_vc: bool,
+    pub edns0: bool,
+}
+
+impl Default for ResolvConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResolvConfig {
+    /// Creates an empty config with standard `resolv.conf(5)` defaults (`ndots:1`, `timeout:5`, `attempts:2`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            nameservers: InlineVec::new(),
+            search: InlineVec::new(),
+            ndots: 1,
+            timeout_secs: 5,
+            attempts: 2,
+            rotate: false,
+            use_vc: false,
+            edns0: false,
+        }
+    }
+
+    /// Parses `/etc/resolv.conf` content from caller-supplied bytes with zero syscalls.
+    #[must_use]
+    pub fn parse(content: &[u8]) -> Self {
+        let mut cfg = Self::new();
+        let mut rem = content;
+        while !rem.is_empty() {
+            let line = next_line(&mut rem);
+            let no_hash = strip_comment(line, b'#');
+            let no_semi = strip_comment(no_hash, b';');
+            let Ok(text) = core::str::from_utf8(no_semi) else {
+                continue;
+            };
+            let trimmed = text.trim_matches([' ', '\t', '\r']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(ws) = trimmed.find([' ', '\t']) else {
+                continue;
+            };
+            let (directive, rest) = trimmed.split_at(ws);
+            let args = rest.trim_matches([' ', '\t']);
+            if args.is_empty() {
+                continue;
+            }
+            match directive {
+                "nameserver" => {
+                    let tok = args.split([' ', '\t']).next().unwrap_or("");
+                    if let Some(addr) = parse_nameserver_token(tok) {
+                        let _ = cfg.nameservers.try_push(addr);
+                    }
+                }
+                "domain" => {
+                    let tok = args.split([' ', '\t']).next().unwrap_or("");
+                    let norm = tok.strip_suffix('.').unwrap_or(tok);
+                    if !norm.is_empty() {
+                        cfg.search.clear();
+                        let mut s = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
+                        if s.try_push_str(norm).is_ok() {
+                            let _ = cfg.search.try_push(s);
+                        }
+                    }
+                }
+                "search" => {
+                    cfg.search.clear();
+                    for tok in args.split([' ', '\t']).filter(|t| !t.is_empty()) {
+                        let norm = tok.strip_suffix('.').unwrap_or(tok);
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        let mut s = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
+                        if s.try_push_str(norm).is_ok() && cfg.search.try_push(s).is_err() {
+                            break;
+                        }
+                    }
+                }
+                "options" => {
+                    for opt in args.split([' ', '\t']).filter(|t| !t.is_empty()) {
+                        if opt == "rotate" {
+                            cfg.rotate = true;
+                        } else if opt == "use-vc" {
+                            cfg.use_vc = true;
+                        } else if opt == "edns0" {
+                            cfg.edns0 = true;
+                        } else if let Some(val) = opt.strip_prefix("ndots:") {
+                            if let Some(n) = parse_u8_ascii(val) {
+                                cfg.ndots = n.min(15);
+                            }
+                        } else if let Some(val) = opt.strip_prefix("timeout:") {
+                            if let Some(n) = parse_u8_ascii(val) {
+                                cfg.timeout_secs = n.clamp(1, 30);
+                            }
+                        } else if let Some(val) = opt.strip_prefix("attempts:")
+                            && let Some(n) = parse_u8_ascii(val)
+                        {
+                            cfg.attempts = n.clamp(1, 5);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    /// Ensures at least one nameserver is configured by falling back to `127.0.0.1:53` if empty.
+    #[must_use]
+    pub fn with_default_nameserver(mut self) -> Self {
+        if self.nameservers.is_empty() {
+            let _ = self.nameservers.try_push(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                DNS_PORT,
+            )));
+        }
+        self
+    }
+}
+
+fn parse_nameserver_token(tok: &str) -> Option<SocketAddr> {
+    if tok.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = SocketAddr::parse_str(tok) {
+        return Some(sa);
+    }
+    let no_zone = tok.split('%').next().unwrap_or(tok);
+    IpAddr::parse_str(no_zone)
+        .ok()
+        .map(|ip| SocketAddr::new(ip, DNS_PORT))
+}
+
+fn parse_u8_ascii(s: &str) -> Option<u8> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &b in s.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(acc.min(u32::from(u8::MAX)) as u8)
+}
+
+#[inline]
+fn next_line<'a>(rem: &mut &'a [u8]) -> &'a [u8] {
+    if let Some(pos) = rem.iter().position(|&b| b == b'\n') {
+        let (line, rest) = rem.split_at(pos);
+        *rem = rest.get(1..).unwrap_or(&[]);
+        line
+    } else {
+        let line = *rem;
+        *rem = &[];
+        line
+    }
+}
+
+#[inline]
+fn strip_comment(line: &[u8], marker: u8) -> &[u8] {
+    line.iter()
+        .position(|&b| b == marker)
+        .map_or(line, |pos| line.get(..pos).unwrap_or(line))
+}

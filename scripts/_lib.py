@@ -30,6 +30,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "ops_suite",
     "debug_suite",
     "cli_suite",
+    "net_suite",
     "http_suite",
     "determinism_suite",
     "domain_suite",

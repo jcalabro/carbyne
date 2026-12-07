@@ -1,0 +1,563 @@
+#![no_std]
+#![no_main]
+#![allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+
+use core::mem::MaybeUninit;
+
+use rcore_alloc::{GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
+use rcore_bytes::ByteBuf;
+use rcore_collections::{CapError, InlineVec};
+use rcore_net::{
+    ArenaNetExt, DEFAULT_EDNS_UDP_SIZE, DNS_PORT, DnsClass, DnsHeader, DnsMessage, DnsName,
+    DnsOpcode, DnsRcode, DnsRdata, DnsRecord, DnsRecordType, DnsWireError, IpAddr, IpNet, Ipv4Addr,
+    Ipv4Net, Ipv6Addr, Ipv6Net, ResolvConfig, SocketAddr, SocketAddrV4, TxtIter,
+    decode_dns_tcp_frame, encode_dns_message, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
+};
+use rcore_rand::{Rng, Seed};
+use rcore_sys::invariant;
+
+fn check(cond: bool, code: i32) {
+    if !cond {
+        rcore_sys::exit(code);
+    }
+}
+
+fn map_test_mem(size: usize) -> MemoryMap {
+    let mut cfg = MapConfig::for_page_size(4096);
+    cfg.guard = GuardPolicy::None;
+    cfg.huge_pages = HugePagePolicy::None;
+    cfg.prefault = PrefaultPolicy::Lazy;
+    cfg.exclude_core_dump = false;
+    let Ok(m) = MemoryMap::with_config(size, cfg) else {
+        rcore_sys::exit(9);
+    };
+    m
+}
+
+fn test_lpm_ipv4_differential_oracle() {
+    let mut map = map_test_mem(128 * 1024);
+    let mut arena = map.arena();
+    let mut trie = arena.carve_ipv4_trie::<u32>(512).unwrap();
+
+    let mut oracle: [(Ipv4Net, u32); 128] =
+        [(Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).unwrap(), 0); 128];
+    let mut rng = Rng::from_seed(Seed::from_u64(0x1010_2020_3030_4040));
+    let ops: u32 = if cfg!(miri) { 300 } else { 10_000 };
+
+    let default_net = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).unwrap();
+    check(trie.insert(default_net, 1).unwrap().is_none(), 10);
+    oracle[0] = (default_net, 1);
+    let mut oracle_len = 1usize;
+
+    for step in 0..ops {
+        let action = rng.range_u64(10).unwrap_or(0);
+        let raw_ip = rng.next_u32();
+        let plen = if rng.range_u64(8).unwrap_or(0) == 0 {
+            match rng.range_u64(4).unwrap_or(0) {
+                0 => 0,
+                1 => 8,
+                2 => 24,
+                _ => 32,
+            }
+        } else {
+            (rng.range_u64(33).unwrap_or(0)) as u8
+        };
+        let net = Ipv4Net::new(Ipv4Addr::from_bits(raw_ip), plen)
+            .unwrap()
+            .trunc();
+
+        if action < 4 && oracle_len < 120 {
+            let val = step.wrapping_mul(2_654_435_761) ^ 0xA5A5;
+            let got = trie.insert(net, val).unwrap();
+            let mut prev = None;
+            for entry in oracle.iter_mut().take(oracle_len) {
+                if entry.0 == net {
+                    prev = Some(entry.1);
+                    entry.1 = val;
+                    break;
+                }
+            }
+            if prev.is_none() {
+                oracle[oracle_len] = (net, val);
+                oracle_len += 1;
+            }
+            check(got == prev, 11);
+        } else if action < 6 && oracle_len > 0 {
+            let pick = (rng.range_u64(oracle_len as u64).unwrap_or(0)) as usize;
+            let victim = oracle[pick].0;
+            let expected = oracle[pick].1;
+            let got = trie.remove(victim);
+            check(got == Some(expected), 12);
+            oracle[pick] = oracle[oracle_len - 1];
+            oracle_len -= 1;
+        } else {
+            let probe = if oracle_len > 0 && rng.range_u64(2).unwrap_or(0) == 0 {
+                let pick = (rng.range_u64(oracle_len as u64).unwrap_or(0)) as usize;
+                let base = oracle[pick].0.addr().to_bits();
+                let jitter = rng.next_u32() & !oracle[pick].0.netmask_bits();
+                Ipv4Addr::from_bits(base | jitter)
+            } else {
+                Ipv4Addr::from_bits(raw_ip)
+            };
+
+            let mut best: Option<(Ipv4Net, u32)> = None;
+            for &(o_net, o_val) in oracle.iter().take(oracle_len) {
+                if o_net.contains(probe) {
+                    let better = match best {
+                        None => true,
+                        Some((b_net, _)) => o_net.prefix_len() > b_net.prefix_len(),
+                    };
+                    if better {
+                        best = Some((o_net, o_val));
+                    }
+                }
+            }
+            let got = trie.longest_match(probe).map(|(n, &v)| (n, v));
+            check(got == best, 13);
+        }
+
+        check(trie.len() == oracle_len, 14);
+        check(trie.active_nodes() <= oracle_len.saturating_mul(2), 15);
+    }
+
+    while oracle_len > 0 {
+        oracle_len -= 1;
+        let (net, val) = oracle[oracle_len];
+        check(trie.remove(net) == Some(val), 16);
+    }
+    check(trie.is_empty(), 17);
+    check(trie.active_nodes() == 0, 18);
+
+    // Atomic CapError test.
+    let mut tiny = arena.carve_ipv4_trie::<u32>(2).unwrap();
+    let n1 = Ipv4Net::parse_str("10.0.0.0/24").unwrap();
+    let n2 = Ipv4Net::parse_str("192.168.1.0/24").unwrap();
+    check(tiny.insert(n1, 100).unwrap().is_none(), 19);
+    check(tiny.insert(n2, 200) == Err(CapError), 20);
+    check(tiny.len() == 1, 21);
+    check(tiny.active_nodes() == 1, 22);
+    check(tiny.get_exact(n1) == Some(&100), 23);
+}
+
+fn test_lpm_ipv6_and_dual_stack() {
+    let mut map = map_test_mem(128 * 1024);
+    let mut arena = map.arena();
+    let mut trie = arena.carve_ip_trie::<u16>(64, 256).unwrap();
+
+    let mut oracle: [(Ipv6Net, u16); 64] =
+        [(Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0).unwrap(), 0); 64];
+    let mut oracle_len = 0usize;
+    let mut rng = Rng::from_seed(Seed::from_u64(0x6666_7777_8888_9999));
+    let ops: u32 = if cfg!(miri) { 150 } else { 4_000 };
+
+    for step in 0..ops {
+        let action = rng.range_u64(10).unwrap_or(0);
+        let hi = u128::from(rng.next_u64());
+        let lo = u128::from(rng.next_u64());
+        let bits = (hi << 64) | lo;
+        let plen = (rng.range_u64(129).unwrap_or(0)) as u8;
+        let net = Ipv6Net::new(Ipv6Addr::from_bits(bits), plen)
+            .unwrap()
+            .trunc();
+
+        if action < 4 && oracle_len < 60 {
+            let val = (step as u16) ^ 0x1337;
+            let got = trie.insert(IpNet::V6(net), val).unwrap();
+            let mut prev = None;
+            for entry in oracle.iter_mut().take(oracle_len) {
+                if entry.0 == net {
+                    prev = Some(entry.1);
+                    entry.1 = val;
+                    break;
+                }
+            }
+            if prev.is_none() {
+                oracle[oracle_len] = (net, val);
+                oracle_len += 1;
+            }
+            check(got == prev, 30);
+        } else if action < 6 && oracle_len > 0 {
+            let pick = (rng.range_u64(oracle_len as u64).unwrap_or(0)) as usize;
+            let victim = oracle[pick].0;
+            let expected = oracle[pick].1;
+            check(trie.remove(IpNet::V6(victim)) == Some(expected), 31);
+            oracle[pick] = oracle[oracle_len - 1];
+            oracle_len -= 1;
+        } else {
+            let probe = if oracle_len > 0 && rng.range_u64(2).unwrap_or(0) == 0 {
+                let pick = (rng.range_u64(oracle_len as u64).unwrap_or(0)) as usize;
+                let base = oracle[pick].0.addr().to_bits();
+                let jitter = bits & !oracle[pick].0.netmask_bits();
+                Ipv6Addr::from_bits(base | jitter)
+            } else {
+                Ipv6Addr::from_bits(bits)
+            };
+            let mut best: Option<(IpNet, u16)> = None;
+            for &(o_net, o_val) in oracle.iter().take(oracle_len) {
+                if o_net.contains(probe) {
+                    let better = match best {
+                        Some((IpNet::V6(b_net), _)) => o_net.prefix_len() > b_net.prefix_len(),
+                        None | Some((IpNet::V4(_), _)) => true,
+                    };
+                    if better {
+                        best = Some((IpNet::V6(o_net), o_val));
+                    }
+                }
+            }
+            let got = trie.longest_match(IpAddr::V6(probe)).map(|(n, &v)| (n, v));
+            check(got == best, 32);
+        }
+        check(trie.v6().len() == oracle_len, 33);
+        check(trie.v6().active_nodes() <= oracle_len.saturating_mul(2), 34);
+    }
+
+    let mut visited = 0usize;
+    trie.v6().for_each_prefix(|_, _| visited += 1);
+    check(visited == oracle_len, 35);
+    trie.clear();
+    check(trie.is_empty(), 36);
+}
+
+fn test_dns_wire_roundtrip_and_hostile() {
+    let mut raw = [MaybeUninit::<u8>::uninit(); 1024];
+    let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+    let qname = DnsName::parse("api.example.com.").unwrap();
+    check(qname.as_str() == "api.example.com", 40);
+    check(qname == DnsName::parse("API.Example.COM").unwrap(), 41);
+
+    let qlen = encode_dns_query(
+        0xABCD,
+        &qname,
+        DnsRecordType::A,
+        true,
+        Some(DEFAULT_EDNS_UDP_SIZE),
+        &mut buf,
+    )
+    .unwrap();
+    let msg = DnsMessage::parse(&buf.as_bytes()[..qlen]).unwrap();
+    check(msg.header().id == 0xABCD, 42);
+    check(!msg.header().is_response, 43);
+    check(msg.header().recursion_desired, 44);
+    check(msg.header().qdcount == 1 && msg.header().arcount == 1, 45);
+    let q = msg.questions().next().unwrap();
+    check(
+        q.name == qname && q.qtype == DnsRecordType::A && q.qclass == DnsClass::In,
+        46,
+    );
+    let opt = msg.additionals().next().unwrap();
+    check(
+        matches!(
+            opt.rdata,
+            DnsRdata::Opt {
+                udp_payload_size: 1232,
+                ..
+            }
+        ),
+        47,
+    );
+
+    let target = DnsName::parse("svc.example.com").unwrap();
+    let ns_name = DnsName::parse("ns1.example.com").unwrap();
+    let rname = DnsName::parse("hostmaster.example.com").unwrap();
+    let txt_raw = b"\x05hello\x05world";
+    let answers = [
+        DnsRecord {
+            name: qname,
+            rtype: DnsRecordType::Cname,
+            class: DnsClass::In,
+            ttl: 60,
+            rdata: DnsRdata::Cname(target),
+        },
+        DnsRecord {
+            name: target,
+            rtype: DnsRecordType::A,
+            class: DnsClass::In,
+            ttl: 300,
+            rdata: DnsRdata::A(Ipv4Addr::new(10, 0, 0, 42)),
+        },
+        DnsRecord {
+            name: target,
+            rtype: DnsRecordType::Aaaa,
+            class: DnsClass::In,
+            ttl: 300,
+            rdata: DnsRdata::Aaaa(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 42)),
+        },
+        DnsRecord {
+            name: target,
+            rtype: DnsRecordType::Mx,
+            class: DnsClass::In,
+            ttl: 120,
+            rdata: DnsRdata::Mx {
+                preference: 10,
+                exchange: ns_name,
+            },
+        },
+        DnsRecord {
+            name: target,
+            rtype: DnsRecordType::Txt,
+            class: DnsClass::In,
+            ttl: 90,
+            rdata: DnsRdata::Txt(txt_raw),
+        },
+        DnsRecord {
+            name: target,
+            rtype: DnsRecordType::Srv,
+            class: DnsClass::In,
+            ttl: 45,
+            rdata: DnsRdata::Srv {
+                priority: 1,
+                weight: 5,
+                port: 8443,
+                target: ns_name,
+            },
+        },
+    ];
+    let auths = [DnsRecord {
+        name: target,
+        rtype: DnsRecordType::Soa,
+        class: DnsClass::In,
+        ttl: 3600,
+        rdata: DnsRdata::Soa {
+            mname: ns_name,
+            rname,
+            serial: 20_261_207,
+            refresh: 7200,
+            retry: 900,
+            expire: 1_209_600,
+            minimum: 300,
+        },
+    }];
+    let resp_hdr = DnsHeader {
+        id: 0xABCD,
+        is_response: true,
+        opcode: DnsOpcode::Query,
+        authoritative: true,
+        truncated: false,
+        recursion_desired: true,
+        recursion_available: true,
+        authentic_data: false,
+        checking_disabled: false,
+        rcode: DnsRcode::NoError,
+        qdcount: 0,
+        ancount: 0,
+        nscount: 0,
+        arcount: 0,
+    };
+    buf.clear();
+    let rlen = encode_dns_message(resp_hdr, &[q], &answers, &auths, &[], &mut buf).unwrap();
+    let rmsg = DnsMessage::parse(&buf.as_bytes()[..rlen]).unwrap();
+    check(rmsg.answers().count() == answers.len(), 48);
+    check(rmsg.authorities().count() == 1, 49);
+    for (got, want) in rmsg.answers().zip(answers.iter()) {
+        check(got == *want, 50);
+        if let DnsRdata::Txt(raw_txt) = got.rdata {
+            let mut it = TxtIter::new(raw_txt);
+            check(it.next() == Some(Ok(b"hello".as_slice())), 51);
+            check(it.next() == Some(Ok(b"world".as_slice())), 52);
+            check(it.next().is_none(), 53);
+        }
+    }
+
+    let mut tcp_raw = [MaybeUninit::<u8>::uninit(); 1024];
+    let mut tcp_buf = ByteBuf::from_uninit_slice(&mut tcp_raw);
+    let flen = encode_dns_tcp_frame(&buf.as_bytes()[..rlen], &mut tcp_buf).unwrap();
+    check(
+        decode_dns_tcp_frame(&tcp_buf.as_bytes()[..1])
+            .unwrap()
+            .is_none(),
+        54,
+    );
+    check(
+        decode_dns_tcp_frame(&tcp_buf.as_bytes()[..flen - 1])
+            .unwrap()
+            .is_none(),
+        55,
+    );
+    let (frame, consumed) = decode_dns_tcp_frame(&tcp_buf.as_bytes()[..flen])
+        .unwrap()
+        .unwrap();
+    check(consumed == flen && frame == &buf.as_bytes()[..rlen], 56);
+
+    let compressed_pkt: [u8; 45] = [
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x07, b'e', b'x',
+        b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01, 0xC0,
+        0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 93, 184, 216, 34,
+    ];
+    let cmsg = DnsMessage::parse(&compressed_pkt).unwrap();
+    let ans = cmsg.answers().next().unwrap();
+    check(ans.name.as_str() == "example.com", 57);
+    check(
+        ans.rdata == DnsRdata::A(Ipv4Addr::new(93, 184, 216, 34)),
+        58,
+    );
+
+    let self_loop = [
+        0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C, 0x00,
+        0x01, 0x00, 0x01,
+    ];
+    check(
+        DnsMessage::parse(&self_loop) == Err(DnsWireError::CompressionLoop),
+        59,
+    );
+
+    let mutual_loop = [
+        0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0E, 0xC0,
+        0x0C, 0x00, 0x01, 0x00, 0x01,
+    ];
+    check(
+        DnsMessage::parse(&mutual_loop) == Err(DnsWireError::CompressionLoop),
+        60,
+    );
+
+    let header_ptr = [
+        0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x04, 0x00,
+        0x01, 0x00, 0x01,
+    ];
+    check(
+        DnsMessage::parse(&header_ptr) == Err(DnsWireError::PointerOutOfBounds),
+        61,
+    );
+
+    let bad_tag = [
+        0x00, 0x01, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
+        0x01, 0x00, 0x01,
+    ];
+    check(
+        DnsMessage::parse(&bad_tag) == Err(DnsWireError::InvalidLabelTag),
+        62,
+    );
+
+    let huge_counts = [
+        0x00, 0x01, 0x81, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+    ];
+    check(
+        DnsMessage::parse(&huge_counts) == Err(DnsWireError::TooManyRecords),
+        63,
+    );
+}
+
+fn test_hosts_and_resolv_parsers() {
+    let hosts = b"\
+# Comment line
+127.0.0.1\tlocalhost localhost.localdomain # inline comment
+::1        localhost ip6-localhost\r\n
+fe80::1%eth0 linklocal.internal
+10.0.0.5   app.internal APP.INTERNAL api.internal
+invalid_ip  ignored.host
+10.0.0.5   app.internal
+";
+    let mut ips: InlineVec<IpAddr, 8> = InlineVec::new();
+    let n = lookup_hosts(hosts, "LOCALHOST.", &mut ips);
+    check(n == 2, 70);
+    check(ips.as_slice()[0] == IpAddr::V4(Ipv4Addr::LOCALHOST), 71);
+    check(ips.as_slice()[1] == IpAddr::V6(Ipv6Addr::LOCALHOST), 72);
+
+    ips.clear();
+    let n2 = lookup_hosts(hosts, "app.internal", &mut ips);
+    check(n2 == 1, 73);
+    check(
+        ips.as_slice()[0] == IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        74,
+    );
+
+    ips.clear();
+    check(lookup_hosts(hosts, "linklocal.internal", &mut ips) == 1, 75);
+
+    let resolv = b"\
+# generated resolv.conf
+; semicolon comment
+domain old.example
+search corp.internal prod.internal.
+nameserver 10.0.0.53
+nameserver [2001:4860:4860::8888]:5353
+nameserver 2001:4860:4860::8844%eth0
+nameserver not-an-ip
+options ndots:3 timeout:2 attempts:4 rotate edns0 use-vc
+";
+    let cfg = ResolvConfig::parse(resolv);
+    check(cfg.nameservers.len() == 3, 76);
+    check(
+        cfg.nameservers.as_slice()[0]
+            == SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 53), DNS_PORT)),
+        77,
+    );
+    check(cfg.nameservers.as_slice()[1].port() == 5353, 78);
+    check(cfg.nameservers.as_slice()[2].port() == DNS_PORT, 79);
+    check(cfg.search.len() == 2, 80);
+    check(cfg.search.as_slice()[0].as_str() == "corp.internal", 81);
+    check(cfg.search.as_slice()[1].as_str() == "prod.internal", 82);
+    check(
+        cfg.ndots == 3 && cfg.timeout_secs == 2 && cfg.attempts == 4,
+        83,
+    );
+    check(cfg.rotate && cfg.edns0 && cfg.use_vc, 84);
+
+    let empty = ResolvConfig::parse(b"").with_default_nameserver();
+    check(empty.nameservers.len() == 1, 85);
+}
+
+fn test_fuzz_dns_and_guard_pages() {
+    let mut rng = Rng::from_seed(Seed::from_u64(0xD15F_0022_1234_5678));
+    let iters = if cfg!(miri) { 64 } else { 4_000 };
+    let mut pkt = [0u8; 256];
+
+    for _ in 0..iters {
+        let len = (rng.range_u64(pkt.len() as u64 + 1).unwrap_or(0)) as usize;
+        rng.fill_bytes(&mut pkt[..len]);
+        if len >= 14 && rng.range_u64(3).unwrap_or(0) == 0 {
+            pkt[4] = 0;
+            pkt[5] = 1;
+            pkt[6] = 0;
+            pkt[7] = (rng.next_u32() as u8) & 3;
+            pkt[8] = 0;
+            pkt[9] = 0;
+            pkt[10] = 0;
+            pkt[11] = 0;
+        }
+        if let Ok(msg) = DnsMessage::parse(&pkt[..len]) {
+            invariant!(msg.wire_len() <= len);
+            let _ = msg.questions().count();
+            let _ = msg.answers().count();
+            let _ = msg.authorities().count();
+            let _ = msg.additionals().count();
+        }
+        let _ = decode_dns_tcp_frame(&pkt[..len]);
+        let _ = ResolvConfig::parse(&pkt[..len]);
+        let mut out: InlineVec<IpAddr, 4> = InlineVec::new();
+        let _ = lookup_hosts(&pkt[..len], "example.com", &mut out);
+    }
+
+    // Hardware PROT_NONE guard-page boundary test (native Linux).
+    #[cfg(not(miri))]
+    {
+        let mut cfg = MapConfig::for_page_size(4096);
+        cfg.guard = GuardPolicy::Pages(1);
+        cfg.huge_pages = HugePagePolicy::None;
+        let Ok(mut map) = MemoryMap::with_config(4096, cfg) else {
+            rcore_sys::exit(90);
+        };
+        let mut arena = map.arena();
+        let slice = arena.alloc_zeroed::<u8>(4096).unwrap();
+        let end = slice.len();
+        for tail_len in 0..=64usize {
+            let start = end - tail_len;
+            rng.fill_bytes(&mut slice[start..end]);
+            let _ = DnsMessage::parse(&slice[start..end]);
+            let _ = ResolvConfig::parse(&slice[start..end]);
+            let mut out: InlineVec<IpAddr, 4> = InlineVec::new();
+            let _ = lookup_hosts(&slice[start..end], "localhost", &mut out);
+        }
+    }
+}
+
+fn main(_args: rcore_sys::ProcessArgs) -> i32 {
+    test_lpm_ipv4_differential_oracle();
+    test_lpm_ipv6_and_dual_stack();
+    test_dns_wire_roundtrip_and_hostile();
+    test_hosts_and_resolv_parsers();
+    test_fuzz_dns_and_guard_pages();
+    let _ = rcore_sys::write_stdout_all(b"net_suite ok\n");
+    0
+}
+
+rcore_sys::entry!(main);

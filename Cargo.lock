@@ -165,9 +165,12 @@ dependencies = [
 name = "rcore-net"
 version = "0.1.0"
 dependencies = [
+ "rcore-alloc",
  "rcore-bytes",
  "rcore-collections",
  "rcore-encoding",
+ "rcore-rand",
+ "rcore-sys",
 ]
 
 [[package]]
