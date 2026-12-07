@@ -339,16 +339,44 @@ fn welch_t(a: &WelchClass, b: &WelchClass) -> f64 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[allow(unsafe_code)]
+fn drain_before_measure() {
+    // SAFETY: `mfence` is baseline SSE2 on x86_64; drains `prepare` stores before timing starts.
+    unsafe {
+        core::arch::x86_64::_mm_mfence();
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn drain_before_measure() {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[allow(unsafe_code)]
 fn read_ticks() -> u64 {
+    // SAFETY: `lfence` (baseline SSE2) serializes prior instructions before reading `TSC`.
+    unsafe { core::arch::x86_64::_mm_lfence() };
     // SAFETY: `rdtsc` is a baseline x86_64 instruction.
-    unsafe { core::arch::x86_64::_rdtsc() }
+    let t = unsafe { core::arch::x86_64::_rdtsc() };
+    // SAFETY: `lfence` prevents subsequent instructions from speculating before `rdtsc`.
+    unsafe { core::arch::x86_64::_mm_lfence() };
+    t
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
 fn read_ticks() -> u64 {
-    monotonic_nanos().unwrap_or(0)
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    let t = monotonic_nanos().unwrap_or(0);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    t
 }
+
+/// Cache-line-aligned wrapper to prevent false sharing between adjacent Dudect state fields.
+#[repr(align(64))]
+struct CacheAligned<T>(T);
 
 fn write_u64_dec(mut v: u64) {
     let mut buf = [0u8; 24];
@@ -389,18 +417,35 @@ fn report_dudect(name: &[u8], t_abs: f64) -> bool {
     pass
 }
 
-fn run_dudect_check<F: FnMut(bool, &mut Rng)>(
+fn run_dudect_check<S, P, M>(
     name: &[u8],
     samples: usize,
     rng: &mut Rng,
-    mut body: F,
-) -> bool {
-    // Warmup + estimate 90th-percentile latency cutoff to crop OS scheduler / IRQ outliers.
+    state: &mut S,
+    mut prepare: P,
+    mut measure: M,
+) -> bool
+where
+    P: FnMut(bool, &mut S, &mut Rng),
+    M: FnMut(&mut S),
+{
+    // Untimed warmup so I-cache, BTB, and CPU P-state settle before estimating the outlier cutoff.
+    for _ in 0..128 {
+        let cls = (rng.next_u64() & 1) != 0;
+        prepare(cls, state, rng);
+        let s = black_box(&mut *state);
+        measure(s);
+    }
+
+    // Estimate 90th-percentile latency cutoff to crop OS scheduler / IRQ outliers.
     let mut warmup_times = [0u64; 512];
     for slot in &mut warmup_times {
         let cls = (rng.next_u64() & 1) != 0;
+        prepare(cls, state, rng);
+        let s = black_box(&mut *state);
+        drain_before_measure();
         let t0 = read_ticks();
-        body(cls, rng);
+        measure(s);
         let t1 = read_ticks();
         *slot = t1.wrapping_sub(t0);
     }
@@ -413,8 +458,11 @@ fn run_dudect_check<F: FnMut(bool, &mut Rng)>(
     let mut c1 = WelchClass::new();
     for _ in 0..samples {
         let cls = (rng.next_u64() & 1) != 0;
+        prepare(cls, state, rng);
+        let s = black_box(&mut *state);
+        drain_before_measure();
         let t0 = read_ticks();
-        body(cls, rng);
+        measure(s);
         let t1 = read_ticks();
         let dt = t1.wrapping_sub(t0);
         if dt <= cutoff {
@@ -435,114 +483,214 @@ fn run_dudect_suite() -> i32 {
     let mut rng = Rng::from_u64(0xD0DE_C701);
     let mut all_ok = true;
 
-    // 1. ct_eq: identical 32B vs differs-at-byte-0 32B
-    let a = [0xAAu8; 32];
-    let b_same = [0xAAu8; 32];
-    let mut b_diff0 = [0xAAu8; 32];
-    b_diff0[0] = 0x00;
-    all_ok &= run_dudect_check(b"ct_eq_32B", 40_000, &mut rng, |cls, _| {
-        let rhs = if cls { &b_same } else { &b_diff0 };
-        let _ = black_box(ct_eq(black_box(&a), black_box(rhs)));
-    });
+    // 1. ct_eq: identical 32B vs differs-at-byte-0 32B (written into one fixed slot)
+    {
+        let a = CacheAligned([0xAAu8; 32]);
+        let b_same = [0xAAu8; 32];
+        let mut b_diff0 = [0xAAu8; 32];
+        b_diff0[0] = 0x00;
+        let mut rhs = CacheAligned([0u8; 32]);
+        all_ok &= run_dudect_check(
+            b"ct_eq_32B",
+            40_000,
+            &mut rng,
+            &mut rhs,
+            |cls, slot, _| {
+                slot.0 = if cls { b_same } else { b_diff0 };
+            },
+            |slot| {
+                let _ = black_box(ct_eq(black_box(&a.0), black_box(&slot.0)));
+            },
+        );
+    }
 
-    // 2. X25519: all-zero-ish fixed scalar vs random scalar
-    let peer = X25519SecretKey::from_bytes([0x55u8; 32]).public_key();
-    let sk_fixed = X25519SecretKey::from_bytes([0x00u8; 32]);
-    let sk_ones = X25519SecretKey::from_bytes([0xFFu8; 32]);
-    all_ok &= run_dudect_check(b"x25519", 4_000, &mut rng, |cls, _| {
-        let sk = if cls { &sk_fixed } else { &sk_ones };
-        let _ = black_box(sk.diffie_hellman(black_box(&peer)));
-    });
+    // 2. X25519: all-zero scalar vs all-ones scalar
+    {
+        let peer = X25519SecretKey::from_bytes([0x55u8; 32]).public_key();
+        let mut sk = CacheAligned(X25519SecretKey::from_bytes([0x00u8; 32]));
+        all_ok &= run_dudect_check(
+            b"x25519",
+            4_000,
+            &mut rng,
+            &mut sk,
+            |cls, slot, _| {
+                let raw = if cls { [0x00u8; 32] } else { [0xFFu8; 32] };
+                slot.0 = X25519SecretKey::from_bytes(raw);
+            },
+            |slot| {
+                let _ = black_box(slot.0.diffie_hellman(black_box(&peer)));
+            },
+        );
+    }
 
-    // 3. Ed25519::sign: fixed zero seed vs all-ones seed
-    let ed_zero = Ed25519SigningKey::from_bytes(&[0x00u8; 32]);
-    let ed_ones = Ed25519SigningKey::from_bytes(&[0xFFu8; 32]);
-    all_ok &= run_dudect_check(b"ed25519_sign", 4_000, &mut rng, |cls, _| {
-        let sk = if cls { &ed_zero } else { &ed_ones };
-        let _ = black_box(sk.sign(black_box(b"dudect-ed25519-msg")));
-    });
+    // 3. Ed25519::sign: zero seed vs all-ones seed
+    {
+        let mut sk = CacheAligned(Ed25519SigningKey::from_bytes(&[0x00u8; 32]));
+        all_ok &= run_dudect_check(
+            b"ed25519_sign",
+            4_000,
+            &mut rng,
+            &mut sk,
+            |cls, slot, _| {
+                let seed = if cls { [0x00u8; 32] } else { [0xFFu8; 32] };
+                slot.0 = Ed25519SigningKey::from_bytes(&seed);
+            },
+            |slot| {
+                let _ = black_box(slot.0.sign(black_box(b"dudect-ed25519-msg")));
+            },
+        );
+    }
 
-    // 4. AES-256-GCM (HW + portable soft): all-zero key/pt vs random key/pt
-    let gcm_hw0 = Aes256Gcm::new(&[0u8; 32]);
-    let gcm_hw1 = Aes256Gcm::new(&[0xFFu8; 32]);
-    all_ok &= run_dudect_check(b"aes256_gcm_hw", 20_000, &mut rng, |cls, _| {
-        let mut buf = if cls { [0u8; 256] } else { [0xA5u8; 256] };
-        let g = if cls { &gcm_hw0 } else { &gcm_hw1 };
-        let _ = black_box(g.encrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut buf));
-    });
+    // 4. AES-256-GCM (HW + portable soft): zero key/pt vs 0xFF key / 0xA5 pt
+    {
+        let mut state = (
+            CacheAligned(Aes256Gcm::new(&[0u8; 32])),
+            CacheAligned([0u8; 256]),
+        );
+        all_ok &= run_dudect_check(
+            b"aes256_gcm_hw",
+            20_000,
+            &mut rng,
+            &mut state,
+            |cls, (g, buf), _| {
+                let key = if cls { [0u8; 32] } else { [0xFFu8; 32] };
+                g.0 = Aes256Gcm::new(&key);
+                buf.0.fill(if cls { 0u8 } else { 0xA5u8 });
+            },
+            |(g, buf)| {
+                let _ = black_box(g.0.encrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut buf.0));
+            },
+        );
+    }
 
-    let gcm_sw0 = Aes256Gcm::with_features(&[0u8; 32], CpuFeatures::BASELINE);
-    let gcm_sw1 = Aes256Gcm::with_features(&[0xFFu8; 32], CpuFeatures::BASELINE);
-    all_ok &= run_dudect_check(b"aes256_gcm_soft", 6_000, &mut rng, |cls, _| {
-        let mut buf = if cls { [0u8; 64] } else { [0xA5u8; 64] };
-        let g = if cls { &gcm_sw0 } else { &gcm_sw1 };
-        let _ = black_box(g.encrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut buf));
-    });
+    {
+        let mut state = (
+            CacheAligned(Aes256Gcm::with_features(&[0u8; 32], CpuFeatures::BASELINE)),
+            CacheAligned([0u8; 64]),
+        );
+        all_ok &= run_dudect_check(
+            b"aes256_gcm_soft",
+            6_000,
+            &mut rng,
+            &mut state,
+            |cls, (g, buf), _| {
+                let key = if cls { [0u8; 32] } else { [0xFFu8; 32] };
+                g.0 = Aes256Gcm::with_features(&key, CpuFeatures::BASELINE);
+                buf.0.fill(if cls { 0u8 } else { 0xA5u8 });
+            },
+            |(g, buf)| {
+                let _ = black_box(g.0.encrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut buf.0));
+            },
+        );
+    }
 
-    // 5. ChaCha20-Poly1305: all-zero vs 0xFF key/pt
-    let cc0 = ChaCha20Poly1305::new(&[0u8; 32]);
-    let cc1 = ChaCha20Poly1305::new(&[0xFFu8; 32]);
-    all_ok &= run_dudect_check(b"chacha20_poly1305", 20_000, &mut rng, |cls, _| {
-        let mut buf = if cls { [0u8; 512] } else { [0x5Au8; 512] };
-        let c = if cls { &cc0 } else { &cc1 };
-        let _ = black_box(c.encrypt_in_place_detached(&[0x22u8; 12], b"aad", &mut buf));
-    });
+    // 5. ChaCha20-Poly1305: zero key/pt vs 0xFF key / 0x5A pt
+    {
+        let mut state = (
+            CacheAligned(ChaCha20Poly1305::new(&[0u8; 32])),
+            CacheAligned([0u8; 512]),
+        );
+        all_ok &= run_dudect_check(
+            b"chacha20_poly1305",
+            20_000,
+            &mut rng,
+            &mut state,
+            |cls, (c, buf), _| {
+                let key = if cls { [0u8; 32] } else { [0xFFu8; 32] };
+                c.0 = ChaCha20Poly1305::new(&key);
+                buf.0.fill(if cls { 0u8 } else { 0x5Au8 });
+            },
+            |(c, buf)| {
+                let _ = black_box(c.0.encrypt_in_place_detached(&[0x22u8; 12], b"aad", &mut buf.0));
+            },
+        );
+    }
 
-    // 6. ML-KEM-768 decapsulate: valid ciphertext vs tampered ciphertext (implicit rejection timing!)
-    let (dk768, ek768) = MlKem768::from_seed(&[0x12u8; 32], &[0x34u8; 32]);
-    let (ct_valid, _) = ek768.encapsulate(&mut rng);
-    let mut ct_bad_b = *ct_valid.as_bytes();
-    ct_bad_b[0] ^= 0xFF;
-    let ct_invalid = MlKem768Ciphertext::from_bytes(&ct_bad_b).unwrap();
-    all_ok &= run_dudect_check(
-        b"mlkem768_decaps_valid_vs_reject",
-        4_000,
-        &mut rng,
-        |cls, _| {
-            let ct = if cls { &ct_valid } else { &ct_invalid };
-            let _ = black_box(dk768.decapsulate(black_box(ct)));
-        },
-    );
+    // 6. ML-KEM-768 decapsulate: valid ciphertext vs tampered ciphertext (implicit rejection)
+    {
+        let (dk768, ek768) = MlKem768::from_seed(&[0x12u8; 32], &[0x34u8; 32]);
+        let (ct_valid, _) = ek768.encapsulate(&mut rng);
+        let ct_valid_b = *ct_valid.as_bytes();
+        let mut ct_bad_b = ct_valid_b;
+        ct_bad_b[0] ^= 0xFF;
+        let mut ct = CacheAligned(ct_valid);
+        all_ok &= run_dudect_check(
+            b"mlkem768_decaps_valid_vs_reject",
+            4_000,
+            &mut rng,
+            &mut ct,
+            |cls, slot, _| {
+                let raw = if cls { &ct_valid_b } else { &ct_bad_b };
+                slot.0 = MlKem768Ciphertext::from_bytes(raw).unwrap();
+            },
+            |slot| {
+                let _ = black_box(dk768.decapsulate(black_box(&slot.0)));
+            },
+        );
+    }
 
-    // 7. AEAD tag verification: mismatch at byte 0 vs mismatch at byte 15 (forgery prefix-leak audit)
-    let mut gcm_ct = [0x42u8; 256];
-    let gcm_tag = gcm_hw0
-        .encrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut gcm_ct)
-        .unwrap();
-    let mut gcm_bad0 = gcm_tag;
-    gcm_bad0[0] ^= 0x01;
-    let mut gcm_bad15 = gcm_tag;
-    gcm_bad15[15] ^= 0x80;
-    all_ok &= run_dudect_check(
-        b"aes256_gcm_tag_verify_pos0_vs_pos15",
-        10_000,
-        &mut rng,
-        |cls, _| {
-            let mut work = gcm_ct;
-            let tag = if cls { &gcm_bad0 } else { &gcm_bad15 };
-            let _ =
-                black_box(gcm_hw0.decrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut work, tag));
-        },
-    );
+    // 7. AEAD tag verification: mismatch at byte 0 vs mismatch at byte 15
+    {
+        let gcm_hw0 = Aes256Gcm::new(&[0u8; 32]);
+        let mut gcm_ct = [0x42u8; 256];
+        let gcm_tag = gcm_hw0
+            .encrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut gcm_ct)
+            .unwrap();
+        let mut gcm_bad0 = gcm_tag;
+        gcm_bad0[0] ^= 0x01;
+        let mut gcm_bad15 = gcm_tag;
+        gcm_bad15[15] ^= 0x80;
+        let mut state = (CacheAligned(gcm_bad0), CacheAligned(gcm_ct));
+        all_ok &= run_dudect_check(
+            b"aes256_gcm_tag_verify_pos0_vs_pos15",
+            10_000,
+            &mut rng,
+            &mut state,
+            |cls, (tag, work), _| {
+                tag.0 = if cls { gcm_bad0 } else { gcm_bad15 };
+                work.0.copy_from_slice(&gcm_ct);
+            },
+            |(tag, work)| {
+                let _ = black_box(gcm_hw0.decrypt_in_place_detached(
+                    &[0x11u8; 12],
+                    b"aad",
+                    &mut work.0,
+                    &tag.0,
+                ));
+            },
+        );
+    }
 
-    let mut cc_ct = [0x24u8; 256];
-    let cc_valid_tag = cc0
-        .encrypt_in_place_detached(&[0x22u8; 12], b"aad", &mut cc_ct)
-        .unwrap();
-    let mut cc_bad0 = cc_valid_tag;
-    cc_bad0[0] ^= 0x01;
-    let mut cc_bad15 = cc_valid_tag;
-    cc_bad15[15] ^= 0x80;
-    all_ok &= run_dudect_check(
-        b"chacha20_poly1305_tag_pos0_vs_pos15",
-        10_000,
-        &mut rng,
-        |cls, _| {
-            let mut work = cc_ct;
-            let tag = if cls { &cc_bad0 } else { &cc_bad15 };
-            let _ = black_box(cc0.decrypt_in_place_detached(&[0x22u8; 12], b"aad", &mut work, tag));
-        },
-    );
+    {
+        let cc0 = ChaCha20Poly1305::new(&[0u8; 32]);
+        let mut cc_ct = [0x24u8; 256];
+        let cc_valid_tag = cc0
+            .encrypt_in_place_detached(&[0x22u8; 12], b"aad", &mut cc_ct)
+            .unwrap();
+        let mut cc_bad0 = cc_valid_tag;
+        cc_bad0[0] ^= 0x01;
+        let mut cc_bad15 = cc_valid_tag;
+        cc_bad15[15] ^= 0x80;
+        let mut state = (CacheAligned(cc_bad0), CacheAligned(cc_ct));
+        all_ok &= run_dudect_check(
+            b"chacha20_poly1305_tag_pos0_vs_pos15",
+            10_000,
+            &mut rng,
+            &mut state,
+            |cls, (tag, work), _| {
+                tag.0 = if cls { cc_bad0 } else { cc_bad15 };
+                work.0.copy_from_slice(&cc_ct);
+            },
+            |(tag, work)| {
+                let _ = black_box(cc0.decrypt_in_place_detached(
+                    &[0x22u8; 12],
+                    b"aad",
+                    &mut work.0,
+                    &tag.0,
+                ));
+            },
+        );
+    }
 
     let _ = write_stdout_all(if all_ok {
         b"dudect ok\n"
