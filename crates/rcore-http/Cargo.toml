@@ -27,6 +27,7 @@ rcore-text = { workspace = true }
 rcore-encoding = { workspace = true }
 rcore-crypto = { workspace = true }
 rcore-ops = { workspace = true }
+rcore-cli = { workspace = true }
 rcore-net = { workspace = true }
 rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }

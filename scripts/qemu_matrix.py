@@ -119,6 +119,9 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/ops_suite)" = "ops_suite ok" ]
 [ "$(/opt/rcore/debug_suite)" = "debug_suite ok" ]
 [ "$(/opt/rcore/cli_suite)" = "cli_suite ok" ]
+[ "$(/opt/rcore/net_suite)" = "net_suite ok" ]
+[ "$(/opt/rcore/dns_suite)" = "dns_suite ok" ]
+[ "$(/opt/rcore/tls_suite)" = "tls_suite ok" ]
 [ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
@@ -231,6 +234,9 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/ops_suite)" == "ops_suite ok" ]]
 [[ "$(/opt/rcore/debug_suite)" == "debug_suite ok" ]]
 [[ "$(/opt/rcore/cli_suite)" == "cli_suite ok" ]]
+[[ "$(/opt/rcore/net_suite)" == "net_suite ok" ]]
+[[ "$(/opt/rcore/dns_suite)" == "dns_suite ok" ]]
+[[ "$(/opt/rcore/tls_suite)" == "tls_suite ok" ]]
 [[ "$(/opt/rcore/http_suite)" == "http_suite ok" ]]
 [[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
 [[ "$(/opt/rcore/domain_suite)" == "domain_suite ok" ]]
@@ -287,6 +293,9 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/ops_suite)" = "ops_suite ok" ]
 [ "$(/opt/rcore/debug_suite)" = "debug_suite ok" ]
 [ "$(/opt/rcore/cli_suite)" = "cli_suite ok" ]
+[ "$(/opt/rcore/net_suite)" = "net_suite ok" ]
+[ "$(/opt/rcore/dns_suite)" = "dns_suite ok" ]
+[ "$(/opt/rcore/tls_suite)" = "tls_suite ok" ]
 [ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
@@ -674,6 +683,9 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "ops_suite",
         "debug_suite",
         "cli_suite",
+        "net_suite",
+        "dns_suite",
+        "tls_suite",
         "http_suite",
         "determinism_suite",
         "domain_suite",
@@ -768,6 +780,9 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "ops_suite",
         "debug_suite",
         "cli_suite",
+        "net_suite",
+        "dns_suite",
+        "tls_suite",
         "http_suite",
         "determinism_suite",
         "domain_suite",
@@ -827,6 +842,9 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "ops_suite",
         "debug_suite",
         "cli_suite",
+        "net_suite",
+        "dns_suite",
+        "tls_suite",
         "http_suite",
         "determinism_suite",
         "domain_suite",
@@ -994,6 +1012,14 @@ def _run_user_arm64_check(
             "io_suite ok",
         ),
         (
+            require_binary(bins.rel_arm64, "dns_suite", context="aarch64 release"),
+            "dns_suite ok",
+        ),
+        (
+            require_binary(bins.rel_arm64, "tls_suite", context="aarch64 release"),
+            "tls_suite ok",
+        ),
+        (
             require_binary(bins.rel_arm64, "http_suite", context="aarch64 release"),
             "http_suite ok",
         ),
@@ -1019,6 +1045,7 @@ def _run_user_arm64_check(
                 "ops_suite",
                 "debug_suite",
                 "cli_suite",
+                "net_suite",
                 "determinism_suite",
                 "domain_suite",
                 "rt_executor_suite",

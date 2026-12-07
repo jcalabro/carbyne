@@ -16,7 +16,7 @@ const NONE: u32 = u32::MAX;
 
 #[inline]
 const fn bit_v4(bits: u32, idx: u8) -> bool {
-    ((bits >> (31 - idx)) & 1) != 0
+    ((bits >> (31u8.wrapping_sub(idx) & 31)) & 1) != 0
 }
 
 #[inline]
@@ -24,7 +24,7 @@ const fn mask_v4(prefix_len: u8) -> u32 {
     if prefix_len == 0 {
         0
     } else {
-        u32::MAX << (32 - prefix_len)
+        u32::MAX << (32u8.wrapping_sub(prefix_len) & 31)
     }
 }
 
@@ -39,7 +39,13 @@ const fn common_prefix_v4(a: u32, a_len: u8, b: u32, b_len: u8) -> u8 {
 
 #[inline]
 const fn bit_v6(bits: u128, idx: u8) -> bool {
-    ((bits >> (127 - idx)) & 1) != 0
+    #[allow(clippy::cast_possible_truncation)]
+    let word = if idx < 64 {
+        (bits >> 64) as u64
+    } else {
+        bits as u64
+    };
+    ((word >> (63u8.wrapping_sub(idx) & 63)) & 1) != 0
 }
 
 #[inline]
@@ -47,7 +53,7 @@ const fn mask_v6(prefix_len: u8) -> u128 {
     if prefix_len == 0 {
         0
     } else {
-        u128::MAX << (128 - prefix_len)
+        u128::MAX << (128u8.wrapping_sub(prefix_len) & 127)
     }
 }
 
@@ -445,8 +451,7 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
         let mut best = NONE;
         while cur != NONE {
             let node = self.nodes.get(cur as usize)?;
-            let m = mask_v4(node.prefix_len);
-            if (bits & m) != node.prefix {
+            if (bits ^ node.prefix).leading_zeros() < u32::from(node.prefix_len) {
                 break;
             }
             if node.value.is_some() {
@@ -877,8 +882,7 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
         let mut best = NONE;
         while cur != NONE {
             let node = self.nodes.get(cur as usize)?;
-            let m = mask_v6(node.prefix_len);
-            if (bits & m) != node.prefix {
+            if (bits ^ node.prefix).leading_zeros() < u32::from(node.prefix_len) {
                 break;
             }
             if node.value.is_some() {

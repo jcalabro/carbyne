@@ -151,6 +151,40 @@ where
     }
 
     #[inline]
+    fn probe_by<F>(&self, hash: u64, eq: F) -> Option<(usize, Option<u32>)>
+    where
+        F: Fn(&K) -> bool,
+    {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mask = self.buckets.len() - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut slot = (hash as usize) & mask;
+        for _ in 0..self.buckets.len() {
+            let idx = *self.buckets.get(slot)?;
+            if idx == EMPTY_BUCKET {
+                return Some((slot, None));
+            }
+            if let Some(entry) = self.list.get(idx)
+                && entry.hash == hash
+                && eq(&entry.key)
+            {
+                return Some((slot, Some(idx)));
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    }
+
+    /// Returns a reference to the cache's deterministic [`BuildHasher`].
+    #[must_use]
+    #[inline]
+    pub const fn hasher(&self) -> &S {
+        &self.hasher
+    }
+
+    #[inline]
     fn remove_bucket_for_node(&mut self, hash: u64, target_idx: u32) {
         let mask = self.buckets.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
@@ -207,6 +241,40 @@ where
         let moved = self.list.move_to_front(idx);
         invariant!(moved);
         self.list.get(idx).map(|e| &e.value)
+    }
+
+    /// Looks up an entry by precomputed `hash` and key predicate `eq`, promoting it to MRU.
+    ///
+    /// Allows zero-copy lookups with borrowed composite keys without materializing `K`.
+    #[must_use]
+    #[inline]
+    pub fn get_by_hash<F>(&mut self, hash: u64, eq: F) -> Option<&V>
+    where
+        F: Fn(&K) -> bool,
+    {
+        let (_, Some(idx)) = self.probe_by(hash, eq)? else {
+            return None;
+        };
+        let moved = self.list.move_to_front(idx);
+        invariant!(moved);
+        self.list.get(idx).map(|e| &e.value)
+    }
+
+    /// Removes and returns an entry matching precomputed `hash` and key predicate `eq`.
+    #[must_use]
+    #[inline]
+    pub fn remove_by_hash<F>(&mut self, hash: u64, eq: F) -> Option<V>
+    where
+        F: Fn(&K) -> bool,
+    {
+        let (hole, Some(idx)) = self.probe_by(hash, eq)? else {
+            return None;
+        };
+        let list_ref = &self.list;
+        backward_shift_delete(self.buckets, hole, |i| {
+            list_ref.get(i).map_or(0, |e| e.hash)
+        });
+        self.list.remove(idx).map(|e| e.value)
     }
 
     /// Mutably looks up `key` and promotes it to the MRU position.

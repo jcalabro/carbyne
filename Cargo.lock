@@ -148,6 +148,7 @@ version = "0.1.0"
 dependencies = [
  "rcore-alloc",
  "rcore-bytes",
+ "rcore-cli",
  "rcore-collections",
  "rcore-crypto",
  "rcore-dns",

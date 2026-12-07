@@ -25,6 +25,9 @@ check-features:
     cargo check -p rcore --no-default-features --features alloc,collections,bytes --target {{host_target}}
     cargo check -p rcore --no-default-features --features math,compress,crypto,ops,debug --target {{host_target}}
     cargo check -p rcore --no-default-features --features crypto --target {{host_target}}
+    cargo check -p rcore --no-default-features --features dns --target {{host_target}}
+    cargo check -p rcore --no-default-features --features tls --target {{host_target}}
+    cargo check -p rcore --no-default-features --features http --target {{host_target}}
     cargo check -p rcore --no-default-features --features runtime --target {{host_target}}
 
 # Build debug and release artifacts across supported Linux architectures
@@ -67,7 +70,7 @@ verify-elf:
 verify-crypto:
     bash ./scripts/with-nix-env.sh crypto valgrind uv run --no-project --script ./scripts/verify_crypto.py
 
-# Run 4-gate live TLS 1.3 multi-oracle interop & constant-time audit (OpenSSL 3.5.9, Go 1.27.3, Python 3.14.10, Valgrind ctgrind)
+# Run 5-gate live TLS 1.3 & PQ HTTPS interop + constant-time audit (OpenSSL 3.5.9, Go 1.27.3, Python 3.14.10, Valgrind ctgrind, live rcore_http_server)
 verify-tls:
     bash ./scripts/with-nix-env.sh crypto valgrind uv run --no-project --script ./scripts/verify_tls.py
 

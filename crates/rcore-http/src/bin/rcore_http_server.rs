@@ -1,12 +1,17 @@
-//! Freestanding `#![no_std]` `#![no_main]` multi-shard HTTP/1.0 + HTTP/1.1 + HTTP/2 (`h2c`)
-//! benchmark & load-test server (`rcore_http_server`).
+//! Freestanding `#![no_std]` `#![no_main]` multi-shard HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c` &
+//! ALPN `h2`), and PQ-first TLS 1.3 (`X25519MLKEM768`) server (`rcore_http_server`).
+//!
+//! Dogfoods `rcore-cli`, `rcore-net::IpPrefixTrie`, `rcore-tls`, `rcore-http`, `rcore-encoding`,
+//! `rcore-ops`, and `rcore-runtime` in clean layered standard-library style.
 //!
 //! Usage:
-//!   `rcore_http_server [port] [shards]` (defaults: `127.0.0.1:8080`, `4` shards)
+//!   `rcore_http_server [--port PORT] [--shards N] [--tls] [--ca-out PATH] [--allow-cidr CIDR]`
+//!   (positional `[port] [shards]` is also supported; defaults: `127.0.0.1:8080`, `4` shards)
 //!
 //! Routes:
 //!   `GET  /`           -> `200 OK` `"hello from rcore-http\n"`
 //!   `GET  /health`     -> `200 OK` `{"status":"ok"}`
+//!   `GET  /metrics`    -> `200 OK` `OpenMetrics` counters
 //!   `GET  /json`       -> `200 OK` dynamically serialized JSON payload
 //!   `GET  /users/:id`  -> `200 OK` JSON with extracted `:id` param
 //!   `POST /echo`       -> `200 OK` echoes request body
@@ -14,30 +19,86 @@
 #![no_std]
 #![no_main]
 
+use core::ffi::CStr;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rcore_alloc::MemoryMap;
-use rcore_bytes::ByteBuf;
+use rcore_bytes::{ByteBuf, InlineStr};
+use rcore_cli::{ArgParser, CliItem, FlagSpec, format_error, format_help, parse_u16, parse_utf8};
+use rcore_crypto::Ed25519SigningKey;
+use rcore_encoding::base64;
 use rcore_encoding::json::JsonWriter;
 use rcore_http::{
     HttpServer, RadixRouter, Request, ResponseBuilder, RouteParams, ServerConfig, StatusCode,
     WellKnownHeader,
 };
 use rcore_io::{IoPoolConfig, bind_tcp_listener};
-use rcore_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use rcore_rand::Seed;
+use rcore_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
+use rcore_rand::{Rng, Seed};
 use rcore_runtime::ops::{Counter, OpenMetricsWriter};
 use rcore_runtime::signal::{Signal, SignalCap, SignalSet};
 use rcore_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
+use rcore_sys::sys::{close_fd, openat2_raw, write_all};
 use rcore_sys::{Errno, ProcessArgs};
-use rcore_text::parse_u64_ascii;
-use rcore_time::OsClock;
+use rcore_time::{Clock, OsClock, UnixTimestamp};
+use rcore_tls::{
+    CertBuilderParams, ServerConfig as TlsServerConfig, TlsIdentity, TlsSigningKey, build_cert_der,
+};
 
 rcore_sys::entry!(main);
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static CIDR_DENIED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+const AT_FDCWD: i32 = -100;
+const O_WRONLY_CREAT_TRUNC: u64 = 1 | 0o100 | 0o1000;
+
+const FLAG_PORT: u16 = 1;
+const FLAG_SHARDS: u16 = 2;
+const FLAG_TLS: u16 = 3;
+const FLAG_CA_OUT: u16 = 4;
+const FLAG_ALLOW_CIDR: u16 = 5;
+const FLAG_HELP: u16 = 6;
+
+const FLAGS: &[FlagSpec] = &[
+    FlagSpec::option(
+        FLAG_PORT,
+        Some(b'p'),
+        "port",
+        "PORT",
+        "TCP listen port (0 for ephemeral, default 8080)",
+    ),
+    FlagSpec::option(
+        FLAG_SHARDS,
+        Some(b's'),
+        "shards",
+        "N",
+        "Number of worker shards (default 4)",
+    ),
+    FlagSpec::switch(
+        FLAG_TLS,
+        None,
+        "tls",
+        "Enable PQ-first TLS 1.3 (X25519MLKEM768) + ALPN h2/http/1.1",
+    ),
+    FlagSpec::option(
+        FLAG_CA_OUT,
+        None,
+        "ca-out",
+        "PATH",
+        "Write generated ephemeral root CA PEM to PATH (with --tls)",
+    ),
+    FlagSpec::option(
+        FLAG_ALLOW_CIDR,
+        None,
+        "allow-cidr",
+        "CIDR",
+        "Restrict X-Forwarded-For/client IP via rcore-net IpPrefixTrie",
+    ),
+    FlagSpec::switch(FLAG_HELP, Some(b'h'), "help", "Print usage and exit"),
+];
 
 #[derive(Clone, Copy)]
 enum Route {
@@ -78,6 +139,11 @@ fn handle_route(
             );
             let mut w = OpenMetricsWriter::new(res.body_buf());
             let _ = w.write_counter("rcore_http_requests_total", &[], Counter::new(total));
+            let _ = w.write_counter(
+                "rcore_http_cidr_denied_total",
+                &[],
+                Counter::new(CIDR_DENIED_TOTAL.load(Ordering::Relaxed)),
+            );
             let _ = w.finish();
         }
         Route::Json => {
@@ -111,53 +177,273 @@ fn handle_route(
     }
 }
 
-fn parse_cli(args: &ProcessArgs) -> (u16, u16) {
-    let mut port: u16 = 8080;
-    let mut max_shards: u16 = 4;
+struct CliOpts<'a> {
+    port: u16,
+    max_shards: u16,
+    tls: bool,
+    ca_out: Option<&'a [u8]>,
+    allow_cidr: Option<&'a str>,
+    show_help: bool,
+}
 
-    let mut arg_iter = args.args().skip(1);
+fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
+    let mut opts = CliOpts {
+        port: 8080,
+        max_shards: 4,
+        tls: false,
+        ca_out: None,
+        allow_cidr: None,
+        show_help: false,
+    };
+    let mut parser = ArgParser::from_process_args(args, FLAGS);
     let mut pos_idx = 0u8;
-    while let Some(arg) = arg_iter.next() {
-        if arg == b"--port" || arg == b"-p" {
-            if let Some(val) = arg_iter.next()
-                && let Ok(v) = parse_u64_ascii(val)
-                && let Ok(p16) = u16::try_from(v)
-            {
-                port = p16;
+    while let Some(item) = parser.next_item() {
+        match item {
+            Ok(CliItem::Flag { id, value }) => match id {
+                FLAG_PORT => {
+                    let Some(v) = value.and_then(parse_u16) else {
+                        let _ = rcore_sys::write_stderr_all(b"invalid --port value\n");
+                        return Err(2);
+                    };
+                    opts.port = v;
+                }
+                FLAG_SHARDS => {
+                    let Some(v) = value.and_then(parse_u16).filter(|&s| s >= 1) else {
+                        let _ = rcore_sys::write_stderr_all(b"invalid --shards value\n");
+                        return Err(2);
+                    };
+                    opts.max_shards = v;
+                }
+                FLAG_TLS => opts.tls = true,
+                FLAG_CA_OUT => opts.ca_out = value,
+                FLAG_ALLOW_CIDR => {
+                    let Some(s) = value.and_then(parse_utf8) else {
+                        let _ = rcore_sys::write_stderr_all(b"invalid --allow-cidr UTF-8\n");
+                        return Err(2);
+                    };
+                    opts.allow_cidr = Some(s);
+                }
+                FLAG_HELP => {
+                    opts.show_help = true;
+                    return Ok(opts);
+                }
+                _ => {}
+            },
+            Ok(CliItem::Positional(arg)) => {
+                if pos_idx == 0
+                    && let Some(p16) = parse_u16(arg)
+                {
+                    opts.port = p16;
+                    pos_idx = 1;
+                } else if pos_idx == 1
+                    && let Some(s16) = parse_u16(arg)
+                    && s16 >= 1
+                {
+                    opts.max_shards = s16;
+                    pos_idx = 2;
+                }
             }
-        } else if arg == b"--shards" || arg == b"-s" {
-            if let Some(val) = arg_iter.next()
-                && let Ok(v) = parse_u64_ascii(val)
-                && let Ok(s16) = u16::try_from(v)
-                && s16 >= 1
-            {
-                max_shards = s16;
-            }
-        } else if let Ok(v) = parse_u64_ascii(arg) {
-            if pos_idx == 0
-                && let Ok(p16) = u16::try_from(v)
-            {
-                port = p16;
-                pos_idx = 1;
-            } else if pos_idx == 1
-                && let Ok(s16) = u16::try_from(v)
-                && s16 >= 1
-            {
-                max_shards = s16;
-                pos_idx = 2;
+            Err(err) => {
+                let mut raw = [MaybeUninit::<u8>::uninit(); 256];
+                let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+                let _ = format_error(err, &mut bb);
+                let _ = bb.put_u8(b'\n');
+                let _ = rcore_sys::write_stderr_all(bb.as_bytes());
+                return Err(2);
             }
         }
     }
-    (port, max_shards)
+    Ok(opts)
 }
 
+fn write_pem_cert(path: &[u8], der: &[u8]) -> Result<(), ()> {
+    let mut pem_raw = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut pem = ByteBuf::from_uninit_slice(&mut pem_raw);
+    let _ = pem
+        .put_slice(b"-----BEGIN CERTIFICATE-----\n")
+        .map_err(|_| ())?;
+    let mut b64_raw = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut b64 = ByteBuf::from_uninit_slice(&mut b64_raw);
+    let _ = base64::STANDARD.encode(der, &mut b64).map_err(|_| ())?;
+    for chunk in b64.as_bytes().chunks(64) {
+        let _ = pem.put_slice(chunk).map_err(|_| ())?;
+        pem.put_u8(b'\n').map_err(|_| ())?;
+    }
+    let _ = pem
+        .put_slice(b"-----END CERTIFICATE-----\n")
+        .map_err(|_| ())?;
+
+    let mut cbuf = [0u8; 512];
+    if path.len() >= cbuf.len() {
+        return Err(());
+    }
+    if let Some(dst) = cbuf.get_mut(..path.len()) {
+        dst.copy_from_slice(path);
+    }
+    let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
+    let fd = openat2_raw(AT_FDCWD, cstr, O_WRONLY_CREAT_TRUNC, 0o644, 0).map_err(|_| ())?;
+    let res = write_all(fd, pem.as_bytes()).map_err(|_| ());
+    let _ = close_fd(fd);
+    res
+}
+
+#[derive(Clone, Copy)]
+struct EphemeralCerts {
+    root_der: [u8; 2048],
+    root_len: usize,
+    leaf_der: [u8; 2048],
+    leaf_len: usize,
+    leaf_seed: [u8; 32],
+}
+
+fn generate_ephemeral_certs(now: UnixTimestamp) -> Result<EphemeralCerts, ()> {
+    let mut krng = Rng::from_seed(Seed::from_u64(0x7150_4854_5450_2026));
+    let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+    let mut leaf_seed = [0u8; 32];
+    krng.fill_bytes(&mut leaf_seed);
+    let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(&leaf_seed));
+
+    let nb = UnixTimestamp::from_secs(now.secs().saturating_sub(3600));
+    let na = UnixTimestamp::from_secs(now.secs().saturating_add(86_400 * 30));
+
+    let mut root_raw = [MaybeUninit::<u8>::uninit(); 2048];
+    let mut root_bb = ByteBuf::from_uninit_slice(&mut root_raw);
+    let root_len = build_cert_der(
+        &CertBuilderParams {
+            serial: 1,
+            subject_cn: "rcore-http-ephemeral-ca",
+            issuer_cn: "rcore-http-ephemeral-ca",
+            not_before: nb,
+            not_after: na,
+            is_ca: true,
+            path_len: Some(0),
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &root_k,
+        &root_k,
+        &mut krng,
+        &mut root_bb,
+    )
+    .map_err(|_| ())?;
+
+    let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
+    let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
+    let leaf_len = build_cert_der(
+        &CertBuilderParams {
+            serial: 2,
+            subject_cn: "localhost",
+            issuer_cn: "rcore-http-ephemeral-ca",
+            not_before: nb,
+            not_after: na,
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["localhost"],
+            san_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        },
+        &leaf_k,
+        &root_k,
+        &mut krng,
+        &mut leaf_bb,
+    )
+    .map_err(|_| ())?;
+
+    let mut root_der = [0u8; 2048];
+    let mut leaf_der = [0u8; 2048];
+    if let (Some(rd), Some(rs)) = (
+        root_der.get_mut(..root_len),
+        root_bb.as_bytes().get(..root_len),
+    ) {
+        rd.copy_from_slice(rs);
+    } else {
+        return Err(());
+    }
+    if let (Some(ld), Some(ls)) = (
+        leaf_der.get_mut(..leaf_len),
+        leaf_bb.as_bytes().get(..leaf_len),
+    ) {
+        ld.copy_from_slice(ls);
+    } else {
+        return Err(());
+    }
+    Ok(EphemeralCerts {
+        root_der,
+        root_len,
+        leaf_der,
+        leaf_len,
+        leaf_seed,
+    })
+}
+
+fn check_cidr_allow(trie: &IpPrefixTrie<'_, bool>, req: &Request<'_>) -> bool {
+    let client_ip = req
+        .headers
+        .get("x-forwarded-for")
+        .and_then(rcore_http::HeaderValue::as_str)
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .and_then(|s| IpAddr::parse_str(s).ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    trie.contains_ip(client_ip)
+}
+
+#[allow(clippy::too_many_lines)]
 fn main(args: ProcessArgs) -> i32 {
-    let (port, max_shards) = parse_cli(&args);
+    let opts = match parse_cli(args) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    if opts.show_help {
+        let mut hraw = [MaybeUninit::<u8>::uninit(); 1024];
+        let mut hbb = ByteBuf::from_uninit_slice(&mut hraw);
+        let _ = format_help(
+            b"rcore_http_server",
+            "Multi-shard HTTP/1.1, HTTP/2, and PQ-first TLS 1.3 server",
+            "[--port PORT] [--shards N] [--tls] [--ca-out PATH] [--allow-cidr CIDR]",
+            FLAGS,
+            &mut hbb,
+        );
+        let _ = rcore_sys::write_stdout_all(hbb.as_bytes());
+        return 0;
+    }
 
     let clock = OsClock::from_args(args);
+    let ephemeral_certs = if opts.tls {
+        let Ok(certs) = generate_ephemeral_certs(clock.unix_now()) else {
+            let _ = rcore_sys::write_stderr_all(b"failed to generate ephemeral TLS certs\n");
+            return 1;
+        };
+        if let Some(ca_path) = opts.ca_out
+            && let Some(der) = certs.root_der.get(..certs.root_len)
+            && write_pem_cert(ca_path, der).is_err()
+        {
+            let _ = rcore_sys::write_stderr_all(b"failed to write --ca-out PEM\n");
+            return 1;
+        }
+        Some(certs)
+    } else {
+        None
+    };
+
+    // Validate optional `--allow-cidr` up front before spawning shards.
+    let parsed_cidr: Option<IpNet> = if let Some(s) = opts.allow_cidr {
+        if let Ok(net) = IpNet::parse_str(s) {
+            Some(net)
+        } else {
+            let _ = rcore_sys::write_stderr_all(b"invalid --allow-cidr value\n");
+            return 2;
+        }
+    } else {
+        None
+    };
+
     let mut cfg = ShardedConfig::for_args(&args, Seed::from_u64(0x4854_5450_2026));
-    cfg.max_shards = Some(max_shards);
-    // 24 MiB per shard covers 128 pre-allocated HTTP/2 sessions + 256 x 32 KiB DMA buffers.
+    cfg.max_shards = Some(opts.max_shards);
+    // 24 MiB per shard covers pre-allocated HTTP/2 + TLS sessions and 32 KiB DMA buffers.
     cfg.shard_arena_bytes = 24 * 1024 * 1024;
     cfg.io_pool = Some(IoPoolConfig::page_4k(256, 32 * 1024));
     cfg.reactor.uring.sq_entries = 512;
@@ -170,7 +456,8 @@ fn main(args: ProcessArgs) -> i32 {
         return 1;
     };
     let mut out_arena = out_map.arena();
-    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opts.port));
+    let use_tls = opts.tls;
 
     let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, clock, cfg, move |shard| {
         let Some(io_pool) = shard.io_pool() else {
@@ -178,19 +465,27 @@ fn main(args: ProcessArgs) -> i32 {
         };
         let (listener, bound) = bind_tcp_listener(bind_addr, 2048, true)?;
         if shard.shard_id().as_u16() == 0 {
-            let mut msg_raw = [const { MaybeUninit::<u8>::uninit() }; 96];
+            let mut msg_raw = [const { MaybeUninit::<u8>::uninit() }; 112];
             let mut msg = ByteBuf::from_uninit_slice(&mut msg_raw);
-            let _ = msg.put_slice(b"rcore_http_server listening on 127.0.0.1:");
-            let mut p_str = rcore_bytes::InlineStr::<8>::new();
+            let _ = msg.put_slice(if use_tls {
+                b"rcore_http_server listening on https://127.0.0.1:"
+            } else {
+                b"rcore_http_server listening on http://127.0.0.1:"
+            });
+            let mut p_str = InlineStr::<8>::new();
             let _ = core::fmt::Write::write_fmt(&mut p_str, format_args!("{}", bound.port()));
             let _ = msg.put_slice(p_str.as_bytes());
             let _ = msg.put_slice(b"\n");
             let _ = rcore_sys::write_stdout_all(msg.as_bytes());
         }
 
-        let server_val =
+        let server_val = if use_tls {
+            HttpServer::new_tls_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 64, 64)
+                .map_err(|_| Errno::ENOMEM)?
+        } else {
             HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 128)
-                .map_err(|_| Errno::ENOMEM)?;
+                .map_err(|_| Errno::ENOMEM)?
+        };
         let server: &_ = shard
             .arena_mut()
             .alloc_val(server_val)
@@ -203,6 +498,16 @@ fn main(args: ProcessArgs) -> i32 {
             .arena_mut()
             .alloc_val(clock)
             .map_err(|_| Errno::ENOMEM)?;
+
+        // Optional shard-local LPM allowlist trie (`rcore-net::IpPrefixTrie`).
+        let allow_trie: Option<&_> = if let Some(net) = parsed_cidr {
+            let mut t = IpPrefixTrie::<bool>::new_in(shard.arena_mut(), 64, 64)
+                .map_err(|_| Errno::ENOMEM)?;
+            let _ = t.insert(net, true);
+            Some(shard.arena_mut().alloc_val(t).map_err(|_| Errno::ENOMEM)?)
+        } else {
+            None
+        };
 
         let ctx = shard.reactor().ctx();
 
@@ -223,20 +528,75 @@ fn main(args: ProcessArgs) -> i32 {
             });
         }
 
-        let _ = shard.spawn(async move {
-            server
-                .serve_listener(
-                    ctx,
-                    &listener,
-                    clock_ref,
-                    Some(&SHUTDOWN),
-                    None,
-                    |req, res| {
-                        router.dispatch(req, res, handle_route);
-                    },
-                )
-                .await;
-        });
+        if let Some(certs) = ephemeral_certs {
+            let leaf_slice = shard
+                .arena_mut()
+                .alloc_copied(certs.leaf_len, 0u8)
+                .map_err(|_| Errno::ENOMEM)?;
+            if let Some(src) = certs.leaf_der.get(..certs.leaf_len) {
+                leaf_slice.copy_from_slice(src);
+            }
+            let leaf_key_ref: &_ = shard
+                .arena_mut()
+                .alloc_val(TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(
+                    &certs.leaf_seed,
+                )))
+                .map_err(|_| Errno::ENOMEM)?;
+            let srv_id: &_ = shard
+                .arena_mut()
+                .alloc_val(TlsIdentity::new(&[leaf_slice], leaf_key_ref).map_err(|_| Errno::EIO)?)
+                .map_err(|_| Errno::ENOMEM)?;
+            let tls_cfg: &_ = shard
+                .arena_mut()
+                .alloc_val(TlsServerConfig::new(srv_id).with_alpn(&["h2", "http/1.1"]))
+                .map_err(|_| Errno::ENOMEM)?;
+            let seed = 0x544C_535F_0000 ^ u64::from(shard.shard_id().as_u16());
+            let _ = shard.spawn(async move {
+                server
+                    .serve_tls_listener(
+                        ctx,
+                        &listener,
+                        tls_cfg,
+                        clock_ref,
+                        seed,
+                        Some(&SHUTDOWN),
+                        None,
+                        move |req, res| {
+                            if let Some(trie) = allow_trie
+                                && !check_cidr_allow(trie, req)
+                            {
+                                let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                res.empty(StatusCode::FORBIDDEN);
+                                return;
+                            }
+                            router.dispatch(req, res, handle_route);
+                        },
+                    )
+                    .await;
+            });
+        } else {
+            let _ = shard.spawn(async move {
+                server
+                    .serve_listener(
+                        ctx,
+                        &listener,
+                        clock_ref,
+                        Some(&SHUTDOWN),
+                        None,
+                        move |req, res| {
+                            if let Some(trie) = allow_trie
+                                && !check_cidr_allow(trie, req)
+                            {
+                                let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                res.empty(StatusCode::FORBIDDEN);
+                                return;
+                            }
+                            router.dispatch(req, res, handle_route);
+                        },
+                    )
+                    .await;
+            });
+        }
 
         let _ = shard.run_until_done()?;
         Ok(0)

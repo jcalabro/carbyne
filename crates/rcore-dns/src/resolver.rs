@@ -21,7 +21,7 @@ use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::{Clock, Duration, Instant};
 
-use crate::cache::{CachedOutcome, DnsCache, MAX_CACHED_IPS};
+use crate::cache::{CachedOutcome, DnsCache, DnsCacheHit, MAX_CACHED_IPS};
 
 /// Maximum CNAME chain hops followed when extracting answers.
 pub const MAX_CNAME_DEPTH: usize = 8;
@@ -434,23 +434,17 @@ impl<'a> DnsResolver<'a> {
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> Result<usize, DnsError> {
         let now = io.clock.now();
-        if let Some(cached) = self.cache.get(name, qtype, now) {
-            return match cached {
-                CachedOutcome::Addresses(ips) => {
+        if let Some(hit) = self.cache.lookup_into(name, qtype, now, out) {
+            return match hit {
+                DnsCacheHit::Addresses(added) => {
                     self.stats.cache_hits.inc();
-                    let mut added = 0usize;
-                    for &ip in ips.as_slice() {
-                        if !out.as_slice().contains(&ip) && out.try_push(ip).is_ok() {
-                            added += 1;
-                        }
-                    }
                     Ok(added)
                 }
-                CachedOutcome::NxDomain => {
+                DnsCacheHit::NxDomain => {
                     self.stats.cache_neg_hits.inc();
                     Err(DnsError::NxDomain)
                 }
-                CachedOutcome::NoData => {
+                DnsCacheHit::NoData => {
                     self.stats.cache_neg_hits.inc();
                     Err(DnsError::NoRecords)
                 }

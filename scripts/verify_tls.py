@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.13"
 # ///
-"""4-gate live TLS 1.3 interop & constant-time audit for `rcore-tls`.
+"""5-gate live TLS 1.3 & PQ HTTPS interop + constant-time audit for `rcore-tls` & `rcore-http`.
 
 Gates:
   1. OpenSSL 3.5.9 bidirectional live TLS 1.3 interop (X25519MLKEM768, MLKEM1024, X25519,
@@ -12,13 +12,18 @@ Gates:
      ECDSA-P256/P384, RSA-2048, ALPN, 64 KiB transfer)
   3. Python 3.14.10 `ssl` bidirectional live interop (strict hostname + CA verification)
   4. Valgrind `ctgrind` secret-memory tainting audit (+ positive canary self-test)
+  5. Live PQ-first HTTPS (`rcore_http_server --tls`) interop vs Go `net/http` (HTTP/2 & HTTP/1.1)
+     and Python `http.client` (`VERIFY_X509_STRICT`) + `--allow-cidr` LPM check
 """
 
 from __future__ import annotations
 
 import contextlib
+import http
+import http.client
 import os
 import platform
+import signal
 import socket
 import ssl
 import subprocess
@@ -43,6 +48,7 @@ class Tools:
     go: str
     valgrind: str
     interop: Path
+    http_server: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -1062,12 +1068,205 @@ def _gate4_ctgrind(tools: Tools) -> None:
     print("  PASS: ctgrind canary fired (exit 99) and TLS audit reported 0 errors from 0 contexts")
 
 
+def _build_http_server_bin() -> Path:
+    run_cmd(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "-p",
+            "rcore-http",
+            "--target",
+            HOST_TARGET,
+            "--bin",
+            "rcore_http_server",
+        ]
+    )
+    bin_path = REPO_ROOT / "target" / HOST_TARGET / "release" / "rcore_http_server"
+    if not bin_path.is_file():
+        raise ScriptError(f"missing rcore_http_server binary at {bin_path}")
+    return bin_path
+
+
+def _gate5a_python_https(port: int, ca_pem: Path) -> None:
+    ctx = ssl.create_default_context(cafile=str(ca_pem))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = True
+    conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=10)
+    try:
+        conn.request("GET", "/health", headers={"Host": "localhost"})
+        r1 = conn.getresponse()
+        b1 = r1.read()
+        if r1.status != http.HTTPStatus.OK or b1 != b'{"status":"ok"}':
+            raise ScriptError(f"Python HTTPS /health failed: {r1.status} {b1!r}")
+
+        conn.request("POST", "/echo", body=b"pq-https-echo", headers={"Host": "localhost"})
+        r2 = conn.getresponse()
+        b2 = r2.read()
+        if r2.status != http.HTTPStatus.OK or b2 != b"pq-https-echo":
+            raise ScriptError(f"Python HTTPS /echo failed: {r2.status} {b2!r}")
+
+        # Verify IpPrefixTrie --allow-cidr 127.0.0.0/8 denies external X-Forwarded-For IP.
+        conn.request(
+            "GET",
+            "/health",
+            headers={"Host": "localhost", "X-Forwarded-For": "198.51.100.7"},
+        )
+        r3 = conn.getresponse()
+        _ = r3.read()
+        if r3.status != http.HTTPStatus.FORBIDDEN:
+            raise ScriptError(f"expected 403 from --allow-cidr LPM check, got {r3.status}")
+    finally:
+        conn.close()
+    print("  PASS: python-https -> rcore_http_server [PQ TLS 1.3 + HTTP/1.1 + IpPrefixTrie 403]")
+
+
+def _gate5b_go_http2(tools: Tools, work: Path, port: int, ca_pem: Path) -> None:
+    go_dir = work / "go_https"
+    go_dir.mkdir(exist_ok=True)
+    (go_dir / "go.mod").write_text("module rcore_https_check\n\ngo 1.24\n", encoding="utf-8")
+    (go_dir / "main.go").write_text(
+        """package main
+
+import (
+\t"bytes"
+\t"crypto/tls"
+\t"crypto/x509"
+\t"fmt"
+\t"io"
+\t"net/http"
+\t"os"
+)
+
+func must(err error) {
+\tif err != nil {
+\t\tfmt.Fprintln(os.Stderr, err)
+\t\tos.Exit(1)
+\t}
+}
+
+func main() {
+\taddr := os.Args[1]
+\tcaPEM, err := os.ReadFile(os.Args[2])
+\tmust(err)
+\tpool := x509.NewCertPool()
+\tif !pool.AppendCertsFromPEM(caPEM) {
+\t\tmust(fmt.Errorf("failed to parse CA PEM"))
+\t}
+\ttr := &http.Transport{
+\t\tForceAttemptHTTP2: true,
+\t\tTLSClientConfig: &tls.Config{
+\t\t\tMinVersion: tls.VersionTLS13,
+\t\t\tRootCAs:    pool,
+\t\t\tServerName: "localhost",
+\t\t\tNextProtos: []string{"h2", "http/1.1"},
+\t\t},
+\t}
+\tdefer tr.CloseIdleConnections()
+\tcli := &http.Client{Transport: tr}
+
+\tresp, err := cli.Get("https://" + addr + "/json")
+\tmust(err)
+\tbody, err := io.ReadAll(resp.Body)
+\tresp.Body.Close()
+\tmust(err)
+\tif resp.StatusCode != 200 || resp.Proto != "HTTP/2.0" {
+\t\tmust(fmt.Errorf("bad /json: %d %s %q", resp.StatusCode, resp.Proto, body))
+\t}
+\tif !bytes.Contains(body, []byte(`"protocol":"HTTP/2"`)) {
+\t\tmust(fmt.Errorf("unexpected /json body: %q", body))
+\t}
+
+\tpayload := bytes.Repeat([]byte("GO_PQ_H2_ECHO_"), 256)
+\turl := "https://" + addr + "/echo"
+\tresp2, err := cli.Post(url, "application/octet-stream", bytes.NewReader(payload))
+\tmust(err)
+\tbody2, err := io.ReadAll(resp2.Body)
+\tresp2.Body.Close()
+\tmust(err)
+\tif resp2.StatusCode != 200 || resp2.Proto != "HTTP/2.0" || !bytes.Equal(body2, payload) {
+\t\tmust(fmt.Errorf("bad /echo: %d %s len=%d", resp2.StatusCode, resp2.Proto, len(body2)))
+\t}
+\tcs := resp2.TLS
+\tif cs == nil || cs.CurveID != tls.X25519MLKEM768 {
+\t\tmust(fmt.Errorf("expected PQ X25519MLKEM768 curve, got %v", cs))
+\t}
+\tfmt.Printf("GO_HTTPS_OK proto=%s curve=%v\\n", resp2.Proto, cs.CurveID)
+}
+""",
+        encoding="utf-8",
+    )
+    go_env = dict(os.environ)
+    go_env["GOCACHE"] = str(work / "gocache")
+    go_res = subprocess.run(
+        [tools.go, "run", ".", f"127.0.0.1:{port}", str(ca_pem)],
+        cwd=go_dir,
+        env=go_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if go_res.returncode != 0 or "GO_HTTPS_OK" not in go_res.stdout:
+        msg = f"Go HTTPS/2 check failed (rc={go_res.returncode}):\n{go_res.stdout}\n{go_res.stderr}"
+        raise ScriptError(msg)
+    print(f"  PASS: go-http2 -> rcore_http_server [{go_res.stdout.strip()}]")
+
+
+def _gate5_live_https_server(tools: Tools, work: Path) -> None:
+    print(
+        "[Gate 5] Live PQ-first HTTPS (`rcore_http_server --tls`) interop vs Go HTTP/2 & Python..."
+    )
+    ca_pem = work / "rcore_http_ca.pem"
+    srv = subprocess.Popen(
+        [
+            str(tools.http_server),
+            "--tls",
+            "--port",
+            "0",
+            "--shards",
+            "1",
+            "--ca-out",
+            str(ca_pem),
+            "--allow-cidr",
+            "127.0.0.0/8",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        if srv.stdout is None:
+            raise ScriptError("rcore_http_server stdout pipe unavailable")
+        line = srv.stdout.readline().strip()
+        prefix = "rcore_http_server listening on https://127.0.0.1:"
+        if not line.startswith(prefix):
+            err = srv.stderr.read() if srv.stderr else ""
+            raise ScriptError(f"rcore_http_server failed to start: stdout={line!r} stderr={err!r}")
+        port = int(line.removeprefix(prefix))
+
+        _gate5a_python_https(port, ca_pem)
+        _gate5b_go_http2(tools, work, port, ca_pem)
+
+        srv.send_signal(signal.SIGTERM)
+        _, srv_err = srv.communicate(timeout=10)
+        if srv.returncode != 0:
+            msg = f"rcore_http_server failed graceful SIGTERM (rc={srv.returncode}):\n{srv_err}"
+            raise ScriptError(msg)
+        print("  PASS: rcore_http_server graceful SIGTERM drain (rc=0)")
+    finally:
+        if srv.poll() is None:
+            srv.kill()
+            srv.wait()
+
+
 def main() -> int:
     tools = Tools(
         openssl=require_tool("openssl"),
         go=require_tool("go"),
         valgrind=require_tool("valgrind"),
         interop=_build_interop_bin(),
+        http_server=_build_http_server_bin(),
     )
     with tempfile.TemporaryDirectory(prefix="rcore_tls_interop_") as tmp:
         work = Path(tmp)
@@ -1075,8 +1274,9 @@ def main() -> int:
         _gate2_go(tools, work)
         _gate3_python_ssl(tools, work)
         _gate4_ctgrind(tools)
+        _gate5_live_https_server(tools, work)
 
-    print("verify_tls ok (all 4 gates passed)")
+    print("verify_tls ok (all 5 gates passed)")
     return 0
 
 

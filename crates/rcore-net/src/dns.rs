@@ -150,17 +150,19 @@ impl DnsName {
 
     /// Returns a lowercased canonical copy suitable for deterministic cache keys.
     #[must_use]
+    #[inline]
     pub fn to_ascii_lowercase(&self) -> Self {
-        let mut buf = [0u8; MAX_DNS_TEXT_NAME_LEN];
         let src = self.text.as_bytes();
-        let len = src.len();
-        for (dst, &b) in buf.iter_mut().zip(src.iter()) {
-            *dst = b.to_ascii_lowercase();
+        if !src.iter().any(u8::is_ascii_uppercase) {
+            return *self;
+        }
+        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); MAX_DNS_TEXT_NAME_LEN];
+        let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+        for &b in src {
+            let _ = bb.put_u8(b.to_ascii_lowercase());
         }
         let mut out = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
-        if let Some(sub) = buf.get(..len)
-            && let Ok(s) = core::str::from_utf8(sub)
-        {
+        if let Ok(s) = core::str::from_utf8(bb.as_bytes()) {
             let _ = out.try_push_str(s);
         }
         Self { text: out }
@@ -185,19 +187,38 @@ impl DnsName {
 
     /// Encodes this domain name in uncompressed RFC 1035 label format into `out`.
     pub fn encode_wire(&self, out: &mut ByteBuf<'_>) -> Result<(), DnsWireError> {
+        let need = self.wire_len();
+        if out.remaining() < need {
+            return Err(DnsWireError::BufferTooSmall);
+        }
         let start = out.len();
-        if !self.text.is_empty() {
-            for label in self.text.as_str().split('.') {
-                let len = label.len();
-                invariant!(len > 0 && len <= MAX_DNS_LABEL_LEN);
-                #[allow(clippy::cast_possible_truncation)]
-                out.put_u8(len as u8)
-                    .map_err(|_| DnsWireError::BufferTooSmall)?;
-                put_bytes(out, label.as_bytes())?;
+        let bytes = self.text.as_bytes();
+        if !bytes.is_empty() {
+            let mut label_start = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'.' {
+                    let len = i - label_start;
+                    invariant!(len > 0 && len <= MAX_DNS_LABEL_LEN);
+                    #[allow(clippy::cast_possible_truncation)]
+                    out.put_u8(len as u8)
+                        .map_err(|_| DnsWireError::BufferTooSmall)?;
+                    if let Some(lbl) = bytes.get(label_start..i) {
+                        put_bytes(out, lbl)?;
+                    }
+                    label_start = i + 1;
+                }
+            }
+            let len = bytes.len() - label_start;
+            invariant!(len > 0 && len <= MAX_DNS_LABEL_LEN);
+            #[allow(clippy::cast_possible_truncation)]
+            out.put_u8(len as u8)
+                .map_err(|_| DnsWireError::BufferTooSmall)?;
+            if let Some(lbl) = bytes.get(label_start..) {
+                put_bytes(out, lbl)?;
             }
         }
         out.put_u8(0).map_err(|_| DnsWireError::BufferTooSmall)?;
-        invariant!(out.len().saturating_sub(start) == self.wire_len());
+        invariant!(out.len().saturating_sub(start) == need);
         Ok(())
     }
 
@@ -209,7 +230,8 @@ impl DnsName {
         if offset >= packet.len() {
             return Err(DnsWireError::Truncated);
         }
-        let mut text = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
+        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); MAX_DNS_TEXT_NAME_LEN];
+        let mut assembled = ByteBuf::from_uninit_slice(&mut raw);
         let mut cur = offset;
         let mut end_offset = 0usize;
         let mut jumped = false;
@@ -229,6 +251,11 @@ impl DnsName {
                         if total_wire > MAX_DNS_WIRE_NAME_LEN {
                             return Err(DnsWireError::NameTooLong);
                         }
+                        let mut text = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
+                        let s = core::str::from_utf8(assembled.as_bytes())
+                            .map_err(|_| DnsWireError::InvalidNameChar)?;
+                        text.try_push_str(s)
+                            .map_err(|_| DnsWireError::NameTooLong)?;
                         let next_off = if jumped { end_offset } else { cur + 1 };
                         return Ok((Self { text }, next_off));
                     }
@@ -243,18 +270,18 @@ impl DnsName {
                     let label_bytes = packet
                         .get(label_start..label_end)
                         .ok_or(DnsWireError::Truncated)?;
+                    if !assembled.is_empty() {
+                        assembled
+                            .put_u8(b'.')
+                            .map_err(|_| DnsWireError::NameTooLong)?;
+                    }
                     for &b in label_bytes {
                         if b <= 0x20 || b >= 0x7F || b == b'.' {
                             return Err(DnsWireError::InvalidNameChar);
                         }
                     }
-                    let label_str = core::str::from_utf8(label_bytes)
-                        .map_err(|_| DnsWireError::InvalidNameChar)?;
-                    if !text.is_empty() {
-                        text.try_push_str(".")
-                            .map_err(|_| DnsWireError::NameTooLong)?;
-                    }
-                    text.try_push_str(label_str)
+                    let _ = assembled
+                        .put_slice(label_bytes)
                         .map_err(|_| DnsWireError::NameTooLong)?;
                     cur = label_end;
                 }

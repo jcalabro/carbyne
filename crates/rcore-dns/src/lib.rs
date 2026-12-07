@@ -24,7 +24,7 @@ pub mod cache;
 pub mod resolver;
 pub mod server;
 
-pub use cache::{CachedOutcome, DnsCache, DnsCacheKey, MAX_CACHED_IPS};
+pub use cache::{CachedOutcome, DnsCache, DnsCacheHit, DnsCacheKey, MAX_CACHED_IPS};
 pub use resolver::{
     ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsSocketFactory, DnsStats, DnsStatsSnapshot,
     MAX_CNAME_DEPTH, OsSocketFactory, PreopenedTcpPool, ResolverConfig,

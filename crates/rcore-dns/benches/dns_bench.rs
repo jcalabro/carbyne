@@ -69,8 +69,13 @@ fn main(args: ProcessArgs) -> i32 {
 
     let s0 = now_ns();
     let mut hits = 0u64;
+    let mut out_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
     for _ in 0..cache_iters {
-        if cache.get(black_box(&host), DnsRecordType::A, t0).is_some() {
+        out_ips.clear();
+        if cache
+            .lookup_into(black_box(&host), DnsRecordType::A, t0, &mut out_ips)
+            .is_some()
+        {
             hits = hits.wrapping_add(1);
         }
     }
