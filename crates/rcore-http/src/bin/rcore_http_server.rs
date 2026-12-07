@@ -30,8 +30,8 @@ use rcore_crypto::Ed25519SigningKey;
 use rcore_encoding::base64;
 use rcore_encoding::json::JsonWriter;
 use rcore_http::{
-    HttpServer, RadixRouter, Request, ResponseBuilder, RouteParams, ServerConfig, StatusCode,
-    WellKnownHeader,
+    HttpServer, HttpTransport, RadixRouter, Request, ResponseBuilder, RouteParams, ServerConfig,
+    StatusCode, WellKnownHeader, WsCloseCode, WsLimits, WsMessageKind,
 };
 use rcore_io::{IoPoolConfig, bind_tcp_listener};
 use rcore_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -39,11 +39,12 @@ use rcore_rand::{Rng, Seed};
 use rcore_runtime::ops::{Counter, OpenMetricsWriter};
 use rcore_runtime::signal::{Signal, SignalCap, SignalSet};
 use rcore_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
-use rcore_sys::sys::{close_fd, openat2_raw, write_all};
+use rcore_sys::sys::{close_fd, openat2_raw, read_fd, write_all};
 use rcore_sys::{Errno, ProcessArgs};
-use rcore_time::{Clock, OsClock, UnixTimestamp};
+use rcore_time::{Clock, Duration, OsClock, UnixTimestamp};
 use rcore_tls::{
-    CertBuilderParams, ServerConfig as TlsServerConfig, TlsIdentity, TlsSigningKey, build_cert_der,
+    ArenaTlsExt, CertBuilderParams, ServerConfig as TlsServerConfig, TlsIdentity, TlsSigningKey,
+    TlsStream, build_cert_der, parse_cert_chain_pem_in, parse_private_key_pem,
 };
 
 rcore_sys::entry!(main);
@@ -53,6 +54,7 @@ static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static CIDR_DENIED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 const AT_FDCWD: i32 = -100;
+const O_RDONLY: u64 = 0;
 const O_WRONLY_CREAT_TRUNC: u64 = 1 | 0o100 | 0o1000;
 
 const FLAG_PORT: u16 = 1;
@@ -61,6 +63,9 @@ const FLAG_TLS: u16 = 3;
 const FLAG_CA_OUT: u16 = 4;
 const FLAG_ALLOW_CIDR: u16 = 5;
 const FLAG_HELP: u16 = 6;
+const FLAG_CERT: u16 = 7;
+const FLAG_KEY: u16 = 8;
+const FLAG_WS: u16 = 9;
 
 const FLAGS: &[FlagSpec] = &[
     FlagSpec::option(
@@ -84,11 +89,31 @@ const FLAGS: &[FlagSpec] = &[
         "Enable PQ-first TLS 1.3 (X25519MLKEM768) + ALPN h2/http/1.1",
     ),
     FlagSpec::option(
+        FLAG_CERT,
+        None,
+        "cert",
+        "PEM",
+        "Load server certificate chain PEM (with --tls and --key)",
+    ),
+    FlagSpec::option(
+        FLAG_KEY,
+        None,
+        "key",
+        "PEM",
+        "Load PKCS#8 private key PEM (Ed25519 or ML-DSA-44/65/87)",
+    ),
+    FlagSpec::option(
         FLAG_CA_OUT,
         None,
         "ca-out",
         "PATH",
         "Write generated ephemeral root CA PEM to PATH (with --tls)",
+    ),
+    FlagSpec::switch(
+        FLAG_WS,
+        None,
+        "ws",
+        "Serve RFC 6455 WebSocket echo (ws://, or PQ wss:// with --tls)",
     ),
     FlagSpec::option(
         FLAG_ALLOW_CIDR,
@@ -181,6 +206,9 @@ struct CliOpts<'a> {
     port: u16,
     max_shards: u16,
     tls: bool,
+    ws: bool,
+    cert_path: Option<&'a [u8]>,
+    key_path: Option<&'a [u8]>,
     ca_out: Option<&'a [u8]>,
     allow_cidr: Option<&'a str>,
     show_help: bool,
@@ -191,6 +219,9 @@ fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
         port: 8080,
         max_shards: 4,
         tls: false,
+        ws: false,
+        cert_path: None,
+        key_path: None,
         ca_out: None,
         allow_cidr: None,
         show_help: false,
@@ -215,6 +246,9 @@ fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
                     opts.max_shards = v;
                 }
                 FLAG_TLS => opts.tls = true,
+                FLAG_WS => opts.ws = true,
+                FLAG_CERT => opts.cert_path = value,
+                FLAG_KEY => opts.key_path = value,
                 FLAG_CA_OUT => opts.ca_out = value,
                 FLAG_ALLOW_CIDR => {
                     let Some(s) = value.and_then(parse_utf8) else {
@@ -254,6 +288,34 @@ fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
         }
     }
     Ok(opts)
+}
+
+fn read_file_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, ()> {
+    let mut cbuf = [0u8; 512];
+    if path.len() >= cbuf.len() {
+        return Err(());
+    }
+    if let Some(dst) = cbuf.get_mut(..path.len()) {
+        dst.copy_from_slice(path);
+    }
+    let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
+    let fd = openat2_raw(AT_FDCWD, cstr, O_RDONLY, 0, 0).map_err(|_| ())?;
+    let mut total = 0usize;
+    while total < out.len() {
+        let Some(dst) = out.get_mut(total..) else {
+            break;
+        };
+        match read_fd(fd, dst) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => {
+                let _ = close_fd(fd);
+                return Err(());
+            }
+        }
+    }
+    let _ = close_fd(fd);
+    Ok(total)
 }
 
 fn write_pem_cert(path: &[u8], der: &[u8]) -> Result<(), ()> {
@@ -398,12 +460,12 @@ fn main(args: ProcessArgs) -> i32 {
         Err(code) => return code,
     };
     if opts.show_help {
-        let mut hraw = [MaybeUninit::<u8>::uninit(); 1024];
+        let mut hraw = [MaybeUninit::<u8>::uninit(); 1536];
         let mut hbb = ByteBuf::from_uninit_slice(&mut hraw);
         let _ = format_help(
             b"rcore_http_server",
-            "Multi-shard HTTP/1.1, HTTP/2, and PQ-first TLS 1.3 server",
-            "[--port PORT] [--shards N] [--tls] [--ca-out PATH] [--allow-cidr CIDR]",
+            "Multi-shard HTTP/1.1, HTTP/2, WebSocket, and PQ-first TLS 1.3 server",
+            "[--port PORT] [--shards N] [--tls] [--cert PEM --key PEM] [--ca-out PATH] [--ws] [--allow-cidr CIDR]",
             FLAGS,
             &mut hbb,
         );
@@ -412,7 +474,40 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     let clock = OsClock::from_args(args);
-    let ephemeral_certs = if opts.tls {
+    let cert_path_opt = opts.cert_path;
+    let key_path_opt = opts.key_path;
+    if cert_path_opt.is_some() != key_path_opt.is_some() {
+        let _ = rcore_sys::write_stderr_all(b"--cert and --key must be provided together\n");
+        return 2;
+    }
+
+    // Validate external PEM files up front if provided.
+    if let (Some(cp), Some(kp)) = (cert_path_opt, key_path_opt) {
+        let mut cbuf = [0u8; 16_384];
+        let mut kbuf = [0u8; 16_384];
+        let Ok(clen) = read_file_bytes(cp, &mut cbuf) else {
+            let _ = rcore_sys::write_stderr_all(b"failed to read --cert PEM file\n");
+            return 2;
+        };
+        let Ok(klen) = read_file_bytes(kp, &mut kbuf) else {
+            let _ = rcore_sys::write_stderr_all(b"failed to read --key PEM file\n");
+            return 2;
+        };
+        if parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[])).is_err() {
+            let _ = rcore_sys::write_stderr_all(b"invalid --key PKCS#8 PEM\n");
+            return 2;
+        }
+        let Ok(mut tmp_map) = MemoryMap::new(64 * 1024, &args) else {
+            return 1;
+        };
+        let mut tmp_arena = tmp_map.arena();
+        if parse_cert_chain_pem_in(&mut tmp_arena, cbuf.get(..clen).unwrap_or(&[])).is_err() {
+            let _ = rcore_sys::write_stderr_all(b"invalid --cert PEM chain\n");
+            return 2;
+        }
+    }
+
+    let ephemeral_certs = if opts.tls && cert_path_opt.is_none() {
         let Ok(certs) = generate_ephemeral_certs(clock.unix_now()) else {
             let _ = rcore_sys::write_stderr_all(b"failed to generate ephemeral TLS certs\n");
             return 1;
@@ -457,7 +552,8 @@ fn main(args: ProcessArgs) -> i32 {
     };
     let mut out_arena = out_map.arena();
     let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opts.port));
-    let use_tls = opts.tls;
+    let use_tls = opts.tls || cert_path_opt.is_some();
+    let ws_mode = opts.ws;
 
     let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, clock, cfg, move |shard| {
         let Some(io_pool) = shard.io_pool() else {
@@ -467,11 +563,13 @@ fn main(args: ProcessArgs) -> i32 {
         if shard.shard_id().as_u16() == 0 {
             let mut msg_raw = [const { MaybeUninit::<u8>::uninit() }; 112];
             let mut msg = ByteBuf::from_uninit_slice(&mut msg_raw);
-            let _ = msg.put_slice(if use_tls {
-                b"rcore_http_server listening on https://127.0.0.1:"
-            } else {
-                b"rcore_http_server listening on http://127.0.0.1:"
-            });
+            let scheme: &[u8] = match (ws_mode, use_tls) {
+                (true, true) => b"rcore_http_server listening on wss://127.0.0.1:",
+                (true, false) => b"rcore_http_server listening on ws://127.0.0.1:",
+                (false, true) => b"rcore_http_server listening on https://127.0.0.1:",
+                (false, false) => b"rcore_http_server listening on http://127.0.0.1:",
+            };
+            let _ = msg.put_slice(scheme);
             let mut p_str = InlineStr::<8>::new();
             let _ = core::fmt::Write::write_fmt(&mut p_str, format_args!("{}", bound.port()));
             let _ = msg.put_slice(p_str.as_bytes());
@@ -509,6 +607,61 @@ fn main(args: ProcessArgs) -> i32 {
             None
         };
 
+        // Build optional shard-local `TlsServerConfig` from either `--cert`/`--key` PEMs or ephemeral certs.
+        let tls_cfg_opt: Option<&_> = if use_tls {
+            let srv_id: &_ = if let (Some(cp), Some(kp)) = (cert_path_opt, key_path_opt) {
+                let mut cbuf = [0u8; 16_384];
+                let mut kbuf = [0u8; 16_384];
+                let clen = read_file_bytes(cp, &mut cbuf).map_err(|()| Errno::EIO)?;
+                let klen = read_file_bytes(kp, &mut kbuf).map_err(|()| Errno::EIO)?;
+                let chain =
+                    parse_cert_chain_pem_in(shard.arena_mut(), cbuf.get(..clen).unwrap_or(&[]))
+                        .map_err(|_| Errno::EIO)?;
+                let sk = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[]))
+                    .map_err(|_| Errno::EIO)?;
+                let sk_ref: &_ = shard.arena_mut().alloc_val(sk).map_err(|_| Errno::ENOMEM)?;
+                shard
+                    .arena_mut()
+                    .alloc_val(TlsIdentity::new(chain, sk_ref).map_err(|_| Errno::EIO)?)
+                    .map_err(|_| Errno::ENOMEM)?
+            } else if let Some(certs) = ephemeral_certs {
+                let leaf_slice = shard
+                    .arena_mut()
+                    .alloc_copied(certs.leaf_len, 0u8)
+                    .map_err(|_| Errno::ENOMEM)?;
+                if let Some(src) = certs.leaf_der.get(..certs.leaf_len) {
+                    leaf_slice.copy_from_slice(src);
+                }
+                let leaf_key_ref: &_ = shard
+                    .arena_mut()
+                    .alloc_val(TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(
+                        &certs.leaf_seed,
+                    )))
+                    .map_err(|_| Errno::ENOMEM)?;
+                shard
+                    .arena_mut()
+                    .alloc_val(
+                        TlsIdentity::new(&[leaf_slice], leaf_key_ref).map_err(|_| Errno::EIO)?,
+                    )
+                    .map_err(|_| Errno::ENOMEM)?
+            } else {
+                return Err(Errno::EINVAL);
+            };
+            let alpn: &[&str] = if ws_mode {
+                &["http/1.1"]
+            } else {
+                &["h2", "http/1.1"]
+            };
+            Some(
+                shard
+                    .arena_mut()
+                    .alloc_val(TlsServerConfig::new(srv_id).with_alpn(alpn))
+                    .map_err(|_| Errno::ENOMEM)?,
+            )
+        } else {
+            None
+        };
+
         let ctx = shard.reactor().ctx();
 
         // Watch SIGINT / SIGTERM on shard 0 via signalfd for graceful drain across all shards.
@@ -528,28 +681,107 @@ fn main(args: ProcessArgs) -> i32 {
             });
         }
 
-        if let Some(certs) = ephemeral_certs {
-            let leaf_slice = shard
+        if ws_mode {
+            let ws_tls_pool: &_ = shard
                 .arena_mut()
-                .alloc_copied(certs.leaf_len, 0u8)
+                .carve_tls_pool(32)
+                .and_then(|p| shard.arena_mut().alloc_val(p))
                 .map_err(|_| Errno::ENOMEM)?;
-            if let Some(src) = certs.leaf_der.get(..certs.leaf_len) {
-                leaf_slice.copy_from_slice(src);
-            }
-            let leaf_key_ref: &_ = shard
+            let ws_buf_backing = shard
                 .arena_mut()
-                .alloc_val(TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(
-                    &certs.leaf_seed,
-                )))
+                .alloc_uninit::<u8>(64 * 1024)
                 .map_err(|_| Errno::ENOMEM)?;
-            let srv_id: &_ = shard
-                .arena_mut()
-                .alloc_val(TlsIdentity::new(&[leaf_slice], leaf_key_ref).map_err(|_| Errno::EIO)?)
-                .map_err(|_| Errno::ENOMEM)?;
-            let tls_cfg: &_ = shard
-                .arena_mut()
-                .alloc_val(TlsServerConfig::new(srv_id).with_alpn(&["h2", "http/1.1"]))
-                .map_err(|_| Errno::ENOMEM)?;
+            let seed = 0x5753_0000 ^ u64::from(shard.shard_id().as_u16());
+            let _ = shard.spawn(async move {
+                let mut rng = Rng::from_seed(Seed::from_u64(seed));
+                let mut msg_buf = ByteBuf::from_uninit_slice(ws_buf_backing);
+                loop {
+                    if SHUTDOWN.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let accept_dl = ctx.deadline_in(Duration::from_millis_saturating(50));
+                    let Ok(conn) = ctx.accept(&listener, Some(accept_dl)).await else {
+                        continue;
+                    };
+                    let io_dl = ctx.deadline_in(Duration::from_secs_saturating(10));
+                    let mut tls_lease = if tls_cfg_opt.is_some() {
+                        ws_tls_pool.acquire_one(rcore_tls::TlsConn::new_client_unstarted())
+                    } else {
+                        None
+                    };
+                    let transport =
+                        if let (Some(tcfg), Some(lease)) = (tls_cfg_opt, tls_lease.as_mut()) {
+                            match TlsStream::accept(
+                                ctx,
+                                io_pool,
+                                conn,
+                                lease,
+                                tcfg,
+                                clock_ref.unix_now(),
+                                &mut rng,
+                                Some(io_dl),
+                            )
+                            .await
+                            {
+                                Ok(ts) => HttpTransport::Tls(ts),
+                                Err(_) => continue,
+                            }
+                        } else {
+                            HttpTransport::Plain(conn)
+                        };
+                    let Ok((_path, mut ws)) = server
+                        .accept_websocket(ctx, transport, None, WsLimits::STANDARD)
+                        .await
+                    else {
+                        continue;
+                    };
+                    loop {
+                        msg_buf.clear();
+                        let dl = ctx.deadline_in(Duration::from_secs_saturating(10));
+                        match ws
+                            .recv_message(ctx, io_pool, &mut msg_buf, &mut rng, Some(dl))
+                            .await
+                        {
+                            Ok((WsMessageKind::Text, n)) => {
+                                if let Ok(s) =
+                                    core::str::from_utf8(msg_buf.as_bytes().get(..n).unwrap_or(&[]))
+                                {
+                                    let _ = ws.send_text(ctx, io_pool, s, &mut rng, Some(dl)).await;
+                                }
+                            }
+                            Ok((WsMessageKind::Binary, n)) => {
+                                let _ = ws
+                                    .send_binary(
+                                        ctx,
+                                        io_pool,
+                                        msg_buf.as_bytes().get(..n).unwrap_or(&[]),
+                                        &mut rng,
+                                        Some(dl),
+                                    )
+                                    .await;
+                            }
+                            Ok((WsMessageKind::Close(_), _)) => {
+                                let _ = ws
+                                    .send_close(
+                                        ctx,
+                                        io_pool,
+                                        WsCloseCode::Normal,
+                                        "",
+                                        &mut rng,
+                                        Some(dl),
+                                    )
+                                    .await;
+                                break;
+                            }
+                            Ok((WsMessageKind::Ping | WsMessageKind::Pong, _)) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    ws.close(ctx, io_pool, Some(io_dl)).await;
+                }
+                let _ = ctx.close_raw(listener.into_raw(), None).await;
+            });
+        } else if let Some(tls_cfg) = tls_cfg_opt {
             let seed = 0x544C_535F_0000 ^ u64::from(shard.shard_id().as_u16());
             let _ = shard.spawn(async move {
                 server

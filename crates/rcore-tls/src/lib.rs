@@ -40,8 +40,8 @@ pub use crate::wire::{
 };
 pub use crate::x509::{
     CertBuilderParams, CertPublicKey, MAX_CHAIN_DEPTH, ParsedCert, ServerName, TlsSigningKey,
-    TrustStore, VerifyPurpose, X509Error, build_cert_der, parse_cert_der, parse_pem_block,
-    verify_cert_chain,
+    TrustStore, VerifyPurpose, X509Error, build_cert_der, parse_cert_chain_pem_in, parse_cert_der,
+    parse_pem_block, parse_pkcs8_private_key_der, parse_private_key_pem, verify_cert_chain,
 };
 
 /// Arena extension trait for carving pre-allocated [`TlsConn`] instances and pools.

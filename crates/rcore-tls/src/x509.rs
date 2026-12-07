@@ -1,8 +1,10 @@
 //! Strict RFC 5280 / 6125 / 9525 / 9881 X.509 v3 DER parser, chain verifier, PEM decoder,
 //! and deterministic DER certificate builder (Ed25519 + ML-DSA-44/65/87).
 
+use core::ffi::CStr;
 use core::mem::MaybeUninit;
 
+use rcore_alloc::Arena;
 use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_collections::InlineVec;
 use rcore_crypto::Digest as _;
@@ -1095,10 +1097,21 @@ fn ip_in_constraint(ip: &[u8], constraint: &[u8]) -> bool {
     false
 }
 
+/// Backing storage for [`TrustStore`]: small inline store (up to 16 roots) or arena-backed slice.
+///
+/// Covariant over `'a` and zero-`Drop` so `ClientConfig<'a>`/`ServerConfig<'a>` never hit dropck
+/// or lifetime invariance.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+enum TrustRoots<'a> {
+    Inline(InlineVec<&'a [u8], 16>),
+    Arena(&'a [&'a [u8]]),
+}
+
 /// Collection of trusted root CA DER certificates (zero heap allocation).
 #[derive(Debug, Clone)]
 pub struct TrustStore<'a> {
-    roots: InlineVec<&'a [u8], 16>,
+    roots: TrustRoots<'a>,
 }
 
 impl Default for TrustStore<'_> {
@@ -1108,34 +1121,153 @@ impl Default for TrustStore<'_> {
 }
 
 impl<'a> TrustStore<'a> {
+    /// Creates an inline trust store holding up to 16 root CA DER certificates.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            roots: InlineVec::new(),
+            roots: TrustRoots::Inline(InlineVec::new()),
         }
     }
 
+    /// Creates a trust store referencing an already-validated arena-backed slice of root DERs.
+    pub fn from_der_slice(roots: &'a [&'a [u8]]) -> Result<Self, X509Error> {
+        for &der in roots {
+            let _ = parse_cert_der(der)?;
+        }
+        Ok(Self {
+            roots: TrustRoots::Arena(roots),
+        })
+    }
+
+    /// Adds a single DER-encoded root CA certificate after strict X.509 parsing validation.
     pub fn add_der(&mut self, cert_der: &'a [u8]) -> Result<(), X509Error> {
         let _ = parse_cert_der(cert_der)?;
-        self.roots
-            .try_push(cert_der)
-            .map(|_| ())
-            .map_err(|_| X509Error::BufferTooSmall)
+        match &mut self.roots {
+            TrustRoots::Inline(v) => v
+                .try_push(cert_der)
+                .map(|_| ())
+                .map_err(|_| X509Error::BufferTooSmall),
+            TrustRoots::Arena(_) => Err(X509Error::BufferTooSmall),
+        }
+    }
+
+    /// Parses every `-----BEGIN CERTIFICATE-----` block in `pem` into an arena-backed [`TrustStore`].
+    ///
+    /// Legacy certificates with unsupported signature/key algorithms (e.g. DSA/MD5) in system bundles
+    /// are skipped; returns `Err(X509Error::PemFormat)` if zero valid roots are found.
+    pub fn from_pem_bundle_in(
+        arena: &mut Arena<'a>,
+        mut pem: &[u8],
+        max_roots: usize,
+    ) -> Result<Self, X509Error> {
+        let slots = arena
+            .alloc_copied(max_roots, &[][..])
+            .map_err(|_| X509Error::BufferTooSmall)?;
+        let mut added = 0usize;
+        let mut der_raw = [MaybeUninit::<u8>::uninit(); 12_288];
+        loop {
+            let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+            let Ok((n, rest)) = parse_pem_block(pem, "CERTIFICATE", &mut bb) else {
+                break;
+            };
+            pem = rest;
+            let bytes = bb.as_bytes().get(..n).unwrap_or(&[]);
+            if parse_cert_der(bytes).is_err() {
+                continue;
+            }
+            let Some(slot) = slots.get_mut(added) else {
+                break;
+            };
+            let stored = arena
+                .alloc_copied(n, 0u8)
+                .map_err(|_| X509Error::BufferTooSmall)?;
+            stored.copy_from_slice(bytes);
+            *slot = stored;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(X509Error::PemFormat);
+        }
+        let frozen: &'a [&'a [u8]] = slots.get(..added).unwrap_or(&[]);
+        Ok(Self {
+            roots: TrustRoots::Arena(frozen),
+        })
+    }
+
+    /// Loads a PEM CA bundle file at `path` into an arena-backed [`TrustStore`] (up to `max_roots`).
+    ///
+    /// `file_scratch` is a caller-provided buffer (e.g. 512 KiB from an arena or `MemoryMap`) used
+    /// to read the raw PEM file with zero hidden heap allocation.
+    pub fn load_pem_file_in(
+        arena: &mut Arena<'a>,
+        path: &CStr,
+        max_roots: usize,
+        file_scratch: &mut [u8],
+    ) -> Result<Self, X509Error> {
+        const AT_FDCWD: i32 = -100;
+        const O_RDONLY: u64 = 0;
+        let fd = rcore_sys::sys::openat2_raw(AT_FDCWD, path, O_RDONLY, 0, 0)
+            .map_err(|_| X509Error::PemFormat)?;
+        let mut total = 0usize;
+        while total < file_scratch.len() {
+            let Some(dst) = file_scratch.get_mut(total..) else {
+                break;
+            };
+            match rcore_sys::sys::read_fd(fd, dst) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => {
+                    let _ = rcore_sys::sys::close_fd(fd);
+                    return Err(X509Error::PemFormat);
+                }
+            }
+        }
+        let _ = rcore_sys::sys::close_fd(fd);
+        let pem = file_scratch.get(..total).unwrap_or(&[]);
+        Self::from_pem_bundle_in(arena, pem, max_roots)
+    }
+
+    /// Loads standard Linux system root CA certificates into an arena-backed [`TrustStore`].
+    ///
+    /// Probes `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+    /// `/etc/ssl/ca-bundle.pem`, and `/etc/ssl/cert.pem` using `file_scratch` (recommend >= 512 KiB).
+    pub fn load_system_roots_in(
+        arena: &mut Arena<'a>,
+        file_scratch: &mut [u8],
+    ) -> Result<Self, X509Error> {
+        const SYSTEM_CA_PATHS: &[&CStr] = &[
+            c"/etc/ssl/certs/ca-certificates.crt",
+            c"/etc/pki/tls/certs/ca-bundle.crt",
+            c"/etc/ssl/ca-bundle.pem",
+            c"/etc/ssl/cert.pem",
+        ];
+        for &path in SYSTEM_CA_PATHS {
+            if let Ok(store) = Self::load_pem_file_in(arena, path, 256, file_scratch) {
+                return Ok(store);
+            }
+        }
+        Err(X509Error::PemFormat)
     }
 
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.roots.len()
+        match &self.roots {
+            TrustRoots::Inline(v) => v.len(),
+            TrustRoots::Arena(s) => s.len(),
+        }
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.roots.is_empty()
+        self.len() == 0
     }
 
     #[must_use]
     pub const fn roots(&self) -> &[&'a [u8]] {
-        self.roots.as_slice()
+        match &self.roots {
+            TrustRoots::Inline(v) => v.as_slice(),
+            TrustRoots::Arena(s) => s,
+        }
     }
 }
 
@@ -1360,6 +1492,139 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Decodes a PEM certificate chain (`1..=MAX_CHAIN_DEPTH` `-----BEGIN CERTIFICATE-----` blocks)
+/// into `arena`, validating every certificate's ASN.1 DER structure.
+pub fn parse_cert_chain_pem_in<'a>(
+    arena: &mut Arena<'a>,
+    mut pem: &[u8],
+) -> Result<&'a [&'a [u8]], X509Error> {
+    let mut slices: InlineVec<&'a [u8], MAX_CHAIN_DEPTH> = InlineVec::new();
+    let mut der_raw = [MaybeUninit::<u8>::uninit(); 12_288];
+    loop {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let Ok((n, rest)) = parse_pem_block(pem, "CERTIFICATE", &mut bb) else {
+            break;
+        };
+        pem = rest;
+        let bytes = bb.as_bytes().get(..n).unwrap_or(&[]);
+        let _ = parse_cert_der(bytes)?;
+        let stored = arena
+            .alloc_copied(n, 0u8)
+            .map_err(|_| X509Error::BufferTooSmall)?;
+        stored.copy_from_slice(bytes);
+        let _ = slices
+            .try_push(stored)
+            .map_err(|_| X509Error::ChainTooLong)?;
+    }
+    if slices.is_empty() {
+        return Err(X509Error::PemFormat);
+    }
+    let out = arena
+        .alloc_copied(slices.len(), &[][..])
+        .map_err(|_| X509Error::BufferTooSmall)?;
+    out.copy_from_slice(slices.as_slice());
+    Ok(out)
+}
+
+/// Parses an RFC 5958 PKCS#8 `PrivateKeyInfo` DER for Ed25519 (RFC 8410) or ML-DSA-44/65/87 (RFC 9881).
+pub fn parse_pkcs8_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Error> {
+    let mut outer = DerReader::new(der);
+    let (alg_oid, priv_octet) = outer.read_sequence(|seq| {
+        let (ver_tag, ver_bytes) = seq.read_tlv()?;
+        if ver_tag != tag::INTEGER || (ver_bytes != [0] && ver_bytes != [1]) {
+            return Err(DerError::UnexpectedTag {
+                expected: tag::INTEGER,
+                actual: ver_tag,
+            });
+        }
+        let alg_oid = seq.read_sequence(DerReader::read_oid)?;
+        let priv_octet = seq.read_octet_string()?;
+        Ok((alg_oid, priv_octet))
+    })?;
+    if !outer.is_empty() {
+        return Err(X509Error::Der(DerError::TrailingBytes));
+    }
+
+    if alg_oid == oid::ED25519 {
+        // RFC 8410 §7: CurvePrivateKey ::= OCTET STRING (32-byte seed) wrapped in privateKey OCTET STRING.
+        let mut kr = DerReader::new(priv_octet);
+        let seed_bytes = kr.read_octet_string()?;
+        if !kr.is_empty() || seed_bytes.len() != 32 {
+            return Err(X509Error::InvalidPublicKey);
+        }
+        let Some(seed) = seed_bytes.first_chunk::<32>() else {
+            return Err(X509Error::InvalidPublicKey);
+        };
+        return Ok(TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(seed)));
+    }
+
+    if alg_oid == oid::ML_DSA_44 || alg_oid == oid::ML_DSA_65 || alg_oid == oid::ML_DSA_87 {
+        let seed_opt = extract_mldsa_seed_from_pkcs8(priv_octet);
+        if alg_oid == oid::ML_DSA_44 {
+            if let Some(seed) = seed_opt {
+                return Ok(TlsSigningKey::MlDsa44(
+                    MlDsa44SigningKey::from_seed(&seed).0,
+                ));
+            }
+            let sk = MlDsa44SigningKey::from_bytes(priv_octet)
+                .map_err(|_| X509Error::InvalidPublicKey)?;
+            return Ok(TlsSigningKey::MlDsa44(sk));
+        }
+        if alg_oid == oid::ML_DSA_65 {
+            if let Some(seed) = seed_opt {
+                return Ok(TlsSigningKey::MlDsa65(
+                    MlDsa65SigningKey::from_seed(&seed).0,
+                ));
+            }
+            let sk = MlDsa65SigningKey::from_bytes(priv_octet)
+                .map_err(|_| X509Error::InvalidPublicKey)?;
+            return Ok(TlsSigningKey::MlDsa65(sk));
+        }
+        if let Some(seed) = seed_opt {
+            return Ok(TlsSigningKey::MlDsa87(
+                MlDsa87SigningKey::from_seed(&seed).0,
+            ));
+        }
+        let sk =
+            MlDsa87SigningKey::from_bytes(priv_octet).map_err(|_| X509Error::InvalidPublicKey)?;
+        return Ok(TlsSigningKey::MlDsa87(sk));
+    }
+
+    Err(X509Error::UnsupportedAlgorithm)
+}
+
+fn extract_mldsa_seed_from_pkcs8(priv_octet: &[u8]) -> Option<[u8; 32]> {
+    // Raw 32-byte seed.
+    if priv_octet.len() == 32 {
+        return priv_octet.first_chunk::<32>().copied();
+    }
+    let mut r = DerReader::new(priv_octet);
+    let (t, v) = r.read_tlv().ok()?;
+    // RFC 9881: [0] IMPLICIT OCTET STRING (0x80) or OCTET STRING (0x04) holding 32-byte seed.
+    if (t == 0x80 || t == tag::OCTET_STRING) && v.len() == 32 {
+        return v.first_chunk::<32>().copied();
+    }
+    // RFC 9881 `both`: SEQUENCE { seed OCTET STRING(32), expandedKey OCTET STRING }.
+    if t == tag::SEQUENCE {
+        let mut inner = DerReader::new(v);
+        if let Ok(seed_bytes) = inner.read_octet_string()
+            && seed_bytes.len() == 32
+        {
+            return seed_bytes.first_chunk::<32>().copied();
+        }
+    }
+    None
+}
+
+/// Parses an RFC 7468 `-----BEGIN PRIVATE KEY-----` PEM into a [`TlsSigningKey`] (Ed25519 or ML-DSA-44/65/87).
+pub fn parse_private_key_pem(pem: &[u8]) -> Result<TlsSigningKey, X509Error> {
+    let mut der_raw = [MaybeUninit::<u8>::uninit(); 8192];
+    let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+    let (n, _) = parse_pem_block(pem, "PRIVATE KEY", &mut bb)?;
+    let der = bb.as_bytes().get(..n).unwrap_or(&[]);
+    parse_pkcs8_private_key_der(der)
 }
 
 // =============================================================================
