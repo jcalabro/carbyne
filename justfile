@@ -67,6 +67,10 @@ verify-elf:
 verify-crypto:
     bash ./scripts/with-nix-env.sh crypto valgrind uv run --no-project --script ./scripts/verify_crypto.py
 
+# Run 4-gate live TLS 1.3 multi-oracle interop & constant-time audit (OpenSSL 3.5.9, Go 1.27.3, Python 3.14.10, Valgrind ctgrind)
+verify-tls:
+    bash ./scripts/with-nix-env.sh crypto valgrind uv run --no-project --script ./scripts/verify_tls.py
+
 [private]
 miri-inner *args="":
     uv run --no-project --script ./scripts/run_miri.py {{args}}
@@ -108,8 +112,8 @@ check:
     just verify-elf
     wait "$fmt_pid"
 
-# Run full local CI suite (checks, 5-gate crypto audit, Miri, and QEMU matrix)
-ci: check verify-crypto miri test-qemu
+# Run full local CI suite (checks, 5-gate crypto audit, 4-gate TLS interop, Miri, and QEMU matrix)
+ci: check verify-crypto verify-tls miri test-qemu
 
 # Remove build artifacts
 clean:

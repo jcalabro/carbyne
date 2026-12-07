@@ -16,7 +16,9 @@ use rcore_crypto::mldsa::{
 };
 use rcore_crypto::p256::EcdsaP256VerifyingKey;
 use rcore_crypto::p384::EcdsaP384VerifyingKey;
+use rcore_crypto::Digest as _;
 use rcore_crypto::rsa::{RsaHash, RsaPublicKey};
+use rcore_crypto::sha2::Sha256;
 use rcore_encoding::base64;
 use rcore_net::{DnsName, IpAddr, Ipv4Addr, Ipv6Addr};
 use rcore_rand::Rng;
@@ -33,10 +35,12 @@ const MAX_EXTENSIONS: usize = 32;
 const MAX_CONSTRAINTS: usize = 16;
 
 // X.509 extension & EKU OID DER values (raw content without tag/length).
+const OID_EXT_SKI: &[u8] = &[0x55, 0x1D, 0x0E]; // 2.5.29.14
 const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F]; // 2.5.29.15
 const OID_EXT_SAN: &[u8] = &[0x55, 0x1D, 0x11]; // 2.5.29.17
 const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13]; // 2.5.29.19
 const OID_EXT_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x1E]; // 2.5.29.30
+const OID_EXT_AKI: &[u8] = &[0x55, 0x1D, 0x23]; // 2.5.29.35
 const OID_EXT_EKU: &[u8] = &[0x55, 0x1D, 0x25]; // 2.5.29.37
 
 const OID_EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
@@ -135,10 +139,9 @@ pub enum CertSigAlg {
     MlDsa65,
     MlDsa87,
     Ed25519,
-    EcdsaP256Sha256,
-    EcdsaP256Sha384,
-    EcdsaP384Sha384,
-    EcdsaP384Sha512,
+    EcdsaSha256,
+    EcdsaSha384,
+    EcdsaSha512,
     RsaPkcs1(RsaHash),
     RsaPss {
         hash: RsaHash,
@@ -349,16 +352,21 @@ impl CertPublicKey {
                 k.verify_strict(tbs_raw, &Ed25519Signature::from_bytes(*arr))
                     .map_err(|_| X509Error::BadSignature)
             }
-            (Self::EcdsaP256(k), CertSigAlg::EcdsaP256Sha256) => k
+            (Self::EcdsaP256(k), CertSigAlg::EcdsaSha256) => k
                 .verify_der_sha256(tbs_raw, signature)
                 .map_err(|_| X509Error::BadSignature),
-            (Self::EcdsaP256(k), CertSigAlg::EcdsaP256Sha384) => k
+            (Self::EcdsaP256(k), CertSigAlg::EcdsaSha384) => k
                 .verify_der_sha384(tbs_raw, signature)
                 .map_err(|_| X509Error::BadSignature),
-            (Self::EcdsaP384(k), CertSigAlg::EcdsaP384Sha384) => k
+            (Self::EcdsaP384(k), CertSigAlg::EcdsaSha256) => {
+                let d = Sha256::digest(tbs_raw);
+                k.verify_prehash_der(&d, signature)
+                    .map_err(|_| X509Error::BadSignature)
+            }
+            (Self::EcdsaP384(k), CertSigAlg::EcdsaSha384) => k
                 .verify_der_sha384(tbs_raw, signature)
                 .map_err(|_| X509Error::BadSignature),
-            (Self::EcdsaP384(k), CertSigAlg::EcdsaP384Sha512) => k
+            (Self::EcdsaP384(k), CertSigAlg::EcdsaSha512) => k
                 .verify_der_sha512(tbs_raw, signature)
                 .map_err(|_| X509Error::BadSignature),
             (Self::Rsa(k), CertSigAlg::RsaPkcs1(hash)) => k
@@ -590,14 +598,13 @@ fn parse_sig_alg(alg_body: &[u8], _subject_spki: &[u8]) -> Result<CertSigAlg, X5
         Ok(CertSigAlg::Ed25519)
     } else if alg_oid == oid::ECDSA_WITH_SHA256 {
         r.finish()?;
-        Ok(CertSigAlg::EcdsaP256Sha256)
+        Ok(CertSigAlg::EcdsaSha256)
     } else if alg_oid == oid::ECDSA_WITH_SHA384 {
         r.finish()?;
-        // Disambiguated against issuer key type during verification (P-384 default, P-256 fallback).
-        Ok(CertSigAlg::EcdsaP384Sha384)
+        Ok(CertSigAlg::EcdsaSha384)
     } else if alg_oid == oid::ECDSA_WITH_SHA512 {
         r.finish()?;
-        Ok(CertSigAlg::EcdsaP384Sha512)
+        Ok(CertSigAlg::EcdsaSha512)
     } else if alg_oid == oid::SHA256_WITH_RSA_ENCRYPTION {
         if !r.is_empty() {
             r.read_null()?;
@@ -1276,12 +1283,7 @@ fn check_validity(cert: &ParsedCert<'_>, now: UnixTimestamp) -> Result<(), X509E
 }
 
 fn verify_link_signature(issuer_pk: &CertPublicKey, child: &ParsedCert<'_>) -> Result<(), X509Error> {
-    // Disambiguate `ecdsa-with-SHA384` if signed by a P-256 key.
-    let alg = match (issuer_pk, child.sig_alg) {
-        (CertPublicKey::EcdsaP256(_), CertSigAlg::EcdsaP384Sha384) => CertSigAlg::EcdsaP256Sha384,
-        _ => child.sig_alg,
-    };
-    issuer_pk.verify_cert_signature(alg, child.tbs_raw, child.signature)
+    issuer_pk.verify_cert_signature(child.sig_alg, child.tbs_raw, child.signature)
 }
 
 // =============================================================================
@@ -1399,6 +1401,20 @@ impl TlsSigningKey {
             Self::MlDsa65(_) => oid::ML_DSA_65,
             Self::MlDsa87(_) => oid::ML_DSA_87,
         }
+    }
+
+    fn key_id_20(&self) -> [u8; 20] {
+        let hash = match self {
+            Self::Ed25519(sk) => Sha256::digest(sk.verifying_key().as_bytes()),
+            Self::MlDsa44(sk) => Sha256::digest(sk.verifying_key().as_bytes()),
+            Self::MlDsa65(sk) => Sha256::digest(sk.verifying_key().as_bytes()),
+            Self::MlDsa87(sk) => Sha256::digest(sk.verifying_key().as_bytes()),
+        };
+        let mut id = [0u8; 20];
+        if let Some(src) = hash.first_chunk::<20>() {
+            id.copy_from_slice(src);
+        }
+        id
     }
 
     /// Writes `SubjectPublicKeyInfo` DER (RFC 8410 / RFC 9881, absent parameters) into `out`.
@@ -1552,6 +1568,27 @@ pub fn build_cert_der(
         let mut ku = ByteBuf::from_uninit_slice(&mut ku_raw);
         write_der_bit_string(&mut ku, unused, &[ku_byte])?;
         write_extension(&mut exts, OID_EXT_KEY_USAGE, true, ku.as_bytes())?;
+    }
+
+    // SubjectKeyIdentifier (RFC 5280 §4.2.1.2, required by strict X.509 validators like Python 3.14)
+    {
+        let ski = subject_key.key_id_20();
+        let mut ski_raw = [MaybeUninit::<u8>::uninit(); 32];
+        let mut ski_buf = ByteBuf::from_uninit_slice(&mut ski_raw);
+        write_der_tlv(&mut ski_buf, tag::OCTET_STRING, &ski)?;
+        write_extension(&mut exts, OID_EXT_SKI, false, ski_buf.as_bytes())?;
+    }
+
+    // AuthorityKeyIdentifier (RFC 5280 §4.2.1.1, required on non-self-signed certs)
+    {
+        let aki = issuer_key.key_id_20();
+        let mut aki_inner_raw = [MaybeUninit::<u8>::uninit(); 32];
+        let mut aki_inner = ByteBuf::from_uninit_slice(&mut aki_inner_raw);
+        write_der_tlv(&mut aki_inner, tag::context_primitive(0), &aki)?;
+        let mut aki_seq_raw = [MaybeUninit::<u8>::uninit(); 40];
+        let mut aki_seq = ByteBuf::from_uninit_slice(&mut aki_seq_raw);
+        write_der_tlv(&mut aki_seq, tag::SEQUENCE, aki_inner.as_bytes())?;
+        write_extension(&mut exts, OID_EXT_AKI, false, aki_seq.as_bytes())?;
     }
 
     // ExtendedKeyUsage (if server_auth or client_auth)
