@@ -1,0 +1,48 @@
+[package]
+name = "rcore-tls"
+description = "100% in-house zero-dependency PQ-first TLS 1.3 (RFC 8446 + RFC 10024 + RFC 9881) and strict X.509 chain verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["no-std", "tls", "tls13", "post-quantum", "x509"]
+categories = ["no-std", "cryptography", "network-programming"]
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true }
+rcore-collections = { workspace = true }
+rcore-bytes = { workspace = true }
+rcore-time = { workspace = true }
+rcore-rand = { workspace = true }
+rcore-encoding = { workspace = true }
+rcore-crypto = { workspace = true }
+rcore-net = { workspace = true }
+rcore-io = { workspace = true }
+rcore-runtime = { workspace = true }
+
+[dev-dependencies]
+rcore-sim = { workspace = true }
+
+[[test]]
+name = "tls_suite"
+harness = false
+
+[[bench]]
+name = "tls_bench"
+harness = false
+
+[[example]]
+name = "tls_interop"
+harness = false
+
+[lints]
+workspace = true

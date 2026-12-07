@@ -21,6 +21,7 @@ members = [
     "crates/rcore-io",
     "crates/rcore-runtime",
     "crates/rcore-dns",
+    "crates/rcore-tls",
     "crates/rcore-http",
     "crates/rcore-sim",
     "crates/rcore",
@@ -56,6 +57,7 @@ rcore-cli = { path = "crates/rcore-cli" }
 rcore-io = { path = "crates/rcore-io" }
 rcore-runtime = { path = "crates/rcore-runtime" }
 rcore-dns = { path = "crates/rcore-dns" }
+rcore-tls = { path = "crates/rcore-tls" }
 rcore-http = { path = "crates/rcore-http" }
 rcore-sim = { path = "crates/rcore-sim" }
 

@@ -59,6 +59,8 @@ pub use rcore_sim as sim;
 pub use rcore_text as text;
 #[cfg(feature = "time")]
 pub use rcore_time as time;
+#[cfg(feature = "tls")]
+pub use rcore_tls as tls;
 
 #[cfg(all(feature = "runtime", target_os = "linux"))]
 pub use rcore_runtime::thread;
@@ -97,4 +99,6 @@ pub mod prelude {
     pub use rcore_runtime::ArenaRuntimeExt;
     #[cfg(feature = "time")]
     pub use rcore_time::ArenaTimeExt;
+    #[cfg(feature = "tls")]
+    pub use rcore_tls::ArenaTlsExt;
 }
