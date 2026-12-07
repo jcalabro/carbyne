@@ -1,45 +1,44 @@
 //! Constant-time primitives (`Choice`, `ConstantTimeEq`, `ConditionallySelectable`, `CtOption`).
 //!
 //! All comparison and selection primitives operate exclusively via bitwise arithmetic and
-//! opaque optimization barriers (`core::hint::black_box`) so LLVM cannot lower secret-dependent
-//! masks into data-dependent branches.
+//! register-level optimization barriers (`rcore_sys::mem::value_barrier_*`) so LLVM cannot lower
+//! secret-dependent masks into data-dependent branches or spill secrets onto the stack.
 //!
 //! 100% `#![forbid(unsafe_code)]`.
 
 use core::fmt;
-use core::hint::black_box;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 
 /// Opaque optimization barrier preventing the compiler from reasoning about the runtime value
 /// of `v` across constant-time mask derivations.
 #[must_use]
 #[inline]
-pub const fn barrier_u8(v: u8) -> u8 {
-    black_box(v)
+pub fn barrier_u8(v: u8) -> u8 {
+    rcore_sys::mem::value_barrier_u8(v)
 }
 
 #[must_use]
 #[inline]
-pub const fn barrier_u16(v: u16) -> u16 {
-    black_box(v)
+pub fn barrier_u16(v: u16) -> u16 {
+    rcore_sys::mem::value_barrier_u16(v)
 }
 
 #[must_use]
 #[inline]
-pub const fn barrier_u32(v: u32) -> u32 {
-    black_box(v)
+pub fn barrier_u32(v: u32) -> u32 {
+    rcore_sys::mem::value_barrier_u32(v)
 }
 
 #[must_use]
 #[inline]
-pub const fn barrier_u64(v: u64) -> u64 {
-    black_box(v)
+pub fn barrier_u64(v: u64) -> u64 {
+    rcore_sys::mem::value_barrier_u64(v)
 }
 
 #[must_use]
 #[inline]
-pub const fn barrier_usize(v: usize) -> usize {
-    black_box(v)
+pub fn barrier_usize(v: usize) -> usize {
+    rcore_sys::mem::value_barrier_usize(v)
 }
 
 /// Constant-time boolean represented as a byte guaranteed to be `0` (`FALSE`) or `1` (`TRUE`).
@@ -58,21 +57,21 @@ impl Choice {
     /// Wraps a `0` or `1` byte (masking to the low bit and passing through an opaque barrier).
     #[must_use]
     #[inline]
-    pub const fn from_u8(v: u8) -> Self {
+    pub fn from_u8(v: u8) -> Self {
         Self(barrier_u8(v & 1))
     }
 
     /// Converts a `bool` to a [`Choice`] through an opaque barrier.
     #[must_use]
     #[inline]
-    pub const fn from_bool(b: bool) -> Self {
-        Self(barrier_u8(b as u8))
+    pub fn from_bool(b: bool) -> Self {
+        Self(barrier_u8(u8::from(b)))
     }
 
     /// Returns the inner `0` or `1` value through an opaque barrier.
     #[must_use]
     #[inline]
-    pub const fn unwrap_u8(self) -> u8 {
+    pub fn unwrap_u8(self) -> u8 {
         barrier_u8(self.0)
     }
 
@@ -82,50 +81,50 @@ impl Choice {
     /// at the public verification/error boundary after all secret-dependent work has completed.
     #[must_use]
     #[inline]
-    pub const fn to_bool(self) -> bool {
+    pub fn to_bool(self) -> bool {
         self.unwrap_u8() != 0
     }
 
     /// Returns `0x00` if `FALSE` or `0xFF` if `TRUE`.
     #[must_use]
     #[inline]
-    pub const fn mask_u8(self) -> u8 {
+    pub fn mask_u8(self) -> u8 {
         0u8.wrapping_sub(self.unwrap_u8())
     }
 
     /// Returns `0x0000` if `FALSE` or `0xFFFF` if `TRUE`.
     #[must_use]
     #[inline]
-    pub const fn mask_u16(self) -> u16 {
-        0u16.wrapping_sub(self.unwrap_u8() as u16)
+    pub fn mask_u16(self) -> u16 {
+        0u16.wrapping_sub(u16::from(self.unwrap_u8()))
     }
 
     /// Returns `0` if `FALSE` or `u32::MAX` if `TRUE`.
     #[must_use]
     #[inline]
-    pub const fn mask_u32(self) -> u32 {
-        0u32.wrapping_sub(self.unwrap_u8() as u32)
+    pub fn mask_u32(self) -> u32 {
+        0u32.wrapping_sub(u32::from(self.unwrap_u8()))
     }
 
     /// Returns `0` if `FALSE` or `u64::MAX` if `TRUE`.
     #[must_use]
     #[inline]
-    pub const fn mask_u64(self) -> u64 {
-        0u64.wrapping_sub(self.unwrap_u8() as u64)
+    pub fn mask_u64(self) -> u64 {
+        0u64.wrapping_sub(u64::from(self.unwrap_u8()))
     }
 
     /// Returns `0` if `FALSE` or `u128::MAX` if `TRUE`.
     #[must_use]
     #[inline]
-    pub const fn mask_u128(self) -> u128 {
-        0u128.wrapping_sub(self.unwrap_u8() as u128)
+    pub fn mask_u128(self) -> u128 {
+        0u128.wrapping_sub(u128::from(self.unwrap_u8()))
     }
 
     /// Returns `0` if `FALSE` or `usize::MAX` if `TRUE`.
     #[must_use]
     #[inline]
-    pub const fn mask_usize(self) -> usize {
-        0usize.wrapping_sub(self.unwrap_u8() as usize)
+    pub fn mask_usize(self) -> usize {
+        0usize.wrapping_sub(usize::from(self.unwrap_u8()))
     }
 }
 
@@ -202,8 +201,8 @@ impl Not for Choice {
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
 #[must_use]
 #[inline]
-pub const fn ct_is_zero_u8(v: u8) -> Choice {
-    let x = barrier_u8(v) as u32;
+pub fn ct_is_zero_u8(v: u8) -> Choice {
+    let x = u32::from(barrier_u8(v));
     let nz = (x | x.wrapping_neg()) >> 31;
     #[allow(clippy::cast_possible_truncation)]
     Choice::from_u8((1u32 ^ nz) as u8)
@@ -212,8 +211,8 @@ pub const fn ct_is_zero_u8(v: u8) -> Choice {
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
 #[must_use]
 #[inline]
-pub const fn ct_is_zero_u16(v: u16) -> Choice {
-    let x = barrier_u16(v) as u32;
+pub fn ct_is_zero_u16(v: u16) -> Choice {
+    let x = u32::from(barrier_u16(v));
     let nz = (x | x.wrapping_neg()) >> 31;
     #[allow(clippy::cast_possible_truncation)]
     Choice::from_u8((1u32 ^ nz) as u8)
@@ -222,7 +221,7 @@ pub const fn ct_is_zero_u16(v: u16) -> Choice {
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
 #[must_use]
 #[inline]
-pub const fn ct_is_zero_u32(v: u32) -> Choice {
+pub fn ct_is_zero_u32(v: u32) -> Choice {
     let x = barrier_u32(v);
     let nz = (x | x.wrapping_neg()) >> 31;
     #[allow(clippy::cast_possible_truncation)]
@@ -232,7 +231,7 @@ pub const fn ct_is_zero_u32(v: u32) -> Choice {
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
 #[must_use]
 #[inline]
-pub const fn ct_is_zero_u64(v: u64) -> Choice {
+pub fn ct_is_zero_u64(v: u64) -> Choice {
     let x = barrier_u64(v);
     let nz = (x | x.wrapping_neg()) >> 63;
     #[allow(clippy::cast_possible_truncation)]
@@ -242,7 +241,7 @@ pub const fn ct_is_zero_u64(v: u64) -> Choice {
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
 #[must_use]
 #[inline]
-pub const fn ct_is_zero_usize(v: usize) -> Choice {
+pub fn ct_is_zero_usize(v: usize) -> Choice {
     let x = barrier_usize(v);
     let nz = (x | x.wrapping_neg()) >> (usize::BITS - 1);
     #[allow(clippy::cast_possible_truncation)]
@@ -252,9 +251,9 @@ pub const fn ct_is_zero_usize(v: usize) -> Choice {
 /// Constant-time unsigned `<` on `u32` (`a < b`).
 #[must_use]
 #[inline]
-pub const fn ct_lt_u32(a: u32, b: u32) -> Choice {
-    let a = barrier_u32(a) as u64;
-    let b = barrier_u32(b) as u64;
+pub fn ct_lt_u32(a: u32, b: u32) -> Choice {
+    let a = u64::from(barrier_u32(a));
+    let b = u64::from(barrier_u32(b));
     let diff = a.wrapping_sub(b);
     #[allow(clippy::cast_possible_truncation)]
     Choice::from_u8(((diff >> 63) & 1) as u8)
@@ -263,30 +262,30 @@ pub const fn ct_lt_u32(a: u32, b: u32) -> Choice {
 /// Constant-time unsigned `<=` on `u32` (`a <= b`).
 #[must_use]
 #[inline]
-pub const fn ct_le_u32(a: u32, b: u32) -> Choice {
+pub fn ct_le_u32(a: u32, b: u32) -> Choice {
     Choice::from_u8(1 ^ ct_lt_u32(b, a).unwrap_u8())
 }
 
 /// Constant-time unsigned `>` on `u32` (`a > b`).
 #[must_use]
 #[inline]
-pub const fn ct_gt_u32(a: u32, b: u32) -> Choice {
+pub fn ct_gt_u32(a: u32, b: u32) -> Choice {
     ct_lt_u32(b, a)
 }
 
 /// Constant-time unsigned `>=` on `u32` (`a >= b`).
 #[must_use]
 #[inline]
-pub const fn ct_ge_u32(a: u32, b: u32) -> Choice {
+pub fn ct_ge_u32(a: u32, b: u32) -> Choice {
     Choice::from_u8(1 ^ ct_lt_u32(a, b).unwrap_u8())
 }
 
 /// Constant-time unsigned `<` on `u64` (`a < b`).
 #[must_use]
 #[inline]
-pub const fn ct_lt_u64(a: u64, b: u64) -> Choice {
-    let a = barrier_u64(a) as u128;
-    let b = barrier_u64(b) as u128;
+pub fn ct_lt_u64(a: u64, b: u64) -> Choice {
+    let a = u128::from(barrier_u64(a));
+    let b = u128::from(barrier_u64(b));
     let diff = a.wrapping_sub(b);
     #[allow(clippy::cast_possible_truncation)]
     Choice::from_u8(((diff >> 127) & 1) as u8)
@@ -295,21 +294,21 @@ pub const fn ct_lt_u64(a: u64, b: u64) -> Choice {
 /// Constant-time unsigned `<=` on `u64` (`a <= b`).
 #[must_use]
 #[inline]
-pub const fn ct_le_u64(a: u64, b: u64) -> Choice {
+pub fn ct_le_u64(a: u64, b: u64) -> Choice {
     Choice::from_u8(1 ^ ct_lt_u64(b, a).unwrap_u8())
 }
 
 /// Constant-time unsigned `>` on `u64` (`a > b`).
 #[must_use]
 #[inline]
-pub const fn ct_gt_u64(a: u64, b: u64) -> Choice {
+pub fn ct_gt_u64(a: u64, b: u64) -> Choice {
     ct_lt_u64(b, a)
 }
 
 /// Constant-time unsigned `>=` on `u64` (`a >= b`).
 #[must_use]
 #[inline]
-pub const fn ct_ge_u64(a: u64, b: u64) -> Choice {
+pub fn ct_ge_u64(a: u64, b: u64) -> Choice {
     Choice::from_u8(1 ^ ct_lt_u64(a, b).unwrap_u8())
 }
 
@@ -450,22 +449,24 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> Choice {
     if a.len() != b.len() {
         return Choice::FALSE;
     }
-    let mut acc = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc |= x ^ y;
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    let mut acc64 = 0u64;
+    for (&xc, &yc) in a_chunks.iter().zip(b_chunks.iter()) {
+        acc64 |= u64::from_ne_bytes(xc) ^ u64::from_ne_bytes(yc);
     }
-    ct_is_zero_u8(acc)
+    let mut acc8 = 0u8;
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        acc8 |= x ^ y;
+    }
+    ct_is_zero_u64(acc64 | u64::from(acc8))
 }
 
 /// Constant-time fixed-length byte-array equality.
 #[must_use]
 #[inline]
 pub fn ct_eq_fixed<const N: usize>(a: &[u8; N], b: &[u8; N]) -> Choice {
-    let mut acc = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc |= x ^ y;
-    }
-    ct_is_zero_u8(acc)
+    ct_eq(a.as_slice(), b.as_slice())
 }
 
 /// Constant-time conditional selection and swap trait.
@@ -487,6 +488,14 @@ pub trait ConditionallySelectable: Copy {
         a.ct_assign(b, choice);
         b.ct_assign(&tmp, choice);
     }
+
+    /// Internal helper allowing array loops to hoist the opaque mask derivation outside the loop.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    fn ct_select_precomputed_mask(a: &Self, b: &Self, choice: Choice, _mask_u64: u64) -> Self {
+        Self::ct_select(a, b, choice)
+    }
 }
 
 /// Free-function helper for [`ConditionallySelectable::ct_select`].
@@ -502,15 +511,34 @@ impl ConditionallySelectable for Choice {
         let mask = choice.mask_u8();
         Self(a.0 ^ (mask & (a.0 ^ b.0)))
     }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn ct_select_precomputed_mask(a: &Self, b: &Self, _choice: Choice, mask_u64: u64) -> Self {
+        let mask = mask_u64 as u8;
+        Self(a.0 ^ (mask & (a.0 ^ b.0)))
+    }
 }
 
 macro_rules! impl_ct_selectable_uint {
-    ($($ty:ty => $mask_fn:ident),* $(,)?) => {
+    ($($ty:ty => ($mask_fn:ident, |$m:ident| $conv:expr)),* $(,)?) => {
         $(
             impl ConditionallySelectable for $ty {
                 #[inline]
                 fn ct_select(a: &Self, b: &Self, choice: Choice) -> Self {
                     let mask = choice.$mask_fn();
+                    *a ^ (mask & (*a ^ *b))
+                }
+
+                #[inline]
+                #[allow(clippy::cast_possible_truncation)]
+                fn ct_select_precomputed_mask(
+                    a: &Self,
+                    b: &Self,
+                    _choice: Choice,
+                    $m: u64,
+                ) -> Self {
+                    let mask: Self = $conv;
                     *a ^ (mask & (*a ^ *b))
                 }
             }
@@ -519,12 +547,12 @@ macro_rules! impl_ct_selectable_uint {
 }
 
 impl_ct_selectable_uint!(
-    u8 => mask_u8,
-    u16 => mask_u16,
-    u32 => mask_u32,
-    u64 => mask_u64,
-    u128 => mask_u128,
-    usize => mask_usize,
+    u8 => (mask_u8, |m| m as u8),
+    u16 => (mask_u16, |m| m as u16),
+    u32 => (mask_u32, |m| m as u32),
+    u64 => (mask_u64, |m| m),
+    u128 => (mask_u128, |m| i128::from(m.cast_signed()).cast_unsigned()),
+    usize => (mask_usize, |m| m as usize),
 );
 
 macro_rules! impl_ct_selectable_sint {
@@ -534,6 +562,22 @@ macro_rules! impl_ct_selectable_sint {
                 #[inline]
                 fn ct_select(a: &Self, b: &Self, choice: Choice) -> Self {
                     <$uty>::ct_select(&a.cast_unsigned(), &b.cast_unsigned(), choice).cast_signed()
+                }
+
+                #[inline]
+                fn ct_select_precomputed_mask(
+                    a: &Self,
+                    b: &Self,
+                    choice: Choice,
+                    mask_u64: u64,
+                ) -> Self {
+                    <$uty>::ct_select_precomputed_mask(
+                        &a.cast_unsigned(),
+                        &b.cast_unsigned(),
+                        choice,
+                        mask_u64,
+                    )
+                    .cast_signed()
                 }
             }
         )*
@@ -552,25 +596,36 @@ impl_ct_selectable_sint!(
 impl<T: ConditionallySelectable, const N: usize> ConditionallySelectable for [T; N] {
     #[inline]
     fn ct_select(a: &Self, b: &Self, choice: Choice) -> Self {
-        let mut out = *a;
-        for (dst, src) in out.iter_mut().zip(b.iter()) {
-            dst.ct_assign(src, choice);
-        }
-        out
+        let mask64 = choice.mask_u64();
+        Self::ct_select_precomputed_mask(a, b, choice, mask64)
     }
 
     #[inline]
     fn ct_assign(&mut self, other: &Self, choice: Choice) {
+        let mask64 = choice.mask_u64();
         for (dst, src) in self.iter_mut().zip(other.iter()) {
-            dst.ct_assign(src, choice);
+            *dst = T::ct_select_precomputed_mask(dst, src, choice, mask64);
         }
     }
 
     #[inline]
     fn ct_swap(a: &mut Self, b: &mut Self, choice: Choice) {
+        let mask64 = choice.mask_u64();
         for (x, y) in a.iter_mut().zip(b.iter_mut()) {
-            T::ct_swap(x, y, choice);
+            let nx = T::ct_select_precomputed_mask(x, y, choice, mask64);
+            let ny = T::ct_select_precomputed_mask(y, x, choice, mask64);
+            *x = nx;
+            *y = ny;
         }
+    }
+
+    #[inline]
+    fn ct_select_precomputed_mask(a: &Self, b: &Self, choice: Choice, mask_u64: u64) -> Self {
+        let mut out = *a;
+        for (dst, src) in out.iter_mut().zip(b.iter()) {
+            *dst = T::ct_select_precomputed_mask(dst, src, choice, mask_u64);
+        }
+        out
     }
 }
 

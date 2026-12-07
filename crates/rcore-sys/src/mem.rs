@@ -110,46 +110,156 @@ pub fn fill_uninit(dst: &mut [MaybeUninit<u8>], c: i32) -> &mut [u8] {
     unsafe { dst.assume_init_mut() }
 }
 
-/// Overwrites every byte of `dst` with `0` using volatile stores followed by a `SeqCst` compiler
-/// fence so dead-store elimination cannot remove the wipe.
+/// Register-level optimization barrier preventing LLVM from reasoning about `v` across
+/// constant-time mask derivations without spilling `v` to stack memory.
+#[must_use]
 #[inline]
 #[allow(unsafe_code)]
-pub fn zeroize_bytes(dst: &mut [u8]) {
-    // SAFETY: `u8` and `u64` have no invalid bit patterns and `align_to_mut` guarantees alignment.
-    let (head, mid, tail) = unsafe { dst.align_to_mut::<u64>() };
-    for byte in head {
-        // SAFETY: `byte` is a valid, exclusively borrowed `u8`.
-        unsafe { ptr::write_volatile(byte, 0u8) };
+pub fn value_barrier_u64(mut v: u64) -> u64 {
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+    // SAFETY: Empty inline assembly touches only the register holding `v`.
+    unsafe {
+        core::arch::asm!(
+            "/* {0} */",
+            inout(reg) v,
+            options(nomem, nostack, preserves_flags),
+        );
     }
-    for word in mid {
-        // SAFETY: `word` is a valid, aligned, exclusively borrowed `u64`.
-        unsafe { ptr::write_volatile(word, 0u64) };
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
+    {
+        v = core::hint::black_box(v);
     }
-    for byte in tail {
-        // SAFETY: `byte` is a valid, exclusively borrowed `u8`.
-        unsafe { ptr::write_volatile(byte, 0u8) };
+    v
+}
+
+#[must_use]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub fn value_barrier_u8(v: u8) -> u8 {
+    value_barrier_u64(u64::from(v)) as u8
+}
+
+#[must_use]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub fn value_barrier_u16(v: u16) -> u16 {
+    value_barrier_u64(u64::from(v)) as u16
+}
+
+#[must_use]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub fn value_barrier_u32(v: u32) -> u32 {
+    value_barrier_u64(u64::from(v)) as u32
+}
+
+#[must_use]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub fn value_barrier_usize(v: usize) -> usize {
+    value_barrier_u64(v as u64) as usize
+}
+
+mod zero_sealed {
+    pub trait Sealed {}
+}
+
+/// Marker trait for primitive scalar types with no padding bytes whose all-zero bit representation
+/// is valid and equal to zero (`false` for `bool`).
+pub trait ZeroPrimitive: Copy + zero_sealed::Sealed {}
+
+macro_rules! impl_zero_primitive {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl zero_sealed::Sealed for $ty {}
+            impl ZeroPrimitive for $ty {}
+        )*
+    };
+}
+
+impl_zero_primitive!(
+    bool, u8, i8, u16, i16, u32, i32, u64, i64, u128, i128, usize, isize
+);
+
+#[inline]
+#[allow(unsafe_code)]
+unsafe fn zeroize_raw(dst: *mut u8, len: usize) {
+    if len == 0 {
+        return;
     }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `dst` is valid for writes of `len > 0` bytes; inline `asm!` stores cannot be elided by DSE.
+    unsafe {
+        fill_bytes_x86(dst, 0, len);
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: `dst` is valid for writes of `len > 0` bytes; inline `asm!` stores cannot be elided by DSE.
+    unsafe {
+        fill_bytes_aarch64(dst, 0, len);
+    }
+
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
+    {
+        let head = dst.align_offset(align_of::<u64>()).min(len);
+        let mut i = 0usize;
+        while i < head {
+            // SAFETY: `i < head <= len`, so `dst.add(i)` is a valid writable byte.
+            let slot = unsafe { dst.add(i) };
+            // SAFETY: `slot` is valid for a 1-byte volatile write.
+            unsafe { ptr::write_volatile(slot, 0u8) };
+            i += 1;
+        }
+        while i + 8 <= len {
+            // SAFETY: `i + 8 <= len` and `dst.add(i)` is 8-byte aligned.
+            let slot = unsafe { dst.add(i) }.cast::<u64>();
+            // SAFETY: `slot` is valid and aligned for an 8-byte volatile write (never reads uninit bytes).
+            unsafe { ptr::write_volatile(slot, 0u64) };
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `i < len`, so `dst.add(i)` is a valid writable byte.
+            let slot = unsafe { dst.add(i) };
+            // SAFETY: `slot` is valid for a 1-byte volatile write.
+            unsafe { ptr::write_volatile(slot, 0u8) };
+            i += 1;
+        }
+    }
+
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// Overwrites every byte of `dst` (initialized or uninitialized) with `0` using volatile stores
-/// followed by a `SeqCst` compiler fence, returning the initialized byte slice.
+/// Overwrites every byte of `dst` with `0` using non-elidable stores followed by a `SeqCst`
+/// compiler fence so dead-store elimination cannot remove the wipe.
+#[inline]
+#[allow(unsafe_code)]
+pub fn zeroize_bytes(dst: &mut [u8]) {
+    // SAFETY: `dst` is valid for writes of `dst.len()` bytes.
+    unsafe { zeroize_raw(dst.as_mut_ptr(), dst.len()) };
+}
+
+/// Overwrites every byte of `dst` (initialized or uninitialized) with `0` using non-elidable
+/// stores followed by a `SeqCst` compiler fence, returning the initialized byte slice.
 #[inline]
 #[allow(unsafe_code)]
 pub fn zeroize_uninit(dst: &mut [MaybeUninit<u8>]) -> &mut [u8] {
     let base = dst.as_mut_ptr().cast::<u8>();
     let len = dst.len();
-    let mut i = 0usize;
-    while i < len {
-        // SAFETY: `i < len`, so `base.add(i)` is a valid writable byte inside `dst`.
-        let slot = unsafe { base.add(i) };
-        // SAFETY: `slot` is valid for a 1-byte volatile write.
-        unsafe { ptr::write_volatile(slot, 0u8) };
-        i += 1;
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    // SAFETY: `dst` is valid for writes of `len` bytes.
+    unsafe { zeroize_raw(base, len) };
     // SAFETY: Every byte in `0..len` was initialized to `0` above and `base` derives from `dst`.
     unsafe { slice::from_raw_parts_mut(base, len) }
+}
+
+/// Overwrites every element of a padding-free primitive slice `dst` with `0` using non-elidable
+/// stores followed by a `SeqCst` compiler fence.
+#[inline]
+#[allow(unsafe_code)]
+pub fn zeroize_primitives<T: ZeroPrimitive>(dst: &mut [T]) {
+    let byte_len = size_of_val(dst);
+    // SAFETY: `T: ZeroPrimitive` has no padding and valid all-zero bits; `dst` is writable for `byte_len`.
+    unsafe { zeroize_raw(dst.as_mut_ptr().cast::<u8>(), byte_len) };
 }
 
 /// Overwrites every element of `dst` with `zero` using volatile stores followed by a `SeqCst`

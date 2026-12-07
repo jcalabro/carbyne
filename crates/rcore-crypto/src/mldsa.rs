@@ -12,10 +12,11 @@ use core::fmt;
 
 use rcore_alloc::{AllocError, Scratch};
 use rcore_rand::RngCore;
+use rcore_sys::CpuFeatures;
 
 use crate::secret::{SecretBytes, Zeroize};
 use crate::sha3::{Shake128, Shake128x4, Shake256, Shake256x4};
-use crate::subtle::ct_eq;
+use crate::subtle::{Choice, ConstantTimeEq, ct_eq, ct_ge_u32, ct_gt_u32, ct_le_u32};
 
 const Q: i32 = 8_380_417;
 /// `Q^-1 mod 2^32 = 58_728_449` (for signed Montgomery reduction).
@@ -113,12 +114,14 @@ impl fmt::Display for MlDsaError {
     }
 }
 
+impl core::error::Error for MlDsaError {}
+
 // =============================================================================
 // Polynomial Arithmetic in R_q = Z_8380417[X] / (X^256 + 1)
 // =============================================================================
 
 #[derive(Clone, Copy)]
-struct Poly([i32; N]);
+pub(crate) struct Poly(pub(crate) [i32; N]);
 
 impl Default for Poly {
     #[inline]
@@ -193,13 +196,18 @@ const fn center(a: i32) -> i32 {
     a.wrapping_sub(Q & mask)
 }
 
+/// Branchless `|s|` for bounded signed values (`|s| < Q`).
+#[inline]
+const fn branchless_abs_i32(s: i32) -> i32 {
+    let sign = s >> 31;
+    (s ^ sign).wrapping_sub(sign)
+}
+
 /// Branchless infinity norm `max_i |center(p[i])|` for `p[i] in [0, Q)`.
 fn inf_norm(p: &Poly) -> i32 {
     let mut max_v = 0i32;
     for &c in &p.0 {
-        let s = center(c);
-        let sign = s >> 31;
-        let v = (s ^ sign).wrapping_sub(sign);
+        let v = branchless_abs_i32(center(c));
         let gt = max_v.wrapping_sub(v) >> 31;
         max_v = (v & gt) | (max_v & !gt);
     }
@@ -233,9 +241,13 @@ impl Poly {
     }
 
     /// FIPS 204 Algorithm 41: Forward NTT in-place (`[0, Q)` in -> `[0, Q)` out), division-free.
-    #[allow(clippy::indexing_slicing)]
     fn ntt(&mut self) {
-        if crate::pq_simd::try_mldsa_ntt(&mut self.0, &ZETAS_MONT) {
+        self.ntt_with_features(CpuFeatures::cached());
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    fn ntt_with_features(&mut self, features: CpuFeatures) {
+        if crate::pq_simd::try_mldsa_ntt_with_features(&mut self.0, &ZETAS_MONT, features) {
             return;
         }
         let mut m = 0usize;
@@ -261,9 +273,13 @@ impl Poly {
     }
 
     /// FIPS 204 Algorithm 42: Inverse NTT in-place (`[0, Q)` in -> `[0, Q)` out), division-free.
-    #[allow(clippy::indexing_slicing)]
     fn inv_ntt(&mut self) {
-        if crate::pq_simd::try_mldsa_inv_ntt(&mut self.0, &NEG_ZETAS_MONT) {
+        self.inv_ntt_with_features(CpuFeatures::cached());
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    fn inv_ntt_with_features(&mut self, features: CpuFeatures) {
+        if crate::pq_simd::try_mldsa_inv_ntt_with_features(&mut self.0, &NEG_ZETAS_MONT, features) {
             return;
         }
         let mut m = 256usize;
@@ -292,13 +308,21 @@ impl Poly {
         // Multiply by `256^-1 mod Q` via Montgomery reduction (`INV_N_MONT = 256^-1 * 2^32 mod Q`).
         let f = i64::from(INV_N_MONT);
         for c in &mut self.0 {
-            *c = mod_pos(montgomery_reduce(f * i64::from(*c)));
+            *c = mod_pos(montgomery_reduce(f.wrapping_mul(i64::from(*c))));
         }
     }
 
     #[inline]
     fn mul_ntt(&self, rhs: &Self) -> Self {
+        self.mul_ntt_with_features(rhs, CpuFeatures::cached())
+    }
+
+    #[inline]
+    fn mul_ntt_with_features(&self, rhs: &Self, features: CpuFeatures) -> Self {
         let mut out = Self::default();
+        if crate::pq_simd::try_mldsa_mul_ntt_with_features(&self.0, &rhs.0, &mut out.0, features) {
+            return out;
+        }
         for ((d, &a), &b) in out.0.iter_mut().zip(self.0.iter()).zip(rhs.0.iter()) {
             *d = mod_mul(a, b);
         }
@@ -308,9 +332,21 @@ impl Poly {
     /// Computes `sum_j (a_row[j] * b_vec[j])` in NTT domain using single-pass `i64` accumulation
     /// and a single Montgomery reduction per output coefficient (up to `L <= 7`, zero overflow).
     #[inline]
-    #[allow(clippy::indexing_slicing)]
     fn mul_ntt_row_dot(a_row: &[Self], b_vec: &[Self]) -> Self {
+        Self::mul_ntt_row_dot_with_features(a_row, b_vec, CpuFeatures::cached())
+    }
+
+    #[inline]
+    #[allow(clippy::indexing_slicing)]
+    fn mul_ntt_row_dot_with_features(
+        a_row: &[Self],
+        b_vec: &[Self],
+        features: CpuFeatures,
+    ) -> Self {
         let mut out = Self::default();
+        if crate::pq_simd::try_mldsa_row_dot_with_features(a_row, b_vec, &mut out.0, features) {
+            return out;
+        }
         let cols = a_row.len().min(b_vec.len());
         for coeff in 0..N {
             let mut sum = 0i64;
@@ -367,12 +403,12 @@ const fn low_bits(r: i32, gamma2: i32) -> i32 {
     decompose(r, gamma2).1
 }
 
-/// FIPS 204 Algorithm 39: `MakeHint(z, r)` (both in `[0, Q)`).
+/// FIPS 204 Algorithm 39: branchless constant-time `MakeHint(z, r)` (both in `[0, Q)`).
 #[inline]
-const fn make_hint(z: i32, r: i32, gamma2: i32) -> bool {
+fn make_hint_ct(z: i32, r: i32, gamma2: i32) -> Choice {
     let r1 = high_bits(r, gamma2);
     let v1 = high_bits(mod_add(r, z), gamma2);
-    r1 != v1
+    r1.ct_ne(&v1)
 }
 
 /// FIPS 204 Algorithm 40: `UseHint(h, r)`.
@@ -638,6 +674,7 @@ fn rej_bounded_poly(rho_prime: &[u8; 64], nonce: u16, eta: i32) -> Poly {
         }
     }
     buf.zeroize();
+    reader.zeroize();
     poly
 }
 
@@ -685,12 +722,14 @@ fn expand_mask_poly(rho_prime_prime: &[u8; 64], nonce: u16, gamma1: i32) -> Poly
     if gamma1 == (1 << 17) {
         let mut buf = [0u8; 576]; // 256 * 18 / 8
         reader.squeeze(&mut buf);
+        reader.zeroize();
         let p = unpack_z_18(&buf, gamma1);
         buf.zeroize();
         p
     } else {
         let mut buf = [0u8; 640]; // 256 * 20 / 8
         reader.squeeze(&mut buf);
+        reader.zeroize();
         let p = unpack_z_20(&buf, gamma1);
         buf.zeroize();
         p
@@ -751,7 +790,7 @@ fn pack_t0(p: &Poly, out: &mut [u8]) {
     for i in 0..32 {
         let mut t = [0u32; 8];
         for j in 0..8 {
-            t[j] = ((1 << (D_BITS - 1)) - p.0[8 * i + j]) as u32;
+            t[j] = (1i32 << (D_BITS - 1)).wrapping_sub(p.0[8 * i + j]) as u32;
         }
         let o = 13 * i;
         out[o] = t[0] as u8;
@@ -792,7 +831,7 @@ fn unpack_t0(bytes: &[u8]) -> Poly {
             ((b[11] >> 3) | (b[12] << 5)) & 0x1FFF,
         ];
         for j in 0..8 {
-            p.0[8 * i + j] = mod_pos(half - t[j]);
+            p.0[8 * i + j] = mod_pos(half.wrapping_sub(t[j]));
         }
     }
     p
@@ -809,7 +848,7 @@ fn pack_eta(p: &Poly, eta: i32, out: &mut [u8]) {
         for i in 0..32 {
             let mut t = [0u8; 8];
             for j in 0..8 {
-                t[j] = (eta - center(p.0[8 * i + j])) as u8;
+                t[j] = eta.wrapping_sub(center(p.0[8 * i + j])) as u8;
             }
             let o = 3 * i;
             out[o] = t[0] | (t[1] << 3) | (t[2] << 6);
@@ -818,17 +857,19 @@ fn pack_eta(p: &Poly, eta: i32, out: &mut [u8]) {
         }
     } else {
         for i in 0..128 {
-            let t0 = (eta - center(p.0[2 * i])) as u8;
-            let t1 = (eta - center(p.0[2 * i + 1])) as u8;
+            let t0 = eta.wrapping_sub(center(p.0[2 * i])) as u8;
+            let t1 = eta.wrapping_sub(center(p.0[2 * i + 1])) as u8;
             out[i] = t0 | (t1 << 4);
         }
     }
 }
 
-/// Unpacks `s1` or `s2` with `eta in {2, 4}` (returns `None` if any coeff exceeds `2 * eta`).
-#[allow(clippy::indexing_slicing)]
-fn unpack_eta(bytes: &[u8], eta: i32) -> Option<Poly> {
+/// Unpacks `s1` or `s2` with `eta in {2, 4}` in constant time (returns `(Poly, Choice::TRUE)` iff
+/// every coefficient is `<= 2 * eta`).
+#[allow(clippy::indexing_slicing, clippy::cast_sign_loss)]
+fn unpack_eta_ct(bytes: &[u8], eta: i32) -> (Poly, Choice) {
     let mut p = Poly::default();
+    let mut ok = Choice::TRUE;
     if eta == 2 {
         for i in 0..32 {
             let o = 3 * i;
@@ -846,10 +887,8 @@ fn unpack_eta(bytes: &[u8], eta: i32) -> Option<Poly> {
                 (b2 >> 5) & 7,
             ];
             for j in 0..8 {
-                if t[j] > 4 {
-                    return None;
-                }
-                p.0[8 * i + j] = mod_pos(eta - t[j]);
+                ok &= ct_le_u32(t[j] as u32, 4);
+                p.0[8 * i + j] = mod_pos(eta.wrapping_sub(t[j]));
             }
         }
     } else {
@@ -857,14 +896,13 @@ fn unpack_eta(bytes: &[u8], eta: i32) -> Option<Poly> {
             let b = i32::from(bytes[i]);
             let t0 = b & 0x0F;
             let t1 = b >> 4;
-            if t0 > 8 || t1 > 8 {
-                return None;
-            }
-            p.0[2 * i] = mod_pos(eta - t0);
-            p.0[2 * i + 1] = mod_pos(eta - t1);
+            ok &= ct_le_u32(t0 as u32, 8);
+            ok &= ct_le_u32(t1 as u32, 8);
+            p.0[2 * i] = mod_pos(eta.wrapping_sub(t0));
+            p.0[2 * i + 1] = mod_pos(eta.wrapping_sub(t1));
         }
     }
-    Some(p)
+    (p, ok)
 }
 
 /// Packs `z` polynomial (576 bytes for `gamma1 = 2^17`, 640 bytes for `gamma1 = 2^19`).
@@ -878,7 +916,7 @@ fn pack_z(p: &Poly, gamma1: i32, out: &mut [u8]) {
         for i in 0..64 {
             let mut t = [0u32; 4];
             for j in 0..4 {
-                t[j] = (gamma1 - center(p.0[4 * i + j])) as u32;
+                t[j] = gamma1.wrapping_sub(center(p.0[4 * i + j])) as u32;
             }
             let o = 9 * i;
             out[o] = t[0] as u8;
@@ -893,8 +931,8 @@ fn pack_z(p: &Poly, gamma1: i32, out: &mut [u8]) {
         }
     } else {
         for i in 0..128 {
-            let t0 = (gamma1 - center(p.0[2 * i])) as u32;
-            let t1 = (gamma1 - center(p.0[2 * i + 1])) as u32;
+            let t0 = gamma1.wrapping_sub(center(p.0[2 * i])) as u32;
+            let t1 = gamma1.wrapping_sub(center(p.0[2 * i + 1])) as u32;
             let o = 5 * i;
             out[o] = t0 as u8;
             out[o + 1] = (t0 >> 8) as u8;
@@ -925,10 +963,10 @@ fn unpack_z_18(bytes: &[u8], gamma1: i32) -> Poly {
         let t1 = ((b[2] >> 2) | (b[3] << 6) | (b[4] << 14)) & 0x3_FFFF;
         let t2 = ((b[4] >> 4) | (b[5] << 4) | (b[6] << 12)) & 0x3_FFFF;
         let t3 = ((b[6] >> 6) | (b[7] << 2) | (b[8] << 10)) & 0x3_FFFF;
-        p.0[4 * i] = mod_pos(gamma1 - t0);
-        p.0[4 * i + 1] = mod_pos(gamma1 - t1);
-        p.0[4 * i + 2] = mod_pos(gamma1 - t2);
-        p.0[4 * i + 3] = mod_pos(gamma1 - t3);
+        p.0[4 * i] = mod_pos(gamma1.wrapping_sub(t0));
+        p.0[4 * i + 1] = mod_pos(gamma1.wrapping_sub(t1));
+        p.0[4 * i + 2] = mod_pos(gamma1.wrapping_sub(t2));
+        p.0[4 * i + 3] = mod_pos(gamma1.wrapping_sub(t3));
     }
     p
 }
@@ -945,8 +983,8 @@ fn unpack_z_20(bytes: &[u8], gamma1: i32) -> Poly {
         let b4 = i32::from(bytes[o + 4]);
         let t0 = (b0 | (b1 << 8) | (b2 << 16)) & 0xF_FFFF;
         let t1 = ((b2 >> 4) | (b3 << 4) | (b4 << 12)) & 0xF_FFFF;
-        p.0[2 * i] = mod_pos(gamma1 - t0);
-        p.0[2 * i + 1] = mod_pos(gamma1 - t1);
+        p.0[2 * i] = mod_pos(gamma1.wrapping_sub(t0));
+        p.0[2 * i + 1] = mod_pos(gamma1.wrapping_sub(t1));
     }
     p
 }
@@ -990,14 +1028,14 @@ fn pack_w1(p: &Poly, gamma2: i32, out: &mut [u8]) {
     }
 }
 
-/// FIPS 204 Algorithm 20: `HintBitPack`.
+/// FIPS 204 Algorithm 20: `HintBitPack` (run only on the public accepted signature hints).
 #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
-fn pack_hints<const K: usize>(hints: &[[bool; N]; K], omega: usize, out: &mut [u8]) {
+fn pack_hints<const K: usize>(hints: &[[u8; N]; K], omega: usize, out: &mut [u8]) {
     out.fill(0);
     let mut idx = 0usize;
     for (i, row) in hints.iter().enumerate() {
         for (j, &flag) in row.iter().enumerate() {
-            if flag {
+            if flag != 0 {
                 out[idx] = j as u8;
                 idx += 1;
             }
@@ -1072,6 +1110,7 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
     let mut reader = xof.finalize_xof();
     let mut seed_buf = [0u8; 128];
     reader.squeeze(&mut seed_buf);
+    reader.zeroize();
 
     let mut rho = [0u8; 32];
     let mut rho_prime = [0u8; 64];
@@ -1089,7 +1128,7 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
     let mut s_all = [Poly::default(); 15]; // max L + K = 7 + 8 = 15 (ML-DSA-87)
     let mut s_idx = 0usize;
     while s_idx + 4 <= total_s {
-        let batch = rej_bounded_poly_x4(
+        let mut batch = rej_bounded_poly_x4(
             &rho_prime,
             [
                 s_idx as u16,
@@ -1100,6 +1139,7 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
             cfg.eta,
         );
         s_all[s_idx..s_idx + 4].copy_from_slice(&batch);
+        batch.zeroize();
         s_idx += 4;
     }
     while s_idx < total_s {
@@ -1146,6 +1186,7 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
             t1[i].0[c_idx] = hi;
             t0[i].0[c_idx] = lo;
         }
+        ti.zeroize();
     }
 
     // Encode `pk = rho || pack_t1(t1)`.
@@ -1185,26 +1226,144 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
     t0.zeroize();
 }
 
+/// Validates an expanded FIPS 204 secret key in constant time (verifying `s1`/`s2` `eta` bounds,
+/// `Power2Round` consistency of `t0` with `A*s1 + s2`, and `tr == SHAKE256(pk, 64)`), deriving the
+/// matching verifying key `(pk_out, tr_out)` on success.
+#[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
+fn mldsa_validate_sk_derive_pk<const K: usize, const L: usize>(
+    cfg: DsaCfg,
+    sk: &[u8],
+    pk_out: &mut [u8],
+    tr_out: &mut [u8; 64],
+) -> Result<(), MlDsaError> {
+    let mut rho = [0u8; 32];
+    rho.copy_from_slice(&sk[..32]);
+    let tr_stored = &sk[64..128];
+
+    let mut pos = 128usize;
+    let mut s1_hat = [Poly::default(); L];
+    let mut valid = Choice::TRUE;
+    for slot in &mut s1_hat {
+        let (p, ok) = unpack_eta_ct(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta);
+        valid &= ok;
+        *slot = p;
+        slot.ntt();
+        pos += cfg.eta_poly_bytes;
+    }
+    let mut s2 = [Poly::default(); K];
+    for slot in &mut s2 {
+        let (p, ok) = unpack_eta_ct(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta);
+        valid &= ok;
+        *slot = p;
+        pos += cfg.eta_poly_bytes;
+    }
+    let mut unpacked_t0 = [Poly::default(); K];
+    for slot in &mut unpacked_t0 {
+        *slot = unpack_t0(&sk[pos..pos + 416]);
+        pos += 416;
+    }
+
+    pk_out[..32].copy_from_slice(&rho);
+    let mut a_row = [Poly::default(); L];
+    for i in 0..K {
+        let mut j = 0usize;
+        while j + 4 <= L {
+            let batch = rej_ntt_poly_x4(
+                &rho,
+                [
+                    (j as u8, i as u8),
+                    ((j + 1) as u8, i as u8),
+                    ((j + 2) as u8, i as u8),
+                    ((j + 3) as u8, i as u8),
+                ],
+            );
+            a_row[j..j + 4].copy_from_slice(&batch);
+            j += 4;
+        }
+        while j < L {
+            a_row[j] = rej_ntt_poly(&rho, j as u8, i as u8);
+            j += 1;
+        }
+        let mut ti = Poly::mul_ntt_row_dot(&a_row, &s1_hat);
+        ti.inv_ntt();
+        ti.add_assign(&s2[i]);
+        let mut t1_i = Poly::default();
+        for c_idx in 0..N {
+            let (hi, lo) = power2round(ti.0[c_idx]);
+            t1_i.0[c_idx] = hi;
+            valid &= mod_pos(lo).ct_eq(&unpacked_t0[i].0[c_idx]);
+        }
+        ti.zeroize();
+        pack_t1(&t1_i, &mut pk_out[32 + i * 320..32 + (i + 1) * 320]);
+    }
+
+    s1_hat.zeroize();
+    s2.zeroize();
+    unpacked_t0.zeroize();
+
+    let mut tr_xof = Shake256::new();
+    tr_xof.update(pk_out);
+    tr_xof.finalize_xof().squeeze(tr_out);
+    valid &= ct_eq(tr_out, tr_stored);
+
+    if valid.to_bool() {
+        Ok(())
+    } else {
+        pk_out.zeroize();
+        tr_out.zeroize();
+        Err(MlDsaError::InvalidSecretKey)
+    }
+}
+
+/// Maximum rejection-sampling attempts before aborting (`(1 - 1/7)^1024 < 10^-68` for valid keys).
+const MAX_SIGN_ATTEMPTS: usize = 1024;
+
+/// RAII guard that volatile-zeroizes a secret [`Poly`] workspace slice on drop.
+struct PolySliceZeroizer<'a>(&'a mut [Poly]);
+
+impl Drop for PolySliceZeroizer<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        for p in self.0.iter_mut() {
+            p.zeroize();
+        }
+    }
+}
+
 #[allow(
     clippy::indexing_slicing,
     clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
     clippy::too_many_lines,
     clippy::too_many_arguments
 )]
-fn mldsa_sign_internal<const K: usize, const L: usize>(
+fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
     cfg: DsaCfg,
     sk: &[u8],
     msg: &[u8],
     ctx: &[u8],
     rnd: &[u8; 32],
     mut cached_a: Option<&mut [Poly]>,
+    secret_ws: &mut [Poly],
     sig_out: &mut [u8],
 ) -> Result<(), MlDsaError> {
     if ctx.len() > 255 {
         return Err(MlDsaError::ContextTooLong);
     }
+    rcore_sys::invariant!(secret_ws.len() >= 4 * L + 4 * K);
+    let ws_guard = PolySliceZeroizer(secret_ws);
 
-    // Unpack `sk = rho || K || tr || s1 || s2 || t0`.
+    // Carve `(s1_hat, s2_hat, t0_hat, y, y_hat, w, z, w_minus_cs2)` from `ws_guard.0` (zero stack arrays!).
+    let (s1_hat, rem) = ws_guard.0.split_at_mut(L);
+    let (s2_hat, rem) = rem.split_at_mut(K);
+    let (t0_hat, rem) = rem.split_at_mut(K);
+    let (y, rem) = rem.split_at_mut(L);
+    let (y_hat, rem) = rem.split_at_mut(L);
+    let (w, rem) = rem.split_at_mut(K);
+    let (z, rem) = rem.split_at_mut(L);
+    let (w_minus_cs2, _) = rem.split_at_mut(K);
+
+    // Unpack `sk = rho || K || tr || s1 || s2 || t0` in constant time.
     let mut rho = [0u8; 32];
     let mut k_seed = [0u8; 32];
     let mut tr = [0u8; 64];
@@ -1213,22 +1372,26 @@ fn mldsa_sign_internal<const K: usize, const L: usize>(
     tr.copy_from_slice(&sk[64..128]);
 
     let mut pos = 128usize;
-    let mut s1_hat = [Poly::default(); L];
-    for slot in &mut s1_hat {
-        *slot = unpack_eta(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta)
-            .ok_or(MlDsaError::InvalidSecretKey)?;
+    let mut eta_ok = Choice::TRUE;
+    for slot in s1_hat.iter_mut() {
+        let (p, ok) = unpack_eta_ct(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta);
+        eta_ok &= ok;
+        *slot = p;
         slot.ntt();
         pos += cfg.eta_poly_bytes;
     }
-    let mut s2_hat = [Poly::default(); K];
-    for slot in &mut s2_hat {
-        *slot = unpack_eta(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta)
-            .ok_or(MlDsaError::InvalidSecretKey)?;
+    for slot in s2_hat.iter_mut() {
+        let (p, ok) = unpack_eta_ct(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta);
+        eta_ok &= ok;
+        *slot = p;
         slot.ntt();
         pos += cfg.eta_poly_bytes;
     }
-    let mut t0_hat = [Poly::default(); K];
-    for slot in &mut t0_hat {
+    if !eta_ok.to_bool() {
+        k_seed.zeroize();
+        return Err(MlDsaError::InvalidSecretKey);
+    }
+    for slot in t0_hat.iter_mut() {
         *slot = unpack_t0(&sk[pos..pos + 416]);
         slot.ntt();
         pos += 416;
@@ -1249,9 +1412,12 @@ fn mldsa_sign_internal<const K: usize, const L: usize>(
     rpp_xof.update(&k_seed);
     rpp_xof.update(rnd);
     rpp_xof.update(&mu);
-    rpp_xof.finalize_xof().squeeze(&mut rho_pp);
+    let mut rpp_reader = rpp_xof.finalize_xof();
+    rpp_reader.squeeze(&mut rho_pp);
+    rpp_reader.zeroize();
+    k_seed.zeroize();
 
-    // Optionally pre-expand `A_hat` into caller's scratch slice (`K * L` polys) in 4-way batches.
+    // Pre-expand `A_hat` into caller's scratch slice (`K * L` polys) in 4-way batches if provided.
     if let Some(a_buf) = cached_a.as_deref_mut()
         && a_buf.len() >= K * L
     {
@@ -1276,13 +1442,15 @@ fn mldsa_sign_internal<const K: usize, const L: usize>(
     let mut kappa = 0u16;
     let mut w1_poly_buf = [0u8; 192]; // max(192, 128)
     let mut c_tilde = [0u8; 64]; // max(32, 48, 64)
+    let mut hints = [[0u8; N]; K];
+    let z_bound = (cfg.gamma1 - cfg.beta) as u32;
+    let r0_bound = (cfg.gamma2 - cfg.beta) as u32;
+    let ct0_bound = cfg.gamma2 as u32;
 
-    loop {
-        let mut y = [Poly::default(); L];
-        let mut y_hat = [Poly::default(); L];
+    for _attempt in 0..MAX_SIGN_ATTEMPTS {
         let mut j = 0usize;
         while j + 4 <= L {
-            let batch = expand_mask_poly_x4(
+            let mut batch = expand_mask_poly_x4(
                 &rho_pp,
                 [
                     kappa.wrapping_add(j as u16),
@@ -1293,6 +1461,7 @@ fn mldsa_sign_internal<const K: usize, const L: usize>(
                 cfg.gamma1,
             );
             y[j..j + 4].copy_from_slice(&batch);
+            batch.zeroize();
             j += 4;
         }
         while j < L {
@@ -1306,14 +1475,13 @@ fn mldsa_sign_internal<const K: usize, const L: usize>(
         kappa = kappa.wrapping_add(L as u16);
 
         // `w = NTT^-1(A_hat * y_hat)` and hash `w1` into `c_tilde`.
-        let mut w = [Poly::default(); K];
         let mut c_xof = Shake256::new();
         c_xof.update(&mu);
         for i in 0..K {
             if let Some(a_buf) = cached_a.as_deref()
                 && a_buf.len() >= K * L
             {
-                w[i] = Poly::mul_ntt_row_dot(&a_buf[i * L..(i + 1) * L], &y_hat);
+                w[i] = Poly::mul_ntt_row_dot(&a_buf[i * L..(i + 1) * L], y_hat);
             } else {
                 let mut a_row = [Poly::default(); L];
                 let mut col = 0usize;
@@ -1334,7 +1502,7 @@ fn mldsa_sign_internal<const K: usize, const L: usize>(
                     a_row[col] = rej_ntt_poly(&rho, col as u8, i as u8);
                     col += 1;
                 }
-                w[i] = Poly::mul_ntt_row_dot(&a_row, &y_hat);
+                w[i] = Poly::mul_ntt_row_dot(&a_row, y_hat);
             }
             w[i].inv_ntt();
             let mut w1_i = Poly::default();
@@ -1342,8 +1510,10 @@ fn mldsa_sign_internal<const K: usize, const L: usize>(
                 w1_i.0[coeff_idx] = high_bits(w[i].0[coeff_idx], cfg.gamma2);
             }
             pack_w1(&w1_i, cfg.gamma2, &mut w1_poly_buf[..cfg.w1_poly_bytes]);
+            w1_i.zeroize();
             c_xof.update(&w1_poly_buf[..cfg.w1_poly_bytes]);
         }
+        w1_poly_buf.zeroize();
         c_xof
             .finalize_xof()
             .squeeze(&mut c_tilde[..cfg.c_tilde_len]);
@@ -1351,107 +1521,208 @@ fn mldsa_sign_internal<const K: usize, const L: usize>(
         let mut c_hat = sample_in_ball(&c_tilde[..cfg.c_tilde_len], cfg.tau);
         c_hat.ntt();
 
-        // Check `z = y + cs1` norm bound `< gamma1 - beta`.
-        let mut z = [Poly::default(); L];
-        let mut reject = false;
-        for j in 0..L {
-            let mut cs1_j = c_hat.mul_ntt(&s1_hat[j]);
+        // Stage 1: evaluate `z = y + cs1` across ALL `L` polynomials with zero early exit.
+        let mut z_reject = Choice::FALSE;
+        for col in 0..L {
+            let mut cs1_j = c_hat.mul_ntt(&s1_hat[col]);
             cs1_j.inv_ntt();
-            z[j] = y[j].add(&cs1_j);
-            if inf_norm(&z[j]) >= cfg.gamma1 - cfg.beta {
-                reject = true;
-                break;
-            }
+            z[col] = y[col].add(&cs1_j);
+            cs1_j.zeroize();
+            z_reject |= ct_ge_u32(inf_norm(&z[col]) as u32, z_bound);
         }
-        if reject {
-            y.zeroize();
-            y_hat.zeroize();
-            z.zeroize();
+        if z_reject.to_bool() {
             continue;
         }
 
-        // Check `r0 = LowBits(w - cs2)` norm bound `< gamma2 - beta`.
-        let mut w_minus_cs2 = [Poly::default(); K];
+        // Stage 2: evaluate `r0 = LowBits(w - cs2)` across ALL `K` polynomials branchlessly.
+        let mut r0_reject = Choice::FALSE;
         for i in 0..K {
             let mut cs2_i = c_hat.mul_ntt(&s2_hat[i]);
             cs2_i.inv_ntt();
             w_minus_cs2[i] = w[i].sub(&cs2_i);
+            cs2_i.zeroize();
             let mut r0_max = 0i32;
             for &coeff in &w_minus_cs2[i].0 {
-                let lb = low_bits(coeff, cfg.gamma2).abs();
-                if lb > r0_max {
-                    r0_max = lb;
-                }
+                let lb = branchless_abs_i32(low_bits(coeff, cfg.gamma2));
+                let gt = r0_max.wrapping_sub(lb) >> 31;
+                r0_max = (lb & gt) | (r0_max & !gt);
             }
-            if r0_max >= cfg.gamma2 - cfg.beta {
-                reject = true;
-                break;
-            }
+            r0_reject |= ct_ge_u32(r0_max as u32, r0_bound);
         }
-        if reject {
-            y.zeroize();
-            y_hat.zeroize();
-            z.zeroize();
+        if r0_reject.to_bool() {
             continue;
         }
 
-        // Check `ct0` norm `< gamma2` and compute hints `h = MakeHint(-ct0, w - cs2 + ct0)`.
-        let mut hints = [[false; N]; K];
-        let mut hint_count = 0usize;
+        // Stage 3: evaluate `ct0` norm `< gamma2` and `MakeHint` across ALL `K` polynomials branchlessly.
+        let mut h_reject = Choice::FALSE;
+        let mut hint_count = 0u32;
         for i in 0..K {
             let mut ct0_i = c_hat.mul_ntt(&t0_hat[i]);
             ct0_i.inv_ntt();
-            if inf_norm(&ct0_i) >= cfg.gamma2 {
-                reject = true;
-                break;
-            }
-            let r_plus = w_minus_cs2[i].add(&ct0_i);
+            h_reject |= ct_ge_u32(inf_norm(&ct0_i) as u32, ct0_bound);
+            let mut r_plus = w_minus_cs2[i].add(&ct0_i);
             for coeff_idx in 0..N {
                 let neg_ct0 = mod_sub(0, ct0_i.0[coeff_idx]);
-                if make_hint(neg_ct0, r_plus.0[coeff_idx], cfg.gamma2) {
-                    hints[i][coeff_idx] = true;
-                    hint_count += 1;
-                }
+                let h_bit = make_hint_ct(neg_ct0, r_plus.0[coeff_idx], cfg.gamma2).unwrap_u8();
+                hints[i][coeff_idx] = h_bit;
+                hint_count = hint_count.wrapping_add(u32::from(h_bit));
             }
-            if hint_count > cfg.omega {
-                reject = true;
-                break;
-            }
+            ct0_i.zeroize();
+            r_plus.zeroize();
         }
-        if reject {
-            y.zeroize();
-            y_hat.zeroize();
-            z.zeroize();
+        h_reject |= ct_gt_u32(hint_count, cfg.omega as u32);
+        if h_reject.to_bool() {
+            hints.zeroize();
             continue;
         }
 
-        // Pack final signature `c_tilde || pack_z(z) || pack_hints(hints)`.
+        // Candidate accepted: `(c_tilde, z, hints)` is now the public signature.
         sig_out[..cfg.c_tilde_len].copy_from_slice(&c_tilde[..cfg.c_tilde_len]);
         let mut spos = cfg.c_tilde_len;
-        for z_j in &z {
+        for z_j in z.iter() {
             pack_z(z_j, cfg.gamma1, &mut sig_out[spos..spos + cfg.z_poly_bytes]);
             spos += cfg.z_poly_bytes;
         }
         pack_hints::<K>(&hints, cfg.omega, &mut sig_out[spos..]);
-
-        y.zeroize();
-        y_hat.zeroize();
-        z.zeroize();
-        break;
+        hints.zeroize();
+        rho_pp.zeroize();
+        return Ok(());
     }
 
-    k_seed.zeroize();
+    hints.zeroize();
     rho_pp.zeroize();
+    Err(MlDsaError::InvalidSecretKey)
+}
+
+/// Branchless single-attempt ML-DSA-65 candidate evaluation anchor for Valgrind `ctgrind`
+/// auditing (verifies zero secret-dependent jumps or memory accesses across `s1`/`s2`/`t0`
+/// unpacking, NTT/INTT, norm checks, `Decompose`/`LowBits`, `MakeHint`, and `pack_z`).
+#[doc(hidden)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
+pub fn __audit_mldsa65_ct_candidate(
+    sk_secret_tail: &[u8; 3904],
+    c_tilde: &[u8; 48],
+    y_seed: &[u8; 64],
+    z_packed_out: &mut [u8; 3200],
+) -> Choice {
+    const K: usize = 6;
+    const L: usize = 5;
+    let cfg = CFG_65;
+
+    let mut pos = 0usize;
+    let mut ok = Choice::TRUE;
+    let mut s1_hat = [Poly::default(); L];
+    for slot in &mut s1_hat {
+        let (p, e_ok) = unpack_eta_ct(&sk_secret_tail[pos..pos + cfg.eta_poly_bytes], cfg.eta);
+        ok &= e_ok;
+        *slot = p;
+        slot.ntt();
+        pos += cfg.eta_poly_bytes;
+    }
+    let mut s2_hat = [Poly::default(); K];
+    for slot in &mut s2_hat {
+        let (p, e_ok) = unpack_eta_ct(&sk_secret_tail[pos..pos + cfg.eta_poly_bytes], cfg.eta);
+        ok &= e_ok;
+        *slot = p;
+        slot.ntt();
+        pos += cfg.eta_poly_bytes;
+    }
+    let mut t0_hat = [Poly::default(); K];
+    for slot in &mut t0_hat {
+        *slot = unpack_t0(&sk_secret_tail[pos..pos + 416]);
+        slot.ntt();
+        pos += 416;
+    }
+
+    let mut y = [Poly::default(); L];
+    for (j, y_slot) in y.iter_mut().enumerate() {
+        *y_slot = expand_mask_poly(y_seed, j as u16, cfg.gamma1);
+    }
+    let w = [Poly::default(); K];
+    let mut c_hat = sample_in_ball(c_tilde, cfg.tau);
+    c_hat.ntt();
+
+    let mut reject = !ok;
+    for j in 0..L {
+        let mut cs1_j = c_hat.mul_ntt(&s1_hat[j]);
+        cs1_j.inv_ntt();
+        let z_j = y[j].add(&cs1_j);
+        cs1_j.zeroize();
+        reject |= ct_ge_u32(inf_norm(&z_j) as u32, (cfg.gamma1 - cfg.beta) as u32);
+        pack_z(&z_j, cfg.gamma1, &mut z_packed_out[j * 640..(j + 1) * 640]);
+    }
+    let mut hint_count = 0u32;
+    for i in 0..K {
+        let mut cs2_i = c_hat.mul_ntt(&s2_hat[i]);
+        cs2_i.inv_ntt();
+        let w_m = w[i].sub(&cs2_i);
+        cs2_i.zeroize();
+        let mut r0_max = 0i32;
+        for &coeff in &w_m.0 {
+            let lb = branchless_abs_i32(low_bits(coeff, cfg.gamma2));
+            let gt = r0_max.wrapping_sub(lb) >> 31;
+            r0_max = (lb & gt) | (r0_max & !gt);
+        }
+        reject |= ct_ge_u32(r0_max as u32, (cfg.gamma2 - cfg.beta) as u32);
+
+        let mut t0_prod = c_hat.mul_ntt(&t0_hat[i]);
+        t0_prod.inv_ntt();
+        reject |= ct_ge_u32(inf_norm(&t0_prod) as u32, cfg.gamma2 as u32);
+        let r_plus = w_m.add(&t0_prod);
+        for coeff_idx in 0..N {
+            let neg_ct0 = mod_sub(0, t0_prod.0[coeff_idx]);
+            let h_bit = make_hint_ct(neg_ct0, r_plus.0[coeff_idx], cfg.gamma2).unwrap_u8();
+            hint_count = hint_count.wrapping_add(u32::from(h_bit));
+        }
+        t0_prod.zeroize();
+    }
+    reject |= ct_gt_u32(hint_count, cfg.omega as u32);
     s1_hat.zeroize();
     s2_hat.zeroize();
     t0_hat.zeroize();
-    Ok(())
+    y.zeroize();
+    !reject
+}
+
+/// Dual-ISA NTT/INTT/mul_ntt/row_dot equivalence self-test (`BASELINE` vs `cached()`).
+#[doc(hidden)]
+#[must_use]
+pub fn __test_mldsa_ntt_dual_isa(seed: &[u8; 32]) -> bool {
+    let p0 = rej_ntt_poly(seed, 0, 0);
+    let p1 = rej_ntt_poly(seed, 1, 0);
+    let mut f_base = p0;
+    let mut f_simd = p0;
+    f_base.ntt_with_features(CpuFeatures::BASELINE);
+    f_simd.ntt_with_features(CpuFeatures::cached());
+    if f_base.0 != f_simd.0 {
+        return false;
+    }
+    let m_base = f_base.mul_ntt_with_features(&p1, CpuFeatures::BASELINE);
+    let m_simd = f_simd.mul_ntt_with_features(&p1, CpuFeatures::cached());
+    if m_base.0 != m_simd.0 {
+        return false;
+    }
+    let row_a = [f_base, p1];
+    let row_b = [p1, f_base];
+    let d_base = Poly::mul_ntt_row_dot_with_features(&row_a, &row_b, CpuFeatures::BASELINE);
+    let d_simd = Poly::mul_ntt_row_dot_with_features(&row_a, &row_b, CpuFeatures::cached());
+    if d_base.0 != d_simd.0 {
+        return false;
+    }
+    f_base.inv_ntt_with_features(CpuFeatures::BASELINE);
+    f_simd.inv_ntt_with_features(CpuFeatures::cached());
+    f_base.0 == f_simd.0 && f_base.0 == p0.0
 }
 
 #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
 fn mldsa_verify_internal<const K: usize, const L: usize>(
     cfg: DsaCfg,
     pk: &[u8],
+    tr: &[u8; 64],
     msg: &[u8],
     ctx: &[u8],
     sig: &[u8],
@@ -1477,14 +1748,9 @@ fn mldsa_verify_internal<const K: usize, const L: usize>(
     let mut rho = [0u8; 32];
     rho.copy_from_slice(&pk[..32]);
 
-    let mut tr = [0u8; 64];
-    let mut tr_xof = Shake256::new();
-    tr_xof.update(pk);
-    tr_xof.finalize_xof().squeeze(&mut tr);
-
     let mut mu = [0u8; 64];
     let mut mu_xof = Shake256::new();
-    mu_xof.update(&tr);
+    mu_xof.update(tr);
     mu_xof.update(&[0x00, ctx.len() as u8]);
     mu_xof.update(ctx);
     mu_xof.update(msg);
@@ -1567,11 +1833,21 @@ macro_rules! define_mldsa_variant {
         OID = $oid:expr,
         TLS_SCHEME = $tls_scheme:expr
     ) => {
-        /// ML-DSA verifying (public) key.
-        #[derive(Clone, PartialEq, Eq)]
+        /// ML-DSA verifying (public) key (with precomputed `tr = SHAKE256(pk, 64)`).
+        #[derive(Clone)]
         pub struct $pk_ty {
             bytes: [u8; $pk_len],
+            tr: [u8; 64],
         }
+
+        impl PartialEq for $pk_ty {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                self.bytes == other.bytes
+            }
+        }
+
+        impl Eq for $pk_ty {}
 
         impl fmt::Debug for $pk_ty {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1586,13 +1862,17 @@ macro_rules! define_mldsa_variant {
             pub const TLS_SIGNATURE_SCHEME: u16 = $tls_scheme;
             pub const LEN: usize = $pk_len;
 
-            pub const fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
+            pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
                 if bytes.len() != $pk_len {
                     return Err(MlDsaError::InvalidPublicKey);
                 }
                 let mut arr = [0u8; $pk_len];
                 arr.copy_from_slice(bytes);
-                Ok(Self { bytes: arr })
+                let mut tr = [0u8; 64];
+                let mut tr_xof = Shake256::new();
+                tr_xof.update(&arr);
+                tr_xof.finalize_xof().squeeze(&mut tr);
+                Ok(Self { bytes: arr, tr })
             }
 
             /// Parses an X.509 `SubjectPublicKeyInfo` DER per RFC 9881 (requiring exact OID
@@ -1607,6 +1887,13 @@ macro_rules! define_mldsa_variant {
             #[inline]
             pub const fn as_bytes(&self) -> &[u8; $pk_len] {
                 &self.bytes
+            }
+
+            /// Precomputed 64-byte FIPS 204 public-key transcript hash `tr = SHAKE256(pk, 64)`.
+            #[must_use]
+            #[inline]
+            pub const fn transcript_hash(&self) -> &[u8; 64] {
+                &self.tr
             }
 
             /// Verifies a pure ML-DSA signature with empty context `""` (FIPS 204 §5.3).
@@ -1624,6 +1911,7 @@ macro_rules! define_mldsa_variant {
                 mldsa_verify_internal::<$k, $l>(
                     $cfg,
                     &self.bytes,
+                    &self.tr,
                     message,
                     context,
                     &signature.bytes,
@@ -1664,9 +1952,10 @@ macro_rules! define_mldsa_variant {
             }
         }
 
-        /// ML-DSA signing (private) key (volatile-zeroized on [`Drop`]).
+        /// ML-DSA signing (private) key (validated for consistency and volatile-zeroized on [`Drop`]).
         pub struct $sk_ty {
             bytes: SecretBytes<$sk_len>,
+            pk: $pk_ty,
         }
 
         impl fmt::Debug for $sk_ty {
@@ -1685,30 +1974,52 @@ macro_rules! define_mldsa_variant {
         impl $sk_ty {
             pub const LEN: usize = $sk_len;
 
+            /// Parses and validates an expanded FIPS 204 signing key in constant time (verifying
+            /// `s1`/`s2` `eta` bounds, `Power2Round` consistency of `t0`, and `tr == SHAKE256(pk)`).
             pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
                 if bytes.len() != $sk_len {
                     return Err(MlDsaError::InvalidSecretKey);
                 }
-                let mut arr = [0u8; $sk_len];
-                arr.copy_from_slice(bytes);
-                let sk = Self {
-                    bytes: SecretBytes::new(arr),
-                };
-                arr.zeroize();
-                Ok(sk)
+                let mut pk_bytes = [0u8; $pk_len];
+                let mut tr = [0u8; 64];
+                mldsa_validate_sk_derive_pk::<$k, $l>($cfg, bytes, &mut pk_bytes, &mut tr)?;
+                let mut sk_bytes = SecretBytes::<$sk_len>::zeroed();
+                sk_bytes.expose_secret_mut().copy_from_slice(bytes);
+                Ok(Self {
+                    bytes: sk_bytes,
+                    pk: $pk_ty {
+                        bytes: pk_bytes,
+                        tr,
+                    },
+                })
             }
 
             /// Generates an ML-DSA keypair deterministically from a 32-byte seed `xi` (FIPS 204 Alg. 6).
             #[must_use]
             pub fn from_seed(xi: &[u8; 32]) -> (Self, $pk_ty) {
-                let mut pk = [0u8; $pk_len];
-                let mut sk = [0u8; $sk_len];
-                mldsa_keygen_internal::<$k, $l>($cfg, xi, &mut pk, &mut sk);
-                let sk_wrap = Self {
-                    bytes: SecretBytes::new(sk),
+                let mut pk_bytes = [0u8; $pk_len];
+                let mut sk_bytes = SecretBytes::<$sk_len>::zeroed();
+                mldsa_keygen_internal::<$k, $l>(
+                    $cfg,
+                    xi,
+                    &mut pk_bytes,
+                    sk_bytes.expose_secret_mut(),
+                );
+                let mut tr = [0u8; 64];
+                if let Some(src) = sk_bytes.expose_secret().get(64..128) {
+                    tr.copy_from_slice(src);
+                }
+                let pk = $pk_ty {
+                    bytes: pk_bytes,
+                    tr,
                 };
-                sk.zeroize();
-                (sk_wrap, $pk_ty { bytes: pk })
+                (
+                    Self {
+                        bytes: sk_bytes,
+                        pk: pk.clone(),
+                    },
+                    pk,
+                )
             }
 
             /// Generates a fresh ML-DSA keypair using explicit randomness from `rng`.
@@ -1719,6 +2030,13 @@ macro_rules! define_mldsa_variant {
                 let pair = Self::from_seed(&xi);
                 xi.zeroize();
                 pair
+            }
+
+            /// Returns the corresponding [`VerifyingKey`]($pk_ty).
+            #[must_use]
+            #[inline]
+            pub const fn verifying_key(&self) -> &$pk_ty {
+                &self.pk
             }
 
             #[must_use]
@@ -1740,8 +2058,8 @@ macro_rules! define_mldsa_variant {
                 res
             }
 
-            /// Fast scratch-accelerated hedged signing (caches expanded matrix `A_hat` in `scratch`
-            /// across rejection iterations; zero large stack arrays).
+            /// Fast scratch-accelerated hedged signing (carves expanded `A_hat` and all secret
+            /// polynomial workspaces from `scratch`; zero large stack arrays, volatile-zeroized on return).
             pub fn sign_in<R: RngCore + ?Sized>(
                 &self,
                 scratch: &mut Scratch<'_>,
@@ -1765,27 +2083,40 @@ macro_rules! define_mldsa_variant {
                 self.sign_with_rnd(message, context, &[0u8; 32])
             }
 
-            /// Signs with explicit 32-byte `rnd` (streaming `A_hat` with low stack footprint).
+            /// Scratch-backed deterministic pure ML-DSA signing (`rnd = [0u8; 32]`).
+            pub fn sign_deterministic_in(
+                &self,
+                scratch: &mut Scratch<'_>,
+                message: &[u8],
+                context: &[u8],
+            ) -> Result<$sig_ty, MlDsaError> {
+                self.sign_in_with_rnd(scratch, message, context, &[0u8; 32])
+            }
+
+            /// Signs with explicit 32-byte `rnd` (streaming `A_hat` without requiring a `Scratch`).
+            #[allow(clippy::large_stack_arrays)]
             pub fn sign_with_rnd(
                 &self,
                 message: &[u8],
                 context: &[u8],
                 rnd: &[u8; 32],
             ) -> Result<$sig_ty, MlDsaError> {
+                let mut ws = [Poly::default(); 4 * $l + 4 * $k];
                 let mut sig = [0u8; $sig_len];
-                mldsa_sign_internal::<$k, $l>(
+                mldsa_sign_with_workspace::<$k, $l>(
                     $cfg,
                     self.bytes.expose_secret(),
                     message,
                     context,
                     rnd,
                     None,
+                    &mut ws,
                     &mut sig,
                 )?;
                 Ok($sig_ty { bytes: sig })
             }
 
-            /// Scratch-accelerated signing with explicit `rnd`.
+            /// Scratch-accelerated signing with explicit `rnd` (zero large polynomial arrays on stack).
             pub fn sign_in_with_rnd(
                 &self,
                 scratch: &mut Scratch<'_>,
@@ -1794,17 +2125,20 @@ macro_rules! define_mldsa_variant {
                 rnd: &[u8; 32],
             ) -> Result<$sig_ty, MlDsaError> {
                 let mut scope = scratch.scope();
-                let a_buf = scope
-                    .alloc_copied($k * $l, Poly::default())
+                let total_polys = $k * $l + 4 * $l + 4 * $k;
+                let all_polys = scope
+                    .alloc_copied(total_polys, Poly::default())
                     .map_err(MlDsaError::Alloc)?;
+                let (a_buf, secret_ws) = all_polys.split_at_mut($k * $l);
                 let mut sig = [0u8; $sig_len];
-                mldsa_sign_internal::<$k, $l>(
+                mldsa_sign_with_workspace::<$k, $l>(
                     $cfg,
                     self.bytes.expose_secret(),
                     message,
                     context,
                     rnd,
                     Some(a_buf),
+                    secret_ws,
                     &mut sig,
                 )?;
                 Ok($sig_ty { bytes: sig })

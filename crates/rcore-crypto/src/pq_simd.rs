@@ -1,77 +1,132 @@
-//! AVX2 SIMD NTT / Inverse-NTT kernels for ML-KEM (16-wide `i16`) and ML-DSA (8-wide `i32`).
+//! AVX2 SIMD NTT, Inverse-NTT, and pointwise polynomial kernels for ML-KEM (16-wide `i16`)
+//! and ML-DSA (8-wide `i32`).
 //!
 //! All functions emitting AVX2 instructions are isolated inside `.rcore_isa` and dispatched at
-//! runtime via `CpuFeatures::cached().has_x86_avx2()`, keeping `mlkem.rs` and `mldsa.rs` 100%
-//! `#[forbid(unsafe_code)]`.
+//! runtime via `CpuFeatures`, keeping `mlkem.rs` and `mldsa.rs` 100% `#[forbid(unsafe_code)]`.
 
-#[cfg(all(not(miri), target_arch = "x86_64"))]
+#![allow(clippy::missing_const_for_fn)]
+
 use rcore_sys::CpuFeatures;
 
 /// Attempts AVX2 8-wide forward NTT for ML-DSA (`q = 8_380_417`), returning `true` if executed.
 #[inline]
-#[allow(clippy::missing_const_for_fn)]
-pub(crate) fn try_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: &[i32; 256]) -> bool {
+pub(crate) fn try_mldsa_ntt_with_features(
+    coeffs: &mut [i32; 256],
+    zetas_mont: &[i32; 256],
+    features: CpuFeatures,
+) -> bool {
     #[cfg(all(not(miri), target_arch = "x86_64"))]
-    if CpuFeatures::cached().has_x86_avx2() {
-        // SAFETY: `CpuFeatures::cached()` verified AVX2.
+    if features.intersection(CpuFeatures::cached()).has_x86_avx2() {
+        // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying AVX2.
         #[allow(unsafe_code)]
         unsafe {
             __rcore_isa_avx2_mldsa_ntt(coeffs, zetas_mont);
         }
         return true;
     }
-    let _ = (coeffs, zetas_mont);
+    let _ = (coeffs, zetas_mont, features);
     false
 }
 
 /// Attempts AVX2 8-wide inverse NTT for ML-DSA (`q = 8_380_417`), returning `true` if executed.
 #[inline]
-#[allow(clippy::missing_const_for_fn)]
-pub(crate) fn try_mldsa_inv_ntt(coeffs: &mut [i32; 256], neg_zetas_mont: &[i32; 256]) -> bool {
+pub(crate) fn try_mldsa_inv_ntt_with_features(
+    coeffs: &mut [i32; 256],
+    neg_zetas_mont: &[i32; 256],
+    features: CpuFeatures,
+) -> bool {
     #[cfg(all(not(miri), target_arch = "x86_64"))]
-    if CpuFeatures::cached().has_x86_avx2() {
-        // SAFETY: `CpuFeatures::cached()` verified AVX2.
+    if features.intersection(CpuFeatures::cached()).has_x86_avx2() {
+        // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying AVX2.
         #[allow(unsafe_code)]
         unsafe {
             __rcore_isa_avx2_mldsa_inv_ntt(coeffs, neg_zetas_mont);
         }
         return true;
     }
-    let _ = (coeffs, neg_zetas_mont);
+    let _ = (coeffs, neg_zetas_mont, features);
+    false
+}
+
+/// Attempts AVX2 8-wide pointwise NTT multiply `(lhs * rhs) mod Q` for ML-DSA.
+#[inline]
+pub(crate) fn try_mldsa_mul_ntt_with_features(
+    lhs: &[i32; 256],
+    rhs: &[i32; 256],
+    out: &mut [i32; 256],
+    features: CpuFeatures,
+) -> bool {
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    if features.intersection(CpuFeatures::cached()).has_x86_avx2() {
+        // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying AVX2.
+        #[allow(unsafe_code)]
+        unsafe {
+            __rcore_isa_avx2_mldsa_mul_ntt(lhs, rhs, out);
+        }
+        return true;
+    }
+    let _ = (lhs, rhs, out, features);
+    false
+}
+
+/// Attempts AVX2 8-wide NTT row dot product `sum_j (a_row[j] * b_vec[j]) mod Q` for ML-DSA.
+#[inline]
+pub(crate) fn try_mldsa_row_dot_with_features(
+    a_row: &[crate::mldsa::Poly],
+    b_vec: &[crate::mldsa::Poly],
+    out: &mut [i32; 256],
+    features: CpuFeatures,
+) -> bool {
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    if features.intersection(CpuFeatures::cached()).has_x86_avx2() {
+        // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying AVX2.
+        #[allow(unsafe_code)]
+        unsafe {
+            __rcore_isa_avx2_mldsa_row_dot(a_row, b_vec, out);
+        }
+        return true;
+    }
+    let _ = (a_row, b_vec, out, features);
     false
 }
 
 /// Attempts AVX2 16-wide forward NTT for ML-KEM (`q = 3329`), returning `true` if executed.
 #[inline]
-#[allow(clippy::missing_const_for_fn)]
-pub(crate) fn try_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: &[i16; 128]) -> bool {
+pub(crate) fn try_mlkem_ntt_with_features(
+    coeffs: &mut [i16; 256],
+    zetas_mont: &[i16; 128],
+    features: CpuFeatures,
+) -> bool {
     #[cfg(all(not(miri), target_arch = "x86_64"))]
-    if CpuFeatures::cached().has_x86_avx2() {
-        // SAFETY: `CpuFeatures::cached()` verified AVX2.
+    if features.intersection(CpuFeatures::cached()).has_x86_avx2() {
+        // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying AVX2.
         #[allow(unsafe_code)]
         unsafe {
             __rcore_isa_avx2_mlkem_ntt(coeffs, zetas_mont);
         }
         return true;
     }
-    let _ = (coeffs, zetas_mont);
+    let _ = (coeffs, zetas_mont, features);
     false
 }
 
 /// Attempts AVX2 16-wide inverse NTT for ML-KEM (`q = 3329`), returning `true` if executed.
 #[inline]
-#[allow(clippy::missing_const_for_fn)]
-pub(crate) fn try_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mont: &[i16; 128]) -> bool {
+pub(crate) fn try_mlkem_inv_ntt_with_features(
+    coeffs: &mut [i16; 256],
+    zetas_mont: &[i16; 128],
+    features: CpuFeatures,
+) -> bool {
     #[cfg(all(not(miri), target_arch = "x86_64"))]
-    if CpuFeatures::cached().has_x86_avx2() {
-        // SAFETY: `CpuFeatures::cached()` verified AVX2.
+    if features.intersection(CpuFeatures::cached()).has_x86_avx2() {
+        // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying AVX2.
         #[allow(unsafe_code)]
         unsafe {
             __rcore_isa_avx2_mlkem_inv_ntt(coeffs, zetas_mont);
         }
         return true;
     }
-    let _ = (coeffs, zetas_mont);
+    let _ = (coeffs, zetas_mont, features);
     false
 }
 
@@ -157,6 +212,87 @@ fn __rcore_isa_avx2_store_i32x8(
         .cast::<core::arch::x86_64::__m256i>();
     // SAFETY: `idx + 8 <= 256` and `_mm256_storeu_si256` permits unaligned stores.
     unsafe { core::arch::x86_64::_mm256_storeu_si256(ptr, v) }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline]
+#[allow(unsafe_code)]
+fn __rcore_isa_avx2_mldsa_canon_mont8(
+    r: core::arch::x86_64::__m256i,
+    q_vec: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_and_si256, _mm256_srai_epi32, _mm256_sub_epi32,
+    };
+    let pos = _mm256_add_epi32(r, _mm256_and_si256(_mm256_srai_epi32::<31>(r), q_vec));
+    let diff = _mm256_sub_epi32(pos, q_vec);
+    _mm256_add_epi32(diff, _mm256_and_si256(_mm256_srai_epi32::<31>(diff), q_vec))
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(unsafe_code)]
+unsafe fn __rcore_isa_avx2_mldsa_mul_ntt(lhs: &[i32; 256], rhs: &[i32; 256], out: &mut [i32; 256]) {
+    use core::arch::x86_64::_mm256_set1_epi32;
+    let q_vec = _mm256_set1_epi32(8_380_417);
+    let qinv_vec = _mm256_set1_epi32(58_728_449);
+    let r2_vec = _mm256_set1_epi32(2_365_951);
+
+    let mut idx = 0usize;
+    while idx < 256 {
+        let a = __rcore_isa_avx2_load_i32x8(lhs, idx);
+        let b = __rcore_isa_avx2_load_i32x8(rhs, idx);
+        let prod = __rcore_isa_avx2_mldsa_mont_mul8(a, b, q_vec, qinv_vec);
+        let red = __rcore_isa_avx2_mldsa_mont_mul8(prod, r2_vec, q_vec, qinv_vec);
+        __rcore_isa_avx2_store_i32x8(out, idx, __rcore_isa_avx2_mldsa_canon_mont8(red, q_vec));
+        idx += 8;
+    }
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::indexing_slicing)]
+unsafe fn __rcore_isa_avx2_mldsa_row_dot(
+    a_row: &[crate::mldsa::Poly],
+    b_vec: &[crate::mldsa::Poly],
+    out: &mut [i32; 256],
+) {
+    use core::arch::x86_64::{
+        _mm256_add_epi64, _mm256_blend_epi32, _mm256_mul_epi32, _mm256_set1_epi32,
+        _mm256_setzero_si256, _mm256_srli_epi64, _mm256_sub_epi64,
+    };
+    let q_vec = _mm256_set1_epi32(8_380_417);
+    let qinv_vec = _mm256_set1_epi32(58_728_449);
+    let r2_vec = _mm256_set1_epi32(2_365_951);
+    let cols = a_row.len().min(b_vec.len());
+
+    let mut idx = 0usize;
+    while idx < 256 {
+        let mut sum_even = _mm256_setzero_si256();
+        let mut sum_odd = _mm256_setzero_si256();
+        for j in 0..cols {
+            let a = __rcore_isa_avx2_load_i32x8(&a_row[j].0, idx);
+            let b = __rcore_isa_avx2_load_i32x8(&b_vec[j].0, idx);
+            sum_even = _mm256_add_epi64(sum_even, _mm256_mul_epi32(a, b));
+            let a_odd = _mm256_srli_epi64::<32>(a);
+            let b_odd = _mm256_srli_epi64::<32>(b);
+            sum_odd = _mm256_add_epi64(sum_odd, _mm256_mul_epi32(a_odd, b_odd));
+        }
+        let t_even = _mm256_mul_epi32(sum_even, qinv_vec);
+        let r_even = _mm256_sub_epi64(sum_even, _mm256_mul_epi32(t_even, q_vec));
+        let t_odd = _mm256_mul_epi32(sum_odd, qinv_vec);
+        let r_odd = _mm256_sub_epi64(sum_odd, _mm256_mul_epi32(t_odd, q_vec));
+        let t = _mm256_blend_epi32::<0xAA>(_mm256_srli_epi64::<32>(r_even), r_odd);
+        let red = __rcore_isa_avx2_mldsa_mont_mul8(t, r2_vec, q_vec, qinv_vec);
+        __rcore_isa_avx2_store_i32x8(out, idx, __rcore_isa_avx2_mldsa_canon_mont8(red, q_vec));
+        idx += 8;
+    }
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]

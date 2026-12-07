@@ -2,16 +2,19 @@
 //!
 //! Rejects all non-canonical BER encodings: indefinite lengths, non-minimal long lengths,
 //! non-minimal integers, non-zero trailing unused bits in `BIT STRING`, non-minimal OID
-//! subidentifiers, and unconsumed trailing bytes.
+//! subidentifiers, multi-octet high-tag-number forms, and unconsumed trailing bytes.
 //!
 //! 100% `#![forbid(unsafe_code)]`.
 
 use core::fmt;
 
 use rcore_bytes::ByteBuf;
+use rcore_sys::invariant;
 
 /// Common ASN.1 universal tag numbers.
 pub mod tag {
+    use rcore_sys::invariant;
+
     pub const BOOLEAN: u8 = 0x01;
     pub const INTEGER: u8 = 0x02;
     pub const BIT_STRING: u8 = 0x03;
@@ -28,14 +31,18 @@ pub mod tag {
 
     /// Constructs a context-specific primitive tag `[n]` (`0..=30`).
     #[must_use]
-    pub const fn context_primitive(n: u8) -> u8 {
-        0x80 | (n & 0x1F)
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn context_primitive(n: u8) -> u8 {
+        invariant!(n < 31, "DER single-octet context tag number must be < 31");
+        0x80 | n
     }
 
     /// Constructs a context-specific constructed tag `[n]` (`0..=30`).
     #[must_use]
-    pub const fn context_constructed(n: u8) -> u8 {
-        0xA0 | (n & 0x1F)
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn context_constructed(n: u8) -> u8 {
+        invariant!(n < 31, "DER single-octet context tag number must be < 31");
+        0xA0 | n
     }
 }
 
@@ -43,10 +50,29 @@ pub mod tag {
 pub mod oid {
     /// `1.2.840.113549.1.1.1` (`rsaEncryption`)
     pub const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    /// `1.2.840.113549.1.1.8` (`id-mgf1`)
+    pub const MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+    /// `1.2.840.113549.1.1.10` (`id-RSASSA-PSS`)
+    pub const RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+    /// `1.2.840.113549.1.1.11` (`sha256WithRSAEncryption`)
+    pub const SHA256_WITH_RSA_ENCRYPTION: &[u8] =
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+    /// `1.2.840.113549.1.1.12` (`sha384WithRSAEncryption`)
+    pub const SHA384_WITH_RSA_ENCRYPTION: &[u8] =
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+    /// `1.2.840.113549.1.1.13` (`sha512WithRSAEncryption`)
+    pub const SHA512_WITH_RSA_ENCRYPTION: &[u8] =
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
     /// `1.2.840.10045.2.1` (`id-ecPublicKey`)
     pub const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
     /// `1.2.840.10045.3.1.7` (`prime256v1` / P-256)
     pub const SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    /// `1.2.840.10045.4.3.2` (`ecdsa-with-SHA256`)
+    pub const ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    /// `1.2.840.10045.4.3.3` (`ecdsa-with-SHA384`)
+    pub const ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+    /// `1.2.840.10045.4.3.4` (`ecdsa-with-SHA512`)
+    pub const ECDSA_WITH_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
     /// `1.3.132.0.34` (`secp384r1` / P-384)
     pub const SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
     /// `1.3.101.110` (`id-X25519`)
@@ -78,6 +104,7 @@ pub mod oid {
 pub enum DerError {
     Truncated,
     UnexpectedTag { expected: u8, actual: u8 },
+    UnsupportedTag,
     IndefiniteLength,
     NonCanonicalLength,
     LengthOverflow,
@@ -101,6 +128,7 @@ impl fmt::Display for DerError {
                     "unexpected DER tag: expected 0x{expected:02x}, got 0x{actual:02x}"
                 )
             }
+            Self::UnsupportedTag => f.write_str("multi-octet ASN.1 high-tag-number form rejected"),
             Self::IndefiniteLength => f.write_str("indefinite BER length forbidden in DER"),
             Self::NonCanonicalLength => f.write_str("non-canonical DER length encoding"),
             Self::LengthOverflow => f.write_str("DER length exceeds platform bounds"),
@@ -115,6 +143,8 @@ impl fmt::Display for DerError {
         }
     }
 }
+
+impl core::error::Error for DerError {}
 
 /// Zero-copy strict ASN.1 DER cursor over `&'a [u8]`.
 #[derive(Debug, Clone)]
@@ -167,9 +197,9 @@ impl<'a> DerReader<'a> {
     /// Reads any single-byte TLV element, returning `(tag, value_slice)`.
     pub fn read_tlv(&mut self) -> Result<(u8, &'a [u8]), DerError> {
         let (&tag_byte, rest) = self.bytes.split_first().ok_or(DerError::Truncated)?;
-        // Reject high-tag-number form (low 5 bits == 0x1F) in minimal X.509/TLS DER.
+        // Reject multi-octet high-tag-number form (low 5 bits == 0x1F) in X.509/TLS DER.
         if (tag_byte & 0x1F) == 0x1F {
-            return Err(DerError::NonCanonicalLength);
+            return Err(DerError::UnsupportedTag);
         }
         let (&first_len, mut rest) = rest.split_first().ok_or(DerError::Truncated)?;
         let len = if (first_len & 0x80) == 0 {
@@ -222,7 +252,16 @@ impl<'a> DerReader<'a> {
     where
         F: FnOnce(&mut Self) -> Result<T, DerError>,
     {
-        let body = self.read_tagged(tag::SEQUENCE)?;
+        self.read_nested(tag::SEQUENCE, f)
+    }
+
+    /// Reads a constructed/explicitly-tagged TLV matching `expected_tag` and executes `f` on a
+    /// nested [`DerReader`], requiring all inner bytes to be consumed.
+    pub fn read_nested<T, F>(&mut self, expected_tag: u8, f: F) -> Result<T, DerError>
+    where
+        F: FnOnce(&mut Self) -> Result<T, DerError>,
+    {
+        let body = self.read_tagged(expected_tag)?;
         let mut inner = Self::new(body);
         let res = f(&mut inner)?;
         inner.finish()?;
@@ -257,8 +296,7 @@ impl<'a> DerReader<'a> {
     }
 
     /// Reads a canonical non-negative `INTEGER`, stripping any single leading sign-guard `0x00`
-    /// byte and returning the minimal big-endian magnitude bytes (empty slice for `0` is never
-    /// returned; `0` returns `&[0]`).
+    /// byte and returning the minimal big-endian magnitude bytes (`0` returns `&[0]`).
     pub fn read_positive_integer(&mut self) -> Result<&'a [u8], DerError> {
         let v = self.read_integer_bytes()?;
         let first = v.first().copied().ok_or(DerError::NonCanonicalInteger)?;
@@ -349,6 +387,23 @@ fn validate_der_oid(v: &[u8]) -> Result<(), DerError> {
     Ok(())
 }
 
+/// Returns the encoded byte length of `write_der_len(len)`.
+#[must_use]
+pub const fn der_len_size(len: usize) -> usize {
+    if len < 128 {
+        1
+    } else {
+        let n = (usize::BITS as usize - len.leading_zeros() as usize).div_ceil(8);
+        1 + n
+    }
+}
+
+/// Returns the encoded byte length of a TLV with single-byte tag and payload length `value_len`.
+#[must_use]
+pub const fn der_tlv_size(value_len: usize) -> usize {
+    1 + der_len_size(value_len) + value_len
+}
+
 /// Encodes a DER length into `buf`.
 pub fn write_der_len(buf: &mut ByteBuf<'_>, len: usize) -> Result<(), DerError> {
     if len < 128 {
@@ -372,9 +427,56 @@ pub fn write_der_len(buf: &mut ByteBuf<'_>, len: usize) -> Result<(), DerError> 
 
 /// Encodes a complete DER TLV `(tag_byte, value)` into `buf`.
 pub fn write_der_tlv(buf: &mut ByteBuf<'_>, tag_byte: u8, value: &[u8]) -> Result<(), DerError> {
+    invariant!(
+        (tag_byte & 0x1F) != 0x1F,
+        "write_der_tlv requires single-octet DER tag"
+    );
     buf.put_u8(tag_byte).map_err(|_| DerError::BufferTooSmall)?;
     write_der_len(buf, value.len())?;
     let _ = buf.put_slice(value).map_err(|_| DerError::BufferTooSmall)?;
+    Ok(())
+}
+
+/// Encodes a DER `NULL` (`05 00`) into `buf`.
+pub fn write_der_null(buf: &mut ByteBuf<'_>) -> Result<(), DerError> {
+    let _ = buf
+        .put_slice(&[tag::NULL, 0x00])
+        .map_err(|_| DerError::BufferTooSmall)?;
+    Ok(())
+}
+
+/// Validates and encodes a DER `OBJECT IDENTIFIER` into `buf`.
+pub fn write_der_oid(buf: &mut ByteBuf<'_>, oid_bytes: &[u8]) -> Result<(), DerError> {
+    validate_der_oid(oid_bytes)?;
+    write_der_tlv(buf, tag::OID, oid_bytes)
+}
+
+/// Validates and encodes a canonical DER `BIT STRING` into `buf`.
+pub fn write_der_bit_string(
+    buf: &mut ByteBuf<'_>,
+    unused_bits: u8,
+    payload: &[u8],
+) -> Result<(), DerError> {
+    if unused_bits > 7 || (payload.is_empty() && unused_bits != 0) {
+        return Err(DerError::InvalidBitString);
+    }
+    if unused_bits > 0 {
+        let last = payload.last().copied().unwrap_or(0);
+        if (last & ((1u8 << unused_bits) - 1)) != 0 {
+            return Err(DerError::InvalidBitString);
+        }
+    }
+    let body_len = 1usize
+        .checked_add(payload.len())
+        .ok_or(DerError::LengthOverflow)?;
+    buf.put_u8(tag::BIT_STRING)
+        .map_err(|_| DerError::BufferTooSmall)?;
+    write_der_len(buf, body_len)?;
+    buf.put_u8(unused_bits)
+        .map_err(|_| DerError::BufferTooSmall)?;
+    let _ = buf
+        .put_slice(payload)
+        .map_err(|_| DerError::BufferTooSmall)?;
     Ok(())
 }
 
@@ -397,6 +499,34 @@ pub fn write_der_positive_integer(buf: &mut ByteBuf<'_>, mag_be: &[u8]) -> Resul
         .put_slice(trimmed)
         .map_err(|_| DerError::BufferTooSmall)?;
     Ok(())
+}
+
+/// Encodes an X.509 `SubjectPublicKeyInfo` DER with absent `AlgorithmIdentifier` parameters
+/// (RFC 8410 for `X25519` / `Ed25519`, RFC 9881 for `ML-DSA`, and pure `ML-KEM`).
+pub fn write_spki_no_params(
+    buf: &mut ByteBuf<'_>,
+    oid_bytes: &[u8],
+    key_bytes: &[u8],
+) -> Result<(), DerError> {
+    validate_der_oid(oid_bytes)?;
+    let oid_tlv_len = der_tlv_size(oid_bytes.len());
+    let alg_tlv_len = der_tlv_size(oid_tlv_len);
+    let bit_string_body_len = 1usize
+        .checked_add(key_bytes.len())
+        .ok_or(DerError::LengthOverflow)?;
+    let bit_string_tlv_len = der_tlv_size(bit_string_body_len);
+    let spki_body_len = alg_tlv_len
+        .checked_add(bit_string_tlv_len)
+        .ok_or(DerError::LengthOverflow)?;
+
+    buf.put_u8(tag::SEQUENCE)
+        .map_err(|_| DerError::BufferTooSmall)?;
+    write_der_len(buf, spki_body_len)?;
+    buf.put_u8(tag::SEQUENCE)
+        .map_err(|_| DerError::BufferTooSmall)?;
+    write_der_len(buf, oid_tlv_len)?;
+    write_der_oid(buf, oid_bytes)?;
+    write_der_bit_string(buf, 0, key_bytes)
 }
 
 /// Parses an X.509 `SubjectPublicKeyInfo` DER whose `AlgorithmIdentifier` MUST carry

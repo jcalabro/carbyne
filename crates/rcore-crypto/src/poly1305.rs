@@ -37,7 +37,7 @@ impl Zeroize for Poly1305 {
         self.s2.zeroize();
         self.r_pows.zeroize();
         self.s_pows.zeroize();
-        self.has_pows = false;
+        self.has_pows.zeroize();
         self.h.zeroize();
         self.pad.zeroize();
         self.buf.zeroize();
@@ -252,8 +252,9 @@ impl Poly1305 {
             self.buf_len += take;
             data = data.get(take..).unwrap_or(&[]);
             if self.buf_len == 16 {
-                let block = self.buf;
+                let mut block = self.buf;
                 self.absorb_block(&block, false);
+                block.zeroize();
                 self.buf_len = 0;
             }
         }
@@ -395,23 +396,34 @@ impl Poly1305 {
         let g2 = h2.wrapping_add(c).wrapping_sub(1u64 << 42);
 
         // If `h >= p`, bit 63 of `g2` is 0; if `h < p`, bit 63 of `g2` is 1.
-        let mask = (g2 >> 63).wrapping_sub(1); // all 1s if h >= p, else 0
+        let mask = crate::subtle::barrier_u64(g2 >> 63).wrapping_sub(1); // all 1s if h >= p, else 0
         g0 &= mask;
         g1 &= mask;
-        let g2 = g2 & mask;
+        let mut g2_m = g2 & mask;
         let nmask = !mask;
         h0 = (h0 & nmask) | g0;
         h1 = (h1 & nmask) | g1;
-        h2 = (h2 & nmask) | g2;
+        h2 = (h2 & nmask) | g2_m;
 
         // Reassemble `h` into 128 bits and add `pad` mod 2^128.
-        let f0 = u128::from(h0 | (h1 << 44)) + u128::from(self.pad[0]);
+        let mut f0 = u128::from(h0 | (h1 << 44)).wrapping_add(u128::from(self.pad[0]));
         let carry = f0 >> 64;
-        let f1 = u128::from((h1 >> 20) | (h2 << 24)) + u128::from(self.pad[1]) + carry;
+        let mut f1 = u128::from((h1 >> 20) | (h2 << 24))
+            .wrapping_add(u128::from(self.pad[1]))
+            .wrapping_add(carry);
 
         let mut tag = [0u8; 16];
         tag[..8].copy_from_slice(&(f0 as u64).to_le_bytes());
         tag[8..16].copy_from_slice(&(f1 as u64).to_le_bytes());
+
+        h0.zeroize();
+        h1.zeroize();
+        h2.zeroize();
+        g0.zeroize();
+        g1.zeroize();
+        g2_m.zeroize();
+        f0.zeroize();
+        f1.zeroize();
         tag
     }
 }

@@ -161,10 +161,10 @@ fn run_ctgrind_audit() -> i32 {
     valgrind_make_mem_defined(&picked);
     let _ = black_box((dst, picked));
 
-    // 2. Poly1305 & ChaCha20 (both soft and AVX2 >= 512B) & ChaCha20-Poly1305
+    // 2. Poly1305 & ChaCha20 (soft, AVX2 >= 512B, and AVX-512 >= 1024B) & ChaCha20-Poly1305
     let cc_key = [0x13u8; 32];
     let cc_nonce = [0x24u8; 12];
-    let mut cc_buf = [0x55u8; 640];
+    let mut cc_buf = [0x55u8; 1280];
     valgrind_make_mem_undefined(&cc_key);
     valgrind_make_mem_undefined(&cc_buf);
     chacha20_xor_in_place(&cc_key, 1, &cc_nonce, &mut cc_buf);
@@ -196,13 +196,16 @@ fn run_ctgrind_audit() -> i32 {
         let _ = black_box((tag, pt[0]));
     }
 
-    // 4. X25519 scalar multiplication with tainted 32-byte secret key (`x25519_raw` is 100% branchless)
+    // 4. X25519 scalar multiplication & Edwards-to-Montgomery `public_key()` with tainted secret key
     let x_scalar = [0x3Au8; 32];
     let peer_pk = X25519SecretKey::from_bytes([0x5Cu8; 32]).public_key();
     valgrind_make_mem_undefined(&x_scalar);
     let x_raw = rcore_crypto::x25519_raw(&x_scalar, peer_pk.as_bytes());
+    let x_sk_tainted = X25519SecretKey::from_bytes(x_scalar);
+    let x_pk_tainted = x_sk_tainted.public_key();
     valgrind_make_mem_defined(&x_raw);
-    let _ = black_box(x_raw[0]);
+    valgrind_make_mem_defined(x_pk_tainted.as_bytes());
+    let _ = black_box((x_raw[0], x_pk_tainted.as_bytes()[0]));
 
     // 5. Ed25519 signing with tainted 32-byte seed & tainted message
     let ed_seed = [0x61u8; 32];
@@ -232,6 +235,56 @@ fn run_ctgrind_audit() -> i32 {
     valgrind_make_mem_defined(ss2.as_bytes());
     valgrind_make_mem_defined(dk_bytes);
     let _ = black_box((ss1.as_bytes()[0], ss2.as_bytes()[0]));
+
+    // 7. ML-KEM-768 encapsulation with tainted 32-byte secret coin `m`!
+    let m_coin = [0x7Eu8; 32];
+    valgrind_make_mem_undefined(&m_coin);
+    let (ct_enc, ss_enc) = ek768.encapsulate_deterministic(&m_coin);
+    valgrind_make_mem_defined(ct_enc.as_bytes());
+    valgrind_make_mem_defined(ss_enc.as_bytes());
+    let _ = black_box((ct_enc.as_bytes()[0], ss_enc.as_bytes()[0]));
+
+    // 8. ML-DSA-65 candidate signing evaluation (`__audit_mldsa65_ct_candidate`) with the ENTIRE
+    //    3,904-byte secret key tail (`s1 || s2 || t0`) and `y_seed` tainted!
+    let (sk65, _) = MlDsa65::from_seed(&[0x59u8; 32]);
+    let mut sk65_tail = [0u8; MlDsa65::SK_LEN - 128];
+    sk65_tail.copy_from_slice(&sk65.expose_bytes()[128..]);
+    let y_seed = [0xA3u8; 64];
+    let c_tilde = [0x3Cu8; 48];
+    let mut z_packed = [0u8; 5 * 640];
+    valgrind_make_mem_undefined(&sk65_tail);
+    valgrind_make_mem_undefined(&y_seed);
+    let cand_choice = rcore_crypto::mldsa::__audit_mldsa65_ct_candidate(
+        &sk65_tail,
+        &c_tilde,
+        &y_seed,
+        &mut z_packed,
+    );
+    let cand_u8 = cand_choice.unwrap_u8();
+    valgrind_make_mem_defined(core::slice::from_ref(&cand_u8));
+    valgrind_make_mem_defined(&z_packed);
+    valgrind_make_mem_defined(&sk65_tail);
+    let _ = black_box((cand_u8, z_packed[0]));
+
+    // 9. Keyed MACs & KDFs (`HmacSha256`, `HkdfSha256`, `Blake2b::new_keyed`, `blake3_keyed`) with tainted keys!
+    let mac_key = [0x9Bu8; 32];
+    valgrind_make_mem_undefined(&mac_key);
+    let mut hmac = HmacSha256::new(&mac_key);
+    hmac.update(b"ctgrind-hmac-msg");
+    let hmac_tag = hmac.finalize();
+    let hkdf = HkdfSha256::extract(Some(&mac_key), &mac_key);
+    let mut okm = [0u8; 48];
+    hkdf.expand(b"ctgrind-hkdf", &mut okm).unwrap();
+    let mut b2_keyed = Blake2b::new_keyed(&mac_key, 32).unwrap();
+    b2_keyed.update(b"ctgrind-b2");
+    let mut b2_tag = [0u8; 32];
+    b2_keyed.finalize_into(&mut b2_tag);
+    let b3_tag = rcore_crypto::blake3_keyed(&mac_key, b"ctgrind-b3");
+    valgrind_make_mem_defined(&hmac_tag);
+    valgrind_make_mem_defined(&okm);
+    valgrind_make_mem_defined(&b2_tag);
+    valgrind_make_mem_defined(&b3_tag);
+    let _ = black_box((hmac_tag[0], okm[0], b2_tag[0], b3_tag[0]));
 
     let _ = write_stdout_all(b"ctgrind ok\n");
     0
@@ -448,6 +501,46 @@ fn run_dudect_suite() -> i32 {
         |cls, _| {
             let ct = if cls { &ct_valid } else { &ct_invalid };
             let _ = black_box(dk768.decapsulate(black_box(ct)));
+        },
+    );
+
+    // 7. AEAD tag verification: mismatch at byte 0 vs mismatch at byte 15 (forgery prefix-leak audit)
+    let mut gcm_ct = [0x42u8; 256];
+    let gcm_tag = gcm_hw0
+        .encrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut gcm_ct)
+        .unwrap();
+    let mut gcm_bad0 = gcm_tag;
+    gcm_bad0[0] ^= 0x01;
+    let mut gcm_bad15 = gcm_tag;
+    gcm_bad15[15] ^= 0x80;
+    all_ok &= run_dudect_check(
+        b"aes256_gcm_tag_verify_pos0_vs_pos15",
+        10_000,
+        &mut rng,
+        |cls, _| {
+            let mut work = gcm_ct;
+            let tag = if cls { &gcm_bad0 } else { &gcm_bad15 };
+            let _ =
+                black_box(gcm_hw0.decrypt_in_place_detached(&[0x11u8; 12], b"aad", &mut work, tag));
+        },
+    );
+
+    let mut cc_ct = [0x24u8; 256];
+    let cc_valid_tag = cc0
+        .encrypt_in_place_detached(&[0x22u8; 12], b"aad", &mut cc_ct)
+        .unwrap();
+    let mut cc_bad0 = cc_valid_tag;
+    cc_bad0[0] ^= 0x01;
+    let mut cc_bad15 = cc_valid_tag;
+    cc_bad15[15] ^= 0x80;
+    all_ok &= run_dudect_check(
+        b"chacha20_poly1305_tag_pos0_vs_pos15",
+        10_000,
+        &mut rng,
+        |cls, _| {
+            let mut work = cc_ct;
+            let tag = if cls { &cc_bad0 } else { &cc_bad15 };
+            let _ = black_box(cc0.decrypt_in_place_detached(&[0x22u8; 12], b"aad", &mut work, tag));
         },
     );
 

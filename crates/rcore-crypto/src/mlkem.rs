@@ -11,10 +11,11 @@
 use core::fmt;
 
 use rcore_rand::RngCore;
+use rcore_sys::CpuFeatures;
 
 use crate::secret::{SecretBytes, Zeroize};
 use crate::sha3::{Shake128, Shake128x4, Shake256, Shake256x4, sha3_256, sha3_512};
-use crate::subtle::{ct_eq, ct_select_bytes};
+use crate::subtle::{Choice, ct_eq, ct_lt_u32, ct_select_bytes};
 
 const Q: i32 = 3329;
 const N: usize = 256;
@@ -115,6 +116,8 @@ impl fmt::Display for MlKemError {
         f.write_str(msg)
     }
 }
+
+impl core::error::Error for MlKemError {}
 
 /// 32-byte ML-KEM shared secret (volatile-zeroized on [`Drop`]).
 pub struct MlKemSharedSecret(SecretBytes<32>);
@@ -217,9 +220,13 @@ impl Poly {
     }
 
     /// FIPS 203 Algorithm 9: Forward NTT in-place (`[0, Q)` in -> `[0, Q)` out).
-    #[allow(clippy::indexing_slicing)]
     fn ntt(&mut self) {
-        if crate::pq_simd::try_mlkem_ntt(&mut self.0, &ZETAS_MONT) {
+        self.ntt_with_features(CpuFeatures::cached());
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    fn ntt_with_features(&mut self, features: CpuFeatures) {
+        if crate::pq_simd::try_mlkem_ntt_with_features(&mut self.0, &ZETAS_MONT, features) {
             return;
         }
         let mut i = 1usize;
@@ -242,9 +249,13 @@ impl Poly {
     }
 
     /// FIPS 203 Algorithm 10: Inverse NTT in-place (`[0, Q)` in -> `[0, Q)` out).
-    #[allow(clippy::indexing_slicing)]
     fn inv_ntt(&mut self) {
-        if crate::pq_simd::try_mlkem_inv_ntt(&mut self.0, &ZETAS_MONT) {
+        self.inv_ntt_with_features(CpuFeatures::cached());
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    fn inv_ntt_with_features(&mut self, features: CpuFeatures) {
+        if crate::pq_simd::try_mlkem_inv_ntt_with_features(&mut self.0, &ZETAS_MONT, features) {
             return;
         }
         let mut i = 127usize;
@@ -737,12 +748,13 @@ fn kpke_keygen<const K: usize>(
     let total_noise = 2 * K;
     let mut idx = 0usize;
     while idx + 4 <= total_noise {
-        let batch = sample_poly_cbd_x4(
+        let mut batch = sample_poly_cbd_x4(
             &sigma,
             [idx as u8, (idx + 1) as u8, (idx + 2) as u8, (idx + 3) as u8],
             eta1,
         );
         noise[idx..idx + 4].copy_from_slice(&batch);
+        batch.zeroize();
         idx += 4;
     }
     while idx < total_noise {
@@ -822,19 +834,20 @@ fn kpke_encrypt<const K: usize>(
 
     let mut r = [Poly::default(); K];
     let mut e1 = [Poly::default(); K];
-    let e2;
+    let mut e2;
     if eta1 == eta2 {
         // ML-KEM-768 / 1024 (`eta1 == eta2 == 2`): batch all `2*K + 1` CBD polys in 4-way SHAKE256!
         let mut all = [Poly::default(); 9];
         let total = 2 * K + 1;
         let mut idx = 0usize;
         while idx + 4 <= total {
-            let batch = sample_poly_cbd_x4(
+            let mut batch = sample_poly_cbd_x4(
                 randomness,
                 [idx as u8, (idx + 1) as u8, (idx + 2) as u8, (idx + 3) as u8],
                 eta1,
             );
             all[idx..idx + 4].copy_from_slice(&batch);
+            batch.zeroize();
             idx += 4;
         }
         while idx < total {
@@ -906,9 +919,12 @@ fn kpke_encrypt<const K: usize>(
     }
     v.inv_ntt();
     v.add_assign(&e2);
-    let mu = decode_decompress_poly(msg, 1);
+    e2.zeroize();
+    let mut mu = decode_decompress_poly(msg, 1);
     v.add_assign(&mu);
+    mu.zeroize();
     compress_encode_poly(&v, dv, &mut ct_out[K * u_stride..]);
+    v.zeroize();
 
     r.zeroize();
     e1.zeroize();
@@ -931,11 +947,12 @@ fn kpke_decrypt<const K: usize>(du: u32, dv: u32, dk_pke: &[u8], ct: &[u8]) -> [
         s_hat[i].mul_ntt_acc(&u_hat[i], &mut prod);
     }
     prod.inv_ntt();
-    let w = v.sub(&prod);
+    let mut w = v.sub(&prod);
 
     let mut msg = [0u8; 32];
     compress_encode_poly(&w, 1, &mut msg);
 
+    w.zeroize();
     s_hat.zeroize();
     u_hat.zeroize();
     prod.zeroize();
@@ -958,6 +975,21 @@ fn validate_ek<const K: usize>(ek: &[u8]) -> Result<(), MlKemError> {
     Ok(())
 }
 
+/// Constant-time canonicality check on secret `dk_pke` (`s_hat`) 12-bit coefficients (`< 3329`).
+#[allow(clippy::cast_sign_loss)]
+fn validate_dk_pke_ct(dk_pke: &[u8]) -> Choice {
+    let q_u32 = Q as u32;
+    let mut ok = Choice::TRUE;
+    let (triples, _) = dk_pke.as_chunks::<3>();
+    for &[b0, b1, b2] in triples {
+        let d0 = u32::from(b0) | (u32::from(b1 & 0x0F) << 8);
+        let d1 = (u32::from(b1) >> 4) | (u32::from(b2) << 4);
+        ok &= ct_lt_u32(d0, q_u32);
+        ok &= ct_lt_u32(d1, q_u32);
+    }
+    ok
+}
+
 /// Generates a full FIPS 203 ML-KEM keypair from `(d, z)` seeds.
 #[allow(clippy::indexing_slicing)]
 fn mlkem_keygen_internal<const K: usize>(
@@ -965,56 +997,57 @@ fn mlkem_keygen_internal<const K: usize>(
     d: &[u8; 32],
     z: &[u8; 32],
     ek_out: &mut [u8],
+    h_ek_out: &mut [u8; 32],
     dk_out: &mut [u8],
 ) {
     let dk_pke_len = 384 * K;
     let ek_len = 384 * K + 32;
     kpke_keygen::<K>(eta1, d, ek_out, &mut dk_out[..dk_pke_len]);
     dk_out[dk_pke_len..dk_pke_len + ek_len].copy_from_slice(ek_out);
-    let h_ek = sha3_256(ek_out);
-    dk_out[dk_pke_len + ek_len..dk_pke_len + ek_len + 32].copy_from_slice(&h_ek);
+    *h_ek_out = sha3_256(ek_out);
+    dk_out[dk_pke_len + ek_len..dk_pke_len + ek_len + 32].copy_from_slice(h_ek_out);
     dk_out[dk_pke_len + ek_len + 32..dk_pke_len + ek_len + 64].copy_from_slice(z);
 }
 
-/// FIPS 203 Algorithm 17: `ML-KEM.Encaps_internal(ek, m)`.
-#[allow(clippy::indexing_slicing)]
-fn mlkem_encaps_internal<const K: usize>(
+#[derive(Clone, Copy)]
+struct KemCfg {
     eta1: usize,
     eta2: usize,
     du: u32,
     dv: u32,
+}
+
+/// FIPS 203 Algorithm 17: `ML-KEM.Encaps_internal(ek, m)` using precomputed `h_ek = SHA3-256(ek)`.
+#[allow(clippy::indexing_slicing)]
+fn mlkem_encaps_internal<const K: usize>(
+    cfg: KemCfg,
     ek: &[u8],
+    h_ek: &[u8; 32],
     m: &[u8; 32],
     ct_out: &mut [u8],
 ) -> MlKemSharedSecret {
-    let h_ek = sha3_256(ek);
     let mut g_in = [0u8; 64];
     g_in[..32].copy_from_slice(m);
-    g_in[32..64].copy_from_slice(&h_ek);
+    g_in[32..64].copy_from_slice(h_ek);
     let mut kr = sha3_512(&g_in);
     g_in.zeroize();
 
-    let mut ss = [0u8; 32];
+    let mut secret_bytes = SecretBytes::<32>::zeroed();
     let mut r = [0u8; 32];
-    ss.copy_from_slice(&kr[..32]);
+    secret_bytes.expose_secret_mut().copy_from_slice(&kr[..32]);
     r.copy_from_slice(&kr[32..64]);
     kr.zeroize();
 
-    kpke_encrypt::<K>(eta1, eta2, du, dv, ek, m, &r, ct_out);
+    kpke_encrypt::<K>(cfg.eta1, cfg.eta2, cfg.du, cfg.dv, ek, m, &r, ct_out);
     r.zeroize();
 
-    let secret = MlKemSharedSecret(SecretBytes::new(ss));
-    ss.zeroize();
-    secret
+    MlKemSharedSecret(secret_bytes)
 }
 
 /// FIPS 203 Algorithm 18: `ML-KEM.Decaps_internal(dk, c)` with constant-time implicit rejection.
 #[allow(clippy::indexing_slicing)]
 fn mlkem_decaps_internal<const K: usize, const CT_LEN: usize>(
-    eta1: usize,
-    eta2: usize,
-    du: u32,
-    dv: u32,
+    cfg: KemCfg,
     dk: &[u8],
     ct: &[u8; CT_LEN],
 ) -> MlKemSharedSecret {
@@ -1025,7 +1058,7 @@ fn mlkem_decaps_internal<const K: usize, const CT_LEN: usize>(
     let h_ek = &dk[dk_pke_len + ek_len..dk_pke_len + ek_len + 32];
     let z = &dk[dk_pke_len + ek_len + 32..dk_pke_len + ek_len + 64];
 
-    let mut m_prime = kpke_decrypt::<K>(du, dv, dk_pke, ct);
+    let mut m_prime = kpke_decrypt::<K>(cfg.du, cfg.dv, dk_pke, ct);
 
     let mut g_in = [0u8; 64];
     g_in[..32].copy_from_slice(&m_prime);
@@ -1046,24 +1079,54 @@ fn mlkem_decaps_internal<const K: usize, const CT_LEN: usize>(
     let mut j_reader = j_xof.finalize_xof();
     let mut k_bar = [0u8; 32];
     j_reader.squeeze(&mut k_bar);
+    j_reader.zeroize();
 
     // Re-encrypt and select `K_prime` vs `K_bar` in constant time!
     let mut c_prime = [0u8; CT_LEN];
-    kpke_encrypt::<K>(eta1, eta2, du, dv, ek, &m_prime, &r_prime, &mut c_prime);
+    kpke_encrypt::<K>(
+        cfg.eta1,
+        cfg.eta2,
+        cfg.du,
+        cfg.dv,
+        ek,
+        &m_prime,
+        &r_prime,
+        &mut c_prime,
+    );
     m_prime.zeroize();
     r_prime.zeroize();
 
     let match_choice = ct_eq(ct, &c_prime);
     c_prime.zeroize();
 
-    let mut ss = [0u8; 32];
-    ct_select_bytes(&mut ss, &k_bar, &k_prime, match_choice);
+    let mut secret_bytes = SecretBytes::<32>::zeroed();
+    ct_select_bytes(
+        secret_bytes.expose_secret_mut(),
+        &k_bar,
+        &k_prime,
+        match_choice,
+    );
     k_prime.zeroize();
     k_bar.zeroize();
 
-    let secret = MlKemSharedSecret(SecretBytes::new(ss));
-    ss.zeroize();
-    secret
+    MlKemSharedSecret(secret_bytes)
+}
+
+/// Dual-ISA NTT/INTT equivalence self-test (`CpuFeatures::BASELINE` vs `CpuFeatures::cached()`).
+#[doc(hidden)]
+#[must_use]
+pub fn __test_mlkem_ntt_dual_isa(seed: &[u8; 32]) -> bool {
+    let p_base = sample_ntt(seed, 0, 1);
+    let mut f_base = p_base;
+    let mut f_simd = p_base;
+    f_base.ntt_with_features(CpuFeatures::BASELINE);
+    f_simd.ntt_with_features(CpuFeatures::cached());
+    if f_base.0 != f_simd.0 {
+        return false;
+    }
+    f_base.inv_ntt_with_features(CpuFeatures::BASELINE);
+    f_simd.inv_ntt_with_features(CpuFeatures::cached());
+    f_base.0 == f_simd.0 && f_base.0 == p_base.0
 }
 
 // =============================================================================
@@ -1087,11 +1150,21 @@ macro_rules! define_mlkem_variant {
         CT_LEN = $ct_len:expr,
         TLS_GROUP = $tls_group:expr
     ) => {
-        /// Encapsulation (public) key validated per FIPS 203 §7.2.
-        #[derive(Clone, PartialEq, Eq)]
+        /// Encapsulation (public) key validated per FIPS 203 §7.2 (with precomputed `SHA3-256(ek)`).
+        #[derive(Clone)]
         pub struct $ek_ty {
             bytes: [u8; $ek_len],
+            h_ek: [u8; 32],
         }
+
+        impl PartialEq for $ek_ty {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                self.bytes == other.bytes
+            }
+        }
+
+        impl Eq for $ek_ty {}
 
         impl fmt::Debug for $ek_ty {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1109,7 +1182,8 @@ macro_rules! define_mlkem_variant {
                 validate_ek::<$k>(bytes)?;
                 let mut arr = [0u8; $ek_len];
                 arr.copy_from_slice(bytes);
-                Ok(Self { bytes: arr })
+                let h_ek = sha3_256(&arr);
+                Ok(Self { bytes: arr, h_ek })
             }
 
             #[must_use]
@@ -1135,8 +1209,18 @@ macro_rules! define_mlkem_variant {
             #[must_use]
             pub fn encapsulate_deterministic(&self, m: &[u8; 32]) -> ($ct_ty, MlKemSharedSecret) {
                 let mut ct = [0u8; $ct_len];
-                let ss =
-                    mlkem_encaps_internal::<$k>($eta1, $eta2, $du, $dv, &self.bytes, m, &mut ct);
+                let ss = mlkem_encaps_internal::<$k>(
+                    KemCfg {
+                        eta1: $eta1,
+                        eta2: $eta2,
+                        du: $du,
+                        dv: $dv,
+                    },
+                    &self.bytes,
+                    &self.h_ek,
+                    m,
+                    &mut ct,
+                );
                 ($ct_ty { bytes: ct }, ss)
             }
         }
@@ -1195,12 +1279,16 @@ macro_rules! define_mlkem_variant {
         impl $dk_ty {
             pub const LEN: usize = $dk_len;
 
-            /// Parses and validates an expanded decapsulation key per FIPS 203 §7.3.
+            /// Parses and validates an expanded decapsulation key per FIPS 203 §7.3 (plus
+            /// constant-time canonicality validation of `s_hat` 12-bit coefficients).
             pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
                 if bytes.len() != $dk_len {
                     return Err(MlKemError::InvalidDecapsulationKey);
                 }
                 let dk_pke_len = 384 * $k;
+                let dk_pke_slice = bytes
+                    .get(..dk_pke_len)
+                    .ok_or(MlKemError::InvalidDecapsulationKey)?;
                 let ek_slice = bytes
                     .get(dk_pke_len..dk_pke_len + $ek_len)
                     .ok_or(MlKemError::InvalidDecapsulationKey)?;
@@ -1209,29 +1297,30 @@ macro_rules! define_mlkem_variant {
                     .ok_or(MlKemError::InvalidDecapsulationKey)?;
                 validate_ek::<$k>(ek_slice).map_err(|_| MlKemError::InvalidDecapsulationKey)?;
                 let expected_h = sha3_256(ek_slice);
-                if !ct_eq(&expected_h, h_slice).to_bool() {
+                let valid = validate_dk_pke_ct(dk_pke_slice) & ct_eq(&expected_h, h_slice);
+                if !valid.to_bool() {
                     return Err(MlKemError::InvalidDecapsulationKey);
                 }
-                let mut arr = [0u8; $dk_len];
-                arr.copy_from_slice(bytes);
-                let dk = Self {
-                    bytes: SecretBytes::new(arr),
-                };
-                arr.zeroize();
-                Ok(dk)
+                let mut dk_bytes = SecretBytes::<$dk_len>::zeroed();
+                dk_bytes.expose_secret_mut().copy_from_slice(bytes);
+                Ok(Self { bytes: dk_bytes })
             }
 
             /// Generates a keypair from a 64-byte FIPS 203 seed `(d || z)`.
             #[must_use]
             pub fn from_seed(d: &[u8; 32], z: &[u8; 32]) -> (Self, $ek_ty) {
                 let mut ek = [0u8; $ek_len];
-                let mut dk = [0u8; $dk_len];
-                mlkem_keygen_internal::<$k>($eta1, d, z, &mut ek, &mut dk);
-                let dk_wrap = Self {
-                    bytes: SecretBytes::new(dk),
-                };
-                dk.zeroize();
-                (dk_wrap, $ek_ty { bytes: ek })
+                let mut h_ek = [0u8; 32];
+                let mut dk_bytes = SecretBytes::<$dk_len>::zeroed();
+                mlkem_keygen_internal::<$k>(
+                    $eta1,
+                    d,
+                    z,
+                    &mut ek,
+                    &mut h_ek,
+                    dk_bytes.expose_secret_mut(),
+                );
+                (Self { bytes: dk_bytes }, $ek_ty { bytes: ek, h_ek })
             }
 
             /// Generates a fresh keypair using randomness from `rng`.
@@ -1258,21 +1347,28 @@ macro_rules! define_mlkem_variant {
             #[must_use]
             pub fn encapsulation_key(&self) -> $ek_ty {
                 let mut ek = [0u8; $ek_len];
+                let mut h_ek = [0u8; 32];
                 let start = 384 * $k;
-                if let Some(src) = self.bytes.expose_secret().get(start..start + $ek_len) {
+                let secret = self.bytes.expose_secret();
+                if let Some(src) = secret.get(start..start + $ek_len) {
                     ek.copy_from_slice(src);
                 }
-                $ek_ty { bytes: ek }
+                if let Some(h_src) = secret.get(start + $ek_len..start + $ek_len + 32) {
+                    h_ek.copy_from_slice(h_src);
+                }
+                $ek_ty { bytes: ek, h_ek }
             }
 
             /// Decapsulates `ct` in constant time (implicit rejection on tampered ciphertexts).
             #[must_use]
             pub fn decapsulate(&self, ct: &$ct_ty) -> MlKemSharedSecret {
                 mlkem_decaps_internal::<$k, $ct_len>(
-                    $eta1,
-                    $eta2,
-                    $du,
-                    $dv,
+                    KemCfg {
+                        eta1: $eta1,
+                        eta2: $eta2,
+                        du: $du,
+                        dv: $dv,
+                    },
                     self.bytes.expose_secret(),
                     &ct.bytes,
                 )

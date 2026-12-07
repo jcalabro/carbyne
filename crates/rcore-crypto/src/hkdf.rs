@@ -19,6 +19,8 @@ impl fmt::Display for HkdfLengthError {
     }
 }
 
+impl core::error::Error for HkdfLengthError {}
+
 /// Extracted HKDF pseudorandom key (`PRK`) parameterized over a [`Digest`].
 ///
 /// Automatically volatile-zeroizes its PRK bytes on [`Drop`].
@@ -54,11 +56,7 @@ impl<D: Digest> Hkdf<D> {
     pub fn extract(salt: Option<&[u8]>, ikm: &[u8]) -> Self {
         let prk = match salt {
             Some(s) if !s.is_empty() => Hmac::<D>::mac(s, ikm),
-            _ => {
-                let zeros = [0u8; 64];
-                let z = zeros.get(..D::OUTPUT_LEN).unwrap_or(&zeros);
-                Hmac::<D>::mac(z, ikm)
-            }
+            _ => Hmac::<D>::mac(D::ZERO_OUTPUT.as_ref(), ikm),
         };
         Self { prk }
     }
@@ -92,13 +90,14 @@ impl<D: Digest> Hkdf<D> {
             return Ok(());
         }
 
+        let base_mac = Hmac::<D>::new(self.prk.as_ref());
         let mut prev = D::ZERO_OUTPUT;
         let mut has_prev = false;
         let mut counter: u8 = 1;
         let mut written = 0usize;
 
         while written < okm.len() {
-            let mut mac = Hmac::<D>::new(self.prk.as_ref());
+            let mut mac = base_mac.clone();
             if has_prev {
                 mac.update(prev.as_ref());
             }
@@ -106,17 +105,16 @@ impl<D: Digest> Hkdf<D> {
                 mac.update(part);
             }
             mac.update(&[counter]);
-            let block = mac.finalize();
+            prev = mac.finalize();
 
             let take = D::OUTPUT_LEN.min(okm.len() - written);
             if let (Some(dst), Some(src)) = (
                 okm.get_mut(written..written + take),
-                block.as_ref().get(..take),
+                prev.as_ref().get(..take),
             ) {
                 dst.copy_from_slice(src);
             }
 
-            prev = block;
             has_prev = true;
             written += take;
             counter = counter.wrapping_add(1);
@@ -124,6 +122,26 @@ impl<D: Digest> Hkdf<D> {
 
         prev.zeroize();
         Ok(())
+    }
+
+    /// Runs `HKDF-Expand` in-place into a zeroize-on-drop [`SecretBytes<N>`].
+    pub fn expand_array<const N: usize>(
+        &self,
+        info: &[u8],
+    ) -> Result<crate::secret::SecretBytes<N>, HkdfLengthError> {
+        let mut out = crate::secret::SecretBytes::<N>::zeroed();
+        self.expand(info, out.expose_secret_mut())?;
+        Ok(out)
+    }
+
+    /// Runs `HKDF-Expand` over multiple `info` slices in-place into a zeroize-on-drop [`SecretBytes<N>`].
+    pub fn expand_multi_array<const N: usize>(
+        &self,
+        infos: &[&[u8]],
+    ) -> Result<crate::secret::SecretBytes<N>, HkdfLengthError> {
+        let mut out = crate::secret::SecretBytes::<N>::zeroed();
+        self.expand_multi(infos, out.expose_secret_mut())?;
+        Ok(out)
     }
 
     /// One-shot `HKDF-Extract` followed by `HKDF-Expand`.

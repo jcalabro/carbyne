@@ -41,6 +41,8 @@ impl fmt::Display for AeadError {
     }
 }
 
+impl core::error::Error for AeadError {}
+
 /// RFC 8439 maximum plaintext length: `(2^32 - 1) * 64` bytes (counter starts at 1).
 const MAX_CHACHA_PLAINTEXT: u64 = ((1u64 << 32) - 1) * 64;
 
@@ -66,6 +68,13 @@ impl Zeroize for ChaCha20Poly1305 {
     }
 }
 
+impl Drop for ChaCha20Poly1305 {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl ChaCha20Poly1305 {
     pub const KEY_LEN: usize = 32;
     pub const NONCE_LEN: usize = 12;
@@ -82,8 +91,10 @@ impl ChaCha20Poly1305 {
     #[must_use]
     #[inline]
     pub fn with_features(key: &[u8; 32], features: CpuFeatures) -> Self {
+        let mut sk = SecretBytes::<32>::zeroed();
+        sk.expose_secret_mut().copy_from_slice(key);
         Self {
-            key: SecretBytes::new(*key),
+            key: sk,
             features: features.intersection(CpuFeatures::cached()),
         }
     }
@@ -206,6 +217,13 @@ impl Zeroize for XChaCha20Poly1305 {
     }
 }
 
+impl Drop for XChaCha20Poly1305 {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl XChaCha20Poly1305 {
     pub const KEY_LEN: usize = 32;
     pub const NONCE_LEN: usize = 24;
@@ -222,8 +240,10 @@ impl XChaCha20Poly1305 {
     #[must_use]
     #[inline]
     pub fn with_features(key: &[u8; 32], features: CpuFeatures) -> Self {
+        let mut sk = SecretBytes::<32>::zeroed();
+        sk.expose_secret_mut().copy_from_slice(key);
         Self {
-            key: SecretBytes::new(*key),
+            key: sk,
             features: features.intersection(CpuFeatures::cached()),
         }
     }

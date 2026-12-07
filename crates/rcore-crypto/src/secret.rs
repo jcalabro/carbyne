@@ -117,49 +117,70 @@ impl Zeroize for [u8] {
 impl Zeroize for [u16] {
     #[inline]
     fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_slice(self, 0);
+        rcore_sys::mem::zeroize_primitives(self);
     }
 }
 
 impl Zeroize for [i16] {
     #[inline]
     fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_slice(self, 0);
+        rcore_sys::mem::zeroize_primitives(self);
     }
 }
 
 impl Zeroize for [u32] {
     #[inline]
     fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_slice(self, 0);
+        rcore_sys::mem::zeroize_primitives(self);
     }
 }
 
 impl Zeroize for [i32] {
     #[inline]
     fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_slice(self, 0);
+        rcore_sys::mem::zeroize_primitives(self);
     }
 }
 
 impl Zeroize for [u64] {
     #[inline]
     fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_slice(self, 0);
+        rcore_sys::mem::zeroize_primitives(self);
     }
 }
 
 impl Zeroize for [i64] {
     #[inline]
     fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_slice(self, 0);
+        rcore_sys::mem::zeroize_primitives(self);
     }
 }
 
 impl Zeroize for [u128] {
     #[inline]
     fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_slice(self, 0);
+        rcore_sys::mem::zeroize_primitives(self);
+    }
+}
+
+impl Zeroize for [i128] {
+    #[inline]
+    fn zeroize(&mut self) {
+        rcore_sys::mem::zeroize_primitives(self);
+    }
+}
+
+impl Zeroize for [usize] {
+    #[inline]
+    fn zeroize(&mut self) {
+        rcore_sys::mem::zeroize_primitives(self);
+    }
+}
+
+impl Zeroize for [isize] {
+    #[inline]
+    fn zeroize(&mut self) {
+        rcore_sys::mem::zeroize_primitives(self);
     }
 }
 
@@ -232,6 +253,16 @@ impl<T: Zeroize> Secret<T> {
     }
 }
 
+impl<const N: usize> Secret<[u8; N]> {
+    /// Creates an all-zero [`SecretBytes<N>`] directly in place for any `N` (including `N > 32`),
+    /// avoiding temporary stack copies of large key buffers.
+    #[must_use]
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self { inner: [0u8; N] }
+    }
+}
+
 impl<T: Zeroize + Clone> Clone for Secret<T> {
     #[inline]
     fn clone(&self) -> Self {
@@ -287,6 +318,15 @@ impl<T: Zeroize> Zeroizing<T> {
     #[inline]
     pub const fn new(value: T) -> Self {
         Self { inner: value }
+    }
+}
+
+impl<const N: usize> Zeroizing<[u8; N]> {
+    /// Creates an all-zero [`Zeroizing<[u8; N]>`] directly in place for any `N`.
+    #[must_use]
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self { inner: [0u8; N] }
     }
 }
 

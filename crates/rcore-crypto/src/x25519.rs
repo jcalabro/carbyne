@@ -11,9 +11,10 @@ use core::fmt;
 
 use rcore_rand::RngCore;
 
-use crate::curve25519::Fe;
+use crate::asn1::DerError;
+use crate::curve25519::{EdwardsPoint, Fe};
 use crate::secret::{SecretBytes, Zeroize};
-use crate::subtle::{Choice, ConditionallySelectable, ct_eq_fixed};
+use crate::subtle::{Choice, ct_eq_fixed};
 
 /// Error returned when X25519 Diffie-Hellman yields the all-zero low-order shared secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,6 +25,8 @@ impl fmt::Display for LowOrderPointError {
         f.write_str("X25519 peer public key produced an all-zero low-order shared secret")
     }
 }
+
+impl core::error::Error for LowOrderPointError {}
 
 /// RFC 7748 X25519 public key (32 bytes, Montgomery u-coordinate).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,12 +39,26 @@ impl fmt::Debug for X25519PublicKey {
 }
 
 impl X25519PublicKey {
+    /// IANA TLS 1.3 `NamedGroup` codepoint for `x25519` (RFC 8446).
+    pub const TLS_NAMED_GROUP: u16 = 0x001D;
     pub const LEN: usize = 32;
 
     #[must_use]
     #[inline]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+
+    /// Parses an X.509 `SubjectPublicKeyInfo` DER containing an X25519 public key (RFC 8410,
+    /// OID `1.3.101.110` with absent parameters).
+    pub fn from_spki_der(spki_der: &[u8]) -> Result<Self, DerError> {
+        let key_bytes = crate::asn1::parse_spki_no_params(spki_der, crate::asn1::oid::X25519)?;
+        if key_bytes.len() != Self::LEN {
+            return Err(DerError::InvalidBitString);
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(key_bytes);
+        Ok(Self(arr))
     }
 
     #[must_use]
@@ -74,6 +91,8 @@ impl Zeroize for X25519SharedSecret {
 }
 
 impl X25519SharedSecret {
+    pub const LEN: usize = 32;
+
     #[must_use]
     #[inline]
     pub const fn as_bytes(&self) -> &[u8; 32] {
@@ -97,17 +116,22 @@ impl Zeroize for X25519SecretKey {
     }
 }
 
+impl Drop for X25519SecretKey {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl X25519SecretKey {
     pub const LEN: usize = 32;
 
     /// Generates an X25519 secret key from an explicit [`RngCore`].
     #[must_use]
     pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> Self {
-        let mut raw = [0u8; 32];
-        rng.fill_bytes(&mut raw);
-        let sk = Self::from_bytes(raw);
-        raw.zeroize();
-        sk
+        let mut secret = SecretBytes::<32>::zeroed();
+        rng.fill_bytes(secret.expose_secret_mut());
+        Self(secret)
     }
 
     /// Constructs a secret key from 32 raw bytes (clamping is applied during scalar mult).
@@ -124,12 +148,19 @@ impl X25519SecretKey {
         self.0.expose_secret()
     }
 
-    /// Derives the corresponding X25519 public key (`X25519(self, 9)`).
+    /// Derives the corresponding X25519 public key (`X25519(self, 9)`) using the precomputed
+    /// fixed-base Edwards table + RFC 7748 §4.1 birational map `u = (Z + Y)/(Z - Y) mod p`.
     #[must_use]
     pub fn public_key(&self) -> X25519PublicKey {
-        let mut base = [0u8; 32];
-        base[0] = 9;
-        X25519PublicKey(x25519_raw(self.0.expose_secret(), &base))
+        let mut k = *self.0.expose_secret();
+        k[0] &= 0xF8;
+        k[31] &= 0x7F;
+        k[31] |= 0x40;
+        let mut pt = EdwardsPoint::scalar_mul_base(&k);
+        k.zeroize();
+        let u = pt.montgomery_u();
+        pt.zeroize();
+        X25519PublicKey(u)
     }
 
     /// Performs X25519 Diffie-Hellman with `peer`, returning `Err(LowOrderPointError)` if the
@@ -138,15 +169,13 @@ impl X25519SecretKey {
         &self,
         peer: &X25519PublicKey,
     ) -> Result<X25519SharedSecret, LowOrderPointError> {
-        let mut ss = x25519_raw(self.0.expose_secret(), &peer.0);
-        let is_zero = ct_eq_fixed(&ss, &[0u8; 32]);
+        let mut secret = SecretBytes::<32>::zeroed();
+        *secret.expose_secret_mut() = x25519_raw(self.0.expose_secret(), &peer.0);
+        let is_zero = ct_eq_fixed(secret.expose_secret(), &[0u8; 32]);
         if is_zero.to_bool() {
-            ss.zeroize();
             return Err(LowOrderPointError);
         }
-        let secret = X25519SharedSecret(SecretBytes::new(ss));
-        ss.zeroize();
-        Ok(secret)
+        Ok(X25519SharedSecret(secret))
     }
 }
 
@@ -154,7 +183,7 @@ impl X25519SecretKey {
 ///
 /// Prefer [`X25519SecretKey::diffie_hellman`], which enforces the all-zero low-order check.
 #[must_use]
-#[allow(clippy::many_single_char_names)]
+#[allow(clippy::indexing_slicing, clippy::many_single_char_names)]
 pub fn x25519_raw(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
     let mut k = *scalar;
     // RFC 7748 §5 clamping.
@@ -169,34 +198,38 @@ pub fn x25519_raw(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
     let mut x_3 = x_1;
     let mut z_3 = Fe::ONE;
 
-    let mut swap = Choice::FALSE;
+    let mut swap = 0u8;
 
     for t in (0..255usize).rev() {
-        let byte = k.get(t >> 3).copied().unwrap_or(0);
-        let k_t = Choice::from_u8((byte >> (t & 7)) & 1);
-        let do_swap = swap ^ k_t;
-        Fe::ct_swap(&mut x_2, &mut x_3, do_swap);
-        Fe::ct_swap(&mut z_2, &mut z_3, do_swap);
+        let k_t = (k[t >> 3] >> (t & 7)) & 1;
+        let do_swap = Choice::from_u8(swap ^ k_t);
+        Fe::ct_swap_pair(&mut x_2, &mut x_3, &mut z_2, &mut z_3, do_swap);
         swap = k_t;
 
         let a = x_2.add(z_2);
         let aa = a.square();
-        let b = x_2.sub(z_2);
+        let b = x_2.sub_unreduced(z_2);
         let bb = b.square();
-        let e = aa.sub(bb);
+        let e = aa.sub_unreduced(bb);
         let c = x_3.add(z_3);
-        let d = x_3.sub(z_3);
+        let d = x_3.sub_unreduced(z_3);
         let da = d.mul(a);
         let cb = c.mul(b);
 
         x_3 = da.add(cb).square();
-        z_3 = x_1.mul(da.sub(cb).square());
+        z_3 = x_1.mul(da.sub_unreduced(cb).square());
         x_2 = aa.mul(bb);
         z_2 = e.mul(aa.add(e.mul_small(121_665)));
     }
 
-    Fe::ct_swap(&mut x_2, &mut x_3, swap);
-    Fe::ct_swap(&mut z_2, &mut z_3, swap);
+    Fe::ct_swap_pair(
+        &mut x_2,
+        &mut x_3,
+        &mut z_2,
+        &mut z_3,
+        Choice::from_u8(swap),
+    );
+    swap.zeroize();
 
     let out = x_2.mul(z_2.invert()).to_bytes();
     k.zeroize();

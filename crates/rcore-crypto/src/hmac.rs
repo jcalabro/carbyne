@@ -5,11 +5,11 @@
 
 use crate::secret::Zeroize;
 use crate::sha2::{Digest, Sha256, Sha384, Sha512};
-use crate::sha3::Sha3_256;
+use crate::sha3::{Sha3_256, Sha3_512};
 use crate::subtle::{Choice, ct_eq};
 
-/// Maximum supported hash block size for stack-allocated HMAC key pads (`SHA3-256` = 136 bytes).
-const MAX_BLOCK_LEN: usize = 136;
+/// Maximum supported hash block size for stack-allocated HMAC key pads (`SHA3-224` = 144 bytes).
+const MAX_BLOCK_LEN: usize = 144;
 
 /// Streaming RFC 2104 HMAC parameterized over any [`Digest`].
 #[derive(Clone)]
@@ -43,7 +43,10 @@ impl<D: Digest> Hmac<D> {
     /// Initializes an HMAC state from an arbitrary-length `key`.
     #[must_use]
     pub fn new(key: &[u8]) -> Self {
-        rcore_sys::invariant!(D::BLOCK_LEN <= MAX_BLOCK_LEN);
+        const {
+            assert!(D::BLOCK_LEN <= MAX_BLOCK_LEN);
+            assert!(D::OUTPUT_LEN <= MAX_BLOCK_LEN);
+        }
         let mut key_block = [0u8; MAX_BLOCK_LEN];
         let block_len = D::BLOCK_LEN;
 
@@ -91,14 +94,20 @@ impl<D: Digest> Hmac<D> {
         self.inner.update(data);
     }
 
+    /// Finalizes the authentication tag in place without cloning internal digest states.
+    #[must_use]
+    pub fn finalize_in_place(&mut self) -> D::Output {
+        let mut inner_hash = self.inner.finalize_in_place();
+        self.outer.update(inner_hash.as_ref());
+        inner_hash.zeroize();
+        self.outer.finalize_in_place()
+    }
+
     /// Finalizes and returns the authentication tag.
     #[must_use]
-    pub fn finalize(self) -> D::Output {
-        let mut inner_hash = self.inner.clone().finalize();
-        let mut outer = self.outer.clone();
-        outer.update(inner_hash.as_ref());
-        inner_hash.zeroize();
-        outer.finalize()
+    #[inline]
+    pub fn finalize(mut self) -> D::Output {
+        self.finalize_in_place()
     }
 
     /// Computes the tag and compares it against `expected_tag` in constant time.
@@ -137,6 +146,8 @@ pub type HmacSha384 = Hmac<Sha384>;
 pub type HmacSha512 = Hmac<Sha512>;
 /// HMAC-SHA3-256 (RFC 2104 + FIPS 202).
 pub type HmacSha3_256 = Hmac<Sha3_256>;
+/// HMAC-SHA3-512 (RFC 2104 + FIPS 202).
+pub type HmacSha3_512 = Hmac<Sha3_512>;
 
 /// One-shot HMAC-SHA256.
 #[must_use]
@@ -157,4 +168,18 @@ pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
 #[inline]
 pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
     HmacSha512::mac(key, data)
+}
+
+/// One-shot HMAC-SHA3-256.
+#[must_use]
+#[inline]
+pub fn hmac_sha3_256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    HmacSha3_256::mac(key, data)
+}
+
+/// One-shot HMAC-SHA3-512.
+#[must_use]
+#[inline]
+pub fn hmac_sha3_512(key: &[u8], data: &[u8]) -> [u8; 64] {
+    HmacSha3_512::mac(key, data)
 }

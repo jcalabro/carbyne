@@ -11,7 +11,6 @@ use core::fmt;
 
 use crate::asn1::{DerError, DerReader};
 use crate::sha2::{sha384, sha512};
-use crate::subtle::ct_eq_fixed;
 
 /// Prime modulus `p = 2^384 - 2^128 - 2^96 + 2^32 - 1`.
 const P_MOD: [u64; 6] = [
@@ -110,6 +109,8 @@ impl fmt::Display for EcdsaP384Error {
         }
     }
 }
+
+impl core::error::Error for EcdsaP384Error {}
 
 // =============================================================================
 // 384-bit Unsigned Limb Helpers & Montgomery Arithmetic (`GF(p)` and `GF(n)`)
@@ -303,13 +304,17 @@ impl Fp384 {
     const B: Self = Self(P_B_MONT);
 
     #[inline]
-    const fn from_be_bytes(bytes: &[u8; 48]) -> Option<Self> {
-        let u = from_be_bytes48(bytes);
+    const fn from_limbs(u: [u64; 6]) -> Option<Self> {
         let (_, borrow) = overflowing_sub6(u, P_MOD);
         if !borrow {
             return None; // u >= p
         }
         Some(Self(mont_mul(u, P_R2, P_MOD, P_INV64)))
+    }
+
+    #[inline]
+    const fn from_be_bytes(bytes: &[u8; 48]) -> Option<Self> {
+        Self::from_limbs(from_be_bytes48(bytes))
     }
 
     #[inline]
@@ -341,20 +346,6 @@ impl Fp384 {
     #[inline]
     const fn square(self) -> Self {
         self.mul(self)
-    }
-
-    /// `self^(p - 2) mod p`.
-    #[inline]
-    const fn invert(self) -> Self {
-        const P_MINUS_2: [u64; 6] = [
-            0x0000_0000_ffff_fffd,
-            0xffff_ffff_0000_0000,
-            0xffff_ffff_ffff_fffe,
-            0xffff_ffff_ffff_ffff,
-            0xffff_ffff_ffff_ffff,
-            0xffff_ffff_ffff_ffff,
-        ];
-        Self(mont_pow(self.0, P_MINUS_2, P_R, P_MOD, P_INV64))
     }
 
     /// Square root in `GF(p)`: since `p == 3 (mod 4)`, `sqrt(a) = a^((p + 1) / 4)`.
@@ -429,7 +420,7 @@ impl Fn384 {
 }
 
 // =============================================================================
-// Complete Projective P-384 Point Arithmetic (Renes-Costello-Batina 2015 Alg. 4)
+// Complete Projective P-384 Point Arithmetic (Renes-Costello-Batina 2015 Alg. 4 & 6)
 // =============================================================================
 
 #[derive(Clone, Copy)]
@@ -514,25 +505,92 @@ impl ProjectivePoint384 {
         }
     }
 
-    #[inline]
+    /// Complete prime-order doubling for `a = -3` (Renes-Costello-Batina 2015 Alg. 6, valid for
+    /// ALL points including `IDENTITY`).
+    #[allow(clippy::many_single_char_names)]
     const fn double(&self) -> Self {
-        self.add(self)
+        let t0 = self.x.square();
+        let t1 = self.y.square();
+        let t2 = self.z.square();
+
+        let xy = self.x.mul(self.y);
+        let t3 = xy.add(xy);
+        let xz = self.x.mul(self.z);
+        let xz2 = xz.add(xz);
+
+        let b_t2 = Fp384::B.mul(t2);
+        let m = xz2.sub(b_t2);
+        let m3 = m.add(m).add(m);
+        let z3_a = t1.sub(m3);
+        let x3_a = t1.add(m3);
+
+        let b_xz2 = Fp384::B.mul(xz2);
+        let t2_3 = t2.add(t2).add(t2);
+        let y3_tmp = b_xz2.sub(t2_3).sub(t0);
+        let y3_b = y3_tmp.add(y3_tmp).add(y3_tmp);
+
+        let t0_3 = t0.add(t0).add(t0);
+        let t0_b = t0_3.sub(t2_3);
+
+        let yz = self.y.mul(self.z);
+        let t4 = yz.add(yz);
+
+        let x_out = t3.mul(x3_a).sub(t4.mul(y3_b));
+        let y_out = x3_a.mul(z3_a).add(t0_b.mul(y3_b));
+        let yt4 = t1.mul(t4);
+        let z2 = yt4.add(yt4);
+        let z_out = z2.add(z2);
+
+        Self {
+            x: x_out,
+            y: y_out,
+            z: z_out,
+        }
     }
 
-    /// Simultaneous Shamir scalar multiplication `u1 * G + u2 * Q` (public inputs during verify).
+    /// Simultaneous 2-bit Shamir scalar multiplication `u1 * G + u2 * Q` (public inputs during verify).
     fn double_scalar_mul(u1: [u64; 6], u2: [u64; 6], q: &Self) -> Self {
-        let g = Self::GENERATOR;
-        let gq = g.add(q);
+        let g1 = Self::GENERATOR;
+        let g2 = g1.double();
+        let g3 = g2.add(&g1);
+        let q1 = *q;
+        let q2 = q1.double();
+        let q3 = q2.add(&q1);
+        let table = [
+            Self::IDENTITY,
+            q1,
+            q2,
+            q3,
+            g1,
+            g1.add(&q1),
+            g1.add(&q2),
+            g1.add(&q3),
+            g2,
+            g2.add(&q1),
+            g2.add(&q2),
+            g2.add(&q3),
+            g3,
+            g3.add(&q1),
+            g3.add(&q2),
+            g3.add(&q3),
+        ];
+
         let mut acc = Self::IDENTITY;
-        for bit_idx in (0..384u32).rev() {
-            acc = acc.double();
-            let b1 = bit6(u1, bit_idx);
-            let b2 = bit6(u2, bit_idx);
-            match (b1, b2) {
-                (true, false) => acc = acc.add(&g),
-                (false, true) => acc = acc.add(q),
-                (true, true) => acc = acc.add(&gq),
-                (false, false) => {}
+        let mut started = false;
+        let mut bit_idx = 384u32;
+        while bit_idx > 0 {
+            bit_idx -= 2;
+            if started {
+                acc = acc.double().double();
+            }
+            let w1 = (usize::from(bit6(u1, bit_idx + 1)) << 1) | usize::from(bit6(u1, bit_idx));
+            let w2 = (usize::from(bit6(u2, bit_idx + 1)) << 1) | usize::from(bit6(u2, bit_idx));
+            let idx = (w1 << 2) | w2;
+            if idx != 0
+                && let Some(entry) = table.get(idx)
+            {
+                acc = if started { acc.add(entry) } else { *entry };
+                started = true;
             }
         }
         acc
@@ -553,6 +611,8 @@ impl fmt::Debug for EcdsaP384VerifyingKey {
 }
 
 impl EcdsaP384VerifyingKey {
+    /// IANA TLS 1.3 `NamedGroup` codepoint for `secp384r1` (RFC 8446).
+    pub const TLS_NAMED_GROUP: u16 = 0x0018;
     /// IANA TLS 1.3 `SignatureScheme` codepoint for `ecdsa_secp384r1_sha384` (RFC 8446).
     pub const TLS_SIGNATURE_SCHEME: u16 = 0x0503;
 
@@ -579,6 +639,9 @@ impl EcdsaP384VerifyingKey {
                 let x = Fp384::from_be_bytes(&xb).ok_or(EcdsaP384Error::InvalidPublicKey)?;
                 let rhs = curve_rhs(x);
                 let mut y = rhs.sqrt().ok_or(EcdsaP384Error::InvalidPublicKey)?;
+                if y == Fp384::ZERO && want_odd {
+                    return Err(EcdsaP384Error::InvalidPublicKey);
+                }
                 let y_odd = (y.to_be_bytes()[47] & 1) != 0;
                 if y_odd != want_odd {
                     y = y.neg();
@@ -633,8 +696,8 @@ impl EcdsaP384VerifyingKey {
         r_bytes.copy_from_slice(&sig_rs[..48]);
         s_bytes.copy_from_slice(&sig_rs[48..96]);
 
-        let r = Fn384::from_nonzero_limbs(from_be_bytes48(&r_bytes))
-            .ok_or(EcdsaP384Error::InvalidSignature)?;
+        let r_limbs = from_be_bytes48(&r_bytes);
+        let r = Fn384::from_nonzero_limbs(r_limbs).ok_or(EcdsaP384Error::InvalidSignature)?;
         let s = Fn384::from_nonzero_limbs(from_be_bytes48(&s_bytes))
             .ok_or(EcdsaP384Error::InvalidSignature)?;
 
@@ -660,11 +723,15 @@ impl EcdsaP384VerifyingKey {
             return Err(EcdsaP384Error::VerificationFailed);
         }
 
-        let x_aff = pt.x.mul(pt.z.invert());
-        let x_limbs = from_be_bytes48(&x_aff.to_be_bytes());
-        let v = to_be_bytes48(Fn384::from_limbs_reduced(x_limbs).to_limbs());
-        let ok = ct_eq_fixed(&v, &r_bytes);
-        if ok.to_bool() {
+        // Inversion-free projective verification `(pt.x / pt.z mod p) mod n == r` (`n < p < 2*n`).
+        let r_fp = Fp384::from_limbs(r_limbs).ok_or(EcdsaP384Error::VerificationFailed)?;
+        let mut ok = pt.x == r_fp.mul(pt.z);
+        let (r_plus_n, carry) = overflowing_add6(r_limbs, N_MOD);
+        if !carry && let Some(rn_fp) = Fp384::from_limbs(r_plus_n) {
+            ok |= pt.x == rn_fp.mul(pt.z);
+        }
+
+        if ok {
             Ok(())
         } else {
             Err(EcdsaP384Error::VerificationFailed)

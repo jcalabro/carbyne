@@ -4,6 +4,7 @@
 //! 100% `#![forbid(unsafe_code)]`.
 
 use crate::secret::Zeroize;
+use crate::subtle::{Choice, ct_eq};
 
 const IV: [u64; 8] = [
     0x6a09_e667_f3bc_c908,
@@ -110,8 +111,8 @@ impl Blake2b {
 
         if self.buf_len == 128 {
             self.add_counter(128);
-            let block = self.buf;
-            compress(&mut self.h, &block, self.t, false);
+            compress(&mut self.h, &self.buf, self.t, false);
+            self.buf.zeroize();
             self.buf_len = 0;
         }
 
@@ -128,8 +129,8 @@ impl Blake2b {
             data = data.get(take..).unwrap_or(&[]);
             if !data.is_empty() && self.buf_len == 128 {
                 self.add_counter(128);
-                let block = self.buf;
-                compress(&mut self.h, &block, self.t, false);
+                compress(&mut self.h, &self.buf, self.t, false);
+                self.buf.zeroize();
                 self.buf_len = 0;
             }
         }
@@ -160,8 +161,7 @@ impl Blake2b {
         if let Some(tail) = self.buf.get_mut(self.buf_len..) {
             tail.fill(0);
         }
-        let block = self.buf;
-        compress(&mut self.h, &block, self.t, true);
+        compress(&mut self.h, &self.buf, self.t, true);
 
         let mut full = [0u8; 64];
         let (chunks, _) = full.as_chunks_mut::<8>();
@@ -172,6 +172,14 @@ impl Blake2b {
             out.copy_from_slice(src);
         }
         full.zeroize();
+    }
+
+    /// Finalizes a 32-byte BLAKE2b-256 digest.
+    #[must_use]
+    pub fn finalize_32(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        self.finalize_into(&mut out);
+        out
     }
 
     /// Finalizes a 64-byte BLAKE2b-512 digest.
@@ -186,10 +194,27 @@ impl Blake2b {
     const fn add_counter(&mut self, inc: u64) {
         let (lo, carry) = self.t[0].overflowing_add(inc);
         self.t[0] = lo;
-        if carry {
-            self.t[1] = self.t[1].wrapping_add(1);
-        }
+        self.t[1] = self.t[1].wrapping_add(carry as u64);
     }
+}
+
+/// Computes unkeyed BLAKE2b-256 of `data` in one shot.
+#[must_use]
+#[inline]
+pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
+    let mut h = Blake2b {
+        h: {
+            let mut iv = IV;
+            iv[0] ^= 0x0101_0020;
+            iv
+        },
+        t: [0, 0],
+        buf: [0u8; 128],
+        buf_len: 0,
+        out_len: 32,
+    };
+    h.update(data);
+    h.finalize_32()
 }
 
 /// Computes unkeyed BLAKE2b-512 of `data` in one shot.
@@ -211,12 +236,57 @@ pub fn blake2b_512(data: &[u8]) -> [u8; 64] {
     h.finalize_64()
 }
 
-/// Computes unkeyed `BLAKE2b` of `data` into `out` (`out.len()` in `1..=64`).
+/// Computes unkeyed `BLAKE2b` of `data` into `out` (`out.len()` must be in `1..=64`).
+///
+/// Aborts via `invariant!` if `out.is_empty()` or `out.len() > 64`; use [`try_blake2b_var`] for
+/// fallible untrusted output lengths.
 pub fn blake2b_var(data: &[u8], out: &mut [u8]) {
+    rcore_sys::invariant!(!out.is_empty() && out.len() <= Blake2b::MAX_OUT_LEN);
     if let Some(mut h) = Blake2b::new(out.len()) {
         h.update(data);
         h.finalize_into(out);
     }
+}
+
+/// Fallibly computes unkeyed `BLAKE2b` of `data` into `out`, returning `None` if `out.len()` is
+/// outside `1..=64`.
+#[must_use]
+pub fn try_blake2b_var(data: &[u8], out: &mut [u8]) -> Option<()> {
+    let mut h = Blake2b::new(out.len())?;
+    h.update(data);
+    h.finalize_into(out);
+    Some(())
+}
+
+/// Fallibly computes keyed `BLAKE2b` MAC of `data` into `out` (`key.len()` in `0..=64`,
+/// `out.len()` in `1..=64`).
+#[must_use]
+pub fn blake2b_keyed(key: &[u8], data: &[u8], out: &mut [u8]) -> Option<()> {
+    let mut h = Blake2b::new_keyed(key, out.len())?;
+    h.update(data);
+    h.finalize_into(out);
+    Some(())
+}
+
+/// Verifies a keyed `BLAKE2b` MAC (`expected_tag.len()` in `1..=64`, `key.len()` in `1..=64`) in
+/// constant time, volatile-zeroizing the computed tag.
+#[must_use]
+pub fn blake2b_verify_keyed(key: &[u8], data: &[u8], expected_tag: &[u8]) -> Choice {
+    if key.is_empty() || expected_tag.is_empty() || expected_tag.len() > Blake2b::MAX_OUT_LEN {
+        return Choice::FALSE;
+    }
+    let Some(mut h) = Blake2b::new_keyed(key, expected_tag.len()) else {
+        return Choice::FALSE;
+    };
+    h.update(data);
+    let mut actual_buf = [0u8; Blake2b::MAX_OUT_LEN];
+    let Some(actual) = actual_buf.get_mut(..expected_tag.len()) else {
+        return Choice::FALSE;
+    };
+    h.finalize_into(actual);
+    let ok = ct_eq(actual, expected_tag);
+    actual_buf.zeroize();
+    ok
 }
 
 #[allow(clippy::indexing_slicing)]

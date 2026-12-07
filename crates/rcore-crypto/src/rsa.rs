@@ -4,18 +4,18 @@
 //! > and TLS 1.3 server authentication. For new protocols, prefer [`crate::mldsa::MlDsa65`] /
 //! > [`crate::mldsa::MlDsa87`] or [`crate::pq::Ed25519MlDsa65`].
 //!
-//! Zero heap allocation (fixed-capacity 4096-bit Montgomery modular exponentiation),
+//! Zero heap allocation (fixed-capacity 8192-bit Montgomery modular exponentiation),
 //! strict Bleichenbacher-resistant canonical `DigestInfo` validation, and 100% `#![forbid(unsafe_code)]`.
 
 use core::fmt;
 
-use crate::asn1::{DerError, DerReader, oid};
+use crate::asn1::{DerError, DerReader, oid, tag};
 use crate::sha2::{Sha256, Sha384, Sha512, sha256, sha384, sha512};
 use crate::subtle::ct_eq;
 
-/// Maximum supported RSA modulus size in bytes (4096 bits).
-pub const MAX_RSA_MODULUS_BYTES: usize = 512;
-const MAX_LIMBS: usize = MAX_RSA_MODULUS_BYTES / 8; // 64 x u64 = 4096 bits
+/// Maximum supported RSA modulus size in bytes (8192 bits, covering root CAs).
+pub const MAX_RSA_MODULUS_BYTES: usize = 1024;
+const MAX_LIMBS: usize = MAX_RSA_MODULUS_BYTES / 8; // 128 x u64 = 8192 bits
 
 /// Minimum secure RSA modulus size in bits (2048 bits).
 pub const MIN_RSA_MODULUS_BITS: usize = 2048;
@@ -35,6 +35,36 @@ impl RsaHash {
             Self::Sha256 => 32,
             Self::Sha384 => 48,
             Self::Sha512 => 64,
+        }
+    }
+
+    /// IANA TLS 1.3 `SignatureScheme` codepoint for `rsa_pss_rsae_*` (RFC 8446 §4.2.3).
+    #[must_use]
+    pub const fn tls_pss_rsae_scheme(self) -> u16 {
+        match self {
+            Self::Sha256 => 0x0804,
+            Self::Sha384 => 0x0805,
+            Self::Sha512 => 0x0806,
+        }
+    }
+
+    /// IANA TLS 1.3 `SignatureScheme` codepoint for `rsa_pss_pss_*` (RFC 8446 §4.2.3).
+    #[must_use]
+    pub const fn tls_pss_pss_scheme(self) -> u16 {
+        match self {
+            Self::Sha256 => 0x0809,
+            Self::Sha384 => 0x080A,
+            Self::Sha512 => 0x080B,
+        }
+    }
+
+    /// IANA TLS 1.3 `SignatureScheme` codepoint for legacy X.509 `rsa_pkcs1_*` (RFC 8446 §4.2.3).
+    #[must_use]
+    pub const fn tls_pkcs1_scheme(self) -> u16 {
+        match self {
+            Self::Sha256 => 0x0401,
+            Self::Sha384 => 0x0501,
+            Self::Sha512 => 0x0601,
         }
     }
 
@@ -92,8 +122,8 @@ impl fmt::Display for RsaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ModulusTooSmall => f.write_str("RSA modulus is smaller than minimum bit length"),
-            Self::ModulusTooLarge => f.write_str("RSA modulus exceeds 4096 bits"),
-            Self::InvalidModulus => f.write_str("RSA modulus must be odd and non-zero"),
+            Self::ModulusTooLarge => f.write_str("RSA modulus exceeds 8192 bits"),
+            Self::InvalidModulus => f.write_str("RSA modulus must be odd and >= 3"),
             Self::InvalidExponent => {
                 f.write_str("RSA public exponent must be odd and in 3..=2^32-1")
             }
@@ -107,7 +137,9 @@ impl fmt::Display for RsaError {
     }
 }
 
-/// Validated RSA public key (2048–4096 bits) with precomputed Montgomery parameters.
+impl core::error::Error for RsaError {}
+
+/// Validated RSA public key (`2048..=8192` bits) with precomputed Montgomery parameters.
 #[derive(Clone)]
 pub struct RsaPublicKey {
     n: [u64; MAX_LIMBS],
@@ -129,7 +161,7 @@ impl fmt::Debug for RsaPublicKey {
 }
 
 impl RsaPublicKey {
-    /// Constructs a validated RSA public key (`2048..=4096` bits) from big-endian unsigned `(n, e)`.
+    /// Constructs a validated RSA public key (`2048..=8192` bits) from big-endian unsigned `(n, e)`.
     pub fn from_components(n_be: &[u8], e_be: &[u8]) -> Result<Self, RsaError> {
         Self::from_components_with_min_bits(n_be, e_be, MIN_RSA_MODULUS_BITS)
     }
@@ -154,7 +186,7 @@ impl RsaPublicKey {
         if n_bits < min_bits {
             return Err(RsaError::ModulusTooSmall);
         }
-        if (n_trim.last().copied().unwrap_or(0) & 1) == 0 {
+        if n_bits < 2 || (n_trim.last().copied().unwrap_or(0) & 1) == 0 {
             return Err(RsaError::InvalidModulus);
         }
 
@@ -183,7 +215,7 @@ impl RsaPublicKey {
         }
 
         let n0_inv = neg_mod_inv64(n[0]);
-        let r2 = compute_r2(&n, n_limbs);
+        let r2 = compute_r2(&n, n_limbs, n_bits, n0_inv);
 
         Ok(Self {
             n,
@@ -210,17 +242,23 @@ impl RsaPublicKey {
         Self::from_components(n, e)
     }
 
-    /// Parses a DER-encoded X.509 `SubjectPublicKeyInfo` containing an RSA public key.
+    /// Parses a DER-encoded X.509 `SubjectPublicKeyInfo` containing an `rsaEncryption`
+    /// (`1.2.840.113549.1.1.1`) or `id-RSASSA-PSS` (`1.2.840.113549.1.1.10`, RFC 4055) public key.
     pub fn from_spki_der(spki_der: &[u8]) -> Result<Self, RsaError> {
         let mut reader = DerReader::new(spki_der);
         let pkcs1 = reader
             .read_sequence(|seq| {
                 seq.read_sequence(|alg| {
                     let alg_oid = alg.read_oid()?;
-                    if alg_oid != oid::RSA_ENCRYPTION {
+                    if alg_oid == oid::RSA_ENCRYPTION {
+                        alg.read_null()?;
+                    } else if alg_oid == oid::RSASSA_PSS {
+                        if !alg.is_empty() {
+                            validate_rsassa_pss_params(alg)?;
+                        }
+                    } else {
                         return Err(DerError::InvalidOid);
                     }
-                    alg.read_null()?;
                     Ok(())
                 })?;
                 seq.read_bit_string_bytes()
@@ -242,6 +280,13 @@ impl RsaPublicKey {
     #[inline]
     pub const fn modulus_bytes(&self) -> usize {
         self.n_bytes
+    }
+
+    /// Public exponent `e`.
+    #[must_use]
+    #[inline]
+    pub const fn public_exponent(&self) -> u32 {
+        self.e
     }
 
     /// Verifies an RSASSA-PKCS1-v1.5 signature (RFC 8017 §8.2.2) with strict canonical `DigestInfo`.
@@ -321,9 +366,18 @@ impl RsaPublicKey {
         self.verify_pss_with_salt_len(hash, message, signature, Some(hash.digest_len()))
     }
 
+    /// Verifies an RSASSA-PSS signature over a pre-computed message digest (`salt_len = hash.digest_len()`).
+    pub fn verify_pss_prehash(
+        &self,
+        hash: RsaHash,
+        digest: &[u8],
+        signature: &[u8],
+    ) -> Result<(), RsaError> {
+        self.verify_pss_prehash_with_salt_len(hash, digest, signature, Some(hash.digest_len()))
+    }
+
     /// Verifies an RSASSA-PSS signature with either an exact expected `salt_len` (`Some(s)`) or
     /// auto-detected salt length (`None`, accepting any valid RFC 8017 salt length).
-    #[allow(clippy::indexing_slicing)]
     pub fn verify_pss_with_salt_len(
         &self,
         hash: RsaHash,
@@ -333,7 +387,24 @@ impl RsaPublicKey {
     ) -> Result<(), RsaError> {
         let mut m_hash = [0u8; 64];
         let h_len = hash.hash_into(message, &mut m_hash);
-        let m_hash_slice = &m_hash[..h_len];
+        let digest = m_hash.get(..h_len).unwrap_or(&[]);
+        self.verify_pss_prehash_with_salt_len(hash, digest, signature, expected_salt_len)
+    }
+
+    /// Verifies an RSASSA-PSS signature over a pre-computed message digest (`mHash`) with
+    /// explicit (`Some(s)`) or auto-detected (`None`) salt length.
+    #[allow(clippy::indexing_slicing)]
+    pub fn verify_pss_prehash_with_salt_len(
+        &self,
+        hash: RsaHash,
+        digest: &[u8],
+        signature: &[u8],
+        expected_salt_len: Option<usize>,
+    ) -> Result<(), RsaError> {
+        let h_len = hash.digest_len();
+        if digest.len() != h_len {
+            return Err(RsaError::VerificationFailed);
+        }
 
         let mut em_full = [0u8; MAX_RSA_MODULUS_BYTES];
         self.rsavp1(signature, &mut em_full)?;
@@ -394,7 +465,7 @@ impl RsaPublicKey {
         }
 
         // H' = Hash(0x00 * 8 || mHash || salt)
-        let h_prime = hash_pss_m_prime(hash, m_hash_slice, salt);
+        let h_prime = hash_pss_m_prime(hash, digest, salt);
         if ct_eq(&h_prime[..h_len], h_sig).to_bool() {
             Ok(())
         } else {
@@ -428,72 +499,131 @@ impl RsaPublicKey {
         Ok(())
     }
 
-    /// Computes `base^e mod n` using Montgomery multiplication (binary square-and-multiply).
+    /// Computes `base^e mod n` using Montgomery multiplication, starting directly at the MSB of `e`.
     fn mod_pow_e(&self, base: &[u64; MAX_LIMBS]) -> [u64; MAX_LIMBS] {
         let base_mont = self.mont_mul(base, &self.r2);
-        let mut one = [0u64; MAX_LIMBS];
-        one[0] = 1;
-        let mut acc = self.mont_mul(&one, &self.r2);
-
+        let mut acc = base_mont;
         let e_bits = 32 - self.e.leading_zeros();
-        for bit in (0..e_bits).rev() {
+        for bit in (0..e_bits - 1).rev() {
             acc = self.mont_mul(&acc, &acc);
             if ((self.e >> bit) & 1) != 0 {
                 acc = self.mont_mul(&acc, &base_mont);
             }
         }
+        let mut one = [0u64; MAX_LIMBS];
+        one[0] = 1;
         self.mont_mul(&acc, &one)
     }
 
-    /// CIOS Montgomery multiplication `a * b * R^-1 mod n` over `self.n_limbs` limbs.
-    #[allow(
-        clippy::indexing_slicing,
-        clippy::cast_possible_truncation,
-        clippy::many_single_char_names
-    )]
+    #[inline]
     fn mont_mul(&self, a: &[u64; MAX_LIMBS], b: &[u64; MAX_LIMBS]) -> [u64; MAX_LIMBS] {
-        let k = self.n_limbs;
-        let mut t = [0u64; MAX_LIMBS + 2];
-
-        for &a_word in &a[..k] {
-            let ai = u128::from(a_word);
-            let mut carry = 0u128;
-            for j in 0..k {
-                let v = u128::from(t[j]) + ai * u128::from(b[j]) + carry;
-                t[j] = v as u64;
-                carry = v >> 64;
-            }
-            let sum_k = u128::from(t[k]) + carry;
-            t[k] = sum_k as u64;
-            t[k + 1] = (sum_k >> 64) as u64;
-
-            let m = u128::from(t[0].wrapping_mul(self.n0_inv));
-            let mut c2 = (u128::from(t[0]) + m * u128::from(self.n[0])) >> 64;
-            for j in 1..k {
-                let v = u128::from(t[j]) + m * u128::from(self.n[j]) + c2;
-                t[j - 1] = v as u64;
-                c2 = v >> 64;
-            }
-            let v_k = u128::from(t[k]) + c2;
-            t[k - 1] = v_k as u64;
-            t[k] = t[k + 1].wrapping_add((v_k >> 64) as u64);
-            t[k + 1] = 0;
-        }
-
-        let mut out = [0u64; MAX_LIMBS];
-        out[..k].copy_from_slice(&t[..k]);
-        if t[k] != 0 || !limbs_lt(&out, &self.n, k) {
-            let mut borrow = 0u128;
-            for j in 0..k {
-                let d = u128::from(out[j])
-                    .wrapping_sub(u128::from(self.n[j]))
-                    .wrapping_sub(borrow);
-                out[j] = d as u64;
-                borrow = (d >> 127) & 1;
-            }
-        }
-        out
+        mont_mul_raw(a, b, &self.n, self.n_limbs, self.n0_inv)
     }
+}
+
+/// Validates RFC 4055 §3.1 `RSASSA-PSS-params` syntax when present on an `id-RSASSA-PSS` SPKI.
+fn validate_rsassa_pss_params(alg: &mut DerReader<'_>) -> Result<(), DerError> {
+    alg.read_sequence(|params| {
+        if params.peek_tag() == Some(tag::context_constructed(0)) {
+            params.read_nested(tag::context_constructed(0), |inner| {
+                inner.read_sequence(|hash_alg| {
+                    let _ = hash_alg.read_oid()?;
+                    if !hash_alg.is_empty() {
+                        hash_alg.read_null()?;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        if params.peek_tag() == Some(tag::context_constructed(1)) {
+            params.read_nested(tag::context_constructed(1), |inner| {
+                inner.read_sequence(|mgf_alg| {
+                    let mgf_oid = mgf_alg.read_oid()?;
+                    if mgf_oid != oid::MGF1 {
+                        return Err(DerError::InvalidOid);
+                    }
+                    mgf_alg.read_sequence(|mgf_hash| {
+                        let _ = mgf_hash.read_oid()?;
+                        if !mgf_hash.is_empty() {
+                            mgf_hash.read_null()?;
+                        }
+                        Ok(())
+                    })
+                })
+            })?;
+        }
+        if params.peek_tag() == Some(tag::context_constructed(2)) {
+            params.read_nested(tag::context_constructed(2), |inner| {
+                let _ = inner.read_positive_integer()?;
+                Ok(())
+            })?;
+        }
+        if params.peek_tag() == Some(tag::context_constructed(3)) {
+            params.read_nested(tag::context_constructed(3), |inner| {
+                let trailer = inner.read_positive_integer()?;
+                if trailer != [0x01] {
+                    return Err(DerError::NonCanonicalInteger);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// CIOS Montgomery multiplication `a * b * R^-1 mod n` over `k` limbs.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names
+)]
+fn mont_mul_raw(
+    a: &[u64; MAX_LIMBS],
+    b: &[u64; MAX_LIMBS],
+    n: &[u64; MAX_LIMBS],
+    k: usize,
+    n0_inv: u64,
+) -> [u64; MAX_LIMBS] {
+    let mut t = [0u64; MAX_LIMBS + 2];
+
+    for &a_word in &a[..k] {
+        let ai = u128::from(a_word);
+        let mut carry = 0u128;
+        for j in 0..k {
+            let v = u128::from(t[j]) + ai * u128::from(b[j]) + carry;
+            t[j] = v as u64;
+            carry = v >> 64;
+        }
+        let sum_k = u128::from(t[k]) + carry;
+        t[k] = sum_k as u64;
+        t[k + 1] = (sum_k >> 64) as u64;
+
+        let m = u128::from(t[0].wrapping_mul(n0_inv));
+        let mut c2 = (u128::from(t[0]) + m * u128::from(n[0])) >> 64;
+        for j in 1..k {
+            let v = u128::from(t[j]) + m * u128::from(n[j]) + c2;
+            t[j - 1] = v as u64;
+            c2 = v >> 64;
+        }
+        let v_k = u128::from(t[k]) + c2;
+        t[k - 1] = v_k as u64;
+        t[k] = t[k + 1].wrapping_add((v_k >> 64) as u64);
+        t[k + 1] = 0;
+    }
+
+    let mut out = [0u64; MAX_LIMBS];
+    out[..k].copy_from_slice(&t[..k]);
+    if t[k] != 0 || !limbs_lt(&out, n, k) {
+        let mut borrow = 0u128;
+        for j in 0..k {
+            let d = u128::from(out[j])
+                .wrapping_sub(u128::from(n[j]))
+                .wrapping_sub(borrow);
+            out[j] = d as u64;
+            borrow = (d >> 127) & 1;
+        }
+    }
+    out
 }
 
 /// Computes `-n0^-1 mod 2^64` via Newton-Raphson iteration (for odd `n0`).
@@ -507,32 +637,44 @@ const fn neg_mod_inv64(n0: u64) -> u64 {
     inv.wrapping_neg()
 }
 
-/// Computes `R^2 mod n` (`R = 2^(64 * n_limbs)`) by repeated modular doubling.
+/// Computes `R^2 mod n` (`R = 2^(64 * k)`) in `<= 65` shifts + `<= 12` Montgomery multiplications
+/// by computing `Mont(2) = (2 * R) mod n` from `2^(n_bits - 1)` and exponentiating `Mont(2)^(64 * k)`.
 #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
-fn compute_r2(n: &[u64; MAX_LIMBS], k: usize) -> [u64; MAX_LIMBS] {
-    let mut r = [0u64; MAX_LIMBS];
-    r[0] = 1;
-    let total_bits = 2 * 64 * k;
-    for _ in 0..total_bits {
-        // r = (r << 1) mod n
+fn compute_r2(n: &[u64; MAX_LIMBS], k: usize, n_bits: usize, n0_inv: u64) -> [u64; MAX_LIMBS] {
+    let mut mont_two = [0u64; MAX_LIMBS];
+    let bit_pos = n_bits - 1;
+    mont_two[bit_pos / 64] = 1u64 << (bit_pos % 64);
+
+    let shifts = (64 * k + 1) - bit_pos;
+    for _ in 0..shifts {
         let mut carry = 0u64;
-        for slot in &mut r[..k] {
+        for slot in &mut mont_two[..k] {
             let next_carry = *slot >> 63;
             *slot = (*slot << 1) | carry;
             carry = next_carry;
         }
-        if carry != 0 || !limbs_lt(&r, n, k) {
+        if carry != 0 || !limbs_lt(&mont_two, n, k) {
             let mut borrow = 0u128;
             for j in 0..k {
-                let d = u128::from(r[j])
+                let d = u128::from(mont_two[j])
                     .wrapping_sub(u128::from(n[j]))
                     .wrapping_sub(borrow);
-                r[j] = d as u64;
+                mont_two[j] = d as u64;
                 borrow = (d >> 127) & 1;
             }
         }
     }
-    r
+
+    let exp = (64 * k) as u32;
+    let exp_bits = 32 - exp.leading_zeros();
+    let mut acc = mont_two;
+    for bit in (0..exp_bits - 1).rev() {
+        acc = mont_mul_raw(&acc, &acc, n, k, n0_inv);
+        if ((exp >> bit) & 1) != 0 {
+            acc = mont_mul_raw(&acc, &mont_two, n, k, n0_inv);
+        }
+    }
+    acc
 }
 
 fn limbs_lt(a: &[u64; MAX_LIMBS], b: &[u64; MAX_LIMBS], k: usize) -> bool {

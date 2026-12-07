@@ -150,7 +150,9 @@ impl Argon2Params {
         if self.lanes == 0 {
             return 0;
         }
-        let unit = self.lanes * SYNC_POINTS;
+        let Some(unit) = self.lanes.checked_mul(SYNC_POINTS) else {
+            return 0;
+        };
         if unit == 0 {
             return 0;
         }
@@ -161,11 +163,13 @@ impl Argon2Params {
 /// Error returned by Argon2 parameter validation or execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Argon2Error {
+    InvalidVariant,
     InvalidLanes,
     InvalidTimeCost,
     InvalidMemoryCost,
     InvalidTagLen,
     SaltTooShort,
+    InputTooLong,
     OutputLenMismatch,
     WorkspaceTooSmall,
     Alloc(AllocError),
@@ -174,11 +178,13 @@ pub enum Argon2Error {
 impl fmt::Display for Argon2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let msg = match self {
+            Self::InvalidVariant => "argon2id_in requires Argon2Variant::Argon2id",
             Self::InvalidLanes => "Argon2 lanes must be in 1..2^24",
             Self::InvalidTimeCost => "Argon2 time cost must be >= 1",
             Self::InvalidMemoryCost => "Argon2 memory cost must be >= 8 * lanes KiB",
             Self::InvalidTagLen => "Argon2 tag length must be >= 4 bytes",
             Self::SaltTooShort => "Argon2 salt must be >= 8 bytes",
+            Self::InputTooLong => "Argon2 input or output slice exceeds 2^32 - 1 bytes",
             Self::OutputLenMismatch => "Argon2 output slice length does not match params.tag_len",
             Self::WorkspaceTooSmall => "Argon2 caller workspace has fewer blocks than required",
             Self::Alloc(_) => "Argon2 scratch allocation failed",
@@ -186,6 +192,8 @@ impl fmt::Display for Argon2Error {
         f.write_str(msg)
     }
 }
+
+impl core::error::Error for Argon2Error {}
 
 /// Computes Argon2 (`Argon2id` recommended) using an explicit caller-supplied `&mut [Argon2Block]`
 /// working buffer (`workspace.len() >= params.required_blocks()`).
@@ -204,6 +212,14 @@ pub fn argon2_with_workspace(
     params.validate()?;
     if salt.len() < 8 {
         return Err(Argon2Error::SaltTooShort);
+    }
+    if u32::try_from(password.len()).is_err()
+        || u32::try_from(salt.len()).is_err()
+        || u32::try_from(secret.len()).is_err()
+        || u32::try_from(associated_data.len()).is_err()
+        || u32::try_from(out.len()).is_err()
+    {
+        return Err(Argon2Error::InputTooLong);
     }
     if out.len() != params.tag_len as usize {
         return Err(Argon2Error::OutputLenMismatch);
@@ -252,6 +268,7 @@ pub fn argon2_with_workspace(
     let mut addr_block = Argon2Block::default();
     let mut zero_block = Argon2Block::default();
     let mut tmp_block = Argon2Block::default();
+    let mut r_scratch = Argon2Block::default();
 
     for pass in 0..params.t_cost {
         for slice in 0..SYNC_POINTS {
@@ -291,8 +308,8 @@ pub fn argon2_with_workspace(
                         if index % 128 == 0 || (index == start_idx && addr_counter == 0) {
                             addr_counter += 1;
                             addr_input.0[6] = addr_counter;
-                            compress_g(&zero_block, &addr_input, &mut tmp_block);
-                            compress_g(&zero_block, &tmp_block, &mut addr_block);
+                            compress_g(&zero_block, &addr_input, &mut tmp_block, &mut r_scratch);
+                            compress_g(&zero_block, &tmp_block, &mut addr_block, &mut r_scratch);
                         }
                         let val = addr_block.0.get(index % 128).copied().unwrap_or(0);
                         #[allow(clippy::cast_possible_truncation)]
@@ -312,15 +329,12 @@ pub fn argon2_with_workspace(
                     let ref_col =
                         index_alpha(pass, slice, index, lane_len, seg_len, ref_lane == lane, j1);
 
-                    let prev_block = mem
-                        .get(lane * lane_len + prev_col)
-                        .copied()
-                        .unwrap_or_default();
-                    let ref_block = mem
-                        .get(ref_lane * lane_len + ref_col)
-                        .copied()
-                        .unwrap_or_default();
-                    compress_g(&prev_block, &ref_block, &mut tmp_block);
+                    if let (Some(prev_block), Some(ref_block)) = (
+                        mem.get(lane * lane_len + prev_col),
+                        mem.get(ref_lane * lane_len + ref_col),
+                    ) {
+                        compress_g(prev_block, ref_block, &mut tmp_block, &mut r_scratch);
+                    }
 
                     if let Some(dst) = mem.get_mut(lane * lane_len + cur_col) {
                         if pass == 0 {
@@ -356,6 +370,7 @@ pub fn argon2_with_workspace(
     addr_block.zeroize();
     zero_block.zeroize();
     tmp_block.zeroize();
+    r_scratch.zeroize();
     for blk in mem.iter_mut() {
         blk.zeroize();
     }
@@ -363,9 +378,38 @@ pub fn argon2_with_workspace(
     Ok(())
 }
 
+/// Computes Argon2 (`Argon2d`, `Argon2i`, or `Argon2id`) using working memory carved from an
+/// [`rcore_alloc::Scratch`].
+pub fn argon2_in(
+    scratch: &mut Scratch<'_>,
+    params: Argon2Params,
+    password: &[u8],
+    salt: &[u8],
+    secret: &[u8],
+    associated_data: &[u8],
+    out: &mut [u8],
+) -> Result<(), Argon2Error> {
+    params.validate()?;
+    let n_blocks = params.required_blocks();
+    let mut scope = scratch.scope();
+    let workspace = scope
+        .alloc_zeroed::<Argon2Block>(n_blocks)
+        .map_err(Argon2Error::Alloc)?;
+    argon2_with_workspace(
+        params,
+        password,
+        salt,
+        secret,
+        associated_data,
+        workspace,
+        out,
+    )
+}
+
 /// Computes Argon2id using working memory carved from an [`rcore_alloc::Scratch`].
 ///
-/// The scratch scope is deterministically zeroized before returning.
+/// Rejects non-`Argon2id` `params.variant` with [`Argon2Error::InvalidVariant`]; use [`argon2_in`]
+/// when explicitly requesting `Argon2d` or `Argon2i`.
 pub fn argon2id_in(
     scratch: &mut Scratch<'_>,
     params: Argon2Params,
@@ -373,13 +417,10 @@ pub fn argon2id_in(
     salt: &[u8],
     out: &mut [u8],
 ) -> Result<(), Argon2Error> {
-    params.validate()?;
-    let n_blocks = params.required_blocks();
-    let mut scope = scratch.scope();
-    let workspace = scope
-        .alloc_copied(n_blocks, Argon2Block::default())
-        .map_err(Argon2Error::Alloc)?;
-    argon2_with_workspace(params, password, salt, &[], &[], workspace, out)
+    if params.variant != Argon2Variant::Argon2id {
+        return Err(Argon2Error::InvalidVariant);
+    }
+    argon2_in(scratch, params, password, salt, &[], &[], out)
 }
 
 /// Verifies a password against an expected Argon2id hash in constant time.
@@ -390,15 +431,27 @@ pub fn argon2id_verify_in(
     salt: &[u8],
     expected_tag: &[u8],
 ) -> Result<Choice, Argon2Error> {
-    if expected_tag.len() > 128 {
-        return Err(Argon2Error::InvalidTagLen);
+    if params.variant != Argon2Variant::Argon2id {
+        return Err(Argon2Error::InvalidVariant);
     }
-    let mut computed = [0u8; 128];
-    let Some(dst) = computed.get_mut(..expected_tag.len()) else {
-        return Err(Argon2Error::InvalidTagLen);
-    };
-    argon2id_in(scratch, params, password, salt, dst)?;
-    let eq = ct_eq(dst, expected_tag);
+    params.validate()?;
+    if expected_tag.len() != params.tag_len as usize {
+        return Err(Argon2Error::OutputLenMismatch);
+    }
+    let n_blocks = params.required_blocks();
+    let mut scope = scratch.scope();
+    let workspace = scope
+        .alloc_zeroed::<Argon2Block>(n_blocks)
+        .map_err(Argon2Error::Alloc)?;
+    let computed = scope
+        .alloc_zeroed::<u8>(expected_tag.len())
+        .map_err(Argon2Error::Alloc)?;
+    let res = argon2_with_workspace(params, password, salt, &[], &[], workspace, computed);
+    if let Err(e) = res {
+        computed.zeroize();
+        return Err(e);
+    }
+    let eq = ct_eq(computed, expected_tag);
     computed.zeroize();
     Ok(eq)
 }
@@ -519,91 +572,93 @@ const fn f_blamka(x: u64, y: u64) -> u64 {
         .wrapping_add(2u64.wrapping_mul(xl.wrapping_mul(yl)))
 }
 
-#[inline]
+/// RFC 9106 §3.5 Argon2 compression function `G(X, Y)` operating in place on caller-owned
+/// scratch blocks `(out, r)` so zero 1 KiB temporaries remain on the stack.
 #[allow(clippy::indexing_slicing, clippy::many_single_char_names)]
-const fn gb(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize) {
-    v[a] = f_blamka(v[a], v[b]);
-    v[d] = (v[d] ^ v[a]).rotate_right(32);
-    v[c] = f_blamka(v[c], v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(24);
-    v[a] = f_blamka(v[a], v[b]);
-    v[d] = (v[d] ^ v[a]).rotate_right(16);
-    v[c] = f_blamka(v[c], v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(63);
-}
-
-#[inline]
-const fn blamka_p(v: &mut [u64; 16]) {
-    gb(v, 0, 4, 8, 12);
-    gb(v, 1, 5, 9, 13);
-    gb(v, 2, 6, 10, 14);
-    gb(v, 3, 7, 11, 15);
-    gb(v, 0, 5, 10, 15);
-    gb(v, 1, 6, 11, 12);
-    gb(v, 2, 7, 8, 13);
-    gb(v, 3, 4, 9, 14);
-}
-
-/// RFC 9106 §3.5 Argon2 compression function `G(X, Y)`.
-#[allow(clippy::indexing_slicing, clippy::many_single_char_names)]
-fn compress_g(x: &Argon2Block, y: &Argon2Block, out: &mut Argon2Block) {
-    let mut r = [0u64; 128];
+fn compress_g(x: &Argon2Block, y: &Argon2Block, out: &mut Argon2Block, r: &mut Argon2Block) {
     for i in 0..128 {
-        r[i] = x.0[i] ^ y.0[i];
+        let v = x.0[i] ^ y.0[i];
+        r.0[i] = v;
+        out.0[i] = v;
     }
-    let mut z = r;
 
-    // Apply P row-wise (8 rows of 16 u64s).
+    macro_rules! gb_idx {
+        ($z:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {{
+            $z[$a] = f_blamka($z[$a], $z[$b]);
+            $z[$d] = ($z[$d] ^ $z[$a]).rotate_right(32);
+            $z[$c] = f_blamka($z[$c], $z[$d]);
+            $z[$b] = ($z[$b] ^ $z[$c]).rotate_right(24);
+            $z[$a] = f_blamka($z[$a], $z[$b]);
+            $z[$d] = ($z[$d] ^ $z[$a]).rotate_right(16);
+            $z[$c] = f_blamka($z[$c], $z[$d]);
+            $z[$b] = ($z[$b] ^ $z[$c]).rotate_right(63);
+        }};
+    }
+
+    macro_rules! p_idx {
+        ($z:expr, $i0:expr, $i1:expr, $i2:expr, $i3:expr, $i4:expr, $i5:expr, $i6:expr, $i7:expr,
+         $i8:expr, $i9:expr, $i10:expr, $i11:expr, $i12:expr, $i13:expr, $i14:expr, $i15:expr) => {{
+            gb_idx!($z, $i0, $i4, $i8, $i12);
+            gb_idx!($z, $i1, $i5, $i9, $i13);
+            gb_idx!($z, $i2, $i6, $i10, $i14);
+            gb_idx!($z, $i3, $i7, $i11, $i15);
+            gb_idx!($z, $i0, $i5, $i10, $i15);
+            gb_idx!($z, $i1, $i6, $i11, $i12);
+            gb_idx!($z, $i2, $i7, $i8, $i13);
+            gb_idx!($z, $i3, $i4, $i9, $i14);
+        }};
+    }
+
+    // Apply P row-wise in place (8 rows of 16 u64s).
     for row in 0..8 {
-        let base = row * 16;
-        let mut v = [0u64; 16];
-        v.copy_from_slice(&z[base..base + 16]);
-        blamka_p(&mut v);
-        z[base..base + 16].copy_from_slice(&v);
+        let b = row * 16;
+        p_idx!(
+            out.0,
+            b,
+            b + 1,
+            b + 2,
+            b + 3,
+            b + 4,
+            b + 5,
+            b + 6,
+            b + 7,
+            b + 8,
+            b + 9,
+            b + 10,
+            b + 11,
+            b + 12,
+            b + 13,
+            b + 14,
+            b + 15
+        );
     }
 
-    // Apply P column-wise (8 columns of 8 pairs = 16 u64s each).
+    // Apply P column-wise in place (8 columns of 8 pairs = 16 u64s each).
     for col in 0..8 {
         let c = col * 2;
-        let mut v = [
-            z[c],
-            z[c + 1],
-            z[16 + c],
-            z[16 + c + 1],
-            z[32 + c],
-            z[32 + c + 1],
-            z[48 + c],
-            z[48 + c + 1],
-            z[64 + c],
-            z[64 + c + 1],
-            z[80 + c],
-            z[80 + c + 1],
-            z[96 + c],
-            z[96 + c + 1],
-            z[112 + c],
-            z[112 + c + 1],
-        ];
-        blamka_p(&mut v);
-        z[c] = v[0];
-        z[c + 1] = v[1];
-        z[16 + c] = v[2];
-        z[16 + c + 1] = v[3];
-        z[32 + c] = v[4];
-        z[32 + c + 1] = v[5];
-        z[48 + c] = v[6];
-        z[48 + c + 1] = v[7];
-        z[64 + c] = v[8];
-        z[64 + c + 1] = v[9];
-        z[80 + c] = v[10];
-        z[80 + c + 1] = v[11];
-        z[96 + c] = v[12];
-        z[96 + c + 1] = v[13];
-        z[112 + c] = v[14];
-        z[112 + c + 1] = v[15];
+        p_idx!(
+            out.0,
+            c,
+            c + 1,
+            16 + c,
+            16 + c + 1,
+            32 + c,
+            32 + c + 1,
+            48 + c,
+            48 + c + 1,
+            64 + c,
+            64 + c + 1,
+            80 + c,
+            80 + c + 1,
+            96 + c,
+            96 + c + 1,
+            112 + c,
+            112 + c + 1
+        );
     }
 
     for i in 0..128 {
-        out.0[i] = z[i] ^ r[i];
+        out.0[i] ^= r.0[i];
     }
 }
 

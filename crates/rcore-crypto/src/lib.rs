@@ -76,13 +76,20 @@ pub mod x25519;
 pub use aes::{Aes128, Aes256};
 pub use aes_gcm::{Aes128Gcm, Aes256Gcm};
 pub use argon2::{
-    ARGON2_VERSION, Argon2Block, Argon2Error, Argon2Params, Argon2Variant, argon2_with_workspace,
-    argon2id_in, argon2id_verify_in,
+    ARGON2_VERSION, Argon2Block, Argon2Error, Argon2Params, Argon2Variant, argon2_in,
+    argon2_with_workspace, argon2id_in, argon2id_verify_in,
 };
-pub use asn1::{DerError, DerReader, write_der_len, write_der_positive_integer, write_der_tlv};
-pub use blake2::{Blake2b, blake2b_512, blake2b_var};
+pub use asn1::{
+    DerError, DerReader, der_len_size, der_tlv_size, write_der_bit_string, write_der_len,
+    write_der_null, write_der_oid, write_der_positive_integer, write_der_tlv, write_spki_no_params,
+};
+pub use blake2::{
+    Blake2b, blake2b_256, blake2b_512, blake2b_keyed, blake2b_var, blake2b_verify_keyed,
+    try_blake2b_var,
+};
 pub use blake3::{
-    Blake3, MerkleProof, MerkleTree, OutputReader, blake3, blake3_derive_key, blake3_keyed,
+    Blake3, MAX_MERKLE_CHUNKS, MAX_MERKLE_DEPTH, MAX_XOF_BYTES, MerkleProof, MerkleTree,
+    OutputReader, blake3, blake3_derive_key, blake3_keyed, blake3_verify_keyed,
     blake3_with_features,
 };
 pub use chacha20::{
@@ -93,8 +100,14 @@ pub use ed25519::{Ed25519Error, Ed25519Signature, Ed25519SigningKey, Ed25519Veri
 pub use ghash::Ghash;
 pub use hkdf::{Hkdf, HkdfLengthError, HkdfSha256, HkdfSha384, HkdfSha512};
 pub use hmac::{
-    Hmac, HmacSha3_256, HmacSha256, HmacSha384, HmacSha512, hmac_sha256, hmac_sha384, hmac_sha512,
+    Hmac, HmacSha3_256, HmacSha3_512, HmacSha256, HmacSha384, HmacSha512, hmac_sha3_256,
+    hmac_sha3_512, hmac_sha256, hmac_sha384, hmac_sha512,
 };
+
+// SAFETY: `Argon2Block` is `#[repr(C, align(64))]` wrapping `[u64; 128]` with no padding or
+// validity invariants beyond all-zero bit patterns.
+#[allow(unsafe_code)]
+unsafe impl rcore_alloc::Zeroable for Argon2Block {}
 pub use mldsa::{
     MlDsa44, MlDsa44Signature, MlDsa44SigningKey, MlDsa44VerifyingKey, MlDsa65, MlDsa65Signature,
     MlDsa65SigningKey, MlDsa65VerifyingKey, MlDsa87, MlDsa87Signature, MlDsa87SigningKey,
@@ -116,7 +129,10 @@ pub use pq::{
 };
 pub use rsa::{MAX_RSA_MODULUS_BYTES, MIN_RSA_MODULUS_BITS, RsaError, RsaHash, RsaPublicKey};
 pub use secret::{Secret, SecretBytes, Zeroize, Zeroizing, zeroize_bytes};
-pub use sha2::{Digest, Sha256, Sha384, Sha512, sha256, sha256_with_features, sha384, sha512};
+pub use sha2::{
+    Digest, Sha256, Sha384, Sha512, sha256, sha256_with_features, sha384, sha384_with_features,
+    sha512, sha512_with_features,
+};
 pub use sha3::{
     Sha3_256, Sha3_512, Shake128, Shake128Reader, Shake256, Shake256Reader, keccak_f1600,
     keccak_f1600_x4, keccak_f1600_x4_with_features, sha3_256, sha3_512, shake128, shake256,

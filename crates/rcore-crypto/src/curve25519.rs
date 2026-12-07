@@ -46,15 +46,66 @@ impl ConditionallySelectable for Fe {
     #[inline]
     fn ct_swap(a: &mut Self, b: &mut Self, choice: Choice) {
         let mask = choice.mask_u64();
-        for (al, bl) in a.0.iter_mut().zip(b.0.iter_mut()) {
-            let t = mask & (*al ^ *bl);
-            *al ^= t;
-            *bl ^= t;
-        }
+        let t0 = mask & (a.0[0] ^ b.0[0]);
+        a.0[0] ^= t0;
+        b.0[0] ^= t0;
+        let t1 = mask & (a.0[1] ^ b.0[1]);
+        a.0[1] ^= t1;
+        b.0[1] ^= t1;
+        let t2 = mask & (a.0[2] ^ b.0[2]);
+        a.0[2] ^= t2;
+        b.0[2] ^= t2;
+        let t3 = mask & (a.0[3] ^ b.0[3]);
+        a.0[3] ^= t3;
+        b.0[3] ^= t3;
+        let t4 = mask & (a.0[4] ^ b.0[4]);
+        a.0[4] ^= t4;
+        b.0[4] ^= t4;
     }
 }
 
 impl Fe {
+    #[inline]
+    pub(crate) fn ct_swap_pair(
+        x2: &mut Self,
+        x3: &mut Self,
+        z2: &mut Self,
+        z3: &mut Self,
+        choice: Choice,
+    ) {
+        let mask = choice.mask_u64();
+        let tx0 = mask & (x2.0[0] ^ x3.0[0]);
+        x2.0[0] ^= tx0;
+        x3.0[0] ^= tx0;
+        let tx1 = mask & (x2.0[1] ^ x3.0[1]);
+        x2.0[1] ^= tx1;
+        x3.0[1] ^= tx1;
+        let tx2 = mask & (x2.0[2] ^ x3.0[2]);
+        x2.0[2] ^= tx2;
+        x3.0[2] ^= tx2;
+        let tx3 = mask & (x2.0[3] ^ x3.0[3]);
+        x2.0[3] ^= tx3;
+        x3.0[3] ^= tx3;
+        let tx4 = mask & (x2.0[4] ^ x3.0[4]);
+        x2.0[4] ^= tx4;
+        x3.0[4] ^= tx4;
+
+        let tz0 = mask & (z2.0[0] ^ z3.0[0]);
+        z2.0[0] ^= tz0;
+        z3.0[0] ^= tz0;
+        let tz1 = mask & (z2.0[1] ^ z3.0[1]);
+        z2.0[1] ^= tz1;
+        z3.0[1] ^= tz1;
+        let tz2 = mask & (z2.0[2] ^ z3.0[2]);
+        z2.0[2] ^= tz2;
+        z3.0[2] ^= tz2;
+        let tz3 = mask & (z2.0[3] ^ z3.0[3]);
+        z2.0[3] ^= tz3;
+        z3.0[3] ^= tz3;
+        let tz4 = mask & (z2.0[4] ^ z3.0[4]);
+        z2.0[4] ^= tz4;
+        z3.0[4] ^= tz4;
+    }
     pub(crate) const ZERO: Self = Self([0, 0, 0, 0, 0]);
     pub(crate) const ONE: Self = Self([1, 0, 0, 0, 0]);
 
@@ -194,20 +245,25 @@ impl Fe {
         ])
     }
 
-    /// Computes `self - rhs mod p` adding `2*p` bias so limbs never underflow.
+    /// Computes `self - rhs` adding `4*p` bias without carry reduction (limbs `< 6 * 2^51`,
+    /// safe as direct input to `mul`, `square`, or `mul_small`).
+    #[inline]
+    pub(crate) const fn sub_unreduced(self, rhs: Self) -> Self {
+        const P4_0: u64 = 0x001f_ffff_ffff_ffb4; // 4 * (2^51 - 19)
+        const P4_N: u64 = 0x001f_ffff_ffff_fffc; // 4 * (2^51 - 1)
+        Self([
+            self.0[0].wrapping_add(P4_0).wrapping_sub(rhs.0[0]),
+            self.0[1].wrapping_add(P4_N).wrapping_sub(rhs.0[1]),
+            self.0[2].wrapping_add(P4_N).wrapping_sub(rhs.0[2]),
+            self.0[3].wrapping_add(P4_N).wrapping_sub(rhs.0[3]),
+            self.0[4].wrapping_add(P4_N).wrapping_sub(rhs.0[4]),
+        ])
+    }
+
+    /// Computes `self - rhs mod p` adding `4*p` bias and reducing carries so limbs stay `<= 2^51`.
     #[inline]
     pub(crate) const fn sub(self, rhs: Self) -> Self {
-        // `2 * p` in radix-2^51 limbs:
-        const P2_0: u64 = 0x000f_ffff_ffff_ffda; // 2 * (2^51 - 19)
-        const P2_N: u64 = 0x000f_ffff_ffff_fffe; // 2 * (2^51 - 1)
-        let r = Self([
-            self.0[0].wrapping_add(P2_0).wrapping_sub(rhs.0[0]),
-            self.0[1].wrapping_add(P2_N).wrapping_sub(rhs.0[1]),
-            self.0[2].wrapping_add(P2_N).wrapping_sub(rhs.0[2]),
-            self.0[3].wrapping_add(P2_N).wrapping_sub(rhs.0[3]),
-            self.0[4].wrapping_add(P2_N).wrapping_sub(rhs.0[4]),
-        ]);
-        Self(r.reduce())
+        Self(self.sub_unreduced(rhs).reduce())
     }
 
     #[inline]
@@ -405,7 +461,7 @@ impl Fe {
     /// Constant-time parity (LSB of canonical representation).
     #[must_use]
     #[inline]
-    pub(crate) const fn is_negative(self) -> Choice {
+    pub(crate) fn is_negative(self) -> Choice {
         let b = self.to_bytes();
         Choice::from_u8(b[0] & 1)
     }
@@ -488,48 +544,187 @@ fn limbs4_lt(a: &[u64; 4], b: &[u64; 4]) -> Choice {
     Choice::from_u8(borrow as u8)
 }
 
-/// Reduces a 64-byte little-endian unsigned integer modulo `L` in constant time.
-///
-/// Uses bit-by-bit shift-and-conditional-subtract over 512 bits (zero branches, 100% constant
-/// time, exact for all 512-bit inputs).
-#[must_use]
+/// Low 125-bit constant `c` of `L = 2^252 + c`.
+const ORDER_C: [u64; 2] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6];
+
 #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
-pub(crate) fn scalar_reduce_wide(wide: &[u8; 64]) -> [u8; 32] {
-    // Represent accumulator in 5 limbs `[u64; 5]` (to hold carry bit after shift by 1).
-    let mut rem = [0u64; 5];
-
-    for byte_idx in (0..64).rev() {
-        let byte = wide[byte_idx];
-        for bit_idx in (0..8).rev() {
-            let bit = u64::from((byte >> bit_idx) & 1);
-            // rem = (rem << 1) | bit
-            let c0 = rem[0] >> 63;
-            let c1 = rem[1] >> 63;
-            let c2 = rem[2] >> 63;
-            let c3 = rem[3] >> 63;
-            rem[0] = (rem[0] << 1) | bit;
-            rem[1] = (rem[1] << 1) | c0;
-            rem[2] = (rem[2] << 1) | c1;
-            rem[3] = (rem[3] << 1) | c2;
-            rem[4] = (rem[4] << 1) | c3;
-
-            // Compute `sub = rem - L` and select `sub` iff no borrow (`rem >= L`).
-            let mut sub = [0u64; 5];
-            let mut borrow = 0u128;
-            let l5 = [ORDER_L[0], ORDER_L[1], ORDER_L[2], ORDER_L[3], 0];
-            for i in 0..5 {
-                let d = u128::from(rem[i])
-                    .wrapping_sub(u128::from(l5[i]))
-                    .wrapping_sub(borrow);
-                sub[i] = d as u64;
-                borrow = (d >> 127) & 1;
-            }
-            let ge = ct_is_zero_u64(borrow as u64);
-            rem.ct_assign(&sub, ge);
-        }
+const fn mul_l_small(k: u64) -> [u64; 5] {
+    let mut out = [0u64; 5];
+    let mut carry = 0u128;
+    let mut i = 0usize;
+    while i < 4 {
+        let acc = (ORDER_L[i] as u128) * (k as u128) + carry;
+        out[i] = acc as u64;
+        carry = acc >> 64;
+        i += 1;
     }
+    out[4] = carry as u64;
+    out
+}
 
-    u64x4_to_bytes_le([rem[0], rem[1], rem[2], rem[3]])
+#[inline]
+#[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
+fn mul_c_3(b: &[u64; 3]) -> [u64; 5] {
+    let mut p = [0u64; 5];
+    for i in 0..3 {
+        let mut carry = 0u128;
+        for j in 0..2 {
+            let acc = u128::from(p[i + j])
+                .wrapping_add(u128::from(b[i]).wrapping_mul(u128::from(ORDER_C[j])))
+                .wrapping_add(carry);
+            p[i + j] = acc as u64;
+            carry = acc >> 64;
+        }
+        p[i + 2] = carry as u64;
+    }
+    p
+}
+
+/// Reduces a 512-bit little-endian integer (`[u64; 8]`) modulo `L` in constant time using
+/// 3 unsigned `2^252 ≡ -c (mod L)` word folds + 1 conditional subtraction, zeroizing all temporaries.
+#[must_use]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+)]
+fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
+    const MASK60: u64 = (1u64 << 60) - 1;
+    const L22: [u64; 5] = mul_l_small(22);
+    const L32: [u64; 5] = mul_l_small(32);
+
+    // Stage 1: `X = A + 2^380 * B ≡ A + 2^128 * (22*L - c*B) (mod L)`, `0 <= Y < 24 * 2^380`.
+    let mut a = [w[0], w[1], w[2], w[3], w[4], w[5] & MASK60, 0];
+    let mut b = [
+        (w[5] >> 60) | (w[6] << 4),
+        (w[6] >> 60) | (w[7] << 4),
+        w[7] >> 60,
+    ];
+    let mut cb = mul_c_3(&b);
+    b.zeroize();
+    let mut delta1 = [0u64; 5];
+    let mut borrow = 0u128;
+    for i in 0..5 {
+        let diff = u128::from(L22[i])
+            .wrapping_sub(u128::from(cb[i]))
+            .wrapping_sub(borrow);
+        delta1[i] = diff as u64;
+        borrow = (diff >> 127) & 1;
+    }
+    cb.zeroize();
+
+    let mut y = [0u64; 7];
+    y[0] = a[0];
+    y[1] = a[1];
+    let mut carry = 0u128;
+    for i in 0..5 {
+        let sum = u128::from(a[i + 2])
+            .wrapping_add(u128::from(delta1[i]))
+            .wrapping_add(carry);
+        y[i + 2] = sum as u64;
+        carry = sum >> 64;
+    }
+    a.zeroize();
+    delta1.zeroize();
+
+    // Stage 2: `Y = C + 2^252 * D ≡ C + (32*L - c*D) (mod L)`, `0 <= Z < 34 * 2^252`.
+    let mut c_lo = [y[0], y[1], y[2], y[3] & MASK60, 0];
+    let mut d = [
+        (y[3] >> 60) | (y[4] << 4),
+        (y[4] >> 60) | (y[5] << 4),
+        (y[5] >> 60) | (y[6] << 4),
+    ];
+    y.zeroize();
+    let mut cd = mul_c_3(&d);
+    d.zeroize();
+    let mut delta2 = [0u64; 5];
+    borrow = 0;
+    for i in 0..5 {
+        let diff = u128::from(L32[i])
+            .wrapping_sub(u128::from(cd[i]))
+            .wrapping_sub(borrow);
+        delta2[i] = diff as u64;
+        borrow = (diff >> 127) & 1;
+    }
+    cd.zeroize();
+
+    let mut z = [0u64; 5];
+    carry = 0;
+    for i in 0..5 {
+        let sum = u128::from(c_lo[i])
+            .wrapping_add(u128::from(delta2[i]))
+            .wrapping_add(carry);
+        z[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    c_lo.zeroize();
+    delta2.zeroize();
+
+    // Stage 3: `Z = F + 2^252 * E ≡ F + (L - c*E) (mod L)`, `0 <= E <= 33`, `0 <= W < 2*L`.
+    let mut f = [z[0], z[1], z[2], z[3] & MASK60];
+    let mut e = (z[3] >> 60) | (z[4] << 4);
+    z.zeroize();
+    let t0 = u128::from(ORDER_C[0]).wrapping_mul(u128::from(e));
+    let t1 = u128::from(ORDER_C[1])
+        .wrapping_mul(u128::from(e))
+        .wrapping_add(t0 >> 64);
+    e.zeroize();
+    let mut ce = [t0 as u64, t1 as u64, (t1 >> 64) as u64, 0];
+
+    let mut delta3 = [0u64; 4];
+    borrow = 0;
+    for i in 0..4 {
+        let diff = u128::from(ORDER_L[i])
+            .wrapping_sub(u128::from(ce[i]))
+            .wrapping_sub(borrow);
+        delta3[i] = diff as u64;
+        borrow = (diff >> 127) & 1;
+    }
+    ce.zeroize();
+
+    let mut w_out = [0u64; 4];
+    carry = 0;
+    for i in 0..4 {
+        let sum = u128::from(f[i])
+            .wrapping_add(u128::from(delta3[i]))
+            .wrapping_add(carry);
+        w_out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    f.zeroize();
+    delta3.zeroize();
+
+    // Stage 4: single constant-time conditional subtraction of `L`.
+    let mut sub = [0u64; 4];
+    borrow = 0;
+    for i in 0..4 {
+        let diff = u128::from(w_out[i])
+            .wrapping_sub(u128::from(ORDER_L[i]))
+            .wrapping_sub(borrow);
+        sub[i] = diff as u64;
+        borrow = (diff >> 127) & 1;
+    }
+    let ge = ct_is_zero_u64(borrow as u64);
+    w_out.ct_assign(&sub, ge);
+    sub.zeroize();
+
+    let out = u64x4_to_bytes_le(w_out);
+    w_out.zeroize();
+    out
+}
+
+/// Reduces a 64-byte little-endian unsigned integer modulo `L` in constant time.
+#[must_use]
+pub(crate) fn scalar_reduce_wide(wide: &[u8; 64]) -> [u8; 32] {
+    let (chunks, _) = wide.as_chunks::<8>();
+    let mut w = [0u64; 8];
+    for (slot, &chunk) in w.iter_mut().zip(chunks.iter()) {
+        *slot = u64::from_le_bytes(chunk);
+    }
+    let out = scalar_reduce_limbs(&w);
+    w.zeroize();
+    out
 }
 
 /// Computes `(a * b + c) mod L` in constant time for 32-byte little-endian scalars.
@@ -537,40 +732,40 @@ pub(crate) fn scalar_reduce_wide(wide: &[u8; 64]) -> [u8; 32] {
 #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
 pub(crate) fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
     let aw = bytes_to_u64x4_le(a);
-    let bw = bytes_to_u64x4_le(b);
-    let cw = bytes_to_u64x4_le(c);
+    let mut bw = bytes_to_u64x4_le(b);
+    let mut cw = bytes_to_u64x4_le(c);
 
     let mut prod = [0u64; 8];
     for i in 0..4 {
         let mut carry = 0u128;
         for j in 0..4 {
-            let acc = u128::from(prod[i + j]) + u128::from(aw[i]) * u128::from(bw[j]) + carry;
+            let acc = u128::from(prod[i + j])
+                .wrapping_add(u128::from(aw[i]).wrapping_mul(u128::from(bw[j])))
+                .wrapping_add(carry);
             prod[i + j] = acc as u64;
             carry = acc >> 64;
         }
         prod[i + 4] = prod[i + 4].wrapping_add(carry as u64);
     }
+    bw.zeroize();
 
     // Add `cw` into `prod[0..4]` propagating carry up to `prod[7]`.
     let mut carry = 0u128;
     for i in 0..4 {
-        let s = u128::from(prod[i]) + u128::from(cw[i]) + carry;
+        let s = u128::from(prod[i])
+            .wrapping_add(u128::from(cw[i]))
+            .wrapping_add(carry);
         prod[i] = s as u64;
         carry = s >> 64;
     }
+    cw.zeroize();
     for slot in &mut prod[4..8] {
-        let s = u128::from(*slot) + carry;
+        let s = u128::from(*slot).wrapping_add(carry);
         *slot = s as u64;
         carry = s >> 64;
     }
 
-    let mut wide = [0u8; 64];
-    let (chunks, _) = wide.as_chunks_mut::<8>();
-    for (chunk, &word) in chunks.iter_mut().zip(prod.iter()) {
-        *chunk = word.to_le_bytes();
-    }
-    let out = scalar_reduce_wide(&wide);
-    wide.zeroize();
+    let out = scalar_reduce_limbs(&prod);
     prod.zeroize();
     out
 }
@@ -781,12 +976,12 @@ impl EdwardsPoint {
     #[inline]
     #[allow(clippy::many_single_char_names)]
     const fn add_niels(&self, rhs: &NielsPoint) -> Self {
-        let a = self.y.sub(self.x).mul(rhs.y_minus_x);
+        let a = self.y.sub_unreduced(self.x).mul(rhs.y_minus_x);
         let b = self.y.add(self.x).mul(rhs.y_plus_x);
         let c = self.t.mul(rhs.xy2d);
         let d2 = self.z.add(self.z);
-        let e = b.sub(a);
-        let f = d2.sub(c);
+        let e = b.sub_unreduced(a);
+        let f = d2.sub_unreduced(c);
         let g = d2.add(c);
         let h = b.add(a);
         Self {
@@ -900,7 +1095,7 @@ impl EdwardsPoint {
 
     /// Compresses `self` to canonical 32-byte RFC 8032 encoding.
     #[must_use]
-    pub(crate) const fn compress(&self) -> [u8; 32] {
+    pub(crate) fn compress(&self) -> [u8; 32] {
         let z_inv = self.z.invert();
         let x = self.x.mul(z_inv);
         let y = self.y.mul(z_inv);
@@ -909,18 +1104,26 @@ impl EdwardsPoint {
         out
     }
 
+    /// Maps `self` from twisted Edwards `(X : Y : Z : T)` to Montgomery `u = (Z + Y)/(Z - Y) mod p`.
+    #[must_use]
+    pub(crate) const fn montgomery_u(&self) -> [u8; 32] {
+        let num = self.z.add(self.y);
+        let den = self.z.sub_unreduced(self.y);
+        num.mul(den.invert()).to_bytes()
+    }
+
     /// Complete unified twisted Edwards point addition (valid for ALL points including `P == Q`
     /// and identity).
     #[must_use]
     #[allow(clippy::many_single_char_names)]
     pub(crate) const fn add(&self, rhs: &Self) -> Self {
-        let a = self.y.sub(self.x).mul(rhs.y.sub(rhs.x));
+        let a = self.y.sub_unreduced(self.x).mul(rhs.y.sub_unreduced(rhs.x));
         let b = self.y.add(self.x).mul(rhs.y.add(rhs.x));
         let c = self.t.mul(Fe::EDWARDS_2D).mul(rhs.t);
         let d = self.z.mul(rhs.z);
         let d2 = d.add(d);
-        let e = b.sub(a);
-        let f = d2.sub(c);
+        let e = b.sub_unreduced(a);
+        let f = d2.sub_unreduced(c);
         let g = d2.add(c);
         let h = b.add(a);
         Self {
@@ -941,7 +1144,7 @@ impl EdwardsPoint {
         let c2 = c.add(c);
         let h = a.add(b);
         let xy = self.x.add(self.y);
-        let e = h.sub(xy.square());
+        let e = h.sub_unreduced(xy.square());
         let g = a.sub(b);
         let f = c2.add(g);
         Self {
@@ -1119,6 +1322,6 @@ impl EdwardsPoint {
 
 /// Unused lint guard for `ct_lt_u64` if needed externally.
 #[inline]
-pub(crate) const fn _use_ct_lt(a: u64, b: u64) -> Choice {
+pub(crate) fn _use_ct_lt(a: u64, b: u64) -> Choice {
     ct_lt_u64(a, b)
 }

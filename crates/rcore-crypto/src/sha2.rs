@@ -25,9 +25,16 @@ pub trait Digest: Clone + Default + Zeroize {
     /// Absorbs `data` into the running hash state.
     fn update(&mut self, data: &[u8]);
 
+    /// Finalizes the hash in place without cloning, leaving `self` ready for drop zeroization.
+    #[must_use]
+    fn finalize_in_place(&mut self) -> Self::Output;
+
     /// Finalizes the hash and returns the digest, zeroizing internal state on drop.
     #[must_use]
-    fn finalize(self) -> Self::Output;
+    #[inline]
+    fn finalize(mut self) -> Self::Output {
+        self.finalize_in_place()
+    }
 
     /// Computes the digest of `data` in one shot.
     #[must_use]
@@ -204,10 +211,9 @@ impl Sha256 {
             self.buf_len += take;
             data = data.get(take..).unwrap_or(&[]);
             if self.buf_len == 64 {
-                let block = self.buf;
                 compress_sha256_blocks(
                     &mut self.state,
-                    core::slice::from_ref(&block),
+                    core::slice::from_ref(&self.buf),
                     self.features,
                 );
                 self.buf_len = 0;
@@ -227,7 +233,7 @@ impl Sha256 {
     }
 
     #[must_use]
-    pub fn finalize(mut self) -> [u8; 32] {
+    fn finalize_in_place(&mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         let mut pad = [0u8; 64];
         if let (Some(dst), Some(src)) = (pad.get_mut(..self.buf_len), self.buf.get(..self.buf_len))
@@ -254,6 +260,12 @@ impl Sha256 {
         }
         out
     }
+
+    #[must_use]
+    #[inline]
+    pub fn finalize(mut self) -> [u8; 32] {
+        self.finalize_in_place()
+    }
 }
 
 impl Digest for Sha256 {
@@ -273,8 +285,8 @@ impl Digest for Sha256 {
     }
 
     #[inline]
-    fn finalize(self) -> Self::Output {
-        Self::finalize(self)
+    fn finalize_in_place(&mut self) -> Self::Output {
+        Self::finalize_in_place(self)
     }
 }
 
@@ -752,6 +764,7 @@ struct Sha512Core {
     buf: [u8; 128],
     buf_len: usize,
     total_len: u128,
+    features: CpuFeatures,
 }
 
 impl Zeroize for Sha512Core {
@@ -773,12 +786,13 @@ impl Drop for Sha512Core {
 
 impl Sha512Core {
     #[inline]
-    const fn new(iv: [u64; 8]) -> Self {
+    fn with_features(iv: [u64; 8], features: CpuFeatures) -> Self {
         Self {
             state: iv,
             buf: [0u8; 128],
             buf_len: 0,
             total_len: 0,
+            features: features.intersection(CpuFeatures::cached()),
         }
     }
 
@@ -801,15 +815,18 @@ impl Sha512Core {
             self.buf_len += take;
             data = data.get(take..).unwrap_or(&[]);
             if self.buf_len == 128 {
-                let block = self.buf;
-                compress_sha512_blocks(&mut self.state, core::slice::from_ref(&block));
+                compress_sha512_blocks(
+                    &mut self.state,
+                    core::slice::from_ref(&self.buf),
+                    self.features,
+                );
                 self.buf_len = 0;
             }
         }
 
         let (blocks, rem) = data.as_chunks::<128>();
         if !blocks.is_empty() {
-            compress_sha512_blocks(&mut self.state, blocks);
+            compress_sha512_blocks(&mut self.state, blocks, self.features);
         }
         if !rem.is_empty() {
             if let Some(dst) = self.buf.get_mut(..rem.len()) {
@@ -819,7 +836,7 @@ impl Sha512Core {
         }
     }
 
-    fn finalize_state(&mut self) -> [u64; 8] {
+    fn finalize_state(&mut self) {
         let bit_len = self.total_len.wrapping_mul(8);
         let mut pad = [0u8; 128];
         if let (Some(dst), Some(src)) = (pad.get_mut(..self.buf_len), self.buf.get(..self.buf_len))
@@ -830,20 +847,38 @@ impl Sha512Core {
             *slot = 0x80;
         }
         if self.buf_len >= 112 {
-            compress_sha512_blocks(&mut self.state, core::slice::from_ref(&pad));
+            compress_sha512_blocks(&mut self.state, core::slice::from_ref(&pad), self.features);
             pad = [0u8; 128];
         }
         if let Some(len_slot) = pad.get_mut(112..128) {
             len_slot.copy_from_slice(&bit_len.to_be_bytes());
         }
-        compress_sha512_blocks(&mut self.state, core::slice::from_ref(&pad));
+        compress_sha512_blocks(&mut self.state, core::slice::from_ref(&pad), self.features);
         pad.zeroize();
-        self.state
     }
 }
 
+#[inline]
+fn compress_sha512_blocks(state: &mut [u64; 8], blocks: &[[u8; 128]], features: CpuFeatures) {
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    if features.contains(
+        CpuFeatures::X86_AVX2
+            .union(CpuFeatures::X86_BMI1)
+            .union(CpuFeatures::X86_BMI2),
+    ) {
+        // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying AVX2+BMI1+BMI2.
+        #[allow(unsafe_code)]
+        unsafe {
+            __rcore_isa_avx2_sha512_compress(state, blocks);
+        }
+        return;
+    }
+    let _ = features;
+    compress_sha512_portable(state, blocks);
+}
+
 #[allow(clippy::indexing_slicing, clippy::many_single_char_names)]
-fn compress_sha512_blocks(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
+fn compress_sha512_portable(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
     let mut w = [0u64; 80];
 
     for block in blocks {
@@ -905,6 +940,129 @@ fn compress_sha512_blocks(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
     w.zeroize();
 }
 
+/// Hardware `x86_64` `AVX2 + BMI1 + BMI2` SHA-512 compression kernel (16-word rolling register
+/// schedule interleaved with rounds, BMI2 `rorx` non-destructive rotates, and BMI1 `andn` `Ch`).
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+)]
+unsafe fn __rcore_isa_avx2_sha512_compress(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
+    let mut w = [0u64; 16];
+
+    for block in blocks {
+        let (b_chunks, _) = block.as_chunks::<8>();
+        w[0] = u64::from_be_bytes(b_chunks[0]);
+        w[1] = u64::from_be_bytes(b_chunks[1]);
+        w[2] = u64::from_be_bytes(b_chunks[2]);
+        w[3] = u64::from_be_bytes(b_chunks[3]);
+        w[4] = u64::from_be_bytes(b_chunks[4]);
+        w[5] = u64::from_be_bytes(b_chunks[5]);
+        w[6] = u64::from_be_bytes(b_chunks[6]);
+        w[7] = u64::from_be_bytes(b_chunks[7]);
+        w[8] = u64::from_be_bytes(b_chunks[8]);
+        w[9] = u64::from_be_bytes(b_chunks[9]);
+        w[10] = u64::from_be_bytes(b_chunks[10]);
+        w[11] = u64::from_be_bytes(b_chunks[11]);
+        w[12] = u64::from_be_bytes(b_chunks[12]);
+        w[13] = u64::from_be_bytes(b_chunks[13]);
+        w[14] = u64::from_be_bytes(b_chunks[14]);
+        w[15] = u64::from_be_bytes(b_chunks[15]);
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+
+        macro_rules! round64_bmi {
+            ($r:expr, $wi:expr, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident) => {{
+                let s1 = $e.rotate_right(14) ^ $e.rotate_right(18) ^ $e.rotate_right(41);
+                let ch = ($e & $f) ^ ((!$e) & $g);
+                let t1 = $h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(SHA512_K[$r])
+                    .wrapping_add($wi);
+                let s0 = $a.rotate_right(28) ^ $a.rotate_right(34) ^ $a.rotate_right(39);
+                let maj = ($a & ($b ^ $c)) ^ ($b & $c);
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(s0).wrapping_add(maj);
+            }};
+        }
+
+        macro_rules! sched_round64_bmi {
+            ($r:expr, $i0:expr, $i1:expr, $i9:expr, $i14:expr, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident) => {{
+                let w15 = w[$i1];
+                let w2 = w[$i14];
+                let sig0 = w15.rotate_right(1) ^ w15.rotate_right(8) ^ (w15 >> 7);
+                let sig1 = w2.rotate_right(19) ^ w2.rotate_right(61) ^ (w2 >> 6);
+                let wi = w[$i0]
+                    .wrapping_add(sig0)
+                    .wrapping_add(w[$i9])
+                    .wrapping_add(sig1);
+                w[$i0] = wi;
+                round64_bmi!($r, wi, $a, $b, $c, $d, $e, $f, $g, $h);
+            }};
+        }
+
+        macro_rules! block16_expand {
+            ($base:expr) => {{
+                sched_round64_bmi!($base, 0, 1, 9, 14, a, b, c, d, e, f, g, h);
+                sched_round64_bmi!($base + 1, 1, 2, 10, 15, h, a, b, c, d, e, f, g);
+                sched_round64_bmi!($base + 2, 2, 3, 11, 0, g, h, a, b, c, d, e, f);
+                sched_round64_bmi!($base + 3, 3, 4, 12, 1, f, g, h, a, b, c, d, e);
+                sched_round64_bmi!($base + 4, 4, 5, 13, 2, e, f, g, h, a, b, c, d);
+                sched_round64_bmi!($base + 5, 5, 6, 14, 3, d, e, f, g, h, a, b, c);
+                sched_round64_bmi!($base + 6, 6, 7, 15, 4, c, d, e, f, g, h, a, b);
+                sched_round64_bmi!($base + 7, 7, 8, 0, 5, b, c, d, e, f, g, h, a);
+                sched_round64_bmi!($base + 8, 8, 9, 1, 6, a, b, c, d, e, f, g, h);
+                sched_round64_bmi!($base + 9, 9, 10, 2, 7, h, a, b, c, d, e, f, g);
+                sched_round64_bmi!($base + 10, 10, 11, 3, 8, g, h, a, b, c, d, e, f);
+                sched_round64_bmi!($base + 11, 11, 12, 4, 9, f, g, h, a, b, c, d, e);
+                sched_round64_bmi!($base + 12, 12, 13, 5, 10, e, f, g, h, a, b, c, d);
+                sched_round64_bmi!($base + 13, 13, 14, 6, 11, d, e, f, g, h, a, b, c);
+                sched_round64_bmi!($base + 14, 14, 15, 7, 12, c, d, e, f, g, h, a, b);
+                sched_round64_bmi!($base + 15, 15, 0, 8, 13, b, c, d, e, f, g, h, a);
+            }};
+        }
+
+        round64_bmi!(0, w[0], a, b, c, d, e, f, g, h);
+        round64_bmi!(1, w[1], h, a, b, c, d, e, f, g);
+        round64_bmi!(2, w[2], g, h, a, b, c, d, e, f);
+        round64_bmi!(3, w[3], f, g, h, a, b, c, d, e);
+        round64_bmi!(4, w[4], e, f, g, h, a, b, c, d);
+        round64_bmi!(5, w[5], d, e, f, g, h, a, b, c);
+        round64_bmi!(6, w[6], c, d, e, f, g, h, a, b);
+        round64_bmi!(7, w[7], b, c, d, e, f, g, h, a);
+        round64_bmi!(8, w[8], a, b, c, d, e, f, g, h);
+        round64_bmi!(9, w[9], h, a, b, c, d, e, f, g);
+        round64_bmi!(10, w[10], g, h, a, b, c, d, e, f);
+        round64_bmi!(11, w[11], f, g, h, a, b, c, d, e);
+        round64_bmi!(12, w[12], e, f, g, h, a, b, c, d);
+        round64_bmi!(13, w[13], d, e, f, g, h, a, b, c);
+        round64_bmi!(14, w[14], c, d, e, f, g, h, a, b);
+        round64_bmi!(15, w[15], b, c, d, e, f, g, h, a);
+
+        block16_expand!(16);
+        block16_expand!(32);
+        block16_expand!(48);
+        block16_expand!(64);
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    w.zeroize();
+}
+
 /// Streaming FIPS 180-4 SHA-512 hasher.
 #[derive(Clone)]
 pub struct Sha512 {
@@ -939,9 +1097,15 @@ impl Sha512 {
 
     #[must_use]
     #[inline]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_features(CpuFeatures::cached())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn with_features(features: CpuFeatures) -> Self {
         Self {
-            core: Sha512Core::new(SHA512_IV),
+            core: Sha512Core::with_features(SHA512_IV, features),
         }
     }
 
@@ -951,14 +1115,20 @@ impl Sha512 {
     }
 
     #[must_use]
-    pub fn finalize(mut self) -> [u8; 64] {
-        let st = self.core.finalize_state();
+    fn finalize_in_place(&mut self) -> [u8; 64] {
+        self.core.finalize_state();
         let mut out = [0u8; 64];
         let (chunks, _) = out.as_chunks_mut::<8>();
-        for (chunk, &word) in chunks.iter_mut().zip(st.iter()) {
+        for (chunk, &word) in chunks.iter_mut().zip(self.core.state.iter()) {
             *chunk = word.to_be_bytes();
         }
         out
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn finalize(mut self) -> [u8; 64] {
+        self.finalize_in_place()
     }
 }
 
@@ -979,8 +1149,8 @@ impl Digest for Sha512 {
     }
 
     #[inline]
-    fn finalize(self) -> Self::Output {
-        Self::finalize(self)
+    fn finalize_in_place(&mut self) -> Self::Output {
+        Self::finalize_in_place(self)
     }
 }
 
@@ -989,6 +1159,15 @@ impl Digest for Sha512 {
 #[inline]
 pub fn sha512(data: &[u8]) -> [u8; 64] {
     let mut h = Sha512::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Computes SHA-512 of `data` with an explicit [`CpuFeatures`] mask (for dual-ISA verification).
+#[must_use]
+#[inline]
+pub fn sha512_with_features(data: &[u8], features: CpuFeatures) -> [u8; 64] {
+    let mut h = Sha512::with_features(features);
     h.update(data);
     h.finalize()
 }
@@ -1027,9 +1206,15 @@ impl Sha384 {
 
     #[must_use]
     #[inline]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_features(CpuFeatures::cached())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn with_features(features: CpuFeatures) -> Self {
         Self {
-            core: Sha512Core::new(SHA384_IV),
+            core: Sha512Core::with_features(SHA384_IV, features),
         }
     }
 
@@ -1039,14 +1224,20 @@ impl Sha384 {
     }
 
     #[must_use]
-    pub fn finalize(mut self) -> [u8; 48] {
-        let st = self.core.finalize_state();
+    fn finalize_in_place(&mut self) -> [u8; 48] {
+        self.core.finalize_state();
         let mut out = [0u8; 48];
         let (chunks, _) = out.as_chunks_mut::<8>();
-        for (chunk, &word) in chunks.iter_mut().zip(st.iter().take(6)) {
+        for (chunk, &word) in chunks.iter_mut().zip(self.core.state.iter().take(6)) {
             *chunk = word.to_be_bytes();
         }
         out
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn finalize(mut self) -> [u8; 48] {
+        self.finalize_in_place()
     }
 }
 
@@ -1067,8 +1258,8 @@ impl Digest for Sha384 {
     }
 
     #[inline]
-    fn finalize(self) -> Self::Output {
-        Self::finalize(self)
+    fn finalize_in_place(&mut self) -> Self::Output {
+        Self::finalize_in_place(self)
     }
 }
 
@@ -1077,6 +1268,15 @@ impl Digest for Sha384 {
 #[inline]
 pub fn sha384(data: &[u8]) -> [u8; 48] {
     let mut h = Sha384::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Computes SHA-384 of `data` with an explicit [`CpuFeatures`] mask (for dual-ISA verification).
+#[must_use]
+#[inline]
+pub fn sha384_with_features(data: &[u8], features: CpuFeatures) -> [u8; 48] {
+    let mut h = Sha384::with_features(features);
     h.update(data);
     h.finalize()
 }

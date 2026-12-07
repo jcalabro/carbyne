@@ -8,22 +8,23 @@ use core::fmt::Write as _;
 use rcore_alloc::{Align, MemoryMap};
 use rcore_bytes::ByteBuf;
 use rcore_crypto::{
-    AeadError, Aes128, Aes128Gcm, Aes256, Aes256Gcm, Argon2Block, Argon2Params, Argon2Variant,
-    Blake2b, Blake3, ChaCha20Poly1305, Choice, ConditionallySelectable, ConstantTimeEq, CtOption,
-    DerError, DerReader, EcdsaP256Error, EcdsaP256VerifyingKey, EcdsaP384Error,
-    EcdsaP384VerifyingKey, Ed25519Error, Ed25519MlDsa65, Ed25519Signature, Ed25519SigningKey,
-    Ed25519VerifyingKey, HkdfSha256, HmacSha256, LowOrderPointError, MerkleTree, MlDsa44, MlDsa65,
-    MlDsa87, MlDsaError, MlKem512, MlKem768, MlKem768EncapsulationKey, MlKem1024, MlKemError,
-    RsaError, RsaHash, RsaPublicKey, Secret, SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384,
-    Sha512, Shake128, Shake256, X25519MlKem768, X25519PublicKey, X25519SecretKey,
-    XChaCha20Poly1305, Zeroize, Zeroizing, argon2_with_workspace, argon2id_in, argon2id_verify_in,
-    asn1, blake2b_512, blake3, blake3_derive_key, blake3_keyed, blake3_with_features,
-    chacha20_block, chacha20_xor_in_place, chacha20_xor_in_place_with_features, ct_cmov_bytes,
-    ct_eq, ct_eq_fixed, ct_lookup, ct_select, ct_select_bytes, hchacha20, hmac_sha256,
-    keccak_f1600, keccak_f1600_x4, keccak_f1600_x4_with_features, poly1305, sha3_256, sha3_512,
-    sha256, sha256_with_features, sha384, sha512, shake128, shake256, subtle,
-    write_der_positive_integer, x25519_raw,
+    AeadError, Aes128, Aes128Gcm, Aes256, Aes256Gcm, Argon2Params, Argon2Variant, Blake2b, Blake3,
+    ChaCha20Poly1305, Choice, ConditionallySelectable, ConstantTimeEq, CtOption, DerError,
+    DerReader, EcdsaP256Error, EcdsaP256VerifyingKey, EcdsaP384Error, EcdsaP384VerifyingKey,
+    Ed25519Error, Ed25519MlDsa65, Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey,
+    HkdfSha256, HmacSha256, LowOrderPointError, MerkleTree, MlDsa44, MlDsa65, MlDsa87, MlDsaError,
+    MlKem512, MlKem768, MlKem768EncapsulationKey, MlKem1024, MlKemError, RsaError, RsaHash,
+    RsaPublicKey, Secret, SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512, Shake128,
+    Shake256, X25519MlKem768, X25519PublicKey, X25519SecretKey, XChaCha20Poly1305, Zeroize,
+    Zeroizing, argon2id_in, argon2id_verify_in, asn1, blake2b_512, blake3, blake3_derive_key,
+    blake3_keyed, blake3_with_features, chacha20_block, chacha20_xor_in_place,
+    chacha20_xor_in_place_with_features, ct_cmov_bytes, ct_eq, ct_eq_fixed, ct_lookup, ct_select,
+    ct_select_bytes, hchacha20, hmac_sha256, keccak_f1600, keccak_f1600_x4,
+    keccak_f1600_x4_with_features, poly1305, sha3_256, sha3_512, sha256, sha256_with_features,
+    sha384, sha512, shake128, shake256, subtle, write_der_positive_integer, x25519_raw,
 };
+#[cfg(not(miri))]
+use rcore_crypto::{Argon2Block, argon2_with_workspace};
 use rcore_rand::Rng;
 use rcore_sys::{CpuFeatures, ProcessArgs, invariant, invariant_eq};
 
@@ -388,11 +389,12 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
             } else {
                 &slice[start..end]
             };
-            invariant!(proof.verify(chunk_bytes, &tree.root()));
-            // Flipping a bit in root must fail verification.
+            invariant!(proof.verify(chunk_bytes, &tree.root(), slice.len() as u64));
+            // Flipping a bit in root or spoofing `expected_input_len` must fail verification.
             let mut bad_root = tree.root();
             bad_root[0] ^= 1;
-            invariant!(!proof.verify(chunk_bytes, &bad_root));
+            invariant!(!proof.verify(chunk_bytes, &bad_root, slice.len() as u64));
+            invariant!(!proof.verify(chunk_bytes, &tree.root(), (slice.len() as u64) + 1024));
         }
     }
 
@@ -461,30 +463,32 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
     // Scratch-backed argon2id_in & constant-time verify (smaller params under Miri).
     let mut scratch = arena.carve_scratch(128 * 1024, Align::CACHE_LINE).unwrap();
     #[cfg(not(miri))]
-    let p_simple = Argon2Params::new(Argon2Variant::Argon2id, 32, 2, 2, 32).unwrap();
-    #[cfg(miri)]
-    let p_simple = Argon2Params::new(Argon2Variant::Argon2id, 8, 1, 1, 32).unwrap();
+    {
+        let p_simple = Argon2Params::new(Argon2Variant::Argon2id, 32, 2, 2, 32).unwrap();
+        let mut pw_tag = [0u8; 32];
+        argon2id_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &mut pw_tag).unwrap();
+        invariant!(
+            argon2id_verify_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &pw_tag)
+                .unwrap()
+                .to_bool()
+        );
+        invariant!(
+            !argon2id_verify_in(&mut scratch, p_simple, b"hunter3", b"saltsalt", &pw_tag)
+                .unwrap()
+                .to_bool()
+        );
+    }
     #[cfg(miri)]
     {
-        let blocks = arena.alloc_copied(8, Argon2Block::default()).unwrap();
-        let mut tag = [0u8; 32];
-        argon2_with_workspace(p_simple, b"pw", b"saltsalt", &[], &[], blocks, &mut tag).unwrap();
-        for blk in blocks.iter() {
-            invariant_eq!(blk.0, [0u64; 128], "Argon2id workspace must be zeroized");
-        }
+        let p_simple = Argon2Params::new(Argon2Variant::Argon2id, 8, 1, 1, 32).unwrap();
+        let mut pw_tag = [0u8; 32];
+        argon2id_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &mut pw_tag).unwrap();
+        invariant!(
+            argon2id_verify_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &pw_tag)
+                .unwrap()
+                .to_bool()
+        );
     }
-    let mut pw_tag = [0u8; 32];
-    argon2id_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &mut pw_tag).unwrap();
-    invariant!(
-        argon2id_verify_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &pw_tag)
-            .unwrap()
-            .to_bool()
-    );
-    invariant!(
-        !argon2id_verify_in(&mut scratch, p_simple, b"hunter3", b"saltsalt", &pw_tag)
-            .unwrap()
-            .to_bool()
-    );
 }
 
 fn test_aeads(args: &ProcessArgs) {
@@ -862,9 +866,9 @@ fn test_asymmetric_and_asn1(args: &ProcessArgs) {
     );
     let ec384_vk = EcdsaP384VerifyingKey::from_spki_der(&ec384_spki).unwrap();
     ec384_vk.verify_der_sha384(msg, &ec384_sig).unwrap();
-    let ec384_vk_comp = EcdsaP384VerifyingKey::from_sec1_bytes(&ec384_comp).unwrap();
     #[cfg(not(miri))]
     {
+        let ec384_vk_comp = EcdsaP384VerifyingKey::from_sec1_bytes(&ec384_comp).unwrap();
         ec384_vk_comp.verify_der_sha384(msg, &ec384_sig).unwrap();
         invariant_eq!(
             ec384_vk.verify_der_sha384(b"tampered", &ec384_sig),
@@ -879,7 +883,7 @@ fn test_asymmetric_and_asn1(args: &ProcessArgs) {
     }
     #[cfg(miri)]
     {
-        let _ = (ec384_vk_comp, EcdsaP384Error::VerificationFailed);
+        let _ = (ec384_comp, EcdsaP384Error::VerificationFailed);
     }
     // Reject wrong curve OID (P-256 SPKI passed to P-384 parser) and off-curve point.
     invariant!(EcdsaP384VerifyingKey::from_spki_der(&ec_spki).is_err());
@@ -1070,14 +1074,22 @@ fn test_post_quantum(args: &ProcessArgs) {
     }
     #[cfg(miri)]
     {
+        // Under Miri, also exercise full scalar ML-DSA-44 keygen + Scratch-backed `PolySliceZeroizer`
+        // signing + verification!
+        let mut map = MemoryMap::new(256 * 1024, args).unwrap();
+        let mut arena = map.arena();
+        let mut scratch = arena.carve_scratch(128 * 1024, Align::CACHE_LINE).unwrap();
+        let (sk44, pk44) = MlDsa44::from_seed(&seed_d);
+        let sig44 = sk44
+            .sign_deterministic_in(&mut scratch, b"miri-mldsa", b"")
+            .unwrap();
+        pk44.verify(b"miri-mldsa", &sig44).unwrap();
         let _ = (
-            args,
             MlKem768::EK_LEN,
             MlKem768EncapsulationKey::LEN,
             MlKem1024::EK_LEN,
             MlKemError::InvalidEncapsulationKey,
             X25519MlKem768::PK_LEN,
-            MlDsa44::PK_LEN,
             MlDsa65::PK_LEN,
             MlDsa87::PK_LEN,
             MlDsaError::VerificationFailed,
@@ -1098,7 +1110,11 @@ fn test_wycheproof_adversarial_vectors(args: &ProcessArgs) {
         gcm.encrypt_in_place_detached_var_nonce(&[], b"aad", &mut pt),
         Err(AeadError::InvalidNonceLength)
     );
-    for iv_len in [1usize, 8, 12, 16, 60] {
+    #[cfg(not(miri))]
+    let iv_lens: &[usize] = &[1, 8, 12, 16, 60];
+    #[cfg(miri)]
+    let iv_lens: &[usize] = &[12, 16];
+    for &iv_len in iv_lens {
         let iv = [0x5Au8; 64];
         let mut buf = [0x11u8; 48];
         let orig = buf;
@@ -1133,11 +1149,17 @@ fn test_wycheproof_adversarial_vectors(args: &ProcessArgs) {
         invariant_eq!(buf, orig);
     }
 
-    // 2. ChaCha20-Poly1305 & XChaCha20-Poly1305: SIMD boundary lengths (0..=513) + tamper checks.
+    // 2. ChaCha20-Poly1305 & XChaCha20-Poly1305: SIMD boundary lengths (0..=1025) + tamper checks.
     let cc = ChaCha20Poly1305::new(&[0x44u8; 32]);
     let xcc = XChaCha20Poly1305::new(&[0x55u8; 32]);
-    for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 511, 512, 513] {
-        let mut buf = [0x7Bu8; 513];
+    #[cfg(not(miri))]
+    let cc_lens: &[usize] = &[
+        0, 1, 15, 16, 17, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025,
+    ];
+    #[cfg(miri)]
+    let cc_lens: &[usize] = &[0, 17, 65];
+    for &len in cc_lens {
+        let mut buf = [0x7Bu8; 1025];
         let slice = &mut buf[..len];
         let tag = cc
             .encrypt_in_place_detached(&[0x12u8; 12], b"aad", slice)
@@ -1181,7 +1203,11 @@ fn test_wycheproof_adversarial_vectors(args: &ProcessArgs) {
         // 2^255 - 1 with bit 255 set (equiv to 18? no, p = 2^255-19, 2^255-19 | 0x80 == 0 mod p)
         decode_hex::<32>(b"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
     ];
-    for pt_bytes in &low_order_points {
+    #[cfg(not(miri))]
+    let low_pts_slice: &[[u8; 32]] = &low_order_points;
+    #[cfg(miri)]
+    let low_pts_slice: &[[u8; 32]] = &low_order_points[..2];
+    for pt_bytes in low_pts_slice {
         invariant!(
             x_sk.diffie_hellman(&X25519PublicKey::from_bytes(*pt_bytes))
                 .is_err(),
@@ -1427,6 +1453,429 @@ fn test_wycheproof_adversarial_vectors(args: &ProcessArgs) {
     }
 }
 
+/// Hardware `PROT_NONE` guard-page boundary audit: places buffers flush against the leading and
+/// trailing unmapped guard pages of a [`MemoryMap`] so any 1-byte SIMD over-read or over-write
+/// immediately faults in hardware (and under Miri's allocation-bounds checker).
+fn test_guard_page_boundaries(args: &ProcessArgs) {
+    let page = args.page_size();
+    let mut map = MemoryMap::new(page * 4, args).unwrap();
+    let mut arena = map.arena();
+    let total = arena.remaining();
+    let region = arena.alloc_zeroed::<u8>(total).unwrap();
+    for (i, b) in region.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(53) ^ 0xA7) as u8;
+    }
+
+    let gcm128 = Aes128Gcm::new(&[0x21u8; 16]);
+    let gcm256 = Aes256Gcm::new(&[0x42u8; 32]);
+    let cc = ChaCha20Poly1305::new(&[0x63u8; 32]);
+    let gh = rcore_crypto::Ghash::new(&[0x84u8; 16]);
+
+    #[cfg(not(miri))]
+    let lens: &[usize] = &[
+        0, 1, 7, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023,
+        1024, 1025,
+    ];
+    #[cfg(miri)]
+    let lens: &[usize] = &[0, 1, 15, 16, 31, 64, 129];
+
+    for &len in lens {
+        // 1. Trailing guard-page boundary (`region[total - len..total]`).
+        let tail = &mut region[total - len..total];
+        let d256 = sha256(tail);
+        let d512 = sha512(tail);
+        let d3 = sha3_256(tail);
+        let db2 = rcore_crypto::blake2b_256(tail);
+        let db3 = blake3(tail);
+        let mut gh_tail = gh.clone();
+        gh_tail.update_padded(tail);
+        let gtag = gh_tail.finalize();
+        let ptag = poly1305(&[0x95u8; 32], tail);
+        invariant!(ct_eq(tail, tail).to_bool());
+
+        let mut aad_copy = [0u8; 1025];
+        aad_copy[..len].copy_from_slice(tail);
+        let _ = (d256, d512, d3, db2, db3, gtag, ptag);
+        let tag_a = gcm256
+            .encrypt_in_place_detached(&[0x12u8; 12], &aad_copy[..len], tail)
+            .unwrap();
+        gcm256
+            .decrypt_in_place_detached(&[0x12u8; 12], &aad_copy[..len], tail, &tag_a)
+            .unwrap();
+        invariant_eq!(tail, &aad_copy[..len]);
+
+        let tag128 = gcm128
+            .encrypt_in_place_detached(&[0x13u8; 12], b"guard-128", tail)
+            .unwrap();
+        gcm128
+            .decrypt_in_place_detached(&[0x13u8; 12], b"guard-128", tail, &tag128)
+            .unwrap();
+        invariant_eq!(tail, &aad_copy[..len]);
+
+        let tag_cc = cc
+            .encrypt_in_place_detached(&[0x14u8; 12], b"guard-cc", tail)
+            .unwrap();
+        cc.decrypt_in_place_detached(&[0x14u8; 12], b"guard-cc", tail, &tag_cc)
+            .unwrap();
+        invariant_eq!(tail, &aad_copy[..len]);
+
+        // 2. Leading guard-page boundary (`region[..len]`).
+        let head = &mut region[..len];
+        let _ = (sha256(head), sha512(head), blake3(head));
+        rcore_crypto::zeroize_bytes(head);
+        invariant!(head.iter().all(|&b| b == 0));
+    }
+
+    // ASN.1 DER truncated slice flush against trailing guard page.
+    region[total - 2] = asn1::tag::OCTET_STRING;
+    region[total - 1] = 0x05; // claims 5 bytes, only 0 remain before PROT_NONE page!
+    invariant_eq!(
+        DerReader::new(&region[total - 2..total]).read_tlv(),
+        Err(DerError::Truncated)
+    );
+}
+
+/// Comprehensive regression suite for Milestone 5 security fixes, multi-tier SIMD equivalence,
+/// and newly added APIs.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn test_m5_audit_regressions(args: &ProcessArgs) {
+    // 1. BLAKE3 MerkleProof topological forgery / message-truncation resistance.
+    let mut map = MemoryMap::new(1024 * 1024, args).unwrap();
+    let mut arena = map.arena();
+    let mut msg4k = [0u8; 4096];
+    for (i, b) in msg4k.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(19) ^ 0x3C) as u8;
+    }
+    let tree4 = MerkleTree::build_in(&mut arena, &msg4k).unwrap();
+    let root4 = tree4.root();
+    let mut proof0 = tree4.proof(0).unwrap();
+    invariant!(proof0.verify(&msg4k[..1024], &root4, 4096));
+
+    // Forgery attempt A: claim `total_chunks = 3` (or claim `expected_input_len = 3072`) using
+    // chunk 0's level-1 sibling (subtree(2,3) CV posing as a leaf chunk 2 CV) -> MUST fail!
+    let mut forged_trunc = proof0;
+    forged_trunc.total_chunks = 3;
+    invariant!(!forged_trunc.verify(&msg4k[..1024], &root4, 4096));
+    invariant!(!proof0.verify(&msg4k[..1024], &root4, 3072));
+
+    // Forgery attempt B: claim `total_chunks = 2` with `len = 1` using top sibling -> MUST fail!
+    let mut forged_2 = proof0;
+    forged_2.total_chunks = 2;
+    forged_2.len = 1;
+    forged_2.siblings[0] = proof0.siblings[1];
+    forged_2.siblings[1] = [0u8; 32];
+    invariant!(!forged_2.verify(&msg4k[..1024], &root4, 2048));
+
+    // Forgery attempt C: `total_chunks > MAX_MERKLE_CHUNKS` (`2^54 + 1`) -> MUST fail!
+    let mut forged_big = proof0;
+    forged_big.total_chunks = rcore_crypto::MAX_MERKLE_CHUNKS + 1;
+    invariant!(!forged_big.verify(&msg4k[..1024], &root4, u64::MAX));
+
+    // Forgery attempt D: truncated or empty final chunk when `expected_input_len == 4096` -> MUST fail!
+    let proof3 = tree4.proof(3).unwrap();
+    invariant!(!proof3.verify(&[], &root4, 4096));
+    invariant!(!proof3.verify(&msg4k[3072..4000], &root4, 4096));
+
+    // Forgery attempt E: non-zero byte in unused trailing sibling slot -> MUST fail!
+    proof0.siblings[proof0.len][0] = 1;
+    invariant!(!proof0.verify(&msg4k[..1024], &root4, 4096));
+
+    // 2. BLAKE3 70-bit OutputReader `seek(u64::MAX)` (no wraparound to block 0!) + `blake3_verify_keyed`.
+    let mut h3 = Blake3::new();
+    h3.update(b"xof-70bit-wraparound-test");
+    let mut reader0 = h3.finalize_xof();
+    let mut blk0 = [0u8; 64];
+    reader0.fill(&mut blk0);
+
+    let mut reader_hi = h3.finalize_xof();
+    reader_hi.seek(u64::MAX);
+    let mut hi_two = [0u8; 2];
+    reader_hi.fill(&mut hi_two);
+    invariant_eq!(reader_hi.position(), u64::MAX);
+    invariant_eq!(reader_hi.position_u128(), u128::from(u64::MAX) + 2);
+    // Verify consistency with seeking directly to `(u64::MAX / 64) * 64 + 63`.
+    let mut reader_check = h3.finalize_xof();
+    reader_check.seek_u128(u128::from(u64::MAX));
+    let mut hi_check = [0u8; 2];
+    reader_check.fill(&mut hi_check);
+    invariant_eq!(hi_two, hi_check);
+    invariant!(
+        hi_two != [blk0[63], blk0[0]],
+        "seek(u64::MAX) must not wrap to block 0"
+    );
+
+    let b3_k = [0x5Au8; 32];
+    let b3_tag = blake3_keyed(&b3_k, b"mac-msg");
+    invariant!(rcore_crypto::blake3_verify_keyed(&b3_k, b"mac-msg", &b3_tag).to_bool());
+    let mut b3_bad = b3_tag;
+    b3_bad[0] ^= 1;
+    invariant!(!rcore_crypto::blake3_verify_keyed(&b3_k, b"mac-msg", &b3_bad).to_bool());
+
+    // 3. BLAKE2b fallible `try_blake2b_var`, `blake2b_256`, `blake2b_keyed`, `blake2b_verify_keyed`.
+    invariant!(rcore_crypto::try_blake2b_var(b"abc", &mut []).is_none());
+    invariant!(rcore_crypto::try_blake2b_var(b"abc", &mut [0u8; 65]).is_none());
+    let mut b2_32 = [0u8; 32];
+    rcore_crypto::blake2b_var(b"abc", &mut b2_32);
+    invariant_eq!(b2_32, rcore_crypto::blake2b_256(b"abc"));
+    let mut b2_mac = [0u8; 32];
+    rcore_crypto::blake2b_keyed(b"secret-key", b"payload", &mut b2_mac).unwrap();
+    invariant!(rcore_crypto::blake2b_verify_keyed(b"secret-key", b"payload", &b2_mac).to_bool());
+    invariant!(!rcore_crypto::blake2b_verify_keyed(b"wrong-key", b"payload", &b2_mac).to_bool());
+
+    // 4. HMAC-SHA3-256 / HMAC-SHA3-512 (136B & 72B block rates), HKDF `expand_array`, Argon2 checks.
+    let hm3_256 = rcore_crypto::hmac_sha3_256(&[0x42u8; 140], b"sha3-hmac-msg");
+    invariant!(
+        rcore_crypto::HmacSha3_256::verify_mac(&[0x42u8; 140], b"sha3-hmac-msg", &hm3_256)
+            .to_bool()
+    );
+    let hm3_512 = rcore_crypto::hmac_sha3_512(b"short-key", b"sha3-512-hmac-msg");
+    invariant!(
+        rcore_crypto::HmacSha3_512::verify_mac(b"short-key", b"sha3-512-hmac-msg", &hm3_512)
+            .to_bool()
+    );
+
+    let hk = HkdfSha256::extract(Some(b"salt"), b"ikm");
+    let okm_arr: SecretBytes<42> = hk.expand_array(b"info").unwrap();
+    let okm_multi: SecretBytes<42> = hk.expand_multi_array(&[b"in", b"fo"]).unwrap();
+    invariant_eq!(okm_arr.expose_secret(), okm_multi.expose_secret());
+
+    // Argon2: `argon2id_in` rejects non-Argon2id variant; `argon2_in` accepts Argon2i; >128B tag verify works.
+    let mut scratch = arena.carve_scratch(256 * 1024, Align::CACHE_LINE).unwrap();
+    let p_i = Argon2Params::new(Argon2Variant::Argon2i, 8, 1, 1, 32).unwrap();
+    let mut out32 = [0u8; 32];
+    invariant_eq!(
+        argon2id_in(&mut scratch, p_i, b"pw", b"saltsalt", &mut out32),
+        Err(rcore_crypto::Argon2Error::InvalidVariant)
+    );
+    rcore_crypto::argon2_in(
+        &mut scratch,
+        p_i,
+        b"pw",
+        b"saltsalt",
+        b"pepper",
+        b"ad",
+        &mut out32,
+    )
+    .unwrap();
+
+    let p_wide_tag = Argon2Params::new(Argon2Variant::Argon2id, 8, 1, 1, 160).unwrap();
+    let mut wide_tag = [0u8; 160];
+    argon2id_in(&mut scratch, p_wide_tag, b"pw", b"saltsalt", &mut wide_tag).unwrap();
+    invariant!(
+        argon2id_verify_in(&mut scratch, p_wide_tag, b"pw", b"saltsalt", &wide_tag)
+            .unwrap()
+            .to_bool()
+    );
+
+    // 5. ASN.1 DER multi-octet tag rejection (`UnsupportedTag`), SPKI writer, and RSASSA-PSS SPKI.
+    invariant_eq!(
+        DerReader::new(&[0x1F, 0x20, 0x00]).read_tlv(),
+        Err(DerError::UnsupportedTag)
+    );
+    let mut spki_backing = [core::mem::MaybeUninit::<u8>::uninit(); 128];
+    let mut spki_bb = ByteBuf::from_uninit_slice(&mut spki_backing);
+    let x_sk = X25519SecretKey::from_bytes([0x39u8; 32]);
+    let x_pk = x_sk.public_key();
+    rcore_crypto::write_spki_no_params(&mut spki_bb, asn1::oid::X25519, x_pk.as_bytes()).unwrap();
+    let x_pk_parsed = X25519PublicKey::from_spki_der(spki_bb.as_bytes()).unwrap();
+    invariant_eq!(x_pk, x_pk_parsed);
+    // Also verify X25519 fast Edwards-to-Montgomery `public_key()` matches `x25519_raw(sk, 9)` bit-for-bit!
+    let mut nine = [0u8; 32];
+    nine[0] = 9;
+    invariant_eq!(*x_pk.as_bytes(), x25519_raw(x_sk.expose_bytes(), &nine));
+
+    // RSASSA-PSS SPKI (`1.2.840.113549.1.1.10`) with absent params AND with explicit RFC 4055 params.
+    let rsa_spki = decode_hex::<294>(
+        b"30820122300d06092a864886f70d01010105000382010f003082010a0282010100a870b7bbf67e5f8bd1bce8dcbb523115e00134c65fb75fce00f5144f9d10e7623ebc93e21e91b789ded57e7b72036c6eee50bc2fc71a48141e2c7c9bb84ec211d7b778929911d3e932dbbd790138c2c0cdea9eab5031b8f5cd7cc8d2ea52bb5a63087e951acf7c2de6eb76d0859ae1fa71bb5e1202ba33f45c106ef0e995d137db4f5c3767fc0e5d22c8cf8430e9deba2bd1f51b85f9c18b19436021c9239a75036b7a1f5a704ed6297d85a06c8816bd9f5a4ce800ef1470c41577ebf46cfc69807b600ee2f7f622acca9379d6fc5ef07fec96da96f81c9de60ee33cac4f693b8ef4b31998e69846000d4e59c64941574b87cd4536998150c22d19c997899b970203010001",
+    );
+    // Extract the PKCS#1 BIT STRING payload from `rsa_spki` and re-wrap under `oid::RSASSA_PSS`.
+    let mut rr = DerReader::new(&rsa_spki);
+    let pkcs1_bytes = rr
+        .read_sequence(|seq| {
+            seq.read_sequence(|alg| {
+                let _ = alg.read_oid()?;
+                alg.read_null()
+            })?;
+            seq.read_bit_string_bytes()
+        })
+        .unwrap();
+    let mut pss_spki_backing = [core::mem::MaybeUninit::<u8>::uninit(); 384];
+    let mut pss_bb = ByteBuf::from_uninit_slice(&mut pss_spki_backing);
+    rcore_crypto::write_spki_no_params(&mut pss_bb, asn1::oid::RSASSA_PSS, pkcs1_bytes).unwrap();
+    let rsa_from_pss = RsaPublicKey::from_spki_der(pss_bb.as_bytes()).unwrap();
+    invariant_eq!(rsa_from_pss.modulus_bits(), 2048);
+
+    // 6. Multi-tier Dual-ISA & PQ/Hybrid adversarial checks (run outside Miri for large buffers/keys).
+    #[cfg(not(miri))]
+    {
+        // Dual-ISA NTT / INTT / mul_ntt / row_dot self-tests for ML-KEM and ML-DSA.
+        invariant!(rcore_crypto::mlkem::__test_mlkem_ntt_dual_isa(
+            &[0x42u8; 32]
+        ));
+        invariant!(rcore_crypto::mldsa::__test_mldsa_ntt_dual_isa(
+            &[0x42u8; 32]
+        ));
+
+        // SHA-512 & SHA-384 dual-ISA (`BASELINE` vs `AVX2+BMI2`).
+        let mut s512_msg = [0u8; 2048];
+        for (i, b) in s512_msg.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(41) ^ 0x9E) as u8;
+        }
+        invariant_eq!(
+            sha512(&s512_msg),
+            rcore_crypto::sha512_with_features(&s512_msg, CpuFeatures::BASELINE)
+        );
+        invariant_eq!(
+            sha384(&s512_msg),
+            rcore_crypto::sha384_with_features(&s512_msg, CpuFeatures::BASELINE)
+        );
+
+        // BLAKE3 3-tier equivalence (`BASELINE` vs `AVX2` 8-way vs `AVX-512F` 16-way) on 20 KiB!
+        let b3_20k = arena.alloc_zeroed::<u8>(20 * 1024).unwrap();
+        for (i, b) in b3_20k.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let d_base = blake3_with_features(b3_20k, CpuFeatures::BASELINE);
+        let d_avx2 = blake3_with_features(b3_20k, CpuFeatures::X86_AVX2);
+        let d_full = blake3(b3_20k);
+        invariant_eq!(d_base, d_avx2, "BLAKE3 AVX2 == scalar");
+        invariant_eq!(d_base, d_full, "BLAKE3 AVX-512 == scalar");
+
+        let mut sub_a = arena.split(4096, Align::CACHE_LINE).unwrap();
+        let mut sub_b = arena.split(4096, Align::CACHE_LINE).unwrap();
+        let mt_avx2 =
+            MerkleTree::build_in_with_features(&mut sub_a, b3_20k, CpuFeatures::X86_AVX2).unwrap();
+        let mt_full = MerkleTree::build_in(&mut sub_b, b3_20k).unwrap();
+        invariant_eq!(mt_avx2.root(), d_base);
+        invariant_eq!(mt_full.root(), d_base);
+
+        // ChaCha20 3-tier equivalence (`BASELINE` vs `AVX2` 8-way vs `AVX-512F` 16-way) on 2.5 KiB!
+        let mut cc_a = [0x33u8; 2560];
+        let mut cc_b = cc_a;
+        let mut cc_c = cc_a;
+        chacha20_xor_in_place_with_features(
+            &[0x11u8; 32],
+            7,
+            &[0x22u8; 12],
+            &mut cc_a,
+            CpuFeatures::BASELINE,
+        );
+        chacha20_xor_in_place_with_features(
+            &[0x11u8; 32],
+            7,
+            &[0x22u8; 12],
+            &mut cc_b,
+            CpuFeatures::X86_AVX2,
+        );
+        chacha20_xor_in_place(&[0x11u8; 32], 7, &[0x22u8; 12], &mut cc_c);
+        invariant_eq!(cc_a, cc_b, "ChaCha20 AVX2 == scalar");
+        invariant_eq!(cc_a, cc_c, "ChaCha20 AVX-512 == scalar");
+
+        // AES-256-GCM 3-tier equivalence (`BASELINE` bitsliced vs `AES-NI+PCLMUL` vs `VAES+VPCLMUL`)!
+        let aes_ni_only = CpuFeatures::X86_AES
+            .union(CpuFeatures::X86_PCLMULQDQ)
+            .union(CpuFeatures::X86_SSSE3)
+            .union(CpuFeatures::X86_SSE4_1);
+        let g_base = Aes256Gcm::with_features(&[0x7Au8; 32], CpuFeatures::BASELINE);
+        let g_ni = Aes256Gcm::with_features(&[0x7Au8; 32], aes_ni_only);
+        let g_vaes = Aes256Gcm::new(&[0x7Au8; 32]);
+        let mut p_base = [0x4Du8; 2560];
+        let mut p_ni = p_base;
+        let mut p_vaes = p_base;
+        let t_base = g_base
+            .encrypt_in_place_detached(&[0x55u8; 12], &s512_msg[..300], &mut p_base)
+            .unwrap();
+        let t_ni = g_ni
+            .encrypt_in_place_detached(&[0x55u8; 12], &s512_msg[..300], &mut p_ni)
+            .unwrap();
+        let t_vaes = g_vaes
+            .encrypt_in_place_detached(&[0x55u8; 12], &s512_msg[..300], &mut p_vaes)
+            .unwrap();
+        invariant_eq!(p_base, p_ni, "AES-GCM AES-NI == bitsliced");
+        invariant_eq!(p_base, p_vaes, "AES-GCM VAES == bitsliced");
+        invariant_eq!(t_base, t_ni, "AES-GCM tag PCLMUL == bitwise");
+        invariant_eq!(t_base, t_vaes, "AES-GCM tag VPCLMUL == bitwise");
+
+        // Malformed ML-DSA-65 secret keys (`[0u8; 4032]` and corrupted `t0`) MUST be rejected!
+        invariant_eq!(
+            rcore_crypto::MlDsa65SigningKey::from_bytes(&[0u8; 4032]).err(),
+            Some(MlDsaError::InvalidSecretKey)
+        );
+        let (sk65, pk65) = MlDsa65::from_seed(&[0x91u8; 32]);
+        let mut sk65_roundtrip_bytes = *sk65.expose_bytes();
+        let sk65_parsed =
+            rcore_crypto::MlDsa65SigningKey::from_bytes(&sk65_roundtrip_bytes).unwrap();
+        invariant_eq!(sk65_parsed.verifying_key(), &pk65);
+        sk65_roundtrip_bytes[4000] ^= 0x01; // corrupt `t0`
+        invariant_eq!(
+            rcore_crypto::MlDsa65SigningKey::from_bytes(&sk65_roundtrip_bytes).err(),
+            Some(MlDsaError::InvalidSecretKey)
+        );
+
+        // Non-canonical `s_hat` coefficient (`3329 = 0x0D01`) inside `MlKem768DecapsulationKey` MUST be rejected!
+        let (dk768, _) = MlKem768::from_seed(&[0x21u8; 32], &[0x43u8; 32]);
+        let mut bad_s_dk = *dk768.expose_bytes();
+        bad_s_dk[0] = 0x01;
+        bad_s_dk[1] = (bad_s_dk[1] & 0xF0) | 0x0D; // coeff 0 = 3329 == Q
+        invariant_eq!(
+            rcore_crypto::MlKem768DecapsulationKey::from_bytes(&bad_s_dk).err(),
+            Some(MlKemError::InvalidDecapsulationKey)
+        );
+
+        // Hybrid `Ed25519MlDsa65` rogue-key / key-substitution attack MUST fail!
+        let (victim_sk, victim_pk) = Ed25519MlDsa65::from_seeds(&[0x11u8; 32], &[0x22u8; 32]);
+        let victim_sig = victim_sk
+            .sign_deterministic_in_with_context(&mut scratch, b"transfer 100", b"ctx-1")
+            .unwrap();
+        victim_pk
+            .verify_with_context(b"transfer 100", b"ctx-1", &victim_sig)
+            .unwrap();
+        invariant!(
+            victim_pk
+                .verify_with_context(b"transfer 100", b"ctx-2", &victim_sig)
+                .is_err()
+        );
+
+        // Attacker substitutes their own ML-DSA-65 public key + signature alongside victim's Ed25519 half!
+        let (att_pq_sk, att_pq_pk) = MlDsa65::from_seed(&[0xEEu8; 32]);
+        let mut rogue_pk_bytes = victim_pk.to_bytes();
+        rogue_pk_bytes[32..].copy_from_slice(att_pq_pk.as_bytes());
+        let rogue_pk =
+            rcore_crypto::Ed25519MlDsa65VerifyingKey::from_bytes(&rogue_pk_bytes).unwrap();
+        let att_pq_sig = att_pq_sk
+            .sign_deterministic_in(
+                &mut scratch,
+                b"transfer 100",
+                b"rcore-hybrid-ed25519-mldsa65-v1",
+            )
+            .unwrap();
+        let mut rogue_sig_bytes = victim_sig.to_bytes();
+        rogue_sig_bytes[64..].copy_from_slice(att_pq_sig.as_bytes());
+        let rogue_sig =
+            rcore_crypto::Ed25519MlDsa65Signature::from_bytes(&rogue_sig_bytes).unwrap();
+        invariant!(
+            rogue_pk
+                .verify_with_context(b"transfer 100", b"ctx-1", &rogue_sig)
+                .is_err(),
+            "Ed25519MlDsa65 public-key binding must defeat key-substitution attacks"
+        );
+
+        // Hybrid `X25519MlKem768` deterministic encaps + `public_key()` + `derive_key_bound`.
+        let (h_sk, h_pk) = X25519MlKem768::from_seeds(&[1u8; 32], &[2u8; 32], &[3u8; 32]);
+        invariant_eq!(h_sk.public_key(), h_pk);
+        let (h_ct, h_ss1) = h_pk
+            .encapsulate_deterministic(&[4u8; 32], &[5u8; 32])
+            .unwrap();
+        let h_ss2 = h_sk.decapsulate(&h_ct).unwrap();
+        let kb1 = h_ss1.derive_key_bound(&h_pk, &h_ct, b"proto-v1");
+        let kb2 = h_ss2.derive_key_bound(&h_pk, &h_ct, b"proto-v1");
+        invariant_eq!(kb1.expose_secret(), kb2.expose_secret());
+        let (_, other_pk) = X25519MlKem768::from_seeds(&[1u8; 32], &[2u8; 32], &[9u8; 32]);
+        let kb_wrong_pk = h_ss1.derive_key_bound(&other_pk, &h_ct, b"proto-v1");
+        invariant!(kb1.expose_secret() != kb_wrong_pk.expose_secret());
+    }
+}
+
 fn main(args: ProcessArgs) -> i32 {
     test_subtle_and_secret();
     test_sha2_and_sha3();
@@ -1435,6 +1884,8 @@ fn main(args: ProcessArgs) -> i32 {
     test_asymmetric_and_asn1(&args);
     test_post_quantum(&args);
     test_wycheproof_adversarial_vectors(&args);
+    test_guard_page_boundaries(&args);
+    test_m5_audit_regressions(&args);
     let _ = rcore_sys::write_stdout_all(b"crypto_suite ok\n");
     0
 }

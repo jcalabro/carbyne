@@ -317,6 +317,7 @@ unsafe fn __rcore_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
         states[2][i] = lane[2];
         states[3][i] = lane[3];
     }
+    lane.zeroize();
 }
 
 #[derive(Clone)]
@@ -473,11 +474,17 @@ impl Sha3_256 {
     }
 
     #[must_use]
-    pub fn finalize(mut self) -> [u8; 32] {
+    fn finalize_in_place(&mut self) -> [u8; 32] {
         self.sponge.pad_and_permute();
         let mut out = [0u8; 32];
         self.sponge.squeeze(&mut out);
         out
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn finalize(mut self) -> [u8; 32] {
+        self.finalize_in_place()
     }
 }
 
@@ -498,8 +505,8 @@ impl Digest for Sha3_256 {
     }
 
     #[inline]
-    fn finalize(self) -> Self::Output {
-        Self::finalize(self)
+    fn finalize_in_place(&mut self) -> Self::Output {
+        Self::finalize_in_place(self)
     }
 }
 
@@ -556,11 +563,17 @@ impl Sha3_512 {
     }
 
     #[must_use]
-    pub fn finalize(mut self) -> [u8; 64] {
+    fn finalize_in_place(&mut self) -> [u8; 64] {
         self.sponge.pad_and_permute();
         let mut out = [0u8; 64];
         self.sponge.squeeze(&mut out);
         out
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn finalize(mut self) -> [u8; 64] {
+        self.finalize_in_place()
     }
 }
 
@@ -581,8 +594,8 @@ impl Digest for Sha3_512 {
     }
 
     #[inline]
-    fn finalize(self) -> Self::Output {
-        Self::finalize(self)
+    fn finalize_in_place(&mut self) -> Self::Output {
+        Self::finalize_in_place(self)
     }
 }
 
@@ -799,6 +812,7 @@ impl<const RATE: usize> ShakeX4<RATE> {
         let mut states = [[0u64; 25]; 4];
         for lane in 0..4 {
             let inp = inputs[lane];
+            rcore_sys::invariant!(inp.len() < RATE);
             let (chunks, rem) = inp.as_chunks::<8>();
             for (wi, chunk) in chunks.iter().enumerate() {
                 states[lane][wi] ^= u64::from_le_bytes(*chunk);

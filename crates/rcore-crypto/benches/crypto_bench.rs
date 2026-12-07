@@ -13,9 +13,10 @@ use core::hint::black_box;
 
 use rcore_alloc::{Align, MemoryMap};
 use rcore_crypto::{
-    Aes256Gcm, Blake3, ChaCha20Poly1305, EcdsaP256VerifyingKey, Ed25519MlDsa65, Ed25519SigningKey,
-    MlDsa65, MlKem768, RsaHash, RsaPublicKey, Sha3_256, Sha256, Sha512, X25519MlKem768,
-    X25519SecretKey,
+    Aes128Gcm, Aes256Gcm, Argon2Params, Argon2Variant, Blake3, ChaCha20Poly1305,
+    EcdsaP256VerifyingKey, EcdsaP384VerifyingKey, Ed25519MlDsa65, Ed25519SigningKey, MlDsa65,
+    MlKem768, RsaHash, RsaPublicKey, Sha3_256, Sha256, Sha512, X25519MlKem768, X25519SecretKey,
+    argon2id_in, blake2b_512,
 };
 use rcore_rand::Rng;
 use rcore_sys::{CpuFeatures, ProcessArgs, monotonic_nanos};
@@ -132,6 +133,15 @@ fn main(args: ProcessArgs) -> i32 {
     let asym_iters: u64 = if full { 1_000 } else { 4 };
     let pq_iters: u64 = if full { 500 } else { 2 };
 
+    // Wake CPU core to sustained boost frequency before first timed benchmark.
+    if full {
+        for _ in 0..32 {
+            let mut h = Sha256::new();
+            h.update(black_box(buf));
+            let _ = black_box(h.finalize());
+        }
+    }
+
     // 1. Hashes
     if wants(filter, b"sha256") {
         let t0 = monotonic_nanos().unwrap_or(0);
@@ -188,6 +198,18 @@ fn main(args: ProcessArgs) -> i32 {
         }
     }
 
+    if wants(filter, b"blake2") {
+        let iters = if full { 1_500 } else { 2 };
+        let t0 = monotonic_nanos().unwrap_or(0);
+        for _ in 0..iters {
+            let _ = black_box(blake2b_512(black_box(buf)));
+        }
+        let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
+        if full {
+            report_mbs(b"blake2b_512         ", (buf_len as u64) * iters, dt);
+        }
+    }
+
     if wants(filter, b"blake3") {
         let iters = if full { 4_000 } else { 4 };
         let t0 = monotonic_nanos().unwrap_or(0);
@@ -198,11 +220,46 @@ fn main(args: ProcessArgs) -> i32 {
         }
         let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
         if full {
-            report_mbs(b"blake3_avx2         ", (buf_len as u64) * iters, dt);
+            report_mbs(b"blake3_simd         ", (buf_len as u64) * iters, dt);
+        }
+    }
+
+    if wants(filter, b"argon2") {
+        let params = Argon2Params::new(Argon2Variant::Argon2id, 64, 2, 1, 32).unwrap();
+        let iters = if full { 200 } else { 1 };
+        let mut out = [0u8; 32];
+        let t0 = monotonic_nanos().unwrap_or(0);
+        for _ in 0..iters {
+            argon2id_in(
+                &mut scratch,
+                params,
+                b"bench-pw",
+                b"bench-salt-16byt",
+                &mut out,
+            )
+            .unwrap();
+            let _ = black_box(out);
+        }
+        let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
+        if full {
+            report_us(b"argon2id_64k_t2     ", iters, dt);
         }
     }
 
     // 2. AEADs
+    if wants(filter, b"aes128_gcm") {
+        let gcm128 = Aes128Gcm::new(&[0x24u8; 16]);
+        let nonce = [0x11u8; 12];
+        let iters = if full { 4_000 } else { 4 };
+        let t0 = monotonic_nanos().unwrap_or(0);
+        for _ in 0..iters {
+            let _ = black_box(gcm128.encrypt_in_place_detached(&nonce, b"bench-aad", buf));
+        }
+        let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
+        if full {
+            report_mbs(b"aes128_gcm_hw       ", (buf_len as u64) * iters, dt);
+        }
+    }
     if wants(filter, b"aes256_gcm") {
         let gcm_hw = Aes256Gcm::new(&[0x42u8; 32]);
         let nonce = [0x11u8; 12];
@@ -252,7 +309,16 @@ fn main(args: ProcessArgs) -> i32 {
         }
         let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
         if full {
-            report_us(b"x25519              ", asym_iters, dt);
+            report_us(b"x25519_dh           ", asym_iters, dt);
+        }
+
+        let t0 = monotonic_nanos().unwrap_or(0);
+        for _ in 0..asym_iters {
+            let _ = black_box(black_box(&sk).public_key());
+        }
+        let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
+        if full {
+            report_us(b"x25519_keygen       ", asym_iters, dt);
         }
     }
 
@@ -295,6 +361,25 @@ fn main(args: ProcessArgs) -> i32 {
         let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
         if full {
             report_us(b"ecdsa_p256_verify   ", iters, dt);
+        }
+
+        let ec384_spki = decode_hex::<120>(
+            b"3076301006072a8648ce3d020106052b8104002203620004e6a61cf50fca9bada1e124137c01ca851ff87eb74a29c304305330ba5a2226afce1bce17505c07f6e6684bf96469da820c147bfc332b837192349ea49fd840b0eb4e4b2bc4acaaa6ab7ddb320c9ebb9526fd23500de9bf6827f4b8e5ce6c1cca",
+        );
+        let ec384_sig = decode_hex::<104>(
+            b"3066023100ff7c5e2e55242e94b8eabb6e43d5f29f30961076789e3a91481b1595eeac39264a72920b4d3e931a68112910e485a4a60231009f3d790c62f2d6b5a2d7c00123a1ed831bf359cc25b203417939f76de593593444ce8206d1f5c276cefae99c49e08006",
+        );
+        let vk384 = EcdsaP384VerifyingKey::from_spki_der(&ec384_spki).unwrap();
+        let iters384 = if full { 250 } else { 2 };
+        let t0 = monotonic_nanos().unwrap_or(0);
+        for _ in 0..iters384 {
+            let _ = black_box(
+                vk384.verify_der_sha384(b"rcore M5 verification test message", &ec384_sig),
+            );
+        }
+        let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
+        if full {
+            report_us(b"ecdsa_p384_verify   ", iters384, dt);
         }
     }
 

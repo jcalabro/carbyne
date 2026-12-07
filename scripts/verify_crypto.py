@@ -7,7 +7,7 @@
 
 Gates:
   1. Official NIST/RFC/FIPS 203/204 + Project Wycheproof adversarial vectors (`crypto_suite`)
-  2. Multi-language differential oracle fuzzing vs OpenSSL 4.1.1 (C), Go 1.26.8, and Python 3.14
+  2. Multi-language differential oracle fuzzing vs OpenSSL (C), Go crypto/*, and Python stdlib
   3. Valgrind `ctgrind` secret-memory tainting audit (+ positive canary self-test)
   4. Dudect Welch's t-test timing audit + `llvm-objdump` branchless / division-free ASM audit
   5. Volatile zeroization disassembly & runtime audit
@@ -1383,10 +1383,17 @@ def _gate4_dudect_and_asm(oracle_bin: Path) -> None:
     ):
         insns = _disassemble_symbol(objdump, oracle_bin, sym)
         _expect(bool(insns), f"audit anchor symbol not found in binary: {sym}")
-        if sym != "rcore_audit_ct_lookup_16":
-            bad = [ln for ln in insns if cond_jumps.search(ln.split("\t")[-1])]
+        bad = [ln for ln in insns if cond_jumps.search(ln.split("\t")[-1])]
+        if sym == "rcore_audit_ct_lookup_16":
+            # At most 1 table-len loop-counter back-edge jump; zero `jo`/`jno` overflow traps.
+            jo_insns = [ln for ln in bad if re.search(r"\b(jo|jno)\b", ln.split("\t")[-1])]
+            _expect(
+                len(bad) <= 1 and not jo_insns,
+                f"unexpected branches in {sym}:\n" + "\n".join(bad),
+            )
+        else:
             _expect(not bad, f"conditional jump found in {sym}:\n" + "\n".join(bad))
-    print("  PASS: llvm-objdump verified ZERO conditional branches in straight-line subtle ops")
+    print("  PASS: llvm-objdump verified branchless subtle ops (zero secret/overflow branches)")
 
     div_re = re.compile(r"\b(div|idiv)[blqw]?\b")
     for sym in ("rcore_crypto::mlkem::Poly", "rcore_crypto::mldsa::Poly"):
@@ -1405,7 +1412,12 @@ def _gate5_zeroize(oracle_bin: Path) -> None:
     objdump = _resolve_llvm_objdump()
     insns = _disassemble_symbol(objdump, oracle_bin, "rcore_audit_zeroize_64")
     _expect(bool(insns), "rcore_audit_zeroize_64 not found in binary")
-    stores = [ln for ln in insns if "mov" in ln and ("$0x0" in ln or "(%r" in ln or "xmm" in ln)]
+    stores = [
+        ln
+        for ln in insns
+        if "stos" in ln
+        or ("mov" in ln and ("$0x0" in ln or "xmm" in ln or "ymm" in ln or "zmm" in ln))
+    ]
     _expect(bool(stores), "zeroize_bytes stores appear eliminated by DSE:\n" + "\n".join(insns))
     print(f"  PASS: volatile zeroize ok + {len(stores)} preserved store instructions verified")
 

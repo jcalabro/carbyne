@@ -427,9 +427,107 @@ unsafe fn __rcore_isa_aesni_encrypt_block<const NR_PLUS_1: usize>(
     out
 }
 
+/// Hardware `x86_64` VAES + AVX2 16-block (`256`-byte) pipelined CTR-32 encryption kernel.
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "vaes,avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    clippy::cast_ptr_alignment,
+    clippy::cast_possible_wrap
+)]
+unsafe fn __rcore_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
+    rks: &[[u8; 16]; NR_PLUS_1],
+    iv_prefix: [u8; 12],
+    counter: &mut u32,
+    buf: &mut [u8],
+) {
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi32, _mm256_aesenc_epi128,
+        _mm256_aesenclast_epi128, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+        _mm256_set_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256,
+        _mm256_xor_si256,
+    };
+    const {
+        assert!(NR_PLUS_1 >= 2);
+    }
+
+    let mut rk_vec = [_mm256_setzero_si256(); NR_PLUS_1];
+    for (dst, rk) in rk_vec.iter_mut().zip(rks.iter()) {
+        // SAFETY: `rk` is 16 bytes.
+        let k128 = unsafe { _mm_loadu_si128(rk.as_ptr().cast::<__m128i>()) };
+        *dst = _mm256_broadcastsi128_si256(k128);
+    }
+
+    let mut base_le_ctr = [0u8; 16];
+    base_le_ctr[..12].copy_from_slice(&iv_prefix);
+    // SAFETY: `base_le_ctr` is 16 bytes.
+    let prefix256 = _mm256_broadcastsi128_si256(unsafe {
+        _mm_loadu_si128(base_le_ctr.as_ptr().cast::<__m128i>())
+    });
+    let bswap_ctr = _mm256_set_epi32(
+        0x0c0d_0e0f,
+        0x0b0a_0908,
+        0x0706_0504,
+        0x0302_0100,
+        0x0c0d_0e0f,
+        0x0b0a_0908,
+        0x0706_0504,
+        0x0302_0100,
+    );
+
+    let (chunks16, rem) = buf.as_chunks_mut::<256>();
+    for chunk16 in chunks16 {
+        let c = *counter;
+        *counter = c.wrapping_add(16);
+
+        let mut b = [_mm256_setzero_si256(); 8];
+        for (i, slot) in b.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let c0 = c.wrapping_add((2 * i) as u32) as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let c1 = c.wrapping_add((2 * i + 1) as u32) as i32;
+            let addend = _mm256_set_epi32(c1, 0, 0, 0, c0, 0, 0, 0);
+            let v = _mm256_shuffle_epi8(_mm256_add_epi32(prefix256, addend), bswap_ctr);
+            *slot = _mm256_xor_si256(v, rk_vec[0]);
+        }
+
+        for &k in &rk_vec[1..(NR_PLUS_1 - 1)] {
+            b[0] = _mm256_aesenc_epi128(b[0], k);
+            b[1] = _mm256_aesenc_epi128(b[1], k);
+            b[2] = _mm256_aesenc_epi128(b[2], k);
+            b[3] = _mm256_aesenc_epi128(b[3], k);
+            b[4] = _mm256_aesenc_epi128(b[4], k);
+            b[5] = _mm256_aesenc_epi128(b[5], k);
+            b[6] = _mm256_aesenc_epi128(b[6], k);
+            b[7] = _mm256_aesenc_epi128(b[7], k);
+        }
+        let kl = rk_vec[NR_PLUS_1 - 1];
+        for (i, bi) in b.iter_mut().enumerate() {
+            *bi = _mm256_aesenclast_epi128(*bi, kl);
+            // SAFETY: `i * 32 + 32 <= 256`.
+            let ptr = unsafe { chunk16.as_mut_ptr().add(i * 32) }.cast::<__m256i>();
+            // SAFETY: `ptr` points to 32 bytes inside `chunk16`.
+            let pt = unsafe { _mm256_loadu_si256(ptr) };
+            let ct = _mm256_xor_si256(pt, *bi);
+            // SAFETY: `ptr` points to 32 writable bytes inside `chunk16`.
+            unsafe { _mm256_storeu_si256(ptr, ct) };
+        }
+    }
+
+    if !rem.is_empty() {
+        // SAFETY: VAES implies AES-NI.
+        unsafe {
+            __rcore_isa_aesni_ctr32_xor(rks, iv_prefix, counter, rem);
+        }
+    }
+}
+
 /// Hardware `x86_64` AES-NI 8-way pipelined CTR-32 encryption kernel (`inc32` big-endian counter).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
-#[target_feature(enable = "aes,sse4.1")]
+#[target_feature(enable = "aes")]
 #[unsafe(link_section = ".rcore_isa")]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing, clippy::cast_ptr_alignment)]
@@ -443,6 +541,9 @@ unsafe fn __rcore_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
         __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_loadu_si128, _mm_storeu_si128,
         _mm_xor_si128,
     };
+    const {
+        assert!(NR_PLUS_1 >= 2);
+    }
 
     let mut rk_vec = [core::arch::x86_64::_mm_setzero_si128(); NR_PLUS_1];
     for (dst, rk) in rk_vec.iter_mut().zip(rks.iter()) {
@@ -535,6 +636,7 @@ unsafe fn __rcore_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
         }
         ks.zeroize();
     }
+    ctr_block.zeroize();
 }
 
 /// Hardware `aarch64` `ARMv8` AES single-block encryption.
@@ -548,6 +650,9 @@ unsafe fn __rcore_isa_arm_aes_encrypt_block<const NR_PLUS_1: usize>(
     block: [u8; 16],
 ) -> [u8; 16] {
     use core::arch::aarch64::{vaeseq_u8, vaesmcq_u8, veorq_u8, vld1q_u8, vst1q_u8};
+    const {
+        assert!(NR_PLUS_1 >= 2);
+    }
 
     // SAFETY: `block` is 16 bytes.
     let mut st = unsafe { vld1q_u8(block.as_ptr()) };
@@ -567,6 +672,110 @@ unsafe fn __rcore_isa_arm_aes_encrypt_block<const NR_PLUS_1: usize>(
     // SAFETY: `out` is 16 writable bytes.
     unsafe { vst1q_u8(out.as_mut_ptr(), st) };
     out
+}
+
+/// Hardware `aarch64` `ARMv8` AES 8-way pipelined CTR-32 encryption kernel.
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "aes")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::indexing_slicing)]
+unsafe fn __rcore_isa_arm_aes_ctr32_xor<const NR_PLUS_1: usize>(
+    rks: &[[u8; 16]; NR_PLUS_1],
+    iv_prefix: [u8; 12],
+    counter: &mut u32,
+    buf: &mut [u8],
+) {
+    use core::arch::aarch64::{vaeseq_u8, vaesmcq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vst1q_u8};
+    const {
+        assert!(NR_PLUS_1 >= 2);
+    }
+
+    let mut rk_vec = [vdupq_n_u8(0); NR_PLUS_1];
+    for (dst, rk) in rk_vec.iter_mut().zip(rks.iter()) {
+        // SAFETY: `rk` is 16 bytes.
+        *dst = unsafe { vld1q_u8(rk.as_ptr()) };
+    }
+
+    let mut ctr_block = [0u8; 16];
+    ctr_block[..12].copy_from_slice(&iv_prefix);
+
+    let (chunks8, rem) = buf.as_chunks_mut::<128>();
+    for chunk8 in chunks8 {
+        let c = *counter;
+        *counter = c.wrapping_add(8);
+
+        let mut b = [vdupq_n_u8(0); 8];
+        for (i, slot) in b.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let ci = c.wrapping_add(i as u32);
+            ctr_block[12..16].copy_from_slice(&ci.to_be_bytes());
+            // SAFETY: `ctr_block` is 16 bytes.
+            *slot = unsafe { vld1q_u8(ctr_block.as_ptr()) };
+        }
+
+        for &k in &rk_vec[..(NR_PLUS_1 - 2)] {
+            b[0] = vaesmcq_u8(vaeseq_u8(b[0], k));
+            b[1] = vaesmcq_u8(vaeseq_u8(b[1], k));
+            b[2] = vaesmcq_u8(vaeseq_u8(b[2], k));
+            b[3] = vaesmcq_u8(vaeseq_u8(b[3], k));
+            b[4] = vaesmcq_u8(vaeseq_u8(b[4], k));
+            b[5] = vaesmcq_u8(vaeseq_u8(b[5], k));
+            b[6] = vaesmcq_u8(vaeseq_u8(b[6], k));
+            b[7] = vaesmcq_u8(vaeseq_u8(b[7], k));
+        }
+        let kp = rk_vec[NR_PLUS_1 - 2];
+        let kl = rk_vec[NR_PLUS_1 - 1];
+        for (i, bi) in b.iter_mut().enumerate() {
+            let ks = veorq_u8(vaeseq_u8(*bi, kp), kl);
+            // SAFETY: `i * 16 + 16 <= 128`.
+            let ptr = unsafe { chunk8.as_mut_ptr().add(i * 16) };
+            // SAFETY: `ptr` points to 16 bytes inside `chunk8`.
+            let pt = unsafe { vld1q_u8(ptr) };
+            let ct = veorq_u8(pt, ks);
+            // SAFETY: `ptr` points to 16 writable bytes inside `chunk8`.
+            unsafe { vst1q_u8(ptr, ct) };
+        }
+    }
+
+    let (blocks, tail) = rem.as_chunks_mut::<16>();
+    for block in blocks {
+        let c = *counter;
+        *counter = c.wrapping_add(1);
+        ctr_block[12..16].copy_from_slice(&c.to_be_bytes());
+        // SAFETY: `ctr_block` is 16 bytes.
+        let mut st = unsafe { vld1q_u8(ctr_block.as_ptr()) };
+        for &k in &rk_vec[..(NR_PLUS_1 - 2)] {
+            st = vaesmcq_u8(vaeseq_u8(st, k));
+        }
+        st = veorq_u8(vaeseq_u8(st, rk_vec[NR_PLUS_1 - 2]), rk_vec[NR_PLUS_1 - 1]);
+        let ptr = block.as_mut_ptr();
+        // SAFETY: `block` is 16 bytes.
+        let pt = unsafe { vld1q_u8(ptr) };
+        let ct = veorq_u8(pt, st);
+        // SAFETY: `block` is 16 writable bytes.
+        unsafe { vst1q_u8(ptr, ct) };
+    }
+
+    if !tail.is_empty() {
+        let c = *counter;
+        *counter = c.wrapping_add(1);
+        ctr_block[12..16].copy_from_slice(&c.to_be_bytes());
+        // SAFETY: `ctr_block` is 16 bytes.
+        let mut st = unsafe { vld1q_u8(ctr_block.as_ptr()) };
+        for &k in &rk_vec[..(NR_PLUS_1 - 2)] {
+            st = vaesmcq_u8(vaeseq_u8(st, k));
+        }
+        st = veorq_u8(vaeseq_u8(st, rk_vec[NR_PLUS_1 - 2]), rk_vec[NR_PLUS_1 - 1]);
+        let mut ks = [0u8; 16];
+        // SAFETY: `ks` is 16 writable bytes.
+        unsafe { vst1q_u8(ks.as_mut_ptr(), st) };
+        for (d, &s) in tail.iter_mut().zip(ks.iter()) {
+            *d ^= s;
+        }
+        ks.zeroize();
+    }
+    ctr_block.zeroize();
 }
 
 /// Expanded AES-256 key schedule (both byte round keys for hardware AES and bitsliced round keys
@@ -645,25 +854,78 @@ impl Aes256 {
             #[allow(unsafe_code)]
             return unsafe { __rcore_isa_arm_aes_encrypt_block(&self.rks, block) };
         }
-        encrypt_4blocks_portable(&self.rks_bs, &[block, [0; 16], [0; 16], [0; 16]])[0]
+        let mut out4 = encrypt_4blocks_portable(&self.rks_bs, &[block, [0; 16], [0; 16], [0; 16]]);
+        let res = out4[0];
+        out4.zeroize();
+        res
+    }
+
+    /// Encrypts a batch of 16-byte blocks in-place.
+    pub fn encrypt_blocks_in_place(&self, blocks: &mut [[u8; 16]]) {
+        if has_hw_aes(self.features) {
+            for blk in blocks {
+                *blk = self.encrypt_block(*blk);
+            }
+            return;
+        }
+        let (quads, rem) = blocks.as_chunks_mut::<4>();
+        for quad in quads {
+            *quad = encrypt_4blocks_portable(&self.rks_bs, quad);
+        }
+        if !rem.is_empty() {
+            let mut pad = [[0u8; 16]; 4];
+            for (dst, src) in pad.iter_mut().zip(rem.iter()) {
+                *dst = *src;
+            }
+            let mut enc = encrypt_4blocks_portable(&self.rks_bs, &pad);
+            pad.zeroize();
+            for (dst, src) in rem.iter_mut().zip(enc.iter()) {
+                *dst = *src;
+            }
+            enc.zeroize();
+        }
     }
 
     /// Encrypts `buf` in-place in AES-256-CTR32 mode (`inc32` big-endian counter in bytes 12..16).
+    ///
+    /// Aborts via `invariant!` if `buf.len() > 2^36` bytes (`> 2^32` blocks in a single call).
     #[allow(unused_mut)]
     pub fn ctr32_xor_in_place(&self, iv_prefix: [u8; 12], mut counter: u32, buf: &mut [u8]) {
+        rcore_sys::invariant!((buf.len() as u64) <= (1u64 << 36));
         if buf.is_empty() {
             return;
         }
 
         #[cfg(all(not(miri), target_arch = "x86_64"))]
-        if self
-            .features
-            .contains(CpuFeatures::X86_AES.union(CpuFeatures::X86_SSE4_1))
+        if buf.len() >= 256
+            && self
+                .features
+                .contains(CpuFeatures::X86_VAES.union(CpuFeatures::X86_AVX2))
         {
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
             #[allow(unsafe_code)]
             unsafe {
+                __rcore_isa_vaes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
+            }
+            return;
+        }
+
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        if self.features.contains(CpuFeatures::X86_AES) {
+            // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
+            #[allow(unsafe_code)]
+            unsafe {
                 __rcore_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
+            }
+            return;
+        }
+
+        #[cfg(all(not(miri), target_arch = "aarch64"))]
+        if self.features.contains(CpuFeatures::ARM_AES) {
+            // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_arm_aes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
             return;
         }
@@ -746,25 +1008,78 @@ impl Aes128 {
             #[allow(unsafe_code)]
             return unsafe { __rcore_isa_arm_aes_encrypt_block(&self.rks, block) };
         }
-        encrypt_4blocks_portable(&self.rks_bs, &[block, [0; 16], [0; 16], [0; 16]])[0]
+        let mut out4 = encrypt_4blocks_portable(&self.rks_bs, &[block, [0; 16], [0; 16], [0; 16]]);
+        let res = out4[0];
+        out4.zeroize();
+        res
+    }
+
+    /// Encrypts a batch of 16-byte blocks in-place.
+    pub fn encrypt_blocks_in_place(&self, blocks: &mut [[u8; 16]]) {
+        if has_hw_aes(self.features) {
+            for blk in blocks {
+                *blk = self.encrypt_block(*blk);
+            }
+            return;
+        }
+        let (quads, rem) = blocks.as_chunks_mut::<4>();
+        for quad in quads {
+            *quad = encrypt_4blocks_portable(&self.rks_bs, quad);
+        }
+        if !rem.is_empty() {
+            let mut pad = [[0u8; 16]; 4];
+            for (dst, src) in pad.iter_mut().zip(rem.iter()) {
+                *dst = *src;
+            }
+            let mut enc = encrypt_4blocks_portable(&self.rks_bs, &pad);
+            pad.zeroize();
+            for (dst, src) in rem.iter_mut().zip(enc.iter()) {
+                *dst = *src;
+            }
+            enc.zeroize();
+        }
     }
 
     /// Encrypts `buf` in-place in AES-128-CTR32 mode.
+    ///
+    /// Aborts via `invariant!` if `buf.len() > 2^36` bytes (`> 2^32` blocks in a single call).
     #[allow(unused_mut)]
     pub fn ctr32_xor_in_place(&self, iv_prefix: [u8; 12], mut counter: u32, buf: &mut [u8]) {
+        rcore_sys::invariant!((buf.len() as u64) <= (1u64 << 36));
         if buf.is_empty() {
             return;
         }
 
         #[cfg(all(not(miri), target_arch = "x86_64"))]
-        if self
-            .features
-            .contains(CpuFeatures::X86_AES.union(CpuFeatures::X86_SSE4_1))
+        if buf.len() >= 256
+            && self
+                .features
+                .contains(CpuFeatures::X86_VAES.union(CpuFeatures::X86_AVX2))
         {
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
             #[allow(unsafe_code)]
             unsafe {
+                __rcore_isa_vaes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
+            }
+            return;
+        }
+
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        if self.features.contains(CpuFeatures::X86_AES) {
+            // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
+            #[allow(unsafe_code)]
+            unsafe {
                 __rcore_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
+            }
+            return;
+        }
+
+        #[cfg(all(not(miri), target_arch = "aarch64"))]
+        if self.features.contains(CpuFeatures::ARM_AES) {
+            // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_arm_aes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
             return;
         }

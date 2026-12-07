@@ -12,7 +12,7 @@ use rcore_math::U256;
 
 use crate::asn1::{DerError, DerReader};
 use crate::sha2::{sha256, sha384};
-use crate::subtle::{Choice, ConditionallySelectable, ct_eq_fixed};
+use crate::subtle::{Choice, ConditionallySelectable};
 
 /// Prime modulus `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`.
 const P_MOD: [u64; 4] = [
@@ -93,6 +93,8 @@ impl fmt::Display for EcdsaP256Error {
         }
     }
 }
+
+impl core::error::Error for EcdsaP256Error {}
 
 // =============================================================================
 // Generic 256-bit Montgomery Arithmetic (`GF(p)` and `GF(n)`)
@@ -197,13 +199,17 @@ impl Fp {
     const B: Self = Self(P_B_MONT);
 
     #[inline]
-    const fn from_be_bytes(bytes: &[u8; 32]) -> Option<Self> {
-        let u = U256::from_be_bytes(*bytes);
+    const fn from_u256(u: U256) -> Option<Self> {
         let (_, borrow) = u.overflowing_sub(U256(P_MOD));
         if !borrow {
             return None; // u >= p
         }
         Some(Self(mont_mul(u.0, P_R2, P_MOD, P_INV64)))
+    }
+
+    #[inline]
+    const fn from_be_bytes(bytes: &[u8; 32]) -> Option<Self> {
+        Self::from_u256(U256::from_be_bytes(*bytes))
     }
 
     #[inline]
@@ -235,18 +241,6 @@ impl Fp {
     #[inline]
     const fn square(self) -> Self {
         self.mul(self)
-    }
-
-    /// `self^(p - 2) mod p`.
-    #[inline]
-    const fn invert(self) -> Self {
-        const P_MINUS_2: [u64; 4] = [
-            0xffff_ffff_ffff_fffd,
-            0x0000_0000_ffff_ffff,
-            0x0000_0000_0000_0000,
-            0xffff_ffff_0000_0001,
-        ];
-        Self(mont_pow(self.0, P_MINUS_2, P_R, P_MOD, P_INV64))
     }
 
     /// Square root in `GF(p)`: since `p == 3 (mod 4)`, `sqrt(a) = a^((p + 1) / 4)`.
@@ -317,7 +311,7 @@ impl Fn256 {
 }
 
 // =============================================================================
-// Complete Projective P-256 Point Arithmetic (Renes-Costello-Batina 2015 Alg. 4)
+// Complete Projective P-256 Point Arithmetic (Renes-Costello-Batina 2015 Alg. 4 & 6)
 // =============================================================================
 
 #[derive(Clone, Copy)]
@@ -402,25 +396,92 @@ impl ProjectivePoint {
         }
     }
 
-    #[inline]
+    /// Complete prime-order doubling for `a = -3` (Renes-Costello-Batina 2015 Alg. 6, valid for
+    /// ALL points including `IDENTITY`).
+    #[allow(clippy::many_single_char_names)]
     const fn double(&self) -> Self {
-        self.add(self)
+        let t0 = self.x.square();
+        let t1 = self.y.square();
+        let t2 = self.z.square();
+
+        let xy = self.x.mul(self.y);
+        let t3 = xy.add(xy);
+        let xz = self.x.mul(self.z);
+        let xz2 = xz.add(xz);
+
+        let b_t2 = Fp::B.mul(t2);
+        let m = xz2.sub(b_t2);
+        let m3 = m.add(m).add(m);
+        let z3_a = t1.sub(m3);
+        let x3_a = t1.add(m3);
+
+        let b_xz2 = Fp::B.mul(xz2);
+        let t2_3 = t2.add(t2).add(t2);
+        let y3_tmp = b_xz2.sub(t2_3).sub(t0);
+        let y3_b = y3_tmp.add(y3_tmp).add(y3_tmp);
+
+        let t0_3 = t0.add(t0).add(t0);
+        let t0_b = t0_3.sub(t2_3);
+
+        let yz = self.y.mul(self.z);
+        let t4 = yz.add(yz);
+
+        let x_out = t3.mul(x3_a).sub(t4.mul(y3_b));
+        let y_out = x3_a.mul(z3_a).add(t0_b.mul(y3_b));
+        let yt4 = t1.mul(t4);
+        let z2 = yt4.add(yt4);
+        let z_out = z2.add(z2);
+
+        Self {
+            x: x_out,
+            y: y_out,
+            z: z_out,
+        }
     }
 
-    /// Simultaneous Shamir scalar multiplication `u1 * G + u2 * Q` (public inputs during verify).
+    /// Simultaneous 2-bit Shamir scalar multiplication `u1 * G + u2 * Q` (public inputs during verify).
     fn double_scalar_mul(u1: U256, u2: U256, q: &Self) -> Self {
-        let g = Self::GENERATOR;
-        let gq = g.add(q);
+        let g1 = Self::GENERATOR;
+        let g2 = g1.double();
+        let g3 = g2.add(&g1);
+        let q1 = *q;
+        let q2 = q1.double();
+        let q3 = q2.add(&q1);
+        let table = [
+            Self::IDENTITY,
+            q1,
+            q2,
+            q3,
+            g1,
+            g1.add(&q1),
+            g1.add(&q2),
+            g1.add(&q3),
+            g2,
+            g2.add(&q1),
+            g2.add(&q2),
+            g2.add(&q3),
+            g3,
+            g3.add(&q1),
+            g3.add(&q2),
+            g3.add(&q3),
+        ];
+
         let mut acc = Self::IDENTITY;
-        for bit_idx in (0..256u32).rev() {
-            acc = acc.double();
-            let b1 = u1.bit(bit_idx);
-            let b2 = u2.bit(bit_idx);
-            match (b1, b2) {
-                (true, false) => acc = acc.add(&g),
-                (false, true) => acc = acc.add(q),
-                (true, true) => acc = acc.add(&gq),
-                (false, false) => {}
+        let mut started = false;
+        let mut bit_idx = 256u32;
+        while bit_idx > 0 {
+            bit_idx -= 2;
+            if started {
+                acc = acc.double().double();
+            }
+            let w1 = (usize::from(u1.bit(bit_idx + 1)) << 1) | usize::from(u1.bit(bit_idx));
+            let w2 = (usize::from(u2.bit(bit_idx + 1)) << 1) | usize::from(u2.bit(bit_idx));
+            let idx = (w1 << 2) | w2;
+            if idx != 0
+                && let Some(entry) = table.get(idx)
+            {
+                acc = if started { acc.add(entry) } else { *entry };
+                started = true;
             }
         }
         acc
@@ -441,6 +502,8 @@ impl fmt::Debug for EcdsaP256VerifyingKey {
 }
 
 impl EcdsaP256VerifyingKey {
+    /// IANA TLS 1.3 `NamedGroup` codepoint for `secp256r1` (RFC 8446).
+    pub const TLS_NAMED_GROUP: u16 = 0x0017;
     /// IANA TLS 1.3 `SignatureScheme` codepoint for `ecdsa_secp256r1_sha256` (RFC 8446).
     pub const TLS_SIGNATURE_SCHEME: u16 = 0x0403;
 
@@ -467,6 +530,9 @@ impl EcdsaP256VerifyingKey {
                 let x = Fp::from_be_bytes(&xb).ok_or(EcdsaP256Error::InvalidPublicKey)?;
                 let rhs = curve_rhs(x);
                 let mut y = rhs.sqrt().ok_or(EcdsaP256Error::InvalidPublicKey)?;
+                if y == Fp::ZERO && want_odd {
+                    return Err(EcdsaP256Error::InvalidPublicKey);
+                }
                 let y_odd = (y.to_be_bytes()[31] & 1) != 0;
                 if y_odd != want_odd {
                     y = y.neg();
@@ -544,11 +610,15 @@ impl EcdsaP256VerifyingKey {
             return Err(EcdsaP256Error::VerificationFailed);
         }
 
-        let x_aff = pt.x.mul(pt.z.invert());
-        let x_u256 = U256::from_be_bytes(x_aff.to_be_bytes());
-        let v = Fn256::from_u256_reduced(x_u256).to_u256().to_be_bytes();
-        let ok = ct_eq_fixed(&v, &r_bytes);
-        if ok.to_bool() {
+        // Inversion-free projective verification `(pt.x / pt.z mod p) mod n == r` (`n < p < 2*n`).
+        let r_fp = Fp::from_u256(r_u256).ok_or(EcdsaP256Error::VerificationFailed)?;
+        let mut ok = pt.x == r_fp.mul(pt.z);
+        let (r_plus_n, carry) = r_u256.overflowing_add(U256(N_MOD));
+        if !carry && let Some(rn_fp) = Fp::from_u256(r_plus_n) {
+            ok |= pt.x == rn_fp.mul(pt.z);
+        }
+
+        if ok {
             Ok(())
         } else {
             Err(EcdsaP256Error::VerificationFailed)

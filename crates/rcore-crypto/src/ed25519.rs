@@ -8,12 +8,13 @@
 //! and small-order keys/signatures to prevent signature malleability.
 
 use core::fmt;
+use core::hash::{Hash, Hasher};
 
 use rcore_rand::RngCore;
 
 use crate::curve25519::{EdwardsPoint, scalar_is_canonical, scalar_mul_add, scalar_reduce_wide};
 use crate::secret::{SecretBytes, Zeroize};
-use crate::sha2::Sha512;
+use crate::sha2::{Digest, Sha512};
 
 /// Error returned when Ed25519 key decoding or signature verification fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +36,8 @@ impl fmt::Display for Ed25519Error {
         f.write_str(msg)
     }
 }
+
+impl core::error::Error for Ed25519Error {}
 
 /// 64-byte RFC 8032 Ed25519 signature (`R || S`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,12 +87,20 @@ impl fmt::Debug for Ed25519VerifyingKey {
 }
 
 impl PartialEq for Ed25519VerifyingKey {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.bytes == other.bytes
     }
 }
 
 impl Eq for Ed25519VerifyingKey {}
+
+impl Hash for Ed25519VerifyingKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
 
 impl Ed25519VerifyingKey {
     /// IANA TLS 1.3 `SignatureScheme` codepoint for `ed25519` (RFC 8446).
@@ -203,6 +214,13 @@ impl Zeroize for Ed25519SigningKey {
     }
 }
 
+impl Drop for Ed25519SigningKey {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl Ed25519SigningKey {
     pub const LEN: usize = 32;
 
@@ -221,35 +239,37 @@ impl Ed25519SigningKey {
     pub fn from_bytes(seed: &[u8; 32]) -> Self {
         let mut h = Sha512::new();
         h.update(seed);
-        let mut digest = h.finalize();
+        let mut digest = Digest::finalize_in_place(&mut h);
+        h.zeroize();
 
-        let mut scalar = [0u8; 32];
-        let mut prefix = [0u8; 32];
-        scalar.copy_from_slice(&digest[..32]);
-        prefix.copy_from_slice(&digest[32..64]);
+        let mut scalar = SecretBytes::<32>::zeroed();
+        let mut prefix = SecretBytes::<32>::zeroed();
+        scalar.expose_secret_mut().copy_from_slice(&digest[..32]);
+        prefix.expose_secret_mut().copy_from_slice(&digest[32..64]);
         digest.zeroize();
 
         // RFC 8032 §5.1.5 clamping.
-        scalar[0] &= 0xF8;
-        scalar[31] &= 0x3F;
-        scalar[31] |= 0x40;
+        let sc = scalar.expose_secret_mut();
+        sc[0] &= 0xF8;
+        sc[31] &= 0x3F;
+        sc[31] |= 0x40;
 
-        let pub_point = EdwardsPoint::scalar_mul_base(&scalar);
+        let pub_point = EdwardsPoint::scalar_mul_base(scalar.expose_secret());
         let pub_bytes = pub_point.compress();
         let public = Ed25519VerifyingKey {
             bytes: pub_bytes,
             point: pub_point,
         };
 
-        let sk = Self {
-            seed: SecretBytes::new(*seed),
-            scalar: SecretBytes::new(scalar),
-            prefix: SecretBytes::new(prefix),
+        let mut seed_secret = SecretBytes::<32>::zeroed();
+        *seed_secret.expose_secret_mut() = *seed;
+
+        Self {
+            seed: seed_secret,
+            scalar,
+            prefix,
             public,
-        };
-        scalar.zeroize();
-        prefix.zeroize();
-        sk
+        }
     }
 
     /// Returns the corresponding [`Ed25519VerifyingKey`].
@@ -273,12 +293,14 @@ impl Ed25519SigningKey {
         let mut h_r = Sha512::new();
         h_r.update(self.prefix.expose_secret());
         h_r.update(message);
-        let mut r_wide = h_r.finalize();
+        let mut r_wide = Digest::finalize_in_place(&mut h_r);
+        h_r.zeroize();
         let mut r = scalar_reduce_wide(&r_wide);
         r_wide.zeroize();
 
-        let r_point = EdwardsPoint::scalar_mul_base(&r);
+        let mut r_point = EdwardsPoint::scalar_mul_base(&r);
         let r_bytes = r_point.compress();
+        r_point.zeroize();
 
         // k = SHA-512(R || A || message) mod L
         let mut h_k = Sha512::new();

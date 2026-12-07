@@ -14,13 +14,15 @@ use rcore_bytes::ByteBuf;
 use rcore_sys::CpuFeatures;
 
 use crate::aes::{Aes128, Aes256};
-use crate::chacha20poly1305::AeadError;
+pub use crate::chacha20poly1305::AeadError;
 use crate::ghash::Ghash;
 use crate::secret::Zeroize;
 use crate::subtle::ct_eq_fixed;
 
 /// NIST SP 800-38D §5.2.1.1 maximum plaintext length: `(2^39 - 256) / 8 = 2^36 - 32` bytes.
 const MAX_GCM_PLAINTEXT: u64 = (1u64 << 36) - 32;
+/// NIST SP 800-38D §5.2.1.1 maximum AAD or IV length: `(2^64 - 1) / 8 = 2^61 - 1` bytes.
+const MAX_GCM_AAD_OR_IV: u64 = (1u64 << 61) - 1;
 
 /// NIST SP 800-38D AES-256-GCM AEAD (256-bit key, 96-bit standard nonce, 128-bit tag).
 pub struct Aes256Gcm {
@@ -42,6 +44,13 @@ impl Zeroize for Aes256Gcm {
     }
 }
 
+impl Drop for Aes256Gcm {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl Aes256Gcm {
     pub const KEY_LEN: usize = 32;
     pub const NONCE_LEN: usize = 12;
@@ -60,7 +69,7 @@ impl Aes256Gcm {
         let features = features.intersection(CpuFeatures::cached());
         let cipher = Aes256::with_features(key, features);
         let mut h = cipher.encrypt_block([0u8; 16]);
-        let ghash_proto = Ghash::new(&h, features);
+        let ghash_proto = Ghash::with_features(&h, features);
         h.zeroize();
         Self {
             cipher,
@@ -89,25 +98,28 @@ impl Aes256Gcm {
         self.decrypt_in_place_detached_var_nonce(nonce, aad, buffer, tag)
     }
 
-    /// Encrypts `buffer` in-place with any valid non-empty nonce (`nonce.len() >= 1`).
+    /// Encrypts `buffer` in-place with any valid non-empty nonce (`1 <= nonce.len() <= 2^61 - 1`).
     pub fn encrypt_in_place_detached_var_nonce(
         &self,
         nonce: &[u8],
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<[u8; 16], AeadError> {
-        if nonce.is_empty() {
+        if nonce.is_empty() || (nonce.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::InvalidNonceLength);
         }
-        if (buffer.len() as u64) > MAX_GCM_PLAINTEXT {
+        if (buffer.len() as u64) > MAX_GCM_PLAINTEXT || (aad.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::MessageTooLong);
         }
-        let j0 = compute_j0(&self.ghash_proto, nonce);
-        let (iv_prefix, j0_ctr) = split_j0(&j0);
+        let mut j0 = compute_j0(&self.ghash_proto, nonce);
+        let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
+        j0.zeroize();
 
         self.cipher
             .ctr32_xor_in_place(iv_prefix, j0_ctr.wrapping_add(1), buffer);
+        iv_prefix.zeroize();
+        j0_ctr.zeroize();
 
         let tag = compute_gcm_tag(&self.ghash_proto, aad, buffer, &tag_mask);
         tag_mask.zeroize();
@@ -122,26 +134,31 @@ impl Aes256Gcm {
         buffer: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), AeadError> {
-        if nonce.is_empty() {
+        if nonce.is_empty() || (nonce.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::InvalidNonceLength);
         }
-        if (buffer.len() as u64) > MAX_GCM_PLAINTEXT {
+        if (buffer.len() as u64) > MAX_GCM_PLAINTEXT || (aad.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::MessageTooLong);
         }
-        let j0 = compute_j0(&self.ghash_proto, nonce);
-        let (iv_prefix, j0_ctr) = split_j0(&j0);
+        let mut j0 = compute_j0(&self.ghash_proto, nonce);
+        let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
+        j0.zeroize();
 
         let mut expected = compute_gcm_tag(&self.ghash_proto, aad, buffer, &tag_mask);
         tag_mask.zeroize();
         let ok = ct_eq_fixed(&expected, tag).to_bool();
         expected.zeroize();
         if !ok {
+            iv_prefix.zeroize();
+            j0_ctr.zeroize();
             return Err(AeadError::AuthenticationFailed);
         }
 
         self.cipher
             .ctr32_xor_in_place(iv_prefix, j0_ctr.wrapping_add(1), buffer);
+        iv_prefix.zeroize();
+        j0_ctr.zeroize();
         Ok(())
     }
 
@@ -152,10 +169,20 @@ impl Aes256Gcm {
         aad: &[u8],
         buf: &mut ByteBuf<'_>,
     ) -> Result<(), AeadError> {
+        self.encrypt_in_place_var_nonce(nonce, aad, buf)
+    }
+
+    /// Encrypts `buf` in-place with a variable-length nonce and appends the 16-byte tag.
+    pub fn encrypt_in_place_var_nonce(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut ByteBuf<'_>,
+    ) -> Result<(), AeadError> {
         if buf.remaining() < Self::TAG_LEN {
             return Err(AeadError::BufferTooSmall);
         }
-        let tag = self.encrypt_in_place_detached(nonce, aad, buf.as_mut_bytes())?;
+        let tag = self.encrypt_in_place_detached_var_nonce(nonce, aad, buf.as_mut_bytes())?;
         let _ = buf.put_slice(&tag).map_err(|_| AeadError::BufferTooSmall)?;
         Ok(())
     }
@@ -164,6 +191,16 @@ impl Aes256Gcm {
     pub fn decrypt_in_place(
         &self,
         nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut ByteBuf<'_>,
+    ) -> Result<(), AeadError> {
+        self.decrypt_in_place_var_nonce(nonce, aad, buf)
+    }
+
+    /// Verifies and strips the trailing 16-byte tag with a variable-length nonce.
+    pub fn decrypt_in_place_var_nonce(
+        &self,
+        nonce: &[u8],
         aad: &[u8],
         buf: &mut ByteBuf<'_>,
     ) -> Result<(), AeadError> {
@@ -180,7 +217,7 @@ impl Aes256Gcm {
             .as_mut_bytes()
             .get_mut(..ct_len)
             .ok_or(AeadError::CiphertextTooShort)?;
-        self.decrypt_in_place_detached(nonce, aad, ct_slice, &tag)?;
+        self.decrypt_in_place_detached_var_nonce(nonce, aad, ct_slice, &tag)?;
         buf.truncate(ct_len);
         Ok(())
     }
@@ -209,6 +246,13 @@ impl Zeroize for Aes128Gcm {
     }
 }
 
+impl Drop for Aes128Gcm {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl Aes128Gcm {
     pub const KEY_LEN: usize = 16;
     pub const NONCE_LEN: usize = 12;
@@ -225,7 +269,7 @@ impl Aes128Gcm {
         let features = features.intersection(CpuFeatures::cached());
         let cipher = Aes128::with_features(key, features);
         let mut h = cipher.encrypt_block([0u8; 16]);
-        let ghash_proto = Ghash::new(&h, features);
+        let ghash_proto = Ghash::with_features(&h, features);
         h.zeroize();
         Self {
             cipher,
@@ -258,18 +302,21 @@ impl Aes128Gcm {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<[u8; 16], AeadError> {
-        if nonce.is_empty() {
+        if nonce.is_empty() || (nonce.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::InvalidNonceLength);
         }
-        if (buffer.len() as u64) > MAX_GCM_PLAINTEXT {
+        if (buffer.len() as u64) > MAX_GCM_PLAINTEXT || (aad.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::MessageTooLong);
         }
-        let j0 = compute_j0(&self.ghash_proto, nonce);
-        let (iv_prefix, j0_ctr) = split_j0(&j0);
+        let mut j0 = compute_j0(&self.ghash_proto, nonce);
+        let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
+        j0.zeroize();
 
         self.cipher
             .ctr32_xor_in_place(iv_prefix, j0_ctr.wrapping_add(1), buffer);
+        iv_prefix.zeroize();
+        j0_ctr.zeroize();
 
         let tag = compute_gcm_tag(&self.ghash_proto, aad, buffer, &tag_mask);
         tag_mask.zeroize();
@@ -283,26 +330,31 @@ impl Aes128Gcm {
         buffer: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), AeadError> {
-        if nonce.is_empty() {
+        if nonce.is_empty() || (nonce.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::InvalidNonceLength);
         }
-        if (buffer.len() as u64) > MAX_GCM_PLAINTEXT {
+        if (buffer.len() as u64) > MAX_GCM_PLAINTEXT || (aad.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::MessageTooLong);
         }
-        let j0 = compute_j0(&self.ghash_proto, nonce);
-        let (iv_prefix, j0_ctr) = split_j0(&j0);
+        let mut j0 = compute_j0(&self.ghash_proto, nonce);
+        let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
+        j0.zeroize();
 
         let mut expected = compute_gcm_tag(&self.ghash_proto, aad, buffer, &tag_mask);
         tag_mask.zeroize();
         let ok = ct_eq_fixed(&expected, tag).to_bool();
         expected.zeroize();
         if !ok {
+            iv_prefix.zeroize();
+            j0_ctr.zeroize();
             return Err(AeadError::AuthenticationFailed);
         }
 
         self.cipher
             .ctr32_xor_in_place(iv_prefix, j0_ctr.wrapping_add(1), buffer);
+        iv_prefix.zeroize();
+        j0_ctr.zeroize();
         Ok(())
     }
 
@@ -312,10 +364,19 @@ impl Aes128Gcm {
         aad: &[u8],
         buf: &mut ByteBuf<'_>,
     ) -> Result<(), AeadError> {
+        self.encrypt_in_place_var_nonce(nonce, aad, buf)
+    }
+
+    pub fn encrypt_in_place_var_nonce(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buf: &mut ByteBuf<'_>,
+    ) -> Result<(), AeadError> {
         if buf.remaining() < Self::TAG_LEN {
             return Err(AeadError::BufferTooSmall);
         }
-        let tag = self.encrypt_in_place_detached(nonce, aad, buf.as_mut_bytes())?;
+        let tag = self.encrypt_in_place_detached_var_nonce(nonce, aad, buf.as_mut_bytes())?;
         let _ = buf.put_slice(&tag).map_err(|_| AeadError::BufferTooSmall)?;
         Ok(())
     }
@@ -323,6 +384,15 @@ impl Aes128Gcm {
     pub fn decrypt_in_place(
         &self,
         nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut ByteBuf<'_>,
+    ) -> Result<(), AeadError> {
+        self.decrypt_in_place_var_nonce(nonce, aad, buf)
+    }
+
+    pub fn decrypt_in_place_var_nonce(
+        &self,
+        nonce: &[u8],
         aad: &[u8],
         buf: &mut ByteBuf<'_>,
     ) -> Result<(), AeadError> {
@@ -339,12 +409,13 @@ impl Aes128Gcm {
             .as_mut_bytes()
             .get_mut(..ct_len)
             .ok_or(AeadError::CiphertextTooShort)?;
-        self.decrypt_in_place_detached(nonce, aad, ct_slice, &tag)?;
+        self.decrypt_in_place_detached_var_nonce(nonce, aad, ct_slice, &tag)?;
         buf.truncate(ct_len);
         Ok(())
     }
 }
 
+#[inline]
 fn compute_j0(ghash_proto: &Ghash, nonce: &[u8]) -> [u8; 16] {
     if nonce.len() == 12 {
         let mut j0 = [0u8; 16];
@@ -352,14 +423,7 @@ fn compute_j0(ghash_proto: &Ghash, nonce: &[u8]) -> [u8; 16] {
         j0[15] = 1;
         return j0;
     }
-    let mut gh = ghash_proto.clone();
-    gh.reset();
-    gh.update_padded(nonce);
-    let mut len_block = [0u8; 16];
-    let bits = (nonce.len() as u64).wrapping_mul(8);
-    len_block[8..16].copy_from_slice(&bits.to_be_bytes());
-    gh.update_blocks(core::slice::from_ref(&len_block));
-    gh.finalize()
+    ghash_proto.hash_gcm_iv(nonce)
 }
 
 #[inline]
@@ -370,16 +434,9 @@ fn split_j0(j0: &[u8; 16]) -> ([u8; 12], u32) {
     (prefix, ctr)
 }
 
+#[inline]
 fn compute_gcm_tag(ghash_proto: &Ghash, aad: &[u8], ct: &[u8], tag_mask: &[u8; 16]) -> [u8; 16] {
-    let mut gh = ghash_proto.clone();
-    gh.reset();
-    gh.update_padded(aad);
-    gh.update_padded(ct);
-    let mut len_block = [0u8; 16];
-    len_block[..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
-    len_block[8..16].copy_from_slice(&((ct.len() as u64).wrapping_mul(8)).to_be_bytes());
-    gh.update_blocks(core::slice::from_ref(&len_block));
-    let mut tag = gh.finalize();
+    let mut tag = ghash_proto.hash_gcm_aead(aad, ct);
     for (t, &m) in tag.iter_mut().zip(tag_mask.iter()) {
         *t ^= m;
     }
