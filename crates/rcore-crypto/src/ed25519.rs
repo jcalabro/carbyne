@@ -92,6 +92,8 @@ impl PartialEq for Ed25519VerifyingKey {
 impl Eq for Ed25519VerifyingKey {}
 
 impl Ed25519VerifyingKey {
+    /// IANA TLS 1.3 `SignatureScheme` codepoint for `ed25519` (RFC 8446).
+    pub const TLS_SIGNATURE_SCHEME: u16 = 0x0807;
     pub const LEN: usize = 32;
 
     /// Decodes a canonical 32-byte Ed25519 public key, rejecting non-canonical encodings and
@@ -105,6 +107,19 @@ impl Ed25519VerifyingKey {
             bytes: *bytes,
             point,
         })
+    }
+
+    /// Parses an X.509 `SubjectPublicKeyInfo` DER containing an Ed25519 key (RFC 8410,
+    /// OID `1.3.101.112` with absent parameters).
+    pub fn from_spki_der(spki_der: &[u8]) -> Result<Self, Ed25519Error> {
+        let key_bytes = crate::asn1::parse_spki_no_params(spki_der, crate::asn1::oid::ED25519)
+            .map_err(|_| Ed25519Error::InvalidPublicKey)?;
+        if key_bytes.len() != Self::LEN {
+            return Err(Ed25519Error::InvalidPublicKey);
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(key_bytes);
+        Self::from_bytes(&arr)
     }
 
     #[must_use]

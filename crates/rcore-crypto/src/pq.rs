@@ -259,6 +259,28 @@ impl X25519MlKem768SecretKey {
         )
     }
 
+    /// Generates an `X25519MLKEM768` keypair deterministically from `(d, z, x25519_seed)`.
+    #[must_use]
+    pub fn from_seeds(
+        mlkem_d: &[u8; 32],
+        mlkem_z: &[u8; 32],
+        x25519_seed: &[u8; 32],
+    ) -> (Self, X25519MlKem768PublicKey) {
+        let (dk_pq, ek_pq) = MlKem768DecapsulationKey::from_seed(mlkem_d, mlkem_z);
+        let sk_x = X25519SecretKey::from_bytes(*x25519_seed);
+        let pk_x = sk_x.public_key();
+        (
+            Self {
+                mlkem: dk_pq,
+                x25519: sk_x,
+            },
+            X25519MlKem768PublicKey {
+                mlkem: ek_pq,
+                x25519: pk_x,
+            },
+        )
+    }
+
     /// Decapsulates an `X25519MLKEM768` ciphertext, rejecting low-order X25519 peer keys.
     pub fn decapsulate(
         &self,
@@ -283,6 +305,8 @@ impl X25519MlKem768SecretKey {
 pub struct X25519MlKem768;
 
 impl X25519MlKem768 {
+    /// IANA TLS 1.3 `NamedGroup` codepoint for `X25519MLKEM768` (RFC 10024).
+    pub const TLS_NAMED_GROUP: u16 = 0x11EC;
     pub const PK_LEN: usize = X25519MlKem768PublicKey::LEN;
     pub const CT_LEN: usize = X25519MlKem768Ciphertext::LEN;
     pub const SS_LEN: usize = X25519MlKem768SharedSecret::LEN;
@@ -293,6 +317,16 @@ impl X25519MlKem768 {
         rng: &mut R,
     ) -> (X25519MlKem768SecretKey, X25519MlKem768PublicKey) {
         X25519MlKem768SecretKey::generate(rng)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn from_seeds(
+        mlkem_d: &[u8; 32],
+        mlkem_z: &[u8; 32],
+        x25519_seed: &[u8; 32],
+    ) -> (X25519MlKem768SecretKey, X25519MlKem768PublicKey) {
+        X25519MlKem768SecretKey::from_seeds(mlkem_d, mlkem_z, x25519_seed)
     }
 }
 

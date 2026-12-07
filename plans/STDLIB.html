@@ -680,13 +680,14 @@
         </div>
 
         <div class="card">
-          <h3>2. 100% In-House Zero-Dep Cryptography</h3>
+          <h3>2. 100% In-House Zero-Dep Post-Quantum Cryptography</h3>
           <p>
             No RustCrypto or external transitive dependency graphs. <code>rcore-crypto</code> implements modern,
-            constant-time primitives (<code>subtle</code>, <code>Secret&lt;T&gt;</code>, BLAKE3, SHA-2, HMAC/HKDF,
-            ChaCha20-Poly1305, fixsliced/AES-NI AES-256-GCM, X25519, Ed25519, Argon2id, plus ECDSA-P256/RSA-verify for
-            public TLS) verified by NIST/Wycheproof vectors, differential oracle fuzzing, Valgrind/<code>ctgrind</code>,
-            and Dudect timing tests.
+            constant-time classical &amp; post-quantum primitives (<code>subtle</code>, <code>Secret&lt;T&gt;</code>,
+            BLAKE3, SHA-2/SHA-3/SHAKE, BLAKE2b, HMAC/HKDF, (X)ChaCha20-Poly1305, fixsliced/AES-NI AES-128/256-GCM,
+            X25519, Ed25519, Argon2id, ECDSA-P256/RSA-verify, strict ASN.1 DER, plus FIPS 203 <strong>ML-KEM-512/768/1024</strong>,
+            FIPS 204 <strong>ML-DSA-44/65/87</strong>, and RFC 10024 <strong><code>X25519MLKEM768</code></strong>) verified by
+            NIST/Wycheproof vectors, Nix-pinned OpenSSL/Go/Python differential fuzzing, Valgrind <code>ctgrind</code>, and Dudect.
           </p>
         </div>
 
@@ -1243,12 +1244,15 @@
         <article class="crate-card" data-ring="r6">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-tls</h3>
-            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-warn">100% IN-HOUSE</span></div>
+            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-warn">100% IN-HOUSE · PQ-FIRST</span></div>
           </div>
           <p class="crate-desc">
-            Pure-Rust sans-I/O &amp; async <strong>TLS 1.3 (RFC 8446)</strong> client/server + strict minimal X.509/ASN.1 DER
-            chain verifier built over <code>rcore-crypto</code> and <code>IoBuf</code> slices. Supports internal Ed25519 mTLS and
-            public-CA ECDSA-P256/RSA verification; deterministically fault-tested under <code>rcore-sim</code>.
+            Pure-Rust sans-I/O &amp; async <strong>PQ-first TLS 1.3 (RFC 8446 + RFC 10024)</strong> client/server + strict
+            X.509/ASN.1 DER chain verifier built over <code>rcore-crypto</code> and <code>IoBuf</code> slices. Defaults to
+            <strong><code>X25519MLKEM768</code> (<code>0x11EC</code>)</strong> key exchange (with CNSA 2.0 <code>MLKEM1024</code>
+            <code>0x0202</code> &amp; <code>X25519</code> fallback), <code>TLS_AES_256_GCM_SHA384</code> /
+            <code>TLS_CHACHA20_POLY1305_SHA256</code> / <code>TLS_AES_128_GCM_SHA256</code>, and <strong>ML-DSA-44/65/87</strong>
+            (RFC 9881) + Ed25519 + ECDSA-P256/P384 + RSA-PSS/PKCS1v15 certificates; deterministically fault-tested under <code>rcore-sim</code>.
           </p>
           <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-crypto</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span></div>
         </article>
@@ -1383,28 +1387,28 @@
         <tbody>
           <tr>
             <td><strong>1. Official + Wycheproof Vectors</strong></td>
-            <td>NIST CAVP, RFC 8439/7748/8032/5869/9106, BLAKE3, Project Wycheproof</td>
-            <td>Exact spec compliance plus resistance to non-canonical Curve25519 points, small-order keys, malleable signatures, and GCM counter-wrap bugs.</td>
+            <td>NIST CAVP, FIPS 203/204, RFC 8439/7748/8032/5869/9106/9881/10024, BLAKE3, Wycheproof</td>
+            <td>Exact spec compliance plus resistance to non-canonical Curve25519 points, small-order keys, malleable signatures, FIPS 203 §7.2/§7.3 bad keys, and GCM counter-wrap bugs.</td>
           </tr>
           <tr>
             <td><strong>2. Differential Oracle Fuzz</strong></td>
-            <td>Test-only harness vs. OpenSSL / Python <code>cryptography</code></td>
-            <td>Millions of randomized keys, nonces, AADs, chunk splits, and message lengths match battle-tested reference oracles bit-for-bit (0 runtime deps).</td>
+            <td>Nix-pinned <code>.#crypto</code> harness (<code>just verify-crypto</code>) vs. OpenSSL 3.5, Go <code>crypto/*</code>, Python 3.14</td>
+            <td>Hundreds of randomized bidirectional cases (including RFC 10024 <code>X25519MLKEM768</code>, ML-KEM, ML-DSA, RFC 9881 SPKI DER, dual-ISA HW == SW) match reference oracles bit-for-bit.</td>
           </tr>
           <tr>
             <td><strong>3. Taint Constant-Time Audit</strong></td>
-            <td>Valgrind / <code>ctgrind</code> secret-memory tainting</td>
-            <td>Marks secret keys/plaintexts as undefined under Valgrind so <em>any</em> secret-dependent branch or secret-indexed memory load triggers an immediate failure.</td>
+            <td>Nix-pinned Valgrind <code>ctgrind</code> secret-memory tainting (+ positive canary)</td>
+            <td>Marks secret keys/plaintexts as undefined under Valgrind (with <code>overflow-checks = true</code>) so <em>any</em> secret-dependent branch or lookup triggers an immediate failure.</td>
           </tr>
           <tr>
             <td><strong>4. Statistical Timing &amp; ASM Audit</strong></td>
-            <td>Dudect (Welch's <em>t</em>-test) + <code>microscope</code> disassembly scan</td>
-            <td>Empirically verifies zero timing divergence on real x86_64/AArch64 silicon and proves LLVM kept <code>Choice</code> masks branchless (no accidental <code>je</code>/<code>b.eq</code>).</td>
+            <td>Dudect (Welch's <em>t</em>-test) + sysroot <code>llvm-objdump</code> disassembly scan</td>
+            <td>Empirically verifies zero timing divergence on real silicon (including ML-KEM implicit rejection) and proves zero conditional branches in <code>subtle</code> &amp; zero <code>div</code>/<code>idiv</code> in PQ kernels.</td>
           </tr>
           <tr>
             <td><strong>5. Miri + Zeroize + SimEngine</strong></td>
-            <td>Miri (SB+TB), stack/arena wipe checks, 1M-seed <code>rcore-sim</code> TLS faults</td>
-            <td>Zero UB, verified memory scrubbing on <code>Secret&lt;T&gt;</code> drop, and TLS 1.3 handshake/record resilience under packet loss, 1B splits, bit-flips, and clock skew.</td>
+            <td>Miri (SB+TB), preserved volatile-store ASM check, <code>rcore-sim</code> PQ/TLS faults</td>
+            <td>Zero UB, verified memory scrubbing on <code>Secret&lt;T&gt;</code> drop, and deterministic PQ/TLS 1.3 handshake &amp; record resilience under blackholes, packet loss, 1B splits, and bit-flips.</td>
           </tr>
         </tbody>
       </table>
@@ -1857,15 +1861,16 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
             <h4>Goal</h4>
             <p>
               Complete the production networking and storage stack—every protocol running identically over <code>LinuxUring</code>
-              and <code>rcore-sim</code>.
+              and <code>rcore-sim</code>, with <strong>PQ-first TLS 1.3</strong> aligned with the December 2026 NSA CNSA 2.0
+              &amp; Rust Foundation post-quantum advisories (<code>X25519MLKEM768</code> default per RFC 10024 + ML-DSA X.509 per RFC 9881).
             </p>
           </div>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
               <li><span class="tick">M6.1</span><span><code>rcore-net</code> IP Prefix Trie (LPM) + DNS wire codec + <code>rcore-dns</code> async cached stub resolver</span></li>
-              <li><span class="tick">M6.2</span><span><code>rcore-tls</code> sans-I/O &amp; async TLS 1.3 + X.509 verifier (1M-seed <code>rcore-sim</code> fault gauntlet)</span></li>
-              <li><span class="tick">M6.3</span><span><code>rcore-http::ws</code> (RFC 6455 WebSocket) + HTTPS integration</span></li>
+              <li><span class="tick">M6.2</span><span><code>rcore-tls</code> sans-I/O &amp; async PQ-first TLS 1.3 (<code>X25519MLKEM768</code> <code>0x11EC</code> default, CNSA 2.0 <code>MLKEM1024</code> <code>0x0202</code> + <code>TLS_AES_256_GCM_SHA384</code>, <code>X25519</code> fallback) + strict X.509 verifier (<code>ML-DSA-44/65/87</code> RFC 9881, <code>Ed25519</code>, <code>ECDSA-P256/P384</code>, <code>RSA-PSS/PKCS1v15</code>; 1M-seed <code>rcore-sim</code> fault gauntlet &amp; live OpenSSL 3.5 interop)</span></li>
+              <li><span class="tick">M6.3</span><span><code>rcore-http::ws</code> (RFC 6455 WebSocket) + PQ-first HTTPS integration</span></li>
               <li><span class="tick">M6.4</span><span><code>rcore-storage</code> reusable CRC32C hash-chained <code>RecordLog</code>/<code>Wal</code> + <code>flagship</code> dogfooding</span></li>
             </ul>
           </div>

@@ -1563,7 +1563,9 @@ macro_rules! define_mldsa_variant {
         PK_LEN = $pk_len:expr,
         SK_LEN = $sk_len:expr,
         SIG_LEN = $sig_len:expr,
-        CFG = $cfg:expr
+        CFG = $cfg:expr,
+        OID = $oid:expr,
+        TLS_SCHEME = $tls_scheme:expr
     ) => {
         /// ML-DSA verifying (public) key.
         #[derive(Clone, PartialEq, Eq)]
@@ -1580,6 +1582,8 @@ macro_rules! define_mldsa_variant {
         }
 
         impl $pk_ty {
+            /// IANA TLS 1.3 `SignatureScheme` codepoint (`draft-ietf-tls-mldsa`).
+            pub const TLS_SIGNATURE_SCHEME: u16 = $tls_scheme;
             pub const LEN: usize = $pk_len;
 
             pub const fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
@@ -1589,6 +1593,14 @@ macro_rules! define_mldsa_variant {
                 let mut arr = [0u8; $pk_len];
                 arr.copy_from_slice(bytes);
                 Ok(Self { bytes: arr })
+            }
+
+            /// Parses an X.509 `SubjectPublicKeyInfo` DER per RFC 9881 (requiring exact OID
+            /// and absent `AlgorithmIdentifier` parameters).
+            pub fn from_spki_der(spki_der: &[u8]) -> Result<Self, MlDsaError> {
+                let key_bytes = crate::asn1::parse_spki_no_params(spki_der, $oid)
+                    .map_err(|_| MlDsaError::InvalidPublicKey)?;
+                Self::from_bytes(key_bytes)
             }
 
             #[must_use]
@@ -1804,6 +1816,8 @@ macro_rules! define_mldsa_variant {
         pub struct $dsa;
 
         impl $dsa {
+            /// IANA TLS 1.3 `SignatureScheme` codepoint (`draft-ietf-tls-mldsa`).
+            pub const TLS_SIGNATURE_SCHEME: u16 = $tls_scheme;
             pub const PK_LEN: usize = $pk_len;
             pub const SK_LEN: usize = $sk_len;
             pub const SIG_LEN: usize = $sig_len;
@@ -1873,7 +1887,9 @@ define_mldsa_variant!(
     PK_LEN = 1312,
     SK_LEN = 2560,
     SIG_LEN = 2420,
-    CFG = CFG_44
+    CFG = CFG_44,
+    OID = crate::asn1::oid::ML_DSA_44,
+    TLS_SCHEME = 0x0904
 );
 
 define_mldsa_variant!(
@@ -1887,7 +1903,9 @@ define_mldsa_variant!(
     PK_LEN = 1952,
     SK_LEN = 4032,
     SIG_LEN = 3309,
-    CFG = CFG_65
+    CFG = CFG_65,
+    OID = crate::asn1::oid::ML_DSA_65,
+    TLS_SCHEME = 0x0905
 );
 
 define_mldsa_variant!(
@@ -1901,5 +1919,7 @@ define_mldsa_variant!(
     PK_LEN = 2592,
     SK_LEN = 4896,
     SIG_LEN = 4627,
-    CFG = CFG_87
+    CFG = CFG_87,
+    OID = crate::asn1::oid::ML_DSA_87,
+    TLS_SCHEME = 0x0906
 );

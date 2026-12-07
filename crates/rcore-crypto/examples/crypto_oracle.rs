@@ -21,12 +21,13 @@ use core::hint::black_box;
 use rcore_alloc::{Align, MemoryMap, Scratch};
 use rcore_crypto::{
     Aes128Gcm, Aes256Gcm, Argon2Params, Argon2Variant, Blake2b, Blake3, ChaCha20Poly1305,
-    EcdsaP256VerifyingKey, Ed25519SigningKey, HkdfSha256, HmacSha256, MlDsa44, MlDsa44Signature,
-    MlDsa44VerifyingKey, MlDsa65, MlDsa65Signature, MlDsa65VerifyingKey, MlDsa87, MlDsa87Signature,
-    MlDsa87VerifyingKey, MlKem512, MlKem512Ciphertext, MlKem768, MlKem768Ciphertext, MlKem1024,
-    MlKem1024Ciphertext, Poly1305, RsaHash, RsaPublicKey, SecretBytes, Sha3_256, Sha3_512, Sha256,
-    Sha384, Sha512, Shake128, Shake256, X25519PublicKey, X25519SecretKey, argon2id_in,
-    chacha20_xor_in_place, ct_cmov_bytes, ct_eq, ct_lookup, ct_select, zeroize_bytes,
+    EcdsaP256VerifyingKey, Ed25519SigningKey, Ed25519VerifyingKey, HkdfSha256, HmacSha256, MlDsa44,
+    MlDsa44Signature, MlDsa44VerifyingKey, MlDsa65, MlDsa65Signature, MlDsa65VerifyingKey, MlDsa87,
+    MlDsa87Signature, MlDsa87VerifyingKey, MlKem512, MlKem512Ciphertext, MlKem768,
+    MlKem768Ciphertext, MlKem1024, MlKem1024Ciphertext, Poly1305, RsaHash, RsaPublicKey,
+    SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512, Shake128, Shake256, X25519MlKem768,
+    X25519MlKem768Ciphertext, X25519MlKem768PublicKey, X25519PublicKey, X25519SecretKey,
+    argon2id_in, chacha20_xor_in_place, ct_cmov_bytes, ct_eq, ct_lookup, ct_select, zeroize_bytes,
 };
 use rcore_rand::Rng;
 #[cfg(not(target_arch = "x86_64"))]
@@ -957,6 +958,56 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                     .is_ok(),
             };
             write_reply(u8::from(!ok), &[]);
+        }
+        24 => {
+            // X25519MLKEM768 (RFC 10024, 0x11EC): keygen from 96B seeds -> 1216B PK,
+            // or if 96B seeds + 1120B CT -> decapsulate -> 64B SS.
+            let d: &[u8; 32] = req[0..32].try_into().unwrap();
+            let z: &[u8; 32] = req[32..64].try_into().unwrap();
+            let x: &[u8; 32] = req[64..96].try_into().unwrap();
+            let (sk, pk) = X25519MlKem768::from_seeds(d, z, x);
+            if req.len() == 96 {
+                let wire_pk = pk.to_bytes();
+                write_reply(0, &wire_pk);
+            } else {
+                let ct = X25519MlKem768Ciphertext::from_bytes(&req[96..]).unwrap();
+                let ss = sk.decapsulate(&ct).unwrap();
+                write_reply(0, ss.as_bytes());
+            }
+        }
+        25 => {
+            // X25519MLKEM768 encapsulate to external 1216B wire PK (req = 8B rng_seed || 1216B pk)
+            let seed = u64::from_le_bytes(req[0..8].try_into().unwrap());
+            let mut rng = Rng::from_u64(seed);
+            let pk = X25519MlKem768PublicKey::from_bytes(&req[8..]).unwrap();
+            let (ct, ss) = pk.encapsulate(&mut rng).unwrap();
+            let ct_b = ct.to_bytes();
+            out[..ct_b.len()].copy_from_slice(&ct_b);
+            out[ct_b.len()..ct_b.len() + 64].copy_from_slice(ss.as_bytes());
+            write_reply(0, &out[..ct_b.len() + 64]);
+        }
+        26 => {
+            // Parse X.509 SPKI DER for Ed25519 (0) or ML-DSA-44/65/87 (1/2/3) -> raw key bytes.
+            let alg = req[0];
+            let spki = &req[1..];
+            match alg {
+                0 => match Ed25519VerifyingKey::from_spki_der(spki) {
+                    Ok(vk) => write_reply(0, vk.as_bytes()),
+                    Err(_) => write_reply(1, &[]),
+                },
+                1 => match MlDsa44VerifyingKey::from_spki_der(spki) {
+                    Ok(vk) => write_reply(0, vk.as_bytes()),
+                    Err(_) => write_reply(1, &[]),
+                },
+                2 => match MlDsa65VerifyingKey::from_spki_der(spki) {
+                    Ok(vk) => write_reply(0, vk.as_bytes()),
+                    Err(_) => write_reply(1, &[]),
+                },
+                _ => match MlDsa87VerifyingKey::from_spki_der(spki) {
+                    Ok(vk) => write_reply(0, vk.as_bytes()),
+                    Err(_) => write_reply(1, &[]),
+                },
+            }
         }
         _ => write_reply(1, b"unknown-op"),
     }

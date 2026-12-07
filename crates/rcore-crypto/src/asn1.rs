@@ -47,6 +47,8 @@ pub mod oid {
     pub const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
     /// `1.2.840.10045.3.1.7` (`prime256v1` / P-256)
     pub const SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    /// `1.3.132.0.34` (`secp384r1` / P-384)
+    pub const SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
     /// `1.3.101.110` (`id-X25519`)
     pub const X25519: &[u8] = &[0x2b, 0x65, 0x6e];
     /// `1.3.101.112` (`id-Ed25519`)
@@ -395,4 +397,27 @@ pub fn write_der_positive_integer(buf: &mut ByteBuf<'_>, mag_be: &[u8]) -> Resul
         .put_slice(trimmed)
         .map_err(|_| DerError::BufferTooSmall)?;
     Ok(())
+}
+
+/// Parses an X.509 `SubjectPublicKeyInfo` DER whose `AlgorithmIdentifier` MUST carry
+/// `expected_oid` with **absent** parameters (RFC 8410 for Ed25519/X25519, RFC 9881 for ML-DSA),
+/// returning the raw `subjectPublicKey` `BIT STRING` bytes.
+pub(crate) fn parse_spki_no_params<'a>(
+    spki_der: &'a [u8],
+    expected_oid: &[u8],
+) -> Result<&'a [u8], DerError> {
+    let mut root = DerReader::new(spki_der);
+    let key_bytes = root.read_sequence(|spki| {
+        // RFC 8410 §3 & RFC 9881 §2: `AlgorithmIdentifier` parameters MUST be absent.
+        spki.read_sequence(|alg| {
+            let oid = alg.read_oid()?;
+            if oid != expected_oid {
+                return Err(DerError::InvalidOid);
+            }
+            Ok(())
+        })?;
+        spki.read_bit_string_bytes()
+    })?;
+    root.finish()?;
+    Ok(key_bytes)
 }

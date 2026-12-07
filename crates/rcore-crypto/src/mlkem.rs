@@ -1084,7 +1084,8 @@ macro_rules! define_mlkem_variant {
         DV = $dv:expr,
         EK_LEN = $ek_len:expr,
         DK_LEN = $dk_len:expr,
-        CT_LEN = $ct_len:expr
+        CT_LEN = $ct_len:expr,
+        TLS_GROUP = $tls_group:expr
     ) => {
         /// Encapsulation (public) key validated per FIPS 203 §7.2.
         #[derive(Clone, PartialEq, Eq)]
@@ -1283,6 +1284,8 @@ macro_rules! define_mlkem_variant {
         pub struct $kem;
 
         impl $kem {
+            /// IANA TLS 1.3 `NamedGroup` codepoint for this pure ML-KEM parameter set.
+            pub const TLS_NAMED_GROUP: u16 = $tls_group;
             pub const EK_LEN: usize = $ek_len;
             pub const DK_LEN: usize = $dk_len;
             pub const CT_LEN: usize = $ct_len;
@@ -1316,7 +1319,8 @@ define_mlkem_variant!(
     DV = 4,
     EK_LEN = 800,
     DK_LEN = 1632,
-    CT_LEN = 768
+    CT_LEN = 768,
+    TLS_GROUP = 0x0200
 );
 
 define_mlkem_variant!(
@@ -1332,7 +1336,8 @@ define_mlkem_variant!(
     DV = 4,
     EK_LEN = 1184,
     DK_LEN = 2400,
-    CT_LEN = 1088
+    CT_LEN = 1088,
+    TLS_GROUP = 0x0201
 );
 
 define_mlkem_variant!(
@@ -1348,5 +1353,6 @@ define_mlkem_variant!(
     DV = 5,
     EK_LEN = 1568,
     DK_LEN = 3168,
-    CT_LEN = 1568
+    CT_LEN = 1568,
+    TLS_GROUP = 0x0202
 );

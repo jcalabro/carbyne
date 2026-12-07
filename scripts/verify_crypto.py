@@ -247,6 +247,8 @@ OPENSSL_C_SRC: Final[str] = r"""
 #include <openssl/x509.h>
 #include <openssl/hmac.h>
 
+static EVP_PKEY *g_hyb_kp = NULL;
+
 static void die(const char *msg) {
     fprintf(stderr, "openssl-oracle error: %s\n", msg);
     exit(2);
@@ -532,6 +534,64 @@ int main(void) {
             memcpy(out_buf + p, &sl, 4); p += 4;
             memcpy(out_buf + p, sig, sl); p += sl;
             out_buf[p++] = vok;
+            write_reply(0, out_buf, (uint32_t)p);
+        } else if (op == 24) {
+            // X25519MLKEM768 encapsulate to rcore's 1216B RFC 10024 wire PK -> 1120B ct || 64B ss
+            EVP_PKEY *pub = EVP_PKEY_new_raw_public_key_ex(
+                NULL, "X25519MLKEM768", NULL, in_buf, len);
+            if (!pub) die("x25519mlkem768 pub import");
+            EVP_PKEY_CTX *ectx = EVP_PKEY_CTX_new_from_pkey(NULL, pub, NULL);
+            size_t ct_len = 2048, ss_len = 128;
+            uint8_t ct[2048], ss[128];
+            if (!ectx || EVP_PKEY_encapsulate_init(ectx, NULL) != 1
+                || EVP_PKEY_encapsulate(ectx, ct, &ct_len, ss, &ss_len) != 1)
+                die("x25519mlkem768 encaps");
+            EVP_PKEY_CTX_free(ectx); EVP_PKEY_free(pub);
+            if (ct_len != 1120 || ss_len != 64) die("x25519mlkem768 sizes");
+            memcpy(out_buf, ct, 1120);
+            memcpy(out_buf + 1120, ss, 64);
+            write_reply(0, out_buf, 1184);
+        } else if (op == 25) {
+            // X25519MLKEM768 OpenSSL keygen -> returns 1216B wire PK (saves kp in g_hyb_kp)
+            if (g_hyb_kp) { EVP_PKEY_free(g_hyb_kp); g_hyb_kp = NULL; }
+            g_hyb_kp = EVP_PKEY_Q_keygen(NULL, NULL, "X25519MLKEM768");
+            if (!g_hyb_kp) die("x25519mlkem768 keygen");
+            uint8_t *pub = NULL;
+            size_t pub_len = EVP_PKEY_get1_encoded_public_key(g_hyb_kp, &pub);
+            if (pub_len != 1216) die("x25519mlkem768 pub_len");
+            memcpy(out_buf, pub, pub_len);
+            OPENSSL_free(pub);
+            write_reply(0, out_buf, (uint32_t)pub_len);
+        } else if (op == 26) {
+            // X25519MLKEM768 OpenSSL decapsulate rcore's 1120B wire CT -> 64B ss
+            if (!g_hyb_kp) die("x25519mlkem768 missing kp");
+            EVP_PKEY_CTX *dctx = EVP_PKEY_CTX_new_from_pkey(NULL, g_hyb_kp, NULL);
+            size_t ss_len = 128; uint8_t ss[128];
+            if (!dctx || EVP_PKEY_decapsulate_init(dctx, NULL) != 1
+                || EVP_PKEY_decapsulate(dctx, ss, &ss_len, in_buf, len) != 1)
+                die("x25519mlkem768 decaps");
+            EVP_PKEY_CTX_free(dctx);
+            if (ss_len != 64) die("x25519mlkem768 ss_len");
+            write_reply(0, ss, 64);
+        } else if (op == 27) {
+            // Export X.509 SPKI DER + raw PK for Ed25519 (0) / ML-DSA-44/65/87 (1/2/3)
+            const char *algs[4] = {"ED25519", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"};
+            uint8_t a = in_buf[0];
+            EVP_PKEY *kp = EVP_PKEY_Q_keygen(NULL, NULL, algs[a & 3]);
+            if (!kp) die("spki keygen");
+            uint8_t raw_pk[4096]; size_t raw_len = sizeof(raw_pk);
+            if (EVP_PKEY_get_raw_public_key(kp, raw_pk, &raw_len) != 1) die("spki raw_pk");
+            uint8_t *spki = NULL;
+            int spki_len = i2d_PUBKEY(kp, &spki);
+            EVP_PKEY_free(kp);
+            if (spki_len <= 0) die("i2d_PUBKEY");
+            uint32_t sl = (uint32_t)spki_len, rl = (uint32_t)raw_len;
+            size_t p = 0;
+            memcpy(out_buf + p, &sl, 4); p += 4;
+            memcpy(out_buf + p, spki, sl); p += sl;
+            memcpy(out_buf + p, &rl, 4); p += 4;
+            memcpy(out_buf + p, raw_pk, rl); p += rl;
+            OPENSSL_free(spki);
             write_reply(0, out_buf, (uint32_t)p);
         } else {
             write_reply(1, NULL, 0);
@@ -1008,8 +1068,53 @@ def _diff_openssl_mldsa(rcore: OracleClient, ossl: OracleClient, rng: random.Ran
     return cases
 
 
+def _diff_openssl_tls_pq(rcore: OracleClient, ossl: OracleClient, rng: random.Random) -> int:
+    cases = 0
+    hyb_pk_len = 1216
+    hyb_ct_len = 1120
+    hyb_enc_len = hyb_ct_len + 64
+    # Bidirectional RFC 10024 X25519MLKEM768 (0x11EC) wire interoperability:
+    # 1) rcore client (1216B PK) -> OpenSSL server (1120B CT + 64B SS) -> rcore decaps (64B SS)
+    # 2) OpenSSL client (1216B PK) -> rcore server (1120B CT + 64B SS) -> OpenSSL decaps (64B SS)
+    for _ in range(8):
+        seeds = rng.randbytes(96)
+        st, r_pk = rcore.call(24, seeds)
+        _expect(st == 0 and len(r_pk) == hyb_pk_len, "rcore X25519MLKEM768 keygen")
+        st, o_enc = ossl.call(24, r_pk)
+        _expect(st == 0 and len(o_enc) == hyb_enc_len, "openssl X25519MLKEM768 encaps")
+        o_ct, o_ss = o_enc[:hyb_ct_len], o_enc[hyb_ct_len:]
+        st, r_ss = rcore.call(24, seeds + o_ct)
+        _expect(st == 0 and r_ss == o_ss, "X25519MLKEM768 rcore->OpenSSL SS mismatch")
+
+        st, o_pk = ossl.call(25, b"")
+        _expect(st == 0 and len(o_pk) == hyb_pk_len, "openssl X25519MLKEM768 keygen")
+        st, r_enc = rcore.call(25, struct.pack("<Q", rng.getrandbits(64)) + o_pk)
+        _expect(st == 0 and len(r_enc) == hyb_enc_len, "rcore X25519MLKEM768 encaps")
+        r_ct, r_ss2 = r_enc[:hyb_ct_len], r_enc[hyb_ct_len:]
+        st, o_ss2 = ossl.call(26, r_ct)
+        _expect(st == 0 and o_ss2 == r_ss2, "X25519MLKEM768 OpenSSL->rcore SS mismatch")
+        cases += 2
+
+    # RFC 8410 Ed25519 & RFC 9881 ML-DSA-44/65/87 X.509 SPKI DER cross-parsing
+    for alg in (0, 1, 2, 3):
+        st, o_spki_rep = ossl.call(27, bytes([alg]))
+        _expect(st == 0, f"openssl spki export alg={alg}")
+        (sl,) = struct.unpack("<I", o_spki_rep[0:4])
+        spki = o_spki_rep[4 : 4 + sl]
+        (rl,) = struct.unpack("<I", o_spki_rep[4 + sl : 8 + sl])
+        raw_pk = o_spki_rep[8 + sl : 8 + sl + rl]
+        st, r_raw = rcore.call(26, bytes([alg]) + spki)
+        _expect(st == 0 and r_raw == raw_pk, f"SPKI DER parse mismatch alg={alg}")
+        cases += 1
+    return cases
+
+
 def _diff_openssl_pqc(rcore: OracleClient, ossl: OracleClient, rng: random.Random) -> int:
-    return _diff_openssl_mlkem(rcore, ossl, rng) + _diff_openssl_mldsa(rcore, ossl, rng)
+    return (
+        _diff_openssl_mlkem(rcore, ossl, rng)
+        + _diff_openssl_mldsa(rcore, ossl, rng)
+        + _diff_openssl_tls_pq(rcore, ossl, rng)
+    )
 
 
 def _diff_openssl(rcore: OracleClient, rng: random.Random) -> None:
