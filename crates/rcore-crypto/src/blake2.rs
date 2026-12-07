@@ -258,10 +258,13 @@ pub fn try_blake2b_var(data: &[u8], out: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-/// Fallibly computes keyed `BLAKE2b` MAC of `data` into `out` (`key.len()` in `0..=64`,
-/// `out.len()` in `1..=64`).
+/// Fallibly computes keyed `BLAKE2b` MAC of `data` into `out` (`key.len()` in `1..=64`,
+/// `out.len()` in `1..=64`). Returns `None` if `key` is empty (use [`try_blake2b_var`] for unkeyed).
 #[must_use]
 pub fn blake2b_keyed(key: &[u8], data: &[u8], out: &mut [u8]) -> Option<()> {
+    if key.is_empty() {
+        return None;
+    }
     let mut h = Blake2b::new_keyed(key, out.len())?;
     h.update(data);
     h.finalize_into(out);
@@ -270,7 +273,6 @@ pub fn blake2b_keyed(key: &[u8], data: &[u8], out: &mut [u8]) -> Option<()> {
 
 /// Verifies a keyed `BLAKE2b` MAC (`expected_tag.len()` in `1..=64`, `key.len()` in `1..=64`) in
 /// constant time, volatile-zeroizing the computed tag.
-#[must_use]
 pub fn blake2b_verify_keyed(key: &[u8], data: &[u8], expected_tag: &[u8]) -> Choice {
     if key.is_empty() || expected_tag.is_empty() || expected_tag.len() > Blake2b::MAX_OUT_LEN {
         return Choice::FALSE;
@@ -287,6 +289,19 @@ pub fn blake2b_verify_keyed(key: &[u8], data: &[u8], expected_tag: &[u8]) -> Cho
     let ok = ct_eq(actual, expected_tag);
     actual_buf.zeroize();
     ok
+}
+
+/// Verifies a keyed `BLAKE2b` MAC in constant time, returning `Result<(), MacError>`.
+pub fn blake2b_verify_mac(
+    key: &[u8],
+    data: &[u8],
+    expected_tag: &[u8],
+) -> Result<(), crate::hmac::MacError> {
+    if blake2b_verify_keyed(key, data, expected_tag).to_bool() {
+        Ok(())
+    } else {
+        Err(crate::hmac::MacError)
+    }
 }
 
 #[allow(clippy::indexing_slicing)]

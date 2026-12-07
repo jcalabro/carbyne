@@ -55,6 +55,8 @@ WS_OP_PONG: Final[int] = 0xA
 WS_LEN_16: Final[int] = 126
 WS_LEN_64: Final[int] = 127
 WS_SMALL_LIMIT: Final[int] = 65536
+DNS_TYPE_A: Final[int] = 1
+DNS_TYPE_AAAA: Final[int] = 28
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +68,7 @@ class InteropTools:
     dig: str
     tls_interop: Path
     http_server: Path
+    http_interop: Path
     dns_interop: Path
 
 
@@ -129,9 +132,12 @@ def _stop_proc(proc: subprocess.Popen[str]) -> None:
             proc.wait(timeout=2.0)
 
 
-def _build_binaries() -> tuple[Path, Path, Path]:
+def _build_binaries() -> tuple[Path, Path, Path, Path]:
     t0 = time.monotonic()
-    print("[Build] Compiling release interop targets (tls_interop, rcore_http_server, dns_interop)")
+    print(
+        "[Build] Compiling release interop targets "
+        "(tls_interop, rcore_http_server, http_interop, dns_interop)"
+    )
     run_cmd(
         [
             "cargo",
@@ -147,6 +153,8 @@ def _build_binaries() -> tuple[Path, Path, Path]:
             "rcore-http",
             "--bin",
             "rcore_http_server",
+            "--example",
+            "http_interop",
             "-p",
             "rcore-dns",
             "--example",
@@ -157,6 +165,7 @@ def _build_binaries() -> tuple[Path, Path, Path]:
     bins = (
         base / "examples" / "tls_interop",
         base / "rcore_http_server",
+        base / "examples" / "http_interop",
         base / "examples" / "dns_interop",
     )
     for b in bins:
@@ -487,10 +496,92 @@ srv.listen(0, '127.0.0.1', () => {
     return "Group A4: rcore-tls client -> Node.js 24 tls.createServer (TLS 1.3 + ALPN h2 + 64 KiB)"
 
 
+def _check_rcore_http_client_to_node(tools: InteropTools, work: Path, ed_certs: PemCertPair) -> str:
+    node_http_srv_script = work / "node_http_h2_server.mjs"
+    node_http_srv_script.write_text(
+        """
+import fs from 'node:fs';
+import http from 'node:http';
+import http2 from 'node:http2';
+
+const cert = fs.readFileSync(process.argv[2]);
+const key = fs.readFileSync(process.argv[3]);
+
+const h1 = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"status":"ok"}');
+    return;
+  }
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    const body = Buffer.concat(chunks);
+    res.writeHead(200, { 'Content-Length': body.length });
+    res.end(body);
+  });
+});
+
+const h2 = http2.createSecureServer({ cert, key, minVersion: 'TLSv1.3' }, (req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"status":"ok"}');
+    return;
+  }
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    res.writeHead(200);
+    res.end(Buffer.concat(chunks));
+  });
+});
+
+h1.listen(0, '127.0.0.1', () => {
+  h2.listen(0, '127.0.0.1', () => {
+    console.log(`LISTEN ${h1.address().port}:${h2.address().port}`);
+  });
+});
+""",
+        encoding="utf-8",
+    )
+    node_srv = subprocess.Popen(
+        [tools.node, str(node_http_srv_script), str(ed_certs.leaf_pem), str(ed_certs.key_pem)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ports_str = _read_listen_addr(node_srv, "node-http-h2-server")
+        h1_port, h2_port = ports_str.split(":", 1)
+        r_h1 = run_cmd([str(tools.http_interop), "--mode", "h1", "--port", h1_port])
+        if "HTTP_INTEROP_OK mode=h1 hits=1" not in r_h1.stdout:
+            raise ScriptError(f"rcore-http H1 client -> Node.js failed: {r_h1.stdout}")
+        r_h2 = run_cmd(
+            [
+                str(tools.http_interop),
+                "--mode",
+                "h2",
+                "--port",
+                h2_port,
+                "--ca",
+                str(ed_certs.ca_pem),
+            ]
+        )
+        if "HTTP_INTEROP_OK mode=h2 hits=1 tls_hs=1" not in r_h2.stdout:
+            raise ScriptError(f"rcore-http H2 client -> Node.js failed: {r_h2.stdout}")
+    finally:
+        _stop_proc(node_srv)
+    return (
+        "Group A5: rcore-http ConnPool client -> Node.js 24 "
+        "(HTTP/1.1 keep-alive + 4-stream TLS 1.3 HTTP/2 batch & reuse)"
+    )
+
+
 def _group_a_node_and_curl(tools: InteropTools, work: Path, ed_certs: PemCertPair) -> list[str]:
     results = _check_node_and_curl_ed25519(tools, work, ed_certs)
     results.append(_check_curl_and_py_mldsa65(tools, work))
     results.append(_check_rcore_tls_to_node_server(tools, work, ed_certs))
+    results.append(_check_rcore_http_client_to_node(tools, work, ed_certs))
     return results
 
 
@@ -749,7 +840,90 @@ def _py_ws_exercise(port: int, ca_pem: Path | None) -> None:
         sock.close()
 
 
-def _group_c_websocket(tools: InteropTools, work: Path) -> list[str]:
+def _ws_server_send_frame(opcode: int, payload: bytes) -> bytes:
+    b0 = 0x80 | (opcode & 0x0F)
+    length = len(payload)
+    if length < WS_LEN_16:
+        hdr = bytes([b0, length])
+    elif length < WS_SMALL_LIMIT:
+        hdr = bytes([b0, WS_LEN_16]) + struct.pack("!H", length)
+    else:
+        hdr = bytes([b0, WS_LEN_64]) + struct.pack("!Q", length)
+    return hdr + payload
+
+
+def _ws_server_read_client_frame(sock: socket.socket) -> tuple[bool, int, bytes]:
+    b0, b1 = _recv_exact(sock, 2)
+    fin = bool(b0 & 0x80)
+    opcode = b0 & 0x0F
+    if not (b1 & 0x80):
+        raise ScriptError("client sent unmasked WebSocket frame")
+    length = b1 & 0x7F
+    if length == WS_LEN_16:
+        (length,) = struct.unpack("!H", _recv_exact(sock, 2))
+    elif length == WS_LEN_64:
+        (length,) = struct.unpack("!Q", _recv_exact(sock, 8))
+    mask = _recv_exact(sock, 4)
+    masked = _recv_exact(sock, length)
+    return fin, opcode, bytes(b ^ mask[i & 3] for i, b in enumerate(masked))
+
+
+def _py_wss_handle_session(tls_conn: ssl.SSLSocket) -> None:
+    tls_conn.settimeout(5.0)
+    req = b""
+    while b"\r\n\r\n" not in req:
+        chunk = tls_conn.recv(4096)
+        if not chunk:
+            raise ScriptError("WSS client EOF before upgrade")
+        req += chunk
+    headers: dict[str, str] = {}
+    for line in req.decode("ascii").split("\r\n")[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    ws_key = headers.get("sec-websocket-key", "")
+    proto = headers.get("sec-websocket-protocol", "")
+    if proto != "chat":
+        raise ScriptError(f"expected subprotocol chat, got {proto!r}")
+    accept = base64.b64encode(
+        hashlib.sha1(ws_key.encode("ascii") + WS_GUID).digest()  # noqa: S324
+    ).decode("ascii")
+    resp = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n"
+        "Sec-WebSocket-Protocol: chat\r\n\r\n"
+    ).encode("ascii")
+    tls_conn.sendall(resp)
+    while True:
+        _fin, op, payload = _ws_server_read_client_frame(tls_conn)
+        if op == WS_OP_PING:
+            tls_conn.sendall(_ws_server_send_frame(WS_OP_PONG, payload))
+        elif op in (WS_OP_TEXT, WS_OP_BINARY):
+            tls_conn.sendall(_ws_server_send_frame(op, payload))
+        elif op == WS_OP_CLOSE:
+            tls_conn.sendall(_ws_server_send_frame(WS_OP_CLOSE, payload[:2]))
+            break
+
+
+def _py_wss_server_once(
+    listen_sock: socket.socket, cert_pem: Path, key_pem: Path, err_box: list[str]
+) -> None:
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
+        raw_conn, _ = listen_sock.accept()
+        with raw_conn, ctx.wrap_socket(raw_conn, server_side=True) as tls_conn:
+            _py_wss_handle_session(tls_conn)
+    except (OSError, ScriptError, struct.error, UnicodeDecodeError) as exc:
+        err_box.append(str(exc))
+    finally:
+        listen_sock.close()
+
+
+def _group_c_websocket(tools: InteropTools, work: Path, ed_certs: PemCertPair) -> list[str]:
     results: list[str] = []
     ws_port = _free_port()
     wss_port = _free_port()
@@ -845,6 +1019,45 @@ console.log('NODE_WS_WSS_OK');
         results.append(
             "Group C2: Python RFC 6455 -> rcore_http_server --ws (fragmented UTF-8 + Ping/Pong)"
         )
+
+        # Client-side WsStream interop (ws:// vs rcore_http_server & wss:// vs Python SSL)
+        r_ws_cli = run_cmd([str(tools.http_interop), "--mode", "ws", "--port", str(ws_port)])
+        if "HTTP_INTEROP_OK mode=ws" not in r_ws_cli.stdout:
+            raise ScriptError(f"WsStream ws:// client failed: {r_ws_cli.stdout}")
+
+        py_wss_ln = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        py_wss_ln.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        py_wss_ln.bind(("127.0.0.1", 0))
+        py_wss_ln.listen(4)
+        py_wss_ln.settimeout(5.0)
+        py_wss_port = int(py_wss_ln.getsockname()[1])
+        wss_errs: list[str] = []
+        t_wss = threading.Thread(
+            target=_py_wss_server_once,
+            args=(py_wss_ln, ed_certs.leaf_pem, ed_certs.key_pem, wss_errs),
+            daemon=True,
+        )
+        t_wss.start()
+        r_wss_cli = run_cmd(
+            [
+                str(tools.http_interop),
+                "--mode",
+                "ws",
+                "--port",
+                str(py_wss_port),
+                "--ca",
+                str(ed_certs.ca_pem),
+                "--subproto",
+                "chat",
+            ]
+        )
+        t_wss.join(timeout=3.0)
+        if wss_errs or "HTTP_INTEROP_OK mode=ws" not in r_wss_cli.stdout:
+            raise ScriptError(f"WsStream wss:// client failed: {wss_errs} {r_wss_cli.stdout}")
+        results.append(
+            "Group C3: rcore-http WsStream client -> Python TLS 1.3 & rcore "
+            "(subprotocol + Ping/Pong + 20 KiB streaming)"
+        )
     finally:
         _stop_proc(ws_srv)
         _stop_proc(wss_srv)
@@ -880,15 +1093,23 @@ def _build_py_dns_reply(query: bytes, *, is_tcp: bool) -> bytes:
         hdr = struct.pack("!HHHHHH", txid, 0x8400 | 0x0200 | rd, 1, 0, 0, 0)
         return hdr + question
 
-    if qname == "py.rcore.test" and qtype == 1 and qclass == 1:
+    ttl = 120
+    rr_type = DNS_TYPE_A
+    if qname == "py.rcore.test" and qtype == DNS_TYPE_A and qclass == 1:
         ips = [b"\xcb\x00\x71\x07"]
-    elif qname == "trunc.rcore.test" and qtype == 1 and qclass == 1:
+    elif qname == "py.rcore.test" and qtype == DNS_TYPE_AAAA and qclass == 1:
+        rr_type = DNS_TYPE_AAAA
+        ips = [socket.inet_pton(socket.AF_INET6, "2001:db8::7")]
+    elif qname == "nocache.rcore.test" and qtype == DNS_TYPE_A and qclass == 1:
+        ttl = 0
+        ips = [b"\xcb\x00\x71\x63"]
+    elif qname == "trunc.rcore.test" and qtype == DNS_TYPE_A and qclass == 1:
         ips = [b"\xcb\x00\x71\x58", b"\xcb\x00\x71\x59"]
     else:
         hdr = struct.pack("!HHHHHH", txid, 0x8403 | rd, 1, 0, 0, 0)
         return hdr + question
 
-    answers = b"".join(struct.pack("!HHHIH", 0xC00C, 1, 1, 120, 4) + ip for ip in ips)
+    answers = b"".join(struct.pack("!HHHIH", 0xC00C, rr_type, 1, ttl, len(ip)) + ip for ip in ips)
     hdr = struct.pack("!HHHHHH", txid, 0x8400 | rd, 1, len(ips), 0, 0)
     return hdr + question + answers
 
@@ -920,7 +1141,8 @@ def _dns_udp_worker(udp_sock: socket.socket, stop: threading.Event) -> None:
                 continue
             except OSError:
                 break
-            udp_sock.sendto(_build_py_dns_reply(pkt, is_tcp=False), peer)
+            with contextlib.suppress(OSError, ScriptError, struct.error, UnicodeDecodeError):
+                udp_sock.sendto(_build_py_dns_reply(pkt, is_tcp=False), peer)
 
 
 def _dns_tcp_worker(tcp_sock: socket.socket, stop: threading.Event) -> None:
@@ -932,7 +1154,10 @@ def _dns_tcp_worker(tcp_sock: socket.socket, stop: threading.Event) -> None:
                 continue
             except OSError:
                 break
-            with conn:
+            with (
+                conn,
+                contextlib.suppress(OSError, ScriptError, struct.error, UnicodeDecodeError),
+            ):
                 conn.settimeout(2.0)
                 (ln,) = struct.unpack("!H", _recv_exact(conn, 2))
                 pkt = _recv_exact(conn, ln)
@@ -952,6 +1177,44 @@ def _start_py_dns_oracle() -> tuple[int, threading.Event, list[threading.Thread]
     for t in threads:
         t.start()
     return port, stop, threads
+
+
+def _check_dns_resolver_vs_py_oracle(tools: InteropTools) -> str:
+    oracle_port, stop_evt, threads = _start_py_dns_oracle()
+    try:
+        ns = f"127.0.0.1:{oracle_port}"
+        q1 = run_cmd([str(tools.dns_interop), "--query", "py.rcore.test", "--ns", ns])
+        if "ips=203.0.113.7" not in q1.stdout or "cache_hits=1" not in q1.stdout:
+            raise ScriptError(f"rcore-dns UDP query mismatch: {q1.stdout!r}")
+
+        q2 = run_cmd([str(tools.dns_interop), "--query", "trunc.rcore.test", "--ns", ns])
+        if (
+            "ips=203.0.113.88,203.0.113.89" not in q2.stdout
+            or "tcp_fallbacks=1" not in q2.stdout
+            or "cache_hits=1" not in q2.stdout
+        ):
+            raise ScriptError(f"rcore-dns TC=1 TCP fallback mismatch: {q2.stdout!r}")
+
+        q_aaaa = run_cmd([str(tools.dns_interop), "--query", "py.rcore.test", "--ns", ns, "--aaaa"])
+        if "ips=2001:db8::7" not in q_aaaa.stdout or "cache_hits=1" not in q_aaaa.stdout:
+            raise ScriptError(f"rcore-dns AAAA query mismatch: {q_aaaa.stdout!r}")
+
+        q_ttl0 = run_cmd([str(tools.dns_interop), "--query", "nocache.rcore.test", "--ns", ns])
+        if (
+            "ips=203.0.113.99" not in q_ttl0.stdout
+            or "udp=2" not in q_ttl0.stdout
+            or "cache_hits=0" not in q_ttl0.stdout
+        ):
+            raise ScriptError(f"rcore-dns TTL=0 no-cache mismatch: {q_ttl0.stdout!r}")
+    finally:
+        stop_evt.set()
+        for t in threads:
+            t.join(timeout=2.0)
+
+    return (
+        "Group D2: rcore-dns DnsResolver -> Python UDP+TCP oracle "
+        "(A/AAAA + TTL=0 no-cache + TC=1 TCP + LRU cache)"
+    )
 
 
 def _group_d_dns(tools: InteropTools) -> list[str]:
@@ -1002,50 +1265,13 @@ def _group_d_dns(tools: InteropTools) -> list[str]:
     finally:
         _stop_proc(dns_srv)
 
-    oracle_port, stop_evt, threads = _start_py_dns_oracle()
-    try:
-        q1 = run_cmd(
-            [
-                str(tools.dns_interop),
-                "--query",
-                "py.rcore.test",
-                "--ns",
-                f"127.0.0.1:{oracle_port}",
-            ],
-        )
-        if "ips=203.0.113.7" not in q1.stdout or "cache_hits=1" not in q1.stdout:
-            raise ScriptError(f"rcore-dns UDP query mismatch: {q1.stdout!r}")
-
-        q2 = run_cmd(
-            [
-                str(tools.dns_interop),
-                "--query",
-                "trunc.rcore.test",
-                "--ns",
-                f"127.0.0.1:{oracle_port}",
-            ],
-        )
-        if (
-            "ips=203.0.113.88,203.0.113.89" not in q2.stdout
-            or "tcp_fallbacks=1" not in q2.stdout
-            or "cache_hits=1" not in q2.stdout
-        ):
-            raise ScriptError(f"rcore-dns TC=1 TCP fallback mismatch: {q2.stdout!r}")
-
-        results.append(
-            "Group D2: rcore-dns DnsResolver -> Python UDP+TCP oracle (UDP + TC=1 TCP + LRU cache)"
-        )
-    finally:
-        stop_evt.set()
-        for t in threads:
-            t.join(timeout=2.0)
-
+    results.append(_check_dns_resolver_vs_py_oracle(tools))
     return results
 
 
 def main() -> int:
     t_start = time.monotonic()
-    tls_interop, http_server, dns_interop = _build_binaries()
+    tls_interop, http_server, http_interop, dns_interop = _build_binaries()
     tools = InteropTools(
         openssl=require_tool("openssl"),
         go=require_tool("go"),
@@ -1054,6 +1280,7 @@ def main() -> int:
         dig=require_tool("dig"),
         tls_interop=tls_interop,
         http_server=http_server,
+        http_interop=http_interop,
         dns_interop=dns_interop,
     )
 
@@ -1069,7 +1296,7 @@ def main() -> int:
             futs = [
                 pool.submit(_group_a_node_and_curl, tools, work, ed_certs),
                 pool.submit(_group_b_go_and_python, tools, work, ed_certs),
-                pool.submit(_group_c_websocket, tools, work),
+                pool.submit(_group_c_websocket, tools, work, ed_certs),
                 pool.submit(_group_d_dns, tools),
             ]
             all_lines: list[str] = []

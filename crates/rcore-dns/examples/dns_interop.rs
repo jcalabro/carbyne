@@ -126,6 +126,7 @@ fn run_serve(args: ProcessArgs, req_port: u16) -> i32 {
         loop {
             if let Ok(accepted) = ctx.accept(tcp_ref, None).await {
                 let _ = zone.serve_tcp_once(ctx, &accepted, pool, None).await;
+                let _ = ctx.close_raw(accepted.into_raw(), None).await;
             }
         }
     });
@@ -174,13 +175,7 @@ fn run_query(args: ProcessArgs, host: &str, ns: SocketAddr, aaaa: bool, force_tc
     };
     let _ = ctx.spawn(async move {
         let factory = OsSocketFactory;
-        let io = DnsIo {
-            ctx,
-            udp: udp_ref,
-            tcp_factory: &factory,
-            pool,
-            clock: &clock,
-        };
+        let io = DnsIo::new(ctx, udp_ref, &factory, pool, &clock);
         let mut first_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
         let mut second_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
         for round in 0..2u8 {

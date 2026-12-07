@@ -945,7 +945,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
                 .decode(feed.as_bytes(), &mut dec_out)
                 .map_err(|_| 409)?
             {
-                ChunkStep::Done { consumed } => {
+                ChunkStep::Done { consumed, .. } => {
                     check(consumed == feed.len(), 410)?;
                     done = true;
                 }
@@ -2487,13 +2487,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
 
             let _ = sim.spawn_on(2, ShardId::ZERO, async move {
                 let mut crng = Rng::from_seed(Seed::from_u64(seed ^ 0xC11E));
-                let dns_io = DnsIo {
-                    ctx: ctx2,
-                    udp: &cli_udp,
-                    tcp_factory: tcp_pool,
-                    pool: pool2,
-                    clock: cli_clock,
-                };
+                let dns_io = DnsIo::new(ctx2, &cli_udp, tcp_pool, pool2, cli_clock);
                 let origin = Origin::https("api.rcore.internal", 8443);
                 let req = ClientRequest::get("/hello").host("api.rcore.internal");
                 // 1. First HTTPS request + 2 pooled hits + post-TTL re-dial (single loop keeps future tiny!).
@@ -3396,11 +3390,629 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
     }
 }
 
+fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
+    let limits = HttpLimits::STANDARD;
+
+    // 1. ChunkedDecoder single-buffer Done reports exact `written` bytes.
+    let mut c_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
+    let mut c_out = ByteBuf::from_uninit_slice(&mut c_raw);
+    let step = ChunkedDecoder::new(1024)
+        .decode(b"5\r\nhello\r\n0\r\n\r\n", &mut c_out)
+        .map_err(|_| 900)?;
+    check(
+        step == ChunkStep::Done {
+            consumed: 15,
+            written: 5,
+        } && c_out.as_bytes() == b"hello",
+        901,
+    )?;
+
+    // 2. CONNECT authority-form, Host match, and absolute-form http/https scheme enforcement.
+    let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+    check(
+        parse_request_head_into(
+            b"CONNECT /origin HTTP/1.1\r\nHost: a.com\r\n\r\n",
+            &mut hdrs,
+            &limits,
+        )
+        .err()
+            == Some(H1Error::InvalidTarget),
+        902,
+    )?;
+    check(
+        parse_request_head_into(
+            b"CONNECT a.com:443 HTTP/1.1\r\nHost: b.com:443\r\n\r\n",
+            &mut hdrs,
+            &limits,
+        )
+        .err()
+            == Some(H1Error::HostTargetMismatch),
+        903,
+    )?;
+    check(
+        parse_request_head_into(
+            b"GET ftp://a.com/x HTTP/1.1\r\nHost: a.com\r\n\r\n",
+            &mut hdrs,
+            &limits,
+        )
+        .err()
+            == Some(H1Error::InvalidTarget),
+        904,
+    )?;
+
+    // 3. Response anti-smuggling checks run even on HEAD / 204 / 304.
+    check(
+        parse_response_head::<DEFAULT_MAX_HEADERS>(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+            Method::Head,
+            &limits,
+        )
+        .err()
+            == Some(H1Error::ConflictingFraming),
+        905,
+    )?;
+    check(
+        parse_response_head::<DEFAULT_MAX_HEADERS>(
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
+            Method::Get,
+            &limits,
+        )
+        .err()
+            == Some(H1Error::InvalidTransferEncoding),
+        906,
+    )?;
+    check(
+        parse_response_head::<DEFAULT_MAX_HEADERS>(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n",
+            Method::Get,
+            &limits,
+        )
+        .err()
+            == Some(H1Error::InvalidContentLength),
+        907,
+    )?;
+
+    // 4. Headers::set_known deduplicates multiple existing entries.
+    let mut dh = Headers::<8>::new();
+    dh.append_known(WellKnownHeader::ContentType, "text/plain")
+        .map_err(|_| 908)?;
+    dh.append_known(WellKnownHeader::ContentType, "text/html")
+        .map_err(|_| 908)?;
+    dh.set_known(WellKnownHeader::ContentType, "application/json")
+        .map_err(|_| 908)?;
+    check(
+        dh.count_known(WellKnownHeader::ContentType) == 1
+            && dh
+                .get_known(WellKnownHeader::ContentType)
+                .and_then(HeaderValue::as_str)
+                == Some("application/json"),
+        909,
+    )?;
+
+    // 5. Quote-aware MediaType::param & negotiate_accept.
+    let mt =
+        MediaType::parse(r#"multipart/form-data; boundary="a;b"; charset=utf-8"#).ok_or(910)?;
+    check(
+        mt.param("boundary") == Some("a;b") && mt.param("charset") == Some("utf-8"),
+        911,
+    )?;
+    check(
+        negotiate_accept(
+            r#"text/plain; q=0.2, text/plain; ext="x,y"; q=0.9, application/json; q=0.5"#,
+            &["application/json", "text/plain"],
+        ) == Some("text/plain"),
+        912,
+    )?;
+
+    // 6. RadixRouter: `OPTIONS *`, InvalidPattern, and unnormalized dot-segment rejection.
+    let mut rr = RadixRouter::<u8, 8>::new();
+    check(
+        rr.get("missing-slash", 1) == Err(RouteError::InvalidPattern),
+        913,
+    )?;
+    check(
+        rr.get("/users/:", 1) == Err(RouteError::InvalidPattern),
+        914,
+    )?;
+    rr.get("/*rest", 1).map_err(|_| 915)?;
+    rr.add(MethodMask::OPTIONS, "*", 2).map_err(|_| 915)?;
+    let mut rp = RouteParams::new();
+    check(
+        rr.lookup_into(Method::Options, "*", &mut rp) == RouteResult::Matched(2)
+            && rr.lookup_into(Method::Get, "*", &mut rp)
+                == RouteResult::MethodNotAllowed {
+                    allowed: MethodMask::OPTIONS,
+                }
+            && rr.lookup_into(Method::Get, "/a/../b", &mut rp) == RouteResult::NotFound
+            && rr.lookup_into(Method::Get, "/a/%2e%2e/b", &mut rp) == RouteResult::NotFound,
+        916,
+    )?;
+
+    test_m6_audit_h2_regressions(limits)
+}
+
+#[allow(clippy::large_stack_arrays)]
+fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
+    let empty_h = Headers::<DEFAULT_MAX_HEADERS>::new();
+
+    // 1. Peer's first frame MUST be non-ACK SETTINGS (RFC 9113 §3.4), and client rejects ENABLE_PUSH=1.
+    {
+        let mut srv = H2Connection::new(H2Role::Server, limits);
+        let mut in_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+        let mut out_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+        let mut in_b = ByteBuf::from_uninit_slice(&mut in_raw);
+        let mut out_b = ByteBuf::from_uninit_slice(&mut out_raw);
+        let _ = in_b.put_slice(CLIENT_PREFACE);
+        H2Connection::send_ping([1; 8], false, &mut in_b).map_err(|_| 920)?;
+        check(
+            srv.step(in_b.as_bytes(), &mut out_b)
+                .err()
+                .is_some_and(|e| e.code == H2ErrorCode::ProtocolError),
+            921,
+        )?;
+
+        let mut cli = H2Connection::new(H2Role::Client, limits);
+        in_b.clear();
+        out_b.clear();
+        FrameHeader {
+            length: 6,
+            frame_type: FRAME_SETTINGS,
+            flags: 0,
+            stream_id: 0,
+        }
+        .encode(&mut in_b)
+        .map_err(|_| 922)?;
+        let _ = in_b.put_slice(&rcore_http::h2::SETTING_ENABLE_PUSH.to_be_bytes());
+        let _ = in_b.put_slice(&1u32.to_be_bytes());
+        check(
+            cli.step(in_b.as_bytes(), &mut out_b)
+                .err()
+                .is_some_and(|e| e.code == H2ErrorCode::ProtocolError),
+            923,
+        )?;
+    }
+
+    // 2. 16 KiB exact output buffer `send_data` writes 16,375 payload bytes instead of deadlocking at 0,
+    //    >64-byte uppercase custom header is preserved intact, and closed stream rejects late HEADERS.
+    let mut cli = H2Connection::new(H2Role::Client, limits);
+    let mut srv = H2Connection::new(H2Role::Server, limits);
+    let mut io_raw = [const { MaybeUninit::<u8>::uninit() }; 16_384];
+    let mut s_raw = [const { MaybeUninit::<u8>::uninit() }; 4_096];
+    let mut io_b = ByteBuf::from_uninit_slice(&mut io_raw);
+    let mut s_b = ByteBuf::from_uninit_slice(&mut s_raw);
+
+    cli.write_initial_preface(&mut io_b).map_err(|_| 924)?;
+    let _ = srv.step(io_b.as_bytes(), &mut s_b).map_err(|_| 925)?;
+    io_b.clear();
+    srv.encode_local_settings(&mut io_b).map_err(|_| 926)?;
+    let _ = cli.step(io_b.as_bytes(), &mut s_b).map_err(|_| 927)?;
+
+    let long_upper_name =
+        "X-Custom-Very-Long-Header-Name-Exceeding-Sixty-Four-Bytes-Threshold-Check";
+    let mut custom_h = Headers::<DEFAULT_MAX_HEADERS>::new();
+    custom_h
+        .append(long_upper_name, "preserved-ok")
+        .map_err(|_| 928)?;
+    io_b.clear();
+    let sid = cli
+        .send_request_headers(
+            Method::Post,
+            "https",
+            "example.com",
+            "/upload",
+            &custom_h,
+            false,
+            &mut io_b,
+        )
+        .map_err(|_| 929)?;
+    s_b.clear();
+    let _ = srv.step(io_b.as_bytes(), &mut s_b).map_err(|_| 930)?;
+    check(
+        srv.last_request_headers()
+            .and_then(|r| r.get_header(long_upper_name))
+            == Some("preserved-ok"),
+        931,
+    )?;
+
+    // Exact 16,384-byte `io_b` with 20,000-byte payload -> `send_data` emits 16,375 bytes (16384 - 9)!
+    io_b.clear();
+    let payload_20k = [0x5Au8; 20_000];
+    let n_first = cli
+        .send_data(sid, &payload_20k, true, &mut io_b)
+        .map_err(|_| 932)?;
+    check(n_first == 16_375 && io_b.len() == 16_384, 933)?;
+    s_b.clear();
+    let _ = srv.step(io_b.as_bytes(), &mut s_b).map_err(|_| 934)?;
+    io_b.clear();
+    let n_rest = cli
+        .send_data(sid, &payload_20k[n_first..], true, &mut io_b)
+        .map_err(|_| 935)?;
+    check(n_rest == 20_000 - 16_375, 936)?;
+    s_b.clear();
+    let _ = srv.step(io_b.as_bytes(), &mut s_b).map_err(|_| 937)?;
+
+    // Complete stream 1 on server, then verify a late HEADERS frame from client triggers STREAM_CLOSED.
+    s_b.clear();
+    srv.send_response_headers(sid, StatusCode::OK, &empty_h, None, Some(0), true, &mut s_b)
+        .map_err(|_| 938)?;
+    io_b.clear();
+    FrameHeader {
+        length: 1,
+        frame_type: FRAME_HEADERS,
+        flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+        stream_id: sid,
+    }
+    .encode(&mut io_b)
+    .map_err(|_| 939)?;
+    io_b.put_u8(0x82).map_err(|_| 939)?;
+    s_b.clear();
+    check(
+        srv.step(io_b.as_bytes(), &mut s_b)
+            .err()
+            .is_some_and(|e| e.code == H2ErrorCode::StreamClosed),
+        940,
+    )?;
+
+    // 3. Outbound validation: invalid scheme/path rejected; HEAD response with Content-Length: 500 + 0 DATA succeeds.
+    io_b.clear();
+    check(
+        cli.send_request_headers(
+            Method::Get,
+            "bad scheme",
+            "a.com",
+            "/",
+            &empty_h,
+            true,
+            &mut io_b,
+        )
+        .is_err(),
+        941,
+    )?;
+    check(
+        cli.send_request_headers(
+            Method::Get,
+            "https",
+            "a.com",
+            "*",
+            &empty_h,
+            true,
+            &mut io_b,
+        )
+        .is_err(),
+        942,
+    )?;
+    let mut cli2 = H2Connection::new(H2Role::Client, limits);
+    cli2.mark_preface_verified();
+    let mut srv2 = H2Connection::new(H2Role::Server, limits);
+    srv2.mark_preface_verified();
+    io_b.clear();
+    let head_sid = cli2
+        .send_request_headers(
+            Method::Head,
+            "https",
+            "a.com",
+            "/file",
+            &empty_h,
+            true,
+            &mut io_b,
+        )
+        .map_err(|_| 943)?;
+    s_b.clear();
+    let _ = srv2.step(io_b.as_bytes(), &mut s_b).map_err(|_| 944)?;
+    s_b.clear();
+    srv2.send_response_headers(
+        head_sid,
+        StatusCode::OK,
+        &empty_h,
+        None,
+        Some(500),
+        true,
+        &mut s_b,
+    )
+    .map_err(|_| 945)?;
+    io_b.clear();
+    let (_, head_ev) = cli2.step(s_b.as_bytes(), &mut io_b).map_err(|_| 946)?;
+    check(
+        matches!(
+            head_ev,
+            Some(H2Event::ResponseHeaders {
+                status: StatusCode::OK,
+                end_stream: true,
+                ..
+            })
+        ),
+        947,
+    )?;
+    Ok(())
+}
+
+#[cfg(not(miri))]
+#[allow(clippy::too_many_lines)]
+fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
+    use rcore_http::{
+        ArenaHttpExt, ConnPoolConfig, Origin, WsCloseCode, WsError, WsLimits, WsMessageKind,
+        WsStream,
+    };
+
+    #[derive(Clone, Copy)]
+    struct SimClk<'a> {
+        ns: &'a Cell<u64>,
+    }
+    impl rcore_time::Clock for SimClk<'_> {
+        fn now(&self) -> rcore_time::Instant {
+            rcore_time::Instant::from_nanos(self.ns.get())
+        }
+        fn unix_now(&self) -> UnixTimestamp {
+            UnixTimestamp::from_secs(1_765_000_000)
+        }
+    }
+
+    struct PreTcp<const N: usize> {
+        q: core::cell::RefCell<rcore_collections::InlineVec<rcore_io::TcpConn, N>>,
+    }
+    impl<const N: usize> rcore_dns::DnsSocketFactory for PreTcp<N> {
+        fn open_tcp(&self, _ipv6: bool) -> Result<rcore_io::TcpConn, rcore_sys::Errno> {
+            self.q.borrow_mut().pop().ok_or(rcore_sys::Errno::EMFILE)
+        }
+    }
+
+    let args = ProcessArgs::empty();
+    let mut map = MemoryMap::new(24 * 1024 * 1024, &args).map_err(|_| 950)?;
+    let mut arena = map.arena();
+
+    // Small 4 KiB IoPool buffers to prove 32 KiB single WebSocket frames stream across chunks!
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4854_5450_9999), 2, 1);
+    sim_cfg.io_bufs_per_shard = 64;
+    sim_cfg.io_buf_size = 4_096;
+    sim_cfg.node_partition_bytes = 2 * 1024 * 1024;
+    sim_cfg.net.max_sockets = 64;
+    sim_cfg.net.packet_pool_cap = 256;
+    sim_cfg.profile.tcp_split_ppm = 700_000;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 951)?;
+
+    let (http_ln, http_addr) = sim.bind_tcp_listener(0, 8080).map_err(|_| 952)?;
+    let (ws_ln, ws_addr) = sim.bind_tcp_listener(0, 8081).map_err(|_| 953)?;
+
+    let done_bits: &_ = arena.alloc_val(Cell::new(0u32)).map_err(|_| 954)?;
+    let mono_ns: &_ = arena.alloc_val(Cell::new(0u64)).map_err(|_| 954)?;
+    let clk: &_ = arena.alloc_val(SimClk { ns: mono_ns }).map_err(|_| 955)?;
+    let tcp_factory: &PreTcp<8> = arena
+        .alloc_val(PreTcp {
+            q: core::cell::RefCell::new(rcore_collections::InlineVec::new()),
+        })
+        .map_err(|_| 956)?;
+    for _ in 0..4 {
+        let s = sim.open_tcp_socket(1).map_err(|_| 956)?;
+        let _ = tcp_factory.q.borrow_mut().try_push(s);
+    }
+    let h2_big_sock = sim.open_tcp_socket(1).map_err(|_| 957)?;
+    let ws_cli_sock = sim.open_tcp_socket(1).map_err(|_| 957)?;
+
+    // Node 0: HTTP/1.1 + h2c server (with 128 KiB IoPool-independent H2 upload test? Note: buffered PendingH2Req
+    // uses a single IoBuf so test 3 KiB upload on 4 KiB IoBuf + 32 KiB multi-frame response? Wait: response scratch is 96 KiB!)
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+        let mut srv_cfg = ServerConfig::STANDARD;
+        srv_cfg.max_response_body_bytes = 96 * 1024;
+        let srv = arena
+            .carve_http_server(pool0, srv_cfg, 4)
+            .map_err(|_| 958)?;
+        let mut r = RadixRouter::<u8, 8>::new();
+        r.get("/hello", 1).map_err(|_| 959)?;
+        r.get("/files/*rest", 2).map_err(|_| 959)?;
+        r.post("/echo", 3).map_err(|_| 959)?;
+        let router: &_ = arena.alloc_val(r).map_err(|_| 959)?;
+        let ws_srv_backing = arena.alloc_uninit::<u8>(40 * 1024).map_err(|_| 960)?;
+
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            srv.serve_listener(ctx0, &http_ln, clk, None, Some(2), |req, res| {
+                router.dispatch(req, res, |id, _params, req, res| match id {
+                    1 => {
+                        let host = req.host().unwrap_or("none");
+                        let sc = req.scheme.unwrap_or("none");
+                        let _ = res.write_body(sc.as_bytes());
+                        let _ = res.write_body(b":");
+                        let _ = res.write_body(host.as_bytes());
+                    }
+                    2 => res.text(StatusCode::OK, "wildcard"),
+                    3 => {
+                        res.set_status(StatusCode::OK);
+                        let _ = res.write_body(req.body);
+                    }
+                    _ => res.empty(StatusCode::NOT_FOUND),
+                });
+            })
+            .await;
+            let _ = ctx0.close_raw(http_ln.into_raw(), None).await;
+        });
+
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            let mut srng = Rng::from_seed(Seed::from_u64(0x9001));
+            let dl = ctx0.deadline_in(Duration::from_secs_saturating(3));
+            if let Ok(c) = ctx0.accept(&ws_ln, Some(dl)).await
+                && let Ok((_, mut ws)) = srv
+                    .accept_websocket(
+                        ctx0,
+                        rcore_http::HttpTransport::Plain(c),
+                        None,
+                        WsLimits::STANDARD,
+                    )
+                    .await
+            {
+                let mut wb = ByteBuf::from_uninit_slice(ws_srv_backing);
+                if let Ok((WsMessageKind::Binary, n)) = ws
+                    .recv_message(ctx0, pool0, &mut wb, &mut srng, Some(dl))
+                    .await
+                {
+                    let _ = ws
+                        .send_pong(ctx0, pool0, b"pong-42", &mut srng, Some(dl))
+                        .await;
+                    let _ = ws
+                        .send_binary(ctx0, pool0, &wb.as_bytes()[..n], &mut srng, Some(dl))
+                        .await;
+                    let _ = ws
+                        .send_close(ctx0, pool0, WsCloseCode::Normal, "bye", &mut srng, Some(dl))
+                        .await;
+                }
+                ws.close(ctx0, pool0, Some(dl)).await;
+            }
+            let _ = ctx0.close_raw(ws_ln.into_raw(), None).await;
+        });
+    }
+
+    // Node 1: Clients testing dot-segment normalization, default Host + case-insensitive ConnPool,
+    // and 32 KiB single-frame WebSocket send/recv over 4 KiB IoPool + Pong payload + post-Close rejection!
+    if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+        let cp = arena
+            .carve_conn_pool(ConnPoolConfig::default())
+            .map_err(|_| 961)?;
+        let h2_conn = arena
+            .carve_h2_conn(H2Role::Client, HttpLimits::STANDARD)
+            .map_err(|_| 962)?;
+        let b_pool = arena.alloc_uninit::<u8>(256).map_err(|_| 963)?;
+        let b_h2 = arena.alloc_uninit::<u8>(4096).map_err(|_| 963)?;
+        let ws_cli_backing = arena.alloc_uninit::<u8>(40 * 1024).map_err(|_| 964)?;
+        #[allow(clippy::cast_possible_truncation)]
+        let ws_big_payload: &[u8] = arena
+            .alloc_with(32 * 1024, |i| (i & 0xFF) as u8)
+            .map_err(|_| 964)?;
+        let http_ip = http_addr.ip();
+
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x9002));
+            let mut out = ByteBuf::from_uninit_slice(b_pool);
+            let mut ip_str = rcore_bytes::InlineStr::<48>::new();
+            let _ = core::fmt::Write::write_fmt(&mut ip_str, format_args!("{http_ip}"));
+            let mut exp_body = rcore_bytes::InlineStr::<64>::new();
+            let _ = core::fmt::Write::write_fmt(&mut exp_body, format_args!("http:{http_ip}:8080"));
+            // 1. ConnPool with IP literal & no `.host(...)` + `/files/%2e%2e/hello` dot-segment normalization!
+            let r1 = cp
+                .send(
+                    ctx1,
+                    pool1,
+                    tcp_factory,
+                    None,
+                    None,
+                    clk,
+                    &mut crng,
+                    Origin::http(ip_str.as_str(), 8080),
+                    &ClientRequest::get("/files/%2e%2e/hello"),
+                    &mut out,
+                )
+                .await;
+            let ok1 = r1.is_ok_and(|r| r.status == StatusCode::OK)
+                && out.as_bytes() == exp_body.as_bytes();
+            out.clear();
+            // Second request reuses pooled slot (`hits == 1`).
+            let r2 = cp
+                .send(
+                    ctx1,
+                    pool1,
+                    tcp_factory,
+                    None,
+                    None,
+                    clk,
+                    &mut crng,
+                    Origin::http(ip_str.as_str(), 8080),
+                    &ClientRequest::get("/files/../hello"),
+                    &mut out,
+                )
+                .await;
+            let ok2 = r2.is_ok_and(|r| r.status == StatusCode::OK)
+                && out.as_bytes() == exp_body.as_bytes()
+                && cp.stats().hits == 1;
+            cp.close_all_idle(ctx1, pool1).await;
+            if ok1 && ok2 {
+                done_bits.set(done_bits.get() | 1);
+            }
+        });
+
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
+            if ctx1
+                .connect(&h2_big_sock, http_addr, Some(dl))
+                .await
+                .is_ok()
+            {
+                let mut out = ByteBuf::from_uninit_slice(b_h2);
+                let req = ClientRequest::get("/files/../hello")
+                    .scheme("http")
+                    .host("svc.local:8080");
+                if let Ok(resp) =
+                    http2_request(ctx1, &h2_big_sock, pool1, h2_conn, &req, &mut out).await
+                    && resp.status == StatusCode::OK
+                    && out.as_bytes() == b"http:svc.local:8080"
+                {
+                    done_bits.set(done_bits.get() | 2);
+                }
+            }
+            let _ = ctx1.close_raw(h2_big_sock.into_raw(), None).await;
+        });
+
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x9003));
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
+            if ctx1.connect(&ws_cli_sock, ws_addr, Some(dl)).await.is_ok()
+                && let Ok(mut ws) = WsStream::connect_plain(
+                    ctx1,
+                    pool1,
+                    ws_cli_sock,
+                    "10.0.0.1:8081",
+                    "/ws",
+                    None,
+                    WsLimits::STANDARD,
+                    &mut crng,
+                    Some(dl),
+                )
+                .await
+            {
+                let mut wb = ByteBuf::from_uninit_slice(ws_cli_backing);
+                let sent_ok = ws
+                    .send_binary(ctx1, pool1, ws_big_payload, &mut crng, Some(dl))
+                    .await
+                    .is_ok();
+                let pong_ok = matches!(
+                    ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl))
+                        .await,
+                    Ok((WsMessageKind::Pong, 7))
+                ) && wb.as_bytes() == b"pong-42";
+                wb.clear();
+                let bin_ok = matches!(
+                    ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl)).await,
+                    Ok((WsMessageKind::Binary, n)) if n == 32 * 1024
+                ) && wb.as_bytes() == ws_big_payload;
+                wb.clear();
+                let close_ok = matches!(
+                    ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl))
+                        .await,
+                    Ok((WsMessageKind::Close(Some(1000)), 0))
+                );
+                let after_close_rejected = matches!(
+                    ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl))
+                        .await,
+                    Err(WsError::Closed(_))
+                ) && matches!(
+                    ws.send_text(ctx1, pool1, "late", &mut crng, Some(dl)).await,
+                    Err(WsError::Closed(_))
+                );
+                ws.close(ctx1, pool1, Some(dl)).await;
+                if sent_ok && pong_ok && bin_ok && close_ok && after_close_rejected {
+                    done_bits.set(done_bits.get() | 4);
+                }
+            }
+        });
+    }
+
+    let _ = sim.run_until(5_000_000_000, 300_000);
+    check(done_bits.get() == 0b111, 965)?;
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_h1_invariants()?;
     test_hpack_and_h2_invariants()?;
     test_semantics_invariants()?;
     test_ws_rfc6455_and_fuzz()?;
+    test_m6_audit_sans_io_regressions()?;
     {
         let mut backing = [MaybeUninit::uninit(); 64];
         let mut bb = ByteBuf::from_uninit_slice(&mut backing);
@@ -3423,6 +4035,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_m6_ws_https_and_connpool_dst()?;
     #[cfg(not(miri))]
     test_m6_https_h1_stale_retry_and_plain_ws_dst()?;
+    #[cfg(not(miri))]
+    test_m6_audit_async_ws_h2_and_server_dst()?;
     #[cfg(not(miri))]
     test_real_linux_uring_e2e(args)?;
     #[cfg(not(miri))]

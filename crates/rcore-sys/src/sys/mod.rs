@@ -21,10 +21,10 @@ pub use linux::{CStrPtr, RawProcessSpawnSpec, spawn_execveat_pidfd};
 #[cfg(all(target_os = "linux", not(miri)))]
 pub use linux::{
     MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
-    PROT_NONE, PROT_READ, PROT_WRITE, bind_raw, getsockname_raw, io_uring_enter_raw,
-    io_uring_register_raw, io_uring_setup_raw, listen_raw, madvise_region, mkdirat_raw,
-    mlock_region, mmap_anonymous, mmap_shared_fd, mprotect_region, munmap_region, openat2_raw,
-    setsockopt_raw, socket_raw, symlinkat_raw, unlinkat_raw,
+    PROT_NONE, PROT_READ, PROT_WRITE, bind_raw, getpeername_raw, getsockname_raw,
+    io_uring_enter_raw, io_uring_register_raw, io_uring_setup_raw, listen_raw, madvise_region,
+    mkdirat_raw, mlock_region, mmap_anonymous, mmap_shared_fd, mprotect_region, munmap_region,
+    openat2_raw, setsockopt_raw, socket_raw, symlinkat_raw, unlinkat_raw,
 };
 #[cfg(target_os = "linux")]
 pub use linux::{

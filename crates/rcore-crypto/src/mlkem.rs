@@ -135,6 +135,13 @@ impl Zeroize for MlKemSharedSecret {
     }
 }
 
+impl crate::subtle::ConstantTimeEq for MlKemSharedSecret {
+    #[inline]
+    fn ct_eq(&self, other: &Self) -> Choice {
+        crate::subtle::ct_eq_fixed(self.0.expose_secret(), other.0.expose_secret())
+    }
+}
+
 impl MlKemSharedSecret {
     pub const LEN: usize = 32;
 
@@ -1110,6 +1117,22 @@ fn mlkem_decaps_internal<const K: usize, const CT_LEN: usize>(
     k_bar.zeroize();
 
     MlKemSharedSecret(secret_bytes)
+}
+
+/// Disassembly audit anchor keeping both scalar and SIMD ML-KEM `Poly` NTT/mul/reduce live under LTO.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __audit_mlkem_poly_ops(a: &mut [i16; N], b: &[i16; N]) {
+    let mut pa = Poly(*a);
+    let mut pb = Poly(*b);
+    pa.ntt_with_features(CpuFeatures::BASELINE);
+    pb.ntt_with_features(CpuFeatures::BASELINE);
+    let mut acc = Poly::default();
+    pa.mul_ntt_acc(&pb, &mut acc);
+    acc.inv_ntt_with_features(CpuFeatures::BASELINE);
+    acc.ntt();
+    acc.inv_ntt();
+    *a = acc.0;
 }
 
 /// Dual-ISA NTT/INTT equivalence self-test (`CpuFeatures::BASELINE` vs `CpuFeatures::cached()`).

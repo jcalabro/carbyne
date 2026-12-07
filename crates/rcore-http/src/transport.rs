@@ -39,6 +39,20 @@ impl From<TlsStreamError> for TransportError {
     }
 }
 
+impl core::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "transport I/O error: {e:?}"),
+            Self::Tls(e) => write!(f, "transport TLS error: {e}"),
+            Self::UnexpectedEof => f.write_str("unexpected transport EOF"),
+            Self::PoolExhausted => f.write_str("transport I/O buffer pool exhausted"),
+            Self::BufferFull => f.write_str("transport buffer full"),
+        }
+    }
+}
+
+impl core::error::Error for TransportError {}
+
 /// Async transport abstraction over plain [`TcpConn`] or PQ-first [`TlsStream`].
 #[derive(Debug)]
 pub enum HttpTransport<'t> {

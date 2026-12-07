@@ -71,6 +71,39 @@ impl H1Error {
     }
 }
 
+impl core::fmt::Display for H1Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::MalformedRequestLine => "malformed HTTP/1.x request line",
+            Self::MalformedStatusLine => "malformed HTTP/1.x status line",
+            Self::UnsupportedVersion => "unsupported HTTP version",
+            Self::UriTooLong => "request-target URI too long",
+            Self::InvalidTarget => "invalid HTTP request-target",
+            Self::HeadersTooLarge => "HTTP header block too large",
+            Self::TooManyHeaders => "too many HTTP headers",
+            Self::InvalidHeaderName => "invalid HTTP header name",
+            Self::InvalidHeaderValue => "invalid HTTP header value",
+            Self::ObsFoldForbidden => "obsolete HTTP line folding forbidden",
+            Self::MissingHost => "missing required Host header",
+            Self::DuplicateHost => "duplicate Host header",
+            Self::InvalidHost => "invalid Host header authority",
+            Self::HostTargetMismatch => "Host header mismatches request-target authority",
+            Self::ConflictingFraming => "conflicting Transfer-Encoding and Content-Length",
+            Self::InvalidContentLength => "invalid Content-Length header",
+            Self::InvalidTransferEncoding => "invalid or unsupported Transfer-Encoding",
+            Self::TransferEncodingInHttp10 => "Transfer-Encoding forbidden in HTTP/1.0",
+            Self::ExpectationFailed => "unsupported Expect header value",
+            Self::BodyTooLarge => "HTTP message body exceeds configured limit",
+            Self::InvalidChunkedEncoding => "malformed HTTP/1.1 chunked encoding",
+            Self::InvalidH2cUpgrade => "invalid HTTP/1.1 h2c upgrade headers",
+            Self::Capacity => "output buffer capacity exceeded",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for H1Error {}
+
 /// Result of attempting to parse an HTTP/1.x head from a byte buffer.
 #[derive(Debug)]
 pub enum H1ParseStatus<T> {
@@ -480,11 +513,23 @@ fn encode_request_head_inner<const N: usize>(
     }) {
         return Err(CapError);
     }
+    let host_count = headers.count_known(WellKnownHeader::Host);
+    if host_count > 1 {
+        return Err(CapError);
+    }
+    if let Some(hv) = headers.get_known(WellKnownHeader::Host) {
+        let Some(hs) = hv.as_str() else {
+            return Err(CapError);
+        };
+        if Authority::parse_http_host(hs).is_err() {
+            return Err(CapError);
+        }
+    }
     if let Some(h) = host {
         if Authority::parse_http_host(h).is_err() {
             return Err(CapError);
         }
-    } else if version == Version::Http11 && headers.get_known(WellKnownHeader::Host).is_none() {
+    } else if version == Version::Http11 && host_count == 0 {
         return Err(CapError);
     }
 
@@ -546,8 +591,8 @@ pub struct ChunkedDecoder {
 pub enum ChunkStep {
     /// Produced bytes into `out` and consumed `consumed` bytes from `src`; call again or read more.
     Progress { consumed: usize, written: usize },
-    /// Reached terminal `0\r\n...trailers...\r\n`; `consumed` bytes taken from `src`.
-    Done { consumed: usize },
+    /// Reached terminal `0\r\n...trailers...\r\n`; `consumed` bytes taken from `src`, `written` payload bytes emitted in this call.
+    Done { consumed: usize, written: usize },
     /// Need more input bytes before advancing.
     NeedMore,
     /// Output buffer `out` is full; drain `out` and call again without consuming more input.
@@ -591,7 +636,7 @@ impl ChunkedDecoder {
         loop {
             let rem = src.get(consumed..).unwrap_or(&[]);
             match self.state {
-                ChunkState::Done => return Ok(ChunkStep::Done { consumed }),
+                ChunkState::Done => return Ok(ChunkStep::Done { consumed, written }),
                 ChunkState::SizeLine => {
                     let Some(crlf) = find_crlf(rem) else {
                         if rem.contains(&b'\n') || rem.len() > self.max_line_bytes {
@@ -692,7 +737,7 @@ impl ChunkedDecoder {
                     if crlf == 0 {
                         consumed += 2;
                         self.state = ChunkState::Done;
-                        return Ok(ChunkStep::Done { consumed });
+                        return Ok(ChunkStep::Done { consumed, written });
                     }
                     self.trailer_count += 1;
                     self.overhead_bytes = self.overhead_bytes.saturating_add(crlf + 2);
@@ -790,11 +835,19 @@ fn parse_request_line(line: &[u8]) -> Result<(Method<'_>, Uri<'_>, UriForm, Vers
     let target_str = core::str::from_utf8(target_bytes).map_err(|_| H1Error::InvalidTarget)?;
     let (target, form) = Uri::parse_http_target(target_str).map_err(|_| H1Error::InvalidTarget)?;
 
-    // RFC 9112 §3.2.3/3.2.4: authority-form only with CONNECT, asterisk-form only with OPTIONS.
-    if form == UriForm::Authority && method != Method::Connect {
+    // RFC 9112 §3.2.2-3.2.4: authority-form iff CONNECT; asterisk-form only with OPTIONS;
+    // absolute-form HTTP requests must use `http` or `https` scheme.
+    if (form == UriForm::Authority) != (method == Method::Connect) {
         return Err(H1Error::InvalidTarget);
     }
     if form == UriForm::Asterisk && method != Method::Options {
+        return Err(H1Error::InvalidTarget);
+    }
+    if form == UriForm::Absolute
+        && !target
+            .scheme()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+    {
         return Err(H1Error::InvalidTarget);
     }
 
@@ -947,7 +1000,15 @@ fn validate_request_host<'a, const N: usize>(
         .and_then(HeaderValue::as_str)
         .ok_or(H1Error::InvalidHost)?;
     let auth = Authority::parse_http_host(raw_host).map_err(|_| H1Error::InvalidHost)?;
-    if target_form == UriForm::Absolute
+    if target_form == UriForm::Authority {
+        let Some(t_auth) = target.authority() else {
+            return Err(H1Error::InvalidTarget);
+        };
+        if !t_auth.host_str().eq_ignore_ascii_case(auth.host_str()) || t_auth.port() != auth.port()
+        {
+            return Err(H1Error::HostTargetMismatch);
+        }
+    } else if target_form == UriForm::Absolute
         && let Some(t_auth) = target.authority()
     {
         let default_port = target.scheme().and_then(|s| {
@@ -1013,14 +1074,10 @@ fn determine_response_framing<const N: usize>(
     dups: u64,
     limits: &HttpLimits,
 ) -> Result<BodyFraming, H1Error> {
-    if request_method == Method::Connect && status.is_success() {
-        return Ok(BodyFraming::Tunnel);
-    }
-    if request_method == Method::Head || status.forbids_body() {
-        return Ok(BodyFraming::None);
-    }
     let has_te = (seen & WellKnownHeader::TransferEncoding.bit()) != 0;
     let has_cl = (seen & WellKnownHeader::ContentLength.bit()) != 0;
+    let is_connect_2xx = request_method == Method::Connect && status.is_success();
+
     if has_te && has_cl {
         return Err(H1Error::ConflictingFraming);
     }
@@ -1028,13 +1085,32 @@ fn determine_response_framing<const N: usize>(
         if version == Version::Http10 {
             return Err(H1Error::TransferEncodingInHttp10);
         }
-        return validate_transfer_encoding(headers);
+        // RFC 9112 §6.1 / §6.3: Transfer-Encoding MUST NOT appear in 1xx, 204, or 2xx CONNECT.
+        if status.is_informational() || status == StatusCode::NO_CONTENT || is_connect_2xx {
+            return Err(H1Error::InvalidTransferEncoding);
+        }
+        let te_framing = validate_transfer_encoding(headers)?;
+        if request_method == Method::Head || status == StatusCode::NOT_MODIFIED {
+            return Ok(BodyFraming::None);
+        }
+        return Ok(te_framing);
     }
     if has_cl {
         if (dups & WellKnownHeader::ContentLength.bit()) != 0 {
             return Err(H1Error::ConflictingFraming);
         }
         let len = parse_strict_content_length(headers)?;
+        if (status.is_informational() || status == StatusCode::NO_CONTENT || is_connect_2xx)
+            && len != 0
+        {
+            return Err(H1Error::InvalidContentLength);
+        }
+        if is_connect_2xx {
+            return Ok(BodyFraming::Tunnel);
+        }
+        if request_method == Method::Head || status.forbids_body() {
+            return Ok(BodyFraming::None);
+        }
         if len > limits.max_body_bytes {
             return Err(H1Error::BodyTooLarge);
         }
@@ -1043,6 +1119,12 @@ fn determine_response_framing<const N: usize>(
         } else {
             BodyFraming::ContentLength(len)
         });
+    }
+    if is_connect_2xx {
+        return Ok(BodyFraming::Tunnel);
+    }
+    if request_method == Method::Head || status.forbids_body() {
+        return Ok(BodyFraming::None);
     }
     Ok(BodyFraming::CloseDelimited)
 }

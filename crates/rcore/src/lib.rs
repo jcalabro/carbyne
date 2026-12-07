@@ -89,6 +89,8 @@ pub mod prelude {
     pub use rcore_collections::ArenaCollectionsExt;
     #[cfg(feature = "dns")]
     pub use rcore_dns::ArenaDnsExt;
+    #[cfg(feature = "http")]
+    pub use rcore_http::ArenaHttpExt;
     #[cfg(feature = "io")]
     pub use rcore_io::ArenaIoExt;
     #[cfg(feature = "net")]

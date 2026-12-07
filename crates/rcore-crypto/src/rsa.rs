@@ -105,6 +105,21 @@ impl RsaHash {
     }
 }
 
+/// X.509 SPKI algorithm restriction recorded when parsing an RSA public key (RFC 4055 / RFC 8446 §4.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RsaKeyRestriction {
+    /// `rsaEncryption` (`1.2.840.113549.1.1.1`) or raw PKCS#1 components: usable with PKCS#1 v1.5
+    /// and TLS 1.3 `rsa_pss_rsae_*`.
+    RsaEncryption,
+    /// `id-RSASSA-PSS` (`1.2.840.113549.1.1.10`): usable ONLY with RSASSA-PSS (never PKCS#1 v1.5).
+    /// When `RSASSA-PSS-params` are present on the SPKI, `hash` and `min_salt_len` constrain all
+    /// signature verifications performed with this key (RFC 4055 §3.1).
+    PssOnly {
+        hash: Option<RsaHash>,
+        min_salt_len: Option<usize>,
+    },
+}
+
 /// Error returned by RSA key parsing or signature verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RsaError {
@@ -115,6 +130,7 @@ pub enum RsaError {
     Der(DerError),
     InvalidSignatureLength,
     SignatureOutOfRange,
+    KeyRestrictionMismatch,
     VerificationFailed,
 }
 
@@ -132,6 +148,9 @@ impl fmt::Display for RsaError {
                 f.write_str("RSA signature length does not match modulus")
             }
             Self::SignatureOutOfRange => f.write_str("RSA signature integer >= modulus"),
+            Self::KeyRestrictionMismatch => {
+                f.write_str("RSA signature algorithm violates SubjectPublicKeyInfo key restriction")
+            }
             Self::VerificationFailed => f.write_str("RSA signature verification failed"),
         }
     }
@@ -149,6 +168,7 @@ pub struct RsaPublicKey {
     n_bits: usize,
     n0_inv: u64,
     e: u32,
+    restriction: RsaKeyRestriction,
 }
 
 impl fmt::Debug for RsaPublicKey {
@@ -225,6 +245,7 @@ impl RsaPublicKey {
             n_bits,
             n0_inv,
             e,
+            restriction: RsaKeyRestriction::RsaEncryption,
         })
     }
 
@@ -243,29 +264,57 @@ impl RsaPublicKey {
     }
 
     /// Parses a DER-encoded X.509 `SubjectPublicKeyInfo` containing an `rsaEncryption`
-    /// (`1.2.840.113549.1.1.1`) or `id-RSASSA-PSS` (`1.2.840.113549.1.1.10`, RFC 4055) public key.
+    /// (`1.2.840.113549.1.1.1`) or `id-RSASSA-PSS` (`1.2.840.113549.1.1.10`, RFC 4055) public key,
+    /// recording the SPKI [`RsaKeyRestriction`] on the returned key.
     pub fn from_spki_der(spki_der: &[u8]) -> Result<Self, RsaError> {
         let mut reader = DerReader::new(spki_der);
-        let pkcs1 = reader
+        let (restriction, pkcs1) = reader
             .read_sequence(|seq| {
-                seq.read_sequence(|alg| {
+                let restriction = seq.read_sequence(|alg| {
                     let alg_oid = alg.read_oid()?;
                     if alg_oid == oid::RSA_ENCRYPTION {
                         alg.read_null()?;
+                        Ok(RsaKeyRestriction::RsaEncryption)
                     } else if alg_oid == oid::RSASSA_PSS {
-                        if !alg.is_empty() {
-                            validate_rsassa_pss_params(alg)?;
+                        if alg.is_empty() {
+                            Ok(RsaKeyRestriction::PssOnly {
+                                hash: None,
+                                min_salt_len: None,
+                            })
+                        } else {
+                            let (h, salt_len) = parse_rsassa_pss_params(alg)?;
+                            Ok(RsaKeyRestriction::PssOnly {
+                                hash: Some(h),
+                                min_salt_len: Some(salt_len),
+                            })
                         }
                     } else {
-                        return Err(DerError::InvalidOid);
+                        Err(DerError::InvalidOid)
                     }
-                    Ok(())
                 })?;
-                seq.read_bit_string_bytes()
+                let pkcs1 = seq.read_bit_string_bytes()?;
+                Ok((restriction, pkcs1))
             })
             .map_err(RsaError::Der)?;
         reader.finish().map_err(RsaError::Der)?;
-        Self::from_pkcs1_der(pkcs1)
+        let mut key = Self::from_pkcs1_der(pkcs1)?;
+        key.restriction = restriction;
+        Ok(key)
+    }
+
+    /// Returns the X.509 SPKI algorithm restriction associated with this key.
+    #[must_use]
+    #[inline]
+    pub const fn restriction(&self) -> RsaKeyRestriction {
+        self.restriction
+    }
+
+    /// Returns a copy of this key with an explicit [`RsaKeyRestriction`].
+    #[must_use]
+    #[inline]
+    pub const fn with_restriction(mut self, restriction: RsaKeyRestriction) -> Self {
+        self.restriction = restriction;
+        self
     }
 
     /// Modulus length in bits.
@@ -303,12 +352,17 @@ impl RsaPublicKey {
     }
 
     /// Verifies an RSASSA-PKCS1-v1.5 signature over a pre-computed digest.
+    ///
+    /// Rejects keys restricted to `id-RSASSA-PSS` with [`RsaError::KeyRestrictionMismatch`].
     pub fn verify_pkcs1v15_prehash(
         &self,
         hash: RsaHash,
         digest: &[u8],
         signature: &[u8],
     ) -> Result<(), RsaError> {
+        if matches!(self.restriction, RsaKeyRestriction::PssOnly { .. }) {
+            return Err(RsaError::KeyRestrictionMismatch);
+        }
         if digest.len() != hash.digest_len() {
             return Err(RsaError::VerificationFailed);
         }
@@ -401,6 +455,14 @@ impl RsaPublicKey {
         signature: &[u8],
         expected_salt_len: Option<usize>,
     ) -> Result<(), RsaError> {
+        if let RsaKeyRestriction::PssOnly {
+            hash: Some(req_hash),
+            ..
+        } = self.restriction
+            && req_hash != hash
+        {
+            return Err(RsaError::KeyRestrictionMismatch);
+        }
         let h_len = hash.digest_len();
         if digest.len() != h_len {
             return Err(RsaError::VerificationFailed);
@@ -458,6 +520,14 @@ impl RsaPublicKey {
             return Err(RsaError::VerificationFailed);
         }
         let salt = &db[sep_idx + 1..db_len];
+        if let RsaKeyRestriction::PssOnly {
+            min_salt_len: Some(min_s),
+            ..
+        } = self.restriction
+            && salt.len() < min_s
+        {
+            return Err(RsaError::KeyRestrictionMismatch);
+        }
         if let Some(want_s) = expected_salt_len
             && salt.len() != want_s
         {
@@ -521,53 +591,89 @@ impl RsaPublicKey {
     }
 }
 
-/// Validates RFC 4055 §3.1 `RSASSA-PSS-params` syntax when present on an `id-RSASSA-PSS` SPKI.
-fn validate_rsassa_pss_params(alg: &mut DerReader<'_>) -> Result<(), DerError> {
+/// Parses and validates strict DER RFC 4055 §3.1 `RSASSA-PSS-params` (`SEQUENCE`), enforcing:
+/// - `[0] hashAlgorithm` must be present and one of SHA-256/384/512 (omitted defaults to SHA-1, rejected).
+/// - `[1] maskGenAlgorithm` must be `id-mgf1` with the same SHA-256/384/512 hash (omitted defaults to `mgf1SHA1`, rejected).
+/// - `[2] saltLength` defaults to `20` when omitted; explicit encoding of `DEFAULT` `20` is rejected per ITU-T X.690 §11.5.
+/// - `[3] trailerField` defaults to `1` (`0xBC`) and must be omitted in canonical DER per ITU-T X.690 §11.5.
+pub fn parse_rsassa_pss_params(alg: &mut DerReader<'_>) -> Result<(RsaHash, usize), DerError> {
+    let map_hash_oid = |h_oid: &[u8]| -> Result<RsaHash, DerError> {
+        if h_oid == oid::SHA256 {
+            Ok(RsaHash::Sha256)
+        } else if h_oid == oid::SHA384 {
+            Ok(RsaHash::Sha384)
+        } else if h_oid == oid::SHA512 {
+            Ok(RsaHash::Sha512)
+        } else {
+            Err(DerError::InvalidOid)
+        }
+    };
+
     alg.read_sequence(|params| {
-        if params.peek_tag() == Some(tag::context_constructed(0)) {
-            params.read_nested(tag::context_constructed(0), |inner| {
-                inner.read_sequence(|hash_alg| {
-                    let _ = hash_alg.read_oid()?;
-                    if !hash_alg.is_empty() {
-                        hash_alg.read_null()?;
-                    }
-                    Ok(())
-                })
-            })?;
+        if params.peek_tag() != Some(tag::context_constructed(0)) {
+            // Omitted `hashAlgorithm` defaults to SHA-1 per RFC 4055 §3.1.
+            return Err(DerError::InvalidOid);
         }
-        if params.peek_tag() == Some(tag::context_constructed(1)) {
-            params.read_nested(tag::context_constructed(1), |inner| {
-                inner.read_sequence(|mgf_alg| {
-                    let mgf_oid = mgf_alg.read_oid()?;
-                    if mgf_oid != oid::MGF1 {
-                        return Err(DerError::InvalidOid);
-                    }
-                    mgf_alg.read_sequence(|mgf_hash| {
-                        let _ = mgf_hash.read_oid()?;
-                        if !mgf_hash.is_empty() {
-                            mgf_hash.read_null()?;
-                        }
-                        Ok(())
-                    })
-                })
-            })?;
+        let hash = params.read_nested(tag::context_constructed(0), |inner| {
+            inner.read_sequence(|hash_alg| {
+                let h = map_hash_oid(hash_alg.read_oid()?)?;
+                if !hash_alg.is_empty() {
+                    hash_alg.read_null()?;
+                }
+                Ok(h)
+            })
+        })?;
+
+        if params.peek_tag() != Some(tag::context_constructed(1)) {
+            // Omitted `maskGenAlgorithm` defaults to `mgf1SHA1` per RFC 4055 §3.1.
+            return Err(DerError::InvalidOid);
         }
-        if params.peek_tag() == Some(tag::context_constructed(2)) {
+        let mgf_hash = params.read_nested(tag::context_constructed(1), |inner| {
+            inner.read_sequence(|mgf_alg| {
+                let mgf_oid = mgf_alg.read_oid()?;
+                if mgf_oid != oid::MGF1 {
+                    return Err(DerError::InvalidOid);
+                }
+                mgf_alg.read_sequence(|mgf_h| {
+                    let h = map_hash_oid(mgf_h.read_oid()?)?;
+                    if !mgf_h.is_empty() {
+                        mgf_h.read_null()?;
+                    }
+                    Ok(h)
+                })
+            })
+        })?;
+        if mgf_hash != hash {
+            return Err(DerError::InvalidOid);
+        }
+
+        let salt_len = if params.peek_tag() == Some(tag::context_constructed(2)) {
             params.read_nested(tag::context_constructed(2), |inner| {
-                let _ = inner.read_positive_integer()?;
-                Ok(())
-            })?;
-        }
-        if params.peek_tag() == Some(tag::context_constructed(3)) {
-            params.read_nested(tag::context_constructed(3), |inner| {
-                let trailer = inner.read_positive_integer()?;
-                if trailer != [0x01] {
+                let raw = inner.read_positive_integer()?;
+                if raw.len() > 2 {
                     return Err(DerError::NonCanonicalInteger);
                 }
-                Ok(())
-            })?;
+                let mut val = 0usize;
+                for &b in raw {
+                    val = (val << 8) | usize::from(b);
+                }
+                // ITU-T X.690 §11.5: `DEFAULT 20` MUST NOT be explicitly encoded in DER.
+                if val == 20 {
+                    return Err(DerError::NonCanonicalInteger);
+                }
+                Ok(val)
+            })?
+        } else {
+            20usize
+        };
+
+        // ITU-T X.690 §11.5 & RFC 4055 §3.1: `trailerField` only defines value `1`, which is the
+        // `DEFAULT` and therefore MUST be omitted in canonical DER.
+        if params.peek_tag() == Some(tag::context_constructed(3)) {
+            return Err(DerError::NonCanonicalInteger);
         }
-        Ok(())
+
+        Ok((hash, salt_len))
     })
 }
 

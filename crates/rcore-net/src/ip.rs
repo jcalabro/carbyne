@@ -46,6 +46,8 @@ impl fmt::Display for AddrParseError {
     }
 }
 
+impl core::error::Error for AddrParseError {}
+
 /// An IPv4 address stored in network byte order (big-endian octets).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ipv4Addr {
@@ -721,6 +723,20 @@ impl IpAddr {
         match self {
             Self::V4(v4) => v4.is_multicast(),
             Self::V6(v6) => v6.is_multicast(),
+        }
+    }
+
+    /// Converts IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into [`IpAddr::V4`], leaving all
+    /// other addresses unchanged.
+    #[must_use]
+    #[inline]
+    pub const fn to_canonical(self) -> Self {
+        match self {
+            Self::V4(_) => self,
+            Self::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Self::V4(v4),
+                None => Self::V6(v6),
+            },
         }
     }
 

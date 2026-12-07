@@ -42,6 +42,8 @@ impl fmt::Display for UriError {
     }
 }
 
+impl core::error::Error for UriError {}
+
 /// Parsed URI host component (RFC 3986 §3.2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Host<'a> {
@@ -123,11 +125,17 @@ impl<'a> Authority<'a> {
 
     /// Parses an RFC 3986 authority (`[userinfo@]host[:port]`).
     ///
-    /// Also suitable for validating HTTP `Host` headers and HTTP/2 `:authority` (callers that
-    /// forbid `userinfo` per RFC 9110 §7.2 should reject `auth.userinfo().is_some()`).
+    /// Permits an empty `reg-name` per RFC 3986 §3.2.2 (e.g. `file:///etc/hosts`). Callers
+    /// parsing HTTP `Host` / `:authority` values should prefer [`Self::parse_http_host`].
     pub fn parse(raw: &'a str) -> Result<Self, UriError> {
         if raw.is_empty() {
-            return Err(UriError::InvalidAuthority);
+            return Ok(Self {
+                raw,
+                userinfo: None,
+                host: Host::RegName(""),
+                host_raw: "",
+                port: None,
+            });
         }
         let bytes = raw.as_bytes();
         let (userinfo, host_port) = if let Some(at) = bytes.iter().position(|&b| b == b'@') {
@@ -343,12 +351,15 @@ impl<'a> Uri<'a> {
             ));
         }
 
-        // 3. absolute-form: `scheme "://" ...` (RFC 9110 §4.2.4 forbids userinfo)
+        // 3. absolute-form: `scheme "://" ...` (RFC 9110 §4.2.1/§4.2.4 forbids empty host & userinfo)
         if raw.contains("://") {
             let uri = Self::parse(raw)?;
             let Some(auth) = uri.authority else {
                 return Err(UriError::InvalidTargetForm);
             };
+            if auth.host().is_empty() {
+                return Err(UriError::InvalidHost);
+            }
             if uri.scheme.is_none() || auth.userinfo().is_some() || auth.host_str().contains('%') {
                 return Err(UriError::InvalidTargetForm);
             }
@@ -614,10 +625,14 @@ fn pop_last_segment(out: &mut ByteBuf<'_>, floor: usize) {
 // =============================================================================
 
 fn detect_scheme(s: &str) -> Result<(Option<&str>, &str), UriError> {
+    // RFC 3986 §3.1 & §4.2: a relative-path reference's first path segment (`segment-nz-nc`)
+    // cannot contain `:`. Therefore, if `:` appears before `/`, `?`, or `#`, the prefix MUST
+    // be a syntactically valid `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
     let bytes = s.as_bytes();
+    let mut scheme_valid = true;
     for (idx, &b) in bytes.iter().enumerate() {
         if b == b':' {
-            if idx == 0 {
+            if idx == 0 || !scheme_valid {
                 return Err(UriError::InvalidScheme);
             }
             let scheme = s.get(..idx).ok_or(UriError::InvalidScheme)?;
@@ -627,13 +642,13 @@ fn detect_scheme(s: &str) -> Result<(Option<&str>, &str), UriError> {
         if b == b'/' || b == b'?' || b == b'#' {
             return Ok((None, s));
         }
-        let valid = if idx == 0 {
+        let char_ok = if idx == 0 {
             b.is_ascii_alphabetic()
         } else {
             b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
         };
-        if !valid {
-            return Ok((None, s));
+        if !char_ok {
+            scheme_valid = false;
         }
     }
     Ok((None, s))

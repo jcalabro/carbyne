@@ -57,7 +57,6 @@ pub mod mlkem;
 pub mod p256;
 #[forbid(unsafe_code)]
 pub mod p384;
-#[forbid(unsafe_code)]
 pub mod poly1305;
 #[forbid(unsafe_code)]
 pub mod pq;
@@ -85,22 +84,22 @@ pub use asn1::{
 };
 pub use blake2::{
     Blake2b, blake2b_256, blake2b_512, blake2b_keyed, blake2b_var, blake2b_verify_keyed,
-    try_blake2b_var,
+    blake2b_verify_mac, try_blake2b_var,
 };
 pub use blake3::{
     Blake3, MAX_MERKLE_CHUNKS, MAX_MERKLE_DEPTH, MAX_XOF_BYTES, MerkleProof, MerkleTree,
-    OutputReader, blake3, blake3_derive_key, blake3_keyed, blake3_verify_keyed,
-    blake3_with_features,
+    OutputReader, blake3, blake3_derive_key, blake3_derive_secret, blake3_keyed,
+    blake3_verify_keyed, blake3_verify_mac, blake3_with_features,
 };
 pub use chacha20::{
     chacha20_block, chacha20_xor_in_place, chacha20_xor_in_place_with_features, hchacha20,
 };
-pub use chacha20poly1305::{AeadError, ChaCha20Poly1305, XChaCha20Poly1305};
+pub use chacha20poly1305::{AeadError, ChaCha20Poly1305, CounterNonce96, XChaCha20Poly1305};
 pub use ed25519::{Ed25519Error, Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey};
 pub use ghash::Ghash;
 pub use hkdf::{Hkdf, HkdfLengthError, HkdfSha256, HkdfSha384, HkdfSha512};
 pub use hmac::{
-    Hmac, HmacSha3_256, HmacSha3_512, HmacSha256, HmacSha384, HmacSha512, hmac_sha3_256,
+    Hmac, HmacSha3_256, HmacSha3_512, HmacSha256, HmacSha384, HmacSha512, MacError, hmac_sha3_256,
     hmac_sha3_512, hmac_sha256, hmac_sha384, hmac_sha512,
 };
 
@@ -127,7 +126,10 @@ pub use pq::{
     HybridKemError, HybridSigError, X25519MlKem768, X25519MlKem768Ciphertext,
     X25519MlKem768PublicKey, X25519MlKem768SecretKey, X25519MlKem768SharedSecret, recommended,
 };
-pub use rsa::{MAX_RSA_MODULUS_BYTES, MIN_RSA_MODULUS_BITS, RsaError, RsaHash, RsaPublicKey};
+pub use rsa::{
+    MAX_RSA_MODULUS_BYTES, MIN_RSA_MODULUS_BITS, RsaError, RsaHash, RsaKeyRestriction,
+    RsaPublicKey, parse_rsassa_pss_params,
+};
 pub use secret::{Secret, SecretBytes, Zeroize, Zeroizing, zeroize_bytes};
 pub use sha2::{
     Digest, Sha256, Sha384, Sha512, sha256, sha256_with_features, sha384, sha384_with_features,

@@ -318,6 +318,10 @@ unsafe fn __rcore_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
         states[3][i] = lane[3];
     }
     lane.zeroize();
+    // SAFETY: `st` is `25 * 32 = 800` POD bytes on the stack (`25` YMMs spill on 16-reg AVX2).
+    let st_bytes =
+        unsafe { core::slice::from_raw_parts_mut(st.as_mut_ptr().cast::<u8>(), size_of_val(&st)) };
+    crate::secret::zeroize_bytes(st_bytes);
 }
 
 #[derive(Clone)]
@@ -478,6 +482,7 @@ impl Sha3_256 {
         self.sponge.pad_and_permute();
         let mut out = [0u8; 32];
         self.sponge.squeeze(&mut out);
+        self.sponge.zeroize();
         out
     }
 
@@ -567,6 +572,7 @@ impl Sha3_512 {
         self.sponge.pad_and_permute();
         let mut out = [0u8; 64];
         self.sponge.squeeze(&mut out);
+        self.sponge.zeroize();
         out
     }
 

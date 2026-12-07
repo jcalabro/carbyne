@@ -230,6 +230,18 @@ impl<'a> Arena<'a> {
         Ok(slot.write(value))
     }
 
+    /// Allocates a single slot for `T` first and constructs the value directly via `init()`.
+    #[inline]
+    pub fn alloc_val_with<T, F>(&mut self, init: F) -> Result<&'a mut T, AllocError>
+    where
+        F: FnOnce() -> T,
+    {
+        let Some(slot) = self.alloc_uninit::<T>(1)?.first_mut() else {
+            return Err(AllocError::OutOfMemory);
+        };
+        Ok(slot.write(init()))
+    }
+
     /// Batch-allocates `count` zero-initialized elements of `T`.
     ///
     /// On virgin startup arenas, skips user-space `memset` completely (`O(1)`).

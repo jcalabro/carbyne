@@ -25,7 +25,25 @@ pub enum RouteError {
     TooManySegments,
     /// Pattern exceeded `MAX_ROUTE_PARAMS` (`8`) captures.
     TooManyParams,
+    /// Pattern syntax is invalid (must be `"*"` or start with `'/'`, and `:param` names cannot be empty).
+    InvalidPattern,
 }
+
+impl core::fmt::Display for RouteError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::Capacity => "router capacity exceeded",
+            Self::DuplicateRoute => "duplicate or structurally overlapping route",
+            Self::MidPathWildcard => "wildcard segment must be the final segment",
+            Self::TooManySegments => "route pattern exceeds 12 segments",
+            Self::TooManyParams => "route pattern exceeds 8 parameter captures",
+            Self::InvalidPattern => "invalid route pattern syntax",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for RouteError {}
 
 /// Bitmask of standard HTTP methods for fast `Allow:` header generation & method dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -219,6 +237,7 @@ struct RouteEntry<H: Copy> {
     method: MethodMask,
     trimmed_pattern: &'static str,
     is_static: bool,
+    is_asterisk: bool,
     segments: [SegmentKind; 12],
     seg_len: u8,
     /// Per-segment lexicographic precedence key (2 bits/segment, MSB = segment 0:
@@ -270,8 +289,15 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
         let mut saw_wildcard = false;
         let mut is_static = true;
 
-        let trimmed = pattern.strip_prefix('/').unwrap_or(pattern);
-        if !trimmed.is_empty() {
+        let is_asterisk = pattern == "*";
+        let trimmed = if is_asterisk {
+            ""
+        } else if let Some(rest) = pattern.strip_prefix('/') {
+            rest
+        } else {
+            return Err(RouteError::InvalidPattern);
+        };
+        if !is_asterisk && !trimmed.is_empty() {
             for part in trimmed.split('/') {
                 if saw_wildcard {
                     return Err(RouteError::MidPathWildcard);
@@ -289,11 +315,17 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
                     saw_wildcard = true;
                     is_static = false;
                 } else if let Some(name) = part.strip_prefix(':') {
+                    if name.is_empty() {
+                        return Err(RouteError::InvalidPattern);
+                    }
                     param_count += 1;
                     *slot = SegmentKind::Param(name);
                     priority |= 2u32 << shift;
                     is_static = false;
                 } else {
+                    if is_dot_segment(part) {
+                        return Err(RouteError::InvalidPattern);
+                    }
                     *slot = SegmentKind::Static(part);
                     priority |= 3u32 << shift;
                 }
@@ -306,7 +338,8 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
 
         // Reject structurally overlapping duplicate `(method, pattern)` registrations.
         for existing in self.routes.as_slice() {
-            if usize::from(existing.seg_len) == seg_len
+            if existing.is_asterisk == is_asterisk
+                && usize::from(existing.seg_len) == seg_len
                 && (existing.method.0 & method.0) != 0
                 && segments_structurally_eq(&existing.segments, &segments, seg_len)
             {
@@ -319,6 +352,7 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
             method,
             trimmed_pattern: trimmed,
             is_static,
+            is_asterisk,
             segments,
             seg_len: seg_len as u8,
             priority,
@@ -369,7 +403,14 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
     ) -> RouteResult<H> {
         params.clear();
         let req_mask = MethodMask::from_method(method).unwrap_or(MethodMask::EMPTY);
-        let trimmed = path.strip_prefix('/').unwrap_or(path);
+        let is_asterisk = path == "*";
+        let trimmed = if is_asterisk {
+            ""
+        } else if let Some(rest) = path.strip_prefix('/') {
+            rest
+        } else {
+            return RouteResult::NotFound;
+        };
         let mut allowed = MethodMask::EMPTY;
         let mut head_fallback: Option<(u32, H)> = None;
 
@@ -380,9 +421,21 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
             {
                 return RouteResult::Matched(fb_handler);
             }
+            if entry.is_asterisk != is_asterisk {
+                continue;
+            }
+
+            let exact = !req_mask.is_empty() && entry.method.contains(req_mask);
+            let is_head_fb = head_fallback.is_none()
+                && req_mask == MethodMask::HEAD
+                && entry.method.contains(MethodMask::GET);
+            let capture_in_first_pass =
+                !entry.is_static && head_fallback.is_none() && (exact || is_head_fb);
 
             let matched = if entry.is_static {
                 trimmed == entry.trimmed_pattern
+            } else if capture_in_first_pass {
+                match_segments(entry, trimmed, Some(params))
             } else {
                 match_segments(entry, trimmed, None)
             };
@@ -390,23 +443,15 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
                 continue;
             }
 
-            let exact = !req_mask.is_empty() && entry.method.contains(req_mask);
             if exact {
-                if !entry.is_static {
+                if !entry.is_static && !capture_in_first_pass {
                     params.clear();
                     let _ = match_segments(entry, trimmed, Some(params));
                 }
                 return RouteResult::Matched(entry.handler);
             }
 
-            if head_fallback.is_none()
-                && req_mask == MethodMask::HEAD
-                && entry.method.contains(MethodMask::GET)
-            {
-                if !entry.is_static {
-                    params.clear();
-                    let _ = match_segments(entry, trimmed, Some(params));
-                }
+            if is_head_fb {
                 head_fallback = Some((entry.priority, entry.handler));
             } else {
                 allowed = allowed.union(entry.method);
@@ -492,6 +537,12 @@ fn match_segments<'a, H: Copy>(
         };
         match kind {
             SegmentKind::Wildcard(name) => {
+                if rest.is_some_and(has_unnormalized_dot_segment) {
+                    if let Some(p) = params {
+                        p.clear();
+                    }
+                    return false;
+                }
                 if let Some(p) = params.as_deref_mut()
                     && !name.is_empty()
                 {
@@ -501,20 +552,32 @@ fn match_segments<'a, H: Copy>(
             }
             SegmentKind::Static(lit) => {
                 let Some(cur) = rest else {
+                    if let Some(p) = params {
+                        p.clear();
+                    }
                     return false;
                 };
                 let (seg, next_rest) = split_next_segment(cur);
                 if seg != lit {
+                    if let Some(p) = params {
+                        p.clear();
+                    }
                     return false;
                 }
                 rest = next_rest;
             }
             SegmentKind::Param(name) => {
                 let Some(cur) = rest else {
+                    if let Some(p) = params {
+                        p.clear();
+                    }
                     return false;
                 };
                 let (seg, next_rest) = split_next_segment(cur);
-                if seg.is_empty() {
+                if seg.is_empty() || is_dot_segment(seg) {
+                    if let Some(p) = params {
+                        p.clear();
+                    }
                     return false;
                 }
                 if let Some(p) = params.as_deref_mut() {
@@ -525,7 +588,24 @@ fn match_segments<'a, H: Copy>(
         }
     }
 
-    rest.is_none()
+    if rest.is_some() {
+        if let Some(p) = params {
+            p.clear();
+        }
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn is_dot_segment(seg: &str) -> bool {
+    match seg.as_bytes() {
+        b"." | b".." => true,
+        [b'.' | b'%', ..] if matches!(seg.len(), 3 | 4 | 6) => {
+            is_pct_encoded_dot_seg(seg.as_bytes())
+        }
+        _ => false,
+    }
 }
 
 #[inline]
@@ -540,4 +620,51 @@ fn split_next_segment(s: &str) -> (&str, Option<&str>) {
         i += 1;
     }
     (s, None)
+}
+
+/// Rejects unnormalized `.` / `..` segments (including `%2e` / `%2E` encodings) so direct
+/// `RadixRouter::lookup` callers cannot traverse out of `:param` or `*wildcard` prefixes.
+#[inline]
+pub(crate) fn has_unnormalized_dot_segment(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut has_dot_or_pct = false;
+    for &b in bytes {
+        if b == b'.' || b == b'%' {
+            has_dot_or_pct = true;
+            break;
+        }
+    }
+    if !has_dot_or_pct {
+        return false;
+    }
+    for seg in trimmed.split('/') {
+        if seg == "." || seg == ".." {
+            return true;
+        }
+        let sb = seg.as_bytes();
+        if matches!(sb.len(), 3 | 4 | 6) && is_pct_encoded_dot_seg(sb) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pct_encoded_dot_seg(seg: &[u8]) -> bool {
+    let mut dots = 0u8;
+    let mut i = 0usize;
+    while i < seg.len() {
+        if seg.get(i) == Some(&b'.') {
+            dots += 1;
+            i += 1;
+        } else if seg
+            .get(i..i + 3)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"%2e"))
+        {
+            dots += 1;
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    matches!(dots, 1 | 2)
 }

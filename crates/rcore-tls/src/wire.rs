@@ -15,8 +15,8 @@ pub const AEAD_TAG_LEN: usize = 16;
 pub const MAX_CIPHERTEXT_LEN: usize = MAX_PLAINTEXT_LEN + MAX_INNER_OVERHEAD;
 /// Maximum total encrypted record size on the wire (`5 + 16_640`).
 pub const MAX_RECORD_WIRE_LEN: usize = RECORD_HEADER_LEN + MAX_CIPHERTEXT_LEN;
-/// Maximum reassembled handshake message size (allows ML-DSA-87 cert chains up to ~32 KiB).
-pub const MAX_HANDSHAKE_MSG_LEN: usize = 32_768;
+/// Maximum reassembled handshake message size (48 KiB, fits multi-cert ML-DSA-87 chains).
+pub const MAX_HANDSHAKE_MSG_LEN: usize = 49_152;
 
 /// Legacy TLS record version `0x0303` (TLS 1.2) used in TLS 1.3 record headers.
 pub const LEGACY_VERSION_TLS12: u16 = 0x0303;
@@ -104,6 +104,18 @@ pub enum AlertLevel {
     Fatal = 2,
 }
 
+impl AlertLevel {
+    #[must_use]
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Warning),
+            2 => Some(Self::Fatal),
+            _ => None,
+        }
+    }
+}
+
 /// TLS 1.3 alert descriptions (RFC 8446 §6).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,6 +136,7 @@ pub enum AlertDescription {
     ProtocolVersion = 70,
     InsufficientSecurity = 71,
     InternalError = 80,
+    UserCanceled = 90,
     MissingExtension = 109,
     UnsupportedExtension = 110,
     UnrecognizedName = 112,
@@ -152,6 +165,7 @@ impl AlertDescription {
             70 => Some(Self::ProtocolVersion),
             71 => Some(Self::InsufficientSecurity),
             80 => Some(Self::InternalError),
+            90 => Some(Self::UserCanceled),
             109 => Some(Self::MissingExtension),
             110 => Some(Self::UnsupportedExtension),
             112 => Some(Self::UnrecognizedName),
@@ -395,10 +409,15 @@ impl SignatureScheme {
 /// TLS 1.3 extension type constants.
 pub mod ext {
     pub const SERVER_NAME: u16 = 0;
+    pub const STATUS_REQUEST: u16 = 5;
     pub const SUPPORTED_GROUPS: u16 = 10;
     pub const SIGNATURE_ALGORITHMS: u16 = 13;
     pub const ALPN: u16 = 16;
+    pub const SIGNED_CERTIFICATE_TIMESTAMP: u16 = 18;
     pub const SUPPORTED_VERSIONS: u16 = 43;
+    pub const COOKIE: u16 = 44;
+    pub const CERTIFICATE_AUTHORITIES: u16 = 47;
+    pub const OID_FILTERS: u16 = 48;
     pub const SIGNATURE_ALGORITHMS_CERT: u16 = 50;
     pub const KEY_SHARE: u16 = 51;
 }
@@ -448,11 +467,11 @@ impl<'a> WireReader<'a> {
 
     #[inline]
     pub const fn read_u24(&mut self) -> Option<usize> {
-        let Some((chunk, rest)) = self.rem.split_first_chunk::<3>() else {
+        let Some((&[b0, b1, b2], rest)) = self.rem.split_first_chunk::<3>() else {
             return None;
         };
         self.rem = rest;
-        Some(((chunk[0] as usize) << 16) | ((chunk[1] as usize) << 8) | (chunk[2] as usize))
+        Some(((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize))
     }
 
     #[inline]

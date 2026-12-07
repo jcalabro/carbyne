@@ -100,7 +100,7 @@ fn drive_hs(
             let n = srv.pending_tx().len().min(tmp.len());
             tmp[..n].copy_from_slice(&srv.pending_tx()[..n]);
             srv.advance_tx(n);
-            let _ = cli.feed_client(&tmp[..n], ccfg, sni, now, rng);
+            let _ = cli.feed_client(&tmp[..n], ccfg, now, rng);
         }
     }
 }
@@ -209,8 +209,7 @@ fn main(args: ProcessArgs) -> i32 {
             &[ed_cert],
             &ed_trust,
             now,
-            VerifyPurpose::ServerAuth,
-            Some(&sni),
+            VerifyPurpose::ServerAuth(&sni),
         ));
     }
     emit_metric(

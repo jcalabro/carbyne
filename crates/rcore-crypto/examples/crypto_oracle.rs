@@ -27,8 +27,8 @@ use rcore_crypto::{
     MlKem512, MlKem512Ciphertext, MlKem768, MlKem768Ciphertext, MlKem1024, MlKem1024Ciphertext,
     Poly1305, RsaHash, RsaPublicKey, SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512,
     Shake128, Shake256, X25519MlKem768, X25519MlKem768Ciphertext, X25519MlKem768PublicKey,
-    X25519PublicKey, X25519SecretKey, argon2id_in, chacha20_xor_in_place, ct_cmov_bytes, ct_eq,
-    ct_lookup, ct_select, zeroize_bytes,
+    X25519PublicKey, X25519SecretKey, XChaCha20Poly1305, argon2id_in, chacha20_xor_in_place,
+    ct_cmov_bytes, ct_eq, ct_lookup, ct_select, hchacha20, zeroize_bytes,
 };
 use rcore_rand::Rng;
 #[cfg(not(target_arch = "x86_64"))]
@@ -65,6 +65,21 @@ fn rcore_audit_ct_lookup_16(table: &[[u8; 16]; 16], idx: usize) -> [u8; 16] {
 #[inline(never)]
 fn rcore_audit_zeroize_64(buf: &mut [u8; 64]) {
     zeroize_bytes(buf);
+}
+
+#[inline(never)]
+fn rcore_audit_secret_drop_32(secret: SecretBytes<32>) {
+    drop(secret);
+}
+
+#[inline(never)]
+fn rcore_audit_mlkem_poly(a: &mut [i16; 256], b: &[i16; 256]) {
+    rcore_crypto::mlkem::__audit_mlkem_poly_ops(a, b);
+}
+
+#[inline(never)]
+fn rcore_audit_mldsa_poly(a: &mut [i32; 256], b: &[i32; 256]) -> u8 {
+    rcore_crypto::mldsa::__audit_mldsa_poly_ops(a, b)
 }
 
 // =============================================================================
@@ -180,11 +195,11 @@ fn run_ctgrind_audit() -> i32 {
     valgrind_make_mem_defined(&cc_buf);
     let _ = black_box((poly_tag, cc_tag, cc_buf[0]));
 
-    // 3. AES-256-GCM: BOTH portable bitsliced (`CpuFeatures::BASELINE`) AND hardware AES-NI/PCLMULQDQ!
+    // 3. AES-256-GCM: portable bitsliced (`CpuFeatures::BASELINE`) AND hardware AES/VAES/PCLMULQDQ!
     let aes_key = [0x77u8; 32];
     let aes_nonce = [0x88u8; 12];
     for features in [CpuFeatures::BASELINE, CpuFeatures::cached()] {
-        let mut pt = [0x99u8; 256];
+        let mut pt = [0x99u8; 600];
         valgrind_make_mem_undefined(&aes_key);
         valgrind_make_mem_undefined(&pt);
         let gcm = Aes256Gcm::with_features(&aes_key, features);
@@ -695,9 +710,9 @@ fn run_dudect_suite() -> i32 {
     let _ = write_stdout_all(if all_ok {
         b"dudect ok\n"
     } else {
-        b"dudect done\n"
+        b"dudect failed\n"
     });
-    0
+    if all_ok { 0 } else { 1 }
 }
 
 fn run_zeroize_check() -> i32 {
@@ -706,10 +721,7 @@ fn run_zeroize_check() -> i32 {
     if !buf.iter().all(|&b| b == 0) {
         return 1;
     }
-    let sec = SecretBytes::new([0xCDu8; 32]);
-    let ptr = sec.expose_secret().as_ptr();
-    drop(sec);
-    let _ = black_box(ptr);
+    rcore_audit_secret_drop_32(SecretBytes::new([0xCDu8; 32]));
     let _ = write_stdout_all(b"zeroize ok\n");
     0
 }
@@ -911,7 +923,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             write_reply(0, &out[..out_len]);
         }
         13 => {
-            // ChaCha20-Poly1305
+            // ChaCha20-Poly1305 (dual-ISA check: AVX-512/AVX2 == portable BASELINE!)
             let key: &[u8; 32] = req[0..32].try_into().unwrap();
             let nonce: &[u8; 12] = req[32..44].try_into().unwrap();
             off = 44;
@@ -924,6 +936,15 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let tag = cc
                 .encrypt_in_place_detached(nonce, aad, &mut out[..pt.len()])
                 .unwrap();
+            let mut scope = scratch.scope();
+            let sw_buf = scope.alloc_copied(pt.len(), 0u8).unwrap();
+            sw_buf.copy_from_slice(pt);
+            let cc_sw = ChaCha20Poly1305::with_features(key, CpuFeatures::BASELINE);
+            let tag_sw = cc_sw.encrypt_in_place_detached(nonce, aad, sw_buf).unwrap();
+            if tag != tag_sw || sw_buf != &out[..pt.len()] {
+                write_reply(2, b"chacha20poly1305-isa-mismatch");
+                return;
+            }
             out[pt.len()..pt.len() + 16].copy_from_slice(&tag);
             write_reply(0, &out[..pt.len() + 16]);
         }
@@ -1025,8 +1046,14 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             write_reply(u8::from(!ok), &[]);
         }
         19 => {
-            // RSA verify (mode 0 = PKCS1v15-SHA256, mode 1 = PSS-SHA256)
+            // RSA verify (low nibble: 0 = PKCS1v15, 1 = PSS; high nibble: 0 = SHA256, 1 = SHA384, 2 = SHA512)
             let mode = req[0];
+            let pad = mode & 0x0F;
+            let hash = match (mode >> 4) & 0x0F {
+                1 => RsaHash::Sha384,
+                2 => RsaHash::Sha512,
+                _ => RsaHash::Sha256,
+            };
             off = 1;
             let spki_len = read_u32_le(req, &mut off).unwrap();
             let spki = &req[off..off + spki_len];
@@ -1037,10 +1064,10 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let msg = &req[off..];
             let ok = RsaPublicKey::from_spki_der(spki)
                 .and_then(|pk| {
-                    if mode == 0 {
-                        pk.verify_pkcs1v15(RsaHash::Sha256, msg, sig)
+                    if pad == 0 {
+                        pk.verify_pkcs1v15(hash, msg, sig)
                     } else {
-                        pk.verify_pss(RsaHash::Sha256, msg, sig)
+                        pk.verify_pss(hash, msg, sig)
                     }
                 })
                 .is_ok();
@@ -1265,6 +1292,36 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                 .is_ok();
             write_reply(u8::from(!ok), &[]);
         }
+        29 => {
+            // XChaCha20-Poly1305 (req = 32B key || 24B nonce || u32 aad_len || aad || pt)
+            // Returns 32B HChaCha20 subkey || ct || 16B tag (and verifies roundtrip decrypt!).
+            let key: &[u8; 32] = req[0..32].try_into().unwrap();
+            let nonce: &[u8; 24] = req[32..56].try_into().unwrap();
+            let n16: &[u8; 16] = req[32..48].try_into().unwrap();
+            off = 56;
+            let aad_len = read_u32_le(req, &mut off).unwrap();
+            let aad = &req[off..off + aad_len];
+            off += aad_len;
+            let pt = &req[off..];
+            let subkey = hchacha20(key, n16);
+            out[..32].copy_from_slice(&subkey);
+            out[32..32 + pt.len()].copy_from_slice(pt);
+            let xcc = XChaCha20Poly1305::new(key);
+            let tag = xcc
+                .encrypt_in_place_detached(nonce, aad, &mut out[32..32 + pt.len()])
+                .unwrap();
+            let mut scope = scratch.scope();
+            let dec_chk = scope.alloc_copied(pt.len(), 0u8).unwrap();
+            dec_chk.copy_from_slice(&out[32..32 + pt.len()]);
+            xcc.decrypt_in_place_detached(nonce, aad, dec_chk, &tag)
+                .unwrap();
+            if dec_chk != pt {
+                write_reply(2, b"xchacha20-roundtrip");
+                return;
+            }
+            out[32 + pt.len()..48 + pt.len()].copy_from_slice(&tag);
+            write_reply(0, &out[..48 + pt.len()]);
+        }
         _ => write_reply(1, b"unknown-op"),
     }
 }
@@ -1277,6 +1334,9 @@ fn main(args: ProcessArgs) -> i32 {
         rcore_audit_ct_cmov_32 as *const (),
         rcore_audit_ct_lookup_16 as *const (),
         rcore_audit_zeroize_64 as *const (),
+        rcore_audit_secret_drop_32 as *const (),
+        rcore_audit_mlkem_poly as *const (),
+        rcore_audit_mldsa_poly as *const (),
     ));
     match args.arg(1) {
         Some(b"--oracle") => run_oracle(&args),

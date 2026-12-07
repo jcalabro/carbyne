@@ -984,7 +984,12 @@ fn test_uri_and_stream_buf(map: &mut MemoryMap) -> Result<(), i32> {
     check(send_slice.len() == 17, 217)?;
     wb.restore_after_send(send_slice.into_inner(), 10);
     check(wb.pending() == b"00 OK\r\n", 218)?;
-    wb.advance(7);
+    // Fill near capacity then advance partially and verify `put_slice` auto-compacts `sent_pos`.
+    wb.put_slice(&[b'x'; 490]).map_err(|_| 218)?;
+    wb.advance(400);
+    wb.put_slice(&[b'y'; 350]).map_err(|_| 218)?;
+    check(wb.pending_len() == 7 + 490 - 400 + 350, 218)?;
+    wb.clear();
     check(wb.is_empty(), 219)?;
 
     Ok(())

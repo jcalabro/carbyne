@@ -159,6 +159,9 @@ struct SocketEntry {
     peer_sock: u16,
     peer_gen: u16,
     peer_node: u16,
+    ipv6_only: Option<bool>,
+    peer_is_ipv6: bool,
+    coalesce_next_read: bool,
     owns_ephemeral_port: bool,
     shutdown_rd: bool,
     shutdown_wr: bool,
@@ -193,6 +196,9 @@ impl SocketEntry {
             peer_sock: NONE_SOCK,
             peer_gen: 0,
             peer_node: 0,
+            ipv6_only: None,
+            peer_is_ipv6: false,
+            coalesce_next_read: false,
             owns_ephemeral_port: false,
             shutdown_rd: false,
             shutdown_wr: false,
@@ -566,16 +572,44 @@ impl<'a> SimNet<'a> {
         }
     }
 
-    /// Binds a listening TCP socket on `(node_id, port)` (`port == 0` assigns an ephemeral port).
+    /// Binds a dual-stack listening TCP socket on `(node_id, port)` (`port == 0` assigns an ephemeral port).
     pub fn bind_tcp_listener(
         &mut self,
         node_id: u16,
         port: u16,
     ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+        self.bind_tcp_listener_inner(node_id, port, None)
+    }
+
+    /// Binds an IPv6-only (`IPV6_V6ONLY = 1`) listening TCP socket on `(node_id, port)`.
+    pub fn bind_tcp_listener_v6(
+        &mut self,
+        node_id: u16,
+        port: u16,
+    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+        self.bind_tcp_listener_inner(node_id, port, Some(true))
+    }
+
+    /// Binds an address-family-isolated listening TCP socket (`ipv6 == false` for `AF_INET`, `true` for `AF_INET6` `IPV6_V6ONLY`).
+    pub fn bind_tcp_listener_typed(
+        &mut self,
+        node_id: u16,
+        port: u16,
+        ipv6: bool,
+    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+        self.bind_tcp_listener_inner(node_id, port, Some(ipv6))
+    }
+
+    fn bind_tcp_listener_inner(
+        &mut self,
+        node_id: u16,
+        port: u16,
+        ipv6_only: Option<bool>,
+    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
         let (bound_port, is_eph) = if port == 0 {
             (self.alloc_ephemeral_port(node_id, true)?, true)
         } else {
-            if self.port_in_use(node_id, port, true) {
+            if self.port_in_use_family(node_id, port, true, ipv6_only) {
                 return Err(Errno::EADDRINUSE);
             }
             (port, false)
@@ -587,20 +621,23 @@ impl<'a> SimNet<'a> {
             }
             return Err(Errno::EMFILE);
         };
-        if is_eph && let Some(s) = self.sockets.get_mut(idx as usize) {
-            s.owns_ephemeral_port = true;
+        if let Some(s) = self.sockets.get_mut(idx as usize) {
+            s.owns_ephemeral_port = is_eph;
+            s.ipv6_only = ipv6_only;
         }
         let raw = RawIoHandle::unpack_virtual_u32(RawIoHandle::pack_virtual_u32(
             idx | NET_HANDLE_TAG,
             generation,
         ));
-        Ok((
-            TcpListenerCap::from_raw(raw),
-            Self::node_addr(node_id, bound_port),
-        ))
+        let addr = if ipv6_only == Some(true) {
+            Self::node_addr_v6(node_id, bound_port)
+        } else {
+            Self::node_addr(node_id, bound_port)
+        };
+        Ok((TcpListenerCap::from_raw(raw), addr))
     }
 
-    /// Creates an unbound client TCP stream socket on `node_id` ready for `ctx.connect(...)`.
+    /// Creates a dual-stack unbound client TCP stream socket on `node_id` ready for `ctx.connect(...)`.
     pub fn open_tcp_socket(&mut self, node_id: u16) -> Result<TcpConn, Errno> {
         let (idx, generation) = self.alloc_socket(node_id, SockKind::TcpUnbound, 0)?;
         let raw = RawIoHandle::unpack_virtual_u32(RawIoHandle::pack_virtual_u32(
@@ -610,16 +647,57 @@ impl<'a> SimNet<'a> {
         Ok(TcpConn::from_raw(raw))
     }
 
-    /// Binds a UDP socket on `(node_id, port)` (`port == 0` assigns an ephemeral port).
+    /// Creates an address-family-isolated client TCP stream socket (`AF_INET` or `AF_INET6` `IPV6_V6ONLY`).
+    pub fn open_tcp_socket_typed(&mut self, node_id: u16, ipv6: bool) -> Result<TcpConn, Errno> {
+        let (idx, generation) = self.alloc_socket(node_id, SockKind::TcpUnbound, 0)?;
+        if let Some(s) = self.sockets.get_mut(idx as usize) {
+            s.ipv6_only = Some(ipv6);
+        }
+        let raw = RawIoHandle::unpack_virtual_u32(RawIoHandle::pack_virtual_u32(
+            idx | NET_HANDLE_TAG,
+            generation,
+        ));
+        Ok(TcpConn::from_raw(raw))
+    }
+
+    /// Binds a dual-stack UDP socket on `(node_id, port)` (`port == 0` assigns an ephemeral port).
     pub fn bind_udp_socket(
         &mut self,
         node_id: u16,
         port: u16,
     ) -> Result<(UdpSock, SocketAddr), Errno> {
+        self.bind_udp_socket_inner(node_id, port, None)
+    }
+
+    /// Binds an IPv6-only (`IPV6_V6ONLY = 1`) UDP socket on `(node_id, port)`.
+    pub fn bind_udp_socket_v6(
+        &mut self,
+        node_id: u16,
+        port: u16,
+    ) -> Result<(UdpSock, SocketAddr), Errno> {
+        self.bind_udp_socket_inner(node_id, port, Some(true))
+    }
+
+    /// Binds an address-family-isolated UDP socket (`ipv6 == false` for `AF_INET`, `true` for `AF_INET6` `IPV6_V6ONLY`).
+    pub fn bind_udp_socket_typed(
+        &mut self,
+        node_id: u16,
+        port: u16,
+        ipv6: bool,
+    ) -> Result<(UdpSock, SocketAddr), Errno> {
+        self.bind_udp_socket_inner(node_id, port, Some(ipv6))
+    }
+
+    fn bind_udp_socket_inner(
+        &mut self,
+        node_id: u16,
+        port: u16,
+        ipv6_only: Option<bool>,
+    ) -> Result<(UdpSock, SocketAddr), Errno> {
         let (bound_port, is_eph) = if port == 0 {
             (self.alloc_ephemeral_port(node_id, false)?, true)
         } else {
-            if self.port_in_use(node_id, port, false) {
+            if self.port_in_use_family(node_id, port, false, ipv6_only) {
                 return Err(Errno::EADDRINUSE);
             }
             (port, false)
@@ -630,14 +708,20 @@ impl<'a> SimNet<'a> {
             }
             return Err(Errno::EMFILE);
         };
-        if is_eph && let Some(s) = self.sockets.get_mut(idx as usize) {
-            s.owns_ephemeral_port = true;
+        if let Some(s) = self.sockets.get_mut(idx as usize) {
+            s.owns_ephemeral_port = is_eph;
+            s.ipv6_only = ipv6_only;
         }
         let raw = RawIoHandle::unpack_virtual_u32(RawIoHandle::pack_virtual_u32(
             idx | NET_HANDLE_TAG,
             generation,
         ));
-        Ok((UdpSock::from_raw(raw), Self::node_addr(node_id, bound_port)))
+        let addr = if ipv6_only == Some(true) {
+            Self::node_addr_v6(node_id, bound_port)
+        } else {
+            Self::node_addr(node_id, bound_port)
+        };
+        Ok((UdpSock::from_raw(raw), addr))
     }
 
     /// Stages/executes a network `OpDescriptor` on `(node_id, shard_id)`.
@@ -752,16 +836,16 @@ impl<'a> SimNet<'a> {
                 dst_node,
                 dst_port,
             } => {
-                let client_node = self
+                let client_info = self
                     .sockets
                     .get(client_sock as usize)
                     .filter(|s| s.generation == client_gen && s.kind == SockKind::TcpConnecting)
-                    .map(|s| s.node_id);
-                let Some(c_node) = client_node else {
+                    .map(|s| (s.node_id, s.peer_is_ipv6));
+                let Some((c_node, is_ipv6)) = client_info else {
                     return out;
                 };
 
-                let listener_idx = self.find_listener(dst_node, dst_port);
+                let listener_idx = self.find_listener(dst_node, dst_port, is_ipv6);
                 let Some(l_idx) = listener_idx else {
                     // Port closed -> send RST/SYN-ACK refusal back if reverse link allows.
                     self.schedule_syn_ack_reply(
@@ -953,13 +1037,16 @@ impl<'a> SimNet<'a> {
                 if pkt_len > 0 {
                     if had_rx {
                         let c_ppm = faults.profile().tcp_coalesce_ppm;
-                        let _ = faults.decide_ppm(
+                        if faults.decide_ppm(
                             FaultKind::NetTcpCoalesce,
                             c_ppm,
                             at_ns,
                             0,
                             u64::from(dst_sock),
-                        );
+                        ) && let Some(s) = self.sockets.get_mut(dst_sock as usize)
+                        {
+                            s.coalesce_next_read = true;
+                        }
                     }
                     let has_pending = self
                         .sockets
@@ -1066,7 +1153,11 @@ impl<'a> SimNet<'a> {
                 dst_port,
                 pkt_idx,
             } => {
-                let Some(u_idx) = self.find_udp_socket(dst_node, dst_port) else {
+                let is_ipv6 = self
+                    .packets
+                    .get(pkt_idx as usize)
+                    .is_some_and(|p| p.src_addr.is_ipv6());
+                let Some(u_idx) = self.find_udp_socket(dst_node, dst_port, is_ipv6) else {
                     self.free_packet(pkt_idx);
                     return out;
                 };
@@ -1134,6 +1225,13 @@ impl<'a> SimNet<'a> {
             return copied;
         }
 
+        let force_coalesce = self
+            .sockets
+            .get_mut(s_idx)
+            .is_some_and(|s| core::mem::replace(&mut s.coalesce_next_read, false));
+        if force_coalesce {
+            self.replenish_rx_from_pending(s_idx);
+        }
         let (avail, node_id, peer_eof, rst) =
             self.sockets.get(s_idx).map_or((0, 0, true, None), |s| {
                 (s.rx_len, s.node_id, s.peer_eof, s.rst_err)
@@ -1146,7 +1244,8 @@ impl<'a> SimNet<'a> {
         }
         let cap = avail.min(fill.max_len as usize).min(dma_out.len());
         let split_ppm = faults.profile().tcp_split_ppm;
-        let take_n = if cap > 1
+        let take_n = if !force_coalesce
+            && cap > 1
             && faults.decide_ppm(
                 FaultKind::NetTcpSplit,
                 split_ppm,
@@ -1424,6 +1523,22 @@ impl<'a> SimNet<'a> {
             });
             return;
         };
+        if self
+            .sockets
+            .get(s_idx)
+            .and_then(|s| s.ipv6_only)
+            .is_some_and(|v6| v6 != peer.is_ipv6())
+        {
+            out.push_comp(NetCompletion {
+                node_id,
+                shard_id,
+                op_key,
+                delay_ns: 1,
+                result: Err(Errno::EAFNOSUPPORT),
+                flags: CompletionFlags::NONE,
+            });
+            return;
+        }
         let Some(dst_node) = self.resolve_ip_to_node(node_id, peer.ip()) else {
             out.push_comp(NetCompletion {
                 node_id,
@@ -1495,6 +1610,7 @@ impl<'a> SimNet<'a> {
         let c_gen = if let Some(s) = self.sockets.get_mut(s_idx) {
             s.kind = SockKind::TcpConnecting;
             s.peer_node = dst_node;
+            s.peer_is_ipv6 = peer.is_ipv6();
             s.wait_connect = Some(PendingWaiter {
                 node_id,
                 shard_id,
@@ -1970,6 +2086,22 @@ impl<'a> SimNet<'a> {
             });
             return;
         }
+        if self
+            .sockets
+            .get(s_idx)
+            .and_then(|s| s.ipv6_only)
+            .is_some_and(|v6| v6 != peer.is_ipv6())
+        {
+            out.push_comp(NetCompletion {
+                node_id,
+                shard_id,
+                op_key,
+                delay_ns: 1,
+                result: Err(Errno::EAFNOSUPPORT),
+                flags: CompletionFlags::NONE,
+            });
+            return;
+        }
         let Some(dst_node) = self.resolve_ip_to_node(node_id, peer.ip()) else {
             out.push_comp(NetCompletion {
                 node_id,
@@ -1982,7 +2114,19 @@ impl<'a> SimNet<'a> {
             return;
         };
 
-        let xfer = (len as usize).min(dma_in.len()).min(MAX_PACKET_BYTES);
+        let req_xfer = (len as usize).min(dma_in.len());
+        if req_xfer > MAX_PACKET_BYTES {
+            out.push_comp(NetCompletion {
+                node_id,
+                shard_id,
+                op_key,
+                delay_ns: 1,
+                result: Err(Errno::EMSGSIZE),
+                flags: CompletionFlags::NONE,
+            });
+            return;
+        }
+        let xfer = req_xfer;
         let link_st = self.link_state(node_id, dst_node);
         if link_st == LinkState::Reject {
             out.push_comp(NetCompletion {
@@ -2778,22 +2922,43 @@ impl<'a> SimNet<'a> {
             .get_mut((src_node as usize) * n + (dst_node as usize))
     }
 
-    fn find_listener(&self, node_id: u16, port: u16) -> Option<usize> {
+    fn find_listener(&self, node_id: u16, port: u16, is_ipv6: bool) -> Option<usize> {
         self.sockets.iter().position(|s| {
-            s.kind == SockKind::TcpListener && s.node_id == node_id && s.local_port == port
+            s.kind == SockKind::TcpListener
+                && s.node_id == node_id
+                && s.local_port == port
+                && s.ipv6_only.is_none_or(|v6| v6 == is_ipv6)
         })
     }
 
-    fn find_udp_socket(&self, node_id: u16, port: u16) -> Option<usize> {
-        self.sockets
-            .iter()
-            .position(|s| s.kind == SockKind::Udp && s.node_id == node_id && s.local_port == port)
+    fn find_udp_socket(&self, node_id: u16, port: u16, is_ipv6: bool) -> Option<usize> {
+        self.sockets.iter().position(|s| {
+            s.kind == SockKind::Udp
+                && s.node_id == node_id
+                && s.local_port == port
+                && s.ipv6_only.is_none_or(|v6| v6 == is_ipv6)
+        })
     }
 
     fn port_in_use(&self, node_id: u16, port: u16, is_tcp: bool) -> bool {
+        self.port_in_use_family(node_id, port, is_tcp, None)
+    }
+
+    fn port_in_use_family(
+        &self,
+        node_id: u16,
+        port: u16,
+        is_tcp: bool,
+        req_family: Option<bool>,
+    ) -> bool {
         self.sockets.iter().any(|s| {
+            let family_conflict = match (s.ipv6_only, req_family) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
             s.node_id == node_id
                 && s.local_port == port
+                && family_conflict
                 && if is_tcp {
                     matches!(
                         s.kind,

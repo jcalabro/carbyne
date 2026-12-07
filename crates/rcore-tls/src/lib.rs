@@ -10,6 +10,18 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+    )
+)]
 #![allow(clippy::future_not_send)]
 
 pub mod handshake;
@@ -55,7 +67,7 @@ pub trait ArenaTlsExt<'a> {
 
 impl<'a> ArenaTlsExt<'a> for Arena<'a> {
     fn carve_tls_conn(&mut self) -> Result<&'a mut TlsConn, AllocError> {
-        self.alloc_val(TlsConn::new_client_unstarted())
+        self.alloc_val_with(TlsConn::new_client_unstarted)
     }
 
     fn carve_tls_pool(&mut self, capacity: u32) -> Result<Pool<'a, TlsConn>, AllocError> {

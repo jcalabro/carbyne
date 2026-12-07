@@ -92,6 +92,35 @@ impl<E> From<HpackError> for HpackDecodeErr<E> {
     }
 }
 
+impl fmt::Display for HpackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::Truncated => "truncated HPACK header block",
+            Self::IntegerOverflow => "HPACK integer overflow",
+            Self::InvalidIndex => "HPACK table index out of bounds",
+            Self::DynamicTableSizeExceeded => "HPACK dynamic table size update exceeds maximum",
+            Self::MisplacedTableSizeUpdate => "HPACK dynamic table size update after header field",
+            Self::InvalidHuffman => "invalid HPACK Huffman encoding",
+            Self::HeaderBlockTooLarge => "decoded HPACK header string exceeds limit",
+            Self::Capacity => "HPACK buffer capacity exceeded",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for HpackError {}
+
+impl<E: fmt::Display> fmt::Display for HpackDecodeErr<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hpack(e) => fmt::Display::fmt(e, f),
+            Self::Callback(e) => fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> core::error::Error for HpackDecodeErr<E> {}
+
 // =============================================================================
 // Integer Representation (RFC 7541 §5.1)
 // =============================================================================

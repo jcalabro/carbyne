@@ -467,15 +467,10 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
         let p_simple = Argon2Params::new(Argon2Variant::Argon2id, 32, 2, 2, 32).unwrap();
         let mut pw_tag = [0u8; 32];
         argon2id_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &mut pw_tag).unwrap();
-        invariant!(
-            argon2id_verify_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &pw_tag)
-                .unwrap()
-                .to_bool()
-        );
-        invariant!(
-            !argon2id_verify_in(&mut scratch, p_simple, b"hunter3", b"saltsalt", &pw_tag)
-                .unwrap()
-                .to_bool()
+        argon2id_verify_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &pw_tag).unwrap();
+        invariant_eq!(
+            argon2id_verify_in(&mut scratch, p_simple, b"hunter3", b"saltsalt", &pw_tag),
+            Err(rcore_crypto::Argon2Error::PasswordMismatch)
         );
     }
     #[cfg(miri)]
@@ -483,11 +478,7 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
         let p_simple = Argon2Params::new(Argon2Variant::Argon2id, 8, 1, 1, 32).unwrap();
         let mut pw_tag = [0u8; 32];
         argon2id_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &mut pw_tag).unwrap();
-        invariant!(
-            argon2id_verify_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &pw_tag)
-                .unwrap()
-                .to_bool()
-        );
+        argon2id_verify_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &pw_tag).unwrap();
     }
 }
 
@@ -517,10 +508,10 @@ fn test_aeads(args: &ProcessArgs) {
         *slot = (i.wrapping_mul(29) ^ 0xA3) as u8;
     }
     let mut c_scalar = c_hw;
-    chacha20_xor_in_place(&cc_key, 0xFFFF_FFFE, &cc_nonce, &mut c_hw);
+    chacha20_xor_in_place(&cc_key, 0xFFFF_FFE0, &cc_nonce, &mut c_hw);
     chacha20_xor_in_place_with_features(
         &cc_key,
-        0xFFFF_FFFE,
+        0xFFFF_FFE0,
         &cc_nonce,
         &mut c_scalar,
         CpuFeatures::BASELINE,
@@ -1081,7 +1072,7 @@ fn test_post_quantum(args: &ProcessArgs) {
         let mut scratch = arena.carve_scratch(128 * 1024, Align::CACHE_LINE).unwrap();
         let (sk44, pk44) = MlDsa44::from_seed(&seed_d);
         let sig44 = sk44
-            .sign_deterministic_in(&mut scratch, b"miri-mldsa", b"")
+            .sign_deterministic_in(&mut scratch, b"miri-mldsa")
             .unwrap();
         pk44.verify(b"miri-mldsa", &sig44).unwrap();
         let _ = (
@@ -1661,11 +1652,7 @@ fn test_m5_audit_regressions(args: &ProcessArgs) {
     let p_wide_tag = Argon2Params::new(Argon2Variant::Argon2id, 8, 1, 1, 160).unwrap();
     let mut wide_tag = [0u8; 160];
     argon2id_in(&mut scratch, p_wide_tag, b"pw", b"saltsalt", &mut wide_tag).unwrap();
-    invariant!(
-        argon2id_verify_in(&mut scratch, p_wide_tag, b"pw", b"saltsalt", &wide_tag)
-            .unwrap()
-            .to_bool()
-    );
+    argon2id_verify_in(&mut scratch, p_wide_tag, b"pw", b"saltsalt", &wide_tag).unwrap();
 
     // 5. ASN.1 DER multi-octet tag rejection (`UnsupportedTag`), SPKI writer, and RSASSA-PSS SPKI.
     invariant_eq!(
@@ -1704,6 +1691,93 @@ fn test_m5_audit_regressions(args: &ProcessArgs) {
     rcore_crypto::write_spki_no_params(&mut pss_bb, asn1::oid::RSASSA_PSS, pkcs1_bytes).unwrap();
     let rsa_from_pss = RsaPublicKey::from_spki_der(pss_bb.as_bytes()).unwrap();
     invariant_eq!(rsa_from_pss.modulus_bits(), 2048);
+    invariant_eq!(
+        rsa_from_pss.restriction(),
+        rcore_crypto::RsaKeyRestriction::PssOnly {
+            hash: None,
+            min_salt_len: None
+        }
+    );
+    // An `id-RSASSA-PSS` restricted SPKI MUST refuse PKCS#1 v1.5 signature verification.
+    invariant_eq!(
+        rsa_from_pss.verify_pkcs1v15(RsaHash::Sha256, b"msg", &[0u8; 256]),
+        Err(RsaError::KeyRestrictionMismatch)
+    );
+
+    // Ed25519 `verify_strict` MUST accept a mathematically valid signature with `R == IDENTITY`
+    // (`r = 0`) on a prime-order public key `A = B` (`a = 1`, `S = k`).
+    let ed_base_vk = Ed25519VerifyingKey::from_bytes(&decode_hex::<32>(
+        b"5866666666666666666666666666666666666666666666666666666666666666",
+    ))
+    .unwrap();
+    let mut r_ident_sig = [0u8; 64];
+    r_ident_sig[0] = 1;
+    r_ident_sig[32..64].copy_from_slice(&decode_hex::<32>(
+        b"3f7872898daa79ea82b71eb84f278956bea5f22f074b693003aa1f5b546fdc08",
+    ));
+    ed_base_vk
+        .verify_strict(b"r-is-identity", &Ed25519Signature::from_bytes(r_ident_sig))
+        .unwrap();
+
+    // `Poly1305::update_padded` streaming across unaligned splits + AVX2 vs BASELINE equivalence,
+    // `Digest::finalize_in_place` reset & reuse, `CounterNonce96`, `blake3_derive_secret`, `MacError`.
+    {
+        let mut p1 = rcore_crypto::Poly1305::new(&[0x73u8; 32]);
+        p1.update(b"12345");
+        p1.update_padded(b"67"); // total 7 bytes -> pads 9 zeros to 16-byte boundary
+        p1.update(b"block2----------");
+
+        let mut p2 = rcore_crypto::Poly1305::with_features(&[0x73u8; 32], CpuFeatures::BASELINE);
+        p2.update_padded(b"1234567");
+        p2.update(b"block2----------");
+        invariant_eq!(p1.finalize(), p2.finalize());
+
+        // Multi-quad Poly1305 AVX2 vs BASELINE equivalence (`64B..577B`).
+        let mut poly_msg = [0u8; 577];
+        for (i, b) in poly_msg.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(53) ^ 0xC7) as u8;
+        }
+        for &plen in &[64usize, 65, 128, 192, 256, 512, 577] {
+            let mut phw = rcore_crypto::Poly1305::new(&[0x9Au8; 32]);
+            let mut psw =
+                rcore_crypto::Poly1305::with_features(&[0x9Au8; 32], CpuFeatures::BASELINE);
+            phw.update(&poly_msg[..plen]);
+            psw.update(&poly_msg[..plen]);
+            invariant_eq!(phw.finalize(), psw.finalize());
+        }
+
+        // `Digest::finalize_in_place` resets cleanly for subsequent reuse.
+        let mut d256 = Sha256::new();
+        d256.update(b"first");
+        let first_d = rcore_crypto::Digest::finalize_in_place(&mut d256);
+        invariant_eq!(first_d, sha256(b"first"));
+        d256.update(b"second");
+        let second_d = rcore_crypto::Digest::finalize_in_place(&mut d256);
+        invariant_eq!(second_d, sha256(b"second"));
+
+        // `CounterNonce96` monotonic counter & exhaustion refusal.
+        let mut cn =
+            rcore_crypto::CounterNonce96::with_start([0xAA, 0xBB, 0xCC, 0xDD], u64::MAX - 1);
+        let n_penult = cn.next_nonce().unwrap();
+        let n_last = cn.next_nonce().unwrap();
+        invariant!(n_penult != n_last);
+        invariant_eq!(cn.next_nonce(), Err(AeadError::NonceExhausted));
+
+        // `blake2b_keyed` rejects empty key; `MacError` verifiers work with `?` / `.unwrap()`.
+        invariant!(rcore_crypto::blake2b_keyed(b"", b"msg", &mut [0u8; 32]).is_none());
+        let hm_tag = hmac_sha256(b"k", b"data");
+        HmacSha256::verify_mac_tag(b"k", b"data", &hm_tag).unwrap();
+        invariant_eq!(
+            HmacSha256::verify_mac_tag(b"k", b"tampered", &hm_tag),
+            Err(rcore_crypto::MacError)
+        );
+        let derived_sec: SecretBytes<48> =
+            rcore_crypto::blake3_derive_secret("rcore test kdf v1", b"ikm");
+        invariant_eq!(
+            &derived_sec.expose_secret()[..32],
+            &blake3_derive_key("rcore test kdf v1", b"ikm")[..]
+        );
+    }
 
     // 6. Multi-tier Dual-ISA & PQ/Hybrid adversarial checks (run outside Miri for large buffers/keys).
     #[cfg(not(miri))]
@@ -1843,7 +1917,7 @@ fn test_m5_audit_regressions(args: &ProcessArgs) {
         let rogue_pk =
             rcore_crypto::Ed25519MlDsa65VerifyingKey::from_bytes(&rogue_pk_bytes).unwrap();
         let att_pq_sig = att_pq_sk
-            .sign_deterministic_in(
+            .sign_deterministic_in_with_context(
                 &mut scratch,
                 b"transfer 100",
                 b"rcore-hybrid-ed25519-mldsa65-v1",
@@ -1873,6 +1947,113 @@ fn test_m5_audit_regressions(args: &ProcessArgs) {
         let (_, other_pk) = X25519MlKem768::from_seeds(&[1u8; 32], &[2u8; 32], &[9u8; 32]);
         let kb_wrong_pk = h_ss1.derive_key_bound(&other_pk, &h_ct, b"proto-v1");
         invariant!(kb1.expose_secret() != kb_wrong_pk.expose_secret());
+
+        // 4-tier AES-128-GCM & AES-256-GCM equivalence (`AVX-512+VAES+VPCLMUL` vs `VAES+VPCLMUL+AVX2`
+        // vs `AES-NI+PCLMUL` vs `BASELINE`) across all chunk boundaries and `inc32` wraparound!
+        let tier_avx512 = CpuFeatures::cached();
+        let tier_vaes256 = CpuFeatures::X86_AES
+            .union(CpuFeatures::X86_PCLMULQDQ)
+            .union(CpuFeatures::X86_SSSE3)
+            .union(CpuFeatures::X86_AVX2)
+            .union(CpuFeatures::X86_VAES)
+            .union(CpuFeatures::X86_VPCLMULQDQ);
+        let tier_aesni = CpuFeatures::X86_AES
+            .union(CpuFeatures::X86_PCLMULQDQ)
+            .union(CpuFeatures::X86_SSSE3)
+            .union(CpuFeatures::ARM_AES)
+            .union(CpuFeatures::ARM_PMULL);
+
+        let g256_512 = Aes256Gcm::with_features(&[0xA5u8; 32], tier_avx512);
+        let g256_256 = Aes256Gcm::with_features(&[0xA5u8; 32], tier_vaes256);
+        let g256_128 = Aes256Gcm::with_features(&[0xA5u8; 32], tier_aesni);
+        let g256_sw = Aes256Gcm::with_features(&[0xA5u8; 32], CpuFeatures::BASELINE);
+
+        let g128_512 = Aes128Gcm::with_features(&[0x5Au8; 16], tier_avx512);
+        let g128_256 = Aes128Gcm::with_features(&[0x5Au8; 16], tier_vaes256);
+        let g128_128 = Aes128Gcm::with_features(&[0x5Au8; 16], tier_aesni);
+        let g128_sw = Aes128Gcm::with_features(&[0x5Au8; 16], CpuFeatures::BASELINE);
+
+        let pt_src = arena.alloc_zeroed::<u8>(2049).unwrap();
+        let b_512 = arena.alloc_zeroed::<u8>(2049).unwrap();
+        let b_256 = arena.alloc_zeroed::<u8>(2049).unwrap();
+        let b_128 = arena.alloc_zeroed::<u8>(2049).unwrap();
+        let b_sw = arena.alloc_zeroed::<u8>(2049).unwrap();
+        for (i, slot) in pt_src.iter_mut().enumerate() {
+            *slot = (i.wrapping_mul(37) ^ 0x6D) as u8;
+        }
+
+        for &len in &[
+            0usize, 1, 15, 16, 17, 127, 128, 129, 255, 256, 257, 511, 512, 513, 768, 1024, 1537,
+            2049,
+        ] {
+            for b in [&mut *b_512, &mut *b_256, &mut *b_128, &mut *b_sw] {
+                b[..len].copy_from_slice(&pt_src[..len]);
+            }
+            let t512 = g256_512
+                .encrypt_in_place_detached(&[0x33u8; 12], b"aad-tier-check", &mut b_512[..len])
+                .unwrap();
+            let t256 = g256_256
+                .encrypt_in_place_detached(&[0x33u8; 12], b"aad-tier-check", &mut b_256[..len])
+                .unwrap();
+            let t128 = g256_128
+                .encrypt_in_place_detached(&[0x33u8; 12], b"aad-tier-check", &mut b_128[..len])
+                .unwrap();
+            let tsw = g256_sw
+                .encrypt_in_place_detached(&[0x33u8; 12], b"aad-tier-check", &mut b_sw[..len])
+                .unwrap();
+            invariant_eq!(t512, tsw);
+            invariant_eq!(t256, tsw);
+            invariant_eq!(t128, tsw);
+            invariant_eq!(&b_512[..len], &b_sw[..len]);
+            invariant_eq!(&b_256[..len], &b_sw[..len]);
+            invariant_eq!(&b_128[..len], &b_sw[..len]);
+
+            g256_512
+                .decrypt_in_place_detached(
+                    &[0x33u8; 12],
+                    b"aad-tier-check",
+                    &mut b_512[..len],
+                    &t512,
+                )
+                .unwrap();
+            invariant_eq!(&b_512[..len], &pt_src[..len]);
+
+            for b in [&mut *b_512, &mut *b_256, &mut *b_128, &mut *b_sw] {
+                b[..len].copy_from_slice(&pt_src[..len]);
+            }
+            let u512 = g128_512
+                .encrypt_in_place_detached(&[0x44u8; 12], b"aad-128", &mut b_512[..len])
+                .unwrap();
+            let u256 = g128_256
+                .encrypt_in_place_detached(&[0x44u8; 12], b"aad-128", &mut b_256[..len])
+                .unwrap();
+            let u128 = g128_128
+                .encrypt_in_place_detached(&[0x44u8; 12], b"aad-128", &mut b_128[..len])
+                .unwrap();
+            let usw = g128_sw
+                .encrypt_in_place_detached(&[0x44u8; 12], b"aad-128", &mut b_sw[..len])
+                .unwrap();
+            invariant_eq!(u512, usw);
+            invariant_eq!(u256, usw);
+            invariant_eq!(u128, usw);
+            invariant_eq!(&b_512[..len], &b_sw[..len]);
+        }
+
+        // AES-256-CTR32 explicit `0xFFFF_FFFC -> 0x0000_001B` 32-bit counter wrap across 512B AVX-512!
+        let aes_512 = Aes256::with_features(&[0xE1u8; 32], tier_avx512);
+        let aes_256 = Aes256::with_features(&[0xE1u8; 32], tier_vaes256);
+        let aes_128 = Aes256::with_features(&[0xE1u8; 32], tier_aesni);
+        let aes_sw = Aes256::with_features(&[0xE1u8; 32], CpuFeatures::BASELINE);
+        for b in [&mut *b_512, &mut *b_256, &mut *b_128, &mut *b_sw] {
+            b[..600].copy_from_slice(&pt_src[..600]);
+        }
+        aes_512.ctr32_xor_in_place([0xFEu8; 12], 0xFFFF_FFFC, &mut b_512[..600]);
+        aes_256.ctr32_xor_in_place([0xFEu8; 12], 0xFFFF_FFFC, &mut b_256[..600]);
+        aes_128.ctr32_xor_in_place([0xFEu8; 12], 0xFFFF_FFFC, &mut b_128[..600]);
+        aes_sw.ctr32_xor_in_place([0xFEu8; 12], 0xFFFF_FFFC, &mut b_sw[..600]);
+        invariant_eq!(&b_512[..600], &b_sw[..600]);
+        invariant_eq!(&b_256[..600], &b_sw[..600]);
+        invariant_eq!(&b_128[..600], &b_sw[..600]);
     }
 }
 

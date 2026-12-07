@@ -9,6 +9,8 @@
 use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 
+use crate::secret::Zeroize;
+
 /// Opaque optimization barrier preventing the compiler from reasoning about the runtime value
 /// of `v` across constant-time mask derivations.
 #[must_use]
@@ -44,6 +46,7 @@ pub fn barrier_usize(v: usize) -> usize {
 /// Constant-time boolean represented as a byte guaranteed to be `0` (`FALSE`) or `1` (`TRUE`).
 ///
 /// Unlike `bool`, bitwise operations on `Choice` never introduce short-circuit branches.
+#[must_use = "Choice must be checked (e.g. via .to_bool()) or combined in constant time"]
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Choice(u8);
@@ -55,14 +58,12 @@ impl Choice {
     pub const TRUE: Self = Self(1);
 
     /// Wraps a `0` or `1` byte (masking to the low bit and passing through an opaque barrier).
-    #[must_use]
     #[inline]
     pub fn from_u8(v: u8) -> Self {
         Self(barrier_u8(v & 1))
     }
 
     /// Converts a `bool` to a [`Choice`] through an opaque barrier.
-    #[must_use]
     #[inline]
     pub fn from_bool(b: bool) -> Self {
         Self(barrier_u8(u8::from(b)))
@@ -130,7 +131,14 @@ impl Choice {
 
 impl fmt::Debug for Choice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Choice").field(&self.0).finish()
+        f.write_str("Choice([REDACTED])")
+    }
+}
+
+impl Zeroize for Choice {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -199,7 +207,6 @@ impl Not for Choice {
 }
 
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
-#[must_use]
 #[inline]
 pub fn ct_is_zero_u8(v: u8) -> Choice {
     let x = u32::from(barrier_u8(v));
@@ -209,7 +216,6 @@ pub fn ct_is_zero_u8(v: u8) -> Choice {
 }
 
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
-#[must_use]
 #[inline]
 pub fn ct_is_zero_u16(v: u16) -> Choice {
     let x = u32::from(barrier_u16(v));
@@ -219,7 +225,6 @@ pub fn ct_is_zero_u16(v: u16) -> Choice {
 }
 
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
-#[must_use]
 #[inline]
 pub fn ct_is_zero_u32(v: u32) -> Choice {
     let x = barrier_u32(v);
@@ -229,7 +234,6 @@ pub fn ct_is_zero_u32(v: u32) -> Choice {
 }
 
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
-#[must_use]
 #[inline]
 pub fn ct_is_zero_u64(v: u64) -> Choice {
     let x = barrier_u64(v);
@@ -239,7 +243,6 @@ pub fn ct_is_zero_u64(v: u64) -> Choice {
 }
 
 /// Returns `Choice::TRUE` iff `v == 0`, without branching.
-#[must_use]
 #[inline]
 pub fn ct_is_zero_usize(v: usize) -> Choice {
     let x = barrier_usize(v);
@@ -249,7 +252,6 @@ pub fn ct_is_zero_usize(v: usize) -> Choice {
 }
 
 /// Constant-time unsigned `<` on `u32` (`a < b`).
-#[must_use]
 #[inline]
 pub fn ct_lt_u32(a: u32, b: u32) -> Choice {
     let a = u64::from(barrier_u32(a));
@@ -260,28 +262,24 @@ pub fn ct_lt_u32(a: u32, b: u32) -> Choice {
 }
 
 /// Constant-time unsigned `<=` on `u32` (`a <= b`).
-#[must_use]
 #[inline]
 pub fn ct_le_u32(a: u32, b: u32) -> Choice {
     Choice::from_u8(1 ^ ct_lt_u32(b, a).unwrap_u8())
 }
 
 /// Constant-time unsigned `>` on `u32` (`a > b`).
-#[must_use]
 #[inline]
 pub fn ct_gt_u32(a: u32, b: u32) -> Choice {
     ct_lt_u32(b, a)
 }
 
 /// Constant-time unsigned `>=` on `u32` (`a >= b`).
-#[must_use]
 #[inline]
 pub fn ct_ge_u32(a: u32, b: u32) -> Choice {
     Choice::from_u8(1 ^ ct_lt_u32(a, b).unwrap_u8())
 }
 
 /// Constant-time unsigned `<` on `u64` (`a < b`).
-#[must_use]
 #[inline]
 pub fn ct_lt_u64(a: u64, b: u64) -> Choice {
     let a = u128::from(barrier_u64(a));
@@ -292,21 +290,18 @@ pub fn ct_lt_u64(a: u64, b: u64) -> Choice {
 }
 
 /// Constant-time unsigned `<=` on `u64` (`a <= b`).
-#[must_use]
 #[inline]
 pub fn ct_le_u64(a: u64, b: u64) -> Choice {
     Choice::from_u8(1 ^ ct_lt_u64(b, a).unwrap_u8())
 }
 
 /// Constant-time unsigned `>` on `u64` (`a > b`).
-#[must_use]
 #[inline]
 pub fn ct_gt_u64(a: u64, b: u64) -> Choice {
     ct_lt_u64(b, a)
 }
 
 /// Constant-time unsigned `>=` on `u64` (`a >= b`).
-#[must_use]
 #[inline]
 pub fn ct_ge_u64(a: u64, b: u64) -> Choice {
     Choice::from_u8(1 ^ ct_lt_u64(a, b).unwrap_u8())
@@ -315,11 +310,9 @@ pub fn ct_ge_u64(a: u64, b: u64) -> Choice {
 /// Constant-time equality comparison trait.
 pub trait ConstantTimeEq {
     /// Returns `Choice::TRUE` iff `self` and `other` are equal without secret-dependent branches.
-    #[must_use]
     fn ct_eq(&self, other: &Self) -> Choice;
 
     /// Returns `Choice::TRUE` iff `self` and `other` differ.
-    #[must_use]
     #[inline]
     fn ct_ne(&self, other: &Self) -> Choice {
         !self.ct_eq(other)
@@ -443,7 +436,6 @@ impl<T: ConstantTimeEq, const N: usize> ConstantTimeEq for [T; N] {
 ///
 /// Always scans every byte when `a.len() == b.len()`. Slice lengths are public; mismatched
 /// lengths return `Choice::FALSE`.
-#[must_use]
 #[inline]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> Choice {
     if a.len() != b.len() {
@@ -463,7 +455,6 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> Choice {
 }
 
 /// Constant-time fixed-length byte-array equality.
-#[must_use]
 #[inline]
 pub fn ct_eq_fixed<const N: usize>(a: &[u8; N], b: &[u8; N]) -> Choice {
     ct_eq(a.as_slice(), b.as_slice())
@@ -680,6 +671,14 @@ impl<T: fmt::Debug> fmt::Debug for CtOption<T> {
     }
 }
 
+impl<T: Zeroize> Zeroize for CtOption<T> {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.value.zeroize();
+        self.is_some.zeroize();
+    }
+}
+
 impl<T> CtOption<T> {
     #[must_use]
     #[inline]
@@ -687,13 +686,11 @@ impl<T> CtOption<T> {
         Self { value, is_some }
     }
 
-    #[must_use]
     #[inline]
     pub const fn is_some(&self) -> Choice {
         self.is_some
     }
 
-    #[must_use]
     #[inline]
     pub fn is_none(&self) -> Choice {
         !self.is_some

@@ -165,11 +165,10 @@ impl<'pool> StreamBuf<'pool> {
     }
 
     /// Discards all buffered bytes without releasing the underlying [`IoBuf`].
-    /// No-op if the backing [`IoBuf`] is currently detached for DMA.
     #[inline]
     pub const fn clear(&mut self) {
+        self.read_pos = 0;
         if let Some(buf) = &mut self.buf {
-            self.read_pos = 0;
             buf.clear();
         }
     }
@@ -222,6 +221,9 @@ impl<'pool> StreamBuf<'pool> {
     #[inline]
     pub fn restore_buf(&mut self, buf: IoBuf<'pool>) {
         debug_assert!(self.read_pos <= buf.len());
+        if self.read_pos > buf.len() {
+            self.read_pos = buf.len();
+        }
         self.buf = Some(buf);
     }
 
@@ -345,9 +347,42 @@ impl<'pool> WriteBuf<'pool> {
         }
     }
 
-    /// Appends `src` into the pending write buffer.
+    /// Total writable space available if already-sent prefix bytes are compacted.
+    #[must_use]
+    #[inline]
+    pub const fn writable_capacity(&self) -> usize {
+        match &self.buf {
+            Some(b) => b.remaining().saturating_add(self.sent_pos),
+            None => 0,
+        }
+    }
+
+    /// Shifts any unsent bytes `[sent_pos..len]` to offset `0` to reclaim sent prefix space.
+    pub fn compact(&mut self) {
+        let Some(buf) = &mut self.buf else {
+            self.sent_pos = 0;
+            return;
+        };
+        if self.sent_pos == 0 {
+            return;
+        }
+        let total = buf.len();
+        if self.sent_pos >= total {
+            buf.clear();
+        } else {
+            let rem = total - self.sent_pos;
+            buf.as_mut_slice().copy_within(self.sent_pos..total, 0);
+            buf.truncate(rem);
+        }
+        self.sent_pos = 0;
+    }
+
+    /// Appends `src` into the pending write buffer (compacting sent prefix space if needed).
     #[inline]
     pub fn put_slice(&mut self, src: &[u8]) -> Result<(), CapError> {
+        if src.len() > self.remaining() && self.sent_pos > 0 {
+            self.compact();
+        }
         let Some(buf) = &mut self.buf else {
             return Err(CapError);
         };
@@ -398,19 +433,8 @@ impl<'pool> WriteBuf<'pool> {
     #[must_use]
     #[inline]
     pub fn take_buf(&mut self) -> Option<IoBuf<'pool>> {
-        let mut buf = self.buf.take()?;
-        if self.sent_pos > 0 {
-            let total = buf.len();
-            if self.sent_pos >= total {
-                buf.clear();
-            } else {
-                let rem = total - self.sent_pos;
-                buf.as_mut_slice().copy_within(self.sent_pos..total, 0);
-                buf.truncate(rem);
-            }
-            self.sent_pos = 0;
-        }
-        Some(buf)
+        self.compact();
+        self.buf.take()
     }
 
     /// Restores the [`IoBuf`] and advances `sent_pos` by `bytes_sent`.

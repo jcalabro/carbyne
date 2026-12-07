@@ -459,21 +459,18 @@ impl Fe {
     }
 
     /// Constant-time parity (LSB of canonical representation).
-    #[must_use]
     #[inline]
     pub(crate) fn is_negative(self) -> Choice {
         let b = self.to_bytes();
         Choice::from_u8(b[0] & 1)
     }
 
-    #[must_use]
     #[inline]
     pub(crate) fn is_zero(self) -> Choice {
         let b = self.to_bytes();
         crate::subtle::ct_eq_fixed(&b, &[0u8; 32])
     }
 
-    #[must_use]
     #[inline]
     pub(crate) fn ct_eq(self, other: Self) -> Choice {
         crate::subtle::ct_eq_fixed(&self.to_bytes(), &other.to_bytes())
@@ -482,7 +479,6 @@ impl Fe {
 
 /// Checks whether a 32-byte little-endian encoding (with bit 255 cleared) represents a canonical
 /// field element strictly `< 2^255 - 19`.
-#[must_use]
 pub(crate) fn is_canonical_fe_bytes(bytes: &[u8; 32]) -> Choice {
     let mut masked = *bytes;
     masked[31] &= 0x7F;
@@ -503,7 +499,6 @@ const ORDER_L: [u64; 4] = [
 ];
 
 /// Checks in constant time whether a 32-byte little-endian integer is strictly `< L`.
-#[must_use]
 pub(crate) fn scalar_is_canonical(bytes: &[u8; 32]) -> Choice {
     let s = bytes_to_u64x4_le(bytes);
     limbs4_lt(&s, &ORDER_L)
@@ -1173,13 +1168,11 @@ impl EdwardsPoint {
     }
 
     /// Returns `Choice::TRUE` iff `self` is a small-order point (`8 * self == IDENTITY`).
-    #[must_use]
     pub(crate) fn is_small_order(&self) -> Choice {
         self.mul_by_cofactor().ct_eq(&Self::IDENTITY)
     }
 
     /// Constant-time projective equality `P == Q` (`X1*Z2 == X2*Z1 && Y1*Z2 == Y2*Z1`).
-    #[must_use]
     pub(crate) fn ct_eq(&self, other: &Self) -> Choice {
         let x_eq = self.x.mul(other.z).ct_eq(other.x.mul(self.z));
         let y_eq = self.y.mul(other.z).ct_eq(other.y.mul(self.z));

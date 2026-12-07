@@ -16,6 +16,7 @@ use rcore_crypto::pq::{
 };
 use rcore_crypto::secret::{Secret, Zeroize};
 use rcore_crypto::x25519::{X25519PublicKey, X25519SecretKey};
+use rcore_net::{DnsName, IpAddr};
 use rcore_rand::Rng;
 use rcore_sys::invariant;
 use rcore_time::UnixTimestamp;
@@ -35,21 +36,23 @@ use crate::wire::{
 };
 use crate::x509::{
     CertPublicKey, MAX_CHAIN_DEPTH, ServerName, TlsSigningKey, TrustStore, VerifyPurpose,
-    X509Error, verify_cert_chain,
+    X509Error, parse_cert_der, verify_cert_chain,
 };
 
 /// Maximum ALPN protocols advertised or supported.
 pub const MAX_ALPN_PROTOCOLS: usize = 4;
 /// Maximum length of a single ALPN protocol identifier (e.g. `"h2"`, `"http/1.1"`).
 pub const MAX_ALPN_LEN: usize = 32;
-/// Maximum certificate chain length held in a [`ServerIdentity`] / [`ClientIdentity`].
+/// Maximum certificate chain length held in a [`TlsIdentity`].
 pub const MAX_IDENTITY_CERTS: usize = 4;
-/// Outgoing TLS wire buffer capacity inside [`TlsConn`] (holds full ML-DSA-87 handshake flight).
-pub const TX_WIRE_CAP: usize = 24 * 1024;
+/// Outgoing TLS wire buffer capacity inside [`TlsConn`] (holds full multi-cert ML-DSA-87 flight).
+pub const TX_WIRE_CAP: usize = 56 * 1024;
 /// Incoming TLS ciphertext buffer capacity inside [`TlsConn`].
 pub const RX_WIRE_CAP: usize = MAX_RECORD_WIRE_LEN + 2048;
 /// Decrypted application plaintext buffer capacity inside [`TlsConn`].
 pub const APP_RX_CAP: usize = MAX_PLAINTEXT_LEN + 1024;
+/// Maximum consecutive non-progress control records (0-byte `AppData`, CCS, `KeyUpdate`, NST) tolerated.
+const MAX_CONSECUTIVE_CONTROL_RECORDS: u8 = 32;
 
 /// Key-exchange group preference policy (defaults to PQ-first RFC 10024 `X25519MLKEM768`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,6 +159,24 @@ pub enum TlsError {
     Internal,
 }
 
+impl fmt::Display for TlsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Alert(d) => write!(f, "local TLS fatal alert: {d:?}"),
+            Self::PeerAlert(d) => write!(f, "peer TLS fatal alert: {d:?}"),
+            Self::Record(e) => write!(f, "TLS record error: {e}"),
+            Self::X509(e) => write!(f, "TLS certificate verification error: {e}"),
+            Self::KeyExchangeFailed => f.write_str("TLS key exchange failed"),
+            Self::HandshakeNotComplete => f.write_str("TLS handshake is not complete"),
+            Self::Closed => f.write_str("TLS connection is closed"),
+            Self::BufferFull => f.write_str("TLS connection buffer is full"),
+            Self::Internal => f.write_str("internal TLS state error"),
+        }
+    }
+}
+
+impl core::error::Error for TlsError {}
+
 /// Borrowed certificate chain + signing key identity for a TLS server (or mTLS client).
 #[derive(Debug)]
 pub struct TlsIdentity<'a> {
@@ -164,13 +185,24 @@ pub struct TlsIdentity<'a> {
 }
 
 impl<'a> TlsIdentity<'a> {
-    /// Creates an identity from a DER certificate chain (`[leaf, intermediate...]`) and matching signing key.
+    /// Creates a validated identity from a DER certificate chain (`[leaf, intermediate...]`) and
+    /// matching signing key (verifying that the leaf's `SubjectPublicKeyInfo` matches `signing_key`).
     pub fn new(certs: &[&'a [u8]], signing_key: &'a TlsSigningKey) -> Result<Self, TlsError> {
         if certs.is_empty() || certs.len() > MAX_IDENTITY_CERTS {
             return Err(TlsError::X509(X509Error::EmptyChain));
         }
+        let mut expected_spki_raw = [MaybeUninit::<u8>::uninit(); 3072];
+        let mut expected_spki = ByteBuf::from_uninit_slice(&mut expected_spki_raw);
+        signing_key
+            .write_spki_der(&mut expected_spki)
+            .map_err(TlsError::X509)?;
+
         let mut cert_chain_der = InlineVec::new();
-        for &c in certs {
+        for (idx, &c) in certs.iter().enumerate() {
+            let parsed = parse_cert_der(c).map_err(TlsError::X509)?;
+            if idx == 0 && parsed.spki_raw != expected_spki.as_bytes() {
+                return Err(TlsError::X509(X509Error::InvalidPublicKey));
+            }
             let _ = cert_chain_der.try_push(c);
         }
         Ok(Self {
@@ -353,6 +385,7 @@ pub struct TlsConn {
     // Handshake negotiation state
     kex_policy: KeyExchangePolicy,
     cipher_policy: CipherPolicy,
+    expected_server_name: Option<ServerName>,
     client_random: [u8; 32],
     legacy_session_id: [u8; 32],
     legacy_session_id_len: usize,
@@ -379,20 +412,22 @@ pub struct TlsConn {
     peer_pub_key: Option<CertPublicKey>,
     read_cipher: Option<RecordCipher>,
     write_cipher: Option<RecordCipher>,
-    // Peer close / error tracking
+    // Peer close / control-frame / error tracking
     peer_closed: bool,
     local_closed: bool,
-    // Buffers (flat inline arrays, zero heap allocation)
-    rx_wire: [u8; RX_WIRE_CAP],
-    rx_wire_len: usize,
-    tx_wire: [u8; TX_WIRE_CAP],
+    pending_key_update_ack: bool,
+    requested_peer_key_update: bool,
+    consecutive_control_records: u8,
+    // Uninitialized-until-written inline buffers (zero `memset` on construction)
+    rx_wire: InlineVec<u8, RX_WIRE_CAP>,
+    rx_wire_pos: usize,
+    tx_wire: InlineVec<u8, TX_WIRE_CAP>,
     tx_wire_pos: usize,
-    tx_wire_len: usize,
-    hs_buf: [u8; MAX_HANDSHAKE_MSG_LEN],
-    hs_len: usize,
-    app_rx: [u8; APP_RX_CAP],
+    hs_buf: InlineVec<u8, MAX_HANDSHAKE_MSG_LEN>,
+    hs_hi: usize,
+    app_rx: InlineVec<u8, APP_RX_CAP>,
     app_rx_pos: usize,
-    app_rx_len: usize,
+    app_rx_hi: usize,
 }
 
 impl fmt::Debug for TlsConn {
@@ -417,13 +452,14 @@ impl Drop for TlsConn {
         self.server_app_secret = None;
         self.read_cipher = None;
         self.write_cipher = None;
-        self.app_rx.zeroize();
-        self.hs_buf.zeroize();
+        self.client_random.zeroize();
+        self.legacy_session_id.zeroize();
+        self.scrub_sensitive_buffers();
     }
 }
 
 impl TlsConn {
-    /// Initializes a zeroed slot in place (ideal for `Pool<'a, TlsConn>`).
+    /// Initializes an unstarted [`TlsConn`] with uninitialized backing buffers (zero `memset` overhead).
     #[must_use]
     #[allow(clippy::large_stack_arrays)]
     pub fn new_client_unstarted() -> Self {
@@ -432,6 +468,7 @@ impl TlsConn {
             phase: Phase::ClientStart,
             kex_policy: KeyExchangePolicy::PqFirst,
             cipher_policy: CipherPolicy::Default,
+            expected_server_name: None,
             client_random: [0u8; 32],
             legacy_session_id: [0u8; 32],
             legacy_session_id_len: 0,
@@ -459,20 +496,43 @@ impl TlsConn {
             write_cipher: None,
             peer_closed: false,
             local_closed: false,
-            rx_wire: [0u8; RX_WIRE_CAP],
-            rx_wire_len: 0,
-            tx_wire: [0u8; TX_WIRE_CAP],
+            pending_key_update_ack: false,
+            requested_peer_key_update: false,
+            consecutive_control_records: 0,
+            rx_wire: InlineVec::new(),
+            rx_wire_pos: 0,
+            tx_wire: InlineVec::new(),
             tx_wire_pos: 0,
-            tx_wire_len: 0,
-            hs_buf: [0u8; MAX_HANDSHAKE_MSG_LEN],
-            hs_len: 0,
-            app_rx: [0u8; APP_RX_CAP],
+            hs_buf: InlineVec::new(),
+            hs_hi: 0,
+            app_rx: InlineVec::new(),
             app_rx_pos: 0,
-            app_rx_len: 0,
+            app_rx_hi: 0,
         }
     }
 
-    /// Resets this [`TlsConn`] for a new client handshake and emits `ClientHello` into `tx_wire`.
+    fn scrub_sensitive_buffers(&mut self) {
+        if self.app_rx_hi > self.app_rx.len() {
+            let _ = self
+                .app_rx
+                .try_extend_zeroed(self.app_rx_hi - self.app_rx.len());
+        }
+        self.app_rx.as_mut_slice().zeroize();
+        self.app_rx.clear();
+        self.app_rx_pos = 0;
+        self.app_rx_hi = 0;
+
+        if self.hs_hi > self.hs_buf.len() {
+            let _ = self
+                .hs_buf
+                .try_extend_zeroed(self.hs_hi - self.hs_buf.len());
+        }
+        self.hs_buf.as_mut_slice().zeroize();
+        self.hs_buf.clear();
+        self.hs_hi = 0;
+    }
+
+    /// Resets this [`TlsConn`] for a new client handshake bound to `server_name` and emits `ClientHello`.
     pub fn reset_client(
         &mut self,
         cfg: &ClientConfig<'_>,
@@ -480,6 +540,7 @@ impl TlsConn {
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
         self.clear_common(Role::Client, Phase::ClientStart, cfg.kex, cfg.ciphers);
+        self.expected_server_name = Some(*server_name);
         for &p in cfg.alpn.as_slice() {
             let mut s = InlineStr::<MAX_ALPN_LEN>::new();
             if s.try_push_str(p).is_ok() {
@@ -531,8 +592,9 @@ impl TlsConn {
         self.phase = phase;
         self.kex_policy = kex_policy;
         self.cipher_policy = cipher_policy;
-        self.client_random = [0u8; 32];
-        self.legacy_session_id = [0u8; 32];
+        self.expected_server_name = None;
+        self.client_random.zeroize();
+        self.legacy_session_id.zeroize();
         self.legacy_session_id_len = 0;
         self.got_hrr = false;
         self.sent_ccs = false;
@@ -558,12 +620,14 @@ impl TlsConn {
         self.write_cipher = None;
         self.peer_closed = false;
         self.local_closed = false;
-        self.rx_wire_len = 0;
+        self.pending_key_update_ack = false;
+        self.requested_peer_key_update = false;
+        self.consecutive_control_records = 0;
+        self.rx_wire.clear();
+        self.rx_wire_pos = 0;
+        self.tx_wire.clear();
         self.tx_wire_pos = 0;
-        self.tx_wire_len = 0;
-        self.hs_len = 0;
-        self.app_rx_pos = 0;
-        self.app_rx_len = 0;
+        self.scrub_sensitive_buffers();
     }
 
     #[must_use]
@@ -600,40 +664,40 @@ impl TlsConn {
     #[inline]
     pub fn pending_tx(&self) -> &[u8] {
         self.tx_wire
-            .get(self.tx_wire_pos..self.tx_wire_len)
+            .as_slice()
+            .get(self.tx_wire_pos..)
             .unwrap_or(&[])
     }
 
     /// Marks `n` bytes of [`Self::pending_tx`] as transmitted on the wire.
     #[inline]
     pub fn advance_tx(&mut self, n: usize) {
-        let avail = self.tx_wire_len.saturating_sub(self.tx_wire_pos);
+        let avail = self.tx_wire.len().saturating_sub(self.tx_wire_pos);
         let take = n.min(avail);
         self.tx_wire_pos += take;
-        if self.tx_wire_pos == self.tx_wire_len {
+        if self.tx_wire_pos >= self.tx_wire.len() {
             self.tx_wire_pos = 0;
-            self.tx_wire_len = 0;
+            self.tx_wire.clear();
         }
+        let _ = self.try_flush_pending_key_update_ack();
     }
 
     /// Decrypted application plaintext bytes available for reading.
     #[must_use]
     #[inline]
     pub fn pending_app_rx(&self) -> &[u8] {
-        self.app_rx
-            .get(self.app_rx_pos..self.app_rx_len)
-            .unwrap_or(&[])
+        self.app_rx.as_slice().get(self.app_rx_pos..).unwrap_or(&[])
     }
 
     /// Consumes `n` bytes from [`Self::pending_app_rx`].
     #[inline]
     pub fn consume_app_rx(&mut self, n: usize) {
-        let avail = self.app_rx_len.saturating_sub(self.app_rx_pos);
+        let avail = self.app_rx.len().saturating_sub(self.app_rx_pos);
         let take = n.min(avail);
         self.app_rx_pos += take;
-        if self.app_rx_pos == self.app_rx_len {
+        if self.app_rx_pos >= self.app_rx.len() {
             self.app_rx_pos = 0;
-            self.app_rx_len = 0;
+            self.app_rx.clear();
         }
     }
 
@@ -652,18 +716,26 @@ impl TlsConn {
 
     /// Feeds incoming raw TCP wire bytes into the client state machine and processes all complete records.
     ///
-    /// Returns the number of bytes consumed from `wire_in`.
+    /// Uses the [`ServerName`] bound during [`Self::reset_client`]. Returns bytes consumed from `wire_in`.
     pub fn feed_client(
         &mut self,
         wire_in: &[u8],
         cfg: &ClientConfig<'_>,
-        server_name: &ServerName,
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<usize, TlsError> {
         invariant!(self.role == Role::Client);
+        if self.phase == Phase::Failed {
+            return Err(TlsError::Closed);
+        }
+        if self.peer_closed && !wire_in.is_empty() {
+            return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
+        }
+        let Some(server_name) = self.expected_server_name else {
+            return Err(TlsError::HandshakeNotComplete);
+        };
         let consumed = self.append_rx_wire(wire_in);
-        self.process_records_client(cfg, server_name, now, rng)?;
+        self.process_records_client(cfg, &server_name, now, rng)?;
         Ok(consumed)
     }
 
@@ -678,6 +750,12 @@ impl TlsConn {
         rng: &mut Rng,
     ) -> Result<usize, TlsError> {
         invariant!(self.role == Role::Server);
+        if self.phase == Phase::Failed {
+            return Err(TlsError::Closed);
+        }
+        if self.peer_closed && !wire_in.is_empty() {
+            return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
+        }
         let consumed = self.append_rx_wire(wire_in);
         self.process_records_server(cfg, now, rng)?;
         Ok(consumed)
@@ -688,37 +766,77 @@ impl TlsConn {
     /// Processes encrypted application data, post-handshake `KeyUpdate`/`NewSessionTicket`,
     /// and TLS alerts without requiring handshake configuration or RNG.
     pub fn feed_connected(&mut self, wire_in: &[u8]) -> Result<usize, TlsError> {
+        if self.phase == Phase::Failed {
+            return Err(TlsError::Closed);
+        }
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
+        }
+        if self.peer_closed && !wire_in.is_empty() {
+            return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
         }
         let consumed = self.append_rx_wire(wire_in);
         self.process_records_connected()?;
         Ok(consumed)
     }
 
-    /// Remaining capacity in `rx_wire` before needing to process/drain.
+    #[inline]
+    const fn rx_wire_unread(&self) -> usize {
+        self.rx_wire.len().saturating_sub(self.rx_wire_pos)
+    }
+
+    #[inline]
+    fn rx_wire_slice(&self) -> &[u8] {
+        self.rx_wire
+            .as_slice()
+            .get(self.rx_wire_pos..)
+            .unwrap_or(&[])
+    }
+
+    /// Remaining capacity in `rx_wire` (after automatic cursor compaction) before needing to drain.
     #[must_use]
     #[inline]
     pub const fn rx_wire_space(&self) -> usize {
-        RX_WIRE_CAP.saturating_sub(self.rx_wire_len)
+        RX_WIRE_CAP.saturating_sub(self.rx_wire_unread())
     }
 
     /// Returns true if buffered encrypted wire bytes await processing.
     #[must_use]
     #[inline]
     pub const fn has_pending_rx_wire(&self) -> bool {
-        self.rx_wire_len > 0
+        self.rx_wire_unread() > 0
     }
 
     #[inline]
-    const fn can_accept_app_record(&self) -> bool {
-        let unread = self.app_rx_len.saturating_sub(self.app_rx_pos);
-        APP_RX_CAP.saturating_sub(unread) >= MAX_PLAINTEXT_LEN
+    fn can_accept_next_connected_record(&self) -> bool {
+        let Some(hdr) = self
+            .rx_wire_slice()
+            .first_chunk::<RECORD_HEADER_LEN>()
+            .copied()
+        else {
+            return false;
+        };
+        let [_, _, _, l0, l1] = hdr;
+        let rec_len = usize::from(u16::from_be_bytes([l0, l1]));
+        if rec_len > MAX_CIPHERTEXT_LEN {
+            return true;
+        }
+        let max_pt = rec_len.saturating_sub(AEAD_TAG_LEN + 1);
+        let unread_app = self.app_rx.len().saturating_sub(self.app_rx_pos);
+        APP_RX_CAP.saturating_sub(unread_app) >= max_pt
+    }
+
+    fn note_control_record(&mut self) -> Result<(), TlsError> {
+        self.consecutive_control_records = self.consecutive_control_records.saturating_add(1);
+        if self.consecutive_control_records > MAX_CONSECUTIVE_CONTROL_RECORDS {
+            return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
     fn process_records_connected(&mut self) -> Result<(), TlsError> {
-        while self.can_accept_app_record() {
+        while self.can_accept_next_connected_record() {
             let Some((ct, len, total_rec)) = self.decrypt_next_record_in_place()? else {
                 break;
             };
@@ -726,6 +844,9 @@ impl TlsConn {
             self.consume_rx_wire(total_rec);
             res?;
             if self.peer_closed {
+                if self.has_pending_rx_wire() {
+                    return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
+                }
                 return Ok(());
             }
         }
@@ -736,13 +857,17 @@ impl TlsConn {
     fn dispatch_connected_record(&mut self, ct: ContentType, len: usize) -> Result<(), TlsError> {
         match ct {
             ContentType::ApplicationData => {
-                if self.hs_len > 0 {
+                if !self.hs_buf.is_empty() {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 }
+                if len == 0 {
+                    return self.note_control_record();
+                }
+                self.consecutive_control_records = 0;
                 self.copy_rx_payload_to_app(len)
             }
             ContentType::Alert => {
-                if self.hs_len > 0 {
+                if !self.hs_buf.is_empty() {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 }
                 self.handle_rx_alert(len)
@@ -760,45 +885,25 @@ impl TlsConn {
                     let Some((hs_type, total)) = next_hs else {
                         break;
                     };
-                    let mut msg_copy = [0u8; MAX_HANDSHAKE_MSG_LEN];
-                    if let (Some(src), Some(dst)) =
-                        (self.hs_buf.get(..total), msg_copy.get_mut(..total))
-                    {
-                        dst.copy_from_slice(src);
+                    let mut msg_raw = [MaybeUninit::<u8>::uninit(); MAX_HANDSHAKE_MSG_LEN];
+                    let mut msg_buf = ByteBuf::from_uninit_slice(&mut msg_raw);
+                    if let Some(src) = self.hs_buf.as_slice().get(..total) {
+                        let _ = msg_buf.put_slice(src);
                     }
                     self.pop_handshake_bytes(total);
-                    let body = msg_copy.get(4..total).unwrap_or(&[]);
+                    let body = msg_buf.as_bytes().get(4..total).unwrap_or(&[]);
                     match hs_type {
                         HandshakeType::NewSessionTicket if self.role == Role::Client => {
-                            let mut r = WireReader::new(body);
-                            let _lifetime = r.read_bytes(4).ok_or_else(|| {
-                                self.queue_fatal_alert(AlertDescription::DecodeError)
-                            })?;
-                            let _age_add = r.read_bytes(4).ok_or_else(|| {
-                                self.queue_fatal_alert(AlertDescription::DecodeError)
-                            })?;
-                            let _nonce = r.read_vec_u8().ok_or_else(|| {
-                                self.queue_fatal_alert(AlertDescription::DecodeError)
-                            })?;
-                            let ticket = r.read_vec_u16().ok_or_else(|| {
-                                self.queue_fatal_alert(AlertDescription::DecodeError)
-                            })?;
-                            if ticket.is_empty() {
-                                return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
-                            }
-                            let _exts = r.read_vec_u16().ok_or_else(|| {
-                                self.queue_fatal_alert(AlertDescription::DecodeError)
-                            })?;
-                            if !r.is_empty() {
-                                return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
-                            }
+                            self.note_control_record()?;
+                            self.validate_new_session_ticket(body)?;
                         }
                         HandshakeType::KeyUpdate => {
-                            if self.hs_len != 0 {
+                            if !self.hs_buf.is_empty() {
                                 return Err(
                                     self.queue_fatal_alert(AlertDescription::UnexpectedMessage)
                                 );
                             }
+                            self.note_control_record()?;
                             self.on_key_update(body)?;
                         }
                         _ => {
@@ -814,31 +919,63 @@ impl TlsConn {
         }
     }
 
+    fn validate_new_session_ticket(&mut self, body: &[u8]) -> Result<(), TlsError> {
+        let mut r = WireReader::new(body);
+        let _lifetime = r
+            .read_bytes(4)
+            .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
+        let _age_add = r
+            .read_bytes(4)
+            .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
+        let _nonce = r
+            .read_vec_u8()
+            .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
+        let ticket = r
+            .read_vec_u16()
+            .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
+        if ticket.is_empty() {
+            return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
+        }
+        let exts = r
+            .read_vec_u16()
+            .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
+        if !r.is_empty() {
+            return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
+        }
+        check_no_duplicate_extensions(exts).map_err(|desc| self.queue_fatal_alert(desc))
+    }
+
     fn copy_rx_payload_to_app(&mut self, len: usize) -> Result<(), TlsError> {
         self.compact_app_rx();
-        if self.app_rx_len + len > APP_RX_CAP {
+        if self.app_rx.remaining() < len {
             return Err(TlsError::BufferFull);
         }
-        if let (Some(src), Some(dst)) = (
-            self.rx_wire.get(RECORD_HEADER_LEN..RECORD_HEADER_LEN + len),
-            self.app_rx.get_mut(self.app_rx_len..self.app_rx_len + len),
-        ) {
-            dst.copy_from_slice(src);
-            self.app_rx_len += len;
+        let start = self.rx_wire_pos + RECORD_HEADER_LEN;
+        let Some(src) = self.rx_wire.as_slice().get(start..start + len) else {
+            return Err(TlsError::Internal);
+        };
+        if self.app_rx.try_extend_copied(src).is_err() {
+            return Err(TlsError::BufferFull);
+        }
+        if self.app_rx.len() > self.app_rx_hi {
+            self.app_rx_hi = self.app_rx.len();
         }
         Ok(())
     }
 
     fn append_rx_payload_to_hs(&mut self, len: usize) -> Result<(), TlsError> {
-        if self.hs_len + len > MAX_HANDSHAKE_MSG_LEN {
+        if self.hs_buf.remaining() < len {
             return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
         }
-        if let (Some(src), Some(dst)) = (
-            self.rx_wire.get(RECORD_HEADER_LEN..RECORD_HEADER_LEN + len),
-            self.hs_buf.get_mut(self.hs_len..self.hs_len + len),
-        ) {
-            dst.copy_from_slice(src);
-            self.hs_len += len;
+        let start = self.rx_wire_pos + RECORD_HEADER_LEN;
+        let Some(src) = self.rx_wire.as_slice().get(start..start + len) else {
+            return Err(TlsError::Internal);
+        };
+        if self.hs_buf.try_extend_copied(src).is_err() {
+            return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
+        }
+        if self.hs_buf.len() > self.hs_hi {
+            self.hs_hi = self.hs_buf.len();
         }
         Ok(())
     }
@@ -847,39 +984,56 @@ impl TlsConn {
         if len != 2 {
             return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
         }
-        let desc_raw = self
+        let start = self.rx_wire_pos + RECORD_HEADER_LEN;
+        let Some(&[level_raw, desc_raw]) = self
             .rx_wire
-            .get(RECORD_HEADER_LEN + 1)
-            .copied()
-            .unwrap_or(80);
-        let desc = AlertDescription::from_u8(desc_raw).unwrap_or(AlertDescription::InternalError);
-        if desc == AlertDescription::CloseNotify {
+            .as_slice()
+            .get(start..start + 2)
+            .and_then(|s| s.first_chunk::<2>())
+        else {
+            return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
+        };
+        let Some(level) = AlertLevel::from_u8(level_raw) else {
+            return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
+        };
+        if desc_raw == AlertDescription::CloseNotify as u8 {
+            if !self.hs_buf.is_empty() {
+                return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
+            }
             self.peer_closed = true;
             return Ok(());
         }
+        // RFC 8446 §6.1: `user_canceled` is a benign warning notification; ignore without closing.
+        if desc_raw == AlertDescription::UserCanceled as u8 && level == AlertLevel::Warning {
+            return self.note_control_record();
+        }
+        let desc = AlertDescription::from_u8(desc_raw).unwrap_or(AlertDescription::InternalError);
         self.phase = Phase::Failed;
         Err(TlsError::PeerAlert(desc))
     }
 
     fn consume_rx_wire(&mut self, total_rec: usize) {
-        let tail_len = self.rx_wire_len.saturating_sub(total_rec);
-        if tail_len > 0 {
-            self.rx_wire.copy_within(total_rec..self.rx_wire_len, 0);
+        let avail = self.rx_wire_unread();
+        let take = total_rec.min(avail);
+        self.rx_wire_pos += take;
+        if self.rx_wire_pos >= self.rx_wire.len() {
+            self.rx_wire.clear();
+            self.rx_wire_pos = 0;
         }
-        self.rx_wire_len = tail_len;
     }
 
     /// Encrypts application data into one or more TLS 1.3 records queued in [`Self::pending_tx`].
     ///
     /// Returns the number of plaintext bytes accepted (may be less than `plaintext.len()` if `tx_wire` fills).
     pub fn write_app_data(&mut self, plaintext: &[u8]) -> Result<usize, TlsError> {
+        if self.phase == Phase::Failed || self.local_closed {
+            return Err(TlsError::Closed);
+        }
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
-        if self.local_closed {
-            return Err(TlsError::Closed);
-        }
         self.compact_tx();
+        let _ = self.try_flush_pending_key_update_ack();
         // RFC 8446 §5.5: proactively rotate traffic keys before hitting AEAD confidentiality limit.
         if self
             .write_cipher
@@ -890,7 +1044,7 @@ impl TlsConn {
         }
         let mut written = 0usize;
         while written < plaintext.len() {
-            let space = TX_WIRE_CAP.saturating_sub(self.tx_wire_len);
+            let space = self.tx_wire.remaining();
             let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
             if space <= overhead {
                 break;
@@ -909,9 +1063,13 @@ impl TlsConn {
 
     /// Initiates an RFC 8446 §4.6.3 `KeyUpdate`, rotating our outbound traffic key immediately.
     pub fn initiate_key_update(&mut self, request_peer_update: bool) -> Result<(), TlsError> {
+        if self.phase == Phase::Failed || self.local_closed {
+            return Err(TlsError::Closed);
+        }
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+        self.pending_key_update_ack = false;
         let msg = [
             HandshakeType::KeyUpdate as u8,
             0,
@@ -920,6 +1078,24 @@ impl TlsConn {
             u8::from(request_peer_update),
         ];
         self.seal_into_tx(ContentType::Handshake, &msg)?;
+        if request_peer_update {
+            self.requested_peer_key_update = true;
+        }
+        self.rotate_write_key()
+    }
+
+    fn try_flush_pending_key_update_ack(&mut self) -> Result<(), TlsError> {
+        if !self.pending_key_update_ack || !self.is_connected() || self.local_closed {
+            return Ok(());
+        }
+        self.compact_tx();
+        let needed = RECORD_HEADER_LEN + 5 + 1 + AEAD_TAG_LEN;
+        if self.tx_wire.remaining() < needed {
+            return Ok(());
+        }
+        self.pending_key_update_ack = false;
+        let reply = [HandshakeType::KeyUpdate as u8, 0, 0, 1, 0];
+        self.seal_into_tx(ContentType::Handshake, &reply)?;
         self.rotate_write_key()
     }
 
@@ -928,6 +1104,10 @@ impl TlsConn {
         if self.local_closed {
             return Ok(());
         }
+        if self.phase == Phase::Failed {
+            return Err(TlsError::Closed);
+        }
+        let _ = self.try_flush_pending_key_update_ack();
         self.local_closed = true;
         let alert = [
             AlertLevel::Warning as u8,
@@ -944,42 +1124,52 @@ impl TlsConn {
     // Internal buffer & record helpers
     // -------------------------------------------------------------------------
 
-    fn append_rx_wire(&mut self, wire_in: &[u8]) -> usize {
-        let space = RX_WIRE_CAP.saturating_sub(self.rx_wire_len);
-        let take = wire_in.len().min(space);
-        if take > 0
-            && let (Some(src), Some(dst)) = (
-                wire_in.get(..take),
+    fn compact_rx_wire(&mut self) {
+        if self.rx_wire_pos > 0 {
+            let rem = self.rx_wire.len().saturating_sub(self.rx_wire_pos);
+            if rem > 0 {
                 self.rx_wire
-                    .get_mut(self.rx_wire_len..self.rx_wire_len + take),
-            )
-        {
-            dst.copy_from_slice(src);
-            self.rx_wire_len += take;
+                    .as_mut_slice()
+                    .copy_within(self.rx_wire_pos..self.rx_wire_pos + rem, 0);
+            }
+            self.rx_wire.truncate(rem);
+            self.rx_wire_pos = 0;
         }
-        take
+    }
+
+    fn append_rx_wire(&mut self, wire_in: &[u8]) -> usize {
+        if wire_in.is_empty() {
+            return 0;
+        }
+        if self.rx_wire.remaining() < wire_in.len() {
+            self.compact_rx_wire();
+        }
+        self.rx_wire.extend_copied(wire_in)
     }
 
     fn compact_tx(&mut self) {
         if self.tx_wire_pos > 0 {
-            let rem = self.tx_wire_len.saturating_sub(self.tx_wire_pos);
+            let rem = self.tx_wire.len().saturating_sub(self.tx_wire_pos);
             if rem > 0 {
                 self.tx_wire
-                    .copy_within(self.tx_wire_pos..self.tx_wire_len, 0);
+                    .as_mut_slice()
+                    .copy_within(self.tx_wire_pos..self.tx_wire_pos + rem, 0);
             }
             self.tx_wire_pos = 0;
-            self.tx_wire_len = rem;
+            self.tx_wire.truncate(rem);
         }
     }
 
     fn compact_app_rx(&mut self) {
         if self.app_rx_pos > 0 {
-            let rem = self.app_rx_len.saturating_sub(self.app_rx_pos);
+            let rem = self.app_rx.len().saturating_sub(self.app_rx_pos);
             if rem > 0 {
-                self.app_rx.copy_within(self.app_rx_pos..self.app_rx_len, 0);
+                self.app_rx
+                    .as_mut_slice()
+                    .copy_within(self.app_rx_pos..self.app_rx_pos + rem, 0);
             }
             self.app_rx_pos = 0;
-            self.app_rx_len = rem;
+            self.app_rx.truncate(rem);
         }
     }
 
@@ -1002,33 +1192,23 @@ impl TlsConn {
         while offset < payload.len() {
             let chunk_len = (payload.len() - offset).min(MAX_PLAINTEXT_LEN);
             let total = RECORD_HEADER_LEN + chunk_len;
-            if self.tx_wire_len + total > TX_WIRE_CAP {
+            if self.tx_wire.remaining() < total {
                 return Err(TlsError::BufferFull);
             }
-            let ver_be = legacy_ver.to_be_bytes();
+            let [v0, v1] = legacy_ver.to_be_bytes();
             #[allow(clippy::cast_possible_truncation)]
-            let len_be = (chunk_len as u16).to_be_bytes();
-            let hdr = [
-                content_type as u8,
-                ver_be[0],
-                ver_be[1],
-                len_be[0],
-                len_be[1],
-            ];
-            if let Some(dst) = self
-                .tx_wire
-                .get_mut(self.tx_wire_len..self.tx_wire_len + RECORD_HEADER_LEN)
+            let [l0, l1] = (chunk_len as u16).to_be_bytes();
+            let hdr = [content_type as u8, v0, v1, l0, l1];
+            let Some(src) = payload.get(offset..offset + chunk_len) else {
+                return Err(TlsError::Internal);
+            };
+            let start = self.tx_wire.len();
+            if self.tx_wire.try_extend_copied(&hdr).is_err()
+                || self.tx_wire.try_extend_copied(src).is_err()
             {
-                dst.copy_from_slice(&hdr);
+                self.tx_wire.truncate(start);
+                return Err(TlsError::BufferFull);
             }
-            if let (Some(src), Some(dst)) = (
-                payload.get(offset..offset + chunk_len),
-                self.tx_wire
-                    .get_mut(self.tx_wire_len + RECORD_HEADER_LEN..self.tx_wire_len + total),
-            ) {
-                dst.copy_from_slice(src);
-            }
-            self.tx_wire_len += total;
             offset += chunk_len;
         }
         Ok(())
@@ -1049,13 +1229,12 @@ impl TlsConn {
             let Some(cipher) = self.write_cipher.as_mut() else {
                 return Err(TlsError::Internal);
             };
-            let Some(dst) = self.tx_wire.get_mut(self.tx_wire_len..) else {
-                return Err(TlsError::BufferFull);
-            };
-            let written = cipher
-                .seal_record(content_type, chunk, dst)
-                .map_err(TlsError::Record)?;
-            self.tx_wire_len += written;
+            let _ = cipher
+                .seal_record_into_vec(content_type, chunk, &mut self.tx_wire)
+                .map_err(|e| match e {
+                    RecordError::BufferTooSmall => TlsError::BufferFull,
+                    other => TlsError::Record(other),
+                })?;
             offset += take;
             if plaintext.is_empty() {
                 break;
@@ -1096,6 +1275,7 @@ impl TlsConn {
         let mat = TrafficKeyMaterial::derive(suite, &next);
         self.read_cipher = Some(RecordCipher::new(&mat));
         *secret_slot = Some(next);
+        self.requested_peer_key_update = false;
         Ok(())
     }
 
@@ -1115,25 +1295,30 @@ impl TlsConn {
         Ok(())
     }
 
-    /// Decrypts the next complete TLS record in place inside `rx_wire[RECORD_HEADER_LEN..]`.
+    /// Decrypts the next complete TLS record in place inside `rx_wire[rx_wire_pos + RECORD_HEADER_LEN..]`.
     ///
     /// Returns `Ok(Some((content_type, payload_len, total_rec_bytes)))` with decrypted payload at
-    /// `self.rx_wire[RECORD_HEADER_LEN..RECORD_HEADER_LEN + payload_len]`, or `Ok(None)` if incomplete.
-    /// Caller MUST call `self.consume_rx_wire(total_rec_bytes)` after reading the payload.
+    /// `self.rx_wire[rx_wire_pos + RECORD_HEADER_LEN..rx_wire_pos + RECORD_HEADER_LEN + payload_len]`,
+    /// or `Ok(None)` if incomplete. Caller MUST call `self.consume_rx_wire(total_rec_bytes)`.
     fn decrypt_next_record_in_place(
         &mut self,
     ) -> Result<Option<(ContentType, usize, usize)>, TlsError> {
-        if self.rx_wire_len < RECORD_HEADER_LEN {
+        if self.rx_wire_unread() < RECORD_HEADER_LEN {
             return Ok(None);
         }
-        let Some(hdr_arr) = self.rx_wire.first_chunk::<RECORD_HEADER_LEN>().copied() else {
+        let Some(hdr_arr) = self
+            .rx_wire_slice()
+            .first_chunk::<RECORD_HEADER_LEN>()
+            .copied()
+        else {
             return Ok(None);
         };
-        let Some(outer_ct) = ContentType::from_u8(hdr_arr[0]) else {
+        let [ct_raw, v0, v1, l0, l1] = hdr_arr;
+        let Some(outer_ct) = ContentType::from_u8(ct_raw) else {
             return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
         };
-        let legacy_ver = u16::from_be_bytes([hdr_arr[1], hdr_arr[2]]);
-        let rec_len = usize::from(u16::from_be_bytes([hdr_arr[3], hdr_arr[4]]));
+        let legacy_ver = u16::from_be_bytes([v0, v1]);
+        let rec_len = usize::from(u16::from_be_bytes([l0, l1]));
 
         let encrypted = self.read_cipher.is_some();
         let max_len = if encrypted {
@@ -1153,35 +1338,36 @@ impl TlsConn {
         }
 
         let total_rec = RECORD_HEADER_LEN + rec_len;
-        if self.rx_wire_len < total_rec {
+        if self.rx_wire_unread() < total_rec {
             return Ok(None);
         }
 
-        // Handle middlebox compatibility ChangeCipherSpec (RFC 8446 §5 & Appendix D.4).
+        // Handle middlebox compatibility ChangeCipherSpec (RFC 8446 §5 & Appendix D.4):
+        // ONLY valid after the first ClientHello has been sent/received and before Connected.
         if outer_ct == ContentType::ChangeCipherSpec {
             if self.is_connected()
+                || self.phase == Phase::ServerWaitClientHello
                 || rec_len != 1
-                || self.rx_wire.get(RECORD_HEADER_LEN) != Some(&1)
+                || self.rx_wire_slice().get(RECORD_HEADER_LEN) != Some(&1)
+                || !self.hs_buf.is_empty()
             {
-                return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
-            }
-            if self.hs_len > 0 {
                 return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
             }
             return Ok(Some((ContentType::ChangeCipherSpec, 1, total_rec)));
         }
 
         if encrypted {
-            if outer_ct == ContentType::Alert {
-                return Ok(Some((ContentType::Alert, rec_len, total_rec)));
-            }
+            // Once read keys are active, every TLS 1.3 record (except middlebox CCS during handshake)
+            // MUST have outer ContentType::ApplicationData (RFC 8446 §5.1/§6).
             if outer_ct != ContentType::ApplicationData {
                 return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
             }
+            let start = self.rx_wire_pos + RECORD_HEADER_LEN;
+            let end = self.rx_wire_pos + total_rec;
             let Some(cipher) = self.read_cipher.as_mut() else {
                 return Err(TlsError::Internal);
             };
-            let Some(payload_mut) = self.rx_wire.get_mut(RECORD_HEADER_LEN..total_rec) else {
+            let Some(payload_mut) = self.rx_wire.as_mut_slice().get_mut(start..end) else {
                 return Err(TlsError::Internal);
             };
             let (inner_ct, pt_len) = match cipher.open_record_in_place(&hdr_arr, payload_mut) {
@@ -1196,6 +1382,16 @@ impl TlsConn {
                     return Err(self.queue_fatal_alert(AlertDescription::BadRecordMac));
                 }
             };
+            let ask_peer_ku = self.is_connected()
+                && !self.requested_peer_key_update
+                && !self.local_closed
+                && self
+                    .read_cipher
+                    .as_ref()
+                    .is_some_and(RecordCipher::needs_key_update);
+            if ask_peer_ku {
+                let _ = self.initiate_key_update(true);
+            }
             Ok(Some((inner_ct, pt_len, total_rec)))
         } else {
             if outer_ct == ContentType::ApplicationData {
@@ -1210,32 +1406,33 @@ impl TlsConn {
 
     /// Checks if `hs_buf` contains a complete 4-byte-prefixed handshake message and returns `(type, total_len)`.
     const fn peek_complete_handshake(&self) -> Result<Option<(HandshakeType, usize)>, TlsError> {
-        if self.hs_len < 4 {
+        if self.hs_buf.len() < 4 {
             return Ok(None);
         }
-        let Some(hdr) = self.hs_buf.first_chunk::<4>() else {
+        let Some(&[ht_raw, b0, b1, b2]) = self.hs_buf.as_slice().first_chunk::<4>() else {
             return Ok(None);
         };
-        let body_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+        let body_len = ((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize);
         let total = 4usize.saturating_add(body_len);
         if total > MAX_HANDSHAKE_MSG_LEN {
             return Err(TlsError::Alert(AlertDescription::DecodeError));
         }
-        if self.hs_len < total {
+        if self.hs_buf.len() < total {
             return Ok(None);
         }
-        let Some(hs_type) = HandshakeType::from_u8(hdr[0]) else {
+        let Some(hs_type) = HandshakeType::from_u8(ht_raw) else {
             return Err(TlsError::Alert(AlertDescription::UnexpectedMessage));
         };
         Ok(Some((hs_type, total)))
     }
 
     fn pop_handshake_bytes(&mut self, total: usize) {
-        let rem = self.hs_len.saturating_sub(total);
+        let cur_len = self.hs_buf.len();
+        let rem = cur_len.saturating_sub(total);
         if rem > 0 {
-            self.hs_buf.copy_within(total..self.hs_len, 0);
+            self.hs_buf.as_mut_slice().copy_within(total..cur_len, 0);
         }
-        self.hs_len = rem;
+        self.hs_buf.truncate(rem);
     }
 
     // -------------------------------------------------------------------------
@@ -1389,7 +1586,7 @@ impl TlsConn {
 
             // 7. HRR cookie echo (RFC 8446 §4.2.2) if present
             if let Some(ck) = cookie {
-                put_u16(&mut buf, 44)?; // cookie extension
+                put_u16(&mut buf, ext::COOKIE)?;
                 #[allow(clippy::cast_possible_truncation)]
                 put_u16(&mut buf, (ck.len() + 2) as u16)?;
                 #[allow(clippy::cast_possible_truncation)]
@@ -1433,16 +1630,17 @@ impl TlsConn {
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
-        while !self.is_connected() || self.can_accept_app_record() {
+        while !self.is_connected() || self.can_accept_next_connected_record() {
             let Some((ct, len, total_rec)) = self.decrypt_next_record_in_place()? else {
                 break;
             };
             match ct {
                 ContentType::ChangeCipherSpec => {
                     self.consume_rx_wire(total_rec);
+                    self.note_control_record()?;
                 }
                 ContentType::Alert => {
-                    if self.hs_len > 0 {
+                    if !self.hs_buf.is_empty() {
                         self.consume_rx_wire(total_rec);
                         return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                     }
@@ -1450,17 +1648,26 @@ impl TlsConn {
                     self.consume_rx_wire(total_rec);
                     res?;
                     if self.peer_closed {
+                        if self.has_pending_rx_wire() {
+                            return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
+                        }
                         return Ok(());
                     }
                 }
                 ContentType::ApplicationData => {
-                    if !self.is_connected() || self.hs_len > 0 {
+                    if !self.is_connected() || !self.hs_buf.is_empty() {
                         self.consume_rx_wire(total_rec);
                         return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                     }
-                    let res = self.copy_rx_payload_to_app(len);
-                    self.consume_rx_wire(total_rec);
-                    res?;
+                    if len == 0 {
+                        self.consume_rx_wire(total_rec);
+                        self.note_control_record()?;
+                    } else {
+                        self.consecutive_control_records = 0;
+                        let res = self.copy_rx_payload_to_app(len);
+                        self.consume_rx_wire(total_rec);
+                        res?;
+                    }
                 }
                 ContentType::Handshake => {
                     let res = self.append_rx_payload_to_hs(len);
@@ -1503,29 +1710,32 @@ impl TlsConn {
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
-        // Copy message slice cleanly so we can mutate `self` freely.
-        let mut msg_copy = [0u8; MAX_HANDSHAKE_MSG_LEN];
-        if let (Some(src), Some(dst)) = (self.hs_buf.get(..total), msg_copy.get_mut(..total)) {
-            dst.copy_from_slice(src);
+        let mut msg_raw = [MaybeUninit::<u8>::uninit(); MAX_HANDSHAKE_MSG_LEN];
+        let mut msg_buf = ByteBuf::from_uninit_slice(&mut msg_raw);
+        if let Some(src) = self.hs_buf.as_slice().get(..total) {
+            let _ = msg_buf.put_slice(src);
         }
-        let full_msg = msg_copy.get(..total).unwrap_or(&[]);
+        let full_msg = msg_buf.as_bytes();
         let body = full_msg.get(4..).unwrap_or(&[]);
 
         match (self.phase, hs_type) {
             (Phase::ClientWaitServerHello, HandshakeType::ServerHello) => {
                 // RFC 8446 §5.1: key change must occur on a record boundary (no trailing hs bytes).
-                if self.hs_len != total {
+                if self.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 }
+                self.consecutive_control_records = 0;
                 self.client_on_server_hello(full_msg, body, rng)
             }
             (Phase::ClientWaitEncryptedExtensions, HandshakeType::EncryptedExtensions) => {
+                self.consecutive_control_records = 0;
                 self.client_on_encrypted_extensions(body)?;
                 self.transcript.update(full_msg);
                 self.phase = Phase::ClientWaitCertOrCertReq;
                 Ok(())
             }
             (Phase::ClientWaitCertOrCertReq, HandshakeType::CertificateRequest) => {
+                self.consecutive_control_records = 0;
                 self.client_on_cert_request(body)?;
                 self.transcript.update(full_msg);
                 self.phase = Phase::ClientWaitCertificate;
@@ -1535,6 +1745,7 @@ impl TlsConn {
                 Phase::ClientWaitCertOrCertReq | Phase::ClientWaitCertificate,
                 HandshakeType::Certificate,
             ) => {
+                self.consecutive_control_records = 0;
                 let pk = self.client_on_certificate(body, cfg, server_name, now)?;
                 self.peer_pub_key = Some(pk);
                 self.transcript.update(full_msg);
@@ -1542,47 +1753,28 @@ impl TlsConn {
                 Ok(())
             }
             (Phase::ClientWaitCertVerify, HandshakeType::CertificateVerify) => {
+                self.consecutive_control_records = 0;
                 self.verify_peer_cert_verify(true, body)?;
                 self.transcript.update(full_msg);
                 self.phase = Phase::ClientWaitFinished;
                 Ok(())
             }
             (Phase::ClientWaitFinished, HandshakeType::Finished) => {
-                if self.hs_len != total {
+                if self.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 }
+                self.consecutive_control_records = 0;
                 self.client_on_server_finished(full_msg, body, cfg, rng)
             }
             (Phase::Connected, HandshakeType::NewSessionTicket) => {
-                // Validate basic NST framing; stateless client ignores tickets cleanly.
-                let mut r = WireReader::new(body);
-                let _lifetime = r
-                    .read_bytes(4)
-                    .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                let _age_add = r
-                    .read_bytes(4)
-                    .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                let _nonce = r
-                    .read_vec_u8()
-                    .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                let ticket = r
-                    .read_vec_u16()
-                    .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                if ticket.is_empty() {
-                    return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
-                }
-                let _exts = r
-                    .read_vec_u16()
-                    .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                if !r.is_empty() {
-                    return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
-                }
-                Ok(())
+                self.note_control_record()?;
+                self.validate_new_session_ticket(body)
             }
             (Phase::Connected, HandshakeType::KeyUpdate) => {
-                if self.hs_len != total {
+                if self.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 }
+                self.note_control_record()?;
                 self.on_key_update(body)
             }
             _ => Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage)),
@@ -1648,12 +1840,13 @@ impl TlsConn {
             }
         }
 
+        check_no_duplicate_extensions(exts_bytes).map_err(|desc| self.queue_fatal_alert(desc))?;
+
         let mut er = WireReader::new(exts_bytes);
         let mut got_sv = false;
         let mut hrr_group: Option<NamedGroup> = None;
         let mut sh_share: Option<(NamedGroup, &[u8])> = None;
         let mut cookie: Option<&[u8]> = None;
-        let mut seen_exts: InlineVec<u16, 16> = InlineVec::new();
 
         while !er.is_empty() {
             let et = er
@@ -1662,14 +1855,10 @@ impl TlsConn {
             let ed = er
                 .read_vec_u16()
                 .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-            if seen_exts.as_slice().contains(&et) {
-                return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
-            }
-            let _ = seen_exts.try_push(et);
 
             match et {
                 ext::SUPPORTED_VERSIONS => {
-                    if ed.len() != 2 || u16::from_be_bytes([ed[0], ed[1]]) != TLS_VERSION_13 {
+                    if ed != TLS_VERSION_13.to_be_bytes() {
                         return Err(self.queue_fatal_alert(AlertDescription::ProtocolVersion));
                     }
                     got_sv = true;
@@ -1697,7 +1886,7 @@ impl TlsConn {
                         sh_share = Some((g, kex_bytes));
                     }
                 }
-                44 if is_hrr => {
+                ext::COOKIE if is_hrr => {
                     let mut cr = WireReader::new(ed);
                     let ck = cr
                         .read_vec_u16()
@@ -1713,26 +1902,30 @@ impl TlsConn {
             }
         }
         if !got_sv {
-            return Err(self.queue_fatal_alert(AlertDescription::ProtocolVersion));
+            return Err(self.queue_fatal_alert(AlertDescription::MissingExtension));
         }
 
         if is_hrr {
             if self.got_hrr {
                 return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
             }
-            let Some(sel_group) = hrr_group else {
-                return Err(self.queue_fatal_alert(AlertDescription::MissingExtension));
+            // RFC 8446 §4.1.4: HRR MUST change ClientHello (either new key_share group or cookie).
+            let sel_group = if let Some(g) = hrr_group {
+                if !self.kex_policy.allows(g) {
+                    return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
+                }
+                if self.ephemeral.as_ref().is_some_and(|e| e.group() == g) {
+                    return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
+                }
+                g
+            } else if cookie.is_some() {
+                let Some(cur_group) = self.ephemeral.as_ref().map(EphemeralSecret::group) else {
+                    return Err(self.queue_fatal_alert(AlertDescription::InternalError));
+                };
+                cur_group
+            } else {
+                return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
             };
-            if !self.kex_policy.allows(sel_group) {
-                return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
-            }
-            if self
-                .ephemeral
-                .as_ref()
-                .is_some_and(|e| e.group() == sel_group)
-            {
-                return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
-            }
             self.got_hrr = true;
             self.suite = Some(suite);
             self.group = Some(sel_group);
@@ -1831,8 +2024,8 @@ impl TlsConn {
         if !r.is_empty() {
             return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
         }
+        check_no_duplicate_extensions(exts_bytes).map_err(|desc| self.queue_fatal_alert(desc))?;
         let mut er = WireReader::new(exts_bytes);
-        let mut seen: InlineVec<u16, 16> = InlineVec::new();
         while !er.is_empty() {
             let et = er
                 .read_u16()
@@ -1840,10 +2033,6 @@ impl TlsConn {
             let ed = er
                 .read_vec_u16()
                 .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-            if seen.as_slice().contains(&et) {
-                return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
-            }
-            let _ = seen.try_push(et);
             match et {
                 ext::SERVER_NAME => {
                     if self.sni.is_none() || !ed.is_empty() {
@@ -1907,6 +2096,7 @@ impl TlsConn {
             return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
         }
         // RFC 8446 §4.3.2: signature_algorithms extension is mandatory in CertificateRequest.
+        check_no_duplicate_extensions(exts_b).map_err(|desc| self.queue_fatal_alert(desc))?;
         let mut er = WireReader::new(exts_b);
         let mut has_sig_alg = false;
         while !er.is_empty() {
@@ -1916,8 +2106,16 @@ impl TlsConn {
             let _ed = er
                 .read_vec_u16()
                 .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-            if et == ext::SIGNATURE_ALGORITHMS {
-                has_sig_alg = true;
+            match et {
+                ext::SIGNATURE_ALGORITHMS => has_sig_alg = true,
+                ext::SIGNATURE_ALGORITHMS_CERT
+                | ext::STATUS_REQUEST
+                | ext::SIGNED_CERTIFICATE_TIMESTAMP
+                | ext::CERTIFICATE_AUTHORITIES
+                | ext::OID_FILTERS => {}
+                _ => {
+                    return Err(self.queue_fatal_alert(AlertDescription::UnsupportedExtension));
+                }
             }
         }
         if !has_sig_alg {
@@ -1925,8 +2123,8 @@ impl TlsConn {
         }
         self.client_auth_requested = true;
         self.cert_req_context.clear();
-        for &b in ctx_b {
-            let _ = self.cert_req_context.try_push(b);
+        if self.cert_req_context.try_extend_copied(ctx_b).is_err() {
+            return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
         }
         Ok(())
     }
@@ -1945,8 +2143,7 @@ impl TlsConn {
             chain.as_slice(),
             cfg.trust_store,
             now,
-            VerifyPurpose::ServerAuth,
-            Some(server_name),
+            VerifyPurpose::ServerAuth(server_name),
         ) {
             Ok(pk) => {
                 self.peer_authenticated = true;
@@ -2052,16 +2249,13 @@ impl TlsConn {
             return Err(TlsError::Internal);
         };
         let fin_mac = compute_finished_verify_data(suite, cli_hs, th_cli.as_bytes());
-        let mut fin_msg = [0u8; 4 + MAX_HASH_LEN];
-        fin_msg[0] = HandshakeType::Finished as u8;
         #[allow(clippy::cast_possible_truncation)]
-        {
-            fin_msg[3] = fin_mac.len() as u8;
-        }
-        if let Some(dst) = fin_msg.get_mut(4..4 + fin_mac.len()) {
-            dst.copy_from_slice(fin_mac.as_bytes());
-        }
-        let fin_slice = fin_msg.get(..4 + fin_mac.len()).unwrap_or(&[]);
+        let fin_hdr = [HandshakeType::Finished as u8, 0, 0, fin_mac.len() as u8];
+        let mut fin_raw = [MaybeUninit::<u8>::uninit(); 4 + MAX_HASH_LEN];
+        let mut fin_buf = ByteBuf::from_uninit_slice(&mut fin_raw);
+        let _ = fin_buf.put_slice(&fin_hdr);
+        let _ = fin_buf.put_slice(fin_mac.as_bytes());
+        let fin_slice = fin_buf.as_bytes();
         self.transcript.update(fin_slice);
         self.seal_into_tx(ContentType::Handshake, fin_slice)?;
 
@@ -2083,16 +2277,17 @@ impl TlsConn {
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
-        while !self.is_connected() || self.can_accept_app_record() {
+        while !self.is_connected() || self.can_accept_next_connected_record() {
             let Some((ct, len, total_rec)) = self.decrypt_next_record_in_place()? else {
                 break;
             };
             match ct {
                 ContentType::ChangeCipherSpec => {
                     self.consume_rx_wire(total_rec);
+                    self.note_control_record()?;
                 }
                 ContentType::Alert => {
-                    if self.hs_len > 0 {
+                    if !self.hs_buf.is_empty() {
                         self.consume_rx_wire(total_rec);
                         return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                     }
@@ -2100,17 +2295,26 @@ impl TlsConn {
                     self.consume_rx_wire(total_rec);
                     res?;
                     if self.peer_closed {
+                        if self.has_pending_rx_wire() {
+                            return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
+                        }
                         return Ok(());
                     }
                 }
                 ContentType::ApplicationData => {
-                    if !self.is_connected() || self.hs_len > 0 {
+                    if !self.is_connected() || !self.hs_buf.is_empty() {
                         self.consume_rx_wire(total_rec);
                         return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                     }
-                    let res = self.copy_rx_payload_to_app(len);
-                    self.consume_rx_wire(total_rec);
-                    res?;
+                    if len == 0 {
+                        self.consume_rx_wire(total_rec);
+                        self.note_control_record()?;
+                    } else {
+                        self.consecutive_control_records = 0;
+                        let res = self.copy_rx_payload_to_app(len);
+                        self.consume_rx_wire(total_rec);
+                        res?;
+                    }
                 }
                 ContentType::Handshake => {
                     let res = self.append_rx_payload_to_hs(len);
@@ -2145,11 +2349,12 @@ impl TlsConn {
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
-        let mut msg_copy = [0u8; MAX_HANDSHAKE_MSG_LEN];
-        if let (Some(src), Some(dst)) = (self.hs_buf.get(..total), msg_copy.get_mut(..total)) {
-            dst.copy_from_slice(src);
+        let mut msg_raw = [MaybeUninit::<u8>::uninit(); MAX_HANDSHAKE_MSG_LEN];
+        let mut msg_buf = ByteBuf::from_uninit_slice(&mut msg_raw);
+        if let Some(src) = self.hs_buf.as_slice().get(..total) {
+            let _ = msg_buf.put_slice(src);
         }
-        let full_msg = msg_copy.get(..total).unwrap_or(&[]);
+        let full_msg = msg_buf.as_bytes();
         let body = full_msg.get(4..).unwrap_or(&[]);
 
         match (self.phase, hs_type) {
@@ -2157,12 +2362,14 @@ impl TlsConn {
                 Phase::ServerWaitClientHello | Phase::ServerWaitClientHello2,
                 HandshakeType::ClientHello,
             ) => {
-                if self.hs_len != total {
+                if self.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 }
+                self.consecutive_control_records = 0;
                 self.server_on_client_hello(full_msg, body, cfg, rng)
             }
             (Phase::ServerWaitClientCert, HandshakeType::Certificate) => {
+                self.consecutive_control_records = 0;
                 let Some(trust) = cfg.client_trust_store else {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 };
@@ -2172,13 +2379,7 @@ impl TlsConn {
                 if chain.is_empty() {
                     return Err(self.queue_fatal_alert(AlertDescription::CertificateRequired));
                 }
-                match verify_cert_chain(
-                    chain.as_slice(),
-                    trust,
-                    now,
-                    VerifyPurpose::ClientAuth,
-                    None,
-                ) {
+                match verify_cert_chain(chain.as_slice(), trust, now, VerifyPurpose::ClientAuth) {
                     Ok(pk) => {
                         self.peer_pub_key = Some(pk);
                         self.peer_authenticated = true;
@@ -2193,21 +2394,24 @@ impl TlsConn {
                 Ok(())
             }
             (Phase::ServerWaitClientCertVerify, HandshakeType::CertificateVerify) => {
+                self.consecutive_control_records = 0;
                 self.verify_peer_cert_verify(false, body)?;
                 self.transcript.update(full_msg);
                 self.phase = Phase::ServerWaitClientFinished;
                 Ok(())
             }
             (Phase::ServerWaitClientFinished, HandshakeType::Finished) => {
-                if self.hs_len != total {
+                if self.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 }
+                self.consecutive_control_records = 0;
                 self.server_on_client_finished(body)
             }
             (Phase::Connected, HandshakeType::KeyUpdate) => {
-                if self.hs_len != total {
+                if self.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage));
                 }
+                self.note_control_record()?;
                 self.on_key_update(body)
             }
             _ => Err(self.queue_fatal_alert(AlertDescription::UnexpectedMessage)),
@@ -2229,7 +2433,7 @@ impl TlsConn {
         if ver != LEGACY_VERSION_TLS12 {
             return Err(self.queue_fatal_alert(AlertDescription::ProtocolVersion));
         }
-        let _cli_rnd = r
+        let cli_rnd = r
             .read_bytes(32)
             .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
         let sid = r
@@ -2237,6 +2441,21 @@ impl TlsConn {
             .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
         if sid.len() > 32 {
             return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
+        }
+        if self.got_hrr {
+            let prev_sid = self
+                .legacy_session_id
+                .get(..self.legacy_session_id_len)
+                .unwrap_or(&[]);
+            if cli_rnd != self.client_random || sid != prev_sid {
+                return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
+            }
+        } else {
+            self.client_random.copy_from_slice(cli_rnd);
+            if let Some(dst) = self.legacy_session_id.get_mut(..sid.len()) {
+                dst.copy_from_slice(sid);
+            }
+            self.legacy_session_id_len = sid.len();
         }
         let suites_raw = r
             .read_vec_u16()
@@ -2247,7 +2466,8 @@ impl TlsConn {
         let comp = r
             .read_vec_u8()
             .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-        if !comp.contains(&0) {
+        // RFC 8446 §4.1.2: legacy_compression_methods MUST be `[0]`.
+        if comp != [0] {
             return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
         }
         let exts_bytes = r
@@ -2256,6 +2476,7 @@ impl TlsConn {
         if !r.is_empty() {
             return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
         }
+        check_no_duplicate_extensions(exts_bytes).map_err(|desc| self.queue_fatal_alert(desc))?;
 
         // Negotiate cipher suite in server preference order.
         let mut chosen_suite: Option<CipherSuite> = None;
@@ -2281,13 +2502,16 @@ impl TlsConn {
         // Parse ClientHello extensions.
         let mut er = WireReader::new(exts_bytes);
         let mut supports_tls13 = false;
+        let mut has_supported_groups = false;
+        let mut has_key_share = false;
+        let mut has_sig_algs = false;
+        let mut raw_key_share_count = 0usize;
         let mut cli_groups: InlineVec<NamedGroup, 8> = InlineVec::new();
         let mut cli_shares: InlineVec<(NamedGroup, &[u8]), 8> = InlineVec::new();
         let mut cli_sig_match = false;
         let my_sig = cfg.identity.signing_key.scheme();
-        let mut cli_alpn: InlineVec<&str, 8> = InlineVec::new();
+        let mut cli_alpn: InlineVec<&str, 16> = InlineVec::new();
         let mut cli_sni: Option<&str> = None;
-        let mut seen_exts: InlineVec<u16, 32> = InlineVec::new();
 
         while !er.is_empty() {
             let et = er
@@ -2296,10 +2520,6 @@ impl TlsConn {
             let ed = er
                 .read_vec_u16()
                 .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-            if seen_exts.as_slice().contains(&et) {
-                return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
-            }
-            let _ = seen_exts.try_push(et);
 
             match et {
                 ext::SUPPORTED_VERSIONS => {
@@ -2318,11 +2538,12 @@ impl TlsConn {
                     }
                 }
                 ext::SUPPORTED_GROUPS => {
+                    has_supported_groups = true;
                     let mut gr = WireReader::new(ed);
                     let list = gr
                         .read_vec_u16()
                         .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                    if !gr.is_empty() || !list.len().is_multiple_of(2) {
+                    if !gr.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
                         return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
                     }
                     let mut lr = WireReader::new(list);
@@ -2335,6 +2556,7 @@ impl TlsConn {
                     }
                 }
                 ext::KEY_SHARE => {
+                    has_key_share = true;
                     let mut kr = WireReader::new(ed);
                     let list = kr
                         .read_vec_u16()
@@ -2350,7 +2572,14 @@ impl TlsConn {
                         let bytes = lr
                             .read_vec_u16()
                             .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
+                        if bytes.is_empty() {
+                            return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
+                        }
+                        raw_key_share_count += 1;
                         if let Some(g) = NamedGroup::from_u16(g_raw) {
+                            if !cli_groups.is_empty() && !cli_groups.as_slice().contains(&g) {
+                                // Checked after loop once SUPPORTED_GROUPS is known too.
+                            }
                             if cli_shares.as_slice().iter().any(|(eg, _)| *eg == g) {
                                 return Err(
                                     self.queue_fatal_alert(AlertDescription::IllegalParameter)
@@ -2361,6 +2590,7 @@ impl TlsConn {
                     }
                 }
                 ext::SIGNATURE_ALGORITHMS => {
+                    has_sig_algs = true;
                     let mut sr = WireReader::new(ed);
                     let list = sr
                         .read_vec_u16()
@@ -2380,7 +2610,7 @@ impl TlsConn {
                     let list = nr
                         .read_vec_u16()
                         .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                    if !nr.is_empty() {
+                    if !nr.is_empty() || list.is_empty() {
                         return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
                     }
                     let mut lr = WireReader::new(list);
@@ -2391,10 +2621,27 @@ impl TlsConn {
                         let name_b = lr
                             .read_vec_u16()
                             .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                        if name_type == 0
-                            && let Ok(s) = core::str::from_utf8(name_b)
-                            && !s.is_empty()
-                        {
+                        if name_type == 0 {
+                            if cli_sni.is_some() {
+                                return Err(
+                                    self.queue_fatal_alert(AlertDescription::IllegalParameter)
+                                );
+                            }
+                            let Ok(s) = core::str::from_utf8(name_b) else {
+                                return Err(
+                                    self.queue_fatal_alert(AlertDescription::IllegalParameter)
+                                );
+                            };
+                            // RFC 6066 §3: SNI MUST be a valid DNS hostname, never an IP literal or trailing dot.
+                            if s.is_empty()
+                                || s.ends_with('.')
+                                || IpAddr::parse_str(s).is_ok()
+                                || DnsName::parse_hostname(s).is_err()
+                            {
+                                return Err(
+                                    self.queue_fatal_alert(AlertDescription::IllegalParameter)
+                                );
+                            }
                             cli_sni = Some(s);
                         }
                     }
@@ -2404,7 +2651,7 @@ impl TlsConn {
                     let list = ar
                         .read_vec_u16()
                         .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                    if !ar.is_empty() {
+                    if !ar.is_empty() || list.is_empty() {
                         return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
                     }
                     let mut lr = WireReader::new(list);
@@ -2412,9 +2659,10 @@ impl TlsConn {
                         let pb = lr
                             .read_vec_u8()
                             .ok_or_else(|| self.queue_fatal_alert(AlertDescription::DecodeError))?;
-                        if let Ok(ps) = core::str::from_utf8(pb)
-                            && !ps.is_empty()
-                        {
+                        if pb.is_empty() {
+                            return Err(self.queue_fatal_alert(AlertDescription::DecodeError));
+                        }
+                        if let Ok(ps) = core::str::from_utf8(pb) {
                             let _ = cli_alpn.try_push(ps);
                         }
                     }
@@ -2426,23 +2674,38 @@ impl TlsConn {
         if !supports_tls13 {
             return Err(self.queue_fatal_alert(AlertDescription::ProtocolVersion));
         }
+        if !has_sig_algs || !has_supported_groups || !has_key_share {
+            return Err(self.queue_fatal_alert(AlertDescription::MissingExtension));
+        }
+        // RFC 8446 §4.2.8: every KeyShareEntry MUST name a group listed in `supported_groups`.
+        for &(g, _) in cli_shares.as_slice() {
+            if !cli_groups.as_slice().contains(&g) {
+                return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
+            }
+        }
+        if self.got_hrr && (raw_key_share_count != 1 || cli_shares.len() != 1) {
+            return Err(self.queue_fatal_alert(AlertDescription::IllegalParameter));
+        }
         if !cli_sig_match {
             return Err(self.queue_fatal_alert(AlertDescription::HandshakeFailure));
         }
 
         // Negotiate ALPN in server preference order.
         self.negotiated_alpn = None;
-        if !self.offered_alpn.is_empty() && !cli_alpn.is_empty() {
-            for srv_p in self.offered_alpn.as_slice() {
-                if cli_alpn.as_slice().contains(&srv_p.as_str()) {
-                    self.negotiated_alpn = Some(*srv_p);
-                    break;
+        if !self.offered_alpn.is_empty() {
+            if !cli_alpn.is_empty() {
+                for srv_p in self.offered_alpn.as_slice() {
+                    if cli_alpn.as_slice().contains(&srv_p.as_str()) {
+                        self.negotiated_alpn = Some(*srv_p);
+                        break;
+                    }
                 }
             }
             if self.negotiated_alpn.is_none() && self.server_require_alpn {
                 return Err(self.queue_fatal_alert(AlertDescription::NoApplicationProtocol));
             }
         }
+        self.sni = None;
         if let Some(host) = cli_sni {
             let mut s = InlineStr::<253>::new();
             if s.try_push_str(host).is_ok() {
@@ -2601,16 +2864,13 @@ impl TlsConn {
             return Err(TlsError::Internal);
         };
         let fin_mac = compute_finished_verify_data(suite, srv_hs, th_before_fin.as_bytes());
-        let mut fin_msg = [0u8; 4 + MAX_HASH_LEN];
-        fin_msg[0] = HandshakeType::Finished as u8;
         #[allow(clippy::cast_possible_truncation)]
-        {
-            fin_msg[3] = fin_mac.len() as u8;
-        }
-        if let Some(dst) = fin_msg.get_mut(4..4 + fin_mac.len()) {
-            dst.copy_from_slice(fin_mac.as_bytes());
-        }
-        let fin_slice = fin_msg.get(..4 + fin_mac.len()).unwrap_or(&[]);
+        let fin_hdr = [HandshakeType::Finished as u8, 0, 0, fin_mac.len() as u8];
+        let mut fin_raw = [MaybeUninit::<u8>::uninit(); 4 + MAX_HASH_LEN];
+        let mut fin_buf = ByteBuf::from_uninit_slice(&mut fin_raw);
+        let _ = fin_buf.put_slice(&fin_hdr);
+        let _ = fin_buf.put_slice(fin_mac.as_bytes());
+        let fin_slice = fin_buf.as_bytes();
         self.transcript.update(fin_slice);
         self.seal_into_tx(ContentType::Handshake, fin_slice)?;
 
@@ -2770,8 +3030,9 @@ impl TlsConn {
         self.seal_into_tx(ContentType::Handshake, msg)
     }
 
+    #[allow(clippy::large_stack_arrays)]
     fn emit_certificate_msg(&mut self, ctx_bytes: &[u8], certs: &[&[u8]]) -> Result<(), TlsError> {
-        let mut msg_raw = [MaybeUninit::<u8>::uninit(); 16_384];
+        let mut msg_raw = [MaybeUninit::<u8>::uninit(); MAX_HANDSHAKE_MSG_LEN];
         let mut buf = ByteBuf::from_uninit_slice(&mut msg_raw);
         let res = (|| -> Result<(), CapError> {
             put_u8(&mut buf, HandshakeType::Certificate as u8)?;
@@ -2872,12 +3133,34 @@ impl TlsConn {
         }
         self.rotate_read_key()?;
         if req == 1 {
-            let reply = [HandshakeType::KeyUpdate as u8, 0, 0, 1, 0];
-            self.seal_into_tx(ContentType::Handshake, &reply)?;
-            self.rotate_write_key()?;
+            // RFC 8446 §4.6.3: coalesce multiple pending KeyUpdate(1) requests if tx_wire is full.
+            self.pending_key_update_ack = true;
+            self.try_flush_pending_key_update_ack()?;
         }
         Ok(())
     }
+}
+
+/// Validates extension framing (`(type: u16, data: vec_u16)*`) and rejects duplicate extension types
+/// without any fixed-capacity `InlineVec` truncation limit.
+fn check_no_duplicate_extensions(exts_bytes: &[u8]) -> Result<(), AlertDescription> {
+    let mut outer = WireReader::new(exts_bytes);
+    let mut idx = 0usize;
+    while !outer.is_empty() {
+        let et = outer.read_u16().ok_or(AlertDescription::DecodeError)?;
+        let _ed = outer.read_vec_u16().ok_or(AlertDescription::DecodeError)?;
+
+        let mut inner = WireReader::new(exts_bytes);
+        for _ in 0..idx {
+            let prev_et = inner.read_u16().ok_or(AlertDescription::DecodeError)?;
+            let _prev_ed = inner.read_vec_u16().ok_or(AlertDescription::DecodeError)?;
+            if prev_et == et {
+                return Err(AlertDescription::IllegalParameter);
+            }
+        }
+        idx += 1;
+    }
+    Ok(())
 }
 
 fn parse_certificate_msg<'a>(
@@ -2897,9 +3180,20 @@ fn parse_certificate_msg<'a>(
     let mut lr = WireReader::new(list);
     while !lr.is_empty() {
         let cert_der = lr.read_vec_u24().ok_or(AlertDescription::DecodeError)?;
-        let _exts = lr.read_vec_u16().ok_or(AlertDescription::DecodeError)?;
+        let cert_exts = lr.read_vec_u16().ok_or(AlertDescription::DecodeError)?;
         if cert_der.is_empty() {
             return Err(AlertDescription::DecodeError);
+        }
+        check_no_duplicate_extensions(cert_exts)?;
+        let mut er = WireReader::new(cert_exts);
+        while !er.is_empty() {
+            let et = er.read_u16().ok_or(AlertDescription::DecodeError)?;
+            let _ed = er.read_vec_u16().ok_or(AlertDescription::DecodeError)?;
+            // RFC 8446 §4.4.2: only `status_request` (OCSP) and `signed_certificate_timestamp` (CT)
+            // may appear on CertificateEntry when unsolicited/supported.
+            if et != ext::STATUS_REQUEST && et != ext::SIGNED_CERTIFICATE_TIMESTAMP {
+                return Err(AlertDescription::UnsupportedExtension);
+            }
         }
         let _ = out
             .try_push(cert_der)

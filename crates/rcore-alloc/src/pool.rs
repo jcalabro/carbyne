@@ -569,6 +569,18 @@ impl<'a, T> Pool<'a, T> {
         Some(uninit.write(value))
     }
 
+    /// Acquires a single slot first and initializes it lazily via `init()`, avoiding `T`
+    /// construction entirely when the pool is full.
+    #[must_use]
+    #[inline]
+    pub fn acquire_one_with<F>(&self, init: F) -> Option<Lease<'_, T>>
+    where
+        F: FnOnce() -> T,
+    {
+        let uninit = self.acquire_one_uninit()?;
+        Some(uninit.write(init()))
+    }
+
     /// Releases all `Some(Lease)` items in `leases` in batch and returns the count released.
     #[inline]
     pub fn release_batch(&self, leases: &mut [Option<Lease<'_, T>>]) -> usize {

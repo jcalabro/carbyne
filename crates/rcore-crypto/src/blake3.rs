@@ -1223,12 +1223,29 @@ impl Blake3 {
     pub fn new_derive_key(context: &str) -> Self {
         let mut ctx_hasher = Self::new_internal(IV, DERIVE_KEY_CONTEXT, CpuFeatures::cached());
         ctx_hasher.update(context.as_bytes());
-        let ctx_key = ctx_hasher.finalize();
-        Self::new_internal(
-            words_from_le_bytes_32(&ctx_key),
-            DERIVE_KEY_MATERIAL,
-            CpuFeatures::cached(),
-        )
+        let mut ctx_key = ctx_hasher.finalize();
+        let kw = words_from_le_bytes_32(&ctx_key);
+        ctx_key.zeroize();
+        Self::new_internal(kw, DERIVE_KEY_MATERIAL, CpuFeatures::cached())
+    }
+
+    /// Resets the hasher to its initial empty state (preserving its keyed or `derive_key` mode and ISA),
+    /// volatile-zeroizing any previously absorbed chunk and chaining-value state.
+    pub fn reset(&mut self) {
+        let key_words = self.key_words;
+        let flags = self.flags;
+        self.chunk_state.zeroize();
+        if let Some(used) = self.cv_stack.get_mut(..usize::from(self.max_cv_stack_len)) {
+            for cv in used {
+                cv.zeroize();
+            }
+        }
+        if let Some(mut p) = self.pending_cv.take() {
+            p.zeroize();
+        }
+        self.chunk_state = ChunkState::new(key_words, 0, flags);
+        self.cv_stack_len = 0;
+        self.max_cv_stack_len = 0;
     }
 
     #[inline]
@@ -1465,7 +1482,9 @@ impl Digest for Blake3 {
 
     #[inline]
     fn finalize_in_place(&mut self) -> Self::Output {
-        Self::finalize(self)
+        let out = Self::finalize(self);
+        self.reset();
+        out
     }
 
     #[inline]
@@ -1502,7 +1521,6 @@ pub fn blake3_keyed(key: &[u8; KEY_LEN], data: &[u8]) -> [u8; OUT_LEN] {
 }
 
 /// Verifies a 32-byte keyed BLAKE3 MAC in constant time, volatile-zeroizing the computed tag.
-#[must_use]
 #[inline]
 pub fn blake3_verify_keyed(
     key: &[u8; KEY_LEN],
@@ -1515,6 +1533,20 @@ pub fn blake3_verify_keyed(
     ok
 }
 
+/// Verifies a 32-byte keyed BLAKE3 MAC in constant time, returning `Result<(), MacError>`.
+#[inline]
+pub fn blake3_verify_mac(
+    key: &[u8; KEY_LEN],
+    data: &[u8],
+    expected_tag: &[u8; OUT_LEN],
+) -> Result<(), crate::hmac::MacError> {
+    if blake3_verify_keyed(key, data, expected_tag).to_bool() {
+        Ok(())
+    } else {
+        Err(crate::hmac::MacError)
+    }
+}
+
 /// Derives a 32-byte key from `context` and input key material `ikm` via BLAKE3 `derive_key`.
 #[must_use]
 #[inline]
@@ -1522,6 +1554,20 @@ pub fn blake3_derive_key(context: &str, ikm: &[u8]) -> [u8; OUT_LEN] {
     let mut h = Blake3::new_derive_key(context);
     h.update(ikm);
     h.finalize()
+}
+
+/// Derives an arbitrary `N`-byte (`N <= MAX_XOF_BYTES`) zeroize-on-drop [`crate::secret::SecretBytes`]
+/// key from `context` and `ikm` via BLAKE3 `derive_key` XOF output.
+#[must_use]
+pub fn blake3_derive_secret<const N: usize>(
+    context: &str,
+    ikm: &[u8],
+) -> crate::secret::SecretBytes<N> {
+    let mut h = Blake3::new_derive_key(context);
+    h.update(ikm);
+    let mut out = crate::secret::SecretBytes::<N>::zeroed();
+    h.finalize_xof().fill(out.expose_secret_mut());
+    out
 }
 
 // =============================================================================
@@ -1772,6 +1818,7 @@ impl<'a> MerkleTree<'a> {
             }
             #[cfg(all(not(miri), target_arch = "aarch64"))]
             if rem_bytes >= 4 * CHUNK_LEN
+                && features.contains(CpuFeatures::ARM_NEON)
                 && let Some(batch) = data
                     .get(byte_start..byte_start + 4 * CHUNK_LEN)
                     .and_then(|s| s.as_chunks::<CHUNK_LEN>().0.as_array::<4>())

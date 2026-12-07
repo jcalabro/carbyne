@@ -150,6 +150,16 @@ impl<const N: usize> InlineStr<N> {
         Ok(())
     }
 
+    /// All-or-nothing append of an ASCII byte slice (`0x00..=0x7F`).
+    /// Returns [`CapError`] without modifying `self` if `src` is non-ASCII or exceeds capacity.
+    #[inline]
+    pub fn try_push_ascii(&mut self, src: &[u8]) -> Result<(), CapError> {
+        if !src.is_ascii() {
+            return Err(CapError);
+        }
+        self.try_push_ascii_bytes(src)
+    }
+
     /// All-or-nothing append of `s`. Leaves `self` untouched on [`CapError`].
     #[inline]
     pub fn try_push_str(&mut self, s: &str) -> Result<(), CapError> {

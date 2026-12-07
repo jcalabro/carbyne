@@ -45,10 +45,34 @@ pub enum DnsWireError {
     CompressionLoop,
     PointerOutOfBounds,
     InvalidRdataLength,
+    InvalidOptRecord,
     TrailingBytes,
     TooManyRecords,
     BufferTooSmall,
 }
+
+impl fmt::Display for DnsWireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::Truncated => "truncated DNS message",
+            Self::InvalidLabelLength => "DNS label exceeds 63 bytes",
+            Self::InvalidLabelTag => "invalid DNS label length tag",
+            Self::NameTooLong => "DNS name exceeds 255 wire bytes",
+            Self::EmptyLabel => "empty DNS label",
+            Self::InvalidNameChar => "invalid character in DNS name",
+            Self::CompressionLoop => "DNS compression pointer loop",
+            Self::PointerOutOfBounds => "DNS compression pointer out of bounds",
+            Self::InvalidRdataLength => "invalid DNS RDATA length",
+            Self::InvalidOptRecord => "invalid RFC 6891 EDNS0 OPT record placement or owner",
+            Self::TrailingBytes => "unexpected trailing bytes in DNS record",
+            Self::TooManyRecords => "DNS message exceeds record limit",
+            Self::BufferTooSmall => "destination buffer too small for DNS wire encoding",
+        };
+        f.pad(msg)
+    }
+}
+
+impl core::error::Error for DnsWireError {}
 
 /// Validated DNS domain name stored inline with zero heap allocation.
 ///
@@ -136,6 +160,58 @@ impl DnsName {
         Ok(Self { text })
     }
 
+    /// Parses and validates a strict RFC 1123 / RFC 3696 LDH hostname (optional trailing `.`).
+    ///
+    /// Every label must contain only ASCII alphanumeric characters and `-`, must not start or end
+    /// with `-`, and the rightmost label must not be all-numeric.
+    pub fn parse_hostname(input: &str) -> Result<Self, DnsWireError> {
+        let name = Self::parse(input)?;
+        if !name.is_hostname() {
+            return Err(DnsWireError::InvalidNameChar);
+        }
+        Ok(name)
+    }
+
+    /// Returns `true` if this domain name is a valid RFC 1123 / RFC 3696 LDH hostname.
+    #[must_use]
+    pub fn is_hostname(&self) -> bool {
+        self.check_host_syntax(false)
+    }
+
+    /// Returns `true` if this domain name is a valid DNS query domain (RFC 1123 LDH labels, plus
+    /// optional `_` on non-TLD labels for service records, non-numeric rightmost label).
+    #[must_use]
+    pub fn is_query_domain(&self) -> bool {
+        self.check_host_syntax(true)
+    }
+
+    fn check_host_syntax(&self, allow_underscore: bool) -> bool {
+        if self.is_root() {
+            return false;
+        }
+        let mut last_label = "";
+        for label in self.as_str().split('.') {
+            if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
+                return false;
+            }
+            let bytes = label.as_bytes();
+            if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
+                return false;
+            }
+            for &b in bytes {
+                let ok = b.is_ascii_alphanumeric() || b == b'-' || (allow_underscore && b == b'_');
+                if !ok {
+                    return false;
+                }
+            }
+            last_label = label;
+        }
+        if allow_underscore && last_label.as_bytes().contains(&b'_') {
+            return false;
+        }
+        !last_label.bytes().all(|b| b.is_ascii_digit())
+    }
+
     #[must_use]
     #[inline]
     pub const fn as_str(&self) -> &str {
@@ -152,20 +228,12 @@ impl DnsName {
     #[must_use]
     #[inline]
     pub fn to_ascii_lowercase(&self) -> Self {
-        let src = self.text.as_bytes();
-        if !src.iter().any(u8::is_ascii_uppercase) {
+        if !self.text.as_bytes().iter().any(u8::is_ascii_uppercase) {
             return *self;
         }
-        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); MAX_DNS_TEXT_NAME_LEN];
-        let mut bb = ByteBuf::from_uninit_slice(&mut raw);
-        for &b in src {
-            let _ = bb.put_u8(b.to_ascii_lowercase());
-        }
-        let mut out = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
-        if let Ok(s) = core::str::from_utf8(bb.as_bytes()) {
-            let _ = out.try_push_str(s);
-        }
-        Self { text: out }
+        let mut out = *self;
+        out.text.as_mut_str().make_ascii_lowercase();
+        out
     }
 
     /// Exact uncompressed wire length in bytes (always in `1..=255`).
@@ -226,12 +294,20 @@ impl DnsName {
     ///
     /// Returns `(name, next_offset)` where `next_offset` is the byte immediately following the
     /// name or its first compression pointer in the original stream.
+    #[inline]
     pub fn decode_wire(packet: &[u8], offset: usize) -> Result<(Self, usize), DnsWireError> {
+        Self::decode_wire_inner(packet, offset, false)
+    }
+
+    fn decode_wire_inner(
+        packet: &[u8],
+        offset: usize,
+        allow_rname_dot: bool,
+    ) -> Result<(Self, usize), DnsWireError> {
         if offset >= packet.len() {
             return Err(DnsWireError::Truncated);
         }
-        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); MAX_DNS_TEXT_NAME_LEN];
-        let mut assembled = ByteBuf::from_uninit_slice(&mut raw);
+        let mut text = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
         let mut cur = offset;
         let mut end_offset = 0usize;
         let mut jumped = false;
@@ -251,11 +327,6 @@ impl DnsName {
                         if total_wire > MAX_DNS_WIRE_NAME_LEN {
                             return Err(DnsWireError::NameTooLong);
                         }
-                        let mut text = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
-                        let s = core::str::from_utf8(assembled.as_bytes())
-                            .map_err(|_| DnsWireError::InvalidNameChar)?;
-                        text.try_push_str(s)
-                            .map_err(|_| DnsWireError::NameTooLong)?;
                         let next_off = if jumped { end_offset } else { cur + 1 };
                         return Ok((Self { text }, next_off));
                     }
@@ -270,18 +341,31 @@ impl DnsName {
                     let label_bytes = packet
                         .get(label_start..label_end)
                         .ok_or(DnsWireError::Truncated)?;
-                    if !assembled.is_empty() {
-                        assembled
-                            .put_u8(b'.')
+                    if !text.is_empty() {
+                        text.try_push_ascii(b".")
                             .map_err(|_| DnsWireError::NameTooLong)?;
                     }
-                    for &b in label_bytes {
-                        if b <= 0x20 || b >= 0x7F || b == b'.' {
-                            return Err(DnsWireError::InvalidNameChar);
+                    if allow_rname_dot {
+                        let mut prev = 0u8;
+                        for (idx, &b) in label_bytes.iter().enumerate() {
+                            if b <= 0x20 || b >= 0x7F {
+                                return Err(DnsWireError::InvalidNameChar);
+                            }
+                            if b == b'.'
+                                && (idx == 0 || idx + 1 >= label_bytes.len() || prev == b'.')
+                            {
+                                return Err(DnsWireError::InvalidNameChar);
+                            }
+                            prev = b;
+                        }
+                    } else {
+                        for &b in label_bytes {
+                            if b <= 0x20 || b >= 0x7F || b == b'.' {
+                                return Err(DnsWireError::InvalidNameChar);
+                            }
                         }
                     }
-                    let _ = assembled
-                        .put_slice(label_bytes)
+                    text.try_push_ascii(label_bytes)
                         .map_err(|_| DnsWireError::NameTooLong)?;
                     cur = label_end;
                 }
@@ -810,7 +894,7 @@ impl<'a> DnsRecord<'a> {
             }
             DnsRecordType::Soa => {
                 let (mname, o1) = DnsName::decode_wire(packet, rdata_start)?;
-                let (rname, o2) = DnsName::decode_wire(packet, o1)?;
+                let (rname, o2) = DnsName::decode_wire_inner(packet, o1, true)?;
                 if o2.checked_add(20) != Some(rdata_end) {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
@@ -974,17 +1058,30 @@ impl<'a> DnsMessage<'a> {
         }
         let an_offset = off;
         for _ in 0..header.ancount {
-            let (_, next) = DnsRecord::decode(packet, off)?;
+            let (rr, next) = DnsRecord::decode(packet, off)?;
+            if rr.rtype == DnsRecordType::Opt {
+                return Err(DnsWireError::InvalidOptRecord);
+            }
             off = next;
         }
         let ns_offset = off;
         for _ in 0..header.nscount {
-            let (_, next) = DnsRecord::decode(packet, off)?;
+            let (rr, next) = DnsRecord::decode(packet, off)?;
+            if rr.rtype == DnsRecordType::Opt {
+                return Err(DnsWireError::InvalidOptRecord);
+            }
             off = next;
         }
         let ar_offset = off;
+        let mut seen_opt = false;
         for _ in 0..header.arcount {
-            let (_, next) = DnsRecord::decode(packet, off)?;
+            let (rr, next) = DnsRecord::decode(packet, off)?;
+            if rr.rtype == DnsRecordType::Opt {
+                if seen_opt || !rr.name.is_root() {
+                    return Err(DnsWireError::InvalidOptRecord);
+                }
+                seen_opt = true;
+            }
             off = next;
         }
         let end_offset = off;
@@ -1054,6 +1151,25 @@ impl<'a> DnsMessage<'a> {
             packet: self.packet,
             offset: self.ar_offset,
             remaining: self.header.arcount,
+        }
+    }
+
+    /// Returns the single validated RFC 6891 EDNS0 `OPT` pseudo-record, if present.
+    #[must_use]
+    pub fn opt(&self) -> Option<DnsRecord<'a>> {
+        self.additionals().find(|rr| rr.rtype == DnsRecordType::Opt)
+    }
+
+    /// Returns the 12-bit EDNS0-extended RCODE (`(opt.extended_rcode << 4) | header.rcode`).
+    #[must_use]
+    pub fn extended_rcode(&self) -> u16 {
+        let base = u16::from(self.header.rcode.to_u8());
+        match self.opt() {
+            Some(DnsRecord {
+                rdata: DnsRdata::Opt { extended_rcode, .. },
+                ..
+            }) => (u16::from(extended_rcode) << 4) | base,
+            _ => base,
         }
     }
 }

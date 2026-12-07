@@ -27,7 +27,8 @@ use rcore_sim::{
 };
 use rcore_sys::Errno;
 #[cfg(not(miri))]
-use rcore_time::{Deadline, Duration};
+use rcore_time::Deadline;
+use rcore_time::Duration;
 
 fn check(cond: bool, code: i32) {
     if !cond {
@@ -1358,12 +1359,149 @@ fn test_sim_udp_peer_bitflip_and_ipv6() {
     check(sim.watermarks().hits(FaultKind::NetBitFlip) >= 1, 156);
 }
 
+#[allow(clippy::too_many_lines)]
+fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
+    let Ok(mut mem) = map_sim_memory(6 * 1024 * 1024) else {
+        rcore_sys::exit(157);
+    };
+    let mut arena = mem.arena();
+    let mut cfg = SimConfig::new(Seed::from_u64(0x600D_0007), 2, 1);
+    cfg.profile = SwarmProfile::healthy();
+    cfg.profile.tcp_coalesce_ppm = 1_000_000;
+    cfg.profile.tcp_split_ppm = 1_000_000; // Coalesce flag must override split on coalesced flight!
+    cfg.io_buf_size = 8_192;
+    cfg.io_bufs_per_shard = 8;
+    let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
+        rcore_sys::exit(158);
+    };
+
+    // Simultaneous AF_INET (`Some(false)`) and AF_INET6 (`IPV6_V6ONLY`, `Some(true)`) listeners on port 8080!
+    let Ok((ln_v4, addr_v4)) = sim.bind_tcp_listener_typed(0, 8080, false) else {
+        rcore_sys::exit(159);
+    };
+    let Ok((ln_v6, addr_v6)) = sim.bind_tcp_listener_v6(0, 8080) else {
+        rcore_sys::exit(160);
+    };
+    // Duplicate same-family bind must fail with EADDRINUSE, and dual-stack bind must conflict too.
+    check(
+        sim.bind_tcp_listener_v6(0, 8080) == Err(Errno::EADDRINUSE),
+        161,
+    );
+    check(
+        sim.bind_tcp_listener(0, 8080) == Err(Errno::EADDRINUSE),
+        162,
+    );
+
+    let Ok((udp_v4, _)) = sim.bind_udp_socket_typed(1, 0, false) else {
+        rcore_sys::exit(163);
+    };
+    let Ok((udp_srv_v4, udp_srv_addr4)) = sim.bind_udp_socket_typed(0, 5354, false) else {
+        rcore_sys::exit(164);
+    };
+    let Ok(cli_v4_bad) = sim.open_tcp_socket_typed(1, false) else {
+        rcore_sys::exit(165);
+    };
+    let Ok(cli_v6_ok) = sim.open_tcp_socket_typed(1, true) else {
+        rcore_sys::exit(166);
+    };
+    let done_mask = arena.alloc_val(Cell::new(0u32)).unwrap();
+    let done_ref: &_ = done_mask;
+
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let Ok(conn6) = ctx0.accept(&ln_v6, None).await else {
+                return;
+            };
+            // Delay reading so two back-to-back client segments arrive while `had_rx == true` and coalesce!
+            let _ = ctx0.sleep(Duration::from_millis_saturating(5)).await;
+            if let Some(buf) = pool0.acquire_one() {
+                let (r, b2) = ctx0.recv_some(&conn6, buf, None).await;
+                if r == Ok(16) && b2.as_slice() == b"AAAABBBBCCCCDDDD" {
+                    done_ref.set(done_ref.get() | 1);
+                }
+                drop(b2);
+            }
+            let _ = ctx0.close_raw(conn6.into_raw(), None).await;
+            let _ = ctx0.close_raw(ln_v6.into_raw(), None).await;
+            let _ = ctx0.close_raw(ln_v4.into_raw(), None).await;
+            let _ = ctx0.close_raw(udp_srv_v4.into_raw(), None).await;
+        });
+    }
+
+    if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::new(0)) {
+        let _ = sim.spawn_on(1, ShardId::new(0), async move {
+            // 1. AF_INET socket connecting to IPv6 address must fail with EAFNOSUPPORT.
+            if ctx1.connect(&cli_v4_bad, addr_v6, None).await == Err(Errno::EAFNOSUPPORT) {
+                done_ref.set(done_ref.get() | 2);
+            }
+            let _ = ctx1.close_raw(cli_v4_bad.into_raw(), None).await;
+
+            // 2. AF_INET UDP socket sending to IPv6 address -> EAFNOSUPPORT; >4096 B UDP datagram -> EMSGSIZE.
+            if let Some(mut ubuf) = pool1.acquire_one() {
+                let _ = ubuf.put_slice(b"hi");
+                let (r_af, mut ubuf) = ctx1.send_to(&udp_v4, addr_v6, ubuf, None).await;
+                let _ = ubuf.resize_zeroed(4_097);
+                let (r_big, ubuf) = ctx1.send_to(&udp_v4, udp_srv_addr4, ubuf, None).await;
+                drop(ubuf);
+                if r_af == Err(Errno::EAFNOSUPPORT) && r_big == Err(Errno::EMSGSIZE) {
+                    done_ref.set(done_ref.get() | 4);
+                }
+            }
+            let _ = ctx1.close_raw(udp_v4.into_raw(), None).await;
+
+            // 3. AF_INET6 socket connecting to IPv4 fails with EAFNOSUPPORT, then connecting to IPv6 succeeds!
+            if ctx1.connect(&cli_v6_ok, addr_v4, None).await == Err(Errno::EAFNOSUPPORT)
+                && ctx1.connect(&cli_v6_ok, addr_v6, None).await.is_ok()
+                && let Some(mut tbuf) = pool1.acquire_one()
+            {
+                let _ = tbuf.put_slice(b"AAAABBBB");
+                let (_, mut tbuf) = ctx1.send_all(&cli_v6_ok, tbuf, None).await;
+                tbuf.clear();
+                let _ = tbuf.put_slice(b"CCCCDDDD");
+                let (_, tbuf) = ctx1.send_all(&cli_v6_ok, tbuf, None).await;
+                drop(tbuf);
+                done_ref.set(done_ref.get() | 8);
+            }
+            let _ = ctx1.close_raw(cli_v6_ok.into_raw(), None).await;
+        });
+    }
+
+    let _ = sim.run_until(50_000_000, 10_000);
+    check(done_mask.get() == 0b1111, 167);
+    check(sim.watermarks().hits(FaultKind::NetTcpCoalesce) >= 1, 168);
+
+    #[cfg(not(miri))]
+    {
+        // Exercise `run_m6_net_seed` across all 4 `(seed_u64 & 3)` branches (IPv4, IPv6, and A->AAAA Happy-Fallback).
+        let Ok(mut m6_mem) = map_sim_memory(16 * 1024 * 1024) else {
+            rcore_sys::exit(169);
+        };
+        let Ok(mut scratch) = m6_mem
+            .arena()
+            .carve_scratch(15 * 1024 * 1024, Align::PAGE_4K)
+        else {
+            rcore_sys::exit(170);
+        };
+        for s in 0..8u64 {
+            let mut scope = scratch.scope();
+            let res = rcore_sim::run_m6_net_seed(
+                &mut scope,
+                Seed::from_u64(0x0600_2026_0000 + s),
+                SwarmProfile::healthy(),
+                None,
+            );
+            check(res.is_ok(), 171);
+        }
+    }
+}
+
 fn main(_args: rcore_sys::ProcessArgs) -> i32 {
     test_inductive_event_wheel_oracle();
     #[cfg(not(miri))]
     test_triple_determinism_and_aslr_canary();
     test_hard_power_cord_pull_crash_and_reboot();
     test_sim_udp_peer_bitflip_and_ipv6();
+    test_sim_net_family_isolation_emsgsize_and_coalesce();
     #[cfg(not(miri))]
     {
         test_deadlock_detector_4_shard_cycle();

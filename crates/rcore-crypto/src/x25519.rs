@@ -90,6 +90,13 @@ impl Zeroize for X25519SharedSecret {
     }
 }
 
+impl crate::subtle::ConstantTimeEq for X25519SharedSecret {
+    #[inline]
+    fn ct_eq(&self, other: &Self) -> Choice {
+        ct_eq_fixed(self.0.expose_secret(), other.0.expose_secret())
+    }
+}
+
 impl X25519SharedSecret {
     pub const LEN: usize = 32;
 

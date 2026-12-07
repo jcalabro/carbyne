@@ -2430,6 +2430,24 @@ impl<'a> ShardCtx<'a> {
         self.submit_read_buf(sub, buf, deadline).await
     }
 
+    /// Receives `0..=max_len.min(buf.capacity())` bytes on `conn`, setting `buf.len()` to bytes read on `Ok(n)`.
+    pub async fn recv_up_to(
+        self,
+        conn: &TcpConn,
+        mut buf: IoBuf<'a>,
+        max_len: usize,
+        deadline: Option<Deadline>,
+    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+        buf.clear();
+        let req = max_len.min(buf.capacity());
+        if req == 0 {
+            return (Ok(0), buf);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let sub = Submission::recv(conn, req as u32, 0, false);
+        self.submit_read_buf(sub, buf, deadline).await
+    }
+
     /// Receives bytes from `conn` directly into the writable tail of `stream` via zero-copy DMA.
     /// Returns `Err(Errno::ENOBUFS)` if `stream` has no remaining capacity even after compaction.
     pub async fn recv_into_stream(

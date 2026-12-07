@@ -25,7 +25,8 @@ pub trait Digest: Clone + Default + Zeroize {
     /// Absorbs `data` into the running hash state.
     fn update(&mut self, data: &[u8]);
 
-    /// Finalizes the hash in place without cloning, leaving `self` ready for drop zeroization.
+    /// Finalizes the hash in place without cloning, volatile-zeroizing intermediate state and
+    /// resetting `self` to a clean empty hasher ready for reuse.
     #[must_use]
     fn finalize_in_place(&mut self) -> Self::Output;
 
@@ -197,7 +198,12 @@ impl Sha256 {
         if data.is_empty() {
             return;
         }
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        let new_len = self.total_len.saturating_add(data.len() as u64);
+        rcore_sys::invariant!(
+            new_len < (1u64 << 61),
+            "SHA-256 input exceeds FIPS 180-4 2^64-1 bit maximum"
+        );
+        self.total_len = new_len;
 
         if self.buf_len > 0 {
             let need = 64 - self.buf_len;
@@ -258,6 +264,8 @@ impl Sha256 {
         for (chunk, &word) in chunks.iter_mut().zip(self.state.iter()) {
             *chunk = word.to_be_bytes();
         }
+        self.zeroize();
+        self.state = SHA256_IV;
         out
     }
 
@@ -801,7 +809,12 @@ impl Sha512Core {
         if data.is_empty() {
             return;
         }
-        self.total_len = self.total_len.wrapping_add(data.len() as u128);
+        let new_len = self.total_len.saturating_add(data.len() as u128);
+        rcore_sys::invariant!(
+            new_len < (1u128 << 125),
+            "SHA-512/384 input exceeds FIPS 180-4 2^128-1 bit maximum"
+        );
+        self.total_len = new_len;
 
         if self.buf_len > 0 {
             let need = 128 - self.buf_len;
@@ -1122,6 +1135,8 @@ impl Sha512 {
         for (chunk, &word) in chunks.iter_mut().zip(self.core.state.iter()) {
             *chunk = word.to_be_bytes();
         }
+        self.core.zeroize();
+        self.core.state = SHA512_IV;
         out
     }
 
@@ -1231,6 +1246,8 @@ impl Sha384 {
         for (chunk, &word) in chunks.iter_mut().zip(self.core.state.iter().take(6)) {
             *chunk = word.to_be_bytes();
         }
+        self.core.zeroize();
+        self.core.state = SHA384_IV;
         out
     }
 

@@ -9,9 +9,10 @@ use rcore_bytes::ByteBuf;
 use rcore_collections::{CapError, InlineVec};
 use rcore_net::{
     ArenaNetExt, DEFAULT_EDNS_UDP_SIZE, DNS_PORT, DnsClass, DnsHeader, DnsMessage, DnsName,
-    DnsOpcode, DnsRcode, DnsRdata, DnsRecord, DnsRecordType, DnsWireError, IpAddr, IpNet, Ipv4Addr,
-    Ipv4Net, Ipv6Addr, Ipv6Net, ResolvConfig, SocketAddr, SocketAddrV4, TxtIter,
-    decode_dns_tcp_frame, encode_dns_message, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
+    DnsOpcode, DnsRcode, DnsRdata, DnsRecord, DnsRecordType, DnsWireError, Host, IpAddr, IpNet,
+    Ipv4Addr, Ipv4Net, Ipv6Addr, Ipv6Net, ResolvConfig, SocketAddr, SocketAddrV4, SocketAddrV6,
+    TxtIter, Uri, UriError, decode_dns_tcp_frame, encode_dns_message, encode_dns_query,
+    encode_dns_tcp_frame, lookup_hosts,
 };
 use rcore_rand::{Rng, Seed};
 use rcore_sys::invariant;
@@ -216,6 +217,26 @@ fn test_lpm_ipv6_and_dual_stack() {
     check(visited == oracle_len, 35);
     trie.clear();
     check(trie.is_empty(), 36);
+
+    // Atomic `carve_ip_trie` failure leaves arena cursor completely unmodified.
+    let rem_before = arena.remaining();
+    check(arena.carve_ip_trie::<u64>(64, 1_000_000).is_err(), 37);
+    check(arena.remaining() == rem_before, 38);
+
+    // `IpAddr::to_canonical` and `IpNet` helpers.
+    let v4 = Ipv4Addr::new(192, 0, 2, 10);
+    let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+    check(mapped.to_canonical() == IpAddr::V4(v4), 39);
+    let super_net = IpNet::parse_str("10.0.0.0/16").unwrap();
+    let sub_net = IpNet::parse_str("10.0.5.9/24").unwrap().trunc();
+    check(
+        sub_net.network() == IpAddr::V4(Ipv4Addr::new(10, 0, 5, 0)),
+        39,
+    );
+    check(
+        super_net.contains_net(sub_net) && super_net.overlaps(sub_net),
+        39,
+    );
 }
 
 fn test_dns_wire_roundtrip_and_hostile() {
@@ -434,6 +455,99 @@ fn test_dns_wire_roundtrip_and_hostile() {
         DnsMessage::parse(&huge_counts) == Err(DnsWireError::TooManyRecords),
         63,
     );
+
+    // Strict RFC 1123 / RFC 3696 hostname validation (`parse_hostname` vs `is_query_domain`).
+    check(DnsName::parse_hostname("api-1.example.com.").is_ok(), 64);
+    check(DnsName::parse_hostname("-bad.example.com").is_err(), 65);
+    check(DnsName::parse_hostname("10.0.0.999").is_err(), 65);
+    check(DnsName::parse_hostname("host:443").is_err(), 65);
+    check(DnsName::parse_hostname("*.example.com").is_err(), 65);
+    check(DnsName::parse_hostname("_srv.example.com").is_err(), 65);
+    check(
+        DnsName::parse("_https._tcp.example.com")
+            .unwrap()
+            .is_query_domain(),
+        65,
+    );
+
+    // RFC 1035 §8 SOA RNAME with embedded literal dot inside the first mailbox wire label.
+    let mut soa_pkt_raw = [MaybeUninit::<u8>::uninit(); 128];
+    let mut sb = ByteBuf::from_uninit_slice(&mut soa_pkt_raw);
+    let _ = sb.put_slice(&[
+        0x55, 0x66, 0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x07, b'e', b'x',
+        b'a', b'm', b'p', b'l', b'e', 0x00, 0x00, 0x01, 0x00, 0x01, 0xC0, 0x0C, 0x00, 0x06, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x25, 0x02, b'n', b's', 0xC0, 0x0C, 0x09, b'h', b'o',
+        b's', b't', b'.', b'n', b'a', b'm', b'e', 0xC0, 0x0C, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3,
+        0, 0, 0, 4, 0, 0, 0, 45,
+    ]);
+    let soa_msg = DnsMessage::parse(sb.as_bytes()).unwrap();
+    let auth_rr = soa_msg.authorities().next().unwrap();
+    check(
+        matches!(auth_rr.rdata, DnsRdata::Soa { rname, minimum: 45, .. } if rname.as_str() == "host.name.example"),
+        66,
+    );
+
+    // RFC 6891 §6.1.1 OPT record validation (`InvalidOptRecord` on non-root owner or duplicate OPT).
+    let opt_valid = DnsRecord {
+        name: DnsName::root(),
+        rtype: DnsRecordType::Opt,
+        class: DnsClass::Other(1232),
+        ttl: 0,
+        rdata: DnsRdata::Opt {
+            udp_payload_size: 1232,
+            extended_rcode: 1, // BADVERS (1 << 4 | 0 = 16)
+            version: 0,
+            dnssec_ok: false,
+            data: &[],
+        },
+    };
+    buf.clear();
+    let olen = encode_dns_message(resp_hdr, &[q], &[], &[], &[opt_valid], &mut buf).unwrap();
+    let omsg = DnsMessage::parse(&buf.as_bytes()[..olen]).unwrap();
+    check(omsg.opt().is_some() && omsg.extended_rcode() == 16, 67);
+
+    buf.clear();
+    let dup_len =
+        encode_dns_message(resp_hdr, &[q], &[], &[], &[opt_valid, opt_valid], &mut buf).unwrap();
+    check(
+        DnsMessage::parse(&buf.as_bytes()[..dup_len]) == Err(DnsWireError::InvalidOptRecord),
+        68,
+    );
+
+    let mut opt_bad_owner = opt_valid;
+    opt_bad_owner.name = qname;
+    buf.clear();
+    let bad_owner_len =
+        encode_dns_message(resp_hdr, &[q], &[], &[], &[opt_bad_owner], &mut buf).unwrap();
+    check(
+        DnsMessage::parse(&buf.as_bytes()[..bad_owner_len]) == Err(DnsWireError::InvalidOptRecord),
+        69,
+    );
+
+    // RFC 3986 §3.1/§4.2 URI scheme & empty-authority checks.
+    check(
+        Uri::parse("1http://evil.com") == Err(UriError::InvalidScheme),
+        69,
+    );
+    check(
+        Uri::parse("http_bad://evil.com") == Err(UriError::InvalidScheme),
+        69,
+    );
+    check(
+        Uri::parse("127.0.0.1:8080/api") == Err(UriError::InvalidScheme),
+        69,
+    );
+    let file_uri = Uri::parse("file:///etc/hosts").unwrap();
+    check(
+        file_uri.scheme() == Some("file")
+            && file_uri.authority().map(|a| a.host()) == Some(Host::RegName(""))
+            && file_uri.path() == "/etc/hosts",
+        69,
+    );
+    check(
+        Uri::parse_http_target("http:///etc/passwd") == Err(UriError::InvalidHost),
+        69,
+    );
 }
 
 fn test_hosts_and_resolv_parsers() {
@@ -462,6 +576,12 @@ invalid_ip  ignored.host
 
     ips.clear();
     check(lookup_hosts(hosts, "linklocal.internal", &mut ips) == 1, 75);
+    // `%zone` is forbidden on IPv4 in `/etc/hosts`.
+    ips.clear();
+    check(
+        lookup_hosts(b"127.0.0.1%eth0 badv4.local\n", "badv4.local", &mut ips) == 0,
+        75,
+    );
 
     let resolv = b"\
 # generated resolv.conf
@@ -470,9 +590,10 @@ domain old.example
 search corp.internal prod.internal.
 nameserver 10.0.0.53
 nameserver [2001:4860:4860::8888]:5353
-nameserver 2001:4860:4860::8844%eth0
+nameserver 2001:4860:4860::8844%7
+nameserver 10.0.0.54%eth0
 nameserver not-an-ip
-options ndots:3 timeout:2 attempts:4 rotate edns0 use-vc
+options ndots:3 timeout:2 attempts:4 rotate edns0 tcp
 ";
     let cfg = ResolvConfig::parse(resolv);
     check(cfg.nameservers.len() == 3, 76);
@@ -482,7 +603,16 @@ options ndots:3 timeout:2 attempts:4 rotate edns0 use-vc
         77,
     );
     check(cfg.nameservers.as_slice()[1].port() == 5353, 78);
-    check(cfg.nameservers.as_slice()[2].port() == DNS_PORT, 79);
+    check(
+        cfg.nameservers.as_slice()[2]
+            == SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::parse_str("2001:4860:4860::8844").unwrap(),
+                DNS_PORT,
+                0,
+                7,
+            )),
+        79,
+    );
     check(cfg.search.len() == 2, 80);
     check(cfg.search.as_slice()[0].as_str() == "corp.internal", 81);
     check(cfg.search.as_slice()[1].as_str() == "prod.internal", 82);

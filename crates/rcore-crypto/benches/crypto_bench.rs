@@ -464,9 +464,7 @@ fn main(args: ProcessArgs) -> i32 {
     if wants(filter, b"mldsa") {
         let seed = [0x33u8; 32];
         let (sk, vk) = MlDsa65::from_seed(&seed);
-        let sig = sk
-            .sign_in(&mut scratch, &mut rng, b"bench pq msg", &[])
-            .unwrap();
+        let sig = sk.sign_in(&mut scratch, &mut rng, b"bench pq msg").unwrap();
         let dsa_iters = if full { 150 } else { 2 };
 
         let t0 = monotonic_nanos().unwrap_or(0);
@@ -480,7 +478,7 @@ fn main(args: ProcessArgs) -> i32 {
 
         let t0 = monotonic_nanos().unwrap_or(0);
         for _ in 0..dsa_iters {
-            let _ = black_box(sk.sign_in(&mut scratch, &mut rng, b"bench pq msg", &[]));
+            let _ = black_box(sk.sign_in(&mut scratch, &mut rng, b"bench pq msg"));
         }
         let dt = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
         if full {

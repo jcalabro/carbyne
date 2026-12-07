@@ -46,7 +46,7 @@ pub use op::{
 #[cfg(target_os = "linux")]
 pub use os::{
     bind_tcp_listener, bind_udp_socket, mkdir_at_sync, open_dir_sync, open_tcp_socket,
-    socket_local_addr, symlink_at_sync, unlink_at_sync,
+    socket_local_addr, socket_peer_addr, symlink_at_sync, tcp_peer_addr, unlink_at_sync,
 };
 pub use rcore_sys::ShardId;
 pub use stream::{DecodeOutcome, FrameDecoder, FrameEncoder, FrameStatus, StreamBuf, WriteBuf};

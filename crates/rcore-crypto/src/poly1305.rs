@@ -1,10 +1,13 @@
-//! RFC 8439 Poly1305 one-time authenticator using constant-time 3-limb radix-2^44 arithmetic.
+//! RFC 8439 Poly1305 one-time authenticator using constant-time 3-limb radix-2^44 portable
+//! arithmetic and runtime-dispatched `AVX2` 4-way vectorized radix-2^26 accumulation.
 //!
-//! Zero `unsafe`, zero secret-dependent branches, and volatile zeroization on [`Drop`].
+//! Zero secret-dependent branches and volatile zeroization on [`Drop`].
+
+use rcore_sys::CpuFeatures;
 
 use crate::secret::Zeroize;
 
-/// Streaming RFC 8439 Poly1305 authenticator with 4-block parallel radix-2^44 accumulation.
+/// Streaming RFC 8439 Poly1305 authenticator with 4-block parallel accumulation.
 pub struct Poly1305 {
     // Clamped `r` split into 3 radix-2^44 limbs (`r0`: 44b, `r1`: 44b, `r2`: 42b).
     r: [u64; 3],
@@ -21,6 +24,7 @@ pub struct Poly1305 {
     pad: [u64; 2],
     buf: [u8; 16],
     buf_len: usize,
+    features: CpuFeatures,
 }
 
 impl core::fmt::Debug for Poly1305 {
@@ -53,10 +57,25 @@ impl Drop for Poly1305 {
 }
 
 impl Poly1305 {
-    /// Initializes Poly1305 from a 32-byte one-time key (`r || s`).
+    /// Initializes Poly1305 from a 32-byte one-time key (`r || s`) using detected CPU features.
+    #[must_use]
+    #[inline]
+    pub fn new(key: &[u8; 32]) -> Self {
+        Self::with_features(key, CpuFeatures::cached())
+    }
+
+    /// Initializes Poly1305 from a 32-byte one-time key (`r || s`) with explicit [`CpuFeatures`].
+    #[must_use]
+    #[inline]
+    pub fn with_features(key: &[u8; 32], features: CpuFeatures) -> Self {
+        let mut s = Self::new_portable(key);
+        s.features = features.intersection(CpuFeatures::cached());
+        s
+    }
+
     #[must_use]
     #[allow(clippy::indexing_slicing)]
-    pub const fn new(key: &[u8; 32]) -> Self {
+    const fn new_portable(key: &[u8; 32]) -> Self {
         let t0 = u64::from_le_bytes([
             key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
         ]);
@@ -92,6 +111,7 @@ impl Poly1305 {
             pad: [pad0, pad1],
             buf: [0u8; 16],
             buf_len: 0,
+            features: CpuFeatures::BASELINE,
         }
     }
 
@@ -263,8 +283,24 @@ impl Poly1305 {
         let (quads, tail_blocks) = blocks.as_chunks::<4>();
         if !quads.is_empty() {
             self.ensure_pows();
-            for quad in quads {
-                self.absorb_4blocks(quad);
+            #[cfg(all(not(miri), target_arch = "x86_64"))]
+            if self.features.has_x86_avx2() {
+                // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    __rcore_isa_avx2_poly1305_quads(&mut self.h, &self.r, &self.r_pows, quads);
+                }
+            } else {
+                for quad in quads {
+                    self.absorb_4blocks(quad);
+                }
+            }
+            #[cfg(not(all(not(miri), target_arch = "x86_64")))]
+            {
+                let _ = self.features;
+                for quad in quads {
+                    self.absorb_4blocks(quad);
+                }
             }
         }
         for block in tail_blocks {
@@ -278,14 +314,13 @@ impl Poly1305 {
         }
     }
 
-    /// Absorbs `data` followed by `0..15` zero padding bytes to align to a 16-byte boundary
-    /// (as required by RFC 8439 §2.8 for AAD and ciphertext).
+    /// Absorbs `data` followed by `0..15` zero padding bytes to align the running stream to a
+    /// 16-byte boundary (as required by RFC 8439 §2.8 for AAD and ciphertext).
     pub fn update_padded(&mut self, data: &[u8]) {
         self.update(data);
-        let rem = data.len() % 16;
-        if rem != 0 {
+        if self.buf_len != 0 {
             let zeros = [0u8; 16];
-            if let Some(pad) = zeros.get(..16 - rem) {
+            if let Some(pad) = zeros.get(..16 - self.buf_len) {
                 self.update(pad);
             }
         }
@@ -435,4 +470,283 @@ pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     let mut mac = Poly1305::new(key);
     mac.update(msg);
     mac.finalize()
+}
+
+/// Hardware `AVX2` 4-way parallel radix-2^26 `Poly1305` multi-block accumulator (`64` bytes/step).
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    clippy::cast_possible_wrap,
+    clippy::cast_ptr_alignment,
+    clippy::too_many_lines
+)]
+unsafe fn __rcore_isa_avx2_poly1305_quads(
+    h: &mut [u64; 3],
+    r: &[u64; 3],
+    r_pows: &[[u64; 3]; 3],
+    quads: &[[[u8; 16]; 4]],
+) {
+    use core::arch::x86_64::{
+        __m256i, _mm256_add_epi64, _mm256_and_si256, _mm256_loadu_si256, _mm256_mul_epu32,
+        _mm256_or_si256, _mm256_permute4x64_epi64, _mm256_set_epi64x, _mm256_set1_epi64x,
+        _mm256_slli_epi64, _mm256_srli_epi64, _mm256_storeu_si256, _mm256_unpackhi_epi64,
+        _mm256_unpacklo_epi64,
+    };
+
+    const fn r44_to_r26(mut a: [u64; 3]) -> [u64; 5] {
+        let mut i = 0;
+        while i < 2 {
+            let mut c = a[1] >> 44;
+            a[1] &= 0x0fff_ffff_ffff;
+            a[2] = a[2].wrapping_add(c);
+            c = a[2] >> 42;
+            a[2] &= 0x03ff_ffff_ffff;
+            a[0] = a[0].wrapping_add(c.wrapping_mul(5));
+            c = a[0] >> 44;
+            a[0] &= 0x0fff_ffff_ffff;
+            a[1] = a[1].wrapping_add(c);
+            i += 1;
+        }
+        [
+            a[0] & 0x3ff_ffff,
+            ((a[0] >> 26) | (a[1] << 18)) & 0x3ff_ffff,
+            (a[1] >> 8) & 0x3ff_ffff,
+            ((a[1] >> 34) | (a[2] << 10)) & 0x3ff_ffff,
+            a[2] >> 16,
+        ]
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn load_quad_r26(quad: &[[u8; 16]; 4], mask26: __m256i, hibit: __m256i) -> [__m256i; 5] {
+        let ptr = quad.as_ptr().cast::<__m256i>();
+        // SAFETY: `quad` is 64 contiguous bytes (`2 x __m256i`).
+        let lo = unsafe { _mm256_loadu_si256(ptr) };
+        // SAFETY: `ptr.add(1)` points to bytes `32..64` of `quad`.
+        let ptr_hi = unsafe { ptr.add(1) };
+        // SAFETY: `ptr_hi` points to 32 readable bytes inside `quad`.
+        let hi = unsafe { _mm256_loadu_si256(ptr_hi) };
+        let a = _mm256_unpacklo_epi64(lo, hi);
+        let b = _mm256_unpackhi_epi64(lo, hi);
+        let t0 = _mm256_permute4x64_epi64::<0xD8>(a);
+        let t1 = _mm256_permute4x64_epi64::<0xD8>(b);
+        [
+            _mm256_and_si256(t0, mask26),
+            _mm256_and_si256(_mm256_srli_epi64::<26>(t0), mask26),
+            _mm256_and_si256(
+                _mm256_or_si256(_mm256_srli_epi64::<52>(t0), _mm256_slli_epi64::<12>(t1)),
+                mask26,
+            ),
+            _mm256_and_si256(_mm256_srli_epi64::<14>(t1), mask26),
+            _mm256_or_si256(_mm256_srli_epi64::<40>(t1), hibit),
+        ]
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn mul_unreduced(u: &[__m256i; 5], rv: &[__m256i; 5], sv: &[__m256i; 4]) -> [__m256i; 5] {
+        macro_rules! dot5 {
+            ($a0:expr, $b0:expr, $a1:expr, $b1:expr, $a2:expr, $b2:expr, $a3:expr, $b3:expr, $a4:expr, $b4:expr) => {{
+                let p0 = _mm256_mul_epu32($a0, $b0);
+                let p1 = _mm256_mul_epu32($a1, $b1);
+                let p2 = _mm256_mul_epu32($a2, $b2);
+                let p3 = _mm256_mul_epu32($a3, $b3);
+                let p4 = _mm256_mul_epu32($a4, $b4);
+                _mm256_add_epi64(
+                    _mm256_add_epi64(_mm256_add_epi64(p0, p1), _mm256_add_epi64(p2, p3)),
+                    p4,
+                )
+            }};
+        }
+        [
+            dot5!(
+                u[0], rv[0], u[1], sv[3], u[2], sv[2], u[3], sv[1], u[4], sv[0]
+            ),
+            dot5!(
+                u[0], rv[1], u[1], rv[0], u[2], sv[3], u[3], sv[2], u[4], sv[1]
+            ),
+            dot5!(
+                u[0], rv[2], u[1], rv[1], u[2], rv[0], u[3], sv[3], u[4], sv[2]
+            ),
+            dot5!(
+                u[0], rv[3], u[1], rv[2], u[2], rv[1], u[3], rv[0], u[4], sv[3]
+            ),
+            dot5!(
+                u[0], rv[4], u[1], rv[3], u[2], rv[2], u[3], rv[1], u[4], rv[0]
+            ),
+        ]
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn carry_reduce_vec(mut d: [__m256i; 5], mask26: __m256i) -> [__m256i; 5] {
+        let c0 = _mm256_srli_epi64::<26>(d[0]);
+        let mut h0 = _mm256_and_si256(d[0], mask26);
+        d[1] = _mm256_add_epi64(d[1], c0);
+
+        let c1 = _mm256_srli_epi64::<26>(d[1]);
+        let mut h1 = _mm256_and_si256(d[1], mask26);
+        d[2] = _mm256_add_epi64(d[2], c1);
+
+        let c2 = _mm256_srli_epi64::<26>(d[2]);
+        let h2 = _mm256_and_si256(d[2], mask26);
+        d[3] = _mm256_add_epi64(d[3], c2);
+
+        let c3 = _mm256_srli_epi64::<26>(d[3]);
+        let h3 = _mm256_and_si256(d[3], mask26);
+        d[4] = _mm256_add_epi64(d[4], c3);
+
+        let c4 = _mm256_srli_epi64::<26>(d[4]);
+        let h4 = _mm256_and_si256(d[4], mask26);
+
+        let c4_x5 = _mm256_add_epi64(c4, _mm256_slli_epi64::<2>(c4));
+        h0 = _mm256_add_epi64(h0, c4_x5);
+        let c0_2 = _mm256_srli_epi64::<26>(h0);
+        h0 = _mm256_and_si256(h0, mask26);
+        h1 = _mm256_add_epi64(h1, c0_2);
+
+        [h0, h1, h2, h3, h4]
+    }
+
+    let mut h26 = r44_to_r26(*h);
+    let mut r1 = r44_to_r26(*r);
+    let mut r2 = r44_to_r26(r_pows[0]);
+    let mut r3 = r44_to_r26(r_pows[1]);
+    let mut r4 = r44_to_r26(r_pows[2]);
+
+    let mask26 = _mm256_set1_epi64x(0x3ff_ffff);
+    let hibit = _mm256_set1_epi64x(1 << 24);
+
+    let r4_v = [
+        _mm256_set1_epi64x(r4[0] as i64),
+        _mm256_set1_epi64x(r4[1] as i64),
+        _mm256_set1_epi64x(r4[2] as i64),
+        _mm256_set1_epi64x(r4[3] as i64),
+        _mm256_set1_epi64x(r4[4] as i64),
+    ];
+    let s4_v = [
+        _mm256_set1_epi64x(r4[1].wrapping_mul(5) as i64),
+        _mm256_set1_epi64x(r4[2].wrapping_mul(5) as i64),
+        _mm256_set1_epi64x(r4[3].wrapping_mul(5) as i64),
+        _mm256_set1_epi64x(r4[4].wrapping_mul(5) as i64),
+    ];
+
+    let m_first = load_quad_r26(&quads[0], mask26, hibit);
+    let mut hv = [
+        _mm256_add_epi64(_mm256_set_epi64x(0, 0, 0, h26[0] as i64), m_first[0]),
+        _mm256_add_epi64(_mm256_set_epi64x(0, 0, 0, h26[1] as i64), m_first[1]),
+        _mm256_add_epi64(_mm256_set_epi64x(0, 0, 0, h26[2] as i64), m_first[2]),
+        _mm256_add_epi64(_mm256_set_epi64x(0, 0, 0, h26[3] as i64), m_first[3]),
+        _mm256_add_epi64(_mm256_set_epi64x(0, 0, 0, h26[4] as i64), m_first[4]),
+    ];
+
+    for quad in &quads[1..] {
+        hv = carry_reduce_vec(mul_unreduced(&hv, &r4_v, &s4_v), mask26);
+        let m = load_quad_r26(quad, mask26, hibit);
+        hv[0] = _mm256_add_epi64(hv[0], m[0]);
+        hv[1] = _mm256_add_epi64(hv[1], m[1]);
+        hv[2] = _mm256_add_epi64(hv[2], m[2]);
+        hv[3] = _mm256_add_epi64(hv[3], m[3]);
+        hv[4] = _mm256_add_epi64(hv[4], m[4]);
+    }
+
+    let r_fin = [
+        _mm256_set_epi64x(r1[0] as i64, r2[0] as i64, r3[0] as i64, r4[0] as i64),
+        _mm256_set_epi64x(r1[1] as i64, r2[1] as i64, r3[1] as i64, r4[1] as i64),
+        _mm256_set_epi64x(r1[2] as i64, r2[2] as i64, r3[2] as i64, r4[2] as i64),
+        _mm256_set_epi64x(r1[3] as i64, r2[3] as i64, r3[3] as i64, r4[3] as i64),
+        _mm256_set_epi64x(r1[4] as i64, r2[4] as i64, r3[4] as i64, r4[4] as i64),
+    ];
+    let s_fin = [
+        _mm256_set_epi64x(
+            r1[1].wrapping_mul(5) as i64,
+            r2[1].wrapping_mul(5) as i64,
+            r3[1].wrapping_mul(5) as i64,
+            r4[1].wrapping_mul(5) as i64,
+        ),
+        _mm256_set_epi64x(
+            r1[2].wrapping_mul(5) as i64,
+            r2[2].wrapping_mul(5) as i64,
+            r3[2].wrapping_mul(5) as i64,
+            r4[2].wrapping_mul(5) as i64,
+        ),
+        _mm256_set_epi64x(
+            r1[3].wrapping_mul(5) as i64,
+            r2[3].wrapping_mul(5) as i64,
+            r3[3].wrapping_mul(5) as i64,
+            r4[3].wrapping_mul(5) as i64,
+        ),
+        _mm256_set_epi64x(
+            r1[4].wrapping_mul(5) as i64,
+            r2[4].wrapping_mul(5) as i64,
+            r3[4].wrapping_mul(5) as i64,
+            r4[4].wrapping_mul(5) as i64,
+        ),
+    ];
+
+    let dfin = mul_unreduced(&hv, &r_fin, &s_fin);
+    let mut lanes = [0u64; 4];
+    let mut u = [0u64; 5];
+    for i in 0..5 {
+        // SAFETY: `lanes` is 32 writable bytes.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), dfin[i]) };
+        u[i] = lanes[0]
+            .wrapping_add(lanes[1])
+            .wrapping_add(lanes[2])
+            .wrapping_add(lanes[3]);
+    }
+    lanes.zeroize();
+
+    for _ in 0..2 {
+        let mut c = u[0] >> 26;
+        u[0] &= 0x3ff_ffff;
+        u[1] = u[1].wrapping_add(c);
+        c = u[1] >> 26;
+        u[1] &= 0x3ff_ffff;
+        u[2] = u[2].wrapping_add(c);
+        c = u[2] >> 26;
+        u[2] &= 0x3ff_ffff;
+        u[3] = u[3].wrapping_add(c);
+        c = u[3] >> 26;
+        u[3] &= 0x3ff_ffff;
+        u[4] = u[4].wrapping_add(c);
+        c = u[4] >> 26;
+        u[4] &= 0x3ff_ffff;
+        u[0] = u[0].wrapping_add(c.wrapping_mul(5));
+    }
+    let c0_last = u[0] >> 26;
+    u[0] &= 0x3ff_ffff;
+    u[1] = u[1].wrapping_add(c0_last);
+
+    // Note: `u[1]` can reach `2^26` on rare boundary carries (`u[1] >> 18` up to `256`), so fold
+    // `u[1] >> 26` into `u[2]` before bit-packing into radix-2^44!
+    let c1_last = u[1] >> 26;
+    u[1] &= 0x3ff_ffff;
+    u[2] = u[2].wrapping_add(c1_last);
+    let c2_last = u[2] >> 26;
+    u[2] &= 0x3ff_ffff;
+    u[3] = u[3].wrapping_add(c2_last);
+    let c3_last = u[3] >> 26;
+    u[3] &= 0x3ff_ffff;
+    u[4] = u[4].wrapping_add(c3_last);
+
+    *h = [
+        u[0] | ((u[1] & 0x3_ffff) << 26),
+        (u[1] >> 18) | (u[2] << 8) | ((u[3] & 0x3ff) << 34),
+        (u[3] >> 10) | (u[4] << 16),
+    ];
+
+    u.zeroize();
+    h26.zeroize();
+    r1.zeroize();
+    r2.zeroize();
+    r3.zeroize();
+    r4.zeroize();
 }

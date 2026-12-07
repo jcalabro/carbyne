@@ -50,6 +50,8 @@ pub use hpack::{
     HpackDecodeErr, HpackDecoder, HpackEncoder, HpackError, huffman_decode, huffman_encode,
 };
 pub use pool::{ConnPool, ConnPoolConfig, ConnPoolStats, Origin};
+use rcore_alloc::{AllocError, Arena};
+use rcore_io::IoPool;
 pub use router::{
     MAX_ROUTE_PARAMS, MethodMask, RadixRouter, RouteError, RouteMatch, RouteParams, RouteResult,
 };
@@ -64,9 +66,78 @@ pub use types::{
     CustomHeaderName, DEFAULT_MAX_HEADERS, ExtensionMethod, Header, HeaderError, HeaderName,
     HeaderValue, Headers, HttpLimits, Method, StatusCode, Version, WellKnownHeader,
 };
+
 pub use ws::{
     MAX_CONTROL_PAYLOAD, WsCloseCode, WsDecodeStatus, WsError, WsFrameHeader, WsLimits,
-    WsMessageKind, WsOpcode, WsRole, WsStream, apply_ws_mask_in_place, compute_ws_accept_key,
-    decode_ws_frame_header, encode_ws_frame, encode_ws_upgrade_request, encode_ws_upgrade_response,
-    generate_ws_key, validate_ws_upgrade_request, validate_ws_upgrade_response,
+    WsMessageKind, WsOpcode, WsRole, WsStream, apply_ws_mask_in_place, apply_ws_mask_offset,
+    compute_ws_accept_key, decode_ws_frame_header, decode_ws_header_only, encode_ws_frame,
+    encode_ws_upgrade_request, encode_ws_upgrade_response, generate_ws_key,
+    validate_ws_upgrade_request, validate_ws_upgrade_response,
+    validate_ws_upgrade_response_with_proto,
 };
+
+/// Arena extension trait for carving shard-local HTTP servers, connection pools, and H2 sessions.
+pub trait ArenaHttpExt<'a> {
+    /// Carves a shard-local cleartext HTTP/1.x + HTTP/2 (`h2c`) [`HttpServer`] from the arena.
+    fn carve_http_server(
+        &mut self,
+        io_pool: &'a IoPool<'a>,
+        cfg: ServerConfig,
+        max_h2_conns: u32,
+    ) -> Result<&'a HttpServer<'a>, AllocError>;
+
+    /// Carves a shard-local PQ-first HTTPS (TLS 1.3 + ALPN `h2`/`http/1.1`) [`HttpServer`] from the arena.
+    fn carve_https_server(
+        &mut self,
+        io_pool: &'a IoPool<'a>,
+        cfg: ServerConfig,
+        max_h2_conns: u32,
+        max_tls_conns: u32,
+    ) -> Result<&'a HttpServer<'a>, AllocError>;
+
+    /// Carves a shard-local bounded HTTP/HTTPS/HTTP2 [`ConnPool`] from the arena.
+    fn carve_conn_pool(&mut self, cfg: ConnPoolConfig) -> Result<&'a mut ConnPool<'a>, AllocError>;
+
+    /// Carves a single [`H2Connection`] state machine in-place from the arena.
+    fn carve_h2_conn(
+        &mut self,
+        role: H2Role,
+        limits: HttpLimits,
+    ) -> Result<&'a mut H2Connection, AllocError>;
+}
+
+impl<'a> ArenaHttpExt<'a> for Arena<'a> {
+    fn carve_http_server(
+        &mut self,
+        io_pool: &'a IoPool<'a>,
+        cfg: ServerConfig,
+        max_h2_conns: u32,
+    ) -> Result<&'a HttpServer<'a>, AllocError> {
+        let srv = HttpServer::new_in(self, io_pool, cfg, max_h2_conns)?;
+        self.alloc_val(srv).map(|r| &*r)
+    }
+
+    fn carve_https_server(
+        &mut self,
+        io_pool: &'a IoPool<'a>,
+        cfg: ServerConfig,
+        max_h2_conns: u32,
+        max_tls_conns: u32,
+    ) -> Result<&'a HttpServer<'a>, AllocError> {
+        let srv = HttpServer::new_tls_in(self, io_pool, cfg, max_h2_conns, max_tls_conns)?;
+        self.alloc_val(srv).map(|r| &*r)
+    }
+
+    fn carve_conn_pool(&mut self, cfg: ConnPoolConfig) -> Result<&'a mut ConnPool<'a>, AllocError> {
+        let pool = ConnPool::new_in(self, cfg)?;
+        self.alloc_val(pool)
+    }
+
+    fn carve_h2_conn(
+        &mut self,
+        role: H2Role,
+        limits: HttpLimits,
+    ) -> Result<&'a mut H2Connection, AllocError> {
+        self.alloc_val_with(|| H2Connection::new(role, limits))
+    }
+}

@@ -14,11 +14,13 @@ use rcore_bytes::ByteBuf;
 use rcore_crypto::Ed25519SigningKey;
 use rcore_dns::{ArenaDnsExt, DnsIo, DnsResolver, PreopenedTcpPool, ResolverConfig, StaticDnsZone};
 use rcore_http::{
-    ClientRequest, ConnPool, ConnPoolConfig, HttpServer, Origin, Request, ResponseBuilder,
+    ArenaHttpExt, ClientRequest, ConnPool, ConnPoolConfig, Origin, Request, ResponseBuilder,
     ServerConfig, StatusCode,
 };
 use rcore_io::ShardId;
-use rcore_net::{DnsName, IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, Ipv4Net, ResolvConfig};
+use rcore_net::{
+    DnsName, IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, Ipv4Net, Ipv6Addr, Ipv6Net, ResolvConfig,
+};
 use rcore_rand::{Rng, Seed};
 use rcore_time::{Clock, Duration, Instant, UnixTimestamp};
 use rcore_tls::{
@@ -62,22 +64,31 @@ pub fn run_m6_net_seed(
     let mut seed_rng = Rng::from_seed(seed);
     let seed_u64 = seed_rng.next_u64();
 
-    // 1. Verify `IpPrefixTrie` LPM routing invariant inside the seed arena.
+    // 1. Verify `IpPrefixTrie` LPM routing invariant (IPv4 + IPv6) inside the seed arena.
     let mut trie = IpPrefixTrie::<bool>::new_in(arena, 32, 32).map_err(SwarmFailure::Alloc)?;
     let Ok(allow_net) = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 2 });
     };
+    let Ok(allow_net6) = Ipv6Net::new(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0), 64) else {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 2 });
+    };
     if trie.insert(IpNet::V4(allow_net), true).is_err()
+        || trie.insert(IpNet::V6(allow_net6), true).is_err()
         || !trie.contains_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+        || !trie.contains_ip(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)))
         || trie.contains_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
     {
         return Err(SwarmFailure::SafetyViolation { seed, code: 3 });
     }
 
-    // 2. Build 3-node deterministic cluster with hostile TCP splits, short writes, and UDP drops.
+    let use_ipv6 = (seed_u64 & 1) != 0;
+    let test_happy_fallback = (seed_u64 & 3) == 3;
+
+    // 2. Build 3-node deterministic cluster with hostile TCP splits, coalescing, short writes, and UDP drops.
     let mut sim_cfg = SimConfig::new(seed, 3, 1);
     let mut net_prof = SwarmProfile::healthy();
     net_prof.tcp_split_ppm = profile.tcp_split_ppm.max(500_000);
+    net_prof.tcp_coalesce_ppm = profile.tcp_coalesce_ppm.max(250_000);
     net_prof.net_short_write_ppm = profile.net_short_write_ppm.max(300_000);
     net_prof.net_drop_ppm = profile.net_drop_ppm.min(150_000);
     net_prof.net_reorder_ppm = profile.net_reorder_ppm.min(250_000);
@@ -89,10 +100,18 @@ pub fn run_m6_net_seed(
     let mut sim = SimEngine::new_in(arena, sim_cfg).map_err(SwarmFailure::Alloc)?;
     sim.set_fault_filter(filter);
 
-    let Ok((dns_udp, dns_addr)) = sim.bind_udp_socket(0, 53) else {
+    let Ok((dns_udp, dns_addr)) = (if use_ipv6 {
+        sim.bind_udp_socket_v6(0, 53)
+    } else {
+        sim.bind_udp_socket(0, 53)
+    }) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 5 });
     };
-    let Ok((https_ln, https_addr)) = sim.bind_tcp_listener(1, 8443) else {
+    let Ok((https_ln, https_addr)) = (if use_ipv6 {
+        sim.bind_tcp_listener_v6(1, 8443)
+    } else {
+        sim.bind_tcp_listener(1, 8443)
+    }) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 6 });
     };
     let Ok((cli_udp, _)) = sim.bind_udp_socket(2, 0) else {
@@ -185,14 +204,29 @@ pub fn run_m6_net_seed(
         .map_err(SwarmFailure::Alloc)?;
 
     let mut zone = StaticDnsZone::<4>::new();
-    let IpAddr::V4(node1_v4) = https_addr.ip() else {
-        return Err(SwarmFailure::SafetyViolation { seed, code: 20 });
-    };
     let Ok(svc_name) = DnsName::parse("svc.rcore.sim") else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 21 });
     };
-    if zone.add_a(svc_name, 300, node1_v4).is_err() {
-        return Err(SwarmFailure::SafetyViolation { seed, code: 22 });
+    match https_addr.ip() {
+        IpAddr::V4(node1_v4) => {
+            if zone.add_a(svc_name, 300, node1_v4).is_err() {
+                return Err(SwarmFailure::SafetyViolation { seed, code: 22 });
+            }
+        }
+        IpAddr::V6(node1_v6) => {
+            if test_happy_fallback {
+                // Node 1's listener is IPv6-only (`IPV6_V6ONLY`), so `10.0.0.2:8443` refuses and `ConnPool` falls back to `AAAA`!
+                if zone
+                    .add_a(svc_name, 300, Ipv4Addr::new(10, 0, 0, 2))
+                    .is_err()
+                {
+                    return Err(SwarmFailure::SafetyViolation { seed, code: 22 });
+                }
+            }
+            if zone.add_aaaa(svc_name, 300, node1_v6).is_err() {
+                return Err(SwarmFailure::SafetyViolation { seed, code: 22 });
+            }
+        }
     }
     let zone_ref = arena.alloc_val(zone).map_err(SwarmFailure::Alloc)?;
     let done_flag: &_ = arena
@@ -236,7 +270,8 @@ pub fn run_m6_net_seed(
 
     // Node 1: PQ-first `X25519MLKEM768` ALPN `h2` HTTPS server.
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
-        let srv_val = HttpServer::new_tls_in(arena, pool1, ServerConfig::STANDARD, 4, 4)
+        let srv_val = arena
+            .carve_https_server(pool1, ServerConfig::STANDARD, 4, 4)
             .map_err(SwarmFailure::Alloc)?;
         let srv = arena.alloc_val(srv_val).map_err(SwarmFailure::Alloc)?;
         let srv_clock = arena
@@ -254,7 +289,10 @@ pub fn run_m6_net_seed(
                         srv_clock,
                         &mut srng,
                         &mut |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
-                            if req.path == "/echo" {
+                            if req.path == "/echo"
+                                && req.scheme == Some("https")
+                                && req.host().is_some_and(|h| h.starts_with("svc.rcore.sim"))
+                            {
                                 res.set_status(StatusCode::OK);
                                 let _ = res.write_body(req.body);
                             } else {
@@ -280,8 +318,9 @@ pub fn run_m6_net_seed(
             .carve_dns_resolver(dcfg, b"", 8, &mut drng)
             .map_err(SwarmFailure::Alloc)?;
         let resolver = arena.alloc_val(resolver_val).map_err(SwarmFailure::Alloc)?;
-        let cp_val =
-            ConnPool::new_in(arena, ConnPoolConfig::default()).map_err(SwarmFailure::Alloc)?;
+        let cp_val = arena
+            .carve_conn_pool(ConnPoolConfig::default())
+            .map_err(SwarmFailure::Alloc)?;
         let conn_pool = arena.alloc_val(cp_val).map_err(SwarmFailure::Alloc)?;
         let cli_clock = arena
             .alloc_val(SimMonoClock { mono_ns })
@@ -295,19 +334,13 @@ pub fn run_m6_net_seed(
 
         let _ = sim.spawn_on(2, ShardId::ZERO, async move {
             let mut crng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0xC11E));
-            let dns_io = DnsIo {
-                ctx: ctx2,
-                udp: &cli_udp,
-                tcp_factory: tcp_pool,
-                pool: pool2,
-                clock: cli_clock,
-            };
+            let dns_io = DnsIo::new(ctx2, &cli_udp, tcp_pool, pool2, cli_clock);
             let origin = Origin::https("svc.rcore.sim", 8443);
             let reqs = [
-                ClientRequest::post("/echo", b"pq-s0").host("svc.rcore.sim"),
+                ClientRequest::post("/echo", b"pq-s0"),
                 ClientRequest::post("/echo", b"pq-s1").host("svc.rcore.sim"),
-                ClientRequest::post("/echo", b"pq-s2").host("svc.rcore.sim"),
-                ClientRequest::post("/echo", b"pq-s3").host("svc.rcore.sim"),
+                ClientRequest::post("/echo", b"pq-s2"),
+                ClientRequest::post("/echo", b"pq-s3").host("svc.rcore.sim:8443"),
             ];
             let mut statuses = [StatusCode::INTERNAL_SERVER_ERROR; 4];
             let mut bodies = [

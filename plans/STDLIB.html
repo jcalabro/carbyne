@@ -1120,7 +1120,9 @@
             Zero-dependency modern constant-time cryptography: <strong><code>subtle</code></strong> (<code>Choice</code>, <code>ct_eq</code>,
             <code>ct_select</code>, asm barriers) &amp; <strong><code>Secret&lt;T&gt;</code></strong> (volatile zeroize);
             <strong>BLAKE3</strong> (+ <code>MerkleTree</code>), <strong>SHA-256/384/512</strong>, <strong>SHA-3/SHAKE</strong>, <strong>BLAKE2b</strong>, <strong>HMAC</strong>, <strong>HKDF</strong>;
-            in-place <strong>(X)ChaCha20-Poly1305</strong> &amp; <strong>AES-128/256-GCM</strong> (fixsliced soft + AES-NI/PCLMULQDQ/ARMv8 HW);
+            in-place <strong>(X)ChaCha20-Poly1305</strong> (AVX2 ChaCha20 + AVX2 4-way radix-2<sup>26</sup> Poly1305: <strong>2.70 GB/s</strong>)
+            &amp; <strong>AES-128/256-GCM</strong> (fixsliced soft + single-pass stitched 512-bit <strong>AVX-512 VAES</strong> 32-block
+            / 16-way <strong>VPCLMULQDQ</strong> GHASH + AES-NI/ARMv8 HW: <strong>15.1–15.8 GB/s</strong> AES-128-GCM, <strong>13.4–13.9 GB/s</strong> AES-256-GCM);
             <strong>X25519</strong>, <strong>Ed25519</strong>, <strong>Argon2id</strong>; verification-only <strong>ECDSA-P256/P384</strong>
             &amp; <strong>RSA-PSS/PKCS1v15</strong> + strict <strong>ASN.1 DER</strong>; plus Post-Quantum <strong>ML-KEM-512/768/1024</strong> (FIPS 203),
             <strong>ML-DSA-44/65/87</strong> (FIPS 204), hybrid <strong><code>X25519MlKem768</code></strong> &amp; <strong><code>Ed25519MlDsa65</code></strong>,
@@ -1137,7 +1139,7 @@
           <p class="crate-desc">
             Pure data-plane networking (zero syscalls, <code>#![forbid(unsafe_code)]</code>): <code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>SocketAddr</code>,
             <code>IpNet</code> CIDR, raw <code>sockaddr</code>, RFC 3986 <code>Uri</code> &amp;
-            <code>QueryIter</code>, arena-backed <strong><code>IpPrefixTrie</code></strong> (LPM: <strong>18.7 ns</strong> v4 / <strong>30.4 ns</strong> v6), RFC 1035/6891 <strong>DNS wire codec</strong> (<strong>34.9 ns</strong> encode / <strong>175.3 ns</strong> parse),
+            <code>QueryIter</code>, cache-line-aligned SoA <strong><code>IpPrefixTrie</code></strong> (LPM: <strong>18.7 ns</strong> v4 / <strong>25.7 ns</strong> v6), RFC 1035/6891 <strong>DNS wire codec</strong> (<strong>34.9 ns</strong> encode / <strong>176.6 ns</strong> parse),
             and pure caller-buffer <code>/etc/hosts</code> &amp; <code>/etc/resolv.conf</code> parsers (<strong>140.4 ns</strong>).
           </p>
           <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-encoding</code></span><span><strong>OS Coupling:</strong> 0%</span></div>
@@ -1190,8 +1192,9 @@
           <p class="crate-desc">
             Existing <code>IoPool</code>, <code>IoBuf</code>, <code>ForeignIoBuf</code>, <code>InFlightTable</code> (Zombie DMA safety),
             <code>DirCap</code>, <code>FileCap</code>, <code>TcpConn</code>, <code>TcpListenerCap</code>, <code>UdpSock</code>,
-            <code>SignalCap</code>, <code>ChildProcess</code> + <strong>NEW:</strong> <strong><code>BufStream</code> &amp; <code>FrameCodec</code></strong>
-            (delimited lines, <code>read_exact</code>, length-prefixed framing over <code>Lease</code>-owned <code>IoBuf</code>s).
+            <code>SignalCap</code>, <code>ChildProcess</code>, <code>socket_peer_addr</code>/<code>tcp_peer_addr</code> +
+            <strong><code>StreamBuf</code>, <code>WriteBuf</code> &amp; <code>FrameCodec</code></strong>
+            (delimited lines, <code>read_exact</code>, length-prefixed framing over pooled <code>IoBuf</code>s).
           </p>
           <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-collections</code>, <code>rcore-bytes</code>, <code>rcore-net</code>, <code>rcore-path</code></span></div>
         </article>
@@ -1219,12 +1222,12 @@
           <p class="crate-desc">
             Strict RFC 9110/9112/9113/7541/6455 sans-I/O state machines + async plain &amp; PQ-first TLS 1.3 server/client across
             <strong>HTTP/1.0, HTTP/1.1, HTTP/2</strong> (ALPN <code>h2</code>, <code>h2c</code> disabled over TLS, full HPACK + Huffman,
-            anti-smuggling, Rapid Reset &amp; MadeYouReset / CONTINUATION / control-flood defenses),
-            <strong>WebSocket (RFC 6455 <code>ws://</code> &amp; <code>wss://</code>, 92.6 GB/s SWAR mask)</strong>,
-            shard-local bounded <strong><code>ConnPool</code></strong> (DNS + PQ TLS + ALPN H2/H1 + TTL eviction + stale-slot retry),
-            <code>RadixRouter</code>, <code>SetCookie</code>, <code>MediaType</code>, <code>Range</code>/<code>ETag</code>, SSE, and multi-shard <code>rcore_http_server --tls</code>.
+            anti-smuggling, Rapid Reset &amp; MadeYouReset / CONTINUATION / HPACK-bomb / control-flood defenses),
+            <strong>WebSocket (RFC 6455 <code>ws://</code> &amp; <code>wss://</code>, streaming multi-chunk frames, 111.0 GB/s SWAR/SSE2 mask)</strong>,
+            shard-local bounded <strong><code>ConnPool</code></strong> (multi-IP A/AAAA Happy-Fallback + PQ TLS + ALPN H2/H1 + TTL eviction + stale-slot retry),
+            <code>RadixRouter</code> (<strong>63.6M lookups/s</strong>), <code>ArenaHttpExt</code>, <code>SetCookie</code>, <code>MediaType</code>, <code>Range</code>/<code>ETag</code>, SSE, and multi-shard <code>rcore_http_server --tls</code>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-io</code>, <code>rcore-runtime</code>, <code>rcore-net</code>, <code>rcore-dns</code>, <code>rcore-tls</code>, <code>rcore-cli</code>, <code>rcore-ops</code></span><span><strong>10.1M parse/s · 5.9M H2/s · Sim-ready</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-io</code>, <code>rcore-runtime</code>, <code>rcore-net</code>, <code>rcore-dns</code>, <code>rcore-tls</code>, <code>rcore-cli</code>, <code>rcore-ops</code></span><span><strong>10.9M parse/s · 63.6M route/s · Sim-ready</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r6">
@@ -1248,14 +1251,14 @@
           </div>
           <p class="crate-desc">
             Pure-Rust (<code>#![forbid(unsafe_code)]</code>) sans-I/O &amp; async <strong>PQ-first TLS 1.3 (RFC 8446 + RFC 10024)</strong> client/server + strict
-            X.509/ASN.1 DER/PEM chain verifier built over <code>rcore-crypto</code> and in-place zero-copy record crypto
-            (<strong>3.77 GB/s</strong> AES-256-GCM / <strong>4.51 GB/s</strong> AES-128-GCM / <strong>1.23 GB/s</strong> ChaCha20 round-trip;
+            X.509/ASN.1 DER/PEM chain verifier (type-enforced <code>VerifyPurpose::ServerAuth</code> SAN binding) built over <code>rcore-crypto</code> and zero-copy in-place record crypto
+            (<strong>5.30 GB/s</strong> AES-256-GCM / <strong>6.30 GB/s</strong> AES-128-GCM / <strong>1.40 GB/s</strong> ChaCha20 round-trip;
             <strong>274 µs</strong> <code>X25519MLKEM768</code>+Ed25519 &amp; <strong>623 µs</strong> <code>X25519MLKEM768</code>+ML-DSA-65 handshakes).
             Defaults to <strong><code>X25519MLKEM768</code> (<code>0x11EC</code>)</strong> with CNSA 2.0 <code>MLKEM1024</code> (<code>0x0202</code>),
             <code>X25519</code> fallback, HRR, KeyUpdate, ALPN, SNI, mTLS, and <strong>ML-DSA-44/65/87</strong> + Ed25519 + ECDSA-P256/P384 + RSA-PSS/PKCS1v15;
             verified by <code>just verify-tls</code> (OpenSSL 3.5.9, Go 1.27.3, Python 3.14.10, Valgrind <code>ctgrind</code> 0 errors, and live HTTPS/2 interop).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-crypto</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span><span><strong>3.77 GB/s RT · 5-gate PASS</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-crypto</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span><span><strong>6.30 GB/s RT · 5-gate PASS</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r6">
@@ -1832,10 +1835,14 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
         </div>
         <div class="phase-cols">
           <div>
-            <h4>Goal</h4>
+            <h4>Goal &amp; Verified Metrics</h4>
             <p>
               Build zero-dependency, hardware-accelerated, constant-time classical &amp; post-quantum primitives verified against
-              Wycheproof, OpenSSL 4.1.1 / Go 1.26.8 / Python 3.14 differential oracles, Valgrind/<code>ctgrind</code>, Dudect, and Miri.
+              Wycheproof, OpenSSL 3.5.9 / Go 1.27.3 / Python 3.14.10 differential oracles, Valgrind/<code>ctgrind</code>, Dudect, and Miri.
+              CPU-0 pinned <code>microscope</code> profiling verified <strong>15,130 MB/s</strong> (<code>15.8 GB/s</code> unpinned, <code>+60.8%</code>)
+              <code>AES-128-GCM</code> and <strong>13,449 MB/s</strong> (<code>13.9 GB/s</code> unpinned, <code>+76.3%</code>) <code>AES-256-GCM</code>
+              via single-pass stitched 512-bit <code>AVX-512 VAES</code> + 16-way <code>VPCLMULQDQ</code> GHASH, and
+              <strong>2,696 MB/s</strong> (<code>+15.5%</code>) <code>ChaCha20-Poly1305</code> via <code>.rcore_isa</code> <code>AVX2</code> 4-way Poly1305.
             </p>
           </div>
           <div>
@@ -1843,10 +1850,10 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
             <ul class="checklist">
               <li><span class="tick tick-done">DONE</span><span><strong>M5.1:</strong> <code>subtle</code> (<code>Choice</code>, <code>ct_eq</code>, <code>ct_select</code>, asm barriers), <code>rcore_sys::mem::zeroize_*</code> &amp; <code>Secret&lt;T&gt;</code></span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.2:</strong> <code>BLAKE3</code> (AVX2 8-way + <code>MerkleTree</code>), <code>SHA-256/384/512</code> (SHA-NI/ARMv8), <code>SHA-3</code>/<code>SHAKE</code> (AVX2 4-way), <code>BLAKE2b</code>, <code>HMAC</code>, <code>HKDF</code>, <code>Argon2id</code></span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M5.3:</strong> In-place <code>(X)ChaCha20-Poly1305</code> (AVX2 + 4-block Poly1305) &amp; <code>AES-128/256-GCM</code> (fixsliced soft + AES-NI/8-way PCLMULQDQ/ARMv8 HW)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M5.4:</strong> <code>X25519</code>, <code>Ed25519</code> (radix-16 basepoint comb + wNAF verify), verification-only <code>ECDSA-P256/P384</code> &amp; <code>RSA-PSS/PKCS1v15</code>, strict ASN.1 DER (RFC 8410/9881 SPKI)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M5.3:</strong> In-place <code>(X)ChaCha20-Poly1305</code> (AVX2 ChaCha20 + AVX2 4-way radix-2<sup>26</sup> Poly1305) &amp; <code>AES-128/256-GCM</code> (fixsliced soft + stitched 512-bit AVX-512 VAES / 16-way VPCLMULQDQ + AES-NI/8-way PCLMULQDQ + ARMv8 PMULL HW)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M5.4:</strong> <code>X25519</code>, <code>Ed25519</code> (strict ZIP-215 / RFC 8032 canonical verify + radix-16 basepoint comb), verification-only <code>ECDSA-P256/P384</code> &amp; <code>RSA-PSS/PKCS1v15</code> (2048..=8192-bit), strict ASN.1 DER (RFC 8410/9881 SPKI)</span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.PQ:</strong> FIPS 203 <code>ML-KEM-512/768/1024</code> &amp; FIPS 204 <code>ML-DSA-44/65/87</code> (AVX2 NTT/INTT + Keccak x4), hybrid <code>X25519MlKem768</code> &amp; <code>Ed25519MlDsa65</code>, PQ-first <code>recommended</code> module</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M5.5:</strong> Full 5-gate crypto verification harness (<code>just verify-crypto</code>: Wycheproof + 694 OpenSSL/Go/Python differential cases + Valgrind <code>ctgrind</code> 0 errors + Dudect + <code>llvm-objdump</code> + Miri)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M5.5:</strong> Full 5-gate crypto verification harness (<code>just verify-crypto</code>: Wycheproof + 803 OpenSSL/Go/Python differential cases + Valgrind <code>ctgrind</code> 0 errors + 9 Dudect Welch <em>t</em>-tests + <code>llvm-objdump</code> + Miri)</span></li>
             </ul>
           </div>
         </div>
@@ -1866,14 +1873,15 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
               and asymmetric partitions) and real Linux <code>io_uring</code>, with <strong>PQ-first TLS 1.3</strong>
               (<code>X25519MLKEM768</code> <code>0x11EC</code> default + CNSA 2.0 <code>MLKEM1024</code> + ML-DSA-44/65/87 X.509).
               <code>microscope</code> steady-state profiling verified <strong>0 failed syscalls</strong> and
-              <strong>0 steady-state page faults</strong>, cutting <code>net_bench</code> cycles <strong>-11.9%</strong> / branch misses <strong>-44.3%</strong>
-              and <code>dns_bench</code> cycles <strong>-23.3%</strong> (IPC <strong>6.05</strong>):
-              5-run medians (CPU-pinned release) <code>lpm_v4_1k_lookup</code> <strong>18.7 ns</strong>,
-              <code>lpm_v6_1k_lookup</code> <strong>30.4 ns</strong>, <code>dns_cache_hit</code> <strong>20.2 ns</strong>,
-              <code>dns_zone_answer</code> <strong>150.3 ns</strong>, <code>tls_rec_aes256_gcm_16k_rt</code> <strong>3.77 GB/s</strong>,
-              <code>tls_rec_aes128_gcm_16k_rt</code> <strong>4.51 GB/s</strong>, <code>tls_hs_x25519mlkem768_ed25519</code> <strong>274 µs</strong>,
-              <code>ws_mask_4k</code> <strong>92.6 GB/s</strong>.
-              100% CI green: 132 verified static ELFs, 5/5 crypto audit gates, 5/5 TLS/HTTPS interop gates (OpenSSL 3.5.9, Go 1.27.3 HTTP/2, Python 3.14.10, Valgrind <code>ctgrind</code> 0 errors), Nix-pinned parallel multi-tool <code>just verify-interop</code> (10 live checks across Node.js 24.22.2, Go 1.27.3, Python 3.14.10, OpenSSL 3.5.9, <code>curl</code> 8.23.0, and <code>dig</code> 9.20.30 in 4.6s), 8,192-seed <code>rcore-sim --net</code> Swarm gauntlet (128 ASLR canaries, 292,997 faults in 563 ms), 54/54 Miri SB+TB runs, and 33/33 QEMU x86_64/aarch64 checks.
+              <strong>0 steady-state page faults</strong>, cutting <code>tls_bench</code> cycles <strong>-13.0%</strong> / cache-misses <strong>-82.2%</strong>
+              and <code>http_bench</code> cycles <strong>-13.5%</strong> / instructions <strong>-15.3%</strong> / branch-misses <strong>-59.8%</strong>:
+              CPU-0 pinned release <code>lpm_v4_1k_lookup</code> <strong>18.7 ns</strong>,
+              <code>lpm_v6_1k_lookup</code> <strong>25.7 ns</strong> (<code>-58.8%</code> cache misses), <code>dns_cache_hit</code> <strong>20.2 ns</strong>,
+              <code>dns_zone_answer</code> <strong>150.3 ns</strong>, <code>tls_rec_aes256_gcm_16k_rt</code> <strong>5.30 GB/s</strong> (<code>+37.0%</code>),
+              <code>tls_rec_aes128_gcm_16k_rt</code> <strong>6.30 GB/s</strong> (<code>+42.2%</code>), <code>tls_hs_x25519mlkem768_ed25519</code> <strong>274 µs</strong>,
+              <code>h1_parse_req</code> <strong>10.9M req/s</strong>, <code>router_lookup</code> <strong>63.6M lookups/s</strong> (<code>2.2x</code>),
+              <code>ws_mask_4k</code> <strong>111.0 GB/s</strong>.
+              100% CI green: verified static ELFs, 5/5 crypto audit gates, 5/5 TLS/HTTPS interop gates (OpenSSL 3.5.9, Go 1.27.3 HTTP/2, Python 3.14.10, Valgrind <code>ctgrind</code> 0 errors), Nix-pinned parallel bidirectional <code>just verify-interop</code> (12 live server &amp; client checks across Node.js 24, Go 1.27, Python 3.14, OpenSSL 3.5, <code>curl</code>, and <code>dig</code>), IPv4/IPv6/Happy-Fallback <code>rcore-sim --net</code> Swarm gauntlet, Miri SB+TB runs, and 33/33 QEMU x86_64/aarch64 checks.
             </p>
           </div>
           <div>

@@ -14,8 +14,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use rcore_alloc::{Align, AllocError, Arena, Lease, Pool};
 use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_collections::{CapError, InlineVec};
-use rcore_io::{IoBuf, IoPool, ShutdownHow, StreamBuf, TcpConn, TcpListenerCap};
-use rcore_net::Uri;
+#[cfg(all(target_os = "linux", not(miri)))]
+use rcore_io::socket_peer_addr;
+use rcore_io::{IoBuf, IoPool, RawIoHandle, ShutdownHow, StreamBuf, TcpConn, TcpListenerCap};
+use rcore_net::{Authority, SocketAddr, Uri, normalize_path};
 use rcore_rand::{Rng, Seed};
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
@@ -146,11 +148,34 @@ impl ServerConfig {
 pub struct Request<'a> {
     pub version: Version,
     pub method: Method<'a>,
+    pub scheme: Option<&'a str>,
+    pub authority: Option<&'a str>,
     pub target: Uri<'a>,
     pub path: &'a str,
     pub query: Option<&'a str>,
     pub headers: &'a Headers<'a, DEFAULT_MAX_HEADERS>,
     pub body: &'a [u8],
+    pub(crate) peer_handle: RawIoHandle,
+}
+
+impl<'a> Request<'a> {
+    /// Returns the request authority (`:authority` on HTTP/2, or `Host` / target authority on HTTP/1.x).
+    #[must_use]
+    #[inline]
+    pub fn host(&self) -> Option<&'a str> {
+        self.authority.or_else(|| {
+            self.headers
+                .get_known(WellKnownHeader::Host)
+                .and_then(HeaderValue::as_str)
+        })
+    }
+
+    /// Queries the connected remote TCP [`SocketAddr`] on demand (`None` on virtual simulation sockets).
+    #[must_use]
+    #[inline]
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        handle_peer_addr(self.peer_handle)
+    }
 }
 
 /// Zero-heap response builder passed to application handlers.
@@ -314,6 +339,8 @@ pub struct ConnStats {
 struct PendingH2Req<'a> {
     stream_id: u32,
     method: H2Span,
+    scheme: H2Span,
+    authority: H2Span,
     path: H2Span,
     headers: InlineVec<H2StoredHeader, DEFAULT_MAX_HEADERS>,
     body_start: usize,
@@ -583,6 +610,8 @@ impl<'a> HttpServer<'a> {
                     let act = self.try_step_h1_head(
                         &stream,
                         &mut tx,
+                        false,
+                        conn.raw_handle(),
                         ctx.now(),
                         clock,
                         stats.requests_served,
@@ -628,8 +657,8 @@ impl<'a> HttpServer<'a> {
                     let Some(pool) = &self.h2_pool else {
                         break 'conn;
                     };
-                    let Some(mut session) = pool.acquire_one(H2Session::new(self.cfg.limits))
-                    else {
+                    let limits = self.cfg.limits;
+                    let Some(mut session) = pool.acquire_one_with(|| H2Session::new(limits)) else {
                         break 'conn;
                     };
                     stats.upgraded_to_h2 = true;
@@ -789,6 +818,8 @@ impl<'a> HttpServer<'a> {
                                 head_buf.as_slice(),
                                 body_buf.as_slice(),
                                 version,
+                                false,
+                                conn.raw_handle(),
                                 is_head_req,
                                 keep_alive,
                                 ctx.now(),
@@ -935,7 +966,7 @@ impl<'a> HttpServer<'a> {
             let _ = ctx.close_raw(conn.into_raw(), None).await;
             return stats;
         };
-        let Some(mut tls_lease) = tls_pool.acquire_one(TlsConn::new_client_unstarted()) else {
+        let Some(mut tls_lease) = tls_pool.acquire_one_with(TlsConn::new_client_unstarted) else {
             let _ = ctx.close_raw(conn.into_raw(), None).await;
             return stats;
         };
@@ -981,8 +1012,9 @@ impl<'a> HttpServer<'a> {
         let mut stream = StreamBuf::new(read_buf);
 
         if alpn_h2 {
+            let limits = self.cfg.limits;
             if let Some(pool) = &self.h2_pool
-                && let Some(mut session) = pool.acquire_one(H2Session::new(self.cfg.limits))
+                && let Some(mut session) = pool.acquire_one_with(|| H2Session::new(limits))
             {
                 stats.upgraded_to_h2 = true;
                 self.serve_tls_h2_loop(
@@ -1048,6 +1080,8 @@ impl<'a> HttpServer<'a> {
                     let act = self.try_step_h1_head(
                         stream,
                         tx,
+                        true,
+                        tls.tcp().raw_handle(),
                         ctx.now(),
                         clock,
                         stats.requests_served,
@@ -1215,6 +1249,8 @@ impl<'a> HttpServer<'a> {
                                 head_buf.as_slice(),
                                 body_buf.as_slice(),
                                 version,
+                                true,
+                                tls.tcp().raw_handle(),
                                 is_head_req,
                                 keep_alive,
                                 ctx.now(),
@@ -1285,8 +1321,16 @@ impl<'a> HttpServer<'a> {
         }
 
         loop {
-            let (has_out, conn_closed, more_pending_send) =
-                self.drain_h2_batch(stream, tx, ctx.now(), clock, session, stats, handler);
+            let (has_out, conn_closed, more_pending_send) = self.drain_h2_batch(
+                stream,
+                tx,
+                tls.tcp().raw_handle(),
+                ctx.now(),
+                clock,
+                session,
+                stats,
+                handler,
+            );
             if has_out {
                 let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
                 if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
@@ -1365,24 +1409,39 @@ impl<'a> HttpServer<'a> {
         subprotocol: Option<&str>,
         ws_limits: WsLimits,
     ) -> Result<(InlineStr<128>, WsStream<'t, 'a>), WsError> {
-        let read_buf = self.io_pool.acquire_one().ok_or(WsError::Transport(
-            crate::transport::TransportError::PoolExhausted,
-        ))?;
+        let Some(read_buf) = self.io_pool.acquire_one() else {
+            transport.shutdown_and_close(ctx, self.io_pool, None).await;
+            return Err(WsError::Transport(
+                crate::transport::TransportError::PoolExhausted,
+            ));
+        };
         let mut stream = StreamBuf::new(read_buf);
         let deadline = Deadline::after(ctx.now(), self.cfg.header_read_timeout);
 
         let (head_len, path, accept_key) = loop {
-            if !stream.is_empty()
-                && let Some(parsed) =
-                    parse_ws_upgrade_head_sync(stream.readable(), &self.cfg.limits)?
-            {
-                break parsed;
+            if !stream.is_empty() {
+                match parse_ws_upgrade_head_sync(stream.readable(), &self.cfg.limits) {
+                    Ok(Some(parsed)) => break parsed,
+                    Ok(None) => {}
+                    Err(e) => {
+                        transport.shutdown_and_close(ctx, self.io_pool, None).await;
+                        return Err(e);
+                    }
+                }
             }
-            let n = transport
+            match transport
                 .recv_into_stream(ctx, self.io_pool, &mut stream, deadline)
-                .await?;
-            if n == 0 {
-                return Err(WsError::InvalidHandshake);
+                .await
+            {
+                Ok(0) => {
+                    transport.shutdown_and_close(ctx, self.io_pool, None).await;
+                    return Err(WsError::InvalidHandshake);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    transport.shutdown_and_close(ctx, self.io_pool, None).await;
+                    return Err(e.into());
+                }
             }
         };
 
@@ -1404,10 +1463,13 @@ impl<'a> HttpServer<'a> {
 
     /// Synchronous HTTP/1.x head parser + fast-path zero-copy response encoder.
     /// Kept non-async so `Headers<64>` and `ResponseBuilder` are never captured in the `Future`.
+    #[allow(clippy::too_many_arguments)]
     fn try_step_h1_head<'s, C, F>(
         &'s self,
         stream: &StreamBuf<'a>,
         tx: &mut TxSlot<'a>,
+        is_tls: bool,
+        peer_handle: RawIoHandle,
         mono_now: Instant,
         clock: &C,
         requests_served: u64,
@@ -1424,25 +1486,31 @@ impl<'a> HttpServer<'a> {
             Ok(H1ParseStatus::H2PriorKnowledge) => Some(H1HeadAction::H2PriorKnowledge),
             Err(err) => Some(H1HeadAction::Error(err)),
             Ok(H1ParseStatus::Complete { head, head_len }) => {
-                // HTTP/1.1 `Upgrade: h2c` (RFC 9113 §3.2) for bodyless requests.
-                if head.h2c_upgrade
-                    && head.framing == BodyFraming::None
-                    && let Some(session) = self.try_prepare_h2c_upgrade(
-                        &req_headers,
-                        head.method,
-                        head.target,
-                        mono_now,
-                        clock,
-                        tx,
-                        handler,
-                    )
-                {
-                    return Some(H1HeadAction::UpgradeH2c { head_len, session });
+                if head.h2c_upgrade {
+                    if is_tls {
+                        return Some(H1HeadAction::Error(H1Error::InvalidH2cUpgrade));
+                    }
+                    if head.framing == BodyFraming::None
+                        && let Some(session) = self.try_prepare_h2c_upgrade(
+                            &req_headers,
+                            head.method,
+                            head.target,
+                            head.host,
+                            peer_handle,
+                            mono_now,
+                            clock,
+                            tx,
+                            handler,
+                        )
+                    {
+                        return Some(H1HeadAction::UpgradeH2c { head_len, session });
+                    }
                 }
 
                 let version = head.version;
                 let is_head_req = head.method == Method::Head;
                 let framing = head.framing;
+                let expect_continue = head.expect_continue && framing != BodyFraming::None;
                 let keep_alive = head.keep_alive
                     && (self.cfg.max_requests_per_conn == 0
                         || requests_served + 1 < u64::from(self.cfg.max_requests_per_conn));
@@ -1450,22 +1518,41 @@ impl<'a> HttpServer<'a> {
                 // Fast path: bodyless OR complete Content-Length body already resident in `stream`.
                 let inline_body_len = match framing {
                     BodyFraming::None => Some(0usize),
-                    BodyFraming::ContentLength(n) if !head.expect_continue => usize::try_from(n)
+                    BodyFraming::ContentLength(n) if !expect_continue => usize::try_from(n)
                         .ok()
                         .filter(|&bl| readable.len() >= head_len.saturating_add(bl)),
                     _ => None,
                 };
 
                 if let Some(body_len) = inline_body_len {
+                    let mut norm_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
+                    let Some(clean_path) =
+                        normalize_request_path(head.target.path(), &mut norm_raw)
+                    else {
+                        return Some(H1HeadAction::Error(H1Error::InvalidTarget));
+                    };
                     let body = readable.get(head_len..head_len + body_len).unwrap_or(&[]);
+                    let scheme = if is_tls {
+                        Some("https")
+                    } else {
+                        head.target.scheme().or(Some("http"))
+                    };
+                    let authority = head.host.map(|a| a.as_str()).or_else(|| {
+                        req_headers
+                            .get_known(WellKnownHeader::Host)
+                            .and_then(HeaderValue::as_str)
+                    });
                     let req = Request {
                         version,
                         method: head.method,
+                        scheme,
+                        authority,
                         target: head.target,
-                        path: head.target.path(),
+                        path: clean_path,
                         query: head.target.query(),
                         headers: &req_headers,
                         body,
+                        peer_handle,
                     };
                     let Ok(overflow) = self.encode_h1_response_direct(
                         version,
@@ -1481,7 +1568,7 @@ impl<'a> HttpServer<'a> {
                     };
                     return Some(H1HeadAction::SendDirect {
                         consume_len: head_len + body_len,
-                        expect_continue: head.expect_continue,
+                        expect_continue: false,
                         keep_alive,
                         overflow,
                     });
@@ -1493,7 +1580,7 @@ impl<'a> HttpServer<'a> {
                     is_head_req,
                     framing,
                     keep_alive,
-                    expect_continue: head.expect_continue,
+                    expect_continue,
                 })
             }
         }
@@ -1505,6 +1592,8 @@ impl<'a> HttpServer<'a> {
         headers: &Headers<'_, DEFAULT_MAX_HEADERS>,
         method: Method<'_>,
         target: Uri<'_>,
+        host: Option<Authority<'_>>,
+        peer_handle: RawIoHandle,
         mono_now: Instant,
         clock: &C,
         tx: &mut TxSlot<'a>,
@@ -1519,12 +1608,16 @@ impl<'a> HttpServer<'a> {
         let mut settings_buf = ByteBuf::from_uninit_slice(&mut settings_raw);
         let _ = decode_http2_settings_header(headers, &mut settings_buf).ok()?;
 
-        let mut session = h2_pool.acquire_one(H2Session::new(self.cfg.limits))?;
+        let limits = self.cfg.limits;
+        let mut session = h2_pool.acquire_one_with(|| H2Session::new(limits))?;
         session
             .conn
             .apply_upgrade_settings(settings_buf.as_bytes())
             .ok()?;
         session.conn.open_upgraded_stream_1().ok()?;
+
+        let mut norm_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
+        let clean_path = normalize_request_path(target.path(), &mut norm_raw)?;
 
         let tx_buf = tx.buf_mut()?;
         tx_buf.clear();
@@ -1532,14 +1625,22 @@ impl<'a> HttpServer<'a> {
         let date_hdr = self.cached_date(mono_now, clock);
         let mut scratch_guard = self.resp_scratch.borrow_mut();
         let mut resp_b = ResponseBuilder::new(&mut scratch_guard);
+        let authority = host.map(|a| a.as_str()).or_else(|| {
+            headers
+                .get_known(WellKnownHeader::Host)
+                .and_then(HeaderValue::as_str)
+        });
         let req = Request {
             version: Version::Http11,
             method,
+            scheme: target.scheme().or(Some("http")),
+            authority,
             target,
-            path: target.path(),
+            path: clean_path,
             query: target.query(),
             headers,
             body: &[],
+            peer_handle,
         };
         handler(&req, &mut resp_b);
 
@@ -1641,6 +1742,8 @@ impl<'a> HttpServer<'a> {
         raw_head: &[u8],
         body_slice: &[u8],
         version: Version,
+        is_tls: bool,
+        peer_handle: RawIoHandle,
         is_head_req: bool,
         keep_alive: bool,
         mono_now: Instant,
@@ -1658,14 +1761,29 @@ impl<'a> HttpServer<'a> {
         else {
             return Err(());
         };
+        let mut norm_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
+        let clean_path = normalize_request_path(head.target.path(), &mut norm_raw).ok_or(())?;
+        let scheme = if is_tls {
+            Some("https")
+        } else {
+            head.target.scheme().or(Some("http"))
+        };
+        let authority = head.host.map(|a| a.as_str()).or_else(|| {
+            req_headers
+                .get_known(WellKnownHeader::Host)
+                .and_then(HeaderValue::as_str)
+        });
         let req = Request {
             version,
             method: head.method,
+            scheme,
+            authority,
             target: head.target,
-            path: head.target.path(),
+            path: clean_path,
             query: head.target.query(),
             headers: &req_headers,
             body: body_slice,
+            peer_handle,
         };
         self.encode_h1_response_direct(
             version,
@@ -1742,8 +1860,16 @@ impl<'a> HttpServer<'a> {
         }
 
         loop {
-            let (has_out, conn_closed, more_pending_send) =
-                self.drain_h2_batch(stream, tx, ctx.now(), clock, session, stats, handler);
+            let (has_out, conn_closed, more_pending_send) = self.drain_h2_batch(
+                stream,
+                tx,
+                conn.raw_handle(),
+                ctx.now(),
+                clock,
+                session,
+                stats,
+                handler,
+            );
 
             if has_out {
                 let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
@@ -1780,6 +1906,7 @@ impl<'a> HttpServer<'a> {
         &self,
         stream: &mut StreamBuf<'a>,
         tx: &mut TxSlot<'a>,
+        peer_handle: RawIoHandle,
         mono_now: Instant,
         clock: &C,
         session: &mut H2Session<'a>,
@@ -1850,6 +1977,7 @@ impl<'a> HttpServer<'a> {
                                 if !self.dispatch_h2_pending(
                                     session,
                                     &done,
+                                    peer_handle,
                                     date_hdr.as_ref(),
                                     out_buf,
                                     handler,
@@ -1876,6 +2004,7 @@ impl<'a> HttpServer<'a> {
                                     let date_hdr = self.cached_date(mono_now, clock);
                                     if !self.dispatch_h2_last_request(
                                         session,
+                                        peer_handle,
                                         date_hdr.as_ref(),
                                         out_buf,
                                         handler,
@@ -1904,6 +2033,7 @@ impl<'a> HttpServer<'a> {
                                     if !self.dispatch_h2_pending(
                                         session,
                                         &done,
+                                        peer_handle,
                                         date_hdr.as_ref(),
                                         out_buf,
                                         handler,
@@ -1998,6 +2128,8 @@ impl<'a> HttpServer<'a> {
         let entry = PendingH2Req {
             stream_id,
             method: req_hdrs.method,
+            scheme: req_hdrs.scheme,
+            authority: req_hdrs.authority,
             path: req_hdrs.path,
             headers: req_hdrs.headers.clone(),
             body_start,
@@ -2009,6 +2141,7 @@ impl<'a> HttpServer<'a> {
     fn dispatch_h2_last_request<F>(
         &self,
         session: &mut H2Session<'a>,
+        peer_handle: RawIoHandle,
         date_hdr: Option<&[u8; 29]>,
         out_buf: &mut ByteBuf<'_>,
         handler: &mut F,
@@ -2028,9 +2161,12 @@ impl<'a> HttpServer<'a> {
                 req_hdrs.populate_headers(&mut hdrs);
                 run_h2_handler(
                     req_hdrs.method().as_bytes(),
+                    req_hdrs.scheme(),
+                    req_hdrs.authority(),
                     req_hdrs.path(),
                     &hdrs,
                     &[],
+                    peer_handle,
                     &mut resp_b,
                     handler,
                 )
@@ -2058,6 +2194,7 @@ impl<'a> HttpServer<'a> {
         &self,
         session: &mut H2Session<'a>,
         done: &PendingH2Req<'a>,
+        peer_handle: RawIoHandle,
         date_hdr: Option<&[u8; 29]>,
         out_buf: &mut ByteBuf<'_>,
         handler: &mut F,
@@ -2069,6 +2206,8 @@ impl<'a> HttpServer<'a> {
         let hdr_bytes = raw.get(..done.body_start).unwrap_or(&[]);
         let body = raw.get(done.body_start..).unwrap_or(&[]);
         let m_bytes = span_bytes(hdr_bytes, done.method);
+        let scheme_str = core::str::from_utf8(span_bytes(hdr_bytes, done.scheme)).unwrap_or("");
+        let auth_str = core::str::from_utf8(span_bytes(hdr_bytes, done.authority)).unwrap_or("");
         let Ok(path_str) = core::str::from_utf8(span_bytes(hdr_bytes, done.path)) else {
             let _ =
                 session
@@ -2093,8 +2232,17 @@ impl<'a> HttpServer<'a> {
 
         let mut scratch_guard = self.resp_scratch.borrow_mut();
         let mut resp_b = ResponseBuilder::new(&mut scratch_guard);
-        let Some(is_head) = run_h2_handler(m_bytes, path_str, &hdrs, body, &mut resp_b, handler)
-        else {
+        let Some(is_head) = run_h2_handler(
+            m_bytes,
+            scheme_str,
+            auth_str,
+            path_str,
+            &hdrs,
+            body,
+            peer_handle,
+            &mut resp_b,
+            handler,
+        ) else {
             let _ =
                 session
                     .conn
@@ -2227,11 +2375,48 @@ where
     }
 }
 
+#[inline]
+fn handle_peer_addr(handle: RawIoHandle) -> Option<SocketAddr> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        match handle {
+            RawIoHandle::OsFd(fd) => socket_peer_addr(fd).ok(),
+            _ => None,
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        let _ = handle;
+        None
+    }
+}
+
+#[inline]
+fn normalize_request_path<'p>(
+    raw_path: &'p str,
+    scratch: &'p mut [MaybeUninit<u8>; 2_048],
+) -> Option<&'p str> {
+    if raw_path == "*"
+        || !crate::router::has_unnormalized_dot_segment(
+            raw_path.strip_prefix('/').unwrap_or(raw_path),
+        )
+    {
+        return Some(raw_path);
+    }
+    let mut bb = ByteBuf::from_uninit_slice(scratch);
+    let _ = normalize_path(raw_path, &mut bb).ok()?;
+    core::str::from_utf8(bb.into_slice()).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_h2_handler<F>(
     method_bytes: &[u8],
+    scheme_str: &str,
+    authority_str: &str,
     path_str: &str,
     hdrs: &Headers<'_, DEFAULT_MAX_HEADERS>,
     body: &[u8],
+    peer_handle: RawIoHandle,
     resp_b: &mut ResponseBuilder<'_>,
     handler: &mut F,
 ) -> Option<bool>
@@ -2239,15 +2424,38 @@ where
     F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
 {
     let method = Method::parse(method_bytes).ok()?;
-    let (target, _) = Uri::parse_http_target(path_str).ok()?;
+    let (target, _) = if method == Method::Connect {
+        (
+            Uri::parse(authority_str).ok()?,
+            rcore_net::UriForm::Authority,
+        )
+    } else {
+        Uri::parse_http_target(path_str).ok()?
+    };
+    let mut norm_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
+    let clean_path = if method == Method::Connect {
+        ""
+    } else {
+        normalize_request_path(target.path(), &mut norm_raw)?
+    };
+    let scheme = (!scheme_str.is_empty()).then_some(scheme_str);
+    let authority = if authority_str.is_empty() {
+        hdrs.get_known(WellKnownHeader::Host)
+            .and_then(HeaderValue::as_str)
+    } else {
+        Some(authority_str)
+    };
     let req = Request {
         version: Version::Http2,
         method,
+        scheme,
+        authority,
         target,
-        path: target.path(),
+        path: clean_path,
         query: target.query(),
         headers: hdrs,
         body,
+        peer_handle,
     };
     handler(&req, resp_b);
     Some(method == Method::Head)
@@ -2404,7 +2612,7 @@ async fn read_h1_body<'a>(
             loop {
                 let step = out.write_with(|bb| dec.decode(stream.readable(), bb));
                 match step {
-                    Ok(ChunkStep::Done { consumed }) => {
+                    Ok(ChunkStep::Done { consumed, .. }) => {
                         stream.consume(consumed);
                         return Ok(());
                     }
@@ -2493,7 +2701,7 @@ async fn read_h1_body_tls<'a>(
             loop {
                 let step = out.write_with(|bb| dec.decode(stream.readable(), bb));
                 match step {
-                    Ok(ChunkStep::Done { consumed }) => {
+                    Ok(ChunkStep::Done { consumed, .. }) => {
                         stream.consume(consumed);
                         return Ok(());
                     }

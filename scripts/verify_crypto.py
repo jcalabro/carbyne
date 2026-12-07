@@ -87,6 +87,38 @@ def _rotr32(x: int, n: int) -> int:
     return ((x >> n) | ((x << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
 
 
+def _hchacha20_ref(key: bytes, nonce16: bytes) -> bytes:
+    st = [
+        0x61707865,
+        0x3320646E,
+        0x79622D32,
+        0x6B206574,
+        *struct.unpack("<8I", key),
+        *struct.unpack("<4I", nonce16),
+    ]
+
+    def qr(a: int, b: int, c: int, d: int) -> None:
+        st[a] = (st[a] + st[b]) & 0xFFFFFFFF
+        st[d] = _rotr32(st[d] ^ st[a], 16)
+        st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+        st[b] = _rotr32(st[b] ^ st[c], 20)
+        st[a] = (st[a] + st[b]) & 0xFFFFFFFF
+        st[d] = _rotr32(st[d] ^ st[a], 24)
+        st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+        st[b] = _rotr32(st[b] ^ st[c], 25)
+
+    for _ in range(10):
+        qr(0, 4, 8, 12)
+        qr(1, 5, 9, 13)
+        qr(2, 6, 10, 14)
+        qr(3, 7, 11, 15)
+        qr(0, 5, 10, 15)
+        qr(1, 6, 11, 12)
+        qr(2, 7, 8, 13)
+        qr(3, 4, 9, 14)
+    return struct.pack("<8I", st[0], st[1], st[2], st[3], st[12], st[13], st[14], st[15])
+
+
 def _b3_g(s: list[int], idx: tuple[int, int, int, int], m: tuple[int, int]) -> None:
     a, b, c, d = idx
     mx, my = m
@@ -397,6 +429,9 @@ int main(void) {
             write_reply(0, out_buf, 8 + sl + gl);
         } else if (op == 19) {
             uint8_t mode = in_buf[0];
+            uint8_t pad = mode & 0x0F;
+            uint8_t hid = (mode >> 4) & 0x0F;
+            const EVP_MD *md = (hid == 1) ? EVP_sha384() : (hid == 2 ? EVP_sha512() : EVP_sha256());
             off = 1;
             uint32_t bits = read_u32(in_buf, &off);
             const uint8_t *msg = in_buf + off; size_t mlen = len - off;
@@ -410,8 +445,8 @@ int main(void) {
             int spki_len = i2d_PUBKEY(pkey, &sp);
             EVP_MD_CTX *mctx = EVP_MD_CTX_new();
             EVP_PKEY_CTX *sctx = NULL;
-            if (EVP_DigestSignInit(mctx, &sctx, EVP_sha256(), NULL, pkey) != 1) die("rsa init");
-            if (mode == 1) {
+            if (EVP_DigestSignInit(mctx, &sctx, md, NULL, pkey) != 1) die("rsa init");
+            if (pad == 1) {
                 EVP_PKEY_CTX_set_rsa_padding(sctx, RSA_PKCS1_PSS_PADDING);
                 EVP_PKEY_CTX_set_rsa_pss_saltlen(sctx, RSA_PSS_SALTLEN_DIGEST);
             }
@@ -938,8 +973,24 @@ def _diff_openssl_classical(rcore: OracleClient, ossl: OracleClient, rng: random
         _expect(rcore.call(13, req) == ossl.call(13, req), "ChaCha20-Poly1305 mismatch")
         cases += 1
 
+    for length in (0, 1, 15, 16, 63, 64, 65, 128, 256, 512, 1025):
+        key = rng.randbytes(32)
+        nonce24 = rng.randbytes(24)
+        aad = rng.randbytes(rng.choice([0, 1, 16, 41]))
+        pt = rng.randbytes(length)
+        st, r_xout = rcore.call(29, key + nonce24 + struct.pack("<I", len(aad)) + aad + pt)
+        _expect(st == 0, "rcore XChaCha20-Poly1305 failed")
+        ref_subkey = _hchacha20_ref(key, nonce24[:16])
+        _expect(r_xout[:32] == ref_subkey, "HChaCha20 subkey mismatch vs spec")
+        subnonce = b"\x00\x00\x00\x00" + nonce24[16:24]
+        st_o, o_ct_tag = ossl.call(
+            13, ref_subkey + subnonce + struct.pack("<I", len(aad)) + aad + pt
+        )
+        _expect(st_o == 0 and r_xout[32:] == o_ct_tag, "XChaCha20-Poly1305 mismatch vs OpenSSL")
+        cases += 1
+
     for iv_len in (1, 8, 12, 16, 60):
-        for length in (0, 1, 15, 16, 17, 63, 64, 128, 256, 1025):
+        for length in (0, 1, 15, 16, 17, 63, 64, 128, 255, 256, 257, 511, 512, 513, 1025):
             iv = rng.randbytes(iv_len)
             aad = rng.randbytes(rng.choice([0, 1, 16, 33]))
             pt = rng.randbytes(length)
@@ -994,24 +1045,26 @@ def _diff_openssl_ecdsa_rsa(rcore: OracleClient, ossl: OracleClient, rng: random
         cases += 2
 
     for bits in (2048, 3072):
-        for mode in (0, 1):
-            msg = rng.randbytes(rng.randint(0, 256))
-            st, resp = ossl.call(19, bytes([mode]) + struct.pack("<I", bits) + msg)
-            _expect(st == 0, "openssl rsa sign failed")
-            (spki_len,) = struct.unpack("<I", resp[:4])
-            spki = resp[4 : 4 + spki_len]
-            (sig_len,) = struct.unpack("<I", resp[4 + spki_len : 8 + spki_len])
-            sig = resp[8 + spki_len : 8 + spki_len + sig_len]
-            ver = (
-                bytes([mode])
-                + struct.pack("<I", spki_len)
-                + spki
-                + struct.pack("<I", sig_len)
-                + sig
-                + msg
-            )
-            _expect(rcore.call(19, ver) == (0, b""), f"RSA-{bits} mode={mode} verify failed")
-            cases += 1
+        for hid in (0, 1, 2):
+            for pad in (0, 1):
+                mode = (hid << 4) | pad
+                msg = rng.randbytes(rng.randint(0, 256))
+                st, resp = ossl.call(19, bytes([mode]) + struct.pack("<I", bits) + msg)
+                _expect(st == 0, "openssl rsa sign failed")
+                (spki_len,) = struct.unpack("<I", resp[:4])
+                spki = resp[4 : 4 + spki_len]
+                (sig_len,) = struct.unpack("<I", resp[4 + spki_len : 8 + spki_len])
+                sig = resp[8 + spki_len : 8 + spki_len + sig_len]
+                ver = (
+                    bytes([mode])
+                    + struct.pack("<I", spki_len)
+                    + spki
+                    + struct.pack("<I", sig_len)
+                    + sig
+                    + msg
+                )
+                _expect(rcore.call(19, ver) == (0, b""), f"RSA-{bits} mode={mode:#x} verify failed")
+                cases += 1
     return cases
 
 
@@ -1358,19 +1411,20 @@ def _gate4_dudect_and_asm(oracle_bin: Path) -> None:
     max_attempts = 2
     for attempt in range(1, max_attempts + 1):
         dudect = subprocess.run(
-            [str(oracle_bin), "--dudect"], capture_output=True, text=True, check=True
+            [str(oracle_bin), "--dudect"], capture_output=True, text=True, check=False
         )
         warn_lines: list[str] = []
         for line in dudect.stdout.splitlines():
             print(f"  {line}")
             if line.startswith("dudect ") and "WARN" in line:
                 warn_lines.append(line)
-        if not warn_lines:
+        if dudect.returncode == 0 and not warn_lines:
             break
+        reason = warn_lines[0] if warn_lines else f"exit={dudect.returncode}"
         if attempt < max_attempts:
-            print(f"  RETRY: transient Dudect timing jitter ({warn_lines[0]}); re-measuring...")
+            print(f"  RETRY: transient Dudect timing jitter ({reason}); re-measuring...")
         else:
-            raise ScriptError(f"Dudect timing threshold exceeded: {warn_lines[0]}")
+            raise ScriptError(f"Dudect timing threshold exceeded: {reason}")
 
     objdump = _resolve_llvm_objdump()
 
@@ -1396,8 +1450,14 @@ def _gate4_dudect_and_asm(oracle_bin: Path) -> None:
     print("  PASS: llvm-objdump verified branchless subtle ops (zero secret/overflow branches)")
 
     div_re = re.compile(r"\b(div|idiv)[blqw]?\b")
-    for sym in ("rcore_crypto::mlkem::Poly", "rcore_crypto::mldsa::Poly"):
+    for sym in (
+        "rcore_audit_mlkem_poly",
+        "__audit_mlkem_poly_ops",
+        "rcore_audit_mldsa_poly",
+        "__audit_mldsa_poly_ops",
+    ):
         insns = _disassemble_symbol(objdump, oracle_bin, sym)
+        _expect(bool(insns), f"Poly division-audit symbol missing from binary: {sym}")
         bad_div = [ln for ln in insns if div_re.search(ln.split("\t")[-1])]
         _expect(not bad_div, f"division instruction found in {sym}:\n" + "\n".join(bad_div))
     print(
@@ -1410,16 +1470,26 @@ def _gate5_zeroize(oracle_bin: Path) -> None:
     res = subprocess.run([str(oracle_bin), "--zeroize"], capture_output=True, text=True, check=True)
     _expect("zeroize ok" in res.stdout, f"zeroize check failed: {res.stdout}")
     objdump = _resolve_llvm_objdump()
-    insns = _disassemble_symbol(objdump, oracle_bin, "rcore_audit_zeroize_64")
-    _expect(bool(insns), "rcore_audit_zeroize_64 not found in binary")
-    stores = [
-        ln
-        for ln in insns
-        if "stos" in ln
-        or ("mov" in ln and ("$0x0" in ln or "xmm" in ln or "ymm" in ln or "zmm" in ln))
-    ]
-    _expect(bool(stores), "zeroize_bytes stores appear eliminated by DSE:\n" + "\n".join(insns))
-    print(f"  PASS: volatile zeroize ok + {len(stores)} preserved store instructions verified")
+    total_stores = 0
+    for sym in ("rcore_audit_zeroize_64", "rcore_audit_secret_drop_32"):
+        insns = _disassemble_symbol(objdump, oracle_bin, sym)
+        _expect(bool(insns), f"{sym} not found in binary")
+        stores = [
+            ln
+            for ln in insns
+            if "stos" in ln
+            or "zeroize_bytes" in ln
+            or ("mov" in ln and ("$0x0" in ln or "xmm" in ln or "ymm" in ln or "zmm" in ln))
+        ]
+        _expect(
+            bool(stores),
+            f"{sym} zeroization stores appear eliminated by DSE:\n" + "\n".join(insns),
+        )
+        total_stores += len(stores)
+    print(
+        f"  PASS: volatile zeroize + SecretBytes::drop verified "
+        f"({total_stores} preserved store/call ops)"
+    )
 
 
 def main() -> int:

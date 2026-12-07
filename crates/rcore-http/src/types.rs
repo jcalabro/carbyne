@@ -339,6 +339,22 @@ impl From<CapError> for HeaderError {
     }
 }
 
+impl fmt::Display for HeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::InvalidMethod => "invalid HTTP method token",
+            Self::InvalidName => "invalid HTTP header name",
+            Self::InvalidValue => "invalid HTTP header value",
+            Self::UppercaseInHttp2 => "uppercase header name forbidden in HTTP/2",
+            Self::ServerManaged => "header is managed by the HTTP transport",
+            Self::Capacity => "header table capacity exceeded",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for HeaderError {}
+
 #[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
 const TCHAR_LUT: [u8; 256] = {
     let mut lut = [0u8; 256];
@@ -417,6 +433,169 @@ pub const fn is_tchar(b: u8) -> bool {
 #[allow(clippy::indexing_slicing)]
 pub const fn is_field_value_byte(b: u8) -> bool {
     FIELD_VAL_BAD_LUT[b as usize] == 0
+}
+
+#[inline]
+const fn ci_mask_byte(b: u8) -> u8 {
+    if b.is_ascii_lowercase() { 0x20 } else { 0x00 }
+}
+
+#[allow(clippy::indexing_slicing)]
+const fn pack4(pat: &[u8], off: usize) -> (u64, u64) {
+    let m = u32::from_le_bytes([
+        ci_mask_byte(pat[off]),
+        ci_mask_byte(pat[off + 1]),
+        ci_mask_byte(pat[off + 2]),
+        ci_mask_byte(pat[off + 3]),
+    ]) as u64;
+    let w = u32::from_le_bytes([pat[off], pat[off + 1], pat[off + 2], pat[off + 3]]) as u64;
+    (m, w)
+}
+
+#[allow(clippy::indexing_slicing)]
+const fn pack8(pat: &[u8], off: usize) -> (u64, u64) {
+    let m = u64::from_le_bytes([
+        ci_mask_byte(pat[off]),
+        ci_mask_byte(pat[off + 1]),
+        ci_mask_byte(pat[off + 2]),
+        ci_mask_byte(pat[off + 3]),
+        ci_mask_byte(pat[off + 4]),
+        ci_mask_byte(pat[off + 5]),
+        ci_mask_byte(pat[off + 6]),
+        ci_mask_byte(pat[off + 7]),
+    ]);
+    let w = u64::from_le_bytes([
+        pat[off],
+        pat[off + 1],
+        pat[off + 2],
+        pat[off + 3],
+        pat[off + 4],
+        pat[off + 5],
+        pat[off + 6],
+        pat[off + 7],
+    ]);
+    (m, w)
+}
+
+struct CiPat<const N: usize> {
+    m0: u64,
+    w0: u64,
+    m1: u64,
+    w1: u64,
+    m2: u64,
+    w2: u64,
+}
+
+impl<const N: usize> CiPat<N> {
+    #[allow(clippy::indexing_slicing)]
+    const fn new(pat: &[u8; N]) -> Self {
+        if N == 2 {
+            let m0 = u16::from_le_bytes([ci_mask_byte(pat[0]), ci_mask_byte(pat[1])]) as u64;
+            let w0 = u16::from_le_bytes([pat[0], pat[1]]) as u64;
+            Self {
+                m0,
+                w0,
+                m1: 0,
+                w1: 0,
+                m2: 0,
+                w2: 0,
+            }
+        } else if N >= 4 && N <= 7 {
+            let (m0, w0) = pack4(pat, 0);
+            let (m1, w1) = pack4(pat, N - 4);
+            Self {
+                m0,
+                w0,
+                m1,
+                w1,
+                m2: 0,
+                w2: 0,
+            }
+        } else if N >= 8 && N <= 16 {
+            let (m0, w0) = pack8(pat, 0);
+            let (m1, w1) = pack8(pat, N - 8);
+            Self {
+                m0,
+                w0,
+                m1,
+                w1,
+                m2: 0,
+                w2: 0,
+            }
+        } else {
+            let (m0, w0) = pack8(pat, 0);
+            let (m1, w1) = pack8(pat, 8);
+            let (m2, w2) = pack8(pat, N - 8);
+            Self {
+                m0,
+                w0,
+                m1,
+                w1,
+                m2,
+                w2,
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
+    const fn matches(&self, raw: &[u8]) -> bool {
+        if raw.len() != N {
+            return false;
+        }
+        if N == 2 {
+            let g0 = u16::from_le_bytes([raw[0], raw[1]]);
+            (g0 | (self.m0 as u16)) == (self.w0 as u16)
+        } else if N == 4 {
+            let g0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            (g0 | (self.m0 as u32)) == (self.w0 as u32)
+        } else if N >= 5 && N <= 7 {
+            let g0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let g1 = u32::from_le_bytes([raw[N - 4], raw[N - 3], raw[N - 2], raw[N - 1]]);
+            ((g0 | (self.m0 as u32)) == (self.w0 as u32))
+                && ((g1 | (self.m1 as u32)) == (self.w1 as u32))
+        } else if N == 8 {
+            let g0 = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            (g0 | self.m0) == self.w0
+        } else if N >= 9 && N <= 16 {
+            let g0 = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            let g1 = u64::from_le_bytes([
+                raw[N - 8],
+                raw[N - 7],
+                raw[N - 6],
+                raw[N - 5],
+                raw[N - 4],
+                raw[N - 3],
+                raw[N - 2],
+                raw[N - 1],
+            ]);
+            ((g0 | self.m0) == self.w0) && ((g1 | self.m1) == self.w1)
+        } else {
+            let g0 = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            let g1 = u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]);
+            let g2 = u64::from_le_bytes([
+                raw[N - 8],
+                raw[N - 7],
+                raw[N - 6],
+                raw[N - 5],
+                raw[N - 4],
+                raw[N - 3],
+                raw[N - 2],
+                raw[N - 1],
+            ]);
+            ((g0 | self.m0) == self.w0)
+                && ((g1 | self.m1) == self.w1)
+                && ((g2 | self.m2) == self.w2)
+        }
+    }
 }
 
 /// Fast enum tag for the most common HTTP headers (`O(1)` comparison without string scans).
@@ -504,7 +683,7 @@ impl WellKnownHeader {
         }
     }
 
-    /// Matches a header name case-insensitively in `O(1)` `(len, first_byte)` dispatch.
+    /// Matches a header name case-insensitively in `O(1)` `(len, first_byte)` SWAR word dispatch.
     #[must_use]
     #[inline]
     pub const fn from_bytes_ignore_case(raw: &[u8]) -> Option<Self> {
@@ -512,63 +691,79 @@ impl WellKnownHeader {
             return None;
         };
         match (raw.len(), first | 0x20) {
-            (2, b't') if raw.eq_ignore_ascii_case(b"te") => Some(Self::Te),
-            (4, b'h') if raw.eq_ignore_ascii_case(b"host") => Some(Self::Host),
-            (4, b'd') if raw.eq_ignore_ascii_case(b"date") => Some(Self::Date),
-            (4, b'e') if raw.eq_ignore_ascii_case(b"etag") => Some(Self::ETag),
-            (4, b'v') if raw.eq_ignore_ascii_case(b"vary") => Some(Self::Vary),
-            (5, b'r') if raw.eq_ignore_ascii_case(b"range") => Some(Self::Range),
-            (5, b'a') if raw.eq_ignore_ascii_case(b"allow") => Some(Self::Allow),
-            (6, b'a') if raw.eq_ignore_ascii_case(b"accept") => Some(Self::Accept),
-            (6, b'c') if raw.eq_ignore_ascii_case(b"cookie") => Some(Self::Cookie),
-            (6, b'e') if raw.eq_ignore_ascii_case(b"expect") => Some(Self::Expect),
-            (6, b's') if raw.eq_ignore_ascii_case(b"server") => Some(Self::Server),
-            (6, b'o') if raw.eq_ignore_ascii_case(b"origin") => Some(Self::Origin),
-            (7, b'u') if raw.eq_ignore_ascii_case(b"upgrade") => Some(Self::Upgrade),
-            (7, b't') if raw.eq_ignore_ascii_case(b"trailer") => Some(Self::Trailer),
+            (2, b't') if const { CiPat::new(b"te") }.matches(raw) => Some(Self::Te),
+            (4, b'h') if const { CiPat::new(b"host") }.matches(raw) => Some(Self::Host),
+            (4, b'd') if const { CiPat::new(b"date") }.matches(raw) => Some(Self::Date),
+            (4, b'e') if const { CiPat::new(b"etag") }.matches(raw) => Some(Self::ETag),
+            (4, b'v') if const { CiPat::new(b"vary") }.matches(raw) => Some(Self::Vary),
+            (5, b'r') if const { CiPat::new(b"range") }.matches(raw) => Some(Self::Range),
+            (5, b'a') if const { CiPat::new(b"allow") }.matches(raw) => Some(Self::Allow),
+            (6, b'a') if const { CiPat::new(b"accept") }.matches(raw) => Some(Self::Accept),
+            (6, b'c') if const { CiPat::new(b"cookie") }.matches(raw) => Some(Self::Cookie),
+            (6, b'e') if const { CiPat::new(b"expect") }.matches(raw) => Some(Self::Expect),
+            (6, b's') if const { CiPat::new(b"server") }.matches(raw) => Some(Self::Server),
+            (6, b'o') if const { CiPat::new(b"origin") }.matches(raw) => Some(Self::Origin),
+            (7, b'u') if const { CiPat::new(b"upgrade") }.matches(raw) => Some(Self::Upgrade),
+            (7, b't') if const { CiPat::new(b"trailer") }.matches(raw) => Some(Self::Trailer),
             (8, b'i') => {
-                if raw.eq_ignore_ascii_case(b"if-match") {
+                if const { CiPat::new(b"if-match") }.matches(raw) {
                     Some(Self::IfMatch)
-                } else if raw.eq_ignore_ascii_case(b"if-range") {
+                } else if const { CiPat::new(b"if-range") }.matches(raw) {
                     Some(Self::IfRange)
                 } else {
                     None
                 }
             }
-            (8, b'l') if raw.eq_ignore_ascii_case(b"location") => Some(Self::Location),
-            (10, b'c') if raw.eq_ignore_ascii_case(b"connection") => Some(Self::Connection),
-            (10, b's') if raw.eq_ignore_ascii_case(b"set-cookie") => Some(Self::SetCookie),
-            (10, b'u') if raw.eq_ignore_ascii_case(b"user-agent") => Some(Self::UserAgent),
-            (10, b'k') if raw.eq_ignore_ascii_case(b"keep-alive") => Some(Self::KeepAlive),
-            (11, b'r') if raw.eq_ignore_ascii_case(b"retry-after") => Some(Self::RetryAfter),
-            (12, b'c') if raw.eq_ignore_ascii_case(b"content-type") => Some(Self::ContentType),
-            (13, b'i') if raw.eq_ignore_ascii_case(b"if-none-match") => Some(Self::IfNoneMatch),
-            (13, b'l') if raw.eq_ignore_ascii_case(b"last-modified") => Some(Self::LastModified),
-            (13, b'a') if raw.eq_ignore_ascii_case(b"authorization") => Some(Self::Authorization),
+            (8, b'l') if const { CiPat::new(b"location") }.matches(raw) => Some(Self::Location),
+            (10, b'c') if const { CiPat::new(b"connection") }.matches(raw) => {
+                Some(Self::Connection)
+            }
+            (10, b's') if const { CiPat::new(b"set-cookie") }.matches(raw) => Some(Self::SetCookie),
+            (10, b'u') if const { CiPat::new(b"user-agent") }.matches(raw) => Some(Self::UserAgent),
+            (10, b'k') if const { CiPat::new(b"keep-alive") }.matches(raw) => Some(Self::KeepAlive),
+            (11, b'r') if const { CiPat::new(b"retry-after") }.matches(raw) => {
+                Some(Self::RetryAfter)
+            }
+            (12, b'c') if const { CiPat::new(b"content-type") }.matches(raw) => {
+                Some(Self::ContentType)
+            }
+            (13, b'i') if const { CiPat::new(b"if-none-match") }.matches(raw) => {
+                Some(Self::IfNoneMatch)
+            }
+            (13, b'l') if const { CiPat::new(b"last-modified") }.matches(raw) => {
+                Some(Self::LastModified)
+            }
+            (13, b'a') if const { CiPat::new(b"authorization") }.matches(raw) => {
+                Some(Self::Authorization)
+            }
             (13, b'c') => {
-                if raw.eq_ignore_ascii_case(b"cache-control") {
+                if const { CiPat::new(b"cache-control") }.matches(raw) {
                     Some(Self::CacheControl)
-                } else if raw.eq_ignore_ascii_case(b"content-range") {
+                } else if const { CiPat::new(b"content-range") }.matches(raw) {
                     Some(Self::ContentRange)
                 } else {
                     None
                 }
             }
-            (14, b'c') if raw.eq_ignore_ascii_case(b"content-length") => Some(Self::ContentLength),
-            (14, b'h') if raw.eq_ignore_ascii_case(b"http2-settings") => Some(Self::Http2Settings),
-            (15, b'a') if raw.eq_ignore_ascii_case(b"accept-encoding") => {
+            (14, b'c') if const { CiPat::new(b"content-length") }.matches(raw) => {
+                Some(Self::ContentLength)
+            }
+            (14, b'h') if const { CiPat::new(b"http2-settings") }.matches(raw) => {
+                Some(Self::Http2Settings)
+            }
+            (15, b'a') if const { CiPat::new(b"accept-encoding") }.matches(raw) => {
                 Some(Self::AcceptEncoding)
             }
-            (16, b'p') if raw.eq_ignore_ascii_case(b"proxy-connection") => {
+            (16, b'p') if const { CiPat::new(b"proxy-connection") }.matches(raw) => {
                 Some(Self::ProxyConnection)
             }
-            (17, b't') if raw.eq_ignore_ascii_case(b"transfer-encoding") => {
+            (17, b't') if const { CiPat::new(b"transfer-encoding") }.matches(raw) => {
                 Some(Self::TransferEncoding)
             }
-            (17, b'i') if raw.eq_ignore_ascii_case(b"if-modified-since") => {
+            (17, b'i') if const { CiPat::new(b"if-modified-since") }.matches(raw) => {
                 Some(Self::IfModifiedSince)
             }
-            (19, b'i') if raw.eq_ignore_ascii_case(b"if-unmodified-since") => {
+            (19, b'i') if const { CiPat::new(b"if-unmodified-since") }.matches(raw) => {
                 Some(Self::IfUnmodifiedSince)
             }
             _ => None,
@@ -905,14 +1100,39 @@ impl<'a, const N: usize> Headers<'a, N> {
             .map_err(HeaderError::from)
     }
 
-    /// Replaces the first occurrence of `name` with `value`, or appends if absent.
+    /// Replaces `name` with `value` (removing any duplicate occurrences), or appends if absent.
     pub fn set_known(&mut self, name: WellKnownHeader, value: &'a str) -> Result<(), HeaderError> {
         let v = HeaderValue::from_str_checked(value)?;
-        for h in self.items.as_mut_slice() {
+        let mut first_idx = None;
+        for (i, h) in self.items.as_mut_slice().iter_mut().enumerate() {
             if h.name.as_known() == Some(name) {
                 h.value = v;
-                return Ok(());
+                first_idx = Some(i);
+                break;
             }
+        }
+        if let Some(idx) = first_idx {
+            let has_dup = self
+                .items
+                .as_slice()
+                .get(idx + 1..)
+                .is_some_and(|rest| rest.iter().any(|h| h.name.as_known() == Some(name)));
+            if has_dup {
+                let mut kept_first = false;
+                self.items.retain(|h| {
+                    if h.name.as_known() == Some(name) {
+                        if kept_first {
+                            false
+                        } else {
+                            kept_first = true;
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                });
+            }
+            return Ok(());
         }
         self.push(HeaderName::Known(name), v)
             .map_err(HeaderError::from)

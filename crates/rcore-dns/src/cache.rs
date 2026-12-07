@@ -6,7 +6,7 @@ use core::hash::{Hash, Hasher};
 use rcore_alloc::{AllocError, Arena};
 use rcore_collections::{InlineVec, LruCache};
 use rcore_hash::SipBuildHasher13;
-use rcore_net::{DnsName, DnsRecordType, IpAddr};
+use rcore_net::{DnsName, DnsRecordType, IpAddr, MAX_DNS_TEXT_NAME_LEN};
 use rcore_time::{Duration, Instant};
 
 /// Maximum IP addresses cached per `(name, qtype)` entry.
@@ -32,7 +32,7 @@ impl DnsCacheKey {
 impl PartialEq for DnsCacheKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.qtype == other.qtype && self.name.as_str() == other.name.as_str()
+        self.qtype == other.qtype && self.name == other.name
     }
 }
 
@@ -43,16 +43,73 @@ impl Hash for DnsCacheKey {
     }
 }
 
+/// Returns non-zero if any lane in `x` is an ASCII uppercase byte (`'A'..='Z'`).
+#[inline]
+const fn swar_upper_mask_u64(x: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const GE_A: u64 = 0x3F3F_3F3F_3F3F_3F3F; // 0x80 - b'A'
+    const GE_Z1: u64 = 0x2525_2525_2525_2525; // 0x80 - (b'Z' + 1)
+    let no_hi = x & !HI;
+    let ascii_7bit = !x & HI;
+    let ge_a = no_hi.wrapping_add(GE_A) & HI;
+    let lt_z1 = !(no_hi.wrapping_add(GE_Z1)) & HI;
+    ge_a & lt_z1 & ascii_7bit
+}
+
+#[inline]
+fn has_ascii_uppercase_fast(bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    let mut mask = 0u64;
+    while let Some(chunk) = bytes.get(off..).and_then(|s| s.first_chunk::<8>()) {
+        mask |= swar_upper_mask_u64(u64::from_ne_bytes(*chunk));
+        off += 8;
+    }
+    if mask != 0 {
+        return true;
+    }
+    if let Some(rem) = bytes.get(off..) {
+        for &b in rem {
+            if b.is_ascii_uppercase() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[inline]
 fn hash_dns_key_parts<H: Hasher>(name: &str, qtype: DnsRecordType, state: &mut H) {
     let bytes = name.as_bytes();
-    state.write_usize(bytes.len());
-    if bytes.iter().any(u8::is_ascii_uppercase) {
+    let len = bytes.len();
+    state.write_usize(len);
+
+    // Zero-copy fast path when already lowercase (99% of lookups: zero stack writes or stalls).
+    if !has_ascii_uppercase_fast(bytes) {
+        state.write(bytes);
+        state.write_u16(qtype.to_u16());
+        return;
+    }
+
+    if len <= MAX_DNS_TEXT_NAME_LEN {
+        let mut folded = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let mut bb = rcore_bytes::ByteBuf::from_uninit_slice(&mut folded);
+        let mut off = 0usize;
+        while let Some(chunk) = bytes.get(off..).and_then(|s| s.first_chunk::<8>()) {
+            let x = u64::from_ne_bytes(*chunk);
+            let low = (x | (swar_upper_mask_u64(x) >> 2)).to_ne_bytes();
+            let _ = bb.put_slice(&low);
+            off += 8;
+        }
+        if let Some(rem) = bytes.get(off..) {
+            for &b in rem {
+                let _ = bb.put_u8(b.to_ascii_lowercase());
+            }
+        }
+        state.write(bb.as_bytes());
+    } else {
         for &b in bytes {
             state.write_u8(b.to_ascii_lowercase());
         }
-    } else {
-        state.write(bytes);
     }
     state.write_u16(qtype.to_u16());
 }
@@ -221,6 +278,9 @@ impl<'a> DnsCache<'a> {
     }
 
     /// Inserts a positive or negative DNS entry with explicit monotonic time `now` and wire TTL seconds.
+    ///
+    /// Per RFC 1035 §3.2.1, RFC 2181 §8, and RFC 2308 §5, `ttl_secs == 0` is never cached (and
+    /// evicts any prior stale entry for `(name, qtype)`).
     pub fn put(
         &mut self,
         name: &DnsName,
@@ -230,6 +290,14 @@ impl<'a> DnsCache<'a> {
         now: Instant,
     ) {
         if self.lru.capacity() == 0 {
+            return;
+        }
+        if ttl_secs == 0 {
+            let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
+            let name_str = name.as_str();
+            let _ = self.lru.remove_by_hash(hash, |k| {
+                k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
+            });
             return;
         }
         let raw_ttl = Duration::from_secs_saturating(u64::from(ttl_secs));

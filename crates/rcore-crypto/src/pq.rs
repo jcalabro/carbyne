@@ -83,6 +83,13 @@ impl Zeroize for X25519MlKem768SharedSecret {
     }
 }
 
+impl crate::subtle::ConstantTimeEq for X25519MlKem768SharedSecret {
+    #[inline]
+    fn ct_eq(&self, other: &Self) -> crate::subtle::Choice {
+        crate::subtle::ct_eq_fixed(self.0.expose_secret(), other.0.expose_secret())
+    }
+}
+
 impl X25519MlKem768SharedSecret {
     pub const LEN: usize = 64;
 
@@ -526,8 +533,8 @@ impl Ed25519MlDsa65VerifyingKey {
         let (ed_digest, pq_digest) = hybrid_sig_transcripts(
             self.ed25519.as_bytes(),
             self.mldsa.transcript_hash(),
-            context,
             message,
+            context,
         )?;
         self.ed25519
             .verify_strict(&ed_digest, &sig.ed25519)
@@ -690,13 +697,13 @@ impl Ed25519MlDsa65SigningKey {
         let (ed_digest, pq_digest) = hybrid_sig_transcripts(
             self.ed_pk.as_bytes(),
             self.mldsa.verifying_key().transcript_hash(),
-            context,
             message,
+            context,
         )?;
         let ed_sig = self.ed25519.sign(&ed_digest);
         let dsa_sig = self
             .mldsa
-            .sign_in(scratch, rng, &pq_digest, HYBRID_SIG_DOMAIN)
+            .sign_in_with_context(scratch, rng, &pq_digest, HYBRID_SIG_DOMAIN)
             .map_err(HybridSigError::MlDsa)?;
         Ok(Ed25519MlDsa65Signature {
             ed25519: ed_sig,
@@ -723,13 +730,13 @@ impl Ed25519MlDsa65SigningKey {
         let (ed_digest, pq_digest) = hybrid_sig_transcripts(
             self.ed_pk.as_bytes(),
             self.mldsa.verifying_key().transcript_hash(),
-            context,
             message,
+            context,
         )?;
         let ed_sig = self.ed25519.sign(&ed_digest);
         let dsa_sig = self
             .mldsa
-            .sign_deterministic_in(scratch, &pq_digest, HYBRID_SIG_DOMAIN)
+            .sign_deterministic_in_with_context(scratch, &pq_digest, HYBRID_SIG_DOMAIN)
             .map_err(HybridSigError::MlDsa)?;
         Ok(Ed25519MlDsa65Signature {
             ed25519: ed_sig,
@@ -770,8 +777,8 @@ impl Ed25519MlDsa65 {
 fn hybrid_sig_transcripts(
     ed25519_pk: &[u8; 32],
     mldsa_tr: &[u8; 64],
-    context: &[u8],
     message: &[u8],
+    context: &[u8],
 ) -> Result<([u8; 64], [u8; 64]), HybridSigError> {
     if context.len() > 255 {
         return Err(HybridSigError::ContextTooLong);
@@ -822,6 +829,10 @@ pub mod recommended {
     pub use crate::blake3::Blake3 as Hash;
     /// Recommended AEAD for random nonces (256-bit key, 192-bit nonce): `XChaCha20-Poly1305`.
     pub use crate::chacha20poly1305::XChaCha20Poly1305 as AeadRandomNonce;
+    /// Recommended extract-and-expand Key Derivation Function: `HKDF-SHA256`.
+    pub use crate::hkdf::HkdfSha256 as Kdf;
+    /// Recommended Message Authentication Code: `HMAC-SHA256`.
+    pub use crate::hmac::HmacSha256 as Mac;
     /// Recommended Pure PQ Digital Signature (NIST Category 3): `ML-DSA-65`.
     pub use crate::mldsa::MlDsa65 as Signature;
     /// High-security CNSA 2.0 PQ Digital Signature (NIST Category 5): `ML-DSA-87`.

@@ -22,15 +22,13 @@ use rcore_net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use rcore_rand::{Rng, Seed};
 use rcore_sys::{ProcessArgs, invariant, invariant_eq, write_stdout_all};
 use rcore_time::UnixTimestamp;
-#[cfg(not(miri))]
-use rcore_tls::AlertDescription;
 use rcore_tls::{
-    ArenaTlsExt, CertBuilderParams, CipherPolicy, CipherSuite, ClientConfig, ContentType,
-    KeyExchangePolicy, KeySchedule, NamedGroup, RecordCipher, RecordError, ServerConfig,
-    ServerName, SignatureScheme, TlsConn, TlsError, TlsIdentity, TlsSigningKey, TrafficKeyMaterial,
-    TranscriptHash, TrustStore, VerifyPurpose, X509Error, build_cert_der,
-    compute_finished_verify_data, next_traffic_secret, parse_cert_der, parse_pem_block,
-    verify_cert_chain, verify_finished_data,
+    AlertDescription, AlertLevel, ArenaTlsExt, CertBuilderParams, CipherPolicy, CipherSuite,
+    ClientConfig, ContentType, KeyExchangePolicy, KeySchedule, NamedGroup, RecordCipher,
+    RecordError, ServerConfig, ServerName, SignatureScheme, TlsConn, TlsError, TlsIdentity,
+    TlsSigningKey, TrafficKeyMaterial, TranscriptHash, TrustStore, VerifyPurpose, X509Error,
+    build_cert_der, compute_finished_verify_data, next_traffic_secret, parse_cert_der,
+    parse_pem_block, verify_cert_chain, verify_finished_data,
 };
 
 rcore_sys::entry!(main);
@@ -270,6 +268,136 @@ fn build_cert_into(
     len
 }
 
+fn build_nc_root_into(
+    root_key: &TlsSigningKey,
+    is_excluded: bool,
+    constraint_dns: &str,
+    rng: &mut Rng,
+    dst: &mut [u8; 8192],
+) -> usize {
+    use rcore_crypto::asn1::{
+        tag, write_der_bit_string, write_der_oid, write_der_positive_integer, write_der_tlv,
+    };
+
+    let mut tbs_raw = [MaybeUninit::<u8>::uninit(); 2048];
+    let mut tbs = ByteBuf::from_uninit_slice(&mut tbs_raw);
+
+    // [0] EXPLICIT version = v3 (2)
+    let mut v_raw = [MaybeUninit::<u8>::uninit(); 8];
+    let mut v_buf = ByteBuf::from_uninit_slice(&mut v_raw);
+    write_der_positive_integer(&mut v_buf, &[2]).expect("ver");
+    write_der_tlv(&mut tbs, tag::context_constructed(0), v_buf.as_bytes()).expect("ver tlv");
+    write_der_positive_integer(&mut tbs, &[92]).expect("ser");
+
+    let mut alg_raw = [MaybeUninit::<u8>::uninit(); 32];
+    let mut alg_buf = ByteBuf::from_uninit_slice(&mut alg_raw);
+    write_der_oid(&mut alg_buf, root_key.oid()).expect("oid");
+    write_der_tlv(&mut tbs, tag::SEQUENCE, alg_buf.as_bytes()).expect("alg");
+
+    // issuer & subject Name: CN = "nc-root"
+    let mut atv_raw = [MaybeUninit::<u8>::uninit(); 64];
+    let mut atv = ByteBuf::from_uninit_slice(&mut atv_raw);
+    write_der_oid(&mut atv, &[0x55, 0x04, 0x03]).expect("cn oid");
+    write_der_tlv(&mut atv, tag::UTF8_STRING, b"nc-root").expect("cn");
+    let mut atv_seq_raw = [MaybeUninit::<u8>::uninit(); 72];
+    let mut atv_seq = ByteBuf::from_uninit_slice(&mut atv_seq_raw);
+    write_der_tlv(&mut atv_seq, tag::SEQUENCE, atv.as_bytes()).expect("atv seq");
+    let mut rdn_raw = [MaybeUninit::<u8>::uninit(); 80];
+    let mut rdn = ByteBuf::from_uninit_slice(&mut rdn_raw);
+    write_der_tlv(&mut rdn, tag::SET, atv_seq.as_bytes()).expect("rdn");
+    write_der_tlv(&mut tbs, tag::SEQUENCE, rdn.as_bytes()).expect("issuer");
+
+    let mut val_raw = [MaybeUninit::<u8>::uninit(); 48];
+    let mut val_buf = ByteBuf::from_uninit_slice(&mut val_raw);
+    write_der_tlv(&mut val_buf, tag::UTC_TIME, b"250101000000Z").expect("nb");
+    write_der_tlv(&mut val_buf, tag::UTC_TIME, b"260101000000Z").expect("na");
+    write_der_tlv(&mut tbs, tag::SEQUENCE, val_buf.as_bytes()).expect("val");
+
+    write_der_tlv(&mut tbs, tag::SEQUENCE, rdn.as_bytes()).expect("subject");
+    root_key.write_spki_der(&mut tbs).expect("spki");
+
+    // Extensions: BasicConstraints(CA:TRUE) + NameConstraints(critical)
+    let mut exts_raw = [MaybeUninit::<u8>::uninit(); 512];
+    let mut exts = ByteBuf::from_uninit_slice(&mut exts_raw);
+
+    // BasicConstraints
+    {
+        let mut bc_inner_raw = [MaybeUninit::<u8>::uninit(); 16];
+        let mut bc_inner = ByteBuf::from_uninit_slice(&mut bc_inner_raw);
+        write_der_tlv(&mut bc_inner, tag::BOOLEAN, &[0xFF]).expect("ca");
+        let mut bc_seq_raw = [MaybeUninit::<u8>::uninit(); 24];
+        let mut bc_seq = ByteBuf::from_uninit_slice(&mut bc_seq_raw);
+        write_der_tlv(&mut bc_seq, tag::SEQUENCE, bc_inner.as_bytes()).expect("bc seq");
+        let mut ext_raw = [MaybeUninit::<u8>::uninit(); 48];
+        let mut ext = ByteBuf::from_uninit_slice(&mut ext_raw);
+        write_der_oid(&mut ext, &[0x55, 0x1D, 0x13]).expect("bc oid");
+        write_der_tlv(&mut ext, tag::BOOLEAN, &[0xFF]).expect("crit");
+        write_der_tlv(&mut ext, tag::OCTET_STRING, bc_seq.as_bytes()).expect("bc val");
+        write_der_tlv(&mut exts, tag::SEQUENCE, ext.as_bytes()).expect("bc ext");
+    }
+
+    // NameConstraints
+    {
+        let mut gn_raw = [MaybeUninit::<u8>::uninit(); 96];
+        let mut gn = ByteBuf::from_uninit_slice(&mut gn_raw);
+        write_der_tlv(
+            &mut gn,
+            tag::context_primitive(2),
+            constraint_dns.as_bytes(),
+        )
+        .expect("dns");
+        let mut gs_raw = [MaybeUninit::<u8>::uninit(); 112];
+        let mut gs = ByteBuf::from_uninit_slice(&mut gs_raw);
+        write_der_tlv(&mut gs, tag::SEQUENCE, gn.as_bytes()).expect("gs");
+        let mut sub_raw = [MaybeUninit::<u8>::uninit(); 128];
+        let mut sub = ByteBuf::from_uninit_slice(&mut sub_raw);
+        let ctx_tag = if is_excluded {
+            tag::context_constructed(1)
+        } else {
+            tag::context_constructed(0)
+        };
+        write_der_tlv(&mut sub, ctx_tag, gs.as_bytes()).expect("sub");
+        let mut nc_seq_raw = [MaybeUninit::<u8>::uninit(); 144];
+        let mut nc_seq = ByteBuf::from_uninit_slice(&mut nc_seq_raw);
+        write_der_tlv(&mut nc_seq, tag::SEQUENCE, sub.as_bytes()).expect("nc seq");
+
+        let mut ext_raw = [MaybeUninit::<u8>::uninit(); 192];
+        let mut ext = ByteBuf::from_uninit_slice(&mut ext_raw);
+        write_der_oid(&mut ext, &[0x55, 0x1D, 0x1E]).expect("nc oid");
+        write_der_tlv(&mut ext, tag::BOOLEAN, &[0xFF]).expect("crit");
+        write_der_tlv(&mut ext, tag::OCTET_STRING, nc_seq.as_bytes()).expect("nc val");
+        write_der_tlv(&mut exts, tag::SEQUENCE, ext.as_bytes()).expect("nc ext");
+    }
+
+    let mut exts_seq_raw = [MaybeUninit::<u8>::uninit(); 528];
+    let mut exts_seq = ByteBuf::from_uninit_slice(&mut exts_seq_raw);
+    write_der_tlv(&mut exts_seq, tag::SEQUENCE, exts.as_bytes()).expect("exts seq");
+    write_der_tlv(&mut tbs, tag::context_constructed(3), exts_seq.as_bytes()).expect("exts");
+
+    let mut tbs_tlv_raw = [MaybeUninit::<u8>::uninit(); 2112];
+    let mut tbs_tlv = ByteBuf::from_uninit_slice(&mut tbs_tlv_raw);
+    write_der_tlv(&mut tbs_tlv, tag::SEQUENCE, tbs.as_bytes()).expect("tbs");
+
+    let mut sig_raw = [MaybeUninit::<u8>::uninit(); 128];
+    let mut sig_buf = ByteBuf::from_uninit_slice(&mut sig_raw);
+    let _ = root_key
+        .sign_into(rng, tbs_tlv.as_bytes(), &mut sig_buf)
+        .expect("sign");
+
+    let mut cert_body_raw = [MaybeUninit::<u8>::uninit(); 2560];
+    let mut cert_body = ByteBuf::from_uninit_slice(&mut cert_body_raw);
+    let _ = cert_body.put_slice(tbs_tlv.as_bytes()).expect("tbs");
+    write_der_tlv(&mut cert_body, tag::SEQUENCE, alg_buf.as_bytes()).expect("alg");
+    write_der_bit_string(&mut cert_body, 0, sig_buf.as_bytes()).expect("sig");
+
+    let mut out_raw = [MaybeUninit::<u8>::uninit(); 2600];
+    let mut out = ByteBuf::from_uninit_slice(&mut out_raw);
+    write_der_tlv(&mut out, tag::SEQUENCE, cert_body.as_bytes()).expect("cert");
+    let len = out.len();
+    dst[..len].copy_from_slice(out.as_bytes());
+    len
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_3tier_chain(
     root_key: &TlsSigningKey,
@@ -380,7 +508,7 @@ fn drive_sans_io_handshake(
             let mut off = 0;
             while off < n {
                 let c = cli
-                    .feed_client(&tmp[off..n], ccfg, sni, now, rng)
+                    .feed_client(&tmp[off..n], ccfg, now, rng)
                     .map_err(|e| (true, e))?;
                 if c == 0 {
                     break;
@@ -843,8 +971,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &[chain.leaf(), chain.inter()],
             &trust,
             now_ts(),
-            VerifyPurpose::ServerAuth,
-            Some(&ServerName::parse("a.example.com").expect("sn")),
+            VerifyPurpose::ServerAuth(&ServerName::parse("a.example.com").expect("sn")),
         )
         .is_ok()
     );
@@ -853,8 +980,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &[chain.leaf(), chain.inter()],
             &trust,
             now_ts(),
-            VerifyPurpose::ServerAuth,
-            Some(&ServerName::parse("10.0.0.1").expect("ip")),
+            VerifyPurpose::ServerAuth(&ServerName::parse("10.0.0.1").expect("ip")),
         )
         .is_ok()
     );
@@ -874,8 +1000,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
                 &[chain.leaf(), chain.inter()],
                 &trust,
                 now_ts(),
-                VerifyPurpose::ServerAuth,
-                Some(&sn),
+                VerifyPurpose::ServerAuth(&sn),
             )
             .err(),
             Some(X509Error::HostnameMismatch)
@@ -889,8 +1014,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &[chain.leaf(), chain.inter()],
             &trust,
             UnixTimestamp::from_secs(NOT_AFTER + 1),
-            VerifyPurpose::ServerAuth,
-            Some(&sn_ok),
+            VerifyPurpose::ServerAuth(&sn_ok),
         )
         .err(),
         Some(X509Error::Expired)
@@ -900,8 +1024,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &[chain.leaf(), chain.inter()],
             &trust,
             UnixTimestamp::from_secs(NOT_BEFORE - 1),
-            VerifyPurpose::ServerAuth,
-            Some(&sn_ok),
+            VerifyPurpose::ServerAuth(&sn_ok),
         )
         .err(),
         Some(X509Error::NotYetValid)
@@ -914,7 +1037,6 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &trust,
             now_ts(),
             VerifyPurpose::ClientAuth,
-            None,
         )
         .err(),
         Some(X509Error::InvalidExtendedKeyUsage)
@@ -929,8 +1051,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &[&tampered_leaf[..chain.leaf_len], chain.inter()],
             &trust,
             now_ts(),
-            VerifyPurpose::ServerAuth,
-            Some(&sn_ok),
+            VerifyPurpose::ServerAuth(&sn_ok),
         )
         .is_err()
     );
@@ -963,8 +1084,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &[chain.leaf(), chain.inter()],
             &rogue_trust,
             now_ts(),
-            VerifyPurpose::ServerAuth,
-            Some(&sn_ok),
+            VerifyPurpose::ServerAuth(&sn_ok),
         )
         .err(),
         Some(X509Error::UnknownIssuer)
@@ -996,8 +1116,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &[chain.leaf(), &non_ca_inter[..nca_len]],
             &trust,
             now_ts(),
-            VerifyPurpose::ServerAuth,
-            Some(&sn_ok),
+            VerifyPurpose::ServerAuth(&sn_ok),
         )
         .err(),
         Some(X509Error::NotACa)
@@ -1031,12 +1150,111 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &[chain.leaf(), chain.inter()],
             &pl0_trust,
             now_ts(),
-            VerifyPurpose::ServerAuth,
-            Some(&sn_ok),
+            VerifyPurpose::ServerAuth(&sn_ok),
         )
         .err(),
         Some(X509Error::PathLenExceeded)
     );
+
+    // 4h2. Same-Subject-DN CA key rollover backtracking + TlsIdentity key-cert validation + ServerName checks!
+    {
+        // Mismatched signing key for leaf cert MUST fail TlsIdentity::new!
+        invariant_eq!(
+            TlsIdentity::new(&[chain.leaf()], &rogue_k).err(),
+            Some(TlsError::X509(X509Error::InvalidPublicKey))
+        );
+
+        // Bracketed IPv6 literal parses to Ip(V6), while bracketed IPv4 and invalid hostnames fail!
+        invariant_eq!(
+            ServerName::parse("[::1]"),
+            Ok(ServerName::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)))
+        );
+        invariant!(ServerName::parse("[127.0.0.1]").is_err());
+        invariant!(ServerName::parse("bad_host.example.com").is_err());
+        invariant!(ServerName::parse("127.0.0.999").is_err());
+
+        // Same-Subject-DN old/new root rollover: trust store contains [old_root_wrong_key, real_root]
+        let mut old_root_same_dn = [0u8; 8192];
+        let old_len = build_cert_into(
+            &CertBuilderParams {
+                serial: 90,
+                subject_cn: "rcore-test-root-ca",
+                issuer_cn: "rcore-test-root-ca",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: true,
+                path_len: Some(1),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &rogue_k,
+            &rogue_k,
+            &mut rng,
+            &mut old_root_same_dn,
+        );
+        let mut rollover_trust = TrustStore::new();
+        rollover_trust
+            .add_der(&old_root_same_dn[..old_len])
+            .expect("old");
+        rollover_trust.add_der(chain.root()).expect("new");
+        invariant!(
+            verify_cert_chain(
+                &[chain.leaf(), chain.inter()],
+                &rollover_trust,
+                now_ts(),
+                VerifyPurpose::ServerAuth(&sn_ok),
+            )
+            .is_ok()
+        );
+
+        // RFC 5280 §4.2.1.10 NameConstraints wildcard & empty-DNS subtree checks!
+        let mut wild_leaf = [0u8; 8192];
+        let wild_leaf_len = build_cert_into(
+            &CertBuilderParams {
+                serial: 91,
+                subject_cn: "wild-leaf",
+                issuer_cn: "nc-root",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["*.example.com"],
+                san_ips: &[],
+            },
+            &leaf_k,
+            &root_k,
+            &mut rng,
+            &mut wild_leaf,
+        );
+        for (is_excluded, constraint_dns, expect_ok) in [
+            (false, "example.com", true),
+            (false, ".example.com", true),
+            (false, "sub.example.com", false),
+            (true, "sub.example.com", false),
+            (true, "", false),
+        ] {
+            let mut nc_root = [0u8; 8192];
+            let nc_len =
+                build_nc_root_into(&root_k, is_excluded, constraint_dns, &mut rng, &mut nc_root);
+            let mut nc_trust = TrustStore::new();
+            nc_trust.add_der(&nc_root[..nc_len]).expect("nc root");
+            let res = verify_cert_chain(
+                &[&wild_leaf[..wild_leaf_len]],
+                &nc_trust,
+                now_ts(),
+                VerifyPurpose::ServerAuth(&sn_ok),
+            );
+            if expect_ok {
+                invariant!(res.is_ok());
+            } else {
+                invariant_eq!(res.err(), Some(X509Error::NameConstraintViolation));
+            }
+        }
+    }
 
     // 4i. RSA PKCS#1 v1.5 schemes MUST be prohibited in TLS 1.3 CertificateVerify!
     invariant!(!SignatureScheme::RsaPkcs1Sha256.allowed_in_cert_verify());
@@ -1067,7 +1285,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
         sh_flight[..sh_len].copy_from_slice(srv.pending_tx());
         srv.advance_tx(sh_len);
         sh_flight[35..43].copy_from_slice(b"DOWNGRD\x01");
-        let dg_res = cli.feed_client(&sh_flight[..sh_len], &ccfg, &sn_ok, now_ts(), &mut rng);
+        let dg_res = cli.feed_client(&sh_flight[..sh_len], &ccfg, now_ts(), &mut rng);
         invariant_eq!(
             dg_res,
             Err(TlsError::Alert(AlertDescription::IllegalParameter))
@@ -1086,7 +1304,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             4,
         ];
         invariant_eq!(
-            cli.feed_client(&fake_app, &ccfg, &sn_ok, now_ts(), &mut rng),
+            cli.feed_client(&fake_app, &ccfg, now_ts(), &mut rng),
             Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
         );
 
@@ -1104,6 +1322,93 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             cli.feed_connected(&post_ccs),
             Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
         );
+
+        // Pre-ClientHello CCS MUST also be rejected by server!
+        srv.reset_server(&scfg);
+        invariant_eq!(
+            srv.feed_server(&post_ccs, &scfg, now_ts(), &mut rng),
+            Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
+        );
+
+        // Unencrypted outer Alert injected AFTER handshake encryption is active MUST be rejected!
+        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sn_ok, now_ts(), &mut rng, 4096)
+            .expect("hs_alert_inj");
+        let unauth_plaintext_alert = [
+            ContentType::Alert as u8,
+            0x03,
+            0x03,
+            0x00,
+            0x02,
+            AlertLevel::Warning as u8,
+            AlertDescription::CloseNotify as u8,
+        ];
+        invariant_eq!(
+            srv.feed_connected(&unauth_plaintext_alert),
+            Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
+        );
+        invariant!(!srv.is_peer_closed());
+
+        // Server `require_alpn_match = true` MUST reject client omitting ALPN completely!
+        let mut scfg_req_alpn = ServerConfig::new(&srv_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_alpn(&["h2"]);
+        scfg_req_alpn.require_alpn_match = true;
+        invariant_eq!(
+            drive_sans_io_handshake(
+                cli,
+                srv,
+                &ccfg,
+                &scfg_req_alpn,
+                &sn_ok,
+                now_ts(),
+                &mut rng,
+                4096
+            ),
+            Err((
+                false,
+                TlsError::Alert(AlertDescription::NoApplicationProtocol)
+            ))
+        );
+
+        // Encrypted inner CCS rejected by RecordCipher; 0-byte ApplicationData flood capped at 32!
+        {
+            let suite = CipherSuite::TlsAes256GcmSha384;
+            let (_, hs_s) = KeySchedule::derive_handshake(suite, &[0x99; 32], &[0x33; 48]);
+            let mat = TrafficKeyMaterial::derive(suite, &hs_s.client_handshake_traffic);
+            let mut sealer = RecordCipher::new(&mat);
+            let mut opener = RecordCipher::new(&mat);
+            let mut rec = [0u8; 64];
+            let rlen = sealer
+                .seal_record(ContentType::ChangeCipherSpec, &[1], &mut rec)
+                .expect("seal inner ccs");
+            let hdr: [u8; 5] = rec[..5].try_into().expect("hdr");
+            invariant_eq!(
+                opener.open_record_in_place(&hdr, &mut rec[5..rlen]),
+                Err(RecordError::InvalidInnerContentType)
+            );
+        }
+
+        // 0-byte ApplicationData control-record flood defense + UserCanceled warning handling:
+        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sn_ok, now_ts(), &mut rng, 4096)
+            .expect("hs_flood");
+        for i in 0..33u8 {
+            let _ = cli.write_app_data(&[]);
+            // Manually emit a 0-byte ApplicationData record via initiate_key_update(false) to test control cap!
+            cli.initiate_key_update(false).expect("ku");
+            let mut kbuf = [0u8; 128];
+            let klen = cli.pending_tx().len();
+            kbuf[..klen].copy_from_slice(cli.pending_tx());
+            cli.advance_tx(klen);
+            let res = srv.feed_connected(&kbuf[..klen]);
+            if i < 32 {
+                invariant!(res.is_ok());
+            } else {
+                invariant_eq!(
+                    res,
+                    Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
+                );
+            }
+        }
 
         drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sn_ok, now_ts(), &mut rng, 4096)
             .expect("hs2");
@@ -1183,13 +1488,19 @@ fn test_fuzz_and_guard_pages(arena: &mut Arena<'_>) {
         #[cfg(not(miri))]
         {
             let _ = cli.reset_client(&ccfg, &sni, &mut rng);
-            let _ = cli.feed_client(&buf[..len], &ccfg, &sni, now_ts(), &mut rng);
+            let _ = cli.feed_client(&buf[..len], &ccfg, now_ts(), &mut rng);
         }
         srv.reset_server(&scfg);
         let _ = srv.feed_server(&buf[..len], &scfg, now_ts(), &mut rng);
     }
     #[cfg(miri)]
-    let _ = (cli, &ccfg, &sni);
+    let _ = (
+        cli,
+        &ccfg,
+        &sni,
+        AlertDescription::CloseNotify,
+        AlertLevel::Warning,
+    );
 
     #[cfg(all(not(miri), target_os = "linux"))]
     {

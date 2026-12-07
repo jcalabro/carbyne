@@ -4,6 +4,7 @@
 //! `Clock`, `Rng`, `IoPool`, and `DnsSocketFactory` — zero global state, zero implicit syscalls.
 
 use core::cell::RefCell;
+use core::fmt;
 use core::mem::MaybeUninit;
 
 use rcore_alloc::{AllocError, Arena};
@@ -11,15 +12,15 @@ use rcore_bytes::ByteBuf;
 use rcore_collections::InlineVec;
 use rcore_io::{IoPool, StreamBuf, TcpConn, UdpSock};
 use rcore_net::{
-    DEFAULT_EDNS_UDP_SIZE, DnsClass, DnsMessage, DnsName, DnsRcode, DnsRdata, DnsRecordType,
-    DnsWireError, IpAddr, ResolvConfig, SocketAddr, decode_dns_tcp_frame, encode_dns_query,
-    encode_dns_tcp_frame, lookup_hosts,
+    DEFAULT_EDNS_UDP_SIZE, DNS_HEADER_LEN, DnsClass, DnsMessage, DnsName, DnsOpcode, DnsRcode,
+    DnsRdata, DnsRecordType, DnsWireError, IpAddr, Ipv4Addr, Ipv6Addr, ResolvConfig, SocketAddr,
+    decode_dns_tcp_frame, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
 };
 use rcore_ops::{Backoff, BackoffConfig, Counter, JitterMode};
 use rcore_rand::Rng;
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
-use rcore_time::{Clock, Duration, Instant};
+use rcore_time::{Clock, Duration};
 
 use crate::cache::{CachedOutcome, DnsCache, DnsCacheHit, MAX_CACHED_IPS};
 
@@ -27,6 +28,10 @@ use crate::cache::{CachedOutcome, DnsCache, DnsCacheHit, MAX_CACHED_IPS};
 pub const MAX_CNAME_DEPTH: usize = 8;
 /// Maximum UDP packets drained while awaiting a matching RFC 5452 response per attempt.
 const MAX_SPOOFED_DRAIN_PER_ATTEMPT: usize = 16;
+/// RFC 6891 §6.1.3 12-bit extended RCODE for `BADVERS`.
+const EDNS_RCODE_BADVERS: u16 = 16;
+/// Maximum RFC 1035 §4.2.2 16-bit TCP DNS payload length.
+pub const MAX_TCP_DNS_RESPONSE_BYTES: usize = u16::MAX as usize;
 
 /// Error returned by [`DnsResolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +47,25 @@ pub enum DnsError {
     PoolExhausted,
     Wire(DnsWireError),
 }
+
+impl fmt::Display for DnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(e) => write!(f, "invalid DNS query name: {e}"),
+            Self::NoNameservers => f.pad("no DNS nameservers configured"),
+            Self::NxDomain => f.pad("DNS domain does not exist (NXDOMAIN)"),
+            Self::NoRecords => f.pad("no matching DNS records (NODATA)"),
+            Self::ServerFailure(rc) => write!(f, "DNS server failure ({rc:?})"),
+            Self::CnameLoop => f.pad("DNS CNAME chain loop or depth limit exceeded"),
+            Self::Timeout => f.pad("DNS query timed out"),
+            Self::Io(e) => write!(f, "DNS transport I/O error ({e:?})"),
+            Self::PoolExhausted => f.pad("DMA IoPool buffer exhausted during DNS query"),
+            Self::Wire(e) => write!(f, "DNS wire protocol error: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for DnsError {}
 
 /// Telemetry counters recorded by [`DnsResolver`] (dogfooding `rcore-ops::Counter`).
 #[derive(Debug, Default)]
@@ -85,15 +109,22 @@ impl DnsStats {
     }
 }
 
-/// Socket factory seam for on-demand TCP fallback sockets (and optional UDP sockets).
+/// Socket factory seam for on-demand TCP fallback sockets (and optional dual-stack UDP sockets).
 ///
 /// Production Linux callers use [`OsSocketFactory`]; `rcore-sim` callers pass
 /// [`PreopenedTcpPool`] populated via `sim.open_tcp_socket(node_id)`.
 pub trait DnsSocketFactory {
     fn open_tcp(&self, ipv6: bool) -> Result<TcpConn, Errno>;
+
+    /// Opens an ephemeral non-blocking UDP socket when the primary `DnsIo::udp` socket's address
+    /// family differs from a mixed-family nameserver and `DnsIo::udp_v6` was not pre-bound.
+    fn open_udp(&self, ipv6: bool) -> Result<UdpSock, Errno> {
+        let _ = ipv6;
+        Err(Errno::EAFNOSUPPORT)
+    }
 }
 
-/// Linux OS socket factory opening non-blocking `SOCK_CLOEXEC` TCP sockets on demand.
+/// Linux OS socket factory opening non-blocking `SOCK_CLOEXEC` sockets on demand.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsSocketFactory;
 
@@ -102,12 +133,23 @@ impl DnsSocketFactory for OsSocketFactory {
     fn open_tcp(&self, ipv6: bool) -> Result<TcpConn, Errno> {
         rcore_io::open_tcp_socket(ipv6)
     }
+
+    #[inline]
+    fn open_udp(&self, ipv6: bool) -> Result<UdpSock, Errno> {
+        let bind_addr = if ipv6 {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        rcore_io::bind_udp_socket(bind_addr, false).map(|(sock, _)| sock)
+    }
 }
 
 /// Deterministic pre-opened `TcpConn` pool for `rcore-sim` TCP DNS fallback.
 #[derive(Debug)]
 pub struct PreopenedTcpPool<const N: usize = 8> {
-    sockets: RefCell<InlineVec<TcpConn, N>>,
+    v4_sockets: RefCell<InlineVec<TcpConn, N>>,
+    v6_sockets: RefCell<InlineVec<TcpConn, N>>,
 }
 
 impl<const N: usize> Default for PreopenedTcpPool<N> {
@@ -120,12 +162,21 @@ impl<const N: usize> PreopenedTcpPool<N> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            sockets: RefCell::new(InlineVec::new()),
+            v4_sockets: RefCell::new(InlineVec::new()),
+            v6_sockets: RefCell::new(InlineVec::new()),
         }
     }
 
     pub fn push(&self, conn: TcpConn) -> Result<(), TcpConn> {
-        self.sockets
+        self.v4_sockets
+            .borrow_mut()
+            .try_push(conn)
+            .map(|_| ())
+            .map_err(|e| e.0)
+    }
+
+    pub fn push_v6(&self, conn: TcpConn) -> Result<(), TcpConn> {
+        self.v6_sockets
             .borrow_mut()
             .try_push(conn)
             .map(|_| ())
@@ -134,13 +185,19 @@ impl<const N: usize> PreopenedTcpPool<N> {
 
     #[must_use]
     pub fn remaining(&self) -> usize {
-        self.sockets.borrow().len()
+        self.v4_sockets
+            .borrow()
+            .len()
+            .saturating_add(self.v6_sockets.borrow().len())
     }
 }
 
 impl<const N: usize> DnsSocketFactory for PreopenedTcpPool<N> {
-    fn open_tcp(&self, _ipv6: bool) -> Result<TcpConn, Errno> {
-        self.sockets.borrow_mut().pop().ok_or(Errno::EMFILE)
+    fn open_tcp(&self, ipv6: bool) -> Result<TcpConn, Errno> {
+        if ipv6 && let Some(s) = self.v6_sockets.borrow_mut().pop() {
+            return Ok(s);
+        }
+        self.v4_sockets.borrow_mut().pop().ok_or(Errno::EMFILE)
     }
 }
 
@@ -151,13 +208,42 @@ impl<const N: usize> DnsSocketFactory for PreopenedTcpPool<N> {
 pub struct DnsIo<'rt, 'c, C: Clock + ?Sized, F: DnsSocketFactory + ?Sized> {
     pub ctx: ShardCtx<'rt>,
     pub udp: &'c UdpSock,
+    pub udp_v6: Option<&'c UdpSock>,
     pub tcp_factory: &'c F,
     pub pool: &'rt IoPool<'rt>,
     pub clock: &'c C,
 }
 
-impl<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized> core::fmt::Debug for DnsIo<'_, '_, C, F> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl<'rt, 'c, C: Clock + ?Sized, F: DnsSocketFactory + ?Sized> DnsIo<'rt, 'c, C, F> {
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        ctx: ShardCtx<'rt>,
+        udp: &'c UdpSock,
+        tcp_factory: &'c F,
+        pool: &'rt IoPool<'rt>,
+        clock: &'c C,
+    ) -> Self {
+        Self {
+            ctx,
+            udp,
+            udp_v6: None,
+            tcp_factory,
+            pool,
+            clock,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_udp_v6(mut self, udp_v6: &'c UdpSock) -> Self {
+        self.udp_v6 = Some(udp_v6);
+        self
+    }
+}
+
+impl<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized> fmt::Debug for DnsIo<'_, '_, C, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DnsIo").finish_non_exhaustive()
     }
 }
@@ -173,6 +259,7 @@ pub struct ResolverConfig {
     pub min_ttl: Duration,
     pub max_ttl: Duration,
     pub neg_max_ttl: Duration,
+    pub max_tcp_response_bytes: usize,
 }
 
 impl Default for ResolverConfig {
@@ -199,22 +286,38 @@ impl ResolverConfig {
             min_ttl: Duration::from_secs_saturating(1),
             max_ttl: Duration::from_secs_saturating(3_600),
             neg_max_ttl: Duration::from_secs_saturating(300),
+            max_tcp_response_bytes: MAX_TCP_DNS_RESPONSE_BYTES,
         }
     }
 }
 
-/// Async cached DNS stub resolver operating over a persistent bound `UdpSock` + TCP fallback.
+/// Async cached DNS stub resolver operating over persistent bound `UdpSock`(s) + TCP fallback.
 #[derive(Debug)]
 pub struct DnsResolver<'a> {
     cfg: ResolverConfig,
     hosts_bytes: &'a [u8],
     cache: DnsCache<'a>,
+    tcp_scratch: &'a mut [u8],
+    cname_visited: InlineVec<DnsName, { MAX_CNAME_DEPTH + 1 }>,
+    cname_current: DnsName,
+    dangling_cname: Option<DnsName>,
+    answer_ips: InlineVec<IpAddr, MAX_CACHED_IPS>,
     stats: DnsStats,
     ns_cursor: usize,
 }
 
+#[inline]
+fn parse_ip_literal(hostname: &str) -> Option<IpAddr> {
+    if let Ok(ip) = IpAddr::parse_str(hostname) {
+        return Some(ip);
+    }
+    let inner = hostname.strip_prefix('[')?.strip_suffix(']')?;
+    Ipv6Addr::parse_str(inner).ok().map(IpAddr::V6)
+}
+
 impl<'a> DnsResolver<'a> {
-    /// Carves a [`DnsResolver`] with a bounded `cache_cap`-entry SipHash-1-3 LRU cache in `arena`.
+    /// Carves a [`DnsResolver`] with a bounded `cache_cap`-entry SipHash-1-3 LRU cache and
+    /// multi-chunk TCP DNS reassembly buffer inside `arena`.
     pub fn new_in(
         arena: &mut Arena<'a>,
         cfg: ResolverConfig,
@@ -222,14 +325,23 @@ impl<'a> DnsResolver<'a> {
         cache_cap: usize,
         rng: &mut Rng,
     ) -> Result<Self, AllocError> {
+        let tcp_cap = cfg
+            .max_tcp_response_bytes
+            .clamp(512, MAX_TCP_DNS_RESPONSE_BYTES);
         let k0 = rng.next_u64();
         let k1 = rng.next_u64();
         let mut cache = DnsCache::new_in(arena, cache_cap, k0, k1)?;
         cache.set_ttl_bounds(cfg.min_ttl, cfg.max_ttl, cfg.neg_max_ttl);
+        let tcp_scratch = arena.alloc_zeroed::<u8>(tcp_cap)?;
         Ok(Self {
             cfg,
             hosts_bytes,
             cache,
+            tcp_scratch,
+            cname_visited: InlineVec::new(),
+            cname_current: DnsName::root(),
+            dangling_cname: None,
+            answer_ips: InlineVec::new(),
             stats: DnsStats::default(),
             ns_cursor: 0,
         })
@@ -291,9 +403,11 @@ impl<'a> DnsResolver<'a> {
         hostname: &str,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> Result<usize, DnsError> {
-        if let Ok(ip) = IpAddr::parse_str(hostname) {
-            let _ = out.try_push(ip);
-            return Ok(1);
+        if let Some(ip) = parse_ip_literal(hostname) {
+            if !out.as_slice().contains(&ip) && out.try_push(ip).is_ok() {
+                return Ok(1);
+            }
+            return Ok(0);
         }
         let start = out.len();
         if !self.hosts_bytes.is_empty() {
@@ -305,10 +419,18 @@ impl<'a> DnsResolver<'a> {
         }
         let mut first_err: Option<DnsError> = None;
         for qtype in [DnsRecordType::A, DnsRecordType::Aaaa] {
-            if let Err(e) = self.resolve_typed(io, rng, hostname, qtype, out).await
-                && first_err.is_none()
-            {
-                first_err = Some(e);
+            match self.resolve_typed(io, rng, hostname, qtype, out).await {
+                Ok(_) => {}
+                // If `A` returned authoritative `NxDomain`, the name does not exist at all;
+                // skip redundant `AAAA` query.
+                Err(DnsError::NxDomain) if out.len() == start => {
+                    return Err(DnsError::NxDomain);
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
         let total = out.len().saturating_sub(start);
@@ -327,15 +449,14 @@ impl<'a> DnsResolver<'a> {
         qtype: DnsRecordType,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> Result<usize, DnsError> {
-        // 1. IP literal short-circuit (zero network I/O).
-        if let Ok(ip) = IpAddr::parse_str(hostname) {
+        // 1. IP literal short-circuit (supports both raw IPs and bracketed `[::1]`).
+        if let Some(ip) = parse_ip_literal(hostname) {
             let matches = matches!(
                 (ip, qtype),
                 (IpAddr::V4(_), DnsRecordType::A) | (IpAddr::V6(_), DnsRecordType::Aaaa)
             );
             if matches {
-                if !out.as_slice().contains(&ip) {
-                    let _ = out.try_push(ip);
+                if !out.as_slice().contains(&ip) && out.try_push(ip).is_ok() {
                     return Ok(1);
                 }
                 return Ok(0);
@@ -363,31 +484,31 @@ impl<'a> DnsResolver<'a> {
             }
         }
 
-        // 3. Iterate search candidates lazily (keeps async future state tiny — zero 2 KiB array!).
+        // 3. Iterate search candidates lazily; stop on `NoRecords` (`NODATA`) so `A` and `AAAA`
+        //    never resolve across two different search domains when a name exists with only `A`.
         let total_candidates = self.search_candidate_count(hostname)?;
         let mut last_err = DnsError::NxDomain;
         for cand_idx in 0..total_candidates {
             let Some(cand) = self.search_candidate_at(hostname, cand_idx) else {
                 continue;
             };
-            match self.query_single_name(io, rng, &cand, qtype, out).await {
+            self.cname_current = cand;
+            match self.query_name_with_cname_chase(io, rng, qtype, out).await {
                 Ok(added) => return Ok(added),
                 Err(DnsError::NxDomain) => {
                     last_err = DnsError::NxDomain;
                 }
-                Err(e) => {
-                    last_err = e;
-                    if !matches!(e, DnsError::NoRecords) {
-                        return Err(e);
-                    }
-                }
+                Err(e) => return Err(e),
             }
         }
         Err(last_err)
     }
 
     fn search_candidate_count(&self, hostname: &str) -> Result<usize, DnsError> {
-        let _ = DnsName::parse(hostname).map_err(DnsError::InvalidName)?;
+        let parsed = DnsName::parse(hostname).map_err(DnsError::InvalidName)?;
+        if !parsed.is_query_domain() {
+            return Err(DnsError::InvalidName(DnsWireError::InvalidNameChar));
+        }
         if hostname.ends_with('.') || self.cfg.resolv.search.is_empty() {
             Ok(1)
         } else {
@@ -421,20 +542,20 @@ impl<'a> DnsResolver<'a> {
         joined.put_u8(b'.').ok()?;
         let _ = joined.put_slice(suffix.as_bytes()).ok()?;
         let s = core::str::from_utf8(joined.as_bytes()).ok()?;
-        DnsName::parse(s).ok()
+        let cand = DnsName::parse(s).ok()?;
+        cand.is_query_domain().then_some(cand)
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn query_single_name<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized>(
+    async fn query_name_with_cname_chase<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized>(
         &mut self,
         io: &DnsIo<'_, '_, C, F>,
         rng: &mut Rng,
-        name: &DnsName,
         qtype: DnsRecordType,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> Result<usize, DnsError> {
         let now = io.clock.now();
-        if let Some(hit) = self.cache.lookup_into(name, qtype, now, out) {
+        if let Some(hit) = self.cache.lookup_into(&self.cname_current, qtype, now, out) {
             return match hit {
                 DnsCacheHit::Addresses(added) => {
                     self.stats.cache_hits.inc();
@@ -452,6 +573,115 @@ impl<'a> DnsResolver<'a> {
         }
         self.stats.cache_misses.inc();
 
+        self.cname_visited.clear();
+        let _ = self.cname_visited.try_push(self.cname_current);
+        let mut chain_min_ttl = u32::MAX;
+
+        for hop in 0..=MAX_CNAME_DEPTH {
+            if hop > 0 {
+                let hop_now = io.clock.now();
+                let start = out.len();
+                let cur_copy = self.cname_current;
+                if let Some(hit) = self.cache.lookup_into(&cur_copy, qtype, hop_now, out) {
+                    return match hit {
+                        DnsCacheHit::Addresses(_) => {
+                            self.stats.cache_hits.inc();
+                            Ok(out.len().saturating_sub(start))
+                        }
+                        DnsCacheHit::NxDomain => {
+                            self.stats.cache_neg_hits.inc();
+                            Err(DnsError::NxDomain)
+                        }
+                        DnsCacheHit::NoData => {
+                            self.stats.cache_neg_hits.inc();
+                            Err(DnsError::NoRecords)
+                        }
+                    };
+                }
+            }
+
+            let parsed = self.exchange_across_nameservers(io, rng, qtype).await?;
+            let done_now = io.clock.now();
+            let cur_after = self.cname_current;
+
+            match parsed.rcode {
+                DnsRcode::NoError => {
+                    if !self.answer_ips.is_empty() {
+                        let eff_ttl = parsed.min_ttl.min(chain_min_ttl);
+                        let mut added = 0usize;
+                        for &ip in self.answer_ips.as_slice() {
+                            if !out.as_slice().contains(&ip) && out.try_push(ip).is_ok() {
+                                added += 1;
+                            }
+                        }
+                        let ips_copy = self.answer_ips.clone();
+                        self.cache.put(
+                            &cur_after,
+                            qtype,
+                            CachedOutcome::Addresses(ips_copy.clone()),
+                            parsed.min_ttl,
+                            done_now,
+                        );
+                        if let Some(initial_name) = self.cname_visited.as_slice().first()
+                            && !cur_after.eq_ignore_ascii_case(initial_name)
+                        {
+                            self.cache.put(
+                                initial_name,
+                                qtype,
+                                CachedOutcome::Addresses(ips_copy),
+                                eff_ttl,
+                                done_now,
+                            );
+                        }
+                        return Ok(added);
+                    }
+                    if let Some(next_cname) = self.dangling_cname.take() {
+                        if hop == MAX_CNAME_DEPTH
+                            || self
+                                .cname_visited
+                                .as_slice()
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(&next_cname))
+                            || self.cname_visited.try_push(next_cname).is_err()
+                        {
+                            return Err(DnsError::CnameLoop);
+                        }
+                        chain_min_ttl = chain_min_ttl.min(parsed.cname_ttl);
+                        self.cname_current = next_cname;
+                        continue;
+                    }
+                    if let Some(neg_ttl) = parsed.neg_ttl {
+                        self.cache
+                            .put(&cur_after, qtype, CachedOutcome::NoData, neg_ttl, done_now);
+                    }
+                    return Err(DnsError::NoRecords);
+                }
+                DnsRcode::NxDomain => {
+                    if let Some(neg_ttl) = parsed.neg_ttl {
+                        self.cache.put(
+                            &cur_after,
+                            qtype,
+                            CachedOutcome::NxDomain,
+                            neg_ttl,
+                            done_now,
+                        );
+                    }
+                    return Err(DnsError::NxDomain);
+                }
+                other => return Err(DnsError::ServerFailure(other)),
+            }
+        }
+
+        Err(DnsError::CnameLoop)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn exchange_across_nameservers<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized>(
+        &mut self,
+        io: &DnsIo<'_, '_, C, F>,
+        rng: &mut Rng,
+        qtype: DnsRecordType,
+    ) -> Result<ParsedAnswer, DnsError> {
         let ns_count = self.cfg.resolv.nameservers.len();
         if ns_count == 0 {
             return Err(DnsError::NoNameservers);
@@ -474,6 +704,9 @@ impl<'a> DnsResolver<'a> {
             jitter: JitterMode::Full,
         });
 
+        let pool_cap_u16 = u16::try_from(io.pool.buf_size()).unwrap_or(u16::MAX);
+        let default_edns = self.cfg.edns_udp_size.map(|sz| sz.min(pool_cap_u16));
+
         let mut last_err = DnsError::Timeout;
         for attempt in 0..attempts {
             for ns_off in 0..ns_count {
@@ -485,40 +718,70 @@ impl<'a> DnsResolver<'a> {
                     self.stats.retries.inc();
                 }
 
-                #[allow(clippy::cast_possible_truncation)]
-                let mut txid = rng.next_u32() as u16;
-                let mut need_tcp = self.cfg.resolv.use_vc;
-                let mut res: Result<ParsedAnswer, DnsError> = Err(DnsError::Timeout);
-                if !need_tcp {
-                    match self
-                        .exchange_udp(io.ctx, io.udp, io.pool, ns_addr, txid, name, qtype)
-                        .await
-                    {
-                        Ok(ExchangeOutcome::Parsed(parsed)) => res = Ok(parsed),
-                        Ok(ExchangeOutcome::Truncated) => {
-                            self.stats.tcp_fallbacks.inc();
-                            #[allow(clippy::cast_possible_truncation)]
-                            {
-                                txid = rng.next_u32() as u16;
-                            }
-                            need_tcp = true;
-                        }
-                        Err(e) => res = Err(e),
-                    }
-                }
-                if need_tcp {
-                    res = self
-                        .exchange_tcp(io.ctx, io.tcp_factory, io.pool, ns_addr, txid, name, qtype)
-                        .await;
-                }
+                let mut edns_opt = default_edns;
+                for edns_try in 0..2u8 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let mut txid = rng.next_u32() as u16;
+                    let mut need_tcp = self.cfg.resolv.use_vc;
+                    let mut res: Result<ParsedAnswer, DnsError> = Err(DnsError::Timeout);
 
-                match res {
-                    Ok(parsed) => {
-                        let done_now = io.clock.now();
-                        return self.apply_parsed_response(name, qtype, parsed, done_now, out);
+                    if !need_tcp {
+                        match self.exchange_udp(io, ns_addr, txid, qtype, edns_opt).await {
+                            Ok(ExchangeOutcome::Parsed(parsed)) => res = Ok(parsed),
+                            Ok(ExchangeOutcome::Truncated) => {
+                                self.stats.tcp_fallbacks.inc();
+                                #[allow(clippy::cast_possible_truncation)]
+                                {
+                                    txid = rng.next_u32() as u16;
+                                }
+                                need_tcp = true;
+                            }
+                            Err(e) => res = Err(e),
+                        }
                     }
-                    Err(e) => {
-                        last_err = e;
+                    if need_tcp {
+                        res = self
+                            .exchange_tcp(
+                                io.ctx,
+                                io.tcp_factory,
+                                io.pool,
+                                ns_addr,
+                                txid,
+                                qtype,
+                                edns_opt,
+                            )
+                            .await;
+                    }
+
+                    match res {
+                        Ok(parsed) => {
+                            // RFC 6891 §6.2.2 / §7: if server rejects EDNS0 (`BADVERS`, `FORMERR`,
+                            // `NOTIMP`), retry once against the same server without EDNS0.
+                            let edns_rejected = edns_opt.is_some()
+                                && edns_try == 0
+                                && (parsed.ext_rcode == EDNS_RCODE_BADVERS
+                                    || matches!(
+                                        parsed.rcode,
+                                        DnsRcode::FormErr | DnsRcode::NotImp
+                                    ));
+                            if edns_rejected {
+                                edns_opt = None;
+                                continue;
+                            }
+                            if matches!(parsed.rcode, DnsRcode::NoError | DnsRcode::NxDomain)
+                                && parsed.ext_rcode < 16
+                            {
+                                return Ok(parsed);
+                            }
+                            // Server failure (`SERVFAIL`, `REFUSED`, `FORMERR`, `NOTIMP`, etc.):
+                            // fail over to the next configured nameserver!
+                            last_err = DnsError::ServerFailure(parsed.rcode);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            break;
+                        }
                     }
                 }
             }
@@ -532,71 +795,31 @@ impl<'a> DnsResolver<'a> {
         Err(last_err)
     }
 
-    fn apply_parsed_response(
-        &mut self,
-        name: &DnsName,
-        qtype: DnsRecordType,
-        parsed: ParsedAnswer,
-        now: Instant,
-        out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> Result<usize, DnsError> {
-        match parsed.rcode {
-            DnsRcode::NoError => {
-                if parsed.ips.is_empty() {
-                    self.cache
-                        .put(name, qtype, CachedOutcome::NoData, parsed.min_ttl, now);
-                    Err(DnsError::NoRecords)
-                } else {
-                    let mut added = 0usize;
-                    for &ip in parsed.ips.as_slice() {
-                        if !out.as_slice().contains(&ip) && out.try_push(ip).is_ok() {
-                            added += 1;
-                        }
-                    }
-                    self.cache.put(
-                        name,
-                        qtype,
-                        CachedOutcome::Addresses(parsed.ips),
-                        parsed.min_ttl,
-                        now,
-                    );
-                    Ok(added)
-                }
-            }
-            DnsRcode::NxDomain => {
-                self.cache
-                    .put(name, qtype, CachedOutcome::NxDomain, parsed.min_ttl, now);
-                Err(DnsError::NxDomain)
-            }
-            other => Err(DnsError::ServerFailure(other)),
-        }
-    }
-
     fn encode_udp_query_into_iobuf(
-        &self,
         txid: u16,
         name: &DnsName,
         qtype: DnsRecordType,
+        edns_udp_size: Option<u16>,
         tx_buf: &mut rcore_io::IoBuf<'_>,
     ) -> Result<(), DnsError> {
         tx_buf.clear();
         tx_buf.write_with(|out| {
-            encode_dns_query(txid, name, qtype, true, self.cfg.edns_udp_size, out)
+            encode_dns_query(txid, name, qtype, true, edns_udp_size, out)
                 .map(|_| ())
                 .map_err(DnsError::Wire)
         })
     }
 
     fn encode_tcp_query_into_iobuf(
-        &self,
         txid: u16,
         name: &DnsName,
         qtype: DnsRecordType,
+        edns_udp_size: Option<u16>,
         tx_buf: &mut rcore_io::IoBuf<'_>,
     ) -> Result<(), DnsError> {
         let mut qraw = [MaybeUninit::<u8>::uninit(); 512];
         let mut qbuf = ByteBuf::from_uninit_slice(&mut qraw);
-        let qlen = encode_dns_query(txid, name, qtype, true, self.cfg.edns_udp_size, &mut qbuf)
+        let qlen = encode_dns_query(txid, name, qtype, true, edns_udp_size, &mut qbuf)
             .map_err(DnsError::Wire)?;
         tx_buf.clear();
         tx_buf.write_with(|out| {
@@ -606,39 +829,97 @@ impl<'a> DnsResolver<'a> {
         })
     }
 
+    async fn exchange_udp<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized>(
+        &mut self,
+        io: &DnsIo<'_, '_, C, F>,
+        ns_addr: SocketAddr,
+        txid: u16,
+        qtype: DnsRecordType,
+        edns_udp_size: Option<u16>,
+    ) -> Result<ExchangeOutcome, DnsError> {
+        let preferred_udp = if ns_addr.is_ipv6() {
+            io.udp_v6.unwrap_or(io.udp)
+        } else {
+            io.udp
+        };
+
+        self.stats.udp_queries.inc();
+        let Some(mut tx_buf) = io.pool.acquire_one() else {
+            return Err(DnsError::PoolExhausted);
+        };
+        Self::encode_udp_query_into_iobuf(
+            txid,
+            &self.cname_current,
+            qtype,
+            edns_udp_size,
+            &mut tx_buf,
+        )?;
+
+        let deadline = io.ctx.deadline_in(self.cfg.per_attempt_timeout);
+        let (sres, tx_ret) = io
+            .ctx
+            .send_to(preferred_udp, ns_addr, tx_buf, Some(deadline))
+            .await;
+
+        let mut eph_sock: Option<UdpSock> = None;
+        if let Err(e) = sres {
+            if matches!(e, Errno::EAFNOSUPPORT | Errno::EINVAL) {
+                let opened = io
+                    .tcp_factory
+                    .open_udp(ns_addr.is_ipv6())
+                    .map_err(DnsError::Io)?;
+                let (sres2, tx_ret2) = io
+                    .ctx
+                    .send_to(&opened, ns_addr, tx_ret, Some(deadline))
+                    .await;
+                drop(tx_ret2);
+                if let Err(e2) = sres2 {
+                    let _ = io.ctx.close_raw(opened.into_raw(), None).await;
+                    return Err(if e2 == Errno::ETIMEDOUT {
+                        DnsError::Timeout
+                    } else {
+                        DnsError::Io(e2)
+                    });
+                }
+                eph_sock = Some(opened);
+            } else {
+                drop(tx_ret);
+                return Err(if e == Errno::ETIMEDOUT {
+                    DnsError::Timeout
+                } else {
+                    DnsError::Io(e)
+                });
+            }
+        } else {
+            drop(tx_ret);
+        }
+
+        let active_sock = eph_sock.as_ref().unwrap_or(preferred_udp);
+        let res = self
+            .recv_udp_response(io.ctx, active_sock, io.pool, ns_addr, txid, qtype, deadline)
+            .await;
+        if let Some(opened) = eph_sock {
+            let _ = io.ctx.close_raw(opened.into_raw(), None).await;
+        }
+        res
+    }
+
     #[allow(clippy::too_many_arguments)]
-    async fn exchange_udp<'rt>(
+    async fn recv_udp_response<'rt>(
         &mut self,
         ctx: ShardCtx<'rt>,
         udp_sock: &UdpSock,
         pool: &'rt IoPool<'rt>,
         ns_addr: SocketAddr,
         txid: u16,
-        name: &DnsName,
         qtype: DnsRecordType,
+        deadline: rcore_time::Deadline,
     ) -> Result<ExchangeOutcome, DnsError> {
-        self.stats.udp_queries.inc();
-        let Some(mut tx_buf) = pool.acquire_one() else {
-            return Err(DnsError::PoolExhausted);
-        };
-        self.encode_udp_query_into_iobuf(txid, name, qtype, &mut tx_buf)?;
-
-        let deadline = ctx.deadline_in(self.cfg.per_attempt_timeout);
-        let (sres, tx_ret) = ctx.send_to(udp_sock, ns_addr, tx_buf, Some(deadline)).await;
-        drop(tx_ret);
-        if let Err(e) = sres {
-            return Err(if e == Errno::ETIMEDOUT {
-                DnsError::Timeout
-            } else {
-                DnsError::Io(e)
-            });
-        }
-
         let Some(mut rx_buf) = pool.acquire_one() else {
             return Err(DnsError::PoolExhausted);
         };
 
-        // Drain spoofed/stale/corrupt datagrams until valid RFC 5452 response or deadline!
+        // Drain spoofed/stale/corrupt datagrams until valid RFC 5452 response or deadline.
         for _ in 0..MAX_SPOOFED_DRAIN_PER_ATTEMPT {
             rx_buf.clear();
             let (rres, rx_ret) = ctx.recv_from_peer(udp_sock, rx_buf, Some(deadline)).await;
@@ -649,7 +930,9 @@ impl<'a> DnsResolver<'a> {
                 Err(e) => return Err(DnsError::Io(e)),
             };
             // RFC 5452: reject off-path responses from unexpected IP or port.
-            if peer != ns_addr {
+            if peer.port() != ns_addr.port()
+                || peer.ip().to_canonical() != ns_addr.ip().to_canonical()
+            {
                 self.stats.spoofed_or_corrupt_dropped.inc();
                 continue;
             }
@@ -658,14 +941,14 @@ impl<'a> DnsResolver<'a> {
                 self.stats.spoofed_or_corrupt_dropped.inc();
                 continue;
             };
-            if !response_matches_query(&msg, txid, name, qtype) {
+            if !response_matches_query(&msg, txid, &self.cname_current, qtype) {
                 self.stats.spoofed_or_corrupt_dropped.inc();
                 continue;
             }
             if msg.header().truncated {
                 return Ok(ExchangeOutcome::Truncated);
             }
-            let parsed = extract_answers(&msg, name, qtype)?;
+            let parsed = self.extract_answers_into_self(&msg, qtype)?;
             return Ok(ExchangeOutcome::Parsed(parsed));
         }
 
@@ -674,14 +957,14 @@ impl<'a> DnsResolver<'a> {
 
     #[allow(clippy::too_many_arguments)]
     async fn exchange_tcp<'rt, F: DnsSocketFactory + ?Sized>(
-        &self,
+        &mut self,
         ctx: ShardCtx<'rt>,
         tcp_factory: &F,
         pool: &'rt IoPool<'rt>,
         ns_addr: SocketAddr,
         txid: u16,
-        name: &DnsName,
         qtype: DnsRecordType,
+        edns_udp_size: Option<u16>,
     ) -> Result<ParsedAnswer, DnsError> {
         let conn = tcp_factory
             .open_tcp(ns_addr.is_ipv6())
@@ -689,22 +972,31 @@ impl<'a> DnsResolver<'a> {
         let deadline = ctx.deadline_in(self.cfg.per_attempt_timeout);
 
         let res = self
-            .exchange_tcp_on_conn(ctx, &conn, pool, ns_addr, txid, name, qtype, deadline)
+            .exchange_tcp_on_conn(
+                ctx,
+                &conn,
+                pool,
+                ns_addr,
+                txid,
+                qtype,
+                edns_udp_size,
+                deadline,
+            )
             .await;
         let _ = ctx.close_raw(conn.into_raw(), None).await;
         res
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn exchange_tcp_on_conn<'rt>(
-        &self,
+        &mut self,
         ctx: ShardCtx<'rt>,
         conn: &TcpConn,
         pool: &'rt IoPool<'rt>,
         ns_addr: SocketAddr,
         txid: u16,
-        name: &DnsName,
         qtype: DnsRecordType,
+        edns_udp_size: Option<u16>,
         deadline: rcore_time::Deadline,
     ) -> Result<ParsedAnswer, DnsError> {
         ctx.connect(conn, ns_addr, Some(deadline))
@@ -720,7 +1012,13 @@ impl<'a> DnsResolver<'a> {
         let Some(mut tx_buf) = pool.acquire_one() else {
             return Err(DnsError::PoolExhausted);
         };
-        self.encode_tcp_query_into_iobuf(txid, name, qtype, &mut tx_buf)?;
+        Self::encode_tcp_query_into_iobuf(
+            txid,
+            &self.cname_current,
+            qtype,
+            edns_udp_size,
+            &mut tx_buf,
+        )?;
 
         let (sres, tx_ret) = ctx.send_all(conn, tx_buf, Some(deadline)).await;
         drop(tx_ret);
@@ -736,46 +1034,139 @@ impl<'a> DnsResolver<'a> {
             return Err(DnsError::PoolExhausted);
         };
         let mut stream = StreamBuf::new(raw_rx);
-        loop {
-            match decode_dns_tcp_frame(stream.readable()) {
-                Ok(Some((frame, _consumed))) => {
-                    let msg = DnsMessage::parse(frame).map_err(DnsError::Wire)?;
-                    if !response_matches_query(&msg, txid, name, qtype) {
-                        return Err(DnsError::Wire(DnsWireError::InvalidRdataLength));
-                    }
-                    return extract_answers(&msg, name, qtype);
-                }
-                Ok(None) => {
-                    let n = ctx
-                        .recv_into_stream(conn, &mut stream, Some(deadline))
-                        .await
-                        .map_err(|e| {
-                            if e == Errno::ETIMEDOUT {
-                                DnsError::Timeout
-                            } else {
-                                DnsError::Io(e)
-                            }
-                        })?;
-                    if n == 0 {
-                        return Err(DnsError::Wire(DnsWireError::Truncated));
-                    }
-                }
-                Err(w) => return Err(DnsError::Wire(w)),
+
+        // Read at least the 2-byte RFC 1035 §4.2.2 TCP frame length prefix.
+        while stream.readable_len() < 2 {
+            let n = recv_dns_tcp_chunk(ctx, conn, &mut stream, deadline).await?;
+            if n == 0 {
+                return Err(DnsError::Wire(DnsWireError::Truncated));
             }
         }
+        let Some(hdr_bytes) = stream.readable().first_chunk::<2>() else {
+            return Err(DnsError::Wire(DnsWireError::Truncated));
+        };
+        let frame_len = usize::from(u16::from_be_bytes(*hdr_bytes));
+        if frame_len < DNS_HEADER_LEN {
+            return Err(DnsError::Wire(DnsWireError::Truncated));
+        }
+
+        // Fast path: full `2 + frame_len` fits inside a single `StreamBuf` (`IoBuf`).
+        if 2 + frame_len <= stream.capacity() {
+            loop {
+                match decode_dns_tcp_frame(stream.readable()) {
+                    Ok(Some((frame, _consumed))) => {
+                        let msg = DnsMessage::parse(frame).map_err(DnsError::Wire)?;
+                        if !response_matches_query(&msg, txid, &self.cname_current, qtype) {
+                            return Err(DnsError::Wire(DnsWireError::InvalidRdataLength));
+                        }
+                        return self.extract_answers_into_self(&msg, qtype);
+                    }
+                    Ok(None) => {
+                        let n = recv_dns_tcp_chunk(ctx, conn, &mut stream, deadline).await?;
+                        if n == 0 {
+                            return Err(DnsError::Wire(DnsWireError::Truncated));
+                        }
+                    }
+                    Err(w) => return Err(DnsError::Wire(w)),
+                }
+            }
+        }
+
+        // Large TCP DNS message (`> IoBuf` capacity, up to `max_tcp_response_bytes`):
+        // stream across multiple `recv` chunks into the pre-allocated arena `tcp_scratch`.
+        if frame_len > self.tcp_scratch.len() {
+            return Err(DnsError::Wire(DnsWireError::BufferTooSmall));
+        }
+        stream.consume(2);
+        let mut copied = 0usize;
+        while copied < frame_len {
+            let avail = stream.readable();
+            if !avail.is_empty() {
+                let take = avail.len().min(frame_len - copied);
+                if let (Some(dst), Some(src)) = (
+                    self.tcp_scratch.get_mut(copied..copied + take),
+                    avail.get(..take),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+                stream.consume(take);
+                copied += take;
+                if copied == frame_len {
+                    break;
+                }
+            }
+            let n = recv_dns_tcp_chunk(ctx, conn, &mut stream, deadline).await?;
+            if n == 0 {
+                return Err(DnsError::Wire(DnsWireError::Truncated));
+            }
+        }
+
+        let payload = self
+            .tcp_scratch
+            .get(..frame_len)
+            .ok_or(DnsError::Wire(DnsWireError::Truncated))?;
+        let msg = DnsMessage::parse(payload).map_err(DnsError::Wire)?;
+        if !response_matches_query(&msg, txid, &self.cname_current, qtype) {
+            return Err(DnsError::Wire(DnsWireError::InvalidRdataLength));
+        }
+        self.answer_ips.clear();
+        self.dangling_cname = None;
+        extract_answers(
+            &msg,
+            &self.cname_current,
+            qtype,
+            &mut self.answer_ips,
+            &mut self.dangling_cname,
+        )
+    }
+
+    fn extract_answers_into_self(
+        &mut self,
+        msg: &DnsMessage<'_>,
+        qtype: DnsRecordType,
+    ) -> Result<ParsedAnswer, DnsError> {
+        let initial = self.cname_current;
+        self.answer_ips.clear();
+        self.dangling_cname = None;
+        extract_answers(
+            msg,
+            &initial,
+            qtype,
+            &mut self.answer_ips,
+            &mut self.dangling_cname,
+        )
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+async fn recv_dns_tcp_chunk<'rt>(
+    ctx: ShardCtx<'rt>,
+    conn: &TcpConn,
+    stream: &mut StreamBuf<'rt>,
+    deadline: rcore_time::Deadline,
+) -> Result<usize, DnsError> {
+    ctx.recv_into_stream(conn, stream, Some(deadline))
+        .await
+        .map_err(|e| {
+            if e == Errno::ETIMEDOUT {
+                DnsError::Timeout
+            } else {
+                DnsError::Io(e)
+            }
+        })
+}
+
 enum ExchangeOutcome {
     Parsed(ParsedAnswer),
     Truncated,
 }
 
+#[derive(Clone, Copy)]
 struct ParsedAnswer {
     rcode: DnsRcode,
-    ips: InlineVec<IpAddr, MAX_CACHED_IPS>,
+    ext_rcode: u16,
     min_ttl: u32,
+    neg_ttl: Option<u32>,
+    cname_ttl: u32,
 }
 
 fn response_matches_query(
@@ -785,7 +1176,7 @@ fn response_matches_query(
     qtype: DnsRecordType,
 ) -> bool {
     let hdr = msg.header();
-    if !hdr.is_response || hdr.id != txid || hdr.qdcount != 1 {
+    if !hdr.is_response || hdr.opcode != DnsOpcode::Query || hdr.id != txid || hdr.qdcount != 1 {
         return false;
     }
     let Some(q) = msg.questions().next() else {
@@ -798,17 +1189,20 @@ fn extract_answers(
     msg: &DnsMessage<'_>,
     initial_name: &DnsName,
     qtype: DnsRecordType,
+    ips: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
+    dangling_cname: &mut Option<DnsName>,
 ) -> Result<ParsedAnswer, DnsError> {
     let rcode = msg.header().rcode;
-    let mut ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+    let ext_rcode = msg.extended_rcode();
     let mut min_ttl = u32::MAX;
+    let mut cname_ttl = u32::MAX;
 
     if rcode == DnsRcode::NoError {
         let mut target = *initial_name;
-        let mut visited: InlineVec<DnsName, MAX_CNAME_DEPTH> = InlineVec::new();
+        let mut visited: InlineVec<DnsName, { MAX_CNAME_DEPTH + 1 }> = InlineVec::new();
         let _ = visited.try_push(target);
 
-        for _ in 0..=MAX_CNAME_DEPTH {
+        for hop in 0..=MAX_CNAME_DEPTH {
             let mut found_ip = false;
             let mut next_cname: Option<DnsName> = None;
 
@@ -835,6 +1229,7 @@ fn extract_answers(
                     }
                     (_, DnsRdata::Cname(cname_target)) => {
                         min_ttl = min_ttl.min(rr.ttl);
+                        cname_ttl = cname_ttl.min(rr.ttl);
                         next_cname = Some(cname_target);
                     }
                     _ => {}
@@ -842,19 +1237,20 @@ fn extract_answers(
             }
 
             if found_ip {
+                *dangling_cname = None;
                 break;
             }
             if let Some(cname_target) = next_cname {
-                if visited
-                    .as_slice()
-                    .iter()
-                    .any(|prev| prev.eq_ignore_ascii_case(&cname_target))
+                if hop == MAX_CNAME_DEPTH
+                    || visited
+                        .as_slice()
+                        .iter()
+                        .any(|prev| prev.eq_ignore_ascii_case(&cname_target))
+                    || visited.try_push(cname_target).is_err()
                 {
                     return Err(DnsError::CnameLoop);
                 }
-                if visited.try_push(cname_target).is_err() {
-                    return Err(DnsError::CnameLoop);
-                }
+                *dangling_cname = Some(cname_target);
                 target = cname_target;
             } else {
                 break;
@@ -862,22 +1258,30 @@ fn extract_answers(
         }
     }
 
-    if ips.is_empty() {
-        // Extract negative TTL from SOA authority record per RFC 2308 §5.
+    let mut neg_ttl: Option<u32> = None;
+    if ips.is_empty() && dangling_cname.is_none() {
+        // RFC 2308 §5: only negatively cache NXDOMAIN/NODATA when an SOA record is present
+        // in the AUTHORITY section, using `min(soa_rr.ttl, soa.minimum)`.
         for rr in msg.authorities() {
             if let DnsRdata::Soa { minimum, .. } = rr.rdata {
-                min_ttl = min_ttl.min(rr.ttl).min(minimum);
+                let cand = rr.ttl.min(minimum);
+                neg_ttl = Some(neg_ttl.map_or(cand, |prev| prev.min(cand)));
             }
         }
     }
     if min_ttl == u32::MAX {
         min_ttl = 0;
     }
+    if cname_ttl == u32::MAX {
+        cname_ttl = 0;
+    }
 
     Ok(ParsedAnswer {
         rcode,
-        ips,
+        ext_rcode,
         min_ttl,
+        neg_ttl,
+        cname_ttl,
     })
 }
 

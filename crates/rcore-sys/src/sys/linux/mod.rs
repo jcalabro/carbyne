@@ -1862,6 +1862,28 @@ pub fn getsockname_raw(fd: Fd, out: &mut [u8]) -> Result<u32, Errno> {
     Ok(addrlen)
 }
 
+/// Raw `SYS_GETPEERNAME` wrapper writing the peer `sockaddr` into `out` and returning its byte length.
+#[cfg(not(miri))]
+#[allow(unsafe_code, clippy::cast_possible_truncation)]
+pub fn getpeername_raw(fd: Fd, out: &mut [u8]) -> Result<u32, Errno> {
+    if fd.as_raw() < 0 {
+        return Err(Errno::EBADF);
+    }
+    let mut addrlen = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    let raw_fd = fd.as_raw().cast_unsigned() as usize;
+    // SAFETY: `out` is writable for `addrlen` bytes and `addrlen` is writable on stack.
+    let ret = unsafe {
+        arch::syscall3(
+            arch::SYS_GETPEERNAME,
+            Arg::int(raw_fd),
+            Arg::mut_ptr(out.as_mut_ptr()),
+            Arg::mut_ptr(&raw mut addrlen),
+        )
+    };
+    let _ = decode(ret)?;
+    Ok(addrlen)
+}
+
 /// Raw `SYS_IO_URING_SETUP` wrapper.
 ///
 /// # Safety

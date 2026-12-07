@@ -14,6 +14,14 @@ use super::ip::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PrefixLenError;
 
+impl fmt::Display for PrefixLenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("CIDR prefix length exceeds address bit width")
+    }
+}
+
+impl core::error::Error for PrefixLenError {}
+
 /// An IPv4 CIDR network (`addr/prefix_len`, with `prefix_len <= 32`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv4Net {
@@ -402,12 +410,54 @@ impl IpNet {
         }
     }
 
+    /// Returns the masked network address (host bits cleared).
+    #[must_use]
+    #[inline]
+    pub const fn network(self) -> IpAddr {
+        match self {
+            Self::V4(n) => IpAddr::V4(n.network()),
+            Self::V6(n) => IpAddr::V6(n.network()),
+        }
+    }
+
+    /// Returns a copy with host bits zeroed.
+    #[must_use]
+    #[inline]
+    pub const fn trunc(self) -> Self {
+        match self {
+            Self::V4(n) => Self::V4(n.trunc()),
+            Self::V6(n) => Self::V6(n.trunc()),
+        }
+    }
+
     #[must_use]
     #[inline]
     pub const fn contains(self, ip: IpAddr) -> bool {
         match (self, ip) {
             (Self::V4(n), IpAddr::V4(v4)) => n.contains(v4),
             (Self::V6(n), IpAddr::V6(v6)) => n.contains(v6),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `other` is of the same IP family and completely contained within `self`.
+    #[must_use]
+    #[inline]
+    pub const fn contains_net(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::V4(a), Self::V4(b)) => a.contains_net(b),
+            (Self::V6(a), Self::V6(b)) => a.contains_net(b),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `self` and `other` share at least one address.
+    #[must_use]
+    #[inline]
+    pub const fn overlaps(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::V4(a), Self::V4(b)) => a.overlaps(b),
+            (Self::V6(a), Self::V6(b)) => a.overlaps(b),
             _ => false,
         }
     }

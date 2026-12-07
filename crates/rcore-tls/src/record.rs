@@ -6,6 +6,7 @@
 
 use core::fmt;
 
+use rcore_collections::InlineVec;
 use rcore_crypto::aes_gcm::{Aes128Gcm, Aes256Gcm};
 use rcore_crypto::chacha20poly1305::ChaCha20Poly1305;
 use rcore_crypto::secret::{Secret, Zeroize};
@@ -28,6 +29,21 @@ pub enum RecordError {
     BufferTooSmall,
 }
 
+impl fmt::Display for RecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadRecordMac => f.write_str("bad record MAC"),
+            Self::RecordOverflow => f.write_str("TLS record overflow"),
+            Self::SequenceExhausted => f.write_str("TLS record sequence number exhausted"),
+            Self::InvalidInnerContentType => f.write_str("invalid TLS 1.3 inner content type"),
+            Self::UnexpectedZeroLength => f.write_str("unexpected zero-length TLS record fragment"),
+            Self::BufferTooSmall => f.write_str("TLS record output buffer too small"),
+        }
+    }
+}
+
+impl core::error::Error for RecordError {}
+
 #[allow(clippy::large_enum_variant)]
 enum AeadInstance {
     Aes256Gcm(Aes256Gcm),
@@ -37,11 +53,10 @@ enum AeadInstance {
 
 impl Zeroize for AeadInstance {
     fn zeroize(&mut self) {
-        // Re-initializing with zero key scrubs the expanded round keys cleanly.
         match self {
-            Self::Aes256Gcm(c) => *c = Aes256Gcm::new(&[0u8; 32]),
-            Self::Aes128Gcm(c) => *c = Aes128Gcm::new(&[0u8; 16]),
-            Self::ChaCha20Poly1305(c) => *c = ChaCha20Poly1305::new(&[0u8; 32]),
+            Self::Aes256Gcm(c) => c.zeroize(),
+            Self::Aes128Gcm(c) => c.zeroize(),
+            Self::ChaCha20Poly1305(c) => c.zeroize(),
         }
     }
 }
@@ -175,15 +190,9 @@ impl RecordCipher {
 
         #[allow(clippy::cast_possible_truncation)]
         let enc_u16 = encrypted_len as u16;
-        let len_be = enc_u16.to_be_bytes();
-        let ver_be = LEGACY_VERSION_TLS12.to_be_bytes();
-        let aad = [
-            ContentType::ApplicationData as u8,
-            ver_be[0],
-            ver_be[1],
-            len_be[0],
-            len_be[1],
-        ];
+        let [len0, len1] = enc_u16.to_be_bytes();
+        let [ver0, ver1] = LEGACY_VERSION_TLS12.to_be_bytes();
+        let aad = [ContentType::ApplicationData as u8, ver0, ver1, len0, len1];
         if let Some(hdr) = dst.get_mut(..RECORD_HEADER_LEN) {
             hdr.copy_from_slice(&aad);
         }
@@ -216,6 +225,70 @@ impl RecordCipher {
         }
         self.seq = self.seq.wrapping_add(1);
         invariant!(total_wire == RECORD_HEADER_LEN + plaintext.len() + 1 + AEAD_TAG_LEN);
+        Ok(total_wire)
+    }
+
+    /// Encrypts `plaintext` with inner `content_type` directly onto the uninitialized tail of `out`
+    /// without pre-zeroing unused wire buffer capacity.
+    pub fn seal_record_into_vec<const N: usize>(
+        &mut self,
+        content_type: ContentType,
+        plaintext: &[u8],
+        out: &mut InlineVec<u8, N>,
+    ) -> Result<usize, RecordError> {
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return Err(RecordError::RecordOverflow);
+        }
+        if self.seq >= self.max_records() {
+            return Err(RecordError::SequenceExhausted);
+        }
+        let inner_len = plaintext.len() + 1;
+        let encrypted_len = inner_len + AEAD_TAG_LEN;
+        if encrypted_len > MAX_CIPHERTEXT_LEN {
+            return Err(RecordError::RecordOverflow);
+        }
+        let total_wire = RECORD_HEADER_LEN + encrypted_len;
+        if out.remaining() < total_wire {
+            return Err(RecordError::BufferTooSmall);
+        }
+
+        let start = out.len();
+        #[allow(clippy::cast_possible_truncation)]
+        let enc_u16 = encrypted_len as u16;
+        let [len0, len1] = enc_u16.to_be_bytes();
+        let [ver0, ver1] = LEGACY_VERSION_TLS12.to_be_bytes();
+        let aad = [ContentType::ApplicationData as u8, ver0, ver1, len0, len1];
+        if out.try_extend_copied(&aad).is_err() {
+            return Err(RecordError::BufferTooSmall);
+        }
+        let body_start = out.len();
+        if out.try_extend_copied(plaintext).is_err() || out.try_push(content_type as u8).is_err() {
+            out.truncate(start);
+            return Err(RecordError::BufferTooSmall);
+        }
+        let tag_pos = out.len();
+        let nonce = self.record_nonce();
+        let Some(cipher_slice) = out.as_mut_slice().get_mut(body_start..tag_pos) else {
+            out.truncate(start);
+            return Err(RecordError::BufferTooSmall);
+        };
+        let tag_res = match &self.aead {
+            AeadInstance::Aes256Gcm(c) => c.encrypt_in_place_detached(&nonce, &aad, cipher_slice),
+            AeadInstance::Aes128Gcm(c) => c.encrypt_in_place_detached(&nonce, &aad, cipher_slice),
+            AeadInstance::ChaCha20Poly1305(c) => {
+                c.encrypt_in_place_detached(&nonce, &aad, cipher_slice)
+            }
+        };
+        let Ok(tag) = tag_res else {
+            out.truncate(start);
+            return Err(RecordError::RecordOverflow);
+        };
+        if out.try_extend_copied(&tag).is_err() {
+            out.truncate(start);
+            return Err(RecordError::BufferTooSmall);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        invariant!(out.len() == start + total_wire);
         Ok(total_wire)
     }
 
@@ -269,6 +342,9 @@ impl RecordCipher {
                 let Some(ct) = ContentType::from_u8(b) else {
                     return Err(RecordError::InvalidInnerContentType);
                 };
+                if ct == ContentType::ChangeCipherSpec {
+                    return Err(RecordError::InvalidInnerContentType);
+                }
                 if idx > MAX_PLAINTEXT_LEN {
                     return Err(RecordError::RecordOverflow);
                 }

@@ -32,6 +32,8 @@ pub(super) const SYS_LISTEN: usize = 50;
 #[cfg(not(miri))]
 pub(super) const SYS_GETSOCKNAME: usize = 51;
 #[cfg(not(miri))]
+pub(super) const SYS_GETPEERNAME: usize = 52;
+#[cfg(not(miri))]
 pub(super) const SYS_SETSOCKOPT: usize = 54;
 #[cfg(not(miri))]
 pub(super) const SYS_CLONE: usize = 56;

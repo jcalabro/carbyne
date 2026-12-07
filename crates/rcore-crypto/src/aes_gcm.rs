@@ -14,7 +14,7 @@ use rcore_bytes::ByteBuf;
 use rcore_sys::CpuFeatures;
 
 use crate::aes::{Aes128, Aes256};
-pub use crate::chacha20poly1305::AeadError;
+pub use crate::chacha20poly1305::{AeadError, CounterNonce96};
 use crate::ghash::Ghash;
 use crate::secret::Zeroize;
 use crate::subtle::ct_eq_fixed;
@@ -116,12 +116,19 @@ impl Aes256Gcm {
         let mut tag_mask = self.cipher.encrypt_block(j0);
         j0.zeroize();
 
-        self.cipher
-            .ctr32_xor_in_place(iv_prefix, j0_ctr.wrapping_add(1), buffer);
+        let mut tag = self.cipher.ctr32_ghash_encrypt_in_place(
+            &self.ghash_proto,
+            iv_prefix,
+            j0_ctr.wrapping_add(1),
+            aad,
+            buffer,
+        );
         iv_prefix.zeroize();
         j0_ctr.zeroize();
 
-        let tag = compute_gcm_tag(&self.ghash_proto, aad, buffer, &tag_mask);
+        for (t, &m) in tag.iter_mut().zip(tag_mask.iter()) {
+            *t ^= m;
+        }
         tag_mask.zeroize();
         Ok(tag)
     }
@@ -313,12 +320,19 @@ impl Aes128Gcm {
         let mut tag_mask = self.cipher.encrypt_block(j0);
         j0.zeroize();
 
-        self.cipher
-            .ctr32_xor_in_place(iv_prefix, j0_ctr.wrapping_add(1), buffer);
+        let mut tag = self.cipher.ctr32_ghash_encrypt_in_place(
+            &self.ghash_proto,
+            iv_prefix,
+            j0_ctr.wrapping_add(1),
+            aad,
+            buffer,
+        );
         iv_prefix.zeroize();
         j0_ctr.zeroize();
 
-        let tag = compute_gcm_tag(&self.ghash_proto, aad, buffer, &tag_mask);
+        for (t, &m) in tag.iter_mut().zip(tag_mask.iter()) {
+            *t ^= m;
+        }
         tag_mask.zeroize();
         Ok(tag)
     }

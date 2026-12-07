@@ -414,7 +414,7 @@ fn make_hint_ct(z: i32, r: i32, gamma2: i32) -> Choice {
 /// FIPS 204 Algorithm 40: `UseHint(h, r)`.
 #[inline]
 const fn use_hint(h: bool, r: i32, gamma2: i32) -> i32 {
-    let m = (Q - 1) / (2 * gamma2);
+    let m = if gamma2 == (Q - 1) / 32 { 16 } else { 44 };
     let (r1, r0) = decompose(r, gamma2);
     if !h {
         return r1;
@@ -2046,21 +2046,41 @@ macro_rules! define_mldsa_variant {
             }
 
             /// Signs `message` in hedged mode (recommended per FIPS 204 §5.2) using `rng`.
+            /// Hedged ML-DSA signing with empty context `""` (`rnd` drawn from `rng`).
             pub fn sign<R: RngCore + ?Sized>(
                 &self,
                 rng: &mut R,
                 message: &[u8],
             ) -> Result<$sig_ty, MlDsaError> {
+                self.sign_with_context(rng, message, &[])
+            }
+
+            /// Hedged ML-DSA signing under explicit `context` (`<= 255` bytes).
+            pub fn sign_with_context<R: RngCore + ?Sized>(
+                &self,
+                rng: &mut R,
+                message: &[u8],
+                context: &[u8],
+            ) -> Result<$sig_ty, MlDsaError> {
                 let mut rnd = [0u8; 32];
                 rng.fill_bytes(&mut rnd);
-                let res = self.sign_with_rnd(message, &[], &rnd);
+                let res = self.sign_with_rnd(message, context, &rnd);
                 rnd.zeroize();
                 res
             }
 
-            /// Fast scratch-accelerated hedged signing (carves expanded `A_hat` and all secret
-            /// polynomial workspaces from `scratch`; zero large stack arrays, volatile-zeroized on return).
+            /// Fast scratch-accelerated hedged signing with empty context `""`.
             pub fn sign_in<R: RngCore + ?Sized>(
+                &self,
+                scratch: &mut Scratch<'_>,
+                rng: &mut R,
+                message: &[u8],
+            ) -> Result<$sig_ty, MlDsaError> {
+                self.sign_in_with_context(scratch, rng, message, &[])
+            }
+
+            /// Fast scratch-accelerated hedged signing under explicit `context` (`<= 255` bytes).
+            pub fn sign_in_with_context<R: RngCore + ?Sized>(
                 &self,
                 scratch: &mut Scratch<'_>,
                 rng: &mut R,
@@ -2074,8 +2094,13 @@ macro_rules! define_mldsa_variant {
                 res
             }
 
-            /// Deterministic pure ML-DSA signing (`rnd = [0u8; 32]`, FIPS 204 §5.2).
-            pub fn sign_deterministic(
+            /// Deterministic pure ML-DSA signing (`rnd = [0u8; 32]`, empty context `""`).
+            pub fn sign_deterministic(&self, message: &[u8]) -> Result<$sig_ty, MlDsaError> {
+                self.sign_deterministic_with_context(message, &[])
+            }
+
+            /// Deterministic pure ML-DSA signing (`rnd = [0u8; 32]`, FIPS 204 §5.2) under `context`.
+            pub fn sign_deterministic_with_context(
                 &self,
                 message: &[u8],
                 context: &[u8],
@@ -2083,8 +2108,17 @@ macro_rules! define_mldsa_variant {
                 self.sign_with_rnd(message, context, &[0u8; 32])
             }
 
-            /// Scratch-backed deterministic pure ML-DSA signing (`rnd = [0u8; 32]`).
+            /// Scratch-backed deterministic pure ML-DSA signing (`rnd = [0u8; 32]`, empty context `""`).
             pub fn sign_deterministic_in(
+                &self,
+                scratch: &mut Scratch<'_>,
+                message: &[u8],
+            ) -> Result<$sig_ty, MlDsaError> {
+                self.sign_deterministic_in_with_context(scratch, message, &[])
+            }
+
+            /// Scratch-backed deterministic pure ML-DSA signing (`rnd = [0u8; 32]`) under `context`.
+            pub fn sign_deterministic_in_with_context(
                 &self,
                 scratch: &mut Scratch<'_>,
                 message: &[u8],
@@ -2209,6 +2243,28 @@ const CFG_87: DsaCfg = DsaCfg {
     z_poly_bytes: 640,
     w1_poly_bytes: 128,
 };
+
+/// Disassembly audit anchor keeping both scalar and SIMD ML-DSA `Poly` NTT/mul/decompose live under LTO.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __audit_mldsa_poly_ops(a: &mut [i32; N], b: &[i32; N]) -> u8 {
+    let mut pa = Poly(*a);
+    let mut pb = Poly(*b);
+    pa.ntt_with_features(CpuFeatures::BASELINE);
+    pb.ntt_with_features(CpuFeatures::BASELINE);
+    let mut prod = pa.mul_ntt_with_features(&pb, CpuFeatures::BASELINE);
+    prod.inv_ntt_with_features(CpuFeatures::BASELINE);
+    prod.ntt();
+    prod.inv_ntt();
+    let mut h = Choice::FALSE;
+    for (dst, &x) in a.iter_mut().zip(prod.0.iter()) {
+        let (p1, p0) = power2round(x);
+        let (d1, d0) = decompose(x, CFG_65.gamma2);
+        h |= make_hint_ct(d1, p1, CFG_44.gamma2);
+        *dst = p0.wrapping_add(d0);
+    }
+    h.unwrap_u8()
+}
 
 define_mldsa_variant!(
     "NIST FIPS 204 ML-DSA-44 (NIST Security Category 2).",

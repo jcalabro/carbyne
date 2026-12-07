@@ -595,7 +595,7 @@ impl<'a> MediaType<'a> {
     #[must_use]
     pub fn parse(raw: &'a str) -> Option<Self> {
         let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
-        let (essence, params) = match trimmed.as_bytes().iter().position(|&b| b == b';') {
+        let (essence, params) = match find_unquoted_delim(trimmed, b';') {
             Some(semi) => (
                 trimmed.get(..semi)?.trim_matches(|c| c == ' ' || c == '\t'),
                 trimmed
@@ -611,7 +611,11 @@ impl<'a> MediaType<'a> {
         let subtype = essence
             .get(slash + 1..)?
             .trim_matches(|c| c == ' ' || c == '\t');
-        if ty.is_empty() || subtype.is_empty() {
+        if ty.is_empty()
+            || subtype.is_empty()
+            || !ty.bytes().all(crate::types::is_tchar)
+            || !subtype.bytes().all(crate::types::is_tchar)
+        {
             return None;
         }
         Some(Self {
@@ -621,24 +625,112 @@ impl<'a> MediaType<'a> {
         })
     }
 
-    /// Extracts a parameter value (e.g. `boundary` or `charset`) from `params`.
+    /// Extracts a parameter value (e.g. `boundary` or `charset`) from `params` (quote-aware).
     #[must_use]
     pub fn param(self, name: &str) -> Option<&'a str> {
-        for part in self.params.split(';') {
+        let mut rem = self.params;
+        while !rem.is_empty() {
+            let (part, next) = match find_unquoted_delim(rem, b';') {
+                Some(semi) => (rem.get(..semi)?, rem.get(semi + 1..)?),
+                None => (rem, ""),
+            };
+            rem = next;
             let p = part.trim_matches(|c| c == ' ' || c == '\t');
             if let Some(eq) = p.as_bytes().iter().position(|&b| b == b'=') {
                 let k = p.get(..eq)?.trim_matches(|c| c == ' ' || c == '\t');
-                if k.eq_ignore_ascii_case(name) {
-                    let mut v = p.get(eq + 1..)?.trim_matches(|c| c == ' ' || c == '\t');
-                    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-                        v = v.get(1..v.len() - 1)?;
+                if !k.is_empty()
+                    && k.bytes().all(crate::types::is_tchar)
+                    && k.eq_ignore_ascii_case(name)
+                {
+                    let v = p.get(eq + 1..)?.trim_matches(|c| c == ' ' || c == '\t');
+                    if v.starts_with('"') {
+                        if v.len() >= 2 && is_valid_quoted_param(v.as_bytes()) {
+                            return v.get(1..v.len() - 1);
+                        }
+                        return None;
                     }
-                    return Some(v);
+                    if !v.is_empty() && v.bytes().all(crate::types::is_tchar) {
+                        return Some(v);
+                    }
+                    return None;
                 }
             }
         }
         None
     }
+
+    fn has_param_key(self, name: &str) -> bool {
+        let mut rem = self.params;
+        while !rem.is_empty() {
+            let (part, next) = find_unquoted_delim(rem, b';').map_or((rem, ""), |semi| {
+                (
+                    rem.get(..semi).unwrap_or(""),
+                    rem.get(semi + 1..).unwrap_or(""),
+                )
+            });
+            rem = next;
+            let p = part.trim_matches(|c| c == ' ' || c == '\t');
+            if let Some(eq) = p.as_bytes().iter().position(|&b| b == b'=') {
+                let k = p
+                    .get(..eq)
+                    .unwrap_or("")
+                    .trim_matches(|c| c == ' ' || c == '\t');
+                if k.eq_ignore_ascii_case(name) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn find_unquoted_delim(s: &str, delim: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if in_quotes {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == delim {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_valid_quoted_param(bytes: &[u8]) -> bool {
+    let Some(inner) = bytes.get(1..bytes.len().saturating_sub(1)) else {
+        return false;
+    };
+    if bytes.first() != Some(&b'"') || bytes.last() != Some(&b'"') {
+        return false;
+    }
+    let mut i = 0usize;
+    while let Some(&b) = inner.get(i) {
+        if b == b'\\' {
+            let Some(&esc) = inner.get(i + 1) else {
+                return false;
+            };
+            if !(esc == b'\t' || (esc >= 0x20 && esc != 0x7F)) {
+                return false;
+            }
+            i += 2;
+        } else if b == b'"' || !(b == b'\t' || (b >= 0x20 && b != 0x7F)) {
+            return false;
+        } else {
+            i += 1;
+        }
+    }
+    true
 }
 
 /// Selects the highest-priority offered media type matching an `Accept` header (RFC 9110 §12.5.1).
@@ -652,7 +744,16 @@ pub fn negotiate_accept<'a>(accept: &str, offered: &[&'a str]) -> Option<&'a str
         };
         let mut offer_q = 0u16;
         let mut offer_spec = 0u8;
-        for range in accept.split(',') {
+        let mut matched = false;
+        let mut rem = accept;
+        while !rem.is_empty() {
+            let (range, next) = find_unquoted_delim(rem, b',').map_or((rem, ""), |comma| {
+                (
+                    rem.get(..comma).unwrap_or(""),
+                    rem.get(comma + 1..).unwrap_or(""),
+                )
+            });
+            rem = next;
             let Some(rm) = MediaType::parse(range) else {
                 continue;
             };
@@ -667,13 +768,18 @@ pub fn negotiate_accept<'a>(accept: &str, offered: &[&'a str]) -> Option<&'a str
             } else {
                 continue;
             };
-            let q = rm.param("q").map_or(1000u16, parse_qvalue);
-            if spec > offer_spec {
+            let q = if rm.has_param_key("q") {
+                rm.param("q").map_or(0u16, parse_qvalue)
+            } else {
+                1000u16
+            };
+            if !matched || spec > offer_spec || (spec == offer_spec && q > offer_q) {
                 offer_spec = spec;
                 offer_q = q;
+                matched = true;
             }
         }
-        if offer_q > 0 {
+        if matched && offer_q > 0 {
             let replace = match best {
                 None => true,
                 Some((_, bq, bs)) => offer_q > bq || (offer_q == bq && offer_spec > bs),
@@ -688,15 +794,21 @@ pub fn negotiate_accept<'a>(accept: &str, offered: &[&'a str]) -> Option<&'a str
 
 fn parse_qvalue(s: &str) -> u16 {
     let b = s.as_bytes();
-    if b == b"1" || b == b"1.0" || b == b"1.00" || b == b"1.000" {
+    if b == b"1" || b == b"1." || b == b"1.0" || b == b"1.00" || b == b"1.000" {
         return 1000;
+    }
+    if b == b"0" || b == b"0." {
+        return 0;
     }
     let Some(rest) = b.strip_prefix(b"0.") else {
         return 0;
     };
+    if rest.len() > 3 {
+        return 0;
+    }
     let mut q = 0u16;
     let mut mult = 100u16;
-    for &ch in rest.iter().take(3) {
+    for &ch in rest {
         let d = ch.wrapping_sub(b'0');
         if d > 9 {
             return 0;

@@ -116,6 +116,40 @@ pub fn socket_local_addr(fd: Fd) -> Result<SocketAddr, Errno> {
     }
 }
 
+/// Queries the connected remote [`SocketAddr`] of `fd` via `SYS_GETPEERNAME`.
+pub fn socket_peer_addr(fd: Fd) -> Result<SocketAddr, Errno> {
+    if fd.as_raw() < 0 {
+        return Err(Errno::EBADF);
+    }
+    #[cfg(not(miri))]
+    {
+        let mut storage = SockAddrStorage::zeroed();
+        let addrlen = sys::getpeername_raw(fd, storage.as_mut_bytes())?;
+        storage.to_socket_addr(addrlen).map_err(|_| Errno::EINVAL)
+    }
+    #[cfg(miri)]
+    {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// Returns the connected remote [`SocketAddr`] if `conn` wraps an OS file descriptor.
+#[must_use]
+pub fn tcp_peer_addr(conn: &TcpConn) -> Option<SocketAddr> {
+    #[cfg(not(miri))]
+    {
+        match conn.raw_handle() {
+            RawIoHandle::OsFd(fd) => socket_peer_addr(fd).ok(),
+            _ => None,
+        }
+    }
+    #[cfg(miri)]
+    {
+        let _ = conn;
+        None
+    }
+}
+
 #[cfg(not(miri))]
 fn set_sockopt_i32(fd: Fd, level: usize, optname: usize, val: i32) -> Result<(), Errno> {
     let bytes = val.to_ne_bytes();
@@ -130,6 +164,8 @@ pub fn open_tcp_socket(ipv6: bool) -> Result<TcpConn, Errno> {
         const SOCK_STREAM: usize = 1;
         const IPPROTO_TCP: usize = 6;
         const TCP_NODELAY: usize = 1;
+        const IPPROTO_IPV6: usize = 41;
+        const IPV6_V6ONLY: usize = 26;
 
         let domain = if ipv6 {
             usize::from(AF_INET6)
@@ -140,6 +176,10 @@ pub fn open_tcp_socket(ipv6: bool) -> Result<TcpConn, Errno> {
             | (OpenFlags::NONBLOCK.bits() as usize)
             | (OpenFlags::CLOEXEC.bits() as usize);
         let fd = sys::socket_raw(domain, ty, 0)?;
+        if ipv6 && let Err(err) = set_sockopt_i32(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1) {
+            let _ = sys::close_fd(fd);
+            return Err(err);
+        }
         if let Err(err) = set_sockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1) {
             let _ = sys::close_fd(fd);
             return Err(err);
@@ -168,6 +208,8 @@ pub fn bind_tcp_listener(
         const SO_REUSEPORT: usize = 15;
         const IPPROTO_TCP: usize = 6;
         const TCP_NODELAY: usize = 1;
+        const IPPROTO_IPV6: usize = 41;
+        const IPV6_V6ONLY: usize = 26;
 
         let domain = match addr {
             SocketAddr::V4(_) => usize::from(AF_INET),
@@ -179,6 +221,9 @@ pub fn bind_tcp_listener(
         let fd = sys::socket_raw(domain, ty, 0)?;
 
         let setup_res = (|| -> Result<SocketAddr, Errno> {
+            if addr.is_ipv6() {
+                set_sockopt_i32(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)?;
+            }
             set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)?;
             if reuse_port {
                 set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, 1)?;
@@ -219,6 +264,8 @@ pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<(UdpSock, S
         const SOL_SOCKET: usize = 1;
         const SO_REUSEADDR: usize = 2;
         const SO_REUSEPORT: usize = 15;
+        const IPPROTO_IPV6: usize = 41;
+        const IPV6_V6ONLY: usize = 26;
 
         let domain = match addr {
             SocketAddr::V4(_) => usize::from(AF_INET),
@@ -230,8 +277,11 @@ pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<(UdpSock, S
         let fd = sys::socket_raw(domain, ty, 0)?;
 
         let setup_res = (|| -> Result<SocketAddr, Errno> {
-            set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)?;
+            if addr.is_ipv6() {
+                set_sockopt_i32(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)?;
+            }
             if reuse_port {
+                set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)?;
                 set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, 1)?;
             }
             let (storage, socklen) = addr.to_storage();

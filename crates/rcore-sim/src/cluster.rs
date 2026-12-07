@@ -573,11 +573,41 @@ impl<'a> SimEngine<'a> {
         self.net.bind_tcp_listener(node_id, port)
     }
 
+    pub fn bind_tcp_listener_v6(
+        &mut self,
+        node_id: u16,
+        port: u16,
+    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+        if !self.is_node_online(node_id) {
+            return Err(Errno::ENODEV);
+        }
+        self.net.bind_tcp_listener_v6(node_id, port)
+    }
+
+    pub fn bind_tcp_listener_typed(
+        &mut self,
+        node_id: u16,
+        port: u16,
+        ipv6: bool,
+    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+        if !self.is_node_online(node_id) {
+            return Err(Errno::ENODEV);
+        }
+        self.net.bind_tcp_listener_typed(node_id, port, ipv6)
+    }
+
     pub fn open_tcp_socket(&mut self, node_id: u16) -> Result<TcpConn, Errno> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
         self.net.open_tcp_socket(node_id)
+    }
+
+    pub fn open_tcp_socket_typed(&mut self, node_id: u16, ipv6: bool) -> Result<TcpConn, Errno> {
+        if !self.is_node_online(node_id) {
+            return Err(Errno::ENODEV);
+        }
+        self.net.open_tcp_socket_typed(node_id, ipv6)
     }
 
     pub fn bind_udp_socket(
@@ -589,6 +619,29 @@ impl<'a> SimEngine<'a> {
             return Err(Errno::ENODEV);
         }
         self.net.bind_udp_socket(node_id, port)
+    }
+
+    pub fn bind_udp_socket_v6(
+        &mut self,
+        node_id: u16,
+        port: u16,
+    ) -> Result<(UdpSock, SocketAddr), Errno> {
+        if !self.is_node_online(node_id) {
+            return Err(Errno::ENODEV);
+        }
+        self.net.bind_udp_socket_v6(node_id, port)
+    }
+
+    pub fn bind_udp_socket_typed(
+        &mut self,
+        node_id: u16,
+        port: u16,
+        ipv6: bool,
+    ) -> Result<(UdpSock, SocketAddr), Errno> {
+        if !self.is_node_online(node_id) {
+            return Err(Errno::ENODEV);
+        }
+        self.net.bind_udp_socket_typed(node_id, port, ipv6)
     }
 
     /// Returns `(ShardCtx<'a>, &'a IoPool<'a>)` for an online `(node_id, shard_id)`.

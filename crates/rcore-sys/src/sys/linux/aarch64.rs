@@ -70,6 +70,8 @@ pub(super) const SYS_LISTEN: usize = 201;
 #[cfg(not(miri))]
 pub(super) const SYS_GETSOCKNAME: usize = 204;
 #[cfg(not(miri))]
+pub(super) const SYS_GETPEERNAME: usize = 205;
+#[cfg(not(miri))]
 pub(super) const SYS_SETSOCKOPT: usize = 208;
 #[cfg(not(miri))]
 pub(super) const SYS_MUNMAP: usize = 215;

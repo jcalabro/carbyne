@@ -6,7 +6,7 @@ use rcore_bytes::InlineStr;
 use rcore_collections::InlineVec;
 
 use crate::dns::MAX_DNS_TEXT_NAME_LEN;
-use crate::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use crate::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 /// Default DNS server port (RFC 1035).
 pub const DNS_PORT: u16 = 53;
@@ -85,9 +85,19 @@ impl<'a> Iterator for HostsIter<'a> {
                 continue;
             };
             let (ip_tok, rest) = trimmed.split_at(ws);
-            let ip_no_zone = ip_tok.split('%').next().unwrap_or(ip_tok);
-            let Ok(ip) = IpAddr::parse_str(ip_no_zone) else {
-                continue;
+            let ip = if let Some((ip_part, zone_part)) = ip_tok.split_once('%') {
+                if zone_part.is_empty() {
+                    continue;
+                }
+                let Ok(v6) = Ipv6Addr::parse_str(ip_part) else {
+                    continue;
+                };
+                IpAddr::V6(v6)
+            } else {
+                let Ok(parsed) = IpAddr::parse_str(ip_tok) else {
+                    continue;
+                };
+                parsed
             };
             let rest_trimmed = rest.trim_matches([' ', '\t']);
             if rest_trimmed.is_empty() {
@@ -220,7 +230,7 @@ impl ResolvConfig {
                     for opt in args.split([' ', '\t']).filter(|t| !t.is_empty()) {
                         if opt == "rotate" {
                             cfg.rotate = true;
-                        } else if opt == "use-vc" {
+                        } else if opt == "use-vc" || opt == "tcp" {
                             cfg.use_vc = true;
                         } else if opt == "edns0" {
                             cfg.edns0 = true;
@@ -265,10 +275,35 @@ fn parse_nameserver_token(tok: &str) -> Option<SocketAddr> {
     if let Ok(sa) = SocketAddr::parse_str(tok) {
         return Some(sa);
     }
-    let no_zone = tok.split('%').next().unwrap_or(tok);
-    IpAddr::parse_str(no_zone)
+    if let Some((ip_part, zone_part)) = tok.split_once('%') {
+        if zone_part.is_empty() {
+            return None;
+        }
+        let v6 = Ipv6Addr::parse_str(ip_part).ok()?;
+        let scope_id = parse_u32_ascii(zone_part).unwrap_or(0);
+        return Some(SocketAddr::V6(SocketAddrV6::new(v6, DNS_PORT, 0, scope_id)));
+    }
+    IpAddr::parse_str(tok)
         .ok()
         .map(|ip| SocketAddr::new(ip, DNS_PORT))
+}
+
+fn parse_u32_ascii(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in s.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        if acc > u64::from(u32::MAX) {
+            return None;
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(acc as u32)
 }
 
 fn parse_u8_ascii(s: &str) -> Option<u8> {

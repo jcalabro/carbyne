@@ -42,7 +42,7 @@ impl From<Errno> for TlsStreamError {
 impl fmt::Display for TlsStreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Tls(e) => write!(f, "tls error: {e:?}"),
+            Self::Tls(e) => write!(f, "tls error: {e}"),
             Self::Io(e) => write!(f, "io error: {e:?}"),
             Self::UnexpectedEof => f.write_str("unexpected eof on tls stream"),
             Self::PoolExhausted => f.write_str("io buffer pool exhausted"),
@@ -50,6 +50,8 @@ impl fmt::Display for TlsStreamError {
         }
     }
 }
+
+impl core::error::Error for TlsStreamError {}
 
 /// Async TLS 1.3 stream pairing a [`TcpConn`] with a borrowed arena/pool-allocated [`TlsConn`].
 #[derive(Debug)]
@@ -77,20 +79,19 @@ impl<'t> TlsStream<'t> {
         stream.flush(ctx, io_pool, deadline).await?;
 
         while !stream.tls.is_connected() {
+            let max_rx = stream.tls.rx_wire_space();
+            if max_rx == 0 {
+                return Err(TlsStreamError::BufferFull);
+            }
             let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
-            let (res, buf) = ctx.recv_some(&stream.conn, buf, deadline).await;
+            let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
             let n = match res {
                 Ok(0) => return Err(TlsStreamError::UnexpectedEof),
                 Ok(n) => n,
                 Err(e) => return Err(TlsStreamError::Io(e)),
             };
-            let feed_res = stream.feed_client_slice(
-                buf.as_slice().get(..n).unwrap_or(&[]),
-                cfg,
-                server_name,
-                now,
-                rng,
-            );
+            let feed_res =
+                stream.feed_client_slice(buf.as_slice().get(..n).unwrap_or(&[]), cfg, now, rng);
             drop(buf);
             if let Err(err) = feed_res {
                 let _ = stream.flush(ctx, io_pool, deadline).await;
@@ -117,8 +118,12 @@ impl<'t> TlsStream<'t> {
         let mut stream = Self { conn, tls };
 
         while !stream.tls.is_connected() {
+            let max_rx = stream.tls.rx_wire_space();
+            if max_rx == 0 {
+                return Err(TlsStreamError::BufferFull);
+            }
             let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
-            let (res, buf) = ctx.recv_some(&stream.conn, buf, deadline).await;
+            let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
             let n = match res {
                 Ok(0) => return Err(TlsStreamError::UnexpectedEof),
                 Ok(n) => n,
@@ -140,14 +145,13 @@ impl<'t> TlsStream<'t> {
         &mut self,
         mut bytes: &[u8],
         cfg: &ClientConfig<'_>,
-        server_name: &ServerName,
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
         while !bytes.is_empty() {
-            let consumed = self.tls.feed_client(bytes, cfg, server_name, now, rng)?;
+            let consumed = self.tls.feed_client(bytes, cfg, now, rng)?;
             if consumed == 0 {
-                break;
+                return Err(TlsError::BufferFull);
             }
             bytes = bytes.get(consumed..).unwrap_or(&[]);
         }
@@ -164,7 +168,7 @@ impl<'t> TlsStream<'t> {
         while !bytes.is_empty() {
             let consumed = self.tls.feed_server(bytes, cfg, now, rng)?;
             if consumed == 0 {
-                break;
+                return Err(TlsError::BufferFull);
             }
             bytes = bytes.get(consumed..).unwrap_or(&[]);
         }
@@ -291,8 +295,12 @@ impl<'t> TlsStream<'t> {
             if self.tls.is_peer_closed() {
                 return Ok(0);
             }
+            let max_rx = self.tls.rx_wire_space();
+            if max_rx == 0 {
+                return Err(TlsStreamError::BufferFull);
+            }
             let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
-            let (res, buf) = ctx.recv_some(&self.conn, buf, deadline).await;
+            let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
             let got = match res {
                 Ok(0) => {
                     return if self.tls.is_peer_closed() && !self.tls.has_pending_rx_wire() {
@@ -360,8 +368,12 @@ impl<'t> TlsStream<'t> {
             if self.tls.is_peer_closed() {
                 return Ok(0);
             }
+            let max_rx = self.tls.rx_wire_space();
+            if max_rx == 0 {
+                return Err(TlsStreamError::BufferFull);
+            }
             let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
-            let (res, buf) = ctx.recv_some(&self.conn, buf, deadline).await;
+            let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
             let got = match res {
                 Ok(0) => {
                     return if self.tls.is_peer_closed() && !self.tls.has_pending_rx_wire() {
@@ -389,7 +401,7 @@ impl<'t> TlsStream<'t> {
         while !bytes.is_empty() {
             let consumed = self.tls.feed_connected(bytes)?;
             if consumed == 0 {
-                break;
+                return Err(TlsError::BufferFull);
             }
             bytes = bytes.get(consumed..).unwrap_or(&[]);
         }

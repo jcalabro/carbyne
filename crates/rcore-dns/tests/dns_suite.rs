@@ -60,7 +60,7 @@ fn test_dns_cache_ttl_and_eviction() {
     let mut ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
     let _ = ips.try_push(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
 
-    // TTL=0 is clamped to min_ttl (2s).
+    // RFC 1035 §3.2.1 / RFC 2181 §8: TTL=0 MUST NOT be cached.
     cache.put(
         &n1,
         DnsRecordType::A,
@@ -68,15 +68,36 @@ fn test_dns_cache_ttl_and_eviction() {
         0,
         t0,
     );
+    check(cache.get(&n1_lower, DnsRecordType::A, t0).is_none(), 10);
+
+    // TTL=1 (> 0) is clamped up to min_ttl (2s).
+    cache.put(
+        &n1,
+        DnsRecordType::A,
+        CachedOutcome::Addresses(ips.clone()),
+        1,
+        t0,
+    );
     check(
         cache.get(
             &n1_lower,
             DnsRecordType::A,
             Instant::from_nanos(2_500_000_000),
-        ) == Some(CachedOutcome::Addresses(ips)),
+        ) == Some(CachedOutcome::Addresses(ips.clone())),
         10,
     );
-    // Expired at t0 + 2s.
+    // Subsequent TTL=0 response evicts the previously cached entry immediately.
+    cache.put(
+        &n1,
+        DnsRecordType::A,
+        CachedOutcome::Addresses(ips.clone()),
+        0,
+        t0,
+    );
+    check(cache.get(&n1_lower, DnsRecordType::A, t0).is_none(), 10);
+
+    // Re-insert TTL=1 and verify expiration at t0 + 2s.
+    cache.put(&n1, DnsRecordType::A, CachedOutcome::Addresses(ips), 1, t0);
     check(
         cache
             .get(
@@ -87,6 +108,22 @@ fn test_dns_cache_ttl_and_eviction() {
             .is_none(),
         11,
     );
+
+    // Verify `DnsCacheKey` `Eq` + `Hash` law holds even when constructed with mixed case.
+    {
+        use core::hash::BuildHasher as _;
+        let hasher = rcore_hash::SipBuildHasher13::new(1, 2);
+        let k_up = rcore_dns::DnsCacheKey {
+            name: n1,
+            qtype: DnsRecordType::A,
+        };
+        let k_lo = rcore_dns::DnsCacheKey {
+            name: n1_lower,
+            qtype: DnsRecordType::A,
+        };
+        check(k_up == k_lo, 11);
+        check(hasher.hash_one(k_up) == hasher.hash_one(k_lo), 11);
+    }
 
     // Negative cache clamping (1000s -> neg_max_ttl = 10s).
     let nx = DnsName::parse("missing.example.com").unwrap();
@@ -352,13 +389,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
             let clk = SimClock {
                 now_ns: cli_clock_ns,
             };
-            let io = DnsIo {
-                ctx: ctx3,
-                udp: &cli_udp,
-                tcp_factory: tcp_pool,
-                pool: pool3,
-                clock: &clk,
-            };
+            let io = DnsIo::new(ctx3, &cli_udp, tcp_pool, pool3, &clk);
             let mut rng = cli_rng;
             let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
             let mut dg = 0xCBF2_9CE4_8422_2325u64;
@@ -373,12 +404,25 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
                 30,
             );
 
-            // 2. IP literal short-circuit.
+            // 2. IP literal short-circuit (raw IPv4 + bracketed IPv6 + invalid hostname rejection).
             out.clear();
             let r_lit = resolver_slot
                 .resolve_a(&io, &mut rng, "10.0.0.9", &mut out)
                 .await;
             check(r_lit == Ok(1), 31);
+            out.clear();
+            let r_v6_lit = resolver_slot
+                .resolve_ips(&io, &mut rng, "[::1]", &mut out)
+                .await;
+            check(
+                r_v6_lit == Ok(1) && out.as_slice() == [IpAddr::V6(Ipv6Addr::LOCALHOST)],
+                31,
+            );
+            out.clear();
+            let r_bad_host = resolver_slot
+                .resolve_a(&io, &mut rng, "[not-an-ip]", &mut out)
+                .await;
+            check(matches!(r_bad_host, Err(DnsError::InvalidName(_))), 31);
 
             // 3. Search domain + CNAME chain + TC=1 TCP fallback (`alias` -> `alias.svc.internal` -> `app.svc.internal`).
             out.clear();
@@ -566,13 +610,7 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
         let _ = ctx.close_raw(srv_tcp.into_raw(), None).await;
     });
     let _ = ctx.spawn(async move {
-        let io = DnsIo {
-            ctx,
-            udp: &cli_udp,
-            tcp_factory: &rcore_dns::OsSocketFactory,
-            pool,
-            clock,
-        };
+        let io = DnsIo::new(ctx, &cli_udp, &rcore_dns::OsSocketFactory, pool, clock);
         let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
         let res = resolver
             .resolve_a(&io, &mut rng, "e2e.rcore.local", &mut out)

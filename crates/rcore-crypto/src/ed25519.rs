@@ -146,7 +146,7 @@ impl Ed25519VerifyingKey {
     }
 
     /// Strict canonical Ed25519 signature verification (prevents malleability and cofactor
-    /// ambiguity: requires canonical `R`, `S < L`, non-small-order `R`, and `[S]B == R + [k]A`).
+    /// ambiguity: requires canonical `R`, `S < L`, non-small-order public key `A`, and `[S]B == R + [k]A`).
     pub fn verify_strict(
         &self,
         message: &[u8],
@@ -161,9 +161,6 @@ impl Ed25519VerifyingKey {
             return Err(Ed25519Error::InvalidSignature);
         }
         let r_point = EdwardsPoint::decompress(&r_bytes).ok_or(Ed25519Error::InvalidSignature)?;
-        if r_point.is_small_order().to_bool() {
-            return Err(Ed25519Error::InvalidSignature);
-        }
 
         // k = SHA-512(R || A || M) mod L
         let mut h = Sha512::new();

@@ -119,6 +119,9 @@ pub fn chacha20_xor_in_place(key: &[u8; 32], counter: u32, nonce: &[u8; 12], buf
 }
 
 /// Applies `ChaCha20` XOR in-place using an explicit [`CpuFeatures`] mask (for dual-ISA verification).
+///
+/// Aborts via `invariant!` if `counter + ceil(buf.len() / 64) > 2^32` (RFC 8439 §2.4 32-bit block
+/// counter exhaustion / keystream reuse guard).
 pub fn chacha20_xor_in_place_with_features(
     key: &[u8; 32],
     mut counter: u32,
@@ -129,6 +132,8 @@ pub fn chacha20_xor_in_place_with_features(
     if buf.is_empty() {
         return;
     }
+    let blocks = (buf.len() as u64).div_ceil(64);
+    rcore_sys::invariant!(u64::from(counter).saturating_add(blocks) <= (1u64 << 32));
     let features = features.intersection(CpuFeatures::cached());
     let mut kw = key_to_words(key);
     let nw = nonce_to_words(nonce);

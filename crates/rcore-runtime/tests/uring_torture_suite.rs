@@ -1370,7 +1370,10 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
     let ds_cfg = DiskSchedConfig {
         enabled: true,
         max_inflight_iops: 4,
-        max_inflight_bytes: 256 * 1024,
+        // Cap byte budget at one 128 KiB background write so that once a 4 KiB foreground read is
+        // admitted (`4 KiB + 128 KiB > 128 KiB`), inline tmpfs writes cannot churn in spare slots
+        // while Linux 6.1's `io-wq` worker completes the foreground tmpfs read.
+        max_inflight_bytes: 128 * 1024,
         quantum_bytes: 4096,
         write_weight_pct: 200,
         fsync_virtual_bytes: 16_384,

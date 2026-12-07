@@ -3,10 +3,24 @@
 //! 100% `#![forbid(unsafe_code)]`, constant-time tag verification via [`crate::subtle::ct_eq`],
 //! and volatile zeroization of padded key states on [`Drop`].
 
+use core::fmt;
+
 use crate::secret::Zeroize;
 use crate::sha2::{Digest, Sha256, Sha384, Sha512};
 use crate::sha3::{Sha3_256, Sha3_512};
 use crate::subtle::{Choice, ct_eq};
+
+/// Error returned when constant-time MAC authentication fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MacError;
+
+impl fmt::Display for MacError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MAC authentication tag mismatch")
+    }
+}
+
+impl core::error::Error for MacError {}
 
 /// Maximum supported hash block size for stack-allocated HMAC key pads (`SHA3-224` = 144 bytes).
 const MAX_BLOCK_LEN: usize = 144;
@@ -18,8 +32,8 @@ pub struct Hmac<D: Digest> {
     outer: D,
 }
 
-impl<D: Digest> core::fmt::Debug for Hmac<D> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl<D: Digest> fmt::Debug for Hmac<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hmac").finish_non_exhaustive()
     }
 }
@@ -94,9 +108,7 @@ impl<D: Digest> Hmac<D> {
         self.inner.update(data);
     }
 
-    /// Finalizes the authentication tag in place without cloning internal digest states.
-    #[must_use]
-    pub fn finalize_in_place(&mut self) -> D::Output {
+    fn finalize_in_place(&mut self) -> D::Output {
         let mut inner_hash = self.inner.finalize_in_place();
         self.outer.update(inner_hash.as_ref());
         inner_hash.zeroize();
@@ -111,12 +123,20 @@ impl<D: Digest> Hmac<D> {
     }
 
     /// Computes the tag and compares it against `expected_tag` in constant time.
-    #[must_use]
     pub fn verify(self, expected_tag: &[u8]) -> Choice {
         let mut actual = self.finalize();
         let eq = ct_eq(actual.as_ref(), expected_tag);
         actual.zeroize();
         eq
+    }
+
+    /// Computes the tag and verifies `expected_tag` in constant time, returning `Err(MacError)` on mismatch.
+    pub fn verify_tag(self, expected_tag: &[u8]) -> Result<(), MacError> {
+        if self.verify(expected_tag).to_bool() {
+            Ok(())
+        } else {
+            Err(MacError)
+        }
     }
 
     /// One-shot HMAC computation.
@@ -128,13 +148,22 @@ impl<D: Digest> Hmac<D> {
         h.finalize()
     }
 
-    /// One-shot constant-time HMAC verification.
-    #[must_use]
+    /// One-shot constant-time HMAC verification returning [`Choice`].
     #[inline]
     pub fn verify_mac(key: &[u8], data: &[u8], expected_tag: &[u8]) -> Choice {
         let mut h = Self::new(key);
         h.update(data);
         h.verify(expected_tag)
+    }
+
+    /// One-shot constant-time HMAC verification returning `Result<(), MacError>`.
+    #[inline]
+    pub fn verify_mac_tag(key: &[u8], data: &[u8], expected_tag: &[u8]) -> Result<(), MacError> {
+        if Self::verify_mac(key, data, expected_tag).to_bool() {
+            Ok(())
+        } else {
+            Err(MacError)
+        }
     }
 }
 

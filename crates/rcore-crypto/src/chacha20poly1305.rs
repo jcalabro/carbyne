@@ -6,6 +6,7 @@
 use core::fmt;
 
 use rcore_bytes::ByteBuf;
+use rcore_rand::RngCore;
 use rcore_sys::CpuFeatures;
 
 use crate::chacha20::{chacha20_block, chacha20_xor_in_place_with_features, hchacha20};
@@ -26,6 +27,8 @@ pub enum AeadError {
     BufferTooSmall,
     /// Input ciphertext is shorter than the 16-byte authentication tag.
     CiphertextTooShort,
+    /// Monotonic [`CounterNonce96`] sequence exhausted all `2^64` counter values.
+    NonceExhausted,
 }
 
 impl fmt::Display for AeadError {
@@ -36,12 +39,84 @@ impl fmt::Display for AeadError {
             Self::InvalidNonceLength => "invalid AEAD nonce length",
             Self::BufferTooSmall => "buffer capacity insufficient for AEAD tag",
             Self::CiphertextTooShort => "ciphertext shorter than 16-byte authentication tag",
+            Self::NonceExhausted => "96-bit AEAD counter nonce sequence exhausted",
         };
         f.write_str(msg)
     }
 }
 
 impl core::error::Error for AeadError {}
+
+/// Misuse-resistant monotonic 96-bit AEAD nonce generator (32-bit fixed prefix + 64-bit big-endian
+/// counter, NIST SP 800-38D §8.2.1 deterministic construction).
+///
+/// Refuses to wrap after `2^64` messages (`Err(AeadError::NonceExhausted)`), eliminating accidental
+/// nonce reuse with [`crate::aes_gcm::Aes256Gcm`] and [`ChaCha20Poly1305`].
+#[derive(Debug, Clone)]
+pub struct CounterNonce96 {
+    prefix: [u8; 4],
+    counter: u64,
+    exhausted: bool,
+}
+
+impl Zeroize for CounterNonce96 {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.prefix.zeroize();
+        self.counter.zeroize();
+        self.exhausted.zeroize();
+    }
+}
+
+impl Drop for CounterNonce96 {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl CounterNonce96 {
+    /// Creates a monotonic 96-bit nonce generator starting at counter `0` with `prefix`.
+    #[must_use]
+    #[inline]
+    pub const fn new(prefix: [u8; 4]) -> Self {
+        Self::with_start(prefix, 0)
+    }
+
+    /// Creates a monotonic 96-bit nonce generator starting at `initial_counter`.
+    #[must_use]
+    #[inline]
+    pub const fn with_start(prefix: [u8; 4], initial_counter: u64) -> Self {
+        Self {
+            prefix,
+            counter: initial_counter,
+            exhausted: false,
+        }
+    }
+
+    /// Returns the number of nonces emitted (or current counter value).
+    #[must_use]
+    #[inline]
+    pub const fn counter(&self) -> u64 {
+        self.counter
+    }
+
+    /// Emits the next unique 12-byte nonce, returning `Err(AeadError::NonceExhausted)` after `u64::MAX`.
+    pub fn next_nonce(&mut self) -> Result<[u8; 12], AeadError> {
+        if self.exhausted {
+            return Err(AeadError::NonceExhausted);
+        }
+        let cur = self.counter;
+        match cur.checked_add(1) {
+            Some(next) => self.counter = next,
+            None => self.exhausted = true,
+        }
+        let mut out = [0u8; 12];
+        out[..4].copy_from_slice(&self.prefix);
+        out[4..12].copy_from_slice(&cur.to_be_bytes());
+        Ok(out)
+    }
+}
 
 /// RFC 8439 maximum plaintext length: `(2^32 - 1) * 64` bytes (counter starts at 1).
 const MAX_CHACHA_PLAINTEXT: u64 = ((1u64 << 32) - 1) * 64;
@@ -117,7 +192,7 @@ impl ChaCha20Poly1305 {
 
         chacha20_xor_in_place_with_features(key, 1, nonce, buffer, self.features);
 
-        let tag = compute_poly1305_tag(&otk, aad, buffer);
+        let tag = compute_poly1305_tag(&otk, aad, buffer, self.features);
         otk.zeroize();
         Ok(tag)
     }
@@ -142,7 +217,7 @@ impl ChaCha20Poly1305 {
         otk.copy_from_slice(&otk_block[..32]);
         otk_block.zeroize();
 
-        let mut expected = compute_poly1305_tag(&otk, aad, buffer);
+        let mut expected = compute_poly1305_tag(&otk, aad, buffer, self.features);
         otk.zeroize();
         let ok = ct_eq_fixed(&expected, tag).to_bool();
         expected.zeroize();
@@ -303,10 +378,43 @@ impl XChaCha20Poly1305 {
         let (inner, subnonce) = self.derive_sub(nonce);
         inner.decrypt_in_place(&subnonce, aad, buf)
     }
+
+    /// Generates a fresh 192-bit random nonce from `rng`, encrypts `buffer` in-place, and returns
+    /// `(nonce, tag)`.
+    pub fn encrypt_in_place_detached_random_nonce<R: RngCore + ?Sized>(
+        &self,
+        rng: &mut R,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<([u8; 24], [u8; 16]), AeadError> {
+        let mut nonce = [0u8; 24];
+        rng.fill_bytes(&mut nonce);
+        let tag = self.encrypt_in_place_detached(&nonce, aad, buffer)?;
+        Ok((nonce, tag))
+    }
+
+    /// Generates a fresh 192-bit random nonce from `rng`, encrypts `buf` in-place, appends the
+    /// 16-byte tag, and returns the generated 24-byte `nonce`.
+    pub fn encrypt_in_place_random_nonce<R: RngCore + ?Sized>(
+        &self,
+        rng: &mut R,
+        aad: &[u8],
+        buf: &mut ByteBuf<'_>,
+    ) -> Result<[u8; 24], AeadError> {
+        let mut nonce = [0u8; 24];
+        rng.fill_bytes(&mut nonce);
+        self.encrypt_in_place(&nonce, aad, buf)?;
+        Ok(nonce)
+    }
 }
 
-fn compute_poly1305_tag(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let mut mac = Poly1305::new(otk);
+fn compute_poly1305_tag(
+    otk: &[u8; 32],
+    aad: &[u8],
+    ciphertext: &[u8],
+    features: CpuFeatures,
+) -> [u8; 16] {
+    let mut mac = Poly1305::with_features(otk, features);
     mac.update_padded(aad);
     mac.update_padded(ciphertext);
     let mut lens = [0u8; 16];

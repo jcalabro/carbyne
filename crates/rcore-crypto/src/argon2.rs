@@ -12,7 +12,7 @@ use rcore_alloc::{AllocError, Scratch};
 
 use crate::blake2::Blake2b;
 use crate::secret::Zeroize;
-use crate::subtle::{Choice, ct_eq};
+use crate::subtle::ct_eq;
 
 /// Argon2 specification version (`0x13` = v1.3, RFC 9106).
 pub const ARGON2_VERSION: u32 = 0x13;
@@ -172,6 +172,7 @@ pub enum Argon2Error {
     InputTooLong,
     OutputLenMismatch,
     WorkspaceTooSmall,
+    PasswordMismatch,
     Alloc(AllocError),
 }
 
@@ -187,6 +188,7 @@ impl fmt::Display for Argon2Error {
             Self::InputTooLong => "Argon2 input or output slice exceeds 2^32 - 1 bytes",
             Self::OutputLenMismatch => "Argon2 output slice length does not match params.tag_len",
             Self::WorkspaceTooSmall => "Argon2 caller workspace has fewer blocks than required",
+            Self::PasswordMismatch => "Argon2 password verification tag mismatch",
             Self::Alloc(_) => "Argon2 scratch allocation failed",
         };
         f.write_str(msg)
@@ -424,13 +426,16 @@ pub fn argon2id_in(
 }
 
 /// Verifies a password against an expected Argon2id hash in constant time.
+///
+/// Returns `Ok(())` on match or `Err(Argon2Error::PasswordMismatch)` if the password does not
+/// match `expected_tag`, preventing `Result<Choice, _>` `?`-operator misuse.
 pub fn argon2id_verify_in(
     scratch: &mut Scratch<'_>,
     params: Argon2Params,
     password: &[u8],
     salt: &[u8],
     expected_tag: &[u8],
-) -> Result<Choice, Argon2Error> {
+) -> Result<(), Argon2Error> {
     if params.variant != Argon2Variant::Argon2id {
         return Err(Argon2Error::InvalidVariant);
     }
@@ -451,9 +456,13 @@ pub fn argon2id_verify_in(
         computed.zeroize();
         return Err(e);
     }
-    let eq = ct_eq(computed, expected_tag);
+    let ok = ct_eq(computed, expected_tag).to_bool();
     computed.zeroize();
-    Ok(eq)
+    if ok {
+        Ok(())
+    } else {
+        Err(Argon2Error::PasswordMismatch)
+    }
 }
 
 #[allow(clippy::cast_possible_truncation)]
