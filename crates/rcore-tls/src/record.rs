@@ -46,6 +46,13 @@ impl Zeroize for AeadInstance {
     }
 }
 
+/// RFC 8446 §5.5 conservative per-key record limit for AES-GCM (`2^24` records, well under `2^24.5`).
+pub const AES_GCM_MAX_RECORDS: u64 = 1u64 << 24;
+/// Conservative per-key record limit for ChaCha20-Poly1305 (`2^36` records).
+pub const CHACHA20_MAX_RECORDS: u64 = 1u64 << 36;
+/// Headroom reserved before `max_records()` so `TlsConn` proactively rotates keys via `KeyUpdate`.
+pub const KEY_UPDATE_HEADROOM: u64 = 1024;
+
 /// One directional TLS 1.3 record protector (either read or write).
 pub struct RecordCipher {
     suite: CipherSuite,
@@ -123,6 +130,24 @@ impl RecordCipher {
         nonce
     }
 
+    /// Maximum number of records allowed under this traffic key per RFC 8446 §5.5.
+    #[must_use]
+    #[inline]
+    pub const fn max_records(&self) -> u64 {
+        match self.aead {
+            AeadInstance::Aes256Gcm(_) | AeadInstance::Aes128Gcm(_) => AES_GCM_MAX_RECORDS,
+            AeadInstance::ChaCha20Poly1305(_) => CHACHA20_MAX_RECORDS,
+        }
+    }
+
+    /// Returns `true` when this traffic key is within [`KEY_UPDATE_HEADROOM`] records of its
+    /// RFC 8446 §5.5 confidentiality limit and should rotate via `KeyUpdate`.
+    #[must_use]
+    #[inline]
+    pub const fn needs_key_update(&self) -> bool {
+        self.seq >= self.max_records().saturating_sub(KEY_UPDATE_HEADROOM)
+    }
+
     /// Encrypts `plaintext` with inner `content_type` into a complete TLS 1.3 wire record in `dst`.
     ///
     /// Returns the total wire bytes written (`5 + plaintext.len() + 1 + 16`).
@@ -135,7 +160,7 @@ impl RecordCipher {
         if plaintext.len() > MAX_PLAINTEXT_LEN {
             return Err(RecordError::RecordOverflow);
         }
-        if self.seq == u64::MAX {
+        if self.seq >= self.max_records() {
             return Err(RecordError::SequenceExhausted);
         }
         let inner_len = plaintext.len() + 1;
@@ -208,7 +233,7 @@ impl RecordCipher {
         if payload.len() < AEAD_TAG_LEN + 1 {
             return Err(RecordError::BadRecordMac);
         }
-        if self.seq == u64::MAX {
+        if self.seq >= self.max_records() {
             return Err(RecordError::SequenceExhausted);
         }
 

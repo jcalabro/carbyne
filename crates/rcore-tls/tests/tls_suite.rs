@@ -1674,6 +1674,161 @@ mod async_tests {
         let _ = reactor.run_until_done();
         invariant!(ok_flag.get());
     }
+
+    pub(super) fn test_truncation_attack_and_aead_limits() {
+        use super::build_cert_into;
+        use core::cell::Cell;
+        use rcore_crypto::Ed25519SigningKey;
+        use rcore_sim::map_sim_memory;
+        use rcore_tls::{
+            AES_GCM_MAX_RECORDS, CHACHA20_MAX_RECORDS, KeySchedule, RecordCipher, TlsStreamError,
+            TrafficKeyMaterial,
+        };
+
+        // 1. Verify RFC 8446 §5.5 AEAD per-key record limits.
+        for (suite, expected) in [
+            (CipherSuite::TlsAes256GcmSha384, AES_GCM_MAX_RECORDS),
+            (CipherSuite::TlsAes128GcmSha256, AES_GCM_MAX_RECORDS),
+            (CipherSuite::TlsChaCha20Poly1305Sha256, CHACHA20_MAX_RECORDS),
+        ] {
+            let (_, hs) =
+                KeySchedule::derive_handshake(suite, &[0x55; 32], &[0x11; 48][..suite.hash_len()]);
+            let mat = TrafficKeyMaterial::derive(suite, &hs.server_handshake_traffic);
+            let cipher = RecordCipher::new(&mat);
+            invariant_eq!(cipher.max_records(), expected);
+            invariant!(!cipher.needs_key_update());
+        }
+
+        // 2. Verify RFC 8446 §6.1 truncation defense: raw TCP FIN without `close_notify` MUST
+        //    return `Err(TlsStreamError::UnexpectedEof)` instead of `Ok(0)`.
+        let mut mem = map_sim_memory(8 * 1024 * 1024).expect("sim mem");
+        let mut arena = mem.arena();
+        let mut cfg = SimConfig::new(Seed::from_u64(0x7201_0001), 2, 1);
+        cfg.profile = SwarmProfile::healthy();
+        cfg.io_bufs_per_shard = 24;
+        let mut sim = SimEngine::new_in(&mut arena, cfg).expect("sim");
+
+        let (ln, addr) = sim.bind_tcp_listener(0, 8443).expect("bind");
+        let cli_sock = sim.open_tcp_socket(1).expect("sock");
+
+        let mut rng = rng_u64(0x7201_0002);
+        let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let mut root_der = [0u8; 8192];
+        let rlen = build_cert_into(
+            &CertBuilderParams {
+                serial: 1,
+                subject_cn: "trunc-ca",
+                issuer_cn: "trunc-ca",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &root_k,
+            &root_k,
+            &mut rng,
+            &mut root_der,
+        );
+        let mut leaf_der = [0u8; 8192];
+        let llen = build_cert_into(
+            &CertBuilderParams {
+                serial: 2,
+                subject_cn: "trunc.local",
+                issuer_cn: "trunc-ca",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["trunc.local"],
+                san_ips: &[],
+            },
+            &leaf_k,
+            &root_k,
+            &mut rng,
+            &mut leaf_der,
+        );
+
+        let root_slice = arena.alloc_copied(rlen, 0u8).expect("rs");
+        root_slice.copy_from_slice(&root_der[..rlen]);
+        let leaf_slice = arena.alloc_copied(llen, 0u8).expect("ls");
+        leaf_slice.copy_from_slice(&leaf_der[..llen]);
+        let leaf_k_ref: &_ = arena.alloc_val(leaf_k).expect("lk");
+        let srv_id: &_ = arena
+            .alloc_val(TlsIdentity::new(&[leaf_slice], leaf_k_ref).expect("id"))
+            .expect("id2");
+        let scfg: &_ = arena.alloc_val(ServerConfig::new(srv_id)).expect("scfg");
+        let mut trust_val = TrustStore::new();
+        trust_val.add_der(root_slice).expect("trust");
+        let trust: &_ = arena.alloc_val(trust_val).expect("t");
+        let ccfg: &_ = arena.alloc_val(ClientConfig::new(trust)).expect("ccfg");
+        let cli_tls = arena.carve_tls_conn().expect("ct");
+        let srv_tls = arena.carve_tls_conn().expect("st");
+        let trunc_detected: &_ = arena.alloc_val(Cell::new(false)).expect("flag");
+
+        if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+            let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+                let mut srng = rng_u64(0x7201_0003);
+                let conn = ctx0.accept(&ln, None).await.expect("accept");
+                let mut tls =
+                    TlsStream::accept(ctx0, pool0, conn, srv_tls, scfg, now_ts(), &mut srng, None)
+                        .await
+                        .expect("accept tls");
+                tls.write_all(ctx0, pool0, b"partial-data", None)
+                    .await
+                    .expect("w");
+                // Deliberately close raw TCP WITHOUT sending TLS `close_notify` (truncation attack!).
+                let (raw_tcp, _) = tls.into_inner();
+                let _ = ctx0
+                    .shutdown(&raw_tcp, rcore_io::ShutdownHow::Write, None)
+                    .await;
+                let _ = ctx0.close_raw(raw_tcp.into_raw(), None).await;
+                let _ = ctx0.close_raw(ln.into_raw(), None).await;
+            });
+        }
+        if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+            let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+                let mut crng = rng_u64(0x7201_0004);
+                ctx1.connect(&cli_sock, addr, None).await.expect("connect");
+                let sni = ServerName::parse("trunc.local").expect("sni");
+                let mut tls = TlsStream::connect(
+                    ctx1,
+                    pool1,
+                    cli_sock,
+                    cli_tls,
+                    ccfg,
+                    &sni,
+                    now_ts(),
+                    &mut crng,
+                    None,
+                )
+                .await
+                .expect("connect tls");
+                let mut buf = [0u8; 32];
+                let n = tls
+                    .read_some(ctx1, pool1, &mut buf, None)
+                    .await
+                    .expect("first read");
+                invariant_eq!(&buf[..n], b"partial-data");
+                // Next read hits raw TCP FIN without `close_notify` -> MUST return Err(UnexpectedEof)!
+                let r2 = tls.read_some(ctx1, pool1, &mut buf, None).await;
+                if matches!(r2, Err(TlsStreamError::UnexpectedEof)) {
+                    trunc_detected.set(true);
+                }
+                let (raw_tcp, _) = tls.into_inner();
+                let _ = ctx1.close_raw(raw_tcp.into_raw(), None).await;
+            });
+        }
+
+        let _ = sim.run_until(2_000_000_000, 100_000);
+        invariant!(trunc_detected.get());
+    }
 }
 
 fn main(args: ProcessArgs) -> i32 {
@@ -1704,6 +1859,8 @@ fn main(args: ProcessArgs) -> i32 {
 
     #[cfg(not(miri))]
     async_tests::test_sim_swarm_dst();
+    #[cfg(not(miri))]
+    async_tests::test_truncation_attack_and_aead_limits();
 
     #[cfg(all(not(miri), target_os = "linux"))]
     async_tests::test_linux_uring_e2e(&args, allow_enosys);

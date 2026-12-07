@@ -880,6 +880,14 @@ impl TlsConn {
             return Err(TlsError::Closed);
         }
         self.compact_tx();
+        // RFC 8446 §5.5: proactively rotate traffic keys before hitting AEAD confidentiality limit.
+        if self
+            .write_cipher
+            .as_ref()
+            .is_some_and(RecordCipher::needs_key_update)
+        {
+            self.initiate_key_update(false)?;
+        }
         let mut written = 0usize;
         while written < plaintext.len() {
             let space = TX_WIRE_CAP.saturating_sub(self.tx_wire_len);

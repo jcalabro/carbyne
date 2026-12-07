@@ -30,7 +30,9 @@ pub use crate::key_schedule::{
     HashSecret, KeySchedule, TrafficKeyMaterial, TranscriptHash, compute_finished_verify_data,
     derive_secret, hkdf_expand_label, next_traffic_secret, verify_finished_data,
 };
-pub use crate::record::{RecordCipher, RecordError};
+pub use crate::record::{
+    AES_GCM_MAX_RECORDS, CHACHA20_MAX_RECORDS, KEY_UPDATE_HEADROOM, RecordCipher, RecordError,
+};
 pub use crate::stream::{TlsStream, TlsStreamError};
 pub use crate::wire::{
     AlertDescription, AlertLevel, CipherSuite, ContentType, HandshakeType, NamedGroup,

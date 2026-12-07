@@ -257,7 +257,9 @@ impl<'t> TlsStream<'t> {
 
     /// Reads decrypted plaintext into `dst`.
     ///
-    /// Returns `Ok(0)` once the peer sends `close_notify` (or clean EOF) and buffered plaintext is drained.
+    /// Returns `Ok(0)` only after the peer sends an authenticated TLS `close_notify` alert and
+    /// buffered plaintext is drained. Raw TCP EOF without `close_notify` returns
+    /// [`TlsStreamError::UnexpectedEof`] (RFC 8446 §6.1 truncation defense).
     pub async fn read_some<'rt>(
         &mut self,
         ctx: ShardCtx<'rt>,
@@ -292,7 +294,13 @@ impl<'t> TlsStream<'t> {
             let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
             let (res, buf) = ctx.recv_some(&self.conn, buf, deadline).await;
             let got = match res {
-                Ok(0) => return Ok(0),
+                Ok(0) => {
+                    return if self.tls.is_peer_closed() && !self.tls.has_pending_rx_wire() {
+                        Ok(0)
+                    } else {
+                        Err(TlsStreamError::UnexpectedEof)
+                    };
+                }
                 Ok(n) => n,
                 Err(e) => return Err(TlsStreamError::Io(e)),
             };
@@ -310,7 +318,8 @@ impl<'t> TlsStream<'t> {
 
     /// Reads decrypted plaintext directly into a caller-managed [`StreamBuf`].
     ///
-    /// Returns `Ok(0)` on clean peer `close_notify` or EOF.
+    /// Returns `Ok(0)` only on authenticated peer `close_notify`; raw TCP EOF without
+    /// `close_notify` returns [`TlsStreamError::UnexpectedEof`] (RFC 8446 §6.1 truncation defense).
     pub async fn read_into_stream<'rt>(
         &mut self,
         ctx: ShardCtx<'rt>,
@@ -354,7 +363,13 @@ impl<'t> TlsStream<'t> {
             let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
             let (res, buf) = ctx.recv_some(&self.conn, buf, deadline).await;
             let got = match res {
-                Ok(0) => return Ok(0),
+                Ok(0) => {
+                    return if self.tls.is_peer_closed() && !self.tls.has_pending_rx_wire() {
+                        Ok(0)
+                    } else {
+                        Err(TlsStreamError::UnexpectedEof)
+                    };
+                }
                 Ok(n) => n,
                 Err(e) => return Err(TlsStreamError::Io(e)),
             };
