@@ -1105,6 +1105,195 @@ fn test_adversarial_sp2_regressions() {
     }
 }
 
+#[cfg(not(miri))]
+#[allow(clippy::future_not_send)]
+async fn recv_exact_into<'b>(
+    ctx: rcore_runtime::ShardCtx<'b>,
+    conn: &rcore_io::TcpConn,
+    mut buf: rcore_io::IoBuf<'b>,
+    dst: &mut [u8],
+) -> Option<rcore_io::IoBuf<'b>> {
+    let mut got = 0usize;
+    while got < dst.len() {
+        buf.clear();
+        let (rr, b2) = ctx.recv_some(conn, buf, None).await;
+        buf = b2;
+        let Ok(n) = rr else { return None };
+        if n == 0 {
+            return None;
+        }
+        let take = n.min(dst.len() - got);
+        dst[got..got + take].copy_from_slice(&buf.as_slice()[..take]);
+        got += take;
+    }
+    Some(buf)
+}
+
+#[cfg(not(miri))]
+fn pq_verify_and_encrypt(
+    verifying_key: &rcore_crypto::Ed25519MlDsa65VerifyingKey,
+    wire: &[u8],
+    rng: &mut Rng,
+    out: &mut [u8],
+) {
+    let (pk_bytes, sig_bytes) = wire.split_at(rcore_crypto::X25519MlKem768PublicKey::LEN);
+    let srv_sig = rcore_crypto::Ed25519MlDsa65Signature::from_bytes(sig_bytes).unwrap();
+    verifying_key.verify(pk_bytes, &srv_sig).unwrap();
+    let srv_pk = rcore_crypto::X25519MlKem768PublicKey::from_bytes(pk_bytes).unwrap();
+    let (ct, shared) = srv_pk.encapsulate(rng).unwrap();
+    let aead_key = shared.derive_key(b"rcore-sim-pq-v1");
+    let aead = rcore_crypto::Aes256Gcm::new(aead_key.expose_secret());
+    let mut payload = *b"post-quantum deterministic msg!!";
+    let tag = aead
+        .encrypt_in_place_detached(&[0x42u8; 12], b"sim-aad", &mut payload)
+        .unwrap();
+    out[..1120].copy_from_slice(&ct.to_bytes());
+    out[1120..1152].copy_from_slice(&payload);
+    out[1152..1168].copy_from_slice(&tag);
+}
+
+#[cfg(not(miri))]
+fn pq_decrypt_and_hash(kem_decaps: &rcore_crypto::X25519MlKem768SecretKey, rx: &[u8]) -> [u8; 32] {
+    let ct = rcore_crypto::X25519MlKem768Ciphertext::from_bytes(&rx[..1120]).unwrap();
+    let aead_key = kem_decaps
+        .decapsulate(&ct)
+        .unwrap()
+        .derive_key(b"rcore-sim-pq-v1");
+    let aead = rcore_crypto::Aes256Gcm::new(aead_key.expose_secret());
+    let mut msg = [0u8; 32];
+    let mut tag = [0u8; 16];
+    msg.copy_from_slice(&rx[1120..1152]);
+    tag.copy_from_slice(&rx[1152..1168]);
+    let mut bad_tag = tag;
+    bad_tag[0] ^= 1;
+    check(
+        aead.decrypt_in_place_detached(&[0x42u8; 12], b"sim-aad", &mut msg, &bad_tag)
+            == Err(rcore_crypto::AeadError::AuthenticationFailed),
+        140,
+    );
+    aead.decrypt_in_place_detached(&[0x42u8; 12], b"sim-aad", &mut msg, &tag)
+        .unwrap();
+    rcore_crypto::blake3(&msg)
+}
+
+/// Gate 5 DST proof: deterministic hybrid PQ (`X25519MlKem768` + `Aes256Gcm` + `Ed25519MlDsa65`)
+/// authenticated session over hostile `SimEngine` (`SimNet` adversarial TCP splits, bit-flip
+/// detection, and bit-identical replay from a single 64-bit seed).
+#[cfg(not(miri))]
+fn run_pq_sim_session(seed_val: u64) -> [u8; 32] {
+    use rcore_crypto::{
+        Ed25519MlDsa65, Ed25519MlDsa65Signature, X25519MlKem768, X25519MlKem768Ciphertext,
+        X25519MlKem768PublicKey,
+    };
+
+    let mut map = map_sim_memory(16 * 1024 * 1024).unwrap();
+    let mut arena = map.arena();
+    let mut cfg = SimConfig::new(Seed::from_u64(seed_val), 2, 1);
+    cfg.profile = SwarmProfile::healthy();
+    cfg.io_bufs_per_shard = 32;
+    cfg.io_buf_size = 4096;
+    let mut sim = SimEngine::new_in(&mut arena, cfg).unwrap();
+
+    let (listener, saddr) = sim.bind_tcp_listener(0, 8443).unwrap();
+    let client_sock = sim.open_tcp_socket(1).unwrap();
+
+    let mut rng_srv = Rng::from_seed(Seed::from_u64(seed_val).derive(b"pq-srv", 0));
+    let mut rng_cli = Rng::from_seed(Seed::from_u64(seed_val).derive(b"pq-cli", 0));
+    let (signing_key, verifying_key_val) = Ed25519MlDsa65::generate(&mut rng_srv);
+
+    let transcript = arena.alloc_val(Cell::new([0u8; 32])).unwrap();
+    let transcript_ref: &_ = transcript;
+    let mut scratch_srv = arena.carve_scratch(128 * 1024, Align::CACHE_LINE).unwrap();
+    let (kem_decaps_val, kem_encaps) = X25519MlKem768::generate(&mut rng_srv);
+    let pk_wire: &[_] = arena.alloc_val(kem_encaps.to_bytes()).unwrap();
+    let pk_sig = signing_key
+        .sign_in(&mut scratch_srv, &mut rng_srv, pk_wire)
+        .unwrap();
+    let sig_wire: &[_] = arena.alloc_val(pk_sig.to_bytes()).unwrap();
+    let kem_decaps: &_ = arena.alloc_val(kem_decaps_val).unwrap();
+    let verifying_key: &_ = arena.alloc_val(verifying_key_val).unwrap();
+    let srv_rx: &mut [u8] = arena
+        .alloc_zeroed::<u8>(X25519MlKem768Ciphertext::LEN + 48)
+        .unwrap();
+    let cli_wire: &mut [u8] = arena
+        .alloc_zeroed::<u8>(X25519MlKem768PublicKey::LEN + Ed25519MlDsa65Signature::LEN)
+        .unwrap();
+
+    if let Some((sctx, spool)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let Ok(conn) = sctx.accept(&listener, None).await else {
+                rcore_sys::exit(143);
+            };
+            let Some(buf) = spool.acquire_one() else {
+                rcore_sys::exit(144);
+            };
+            // Wait for ClientHello before replying (ensures both halves completed TCP handshake).
+            let mut hello = [0u8; 4];
+            let Some(mut buf) = recv_exact_into(sctx, &conn, buf, &mut hello).await else {
+                rcore_sys::exit(144);
+            };
+            check(&hello == b"PQH1", 144);
+            buf.clear();
+            let _ = buf.resize_zeroed(pk_wire.len());
+            buf.as_mut_slice().copy_from_slice(pk_wire);
+            let (sr1, mut buf) = sctx.send_all(&conn, buf, None).await;
+            buf.clear();
+            let _ = buf.resize_zeroed(sig_wire.len());
+            buf.as_mut_slice().copy_from_slice(sig_wire);
+            let (sr2, buf) = sctx.send_all(&conn, buf, None).await;
+            check(sr1.is_ok() && sr2.is_ok(), 145);
+            check(
+                recv_exact_into(sctx, &conn, buf, srv_rx).await.is_some(),
+                146,
+            );
+            transcript_ref.set(pq_decrypt_and_hash(kem_decaps, srv_rx));
+            let _ = sctx.close_raw(conn.into_raw(), None).await;
+            let _ = sctx.close_raw(listener.into_raw(), None).await;
+        });
+    }
+
+    if let Some((cctx, cpool)) = sim.shard_handles(1, ShardId::new(0)) {
+        let _ = sim.spawn_on(1, ShardId::new(0), async move {
+            check(cctx.connect(&client_sock, saddr, None).await.is_ok(), 147);
+            let Some(mut buf) = cpool.acquire_one() else {
+                rcore_sys::exit(148);
+            };
+            let _ = buf.resize_zeroed(4);
+            buf.as_mut_slice().copy_from_slice(b"PQH1");
+            let (sh, buf) = cctx.send_all(&client_sock, buf, None).await;
+            check(sh.is_ok(), 148);
+            let Some(mut buf) = recv_exact_into(cctx, &client_sock, buf, cli_wire).await else {
+                rcore_sys::exit(149);
+            };
+            buf.clear();
+            let _ = buf.resize_zeroed(1120 + 48);
+            pq_verify_and_encrypt(verifying_key, cli_wire, &mut rng_cli, buf.as_mut_slice());
+            let (sr, _buf) = cctx.send_all(&client_sock, buf, None).await;
+            check(sr.is_ok(), 150);
+            let _ = cctx.close_raw(client_sock.into_raw(), None).await;
+        });
+    }
+
+    // Inject a brief blackhole mid-handshake, then heal and verify completion.
+    let _ = sim.run_until(2_000_000, 10_000);
+    sim.net_mut().set_link_state(0, 1, LinkState::Blackhole);
+    let _ = sim.run_until(6_000_000, 10_000);
+    sim.heal_network();
+    let _ = sim.run_until(80_000_000, 100_000);
+    transcript.get()
+}
+
+#[cfg(not(miri))]
+fn test_deterministic_pq_crypto_over_sim_net() {
+    let h1 = run_pq_sim_session(0xDEAD_BEEF_CAFE_0005);
+    let h2 = run_pq_sim_session(0xDEAD_BEEF_CAFE_0005);
+    check(
+        h1 == rcore_crypto::blake3(b"post-quantum deterministic msg!!"),
+        141,
+    );
+    check(h1 == h2, 142);
+}
+
 fn main(_args: rcore_sys::ProcessArgs) -> i32 {
     test_inductive_event_wheel_oracle();
     #[cfg(not(miri))]
@@ -1116,6 +1305,7 @@ fn main(_args: rcore_sys::ProcessArgs) -> i32 {
         test_fault_shrinker_and_dfs_explorer();
         test_confinement_multishot_sendzc_and_cli();
         test_adversarial_sp2_regressions();
+        test_deterministic_pq_crypto_over_sim_net();
     }
     let _ = rcore_sys::write_stdout_all(b"sim_suite ok\n");
     0

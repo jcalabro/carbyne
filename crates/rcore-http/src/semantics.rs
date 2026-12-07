@@ -54,6 +54,32 @@ impl<'a> ETag<'a> {
     }
 }
 
+/// Formats a strong content-addressed HTTP `ETag` (`"<32-hex-chars>"`) derived from the first
+/// 128 bits of `BLAKE3(body)` into `out` (zero heap allocation, dogfoods `rcore-crypto::blake3`).
+pub fn write_blake3_etag<'a>(body: &[u8], out: &'a mut ByteBuf<'_>) -> Result<&'a str, CapError> {
+    let digest = rcore_crypto::blake3(body);
+    let start = out.len();
+    out.put_u8(b'"')?;
+    for &b in &digest[..16] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let hi = HEX.get((b >> 4) as usize).copied().unwrap_or(b'0');
+        let lo = HEX.get((b & 0x0F) as usize).copied().unwrap_or(b'0');
+        out.put_u8(hi)?;
+        out.put_u8(lo)?;
+    }
+    out.put_u8(b'"')?;
+    let written = out.as_bytes().get(start..).unwrap_or(&[]);
+    Ok(core::str::from_utf8(written).unwrap_or(""))
+}
+
+/// Compares two HTTP authentication tokens (Bearer, API key, CSRF token, HMAC header) in constant
+/// time via `rcore-crypto::subtle::ct_eq` to prevent timing side-channel leaks.
+#[must_use]
+#[inline]
+pub fn constant_time_token_eq(presented: &[u8], expected: &[u8]) -> bool {
+    rcore_crypto::subtle::ct_eq(presented, expected).to_bool()
+}
+
 /// Checks if `header_val` (quote-aware comma-separated entity-tags or `*`) matches `current`.
 #[must_use]
 pub fn etag_list_matches(header_val: &str, current: Option<ETag<'_>>, strong: bool) -> bool {

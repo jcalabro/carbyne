@@ -1,0 +1,160 @@
+//! RFC 2104 HMAC (`Hmac<D>`, `HmacSha256`, `HmacSha384`, `HmacSha512`, `HmacSha3_256`).
+//!
+//! 100% `#![forbid(unsafe_code)]`, constant-time tag verification via [`crate::subtle::ct_eq`],
+//! and volatile zeroization of padded key states on [`Drop`].
+
+use crate::secret::Zeroize;
+use crate::sha2::{Digest, Sha256, Sha384, Sha512};
+use crate::sha3::Sha3_256;
+use crate::subtle::{Choice, ct_eq};
+
+/// Maximum supported hash block size for stack-allocated HMAC key pads (`SHA3-256` = 136 bytes).
+const MAX_BLOCK_LEN: usize = 136;
+
+/// Streaming RFC 2104 HMAC parameterized over any [`Digest`].
+#[derive(Clone)]
+pub struct Hmac<D: Digest> {
+    inner: D,
+    outer: D,
+}
+
+impl<D: Digest> core::fmt::Debug for Hmac<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Hmac").finish_non_exhaustive()
+    }
+}
+
+impl<D: Digest> Zeroize for Hmac<D> {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.inner.zeroize();
+        self.outer.zeroize();
+    }
+}
+
+impl<D: Digest> Drop for Hmac<D> {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl<D: Digest> Hmac<D> {
+    /// Initializes an HMAC state from an arbitrary-length `key`.
+    #[must_use]
+    pub fn new(key: &[u8]) -> Self {
+        rcore_sys::invariant!(D::BLOCK_LEN <= MAX_BLOCK_LEN);
+        let mut key_block = [0u8; MAX_BLOCK_LEN];
+        let block_len = D::BLOCK_LEN;
+
+        if key.len() > block_len {
+            let mut hashed = D::digest(key);
+            let h_bytes = hashed.as_ref();
+            if let Some(dst) = key_block.get_mut(..h_bytes.len()) {
+                dst.copy_from_slice(h_bytes);
+            }
+            hashed.zeroize();
+        } else if let Some(dst) = key_block.get_mut(..key.len()) {
+            dst.copy_from_slice(key);
+        }
+
+        let mut ipad = [0x36u8; MAX_BLOCK_LEN];
+        let mut opad = [0x5Cu8; MAX_BLOCK_LEN];
+        for i in 0..block_len {
+            if let (Some(k), Some(ip), Some(op)) =
+                (key_block.get(i), ipad.get_mut(i), opad.get_mut(i))
+            {
+                *ip ^= *k;
+                *op ^= *k;
+            }
+        }
+
+        let mut inner = D::new();
+        let mut outer = D::new();
+        if let Some(ip) = ipad.get(..block_len) {
+            inner.update(ip);
+        }
+        if let Some(op) = opad.get(..block_len) {
+            outer.update(op);
+        }
+
+        key_block.zeroize();
+        ipad.zeroize();
+        opad.zeroize();
+
+        Self { inner, outer }
+    }
+
+    /// Absorbs `data` into the HMAC.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finalizes and returns the authentication tag.
+    #[must_use]
+    pub fn finalize(self) -> D::Output {
+        let mut inner_hash = self.inner.clone().finalize();
+        let mut outer = self.outer.clone();
+        outer.update(inner_hash.as_ref());
+        inner_hash.zeroize();
+        outer.finalize()
+    }
+
+    /// Computes the tag and compares it against `expected_tag` in constant time.
+    #[must_use]
+    pub fn verify(self, expected_tag: &[u8]) -> Choice {
+        let mut actual = self.finalize();
+        let eq = ct_eq(actual.as_ref(), expected_tag);
+        actual.zeroize();
+        eq
+    }
+
+    /// One-shot HMAC computation.
+    #[must_use]
+    #[inline]
+    pub fn mac(key: &[u8], data: &[u8]) -> D::Output {
+        let mut h = Self::new(key);
+        h.update(data);
+        h.finalize()
+    }
+
+    /// One-shot constant-time HMAC verification.
+    #[must_use]
+    #[inline]
+    pub fn verify_mac(key: &[u8], data: &[u8], expected_tag: &[u8]) -> Choice {
+        let mut h = Self::new(key);
+        h.update(data);
+        h.verify(expected_tag)
+    }
+}
+
+/// HMAC-SHA256 (RFC 2104 + FIPS 180-4).
+pub type HmacSha256 = Hmac<Sha256>;
+/// HMAC-SHA384 (RFC 2104 + FIPS 180-4).
+pub type HmacSha384 = Hmac<Sha384>;
+/// HMAC-SHA512 (RFC 2104 + FIPS 180-4).
+pub type HmacSha512 = Hmac<Sha512>;
+/// HMAC-SHA3-256 (RFC 2104 + FIPS 202).
+pub type HmacSha3_256 = Hmac<Sha3_256>;
+
+/// One-shot HMAC-SHA256.
+#[must_use]
+#[inline]
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    HmacSha256::mac(key, data)
+}
+
+/// One-shot HMAC-SHA384.
+#[must_use]
+#[inline]
+pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
+    HmacSha384::mac(key, data)
+}
+
+/// One-shot HMAC-SHA512.
+#[must_use]
+#[inline]
+pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
+    HmacSha512::mac(key, data)
+}

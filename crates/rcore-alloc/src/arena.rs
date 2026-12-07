@@ -504,6 +504,14 @@ impl<'a> Scratch<'a> {
 
         Arena::from_raw_parts(self.backing, self.base_align, virgin)
     }
+
+    /// Scrubs the entire scratch backing buffer with volatile zeros (for wiping secrets after a
+    /// sensitive scope) and restores the virgin-zeroed state.
+    #[inline]
+    pub fn zeroize_all(&mut self) {
+        let _ = rcore_sys::mem::zeroize_uninit(self.backing);
+        self.virgin_zeroed = true;
+    }
 }
 
 #[inline]

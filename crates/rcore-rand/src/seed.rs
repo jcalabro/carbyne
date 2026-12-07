@@ -139,6 +139,12 @@ impl Seed {
         self.0
     }
 
+    /// Scrubs all 32 seed bytes with volatile zeros via `rcore_sys::mem::zeroize_bytes`.
+    #[inline]
+    pub fn zeroize(&mut self) {
+        rcore_sys::mem::zeroize_bytes(&mut self.0);
+    }
+
     #[must_use]
     #[inline]
     pub(crate) const fn to_u32_words(self) -> [u32; 8] {

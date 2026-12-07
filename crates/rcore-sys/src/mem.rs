@@ -110,6 +110,69 @@ pub fn fill_uninit(dst: &mut [MaybeUninit<u8>], c: i32) -> &mut [u8] {
     unsafe { dst.assume_init_mut() }
 }
 
+/// Overwrites every byte of `dst` with `0` using volatile stores followed by a `SeqCst` compiler
+/// fence so dead-store elimination cannot remove the wipe.
+#[inline]
+#[allow(unsafe_code)]
+pub fn zeroize_bytes(dst: &mut [u8]) {
+    // SAFETY: `u8` and `u64` have no invalid bit patterns and `align_to_mut` guarantees alignment.
+    let (head, mid, tail) = unsafe { dst.align_to_mut::<u64>() };
+    for byte in head {
+        // SAFETY: `byte` is a valid, exclusively borrowed `u8`.
+        unsafe { ptr::write_volatile(byte, 0u8) };
+    }
+    for word in mid {
+        // SAFETY: `word` is a valid, aligned, exclusively borrowed `u64`.
+        unsafe { ptr::write_volatile(word, 0u64) };
+    }
+    for byte in tail {
+        // SAFETY: `byte` is a valid, exclusively borrowed `u8`.
+        unsafe { ptr::write_volatile(byte, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites every byte of `dst` (initialized or uninitialized) with `0` using volatile stores
+/// followed by a `SeqCst` compiler fence, returning the initialized byte slice.
+#[inline]
+#[allow(unsafe_code)]
+pub fn zeroize_uninit(dst: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    let base = dst.as_mut_ptr().cast::<u8>();
+    let len = dst.len();
+    let mut i = 0usize;
+    while i < len {
+        // SAFETY: `i < len`, so `base.add(i)` is a valid writable byte inside `dst`.
+        let slot = unsafe { base.add(i) };
+        // SAFETY: `slot` is valid for a 1-byte volatile write.
+        unsafe { ptr::write_volatile(slot, 0u8) };
+        i += 1;
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    // SAFETY: Every byte in `0..len` was initialized to `0` above and `base` derives from `dst`.
+    unsafe { slice::from_raw_parts_mut(base, len) }
+}
+
+/// Overwrites every element of `dst` with `zero` using volatile stores followed by a `SeqCst`
+/// compiler fence.
+#[inline]
+#[allow(unsafe_code)]
+pub fn zeroize_slice<T: Copy>(dst: &mut [T], zero: T) {
+    for slot in dst {
+        // SAFETY: `slot` is a valid, aligned, exclusively borrowed `T`.
+        unsafe { ptr::write_volatile(slot, zero) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites `dst` with `zero` using a volatile store followed by a `SeqCst` compiler fence.
+#[inline]
+#[allow(unsafe_code)]
+pub fn zeroize_val<T: Copy>(dst: &mut T, zero: T) {
+    // SAFETY: `dst` is a valid, aligned, exclusively borrowed `T`.
+    unsafe { ptr::write_volatile(dst, zero) };
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Copies `min(dst.len(), src.len())` bytes from `src` into `dst` using the inlined `rcore-sys`
 /// byte copy kernel (avoiding an opaque `extern "C" memcpy` call) and returns the initialized prefix.
 #[inline]

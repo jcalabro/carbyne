@@ -2438,7 +2438,7 @@ impl<'a> SimNet<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn schedule_syn_ack_reply(
-        &self,
+        &mut self,
         at_ns: u64,
         srv_node: u16,
         cli_node: u16,
@@ -2456,14 +2456,24 @@ impl<'a> SimNet<'a> {
             return;
         }
         let lat = self.sample_wire_latency(srv_node, cli_node, faults);
+        let deliver_ns = at_ns.saturating_add(lat);
+        let is_accepted = accepted && rev_state == LinkState::Up;
+        // Anchor server TX FIFO ordering to SYN-ACK so immediate server-first writes
+        // cannot overtake SYN-ACK on jittery links before the client enters Established.
+        if is_accepted
+            && server_sock != NONE_SOCK
+            && let Some(srv) = self.sockets.get_mut(server_sock as usize)
+        {
+            srv.last_tx_deliver_ns = deliver_ns;
+        }
         out.push_wire(
-            at_ns.saturating_add(lat),
+            deliver_ns,
             NetWireEvent::TcpSynAck {
                 client_sock,
                 client_gen,
                 server_sock,
                 server_gen,
-                accepted: accepted && rev_state == LinkState::Up,
+                accepted: is_accepted,
             },
         );
     }

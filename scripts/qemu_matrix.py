@@ -115,6 +115,7 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/text_suite)" = "text_suite ok" ]
 [ "$(/opt/rcore/encoding_suite)" = "encoding_suite ok" ]
 [ "$(/opt/rcore/compress_suite)" = "compress_suite ok" ]
+[ "$(/opt/rcore/crypto_suite)" = "crypto_suite ok" ]
 [ "$(/opt/rcore/ops_suite)" = "ops_suite ok" ]
 [ "$(/opt/rcore/debug_suite)" = "debug_suite ok" ]
 [ "$(/opt/rcore/cli_suite)" = "cli_suite ok" ]
@@ -226,6 +227,7 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/text_suite)" == "text_suite ok" ]]
 [[ "$(/opt/rcore/encoding_suite)" == "encoding_suite ok" ]]
 [[ "$(/opt/rcore/compress_suite)" == "compress_suite ok" ]]
+[[ "$(/opt/rcore/crypto_suite)" == "crypto_suite ok" ]]
 [[ "$(/opt/rcore/ops_suite)" == "ops_suite ok" ]]
 [[ "$(/opt/rcore/debug_suite)" == "debug_suite ok" ]]
 [[ "$(/opt/rcore/cli_suite)" == "cli_suite ok" ]]
@@ -281,6 +283,7 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/text_suite)" = "text_suite ok" ]
 [ "$(/opt/rcore/encoding_suite)" = "encoding_suite ok" ]
 [ "$(/opt/rcore/compress_suite)" = "compress_suite ok" ]
+[ "$(/opt/rcore/crypto_suite)" = "crypto_suite ok" ]
 [ "$(/opt/rcore/ops_suite)" = "ops_suite ok" ]
 [ "$(/opt/rcore/debug_suite)" = "debug_suite ok" ]
 [ "$(/opt/rcore/cli_suite)" = "cli_suite ok" ]
@@ -667,6 +670,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "text_suite",
         "encoding_suite",
         "compress_suite",
+        "crypto_suite",
         "ops_suite",
         "debug_suite",
         "cli_suite",
@@ -760,6 +764,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "text_suite",
         "encoding_suite",
         "compress_suite",
+        "crypto_suite",
         "ops_suite",
         "debug_suite",
         "cli_suite",
@@ -818,6 +823,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "text_suite",
         "encoding_suite",
         "compress_suite",
+        "crypto_suite",
         "ops_suite",
         "debug_suite",
         "cli_suite",
@@ -912,6 +918,7 @@ def _run_user_x86_check(
 ) -> CheckOutcome:
     probe = require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release")
     cpu_suite = require_binary(bins.rel_x86, "cpu_and_invariant_suite", context="x86_64 release")
+    crypto_suite = require_binary(bins.rel_x86, "crypto_suite", context="x86_64 release")
     env = {
         "RCORE_EXPECT_ENV": "u_ok",
         "RCORE_PROBE_VAR": "u_ok",
@@ -939,6 +946,11 @@ def _run_user_x86_check(
         ).stdout.strip()
         if cpu_out != "cpu_and_invariant_suite ok":
             raise ScriptError(f"qemu-x86_64 ({cpu}) cpu_and_invariant_suite failed: {cpu_out!r}")
+        crypto_out = run_cmd(
+            [qenv.qemu_user_x86, "-cpu", cpu, "-B", "0x10000000", str(crypto_suite)],
+        ).stdout.strip()
+        if crypto_out != "crypto_suite ok":
+            raise ScriptError(f"qemu-x86_64 ({cpu}) crypto_suite failed: {crypto_out!r}")
 
     try:
         with ThreadPoolExecutor(max_workers=USER_SUBPOOL_WORKERS) as pool:
@@ -1003,6 +1015,7 @@ def _run_user_arm64_check(
                 "text_suite",
                 "encoding_suite",
                 "compress_suite",
+                "crypto_suite",
                 "ops_suite",
                 "debug_suite",
                 "cli_suite",

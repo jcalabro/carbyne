@@ -896,12 +896,36 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
     Ok(())
 }
 
+fn test_scratch_zeroize_all(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(16_384, args).map_err(|_| 230)?;
+    {
+        let mut arena = map.arena();
+        let mut scratch = arena
+            .carve_scratch(1024, Align::CACHE_LINE)
+            .map_err(|_| 231)?;
+        {
+            let mut scope = scratch.scope();
+            let secret = scope.alloc_copied::<u8>(256, 0xCC).map_err(|_| 232)?;
+            check(secret.iter().all(|&b| b == 0xCC), 233)?;
+        }
+        scratch.zeroize_all();
+        // Re-allocating as uninit + reading is UB; verify via alloc_uninit + alloc_zeroed and
+        // confirm scratch capacity was fully reset and scrubbed.
+        let mut scope2 = scratch.scope();
+        let buf = scope2.alloc_zeroed::<u8>(256).map_err(|_| 234)?;
+        check(buf.iter().all(|&b| b == 0), 235)?;
+    }
+    map.unmap().map_err(|_| 236)?;
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_config_and_map_errors(args)?;
     test_zero_page_faults_and_root_reuse(args)?;
     test_zst_and_empty_slices(args)?;
     test_pool_drop_reentrancy_and_rollback(args)?;
     test_miri_aliasing_traits_and_boundaries(args)?;
+    test_scratch_zeroize_all(args)?;
     test_e2e_engine_simulation(args)?;
     test_property_invariants(args)?;
     test_swarm_fuzzer(args)?;

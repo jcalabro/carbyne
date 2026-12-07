@@ -72,6 +72,26 @@
             ];
           } // pythonEnv);
         } // pkgs.lib.optionalAttrs isLinux {
+          crypto = pkgs.mkShell ({
+            packages = [
+              rustToolchain
+              python
+              pkgs.uv
+              pkgs.just
+              pkgs.lld
+              pkgs.mold-unwrapped
+              pkgs.valgrind
+              pkgs.openssl
+              pkgs.openssl.dev
+              pkgs.go
+            ];
+
+            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+            RCORE_OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
+            RCORE_OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
+            GOTOOLCHAIN = "local";
+          } // pythonEnv);
+
           qemu = pkgs.mkShellNoCC ({
             packages = [
               rustToolchain

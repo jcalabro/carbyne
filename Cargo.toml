@@ -13,6 +13,7 @@ members = [
     "crates/rcore-text",
     "crates/rcore-encoding",
     "crates/rcore-compress",
+    "crates/rcore-crypto",
     "crates/rcore-net",
     "crates/rcore-path",
     "crates/rcore-debug",
@@ -46,6 +47,7 @@ rcore-hash = { path = "crates/rcore-hash" }
 rcore-text = { path = "crates/rcore-text" }
 rcore-encoding = { path = "crates/rcore-encoding" }
 rcore-compress = { path = "crates/rcore-compress" }
+rcore-crypto = { path = "crates/rcore-crypto" }
 rcore-net = { path = "crates/rcore-net" }
 rcore-path = { path = "crates/rcore-path" }
 rcore-debug = { path = "crates/rcore-debug" }

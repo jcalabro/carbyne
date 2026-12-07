@@ -648,6 +648,41 @@ fn verify_simd_boundaries() -> Result<(), i32> {
     Ok(())
 }
 
+fn verify_zeroize() -> Result<(), i32> {
+    // Exercise unaligned prefix, aligned u64 body, and unaligned suffix for `zeroize_bytes`.
+    let mut raw = [0xA5u8; 73];
+    for start in [0usize, 1, 3, 7, 8] {
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 64] {
+            if start + len > raw.len() {
+                continue;
+            }
+            raw.fill(0xA5);
+            rcore_sys::mem::zeroize_bytes(&mut raw[start..start + len]);
+            check(raw[..start].iter().all(|&b| b == 0xA5), 111)?;
+            check(raw[start..start + len].iter().all(|&b| b == 0), 112)?;
+            check(raw[start + len..].iter().all(|&b| b == 0xA5), 113)?;
+        }
+    }
+
+    // `zeroize_uninit` must scrub uninitialized + initialized backing memory without UB under Miri.
+    let mut uninit_buf = [core::mem::MaybeUninit::<u8>::uninit(); 37];
+    let _ = uninit_buf[0].write(0xFE);
+    let _ = uninit_buf[36].write(0xED);
+    let cleared = rcore_sys::mem::zeroize_uninit(&mut uninit_buf);
+    check(cleared.len() == 37 && cleared.iter().all(|&b| b == 0), 114)?;
+
+    // `zeroize_slice` and `zeroize_val` on typed values.
+    let mut words = [0xDEAD_BEEF_CAFE_BABEu64; 5];
+    rcore_sys::mem::zeroize_slice(&mut words, 0);
+    check(words == [0u64; 5], 115)?;
+
+    let mut scalar = 0x1234_5678u32;
+    rcore_sys::mem::zeroize_val(&mut scalar, 0);
+    check(scalar == 0, 116)?;
+
+    Ok(())
+}
+
 fn run(args: ProcessArgs) -> Result<(), i32> {
     verify_live_args(args)?;
     verify_edge_case_frames()?;
@@ -655,6 +690,7 @@ fn run(args: ProcessArgs) -> Result<(), i32> {
     verify_mem_routines()?;
     verify_provenance_memmove()?;
     verify_simd_boundaries()?;
+    verify_zeroize()?;
     Ok(())
 }
 

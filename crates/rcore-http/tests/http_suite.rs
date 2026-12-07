@@ -1999,6 +1999,20 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_h1_invariants()?;
     test_hpack_and_h2_invariants()?;
     test_semantics_invariants()?;
+    {
+        let mut backing = [MaybeUninit::uninit(); 64];
+        let mut bb = ByteBuf::from_uninit_slice(&mut backing);
+        let etag_str = rcore_http::write_blake3_etag(b"hello rcore", &mut bb).map_err(|_| 390)?;
+        let parsed = ETag::parse(etag_str).ok_or(391)?;
+        if parsed.weak || parsed.tag.len() != 32 {
+            return Err(392);
+        }
+        if !rcore_http::constant_time_token_eq(b"secret-token-123", b"secret-token-123")
+            || rcore_http::constant_time_token_eq(b"secret-token-123", b"secret-token-124")
+        {
+            return Err(393);
+        }
+    }
     test_property_h1_hpack_and_router()?;
     test_fuzz_parsers()?;
     #[cfg(not(miri))]

@@ -415,6 +415,16 @@ impl ChaCha8Rng {
         self.stream
     }
 
+    /// Scrubs the `ChaCha8` key, buffered keystream, and counters with volatile zeros.
+    #[inline]
+    pub fn zeroize(&mut self) {
+        rcore_sys::mem::zeroize_slice(&mut self.key, 0);
+        rcore_sys::mem::zeroize_bytes(&mut self.buf);
+        rcore_sys::mem::zeroize_val(&mut self.counter, 0);
+        rcore_sys::mem::zeroize_val(&mut self.stream, 0);
+        rcore_sys::mem::zeroize_val(&mut self.pos, 64);
+    }
+
     /// Generates the next uniform `u64` from the `ChaCha8` keystream.
     #[must_use]
     #[inline]

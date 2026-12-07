@@ -20,6 +20,10 @@ if [[ "${UV_PYTHON:-}" == /nix/store/* ]]; then
         if [[ -n "${KERNEL_X86_6_1:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
             exec "$@"
         fi
+    elif [[ "$SHELL_NAME" == "crypto" ]]; then
+        if [[ -n "${RCORE_OPENSSL_INCLUDE_DIR:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+            exec "$@"
+        fi
     elif command -v "$PROBE_BIN" >/dev/null 2>&1; then
         exec "$@"
     fi

@@ -38,6 +38,9 @@ Every tool is pinned in the Nix flake, and agent shells do not load direnv, so t
 
 - `bash ./scripts/with-nix-env.sh default just just check` runs all fast checks; CI runs the same recipe.
 - `bash ./scripts/with-nix-env.sh default just just fast <crate>` is the inner loop for one crate, and `just verify-crate <crate>` signs a crate off.
-- `just miri` and `just test-qemu` load their own dev shells; run them the same way through the `default` shell.
+- `bash ./scripts/with-nix-env.sh default just just verify-crypto` runs the full 5-gate `rcore-crypto` audit (Wycheproof, OpenSSL/Go/Python differential tests, Valgrind `ctgrind`, Dudect, `llvm-objdump`, zeroize).
+- `just verify-crypto`, `just miri`, and `just test-qemu` load their own pinned Nix dev shells (`crypto`, `miri`, `qemu`); run them through the `default` shell (or directly inside their dev shell).
+
+Note on `[profile.release]` `overflow-checks = true`: in constant-time code operating on secrets, use `wrapping_add` / `wrapping_sub` / `wrapping_mul` on bounded limb arithmetic so LLVM does not emit secret-dependent `jo` overflow-check branches (enforced by `ctgrind` in `just verify-crypto`).
 
 Run `just --list` inside the dev shell for every recipe.

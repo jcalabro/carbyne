@@ -23,7 +23,8 @@ fmt-diff:
 check-features:
     cargo check -p rcore --no-default-features --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
     cargo check -p rcore --no-default-features --features alloc,collections,bytes --target {{host_target}}
-    cargo check -p rcore --no-default-features --features math,compress,ops,debug --target {{host_target}}
+    cargo check -p rcore --no-default-features --features math,compress,crypto,ops,debug --target {{host_target}}
+    cargo check -p rcore --no-default-features --features crypto --target {{host_target}}
     cargo check -p rcore --no-default-features --features runtime --target {{host_target}}
 
 # Build debug and release artifacts across supported Linux architectures
@@ -61,6 +62,10 @@ lint:
 # Statically verify ELF headers, ABI notes, W^X, CFI frames, and multi-version ISA purity
 verify-elf:
     bash ./scripts/with-nix-env.sh default ty uv run --no-project --script ./scripts/verify_elf.py
+
+# Run full 5-gate cryptography audit (Wycheproof, OpenSSL/Go/Python diff fuzz, Valgrind ctgrind, Dudect + ASM, zeroize)
+verify-crypto:
+    bash ./scripts/with-nix-env.sh crypto valgrind uv run --no-project --script ./scripts/verify_crypto.py
 
 [private]
 miri-inner *args="":

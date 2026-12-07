@@ -28,6 +28,7 @@ default = [
     "text",
     "encoding",
     "compress",
+    "crypto",
     "ops",
     "debug",
     "net",
@@ -48,6 +49,7 @@ hash = ["alloc", "dep:rcore-hash"]
 text = ["bytes", "collections", "dep:rcore-text"]
 encoding = ["text", "time", "dep:rcore-encoding"]
 compress = ["bytes", "hash", "path", "dep:rcore-compress"]
+crypto = ["alloc", "bytes", "rand", "math", "dep:rcore-crypto"]
 ops = ["alloc", "bytes", "collections", "time", "rand", "dep:rcore-ops"]
 debug = ["bytes", "collections", "text", "encoding", "dep:rcore-debug"]
 net = ["bytes", "encoding", "dep:rcore-net"]
@@ -55,7 +57,7 @@ path = ["bytes", "dep:rcore-path"]
 cli = ["bytes", "text", "time", "rand", "encoding", "dep:rcore-cli"]
 io = ["net", "path", "dep:rcore-io"]
 runtime = ["bytes", "time", "rand", "ops", "io", "dep:rcore-runtime"]
-http = ["encoding", "runtime", "dep:rcore-http"]
+http = ["encoding", "crypto", "runtime", "dep:rcore-http"]
 sim = ["cli", "runtime", "dep:rcore-sim"]
 
 [dependencies]
@@ -70,6 +72,7 @@ rcore-hash = { workspace = true, optional = true }
 rcore-text = { workspace = true, optional = true }
 rcore-encoding = { workspace = true, optional = true }
 rcore-compress = { workspace = true, optional = true }
+rcore-crypto = { workspace = true, optional = true }
 rcore-ops = { workspace = true, optional = true }
 rcore-debug = { workspace = true, optional = true }
 rcore-net = { workspace = true, optional = true }

@@ -27,6 +27,8 @@ pub use rcore_cli as cli;
 pub use rcore_collections as collections;
 #[cfg(feature = "compress")]
 pub use rcore_compress as compress;
+#[cfg(feature = "crypto")]
+pub use rcore_crypto as crypto;
 #[cfg(feature = "debug")]
 pub use rcore_debug as debug;
 #[cfg(feature = "encoding")]

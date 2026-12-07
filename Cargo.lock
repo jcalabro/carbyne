@@ -11,6 +11,7 @@ dependencies = [
  "rcore-cli",
  "rcore-collections",
  "rcore-compress",
+ "rcore-crypto",
  "rcore-debug",
  "rcore-encoding",
  "rcore-hash",
@@ -79,6 +80,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcore-crypto"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-math",
+ "rcore-rand",
+ "rcore-sys",
+]
+
+[[package]]
 name = "rcore-debug"
 version = "0.1.0"
 dependencies = [
@@ -117,6 +129,7 @@ dependencies = [
  "rcore-alloc",
  "rcore-bytes",
  "rcore-collections",
+ "rcore-crypto",
  "rcore-encoding",
  "rcore-io",
  "rcore-net",
@@ -214,6 +227,7 @@ dependencies = [
  "rcore-bytes",
  "rcore-cli",
  "rcore-collections",
+ "rcore-crypto",
  "rcore-hash",
  "rcore-http",
  "rcore-io",

@@ -1,0 +1,38 @@
+[package]
+name = "rcore-crypto"
+description = "Zero-dependency, hardware-accelerated, constant-time classical and post-quantum cryptography"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["no-std", "crypto", "constant-time", "post-quantum", "ml-kem"]
+categories = ["no-std", "cryptography"]
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true }
+rcore-bytes = { workspace = true }
+rcore-rand = { workspace = true }
+rcore-math = { workspace = true }
+
+[[test]]
+name = "crypto_suite"
+harness = false
+
+[[example]]
+name = "crypto_oracle"
+
+[[bench]]
+name = "crypto_bench"
+harness = false
+
+[lints]
+workspace = true

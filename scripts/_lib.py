@@ -26,6 +26,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "text_suite",
     "encoding_suite",
     "compress_suite",
+    "crypto_suite",
     "ops_suite",
     "debug_suite",
     "cli_suite",

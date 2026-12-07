@@ -48,8 +48,8 @@ pub use router::{
 };
 pub use semantics::{
     ByteRange, CacheControl, CookieIter, ETag, MediaType, PreconditionResult, RangeOutcome,
-    SameSite, SetCookie, SseEvent, etag_list_matches, evaluate_if_range, evaluate_preconditions,
-    negotiate_accept, parse_byte_ranges,
+    SameSite, SetCookie, SseEvent, constant_time_token_eq, etag_list_matches, evaluate_if_range,
+    evaluate_preconditions, negotiate_accept, parse_byte_ranges, write_blake3_etag,
 };
 pub use server::{ConnStats, DateCache, HttpServer, Request, ResponseBuilder, ServerConfig};
 pub use types::{
