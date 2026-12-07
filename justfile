@@ -63,8 +63,8 @@ verify-elf:
     bash ./scripts/with-nix-env.sh default ty uv run --no-project --script ./scripts/verify_elf.py
 
 [private]
-miri-inner:
-    uv run --no-project --script ./scripts/run_miri.py
+miri-inner *args="":
+    uv run --no-project --script ./scripts/run_miri.py {{args}}
 
 # Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across workspace test suites
 miri:

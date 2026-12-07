@@ -59,11 +59,15 @@ jobs:
         run: nix develop --no-write-lock-file --command just check
 
   miri:
-    name: Miri (strict provenance)
+    name: Miri (strict provenance ${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
 
     steps:
       - name: Checkout
@@ -79,7 +83,7 @@ jobs:
             sandbox = true
 
       - name: Run Miri
-        run: nix develop --no-write-lock-file .#miri --command just miri-inner
+        run: nix develop --no-write-lock-file .#miri --command just miri-inner --shard ${{ matrix.shard }}/3
 
   qemu:
     name: QEMU (hardware, kernel & OS matrix)
