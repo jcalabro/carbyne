@@ -10,18 +10,19 @@ use rcore_bytes::ByteBuf;
 use rcore_crypto::{
     AeadError, Aes128, Aes128Gcm, Aes256, Aes256Gcm, Argon2Block, Argon2Params, Argon2Variant,
     Blake2b, Blake3, ChaCha20Poly1305, Choice, ConditionallySelectable, ConstantTimeEq, CtOption,
-    DerError, DerReader, EcdsaP256Error, EcdsaP256VerifyingKey, Ed25519Error, Ed25519MlDsa65,
-    Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey, HkdfSha256, HmacSha256,
-    LowOrderPointError, MerkleTree, MlDsa44, MlDsa65, MlDsa87, MlDsaError, MlKem512, MlKem768,
-    MlKem768EncapsulationKey, MlKem1024, MlKemError, RsaError, RsaHash, RsaPublicKey, Secret,
-    SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512, Shake128, Shake256, X25519MlKem768,
-    X25519PublicKey, X25519SecretKey, XChaCha20Poly1305, Zeroize, Zeroizing, argon2_with_workspace,
-    argon2id_in, argon2id_verify_in, asn1, blake2b_512, blake3, blake3_derive_key, blake3_keyed,
-    blake3_with_features, chacha20_block, chacha20_xor_in_place,
-    chacha20_xor_in_place_with_features, ct_cmov_bytes, ct_eq, ct_eq_fixed, ct_lookup, ct_select,
-    ct_select_bytes, hchacha20, hmac_sha256, keccak_f1600, keccak_f1600_x4,
-    keccak_f1600_x4_with_features, poly1305, sha3_256, sha3_512, sha256, sha256_with_features,
-    sha384, sha512, shake128, shake256, subtle, write_der_positive_integer, x25519_raw,
+    DerError, DerReader, EcdsaP256Error, EcdsaP256VerifyingKey, EcdsaP384Error,
+    EcdsaP384VerifyingKey, Ed25519Error, Ed25519MlDsa65, Ed25519Signature, Ed25519SigningKey,
+    Ed25519VerifyingKey, HkdfSha256, HmacSha256, LowOrderPointError, MerkleTree, MlDsa44, MlDsa65,
+    MlDsa87, MlDsaError, MlKem512, MlKem768, MlKem768EncapsulationKey, MlKem1024, MlKemError,
+    RsaError, RsaHash, RsaPublicKey, Secret, SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384,
+    Sha512, Shake128, Shake256, X25519MlKem768, X25519PublicKey, X25519SecretKey,
+    XChaCha20Poly1305, Zeroize, Zeroizing, argon2_with_workspace, argon2id_in, argon2id_verify_in,
+    asn1, blake2b_512, blake3, blake3_derive_key, blake3_keyed, blake3_with_features,
+    chacha20_block, chacha20_xor_in_place, chacha20_xor_in_place_with_features, ct_cmov_bytes,
+    ct_eq, ct_eq_fixed, ct_lookup, ct_select, ct_select_bytes, hchacha20, hmac_sha256,
+    keccak_f1600, keccak_f1600_x4, keccak_f1600_x4_with_features, poly1305, sha3_256, sha3_512,
+    sha256, sha256_with_features, sha384, sha512, shake128, shake256, subtle,
+    write_der_positive_integer, x25519_raw,
 };
 use rcore_rand::Rng;
 use rcore_sys::{CpuFeatures, ProcessArgs, invariant, invariant_eq};
@@ -323,8 +324,13 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
         decode_hex::<32>(b"d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444")
     );
     // Dual-ISA identity on 10 KiB (> 8 chunks -> exercises AVX2 8-way & NEON 4-way).
-    let b3_hw = blake3(&b3_in);
-    let b3_scalar = blake3_with_features(&b3_in, CpuFeatures::BASELINE);
+    // Under Miri, use 1025 bytes (2 chunks, still exercising multi-chunk parent chaining).
+    #[cfg(not(miri))]
+    let b3_dual: &[u8] = &b3_in;
+    #[cfg(miri)]
+    let b3_dual: &[u8] = &b3_in[..1025];
+    let b3_hw = blake3(b3_dual);
+    let b3_scalar = blake3_with_features(b3_dual, CpuFeatures::BASELINE);
     invariant_eq!(
         b3_hw,
         b3_scalar,
@@ -333,10 +339,9 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
 
     // Streaming BLAKE3 split at awkward boundaries matches one-shot.
     let mut b3_st = Blake3::new();
-    b3_st.update(&b3_in[..13]);
-    b3_st.update(&b3_in[13..1024]);
-    b3_st.update(&b3_in[1024..9217]);
-    b3_st.update(&b3_in[9217..]);
+    b3_st.update(&b3_dual[..13]);
+    b3_st.update(&b3_dual[13..1024]);
+    b3_st.update(&b3_dual[1024..]);
     invariant_eq!(b3_st.finalize(), b3_hw);
 
     // XOF seek test.
@@ -365,7 +370,11 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
     // Arena-backed BLAKE3 MerkleTree + O(log N) inclusion proofs for every chunk.
     let mut map = MemoryMap::new(512 * 1024, args).unwrap();
     let mut arena = map.arena();
-    for &len in &[0usize, 1, 1024, 1025, 3072, 10_240] {
+    #[cfg(not(miri))]
+    let merkle_lens: &[usize] = &[0, 1, 1024, 1025, 3072, 10_240];
+    #[cfg(miri)]
+    let merkle_lens: &[usize] = &[0, 1, 1025];
+    for &len in merkle_lens {
         let mut sub = arena.split(4096, Align::CACHE_LINE).unwrap();
         let slice = &b3_in[..len];
         let tree = MerkleTree::build_in(&mut sub, slice).unwrap();
@@ -422,33 +431,48 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
         )
     );
 
-    // RFC 9106 §5.3 official Argon2id test vector (verified against OpenSSL 4.1.1).
-    let params = Argon2Params::new(Argon2Variant::Argon2id, 32, 3, 4, 32).unwrap();
-    let blocks = arena.alloc_copied(32, Argon2Block::default()).unwrap();
-    let mut tag = [0u8; 32];
-    argon2_with_workspace(
-        params,
-        &[0x01; 32],
-        &[0x02; 16],
-        &[0x03; 8],
-        &[0x04; 12],
-        blocks,
-        &mut tag,
-    )
-    .unwrap();
-    invariant_eq!(
-        tag,
-        decode_hex::<32>(b"0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"),
-        "Argon2id RFC 9106 §5.3 vector"
-    );
-    // Verify working blocks were volatile-wiped!
-    for blk in blocks.iter() {
-        invariant_eq!(blk.0, [0u64; 128], "Argon2id workspace must be zeroized");
+    // RFC 9106 §5.3 official Argon2id test vector (verified against OpenSSL).
+    #[cfg(not(miri))]
+    {
+        let params = Argon2Params::new(Argon2Variant::Argon2id, 32, 3, 4, 32).unwrap();
+        let blocks = arena.alloc_copied(32, Argon2Block::default()).unwrap();
+        let mut tag = [0u8; 32];
+        argon2_with_workspace(
+            params,
+            &[0x01; 32],
+            &[0x02; 16],
+            &[0x03; 8],
+            &[0x04; 12],
+            blocks,
+            &mut tag,
+        )
+        .unwrap();
+        invariant_eq!(
+            tag,
+            decode_hex::<32>(b"0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"),
+            "Argon2id RFC 9106 §5.3 vector"
+        );
+        // Verify working blocks were volatile-wiped!
+        for blk in blocks.iter() {
+            invariant_eq!(blk.0, [0u64; 128], "Argon2id workspace must be zeroized");
+        }
     }
 
-    // Scratch-backed argon2id_in & constant-time verify.
+    // Scratch-backed argon2id_in & constant-time verify (smaller params under Miri).
     let mut scratch = arena.carve_scratch(128 * 1024, Align::CACHE_LINE).unwrap();
+    #[cfg(not(miri))]
     let p_simple = Argon2Params::new(Argon2Variant::Argon2id, 32, 2, 2, 32).unwrap();
+    #[cfg(miri)]
+    let p_simple = Argon2Params::new(Argon2Variant::Argon2id, 8, 1, 1, 32).unwrap();
+    #[cfg(miri)]
+    {
+        let blocks = arena.alloc_copied(8, Argon2Block::default()).unwrap();
+        let mut tag = [0u8; 32];
+        argon2_with_workspace(p_simple, b"pw", b"saltsalt", &[], &[], blocks, &mut tag).unwrap();
+        for blk in blocks.iter() {
+            invariant_eq!(blk.0, [0u64; 128], "Argon2id workspace must be zeroized");
+        }
+    }
     let mut pw_tag = [0u8; 32];
     argon2id_in(&mut scratch, p_simple, b"hunter2", b"saltsalt", &mut pw_tag).unwrap();
     invariant!(
@@ -616,27 +640,30 @@ fn test_aeads(args: &ProcessArgs) {
         "AES-256-GCM portable tag matches NIST"
     );
 
-    // Large 2048-byte dual-ISA identity (exercises 8-way AES-NI + 4-way PCLMULQDQ vs bitsliced).
-    let mut big_hw = [0u8; 2048];
-    for (i, slot) in big_hw.iter_mut().enumerate() {
-        *slot = (i.wrapping_mul(17) ^ 0x5C) as u8;
+    // Large 2048-byte dual-ISA identity (exercises 8-way AES-NI + 8-way PCLMULQDQ vs bitsliced).
+    #[cfg(not(miri))]
+    {
+        let mut big_hw = [0u8; 2048];
+        for (i, slot) in big_hw.iter_mut().enumerate() {
+            *slot = (i.wrapping_mul(17) ^ 0x5C) as u8;
+        }
+        let mut big_scalar = big_hw;
+        let big_tag_hw = gcm_hw
+            .encrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut big_hw)
+            .unwrap();
+        let big_tag_scalar = gcm_portable
+            .encrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut big_scalar)
+            .unwrap();
+        invariant_eq!(big_hw, big_scalar, "AES-256-GCM 2KB HW == portable");
+        invariant_eq!(
+            big_tag_hw,
+            big_tag_scalar,
+            "AES-256-GCM 2KB tag HW == portable"
+        );
+        gcm_hw
+            .decrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut big_hw, &big_tag_hw)
+            .unwrap();
     }
-    let mut big_scalar = big_hw;
-    let big_tag_hw = gcm_hw
-        .encrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut big_hw)
-        .unwrap();
-    let big_tag_scalar = gcm_portable
-        .encrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut big_scalar)
-        .unwrap();
-    invariant_eq!(big_hw, big_scalar, "AES-256-GCM 2KB HW == portable");
-    invariant_eq!(
-        big_tag_hw,
-        big_tag_scalar,
-        "AES-256-GCM 2KB tag HW == portable"
-    );
-    gcm_hw
-        .decrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut big_hw, &big_tag_hw)
-        .unwrap();
 
     // Non-96-bit IV (NIST SP 800-38D Test Case 18: 60-byte IV) & empty IV rejection!
     let long_iv = decode_hex::<60>(
@@ -821,6 +848,48 @@ fn test_asymmetric_and_asn1(args: &ProcessArgs) {
     invariant_eq!(
         ec_vk.verify_der_sha256(msg, &ec_sig_bad),
         Err(EcdsaP256Error::VerificationFailed)
+    );
+
+    // 4b. ECDSA-P384 verification against real OpenSSL 3.5.9 SPKI + compressed SEC1 + DER SHA-384.
+    let ec384_spki = decode_hex::<120>(
+        b"3076301006072a8648ce3d020106052b8104002203620004e6a61cf50fca9bada1e124137c01ca851ff87eb74a29c304305330ba5a2226afce1bce17505c07f6e6684bf96469da820c147bfc332b837192349ea49fd840b0eb4e4b2bc4acaaa6ab7ddb320c9ebb9526fd23500de9bf6827f4b8e5ce6c1cca",
+    );
+    let ec384_comp = decode_hex::<49>(
+        b"02e6a61cf50fca9bada1e124137c01ca851ff87eb74a29c304305330ba5a2226afce1bce17505c07f6e6684bf96469da82",
+    );
+    let ec384_sig = decode_hex::<104>(
+        b"3066023100ff7c5e2e55242e94b8eabb6e43d5f29f30961076789e3a91481b1595eeac39264a72920b4d3e931a68112910e485a4a60231009f3d790c62f2d6b5a2d7c00123a1ed831bf359cc25b203417939f76de593593444ce8206d1f5c276cefae99c49e08006",
+    );
+    let ec384_vk = EcdsaP384VerifyingKey::from_spki_der(&ec384_spki).unwrap();
+    ec384_vk.verify_der_sha384(msg, &ec384_sig).unwrap();
+    let ec384_vk_comp = EcdsaP384VerifyingKey::from_sec1_bytes(&ec384_comp).unwrap();
+    #[cfg(not(miri))]
+    {
+        ec384_vk_comp.verify_der_sha384(msg, &ec384_sig).unwrap();
+        invariant_eq!(
+            ec384_vk.verify_der_sha384(b"tampered", &ec384_sig),
+            Err(EcdsaP384Error::VerificationFailed)
+        );
+        let mut ec384_bad = ec384_sig;
+        ec384_bad[103] ^= 1;
+        invariant_eq!(
+            ec384_vk.verify_der_sha384(msg, &ec384_bad),
+            Err(EcdsaP384Error::VerificationFailed)
+        );
+    }
+    #[cfg(miri)]
+    {
+        let _ = (ec384_vk_comp, EcdsaP384Error::VerificationFailed);
+    }
+    // Reject wrong curve OID (P-256 SPKI passed to P-384 parser) and off-curve point.
+    invariant!(EcdsaP384VerifyingKey::from_spki_der(&ec_spki).is_err());
+    let mut off_curve384 = [0u8; 97];
+    off_curve384[0] = 0x04;
+    off_curve384[48] = 1;
+    off_curve384[96] = 1;
+    invariant_eq!(
+        EcdsaP384VerifyingKey::from_sec1_bytes(&off_curve384).err(),
+        Some(EcdsaP384Error::InvalidPublicKey)
     );
 
     // 5. RSA-2048 PKCS#1 v1.5 & PSS verification against real OpenSSL 4.1.1 SPKI + signatures.

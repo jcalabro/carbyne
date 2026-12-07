@@ -108,8 +108,8 @@ check:
     just verify-elf
     wait "$fmt_pid"
 
-# Run full local CI suite (checks, Miri, and QEMU matrix)
-ci: check miri test-qemu
+# Run full local CI suite (checks, 5-gate crypto audit, Miri, and QEMU matrix)
+ci: check verify-crypto miri test-qemu
 
 # Remove build artifacts
 clean:

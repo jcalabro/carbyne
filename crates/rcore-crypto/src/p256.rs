@@ -441,6 +441,9 @@ impl fmt::Debug for EcdsaP256VerifyingKey {
 }
 
 impl EcdsaP256VerifyingKey {
+    /// IANA TLS 1.3 `SignatureScheme` codepoint for `ecdsa_secp256r1_sha256` (RFC 8446).
+    pub const TLS_SIGNATURE_SCHEME: u16 = 0x0403;
+
     /// Decodes a SEC1 uncompressed (`0x04 || x || y`, 65 bytes) or compressed (`0x02`/`0x03 || x`,
     /// 33 bytes) P-256 public key, verifying `x < p`, `y < p`, and `y^2 == x^3 - 3*x + b`.
     pub fn from_sec1_bytes(sec1: &[u8]) -> Result<Self, EcdsaP256Error> {

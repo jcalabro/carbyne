@@ -56,6 +56,8 @@ pub mod mlkem;
 #[forbid(unsafe_code)]
 pub mod p256;
 #[forbid(unsafe_code)]
+pub mod p384;
+#[forbid(unsafe_code)]
 pub mod poly1305;
 #[forbid(unsafe_code)]
 pub mod pq;
@@ -105,6 +107,7 @@ pub use mlkem::{
     MlKemSharedSecret,
 };
 pub use p256::{EcdsaP256Error, EcdsaP256VerifyingKey};
+pub use p384::{EcdsaP384Error, EcdsaP384VerifyingKey};
 pub use poly1305::{Poly1305, poly1305};
 pub use pq::{
     Ed25519MlDsa65, Ed25519MlDsa65Signature, Ed25519MlDsa65SigningKey, Ed25519MlDsa65VerifyingKey,

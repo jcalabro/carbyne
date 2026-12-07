@@ -21,13 +21,14 @@ use core::hint::black_box;
 use rcore_alloc::{Align, MemoryMap, Scratch};
 use rcore_crypto::{
     Aes128Gcm, Aes256Gcm, Argon2Params, Argon2Variant, Blake2b, Blake3, ChaCha20Poly1305,
-    EcdsaP256VerifyingKey, Ed25519SigningKey, Ed25519VerifyingKey, HkdfSha256, HmacSha256, MlDsa44,
-    MlDsa44Signature, MlDsa44VerifyingKey, MlDsa65, MlDsa65Signature, MlDsa65VerifyingKey, MlDsa87,
-    MlDsa87Signature, MlDsa87VerifyingKey, MlKem512, MlKem512Ciphertext, MlKem768,
-    MlKem768Ciphertext, MlKem1024, MlKem1024Ciphertext, Poly1305, RsaHash, RsaPublicKey,
-    SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512, Shake128, Shake256, X25519MlKem768,
-    X25519MlKem768Ciphertext, X25519MlKem768PublicKey, X25519PublicKey, X25519SecretKey,
-    argon2id_in, chacha20_xor_in_place, ct_cmov_bytes, ct_eq, ct_lookup, ct_select, zeroize_bytes,
+    EcdsaP256VerifyingKey, EcdsaP384VerifyingKey, Ed25519SigningKey, Ed25519VerifyingKey,
+    HkdfSha256, HmacSha256, MlDsa44, MlDsa44Signature, MlDsa44VerifyingKey, MlDsa65,
+    MlDsa65Signature, MlDsa65VerifyingKey, MlDsa87, MlDsa87Signature, MlDsa87VerifyingKey,
+    MlKem512, MlKem512Ciphertext, MlKem768, MlKem768Ciphertext, MlKem1024, MlKem1024Ciphertext,
+    Poly1305, RsaHash, RsaPublicKey, SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512,
+    Shake128, Shake256, X25519MlKem768, X25519MlKem768Ciphertext, X25519MlKem768PublicKey,
+    X25519PublicKey, X25519SecretKey, argon2id_in, chacha20_xor_in_place, ct_cmov_bytes, ct_eq,
+    ct_lookup, ct_select, zeroize_bytes,
 };
 use rcore_rand::Rng;
 #[cfg(not(target_arch = "x86_64"))]
@@ -1008,6 +1009,20 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                     Err(_) => write_reply(1, &[]),
                 },
             }
+        }
+        27 => {
+            // ECDSA-P384 SPKI + DER SHA-384 verify (req = spki_len || spki || sig_len || sig || msg)
+            let spki_len = read_u32_le(req, &mut off).unwrap();
+            let spki = &req[off..off + spki_len];
+            off += spki_len;
+            let sig_len = read_u32_le(req, &mut off).unwrap();
+            let sig = &req[off..off + sig_len];
+            off += sig_len;
+            let msg = &req[off..];
+            let ok = EcdsaP384VerifyingKey::from_spki_der(spki)
+                .and_then(|vk| vk.verify_der_sha384(msg, sig))
+                .is_ok();
+            write_reply(u8::from(!ok), &[]);
         }
         _ => write_reply(1, b"unknown-op"),
     }

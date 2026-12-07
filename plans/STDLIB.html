@@ -685,7 +685,7 @@
             No RustCrypto or external transitive dependency graphs. <code>rcore-crypto</code> implements modern,
             constant-time classical &amp; post-quantum primitives (<code>subtle</code>, <code>Secret&lt;T&gt;</code>,
             BLAKE3, SHA-2/SHA-3/SHAKE, BLAKE2b, HMAC/HKDF, (X)ChaCha20-Poly1305, fixsliced/AES-NI AES-128/256-GCM,
-            X25519, Ed25519, Argon2id, ECDSA-P256/RSA-verify, strict ASN.1 DER, plus FIPS 203 <strong>ML-KEM-512/768/1024</strong>,
+            X25519, Ed25519, Argon2id, ECDSA-P256/P384 &amp; RSA-verify, strict ASN.1 DER, plus FIPS 203 <strong>ML-KEM-512/768/1024</strong>,
             FIPS 204 <strong>ML-DSA-44/65/87</strong>, and RFC 10024 <strong><code>X25519MLKEM768</code></strong>) verified by
             NIST/Wycheproof vectors, Nix-pinned OpenSSL/Go/Python differential fuzzing, Valgrind <code>ctgrind</code>, and Dudect.
           </p>
@@ -1121,7 +1121,7 @@
             <code>ct_select</code>, asm barriers) &amp; <strong><code>Secret&lt;T&gt;</code></strong> (volatile zeroize);
             <strong>BLAKE3</strong> (+ <code>MerkleTree</code>), <strong>SHA-256/384/512</strong>, <strong>SHA-3/SHAKE</strong>, <strong>BLAKE2b</strong>, <strong>HMAC</strong>, <strong>HKDF</strong>;
             in-place <strong>(X)ChaCha20-Poly1305</strong> &amp; <strong>AES-128/256-GCM</strong> (fixsliced soft + AES-NI/PCLMULQDQ/ARMv8 HW);
-            <strong>X25519</strong>, <strong>Ed25519</strong>, <strong>Argon2id</strong>; verification-only <strong>ECDSA-P256</strong>
+            <strong>X25519</strong>, <strong>Ed25519</strong>, <strong>Argon2id</strong>; verification-only <strong>ECDSA-P256/P384</strong>
             &amp; <strong>RSA-PSS/PKCS1v15</strong> + strict <strong>ASN.1 DER</strong>; plus Post-Quantum <strong>ML-KEM-512/768/1024</strong> (FIPS 203),
             <strong>ML-DSA-44/65/87</strong> (FIPS 204), hybrid <strong><code>X25519MlKem768</code></strong> &amp; <strong><code>Ed25519MlDsa65</code></strong>,
             and PQ-first <strong><code>recommended</code></strong> defaults.
@@ -1843,7 +1843,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.1:</strong> <code>subtle</code> (<code>Choice</code>, <code>ct_eq</code>, <code>ct_select</code>, asm barriers), <code>rcore_sys::mem::zeroize_*</code> &amp; <code>Secret&lt;T&gt;</code></span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.2:</strong> <code>BLAKE3</code> (AVX2 8-way + <code>MerkleTree</code>), <code>SHA-256/384/512</code> (SHA-NI/ARMv8), <code>SHA-3</code>/<code>SHAKE</code> (AVX2 4-way), <code>BLAKE2b</code>, <code>HMAC</code>, <code>HKDF</code>, <code>Argon2id</code></span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.3:</strong> In-place <code>(X)ChaCha20-Poly1305</code> (AVX2 + 4-block Poly1305) &amp; <code>AES-128/256-GCM</code> (fixsliced soft + AES-NI/8-way PCLMULQDQ/ARMv8 HW)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M5.4:</strong> <code>X25519</code>, <code>Ed25519</code> (radix-16 basepoint comb + wNAF verify), verification-only <code>ECDSA-P256</code> &amp; <code>RSA-PSS/PKCS1v15</code>, strict ASN.1 DER</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M5.4:</strong> <code>X25519</code>, <code>Ed25519</code> (radix-16 basepoint comb + wNAF verify), verification-only <code>ECDSA-P256/P384</code> &amp; <code>RSA-PSS/PKCS1v15</code>, strict ASN.1 DER (RFC 8410/9881 SPKI)</span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.PQ:</strong> FIPS 203 <code>ML-KEM-512/768/1024</code> &amp; FIPS 204 <code>ML-DSA-44/65/87</code> (AVX2 NTT/INTT + Keccak x4), hybrid <code>X25519MlKem768</code> &amp; <code>Ed25519MlDsa65</code>, PQ-first <code>recommended</code> module</span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.5:</strong> Full 5-gate crypto verification harness (<code>just verify-crypto</code>: Wycheproof + 694 OpenSSL/Go/Python differential cases + Valgrind <code>ctgrind</code> 0 errors + Dudect + <code>llvm-objdump</code> + Miri)</span></li>
             </ul>

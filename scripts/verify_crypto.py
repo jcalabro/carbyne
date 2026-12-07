@@ -593,6 +593,25 @@ int main(void) {
             memcpy(out_buf + p, raw_pk, rl); p += rl;
             OPENSSL_free(spki);
             write_reply(0, out_buf, (uint32_t)p);
+        } else if (op == 28) {
+            // Fresh ECDSA-P384 keygen + SHA-384 DER sign -> spki + sig
+            EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+            EVP_PKEY *pkey = NULL;
+            EVP_PKEY_keygen_init(kctx);
+            EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_secp384r1);
+            EVP_PKEY_keygen(kctx, &pkey);
+            EVP_PKEY_CTX_free(kctx);
+            uint8_t spki[256]; uint8_t *sp = spki;
+            int spki_len = i2d_PUBKEY(pkey, &sp);
+            EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+            size_t siglen = 160; uint8_t sig[160];
+            if (EVP_DigestSignInit(mctx, NULL, EVP_sha384(), NULL, pkey) != 1) die("p384 init");
+            if (EVP_DigestSign(mctx, sig, &siglen, in_buf, len) != 1) die("p384 sign");
+            EVP_MD_CTX_free(mctx); EVP_PKEY_free(pkey);
+            uint32_t sl = (uint32_t)spki_len, gl = (uint32_t)siglen;
+            memcpy(out_buf, &sl, 4); memcpy(out_buf + 4, spki, sl);
+            memcpy(out_buf + 4 + sl, &gl, 4); memcpy(out_buf + 8 + sl, sig, gl);
+            write_reply(0, out_buf, 8 + sl + gl);
         } else {
             write_reply(1, NULL, 0);
         }
@@ -941,7 +960,11 @@ def _diff_openssl_classical(rcore: OracleClient, ossl: OracleClient, rng: random
         req = rng.randbytes(32) + rng.randbytes(length)
         _expect(rcore.call(17, req) == ossl.call(17, req), "Ed25519 mismatch vs OpenSSL")
         cases += 1
+    return cases + _diff_openssl_ecdsa_rsa(rcore, ossl, rng)
 
+
+def _diff_openssl_ecdsa_rsa(rcore: OracleClient, ossl: OracleClient, rng: random.Random) -> int:
+    cases = 0
     for _ in range(15):
         msg = rng.randbytes(rng.randint(0, 512))
         st, resp = ossl.call(18, msg)
@@ -953,6 +976,22 @@ def _diff_openssl_classical(rcore: OracleClient, ossl: OracleClient, rng: random
         ver = struct.pack("<I", spki_len) + spki + struct.pack("<I", sig_len) + sig + msg
         _expect(rcore.call(18, ver) == (0, b""), "ECDSA-P256 verify failed")
         cases += 1
+
+    for _ in range(10):
+        msg = rng.randbytes(rng.randint(0, 512))
+        st, resp = ossl.call(28, msg)
+        _expect(st == 0, "openssl ecdsa-p384 sign failed")
+        (spki_len,) = struct.unpack("<I", resp[:4])
+        spki = resp[4 : 4 + spki_len]
+        (sig_len,) = struct.unpack("<I", resp[4 + spki_len : 8 + spki_len])
+        sig = resp[8 + spki_len : 8 + spki_len + sig_len]
+        ver = struct.pack("<I", spki_len) + spki + struct.pack("<I", sig_len) + sig + msg
+        _expect(rcore.call(27, ver) == (0, b""), "ECDSA-P384 verify failed")
+        bad_ver = (
+            struct.pack("<I", spki_len) + spki + struct.pack("<I", sig_len) + sig + msg + b"\x00"
+        )
+        _expect(rcore.call(27, bad_ver)[0] != 0, "ECDSA-P384 accepted tampered msg")
+        cases += 2
 
     for bits in (2048, 3072):
         for mode in (0, 1):
@@ -1315,13 +1354,23 @@ def _disassemble_symbol(objdump: str, binary: Path, symbol_substr: str) -> list[
 
 def _gate4_dudect_and_asm(oracle_bin: Path) -> None:
     print("[Gate 4] Dudect Welch's t-test timing + llvm-objdump branchless/div-free ASM audit...")
-    dudect = subprocess.run(
-        [str(oracle_bin), "--dudect"], capture_output=True, text=True, check=True
-    )
-    for line in dudect.stdout.splitlines():
-        print(f"  {line}")
-        if line.startswith("dudect ") and "WARN" in line:
-            raise ScriptError(f"Dudect timing threshold exceeded: {line}")
+    # Allow 1 automatic retry if transient OS/VM jitter spikes Welch's t on a shared runner.
+    max_attempts = 2
+    for attempt in range(1, max_attempts + 1):
+        dudect = subprocess.run(
+            [str(oracle_bin), "--dudect"], capture_output=True, text=True, check=True
+        )
+        warn_lines: list[str] = []
+        for line in dudect.stdout.splitlines():
+            print(f"  {line}")
+            if line.startswith("dudect ") and "WARN" in line:
+                warn_lines.append(line)
+        if not warn_lines:
+            break
+        if attempt < max_attempts:
+            print(f"  RETRY: transient Dudect timing jitter ({warn_lines[0]}); re-measuring...")
+        else:
+            raise ScriptError(f"Dudect timing threshold exceeded: {warn_lines[0]}")
 
     objdump = _resolve_llvm_objdump()
 

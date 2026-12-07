@@ -57,6 +57,7 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
 # Suites whose crates contain `unsafe` (or directly drive unsafe runtime/executor/SIMD internals).
 # Ordered longest-Tree-Borrows-first (LPT) so the parallel worker pool finishes with minimal tail.
 UNSAFE_DUAL_MODEL_SUITES_LPT: Final[tuple[str, ...]] = (
+    "crypto_suite",
     "rt_executor_suite",
     "rt_conformance_suite",
     "smp_suite",
@@ -71,7 +72,6 @@ UNSAFE_DUAL_MODEL_SUITES_LPT: Final[tuple[str, ...]] = (
     "text_suite",
     "startup_and_mem",
     "hash_suite",
-    "crypto_suite",
     "alloc_suite",
     "uring_torture_suite",
     "cpu_and_invariant_suite",
@@ -203,6 +203,7 @@ def _parse_args(
 TB_HEAVY_ORDER: Final[tuple[tuple[str, tuple[str, ...], str | None], ...]] = (
     ("rt_executor_suite", ("--miri-part=4",), "[part 4/4]"),
     ("rt_conformance_suite", (), None),
+    ("crypto_suite", (), None),
     ("smp_suite", ("--miri-weak-mem",), "[weak-mem 4 seeds]"),
     ("collections_suite", (), None),
     ("smp_suite", ("--miri-part=2",), "[part 2/2]"),

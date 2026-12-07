@@ -58,6 +58,29 @@ jobs:
       - name: Run checks and ELF invariants
         run: nix develop --no-write-lock-file --command just check
 
+  crypto:
+    name: Crypto (5-gate audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            sandbox = true
+
+      - name: Run 5-gate cryptography audit
+        run: nix develop --no-write-lock-file .#crypto --command just verify-crypto
+
   miri:
     name: Miri (strict provenance ${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
