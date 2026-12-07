@@ -41,6 +41,7 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "debug_suite",
     "cli_suite",
     "net_suite",
+    "dns_suite",
     "http_suite",
     "determinism_suite",
     "domain_suite",
@@ -91,6 +92,7 @@ PURE_SAFE_SUITES_LPT: Final[tuple[str, ...]] = (
     "determinism_suite",
     "cli_suite",
     "net_suite",
+    "dns_suite",
 )
 
 SB_FLAGS: Final[str] = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"

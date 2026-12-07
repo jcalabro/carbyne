@@ -1,0 +1,44 @@
+[package]
+name = "rcore-dns"
+description = "Zero-allocation async cached DNS stub resolver (UDP + TCP fallback, 100% simulatable under rcore-sim)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rcore-sys = { workspace = true }
+rcore-alloc = { workspace = true }
+rcore-collections = { workspace = true }
+rcore-bytes = { workspace = true }
+rcore-hash = { workspace = true }
+rcore-time = { workspace = true }
+rcore-rand = { workspace = true }
+rcore-ops = { workspace = true }
+rcore-net = { workspace = true }
+rcore-io = { workspace = true }
+rcore-runtime = { workspace = true }
+
+[dev-dependencies]
+rcore-sim = { workspace = true }
+
+[[test]]
+name = "dns_suite"
+harness = false
+
+[[bench]]
+name = "dns_bench"
+harness = false
+
+[lints]
+workspace = true

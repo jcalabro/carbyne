@@ -31,6 +31,8 @@ pub use rcore_compress as compress;
 pub use rcore_crypto as crypto;
 #[cfg(feature = "debug")]
 pub use rcore_debug as debug;
+#[cfg(feature = "dns")]
+pub use rcore_dns as dns;
 #[cfg(feature = "encoding")]
 pub use rcore_encoding as encoding;
 #[cfg(feature = "hash")]
@@ -83,8 +85,12 @@ pub mod prelude {
     pub use rcore_bytes::ArenaBytesExt;
     #[cfg(feature = "collections")]
     pub use rcore_collections::ArenaCollectionsExt;
+    #[cfg(feature = "dns")]
+    pub use rcore_dns::ArenaDnsExt;
     #[cfg(feature = "io")]
     pub use rcore_io::ArenaIoExt;
+    #[cfg(feature = "net")]
+    pub use rcore_net::ArenaNetExt;
     #[cfg(feature = "path")]
     pub use rcore_path::ArenaPathExt;
     #[cfg(feature = "runtime")]

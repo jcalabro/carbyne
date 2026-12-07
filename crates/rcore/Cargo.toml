@@ -36,6 +36,7 @@ default = [
     "cli",
     "io",
     "runtime",
+    "dns",
     "http",
     "sim",
 ]
@@ -57,6 +58,7 @@ path = ["bytes", "dep:rcore-path"]
 cli = ["bytes", "text", "time", "rand", "encoding", "dep:rcore-cli"]
 io = ["net", "path", "dep:rcore-io"]
 runtime = ["bytes", "time", "rand", "ops", "io", "dep:rcore-runtime"]
+dns = ["collections", "hash", "ops", "runtime", "dep:rcore-dns"]
 http = ["encoding", "crypto", "runtime", "dep:rcore-http"]
 sim = ["cli", "runtime", "dep:rcore-sim"]
 
@@ -80,6 +82,7 @@ rcore-path = { workspace = true, optional = true }
 rcore-cli = { workspace = true, optional = true }
 rcore-io = { workspace = true, optional = true }
 rcore-runtime = { workspace = true, optional = true }
+rcore-dns = { workspace = true, optional = true }
 rcore-http = { workspace = true, optional = true }
 rcore-sim = { workspace = true, optional = true }
 

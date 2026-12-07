@@ -13,6 +13,7 @@ dependencies = [
  "rcore-compress",
  "rcore-crypto",
  "rcore-debug",
+ "rcore-dns",
  "rcore-encoding",
  "rcore-hash",
  "rcore-http",
@@ -100,6 +101,24 @@ dependencies = [
  "rcore-encoding",
  "rcore-sys",
  "rcore-text",
+]
+
+[[package]]
+name = "rcore-dns"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-hash",
+ "rcore-io",
+ "rcore-net",
+ "rcore-ops",
+ "rcore-rand",
+ "rcore-runtime",
+ "rcore-sim",
+ "rcore-sys",
+ "rcore-time",
 ]
 
 [[package]]
