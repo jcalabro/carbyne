@@ -541,7 +541,7 @@
       </ul>
       <div class="toc-section">Execution &amp; Beyond</div>
       <ul>
-        <li><a href="#roadmap">10. Ordered Build Roadmap (M1–M6)</a></li>
+        <li><a href="#roadmap">10. Ordered Build Roadmap (M1–M7)</a></li>
         <li><a href="#horizon">11. Future Ecosystem Horizon</a></li>
         <li><a href="#antigoals">12. Explicit Anti-Goals</a></li>
       </ul>
@@ -1671,7 +1671,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
 
     <!-- ================================================================== -->
     <section id="roadmap">
-      <h2>10. Ordered Implementation Roadmap (Milestones M1 – M6)</h2>
+      <h2>10. Ordered Implementation Roadmap (Milestones M1 – M7)</h2>
 
       <article class="phase-card" data-status="done">
         <div class="phase-head">
@@ -1853,25 +1853,52 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
 
       <article class="phase-card" data-status="next">
         <div class="phase-head">
-          <h3 class="phase-title">M6 — Simulatable DNS, TLS 1.3, WebSocket &amp; Reusable Storage WAL</h3>
-          <span class="badge badge-next">NEXT UP · RING 6 COMPLETE</span>
+          <h3 class="phase-title">M6 — Simulatable Networking: DNS, PQ-First TLS 1.3, WebSocket &amp; HTTPS</h3>
+          <span class="badge badge-next">NEXT UP · RING 6 NET</span>
         </div>
         <div class="phase-cols">
           <div>
             <h4>Goal</h4>
             <p>
-              Complete the production networking and storage stack—every protocol running identically over <code>LinuxUring</code>
-              and <code>rcore-sim</code>, with <strong>PQ-first TLS 1.3</strong> aligned with the December 2026 NSA CNSA 2.0
-              &amp; Rust Foundation post-quantum advisories (<code>X25519MLKEM768</code> default per RFC 10024 + ML-DSA X.509 per RFC 9881).
+              Complete the production networking and transport-security stack—every protocol running identically over
+              <code>LinuxUring</code> and <code>rcore-sim</code> under deterministic packet drops, reordering, 1-byte TCP
+              splits, and asymmetric partitions, with <strong>PQ-first TLS 1.3</strong> aligned with the December 2026 NSA
+              CNSA 2.0 &amp; Rust Foundation post-quantum advisories (<code>X25519MLKEM768</code> default per RFC 10024 +
+              ML-DSA X.509 per RFC 9881).
             </p>
           </div>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick">M6.1</span><span><code>rcore-net</code> IP Prefix Trie (LPM) + DNS wire codec + <code>rcore-dns</code> async cached stub resolver</span></li>
+              <li><span class="tick">M6.1</span><span><code>rcore-net</code> IP Prefix Trie (LPM) + DNS wire codec + <code>/etc/hosts</code> &amp; <code>/etc/resolv.conf</code> parsers + <code>rcore-dns</code> async cached stub resolver (UDP + TCP fallback on TC bit, explicit <code>Clock</code>/<code>Rng</code>, bounded <code>LruCache</code>)</span></li>
               <li><span class="tick">M6.2</span><span><code>rcore-tls</code> sans-I/O &amp; async PQ-first TLS 1.3 (<code>X25519MLKEM768</code> <code>0x11EC</code> default, CNSA 2.0 <code>MLKEM1024</code> <code>0x0202</code> + <code>TLS_AES_256_GCM_SHA384</code>, <code>X25519</code> fallback) + strict X.509 verifier (<code>ML-DSA-44/65/87</code> RFC 9881, <code>Ed25519</code>, <code>ECDSA-P256/P384</code>, <code>RSA-PSS/PKCS1v15</code>; 1M-seed <code>rcore-sim</code> fault gauntlet &amp; live OpenSSL 3.5 interop)</span></li>
-              <li><span class="tick">M6.3</span><span><code>rcore-http::ws</code> (RFC 6455 WebSocket) + PQ-first HTTPS integration</span></li>
-              <li><span class="tick">M6.4</span><span><code>rcore-storage</code> reusable CRC32C hash-chained <code>RecordLog</code>/<code>Wal</code> + <code>flagship</code> dogfooding</span></li>
+              <li><span class="tick">M6.3</span><span><code>rcore-http::ws</code> (RFC 6455 WebSocket) + PQ-first HTTPS client/server &amp; connection-pool integration</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card" data-status="plan">
+        <div class="phase-head">
+          <h3 class="phase-title">M7 — Crash-Safe Storage Engine (<code>rcore-storage</code>) &amp; <code>flagship</code> Dogfooding</h3>
+          <span class="badge badge-plan">PLANNED · RING 6–7 COMPLETE</span>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Goal</h4>
+            <p>
+              Generalize <code>flagship</code>'s durability layer into a reusable, crash-safe storage engine in
+              <code>rcore-storage</code>—running identically over <code>LinuxUring</code> and <code>rcore-sim</code>
+              <code>SimStorage</code> under torn sector writes, misdirected I/O, bitrot, <code>EIO</code>/<code>ENOSPC</code>,
+              and power-loss crashes—and migrate <code>flagship</code> onto it with zero duplicated WAL or checkpoint code.
+            </p>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick">M7.1</span><span><code>rcore-storage</code> sector-aligned, CRC32C-checksummed, hash-chained <code>RecordLog</code> / <code>Wal</code> (identity-tagged sector headers detecting torn writes, bitrot, dropped sectors, and misdirected I/O; explicit <code>fdatasync</code> &amp; parent <code>DirCap</code> fsync ordering; deterministic recovery with torn-tail truncation &amp; mid-log corruption rejection)</span></li>
+              <li><span class="tick">M7.2</span><span>Atomic checkpointing &amp; log compaction/truncation primitives (staged write + <code>fdatasync</code> + atomic <code>rename_at2</code> + parent <code>DirCap</code> fsync, verified against <code>SimStorage</code> crash &amp; fault injection)</span></li>
+              <li><span class="tick">M7.3</span><span><code>flagship</code> dogfooding &amp; 1M-seed <code>rcore-sim</code> storage/replication Swarm DST gauntlet (migrating <code>flagship</code>'s WAL/checkpoint path onto <code>rcore-storage</code>, twin-backend <code>LinuxUring</code> &harr; <code>rcore-sim</code> conformance, and <code>microscope</code> steady-state profiling)</span></li>
             </ul>
           </div>
         </div>
