@@ -24,6 +24,10 @@ if [[ "${UV_PYTHON:-}" == /nix/store/* ]]; then
         if [[ -n "${RCORE_OPENSSL_INCLUDE_DIR:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
             exec "$@"
         fi
+    elif [[ "$SHELL_NAME" == "interop" ]]; then
+        if [[ -n "${RCORE_INTEROP_SHELL:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+            exec "$@"
+        fi
     elif command -v "$PROBE_BIN" >/dev/null 2>&1; then
         exec "$@"
     fi

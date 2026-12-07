@@ -92,6 +92,27 @@
             GOTOOLCHAIN = "local";
           } // pythonEnv);
 
+          interop = pkgs.mkShellNoCC ({
+            packages = [
+              rustToolchain
+              python
+              pkgs.uv
+              pkgs.just
+              pkgs.lld
+              pkgs.mold-unwrapped
+              pkgs.openssl
+              pkgs.go
+              pkgs.nodejs
+              pkgs.curl
+              pkgs.dig
+              pkgs.valgrind
+            ];
+
+            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+            RCORE_INTEROP_SHELL = "1";
+            GOTOOLCHAIN = "local";
+          } // pythonEnv);
+
           qemu = pkgs.mkShellNoCC ({
             packages = [
               rustToolchain

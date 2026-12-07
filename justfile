@@ -74,6 +74,10 @@ verify-crypto:
 verify-tls:
     bash ./scripts/with-nix-env.sh crypto valgrind uv run --no-project --script ./scripts/verify_tls.py
 
+# Run fast parallel Nix-pinned multi-tool interop suite (Node.js 24, Go 1.27, Python 3.14, OpenSSL 3.5, curl, dig)
+verify-interop:
+    bash ./scripts/with-nix-env.sh interop node uv run --no-project --script ./scripts/verify_interop.py
+
 [private]
 miri-inner *args="":
     uv run --no-project --script ./scripts/run_miri.py {{args}}
@@ -115,8 +119,8 @@ check:
     just verify-elf
     wait "$fmt_pid"
 
-# Run full local CI suite (checks, 5-gate crypto audit, 4-gate TLS interop, Miri, and QEMU matrix)
-ci: check verify-crypto verify-tls miri test-qemu
+# Run full local CI suite (checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, and QEMU matrix)
+ci: check verify-crypto verify-tls verify-interop miri test-qemu
 
 # Remove build artifacts
 clean:

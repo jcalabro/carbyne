@@ -40,5 +40,9 @@ harness = false
 name = "dns_bench"
 harness = false
 
+[[example]]
+name = "dns_interop"
+harness = false
+
 [lints]
 workspace = true
