@@ -654,6 +654,210 @@ pub async fn https2_request<'a>(
     h2_request_transport(ctx, &mut tr, pool, h2, send_preface, req, resp_body_out).await
 }
 
+/// Maximum concurrent HTTP/2 streams multiplexed in a single [`https2_request_batch`] call.
+pub const MAX_H2_BATCH_STREAMS: usize = 16;
+
+/// Sends up to [`MAX_H2_BATCH_STREAMS`] concurrent HTTP/2 requests on one [`TlsStream`].
+///
+/// Multiplexes all requests onto `h2` in a single coalesced write flight, writing each stream's
+/// status into `statuses_out[i]` and response body into `bodies_out[i]`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn https2_request_batch<'a>(
+    ctx: ShardCtx<'a>,
+    tls: &mut TlsStream<'_>,
+    pool: &'a IoPool<'a>,
+    h2: &mut H2Connection,
+    send_preface: bool,
+    reqs: &[ClientRequest<'_>],
+    statuses_out: &mut [StatusCode],
+    bodies_out: &mut [ByteBuf<'_>],
+) -> Result<usize, ClientError> {
+    let count = reqs.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    if count > MAX_H2_BATCH_STREAMS || statuses_out.len() < count || bodies_out.len() < count {
+        return Err(ClientError::Capacity);
+    }
+
+    let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+    let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+    let max_timeout = reqs
+        .iter()
+        .map(|r| r.timeout)
+        .max()
+        .unwrap_or(Duration::from_nanos(5_000_000_000));
+    let deadline = Deadline::after(ctx.now(), max_timeout);
+
+    let mut stream_ids = [0u32; MAX_H2_BATCH_STREAMS];
+    let mut done_flags = [false; MAX_H2_BATCH_STREAMS];
+    let mut got_status = [false; MAX_H2_BATCH_STREAMS];
+
+    // Pipeline preface (once) + all HEADERS + DATA frames into a single coalesced TLS write flight.
+    tx_buf.clear();
+    let mut preface_pending = send_preface;
+    for (idx, req) in reqs.iter().enumerate() {
+        // Flush `tx_buf` if getting close to full so large batches never overflow a single IoBuf.
+        if tx_buf.remaining() < 512 + req.body.len().min(4096) && !tx_buf.is_empty() {
+            tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
+                .await?;
+            tx_buf.clear();
+        }
+        let sid = tx_buf.write_with(|out| -> Result<u32, ClientError> {
+            let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
+            let hdrs = req.headers.unwrap_or(&empty);
+            let authority = req.host.unwrap_or("");
+            let scheme = if req.scheme.is_empty() || req.scheme == "http" {
+                "https"
+            } else {
+                req.scheme
+            };
+            let end_stream = req.body.is_empty();
+            if preface_pending {
+                h2.write_initial_preface(out)
+                    .map_err(|_| ClientError::Capacity)?;
+                preface_pending = false;
+            }
+            let sid = h2
+                .send_request_headers(
+                    req.method, scheme, authority, req.target, hdrs, end_stream, out,
+                )
+                .map_err(|_| ClientError::Capacity)?;
+            if !req.body.is_empty() {
+                let sent = h2
+                    .send_data(sid, req.body, true, out)
+                    .map_err(|_| ClientError::Capacity)?;
+                if sent < req.body.len() {
+                    return Err(ClientError::Capacity);
+                }
+            }
+            Ok(sid)
+        })?;
+        if let Some(slot) = stream_ids.get_mut(idx) {
+            *slot = sid;
+        }
+    }
+    if !tx_buf.is_empty() {
+        tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
+            .await?;
+    }
+
+    let mut stream = StreamBuf::new(rx_buf);
+    let mut remaining = count;
+    while remaining > 0 {
+        let need_flush = {
+            tx_buf.clear();
+            tx_buf.write_with(|out_buf| -> Result<(), ClientError> {
+                loop {
+                    match h2.step(stream.readable(), out_buf) {
+                        Ok((consumed, ev)) => match ev {
+                            Some(H2Event::Data {
+                                stream_id: sid,
+                                offset,
+                                len,
+                                end_stream,
+                            }) => {
+                                if let Some(idx) = stream_ids
+                                    .get(..count)
+                                    .and_then(|s| s.iter().position(|&x| x == sid))
+                                {
+                                    let d = stream
+                                        .readable()
+                                        .get(offset..offset.saturating_add(len))
+                                        .unwrap_or(&[]);
+                                    if let Some(body) = bodies_out.get_mut(idx) {
+                                        let _ =
+                                            body.put_slice(d).map_err(|_| ClientError::Capacity)?;
+                                    }
+                                    if end_stream
+                                        && let Some(df) = done_flags.get_mut(idx)
+                                        && !*df
+                                    {
+                                        *df = true;
+                                        remaining = remaining.saturating_sub(1);
+                                    }
+                                }
+                                if consumed > 0 {
+                                    stream.consume(consumed);
+                                }
+                                if remaining == 0 {
+                                    break;
+                                }
+                            }
+                            other => {
+                                if consumed > 0 {
+                                    stream.consume(consumed);
+                                }
+                                match other {
+                                    Some(H2Event::ResponseHeaders {
+                                        stream_id: sid,
+                                        status,
+                                        end_stream,
+                                    }) => {
+                                        if let Some(idx) = stream_ids
+                                            .get(..count)
+                                            .and_then(|s| s.iter().position(|&x| x == sid))
+                                        {
+                                            if let Some(st) = statuses_out.get_mut(idx) {
+                                                *st = status;
+                                            }
+                                            if let Some(gs) = got_status.get_mut(idx) {
+                                                *gs = true;
+                                            }
+                                            if end_stream
+                                                && let Some(df) = done_flags.get_mut(idx)
+                                                && !*df
+                                            {
+                                                *df = true;
+                                                remaining = remaining.saturating_sub(1);
+                                            }
+                                        }
+                                        if remaining == 0 {
+                                            break;
+                                        }
+                                    }
+                                    Some(
+                                        H2Event::StreamReset { error, .. }
+                                        | H2Event::GoAway { error, .. },
+                                    ) => {
+                                        return Err(ClientError::H2Protocol(error));
+                                    }
+                                    None if consumed == 0 => break,
+                                    _ => {}
+                                }
+                            }
+                        },
+                        Err(ce) => return Err(ClientError::H2Protocol(ce.code)),
+                    }
+                }
+                Ok(())
+            })?;
+            !tx_buf.is_empty()
+        };
+        if need_flush {
+            tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
+                .await?;
+        }
+        if remaining > 0 {
+            let n = tls
+                .read_into_stream(ctx, pool, &mut stream, deadline)
+                .await?;
+            if n == 0 {
+                return Err(ClientError::UnexpectedEof);
+            }
+        }
+    }
+
+    if got_status
+        .get(..count)
+        .is_some_and(|s| s.iter().all(|&g| g))
+    {
+        Ok(count)
+    } else {
+        Err(ClientError::H2Protocol(H2ErrorCode::ProtocolError))
+    }
+}
+
 /// Performs an HTTPS request automatically selecting HTTP/2 or HTTP/1.1 from negotiated TLS ALPN.
 pub async fn https_request<'a>(
     ctx: ShardCtx<'a>,

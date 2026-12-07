@@ -19,10 +19,10 @@ use rcore_tls::{ClientConfig as TlsClientConfig, ServerName, TlsConn, TlsError, 
 
 use crate::client::{
     ClientError, ClientRequest, ClientResponse, TransportRef, h1_request_transport,
-    h2_request_transport,
+    h2_request_transport, https2_request_batch,
 };
 use crate::h2::{H2Connection, H2Role};
-use crate::types::{HttpLimits, Method};
+use crate::types::{HttpLimits, Method, StatusCode};
 
 /// Configuration for [`ConnPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +305,124 @@ impl<'a> ConnPool<'a> {
                     }
                     return Err(err);
                 }
+            }
+        }
+    }
+
+    /// Sends a batch of HTTP/HTTPS requests to `origin`, multiplexing them concurrently as
+    /// parallel HTTP/2 streams on a single pooled PQ-first TLS 1.3 connection when ALPN `h2`
+    /// is negotiated (falling back sequentially over the pooled connection for HTTP/1.1).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_h2_batch<'rt, F, C>(
+        &mut self,
+        ctx: ShardCtx<'rt>,
+        io_pool: &'rt IoPool<'rt>,
+        socket_factory: &F,
+        mut dns: Option<(&mut DnsResolver<'_>, &DnsIo<'rt, '_, C, F>)>,
+        tls_cfg: Option<&TlsClientConfig<'_>>,
+        clock: &C,
+        rng: &mut Rng,
+        origin: Origin<'_>,
+        reqs: &[ClientRequest<'_>],
+        statuses_out: &mut [StatusCode],
+        bodies_out: &mut [ByteBuf<'_>],
+    ) -> Result<usize, ClientError>
+    where
+        F: DnsSocketFactory + ?Sized,
+        C: Clock + ?Sized,
+    {
+        if reqs.is_empty() {
+            return Ok(0);
+        }
+        self.evict_expired(ctx, io_pool, clock.now()).await;
+
+        let (mut slot, is_fresh) =
+            if let Some(s) = self.take_matching(origin.tls, origin.host, origin.port) {
+                self.hits.inc();
+                (s, false)
+            } else {
+                self.misses.inc();
+                let ip = if let Ok(lit) = IpAddr::parse_str(origin.host) {
+                    lit
+                } else if let Some((resolver, dns_io)) = &mut dns {
+                    resolve_first_ip(resolver, dns_io, rng, origin.host).await?
+                } else {
+                    return Err(ClientError::Io(Errno::EINVAL));
+                };
+                let s = self
+                    .dial_ip(
+                        ctx,
+                        io_pool,
+                        socket_factory,
+                        tls_cfg,
+                        clock,
+                        rng,
+                        origin,
+                        ip,
+                    )
+                    .await?;
+                (s, true)
+            };
+
+        let outcome = if slot.tls.is_some() && slot.h2.is_some() {
+            let tcp_tmp = slot.tcp.take().ok_or(ClientError::UnexpectedEof)?;
+            let Some(tls_lease) = slot.tls.as_mut() else {
+                return Err(ClientError::UnexpectedEof);
+            };
+            let Some(h2) = slot.h2.as_mut() else {
+                return Err(ClientError::UnexpectedEof);
+            };
+            let mut tls_stream = TlsStream::from_established(tcp_tmp, tls_lease)?;
+            let r = https2_request_batch(
+                ctx,
+                &mut tls_stream,
+                io_pool,
+                h2,
+                is_fresh,
+                reqs,
+                statuses_out,
+                bodies_out,
+            )
+            .await;
+            let (tcp_back, _) = tls_stream.into_inner();
+            slot.tcp = Some(tcp_back);
+            r
+        } else {
+            let mut completed = 0usize;
+            let mut batch_err: Option<ClientError> = None;
+            for (i, req) in reqs.iter().enumerate() {
+                let Some(body) = bodies_out.get_mut(i) else {
+                    batch_err = Some(ClientError::Capacity);
+                    break;
+                };
+                match execute_on_slot(ctx, io_pool, &mut slot, is_fresh && i == 0, req, body).await
+                {
+                    Ok(resp) => {
+                        if let Some(st) = statuses_out.get_mut(i) {
+                            *st = resp.status;
+                        }
+                        completed += 1;
+                    }
+                    Err(e) => {
+                        batch_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            batch_err.map_or(Ok(completed), Err)
+        };
+
+        match outcome {
+            Ok(n) => {
+                slot.last_used = clock.now();
+                if let Some(victim) = self.put_slot_sync(slot) {
+                    close_slot(ctx, io_pool, victim).await;
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                close_slot(ctx, io_pool, slot).await;
+                Err(e)
             }
         }
     }

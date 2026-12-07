@@ -36,10 +36,12 @@ rcore-path = { workspace = true }
 rcore-cli = { workspace = true }
 rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }
+rcore-crypto = { workspace = true }
+rcore-dns = { workspace = true }
+rcore-tls = { workspace = true }
 rcore-http = { workspace = true }
 
 [dev-dependencies]
-rcore-crypto = { workspace = true }
 rcore-math = { workspace = true }
 
 [[test]]

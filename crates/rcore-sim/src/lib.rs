@@ -28,6 +28,7 @@ pub mod fault;
 pub mod flagship;
 pub mod ipc;
 pub mod net;
+pub mod net_swarm;
 pub mod shrink;
 pub mod smp;
 pub mod storage;
@@ -47,6 +48,7 @@ pub use fault::{
 };
 pub use ipc::{IPC_HANDLE_TAG, IpcCompletion, SimIpc};
 pub use net::{LinkPolicy, LinkState, NET_HANDLE_TAG, NetWireEvent, SimNet, SimNetConfig};
+pub use net_swarm::run_m6_net_seed;
 pub use shrink::{FaultShrinker, MAX_SHRUNK_FAULTS, ShrinkResult};
 pub use smp::{SimCrashListener, SimSmp, SmpDelivery, SmpRecvFuture, SmpSendFuture};
 pub use storage::{

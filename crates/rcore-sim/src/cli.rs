@@ -21,6 +21,7 @@ use super::cluster::{RunOutcome, SimConfig, SimEngine};
 use super::explore::ScheduleExplorer;
 use super::fault::{FaultFilter, SwarmProfile};
 use super::flagship::run_flagship_seed;
+use super::net_swarm::run_m6_net_seed;
 use super::smp::SimSmp;
 use super::swarm::{
     SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmProgress, SwarmProgressReporter,
@@ -42,6 +43,7 @@ pub enum SimCliMode {
 pub struct SimCliOptions {
     pub mode: SimCliMode,
     pub flagship: bool,
+    pub net_m6: bool,
     pub seed: Seed,
     pub seed_u64: u64,
     pub seed_count: u32,
@@ -59,6 +61,7 @@ impl Default for SimCliOptions {
         Self {
             mode: SimCliMode::Run,
             flagship: false,
+            net_m6: false,
             seed: Seed::from_u64(0x51A0_2026_0000_0001),
             seed_u64: 0x51A0_2026_0000_0001,
             seed_count: 1,
@@ -95,6 +98,7 @@ const FLAG_HELP: u16 = 11;
 const FLAG_FLAGSHIP: u16 = 12;
 const FLAG_CANARY_EVERY: u16 = 13;
 const FLAG_STATS_EVERY: u16 = 14;
+const FLAG_NET: u16 = 15;
 
 /// Static [`FlagSpec`] table for `rcore_sim`, dogfooding `rcore::cli`.
 pub const SIM_CLI_SPECS: &[FlagSpec] = &[
@@ -167,6 +171,12 @@ pub const SIM_CLI_SPECS: &[FlagSpec] = &[
         "Print live stats summary every N seconds, e.g. 1, 5, 500ms (0 = disabled)",
     ),
     FlagSpec::switch(
+        FLAG_NET,
+        None,
+        "net",
+        "Run M6 networking Swarm workload (IpPrefixTrie + DNS + PQ TLS 1.3 + HTTP/2 batch)",
+    ),
+    FlagSpec::switch(
         FLAG_EXPLORE,
         None,
         "explore",
@@ -202,6 +212,7 @@ impl SimCliOptions {
         Self::parse_with_parser(&mut parser)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_with_parser<'a, I>(parser: &mut ArgParser<'_, 'a, I>) -> Result<Self, CliParseError>
     where
         I: Iterator<Item = &'a [u8]>,
@@ -271,6 +282,9 @@ impl SimCliOptions {
                     id: FLAG_FLAGSHIP, ..
                 } => {
                     opts.flagship = true;
+                }
+                CliItem::Flag { id: FLAG_NET, .. } => {
+                    opts.net_m6 = true;
                 }
                 CliItem::Flag {
                     id: FLAG_CANARY_EVERY,
@@ -712,6 +726,11 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             let clock = OsClock::from_args(args);
             let t0 = clock.now();
             let is_flagship = opts.flagship;
+            let is_net_m6 = opts.net_m6;
+            if is_net_m6 {
+                camp_cfg.arena_bytes = camp_cfg.arena_bytes.max(12 * 1024 * 1024);
+                camp_cfg.require_buggify_if_seen = false;
+            }
             let emit_progress = |prog: &SwarmProgress| {
                 let mut pbuf = [core::mem::MaybeUninit::uninit(); 320];
                 let mut pout = ByteBuf::from_uninit_slice(&mut pbuf);
@@ -734,7 +753,9 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 opts.threads,
                 args.page_size(),
                 |arena, s, prof, filt| {
-                    if is_flagship {
+                    if is_net_m6 {
+                        run_m6_net_seed(arena, s, prof, filt)
+                    } else if is_flagship {
                         run_flagship_seed(
                             arena,
                             s,
@@ -762,7 +783,9 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             let res = SwarmRunner::run_campaign_with_progress(
                 camp_cfg,
                 |arena, s, prof, filt| {
-                    if is_flagship {
+                    if is_net_m6 {
+                        run_m6_net_seed(arena, s, prof, filt)
+                    } else if is_flagship {
                         run_flagship_seed(
                             arena,
                             s,
@@ -792,7 +815,13 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 Ok(sum) => {
                     if !opts.quiet {
                         out.clear();
-                        let wl = if is_flagship { "flagship" } else { "cluster" };
+                        let wl = if is_net_m6 {
+                            "m6-net"
+                        } else if is_flagship {
+                            "flagship"
+                        } else {
+                            "cluster"
+                        };
                         let _ = writeln!(
                             out,
                             "rcore_sim ok | workload={wl} seed=0x{:016x} seeds={} canaries={} ops={} events={} faults={} buggify={} elapsed_ms={} digest=0x{:016x}",

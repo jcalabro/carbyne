@@ -1,6 +1,7 @@
 //! Strict RFC 5280 / 6125 / 9525 / 9881 X.509 v3 DER parser, chain verifier, PEM decoder,
 //! and deterministic DER certificate builder (Ed25519 + ML-DSA-44/65/87).
 
+#[cfg(all(target_os = "linux", not(miri)))]
 use core::ffi::CStr;
 use core::mem::MaybeUninit;
 
@@ -1198,6 +1199,7 @@ impl<'a> TrustStore<'a> {
     ///
     /// `file_scratch` is a caller-provided buffer (e.g. 512 KiB from an arena or `MemoryMap`) used
     /// to read the raw PEM file with zero hidden heap allocation.
+    #[cfg(all(target_os = "linux", not(miri)))]
     pub fn load_pem_file_in(
         arena: &mut Arena<'a>,
         path: &CStr,
@@ -1231,6 +1233,7 @@ impl<'a> TrustStore<'a> {
     ///
     /// Probes `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
     /// `/etc/ssl/ca-bundle.pem`, and `/etc/ssl/cert.pem` using `file_scratch` (recommend >= 512 KiB).
+    #[cfg(all(target_os = "linux", not(miri)))]
     pub fn load_system_roots_in(
         arena: &mut Arena<'a>,
         file_scratch: &mut [u8],

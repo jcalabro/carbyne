@@ -432,7 +432,7 @@ impl SwarmRunner {
         let mut stacks: [Option<ThreadStack>; 64] = [const { None }; 64];
         for slot in stacks.iter_mut().take(num_threads.saturating_sub(1)) {
             *slot = Some(
-                ThreadStack::new(256 * 1024, page_size)
+                ThreadStack::new(2 * 1024 * 1024, page_size)
                     .map_err(|_| SwarmFailure::Alloc(AllocError::OutOfMemory))?,
             );
         }

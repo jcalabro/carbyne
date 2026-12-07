@@ -3244,6 +3244,22 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
             .arena_mut()
             .alloc_uninit::<u8>(256)
             .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let b0 = shard
+            .arena_mut()
+            .alloc_uninit::<u8>(64)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let b1 = shard
+            .arena_mut()
+            .alloc_uninit::<u8>(64)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let b2 = shard
+            .arena_mut()
+            .alloc_uninit::<u8>(64)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let b3 = shard
+            .arena_mut()
+            .alloc_uninit::<u8>(64)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
         let client_ok: &_ = shard
             .arena_mut()
             .alloc_val(Cell::new(false))
@@ -3266,6 +3282,9 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
                             if req.path == "/uring" {
                                 res.set_status(StatusCode::OK);
                                 let _ = res.write_body(b"pq-uring-h2");
+                            } else if req.path == "/echo" {
+                                res.set_status(StatusCode::OK);
+                                let _ = res.write_body(req.body);
                             } else {
                                 res.empty(StatusCode::NOT_FOUND);
                             }
@@ -3312,9 +3331,49 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
                     }
                 }
             }
+            // Also multiplex 4 concurrent HTTP/2 streams on the SAME pooled PQ TLS 1.3 connection!
+            let batch_reqs = [
+                ClientRequest::post("/echo", b"m0").host("127.0.0.1"),
+                ClientRequest::post("/echo", b"m1").host("127.0.0.1"),
+                ClientRequest::post("/echo", b"m2").host("127.0.0.1"),
+                ClientRequest::post("/echo", b"m3").host("127.0.0.1"),
+            ];
+            let mut statuses = [StatusCode::INTERNAL_SERVER_ERROR; 4];
+            let mut bodies = [
+                ByteBuf::from_uninit_slice(b0),
+                ByteBuf::from_uninit_slice(b1),
+                ByteBuf::from_uninit_slice(b2),
+                ByteBuf::from_uninit_slice(b3),
+            ];
+            let batch_ok = matches!(
+                conn_pool
+                    .send_h2_batch(
+                        ctx,
+                        io_pool,
+                        &OsSocketFactory,
+                        None::<(
+                            &mut rcore_dns::DnsResolver<'_>,
+                            &rcore_dns::DnsIo<'_, '_, FixedWallClock, OsSocketFactory>,
+                        )>,
+                        Some(tls_cli_cfg),
+                        clock_ref,
+                        &mut crng,
+                        origin,
+                        &batch_reqs,
+                        &mut statuses,
+                        &mut bodies,
+                    )
+                    .await,
+                Ok(4)
+            ) && statuses.iter().all(|&s| s == StatusCode::OK)
+                && bodies[0].as_bytes() == b"m0"
+                && bodies[1].as_bytes() == b"m1"
+                && bodies[2].as_bytes() == b"m2"
+                && bodies[3].as_bytes() == b"m3";
+
             let st = conn_pool.stats();
             conn_pool.close_all_idle(ctx, io_pool).await;
-            if all_ok && st.hits == 1 && st.misses == 1 && st.tls_handshakes == 1 {
+            if all_ok && batch_ok && st.hits == 2 && st.misses == 1 && st.tls_handshakes == 1 {
                 client_ok.set(true);
             }
         });

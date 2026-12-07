@@ -34,8 +34,8 @@ pub mod types;
 pub mod ws;
 
 pub use client::{
-    ClientError, ClientRequest, ClientResponse, http1_request, http2_request, https_request,
-    https1_request, https2_request,
+    ClientError, ClientRequest, ClientResponse, MAX_H2_BATCH_STREAMS, http1_request, http2_request,
+    https_request, https1_request, https2_request, https2_request_batch,
 };
 pub use h1::{
     BodyFraming, ChunkStep, ChunkedDecoder, H1Error, H1ParseStatus, RequestHead, RequestMeta,

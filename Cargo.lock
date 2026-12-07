@@ -255,6 +255,7 @@ dependencies = [
  "rcore-cli",
  "rcore-collections",
  "rcore-crypto",
+ "rcore-dns",
  "rcore-hash",
  "rcore-http",
  "rcore-io",
@@ -266,6 +267,7 @@ dependencies = [
  "rcore-sys",
  "rcore-text",
  "rcore-time",
+ "rcore-tls",
 ]
 
 [[package]]
