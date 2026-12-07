@@ -28,6 +28,7 @@ dependencies = [
  "rcore-sys",
  "rcore-text",
  "rcore-time",
+ "rcore-tls",
 ]
 
 [[package]]
@@ -149,15 +150,18 @@ dependencies = [
  "rcore-bytes",
  "rcore-collections",
  "rcore-crypto",
+ "rcore-dns",
  "rcore-encoding",
  "rcore-io",
  "rcore-net",
+ "rcore-ops",
  "rcore-rand",
  "rcore-runtime",
  "rcore-sim",
  "rcore-sys",
  "rcore-text",
  "rcore-time",
+ "rcore-tls",
 ]
 
 [[package]]
@@ -285,4 +289,22 @@ dependencies = [
  "rcore-bytes",
  "rcore-collections",
  "rcore-sys",
+]
+
+[[package]]
+name = "rcore-tls"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-collections",
+ "rcore-crypto",
+ "rcore-encoding",
+ "rcore-io",
+ "rcore-net",
+ "rcore-rand",
+ "rcore-runtime",
+ "rcore-sim",
+ "rcore-sys",
+ "rcore-time",
 ]

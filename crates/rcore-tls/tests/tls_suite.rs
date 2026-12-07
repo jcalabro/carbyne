@@ -27,8 +27,8 @@ use rcore_tls::AlertDescription;
 use rcore_tls::{
     ArenaTlsExt, CertBuilderParams, CipherPolicy, CipherSuite, ClientConfig, ContentType,
     KeyExchangePolicy, KeySchedule, NamedGroup, RecordCipher, RecordError, ServerConfig,
-    ServerName, SignatureScheme, TlsConn, TlsError, TlsIdentity, TlsSigningKey,
-    TrafficKeyMaterial, TranscriptHash, TrustStore, VerifyPurpose, X509Error, build_cert_der,
+    ServerName, SignatureScheme, TlsConn, TlsError, TlsIdentity, TlsSigningKey, TrafficKeyMaterial,
+    TranscriptHash, TrustStore, VerifyPurpose, X509Error, build_cert_der,
     compute_finished_verify_data, next_traffic_secret, parse_cert_der, parse_pem_block,
     verify_cert_chain, verify_finished_data,
 };
@@ -76,15 +76,12 @@ const fn hex_nibble(c: u8) -> u8 {
 
 fn test_rfc8448_vectors() {
     let suite = CipherSuite::TlsAes128GcmSha256;
-    let ecdhe = hex_decode::<32>(
-        "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d",
-    );
-    let ch_sh_th = hex_decode::<32>(
-        "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8",
-    );
-    let ch_sf_th = hex_decode::<32>(
-        "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13",
-    );
+    let ecdhe =
+        hex_decode::<32>("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
+    let ch_sh_th =
+        hex_decode::<32>("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8");
+    let ch_sf_th =
+        hex_decode::<32>("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13");
 
     let (ks, hs) = KeySchedule::derive_handshake(suite, &ecdhe, &ch_sh_th);
     let chts = hs.client_handshake_traffic;
@@ -113,7 +110,12 @@ fn test_rfc8448_vectors() {
         s_fin.as_bytes(),
         &hex_decode::<32>("c5486af1426697c43c18dab6a79ef816a2188023ea743133b7e3b15a2c05c955")
     );
-    invariant!(verify_finished_data(suite, &shts, &ch_sf_th, s_fin.as_bytes()));
+    invariant!(verify_finished_data(
+        suite,
+        &shts,
+        &ch_sf_th,
+        s_fin.as_bytes()
+    ));
     let mut bad_fin = [0u8; 32];
     bad_fin.copy_from_slice(s_fin.as_bytes());
     bad_fin[17] ^= 0x01;
@@ -183,15 +185,16 @@ fn test_rfc8448_vectors() {
         CipherSuite::TlsChaCha20Poly1305Sha256,
         CipherSuite::TlsAes128GcmSha256,
     ] {
-        let mat = TrafficKeyMaterial::derive(
-            s,
-            if s.uses_sha384() { &sats384 } else { &sats },
-        );
+        let mat = TrafficKeyMaterial::derive(s, if s.uses_sha384() { &sats384 } else { &sats });
         let mut sealer = RecordCipher::new(&mat);
         let mut opener = RecordCipher::new(&mat);
         let mut wire = [0u8; 256];
         let written = sealer
-            .seal_record(ContentType::ApplicationData, b"hello pq tls 1.3!", &mut wire)
+            .seal_record(
+                ContentType::ApplicationData,
+                b"hello pq tls 1.3!",
+                &mut wire,
+            )
             .expect("seal");
         let hdr: [u8; 5] = wire[..5].try_into().expect("hdr");
         let mut tampered = [0u8; 256];
@@ -449,9 +452,15 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     // PEM encode & decode round-trip!
     let mut pem_raw = [MaybeUninit::<u8>::uninit(); 4096];
     let mut pem_buf = ByteBuf::from_uninit_slice(&mut pem_raw);
-    let _ = pem_buf.put_slice(b"-----BEGIN CERTIFICATE-----\n").expect("pem");
-    let _ = base64::STANDARD.encode(chain.root(), &mut pem_buf).expect("b64");
-    let _ = pem_buf.put_slice(b"\n-----END CERTIFICATE-----\n").expect("pem");
+    let _ = pem_buf
+        .put_slice(b"-----BEGIN CERTIFICATE-----\n")
+        .expect("pem");
+    let _ = base64::STANDARD
+        .encode(chain.root(), &mut pem_buf)
+        .expect("b64");
+    let _ = pem_buf
+        .put_slice(b"\n-----END CERTIFICATE-----\n")
+        .expect("pem");
     let mut dec_raw = [MaybeUninit::<u8>::uninit(); 4096];
     let mut dec_buf = ByteBuf::from_uninit_slice(&mut dec_raw);
     let (dec_len, _) =
@@ -496,7 +505,10 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     } else {
         &[
             (CipherPolicy::Aes256Only, CipherSuite::TlsAes256GcmSha384),
-            (CipherPolicy::ChaCha20Only, CipherSuite::TlsChaCha20Poly1305Sha256),
+            (
+                CipherPolicy::ChaCha20Only,
+                CipherSuite::TlsChaCha20Poly1305Sha256,
+            ),
             (CipherPolicy::Aes128Only, CipherSuite::TlsAes128GcmSha256),
         ]
     };
@@ -518,7 +530,10 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
         invariant_eq!(si.cipher_suite, expected_suite);
         invariant_eq!(ci.named_group, NamedGroup::X25519);
         invariant!(!ci.used_hello_retry);
-        invariant_eq!(ci.alpn.as_ref().map(rcore_bytes::InlineStr::as_str), Some("h2"));
+        invariant_eq!(
+            ci.alpn.as_ref().map(rcore_bytes::InlineStr::as_str),
+            Some("h2")
+        );
         invariant_eq!(
             si.sni.as_ref().map(rcore_bytes::InlineStr::as_str),
             Some("worker1.svc.rcore.internal")
@@ -600,7 +615,9 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
         let mut rlen = 0usize;
         while rlen < total_len {
             if sent < total_len {
-                let w = cli.write_app_data(&payload[sent..total_len]).expect("write");
+                let w = cli
+                    .write_app_data(&payload[sent..total_len])
+                    .expect("write");
                 sent += w;
             }
             while !cli.pending_tx().is_empty() && srv.rx_wire_space() > 0 {
@@ -683,7 +700,8 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
         // Policy rejection: Client X25519Only vs Server PqOnly -> HandshakeFailure!
         let ccfg_x = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
         let scfg_pq = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::PqOnly);
-        let res = drive_sans_io_handshake(cli, srv, &ccfg_x, &scfg_pq, &sni, now_ts(), &mut rng, 512);
+        let res =
+            drive_sans_io_handshake(cli, srv, &ccfg_x, &scfg_pq, &sni, now_ts(), &mut rng, 512);
         invariant_eq!(
             res,
             Err((false, TlsError::Alert(AlertDescription::HandshakeFailure)))
@@ -1050,10 +1068,23 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
         srv.advance_tx(sh_len);
         sh_flight[35..43].copy_from_slice(b"DOWNGRD\x01");
         let dg_res = cli.feed_client(&sh_flight[..sh_len], &ccfg, &sn_ok, now_ts(), &mut rng);
-        invariant_eq!(dg_res, Err(TlsError::Alert(AlertDescription::IllegalParameter)));
+        invariant_eq!(
+            dg_res,
+            Err(TlsError::Alert(AlertDescription::IllegalParameter))
+        );
 
         cli.reset_client(&ccfg, &sn_ok, &mut rng).expect("rc2");
-        let fake_app = [ContentType::ApplicationData as u8, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4];
+        let fake_app = [
+            ContentType::ApplicationData as u8,
+            0x03,
+            0x03,
+            0x00,
+            0x04,
+            1,
+            2,
+            3,
+            4,
+        ];
         invariant_eq!(
             cli.feed_client(&fake_app, &ccfg, &sn_ok, now_ts(), &mut rng),
             Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
@@ -1061,7 +1092,14 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
 
         drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sn_ok, now_ts(), &mut rng, 4096)
             .expect("hs");
-        let post_ccs = [ContentType::ChangeCipherSpec as u8, 0x03, 0x03, 0x00, 0x01, 0x01];
+        let post_ccs = [
+            ContentType::ChangeCipherSpec as u8,
+            0x03,
+            0x03,
+            0x00,
+            0x01,
+            0x01,
+        ];
         invariant_eq!(
             cli.feed_connected(&post_ccs),
             Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
@@ -1313,16 +1351,8 @@ mod async_tests {
                 let Ok(conn) = ctx0.accept(&listener, None).await else {
                     return;
                 };
-                let accept_fut = TlsStream::accept(
-                    ctx0,
-                    pool0,
-                    conn,
-                    srv_tls,
-                    scfg,
-                    now_ts(),
-                    &mut rng,
-                    None,
-                );
+                let accept_fut =
+                    TlsStream::accept(ctx0, pool0, conn, srv_tls, scfg, now_ts(), &mut rng, None);
                 invariant!(size_of_val(&accept_fut) <= 1024);
                 let Ok(mut tls) = accept_fut.await else {
                     return;
@@ -1345,7 +1375,11 @@ mod async_tests {
                         let take = sbuf.readable_len().min(echo.len());
                         echo[..take].copy_from_slice(&sbuf.readable()[..take]);
                         sbuf.consume(take);
-                        if tls.write_all(ctx0, pool0, &echo[..take], None).await.is_err() {
+                        if tls
+                            .write_all(ctx0, pool0, &echo[..take], None)
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -1385,7 +1419,10 @@ mod async_tests {
                 let info = tls.handshake_info().expect("info");
                 invariant_eq!(info.named_group, kex.primary_group());
                 invariant_eq!(info.cipher_suite, CipherSuite::TlsAes256GcmSha384);
-                invariant_eq!(info.alpn.as_ref().map(rcore_bytes::InlineStr::as_str), Some("h2"));
+                invariant_eq!(
+                    info.alpn.as_ref().map(rcore_bytes::InlineStr::as_str),
+                    Some("h2")
+                );
 
                 let mut chunk = [0u8; 1024];
                 let mut recv_buf = [0u8; 1024];
@@ -1406,9 +1443,7 @@ mod async_tests {
                     }
                     let mut got = 0usize;
                     while got < chunk.len() {
-                        let Ok(n) = tls
-                            .read_some(ctx1, pool1, &mut recv_buf[got..], None)
-                            .await
+                        let Ok(n) = tls.read_some(ctx1, pool1, &mut recv_buf[got..], None).await
                         else {
                             cli_err.set(true);
                             return;
@@ -1431,8 +1466,7 @@ mod async_tests {
 
         if do_partition {
             let _ = sim.run_until(50_000_000, 10_000);
-            sim.net_mut()
-                .set_symmetric_partition(0, 1, LinkState::Up);
+            sim.net_mut().set_symmetric_partition(0, 1, LinkState::Up);
         }
         let _ = sim.run_until(2_000_000_000, 300_000);
         let digest = sim.digest();
@@ -1445,16 +1479,34 @@ mod async_tests {
     }
 
     pub(super) fn test_sim_swarm_dst() {
-        let (r1, d1) =
-            run_sim_tls_once(0x11EC_0001, KeyExchangePolicy::PqFirst, 900_000, 750_000, 0, false);
+        let (r1, d1) = run_sim_tls_once(
+            0x11EC_0001,
+            KeyExchangePolicy::PqFirst,
+            900_000,
+            750_000,
+            0,
+            false,
+        );
         invariant_eq!(r1, Ok(true));
-        let (r1_rep, d1_rep) =
-            run_sim_tls_once(0x11EC_0001, KeyExchangePolicy::PqFirst, 900_000, 750_000, 0, false);
+        let (r1_rep, d1_rep) = run_sim_tls_once(
+            0x11EC_0001,
+            KeyExchangePolicy::PqFirst,
+            900_000,
+            750_000,
+            0,
+            false,
+        );
         invariant_eq!(r1_rep, Ok(true));
         invariant_eq!(d1, d1_rep);
 
-        let (r2, _) =
-            run_sim_tls_once(0x0202_0002, KeyExchangePolicy::Cnsa20, 800_000, 500_000, 0, true);
+        let (r2, _) = run_sim_tls_once(
+            0x0202_0002,
+            KeyExchangePolicy::Cnsa20,
+            800_000,
+            500_000,
+            0,
+            true,
+        );
         invariant_eq!(r2, Ok(true));
 
         for seed in [0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003] {
@@ -1534,9 +1586,12 @@ mod async_tests {
             &mut leaf_der,
         );
 
-        let (listener, listen_addr) =
-            bind_tcp_listener(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), 16, false)
-                .expect("bind");
+        let (listener, listen_addr) = bind_tcp_listener(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            16,
+            false,
+        )
+        .expect("bind");
         let cli_sock = open_tcp_socket(false).expect("cli sock");
 
         let cli_tls = arena.carve_tls_conn().expect("cli tls");
@@ -1569,8 +1624,13 @@ mod async_tests {
                     .await
                     .expect("tls accept");
             let mut buf = [0u8; 64];
-            let n = tls.read_some(ctx, pool, &mut buf, None).await.expect("read");
-            tls.write_all(ctx, pool, &buf[..n], None).await.expect("write");
+            let n = tls
+                .read_some(ctx, pool, &mut buf, None)
+                .await
+                .expect("read");
+            tls.write_all(ctx, pool, &buf[..n], None)
+                .await
+                .expect("write");
             tls.shutdown(ctx, pool, None).await.expect("shutdown");
             let (conn, _) = tls.into_inner();
             let _ = ctx.close_raw(conn.into_raw(), None).await;
@@ -1579,7 +1639,9 @@ mod async_tests {
 
         let _ = ctx.spawn(async move {
             let mut crng = rng_u64(0xE2E2);
-            ctx.connect(&cli_sock, listen_addr, None).await.expect("connect");
+            ctx.connect(&cli_sock, listen_addr, None)
+                .await
+                .expect("connect");
             let sni = ServerName::parse("localhost").expect("sni");
             let mut tls = TlsStream::connect(
                 ctx,

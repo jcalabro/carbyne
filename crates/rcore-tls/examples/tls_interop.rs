@@ -135,15 +135,26 @@ fn run_ctgrind_audit() -> i32 {
         valgrind_make_mem_undefined(&shared_secret);
 
         let (ks, hs) = KeySchedule::derive_handshake(suite, &shared_secret, &th1[..th_len]);
-        let fin_ok = compute_finished_verify_data(suite, &hs.server_handshake_traffic, &th2[..th_len]);
+        let fin_ok =
+            compute_finished_verify_data(suite, &hs.server_handshake_traffic, &th2[..th_len]);
         let mut fin_bad = [0u8; 48];
         fin_bad[..th_len].copy_from_slice(fin_ok.as_bytes());
         fin_bad[7] ^= 0x01;
         valgrind_make_mem_undefined(&fin_bad[..th_len]);
 
         // Constant-time Finished comparison must NOT branch on secret bytes.
-        let eq1 = verify_finished_data(suite, &hs.server_handshake_traffic, &th2[..th_len], fin_ok.as_bytes());
-        let eq2 = verify_finished_data(suite, &hs.server_handshake_traffic, &th2[..th_len], &fin_bad[..th_len]);
+        let eq1 = verify_finished_data(
+            suite,
+            &hs.server_handshake_traffic,
+            &th2[..th_len],
+            fin_ok.as_bytes(),
+        );
+        let eq2 = verify_finished_data(
+            suite,
+            &hs.server_handshake_traffic,
+            &th2[..th_len],
+            &fin_bad[..th_len],
+        );
         let eq_u8 = u8::from(eq1) | (u8::from(eq2) << 1);
         valgrind_make_mem_defined(core::slice::from_ref(&eq_u8));
         let _ = black_box(eq_u8);
@@ -224,7 +235,9 @@ fn write_file_bytes(path: &[u8], data: &[u8]) -> Result<(), ()> {
 }
 
 fn encode_pem_cert(der: &[u8], out: &mut ByteBuf<'_>) -> Result<(), ()> {
-    let _ = out.put_slice(b"-----BEGIN CERTIFICATE-----\n").map_err(|_| ())?;
+    let _ = out
+        .put_slice(b"-----BEGIN CERTIFICATE-----\n")
+        .map_err(|_| ())?;
     let mut b64_raw = [MaybeUninit::<u8>::uninit(); 16_384];
     let mut b64 = ByteBuf::from_uninit_slice(&mut b64_raw);
     let _ = base64::STANDARD.encode(der, &mut b64).map_err(|_| ())?;
@@ -232,17 +245,27 @@ fn encode_pem_cert(der: &[u8], out: &mut ByteBuf<'_>) -> Result<(), ()> {
         let _ = out.put_slice(chunk).map_err(|_| ())?;
         out.put_u8(b'\n').map_err(|_| ())?;
     }
-    let _ = out.put_slice(b"-----END CERTIFICATE-----\n").map_err(|_| ())?;
+    let _ = out
+        .put_slice(b"-----END CERTIFICATE-----\n")
+        .map_err(|_| ())?;
     Ok(())
 }
 
 fn gen_key(alg: &[u8], seed: u64) -> Result<TlsSigningKey, ()> {
     let mut rng = Rng::from_seed(Seed::from_u64(seed));
     match alg {
-        b"ed25519" => Ok(TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng))),
-        b"mldsa44" => Ok(TlsSigningKey::MlDsa44(MlDsa44SigningKey::generate(&mut rng).0)),
-        b"mldsa65" => Ok(TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut rng).0)),
-        b"mldsa87" => Ok(TlsSigningKey::MlDsa87(MlDsa87SigningKey::generate(&mut rng).0)),
+        b"ed25519" => Ok(TlsSigningKey::Ed25519(Ed25519SigningKey::generate(
+            &mut rng,
+        ))),
+        b"mldsa44" => Ok(TlsSigningKey::MlDsa44(
+            MlDsa44SigningKey::generate(&mut rng).0,
+        )),
+        b"mldsa65" => Ok(TlsSigningKey::MlDsa65(
+            MlDsa65SigningKey::generate(&mut rng).0,
+        )),
+        b"mldsa87" => Ok(TlsSigningKey::MlDsa87(
+            MlDsa87SigningKey::generate(&mut rng).0,
+        )),
         _ => Err(()),
     }
 }
@@ -297,7 +320,10 @@ const fn format_cipher(c: CipherSuite) -> &'static str {
 fn emit_handshake_line(info: &HandshakeInfo) {
     let mut raw = [MaybeUninit::<u8>::uninit(); 256];
     let mut buf = ByteBuf::from_uninit_slice(&mut raw);
-    let alpn = info.alpn.as_ref().map_or("none", rcore_bytes::InlineStr::as_str);
+    let alpn = info
+        .alpn
+        .as_ref()
+        .map_or("none", rcore_bytes::InlineStr::as_str);
     let _ = writeln!(
         buf,
         "HANDSHAKE group={} cipher={} alpn={} hrr={} auth={}",
@@ -442,10 +468,18 @@ fn main(args: ProcessArgs) -> i32 {
     if let Some(alg) = get_opt(b"--mint-mtls") {
         let ca_out = get_opt(b"--ca-out").expect("ca-out");
         let leaf_out = get_opt(b"--leaf-out").expect("leaf-out");
-        let seed = get_opt(b"--seed").and_then(parse_u64_ascii).unwrap_or(0xA11CE);
-        let Ok((root_der, leaf_der, _)) =
-            mint_self_signed_chain(alg, "client.rcore.local", now, seed, false, true, &mut arena)
-        else {
+        let seed = get_opt(b"--seed")
+            .and_then(parse_u64_ascii)
+            .unwrap_or(0xA11CE);
+        let Ok((root_der, leaf_der, _)) = mint_self_signed_chain(
+            alg,
+            "client.rcore.local",
+            now,
+            seed,
+            false,
+            true,
+            &mut arena,
+        ) else {
             return 2;
         };
         let mut pem_raw = [MaybeUninit::<u8>::uninit(); 24_576];
@@ -578,7 +612,10 @@ fn main(args: ProcessArgs) -> i32 {
             let mut rem = send_bytes;
             let mut offset = 0usize;
             while rem > 0 {
-                if do_key_update && offset == 1024 && tls.key_update(ctx, pool, true, Some(dl)).await.is_err() {
+                if do_key_update
+                    && offset == 1024
+                    && tls.key_update(ctx, pool, true, Some(dl)).await.is_err()
+                {
                     let _ = write_stderr_all(b"key_update failed\n");
                     exit_code.set(21);
                     return;
@@ -587,7 +624,11 @@ fn main(args: ProcessArgs) -> i32 {
                 for (i, b) in tx[..take].iter_mut().enumerate() {
                     *b = b'A' + (((offset + i) % 26) as u8);
                 }
-                if tls.write_all(ctx, pool, &tx[..take], Some(dl)).await.is_err() {
+                if tls
+                    .write_all(ctx, pool, &tx[..take], Some(dl))
+                    .await
+                    .is_err()
+                {
                     let _ = write_stderr_all(b"write failed\n");
                     exit_code.set(22);
                     return;
@@ -621,7 +662,11 @@ fn main(args: ProcessArgs) -> i32 {
                     exit_code.set(26);
                     return;
                 }
-                if tls.write_all(ctx, pool, b"AFTER-KU", Some(dl)).await.is_err() {
+                if tls
+                    .write_all(ctx, pool, b"AFTER-KU", Some(dl))
+                    .await
+                    .is_err()
+                {
                     exit_code.set(27);
                     return;
                 }
@@ -664,15 +709,9 @@ fn main(args: ProcessArgs) -> i32 {
             core::str::from_utf8(get_opt(b"--san").unwrap_or(b"localhost")).expect("san");
         let ca_out = get_opt(b"--ca-out").expect("--ca-out required");
 
-        let Ok((root_der, leaf_der, leaf_k)) = mint_self_signed_chain(
-            key_alg,
-            san_host,
-            now,
-            0x5E77_0001,
-            true,
-            false,
-            &mut arena,
-        ) else {
+        let Ok((root_der, leaf_der, leaf_k)) =
+            mint_self_signed_chain(key_alg, san_host, now, 0x5E77_0001, true, false, &mut arena)
+        else {
             let _ = write_stderr_all(b"mint cert failed\n");
             return 30;
         };
@@ -714,7 +753,9 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = write_stdout_all(lbuf.as_bytes());
 
         let tls_conn = arena.carve_tls_conn().expect("tls");
-        let echo_limit = get_opt(b"--echo-bytes").and_then(parse_u64_ascii).map(|v| v as usize);
+        let echo_limit = get_opt(b"--echo-bytes")
+            .and_then(parse_u64_ascii)
+            .map(|v| v as usize);
         let exit_code: &_ = arena.alloc_val(Cell::new(1i32)).expect("rc");
 
         let ctx = reactor.ctx();

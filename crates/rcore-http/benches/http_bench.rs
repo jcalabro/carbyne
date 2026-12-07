@@ -232,6 +232,21 @@ fn main(args: ProcessArgs) -> i32 {
         b" streams/s",
     );
 
+    // 5. WebSocket RFC 6455 SWAR 8-byte XOR mask throughput (4 KiB frames)
+    let mut ws_buf = [0xA5u8; 4096];
+    let ws_mask = [0x37u8, 0xFA, 0x21, 0x3D];
+    let t4 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..iters {
+        rcore_http::apply_ws_mask_in_place(black_box(&mut ws_buf), ws_mask);
+    }
+    let dt4 = monotonic_nanos().unwrap_or(0).saturating_sub(t4).max(1);
+    acc ^= usize::from(ws_buf[0]);
+    report(
+        b"ws_mask_4k",
+        u64::try_from(u128::from(iters) * 4096 * 1000 / u128::from(dt4)).unwrap_or(0),
+        b" MB/s",
+    );
+
     let _ = black_box(acc);
     0
 }

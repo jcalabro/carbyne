@@ -153,9 +153,21 @@ fn main(args: ProcessArgs) -> i32 {
     };
 
     // 1. Record AEAD round-trip (seal + open 16 KiB records)
-    bench_record_cipher(b"tls_rec_aes256_gcm_16k_rt", CipherSuite::TlsAes256GcmSha384, rec_iters);
-    bench_record_cipher(b"tls_rec_aes128_gcm_16k_rt", CipherSuite::TlsAes128GcmSha256, rec_iters);
-    bench_record_cipher(b"tls_rec_chacha20_16k_rt", CipherSuite::TlsChaCha20Poly1305Sha256, rec_iters);
+    bench_record_cipher(
+        b"tls_rec_aes256_gcm_16k_rt",
+        CipherSuite::TlsAes256GcmSha384,
+        rec_iters,
+    );
+    bench_record_cipher(
+        b"tls_rec_aes128_gcm_16k_rt",
+        CipherSuite::TlsAes128GcmSha256,
+        rec_iters,
+    );
+    bench_record_cipher(
+        b"tls_rec_chacha20_16k_rt",
+        CipherSuite::TlsChaCha20Poly1305Sha256,
+        rec_iters,
+    );
 
     // 2. Handshakes & X.509 verification
     let mut rng = Rng::from_seed(Seed::from_u64(0xBE4C_7150));
@@ -201,7 +213,11 @@ fn main(args: ProcessArgs) -> i32 {
             Some(&sni),
         ));
     }
-    emit_metric(b"tls_x509_verify_ed25519", x509_iters, now_ns().saturating_sub(s_x509));
+    emit_metric(
+        b"tls_x509_verify_ed25519",
+        x509_iters,
+        now_ns().saturating_sub(s_x509),
+    );
 
     let ccfg_pq = ClientConfig::new(&ed_trust);
     let scfg_pq = ServerConfig::new(&ed_id);
@@ -209,7 +225,11 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..hs_iters {
         drive_hs(cli, srv, &ccfg_pq, &scfg_pq, &sni, now, &mut rng);
     }
-    emit_metric(b"tls_hs_x25519mlkem768_ed25519", hs_iters, now_ns().saturating_sub(s_pq));
+    emit_metric(
+        b"tls_hs_x25519mlkem768_ed25519",
+        hs_iters,
+        now_ns().saturating_sub(s_pq),
+    );
 
     let ccfg_x = ClientConfig::new(&ed_trust).with_kex(KeyExchangePolicy::X25519Only);
     let scfg_x = ServerConfig::new(&ed_id).with_kex(KeyExchangePolicy::X25519Only);
@@ -217,7 +237,11 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..hs_iters {
         drive_hs(cli, srv, &ccfg_x, &scfg_x, &sni, now, &mut rng);
     }
-    emit_metric(b"tls_hs_x25519_ed25519", hs_iters, now_ns().saturating_sub(s_x));
+    emit_metric(
+        b"tls_hs_x25519_ed25519",
+        hs_iters,
+        now_ns().saturating_sub(s_x),
+    );
 
     // Full PQ: X25519MLKEM768 + ML-DSA-65 + AES-256-GCM-SHA384
     let pq_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut rng).0);
@@ -253,7 +277,11 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..hs_iters {
         drive_hs(cli, srv, &ccfg_full_pq, &scfg_full_pq, &sni, now, &mut rng);
     }
-    emit_metric(b"tls_hs_x25519mlkem768_mldsa65", hs_iters, now_ns().saturating_sub(s_full));
+    emit_metric(
+        b"tls_hs_x25519mlkem768_mldsa65",
+        hs_iters,
+        now_ns().saturating_sub(s_full),
+    );
 
     0
 }

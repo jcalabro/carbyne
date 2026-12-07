@@ -26,9 +26,12 @@ rcore-rand = { workspace = true }
 rcore-text = { workspace = true }
 rcore-encoding = { workspace = true }
 rcore-crypto = { workspace = true }
+rcore-ops = { workspace = true }
 rcore-net = { workspace = true }
 rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }
+rcore-dns = { workspace = true }
+rcore-tls = { workspace = true }
 
 [dev-dependencies]
 rcore-sim = { workspace = true }

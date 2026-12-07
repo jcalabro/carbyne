@@ -54,7 +54,10 @@ impl HashSecret {
 
     #[inline]
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
-        self.buf.expose_secret_mut().get_mut(..self.len).unwrap_or(&mut [])
+        self.buf
+            .expose_secret_mut()
+            .get_mut(..self.len)
+            .unwrap_or(&mut [])
     }
 
     #[must_use]
@@ -268,7 +271,13 @@ pub fn derive_secret(
     transcript_hash: &[u8],
 ) -> HashSecret {
     let mut out = HashSecret::zeroed(suite.hash_len());
-    let ok = hkdf_expand_label(suite, secret.as_bytes(), label, transcript_hash, out.as_mut_bytes());
+    let ok = hkdf_expand_label(
+        suite,
+        secret.as_bytes(),
+        label,
+        transcript_hash,
+        out.as_mut_bytes(),
+    );
     invariant!(ok);
     out
 }
@@ -316,7 +325,9 @@ impl TrafficKeyMaterial {
             traffic_secret.as_bytes(),
             b"key",
             &[],
-            key.expose_secret_mut().get_mut(..key_len).unwrap_or(&mut []),
+            key.expose_secret_mut()
+                .get_mut(..key_len)
+                .unwrap_or(&mut []),
         );
         let ok_iv = hkdf_expand_label(
             suite,

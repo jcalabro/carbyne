@@ -124,12 +124,8 @@ impl<'t> TlsStream<'t> {
                 Ok(n) => n,
                 Err(e) => return Err(TlsStreamError::Io(e)),
             };
-            let feed_res = stream.feed_server_slice(
-                buf.as_slice().get(..n).unwrap_or(&[]),
-                cfg,
-                now,
-                rng,
-            );
+            let feed_res =
+                stream.feed_server_slice(buf.as_slice().get(..n).unwrap_or(&[]), cfg, now, rng);
             drop(buf);
             if let Err(err) = feed_res {
                 let _ = stream.flush(ctx, io_pool, deadline).await;
@@ -194,6 +190,21 @@ impl<'t> TlsStream<'t> {
     #[inline]
     pub const fn into_inner(self) -> (TcpConn, &'t mut TlsConn) {
         (self.conn, self.tls)
+    }
+
+    /// Re-attaches an already-connected `(TcpConn, &mut TlsConn)` (e.g. from an idle connection pool).
+    ///
+    /// Returns `Err(TlsStreamError::Tls(TlsError::HandshakeNotComplete))` if `tls` has not
+    /// completed a valid TLS 1.3 handshake.
+    #[inline]
+    pub const fn from_established(
+        conn: TcpConn,
+        tls: &'t mut TlsConn,
+    ) -> Result<Self, TlsStreamError> {
+        if !tls.is_connected() {
+            return Err(TlsStreamError::Tls(TlsError::HandshakeNotComplete));
+        }
+        Ok(Self { conn, tls })
     }
 
     /// Flushes all pending encrypted TLS records to the underlying TCP socket.

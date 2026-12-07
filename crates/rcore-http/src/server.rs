@@ -12,13 +12,15 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use rcore_alloc::{Align, AllocError, Arena, Lease, Pool};
-use rcore_bytes::ByteBuf;
+use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_collections::{CapError, InlineVec};
 use rcore_io::{IoBuf, IoPool, ShutdownHow, StreamBuf, TcpConn, TcpListenerCap};
 use rcore_net::Uri;
+use rcore_rand::{Rng, Seed};
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::{Clock, Deadline, Duration, Instant, UnixTimestamp, format_http_date};
+use rcore_tls::{ServerConfig as TlsServerConfig, TlsConn, TlsStream};
 
 use crate::h1::{
     BodyFraming, ChunkStep, ChunkedDecoder, H1Error, H1ParseStatus, decode_http2_settings_header,
@@ -28,10 +30,12 @@ use crate::h2::{
     FrameHeader, H2Connection, H2ErrorCode, H2Event, H2Role, H2Span, H2StoredHeader, H2StoredName,
 };
 use crate::router::MethodMask;
+use crate::transport::HttpTransport;
 use crate::types::{
     DEFAULT_MAX_HEADERS, HeaderError, HeaderName, HeaderValue, Headers, HttpLimits, Method,
     StatusCode, Version, WellKnownHeader,
 };
+use crate::ws::{WsError, WsLimits, WsStream, validate_ws_upgrade_request};
 
 /// Default shard-local synchronous response body scratch size (`16 KiB`).
 const DEFAULT_RESP_SCRATCH_BYTES: usize = 16_384;
@@ -349,6 +353,7 @@ pub struct HttpServer<'a> {
     cfg: ServerConfig,
     io_pool: &'a IoPool<'a>,
     h2_pool: Option<Pool<'a, H2Session<'a>>>,
+    tls_pool: Option<Pool<'a, TlsConn>>,
     date_cache: Cell<DateCache>,
     resp_scratch: RefCell<&'a mut [MaybeUninit<u8>]>,
     active_conns: Cell<u32>,
@@ -397,10 +402,27 @@ impl<'a> HttpServer<'a> {
             cfg,
             io_pool,
             h2_pool,
+            tls_pool: None,
             date_cache: Cell::new(DateCache::new()),
             resp_scratch: RefCell::new(resp_scratch),
             active_conns: Cell::new(0),
         })
+    }
+
+    /// Carves a shard-local `HttpServer` with pre-allocated HTTP/2 and PQ-first TLS 1.3 pools.
+    pub fn new_tls_in(
+        arena: &mut Arena<'a>,
+        io_pool: &'a IoPool<'a>,
+        cfg: ServerConfig,
+        max_h2_conns: u32,
+        max_tls_conns: u32,
+    ) -> Result<Self, AllocError> {
+        let mut srv = Self::new_in(arena, io_pool, cfg, max_h2_conns)?;
+        if max_tls_conns > 0 {
+            srv.tls_pool =
+                Some(arena.carve_pool_aligned::<TlsConn>(max_tls_conns, Align::CACHE_LINE)?);
+        }
+        Ok(srv)
     }
 
     #[must_use]
@@ -808,6 +830,576 @@ impl<'a> HttpServer<'a> {
         let _ = ctx.shutdown(&conn, ShutdownHow::Write, None).await;
         let _ = ctx.close_raw(conn.raw_handle(), None).await;
         stats
+    }
+
+    /// Accepts and serves PQ-first HTTPS connections (TLS 1.3 + ALPN `h2` / `http/1.1`) on `listener`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn serve_tls_listener<C, F>(
+        &'a self,
+        ctx: ShardCtx<'a>,
+        listener: &TcpListenerCap,
+        tls_cfg: &'a TlsServerConfig<'a>,
+        clock: &'a C,
+        rng_seed: u64,
+        shutdown: Option<&AtomicBool>,
+        max_conns: Option<u64>,
+        handler: F,
+    ) where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>) + Copy + 'a,
+    {
+        let mut accepted: u64 = 0;
+        loop {
+            if let Some(flag) = shutdown
+                && flag.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            if let Some(limit) = max_conns
+                && accepted >= limit
+            {
+                break;
+            }
+
+            let accept_dl =
+                shutdown.and_then(|_| Deadline::after(ctx.now(), Duration::from_nanos(50_000_000)));
+            match ctx.accept(listener, accept_dl).await {
+                Ok(conn) => {
+                    accepted = accepted.saturating_add(1);
+                    let raw_handle = conn.raw_handle();
+                    let conn_seed =
+                        rng_seed.wrapping_add(accepted.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let spawned = ctx.spawn(async move {
+                        let mut h = handler;
+                        let mut rng = Rng::from_seed(Seed::from_u64(conn_seed));
+                        let _ = self
+                            .serve_tls_connection(ctx, conn, tls_cfg, clock, &mut rng, &mut h)
+                            .await;
+                    });
+                    if spawned.is_err() {
+                        let _ = ctx.close_raw(raw_handle, None).await;
+                    }
+                }
+                Err(
+                    Errno::EAGAIN
+                    | Errno::EINTR
+                    | Errno::ECONNABORTED
+                    | Errno::ETIMEDOUT
+                    | Errno::ECANCELED,
+                ) => {}
+                Err(
+                    Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM | Errno::EPROTO,
+                ) => {
+                    let _ = ctx.sleep(Duration::from_nanos(10_000_000)).await;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if shutdown.is_some() {
+            for _ in 0..40 {
+                if self.active_connections() == 0 {
+                    break;
+                }
+                let _ = ctx.sleep(Duration::from_nanos(25_000_000)).await;
+            }
+        }
+    }
+
+    /// Serves a single accepted [`TcpConn`] over PQ-first TLS 1.3 (`X25519MLKEM768` default),
+    /// dispatching directly to HTTP/2 when ALPN negotiates `"h2"` or HTTP/1.1 otherwise.
+    ///
+    /// Strictly disables `h2c` upgrade and cleartext H2 prior-knowledge over TLS (RFC 9113 §3.2/§3.3).
+    #[allow(clippy::too_many_lines)]
+    pub async fn serve_tls_connection<C, F>(
+        &self,
+        ctx: ShardCtx<'a>,
+        conn: TcpConn,
+        tls_cfg: &TlsServerConfig<'_>,
+        clock: &C,
+        rng: &mut Rng,
+        handler: &mut F,
+    ) -> ConnStats
+    where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        self.active_conns
+            .set(self.active_conns.get().saturating_add(1));
+        let _active_guard = ActiveConnGuard {
+            counter: &self.active_conns,
+        };
+
+        let mut stats = ConnStats::default();
+        let Some(tls_pool) = &self.tls_pool else {
+            let _ = ctx.close_raw(conn.into_raw(), None).await;
+            return stats;
+        };
+        let Some(mut tls_lease) = tls_pool.acquire_one(TlsConn::new_client_unstarted()) else {
+            let _ = ctx.close_raw(conn.into_raw(), None).await;
+            return stats;
+        };
+
+        let hs_dl = Deadline::after(ctx.now(), self.cfg.header_read_timeout);
+        let Ok(mut tls) = TlsStream::accept(
+            ctx,
+            self.io_pool,
+            conn,
+            &mut tls_lease,
+            tls_cfg,
+            clock.unix_now(),
+            rng,
+            hs_dl,
+        )
+        .await
+        else {
+            return stats;
+        };
+
+        let alpn_h2 = tls
+            .handshake_info()
+            .and_then(|i| i.alpn)
+            .is_some_and(|a| a.as_str() == "h2");
+
+        let Some(read_buf) = self.io_pool.acquire_one() else {
+            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+            let _ = tls.shutdown(ctx, self.io_pool, wdl).await;
+            let (tcp, _) = tls.into_inner();
+            let _ = ctx.close_raw(tcp.into_raw(), None).await;
+            return stats;
+        };
+        let Some(tx_raw) = self.io_pool.acquire_one() else {
+            drop(read_buf);
+            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+            let _ = tls.shutdown(ctx, self.io_pool, wdl).await;
+            let (tcp, _) = tls.into_inner();
+            let _ = ctx.close_raw(tcp.into_raw(), None).await;
+            return stats;
+        };
+
+        let mut tx = TxSlot::new(tx_raw);
+        let mut stream = StreamBuf::new(read_buf);
+
+        if alpn_h2 {
+            if let Some(pool) = &self.h2_pool
+                && let Some(mut session) = pool.acquire_one(H2Session::new(self.cfg.limits))
+            {
+                stats.upgraded_to_h2 = true;
+                self.serve_tls_h2_loop(
+                    ctx,
+                    &mut tls,
+                    &mut stream,
+                    &mut tx,
+                    clock,
+                    &mut session,
+                    &mut stats,
+                    handler,
+                )
+                .await;
+            }
+        } else {
+            self.serve_tls_h1_loop(
+                ctx,
+                &mut tls,
+                &mut stream,
+                &mut tx,
+                clock,
+                &mut stats,
+                handler,
+            )
+            .await;
+        }
+
+        let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+        let _ = tls.shutdown(ctx, self.io_pool, wdl).await;
+        let (tcp, _) = tls.into_inner();
+        let _ = ctx.shutdown(&tcp, ShutdownHow::Write, None).await;
+        let _ = ctx.close_raw(tcp.into_raw(), None).await;
+        stats
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn serve_tls_h1_loop<C, F>(
+        &self,
+        ctx: ShardCtx<'a>,
+        tls: &mut TlsStream<'_>,
+        stream: &mut StreamBuf<'a>,
+        tx: &mut TxSlot<'a>,
+        clock: &C,
+        stats: &mut ConnStats,
+        handler: &mut F,
+    ) where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        'conn: loop {
+            let mut is_first_bytes = stream.is_empty();
+            let mut read_deadline = Deadline::after(
+                ctx.now(),
+                if stats.requests_served == 0 {
+                    self.cfg.header_read_timeout
+                } else {
+                    self.cfg.idle_keepalive_timeout
+                },
+            );
+
+            let step = loop {
+                if !stream.is_empty() {
+                    let act = self.try_step_h1_head(
+                        stream,
+                        tx,
+                        ctx.now(),
+                        clock,
+                        stats.requests_served,
+                        handler,
+                    );
+                    if let Some(action) = act {
+                        break action;
+                    }
+                }
+                match tls
+                    .read_into_stream(ctx, self.io_pool, stream, read_deadline)
+                    .await
+                {
+                    Ok(0) => break H1HeadAction::Close,
+                    Ok(_) => {
+                        if is_first_bytes {
+                            is_first_bytes = false;
+                            read_deadline =
+                                Deadline::after(ctx.now(), self.cfg.header_read_timeout);
+                        }
+                    }
+                    Err(rcore_tls::TlsStreamError::BufferFull) => {
+                        break H1HeadAction::Error(H1Error::HeadersTooLarge);
+                    }
+                    Err(rcore_tls::TlsStreamError::Io(Errno::ETIMEDOUT | Errno::ECANCELED)) => {
+                        if !is_first_bytes {
+                            self.send_tls_simple_error(
+                                ctx,
+                                tls,
+                                tx,
+                                Version::Http11,
+                                StatusCode::REQUEST_TIMEOUT,
+                            )
+                            .await;
+                        }
+                        break H1HeadAction::Close;
+                    }
+                    Err(_) => break H1HeadAction::Close,
+                }
+            };
+
+            match step {
+                H1HeadAction::Close => break 'conn,
+                H1HeadAction::H2PriorKnowledge | H1HeadAction::UpgradeH2c { .. } => {
+                    // RFC 9113 §3.2/§3.3: h2c MUST NOT be used over TLS.
+                    stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                    self.send_tls_simple_error(
+                        ctx,
+                        tls,
+                        tx,
+                        Version::Http11,
+                        StatusCode::BAD_REQUEST,
+                    )
+                    .await;
+                    break 'conn;
+                }
+                H1HeadAction::Error(err) => {
+                    stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                    self.send_tls_simple_error(ctx, tls, tx, Version::Http11, err.status_code())
+                        .await;
+                    break 'conn;
+                }
+                H1HeadAction::SendDirect {
+                    consume_len,
+                    expect_continue,
+                    keep_alive,
+                    overflow,
+                } => {
+                    stream.consume(consume_len);
+                    let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                    if expect_continue
+                        && tls
+                            .write_all(ctx, self.io_pool, b"HTTP/1.1 100 Continue\r\n\r\n", wdl)
+                            .await
+                            .is_err()
+                    {
+                        break 'conn;
+                    }
+                    if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
+                        break 'conn;
+                    }
+                    if let Some(extra) = overflow
+                        && tls
+                            .write_all(ctx, self.io_pool, extra.as_slice(), wdl)
+                            .await
+                            .is_err()
+                    {
+                        break 'conn;
+                    }
+                    stats.requests_served += 1;
+                    if !keep_alive {
+                        break 'conn;
+                    }
+                }
+                H1HeadAction::ReadBody {
+                    head_len,
+                    version,
+                    framing,
+                    is_head_req,
+                    keep_alive,
+                    expect_continue,
+                } => {
+                    if let BodyFraming::ContentLength(total) = framing
+                        && (total > self.cfg.limits.max_body_bytes
+                            || total > (self.io_pool.buf_size() as u64))
+                    {
+                        stream.consume(head_len);
+                        stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                        self.send_tls_simple_error(
+                            ctx,
+                            tls,
+                            tx,
+                            version,
+                            StatusCode::CONTENT_TOO_LARGE,
+                        )
+                        .await;
+                        break 'conn;
+                    }
+                    let Some(mut head_buf) = self.io_pool.acquire_one() else {
+                        break 'conn;
+                    };
+                    if head_buf
+                        .put_slice(stream.readable().get(..head_len).unwrap_or(&[]))
+                        .is_err()
+                    {
+                        stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                        self.send_tls_simple_error(
+                            ctx,
+                            tls,
+                            tx,
+                            version,
+                            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        )
+                        .await;
+                        break 'conn;
+                    }
+                    stream.consume(head_len);
+                    if expect_continue {
+                        let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                        if tls
+                            .write_all(ctx, self.io_pool, b"HTTP/1.1 100 Continue\r\n\r\n", wdl)
+                            .await
+                            .is_err()
+                        {
+                            break 'conn;
+                        }
+                    }
+                    let Some(mut body_buf) = self.io_pool.acquire_one() else {
+                        break 'conn;
+                    };
+                    let body_res = read_h1_body_tls(
+                        ctx,
+                        self.io_pool,
+                        tls,
+                        stream,
+                        framing,
+                        self.cfg.limits.max_body_bytes,
+                        self.cfg.header_read_timeout,
+                        &mut body_buf,
+                    )
+                    .await;
+                    match body_res {
+                        Ok(()) => {
+                            let Ok(overflow) = self.dispatch_h1_with_body(
+                                head_buf.as_slice(),
+                                body_buf.as_slice(),
+                                version,
+                                is_head_req,
+                                keep_alive,
+                                ctx.now(),
+                                clock,
+                                tx,
+                                handler,
+                            ) else {
+                                break 'conn;
+                            };
+                            drop(body_buf);
+                            drop(head_buf);
+                            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                            if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
+                                break 'conn;
+                            }
+                            if let Some(extra) = overflow
+                                && tls
+                                    .write_all(ctx, self.io_pool, extra.as_slice(), wdl)
+                                    .await
+                                    .is_err()
+                            {
+                                break 'conn;
+                            }
+                            stats.requests_served += 1;
+                            if !keep_alive {
+                                break 'conn;
+                            }
+                        }
+                        Err(err_status) => {
+                            drop(body_buf);
+                            drop(head_buf);
+                            stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                            self.send_tls_simple_error(ctx, tls, tx, version, err_status)
+                                .await;
+                            break 'conn;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_tls_h2_loop<C, F>(
+        &self,
+        ctx: ShardCtx<'a>,
+        tls: &mut TlsStream<'_>,
+        stream: &mut StreamBuf<'a>,
+        tx: &mut TxSlot<'a>,
+        clock: &C,
+        session: &mut H2Session<'a>,
+        stats: &mut ConnStats,
+        handler: &mut F,
+    ) where
+        C: Clock + ?Sized,
+        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
+    {
+        let ok = tx.buf_mut().is_some_and(|tb| {
+            tb.clear();
+            tb.write_with(|out| session.conn.encode_local_settings(out))
+                .is_ok()
+        });
+        if ok {
+            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+            if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
+                return;
+            }
+        }
+
+        loop {
+            let (has_out, conn_closed, more_pending_send) =
+                self.drain_h2_batch(stream, tx, ctx.now(), clock, session, stats, handler);
+            if has_out {
+                let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+                if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
+                    return;
+                }
+            }
+            if conn_closed {
+                return;
+            }
+            if more_pending_send {
+                continue;
+            }
+            if stream.readable_len() >= 9
+                && let Some(fh) = FrameHeader::decode(stream.readable())
+                && stream.readable_len() >= 9 + (fh.length as usize)
+            {
+                continue;
+            }
+            let rdl = Deadline::after(ctx.now(), self.cfg.idle_keepalive_timeout);
+            match tls.read_into_stream(ctx, self.io_pool, stream, rdl).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    async fn flush_tx_tls(
+        &self,
+        ctx: ShardCtx<'a>,
+        tls: &mut TlsStream<'_>,
+        tx: &mut TxSlot<'a>,
+        deadline: Option<Deadline>,
+    ) -> bool {
+        let Some(tb) = tx.buf_mut() else {
+            return false;
+        };
+        if tb.is_empty() {
+            return true;
+        }
+        let ok = tls
+            .write_all(ctx, self.io_pool, tb.as_slice(), deadline)
+            .await
+            .is_ok();
+        tb.clear();
+        ok
+    }
+
+    async fn send_tls_simple_error(
+        &self,
+        ctx: ShardCtx<'a>,
+        tls: &mut TlsStream<'_>,
+        tx: &mut TxSlot<'a>,
+        version: Version,
+        status: StatusCode,
+    ) {
+        let ok = tx.buf_mut().is_some_and(|tb| {
+            tb.clear();
+            let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
+            tb.write_with(|out| {
+                encode_response_head(version, status, &empty, Some(0), false, false, None, out)
+            })
+            .is_ok()
+        });
+        if ok {
+            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+            let _ = self.flush_tx_tls(ctx, tls, tx, wdl).await;
+        }
+    }
+
+    /// Accepts an RFC 6455 WebSocket upgrade request on either a plain TCP (`ws://`) or
+    /// PQ-first TLS 1.3 (`wss://`) [`HttpTransport`], returning `(request_path, WsStream)`.
+    pub async fn accept_websocket<'t>(
+        &self,
+        ctx: ShardCtx<'a>,
+        mut transport: HttpTransport<'t>,
+        subprotocol: Option<&str>,
+        ws_limits: WsLimits,
+    ) -> Result<(InlineStr<128>, WsStream<'t, 'a>), WsError> {
+        let read_buf = self.io_pool.acquire_one().ok_or(WsError::Transport(
+            crate::transport::TransportError::PoolExhausted,
+        ))?;
+        let mut stream = StreamBuf::new(read_buf);
+        let deadline = Deadline::after(ctx.now(), self.cfg.header_read_timeout);
+
+        let (head_len, path, accept_key) = loop {
+            if !stream.is_empty()
+                && let Some(parsed) =
+                    parse_ws_upgrade_head_sync(stream.readable(), &self.cfg.limits)?
+            {
+                break parsed;
+            }
+            let n = transport
+                .recv_into_stream(ctx, self.io_pool, &mut stream, deadline)
+                .await?;
+            if n == 0 {
+                return Err(WsError::InvalidHandshake);
+            }
+        };
+
+        stream.consume(head_len);
+        let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
+        let ws = WsStream::accept_upgraded(
+            ctx,
+            self.io_pool,
+            transport,
+            stream,
+            accept_key.as_str(),
+            subprotocol,
+            ws_limits,
+            wdl,
+        )
+        .await?;
+        Ok((path, ws))
     }
 
     /// Synchronous HTTP/1.x head parser + fast-path zero-copy response encoder.
@@ -1824,6 +2416,97 @@ async fn read_h1_body<'a>(
                             Ok(0) => return Err(StatusCode::BAD_REQUEST),
                             Ok(_) => {}
                             Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
+                                return Err(StatusCode::REQUEST_TIMEOUT);
+                            }
+                            Err(_) => return Err(StatusCode::BAD_REQUEST),
+                        }
+                    }
+                    Ok(ChunkStep::OutputFull) => return Err(StatusCode::CONTENT_TOO_LARGE),
+                    Err(H1Error::BodyTooLarge | H1Error::Capacity) => {
+                        return Err(StatusCode::CONTENT_TOO_LARGE);
+                    }
+                    Err(_) => return Err(StatusCode::BAD_REQUEST),
+                }
+            }
+        }
+    }
+}
+
+fn parse_ws_upgrade_head_sync(
+    readable: &[u8],
+    limits: &HttpLimits,
+) -> Result<Option<(usize, InlineStr<128>, InlineStr<28>)>, WsError> {
+    let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+    match parse_request_head_into(readable, &mut hdrs, limits) {
+        Ok(H1ParseStatus::NeedMore) => Ok(None),
+        Ok(H1ParseStatus::Complete { head, head_len }) => {
+            let accept = validate_ws_upgrade_request(head.method, &hdrs)?;
+            let mut path = InlineStr::<128>::new();
+            path.try_push_str(head.target.as_str())
+                .map_err(|_| WsError::BufferFull)?;
+            Ok(Some((head_len, path, accept)))
+        }
+        Ok(H1ParseStatus::H2PriorKnowledge) | Err(_) => Err(WsError::InvalidHandshake),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_h1_body_tls<'a>(
+    ctx: ShardCtx<'a>,
+    io_pool: &'a IoPool<'a>,
+    tls: &mut TlsStream<'_>,
+    stream: &mut StreamBuf<'a>,
+    framing: BodyFraming,
+    max_body_bytes: u64,
+    timeout: Duration,
+    out: &mut IoBuf<'a>,
+) -> Result<(), StatusCode> {
+    let deadline = Deadline::after(ctx.now(), timeout);
+    match framing {
+        BodyFraming::None | BodyFraming::CloseDelimited | BodyFraming::Tunnel => Ok(()),
+        BodyFraming::ContentLength(total) => {
+            if total > max_body_bytes || total > (out.remaining() as u64) {
+                return Err(StatusCode::CONTENT_TOO_LARGE);
+            }
+            let target = usize::try_from(total).map_err(|_| StatusCode::CONTENT_TOO_LARGE)?;
+            while out.len() < target {
+                if !stream.is_empty() {
+                    let take = (target - out.len()).min(stream.readable_len());
+                    out.put_slice(stream.readable().get(..take).unwrap_or(&[]))
+                        .map_err(|_| StatusCode::CONTENT_TOO_LARGE)?;
+                    stream.consume(take);
+                    continue;
+                }
+                match tls.read_into_stream(ctx, io_pool, stream, deadline).await {
+                    Ok(0) => return Err(StatusCode::BAD_REQUEST),
+                    Ok(_) => {}
+                    Err(rcore_tls::TlsStreamError::Io(Errno::ETIMEDOUT | Errno::ECANCELED)) => {
+                        return Err(StatusCode::REQUEST_TIMEOUT);
+                    }
+                    Err(_) => return Err(StatusCode::BAD_REQUEST),
+                }
+            }
+            Ok(())
+        }
+        BodyFraming::Chunked => {
+            let mut dec = ChunkedDecoder::new(max_body_bytes);
+            loop {
+                let step = out.write_with(|bb| dec.decode(stream.readable(), bb));
+                match step {
+                    Ok(ChunkStep::Done { consumed }) => {
+                        stream.consume(consumed);
+                        return Ok(());
+                    }
+                    Ok(ChunkStep::Progress { consumed, .. }) => {
+                        stream.consume(consumed);
+                    }
+                    Ok(ChunkStep::NeedMore) => {
+                        match tls.read_into_stream(ctx, io_pool, stream, deadline).await {
+                            Ok(0) => return Err(StatusCode::BAD_REQUEST),
+                            Ok(_) => {}
+                            Err(rcore_tls::TlsStreamError::Io(
+                                Errno::ETIMEDOUT | Errno::ECANCELED,
+                            )) => {
                                 return Err(StatusCode::REQUEST_TIMEOUT);
                             }
                             Err(_) => return Err(StatusCode::BAD_REQUEST),

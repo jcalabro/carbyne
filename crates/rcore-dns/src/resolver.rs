@@ -303,23 +303,23 @@ impl<'a> DnsResolver<'a> {
                 return Ok(added);
             }
         }
-        let r4 = self
-            .resolve_typed(io, rng, hostname, DnsRecordType::A, out)
-            .await;
-        let r6 = self
-            .resolve_typed(io, rng, hostname, DnsRecordType::Aaaa, out)
-            .await;
+        let mut first_err: Option<DnsError> = None;
+        for qtype in [DnsRecordType::A, DnsRecordType::Aaaa] {
+            if let Err(e) = self.resolve_typed(io, rng, hostname, qtype, out).await
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
         let total = out.len().saturating_sub(start);
         if total > 0 {
             return Ok(total);
         }
-        match (r4, r6) {
-            (Err(e), _) | (_, Err(e)) => Err(e),
-            (Ok(_), Ok(_)) => Err(DnsError::NoRecords),
-        }
+        Err(first_err.unwrap_or(DnsError::NoRecords))
     }
 
-    async fn resolve_typed<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized>(
+    /// Resolves a specific DNS record type (`A` or `AAAA`) for `hostname` into `out`.
+    pub async fn resolve_typed<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized>(
         &mut self,
         io: &DnsIo<'_, '_, C, F>,
         rng: &mut Rng,
@@ -492,34 +492,31 @@ impl<'a> DnsResolver<'a> {
                 }
 
                 #[allow(clippy::cast_possible_truncation)]
-                let txid = rng.next_u32() as u16;
-                let res = if self.cfg.resolv.use_vc {
-                    self.exchange_tcp(io.ctx, io.tcp_factory, io.pool, ns_addr, txid, name, qtype)
-                        .await
-                } else {
+                let mut txid = rng.next_u32() as u16;
+                let mut need_tcp = self.cfg.resolv.use_vc;
+                let mut res: Result<ParsedAnswer, DnsError> = Err(DnsError::Timeout);
+                if !need_tcp {
                     match self
                         .exchange_udp(io.ctx, io.udp, io.pool, ns_addr, txid, name, qtype)
                         .await
                     {
-                        Ok(ExchangeOutcome::Parsed(parsed)) => Ok(parsed),
+                        Ok(ExchangeOutcome::Parsed(parsed)) => res = Ok(parsed),
                         Ok(ExchangeOutcome::Truncated) => {
                             self.stats.tcp_fallbacks.inc();
                             #[allow(clippy::cast_possible_truncation)]
-                            let tcp_txid = rng.next_u32() as u16;
-                            self.exchange_tcp(
-                                io.ctx,
-                                io.tcp_factory,
-                                io.pool,
-                                ns_addr,
-                                tcp_txid,
-                                name,
-                                qtype,
-                            )
-                            .await
+                            {
+                                txid = rng.next_u32() as u16;
+                            }
+                            need_tcp = true;
                         }
-                        Err(e) => Err(e),
+                        Err(e) => res = Err(e),
                     }
-                };
+                }
+                if need_tcp {
+                    res = self
+                        .exchange_tcp(io.ctx, io.tcp_factory, io.pool, ns_addr, txid, name, qtype)
+                        .await;
+                }
 
                 match res {
                     Ok(parsed) => {

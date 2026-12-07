@@ -5,27 +5,65 @@
 
 use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_collections::InlineVec;
+use rcore_dns::DnsError;
 use rcore_io::{IoPool, StreamBuf, TcpConn};
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::{Deadline, Duration};
+use rcore_tls::{TlsError, TlsStream, TlsStreamError};
 
 use crate::h1::{
     BodyFraming, ChunkStep, ChunkedDecoder, H1Error, H1ParseStatus, encode_request_head,
     parse_response_head,
 };
 use crate::h2::{H2Connection, H2ErrorCode, H2Event};
+use crate::transport::TransportError;
 use crate::types::{DEFAULT_MAX_HEADERS, Headers, HttpLimits, Method, StatusCode, Version};
 
-/// Error returned by HTTP/1.x or HTTP/2 client requests.
+/// Error returned by HTTP/1.x, HTTP/2, or HTTPS client requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientError {
     Io(Errno),
+    Tls(TlsError),
+    Dns(DnsError),
     PoolExhausted,
     Protocol(H1Error),
     H2Protocol(H2ErrorCode),
     UnexpectedEof,
     Capacity,
+}
+
+impl From<TlsStreamError> for ClientError {
+    #[inline]
+    fn from(e: TlsStreamError) -> Self {
+        match e {
+            TlsStreamError::Tls(t) => Self::Tls(t),
+            TlsStreamError::Io(io) => Self::Io(io),
+            TlsStreamError::UnexpectedEof => Self::UnexpectedEof,
+            TlsStreamError::PoolExhausted => Self::PoolExhausted,
+            TlsStreamError::BufferFull => Self::Capacity,
+        }
+    }
+}
+
+impl From<TransportError> for ClientError {
+    #[inline]
+    fn from(e: TransportError) -> Self {
+        match e {
+            TransportError::Io(io) => Self::Io(io),
+            TransportError::Tls(t) => Self::Tls(t),
+            TransportError::UnexpectedEof => Self::UnexpectedEof,
+            TransportError::PoolExhausted => Self::PoolExhausted,
+            TransportError::BufferFull => Self::Capacity,
+        }
+    }
+}
+
+impl From<DnsError> for ClientError {
+    #[inline]
+    fn from(e: DnsError) -> Self {
+        Self::Dns(e)
+    }
 }
 
 /// Self-documenting HTTP client request specification (eliminates positional-argument footguns).
@@ -163,11 +201,63 @@ impl ClientResponse {
     }
 }
 
-/// Performs a single HTTP/1.0 or HTTP/1.1 request/response exchange on an open `conn`.
+/// Borrowed transport reference used internally to unify plain TCP and PQ TLS HTTP clients.
+pub(crate) enum TransportRef<'c, 't> {
+    Plain(&'c TcpConn),
+    Tls(&'c mut TlsStream<'t>),
+}
+
+impl TransportRef<'_, '_> {
+    const fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+
+    async fn send_iobuf<'a>(
+        &mut self,
+        ctx: ShardCtx<'a>,
+        pool: &'a IoPool<'a>,
+        tx_buf: rcore_io::IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<(), ClientError>, rcore_io::IoBuf<'a>) {
+        match self {
+            Self::Plain(conn) => {
+                let (res, returned) = ctx.send_all(conn, tx_buf, deadline).await;
+                (res.map_err(|e| ClientError::Io(e.errno)), returned)
+            }
+            Self::Tls(tls) => {
+                let res = tls
+                    .write_all(ctx, pool, tx_buf.as_slice(), deadline)
+                    .await
+                    .map_err(ClientError::from);
+                (res, tx_buf)
+            }
+        }
+    }
+
+    async fn recv_into_stream<'a>(
+        &mut self,
+        ctx: ShardCtx<'a>,
+        pool: &'a IoPool<'a>,
+        stream: &mut StreamBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> Result<usize, ClientError> {
+        match self {
+            Self::Plain(conn) => ctx
+                .recv_into_stream(conn, stream, deadline)
+                .await
+                .map_err(ClientError::Io),
+            Self::Tls(tls) => tls
+                .read_into_stream(ctx, pool, stream, deadline)
+                .await
+                .map_err(ClientError::from),
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-pub async fn http1_request<'a>(
+pub(crate) async fn h1_request_transport<'a>(
     ctx: ShardCtx<'a>,
-    conn: &TcpConn,
+    transport: &mut TransportRef<'_, '_>,
     pool: &'a IoPool<'a>,
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
@@ -177,7 +267,7 @@ pub async fn http1_request<'a>(
     let deadline = Deadline::after(ctx.now(), req.timeout);
 
     // Encode request head (and body if it fits) directly into `tx_buf` with zero copies.
-    let body_sent_inline = {
+    let mut body_off = {
         let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
         let hdrs = req.headers.unwrap_or(&empty);
         let body_len = if req.body.is_empty()
@@ -202,167 +292,121 @@ pub async fn http1_request<'a>(
             })
             .map_err(|_| ClientError::Capacity)?;
 
-        if req.body.len() <= tx_buf.remaining() {
-            let _ = tx_buf.put_slice(req.body);
-            true
-        } else {
-            false
+        let inline_take = req.body.len().min(tx_buf.remaining());
+        if inline_take > 0 {
+            let _ = tx_buf.put_slice(req.body.get(..inline_take).unwrap_or(&[]));
         }
+        inline_take
     };
 
-    let (res, returned) = ctx.send_all(conn, tx_buf, deadline).await;
-    tx_buf = returned;
-    res.map_err(|e| ClientError::Io(e.errno))?;
-    if !body_sent_inline {
-        let mut off = 0usize;
-        while off < req.body.len() {
-            tx_buf.clear();
-            let take = (req.body.len() - off).min(tx_buf.capacity());
-            let _ = tx_buf.put_slice(req.body.get(off..off + take).unwrap_or(&[]));
-            let (sres, ret) = ctx.send_all(conn, tx_buf, deadline).await;
-            tx_buf = ret;
-            sres.map_err(|e| ClientError::Io(e.errno))?;
-            off += take;
+    // Single send loop handles both initial head(+body) buffer and any remaining body chunks.
+    loop {
+        let (res, returned) = transport.send_iobuf(ctx, pool, tx_buf, deadline).await;
+        tx_buf = returned;
+        res?;
+        if body_off >= req.body.len() {
+            break;
         }
+        tx_buf.clear();
+        let take = (req.body.len() - body_off).min(tx_buf.capacity());
+        let _ = tx_buf.put_slice(req.body.get(body_off..body_off + take).unwrap_or(&[]));
+        body_off += take;
     }
     drop(tx_buf);
 
     // Receive and parse response head (skipping intermediate 1xx informational responses except 101).
     let mut stream = StreamBuf::new(rx_buf);
-    let (resp_ver, resp_status, resp_hdrs, framing, keep_alive) = loop {
+    let mut resp_hdrs: InlineVec<(InlineStr<32>, InlineStr<96>), 8> = InlineVec::new();
+    let (resp_ver, resp_status, framing, keep_alive) = loop {
         if !stream.is_empty() {
-            #[allow(clippy::large_enum_variant)]
-            enum ParseAction {
-                NeedMore,
-                SkipInfo(usize),
-                Done(
-                    usize,
-                    Version,
-                    StatusCode,
-                    InlineVec<(InlineStr<32>, InlineStr<96>), 8>,
-                    BodyFraming,
-                    bool,
-                ),
-            }
-            let action = match parse_response_head::<DEFAULT_MAX_HEADERS>(
+            match step_parse_resp_head_sync(
                 stream.readable(),
                 req.method,
                 &req.limits,
-            ) {
-                Ok(H1ParseStatus::Complete { head, head_len }) => {
-                    if head.status.is_informational()
-                        && head.status != StatusCode::SWITCHING_PROTOCOLS
-                    {
-                        ParseAction::SkipInfo(head_len)
-                    } else {
-                        let mut owned: InlineVec<(InlineStr<32>, InlineStr<96>), 8> =
-                            InlineVec::new();
-                        for h in head.headers.as_slice() {
-                            if let Ok(nk) = InlineStr::<32>::try_from_str(h.name.as_str())
-                                && let Some(vs) = h.value.as_str()
-                                && let Ok(vk) = InlineStr::<96>::try_from_str(vs)
-                            {
-                                let _ = owned.try_push((nk, vk));
-                            }
-                        }
-                        ParseAction::Done(
-                            head_len,
-                            head.version,
-                            head.status,
-                            owned,
-                            head.framing,
-                            head.keep_alive,
-                        )
-                    }
-                }
-                Ok(H1ParseStatus::NeedMore | H1ParseStatus::H2PriorKnowledge) => {
-                    ParseAction::NeedMore
-                }
-                Err(e) => return Err(ClientError::Protocol(e)),
-            };
-            match action {
-                ParseAction::NeedMore => {}
-                ParseAction::SkipInfo(head_len) => {
+                &mut resp_hdrs,
+            )? {
+                RespHeadStep::NeedMore => {}
+                RespHeadStep::SkipInfo(head_len) => {
                     stream.consume(head_len);
                     continue;
                 }
-                ParseAction::Done(head_len, ver, st, owned, fr, ka) => {
+                RespHeadStep::Done {
+                    head_len,
+                    version,
+                    status,
+                    framing,
+                    keep_alive,
+                } => {
                     stream.consume(head_len);
-                    break (ver, st, owned, fr, ka);
+                    break (version, status, framing, keep_alive);
                 }
             }
         }
-        let n = ctx
-            .recv_into_stream(conn, &mut stream, deadline)
-            .await
-            .map_err(ClientError::Io)?;
+        let n = transport
+            .recv_into_stream(ctx, pool, &mut stream, deadline)
+            .await?;
         if n == 0 {
             return Err(ClientError::UnexpectedEof);
         }
     };
 
     let start_len = resp_body_out.len();
-    match framing {
-        BodyFraming::None | BodyFraming::Tunnel => {}
-        BodyFraming::ContentLength(total) => {
-            let need = usize::try_from(total).map_err(|_| ClientError::Capacity)?;
-            while resp_body_out.len() - start_len < need {
-                if !stream.is_empty() {
-                    let take =
-                        (need - (resp_body_out.len() - start_len)).min(stream.readable_len());
+    let mut chunk_dec = ChunkedDecoder::new(req.limits.max_body_bytes);
+    // Single body-read loop avoids duplicating `recv_into_stream` await states across framing arms.
+    loop {
+        let need_more = match framing {
+            BodyFraming::None | BodyFraming::Tunnel => false,
+            BodyFraming::ContentLength(total) => {
+                let need = usize::try_from(total).map_err(|_| ClientError::Capacity)?;
+                let have = resp_body_out.len() - start_len;
+                if have >= need {
+                    false
+                } else if !stream.is_empty() {
+                    let take = (need - have).min(stream.readable_len());
                     let _ = resp_body_out
                         .put_slice(stream.readable().get(..take).unwrap_or(&[]))
                         .map_err(|_| ClientError::Capacity)?;
                     stream.consume(take);
                     continue;
-                }
-                let n = ctx
-                    .recv_into_stream(conn, &mut stream, deadline)
-                    .await
-                    .map_err(ClientError::Io)?;
-                if n == 0 {
-                    return Err(ClientError::UnexpectedEof);
+                } else {
+                    true
                 }
             }
+            BodyFraming::Chunked => match chunk_dec.decode(stream.readable(), resp_body_out) {
+                Ok(ChunkStep::Done { consumed }) => {
+                    stream.consume(consumed);
+                    false
+                }
+                Ok(ChunkStep::Progress { consumed, .. }) => {
+                    stream.consume(consumed);
+                    continue;
+                }
+                Ok(ChunkStep::NeedMore) => true,
+                Ok(ChunkStep::OutputFull) => return Err(ClientError::Capacity),
+                Err(e) => return Err(ClientError::Protocol(e)),
+            },
+            BodyFraming::CloseDelimited => {
+                if !stream.is_empty() {
+                    let _ = resp_body_out
+                        .put_slice(stream.readable())
+                        .map_err(|_| ClientError::Capacity)?;
+                    stream.clear();
+                }
+                true
+            }
+        };
+        if !need_more {
+            break;
         }
-        BodyFraming::Chunked => {
-            let mut dec = ChunkedDecoder::new(req.limits.max_body_bytes);
-            loop {
-                match dec.decode(stream.readable(), resp_body_out) {
-                    Ok(ChunkStep::Done { consumed }) => {
-                        stream.consume(consumed);
-                        break;
-                    }
-                    Ok(ChunkStep::Progress { consumed, .. }) => stream.consume(consumed),
-                    Ok(ChunkStep::NeedMore) => {
-                        let n = ctx
-                            .recv_into_stream(conn, &mut stream, deadline)
-                            .await
-                            .map_err(ClientError::Io)?;
-                        if n == 0 {
-                            return Err(ClientError::UnexpectedEof);
-                        }
-                    }
-                    Ok(ChunkStep::OutputFull) => return Err(ClientError::Capacity),
-                    Err(e) => return Err(ClientError::Protocol(e)),
-                }
-            }
-        }
-        BodyFraming::CloseDelimited => loop {
-            if !stream.is_empty() {
-                let _ = resp_body_out
-                    .put_slice(stream.readable())
-                    .map_err(|_| ClientError::Capacity)?;
-                stream.clear();
-            }
-            let n = ctx
-                .recv_into_stream(conn, &mut stream, deadline)
-                .await
-                .map_err(ClientError::Io)?;
-            if n == 0 {
+        let n = transport
+            .recv_into_stream(ctx, pool, &mut stream, deadline)
+            .await?;
+        if n == 0 {
+            if matches!(framing, BodyFraming::CloseDelimited) {
                 break;
             }
-        },
+            return Err(ClientError::UnexpectedEof);
+        }
     }
 
     Ok(ClientResponse {
@@ -374,16 +418,13 @@ pub async fn http1_request<'a>(
     })
 }
 
-/// Performs a complete HTTP/2 prior-knowledge (`h2c`) request/response exchange on an open `conn`.
-///
-/// Reuses `h2` across multiple sequential requests on the same TCP connection (the preface and
-/// initial `SETTINGS` frame are automatically emitted once on the first call).
 #[allow(clippy::too_many_lines)]
-pub async fn http2_request<'a>(
+pub(crate) async fn h2_request_transport<'a>(
     ctx: ShardCtx<'a>,
-    conn: &TcpConn,
+    transport: &mut TransportRef<'_, '_>,
     pool: &'a IoPool<'a>,
     h2: &mut H2Connection,
+    send_preface: bool,
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
 ) -> Result<ClientResponse, ClientError> {
@@ -396,14 +437,21 @@ pub async fn http2_request<'a>(
         let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
         let hdrs = req.headers.unwrap_or(&empty);
         let authority = req.host.unwrap_or("");
+        let scheme = if transport.is_tls() && (req.scheme.is_empty() || req.scheme == "http") {
+            "https"
+        } else {
+            req.scheme
+        };
         tx_buf.clear();
-        tx_buf.write_with(|out| {
-            h2.write_initial_preface(out)
-                .map_err(|_| ClientError::Capacity)?;
+        tx_buf.write_with(|out| -> Result<(u32, usize), ClientError> {
+            if send_preface {
+                h2.write_initial_preface(out)
+                    .map_err(|_| ClientError::Capacity)?;
+            }
             let end_stream = req.body.is_empty();
             let sid = h2
                 .send_request_headers(
-                    req.method, req.scheme, authority, req.target, hdrs, end_stream, out,
+                    req.method, scheme, authority, req.target, hdrs, end_stream, out,
                 )
                 .map_err(|_| ClientError::Capacity)?;
             let sent = if req.body.is_empty() {
@@ -416,12 +464,14 @@ pub async fn http2_request<'a>(
         })?
     };
 
-    let (sres, returned) = ctx.send_all(conn, tx_buf, deadline).await;
-    tx_buf = returned;
-    sres.map_err(|e| ClientError::Io(e.errno))?;
-
-    // Flush any remaining request body chunks if body exceeded initial tx_buf/frame size.
-    while body_sent < req.body.len() {
+    // Single send loop for initial preface/headers/data plus any remaining body chunks.
+    loop {
+        let (sres, returned) = transport.send_iobuf(ctx, pool, tx_buf, deadline).await;
+        tx_buf = returned;
+        sres?;
+        if body_sent >= req.body.len() {
+            break;
+        }
         let rem = req.body.get(body_sent..).unwrap_or(&[]);
         tx_buf.clear();
         let n = tx_buf
@@ -431,9 +481,6 @@ pub async fn http2_request<'a>(
             break;
         }
         body_sent += n;
-        let (sr, ret) = ctx.send_all(conn, tx_buf, deadline).await;
-        tx_buf = ret;
-        sr.map_err(|e| ClientError::Io(e.errno))?;
     }
 
     let mut stream = StreamBuf::new(rx_buf);
@@ -515,7 +562,6 @@ pub async fn http2_request<'a>(
                         Err(ce) => return Err(ClientError::H2Protocol(ce.code)),
                     }
                 }
-                // Resume any remaining request body if peer granted flow-control window.
                 if body_sent < req.body.len() {
                     let rem = req.body.get(body_sent..).unwrap_or(&[]);
                     if let Ok(n) = h2.send_data(stream_id, rem, true, out_buf) {
@@ -527,15 +573,14 @@ pub async fn http2_request<'a>(
             !tx_buf.is_empty()
         };
         if need_flush {
-            let (sres, returned) = ctx.send_all(conn, tx_buf, deadline).await;
+            let (sres, returned) = transport.send_iobuf(ctx, pool, tx_buf, deadline).await;
             tx_buf = returned;
-            sres.map_err(|e| ClientError::Io(e.errno))?;
+            sres?;
         }
         if !done {
-            let n = ctx
-                .recv_into_stream(conn, &mut stream, deadline)
-                .await
-                .map_err(ClientError::Io)?;
+            let n = transport
+                .recv_into_stream(ctx, pool, &mut stream, deadline)
+                .await?;
             if n == 0 {
                 return Err(ClientError::UnexpectedEof);
             }
@@ -550,4 +595,127 @@ pub async fn http2_request<'a>(
         body_len: resp_body_out.len() - start_len,
         keep_alive: true,
     })
+}
+
+/// Performs a single HTTP/1.0 or HTTP/1.1 request/response exchange on an open `conn`.
+pub async fn http1_request<'a>(
+    ctx: ShardCtx<'a>,
+    conn: &TcpConn,
+    pool: &'a IoPool<'a>,
+    req: &ClientRequest<'_>,
+    resp_body_out: &mut ByteBuf<'_>,
+) -> Result<ClientResponse, ClientError> {
+    let mut tr = TransportRef::Plain(conn);
+    h1_request_transport(ctx, &mut tr, pool, req, resp_body_out).await
+}
+
+/// Performs a complete HTTP/2 prior-knowledge (`h2c`) request/response exchange on an open `conn`.
+///
+/// Reuses `h2` across multiple sequential requests on the same TCP connection (the preface and
+/// initial `SETTINGS` frame are automatically emitted once on the first call).
+pub async fn http2_request<'a>(
+    ctx: ShardCtx<'a>,
+    conn: &TcpConn,
+    pool: &'a IoPool<'a>,
+    h2: &mut H2Connection,
+    req: &ClientRequest<'_>,
+    resp_body_out: &mut ByteBuf<'_>,
+) -> Result<ClientResponse, ClientError> {
+    let mut tr = TransportRef::Plain(conn);
+    h2_request_transport(ctx, &mut tr, pool, h2, true, req, resp_body_out).await
+}
+
+/// Performs an HTTP/1.1 request/response exchange over an established PQ-first [`TlsStream`].
+pub async fn https1_request<'a>(
+    ctx: ShardCtx<'a>,
+    tls: &mut TlsStream<'_>,
+    pool: &'a IoPool<'a>,
+    req: &ClientRequest<'_>,
+    resp_body_out: &mut ByteBuf<'_>,
+) -> Result<ClientResponse, ClientError> {
+    let mut tr = TransportRef::Tls(tls);
+    h1_request_transport(ctx, &mut tr, pool, req, resp_body_out).await
+}
+
+/// Performs an HTTP/2 request over an established PQ-first [`TlsStream`] (ALPN `h2`).
+///
+/// Set `send_preface = true` on the first request of an [`H2Connection`], and `false` on
+/// subsequent pooled/multiplexed requests reusing the same `H2Connection`.
+pub async fn https2_request<'a>(
+    ctx: ShardCtx<'a>,
+    tls: &mut TlsStream<'_>,
+    pool: &'a IoPool<'a>,
+    h2: &mut H2Connection,
+    send_preface: bool,
+    req: &ClientRequest<'_>,
+    resp_body_out: &mut ByteBuf<'_>,
+) -> Result<ClientResponse, ClientError> {
+    let mut tr = TransportRef::Tls(tls);
+    h2_request_transport(ctx, &mut tr, pool, h2, send_preface, req, resp_body_out).await
+}
+
+/// Performs an HTTPS request automatically selecting HTTP/2 or HTTP/1.1 from negotiated TLS ALPN.
+pub async fn https_request<'a>(
+    ctx: ShardCtx<'a>,
+    tls: &mut TlsStream<'_>,
+    pool: &'a IoPool<'a>,
+    h2: Option<(&mut H2Connection, bool)>,
+    req: &ClientRequest<'_>,
+    resp_body_out: &mut ByteBuf<'_>,
+) -> Result<ClientResponse, ClientError> {
+    let alpn_h2 = tls
+        .handshake_info()
+        .and_then(|i| i.alpn)
+        .is_some_and(|a| a.as_str() == "h2");
+    if alpn_h2 && let Some((h2_conn, send_preface)) = h2 {
+        https2_request(ctx, tls, pool, h2_conn, send_preface, req, resp_body_out).await
+    } else {
+        https1_request(ctx, tls, pool, req, resp_body_out).await
+    }
+}
+
+enum RespHeadStep {
+    NeedMore,
+    SkipInfo(usize),
+    Done {
+        head_len: usize,
+        version: Version,
+        status: StatusCode,
+        framing: BodyFraming,
+        keep_alive: bool,
+    },
+}
+
+fn step_parse_resp_head_sync(
+    readable: &[u8],
+    method: Method<'_>,
+    limits: &HttpLimits,
+    out_hdrs: &mut InlineVec<(InlineStr<32>, InlineStr<96>), 8>,
+) -> Result<RespHeadStep, ClientError> {
+    match parse_response_head::<DEFAULT_MAX_HEADERS>(readable, method, limits) {
+        Ok(H1ParseStatus::Complete { head, head_len }) => {
+            if head.status.is_informational() && head.status != StatusCode::SWITCHING_PROTOCOLS {
+                Ok(RespHeadStep::SkipInfo(head_len))
+            } else {
+                out_hdrs.clear();
+                for h in head.headers.as_slice() {
+                    if let Ok(nk) = InlineStr::<32>::try_from_str(h.name.as_str())
+                        && let Some(vs) = h.value.as_str()
+                        && let Ok(vk) = InlineStr::<96>::try_from_str(vs)
+                    {
+                        let _ = out_hdrs.try_push((nk, vk));
+                    }
+                }
+                Ok(RespHeadStep::Done {
+                    head_len,
+                    version: head.version,
+                    status: head.status,
+                    framing: head.framing,
+                    keep_alive: head.keep_alive,
+                })
+            }
+        }
+        Ok(H1ParseStatus::NeedMore | H1ParseStatus::H2PriorKnowledge) => Ok(RespHeadStep::NeedMore),
+        Err(e) => Err(ClientError::Protocol(e)),
+    }
 }

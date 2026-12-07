@@ -1995,10 +1995,1353 @@ fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
     }
 }
 
+fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
+    use rcore_http::{
+        WsCloseCode, WsDecodeStatus, WsError, WsLimits, WsOpcode, WsRole, apply_ws_mask_in_place,
+        compute_ws_accept_key, decode_ws_frame_header, encode_ws_frame, encode_ws_upgrade_request,
+        encode_ws_upgrade_response, generate_ws_key, validate_ws_upgrade_request,
+        validate_ws_upgrade_response,
+    };
+
+    // 1. Official RFC 6455 §1.3 test vector!
+    let accept = compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==").ok_or(700)?;
+    if accept.as_str() != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+        return Err(701);
+    }
+    if compute_ws_accept_key("short").is_some()
+        || compute_ws_accept_key("not-valid-base64-at-all!").is_some()
+    {
+        return Err(702);
+    }
+
+    // 2. Client/server upgrade request & response roundtrip.
+    let mut rng = Rng::from_seed(Seed::from_u64(0x6455_0001));
+    let key = generate_ws_key(&mut rng);
+    let expected_accept = compute_ws_accept_key(key.as_str()).ok_or(703)?;
+    let mut raw = [MaybeUninit::<u8>::uninit(); 512];
+    let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+    let _ = encode_ws_upgrade_request("ws.rcore.local", "/ws", key.as_str(), Some("chat"), &mut bb)
+        .map_err(|_| 704)?;
+    {
+        let mut req_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+        match parse_request_head_into(bb.as_bytes(), &mut req_hdrs, &HttpLimits::STANDARD) {
+            Ok(H1ParseStatus::Complete { head, .. }) => {
+                let srv_accept =
+                    validate_ws_upgrade_request(head.method, &req_hdrs).map_err(|_| 705)?;
+                if srv_accept.as_str() != expected_accept.as_str() {
+                    return Err(706);
+                }
+            }
+            _ => return Err(707),
+        }
+    }
+
+    bb.clear();
+    let _ = encode_ws_upgrade_response(expected_accept.as_str(), Some("chat"), &mut bb)
+        .map_err(|_| 708)?;
+    match parse_response_head::<DEFAULT_MAX_HEADERS>(
+        bb.as_bytes(),
+        Method::Get,
+        &HttpLimits::STANDARD,
+    ) {
+        Ok(H1ParseStatus::Complete { head, .. }) => {
+            validate_ws_upgrade_response(head.status, &head.headers, expected_accept.as_str())
+                .map_err(|_| 709)?;
+        }
+        _ => return Err(710),
+    }
+
+    // 3. SWAR 8-byte XOR mask equivalence against byte-by-byte oracle across lengths 0..=67.
+    let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+    for len in 0..=67usize {
+        let mut a = [0u8; 68];
+        let mut b = [0u8; 68];
+        for i in 0..len {
+            #[allow(clippy::cast_possible_truncation)]
+            let v = (i * 19 + 7) as u8;
+            a[i] = v;
+            b[i] = v;
+        }
+        apply_ws_mask_in_place(&mut a[..len], mask);
+        for (i, byte) in b[..len].iter_mut().enumerate() {
+            *byte ^= mask[i & 3];
+        }
+        if a[..len] != b[..len] {
+            return Err(711);
+        }
+        apply_ws_mask_in_place(&mut a[..len], mask);
+        for (i, &byte) in a.iter().enumerate().take(len) {
+            #[allow(clippy::cast_possible_truncation)]
+            if byte != (i * 19 + 7) as u8 {
+                return Err(712);
+            }
+        }
+    }
+
+    // 4. Frame encode/decode round-trip (0B, 125B, 126B, 512B, masked & unmasked).
+    let mut fraw = [MaybeUninit::<u8>::uninit(); 1024];
+    for len in [0usize, 1, 125, 126, 512] {
+        let mut payload = [0u8; 512];
+        for (i, p) in payload[..len].iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *p = (i ^ 0x5A) as u8;
+            }
+        }
+        let mut fb = ByteBuf::from_uninit_slice(&mut fraw);
+        let _ = encode_ws_frame(true, WsOpcode::Binary, Some(mask), &payload[..len], &mut fb)
+            .map_err(|_| 713)?;
+        let WsDecodeStatus::Complete(hdr) =
+            decode_ws_frame_header(fb.as_bytes(), WsRole::Client, WsLimits::STANDARD)
+                .map_err(|_| 714)?
+        else {
+            return Err(715);
+        };
+        if !hdr.fin || hdr.opcode != WsOpcode::Binary || hdr.payload_len != len {
+            return Err(716);
+        }
+        let mut dec = [0u8; 512];
+        dec[..len].copy_from_slice(&fb.as_bytes()[hdr.header_len..hdr.header_len + len]);
+        apply_ws_mask_in_place(&mut dec[..len], hdr.mask.ok_or(717)?);
+        if dec[..len] != payload[..len] {
+            return Err(718);
+        }
+    }
+
+    // 5. Strict negative RFC 6455 rejections.
+    if decode_ws_frame_header(
+        &[0xC1, 0x80, 0, 0, 0, 0],
+        WsRole::Client,
+        WsLimits::STANDARD,
+    ) != Err(WsError::ReservedBitsSet)
+    {
+        return Err(720);
+    }
+    if decode_ws_frame_header(&[0x81, 0x00], WsRole::Client, WsLimits::STANDARD)
+        != Err(WsError::MaskingViolation)
+    {
+        return Err(721);
+    }
+    if decode_ws_frame_header(
+        &[0x81, 0x80, 0, 0, 0, 0],
+        WsRole::Server,
+        WsLimits::STANDARD,
+    ) != Err(WsError::MaskingViolation)
+    {
+        return Err(722);
+    }
+    // Non-minimal 16-bit length encoding for payload len 5 (< 126) MUST fail!
+    if decode_ws_frame_header(
+        &[0x82, 0x7E, 0x00, 0x05],
+        WsRole::Server,
+        WsLimits::STANDARD,
+    ) != Err(WsError::NonMinimalLength)
+    {
+        return Err(723);
+    }
+    // Fragmented Ping (FIN=0) MUST fail!
+    if decode_ws_frame_header(&[0x09, 0x00], WsRole::Server, WsLimits::STANDARD)
+        != Err(WsError::ControlFrameFragmented)
+    {
+        return Err(724);
+    }
+    // Ping > 125 bytes MUST fail!
+    if decode_ws_frame_header(
+        &[0x89, 0x7E, 0x00, 0x7E],
+        WsRole::Server,
+        WsLimits::STANDARD,
+    ) != Err(WsError::ControlFrameTooLarge)
+    {
+        return Err(725);
+    }
+    // Invalid close codes!
+    for bad_code in [0u16, 999, 1004, 1005, 1006, 1015, 2999, 5000] {
+        if WsCloseCode::is_valid_wire_code(bad_code) {
+            return Err(726);
+        }
+    }
+    if !WsCloseCode::is_valid_wire_code(1000) || !WsCloseCode::is_valid_wire_code(4000) {
+        return Err(727);
+    }
+
+    // 6. Seeded fuzzing of `decode_ws_frame_header`.
+    let iters = if cfg!(miri) { 32 } else { 512 };
+    let mut fbuf = [0u8; 64];
+    for _ in 0..iters {
+        let l = (rng.next_u32() as usize) % fbuf.len();
+        rng.fill_bytes(&mut fbuf[..l]);
+        let _ = decode_ws_frame_header(&fbuf[..l], WsRole::Client, WsLimits::STANDARD);
+        let _ = decode_ws_frame_header(&fbuf[..l], WsRole::Server, WsLimits::STANDARD);
+    }
+    Ok(())
+}
+
+#[cfg(not(miri))]
+#[allow(clippy::too_many_lines, clippy::large_stack_arrays)]
+fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
+    use core::cell::Cell;
+    use rcore_crypto::mldsa::MlDsa65SigningKey;
+    use rcore_dns::{ArenaDnsExt, DnsIo, PreopenedTcpPool, ResolverConfig, StaticDnsZone};
+    use rcore_http::{
+        ConnPool, ConnPoolConfig, HttpTransport, Origin, WsCloseCode, WsLimits, WsMessageKind,
+        WsOpcode, WsStream, https_request,
+    };
+    use rcore_net::{DnsName, IpAddr, Ipv4Addr, ResolvConfig};
+    use rcore_rand::{Rng, Seed};
+    use rcore_sim::{SimConfig, SimEngine, SwarmProfile};
+    use rcore_sys::ShardId;
+    use rcore_time::{Clock, Duration, Instant, UnixTimestamp};
+    use rcore_tls::{
+        ArenaTlsExt, CertBuilderParams, ClientConfig as TlsClientConfig,
+        ServerConfig as TlsServerConfig, ServerName, TlsIdentity, TlsSigningKey, TlsStream,
+        TrustStore, build_cert_der,
+    };
+
+    const NOW_S: i64 = 1_760_000_000;
+
+    struct SimClock<'c> {
+        mono_ns: &'c Cell<u64>,
+    }
+    impl Clock for SimClock<'_> {
+        fn now(&self) -> Instant {
+            Instant::from_nanos(self.mono_ns.get())
+        }
+        fn unix_now(&self) -> UnixTimestamp {
+            UnixTimestamp::from_secs(NOW_S)
+        }
+    }
+
+    fn run_once(seed: u64) -> Result<u64, i32> {
+        let mut mem = rcore_sim::map_sim_memory(16 * 1024 * 1024).map_err(|_| 750)?;
+        let mut arena = mem.arena();
+
+        // 3 nodes: Node 0 = DNS Server, Node 1 = PQ HTTPS (h2 + h1) & wss:// Server, Node 2 = Client!
+        let mut sim_cfg = SimConfig::new(Seed::from_u64(seed), 3, 1);
+        sim_cfg.profile = SwarmProfile::healthy();
+        sim_cfg.profile.tcp_split_ppm = 850_000;
+        sim_cfg.profile.net_short_write_ppm = 500_000;
+        sim_cfg.io_bufs_per_shard = 32;
+        sim_cfg.net.max_sockets = 64;
+        sim_cfg.net.packet_pool_cap = 256;
+
+        let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 751)?;
+        let (dns_udp, dns_addr) = sim.bind_udp_socket(0, 53).map_err(|_| 752)?;
+        let (https_ln, https_addr) = sim.bind_tcp_listener(1, 8443).map_err(|_| 753)?;
+        let (wss_ln, wss_addr) = sim.bind_tcp_listener(1, 8444).map_err(|_| 754)?;
+        let (cli_udp, _) = sim.bind_udp_socket(2, 0).map_err(|_| 755)?;
+        let wss_sock = sim.open_tcp_socket(2).map_err(|_| 756)?;
+
+        let tcp_pool: &PreopenedTcpPool<16> =
+            arena.alloc_val(PreopenedTcpPool::new()).map_err(|_| 757)?;
+        for _ in 0..16 {
+            if let Ok(s) = sim.open_tcp_socket(2) {
+                let _ = tcp_pool.push(s);
+            }
+        }
+
+        // Mint PQ ML-DSA-65 Root CA -> Leaf cert for `api.rcore.internal`!
+        let mut krng = Rng::from_seed(Seed::from_u64(seed ^ 0xA11CE));
+        let root_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut krng).0);
+        let leaf_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut krng).0);
+        let mut root_raw = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut root_bb = ByteBuf::from_uninit_slice(&mut root_raw);
+        let rlen = build_cert_der(
+            &CertBuilderParams {
+                serial: 1,
+                subject_cn: "m6-root",
+                issuer_cn: "m6-root",
+                not_before: UnixTimestamp::from_secs(NOW_S - 3600),
+                not_after: UnixTimestamp::from_secs(NOW_S + 86_400),
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &root_k,
+            &root_k,
+            &mut krng,
+            &mut root_bb,
+        )
+        .map_err(|_| 758)?;
+        let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
+        let llen = build_cert_der(
+            &CertBuilderParams {
+                serial: 2,
+                subject_cn: "api.rcore.internal",
+                issuer_cn: "m6-root",
+                not_before: UnixTimestamp::from_secs(NOW_S - 3600),
+                not_after: UnixTimestamp::from_secs(NOW_S + 86_400),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["api.rcore.internal"],
+                san_ips: &[https_addr.ip()],
+            },
+            &leaf_k,
+            &root_k,
+            &mut krng,
+            &mut leaf_bb,
+        )
+        .map_err(|_| 759)?;
+
+        let root_slice = arena.alloc_copied(rlen, 0u8).map_err(|_| 760)?;
+        root_slice.copy_from_slice(&root_bb.as_bytes()[..rlen]);
+        let leaf_slice = arena.alloc_copied(llen, 0u8).map_err(|_| 761)?;
+        leaf_slice.copy_from_slice(&leaf_bb.as_bytes()[..llen]);
+        let leaf_k_ref: &_ = arena.alloc_val(leaf_k).map_err(|_| 762)?;
+        let srv_id: &_ = arena
+            .alloc_val(TlsIdentity::new(&[leaf_slice], leaf_k_ref).map_err(|_| 763)?)
+            .map_err(|_| 764)?;
+        let tls_srv_h2: &_ = arena
+            .alloc_val(TlsServerConfig::new(srv_id).with_alpn(&["h2", "http/1.1"]))
+            .map_err(|_| 765)?;
+        let tls_srv_ws: &_ = arena
+            .alloc_val(TlsServerConfig::new(srv_id).with_alpn(&["http/1.1"]))
+            .map_err(|_| 766)?;
+
+        let mut trust_val = TrustStore::new();
+        trust_val.add_der(root_slice).map_err(|_| 767)?;
+        let trust: &_ = arena.alloc_val(trust_val).map_err(|_| 768)?;
+        let tls_cli_h2: &_ = arena
+            .alloc_val(TlsClientConfig::new(trust).with_alpn(&["h2", "http/1.1"]))
+            .map_err(|_| 769)?;
+        let tls_cli_ws: &_ = arena
+            .alloc_val(TlsClientConfig::new(trust).with_alpn(&["http/1.1"]))
+            .map_err(|_| 770)?;
+
+        // Node 0: Static DNS zone resolving `api.rcore.internal` -> Node 1 IP!
+        let mut zone = StaticDnsZone::<8>::new();
+        let IpAddr::V4(node1_v4) = https_addr.ip() else {
+            return Err(771);
+        };
+        zone.add_a(
+            DnsName::parse("api.rcore.internal").map_err(|_| 772)?,
+            300,
+            node1_v4,
+        )
+        .map_err(|_| 773)?;
+        let zone_ref: &_ = arena.alloc_val(zone).map_err(|_| 774)?;
+
+        let done_flag: &_ = arena.alloc_val(Cell::new(false)).map_err(|_| 775)?;
+        let ok_flag: &_ = arena.alloc_val(Cell::new(false)).map_err(|_| 776)?;
+        let srv_mono_ns: &_ = arena.alloc_val(Cell::new(1_000_000u64)).map_err(|_| 777)?;
+        let cli_mono_ns: &_ = arena.alloc_val(Cell::new(1_000_000u64)).map_err(|_| 778)?;
+
+        // Node 0 task: DNS responder.
+        if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+            let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+                while !done_flag.get() {
+                    let dl = ctx0.deadline_in(Duration::from_millis_saturating(20));
+                    let _ = zone_ref
+                        .serve_udp_once(ctx0, &dns_udp, pool0, Some(dl))
+                        .await;
+                }
+                let _ = ctx0.close_raw(dns_udp.into_raw(), None).await;
+            });
+        }
+
+        // Node 1 tasks: PQ HTTPS (ALPN h2) server + PQ wss:// WebSocket echo server!
+        if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+            let srv_cfg = ServerConfig {
+                idle_keepalive_timeout: Duration::from_secs_saturating(2),
+                ..ServerConfig::default()
+            };
+            let http_srv_val =
+                HttpServer::new_tls_in(&mut arena, pool1, srv_cfg, 4, 4).map_err(|_| 779)?;
+            let http_srv: &_ = arena.alloc_val(http_srv_val).map_err(|_| 780)?;
+            let wss_srv_tls = arena.carve_tls_conn().map_err(|_| 781)?;
+            let srv_clock: &_ = arena
+                .alloc_val(SimClock {
+                    mono_ns: srv_mono_ns,
+                })
+                .map_err(|_| 782)?;
+
+            let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+                // Accept up to 3 HTTPS connections (initial pooled, post-TTL re-dial, post-close stale re-dial).
+                for idx in 0..3u64 {
+                    let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
+                    let Ok(conn) = ctx1.accept(&https_ln, Some(dl)).await else {
+                        break;
+                    };
+                    srv_mono_ns.set(ctx1.now().as_nanos());
+                    let mut srng = Rng::from_seed(Seed::from_u64(seed ^ 0x5E77 ^ idx));
+                    let mut handler = |req: &Request<'_>, resp: &mut ResponseBuilder<'_>| {
+                        if req.path == "/hello" {
+                            resp.set_status(StatusCode::OK);
+                            let _ = resp.write_body(b"hello-pq-h2");
+                        } else {
+                            resp.set_status(StatusCode::NOT_FOUND);
+                        }
+                    };
+                    let fut = http_srv.serve_tls_connection(
+                        ctx1,
+                        conn,
+                        tls_srv_h2,
+                        srv_clock,
+                        &mut srng,
+                        &mut handler,
+                    );
+                    if size_of_val(&fut) > 2048 {
+                        return;
+                    }
+                    let _ = fut.await;
+                }
+                let _ = ctx1.close_raw(https_ln.into_raw(), None).await;
+            });
+
+            let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+                let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
+                if let Ok(conn) = ctx1.accept(&wss_ln, Some(dl)).await {
+                    let mut srng = Rng::from_seed(Seed::from_u64(seed ^ 0x7755));
+                    if let Ok(tls) = TlsStream::accept(
+                        ctx1,
+                        pool1,
+                        conn,
+                        wss_srv_tls,
+                        tls_srv_ws,
+                        UnixTimestamp::from_secs(NOW_S),
+                        &mut srng,
+                        Some(dl),
+                    )
+                    .await
+                        && let Ok((path, mut ws)) = http_srv
+                            .accept_websocket(
+                                ctx1,
+                                HttpTransport::Tls(tls),
+                                Some("echo"),
+                                WsLimits::STANDARD,
+                            )
+                            .await
+                        && path.as_str() == "/ws"
+                    {
+                        let mut mraw = [MaybeUninit::<u8>::uninit(); 1024];
+                        let mut mbuf = ByteBuf::from_uninit_slice(&mut mraw);
+                        loop {
+                            mbuf.clear();
+                            match ws
+                                .recv_message(ctx1, pool1, &mut mbuf, &mut srng, Some(dl))
+                                .await
+                            {
+                                Ok((WsMessageKind::Text, n)) => {
+                                    if let Ok(s) = core::str::from_utf8(&mbuf.as_bytes()[..n]) {
+                                        let _ =
+                                            ws.send_text(ctx1, pool1, s, &mut srng, Some(dl)).await;
+                                    }
+                                }
+                                Ok((WsMessageKind::Binary, n)) => {
+                                    let _ = ws
+                                        .send_binary(
+                                            ctx1,
+                                            pool1,
+                                            &mbuf.as_bytes()[..n],
+                                            &mut srng,
+                                            Some(dl),
+                                        )
+                                        .await;
+                                }
+                                Ok((WsMessageKind::Close(_), _)) | Err(_) => break,
+                                Ok((WsMessageKind::Ping | WsMessageKind::Pong, _)) => {}
+                            }
+                        }
+                        ws.close(ctx1, pool1, Some(dl)).await;
+                    }
+                }
+                let _ = ctx1.close_raw(wss_ln.into_raw(), None).await;
+            });
+        }
+
+        // Node 2 task: Client using `DnsResolver` + `ConnPool` (HTTPS ALPN h2) + `WsStream` (`wss://`)!
+        if let Some((ctx2, pool2)) = sim.shard_handles(2, ShardId::ZERO) {
+            let mut resolv = ResolvConfig::new();
+            let _ = resolv.nameservers.try_push(dns_addr);
+            let mut dcfg = ResolverConfig::from_resolv(resolv);
+            dcfg.per_attempt_timeout = Duration::from_millis_saturating(200);
+            let mut drng = Rng::from_seed(Seed::from_u64(seed ^ 0xD15));
+            let resolver_val = arena
+                .carve_dns_resolver(dcfg, b"", 8, &mut drng)
+                .map_err(|_| 783)?;
+            let resolver: &mut rcore_dns::DnsResolver<'_> =
+                arena.alloc_val(resolver_val).map_err(|_| 784)?;
+            let pcfg = ConnPoolConfig {
+                max_idle_conns: 4,
+                idle_ttl: Duration::from_millis_saturating(200),
+                ..ConnPoolConfig::default()
+            };
+            let conn_pool_val = ConnPool::new_in(&mut arena, pcfg).map_err(|_| 785)?;
+            let conn_pool: &mut ConnPool<'_> = arena.alloc_val(conn_pool_val).map_err(|_| 786)?;
+            let wss_cli_tls = arena.carve_tls_conn().map_err(|_| 787)?;
+            let cli_clock: &_ = arena
+                .alloc_val(SimClock {
+                    mono_ns: cli_mono_ns,
+                })
+                .map_err(|_| 788)?;
+
+            let pool_ok: &_ = arena.alloc_val(Cell::new(false)).map_err(|_| 789)?;
+            let wss_ok: &_ = arena.alloc_val(Cell::new(false)).map_err(|_| 789)?;
+            let body_backing = arena.alloc_uninit::<u8>(256).map_err(|_| 789)?;
+            let w_backing = arena.alloc_uninit::<u8>(512).map_err(|_| 789)?;
+
+            let _ = sim.spawn_on(2, ShardId::ZERO, async move {
+                let mut crng = Rng::from_seed(Seed::from_u64(seed ^ 0xC11E));
+                let dns_io = DnsIo {
+                    ctx: ctx2,
+                    udp: &cli_udp,
+                    tcp_factory: tcp_pool,
+                    pool: pool2,
+                    clock: cli_clock,
+                };
+                let origin = Origin::https("api.rcore.internal", 8443);
+                let req = ClientRequest::get("/hello").host("api.rcore.internal");
+                // 1. First HTTPS request + 2 pooled hits + post-TTL re-dial (single loop keeps future tiny!).
+                let mut body = ByteBuf::from_uninit_slice(body_backing);
+                for step in 0..4u8 {
+                    if step == 3 {
+                        let st1 = conn_pool.stats();
+                        if st1.hits != 2 || st1.misses != 1 || st1.tls_handshakes != 1 {
+                            done_flag.set(true);
+                            return;
+                        }
+                        let _ = ctx2.sleep(Duration::from_millis_saturating(250)).await;
+                    }
+                    cli_mono_ns.set(ctx2.now().as_nanos());
+                    body.clear();
+                    let Ok(resp) = conn_pool
+                        .send(
+                            ctx2,
+                            pool2,
+                            tcp_pool,
+                            Some((resolver, &dns_io)),
+                            Some(tls_cli_h2),
+                            cli_clock,
+                            &mut crng,
+                            origin,
+                            &req,
+                            &mut body,
+                        )
+                        .await
+                    else {
+                        done_flag.set(true);
+                        return;
+                    };
+                    if resp.status != StatusCode::OK
+                        || resp.version != Version::Http2
+                        || body.as_bytes() != b"hello-pq-h2"
+                    {
+                        done_flag.set(true);
+                        return;
+                    }
+                }
+                let st2 = conn_pool.stats();
+                if st2.evictions != 1 || st2.misses != 2 || st2.tls_handshakes != 2 {
+                    done_flag.set(true);
+                    return;
+                }
+                conn_pool.close_all_idle(ctx2, pool2).await;
+                let _ = ctx2.close_raw(cli_udp.into_raw(), None).await;
+                pool_ok.set(true);
+                if wss_ok.get() {
+                    ok_flag.set(true);
+                    done_flag.set(true);
+                }
+            });
+
+            // Separate task for PQ-first `wss://` WebSocket client <-> server!
+            let _ = sim.spawn_on(2, ShardId::ZERO, async move {
+                let mut crng = Rng::from_seed(Seed::from_u64(seed ^ 0x7756));
+                let dl = ctx2.deadline_in(Duration::from_secs_saturating(3));
+                if ctx2.connect(&wss_sock, wss_addr, Some(dl)).await.is_err() {
+                    done_flag.set(true);
+                    return;
+                }
+                let sni = ServerName::parse("api.rcore.internal").unwrap();
+                let Ok(tls) = TlsStream::connect(
+                    ctx2,
+                    pool2,
+                    wss_sock,
+                    wss_cli_tls,
+                    tls_cli_ws,
+                    &sni,
+                    UnixTimestamp::from_secs(NOW_S),
+                    &mut crng,
+                    Some(dl),
+                )
+                .await
+                else {
+                    done_flag.set(true);
+                    return;
+                };
+                let Ok(mut ws) = WsStream::connect_tls(
+                    ctx2,
+                    pool2,
+                    tls,
+                    "api.rcore.internal",
+                    "/ws",
+                    Some("echo"),
+                    WsLimits::STANDARD,
+                    &mut crng,
+                    Some(dl),
+                )
+                .await
+                else {
+                    done_flag.set(true);
+                    return;
+                };
+
+                // Fragmented UTF-8 text (splitting multi-byte emoji across frames!) + interleaved Ping!
+                let full_utf8 = "PQ-WSS-hello-\u{1F680}-world";
+                let bytes = full_utf8.as_bytes();
+                let _ = ws
+                    .send_frame(
+                        ctx2,
+                        pool2,
+                        false,
+                        WsOpcode::Text,
+                        &bytes[..15],
+                        &mut crng,
+                        Some(dl),
+                    )
+                    .await;
+                let _ = ws
+                    .send_ping(ctx2, pool2, b"keepalive", &mut crng, Some(dl))
+                    .await;
+                let _ = ws
+                    .send_frame(
+                        ctx2,
+                        pool2,
+                        true,
+                        WsOpcode::Continuation,
+                        &bytes[15..],
+                        &mut crng,
+                        Some(dl),
+                    )
+                    .await;
+
+                let mut wbuf = ByteBuf::from_uninit_slice(w_backing);
+                let mut got_pong = false;
+                let mut got_text = false;
+                for _ in 0..4 {
+                    wbuf.clear();
+                    match ws
+                        .recv_message(ctx2, pool2, &mut wbuf, &mut crng, Some(dl))
+                        .await
+                    {
+                        Ok((WsMessageKind::Pong, _)) => got_pong = true,
+                        Ok((WsMessageKind::Text, n)) if &wbuf.as_bytes()[..n] == bytes => {
+                            got_text = true;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = ws
+                    .send_close(ctx2, pool2, WsCloseCode::Normal, "bye", &mut crng, Some(dl))
+                    .await;
+                ws.close(ctx2, pool2, Some(dl)).await;
+
+                if got_pong && got_text {
+                    wss_ok.set(true);
+                    if pool_ok.get() {
+                        ok_flag.set(true);
+                        done_flag.set(true);
+                    }
+                } else {
+                    done_flag.set(true);
+                }
+                let _ = https_request;
+                let _ = Ipv4Addr::LOCALHOST;
+            });
+        }
+
+        let _ = sim.run_until(3_000_000_000, 400_000);
+        if !ok_flag.get() {
+            return Err(790);
+        }
+        Ok(sim.digest())
+    }
+
+    let d1 = run_once(0x0603_2026)?;
+    let d2 = run_once(0x0603_2026)?;
+    if d1 != d2 {
+        return Err(799);
+    }
+    Ok(())
+}
+
+/// Deterministic test covering:
+/// 1. HTTPS `http/1.1` ALPN + rejection of `h2c` prior-knowledge over TLS.
+/// 2. `ConnPool` stale idle connection detection & automatic idempotent retry (`stale_drops == 1`).
+/// 3. Plain `ws://` client/server WebSocket handshake & binary echo.
+#[cfg(not(miri))]
+#[allow(clippy::too_many_lines)]
+fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
+    use rcore_crypto::Ed25519SigningKey;
+    use rcore_dns::PreopenedTcpPool;
+    use rcore_http::{
+        ClientError, ConnPool, ConnPoolConfig, HttpTransport, Origin, WsCloseCode, WsLimits,
+        WsMessageKind, WsStream,
+    };
+    use rcore_time::{Clock, Instant};
+    use rcore_tls::{
+        ArenaTlsExt, CertBuilderParams, ClientConfig as TlsClientConfig,
+        ServerConfig as TlsServerConfig, ServerName, TlsIdentity, TlsSigningKey, TlsStream,
+        TrustStore, build_cert_der,
+    };
+
+    const NOW_S: i64 = 1_750_000_000;
+    struct SimClock<'a> {
+        mono_ns: &'a Cell<u64>,
+    }
+    impl Clock for SimClock<'_> {
+        fn now(&self) -> Instant {
+            Instant::from_nanos(self.mono_ns.get())
+        }
+        fn unix_now(&self) -> UnixTimestamp {
+            UnixTimestamp::from_secs(NOW_S)
+        }
+    }
+
+    let mut mem = rcore_sim::map_sim_memory(8 * 1024 * 1024).map_err(|_| 800)?;
+    let mut arena = mem.arena();
+
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x0603_57A1), 2, 1);
+    sim_cfg.profile = rcore_sim::SwarmProfile::healthy();
+    sim_cfg.io_bufs_per_shard = 32;
+    sim_cfg.net.max_sockets = 64;
+    sim_cfg.net.packet_pool_cap = 128;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 813)?;
+
+    let (h1_tls_ln, h1_tls_addr) = sim.bind_tcp_listener(0, 8443).map_err(|_| 815)?;
+    let (stale_ln, stale_addr) = sim.bind_tcp_listener(0, 8081).map_err(|_| 816)?;
+    let (ws_ln, ws_addr) = sim.bind_tcp_listener(0, 8082).map_err(|_| 817)?;
+
+    let h2c_cli_sock = sim.open_tcp_socket(1).map_err(|_| 818)?;
+    let ws_cli_sock = sim.open_tcp_socket(1).map_err(|_| 819)?;
+    let tcp_pool: &PreopenedTcpPool<8> =
+        arena.alloc_val(PreopenedTcpPool::new()).map_err(|_| 820)?;
+    for _ in 0..6 {
+        let s = sim.open_tcp_socket(1).map_err(|_| 821)?;
+        let _ = tcp_pool.push(s);
+    }
+
+    // Mint Ed25519 Root CA -> Leaf cert for `h1.rcore.local`.
+    let mut krng = Rng::from_seed(Seed::from_u64(0xCAFE_1111));
+    let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+    let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+    let mut root_raw = [MaybeUninit::<u8>::uninit(); 2048];
+    let mut root_bb = ByteBuf::from_uninit_slice(&mut root_raw);
+    let rlen = build_cert_der(
+        &CertBuilderParams {
+            serial: 1,
+            subject_cn: "rcore-h1-ca",
+            issuer_cn: "rcore-h1-ca",
+            not_before: UnixTimestamp::from_secs(NOW_S - 3600),
+            not_after: UnixTimestamp::from_secs(NOW_S + 86_400),
+            is_ca: true,
+            path_len: Some(0),
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &root_k,
+        &root_k,
+        &mut krng,
+        &mut root_bb,
+    )
+    .map_err(|_| 802)?;
+    let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
+    let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
+    let llen = build_cert_der(
+        &CertBuilderParams {
+            serial: 2,
+            subject_cn: "h1.rcore.local",
+            issuer_cn: "rcore-h1-ca",
+            not_before: UnixTimestamp::from_secs(NOW_S - 3600),
+            not_after: UnixTimestamp::from_secs(NOW_S + 86_400),
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["h1.rcore.local"],
+            san_ips: &[h1_tls_addr.ip()],
+        },
+        &leaf_k,
+        &root_k,
+        &mut krng,
+        &mut leaf_bb,
+    )
+    .map_err(|_| 805)?;
+    let root_der = arena.alloc_copied(rlen, 0u8).map_err(|_| 803)?;
+    root_der.copy_from_slice(&root_bb.as_bytes()[..rlen]);
+    let leaf_der = arena.alloc_copied(llen, 0u8).map_err(|_| 806)?;
+    leaf_der.copy_from_slice(&leaf_bb.as_bytes()[..llen]);
+    let leaf_k_ref: &_ = arena.alloc_val(leaf_k).map_err(|_| 807)?;
+    let srv_id: &_ = arena
+        .alloc_val(TlsIdentity::new(&[leaf_der], leaf_k_ref).map_err(|_| 808)?)
+        .map_err(|_| 809)?;
+    let tls_srv_cfg: &_ = arena
+        .alloc_val(TlsServerConfig::new(srv_id).with_alpn(&["http/1.1"]))
+        .map_err(|_| 811)?;
+    let mut trust_val = TrustStore::new();
+    trust_val.add_der(root_der).map_err(|_| 807)?;
+    let trust: &_ = arena.alloc_val(trust_val).map_err(|_| 808)?;
+    let tls_cli_cfg: &_ = arena
+        .alloc_val(TlsClientConfig::new(trust).with_alpn(&["http/1.1"]))
+        .map_err(|_| 812)?;
+
+    let ok_a: &_ = arena.alloc_val(Cell::new(false)).map_err(|_| 822)?;
+    let b_err: &_ = arena.alloc_val(Cell::new(0i32)).map_err(|_| 822)?;
+    let ok_c: &_ = arena.alloc_val(Cell::new(false)).map_err(|_| 822)?;
+    let mono_ns: &_ = arena.alloc_val(Cell::new(0u64)).map_err(|_| 823)?;
+
+    // Node 0: PQ HTTPS HTTP/1.1 server + stale-close server + plain `ws://` echo server.
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+        let srv_val = HttpServer::new_tls_in(&mut arena, pool0, ServerConfig::STANDARD, 4, 4)
+            .map_err(|_| 825)?;
+        let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 826)?;
+        let srv_clock: &_ = arena.alloc_val(SimClock { mono_ns }).map_err(|_| 826)?;
+
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            let mut srng = Rng::from_seed(Seed::from_u64(0x1001));
+            for _ in 0..2 {
+                if let Ok(conn) = ctx0.accept(&h1_tls_ln, None).await {
+                    let _ = srv
+                        .serve_tls_connection(
+                            ctx0,
+                            conn,
+                            tls_srv_cfg,
+                            srv_clock,
+                            &mut srng,
+                            &mut |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+                                if req.path == "/ping" {
+                                    res.set_status(StatusCode::OK);
+                                    let _ = res.write_body(b"pong-h1-tls");
+                                } else {
+                                    res.empty(StatusCode::NOT_FOUND);
+                                }
+                            },
+                        )
+                        .await;
+                }
+            }
+            let _ = ctx0.close_raw(h1_tls_ln.into_raw(), None).await;
+        });
+
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            let resp =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nretry";
+            for _ in 0..2u8 {
+                if let Ok(conn) = ctx0.accept(&stale_ln, None).await {
+                    if let Some(buf) = pool0.acquire_one() {
+                        let (_, b) = ctx0.recv_some(&conn, buf, None).await;
+                        drop(b);
+                    }
+                    if let Some(mut tx) = pool0.acquire_one() {
+                        let _ = tx.put_slice(resp);
+                        let (_, b) = ctx0.send_all(&conn, tx, None).await;
+                        drop(b);
+                    }
+                    // Let client read the 200 keep-alive response before closing the socket:
+                    // on idx 0 this makes the parked idle pool slot stale; on idx 1 this lets
+                    // the retried request cleanly receive the response before teardown.
+                    let _ = ctx0.sleep(Duration::from_millis_saturating(5)).await;
+                    let _ = ctx0
+                        .shutdown(&conn, rcore_io::ShutdownHow::Write, None)
+                        .await;
+                    let _ = ctx0.close_raw(conn.into_raw(), None).await;
+                }
+            }
+            let _ = ctx0.close_raw(stale_ln.into_raw(), None).await;
+        });
+
+        let ws_srv_buf = arena.alloc_uninit::<u8>(256).map_err(|_| 827)?;
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            let mut srng = Rng::from_seed(Seed::from_u64(0x1002));
+            let dl = ctx0.deadline_in(Duration::from_secs_saturating(2));
+            if let Ok(conn) = ctx0.accept(&ws_ln, Some(dl)).await
+                && let Ok((_path, mut ws)) = srv
+                    .accept_websocket(ctx0, HttpTransport::Plain(conn), None, WsLimits::STANDARD)
+                    .await
+            {
+                let mut wb = ByteBuf::from_uninit_slice(ws_srv_buf);
+                if let Ok((WsMessageKind::Binary, n)) = ws
+                    .recv_message(ctx0, pool0, &mut wb, &mut srng, Some(dl))
+                    .await
+                {
+                    let _ = ws
+                        .send_binary(ctx0, pool0, &wb.as_bytes()[..n], &mut srng, Some(dl))
+                        .await;
+                }
+                ws.close(ctx0, pool0, Some(dl)).await;
+            }
+            let _ = ctx0.close_raw(ws_ln.into_raw(), None).await;
+        });
+    }
+
+    // Node 1: Client tasks verifying (A) HTTPS HTTP/1.1 + h2c-over-TLS rejection,
+    // (B) ConnPool stale retry, and (C) plain `ws://` binary echo.
+    if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+        let cp_val = ConnPool::new_in(&mut arena, ConnPoolConfig::default()).map_err(|_| 828)?;
+        let conn_pool: &mut ConnPool<'_> = arena.alloc_val(cp_val).map_err(|_| 829)?;
+        let cli_clock: &_ = arena.alloc_val(SimClock { mono_ns }).map_err(|_| 830)?;
+        let h2c_tls = arena.carve_tls_conn().map_err(|_| 831)?;
+        let h2c_tls2 = arena.carve_tls_conn().map_err(|_| 831)?;
+        let body_a = arena.alloc_uninit::<u8>(256).map_err(|_| 832)?;
+        let body_b = arena.alloc_uninit::<u8>(256).map_err(|_| 832)?;
+        let ws_cli_buf = arena.alloc_uninit::<u8>(256).map_err(|_| 833)?;
+        let stale_ip = stale_addr.ip();
+
+        // Task A: HTTPS HTTP/1.1 + h2c-over-TLS rejection.
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x2001));
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(2));
+            let mut body = ByteBuf::from_uninit_slice(body_a);
+            if ctx1
+                .connect(&h2c_cli_sock, h1_tls_addr, Some(dl))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let sni = ServerName::parse("h1.rcore.local").unwrap();
+            let Ok(mut tls) = TlsStream::connect(
+                ctx1,
+                pool1,
+                h2c_cli_sock,
+                h2c_tls,
+                tls_cli_cfg,
+                &sni,
+                UnixTimestamp::from_secs(NOW_S),
+                &mut crng,
+                Some(dl),
+            )
+            .await
+            else {
+                return;
+            };
+            let req = ClientRequest::get("/ping").host("h1.rcore.local");
+            let Ok(r1) = rcore_http::https1_request(ctx1, &mut tls, pool1, &req, &mut body).await
+            else {
+                return;
+            };
+            if r1.status != StatusCode::OK
+                || r1.version != Version::Http11
+                || body.as_bytes() != b"pong-h1-tls"
+            {
+                return;
+            }
+            let _ = tls.shutdown(ctx1, pool1, Some(dl)).await;
+            let (tcp_done, _) = tls.into_inner();
+            let _ = ctx1.close_raw(tcp_done.into_raw(), None).await;
+
+            // Attempt `h2c` prior-knowledge preface over TLS ALPN `http/1.1` -> MUST be rejected (400)!
+            let Ok(h2c_sock2) = rcore_dns::DnsSocketFactory::open_tcp(tcp_pool, false) else {
+                return;
+            };
+            if ctx1
+                .connect(&h2c_sock2, h1_tls_addr, Some(dl))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Ok(mut tls2) = TlsStream::connect(
+                ctx1,
+                pool1,
+                h2c_sock2,
+                h2c_tls2,
+                tls_cli_cfg,
+                &sni,
+                UnixTimestamp::from_secs(NOW_S),
+                &mut crng,
+                Some(dl),
+            )
+            .await
+            else {
+                return;
+            };
+            let _ = tls2
+                .write_all(ctx1, pool1, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", Some(dl))
+                .await;
+            let mut rx_b = [0u8; 64];
+            let n = tls2
+                .read_some(ctx1, pool1, &mut rx_b, Some(dl))
+                .await
+                .unwrap_or(0);
+            let (tcp_done2, _) = tls2.into_inner();
+            let _ = ctx1.close_raw(tcp_done2.into_raw(), None).await;
+            if n > 0 && rx_b[..n].starts_with(b"HTTP/1.1 400") {
+                ok_a.set(true);
+            }
+        });
+
+        // Task B: `ConnPool` stale-connection retry on idempotent `GET`.
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x2002));
+            let mut body = ByteBuf::from_uninit_slice(body_b);
+            let mut host_s = rcore_bytes::InlineStr::<32>::new();
+            let _ = core::fmt::Write::write_fmt(&mut host_s, format_args!("{stale_ip}"));
+            let stale_origin = Origin::http(host_s.as_str(), 8081);
+            let stale_req = ClientRequest::get("/stale").host(host_s.as_str());
+            for step in 0..2u8 {
+                if step == 1 {
+                    let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
+                }
+                mono_ns.set(ctx1.now().as_nanos());
+                body.clear();
+                let sr = match conn_pool
+                    .send(
+                        ctx1,
+                        pool1,
+                        tcp_pool,
+                        None::<(
+                            &mut rcore_dns::DnsResolver<'_>,
+                            &rcore_dns::DnsIo<'_, '_, SimClock<'_>, PreopenedTcpPool<8>>,
+                        )>,
+                        None,
+                        cli_clock,
+                        &mut crng,
+                        stale_origin,
+                        &stale_req,
+                        &mut body,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let code = match e {
+                            ClientError::Io(en) => 1000 + i32::from(en.as_raw()),
+                            ClientError::UnexpectedEof => 1200,
+                            ClientError::PoolExhausted => 1201,
+                            _ => 1299,
+                        };
+                        b_err.set(i32::from(step) * 10000 + code);
+                        return;
+                    }
+                };
+                if sr.status != StatusCode::OK || body.as_bytes() != b"retry" {
+                    b_err.set(i32::from(step) * 10000 + 2000);
+                    return;
+                }
+            }
+            let st = conn_pool.stats();
+            conn_pool.close_all_idle(ctx1, pool1).await;
+            if st.stale_drops == 1 {
+                b_err.set(1);
+            } else {
+                b_err.set(3000 + i32::try_from(st.stale_drops).unwrap_or(99));
+            }
+        });
+
+        // Task C: Plain `ws://` client <-> server binary echo.
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x2003));
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(2));
+            if ctx1.connect(&ws_cli_sock, ws_addr, Some(dl)).await.is_err() {
+                return;
+            }
+            let Ok(mut ws) = WsStream::connect_plain(
+                ctx1,
+                pool1,
+                ws_cli_sock,
+                "ws.rcore.local",
+                "/bin",
+                None,
+                WsLimits::STANDARD,
+                &mut crng,
+                Some(dl),
+            )
+            .await
+            else {
+                return;
+            };
+            let payload = [0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99];
+            let _ = ws
+                .send_binary(ctx1, pool1, &payload, &mut crng, Some(dl))
+                .await;
+            let mut wb = ByteBuf::from_uninit_slice(ws_cli_buf);
+            let got_bin = matches!(
+                ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl)).await,
+                Ok((WsMessageKind::Binary, 6)) if wb.as_bytes() == payload
+            );
+            let _ = ws
+                .send_close(ctx1, pool1, WsCloseCode::Normal, "", &mut crng, Some(dl))
+                .await;
+            ws.close(ctx1, pool1, Some(dl)).await;
+            if got_bin {
+                ok_c.set(true);
+            }
+        });
+    }
+
+    let _ = sim.run_until(3_000_000_000, 400_000);
+    if !ok_a.get() {
+        return Err(841);
+    }
+    if b_err.get() != 1 {
+        return Err(b_err.get());
+    }
+    if !ok_c.get() {
+        return Err(843);
+    }
+    Ok(())
+}
+
+/// Real Linux `io_uring` E2E test: PQ-first `X25519MLKEM768` HTTPS (ALPN `h2`) via `HttpServer::new_tls_in`
+/// and `ConnPool` over loopback `127.0.0.1`.
+#[cfg(not(miri))]
+#[allow(clippy::too_many_lines)]
+fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
+    use rcore_crypto::Ed25519SigningKey;
+    use rcore_dns::OsSocketFactory;
+    use rcore_http::{ConnPool, ConnPoolConfig, Origin};
+    use rcore_net::IpAddr;
+    use rcore_time::{Clock, Instant};
+    use rcore_tls::{
+        CertBuilderParams, ClientConfig as TlsClientConfig, ServerConfig as TlsServerConfig,
+        TlsIdentity, TlsSigningKey, TrustStore, build_cert_der,
+    };
+
+    const NOW_S: i64 = 1_750_000_000;
+    struct FixedWallClock(OsClock);
+    impl Clock for FixedWallClock {
+        fn now(&self) -> Instant {
+            self.0.now()
+        }
+        fn unix_now(&self) -> UnixTimestamp {
+            UnixTimestamp::from_secs(NOW_S)
+        }
+    }
+
+    let os_clock = OsClock::from_args(*args);
+    let mut cfg = ShardedConfig::for_args(args, Seed::from_u64(0xE2E0_8443));
+    cfg.max_shards = Some(1);
+    cfg.shard_arena_bytes = 8 * 1024 * 1024;
+    cfg.io_pool = Some(IoPoolConfig::page_4k(64, 16 * 1024));
+    cfg.reactor.uring.sq_entries = 128;
+    cfg.reactor.shard.max_inflight_io = 128;
+    cfg.reactor.shard.max_tasks = 32;
+    cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(16, 16, 16);
+
+    let mut out_map = MemoryMap::new(64 * 1024, args).map_err(|_| 850)?;
+    let mut out_arena = out_map.arena();
+
+    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, os_clock, cfg, move |shard| {
+        let Some(io_pool) = shard.io_pool() else {
+            return Err(rcore_sys::Errno::ENOMEM);
+        };
+        let (listener, bound) = bind_tcp_listener(bind_addr, 32, true)?;
+        let local_port = bound.port();
+
+        let mut krng = Rng::from_seed(Seed::from_u64(0xE2E0_8443));
+        let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+        let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+        let mut root_raw = [MaybeUninit::<u8>::uninit(); 2048];
+        let mut root_bb = ByteBuf::from_uninit_slice(&mut root_raw);
+        let rlen = build_cert_der(
+            &CertBuilderParams {
+                serial: 1,
+                subject_cn: "rcore-e2e-ca",
+                issuer_cn: "rcore-e2e-ca",
+                not_before: UnixTimestamp::from_secs(NOW_S - 3600),
+                not_after: UnixTimestamp::from_secs(NOW_S + 86_400),
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &root_k,
+            &root_k,
+            &mut krng,
+            &mut root_bb,
+        )
+        .map_err(|_| rcore_sys::Errno::EIO)?;
+        let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
+        let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
+        let llen = build_cert_der(
+            &CertBuilderParams {
+                serial: 2,
+                subject_cn: "127.0.0.1",
+                issuer_cn: "rcore-e2e-ca",
+                not_before: UnixTimestamp::from_secs(NOW_S - 3600),
+                not_after: UnixTimestamp::from_secs(NOW_S + 86_400),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["localhost"],
+                san_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            },
+            &leaf_k,
+            &root_k,
+            &mut krng,
+            &mut leaf_bb,
+        )
+        .map_err(|_| rcore_sys::Errno::EIO)?;
+
+        let root_der = shard
+            .arena_mut()
+            .alloc_copied(rlen, 0u8)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        root_der.copy_from_slice(&root_bb.as_bytes()[..rlen]);
+        let leaf_der = shard
+            .arena_mut()
+            .alloc_copied(llen, 0u8)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        leaf_der.copy_from_slice(&leaf_bb.as_bytes()[..llen]);
+        let leaf_k_ref: &_ = shard
+            .arena_mut()
+            .alloc_val(leaf_k)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let srv_id: &_ = shard
+            .arena_mut()
+            .alloc_val(
+                TlsIdentity::new(&[leaf_der], leaf_k_ref).map_err(|_| rcore_sys::Errno::EIO)?,
+            )
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let tls_srv_cfg: &_ = shard
+            .arena_mut()
+            .alloc_val(TlsServerConfig::new(srv_id).with_alpn(&["h2", "http/1.1"]))
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let mut trust_val = TrustStore::new();
+        trust_val
+            .add_der(root_der)
+            .map_err(|_| rcore_sys::Errno::EIO)?;
+        let trust: &_ = shard
+            .arena_mut()
+            .alloc_val(trust_val)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let tls_cli_cfg: &_ = shard
+            .arena_mut()
+            .alloc_val(TlsClientConfig::new(trust).with_alpn(&["h2", "http/1.1"]))
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+
+        let srv_val =
+            HttpServer::new_tls_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 4, 4)
+                .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let srv: &_ = shard
+            .arena_mut()
+            .alloc_val(srv_val)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let cp_val = ConnPool::new_in(shard.arena_mut(), ConnPoolConfig::default())
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let conn_pool: &mut ConnPool<'_> = shard
+            .arena_mut()
+            .alloc_val(cp_val)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let clock_ref: &_ = shard
+            .arena_mut()
+            .alloc_val(FixedWallClock(os_clock))
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let body_backing = shard
+            .arena_mut()
+            .alloc_uninit::<u8>(256)
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+        let client_ok: &_ = shard
+            .arena_mut()
+            .alloc_val(Cell::new(false))
+            .map_err(|_| rcore_sys::Errno::ENOMEM)?;
+
+        let ctx = shard.reactor().ctx();
+
+        let _ = shard.spawn(async move {
+            let mut srng = Rng::from_seed(Seed::from_u64(0xE2E1));
+            let dl = ctx.deadline_in(Duration::from_secs_saturating(3));
+            if let Ok(conn) = ctx.accept(&listener, Some(dl)).await {
+                let _ = srv
+                    .serve_tls_connection(
+                        ctx,
+                        conn,
+                        tls_srv_cfg,
+                        clock_ref,
+                        &mut srng,
+                        &mut |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+                            if req.path == "/uring" {
+                                res.set_status(StatusCode::OK);
+                                let _ = res.write_body(b"pq-uring-h2");
+                            } else {
+                                res.empty(StatusCode::NOT_FOUND);
+                            }
+                        },
+                    )
+                    .await;
+            }
+            let _ = ctx.close_raw(listener.into_raw(), None).await;
+        });
+
+        let _ = shard.spawn(async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0xE2E2));
+            let mut body = ByteBuf::from_uninit_slice(body_backing);
+            let origin = Origin::https("127.0.0.1", local_port);
+            let req = ClientRequest::get("/uring").host("127.0.0.1");
+            let mut all_ok = true;
+            for _ in 0..2 {
+                body.clear();
+                match conn_pool
+                    .send(
+                        ctx,
+                        io_pool,
+                        &OsSocketFactory,
+                        None::<(
+                            &mut rcore_dns::DnsResolver<'_>,
+                            &rcore_dns::DnsIo<'_, '_, FixedWallClock, OsSocketFactory>,
+                        )>,
+                        Some(tls_cli_cfg),
+                        clock_ref,
+                        &mut crng,
+                        origin,
+                        &req,
+                        &mut body,
+                    )
+                    .await
+                {
+                    Ok(r)
+                        if r.status == StatusCode::OK
+                            && r.version == Version::Http2
+                            && body.as_bytes() == b"pq-uring-h2" => {}
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            let st = conn_pool.stats();
+            conn_pool.close_all_idle(ctx, io_pool).await;
+            if all_ok && st.hits == 1 && st.misses == 1 && st.tls_handshakes == 1 {
+                client_ok.set(true);
+            }
+        });
+
+        let _ = shard.run_until_done()?;
+        if !client_ok.get() || io_pool.in_use() != 0 {
+            return Err(rcore_sys::Errno::EIO);
+        }
+        Ok(1)
+    });
+
+    let allow_enosys = args.args().skip(1).any(|a| a == b"--allow-enosys");
+    match res {
+        Ok(_) => Ok(()),
+        Err(rcore_runtime::ShardedError::Reactor {
+            err: rcore_runtime::RuntimeError::UnsupportedKernel,
+            ..
+        }) if allow_enosys => Ok(()),
+        Err(_) => Err(876),
+    }
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_h1_invariants()?;
     test_hpack_and_h2_invariants()?;
     test_semantics_invariants()?;
+    test_ws_rfc6455_and_fuzz()?;
     {
         let mut backing = [MaybeUninit::uninit(); 64];
         let mut bb = ByteBuf::from_uninit_slice(&mut backing);
@@ -2018,7 +3361,13 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     #[cfg(not(miri))]
     test_dst_swarm_and_determinism(args)?;
     #[cfg(not(miri))]
+    test_m6_ws_https_and_connpool_dst()?;
+    #[cfg(not(miri))]
+    test_m6_https_h1_stale_retry_and_plain_ws_dst()?;
+    #[cfg(not(miri))]
     test_real_linux_uring_e2e(args)?;
+    #[cfg(not(miri))]
+    test_real_linux_uring_https_e2e(args)?;
     let _ = args;
     Ok(())
 }

@@ -5,6 +5,7 @@ use core::mem::MaybeUninit;
 
 use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_collections::InlineVec;
+use rcore_crypto::Digest as _;
 use rcore_crypto::asn1::{
     self, DerError, DerReader, oid, tag, write_der_bit_string, write_der_null, write_der_oid,
     write_der_positive_integer, write_der_tlv, write_spki_no_params,
@@ -16,7 +17,6 @@ use rcore_crypto::mldsa::{
 };
 use rcore_crypto::p256::EcdsaP256VerifyingKey;
 use rcore_crypto::p384::EcdsaP384VerifyingKey;
-use rcore_crypto::Digest as _;
 use rcore_crypto::rsa::{RsaHash, RsaPublicKey};
 use rcore_crypto::sha2::Sha256;
 use rcore_encoding::base64;
@@ -143,10 +143,7 @@ pub enum CertSigAlg {
     EcdsaSha384,
     EcdsaSha512,
     RsaPkcs1(RsaHash),
-    RsaPss {
-        hash: RsaHash,
-        salt_len: usize,
-    },
+    RsaPss { hash: RsaHash, salt_len: usize },
 }
 
 /// Parsed X.509 v3 certificate view (zero-copy over DER slice).
@@ -267,18 +264,18 @@ impl CertPublicKey {
         }
         match (self, scheme) {
             (Self::MlDsa44(k), SignatureScheme::MlDsa44) => {
-                let sig = MlDsa44Signature::from_bytes(signature)
-                    .map_err(|_| X509Error::BadSignature)?;
+                let sig =
+                    MlDsa44Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
                 k.verify(content, &sig).map_err(|_| X509Error::BadSignature)
             }
             (Self::MlDsa65(k), SignatureScheme::MlDsa65) => {
-                let sig = MlDsa65Signature::from_bytes(signature)
-                    .map_err(|_| X509Error::BadSignature)?;
+                let sig =
+                    MlDsa65Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
                 k.verify(content, &sig).map_err(|_| X509Error::BadSignature)
             }
             (Self::MlDsa87(k), SignatureScheme::MlDsa87) => {
-                let sig = MlDsa87Signature::from_bytes(signature)
-                    .map_err(|_| X509Error::BadSignature)?;
+                let sig =
+                    MlDsa87Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
                 k.verify(content, &sig).map_err(|_| X509Error::BadSignature)
             }
             (Self::Ed25519(k), SignatureScheme::Ed25519) => {
@@ -328,18 +325,18 @@ impl CertPublicKey {
     ) -> Result<(), X509Error> {
         match (self, alg) {
             (Self::MlDsa44(k), CertSigAlg::MlDsa44) => {
-                let sig = MlDsa44Signature::from_bytes(signature)
-                    .map_err(|_| X509Error::BadSignature)?;
+                let sig =
+                    MlDsa44Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
                 k.verify(tbs_raw, &sig).map_err(|_| X509Error::BadSignature)
             }
             (Self::MlDsa65(k), CertSigAlg::MlDsa65) => {
-                let sig = MlDsa65Signature::from_bytes(signature)
-                    .map_err(|_| X509Error::BadSignature)?;
+                let sig =
+                    MlDsa65Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
                 k.verify(tbs_raw, &sig).map_err(|_| X509Error::BadSignature)
             }
             (Self::MlDsa87(k), CertSigAlg::MlDsa87) => {
-                let sig = MlDsa87Signature::from_bytes(signature)
-                    .map_err(|_| X509Error::BadSignature)?;
+                let sig =
+                    MlDsa87Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
                 k.verify(tbs_raw, &sig).map_err(|_| X509Error::BadSignature)
             }
             (Self::Ed25519(k), CertSigAlg::Ed25519) => {
@@ -673,15 +670,19 @@ fn parse_rsa_pss_params(r: &mut DerReader<'_>) -> Result<(RsaHash, usize), X509E
     }
     // [2] saltLength
     if pr.peek_tag() == Some(tag::context_constructed(2)) {
-        let sl_bytes =
-            pr.read_nested(tag::context_constructed(2), DerReader::read_positive_integer)?;
+        let sl_bytes = pr.read_nested(
+            tag::context_constructed(2),
+            DerReader::read_positive_integer,
+        )?;
         let sl = parse_small_uint(sl_bytes).ok_or(X509Error::InvalidExtension)?;
         salt_len = Some(sl as usize);
     }
     // [3] trailerField (must be 1 if present)
     if pr.peek_tag() == Some(tag::context_constructed(3)) {
-        let tf_bytes =
-            pr.read_nested(tag::context_constructed(3), DerReader::read_positive_integer)?;
+        let tf_bytes = pr.read_nested(
+            tag::context_constructed(3),
+            DerReader::read_positive_integer,
+        )?;
         if tf_bytes != [1] {
             return Err(X509Error::InvalidExtension);
         }
@@ -1282,7 +1283,10 @@ fn check_validity(cert: &ParsedCert<'_>, now: UnixTimestamp) -> Result<(), X509E
     Ok(())
 }
 
-fn verify_link_signature(issuer_pk: &CertPublicKey, child: &ParsedCert<'_>) -> Result<(), X509Error> {
+fn verify_link_signature(
+    issuer_pk: &CertPublicKey,
+    child: &ParsedCert<'_>,
+) -> Result<(), X509Error> {
     issuer_pk.verify_cert_signature(child.sig_alg, child.tbs_raw, child.signature)
 }
 
@@ -1300,15 +1304,21 @@ pub fn parse_pem_block<'a>(
 ) -> Result<(usize, &'a [u8]), X509Error> {
     let mut begin_raw = [MaybeUninit::<u8>::uninit(); 96];
     let mut begin = ByteBuf::from_uninit_slice(&mut begin_raw);
-    let _ = begin.put_slice(b"-----BEGIN ").map_err(|_| X509Error::PemFormat)?;
+    let _ = begin
+        .put_slice(b"-----BEGIN ")
+        .map_err(|_| X509Error::PemFormat)?;
     let _ = begin
         .put_slice(label.as_bytes())
         .map_err(|_| X509Error::PemFormat)?;
-    let _ = begin.put_slice(b"-----").map_err(|_| X509Error::PemFormat)?;
+    let _ = begin
+        .put_slice(b"-----")
+        .map_err(|_| X509Error::PemFormat)?;
 
     let mut end_raw = [MaybeUninit::<u8>::uninit(); 96];
     let mut end = ByteBuf::from_uninit_slice(&mut end_raw);
-    let _ = end.put_slice(b"-----END ").map_err(|_| X509Error::PemFormat)?;
+    let _ = end
+        .put_slice(b"-----END ")
+        .map_err(|_| X509Error::PemFormat)?;
     let _ = end
         .put_slice(label.as_bytes())
         .map_err(|_| X509Error::PemFormat)?;
@@ -1323,9 +1333,7 @@ pub fn parse_pem_block<'a>(
         .ok_or(X509Error::PemFormat)?;
     let end_rel = find_subslice(after_begin, e_needle).ok_or(X509Error::PemFormat)?;
     let body = after_begin.get(..end_rel).ok_or(X509Error::PemFormat)?;
-    let rest = after_begin
-        .get(end_rel + e_needle.len()..)
-        .unwrap_or(&[]);
+    let rest = after_begin.get(end_rel + e_needle.len()..).unwrap_or(&[]);
 
     // Strip ASCII whitespace (`\r`, `\n`, `' '`, `\t`) into a compact base64 buffer.
     let mut b64_buf = [0u8; 16_384];
@@ -1351,9 +1359,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 // =============================================================================
@@ -1438,7 +1444,12 @@ impl TlsSigningKey {
     }
 
     /// Signs `msg` deterministically (Ed25519) or hedged via `rng` (ML-DSA), writing signature into `out`.
-    pub fn sign_into(&self, rng: &mut Rng, msg: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, X509Error> {
+    pub fn sign_into(
+        &self,
+        rng: &mut Rng,
+        msg: &[u8],
+        out: &mut ByteBuf<'_>,
+    ) -> Result<usize, X509Error> {
         let start = out.len();
         match self {
             Self::Ed25519(sk) => {
@@ -1552,7 +1563,12 @@ pub fn build_cert_der(
         let mut bc_seq_raw = [MaybeUninit::<u8>::uninit(); 32];
         let mut bc_seq = ByteBuf::from_uninit_slice(&mut bc_seq_raw);
         write_der_tlv(&mut bc_seq, tag::SEQUENCE, bc_body.as_bytes())?;
-        write_extension(&mut exts, OID_EXT_BASIC_CONSTRAINTS, true, bc_seq.as_bytes())?;
+        write_extension(
+            &mut exts,
+            OID_EXT_BASIC_CONSTRAINTS,
+            true,
+            bc_seq.as_bytes(),
+        )?;
     }
 
     // KeyUsage (critical = true)

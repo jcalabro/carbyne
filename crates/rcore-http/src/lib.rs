@@ -25,12 +25,18 @@ pub mod h1;
 pub mod h2;
 pub mod hpack;
 pub mod hpack_table;
+pub mod pool;
 pub mod router;
 pub mod semantics;
 pub mod server;
+pub mod transport;
 pub mod types;
+pub mod ws;
 
-pub use client::{ClientError, ClientRequest, ClientResponse, http1_request, http2_request};
+pub use client::{
+    ClientError, ClientRequest, ClientResponse, http1_request, http2_request, https_request,
+    https1_request, https2_request,
+};
 pub use h1::{
     BodyFraming, ChunkStep, ChunkedDecoder, H1Error, H1ParseStatus, RequestHead, RequestMeta,
     ResponseHead, encode_chunk, encode_chunk_end, encode_request_head, encode_response_head,
@@ -43,6 +49,7 @@ pub use h2::{
 pub use hpack::{
     HpackDecodeErr, HpackDecoder, HpackEncoder, HpackError, huffman_decode, huffman_encode,
 };
+pub use pool::{ConnPool, ConnPoolConfig, ConnPoolStats, Origin};
 pub use router::{
     MAX_ROUTE_PARAMS, MethodMask, RadixRouter, RouteError, RouteMatch, RouteParams, RouteResult,
 };
@@ -52,7 +59,14 @@ pub use semantics::{
     evaluate_preconditions, negotiate_accept, parse_byte_ranges, write_blake3_etag,
 };
 pub use server::{ConnStats, DateCache, HttpServer, Request, ResponseBuilder, ServerConfig};
+pub use transport::{HttpTransport, TransportError};
 pub use types::{
     CustomHeaderName, DEFAULT_MAX_HEADERS, ExtensionMethod, Header, HeaderError, HeaderName,
     HeaderValue, Headers, HttpLimits, Method, StatusCode, Version, WellKnownHeader,
+};
+pub use ws::{
+    MAX_CONTROL_PAYLOAD, WsCloseCode, WsDecodeStatus, WsError, WsFrameHeader, WsLimits,
+    WsMessageKind, WsOpcode, WsRole, WsStream, apply_ws_mask_in_place, compute_ws_accept_key,
+    decode_ws_frame_header, encode_ws_frame, encode_ws_upgrade_request, encode_ws_upgrade_response,
+    generate_ws_key, validate_ws_upgrade_request, validate_ws_upgrade_response,
 };
