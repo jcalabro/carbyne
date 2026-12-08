@@ -66,7 +66,7 @@ lint:
     wait "$ruff_pid"
     wait "$ty_pid"
 
-# Lint each external crypto provider backend in providers/ with all warnings denied
+# Lint each external crypto provider backend in providers/ with all warnings denied (slow: builds aws-lc and BoringSSL)
 lint-providers:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -130,14 +130,13 @@ test-providers:
     bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features openssl -- --nocapture
     bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features rustcrypto -- --nocapture
 
-# Run all fast checks (format, lint, provider lint, features, build, test, ELF verification)
+# Run all fast checks (format, lint, features, build, test, ELF verification)
 check:
     #!/usr/bin/env bash
     set -euo pipefail
     just fmt-check &
     fmt_pid=$!
     just lint
-    just lint-providers
     just check-features
     just build
     just test
