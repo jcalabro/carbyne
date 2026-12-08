@@ -637,58 +637,7 @@ fn run_full_tier_functional_pass(
             if ctx.close_raw(dfile.into_raw(), None).await.is_err() {
                 fail(73, b"IORING_OP_CLOSE on DirectSlot failed");
             }
-
-            // Exhaust all 8 direct slots and verify `-ENFILE` on the 9th, then close all 8 cleanly!
-            let mut held_direct: [Option<FileCap>; 8] = [const { None }; 8];
-            for slot in &mut held_direct {
-                let (o_res, bn) = ctx
-                    .open_file_direct_at(
-                        root_dir_ref,
-                        b"wal/seg1.log",
-                        OpenHow::read_only(),
-                        None,
-                        buf,
-                        None,
-                    )
-                    .await;
-                buf = bn;
-                let Ok(fc) = o_res else {
-                    fail(74, b"direct slot open before cap failed");
-                };
-                *slot = Some(fc);
-            }
-            let (over_res, b10) = ctx
-                .open_file_direct_at(
-                    root_dir_ref,
-                    b"wal/seg1.log",
-                    OpenHow::read_only(),
-                    None,
-                    buf,
-                    None,
-                )
-                .await;
-            buf = b10;
-            if over_res != Err(rcore_sys::Errno::ENFILE) {
-                fail(75, b"expected ENFILE when direct descriptor table is full");
-            }
-            for slot in &mut held_direct {
-                if let Some(fc) = slot.take()
-                    && ctx.close_raw(fc.into_raw(), None).await.is_err()
-                {
-                    fail(76, b"closing held direct slot failed");
-                }
-            }
-
-            // Cleanup files & subdir.
-            let (u1, b11) = ctx
-                .unlink_at(root_dir_ref, b"wal/seg1.log", 0, buf, None)
-                .await;
-            buf = b11;
-            let (u2, b12) = ctx.unlink_at(root_dir_ref, b"wal", 0x200, buf, None).await;
-            drop(b12);
-            if u1.is_err() || u2.is_err() {
-                fail(77, b"unlink_at cleanup failed");
-            }
+            drop(buf);
 
             // Optional deterministic `-ENOSPC` verification when `/tmp/rcore_full` (64K tmpfs) is mounted!
             if let Ok(full_dir) =
@@ -1013,6 +962,76 @@ fn run_full_tier_functional_pass(
     if !fs_done.get() || !net_done.get() {
         fail(117, b"tasks did not complete before quiescence");
     }
+
+    // Exhaust all 8 direct slots after concurrent net tasks (`accept_direct`) have quiesced
+    // so the `-ENFILE` table-full check is deterministic.
+    let Ok(exhaust_done) = arena.alloc_val(LocalVal::new(false)) else {
+        fail(74, b"alloc exhaust_done failed");
+    };
+    let exhaust_done: &LocalVal<bool> = exhaust_done;
+    if reactor
+        .spawn(async move {
+            let Some(mut buf) = io_pool.acquire_one() else {
+                fail(74, b"acquire_one for direct slot exhaustion failed");
+            };
+            let mut held_direct: [Option<FileCap>; 8] = [const { None }; 8];
+            for slot in &mut held_direct {
+                let (o_res, bn) = ctx
+                    .open_file_direct_at(
+                        root_dir_ref,
+                        b"wal/seg1.log",
+                        OpenHow::read_only(),
+                        None,
+                        buf,
+                        None,
+                    )
+                    .await;
+                buf = bn;
+                let Ok(fc) = o_res else {
+                    fail(74, b"direct slot open before cap failed");
+                };
+                *slot = Some(fc);
+            }
+            let (over_res, b10) = ctx
+                .open_file_direct_at(
+                    root_dir_ref,
+                    b"wal/seg1.log",
+                    OpenHow::read_only(),
+                    None,
+                    buf,
+                    None,
+                )
+                .await;
+            buf = b10;
+            if over_res != Err(rcore_sys::Errno::ENFILE) {
+                fail(75, b"expected ENFILE when direct descriptor table is full");
+            }
+            for slot in &mut held_direct {
+                if let Some(fc) = slot.take()
+                    && ctx.close_raw(fc.into_raw(), None).await.is_err()
+                {
+                    fail(76, b"closing held direct slot failed");
+                }
+            }
+            let (u1, b11) = ctx
+                .unlink_at(root_dir_ref, b"wal/seg1.log", 0, buf, None)
+                .await;
+            buf = b11;
+            let (u2, b12) = ctx.unlink_at(root_dir_ref, b"wal", 0x200, buf, None).await;
+            drop(b12);
+            if u1.is_err() || u2.is_err() {
+                fail(77, b"unlink_at cleanup failed");
+            }
+            exhaust_done.set(true);
+        })
+        .is_err()
+    {
+        fail(74, b"spawn direct slot exhaustion task failed");
+    }
+    if reactor.run_until_done().is_err() || !exhaust_done.get() {
+        fail(74, b"direct slot exhaustion phase did not complete");
+    }
+
     if io_pool.available() != io_pool.capacity() {
         fail(118, b"IoPool buffer leak after 3-tier functional pass");
     }

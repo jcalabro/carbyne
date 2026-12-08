@@ -108,8 +108,8 @@ sim *args:
     bash ./scripts/with-nix-env.sh default mold cargo run --release -p rcore-sim --target {{host_target}} --bin rcore_sim -- {{args}}
 
 # Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
-test-qemu:
-    bash ./scripts/with-nix-env.sh qemu qemu-system-x86_64 uv run --no-project --script ./scripts/qemu_matrix.py
+test-qemu *args="":
+    bash ./scripts/with-nix-env.sh qemu qemu-system-x86_64 uv run --no-project --script ./scripts/qemu_matrix.py {{args}}
 
 # Run all fast checks (format, lint, features, build, test, ELF verification)
 check:

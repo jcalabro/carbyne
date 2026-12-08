@@ -5,16 +5,17 @@
 # ///
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 from _lib import (
     REPO_ROOT,
@@ -77,6 +78,7 @@ X86_VM_TIMEOUT_SEC: Final[float] = 120.0
 ARM64_VM_TIMEOUT_SEC: Final[float] = 180.0
 SERIAL_TAIL_LINES: Final[int] = 60
 USER_SUBPOOL_WORKERS: Final[int] = 4
+X86_TCG_SHARD1_MAX_ID: Final[int] = 22
 
 GUEST_USERS: Final[str] = "root:x:0:0:root:/:/bin/sh\nrunner:x:1000:1000:runner:/tmp:/bin/sh\n"
 GUEST_GROUPS: Final[str] = "root:x:0:\nrunner:x:1000:\n"
@@ -375,6 +377,99 @@ class QemuEnv:
         )
 
 
+type QemuGroup = Literal["all", "kernels-os", "x86-tcg-1", "x86-tcg-2", "aarch64"]
+
+
+@dataclass(frozen=True, slots=True)
+class GroupSpec:
+    need_x86_release: bool
+    need_x86_debug_probe: bool
+    need_x86_debug_all: bool
+    need_x86_isa_probes: bool
+    need_arm64_release: bool
+    need_arm64_debug_all: bool
+    need_arm64_sve: bool
+    verify_elf: bool
+    need_pid1_initrd: bool
+    need_musl_x86_initrd: bool
+    need_gnu_x86_initrd: bool
+    need_musl_arm64_initrd: bool
+
+
+GROUP_SPECS: Final[Mapping[QemuGroup, GroupSpec]] = {
+    "all": GroupSpec(
+        need_x86_release=True,
+        need_x86_debug_probe=False,
+        need_x86_debug_all=True,
+        need_x86_isa_probes=True,
+        need_arm64_release=True,
+        need_arm64_debug_all=True,
+        need_arm64_sve=True,
+        verify_elf=True,
+        need_pid1_initrd=True,
+        need_musl_x86_initrd=True,
+        need_gnu_x86_initrd=True,
+        need_musl_arm64_initrd=True,
+    ),
+    "kernels-os": GroupSpec(
+        need_x86_release=True,
+        need_x86_debug_probe=True,
+        need_x86_debug_all=False,
+        need_x86_isa_probes=True,
+        need_arm64_release=False,
+        need_arm64_debug_all=False,
+        need_arm64_sve=False,
+        verify_elf=False,
+        need_pid1_initrd=True,
+        need_musl_x86_initrd=True,
+        need_gnu_x86_initrd=True,
+        need_musl_arm64_initrd=False,
+    ),
+    "x86-tcg-1": GroupSpec(
+        need_x86_release=True,
+        need_x86_debug_probe=True,
+        need_x86_debug_all=False,
+        need_x86_isa_probes=True,
+        need_arm64_release=False,
+        need_arm64_debug_all=False,
+        need_arm64_sve=False,
+        verify_elf=False,
+        need_pid1_initrd=False,
+        need_musl_x86_initrd=True,
+        need_gnu_x86_initrd=False,
+        need_musl_arm64_initrd=False,
+    ),
+    "x86-tcg-2": GroupSpec(
+        need_x86_release=True,
+        need_x86_debug_probe=True,
+        need_x86_debug_all=False,
+        need_x86_isa_probes=True,
+        need_arm64_release=False,
+        need_arm64_debug_all=False,
+        need_arm64_sve=False,
+        verify_elf=False,
+        need_pid1_initrd=False,
+        need_musl_x86_initrd=True,
+        need_gnu_x86_initrd=False,
+        need_musl_arm64_initrd=False,
+    ),
+    "aarch64": GroupSpec(
+        need_x86_release=False,
+        need_x86_debug_probe=False,
+        need_x86_debug_all=False,
+        need_x86_isa_probes=False,
+        need_arm64_release=True,
+        need_arm64_debug_all=False,
+        need_arm64_sve=True,
+        verify_elf=False,
+        need_pid1_initrd=False,
+        need_musl_x86_initrd=False,
+        need_gnu_x86_initrd=False,
+        need_musl_arm64_initrd=True,
+    ),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class BuiltBinaries:
     dbg_x86: Mapping[str, Path]
@@ -382,15 +477,15 @@ class BuiltBinaries:
     dbg_arm64: Mapping[str, Path]
     rel_arm64: Mapping[str, Path]
     x86_isa_probes: Mapping[str, Path]
-    arm_edge_sve: Path
+    arm_edge_sve: Path | None
 
 
 @dataclass(frozen=True, slots=True)
 class InitrdSet:
-    pid1: Path
-    musl_x86: Path
-    gnu_x86: Path
-    musl_arm64: Path
+    pid1: Path | None
+    musl_x86: Path | None
+    gnu_x86: Path | None
+    musl_arm64: Path | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -525,70 +620,153 @@ def _build_single_isa_binary(cargo: str, spec: IsaBuildSpec) -> Path:
     return spec.dest_path
 
 
-def _build_all_binaries(qenv: QemuEnv, work_dir: Path) -> BuiltBinaries:
-    _log_step("Building x86_64 (debug + release), aarch64 (release + SVE), and ISA-level binaries")
+def _describe_build_targets(spec: GroupSpec) -> str:
+    parts: list[str] = []
+    if spec.need_x86_release:
+        parts.append("x86_64 (debug + release)" if spec.need_x86_debug_all else "x86_64 (release)")
+    if spec.need_arm64_release:
+        if spec.need_arm64_debug_all:
+            parts.append("aarch64 (debug + release + SVE)")
+        elif spec.need_arm64_sve:
+            parts.append("aarch64 (release + SVE)")
+        else:
+            parts.append("aarch64 (release)")
+    if spec.need_x86_isa_probes:
+        parts.append("ISA-level probes")
+    return ", ".join(parts)
 
-    base_args = [
-        "--workspace",
-        "--offline",
-        "--locked",
-        "--target",
-        X86_TARGET,
-        "--target",
-        ARM64_TARGET,
-        "--tests",
-        "--message-format=json",
-    ]
 
-    def build_baseline() -> tuple[str, str]:
-        dbg = run_cmd([qenv.cargo, "build", *base_args]).stdout
-        rel = run_cmd([qenv.cargo, "build", "--release", *base_args]).stdout
-        return dbg, rel
+def _build_baseline_targets(qenv: QemuEnv, spec: GroupSpec) -> tuple[str, str]:
+    dbg_targets: list[str] = []
+    if spec.need_x86_debug_all:
+        dbg_targets.extend(("--target", X86_TARGET))
+    if spec.need_arm64_debug_all:
+        dbg_targets.extend(("--target", ARM64_TARGET))
 
-    x86_specs = {
-        lvl: IsaBuildSpec(
-            target_dir=REPO_ROOT / "target" / f"isa-x86-{lvl}",
-            rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=x86-64-{lvl}",
-            target_triple=X86_TARGET,
-            package="rcore-sys",
-            test_name="entrypoint_abi_probe",
-            dest_path=work_dir / f"probe-x86-64-{lvl}",
+    rel_targets: list[str] = []
+    if spec.need_x86_release:
+        rel_targets.extend(("--target", X86_TARGET))
+    if spec.need_arm64_release:
+        rel_targets.extend(("--target", ARM64_TARGET))
+
+    dbg_out = ""
+    if dbg_targets:
+        dbg_out = run_cmd(
+            [
+                qenv.cargo,
+                "build",
+                "--workspace",
+                "--offline",
+                "--locked",
+                *dbg_targets,
+                "--tests",
+                "--message-format=json",
+            ]
+        ).stdout
+    elif spec.need_x86_debug_probe:
+        dbg_out = run_cmd(
+            [
+                qenv.cargo,
+                "build",
+                "--offline",
+                "--locked",
+                "--target",
+                X86_TARGET,
+                "-p",
+                "rcore-sys",
+                "--test",
+                "entrypoint_abi_probe",
+                "--message-format=json",
+            ]
+        ).stdout
+
+    rel_out = ""
+    if rel_targets:
+        rel_out = run_cmd(
+            [
+                qenv.cargo,
+                "build",
+                "--release",
+                "--workspace",
+                "--offline",
+                "--locked",
+                *rel_targets,
+                "--tests",
+                "--message-format=json",
+            ]
+        ).stdout
+    return dbg_out, rel_out
+
+
+def _build_all_binaries(qenv: QemuEnv, work_dir: Path, spec: GroupSpec) -> BuiltBinaries:
+    _log_step(f"Building {_describe_build_targets(spec)}")
+
+    x86_specs = (
+        {
+            lvl: IsaBuildSpec(
+                target_dir=REPO_ROOT / "target" / f"isa-x86-{lvl}",
+                rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=x86-64-{lvl}",
+                target_triple=X86_TARGET,
+                package="rcore-sys",
+                test_name="entrypoint_abi_probe",
+                dest_path=work_dir / f"probe-x86-64-{lvl}",
+            )
+            for lvl in X86_ISA_LEVELS
+        }
+        if spec.need_x86_isa_probes
+        else {}
+    )
+    arm_sve_spec = (
+        IsaBuildSpec(
+            target_dir=REPO_ROOT / "target" / "isa-arm-sve",
+            rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=neoverse-v1 -C target-feature=+sve",
+            target_triple=ARM64_TARGET,
+            package="rcore",
+            test_name="kernel_edge_runner",
+            dest_path=work_dir / "kernel_edge_runner_sve",
         )
-        for lvl in X86_ISA_LEVELS
-    }
-    arm_sve_spec = IsaBuildSpec(
-        target_dir=REPO_ROOT / "target" / "isa-arm-sve",
-        rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=neoverse-v1 -C target-feature=+sve",
-        target_triple=ARM64_TARGET,
-        package="rcore",
-        test_name="kernel_edge_runner",
-        dest_path=work_dir / "kernel_edge_runner_sve",
+        if spec.need_arm64_sve
+        else None
     )
 
-    warm_isa_cache = arm_sve_spec.target_dir.is_dir()
+    warm_isa_cache = (arm_sve_spec is not None and arm_sve_spec.target_dir.is_dir()) or any(
+        s.target_dir.is_dir() for s in x86_specs.values()
+    )
     if warm_isa_cache:
-        dbg_out, rel_out = build_baseline()
-        isa_probes = {
-            lvl: _build_single_isa_binary(qenv.cargo, spec) for lvl, spec in x86_specs.items()
-        }
-        arm_sve = _build_single_isa_binary(qenv.cargo, arm_sve_spec)
+        dbg_out, rel_out = _build_baseline_targets(qenv, spec)
+        isa_probes = {lvl: _build_single_isa_binary(qenv.cargo, s) for lvl, s in x86_specs.items()}
+        arm_sve = (
+            _build_single_isa_binary(qenv.cargo, arm_sve_spec) if arm_sve_spec is not None else None
+        )
     else:
         with ThreadPoolExecutor(max_workers=5) as pool:
-            base_fut = pool.submit(build_baseline)
+            base_fut = pool.submit(_build_baseline_targets, qenv, spec)
             x86_futs = {
-                lvl: pool.submit(_build_single_isa_binary, qenv.cargo, spec)
-                for lvl, spec in x86_specs.items()
+                lvl: pool.submit(_build_single_isa_binary, qenv.cargo, s)
+                for lvl, s in x86_specs.items()
             }
-            arm_sve_fut = pool.submit(_build_single_isa_binary, qenv.cargo, arm_sve_spec)
+            arm_sve_fut: Future[Path] | None = (
+                pool.submit(_build_single_isa_binary, qenv.cargo, arm_sve_spec)
+                if arm_sve_spec is not None
+                else None
+            )
             dbg_out, rel_out = base_fut.result()
             isa_probes = {lvl: fut.result() for lvl, fut in x86_futs.items()}
-            arm_sve = arm_sve_fut.result()
+            arm_sve = arm_sve_fut.result() if arm_sve_fut is not None else None
 
     return BuiltBinaries(
-        dbg_x86=parse_cargo_binaries(dbg_out, target_triple=X86_TARGET),
-        rel_x86=parse_cargo_binaries(rel_out, target_triple=X86_TARGET),
-        dbg_arm64=parse_cargo_binaries(dbg_out, target_triple=ARM64_TARGET),
-        rel_arm64=parse_cargo_binaries(rel_out, target_triple=ARM64_TARGET),
+        dbg_x86=parse_cargo_binaries(dbg_out, target_triple=X86_TARGET)
+        if (spec.need_x86_debug_all or spec.need_x86_debug_probe)
+        else {},
+        rel_x86=parse_cargo_binaries(rel_out, target_triple=X86_TARGET)
+        if spec.need_x86_release
+        else {},
+        dbg_arm64=parse_cargo_binaries(dbg_out, target_triple=ARM64_TARGET)
+        if spec.need_arm64_debug_all
+        else {},
+        rel_arm64=parse_cargo_binaries(rel_out, target_triple=ARM64_TARGET)
+        if spec.need_arm64_release
+        else {},
         x86_isa_probes=isa_probes,
         arm_edge_sve=arm_sve,
     )
@@ -824,6 +1002,8 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release"),
         rcore_dir / "probe_release",
     )
+    if bins.arm_edge_sve is None:
+        raise ScriptError("missing aarch64 SVE binary for musl_arm64 initrd")
     _copy_executable(bins.arm_edge_sve, rcore_dir / "kernel_edge_runner_sve")
     for suite in (
         "kernel_edge_runner",
@@ -869,17 +1049,36 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
     return out_cpio
 
 
-def _build_all_initrds(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> InitrdSet:
+def _build_all_initrds(
+    qenv: QemuEnv,
+    bins: BuiltBinaries,
+    work_dir: Path,
+    spec: GroupSpec,
+) -> InitrdSet:
     with ThreadPoolExecutor(max_workers=4) as pool:
-        pid1_fut = pool.submit(_build_pid1_initrd, qenv, bins, work_dir)
-        musl_x86_fut = pool.submit(_build_musl_x86_initrd, qenv, bins, work_dir)
-        gnu_x86_fut = pool.submit(_build_gnu_x86_initrd, qenv, bins, work_dir)
-        musl_arm64_fut = pool.submit(_build_musl_arm64_initrd, qenv, bins, work_dir)
+        pid1_fut: Future[Path] | None = (
+            pool.submit(_build_pid1_initrd, qenv, bins, work_dir) if spec.need_pid1_initrd else None
+        )
+        musl_x86_fut: Future[Path] | None = (
+            pool.submit(_build_musl_x86_initrd, qenv, bins, work_dir)
+            if spec.need_musl_x86_initrd
+            else None
+        )
+        gnu_x86_fut: Future[Path] | None = (
+            pool.submit(_build_gnu_x86_initrd, qenv, bins, work_dir)
+            if spec.need_gnu_x86_initrd
+            else None
+        )
+        musl_arm64_fut: Future[Path] | None = (
+            pool.submit(_build_musl_arm64_initrd, qenv, bins, work_dir)
+            if spec.need_musl_arm64_initrd
+            else None
+        )
         return InitrdSet(
-            pid1=pid1_fut.result(),
-            musl_x86=musl_x86_fut.result(),
-            gnu_x86=gnu_x86_fut.result(),
-            musl_arm64=musl_arm64_fut.result(),
+            pid1=pid1_fut.result() if pid1_fut is not None else None,
+            musl_x86=musl_x86_fut.result() if musl_x86_fut is not None else None,
+            gnu_x86=gnu_x86_fut.result() if gnu_x86_fut is not None else None,
+            musl_arm64=musl_arm64_fut.result() if musl_arm64_fut is not None else None,
         )
 
 
@@ -1251,25 +1450,29 @@ def _host_has_avx512f() -> bool:
     return False
 
 
-def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
-    kvm_dev = Path("/dev/kvm")
-    has_kvm = kvm_dev.exists() and os.access(kvm_dev, os.R_OK | os.W_OK)
-    fast_accel = "kvm" if has_kvm else "tcg"
-    fast_cpu = "host" if has_kvm else "max"
+def _require_initrd(path: Path | None, name: str) -> Path:
+    if path is None:
+        raise ScriptError(f"missing {name} initrd")
+    return path
+
+
+def _build_kernels_os_checks(
+    qenv: QemuEnv,
+    initrds: InitrdSet,
+    *,
+    has_kvm: bool,
+    fast_accel: str,
+    fast_cpu: str,
+) -> list[MatrixCheck]:
+    pid1_initrd = _require_initrd(initrds.pid1, "pid1")
+    musl_x86_initrd = _require_initrd(initrds.musl_x86, "musl_x86")
+    gnu_x86_initrd = _require_initrd(initrds.gnu_x86, "gnu_x86")
 
     checks: list[MatrixCheck] = [
         UserX86Check(
             check_id=2,
             label="qemu-x86_64 user-mode across 9 CPU models with shifted guest base",
             priority=40,
-        ),
-        UserArm64Check(
-            check_id=3,
-            label=(
-                "qemu-aarch64 user-mode across Armv8.0..Armv9 CPUs "
-                "(cortex-a53, cortex-a72, neoverse-n1, max/BTI)"
-            ),
-            priority=41,
         ),
         BarePid1VmCheck(
             check_id=4,
@@ -1278,7 +1481,7 @@ def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
             accel=fast_accel,
             cpu=fast_cpu,
             kernel=qenv.kernel_x86_6_18,
-            initrd=initrds.pid1,
+            initrd=pid1_initrd,
         ),
     ]
 
@@ -1299,7 +1502,7 @@ def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
                 accel=fast_accel,
                 cpu=fast_cpu,
                 kernel=kernel,
-                initrd=initrds.musl_x86,
+                initrd=musl_x86_initrd,
                 cmdline=(
                     "nokaslr rcore_full_uring=1 rdinit=/init" if has_kvm else "nokaslr rdinit=/init"
                 ),
@@ -1319,7 +1522,7 @@ def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
                 accel=fast_accel,
                 cpu=fast_cpu,
                 kernel=qenv.kernel_x86_7_3,
-                initrd=initrds.musl_x86,
+                initrd=musl_x86_initrd,
                 cmdline=(
                     "kaslr pti=on vsyscall=none ia32_emulation=0 "
                     "randomize_kstack_offset=on page_alloc.shuffle=1 ibt=on rdinit=/init"
@@ -1336,7 +1539,7 @@ def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
                 accel=fast_accel,
                 cpu=fast_cpu,
                 kernel=qenv.kernel_x86_6_12,
-                initrd=initrds.gnu_x86,
+                initrd=gnu_x86_initrd,
                 cmdline="rdinit=/init",
                 expect_marker="RCORE_GNU_OS_PASS",
             ),
@@ -1350,13 +1553,47 @@ def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
                 accel=fast_accel,
                 cpu=fast_cpu,
                 kernel=qenv.kernel_x86_7_3,
-                initrd=initrds.gnu_x86,
+                initrd=gnu_x86_initrd,
                 cmdline="rdinit=/init",
                 expect_marker="RCORE_GNU_OS_PASS",
             ),
         )
     )
 
+    if has_kvm:
+        if _host_has_avx512f():
+            kvm_label = (
+                "x86_64 CPU [KVM Hardware]: Host physical CPU "
+                "(-accel kvm -cpu host + AVX-512 x86-64-v4)"
+            )
+            kvm_extra: str | None = "AVX512_EXECUTED=1"
+        else:
+            kvm_label = "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host)"
+            kvm_extra = None
+        checks.append(
+            X86VmCheck(
+                check_id=31,
+                label=kvm_label,
+                priority=35,
+                accel="kvm",
+                cpu="host",
+                kernel=qenv.kernel_x86_7_3,
+                initrd=musl_x86_initrd,
+                cmdline="rcore_isa=v4 rdinit=/init",
+                expect_marker="RCORE_VM_PASS",
+                extra_marker=kvm_extra,
+            )
+        )
+
+    return checks
+
+
+def _build_x86_tcg_checks(
+    qenv: QemuEnv,
+    initrds: InitrdSet,
+    group: QemuGroup,
+) -> list[MatrixCheck]:
+    musl_x86_initrd = _require_initrd(initrds.musl_x86, "musl_x86")
     tcg_x86_specs: tuple[tuple[int, str, str, Path, str, str | None], ...] = (
         (
             14,
@@ -1495,105 +1732,152 @@ def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet) -> list[MatrixCheck]:
             None,
         ),
     )
-    for cid, label, cpu, kernel, cmdline, extra in tcg_x86_specs:
-        checks.append(
-            X86VmCheck(
-                check_id=cid,
-                label=label,
-                priority=10,
-                accel="tcg",
-                cpu=cpu,
-                kernel=kernel,
-                initrd=initrds.musl_x86,
-                cmdline=cmdline,
-                expect_marker="RCORE_VM_PASS",
-                extra_marker=extra,
-            )
-        )
+    if group == "x86-tcg-1":
+        selected_tcg = tuple(s for s in tcg_x86_specs if s[0] <= X86_TCG_SHARD1_MAX_ID)
+    elif group == "x86-tcg-2":
+        selected_tcg = tuple(s for s in tcg_x86_specs if s[0] > X86_TCG_SHARD1_MAX_ID)
+    else:
+        selected_tcg = tcg_x86_specs
 
-    next_id = 31
-    if has_kvm:
-        if _host_has_avx512f():
-            kvm_label = (
-                "x86_64 CPU [KVM Hardware]: Host physical CPU "
-                "(-accel kvm -cpu host + AVX-512 x86-64-v4)"
-            )
-            kvm_extra: str | None = "AVX512_EXECUTED=1"
-        else:
-            kvm_label = "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host)"
-            kvm_extra = None
-        checks.append(
-            X86VmCheck(
-                check_id=next_id,
-                label=kvm_label,
-                priority=35,
-                accel="kvm",
-                cpu="host",
-                kernel=qenv.kernel_x86_7_3,
-                initrd=initrds.musl_x86,
-                cmdline="rcore_isa=v4 rdinit=/init",
-                expect_marker="RCORE_VM_PASS",
-                extra_marker=kvm_extra,
-            )
+    return [
+        X86VmCheck(
+            check_id=cid,
+            label=label,
+            priority=10,
+            accel="tcg",
+            cpu=cpu,
+            kernel=kernel,
+            initrd=musl_x86_initrd,
+            cmdline=cmdline,
+            expect_marker="RCORE_VM_PASS",
+            extra_marker=extra,
         )
-        next_id += 1
+        for cid, label, cpu, kernel, cmdline, extra in selected_tcg
+    ]
 
+
+def _build_aarch64_checks(
+    qenv: QemuEnv,
+    initrds: InitrdSet,
+    *,
+    has_kvm: bool,
+) -> list[MatrixCheck]:
+    musl_arm64_initrd = _require_initrd(initrds.musl_arm64, "musl_arm64")
+    next_id = 32 if has_kvm else 31
     # `pauth-impdef=on` uses QEMU's fast implementation-defined PAC cipher instead of software
     # QARMA5 on every kernel call while still enforcing Armv9 PAC + BTI + SVE.
-    checks.extend(
-        (
-            Arm64VmCheck(
-                check_id=next_id,
-                label="AArch64 VM [TCG]: Cortex-A53 (Armv8.0-A baseline) on Linux 6.12 LTS",
-                priority=2,
-                cpu="cortex-a53",
-                kernel=qenv.kernel_arm64_6_12,
-                initrd=initrds.musl_arm64,
+    return [
+        UserArm64Check(
+            check_id=3,
+            label=(
+                "qemu-aarch64 user-mode across Armv8.0..Armv9 CPUs "
+                "(cortex-a53, cortex-a72, neoverse-n1, max/BTI)"
             ),
-            Arm64VmCheck(
-                check_id=next_id + 1,
-                label="AArch64 VM [TCG]: Max (Armv9 + BTI + PAC + SVE) on Linux 6.18 LTS",
-                priority=1,
-                cpu="max,pauth-impdef=on",
-                kernel=qenv.kernel_arm64_6_18,
-                initrd=initrds.musl_arm64,
-                extra_marker="ARM64_SVE_VERIFIED=1",
-            ),
+            priority=41,
+        ),
+        Arm64VmCheck(
+            check_id=next_id,
+            label="AArch64 VM [TCG]: Cortex-A53 (Armv8.0-A baseline) on Linux 6.12 LTS",
+            priority=2,
+            cpu="cortex-a53",
+            kernel=qenv.kernel_arm64_6_12,
+            initrd=musl_arm64_initrd,
+        ),
+        Arm64VmCheck(
+            check_id=next_id + 1,
+            label="AArch64 VM [TCG]: Max (Armv9 + BTI + PAC + SVE) on Linux 6.18 LTS",
+            priority=1,
+            cpu="max,pauth-impdef=on",
+            kernel=qenv.kernel_arm64_6_18,
+            initrd=musl_arm64_initrd,
+            extra_marker="ARM64_SVE_VERIFIED=1",
+        ),
+    ]
+
+
+def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet, group: QemuGroup) -> list[MatrixCheck]:
+    kvm_dev = Path("/dev/kvm")
+    has_kvm = kvm_dev.exists() and os.access(kvm_dev, os.R_OK | os.W_OK)
+    fast_accel = "kvm" if has_kvm else "tcg"
+    fast_cpu = "host" if has_kvm else "max"
+
+    checks: list[MatrixCheck] = []
+    if group in ("all", "kernels-os"):
+        checks.extend(
+            _build_kernels_os_checks(
+                qenv,
+                initrds,
+                has_kvm=has_kvm,
+                fast_accel=fast_accel,
+                fast_cpu=fast_cpu,
+            )
         )
-    )
+    if group in ("all", "x86-tcg-1", "x86-tcg-2"):
+        checks.extend(_build_x86_tcg_checks(qenv, initrds, group))
+    if group in ("all", "aarch64"):
+        checks.extend(_build_aarch64_checks(qenv, initrds, has_kvm=has_kvm))
     return checks
 
 
+def _parse_args(argv: Sequence[str] | None = None) -> QemuGroup:
+    parser = argparse.ArgumentParser(
+        description="Run the Nix-pinned QEMU hardware, kernel, and OS verification matrix."
+    )
+    parser.add_argument(
+        "--group",
+        choices=("all", "kernels-os", "x86-tcg-1", "x86-tcg-2", "aarch64"),
+        default="all",
+        help="Subset of the QEMU matrix to build and execute (default: all).",
+    )
+    ns = parser.parse_args(argv)
+    match ns.group:
+        case "all":
+            return "all"
+        case "kernels-os":
+            return "kernels-os"
+        case "x86-tcg-1":
+            return "x86-tcg-1"
+        case "x86-tcg-2":
+            return "x86-tcg-2"
+        case "aarch64":
+            return "aarch64"
+        case other:
+            raise ScriptError(f"unknown QEMU group: {other}")
+
+
 def main() -> int:
+    group = _parse_args()
+    spec = GROUP_SPECS[group]
     qenv = QemuEnv.from_environ()
     work_dir = Path(tempfile.mkdtemp(prefix="rcore-qemu-matrix."))
     try:
-        bins = _build_all_binaries(qenv, work_dir)
+        bins = _build_all_binaries(qenv, work_dir, spec)
 
-        _log_step(
-            "Verifying static ELF headers, Linux ABI notes, W^X segments, and 64 KiB alignment"
-        )
-        elf_count = verify_suite_binaries(
-            debug_x86=bins.dbg_x86,
-            release_x86=bins.rel_x86,
-            debug_arm64=bins.dbg_arm64,
-            release_arm64=bins.rel_arm64,
-        )
-        print(f"verify-elf ok ({elf_count} debug/release x86_64 + aarch64 binaries verified)")
-        print(
-            "  [PASS 01] ELF invariants verified on x86_64 and aarch64 "
-            "(including minimal zero-call binary)",
-            flush=True,
-        )
+        if spec.verify_elf:
+            _log_step(
+                "Verifying static ELF headers, Linux ABI notes, W^X segments, and 64 KiB alignment"
+            )
+            elf_count = verify_suite_binaries(
+                debug_x86=bins.dbg_x86,
+                release_x86=bins.rel_x86,
+                debug_arm64=bins.dbg_arm64,
+                release_arm64=bins.rel_arm64,
+            )
+            print(f"verify-elf ok ({elf_count} debug/release x86_64 + aarch64 binaries verified)")
+            print(
+                "  [PASS 01] ELF invariants verified on x86_64 and aarch64 "
+                "(including minimal zero-call binary)",
+                flush=True,
+            )
 
-        initrds = _build_all_initrds(qenv, bins, work_dir)
-        checks = _build_check_plan(qenv, initrds)
+        initrds = _build_all_initrds(qenv, bins, work_dir, spec)
+        checks = _build_check_plan(qenv, initrds, group)
         scheduled = sorted(checks, key=lambda c: (c.priority, c.check_id))
 
         workers = cpu_workers()
         _log_step(
-            f"Executing parallel QEMU user-mode, multi-kernel, multi-OS, x86_64 TCG/KVM, "
-            f"and AArch64 VM matrix ({workers} workers)"
+            f"Executing QEMU verification group '{group}' "
+            f"({len(scheduled)} checks, {workers} workers)"
         )
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1613,10 +1897,13 @@ def main() -> int:
         if failed:
             return 1
 
-        total = len(outcomes) + 1
+        total = len(outcomes) + (1 if spec.verify_elf else 0)
         banner = "=" * 60
         print(f"\n{banner}")
-        print(f"ALL {total} QEMU HARDWARE, KERNEL, AND OS VERIFICATION CHECKS PASSED!")
+        if group == "all":
+            print(f"ALL {total} QEMU HARDWARE, KERNEL, AND OS VERIFICATION CHECKS PASSED!")
+        else:
+            print(f"ALL {total} QEMU VERIFICATION CHECKS PASSED (group={group})!")
         print(banner)
         return 0
     finally:

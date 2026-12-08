@@ -109,11 +109,23 @@ jobs:
         run: nix develop --no-write-lock-file .#miri --command just miri-inner --shard ${{ matrix.shard }}/3
 
   qemu:
-    name: QEMU (hardware, kernel & OS matrix)
+    name: QEMU (${{ matrix.label }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: kernels-os
+            label: kernels, OS & KVM
+          - group: x86-tcg-1
+            label: x86_64 CPUs 1/2
+          - group: x86-tcg-2
+            label: x86_64 CPUs 2/2
+          - group: aarch64
+            label: aarch64 CPUs & VMs
 
     steps:
       - name: Checkout
@@ -134,5 +146,5 @@ jobs:
             experimental-features = nix-command flakes
             sandbox = true
 
-      - name: Run QEMU hardware, kernel, and OS matrix
-        run: nix develop --no-write-lock-file .#qemu --command just test-qemu
+      - name: Run QEMU verification (${{ matrix.label }})
+        run: nix develop --no-write-lock-file .#qemu --command just test-qemu --group ${{ matrix.group }}
