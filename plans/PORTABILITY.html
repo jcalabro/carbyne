@@ -1,0 +1,1438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>carbyne — Phase 7: Portable OS Layer, macOS &amp; iOS</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-elev: #151b23;
+      --bg-card: #161d27;
+      --bg-code: #0b0f14;
+      --border: #2a3441;
+      --border-subtle: #1f2733;
+      --text: #e6edf3;
+      --text-muted: #9198a1;
+      --text-dim: #6e7681;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.12);
+      --done: #3fb950;
+      --done-bg: rgba(63, 185, 80, 0.14);
+      --next: #d29922;
+      --next-bg: rgba(210, 153, 34, 0.15);
+      --plan: #8b949e;
+      --plan-bg: rgba(139, 148, 158, 0.14);
+      --warn: #f85149;
+      --warn-bg: rgba(248, 81, 73, 0.12);
+      --purple: #bc8cff;
+      --purple-bg: rgba(188, 140, 255, 0.14);
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --bg-elev: #ffffff;
+        --bg-card: #ffffff;
+        --bg-code: #f1f5f9;
+        --border: #cbd5e1;
+        --border-subtle: #e2e8f0;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --text-dim: #64748b;
+        --accent: #0969da;
+        --accent-soft: rgba(9, 105, 218, 0.09);
+        --done: #1a7f37;
+        --done-bg: rgba(26, 127, 55, 0.11);
+        --next: #9a6700;
+        --next-bg: rgba(154, 103, 0, 0.12);
+        --plan: #57606a;
+        --plan-bg: rgba(87, 96, 106, 0.11);
+        --warn: #cf222e;
+        --warn-bg: rgba(207, 34, 46, 0.09);
+        --purple: #8250df;
+        --purple-bg: rgba(130, 80, 223, 0.10);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      font-size: 15px;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; }
+
+    code, pre {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+    }
+
+    code {
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      padding: 0.12em 0.38em;
+      border-radius: 4px;
+    }
+
+    pre {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.15rem;
+      overflow-x: auto;
+      line-height: 1.45;
+      margin: 0.85rem 0;
+    }
+    pre code {
+      background: none;
+      border: 0;
+      padding: 0;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 270px minmax(0, 1fr);
+      max-width: 1460px;
+      margin: 0 auto;
+    }
+
+    aside.toc {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      padding: 1.75rem 1.25rem;
+      border-right: 1px solid var(--border);
+      background: var(--bg-elev);
+    }
+
+    aside.toc .brand {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 0.25rem;
+    }
+
+    aside.toc .brand-sub {
+      color: var(--text-muted);
+      font-size: 0.8rem;
+      margin-bottom: 1.25rem;
+    }
+
+    aside.toc nav ul {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    aside.toc nav li {
+      margin: 0.2rem 0;
+    }
+
+    aside.toc nav a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+      padding: 0.32rem 0.55rem;
+      border-radius: 5px;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+      text-decoration: none;
+    }
+
+    aside.toc nav a:hover {
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+
+    aside.toc .toc-section {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      margin: 1.15rem 0 0.35rem 0.55rem;
+    }
+
+    main {
+      padding: 2.25rem 3rem 5rem;
+      min-width: 0;
+    }
+
+    header.hero {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.75rem;
+      margin-bottom: 2.25rem;
+    }
+
+    .eyebrow {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      margin-bottom: 0.65rem;
+    }
+
+    h1 {
+      font-size: 2.15rem;
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      margin: 0 0 0.65rem;
+    }
+
+    .lead {
+      font-size: 1.06rem;
+      color: var(--text-muted);
+      max-width: 88ch;
+      margin: 0 0 1.35rem;
+    }
+
+    h2 {
+      font-size: 1.45rem;
+      letter-spacing: -0.015em;
+      margin: 2.75rem 0 0.85rem;
+      padding-bottom: 0.45rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h3 {
+      font-size: 1.12rem;
+      margin: 1.4rem 0 0.5rem;
+    }
+
+    h4 {
+      font-size: 0.95rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin: 1.2rem 0 0.45rem;
+    }
+
+    /* Summary KPI strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 0.85rem;
+      margin-top: 1.25rem;
+    }
+
+    .kpi {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem 1.05rem;
+    }
+
+    .kpi-label {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin-top: 0.2rem;
+    }
+
+    .kpi-note {
+      font-size: 0.78rem;
+      color: var(--text-dim);
+      margin-top: 0.15rem;
+    }
+
+    .progress-bar-wrap {
+      margin-top: 1.15rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem 1.05rem;
+    }
+
+    .progress-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.84rem;
+      margin-bottom: 0.45rem;
+    }
+
+    .progress-track {
+      height: 10px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: 999px;
+      overflow: hidden;
+      display: flex;
+    }
+
+    .progress-fill-done {
+      background: var(--done);
+      height: 100%;
+    }
+
+    .progress-fill-next {
+      background: var(--next);
+      height: 100%;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 0.14rem 0.5rem;
+      border-radius: 999px;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    .badge-done { color: var(--done); background: var(--done-bg); }
+    .badge-next { color: var(--next); background: var(--next-bg); }
+    .badge-plan { color: var(--plan); background: var(--plan-bg); }
+    .badge-arch { color: var(--purple); background: var(--purple-bg); }
+
+    /* Callouts */
+    .callout {
+      border-left: 3px solid var(--accent);
+      background: var(--bg-card);
+      border-top: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      border-radius: 0 8px 8px 0;
+      padding: 0.95rem 1.15rem;
+      margin: 1.1rem 0;
+    }
+
+    .callout-warn { border-left-color: var(--warn); background: var(--warn-bg); }
+    .callout-done { border-left-color: var(--done); }
+
+    .callout-title {
+      font-weight: 700;
+      font-size: 0.9rem;
+      margin-bottom: 0.3rem;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1rem 0 1.5rem;
+      font-size: 0.92rem;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 0.65rem 0.9rem;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--bg-elev);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+    }
+
+    tr:last-child td { border-bottom: 0; }
+
+    /* Two-column cards */
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 1rem;
+      margin: 1rem 0;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.1rem 1.2rem;
+    }
+
+    .card h3 {
+      margin-top: 0;
+      font-size: 1.02rem;
+    }
+
+    .card p {
+      margin: 0.45rem 0 0;
+      color: var(--text-muted);
+      font-size: 0.92rem;
+    }
+
+    /* Phase blocks */
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+      margin: 1rem 0 1.25rem;
+    }
+
+    .filter-btn {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .filter-btn:hover,
+    .filter-btn.active {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .phase-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.35rem 1.5rem;
+      margin-bottom: 1.35rem;
+    }
+
+    .phase-card[data-status="done"] { border-left: 4px solid var(--done); }
+    .phase-card[data-status="next"] { border-left: 4px solid var(--next); }
+    .phase-card[data-status="planned"] { border-left: 4px solid var(--border); }
+
+    .phase-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      border-bottom: 1px solid var(--border-subtle);
+      padding-bottom: 0.75rem;
+      margin-bottom: 0.9rem;
+    }
+
+    .phase-title {
+      font-size: 1.2rem;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .phase-meta {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .phase-cols {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 1.35rem;
+    }
+
+    .checklist {
+      list-style: none;
+      padding: 0;
+      margin: 0.4rem 0 0;
+    }
+
+    .checklist li {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.55rem;
+      padding: 0.34rem 0;
+      border-bottom: 1px dashed var(--border-subtle);
+      font-size: 0.91rem;
+    }
+
+    .checklist li:last-child { border-bottom: 0; }
+
+    .tick {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 0.06rem 0.38rem;
+      border-radius: 4px;
+      margin-top: 0.15rem;
+      flex-shrink: 0;
+    }
+
+    .tick-done { color: var(--done); background: var(--done-bg); }
+    .tick-next { color: var(--next); background: var(--next-bg); }
+    .tick-todo { color: var(--plan); background: var(--plan-bg); }
+
+    .svg-diagram {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.1rem;
+      margin: 1.1rem 0;
+      overflow-x: auto;
+    }
+
+    .svg-diagram svg {
+      display: block;
+      margin: 0 auto;
+      max-width: 100%;
+      height: auto;
+    }
+
+    footer {
+      margin-top: 3.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--text-dim);
+      font-size: 0.82rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.toc {
+        position: static;
+        height: auto;
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+      main { padding: 1.5rem 1.25rem 3.5rem; }
+      .phase-cols { grid-template-columns: 1fr; }
+    }
+
+    @media print {
+      aside.toc, .filter-bar { display: none; }
+      .layout { display: block; }
+      main { padding: 0; }
+      .phase-card { break-inside: avoid; }
+    }
+  </style>
+            <style>
+              .box-done { fill: rgba(63, 185, 80, 0.13); stroke: #3fb950; stroke-width: 1.6; rx: 8; }
+              .box-next { fill: rgba(210, 153, 34, 0.15); stroke: #d29922; stroke-width: 1.8; rx: 8; }
+              .box-plan { fill: rgba(139, 148, 158, 0.10); stroke: #6e7681; stroke-width: 1.5; rx: 8; }
+              .box-seam { fill: rgba(188, 140, 255, 0.14); stroke: #bc8cff; stroke-width: 2; stroke-dasharray: 6 4; rx: 8; }
+              .lbl-title { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e6edf3; }
+              .lbl-sub { font: 12px ui-sans-serif, -apple-system, sans-serif; fill: #9198a1; }
+              .lbl-tag-done { font: 700 10px ui-monospace, monospace; fill: #3fb950; }
+              .lbl-tag-next { font: 700 10px ui-monospace, monospace; fill: #d29922; }
+              .lbl-tag-plan { font: 700 10px ui-monospace, monospace; fill: #9198a1; }
+              @media (prefers-color-scheme: light) {
+                .lbl-title { fill: #0f172a; }
+                .lbl-sub { fill: #475569; }
+                .lbl-tag-done { fill: #1a7f37; }
+                .lbl-tag-next { fill: #9a6700; }
+                .lbl-tag-plan { fill: #57606a; }
+              }
+            </style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="brand">carbyne</div>
+    <div class="brand-sub">Phase 7 · Portable OS Layer, macOS &amp; iOS</div>
+    <nav>
+      <div class="toc-section">Direction</div>
+      <ul>
+        <li><a href="#summary">1. Summary &amp; Decisions</a></li>
+        <li><a href="#principles">2. Portability Principles</a></li>
+        <li><a href="#layers">3. Layering &amp; the OS Contract</a></li>
+      </ul>
+      <div class="toc-section">One Story per Concern</div>
+      <ul>
+        <li><a href="#errors">4.1 Errors</a></li>
+        <li><a href="#entry">4.2 Entry, Embedding &amp; Exit</a></li>
+        <li><a href="#memory">4.3 Memory</a></li>
+        <li><a href="#time">4.4 Time &amp; Suspension</a></li>
+        <li><a href="#entropy">4.5 Entropy</a></li>
+        <li><a href="#cpu">4.6 CPU, Topology &amp; Placement</a></li>
+        <li><a href="#threads">4.7 Threads &amp; Wait/Wake</a></li>
+        <li><a href="#io">4.8 I/O Completion Backends</a></li>
+        <li><a href="#fs">4.9 Files, Paths &amp; Durability</a></li>
+        <li><a href="#net">4.10 Networking</a></li>
+        <li><a href="#signals">4.11 Signals</a></li>
+        <li><a href="#process">4.12 Processes</a></li>
+        <li><a href="#sysint">4.13 DNS &amp; TLS Trust</a></li>
+        <li><a href="#caps">4.14 Capability Matrix</a></li>
+      </ul>
+      <div class="toc-section">Engineering</div>
+      <ul>
+        <li><a href="#ffi">5. Darwin FFI Discipline</a></li>
+        <li><a href="#toolchain">6. Toolchain &amp; Nix</a></li>
+        <li><a href="#testing">7. Testing &amp; CI</a></li>
+      </ul>
+      <div class="toc-section">Milestones</div>
+      <ul>
+        <li><a href="#m0"><span>M0 · Portable Contract (Linux)</span> <span class="badge badge-next">NEXT</span></a></li>
+        <li><a href="#m1"><span>M1 · Darwin Foundation</span> <span class="badge badge-plan">PLANNED</span></a></li>
+        <li><a href="#m2"><span>M2 · Darwin I/O Runtime</span> <span class="badge badge-plan">PLANNED</span></a></li>
+        <li><a href="#m3"><span>M3 · Darwin Proc &amp; System</span> <span class="badge badge-plan">PLANNED</span></a></li>
+        <li><a href="#m4"><span>M4 · iOS Simulator</span> <span class="badge badge-plan">PLANNED</span></a></li>
+        <li><a href="#m5"><span>M5 · iOS Device</span> <span class="badge badge-plan">DEFERRED</span></a></li>
+      </ul>
+      <div class="toc-section">Review</div>
+      <ul>
+        <li><a href="#decisions">8. Open Decisions</a></li>
+        <li><a href="#evidence">9. Evidence Log</a></li>
+      </ul>
+    </nav>
+  </aside>
+
+  <main>
+    <header class="hero">
+      <div class="eyebrow">PLAN · DRAFT FOR REVIEW · 2026-12-08</div>
+      <h1><code>carbyne</code> on macOS &amp; iOS, and a Portable OS Layer for Everything After</h1>
+      <p class="lead">
+        This plan brings <code>carbyne</code> to <code>aarch64-apple-darwin</code>, <code>aarch64-apple-ios-sim</code>
+        and <code>aarch64-apple-ios</code> through Apple's only supported kernel interface, <code>libSystem.B.dylib</code>.
+        It first reshapes the Linux-only <code>carbyne-sys</code> surface into a portable OS contract so a program written
+        against <code>carbyne</code> reads the same on every platform, and so Windows and WebAssembly become additional
+        backends rather than another refactor.
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">New Targets</div>
+          <div class="kpi-value">3</div>
+          <div class="kpi-note">macOS, iOS simulator, iOS device (arm64 only)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Milestones</div>
+          <div class="kpi-value" id="kpi-phases">—</div>
+          <div class="kpi-note">M0 is a Linux-only refactor</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Deliverables Tracked</div>
+          <div class="kpi-value" id="kpi-items">—</div>
+          <div class="kpi-note" id="kpi-items-note">Computed from milestone checklists</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Darwin Link Surface</div>
+          <div class="kpi-value">libSystem only</div>
+          <div class="kpi-note">No crt objects, no static libc, no <code>libc</code> crate</div>
+        </div>
+      </div>
+
+      <div class="progress-bar-wrap">
+        <div class="progress-header">
+          <span><strong>Plan Completion</strong></span>
+          <span id="progress-label" style="font-family: var(--font-mono);">—</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill-done" id="bar-done" style="width: 0%;"></div>
+          <div class="progress-fill-next" id="bar-next" style="width: 0%;"></div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================== -->
+    <section id="summary">
+      <h2>1. Summary &amp; Decisions Already Made</h2>
+      <table>
+        <thead>
+          <tr><th style="width: 28%;">Decision</th><th>Outcome</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Kernel interface on Apple</strong></td>
+            <td>
+              Call only public symbols of <code>libSystem.B.dylib</code>. No raw <code>svc #0x80</code> syscalls, no static
+              linking, no private SPI (<code>__ulock_*</code>, <code>kevent_qos</code>, <code>bsdthread_*</code>, <code>__pthread_*</code>).
+              XNU syscall numbers and argument layouts are not API; Go's <code>gettimeofday</code> breakage on macOS 10.12 is
+              the reference failure. Linux keeps its direct-syscall, fully static design.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Architectures</strong></td>
+            <td><code>arm64</code> only. No <code>x86_64-apple-darwin</code> or <code>x86_64-apple-ios</code> (Intel simulator).</td>
+          </tr>
+          <tr>
+            <td><strong>Minimum OS versions</strong></td>
+            <td>
+              Support an Apple OS release while Apple still ships security updates for it. Today that means
+              <strong>macOS 15.0</strong>. iOS gets <strong>18.0</strong>, the same Darwin generation, pending confirmation
+              (<a href="#decisions">D4</a>). Every API in this plan is available at these floors, so there is no weak linking
+              and no runtime fallback code.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Hermetic tooling</strong></td>
+            <td>
+              macOS builds use only Nix-provided tools: clang, Apple's open-source <code>ld64</code>, and the nixpkgs
+              <code>apple-sdk</code>. <strong>Approved exception:</strong> the iOS SDKs and simulator runtimes can't be
+              redistributed, so iOS builds use a host Xcode. The flake checks for an exact pinned Xcode version and fails
+              fast on a mismatch.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Miri on Darwin</strong></td>
+            <td>
+              <code>libc</code> is allowed as a <code>[target.'cfg(miri)'.dependencies]</code> entry of <code>carbyne-sys</code>
+              only. Miri's Darwin shims read type layouts from it. It is never compiled into a real build.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Sequencing</strong></td>
+            <td>
+              M0 is a behavior-preserving portability refactor on Linux. Then macOS (M1–M3), then the iOS simulator (M4).
+              iOS device support (M5) is deferred until it can be tested in CI.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="principles">
+      <h2>2. Portability Principles</h2>
+      <div class="card-grid">
+        <div class="card">
+          <h3>1. Same program, same meaning</h3>
+          <p>
+            Portable APIs have one documented semantic on every platform. When platforms differ, the API names the
+            difference in its types rather than leaving it to platform behavior. One example is <code>Clock::Monotonic</code>
+            versus <code>Clock::Boot</code> (one stops during suspend, the other doesn't).
+          </p>
+        </div>
+        <div class="card">
+          <h3>2. No lowest common denominator</h3>
+          <p>
+            The contract describes <em>what</em> happens, never which kernel mechanism does it. Linux keeps io_uring with
+            registered buffers and fixed files. Darwin uses <code>kqueue</code> plus disk workers. Each backend uses the best
+            supported mechanism on its platform.
+          </p>
+        </div>
+        <div class="card">
+          <h3>3. Platform extras are explicit</h3>
+          <p>
+            Anything that exists on one platform only lives under <code>carbyne_sys::os::linux</code> or
+            <code>carbyne_sys::os::darwin</code>, gated by <code>cfg</code>. Using one is a visible, greppable decision,
+            never an accident of what happened to compile.
+          </p>
+        </div>
+        <div class="card">
+          <h3>4. Honest capabilities</h3>
+          <p>
+            Every platform publishes a <code>const</code> <code>PlatformCaps</code>. Unsupported operations return
+            <code>ErrorKind::Unsupported</code>, never a silent no-op or an approximation. Because the caps are compile-time
+            constants, branches on them fold away.
+          </p>
+        </div>
+        <div class="card">
+          <h3>5. The simulator is the reference platform</h3>
+          <p>
+            <code>SimEngine</code> implements the same contract. One seed must produce the same trace hash on every host
+            (Linux x86_64/arm64, macOS, iOS simulator). That makes any host-dependent leak into program logic a test failure.
+          </p>
+        </div>
+        <div class="card">
+          <h3>6. Explicit memory still rules</h3>
+          <p>
+            No backend allocates behind the caller's back. Darwin disk-worker stacks, kqueue event arrays and spawn
+            argument blocks are carved from the caller's <code>Arena</code> at startup, just like io_uring rings on Linux.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="layers">
+      <h2>3. Layering &amp; the OS Contract</h2>
+      <p>
+        Today the portable crates (rings 1–4: collections, bytes, math, hash, crypto, encoding and so on) are already
+        OS-free. The coupling sits in three places. <code>carbyne-sys</code> exposes <code>sys::*</code> Linux items publicly.
+        The runtime has 26 <code>cfg(target_os = "linux")</code> sites. And <code>Errno</code> numbers appear in public
+        signatures in 12 crates. The new shape:
+      </p>
+<pre><code>carbyne_sys::os                portable contract (what programs use)
+  ├─ error    OsError, ErrorKind
+  ├─ start    ProcessArgs, StartInfo, entry!, embed::attach
+  ├─ mem      page_size, reserve, prefault, protect, budget
+  ├─ time     Clock::{Monotonic, Boot, Wall}, resolution
+  ├─ entropy  fill
+  ├─ cpu      CpuFeatures, Topology, CoreClass, Placement
+  ├─ thread   spawn (caller stack), join, set_name
+  ├─ wait     wait_on_u32, wake_one, wake_all
+  ├─ process  ProcessHandle, SpawnSpec, ExitStatus
+  ├─ signal   Signal, SignalSet
+  ├─ caps     PlatformCaps (const per target)
+  ├─ linux    cfg(target_os = "linux") extras: io_uring raw, pidfd, CpuSet pinning, auxv, huge pages
+  └─ darwin   cfg(target_vendor = "apple") extras: F_BARRIERFSYNC, QoS classes, apple[] strings
+
+carbyne_sys::imp (private)     one backend per platform, identical item set
+  ├─ linux/          (existing code, moved behind the contract)
+  ├─ darwin/         macOS + iOS; cfg(target_os = "ios") for the small differences
+  │   └─ ffi.rs      the only file with `extern "C"` declarations
+  └─ unsupported/    every item returns ErrorKind::Unsupported; template for new ports</code></pre>
+      <h3>How the contract is enforced</h3>
+      <ul>
+        <li>The portable modules are thin <code>#[inline]</code> wrappers calling <code>imp::*</code>. Each backend must define the same items with the same signatures. A missing or drifted item is a compile error on that target.</li>
+        <li>CI runs <code>cargo check</code> and <code>clippy</code> for every target on every PR: <code>x86_64-unknown-linux-gnu</code>, <code>aarch64-unknown-linux-gnu</code>, <code>aarch64-apple-darwin</code>, <code>aarch64-apple-ios</code> and <code>aarch64-apple-ios-sim</code>. Checking doesn't link, so this runs on Linux runners.</li>
+        <li>The <code>unsupported</code> backend compiles everywhere. It lets the Apple targets type-check during M0, and it becomes the starting point for Windows and WASI.</li>
+        <li>The runtime exposes <code>OsReactor</code>, an alias for <code>UringReactor</code> on Linux and <code>KqueueReactor</code> on Darwin. Both offer the same driving API (<code>new_in</code>, <code>spawn</code>, <code>tick</code>, <code>run_until_done</code>, <code>shutdown_and_drain</code>), and <code>rt_conformance_suite</code> runs against each of them and against <code>SimEngine</code>.</li>
+      </ul>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="errors">
+      <h2>4. One Story per Concern</h2>
+      <h3>4.1 Errors: <code>OsError</code> replaces <code>Errno</code></h3>
+      <p>
+        <code>Errno</code> is a Linux number, and its public constants are Linux values (<code>EAGAIN = 11</code>; Darwin uses
+        35). It appears in roughly 800 call sites outside <code>carbyne-sys</code>. Programs need a portable classification
+        to branch on. Diagnostics still need the exact platform code.
+      </p>
+<pre><code>/// 8 bytes, Copy. Programs branch on `kind()`; `code()` is for logs and tests.
+pub struct OsError { kind: ErrorKind, space: CodeSpace, code: u32 }
+
+#[non_exhaustive]
+pub enum ErrorKind {
+    NotFound, PermissionDenied, AlreadyExists, WouldBlock, Interrupted, TimedOut, Canceled,
+    InvalidInput, OutOfMemory, NoSpace, QuotaExceeded, TooManyOpenFiles, Busy, BadHandle,
+    NotADirectory, IsADirectory, DirectoryNotEmpty, CrossesDevices, NameTooLong, FileTooLarge,
+    TooManySymlinks, StaleHandle, ReadOnlyFilesystem, BrokenPipe, ConnectionRefused,
+    ConnectionReset, ConnectionAborted, NotConnected, AddrInUse, AddrNotAvailable,
+    NetworkUnreachable, HostUnreachable, MessageTooLarge, Protocol, Unsupported, Io, Other,
+}
+
+pub enum CodeSpace { Linux, Darwin, Win32, NtStatus, Wasi, Sim, Carbyne }</code></pre>
+      <ul>
+        <li><strong>Classification is total.</strong> Each backend has a <code>const fn classify(code) -&gt; ErrorKind</code> written as an exhaustive match. A test walks every code in the platform's <code>errno.h</code> (Linux UAPI, and the pinned Darwin SDK) and fails if any code reaches <code>Other</code> without being explicitly listed.</li>
+        <li><strong>Where an error came from stays visible.</strong> Errors the library makes up for itself (today's many <code>Errno::EINVAL</code> argument checks) use <code>CodeSpace::Carbyne</code>, so a log line never pretends the kernel said something it didn't. Simulator fault injection uses <code>CodeSpace::Sim</code> and picks kinds, never numbers, so one seed injects the same faults on every host.</li>
+        <li><strong>Completions stay small.</strong> <code>Completion.result</code> becomes <code>Result&lt;u32, OsError&gt;</code> (12 bytes). The io_uring reactor converts the negative CQE result once, at reap time.</li>
+        <li><strong>Migration is mechanical and lands in M0.</strong> <code>Errno::EINVAL</code> becomes <code>OsError::carbyne(ErrorKind::InvalidInput)</code>, and so on. Matches on specific errnos become matches on kinds. Linux behavior is unchanged and checked by the existing suites. <code>Errno</code> survives only inside <code>imp::linux</code> and <code>os::linux</code>.</li>
+        <li><code>#[non_exhaustive]</code> keeps adding Windows or WASI kinds non-breaking (<a href="#decisions">D5</a>).</li>
+      </ul>
+    </section>
+
+    <section id="entry">
+      <h3>4.2 Process Entry, Embedding &amp; Exit</h3>
+      <table>
+        <thead><tr><th style="width: 20%;">Mode</th><th style="width: 40%;">Linux</th><th>Darwin</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>Executable</strong> (<code>entry!(main)</code>)</td>
+            <td>Static ELF <code>_start</code> reads argc/argv/envp/auxv from the initial stack (unchanged).</td>
+            <td>
+              <code>entry!</code> exports <code>main(argc, argv, envp, apple)</code>. dyld calls it through <code>LC_MAIN</code>
+              after <code>libSystem</code>'s initializer. No crt objects are linked.
+            </td>
+          </tr>
+          <tr>
+            <td><strong>Embedded</strong> (<code>embed::attach()</code>)</td>
+            <td>For <code>hosted</code> builds and a future <code>cdylib</code>.</td>
+            <td>
+              <strong>Required on iOS</strong>, where the app owns <code>main</code>. carbyne is built as a
+              <code>staticlib</code>. The host calls one <code>extern "C"</code> init, which caches CPU features, page size
+              and the timebase, then hands the runtime threads it created itself.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <ul>
+        <li><code>ProcessArgs</code> keeps <code>args()</code> and <code>env()</code>. The ELF auxv moves behind <code>StartInfo</code>, which offers portable accessors (<code>executable_path()</code>, <code>startup_random()</code> → <code>Option</code>) and platform data through <code>os::linux::auxv(&amp;start)</code> or <code>os::darwin::apple_strings(&amp;start)</code>. <code>AuxEntries</code> and <code>AuxKey</code> leave the crate root.</li>
+        <li><code>exit(code)</code> maps to <code>exit_group</code> on Linux and <code>_exit</code> on Darwin. Calling <code>exit</code> would run atexit handlers carbyne never registered.</li>
+        <li>The panic handler stays in <code>carbyne-sys</code>. On Darwin it should end in <code>abort()</code> so the system crash reporter captures a report (<a href="#decisions">D3</a>).</li>
+      </ul>
+    </section>
+
+    <section id="memory">
+      <h3>4.3 Memory</h3>
+      <ul>
+        <li><strong>Page size becomes a runtime value.</strong> <code>os::mem::page_size()</code> returns 16 KiB on Apple arm64 (measured). Linux arm64 can be 4, 16 or 64 KiB. <code>MemoryMap</code> guard pages, alignment and prefaulting use it instead of literal <code>4096</code> (for example <code>carbyne-alloc/src/map.rs:443</code>). <code>Align::PAGE_4K</code> remains as an alignment that callers choose.</li>
+        <li><strong>Prefaulting</strong> is one portable call. Linux uses <code>MADV_POPULATE_WRITE</code> with a fallback. Darwin has no populate flag, so it writes one byte per OS page.</li>
+        <li><strong>Huge pages are a hint:</strong> <code>HugePages::{Off, Prefer, Require}</code>. Darwin arm64 has no superpages for anonymous memory, so <code>Prefer</code> is ignored there and <code>Require</code> returns <code>Unsupported</code>.</li>
+        <li><strong>Memory budget.</strong> <code>os::mem::budget()</code> returns the most this process may use. iOS reports <code>os_proc_available_memory()</code>, because jetsam kills processes over their limit. Linux reports the cgroup v2 <code>memory.max</code>. macOS returns <code>None</code>. The "reserve everything up front" pattern sizes itself from this value, never from a guess.</li>
+        <li><strong>Cache line size</strong> becomes a per-target constant, <code>carbyne_sys::CACHE_LINE</code>: 128 bytes on Apple arm64 (measured), 64 elsewhere. The hard-coded <code>#[repr(align(64))]</code> hot structs move to a <code>CachePadded&lt;T&gt;</code> that uses <code>cfg_attr</code>, because <code>repr(align)</code> can't take a constant.</li>
+      </ul>
+    </section>
+
+    <section id="time">
+      <h3>4.4 Time &amp; Suspension</h3>
+      <table>
+        <thead><tr><th style="width: 22%;">Clock</th><th style="width: 22%;">Meaning</th><th style="width: 28%;">Linux</th><th>Darwin</th></tr></thead>
+        <tbody>
+          <tr><td><code>Clock::Monotonic</code></td><td>Stops while the system or app is suspended. All runtime timers use this.</td><td><code>CLOCK_MONOTONIC</code> (vDSO)</td><td><code>mach_absolute_time</code> × timebase (125/3 measured, ≈41.7 ns ticks)</td></tr>
+          <tr><td><code>Clock::Boot</code></td><td>Keeps counting through suspend.</td><td><code>CLOCK_BOOTTIME</code></td><td><code>mach_continuous_time</code></td></tr>
+          <tr><td><code>Clock::Wall</code></td><td>Civil time; can jump.</td><td><code>CLOCK_REALTIME</code></td><td><code>clock_gettime(CLOCK_REALTIME)</code></td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>The Darwin timebase is read once at startup. Tick-to-nanosecond conversion uses checked 128-bit math and is property-tested against <code>clock_gettime_nsec_np(CLOCK_UPTIME_RAW)</code>.</li>
+        <li><code>os::time::resolution(clock)</code> reports the real granularity, so the simulator and benchmarks don't assume nanosecond precision.</li>
+        <li><strong>Suspension becomes a first-class event</strong>, mainly because iOS suspends apps. The runtime detects a jump in <code>Boot − Monotonic</code> and surfaces a <code>Resumed { gap }</code> notification so applications can revalidate connections. The simulator gains a matching "suspend node" fault: the clocks freeze, then sockets reset on resume.</li>
+        <li>This corrects <code>PLAN.html</code> 7.2, which named <code>mach_continuous_time</code> as the monotonic source. That clock counts through sleep, so it corresponds to Linux's <code>CLOCK_BOOTTIME</code>, not <code>CLOCK_MONOTONIC</code>.</li>
+      </ul>
+    </section>
+
+    <section id="entropy">
+      <h3>4.5 Entropy</h3>
+      <p>
+        <code>os::entropy::fill(&amp;mut [u8])</code> uses <code>getrandom</code> on Linux and <code>getentropy</code> on Darwin.
+        <code>getentropy</code> accepts at most 256 bytes per call, so the backend loops in chunks. In the simulator, all
+        entropy comes from the seed, as it does today.
+      </p>
+    </section>
+
+    <section id="cpu">
+      <h3>4.6 CPU Features, Topology &amp; Placement</h3>
+      <ul>
+        <li><strong>CPU feature detection:</strong> <code>CpuFeatures</code> stays the same bitmask. Linux reads <code>AT_HWCAP</code>/<code>AT_HWCAP2</code>; Darwin reads <code>sysctlbyname("hw.optional.arm.FEAT_*")</code> once at startup. A test checks that the two detection tables agree on feature names.</li>
+        <li><strong>Topology:</strong> <code>Topology</code> reports logical CPUs, cores with a <code>CoreClass::{Performance, Efficiency}</code>, and cache sizes. On Darwin this comes from <code>hw.perflevelN.*</code> (10 performance and 4 efficiency cores measured on this machine). On Linux it keeps parsing sysfs.</li>
+        <li><strong>Placement expresses intent:</strong> <code>Placement::{Any, Class(CoreClass), Spread}</code>. Linux turns this into <code>CpuSet</code> pinning, which also remains available directly as <code>os::linux::Pin(CpuSet)</code>. Apple Silicon has no affinity API, so Darwin maps placement to QoS classes (<code>QOS_CLASS_USER_INTERACTIVE</code> for performance-class shards). <code>ShardedConfig</code> takes a <code>Placement</code> instead of a <code>CpuSet</code>.</li>
+        <li>Linux SO_REUSEPORT cBPF steering stays a Linux extra. Portable accept distribution is covered in <a href="#net">4.10</a>.</li>
+      </ul>
+    </section>
+
+    <section id="threads">
+      <h3>4.7 Threads &amp; Wait/Wake</h3>
+      <ul>
+        <li><strong>Spawning threads:</strong> <code>os::thread::spawn(ThreadSpec { stack, name, placement })</code> always takes a caller-provided, pre-faulted stack region with a guard page. Linux keeps <code>clone3</code>. Darwin uses <code>pthread_create</code> with <code>pthread_attr_setstack</code>. Darwin threads <em>must</em> go through pthread, because <code>libSystem</code> keeps per-thread state (<code>errno</code>, TSD) in structures that pthread sets up.</li>
+        <li><strong>Joining:</strong> Linux waits on the <code>CLONE_CHILD_CLEARTID</code> futex; Darwin uses <code>pthread_join</code>. Darwin can only name the calling thread, so the new thread applies its own name before running the entry function.</li>
+        <li><strong>Wait/wake:</strong> <code>os::wait::{wait_on_u32, wake_one, wake_all}</code> replaces <code>sys::futex</code> in portable code. Darwin uses the public <code>os_sync_wait_on_address</code> family (macOS 14.4+, so inside our floor), with the timed variant on <code>OS_CLOCK_MACH_ABSOLUTE_TIME</code>. <code>__ulock_wait</code> is private and banned.</li>
+        <li><strong>Waiting on several words:</strong> <code>futex_waitv</code> has no Darwin equivalent. Portable code may wait on only one word. A shard that sleeps on several sources sleeps in its reactor (<code>kevent</code> with <code>EVFILT_USER</code> on Darwin) instead.</li>
+      </ul>
+    </section>
+
+    <section id="io">
+      <h3>4.8 I/O Completion Backends</h3>
+      <p>
+        The completion seam stays: the executor stages <code>Submission</code>s, a backend drains them, and
+        <code>Completion</code>s come back keyed by <code>SlotKey</code>. Two things change:
+      </p>
+      <ul>
+        <li>The <strong>op set is audited for portability</strong> in M0. Each op is documented by what it does, not by its io_uring opcode. io_uring-only refinements (<code>accept_direct</code>, fixed files, registered and provided buffers, multishot, <code>MSG_RING</code>) become backend capabilities the executor checks. Their absence never changes program-visible results. <code>RawIoHandle::DirectSlot</code> simply never appears on Darwin.</li>
+        <li><code>decode_statx_buffer</code> and similar Linux encodings move into <code>imp::linux</code>. Portable code sees <code>FileStat</code>.</li>
+      </ul>
+      <h4><code>KqueueReactor</code> (Darwin, one per shard)</h4>
+      <table>
+        <thead><tr><th style="width: 24%;">Work</th><th>Mechanism</th></tr></thead>
+        <tbody>
+          <tr><td>Socket accept, connect, send, recv, sendmsg, recvmsg</td><td>Try the non-blocking syscall at flush time. On <code>WouldBlock</code>, register <code>EVFILT_READ</code>/<code>EVFILT_WRITE</code> with <code>EV_DISPATCH</code> and <code>udata = SlotKey</code>, retry when the filter fires, then post a <code>Completion</code>. Connect completes on writability, followed by <code>SO_ERROR</code>.</td></tr>
+          <tr><td>Batching</td><td>All registration changes from one tick and the reaping of ready events happen in a single <code>kevent64</code> call. The event array is carved from the arena.</td></tr>
+          <tr><td>Timers</td><td>The executor's existing <code>TimerWheel</code> computes the next deadline and passes it as the <code>kevent64</code> timeout. No <code>EVFILT_TIMER</code> objects.</td></tr>
+          <tr><td>Cross-shard wakeups</td><td><code>EVFILT_USER</code> with one ident per shard. Peers fire it with <code>NOTE_TRIGGER</code>.</td></tr>
+          <tr><td>Files and metadata (read, write, fsync, open, stat, mkdir, unlink, rename, fallocate)</td><td>A bounded pool of disk worker threads per shard, sized in config. Stacks and SPSC request/completion rings come from the arena. Workers sleep on <code>os_sync</code> and signal the shard via <code>EVFILT_USER</code>. This keeps APFS cache misses off the reactor thread. <code>EVFILT_AIO</code> is not used.</td></tr>
+          <tr><td>Cancellation</td><td>Socket ops waiting on a filter are cancelled immediately (<code>Canceled</code>). A disk op already running in a worker can't be interrupted; it completes, and the executor discards the result the same way it handles a late io_uring CQE.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="fs">
+      <h3>4.9 Files, Paths &amp; Durability</h3>
+      <ul>
+        <li><strong>Opening paths:</strong> <code>OpenHow</code> keeps its portable fields. <code>RESOLVE_BENEATH</code> maps to Darwin <code>O_RESOLVE_BENEATH</code> (macOS 15+), and <code>RESOLVE_NO_SYMLINKS</code> maps to <code>O_NOFOLLOW_ANY</code>. Linux-only resolve flags (<code>NO_MAGICLINKS</code>, <code>NO_XDEV</code>, <code>IN_ROOT</code>) return <code>Unsupported</code> on Darwin rather than being silently dropped.</li>
+        <li><strong>Durability gets three named strengths</strong>, because <code>fsync</code> on macOS does not flush the drive cache:
+          <ul>
+            <li><code>Sync::Data</code>: <code>fdatasync</code> on Linux, <code>F_FULLFSYNC</code> on Darwin (Darwin has no cheaper durable data-only sync).</li>
+            <li><code>Sync::Full</code>: <code>fsync</code> on Linux, <code>F_FULLFSYNC</code> on Darwin.</li>
+            <li><code>Sync::Barrier</code> (ordering only, not durability): <code>F_BARRIERFSYNC</code> on Darwin, <code>fdatasync</code> on Linux. <code>carbyne-storage</code>'s WAL is reviewed to pick the right strength at each call site.</li>
+          </ul>
+        </li>
+        <li><strong>Direct I/O:</strong> Linux <code>O_DIRECT</code> maps to <code>F_NOCACHE</code> on Darwin. <code>F_NOCACHE</code> has no alignment rules and is not a true cache bypass, so <code>PlatformCaps::direct_io</code> reports <code>CacheHint</code> rather than <code>Bypass</code>, and the alignment errors in <code>DirectAlignError</code> become Linux-only.</li>
+        <li><strong>App container paths (iOS).</strong> <code>os::paths::{temp_dir, cache_dir}</code> use <code>confstr(_CS_DARWIN_USER_TEMP_DIR / _CS_DARWIN_USER_CACHE_DIR)</code>, which are <code>libSystem</code> calls and need no Foundation. These are the only writable locations inside the iOS sandbox.</li>
+      </ul>
+    </section>
+
+    <section id="net">
+      <h3>4.10 Networking</h3>
+      <ul>
+        <li><strong>Socket address layouts:</strong> <code>carbyne-net</code>'s raw socket-address encoding becomes per-platform. Darwin <code>sockaddr_in</code>/<code>sockaddr_in6</code> carry a leading <code>sin_len</code> byte, and <code>AF_INET6</code> is 30. The ABI conformance test (<a href="#ffi">§5</a>) checks the layouts.</li>
+        <li><strong>SIGPIPE:</strong> Darwin has no <code>MSG_NOSIGNAL</code>. Every socket carbyne creates gets <code>SO_NOSIGPIPE</code>, and pipes rely on SIGPIPE being ignored for the process (see <a href="#signals">4.11</a>). The result matches Linux: a write to a closed peer returns <code>BrokenPipe</code>.</li>
+        <li><strong>Accept distribution:</strong> <code>AcceptStrategy::{PerShardListener, SharedListener}</code>. Linux defaults to per-shard <code>SO_REUSEPORT</code> listeners with cBPF steering. Darwin <code>SO_REUSEPORT</code> isn't known to load-balance, so its default is one listening socket registered in every shard's kqueue with <code>EV_DISPATCH</code>; the shard that wins <code>accept</code> keeps the connection. M2 verifies Darwin's <code>SO_REUSEPORT</code> behavior experimentally before this default is locked in.</li>
+      </ul>
+    </section>
+
+    <section id="signals">
+      <h3>4.11 Signals</h3>
+      <ul>
+        <li><strong>Portable types:</strong> <code>Signal</code> is an enum. Numbers differ between platforms, so raw numbers stay inside the backends. <code>SignalSet</code> is portable.</li>
+        <li><strong>Delivery:</strong> Linux keeps blocked signals read through <code>signalfd</code>. Darwin uses <code>EVFILT_SIGNAL</code> on the designated shard's kqueue.</li>
+        <li><strong>Darwin disposition rule.</strong> For watched signals, carbyne installs an empty <code>sigaction</code> handler, never <code>SIG_IGN</code>. Ignoring <code>SIGCHLD</code> makes the kernel reap children automatically, which would destroy exit statuses (<a href="#process">4.12</a>). M3 confirms experimentally how <code>EVFILT_SIGNAL</code> interacts with the signal mask before committing to blocking versus handler-only.</li>
+        <li><strong>iOS:</strong> signal handling is reported as limited in <code>PlatformCaps</code>. Only SIGPIPE suppression is relied on there.</li>
+      </ul>
+    </section>
+
+    <section id="process">
+      <h3>4.12 Processes</h3>
+      <ul>
+        <li><strong>Process handles:</strong> <code>ProcessHandle</code> is portable. It wraps a pidfd on Linux and an unreaped pid on Darwin; a pid can't be reused until we reap it, so signalling it is race-free.</li>
+        <li><strong>Spawning on Darwin:</strong> <code>posix_spawn</code> with <code>POSIX_SPAWN_CLOEXEC_DEFAULT</code>, <code>SETSIGMASK</code> and <code>SETSIGDEF</code>. Inherited descriptors go through <code>addinherit_np</code> and <code>dup2</code> file actions, and the working directory through <code>posix_spawn_file_actions_addchdir</code>. Argument and environment blocks are built in caller-provided memory. Never <code>fork</code>.</li>
+        <li><strong>Exit status:</strong> register <code>EVFILT_PROC</code> with <code>NOTE_EXIT | NOTE_EXITSTATUS</code>, then call <code>waitpid(WNOHANG)</code> once right away. That closes the window where the child exits before the registration lands. Reap with <code>waitpid</code> when the event fires.</li>
+        <li><strong>iOS:</strong> <code>PlatformCaps::process_spawn = false</code>, and spawning returns <code>Unsupported</code>. iOS gates are set by <code>target_os</code>, never by probing at runtime, because the simulator's sandbox is looser than a real device's.</li>
+      </ul>
+    </section>
+
+    <section id="sysint">
+      <h3>4.13 DNS &amp; TLS Trust (System Integration)</h3>
+      <p>
+        Two parts of carbyne currently read Linux system files: the resolver reads <code>/etc/resolv.conf</code> and
+        <code>/etc/hosts</code>, and <code>TrustStore::load_pem_file_in</code> reads CA bundle paths. On Apple platforms
+        neither file is the source of truth.
+      </p>
+      <ul>
+        <li><strong>DNS.</strong> Darwin's resolver configuration (per-interface scoped resolvers, VPN split DNS, configuration profiles) lives in <code>configd</code>, not in <code>/etc/resolv.conf</code>. Proposal: on Darwin, a <code>SystemResolver</code> built on <code>DNSServiceGetAddrInfo</code>. It is part of <code>libSystem</code> (<code>libsystem_dnssd</code>), and its socket from <code>DNSServiceRefSockFD</code> plugs straight into the kqueue reactor. carbyne's own resolver stays available when given explicit nameservers, and stays the resolver under simulation (<a href="#decisions">D2</a>).</li>
+        <li><strong>TLS trust.</strong> The system trust policy (keychain roots, MDM-installed roots, user trust settings) is only reachable through <code>Security.framework</code>, which is not part of <code>libSystem</code>. On iOS, trust can't be exported at all; only <code>SecTrustEvaluateWithError</code> exists. Options are in <a href="#decisions">D1</a>.</li>
+      </ul>
+    </section>
+
+    <section id="caps">
+      <h3>4.14 Capability Matrix</h3>
+      <table>
+        <thead><tr><th>Capability</th><th>Linux</th><th>macOS</th><th>iOS sim</th><th>iOS device</th><th>Future Windows / WASI</th></tr></thead>
+        <tbody>
+          <tr><td>Executable entry (<code>entry!</code>)</td><td>yes</td><td>yes</td><td>yes (tests via <code>simctl spawn</code>)</td><td>no (embedded only)</td><td>yes / host-defined</td></tr>
+          <tr><td>Embedded mode</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td>yes / yes</td></tr>
+          <tr><td>Threads</td><td>clone3</td><td>pthread</td><td>pthread</td><td>pthread</td><td>yes / proposal-dependent</td></tr>
+          <tr><td>Process spawn</td><td>yes</td><td>yes</td><td>no (by policy)</td><td>no</td><td>yes / no</td></tr>
+          <tr><td>Signals</td><td>full</td><td>full</td><td>limited</td><td>limited</td><td>console events / no</td></tr>
+          <tr><td>Core pinning</td><td>yes</td><td>no (QoS)</td><td>no (QoS)</td><td>no (QoS)</td><td>yes / no</td></tr>
+          <tr><td>Huge pages</td><td>yes</td><td>no</td><td>no</td><td>no</td><td>large pages / no</td></tr>
+          <tr><td>Direct I/O</td><td>bypass</td><td>cache hint</td><td>cache hint</td><td>cache hint</td><td>bypass / no</td></tr>
+          <tr><td>Memory budget</td><td>cgroup</td><td>none</td><td>jetsam</td><td>jetsam</td><td>job object / linear memory</td></tr>
+          <tr><td>Filesystem scope</td><td>full</td><td>full</td><td>container</td><td>container</td><td>full / preopens</td></tr>
+          <tr><td>App suspension</td><td>rare</td><td>sleep</td><td>yes</td><td>yes</td><td>sleep / host</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="ffi">
+      <h2>5. Darwin FFI Discipline</h2>
+      <p>
+        We don't use the <code>libc</code> crate, so the correctness of our hand-written declarations has to be proven
+        mechanically.
+      </p>
+      <ul>
+        <li><strong>One file.</strong> All <code>extern "C"</code> items live in <code>imp/darwin/ffi.rs</code> under <code>#[link(name = "System", kind = "dylib")]</code>. Each function gets exactly one safe wrapper, and every <code>unsafe</code> block carries a SAFETY comment, as everywhere else in the repo.</li>
+        <li><strong>Variadics are declared variadic.</strong> On Apple arm64, variadic arguments go on the stack. We measured the failure: a fixed-arity <code>open(path, flags, 0600)</code> created a file with mode <code>0450</code>. <code>open</code>, <code>openat</code>, <code>fcntl</code> and <code>ioctl</code> are declared with <code>...</code>, and <code>clashing_extern_declarations</code> is denied.</li>
+        <li><strong>Header conformance test</strong> (<code>scripts/verify_darwin_abi.py</code>). A manifest lists every constant, struct size, field offset and function prototype we rely on. The script generates C that is compiled with the pinned clang against the macOS SDK and, from M4, the iOS SDKs. It checks two things:
+          <ul>
+            <li>Every prototype is assigned to a pointer of exactly our declared type, so a variadic or argument-type mismatch is a compile error.</li>
+            <li>The generated values match those emitted by a Rust <code>harness = false</code> test.</li>
+          </ul>
+        </li>
+        <li><strong>Binary audit</strong> (<code>scripts/verify_macho.py</code>, the counterpart of <code>verify_elf.py</code>). Every produced binary is checked for:
+          <ul>
+            <li>Load commands: arm64 only, <code>LC_BUILD_VERSION</code> with the expected platform and minimum OS, and <code>libSystem.B.dylib</code> as the only <code>LC_LOAD_DYLIB</code>, apart from any allowlist decided in <a href="#decisions">D1</a>.</li>
+            <li>Imports: every imported symbol appears in a checked-in allowlist of public APIs.</li>
+            <li>Instructions: no <code>svc</code> anywhere in our code (proving there are no raw syscalls), and no writes to <code>x18</code>, the Apple platform register.</li>
+            <li>Code signature: valid after <code>strip</code> (<code>codesign -v</code>).</li>
+          </ul>
+        </li>
+        <li><strong>Our own <code>memcpy</code> family is kept</strong> for parity with Linux, so performance and the Miri model match. If we define these symbols in our binary, our code uses our copies while <code>libSystem</code> keeps its own. Benchmarks in M1 compare both; switching to <code>libSystem</code>'s versions is a one-line change if they win.</li>
+      </ul>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="toolchain">
+      <h2>6. Toolchain &amp; Nix</h2>
+      <h3>macOS (fully hermetic)</h3>
+      <ul>
+        <li><strong>Rust targets:</strong> <code>rust-toolchain.toml</code> adds <code>aarch64-apple-darwin</code>, <code>aarch64-apple-ios</code> and <code>aarch64-apple-ios-sim</code>.</li>
+        <li><strong>Explicit SDK pin:</strong> the Darwin dev shells add an explicit <code>apple-sdk</code> pin (the newest nixpkgs ships) plus <code>darwinMinVersionHook "15.0"</code>. Today the clang wrapper, <code>ld64-956.6</code> and <code>apple-sdk-14.4</code> arrive implicitly through <code>rust-overlay</code> and default to a 14.0 minimum. That works, but by accident.</li>
+        <li><strong><code>.cargo/config.toml</code></strong> gets <code>[target.aarch64-apple-darwin]</code>: <code>panic=abort</code> and <code>-Wl,-dead_strip</code>. Keep <code>LC_UUID</code>: <code>ld64</code> derives it from the binary's content, so it is reproducible, and crash symbolication needs it.</li>
+        <li><strong>No <code>ld64.lld</code>:</strong> its flavor needs <code>-Z unstable-options</code> on stable Rust. The Nix <code>cc</code> wrapper with <code>ld64</code> is the supported path, and we verified it end to end.</li>
+        <li><strong>Fix <code>with-nix-env.sh</code>:</strong> its fast path trusts any <code>UV_PYTHON</code> plus a probe binary on <code>PATH</code>, so the rustup shim <code>~/.cargo/bin/cargo-miri</code> skipped the <code>miri</code> shell. The fix checks a marker variable that each shell sets.</li>
+      </ul>
+      <h3>iOS (approved Xcode exception)</h3>
+      <ul>
+        <li>A new <code>ios</code> dev shell wraps the host Xcode in the nixpkgs <code>xcodeenv</code> style. It verifies <code>xcodebuild -version</code> and the SDK build numbers against pinned values, exports <code>DEVELOPER_DIR</code>, and refuses to start on a mismatch. The error message says exactly which Xcode to install.</li>
+        <li>The iOS targets link with Xcode's own clang and linker, via a small flake-provided wrapper around <code>xcrun --sdk iphoneos|iphonesimulator clang</code>.</li>
+        <li>The simulator runtime is pinned by build number. <code>scripts/ios_sim.py</code> creates a named device of that runtime, boots it, runs test binaries with <code>xcrun simctl spawn</code>, and returns their exit codes.</li>
+      </ul>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="testing">
+      <h2>7. Testing &amp; CI</h2>
+      <table>
+        <thead><tr><th style="width: 24%;">Gate</th><th style="width: 30%;">Where</th><th>What it proves</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Cross-target check</strong></td><td>Linux runner, every PR, all 5 targets</td><td>The OS contract compiles everywhere; no Linux-only item leaks into portable code.</td></tr>
+          <tr><td><strong>Darwin suites</strong></td><td>GitHub arm64 macOS runners on the oldest supported release (15) and the latest</td><td>Every workspace suite passes on the real <code>libSystem</code> across our support window.</td></tr>
+          <tr><td><strong>Twin-backend conformance</strong></td><td>macOS</td><td><code>rt_conformance_suite</code> gives identical observable results on <code>KqueueReactor</code> and <code>SimEngine</code>.</td></tr>
+          <tr><td><strong>Cross-host determinism</strong></td><td>All hosts</td><td>The same seed produces the same simulator trace hash on Linux x86_64/arm64, macOS and the iOS simulator. The simulator uses a fixed virtual page size so host page size can't leak into arena layout.</td></tr>
+          <tr><td><strong>Miri</strong></td><td>macOS, <code>--target aarch64-apple-darwin</code></td><td>The <code>libSystem</code> boundary under Stacked and Tree Borrows. Miri has no <code>kqueue</code> shim, so runtime suites under Miri use the simulator, as they already do on Linux.</td></tr>
+          <tr><td><strong>FFI conformance and Mach-O audit</strong></td><td>macOS, and the iOS shell from M4</td><td>See <a href="#ffi">§5</a>.</td></tr>
+          <tr><td><strong>Crypto gates</strong></td><td>macOS</td><td>Wycheproof, differential, Dudect, <code>llvm-objdump</code> and zeroize. <code>ctgrind</code> stays Linux-only because Valgrind doesn't run on modern macOS; the constant-time code is shared, so Linux arm64 coverage carries over.</td></tr>
+          <tr><td><strong>iOS simulator suites</strong></td><td>macOS runner with the pinned Xcode</td><td>Embedded mode, capability gating, memory budget, and suites run through <code>simctl spawn</code>.</td></tr>
+        </tbody>
+      </table>
+      <div class="callout">
+        <div class="callout-title">Constant-time crypto on Apple Silicon: DIT</div>
+        Apple arm64 CPUs implement <code>FEAT_DIT</code> (Data Independent Timing), and Apple recommends enabling it around
+        cryptographic code. M1 adds a scoped guard in <code>carbyne-crypto</code> that sets <code>PSTATE.DIT</code> when
+        <code>CpuFeatures</code> reports it. That covers Apple Silicon, and Linux arm64 cores with ARMv8.4+.
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="milestones">
+      <h2>Milestones</h2>
+      <div class="filter-bar">
+        <button class="filter-btn active" data-filter="all">All</button>
+        <button class="filter-btn" data-filter="next">Next</button>
+        <button class="filter-btn" data-filter="plan">Planned</button>
+      </div>
+
+      <article class="phase-card" id="m0" data-status="next">
+        <div class="phase-head">
+          <h3 class="phase-title">M0 — Portable OS Contract, Landed on Linux</h3>
+          <div class="phase-meta"><span>carbyne-sys · io · runtime · all Errno users</span><span class="badge badge-next">NEXT</span></div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why</h4>
+            <p>
+              Separating "make the API portable" from "add a platform" means every API change is proven by the existing Linux
+              suites, QEMU matrix and Miri with no new platform code in the diff. When M1 starts, the contract is already
+              fixed and the Apple targets already type-check against the <code>unsupported</code> backend.
+            </p>
+            <h4>Exit Criteria</h4>
+            <ul>
+              <li>Linux behavior is unchanged: <code>just check</code>, <code>miri</code>, <code>test-qemu</code> and <code>verify-crypto</code> pass with identical benchmark baselines (within noise).</li>
+              <li>No crate outside <code>carbyne-sys</code> names <code>Errno</code>, <code>sys::*</code> or a <code>cfg(target_os = "linux")</code> item, except through <code>os::linux</code>.</li>
+              <li>The cross-target check job passes for all five targets.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span><code>OsError</code> / <code>ErrorKind</code> / <code>CodeSpace</code> plus a total, tested Linux classifier</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Migrate about 800 <code>Errno</code> sites in 12 crates, and <code>Completion.result</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>carbyne_sys::os</code> facade, <code>os::linux</code> extras, private <code>imp/linux</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>imp/unsupported</code> backend compiling on every target</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>ProcessArgs</code> / <code>StartInfo</code> split; auxv behind <code>os::linux</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Runtime page size, <code>CACHE_LINE</code>, <code>CachePadded</code>; remove literal 4096 page assumptions</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>Topology</code> / <code>CoreClass</code> / <code>Placement</code>; <code>ShardedConfig</code> takes <code>Placement</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>os::wait</code>, <code>os::thread</code>, <code>ProcessHandle</code>, <code>Signal</code>/<code>SignalSet</code> portable types</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>Clock::{Monotonic, Boot, Wall}</code> and <code>resolution()</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Submission op-set audit; io_uring extras become backend capabilities; <code>OsReactor</code> alias</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>Sync::{Data, Full, Barrier}</code>; WAL call sites reviewed</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>PlatformCaps</code> const and <code>os::mem::budget()</code> (cgroup v2)</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Cross-target <code>cargo check</code> + clippy CI job; <code>with-nix-env.sh</code> fast-path fix</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card" id="m1" data-status="plan">
+        <div class="phase-head">
+          <h3 class="phase-title">M1 — Darwin Foundation (<code>carbyne-sys</code> on macOS)</h3>
+          <div class="phase-meta"><span>imp/darwin · flake · scripts</span><span class="badge badge-plan">PLANNED</span></div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why</h4>
+            <p>
+              Everything above the OS layer is already portable. Once <code>carbyne-sys</code> runs on macOS, every ring
+              1–4 crate (crypto, compression, encoding and so on) runs its full suite there with no further work.
+            </p>
+            <h4>Exit Criteria</h4>
+            <ul>
+              <li>All ring 1–4 suites and the <code>carbyne-sys</code> suites pass on macOS 15 and on the latest release.</li>
+              <li><code>verify_macho.py</code> and <code>verify_darwin_abi.py</code> are clean. Miri on <code>aarch64-apple-darwin</code> is clean under Stacked and Tree Borrows.</li>
+              <li>The crypto gates pass on macOS, with DIT enabled.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span>Flake: explicit <code>apple-sdk</code> + min-version hook; toolchain targets; cargo config</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>entry!</code> → exported <code>main</code>; <code>_exit</code>; panic → <code>abort</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>imp/darwin/ffi.rs</code> with variadic-correct declarations</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>mem (16 KiB pages, touch prefault, guards, <code>mlock</code>), time (timebase), entropy</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>CpuFeatures</code> via sysctl; <code>Topology</code> via <code>hw.perflevelN</code>; QoS placement</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>pthread threads on caller stacks; <code>os_sync</code> wait/wake</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Total Darwin <code>classify()</code> checked against the SDK <code>errno.h</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>verify_darwin_abi.py</code> and <code>verify_macho.py</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Miri on Darwin (<code>cfg(miri)</code> <code>libc</code>); <code>run_miri.py --target</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>DIT guard in <code>carbyne-crypto</code>; <code>memcpy</code> family benchmarked against <code>libSystem</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>macOS CI jobs (oldest supported + latest)</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card" id="m2" data-status="plan">
+        <div class="phase-head">
+          <h3 class="phase-title">M2 — Darwin I/O Runtime (<code>KqueueReactor</code>)</h3>
+          <div class="phase-meta"><span>carbyne-runtime · carbyne-io · carbyne-net</span><span class="badge badge-plan">PLANNED</span></div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why</h4>
+            <p>
+              This is the step that makes applications run, and it is the strongest test of the seam: a readiness-based
+              kernel API underneath a completion-based contract.
+            </p>
+            <h4>Exit Criteria</h4>
+            <ul>
+              <li><code>rt_conformance_suite</code>, <code>rt_executor_suite</code>, <code>smp_suite</code> and <code>domain_suite</code> pass on macOS with <code>KqueueReactor</code>.</li>
+              <li>The cross-host determinism gate is green.</li>
+              <li>The HTTP server flagship serves the interop suite on macOS. Benchmark baselines are recorded.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span><code>KqueueReactor</code>: batched <code>kevent64</code>, socket ops, timers, <code>EVFILT_USER</code> wakeups</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Arena-backed disk worker pool with SPSC rings</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>File ops and <code>FileStat</code>; <code>O_RESOLVE_BENEATH</code> / <code>O_NOFOLLOW_ANY</code>; <code>F_FULLFSYNC</code> / <code>F_BARRIERFSYNC</code> / <code>F_NOCACHE</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Darwin sockaddr layouts; <code>SO_NOSIGPIPE</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Experiment on Darwin <code>SO_REUSEPORT</code>, then lock in the <code>AcceptStrategy</code> default</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>ShardedRuntime</code> on Darwin with QoS placement</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Cross-host determinism gate in CI</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card" id="m3" data-status="plan">
+        <div class="phase-head">
+          <h3 class="phase-title">M3 — Darwin Processes, Signals &amp; System Integration</h3>
+          <div class="phase-meta"><span>runtime process/signal · carbyne-dns · carbyne-tls</span><span class="badge badge-plan">PLANNED</span></div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Exit Criteria</h4>
+            <ul>
+              <li><code>process_signal_cli_suite</code> and <code>e2e_flagship_suite</code> pass on macOS.</li>
+              <li>The DNS and TLS interop examples resolve through the system configuration and verify against the system trust policy (as decided in D1/D2).</li>
+              <li>macOS reaches parity with Linux for every capability the matrix marks "yes".</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span><code>posix_spawn</code> spawn path; <code>EVFILT_PROC</code> exit plus race-closing <code>waitpid</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Experiment on <code>EVFILT_SIGNAL</code> vs signal mask; handler-not-<code>SIG_IGN</code> rule</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>SystemResolver</code> over <code>DNSServiceGetAddrInfo</code> (pending D2)</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>System TLS trust (pending D1)</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Update <code>PLAN.html</code> Phase 7.2 to point here and record macOS as done</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card" id="m4" data-status="plan">
+        <div class="phase-head">
+          <h3 class="phase-title">M4 — iOS Simulator</h3>
+          <div class="phase-meta"><span>ios shell · embed · caps</span><span class="badge badge-plan">PLANNED</span></div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why</h4>
+            <p>
+              The kernel layer is already shared with macOS. What's new is the hosting model: embedded startup, a sandbox,
+              memory limits and suspension. The simulator lets CI exercise all of these without signing infrastructure.
+            </p>
+            <h4>Exit Criteria</h4>
+            <ul>
+              <li>All workspace suites that apply on iOS pass under <code>simctl spawn</code>. Unsupported capabilities return <code>Unsupported</code>, with a test for each one.</li>
+              <li>An embedded-mode smoke test passes: a C host calls <code>embed::attach</code>, runs a shard and shuts it down cleanly.</li>
+              <li>The determinism gate includes the iOS simulator.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span><code>ios</code> dev shell with pinned Xcode version check</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>embed::attach</code> and <code>staticlib</code> packaging</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>iOS caps by <code>target_os</code>; container paths via <code>confstr</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>budget()</code> via <code>os_proc_available_memory</code></span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Suspension detection (<code>Resumed { gap }</code>) and the simulator "suspend node" fault</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>ABI conformance against the iOS SDKs</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>scripts/ios_sim.py</code> runner and CI job</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <article class="phase-card" id="m5" data-status="plan">
+        <div class="phase-head">
+          <h3 class="phase-title">M5 — iOS Device (Deferred)</h3>
+          <div class="phase-meta"><span>signing · harness app · devicectl</span><span class="badge badge-plan">DEFERRED</span></div>
+        </div>
+        <div class="phase-cols">
+          <div>
+            <h4>Why Deferred</h4>
+            <p>
+              Running on a real device needs an Apple Developer account, a signing identity and provisioning profiles in CI,
+              a minimal host app that embeds carbyne, and a device runner using <code>devicectl</code>. None of that changes
+              the library itself; it's test infrastructure that only makes sense once M4 is green.
+            </p>
+          </div>
+          <div>
+            <h4>Deliverables</h4>
+            <ul class="checklist">
+              <li><span class="tick tick-todo">TODO</span><span>Signing identity and provisioning for CI (pending D6)</span></li>
+              <li><span class="tick tick-todo">TODO</span><span>Minimal host app embedding the test runner</span></li>
+              <li><span class="tick tick-todo">TODO</span><span><code>devicectl</code> runner and device CI lane</span></li>
+            </ul>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="decisions">
+      <h2>8. Open Decisions for Review</h2>
+      <table>
+        <thead><tr><th style="width: 6%;">ID</th><th style="width: 30%;">Question</th><th>Recommendation</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>D1</td><td>How does TLS use the Apple system trust policy?</td>
+            <td>
+              carbyne's own verifier always runs, with caller-supplied roots, as today. On Apple platforms, add an opt-in
+              <code>SystemTrust</code> that also passes the chain carbyne has already validated to <code>SecTrustEvaluateWithError</code>.
+              This links <code>Security.framework</code>, so it becomes a second allowlisted dylib, and it is the only
+              supported way to honor MDM and user trust settings, especially on iOS. Programs that don't opt in still link
+              <code>libSystem</code> only.
+            </td>
+          </tr>
+          <tr>
+            <td>D2</td><td>Which resolver is the default on Apple platforms?</td>
+            <td>
+              <code>DNSServiceGetAddrInfo</code> (in <code>libSystem</code>, integrates with kqueue) as the default system
+              resolver. carbyne's own resolver is used for explicit nameservers and under simulation.
+            </td>
+          </tr>
+          <tr>
+            <td>D3</td><td>What should a panic do on Darwin?</td>
+            <td>Write the message, then <code>abort()</code>, so the crash reporter captures a report with a backtrace. Linux keeps exit code 1.</td>
+          </tr>
+          <tr>
+            <td>D4</td><td>Minimum iOS version</td>
+            <td>iOS 18.0: the same Darwin generation as macOS 15, with the same API floor, under the same "Apple still patches it" rule.</td>
+          </tr>
+          <tr>
+            <td>D5</td><td>Should <code>ErrorKind</code> be <code>#[non_exhaustive]</code>?</td>
+            <td>Yes. Windows and WASI will need kinds we can't predict. Programs match the kinds they handle and have one fallback arm.</td>
+          </tr>
+          <tr>
+            <td>D6</td><td>Apple Developer account for device CI (M5)</td>
+            <td>Not needed until M5. It decides when, or whether, iOS device CI exists.</td>
+          </tr>
+          <tr>
+            <td>D7</td><td>Should unsupported operations be absent at compile time or return an error at runtime?</td>
+            <td>
+              Return an error at runtime: the API is present everywhere, <code>PlatformCaps</code> is <code>const</code>, and the
+              call returns <code>Unsupported</code>. Portable code then needs no <code>cfg</code>, and branches on caps compile
+              away. Platform-only <em>features</em> (as opposed to operations) still live under <code>os::linux</code> or
+              <code>os::darwin</code>.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ================================================================== -->
+    <section id="evidence">
+      <h2>9. Evidence Log (Measured on macOS 27.0.1, Apple Silicon, 2026-12-08)</h2>
+      <table>
+        <thead><tr><th style="width: 34%;">Experiment</th><th>Result</th></tr></thead>
+        <tbody>
+          <tr><td><code>no_std</code>/<code>no_main</code> binary exporting <code>main</code>, pinned rustc 1.100.0, Nix <code>cc</code></td><td>Runs correctly; 33 KB; <code>LC_MAIN</code>; only <code>/usr/lib/libSystem.B.dylib</code>; <code>flags=0x20002(adhoc,linker-signed)</code>; <code>errno</code> via <code>__error()</code> = 9 for a bad fd.</td></tr>
+          <tr><td>Link with <code>-static</code></td><td><code>ld: library not found for -lcrt0.o</code>. There is no supported static path.</td></tr>
+          <tr><td>Nix toolchain provenance</td><td>clang 21.1.8 wrapper, <code>ld64-956.6</code>, nixpkgs <code>apple-sdk-14.4</code> <code>libSystem</code>, <code>MACOSX_DEPLOYMENT_TARGET=14.0</code>, all arriving implicitly through <code>rust-overlay</code>.</td></tr>
+          <tr><td><code>ld64.lld</code> as linker</td><td>The <code>darwin-lld</code> flavor requires <code>-Z unstable-options</code>. Plain <code>ld64.lld</code> rejects the <code>cc</code>-style arguments rustc passes.</td></tr>
+          <tr><td><code>open</code> declared fixed-arity with mode <code>0600</code></td><td>Created a file with mode <code>0450</code>. The variadic declaration gives <code>0600</code>.</td></tr>
+          <tr><td>Raw <code>svc #0x80</code>, <code>x16 = 20</code></td><td>Returned the correct pid. It works today, but nothing guarantees it will tomorrow.</td></tr>
+          <tr><td>Platform values</td><td><code>getpagesize</code> = 16384; <code>hw.cachelinesize</code> = 128; timebase 125/3; <code>hw.perflevel0/1.physicalcpu</code> = 10/4; <code>FEAT_SHA3</code>, <code>FEAT_LSE</code>, <code>FEAT_SME</code>, <code>FEAT_PMULL</code> = 1.</td></tr>
+          <tr><td><code>apple[]</code> vector passed to <code>main</code></td><td>Keys include <code>executable_path</code>, <code>ptr_munge</code>, <code>main_stack</code>, <code>executable_file</code>, <code>dyld_file</code>, <code>executable_cdhash</code>, <code>th_port</code>.</td></tr>
+          <tr><td>Miri, <code>aarch64-apple-darwin</code>, nightly 2026-11-23</td><td>Without <code>libc</code>: an internal compiler error, <code>failed to find required Rust item: ["libc", "mach_timebase_info"]</code> (likewise <code>os_unfair_lock_s</code>). With <code>libc</code> under <code>cfg(miri)</code>: <code>write</code>, <code>getentropy</code>, <code>os_unfair_lock</code>, <code>pthread_create</code>/<code>join</code> and <code>os_sync_wake_by_address_any</code> all interpret correctly.</td></tr>
+          <tr><td>SDK header survey (macOS 27 SDK)</td><td><code>os_sync_wait_on_address</code>: macOS 14.4+. <code>O_RESOLVE_BENEATH</code>: present in the 27 SDK, absent from 14.4. <code>posix_spawn_file_actions_addchdir</code> present (the <code>_np</code> variant is deprecated in 26). <code>__ulock_wait</code> has no public header.</td></tr>
+          <tr><td>iOS SDK (Xcode, iPhoneOS / iPhoneSimulator 27.1)</td><td>SDKs present; no simulator runtimes installed yet. <code>fork</code> is marked prohibited only for watchOS and tvOS in headers; iOS restricts spawning through sandbox policy, hence gating by <code>target_os</code>.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      Companion to <a href="PLAN.html">PLAN.html</a> (Phase 7) and <a href="RUNTIME.html">RUNTIME.html</a> (§13, Milestones 7.1–7.3).
+      When a milestone deliverable lands, flip its tick to <code>DONE</code>; the counters above recompute from the checklists.
+    </footer>
+  </main>
+</div>
+
+<script>
+  (function () {
+    const phases = Array.from(document.querySelectorAll(".phase-card"));
+    const donePhases = phases.filter(p => p.dataset.status === "done").length;
+    const nextPhases = phases.filter(p => p.dataset.status === "next").length;
+
+    const ticks = Array.from(document.querySelectorAll(".checklist .tick"));
+    const doneTicks = ticks.filter(t => t.classList.contains("tick-done")).length;
+    const nextTicks = ticks.filter(t => t.classList.contains("tick-next")).length;
+    const totalTicks = ticks.length;
+
+    const kpiPhases = document.getElementById("kpi-phases");
+    const kpiItems = document.getElementById("kpi-items");
+    const kpiItemsNote = document.getElementById("kpi-items-note");
+    const progressLabel = document.getElementById("progress-label");
+    const barDone = document.getElementById("bar-done");
+    const barNext = document.getElementById("bar-next");
+
+    if (kpiPhases) kpiPhases.textContent = donePhases + " / " + phases.length;
+    if (kpiItems && totalTicks > 0) {
+      const pct = Math.round((doneTicks / totalTicks) * 100);
+      kpiItems.textContent = doneTicks + " / " + totalTicks;
+      if (kpiItemsNote) kpiItemsNote.textContent = pct + "% done · " + nextTicks + " queued next";
+      if (progressLabel) progressLabel.textContent = doneTicks + " done / " + nextTicks + " next / " + (totalTicks - doneTicks - nextTicks) + " planned (" + pct + "%)";
+      if (barDone) barDone.style.width = ((doneTicks / totalTicks) * 100).toFixed(1) + "%";
+      if (barNext) barNext.style.width = ((nextTicks / totalTicks) * 100).toFixed(1) + "%";
+    }
+
+    const buttons = Array.from(document.querySelectorAll(".filter-btn"));
+    buttons.forEach(btn => {
+      btn.addEventListener("click", () => {
+        buttons.forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const f = btn.dataset.filter;
+        phases.forEach(p => {
+          p.style.display = (f === "all" || p.dataset.status === f) ? "" : "none";
+        });
+      });
+    });
+  })();
+</script>
+</body>
+</html>
