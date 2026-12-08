@@ -33,75 +33,142 @@ pub mod wire;
 pub mod x509;
 
 use rcore_alloc::{Align, AllocError, Arena, Pool};
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::NativeCrypto;
+use rcore_crypto::provider::CryptoProvider;
 
 pub use crate::handshake::{
     APP_RX_CAP, CertResolverFn, CipherPolicy, ClientConfig, ClientHelloInfo, ConnectedRecord,
     HandshakeInfo, KeyExchangePolicy, MAX_ALPN_LEN, MAX_ALPN_PROTOCOLS, MAX_IDENTITY_CERTS,
-    PrecompressedCert, RX_WIRE_CAP, RevocationPolicy, ServerConfig, SniHostEntry, SniRule,
-    TX_WIRE_CAP, TlsConn, TlsError, TlsHandshakeScratch, TlsIdentity, TlsRxScratch,
+    PrecompressedCert, RX_WIRE_CAP, RevocationPolicy, ServerConfigWith, SniHostEntry, SniRule,
+    TX_WIRE_CAP, TlsConnWith, TlsError, TlsHandshakeScratchWith, TlsIdentity, TlsRxScratch,
 };
+#[cfg(feature = "native-crypto")]
+pub use crate::handshake::{ServerConfig, TlsConn, TlsHandshakeScratch};
 pub use crate::key_schedule::{
-    HashSecret, KeySchedule, TrafficKeyMaterial, TranscriptHash, compute_finished_verify_data,
-    derive_secret, hkdf_expand_label, next_traffic_secret, verify_finished_data,
+    HashSecret, KeySchedule, TrafficKeyMaterial, TranscriptHashWith,
+    compute_finished_verify_data_with, derive_secret_with, hkdf_expand_label_with,
+    next_traffic_secret_with, verify_finished_data_with,
 };
+#[cfg(feature = "native-crypto")]
+pub use crate::key_schedule::{
+    TranscriptHash, compute_finished_verify_data, derive_secret, hkdf_expand_label,
+    next_traffic_secret, verify_finished_data,
+};
+#[cfg(feature = "native-crypto")]
+pub use crate::record::RecordCipher;
 pub use crate::record::{
-    AES_GCM_MAX_RECORDS, CHACHA20_MAX_RECORDS, KEY_UPDATE_HEADROOM, RecordCipher, RecordError,
+    AES_GCM_MAX_RECORDS, CHACHA20_MAX_RECORDS, KEY_UPDATE_HEADROOM, RecordCipherWith, RecordError,
 };
 pub use crate::resumption::{
     CachedSessionTicket, DEFAULT_STEK_ROTATION_SECS, DEFAULT_TICKET_LIFETIME_SECS,
     MAX_SESSION_TICKET_LEN, MAX_TICKET_LIFETIME_SECS, MAX_TICKETS_PER_ORIGIN, OpenedTicket,
     ResumptionPolicy, STATELESS_TICKET_WIRE_LEN, STEK_KEY_NAME_LEN, SessionCacheKey,
-    SessionTicketStore, TicketKey, TicketKeyRing, TlsSessionCache,
+    SessionTicketStore, TicketKeyRingWith, TicketKeyWith, TlsSessionCache,
 };
-pub use crate::stream::{TlsStream, TlsStreamError};
+#[cfg(feature = "native-crypto")]
+pub use crate::resumption::{TicketKey, TicketKeyRing};
+#[cfg(feature = "native-crypto")]
+pub use crate::stream::TlsStream;
+pub use crate::stream::{TlsStreamError, TlsStreamWith};
 pub use crate::wire::{
     AlertDescription, AlertLevel, CertificateCompressionAlgorithm, CipherSuite, ContentType,
     HandshakeType, NamedGroup, SignatureScheme,
 };
 pub use crate::x509::{
-    CertBuilderParams, CertPublicKey, CertSigAlg, CrlBuilderParams, CrlSet, MAX_CHAIN_DEPTH,
+    CertBuilderParams, CertPublicKeyWith, CertSigAlg, CrlBuilderParams, CrlSet, MAX_CHAIN_DEPTH,
     MAX_PATH_SIGNATURE_CHECKS, OCSP_CLOCK_SKEW_SECS, OcspCertStatus, OcspResponderCertParams,
-    OcspResponseBuilderParams, ParsedCert, ServerName, TlsSigningKey, TrustStore,
-    VerifiedLeafIssuer, VerifyPurpose, X509Error, build_cert_der, build_crl_der,
-    build_ocsp_responder_cert_der, build_ocsp_response_der, canonical_name_hash,
-    cert_matches_server_name, dns_san_matches, parse_cert_chain_pem_in, parse_cert_der,
-    parse_crl_der_in, parse_pem_block, parse_pkcs8_private_key_der, parse_private_key_pem,
-    parse_sec1_private_key_der, validate_punycode_alabel, verify_cert_chain,
-    verify_cert_chain_full, verify_ocsp_response, x509_names_equal,
+    OcspResponseBuilderParams, ParsedCert, ServerName, TrustStore, VerifiedLeafIssuer,
+    VerifyPurpose, X509Error, canonical_name_hash, cert_matches_server_name, dns_san_matches,
+    parse_cert_chain_pem_in, parse_cert_der, parse_crl_der_in_with, parse_pem_block,
+    validate_punycode_alabel, verify_cert_chain_full_with, verify_cert_chain_with,
+    verify_ocsp_response_with, x509_names_equal,
+};
+#[cfg(feature = "native-crypto")]
+pub use crate::x509::{
+    CertPublicKey, TlsSigningKey, build_cert_der, build_crl_der, build_ocsp_responder_cert_der,
+    build_ocsp_response_der, parse_crl_der_in, parse_pkcs8_private_key_der, parse_private_key_pem,
+    parse_sec1_private_key_der, verify_cert_chain, verify_cert_chain_full, verify_ocsp_response,
 };
 
-/// Bundle of decoupled shard-local pools for high-density TLS 1.3 serving / pooling:
-/// - `sessions`: `<= 1,024`-byte steady-state [`TlsConn`] slots (`max_sessions`)
-/// - `handshakes`: transient [`TlsHandshakeScratch`] slots (`max_handshakes`, leased only during handshakes)
-/// - `rx_scratch`: on-demand [`TlsRxScratch`] slots (`max_rx_scratch`, leased only for split/unread records)
+/// Bundle of decoupled shard-local pools for high-density TLS 1.3 serving / pooling,
+/// parameterized by [`CryptoProvider`]:
+/// - `sessions`: steady-state [`TlsConnWith`] slots (`max_sessions`)
+/// - `handshakes`: transient [`TlsHandshakeScratchWith`] slots (`max_handshakes`)
+/// - `rx_scratch`: on-demand [`TlsRxScratch`] slots (`max_rx_scratch`)
 #[derive(Debug)]
-pub struct TlsPools<'a> {
-    pub sessions: Pool<'a, TlsConn>,
-    pub handshakes: Pool<'a, TlsHandshakeScratch>,
+pub struct TlsPoolsWith<'a, C: CryptoProvider> {
+    pub sessions: Pool<'a, TlsConnWith<C>>,
+    pub handshakes: Pool<'a, TlsHandshakeScratchWith<C>>,
     pub rx_scratch: Pool<'a, TlsRxScratch>,
 }
 
-impl<'a> TlsPools<'a> {
-    /// Acquires one compact [`TlsConn`] lease without inlining `TlsConn` construction into async futures.
+/// Default decoupled TLS 1.3 pools backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type TlsPools<'a> = TlsPoolsWith<'a, NativeCrypto>;
+
+impl<'a, C: CryptoProvider> TlsPoolsWith<'a, C> {
+    /// Acquires one compact [`TlsConnWith`] lease without inlining construction into async futures.
     #[must_use]
     #[inline(never)]
-    pub fn acquire_session(&'a self) -> Option<rcore_alloc::Lease<'a, TlsConn>> {
-        self.sessions.acquire_one_with(TlsConn::new_unstarted)
+    pub fn acquire_session(&'a self) -> Option<rcore_alloc::Lease<'a, TlsConnWith<C>>> {
+        self.sessions
+            .acquire_one_with(TlsConnWith::<C>::new_unstarted)
     }
 }
 
-/// Arena extension trait for carving pre-allocated [`TlsConn`] instances, workspaces, and pools.
+/// Arena extension trait for carving pre-allocated TLS connections, workspaces, and pools.
 pub trait ArenaTlsExt<'a> {
-    /// Carves a single compact unstarted [`TlsConn`] (`<= 1,024` bytes) from the arena.
-    fn carve_tls_conn(&mut self) -> Result<&'a mut TlsConn, AllocError>;
+    /// Carves a single compact unstarted [`TlsConnWith`] from the arena using provider `C`.
+    fn carve_tls_conn_with<C: CryptoProvider>(
+        &mut self,
+    ) -> Result<&'a mut TlsConnWith<C>, AllocError>;
 
-    /// Carves a single transient [`TlsHandshakeScratch`] workspace from the arena.
-    fn carve_tls_handshake_scratch(&mut self) -> Result<&'a mut TlsHandshakeScratch, AllocError>;
+    /// Carves a single transient [`TlsHandshakeScratchWith`] workspace using provider `C`.
+    fn carve_tls_handshake_scratch_with<C: CryptoProvider>(
+        &mut self,
+    ) -> Result<&'a mut TlsHandshakeScratchWith<C>, AllocError>;
 
     /// Carves a single [`TlsRxScratch`] workspace from the arena.
     fn carve_tls_rx_scratch(&mut self) -> Result<&'a mut TlsRxScratch, AllocError>;
 
-    /// Carves a standalone `(TlsConn, TlsHandshakeScratch, TlsRxScratch)` triple for single-connection tools/tests.
+    /// Carves a standalone `(TlsConnWith<C>, TlsHandshakeScratchWith<C>, TlsRxScratch)` triple.
+    #[allow(clippy::type_complexity)]
+    fn carve_tls_workspace_with<C: CryptoProvider>(
+        &mut self,
+    ) -> Result<
+        (
+            &'a mut TlsConnWith<C>,
+            &'a mut TlsHandshakeScratchWith<C>,
+            &'a mut TlsRxScratch,
+        ),
+        AllocError,
+    >;
+
+    /// Carves a fixed-capacity [`Pool`] of `capacity` [`TlsConnWith`] slots using provider `C`.
+    fn carve_tls_pool_with<C: CryptoProvider>(
+        &mut self,
+        capacity: u32,
+    ) -> Result<Pool<'a, TlsConnWith<C>>, AllocError>;
+
+    /// Carves decoupled `(sessions, handshakes, rx_scratch)` pools using provider `C`.
+    fn carve_tls_pools_with<C: CryptoProvider>(
+        &mut self,
+        max_sessions: u32,
+        max_handshakes: u32,
+        max_rx_scratch: u32,
+    ) -> Result<TlsPoolsWith<'a, C>, AllocError>;
+
+    /// Carves a single compact unstarted [`TlsConn`] (`<= 1,024` bytes) using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
+    fn carve_tls_conn(&mut self) -> Result<&'a mut TlsConn, AllocError>;
+
+    /// Carves a single transient [`TlsHandshakeScratch`] workspace using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
+    fn carve_tls_handshake_scratch(&mut self) -> Result<&'a mut TlsHandshakeScratch, AllocError>;
+
+    /// Carves a standalone `(TlsConn, TlsHandshakeScratch, TlsRxScratch)` triple using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
     fn carve_tls_workspace(
         &mut self,
     ) -> Result<
@@ -113,10 +180,12 @@ pub trait ArenaTlsExt<'a> {
         AllocError,
     >;
 
-    /// Carves a fixed-capacity [`Pool`] of `capacity` compact [`TlsConn`] slots.
+    /// Carves a fixed-capacity [`Pool`] of `capacity` compact [`TlsConn`] slots using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
     fn carve_tls_pool(&mut self, capacity: u32) -> Result<Pool<'a, TlsConn>, AllocError>;
 
-    /// Carves decoupled `(sessions, handshakes, rx_scratch)` pools for high-density TLS 1.3 shards.
+    /// Carves decoupled `(sessions, handshakes, rx_scratch)` pools using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
     fn carve_tls_pools(
         &mut self,
         max_sessions: u32,
@@ -126,18 +195,75 @@ pub trait ArenaTlsExt<'a> {
 }
 
 impl<'a> ArenaTlsExt<'a> for Arena<'a> {
-    fn carve_tls_conn(&mut self) -> Result<&'a mut TlsConn, AllocError> {
-        self.alloc_val_with(TlsConn::new_unstarted)
+    fn carve_tls_conn_with<C: CryptoProvider>(
+        &mut self,
+    ) -> Result<&'a mut TlsConnWith<C>, AllocError> {
+        self.alloc_val_with(TlsConnWith::<C>::new_unstarted)
     }
 
-    fn carve_tls_handshake_scratch(&mut self) -> Result<&'a mut TlsHandshakeScratch, AllocError> {
-        self.alloc_val_with(TlsHandshakeScratch::new_uninit)
+    fn carve_tls_handshake_scratch_with<C: CryptoProvider>(
+        &mut self,
+    ) -> Result<&'a mut TlsHandshakeScratchWith<C>, AllocError> {
+        self.alloc_val_with(TlsHandshakeScratchWith::<C>::new_uninit)
     }
 
     fn carve_tls_rx_scratch(&mut self) -> Result<&'a mut TlsRxScratch, AllocError> {
         self.alloc_val_with(TlsRxScratch::new_uninit)
     }
 
+    fn carve_tls_workspace_with<C: CryptoProvider>(
+        &mut self,
+    ) -> Result<
+        (
+            &'a mut TlsConnWith<C>,
+            &'a mut TlsHandshakeScratchWith<C>,
+            &'a mut TlsRxScratch,
+        ),
+        AllocError,
+    > {
+        let conn = self.carve_tls_conn_with::<C>()?;
+        let hs = self.carve_tls_handshake_scratch_with::<C>()?;
+        let rx = self.carve_tls_rx_scratch()?;
+        Ok((conn, hs, rx))
+    }
+
+    fn carve_tls_pool_with<C: CryptoProvider>(
+        &mut self,
+        capacity: u32,
+    ) -> Result<Pool<'a, TlsConnWith<C>>, AllocError> {
+        self.carve_pool_aligned::<TlsConnWith<C>>(capacity, Align::CACHE_LINE)
+    }
+
+    fn carve_tls_pools_with<C: CryptoProvider>(
+        &mut self,
+        max_sessions: u32,
+        max_handshakes: u32,
+        max_rx_scratch: u32,
+    ) -> Result<TlsPoolsWith<'a, C>, AllocError> {
+        let sessions =
+            self.carve_pool_aligned::<TlsConnWith<C>>(max_sessions, Align::CACHE_LINE)?;
+        let handshakes = self
+            .carve_pool_aligned::<TlsHandshakeScratchWith<C>>(max_handshakes, Align::CACHE_LINE)?;
+        let rx_scratch =
+            self.carve_pool_aligned::<TlsRxScratch>(max_rx_scratch, Align::CACHE_LINE)?;
+        Ok(TlsPoolsWith {
+            sessions,
+            handshakes,
+            rx_scratch,
+        })
+    }
+
+    #[cfg(feature = "native-crypto")]
+    fn carve_tls_conn(&mut self) -> Result<&'a mut TlsConn, AllocError> {
+        self.carve_tls_conn_with::<NativeCrypto>()
+    }
+
+    #[cfg(feature = "native-crypto")]
+    fn carve_tls_handshake_scratch(&mut self) -> Result<&'a mut TlsHandshakeScratch, AllocError> {
+        self.carve_tls_handshake_scratch_with::<NativeCrypto>()
+    }
+
+    #[cfg(feature = "native-crypto")]
     fn carve_tls_workspace(
         &mut self,
     ) -> Result<
@@ -148,31 +274,21 @@ impl<'a> ArenaTlsExt<'a> for Arena<'a> {
         ),
         AllocError,
     > {
-        let conn = self.carve_tls_conn()?;
-        let hs = self.carve_tls_handshake_scratch()?;
-        let rx = self.carve_tls_rx_scratch()?;
-        Ok((conn, hs, rx))
+        self.carve_tls_workspace_with::<NativeCrypto>()
     }
 
+    #[cfg(feature = "native-crypto")]
     fn carve_tls_pool(&mut self, capacity: u32) -> Result<Pool<'a, TlsConn>, AllocError> {
-        self.carve_pool_aligned::<TlsConn>(capacity, Align::CACHE_LINE)
+        self.carve_tls_pool_with::<NativeCrypto>(capacity)
     }
 
+    #[cfg(feature = "native-crypto")]
     fn carve_tls_pools(
         &mut self,
         max_sessions: u32,
         max_handshakes: u32,
         max_rx_scratch: u32,
     ) -> Result<TlsPools<'a>, AllocError> {
-        let sessions = self.carve_pool_aligned::<TlsConn>(max_sessions, Align::CACHE_LINE)?;
-        let handshakes =
-            self.carve_pool_aligned::<TlsHandshakeScratch>(max_handshakes, Align::CACHE_LINE)?;
-        let rx_scratch =
-            self.carve_pool_aligned::<TlsRxScratch>(max_rx_scratch, Align::CACHE_LINE)?;
-        Ok(TlsPools {
-            sessions,
-            handshakes,
-            rx_scratch,
-        })
+        self.carve_tls_pools_with::<NativeCrypto>(max_sessions, max_handshakes, max_rx_scratch)
     }
 }

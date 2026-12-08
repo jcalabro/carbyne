@@ -29,6 +29,7 @@ default = [
     "encoding",
     "compress",
     "crypto",
+    "crypto-native",
     "ops",
     "debug",
     "net",
@@ -54,6 +55,7 @@ text = ["bytes", "collections", "time", "dep:rcore-text"]
 encoding = ["text", "time", "dep:rcore-encoding"]
 compress = ["bytes", "hash", "path", "dep:rcore-compress"]
 crypto = ["alloc", "bytes", "rand", "math", "dep:rcore-crypto"]
+crypto-native = ["crypto", "rcore-crypto/native", "rcore-tls?/native-crypto"]
 ops = ["alloc", "bytes", "collections", "time", "rand", "dep:rcore-ops"]
 debug = ["bytes", "collections", "hash", "encoding", "dep:rcore-debug"]
 net = ["bytes", "encoding", "dep:rcore-net"]
@@ -63,10 +65,10 @@ io = ["net", "path", "dep:rcore-io"]
 runtime = ["bytes", "time", "rand", "ops", "io", "dep:rcore-runtime"]
 dns = ["collections", "hash", "ops", "runtime", "dep:rcore-dns"]
 tls = ["collections", "hash", "encoding", "compress", "crypto", "runtime", "dep:rcore-tls"]
-http = ["encoding", "crypto", "ops", "dns", "tls", "runtime", "dep:rcore-http"]
+http = ["encoding", "crypto-native", "ops", "dns", "tls", "runtime", "dep:rcore-http"]
 storage = ["hash", "path", "time", "runtime", "dep:rcore-storage"]
 sim = ["cli", "runtime", "dep:rcore-sim"]
-sim-workloads = ["sim", "crypto", "dns", "tls", "http", "storage", "text", "rcore-sim/workloads"]
+sim-workloads = ["sim", "crypto-native", "dns", "tls", "http", "storage", "text", "rcore-sim/workloads"]
 
 [dependencies]
 rcore-sys = { workspace = true }
@@ -80,7 +82,7 @@ rcore-hash = { workspace = true, optional = true }
 rcore-text = { workspace = true, optional = true }
 rcore-encoding = { workspace = true, optional = true }
 rcore-compress = { workspace = true, optional = true }
-rcore-crypto = { workspace = true, optional = true }
+rcore-crypto = { workspace = true, optional = true, default-features = false }
 rcore-ops = { workspace = true, optional = true }
 rcore-debug = { workspace = true, optional = true }
 rcore-net = { workspace = true, optional = true }
@@ -89,7 +91,7 @@ rcore-cli = { workspace = true, optional = true }
 rcore-io = { workspace = true, optional = true }
 rcore-runtime = { workspace = true, optional = true }
 rcore-dns = { workspace = true, optional = true }
-rcore-tls = { workspace = true, optional = true }
+rcore-tls = { workspace = true, optional = true, default-features = false }
 rcore-http = { workspace = true, optional = true, default-features = false }
 rcore-storage = { workspace = true, optional = true }
 rcore-sim = { workspace = true, optional = true, default-features = false }

@@ -16,6 +16,10 @@ test = false
 doctest = false
 bench = false
 
+[features]
+default = ["native"]
+native = []
+
 [dependencies]
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }

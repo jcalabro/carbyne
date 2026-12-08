@@ -3570,6 +3570,296 @@ fn test_psk_resumption_and_stek_rotation(arena: &mut Arena<'_>, sub_part: u8) {
 }
 
 #[cfg(not(miri))]
+#[allow(clippy::too_many_lines)]
+fn test_custom_crypto_provider_and_signer() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use rcore_crypto::mldsa::MlDsa65SigningKey;
+    use rcore_crypto::{
+        CryptoProvider, KexGroup, NativeCrypto, NativeEphemeralKx, NativeVerifyingKey,
+        ProviderError, TlsSigner, TlsVerifyScheme, X509VerifyAlg,
+    };
+    use rcore_tls::{
+        ArenaTlsExt as _, ConnectedRecord, ServerConfigWith, TicketKeyRing, TicketKeyRingWith,
+        TlsConnWith, TlsHandshakeScratchWith,
+    };
+
+    static KX_KEYGEN: AtomicUsize = AtomicUsize::new(0);
+    static KX_ENCAP: AtomicUsize = AtomicUsize::new(0);
+    static KX_DECAP: AtomicUsize = AtomicUsize::new(0);
+    static SPKI_PARSE: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_TLS: AtomicUsize = AtomicUsize::new(0);
+    static VERIFY_X509: AtomicUsize = AtomicUsize::new(0);
+    static SIGN_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    // Custom provider that intentionally relies on the default trait impls for HMAC & HKDF
+    // (built purely on `StreamingHash`) while counting every key-exchange & verification call.
+    struct CountingProvider;
+
+    impl CryptoProvider for CountingProvider {
+        const IS_DETERMINISTIC: bool = true;
+
+        type Sha256 = <NativeCrypto as CryptoProvider>::Sha256;
+        type Sha384 = <NativeCrypto as CryptoProvider>::Sha384;
+        type Aes128Gcm = <NativeCrypto as CryptoProvider>::Aes128Gcm;
+        type Aes256Gcm = <NativeCrypto as CryptoProvider>::Aes256Gcm;
+        type ChaCha20Poly1305 = <NativeCrypto as CryptoProvider>::ChaCha20Poly1305;
+        type EphemeralKx = NativeEphemeralKx;
+        type VerifyingKey = NativeVerifyingKey;
+
+        fn kx_keygen(
+            group: KexGroup,
+            rng: &mut Rng,
+            pub_out: &mut [u8],
+        ) -> Result<(Self::EphemeralKx, usize), ProviderError> {
+            let _ = KX_KEYGEN.fetch_add(1, Ordering::Relaxed);
+            NativeCrypto::kx_keygen(group, rng, pub_out)
+        }
+
+        fn kx_group(ephemeral: &Self::EphemeralKx) -> KexGroup {
+            NativeCrypto::kx_group(ephemeral)
+        }
+
+        fn kx_encapsulate(
+            group: KexGroup,
+            peer_pub: &[u8],
+            rng: &mut Rng,
+            ct_out: &mut [u8],
+            ss_out: &mut [u8],
+        ) -> Result<(usize, usize), ProviderError> {
+            let _ = KX_ENCAP.fetch_add(1, Ordering::Relaxed);
+            NativeCrypto::kx_encapsulate(group, peer_pub, rng, ct_out, ss_out)
+        }
+
+        fn kx_decapsulate(
+            ephemeral: Self::EphemeralKx,
+            peer_ct: &[u8],
+            ss_out: &mut [u8],
+        ) -> Result<usize, ProviderError> {
+            let _ = KX_DECAP.fetch_add(1, Ordering::Relaxed);
+            NativeCrypto::kx_decapsulate(ephemeral, peer_ct, ss_out)
+        }
+
+        fn parse_verifying_key_spki(spki_der: &[u8]) -> Result<Self::VerifyingKey, ProviderError> {
+            let _ = SPKI_PARSE.fetch_add(1, Ordering::Relaxed);
+            NativeCrypto::parse_verifying_key_spki(spki_der)
+        }
+
+        fn verify_tls_cert_verify(
+            key: &Self::VerifyingKey,
+            scheme: TlsVerifyScheme,
+            content: &[u8],
+            signature: &[u8],
+        ) -> Result<(), ProviderError> {
+            let _ = VERIFY_TLS.fetch_add(1, Ordering::Relaxed);
+            NativeCrypto::verify_tls_cert_verify(key, scheme, content, signature)
+        }
+
+        fn verify_x509_signature(
+            key: &Self::VerifyingKey,
+            alg: X509VerifyAlg,
+            tbs_raw: &[u8],
+            signature: &[u8],
+        ) -> Result<(), ProviderError> {
+            let _ = VERIFY_X509.fetch_add(1, Ordering::Relaxed);
+            NativeCrypto::verify_x509_signature(key, alg, tbs_raw, signature)
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingSigner<'a>(&'a TlsSigningKey);
+
+    impl TlsSigner for CountingSigner<'_> {
+        fn scheme(&self) -> TlsVerifyScheme {
+            TlsSigner::scheme(self.0)
+        }
+
+        fn write_spki_der(&self, out: &mut ByteBuf<'_>) -> Result<(), ProviderError> {
+            TlsSigner::write_spki_der(self.0, out)
+        }
+
+        fn sign_into(
+            &self,
+            rng: &mut Rng,
+            msg: &[u8],
+            out: &mut ByteBuf<'_>,
+        ) -> Result<usize, ProviderError> {
+            let _ = SIGN_CALLS.fetch_add(1, Ordering::Relaxed);
+            TlsSigner::sign_into(self.0, rng, msg, out)
+        }
+    }
+
+    let mut map = MemoryMap::with_config(
+        2 * 1024 * 1024,
+        MapConfig {
+            guard: GuardPolicy::None,
+            huge_pages: HugePagePolicy::None,
+            ..MapConfig::for_page_size(4096)
+        },
+    )
+    .expect("2 MiB map");
+    let mut arena = map.arena();
+
+    let mut rng = rng_u64(0xC0DE_5AFE);
+    let root_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut rng).0);
+    let srv_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut rng).0);
+    let custom_signer = CountingSigner(&srv_k);
+
+    let mut root_der = [0u8; 8192];
+    let rlen = build_cert_into(
+        &CertBuilderParams {
+            serial: 1,
+            subject_cn: "provider-root.rcore.internal",
+            issuer_cn: "provider-root.rcore.internal",
+            not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+            not_after: UnixTimestamp::from_secs(NOT_AFTER),
+            is_ca: true,
+            path_len: Some(1),
+            server_auth: true,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &root_k,
+        &root_k,
+        &mut rng,
+        &mut root_der,
+    );
+    let mut leaf_der = [0u8; 8192];
+    let llen = build_cert_into(
+        &CertBuilderParams {
+            serial: 2,
+            subject_cn: "provider.rcore.internal",
+            issuer_cn: "provider-root.rcore.internal",
+            not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+            not_after: UnixTimestamp::from_secs(NOT_AFTER),
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["provider.rcore.internal"],
+            san_ips: &[],
+        },
+        &srv_k,
+        &root_k,
+        &mut rng,
+        &mut leaf_der,
+    );
+
+    let mut roots = TrustStore::new();
+    roots.add_der(&root_der[..rlen]).expect("root");
+    let identity = TlsIdentity::new(&[&leaf_der[..llen]], &custom_signer).expect("id");
+    let sni = ServerName::parse("provider.rcore.internal").expect("sni");
+    let now = now_ts();
+
+    // Cross-provider PQ-first handshake: Client = CountingProvider (default HMAC/HKDF, SHA-384),
+    // Server = NativeCrypto + CountingSigner.
+    let (cli, cli_hs, _) = arena
+        .carve_tls_workspace_with::<CountingProvider>()
+        .expect("cli ws");
+    let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv ws");
+
+    let ccfg = ClientConfig::new(&roots);
+    let ticket_ring = core::cell::RefCell::new(TicketKeyRing::new(now, &mut rng));
+    let scfg = ServerConfig::new(&identity).with_ticket_keys(&ticket_ring);
+
+    cli.reset_client(cli_hs, &ccfg, &sni, &mut rng)
+        .expect("cli start");
+    srv.reset_server(srv_hs, &scfg);
+
+    for _ in 0..16 {
+        if !cli_hs.pending_tx().is_empty() {
+            let tx = cli_hs.pending_tx();
+            let n = tx.len();
+            let mut copy = [0u8; 32768];
+            copy[..n].copy_from_slice(tx);
+            cli_hs.advance_tx(n);
+            let _ = srv
+                .feed_server(srv_hs, &copy[..n], &scfg, now, &mut rng)
+                .expect("srv feed");
+        }
+        if !srv_hs.pending_tx().is_empty() {
+            let tx = srv_hs.pending_tx();
+            let n = tx.len();
+            let mut copy = [0u8; 32768];
+            copy[..n].copy_from_slice(tx);
+            srv_hs.advance_tx(n);
+            let _ = cli
+                .feed_client(cli_hs, &copy[..n], &ccfg, now, &mut rng)
+                .expect("cli feed");
+        }
+        if cli.is_connected() && srv.is_connected() {
+            break;
+        }
+    }
+    invariant!(cli.is_connected());
+    invariant!(srv.is_connected());
+    let ci = cli.handshake_info().expect("ci");
+    invariant!(ci.named_group == NamedGroup::X25519MlKem768);
+    invariant!(ci.cipher_suite == CipherSuite::TlsAes256GcmSha384);
+
+    // Verify encrypted record interoperability between CountingProvider and NativeCrypto.
+    let mut wire = [0u8; 256];
+    let (consumed, wlen) = cli
+        .seal_app_data(b"hello custom provider", &mut wire)
+        .expect("seal");
+    invariant_eq!(consumed, b"hello custom provider".len());
+    match srv.open_connected_record(&mut wire[..wlen]).expect("open") {
+        ConnectedRecord::AppData(pt) => invariant!(pt == b"hello custom provider"),
+        other => panic!("unexpected record: {other:?}"),
+    }
+
+    // Both-custom handshake exercising `kx_encapsulate` and `TicketKeyRingWith<CountingProvider>`.
+    let cli2: &mut TlsConnWith<CountingProvider> = arena.carve_tls_conn_with().expect("cli2");
+    let cli2_hs: &mut TlsHandshakeScratchWith<CountingProvider> =
+        arena.carve_tls_handshake_scratch_with().expect("cli2 hs");
+    let srv2: &mut TlsConnWith<CountingProvider> = arena.carve_tls_conn_with().expect("srv2");
+    let srv2_hs: &mut TlsHandshakeScratchWith<CountingProvider> =
+        arena.carve_tls_handshake_scratch_with().expect("srv2 hs");
+    let ring2 = core::cell::RefCell::new(TicketKeyRingWith::<CountingProvider>::new(now, &mut rng));
+    let scfg2 = ServerConfigWith::<CountingProvider>::new(&identity).with_ticket_keys(&ring2);
+
+    cli2.reset_client(cli2_hs, &ccfg, &sni, &mut rng)
+        .expect("cli2 start");
+    srv2.reset_server(srv2_hs, &scfg2);
+
+    for _ in 0..16 {
+        if !cli2_hs.pending_tx().is_empty() {
+            let tx = cli2_hs.pending_tx();
+            let n = tx.len();
+            let mut copy = [0u8; 32768];
+            copy[..n].copy_from_slice(tx);
+            cli2_hs.advance_tx(n);
+            let _ = srv2
+                .feed_server(srv2_hs, &copy[..n], &scfg2, now, &mut rng)
+                .expect("srv2 feed");
+        }
+        if !srv2_hs.pending_tx().is_empty() {
+            let tx = srv2_hs.pending_tx();
+            let n = tx.len();
+            let mut copy = [0u8; 32768];
+            copy[..n].copy_from_slice(tx);
+            srv2_hs.advance_tx(n);
+            let _ = cli2
+                .feed_client(cli2_hs, &copy[..n], &ccfg, now, &mut rng)
+                .expect("cli2 feed");
+        }
+        if cli2.is_connected() && srv2.is_connected() {
+            break;
+        }
+    }
+    invariant!(cli2.is_connected());
+    invariant!(srv2.is_connected());
+
+    invariant!(KX_KEYGEN.load(Ordering::Relaxed) >= 2);
+    invariant!(KX_ENCAP.load(Ordering::Relaxed) >= 1);
+    invariant!(KX_DECAP.load(Ordering::Relaxed) >= 2);
+    invariant!(SPKI_PARSE.load(Ordering::Relaxed) >= 2);
+    invariant!(VERIFY_TLS.load(Ordering::Relaxed) >= 2);
+    invariant!(VERIFY_X509.load(Ordering::Relaxed) >= 2);
+    invariant!(SIGN_CALLS.load(Ordering::Relaxed) >= 2);
+}
+
+#[cfg(not(miri))]
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 fn test_c10k_arena_memory_density() {
     use rcore_tls::ConnectedRecord;
@@ -6175,6 +6465,7 @@ fn main(args: ProcessArgs) -> i32 {
 
     #[cfg(not(miri))]
     if miri_part == 0 {
+        test_custom_crypto_provider_and_signer();
         test_c10k_arena_memory_density();
         async_tests::test_sim_swarm_dst();
         async_tests::test_truncation_attack_and_aead_limits();

@@ -17,32 +17,25 @@ use rcore_collections::{CapError, InlineVec};
 use rcore_compress::Level as CompressLevel;
 use rcore_compress::deflate::{zlib_compress_in, zlib_decompress};
 use rcore_compress::zstd::{zstd_compress_in, zstd_decompress_with_scratch};
-use rcore_crypto::mlkem::{
-    MlKem1024, MlKem1024Ciphertext, MlKem1024DecapsulationKey, MlKem1024EncapsulationKey,
-};
-use rcore_crypto::p256::{P256PublicKey, P256SecretKey};
-use rcore_crypto::p384::{P384PublicKey, P384SecretKey};
-use rcore_crypto::pq::{
-    X25519MlKem768, X25519MlKem768Ciphertext, X25519MlKem768PublicKey, X25519MlKem768SecretKey,
-};
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::NativeCrypto;
+use rcore_crypto::provider::{CryptoProvider, KexGroup, StreamingHash, TlsSigner};
 use rcore_crypto::secret::{Secret, Zeroize};
-use rcore_crypto::sha2::{Digest, Sha256};
-use rcore_crypto::x25519::{X25519PublicKey, X25519SecretKey};
 use rcore_net::{DnsName, IpAddr};
 use rcore_rand::Rng;
 use rcore_sys::invariant;
 use rcore_time::UnixTimestamp;
 
 use crate::key_schedule::{
-    HashSecret, KeySchedule, MAX_HASH_LEN, TrafficKeyMaterial, TranscriptHash,
-    build_cert_verify_content, compute_finished_verify_data, derive_early_secret,
-    derive_psk_from_resumption_master, derive_resumption_binder_key, next_traffic_secret,
-    verify_finished_data,
+    HashSecret, KeySchedule, MAX_HASH_LEN, TrafficKeyMaterial, TranscriptHashWith,
+    build_cert_verify_content, compute_finished_verify_data_with, derive_early_secret_with,
+    derive_psk_from_resumption_master_with, derive_resumption_binder_key_with,
+    next_traffic_secret_with, verify_finished_data_with,
 };
-use crate::record::{RecordCipher, RecordError};
+use crate::record::{RecordCipherWith, RecordError};
 use crate::resumption::{
     CachedSessionTicket, MAX_SESSION_TICKET_LEN, MAX_TICKET_LIFETIME_SECS, ResumptionPolicy,
-    STATELESS_TICKET_WIRE_LEN, SessionCacheKey, SessionTicketStore, TicketKeyRing,
+    STATELESS_TICKET_WIRE_LEN, SessionCacheKey, SessionTicketStore, TicketKeyRingWith,
 };
 use crate::wire::{
     AEAD_TAG_LEN, AlertDescription, AlertLevel, CertificateCompressionAlgorithm, CipherSuite,
@@ -53,10 +46,30 @@ use crate::wire::{
     put_slice, put_u8, put_u16, put_u24,
 };
 use crate::x509::{
-    CertPublicKey, CertSigAlg, CrlSet, MAX_CHAIN_DEPTH, ServerName, TlsSigningKey, TrustStore,
-    VerifyPurpose, X509Error, cert_matches_server_name, dns_san_matches, parse_cert_der,
-    verify_cert_chain_full, verify_ocsp_response,
+    CertPublicKeyWith, CertSigAlg, CrlSet, MAX_CHAIN_DEPTH, ServerName, TrustStore, VerifyPurpose,
+    X509Error, cert_matches_server_name, dns_san_matches, parse_cert_der,
+    signature_scheme_from_provider, verify_cert_chain_full_with, verify_ocsp_response_with,
 };
+
+const fn named_group_to_kex(group: NamedGroup) -> KexGroup {
+    match group {
+        NamedGroup::X25519MlKem768 => KexGroup::X25519MlKem768,
+        NamedGroup::MlKem1024 => KexGroup::MlKem1024,
+        NamedGroup::X25519 => KexGroup::X25519,
+        NamedGroup::Secp256r1 => KexGroup::Secp256r1,
+        NamedGroup::Secp384r1 => KexGroup::Secp384r1,
+    }
+}
+
+const fn kex_to_named_group(group: KexGroup) -> NamedGroup {
+    match group {
+        KexGroup::X25519MlKem768 => NamedGroup::X25519MlKem768,
+        KexGroup::MlKem1024 => NamedGroup::MlKem1024,
+        KexGroup::X25519 => NamedGroup::X25519,
+        KexGroup::Secp256r1 => NamedGroup::Secp256r1,
+        KexGroup::Secp384r1 => NamedGroup::Secp384r1,
+    }
+}
 
 /// Maximum ALPN protocols advertised or supported.
 pub const MAX_ALPN_PROTOCOLS: usize = 4;
@@ -252,7 +265,7 @@ impl core::error::Error for TlsError {}
 #[derive(Debug)]
 pub struct TlsIdentity<'a> {
     pub cert_chain_der: InlineVec<&'a [u8], MAX_IDENTITY_CERTS>,
-    pub signing_key: &'a TlsSigningKey,
+    pub signing_key: &'a dyn TlsSigner,
     pub leaf_sig_scheme: SignatureScheme,
     pub chain_sig_algs: InlineVec<CertSigAlg, MAX_IDENTITY_CERTS>,
     pub ocsp_staple_der: Option<&'a [u8]>,
@@ -269,7 +282,7 @@ impl<'a> TlsIdentity<'a> {
 
     /// Creates a validated identity from a DER certificate chain (`[leaf, intermediate...]`) and
     /// matching signing key (verifying that the leaf's `SubjectPublicKeyInfo` matches `signing_key`).
-    pub fn new(certs: &[&'a [u8]], signing_key: &'a TlsSigningKey) -> Result<Self, TlsError> {
+    pub fn new(certs: &[&'a [u8]], signing_key: &'a dyn TlsSigner) -> Result<Self, TlsError> {
         if certs.is_empty() || certs.len() > MAX_IDENTITY_CERTS {
             return Err(TlsError::X509(X509Error::EmptyChain));
         }
@@ -277,7 +290,7 @@ impl<'a> TlsIdentity<'a> {
         let mut expected_spki = ByteBuf::from_uninit_slice(&mut expected_spki_raw);
         signing_key
             .write_spki_der(&mut expected_spki)
-            .map_err(TlsError::X509)?;
+            .map_err(|_| TlsError::X509(X509Error::BufferTooSmall))?;
 
         let mut cert_chain_der = InlineVec::new();
         let mut chain_sig_algs = InlineVec::new();
@@ -296,7 +309,7 @@ impl<'a> TlsIdentity<'a> {
         Ok(Self {
             cert_chain_der,
             signing_key,
-            leaf_sig_scheme: signing_key.scheme(),
+            leaf_sig_scheme: signature_scheme_from_provider(signing_key.scheme()),
             chain_sig_algs,
             ocsp_staple_der: None,
             precompressed_zstd: None,
@@ -637,9 +650,9 @@ impl<'a> ClientConfig<'a> {
     }
 }
 
-/// Correct-by-construction TLS 1.3 server configuration.
-#[derive(Debug, Clone)]
-pub struct ServerConfig<'a> {
+/// Correct-by-construction TLS 1.3 server configuration, parameterized by [`CryptoProvider`].
+#[derive(Debug)]
+pub struct ServerConfigWith<'a, C: CryptoProvider> {
     pub identity: &'a TlsIdentity<'a>,
     pub fallback_identities: &'a [&'a TlsIdentity<'a>],
     pub sni_hosts: &'a [SniHostEntry<'a>],
@@ -651,12 +664,37 @@ pub struct ServerConfig<'a> {
     pub require_alpn_match: bool,
     pub client_trust_store: Option<&'a TrustStore<'a>>,
     pub client_crl: Option<&'a CrlSet<'a>>,
-    pub ticket_keys: Option<&'a core::cell::RefCell<TicketKeyRing>>,
+    pub ticket_keys: Option<&'a core::cell::RefCell<TicketKeyRingWith<C>>>,
     pub resumption_policy: ResumptionPolicy,
     pub cert_compression: &'a [CertificateCompressionAlgorithm],
 }
 
-impl<'a> ServerConfig<'a> {
+/// Default TLS 1.3 server configuration backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type ServerConfig<'a> = ServerConfigWith<'a, NativeCrypto>;
+
+impl<C: CryptoProvider> Clone for ServerConfigWith<'_, C> {
+    fn clone(&self) -> Self {
+        Self {
+            identity: self.identity,
+            fallback_identities: self.fallback_identities,
+            sni_hosts: self.sni_hosts,
+            strict_sni: self.strict_sni,
+            cert_resolver: self.cert_resolver,
+            kex: self.kex,
+            ciphers: self.ciphers,
+            alpn: self.alpn.clone(),
+            require_alpn_match: self.require_alpn_match,
+            client_trust_store: self.client_trust_store,
+            client_crl: self.client_crl,
+            ticket_keys: self.ticket_keys,
+            resumption_policy: self.resumption_policy,
+            cert_compression: self.cert_compression,
+        }
+    }
+}
+
+impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
     #[must_use]
     pub const fn new(identity: &'a TlsIdentity<'a>) -> Self {
         Self {
@@ -764,11 +802,11 @@ impl<'a> ServerConfig<'a> {
         self
     }
 
-    /// Enables stateless AEAD `psk_dhe_ke` session tickets using an explicit [`TicketKeyRing`].
+    /// Enables stateless AEAD `psk_dhe_ke` session tickets using an explicit [`TicketKeyRingWith`].
     #[must_use]
     pub const fn with_ticket_keys(
         mut self,
-        ticket_keys: &'a core::cell::RefCell<TicketKeyRing>,
+        ticket_keys: &'a core::cell::RefCell<TicketKeyRingWith<C>>,
     ) -> Self {
         self.ticket_keys = Some(ticket_keys);
         self
@@ -926,7 +964,7 @@ impl<'a> ServerConfig<'a> {
     /// Returns the [`TlsIdentity`] selected during `tls`'s server handshake (`None` if resolved
     /// dynamically outside the registered identity slices).
     #[must_use]
-    pub fn selected_identity(&self, tls: &TlsConn) -> Option<&'a TlsIdentity<'a>> {
+    pub fn selected_identity(&self, tls: &TlsConnWith<C>) -> Option<&'a TlsIdentity<'a>> {
         let idx = usize::from(tls.selected_identity_index());
         if idx == 0 {
             return Some(self.identity);
@@ -951,11 +989,11 @@ impl<'a> ServerConfig<'a> {
     /// Returns the selected leaf certificate DER bytes for `tls`.
     #[must_use]
     #[inline]
-    pub fn selected_leaf_der(&self, tls: &TlsConn) -> Option<&'a [u8]> {
+    pub fn selected_leaf_der(&self, tls: &TlsConnWith<C>) -> Option<&'a [u8]> {
         self.selected_identity(tls).map(TlsIdentity::leaf_der)
     }
 
-    fn selected_vhost_index(&self, tls: &TlsConn) -> Option<usize> {
+    fn selected_vhost_index(&self, tls: &TlsConnWith<C>) -> Option<usize> {
         let idx = usize::from(tls.selected_identity_index());
         let fb_end = 1usize.saturating_add(self.fallback_identities.len());
         if idx < fb_end || idx == usize::from(u16::MAX) {
@@ -978,7 +1016,7 @@ impl<'a> ServerConfig<'a> {
     #[must_use]
     pub fn authorize_http_authority(
         &self,
-        tls: &TlsConn,
+        tls: &TlsConnWith<C>,
         req_name: &ServerName,
         raw_host: &str,
     ) -> bool {
@@ -997,28 +1035,6 @@ impl<'a> ServerConfig<'a> {
             || tls.has_negotiated_sni() && tls.sni_matches_host(clean_host),
             |leaf_der| cert_matches_server_name(leaf_der, req_name),
         )
-    }
-}
-
-/// Ephemeral client key-share secret key — immediately dropped & zeroized after `ServerHello`.
-#[allow(clippy::large_enum_variant)]
-enum EphemeralSecret {
-    X25519MlKem768(X25519MlKem768SecretKey),
-    MlKem1024(MlKem1024DecapsulationKey),
-    X25519(X25519SecretKey),
-    Secp256r1(P256SecretKey),
-    Secp384r1(P384SecretKey),
-}
-
-impl EphemeralSecret {
-    const fn group(&self) -> NamedGroup {
-        match self {
-            Self::X25519MlKem768(_) => NamedGroup::X25519MlKem768,
-            Self::MlKem1024(_) => NamedGroup::MlKem1024,
-            Self::X25519(_) => NamedGroup::X25519,
-            Self::Secp256r1(_) => NamedGroup::Secp256r1,
-            Self::Secp384r1(_) => NamedGroup::Secp384r1,
-        }
     }
 }
 
@@ -1097,7 +1113,7 @@ impl Drop for OfferedPsk {
 /// Transient handshake workspace leased from a bounded [`rcore_alloc::Pool`] only while a TLS 1.3
 /// handshake is actively in progress, then zeroized and returned immediately on `is_connected()`.
 #[allow(clippy::struct_excessive_bools)]
-pub struct TlsHandshakeScratch {
+pub struct TlsHandshakeScratchWith<C: CryptoProvider> {
     kex_policy: KeyExchangePolicy,
     cipher_policy: CipherPolicy,
     expected_server_name: Option<ServerName>,
@@ -1117,13 +1133,13 @@ pub struct TlsHandshakeScratch {
     legacy_session_id: [u8; 32],
     legacy_session_id_len: usize,
     cert_req_context: InlineVec<u8, 64>,
-    transcript: TranscriptHash,
-    ephemeral: Option<EphemeralSecret>,
+    transcript: TranscriptHashWith<C>,
+    ephemeral: Option<C::EphemeralKx>,
     offered_psk: Option<OfferedPsk>,
     key_schedule: Option<KeySchedule>,
     client_hs_secret: Option<HashSecret>,
     server_hs_secret: Option<HashSecret>,
-    peer_pub_key: Option<CertPublicKey>,
+    peer_pub_key: Option<CertPublicKeyWith<C>>,
     rx_wire: InlineVec<u8, RX_WIRE_CAP>,
     rx_wire_pos: usize,
     tx_wire: InlineVec<u8, TX_WIRE_CAP>,
@@ -1132,7 +1148,11 @@ pub struct TlsHandshakeScratch {
     hs_hi: usize,
 }
 
-impl fmt::Debug for TlsHandshakeScratch {
+/// Default transient handshake workspace backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type TlsHandshakeScratch = TlsHandshakeScratchWith<NativeCrypto>;
+
+impl<C: CryptoProvider> fmt::Debug for TlsHandshakeScratchWith<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsHandshakeScratch")
             .field("pending_tx_len", &self.pending_tx().len())
@@ -1141,15 +1161,18 @@ impl fmt::Debug for TlsHandshakeScratch {
     }
 }
 
-impl Zeroize for TlsHandshakeScratch {
+impl<C: CryptoProvider> Zeroize for TlsHandshakeScratchWith<C> {
     fn zeroize(&mut self) {
+        if let Some(eph) = self.ephemeral.as_mut() {
+            eph.zeroize();
+        }
         self.ephemeral = None;
         self.offered_psk = None;
         self.key_schedule = None;
         self.client_hs_secret = None;
         self.server_hs_secret = None;
         self.peer_pub_key = None;
-        self.transcript = TranscriptHash::new_dual();
+        self.transcript = TranscriptHashWith::<C>::new_dual();
         self.client_random.zeroize();
         self.legacy_session_id.zeroize();
         self.legacy_session_id_len = 0;
@@ -1183,14 +1206,14 @@ impl Zeroize for TlsHandshakeScratch {
     }
 }
 
-impl Drop for TlsHandshakeScratch {
+impl<C: CryptoProvider> Drop for TlsHandshakeScratchWith<C> {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
 
-impl TlsHandshakeScratch {
-    /// Initializes an unstarted [`TlsHandshakeScratch`] without zero-filling backing arrays.
+impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
+    /// Initializes an unstarted [`TlsHandshakeScratchWith`] without zero-filling backing arrays.
     #[must_use]
     #[allow(clippy::large_stack_arrays)]
     pub fn new_uninit() -> Self {
@@ -1214,7 +1237,7 @@ impl TlsHandshakeScratch {
             legacy_session_id: [0u8; 32],
             legacy_session_id_len: 0,
             cert_req_context: InlineVec::new(),
-            transcript: TranscriptHash::new_dual(),
+            transcript: TranscriptHashWith::<C>::new_dual(),
             ephemeral: None,
             offered_psk: None,
             key_schedule: None,
@@ -1633,9 +1656,11 @@ impl TlsRxScratch {
 ///
 /// Holds only directional [`RecordCipher`]s, traffic ratchet secrets, and compact negotiated
 /// metadata so `100,000` idle keep-alive/HTTP/2/WebSocket connections fit in `<= 100 MiB`.
-pub struct TlsConn {
-    read_cipher: Option<RecordCipher>,
-    write_cipher: Option<RecordCipher>,
+/// Compact steady-state TLS 1.3 connection (`<= 1,024` bytes for [`NativeCrypto`]),
+/// parameterized by [`CryptoProvider`].
+pub struct TlsConnWith<C: CryptoProvider> {
+    read_cipher: Option<RecordCipherWith<C>>,
+    write_cipher: Option<RecordCipherWith<C>>,
     read_app_secret: Secret<[u8; MAX_HASH_LEN]>,
     write_app_secret: Secret<[u8; MAX_HASH_LEN]>,
     // On Client: `resumption_master_secret` (48B); on Server: `sni[16..64]` tail bytes (48B).
@@ -1661,9 +1686,14 @@ pub struct TlsConn {
     alpn_len: u8,
 }
 
+/// Default compact steady-state TLS 1.3 connection (`<= 1,024` bytes) backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type TlsConn = TlsConnWith<NativeCrypto>;
+
+#[cfg(feature = "native-crypto")]
 const _: () = assert!(size_of::<TlsConn>() <= 1024);
 
-impl fmt::Debug for TlsConn {
+impl<C: CryptoProvider> fmt::Debug for TlsConnWith<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsConn")
             .field("role", &self.role)
@@ -1675,7 +1705,7 @@ impl fmt::Debug for TlsConn {
     }
 }
 
-impl Drop for TlsConn {
+impl<C: CryptoProvider> Drop for TlsConnWith<C> {
     fn drop(&mut self) {
         self.read_cipher = None;
         self.write_cipher = None;
@@ -1689,13 +1719,13 @@ impl Drop for TlsConn {
     }
 }
 
-fn canonical_sni_blake3_128(host: &str) -> [u8; 16] {
+fn canonical_sni_blake3_128<C: CryptoProvider>(host: &str) -> [u8; 16] {
     let mut lower = [0u8; 256];
     let n = host.len().min(lower.len());
     for (dst, &b) in lower.iter_mut().zip(host.as_bytes().iter()) {
         *dst = b.to_ascii_lowercase();
     }
-    let digest = Sha256::digest(lower.get(..n).unwrap_or(&[]));
+    let digest = C::Sha256::digest(lower.get(..n).unwrap_or(&[]));
     let mut out = [0u8; 16];
     if let Some(src) = digest.get(..16) {
         out.copy_from_slice(src);
@@ -1703,7 +1733,7 @@ fn canonical_sni_blake3_128(host: &str) -> [u8; 16] {
     out
 }
 
-impl TlsConn {
+impl<C: CryptoProvider> TlsConnWith<C> {
     /// Initializes an unstarted compact [`TlsConn`] (`<= 1,024` bytes).
     #[must_use]
     pub const fn new_unstarted() -> Self {
@@ -1773,7 +1803,7 @@ impl TlsConn {
         {
             self.sni_len = h.len() as u8;
         }
-        self.sni_blake3_128 = canonical_sni_blake3_128(h);
+        self.sni_blake3_128 = canonical_sni_blake3_128::<C>(h);
         let hb = h.as_bytes();
         let head_n = hb.len().min(INLINE_SNI_HEAD_CAP);
         if let (Some(dst), Some(src)) = (self.sni_head.get_mut(..head_n), hb.get(..head_n)) {
@@ -1859,7 +1889,7 @@ impl TlsConn {
         {
             return sni.as_str().eq_ignore_ascii_case(candidate_host);
         }
-        canonical_sni_blake3_128(candidate_host) == self.sni_blake3_128
+        canonical_sni_blake3_128::<C>(candidate_host) == self.sni_blake3_128
     }
 
     #[must_use]
@@ -1894,7 +1924,7 @@ impl TlsConn {
         ))
     }
 
-    fn clear_common(&mut self, hs: &mut TlsHandshakeScratch, role: Role, phase: Phase) {
+    fn clear_common(&mut self, hs: &mut TlsHandshakeScratchWith<C>, role: Role, phase: Phase) {
         self.read_cipher = None;
         self.write_cipher = None;
         self.read_app_secret.zeroize();
@@ -1925,7 +1955,7 @@ impl TlsConn {
     /// Resets this [`TlsConn`] + [`TlsHandshakeScratch`] for a new client handshake and emits `ClientHello`.
     pub fn reset_client(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         rng: &mut Rng,
@@ -1938,7 +1968,7 @@ impl TlsConn {
     /// emits `ClientHello`.
     pub fn reset_client_at(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
@@ -1976,7 +2006,8 @@ impl TlsConn {
                 let _ = hs.offered_alpn.try_push(s);
             }
         }
-        let cache_key = SessionCacheKey::from_server_name(server_name, cfg.session_cache_port);
+        let cache_key =
+            SessionCacheKey::from_server_name_with::<C>(server_name, cfg.session_cache_port);
         if let Some(host) = server_name.sni_hostname() {
             let mut s = InlineStr::<253>::new();
             if s.try_push_str(host).is_ok() {
@@ -1991,8 +2022,8 @@ impl TlsConn {
             && let Some(cache) = cfg.session_cache
             && let Some(ticket) = cache.take_valid_ticket(&cache_key, now, cfg.ciphers)
         {
-            let early = derive_early_secret(ticket.suite, Some(ticket.psk.as_bytes()));
-            let binder_key = derive_resumption_binder_key(ticket.suite, &early);
+            let early = derive_early_secret_with::<C>(ticket.suite, Some(ticket.psk.as_bytes()));
+            let binder_key = derive_resumption_binder_key_with::<C>(ticket.suite, &early);
             hs.offered_psk = Some(OfferedPsk {
                 ticket,
                 binder_key,
@@ -2010,7 +2041,11 @@ impl TlsConn {
     }
 
     /// Resets this [`TlsConn`] + [`TlsHandshakeScratch`] for a new server handshake awaiting `ClientHello`.
-    pub fn reset_server(&mut self, hs: &mut TlsHandshakeScratch, cfg: &ServerConfig<'_>) {
+    pub fn reset_server(
+        &mut self,
+        hs: &mut TlsHandshakeScratchWith<C>,
+        cfg: &ServerConfigWith<'_, C>,
+    ) {
         self.clear_common(hs, Role::Server, Phase::ServerWaitClientHello);
         hs.kex_policy = cfg.kex;
         hs.cipher_policy = cfg.ciphers;
@@ -2075,7 +2110,7 @@ impl TlsConn {
     /// [`Self::open_connected_record`] or [`Self::feed_connected`] after releasing `hs`.
     pub fn feed_client(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         wire_in: &[u8],
         cfg: &ClientConfig<'_>,
         now: UnixTimestamp,
@@ -2107,9 +2142,9 @@ impl TlsConn {
     /// be processed in steady state after releasing `hs`.
     pub fn feed_server(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         wire_in: &[u8],
-        cfg: &ServerConfig<'_>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<usize, TlsError> {
@@ -2209,7 +2244,7 @@ impl TlsConn {
         if self
             .write_cipher
             .as_ref()
-            .is_some_and(RecordCipher::needs_key_update)
+            .is_some_and(RecordCipherWith::<C>::needs_key_update)
             && self.pending_ku == PendingKeyUpdate::None
         {
             self.pending_ku = PendingKeyUpdate::SendNoReq;
@@ -2244,7 +2279,7 @@ impl TlsConn {
         if self
             .write_cipher
             .as_ref()
-            .is_some_and(RecordCipher::needs_key_update)
+            .is_some_and(RecordCipherWith::<C>::needs_key_update)
             && self.pending_ku == PendingKeyUpdate::None
         {
             self.pending_ku = PendingKeyUpdate::SendNoReq;
@@ -2285,7 +2320,7 @@ impl TlsConn {
             if self
                 .write_cipher
                 .as_ref()
-                .is_some_and(RecordCipher::needs_key_update)
+                .is_some_and(RecordCipherWith::<C>::needs_key_update)
             {
                 self.pending_ku = PendingKeyUpdate::SendNoReq;
                 break;
@@ -2413,7 +2448,7 @@ impl TlsConn {
             && self
                 .read_cipher
                 .as_ref()
-                .is_some_and(RecordCipher::needs_key_update)
+                .is_some_and(RecordCipherWith::<C>::needs_key_update)
         {
             let _ = self.initiate_key_update(true);
         }
@@ -2864,7 +2899,7 @@ impl TlsConn {
             if res_master.len() == suite.hash_len() {
                 let mut ticket_vec = InlineVec::<u8, MAX_SESSION_TICKET_LEN>::new();
                 if ticket_vec.try_extend_copied(ticket).is_ok() {
-                    let psk = derive_psk_from_resumption_master(suite, res_master, nonce);
+                    let psk = derive_psk_from_resumption_master_with::<C>(suite, res_master, nonce);
                     store.insert_ticket(
                         key,
                         CachedSessionTicket {
@@ -2905,9 +2940,9 @@ impl TlsConn {
                 .get(..suite.hash_len())
                 .unwrap_or(&[]),
         );
-        let next = next_traffic_secret(suite, &cur);
-        let mat = TrafficKeyMaterial::derive(suite, &next);
-        self.read_cipher = Some(RecordCipher::new(&mat));
+        let next = next_traffic_secret_with::<C>(suite, &cur);
+        let mat = TrafficKeyMaterial::derive_with::<C>(suite, &next);
+        self.read_cipher = Some(RecordCipherWith::<C>::new(&mat));
         self.read_app_secret.zeroize();
         if let Some(dst) = self
             .read_app_secret
@@ -2928,9 +2963,9 @@ impl TlsConn {
                 .get(..suite.hash_len())
                 .unwrap_or(&[]),
         );
-        let next = next_traffic_secret(suite, &cur);
-        let mat = TrafficKeyMaterial::derive(suite, &next);
-        self.write_cipher = Some(RecordCipher::new(&mat));
+        let next = next_traffic_secret_with::<C>(suite, &cur);
+        let mat = TrafficKeyMaterial::derive_with::<C>(suite, &next);
+        self.write_cipher = Some(RecordCipherWith::<C>::new(&mat));
         self.write_app_secret.zeroize();
         if let Some(dst) = self
             .write_app_secret
@@ -2965,7 +3000,10 @@ impl TlsConn {
     // Handshake Record Framing & Alerts (operates on `TlsHandshakeScratch`)
     // -------------------------------------------------------------------------
 
-    fn note_control_record_hs(&mut self, hs: &mut TlsHandshakeScratch) -> Result<(), TlsError> {
+    fn note_control_record_hs(
+        &mut self,
+        hs: &mut TlsHandshakeScratchWith<C>,
+    ) -> Result<(), TlsError> {
         self.consecutive_control_records = self.consecutive_control_records.saturating_add(1);
         if self.consecutive_control_records > MAX_CONSECUTIVE_CONTROL_RECORDS {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
@@ -2975,7 +3013,7 @@ impl TlsConn {
 
     fn seal_into_hs_tx(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         content_type: ContentType,
         plaintext: &[u8],
     ) -> Result<(), TlsError> {
@@ -3005,7 +3043,7 @@ impl TlsConn {
 
     fn queue_fatal_alert_hs(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         desc: AlertDescription,
     ) -> TlsError {
         self.phase = Phase::Failed;
@@ -3018,7 +3056,7 @@ impl TlsConn {
         TlsError::Alert(desc)
     }
 
-    fn emit_middlebox_ccs(hs: &mut TlsHandshakeScratch) -> Result<(), TlsError> {
+    fn emit_middlebox_ccs(hs: &mut TlsHandshakeScratchWith<C>) -> Result<(), TlsError> {
         if !hs.sent_ccs {
             hs.sent_ccs = true;
             hs.write_plaintext_record(ContentType::ChangeCipherSpec, &[1u8])?;
@@ -3028,7 +3066,7 @@ impl TlsConn {
 
     fn handle_hs_rx_alert(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         len: usize,
     ) -> Result<(), TlsError> {
         if len != 2 {
@@ -3064,7 +3102,7 @@ impl TlsConn {
 
     fn decrypt_next_hs_record_in_place(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
     ) -> Result<Option<(ContentType, usize, usize)>, TlsError> {
         if hs.rx_wire_unread() < RECORD_HEADER_LEN {
             return Ok(None);
@@ -3159,62 +3197,15 @@ impl TlsConn {
     #[allow(clippy::too_many_lines)]
     fn emit_client_hello(
         &self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         share_group: NamedGroup,
         cookie: Option<&[u8]>,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
         let mut share_raw = [0u8; 1600];
-        let share_len = match share_group {
-            NamedGroup::X25519MlKem768 => {
-                let (sk, pk) = X25519MlKem768::generate(rng);
-                let bytes = pk.to_bytes();
-                if let Some(dst) = share_raw.get_mut(..bytes.len()) {
-                    dst.copy_from_slice(&bytes);
-                }
-                hs.ephemeral = Some(EphemeralSecret::X25519MlKem768(sk));
-                bytes.len()
-            }
-            NamedGroup::MlKem1024 => {
-                let (dk, ek) = MlKem1024::generate(rng);
-                let bytes = ek.as_bytes();
-                if let Some(dst) = share_raw.get_mut(..bytes.len()) {
-                    dst.copy_from_slice(bytes);
-                }
-                hs.ephemeral = Some(EphemeralSecret::MlKem1024(dk));
-                bytes.len()
-            }
-            NamedGroup::X25519 => {
-                let sk = X25519SecretKey::generate(rng);
-                let pk = sk.public_key();
-                let bytes = pk.as_bytes();
-                if let Some(dst) = share_raw.get_mut(..32) {
-                    dst.copy_from_slice(bytes);
-                }
-                hs.ephemeral = Some(EphemeralSecret::X25519(sk));
-                32
-            }
-            NamedGroup::Secp256r1 => {
-                let sk = P256SecretKey::generate(rng);
-                let pk = sk.public_key();
-                let bytes = pk.as_bytes();
-                if let Some(dst) = share_raw.get_mut(..65) {
-                    dst.copy_from_slice(bytes);
-                }
-                hs.ephemeral = Some(EphemeralSecret::Secp256r1(sk));
-                65
-            }
-            NamedGroup::Secp384r1 => {
-                let sk = P384SecretKey::generate(rng);
-                let pk = sk.public_key();
-                let bytes = pk.as_bytes();
-                if let Some(dst) = share_raw.get_mut(..97) {
-                    dst.copy_from_slice(bytes);
-                }
-                hs.ephemeral = Some(EphemeralSecret::Secp384r1(sk));
-                97
-            }
-        };
+        let (eph, share_len) = C::kx_keygen(named_group_to_kex(share_group), rng, &mut share_raw)
+            .map_err(|_| TlsError::Internal)?;
+        hs.ephemeral = Some(eph);
 
         let mut msg_raw = [MaybeUninit::<u8>::uninit(); 4096];
         let mut buf = ByteBuf::from_uninit_slice(&mut msg_raw);
@@ -3400,7 +3391,7 @@ impl TlsConn {
             let mut tr = hs.transcript.clone();
             tr.update(buf.as_bytes().get(..truncated_len).unwrap_or(&[]));
             let th = tr.current_hash(offered.ticket.suite);
-            let binder = compute_finished_verify_data(
+            let binder = compute_finished_verify_data_with::<C>(
                 offered.ticket.suite,
                 &offered.binder_key,
                 th.as_bytes(),
@@ -3426,7 +3417,7 @@ impl TlsConn {
 
     fn step_one_client_record(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
@@ -3493,7 +3484,7 @@ impl TlsConn {
     )]
     fn handle_client_handshake_msg(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         hs_type: HandshakeType,
         total: usize,
         cfg: &ClientConfig<'_>,
@@ -3578,7 +3569,7 @@ impl TlsConn {
     #[allow(clippy::too_many_lines)]
     fn client_on_server_hello(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         full_msg: &[u8],
         body: &[u8],
         rng: &mut Rng,
@@ -3740,12 +3731,20 @@ impl TlsConn {
                 if !hs.kex_policy.allows(g) {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
                 }
-                if hs.ephemeral.as_ref().is_some_and(|e| e.group() == g) {
+                if hs
+                    .ephemeral
+                    .as_ref()
+                    .is_some_and(|e| kex_to_named_group(C::kx_group(e)) == g)
+                {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
                 }
                 g
             } else if cookie.is_some() {
-                let Some(cur_group) = hs.ephemeral.as_ref().map(EphemeralSecret::group) else {
+                let Some(cur_group) = hs
+                    .ephemeral
+                    .as_ref()
+                    .map(|e| kex_to_named_group(C::kx_group(e)))
+                else {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::InternalError));
                 };
                 cur_group
@@ -3783,76 +3782,13 @@ impl TlsConn {
         let Some(ephemeral) = hs.ephemeral.take() else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::InternalError));
         };
-        if ephemeral.group() != sh_group {
+        if kex_to_named_group(C::kx_group(&ephemeral)) != sh_group {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
 
         let mut shared_buf = Secret::<[u8; 64]>::zeroed();
-        let shared_len = match ephemeral {
-            EphemeralSecret::X25519MlKem768(sk) => {
-                let ct = X25519MlKem768Ciphertext::from_bytes(server_share).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let ss = sk.decapsulate(&ct).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                shared_buf
-                    .expose_secret_mut()
-                    .copy_from_slice(ss.as_bytes());
-                64
-            }
-            EphemeralSecret::MlKem1024(dk) => {
-                let ct = MlKem1024Ciphertext::from_bytes(server_share).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let ss = dk.decapsulate(&ct);
-                if let Some(dst) = shared_buf.expose_secret_mut().get_mut(..32) {
-                    dst.copy_from_slice(ss.as_bytes());
-                }
-                32
-            }
-            EphemeralSecret::X25519(sk) => {
-                let Some(arr) = server_share.first_chunk::<32>() else {
-                    return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
-                };
-                if server_share.len() != 32 {
-                    return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
-                }
-                let ss = sk
-                    .diffie_hellman(&X25519PublicKey::from_bytes(*arr))
-                    .map_err(|_| {
-                        self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                    })?;
-                if let Some(dst) = shared_buf.expose_secret_mut().get_mut(..32) {
-                    dst.copy_from_slice(ss.as_bytes());
-                }
-                32
-            }
-            EphemeralSecret::Secp256r1(sk) => {
-                let peer = P256PublicKey::from_sec1_uncompressed(server_share).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let ss = sk.diffie_hellman(&peer).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                if let Some(dst) = shared_buf.expose_secret_mut().get_mut(..32) {
-                    dst.copy_from_slice(ss.expose_secret());
-                }
-                32
-            }
-            EphemeralSecret::Secp384r1(sk) => {
-                let peer = P384PublicKey::from_sec1_uncompressed(server_share).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let ss = sk.diffie_hellman(&peer).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                if let Some(dst) = shared_buf.expose_secret_mut().get_mut(..48) {
-                    dst.copy_from_slice(ss.expose_secret());
-                }
-                48
-            }
-        };
+        let shared_len = C::kx_decapsulate(ephemeral, server_share, shared_buf.expose_secret_mut())
+            .map_err(|_| self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter))?;
 
         self.suite = Some(suite);
         self.group = Some(sh_group);
@@ -3867,7 +3803,7 @@ impl TlsConn {
             };
             self.set_flag(FLAG_RESUMED, true);
             self.set_flag(FLAG_PEER_AUTHENTICATED, true);
-            let pair = KeySchedule::derive_handshake_with_psk(
+            let pair = KeySchedule::derive_handshake_with_psk_and_provider::<C>(
                 suite,
                 Some(off.ticket.psk.as_bytes()),
                 shared_buf.expose_secret().get(..shared_len).unwrap_or(&[]),
@@ -3877,16 +3813,18 @@ impl TlsConn {
             pair
         } else {
             drop(offered);
-            KeySchedule::derive_handshake(
+            KeySchedule::derive_handshake_with::<C>(
                 suite,
                 shared_buf.expose_secret().get(..shared_len).unwrap_or(&[]),
                 hello_hash.as_bytes(),
             )
         };
-        let srv_mat = TrafficKeyMaterial::derive(suite, &hs_secrets.server_handshake_traffic);
-        let cli_mat = TrafficKeyMaterial::derive(suite, &hs_secrets.client_handshake_traffic);
-        self.read_cipher = Some(RecordCipher::new(&srv_mat));
-        self.write_cipher = Some(RecordCipher::new(&cli_mat));
+        let srv_mat =
+            TrafficKeyMaterial::derive_with::<C>(suite, &hs_secrets.server_handshake_traffic);
+        let cli_mat =
+            TrafficKeyMaterial::derive_with::<C>(suite, &hs_secrets.client_handshake_traffic);
+        self.read_cipher = Some(RecordCipherWith::<C>::new(&srv_mat));
+        self.write_cipher = Some(RecordCipherWith::<C>::new(&cli_mat));
         hs.key_schedule = Some(ks);
         hs.server_hs_secret = Some(hs_secrets.server_handshake_traffic);
         hs.client_hs_secret = Some(hs_secrets.client_handshake_traffic);
@@ -3896,7 +3834,7 @@ impl TlsConn {
 
     fn client_on_encrypted_extensions(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         body: &[u8],
     ) -> Result<(), TlsError> {
         let mut r = WireReader::new(body);
@@ -3973,7 +3911,7 @@ impl TlsConn {
 
     fn client_on_cert_request(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         body: &[u8],
     ) -> Result<(), TlsError> {
         let mut r = WireReader::new(body);
@@ -4030,12 +3968,12 @@ impl TlsConn {
     #[allow(clippy::large_stack_arrays)]
     fn client_on_compressed_certificate(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         body: &[u8],
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
-    ) -> Result<CertPublicKey, TlsError> {
+    ) -> Result<CertPublicKeyWith<C>, TlsError> {
         let mut decomp_raw = [MaybeUninit::<u8>::uninit(); MAX_HANDSHAKE_MSG_LEN];
         let mut decomp = ByteBuf::from_uninit_slice(&mut decomp_raw);
         if let Err(desc) =
@@ -4048,12 +3986,12 @@ impl TlsConn {
 
     fn client_on_certificate(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         body: &[u8],
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
-    ) -> Result<CertPublicKey, TlsError> {
+    ) -> Result<CertPublicKeyWith<C>, TlsError> {
         let mut chain: InlineVec<&[u8], MAX_CHAIN_DEPTH> = InlineVec::new();
         let leaf_ocsp = parse_certificate_msg(body, &[], hs.client_request_ocsp, &mut chain)
             .map_err(|desc| self.queue_fatal_alert_hs(hs, desc))?;
@@ -4064,7 +4002,7 @@ impl TlsConn {
             RevocationPolicy::EnforceCrl(crl) => Some(crl),
             RevocationPolicy::OptionalStaple | RevocationPolicy::RequireValidOcspStaple => None,
         };
-        let (pk, leaf_issuer) = match verify_cert_chain_full(
+        let (pk, leaf_issuer) = match verify_cert_chain_full_with::<C>(
             chain.as_slice(),
             cfg.trust_store,
             now,
@@ -4081,7 +4019,9 @@ impl TlsConn {
 
         if let Some(ocsp_der) = leaf_ocsp {
             let leaf_der = chain.as_slice().first().copied().unwrap_or(&[]);
-            if let Err(e) = verify_ocsp_response(ocsp_der, leaf_der, leaf_issuer.der(), now) {
+            if let Err(e) =
+                verify_ocsp_response_with::<C>(ocsp_der, leaf_der, leaf_issuer.der(), now)
+            {
                 let _ =
                     self.queue_fatal_alert_hs(hs, AlertDescription::BadCertificateStatusResponse);
                 return Err(TlsError::X509(e));
@@ -4099,7 +4039,7 @@ impl TlsConn {
 
     fn verify_peer_cert_verify(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         peer_is_server: bool,
         body: &[u8],
     ) -> Result<(), TlsError> {
@@ -4144,7 +4084,7 @@ impl TlsConn {
 
     fn client_on_server_finished(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         full_msg: &[u8],
         body: &[u8],
         cfg: &ClientConfig<'_>,
@@ -4158,7 +4098,7 @@ impl TlsConn {
         let Some(srv_hs) = hs.server_hs_secret.as_ref() else {
             return Err(TlsError::Internal);
         };
-        if !verify_finished_data(suite, srv_hs, th_before.as_bytes(), body) {
+        if !verify_finished_data_with::<C>(suite, srv_hs, th_before.as_bytes(), body) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecryptError));
         }
         hs.transcript.update(full_msg);
@@ -4167,11 +4107,13 @@ impl TlsConn {
         let Some(mut ks) = hs.key_schedule.take() else {
             return Err(TlsError::Internal);
         };
-        let app_secrets = ks.derive_application(th_srv_fin.as_bytes());
-        let srv_app_mat = TrafficKeyMaterial::derive(suite, &app_secrets.server_app_traffic);
-        let cli_app_mat = TrafficKeyMaterial::derive(suite, &app_secrets.client_app_traffic);
+        let app_secrets = ks.derive_application_with::<C>(th_srv_fin.as_bytes());
+        let srv_app_mat =
+            TrafficKeyMaterial::derive_with::<C>(suite, &app_secrets.server_app_traffic);
+        let cli_app_mat =
+            TrafficKeyMaterial::derive_with::<C>(suite, &app_secrets.client_app_traffic);
 
-        self.read_cipher = Some(RecordCipher::new(&srv_app_mat));
+        self.read_cipher = Some(RecordCipherWith::<C>::new(&srv_app_mat));
         self.install_app_secrets(
             &app_secrets.client_app_traffic,
             &app_secrets.server_app_traffic,
@@ -4210,7 +4152,7 @@ impl TlsConn {
         let Some(cli_hs) = hs.client_hs_secret.as_ref() else {
             return Err(TlsError::Internal);
         };
-        let fin_mac = compute_finished_verify_data(suite, cli_hs, th_cli.as_bytes());
+        let fin_mac = compute_finished_verify_data_with::<C>(suite, cli_hs, th_cli.as_bytes());
         #[allow(clippy::cast_possible_truncation)]
         let fin_hdr = [HandshakeType::Finished as u8, 0, 0, fin_mac.len() as u8];
         let mut fin_raw = [MaybeUninit::<u8>::uninit(); 4 + MAX_HASH_LEN];
@@ -4222,7 +4164,7 @@ impl TlsConn {
         self.seal_into_hs_tx(hs, ContentType::Handshake, fin_slice)?;
 
         let th_cli_fin = hs.transcript.current_hash(suite);
-        let res_master = ks.derive_resumption_master_secret(th_cli_fin.as_bytes());
+        let res_master = ks.derive_resumption_master_secret_with::<C>(th_cli_fin.as_bytes());
         self.role_secret_or_sni_tail.zeroize();
         if let Some(dst) = self
             .role_secret_or_sni_tail
@@ -4233,7 +4175,7 @@ impl TlsConn {
             self.set_flag(FLAG_HAS_RES_MASTER, true);
         }
 
-        self.write_cipher = Some(RecordCipher::new(&cli_app_mat));
+        self.write_cipher = Some(RecordCipherWith::<C>::new(&cli_app_mat));
         hs.client_hs_secret = None;
         hs.server_hs_secret = None;
         hs.peer_pub_key = None;
@@ -4247,8 +4189,8 @@ impl TlsConn {
 
     fn step_one_server_record(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
-        cfg: &ServerConfig<'_>,
+        hs: &mut TlsHandshakeScratchWith<C>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<bool, TlsError> {
@@ -4301,10 +4243,10 @@ impl TlsConn {
     #[allow(clippy::large_stack_arrays)]
     fn handle_server_handshake_msg(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         hs_type: HandshakeType,
         total: usize,
-        cfg: &ServerConfig<'_>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
@@ -4371,10 +4313,10 @@ impl TlsConn {
     #[allow(clippy::too_many_lines)]
     fn server_on_client_hello(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         full_msg: &[u8],
         body: &[u8],
-        cfg: &ServerConfig<'_>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
@@ -4872,14 +4814,15 @@ impl TlsConn {
                 if let Some(opened) = stek_ring.open_ticket(id_b, now, cli_sni)
                     && opened.suite.uses_sha384() == suite.uses_sha384()
                 {
-                    let early = derive_early_secret(suite, Some(opened.psk.as_bytes()));
-                    let binder_key = derive_resumption_binder_key(suite, &early);
+                    let early = derive_early_secret_with::<C>(suite, Some(opened.psk.as_bytes()));
+                    let binder_key = derive_resumption_binder_key_with::<C>(suite, &early);
                     let mut tr = hs.transcript.clone();
                     tr.select_suite(suite);
                     tr.update(truncated_ch);
                     let th = tr.current_hash(suite);
                     // RFC 8446 §4.2.11: matched ticket with invalid binder MUST abort handshake!
-                    if !verify_finished_data(suite, &binder_key, th.as_bytes(), binder_b) {
+                    if !verify_finished_data_with::<C>(suite, &binder_key, th.as_bytes(), binder_b)
+                    {
                         drop(stek_ring);
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecryptError));
                     }
@@ -4913,94 +4856,14 @@ impl TlsConn {
 
         let mut srv_share_raw = [0u8; 1600];
         let mut shared_buf = Secret::<[u8; 64]>::zeroed();
-        let (srv_share_len, shared_len) = match sel_group {
-            NamedGroup::X25519MlKem768 => {
-                let pk = X25519MlKem768PublicKey::from_bytes(client_share).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let (ct, ss) = pk.encapsulate(rng).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let ctb = ct.to_bytes();
-                if let Some(dst) = srv_share_raw.get_mut(..ctb.len()) {
-                    dst.copy_from_slice(&ctb);
-                }
-                shared_buf
-                    .expose_secret_mut()
-                    .copy_from_slice(ss.as_bytes());
-                (ctb.len(), 64)
-            }
-            NamedGroup::MlKem1024 => {
-                let ek = MlKem1024EncapsulationKey::from_bytes(client_share).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let (ct, ss) = ek.encapsulate(rng);
-                let ctb = ct.as_bytes();
-                if let Some(dst) = srv_share_raw.get_mut(..ctb.len()) {
-                    dst.copy_from_slice(ctb);
-                }
-                if let Some(dst) = shared_buf.expose_secret_mut().get_mut(..32) {
-                    dst.copy_from_slice(ss.as_bytes());
-                }
-                (ctb.len(), 32)
-            }
-            NamedGroup::X25519 => {
-                let Some(arr) = client_share.first_chunk::<32>() else {
-                    return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
-                };
-                if client_share.len() != 32 {
-                    return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
-                }
-                let sk = X25519SecretKey::generate(rng);
-                let pk = sk.public_key();
-                let ss = sk
-                    .diffie_hellman(&X25519PublicKey::from_bytes(*arr))
-                    .map_err(|_| {
-                        self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                    })?;
-                if let Some(dst) = srv_share_raw.get_mut(..32) {
-                    dst.copy_from_slice(pk.as_bytes());
-                }
-                if let Some(dst) = shared_buf.expose_secret_mut().get_mut(..32) {
-                    dst.copy_from_slice(ss.as_bytes());
-                }
-                (32, 32)
-            }
-            NamedGroup::Secp256r1 => {
-                let peer = P256PublicKey::from_sec1_uncompressed(client_share).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let sk = P256SecretKey::generate(rng);
-                let pk = sk.public_key();
-                let ss = sk.diffie_hellman(&peer).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                if let Some(dst) = srv_share_raw.get_mut(..65) {
-                    dst.copy_from_slice(pk.as_bytes());
-                }
-                if let Some(dst) = shared_buf.expose_secret_mut().get_mut(..32) {
-                    dst.copy_from_slice(ss.expose_secret());
-                }
-                (65, 32)
-            }
-            NamedGroup::Secp384r1 => {
-                let peer = P384PublicKey::from_sec1_uncompressed(client_share).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                let sk = P384SecretKey::generate(rng);
-                let pk = sk.public_key();
-                let ss = sk.diffie_hellman(&peer).map_err(|_| {
-                    self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
-                })?;
-                if let Some(dst) = srv_share_raw.get_mut(..97) {
-                    dst.copy_from_slice(pk.as_bytes());
-                }
-                if let Some(dst) = shared_buf.expose_secret_mut().get_mut(..48) {
-                    dst.copy_from_slice(ss.expose_secret());
-                }
-                (97, 48)
-            }
-        };
+        let (srv_share_len, shared_len) = C::kx_encapsulate(
+            named_group_to_kex(sel_group),
+            client_share,
+            rng,
+            &mut srv_share_raw,
+            shared_buf.expose_secret_mut(),
+        )
+        .map_err(|_| self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter))?;
 
         self.suite = Some(suite);
         self.group = Some(sel_group);
@@ -5023,7 +4886,7 @@ impl TlsConn {
         let (mut ks, hs_secrets) = if let Some((_, mut psk_secret, was_peer_auth)) = accepted_psk {
             self.set_flag(FLAG_RESUMED, true);
             self.set_flag(FLAG_PEER_AUTHENTICATED, was_peer_auth);
-            let pair = KeySchedule::derive_handshake_with_psk(
+            let pair = KeySchedule::derive_handshake_with_psk_and_provider::<C>(
                 suite,
                 Some(psk_secret.as_bytes()),
                 shared_buf.expose_secret().get(..shared_len).unwrap_or(&[]),
@@ -5032,16 +4895,18 @@ impl TlsConn {
             psk_secret.zeroize();
             pair
         } else {
-            KeySchedule::derive_handshake(
+            KeySchedule::derive_handshake_with::<C>(
                 suite,
                 shared_buf.expose_secret().get(..shared_len).unwrap_or(&[]),
                 hello_hash.as_bytes(),
             )
         };
-        let srv_hs_mat = TrafficKeyMaterial::derive(suite, &hs_secrets.server_handshake_traffic);
-        let cli_hs_mat = TrafficKeyMaterial::derive(suite, &hs_secrets.client_handshake_traffic);
-        self.write_cipher = Some(RecordCipher::new(&srv_hs_mat));
-        self.read_cipher = Some(RecordCipher::new(&cli_hs_mat));
+        let srv_hs_mat =
+            TrafficKeyMaterial::derive_with::<C>(suite, &hs_secrets.server_handshake_traffic);
+        let cli_hs_mat =
+            TrafficKeyMaterial::derive_with::<C>(suite, &hs_secrets.client_handshake_traffic);
+        self.write_cipher = Some(RecordCipherWith::<C>::new(&srv_hs_mat));
+        self.read_cipher = Some(RecordCipherWith::<C>::new(&cli_hs_mat));
         hs.server_hs_secret = Some(hs_secrets.server_handshake_traffic);
         hs.client_hs_secret = Some(hs_secrets.client_handshake_traffic);
 
@@ -5084,7 +4949,8 @@ impl TlsConn {
         let Some(srv_hs) = hs.server_hs_secret.as_ref() else {
             return Err(TlsError::Internal);
         };
-        let fin_mac = compute_finished_verify_data(suite, srv_hs, th_before_fin.as_bytes());
+        let fin_mac =
+            compute_finished_verify_data_with::<C>(suite, srv_hs, th_before_fin.as_bytes());
         #[allow(clippy::cast_possible_truncation)]
         let fin_hdr = [HandshakeType::Finished as u8, 0, 0, fin_mac.len() as u8];
         let mut fin_raw = [MaybeUninit::<u8>::uninit(); 4 + MAX_HASH_LEN];
@@ -5096,10 +4962,11 @@ impl TlsConn {
         self.seal_into_hs_tx(hs, ContentType::Handshake, fin_slice)?;
 
         let th_srv_fin = hs.transcript.current_hash(suite);
-        let app_secrets = ks.derive_application(th_srv_fin.as_bytes());
+        let app_secrets = ks.derive_application_with::<C>(th_srv_fin.as_bytes());
         hs.key_schedule = Some(ks);
-        let srv_app_mat = TrafficKeyMaterial::derive(suite, &app_secrets.server_app_traffic);
-        self.write_cipher = Some(RecordCipher::new(&srv_app_mat));
+        let srv_app_mat =
+            TrafficKeyMaterial::derive_with::<C>(suite, &app_secrets.server_app_traffic);
+        self.write_cipher = Some(RecordCipherWith::<C>::new(&srv_app_mat));
         self.install_app_secrets(
             &app_secrets.client_app_traffic,
             &app_secrets.server_app_traffic,
@@ -5114,7 +4981,7 @@ impl TlsConn {
     }
 
     fn emit_server_hello_or_hrr(
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         suite: CipherSuite,
         group: NamedGroup,
         sid: &[u8],
@@ -5182,7 +5049,10 @@ impl TlsConn {
         hs.write_plaintext_record(ContentType::Handshake, sh_bytes)
     }
 
-    fn emit_encrypted_extensions(&mut self, hs: &mut TlsHandshakeScratch) -> Result<(), TlsError> {
+    fn emit_encrypted_extensions(
+        &mut self,
+        hs: &mut TlsHandshakeScratchWith<C>,
+    ) -> Result<(), TlsError> {
         let mut msg_raw = [MaybeUninit::<u8>::uninit(); 128];
         let mut buf = ByteBuf::from_uninit_slice(&mut msg_raw);
         let alpn_b = self
@@ -5219,9 +5089,9 @@ impl TlsConn {
 
     fn server_verify_client_cert_body(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         body: &[u8],
-        cfg: &ServerConfig<'_>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
     ) -> Result<(), TlsError> {
         let Some(trust) = cfg.client_trust_store else {
@@ -5233,7 +5103,7 @@ impl TlsConn {
         if chain.is_empty() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::CertificateRequired));
         }
-        match verify_cert_chain_full(
+        match verify_cert_chain_full_with::<C>(
             chain.as_slice(),
             trust,
             now,
@@ -5252,7 +5122,7 @@ impl TlsConn {
         }
     }
 
-    fn emit_cert_request(&mut self, hs: &mut TlsHandshakeScratch) -> Result<(), TlsError> {
+    fn emit_cert_request(&mut self, hs: &mut TlsHandshakeScratchWith<C>) -> Result<(), TlsError> {
         let mut msg_raw = [MaybeUninit::<u8>::uninit(); 192];
         let mut buf = ByteBuf::from_uninit_slice(&mut msg_raw);
         let res = (|| -> Result<(), CapError> {
@@ -5311,7 +5181,7 @@ impl TlsConn {
     #[allow(clippy::large_stack_arrays)]
     fn emit_certificate_msg(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         ctx_bytes: &[u8],
         certs: &[&[u8]],
         leaf_ocsp_staple: Option<&[u8]>,
@@ -5337,7 +5207,7 @@ impl TlsConn {
     #[allow(clippy::large_stack_arrays)]
     fn emit_compressed_certificate_msg(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         alg: CertificateCompressionAlgorithm,
         precomp: PrecompressedCert<'_>,
     ) -> Result<(), TlsError> {
@@ -5364,9 +5234,9 @@ impl TlsConn {
 
     fn emit_cert_verify_msg(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         is_server: bool,
-        signing_key: &TlsSigningKey,
+        signing_key: &dyn TlsSigner,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
         let suite = self.suite.ok_or(TlsError::Internal)?;
@@ -5378,7 +5248,7 @@ impl TlsConn {
         let mut sig_buf = ByteBuf::from_uninit_slice(&mut sig_raw);
         let _ = signing_key
             .sign_into(rng, content.get(..clen).unwrap_or(&[]), &mut sig_buf)
-            .map_err(TlsError::X509)?;
+            .map_err(|_| TlsError::X509(X509Error::BadSignature))?;
         let sig_bytes = sig_buf.as_bytes();
 
         let mut msg_raw = [MaybeUninit::<u8>::uninit(); 4736];
@@ -5387,7 +5257,10 @@ impl TlsConn {
             put_u8(&mut buf, HandshakeType::CertificateVerify as u8)?;
             let hs_len_pos = buf.len();
             put_u24(&mut buf, 0)?;
-            put_u16(&mut buf, signing_key.scheme().to_u16())?;
+            put_u16(
+                &mut buf,
+                signature_scheme_from_provider(signing_key.scheme()).to_u16(),
+            )?;
             #[allow(clippy::cast_possible_truncation)]
             put_u16(&mut buf, sig_bytes.len() as u16)?;
             put_slice(&mut buf, sig_bytes)?;
@@ -5404,10 +5277,10 @@ impl TlsConn {
 
     fn server_on_client_finished(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         full_msg: &[u8],
         body: &[u8],
-        cfg: &ServerConfig<'_>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsError> {
@@ -5419,7 +5292,7 @@ impl TlsConn {
         let Some(cli_hs) = hs.client_hs_secret.as_ref() else {
             return Err(TlsError::Internal);
         };
-        if !verify_finished_data(suite, cli_hs, th.as_bytes(), body) {
+        if !verify_finished_data_with::<C>(suite, cli_hs, th.as_bytes(), body) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecryptError));
         }
         hs.transcript.update(full_msg);
@@ -5430,8 +5303,8 @@ impl TlsConn {
                 .get(..suite.hash_len())
                 .unwrap_or(&[]),
         );
-        let cli_app_mat = TrafficKeyMaterial::derive(suite, &cli_app);
-        self.read_cipher = Some(RecordCipher::new(&cli_app_mat));
+        let cli_app_mat = TrafficKeyMaterial::derive_with::<C>(suite, &cli_app);
+        self.read_cipher = Some(RecordCipherWith::<C>::new(&cli_app_mat));
         hs.client_hs_secret = None;
         hs.server_hs_secret = None;
         hs.peer_pub_key = None;
@@ -5443,7 +5316,7 @@ impl TlsConn {
             hs.key_schedule.take(),
         ) {
             let th_cli_fin = hs.transcript.current_hash(suite);
-            let res_master = ks.derive_resumption_master_secret(th_cli_fin.as_bytes());
+            let res_master = ks.derive_resumption_master_secret_with::<C>(th_cli_fin.as_bytes());
             let sni_copy = hs.sni_full;
             let sni_str = sni_copy.as_ref().map(InlineStr::as_str);
             let peer_auth = self.has_flag(FLAG_PEER_AUTHENTICATED);
@@ -5452,7 +5325,11 @@ impl TlsConn {
             for nonce_byte in [0u8, 1u8] {
                 let nonce = [nonce_byte];
                 let age_add = rng.next_u32();
-                let psk = derive_psk_from_resumption_master(suite, res_master.as_bytes(), &nonce);
+                let psk = derive_psk_from_resumption_master_with::<C>(
+                    suite,
+                    res_master.as_bytes(),
+                    &nonce,
+                );
                 if let Some(lifetime_secs) = stek_ring.seal_ticket(
                     suite,
                     &psk,

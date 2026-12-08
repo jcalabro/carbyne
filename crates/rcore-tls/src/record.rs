@@ -7,8 +7,9 @@
 use core::fmt;
 
 use rcore_collections::InlineVec;
-use rcore_crypto::aes_gcm::{Aes128Gcm, Aes256Gcm};
-use rcore_crypto::chacha20poly1305::ChaCha20Poly1305;
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::NativeCrypto;
+use rcore_crypto::provider::{AeadCipher, CryptoProvider};
 use rcore_crypto::secret::Zeroize;
 use rcore_sys::invariant;
 
@@ -45,22 +46,22 @@ impl fmt::Display for RecordError {
 impl core::error::Error for RecordError {}
 
 #[allow(clippy::large_enum_variant)]
-enum AeadInstance {
+enum AeadInstance<C: CryptoProvider> {
     Aes256Gcm {
-        aead: Aes256Gcm,
+        aead: C::Aes256Gcm,
         iv: [u8; IV_LEN],
     },
     Aes128Gcm {
-        aead: Aes128Gcm,
+        aead: C::Aes128Gcm,
         iv: [u8; IV_LEN],
     },
     ChaCha20Poly1305 {
-        aead: ChaCha20Poly1305,
+        aead: C::ChaCha20Poly1305,
         iv: [u8; IV_LEN],
     },
 }
 
-impl Zeroize for AeadInstance {
+impl<C: CryptoProvider> Zeroize for AeadInstance<C> {
     fn zeroize(&mut self) {
         match self {
             Self::Aes256Gcm { aead, iv } => {
@@ -86,18 +87,23 @@ pub const CHACHA20_MAX_RECORDS: u64 = 1u64 << 36;
 /// Headroom reserved before `max_records()` so `TlsConn` proactively rotates keys via `KeyUpdate`.
 pub const KEY_UPDATE_HEADROOM: u64 = 1024;
 
-/// One directional TLS 1.3 record protector (either read or write).
-pub struct RecordCipher {
-    aead: AeadInstance,
+/// One directional TLS 1.3 record protector (either read or write), parameterized by [`CryptoProvider`].
+pub struct RecordCipherWith<C: CryptoProvider> {
+    aead: AeadInstance<C>,
     seq: u64,
 }
 
+/// Default directional TLS 1.3 record protector backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type RecordCipher = RecordCipherWith<NativeCrypto>;
+
+#[cfg(feature = "native-crypto")]
 const _: () = {
     assert!(size_of::<RecordCipher>() <= 400);
     assert!(size_of::<Option<RecordCipher>>() <= 400);
 };
 
-impl fmt::Debug for RecordCipher {
+impl<C: CryptoProvider> fmt::Debug for RecordCipherWith<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordCipher")
             .field("suite", &self.suite())
@@ -106,14 +112,14 @@ impl fmt::Debug for RecordCipher {
     }
 }
 
-impl Drop for RecordCipher {
+impl<C: CryptoProvider> Drop for RecordCipherWith<C> {
     fn drop(&mut self) {
         self.aead.zeroize();
         self.seq = 0;
     }
 }
 
-impl RecordCipher {
+impl<C: CryptoProvider> RecordCipherWith<C> {
     /// Initializes a directional record cipher from derived [`TrafficKeyMaterial`] (`seq = 0`).
     #[must_use]
     pub fn new(mat: &TrafficKeyMaterial) -> Self {
@@ -121,7 +127,7 @@ impl RecordCipher {
         let iv = *mat.iv.expose_secret();
         let aead = match mat.suite {
             CipherSuite::TlsAes256GcmSha384 => AeadInstance::Aes256Gcm {
-                aead: Aes256Gcm::new(raw_key),
+                aead: C::Aes256Gcm::new(raw_key),
                 iv,
             },
             CipherSuite::TlsAes128GcmSha256 => {
@@ -129,12 +135,12 @@ impl RecordCipher {
                 if let Some(src) = raw_key.get(..16) {
                     k16.copy_from_slice(src);
                 }
-                let c = Aes128Gcm::new(&k16);
+                let c = C::Aes128Gcm::new(&k16);
                 k16.zeroize();
                 AeadInstance::Aes128Gcm { aead: c, iv }
             }
             CipherSuite::TlsChaCha20Poly1305Sha256 => AeadInstance::ChaCha20Poly1305 {
-                aead: ChaCha20Poly1305::new(raw_key),
+                aead: C::ChaCha20Poly1305::new(raw_key),
                 iv,
             },
         };

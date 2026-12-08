@@ -7,9 +7,10 @@ use core::fmt;
 
 use rcore_alloc::{AllocError, Arena};
 use rcore_collections::InlineVec;
-use rcore_crypto::aes_gcm::Aes256Gcm;
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::NativeCrypto;
+use rcore_crypto::provider::{AeadCipher, CryptoProvider, StreamingHash};
 use rcore_crypto::secret::{Secret, Zeroize};
-use rcore_crypto::sha2::{Digest, Sha256};
 use rcore_crypto::subtle::ct_eq_fixed;
 use rcore_rand::Rng;
 use rcore_time::UnixTimestamp;
@@ -67,15 +68,15 @@ impl ResumptionPolicy {
     }
 }
 
-/// Computes a canonical 128-bit case-folded SHA-256 domain/origin tag.
+/// Computes a canonical 128-bit case-folded SHA-256 domain/origin tag using provider `C`.
 #[must_use]
-pub(crate) fn canonical_host_tag_128(host: &str) -> [u8; 16] {
+pub(crate) fn canonical_host_tag_128_with<C: CryptoProvider>(host: &str) -> [u8; 16] {
     let mut lower = [0u8; 256];
     let n = host.len().min(lower.len());
     for (dst, &b) in lower.iter_mut().zip(host.as_bytes().iter()) {
         *dst = b.to_ascii_lowercase();
     }
-    let digest = Sha256::digest(lower.get(..n).unwrap_or(&[]));
+    let digest = C::Sha256::digest(lower.get(..n).unwrap_or(&[]));
     let mut out = [0u8; 16];
     if let Some(src) = digest.get(..16) {
         out.copy_from_slice(src);
@@ -83,16 +84,21 @@ pub(crate) fn canonical_host_tag_128(host: &str) -> [u8; 16] {
     out
 }
 
-/// Single Server Ticket Encryption Key (STEK) generation. Zeroized on [`Drop`].
-pub struct TicketKey {
+/// Single Server Ticket Encryption Key (STEK) generation, parameterized by [`CryptoProvider`].
+/// Zeroized on [`Drop`].
+pub struct TicketKeyWith<C: CryptoProvider> {
     key_name: [u8; STEK_KEY_NAME_LEN],
-    aead: Aes256Gcm,
+    aead: C::Aes256Gcm,
     nonce_base: Secret<[u8; 12]>,
     next_counter: u64,
     created_at: UnixTimestamp,
 }
 
-impl fmt::Debug for TicketKey {
+/// Default STEK backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type TicketKey = TicketKeyWith<NativeCrypto>;
+
+impl<C: CryptoProvider> fmt::Debug for TicketKeyWith<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TicketKey")
             .field("key_name", &self.key_name)
@@ -102,7 +108,7 @@ impl fmt::Debug for TicketKey {
     }
 }
 
-impl Zeroize for TicketKey {
+impl<C: CryptoProvider> Zeroize for TicketKeyWith<C> {
     fn zeroize(&mut self) {
         self.key_name.zeroize();
         self.aead.zeroize();
@@ -111,13 +117,13 @@ impl Zeroize for TicketKey {
     }
 }
 
-impl Drop for TicketKey {
+impl<C: CryptoProvider> Drop for TicketKeyWith<C> {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
 
-impl TicketKey {
+impl<C: CryptoProvider> TicketKeyWith<C> {
     /// Generates a fresh 256-bit AES-GCM STEK with random `key_name` and `nonce_base`.
     #[must_use]
     pub fn generate(now: UnixTimestamp, rng: &mut Rng) -> Self {
@@ -127,7 +133,7 @@ impl TicketKey {
         rng.fill_bytes(&mut key_name);
         rng.fill_bytes(raw_key.expose_secret_mut());
         rng.fill_bytes(nonce_base.expose_secret_mut());
-        let aead = Aes256Gcm::new(raw_key.expose_secret());
+        let aead = C::Aes256Gcm::new(raw_key.expose_secret());
         Self {
             key_name,
             aead,
@@ -147,7 +153,7 @@ impl TicketKey {
     ) -> Self {
         Self {
             key_name,
-            aead: Aes256Gcm::new(aes256_key),
+            aead: C::Aes256Gcm::new(aes256_key),
             nonce_base: Secret::new(nonce_base),
             next_counter: 0,
             created_at,
@@ -182,19 +188,24 @@ impl fmt::Debug for OpenedTicket {
     }
 }
 
-/// Explicit, zero-storage STEK ring holding `current` and optional `previous` keys.
+/// Explicit, zero-storage STEK ring holding `current` and optional `previous` keys,
+/// parameterized by [`CryptoProvider`].
 ///
 /// Rotation is driven deterministically via [`Self::rotate_if_due`] with explicit `UnixTimestamp`
 /// and `&mut Rng`; retired keys are volatile-zeroized immediately upon rotation.
 #[derive(Debug)]
-pub struct TicketKeyRing {
-    current: TicketKey,
-    previous: Option<TicketKey>,
+pub struct TicketKeyRingWith<C: CryptoProvider> {
+    current: TicketKeyWith<C>,
+    previous: Option<TicketKeyWith<C>>,
     rotation_interval_secs: u32,
     ticket_lifetime_secs: u32,
 }
 
-impl Zeroize for TicketKeyRing {
+/// Default STEK ring backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type TicketKeyRing = TicketKeyRingWith<NativeCrypto>;
+
+impl<C: CryptoProvider> Zeroize for TicketKeyRingWith<C> {
     fn zeroize(&mut self) {
         self.current.zeroize();
         if let Some(prev) = self.previous.as_mut() {
@@ -204,14 +215,14 @@ impl Zeroize for TicketKeyRing {
     }
 }
 
-impl Drop for TicketKeyRing {
+impl<C: CryptoProvider> Drop for TicketKeyRingWith<C> {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
 
-impl TicketKeyRing {
-    /// Creates a new [`TicketKeyRing`] with default 1-hour rotation and 12-hour ticket lifetime.
+impl<C: CryptoProvider> TicketKeyRingWith<C> {
+    /// Creates a new STEK ring with default 1-hour rotation and 12-hour ticket lifetime.
     #[must_use]
     pub fn new(now: UnixTimestamp, rng: &mut Rng) -> Self {
         Self::with_intervals(
@@ -222,7 +233,7 @@ impl TicketKeyRing {
         )
     }
 
-    /// Creates a new [`TicketKeyRing`] with explicit STEK rotation interval and ticket lifetime.
+    /// Creates a new STEK ring with explicit STEK rotation interval and ticket lifetime.
     #[must_use]
     pub fn with_intervals(
         now: UnixTimestamp,
@@ -233,17 +244,17 @@ impl TicketKeyRing {
         let rot = rotation_interval_secs.max(1);
         let life = ticket_lifetime_secs.clamp(1, MAX_TICKET_LIFETIME_SECS);
         Self {
-            current: TicketKey::generate(now, rng),
+            current: TicketKeyWith::<C>::generate(now, rng),
             previous: None,
             rotation_interval_secs: rot,
             ticket_lifetime_secs: life,
         }
     }
 
-    /// Creates a [`TicketKeyRing`] from an explicit initial [`TicketKey`] (for `ctgrind` / unit tests).
+    /// Creates a STEK ring from an explicit initial [`TicketKeyWith`] (for `ctgrind` / unit tests).
     #[must_use]
     pub fn from_single_key(
-        key: TicketKey,
+        key: TicketKeyWith<C>,
         rotation_interval_secs: u32,
         ticket_lifetime_secs: u32,
     ) -> Self {
@@ -285,7 +296,7 @@ impl TicketKeyRing {
         if elapsed < rot && !worn_out {
             return false;
         }
-        let mut next_key = TicketKey::generate(now, rng);
+        let mut next_key = TicketKeyWith::<C>::generate(now, rng);
         while next_key.key_name == self.current.key_name {
             rng.fill_bytes(&mut next_key.key_name);
         }
@@ -371,7 +382,7 @@ impl TicketKeyRing {
         }
         if let Some(host) = sni {
             flags |= TICKET_FLAG_HAS_SNI;
-            let tag = canonical_host_tag_128(host);
+            let tag = canonical_host_tag_128_with::<C>(host);
             if let Some(dst) = pt.get_mut(68..84) {
                 dst.copy_from_slice(&tag);
             }
@@ -481,7 +492,7 @@ impl TicketKeyRing {
             let ticket_has_sni = (flags & TICKET_FLAG_HAS_SNI) != 0;
             match (ticket_has_sni, client_hello_sni) {
                 (true, Some(s)) => {
-                    let expected_tag = canonical_host_tag_128(s);
+                    let expected_tag = canonical_host_tag_128_with::<C>(s);
                     if !ct_eq_fixed(sni_tag, &expected_tag).to_bool() {
                         return None;
                     }
@@ -514,32 +525,38 @@ pub struct SessionCacheKey {
 }
 
 impl SessionCacheKey {
-    /// Builds a canonical origin key from a hostname or IP literal (including bracketed IPv6 `"[::1]"`).
+    /// Builds a canonical origin key from a hostname or IP literal using provider `C`.
     #[must_use]
-    pub fn new(host: &str, port: u16) -> Self {
+    pub fn new_with<C: CryptoProvider>(host: &str, port: u16) -> Self {
         if let Ok(sn) = ServerName::parse(host) {
-            return Self::from_server_name(&sn, port);
+            return Self::from_server_name_with::<C>(&sn, port);
         }
         #[allow(clippy::cast_possible_truncation)]
         let host_len = host.len().min(253) as u8;
         Self {
-            host_tag: canonical_host_tag_128(host),
+            host_tag: canonical_host_tag_128_with::<C>(host),
             host_len,
             port,
         }
     }
 
-    /// Builds a collision-free origin key from a parsed [`ServerName`] (`host_len` `1..=253` for DNS,
-    /// `254` for IPv4, `255` for IPv6).
+    /// Builds a canonical origin key from a hostname or IP literal using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
     #[must_use]
-    pub fn from_server_name(name: &ServerName, port: u16) -> Self {
+    pub fn new(host: &str, port: u16) -> Self {
+        Self::new_with::<NativeCrypto>(host, port)
+    }
+
+    /// Builds a collision-free origin key from a parsed [`ServerName`] using provider `C`.
+    #[must_use]
+    pub fn from_server_name_with<C: CryptoProvider>(name: &ServerName, port: u16) -> Self {
         match name {
             ServerName::Dns(d) => {
                 let s = d.as_str();
                 #[allow(clippy::cast_possible_truncation)]
                 let host_len = s.len().min(253) as u8;
                 Self {
-                    host_tag: canonical_host_tag_128(s),
+                    host_tag: canonical_host_tag_128_with::<C>(s),
                     host_len,
                     port,
                 }
@@ -559,6 +576,13 @@ impl SessionCacheKey {
                 port,
             },
         }
+    }
+
+    /// Builds a collision-free origin key from a parsed [`ServerName`] using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
+    #[must_use]
+    pub fn from_server_name(name: &ServerName, port: u16) -> Self {
+        Self::from_server_name_with::<NativeCrypto>(name, port)
     }
 
     #[must_use]

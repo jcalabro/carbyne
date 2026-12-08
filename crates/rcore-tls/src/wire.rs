@@ -293,8 +293,8 @@ impl NamedGroup {
     #[inline]
     pub const fn client_share_len(self) -> usize {
         match self {
-            Self::X25519MlKem768 => rcore_crypto::X25519MlKem768::PK_LEN,
-            Self::MlKem1024 => rcore_crypto::MlKem1024::EK_LEN,
+            Self::X25519MlKem768 => rcore_crypto::KexGroup::X25519MlKem768.public_key_len(),
+            Self::MlKem1024 => rcore_crypto::KexGroup::MlKem1024.public_key_len(),
             Self::X25519 => 32,
             Self::Secp256r1 => 65,
             Self::Secp384r1 => 97,
@@ -305,8 +305,8 @@ impl NamedGroup {
     #[inline]
     pub const fn server_share_len(self) -> usize {
         match self {
-            Self::X25519MlKem768 => rcore_crypto::X25519MlKem768::CT_LEN,
-            Self::MlKem1024 => rcore_crypto::MlKem1024::CT_LEN,
+            Self::X25519MlKem768 => rcore_crypto::KexGroup::X25519MlKem768.ciphertext_len(),
+            Self::MlKem1024 => rcore_crypto::KexGroup::MlKem1024.ciphertext_len(),
             Self::X25519 => 32,
             Self::Secp256r1 => 65,
             Self::Secp384r1 => 97,

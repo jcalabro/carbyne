@@ -8,30 +8,44 @@ use core::hash::Hasher as _;
 use core::mem::MaybeUninit;
 
 use rcore_alloc::Arena;
-use rcore_bytes::{ByteBuf, InlineStr};
+use rcore_bytes::ByteBuf;
+#[cfg(feature = "native-crypto")]
+use rcore_bytes::InlineStr;
 use rcore_collections::InlineVec;
-use rcore_crypto::Digest as _;
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::NativeCrypto;
+#[cfg(feature = "native-crypto")]
 use rcore_crypto::asn1::{
-    self, DerError, DerReader, oid, tag, write_der_bit_string, write_der_null, write_der_oid,
-    write_der_positive_integer, write_der_tlv, write_spki_no_params,
+    self, write_der_bit_string, write_der_null, write_der_oid, write_der_positive_integer,
+    write_der_tlv, write_spki_no_params,
 };
-use rcore_crypto::ed25519::{Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey};
-use rcore_crypto::mldsa::{
-    MlDsa44Signature, MlDsa44SigningKey, MlDsa44VerifyingKey, MlDsa65Signature, MlDsa65SigningKey,
-    MlDsa65VerifyingKey, MlDsa87Signature, MlDsa87SigningKey, MlDsa87VerifyingKey,
-};
+use rcore_crypto::asn1::{DerError, DerReader, oid, tag};
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::ed25519::{Ed25519SigningKey, Ed25519VerifyingKey};
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::mldsa::{MlDsa44SigningKey, MlDsa65SigningKey, MlDsa87SigningKey};
+#[cfg(feature = "native-crypto")]
 use rcore_crypto::p256::{EcdsaP256SigningKey, EcdsaP256VerifyingKey};
+#[cfg(feature = "native-crypto")]
 use rcore_crypto::p384::{EcdsaP384SigningKey, EcdsaP384VerifyingKey};
-use rcore_crypto::rsa::{RsaHash, RsaKeyRestriction, RsaPublicKey, parse_rsassa_pss_params};
+use rcore_crypto::provider::{
+    CryptoProvider, ProviderError, ProviderRsaHash, StreamingHash, TlsVerifyScheme, X509VerifyAlg,
+    parse_rsassa_pss_params,
+};
 use rcore_crypto::secret::Zeroize;
-use rcore_crypto::sha2::{Sha256, Sha384};
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::sha2::Sha256;
+#[cfg(feature = "native-crypto")]
 use rcore_crypto::subtle::ct_eq;
 use rcore_encoding::base64;
 use rcore_hash::SipHasher13;
 use rcore_net::{DnsName, IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "native-crypto")]
 use rcore_rand::Rng;
 use rcore_time::UnixTimestamp;
-use rcore_time::civil::{Date, DateTime, TimeOfDay};
+#[cfg(feature = "native-crypto")]
+use rcore_time::civil::DateTime;
+use rcore_time::civil::{Date, TimeOfDay};
 
 use crate::wire::SignatureScheme;
 
@@ -71,6 +85,7 @@ const OID_EKU_ANY: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
 const OID_OCSP_BASIC: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
 const OID_EXT_OCSP_NOCHECK: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x05];
 const OID_SHA1: &[u8] = &[0x2B, 0x0E, 0x03, 0x02, 0x1A]; // 1.3.14.3.2.26 (`id-sha1`)
+#[cfg(feature = "native-crypto")]
 const OID_ATTR_CN: &[u8] = &[0x55, 0x04, 0x03]; // 2.5.4.3
 
 /// Purpose for which an end-entity X.509 certificate is verified.
@@ -232,11 +247,28 @@ pub enum CertSigAlg {
     EcdsaSha256,
     EcdsaSha384,
     EcdsaSha512,
-    RsaPkcs1(RsaHash),
-    RsaPss { hash: RsaHash, salt_len: usize },
+    RsaPkcs1(ProviderRsaHash),
+    RsaPss {
+        hash: ProviderRsaHash,
+        salt_len: usize,
+    },
 }
 
 impl CertSigAlg {
+    const fn to_provider_alg(self) -> X509VerifyAlg {
+        match self {
+            Self::MlDsa44 => X509VerifyAlg::MlDsa44,
+            Self::MlDsa65 => X509VerifyAlg::MlDsa65,
+            Self::MlDsa87 => X509VerifyAlg::MlDsa87,
+            Self::Ed25519 => X509VerifyAlg::Ed25519,
+            Self::EcdsaSha256 => X509VerifyAlg::EcdsaSha256,
+            Self::EcdsaSha384 => X509VerifyAlg::EcdsaSha384,
+            Self::EcdsaSha512 => X509VerifyAlg::EcdsaSha512,
+            Self::RsaPkcs1(h) => X509VerifyAlg::RsaPkcs1(h),
+            Self::RsaPss { hash, salt_len } => X509VerifyAlg::RsaPss { hash, salt_len },
+        }
+    }
+
     /// Returns `true` if this X.509 certificate signature algorithm is accepted by at least one
     /// TLS 1.3 `SignatureScheme` in `schemes` (`signature_algorithms_cert` or fallback
     /// `signature_algorithms`, RFC 8446 §4.2.3).
@@ -250,25 +282,31 @@ impl CertSigAlg {
             Self::EcdsaSha256 => schemes.contains(&SignatureScheme::EcdsaSecp256r1Sha256),
             Self::EcdsaSha384 => schemes.contains(&SignatureScheme::EcdsaSecp384r1Sha384),
             Self::EcdsaSha512 => false,
-            Self::RsaPkcs1(RsaHash::Sha256) => schemes.contains(&SignatureScheme::RsaPkcs1Sha256),
-            Self::RsaPkcs1(RsaHash::Sha384) => schemes.contains(&SignatureScheme::RsaPkcs1Sha384),
-            Self::RsaPkcs1(RsaHash::Sha512) => schemes.contains(&SignatureScheme::RsaPkcs1Sha512),
+            Self::RsaPkcs1(ProviderRsaHash::Sha256) => {
+                schemes.contains(&SignatureScheme::RsaPkcs1Sha256)
+            }
+            Self::RsaPkcs1(ProviderRsaHash::Sha384) => {
+                schemes.contains(&SignatureScheme::RsaPkcs1Sha384)
+            }
+            Self::RsaPkcs1(ProviderRsaHash::Sha512) => {
+                schemes.contains(&SignatureScheme::RsaPkcs1Sha512)
+            }
             Self::RsaPss {
-                hash: RsaHash::Sha256,
+                hash: ProviderRsaHash::Sha256,
                 ..
             } => {
                 schemes.contains(&SignatureScheme::RsaPssRsaeSha256)
                     || schemes.contains(&SignatureScheme::RsaPssPssSha256)
             }
             Self::RsaPss {
-                hash: RsaHash::Sha384,
+                hash: ProviderRsaHash::Sha384,
                 ..
             } => {
                 schemes.contains(&SignatureScheme::RsaPssRsaeSha384)
                     || schemes.contains(&SignatureScheme::RsaPssPssSha384)
             }
             Self::RsaPss {
-                hash: RsaHash::Sha512,
+                hash: ProviderRsaHash::Sha512,
                 ..
             } => {
                 schemes.contains(&SignatureScheme::RsaPssRsaeSha512)
@@ -310,82 +348,74 @@ pub struct ParsedCert<'a> {
     pub name_constraints_raw: Option<&'a [u8]>,
 }
 
-/// Parsed verified public key extracted from an X.509 `SubjectPublicKeyInfo`.
-#[allow(clippy::large_enum_variant)]
-pub enum CertPublicKey {
-    MlDsa44(MlDsa44VerifyingKey),
-    MlDsa65(MlDsa65VerifyingKey),
-    MlDsa87(MlDsa87VerifyingKey),
-    Ed25519(Ed25519VerifyingKey),
-    EcdsaP256(EcdsaP256VerifyingKey),
-    EcdsaP384(EcdsaP384VerifyingKey),
-    Rsa(RsaPublicKey),
-}
-
-impl fmt::Debug for CertPublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MlDsa44(_) => f.write_str("CertPublicKey::MlDsa44"),
-            Self::MlDsa65(_) => f.write_str("CertPublicKey::MlDsa65"),
-            Self::MlDsa87(_) => f.write_str("CertPublicKey::MlDsa87"),
-            Self::Ed25519(_) => f.write_str("CertPublicKey::Ed25519"),
-            Self::EcdsaP256(_) => f.write_str("CertPublicKey::EcdsaP256"),
-            Self::EcdsaP384(_) => f.write_str("CertPublicKey::EcdsaP384"),
-            Self::Rsa(_) => f.write_str("CertPublicKey::Rsa"),
-        }
+const fn map_tls_scheme(scheme: SignatureScheme) -> Option<TlsVerifyScheme> {
+    match scheme {
+        SignatureScheme::MlDsa44 => Some(TlsVerifyScheme::MlDsa44),
+        SignatureScheme::MlDsa65 => Some(TlsVerifyScheme::MlDsa65),
+        SignatureScheme::MlDsa87 => Some(TlsVerifyScheme::MlDsa87),
+        SignatureScheme::Ed25519 => Some(TlsVerifyScheme::Ed25519),
+        SignatureScheme::EcdsaSecp256r1Sha256 => Some(TlsVerifyScheme::EcdsaSecp256r1Sha256),
+        SignatureScheme::EcdsaSecp384r1Sha384 => Some(TlsVerifyScheme::EcdsaSecp384r1Sha384),
+        SignatureScheme::RsaPssRsaeSha256 => Some(TlsVerifyScheme::RsaPssRsaeSha256),
+        SignatureScheme::RsaPssRsaeSha384 => Some(TlsVerifyScheme::RsaPssRsaeSha384),
+        SignatureScheme::RsaPssRsaeSha512 => Some(TlsVerifyScheme::RsaPssRsaeSha512),
+        SignatureScheme::RsaPssPssSha256 => Some(TlsVerifyScheme::RsaPssPssSha256),
+        SignatureScheme::RsaPssPssSha384 => Some(TlsVerifyScheme::RsaPssPssSha384),
+        SignatureScheme::RsaPssPssSha512 => Some(TlsVerifyScheme::RsaPssPssSha512),
+        SignatureScheme::RsaPkcs1Sha256
+        | SignatureScheme::RsaPkcs1Sha384
+        | SignatureScheme::RsaPkcs1Sha512 => None,
     }
 }
 
-impl CertPublicKey {
+pub(crate) const fn signature_scheme_from_provider(scheme: TlsVerifyScheme) -> SignatureScheme {
+    match scheme {
+        TlsVerifyScheme::MlDsa44 => SignatureScheme::MlDsa44,
+        TlsVerifyScheme::MlDsa65 => SignatureScheme::MlDsa65,
+        TlsVerifyScheme::MlDsa87 => SignatureScheme::MlDsa87,
+        TlsVerifyScheme::Ed25519 => SignatureScheme::Ed25519,
+        TlsVerifyScheme::EcdsaSecp256r1Sha256 => SignatureScheme::EcdsaSecp256r1Sha256,
+        TlsVerifyScheme::EcdsaSecp384r1Sha384 => SignatureScheme::EcdsaSecp384r1Sha384,
+        TlsVerifyScheme::RsaPssRsaeSha256 => SignatureScheme::RsaPssRsaeSha256,
+        TlsVerifyScheme::RsaPssRsaeSha384 => SignatureScheme::RsaPssRsaeSha384,
+        TlsVerifyScheme::RsaPssRsaeSha512 => SignatureScheme::RsaPssRsaeSha512,
+        TlsVerifyScheme::RsaPssPssSha256 => SignatureScheme::RsaPssPssSha256,
+        TlsVerifyScheme::RsaPssPssSha384 => SignatureScheme::RsaPssPssSha384,
+        TlsVerifyScheme::RsaPssPssSha512 => SignatureScheme::RsaPssPssSha512,
+    }
+}
+
+const fn map_provider_verify_err(err: ProviderError) -> X509Error {
+    match err {
+        ProviderError::UnsupportedAlgorithm => X509Error::UnsupportedAlgorithm,
+        ProviderError::InvalidKey => X509Error::InvalidPublicKey,
+        _ => X509Error::BadSignature,
+    }
+}
+
+/// Parsed verified public key extracted from an X.509 `SubjectPublicKeyInfo`,
+/// parameterized by [`CryptoProvider`].
+pub struct CertPublicKeyWith<C: CryptoProvider>(C::VerifyingKey);
+
+/// Default parsed verified public key backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type CertPublicKey = CertPublicKeyWith<NativeCrypto>;
+
+impl<C: CryptoProvider> fmt::Debug for CertPublicKeyWith<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CertPublicKey").field(&self.0).finish()
+    }
+}
+
+impl<C: CryptoProvider> CertPublicKeyWith<C> {
     /// Parses a supported public key from raw X.509 `SubjectPublicKeyInfo` DER bytes.
     pub fn from_spki_der(spki: &[u8]) -> Result<Self, X509Error> {
-        let mut r = DerReader::new(spki);
-        let alg_oid = r.read_sequence(|seq| {
-            let alg_oid = seq.read_sequence(|alg| {
-                let o = alg.read_oid()?;
-                // Consume optional parameters without interpreting them here.
-                while !alg.is_empty() {
-                    let _ = alg.read_tlv()?;
-                }
-                Ok(o)
-            })?;
-            let _ = seq.read_bit_string()?;
-            Ok(alg_oid)
-        })?;
-        r.finish()?;
-
-        if alg_oid == oid::ML_DSA_44 {
-            MlDsa44VerifyingKey::from_spki_der(spki)
-                .map(Self::MlDsa44)
-                .map_err(|_| X509Error::InvalidPublicKey)
-        } else if alg_oid == oid::ML_DSA_65 {
-            MlDsa65VerifyingKey::from_spki_der(spki)
-                .map(Self::MlDsa65)
-                .map_err(|_| X509Error::InvalidPublicKey)
-        } else if alg_oid == oid::ML_DSA_87 {
-            MlDsa87VerifyingKey::from_spki_der(spki)
-                .map(Self::MlDsa87)
-                .map_err(|_| X509Error::InvalidPublicKey)
-        } else if alg_oid == oid::ED25519 {
-            Ed25519VerifyingKey::from_spki_der(spki)
-                .map(Self::Ed25519)
-                .map_err(|_| X509Error::InvalidPublicKey)
-        } else if alg_oid == oid::RSA_ENCRYPTION || alg_oid == oid::RSASSA_PSS {
-            RsaPublicKey::from_spki_der(spki)
-                .map(Self::Rsa)
-                .map_err(|_| X509Error::InvalidPublicKey)
-        } else if alg_oid == oid::EC_PUBLIC_KEY {
-            EcdsaP256VerifyingKey::from_spki_der(spki).map_or_else(
-                |_| {
-                    EcdsaP384VerifyingKey::from_spki_der(spki)
-                        .map(Self::EcdsaP384)
-                        .map_err(|_| X509Error::UnsupportedAlgorithm)
-                },
-                |k| Ok(Self::EcdsaP256(k)),
-            )
-        } else {
-            Err(X509Error::UnsupportedAlgorithm)
-        }
+        C::parse_verifying_key_spki(spki)
+            .map(Self)
+            .map_err(|e| match e {
+                ProviderError::UnsupportedAlgorithm => X509Error::UnsupportedAlgorithm,
+                _ => X509Error::InvalidPublicKey,
+            })
     }
 
     /// Verifies a TLS 1.3 `CertificateVerify` signature per RFC 8446 §4.4.3.
@@ -400,82 +430,11 @@ impl CertPublicKey {
         if !scheme.allowed_in_cert_verify() {
             return Err(X509Error::UnsupportedAlgorithm);
         }
-        match (self, scheme) {
-            (Self::MlDsa44(k), SignatureScheme::MlDsa44) => {
-                let sig =
-                    MlDsa44Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
-                k.verify(content, &sig).map_err(|_| X509Error::BadSignature)
-            }
-            (Self::MlDsa65(k), SignatureScheme::MlDsa65) => {
-                let sig =
-                    MlDsa65Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
-                k.verify(content, &sig).map_err(|_| X509Error::BadSignature)
-            }
-            (Self::MlDsa87(k), SignatureScheme::MlDsa87) => {
-                let sig =
-                    MlDsa87Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
-                k.verify(content, &sig).map_err(|_| X509Error::BadSignature)
-            }
-            (Self::Ed25519(k), SignatureScheme::Ed25519) => {
-                let Some(arr) = signature.first_chunk::<64>() else {
-                    return Err(X509Error::BadSignature);
-                };
-                if signature.len() != 64 {
-                    return Err(X509Error::BadSignature);
-                }
-                k.verify_strict(content, &Ed25519Signature::from_bytes(*arr))
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            (Self::EcdsaP256(k), SignatureScheme::EcdsaSecp256r1Sha256) => k
-                .verify_der_sha256(content, signature)
-                .map_err(|_| X509Error::BadSignature),
-            (Self::EcdsaP384(k), SignatureScheme::EcdsaSecp384r1Sha384) => k
-                .verify_der_sha384(content, signature)
-                .map_err(|_| X509Error::BadSignature),
-            (Self::Rsa(k), SignatureScheme::RsaPssRsaeSha256) => {
-                if k.restriction() != RsaKeyRestriction::RsaEncryption {
-                    return Err(X509Error::UnsupportedAlgorithm);
-                }
-                k.verify_pss(RsaHash::Sha256, content, signature)
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            (Self::Rsa(k), SignatureScheme::RsaPssRsaeSha384) => {
-                if k.restriction() != RsaKeyRestriction::RsaEncryption {
-                    return Err(X509Error::UnsupportedAlgorithm);
-                }
-                k.verify_pss(RsaHash::Sha384, content, signature)
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            (Self::Rsa(k), SignatureScheme::RsaPssRsaeSha512) => {
-                if k.restriction() != RsaKeyRestriction::RsaEncryption {
-                    return Err(X509Error::UnsupportedAlgorithm);
-                }
-                k.verify_pss(RsaHash::Sha512, content, signature)
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            (Self::Rsa(k), SignatureScheme::RsaPssPssSha256) => {
-                if !matches!(k.restriction(), RsaKeyRestriction::PssOnly { .. }) {
-                    return Err(X509Error::UnsupportedAlgorithm);
-                }
-                k.verify_pss(RsaHash::Sha256, content, signature)
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            (Self::Rsa(k), SignatureScheme::RsaPssPssSha384) => {
-                if !matches!(k.restriction(), RsaKeyRestriction::PssOnly { .. }) {
-                    return Err(X509Error::UnsupportedAlgorithm);
-                }
-                k.verify_pss(RsaHash::Sha384, content, signature)
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            (Self::Rsa(k), SignatureScheme::RsaPssPssSha512) => {
-                if !matches!(k.restriction(), RsaKeyRestriction::PssOnly { .. }) {
-                    return Err(X509Error::UnsupportedAlgorithm);
-                }
-                k.verify_pss(RsaHash::Sha512, content, signature)
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            _ => Err(X509Error::UnsupportedAlgorithm),
-        }
+        let Some(p_scheme) = map_tls_scheme(scheme) else {
+            return Err(X509Error::UnsupportedAlgorithm);
+        };
+        C::verify_tls_cert_verify(&self.0, p_scheme, content, signature)
+            .map_err(map_provider_verify_err)
     }
 
     /// Verifies an X.509 certificate signature (`tbs_raw` signed under `alg`).
@@ -485,57 +444,8 @@ impl CertPublicKey {
         tbs_raw: &[u8],
         signature: &[u8],
     ) -> Result<(), X509Error> {
-        match (self, alg) {
-            (Self::MlDsa44(k), CertSigAlg::MlDsa44) => {
-                let sig =
-                    MlDsa44Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
-                k.verify(tbs_raw, &sig).map_err(|_| X509Error::BadSignature)
-            }
-            (Self::MlDsa65(k), CertSigAlg::MlDsa65) => {
-                let sig =
-                    MlDsa65Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
-                k.verify(tbs_raw, &sig).map_err(|_| X509Error::BadSignature)
-            }
-            (Self::MlDsa87(k), CertSigAlg::MlDsa87) => {
-                let sig =
-                    MlDsa87Signature::from_bytes(signature).map_err(|_| X509Error::BadSignature)?;
-                k.verify(tbs_raw, &sig).map_err(|_| X509Error::BadSignature)
-            }
-            (Self::Ed25519(k), CertSigAlg::Ed25519) => {
-                let Some(arr) = signature.first_chunk::<64>() else {
-                    return Err(X509Error::BadSignature);
-                };
-                if signature.len() != 64 {
-                    return Err(X509Error::BadSignature);
-                }
-                k.verify_strict(tbs_raw, &Ed25519Signature::from_bytes(*arr))
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            (Self::EcdsaP256(k), CertSigAlg::EcdsaSha256) => k
-                .verify_der_sha256(tbs_raw, signature)
-                .map_err(|_| X509Error::BadSignature),
-            (Self::EcdsaP256(k), CertSigAlg::EcdsaSha384) => k
-                .verify_der_sha384(tbs_raw, signature)
-                .map_err(|_| X509Error::BadSignature),
-            (Self::EcdsaP384(k), CertSigAlg::EcdsaSha256) => {
-                let d = Sha256::digest(tbs_raw);
-                k.verify_prehash_der(&d, signature)
-                    .map_err(|_| X509Error::BadSignature)
-            }
-            (Self::EcdsaP384(k), CertSigAlg::EcdsaSha384) => k
-                .verify_der_sha384(tbs_raw, signature)
-                .map_err(|_| X509Error::BadSignature),
-            (Self::EcdsaP384(k), CertSigAlg::EcdsaSha512) => k
-                .verify_der_sha512(tbs_raw, signature)
-                .map_err(|_| X509Error::BadSignature),
-            (Self::Rsa(k), CertSigAlg::RsaPkcs1(hash)) => k
-                .verify_pkcs1v15(hash, tbs_raw, signature)
-                .map_err(|_| X509Error::BadSignature),
-            (Self::Rsa(k), CertSigAlg::RsaPss { hash, salt_len }) => k
-                .verify_pss_with_salt_len(hash, tbs_raw, signature, Some(salt_len))
-                .map_err(|_| X509Error::BadSignature),
-            _ => Err(X509Error::BadSignature),
-        }
+        C::verify_x509_signature(&self.0, alg.to_provider_alg(), tbs_raw, signature)
+            .map_err(|_| X509Error::BadSignature)
     }
 }
 
@@ -1033,11 +943,33 @@ fn validate_spki_body(spki_body: &[u8]) -> Result<(), X509Error> {
         let curve_oid = ar.read_oid()?;
         ar.finish()?;
         if curve_oid == oid::SECP256R1 {
+            #[cfg(feature = "native-crypto")]
             let _ = EcdsaP256VerifyingKey::from_sec1_bytes(pk_bytes)
                 .map_err(|_| X509Error::InvalidPublicKey)?;
+            #[cfg(not(feature = "native-crypto"))]
+            {
+                let valid_sec1 = matches!(
+                    (pk_bytes.len(), pk_bytes.first().copied()),
+                    (65, Some(0x04)) | (33, Some(0x02 | 0x03))
+                );
+                if !valid_sec1 {
+                    return Err(X509Error::InvalidPublicKey);
+                }
+            }
         } else if curve_oid == oid::SECP384R1 {
+            #[cfg(feature = "native-crypto")]
             let _ = EcdsaP384VerifyingKey::from_sec1_bytes(pk_bytes)
                 .map_err(|_| X509Error::InvalidPublicKey)?;
+            #[cfg(not(feature = "native-crypto"))]
+            {
+                let valid_sec1 = matches!(
+                    (pk_bytes.len(), pk_bytes.first().copied()),
+                    (97, Some(0x04)) | (49, Some(0x02 | 0x03))
+                );
+                if !valid_sec1 {
+                    return Err(X509Error::InvalidPublicKey);
+                }
+            }
         } else {
             return Err(X509Error::UnsupportedAlgorithm);
         }
@@ -1046,20 +978,23 @@ fn validate_spki_body(spki_body: &[u8]) -> Result<(), X509Error> {
         let arr: &[u8; 32] = pk_bytes
             .try_into()
             .map_err(|_| X509Error::InvalidPublicKey)?;
+        #[cfg(feature = "native-crypto")]
         let _ = Ed25519VerifyingKey::from_bytes(arr).map_err(|_| X509Error::InvalidPublicKey)?;
+        #[cfg(not(feature = "native-crypto"))]
+        let _ = arr;
     } else if alg_oid == oid::ML_DSA_44 {
         ar.finish()?;
-        if pk_bytes.len() != MlDsa44VerifyingKey::LEN {
+        if pk_bytes.len() != 1312 {
             return Err(X509Error::InvalidPublicKey);
         }
     } else if alg_oid == oid::ML_DSA_65 {
         ar.finish()?;
-        if pk_bytes.len() != MlDsa65VerifyingKey::LEN {
+        if pk_bytes.len() != 1952 {
             return Err(X509Error::InvalidPublicKey);
         }
     } else if alg_oid == oid::ML_DSA_87 {
         ar.finish()?;
-        if pk_bytes.len() != MlDsa87VerifyingKey::LEN {
+        if pk_bytes.len() != 2592 {
             return Err(X509Error::InvalidPublicKey);
         }
     } else {
@@ -1130,19 +1065,19 @@ fn parse_sig_alg(alg_body: &[u8], _subject_spki: &[u8]) -> Result<CertSigAlg, X5
             r.read_null()?;
         }
         r.finish()?;
-        Ok(CertSigAlg::RsaPkcs1(RsaHash::Sha256))
+        Ok(CertSigAlg::RsaPkcs1(ProviderRsaHash::Sha256))
     } else if alg_oid == oid::SHA384_WITH_RSA_ENCRYPTION {
         if !r.is_empty() {
             r.read_null()?;
         }
         r.finish()?;
-        Ok(CertSigAlg::RsaPkcs1(RsaHash::Sha384))
+        Ok(CertSigAlg::RsaPkcs1(ProviderRsaHash::Sha384))
     } else if alg_oid == oid::SHA512_WITH_RSA_ENCRYPTION {
         if !r.is_empty() {
             r.read_null()?;
         }
         r.finish()?;
-        Ok(CertSigAlg::RsaPkcs1(RsaHash::Sha512))
+        Ok(CertSigAlg::RsaPkcs1(ProviderRsaHash::Sha512))
     } else if alg_oid == oid::RSASSA_PSS {
         let (hash, salt_len) =
             parse_rsassa_pss_params(&mut r).map_err(|_| X509Error::UnsupportedAlgorithm)?;
@@ -2672,28 +2607,37 @@ impl VerifiedLeafIssuer<'_, '_> {
 /// Verifies an X.509 certificate chain `[leaf, intermediate_1, ...]` against `trust_store`
 /// at explicit time `now` for `purpose`.
 ///
-/// Returns the leaf's verified [`CertPublicKey`] on success.
+/// Returns the leaf's verified [`CertPublicKeyWith`] on success using provider `C`.
+pub fn verify_cert_chain_with<C: CryptoProvider>(
+    chain_der: &[&[u8]],
+    trust_store: &TrustStore<'_>,
+    now: UnixTimestamp,
+    purpose: VerifyPurpose<'_>,
+) -> Result<CertPublicKeyWith<C>, X509Error> {
+    verify_cert_chain_full_with::<C>(chain_der, trust_store, now, purpose, None).map(|(pk, _)| pk)
+}
+
+/// Returns the leaf's verified [`CertPublicKey`] on success using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
 pub fn verify_cert_chain(
     chain_der: &[&[u8]],
     trust_store: &TrustStore<'_>,
     now: UnixTimestamp,
     purpose: VerifyPurpose<'_>,
 ) -> Result<CertPublicKey, X509Error> {
-    verify_cert_chain_full(chain_der, trust_store, now, purpose, None).map(|(pk, _)| pk)
+    verify_cert_chain_with::<NativeCrypto>(chain_der, trust_store, now, purpose)
 }
 
-/// Verifies an X.509 certificate chain against `trust_store` with optional [`CrlSet`] checks.
-///
-/// Returns both the leaf's [`CertPublicKey`] and its [`VerifiedLeafIssuer`] for RFC 6960 OCSP
-/// stapling verification.
+/// Verifies an X.509 certificate chain against `trust_store` with optional [`CrlSet`] checks
+/// using provider `C`.
 #[allow(clippy::too_many_lines)]
-pub fn verify_cert_chain_full<'c, 't>(
+pub fn verify_cert_chain_full_with<'c, 't, C: CryptoProvider>(
     chain_der: &[&'c [u8]],
     trust_store: &TrustStore<'t>,
     now: UnixTimestamp,
     purpose: VerifyPurpose<'_>,
     crl: Option<&CrlSet<'_>>,
-) -> Result<(CertPublicKey, VerifiedLeafIssuer<'c, 't>), X509Error> {
+) -> Result<(CertPublicKeyWith<C>, VerifiedLeafIssuer<'c, 't>), X509Error> {
     if chain_der.is_empty() {
         return Err(X509Error::EmptyChain);
     }
@@ -2733,7 +2677,7 @@ pub fn verify_cert_chain_full<'c, 't>(
     // 2. Check if the leaf itself is pinned directly as a trusted root (e.g. self-signed cert).
     let leaf_subj_hash = subject_hashes.first().copied().unwrap_or(0);
     if trust_store.is_pinned_der(leaf.raw_der, leaf_subj_hash) {
-        let leaf_pk = CertPublicKey::from_spki_der(leaf.spki_raw)?;
+        let leaf_pk = CertPublicKeyWith::<C>::from_spki_der(leaf.spki_raw)?;
         verify_link_signature(&leaf_pk, &leaf)?;
         return Ok((leaf_pk, VerifiedLeafIssuer::PinnedLeaf(leaf.raw_der)));
     }
@@ -2757,9 +2701,21 @@ pub fn verify_cert_chain_full<'c, 't>(
         crl,
         sig_budget: &mut sig_budget,
     };
-    let winning_issuer = verify_chain_dfs(&mut dfs_ctx, &mut chain_path, 1u32, 0u32)?;
-    let leaf_pk = CertPublicKey::from_spki_der(leaf.spki_raw)?;
+    let winning_issuer = verify_chain_dfs::<C>(&mut dfs_ctx, &mut chain_path, 1u32, 0u32)?;
+    let leaf_pk = CertPublicKeyWith::<C>::from_spki_der(leaf.spki_raw)?;
     Ok((leaf_pk, winning_issuer))
+}
+
+/// Verifies an X.509 certificate chain against `trust_store` using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub fn verify_cert_chain_full<'c, 't>(
+    chain_der: &[&'c [u8]],
+    trust_store: &TrustStore<'t>,
+    now: UnixTimestamp,
+    purpose: VerifyPurpose<'_>,
+    crl: Option<&CrlSet<'_>>,
+) -> Result<(CertPublicKey, VerifiedLeafIssuer<'c, 't>), X509Error> {
+    verify_cert_chain_full_with::<NativeCrypto>(chain_der, trust_store, now, purpose, crl)
 }
 
 struct ChainDfsCtx<'p, 'c, 't, 'r> {
@@ -2824,7 +2780,7 @@ fn record_best_err(best: &mut Option<X509Error>, err: X509Error) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn verify_chain_dfs<'c, 't>(
+fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
     ctx: &mut ChainDfsCtx<'_, 'c, 't, '_>,
     chain_path: &mut InlineVec<ParsedCert<'c>, MAX_CHAIN_DEPTH>,
     used_mask: u32,
@@ -2846,7 +2802,7 @@ fn verify_chain_dfs<'c, 't>(
         &mut anchors,
     );
     for root in anchors.as_slice() {
-        let pre_check = (|| -> Result<CertPublicKey, X509Error> {
+        let pre_check = (|| -> Result<CertPublicKeyWith<C>, X509Error> {
             check_validity(root, ctx.now)?;
             // Allow X.509 v1 (`version == 0`) trust anchors in system root stores; v2/v3 require `CA:TRUE`.
             if root.version != 0 && !root.is_ca {
@@ -2862,7 +2818,7 @@ fn verify_chain_dfs<'c, 't>(
                 return Err(X509Error::PathLenExceeded);
             }
             check_ca_constraints_on_subordinates(root, chain_path.as_slice())?;
-            CertPublicKey::from_spki_der(root.spki_raw)
+            CertPublicKeyWith::<C>::from_spki_der(root.spki_raw)
         })();
         let root_pk = match pre_check {
             Ok(pk) => pk,
@@ -2922,7 +2878,7 @@ fn verify_chain_dfs<'c, 't>(
 
     for &(idx, cand) in cands.as_slice() {
         let bit = 1u32 << idx;
-        let pre_check = (|| -> Result<CertPublicKey, X509Error> {
+        let pre_check = (|| -> Result<CertPublicKeyWith<C>, X509Error> {
             check_validity(&cand, ctx.now)?;
             if !cand.is_ca {
                 return Err(X509Error::NotACa);
@@ -2942,7 +2898,7 @@ fn verify_chain_dfs<'c, 't>(
                 return Err(X509Error::CertificateRevoked);
             }
             check_ca_constraints_on_subordinates(&cand, chain_path.as_slice())?;
-            CertPublicKey::from_spki_der(cand.spki_raw)
+            CertPublicKeyWith::<C>::from_spki_der(cand.spki_raw)
         })();
         let cand_pk = match pre_check {
             Ok(pk) => pk,
@@ -2966,7 +2922,7 @@ fn verify_chain_dfs<'c, 't>(
                 if chain_path.try_push(cand).is_err() {
                     return Err(X509Error::ChainTooLong);
                 }
-                let res = verify_chain_dfs(ctx, chain_path, used_mask | bit, next_below);
+                let res = verify_chain_dfs::<C>(ctx, chain_path, used_mask | bit, next_below);
                 let _ = chain_path.pop();
                 match res {
                     Ok(winning) => return Ok(winning),
@@ -2990,8 +2946,8 @@ fn check_validity(cert: &ParsedCert<'_>, now: UnixTimestamp) -> Result<(), X509E
     Ok(())
 }
 
-fn verify_link_signature(
-    issuer_pk: &CertPublicKey,
+fn verify_link_signature<C: CryptoProvider>(
+    issuer_pk: &CertPublicKeyWith<C>,
     child: &ParsedCert<'_>,
 ) -> Result<(), X509Error> {
     issuer_pk.verify_cert_signature(child.sig_alg, child.tbs_raw, child.signature)
@@ -3105,6 +3061,7 @@ pub fn parse_cert_chain_pem_in<'a>(
 
 /// Parses an RFC 5958 PKCS#8 `PrivateKeyInfo` DER for Ed25519 (RFC 8410), ECDSA-P256/P384
 /// (`id-ecPublicKey`, RFC 5480 / RFC 5915), or ML-DSA-44/65/87 (RFC 9881).
+#[cfg(feature = "native-crypto")]
 pub fn parse_pkcs8_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Error> {
     let mut outer = DerReader::new(der);
     let (alg_oid, alg_param_oid, priv_octet) = outer.read_sequence(|seq| {
@@ -3196,10 +3153,12 @@ pub fn parse_pkcs8_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Erro
 }
 
 /// Parses a standalone RFC 5915 SEC1 `ECPrivateKey` DER (`secp256r1` or `secp384r1`).
+#[cfg(feature = "native-crypto")]
 pub fn parse_sec1_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Error> {
     parse_sec1_ec_private_key_inner(der, None)
 }
 
+#[cfg(feature = "native-crypto")]
 fn parse_sec1_ec_private_key_inner(
     der: &[u8],
     outer_curve_oid: Option<&[u8]>,
@@ -3289,6 +3248,7 @@ fn parse_sec1_ec_private_key_inner(
     Err(X509Error::UnsupportedAlgorithm)
 }
 
+#[cfg(feature = "native-crypto")]
 fn parse_mldsa_pkcs8_payload<K, E>(
     priv_octet: &[u8],
     expanded_len: usize,
@@ -3362,6 +3322,7 @@ fn parse_mldsa_pkcs8_payload<K, E>(
 
 /// Parses an RFC 7468 `-----BEGIN PRIVATE KEY-----` (PKCS#8) or `-----BEGIN EC PRIVATE KEY-----`
 /// (RFC 5915 SEC1) PEM into a [`TlsSigningKey`] (`Ed25519`, `ECDSA-P256`, `ECDSA-P384`, or `ML-DSA-44/65/87`).
+#[cfg(feature = "native-crypto")]
 pub fn parse_private_key_pem(pem: &[u8]) -> Result<TlsSigningKey, X509Error> {
     let mut der_raw = [MaybeUninit::<u8>::uninit(); 8192];
     let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
@@ -3389,6 +3350,7 @@ pub fn parse_private_key_pem(pem: &[u8]) -> Result<TlsSigningKey, X509Error> {
 // =============================================================================
 
 /// Signing key supported by `rcore-tls` for server/client `CertificateVerify` and cert issuance.
+#[cfg(feature = "native-crypto")]
 #[allow(clippy::large_enum_variant)]
 pub enum TlsSigningKey {
     Ed25519(Ed25519SigningKey),
@@ -3399,6 +3361,7 @@ pub enum TlsSigningKey {
     MlDsa87(MlDsa87SigningKey),
 }
 
+#[cfg(feature = "native-crypto")]
 impl fmt::Debug for TlsSigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -3412,6 +3375,37 @@ impl fmt::Debug for TlsSigningKey {
     }
 }
 
+#[cfg(feature = "native-crypto")]
+impl rcore_crypto::TlsSigner for TlsSigningKey {
+    fn scheme(&self) -> TlsVerifyScheme {
+        match self {
+            Self::Ed25519(_) => TlsVerifyScheme::Ed25519,
+            Self::EcdsaP256(_) => TlsVerifyScheme::EcdsaSecp256r1Sha256,
+            Self::EcdsaP384(_) => TlsVerifyScheme::EcdsaSecp384r1Sha384,
+            Self::MlDsa44(_) => TlsVerifyScheme::MlDsa44,
+            Self::MlDsa65(_) => TlsVerifyScheme::MlDsa65,
+            Self::MlDsa87(_) => TlsVerifyScheme::MlDsa87,
+        }
+    }
+
+    fn write_spki_der(&self, out: &mut ByteBuf<'_>) -> Result<(), ProviderError> {
+        Self::write_spki_der(self, out).map_err(|_| ProviderError::BufferTooSmall)
+    }
+
+    fn sign_into(
+        &self,
+        rng: &mut Rng,
+        msg: &[u8],
+        out: &mut ByteBuf<'_>,
+    ) -> Result<usize, ProviderError> {
+        Self::sign_into(self, rng, msg, out).map_err(|e| match e {
+            X509Error::BufferTooSmall => ProviderError::BufferTooSmall,
+            _ => ProviderError::InternalError,
+        })
+    }
+}
+
+#[cfg(feature = "native-crypto")]
 impl TlsSigningKey {
     #[must_use]
     #[inline]
@@ -3547,6 +3541,7 @@ pub struct CertBuilderParams<'a> {
 /// Builds and signs a valid RFC 5280 / RFC 9881 X.509 v3 DER certificate into `out`.
 ///
 /// Supports Ed25519 and ML-DSA-44/65/87 (producing OpenSSL 3.5 / Go / RFC 9881 compliant certs).
+#[cfg(feature = "native-crypto")]
 #[allow(clippy::too_many_lines)]
 pub fn build_cert_der(
     params: &CertBuilderParams<'_>,
@@ -3725,6 +3720,7 @@ pub fn build_cert_der(
     Ok(out.len().saturating_sub(start))
 }
 
+#[cfg(feature = "native-crypto")]
 fn write_cn_name(out: &mut ByteBuf<'_>, cn: &str) -> Result<(), X509Error> {
     let mut atv_raw = [MaybeUninit::<u8>::uninit(); 128];
     let mut atv = ByteBuf::from_uninit_slice(&mut atv_raw);
@@ -3743,6 +3739,7 @@ fn write_cn_name(out: &mut ByteBuf<'_>, cn: &str) -> Result<(), X509Error> {
     Ok(())
 }
 
+#[cfg(feature = "native-crypto")]
 fn write_extension(
     out: &mut ByteBuf<'_>,
     ext_oid: &[u8],
@@ -3760,6 +3757,7 @@ fn write_extension(
     Ok(())
 }
 
+#[cfg(feature = "native-crypto")]
 fn write_x509_time(out: &mut ByteBuf<'_>, ts: UnixTimestamp) -> Result<(), X509Error> {
     let dt = DateTime::from_unix_utc(ts).ok_or(X509Error::InvalidTime)?;
     let year = dt.date.year();
@@ -3812,6 +3810,7 @@ fn write_x509_time(out: &mut ByteBuf<'_>, ts: UnixTimestamp) -> Result<(), X509E
     Ok(())
 }
 
+#[cfg(feature = "native-crypto")]
 fn write_generalized_time(out: &mut ByteBuf<'_>, ts: UnixTimestamp) -> Result<(), X509Error> {
     let dt = DateTime::from_unix_utc(ts).ok_or(X509Error::InvalidTime)?;
     let year_u = dt.date.year().unsigned_abs();
@@ -4025,14 +4024,10 @@ pub enum OcspCertStatus {
     Unknown,
 }
 
-/// Verifies a DER-encoded RFC 6960 `OCSPResponse` for `leaf_der` issued by `issuer_der` at `now`.
-///
-/// Enforces `responseStatus == successful (0)`, `id-pkix-ocsp-basic`, responder cryptographic
-/// signature (either directly by `issuer_der` or by an `issuer_der`-signed delegated responder
-/// certificate carrying `id-kp-OCSPSigning`), `CertID` matching (SHA-1, SHA-256, or SHA-384),
-/// `thisUpdate` / `nextUpdate` freshness (`±5m` clock skew), and `CertStatus == good`.
+/// Verifies a DER-encoded RFC 6960 `OCSPResponse` for `leaf_der` issued by `issuer_der` at `now`
+/// using provider `C`.
 #[allow(clippy::too_many_lines)]
-pub fn verify_ocsp_response(
+pub fn verify_ocsp_response_with<C: CryptoProvider>(
     ocsp_der: &[u8],
     leaf_der: &[u8],
     issuer_der: &[u8],
@@ -4041,7 +4036,7 @@ pub fn verify_ocsp_response(
     let leaf = parse_cert_der(leaf_der)?;
     let issuer = parse_cert_der(issuer_der)?;
     let issuer_spki_bits = extract_spki_public_key_bytes(issuer.spki_raw)?;
-    let issuer_pk = CertPublicKey::from_spki_der(issuer.spki_raw)?;
+    let issuer_pk = CertPublicKeyWith::<C>::from_spki_der(issuer.spki_raw)?;
 
     // 1. OCSPResponse ::= SEQUENCE { responseStatus ENUMERATED, responseBytes [0] EXPLICIT ResponseBytes }
     let mut top = DerReader::new(ocsp_der);
@@ -4193,7 +4188,7 @@ pub fn verify_ocsp_response(
             if verify_link_signature(&issuer_pk, &resp_cert).is_err() {
                 continue;
             }
-            let Ok(resp_pk) = CertPublicKey::from_spki_der(resp_cert.spki_raw) else {
+            let Ok(resp_pk) = CertPublicKeyWith::<C>::from_spki_der(resp_cert.spki_raw) else {
                 continue;
             };
             if resp_pk
@@ -4244,12 +4239,12 @@ pub fn verify_ocsp_response(
                     let exp_k = sha1_identifier_digest(issuer_spki_bits);
                     Ok(name_hash == exp_n.as_slice() && key_hash == exp_k.as_slice())
                 } else if hash_oid == oid::SHA256 {
-                    let exp_n = Sha256::digest(issuer.subject_raw);
-                    let exp_k = Sha256::digest(issuer_spki_bits);
+                    let exp_n = C::Sha256::digest(issuer.subject_raw);
+                    let exp_k = C::Sha256::digest(issuer_spki_bits);
                     Ok(name_hash == exp_n.as_slice() && key_hash == exp_k.as_slice())
                 } else if hash_oid == oid::SHA384 {
-                    let exp_n = Sha384::digest(issuer.subject_raw);
-                    let exp_k = Sha384::digest(issuer_spki_bits);
+                    let exp_n = C::Sha384::digest(issuer.subject_raw);
+                    let exp_k = C::Sha384::digest(issuer_spki_bits);
                     Ok(name_hash == exp_n.as_slice() && key_hash == exp_k.as_slice())
                 } else {
                     Err(X509Error::OcspInvalid)
@@ -4343,6 +4338,17 @@ pub fn verify_ocsp_response(
     }
 }
 
+/// Verifies a DER-encoded RFC 6960 `OCSPResponse` using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub fn verify_ocsp_response(
+    ocsp_der: &[u8],
+    leaf_der: &[u8],
+    issuer_der: &[u8],
+    now: UnixTimestamp,
+) -> Result<(), X509Error> {
+    verify_ocsp_response_with::<NativeCrypto>(ocsp_der, leaf_der, issuer_der, now)
+}
+
 /// Parameters for building a delegated RFC 6960 OCSP responder certificate.
 #[derive(Debug, Clone)]
 pub struct OcspResponderCertParams<'a> {
@@ -4356,6 +4362,7 @@ pub struct OcspResponderCertParams<'a> {
 
 /// Builds a delegated RFC 6960 OCSP responder X.509 v3 certificate DER (`id-kp-OCSPSigning` +
 /// `id-pkix-ocsp-nocheck`) signed by `issuer_key`.
+#[cfg(feature = "native-crypto")]
 pub fn build_ocsp_responder_cert_der(
     params: &OcspResponderCertParams<'_>,
     responder_key: &TlsSigningKey,
@@ -4469,6 +4476,7 @@ pub struct OcspResponseBuilderParams<'a> {
 }
 
 /// Builds and signs a valid RFC 6960 `OCSPResponse` DER into `out`.
+#[cfg(feature = "native-crypto")]
 #[allow(clippy::too_many_lines)]
 pub fn build_ocsp_response_der(
     params: &OcspResponseBuilderParams<'_>,
@@ -4648,20 +4656,32 @@ pub struct CrlSet<'a> {
 
 impl<'a> CrlSet<'a> {
     /// Parses, cryptographically verifies, and indexes a single DER-encoded RFC 5280 `CertificateList`
-    /// signed by `issuer_cert_der` at explicit time `now`.
+    /// signed by `issuer_cert_der` at explicit time `now`, using provider `C`.
+    pub fn from_der_in_with<C: CryptoProvider>(
+        arena: &mut Arena<'a>,
+        crl_der: &[u8],
+        issuer_cert_der: &[u8],
+        now: UnixTimestamp,
+    ) -> Result<Self, X509Error> {
+        Self::from_ders_in_with::<C>(arena, &[(crl_der, issuer_cert_der)], now)
+    }
+
+    /// Parses, cryptographically verifies, and indexes a single DER-encoded RFC 5280 `CertificateList`
+    /// using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
     pub fn from_der_in(
         arena: &mut Arena<'a>,
         crl_der: &[u8],
         issuer_cert_der: &[u8],
         now: UnixTimestamp,
     ) -> Result<Self, X509Error> {
-        Self::from_ders_in(arena, &[(crl_der, issuer_cert_der)], now)
+        Self::from_der_in_with::<NativeCrypto>(arena, crl_der, issuer_cert_der, now)
     }
 
     /// Parses, verifies, and indexes one or more `(crl_der, issuer_cert_der)` pairs into a single
-    /// sorted [`CrlSet`] (supporting multi-tier Root + Intermediate CRLs).
+    /// sorted [`CrlSet`] using provider `C`.
     #[allow(clippy::too_many_lines)]
-    pub fn from_ders_in(
+    pub fn from_ders_in_with<C: CryptoProvider>(
         arena: &mut Arena<'a>,
         crls_and_issuers: &[(&[u8], &[u8])],
         now: UnixTimestamp,
@@ -4669,7 +4689,7 @@ impl<'a> CrlSet<'a> {
         let mut total_entries = 0usize;
         for &(crl_der, issuer_der) in crls_and_issuers {
             total_entries = total_entries
-                .checked_add(validate_and_count_crl_der(crl_der, issuer_der, now)?)
+                .checked_add(validate_and_count_crl_der::<C>(crl_der, issuer_der, now)?)
                 .ok_or(X509Error::BufferTooSmall)?;
         }
         if total_entries == 0 {
@@ -4806,9 +4826,30 @@ impl<'a> CrlSet<'a> {
         let cert = parse_cert_der(cert_der)?;
         Ok(self.is_cert_revoked(&cert))
     }
+
+    /// Parses, verifies, and indexes one or more `(crl_der, issuer_cert_der)` pairs using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
+    pub fn from_ders_in(
+        arena: &mut Arena<'a>,
+        crls_and_issuers: &[(&[u8], &[u8])],
+        now: UnixTimestamp,
+    ) -> Result<Self, X509Error> {
+        Self::from_ders_in_with::<NativeCrypto>(arena, crls_and_issuers, now)
+    }
+}
+
+/// Convenience wrapper for [`CrlSet::from_der_in_with`].
+pub fn parse_crl_der_in_with<'a, C: CryptoProvider>(
+    arena: &mut Arena<'a>,
+    crl_der: &[u8],
+    issuer_cert_der: &[u8],
+    now: UnixTimestamp,
+) -> Result<CrlSet<'a>, X509Error> {
+    CrlSet::from_der_in_with::<C>(arena, crl_der, issuer_cert_der, now)
 }
 
 /// Convenience wrapper for [`CrlSet::from_der_in`].
+#[cfg(feature = "native-crypto")]
 pub fn parse_crl_der_in<'a>(
     arena: &mut Arena<'a>,
     crl_der: &[u8],
@@ -4819,7 +4860,7 @@ pub fn parse_crl_der_in<'a>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn validate_and_count_crl_der(
+fn validate_and_count_crl_der<C: CryptoProvider>(
     crl_der: &[u8],
     issuer_cert_der: &[u8],
     now: UnixTimestamp,
@@ -4979,7 +5020,7 @@ fn validate_and_count_crl_der(
     tr.finish()?;
 
     let sig_alg = parse_sig_alg(outer_alg_body, issuer.spki_raw)?;
-    let issuer_pk = CertPublicKey::from_spki_der(issuer.spki_raw)?;
+    let issuer_pk = CertPublicKeyWith::<C>::from_spki_der(issuer.spki_raw)?;
     issuer_pk.verify_cert_signature(sig_alg, tbs_raw, sig_bytes)?;
 
     Ok(count)
@@ -4997,6 +5038,7 @@ pub struct CrlBuilderParams<'a> {
 }
 
 /// Builds and signs a valid RFC 5280 v2 `CertificateList` (CRL) DER into `out`.
+#[cfg(feature = "native-crypto")]
 pub fn build_crl_der(
     params: &CrlBuilderParams<'_>,
     issuer_key: &TlsSigningKey,

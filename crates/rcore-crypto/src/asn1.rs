@@ -565,6 +565,7 @@ pub fn write_spki_oid_param(
 /// Parses an X.509 `SubjectPublicKeyInfo` DER whose `AlgorithmIdentifier` MUST carry
 /// `expected_oid` with **absent** parameters (RFC 8410 for Ed25519/X25519, RFC 9881 for ML-DSA),
 /// returning the raw `subjectPublicKey` `BIT STRING` bytes.
+#[cfg(feature = "native")]
 pub(crate) fn parse_spki_no_params<'a>(
     spki_der: &'a [u8],
     expected_oid: &[u8],

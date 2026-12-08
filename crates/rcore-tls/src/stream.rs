@@ -12,16 +12,19 @@
 use core::fmt;
 
 use rcore_alloc::{Lease, Pool};
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::NativeCrypto;
+use rcore_crypto::provider::CryptoProvider;
 use rcore_io::{IoBuf, IoPool, StreamBuf, TcpConn};
 use rcore_rand::Rng;
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::{Deadline, UnixTimestamp};
 
-use crate::TlsPools;
+use crate::TlsPoolsWith;
 use crate::handshake::{
-    ClientConfig, ConnectedRecord, HandshakeInfo, RX_WIRE_CAP, ServerConfig, TlsConn, TlsError,
-    TlsHandshakeScratch, TlsRxScratch,
+    ClientConfig, ConnectedRecord, HandshakeInfo, RX_WIRE_CAP, ServerConfigWith, TlsConnWith,
+    TlsError, TlsHandshakeScratchWith, TlsRxScratch,
 };
 use crate::resumption::SessionTicketStore;
 use crate::wire::{AEAD_TAG_LEN, MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN};
@@ -88,10 +91,10 @@ impl fmt::Debug for RxBacking<'_> {
 }
 
 #[inline(never)]
-fn acquire_hs_lease<'hs>(
-    pool: &'hs Pool<'hs, TlsHandshakeScratch>,
-) -> Result<Lease<'hs, TlsHandshakeScratch>, TlsStreamError> {
-    pool.acquire_one_with(TlsHandshakeScratch::new_uninit)
+fn acquire_hs_lease<'hs, C: CryptoProvider>(
+    pool: &'hs Pool<'hs, TlsHandshakeScratchWith<C>>,
+) -> Result<Lease<'hs, TlsHandshakeScratchWith<C>>, TlsStreamError> {
+    pool.acquire_one_with(TlsHandshakeScratchWith::<C>::new_uninit)
         .ok_or(TlsStreamError::HandshakePoolExhausted)
 }
 
@@ -180,14 +183,14 @@ impl fmt::Debug for TicketSink<'_> {
 }
 
 #[inline(never)]
-fn init_client_pooled<'t>(
+fn init_client_pooled<'t, C: CryptoProvider>(
     conn: TcpConn,
-    tls: &'t mut TlsConn,
+    tls: &'t mut TlsConnWith<C>,
     rx_pool: &'t Pool<'t, TlsRxScratch>,
     cfg: &ClientConfig<'t>,
     now: UnixTimestamp,
-) -> TlsStream<'t> {
-    TlsStream {
+) -> TlsStreamWith<'t, C> {
+    TlsStreamWith {
         conn,
         tls,
         rx: RxBacking::Pooled {
@@ -201,15 +204,15 @@ fn init_client_pooled<'t>(
 }
 
 #[inline(never)]
-fn init_client_borrowed<'t>(
+fn init_client_borrowed<'t, C: CryptoProvider>(
     conn: TcpConn,
-    tls: &'t mut TlsConn,
+    tls: &'t mut TlsConnWith<C>,
     rx: &'t mut TlsRxScratch,
     cfg: &ClientConfig<'t>,
     now: UnixTimestamp,
-) -> TlsStream<'t> {
+) -> TlsStreamWith<'t, C> {
     rx.clear();
-    TlsStream {
+    TlsStreamWith {
         conn,
         tls,
         rx: RxBacking::Borrowed(rx),
@@ -219,16 +222,21 @@ fn init_client_borrowed<'t>(
     }
 }
 
-/// Async TLS 1.3 stream pairing a [`TcpConn`] with a compact [`TlsConn`] (`<= 1,024` bytes).
+/// Async TLS 1.3 stream pairing a [`TcpConn`] with a compact [`TlsConnWith`],
+/// parameterized by [`CryptoProvider`].
 #[derive(Debug)]
-pub struct TlsStream<'t> {
+pub struct TlsStreamWith<'t, C: CryptoProvider> {
     conn: TcpConn,
-    tls: &'t mut TlsConn,
+    tls: &'t mut TlsConnWith<C>,
     rx: RxBacking<'t>,
     ticket_sink: Option<TicketSink<'t>>,
 }
 
-impl<'t> TlsStream<'t> {
+/// Default async TLS 1.3 stream backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type TlsStream<'t> = TlsStreamWith<'t, NativeCrypto>;
+
+impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
     /// Drives a full PQ-first TLS 1.3 client handshake leasing transient scratch from `pools`
     /// and releasing + zeroizing it immediately upon handshake completion.
     #[allow(clippy::too_many_arguments)]
@@ -236,8 +244,8 @@ impl<'t> TlsStream<'t> {
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         conn: TcpConn,
-        tls: &'t mut TlsConn,
-        pools: &'t TlsPools<'t>,
+        tls: &'t mut TlsConnWith<C>,
+        pools: &'t TlsPoolsWith<'t, C>,
         cfg: &ClientConfig<'t>,
         server_name: &ServerName,
         now: UnixTimestamp,
@@ -305,9 +313,9 @@ impl<'t> TlsStream<'t> {
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         conn: TcpConn,
-        tls: &'t mut TlsConn,
-        pools: &'t TlsPools<'t>,
-        cfg: &ServerConfig<'_>,
+        tls: &'t mut TlsConnWith<C>,
+        pools: &'t TlsPoolsWith<'t, C>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
         rng: &mut Rng,
         deadline: Option<Deadline>,
@@ -372,8 +380,8 @@ impl<'t> TlsStream<'t> {
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         conn: TcpConn,
-        tls: &'t mut TlsConn,
-        hs: &mut TlsHandshakeScratch,
+        tls: &'t mut TlsConnWith<C>,
+        hs: &mut TlsHandshakeScratchWith<C>,
         rx: &'t mut TlsRxScratch,
         cfg: &ClientConfig<'t>,
         server_name: &ServerName,
@@ -429,10 +437,10 @@ impl<'t> TlsStream<'t> {
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         conn: TcpConn,
-        tls: &'t mut TlsConn,
-        hs: &mut TlsHandshakeScratch,
+        tls: &'t mut TlsConnWith<C>,
+        hs: &mut TlsHandshakeScratchWith<C>,
         rx: &'t mut TlsRxScratch,
-        cfg: &ServerConfig<'_>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
         rng: &mut Rng,
         deadline: Option<Deadline>,
@@ -486,7 +494,7 @@ impl<'t> TlsStream<'t> {
     #[inline(never)]
     fn next_hs_or_control_tx_buf<'rt>(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         io_pool: &'rt IoPool<'rt>,
     ) -> Result<Option<IoBuf<'rt>>, TlsStreamError> {
         let pending = hs.pending_tx();
@@ -507,7 +515,7 @@ impl<'t> TlsStream<'t> {
 
     #[inline(never)]
     fn prepare_hs_rx_buf<'rt>(
-        hs: &TlsHandshakeScratch,
+        hs: &TlsHandshakeScratchWith<C>,
         io_pool: &'rt IoPool<'rt>,
     ) -> Result<(IoBuf<'rt>, usize), TlsStreamError> {
         let space = hs.rx_wire_space();
@@ -523,7 +531,7 @@ impl<'t> TlsStream<'t> {
     #[allow(clippy::needless_pass_by_value)]
     fn consume_hs_rx_client(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         res: Result<usize, Errno>,
         buf: IoBuf<'_>,
         cfg: &ClientConfig<'_>,
@@ -550,10 +558,10 @@ impl<'t> TlsStream<'t> {
     #[allow(clippy::needless_pass_by_value)]
     fn consume_hs_rx_server(
         &mut self,
-        hs: &mut TlsHandshakeScratch,
+        hs: &mut TlsHandshakeScratchWith<C>,
         res: Result<usize, Errno>,
         buf: IoBuf<'_>,
-        cfg: &ServerConfig<'_>,
+        cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
         rng: &mut Rng,
     ) -> Result<(), TlsStreamError> {
@@ -608,7 +616,7 @@ impl<'t> TlsStream<'t> {
     /// Read-only access to the underlying [`TlsConn`] metadata (e.g. SNI matching).
     #[must_use]
     #[inline]
-    pub const fn tls_conn(&self) -> &TlsConn {
+    pub const fn tls_conn(&self) -> &TlsConnWith<C> {
         self.tls
     }
 
@@ -623,7 +631,7 @@ impl<'t> TlsStream<'t> {
     /// pooled `TlsRxScratch` lease immediately.
     #[must_use]
     #[inline]
-    pub fn into_inner(self) -> (TcpConn, &'t mut TlsConn) {
+    pub fn into_inner(self) -> (TcpConn, &'t mut TlsConnWith<C>) {
         let Self {
             conn,
             tls,
@@ -650,7 +658,7 @@ impl<'t> TlsStream<'t> {
     #[inline]
     pub const fn from_established_pooled(
         conn: TcpConn,
-        tls: &'t mut TlsConn,
+        tls: &'t mut TlsConnWith<C>,
         rx_pool: &'t Pool<'t, TlsRxScratch>,
     ) -> Result<Self, TlsStreamError> {
         if !tls.is_connected() {
@@ -671,7 +679,7 @@ impl<'t> TlsStream<'t> {
     #[inline]
     pub const fn from_established(
         conn: TcpConn,
-        tls: &'t mut TlsConn,
+        tls: &'t mut TlsConnWith<C>,
         rx: &'t mut TlsRxScratch,
     ) -> Result<Self, TlsStreamError> {
         if !tls.is_connected() {

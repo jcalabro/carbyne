@@ -5,10 +5,10 @@
 
 use core::fmt;
 
-use rcore_crypto::hkdf::{HkdfSha256, HkdfSha384};
-use rcore_crypto::hmac::{HmacSha256, HmacSha384};
+#[cfg(feature = "native-crypto")]
+use rcore_crypto::NativeCrypto;
+use rcore_crypto::provider::{CryptoProvider, StreamingHash};
 use rcore_crypto::secret::{Secret, Zeroize};
-use rcore_crypto::sha2::{Sha256, Sha384};
 use rcore_crypto::subtle::ct_eq;
 use rcore_sys::invariant;
 
@@ -120,14 +120,33 @@ impl DigestBuf {
 ///
 /// Before `ServerHello` selects the cipher suite, the client hashes `ClientHello` into BOTH
 /// SHA-256 and SHA-384 simultaneously (`Dual`) so zero raw `ClientHello` bytes need to be buffered!
-#[derive(Clone)]
-pub enum TranscriptHash {
-    Dual { sha256: Sha256, sha384: Sha384 },
-    Sha256(Sha256),
-    Sha384(Sha384),
+pub enum TranscriptHashWith<C: CryptoProvider> {
+    Dual {
+        sha256: C::Sha256,
+        sha384: C::Sha384,
+    },
+    Sha256(C::Sha256),
+    Sha384(C::Sha384),
 }
 
-impl fmt::Debug for TranscriptHash {
+/// Default handshake transcript hash backed by [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub type TranscriptHash = TranscriptHashWith<NativeCrypto>;
+
+impl<C: CryptoProvider> Clone for TranscriptHashWith<C> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Dual { sha256, sha384 } => Self::Dual {
+                sha256: sha256.clone(),
+                sha384: sha384.clone(),
+            },
+            Self::Sha256(h) => Self::Sha256(h.clone()),
+            Self::Sha384(h) => Self::Sha384(h.clone()),
+        }
+    }
+}
+
+impl<C: CryptoProvider> fmt::Debug for TranscriptHashWith<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Dual { .. } => f.write_str("TranscriptHash::Dual"),
@@ -137,22 +156,22 @@ impl fmt::Debug for TranscriptHash {
     }
 }
 
-impl TranscriptHash {
+impl<C: CryptoProvider> TranscriptHashWith<C> {
     /// Starts a dual SHA-256 + SHA-384 transcript prior to cipher suite selection.
     #[must_use]
     pub fn new_dual() -> Self {
         Self::Dual {
-            sha256: Sha256::new(),
-            sha384: Sha384::new(),
+            sha256: C::Sha256::new(),
+            sha384: C::Sha384::new(),
         }
     }
 
     #[must_use]
     pub fn new_for_suite(suite: CipherSuite) -> Self {
         if suite.uses_sha384() {
-            Self::Sha384(Sha384::new())
+            Self::Sha384(C::Sha384::new())
         } else {
-            Self::Sha256(Sha256::new())
+            Self::Sha256(C::Sha256::new())
         }
     }
 
@@ -216,16 +235,16 @@ impl TranscriptHash {
     }
 }
 
-/// Computes `Hash("")` for the cipher suite's hash function.
+/// Computes `Hash("")` for the cipher suite's hash function using provider `C`.
 #[must_use]
-pub fn empty_hash(suite: CipherSuite) -> DigestBuf {
+pub fn empty_hash_with<C: CryptoProvider>(suite: CipherSuite) -> DigestBuf {
     let mut bytes = [0u8; MAX_HASH_LEN];
     if suite.uses_sha384() {
-        let d = Sha384::new().finalize();
+        let d = C::Sha384::new().finalize();
         bytes.copy_from_slice(&d);
         DigestBuf { bytes, len: 48 }
     } else {
-        let d = Sha256::new().finalize();
+        let d = C::Sha256::new().finalize();
         if let Some(dst) = bytes.get_mut(..32) {
             dst.copy_from_slice(&d);
         }
@@ -233,10 +252,15 @@ pub fn empty_hash(suite: CipherSuite) -> DigestBuf {
     }
 }
 
-/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`.
-///
-/// Zero heap allocations — feeds the `HkdfLabel` wire encoding directly into `Hkdf::expand_multi`.
-pub fn hkdf_expand_label(
+/// Computes `Hash("")` for the cipher suite's hash function using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+#[must_use]
+pub fn empty_hash(suite: CipherSuite) -> DigestBuf {
+    empty_hash_with::<NativeCrypto>(suite)
+}
+
+/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` using provider `C`.
+pub fn hkdf_expand_label_with<C: CryptoProvider>(
     suite: CipherSuite,
     secret: &[u8],
     label: &[u8],
@@ -262,25 +286,37 @@ pub fn hkdf_expand_label(
         let Some(prk) = secret.first_chunk::<48>() else {
             return false;
         };
-        HkdfSha384::from_prk(*prk).expand_multi(&infos, out).is_ok()
+        C::hkdf_expand_sha384(prk, &infos, out).is_ok()
     } else {
         let Some(prk) = secret.first_chunk::<32>() else {
             return false;
         };
-        HkdfSha256::from_prk(*prk).expand_multi(&infos, out).is_ok()
+        C::hkdf_expand_sha256(prk, &infos, out).is_ok()
     }
 }
 
-/// RFC 8446 §7.1 `Derive-Secret(Secret, Label, TranscriptHash)`.
+/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+pub fn hkdf_expand_label(
+    suite: CipherSuite,
+    secret: &[u8],
+    label: &[u8],
+    context: &[u8],
+    out: &mut [u8],
+) -> bool {
+    hkdf_expand_label_with::<NativeCrypto>(suite, secret, label, context, out)
+}
+
+/// RFC 8446 §7.1 `Derive-Secret(Secret, Label, TranscriptHash)` using provider `C`.
 #[must_use]
-pub fn derive_secret(
+pub fn derive_secret_with<C: CryptoProvider>(
     suite: CipherSuite,
     secret: &HashSecret,
     label: &[u8],
     transcript_hash: &[u8],
 ) -> HashSecret {
     let mut out = HashSecret::zeroed(suite.hash_len());
-    let ok = hkdf_expand_label(
+    let ok = hkdf_expand_label_with::<C>(
         suite,
         secret.as_bytes(),
         label,
@@ -291,18 +327,41 @@ pub fn derive_secret(
     out
 }
 
-/// HKDF-Extract(salt, ikm) for the cipher suite's hash.
+/// RFC 8446 §7.1 `Derive-Secret(Secret, Label, TranscriptHash)` using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
 #[must_use]
-pub fn hkdf_extract(suite: CipherSuite, salt: &[u8], ikm: &[u8]) -> HashSecret {
+pub fn derive_secret(
+    suite: CipherSuite,
+    secret: &HashSecret,
+    label: &[u8],
+    transcript_hash: &[u8],
+) -> HashSecret {
+    derive_secret_with::<NativeCrypto>(suite, secret, label, transcript_hash)
+}
+
+/// HKDF-Extract(salt, ikm) for the cipher suite's hash using provider `C`.
+#[must_use]
+pub fn hkdf_extract_with<C: CryptoProvider>(
+    suite: CipherSuite,
+    salt: &[u8],
+    ikm: &[u8],
+) -> HashSecret {
     let mut out = HashSecret::zeroed(suite.hash_len());
     if suite.uses_sha384() {
-        let hkdf = HkdfSha384::extract(Some(salt), ikm);
-        out.as_mut_bytes().copy_from_slice(hkdf.prk_bytes());
+        let prk = C::hkdf_extract_sha384(salt, ikm);
+        out.as_mut_bytes().copy_from_slice(&prk);
     } else {
-        let hkdf = HkdfSha256::extract(Some(salt), ikm);
-        out.as_mut_bytes().copy_from_slice(hkdf.prk_bytes());
+        let prk = C::hkdf_extract_sha256(salt, ikm);
+        out.as_mut_bytes().copy_from_slice(&prk);
     }
     out
+}
+
+/// HKDF-Extract(salt, ikm) for the cipher suite's hash using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+#[must_use]
+pub fn hkdf_extract(suite: CipherSuite, salt: &[u8], ikm: &[u8]) -> HashSecret {
+    hkdf_extract_with::<NativeCrypto>(suite, salt, ikm)
 }
 
 /// Derived AEAD key + 12-byte IV for one traffic direction (RFC 8446 §7.3).
@@ -323,13 +382,13 @@ impl fmt::Debug for TrafficKeyMaterial {
 }
 
 impl TrafficKeyMaterial {
-    /// Derives `(key, iv)` from a TLS 1.3 traffic secret.
+    /// Derives `(key, iv)` from a TLS 1.3 traffic secret using provider `C`.
     #[must_use]
-    pub fn derive(suite: CipherSuite, traffic_secret: &HashSecret) -> Self {
+    pub fn derive_with<C: CryptoProvider>(suite: CipherSuite, traffic_secret: &HashSecret) -> Self {
         let mut key = Secret::<[u8; MAX_KEY_LEN]>::zeroed();
         let mut iv = Secret::<[u8; IV_LEN]>::zeroed();
         let key_len = suite.key_len();
-        let ok_k = hkdf_expand_label(
+        let ok_k = hkdf_expand_label_with::<C>(
             suite,
             traffic_secret.as_bytes(),
             b"key",
@@ -338,7 +397,7 @@ impl TrafficKeyMaterial {
                 .get_mut(..key_len)
                 .unwrap_or(&mut []),
         );
-        let ok_iv = hkdf_expand_label(
+        let ok_iv = hkdf_expand_label_with::<C>(
             suite,
             traffic_secret.as_bytes(),
             b"iv",
@@ -348,13 +407,23 @@ impl TrafficKeyMaterial {
         invariant!(ok_k && ok_iv);
         Self { suite, key, iv }
     }
+
+    /// Derives `(key, iv)` from a TLS 1.3 traffic secret using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
+    #[must_use]
+    pub fn derive(suite: CipherSuite, traffic_secret: &HashSecret) -> Self {
+        Self::derive_with::<NativeCrypto>(suite, traffic_secret)
+    }
 }
 
-/// Derives the next traffic secret for RFC 8446 §7.2 `KeyUpdate`.
+/// Derives the next traffic secret for RFC 8446 §7.2 `KeyUpdate` using provider `C`.
 #[must_use]
-pub fn next_traffic_secret(suite: CipherSuite, current: &HashSecret) -> HashSecret {
+pub fn next_traffic_secret_with<C: CryptoProvider>(
+    suite: CipherSuite,
+    current: &HashSecret,
+) -> HashSecret {
     let mut next = HashSecret::zeroed(suite.hash_len());
-    let ok = hkdf_expand_label(
+    let ok = hkdf_expand_label_with::<C>(
         suite,
         current.as_bytes(),
         b"traffic upd",
@@ -365,16 +434,22 @@ pub fn next_traffic_secret(suite: CipherSuite, current: &HashSecret) -> HashSecr
     next
 }
 
-/// Computes `Finished.verify_data` per RFC 8446 §4.4.4:
-/// `HMAC(HKDF-Expand-Label(base_key, "finished", "", Hash.len), transcript_hash)`.
+/// Derives the next traffic secret for RFC 8446 §7.2 `KeyUpdate` using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
 #[must_use]
-pub fn compute_finished_verify_data(
+pub fn next_traffic_secret(suite: CipherSuite, current: &HashSecret) -> HashSecret {
+    next_traffic_secret_with::<NativeCrypto>(suite, current)
+}
+
+/// Computes `Finished.verify_data` per RFC 8446 §4.4.4 using provider `C`.
+#[must_use]
+pub fn compute_finished_verify_data_with<C: CryptoProvider>(
     suite: CipherSuite,
     base_key: &HashSecret,
     transcript_hash: &[u8],
 ) -> DigestBuf {
     let mut finished_key = HashSecret::zeroed(suite.hash_len());
-    let ok = hkdf_expand_label(
+    let ok = hkdf_expand_label_with::<C>(
         suite,
         base_key.as_bytes(),
         b"finished",
@@ -385,11 +460,11 @@ pub fn compute_finished_verify_data(
 
     let mut bytes = [0u8; MAX_HASH_LEN];
     if suite.uses_sha384() {
-        let mac = HmacSha384::mac(finished_key.as_bytes(), transcript_hash);
+        let mac = C::hmac_sha384(finished_key.as_bytes(), transcript_hash);
         bytes.copy_from_slice(&mac);
         DigestBuf { bytes, len: 48 }
     } else {
-        let mac = HmacSha256::mac(finished_key.as_bytes(), transcript_hash);
+        let mac = C::hmac_sha256(finished_key.as_bytes(), transcript_hash);
         if let Some(dst) = bytes.get_mut(..32) {
             dst.copy_from_slice(&mac);
         }
@@ -397,7 +472,31 @@ pub fn compute_finished_verify_data(
     }
 }
 
-/// Constant-time verification of peer `Finished.verify_data`.
+/// Computes `Finished.verify_data` per RFC 8446 §4.4.4 using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+#[must_use]
+pub fn compute_finished_verify_data(
+    suite: CipherSuite,
+    base_key: &HashSecret,
+    transcript_hash: &[u8],
+) -> DigestBuf {
+    compute_finished_verify_data_with::<NativeCrypto>(suite, base_key, transcript_hash)
+}
+
+/// Constant-time verification of peer `Finished.verify_data` using provider `C`.
+#[must_use]
+pub fn verify_finished_data_with<C: CryptoProvider>(
+    suite: CipherSuite,
+    base_key: &HashSecret,
+    transcript_hash: &[u8],
+    peer_verify_data: &[u8],
+) -> bool {
+    let expected = compute_finished_verify_data_with::<C>(suite, base_key, transcript_hash);
+    ct_eq(expected.as_bytes(), peer_verify_data).to_bool()
+}
+
+/// Constant-time verification of peer `Finished.verify_data` using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
 #[must_use]
 pub fn verify_finished_data(
     suite: CipherSuite,
@@ -405,8 +504,7 @@ pub fn verify_finished_data(
     transcript_hash: &[u8],
     peer_verify_data: &[u8],
 ) -> bool {
-    let expected = compute_finished_verify_data(suite, base_key, transcript_hash);
-    ct_eq(expected.as_bytes(), peer_verify_data).to_bool()
+    verify_finished_data_with::<NativeCrypto>(suite, base_key, transcript_hash, peer_verify_data)
 }
 
 /// Builds the RFC 8446 §4.4.3 `CertificateVerify` signing payload:
@@ -471,33 +569,51 @@ pub struct ApplicationSecrets {
     pub server_app_traffic: HashSecret,
 }
 
-/// Derives the TLS 1.3 Early Secret `HKDF-Extract(0, PSK | 0)` per RFC 8446 §7.1.
+/// Derives the TLS 1.3 Early Secret `HKDF-Extract(0, PSK | 0)` using provider `C`.
 #[must_use]
-pub fn derive_early_secret(suite: CipherSuite, psk: Option<&[u8]>) -> HashSecret {
+pub fn derive_early_secret_with<C: CryptoProvider>(
+    suite: CipherSuite,
+    psk: Option<&[u8]>,
+) -> HashSecret {
     let zeros = [0u8; MAX_HASH_LEN];
     let z = zeros.get(..suite.hash_len()).unwrap_or(&[]);
     let ikm = psk.unwrap_or(z);
-    hkdf_extract(suite, z, ikm)
+    hkdf_extract_with::<C>(suite, z, ikm)
 }
 
-/// Derives `binder_key = Derive-Secret(Early Secret, "res binder", "")` for resumption PSKs
-/// per RFC 8446 §7.1 and §4.2.11.2.
+/// Derives the TLS 1.3 Early Secret `HKDF-Extract(0, PSK | 0)` using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+#[must_use]
+pub fn derive_early_secret(suite: CipherSuite, psk: Option<&[u8]>) -> HashSecret {
+    derive_early_secret_with::<NativeCrypto>(suite, psk)
+}
+
+/// Derives `binder_key = Derive-Secret(Early Secret, "res binder", "")` using provider `C`.
+#[must_use]
+pub fn derive_resumption_binder_key_with<C: CryptoProvider>(
+    suite: CipherSuite,
+    early_secret: &HashSecret,
+) -> HashSecret {
+    let eh = empty_hash_with::<C>(suite);
+    derive_secret_with::<C>(suite, early_secret, b"res binder", eh.as_bytes())
+}
+
+/// Derives `binder_key = Derive-Secret(Early Secret, "res binder", "")` using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
 #[must_use]
 pub fn derive_resumption_binder_key(suite: CipherSuite, early_secret: &HashSecret) -> HashSecret {
-    let eh = empty_hash(suite);
-    derive_secret(suite, early_secret, b"res binder", eh.as_bytes())
+    derive_resumption_binder_key_with::<NativeCrypto>(suite, early_secret)
 }
 
-/// Derives a per-ticket PSK `HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, H)`
-/// per RFC 8446 §4.6.1.
+/// Derives a per-ticket PSK using provider `C`.
 #[must_use]
-pub fn derive_psk_from_resumption_master(
+pub fn derive_psk_from_resumption_master_with<C: CryptoProvider>(
     suite: CipherSuite,
     resumption_master_secret: &[u8],
     ticket_nonce: &[u8],
 ) -> HashSecret {
     let mut out = HashSecret::zeroed(suite.hash_len());
-    let ok = hkdf_expand_label(
+    let ok = hkdf_expand_label_with::<C>(
         suite,
         resumption_master_secret,
         b"resumption",
@@ -508,36 +624,66 @@ pub fn derive_psk_from_resumption_master(
     out
 }
 
+/// Derives a per-ticket PSK using [`NativeCrypto`].
+#[cfg(feature = "native-crypto")]
+#[must_use]
+pub fn derive_psk_from_resumption_master(
+    suite: CipherSuite,
+    resumption_master_secret: &[u8],
+    ticket_nonce: &[u8],
+) -> HashSecret {
+    derive_psk_from_resumption_master_with::<NativeCrypto>(
+        suite,
+        resumption_master_secret,
+        ticket_nonce,
+    )
+}
+
 impl KeySchedule {
-    /// Initializes Early Secret `HKDF-Extract(0, 0)` (no PSK) and advances to Handshake Secret
-    /// using the shared secret `shared_secret` from `X25519MLKEM768` / `MLKEM1024` / `X25519`.
+    /// Initializes Early Secret and advances to Handshake Secret using provider `C`.
+    #[must_use]
+    pub fn derive_handshake_with<C: CryptoProvider>(
+        suite: CipherSuite,
+        shared_secret: &[u8],
+        hello_transcript_hash: &[u8],
+    ) -> (Self, HandshakeSecrets) {
+        Self::derive_handshake_with_psk_and_provider::<C>(
+            suite,
+            None,
+            shared_secret,
+            hello_transcript_hash,
+        )
+    }
+
+    /// Initializes Early Secret and advances to Handshake Secret using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
     #[must_use]
     pub fn derive_handshake(
         suite: CipherSuite,
         shared_secret: &[u8],
         hello_transcript_hash: &[u8],
     ) -> (Self, HandshakeSecrets) {
-        Self::derive_handshake_with_psk(suite, None, shared_secret, hello_transcript_hash)
+        Self::derive_handshake_with::<NativeCrypto>(suite, shared_secret, hello_transcript_hash)
     }
 
-    /// Initializes Early Secret from an optional resumption `psk` (`HKDF-Extract(0, PSK)`) and
-    /// advances to Handshake Secret using the ephemeral key-exchange `shared_secret` (`psk_dhe_ke`).
+    /// Initializes Early Secret from an optional resumption `psk` and advances to Handshake Secret
+    /// using provider `C`.
     #[must_use]
-    pub fn derive_handshake_with_psk(
+    pub fn derive_handshake_with_psk_and_provider<C: CryptoProvider>(
         suite: CipherSuite,
         psk: Option<&[u8]>,
         shared_secret: &[u8],
         hello_transcript_hash: &[u8],
     ) -> (Self, HandshakeSecrets) {
-        let eh = empty_hash(suite);
-        let early = derive_early_secret(suite, psk);
-        let derived1 = derive_secret(suite, &early, b"derived", eh.as_bytes());
-        let handshake = hkdf_extract(suite, derived1.as_bytes(), shared_secret);
+        let eh = empty_hash_with::<C>(suite);
+        let early = derive_early_secret_with::<C>(suite, psk);
+        let derived1 = derive_secret_with::<C>(suite, &early, b"derived", eh.as_bytes());
+        let handshake = hkdf_extract_with::<C>(suite, derived1.as_bytes(), shared_secret);
 
         let client_handshake_traffic =
-            derive_secret(suite, &handshake, b"c hs traffic", hello_transcript_hash);
+            derive_secret_with::<C>(suite, &handshake, b"c hs traffic", hello_transcript_hash);
         let server_handshake_traffic =
-            derive_secret(suite, &handshake, b"s hs traffic", hello_transcript_hash);
+            derive_secret_with::<C>(suite, &handshake, b"s hs traffic", hello_transcript_hash);
 
         (
             Self {
@@ -551,24 +697,40 @@ impl KeySchedule {
         )
     }
 
-    /// Advances from Handshake Secret to Master Secret in-place and derives application traffic
-    /// secrets using `Transcript-Hash(ClientHello..server Finished)`.
-    ///
-    /// Retains `Master Secret` inside `self` until [`Self::derive_resumption_master_secret`] is
-    /// called (or `self` is dropped and zeroized).
+    /// Initializes Early Secret from an optional resumption `psk` using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
     #[must_use]
-    pub fn derive_application(&mut self, server_finished_hash: &[u8]) -> ApplicationSecrets {
+    pub fn derive_handshake_with_psk(
+        suite: CipherSuite,
+        psk: Option<&[u8]>,
+        shared_secret: &[u8],
+        hello_transcript_hash: &[u8],
+    ) -> (Self, HandshakeSecrets) {
+        Self::derive_handshake_with_psk_and_provider::<NativeCrypto>(
+            suite,
+            psk,
+            shared_secret,
+            hello_transcript_hash,
+        )
+    }
+
+    /// Advances from Handshake Secret to Master Secret in-place using provider `C`.
+    #[must_use]
+    pub fn derive_application_with<C: CryptoProvider>(
+        &mut self,
+        server_finished_hash: &[u8],
+    ) -> ApplicationSecrets {
         let zeros = [0u8; MAX_HASH_LEN];
         let z = zeros.get(..self.suite.hash_len()).unwrap_or(&[]);
-        let eh = empty_hash(self.suite);
+        let eh = empty_hash_with::<C>(self.suite);
 
-        let derived2 = derive_secret(self.suite, &self.secret, b"derived", eh.as_bytes());
-        let master = hkdf_extract(self.suite, derived2.as_bytes(), z);
+        let derived2 = derive_secret_with::<C>(self.suite, &self.secret, b"derived", eh.as_bytes());
+        let master = hkdf_extract_with::<C>(self.suite, derived2.as_bytes(), z);
 
         let client_app_traffic =
-            derive_secret(self.suite, &master, b"c ap traffic", server_finished_hash);
+            derive_secret_with::<C>(self.suite, &master, b"c ap traffic", server_finished_hash);
         let server_app_traffic =
-            derive_secret(self.suite, &master, b"s ap traffic", server_finished_hash);
+            derive_secret_with::<C>(self.suite, &master, b"s ap traffic", server_finished_hash);
 
         self.secret.zeroize();
         self.secret = master;
@@ -579,11 +741,20 @@ impl KeySchedule {
         }
     }
 
-    /// Consumes `Master Secret` to derive `resumption_master_secret` over
-    /// `Transcript-Hash(ClientHello..client Finished)` per RFC 8446 §7.1, zeroizing `Master Secret`.
+    /// Advances from Handshake Secret to Master Secret in-place using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
     #[must_use]
-    pub fn derive_resumption_master_secret(mut self, client_finished_hash: &[u8]) -> HashSecret {
-        let res = derive_secret(
+    pub fn derive_application(&mut self, server_finished_hash: &[u8]) -> ApplicationSecrets {
+        self.derive_application_with::<NativeCrypto>(server_finished_hash)
+    }
+
+    /// Consumes `Master Secret` to derive `resumption_master_secret` using provider `C`.
+    #[must_use]
+    pub fn derive_resumption_master_secret_with<C: CryptoProvider>(
+        mut self,
+        client_finished_hash: &[u8],
+    ) -> HashSecret {
+        let res = derive_secret_with::<C>(
             self.suite,
             &self.secret,
             b"res master",
@@ -591,5 +762,12 @@ impl KeySchedule {
         );
         self.secret.zeroize();
         res
+    }
+
+    /// Consumes `Master Secret` to derive `resumption_master_secret` using [`NativeCrypto`].
+    #[cfg(feature = "native-crypto")]
+    #[must_use]
+    pub fn derive_resumption_master_secret(self, client_finished_hash: &[u8]) -> HashSecret {
+        self.derive_resumption_master_secret_with::<NativeCrypto>(client_finished_hash)
     }
 }

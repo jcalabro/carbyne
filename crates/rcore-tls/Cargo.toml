@@ -16,6 +16,10 @@ test = false
 doctest = false
 bench = false
 
+[features]
+default = ["native-crypto"]
+native-crypto = ["rcore-crypto/native"]
+
 [dependencies]
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
@@ -26,7 +30,7 @@ rcore-rand = { workspace = true }
 rcore-hash = { workspace = true }
 rcore-encoding = { workspace = true }
 rcore-compress = { workspace = true }
-rcore-crypto = { workspace = true }
+rcore-crypto = { workspace = true, default-features = false }
 rcore-net = { workspace = true }
 rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }
