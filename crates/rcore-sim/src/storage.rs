@@ -437,7 +437,13 @@ impl<'a> SimStorage<'a> {
     /// - Reverts all un-`fsync`ed directory dentries (`M1`).
     /// - Applies `512 B` torn-sector partial persistence (`M2`) or drops un-`fsync`ed dirty sectors (`M7`).
     #[allow(clippy::too_many_lines)]
-    pub fn crash_node(&mut self, node_id: u16, at_ns: u64, faults: &mut FaultController<'_>) {
+    pub fn crash_node(
+        &mut self,
+        node_id: u16,
+        at: rcore_time::Instant,
+        faults: &mut FaultController<'_>,
+    ) {
+        let at_ns = at.as_nanos();
         for h in self.handles.iter_mut() {
             if h.in_use && h.node_id == node_id {
                 h.in_use = false;

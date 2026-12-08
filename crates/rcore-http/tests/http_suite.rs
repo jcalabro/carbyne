@@ -1781,7 +1781,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
         })
         .map_err(|_| 538)?;
 
-    let _ = engine.run_until(15_000_000_000, 120_000);
+    let _ = engine.run_until(rcore_time::Instant::from_nanos(15_000_000_000), 120_000);
 
     // Zero-leak invariant: every single DMA buffer, connection, and H2 session MUST be reclaimed!
     check(server.active_connections() == 0, 540)?;
@@ -2648,7 +2648,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             });
         }
 
-        let _ = sim.run_until(3_000_000_000, 400_000);
+        let _ = sim.run_until(Instant::from_nanos(3_000_000_000), 400_000);
         if !ok_flag.get() {
             return Err(790);
         }
@@ -3064,7 +3064,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
         });
     }
 
-    let _ = sim.run_until(3_000_000_000, 400_000);
+    let _ = sim.run_until(Instant::from_nanos(3_000_000_000), 400_000);
     if !ok_a.get() {
         return Err(841);
     }
@@ -3995,7 +3995,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
         });
     }
 
-    let _ = sim.run_until(5_000_000_000, 300_000);
+    let _ = sim.run_until(rcore_time::Instant::from_nanos(5_000_000_000), 300_000);
     check(done_bits.get() == 0b1111, 965)?;
     Ok(())
 }
@@ -4489,7 +4489,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         });
     }
 
-    let _ = sim.run_until(3_000_000_000, 400_000);
+    let _ = sim.run_until(Instant::from_nanos(3_000_000_000), 400_000);
     check(done_bits.get() == 0b111, 990)?;
     Ok(())
 }

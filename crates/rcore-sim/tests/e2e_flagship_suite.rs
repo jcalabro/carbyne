@@ -616,7 +616,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
         }
         edge_done.set(true);
     });
-    let _ = sim.run_until(50_000_000, 10_000);
+    let _ = sim.run_until(rcore_time::Instant::from_nanos(50_000_000), 10_000);
     if !edge_done.get() {
         fail(
             47,

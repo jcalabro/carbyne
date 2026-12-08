@@ -460,10 +460,10 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
     }
 
     // Run initial phase, then blackhole Primary DNS (Node 0 <-> Node 3) to prove failover to Node 1!
-    let _ = sim.run_until(20_000_000, 20_000);
+    let _ = sim.run_until(Instant::from_nanos(20_000_000), 20_000);
     sim.net_mut()
         .set_symmetric_partition(0, 3, LinkState::Blackhole);
-    let _ = sim.run_until(3_000_000_000, 400_000);
+    let _ = sim.run_until(Instant::from_nanos(3_000_000_000), 400_000);
 
     check(done_flag.get(), 38);
     check(stats_hits.get() >= 2, 39);

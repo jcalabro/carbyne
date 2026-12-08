@@ -250,7 +250,13 @@ impl BuggifyHook for FaultBridge<'_> {
             site_hash ^= u64::from(b);
             site_hash = site_hash.wrapping_mul(0x0100_0000_01b3);
         }
-        self.with(|fc| fc.eval_buggify(site_hash, self.cur_ns.get(), self.cur_node.get()))
+        self.with(|fc| {
+            fc.eval_buggify(
+                site_hash,
+                Instant::from_nanos(self.cur_ns.get()),
+                self.cur_node.get(),
+            )
+        })
     }
 }
 
@@ -531,7 +537,7 @@ impl<'a> SimEngine<'a> {
     pub fn set_node_clock_skew_ppm(&mut self, node_id: u16, skew_ppm: i32) {
         let now = self.wheel.now_ns();
         if let Some(np) = self.nodes.get_mut(node_id as usize) {
-            np.clock.set_skew_ppm(now, skew_ppm);
+            np.clock.set_skew_ppm(Instant::from_nanos(now), skew_ppm);
         }
         if self.is_node_online(node_id) {
             for s in 0..self.cfg.shards_per_node {
@@ -743,8 +749,9 @@ impl<'a> SimEngine<'a> {
             return;
         }
         let now = self.wheel.now_ns();
-        self.fault_bridge
-            .with(|fc| fc.note_deterministic_event(FaultKind::NodeCrash, now, node_id));
+        self.fault_bridge.with(|fc| {
+            fc.note_deterministic_event(FaultKind::NodeCrash, Instant::from_nanos(now), node_id);
+        });
         if let Some(listener) = self.smp_listener {
             listener.on_node_crash(node_id);
         }
@@ -780,7 +787,8 @@ impl<'a> SimEngine<'a> {
             },
         ); 256];
         let rst_cnt = self.fault_bridge.with(|fc| {
-            self.storage.crash_node(node_id, now, fc);
+            self.storage
+                .crash_node(node_id, Instant::from_nanos(now), fc);
             self.net.crash_node(node_id, now, fc, &mut rst_wire)
         });
         for &(at, w_ev) in rst_wire.iter().take(rst_cnt) {
@@ -842,10 +850,16 @@ impl<'a> SimEngine<'a> {
         Ok(())
     }
 
-    /// Configures extra directional wire latency (in nanoseconds) on `(src_node -> dst_node)`.
-    pub fn set_link_latency(&mut self, src_node: u16, dst_node: u16, extra_latency_ns: u64) {
-        self.net
-            .set_link_latency(src_node, dst_node, extra_latency_ns);
+    /// Returns the current global simulation [`Instant`].
+    #[must_use]
+    #[inline]
+    pub const fn now(&self) -> Instant {
+        Instant::from_nanos(self.wheel.now_ns())
+    }
+
+    /// Configures extra directional wire latency on `(src_node -> dst_node)`.
+    pub fn set_link_latency(&mut self, src_node: u16, dst_node: u16, extra_latency: Duration) {
+        self.net.set_link_latency(src_node, dst_node, extra_latency);
     }
 
     /// Repairs all network partitions, switches to `SwarmProfile::healing()`, and flushes all buffered TCP streams.
@@ -874,20 +888,20 @@ impl<'a> SimEngine<'a> {
         self.emit_trace_event(now, "sim.heal_network", &[]);
     }
 
-    /// Runs the discrete-event cluster without `SimSmp` up to `max_time_ns` and `max_events`.
-    pub fn run_until(&mut self, max_time_ns: u64, max_events: u64) -> RunOutcome {
-        self.run_until_inner::<()>(None, max_time_ns, max_events)
+    /// Runs the discrete-event cluster without `SimSmp` up to `max_time` and `max_events`.
+    pub fn run_until(&mut self, max_time: Instant, max_events: u64) -> RunOutcome {
+        self.run_until_inner::<()>(None, max_time.as_nanos(), max_events)
     }
 
-    /// Runs the discrete-event cluster alongside `smp: &'a SimSmp<'a, T>` up to `max_time_ns` and `max_events`.
+    /// Runs the discrete-event cluster alongside `smp: &'a SimSmp<'a, T>` up to `max_time` and `max_events`.
     pub fn run_with_smp_until<T: 'a>(
         &mut self,
         smp: &'a SimSmp<'a, T>,
-        max_time_ns: u64,
+        max_time: Instant,
         max_events: u64,
     ) -> RunOutcome {
         self.smp_listener = Some(smp);
-        self.run_until_inner(Some(smp), max_time_ns, max_events)
+        self.run_until_inner(Some(smp), max_time.as_nanos(), max_events)
     }
 
     fn run_until_inner<T: 'a>(
@@ -1165,7 +1179,7 @@ impl<'a> SimEngine<'a> {
     fn drive_shard_tick(&mut self, at_ns: u64, node_id: u16, shard_id: u16, cqes: &[Completion]) {
         let Some(local_now) = self.nodes.get_mut(node_id as usize).and_then(|np| {
             if np.online {
-                Some(np.clock.sync_global(at_ns))
+                Some(np.clock.sync_global(Instant::from_nanos(at_ns)))
             } else {
                 None
             }
@@ -2043,7 +2057,10 @@ impl<'a> SimEngine<'a> {
     }
 
     fn emit_trace_event(&mut self, at_ns: u64, name: &str, fields: &[Field<'_>]) {
-        let _ = self.tracer.clock_mut().sync_global(at_ns);
+        let _ = self
+            .tracer
+            .clock_mut()
+            .sync_global(Instant::from_nanos(at_ns));
         let _ = self
             .tracer
             .emit(Level::Info, SpanId::new(1), "rcore::sim", name, fields);

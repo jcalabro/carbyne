@@ -490,8 +490,8 @@ pub fn run_reference_cluster_seed(
     }
 
     // Phase 1: Chaos execution.
-    let phase1_limit_ns = chaos_ms.max(5).saturating_mul(1_000_000);
-    let out1 = sim.run_with_smp_until(smp, phase1_limit_ns, 100_000);
+    let phase1_limit = rcore_time::Instant::from_nanos(chaos_ms.max(5).saturating_mul(1_000_000));
+    let out1 = sim.run_with_smp_until(smp, phase1_limit, 100_000);
     if let RunOutcome::Deadlocked(rep) = out1 {
         return Err(SwarmFailure::Deadlocked {
             seed,
@@ -501,8 +501,10 @@ pub fn run_reference_cluster_seed(
 
     // Phase 2: Heal & Converge (if Chaos faulted the initial attempt, run a clean healed round!).
     sim.heal_network();
-    let heal_end_ns = sim.now_ns().saturating_add(500_000_000);
-    let out2 = sim.run_with_smp_until(smp, heal_end_ns, 200_000);
+    let heal_end = sim
+        .now()
+        .saturating_add(Duration::from_millis_saturating(500));
+    let out2 = sim.run_with_smp_until(smp, heal_end, 200_000);
     if let RunOutcome::Deadlocked(rep) = out2 {
         return Err(SwarmFailure::Deadlocked {
             seed,
@@ -541,8 +543,10 @@ pub fn run_reference_cluster_seed(
                 run_client_workload(cli_ctx, cli_pool, cli_sock2, srv_addr2),
             );
         }
-        let heal_end_ns2 = sim.now_ns().saturating_add(500_000_000);
-        let out3 = sim.run_with_smp_until(smp, heal_end_ns2, 200_000);
+        let heal_end2 = sim
+            .now()
+            .saturating_add(Duration::from_millis_saturating(500));
+        let out3 = sim.run_with_smp_until(smp, heal_end2, 200_000);
         if let RunOutcome::Deadlocked(rep) = out3 {
             return Err(SwarmFailure::Deadlocked {
                 seed,

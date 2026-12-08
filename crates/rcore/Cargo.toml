@@ -41,6 +41,7 @@ default = [
     "http",
     "storage",
     "sim",
+    "sim-workloads",
 ]
 alloc = ["dep:rcore-alloc"]
 math = ["alloc", "dep:rcore-math"]
@@ -64,7 +65,8 @@ dns = ["collections", "hash", "ops", "runtime", "dep:rcore-dns"]
 tls = ["collections", "hash", "encoding", "compress", "crypto", "runtime", "dep:rcore-tls"]
 http = ["encoding", "crypto", "ops", "dns", "tls", "runtime", "dep:rcore-http"]
 storage = ["hash", "path", "time", "runtime", "dep:rcore-storage"]
-sim = ["cli", "runtime", "storage", "dep:rcore-sim"]
+sim = ["cli", "runtime", "dep:rcore-sim"]
+sim-workloads = ["sim", "crypto", "dns", "tls", "http", "storage", "text", "rcore-sim/workloads"]
 
 [dependencies]
 rcore-sys = { workspace = true }
@@ -90,7 +92,7 @@ rcore-dns = { workspace = true, optional = true }
 rcore-tls = { workspace = true, optional = true }
 rcore-http = { workspace = true, optional = true, default-features = false }
 rcore-storage = { workspace = true, optional = true }
-rcore-sim = { workspace = true, optional = true }
+rcore-sim = { workspace = true, optional = true, default-features = false }
 
 [[test]]
 name = "kernel_edge_runner"

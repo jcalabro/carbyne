@@ -717,7 +717,7 @@ fn verify_simulated_signals_processes_and_pipes() {
     }
 
     // Step simulation so `recv_batch` drains the 3 queued signals and parks on `recv_one`:
-    let _ = sim.run_until(1_000_000, 64);
+    let _ = sim.run_until(rcore_time::Instant::from_nanos(1_000_000), 64);
 
     // Inject `SIGHUP` while `recv_one` is actively parked waiting:
     sim.inject_signal(
@@ -735,10 +735,10 @@ fn verify_simulated_signals_processes_and_pipes() {
     );
 
     // Advance past signal timeout AND child wait timeout (`21 ms`), then complete both virtual processes!
-    let _ = sim.run_until(21_000_000, 256);
+    let _ = sim.run_until(rcore_time::Instant::from_nanos(21_000_000), 256);
     sim.complete_virtual_process(vpid1_handle, ExitStatus::Exited(37));
     sim.complete_virtual_process(vpid2_handle, ExitStatus::Signaled(Signal::SIGUSR2));
-    let _ = sim.run_until(31_000_000, 256);
+    let _ = sim.run_until(rcore_time::Instant::from_nanos(31_000_000), 256);
 
     if !done_ok.get() {
         fail(54, b"virtual IPC coordinator did not finish");

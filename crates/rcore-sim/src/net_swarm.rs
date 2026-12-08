@@ -386,7 +386,7 @@ pub fn run_m6_net_seed(
         });
     }
 
-    let _ = sim.run_until(4_000_000_000, 400_000);
+    let _ = sim.run_until(Instant::from_nanos(4_000_000_000), 400_000);
     if !ok_flag.get() {
         return Err(SwarmFailure::SafetyViolation { seed, code: 99 });
     }
@@ -670,7 +670,7 @@ pub fn run_m6_tls_backpressure_seed(
         }
     }
 
-    let _ = sim.run_until(8_000_000_000, 800_000);
+    let _ = sim.run_until(Instant::from_nanos(8_000_000_000), 800_000);
     if let Some((ctx1, _)) = sim.shard_handles(1, ShardId::ZERO) {
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
             for cell in sock_slots {
@@ -679,7 +679,7 @@ pub fn run_m6_tls_backpressure_seed(
                 }
             }
         });
-        let _ = sim.run_until(8_100_000_000, 15_000);
+        let _ = sim.run_until(Instant::from_nanos(8_100_000_000), 15_000);
     }
 
     if completed.get() != 16 || shed_count.get() == 0 {

@@ -30,6 +30,7 @@ check-features:
     cargo check -p rcore --no-default-features --features http --target {{host_target}}
     cargo check -p rcore --no-default-features --features storage --target {{host_target}}
     cargo check -p rcore --no-default-features --features runtime --target {{host_target}}
+    cargo check -p rcore --no-default-features --features sim --target {{host_target}}
     cargo check -p rcore-http --no-default-features --target {{host_target}}
     cargo check -p rcore-sim --no-default-features --target {{host_target}}
 

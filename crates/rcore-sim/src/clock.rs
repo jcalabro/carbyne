@@ -69,13 +69,13 @@ impl SimNodeClock {
         Instant::from_nanos(self.cur_local_ns)
     }
 
-    /// Re-anchors oscillator skew at `(global_ns)` without ever jumping `now_instant()` backward.
+    /// Re-anchors oscillator skew at `global` without ever jumping `now_instant()` backward.
     #[inline]
     #[allow(clippy::cast_sign_loss)]
-    pub fn set_skew_ppm(&mut self, global_ns: u64, skew_ppm: i32) {
-        let _ = self.sync_global(global_ns);
+    pub fn set_skew_ppm(&mut self, global: Instant, skew_ppm: i32) {
+        let _ = self.sync_global(global);
         let clamped = skew_ppm.clamp(-MAX_SKEW_PPM, MAX_SKEW_PPM);
-        self.anchor_global_ns = global_ns.max(self.anchor_global_ns);
+        self.anchor_global_ns = global.as_nanos().max(self.anchor_global_ns);
         self.anchor_local_ns = self.cur_local_ns;
         self.rate_ppm = (1_000_000i64 + i64::from(clamped)) as u64;
     }
@@ -86,10 +86,11 @@ impl SimNodeClock {
         *self = Self::new(global_ns, cfg);
     }
 
-    /// Updates and returns the node-local [`Instant`] corresponding to `global_ns`.
+    /// Updates and returns the node-local [`Instant`] corresponding to `global`.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    pub fn sync_global(&mut self, global_ns: u64) -> Instant {
+    pub fn sync_global(&mut self, global: Instant) -> Instant {
+        let global_ns = global.as_nanos();
         if global_ns > self.anchor_global_ns {
             let delta_global = u128::from(global_ns - self.anchor_global_ns);
             let scaled_local = if self.rate_ppm == 1_000_000 {

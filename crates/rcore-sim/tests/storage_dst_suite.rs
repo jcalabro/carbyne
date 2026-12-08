@@ -446,7 +446,7 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
     {
         fail(24, b"sim spawn failed");
     }
-    let _ = sim.run_until(100_000_000, 10_000);
+    let _ = sim.run_until(rcore_time::Instant::from_nanos(100_000_000), 10_000);
 
     // Now run the exact same workload on real Linux `io_uring`.
     let pid = rcore_sys::monotonic_nanos().unwrap_or(1) & 0xFFFF_FFFF;

@@ -108,6 +108,8 @@ pub mod prelude {
     pub use rcore_path::ArenaPathExt;
     #[cfg(feature = "runtime")]
     pub use rcore_runtime::ArenaRuntimeExt;
+    #[cfg(feature = "sim")]
+    pub use rcore_sim::ArenaSimExt;
     #[cfg(feature = "text")]
     pub use rcore_text::ArenaTextExt;
     #[cfg(feature = "time")]

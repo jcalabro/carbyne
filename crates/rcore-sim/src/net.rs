@@ -432,10 +432,15 @@ impl<'a> SimNet<'a> {
         ))
     }
 
-    /// Configures extra directional wire latency (in nanoseconds) on `(src_node -> dst_node)`.
-    pub fn set_link_latency(&mut self, src_node: u16, dst_node: u16, extra_latency_ns: u64) {
+    /// Configures extra directional wire latency on `(src_node -> dst_node)`.
+    pub fn set_link_latency(
+        &mut self,
+        src_node: u16,
+        dst_node: u16,
+        extra_latency: rcore_time::Duration,
+    ) {
         if let Some(lp) = self.link_mut(src_node, dst_node) {
-            lp.extra_latency_ns = extra_latency_ns;
+            lp.extra_latency_ns = extra_latency.as_nanos();
         }
     }
 

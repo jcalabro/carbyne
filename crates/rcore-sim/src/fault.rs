@@ -531,11 +531,16 @@ impl<'a> FaultController<'a> {
     /// Records a deterministic non-random fault marker (such as an explicit `crash_node` call)
     /// into watermarks without consuming a shrinker candidate ordinal.
     #[inline]
-    pub fn note_deterministic_event(&mut self, kind: FaultKind, at_ns: u64, node_id: u16) {
+    pub fn note_deterministic_event(
+        &mut self,
+        kind: FaultKind,
+        at: rcore_time::Instant,
+        node_id: u16,
+    ) {
         if let Some(cnt) = self.fault_hits.get_mut(kind as usize) {
             *cnt = cnt.saturating_add(1);
         }
-        let _ = (at_ns, node_id);
+        let _ = (at, node_id);
     }
 
     #[inline]
@@ -623,7 +628,7 @@ impl<'a> FaultController<'a> {
 
     /// Deterministic per-site `ctx.buggify("site")` evaluation with Swarm per-site probability draws.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn eval_buggify(&mut self, site_hash: u64, at_ns: u64, node_id: u16) -> bool {
+    pub fn eval_buggify(&mut self, site_hash: u64, at: rcore_time::Instant, node_id: u16) -> bool {
         let base_ppm = self.profile.buggify_ppm;
         let site_idx = self.find_or_insert_site(site_hash, base_ppm);
         let site_ppm = if base_ppm == 0 {
@@ -632,7 +637,13 @@ impl<'a> FaultController<'a> {
             self.sites.get(site_idx).map_or(base_ppm, |s| s.prob_ppm)
         };
 
-        let fired = self.decide_ppm(FaultKind::Buggify, site_ppm, at_ns, node_id, site_hash);
+        let fired = self.decide_ppm(
+            FaultKind::Buggify,
+            site_ppm,
+            at.as_nanos(),
+            node_id,
+            site_hash,
+        );
         if let Some(s) = self.sites.get_mut(site_idx) {
             if fired {
                 s.hits = s.hits.saturating_add(1);

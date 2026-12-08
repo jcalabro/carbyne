@@ -2931,7 +2931,7 @@ pub fn run_flagship_seed(
     }
 
     boot_online_node_services(&mut sim, arena, shard_states, smp, nodes, shards, 1)?;
-    let boot_out = sim.run_with_smp_until(smp, 20_000_000, 50_000);
+    let boot_out = sim.run_with_smp_until(smp, rcore_time::Instant::from_nanos(20_000_000), 50_000);
     if let RunOutcome::Deadlocked(rep) = boot_out {
         return Err(SwarmFailure::Deadlocked {
             seed,
@@ -3085,7 +3085,12 @@ pub fn run_flagship_seed(
         reinit_rebooted_node_slots(arena, shard_states, victim, shards)
             .map_err(SwarmFailure::Alloc)?;
         boot_single_node_services(&mut sim, arena, shard_states, smp, victim, shards, 1)?;
-        let reb_out = sim.run_with_smp_until(smp, sim.now_ns() + 60_000_000, 60_000);
+        let reb_out = sim.run_with_smp_until(
+            smp,
+            sim.now()
+                .saturating_add(Duration::from_millis_saturating(60)),
+            60_000,
+        );
         if let RunOutcome::Deadlocked(rep) = reb_out {
             return Err(SwarmFailure::Deadlocked {
                 seed,
@@ -3140,7 +3145,12 @@ pub fn run_flagship_seed(
     let _ =
         reconcile_quorum_view_change(&mut sim, shard_states, smp, nodes, shards, term, true, seed)?;
     initiate_graceful_cluster_shutdown(&mut sim, shard_states, smp, nodes, shards);
-    let drain_out = sim.run_with_smp_until(smp, sim.now_ns().saturating_add(200_000_000), 100_000);
+    let drain_out = sim.run_with_smp_until(
+        smp,
+        sim.now()
+            .saturating_add(Duration::from_millis_saturating(200)),
+        100_000,
+    );
     if let RunOutcome::Deadlocked(rep) = drain_out {
         return Err(SwarmFailure::Deadlocked {
             seed,
@@ -4513,7 +4523,7 @@ fn run_until_round_quiesced<'a>(
     while sim.now_ns() < cap_ns && guards < 64 {
         guards += 1;
         let step_ns = sim.now_ns().saturating_add(40_000_000).min(cap_ns);
-        let out = sim.run_with_smp_until(smp, step_ns, 25_000);
+        let out = sim.run_with_smp_until(smp, rcore_time::Instant::from_nanos(step_ns), 25_000);
         match out {
             RunOutcome::Deadlocked(rep) => {
                 return Err(SwarmFailure::Deadlocked {
@@ -4548,7 +4558,7 @@ fn drain_until_online_wals_parked<'a>(
     let mut guards = 0u32;
     while guards < 64 && !online_wals_all_parked(sim, shard_states, nodes, shards) {
         guards += 1;
-        let out = sim.run_with_smp_until(smp, end_ns, 50_000);
+        let out = sim.run_with_smp_until(smp, rcore_time::Instant::from_nanos(end_ns), 50_000);
         match out {
             RunOutcome::Deadlocked(rep) => {
                 return Err(SwarmFailure::Deadlocked {
@@ -4754,8 +4764,12 @@ fn reconcile_quorum_view_change<'a>(
     }
 
     if spawned_installs {
-        let snap_out =
-            sim.run_with_smp_until(smp, sim.now_ns().saturating_add(100_000_000), 80_000);
+        let snap_out = sim.run_with_smp_until(
+            smp,
+            sim.now()
+                .saturating_add(Duration::from_millis_saturating(100)),
+            80_000,
+        );
         if let RunOutcome::Deadlocked(rep) = snap_out {
             return Err(SwarmFailure::Deadlocked {
                 seed,
@@ -4883,5 +4897,10 @@ fn close_all_wal_handles<'a>(
             }
         }
     }
-    let _ = sim.run_with_smp_until(smp, sim.now_ns().saturating_add(50_000_000), 20_000);
+    let _ = sim.run_with_smp_until(
+        smp,
+        sim.now()
+            .saturating_add(Duration::from_millis_saturating(50)),
+        20_000,
+    );
 }

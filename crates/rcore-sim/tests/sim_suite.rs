@@ -28,7 +28,7 @@ use rcore_sim::{
 use rcore_sys::Errno;
 #[cfg(not(miri))]
 use rcore_time::Deadline;
-use rcore_time::Duration;
+use rcore_time::{Duration, Instant};
 
 fn check(cond: bool, code: i32) {
     if !cond {
@@ -331,11 +331,11 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
         });
     }
 
-    let _ = sim.run_until(5_000_000, 10_000);
+    let _ = sim.run_until(Instant::from_nanos(5_000_000), 10_000);
     sim.crash_node(1);
     check(!sim.is_node_online(1), 44);
 
-    let _ = sim.run_until(10_000_000, 10_000);
+    let _ = sim.run_until(Instant::from_nanos(10_000_000), 10_000);
     check(peer_saw_rst.get(), 45);
 
     check(sim.reboot_node(1).is_ok(), 46);
@@ -363,7 +363,7 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
             let _ = ctx0_new.close_raw(cli0_new.into_raw(), None).await;
         });
     }
-    let out = sim.run_until(20_000_000, 10_000);
+    let out = sim.run_until(Instant::from_nanos(20_000_000), 10_000);
     check(matches!(out, RunOutcome::Quiescent { .. }), 50);
     check(reboot_served.get(), 51);
 }
@@ -430,7 +430,7 @@ fn test_deadlock_detector_4_shard_cycle() {
         }
     }
 
-    let outcome = sim.run_with_smp_until(smp_ref, 100_000_000, 10_000);
+    let outcome = sim.run_with_smp_until(smp_ref, Instant::from_nanos(100_000_000), 10_000);
     let RunOutcome::Deadlocked(report) = outcome else {
         rcore_sys::exit(66);
     };
@@ -470,7 +470,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
         };
         let mut hit = false;
         for step in 0..32u64 {
-            let _ = fc.eval_buggify(0x1000 + step, step * 100, 0);
+            let _ = fc.eval_buggify(0x1000 + step, Instant::from_nanos(step * 100), 0);
             if fc.decide_ppm(
                 FaultKind::StorageBitrot,
                 prof.storage_bitrot_ppm,
@@ -498,7 +498,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
             fc.set_filter(filt);
             let mut corrupted = false;
             for step in 0..32u64 {
-                let _ = fc.eval_buggify(0x1000 + step, step * 100, 0);
+                let _ = fc.eval_buggify(0x1000 + step, Instant::from_nanos(step * 100), 0);
                 if fc.decide_ppm(
                     FaultKind::StorageBitrot,
                     p.storage_bitrot_ppm,
@@ -577,7 +577,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
         let _ = exec.flush_staged_io(8, |v| flushed_key = Some(v.key));
 
         if !cancel_before_flush && deadline_mode == 2 {
-            let _ = exec.advance_time(rcore_time::Instant::from_nanos(200));
+            let _ = exec.advance_time(Instant::from_nanos(200));
             let _ = exec.poll_ready_tasks(8);
         }
 
@@ -811,7 +811,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
         });
     }
 
-    let out = sim.run_until(50_000_000, 50_000);
+    let out = sim.run_until(Instant::from_nanos(50_000_000), 50_000);
     check(matches!(out, RunOutcome::Quiescent { .. }), 118);
     check(done_flags.get() == 0b11_1111, 119);
 
@@ -904,7 +904,7 @@ fn test_adversarial_sp2_regressions() {
         let (_, b3) = stale_ctx.write_at(&file, 0, b, None).await;
         drop(b3);
     });
-    let _ = sim.run_with_smp_until(smp, 5_000_000, 10_000);
+    let _ = sim.run_with_smp_until(smp, Instant::from_nanos(5_000_000), 10_000);
 
     // Crash #1 -> `vol[0]` reverts to `A`; `share_sector(A)` MUST restore `rc(A) == 2` (`C1`)!
     sim.crash_node(0);
@@ -992,7 +992,7 @@ fn test_adversarial_sp2_regressions() {
             ok_ref.set(true);
         });
     }
-    let _ = sim.run_with_smp_until(smp, 20_000_000, 20_000);
+    let _ = sim.run_with_smp_until(smp, Instant::from_nanos(20_000_000), 20_000);
     check(ok_post_reboot.get(), 128);
 
     // Crash #2: `a.dat`'s durable bytes MUST STILL be `0xAA` (never overwritten by `b.dat`'s `0xDD`!), and refcounts exact!
@@ -1023,7 +1023,7 @@ fn test_adversarial_sp2_regressions() {
             }
         });
     }
-    let _ = sim.run_until(10_000_000, 10_000);
+    let _ = sim.run_until(Instant::from_nanos(10_000_000), 10_000);
     check(
         verified_durable.get() && sim.storage().verify_sector_refcounts(),
         131,
@@ -1133,11 +1133,11 @@ fn test_adversarial_sp2_regressions() {
         });
     }
 
-    let _ = nsim.run_until(5_000_000, 10_000);
+    let _ = nsim.run_until(Instant::from_nanos(5_000_000), 10_000);
     nsim.net_mut().set_link_state(1, 0, LinkState::Blackhole);
-    let _ = nsim.run_until(12_000_000, 10_000);
+    let _ = nsim.run_until(Instant::from_nanos(12_000_000), 10_000);
     nsim.heal_network();
-    let _ = nsim.run_until(50_000_000, 50_000);
+    let _ = nsim.run_until(Instant::from_nanos(50_000_000), 50_000);
     check(stream_ok.get(), 134);
     if let Some((_, spool)) = nsim.shard_handles(0, ShardId::new(0)) {
         check(spool.available() == spool.capacity(), 135);
@@ -1314,11 +1314,11 @@ fn run_pq_sim_session(seed_val: u64) -> [u8; 32] {
     }
 
     // Inject a brief blackhole mid-handshake, then heal and verify completion.
-    let _ = sim.run_until(2_000_000, 10_000);
+    let _ = sim.run_until(Instant::from_nanos(2_000_000), 10_000);
     sim.net_mut().set_link_state(0, 1, LinkState::Blackhole);
-    let _ = sim.run_until(6_000_000, 10_000);
+    let _ = sim.run_until(Instant::from_nanos(6_000_000), 10_000);
     sim.heal_network();
-    let _ = sim.run_until(80_000_000, 100_000);
+    let _ = sim.run_until(Instant::from_nanos(80_000_000), 100_000);
     transcript.get()
 }
 
@@ -1351,7 +1351,7 @@ fn test_sim_udp_peer_bitflip_and_ipv6() {
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
         rcore_sys::exit(152);
     };
-    sim.set_link_latency(1, 0, 500_000);
+    sim.set_link_latency(1, 0, Duration::from_nanos(500_000));
     let Ok((udp_srv, _)) = sim.bind_udp_socket(0, 5353) else {
         rcore_sys::exit(153);
     };
@@ -1395,7 +1395,7 @@ fn test_sim_udp_peer_bitflip_and_ipv6() {
             let _ = ctx1.close_raw(udp_cli.into_raw(), None).await;
         });
     }
-    let _ = sim.run_until(50_000_000, 10_000);
+    let _ = sim.run_until(Instant::from_nanos(50_000_000), 10_000);
     check(ok_flag.get() == 1, 155);
     check(sim.watermarks().hits(FaultKind::NetBitFlip) >= 1, 156);
 }
@@ -1518,7 +1518,7 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
         });
     }
 
-    let _ = sim.run_until(50_000_000, 10_000);
+    let _ = sim.run_until(Instant::from_nanos(50_000_000), 10_000);
     check(done_mask.get() == 0b1111, 167);
     check(sim.watermarks().hits(FaultKind::NetTcpCoalesce) >= 1, 168);
 

@@ -172,7 +172,7 @@ fn gauntlet_m1_unsynced_parent_dir() {
                 });
             }
 
-            let _ = sim.run_until(20_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(20_000_000), 10_000);
             if !committed.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 2 });
             }
@@ -230,7 +230,7 @@ fn gauntlet_m1_unsynced_parent_dir() {
                     let _ = ctx.close_raw(root2.into_raw(), None).await;
                 });
             }
-            let _ = sim.run_until(40_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(40_000_000), 10_000);
             if !recovered_ok.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 101 });
             }
@@ -301,7 +301,7 @@ fn gauntlet_m2_torn_sector_checksum_blindness() {
                     let _ = ctx.close_raw(root.into_raw(), None).await;
                 });
             }
-            let _ = sim.run_until(20_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(20_000_000), 10_000);
             sim.crash_node(0);
             sim.reboot_node(0).map_err(SwarmFailure::Alloc)?;
 
@@ -351,7 +351,7 @@ fn gauntlet_m2_torn_sector_checksum_blindness() {
                     let _ = ctx.close_raw(root2.into_raw(), None).await;
                 });
             }
-            let _ = sim.run_until(40_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(40_000_000), 10_000);
             if corrupted_accepted.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 102 });
             }
@@ -458,7 +458,7 @@ fn gauntlet_m3_misdirected_or_phantom_write() {
                 });
             }
 
-            let _ = sim.run_until(20_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(20_000_000), 10_000);
             if bad_read.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 103 });
             }
@@ -562,7 +562,7 @@ fn gauntlet_m4_tcp_message_boundary_assumption() {
                 });
             }
 
-            let _ = sim.run_until(50_000_000, 20_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(50_000_000), 20_000);
             if !frames_ok.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 104 });
             }
@@ -643,7 +643,7 @@ fn gauntlet_m5_unchecked_short_write() {
                 });
             }
 
-            let _ = sim.run_until(50_000_000, 20_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(50_000_000), 20_000);
             if received_bytes.get() != 256 {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 105 });
             }
@@ -819,7 +819,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                 });
             }
 
-            let _ = sim.run_until(120_000_000, 20_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(120_000_000), 20_000);
             if node0_leader_at_check.get() && node1_leader_at_check.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 106 });
             }
@@ -888,7 +888,7 @@ fn gauntlet_m7_out_of_order_nvme_reordering() {
                 });
             }
 
-            let _ = sim.run_until(20_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(20_000_000), 10_000);
             sim.crash_node(0);
             sim.reboot_node(0).map_err(SwarmFailure::Alloc)?;
 
@@ -928,7 +928,7 @@ fn gauntlet_m7_out_of_order_nvme_reordering() {
                 });
             }
 
-            let _ = sim.run_until(40_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(40_000_000), 10_000);
             if violated.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 107 });
             }
@@ -1009,7 +1009,11 @@ fn gauntlet_m8_cross_shard_stale_handle_aba() {
                 });
             }
 
-            let _ = sim.run_with_smp_until(smp_ref, 10_000_000, 10_000);
+            let _ = sim.run_with_smp_until(
+                smp_ref,
+                rcore_time::Instant::from_nanos(10_000_000),
+                10_000,
+            );
             if aba_corrupted.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 108 });
             }

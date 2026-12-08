@@ -2039,10 +2039,10 @@ mod async_tests {
         }
 
         if do_partition {
-            let _ = sim.run_until(50_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(50_000_000), 10_000);
             sim.net_mut().set_symmetric_partition(0, 1, LinkState::Up);
         }
-        let _ = sim.run_until(2_000_000_000, 300_000);
+        let _ = sim.run_until(rcore_time::Instant::from_nanos(2_000_000_000), 300_000);
         invariant_eq!(tls_pools.handshakes.in_use(), 0);
         invariant_eq!(tls_pools.rx_scratch.in_use(), 0);
         let digest = sim.digest();
@@ -2426,7 +2426,7 @@ mod async_tests {
             });
         }
 
-        let _ = sim.run_until(2_000_000_000, 100_000);
+        let _ = sim.run_until(rcore_time::Instant::from_nanos(2_000_000_000), 100_000);
         invariant!(trunc_detected.get());
     }
 
@@ -2662,7 +2662,7 @@ mod async_tests {
             }
         }
 
-        let _ = sim.run_until(5_000_000_000, 600_000);
+        let _ = sim.run_until(rcore_time::Instant::from_nanos(5_000_000_000), 600_000);
         // Clean up any unused pre-opened client sockets.
         if let Some((ctx1, _)) = sim.shard_handles(1, ShardId::ZERO) {
             let _ = sim.spawn_on(1, ShardId::ZERO, async move {
@@ -2672,7 +2672,7 @@ mod async_tests {
                     }
                 }
             });
-            let _ = sim.run_until(5_100_000_000, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(5_100_000_000), 10_000);
         }
         invariant_eq!(completed.get(), 16);
         invariant!(shed_count.get() > 0);
@@ -2888,7 +2888,7 @@ mod async_tests {
             });
         }
 
-        let _ = sim.run_until(2_000_000_000, 200_000);
+        let _ = sim.run_until(rcore_time::Instant::from_nanos(2_000_000_000), 200_000);
         invariant_eq!(stage_ok.get(), 4);
         invariant_eq!(
             srv_pools.sessions.available(),

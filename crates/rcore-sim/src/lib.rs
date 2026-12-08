@@ -67,3 +67,59 @@ pub use swarm::{
     SwarmRunner, SwarmSummary, map_sim_memory,
 };
 pub use wheel::{EventToken, EventWheel};
+
+/// Ergonomic [`rcore_alloc::Arena`] extension methods for carving simulation engines, event wheels,
+/// and SMP meshes.
+pub trait ArenaSimExt<'a> {
+    /// Carves a [`SimEngine`] for the configured cluster topology from the arena.
+    fn carve_sim_engine(
+        &mut self,
+        cfg: SimConfig,
+    ) -> Result<SimEngine<'a>, rcore_alloc::AllocError>;
+
+    /// Carves an [`EventWheel`] for up to `capacity` concurrent events from the arena.
+    fn carve_event_wheel<E: Copy>(
+        &mut self,
+        capacity: u32,
+        initial_ns: u64,
+        sentinel: E,
+    ) -> Result<EventWheel<'a, E>, rcore_alloc::AllocError>;
+
+    /// Carves a simulated SPSC SMP mesh from the arena.
+    fn carve_sim_smp<T: 'a>(
+        &mut self,
+        num_nodes: u16,
+        shards_per_node: u16,
+        ring_capacity_per_pair: u32,
+    ) -> Result<SimSmp<'a, T>, rcore_alloc::AllocError>;
+}
+
+impl<'a> ArenaSimExt<'a> for rcore_alloc::Arena<'a> {
+    #[inline]
+    fn carve_sim_engine(
+        &mut self,
+        cfg: SimConfig,
+    ) -> Result<SimEngine<'a>, rcore_alloc::AllocError> {
+        SimEngine::new_in(self, cfg)
+    }
+
+    #[inline]
+    fn carve_event_wheel<E: Copy>(
+        &mut self,
+        capacity: u32,
+        initial_ns: u64,
+        sentinel: E,
+    ) -> Result<EventWheel<'a, E>, rcore_alloc::AllocError> {
+        EventWheel::new_in(self, capacity, initial_ns, sentinel)
+    }
+
+    #[inline]
+    fn carve_sim_smp<T: 'a>(
+        &mut self,
+        num_nodes: u16,
+        shards_per_node: u16,
+        ring_capacity_per_pair: u32,
+    ) -> Result<SimSmp<'a, T>, rcore_alloc::AllocError> {
+        SimSmp::new_in(self, num_nodes, shards_per_node, ring_capacity_per_pair)
+    }
+}

@@ -1713,7 +1713,7 @@ fn run_sim_conformance(
         fail(100, b"engine.spawn_on conformance failed");
     }
 
-    let outcome = engine.run_until(10_000_000_000, 500_000);
+    let outcome = engine.run_until(rcore_time::Instant::from_nanos(10_000_000_000), 500_000);
     if !matches!(outcome, RunOutcome::Quiescent { .. }) {
         fail(
             101,

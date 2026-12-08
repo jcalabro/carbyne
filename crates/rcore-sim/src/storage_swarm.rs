@@ -685,12 +685,12 @@ pub fn run_m7_storage_seed(
         if !is_final_epoch && (epoch_rng_seed & 1) == 1 {
             // Sudden mid-flight power-loss crash after a few simulated ticks!
             sim_clock_ns = sim_clock_ns.saturating_add(2_000_000);
-            let _ = sim.run_until(sim_clock_ns, 128);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(sim_clock_ns), 128);
             sim.crash_node(0);
             let _ = sim.reboot_node(0);
         } else {
             sim_clock_ns = sim_clock_ns.saturating_add(50_000_000);
-            let _ = sim.run_until(sim_clock_ns, 10_000);
+            let _ = sim.run_until(rcore_time::Instant::from_nanos(sim_clock_ns), 10_000);
             if !is_final_epoch {
                 sim.crash_node(0);
                 let _ = sim.reboot_node(0);
