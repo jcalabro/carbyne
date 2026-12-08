@@ -7,6 +7,12 @@
 //!   workspace ([`TlsHandshakeScratch`]) and on-demand split-record scratch ([`TlsRxScratch`]).
 //! - Async stream ([`TlsStream`]) over `carbyne-io::TcpConn` + `carbyne-runtime::ShardCtx`,
 //!   encrypting and decrypting directly in-place over [`carbyne_io::IoPool`] DMA buffers.
+//!
+//! ## Security Notice
+//!
+//! This crate and its default `NativeCrypto` backend are thoroughly tested, but have **not** been
+//! audited by a third party. Use at your own risk, or supply an audited backend via
+//! [`CryptoProvider`].
 
 #![no_std]
 #![forbid(unsafe_code)]

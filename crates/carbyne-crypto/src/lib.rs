@@ -14,6 +14,12 @@
 
 //! Zero-dependency, hardware-accelerated, constant-time classical and post-quantum cryptography.
 //!
+//! ## Security Notice
+//!
+//! This crate is thoroughly tested, but it has **not** been audited by a third party. Use it at
+//! your own risk. If you need audited cryptography, disable the `native` feature and supply an
+//! external backend via [`CryptoProvider`].
+//!
 //! ## Post-Quantum Cryptography First
 //!
 //! New protocols and applications should default to [`recommended`] (or [`pq`]) to protect against
