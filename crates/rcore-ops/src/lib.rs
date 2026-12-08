@@ -31,5 +31,17 @@ pub mod ratelimit;
 pub use backoff::{Backoff, BackoffConfig, JitterMode};
 pub use circuit::{CircuitBreaker, CircuitConfig, CircuitState, CircuitStats};
 pub use hist::{HdrHist, HistError, RecordedIter};
-pub use metrics::{Counter, Ewma, Gauge, MetricsError, OpenMetricsWriter};
-pub use ratelimit::{Gcra, RateLimitError, TokenBucket};
+pub use metrics::{Counter, Ewma, Gauge, MetricType, MetricsError, OpenMetricsWriter};
+pub use ratelimit::{Gcra, LimitRejection, RateLimitError, TokenBucket};
+
+/// Ergonomic extension trait for carving observability structures from [`rcore_alloc::Arena`].
+pub trait ArenaOpsExt<'a> {
+    fn carve_hdr_hist(&mut self, max_value: u64, sig_figs: u8) -> Result<HdrHist<'a>, HistError>;
+}
+
+impl<'a> ArenaOpsExt<'a> for rcore_alloc::Arena<'a> {
+    #[inline]
+    fn carve_hdr_hist(&mut self, max_value: u64, sig_figs: u8) -> Result<HdrHist<'a>, HistError> {
+        HdrHist::new_in(self, max_value, sig_figs)
+    }
+}

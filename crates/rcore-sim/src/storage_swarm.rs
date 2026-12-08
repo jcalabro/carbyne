@@ -371,7 +371,7 @@ pub fn run_m7_storage_seed(
                         RecordLog::format_fresh(ctx, &dir, b"wal.log", wal_id, b_rm, None).await;
                     drop(b_fmt);
                     if let Ok(wal) = f_res {
-                        wal.close(ctx).await;
+                        let _ = wal.close(ctx).await;
                     }
                     let _ = ctx.close_raw(dir.into_raw(), None).await;
                     return;
@@ -434,7 +434,7 @@ pub fn run_m7_storage_seed(
                         RecordLog::format_fresh(ctx, &dir, b"wal.log", wal_id, b_rm, None).await;
                     drop(b_fmt);
                     if let Ok(w) = f_res {
-                        w.close(ctx).await;
+                        let _ = w.close(ctx).await;
                     }
                     let _ = ctx.close_raw(dir.into_raw(), None).await;
                     return;
@@ -443,7 +443,7 @@ pub fn run_m7_storage_seed(
 
             if !replay_ok {
                 oracle_ref.borrow_mut().violation = Some(721);
-                wal.close(ctx).await;
+                let _ = wal.close(ctx).await;
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
                 return;
             }
@@ -455,7 +455,7 @@ pub fn run_m7_storage_seed(
                     o.recovered_lsn_on_722 = report.last_lsn;
                     o.violation = Some(722);
                 }
-                wal.close(ctx).await;
+                let _ = wal.close(ctx).await;
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
                 return;
             }
@@ -673,7 +673,7 @@ pub fn run_m7_storage_seed(
             }
 
             drop(buf);
-            wal.close(ctx).await;
+            let _ = wal.close(ctx).await;
             let _ = ctx.close_raw(dir.into_raw(), None).await;
         });
 

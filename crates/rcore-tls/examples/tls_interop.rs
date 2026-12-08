@@ -731,7 +731,7 @@ fn main(args: ProcessArgs) -> i32 {
         let ctx = reactor.ctx();
         let _ = ctx.spawn(async move {
             for attempt in 0..attempts {
-                let Ok(sock) = open_tcp_socket(addr.is_ipv6()) else {
+                let Ok(sock) = open_tcp_socket(addr.version()) else {
                     let _ = write_stderr_all(b"socket failed\n");
                     return;
                 };

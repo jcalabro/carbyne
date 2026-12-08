@@ -25,8 +25,10 @@ pub mod resolver;
 pub mod server;
 
 pub use cache::{CachedOutcome, DnsCache, DnsCacheHit, DnsCacheKey, MAX_CACHED_IPS};
+#[cfg(target_os = "linux")]
+pub use resolver::OsSocketFactory;
 pub use resolver::{
     ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsSocketFactory, DnsStats, DnsStatsSnapshot,
-    MAX_CNAME_DEPTH, MAX_TCP_DNS_RESPONSE_BYTES, OsSocketFactory, PreopenedTcpPool, ResolverConfig,
+    MAX_CNAME_DEPTH, MAX_TCP_DNS_RESPONSE_BYTES, PreopenedTcpPool, ResolverConfig,
 };
 pub use server::{StaticDnsZone, StaticZoneRdata};

@@ -636,6 +636,8 @@ const AUX_CANCEL_QUEUED: u8 = 1 << 2;
 const AUX_OPENS_HANDLE: u8 = 1 << 3;
 const AUX_DIRECT_SLOT: u8 = 1 << 4;
 const AUX_IS_ACCEPT: u8 = 1 << 5;
+const AUX_IS_STATX: u8 = 1 << 6;
+const AUX_IS_RECV_FROM: u8 = 1 << 7;
 const MS_NONE_U32: u32 = u32::MAX;
 
 #[repr(C)]
@@ -697,6 +699,14 @@ impl HotSlot {
                     if allocate_direct_slot {
                         aux |= AUX_DIRECT_SLOT;
                     }
+                }
+                OpDescriptor::Statx { .. } => {
+                    aux |= AUX_IS_STATX;
+                }
+                OpDescriptor::RecvFrom {
+                    with_peer: true, ..
+                } => {
+                    aux |= AUX_IS_RECV_FROM;
                 }
                 _ => {}
             }
@@ -1757,6 +1767,47 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     #[inline]
     pub const fn inflight_or_zombie_count(&self) -> u32 {
         self.submitted_count.saturating_add(self.zombie_count)
+    }
+
+    /// Commits kernel DMA read initialization length for a real OS `io_uring` CQE before reaping it.
+    ///
+    /// # Safety
+    ///
+    /// `cqe` must originate from the real kernel `io_uring` completion queue for this table,
+    /// guaranteeing that the kernel wrote the reported read bytes into the slot's DMA buffer.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub unsafe fn commit_kernel_cqe_dma(&mut self, cqe: Completion) {
+        let Ok(raw_n) = cqe.result else {
+            return;
+        };
+        let Some(key) = cqe.slot_key() else {
+            return;
+        };
+        let Some(slot) = self.slots.get(key) else {
+            return;
+        };
+        if (slot.state_flags & STATE_MASK) != STATE_SUBMITTED {
+            return;
+        }
+        let dma_tag = slot.dma_tag;
+        if dma_tag != DMA_TAG_READ_BUF && dma_tag != DMA_TAG_READ_SLICE {
+            return;
+        }
+        let aux = slot.aux_flags;
+        let bytes = if (aux & AUX_IS_STATX) != 0 {
+            crate::STATX_PATH_OFFSET
+        } else if (aux & AUX_IS_RECV_FROM) != 0 {
+            (rcore_net::SockAddrStorage::SIZE as usize).saturating_add(raw_n as usize)
+        } else {
+            raw_n as usize
+        };
+        let _ = self.with_driver_dma(key, |_, mut dma| {
+            // SAFETY: Caller guarantees `cqe` came from the OS kernel which initialized `bytes`.
+            unsafe {
+                dma.commit_kernel_read(bytes);
+            }
+        });
     }
 
     /// Processes a single [`Completion`] from the kernel or simulator, returning any external

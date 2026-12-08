@@ -1394,6 +1394,21 @@ impl fmt::Debug for LinuxUring<'_> {
     }
 }
 
+impl LinuxUring<'_> {
+    /// Commits kernel DMA read lengths and reaps a batch of CQEs produced by this ring into `exec`.
+    #[inline]
+    #[allow(unsafe_code, clippy::unused_self)]
+    pub(crate) fn reap_into_executor(
+        &self,
+        exec: &mut crate::ShardExecutor<'_>,
+        cqes: &[Completion],
+    ) -> usize {
+        // SAFETY: `cqes` were reaped directly from this `LinuxUring` kernel CQ, so kernel DMA
+        // initialized all reported read lengths prior to posting these CQEs.
+        unsafe { exec.reap_kernel_completions(cqes) }
+    }
+}
+
 impl Drop for LinuxUring<'_> {
     fn drop(&mut self) {
         self.shutdown_ring();
@@ -2334,7 +2349,19 @@ impl<'a> LinuxUring<'a> {
                 let Some(sc) = self.sidecars.get_mut(slot_idx) else {
                     return self.fail_bad_handle(key);
                 };
-                sc.open_how = if direct_io { how.with_direct() } else { how };
+                let resolved_how = if direct_io {
+                    let Ok(h) = how.with_direct() else {
+                        return self.push_synthetic_cqe(Completion::for_key(
+                            key,
+                            Err(Errno::EINVAL),
+                            CompletionFlags::NONE,
+                        ));
+                    };
+                    h
+                } else {
+                    how
+                };
+                sc.open_how = resolved_how;
                 sqe.opcode = IORING_OP_OPENAT2;
                 sqe.fd = dfd.as_raw();
                 sqe.addr = dma_ptr.addr() as u64;
@@ -2351,7 +2378,7 @@ impl<'a> LinuxUring<'a> {
                     // Linux `io_openat2_prep` rejects `O_CLOEXEC` when installing into the ring's
                     // fixed file table (`file_slot != 0`), because direct descriptors are scoped
                     // to the `O_CLOEXEC` ring fd and never enter the POSIX fd table.
-                    sc.open_how.flags &= !rcore_path::OpenFlags::CLOEXEC.bits();
+                    sc.open_how = sc.open_how.for_fixed_file();
                     let Some(fidx) = self.claim_direct_file_index(slot_idx) else {
                         return self.push_synthetic_cqe(Completion::for_key(
                             key,

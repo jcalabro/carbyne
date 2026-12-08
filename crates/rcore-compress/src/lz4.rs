@@ -116,7 +116,8 @@ pub fn compress_block_in(
         return Ok(0);
     }
 
-    let table = arena.alloc_zeroed::<u32>(HASH_SIZE)?;
+    let mut sc = arena.checkpoint();
+    let table = sc.alloc_zeroed::<u32>(HASH_SIZE)?;
     let n = src.len();
     let mut anchor = 0usize;
 
@@ -378,10 +379,11 @@ pub fn compress_frame_in(
         .map_err(|_| CompressError::OutputTooSmall)?;
     out.put_u8(hc).map_err(|_| CompressError::OutputTooSmall)?;
 
-    // Allocate reusable block scratch workspace from `arena`.
+    // Allocate reusable block scratch workspace from a checkpointed scope so `arena` is never leaked.
+    let mut sc = arena.checkpoint();
     let block_max = opts.block_max_size.bytes();
     let max_comp = block_max + block_max / 255 + 16;
-    let comp_mem = arena.alloc_uninit::<u8>(max_comp)?;
+    let comp_mem = sc.alloc_uninit::<u8>(max_comp)?;
 
     let mut pos = 0usize;
     while pos < src.len() {

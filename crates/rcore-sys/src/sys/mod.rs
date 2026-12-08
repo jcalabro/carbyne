@@ -136,6 +136,7 @@ impl Errno {
     pub const EHOSTUNREACH: Self = Self(113);
     pub const EALREADY: Self = Self(115 - 1);
     pub const EINPROGRESS: Self = Self(115);
+    pub const ESTALE: Self = Self(116);
     pub const ECANCELED: Self = Self(125);
 
     #[must_use]
@@ -154,3 +155,5 @@ impl core::fmt::Display for Errno {
         write!(f, "Errno({})", self.0)
     }
 }
+
+impl core::error::Error for Errno {}

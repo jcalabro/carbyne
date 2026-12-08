@@ -548,7 +548,7 @@ fn bench_uring_live(
     let Ok((listener, bound_addr)) = rcore_io::bind_tcp_listener(loop_any, 16, false) else {
         return;
     };
-    let Ok(cli_raw) = rcore_io::open_tcp_socket(false) else {
+    let Ok(cli_raw) = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4) else {
         return;
     };
     let Ok(cli_conn) = arena2.alloc_val(cli_raw) else {
@@ -1185,8 +1185,8 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                 let lcap = rcore_io::TcpListenerCap::from_raw(RawIoHandle::OsFd(
                     rcore_sys::Fd::from_raw(raw_lfd),
                 ));
-                let cli_w = rcore_io::open_tcp_socket(false)?;
-                let cli_h = rcore_io::open_tcp_socket(false)?;
+                let cli_w = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4)?;
+                let cli_h = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4)?;
 
                 // Acceptor on Shard 0:
                 let _ = rt.spawn(async move {

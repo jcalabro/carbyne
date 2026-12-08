@@ -1906,7 +1906,7 @@ fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
         // Spawn real kernel TCP loopback client exercising both HTTP/1.1 keep-alive and HTTP/2 reuse.
         let _ = shard.spawn(async move {
             let mut ok = false;
-            if let Ok(c1) = open_tcp_socket(false)
+            if let Ok(c1) = open_tcp_socket(rcore_net::IpVersion::V4)
                 && ctx.connect(&c1, bound, None).await.is_ok()
             {
                 let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
@@ -1936,7 +1936,7 @@ fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
 
                 if ok1
                     && ok2
-                    && let Ok(c2) = open_tcp_socket(false)
+                    && let Ok(c2) = open_tcp_socket(rcore_net::IpVersion::V4)
                     && ctx.connect(&c2, bound, None).await.is_ok()
                 {
                     body.clear();
@@ -2941,7 +2941,9 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             let _ = ctx1.close_raw(tcp_done.into_raw(), None).await;
 
             // Attempt `h2c` prior-knowledge preface over TLS ALPN `http/1.1` -> MUST be rejected (400)!
-            let Ok(h2c_sock2) = rcore_dns::DnsSocketFactory::open_tcp(tcp_pool, false) else {
+            let Ok(h2c_sock2) =
+                rcore_dns::DnsSocketFactory::open_tcp(tcp_pool, rcore_net::IpVersion::V4)
+            else {
                 return;
             };
             if ctx1
@@ -3761,7 +3763,10 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
         q: core::cell::RefCell<rcore_collections::InlineVec<rcore_io::TcpConn, N>>,
     }
     impl<const N: usize> rcore_dns::DnsSocketFactory for PreTcp<N> {
-        fn open_tcp(&self, _ipv6: bool) -> Result<rcore_io::TcpConn, rcore_sys::Errno> {
+        fn open_tcp(
+            &self,
+            _version: rcore_net::IpVersion,
+        ) -> Result<rcore_io::TcpConn, rcore_sys::Errno> {
             self.q.borrow_mut().pop().ok_or(rcore_sys::Errno::EMFILE)
         }
     }

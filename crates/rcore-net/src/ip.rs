@@ -677,6 +677,38 @@ impl From<u128> for Ipv6Addr {
 }
 
 /// Either an IPv4 or IPv6 address.
+/// Internet Protocol address family (`V4` vs `V6`).
+///
+/// Preferred over bare `ipv6: bool` flags across socket creation, DNS, HTTP, and simulator APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpVersion {
+    V4,
+    V6,
+}
+
+impl IpVersion {
+    #[must_use]
+    #[inline]
+    pub const fn is_v4(self) -> bool {
+        matches!(self, Self::V4)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_v6(self) -> bool {
+        matches!(self, Self::V6)
+    }
+}
+
+impl fmt::Display for IpVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4 => f.write_str("IPv4"),
+            Self::V6 => f.write_str("IPv6"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IpAddr {
     V4(Ipv4Addr),
@@ -686,6 +718,15 @@ pub enum IpAddr {
 impl IpAddr {
     /// Maximum formatted ASCII length (IPv6 max).
     pub const MAX_STR_LEN: usize = Ipv6Addr::MAX_STR_LEN;
+
+    #[must_use]
+    #[inline]
+    pub const fn version(self) -> IpVersion {
+        match self {
+            Self::V4(_) => IpVersion::V4,
+            Self::V6(_) => IpVersion::V6,
+        }
+    }
 
     #[must_use]
     #[inline]

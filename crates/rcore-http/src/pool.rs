@@ -604,7 +604,7 @@ impl<'a> ConnPool<'a> {
     {
         let dst_addr = SocketAddr::new(ip, origin.port);
         let tcp = socket_factory
-            .open_tcp(dst_addr.is_ipv6())
+            .open_tcp(dst_addr.version())
             .map_err(ClientError::Io)?;
         let dial_dl = Deadline::after(ctx.now(), self.cfg.dial_timeout);
         if let Err(err) = ctx.connect(&tcp, dst_addr, dial_dl).await {

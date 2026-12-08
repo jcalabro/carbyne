@@ -199,8 +199,8 @@ impl<'a, T> RingBuf<'a, T> {
     /// `count <= self.remaining()` and the next `count` spare slots must be initialized.
     #[inline]
     #[allow(unsafe_code)]
-    pub const unsafe fn advance_tail(&mut self, count: usize) {
-        debug_assert!(count <= self.remaining());
+    pub unsafe fn advance_tail(&mut self, count: usize) {
+        rcore_sys::invariant!(count <= self.remaining());
         self.tail = self.tail.wrapping_add(count);
     }
 

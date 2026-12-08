@@ -110,8 +110,8 @@ impl<'a, T> FixedVec<'a, T> {
     /// `new_len` must be `<= self.capacity()`, and every element in `0..new_len` must be initialized.
     #[inline]
     #[allow(unsafe_code)]
-    pub const unsafe fn set_len(&mut self, new_len: usize) {
-        debug_assert!(new_len <= self.buf.len());
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        rcore_sys::invariant!(new_len <= self.buf.len());
         self.len = new_len;
     }
 

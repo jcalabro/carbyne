@@ -51,8 +51,6 @@ use super::smp::SimSmp;
 use super::storage::SimStorageConfig;
 use super::swarm::{SingleSeedRun, SwarmFailure};
 
-const ERRNO_ESTALE: Errno = Errno::from_raw(116);
-
 /// Magic header `"RCORECKP"` (`0x5243_4F52_4543_4B50`) for atomic checkpoints.
 pub use rcore_storage::CKPT_MAGIC;
 /// Initial hash-chain anchor seed for WAL sector 0 (`LSN 1`).
@@ -1387,7 +1385,7 @@ impl<'a> ShardWalEngine<'a> {
         deadline: Option<Deadline>,
     ) -> (Result<(WalRecord, u64), Errno>, IoBuf<'b>) {
         if term < self.current_term {
-            return (Err(ERRNO_ESTALE), buf);
+            return (Err(Errno::ESTALE), buf);
         }
         if !apply_immediately
             && self.log.last_lsn().saturating_sub(self.state.applied_lsn())
@@ -1463,7 +1461,7 @@ impl<'a> ShardWalEngine<'a> {
         deadline: Option<Deadline>,
     ) -> (Result<u64, Errno>, IoBuf<'b>) {
         if rec.term < self.current_term {
-            return (Err(ERRNO_ESTALE), buf);
+            return (Err(Errno::ESTALE), buf);
         }
         self.current_term = rec.term;
         if rec.lsn <= self.state.applied_lsn() {
@@ -1570,7 +1568,7 @@ impl<'a> ShardWalEngine<'a> {
     /// Commits and applies all durably prepared WAL entries up to `commit_lsn` in `term`.
     pub fn commit_up_to(&mut self, term: u64, commit_lsn: u64) -> Result<u64, Errno> {
         if term < self.current_term {
-            return Err(ERRNO_ESTALE);
+            return Err(Errno::ESTALE);
         }
         self.advance_term(term);
         let target = commit_lsn.min(self.log.last_lsn());
@@ -1832,7 +1830,7 @@ impl<'a> ShardWalEngine<'a> {
 
     /// Gracefully closes both `log` and `dir` on the completion ring.
     pub async fn close(self, ctx: ShardCtx<'_>) {
-        self.log.close(ctx).await;
+        let _ = self.log.close(ctx).await;
         let _ = ctx.close_raw(self.dir.into_raw(), None).await;
     }
 }
@@ -3817,7 +3815,7 @@ async fn execute_local_shard_op<'a>(
                         b2.clear();
                         (RpcStatus::Ok, served, rec.lsn, b2)
                     }
-                    Err(e) if e == ERRNO_ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                    Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
                     Err(_) => (RpcStatus::InternalError, served, 0, b2),
                 }
             } else {
@@ -3849,7 +3847,7 @@ async fn execute_local_shard_op<'a>(
                         b2.clear();
                         (RpcStatus::Ok, served, lsn, b2)
                     }
-                    Err(e) if e == ERRNO_ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                    Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
                     Err(_) => (RpcStatus::InternalError, served, 0, b2),
                 }
             }
@@ -3885,7 +3883,7 @@ async fn execute_local_shard_op<'a>(
                     b2.clear();
                     return match c_res {
                         Ok(_) => (RpcStatus::Created, served, prep_lsn, b2),
-                        Err(e) if e == ERRNO_ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                        Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
                         Err(_) => (RpcStatus::InternalError, served, 0, b2),
                     };
                 }
@@ -3935,7 +3933,7 @@ async fn execute_local_shard_op<'a>(
                     b2.clear();
                     (st_code, served, rec.lsn, b2)
                 }
-                Err(e) if e == ERRNO_ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
                 Err(_) => (RpcStatus::InternalError, served, 0, b2),
             }
         }
@@ -3963,7 +3961,7 @@ async fn execute_local_shard_op<'a>(
             b2.clear();
             match c_res {
                 Ok(applied) => (RpcStatus::Ok, served, applied, b2),
-                Err(e) if e == ERRNO_ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
                 Err(_) => (RpcStatus::InternalError, served, 0, b2),
             }
         }

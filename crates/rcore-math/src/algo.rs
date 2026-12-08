@@ -757,26 +757,38 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TopoError {
     /// Arena lacked space for temporary in-degree/queue buffers.
-    Alloc,
+    Alloc(AllocError),
     /// `offsets` length did not match `node_count + 1` or contained invalid CSR offsets/targets.
     InvalidGraph,
+    /// Caller output slice has fewer than `node_count` slots.
+    OutputTooSmall,
     /// Directed graph contains at least one cycle.
     Cycle,
 }
 
 impl From<AllocError> for TopoError {
     #[inline]
-    fn from(_: AllocError) -> Self {
-        Self::Alloc
+    fn from(err: AllocError) -> Self {
+        Self::Alloc(err)
     }
 }
 
 impl fmt::Display for TopoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Alloc => f.write_str("arena exhausted during topological sort"),
+            Self::Alloc(e) => write!(f, "arena exhausted during topological sort: {e}"),
             Self::InvalidGraph => f.write_str("invalid CSR graph offsets or edge target"),
+            Self::OutputTooSmall => f.write_str("output slice too small for topological sort"),
             Self::Cycle => f.write_str("directed graph contains a cycle"),
+        }
+    }
+}
+
+impl core::error::Error for TopoError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            Self::InvalidGraph | Self::OutputTooSmall | Self::Cycle => None,
         }
     }
 }
@@ -808,9 +820,10 @@ pub fn topo_sort_in(
         return Err(TopoError::InvalidGraph);
     }
 
-    // Validate monotone CSR offsets and compute in-degrees.
-    let in_deg = arena.alloc_zeroed::<u32>(n)?;
-    let queue = arena.alloc_zeroed::<u32>(n)?;
+    // Validate monotone CSR offsets and compute in-degrees in a checkpointed scratch scope.
+    let mut sc = arena.checkpoint();
+    let in_deg = sc.alloc_zeroed::<u32>(n)?;
+    let queue = sc.alloc_zeroed::<u32>(n)?;
 
     let mut prev = 0u32;
     for &off in offsets {

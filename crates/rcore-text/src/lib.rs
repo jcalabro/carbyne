@@ -51,3 +51,15 @@ pub use units::{
     IntParseError, format_byte_size, format_duration_ns, parse_hex_u64_ascii, parse_i64_ascii,
     parse_u64_ascii,
 };
+
+/// Ergonomic extension trait for carving compiled text structures from [`rcore_alloc::Arena`].
+pub trait ArenaTextExt<'a> {
+    fn compile_regex(&mut self, pattern: &str) -> Result<Regex<'a>, RegexError>;
+}
+
+impl<'a> ArenaTextExt<'a> for rcore_alloc::Arena<'a> {
+    #[inline]
+    fn compile_regex(&mut self, pattern: &str) -> Result<Regex<'a>, RegexError> {
+        Regex::compile_in(self, pattern)
+    }
+}

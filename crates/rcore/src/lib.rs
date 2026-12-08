@@ -1,4 +1,5 @@
 #![no_std]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(
@@ -87,20 +88,28 @@ pub use rcore_sys::{StackArgs, SyntheticAux, SyntheticStackFrame, mem};
 pub mod prelude {
     #[cfg(feature = "bytes")]
     pub use rcore_bytes::ArenaBytesExt;
+    #[cfg(feature = "cli")]
+    pub use rcore_cli::ArenaCliExt;
     #[cfg(feature = "collections")]
     pub use rcore_collections::ArenaCollectionsExt;
     #[cfg(feature = "dns")]
     pub use rcore_dns::ArenaDnsExt;
+    #[cfg(feature = "hash")]
+    pub use rcore_hash::ArenaHashExt;
     #[cfg(feature = "http")]
     pub use rcore_http::ArenaHttpExt;
     #[cfg(feature = "io")]
     pub use rcore_io::ArenaIoExt;
     #[cfg(feature = "net")]
     pub use rcore_net::ArenaNetExt;
+    #[cfg(feature = "ops")]
+    pub use rcore_ops::ArenaOpsExt;
     #[cfg(feature = "path")]
     pub use rcore_path::ArenaPathExt;
     #[cfg(feature = "runtime")]
     pub use rcore_runtime::ArenaRuntimeExt;
+    #[cfg(feature = "text")]
+    pub use rcore_text::ArenaTextExt;
     #[cfg(feature = "time")]
     pub use rcore_time::ArenaTimeExt;
     #[cfg(feature = "tls")]

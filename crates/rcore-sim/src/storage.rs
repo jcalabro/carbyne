@@ -8,7 +8,7 @@ use rcore_sys::Errno;
 
 use super::fault::{FaultController, FaultKind, fnv_mix_bytes, fnv_mix_u64};
 
-pub const SECTOR_BYTES: usize = 512;
+pub use rcore_storage::SECTOR_BYTES;
 pub const MAX_SECTORS_PER_FILE: usize = 256; // 128 KiB per virtual file (configurable pool total)
 pub const MAX_DENTRIES_PER_DIR: usize = 32;
 pub const MAX_NAME_BYTES: usize = 60;
@@ -1242,11 +1242,11 @@ impl<'a> SimStorage<'a> {
             return Err(Errno::ENOTDIR);
         }
         let path = extract_c_path(dma_in, 0, path_len)?;
-        let flags = OpenFlags::from_bits(how.flags);
+        let flags = OpenFlags::from_bits(how.flags());
         if !flags.access_mode_valid() {
             return Err(Errno::EINVAL);
         }
-        let resolve = ResolveFlags::from_bits(how.resolve).unwrap_or(ResolveFlags::BENEATH);
+        let resolve = ResolveFlags::from_bits(how.resolve()).unwrap_or(ResolveFlags::BENEATH);
         let nofollow_leaf = flags.contains(OpenFlags::NOFOLLOW);
         let trailing_slash = path.last() == Some(&b'/');
 
@@ -1291,7 +1291,7 @@ impl<'a> SimStorage<'a> {
                 ino.kind = InodeKind::Regular;
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    ino.mode = (how.mode as u32) & 0o7777;
+                    ino.mode = (how.mode() as u32) & 0o7777;
                 }
                 ino.parent_inode = parent_ino;
                 ino.durable_nlink = 0; // Unsynced until parent DirFd is fsynced (`M1`)!

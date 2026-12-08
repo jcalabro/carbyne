@@ -52,7 +52,10 @@ impl core::error::Error for AeadError {}
 ///
 /// Refuses to wrap after `2^64` messages (`Err(AeadError::NonceExhausted)`), eliminating accidental
 /// nonce reuse with [`crate::aes_gcm::Aes256Gcm`] and [`ChaCha20Poly1305`].
-#[derive(Debug, Clone)]
+///
+/// Intentionally does NOT implement `Clone` or `Copy`: cloning a nonce counter duplicates its
+/// state and causes catastrophic AEAD nonce reuse.
+#[derive(Debug)]
 pub struct CounterNonce96 {
     prefix: [u8; 4],
     counter: u64,

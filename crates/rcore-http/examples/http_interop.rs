@@ -374,7 +374,7 @@ fn run_ws(
         let mut rng = os_rng();
         let dl = Some(ctx.deadline_in(Duration::from_secs_saturating(5)));
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        let Ok(tcp) = open_tcp_socket(false) else {
+        let Ok(tcp) = open_tcp_socket(rcore_net::IpVersion::V4) else {
             return;
         };
         if ctx.connect(&tcp, peer, dl).await.is_err() {

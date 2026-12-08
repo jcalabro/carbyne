@@ -1263,8 +1263,8 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                 let _ = sig_mask.insert(Signal::SIGUSR1);
                 let (sig_cap, _prev_sigmask) = SignalCap::open_masked(sig_mask)?;
 
-                let cli_wire_sock = rcore_io::open_tcp_socket(false)?;
-                let cli_http_sock = rcore_io::open_tcp_socket(false)?;
+                let cli_wire_sock = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4)?;
+                let cli_http_sock = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4)?;
 
                 let _ = ctx.spawn_in_group(grp_rpc, async move {
                     loop {

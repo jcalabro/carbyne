@@ -88,8 +88,9 @@ impl<'a> Match<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Captures<'a> {
     text: &'a str,
-    slots: [Option<(usize, usize)>; MAX_CAPTURES],
-    group_count: usize,
+    slots: [(u32, u32); MAX_CAPTURES],
+    present: u16,
+    group_count: u8,
 }
 
 impl<'a> Captures<'a> {
@@ -97,7 +98,7 @@ impl<'a> Captures<'a> {
     #[must_use]
     #[inline]
     pub const fn len(&self) -> usize {
-        self.group_count
+        self.group_count as usize
     }
 
     #[must_use]
@@ -110,11 +111,14 @@ impl<'a> Captures<'a> {
     #[must_use]
     #[inline]
     pub fn get(&self, index: usize) -> Option<Match<'a>> {
-        let (start, end) = (*self.slots.get(index)?)?;
+        if index >= MAX_CAPTURES || (self.present & (1u16 << index)) == 0 {
+            return None;
+        }
+        let &(start, end) = self.slots.get(index)?;
         Some(Match {
             text: self.text,
-            start,
-            end,
+            start: start as usize,
+            end: end as usize,
         })
     }
 }
@@ -1757,7 +1761,8 @@ impl<'a> Regex<'a> {
         }
 
         let raw = best?;
-        let mut slots = [None; MAX_CAPTURES];
+        let mut slots = [(0u32, 0u32); MAX_CAPTURES];
+        let mut present = 0u16;
         for g in 0..(active_slots / 2) {
             let s = raw.get(g * 2).copied().unwrap_or(UNSET);
             let e = raw.get(g * 2 + 1).copied().unwrap_or(UNSET);
@@ -1767,13 +1772,16 @@ impl<'a> Regex<'a> {
                 && (e as usize) <= text.len()
                 && let Some(dst) = slots.get_mut(g)
             {
-                *dst = Some((s as usize, e as usize));
+                *dst = (s, e);
+                present |= 1u16 << g;
             }
         }
+        #[allow(clippy::cast_possible_truncation)]
         Some(Captures {
             text,
             slots,
-            group_count: self.group_count,
+            present,
+            group_count: self.group_count as u8,
         })
     }
 }

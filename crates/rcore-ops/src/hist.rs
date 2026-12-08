@@ -367,6 +367,20 @@ impl<'a> HdrHist<'a> {
     /// Returns the cumulative count of samples `<= upper_bound`.
     #[must_use]
     pub fn count_le(&self, upper_bound: u64) -> u64 {
+        let mut idx = 0usize;
+        let mut acc = 0u64;
+        self.advance_count_le(upper_bound, &mut idx, &mut acc)
+    }
+
+    /// Advances a monotonic `(cursor_idx, cursor_acc)` cursor through `self.counts` up to
+    /// `upper_bound`, returning the cumulative count of samples `<= upper_bound`.
+    #[must_use]
+    pub(crate) fn advance_count_le(
+        &self,
+        upper_bound: u64,
+        cursor_idx: &mut usize,
+        cursor_acc: &mut u64,
+    ) -> u64 {
         if self.total_count == 0 {
             return 0;
         }
@@ -374,14 +388,14 @@ impl<'a> HdrHist<'a> {
             return self.total_count;
         }
         let max_idx = self.index_for(upper_bound.min(self.max_value));
-        let mut acc = 0u64;
-        for (idx, &c) in self.counts.iter().enumerate() {
-            if idx > max_idx {
-                break;
+        let end = max_idx.saturating_add(1).min(self.counts.len());
+        if let Some(slice) = self.counts.get(*cursor_idx..end) {
+            for &c in slice {
+                *cursor_acc = cursor_acc.saturating_add(c);
             }
-            acc = acc.saturating_add(c);
+            *cursor_idx = end;
         }
-        acc
+        *cursor_acc
     }
 
     /// Iterates over all non-zero buckets as `(upper_bound_value, count)`.

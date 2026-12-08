@@ -353,12 +353,13 @@ impl fmt::Display for OpenHowError {
 /// Linux ABI-exact `struct open_how` (24 bytes) for `SYS_OPENAT2`.
 ///
 /// Safe constructors default `resolve` to [`ResolveFlags::BENEATH`] and include `O_CLOEXEC`.
+/// Fields are private so callers cannot bypass validation invariants.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpenHow {
-    pub flags: u64,
-    pub mode: u64,
-    pub resolve: u64,
+    flags: u64,
+    mode: u64,
+    resolve: u64,
 }
 
 impl OpenHow {
@@ -462,12 +463,48 @@ impl OpenHow {
         })
     }
 
-    /// Returns a copy with `O_DIRECT` added.
+    /// Returns the raw `open_how.flags` bitmask.
     #[must_use]
     #[inline]
-    pub const fn with_direct(self) -> Self {
-        Self {
+    pub const fn flags(self) -> u64 {
+        self.flags
+    }
+
+    /// Returns the raw `open_how.mode` bitmask.
+    #[must_use]
+    #[inline]
+    pub const fn mode(self) -> u64 {
+        self.mode
+    }
+
+    /// Returns the raw `open_how.resolve` bitmask.
+    #[must_use]
+    #[inline]
+    pub const fn resolve(self) -> u64 {
+        self.resolve
+    }
+
+    /// Returns a copy with `O_DIRECT` added, rejecting `O_PATH` descriptors where `O_DIRECT` is invalid.
+    #[inline]
+    pub const fn with_direct(self) -> Result<Self, OpenHowError> {
+        if (self.flags & OpenFlags::PATH.bits()) != 0 {
+            return Err(OpenHowError::InvalidFlags);
+        }
+        Ok(Self {
             flags: self.flags | OpenFlags::DIRECT.bits(),
+            mode: self.mode,
+            resolve: self.resolve,
+        })
+    }
+
+    /// Returns a copy with `O_CLOEXEC` cleared specifically for Linux `io_uring` fixed-file
+    /// (`IORING_OP_OPENAT2` with `file_index != 0`) installs, where the kernel rejects `O_CLOEXEC`
+    /// because direct descriptors never enter the POSIX fd table.
+    #[must_use]
+    #[inline]
+    pub const fn for_fixed_file(self) -> Self {
+        Self {
+            flags: self.flags & !OpenFlags::CLOEXEC.bits(),
             mode: self.mode,
             resolve: self.resolve,
         }

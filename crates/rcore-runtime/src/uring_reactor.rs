@@ -495,7 +495,7 @@ impl<'a> UringReactor<'a> {
                 if let Some(exec_slice) = got.get(..out_idx)
                     && !exec_slice.is_empty()
                 {
-                    let _ = self.executor.reap_completions(exec_slice);
+                    let _ = self.ring.reap_into_executor(&mut self.executor, exec_slice);
                 }
             }
             total_reaped = total_reaped.wrapping_add(n);

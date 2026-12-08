@@ -259,6 +259,15 @@ async fn has_valid_sector_after<'b>(
     }
 }
 
+/// Explicit sync durability level for [`RecordLog::sync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyncKind {
+    /// Full `fsync` (flushes file data and inode metadata).
+    Full,
+    /// `fdatasync` (flushes file data and required size metadata only).
+    DataOnly,
+}
+
 /// Crash-safe, sector-aligned, CRC32C-checksummed, hash-chained Write-Ahead Log.
 #[derive(Debug)]
 pub struct RecordLog {
@@ -267,7 +276,7 @@ pub struct RecordLog {
     next_offset: u64,
     last_lsn: u64,
     prev_hash: u64,
-    pub stats: WalStats,
+    stats: WalStats,
 }
 
 /// Ergonomic alias for [`RecordLog`].
@@ -296,7 +305,7 @@ impl RecordLog {
         }
 
         let rw_create = OpenHow::new(
-            OpenFlags::RDWR | OpenFlags::CREAT,
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::CLOEXEC,
             FileMode::PRIVATE_FILE,
             ResolveFlags::BENEATH,
         )
@@ -517,7 +526,7 @@ impl RecordLog {
         deadline: Option<Deadline>,
     ) -> (Result<Self, StorageError>, IoBuf<'b>) {
         let rw_trunc = OpenHow::new(
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC | OpenFlags::CLOEXEC,
             FileMode::PRIVATE_FILE,
             ResolveFlags::BENEATH,
         )
@@ -817,13 +826,21 @@ impl RecordLog {
         }
     }
 
-    /// Explicitly issues `fdatasync` (`data_only == true`) or full `fsync` (`data_only == false`).
+    /// Returns cumulative WAL operational statistics.
+    #[must_use]
+    #[inline]
+    pub const fn stats(&self) -> WalStats {
+        self.stats
+    }
+
+    /// Explicitly issues `fdatasync` ([`SyncKind::DataOnly`]) or full `fsync` ([`SyncKind::Full`]).
     pub async fn sync(
         &mut self,
         ctx: ShardCtx<'_>,
-        data_only: bool,
+        kind: SyncKind,
         deadline: Option<Deadline>,
     ) -> Result<(), StorageError> {
+        let data_only = matches!(kind, SyncKind::DataOnly);
         ctx.fsync(&self.file, data_only, deadline)
             .await
             .map_err(StorageError::Io)?;
@@ -832,7 +849,8 @@ impl RecordLog {
     }
 
     /// Truncates the WAL back to a prior sector-aligned offset (e.g. rolling back an uncommitted
-    /// consensus suffix from a superseded term) and syncs the truncation.
+    /// consensus suffix from a superseded term) and syncs the truncation with full `fsync` so
+    /// inode size metadata is durable.
     pub async fn truncate_to(
         &mut self,
         ctx: ShardCtx<'_>,
@@ -847,7 +865,7 @@ impl RecordLog {
         ctx.ftruncate(&self.file, new_offset, deadline)
             .await
             .map_err(StorageError::Io)?;
-        ctx.fsync(&self.file, true, deadline)
+        ctx.fsync(&self.file, false, deadline)
             .await
             .map_err(StorageError::Io)?;
         self.next_offset = new_offset;
@@ -948,6 +966,18 @@ impl RecordLog {
                 }
                 match decode_sector(&sec, self.identity, scan_off, expected_lsn, prev_hash) {
                     Ok(rec) => {
+                        if snap_lsn > 0
+                            && rec.header.lsn == snap_lsn
+                            && rec.record_hash != snap_hash
+                        {
+                            return (
+                                Err(StorageError::MidLogCorruption {
+                                    offset: scan_off,
+                                    expected_lsn: rec.header.lsn,
+                                }),
+                                buf,
+                            );
+                        }
                         prev_hash = rec.record_hash;
                         highest_term = highest_term.max(rec.header.term);
                         scanned_records += 1;
@@ -979,7 +1009,9 @@ impl RecordLog {
     }
 
     /// Gracefully closes the underlying [`FileCap`].
-    pub async fn close(self, ctx: ShardCtx<'_>) {
-        let _ = ctx.close_raw(self.file.into_raw(), None).await;
+    pub async fn close(self, ctx: ShardCtx<'_>) -> Result<(), StorageError> {
+        ctx.close_raw(self.file.into_raw(), None)
+            .await
+            .map_err(StorageError::Io)
     }
 }

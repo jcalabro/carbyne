@@ -122,8 +122,11 @@ pub fn run_m6_net_seed(
         .alloc_val(PreopenedTcpPool::<8>::new())
         .map_err(SwarmFailure::Alloc)?;
     for _ in 0..8 {
-        if let Ok(s) = sim.open_tcp_socket(2) {
+        if let Ok(s) = sim.open_tcp_socket_typed(2, rcore_net::IpVersion::V4) {
             let _ = tcp_pool.push(s);
+        }
+        if let Ok(s) = sim.open_tcp_socket_typed(2, rcore_net::IpVersion::V6) {
+            let _ = tcp_pool.push_v6(s);
         }
     }
 

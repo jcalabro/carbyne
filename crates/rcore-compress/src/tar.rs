@@ -7,7 +7,7 @@ use core::fmt;
 use core::mem::MaybeUninit;
 
 use rcore_bytes::ByteBuf;
-use rcore_path::{Component, PathSlice};
+use rcore_path::{Component, FileMode, PathSlice};
 
 const BLOCK_SIZE: usize = 512;
 
@@ -113,13 +113,15 @@ impl fmt::Display for TarError {
     }
 }
 
+impl core::error::Error for TarError {}
+
 /// Validated zero-copy tar entry yielded by [`TarReader::next_entry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TarEntry<'a> {
     pub path: PathSlice<'a>,
     pub link_name: Option<PathSlice<'a>>,
     pub entry_type: EntryType,
-    pub mode: u32,
+    pub mode: FileMode,
     pub uid: u64,
     pub gid: u64,
     pub size: u64,
@@ -463,7 +465,8 @@ impl<'a> TarReader<'a> {
                 return Err(TarError::Truncated);
             }
 
-            let mode = parse_tar_number(hdr.get(100..108).unwrap_or(&[]))? as u32;
+            let mode_raw = parse_tar_number(hdr.get(100..108).unwrap_or(&[]))? as u32;
+            let mode = FileMode::from_bits(mode_raw & 0o7777).ok_or(TarError::InvalidNumber)?;
             let uid = pax
                 .uid
                 .unwrap_or(parse_tar_number(hdr.get(108..116).unwrap_or(&[]))?);
@@ -625,7 +628,7 @@ impl<'a, 'b> TarWriter<'a, 'b> {
     pub fn append_file(
         &mut self,
         path: &str,
-        mode: u32,
+        mode: FileMode,
         mtime: u64,
         data: &[u8],
     ) -> Result<(), TarError> {
@@ -633,7 +636,7 @@ impl<'a, 'b> TarWriter<'a, 'b> {
     }
 
     /// Appends a directory entry.
-    pub fn append_dir(&mut self, path: &str, mode: u32, mtime: u64) -> Result<(), TarError> {
+    pub fn append_dir(&mut self, path: &str, mode: FileMode, mtime: u64) -> Result<(), TarError> {
         self.append_entry(path, None, EntryType::Directory, mode, 0, 0, mtime, b"")
     }
 
@@ -644,7 +647,7 @@ impl<'a, 'b> TarWriter<'a, 'b> {
         path: &str,
         link_name: Option<&str>,
         entry_type: EntryType,
-        mode: u32,
+        mode: FileMode,
         uid: u64,
         gid: u64,
         mtime: u64,
@@ -703,7 +706,10 @@ impl<'a, 'b> TarWriter<'a, 'b> {
         if let (Some(d), Some(s)) = (hdr.get_mut(..name_copy), raw_path.get(..name_copy)) {
             d.copy_from_slice(s);
         }
-        write_octal(hdr.get_mut(100..108).unwrap_or(&mut []), u64::from(mode))?;
+        write_octal(
+            hdr.get_mut(100..108).unwrap_or(&mut []),
+            u64::from(mode.bits()),
+        )?;
         write_octal(hdr.get_mut(108..116).unwrap_or(&mut []), uid)?;
         write_octal(hdr.get_mut(116..124).unwrap_or(&mut []), gid)?;
         write_octal(hdr.get_mut(124..136).unwrap_or(&mut []), data.len() as u64)?;

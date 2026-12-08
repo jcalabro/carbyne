@@ -18,8 +18,6 @@ bench = false
 
 [dependencies]
 rcore-sys = { workspace = true }
-rcore-alloc = { workspace = true }
-rcore-bytes = { workspace = true }
 rcore-hash = { workspace = true }
 rcore-path = { workspace = true }
 rcore-time = { workspace = true }
@@ -27,6 +25,8 @@ rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }
 
 [dev-dependencies]
+rcore-alloc = { workspace = true }
+rcore-bytes = { workspace = true }
 rcore-rand = { workspace = true }
 
 [[test]]

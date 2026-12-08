@@ -330,6 +330,8 @@ pub enum ComparatorOp {
     Tilde,
     Caret,
     Wildcard,
+    /// Unconstrained `*` wildcard matching any version.
+    Any,
 }
 
 /// A single version constraint clause inside a [`VersionReq`].
@@ -352,7 +354,7 @@ impl Comparator {
         }
         if s == "*" {
             return Ok(Self {
-                op: ComparatorOp::Wildcard,
+                op: ComparatorOp::Any,
                 major: 0,
                 minor: None,
                 patch: None,
@@ -484,10 +486,8 @@ impl Comparator {
                 (Some(m), None) => (ver.major, ver.minor) <= (self.major, m),
                 (None, _) => ver.major <= self.major,
             },
+            ComparatorOp::Any => true,
             ComparatorOp::Wildcard => {
-                if self.major == 0 && self.minor.is_none() && self.patch.is_none() {
-                    return true;
-                }
                 if ver.major != self.major {
                     return false;
                 }

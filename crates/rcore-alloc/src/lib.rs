@@ -121,6 +121,26 @@ pub enum MapError {
     Sys(Errno),
 }
 
+impl core::fmt::Display for MapError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidSize => f.write_str("invalid memory map size"),
+            Self::InvalidPageSize => f.write_str("invalid memory map page size"),
+            Self::InvalidConfig => f.write_str("invalid memory map configuration"),
+            Self::Sys(e) => write!(f, "memory map syscall failed: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for MapError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Sys(e) => Some(e),
+            Self::InvalidSize | Self::InvalidPageSize | Self::InvalidConfig => None,
+        }
+    }
+}
+
 /// Errors returned when slicing or allocating from an `Arena` or `Pool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AllocError {
@@ -131,6 +151,18 @@ pub enum AllocError {
     /// Requested alignment exceeds the root `MemoryMap`'s guaranteed alignment.
     AlignmentExceedsBase,
 }
+
+impl core::fmt::Display for AllocError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OutOfMemory => f.write_str("out of arena/pool memory"),
+            Self::LayoutOverflow => f.write_str("allocation layout overflow"),
+            Self::AlignmentExceedsBase => f.write_str("requested alignment exceeds base alignment"),
+        }
+    }
+}
+
+impl core::error::Error for AllocError {}
 
 /// Zero-initializes every element of `dst` (`T: Zeroable`) and returns the initialized `&mut [T]`.
 #[inline]

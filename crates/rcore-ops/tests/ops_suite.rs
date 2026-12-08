@@ -7,8 +7,8 @@ use rcore_alloc::{Align, Arena, MemoryMap};
 use rcore_bytes::ByteBuf;
 use rcore_ops::{
     Backoff, BackoffConfig, CircuitBreaker, CircuitConfig, CircuitState, Counter, Ewma, Gauge,
-    Gcra, HdrHist, HistError, JitterMode, MetricsError, OpenMetricsWriter, RateLimitError,
-    TokenBucket,
+    Gcra, HdrHist, HistError, JitterMode, LimitRejection, MetricType, MetricsError,
+    OpenMetricsWriter, RateLimitError, TokenBucket,
 };
 use rcore_rand::{Rng, Seed};
 use rcore_sys::ProcessArgs;
@@ -137,7 +137,9 @@ fn test_metrics(arena: &mut Arena<'_>) -> i32 {
     let mut buf = ByteBuf::from_uninit_slice(buf_mem);
     {
         let mut w = OpenMetricsWriter::new(&mut buf);
-        if w.write_header("1bad_name", "counter", "nope") != Err(MetricsError::InvalidMetricName) {
+        if w.write_header("1bad_name", MetricType::Counter, "nope")
+            != Err(MetricsError::InvalidMetricName)
+        {
             return 7;
         }
         if w.write_counter("http_requests_total", &[("1bad", "v")], c)
@@ -145,8 +147,12 @@ fn test_metrics(arena: &mut Arena<'_>) -> i32 {
         {
             return 8;
         }
-        if w.write_header("http_requests_total", "counter", "Total \"HTTP\" requests")
-            .is_err()
+        if w.write_header(
+            "http_requests_total",
+            MetricType::Counter,
+            "Total \"HTTP\" requests",
+        )
+        .is_err()
             || w.write_counter(
                 "http_requests_total",
                 &[("method", "GET"), ("path", "/a\"b\\c")],
@@ -195,14 +201,18 @@ fn test_ratelimit_backoff_circuit() -> i32 {
         return 3;
     }
     // 4th at t0 must wait exactly 100ms
-    let Err(wait) = gcra.check_at(t0) else {
+    let Err(LimitRejection::RetryAfter(wait)) = gcra.check_at(t0) else {
         return 4;
     };
     if wait != ms(100) {
         return 5;
     }
+    // Cost exceeding burst must return ExceedsBurst (not a finite retry_after).
+    if gcra.check_n_at(t0, 4) != Err(LimitRejection::ExceedsBurst) {
+        return 55;
+    }
     // Advancing by 99ms still fails with 1ms; advancing by 100ms succeeds!
-    if gcra.check_at(t0.saturating_add(ms(99))) != Err(ms(1))
+    if gcra.check_at(t0.saturating_add(ms(99))) != Err(LimitRejection::RetryAfter(ms(1)))
         || gcra.check_at(t0.saturating_add(ms(100))).is_err()
     {
         return 6;
@@ -213,11 +223,18 @@ fn test_ratelimit_backoff_circuit() -> i32 {
         return 10;
     };
     if tb.available_at(t0) != 5
+        || tb.try_acquire_at(t0, 6) != Err(LimitRejection::ExceedsBurst)
         || tb.try_acquire_at(t0, 5).is_err()
-        || tb.try_acquire_at(t0, 1) != Err(ms(100))
+        || tb.try_acquire_at(t0, 1) != Err(LimitRejection::RetryAfter(ms(100)))
         || tb.try_acquire_at(t0.saturating_add(ms(250)), 2).is_err()
     {
         return 11;
+    }
+
+    // 2b. Ewma::new(NaN) clamps safely instead of poisoning state
+    let mut nan_ewma = Ewma::new(f64::NAN);
+    if !nan_ewma.update(10.0).is_finite() || !nan_ewma.update(20.0).is_finite() {
+        return 12;
     }
 
     // 3. Deterministic jittered Backoff

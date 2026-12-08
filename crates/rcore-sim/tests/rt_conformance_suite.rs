@@ -1780,7 +1780,7 @@ fn run_uring_conformance(
     };
     let mut clients: [Option<TcpConn>; 8] = [const { None }; 8];
     for slot in &mut clients {
-        let Ok(c) = rcore_io::open_tcp_socket(false) else {
+        let Ok(c) = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4) else {
             fail(126, b"open_tcp_socket failed");
         };
         *slot = Some(c);

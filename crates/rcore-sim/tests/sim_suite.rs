@@ -709,7 +709,10 @@ fn test_confinement_multishot_sendzc_and_cli() {
                 flags_ref.set(flags_ref.get() | 2);
             }
 
-            let direct_how = OpenHow::create_read_write(FileMode::PRIVATE_FILE).with_direct();
+            let Ok(direct_how) = OpenHow::create_read_write(FileMode::PRIVATE_FILE).with_direct()
+            else {
+                return;
+            };
             let (f_res, b4) = ctx0
                 .open_file_at(
                     &root0,
@@ -1422,7 +1425,8 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
     };
 
     // Simultaneous AF_INET (`Some(false)`) and AF_INET6 (`IPV6_V6ONLY`, `Some(true)`) listeners on port 8080!
-    let Ok((ln_v4, addr_v4)) = sim.bind_tcp_listener_typed(0, 8080, false) else {
+    let Ok((ln_v4, addr_v4)) = sim.bind_tcp_listener_typed(0, 8080, rcore_net::IpVersion::V4)
+    else {
         rcore_sys::exit(159);
     };
     let Ok((ln_v6, addr_v6)) = sim.bind_tcp_listener_v6(0, 8080) else {
@@ -1438,16 +1442,18 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
         162,
     );
 
-    let Ok((udp_v4, _)) = sim.bind_udp_socket_typed(1, 0, false) else {
+    let Ok((udp_v4, _)) = sim.bind_udp_socket_typed(1, 0, rcore_net::IpVersion::V4) else {
         rcore_sys::exit(163);
     };
-    let Ok((udp_srv_v4, udp_srv_addr4)) = sim.bind_udp_socket_typed(0, 5354, false) else {
+    let Ok((udp_srv_v4, udp_srv_addr4)) =
+        sim.bind_udp_socket_typed(0, 5354, rcore_net::IpVersion::V4)
+    else {
         rcore_sys::exit(164);
     };
-    let Ok(cli_v4_bad) = sim.open_tcp_socket_typed(1, false) else {
+    let Ok(cli_v4_bad) = sim.open_tcp_socket_typed(1, rcore_net::IpVersion::V4) else {
         rcore_sys::exit(165);
     };
-    let Ok(cli_v6_ok) = sim.open_tcp_socket_typed(1, true) else {
+    let Ok(cli_v6_ok) = sim.open_tcp_socket_typed(1, rcore_net::IpVersion::V6) else {
         rcore_sys::exit(166);
     };
     let done_mask = arena.alloc_val(Cell::new(0u32)).unwrap();

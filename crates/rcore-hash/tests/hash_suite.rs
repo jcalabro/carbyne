@@ -380,8 +380,10 @@ fn test_consistent_hashing(args: &ProcessArgs) -> Result<(), i32> {
     )?;
 
     let m_prime: usize = if cfg!(miri) { 17 } else { 251 };
+    let scratch_before = scratch.remaining();
     let table =
         MaglevTable::build_in(&mut arena, &mut scratch, &nodes, m_prime).map_err(|_| 411)?;
+    check(scratch.remaining() == scratch_before, 415)?;
     check(table.table_size() == m_prime, 412)?;
     let mut counts = [0u32; 5];
     for k in 0..(m_prime as u64) {
@@ -410,9 +412,9 @@ fn test_simd_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
     let bytes = arena.alloc_zeroed::<u8>(total).map_err(|_| 501)?;
     fill_xxh_sanity_buf(bytes);
 
-    // Place slice flush against trailing PROT_NONE guard page for every length 0..=300 and 1024..=1040.
+    // Place slice flush against trailing PROT_NONE guard page for every length 0..=300, 380..=520, and 1020..=1040.
     let cached = CpuFeatures::cached();
-    for len in (0..=300usize).chain(1020..=1040usize) {
+    for len in (0..=300usize).chain(380..=520usize).chain(1020..=1040usize) {
         let tail = &bytes[total - len..total];
         check(
             crc32c_with_features(0, tail, cached)

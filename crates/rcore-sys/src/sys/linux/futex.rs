@@ -2,6 +2,7 @@
 //! with zero-`libc` Miri weak-memory concurrency support under `#[cfg(miri)]`.
 
 use core::fmt;
+use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -43,31 +44,54 @@ const _: () = {
 };
 
 /// Linux 5.16+ `struct futex_waitv` (`24` bytes, 8-byte aligned) for batch multi-futex waiting.
+///
+/// Lifetime `'a` ties the entry to the borrowed [`FutexWord`], preventing dangling `uaddr`
+/// pointers from being passed to [`futex_waitv_nanos`].
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FutexWaitv {
-    pub val: u64,
-    pub uaddr: u64,
-    pub flags: u32,
-    pub reserved: u32,
+pub struct FutexWaitv<'a> {
+    val: u64,
+    uaddr: u64,
+    flags: u32,
+    reserved: u32,
+    _borrow: PhantomData<&'a FutexWord>,
 }
 
 const _: () = {
-    assert!(size_of::<FutexWaitv>() == 24);
-    assert!(align_of::<FutexWaitv>() == 8);
+    assert!(size_of::<FutexWaitv<'_>>() == 24);
+    assert!(align_of::<FutexWaitv<'_>>() == 8);
 };
 
-impl FutexWaitv {
+impl<'a> FutexWaitv<'a> {
     /// Constructs a process-private 32-bit `FutexWaitv` entry watching `word` for `expected`.
     #[must_use]
     #[inline]
-    pub fn private_u32(word: &FutexWord, expected: u32) -> Self {
+    pub fn private_u32(word: &'a FutexWord, expected: u32) -> Self {
         Self {
             val: u64::from(expected),
             uaddr: ptr::from_ref(&word.0).addr() as u64,
             flags: FUTEX_WAITV_U32_PRIVATE,
             reserved: 0,
+            _borrow: PhantomData,
         }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn expected(self) -> u64 {
+        self.val
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn uaddr(self) -> u64 {
+        self.uaddr
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn flags(self) -> u32 {
+        self.flags
     }
 }
 
@@ -284,7 +308,7 @@ fn raw_futex_wake(word: &AtomicU32, count: u32) -> Result<usize, Errno> {
 /// returning the slice index of the woken futex (or `Err(Errno::EAGAIN)` if any entry mismatched).
 #[allow(unsafe_code)]
 pub fn futex_waitv_nanos(
-    waiters: &[FutexWaitv],
+    waiters: &[FutexWaitv<'_>],
     timeout_nanos: Option<u64>,
 ) -> Result<usize, Errno> {
     if waiters.is_empty() || waiters.len() > FUTEX_WAITV_MAX {

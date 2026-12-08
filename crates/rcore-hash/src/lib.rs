@@ -45,3 +45,25 @@ pub use xxh3::{
 };
 pub use xxh32::{Xxh32, xxh32};
 pub use xxh64::{Xxh64, xxh64};
+
+/// Ergonomic extension trait for carving consistent-hashing structures from [`rcore_alloc::Arena`].
+pub trait ArenaHashExt<'a> {
+    fn carve_maglev_table(
+        &mut self,
+        scratch: &mut rcore_alloc::Arena<'_>,
+        backend_ids: &[u64],
+        table_size: usize,
+    ) -> Result<MaglevTable<'a>, MaglevError>;
+}
+
+impl<'a> ArenaHashExt<'a> for rcore_alloc::Arena<'a> {
+    #[inline]
+    fn carve_maglev_table(
+        &mut self,
+        scratch: &mut rcore_alloc::Arena<'_>,
+        backend_ids: &[u64],
+        table_size: usize,
+    ) -> Result<MaglevTable<'a>, MaglevError> {
+        MaglevTable::build_in(self, scratch, backend_ids, table_size)
+    }
+}

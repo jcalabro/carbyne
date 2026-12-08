@@ -611,9 +611,9 @@ fn test_openat2_kernel_abi() -> Result<(), i32> {
     let root_fd = rcore::sys::openat2_raw(
         DirFd::AT_FDCWD.as_raw(),
         root_path.as_cstr(),
-        root_how.flags,
-        root_how.mode,
-        root_how.resolve,
+        root_how.flags(),
+        root_how.mode(),
+        root_how.resolve(),
     )
     .map_err(|_| 84)?;
     let root_dir = DirFd::from_fd(root_fd);
@@ -623,9 +623,9 @@ fn test_openat2_kernel_abi() -> Result<(), i32> {
     let Ok(cur_fd) = rcore::sys::openat2_raw(
         root_dir.as_raw(),
         cur_path.as_cstr(),
-        beneath_how.flags,
-        beneath_how.mode,
-        beneath_how.resolve,
+        beneath_how.flags(),
+        beneath_how.mode(),
+        beneath_how.resolve(),
     ) else {
         let _ = rcore::sys::close_fd(root_fd);
         return Err(85);
@@ -637,9 +637,9 @@ fn test_openat2_kernel_abi() -> Result<(), i32> {
         let esc_res = rcore::sys::openat2_raw(
             root_dir.as_raw(),
             escape.as_cstr(),
-            beneath_how.flags,
-            beneath_how.mode,
-            beneath_how.resolve,
+            beneath_how.flags(),
+            beneath_how.mode(),
+            beneath_how.resolve(),
         );
         if esc_res != Err(Errno::EXDEV) {
             if let Ok(fd) = esc_res {

@@ -1,6 +1,48 @@
+use core::fmt;
+
 use rcore_math::libm::{exp as exp_f64, expm1 as expm1_f64, ln as ln_f64, ln1p as ln1p_f64};
 
-use super::Rng;
+use super::RngCore;
+
+#[inline]
+fn range_u64_core<R: RngCore + ?Sized>(rng: &mut R, upper: u64) -> Option<u64> {
+    if upper == 0 {
+        return None;
+    }
+    let mut m = u128::from(rng.next_u64()) * u128::from(upper);
+    #[allow(clippy::cast_possible_truncation)]
+    let mut l = m as u64;
+    if l < upper {
+        let t = upper.wrapping_neg() % upper;
+        while l < t {
+            m = u128::from(rng.next_u64()) * u128::from(upper);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                l = m as u64;
+            }
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some((m >> 64) as u64)
+}
+
+#[inline]
+fn range_inclusive_u64_core<R: RngCore + ?Sized>(rng: &mut R, lo: u64, hi: u64) -> Option<u64> {
+    if lo > hi {
+        return None;
+    }
+    let span = hi.wrapping_sub(lo);
+    if span == u64::MAX {
+        return Some(rng.next_u64());
+    }
+    Some(lo.wrapping_add(range_u64_core(rng, span + 1)?))
+}
+
+#[inline]
+fn range_usize_core<R: RngCore + ?Sized>(rng: &mut R, upper: usize) -> Option<usize> {
+    #[allow(clippy::cast_possible_truncation)]
+    range_u64_core(rng, upper as u64).map(|v| v as usize)
+}
 
 /// Error returned when constructing a [`Zipf`] distribution with invalid parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -10,6 +52,17 @@ pub enum ZipfError {
     /// Skew exponent was negative, NaN, or infinite.
     InvalidSkew,
 }
+
+impl fmt::Display for ZipfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroPopulation => f.write_str("Zipf population size must be non-zero"),
+            Self::InvalidSkew => f.write_str("Zipf skew must be finite and non-negative"),
+        }
+    }
+}
+
+impl core::error::Error for ZipfError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ZipfMode {
@@ -127,12 +180,12 @@ impl Zipf {
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    pub fn sample(&self, rng: &mut Rng) -> u64 {
+    pub fn sample<R: RngCore + ?Sized>(&self, rng: &mut R) -> u64 {
         if self.mode == ZipfMode::Trivial {
             if self.n == 1 {
                 return 0;
             }
-            return rng.range_u64(self.n).unwrap_or(0);
+            return range_u64_core(rng, self.n).unwrap_or(0);
         }
 
         loop {
@@ -173,7 +226,7 @@ impl Zipf {
 /// Selects an index `0..weights.len()` with probability proportional to `weights[i]`.
 /// Returns `None` if `weights` is empty or the sum of all weights is zero (or overflows `u64`).
 #[must_use]
-pub fn weighted_index(rng: &mut Rng, weights: &[u64]) -> Option<usize> {
+pub fn weighted_index<R: RngCore + ?Sized>(rng: &mut R, weights: &[u64]) -> Option<usize> {
     let mut total = 0u64;
     for &w in weights {
         total = total.checked_add(w)?;
@@ -182,7 +235,7 @@ pub fn weighted_index(rng: &mut Rng, weights: &[u64]) -> Option<usize> {
         return None;
     }
 
-    let mut pick = rng.range_u64(total)?;
+    let mut pick = range_u64_core(rng, total)?;
     for (idx, &w) in weights.iter().enumerate() {
         if pick < w {
             return Some(idx);
@@ -199,7 +252,7 @@ pub fn weighted_index(rng: &mut Rng, weights: &[u64]) -> Option<usize> {
 /// entries may be disabled (`0`) so each simulation seed explores a distinct behavioral regime.
 #[must_use]
 pub fn swarm_weights<const N: usize>(
-    rng: &mut Rng,
+    rng: &mut (impl RngCore + ?Sized),
     min_active: usize,
     max_weight: u64,
 ) -> [u64; N] {
@@ -212,8 +265,8 @@ pub fn swarm_weights<const N: usize>(
     let mut active = 0usize;
 
     for slot in &mut weights {
-        if rng.next_bool() {
-            *slot = rng.range_inclusive_u64(1, max_weight).unwrap_or(1);
+        if (rng.next_u64() >> 63) != 0 {
+            *slot = range_inclusive_u64_core(rng, 1, max_weight).unwrap_or(1);
             active += 1;
         }
     }
@@ -225,8 +278,8 @@ pub fn swarm_weights<const N: usize>(
         let mut zero_left = N - active;
         for slot in &mut weights {
             if *slot == 0 {
-                if rng.range_usize(zero_left).is_some_and(|r| r < need) {
-                    *slot = rng.range_inclusive_u64(1, max_weight).unwrap_or(1);
+                if range_usize_core(rng, zero_left).is_some_and(|r| r < need) {
+                    *slot = range_inclusive_u64_core(rng, 1, max_weight).unwrap_or(1);
                     need -= 1;
                     if need == 0 {
                         break;

@@ -681,3 +681,42 @@ pub fn parse_duration(bytes: &[u8]) -> Option<Duration> {
 pub fn parse_utf8(bytes: &[u8]) -> Option<&str> {
     core::str::from_utf8(bytes).ok()
 }
+
+/// Validates a CLI argument as a NUL-free [`rcore_path::PathSlice`].
+#[must_use]
+#[inline]
+pub fn parse_path(bytes: &[u8]) -> Option<rcore_path::PathSlice<'_>> {
+    rcore_path::PathSlice::from_bytes(bytes).ok()
+}
+
+/// Parses an IPv4 or IPv6 address literal from a CLI argument via [`rcore_net::IpAddr`].
+#[must_use]
+#[inline]
+pub fn parse_ip(bytes: &[u8]) -> Option<rcore_net::IpAddr> {
+    rcore_net::IpAddr::parse_bytes(bytes).ok()
+}
+
+/// Parses an `ip:port` or `[ipv6]:port` socket address literal via [`rcore_net::SocketAddr`].
+#[must_use]
+#[inline]
+pub fn parse_socket_addr(bytes: &[u8]) -> Option<rcore_net::SocketAddr> {
+    rcore_net::SocketAddr::parse_bytes(bytes).ok()
+}
+
+/// Ergonomic extension trait for carving CLI configuration structures from [`rcore_alloc::Arena`].
+pub trait ArenaCliExt<'a> {
+    fn carve_layered_config(
+        &mut self,
+        max_entries: usize,
+    ) -> Result<LayeredConfig<'a>, rcore_alloc::AllocError>;
+}
+
+impl<'a> ArenaCliExt<'a> for rcore_alloc::Arena<'a> {
+    #[inline]
+    fn carve_layered_config(
+        &mut self,
+        max_entries: usize,
+    ) -> Result<LayeredConfig<'a>, rcore_alloc::AllocError> {
+        LayeredConfig::new_in(self, max_entries)
+    }
+}

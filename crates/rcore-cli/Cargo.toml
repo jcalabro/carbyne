@@ -25,6 +25,8 @@ rcore-text = { workspace = true }
 rcore-time = { workspace = true }
 rcore-rand = { workspace = true }
 rcore-encoding = { workspace = true }
+rcore-net = { workspace = true }
+rcore-path = { workspace = true }
 
 [[test]]
 name = "cli_suite"

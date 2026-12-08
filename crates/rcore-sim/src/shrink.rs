@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use rcore_alloc::{Align, AllocError, Arena, Scratch};
+use rcore_alloc::{AllocError, Arena, Scratch};
 use rcore_rand::Seed;
 
 use super::fault::{FaultFilter, RecordedFault, SwarmProfile};
@@ -222,7 +222,6 @@ impl FaultShrinker {
             let filt = FaultFilter::new(&active_words, capped_total);
             test_run(&mut scope, seed, profile, Some(filt), &mut captured)?
         };
-        let _ = Align::PAGE_4K;
 
         let (eff_count, eff_len, src_slice) = if final_failed {
             (

@@ -276,25 +276,31 @@ const fn build_shift_byte_table(len: usize) -> [[u32; 256]; 4] {
 const SHIFT_4096_TBL: [[u32; 256]; 4] = build_shift_byte_table(4096);
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
+const SHIFT_128_TBL: [[u32; 256]; 4] = build_shift_byte_table(128);
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline]
-fn shift_4096(v: u32) -> u32 {
-    let t0 = SHIFT_4096_TBL[0]
-        .get((v & 0xFF) as usize)
-        .copied()
-        .unwrap_or(0);
-    let t1 = SHIFT_4096_TBL[1]
-        .get(((v >> 8) & 0xFF) as usize)
-        .copied()
-        .unwrap_or(0);
-    let t2 = SHIFT_4096_TBL[2]
+fn shift_with_table(tbl: &[[u32; 256]; 4], v: u32) -> u32 {
+    let t0 = tbl[0].get((v & 0xFF) as usize).copied().unwrap_or(0);
+    let t1 = tbl[1].get(((v >> 8) & 0xFF) as usize).copied().unwrap_or(0);
+    let t2 = tbl[2]
         .get(((v >> 16) & 0xFF) as usize)
         .copied()
         .unwrap_or(0);
-    let t3 = SHIFT_4096_TBL[3]
-        .get((v >> 24) as usize)
-        .copied()
-        .unwrap_or(0);
+    let t3 = tbl[3].get((v >> 24) as usize).copied().unwrap_or(0);
     t0 ^ t1 ^ t2 ^ t3
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[inline]
+fn shift_4096(v: u32) -> u32 {
+    shift_with_table(&SHIFT_4096_TBL, v)
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[inline]
+fn shift_128(v: u32) -> u32 {
+    shift_with_table(&SHIFT_128_TBL, v)
 }
 
 /// Hardware SSE4.2 CRC-32C kernel (3-way interleaved 4096-byte blocks + 8B/1B tail).
@@ -308,6 +314,8 @@ fn __rcore_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
 
     const LANE_BYTES: usize = 4096;
     const BLOCK_BYTES: usize = LANE_BYTES * 3;
+    const SMALL_LANE_BYTES: usize = 128;
+    const SMALL_BLOCK_BYTES: usize = SMALL_LANE_BYTES * 3;
 
     let mut crc = u64::from(!init);
     let (blocks, rem) = data.as_chunks::<BLOCK_BYTES>();
@@ -339,6 +347,36 @@ fn __rcore_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
         let combined01 = shift_4096(c0 as u32) ^ (c1 as u32);
         #[allow(clippy::cast_possible_truncation)]
         let merged = shift_4096(combined01) ^ (c2 as u32);
+        crc = u64::from(merged);
+    }
+
+    let (small_blocks, rem) = rem.as_chunks::<SMALL_BLOCK_BYTES>();
+    for block in small_blocks {
+        let [l0, l1, l2] = block.as_chunks::<SMALL_LANE_BYTES>().0 else {
+            continue;
+        };
+        let (Some(w0s), Some(w1s), Some(w2s)) = (
+            l0.as_chunks::<8>().0.as_array::<{ SMALL_LANE_BYTES / 8 }>(),
+            l1.as_chunks::<8>().0.as_array::<{ SMALL_LANE_BYTES / 8 }>(),
+            l2.as_chunks::<8>().0.as_array::<{ SMALL_LANE_BYTES / 8 }>(),
+        ) else {
+            continue;
+        };
+        let mut c0 = crc;
+        let mut c1 = 0u64;
+        let mut c2 = 0u64;
+
+        #[allow(clippy::indexing_slicing)]
+        for i in 0..(SMALL_LANE_BYTES / 8) {
+            c0 = _mm_crc32_u64(c0, u64::from_le_bytes(w0s[i]));
+            c1 = _mm_crc32_u64(c1, u64::from_le_bytes(w1s[i]));
+            c2 = _mm_crc32_u64(c2, u64::from_le_bytes(w2s[i]));
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        let combined01 = shift_128(c0 as u32) ^ (c1 as u32);
+        #[allow(clippy::cast_possible_truncation)]
+        let merged = shift_128(combined01) ^ (c2 as u32);
         crc = u64::from(merged);
     }
 

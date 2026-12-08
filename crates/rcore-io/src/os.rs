@@ -3,9 +3,9 @@
 use core::ffi::CStr;
 use core::mem::MaybeUninit;
 
-use rcore_net::SocketAddr;
 #[cfg(not(miri))]
 use rcore_net::{AF_INET, AF_INET6, SockAddrStorage};
+use rcore_net::{IpVersion, SocketAddr};
 #[cfg(not(miri))]
 use rcore_path::OpenFlags;
 use rcore_path::{DirFd, FileMode, OpenHow, PathBuf, ResolveFlags};
@@ -41,7 +41,13 @@ pub fn open_dir_sync(base_dir: DirFd, path: &[u8], resolve: ResolveFlags) -> Res
     with_stack_c_path(path, |c_path| {
         #[cfg(not(miri))]
         {
-            let fd = sys::openat2_raw(base_dir.as_raw(), c_path, how.flags, how.mode, how.resolve)?;
+            let fd = sys::openat2_raw(
+                base_dir.as_raw(),
+                c_path,
+                how.flags(),
+                how.mode(),
+                how.resolve(),
+            )?;
             Ok(DirCap::from_raw(RawIoHandle::OsFd(fd)))
         }
         #[cfg(miri)]
@@ -158,7 +164,7 @@ fn set_sockopt_i32(fd: Fd, level: usize, optname: usize, val: i32) -> Result<(),
 
 /// Creates a non-blocking, `O_CLOEXEC`, `TCP_NODELAY` stream socket ready for `ctx.connect(...)`.
 #[allow(clippy::cast_possible_truncation)]
-pub fn open_tcp_socket(ipv6: bool) -> Result<TcpConn, Errno> {
+pub fn open_tcp_socket(version: IpVersion) -> Result<TcpConn, Errno> {
     #[cfg(not(miri))]
     {
         const SOCK_STREAM: usize = 1;
@@ -167,16 +173,17 @@ pub fn open_tcp_socket(ipv6: bool) -> Result<TcpConn, Errno> {
         const IPPROTO_IPV6: usize = 41;
         const IPV6_V6ONLY: usize = 26;
 
-        let domain = if ipv6 {
-            usize::from(AF_INET6)
-        } else {
-            usize::from(AF_INET)
+        let domain = match version {
+            IpVersion::V6 => usize::from(AF_INET6),
+            IpVersion::V4 => usize::from(AF_INET),
         };
         let ty = SOCK_STREAM
             | (OpenFlags::NONBLOCK.bits() as usize)
             | (OpenFlags::CLOEXEC.bits() as usize);
         let fd = sys::socket_raw(domain, ty, 0)?;
-        if ipv6 && let Err(err) = set_sockopt_i32(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1) {
+        if version.is_v6()
+            && let Err(err) = set_sockopt_i32(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)
+        {
             let _ = sys::close_fd(fd);
             return Err(err);
         }
@@ -188,7 +195,7 @@ pub fn open_tcp_socket(ipv6: bool) -> Result<TcpConn, Errno> {
     }
     #[cfg(miri)]
     {
-        let _ = ipv6;
+        let _ = version;
         Err(Errno::ENOSYS)
     }
 }

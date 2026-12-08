@@ -83,3 +83,71 @@ impl From<Errno> for StorageError {
         Self::Io(err)
     }
 }
+
+impl core::fmt::Display for SectorVerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::ZeroTail => "unwritten zero tail sector",
+            Self::BadMagic => "invalid WAL sector magic",
+            Self::ChecksumMismatch => "WAL sector checksum or hash-chain mismatch",
+            Self::MisdirectedIdentity => "WAL sector identity mismatch",
+            Self::MisdirectedOffset => "WAL sector offset mismatch",
+            Self::BrokenHashChain => "WAL hash chain continuity broken",
+            Self::InvalidFields => "invalid WAL sector header fields",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for SectorVerifyError {}
+
+impl core::fmt::Display for CheckpointVerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::Truncated => "truncated checkpoint file",
+            Self::BadMagic => "invalid checkpoint magic",
+            Self::HeaderChecksumMismatch => "checkpoint header checksum mismatch",
+            Self::MisdirectedIdentity => "checkpoint identity mismatch",
+            Self::InvalidLayout => "invalid checkpoint layout",
+            Self::BodyChecksumMismatch => "checkpoint body checksum mismatch",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for CheckpointVerifyError {}
+
+impl core::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "storage I/O error: {e}"),
+            Self::Sector(e) => write!(f, "storage sector error: {e}"),
+            Self::MidLogCorruption {
+                offset,
+                expected_lsn,
+            } => write!(
+                f,
+                "mid-log corruption at offset {offset} (expected LSN {expected_lsn})"
+            ),
+            Self::Checkpoint(e) => write!(f, "storage checkpoint error: {e}"),
+            Self::BufferTooSmall => f.write_str("storage I/O buffer smaller than 512B sector"),
+            Self::PayloadTooLarge => f.write_str("WAL record payload exceeds 428B sector limit"),
+            Self::InvalidArgument => f.write_str("invalid storage argument or unaligned offset"),
+            Self::Callback(e) => write!(f, "storage recovery callback error: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for StorageError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(e) | Self::Callback(e) => Some(e),
+            Self::Sector(e) => Some(e),
+            Self::Checkpoint(e) => Some(e),
+            Self::MidLogCorruption { .. }
+            | Self::BufferTooSmall
+            | Self::PayloadTooLarge
+            | Self::InvalidArgument => None,
+        }
+    }
+}

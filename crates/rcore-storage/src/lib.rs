@@ -41,9 +41,9 @@ pub use error::{CheckpointVerifyError, SectorVerifyError, StorageError};
 pub use sector::{
     GENESIS_CHAIN_HASH, LOG_MAGIC, LogIdentity, MAX_SECTOR_PAYLOAD, RecordHeader, RecordRef,
     SECTOR_BYTES, SECTOR_HEADER_BYTES, SECTOR_TRAILER_BYTES, TAIL_SENTINEL_MASK, decode_sector,
-    encode_sector, is_valid_later_sector,
+    encode_sector, encode_sector_into_slice, encode_sector_with_into_slice, is_valid_later_sector,
 };
 pub use wal::{
-    AppendEntry, AppendedRecord, BatchAppendResult, RecordLog, SyncMode, Wal, WalRecoveryAnchor,
-    WalRecoveryReport, WalStats,
+    AppendEntry, AppendedRecord, BatchAppendResult, RecordLog, SyncKind, SyncMode, Wal,
+    WalRecoveryAnchor, WalRecoveryReport, WalStats,
 };

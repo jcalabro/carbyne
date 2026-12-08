@@ -623,8 +623,9 @@ pub fn zstd_decompress_in(
     if src.len() < 4 {
         return Err(CompressError::UnexpectedEof);
     }
-    // Carve reusable literals scratch bounded by `max_output_len` (`<= 128 KiB`) from `arena`.
-    let lit_buf = arena.alloc_zeroed::<u8>(MAX_BLOCK_SIZE.min(max_output_len).max(1))?;
+    // Carve reusable literals scratch bounded by `max_output_len` (`<= 128 KiB`) in a checkpointed scope.
+    let mut sc = arena.checkpoint();
+    let lit_buf = sc.alloc_zeroed::<u8>(MAX_BLOCK_SIZE.min(max_output_len).max(1))?;
     zstd_decompress_with_scratch(src, out, max_output_len, lit_buf)
 }
 
@@ -1440,14 +1441,15 @@ pub fn zstd_compress_in(
         return Ok(out.len() - start_len);
     }
 
-    // Allocate reusable workspace when compressing.
+    // Allocate reusable workspace in a checkpointed scope so `arena` is restored on return.
+    let mut sc = arena.checkpoint();
     let (mut hash_tbl_opt, mut seq_buf_opt, mut lit_scratch_opt, mut block_scratch_opt) =
         if level == Level::Store {
             (None, None, None, None)
         } else {
             (
-                Some(arena.alloc_zeroed::<u32>(H_SIZE)?),
-                Some(arena.alloc_copied(
+                Some(sc.alloc_zeroed::<u32>(H_SIZE)?),
+                Some(sc.alloc_copied(
                     MAX_BLOCK_SIZE / 4,
                     Seq {
                         lit_len: 0,
@@ -1455,8 +1457,8 @@ pub fn zstd_compress_in(
                         match_len: 0,
                     },
                 )?),
-                Some(arena.alloc_zeroed::<u8>(MAX_BLOCK_SIZE)?),
-                Some(arena.alloc_uninit::<u8>(MAX_BLOCK_SIZE + 1024)?),
+                Some(sc.alloc_zeroed::<u8>(MAX_BLOCK_SIZE)?),
+                Some(sc.alloc_uninit::<u8>(MAX_BLOCK_SIZE + 1024)?),
             )
         };
 

@@ -481,36 +481,10 @@ pub fn myers_diff_in<'a, T: Eq>(
 // Patience Diff (unique-common anchors + LIS + Myers fallback)
 // ---------------------------------------------------------------------------
 
-struct Fnv1a(u64);
-
-impl Fnv1a {
-    const fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Hasher for Fnv1a {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-}
-
 fn hash_item<T: Hash>(item: &T) -> u64 {
-    let mut h = Fnv1a::new();
+    let mut h = rcore_hash::Xxh3Hasher64::new();
     item.hash(&mut h);
-    let mut v = h.finish();
-    // Finalize avalanche mix
-    v ^= v >> 33;
-    v = v.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    v ^= v >> 33;
-    v
+    h.finish()
 }
 
 #[derive(Clone, Copy)]

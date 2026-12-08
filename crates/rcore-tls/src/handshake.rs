@@ -174,7 +174,7 @@ pub struct HandshakeInfo {
     pub named_group: NamedGroup,
     pub peer_sig_scheme: Option<SignatureScheme>,
     pub alpn: Option<InlineStr<MAX_ALPN_LEN>>,
-    pub sni: Option<InlineStr<253>>,
+    pub sni: Option<DnsName>,
     pub used_hello_retry: bool,
     pub peer_authenticated: bool,
     pub resumed: bool,
@@ -1792,7 +1792,7 @@ impl TlsConn {
         }
     }
 
-    fn reconstruct_sni(&self) -> Option<InlineStr<253>> {
+    fn reconstruct_sni(&self) -> Option<DnsName> {
         if self.sni_len == 0 {
             return None;
         }
@@ -1811,7 +1811,7 @@ impl TlsConn {
             let tail_s = core::str::from_utf8(tail_b).ok()?;
             s.try_push_str(tail_s).ok()?;
         }
-        Some(s)
+        DnsName::parse(s.as_str()).ok()
     }
 
     fn set_alpn_str(&mut self, proto: Option<&str>) {

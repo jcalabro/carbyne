@@ -6,8 +6,10 @@
 
 use core::fmt;
 
-use rcore_alloc::{AllocError, Arena};
+use rcore_alloc::{Align, AllocError, Arena};
 use rcore_sys::invariant;
+
+pub use rcore_math::TopoError;
 
 use crate::{BitSet, FixedVec, RingBuf};
 
@@ -27,21 +29,21 @@ impl From<AllocError> for CsrError {
     }
 }
 
-/// Error returned by [`CsrGraph::topological_sort`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TopoError {
-    /// Scratch allocation failed.
-    Alloc(AllocError),
-    /// Caller output slice has fewer than `num_nodes` slots.
-    OutputTooSmall,
-    /// Graph contains at least one directed cycle.
-    Cycle,
+impl fmt::Display for CsrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Alloc(e) => write!(f, "CSR graph allocation failed: {e}"),
+            Self::NodeOutOfBounds => f.write_str("CSR graph edge references node >= num_nodes"),
+        }
+    }
 }
 
-impl From<AllocError> for TopoError {
-    #[inline]
-    fn from(err: AllocError) -> Self {
-        Self::Alloc(err)
+impl core::error::Error for CsrError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            Self::NodeOutOfBounds => None,
+        }
     }
 }
 
@@ -82,6 +84,20 @@ impl<'a> CsrGraph<'a, ()> {
             }
         }
 
+        let mut sc = scratch.checkpoint();
+        let cursors = sc.alloc_zeroed::<u32>(n)?;
+
+        let offsets_bytes = offsets_len
+            .checked_mul(size_of::<u32>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        let targets_bytes = m
+            .checked_mul(size_of::<u32>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        arena.ensure_chunks_fit(&[
+            (offsets_bytes, Align::of::<u32>()),
+            (targets_bytes, Align::of::<u32>()),
+        ])?;
+
         let offsets = arena.alloc_zeroed::<u32>(offsets_len)?;
         for &(u, _) in edges {
             if let Some(slot) = offsets.get_mut(u as usize + 1) {
@@ -95,8 +111,6 @@ impl<'a> CsrGraph<'a, ()> {
         }
         invariant!(acc as usize == m);
 
-        let mut sc = scratch.checkpoint();
-        let cursors = sc.alloc_zeroed::<u32>(n)?;
         if let Some(src_prefix) = offsets.get(..n) {
             cursors.copy_from_slice(src_prefix);
         }
@@ -142,6 +156,27 @@ impl<'a, E: Copy> CsrGraph<'a, E> {
             }
         }
 
+        let mut sc = scratch.checkpoint();
+        let cursors = sc.alloc_zeroed::<u32>(n)?;
+
+        let offsets_bytes = offsets_len
+            .checked_mul(size_of::<u32>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        let targets_bytes = m
+            .checked_mul(size_of::<u32>())
+            .ok_or(AllocError::LayoutOverflow)?;
+        let weights_bytes = if edges.is_empty() {
+            0
+        } else {
+            m.checked_mul(size_of::<E>())
+                .ok_or(AllocError::LayoutOverflow)?
+        };
+        arena.ensure_chunks_fit(&[
+            (offsets_bytes, Align::of::<u32>()),
+            (targets_bytes, Align::of::<u32>()),
+            (weights_bytes, Align::of::<E>()),
+        ])?;
+
         let offsets = arena.alloc_zeroed::<u32>(offsets_len)?;
         for &(u, _, _) in edges {
             if let Some(slot) = offsets.get_mut(u as usize + 1) {
@@ -155,8 +190,6 @@ impl<'a, E: Copy> CsrGraph<'a, E> {
         }
         invariant!(acc as usize == m);
 
-        let mut sc = scratch.checkpoint();
-        let cursors = sc.alloc_zeroed::<u32>(n)?;
         if let Some(src_prefix) = offsets.get(..n) {
             cursors.copy_from_slice(src_prefix);
         }
@@ -373,53 +406,19 @@ impl<E> CsrGraph<'_, E> {
     /// Computes a deterministic Kahn topological ordering of all vertices into `out[..num_nodes]`.
     ///
     /// Returns `Ok(num_nodes)` if acyclic, or `Err(TopoError::Cycle)` if the graph contains a cycle.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn topological_sort(
         &self,
         scratch: &mut Arena<'_>,
         out: &mut [u32],
     ) -> Result<usize, TopoError> {
         let n = self.num_nodes();
-        if out.len() < n {
+        let Some(dst) = out.get_mut(..n) else {
             return Err(TopoError::OutputTooSmall);
-        }
+        };
         if n == 0 {
             return Ok(0);
         }
-        let mut sc = scratch.checkpoint();
-        let in_degree = sc.alloc_zeroed::<u32>(n)?;
-        for &v in self.targets {
-            if let Some(d) = in_degree.get_mut(v as usize) {
-                *d += 1;
-            }
-        }
-
-        let mut ready = RingBuf::<u32>::new_in(&mut sc, n)?;
-        for (i, &d) in in_degree.iter().enumerate() {
-            if d == 0 {
-                let _ = ready.try_push(i as u32);
-            }
-        }
-
-        let mut written = 0usize;
-        while let Some(u) = ready.pop() {
-            if let Some(slot) = out.get_mut(written) {
-                *slot = u;
-            }
-            written += 1;
-            for &v in self.neighbors(u) {
-                if let Some(d) = in_degree.get_mut(v as usize) {
-                    *d -= 1;
-                    if *d == 0 {
-                        let _ = ready.try_push(v);
-                    }
-                }
-            }
-        }
-
-        if written != n {
-            return Err(TopoError::Cycle);
-        }
-        Ok(written)
+        rcore_math::topo_sort_in(self.offsets, self.targets, dst, scratch)?;
+        Ok(n)
     }
 }

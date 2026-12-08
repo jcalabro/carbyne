@@ -63,7 +63,7 @@ pub fn rendezvous_hash(key: u64, bucket_ids: &[u64]) -> Option<usize> {
 }
 
 /// Errors returned when constructing a [`MaglevTable`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaglevError {
     /// `table_size` must be a prime `>= 3` and `<= u32::MAX`.
     NotPrime,
@@ -77,6 +77,25 @@ impl From<AllocError> for MaglevError {
     #[inline]
     fn from(err: AllocError) -> Self {
         Self::Alloc(err)
+    }
+}
+
+impl core::fmt::Display for MaglevError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotPrime => f.write_str("Maglev table size must be a prime in 3..=u32::MAX"),
+            Self::EmptyBackends => f.write_str("Maglev backends must be non-empty and <= u32::MAX"),
+            Self::Alloc(e) => write!(f, "Maglev allocation failed: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for MaglevError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            Self::NotPrime | Self::EmptyBackends => None,
+        }
     }
 }
 
@@ -114,21 +133,17 @@ impl<'a> MaglevTable<'a> {
         if backend_ids.is_empty() || backend_ids.len() > u32::MAX as usize {
             return Err(MaglevError::EmptyBackends);
         }
-        if table_size < 3 || !is_prime(table_size) {
+        if table_size < 3 || table_size > u32::MAX as usize || !is_prime(table_size) {
             return Err(MaglevError::NotPrime);
         }
 
         let m = table_size;
         let n = backend_ids.len();
 
-        let table = arena.alloc_zeroed::<u32>(m)?;
-        for slot in table.iter_mut() {
-            *slot = u32::MAX;
-        }
-
-        let offsets = scratch.alloc_zeroed::<u64>(n)?;
-        let skips = scratch.alloc_zeroed::<u64>(n)?;
-        let next = scratch.alloc_zeroed::<u64>(n)?;
+        let mut sc = scratch.checkpoint();
+        let skips = sc.alloc_zeroed::<u64>(n)?;
+        let next = sc.alloc_zeroed::<u64>(n)?;
+        let table = arena.alloc_copied::<u32>(m, u32::MAX)?;
         let m_u64 = m as u64;
 
         for (i, &bid) in backend_ids.iter().enumerate() {
@@ -136,9 +151,6 @@ impl<'a> MaglevTable<'a> {
             let h2 = mix64(bid ^ 0x9e37_79b9_7f4a_7c15);
             let off = h1 % m_u64;
             let skip = (h2 % (m_u64 - 1)) + 1;
-            if let Some(o) = offsets.get_mut(i) {
-                *o = off;
-            }
             if let Some(s) = skips.get_mut(i) {
                 *s = skip;
             }

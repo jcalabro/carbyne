@@ -554,13 +554,15 @@ fn test_path_and_capabilities() -> Result<(), i32> {
     check(ResolveFlags::from_bits(0x40).is_none(), 192)?;
 
     let ro = OpenHow::read_only();
-    check((ro.flags & OpenFlags::CLOEXEC.bits()) != 0, 193)?;
-    check(ro.resolve == ResolveFlags::BENEATH.bits(), 194)?;
-    check(ro.mode == 0, 195)?;
+    check((ro.flags() & OpenFlags::CLOEXEC.bits()) != 0, 193)?;
+    check(ro.resolve() == ResolveFlags::BENEATH.bits(), 194)?;
+    check(ro.mode() == 0, 195)?;
 
-    let cw = OpenHow::create_read_write(FileMode::PRIVATE_FILE).with_direct();
-    check((cw.flags & OpenFlags::DIRECT.bits()) != 0, 196)?;
-    check(cw.mode == 0o600, 197)?;
+    let cw = OpenHow::create_read_write(FileMode::PRIVATE_FILE)
+        .with_direct()
+        .map_err(|_| 196)?;
+    check((cw.flags() & OpenFlags::DIRECT.bits()) != 0, 196)?;
+    check(cw.mode() == 0o600, 197)?;
 
     check(
         OpenHow::new(OpenFlags::ACCMODE, FileMode::ZERO, ResolveFlags::BENEATH)

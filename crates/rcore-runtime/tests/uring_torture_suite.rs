@@ -719,7 +719,7 @@ fn run_full_tier_functional_pass(
             };
 
             // 2A. Single-shot `accept_direct` + `connect` + `send_some(zero_copy: true)` + `shutdown` + `EPIPE`.
-            let Ok(cli1) = rcore_io::open_tcp_socket(false) else {
+            let Ok(cli1) = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4) else {
                 fail(84, b"open_tcp_socket failed");
             };
             let Ok(h) = ctx.spawn(async move {}) else {
@@ -808,7 +808,7 @@ fn run_full_tier_functional_pass(
             let mut ms_accept = ctx.submit_multishot(Submission::accept(&listener, true));
             let mut clients = [const { None }; 4];
             for slot in &mut clients {
-                let Ok(c) = rcore_io::open_tcp_socket(false) else {
+                let Ok(c) = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4) else {
                     fail(98, b"open_tcp_socket multishot failed");
                 };
                 if ctx.connect(&c, bound_addr, None).await.is_err() {
@@ -1753,7 +1753,7 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
     let Ok((listener, addr)) = rcore_io::bind_tcp_listener(loop_any, 8, false) else {
         fail(186, b"bind pbuf_inc listener failed");
     };
-    let Ok(cli) = rcore_io::open_tcp_socket(false) else {
+    let Ok(cli) = rcore_io::open_tcp_socket(rcore_net::IpVersion::V4) else {
         fail(186, b"open_tcp_socket pbuf_inc failed");
     };
     let Ok(events) = arena.alloc_val([const { Cell::new((0u16, 0u32, false)) }; 4]) else {

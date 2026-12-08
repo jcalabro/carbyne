@@ -116,10 +116,12 @@ pub struct Ewma {
 
 impl Ewma {
     /// Creates an [`Ewma`] with fixed smoothing factor `alpha` clamped to `(0.0, 1.0]`.
+    ///
+    /// Non-finite (`NaN`, `±∞`) or non-positive values are clamped to `0.001`.
     #[must_use]
     #[inline]
     pub const fn new(alpha: f64) -> Self {
-        let clamped = if alpha <= 0.0 {
+        let clamped = if !alpha.is_finite() || alpha <= 0.0 {
             0.001
         } else if alpha > 1.0 {
             1.0
@@ -285,6 +287,30 @@ fn write_labels(
     Ok(())
 }
 
+/// Typed `OpenMetrics` 1.0 / Prometheus metric family type for `# TYPE` headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetricType {
+    Counter,
+    Gauge,
+    Histogram,
+    Summary,
+    Untyped,
+}
+
+impl MetricType {
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::Gauge => "gauge",
+            Self::Histogram => "histogram",
+            Self::Summary => "summary",
+            Self::Untyped => "untyped",
+        }
+    }
+}
+
 /// Zero-allocation `OpenMetrics` 1.0 / Prometheus text exposition writer into [`ByteBuf`].
 #[derive(Debug)]
 pub struct OpenMetricsWriter<'a, 'b> {
@@ -299,7 +325,12 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
     }
 
     /// Emits `# HELP <name> <help>\n# TYPE <name> <ty>\n`.
-    pub fn write_header(&mut self, name: &str, ty: &str, help: &str) -> Result<(), MetricsError> {
+    pub fn write_header(
+        &mut self,
+        name: &str,
+        ty: MetricType,
+        help: &str,
+    ) -> Result<(), MetricsError> {
         if !valid_metric_name(name) {
             return Err(MetricsError::InvalidMetricName);
         }
@@ -328,7 +359,7 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
             .map_err(|_| MetricsError::OutputTooSmall)?;
         let _ = self
             .out
-            .put_slice(ty.as_bytes())
+            .put_slice(ty.as_str().as_bytes())
             .map_err(|_| MetricsError::OutputTooSmall)?;
         self.out
             .put_u8(b'\n')
@@ -373,6 +404,10 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
     }
 
     /// Emits a full `OpenMetrics` histogram family (`_bucket`, `_sum`, `_count`) from an [`HdrHist`].
+    ///
+    /// When `bucket_bounds` is sorted non-decreasing (the standard `OpenMetrics` convention), cumulative
+    /// bucket counts are computed in a single linear `O(buckets + bounds)` sweep rather than rescanning
+    /// from bucket 0 for every bound.
     pub fn write_hdr_histogram(
         &mut self,
         name: &str,
@@ -381,9 +416,22 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
         hist: &HdrHist<'_>,
         bucket_bounds: &[u64],
     ) -> Result<(), MetricsError> {
-        self.write_header(name, "histogram", help)?;
+        self.write_header(name, MetricType::Histogram, help)?;
         let mut num_buf = [0u8; 24];
-        for &bound in bucket_bounds {
+        let mut cursor_idx = 0usize;
+        let mut cursor_acc = 0u64;
+        let mut prev_bound = 0u64;
+        let mut monotonic = true;
+        for (i, &bound) in bucket_bounds.iter().enumerate() {
+            if i > 0 && bound < prev_bound {
+                monotonic = false;
+            }
+            prev_bound = bound;
+            let count = if monotonic {
+                hist.advance_count_le(bound, &mut cursor_idx, &mut cursor_acc)
+            } else {
+                hist.count_le(bound)
+            };
             let le_str = fmt_u64_stack(bound, &mut num_buf);
             let _ = self
                 .out
@@ -394,8 +442,7 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
                 .put_slice(b"_bucket")
                 .map_err(|_| MetricsError::OutputTooSmall)?;
             write_labels(self.out, labels, Some(le_str))?;
-            writeln!(self.out, " {}", hist.count_le(bound))
-                .map_err(|_| MetricsError::OutputTooSmall)?;
+            writeln!(self.out, " {count}").map_err(|_| MetricsError::OutputTooSmall)?;
         }
         // +Inf bucket
         let _ = self

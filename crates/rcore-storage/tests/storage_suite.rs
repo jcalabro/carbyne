@@ -504,7 +504,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         if report.scanned_records != 13 || report.last_lsn != 13 || report.highest_term != 3 {
             fail(63, b"scrub report mismatch");
         }
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
 
         // Phase B: Inject a torn trailing 137-byte sub-sector at EOF -> verify clean tail truncation.
         let rw = OpenHow::new(OpenFlags::RDWR, FileMode::ZERO, ResolveFlags::BENEATH)
@@ -615,7 +615,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         if p_res.is_err() {
             fail(72, b"post-compaction append_batch failed");
         }
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
 
         // Phase D: Load verified multi-chunk checkpoint + recover compacted WAL, then inject mid-log
         // corruption at sector 0 (LSN 14) while sector 1 (LSN 15) is valid -> must reject!
@@ -675,7 +675,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         if post_replayed != 2 || rep.last_lsn != 15 || rep.highest_term != 4 {
             fail(78, b"post-compaction recovery report mismatch");
         }
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
 
         // Corrupt byte 100 of sector 0 (LSN 14) while sector 1 (LSN 15) remains valid.
         let (f_res, b11) = ctx

@@ -893,8 +893,11 @@ pub fn __probe_vdso_elf(image: &[u8]) -> Option<usize> {
 #[cfg(not(miri))]
 #[allow(unsafe_code, clippy::cast_possible_truncation)]
 pub fn mmap_shared_fd(len: usize, fd: Fd, offset: u64) -> Result<NonNull<u8>, Errno> {
-    if fd.as_raw() < 0 || len == 0 {
+    if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
+    }
+    if len == 0 {
+        return Err(Errno::EINVAL);
     }
     let prot = PROT_READ | PROT_WRITE;
     let flags = MAP_SHARED | MAP_POPULATE;

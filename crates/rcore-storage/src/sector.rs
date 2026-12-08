@@ -60,6 +60,25 @@ impl LogIdentity {
             file_tag,
         }
     }
+
+    /// Constructs a new [`LogIdentity`] using a typed [`rcore_sys::ShardId`].
+    #[must_use]
+    #[inline]
+    pub const fn for_shard(
+        cluster_id: u64,
+        node_id: u16,
+        shard: rcore_sys::ShardId,
+        file_tag: u32,
+    ) -> Self {
+        Self::new(cluster_id, node_id, shard.as_u16(), file_tag)
+    }
+
+    /// Returns the typed [`rcore_sys::ShardId`].
+    #[must_use]
+    #[inline]
+    pub const fn shard(self) -> rcore_sys::ShardId {
+        rcore_sys::ShardId::new(self.shard_id)
+    }
 }
 
 /// Decoded `64 B` header of a single `512 B` WAL sector.

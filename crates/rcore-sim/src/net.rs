@@ -590,14 +590,15 @@ impl<'a> SimNet<'a> {
         self.bind_tcp_listener_inner(node_id, port, Some(true))
     }
 
-    /// Binds an address-family-isolated listening TCP socket (`ipv6 == false` for `AF_INET`, `true` for `AF_INET6` `IPV6_V6ONLY`).
+    /// Binds an address-family-isolated listening TCP socket (`IpVersion::V4` for `AF_INET`,
+    /// `IpVersion::V6` for `AF_INET6` `IPV6_V6ONLY`).
     pub fn bind_tcp_listener_typed(
         &mut self,
         node_id: u16,
         port: u16,
-        ipv6: bool,
+        version: rcore_net::IpVersion,
     ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
-        self.bind_tcp_listener_inner(node_id, port, Some(ipv6))
+        self.bind_tcp_listener_inner(node_id, port, Some(version.is_v6()))
     }
 
     fn bind_tcp_listener_inner(
@@ -648,10 +649,14 @@ impl<'a> SimNet<'a> {
     }
 
     /// Creates an address-family-isolated client TCP stream socket (`AF_INET` or `AF_INET6` `IPV6_V6ONLY`).
-    pub fn open_tcp_socket_typed(&mut self, node_id: u16, ipv6: bool) -> Result<TcpConn, Errno> {
+    pub fn open_tcp_socket_typed(
+        &mut self,
+        node_id: u16,
+        version: rcore_net::IpVersion,
+    ) -> Result<TcpConn, Errno> {
         let (idx, generation) = self.alloc_socket(node_id, SockKind::TcpUnbound, 0)?;
         if let Some(s) = self.sockets.get_mut(idx as usize) {
-            s.ipv6_only = Some(ipv6);
+            s.ipv6_only = Some(version.is_v6());
         }
         let raw = RawIoHandle::unpack_virtual_u32(RawIoHandle::pack_virtual_u32(
             idx | NET_HANDLE_TAG,
@@ -678,14 +683,15 @@ impl<'a> SimNet<'a> {
         self.bind_udp_socket_inner(node_id, port, Some(true))
     }
 
-    /// Binds an address-family-isolated UDP socket (`ipv6 == false` for `AF_INET`, `true` for `AF_INET6` `IPV6_V6ONLY`).
+    /// Binds an address-family-isolated UDP socket (`IpVersion::V4` for `AF_INET`,
+    /// `IpVersion::V6` for `AF_INET6` `IPV6_V6ONLY`).
     pub fn bind_udp_socket_typed(
         &mut self,
         node_id: u16,
         port: u16,
-        ipv6: bool,
+        version: rcore_net::IpVersion,
     ) -> Result<(UdpSock, SocketAddr), Errno> {
-        self.bind_udp_socket_inner(node_id, port, Some(ipv6))
+        self.bind_udp_socket_inner(node_id, port, Some(version.is_v6()))
     }
 
     fn bind_udp_socket_inner(

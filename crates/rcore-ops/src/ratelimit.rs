@@ -20,6 +20,40 @@ impl fmt::Display for RateLimitError {
     }
 }
 
+impl core::error::Error for RateLimitError {}
+
+/// Reason a rate-limited request was rejected by [`Gcra`] or [`TokenBucket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LimitRejection {
+    /// Request is temporarily throttled; retry after the given duration.
+    RetryAfter(Duration),
+    /// Request `cost` exceeds the limiter's maximum burst capacity and can never succeed.
+    ExceedsBurst,
+}
+
+impl LimitRejection {
+    /// Returns the retry-after duration if the rejection is transient, or `None` if `ExceedsBurst`.
+    #[must_use]
+    #[inline]
+    pub const fn retry_after(self) -> Option<Duration> {
+        match self {
+            Self::RetryAfter(d) => Some(d),
+            Self::ExceedsBurst => None,
+        }
+    }
+}
+
+impl fmt::Display for LimitRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RetryAfter(d) => write!(f, "rate limited; retry after {}ns", d.as_nanos()),
+            Self::ExceedsBurst => f.write_str("request cost exceeds limiter burst capacity"),
+        }
+    }
+}
+
+impl core::error::Error for LimitRejection {}
+
 /// Deterministic Generic Cell Rate Algorithm (GCRA / virtual scheduling leaky bucket).
 ///
 /// Uses exact `u128` nanosecond arithmetic (zero float drift) and returns the exact
@@ -60,35 +94,41 @@ impl Gcra {
         Self::new(Duration::from_nanos(clamped), burst)
     }
 
-    /// Checks and consumes 1 unit at `now`. Returns `Err(retry_after)` if throttled.
+    /// Checks and consumes 1 unit at `now`. Returns `Err(LimitRejection::RetryAfter(wait))` if throttled.
     #[inline]
-    pub fn check_at(&mut self, now: Instant) -> Result<(), Duration> {
+    pub fn check_at(&mut self, now: Instant) -> Result<(), LimitRejection> {
         self.check_n_at(now, 1)
     }
 
-    /// Checks and consumes `cost` units at `now`. Returns `Err(retry_after)` if throttled.
+    /// Checks and consumes `cost` units at `now`.
+    ///
+    /// Returns `Err(LimitRejection::ExceedsBurst)` if `cost` exceeds the limiter's burst capacity,
+    /// or `Err(LimitRejection::RetryAfter(wait))` if temporarily throttled.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn check_n_at(&mut self, now: Instant, cost: u32) -> Result<(), Duration> {
+    pub fn check_n_at(&mut self, now: Instant, cost: u32) -> Result<(), LimitRejection> {
         if cost == 0 {
             return Ok(());
         }
         let now_ns = u128::from(now.as_nanos());
         let increment = self.emission_interval_ns.saturating_mul(u128::from(cost));
+        // Max allowed burst window is `burst * emission_interval` (i.e. `dvt + emission_interval`).
+        let max_budget = self
+            .burst_tolerance_ns
+            .saturating_add(self.emission_interval_ns);
+        if increment > max_budget {
+            return Err(LimitRejection::ExceedsBurst);
+        }
         let tat = if self.initialized {
             self.tat_ns.max(now_ns)
         } else {
             now_ns
         };
-        // Max allowed burst window is `burst * emission_interval` (i.e. `dvt + emission_interval`).
-        let max_budget = self
-            .burst_tolerance_ns
-            .saturating_add(self.emission_interval_ns);
         let new_tat = tat.saturating_add(increment);
         let allow_at = new_tat.saturating_sub(max_budget);
 
         if now_ns < allow_at {
             let wait = (allow_at - now_ns).min(u128::from(u64::MAX)) as u64;
-            return Err(Duration::from_nanos(wait));
+            return Err(LimitRejection::RetryAfter(Duration::from_nanos(wait)));
         }
 
         self.tat_ns = new_tat;
@@ -152,11 +192,17 @@ impl TokenBucket {
         (self.tokens_scaled / TOKEN_SCALE) as u64
     }
 
-    /// Attempts to acquire `cost` tokens at `now`. Returns `Err(wait_duration)` if insufficient.
+    /// Attempts to acquire `cost` tokens at `now`.
+    ///
+    /// Returns `Err(LimitRejection::ExceedsBurst)` if `cost > burst`, or
+    /// `Err(LimitRejection::RetryAfter(wait))` if insufficient tokens are currently available.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn try_acquire_at(&mut self, now: Instant, cost: u64) -> Result<(), Duration> {
+    pub fn try_acquire_at(&mut self, now: Instant, cost: u64) -> Result<(), LimitRejection> {
         if cost == 0 {
             return Ok(());
+        }
+        if cost > self.burst {
+            return Err(LimitRejection::ExceedsBurst);
         }
         self.refill(now);
         let need = u128::from(cost).saturating_mul(TOKEN_SCALE);
@@ -168,7 +214,7 @@ impl TokenBucket {
         let wait_ns = deficit
             .div_ceil(u128::from(self.rate_per_sec))
             .min(u128::from(u64::MAX)) as u64;
-        Err(Duration::from_nanos(wait_ns))
+        Err(LimitRejection::RetryAfter(Duration::from_nanos(wait_ns)))
     }
 
     #[inline]

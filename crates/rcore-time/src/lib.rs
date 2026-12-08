@@ -54,6 +54,10 @@ unsafe impl rcore_alloc::Zeroable for UnixTimestamp {}
 #[allow(unsafe_code)]
 unsafe impl rcore_alloc::NonZeroZeroable for TimerToken {}
 
+// SAFETY: `HlcTimestamp` is `#[repr(transparent)]` over `u64` (`0` = `HlcTimestamp::ZERO`).
+#[allow(unsafe_code)]
+unsafe impl rcore_alloc::Zeroable for HlcTimestamp {}
+
 /// Extension methods on [`rcore_alloc::Arena`] for carving timer wheels.
 pub trait ArenaTimeExt<'a> {
     fn carve_timer_wheel(

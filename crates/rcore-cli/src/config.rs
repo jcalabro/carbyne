@@ -386,6 +386,24 @@ impl<'a> LayeredConfig<'a> {
     pub fn get_semver(&self, key: &str) -> Option<Version> {
         self.get_str(key).and_then(|s| Version::parse(s).ok())
     }
+
+    #[must_use]
+    pub fn get_path(&self, key: &str) -> Option<rcore_path::PathSlice<'a>> {
+        self.get_str(key)
+            .and_then(|s| rcore_path::PathSlice::from_bytes(s.as_bytes()).ok())
+    }
+
+    #[must_use]
+    pub fn get_ip(&self, key: &str) -> Option<rcore_net::IpAddr> {
+        self.get_str(key)
+            .and_then(|s| rcore_net::IpAddr::parse_str(s).ok())
+    }
+
+    #[must_use]
+    pub fn get_socket_addr(&self, key: &str) -> Option<rcore_net::SocketAddr> {
+        self.get_str(key)
+            .and_then(|s| rcore_net::SocketAddr::parse_str(s).ok())
+    }
 }
 
 fn alloc_str_copy<'a>(arena: &mut Arena<'a>, bytes: &[u8]) -> Result<&'a str, ConfigError> {

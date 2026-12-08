@@ -166,6 +166,23 @@ fn test_semver() {
         !pre_req.matches(&Version::parse("1.2.4-alpha.1").unwrap()),
         "prerelease blocked on other m.m.p"
     );
+
+    // Regression: `0.*` must only match `0.x.y`, whereas `*` matches any major version.
+    let zero_wild = VersionReq::parse("0.*").unwrap();
+    invariant!(
+        zero_wild.matches(&Version::parse("0.1.0").unwrap()),
+        "0.* matches 0.1.0"
+    );
+    invariant!(
+        !zero_wild.matches(&Version::parse("1.0.0").unwrap()),
+        "0.* must not match 1.0.0"
+    );
+    let any_wild = VersionReq::parse("*").unwrap();
+    invariant!(
+        any_wild.matches(&Version::parse("0.1.0").unwrap())
+            && any_wild.matches(&Version::parse("99.0.0").unwrap()),
+        "* matches any major version"
+    );
 }
 
 fn test_ansi_and_render(args: &ProcessArgs) {
@@ -291,9 +308,29 @@ fn test_layered_config(args: &ProcessArgs) {
     // Layer 0: Defaults
     cfg.set_default("server.host", "127.0.0.1").unwrap();
     cfg.set_default("server.port", "8080").unwrap();
+    cfg.set_default("server.addr", "127.0.0.1:8080").unwrap();
+    cfg.set_default("server.data_dir", "var/lib/rcore").unwrap();
     cfg.set_default("server.timeout", "5s").unwrap();
     cfg.set_default("app.debug", "false").unwrap();
     cfg.set_default("app.version", "1.0.0").unwrap();
+
+    invariant!(
+        cfg.get_ip("server.host") == Some(rcore_net::IpAddr::V4(rcore_net::Ipv4Addr::LOCALHOST)),
+        "LayeredConfig::get_ip"
+    );
+    invariant!(
+        cfg.get_socket_addr("server.addr")
+            == Some(rcore_net::SocketAddr::new(
+                rcore_net::IpAddr::V4(rcore_net::Ipv4Addr::LOCALHOST),
+                8080
+            )),
+        "LayeredConfig::get_socket_addr"
+    );
+    invariant!(
+        cfg.get_path("server.data_dir")
+            .is_some_and(|p| p.as_bytes() == b"var/lib/rcore"),
+        "LayeredConfig::get_path"
+    );
 
     // Layer 1: TOML file overrides host & port
     let toml_doc = b"\

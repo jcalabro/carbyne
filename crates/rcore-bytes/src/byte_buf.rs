@@ -141,7 +141,7 @@ impl<'a> ByteBuf<'a> {
     /// `new_len` must be `<= self.capacity()`, and every byte in `0..new_len` must be initialized.
     #[inline]
     #[allow(unsafe_code)]
-    pub const unsafe fn set_len(&mut self, new_len: usize) {
+    pub unsafe fn set_len(&mut self, new_len: usize) {
         // SAFETY: Caller upholds `new_len <= self.capacity()` and initialized `0..new_len`.
         unsafe {
             self.inner.set_len(new_len);

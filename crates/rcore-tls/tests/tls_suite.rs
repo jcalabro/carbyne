@@ -755,7 +755,7 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
             Some("h2")
         );
         invariant_eq!(
-            si.sni.as_ref().map(rcore_bytes::InlineStr::as_str),
+            si.sni.as_ref().map(rcore_net::DnsName::as_str),
             Some("worker1.svc.rcore.internal")
         );
 
@@ -2170,7 +2170,7 @@ mod async_tests {
             false,
         )
         .expect("bind");
-        let cli_sock = open_tcp_socket(false).expect("cli sock");
+        let cli_sock = open_tcp_socket(rcore_net::IpVersion::V4).expect("cli sock");
 
         let (cli_tls, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("cli tls");
         let (srv_tls, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("srv tls");

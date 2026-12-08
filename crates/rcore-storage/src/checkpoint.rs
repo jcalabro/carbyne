@@ -300,7 +300,7 @@ impl CheckpointStore {
         let total = total_u64 as usize;
 
         let how = OpenHow::new(
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC | OpenFlags::CLOEXEC,
             FileMode::PRIVATE_FILE,
             ResolveFlags::BENEATH,
         )
@@ -418,7 +418,7 @@ impl CheckpointStore {
         deadline: Option<Deadline>,
     ) -> (Result<(), StorageError>, IoBuf<'b>) {
         let how = OpenHow::new(
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC | OpenFlags::CLOEXEC,
             FileMode::PRIVATE_FILE,
             ResolveFlags::BENEATH,
         )

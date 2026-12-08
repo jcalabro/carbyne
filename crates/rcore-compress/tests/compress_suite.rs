@@ -22,6 +22,7 @@ use rcore_compress::lz4::{
 use rcore_compress::tar::{EntryType, TarError, TarReader, TarWriter};
 use rcore_compress::zstd::{zstd_compress_in, zstd_decompress_in};
 use rcore_compress::{CompressError, Level};
+use rcore_path::FileMode;
 use rcore_sys::ProcessArgs;
 
 rcore_sys::entry!(main);
@@ -382,7 +383,7 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
     };
     if entry.entry_type != EntryType::Regular
         || entry.data != b"hello from python pax tar!\n"
-        || entry.mode != 0o644
+        || entry.mode != FileMode::STANDARD_FILE
         || entry.path.len() <= 100
     {
         return 11;
@@ -399,17 +400,30 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
     let long_path = "deep/nested/directory/with/a/very/long/path/segment_0123456789/segment_0123456789/segment_0123456789/payload.bin";
     {
         let mut w = TarWriter::new(&mut tbuf);
-        if w.append_dir("deep", 0o755, 1_700_000_000).is_err()
-            || w.append_file("hello.txt", 0o644, 1_700_000_001, b"rcore tar ok")
-                .is_err()
-            || w.append_file(long_path, 0o600, 1_700_000_002, b"pax body")
-                .is_err()
+        if w.append_dir("deep", FileMode::STANDARD_DIR, 1_700_000_000)
+            .is_err()
+            || w.append_file(
+                "hello.txt",
+                FileMode::STANDARD_FILE,
+                1_700_000_001,
+                b"rcore tar ok",
+            )
+            .is_err()
+            || w.append_file(
+                long_path,
+                FileMode::PRIVATE_FILE,
+                1_700_000_002,
+                b"pax body",
+            )
+            .is_err()
         {
             return 20;
         }
         // Traversal & absolute paths must be rejected on write!
-        if w.append_file("../escape.txt", 0o644, 0, b"x") != Err(TarError::UnsafePath)
-            || w.append_file("/etc/passwd", 0o644, 0, b"x") != Err(TarError::UnsafePath)
+        if w.append_file("../escape.txt", FileMode::STANDARD_FILE, 0, b"x")
+            != Err(TarError::UnsafePath)
+            || w.append_file("/etc/passwd", FileMode::STANDARD_FILE, 0, b"x")
+                != Err(TarError::UnsafePath)
         {
             return 21;
         }
@@ -509,11 +523,16 @@ fn emit_oracle(arena: &mut Arena<'_>) -> i32 {
     {
         let mut b = ByteBuf::from_uninit_slice(out_mem);
         let mut w = TarWriter::new(&mut b);
-        if w.append_file("dir/hello.txt", 0o644, 1_700_000_000, b"rcore tar oracle")
-            .is_err()
+        if w.append_file(
+            "dir/hello.txt",
+            FileMode::STANDARD_FILE,
+            1_700_000_000,
+            b"rcore tar oracle",
+        )
+        .is_err()
             || w.append_file(
                 "long/path/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/file.txt",
-                0o600,
+                FileMode::PRIVATE_FILE,
                 1_700_000_001,
                 b"pax oracle body",
             )

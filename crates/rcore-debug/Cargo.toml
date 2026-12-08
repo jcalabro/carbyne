@@ -21,7 +21,7 @@ rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
 rcore-bytes = { workspace = true }
 rcore-collections = { workspace = true }
-rcore-text = { workspace = true }
+rcore-hash = { workspace = true }
 rcore-encoding = { workspace = true }
 
 [[test]]

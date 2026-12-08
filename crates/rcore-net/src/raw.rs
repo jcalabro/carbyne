@@ -19,6 +19,18 @@ pub enum RawSockAddrError {
     LengthTooLarge,
 }
 
+impl core::fmt::Display for RawSockAddrError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnsupportedFamily(af) => write!(f, "unsupported socket address family {af}"),
+            Self::LengthTooSmall => f.write_str("sockaddr length too small for address family"),
+            Self::LengthTooLarge => f.write_str("sockaddr length exceeds SockAddrStorage"),
+        }
+    }
+}
+
+impl core::error::Error for RawSockAddrError {}
+
 /// Linux ABI-exact `struct sockaddr_in` (16 bytes, network byte order for port and IP).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

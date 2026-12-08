@@ -13,8 +13,8 @@ use rcore_collections::InlineVec;
 use rcore_io::{IoPool, StreamBuf, TcpConn, UdpSock};
 use rcore_net::{
     DEFAULT_EDNS_UDP_SIZE, DNS_HEADER_LEN, DnsClass, DnsMessage, DnsName, DnsOpcode, DnsRcode,
-    DnsRdata, DnsRecordType, DnsWireError, IpAddr, Ipv4Addr, Ipv6Addr, ResolvConfig, SocketAddr,
-    decode_dns_tcp_frame, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
+    DnsRdata, DnsRecordType, DnsWireError, IpAddr, IpVersion, Ipv4Addr, Ipv6Addr, ResolvConfig,
+    SocketAddr, decode_dns_tcp_frame, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
 };
 use rcore_ops::{Backoff, BackoffConfig, Counter, JitterMode};
 use rcore_rand::Rng;
@@ -114,32 +114,33 @@ impl DnsStats {
 /// Production Linux callers use [`OsSocketFactory`]; `rcore-sim` callers pass
 /// [`PreopenedTcpPool`] populated via `sim.open_tcp_socket(node_id)`.
 pub trait DnsSocketFactory {
-    fn open_tcp(&self, ipv6: bool) -> Result<TcpConn, Errno>;
+    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, Errno>;
 
     /// Opens an ephemeral non-blocking UDP socket when the primary `DnsIo::udp` socket's address
     /// family differs from a mixed-family nameserver and `DnsIo::udp_v6` was not pre-bound.
-    fn open_udp(&self, ipv6: bool) -> Result<UdpSock, Errno> {
-        let _ = ipv6;
+    fn open_udp(&self, version: IpVersion) -> Result<UdpSock, Errno> {
+        let _ = version;
         Err(Errno::EAFNOSUPPORT)
     }
 }
 
 /// Linux OS socket factory opening non-blocking `SOCK_CLOEXEC` sockets on demand.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsSocketFactory;
 
+#[cfg(target_os = "linux")]
 impl DnsSocketFactory for OsSocketFactory {
     #[inline]
-    fn open_tcp(&self, ipv6: bool) -> Result<TcpConn, Errno> {
-        rcore_io::open_tcp_socket(ipv6)
+    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, Errno> {
+        rcore_io::open_tcp_socket(version)
     }
 
     #[inline]
-    fn open_udp(&self, ipv6: bool) -> Result<UdpSock, Errno> {
-        let bind_addr = if ipv6 {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    fn open_udp(&self, version: IpVersion) -> Result<UdpSock, Errno> {
+        let bind_addr = match version {
+            IpVersion::V6 => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            IpVersion::V4 => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         };
         rcore_io::bind_udp_socket(bind_addr, false).map(|(sock, _)| sock)
     }
@@ -193,11 +194,11 @@ impl<const N: usize> PreopenedTcpPool<N> {
 }
 
 impl<const N: usize> DnsSocketFactory for PreopenedTcpPool<N> {
-    fn open_tcp(&self, ipv6: bool) -> Result<TcpConn, Errno> {
-        if ipv6 && let Some(s) = self.v6_sockets.borrow_mut().pop() {
-            return Ok(s);
+    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, Errno> {
+        match version {
+            IpVersion::V6 => self.v6_sockets.borrow_mut().pop().ok_or(Errno::EMFILE),
+            IpVersion::V4 => self.v4_sockets.borrow_mut().pop().ok_or(Errno::EMFILE),
         }
-        self.v4_sockets.borrow_mut().pop().ok_or(Errno::EMFILE)
     }
 }
 
@@ -866,7 +867,7 @@ impl<'a> DnsResolver<'a> {
             if matches!(e, Errno::EAFNOSUPPORT | Errno::EINVAL) {
                 let opened = io
                     .tcp_factory
-                    .open_udp(ns_addr.is_ipv6())
+                    .open_udp(ns_addr.version())
                     .map_err(DnsError::Io)?;
                 let (sres2, tx_ret2) = io
                     .ctx
@@ -967,7 +968,7 @@ impl<'a> DnsResolver<'a> {
         edns_udp_size: Option<u16>,
     ) -> Result<ParsedAnswer, DnsError> {
         let conn = tcp_factory
-            .open_tcp(ns_addr.is_ipv6())
+            .open_tcp(ns_addr.version())
             .map_err(DnsError::Io)?;
         let deadline = ctx.deadline_in(self.cfg.per_attempt_timeout);
 

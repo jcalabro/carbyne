@@ -190,7 +190,7 @@ async fn run_conformance_workload<'a>(
         .await;
     buf = b2;
     if a1.is_err() {
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
@@ -220,7 +220,7 @@ async fn run_conformance_workload<'a>(
         .await;
     buf = b3;
     if ab.is_err() {
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
@@ -253,7 +253,7 @@ async fn run_conformance_workload<'a>(
     .await;
     buf = b4;
     if comp.is_err() {
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
@@ -276,7 +276,7 @@ async fn run_conformance_workload<'a>(
         .await;
     buf = b5;
     let Ok(r5) = a5 else {
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     };
@@ -296,7 +296,7 @@ async fn run_conformance_workload<'a>(
         .await;
     buf = b6;
     if a6_old.is_err() {
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
@@ -305,7 +305,7 @@ async fn run_conformance_workload<'a>(
         .await
         .is_err()
     {
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
@@ -325,11 +325,11 @@ async fn run_conformance_workload<'a>(
         .await;
     buf = b7;
     if a6_new.is_err() {
-        wal.close(ctx).await;
+        let _ = wal.close(ctx).await;
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
-    wal.close(ctx).await;
+    let _ = wal.close(ctx).await;
 
     // 4. Reopen and verify recovery.
     let (ck_load, b8) =
@@ -359,7 +359,7 @@ async fn run_conformance_workload<'a>(
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     };
-    wal2.close(ctx).await;
+    let _ = wal2.close(ctx).await;
 
     // 5. Read raw on-disk bytes of `wal.log` and `ckpt.dat` to compare across backends.
     let rd = OpenHow::read_only();

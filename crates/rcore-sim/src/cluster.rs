@@ -588,12 +588,12 @@ impl<'a> SimEngine<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-        ipv6: bool,
+        version: rcore_net::IpVersion,
     ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
-        self.net.bind_tcp_listener_typed(node_id, port, ipv6)
+        self.net.bind_tcp_listener_typed(node_id, port, version)
     }
 
     pub fn open_tcp_socket(&mut self, node_id: u16) -> Result<TcpConn, Errno> {
@@ -603,11 +603,15 @@ impl<'a> SimEngine<'a> {
         self.net.open_tcp_socket(node_id)
     }
 
-    pub fn open_tcp_socket_typed(&mut self, node_id: u16, ipv6: bool) -> Result<TcpConn, Errno> {
+    pub fn open_tcp_socket_typed(
+        &mut self,
+        node_id: u16,
+        version: rcore_net::IpVersion,
+    ) -> Result<TcpConn, Errno> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
-        self.net.open_tcp_socket_typed(node_id, ipv6)
+        self.net.open_tcp_socket_typed(node_id, version)
     }
 
     pub fn bind_udp_socket(
@@ -636,12 +640,12 @@ impl<'a> SimEngine<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-        ipv6: bool,
+        version: rcore_net::IpVersion,
     ) -> Result<(UdpSock, SocketAddr), Errno> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
-        self.net.bind_udp_socket_typed(node_id, port, ipv6)
+        self.net.bind_udp_socket_typed(node_id, port, version)
     }
 
     /// Returns `(ShardCtx<'a>, &'a IoPool<'a>)` for an online `(node_id, shard_id)`.

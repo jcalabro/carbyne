@@ -49,8 +49,8 @@ use rcore_collections::{CapError, FullError, InlineVec, SlotKey, SlotMap};
 use rcore_io::{
     CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap, DmaResource, FileCap,
     FileStat, InFlightSlotState, InFlightTable, IoBuf, RawIoHandle, STATX_BASIC_STATS,
-    STATX_PATH_OFFSET, SendAllError, ShardId, ShutdownHow, StageError, StageErrorKind,
-    StagedOpView, Submission, TcpConn, TcpListenerCap, UdpSock, decode_statx_buffer,
+    SendAllError, ShardId, ShutdownHow, StageError, StageErrorKind, StagedOpView, Submission,
+    TcpConn, TcpListenerCap, UdpSock, decode_statx_buffer,
 };
 use rcore_net::SocketAddr;
 use rcore_path::{FileMode, OpenHow};
@@ -316,6 +316,7 @@ pub(crate) struct ShardState<'a> {
     driving: Cell<bool>,
     crashed: Cell<bool>,
     next_sync_id: Cell<u32>,
+    next_direct_gen: Cell<u32>,
     cpu_clock_fn: Option<fn() -> u64>,
     buggify_prob_ppm: Cell<u32>,
     buggify_hook: Cell<Option<&'a dyn BuggifyHook>>,
@@ -1981,17 +1982,14 @@ impl<'a> ShardCtx<'a> {
         let (res, dma) = self
             .submit_io(sub, DmaResource::ReadBuf(buf), deadline)
             .await;
-        let Some(mut out_buf) = dma.into_io_buf() else {
+        let Some(out_buf) = dma.into_io_buf() else {
             rcore_sys::exit(134);
         };
         match res {
             Ok(n) => {
-                let capped = (n as usize).min(out_buf.capacity());
-                #[allow(unsafe_code)]
-                // SAFETY: Kernel/simulator initialized `[0..capped]` prior to posting `Ok(n)` CQE.
-                unsafe {
-                    out_buf.set_init_len(capped);
-                }
+                // Initialized length was already committed by either the kernel reactor
+                // (`reap_kernel_completions`) or the simulator (`write_simulated_read`).
+                let capped = (n as usize).min(out_buf.len());
                 (Ok(capped), out_buf)
             }
             Err(err) => (Err(err), out_buf),
@@ -2299,9 +2297,11 @@ impl<'a> ShardCtx<'a> {
             let h = if is_virt {
                 RawIoHandle::unpack_virtual_u32(raw_val)
             } else {
+                let g = self.state.next_direct_gen.get();
+                self.state.next_direct_gen.set(g.wrapping_add(1).max(1));
                 RawIoHandle::DirectSlot {
                     slot: raw_val,
-                    generation: 1,
+                    generation: g,
                 }
             };
             direct_align.map_or_else(
@@ -2327,16 +2327,11 @@ impl<'a> ShardCtx<'a> {
         let (res, dma) = self
             .submit_io(sub, DmaResource::ReadBuf(scratch_buf), deadline)
             .await;
-        let Some(mut out_buf) = dma.into_io_buf() else {
+        let Some(out_buf) = dma.into_io_buf() else {
             rcore_sys::exit(134);
         };
         match res {
             Ok(_) => {
-                #[allow(unsafe_code)]
-                // SAFETY: Kernel/simulator wrote `struct statx` (`0..256`) prior to posting `Ok` CQE.
-                unsafe {
-                    out_buf.set_init_len(STATX_PATH_OFFSET.min(out_buf.capacity()));
-                }
                 let parsed = decode_statx_buffer(out_buf.as_slice()).ok_or(Errno::EIO);
                 (parsed, out_buf)
             }
@@ -2399,9 +2394,11 @@ impl<'a> ShardCtx<'a> {
         let h = if is_virt {
             RawIoHandle::unpack_virtual_u32(raw_val)
         } else {
+            let g = self.state.next_direct_gen.get();
+            self.state.next_direct_gen.set(g.wrapping_add(1).max(1));
             RawIoHandle::DirectSlot {
                 slot: raw_val,
-                generation: 1,
+                generation: g,
             }
         };
         Ok(TcpConn::from_raw(h))
@@ -2479,15 +2476,13 @@ impl<'a> ShardCtx<'a> {
             }
             (Ok(n), DmaResource::ReadSlice(slice_mut)) => {
                 let added = n as usize;
-                if added > tail_len {
-                    stream.restore_buf(slice_mut.into_inner());
-                    return Err(Errno::EIO);
+                stream.restore_buf(slice_mut.into_inner());
+                if added == 0 {
+                    Ok(0)
+                } else {
+                    // Driver did not commit initialized bytes into the `ReadSlice`.
+                    Err(Errno::EIO)
                 }
-                #[allow(unsafe_code)]
-                // SAFETY: Kernel DMA initialized `added <= tail_len` bytes starting at `slice_mut.offset()`.
-                let buf = unsafe { slice_mut.finish_read(added) };
-                stream.restore_buf(buf);
-                Ok(added)
             }
             (Err(e), dma) => {
                 if let Some(buf) = dma.into_io_buf() {
@@ -2766,17 +2761,9 @@ impl<'a> ShardCtx<'a> {
             out_buf.clear();
             return (Err(Errno::EIO), out_buf);
         };
-        if total > out_buf.capacity() {
+        if total > out_buf.capacity() || out_buf.len() < total {
             out_buf.clear();
             return (Err(Errno::EIO), out_buf);
-        }
-        if out_buf.len() < total {
-            #[allow(unsafe_code)]
-            // SAFETY: The kernel `IORING_OP_RECVMSG` DMA wrote `n` payload bytes starting at
-            // offset `prefix` after `[0..prefix]` was zero-initialized prior to submission.
-            unsafe {
-                out_buf.set_init_len(total);
-            }
         }
         let mut storage = rcore_net::SockAddrStorage::zeroed();
         if let Some(addr_bytes) = out_buf.as_slice().get(..prefix) {
@@ -2998,6 +2985,7 @@ impl<'a> ShardExecutor<'a> {
             driving: Cell::new(false),
             crashed: Cell::new(false),
             next_sync_id: Cell::new(1),
+            next_direct_gen: Cell::new(1),
             cpu_clock_fn: cfg.cpu_clock_fn,
             buggify_prob_ppm: Cell::new(0),
             buggify_hook: Cell::new(None),
@@ -3225,9 +3213,30 @@ impl<'a> ShardExecutor<'a> {
         total_expired
     }
 
-    /// **Stage 2:** Drains any external `Waker::wake()` bits and processes a batch of kernel/sim CQEs.
+    /// **Stage 2 (safe):** Drains external `Waker::wake()` bits and processes a batch of
+    /// already-initialized simulated CQEs (where the simulator populated read buffers via
+    /// `DriverDmaView::write_simulated_read` / `fill_simulated_read`).
     #[must_use]
     pub fn reap_completions(&mut self, cqes: &[Completion]) -> usize {
+        self.reap_completions_inner(cqes, false)
+    }
+
+    /// **Stage 2 (kernel DMA):** Commits kernel DMA read lengths for real OS `io_uring` CQEs and
+    /// reaps them into the executor.
+    ///
+    /// # Safety
+    ///
+    /// Every `Completion` in `cqes` must originate from the real OS kernel `io_uring` completion
+    /// queue for this executor's `InFlightTable`, guaranteeing that the kernel initialized the
+    /// reported read bytes in each op's DMA buffer prior to posting the CQE.
+    #[must_use]
+    #[allow(unsafe_code)]
+    pub unsafe fn reap_kernel_completions(&mut self, cqes: &[Completion]) -> usize {
+        self.reap_completions_inner(cqes, true)
+    }
+
+    #[allow(unsafe_code)]
+    fn reap_completions_inner(&mut self, cqes: &[Completion], commit_kernel_dma: bool) -> usize {
         let _ = self.drain_external_wakers();
         if cqes.is_empty() {
             return 0;
@@ -3244,6 +3253,13 @@ impl<'a> ShardExecutor<'a> {
             let mut ext_len = 0usize;
             self.state.with_io(|table| {
                 for &cqe in chunk {
+                    if commit_kernel_dma {
+                        // SAFETY: Only set by `unsafe fn reap_kernel_completions`, whose caller
+                        // guarantees `cqe` came from the real kernel `io_uring` CQ.
+                        unsafe {
+                            table.commit_kernel_cqe_dma(cqe);
+                        }
+                    }
                     let (disp, ext_w) = table.complete_cqe_deferred_waker(cqe);
                     total = total.wrapping_add(1);
                     match disp {

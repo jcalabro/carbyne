@@ -1031,9 +1031,10 @@ pub fn deflate_compress_in(
         Level::Best => (64usize, 258usize),
     };
 
-    let head = arena.alloc_zeroed::<u32>(HASH_SIZE)?;
-    let prev = arena.alloc_zeroed::<u32>(WIN_SIZE)?;
-    let tokens = arena.alloc_copied(BLOCK_MAX_TOKENS, Token::Lit(0))?;
+    let mut sc = arena.checkpoint();
+    let head = sc.alloc_zeroed::<u32>(HASH_SIZE)?;
+    let prev = sc.alloc_zeroed::<u32>(WIN_SIZE)?;
+    let tokens = sc.alloc_copied(BLOCK_MAX_TOKENS, Token::Lit(0))?;
 
     let fixed_ll_lens = &FIXED_LL_LENS;
     let fixed_ll_codes = &FIXED_LL_CODES;

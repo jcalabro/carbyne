@@ -84,6 +84,18 @@ impl<T> FullError<T> {
     }
 }
 
+impl<T> core::fmt::Display for FullError<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("fixed-capacity collection is full")
+    }
+}
+
+impl<T: core::fmt::Debug> core::error::Error for FullError<T> {}
+
+// SAFETY: `Sym` is `#[repr(transparent)]` over `NonZeroU32`, so `Option<Sym>::None` is `0`.
+#[allow(unsafe_code)]
+unsafe impl rcore_alloc::NonZeroZeroable for Sym {}
+
 /// Extension methods on [`rcore_alloc::Arena`] for carving fixed-capacity collections.
 pub trait ArenaCollectionsExt<'a> {
     fn carve_vec<T>(&mut self, capacity: usize)

@@ -346,6 +346,15 @@ impl SocketAddr {
 
     #[must_use]
     #[inline]
+    pub const fn version(self) -> super::ip::IpVersion {
+        match self {
+            Self::V4(_) => super::ip::IpVersion::V4,
+            Self::V6(_) => super::ip::IpVersion::V6,
+        }
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn is_ipv4(self) -> bool {
         matches!(self, Self::V4(_))
     }
