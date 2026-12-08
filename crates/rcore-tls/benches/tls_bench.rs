@@ -20,9 +20,9 @@ use rcore_sys::{ProcessArgs, monotonic_nanos, write_stdout_all};
 use rcore_time::UnixTimestamp;
 use rcore_tls::{
     ArenaTlsExt, CertBuilderParams, CipherPolicy, CipherSuite, ClientConfig, ContentType,
-    HashSecret, KeyExchangePolicy, RecordCipher, ServerConfig, ServerName, TlsConn, TlsIdentity,
-    TlsSigningKey, TrafficKeyMaterial, TrustStore, VerifyPurpose, build_cert_der,
-    verify_cert_chain,
+    HashSecret, KeyExchangePolicy, RecordCipher, ServerConfig, ServerName, TlsConn,
+    TlsHandshakeScratch, TlsIdentity, TlsSigningKey, TrafficKeyMaterial, TrustStore, VerifyPurpose,
+    build_cert_der, verify_cert_chain,
 };
 
 rcore_sys::entry!(main);
@@ -77,30 +77,33 @@ fn emit_throughput(name: &[u8], bytes: u64, elapsed_ns: u64) {
     let _ = write_stdout_all(buf.as_bytes());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_hs(
     cli: &mut TlsConn,
+    cli_hs: &mut TlsHandshakeScratch,
     srv: &mut TlsConn,
+    srv_hs: &mut TlsHandshakeScratch,
     ccfg: &ClientConfig<'_>,
     scfg: &ServerConfig<'_>,
     sni: &ServerName,
     now: UnixTimestamp,
     rng: &mut Rng,
 ) {
-    let _ = cli.reset_client(ccfg, sni, rng);
-    srv.reset_server(scfg);
+    let _ = cli.reset_client(cli_hs, ccfg, sni, rng);
+    srv.reset_server(srv_hs, scfg);
     let mut tmp = [0u8; 8192];
     while !cli.is_connected() || !srv.is_connected() {
-        while !cli.pending_tx().is_empty() {
-            let n = cli.pending_tx().len().min(tmp.len());
-            tmp[..n].copy_from_slice(&cli.pending_tx()[..n]);
-            cli.advance_tx(n);
-            let _ = srv.feed_server(&tmp[..n], scfg, now, rng);
+        while !cli_hs.pending_tx().is_empty() {
+            let n = cli_hs.pending_tx().len().min(tmp.len());
+            tmp[..n].copy_from_slice(&cli_hs.pending_tx()[..n]);
+            cli_hs.advance_tx(n);
+            let _ = srv.feed_server(srv_hs, &tmp[..n], scfg, now, rng);
         }
-        while !srv.pending_tx().is_empty() {
-            let n = srv.pending_tx().len().min(tmp.len());
-            tmp[..n].copy_from_slice(&srv.pending_tx()[..n]);
-            srv.advance_tx(n);
-            let _ = cli.feed_client(&tmp[..n], ccfg, now, rng);
+        while !srv_hs.pending_tx().is_empty() {
+            let n = srv_hs.pending_tx().len().min(tmp.len());
+            tmp[..n].copy_from_slice(&srv_hs.pending_tx()[..n]);
+            srv_hs.advance_tx(n);
+            let _ = cli.feed_client(cli_hs, &tmp[..n], ccfg, now, rng);
         }
     }
 }
@@ -111,19 +114,28 @@ fn bench_record_cipher(name: &[u8], suite: CipherSuite, iters: u64) {
     let mat = TrafficKeyMaterial::derive(suite, &secret);
     let mut sealer = RecordCipher::new(&mat);
     let mut opener = RecordCipher::new(&mat);
-    let pt = [0xA5u8; 16_384];
     let mut wire = [0u8; 16_384 + 32];
+    wire[5..5 + 16_384].fill(0xA5);
+
+    // Warm CPU frequency governor + caches before timed window.
+    for _ in 0..512 {
+        if let Ok(wlen) =
+            sealer.seal_in_place(ContentType::ApplicationData, black_box(&mut wire), 16_384)
+        {
+            let _ = opener.open_in_place(black_box(&mut wire[..wlen]));
+        }
+    }
 
     let s0 = now_ns();
     let mut acc = 0usize;
     for _ in 0..iters {
-        let Ok(wlen) = sealer.seal_record(ContentType::ApplicationData, black_box(&pt), &mut wire)
+        let Ok(wlen) =
+            sealer.seal_in_place(ContentType::ApplicationData, black_box(&mut wire), 16_384)
         else {
             break;
         };
-        let hdr: [u8; 5] = [wire[0], wire[1], wire[2], wire[3], wire[4]];
-        if let Ok((_, plen)) = opener.open_record_in_place(&hdr, &mut wire[5..wlen]) {
-            acc = acc.wrapping_add(plen);
+        if let Ok((_, pt)) = opener.open_in_place(black_box(&mut wire[..wlen])) {
+            acc = acc.wrapping_add(pt.len());
         }
     }
     let dt = now_ns().saturating_sub(s0);
@@ -141,16 +153,30 @@ fn main(args: ProcessArgs) -> i32 {
     let mut cfg = MapConfig::for_args(&args);
     cfg.guard = GuardPolicy::Pages(1);
     cfg.huge_pages = HugePagePolicy::None;
-    let Ok(mut map) = MemoryMap::with_config(512 * 1024, cfg) else {
+    let Ok(mut map) = MemoryMap::with_config(2 * 1024 * 1024, cfg) else {
         return 1;
     };
     let mut arena = map.arena();
-    let Ok(cli) = arena.carve_tls_conn() else {
+    let Ok((cli, cli_hs, _)) = arena.carve_tls_workspace() else {
         return 1;
     };
-    let Ok(srv) = arena.carve_tls_conn() else {
+    let Ok((srv, srv_hs, _)) = arena.carve_tls_workspace() else {
         return 1;
     };
+
+    // Ramp CPU P-state governor out of idle before the first short timed window.
+    let warm_start = now_ns();
+    let mut warm_acc = 1u64;
+    while now_ns().saturating_sub(warm_start) < 25_000_000 {
+        for _ in 0..4096 {
+            warm_acc = black_box(
+                warm_acc
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1),
+            );
+        }
+    }
+    let _ = black_box(warm_acc);
 
     // 1. Record AEAD round-trip (seal + open 16 KiB records)
     bench_record_cipher(
@@ -218,11 +244,171 @@ fn main(args: ProcessArgs) -> i32 {
         now_ns().saturating_sub(s_x509),
     );
 
+    // 150-root indexed TrustStore O(1) lookup benchmark (2-tier leaf -> root #147 of 150).
+    {
+        let root_slots = arena.alloc_copied(150, &[][..]).unwrap();
+        let mut target_root_sk = None;
+        for (idx, slot) in root_slots.iter_mut().enumerate() {
+            let rk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+            let mut cn_raw = [MaybeUninit::<u8>::uninit(); 48];
+            let mut cn_bb = ByteBuf::from_uninit_slice(&mut cn_raw);
+            let _ = core::fmt::write(&mut cn_bb, format_args!("Bench System Root #{idx}"));
+            let cn_s = core::str::from_utf8(cn_bb.as_bytes()).unwrap();
+            let mut der_raw = [MaybeUninit::<u8>::uninit(); 2048];
+            let mut der_bb = ByteBuf::from_uninit_slice(&mut der_raw);
+            let c_len = build_cert_der(
+                &CertBuilderParams {
+                    serial: 10_000 + idx as u64,
+                    subject_cn: cn_s,
+                    issuer_cn: cn_s,
+                    not_before: UnixTimestamp::from_secs(NOW_UNIX - 3600),
+                    not_after: UnixTimestamp::from_secs(NOW_UNIX + 86_400),
+                    is_ca: true,
+                    path_len: None,
+                    server_auth: false,
+                    client_auth: false,
+                    san_dns: &[],
+                    san_ips: &[],
+                },
+                &rk,
+                &rk,
+                &mut rng,
+                &mut der_bb,
+            )
+            .unwrap();
+            let stored = arena.alloc_copied(c_len, 0u8).unwrap();
+            stored.copy_from_slice(&der_bb.as_bytes()[..c_len]);
+            *slot = stored;
+            if idx == 147 {
+                target_root_sk = Some(rk);
+            }
+        }
+        let target_rk = target_root_sk.unwrap();
+        let leaf_150_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let mut l_raw = [MaybeUninit::<u8>::uninit(); 2048];
+        let mut l_bb = ByteBuf::from_uninit_slice(&mut l_raw);
+        let l_len = build_cert_der(
+            &CertBuilderParams {
+                serial: 20_001,
+                subject_cn: "bench.rcore.internal",
+                issuer_cn: "Bench System Root #147",
+                not_before: UnixTimestamp::from_secs(NOW_UNIX - 3600),
+                not_after: UnixTimestamp::from_secs(NOW_UNIX + 86_400),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["bench.rcore.internal"],
+                san_ips: &[],
+            },
+            &leaf_150_sk,
+            &target_rk,
+            &mut rng,
+            &mut l_bb,
+        )
+        .unwrap();
+        let leaf_150 = &l_bb.as_bytes()[..l_len];
+
+        let one_root_slice = arena.alloc_copied(1, root_slots[147]).unwrap();
+        let one_store = TrustStore::from_der_slice_in(&mut arena, one_root_slice).unwrap();
+        let store_150 = TrustStore::from_der_slice_in(&mut arena, root_slots).unwrap();
+
+        let s_1 = now_ns();
+        for _ in 0..x509_iters {
+            let _ = black_box(verify_cert_chain(
+                &[leaf_150],
+                &one_store,
+                now,
+                VerifyPurpose::ServerAuth(&sni),
+            ));
+        }
+        emit_metric(
+            b"tls_x509_verify_2tier_1root_indexed",
+            x509_iters,
+            now_ns().saturating_sub(s_1),
+        );
+
+        let s_150 = now_ns();
+        for _ in 0..x509_iters {
+            let _ = black_box(verify_cert_chain(
+                &[leaf_150],
+                &store_150,
+                now,
+                VerifyPurpose::ServerAuth(&sni),
+            ));
+        }
+        emit_metric(
+            b"tls_x509_verify_2tier_150roots_indexed",
+            x509_iters,
+            now_ns().saturating_sub(s_150),
+        );
+
+        // Direct 150-root TrustStore lookup overhead (isolated from Ed25519 scalar-mul cost):
+        let unindexed_150 = TrustStore::from_der_slice(root_slots).unwrap();
+        let unknown_issuer_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let mut u_raw = [MaybeUninit::<u8>::uninit(); 2048];
+        let mut u_bb = ByteBuf::from_uninit_slice(&mut u_raw);
+        let u_len = build_cert_der(
+            &CertBuilderParams {
+                serial: 20_999,
+                subject_cn: "bench.rcore.internal",
+                issuer_cn: "Unlisted Root CA",
+                not_before: UnixTimestamp::from_secs(NOW_UNIX - 3600),
+                not_after: UnixTimestamp::from_secs(NOW_UNIX + 86_400),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["bench.rcore.internal"],
+                san_ips: &[],
+            },
+            &leaf_150_sk,
+            &unknown_issuer_sk,
+            &mut rng,
+            &mut u_bb,
+        )
+        .unwrap();
+        let unknown_leaf = &u_bb.as_bytes()[..u_len];
+        let lookup_iters = x509_iters * 10;
+
+        let s_lin = now_ns();
+        for _ in 0..lookup_iters {
+            let _ = black_box(verify_cert_chain(
+                &[unknown_leaf],
+                &unindexed_150,
+                now,
+                VerifyPurpose::ServerAuth(&sni),
+            ));
+        }
+        emit_metric(
+            b"tls_trust_lookup_150roots_linear",
+            lookup_iters,
+            now_ns().saturating_sub(s_lin),
+        );
+
+        let s_idx = now_ns();
+        for _ in 0..lookup_iters {
+            let _ = black_box(verify_cert_chain(
+                &[unknown_leaf],
+                &store_150,
+                now,
+                VerifyPurpose::ServerAuth(&sni),
+            ));
+        }
+        emit_metric(
+            b"tls_trust_lookup_150roots_indexed",
+            lookup_iters,
+            now_ns().saturating_sub(s_idx),
+        );
+    }
+
     let ccfg_pq = ClientConfig::new(&ed_trust);
     let scfg_pq = ServerConfig::new(&ed_id);
     let s_pq = now_ns();
     for _ in 0..hs_iters {
-        drive_hs(cli, srv, &ccfg_pq, &scfg_pq, &sni, now, &mut rng);
+        drive_hs(
+            cli, cli_hs, srv, srv_hs, &ccfg_pq, &scfg_pq, &sni, now, &mut rng,
+        );
     }
     emit_metric(
         b"tls_hs_x25519mlkem768_ed25519",
@@ -234,7 +420,9 @@ fn main(args: ProcessArgs) -> i32 {
     let scfg_x = ServerConfig::new(&ed_id).with_kex(KeyExchangePolicy::X25519Only);
     let s_x = now_ns();
     for _ in 0..hs_iters {
-        drive_hs(cli, srv, &ccfg_x, &scfg_x, &sni, now, &mut rng);
+        drive_hs(
+            cli, cli_hs, srv, srv_hs, &ccfg_x, &scfg_x, &sni, now, &mut rng,
+        );
     }
     emit_metric(
         b"tls_hs_x25519_ed25519",
@@ -274,7 +462,17 @@ fn main(args: ProcessArgs) -> i32 {
     let scfg_full_pq = ServerConfig::new(&pq_id).with_ciphers(CipherPolicy::Aes256Only);
     let s_full = now_ns();
     for _ in 0..hs_iters {
-        drive_hs(cli, srv, &ccfg_full_pq, &scfg_full_pq, &sni, now, &mut rng);
+        drive_hs(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg_full_pq,
+            &scfg_full_pq,
+            &sni,
+            now,
+            &mut rng,
+        );
     }
     emit_metric(
         b"tls_hs_x25519mlkem768_mldsa65",

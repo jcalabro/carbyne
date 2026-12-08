@@ -492,7 +492,7 @@ impl<'a, T> Pool<'a, T> {
         impl<T> Drop for RollbackGuard<'_, '_, T> {
             fn drop(&mut self) {
                 for slot in self.out.iter_mut().take(self.acquired) {
-                    let _ = slot.take();
+                    drop(slot.take());
                 }
             }
         }

@@ -81,6 +81,7 @@ pub use argon2::{
 pub use asn1::{
     DerError, DerReader, der_len_size, der_tlv_size, write_der_bit_string, write_der_len,
     write_der_null, write_der_oid, write_der_positive_integer, write_der_tlv, write_spki_no_params,
+    write_spki_oid_param,
 };
 pub use blake2::{
     Blake2b, blake2b_256, blake2b_512, blake2b_keyed, blake2b_var, blake2b_verify_keyed,
@@ -118,8 +119,14 @@ pub use mlkem::{
     MlKem1024Ciphertext, MlKem1024DecapsulationKey, MlKem1024EncapsulationKey, MlKemError,
     MlKemSharedSecret,
 };
-pub use p256::{EcdsaP256Error, EcdsaP256VerifyingKey};
-pub use p384::{EcdsaP384Error, EcdsaP384VerifyingKey};
+pub use p256::{
+    EcdsaP256Error, EcdsaP256Signature, EcdsaP256SigningKey, EcdsaP256VerifyingKey, P256PublicKey,
+    P256SecretKey,
+};
+pub use p384::{
+    EcdsaP384Error, EcdsaP384Signature, EcdsaP384SigningKey, EcdsaP384VerifyingKey, P384PublicKey,
+    P384SecretKey,
+};
 pub use poly1305::{Poly1305, poly1305};
 pub use pq::{
     Ed25519MlDsa65, Ed25519MlDsa65Signature, Ed25519MlDsa65SigningKey, Ed25519MlDsa65VerifyingKey,
@@ -137,7 +144,9 @@ pub use sha2::{
 };
 pub use sha3::{
     Sha3_256, Sha3_512, Shake128, Shake128Reader, Shake256, Shake256Reader, keccak_f1600,
-    keccak_f1600_x4, keccak_f1600_x4_with_features, sha3_256, sha3_512, shake128, shake256,
+    keccak_f1600_with_features, keccak_f1600_x4, keccak_f1600_x4_with_features, sha3_256,
+    sha3_256_with_features, sha3_512, shake128, shake128_with_features, shake256,
+    shake256_with_features,
 };
 pub use subtle::{
     Choice, ConditionallySelectable, ConstantTimeEq, CtOption, ct_cmov_bytes, ct_eq, ct_eq_fixed,

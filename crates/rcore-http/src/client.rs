@@ -41,7 +41,9 @@ impl From<TlsStreamError> for ClientError {
             TlsStreamError::Tls(t) => Self::Tls(t),
             TlsStreamError::Io(io) => Self::Io(io),
             TlsStreamError::UnexpectedEof => Self::UnexpectedEof,
-            TlsStreamError::PoolExhausted => Self::PoolExhausted,
+            TlsStreamError::PoolExhausted | TlsStreamError::HandshakePoolExhausted => {
+                Self::PoolExhausted
+            }
             TlsStreamError::BufferFull => Self::Capacity,
         }
     }
@@ -274,31 +276,101 @@ impl TransportRef<'_, '_> {
 
 pub(crate) type CapturedRespHeaders = InlineVec<(InlineStr<32>, InlineStr<96>), 8>;
 
-pub(crate) async fn h1_request_transport<'a>(
-    ctx: ShardCtx<'a>,
-    transport: &mut TransportRef<'_, '_>,
-    pool: &'a IoPool<'a>,
+#[inline(never)]
+fn encode_h1_req_initial(
+    tx_buf: &mut rcore_io::IoBuf<'_>,
     default_origin: Option<Origin<'_>>,
     req: &ClientRequest<'_>,
-    resp_body_out: &mut ByteBuf<'_>,
-) -> Result<ClientResponse, ClientError> {
-    let mut resp_hdrs: CapturedRespHeaders = InlineVec::new();
-    let (version, status, body_len, keep_alive) = h1_request_transport_inner(
-        ctx,
-        transport,
-        pool,
-        default_origin,
-        req,
-        Some(&mut resp_hdrs),
-        resp_body_out,
-    )
-    .await?;
-    Ok(ClientResponse {
-        version,
-        status,
-        headers: resp_hdrs,
-        body_len,
-        keep_alive,
+) -> Result<usize, ClientError> {
+    let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
+    let hdrs = req.headers.unwrap_or(&empty);
+    let body_len = if req.body.is_empty()
+        && matches!(req.method, Method::Get | Method::Head | Method::Delete)
+    {
+        None
+    } else {
+        Some(req.body.len() as u64)
+    };
+    let fallback_host = if req.host.is_none() {
+        match default_origin {
+            Some(orig) => Some(format_origin_host(orig)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let host_str = req
+        .host
+        .or_else(|| fallback_host.as_ref().map(InlineStr::as_str));
+    tx_buf.clear();
+    tx_buf
+        .write_with(|out| {
+            encode_request_head(
+                req.method,
+                req.target,
+                req.version,
+                host_str,
+                hdrs,
+                body_len,
+                out,
+            )
+        })
+        .map_err(|_| ClientError::Capacity)?;
+
+    let inline_take = req.body.len().min(tx_buf.remaining());
+    if inline_take > 0 {
+        let _ = tx_buf.put_slice(req.body.get(..inline_take).unwrap_or(&[]));
+    }
+    Ok(inline_take)
+}
+
+#[inline(never)]
+fn encode_h2_req_initial(
+    tx_buf: &mut rcore_io::IoBuf<'_>,
+    h2: &mut H2Connection,
+    send_preface: bool,
+    is_tls: bool,
+    default_origin: Option<Origin<'_>>,
+    req: &ClientRequest<'_>,
+) -> Result<(u32, usize), ClientError> {
+    let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
+    let hdrs = req.headers.unwrap_or(&empty);
+    let fallback_host = if req.host.is_none() {
+        match default_origin {
+            Some(orig) => Some(format_origin_host(orig)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let authority = req
+        .host
+        .or_else(|| fallback_host.as_ref().map(InlineStr::as_str))
+        .unwrap_or("");
+    let scheme = if is_tls && (req.scheme.is_empty() || req.scheme == "http") {
+        "https"
+    } else {
+        req.scheme
+    };
+    tx_buf.clear();
+    tx_buf.write_with(|out| -> Result<(u32, usize), ClientError> {
+        if send_preface {
+            h2.write_initial_preface(out)
+                .map_err(|_| ClientError::Capacity)?;
+        }
+        let end_stream = req.body.is_empty();
+        let sid = h2
+            .send_request_headers(
+                req.method, scheme, authority, req.target, hdrs, end_stream, out,
+            )
+            .map_err(|_| ClientError::Capacity)?;
+        let sent = if req.body.is_empty() {
+            0
+        } else {
+            h2.send_data(sid, req.body, true, out)
+                .map_err(|_| ClientError::Capacity)?
+        };
+        Ok((sid, sent))
     })
 }
 
@@ -317,48 +389,7 @@ pub(crate) async fn h1_request_transport_inner<'a>(
     let deadline = Deadline::after(ctx.now(), req.timeout);
 
     // Encode request head (and body if it fits) directly into `tx_buf` with zero copies.
-    let mut body_off = {
-        let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
-        let hdrs = req.headers.unwrap_or(&empty);
-        let body_len = if req.body.is_empty()
-            && matches!(req.method, Method::Get | Method::Head | Method::Delete)
-        {
-            None
-        } else {
-            Some(req.body.len() as u64)
-        };
-        let fallback_host = if req.host.is_none() {
-            match default_origin {
-                Some(orig) => Some(format_origin_host(orig)?),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let host_str = req
-            .host
-            .or_else(|| fallback_host.as_ref().map(InlineStr::as_str));
-        tx_buf.clear();
-        tx_buf
-            .write_with(|out| {
-                encode_request_head(
-                    req.method,
-                    req.target,
-                    req.version,
-                    host_str,
-                    hdrs,
-                    body_len,
-                    out,
-                )
-            })
-            .map_err(|_| ClientError::Capacity)?;
-
-        let inline_take = req.body.len().min(tx_buf.remaining());
-        if inline_take > 0 {
-            let _ = tx_buf.put_slice(req.body.get(..inline_take).unwrap_or(&[]));
-        }
-        inline_take
-    };
+    let mut body_off = encode_h1_req_initial(&mut tx_buf, default_origin, req)?;
 
     // Single send loop handles both initial head(+body) buffer and any remaining body chunks.
     loop {
@@ -486,39 +517,6 @@ pub(crate) async fn h1_request_transport_inner<'a>(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn h2_request_transport<'a>(
-    ctx: ShardCtx<'a>,
-    transport: &mut TransportRef<'_, '_>,
-    pool: &'a IoPool<'a>,
-    h2: &mut H2Connection,
-    send_preface: bool,
-    default_origin: Option<Origin<'_>>,
-    req: &ClientRequest<'_>,
-    resp_body_out: &mut ByteBuf<'_>,
-) -> Result<ClientResponse, ClientError> {
-    let mut resp_headers: CapturedRespHeaders = InlineVec::new();
-    let (version, status, body_len, keep_alive) = h2_request_transport_inner(
-        ctx,
-        transport,
-        pool,
-        h2,
-        send_preface,
-        default_origin,
-        req,
-        Some(&mut resp_headers),
-        resp_body_out,
-    )
-    .await?;
-    Ok(ClientResponse {
-        version,
-        status,
-        headers: resp_headers,
-        body_len,
-        keep_alive,
-    })
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn h2_request_transport_inner<'a>(
     ctx: ShardCtx<'a>,
@@ -536,47 +534,14 @@ pub(crate) async fn h2_request_transport_inner<'a>(
     let deadline = Deadline::after(ctx.now(), req.timeout);
 
     // Encode preface (first call only) + HEADERS + initial DATA directly into `tx_buf`.
-    let (stream_id, mut body_sent) = {
-        let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
-        let hdrs = req.headers.unwrap_or(&empty);
-        let fallback_host = if req.host.is_none() {
-            match default_origin {
-                Some(orig) => Some(format_origin_host(orig)?),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let authority = req
-            .host
-            .or_else(|| fallback_host.as_ref().map(InlineStr::as_str))
-            .unwrap_or("");
-        let scheme = if transport.is_tls() && (req.scheme.is_empty() || req.scheme == "http") {
-            "https"
-        } else {
-            req.scheme
-        };
-        tx_buf.clear();
-        tx_buf.write_with(|out| -> Result<(u32, usize), ClientError> {
-            if send_preface {
-                h2.write_initial_preface(out)
-                    .map_err(|_| ClientError::Capacity)?;
-            }
-            let end_stream = req.body.is_empty();
-            let sid = h2
-                .send_request_headers(
-                    req.method, scheme, authority, req.target, hdrs, end_stream, out,
-                )
-                .map_err(|_| ClientError::Capacity)?;
-            let sent = if req.body.is_empty() {
-                0
-            } else {
-                h2.send_data(sid, req.body, true, out)
-                    .map_err(|_| ClientError::Capacity)?
-            };
-            Ok((sid, sent))
-        })?
-    };
+    let (stream_id, mut body_sent) = encode_h2_req_initial(
+        &mut tx_buf,
+        h2,
+        send_preface,
+        transport.is_tls(),
+        default_origin,
+        req,
+    )?;
 
     // Single send loop for initial preface/headers/data plus any remaining body chunks.
     loop {
@@ -735,8 +700,29 @@ pub async fn http1_request<'a>(
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
 ) -> Result<ClientResponse, ClientError> {
+    let mut out = ClientResponse {
+        version: Version::Http11,
+        status: StatusCode::OK,
+        headers: InlineVec::new(),
+        body_len: 0,
+        keep_alive: false,
+    };
     let mut tr = TransportRef::Plain(conn);
-    h1_request_transport(ctx, &mut tr, pool, None, req, resp_body_out).await
+    let (version, status, body_len, keep_alive) = h1_request_transport_inner(
+        ctx,
+        &mut tr,
+        pool,
+        None,
+        req,
+        Some(&mut out.headers),
+        resp_body_out,
+    )
+    .await?;
+    out.version = version;
+    out.status = status;
+    out.body_len = body_len;
+    out.keep_alive = keep_alive;
+    Ok(out)
 }
 
 /// Performs a complete HTTP/2 prior-knowledge (`h2c`) request/response exchange on an open `conn`.
@@ -751,8 +737,31 @@ pub async fn http2_request<'a>(
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
 ) -> Result<ClientResponse, ClientError> {
+    let mut out = ClientResponse {
+        version: Version::Http2,
+        status: StatusCode::OK,
+        headers: InlineVec::new(),
+        body_len: 0,
+        keep_alive: true,
+    };
     let mut tr = TransportRef::Plain(conn);
-    h2_request_transport(ctx, &mut tr, pool, h2, true, None, req, resp_body_out).await
+    let (version, status, body_len, keep_alive) = h2_request_transport_inner(
+        ctx,
+        &mut tr,
+        pool,
+        h2,
+        true,
+        None,
+        req,
+        Some(&mut out.headers),
+        resp_body_out,
+    )
+    .await?;
+    out.version = version;
+    out.status = status;
+    out.body_len = body_len;
+    out.keep_alive = keep_alive;
+    Ok(out)
 }
 
 /// Performs an HTTP/1.1 request/response exchange over an established PQ-first [`TlsStream`].
@@ -763,8 +772,29 @@ pub async fn https1_request<'a>(
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
 ) -> Result<ClientResponse, ClientError> {
+    let mut out = ClientResponse {
+        version: Version::Http11,
+        status: StatusCode::OK,
+        headers: InlineVec::new(),
+        body_len: 0,
+        keep_alive: false,
+    };
     let mut tr = TransportRef::Tls(tls);
-    h1_request_transport(ctx, &mut tr, pool, None, req, resp_body_out).await
+    let (version, status, body_len, keep_alive) = h1_request_transport_inner(
+        ctx,
+        &mut tr,
+        pool,
+        None,
+        req,
+        Some(&mut out.headers),
+        resp_body_out,
+    )
+    .await?;
+    out.version = version;
+    out.status = status;
+    out.body_len = body_len;
+    out.keep_alive = keep_alive;
+    Ok(out)
 }
 
 /// Performs an HTTP/2 request over an established PQ-first [`TlsStream`] (ALPN `h2`).
@@ -780,8 +810,15 @@ pub async fn https2_request<'a>(
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
 ) -> Result<ClientResponse, ClientError> {
+    let mut out = ClientResponse {
+        version: Version::Http2,
+        status: StatusCode::OK,
+        headers: InlineVec::new(),
+        body_len: 0,
+        keep_alive: true,
+    };
     let mut tr = TransportRef::Tls(tls);
-    h2_request_transport(
+    let (version, status, body_len, keep_alive) = h2_request_transport_inner(
         ctx,
         &mut tr,
         pool,
@@ -789,9 +826,15 @@ pub async fn https2_request<'a>(
         send_preface,
         None,
         req,
+        Some(&mut out.headers),
         resp_body_out,
     )
-    .await
+    .await?;
+    out.version = version;
+    out.status = status;
+    out.body_len = body_len;
+    out.keep_alive = keep_alive;
+    Ok(out)
 }
 
 /// Maximum concurrent HTTP/2 streams multiplexed in a single [`https2_request_batch`] call.
@@ -824,6 +867,55 @@ pub async fn https2_request_batch<'a>(
         bodies_out,
     )
     .await
+}
+
+#[inline(never)]
+fn encode_h2_batch_item(
+    tx_buf: &mut rcore_io::IoBuf<'_>,
+    h2: &mut H2Connection,
+    preface_pending: &mut bool,
+    default_origin: Option<Origin<'_>>,
+    req: &ClientRequest<'_>,
+) -> Result<(u32, usize), ClientError> {
+    tx_buf.write_with(|out| -> Result<(u32, usize), ClientError> {
+        let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
+        let hdrs = req.headers.unwrap_or(&empty);
+        let fallback_host = if req.host.is_none() {
+            match default_origin {
+                Some(orig) => Some(format_origin_host(orig)?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let authority = req
+            .host
+            .or_else(|| fallback_host.as_ref().map(InlineStr::as_str))
+            .unwrap_or("");
+        let scheme = if req.scheme.is_empty() || req.scheme == "http" {
+            "https"
+        } else {
+            req.scheme
+        };
+        let end_stream = req.body.is_empty();
+        if *preface_pending {
+            h2.write_initial_preface(out)
+                .map_err(|_| ClientError::Capacity)?;
+            *preface_pending = false;
+        }
+        let sid = h2
+            .send_request_headers(
+                req.method, scheme, authority, req.target, hdrs, end_stream, out,
+            )
+            .map_err(|_| ClientError::Capacity)?;
+        let sent = if req.body.is_empty() {
+            0
+        } else {
+            h2.send_data(sid, req.body, true, out)
+                .map_err(|_| ClientError::Capacity)?
+        };
+        Ok((sid, sent))
+    })
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -876,45 +968,8 @@ pub(crate) async fn https2_request_batch_inner<'a>(
                 .await?;
             tx_buf.clear();
         }
-        let (sid, sent) = tx_buf.write_with(|out| -> Result<(u32, usize), ClientError> {
-            let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
-            let hdrs = req.headers.unwrap_or(&empty);
-            let fallback_host = if req.host.is_none() {
-                match default_origin {
-                    Some(orig) => Some(format_origin_host(orig)?),
-                    None => None,
-                }
-            } else {
-                None
-            };
-            let authority = req
-                .host
-                .or_else(|| fallback_host.as_ref().map(InlineStr::as_str))
-                .unwrap_or("");
-            let scheme = if req.scheme.is_empty() || req.scheme == "http" {
-                "https"
-            } else {
-                req.scheme
-            };
-            let end_stream = req.body.is_empty();
-            if preface_pending {
-                h2.write_initial_preface(out)
-                    .map_err(|_| ClientError::Capacity)?;
-                preface_pending = false;
-            }
-            let sid = h2
-                .send_request_headers(
-                    req.method, scheme, authority, req.target, hdrs, end_stream, out,
-                )
-                .map_err(|_| ClientError::Capacity)?;
-            let sent = if req.body.is_empty() {
-                0
-            } else {
-                h2.send_data(sid, req.body, true, out)
-                    .map_err(|_| ClientError::Capacity)?
-            };
-            Ok((sid, sent))
-        })?;
+        let (sid, sent) =
+            encode_h2_batch_item(&mut tx_buf, h2, &mut preface_pending, default_origin, req)?;
         if let Some(slot) = stream_ids.get_mut(idx) {
             *slot = sid;
         }
@@ -1092,11 +1147,45 @@ pub async fn https_request<'a>(
         .handshake_info()
         .and_then(|i| i.alpn)
         .is_some_and(|a| a.as_str() == "h2");
-    if alpn_h2 && let Some((h2_conn, send_preface)) = h2 {
-        https2_request(ctx, tls, pool, h2_conn, send_preface, req, resp_body_out).await
-    } else {
-        https1_request(ctx, tls, pool, req, resp_body_out).await
-    }
+    let mut out = ClientResponse {
+        version: Version::Http11,
+        status: StatusCode::OK,
+        headers: InlineVec::new(),
+        body_len: 0,
+        keep_alive: false,
+    };
+    let mut tr = TransportRef::Tls(tls);
+    let (version, status, body_len, keep_alive) =
+        if alpn_h2 && let Some((h2_conn, send_preface)) = h2 {
+            h2_request_transport_inner(
+                ctx,
+                &mut tr,
+                pool,
+                h2_conn,
+                send_preface,
+                None,
+                req,
+                Some(&mut out.headers),
+                resp_body_out,
+            )
+            .await?
+        } else {
+            h1_request_transport_inner(
+                ctx,
+                &mut tr,
+                pool,
+                None,
+                req,
+                Some(&mut out.headers),
+                resp_body_out,
+            )
+            .await?
+        };
+    out.version = version;
+    out.status = status;
+    out.body_len = body_len;
+    out.keep_alive = keep_alive;
+    Ok(out)
 }
 
 enum RespHeadStep {

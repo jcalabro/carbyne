@@ -487,6 +487,9 @@ pub fn zlib_decompress(
     let trailer = body
         .get(consumed..consumed + 4)
         .ok_or(CompressError::UnexpectedEof)?;
+    if consumed + 4 != body.len() {
+        return Err(CompressError::CorruptData);
+    }
     let expected = if let [b0, b1, b2, b3] = *trailer {
         u32::from_be_bytes([b0, b1, b2, b3])
     } else {

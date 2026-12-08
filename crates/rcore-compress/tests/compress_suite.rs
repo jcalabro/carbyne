@@ -229,28 +229,30 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
                 return 40 + i as i32;
             }
 
-            comp.clear();
-            dec.clear();
-            let mut sc2 = scratch.scope();
-            if zlib_compress_in(sample, &mut comp, lvl, &mut sc2).is_err() {
-                return 50 + i as i32;
-            }
-            if zlib_decompress(comp.as_bytes(), &mut dec, sample.len() + 64) != Ok(sample.len())
-                || dec.as_bytes() != sample
-            {
-                return 60 + i as i32;
-            }
+            if !cfg!(miri) || i == 2 {
+                comp.clear();
+                dec.clear();
+                let mut sc2 = scratch.scope();
+                if zlib_compress_in(sample, &mut comp, lvl, &mut sc2).is_err() {
+                    return 50 + i as i32;
+                }
+                if zlib_decompress(comp.as_bytes(), &mut dec, sample.len() + 64) != Ok(sample.len())
+                    || dec.as_bytes() != sample
+                {
+                    return 60 + i as i32;
+                }
 
-            comp.clear();
-            dec.clear();
-            let mut sc3 = scratch.scope();
-            if gzip_compress_in(sample, &mut comp, lvl, &mut sc3).is_err() {
-                return 70 + i as i32;
-            }
-            if gzip_decompress(comp.as_bytes(), &mut dec, sample.len() + 64) != Ok(sample.len())
-                || dec.as_bytes() != sample
-            {
-                return 80 + i as i32;
+                comp.clear();
+                dec.clear();
+                let mut sc3 = scratch.scope();
+                if gzip_compress_in(sample, &mut comp, lvl, &mut sc3).is_err() {
+                    return 70 + i as i32;
+                }
+                if gzip_decompress(comp.as_bytes(), &mut dec, sample.len() + 64) != Ok(sample.len())
+                    || dec.as_bytes() != sample
+                {
+                    return 80 + i as i32;
+                }
             }
         }
     }
@@ -540,25 +542,38 @@ fn main(args: ProcessArgs) -> i32 {
         return emit_oracle(&mut arena);
     }
 
-    let rc1 = test_lz4(&mut arena);
-    if rc1 != 0 {
-        let _ = rcore_sys::write_stderr_all(b"compress_suite: lz4 failed\n");
-        return rc1;
+    let mut miri_part: u8 = 0;
+    for arg in args.args().skip(1) {
+        if arg == b"--miri-part=1" {
+            miri_part = 1;
+        } else if arg == b"--miri-part=2" {
+            miri_part = 2;
+        }
     }
-    let rc2 = test_deflate(&mut arena);
-    if rc2 != 0 {
-        let _ = rcore_sys::write_stderr_all(b"compress_suite: deflate failed\n");
-        return 100 + rc2;
+
+    if miri_part == 0 || miri_part == 1 {
+        let rc1 = test_lz4(&mut arena);
+        if rc1 != 0 {
+            let _ = rcore_sys::write_stderr_all(b"compress_suite: lz4 failed\n");
+            return rc1;
+        }
+        let rc2 = test_deflate(&mut arena);
+        if rc2 != 0 {
+            let _ = rcore_sys::write_stderr_all(b"compress_suite: deflate failed\n");
+            return 100 + rc2;
+        }
     }
-    let rc3 = test_zstd(&mut arena);
-    if rc3 != 0 {
-        let _ = rcore_sys::write_stderr_all(b"compress_suite: zstd failed\n");
-        return 200 + rc3;
-    }
-    let rc4 = test_tar(&mut arena);
-    if rc4 != 0 {
-        let _ = rcore_sys::write_stderr_all(b"compress_suite: tar failed\n");
-        return 250 + rc4;
+    if miri_part == 0 || miri_part == 2 {
+        let rc3 = test_zstd(&mut arena);
+        if rc3 != 0 {
+            let _ = rcore_sys::write_stderr_all(b"compress_suite: zstd failed\n");
+            return 200 + rc3;
+        }
+        let rc4 = test_tar(&mut arena);
+        if rc4 != 0 {
+            let _ = rcore_sys::write_stderr_all(b"compress_suite: tar failed\n");
+            return 250 + rc4;
+        }
     }
 
     let _ = rcore_sys::write_stdout_all(b"compress_suite ok\n");

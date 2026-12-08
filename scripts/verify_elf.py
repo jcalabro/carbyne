@@ -41,9 +41,20 @@ FUNC_HDR_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
 TRAILING_SYM_RE: Final[re.Pattern[str]] = re.compile(r"\s*<[^>]*>$")
 ALLOWED_ISA_SECTION: Final[str] = ".rcore_isa"
 ALLOWED_ISA_SYMBOL_MARKER: Final[str] = "__rcore_isa_"
-# At `-C opt-level=0` (debug builds), rustc does not inline `core::arch::x86*` intrinsic wrappers
+# At `-C opt-level=0` (debug builds), rustc does not inline `core::arch::*` intrinsic wrappers
 # into `.rcore_isa` callers, leaving stubs in `.text`. Release builds inline all of them.
-DEBUG_CORE_ARCH_STUB_RE: Final[re.Pattern[str]] = re.compile(r"4core9core_arch(?:3x86|6x86_64)")
+DEBUG_CORE_ARCH_STUB_RE: Final[re.Pattern[str]] = re.compile(
+    r"4core9core_arch(?:3x86|6x86_64|7aarch64|10arm_shared|3arm)"
+)
+# Rust `compiler_builtins` outline-atomics stubs check `__aarch64_have_lse_atomics` (`AT_HWCAP`
+# `HWCAP_ATOMICS`) at runtime before executing LSE instructions, falling back to Armv8.0 LL/SC.
+ARM64_LSE_INSN_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:"
+    r"cas(?:a|al|l)?[bh]?|casp(?:a|al|l)?|swp(?:a|al|l)?[bh]?"
+    r"|ld(?:add|clr|eor|set|smax|smin|umax|umin)(?:a|al|l)?[bh]?"
+    r")\b"
+)
+ARM64_OUTLINE_CBZ_W16_RE: Final[re.Pattern[str]] = re.compile(r"^cbz\s+w16,")
 
 FORBIDDEN_X86_V2PLUS_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:"
@@ -53,6 +64,19 @@ FORBIDDEN_X86_V2PLUS_RE: Final[re.Pattern[str]] = re.compile(
     r"|roundps|roundpd|andn|bextr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|movbe"
     r"|xgetbv|aesenc|aesenclast|aesdec|aesdeclast|aesimc|aeskeygenassist|pclmulqdq"
     r"|sha256[a-z0-9]*|sha1[a-z0-9]*"
+    r")\b"
+)
+
+# Forbidden outside `.rcore_isa` on baseline Armv8.0-A (`Cortex-A53` without Crypto/CRC/LSE/SHA3).
+FORBIDDEN_ARM64_EXT_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:"
+    r"aese|aesd|aesmc|aesimc|pmull2?"
+    r"|sha1[cpmh]|sha1su[01]|sha256h2?|sha256su[01]|sha512h2?|sha512su[01]"
+    r"|eor3|rax1|xar|bcax|sm3[a-z0-9]*|sm4[a-z0-9]*"
+    r"|crc32c?[bhwx]"
+    r"|cas(?:a|al|l)?[bh]?|casp(?:a|al|l)?|swp(?:a|al|l)?[bh]?"
+    r"|ld(?:add|clr|eor|set|smax|smin|umax|umin)(?:a|al|l)?[bh]?"
+    r"|z[0-9]+\.[bhsdq]"
     r")\b"
 )
 
@@ -267,18 +291,23 @@ def _verify_cfi_undefined_regs(tools: LlvmTools, binary: Path, arch: Arch) -> No
         )
 
 
-def _scan_x86_v1_disasm(lines: Iterable[str], *, is_debug: bool) -> str | None:
+def _scan_isa_disasm(
+    lines: Iterable[str], forbidden_re: re.Pattern[str], *, is_debug: bool
+) -> str | None:
     current_section = ""
     current_sym = ""
+    prev_insn = ""
     for raw_line in lines:
         sec_match = SECTION_HDR_RE.match(raw_line)
         if sec_match is not None:
             current_section = sec_match.group(1)
             current_sym = ""
+            prev_insn = ""
             continue
         hdr_match = FUNC_HDR_RE.match(raw_line)
         if hdr_match is not None:
             current_sym = hdr_match.group(1)
+            prev_insn = ""
             if (
                 current_section == ALLOWED_ISA_SECTION
                 and current_sym != ALLOWED_ISA_SECTION
@@ -292,20 +321,30 @@ def _scan_x86_v1_disasm(lines: Iterable[str], *, is_debug: bool) -> str | None:
             continue
         line = TRAILING_SYM_RE.sub("", raw_line.rstrip())
         match = INSN_LINE_RE.match(line)
-        if match is not None and FORBIDDEN_X86_V2PLUS_RE.search(match.group(1)) is not None:
-            return f"{current_section} {current_sym}: {line.strip()}"
+        if match is not None:
+            insn = match.group(1).strip()
+            if forbidden_re.search(insn) is not None and not (
+                ARM64_LSE_INSN_RE.search(insn) is not None
+                and ARM64_OUTLINE_CBZ_W16_RE.match(prev_insn) is not None
+            ):
+                return f"{current_section} {current_sym}: {line.strip()}"
+            prev_insn = insn
     return None
 
 
-def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path, *, is_debug: bool) -> None:
+def _verify_isa_purity(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: bool) -> None:
+    cmd = [str(tools.objdump), "-d", "--no-show-raw-insn"]
+    if arch is Arch.X86_64:
+        cmd.append("--x86-asm-syntax=intel")
+        forbidden_re = FORBIDDEN_X86_V2PLUS_RE
+        label = "post-x86-64-v1"
+    else:
+        forbidden_re = FORBIDDEN_ARM64_EXT_RE
+        label = "post-Armv8.0-baseline"
+    cmd.append(str(binary))
+
     with subprocess.Popen(
-        [
-            str(tools.objdump),
-            "-d",
-            "--no-show-raw-insn",
-            "--x86-asm-syntax=intel",
-            str(binary),
-        ],
+        cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -314,7 +353,9 @@ def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path, *, is_debug: bool)
         errors="replace",
     ) as proc:
         offending_line = (
-            _scan_x86_v1_disasm(proc.stdout, is_debug=is_debug) if proc.stdout is not None else None
+            _scan_isa_disasm(proc.stdout, forbidden_re, is_debug=is_debug)
+            if proc.stdout is not None
+            else None
         )
         if offending_line is not None:
             proc.terminate()
@@ -323,7 +364,7 @@ def _verify_x86_v1_isa_purity(tools: LlvmTools, binary: Path, *, is_debug: bool)
 
     if offending_line is not None:
         raise ScriptError(
-            f"post-x86-64-v1 instruction or register in baseline binary {binary}: {offending_line}"
+            f"{label} instruction or register in baseline binary {binary}: {offending_line}"
         )
     if rc != 0:
         raise ScriptError(f"llvm-objdump failed (exit {rc}) on {binary}: {stderr_text}")
@@ -333,8 +374,7 @@ def verify_binary(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: bool 
     entry_addr = _verify_readobj_invariants(tools, binary, arch)
     _verify_start_sequence(tools, binary, arch, entry_addr)
     _verify_cfi_undefined_regs(tools, binary, arch)
-    if arch is Arch.X86_64:
-        _verify_x86_v1_isa_purity(tools, binary, is_debug=is_debug)
+    _verify_isa_purity(tools, binary, arch, is_debug=is_debug)
 
 
 BIN_NAMES: Final[tuple[str, ...]] = ("rcore_sim",)

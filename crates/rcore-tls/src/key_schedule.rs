@@ -47,6 +47,15 @@ impl HashSecret {
     }
 
     #[must_use]
+    pub fn from_slice(src: &[u8]) -> Self {
+        let take = src.len().min(MAX_HASH_LEN);
+        let mut out = Self::zeroed(take);
+        out.as_mut_bytes()
+            .copy_from_slice(src.get(..take).unwrap_or(&[]));
+        out
+    }
+
+    #[must_use]
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.buf.expose_secret().get(..self.len).unwrap_or(&[])
@@ -462,6 +471,43 @@ pub struct ApplicationSecrets {
     pub server_app_traffic: HashSecret,
 }
 
+/// Derives the TLS 1.3 Early Secret `HKDF-Extract(0, PSK | 0)` per RFC 8446 §7.1.
+#[must_use]
+pub fn derive_early_secret(suite: CipherSuite, psk: Option<&[u8]>) -> HashSecret {
+    let zeros = [0u8; MAX_HASH_LEN];
+    let z = zeros.get(..suite.hash_len()).unwrap_or(&[]);
+    let ikm = psk.unwrap_or(z);
+    hkdf_extract(suite, z, ikm)
+}
+
+/// Derives `binder_key = Derive-Secret(Early Secret, "res binder", "")` for resumption PSKs
+/// per RFC 8446 §7.1 and §4.2.11.2.
+#[must_use]
+pub fn derive_resumption_binder_key(suite: CipherSuite, early_secret: &HashSecret) -> HashSecret {
+    let eh = empty_hash(suite);
+    derive_secret(suite, early_secret, b"res binder", eh.as_bytes())
+}
+
+/// Derives a per-ticket PSK `HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, H)`
+/// per RFC 8446 §4.6.1.
+#[must_use]
+pub fn derive_psk_from_resumption_master(
+    suite: CipherSuite,
+    resumption_master_secret: &[u8],
+    ticket_nonce: &[u8],
+) -> HashSecret {
+    let mut out = HashSecret::zeroed(suite.hash_len());
+    let ok = hkdf_expand_label(
+        suite,
+        resumption_master_secret,
+        b"resumption",
+        ticket_nonce,
+        out.as_mut_bytes(),
+    );
+    invariant!(ok);
+    out
+}
+
 impl KeySchedule {
     /// Initializes Early Secret `HKDF-Extract(0, 0)` (no PSK) and advances to Handshake Secret
     /// using the shared secret `shared_secret` from `X25519MLKEM768` / `MLKEM1024` / `X25519`.
@@ -471,15 +517,21 @@ impl KeySchedule {
         shared_secret: &[u8],
         hello_transcript_hash: &[u8],
     ) -> (Self, HandshakeSecrets) {
-        let zeros = [0u8; MAX_HASH_LEN];
-        let z = zeros.get(..suite.hash_len()).unwrap_or(&[]);
-        let eh = empty_hash(suite);
+        Self::derive_handshake_with_psk(suite, None, shared_secret, hello_transcript_hash)
+    }
 
-        // Early Secret = HKDF-Extract(0, 0)
-        let early = hkdf_extract(suite, z, z);
-        // Derived = Derive-Secret(Early, "derived", "")
+    /// Initializes Early Secret from an optional resumption `psk` (`HKDF-Extract(0, PSK)`) and
+    /// advances to Handshake Secret using the ephemeral key-exchange `shared_secret` (`psk_dhe_ke`).
+    #[must_use]
+    pub fn derive_handshake_with_psk(
+        suite: CipherSuite,
+        psk: Option<&[u8]>,
+        shared_secret: &[u8],
+        hello_transcript_hash: &[u8],
+    ) -> (Self, HandshakeSecrets) {
+        let eh = empty_hash(suite);
+        let early = derive_early_secret(suite, psk);
         let derived1 = derive_secret(suite, &early, b"derived", eh.as_bytes());
-        // Handshake Secret = HKDF-Extract(Derived, shared_secret)
         let handshake = hkdf_extract(suite, derived1.as_bytes(), shared_secret);
 
         let client_handshake_traffic =
@@ -499,10 +551,13 @@ impl KeySchedule {
         )
     }
 
-    /// Advances from Handshake Secret to Master Secret and derives application traffic secrets
-    /// using `Transcript-Hash(ClientHello..server Finished)`.
+    /// Advances from Handshake Secret to Master Secret in-place and derives application traffic
+    /// secrets using `Transcript-Hash(ClientHello..server Finished)`.
+    ///
+    /// Retains `Master Secret` inside `self` until [`Self::derive_resumption_master_secret`] is
+    /// called (or `self` is dropped and zeroized).
     #[must_use]
-    pub fn derive_application(self, server_finished_hash: &[u8]) -> ApplicationSecrets {
+    pub fn derive_application(&mut self, server_finished_hash: &[u8]) -> ApplicationSecrets {
         let zeros = [0u8; MAX_HASH_LEN];
         let z = zeros.get(..self.suite.hash_len()).unwrap_or(&[]);
         let eh = empty_hash(self.suite);
@@ -515,9 +570,26 @@ impl KeySchedule {
         let server_app_traffic =
             derive_secret(self.suite, &master, b"s ap traffic", server_finished_hash);
 
+        self.secret.zeroize();
+        self.secret = master;
+
         ApplicationSecrets {
             client_app_traffic,
             server_app_traffic,
         }
+    }
+
+    /// Consumes `Master Secret` to derive `resumption_master_secret` over
+    /// `Transcript-Hash(ClientHello..client Finished)` per RFC 8446 §7.1, zeroizing `Master Secret`.
+    #[must_use]
+    pub fn derive_resumption_master_secret(mut self, client_finished_hash: &[u8]) -> HashSecret {
+        let res = derive_secret(
+            self.suite,
+            &self.secret,
+            b"res master",
+            client_finished_hash,
+        );
+        self.secret.zeroize();
+        res
     }
 }

@@ -24,8 +24,9 @@ use rcore_net::{
 use rcore_rand::{Rng, Seed};
 use rcore_time::{Clock, Duration, Instant, UnixTimestamp};
 use rcore_tls::{
-    CertBuilderParams, ClientConfig as TlsClientConfig, ServerConfig as TlsServerConfig,
-    TlsIdentity, TlsSigningKey, TrustStore, build_cert_der,
+    ArenaTlsExt, CertBuilderParams, ClientConfig as TlsClientConfig, KeyExchangePolicy,
+    ServerConfig as TlsServerConfig, ServerName, TlsIdentity, TlsSigningKey, TlsStream,
+    TlsStreamError, TrustStore, build_cert_der,
 };
 
 use crate::cluster::{SimConfig, SimEngine};
@@ -269,11 +270,13 @@ pub fn run_m6_net_seed(
     }
 
     // Node 1: PQ-first `X25519MLKEM768` ALPN `h2` HTTPS server.
+    let mut srv_opt = None;
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
         let srv_val = arena
             .carve_https_server(pool1, ServerConfig::STANDARD, 4, 4)
             .map_err(SwarmFailure::Alloc)?;
-        let srv = arena.alloc_val(srv_val).map_err(SwarmFailure::Alloc)?;
+        let srv: &_ = arena.alloc_val(srv_val).map_err(SwarmFailure::Alloc)?;
+        srv_opt = Some(srv);
         let srv_clock = arena
             .alloc_val(SimMonoClock { mono_ns })
             .map_err(SwarmFailure::Alloc)?;
@@ -386,7 +389,338 @@ pub fn run_m6_net_seed(
     if !ok_flag.get() {
         return Err(SwarmFailure::SafetyViolation { seed, code: 99 });
     }
+    if let Some(srv) = srv_opt
+        && let Some(tp) = srv.tls_pools()
+        && (tp.sessions.in_use() != 0 || tp.handshakes.in_use() != 0 || tp.rx_scratch.in_use() != 0)
+    {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 100 });
+    }
+    for node_id in 0..3u16 {
+        if let Some((_, io_pool)) = sim.shard_handles(node_id, ShardId::ZERO)
+            && io_pool.available() != io_pool.capacity()
+        {
+            return Err(SwarmFailure::SafetyViolation { seed, code: 101 });
+        }
+    }
     sim.note_committed_ops(4);
+    Ok(SingleSeedRun {
+        digest: sim.digest(),
+        trace_digest: sim.trace_digest(),
+        watermarks: sim.watermarks(),
+    })
+}
+
+/// Executes a deterministic TLS 1.3 handshake-backpressure Swarm seed (`max_handshakes = 2`).
+///
+/// Exercises 16 concurrent clients under 1-byte TCP segmentation, packet loss, and post-handshake
+/// `KeyUpdate`, verifying 100% `IoPool` + `TlsPools` lease conservation on quiescence.
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+pub fn run_m6_tls_backpressure_seed(
+    arena: &mut Arena<'_>,
+    seed: Seed,
+    profile: SwarmProfile,
+    filter: Option<FaultFilter<'_>>,
+) -> Result<SingleSeedRun, SwarmFailure> {
+    let mut seed_rng = Rng::from_seed(seed);
+    let seed_u64 = seed_rng.next_u64();
+
+    let mut sim_cfg = SimConfig::new(seed, 2, 1);
+    let mut net_prof = SwarmProfile::healthy();
+    net_prof.tcp_split_ppm = profile.tcp_split_ppm.max(850_000);
+    net_prof.net_short_write_ppm = profile.net_short_write_ppm.max(600_000);
+    net_prof.net_drop_ppm = profile.net_drop_ppm.clamp(25_000, 120_000);
+    sim_cfg.profile = net_prof;
+    sim_cfg.io_bufs_per_shard = 48;
+    sim_cfg.node_partition_bytes = 1_280 * 1024;
+    sim_cfg.storage.sector_pool_cap = 64;
+    sim_cfg.storage.max_sectors_per_node = 32;
+    sim_cfg.net.max_sockets = 256;
+    sim_cfg.net.packet_pool_cap = 128;
+
+    let mut sim = SimEngine::new_in(arena, sim_cfg).map_err(SwarmFailure::Alloc)?;
+    sim.set_fault_filter(filter);
+
+    let Ok((ln, addr)) = sim.bind_tcp_listener(0, 8443) else {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 201 });
+    };
+
+    let mut krng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0xBAC4_0001));
+    let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+    let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+
+    let mut root_raw = [MaybeUninit::<u8>::uninit(); 2048];
+    let mut root_bb = ByteBuf::from_uninit_slice(&mut root_raw);
+    let Ok(rlen) = build_cert_der(
+        &CertBuilderParams {
+            serial: 1,
+            subject_cn: "bp-swarm-ca",
+            issuer_cn: "bp-swarm-ca",
+            not_before: UnixTimestamp::from_secs(NOW_S - 3600),
+            not_after: UnixTimestamp::from_secs(NOW_S + 86_400),
+            is_ca: true,
+            path_len: Some(0),
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &root_k,
+        &root_k,
+        &mut krng,
+        &mut root_bb,
+    ) else {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 202 });
+    };
+    let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
+    let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
+    let Ok(llen) = build_cert_der(
+        &CertBuilderParams {
+            serial: 2,
+            subject_cn: "bp.rcore.sim",
+            issuer_cn: "bp-swarm-ca",
+            not_before: UnixTimestamp::from_secs(NOW_S - 3600),
+            not_after: UnixTimestamp::from_secs(NOW_S + 86_400),
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["bp.rcore.sim"],
+            san_ips: &[],
+        },
+        &leaf_k,
+        &root_k,
+        &mut krng,
+        &mut leaf_bb,
+    ) else {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 203 });
+    };
+
+    let root_der = arena.alloc_copied(rlen, 0u8).map_err(SwarmFailure::Alloc)?;
+    if let Some(src) = root_bb.as_bytes().get(..rlen) {
+        root_der.copy_from_slice(src);
+    }
+    let leaf_der = arena.alloc_copied(llen, 0u8).map_err(SwarmFailure::Alloc)?;
+    if let Some(src) = leaf_bb.as_bytes().get(..llen) {
+        leaf_der.copy_from_slice(src);
+    }
+    let leaf_k_ref = arena.alloc_val(leaf_k).map_err(SwarmFailure::Alloc)?;
+    let Ok(srv_id_val) = TlsIdentity::new(&[leaf_der], leaf_k_ref) else {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 204 });
+    };
+    let srv_id: &_ = arena.alloc_val(srv_id_val).map_err(SwarmFailure::Alloc)?;
+    let scfg: &_ = arena
+        .alloc_val(TlsServerConfig::new(srv_id).with_kex(KeyExchangePolicy::X25519Only))
+        .map_err(SwarmFailure::Alloc)?;
+    let mut trust_val = TrustStore::new();
+    if trust_val.add_der(root_der).is_err() {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 205 });
+    }
+    let trust: &_ = arena.alloc_val(trust_val).map_err(SwarmFailure::Alloc)?;
+    let ccfg: &_ = arena
+        .alloc_val(TlsClientConfig::new(trust).with_kex(KeyExchangePolicy::X25519Only))
+        .map_err(SwarmFailure::Alloc)?;
+    let Ok(sni_val) = ServerName::parse("bp.rcore.sim") else {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 206 });
+    };
+    let sni: &_ = arena.alloc_val(sni_val).map_err(SwarmFailure::Alloc)?;
+
+    let srv_pools_val = arena
+        .carve_tls_pools(20, 2, 8)
+        .map_err(SwarmFailure::Alloc)?;
+    let srv_pools: &_ = arena
+        .alloc_val(srv_pools_val)
+        .map_err(SwarmFailure::Alloc)?;
+    let cli_pools_val = arena
+        .carve_tls_pools(20, 16, 16)
+        .map_err(SwarmFailure::Alloc)?;
+    let cli_pools: &_ = arena
+        .alloc_val(cli_pools_val)
+        .map_err(SwarmFailure::Alloc)?;
+
+    let completed: &_ = arena
+        .alloc_val(Cell::new(0u32))
+        .map_err(SwarmFailure::Alloc)?;
+    let shed_count: &_ = arena
+        .alloc_val(Cell::new(0u32))
+        .map_err(SwarmFailure::Alloc)?;
+    let sock_slots: &_ = arena
+        .alloc_with(192, |_| Cell::new(sim.open_tcp_socket(1).ok()))
+        .map_err(SwarmFailure::Alloc)?;
+    let next_sock: &_ = arena
+        .alloc_val(Cell::new(0usize))
+        .map_err(SwarmFailure::Alloc)?;
+    let now = UnixTimestamp::from_secs(NOW_S);
+
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            while completed.get() < 16 {
+                let Ok(conn) = ctx0
+                    .accept(
+                        &ln,
+                        Some(ctx0.deadline_in(Duration::from_millis_saturating(250))),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let raw_handle = conn.raw_handle();
+                let spawned = ctx0.spawn(async move {
+                    let Some(mut sess) = srv_pools.acquire_session() else {
+                        let _ = ctx0.close_raw(conn.into_raw(), None).await;
+                        return;
+                    };
+                    let mut srng = Rng::from_seed(Seed::from_u64(
+                        seed_u64 ^ 0x5E20 ^ u64::from(completed.get()),
+                    ));
+                    let dl = Some(ctx0.deadline_in(Duration::from_millis_saturating(600)));
+                    let mut tls = match TlsStream::accept_pooled(
+                        ctx0,
+                        pool0,
+                        conn,
+                        &mut sess,
+                        &srv_pools.handshakes,
+                        &srv_pools.rx_scratch,
+                        scfg,
+                        now,
+                        &mut srng,
+                        dl,
+                    )
+                    .await
+                    {
+                        Ok(s) => s,
+                        Err(TlsStreamError::HandshakePoolExhausted) => {
+                            shed_count.set(shed_count.get() + 1);
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = tls.read_some(ctx0, pool0, &mut buf, dl).await
+                        && n > 0
+                    {
+                        let _ = tls.key_update(ctx0, pool0, true, dl).await;
+                        if let Some(echo) = buf.get(..n) {
+                            let _ = tls.write_all(ctx0, pool0, echo, dl).await;
+                        }
+                    }
+                    let _ = tls.shutdown(ctx0, pool0, dl).await;
+                    let (raw, _) = tls.into_inner();
+                    let _ = ctx0.close_raw(raw.into_raw(), None).await;
+                });
+                if spawned.is_err() {
+                    let _ = ctx0.close_raw(raw_handle, None).await;
+                }
+            }
+            let _ = ctx0.close_raw(ln.into_raw(), None).await;
+        });
+    }
+
+    if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+        for idx in 0..16u32 {
+            let spawned = sim.spawn_on(1, ShardId::ZERO, async move {
+                for attempt in 0..16u32 {
+                    let si = next_sock.get();
+                    next_sock.set(si + 1);
+                    let Some(sock) = sock_slots.get(si).and_then(Cell::take) else {
+                        return;
+                    };
+                    let dl = Some(ctx1.deadline_in(Duration::from_millis_saturating(600)));
+                    if ctx1.connect(&sock, addr, dl).await.is_err() {
+                        let _ = ctx1.close_raw(sock.into_raw(), None).await;
+                        let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
+                        continue;
+                    }
+                    let Some(mut sess) = cli_pools.acquire_session() else {
+                        let _ = ctx1.close_raw(sock.into_raw(), None).await;
+                        let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
+                        continue;
+                    };
+                    let mut crng = Rng::from_seed(Seed::from_u64(
+                        seed_u64 ^ 0xC11E ^ (u64::from(idx) << 8) ^ u64::from(attempt),
+                    ));
+                    let Ok(mut tls) = TlsStream::connect_pooled(
+                        ctx1,
+                        pool1,
+                        sock,
+                        &mut sess,
+                        &cli_pools.handshakes,
+                        &cli_pools.rx_scratch,
+                        ccfg,
+                        sni,
+                        now,
+                        &mut crng,
+                        dl,
+                    )
+                    .await
+                    else {
+                        let backoff_ms = (15 + u64::from(idx) * 3) << attempt.min(4);
+                        let _ = ctx1
+                            .sleep(Duration::from_millis_saturating(backoff_ms))
+                            .await;
+                        continue;
+                    };
+                    let msg = [b'S', (idx & 0xFF) as u8, b'K', b'U'];
+                    if tls.write_all(ctx1, pool1, &msg, dl).await.is_err() {
+                        let (raw, _) = tls.into_inner();
+                        let _ = ctx1.close_raw(raw.into_raw(), None).await;
+                        let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
+                        continue;
+                    }
+                    let mut out = [0u8; 16];
+                    if let Ok(n) = tls.read_some(ctx1, pool1, &mut out, dl).await
+                        && n == msg.len()
+                        && out.get(..4) == Some(msg.as_slice())
+                    {
+                        let _ = tls.shutdown(ctx1, pool1, dl).await;
+                        let (raw, _) = tls.into_inner();
+                        let _ = ctx1.close_raw(raw.into_raw(), None).await;
+                        completed.set(completed.get() + 1);
+                        return;
+                    }
+                    let (raw, _) = tls.into_inner();
+                    let _ = ctx1.close_raw(raw.into_raw(), None).await;
+                    let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
+                }
+            });
+            if spawned.is_err() {
+                return Err(SwarmFailure::SafetyViolation { seed, code: 207 });
+            }
+        }
+    }
+
+    let _ = sim.run_until(8_000_000_000, 800_000);
+    if let Some((ctx1, _)) = sim.shard_handles(1, ShardId::ZERO) {
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            for cell in sock_slots {
+                if let Some(s) = cell.take() {
+                    let _ = ctx1.close_raw(s.into_raw(), None).await;
+                }
+            }
+        });
+        let _ = sim.run_until(8_100_000_000, 15_000);
+    }
+
+    if completed.get() != 16 || shed_count.get() == 0 {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 208 });
+    }
+    if srv_pools.sessions.available() != srv_pools.sessions.capacity()
+        || srv_pools.handshakes.available() != srv_pools.handshakes.capacity()
+        || srv_pools.rx_scratch.available() != srv_pools.rx_scratch.capacity()
+        || cli_pools.sessions.available() != cli_pools.sessions.capacity()
+        || cli_pools.handshakes.available() != cli_pools.handshakes.capacity()
+        || cli_pools.rx_scratch.available() != cli_pools.rx_scratch.capacity()
+    {
+        return Err(SwarmFailure::SafetyViolation { seed, code: 209 });
+    }
+    for node_id in 0..2u16 {
+        if let Some((_, io_pool)) = sim.shard_handles(node_id, ShardId::ZERO)
+            && io_pool.available() != io_pool.capacity()
+        {
+            return Err(SwarmFailure::SafetyViolation { seed, code: 210 });
+        }
+    }
+
+    sim.note_committed_ops(16);
     Ok(SingleSeedRun {
         digest: sim.digest(),
         trace_digest: sim.trace_digest(),

@@ -211,6 +211,7 @@ impl Fe {
     }
 
     #[inline]
+    #[cfg(not(miri))]
     const fn reduce(self) -> [u64; 5] {
         let mut t = self.0;
         let c0 = t[0] >> 51;
@@ -235,6 +236,32 @@ impl Fe {
     }
 
     #[inline]
+    #[cfg(miri)]
+    const fn reduce(self) -> [u64; 5] {
+        let mut t = self.0;
+        let c0 = t[0] >> 51;
+        t[0] &= MASK51;
+        t[1] += c0;
+        let c1 = t[1] >> 51;
+        t[1] &= MASK51;
+        t[2] += c1;
+        let c2 = t[2] >> 51;
+        t[2] &= MASK51;
+        t[3] += c2;
+        let c3 = t[3] >> 51;
+        t[3] &= MASK51;
+        t[4] += c3;
+        let c4 = t[4] >> 51;
+        t[4] &= MASK51;
+        t[0] += c4 * 19;
+        let c5 = t[0] >> 51;
+        t[0] &= MASK51;
+        t[1] += c5;
+        t
+    }
+
+    #[inline]
+    #[cfg(not(miri))]
     pub(crate) const fn add(self, rhs: Self) -> Self {
         Self([
             self.0[0].wrapping_add(rhs.0[0]),
@@ -242,6 +269,18 @@ impl Fe {
             self.0[2].wrapping_add(rhs.0[2]),
             self.0[3].wrapping_add(rhs.0[3]),
             self.0[4].wrapping_add(rhs.0[4]),
+        ])
+    }
+
+    #[inline]
+    #[cfg(miri)]
+    pub(crate) const fn add(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] + rhs.0[0],
+            self.0[1] + rhs.0[1],
+            self.0[2] + rhs.0[2],
+            self.0[3] + rhs.0[3],
+            self.0[4] + rhs.0[4],
         ])
     }
 
@@ -272,6 +311,51 @@ impl Fe {
     }
 
     #[inline]
+    #[cfg(miri)]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn mul(self, rhs: Self) -> Self {
+        let a = self.0;
+        let b = rhs.0;
+        let b1_19 = (b[1] * 19) as u128;
+        let b2_19 = (b[2] * 19) as u128;
+        let b3_19 = (b[3] * 19) as u128;
+        let b4_19 = (b[4] * 19) as u128;
+        let a0 = a[0] as u128;
+        let a1 = a[1] as u128;
+        let a2 = a[2] as u128;
+        let a3 = a[3] as u128;
+        let a4 = a[4] as u128;
+        let b0 = b[0] as u128;
+        let b1 = b[1] as u128;
+        let b2 = b[2] as u128;
+        let b3 = b[3] as u128;
+        let b4 = b[4] as u128;
+
+        let t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
+        let mut t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
+        let mut t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
+        let mut t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
+        let mut t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+
+        let mut r0 = (t0 as u64) & MASK51;
+        t1 += t0 >> 51;
+        let mut r1 = (t1 as u64) & MASK51;
+        t2 += t1 >> 51;
+        let r2 = (t2 as u64) & MASK51;
+        t3 += t2 >> 51;
+        let r3 = (t3 as u64) & MASK51;
+        t4 += t3 >> 51;
+        let r4 = (t4 as u64) & MASK51;
+
+        r0 += ((t4 >> 51) as u64) * 19;
+        r1 += r0 >> 51;
+        r0 &= MASK51;
+
+        Self([r0, r1, r2, r3, r4])
+    }
+
+    #[inline]
+    #[cfg(not(miri))]
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) const fn mul(self, rhs: Self) -> Self {
         let a = self.0;
@@ -359,6 +443,48 @@ impl Fe {
 
     /// Dedicated 15-multiply squaring in `GF(2^255 - 19)` (40% fewer `u128` products than `mul`).
     #[inline]
+    #[cfg(miri)]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn square(self) -> Self {
+        let a = self.0;
+        let a0 = a[0] as u128;
+        let a1 = a[1] as u128;
+        let a2 = a[2] as u128;
+        let a3 = a[3] as u128;
+        let a4 = a[4] as u128;
+        let a0_2 = (a[0] * 2) as u128;
+        let a1_2 = (a[1] * 2) as u128;
+        let a3_19 = (a[3] * 19) as u128;
+        let a3_38 = (a[3] * 38) as u128;
+        let a4_19 = (a[4] * 19) as u128;
+        let a4_38 = (a[4] * 38) as u128;
+
+        let t0 = a0 * a0 + a1 * a4_38 + a2 * a3_38;
+        let mut t1 = a0_2 * a1 + a2 * a4_38 + a3 * a3_19;
+        let mut t2 = a0_2 * a2 + a1 * a1 + a3 * a4_38;
+        let mut t3 = a0_2 * a3 + a1_2 * a2 + a4 * a4_19;
+        let mut t4 = a0_2 * a4 + a1_2 * a3 + a2 * a2;
+
+        let mut r0 = (t0 as u64) & MASK51;
+        t1 += t0 >> 51;
+        let mut r1 = (t1 as u64) & MASK51;
+        t2 += t1 >> 51;
+        let r2 = (t2 as u64) & MASK51;
+        t3 += t2 >> 51;
+        let r3 = (t3 as u64) & MASK51;
+        t4 += t3 >> 51;
+        let r4 = (t4 as u64) & MASK51;
+
+        r0 += ((t4 >> 51) as u64) * 19;
+        r1 += r0 >> 51;
+        r0 &= MASK51;
+
+        Self([r0, r1, r2, r3, r4])
+    }
+
+    /// Dedicated 15-multiply squaring in `GF(2^255 - 19)` (40% fewer `u128` products than `mul`).
+    #[inline]
+    #[cfg(not(miri))]
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) const fn square(self) -> Self {
         let a = self.0;
@@ -826,30 +952,16 @@ impl NielsPoint {
 
     #[inline]
     fn ct_assign(&mut self, other: &Self, choice: Choice) {
-        let mask = choice.mask_u64();
-        for (d, &s) in self.y_plus_x.0.iter_mut().zip(other.y_plus_x.0.iter()) {
-            *d ^= mask & (*d ^ s);
-        }
-        for (d, &s) in self.y_minus_x.0.iter_mut().zip(other.y_minus_x.0.iter()) {
-            *d ^= mask & (*d ^ s);
-        }
-        for (d, &s) in self.xy2d.0.iter_mut().zip(other.xy2d.0.iter()) {
-            *d ^= mask & (*d ^ s);
-        }
+        self.y_plus_x.ct_assign(&other.y_plus_x, choice);
+        self.y_minus_x.ct_assign(&other.y_minus_x, choice);
+        self.xy2d.ct_assign(&other.xy2d, choice);
     }
 
     #[inline]
     fn ct_neg(&mut self, choice: Choice) {
         let neg_xy2d = self.xy2d.neg();
-        let mask = choice.mask_u64();
-        for (yp, ym) in self.y_plus_x.0.iter_mut().zip(self.y_minus_x.0.iter_mut()) {
-            let sw = mask & (*yp ^ *ym);
-            *yp ^= sw;
-            *ym ^= sw;
-        }
-        for (d, &s) in self.xy2d.0.iter_mut().zip(neg_xy2d.0.iter()) {
-            *d ^= mask & (*d ^ s);
-        }
+        Fe::ct_swap(&mut self.y_plus_x, &mut self.y_minus_x, choice);
+        self.xy2d.ct_assign(&neg_xy2d, choice);
     }
 }
 
@@ -1014,8 +1126,10 @@ impl EdwardsPoint {
             let sign_mask = digit >> 7; // 0 or -1
             let abs_d = (digit ^ sign_mask).wrapping_sub(sign_mask) as u8;
             let mut n = NielsPoint::IDENTITY;
-            for (j, entry) in row.iter().enumerate() {
-                n.ct_assign(entry, abs_d.ct_eq(&((j + 1) as u8)));
+            let mut j = 0usize;
+            while j < 8 {
+                n.ct_assign(&row[j], abs_d.ct_eq(&((j + 1) as u8)));
+                j += 1;
             }
             n.ct_neg(Choice::from_u8((sign_mask & 1) as u8));
             n

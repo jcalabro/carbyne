@@ -36,6 +36,26 @@ fn check(cond: bool, code: i32) {
     }
 }
 
+const fn compact_miri_sim_cfg(mut cfg: SimConfig) -> SimConfig {
+    if cfg!(miri) {
+        cfg.event_wheel_cap = 128;
+        cfg.max_tasks_per_shard = 16;
+        cfg.max_timers_per_shard = 16;
+        cfg.max_io_per_shard = 16;
+        cfg.io_bufs_per_shard = 4;
+        cfg.node_partition_bytes = (cfg.shards_per_node as usize) * (128 * 1024);
+        cfg.max_recorded_faults = 32;
+        cfg.max_buggify_sites = 16;
+        cfg.storage.max_inodes_per_node = 8;
+        cfg.storage.max_open_handles = 16;
+        cfg.storage.sector_pool_cap = 32;
+        cfg.storage.max_sectors_per_node = 32;
+        cfg.net.max_sockets = 16;
+        cfg.net.packet_pool_cap = 16;
+    }
+    cfg
+}
+
 /// Exhaustive oracle comparing the Inductive 6-Level Bitmask `EventWheel` against a sorted
 /// `(at_ns, insertion_seq)` ground-truth reference across multi-level cascades, >68.7s overflow,
 /// simultaneous-timestamp FIFO ties, and random `EventToken` cancellations.
@@ -49,15 +69,22 @@ fn test_inductive_event_wheel_oracle() {
         tok: Option<EventToken>,
     }
 
-    let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
+    let wheel_cap = if cfg!(miri) { 128usize } else { 2048usize };
+    let map_bytes = if cfg!(miri) {
+        256 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+    let Ok(mut map) = map_sim_memory(map_bytes) else {
         rcore_sys::exit(10);
     };
     let mut arena = map.arena();
-    let Ok(mut wheel) = EventWheel::new_in(&mut arena, 2048, 0, 0u64) else {
+    #[allow(clippy::cast_possible_truncation)]
+    let Ok(mut wheel) = EventWheel::new_in(&mut arena, wheel_cap as u32, 0, 0u64) else {
         rcore_sys::exit(11);
     };
 
-    let Ok(oracle) = arena.alloc_with(2048, |_| RefEv {
+    let Ok(oracle) = arena.alloc_with(wheel_cap, |_| RefEv {
         alive: false,
         at_ns: 0,
         seq: 0,
@@ -69,11 +96,12 @@ fn test_inductive_event_wheel_oracle() {
     let mut rng = Rng::from_seed(Seed::from_u64(0xBEEF_6464_0001));
     let mut next_seq = 1u64;
     let total_steps = if cfg!(miri) { 48usize } else { 6_000usize };
+    let max_live = if cfg!(miri) { 64usize } else { 512usize };
     let mut live_cnt = 0usize;
 
     for _ in 0..total_steps {
         let op = rng.range_u64(10).unwrap_or(0);
-        if (op < 6 || live_cnt == 0) && live_cnt < 512 {
+        if (op < 6 || live_cnt == 0) && live_cnt < max_live {
             let cur = wheel.now_ns();
             let delta = match rng.range_u64(6).unwrap_or(0) {
                 0 => 0,
@@ -245,11 +273,15 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
         }
     }
 
-    let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
+    let Ok(mut map) = map_sim_memory(if cfg!(miri) {
+        1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    }) else {
         rcore_sys::exit(40);
     };
     let mut arena = map.arena();
-    let cfg = SimConfig::new(Seed::from_u64(0xC8A5_4001), 2, 1);
+    let cfg = compact_miri_sim_cfg(SimConfig::new(Seed::from_u64(0xC8A5_4001), 2, 1));
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
         rcore_sys::exit(41);
     };
@@ -1299,14 +1331,20 @@ fn test_deterministic_pq_crypto_over_sim_net() {
 }
 
 fn test_sim_udp_peer_bitflip_and_ipv6() {
-    let Ok(mut mem) = map_sim_memory(4 * 1024 * 1024) else {
+    let Ok(mut mem) = map_sim_memory(if cfg!(miri) {
+        1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    }) else {
         rcore_sys::exit(151);
     };
     let mut arena = mem.arena();
-    let mut cfg = SimConfig::new(Seed::from_u64(0x600D_0006), 2, 1);
+    let mut cfg = compact_miri_sim_cfg(SimConfig::new(Seed::from_u64(0x600D_0006), 2, 1));
     cfg.profile = SwarmProfile::healthy();
     cfg.profile.net_bitflip_ppm = 1_000_000; // Deterministic 100% single-bit flip check.
-    cfg.io_bufs_per_shard = 8;
+    if !cfg!(miri) {
+        cfg.io_bufs_per_shard = 8;
+    }
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
         rcore_sys::exit(152);
     };
@@ -1361,16 +1399,24 @@ fn test_sim_udp_peer_bitflip_and_ipv6() {
 
 #[allow(clippy::too_many_lines)]
 fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
-    let Ok(mut mem) = map_sim_memory(6 * 1024 * 1024) else {
+    let Ok(mut mem) = map_sim_memory(if cfg!(miri) {
+        1536 * 1024
+    } else {
+        6 * 1024 * 1024
+    }) else {
         rcore_sys::exit(157);
     };
     let mut arena = mem.arena();
-    let mut cfg = SimConfig::new(Seed::from_u64(0x600D_0007), 2, 1);
+    let mut cfg = compact_miri_sim_cfg(SimConfig::new(Seed::from_u64(0x600D_0007), 2, 1));
     cfg.profile = SwarmProfile::healthy();
     cfg.profile.tcp_coalesce_ppm = 1_000_000;
     cfg.profile.tcp_split_ppm = 1_000_000; // Coalesce flag must override split on coalesced flight!
     cfg.io_buf_size = 8_192;
-    cfg.io_bufs_per_shard = 8;
+    if cfg!(miri) {
+        cfg.node_partition_bytes = 192 * 1024;
+    } else {
+        cfg.io_bufs_per_shard = 8;
+    }
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
         rcore_sys::exit(158);
     };
@@ -1473,12 +1519,12 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
     #[cfg(not(miri))]
     {
         // Exercise `run_m6_net_seed` across all 4 `(seed_u64 & 3)` branches (IPv4, IPv6, and A->AAAA Happy-Fallback).
-        let Ok(mut m6_mem) = map_sim_memory(16 * 1024 * 1024) else {
+        let Ok(mut m6_mem) = map_sim_memory(24 * 1024 * 1024) else {
             rcore_sys::exit(169);
         };
         let Ok(mut scratch) = m6_mem
             .arena()
-            .carve_scratch(15 * 1024 * 1024, Align::PAGE_4K)
+            .carve_scratch(23 * 1024 * 1024, Align::PAGE_4K)
         else {
             rcore_sys::exit(170);
         };
@@ -1491,6 +1537,29 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
                 None,
             );
             check(res.is_ok(), 171);
+        }
+        for s in 0..3u64 {
+            let mut scope = scratch.scope();
+            let res1 = rcore_sim::run_m6_tls_backpressure_seed(
+                &mut scope,
+                Seed::from_u64(0xBAC4_2026_0000 + s),
+                SwarmProfile::healthy(),
+                None,
+            );
+            check(res1.is_ok(), 172);
+            if s == 0 {
+                let mut scope2 = scratch.scope();
+                let res2 = rcore_sim::run_m6_tls_backpressure_seed(
+                    &mut scope2,
+                    Seed::from_u64(0xBAC4_2026_0000),
+                    SwarmProfile::healthy(),
+                    None,
+                );
+                check(
+                    res1.ok().map(|r| r.digest) == res2.ok().map(|r| r.digest),
+                    173,
+                );
+            }
         }
     }
 }

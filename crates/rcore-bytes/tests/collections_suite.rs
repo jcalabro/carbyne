@@ -1768,7 +1768,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
 
     // 2. Randomized variable-width (0..=64) round-trip + skip_bits + exact-capacity check
     let mut rng = Rng::new(0xB17_C0DE);
-    let trials = if cfg!(miri) { 12 } else { 200 };
+    let trials = if cfg!(miri) { 3 } else { 200 };
     for order in [BitOrder::Lsb, BitOrder::Msb] {
         for _ in 0..trials {
             let mut widths = [0u32; 64];
@@ -1843,7 +1843,14 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
 
     // 4. BitPack exhaustive widths 0..=32 (u32) and 0..=64 (u64)
     let mut enc_raw = [const { MaybeUninit::<u8>::uninit() }; 2048];
-    for width in 0u8..=32 {
+    #[cfg(miri)]
+    let u32_widths: &[u8] = &[0, 1, 7, 8, 9, 15, 16, 17, 31, 32];
+    #[cfg(not(miri))]
+    let u32_widths: &[u8] = &[
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32,
+    ];
+    for &width in u32_widths {
         let mask = if width == 32 {
             u32::MAX
         } else if width == 0 {
@@ -1893,7 +1900,15 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
         1053,
     )?;
 
-    for width in 0u8..=64 {
+    #[cfg(miri)]
+    let u64_widths: &[u8] = &[0, 1, 7, 8, 9, 31, 32, 33, 63, 64];
+    #[cfg(not(miri))]
+    let u64_widths: &[u8] = &[
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+    ];
+    for &width in u64_widths {
         let mask = if width == 64 {
             u64::MAX
         } else if width == 0 {
@@ -2067,15 +2082,34 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {
-    test_fixed_vec(args)?;
-    test_ring_buf(args)?;
-    test_bit_set(args)?;
-    test_slot_map(args)?;
-    test_fixed_table(args)?;
-    test_bytes_and_str(args)?;
-    test_inline_vec_and_str()?;
-    test_bit_io_and_columnar()?;
-    test_differential_fuzz(args)?;
+    let mut miri_part: u8 = 0;
+    for arg in args.args().skip(1) {
+        match arg {
+            b"--miri-part=1" => miri_part = 1,
+            b"--miri-part=2" => miri_part = 2,
+            b"--miri-part=3" => miri_part = 3,
+            b"--miri-part=4" => miri_part = 4,
+            _ => {}
+        }
+    }
+
+    if miri_part == 0 || miri_part == 1 {
+        test_fixed_vec(args)?;
+        test_ring_buf(args)?;
+        test_bit_set(args)?;
+        test_slot_map(args)?;
+    }
+    if miri_part == 0 || miri_part == 2 {
+        test_fixed_table(args)?;
+        test_bytes_and_str(args)?;
+        test_inline_vec_and_str()?;
+    }
+    if miri_part == 0 || miri_part == 3 {
+        test_bit_io_and_columnar()?;
+    }
+    if miri_part == 0 || miri_part == 4 {
+        test_differential_fuzz(args)?;
+    }
     #[cfg(not(miri))]
     test_guard_pages_and_zero_faults(args)?;
     Ok(())

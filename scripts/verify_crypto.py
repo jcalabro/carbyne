@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import platform
 import random
 import re
 import struct
@@ -32,6 +33,9 @@ from _lib import REPO_ROOT, ScriptError, require_env_path, require_tool, run_cmd
 
 ORACLE_BIN: Final[Path] = (
     REPO_ROOT / "target" / "x86_64-unknown-linux-gnu" / "profiling" / "examples" / "crypto_oracle"
+)
+ARM64_ORACLE_BIN: Final[Path] = (
+    REPO_ROOT / "target" / "aarch64-unknown-linux-gnu" / "profiling" / "examples" / "crypto_oracle"
 )
 VALGRIND_ERR_EXIT: Final[int] = 99
 B3_CHUNK_LEN: Final[int] = 1024
@@ -660,11 +664,16 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hkdf"
 	"crypto/mlkem"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha3"
+	"crypto/sha512"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -686,6 +695,14 @@ type Case struct {
 	HkdfIkm       string `json:"hkdf_ikm"`
 	HkdfInfo      string `json:"hkdf_info"`
 	Sha3Data      string `json:"sha3_data"`
+	P256Sk        string `json:"p256_sk"`
+	P256PeerSec1  string `json:"p256_peer_sec1"`
+	P256RcoreSpki string `json:"p256_rcore_spki"`
+	P256RcoreSig  string `json:"p256_rcore_sig"`
+	P384Sk        string `json:"p384_sk"`
+	P384PeerSec1  string `json:"p384_peer_sec1"`
+	P384RcoreSpki string `json:"p384_rcore_spki"`
+	P384RcoreSig  string `json:"p384_rcore_sig"`
 }
 
 type Out struct {
@@ -702,6 +719,12 @@ type Out struct {
 	HkdfOut     string `json:"hkdf_out"`
 	Sha3_256    string `json:"sha3_256"`
 	Shake256_64 string `json:"shake256_64"`
+	P256Ecdh    string `json:"p256_ecdh"`
+	P256GoSpki  string `json:"p256_go_spki"`
+	P256GoSig   string `json:"p256_go_sig"`
+	P384Ecdh    string `json:"p384_ecdh"`
+	P384GoSpki  string `json:"p384_go_spki"`
+	P384GoSig   string `json:"p384_go_sig"`
 }
 
 func mustHex(s string) []byte {
@@ -773,6 +796,75 @@ func main() {
 		shOut := make([]byte, 64)
 		_, _ = sh.Read(shOut)
 
+		// Verify rcore's ECDSA-P256 SPKI + DER sig and cross-check P-256 ECDH + Go sign -> rcore!
+		msgBytes := mustHex(c.EdMsg)
+		h256 := sha256.Sum256(msgBytes)
+		pub256Any, err := x509.ParsePKIXPublicKey(mustHex(c.P256RcoreSpki))
+		if err != nil {
+			panic(err)
+		}
+		if !ecdsa.VerifyASN1(pub256Any.(*ecdsa.PublicKey), h256[:], mustHex(c.P256RcoreSig)) {
+			panic("Go failed to verify rcore ECDSA-P256 signature")
+		}
+		p256DhSk, err := ecdh.P256().NewPrivateKey(mustHex(c.P256Sk))
+		if err != nil {
+			panic(err)
+		}
+		p256DhPeer, err := ecdh.P256().NewPublicKey(mustHex(c.P256PeerSec1))
+		if err != nil {
+			panic(err)
+		}
+		p256Shared, err := p256DhSk.ECDH(p256DhPeer)
+		if err != nil {
+			panic(err)
+		}
+		goPriv256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		goSpki256, err := x509.MarshalPKIXPublicKey(&goPriv256.PublicKey)
+		if err != nil {
+			panic(err)
+		}
+		goSig256, err := ecdsa.SignASN1(rand.Reader, goPriv256, h256[:])
+		if err != nil {
+			panic(err)
+		}
+
+		// Verify rcore's ECDSA-P384 SPKI + DER sig and cross-check P-384 ECDH + Go sign -> rcore!
+		h384 := sha512.Sum384(msgBytes)
+		pub384Any, err := x509.ParsePKIXPublicKey(mustHex(c.P384RcoreSpki))
+		if err != nil {
+			panic(err)
+		}
+		if !ecdsa.VerifyASN1(pub384Any.(*ecdsa.PublicKey), h384[:], mustHex(c.P384RcoreSig)) {
+			panic("Go failed to verify rcore ECDSA-P384 signature")
+		}
+		p384DhSk, err := ecdh.P384().NewPrivateKey(mustHex(c.P384Sk))
+		if err != nil {
+			panic(err)
+		}
+		p384DhPeer, err := ecdh.P384().NewPublicKey(mustHex(c.P384PeerSec1))
+		if err != nil {
+			panic(err)
+		}
+		p384Shared, err := p384DhSk.ECDH(p384DhPeer)
+		if err != nil {
+			panic(err)
+		}
+		goPriv384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		goSpki384, err := x509.MarshalPKIXPublicKey(&goPriv384.PublicKey)
+		if err != nil {
+			panic(err)
+		}
+		goSig384, err := ecdsa.SignASN1(rand.Reader, goPriv384, h384[:])
+		if err != nil {
+			panic(err)
+		}
+
 		outs[i] = Out{
 			MlKem768Ek:  hex.EncodeToString(ek768.Bytes()),
 			MlKem768Ct:  hex.EncodeToString(ct768),
@@ -787,6 +879,12 @@ func main() {
 			HkdfOut:     hex.EncodeToString(hkdfOut),
 			Sha3_256:    hex.EncodeToString(s3[:]),
 			Shake256_64: hex.EncodeToString(shOut),
+			P256Ecdh:    hex.EncodeToString(p256Shared),
+			P256GoSpki:  hex.EncodeToString(goSpki256),
+			P256GoSig:   hex.EncodeToString(goSig256),
+			P384Ecdh:    hex.EncodeToString(p384Shared),
+			P384GoSpki:  hex.EncodeToString(goSpki384),
+			P384GoSig:   hex.EncodeToString(goSig384),
 		}
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(outs); err != nil {
@@ -797,7 +895,7 @@ func main() {
 """
 
 
-def _build_oracle_binary() -> Path:
+def _build_oracle_binaries() -> tuple[Path, Path]:
     cmd = [
         "bash",
         "./scripts/with-nix-env.sh",
@@ -811,12 +909,14 @@ def _build_oracle_binary() -> Path:
         "rcore-crypto",
         "--target",
         "x86_64-unknown-linux-gnu",
+        "--target",
+        "aarch64-unknown-linux-gnu",
         "--example",
         "crypto_oracle",
     ]
     res = subprocess.run(cmd, cwd=REPO_ROOT, check=False)
-    _expect(res.returncode == 0, "failed to build crypto_oracle example")
-    return ORACLE_BIN
+    _expect(res.returncode == 0, "failed to build x86_64 + aarch64 crypto_oracle examples")
+    return ORACLE_BIN, ARM64_ORACLE_BIN
 
 
 def _gate1_wycheproof() -> None:
@@ -1236,28 +1336,82 @@ def _diff_openssl(rcore: OracleClient, rng: random.Random) -> None:
     print(f"  PASS: {ossl_label} C oracle ({total} bidirectional cases, 0 mismatches)")
 
 
-def _diff_go(rcore: OracleClient, rng: random.Random) -> None:
+def _diff_go(rcore: OracleClient, rng: random.Random) -> None:  # noqa: PLR0915
     go_bin = require_tool("go")
     go_ver = _tool_version_line([go_bin, "version"]).split()[2]
-    go_cases_in = [
-        {
-            "mlkem768_seed": rng.randbytes(64).hex(),
-            "mlkem1024_seed": rng.randbytes(64).hex(),
-            "ed_seed": rng.randbytes(32).hex(),
-            "ed_msg": rng.randbytes(rng.randint(0, 512)).hex(),
-            "x_scalar": rng.randbytes(32).hex(),
-            "x_peer": rng.randbytes(32).hex(),
-            "aes_key": rng.randbytes(32).hex(),
-            "aes_iv": rng.randbytes(12).hex(),
-            "aes_aad": rng.randbytes(rng.randint(0, 64)).hex(),
-            "aes_pt": rng.randbytes(rng.randint(0, 1024)).hex(),
-            "hkdf_salt": rng.randbytes(rng.randint(1, 32)).hex(),
-            "hkdf_ikm": rng.randbytes(32).hex(),
-            "hkdf_info": rng.randbytes(16).hex(),
-            "sha3_data": rng.randbytes(rng.randint(0, 1024)).hex(),
-        }
-        for _ in range(10)
-    ]
+    g256_sec1 = bytes.fromhex(
+        "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    )
+    g384_sec1 = bytes.fromhex(
+        "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+        "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+    )
+    go_cases_in = []
+    rcore_ecdh_expected: list[tuple[bytes, bytes, bytes]] = []
+    for _ in range(10):
+        ed_msg = rng.randbytes(rng.randint(0, 512))
+        p256_sk = bytes([rng.randint(1, 0x7F)]) + rng.randbytes(31)
+        p256_peer_sk = bytes([rng.randint(1, 0x7F)]) + rng.randbytes(31)
+        st, peer256_rep = rcore.call(28, p256_peer_sk + g256_sec1 + struct.pack("<Q", 1) + b"")
+        _expect(st == 0, "rcore p256 peer keygen")
+        (sp_l,) = struct.unpack("<I", peer256_rep[:4])
+        p256_peer_sec1 = peer256_rep[4 + sp_l : 4 + sp_l + 65]
+
+        st, r256 = rcore.call(
+            28, p256_sk + p256_peer_sec1 + struct.pack("<Q", rng.getrandbits(64)) + ed_msg
+        )
+        _expect(st == 0, "rcore p256 sign/ecdh")
+        (sp256_l,) = struct.unpack("<I", r256[:4])
+        r256_spki = r256[4 : 4 + sp256_l]
+        r256_ecdh = r256[4 + sp256_l + 65 : 4 + sp256_l + 97]
+        (sig256_l,) = struct.unpack("<I", r256[4 + sp256_l + 97 : 8 + sp256_l + 97])
+        r256_sig = r256[8 + sp256_l + 97 : 8 + sp256_l + 97 + sig256_l]
+
+        p384_sk = bytes([rng.randint(1, 0x7F)]) + rng.randbytes(47)
+        p384_peer_sk = bytes([rng.randint(1, 0x7F)]) + rng.randbytes(47)
+        st, peer384_rep = rcore.call(30, p384_peer_sk + g384_sec1 + struct.pack("<Q", 1) + b"")
+        _expect(st == 0, "rcore p384 peer keygen")
+        (sp3_l,) = struct.unpack("<I", peer384_rep[:4])
+        p384_peer_sec1 = peer384_rep[4 + sp3_l : 4 + sp3_l + 97]
+
+        st, r384 = rcore.call(
+            30, p384_sk + p384_peer_sec1 + struct.pack("<Q", rng.getrandbits(64)) + ed_msg
+        )
+        _expect(st == 0, "rcore p384 sign/ecdh")
+        (sp384_l,) = struct.unpack("<I", r384[:4])
+        r384_spki = r384[4 : 4 + sp384_l]
+        r384_ecdh = r384[4 + sp384_l + 97 : 4 + sp384_l + 145]
+        (sig384_l,) = struct.unpack("<I", r384[4 + sp384_l + 145 : 8 + sp384_l + 145])
+        r384_sig = r384[8 + sp384_l + 145 : 8 + sp384_l + 145 + sig384_l]
+
+        rcore_ecdh_expected.append((ed_msg, r256_ecdh, r384_ecdh))
+        go_cases_in.append(
+            {
+                "mlkem768_seed": rng.randbytes(64).hex(),
+                "mlkem1024_seed": rng.randbytes(64).hex(),
+                "ed_seed": rng.randbytes(32).hex(),
+                "ed_msg": ed_msg.hex(),
+                "x_scalar": rng.randbytes(32).hex(),
+                "x_peer": rng.randbytes(32).hex(),
+                "aes_key": rng.randbytes(32).hex(),
+                "aes_iv": rng.randbytes(12).hex(),
+                "aes_aad": rng.randbytes(rng.randint(0, 64)).hex(),
+                "aes_pt": rng.randbytes(rng.randint(0, 1024)).hex(),
+                "hkdf_salt": rng.randbytes(rng.randint(1, 32)).hex(),
+                "hkdf_ikm": rng.randbytes(32).hex(),
+                "hkdf_info": rng.randbytes(16).hex(),
+                "sha3_data": rng.randbytes(rng.randint(0, 1024)).hex(),
+                "p256_sk": p256_sk.hex(),
+                "p256_peer_sec1": p256_peer_sec1.hex(),
+                "p256_rcore_spki": r256_spki.hex(),
+                "p256_rcore_sig": r256_sig.hex(),
+                "p384_sk": p384_sk.hex(),
+                "p384_peer_sec1": p384_peer_sec1.hex(),
+                "p384_rcore_spki": r384_spki.hex(),
+                "p384_rcore_sig": r384_sig.hex(),
+            }
+        )
     with tempfile.TemporaryDirectory(prefix="rcore_go_") as gtd:
         gpath = Path(gtd) / "main.go"
         gpath.write_text(GO_ORACLE_SRC)
@@ -1273,7 +1427,34 @@ def _diff_go(rcore: OracleClient, rng: random.Random) -> None:
         go_outs = json.loads(gres.stdout)
 
     go_checks = 0
-    for cin, gout in zip(go_cases_in, go_outs, strict=True):
+    for cin, gout, (ed_msg, exp_ecdh256, exp_ecdh384) in zip(
+        go_cases_in, go_outs, rcore_ecdh_expected, strict=True
+    ):
+        _expect(bytes.fromhex(gout["p256_ecdh"]) == exp_ecdh256, "go p256 ecdh")
+        _expect(bytes.fromhex(gout["p384_ecdh"]) == exp_ecdh384, "go p384 ecdh")
+        go_spki256 = bytes.fromhex(gout["p256_go_spki"])
+        go_sig256 = bytes.fromhex(gout["p256_go_sig"])
+        ver256 = (
+            struct.pack("<I", len(go_spki256))
+            + go_spki256
+            + struct.pack("<I", len(go_sig256))
+            + go_sig256
+            + ed_msg
+        )
+        _expect(rcore.call(18, ver256) == (0, b""), "rcore verify go p256 sig")
+
+        go_spki384 = bytes.fromhex(gout["p384_go_spki"])
+        go_sig384 = bytes.fromhex(gout["p384_go_sig"])
+        ver384 = (
+            struct.pack("<I", len(go_spki384))
+            + go_spki384
+            + struct.pack("<I", len(go_sig384))
+            + go_sig384
+            + ed_msg
+        )
+        _expect(rcore.call(27, ver384) == (0, b""), "rcore verify go p384 sig")
+        go_checks += 6
+
         s768 = bytes.fromhex(cin["mlkem768_seed"])
         st, r_out = rcore.call(20, b"\x01" + s768 + bytes(32))
         _expect(st == 0, "go mlkem768 status")
@@ -1344,16 +1525,33 @@ def _gate2_differential(oracle_bin: Path) -> None:
         rcore.close()
 
 
-def _gate3_ctgrind(oracle_bin: Path) -> None:
-    print("[Gate 3] Valgrind ctgrind secret-memory tainting audit (+ positive canary)...")
+def _arm64_memcheck_cmd(arm64_bin: Path, *extra_args: str) -> tuple[list[str], dict[str, str]]:
+    env = dict(os.environ)
+    if platform.machine() == "aarch64":
+        valgrind = require_tool("valgrind")
+        return [valgrind, *extra_args, str(arm64_bin)], env
+
+    qemu_arm = require_tool("qemu-aarch64")
+    vg_dir = require_env_path("RCORE_ARM64_VALGRIND_DIR")
+    vg_lib = vg_dir / "libexec" / "valgrind"
+    vg_bin = vg_dir / "bin" / "valgrind"
+    memcheck = vg_lib / "memcheck-arm64-linux"
+    _expect(memcheck.is_file(), f"missing Arm64 Valgrind memcheck tool at {memcheck}")
+    env["VALGRIND_LIB"] = str(vg_lib)
+    env["VALGRIND_LAUNCHER"] = str(vg_bin)
+    return [qemu_arm, "-cpu", "max", str(memcheck), *extra_args, str(arm64_bin)], env
+
+
+def _gate3_ctgrind(x86_oracle: Path, arm64_oracle: Path) -> None:
+    print("[Gate 3] Dual-ISA (x86_64 + aarch64) Valgrind ctgrind secret-memory tainting audit...")
     valgrind = require_tool("valgrind")
 
-    canary = subprocess.run(
+    canary_x86 = subprocess.run(
         [
             valgrind,
             f"--error-exitcode={VALGRIND_ERR_EXIT}",
             "--quiet",
-            str(oracle_bin),
+            str(x86_oracle),
             "--ctgrind-canary",
         ],
         capture_output=True,
@@ -1361,16 +1559,16 @@ def _gate3_ctgrind(oracle_bin: Path) -> None:
         check=False,
     )
     _expect(
-        canary.returncode == VALGRIND_ERR_EXIT,
-        f"ctgrind canary failed to fire (got exit {canary.returncode}, expected 99)",
+        canary_x86.returncode == VALGRIND_ERR_EXIT,
+        f"x86_64 ctgrind canary failed to fire (got exit {canary_x86.returncode}, expected 99)",
     )
 
-    audit = subprocess.run(
+    audit_x86 = subprocess.run(
         [
             valgrind,
             f"--error-exitcode={VALGRIND_ERR_EXIT}",
             "--track-origins=yes",
-            str(oracle_bin),
+            str(x86_oracle),
             "--ctgrind",
         ],
         capture_output=True,
@@ -1378,10 +1576,47 @@ def _gate3_ctgrind(oracle_bin: Path) -> None:
         check=False,
     )
     _expect(
-        audit.returncode == 0 and "ERROR SUMMARY: 0 errors from 0 contexts" in audit.stderr,
-        f"ctgrind audit failed (exit={audit.returncode}):\n{audit.stderr}",
+        audit_x86.returncode == 0 and "ERROR SUMMARY: 0 errors from 0 contexts" in audit_x86.stderr,
+        f"x86_64 ctgrind audit failed (exit={audit_x86.returncode}):\n{audit_x86.stderr}",
     )
-    print("  PASS: ctgrind canary fired (exit 99) and full audit reported 0 errors from 0 contexts")
+
+    arm_canary_cmd, arm_env = _arm64_memcheck_cmd(
+        arm64_oracle,
+        f"--error-exitcode={VALGRIND_ERR_EXIT}",
+        "--quiet",
+    )
+    canary_arm = subprocess.run(
+        [*arm_canary_cmd, "--ctgrind-canary"],
+        env=arm_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    _expect(
+        canary_arm.returncode == VALGRIND_ERR_EXIT,
+        f"aarch64 ctgrind canary failed to fire (got exit {canary_arm.returncode}, expected 99)",
+    )
+
+    arm_audit_cmd, arm_env2 = _arm64_memcheck_cmd(
+        arm64_oracle,
+        f"--error-exitcode={VALGRIND_ERR_EXIT}",
+        "--track-origins=yes",
+    )
+    audit_arm = subprocess.run(
+        [*arm_audit_cmd, "--ctgrind"],
+        env=arm_env2,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    _expect(
+        audit_arm.returncode == 0 and "ERROR SUMMARY: 0 errors from 0 contexts" in audit_arm.stderr,
+        f"aarch64 ctgrind audit failed (exit={audit_arm.returncode}):\n{audit_arm.stderr}",
+    )
+    print(
+        "  PASS: x86_64 + aarch64 ctgrind canaries fired (exit 99) and both audits "
+        "reported 0 errors from 0 contexts"
+    )
 
 
 def _disassemble_symbol(objdump: str, binary: Path, symbol_substr: str) -> list[str]:
@@ -1405,13 +1640,113 @@ def _disassemble_symbol(objdump: str, binary: Path, symbol_substr: str) -> list[
     return lines
 
 
-def _gate4_dudect_and_asm(oracle_bin: Path) -> None:
-    print("[Gate 4] Dudect Welch's t-test timing + llvm-objdump branchless/div-free ASM audit...")
+def _audit_x86_64_asm(objdump: str, x86_oracle: Path) -> None:
+    cond_jumps = re.compile(r"\b(je|jne|jz|jnz|jl|jle|jg|jge|jb|jbe|ja|jae|js|jns|jo|jno|jp|jnp)\b")
+    for sym in (
+        "rcore_audit_ct_eq",
+        "rcore_audit_ct_select_u64",
+        "rcore_audit_ct_cmov_32",
+        "rcore_audit_ct_lookup_16",
+    ):
+        insns = _disassemble_symbol(objdump, x86_oracle, sym)
+        _expect(bool(insns), f"x86_64 audit anchor symbol not found in binary: {sym}")
+        bad = [ln for ln in insns if cond_jumps.search(ln.split("\t")[-1])]
+        if sym == "rcore_audit_ct_lookup_16":
+            jo_insns = [ln for ln in bad if re.search(r"\b(jo|jno)\b", ln.split("\t")[-1])]
+            _expect(
+                len(bad) <= 1 and not jo_insns,
+                f"unexpected branches in x86_64 {sym}:\n" + "\n".join(bad),
+            )
+        else:
+            _expect(not bad, f"conditional jump found in x86_64 {sym}:\n" + "\n".join(bad))
+
+    div_re = re.compile(r"\b(div|idiv)[blqw]?\b")
+    for sym in (
+        "rcore_audit_mlkem_poly",
+        "__audit_mlkem_poly_ops",
+        "rcore_audit_mldsa_poly",
+        "__audit_mldsa_poly_ops",
+        "rcore_audit_p256_sign",
+        "__audit_p256_sign_ct",
+        "rcore_audit_p384_sign",
+        "__audit_p384_sign_ct",
+        "rcore_audit_poly1305_mac",
+        "rcore_audit_x25519_dh",
+        "rcore_audit_rsa_verify",
+    ):
+        insns = _disassemble_symbol(objdump, x86_oracle, sym)
+        _expect(bool(insns), f"x86_64 division-audit symbol missing from binary: {sym}")
+        bad_div = [ln for ln in insns if div_re.search(ln.split("\t")[-1])]
+        _expect(
+            not bad_div,
+            f"division instruction found in x86_64 {sym}:\n" + "\n".join(bad_div),
+        )
+
+
+def _audit_aarch64_asm(objdump: str, arm64_oracle: Path) -> None:
+    arm_cond_br = re.compile(
+        r"\b(b\.(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv)|cbz|cbnz|tbz|tbnz)\b"
+    )
+    for sym in (
+        "rcore_audit_ct_eq",
+        "rcore_audit_ct_select_u64",
+        "rcore_audit_ct_cmov_32",
+        "rcore_audit_ct_lookup_16",
+        "subtle::ct_lookup::<[u8; 16]>",
+    ):
+        insns = _disassemble_symbol(objdump, arm64_oracle, sym)
+        _expect(bool(insns), f"aarch64 audit anchor symbol not found in binary: {sym}")
+        bad = [ln for ln in insns if arm_cond_br.search(ln.split("\t")[-1])]
+        if "ct_lookup" in sym:
+            ov_insns = [ln for ln in bad if re.search(r"\bb\.(?:vs|vc)\b", ln.split("\t")[-1])]
+            _expect(
+                len(bad) <= 1 and not ov_insns,
+                f"unexpected branches in aarch64 {sym}:\n" + "\n".join(bad),
+            )
+        else:
+            _expect(not bad, f"conditional branch found in aarch64 {sym}:\n" + "\n".join(bad))
+
+    arm_div_re = re.compile(r"\b(udiv|sdiv)\b")
+    for sym in (
+        "rcore_audit_mlkem_poly",
+        "__audit_mlkem_poly_ops",
+        "__rcore_isa_arm_neon_mlkem_ntt",
+        "__rcore_isa_arm_neon_mlkem_inv_ntt",
+        "__rcore_isa_arm_neon_mlkem_mul_ntt_acc",
+        "rcore_audit_mldsa_poly",
+        "__audit_mldsa_poly_ops",
+        "__rcore_isa_arm_neon_mldsa_ntt",
+        "__rcore_isa_arm_neon_mldsa_inv_ntt",
+        "__rcore_isa_arm_neon_mldsa_mul_ntt",
+        "__rcore_isa_arm_neon_mldsa_row_dot",
+        "rcore_audit_p256_sign",
+        "__audit_p256_sign_ct",
+        "rcore_audit_p384_sign",
+        "__audit_p384_sign_ct",
+        "rcore_audit_poly1305_mac",
+        "__rcore_isa_arm_neon_poly1305_quads",
+        "rcore_audit_x25519_dh",
+        "rcore_audit_rsa_verify",
+    ):
+        insns = _disassemble_symbol(objdump, arm64_oracle, sym)
+        _expect(bool(insns), f"aarch64 division-audit symbol missing from binary: {sym}")
+        bad_div = [ln for ln in insns if arm_div_re.search(ln.split("\t")[-1])]
+        _expect(
+            not bad_div,
+            f"udiv/sdiv instruction found in aarch64 {sym}:\n" + "\n".join(bad_div),
+        )
+
+
+def _gate4_dudect_and_asm(x86_oracle: Path, arm64_oracle: Path) -> None:
+    print(
+        "[Gate 4] Dudect Welch's t-test timing + dual-ISA (x86_64 + aarch64) "
+        "llvm-objdump ASM audit..."
+    )
     # Allow 1 automatic retry if transient OS/VM jitter spikes Welch's t on a shared runner.
     max_attempts = 2
     for attempt in range(1, max_attempts + 1):
         dudect = subprocess.run(
-            [str(oracle_bin), "--dudect"], capture_output=True, text=True, check=False
+            [str(x86_oracle), "--dudect"], capture_output=True, text=True, check=False
         )
         warn_lines: list[str] = []
         for line in dudect.stdout.splitlines():
@@ -1427,80 +1762,79 @@ def _gate4_dudect_and_asm(oracle_bin: Path) -> None:
             raise ScriptError(f"Dudect timing threshold exceeded: {reason}")
 
     objdump = _resolve_llvm_objdump()
-
-    cond_jumps = re.compile(r"\b(je|jne|jz|jnz|jl|jle|jg|jge|jb|jbe|ja|jae|js|jns|jo|jno|jp|jnp)\b")
-    for sym in (
-        "rcore_audit_ct_eq",
-        "rcore_audit_ct_select_u64",
-        "rcore_audit_ct_cmov_32",
-        "rcore_audit_ct_lookup_16",
-    ):
-        insns = _disassemble_symbol(objdump, oracle_bin, sym)
-        _expect(bool(insns), f"audit anchor symbol not found in binary: {sym}")
-        bad = [ln for ln in insns if cond_jumps.search(ln.split("\t")[-1])]
-        if sym == "rcore_audit_ct_lookup_16":
-            # At most 1 table-len loop-counter back-edge jump; zero `jo`/`jno` overflow traps.
-            jo_insns = [ln for ln in bad if re.search(r"\b(jo|jno)\b", ln.split("\t")[-1])]
-            _expect(
-                len(bad) <= 1 and not jo_insns,
-                f"unexpected branches in {sym}:\n" + "\n".join(bad),
-            )
-        else:
-            _expect(not bad, f"conditional jump found in {sym}:\n" + "\n".join(bad))
-    print("  PASS: llvm-objdump verified branchless subtle ops (zero secret/overflow branches)")
-
-    div_re = re.compile(r"\b(div|idiv)[blqw]?\b")
-    for sym in (
-        "rcore_audit_mlkem_poly",
-        "__audit_mlkem_poly_ops",
-        "rcore_audit_mldsa_poly",
-        "__audit_mldsa_poly_ops",
-    ):
-        insns = _disassemble_symbol(objdump, oracle_bin, sym)
-        _expect(bool(insns), f"Poly division-audit symbol missing from binary: {sym}")
-        bad_div = [ln for ln in insns if div_re.search(ln.split("\t")[-1])]
-        _expect(not bad_div, f"division instruction found in {sym}:\n" + "\n".join(bad_div))
+    _audit_x86_64_asm(objdump, x86_oracle)
+    _audit_aarch64_asm(objdump, arm64_oracle)
     print(
-        "  PASS: llvm-objdump verified ZERO div/idiv instructions in ML-KEM & ML-DSA Poly kernels"
+        "  PASS: llvm-objdump verified branchless subtle::* ops on x86_64 + aarch64 "
+        "(zero secret/overflow branches)"
+    )
+    print(
+        "  PASS: llvm-objdump verified ZERO div/idiv/udiv/sdiv instructions across "
+        "x86_64 + aarch64 ML-KEM, ML-DSA, ECDSA-P256/P384, Poly1305, X25519 & RSA kernels"
     )
 
 
-def _gate5_zeroize(oracle_bin: Path) -> None:
-    print("[Gate 5] Volatile zeroization runtime + disassembly audit...")
-    res = subprocess.run([str(oracle_bin), "--zeroize"], capture_output=True, text=True, check=True)
-    _expect("zeroize ok" in res.stdout, f"zeroize check failed: {res.stdout}")
+def _gate5_zeroize(x86_oracle: Path, arm64_oracle: Path) -> None:
+    print(
+        "[Gate 5] Dual-ISA (x86_64 + aarch64) volatile zeroization runtime + disassembly audit..."
+    )
+    res = subprocess.run([str(x86_oracle), "--zeroize"], capture_output=True, text=True, check=True)
+    _expect("zeroize ok" in res.stdout, f"x86_64 zeroize check failed: {res.stdout}")
+    if platform.machine() == "aarch64":
+        arm_cmd = [str(arm64_oracle), "--zeroize"]
+    else:
+        qemu_arm = require_tool("qemu-aarch64")
+        arm_cmd = [qemu_arm, "-cpu", "max", str(arm64_oracle), "--zeroize"]
+    res_arm = subprocess.run(arm_cmd, capture_output=True, text=True, check=True)
+    _expect("zeroize ok" in res_arm.stdout, f"aarch64 zeroize check failed: {res_arm.stdout}")
+
     objdump = _resolve_llvm_objdump()
-    total_stores = 0
-    for sym in ("rcore_audit_zeroize_64", "rcore_audit_secret_drop_32"):
-        insns = _disassemble_symbol(objdump, oracle_bin, sym)
-        _expect(bool(insns), f"{sym} not found in binary")
-        stores = [
+    x86_stores = 0
+    arm_stores = 0
+    arm_store_re = re.compile(r"\b(strb|strh|str|stp|st1|zeroize_bytes)\b")
+    for sym in (
+        "rcore_audit_zeroize_64",
+        "rcore_audit_secret_drop_32",
+        "rcore_audit_ecdsa_p256_zeroize",
+    ):
+        insns_x86 = _disassemble_symbol(objdump, x86_oracle, sym)
+        _expect(bool(insns_x86), f"x86_64 {sym} not found in binary")
+        stores_x86 = [
             ln
-            for ln in insns
+            for ln in insns_x86
             if "stos" in ln
             or "zeroize_bytes" in ln
             or ("mov" in ln and ("$0x0" in ln or "xmm" in ln or "ymm" in ln or "zmm" in ln))
         ]
         _expect(
-            bool(stores),
-            f"{sym} zeroization stores appear eliminated by DSE:\n" + "\n".join(insns),
+            bool(stores_x86),
+            f"x86_64 {sym} zeroization stores appear eliminated by DSE:\n" + "\n".join(insns_x86),
         )
-        total_stores += len(stores)
+        x86_stores += len(stores_x86)
+
+        insns_arm = _disassemble_symbol(objdump, arm64_oracle, sym)
+        _expect(bool(insns_arm), f"aarch64 {sym} not found in binary")
+        stores_arm = [ln for ln in insns_arm if arm_store_re.search(ln)]
+        _expect(
+            bool(stores_arm),
+            f"aarch64 {sym} zeroization stores appear eliminated by DSE:\n" + "\n".join(insns_arm),
+        )
+        arm_stores += len(stores_arm)
     print(
-        f"  PASS: volatile zeroize + SecretBytes::drop verified "
-        f"({total_stores} preserved store/call ops)"
+        f"  PASS: volatile zeroize + SecretBytes::drop verified on x86_64 ({x86_stores} ops) "
+        f"and aarch64 ({arm_stores} ops)"
     )
 
 
 def main() -> int:
     os.chdir(REPO_ROOT)
     _gate1_wycheproof()
-    oracle_bin = _build_oracle_binary()
-    _gate2_differential(oracle_bin)
-    _gate3_ctgrind(oracle_bin)
-    _gate4_dudect_and_asm(oracle_bin)
-    _gate5_zeroize(oracle_bin)
-    print("verify_crypto ok (all 5 gates passed)")
+    x86_oracle, arm64_oracle = _build_oracle_binaries()
+    _gate2_differential(x86_oracle)
+    _gate3_ctgrind(x86_oracle, arm64_oracle)
+    _gate4_dudect_and_asm(x86_oracle, arm64_oracle)
+    _gate5_zeroize(x86_oracle, arm64_oracle)
+    print("verify_crypto ok (all 5 gates passed across x86_64 + aarch64)")
     return 0
 
 

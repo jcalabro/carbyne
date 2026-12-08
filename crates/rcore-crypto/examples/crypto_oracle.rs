@@ -17,18 +17,21 @@
 )]
 
 use core::hint::black_box;
+use core::mem::MaybeUninit;
 
 use rcore_alloc::{Align, MemoryMap, Scratch};
+use rcore_bytes::ByteBuf;
 use rcore_crypto::{
     Aes128Gcm, Aes256Gcm, Argon2Params, Argon2Variant, Blake2b, Blake3, ChaCha20Poly1305,
-    EcdsaP256VerifyingKey, EcdsaP384VerifyingKey, Ed25519SigningKey, Ed25519VerifyingKey,
-    HkdfSha256, HmacSha256, MlDsa44, MlDsa44Signature, MlDsa44VerifyingKey, MlDsa65,
-    MlDsa65Signature, MlDsa65VerifyingKey, MlDsa87, MlDsa87Signature, MlDsa87VerifyingKey,
-    MlKem512, MlKem512Ciphertext, MlKem768, MlKem768Ciphertext, MlKem1024, MlKem1024Ciphertext,
-    Poly1305, RsaHash, RsaPublicKey, SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512,
-    Shake128, Shake256, X25519MlKem768, X25519MlKem768Ciphertext, X25519MlKem768PublicKey,
-    X25519PublicKey, X25519SecretKey, XChaCha20Poly1305, argon2id_in, chacha20_xor_in_place,
-    ct_cmov_bytes, ct_eq, ct_lookup, ct_select, hchacha20, zeroize_bytes,
+    EcdsaP256SigningKey, EcdsaP256VerifyingKey, EcdsaP384SigningKey, EcdsaP384VerifyingKey,
+    Ed25519SigningKey, Ed25519VerifyingKey, HkdfSha256, HmacSha256, MlDsa44, MlDsa44Signature,
+    MlDsa44VerifyingKey, MlDsa65, MlDsa65Signature, MlDsa65VerifyingKey, MlDsa87, MlDsa87Signature,
+    MlDsa87VerifyingKey, MlKem512, MlKem512Ciphertext, MlKem768, MlKem768Ciphertext, MlKem1024,
+    MlKem1024Ciphertext, P256PublicKey, P256SecretKey, P384PublicKey, P384SecretKey, Poly1305,
+    RsaHash, RsaPublicKey, SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512, Shake128,
+    Shake256, X25519MlKem768, X25519MlKem768Ciphertext, X25519MlKem768PublicKey, X25519PublicKey,
+    X25519SecretKey, XChaCha20Poly1305, argon2id_in, chacha20_xor_in_place, ct_cmov_bytes, ct_eq,
+    ct_lookup, ct_select, hchacha20, zeroize_bytes,
 };
 use rcore_rand::Rng;
 #[cfg(not(target_arch = "x86_64"))]
@@ -80,6 +83,44 @@ fn rcore_audit_mlkem_poly(a: &mut [i16; 256], b: &[i16; 256]) {
 #[inline(never)]
 fn rcore_audit_mldsa_poly(a: &mut [i32; 256], b: &[i32; 256]) -> u8 {
     rcore_crypto::mldsa::__audit_mldsa_poly_ops(a, b)
+}
+
+#[inline(never)]
+fn rcore_audit_p256_sign(sk: &[u8; 32], dig: &[u8; 32], k: &[u8; 32]) -> (u8, [u8; 64]) {
+    let (ok, sig) = rcore_crypto::p256::__audit_p256_sign_ct(sk, dig, k);
+    (ok.unwrap_u8(), sig)
+}
+
+#[inline(never)]
+fn rcore_audit_p384_sign(sk: &[u8; 48], dig: &[u8; 48], k: &[u8; 48]) -> (u8, [u8; 96]) {
+    let (ok, sig) = rcore_crypto::p384::__audit_p384_sign_ct(sk, dig, k);
+    (ok.unwrap_u8(), sig)
+}
+
+#[inline(never)]
+fn rcore_audit_ecdsa_p256_zeroize(sk: &mut EcdsaP256SigningKey) {
+    use rcore_crypto::Zeroize as _;
+    sk.zeroize();
+}
+
+#[inline(never)]
+fn rcore_audit_poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    let mut poly = Poly1305::new(key);
+    poly.update(msg);
+    poly.finalize()
+}
+
+#[inline(never)]
+fn rcore_audit_x25519_dh(sk: &[u8; 32], peer: &[u8; 32]) -> Option<[u8; 32]> {
+    X25519SecretKey::from_bytes(*sk)
+        .diffie_hellman(&X25519PublicKey::from_bytes(*peer))
+        .ok()
+        .map(|s| *s.as_bytes())
+}
+
+#[inline(never)]
+fn rcore_audit_rsa_verify(pk: &RsaPublicKey, msg: &[u8], sig: &[u8]) -> bool {
+    pk.verify_pss(RsaHash::Sha256, msg, sig).is_ok()
 }
 
 // =============================================================================
@@ -140,10 +181,64 @@ fn valgrind_make_mem_defined(buf: &[u8]) {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+fn valgrind_make_mem_undefined(buf: &[u8]) {
+    const VG_USERREQ_MAKE_MEM_UNDEFINED: usize = 0x4D43_0001;
+    let args: [usize; 6] = [
+        VG_USERREQ_MAKE_MEM_UNDEFINED,
+        buf.as_ptr() as usize,
+        buf.len(),
+        0,
+        0,
+        0,
+    ];
+    // SAFETY: Valgrind AArch64 client-request sequence; architecturally a pure NOP outside Valgrind.
+    unsafe {
+        core::arch::asm!(
+            "ror x12, x12, #3",
+            "ror x12, x12, #13",
+            "ror x12, x12, #51",
+            "ror x12, x12, #61",
+            "orr x10, x10, x10",
+            inout("x3") 0usize => _,
+            in("x4") args.as_ptr(),
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+fn valgrind_make_mem_defined(buf: &[u8]) {
+    const VG_USERREQ_MAKE_MEM_DEFINED: usize = 0x4D43_0002;
+    let args: [usize; 6] = [
+        VG_USERREQ_MAKE_MEM_DEFINED,
+        buf.as_ptr() as usize,
+        buf.len(),
+        0,
+        0,
+        0,
+    ];
+    // SAFETY: Valgrind AArch64 client-request sequence; architecturally a pure NOP outside Valgrind.
+    unsafe {
+        core::arch::asm!(
+            "ror x12, x12, #3",
+            "ror x12, x12, #13",
+            "ror x12, x12, #51",
+            "ror x12, x12, #61",
+            "orr x10, x10, x10",
+            inout("x3") 0usize => _,
+            in("x4") args.as_ptr(),
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const fn valgrind_make_mem_undefined(_buf: &[u8]) {}
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const fn valgrind_make_mem_defined(_buf: &[u8]) {}
 
 fn run_ctgrind_canary() -> i32 {
@@ -300,6 +395,61 @@ fn run_ctgrind_audit() -> i32 {
     valgrind_make_mem_defined(&b2_tag);
     valgrind_make_mem_defined(&b3_tag);
     let _ = black_box((hmac_tag[0], okm[0], b2_tag[0], b3_tag[0]));
+
+    // 10. ECDSA-P256 & ECDSA-P384 candidate signing + P-256/P-384 ECDHE with tainted private scalars & nonces!
+    {
+        let mut rng_ec = Rng::from_u64(0xEC00_C761);
+        let peer256 = P256SecretKey::generate(&mut rng_ec).public_key();
+        let peer384 = P384SecretKey::generate(&mut rng_ec).public_key();
+
+        let sk256_bytes = [0x42u8; 32];
+        let dig256 = [0x19u8; 32];
+        let k256_bytes = [0x73u8; 32];
+        let ecdh256 = P256SecretKey::from_bytes(&sk256_bytes).unwrap();
+        valgrind_make_mem_undefined(&sk256_bytes);
+        valgrind_make_mem_undefined(&k256_bytes);
+        let (ok256, rs256) =
+            rcore_crypto::p256::__audit_p256_sign_ct(&sk256_bytes, &dig256, &k256_bytes);
+        let ok256_u8 = ok256.unwrap_u8();
+        valgrind_make_mem_defined(core::slice::from_ref(&ok256_u8));
+        valgrind_make_mem_defined(&rs256);
+
+        let ecdh256_ptr = (&raw const ecdh256).cast::<u8>();
+        // SAFETY: `P256SecretKey` is 32 bytes (`[u64; 4]`) on the stack; marking it undefined tests branchless ECDH.
+        #[allow(unsafe_code)]
+        let ecdh256_raw = unsafe { core::slice::from_raw_parts(ecdh256_ptr, 32) };
+        valgrind_make_mem_undefined(ecdh256_raw);
+        let (dh256_ok, dh256_ss) = ecdh256.diffie_hellman_ct(&peer256);
+        let dh256_u8 = dh256_ok.unwrap_u8();
+        valgrind_make_mem_defined(core::slice::from_ref(&dh256_u8));
+        valgrind_make_mem_defined(dh256_ss.expose_secret());
+        valgrind_make_mem_defined(ecdh256_raw);
+        let _ = black_box((ok256_u8, rs256[0], dh256_u8, dh256_ss.expose_secret()[0]));
+
+        let sk384_bytes = [0x37u8; 48];
+        let dig384 = [0x5Au8; 48];
+        let k384_bytes = [0x6Cu8; 48];
+        let ecdh384 = P384SecretKey::from_bytes(&sk384_bytes).unwrap();
+        valgrind_make_mem_undefined(&sk384_bytes);
+        valgrind_make_mem_undefined(&k384_bytes);
+        let (ok384, rs384) =
+            rcore_crypto::p384::__audit_p384_sign_ct(&sk384_bytes, &dig384, &k384_bytes);
+        let ok384_u8 = ok384.unwrap_u8();
+        valgrind_make_mem_defined(core::slice::from_ref(&ok384_u8));
+        valgrind_make_mem_defined(&rs384);
+
+        let ecdh384_ptr = (&raw const ecdh384).cast::<u8>();
+        // SAFETY: `P384SecretKey` is 48 bytes (`[u64; 6]`) on the stack; marking it undefined tests branchless ECDH.
+        #[allow(unsafe_code)]
+        let ecdh384_raw = unsafe { core::slice::from_raw_parts(ecdh384_ptr, 48) };
+        valgrind_make_mem_undefined(ecdh384_raw);
+        let (dh384_ok, dh384_ss) = ecdh384.diffie_hellman_ct(&peer384);
+        let dh384_u8 = dh384_ok.unwrap_u8();
+        valgrind_make_mem_defined(core::slice::from_ref(&dh384_u8));
+        valgrind_make_mem_defined(dh384_ss.expose_secret());
+        valgrind_make_mem_defined(ecdh384_raw);
+        let _ = black_box((ok384_u8, rs384[0], dh384_u8, dh384_ss.expose_secret()[0]));
+    }
 
     let _ = write_stdout_all(b"ctgrind ok\n");
     0
@@ -707,12 +857,35 @@ fn run_dudect_suite() -> i32 {
         );
     }
 
+    // 10. ECDSA-P256 candidate signing: low-weight scalar/nonce (`0x01..`) vs high-weight (`0x7F..`)
+    {
+        let mut state = (CacheAligned([0x01u8; 32]), CacheAligned([0x01u8; 32]));
+        let dig = [0x42u8; 32];
+        all_ok &= run_dudect_check(
+            b"ecdsa_p256_sign",
+            2_500,
+            &mut rng,
+            &mut state,
+            |cls, (sk_slot, k_slot), _| {
+                sk_slot.0 = if cls { [0x01u8; 32] } else { [0x7Fu8; 32] };
+                k_slot.0 = if cls { [0x02u8; 32] } else { [0x7Eu8; 32] };
+            },
+            |(sk_slot, k_slot)| {
+                let _ = black_box(rcore_crypto::p256::__audit_p256_sign_ct(
+                    black_box(&sk_slot.0),
+                    black_box(&dig),
+                    black_box(&k_slot.0),
+                ));
+            },
+        );
+    }
+
     let _ = write_stdout_all(if all_ok {
         b"dudect ok\n"
     } else {
         b"dudect failed\n"
     });
-    if all_ok { 0 } else { 1 }
+    i32::from(!all_ok)
 }
 
 fn run_zeroize_check() -> i32 {
@@ -722,6 +895,8 @@ fn run_zeroize_check() -> i32 {
         return 1;
     }
     rcore_audit_secret_drop_32(SecretBytes::new([0xCDu8; 32]));
+    let mut ec_sk = EcdsaP256SigningKey::from_bytes(&[0x42u8; 32]).unwrap();
+    rcore_audit_ecdsa_p256_zeroize(&mut ec_sk);
     let _ = write_stdout_all(b"zeroize ok\n");
     0
 }
@@ -1292,6 +1467,78 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                 .is_ok();
             write_reply(u8::from(!ok), &[]);
         }
+        28 => {
+            // ECDSA-P256 + ECDHE P-256 (req = 32B sk || 65B peer_sec1 || 8B rng_seed || msg)
+            // Returns: u32 spki_len || spki || 65B my_sec1 || 32B ecdh_shared || u32 der_sig_len || der_sig
+            let sk_b: &[u8; 32] = req[0..32].try_into().unwrap();
+            let peer_b = &req[32..97];
+            let seed = u64::from_le_bytes(req[97..105].try_into().unwrap());
+            let msg = &req[105..];
+            let sk = EcdsaP256SigningKey::from_bytes(sk_b).unwrap();
+            let dh_sk = P256SecretKey::from_bytes(sk_b).unwrap();
+            let peer_pk = P256PublicKey::from_sec1_uncompressed(peer_b).unwrap();
+            let shared = dh_sk.diffie_hellman(&peer_pk).unwrap();
+            let mut rng = Rng::from_u64(seed);
+            let sig = sk.sign(msg, &mut rng);
+            let (der_sig, der_len) = sig.to_der_bytes();
+            let mut spki_raw = [MaybeUninit::<u8>::uninit(); 160];
+            let mut spki_bb = ByteBuf::from_uninit_slice(&mut spki_raw);
+            sk.verifying_key().write_spki_der(&mut spki_bb).unwrap();
+            let spki = spki_bb.as_bytes();
+            let my_sec1 = sk.verifying_key().to_sec1_uncompressed();
+            let mut pos = 0usize;
+            #[allow(clippy::cast_possible_truncation)]
+            out[pos..pos + 4].copy_from_slice(&(spki.len() as u32).to_le_bytes());
+            pos += 4;
+            out[pos..pos + spki.len()].copy_from_slice(spki);
+            pos += spki.len();
+            out[pos..pos + 65].copy_from_slice(&my_sec1);
+            pos += 65;
+            out[pos..pos + 32].copy_from_slice(shared.expose_secret());
+            pos += 32;
+            #[allow(clippy::cast_possible_truncation)]
+            out[pos..pos + 4].copy_from_slice(&(der_len as u32).to_le_bytes());
+            pos += 4;
+            out[pos..pos + der_len].copy_from_slice(&der_sig[..der_len]);
+            pos += der_len;
+            write_reply(0, &out[..pos]);
+        }
+        30 => {
+            // ECDSA-P384 + ECDHE P-384 (req = 48B sk || 97B peer_sec1 || 8B rng_seed || msg)
+            // Returns: u32 spki_len || spki || 97B my_sec1 || 48B ecdh_shared || u32 der_sig_len || der_sig
+            let sk_b: &[u8; 48] = req[0..48].try_into().unwrap();
+            let peer_b = &req[48..145];
+            let seed = u64::from_le_bytes(req[145..153].try_into().unwrap());
+            let msg = &req[153..];
+            let sk = EcdsaP384SigningKey::from_bytes(sk_b).unwrap();
+            let dh_sk = P384SecretKey::from_bytes(sk_b).unwrap();
+            let peer_pk = P384PublicKey::from_sec1_uncompressed(peer_b).unwrap();
+            let shared = dh_sk.diffie_hellman(&peer_pk).unwrap();
+            let mut rng = Rng::from_u64(seed);
+            let sig = sk.sign(msg, &mut rng);
+            let (der_sig, der_len) = sig.to_der_bytes();
+            let mut spki_raw = [MaybeUninit::<u8>::uninit(); 192];
+            let mut spki_bb = ByteBuf::from_uninit_slice(&mut spki_raw);
+            sk.verifying_key().write_spki_der(&mut spki_bb).unwrap();
+            let spki = spki_bb.as_bytes();
+            let my_sec1 = sk.verifying_key().to_sec1_uncompressed();
+            let mut pos = 0usize;
+            #[allow(clippy::cast_possible_truncation)]
+            out[pos..pos + 4].copy_from_slice(&(spki.len() as u32).to_le_bytes());
+            pos += 4;
+            out[pos..pos + spki.len()].copy_from_slice(spki);
+            pos += spki.len();
+            out[pos..pos + 97].copy_from_slice(&my_sec1);
+            pos += 97;
+            out[pos..pos + 48].copy_from_slice(shared.expose_secret());
+            pos += 48;
+            #[allow(clippy::cast_possible_truncation)]
+            out[pos..pos + 4].copy_from_slice(&(der_len as u32).to_le_bytes());
+            pos += 4;
+            out[pos..pos + der_len].copy_from_slice(&der_sig[..der_len]);
+            pos += der_len;
+            write_reply(0, &out[..pos]);
+        }
         29 => {
             // XChaCha20-Poly1305 (req = 32B key || 24B nonce || u32 aad_len || aad || pt)
             // Returns 32B HChaCha20 subkey || ct || 16B tag (and verifies roundtrip decrypt!).
@@ -1328,16 +1575,22 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
 
 fn main(args: ProcessArgs) -> i32 {
     // Keep audit anchors live against GC/LTO so `llvm-objdump` always finds them.
-    let _ = black_box((
-        rcore_audit_ct_eq as *const (),
-        rcore_audit_ct_select_u64 as *const (),
-        rcore_audit_ct_cmov_32 as *const (),
-        rcore_audit_ct_lookup_16 as *const (),
-        rcore_audit_zeroize_64 as *const (),
-        rcore_audit_secret_drop_32 as *const (),
-        rcore_audit_mlkem_poly as *const (),
-        rcore_audit_mldsa_poly as *const (),
-    ));
+    let _ = black_box([
+        rcore_audit_ct_eq as *const () as usize,
+        rcore_audit_ct_select_u64 as *const () as usize,
+        rcore_audit_ct_cmov_32 as *const () as usize,
+        rcore_audit_ct_lookup_16 as *const () as usize,
+        rcore_audit_zeroize_64 as *const () as usize,
+        rcore_audit_secret_drop_32 as *const () as usize,
+        rcore_audit_ecdsa_p256_zeroize as *const () as usize,
+        rcore_audit_mlkem_poly as *const () as usize,
+        rcore_audit_mldsa_poly as *const () as usize,
+        rcore_audit_p256_sign as *const () as usize,
+        rcore_audit_p384_sign as *const () as usize,
+        rcore_audit_poly1305_mac as *const () as usize,
+        rcore_audit_x25519_dh as *const () as usize,
+        rcore_audit_rsa_verify as *const () as usize,
+    ]);
     match args.arg(1) {
         Some(b"--oracle") => run_oracle(&args),
         Some(b"--ctgrind") => run_ctgrind_audit(),

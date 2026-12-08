@@ -18,7 +18,8 @@ use rcore_runtime::thread::{self, ThreadConfig, ThreadError, ThreadStack};
 #[cfg(not(miri))]
 use rcore_runtime::uring::KernelCapMask;
 use rcore_runtime::{
-    CoreInfo, ShardConfig, ShardExecutor, TopologyConfig, TopologyMap, parse_cpu_list,
+    CoreInfo, InlineSlabConfig, ShardConfig, ShardExecutor, TopologyConfig, TopologyMap,
+    parse_cpu_list,
 };
 #[cfg(not(miri))]
 use rcore_runtime::{
@@ -858,7 +859,7 @@ enum WireMsg<'a> {
 #[allow(clippy::too_many_lines)]
 fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri_weak_only: bool) {
     let map_bytes = if cfg!(miri) {
-        4 * 1024 * 1024
+        768 * 1024
     } else {
         12 * 1024 * 1024
     };
@@ -905,7 +906,7 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
 
     // Pre-split disjoint sub-arenas (`1.5 MiB` per shard) for each worker thread's `IoPool` + `ShardExecutor`.
     let mut shard_arenas = [const { None }; 4];
-    let sub_bytes = if cfg!(miri) { 1024 * 1024 } else { 1536 * 1024 };
+    let sub_bytes = if cfg!(miri) { 256 * 1024 } else { 1536 * 1024 };
     for slot in shard_arenas.iter_mut().take(n) {
         let Ok(sub) = arena.split(sub_bytes, Align::PAGE_4K) else {
             fail(85, b"split per-shard sub-arena failed");
@@ -954,7 +955,9 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
             let rx_sum = &total_checksum;
 
             let Ok(h) = s.spawn(st_ref, ThreadConfig::new(), move || {
-                let Ok(pool_val) = IoPool::new_in(&mut sub_arena, IoPoolConfig::page_4k(12, 4096))
+                let pool_bufs = if cfg!(miri) { 3 } else { 12 };
+                let Ok(pool_val) =
+                    IoPool::new_in(&mut sub_arena, IoPoolConfig::page_4k(pool_bufs, 4096))
                 else {
                     fail(88, b"worker IoPool::new_in failed");
                 };
@@ -966,6 +969,13 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
                 let mut scfg =
                     ShardConfig::new(my_sid, Seed::from_u64(0x9000 + u64::from(my_sid.as_u16())));
                 scfg.register_debug_root = false;
+                if cfg!(miri) {
+                    scfg.max_tasks = 16;
+                    scfg.max_scopes = 4;
+                    scfg.max_timers = 16;
+                    scfg.max_inflight_io = 16;
+                    scfg.inline_slabs = InlineSlabConfig::new(12, 2, 2);
+                }
                 let Ok(mut exec) = ShardExecutor::new_in(&mut sub_arena, scfg) else {
                     fail(90, b"worker ShardExecutor::new_in failed");
                 };
@@ -1125,7 +1135,12 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
 
 #[allow(clippy::too_many_lines)]
 fn verify_smp_future_deadlines(page_size: usize) {
-    let Ok(mut map) = MemoryMap::with_config(2 * 1024 * 1024, MapConfig::for_page_size(page_size))
+    let dl_map_bytes = if cfg!(miri) {
+        256 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
+    let Ok(mut map) = MemoryMap::with_config(dl_map_bytes, MapConfig::for_page_size(page_size))
     else {
         fail(104, b"deadline map failed");
     };
@@ -1139,6 +1154,9 @@ fn verify_smp_future_deadlines(page_size: usize) {
     let Some(ep0_val) = mesh.claim_endpoint(ShardId::ZERO) else {
         fail(107, b"claim ep0 failed");
     };
+    if mesh.claim_endpoint(ShardId::ZERO).is_some() {
+        fail(107, b"duplicate claim_endpoint(0) must return None");
+    }
     let Ok(ep0) = arena.alloc_val(ep0_val) else {
         fail(107, b"alloc ep0 failed");
     };
@@ -1146,6 +1164,13 @@ fn verify_smp_future_deadlines(page_size: usize) {
     let mut scfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x7777));
     scfg.initial_now = Instant::from_nanos(1_000_000);
     scfg.register_debug_root = false;
+    if cfg!(miri) {
+        scfg.max_tasks = 16;
+        scfg.max_scopes = 4;
+        scfg.max_timers = 16;
+        scfg.max_inflight_io = 16;
+        scfg.inline_slabs = InlineSlabConfig::new(12, 2, 2);
+    }
     let Ok(mut exec) = ShardExecutor::new_in(&mut arena, scfg) else {
         fail(108, b"deadline exec failed");
     };
@@ -1846,6 +1871,8 @@ fn main(args: ProcessArgs) -> i32 {
             miri_part = 1;
         } else if arg == b"--miri-part=2" {
             miri_part = 2;
+        } else if arg == b"--miri-part=3" {
+            miri_part = 3;
         }
     }
 
@@ -1865,11 +1892,17 @@ fn main(args: ProcessArgs) -> i32 {
         if !allow_enosys {
             verify_guard_page_stack_overflow(page_size);
         }
+    }
+    if miri_part == 0 || miri_part == 2 {
         verify_futex_and_waitv(page_size);
         verify_topology_and_reuseport();
     }
-    if miri_part == 0 || miri_part == 2 {
+    if miri_part == 0 {
         verify_smp_weak_memory_and_foreign_leases(page_size, quick_vm, false);
+    } else if miri_part == 3 {
+        // Under sharded Miri, `--miri-weak-mem` already exercises `verify_smp_weak_memory_and_foreign_leases`
+        // across all 4 C++20 weak-memory seeds (`0..2` + `2..4`).
+        verify_smp_future_deadlines(page_size);
     }
 
     #[cfg(not(miri))]

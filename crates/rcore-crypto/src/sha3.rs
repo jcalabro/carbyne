@@ -1,5 +1,6 @@
 //! FIPS 202 SHA-3 (`Sha3_256`, `Sha3_512`) and extendable-output functions (`Shake128`, `Shake256`),
-//! plus 4-way parallel `Keccak-f[1600]` (`AVX2` accelerated on `x86_64`) for ML-KEM and ML-DSA.
+//! plus 4-way parallel `Keccak-f[1600]` (`AVX2` on `x86_64`, `ARMv8.2-SHA3` / `NEON` on `aarch64`)
+//! for ML-KEM and ML-DSA.
 
 use rcore_sys::CpuFeatures;
 
@@ -41,9 +42,34 @@ const PI: [usize; 24] = [
     10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
 ];
 
+/// In-place `Keccak-f[1600]` permutation (24 rounds; `ARMv8.2-SHA3` accelerated on `aarch64`).
+#[inline]
+pub fn keccak_f1600(st: &mut [u64; 25]) {
+    keccak_f1600_with_features(st, CpuFeatures::cached());
+}
+
+/// In-place `Keccak-f[1600]` permutation with explicit [`CpuFeatures`] (for dual-ISA verification).
+#[inline]
+pub fn keccak_f1600_with_features(st: &mut [u64; 25], features: CpuFeatures) {
+    let features = features.intersection(CpuFeatures::cached());
+
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    if features.has_arm_sha3() {
+        // SAFETY: `CpuFeatures` confirmed `ARMv8.2-SHA3` (`FEAT_SHA3` + `NEON`) on this CPU.
+        #[allow(unsafe_code)]
+        unsafe {
+            __rcore_isa_arm_sha3_keccak_f1600(st);
+        }
+        return;
+    }
+
+    let _ = features;
+    keccak_f1600_portable(st);
+}
+
 /// Portable in-place `Keccak-f[1600]` permutation (24 rounds, zero `unsafe`).
 #[allow(clippy::indexing_slicing)]
-pub fn keccak_f1600(st: &mut [u64; 25]) {
+fn keccak_f1600_portable(st: &mut [u64; 25]) {
     for &rc in &RC {
         // Theta
         let c0 = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
@@ -135,9 +161,29 @@ pub fn keccak_f1600_x4_with_features(states: &mut [[u64; 25]; 4], features: CpuF
         return;
     }
 
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    {
+        if features.has_arm_sha3() {
+            // SAFETY: `CpuFeatures` confirmed `ARMv8.2-SHA3` (`FEAT_SHA3` + `NEON`) on this CPU.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_arm_sha3_keccak_f1600_x4(states);
+            }
+            return;
+        }
+        if features.has_arm_neon() {
+            // SAFETY: `CpuFeatures` confirmed `NEON` on this CPU.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_arm_neon_keccak_f1600_x4(states);
+            }
+            return;
+        }
+    }
+
     let _ = features;
     for st in states.iter_mut() {
-        keccak_f1600(st);
+        keccak_f1600_portable(st);
     }
 }
 
@@ -324,10 +370,245 @@ unsafe fn __rcore_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
     crate::secret::zeroize_bytes(st_bytes);
 }
 
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+macro_rules! arm_sha3_keccak_24rounds {
+    ($st:ident) => {{
+        use core::arch::aarch64::{
+            vbcaxq_u64, vdupq_n_u64, veor3q_u64, veorq_u64, vrax1q_u64, vxarq_u64,
+        };
+        for &rc in &RC {
+            let c0 = veor3q_u64(veor3q_u64($st[0], $st[5], $st[10]), $st[15], $st[20]);
+            let c1 = veor3q_u64(veor3q_u64($st[1], $st[6], $st[11]), $st[16], $st[21]);
+            let c2 = veor3q_u64(veor3q_u64($st[2], $st[7], $st[12]), $st[17], $st[22]);
+            let c3 = veor3q_u64(veor3q_u64($st[3], $st[8], $st[13]), $st[18], $st[23]);
+            let c4 = veor3q_u64(veor3q_u64($st[4], $st[9], $st[14]), $st[19], $st[24]);
+
+            let d0 = vrax1q_u64(c4, c1);
+            let d1 = vrax1q_u64(c0, c2);
+            let d2 = vrax1q_u64(c1, c3);
+            let d3 = vrax1q_u64(c2, c4);
+            let d4 = vrax1q_u64(c3, c0);
+
+            $st[0] = veorq_u64($st[0], d0);
+            let tmp = $st[1];
+            $st[1] = vxarq_u64::<20>($st[6], d1);
+            $st[6] = vxarq_u64::<44>($st[9], d4);
+            $st[9] = vxarq_u64::<3>($st[22], d2);
+            $st[22] = vxarq_u64::<25>($st[14], d4);
+            $st[14] = vxarq_u64::<46>($st[20], d0);
+            $st[20] = vxarq_u64::<2>($st[2], d2);
+            $st[2] = vxarq_u64::<21>($st[12], d2);
+            $st[12] = vxarq_u64::<39>($st[13], d3);
+            $st[13] = vxarq_u64::<56>($st[19], d4);
+            $st[19] = vxarq_u64::<8>($st[23], d3);
+            $st[23] = vxarq_u64::<23>($st[15], d0);
+            $st[15] = vxarq_u64::<37>($st[4], d4);
+            $st[4] = vxarq_u64::<50>($st[24], d4);
+            $st[24] = vxarq_u64::<62>($st[21], d1);
+            $st[21] = vxarq_u64::<9>($st[8], d3);
+            $st[8] = vxarq_u64::<19>($st[16], d1);
+            $st[16] = vxarq_u64::<28>($st[5], d0);
+            $st[5] = vxarq_u64::<36>($st[3], d3);
+            $st[3] = vxarq_u64::<43>($st[18], d3);
+            $st[18] = vxarq_u64::<49>($st[17], d2);
+            $st[17] = vxarq_u64::<54>($st[11], d1);
+            $st[11] = vxarq_u64::<58>($st[7], d2);
+            $st[7] = vxarq_u64::<61>($st[10], d0);
+            $st[10] = vxarq_u64::<63>(tmp, d1);
+
+            let mut y = 0usize;
+            while y < 25 {
+                let t0 = $st[y];
+                let t1 = $st[y + 1];
+                let t2 = $st[y + 2];
+                let t3 = $st[y + 3];
+                let t4 = $st[y + 4];
+                $st[y] = vbcaxq_u64(t0, t2, t1);
+                $st[y + 1] = vbcaxq_u64(t1, t3, t2);
+                $st[y + 2] = vbcaxq_u64(t2, t4, t3);
+                $st[y + 3] = vbcaxq_u64(t3, t0, t4);
+                $st[y + 4] = vbcaxq_u64(t4, t1, t0);
+                y += 5;
+            }
+
+            $st[0] = veorq_u64($st[0], vdupq_n_u64(rc));
+        }
+    }};
+}
+
+/// Hardware `ARMv8.2-SHA3` (`FEAT_SHA3`) single-state `Keccak-f[1600]` permutation.
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon,sha3")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::indexing_slicing, clippy::too_many_lines)]
+unsafe fn __rcore_isa_arm_sha3_keccak_f1600(state: &mut [u64; 25]) {
+    use core::arch::aarch64::{vdupq_n_u64, vgetq_lane_u64, vsetq_lane_u64};
+
+    let zero = vdupq_n_u64(0);
+    let mut st = [zero; 25];
+    for i in 0..25 {
+        st[i] = vsetq_lane_u64::<0>(state[i], zero);
+    }
+
+    arm_sha3_keccak_24rounds!(st);
+
+    for i in 0..25 {
+        state[i] = vgetq_lane_u64::<0>(st[i]);
+    }
+}
+
+/// Hardware `ARMv8.2-SHA3` (`FEAT_SHA3`) 4-state `Keccak-f[1600]` permutation (two 2-way passes).
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon,sha3")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::indexing_slicing, clippy::too_many_lines)]
+unsafe fn __rcore_isa_arm_sha3_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
+    use core::arch::aarch64::{vdupq_n_u64, vgetq_lane_u64, vld1q_u64};
+
+    let mut st = [vdupq_n_u64(0); 25];
+    for pair in 0..2 {
+        let s0 = pair * 2;
+        let s1 = s0 + 1;
+        for i in 0..25 {
+            let pair_words = [states[s0][i], states[s1][i]];
+            // SAFETY: `pair_words` is a 2-element `u64` array.
+            st[i] = unsafe { vld1q_u64(pair_words.as_ptr()) };
+        }
+
+        arm_sha3_keccak_24rounds!(st);
+
+        for i in 0..25 {
+            states[s0][i] = vgetq_lane_u64::<0>(st[i]);
+            states[s1][i] = vgetq_lane_u64::<1>(st[i]);
+        }
+    }
+}
+
+/// Baseline `AArch64` `NEON` 4-state `Keccak-f[1600]` permutation (two 2-way passes; fallback when
+/// `FEAT_SHA3` is absent on Armv8.0/8.1 cores).
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::indexing_slicing, clippy::too_many_lines)]
+unsafe fn __rcore_isa_arm_neon_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
+    use core::arch::aarch64::{
+        uint64x2_t, vbicq_u64, vdupq_n_u64, veorq_u64, vgetq_lane_u64, vld1q_u64, vshrq_n_u64,
+        vsliq_n_u64,
+    };
+
+    #[target_feature(enable = "neon")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn rol64<const N: i32, const R: i32>(v: uint64x2_t) -> uint64x2_t {
+        vsliq_n_u64::<N>(vshrq_n_u64::<R>(v), v)
+    }
+
+    let mut st = [vdupq_n_u64(0); 25];
+    for pair in 0..2 {
+        let s0 = pair * 2;
+        let s1 = s0 + 1;
+        for i in 0..25 {
+            let pair_words = [states[s0][i], states[s1][i]];
+            // SAFETY: `pair_words` is a 2-element `u64` array.
+            st[i] = unsafe { vld1q_u64(pair_words.as_ptr()) };
+        }
+
+        for &rc in &RC {
+            let c0 = veorq_u64(
+                veorq_u64(veorq_u64(st[0], st[5]), veorq_u64(st[10], st[15])),
+                st[20],
+            );
+            let c1 = veorq_u64(
+                veorq_u64(veorq_u64(st[1], st[6]), veorq_u64(st[11], st[16])),
+                st[21],
+            );
+            let c2 = veorq_u64(
+                veorq_u64(veorq_u64(st[2], st[7]), veorq_u64(st[12], st[17])),
+                st[22],
+            );
+            let c3 = veorq_u64(
+                veorq_u64(veorq_u64(st[3], st[8]), veorq_u64(st[13], st[18])),
+                st[23],
+            );
+            let c4 = veorq_u64(
+                veorq_u64(veorq_u64(st[4], st[9]), veorq_u64(st[14], st[19])),
+                st[24],
+            );
+
+            let d = [
+                veorq_u64(c4, rol64::<1, 63>(c1)),
+                veorq_u64(c0, rol64::<1, 63>(c2)),
+                veorq_u64(c1, rol64::<1, 63>(c3)),
+                veorq_u64(c2, rol64::<1, 63>(c4)),
+                veorq_u64(c3, rol64::<1, 63>(c0)),
+            ];
+            for x in 0..5 {
+                st[x] = veorq_u64(st[x], d[x]);
+                st[x + 5] = veorq_u64(st[x + 5], d[x]);
+                st[x + 10] = veorq_u64(st[x + 10], d[x]);
+                st[x + 15] = veorq_u64(st[x + 15], d[x]);
+                st[x + 20] = veorq_u64(st[x + 20], d[x]);
+            }
+
+            let tmp = st[1];
+            st[1] = rol64::<44, 20>(st[6]);
+            st[6] = rol64::<20, 44>(st[9]);
+            st[9] = rol64::<61, 3>(st[22]);
+            st[22] = rol64::<39, 25>(st[14]);
+            st[14] = rol64::<18, 46>(st[20]);
+            st[20] = rol64::<62, 2>(st[2]);
+            st[2] = rol64::<43, 21>(st[12]);
+            st[12] = rol64::<25, 39>(st[13]);
+            st[13] = rol64::<8, 56>(st[19]);
+            st[19] = rol64::<56, 8>(st[23]);
+            st[23] = rol64::<41, 23>(st[15]);
+            st[15] = rol64::<27, 37>(st[4]);
+            st[4] = rol64::<14, 50>(st[24]);
+            st[24] = rol64::<2, 62>(st[21]);
+            st[21] = rol64::<55, 9>(st[8]);
+            st[8] = rol64::<45, 19>(st[16]);
+            st[16] = rol64::<36, 28>(st[5]);
+            st[5] = rol64::<28, 36>(st[3]);
+            st[3] = rol64::<21, 43>(st[18]);
+            st[18] = rol64::<15, 49>(st[17]);
+            st[17] = rol64::<10, 54>(st[11]);
+            st[11] = rol64::<6, 58>(st[7]);
+            st[7] = rol64::<3, 61>(st[10]);
+            st[10] = rol64::<1, 63>(tmp);
+
+            let mut y = 0usize;
+            while y < 25 {
+                let t0 = st[y];
+                let t1 = st[y + 1];
+                let t2 = st[y + 2];
+                let t3 = st[y + 3];
+                let t4 = st[y + 4];
+                st[y] = veorq_u64(t0, vbicq_u64(t2, t1));
+                st[y + 1] = veorq_u64(t1, vbicq_u64(t3, t2));
+                st[y + 2] = veorq_u64(t2, vbicq_u64(t4, t3));
+                st[y + 3] = veorq_u64(t3, vbicq_u64(t0, t4));
+                st[y + 4] = veorq_u64(t4, vbicq_u64(t1, t0));
+                y += 5;
+            }
+
+            st[0] = veorq_u64(st[0], vdupq_n_u64(rc));
+        }
+
+        for i in 0..25 {
+            states[s0][i] = vgetq_lane_u64::<0>(st[i]);
+            states[s1][i] = vgetq_lane_u64::<1>(st[i]);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Sponge<const RATE: usize, const DOMAIN: u8> {
     state: [u64; 25],
     pos: usize,
+    features_override: u64,
 }
 
 impl<const RATE: usize, const DOMAIN: u8> Zeroize for Sponge<RATE, DOMAIN> {
@@ -351,7 +632,32 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
         Self {
             state: [0u64; 25],
             pos: 0,
+            features_override: u64::MAX,
         }
+    }
+
+    #[inline]
+    const fn with_features(features: CpuFeatures) -> Self {
+        Self {
+            state: [0u64; 25],
+            pos: 0,
+            features_override: features.bits(),
+        }
+    }
+
+    #[inline]
+    fn features(&self) -> CpuFeatures {
+        if self.features_override == u64::MAX {
+            CpuFeatures::cached()
+        } else {
+            CpuFeatures::from_bits(self.features_override)
+        }
+    }
+
+    #[inline]
+    fn permute(&mut self) {
+        let f = self.features();
+        keccak_f1600_with_features(&mut self.state, f);
     }
 
     #[inline]
@@ -379,7 +685,7 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
                 for (slot, &arr) in self.state.iter_mut().take(words).zip(chunks.iter()) {
                     *slot ^= u64::from_le_bytes(arr);
                 }
-                keccak_f1600(&mut self.state);
+                self.permute();
                 data = rest;
             } else {
                 let take = (RATE - self.pos).min(data.len());
@@ -391,7 +697,7 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
                 }
                 data = data.get(take..).unwrap_or(&[]);
                 if self.pos == RATE {
-                    keccak_f1600(&mut self.state);
+                    self.permute();
                     self.pos = 0;
                 }
             }
@@ -401,14 +707,14 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
     fn pad_and_permute(&mut self) {
         self.xor_byte(self.pos, DOMAIN);
         self.xor_byte(RATE - 1, 0x80);
-        keccak_f1600(&mut self.state);
+        self.permute();
         self.pos = 0;
     }
 
     fn squeeze(&mut self, mut out: &mut [u8]) {
         while !out.is_empty() {
             if self.pos == RATE {
-                keccak_f1600(&mut self.state);
+                self.permute();
                 self.pos = 0;
             }
             if self.pos == 0 && out.len() >= RATE {
@@ -472,6 +778,14 @@ impl Sha3_256 {
         }
     }
 
+    #[must_use]
+    #[inline]
+    pub const fn with_features(features: CpuFeatures) -> Self {
+        Self {
+            sponge: Sponge::with_features(features),
+        }
+    }
+
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
         self.sponge.absorb(data);
@@ -524,6 +838,15 @@ pub fn sha3_256(data: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
+/// Computes SHA3-256 of `data` with explicit [`CpuFeatures`].
+#[must_use]
+#[inline]
+pub fn sha3_256_with_features(data: &[u8], features: CpuFeatures) -> [u8; 32] {
+    let mut h = Sha3_256::with_features(features);
+    h.update(data);
+    h.finalize()
+}
+
 /// Streaming FIPS 202 SHA3-512 hasher (rate = 72 bytes).
 #[derive(Clone)]
 pub struct Sha3_512 {
@@ -559,6 +882,14 @@ impl Sha3_512 {
     pub const fn new() -> Self {
         Self {
             sponge: Sponge::new(),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_features(features: CpuFeatures) -> Self {
+        Self {
+            sponge: Sponge::with_features(features),
         }
     }
 
@@ -651,6 +982,14 @@ impl Shake128 {
         }
     }
 
+    #[must_use]
+    #[inline]
+    pub const fn with_features(features: CpuFeatures) -> Self {
+        Self {
+            sponge: Sponge::with_features(features),
+        }
+    }
+
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
         self.sponge.absorb(data);
@@ -702,6 +1041,15 @@ pub fn shake128(data: &[u8], out: &mut [u8]) {
     reader.squeeze(out);
 }
 
+/// Computes SHAKE128 into `out` with explicit [`CpuFeatures`].
+#[inline]
+pub fn shake128_with_features(data: &[u8], out: &mut [u8], features: CpuFeatures) {
+    let mut xof = Shake128::with_features(features);
+    xof.update(data);
+    let mut reader = xof.finalize_xof();
+    reader.squeeze(out);
+}
+
 /// Streaming FIPS 202 SHAKE256 extendable-output function (rate = 136 bytes).
 #[derive(Clone)]
 pub struct Shake256 {
@@ -736,6 +1084,14 @@ impl Shake256 {
     pub const fn new() -> Self {
         Self {
             sponge: Sponge::new(),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_features(features: CpuFeatures) -> Self {
+        Self {
+            sponge: Sponge::with_features(features),
         }
     }
 
@@ -785,6 +1141,15 @@ impl Shake256Reader {
 #[inline]
 pub fn shake256(data: &[u8], out: &mut [u8]) {
     let mut xof = Shake256::new();
+    xof.update(data);
+    let mut reader = xof.finalize_xof();
+    reader.squeeze(out);
+}
+
+/// Computes SHAKE256 into `out` with explicit [`CpuFeatures`].
+#[inline]
+pub fn shake256_with_features(data: &[u8], out: &mut [u8], features: CpuFeatures) {
+    let mut xof = Shake256::with_features(features);
     xof.update(data);
     let mut reader = xof.finalize_xof();
     reader.squeeze(out);

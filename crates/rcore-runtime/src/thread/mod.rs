@@ -492,6 +492,7 @@ where
 ///
 /// Dropping a `JoinHandle` without calling [`Self::join`] or [`Self::join_into_stack`]
 /// synchronously waits for the thread to exit before unmapping its [`ThreadStack`].
+#[must_use = "dropping JoinHandle immediately joins the spawned thread; bind it to a named variable or collect handles before joining"]
 pub struct JoinHandle<T> {
     stack: ManuallyDrop<ThreadStack>,
     common: NonNull<StackCommon>,
@@ -650,6 +651,7 @@ impl fmt::Debug for ThreadScope<'_, '_> {
 }
 
 /// Join handle for a thread spawned inside [`scope`].
+#[must_use = "dropping ScopeJoinHandle immediately joins the spawned thread; bind it to a named variable or collect handles before joining"]
 pub struct ScopeJoinHandle<'scope, T> {
     common: NonNull<StackCommon>,
     _marker: PhantomData<(&'scope mut ThreadStack, T)>,

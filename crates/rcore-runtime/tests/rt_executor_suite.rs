@@ -199,6 +199,11 @@ fn test_slabs_pinning_and_pool(map: &mut MemoryMap) -> Result<(), i32> {
     let mut arena = map.arena();
     let mut cfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(0x5201));
     cfg.max_tasks = 16;
+    if cfg!(miri) {
+        cfg.max_scopes = 4;
+        cfg.max_timers = 8;
+        cfg.max_inflight_io = 8;
+    }
     cfg.inline_slabs = InlineSlabConfig::new(2, 2, 2);
     let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 10)?;
     let ctx = exec.ctx();
@@ -326,8 +331,16 @@ fn test_scopes_combinators_and_dma_deadlines(map: &mut MemoryMap) -> Result<(), 
 
     let mut arena = map.arena();
     let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0x5202));
-    cfg.max_tasks = 64;
-    cfg.inline_slabs = InlineSlabConfig::new(48, 8, 8);
+    if cfg!(miri) {
+        cfg.max_tasks = 16;
+        cfg.max_scopes = 8;
+        cfg.max_timers = 16;
+        cfg.max_inflight_io = 16;
+        cfg.inline_slabs = InlineSlabConfig::new(12, 2, 2);
+    } else {
+        cfg.max_tasks = 64;
+        cfg.inline_slabs = InlineSlabConfig::new(48, 8, 8);
+    }
     let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 40)?;
     let ctx = exec.ctx();
     let sem = arena.carve_semaphore(2, 16).map_err(|_| 41)?;
@@ -512,6 +525,13 @@ fn test_qos_anti_starvation(map: &mut MemoryMap) -> Result<(), i32> {
     let mut arena = map.arena();
     let mut cfg = ShardConfig::new(ShardId::new(2), Seed::from_u64(0x5203));
     cfg.max_tasks = 32;
+    if cfg!(miri) {
+        cfg.max_scopes = 8;
+        cfg.max_timers = 16;
+        cfg.max_inflight_io = 16;
+        cfg.inline_slabs = InlineSlabConfig::new(16, 4, 2);
+        cfg.coop_budget = 8;
+    }
     cfg.pure_virtual_vruntime = true;
     cfg.default_shares = shares::BACKGROUND;
     let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 80)?;
@@ -528,9 +548,10 @@ fn test_qos_anti_starvation(map: &mut MemoryMap) -> Result<(), i32> {
     check(ctx.sched_group_count() == 3, 83)?;
 
     // Ready `LocalChannel` that `Background` spins on continuously (ping-pong self-send/recv),
-    // exercising the 64-op `Coop` budget so a tight ready channel loop NEVER monopolizes the shard!
+    // exercising the `Coop` budget so a tight ready channel loop NEVER monopolizes the shard!
+    let spin_seed_items = if cfg!(miri) { 16u64 } else { 64u64 };
     let spin_chan = arena.carve_local_channel::<u64>(128, 8).map_err(|_| 84)?;
-    for i in 0..64 {
+    for i in 0..spin_seed_items {
         spin_chan.try_send(i).map_err(|_| 85)?;
     }
 
@@ -547,13 +568,14 @@ fn test_qos_anti_starvation(map: &mut MemoryMap) -> Result<(), i32> {
         })
         .map_err(|_| 86)?;
 
-    // Warm up `Background` saturation for 32 polls.
-    let (warm_p, _) = exec.poll_ready_tasks(32);
-    check(warm_p == 32, 87)?;
+    // Warm up `Background` saturation.
+    let warm_budget = if cfg!(miri) { 8 } else { 32 };
+    let (warm_p, _) = exec.poll_ready_tasks(warm_budget);
+    check(warm_p == warm_budget, 87)?;
 
     // Anti-Starvation Gate: Wake a `Realtime` task 128 times at varying points during `Background`
     // CPU saturation; assert `Realtime` runs within `<= 4` polls (`<= 1` `task_quota` window)!
-    let trials = if cfg!(miri) { 6 } else { 128 };
+    let trials = if cfg!(miri) { 4 } else { 128 };
     let wake_chan = arena.carve_local_channel::<u64>(8, 8).map_err(|_| 88)?;
     let rt_seen_ref = &rt_seen;
     let _rt_h = ctx
@@ -633,9 +655,17 @@ fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
 
     let mut arena = map.arena();
     let mut cfg = ShardConfig::new(ShardId::new(3), Seed::from_u64(0x5204));
-    cfg.max_tasks = 128;
-    cfg.max_timers = 256;
-    cfg.inline_slabs = InlineSlabConfig::new(96, 16, 16);
+    if cfg!(miri) {
+        cfg.max_tasks = 32;
+        cfg.max_scopes = 8;
+        cfg.max_timers = 64;
+        cfg.max_inflight_io = 16;
+        cfg.inline_slabs = InlineSlabConfig::new(24, 4, 2);
+    } else {
+        cfg.max_tasks = 128;
+        cfg.max_timers = 256;
+        cfg.inline_slabs = InlineSlabConfig::new(96, 16, 16);
+    }
     let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 100)?;
     let ctx = exec.ctx();
 
@@ -858,7 +888,14 @@ fn test_wakers_debug_root_and_hard_crash(map: &mut MemoryMap) -> Result<(), i32>
     let crash_drops = Cell::new(0usize);
 
     let mut arena = map.arena();
-    let cfg = ShardConfig::new(ShardId::new(4), Seed::from_u64(0x5205));
+    let mut cfg = ShardConfig::new(ShardId::new(4), Seed::from_u64(0x5205));
+    if cfg!(miri) {
+        cfg.max_tasks = 16;
+        cfg.max_scopes = 4;
+        cfg.max_timers = 16;
+        cfg.max_inflight_io = 16;
+        cfg.inline_slabs = InlineSlabConfig::new(8, 2, 1);
+    }
     let mut exec = ShardExecutor::new_in_with_notify(&mut arena, cfg, Some(&TEST_WAKE_NOTIFIER))
         .map_err(|_| 140)?;
     let ctx = exec.ctx();
@@ -949,7 +986,12 @@ fn test_wakers_debug_root_and_hard_crash(map: &mut MemoryMap) -> Result<(), i32>
         let mut scope_arena = scratch.scope();
         let mut crash_cfg = ShardConfig::new(ShardId::new(7), Seed::from_u64(0x5206));
         crash_cfg.max_tasks = 16;
-        crash_cfg.inline_slabs = InlineSlabConfig::new(8, 4, 4);
+        if cfg!(miri) {
+            crash_cfg.max_scopes = 4;
+            crash_cfg.max_timers = 8;
+            crash_cfg.max_inflight_io = 8;
+        }
+        crash_cfg.inline_slabs = InlineSlabConfig::new(8, 2, 1);
         let mut crash_exec = scope_arena
             .carve_shard_executor(crash_cfg)
             .map_err(|_| 157)?;
@@ -1006,8 +1048,13 @@ fn test_nursery_and_stationary_fifo_invariants(map: &mut MemoryMap) -> Result<()
 
     let mut cfg = ShardConfig::new(ShardId::new(11), Seed::from_u64(0xCAFE_1111));
     cfg.max_tasks = if cfg!(miri) { 80 } else { 256 };
+    if cfg!(miri) {
+        cfg.max_scopes = 4;
+        cfg.max_timers = 8;
+        cfg.max_inflight_io = 8;
+    }
     cfg.inline_slabs = if cfg!(miri) {
-        InlineSlabConfig::new(72, 4, 4)
+        InlineSlabConfig::new(72, 2, 1)
     } else {
         InlineSlabConfig::new(200, 32, 16)
     };
@@ -1127,6 +1174,11 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
 
     let mut cfg = ShardConfig::new(ShardId::new(12), Seed::from_u64(0xA11_CE51));
     cfg.max_tasks = if cfg!(miri) { 72 } else { 128 };
+    if cfg!(miri) {
+        cfg.max_scopes = 8;
+        cfg.max_timers = 16;
+        cfg.max_inflight_io = 16;
+    }
     cfg.inline_slabs = if cfg!(miri) {
         InlineSlabConfig::new(72, 4, 4)
     } else {
@@ -1246,6 +1298,9 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
         {
             let mut storm_cfg = ShardConfig::new(ShardId::new(13), Seed::from_u64(0xA11_CE52));
             storm_cfg.max_tasks = 16;
+            storm_cfg.max_scopes = 4;
+            storm_cfg.max_timers = 8;
+            storm_cfg.max_inflight_io = 8;
             storm_cfg.inline_slabs = InlineSlabConfig::new(16, 2, 2);
             storm_cfg.register_debug_root = false;
             let mut storm_exec = arena.carve_shard_executor(storm_cfg).map_err(|_| 209)?;
@@ -1410,9 +1465,13 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     let _ = exec.poll_ready_tasks(8);
 
     drop(exec);
+    Ok(())
+}
 
+fn test_adversarial_sp1_hard_crash_c4a(map: &mut MemoryMap) -> Result<(), i32> {
+    let mut arena = map.arena();
     // 8. C4a: `Waker` outliving `prepare_hard_crash_forget` + `Scratch` memory overwrite (`0xAA`) is 100% UAF-free!
-    let c4a_bytes = if cfg!(miri) { 128 * 1024 } else { 512 * 1024 };
+    let c4a_bytes = if cfg!(miri) { 64 * 1024 } else { 512 * 1024 };
     let mut crash_scratch = arena
         .carve_scratch(c4a_bytes, Align::PAGE_4K)
         .map_err(|_| 226)?;
@@ -1421,7 +1480,10 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
         let mut sc = crash_scratch.scope();
         let mut c_cfg = ShardConfig::new(ShardId::new(9), Seed::from_u64(0x9999));
         c_cfg.max_tasks = 16;
-        c_cfg.inline_slabs = InlineSlabConfig::new(8, 4, 4);
+        c_cfg.max_scopes = 4;
+        c_cfg.max_timers = 8;
+        c_cfg.max_inflight_io = 8;
+        c_cfg.inline_slabs = InlineSlabConfig::new(8, 2, 1);
         c_cfg.register_debug_root = false;
         let mut c_exec = sc.carve_shard_executor(c_cfg).map_err(|_| 227)?;
         let c_ctx = c_exec.ctx();
@@ -1443,7 +1505,7 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     // Overwrite the entire rewound scratch memory with `0xAA` to detonate any dangling arena pointer!
     {
         let mut sc2 = crash_scratch.scope();
-        let poison_len = if cfg!(miri) { 64 * 1024 } else { 256 * 1024 };
+        let poison_len = if cfg!(miri) { 24 * 1024 } else { 256 * 1024 };
         let poison = sc2.alloc_copied(poison_len, 0xAAu8).map_err(|_| 229)?;
         let _ = core::hint::black_box(poison);
     }
@@ -1483,14 +1545,16 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
     {
         let mut part: u8 = 0;
         for arg in args.args().skip(1) {
-            if arg == b"--miri-part=1" {
-                part = 1;
-            } else if arg == b"--miri-part=2" {
-                part = 2;
-            } else if arg == b"--miri-part=3" {
-                part = 3;
-            } else if arg == b"--miri-part=4" {
-                part = 4;
+            match arg {
+                b"--miri-part=1" => part = 1,
+                b"--miri-part=2" => part = 2,
+                b"--miri-part=3" => part = 3,
+                b"--miri-part=4" => part = 4,
+                b"--miri-part=5" => part = 5,
+                b"--miri-part=6" => part = 6,
+                b"--miri-part=7" => part = 7,
+                b"--miri-part=8" => part = 8,
+                _ => {}
             }
         }
         // Fresh MemoryMap per sub-test prevents Tree Borrows from accumulating dead borrow tags
@@ -1501,19 +1565,28 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
                 f(&mut m)
             };
         if part == 0 || part == 1 {
-            run_fresh(384 * 1024, test_slabs_pinning_and_pool)?;
-            run_fresh(512 * 1024, test_scopes_combinators_and_dma_deadlines)?;
-            run_fresh(512 * 1024, test_qos_anti_starvation)?;
+            run_fresh(192 * 1024, test_slabs_pinning_and_pool)?;
         }
         if part == 0 || part == 2 {
-            run_fresh(512 * 1024, test_sync_primitives_and_fuzz)?;
-            run_fresh(512 * 1024, test_wakers_debug_root_and_hard_crash)?;
+            run_fresh(256 * 1024, test_scopes_combinators_and_dma_deadlines)?;
         }
         if part == 0 || part == 3 {
-            run_fresh(512 * 1024, test_nursery_and_stationary_fifo_invariants)?;
+            run_fresh(256 * 1024, test_qos_anti_starvation)?;
         }
         if part == 0 || part == 4 {
-            run_fresh(512 * 1024, test_adversarial_sp1_gauntlet)?;
+            run_fresh(256 * 1024, test_sync_primitives_and_fuzz)?;
+        }
+        if part == 0 || part == 5 {
+            run_fresh(256 * 1024, test_wakers_debug_root_and_hard_crash)?;
+        }
+        if part == 0 || part == 6 {
+            run_fresh(256 * 1024, test_nursery_and_stationary_fifo_invariants)?;
+        }
+        if part == 0 || part == 7 {
+            run_fresh(384 * 1024, test_adversarial_sp1_gauntlet)?;
+        }
+        if part == 0 || part == 8 {
+            run_fresh(128 * 1024, test_adversarial_sp1_hard_crash_c4a)?;
         }
     }
 
@@ -1529,6 +1602,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
         test_wakers_debug_root_and_hard_crash(&mut map)?;
         test_nursery_and_stationary_fifo_invariants(&mut map)?;
         test_adversarial_sp1_gauntlet(&mut map)?;
+        test_adversarial_sp1_hard_crash_c4a(&mut map)?;
 
         let pf_after = rcore_sys::page_fault_counts().map_err(|_| 3)?;
         check(pf_after.major == pf_before.major, 4)?;

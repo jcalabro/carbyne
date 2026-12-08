@@ -529,6 +529,39 @@ pub fn write_spki_no_params(
     write_der_bit_string(buf, 0, key_bytes)
 }
 
+/// Encodes an X.509 `SubjectPublicKeyInfo` DER whose `AlgorithmIdentifier` carries an OID parameter
+/// (RFC 5480 `id-ecPublicKey` with `namedCurve` `secp256r1` or `secp384r1`).
+pub fn write_spki_oid_param(
+    buf: &mut ByteBuf<'_>,
+    alg_oid: &[u8],
+    param_oid: &[u8],
+    key_bytes: &[u8],
+) -> Result<(), DerError> {
+    validate_der_oid(alg_oid)?;
+    validate_der_oid(param_oid)?;
+    let alg_inner_len = der_tlv_size(alg_oid.len())
+        .checked_add(der_tlv_size(param_oid.len()))
+        .ok_or(DerError::LengthOverflow)?;
+    let alg_tlv_len = der_tlv_size(alg_inner_len);
+    let bit_string_body_len = 1usize
+        .checked_add(key_bytes.len())
+        .ok_or(DerError::LengthOverflow)?;
+    let bit_string_tlv_len = der_tlv_size(bit_string_body_len);
+    let spki_body_len = alg_tlv_len
+        .checked_add(bit_string_tlv_len)
+        .ok_or(DerError::LengthOverflow)?;
+
+    buf.put_u8(tag::SEQUENCE)
+        .map_err(|_| DerError::BufferTooSmall)?;
+    write_der_len(buf, spki_body_len)?;
+    buf.put_u8(tag::SEQUENCE)
+        .map_err(|_| DerError::BufferTooSmall)?;
+    write_der_len(buf, alg_inner_len)?;
+    write_der_oid(buf, alg_oid)?;
+    write_der_oid(buf, param_oid)?;
+    write_der_bit_string(buf, 0, key_bytes)
+}
+
 /// Parses an X.509 `SubjectPublicKeyInfo` DER whose `AlgorithmIdentifier` MUST carry
 /// `expected_oid` with **absent** parameters (RFC 8410 for Ed25519/X25519, RFC 9881 for ML-DSA),
 /// returning the raw `subjectPublicKey` `BIT STRING` bytes.

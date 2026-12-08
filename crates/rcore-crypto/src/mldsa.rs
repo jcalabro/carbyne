@@ -204,38 +204,50 @@ const fn branchless_abs_i32(s: i32) -> i32 {
 }
 
 /// Branchless infinity norm `max_i |center(p[i])|` for `p[i] in [0, Q)`.
-fn inf_norm(p: &Poly) -> i32 {
+#[allow(clippy::indexing_slicing)]
+const fn inf_norm(p: &Poly) -> i32 {
     let mut max_v = 0i32;
-    for &c in &p.0 {
-        let v = branchless_abs_i32(center(c));
+    let mut i = 0usize;
+    while i < N {
+        let v = branchless_abs_i32(center(p.0[i]));
         let gt = max_v.wrapping_sub(v) >> 31;
         max_v = (v & gt) | (max_v & !gt);
+        i += 1;
     }
     max_v
 }
 
 impl Poly {
     #[inline]
-    fn add(&self, rhs: &Self) -> Self {
-        let mut out = Self::default();
-        for ((d, &a), &b) in out.0.iter_mut().zip(self.0.iter()).zip(rhs.0.iter()) {
-            *d = mod_add(a, b);
+    #[allow(clippy::indexing_slicing)]
+    const fn add(&self, rhs: &Self) -> Self {
+        let mut out = Self([0i32; N]);
+        let mut i = 0usize;
+        while i < N {
+            out.0[i] = mod_add(self.0[i], rhs.0[i]);
+            i += 1;
         }
         out
     }
 
     #[inline]
-    fn add_assign(&mut self, rhs: &Self) {
-        for (d, &b) in self.0.iter_mut().zip(rhs.0.iter()) {
-            *d = mod_add(*d, b);
+    #[allow(clippy::indexing_slicing)]
+    const fn add_assign(&mut self, rhs: &Self) {
+        let mut i = 0usize;
+        while i < N {
+            self.0[i] = mod_add(self.0[i], rhs.0[i]);
+            i += 1;
         }
     }
 
     #[inline]
-    fn sub(&self, rhs: &Self) -> Self {
-        let mut out = Self::default();
-        for ((d, &a), &b) in out.0.iter_mut().zip(self.0.iter()).zip(rhs.0.iter()) {
-            *d = mod_sub(a, b);
+    #[allow(clippy::indexing_slicing)]
+    const fn sub(&self, rhs: &Self) -> Self {
+        let mut out = Self([0i32; N]);
+        let mut i = 0usize;
+        while i < N {
+            out.0[i] = mod_sub(self.0[i], rhs.0[i]);
+            i += 1;
         }
         out
     }
@@ -2253,6 +2265,11 @@ pub fn __audit_mldsa_poly_ops(a: &mut [i32; N], b: &[i32; N]) -> u8 {
     pa.ntt_with_features(CpuFeatures::BASELINE);
     pb.ntt_with_features(CpuFeatures::BASELINE);
     let mut prod = pa.mul_ntt_with_features(&pb, CpuFeatures::BASELINE);
+    let row_a = [pa, pb];
+    let row_b = [pb, pa];
+    let dot_base = Poly::mul_ntt_row_dot_with_features(&row_a, &row_b, CpuFeatures::BASELINE);
+    let dot_simd = Poly::mul_ntt_row_dot(&row_a, &row_b);
+    prod = prod.add(&dot_base).add(&dot_simd);
     prod.inv_ntt_with_features(CpuFeatures::BASELINE);
     prod.ntt();
     prod.inv_ntt();
@@ -2264,6 +2281,35 @@ pub fn __audit_mldsa_poly_ops(a: &mut [i32; N], b: &[i32; N]) -> u8 {
         *dst = p0.wrapping_add(d0);
     }
     h.unwrap_u8()
+}
+
+/// Dual-ISA NTT/INTT/MulNTT/RowDot equivalence self-test on caller-supplied polynomials in `[0, Q)`.
+#[doc(hidden)]
+#[must_use]
+pub fn __test_mldsa_poly_dual_isa(a: &[i32; N], b: &[i32; N]) -> bool {
+    let mut f_base = Poly(*a);
+    let mut f_simd = Poly(*a);
+    f_base.ntt_with_features(CpuFeatures::BASELINE);
+    f_simd.ntt_with_features(CpuFeatures::cached());
+    if f_base.0 != f_simd.0 {
+        return false;
+    }
+    let rhs = Poly(*b);
+    let m_base = f_base.mul_ntt_with_features(&rhs, CpuFeatures::BASELINE);
+    let m_simd = f_simd.mul_ntt_with_features(&rhs, CpuFeatures::cached());
+    if m_base.0 != m_simd.0 {
+        return false;
+    }
+    let row = [f_base, rhs];
+    let vec = [rhs, m_base];
+    let d_base = Poly::mul_ntt_row_dot_with_features(&row, &vec, CpuFeatures::BASELINE);
+    let d_simd = Poly::mul_ntt_row_dot_with_features(&row, &vec, CpuFeatures::cached());
+    if d_base.0 != d_simd.0 {
+        return false;
+    }
+    f_base.inv_ntt_with_features(CpuFeatures::BASELINE);
+    f_simd.inv_ntt_with_features(CpuFeatures::cached());
+    f_base.0 == f_simd.0 && f_base.0 == *a
 }
 
 define_mldsa_variant!(

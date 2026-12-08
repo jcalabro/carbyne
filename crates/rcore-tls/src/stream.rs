@@ -1,18 +1,29 @@
 //! Async TLS 1.3 stream (`TlsStream`) over `rcore-io::TcpConn` and `rcore-runtime::ShardCtx`.
 //!
 //! 100% `#![forbid(unsafe_code)]`, zero heap allocation, works identically over Linux `io_uring`
-//! and `rcore-sim::SimEngine`. Keeps [`TlsConn`] borrowed from an arena or [`rcore_alloc::Pool`]
-//! so async state machines stay tiny (`<= 512` bytes).
+//! and `rcore-sim::SimEngine`:
+//! - Handshakes lease a transient [`TlsHandshakeScratch`] from a bounded pool and release + zeroize
+//!   it immediately before `connect_pooled` / `accept_pooled` returns.
+//! - Steady-state writes seal TLS 1.3 records directly inside leased [`IoPool`] DMA buffers.
+//! - Steady-state reads decrypt complete records directly in-place inside [`IoPool`] DMA buffers,
+//!   leasing a [`TlsRxScratch`] slot only while a split record or unread tail remains buffered
+//!   (`0` scratch buffers held by idle connections).
 
 use core::fmt;
 
-use rcore_io::{IoPool, StreamBuf, TcpConn};
+use rcore_alloc::{Lease, Pool};
+use rcore_io::{IoBuf, IoPool, StreamBuf, TcpConn};
 use rcore_rand::Rng;
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::{Deadline, UnixTimestamp};
 
-use crate::handshake::{ClientConfig, HandshakeInfo, ServerConfig, TlsConn, TlsError};
+use crate::handshake::{
+    ClientConfig, ConnectedRecord, HandshakeInfo, RX_WIRE_CAP, ServerConfig, TlsConn, TlsError,
+    TlsHandshakeScratch, TlsRxScratch,
+};
+use crate::resumption::SessionTicketStore;
+use crate::wire::{AEAD_TAG_LEN, MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN};
 use crate::x509::ServerName;
 
 /// Errors returned by async [`TlsStream`] operations.
@@ -22,6 +33,7 @@ pub enum TlsStreamError {
     Io(Errno),
     UnexpectedEof,
     PoolExhausted,
+    HandshakePoolExhausted,
     BufferFull,
 }
 
@@ -45,7 +57,8 @@ impl fmt::Display for TlsStreamError {
             Self::Tls(e) => write!(f, "tls error: {e}"),
             Self::Io(e) => write!(f, "io error: {e:?}"),
             Self::UnexpectedEof => f.write_str("unexpected eof on tls stream"),
-            Self::PoolExhausted => f.write_str("io buffer pool exhausted"),
+            Self::PoolExhausted => f.write_str("io or rx scratch buffer pool exhausted"),
+            Self::HandshakePoolExhausted => f.write_str("tls handshake scratch pool exhausted"),
             Self::BufferFull => f.write_str("stream buffer full"),
         }
     }
@@ -53,125 +66,536 @@ impl fmt::Display for TlsStreamError {
 
 impl core::error::Error for TlsStreamError {}
 
-/// Async TLS 1.3 stream pairing a [`TcpConn`] with a borrowed arena/pool-allocated [`TlsConn`].
+enum RxBacking<'t> {
+    Pooled {
+        pool: &'t Pool<'t, TlsRxScratch>,
+        lease: Option<Lease<'t, TlsRxScratch>>,
+    },
+    Borrowed(&'t mut TlsRxScratch),
+}
+
+impl fmt::Debug for RxBacking<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pooled { lease, .. } => f
+                .debug_struct("Pooled")
+                .field("active_lease", &lease.is_some())
+                .finish(),
+            Self::Borrowed(rx) => f.debug_tuple("Borrowed").field(rx).finish(),
+        }
+    }
+}
+
+#[inline(never)]
+fn acquire_hs_lease<'hs>(
+    pool: &'hs Pool<'hs, TlsHandshakeScratch>,
+) -> Result<Lease<'hs, TlsHandshakeScratch>, TlsStreamError> {
+    pool.acquire_one_with(TlsHandshakeScratch::new_uninit)
+        .ok_or(TlsStreamError::HandshakePoolExhausted)
+}
+
+#[inline(never)]
+fn acquire_rx_lease<'t>(
+    pool: &'t Pool<'t, TlsRxScratch>,
+) -> Result<Lease<'t, TlsRxScratch>, TlsStreamError> {
+    pool.acquire_one_with(TlsRxScratch::new_uninit)
+        .ok_or(TlsStreamError::PoolExhausted)
+}
+
+impl RxBacking<'_> {
+    #[inline]
+    fn active_mut(&mut self) -> Option<&mut TlsRxScratch> {
+        match self {
+            Self::Pooled { lease, .. } => lease.as_deref_mut(),
+            Self::Borrowed(rx) => (!rx.is_empty()).then_some(&mut **rx),
+        }
+    }
+
+    #[inline]
+    fn get_or_acquire(&mut self) -> Result<&mut TlsRxScratch, TlsStreamError> {
+        match self {
+            Self::Pooled { pool, lease } => {
+                if lease.is_none() {
+                    *lease = Some(acquire_rx_lease(pool)?);
+                }
+                lease.as_deref_mut().ok_or(TlsStreamError::PoolExhausted)
+            }
+            Self::Borrowed(rx) => Ok(&mut **rx),
+        }
+    }
+
+    #[inline]
+    fn release_if_empty(&mut self) {
+        if let Self::Pooled { lease, .. } = self
+            && lease.as_ref().is_some_and(|l| l.is_empty())
+        {
+            *lease = None;
+        }
+    }
+
+    #[inline]
+    fn has_pending_data(&self) -> bool {
+        match self {
+            Self::Pooled { lease, .. } => lease.as_ref().is_some_and(|l| !l.is_empty()),
+            Self::Borrowed(rx) => !rx.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TicketSink<'t> {
+    store: &'t dyn SessionTicketStore,
+    packed_now_port: u64,
+}
+
+impl<'t> TicketSink<'t> {
+    #[inline]
+    const fn new(store: &'t dyn SessionTicketStore, now: UnixTimestamp, port: u16) -> Self {
+        let secs_u64 = now.secs().cast_unsigned();
+        Self {
+            store,
+            packed_now_port: (secs_u64 << 16) | (port as u64),
+        }
+    }
+
+    #[inline]
+    const fn unpack(self) -> (&'t dyn SessionTicketStore, UnixTimestamp, u16) {
+        let signed_shifted = self.packed_now_port.cast_signed();
+        let secs = signed_shifted >> 16;
+        #[allow(clippy::cast_possible_truncation)]
+        let port = (self.packed_now_port & 0xFFFF) as u16;
+        (self.store, UnixTimestamp::from_secs(secs), port)
+    }
+}
+
+impl fmt::Debug for TicketSink<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (_, now, port) = self.unpack();
+        f.debug_struct("TicketSink")
+            .field("port", &port)
+            .field("now", &now)
+            .finish_non_exhaustive()
+    }
+}
+
+#[inline(never)]
+fn init_client_pooled<'t>(
+    conn: TcpConn,
+    tls: &'t mut TlsConn,
+    rx_pool: &'t Pool<'t, TlsRxScratch>,
+    cfg: &ClientConfig<'t>,
+    now: UnixTimestamp,
+) -> TlsStream<'t> {
+    TlsStream {
+        conn,
+        tls,
+        rx: RxBacking::Pooled {
+            pool: rx_pool,
+            lease: None,
+        },
+        ticket_sink: cfg
+            .session_cache
+            .map(|store| TicketSink::new(store, now, cfg.session_cache_port)),
+    }
+}
+
+#[inline(never)]
+fn init_client_borrowed<'t>(
+    conn: TcpConn,
+    tls: &'t mut TlsConn,
+    rx: &'t mut TlsRxScratch,
+    cfg: &ClientConfig<'t>,
+    now: UnixTimestamp,
+) -> TlsStream<'t> {
+    rx.clear();
+    TlsStream {
+        conn,
+        tls,
+        rx: RxBacking::Borrowed(rx),
+        ticket_sink: cfg
+            .session_cache
+            .map(|store| TicketSink::new(store, now, cfg.session_cache_port)),
+    }
+}
+
+/// Async TLS 1.3 stream pairing a [`TcpConn`] with a compact [`TlsConn`] (`<= 1,024` bytes).
 #[derive(Debug)]
 pub struct TlsStream<'t> {
     conn: TcpConn,
     tls: &'t mut TlsConn,
+    rx: RxBacking<'t>,
+    ticket_sink: Option<TicketSink<'t>>,
 }
 
 impl<'t> TlsStream<'t> {
-    /// Drives a full PQ-first TLS 1.3 client handshake on `conn` using `tls`.
+    /// Drives a full PQ-first TLS 1.3 client handshake leasing transient scratch from `hs_pool`
+    /// and releasing + zeroizing it immediately upon handshake completion.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_pooled<'rt, 'hs>(
+        ctx: ShardCtx<'rt>,
+        io_pool: &'rt IoPool<'rt>,
+        conn: TcpConn,
+        tls: &'t mut TlsConn,
+        hs_pool: &'hs Pool<'hs, TlsHandshakeScratch>,
+        rx_pool: &'t Pool<'t, TlsRxScratch>,
+        cfg: &ClientConfig<'t>,
+        server_name: &ServerName,
+        now: UnixTimestamp,
+        rng: &mut Rng,
+        deadline: Option<Deadline>,
+    ) -> Result<Self, TlsStreamError> {
+        let mut stream = init_client_pooled(conn, tls, rx_pool, cfg, now);
+        let fail_err = match acquire_hs_lease(hs_pool) {
+            Err(e) => e,
+            Ok(mut hs) => {
+                if let Err(e) = stream
+                    .tls
+                    .reset_client_at(&mut hs, cfg, server_name, now, rng)
+                {
+                    TlsStreamError::Tls(e)
+                } else {
+                    let mut pending_err: Option<TlsStreamError> = None;
+                    'hs: loop {
+                        while let Some(tx_buf) =
+                            match stream.next_hs_or_control_tx_buf(&mut hs, io_pool) {
+                                Ok(opt) => opt,
+                                Err(e) => break 'hs e,
+                            }
+                        {
+                            let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
+                            if let Err(send_err) = res {
+                                break 'hs pending_err
+                                    .unwrap_or(TlsStreamError::Io(send_err.errno));
+                            }
+                        }
+                        if let Some(err) = pending_err {
+                            break 'hs err;
+                        }
+                        if stream.tls.is_connected() {
+                            drop(hs);
+                            return Ok(stream);
+                        }
+                        let (buf, max_rx) = match Self::prepare_hs_rx_buf(&hs, io_pool) {
+                            Ok(pair) => pair,
+                            Err(e) => break 'hs e,
+                        };
+                        let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
+                        if let Err(err) =
+                            stream.consume_hs_rx_client(&mut hs, res, buf, cfg, now, rng)
+                        {
+                            if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
+                                pending_err = Some(err);
+                            } else {
+                                break 'hs err;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let (raw_conn, _) = stream.into_inner();
+        let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
+        Err(fail_err)
+    }
+
+    /// Drives a full PQ-first TLS 1.3 server handshake leasing transient scratch from `hs_pool`
+    /// and releasing + zeroizing it immediately upon handshake completion.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_pooled<'rt, 'hs>(
+        ctx: ShardCtx<'rt>,
+        io_pool: &'rt IoPool<'rt>,
+        conn: TcpConn,
+        tls: &'t mut TlsConn,
+        hs_pool: &'hs Pool<'hs, TlsHandshakeScratch>,
+        rx_pool: &'t Pool<'t, TlsRxScratch>,
+        cfg: &ServerConfig<'_>,
+        now: UnixTimestamp,
+        rng: &mut Rng,
+        deadline: Option<Deadline>,
+    ) -> Result<Self, TlsStreamError> {
+        let mut stream = Self {
+            conn,
+            tls,
+            rx: RxBacking::Pooled {
+                pool: rx_pool,
+                lease: None,
+            },
+            ticket_sink: None,
+        };
+        let fail_err = match acquire_hs_lease(hs_pool) {
+            Err(e) => e,
+            Ok(mut hs) => {
+                stream.tls.reset_server(&mut hs, cfg);
+                let mut pending_err: Option<TlsStreamError> = None;
+                'hs: loop {
+                    while let Some(tx_buf) =
+                        match stream.next_hs_or_control_tx_buf(&mut hs, io_pool) {
+                            Ok(opt) => opt,
+                            Err(e) => break 'hs e,
+                        }
+                    {
+                        let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
+                        if let Err(send_err) = res {
+                            break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
+                        }
+                    }
+                    if let Some(err) = pending_err {
+                        break 'hs err;
+                    }
+                    if stream.tls.is_connected() {
+                        drop(hs);
+                        return Ok(stream);
+                    }
+                    let (buf, max_rx) = match Self::prepare_hs_rx_buf(&hs, io_pool) {
+                        Ok(pair) => pair,
+                        Err(e) => break 'hs e,
+                    };
+                    let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
+                    if let Err(err) = stream.consume_hs_rx_server(&mut hs, res, buf, cfg, now, rng)
+                    {
+                        if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
+                            pending_err = Some(err);
+                        } else {
+                            break 'hs err;
+                        }
+                    }
+                }
+            }
+        };
+        let (raw_conn, _) = stream.into_inner();
+        let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
+        Err(fail_err)
+    }
+
+    /// Drives a full PQ-first TLS 1.3 client handshake using caller-borrowed scratch workspaces.
     #[allow(clippy::too_many_arguments)]
     pub async fn connect<'rt>(
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         conn: TcpConn,
         tls: &'t mut TlsConn,
-        cfg: &ClientConfig<'_>,
+        hs: &mut TlsHandshakeScratch,
+        rx: &'t mut TlsRxScratch,
+        cfg: &ClientConfig<'t>,
         server_name: &ServerName,
         now: UnixTimestamp,
         rng: &mut Rng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
-        tls.reset_client(cfg, server_name, rng)?;
-        let mut stream = Self { conn, tls };
-        stream.flush(ctx, io_pool, deadline).await?;
-
-        while !stream.tls.is_connected() {
-            let max_rx = stream.tls.rx_wire_space();
-            if max_rx == 0 {
-                return Err(TlsStreamError::BufferFull);
+        let mut stream = init_client_borrowed(conn, tls, rx, cfg, now);
+        let fail_err = if let Err(e) = stream.tls.reset_client_at(hs, cfg, server_name, now, rng) {
+            TlsStreamError::Tls(e)
+        } else {
+            let mut pending_err: Option<TlsStreamError> = None;
+            'hs: loop {
+                while let Some(tx_buf) = match stream.next_hs_or_control_tx_buf(hs, io_pool) {
+                    Ok(opt) => opt,
+                    Err(e) => break 'hs e,
+                } {
+                    let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
+                    if let Err(send_err) = res {
+                        break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
+                    }
+                }
+                if let Some(err) = pending_err {
+                    break 'hs err;
+                }
+                if stream.tls.is_connected() {
+                    rcore_crypto::secret::Zeroize::zeroize(hs);
+                    return Ok(stream);
+                }
+                let (buf, max_rx) = match Self::prepare_hs_rx_buf(hs, io_pool) {
+                    Ok(pair) => pair,
+                    Err(e) => break 'hs e,
+                };
+                let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
+                if let Err(err) = stream.consume_hs_rx_client(hs, res, buf, cfg, now, rng) {
+                    if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
+                        pending_err = Some(err);
+                    } else {
+                        break 'hs err;
+                    }
+                }
             }
-            let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
-            let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
-            let n = match res {
-                Ok(0) => return Err(TlsStreamError::UnexpectedEof),
-                Ok(n) => n,
-                Err(e) => return Err(TlsStreamError::Io(e)),
-            };
-            let feed_res =
-                stream.feed_client_slice(buf.as_slice().get(..n).unwrap_or(&[]), cfg, now, rng);
-            drop(buf);
-            if let Err(err) = feed_res {
-                let _ = stream.flush(ctx, io_pool, deadline).await;
-                return Err(TlsStreamError::Tls(err));
-            }
-            stream.flush(ctx, io_pool, deadline).await?;
-        }
-        Ok(stream)
+        };
+        rcore_crypto::secret::Zeroize::zeroize(hs);
+        let (raw_conn, _) = stream.into_inner();
+        let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
+        Err(fail_err)
     }
 
-    /// Drives a full PQ-first TLS 1.3 server handshake on `conn` using `tls`.
+    /// Drives a full PQ-first TLS 1.3 server handshake using caller-borrowed scratch workspaces.
     #[allow(clippy::too_many_arguments)]
     pub async fn accept<'rt>(
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         conn: TcpConn,
         tls: &'t mut TlsConn,
+        hs: &mut TlsHandshakeScratch,
+        rx: &'t mut TlsRxScratch,
         cfg: &ServerConfig<'_>,
         now: UnixTimestamp,
         rng: &mut Rng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
-        tls.reset_server(cfg);
-        let mut stream = Self { conn, tls };
+        rx.clear();
+        tls.reset_server(hs, cfg);
+        let mut stream = Self {
+            conn,
+            tls,
+            rx: RxBacking::Borrowed(rx),
+            ticket_sink: None,
+        };
+        let mut pending_err: Option<TlsStreamError> = None;
 
-        while !stream.tls.is_connected() {
-            let max_rx = stream.tls.rx_wire_space();
-            if max_rx == 0 {
-                return Err(TlsStreamError::BufferFull);
+        let fail_err = 'hs: loop {
+            while let Some(tx_buf) = match stream.next_hs_or_control_tx_buf(hs, io_pool) {
+                Ok(opt) => opt,
+                Err(e) => break 'hs e,
+            } {
+                let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
+                if let Err(send_err) = res {
+                    break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
+                }
             }
-            let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
-            let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
-            let n = match res {
-                Ok(0) => return Err(TlsStreamError::UnexpectedEof),
-                Ok(n) => n,
-                Err(e) => return Err(TlsStreamError::Io(e)),
+            if let Some(err) = pending_err {
+                break 'hs err;
+            }
+            if stream.tls.is_connected() {
+                rcore_crypto::secret::Zeroize::zeroize(hs);
+                return Ok(stream);
+            }
+            let (buf, max_rx) = match Self::prepare_hs_rx_buf(hs, io_pool) {
+                Ok(pair) => pair,
+                Err(e) => break 'hs e,
             };
-            let feed_res =
-                stream.feed_server_slice(buf.as_slice().get(..n).unwrap_or(&[]), cfg, now, rng);
-            drop(buf);
-            if let Err(err) = feed_res {
-                let _ = stream.flush(ctx, io_pool, deadline).await;
-                return Err(TlsStreamError::Tls(err));
+            let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
+            if let Err(err) = stream.consume_hs_rx_server(hs, res, buf, cfg, now, rng) {
+                if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
+                    pending_err = Some(err);
+                } else {
+                    break 'hs err;
+                }
             }
-            stream.flush(ctx, io_pool, deadline).await?;
-        }
-        Ok(stream)
+        };
+        rcore_crypto::secret::Zeroize::zeroize(hs);
+        let (raw_conn, _) = stream.into_inner();
+        let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
+        Err(fail_err)
     }
 
-    fn feed_client_slice(
+    #[inline(never)]
+    fn next_hs_or_control_tx_buf<'rt>(
         &mut self,
-        mut bytes: &[u8],
+        hs: &mut TlsHandshakeScratch,
+        io_pool: &'rt IoPool<'rt>,
+    ) -> Result<Option<IoBuf<'rt>>, TlsStreamError> {
+        let pending = hs.pending_tx();
+        if !pending.is_empty() {
+            let mut buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
+            let take = pending.len().min(buf.capacity());
+            let Some(chunk) = pending.get(..take) else {
+                return Ok(None);
+            };
+            if buf.put_slice(chunk).is_err() {
+                return Err(TlsStreamError::BufferFull);
+            }
+            hs.advance_tx(take);
+            return Ok(Some(buf));
+        }
+        self.prepare_control_buf(io_pool)
+    }
+
+    #[inline(never)]
+    fn prepare_hs_rx_buf<'rt>(
+        hs: &TlsHandshakeScratch,
+        io_pool: &'rt IoPool<'rt>,
+    ) -> Result<(IoBuf<'rt>, usize), TlsStreamError> {
+        let space = hs.rx_wire_space();
+        if space == 0 {
+            return Err(TlsStreamError::BufferFull);
+        }
+        let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
+        let max_rx = space.min(buf.capacity());
+        Ok((buf, max_rx))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::needless_pass_by_value)]
+    fn consume_hs_rx_client(
+        &mut self,
+        hs: &mut TlsHandshakeScratch,
+        res: Result<usize, Errno>,
+        buf: IoBuf<'_>,
         cfg: &ClientConfig<'_>,
         now: UnixTimestamp,
         rng: &mut Rng,
-    ) -> Result<(), TlsError> {
-        while !bytes.is_empty() {
-            let consumed = self.tls.feed_client(bytes, cfg, now, rng)?;
-            if consumed == 0 {
-                return Err(TlsError::BufferFull);
-            }
-            bytes = bytes.get(consumed..).unwrap_or(&[]);
+    ) -> Result<(), TlsStreamError> {
+        let n = match res {
+            Ok(0) => return Err(TlsStreamError::UnexpectedEof),
+            Ok(n) => n,
+            Err(e) => return Err(TlsStreamError::Io(e)),
+        };
+        let incoming = buf.as_slice().get(..n).unwrap_or(&[]);
+        let consumed = self.tls.feed_client(hs, incoming, cfg, now, rng)?;
+        if self.tls.is_connected() && consumed < n {
+            let tail = incoming.get(consumed..).unwrap_or(&[]);
+            self.buffer_coalesced_tail(tail)?;
+        } else if consumed < n {
+            return Err(TlsStreamError::BufferFull);
         }
         Ok(())
     }
 
-    fn feed_server_slice(
+    #[inline(never)]
+    #[allow(clippy::needless_pass_by_value)]
+    fn consume_hs_rx_server(
         &mut self,
-        mut bytes: &[u8],
+        hs: &mut TlsHandshakeScratch,
+        res: Result<usize, Errno>,
+        buf: IoBuf<'_>,
         cfg: &ServerConfig<'_>,
         now: UnixTimestamp,
         rng: &mut Rng,
-    ) -> Result<(), TlsError> {
-        while !bytes.is_empty() {
-            let consumed = self.tls.feed_server(bytes, cfg, now, rng)?;
-            if consumed == 0 {
-                return Err(TlsError::BufferFull);
-            }
-            bytes = bytes.get(consumed..).unwrap_or(&[]);
+    ) -> Result<(), TlsStreamError> {
+        let n = match res {
+            Ok(0) => return Err(TlsStreamError::UnexpectedEof),
+            Ok(n) => n,
+            Err(e) => return Err(TlsStreamError::Io(e)),
+        };
+        let incoming = buf.as_slice().get(..n).unwrap_or(&[]);
+        let consumed = self.tls.feed_server(hs, incoming, cfg, now, rng)?;
+        if self.tls.is_connected() && consumed < n {
+            let tail = incoming.get(consumed..).unwrap_or(&[]);
+            self.buffer_coalesced_tail(tail)?;
+        } else if consumed < n {
+            return Err(TlsStreamError::BufferFull);
         }
+        Ok(())
+    }
+
+    #[inline]
+    const fn cache_ctx(&self) -> Option<(&'t dyn SessionTicketStore, UnixTimestamp, u16)> {
+        match self.ticket_sink {
+            Some(s) => Some(s.unpack()),
+            None => None,
+        }
+    }
+
+    fn buffer_coalesced_tail(&mut self, mut bytes: &[u8]) -> Result<(), TlsStreamError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let cache_ctx = self.cache_ctx();
+        let rx = self.rx.get_or_acquire()?;
+        while !bytes.is_empty() {
+            let c = self.tls.feed_connected_with_cache(rx, bytes, cache_ctx)?;
+            if c == 0 {
+                return Err(TlsStreamError::BufferFull);
+            }
+            bytes = bytes.get(c..).unwrap_or(&[]);
+        }
+        self.rx.release_if_empty();
         Ok(())
     }
 
@@ -182,6 +606,13 @@ impl<'t> TlsStream<'t> {
         self.tls.handshake_info()
     }
 
+    /// Read-only access to the underlying [`TlsConn`] metadata (e.g. SNI matching).
+    #[must_use]
+    #[inline]
+    pub const fn tls_conn(&self) -> &TlsConn {
+        self.tls
+    }
+
     /// Borrows the underlying [`TcpConn`].
     #[must_use]
     #[inline]
@@ -189,56 +620,153 @@ impl<'t> TlsStream<'t> {
         &self.conn
     }
 
-    /// Consumes the stream and returns the underlying `(TcpConn, &mut TlsConn)`.
+    /// Consumes the stream and returns the underlying `(TcpConn, &mut TlsConn)`, releasing any
+    /// pooled `TlsRxScratch` lease immediately.
     #[must_use]
     #[inline]
-    pub const fn into_inner(self) -> (TcpConn, &'t mut TlsConn) {
-        (self.conn, self.tls)
+    pub fn into_inner(self) -> (TcpConn, &'t mut TlsConn) {
+        let Self {
+            conn,
+            tls,
+            rx,
+            ticket_sink: _,
+        } = self;
+        drop(rx);
+        (conn, tls)
     }
 
-    /// Re-attaches an already-connected `(TcpConn, &mut TlsConn)` (e.g. from an idle connection pool).
-    ///
-    /// Returns `Err(TlsStreamError::Tls(TlsError::HandshakeNotComplete))` if `tls` has not
-    /// completed a valid TLS 1.3 handshake.
+    /// Attaches or updates the client [`SessionTicketStore`] sink used to cache post-handshake
+    /// `NewSessionTicket` records received on this established stream.
     #[inline]
-    pub const fn from_established(
+    pub fn set_ticket_sink(
+        &mut self,
+        store: &'t dyn SessionTicketStore,
+        now: UnixTimestamp,
+        port: u16,
+    ) {
+        self.ticket_sink = Some(TicketSink::new(store, now, port));
+    }
+
+    /// Re-attaches an already-connected `(TcpConn, &mut TlsConn)` using on-demand RX scratch pooling.
+    #[inline]
+    pub const fn from_established_pooled(
         conn: TcpConn,
         tls: &'t mut TlsConn,
+        rx_pool: &'t Pool<'t, TlsRxScratch>,
     ) -> Result<Self, TlsStreamError> {
         if !tls.is_connected() {
             return Err(TlsStreamError::Tls(TlsError::HandshakeNotComplete));
         }
-        Ok(Self { conn, tls })
+        Ok(Self {
+            conn,
+            tls,
+            rx: RxBacking::Pooled {
+                pool: rx_pool,
+                lease: None,
+            },
+            ticket_sink: None,
+        })
     }
 
-    /// Flushes all pending encrypted TLS records to the underlying TCP socket.
+    /// Re-attaches an already-connected `(TcpConn, &mut TlsConn)` with a borrowed [`TlsRxScratch`].
+    #[inline]
+    pub const fn from_established(
+        conn: TcpConn,
+        tls: &'t mut TlsConn,
+        rx: &'t mut TlsRxScratch,
+    ) -> Result<Self, TlsStreamError> {
+        if !tls.is_connected() {
+            return Err(TlsStreamError::Tls(TlsError::HandshakeNotComplete));
+        }
+        Ok(Self {
+            conn,
+            tls,
+            rx: RxBacking::Borrowed(rx),
+            ticket_sink: None,
+        })
+    }
+
+    #[inline(never)]
+    fn prepare_control_buf<'rt>(
+        &mut self,
+        io_pool: &'rt IoPool<'rt>,
+    ) -> Result<Option<IoBuf<'rt>>, TlsStreamError> {
+        if !self.tls.has_pending_control_tx() {
+            return Ok(None);
+        }
+        let mut buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
+        // Max control record is 27 bytes (KeyUpdate: 5 + 5 + 1 + 16).
+        if buf.resize_zeroed(32).is_err() {
+            return Err(TlsStreamError::BufferFull);
+        }
+        let written = self.tls.seal_pending_control(buf.as_mut_slice())?;
+        if written == 0 {
+            return Ok(None);
+        }
+        buf.truncate(written);
+        Ok(Some(buf))
+    }
+
+    /// Flushes any pending encrypted TLS control records (`KeyUpdate` or `Alert`) onto the TCP socket.
     pub async fn flush<'rt>(
         &mut self,
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         deadline: Option<Deadline>,
     ) -> Result<(), TlsStreamError> {
-        while !self.tls.pending_tx().is_empty() {
-            let mut buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
-            let take = self.tls.pending_tx().len().min(buf.capacity());
-            let Some(chunk) = self.tls.pending_tx().get(..take) else {
-                break;
-            };
-            if buf.put_slice(chunk).is_err() {
-                return Err(TlsStreamError::BufferFull);
+        while let Some(buf) = self.prepare_control_buf(io_pool)? {
+            let (res, _buf) = ctx.send_all(&self.conn, buf, deadline).await;
+            if let Err(err) = res {
+                return Err(TlsStreamError::Io(err.errno));
             }
-            let (res, _buf) = ctx.send_some(&self.conn, buf, deadline, false).await;
-            let sent = match res {
-                Ok(0) => return Err(TlsStreamError::UnexpectedEof),
-                Ok(n) => n,
-                Err(e) => return Err(TlsStreamError::Io(e)),
-            };
-            self.tls.advance_tx(sent);
         }
         Ok(())
     }
 
-    /// Encrypts and writes all bytes in `data`, flushing them onto the TCP socket.
+    #[inline(never)]
+    fn next_write_or_control_buf<'rt>(
+        &mut self,
+        io_pool: &'rt IoPool<'rt>,
+        data: &[u8],
+    ) -> Result<Option<(IoBuf<'rt>, usize)>, TlsStreamError> {
+        if let Some(ctrl_buf) = self.prepare_control_buf(io_pool)? {
+            return Ok(Some((ctrl_buf, 0)));
+        }
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
+        let mut buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
+        if buf.capacity() <= overhead {
+            return Err(TlsStreamError::BufferFull);
+        }
+        let max_pt = (buf.capacity() - overhead).min(MAX_PLAINTEXT_LEN);
+        let take = data.len().min(max_pt);
+        let Some(chunk) = data.get(..take) else {
+            return Ok(None);
+        };
+        if buf.put_slice(&[0u8; RECORD_HEADER_LEN]).is_err()
+            || buf.put_slice(chunk).is_err()
+            || buf.put_slice(&[0u8; 1 + AEAD_TAG_LEN]).is_err()
+        {
+            return Err(TlsStreamError::BufferFull);
+        }
+        match self.tls.seal_app_data_in_place(buf.as_mut_slice(), take) {
+            Ok(wire_len) => {
+                buf.truncate(wire_len);
+                Ok(Some((buf, take)))
+            }
+            Err(TlsError::BufferFull) if self.tls.has_pending_control_tx() => {
+                drop(buf);
+                self.prepare_control_buf(io_pool)
+                    .map(|opt| opt.map(|b| (b, 0)))
+            }
+            Err(e) => Err(TlsStreamError::Tls(e)),
+        }
+    }
+
+    /// Encrypts and writes all bytes in `data` directly inside leased [`IoPool`] DMA buffers,
+    /// flushing them onto the TCP socket with zero intermediate `tx_wire` copies.
     pub async fn write_all<'rt>(
         &mut self,
         ctx: ShardCtx<'rt>,
@@ -246,17 +774,192 @@ impl<'t> TlsStream<'t> {
         mut data: &[u8],
         deadline: Option<Deadline>,
     ) -> Result<(), TlsStreamError> {
-        while !data.is_empty() {
-            let accepted = self.tls.write_app_data(data)?;
-            if accepted > 0 {
-                data = data.get(accepted..).unwrap_or(&[]);
+        while let Some((buf, take)) = self.next_write_or_control_buf(io_pool, data)? {
+            let (res, _buf) = ctx.send_all(&self.conn, buf, deadline).await;
+            if let Err(err) = res {
+                return Err(TlsStreamError::Io(err.errno));
             }
-            self.flush(ctx, io_pool, deadline).await?;
-            if accepted == 0 && self.tls.pending_tx().is_empty() {
-                return Err(TlsStreamError::BufferFull);
-            }
+            data = data.get(take..).unwrap_or(&[]);
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn try_drain_buffered_into_slice(
+        &mut self,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, TlsStreamError> {
+        let cache_ctx = self.cache_ctx();
+        if let Some(rx) = self.rx.active_mut() {
+            match self.tls.read_app_data_with_cache(rx, dst, cache_ctx) {
+                Ok(n) if n > 0 => {
+                    self.rx.release_if_empty();
+                    return Ok(Some(n));
+                }
+                Ok(_) => {
+                    self.rx.release_if_empty();
+                }
+                Err(err) => {
+                    self.rx.release_if_empty();
+                    return Err(TlsStreamError::Tls(err));
+                }
+            }
+        }
+        if self.tls.is_peer_closed() {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn prepare_connected_rx_buf<'rt>(
+        &mut self,
+        io_pool: &'rt IoPool<'rt>,
+    ) -> Result<(IoBuf<'rt>, usize, bool), TlsStreamError> {
+        let into_scratch = self.rx.has_pending_data();
+        let space = if into_scratch {
+            self.rx
+                .active_mut()
+                .as_deref()
+                .map_or(RX_WIRE_CAP, TlsRxScratch::wire_space)
+        } else {
+            RX_WIRE_CAP
+        };
+        if space == 0 {
+            return Err(TlsStreamError::BufferFull);
+        }
+        let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
+        let max_rx = space.min(buf.capacity());
+        Ok((buf, max_rx, into_scratch))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn consume_connected_rx_into_slice(
+        &mut self,
+        res: Result<usize, Errno>,
+        mut buf: IoBuf<'_>,
+        into_scratch: bool,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, TlsStreamError> {
+        let got = match res {
+            Ok(0) => {
+                return if !into_scratch && self.tls.is_peer_closed() {
+                    Ok(Some(0))
+                } else {
+                    Err(TlsStreamError::UnexpectedEof)
+                };
+            }
+            Ok(n) => n,
+            Err(e) => return Err(TlsStreamError::Io(e)),
+        };
+
+        if into_scratch {
+            let slice = buf.as_slice().get(..got).unwrap_or(&[]);
+            self.buffer_coalesced_tail(slice)?;
+            return Ok(None);
+        }
+
+        let mut off = 0usize;
+        let mut delivered = 0usize;
+        let mut fatal_err: Option<TlsStreamError> = None;
+
+        while off < got {
+            let rem_slice = buf.as_slice().get(off..got).unwrap_or(&[]);
+            let next_len = match self.tls.next_connected_record_len(rem_slice) {
+                Ok(v) => v,
+                Err(e) => {
+                    fatal_err = Some(TlsStreamError::Tls(e));
+                    break;
+                }
+            };
+            let Some(rec_total) = next_len else {
+                match self.rx.get_or_acquire() {
+                    Ok(rx) => {
+                        let _ = rx.append_wire(rem_slice);
+                    }
+                    Err(e) => fatal_err = Some(e),
+                }
+                break;
+            };
+
+            let Some(rec_mut) = buf.as_mut_slice().get_mut(off..off + rec_total) else {
+                fatal_err = Some(TlsStreamError::Tls(TlsError::Internal));
+                break;
+            };
+            let cache_ctx = self.cache_ctx();
+            match self
+                .tls
+                .open_connected_record_with_cache(rec_mut, cache_ctx)
+            {
+                Ok(ConnectedRecord::Control) => {
+                    off += rec_total;
+                }
+                Ok(ConnectedRecord::CloseNotify) => {
+                    off += rec_total;
+                    if off < got {
+                        let trailing = buf.as_slice().get(off..got).unwrap_or(&[]);
+                        if let Err(e) = self.tls.next_connected_record_len(trailing) {
+                            fatal_err = Some(TlsStreamError::Tls(e));
+                        }
+                    }
+                    break;
+                }
+                Ok(ConnectedRecord::AppData(pt)) => {
+                    let space = dst.len().saturating_sub(delivered);
+                    let copy_n = pt.len().min(space);
+                    if copy_n > 0
+                        && let (Some(src), Some(out_dst)) =
+                            (pt.get(..copy_n), dst.get_mut(delivered..delivered + copy_n))
+                    {
+                        out_dst.copy_from_slice(src);
+                        delivered += copy_n;
+                    }
+                    let leftover_pt = pt.len() - copy_n;
+                    if leftover_pt > 0 {
+                        let leftover_slice = pt.get(copy_n..pt.len()).unwrap_or(&[]);
+                        match self.rx.get_or_acquire() {
+                            Ok(rx) => {
+                                if let Err(e) = rx.store_unread_plaintext(leftover_slice) {
+                                    fatal_err = Some(TlsStreamError::Tls(e));
+                                } else if off + rec_total < got {
+                                    let _ = rx.append_wire(
+                                        buf.as_slice().get(off + rec_total..got).unwrap_or(&[]),
+                                    );
+                                }
+                            }
+                            Err(e) => fatal_err = Some(e),
+                        }
+                        break;
+                    }
+                    off += rec_total;
+                    if delivered == dst.len() && off < got {
+                        let rem_after = buf.as_slice().get(off..got).unwrap_or(&[]);
+                        match self.rx.get_or_acquire() {
+                            Ok(rx) => {
+                                let _ = rx.append_wire(rem_after);
+                            }
+                            Err(e) => fatal_err = Some(e),
+                        }
+                        break;
+                    }
+                }
+                Err(e) => {
+                    fatal_err = Some(TlsStreamError::Tls(e));
+                    break;
+                }
+            }
+        }
+
+        drop(buf);
+        if let Some(err) = fatal_err {
+            self.rx.release_if_empty();
+            return Err(err);
+        }
+        if delivered > 0 {
+            return Ok(Some(delivered));
+        }
+        Ok(None)
     }
 
     /// Reads decrypted plaintext into `dst`.
@@ -274,54 +977,226 @@ impl<'t> TlsStream<'t> {
         if dst.is_empty() {
             return Ok(0);
         }
+        let mut pending_ret: Option<Result<usize, TlsStreamError>> = None;
         loop {
-            let n = self.tls.read_app_data(dst);
-            if n > 0 {
-                return Ok(n);
-            }
-            if self.tls.has_pending_rx_wire() {
-                if let Err(err) = self.tls.feed_connected(&[]) {
-                    let _ = self.flush(ctx, io_pool, deadline).await;
-                    return Err(TlsStreamError::Tls(err));
-                }
-                if !self.tls.pending_tx().is_empty() {
-                    self.flush(ctx, io_pool, deadline).await?;
-                }
-                let n2 = self.tls.read_app_data(dst);
-                if n2 > 0 {
-                    return Ok(n2);
+            while let Some(tx_buf) = self.prepare_control_buf(io_pool)? {
+                let (res, _buf) = ctx.send_all(&self.conn, tx_buf, deadline).await;
+                if let Err(send_err) = res {
+                    if let Some(Err(err)) = pending_ret.take() {
+                        return Err(err);
+                    }
+                    return Err(TlsStreamError::Io(send_err.errno));
                 }
             }
-            if self.tls.is_peer_closed() {
-                return Ok(0);
+            if let Some(ret) = pending_ret.take() {
+                return ret;
             }
-            let max_rx = self.tls.rx_wire_space();
-            if max_rx == 0 {
-                return Err(TlsStreamError::BufferFull);
+            match self.try_drain_buffered_into_slice(dst) {
+                Ok(Some(n)) => {
+                    if self.tls.has_pending_control_tx() {
+                        pending_ret = Some(Ok(n));
+                        continue;
+                    }
+                    return Ok(n);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if self.tls.has_pending_control_tx() {
+                        pending_ret = Some(Err(err));
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
-            let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
+            let (buf, max_rx, into_scratch) = self.prepare_connected_rx_buf(io_pool)?;
             let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
-            let got = match res {
-                Ok(0) => {
-                    return if self.tls.is_peer_closed() && !self.tls.has_pending_rx_wire() {
-                        Ok(0)
-                    } else {
-                        Err(TlsStreamError::UnexpectedEof)
-                    };
+            match self.consume_connected_rx_into_slice(res, buf, into_scratch, dst) {
+                Ok(Some(n)) => {
+                    if self.tls.has_pending_control_tx() {
+                        pending_ret = Some(Ok(n));
+                        continue;
+                    }
+                    return Ok(n);
                 }
-                Ok(n) => n,
-                Err(e) => return Err(TlsStreamError::Io(e)),
-            };
-            let feed_res = self.feed_connected_slice(buf.as_slice().get(..got).unwrap_or(&[]));
-            drop(buf);
-            if let Err(err) = feed_res {
-                let _ = self.flush(ctx, io_pool, deadline).await;
-                return Err(TlsStreamError::Tls(err));
-            }
-            if !self.tls.pending_tx().is_empty() {
-                self.flush(ctx, io_pool, deadline).await?;
+                Ok(None) => {}
+                Err(err) => {
+                    if self.tls.has_pending_control_tx() {
+                        pending_ret = Some(Err(err));
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
         }
+    }
+
+    #[inline(never)]
+    fn try_drain_buffered_into_stream(
+        &mut self,
+        out: &mut StreamBuf<'_>,
+    ) -> Result<Option<usize>, TlsStreamError> {
+        let cache_ctx = self.cache_ctx();
+        if let Some(rx) = self.rx.active_mut() {
+            if let Err(err) = self.tls.step_connected_rx_with_cache(rx, cache_ctx) {
+                self.rx.release_if_empty();
+                return Err(TlsStreamError::Tls(err));
+            }
+            let avail = rx.pending_plaintext();
+            if !avail.is_empty() {
+                out.compact();
+                let s = out.spare_tail();
+                if s == 0 {
+                    return Err(TlsStreamError::BufferFull);
+                }
+                let take = avail.len().min(s);
+                let Some(src) = avail.get(..take) else {
+                    return Ok(Some(0));
+                };
+                if out.push_slice(src).is_err() {
+                    return Err(TlsStreamError::BufferFull);
+                }
+                rx.consume_plaintext(take);
+                self.rx.release_if_empty();
+                return Ok(Some(take));
+            }
+            self.rx.release_if_empty();
+        }
+        if self.tls.is_peer_closed() {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn consume_connected_rx_into_stream(
+        &mut self,
+        res: Result<usize, Errno>,
+        mut buf: IoBuf<'_>,
+        into_scratch: bool,
+        out: &mut StreamBuf<'_>,
+    ) -> Result<Option<usize>, TlsStreamError> {
+        let got = match res {
+            Ok(0) => {
+                return if !into_scratch && self.tls.is_peer_closed() {
+                    Ok(Some(0))
+                } else {
+                    Err(TlsStreamError::UnexpectedEof)
+                };
+            }
+            Ok(n) => n,
+            Err(e) => return Err(TlsStreamError::Io(e)),
+        };
+
+        if into_scratch {
+            let slice = buf.as_slice().get(..got).unwrap_or(&[]);
+            self.buffer_coalesced_tail(slice)?;
+            return Ok(None);
+        }
+
+        out.compact();
+        let mut off = 0usize;
+        let mut delivered = 0usize;
+        let mut fatal_err: Option<TlsStreamError> = None;
+
+        while off < got {
+            let rem_slice = buf.as_slice().get(off..got).unwrap_or(&[]);
+            let next_len = match self.tls.next_connected_record_len(rem_slice) {
+                Ok(v) => v,
+                Err(e) => {
+                    fatal_err = Some(TlsStreamError::Tls(e));
+                    break;
+                }
+            };
+            let Some(rec_total) = next_len else {
+                match self.rx.get_or_acquire() {
+                    Ok(rx) => {
+                        let _ = rx.append_wire(rem_slice);
+                    }
+                    Err(e) => fatal_err = Some(e),
+                }
+                break;
+            };
+
+            let Some(rec_mut) = buf.as_mut_slice().get_mut(off..off + rec_total) else {
+                fatal_err = Some(TlsStreamError::Tls(TlsError::Internal));
+                break;
+            };
+            let cache_ctx = self.cache_ctx();
+            match self
+                .tls
+                .open_connected_record_with_cache(rec_mut, cache_ctx)
+            {
+                Ok(ConnectedRecord::Control) => {
+                    off += rec_total;
+                }
+                Ok(ConnectedRecord::CloseNotify) => {
+                    off += rec_total;
+                    if off < got {
+                        let trailing = buf.as_slice().get(off..got).unwrap_or(&[]);
+                        if let Err(e) = self.tls.next_connected_record_len(trailing) {
+                            fatal_err = Some(TlsStreamError::Tls(e));
+                        }
+                    }
+                    break;
+                }
+                Ok(ConnectedRecord::AppData(pt)) => {
+                    let tail_cap = out.spare_tail();
+                    let copy_n = pt.len().min(tail_cap);
+                    if copy_n > 0
+                        && let Some(src) = pt.get(..copy_n)
+                    {
+                        if out.push_slice(src).is_err() {
+                            fatal_err = Some(TlsStreamError::BufferFull);
+                            break;
+                        }
+                        delivered += copy_n;
+                    }
+                    let leftover_pt = pt.len() - copy_n;
+                    if leftover_pt > 0 {
+                        let leftover_slice = pt.get(copy_n..pt.len()).unwrap_or(&[]);
+                        match self.rx.get_or_acquire() {
+                            Ok(rx) => {
+                                if let Err(e) = rx.store_unread_plaintext(leftover_slice) {
+                                    fatal_err = Some(TlsStreamError::Tls(e));
+                                } else if off + rec_total < got {
+                                    let _ = rx.append_wire(
+                                        buf.as_slice().get(off + rec_total..got).unwrap_or(&[]),
+                                    );
+                                }
+                            }
+                            Err(e) => fatal_err = Some(e),
+                        }
+                        break;
+                    }
+                    off += rec_total;
+                    if out.spare_tail() == 0 && off < got {
+                        let rem_after = buf.as_slice().get(off..got).unwrap_or(&[]);
+                        match self.rx.get_or_acquire() {
+                            Ok(rx) => {
+                                let _ = rx.append_wire(rem_after);
+                            }
+                            Err(e) => fatal_err = Some(e),
+                        }
+                        break;
+                    }
+                }
+                Err(e) => {
+                    fatal_err = Some(TlsStreamError::Tls(e));
+                    break;
+                }
+            }
+        }
+
+        drop(buf);
+        if let Some(err) = fatal_err {
+            self.rx.release_if_empty();
+            return Err(err);
+        }
+        if delivered > 0 {
+            return Ok(Some(delivered));
+        }
+        Ok(None)
     }
 
     /// Reads decrypted plaintext directly into a caller-managed [`StreamBuf`].
@@ -335,77 +1210,61 @@ impl<'t> TlsStream<'t> {
         out: &mut StreamBuf<'_>,
         deadline: Option<Deadline>,
     ) -> Result<usize, TlsStreamError> {
+        out.compact();
+        if out.spare_tail() == 0 {
+            return Err(TlsStreamError::BufferFull);
+        }
+        let mut pending_ret: Option<Result<usize, TlsStreamError>> = None;
         loop {
-            if !self.tls.pending_app_rx().is_empty() {
-                out.compact();
-                let avail = self.tls.pending_app_rx().len();
-                let space = out.spare_tail();
-                if space == 0 {
-                    return Err(TlsStreamError::BufferFull);
-                }
-                let take = avail.min(space);
-                let Some(src) = self.tls.pending_app_rx().get(..take) else {
-                    return Ok(0);
-                };
-                if out.push_slice(src).is_err() {
-                    return Err(TlsStreamError::BufferFull);
-                }
-                self.tls.consume_app_rx(take);
-                return Ok(take);
-            }
-            if self.tls.has_pending_rx_wire() {
-                if let Err(err) = self.tls.feed_connected(&[]) {
-                    let _ = self.flush(ctx, io_pool, deadline).await;
-                    return Err(TlsStreamError::Tls(err));
-                }
-                if !self.tls.pending_tx().is_empty() {
-                    self.flush(ctx, io_pool, deadline).await?;
-                }
-                if !self.tls.pending_app_rx().is_empty() {
-                    continue;
+            while let Some(tx_buf) = self.prepare_control_buf(io_pool)? {
+                let (res, _buf) = ctx.send_all(&self.conn, tx_buf, deadline).await;
+                if let Err(send_err) = res {
+                    if let Some(Err(err)) = pending_ret.take() {
+                        return Err(err);
+                    }
+                    return Err(TlsStreamError::Io(send_err.errno));
                 }
             }
-            if self.tls.is_peer_closed() {
-                return Ok(0);
+            if let Some(ret) = pending_ret.take() {
+                return ret;
             }
-            let max_rx = self.tls.rx_wire_space();
-            if max_rx == 0 {
-                return Err(TlsStreamError::BufferFull);
+            match self.try_drain_buffered_into_stream(out) {
+                Ok(Some(n)) => {
+                    if self.tls.has_pending_control_tx() {
+                        pending_ret = Some(Ok(n));
+                        continue;
+                    }
+                    return Ok(n);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if self.tls.has_pending_control_tx() {
+                        pending_ret = Some(Err(err));
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
-            let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
+            let (buf, max_rx, into_scratch) = self.prepare_connected_rx_buf(io_pool)?;
             let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
-            let got = match res {
-                Ok(0) => {
-                    return if self.tls.is_peer_closed() && !self.tls.has_pending_rx_wire() {
-                        Ok(0)
-                    } else {
-                        Err(TlsStreamError::UnexpectedEof)
-                    };
+            match self.consume_connected_rx_into_stream(res, buf, into_scratch, out) {
+                Ok(Some(n)) => {
+                    if self.tls.has_pending_control_tx() {
+                        pending_ret = Some(Ok(n));
+                        continue;
+                    }
+                    return Ok(n);
                 }
-                Ok(n) => n,
-                Err(e) => return Err(TlsStreamError::Io(e)),
-            };
-            let feed_res = self.feed_connected_slice(buf.as_slice().get(..got).unwrap_or(&[]));
-            drop(buf);
-            if let Err(err) = feed_res {
-                let _ = self.flush(ctx, io_pool, deadline).await;
-                return Err(TlsStreamError::Tls(err));
-            }
-            if !self.tls.pending_tx().is_empty() {
-                self.flush(ctx, io_pool, deadline).await?;
+                Ok(None) => {}
+                Err(err) => {
+                    if self.tls.has_pending_control_tx() {
+                        pending_ret = Some(Err(err));
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
         }
-    }
-
-    fn feed_connected_slice(&mut self, mut bytes: &[u8]) -> Result<(), TlsError> {
-        while !bytes.is_empty() {
-            let consumed = self.tls.feed_connected(bytes)?;
-            if consumed == 0 {
-                return Err(TlsError::BufferFull);
-            }
-            bytes = bytes.get(consumed..).unwrap_or(&[]);
-        }
-        Ok(())
     }
 
     /// Initiates an RFC 8446 §4.6.3 `KeyUpdate`, flushing the message immediately.

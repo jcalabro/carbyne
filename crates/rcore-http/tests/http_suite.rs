@@ -2353,7 +2353,8 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             let http_srv_val =
                 HttpServer::new_tls_in(&mut arena, pool1, srv_cfg, 4, 4).map_err(|_| 779)?;
             let http_srv: &_ = arena.alloc_val(http_srv_val).map_err(|_| 780)?;
-            let wss_srv_tls = arena.carve_tls_conn().map_err(|_| 781)?;
+            let (wss_srv_tls, wss_srv_hs, wss_srv_rx) =
+                arena.carve_tls_workspace().map_err(|_| 781)?;
             let srv_clock: &_ = arena
                 .alloc_val(SimClock {
                     mono_ns: srv_mono_ns,
@@ -2402,6 +2403,8 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                         pool1,
                         conn,
                         wss_srv_tls,
+                        wss_srv_hs,
+                        wss_srv_rx,
                         tls_srv_ws,
                         UnixTimestamp::from_secs(NOW_S),
                         &mut srng,
@@ -2473,7 +2476,8 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             };
             let conn_pool_val = ConnPool::new_in(&mut arena, pcfg).map_err(|_| 785)?;
             let conn_pool: &mut ConnPool<'_> = arena.alloc_val(conn_pool_val).map_err(|_| 786)?;
-            let wss_cli_tls = arena.carve_tls_conn().map_err(|_| 787)?;
+            let (wss_cli_tls, wss_cli_hs, wss_cli_rx) =
+                arena.carve_tls_workspace().map_err(|_| 787)?;
             let cli_clock: &_ = arena
                 .alloc_val(SimClock {
                     mono_ns: cli_mono_ns,
@@ -2557,6 +2561,8 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                     pool2,
                     wss_sock,
                     wss_cli_tls,
+                    wss_cli_hs,
+                    wss_cli_rx,
                     tls_cli_ws,
                     &sni,
                     UnixTimestamp::from_secs(NOW_S),
@@ -2882,8 +2888,8 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
         let cp_val = ConnPool::new_in(&mut arena, ConnPoolConfig::default()).map_err(|_| 828)?;
         let conn_pool: &mut ConnPool<'_> = arena.alloc_val(cp_val).map_err(|_| 829)?;
         let cli_clock: &_ = arena.alloc_val(SimClock { mono_ns }).map_err(|_| 830)?;
-        let h2c_tls = arena.carve_tls_conn().map_err(|_| 831)?;
-        let h2c_tls2 = arena.carve_tls_conn().map_err(|_| 831)?;
+        let (h2c_tls, h2c_hs, h2c_rx) = arena.carve_tls_workspace().map_err(|_| 831)?;
+        let (h2c_tls2, h2c_hs2, h2c_rx2) = arena.carve_tls_workspace().map_err(|_| 831)?;
         let body_a = arena.alloc_uninit::<u8>(256).map_err(|_| 832)?;
         let body_b = arena.alloc_uninit::<u8>(256).map_err(|_| 832)?;
         let ws_cli_buf = arena.alloc_uninit::<u8>(256).map_err(|_| 833)?;
@@ -2907,6 +2913,8 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                 pool1,
                 h2c_cli_sock,
                 h2c_tls,
+                h2c_hs,
+                h2c_rx,
                 tls_cli_cfg,
                 &sni,
                 UnixTimestamp::from_secs(NOW_S),
@@ -2948,6 +2956,8 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                 pool1,
                 h2c_sock2,
                 h2c_tls2,
+                h2c_hs2,
+                h2c_rx2,
                 tls_cli_cfg,
                 &sni,
                 UnixTimestamp::from_secs(NOW_S),
@@ -4007,6 +4017,500 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
     Ok(())
 }
 
+/// Deterministic `SimEngine` test verifying multi-vhost SNI routing, dual `ML-DSA-65` + `ECDSA-P256`
+/// server configuration, and RFC 9110 §15.5.20 / RFC 9113 §9.1.1 `421 Misdirected Request`
+/// HTTP/2 & HTTP/1.1 connection-coalescing guard (while preserving sibling/subsequent streams).
+#[cfg(not(miri))]
+#[allow(clippy::too_many_lines)]
+fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
+    use rcore_crypto::{EcdsaP256SigningKey, Ed25519SigningKey, MlDsa65SigningKey};
+    use rcore_time::{Clock, Instant};
+    use rcore_tls::{
+        ArenaTlsExt, CertBuilderParams, ClientConfig as TlsClientConfig,
+        ServerConfig as TlsServerConfig, ServerName, SignatureScheme, SniHostEntry, TlsIdentity,
+        TlsSigningKey, TlsStream, TrustStore, build_cert_der,
+    };
+
+    const NOW_S: i64 = 1_750_000_000;
+    struct SimClock;
+    impl Clock for SimClock {
+        fn now(&self) -> Instant {
+            Instant::from_nanos(0)
+        }
+        fn unix_now(&self) -> UnixTimestamp {
+            UnixTimestamp::from_secs(NOW_S)
+        }
+    }
+
+    let mut mem = rcore_sim::map_sim_memory(12 * 1024 * 1024).map_err(|_| 970)?;
+    let mut arena = mem.arena();
+
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x0421_5A11), 2, 1);
+    sim_cfg.profile = rcore_sim::SwarmProfile::healthy();
+    sim_cfg.io_bufs_per_shard = 32;
+    sim_cfg.net.max_sockets = 32;
+    sim_cfg.net.packet_pool_cap = 128;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 971)?;
+
+    let (https_ln, https_addr) = sim.bind_tcp_listener(0, 8443).map_err(|_| 972)?;
+    let cli_sock_h2 = sim.open_tcp_socket(1).map_err(|_| 973)?;
+    let cli_sock_h1 = sim.open_tcp_socket(1).map_err(|_| 973)?;
+    let cli_sock_ec = sim.open_tcp_socket(1).map_err(|_| 973)?;
+
+    let mut krng = Rng::from_seed(Seed::from_u64(0x4210_9999));
+    let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+    let mut pq_seed = [0u8; 32];
+    krng.fill_bytes(&mut pq_seed);
+    let foo_pq_k: &_ = arena
+        .alloc_val(TlsSigningKey::MlDsa65(
+            MlDsa65SigningKey::from_seed(&pq_seed).0,
+        ))
+        .map_err(|_| 974)?;
+    let foo_ec_k: &_ = arena
+        .alloc_val(TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(
+            &mut krng,
+        )))
+        .map_err(|_| 974)?;
+    let bar_ed_k: &_ = arena
+        .alloc_val(TlsSigningKey::Ed25519(Ed25519SigningKey::generate(
+            &mut krng,
+        )))
+        .map_err(|_| 974)?;
+
+    let nb = UnixTimestamp::from_secs(NOW_S - 3600);
+    let na = UnixTimestamp::from_secs(NOW_S + 86_400);
+    let mut der_raw = [MaybeUninit::<u8>::uninit(); 12_288];
+    let root_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 1,
+                subject_cn: "rcore-421-ca",
+                issuer_cn: "rcore-421-ca",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &root_k,
+            &root_k,
+            &mut krng,
+            &mut bb,
+        )
+        .map_err(|_| 975)?;
+        let s = arena.alloc_copied(n, 0u8).map_err(|_| 975)?;
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let foo_pq_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 2,
+                subject_cn: "foo.example.test",
+                issuer_cn: "rcore-421-ca",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["foo.example.test"],
+                san_ips: &[],
+            },
+            foo_pq_k,
+            &root_k,
+            &mut krng,
+            &mut bb,
+        )
+        .map_err(|_| 976)?;
+        let s = arena.alloc_copied(n, 0u8).map_err(|_| 976)?;
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let foo_ec_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 3,
+                subject_cn: "foo.example.test",
+                issuer_cn: "rcore-421-ca",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["foo.example.test"],
+                san_ips: &[],
+            },
+            foo_ec_k,
+            &root_k,
+            &mut krng,
+            &mut bb,
+        )
+        .map_err(|_| 976)?;
+        let s = arena.alloc_copied(n, 0u8).map_err(|_| 976)?;
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let bar_ed_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 4,
+                subject_cn: "*.bar.example.test",
+                issuer_cn: "rcore-421-ca",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["*.bar.example.test"],
+                san_ips: &[],
+            },
+            bar_ed_k,
+            &root_k,
+            &mut krng,
+            &mut bb,
+        )
+        .map_err(|_| 976)?;
+        let s = arena.alloc_copied(n, 0u8).map_err(|_| 976)?;
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+
+    let foo_pq_id: &_ = arena
+        .alloc_val(TlsIdentity::new(&[foo_pq_der], foo_pq_k).map_err(|_| 977)?)
+        .map_err(|_| 977)?;
+    let foo_ec_id: &_ = arena
+        .alloc_val(TlsIdentity::new(&[foo_ec_der], foo_ec_k).map_err(|_| 977)?)
+        .map_err(|_| 977)?;
+    let bar_ed_id: &_ = arena
+        .alloc_val(TlsIdentity::new(&[bar_ed_der], bar_ed_k).map_err(|_| 977)?)
+        .map_err(|_| 977)?;
+
+    let foo_ids_s = arena.alloc_copied(2, foo_pq_id).map_err(|_| 978)?;
+    foo_ids_s[0] = foo_pq_id;
+    foo_ids_s[1] = foo_ec_id;
+    let bar_ids_s = arena.alloc_copied(1, bar_ed_id).map_err(|_| 978)?;
+    let vhosts_s = arena
+        .alloc_copied(2, SniHostEntry::exact("foo.example.test", foo_ids_s))
+        .map_err(|_| 978)?;
+    vhosts_s[1] = SniHostEntry::wildcard("*.bar.example.test", bar_ids_s);
+
+    let tls_srv_cfg: &_ = arena
+        .alloc_val(
+            TlsServerConfig::new(foo_pq_id)
+                .with_sni_hosts(vhosts_s, true)
+                .with_alpn(&["h2", "http/1.1"]),
+        )
+        .map_err(|_| 979)?;
+
+    let mut trust_val = TrustStore::new();
+    trust_val.add_der(root_der).map_err(|_| 980)?;
+    let trust: &_ = arena.alloc_val(trust_val).map_err(|_| 980)?;
+    let tls_cli_h2_pq: &_ = arena
+        .alloc_val(TlsClientConfig::new(trust).with_alpn(&["h2"]))
+        .map_err(|_| 981)?;
+    let tls_cli_h2_ec: &_ = arena
+        .alloc_val(
+            TlsClientConfig::new(trust)
+                .with_alpn(&["h2"])
+                .with_sig_algs(&[SignatureScheme::EcdsaSecp256r1Sha256]),
+        )
+        .map_err(|_| 981)?;
+    let tls_cli_h1: &_ = arena
+        .alloc_val(TlsClientConfig::new(trust).with_alpn(&["http/1.1"]))
+        .map_err(|_| 981)?;
+
+    let done_bits: &_ = arena.alloc_val(Cell::new(0u8)).map_err(|_| 982)?;
+
+    if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+        let srv_val = HttpServer::new_tls_in(&mut arena, pool0, ServerConfig::STANDARD, 4, 4)
+            .map_err(|_| 983)?;
+        let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 983)?;
+        let srv_clock: &_ = arena.alloc_val(SimClock).map_err(|_| 983)?;
+
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            let mut srng = Rng::from_seed(Seed::from_u64(0x4211));
+            for _ in 0..3 {
+                if let Ok(conn) = ctx0.accept(&https_ln, None).await {
+                    let _ = srv
+                        .serve_tls_connection(
+                            ctx0,
+                            conn,
+                            tls_srv_cfg,
+                            srv_clock,
+                            &mut srng,
+                            &mut |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+                                res.set_status(StatusCode::OK);
+                                let _ = res.write_body(req.authority.unwrap_or("").as_bytes());
+                            },
+                        )
+                        .await;
+                }
+            }
+            let _ = ctx0.close_raw(https_ln.into_raw(), None).await;
+        });
+    }
+
+    if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+        let (tls1, hs1, rx1) = arena.carve_tls_workspace().map_err(|_| 984)?;
+        let (tls2, hs2, rx2) = arena.carve_tls_workspace().map_err(|_| 984)?;
+        let (tls3, hs3, rx3) = arena.carve_tls_workspace().map_err(|_| 984)?;
+        let h2c: &mut H2Connection = arena
+            .alloc_val(H2Connection::new(H2Role::Client, HttpLimits::STANDARD))
+            .map_err(|_| 985)?;
+        let tx_raw = arena.alloc_uninit::<u8>(1024).map_err(|_| 985)?;
+        let body_buf = arena.alloc_uninit::<u8>(256).map_err(|_| 985)?;
+
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x4212));
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
+
+            // 1) PQ HTTP/2 client connects to `SNI = foo.example.test` (negotiates `ML-DSA-65`),
+            //    verifies `:authority: other.example.test` and `:authority: api.bar.example.test`
+            //    receive `421 Misdirected Request`, and subsequent stream on the SAME HTTP/2
+            //    connection for `foo.example.test` succeeds with `200 OK`!
+            if ctx1
+                .connect(&cli_sock_h2, https_addr, Some(dl))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let foo_sn = ServerName::parse("foo.example.test").unwrap();
+            let Ok(mut tls_h2) = TlsStream::connect(
+                ctx1,
+                pool1,
+                cli_sock_h2,
+                tls1,
+                hs1,
+                rx1,
+                tls_cli_h2_pq,
+                &foo_sn,
+                UnixTimestamp::from_secs(NOW_S),
+                &mut crng,
+                Some(dl),
+            )
+            .await
+            else {
+                return;
+            };
+            if tls_h2.handshake_info().and_then(|i| i.peer_sig_scheme)
+                != Some(SignatureScheme::MlDsa65)
+            {
+                return;
+            }
+            let Some(rb) = pool1.acquire_one() else {
+                return;
+            };
+            let mut stream_in = rcore_io::StreamBuf::new(rb);
+            // Send H2 client preface + SETTINGS, then 4 sequential requests on streams 1, 3, 5, 7!
+            for (expected_status, auth) in [
+                (StatusCode::OK, "foo.example.test"),
+                (StatusCode::MISDIRECTED_REQUEST, "other.example.test"),
+                (StatusCode::MISDIRECTED_REQUEST, "api.bar.example.test"),
+                (StatusCode::OK, "foo.example.test"),
+            ] {
+                let sid = {
+                    let mut tx_bb = ByteBuf::from_uninit_slice(tx_raw);
+                    let _ = h2c.write_initial_preface(&mut tx_bb);
+                    let empty_h = Headers::<4>::new();
+                    let Ok(sid) = h2c.send_request_headers(
+                        Method::Get,
+                        "https",
+                        auth,
+                        "/who",
+                        &empty_h,
+                        true,
+                        &mut tx_bb,
+                    ) else {
+                        return;
+                    };
+                    if tls_h2
+                        .write_all(ctx1, pool1, tx_bb.as_bytes(), Some(dl))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    sid
+                };
+                let mut got_status: Option<StatusCode> = None;
+                let mut stream_done = false;
+                while !stream_done {
+                    let mut out_bb = ByteBuf::from_uninit_slice(tx_raw);
+                    while let Ok((cons, ev_opt)) = h2c.step(stream_in.readable(), &mut out_bb) {
+                        if cons > 0 {
+                            stream_in.consume(cons);
+                        }
+                        match ev_opt {
+                            Some(H2Event::ResponseHeaders {
+                                stream_id,
+                                status,
+                                end_stream,
+                            }) if stream_id == sid => {
+                                got_status = Some(status);
+                                if end_stream {
+                                    stream_done = true;
+                                }
+                            }
+                            Some(H2Event::Data {
+                                stream_id,
+                                end_stream: true,
+                                ..
+                            }) if stream_id == sid => {
+                                stream_done = true;
+                            }
+                            None if cons == 0 => break,
+                            _ => {}
+                        }
+                    }
+                    if !out_bb.is_empty()
+                        && tls_h2
+                            .write_all(ctx1, pool1, out_bb.as_bytes(), Some(dl))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    if !stream_done
+                        && tls_h2
+                            .read_into_stream(ctx1, pool1, &mut stream_in, Some(dl))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                if got_status != Some(expected_status) {
+                    return;
+                }
+            }
+            drop(stream_in);
+            let _ = tls_h2.shutdown(ctx1, pool1, Some(dl)).await;
+            let (tcp_h2, _) = tls_h2.into_inner();
+            let _ = ctx1.close_raw(tcp_h2.into_raw(), None).await;
+            done_bits.set(done_bits.get() | 1);
+        });
+
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x4213));
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
+            let foo_sn = ServerName::parse("foo.example.test").unwrap();
+            // 2) Classical-only (`ECDSA-P256`) client connects to the EXACT SAME listener for
+            //    `foo.example.test` and negotiates `ECDSA-P256`!
+            if ctx1
+                .connect(&cli_sock_ec, https_addr, Some(dl))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Ok(mut tls_ec) = TlsStream::connect(
+                ctx1,
+                pool1,
+                cli_sock_ec,
+                tls2,
+                hs2,
+                rx2,
+                tls_cli_h2_ec,
+                &foo_sn,
+                UnixTimestamp::from_secs(NOW_S),
+                &mut crng,
+                Some(dl),
+            )
+            .await
+            else {
+                return;
+            };
+            let ok = tls_ec.handshake_info().and_then(|i| i.peer_sig_scheme)
+                == Some(SignatureScheme::EcdsaSecp256r1Sha256);
+            let _ = tls_ec.shutdown(ctx1, pool1, Some(dl)).await;
+            let (tcp_ec, _) = tls_ec.into_inner();
+            let _ = ctx1.close_raw(tcp_ec.into_raw(), None).await;
+            if ok {
+                done_bits.set(done_bits.get() | 2);
+            }
+        });
+
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x4214));
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
+            let mut body = ByteBuf::from_uninit_slice(body_buf);
+            // 3) HTTP/1.1 keep-alive connection to `api.bar.example.test` (`*.bar.example.test`
+            //    under `strict_sni = true`): `Host: other.bar.example.test` returns `421`,
+            //    and next request on the SAME connection for `Host: api.bar.example.test` returns `200`!
+            if ctx1
+                .connect(&cli_sock_h1, https_addr, Some(dl))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let bar_sn = ServerName::parse("api.bar.example.test").unwrap();
+            let Ok(mut tls_h1) = TlsStream::connect(
+                ctx1,
+                pool1,
+                cli_sock_h1,
+                tls3,
+                hs3,
+                rx3,
+                tls_cli_h1,
+                &bar_sn,
+                UnixTimestamp::from_secs(NOW_S),
+                &mut crng,
+                Some(dl),
+            )
+            .await
+            else {
+                return;
+            };
+            let mut both_ok = true;
+            for (idx, host_str, want_status) in [
+                (
+                    0u8,
+                    "other.bar.example.test",
+                    StatusCode::MISDIRECTED_REQUEST,
+                ),
+                (1u8, "api.bar.example.test", StatusCode::OK),
+            ] {
+                body.clear();
+                let req = ClientRequest::get("/who").host(host_str);
+                let Ok(resp) =
+                    rcore_http::https1_request(ctx1, &mut tls_h1, pool1, &req, &mut body).await
+                else {
+                    both_ok = false;
+                    break;
+                };
+                if resp.status != want_status
+                    || (idx == 1 && body.as_bytes() != b"api.bar.example.test")
+                {
+                    both_ok = false;
+                    break;
+                }
+            }
+            let _ = tls_h1.shutdown(ctx1, pool1, Some(dl)).await;
+            let (tcp_h1, _) = tls_h1.into_inner();
+            let _ = ctx1.close_raw(tcp_h1.into_raw(), None).await;
+            if both_ok {
+                done_bits.set(done_bits.get() | 4);
+            }
+        });
+    }
+
+    let _ = sim.run_until(3_000_000_000, 400_000);
+    check(done_bits.get() == 0b111, 990)?;
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_h1_invariants()?;
     test_hpack_and_h2_invariants()?;
@@ -4037,6 +4541,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_m6_https_h1_stale_retry_and_plain_ws_dst()?;
     #[cfg(not(miri))]
     test_m6_audit_async_ws_h2_and_server_dst()?;
+    #[cfg(not(miri))]
+    test_tls_sni_vhosts_and_421_misdirected_dst()?;
     #[cfg(not(miri))]
     test_real_linux_uring_e2e(args)?;
     #[cfg(not(miri))]

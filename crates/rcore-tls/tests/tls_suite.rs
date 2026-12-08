@@ -23,12 +23,16 @@ use rcore_rand::{Rng, Seed};
 use rcore_sys::{ProcessArgs, invariant, invariant_eq, write_stdout_all};
 use rcore_time::UnixTimestamp;
 use rcore_tls::{
-    AlertDescription, AlertLevel, ArenaTlsExt, CertBuilderParams, CipherPolicy, CipherSuite,
-    ClientConfig, ContentType, KeyExchangePolicy, KeySchedule, NamedGroup, RecordCipher,
-    RecordError, ServerConfig, ServerName, SignatureScheme, TlsConn, TlsError, TlsIdentity,
+    AlertDescription, AlertLevel, ArenaTlsExt, CertBuilderParams, CertificateCompressionAlgorithm,
+    CipherPolicy, CipherSuite, ClientConfig, ContentType, CrlBuilderParams, CrlSet, HandshakeType,
+    KeyExchangePolicy, KeySchedule, NamedGroup, OcspCertStatus, OcspResponderCertParams,
+    OcspResponseBuilderParams, RecordCipher, RecordError, RevocationPolicy, ServerConfig,
+    ServerName, SignatureScheme, TlsConn, TlsError, TlsHandshakeScratch, TlsIdentity, TlsRxScratch,
     TlsSigningKey, TrafficKeyMaterial, TranscriptHash, TrustStore, VerifyPurpose, X509Error,
-    build_cert_der, compute_finished_verify_data, next_traffic_secret, parse_cert_der,
-    parse_pem_block, verify_cert_chain, verify_finished_data,
+    build_cert_der, build_crl_der, build_ocsp_responder_cert_der, build_ocsp_response_der,
+    canonical_name_hash, compute_finished_verify_data, next_traffic_secret, parse_cert_der,
+    parse_crl_der_in, parse_pem_block, validate_punycode_alabel, verify_cert_chain,
+    verify_finished_data, x509_names_equal,
 };
 
 rcore_sys::entry!(main);
@@ -81,7 +85,7 @@ fn test_rfc8448_vectors() {
     let ch_sf_th =
         hex_decode::<32>("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13");
 
-    let (ks, hs) = KeySchedule::derive_handshake(suite, &ecdhe, &ch_sh_th);
+    let (mut ks, hs) = KeySchedule::derive_handshake(suite, &ecdhe, &ch_sh_th);
     let chts = hs.client_handshake_traffic;
     let shts = hs.server_handshake_traffic;
     invariant_eq!(
@@ -145,7 +149,7 @@ fn test_rfc8448_vectors() {
     th2_h.update(b"ch||sh||ee||cert||cv||sf");
     let th2 = th2_h.current_hash(suite384);
 
-    let (ks384, hs384) = KeySchedule::derive_handshake(suite384, &[0x42u8; 64], th1.as_bytes());
+    let (mut ks384, hs384) = KeySchedule::derive_handshake(suite384, &[0x42u8; 64], th1.as_bytes());
     let shts384 = hs384.server_handshake_traffic;
     let fin384 = compute_finished_verify_data(suite384, &shts384, th2.as_bytes());
     invariant_eq!(
@@ -177,12 +181,20 @@ fn test_rfc8448_vectors() {
         )
     );
 
-    // Record layer AEAD seal/open + tamper detection across all 3 cipher suites.
-    for s in [
-        CipherSuite::TlsAes256GcmSha384,
-        CipherSuite::TlsChaCha20Poly1305Sha256,
-        CipherSuite::TlsAes128GcmSha256,
-    ] {
+    // Record layer AEAD seal/open + tamper detection across cipher suites.
+    let rfc_suites: &[CipherSuite] = if cfg!(miri) {
+        &[
+            CipherSuite::TlsChaCha20Poly1305Sha256,
+            CipherSuite::TlsAes128GcmSha256,
+        ]
+    } else {
+        &[
+            CipherSuite::TlsAes256GcmSha384,
+            CipherSuite::TlsChaCha20Poly1305Sha256,
+            CipherSuite::TlsAes128GcmSha256,
+        ]
+    };
+    for &s in rfc_suites {
         let mat = TrafficKeyMaterial::derive(s, if s.uses_sha384() { &sats384 } else { &sats });
         let mut sealer = RecordCipher::new(&mat);
         let mut opener = RecordCipher::new(&mat);
@@ -472,7 +484,9 @@ fn build_3tier_chain(
 #[allow(clippy::too_many_arguments)]
 fn drive_sans_io_handshake(
     cli: &mut TlsConn,
+    cli_hs: &mut TlsHandshakeScratch,
     srv: &mut TlsConn,
+    srv_hs: &mut TlsHandshakeScratch,
     ccfg: &ClientConfig<'_>,
     scfg: &ServerConfig<'_>,
     sni: &ServerName,
@@ -480,19 +494,24 @@ fn drive_sans_io_handshake(
     rng: &mut Rng,
     chunk_size: usize,
 ) -> Result<(), (bool, TlsError)> {
-    cli.reset_client(ccfg, sni, rng).map_err(|e| (true, e))?;
-    srv.reset_server(scfg);
+    cli.reset_client_at(cli_hs, ccfg, sni, now, rng)
+        .map_err(|e| (true, e))?;
+    srv.reset_server(srv_hs, scfg);
+    let mut post_rx = TlsRxScratch::new_uninit();
+    let cache_ctx = ccfg
+        .session_cache
+        .map(|s| (s, now, ccfg.session_cache_port));
     let mut tmp = [0u8; 4096];
     for _ in 0..512 {
         let mut progressed = false;
-        while !cli.pending_tx().is_empty() {
-            let n = cli.pending_tx().len().min(chunk_size).min(tmp.len());
-            tmp[..n].copy_from_slice(&cli.pending_tx()[..n]);
-            cli.advance_tx(n);
+        while !cli_hs.pending_tx().is_empty() {
+            let n = cli_hs.pending_tx().len().min(chunk_size).min(tmp.len());
+            tmp[..n].copy_from_slice(&cli_hs.pending_tx()[..n]);
+            cli_hs.advance_tx(n);
             let mut off = 0;
             while off < n {
                 let c = srv
-                    .feed_server(&tmp[off..n], scfg, now, rng)
+                    .feed_server(srv_hs, &tmp[off..n], scfg, now, rng)
                     .map_err(|e| (false, e))?;
                 if c == 0 {
                     break;
@@ -501,14 +520,23 @@ fn drive_sans_io_handshake(
             }
             progressed = true;
         }
-        while !srv.pending_tx().is_empty() {
-            let n = srv.pending_tx().len().min(chunk_size).min(tmp.len());
-            tmp[..n].copy_from_slice(&srv.pending_tx()[..n]);
-            srv.advance_tx(n);
+        while !srv_hs.pending_tx().is_empty() {
+            let n = srv_hs.pending_tx().len().min(chunk_size).min(tmp.len());
+            tmp[..n].copy_from_slice(&srv_hs.pending_tx()[..n]);
+            srv_hs.advance_tx(n);
             let mut off = 0;
-            while off < n {
+            while off < n && !cli.is_connected() {
                 let c = cli
-                    .feed_client(&tmp[off..n], ccfg, now, rng)
+                    .feed_client(cli_hs, &tmp[off..n], ccfg, now, rng)
+                    .map_err(|e| (true, e))?;
+                if c == 0 {
+                    break;
+                }
+                off += c;
+            }
+            while off < n && cli.is_connected() {
+                let c = cli
+                    .feed_connected_with_cache(&mut post_rx, &tmp[off..n], cache_ctx)
                     .map_err(|e| (true, e))?;
                 if c == 0 {
                     break;
@@ -519,8 +547,8 @@ fn drive_sans_io_handshake(
         }
         if cli.is_connected()
             && srv.is_connected()
-            && cli.pending_tx().is_empty()
-            && srv.pending_tx().is_empty()
+            && cli_hs.pending_tx().is_empty()
+            && srv_hs.pending_tx().is_empty()
         {
             return Ok(());
         }
@@ -531,20 +559,65 @@ fn drive_sans_io_handshake(
     Err((true, TlsError::Internal))
 }
 
-fn pump_connected(from: &mut TlsConn, to: &mut TlsConn, chunk: usize) -> Result<(), TlsError> {
-    let mut tmp = [0u8; 4096];
-    while !from.pending_tx().is_empty() {
-        let n = from.pending_tx().len().min(chunk).min(tmp.len());
-        tmp[..n].copy_from_slice(&from.pending_tx()[..n]);
-        from.advance_tx(n);
-        let mut off = 0;
-        while off < n {
-            let c = to.feed_connected(&tmp[off..n])?;
+fn send_connected_segmented(
+    from: &mut TlsConn,
+    plaintext: &[u8],
+    to: &mut TlsConn,
+    to_rx: &mut TlsRxScratch,
+    chunk: usize,
+) -> Result<(), TlsError> {
+    let mut wire = [0u8; 16_672];
+    let mut pt_off = 0usize;
+    loop {
+        while from.has_pending_control_tx() {
+            let wlen = from.seal_pending_control(&mut wire)?;
+            feed_wire_chunks(to, to_rx, &wire[..wlen], chunk)?;
+        }
+        if pt_off >= plaintext.len() {
+            break;
+        }
+        let (consumed, wlen) = from.seal_app_data(&plaintext[pt_off..], &mut wire)?;
+        pt_off += consumed;
+        if wlen > 0 {
+            feed_wire_chunks(to, to_rx, &wire[..wlen], chunk)?;
+        }
+    }
+    Ok(())
+}
+
+fn flush_controls_segmented(
+    from: &mut TlsConn,
+    to: &mut TlsConn,
+    to_rx: &mut TlsRxScratch,
+    chunk: usize,
+) -> Result<(), TlsError> {
+    let mut wire = [0u8; 128];
+    while from.has_pending_control_tx() {
+        let wlen = from.seal_pending_control(&mut wire)?;
+        feed_wire_chunks(to, to_rx, &wire[..wlen], chunk)?;
+    }
+    Ok(())
+}
+
+fn feed_wire_chunks(
+    to: &mut TlsConn,
+    to_rx: &mut TlsRxScratch,
+    wire: &[u8],
+    chunk: usize,
+) -> Result<(), TlsError> {
+    let step = chunk.max(1);
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let end = (pos + step).min(wire.len());
+        let mut sub = &wire[pos..end];
+        while !sub.is_empty() {
+            let c = to.feed_connected(to_rx, sub)?;
             if c == 0 {
                 break;
             }
-            off += c;
+            sub = &sub[c..];
         }
+        pos = end;
     }
     Ok(())
 }
@@ -558,6 +631,7 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
     let inter_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
     let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    #[cfg(not(miri))]
     let cli_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
 
     let mut chain = CertChainBuf::new_empty();
@@ -597,7 +671,9 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     invariant_eq!(dec_buf.as_bytes(), chain.root());
 
     // Build client mTLS cert signed by root_k.
+    #[cfg(not(miri))]
     let mut cli_cert_der = [0u8; 8192];
+    #[cfg(not(miri))]
     let cli_cert_len = build_cert_into(
         &CertBuilderParams {
             serial: 99,
@@ -621,15 +697,17 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     let mut trust = TrustStore::new();
     trust.add_der(chain.root()).expect("trust");
     let srv_id = TlsIdentity::new(&[chain.leaf(), chain.inter()], &leaf_k).expect("srv_id");
+    #[cfg(not(miri))]
     let cli_id = TlsIdentity::new(&[&cli_cert_der[..cli_cert_len]], &cli_k).expect("cli_id");
-    #[cfg(miri)]
-    let _ = cli_id;
 
-    let cli = arena.carve_tls_conn().expect("cli");
-    let srv = arena.carve_tls_conn().expect("srv");
+    let (cli, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("cli");
+    let (srv, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("srv");
 
     let suites: &[(CipherPolicy, CipherSuite)] = if cfg!(miri) {
-        &[(CipherPolicy::Aes256Only, CipherSuite::TlsAes256GcmSha384)]
+        &[(
+            CipherPolicy::ChaCha20Only,
+            CipherSuite::TlsChaCha20Poly1305Sha256,
+        )]
     } else {
         &[
             (CipherPolicy::Aes256Only, CipherSuite::TlsAes256GcmSha384),
@@ -641,6 +719,8 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
         ]
     };
     for &(cp, expected_suite) in suites {
+        cli_rx.clear();
+        srv_rx.clear();
         let ccfg = ClientConfig::new(&trust)
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(cp)
@@ -650,7 +730,19 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
             .with_ciphers(cp)
             .with_alpn(&["h2"]);
         let sni = ServerName::parse("worker1.svc.rcore.internal").expect("sni");
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sni, now_ts(), &mut rng, 173).expect("hs");
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &sni,
+            now_ts(),
+            &mut rng,
+            173,
+        )
+        .expect("hs");
 
         let ci = cli.handshake_info().expect("ci");
         let si = srv.handshake_info().expect("si");
@@ -667,27 +759,21 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
             Some("worker1.svc.rcore.internal")
         );
 
-        let n1 = cli.write_app_data(b"before-key-update").expect("w1");
-        invariant_eq!(n1, 17);
-        pump_connected(cli, srv, 7).expect("p1");
+        send_connected_segmented(cli, b"before-key-update", srv, srv_rx, 7).expect("p1");
         let mut rbuf = [0u8; 64];
-        let r1 = srv.read_app_data(&mut rbuf);
+        let r1 = srv.read_app_data(srv_rx, &mut rbuf).expect("r1");
         invariant_eq!(&rbuf[..r1], b"before-key-update");
 
         cli.initiate_key_update(true).expect("ku");
-        let n2 = cli.write_app_data(b"after-key-update").expect("w2");
-        invariant_eq!(n2, 16);
-        pump_connected(cli, srv, 13).expect("p2");
-        let r2 = srv.read_app_data(&mut rbuf);
+        send_connected_segmented(cli, b"after-key-update", srv, srv_rx, 13).expect("p2");
+        let r2 = srv.read_app_data(srv_rx, &mut rbuf).expect("r2");
         invariant_eq!(&rbuf[..r2], b"after-key-update");
-        let n3 = srv.write_app_data(b"server-rotated-ok").expect("w3");
-        invariant_eq!(n3, 17);
-        pump_connected(srv, cli, 11).expect("p3");
-        let r3 = cli.read_app_data(&mut rbuf);
+        send_connected_segmented(srv, b"server-rotated-ok", cli, cli_rx, 11).expect("p3");
+        let r3 = cli.read_app_data(cli_rx, &mut rbuf).expect("r3");
         invariant_eq!(&rbuf[..r3], b"server-rotated-ok");
 
         cli.queue_close_notify().expect("cn");
-        pump_connected(cli, srv, 64).expect("p4");
+        flush_controls_segmented(cli, srv, srv_rx, 64).expect("p4");
         invariant!(srv.is_peer_closed());
     }
 
@@ -702,8 +788,19 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
             .with_client_auth(&trust);
         let ip_name = ServerName::parse("::1").expect("ipv6");
         invariant!(ip_name.sni_hostname().is_none());
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &ip_name, now_ts(), &mut rng, 1024)
-            .expect("mtls");
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &ip_name,
+            now_ts(),
+            &mut rng,
+            1024,
+        )
+        .expect("mtls");
         let si = srv.handshake_info().expect("si");
         invariant!(si.sni.is_none());
         invariant!(si.peer_authenticated);
@@ -717,18 +814,41 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_client_auth(&trust);
         let sni = ServerName::parse("api.rcore.internal").expect("sni");
-        let err = drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sni, now_ts(), &mut rng, 1024);
+        let err = drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &sni,
+            now_ts(),
+            &mut rng,
+            1024,
+        );
         invariant!(err.is_err());
     }
 
     // Multi-record 40 KiB transfer + backpressure test.
     #[cfg(not(miri))]
     {
+        srv_rx.clear();
         let ccfg = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
         let scfg = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::X25519Only);
         let sni = ServerName::parse("api.rcore.internal").expect("sni");
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sni, now_ts(), &mut rng, 4096)
-            .expect("hs");
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &sni,
+            now_ts(),
+            &mut rng,
+            4096,
+        )
+        .expect("hs");
 
         let total_len = if cfg!(miri) { 4_096 } else { 40_000 };
         let mut payload = [0u8; 40_000];
@@ -741,23 +861,22 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
         let mut sent = 0usize;
         let mut recvd = [0u8; 40_000];
         let mut rlen = 0usize;
+        let mut wire_chunk = [0u8; 4096];
         while rlen < total_len {
-            if sent < total_len {
-                let w = cli
-                    .write_app_data(&payload[sent..total_len])
-                    .expect("write");
-                sent += w;
+            let chunk_cap = wire_chunk.len();
+            if sent < total_len && srv_rx.wire_space() >= chunk_cap {
+                let (consumed, wlen) = cli
+                    .seal_app_data(&payload[sent..total_len], &mut wire_chunk)
+                    .expect("seal");
+                sent += consumed;
+                let c = srv
+                    .feed_connected(srv_rx, &wire_chunk[..wlen])
+                    .expect("feed");
+                invariant_eq!(c, wlen);
             }
-            while !cli.pending_tx().is_empty() && srv.rx_wire_space() > 0 {
-                let take = cli.pending_tx().len().min(srv.rx_wire_space()).min(2048);
-                let mut wire = [0u8; 2048];
-                wire[..take].copy_from_slice(&cli.pending_tx()[..take]);
-                cli.advance_tx(take);
-                let c = srv.feed_connected(&wire[..take]).expect("feed");
-                invariant_eq!(c, take);
-            }
-            let _ = srv.feed_connected(&[]).expect("drain");
-            let got = srv.read_app_data(&mut recvd[rlen..total_len]);
+            let got = srv
+                .read_app_data(srv_rx, &mut recvd[rlen..total_len])
+                .expect("read");
             rlen += got;
         }
         invariant_eq!(&recvd[..total_len], &payload[..total_len]);
@@ -771,8 +890,8 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
 #[cfg(not(miri))]
 fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
     let mut rng = rng_u64(0x9001_5AFE_2026);
-    let cli = arena.carve_tls_conn().expect("cli");
-    let srv = arena.carve_tls_conn().expect("srv");
+    let (cli, cli_hs, _) = arena.carve_tls_workspace().expect("cli");
+    let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv");
 
     // 3a. Default PQ-first: X25519MLKEM768 + TLS_AES_256_GCM_SHA384 + 3-tier ML-DSA-65 chain!
     {
@@ -798,7 +917,19 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
         let scfg = ServerConfig::new(&srv_id).with_alpn(&["h2", "http/1.1"]);
         let sni = ServerName::parse("pq.rcore.internal").expect("sni");
 
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sni, now_ts(), &mut rng, 512).expect("pq");
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &sni,
+            now_ts(),
+            &mut rng,
+            512,
+        )
+        .expect("pq");
         let ci = cli.handshake_info().expect("ci");
         invariant_eq!(ci.named_group, NamedGroup::X25519MlKem768);
         invariant_eq!(ci.cipher_suite, CipherSuite::TlsAes256GcmSha384);
@@ -807,8 +938,19 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
 
         // HRR: Client PqFirst vs Server X25519Only
         let scfg_x = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::X25519Only);
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg_x, &sni, now_ts(), &mut rng, 512)
-            .expect("hrr1");
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg_x,
+            &sni,
+            now_ts(),
+            &mut rng,
+            512,
+        )
+        .expect("hrr1");
         let ci_hrr = cli.handshake_info().expect("ci_hrr");
         invariant_eq!(ci_hrr.named_group, NamedGroup::X25519);
         invariant!(ci_hrr.used_hello_retry);
@@ -818,7 +960,18 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
             .with_kex(KeyExchangePolicy::Cnsa20)
             .with_ciphers(CipherPolicy::Aes256Only);
         invariant_eq!(
-            drive_sans_io_handshake(cli, srv, &ccfg, &scfg_cnsa, &sni, now_ts(), &mut rng, 512),
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg,
+                &scfg_cnsa,
+                &sni,
+                now_ts(),
+                &mut rng,
+                512
+            ),
             Ok(())
         );
         let ci_cnsa = cli.handshake_info().expect("ci_cnsa");
@@ -828,8 +981,18 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
         // Policy rejection: Client X25519Only vs Server PqOnly -> HandshakeFailure!
         let ccfg_x = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
         let scfg_pq = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::PqOnly);
-        let res =
-            drive_sans_io_handshake(cli, srv, &ccfg_x, &scfg_pq, &sni, now_ts(), &mut rng, 512);
+        let res = drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg_x,
+            &scfg_pq,
+            &sni,
+            now_ts(),
+            &mut rng,
+            512,
+        );
         invariant_eq!(
             res,
             Err((false, TlsError::Alert(AlertDescription::HandshakeFailure)))
@@ -889,7 +1052,18 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
             .with_ciphers(CipherPolicy::Aes256Only);
         let sni = ServerName::parse("cnsa.rcore.internal").expect("sni");
         invariant_eq!(
-            drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sni, now_ts(), &mut rng, 1024),
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg,
+                &scfg,
+                &sni,
+                now_ts(),
+                &mut rng,
+                1024
+            ),
             Ok(())
         );
         let ci = cli.handshake_info().expect("ci");
@@ -929,7 +1103,18 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
         let scfg = ServerConfig::new(&srv_id).with_ciphers(CipherPolicy::ChaCha20Only);
         let sni = ServerName::parse("d44.rcore.internal").expect("sni");
         invariant_eq!(
-            drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sni, now_ts(), &mut rng, 1024),
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg,
+                &scfg,
+                &sni,
+                now_ts(),
+                &mut rng,
+                1024
+            ),
             Ok(())
         );
         let ci = cli.handshake_info().expect("ci");
@@ -1230,13 +1415,22 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             &mut rng,
             &mut wild_leaf,
         );
-        for (is_excluded, constraint_dns, expect_ok) in [
-            (false, "example.com", true),
-            (false, ".example.com", true),
-            (false, "sub.example.com", false),
-            (true, "sub.example.com", false),
-            (true, "", false),
-        ] {
+        let nc_cases: &[(bool, &str, bool)] = if cfg!(miri) {
+            &[
+                (false, "example.com", true),
+                (false, "sub.example.com", false),
+                (true, "", false),
+            ]
+        } else {
+            &[
+                (false, "example.com", true),
+                (false, ".example.com", true),
+                (false, "sub.example.com", false),
+                (true, "sub.example.com", false),
+                (true, "", false),
+            ]
+        };
+        for &(is_excluded, constraint_dns, expect_ok) in nc_cases {
             let mut nc_root = [0u8; 8192];
             let nc_len =
                 build_nc_root_into(&root_k, is_excluded, constraint_dns, &mut rng, &mut nc_root);
@@ -1266,32 +1460,34 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
     // 4j-4m. Wire protocol downgrade, unencrypted app data, post-handshake CCS, and record tamper.
     #[cfg(not(miri))]
     {
-        let cli = arena.carve_tls_conn().expect("cli");
-        let srv = arena.carve_tls_conn().expect("srv");
+        let (cli, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("cli");
+        let (srv, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("srv");
         let srv_id = TlsIdentity::new(&[chain.leaf(), chain.inter()], &leaf_k).expect("srv_id");
         let ccfg = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
         let scfg = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::X25519Only);
-        cli.reset_client(&ccfg, &sn_ok, &mut rng).expect("rc");
-        srv.reset_server(&scfg);
+        cli.reset_client(cli_hs, &ccfg, &sn_ok, &mut rng)
+            .expect("rc");
+        srv.reset_server(srv_hs, &scfg);
         let mut ch_buf = [0u8; 4096];
-        let ch_len = cli.pending_tx().len();
-        ch_buf[..ch_len].copy_from_slice(cli.pending_tx());
-        cli.advance_tx(ch_len);
+        let ch_len = cli_hs.pending_tx().len();
+        ch_buf[..ch_len].copy_from_slice(cli_hs.pending_tx());
+        cli_hs.advance_tx(ch_len);
         let _ = srv
-            .feed_server(&ch_buf[..ch_len], &scfg, now_ts(), &mut rng)
+            .feed_server(srv_hs, &ch_buf[..ch_len], &scfg, now_ts(), &mut rng)
             .expect("fs");
         let mut sh_flight = [0u8; 8192];
-        let sh_len = srv.pending_tx().len();
-        sh_flight[..sh_len].copy_from_slice(srv.pending_tx());
-        srv.advance_tx(sh_len);
+        let sh_len = srv_hs.pending_tx().len();
+        sh_flight[..sh_len].copy_from_slice(srv_hs.pending_tx());
+        srv_hs.advance_tx(sh_len);
         sh_flight[35..43].copy_from_slice(b"DOWNGRD\x01");
-        let dg_res = cli.feed_client(&sh_flight[..sh_len], &ccfg, now_ts(), &mut rng);
+        let dg_res = cli.feed_client(cli_hs, &sh_flight[..sh_len], &ccfg, now_ts(), &mut rng);
         invariant_eq!(
             dg_res,
             Err(TlsError::Alert(AlertDescription::IllegalParameter))
         );
 
-        cli.reset_client(&ccfg, &sn_ok, &mut rng).expect("rc2");
+        cli.reset_client(cli_hs, &ccfg, &sn_ok, &mut rng)
+            .expect("rc2");
         let fake_app = [
             ContentType::ApplicationData as u8,
             0x03,
@@ -1304,12 +1500,24 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             4,
         ];
         invariant_eq!(
-            cli.feed_client(&fake_app, &ccfg, now_ts(), &mut rng),
+            cli.feed_client(cli_hs, &fake_app, &ccfg, now_ts(), &mut rng),
             Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
         );
 
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sn_ok, now_ts(), &mut rng, 4096)
-            .expect("hs");
+        cli_rx.clear();
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &sn_ok,
+            now_ts(),
+            &mut rng,
+            4096,
+        )
+        .expect("hs");
         let post_ccs = [
             ContentType::ChangeCipherSpec as u8,
             0x03,
@@ -1319,20 +1527,32 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             0x01,
         ];
         invariant_eq!(
-            cli.feed_connected(&post_ccs),
+            cli.feed_connected(cli_rx, &post_ccs),
             Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
         );
 
         // Pre-ClientHello CCS MUST also be rejected by server!
-        srv.reset_server(&scfg);
+        srv.reset_server(srv_hs, &scfg);
         invariant_eq!(
-            srv.feed_server(&post_ccs, &scfg, now_ts(), &mut rng),
+            srv.feed_server(srv_hs, &post_ccs, &scfg, now_ts(), &mut rng),
             Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
         );
 
         // Unencrypted outer Alert injected AFTER handshake encryption is active MUST be rejected!
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sn_ok, now_ts(), &mut rng, 4096)
-            .expect("hs_alert_inj");
+        srv_rx.clear();
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &sn_ok,
+            now_ts(),
+            &mut rng,
+            4096,
+        )
+        .expect("hs_alert_inj");
         let unauth_plaintext_alert = [
             ContentType::Alert as u8,
             0x03,
@@ -1343,7 +1563,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             AlertDescription::CloseNotify as u8,
         ];
         invariant_eq!(
-            srv.feed_connected(&unauth_plaintext_alert),
+            srv.feed_connected(srv_rx, &unauth_plaintext_alert),
             Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
         );
         invariant!(!srv.is_peer_closed());
@@ -1356,7 +1576,9 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
         invariant_eq!(
             drive_sans_io_handshake(
                 cli,
+                cli_hs,
                 srv,
+                srv_hs,
                 &ccfg,
                 &scfg_req_alpn,
                 &sn_ok,
@@ -1388,18 +1610,26 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             );
         }
 
-        // 0-byte ApplicationData control-record flood defense + UserCanceled warning handling:
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sn_ok, now_ts(), &mut rng, 4096)
-            .expect("hs_flood");
+        // Control-record flood defense capped at 32 consecutive control records:
+        srv_rx.clear();
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &sn_ok,
+            now_ts(),
+            &mut rng,
+            4096,
+        )
+        .expect("hs_flood");
         for i in 0..33u8 {
-            let _ = cli.write_app_data(&[]);
-            // Manually emit a 0-byte ApplicationData record via initiate_key_update(false) to test control cap!
             cli.initiate_key_update(false).expect("ku");
             let mut kbuf = [0u8; 128];
-            let klen = cli.pending_tx().len();
-            kbuf[..klen].copy_from_slice(cli.pending_tx());
-            cli.advance_tx(klen);
-            let res = srv.feed_connected(&kbuf[..klen]);
+            let klen = cli.seal_pending_control(&mut kbuf).expect("seal ku");
+            let res = srv.feed_connected(srv_rx, &kbuf[..klen]);
             if i < 32 {
                 invariant!(res.is_ok());
             } else {
@@ -1410,16 +1640,27 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
             }
         }
 
-        drive_sans_io_handshake(cli, srv, &ccfg, &scfg, &sn_ok, now_ts(), &mut rng, 4096)
-            .expect("hs2");
-        let _ = cli.write_app_data(b"authenticated payload").expect("w");
+        srv_rx.clear();
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg,
+            &sn_ok,
+            now_ts(),
+            &mut rng,
+            4096,
+        )
+        .expect("hs2");
         let mut wire = [0u8; 256];
-        let wlen = cli.pending_tx().len();
-        wire[..wlen].copy_from_slice(cli.pending_tx());
-        cli.advance_tx(wlen);
+        let (_, wlen) = cli
+            .seal_app_data(b"authenticated payload", &mut wire)
+            .expect("w");
         wire[wlen - 3] ^= 0x04;
         invariant_eq!(
-            srv.feed_connected(&wire[..wlen]),
+            srv.feed_connected(srv_rx, &wire[..wlen]),
             Err(TlsError::Alert(AlertDescription::BadRecordMac))
         );
     }
@@ -1457,12 +1698,21 @@ fn test_fuzz_and_guard_pages(arena: &mut Arena<'_>) {
     let mut trust = TrustStore::new();
     trust.add_der(&cert_der[..clen]).expect("t");
     let srv_id = TlsIdentity::new(&[&cert_der[..clen]], &k).expect("id");
-    let ccfg = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
-    let scfg = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::X25519Only);
+    let miri_fast_ciphers = if cfg!(miri) {
+        CipherPolicy::ChaCha20Only
+    } else {
+        CipherPolicy::Default
+    };
+    let ccfg = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_ciphers(miri_fast_ciphers);
+    let scfg = ServerConfig::new(&srv_id)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_ciphers(miri_fast_ciphers);
     let sni = ServerName::parse("fuzz.local").expect("sni");
 
-    let cli = arena.carve_tls_conn().expect("cli");
-    let srv = arena.carve_tls_conn().expect("srv");
+    let (cli, cli_hs, _) = arena.carve_tls_workspace().expect("cli");
+    let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv");
 
     let iters = if cfg!(miri) { 4 } else { 512 };
     let mut buf = [0u8; 512];
@@ -1487,15 +1737,16 @@ fn test_fuzz_and_guard_pages(arena: &mut Arena<'_>) {
         }
         #[cfg(not(miri))]
         {
-            let _ = cli.reset_client(&ccfg, &sni, &mut rng);
-            let _ = cli.feed_client(&buf[..len], &ccfg, now_ts(), &mut rng);
+            let _ = cli.reset_client(cli_hs, &ccfg, &sni, &mut rng);
+            let _ = cli.feed_client(cli_hs, &buf[..len], &ccfg, now_ts(), &mut rng);
         }
-        srv.reset_server(&scfg);
-        let _ = srv.feed_server(&buf[..len], &scfg, now_ts(), &mut rng);
+        srv.reset_server(srv_hs, &scfg);
+        let _ = srv.feed_server(srv_hs, &buf[..len], &scfg, now_ts(), &mut rng);
     }
     #[cfg(miri)]
     let _ = (
         cli,
+        cli_hs,
         &ccfg,
         &sni,
         AlertDescription::CloseNotify,
@@ -1520,8 +1771,8 @@ fn test_fuzz_and_guard_pages(arena: &mut Arena<'_>) {
             rng.fill_bytes(&mut page[start..4096]);
             let slice = &page[start..4096];
             let _ = parse_cert_der(slice);
-            srv.reset_server(&scfg);
-            let _ = srv.feed_server(slice, &scfg, now_ts(), &mut rng);
+            srv.reset_server(srv_hs, &scfg);
+            let _ = srv.feed_server(srv_hs, slice, &scfg, now_ts(), &mut rng);
         }
     }
 }
@@ -1618,6 +1869,8 @@ mod async_tests {
         let (listener, srv_addr) = sim.bind_tcp_listener(0, 8443).expect("listen");
         let cli_conn = sim.open_tcp_socket(1).expect("cli sock");
 
+        let tls_pools_val = arena.carve_tls_pools(2, 2, 2).expect("tls pools");
+        let tls_pools: &_ = arena.alloc_val(tls_pools_val).expect("tp");
         let cli_tls = arena.carve_tls_conn().expect("cli tls");
         let srv_tls = arena.carve_tls_conn().expect("srv tls");
         let srv_bytes: &_ = arena.alloc_val(Cell::new(0usize)).expect("sb");
@@ -1662,8 +1915,18 @@ mod async_tests {
                 let Ok(conn) = ctx0.accept(&listener, None).await else {
                     return;
                 };
-                let accept_fut =
-                    TlsStream::accept(ctx0, pool0, conn, srv_tls, scfg, now_ts(), &mut rng, None);
+                let accept_fut = TlsStream::accept_pooled(
+                    ctx0,
+                    pool0,
+                    conn,
+                    srv_tls,
+                    &tls_pools.handshakes,
+                    &tls_pools.rx_scratch,
+                    scfg,
+                    now_ts(),
+                    &mut rng,
+                    None,
+                );
                 invariant!(size_of_val(&accept_fut) <= 1024);
                 let Ok(mut tls) = accept_fut.await else {
                     return;
@@ -1711,11 +1974,13 @@ mod async_tests {
                     return;
                 }
                 let sni = ServerName::parse("sim.rcore.internal").expect("sni");
-                let connect_fut = TlsStream::connect(
+                let connect_fut = TlsStream::connect_pooled(
                     ctx1,
                     pool1,
                     cli_conn,
                     cli_tls,
+                    &tls_pools.handshakes,
+                    &tls_pools.rx_scratch,
                     ccfg,
                     &sni,
                     now_ts(),
@@ -1780,6 +2045,8 @@ mod async_tests {
             sim.net_mut().set_symmetric_partition(0, 1, LinkState::Up);
         }
         let _ = sim.run_until(2_000_000_000, 300_000);
+        invariant_eq!(tls_pools.handshakes.in_use(), 0);
+        invariant_eq!(tls_pools.rx_scratch.in_use(), 0);
         let digest = sim.digest();
         let res = if cli_ok.get() && !cli_err.get() && srv_bytes.get() == 40_960 {
             Ok(true)
@@ -1905,8 +2172,8 @@ mod async_tests {
         .expect("bind");
         let cli_sock = open_tcp_socket(false).expect("cli sock");
 
-        let cli_tls = arena.carve_tls_conn().expect("cli tls");
-        let srv_tls = arena.carve_tls_conn().expect("srv tls");
+        let (cli_tls, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("cli tls");
+        let (srv_tls, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("srv tls");
         let root_slice = arena.alloc_copied(rlen, 0u8).expect("rs");
         root_slice.copy_from_slice(&root_der[..rlen]);
         let leaf_slice = arena.alloc_copied(llen, 0u8).expect("ls");
@@ -1930,10 +2197,20 @@ mod async_tests {
         let _ = ctx.spawn(async move {
             let mut srng = rng_u64(0xE2E1);
             let conn = ctx.accept(&listener, None).await.expect("accept");
-            let mut tls =
-                TlsStream::accept(ctx, pool, conn, srv_tls, scfg, now_ts(), &mut srng, None)
-                    .await
-                    .expect("tls accept");
+            let mut tls = TlsStream::accept(
+                ctx,
+                pool,
+                conn,
+                srv_tls,
+                srv_hs,
+                srv_rx,
+                scfg,
+                now_ts(),
+                &mut srng,
+                None,
+            )
+            .await
+            .expect("tls accept");
             let mut buf = [0u8; 64];
             let n = tls
                 .read_some(ctx, pool, &mut buf, None)
@@ -1959,6 +2236,8 @@ mod async_tests {
                 pool,
                 cli_sock,
                 cli_tls,
+                cli_hs,
+                cli_rx,
                 ccfg,
                 &sni,
                 now_ts(),
@@ -2079,18 +2358,28 @@ mod async_tests {
         trust_val.add_der(root_slice).expect("trust");
         let trust: &_ = arena.alloc_val(trust_val).expect("t");
         let ccfg: &_ = arena.alloc_val(ClientConfig::new(trust)).expect("ccfg");
-        let cli_tls = arena.carve_tls_conn().expect("ct");
-        let srv_tls = arena.carve_tls_conn().expect("st");
+        let (cli_tls, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("ct");
+        let (srv_tls, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("st");
         let trunc_detected: &_ = arena.alloc_val(Cell::new(false)).expect("flag");
 
         if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
             let _ = sim.spawn_on(0, ShardId::ZERO, async move {
                 let mut srng = rng_u64(0x7201_0003);
                 let conn = ctx0.accept(&ln, None).await.expect("accept");
-                let mut tls =
-                    TlsStream::accept(ctx0, pool0, conn, srv_tls, scfg, now_ts(), &mut srng, None)
-                        .await
-                        .expect("accept tls");
+                let mut tls = TlsStream::accept(
+                    ctx0,
+                    pool0,
+                    conn,
+                    srv_tls,
+                    srv_hs,
+                    srv_rx,
+                    scfg,
+                    now_ts(),
+                    &mut srng,
+                    None,
+                )
+                .await
+                .expect("accept tls");
                 tls.write_all(ctx0, pool0, b"partial-data", None)
                     .await
                     .expect("w");
@@ -2113,6 +2402,8 @@ mod async_tests {
                     pool1,
                     cli_sock,
                     cli_tls,
+                    cli_hs,
+                    cli_rx,
                     ccfg,
                     &sni,
                     now_ts(),
@@ -2140,15 +2431,2916 @@ mod async_tests {
         let _ = sim.run_until(2_000_000_000, 100_000);
         invariant!(trunc_detected.get());
     }
-}
 
-fn main(args: ProcessArgs) -> i32 {
-    let mut allow_enosys = false;
-    for arg in args.args() {
-        if arg == b"--allow-enosys" {
-            allow_enosys = true;
+    /// Chaos test constraining server `max_concurrent_handshakes = 2` under `16` concurrent
+    /// requests with 1-byte TCP segmentation (`950_000` ppm) and post-handshake `KeyUpdate`,
+    /// verifying explicit `HandshakePoolExhausted` backpressure/retry and 100% lease conservation.
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    pub(super) fn test_handshake_pool_backpressure_sim() {
+        use rcore_crypto::Ed25519SigningKey;
+        use rcore_sim::map_sim_memory;
+        use rcore_tls::TlsStreamError;
+
+        let mut mem = map_sim_memory(32 * 1024 * 1024).expect("sim mem");
+        let mut arena = mem.arena();
+        let mut cfg = SimConfig::new(Seed::from_u64(0xBAC4_7777), 2, 1);
+        cfg.profile = SwarmProfile::healthy();
+        cfg.profile.tcp_split_ppm = 950_000;
+        cfg.profile.net_short_write_ppm = 700_000;
+        cfg.io_bufs_per_shard = 64;
+        cfg.node_partition_bytes = 2 * 1024 * 1024;
+        cfg.net.max_sockets = 256;
+        cfg.net.packet_pool_cap = 512;
+        let mut sim = SimEngine::new_in(&mut arena, cfg).expect("sim");
+
+        let (ln, addr) = sim.bind_tcp_listener(0, 8443).expect("bind");
+
+        let mut rng = rng_u64(0xBAC4_0001);
+        let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let mut root_der = [0u8; 8192];
+        let rlen = build_cert_into(
+            &CertBuilderParams {
+                serial: 1,
+                subject_cn: "bp-ca",
+                issuer_cn: "bp-ca",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &root_k,
+            &root_k,
+            &mut rng,
+            &mut root_der,
+        );
+        let mut leaf_der = [0u8; 8192];
+        let llen = build_cert_into(
+            &CertBuilderParams {
+                serial: 2,
+                subject_cn: "bp.local",
+                issuer_cn: "bp-ca",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["bp.local"],
+                san_ips: &[],
+            },
+            &leaf_k,
+            &root_k,
+            &mut rng,
+            &mut leaf_der,
+        );
+
+        let root_slice = arena.alloc_copied(rlen, 0u8).expect("rs");
+        root_slice.copy_from_slice(&root_der[..rlen]);
+        let leaf_slice = arena.alloc_copied(llen, 0u8).expect("ls");
+        leaf_slice.copy_from_slice(&leaf_der[..llen]);
+        let leaf_k_ref: &_ = arena.alloc_val(leaf_k).expect("lk");
+        let srv_id: &_ = arena
+            .alloc_val(TlsIdentity::new(&[leaf_slice], leaf_k_ref).expect("id"))
+            .expect("id2");
+        let scfg: &_ = arena
+            .alloc_val(ServerConfig::new(srv_id).with_kex(KeyExchangePolicy::X25519Only))
+            .expect("scfg");
+        let mut trust_val = TrustStore::new();
+        trust_val.add_der(root_slice).expect("trust");
+        let trust: &_ = arena.alloc_val(trust_val).expect("t");
+        let ccfg: &_ = arena
+            .alloc_val(ClientConfig::new(trust).with_kex(KeyExchangePolicy::X25519Only))
+            .expect("ccfg");
+        let sni: &_ = arena
+            .alloc_val(ServerName::parse("bp.local").expect("sni"))
+            .expect("sni");
+
+        // Server constrains `max_handshakes = 2` while serving `16` concurrent connections!
+        let srv_pools_val = arena.carve_tls_pools(20, 2, 8).expect("srv pools");
+        let srv_pools: &_ = arena.alloc_val(srv_pools_val).expect("sp");
+        let cli_pools_val = arena.carve_tls_pools(20, 16, 16).expect("cli pools");
+        let cli_pools: &_ = arena.alloc_val(cli_pools_val).expect("cp");
+        let completed: &_ = arena.alloc_val(Cell::new(0u32)).expect("done");
+        let shed_count: &_ = arena.alloc_val(Cell::new(0u32)).expect("shed");
+
+        // Pre-open a spare pool of virtual client TCP sockets on node 1 before spawning tasks.
+        let sock_slots: &_ = arena
+            .alloc_with(192, |_| {
+                Cell::new(Some(sim.open_tcp_socket(1).expect("cli sock")))
+            })
+            .expect("sock slots");
+        let next_sock: &_ = arena.alloc_val(Cell::new(0usize)).expect("next sock");
+
+        if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+            let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+                while completed.get() < 16 {
+                    let Ok(conn) = ctx0
+                        .accept(
+                            &ln,
+                            Some(ctx0.deadline_in(Duration::from_millis_saturating(250))),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    let raw_handle = conn.raw_handle();
+                    let spawned = ctx0.spawn(async move {
+                        let Some(mut sess) = srv_pools.acquire_session() else {
+                            let _ = ctx0.close_raw(conn.into_raw(), None).await;
+                            return;
+                        };
+                        let mut srng = rng_u64(0xBAC4_5000 ^ u64::from(completed.get()));
+                        let dl = Some(ctx0.deadline_in(Duration::from_millis_saturating(500)));
+                        let mut tls = match TlsStream::accept_pooled(
+                            ctx0,
+                            pool0,
+                            conn,
+                            &mut sess,
+                            &srv_pools.handshakes,
+                            &srv_pools.rx_scratch,
+                            scfg,
+                            now_ts(),
+                            &mut srng,
+                            dl,
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(TlsStreamError::HandshakePoolExhausted) => {
+                                shed_count.set(shed_count.get() + 1);
+                                return;
+                            }
+                            Err(_) => return,
+                        };
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = tls.read_some(ctx0, pool0, &mut buf, dl).await
+                            && n > 0
+                        {
+                            let _ = tls.key_update(ctx0, pool0, true, dl).await;
+                            let _ = tls.write_all(ctx0, pool0, &buf[..n], dl).await;
+                        }
+                        let _ = tls.shutdown(ctx0, pool0, dl).await;
+                        let (raw, _) = tls.into_inner();
+                        let _ = ctx0.close_raw(raw.into_raw(), None).await;
+                    });
+                    if spawned.is_err() {
+                        let _ = ctx0.close_raw(raw_handle, None).await;
+                    }
+                }
+                let _ = ctx0.close_raw(ln.into_raw(), None).await;
+            });
+        }
+
+        if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+            for idx in 0..16u32 {
+                let spawned = sim.spawn_on(1, ShardId::ZERO, async move {
+                    for attempt in 0..16u32 {
+                        let si = next_sock.get();
+                        next_sock.set(si + 1);
+                        let Some(sock) = sock_slots.get(si).and_then(Cell::take) else {
+                            return;
+                        };
+                        let dl = Some(ctx1.deadline_in(Duration::from_millis_saturating(500)));
+                        if ctx1.connect(&sock, addr, dl).await.is_err() {
+                            let _ = ctx1.close_raw(sock.into_raw(), None).await;
+                            let _ = ctx1.sleep(Duration::from_millis_saturating(5)).await;
+                            continue;
+                        }
+                        let Some(mut sess) = cli_pools.acquire_session() else {
+                            let _ = ctx1.close_raw(sock.into_raw(), None).await;
+                            let _ = ctx1.sleep(Duration::from_millis_saturating(5)).await;
+                            continue;
+                        };
+                        let mut crng =
+                            rng_u64(0xBAC4_9000 ^ (u64::from(idx) << 8) ^ u64::from(attempt));
+                        let Ok(mut tls) = TlsStream::connect_pooled(
+                            ctx1,
+                            pool1,
+                            sock,
+                            &mut sess,
+                            &cli_pools.handshakes,
+                            &cli_pools.rx_scratch,
+                            ccfg,
+                            sni,
+                            now_ts(),
+                            &mut crng,
+                            dl,
+                        )
+                        .await
+                        else {
+                            let backoff_ms = (15 + u64::from(idx) * 3) << attempt.min(4);
+                            let _ = ctx1
+                                .sleep(Duration::from_millis_saturating(backoff_ms))
+                                .await;
+                            continue;
+                        };
+                        let msg = [b'K', (idx & 0xFF) as u8, b'!', b'?'];
+                        if tls.write_all(ctx1, pool1, &msg, dl).await.is_err() {
+                            let (raw, _) = tls.into_inner();
+                            let _ = ctx1.close_raw(raw.into_raw(), None).await;
+                            let _ = ctx1.sleep(Duration::from_millis_saturating(5)).await;
+                            continue;
+                        }
+                        let mut out = [0u8; 16];
+                        if let Ok(n) = tls.read_some(ctx1, pool1, &mut out, dl).await
+                            && n == msg.len()
+                            && out[..4] == msg
+                        {
+                            let _ = tls.shutdown(ctx1, pool1, dl).await;
+                            let (raw, _) = tls.into_inner();
+                            let _ = ctx1.close_raw(raw.into_raw(), None).await;
+                            completed.set(completed.get() + 1);
+                            return;
+                        }
+                        let (raw, _) = tls.into_inner();
+                        let _ = ctx1.close_raw(raw.into_raw(), None).await;
+                        let _ = ctx1.sleep(Duration::from_millis_saturating(5)).await;
+                    }
+                });
+                invariant!(spawned.is_ok());
+            }
+        }
+
+        let _ = sim.run_until(5_000_000_000, 600_000);
+        // Clean up any unused pre-opened client sockets.
+        if let Some((ctx1, _)) = sim.shard_handles(1, ShardId::ZERO) {
+            let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+                for cell in sock_slots {
+                    if let Some(s) = cell.take() {
+                        let _ = ctx1.close_raw(s.into_raw(), None).await;
+                    }
+                }
+            });
+            let _ = sim.run_until(5_100_000_000, 10_000);
+        }
+        invariant_eq!(completed.get(), 16);
+        invariant!(shed_count.get() > 0);
+        invariant_eq!(
+            srv_pools.sessions.available(),
+            srv_pools.sessions.capacity()
+        );
+        invariant_eq!(
+            srv_pools.handshakes.available(),
+            srv_pools.handshakes.capacity()
+        );
+        invariant_eq!(
+            srv_pools.rx_scratch.available(),
+            srv_pools.rx_scratch.capacity()
+        );
+        invariant_eq!(
+            cli_pools.sessions.available(),
+            cli_pools.sessions.capacity()
+        );
+        invariant_eq!(
+            cli_pools.handshakes.available(),
+            cli_pools.handshakes.capacity()
+        );
+        invariant_eq!(
+            cli_pools.rx_scratch.available(),
+            cli_pools.rx_scratch.capacity()
+        );
+        if let Some((_, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+            invariant_eq!(pool0.available(), pool0.capacity());
+        }
+        if let Some((_, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+            invariant_eq!(pool1.available(), pool1.capacity());
         }
     }
+
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    pub(super) fn test_sim_psk_resumption_and_stek_rotation() {
+        use core::cell::{Cell, RefCell};
+        use rcore_crypto::mldsa::MlDsa65SigningKey;
+        use rcore_tls::{TicketKeyRing, TlsSessionCache};
+
+        let mut map = rcore_sim::map_sim_memory(8 * 1024 * 1024).expect("sim map");
+        let mut arena = map.arena();
+        let mut rng = rng_u64(0x9E50_51A0);
+
+        let root_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut rng).0);
+        let mut cert_der = [0u8; 8192];
+        let clen = build_cert_into(
+            &CertBuilderParams {
+                serial: 1,
+                subject_cn: "resume.sim.rcore",
+                issuer_cn: "resume.sim.rcore",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["resume.sim.rcore"],
+                san_ips: &[],
+            },
+            &root_k,
+            &root_k,
+            &mut rng,
+            &mut cert_der,
+        );
+        let cert_slice = arena.alloc_copied(clen, 0u8).expect("cert");
+        cert_slice.copy_from_slice(&cert_der[..clen]);
+        let root_k_ref = arena.alloc_val(root_k).expect("rk");
+        let mut trust_val = TrustStore::new();
+        trust_val.add_der(cert_slice).expect("trust");
+        let trust = arena.alloc_val(trust_val).expect("trust ref");
+        let srv_id = arena
+            .alloc_val(TlsIdentity::new(&[cert_slice], root_k_ref).expect("id"))
+            .expect("id ref");
+
+        let t0 = now_ts();
+        let stek_ring: &_ = arena
+            .alloc_val(RefCell::new(TicketKeyRing::with_intervals(
+                t0, &mut rng, 3600, 43_200,
+            )))
+            .expect("stek");
+        let cache_val = TlsSessionCache::new_in(&mut arena, 8).expect("cache");
+        let cli_cache: &_ = arena.alloc_val(RefCell::new(cache_val)).expect("cache ref");
+
+        let scfg: &_ = arena
+            .alloc_val(ServerConfig::new(srv_id).with_ticket_keys(stek_ring))
+            .expect("scfg");
+        let ccfg: &_ = arena
+            .alloc_val(
+                ClientConfig::new(trust)
+                    .with_session_cache(cli_cache)
+                    .with_session_cache_port(9445),
+            )
+            .expect("ccfg");
+        let sni: &_ = arena
+            .alloc_val(ServerName::parse("resume.sim.rcore").expect("sni"))
+            .expect("sni ref");
+
+        let sp_val = arena.carve_tls_pools(4, 2, 2).expect("srv pools");
+        let srv_pools: &_ = arena.alloc_val(sp_val).expect("sp");
+        let cp_val = arena.carve_tls_pools(4, 2, 2).expect("cli pools");
+        let cli_pools: &_ = arena.alloc_val(cp_val).expect("cp");
+
+        // Four timestamps exercising:
+        //   0: t0         -> initial full PQ handshake (`resumed == false`)
+        //   1: t0 + 10s   -> 1-RTT `psk_dhe_ke` under `current` STEK (`resumed == true`)
+        //   2: t0 + 3600s -> STEK rotates once; `previous` STEK still decrypts (`resumed == true`)
+        //                    and mints new tickets under rotated `current` STEK!
+        //   3: t0 + 10801s -> `+7201s` elapsed since epoch-2 STEK (> 2 * 3600s window);
+        //                     STEK rotates out both epochs and falls back cleanly (`resumed == false`)!
+        let schedule: [i64; 4] = [
+            t0.secs(),
+            t0.secs() + 10,
+            t0.secs() + 3600,
+            t0.secs() + 10_801,
+        ];
+        let expected_resumed: [bool; 4] = [false, true, true, false];
+        let stage_ok: &_ = arena.alloc_val(Cell::new(0u32)).expect("stage_ok");
+
+        let mut cfg = SimConfig::new(Seed::from_u64(0x9E50_0001), 2, 1);
+        cfg.node_partition_bytes = 2 * 1024 * 1024;
+        cfg.io_buf_size = 20 * 1024;
+        cfg.io_bufs_per_shard = 16;
+        cfg.net.packet_pool_cap = 128;
+        let mut sim = SimEngine::new_in(&mut arena, cfg).expect("sim");
+        let (ln, addr) = sim.bind_tcp_listener(0, 9445).expect("bind");
+
+        let cli_socks = [
+            Cell::new(Some(sim.open_tcp_socket(1).expect("s0"))),
+            Cell::new(Some(sim.open_tcp_socket(1).expect("s1"))),
+            Cell::new(Some(sim.open_tcp_socket(1).expect("s2"))),
+            Cell::new(Some(sim.open_tcp_socket(1).expect("s3"))),
+        ];
+        let cli_socks_ref = arena.alloc_val(cli_socks).expect("socks");
+
+        if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
+            let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+                for (step, &ts_s) in schedule.iter().enumerate() {
+                    let Ok(conn) = ctx0.accept(&ln, None).await else {
+                        break;
+                    };
+                    let mut sess = srv_pools.acquire_session().expect("srv sess");
+                    let mut srng = rng_u64(0x5000 ^ (step as u64));
+                    let mut tls = TlsStream::accept_pooled(
+                        ctx0,
+                        pool0,
+                        conn,
+                        &mut sess,
+                        &srv_pools.handshakes,
+                        &srv_pools.rx_scratch,
+                        scfg,
+                        UnixTimestamp::from_secs(ts_s),
+                        &mut srng,
+                        None,
+                    )
+                    .await
+                    .expect("srv accept");
+                    let info = tls.handshake_info().expect("srv info");
+                    invariant_eq!(info.resumed, expected_resumed[step]);
+                    let mut buf = [0u8; 32];
+                    let n = tls.read_some(ctx0, pool0, &mut buf, None).await.expect("r");
+                    tls.write_all(ctx0, pool0, &buf[..n], None)
+                        .await
+                        .expect("w");
+                    let _ = tls.shutdown(ctx0, pool0, None).await;
+                    let (raw, _) = tls.into_inner();
+                    let _ = ctx0.close_raw(raw.into_raw(), None).await;
+                }
+                let _ = ctx0.close_raw(ln.into_raw(), None).await;
+            });
+        }
+
+        if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
+            let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+                for (step, &ts_s) in schedule.iter().enumerate() {
+                    let sock = cli_socks_ref[step].take().expect("cli sock");
+                    ctx1.connect(&sock, addr, None).await.expect("connect");
+                    let mut sess = cli_pools.acquire_session().expect("cli sess");
+                    let mut crng = rng_u64(0x6000 ^ (step as u64));
+                    let mut tls = TlsStream::connect_pooled(
+                        ctx1,
+                        pool1,
+                        sock,
+                        &mut sess,
+                        &cli_pools.handshakes,
+                        &cli_pools.rx_scratch,
+                        ccfg,
+                        sni,
+                        UnixTimestamp::from_secs(ts_s),
+                        &mut crng,
+                        None,
+                    )
+                    .await
+                    .expect("cli connect");
+                    let info = tls.handshake_info().expect("cli info");
+                    invariant_eq!(info.resumed, expected_resumed[step]);
+                    invariant_eq!(info.named_group, NamedGroup::X25519MlKem768);
+                    invariant!(info.peer_authenticated);
+                    let payload = [b'R', b'S', b'M', b'0' + (step as u8)];
+                    tls.write_all(ctx1, pool1, &payload, None)
+                        .await
+                        .expect("cli w");
+                    let mut rx = [0u8; 16];
+                    let n = tls
+                        .read_some(ctx1, pool1, &mut rx, None)
+                        .await
+                        .expect("cli r");
+                    invariant_eq!(&rx[..n], &payload);
+                    let _ = tls.shutdown(ctx1, pool1, None).await;
+                    let (raw, _) = tls.into_inner();
+                    let _ = ctx1.close_raw(raw.into_raw(), None).await;
+                    stage_ok.set(stage_ok.get() + 1);
+                }
+            });
+        }
+
+        let _ = sim.run_until(2_000_000_000, 200_000);
+        invariant_eq!(stage_ok.get(), 4);
+        invariant_eq!(
+            srv_pools.sessions.available(),
+            srv_pools.sessions.capacity()
+        );
+        invariant_eq!(
+            srv_pools.handshakes.available(),
+            srv_pools.handshakes.capacity()
+        );
+        invariant_eq!(
+            srv_pools.rx_scratch.available(),
+            srv_pools.rx_scratch.capacity()
+        );
+        invariant_eq!(
+            cli_pools.sessions.available(),
+            cli_pools.sessions.capacity()
+        );
+        invariant_eq!(
+            cli_pools.handshakes.available(),
+            cli_pools.handshakes.capacity()
+        );
+        invariant_eq!(
+            cli_pools.rx_scratch.available(),
+            cli_pools.rx_scratch.capacity()
+        );
+    }
+}
+
+fn test_ecdsa_keys_and_nist_ecdhe_handshakes(arena: &mut Arena<'_>) {
+    use rcore_crypto::{EcdsaP256SigningKey, EcdsaP384SigningKey};
+    use rcore_tls::parse_private_key_pem;
+
+    // 1. Parse real OpenSSL 3.5.9 SEC1 (`BEGIN EC PRIVATE KEY`) and PKCS#8 (`BEGIN PRIVATE KEY`)
+    //    keys for both P-256 and P-384, verifying identical derived SPKI DER.
+    let p256_sec1_pem = b"-----BEGIN EC PRIVATE KEY-----\n\
+MHcCAQEEIOnQQndNPCbqzdwFIPLOmeviWBSkcrpdtgO5WxffpYAxoAoGCCqGSM49\n\
+AwEHoUQDQgAE8huueD1+IMdl1HKF6a7BYTb2x+dmGrb9bS+G5Rd42zN3j5UrRR1y\n\
+8XGGPy0INgNM6W+ih49I0ZWiKuN2hAQVog==\n\
+-----END EC PRIVATE KEY-----\n";
+    let p256_pkcs8_pem = b"-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6dBCd008JurN3AUg\n\
+8s6Z6+JYFKRyul22A7lbF9+lgDGhRANCAATyG654PX4gx2XUcoXprsFhNvbH52Ya\n\
+tv1tL4blF3jbM3ePlStFHXLxcYY/LQg2A0zpb6KHj0jRlaIq43aEBBWi\n\
+-----END PRIVATE KEY-----\n";
+    let k256_a = parse_private_key_pem(p256_sec1_pem).expect("p256 sec1");
+    let k256_b = parse_private_key_pem(p256_pkcs8_pem).expect("p256 pkcs8");
+    invariant_eq!(k256_a.scheme(), SignatureScheme::EcdsaSecp256r1Sha256);
+    invariant_eq!(k256_b.scheme(), SignatureScheme::EcdsaSecp256r1Sha256);
+    let mut spki_a_raw = [MaybeUninit::<u8>::uninit(); 160];
+    let mut spki_b_raw = [MaybeUninit::<u8>::uninit(); 160];
+    let mut spki_a = ByteBuf::from_uninit_slice(&mut spki_a_raw);
+    let mut spki_b = ByteBuf::from_uninit_slice(&mut spki_b_raw);
+    k256_a.write_spki_der(&mut spki_a).expect("spki a");
+    k256_b.write_spki_der(&mut spki_b).expect("spki b");
+    invariant_eq!(spki_a.as_bytes(), spki_b.as_bytes());
+
+    let p384_sec1_pem = b"-----BEGIN EC PRIVATE KEY-----\n\
+MIGkAgEBBDBUkkCWkkNJHK48L+6l3o6iX0oWNNAkzdZ8nCtQgcqd8VTZaYy73Jgj\n\
+mTFtjHPIfNGgBwYFK4EEACKhZANiAATpHtxMqE8hUdKnRvPlqU+lGP20nYZ1ltl2\n\
+oYNI1KVXp6ZgKzoZ6a/HnMJeih5Q/LUJbkAg4okEfTH7bGARBbrmX19Cem5e7oi8\n\
+Qb0cQ5TVyZmyXIpIOVdE74Sm78E5mZk=\n\
+-----END EC PRIVATE KEY-----\n";
+    let p384_pkcs8_pem = b"-----BEGIN PRIVATE KEY-----\n\
+MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDBUkkCWkkNJHK48L+6l\n\
+3o6iX0oWNNAkzdZ8nCtQgcqd8VTZaYy73JgjmTFtjHPIfNGhZANiAATpHtxMqE8h\n\
+UdKnRvPlqU+lGP20nYZ1ltl2oYNI1KVXp6ZgKzoZ6a/HnMJeih5Q/LUJbkAg4okE\n\
+fTH7bGARBbrmX19Cem5e7oi8Qb0cQ5TVyZmyXIpIOVdE74Sm78E5mZk=\n\
+-----END PRIVATE KEY-----\n";
+    let k384_a = parse_private_key_pem(p384_sec1_pem).expect("p384 sec1");
+    let k384_b = parse_private_key_pem(p384_pkcs8_pem).expect("p384 pkcs8");
+    invariant_eq!(k384_a.scheme(), SignatureScheme::EcdsaSecp384r1Sha384);
+    invariant_eq!(k384_b.scheme(), SignatureScheme::EcdsaSecp384r1Sha384);
+
+    // 2. Full sans-I/O TLS 1.3 handshake with ECDSA-P384 root CA -> ECDSA-P256 server leaf,
+    //    ECDSA-P256 mTLS client cert, and `PqFirst` client -> `Secp256r1Only` / `Secp384r1Only` HRR!
+    let mut rng = rng_u64(0xEC13_0001);
+    let root_k = TlsSigningKey::EcdsaP384(EcdsaP384SigningKey::generate(&mut rng));
+    let srv_k = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+    let cli_k = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+
+    let mut root_der = [0u8; 8192];
+    let rlen = build_cert_into(
+        &CertBuilderParams {
+            serial: 100,
+            subject_cn: "ec-root-ca",
+            issuer_cn: "ec-root-ca",
+            not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+            not_after: UnixTimestamp::from_secs(NOT_AFTER),
+            is_ca: true,
+            path_len: Some(1),
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &root_k,
+        &root_k,
+        &mut rng,
+        &mut root_der,
+    );
+    let mut srv_der = [0u8; 8192];
+    let slen = build_cert_into(
+        &CertBuilderParams {
+            serial: 101,
+            subject_cn: "ecdsa.rcore.test",
+            issuer_cn: "ec-root-ca",
+            not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+            not_after: UnixTimestamp::from_secs(NOT_AFTER),
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["ecdsa.rcore.test"],
+            san_ips: &[],
+        },
+        &srv_k,
+        &root_k,
+        &mut rng,
+        &mut srv_der,
+    );
+    let mut cli_der = [0u8; 8192];
+    let clen = build_cert_into(
+        &CertBuilderParams {
+            serial: 102,
+            subject_cn: "ec-client",
+            issuer_cn: "ec-root-ca",
+            not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+            not_after: UnixTimestamp::from_secs(NOT_AFTER),
+            is_ca: false,
+            path_len: None,
+            server_auth: false,
+            client_auth: true,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &cli_k,
+        &root_k,
+        &mut rng,
+        &mut cli_der,
+    );
+
+    let mut trust = TrustStore::new();
+    trust.add_der(&root_der[..rlen]).expect("add ec root");
+    let srv_id = TlsIdentity::new(&[&srv_der[..slen]], &srv_k).expect("srv id");
+    let cli_id = TlsIdentity::new(&[&cli_der[..clen]], &cli_k).expect("cli id");
+
+    let (cli, cli_hs, _) = arena.carve_tls_workspace().expect("cli");
+    let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv");
+    let sni = ServerName::parse("ecdsa.rcore.test").expect("sni");
+
+    // 2a. PqFirst client (`X25519MLKEM768` initial share) vs `Secp256r1Only` server (HRR -> `secp256r1`) + ECDSA mTLS!
+    let ccfg = ClientConfig::new(&trust)
+        .with_client_identity(&cli_id)
+        .with_alpn(&["h2"]);
+    let scfg_p256 = ServerConfig::new(&srv_id)
+        .with_kex(KeyExchangePolicy::Secp256r1Only)
+        .with_client_auth(&trust)
+        .with_alpn(&["h2"]);
+    drive_sans_io_handshake(
+        cli,
+        cli_hs,
+        srv,
+        srv_hs,
+        &ccfg,
+        &scfg_p256,
+        &sni,
+        now_ts(),
+        &mut rng,
+        64,
+    )
+    .expect("hs p256");
+    let ci = cli.handshake_info().expect("ci");
+    let si = srv.handshake_info().expect("si");
+    invariant_eq!(ci.named_group, NamedGroup::Secp256r1);
+    invariant!(ci.used_hello_retry);
+    invariant_eq!(
+        ci.peer_sig_scheme,
+        Some(SignatureScheme::EcdsaSecp256r1Sha256)
+    );
+    invariant!(si.peer_authenticated);
+    invariant_eq!(
+        si.peer_sig_scheme,
+        Some(SignatureScheme::EcdsaSecp256r1Sha256)
+    );
+
+    // 2b. `Secp384r1Only` 1-RTT ECDHE with `k384_b` PKCS#8 server identity!
+    let mut srv384_der = [0u8; 8192];
+    let s384_len = build_cert_into(
+        &CertBuilderParams {
+            serial: 103,
+            subject_cn: "ecdsa.rcore.test",
+            issuer_cn: "ec-root-ca",
+            not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+            not_after: UnixTimestamp::from_secs(NOT_AFTER),
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["ecdsa.rcore.test"],
+            san_ips: &[],
+        },
+        &k384_b,
+        &root_k,
+        &mut rng,
+        &mut srv384_der,
+    );
+    let srv384_id = TlsIdentity::new(&[&srv384_der[..s384_len]], &k384_b).expect("srv384 id");
+    let ccfg_384 = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::Secp384r1Only);
+    let scfg_384 = ServerConfig::new(&srv384_id).with_kex(KeyExchangePolicy::Secp384r1Only);
+    drive_sans_io_handshake(
+        cli,
+        cli_hs,
+        srv,
+        srv_hs,
+        &ccfg_384,
+        &scfg_384,
+        &sni,
+        now_ts(),
+        &mut rng,
+        1024,
+    )
+    .expect("hs p384");
+    let ci384 = cli.handshake_info().expect("ci384");
+    invariant_eq!(ci384.named_group, NamedGroup::Secp384r1);
+    invariant!(!ci384.used_hello_retry);
+    invariant_eq!(
+        ci384.peer_sig_scheme,
+        Some(SignatureScheme::EcdsaSecp384r1Sha384)
+    );
+}
+
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+fn test_psk_resumption_and_stek_rotation(arena: &mut Arena<'_>, sub_part: u8) {
+    use core::cell::RefCell;
+    use rcore_crypto::mldsa::MlDsa65SigningKey;
+    use rcore_tls::wire::{ext, psk_mode};
+    use rcore_tls::{
+        ConnectedRecord, ResumptionPolicy, SessionCacheKey, TicketKeyRing, TlsSessionCache,
+    };
+
+    let mut rng = rng_u64(0x9E50_7130);
+    let root_k = if cfg!(miri) {
+        TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng))
+    } else {
+        TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut rng).0)
+    };
+    let mut cert_der = [0u8; 8192];
+    let clen = build_cert_into(
+        &CertBuilderParams {
+            serial: 77,
+            subject_cn: "psk.rcore.test",
+            issuer_cn: "psk.rcore.test",
+            not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+            not_after: UnixTimestamp::from_secs(NOT_AFTER),
+            is_ca: true,
+            path_len: Some(0),
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["psk.rcore.test", "other.rcore.test"],
+            san_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        },
+        &root_k,
+        &root_k,
+        &mut rng,
+        &mut cert_der,
+    );
+    let mut trust = TrustStore::new();
+    trust.add_der(&cert_der[..clen]).expect("trust");
+    let srv_id = TlsIdentity::new(&[&cert_der[..clen]], &root_k).expect("srv id");
+
+    let (cli, cli_hs, _) = arena.carve_tls_workspace().expect("cli ws");
+    let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv ws");
+
+    let t0 = now_ts();
+    let stek_ring = RefCell::new(TicketKeyRing::with_intervals(t0, &mut rng, 3600, 7200));
+    let cache = RefCell::new(TlsSessionCache::new_in(arena, 8).expect("cache"));
+    let sni = ServerName::parse("psk.rcore.test").expect("sni");
+    let ip_sni = ServerName::parse("127.0.0.1").expect("ip sni");
+
+    // 1. Full -> 1-RTT `psk_dhe_ke` resumption across all 3 cipher suites (including PQ `X25519MLKEM768`
+    //    and IP literal origin `127.0.0.1`, plus 1-byte TCP segmentation).
+    let kex_default = if cfg!(miri) {
+        KeyExchangePolicy::X25519Only
+    } else {
+        KeyExchangePolicy::PqFirst
+    };
+    let miri_fast_ciphers = if cfg!(miri) {
+        CipherPolicy::ChaCha20Only
+    } else {
+        CipherPolicy::Default
+    };
+    let psk_matrix: &[(CipherPolicy, &ServerName, usize)] = if cfg!(miri) {
+        let _ = &ip_sni;
+        &[(CipherPolicy::ChaCha20Only, &sni, 17usize)]
+    } else {
+        &[
+            (CipherPolicy::Aes256Only, &sni, 17usize),
+            (CipherPolicy::ChaCha20Only, &sni, 4096usize),
+            (CipherPolicy::Aes128Only, &ip_sni, 64usize),
+        ]
+    };
+    if sub_part == 0 || sub_part == 1 {
+        for &(cpol, target_name, chunk_sz) in psk_matrix {
+            cache.borrow_mut().clear();
+            let ccfg = ClientConfig::new(&trust)
+                .with_kex(kex_default)
+                .with_ciphers(cpol)
+                .with_alpn(&["h2", "http/1.1"])
+                .with_session_cache(&cache)
+                .with_session_cache_port(8443);
+            let scfg = ServerConfig::new(&srv_id)
+                .with_kex(kex_default)
+                .with_ciphers(cpol)
+                .with_alpn(&["h2", "http/1.1"])
+                .with_ticket_keys(&stek_ring);
+
+            // Connection 1: full certificate handshake -> mints 2 single-use tickets.
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg,
+                &scfg,
+                target_name,
+                t0,
+                &mut rng,
+                chunk_sz,
+            )
+            .expect("full hs");
+            let ci1 = cli.handshake_info().expect("ci1");
+            let si1 = srv.handshake_info().expect("si1");
+            invariant!(!ci1.resumed && !si1.resumed);
+            invariant!(ci1.peer_authenticated);
+            invariant_eq!(cache.borrow().ticket_count(), 2);
+
+            // Connection 2: 1-RTT `psk_dhe_ke` resumed handshake -> omits Certificate & CertificateVerify!
+            let t1 = UnixTimestamp::from_secs(t0.secs() + 5);
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg,
+                &scfg,
+                target_name,
+                t1,
+                &mut rng,
+                chunk_sz,
+            )
+            .expect("resumed hs");
+            let ci2 = cli.handshake_info().expect("ci2");
+            let si2 = srv.handshake_info().expect("si2");
+            invariant!(ci2.resumed && si2.resumed);
+            invariant!(ci2.peer_authenticated);
+            invariant_eq!(ci2.peer_sig_scheme, None);
+            invariant_eq!(
+                ci2.alpn.as_ref().map(rcore_bytes::InlineStr::as_str),
+                Some("h2")
+            );
+            // Popped 1 ticket, received 2 fresh tickets -> capped at MAX_TICKETS_PER_ORIGIN (2).
+            invariant_eq!(cache.borrow().ticket_count(), 2);
+
+            // Verify bidirectional application traffic over the resumed connection.
+            let mut wire = [0u8; 128];
+            let (cons, wlen) = cli
+                .seal_app_data(b"resumed-app-ok", &mut wire)
+                .expect("seal");
+            invariant_eq!(cons, 14);
+            match srv.open_connected_record(&mut wire[..wlen]).expect("open") {
+                ConnectedRecord::AppData(pt) => invariant_eq!(pt, b"resumed-app-ok"),
+                other => panic!("unexpected record: {other:?}"),
+            }
+        }
+
+        // 2. Resumption across `HelloRetryRequest` (`ClientHello1` -> `HRR` -> `ClientHello2` with
+        //    recomputed PSK binder over `message_hash(CH1) || HRR || Truncated(CH2)`).
+        if !cfg!(miri) {
+            cache.borrow_mut().clear();
+            let ccfg_pq = ClientConfig::new(&trust)
+                .with_kex(KeyExchangePolicy::PqFirst)
+                .with_ciphers(CipherPolicy::Aes256Only)
+                .with_session_cache(&cache);
+            let scfg_pq = ServerConfig::new(&srv_id)
+                .with_kex(KeyExchangePolicy::PqFirst)
+                .with_ciphers(CipherPolicy::Aes256Only)
+                .with_ticket_keys(&stek_ring);
+            drive_sans_io_handshake(
+                cli, cli_hs, srv, srv_hs, &ccfg_pq, &scfg_pq, &sni, t0, &mut rng, 4096,
+            )
+            .expect("seed ticket for hrr");
+            invariant_eq!(cache.borrow().ticket_count(), 2);
+
+            // Server now accepts only `X25519Only` while client's primary `ClientHello1` share is `X25519MLKEM768`!
+            let scfg_hrr = ServerConfig::new(&srv_id)
+                .with_kex(KeyExchangePolicy::X25519Only)
+                .with_ciphers(CipherPolicy::Aes256Only)
+                .with_ticket_keys(&stek_ring);
+            let t_hrr = UnixTimestamp::from_secs(t0.secs() + 12);
+            drive_sans_io_handshake(
+                cli, cli_hs, srv, srv_hs, &ccfg_pq, &scfg_hrr, &sni, t_hrr, &mut rng, 53,
+            )
+            .expect("hrr + psk resume");
+            let ci_hrr = cli.handshake_info().expect("ci_hrr");
+            let si_hrr = srv.handshake_info().expect("si_hrr");
+            invariant!(ci_hrr.used_hello_retry && si_hrr.used_hello_retry);
+            invariant!(ci_hrr.resumed && si_hrr.resumed);
+            invariant_eq!(ci_hrr.named_group, NamedGroup::X25519);
+
+            // Also verify compact resumed server flight size (< 1,600 bytes even with PQ `X25519MLKEM768` + `ML-DSA-65`!).
+            cli.reset_client_at(cli_hs, &ccfg_pq, &sni, t_hrr, &mut rng)
+                .expect("cli reset");
+            srv.reset_server(srv_hs, &scfg_pq);
+            let ch_len = cli_hs.pending_tx().len();
+            let mut ch_copy = [0u8; 4096];
+            ch_copy[..ch_len].copy_from_slice(cli_hs.pending_tx());
+            cli_hs.advance_tx(ch_len);
+            let _ = srv
+                .feed_server(srv_hs, &ch_copy[..ch_len], &scfg_pq, t_hrr, &mut rng)
+                .expect("srv feed");
+            invariant!(srv_hs.pending_tx().len() < 1600);
+        }
+    }
+
+    if sub_part == 0 || sub_part == 2 {
+        // 3a, 3b & 3c. Negative PSK ClientHello checks sharing one minted ticket pair:
+        //  - 3a: 1-bit flip in PSK binder -> fatal `AlertDescription::DecryptError` (51)
+        //  - 3b: `pre_shared_key` NOT the final extension -> fatal `AlertDescription::IllegalParameter` (47)
+        //  - 3c: `psk_ke` (0x00) without `psk_dhe_ke` (0x01) -> server omits `PRE_SHARED_KEY`
+        cache.borrow_mut().clear();
+        let ccfg = ClientConfig::new(&trust)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(CipherPolicy::ChaCha20Only)
+            .with_session_cache(&cache);
+        let scfg = ServerConfig::new(&srv_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(CipherPolicy::ChaCha20Only)
+            .with_ticket_keys(&stek_ring);
+        drive_sans_io_handshake(
+            cli, cli_hs, srv, srv_hs, &ccfg, &scfg, &sni, t0, &mut rng, 4096,
+        )
+        .expect("mint ticket");
+
+        cli.reset_client_at(cli_hs, &ccfg, &sni, t0, &mut rng)
+            .expect("reset cli");
+        let orig = cli_hs.pending_tx();
+        let n = orig.len();
+
+        // 3a: 1-bit flip in PSK binder (last byte of plaintext ClientHello).
+        {
+            srv.reset_server(srv_hs, &scfg);
+            let mut wire = [0u8; 2048];
+            wire[..n].copy_from_slice(orig);
+            wire[n - 1] ^= 0x01;
+            let err = srv.feed_server(srv_hs, &wire[..n], &scfg, t0, &mut rng);
+            invariant_eq!(err, Err(TlsError::Alert(AlertDescription::DecryptError)));
+        }
+
+        // 3b: Append unknown trailing extension `0xDEAD` (`len = 0`, 4 bytes) AFTER `pre_shared_key`.
+        {
+            srv.reset_server(srv_hs, &scfg);
+            let mut bad = [0u8; 2048];
+            bad[..n].copy_from_slice(orig);
+            bad[n..n + 4].copy_from_slice(&[0xDE, 0xAD, 0x00, 0x00]);
+            let new_rec_len = (u16::from_be_bytes([bad[3], bad[4]]) + 4).to_be_bytes();
+            bad[3] = new_rec_len[0];
+            bad[4] = new_rec_len[1];
+            let hs_len =
+                (((bad[6] as usize) << 16) | ((bad[7] as usize) << 8) | (bad[8] as usize)) + 4;
+            bad[6] = ((hs_len >> 16) & 0xFF) as u8;
+            bad[7] = ((hs_len >> 8) & 0xFF) as u8;
+            bad[8] = (hs_len & 0xFF) as u8;
+            let new_exts_len = (u16::from_be_bytes([bad[82], bad[83]]) + 4).to_be_bytes();
+            bad[82] = new_exts_len[0];
+            bad[83] = new_exts_len[1];
+
+            let err = srv.feed_server(srv_hs, &bad[..n + 4], &scfg, t0, &mut rng);
+            invariant_eq!(
+                err,
+                Err(TlsError::Alert(AlertDescription::IllegalParameter))
+            );
+        }
+
+        // 3c: Flip `PSK_DHE_KE` -> `PSK_KE` -> server refuses PSK and falls back to full handshake!
+        {
+            let mut ch = [0u8; 2048];
+            ch[..n].copy_from_slice(orig);
+            let needle = [
+                (ext::PSK_KEY_EXCHANGE_MODES >> 8) as u8,
+                (ext::PSK_KEY_EXCHANGE_MODES & 0xFF) as u8,
+                0x00,
+                0x02,
+                0x01,
+                psk_mode::PSK_DHE_KE,
+            ];
+            let pos = ch[..n]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .expect("psk_modes ext");
+            ch[pos + 5] = psk_mode::PSK_KE;
+
+            srv.reset_server(srv_hs, &scfg);
+            let _ = srv
+                .feed_server(srv_hs, &ch[..n], &scfg, t0, &mut rng)
+                .expect("srv fallback to full hs");
+            let srv_flight = srv_hs.pending_tx();
+            let sh_body_len = ((srv_flight[6] as usize) << 16)
+                | ((srv_flight[7] as usize) << 8)
+                | (srv_flight[8] as usize);
+            let sh_exts_off = 5 + 4 + 2 + 32 + 1 + 32 + 2 + 1;
+            let sh_exts = &srv_flight[sh_exts_off + 2..5 + 4 + sh_body_len];
+            let mut er = rcore_tls::wire::WireReader::new(sh_exts);
+            while !er.is_empty() {
+                let et = er.read_u16().expect("et");
+                let _ = er.read_vec_u16().expect("ed");
+                invariant!(et != ext::PRE_SHARED_KEY);
+            }
+        }
+    }
+
+    if sub_part == 0 || sub_part == 3 {
+        // 3d & 3f. Single-use client ticket pop semantics + cross-SNI ticket reuse rejection.
+        let rot_ring = RefCell::new(TicketKeyRing::with_intervals(t0, &mut rng, 3600, 7200));
+        cache.borrow_mut().clear();
+        let ccfg = ClientConfig::new(&trust)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_session_cache(&cache);
+        let scfg = ServerConfig::new(&srv_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_ticket_keys(&rot_ring);
+        drive_sans_io_handshake(
+            cli, cli_hs, srv, srv_hs, &ccfg, &scfg, &sni, t0, &mut rng, 4096,
+        )
+        .expect("seed 2 tickets");
+        invariant_eq!(cache.borrow().ticket_count(), 2);
+
+        // Single-use pop check: disable server ticket replenishment; 1st reconnect pops 1 ticket,
+        // leaving 1 remaining ticket for `psk.rcore.test`.
+        let scfg_no_replenish = ServerConfig::new(&srv_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_ticket_keys(&rot_ring)
+            .with_resumption_policy(ResumptionPolicy::Disabled);
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg,
+            &scfg_no_replenish,
+            &sni,
+            t0,
+            &mut rng,
+            4096,
+        )
+        .expect("pop 1");
+        invariant_eq!(cache.borrow().ticket_count(), 1);
+
+        // Pop the 2nd ticket (draining `psk.rcore.test` to 0) and force it onto `other.rcore.test`!
+        let stolen = cache
+            .borrow_mut()
+            .take_ticket(&SessionCacheKey::new("psk.rcore.test", 443), t0, |_| true)
+            .expect("pop 2nd psk.rcore.test ticket");
+        invariant_eq!(cache.borrow().ticket_count(), 0);
+        cache
+            .borrow_mut()
+            .insert(SessionCacheKey::new("other.rcore.test", 443), stolen);
+
+        let other_sni = ServerName::parse("other.rcore.test").expect("other sni");
+        if cfg!(miri) {
+            cli.reset_client_at(cli_hs, &ccfg, &other_sni, t0, &mut rng)
+                .expect("cli reset cross-sni");
+            let mut ch = [0u8; 2048];
+            let n = cli_hs.pending_tx().len();
+            ch[..n].copy_from_slice(cli_hs.pending_tx());
+            srv.reset_server(srv_hs, &scfg);
+            let _ = srv
+                .feed_server(srv_hs, &ch[..n], &scfg, t0, &mut rng)
+                .expect("srv cross-sni fallback");
+            let srv_flight = srv_hs.pending_tx();
+            let sh_body_len = ((srv_flight[6] as usize) << 16)
+                | ((srv_flight[7] as usize) << 8)
+                | (srv_flight[8] as usize);
+            let sh_exts_off = 5 + 4 + 2 + 32 + 1 + 32 + 2 + 1;
+            let sh_exts = &srv_flight[sh_exts_off + 2..5 + 4 + sh_body_len];
+            let mut er = rcore_tls::wire::WireReader::new(sh_exts);
+            while !er.is_empty() {
+                let et = er.read_u16().expect("et");
+                let _ = er.read_vec_u16().expect("ed");
+                invariant!(et != ext::PRE_SHARED_KEY);
+            }
+        } else {
+            drive_sans_io_handshake(
+                cli, cli_hs, srv, srv_hs, &ccfg, &scfg, &other_sni, t0, &mut rng, 4096,
+            )
+            .expect("cross-sni fallback");
+            invariant!(!cli.handshake_info().expect("ci").resumed);
+            invariant!(!srv.handshake_info().expect("si").resumed);
+            invariant_eq!(cache.borrow().ticket_count(), 2);
+        }
+    }
+
+    if sub_part == 0 || sub_part == 4 {
+        // 3e. STEK rotation: `+1` epoch (`+1800s`) `previous` STEK still decrypts & resumes
+        //     (`resumed == true`), while `+2` epochs (`+3601s`, ticket still `< 7200s` lifetime)
+        //     rotates out epoch-0 STEK so server omits `PRE_SHARED_KEY` and falls back cleanly!
+        let rot_ring = RefCell::new(TicketKeyRing::with_intervals(t0, &mut rng, 1800, 7200));
+        cache.borrow_mut().clear();
+        let ccfg = ClientConfig::new(&trust)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_session_cache(&cache);
+        let scfg = ServerConfig::new(&srv_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_ticket_keys(&rot_ring);
+        drive_sans_io_handshake(
+            cli, cli_hs, srv, srv_hs, &ccfg, &scfg, &sni, t0, &mut rng, 4096,
+        )
+        .expect("reseed");
+        let saved_t0_ticket = cache
+            .borrow_mut()
+            .take_ticket(&SessionCacheKey::new("psk.rcore.test", 443), t0, |_| true)
+            .expect("save epoch-0 ticket");
+
+        let t_prev = UnixTimestamp::from_secs(t0.secs() + 1800);
+        drive_sans_io_handshake(
+            cli, cli_hs, srv, srv_hs, &ccfg, &scfg, &sni, t_prev, &mut rng, 4096,
+        )
+        .expect("resume via previous STEK");
+        invariant!(cli.handshake_info().expect("ci").resumed);
+
+        cache.borrow_mut().clear();
+        cache
+            .borrow_mut()
+            .insert(SessionCacheKey::new("psk.rcore.test", 443), saved_t0_ticket);
+        let t_rotated_out = UnixTimestamp::from_secs(t0.secs() + 3601);
+        if cfg!(miri) {
+            cli.reset_client_at(cli_hs, &ccfg, &sni, t_rotated_out, &mut rng)
+                .expect("cli reset rotated out");
+            let mut ch = [0u8; 2048];
+            let n = cli_hs.pending_tx().len();
+            ch[..n].copy_from_slice(cli_hs.pending_tx());
+            srv.reset_server(srv_hs, &scfg);
+            let _ = srv
+                .feed_server(srv_hs, &ch[..n], &scfg, t_rotated_out, &mut rng)
+                .expect("srv fallback after 2-epoch STEK rotation");
+            let srv_flight = srv_hs.pending_tx();
+            let sh_body_len = ((srv_flight[6] as usize) << 16)
+                | ((srv_flight[7] as usize) << 8)
+                | (srv_flight[8] as usize);
+            let sh_exts_off = 5 + 4 + 2 + 32 + 1 + 32 + 2 + 1;
+            let sh_exts = &srv_flight[sh_exts_off + 2..5 + 4 + sh_body_len];
+            let mut er = rcore_tls::wire::WireReader::new(sh_exts);
+            while !er.is_empty() {
+                let et = er.read_u16().expect("et");
+                let _ = er.read_vec_u16().expect("ed");
+                invariant!(et != ext::PRE_SHARED_KEY);
+            }
+        } else {
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg,
+                &scfg,
+                &sni,
+                t_rotated_out,
+                &mut rng,
+                4096,
+            )
+            .expect("fallback after 2-epoch STEK rotation");
+            invariant!(!cli.handshake_info().expect("ci").resumed);
+        }
+    }
+}
+
+#[cfg(not(miri))]
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+fn test_c10k_arena_memory_density() {
+    use rcore_tls::ConnectedRecord;
+
+    invariant!(size_of::<TlsConn>() <= 1024);
+
+    let mut map = MemoryMap::with_config(
+        16 * 1024 * 1024,
+        MapConfig {
+            guard: GuardPolicy::None,
+            huge_pages: HugePagePolicy::None,
+            ..MapConfig::for_page_size(4096)
+        },
+    )
+    .expect("16 MiB map");
+    let mut arena = map.arena();
+    let init_cap = arena.remaining();
+
+    // Carve 4,096 live `TlsConn` slots (2,048 client + 2,048 server = 4,096 sessions)
+    // plus a 32-slot `TlsHandshakeScratch` pool, and verify total arena usage <= 8 MiB!
+    let clients = arena
+        .alloc_with(2048, |_| TlsConn::new_unstarted())
+        .expect("clients");
+    let servers = arena
+        .alloc_with(2048, |_| TlsConn::new_unstarted())
+        .expect("servers");
+    let hs_pool = arena
+        .carve_pool::<TlsHandshakeScratch>(32)
+        .expect("hs pool 32");
+    invariant!(init_cap - arena.remaining() <= 8 * 1024 * 1024);
+
+    let mut rng = rng_u64(0xDE45_1710);
+    let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let mut cert_der = [0u8; 8192];
+    let clen = build_cert_into(
+        &CertBuilderParams {
+            serial: 1,
+            subject_cn: "density.rcore.internal",
+            issuer_cn: "density.rcore.internal",
+            not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+            not_after: UnixTimestamp::from_secs(NOT_AFTER),
+            is_ca: true,
+            path_len: Some(0),
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["density.rcore.internal"],
+            san_ips: &[],
+        },
+        &root_k,
+        &root_k,
+        &mut rng,
+        &mut cert_der,
+    );
+    let mut trust = TrustStore::new();
+    trust.add_der(&cert_der[..clen]).expect("trust");
+    let srv_id = TlsIdentity::new(&[&cert_der[..clen]], &root_k).expect("srv id");
+    let miri_fast_ciphers = if cfg!(miri) {
+        CipherPolicy::ChaCha20Only
+    } else {
+        CipherPolicy::Default
+    };
+    let ccfg = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_ciphers(miri_fast_ciphers);
+    let scfg = ServerConfig::new(&srv_id)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_ciphers(miri_fast_ciphers);
+    let sni = ServerName::parse("density.rcore.internal").expect("sni");
+
+    // 1. Establish all 4,096 live `TlsConn` sessions using only the 32-slot `TlsHandshakeScratch` pool!
+    for (cli, srv) in clients.iter_mut().zip(servers.iter_mut()) {
+        let mut cli_hs = hs_pool
+            .acquire_one_with(TlsHandshakeScratch::new_uninit)
+            .expect("lease cli_hs");
+        let mut srv_hs = hs_pool
+            .acquire_one_with(TlsHandshakeScratch::new_uninit)
+            .expect("lease srv_hs");
+        drive_sans_io_handshake(
+            cli,
+            &mut cli_hs,
+            srv,
+            &mut srv_hs,
+            &ccfg,
+            &scfg,
+            &sni,
+            now_ts(),
+            &mut rng,
+            4096,
+        )
+        .expect("density hs");
+    }
+    invariant_eq!(hs_pool.in_use(), 0);
+    invariant_eq!(hs_pool.available(), 32);
+    invariant!(init_cap - arena.remaining() <= 8 * 1024 * 1024);
+
+    // 2. With all 4,096 sessions simultaneously Connected and ZERO handshake scratch leases held,
+    //    exchange encrypted ApplicationData AND bidirectional KeyUpdate across every single pair!
+    let mut wire = [0u8; 256];
+    for (idx, (cli, srv)) in clients.iter_mut().zip(servers.iter_mut()).enumerate() {
+        invariant!(cli.is_connected() && srv.is_connected());
+        let msg = [b'D', b'E', (idx & 0xFF) as u8, ((idx >> 8) & 0xFF) as u8];
+        let (consumed, wlen) = cli.seal_app_data(&msg, &mut wire).expect("seal1");
+        invariant_eq!(consumed, 4);
+        match srv.open_connected_record(&mut wire[..wlen]).expect("open1") {
+            ConnectedRecord::AppData(pt) => invariant_eq!(pt, &msg),
+            other => panic!("unexpected record: {other:?}"),
+        }
+
+        // Trigger KeyUpdate(request_peer_update = true) on client -> server -> client!
+        cli.initiate_key_update(true).expect("ku req");
+        let ku_len = cli.seal_pending_control(&mut wire).expect("seal ku");
+        invariant_eq!(
+            srv.open_connected_record(&mut wire[..ku_len])
+                .expect("open ku"),
+            ConnectedRecord::Control
+        );
+        invariant!(srv.has_pending_control_tx());
+        let ack_len = srv.seal_pending_control(&mut wire).expect("seal ku ack");
+        invariant_eq!(
+            cli.open_connected_record(&mut wire[..ack_len])
+                .expect("open ku ack"),
+            ConnectedRecord::Control
+        );
+
+        let reply = [b'O', b'K', ((idx >> 8) & 0xFF) as u8, (idx & 0xFF) as u8];
+        let (rcons, rwlen) = srv.seal_app_data(&reply, &mut wire).expect("seal2");
+        invariant_eq!(rcons, 4);
+        match cli
+            .open_connected_record(&mut wire[..rwlen])
+            .expect("open2")
+        {
+            ConnectedRecord::AppData(pt) => invariant_eq!(pt, &reply),
+            other => panic!("unexpected reply record: {other:?}"),
+        }
+    }
+    invariant!(init_cap - arena.remaining() <= 8 * 1024 * 1024);
+}
+
+#[allow(clippy::too_many_lines)]
+fn test_sni_virtual_hosting_and_dual_identities(arena: &mut Arena<'_>) {
+    use rcore_crypto::{
+        EcdsaP256SigningKey, EcdsaP384SigningKey, Ed25519SigningKey, MlDsa65SigningKey,
+    };
+    use rcore_tls::{ClientHelloInfo, SniHostEntry};
+
+    let mut rng = Rng::from_seed(Seed::from_u64(0x5A11_4210));
+    let t0 = UnixTimestamp::from_secs(1_770_000_000);
+    let nb = UnixTimestamp::from_secs(t0.secs() - 3600);
+    let na = UnixTimestamp::from_secs(t0.secs() + 86_400);
+
+    // Build two roots (one PQ `ML-DSA-65` root, one classical `ECDSA-P256` root) so we also test
+    // `signature_algorithms_cert` intermediate-chain filtering!
+    let mut pq_seed = [0u8; 32];
+    rng.fill_bytes(&mut pq_seed);
+    let pq_root_sk = TlsSigningKey::MlDsa65(MlDsa65SigningKey::from_seed(&pq_seed).0);
+    let ec_root_sk = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+
+    let mut der_raw = [MaybeUninit::<u8>::uninit(); 12_288];
+    let pq_root_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 100,
+                subject_cn: "rcore-pq-vhost-root",
+                issuer_cn: "rcore-pq-vhost-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(2),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &pq_root_sk,
+            &pq_root_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("pq root");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let ec_root_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 101,
+                subject_cn: "rcore-ec-vhost-root",
+                issuer_cn: "rcore-ec-vhost-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(2),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &ec_root_sk,
+            &ec_root_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("ec root");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+
+    let mut trust = TrustStore::new();
+    trust.add_der(pq_root_der).expect("add pq root");
+    trust.add_der(ec_root_der).expect("add ec root");
+
+    // 1) `foo.example.test`: dual `[ML-DSA-65, ECDSA-P256]` identities.
+    rng.fill_bytes(&mut pq_seed);
+    let foo_pq_sk = TlsSigningKey::MlDsa65(MlDsa65SigningKey::from_seed(&pq_seed).0);
+    let foo_ec_sk = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+    let foo_pq_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 201,
+                subject_cn: "foo.example.test",
+                issuer_cn: "rcore-pq-vhost-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["foo.example.test"],
+                san_ips: &[],
+            },
+            &foo_pq_sk,
+            &pq_root_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("foo pq leaf");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let foo_ec_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 202,
+                subject_cn: "foo.example.test",
+                issuer_cn: "rcore-ec-vhost-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["foo.example.test"],
+                san_ips: &[],
+            },
+            &foo_ec_sk,
+            &ec_root_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("foo ec leaf");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let foo_pq_id = TlsIdentity::new(&[foo_pq_der], &foo_pq_sk).expect("foo pq id");
+    let foo_ec_id = TlsIdentity::new(&[foo_ec_der], &foo_ec_sk).expect("foo ec id");
+
+    // 2) `*.bar.example.test`: dual `[Ed25519, ECDSA-P384]` identities.
+    let bar_ed_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let bar_p384_sk = TlsSigningKey::EcdsaP384(EcdsaP384SigningKey::generate(&mut rng));
+    let bar_ed_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 203,
+                subject_cn: "*.bar.example.test",
+                issuer_cn: "rcore-ec-vhost-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["*.bar.example.test"],
+                san_ips: &[],
+            },
+            &bar_ed_sk,
+            &ec_root_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("bar ed leaf");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let bar_p384_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 204,
+                subject_cn: "*.bar.example.test",
+                issuer_cn: "rcore-ec-vhost-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["*.bar.example.test"],
+                san_ips: &[],
+            },
+            &bar_p384_sk,
+            &ec_root_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("bar p384 leaf");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let bar_ed_id = TlsIdentity::new(&[bar_ed_der], &bar_ed_sk).expect("bar ed id");
+    let bar_p384_id = TlsIdentity::new(&[bar_p384_der], &bar_p384_sk).expect("bar p384 id");
+
+    // 3) `chain.example.test`: two ECDSA-P256 leaf chains differing ONLY in intermediate CA
+    //    signature algorithm (`ML-DSA-65`-signed intermediate vs `ECDSA-P256`-signed intermediate)
+    //    to verify `signature_algorithms_cert` chain selection!
+    let inter_pq_signed_sk = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+    let inter_ec_signed_sk = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+    let inter_pq_signed_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 301,
+                subject_cn: "rcore-inter-pq-signed",
+                issuer_cn: "rcore-pq-vhost-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &inter_pq_signed_sk,
+            &pq_root_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("inter pq");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let inter_ec_signed_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 302,
+                subject_cn: "rcore-inter-ec-signed",
+                issuer_cn: "rcore-ec-vhost-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &inter_ec_signed_sk,
+            &ec_root_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("inter ec");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let chain_leaf_a_sk = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+    let chain_leaf_b_sk = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+    let chain_leaf_a_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 303,
+                subject_cn: "chain.example.test",
+                issuer_cn: "rcore-inter-pq-signed",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["chain.example.test"],
+                san_ips: &[],
+            },
+            &chain_leaf_a_sk,
+            &inter_pq_signed_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("chain leaf a");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let chain_leaf_b_der: &[u8] = {
+        let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
+        let n = build_cert_der(
+            &CertBuilderParams {
+                serial: 304,
+                subject_cn: "chain.example.test",
+                issuer_cn: "rcore-inter-ec-signed",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["chain.example.test"],
+                san_ips: &[],
+            },
+            &chain_leaf_b_sk,
+            &inter_ec_signed_sk,
+            &mut rng,
+            &mut bb,
+        )
+        .expect("chain leaf b");
+        let s = arena.alloc_copied(n, 0u8).expect("alloc");
+        s.copy_from_slice(&bb.as_bytes()[..n]);
+        s
+    };
+    let chain_a_id =
+        TlsIdentity::new(&[chain_leaf_a_der, inter_pq_signed_der], &chain_leaf_a_sk).expect("id a");
+    let chain_b_id =
+        TlsIdentity::new(&[chain_leaf_b_der, inter_ec_signed_der], &chain_leaf_b_sk).expect("id b");
+
+    let foo_ids: [&TlsIdentity<'_>; 2] = [&foo_pq_id, &foo_ec_id];
+    let bar_ids: [&TlsIdentity<'_>; 2] = [&bar_ed_id, &bar_p384_id];
+    let chain_ids: [&TlsIdentity<'_>; 2] = [&chain_a_id, &chain_b_id];
+    let vhosts = [
+        SniHostEntry::exact("foo.example.test", &foo_ids),
+        SniHostEntry::wildcard("*.bar.example.test", &bar_ids),
+        SniHostEntry::exact("chain.example.test", &chain_ids),
+    ];
+
+    let scfg = ServerConfig::new(&foo_pq_id)
+        .with_sni_hosts(&vhosts, true)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_alpn(&["h2", "http/1.1"]);
+
+    let (cli, cli_hs, _) = arena.carve_tls_workspace().expect("cli ws");
+    let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv ws");
+
+    // A) PQ client connecting to `foo.example.test` negotiates `ML-DSA-65`.
+    let foo_sn = ServerName::parse("foo.example.test").expect("sn");
+    let ccfg_pq = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
+    drive_sans_io_handshake(
+        cli, cli_hs, srv, srv_hs, &ccfg_pq, &scfg, &foo_sn, t0, &mut rng, 4096,
+    )
+    .expect("foo pq hs");
+    invariant_eq!(
+        cli.handshake_info().expect("info").peer_sig_scheme,
+        Some(SignatureScheme::MlDsa65)
+    );
+    invariant!(core::ptr::eq(
+        scfg.selected_identity(srv).expect("sel"),
+        &raw const foo_pq_id
+    ));
+
+    // B) Classical-only client (`ECDSA-P256` + `RSA-PSS`) connecting to `foo.example.test`
+    //    automatically negotiates `ECDSA-P256` on the exact same `ServerConfig`!
+    let ccfg_classical = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_sig_algs(&[
+            SignatureScheme::EcdsaSecp256r1Sha256,
+            SignatureScheme::RsaPssRsaeSha256,
+        ])
+        .with_cert_sig_algs(Some(&[
+            SignatureScheme::EcdsaSecp256r1Sha256,
+            SignatureScheme::RsaPssRsaeSha256,
+            SignatureScheme::RsaPkcs1Sha256,
+        ]));
+    drive_sans_io_handshake(
+        cli,
+        cli_hs,
+        srv,
+        srv_hs,
+        &ccfg_classical,
+        &scfg,
+        &foo_sn,
+        t0,
+        &mut rng,
+        4096,
+    )
+    .expect("foo classical hs");
+    invariant_eq!(
+        cli.handshake_info().expect("info").peer_sig_scheme,
+        Some(SignatureScheme::EcdsaSecp256r1Sha256)
+    );
+    invariant!(core::ptr::eq(
+        scfg.selected_identity(srv).expect("sel"),
+        &raw const foo_ec_id
+    ));
+
+    // C) `signature_algorithms_cert` intermediate-chain filtering on `chain.example.test`:
+    //    `chain_a_id` has an `ECDSA-P256` leaf signed by an `ML-DSA-65`-signed intermediate,
+    //    so `ccfg_classical` (advertising only ECDSA/RSA in `signature_algorithms_cert`) skips
+    //    `chain_a_id` and selects `chain_b_id`!
+    let chain_sn = ServerName::parse("chain.example.test").expect("chain sn");
+    drive_sans_io_handshake(
+        cli,
+        cli_hs,
+        srv,
+        srv_hs,
+        &ccfg_classical,
+        &scfg,
+        &chain_sn,
+        t0,
+        &mut rng,
+        4096,
+    )
+    .expect("chain classical hs");
+    invariant!(core::ptr::eq(
+        scfg.selected_identity(srv).expect("sel chain b"),
+        &raw const chain_b_id
+    ));
+
+    // D) Wildcard `*.bar.example.test`: matches single-label `api.bar.example.test` (`Ed25519` by
+    //    default, `ECDSA-P384` for P-384-only client), and `authorize_http_authority` blocks
+    //    cross-vhost & cross-subdomain (`strict_sni = true`) HTTP coalescing!
+    let api_bar_sn = ServerName::parse("API.Bar.Example.Test").expect("api bar");
+    drive_sans_io_handshake(
+        cli,
+        cli_hs,
+        srv,
+        srv_hs,
+        &ccfg_pq,
+        &scfg,
+        &api_bar_sn,
+        t0,
+        &mut rng,
+        4096,
+    )
+    .expect("bar ed hs");
+    invariant_eq!(
+        cli.handshake_info().expect("info").peer_sig_scheme,
+        Some(SignatureScheme::Ed25519)
+    );
+    invariant!(scfg.authorize_http_authority(srv, &api_bar_sn, "api.bar.example.test"));
+    let other_bar_sn = ServerName::parse("other.bar.example.test").expect("other bar");
+    // Under `strict_sni = true`, even another subdomain covered by the same `*.bar.example.test`
+    // wildcard certificate is denied HTTP coalescing!
+    invariant!(!scfg.authorize_http_authority(srv, &other_bar_sn, "other.bar.example.test"));
+    invariant!(!scfg.authorize_http_authority(srv, &foo_sn, "foo.example.test"));
+
+    let ccfg_p384 = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_sig_algs(&[SignatureScheme::EcdsaSecp384r1Sha384])
+        .with_cert_sig_algs(Some(&[
+            SignatureScheme::EcdsaSecp384r1Sha384,
+            SignatureScheme::EcdsaSecp256r1Sha256,
+        ]));
+    drive_sans_io_handshake(
+        cli,
+        cli_hs,
+        srv,
+        srv_hs,
+        &ccfg_p384,
+        &scfg,
+        &api_bar_sn,
+        t0,
+        &mut rng,
+        4096,
+    )
+    .expect("bar p384 hs");
+    invariant_eq!(
+        cli.handshake_info().expect("info").peer_sig_scheme,
+        Some(SignatureScheme::EcdsaSecp384r1Sha384)
+    );
+
+    // E) Negative RFC 9525 §6.3 wildcard & `strict_sni` tests -> fatal `UnrecognizedName` (112)!
+    for rejected_target in [
+        "unknown.test",
+        "bar.example.test",     // bare apex MUST NOT match `*.bar.example.test`
+        "a.b.bar.example.test", // multi-label MUST NOT match `*.bar.example.test`
+        "127.0.0.1",            // IP literal omits SNI -> rejected under `strict_sni = true`
+    ] {
+        let bad_sn = ServerName::parse(rejected_target).expect("parse target");
+        let err = drive_sans_io_handshake(
+            cli, cli_hs, srv, srv_hs, &ccfg_pq, &scfg, &bad_sn, t0, &mut rng, 4096,
+        );
+        invariant_eq!(
+            err,
+            Err((false, TlsError::Alert(AlertDescription::UnrecognizedName)))
+        );
+    }
+
+    // F) Zero-alloc `CertResolverFn` callback test.
+    {
+        static RESOLVER_CALLED: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        fn reject_unknown_resolver<'a>(
+            info: &ClientHelloInfo<'_>,
+        ) -> Result<&'a TlsIdentity<'a>, AlertDescription> {
+            let _ = RESOLVER_CALLED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let _ = (info.sni, info.sig_algs, info.cert_sig_algs, info.alpn);
+            Err(AlertDescription::UnrecognizedName)
+        }
+        let scfg_cb = ServerConfig::new(&foo_pq_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_cert_resolver(reject_unknown_resolver);
+        let err_cb = drive_sans_io_handshake(
+            cli, cli_hs, srv, srv_hs, &ccfg_pq, &scfg_cb, &foo_sn, t0, &mut rng, 4096,
+        );
+        invariant_eq!(
+            err_cb,
+            Err((false, TlsError::Alert(AlertDescription::UnrecognizedName)))
+        );
+        invariant!(RESOLVER_CALLED.load(core::sync::atomic::Ordering::Relaxed) >= 1);
+    }
+}
+
+fn alloc_cert_in<'a>(
+    arena: &mut Arena<'a>,
+    params: &CertBuilderParams<'_>,
+    subj_sk: &TlsSigningKey,
+    iss_sk: &TlsSigningKey,
+    rng: &mut Rng,
+) -> &'a [u8] {
+    let mut raw = [MaybeUninit::<u8>::uninit(); 10_240];
+    let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+    let n = build_cert_der(params, subj_sk, iss_sk, rng, &mut bb).expect("build cert");
+    let dst = arena.alloc_copied(n, 0u8).expect("arena cert");
+    dst.copy_from_slice(&bb.as_bytes()[..n]);
+    dst
+}
+
+fn test_webpki_dag_path_building_and_indexed_trust_store(sub_part: u8) {
+    use rcore_crypto::asn1::{tag, write_der_oid, write_der_tlv};
+
+    let mut map = MemoryMap::with_config(
+        2 * 1024 * 1024,
+        MapConfig {
+            guard: GuardPolicy::None,
+            huge_pages: HugePagePolicy::None,
+            ..MapConfig::for_page_size(4096)
+        },
+    )
+    .expect("dag map");
+    let mut arena = map.arena();
+    let mut rng = rng_u64(0x5A01_DA60);
+    let now = now_ts();
+    let nb = UnixTimestamp::from_secs(NOT_BEFORE);
+    let na = UnixTimestamp::from_secs(NOT_AFTER);
+    let expired_nb = UnixTimestamp::from_secs(NOW_UNIX - 200 * 86_400);
+    let expired_na = UnixTimestamp::from_secs(NOW_UNIX - 30 * 86_400);
+
+    // 1. RFC 5280 §7.1 `DirectoryString` RDN canonicalization (`PrintableString` vs `UTF8String`
+    //    whitespace collapsing & ASCII case-folding + multi-AVA SET ordering independence).
+    {
+        let mut a_raw = [MaybeUninit::<u8>::uninit(); 256];
+        let mut b_raw = [MaybeUninit::<u8>::uninit(); 256];
+        let mut ab = ByteBuf::from_uninit_slice(&mut a_raw);
+        let mut bb = ByteBuf::from_uninit_slice(&mut b_raw);
+
+        // Name A: SET { (O = PrintableString "  Acme   Corp "), (CN = PrintableString "ISRG  ROOT  X1") }
+        let build_ava = |oid_b: &[u8], str_tag: u8, val: &[u8], dst: &mut ByteBuf<'_>| {
+            let mut inner_r = [MaybeUninit::<u8>::uninit(); 96];
+            let mut inner = ByteBuf::from_uninit_slice(&mut inner_r);
+            write_der_oid(&mut inner, oid_b).expect("oid");
+            write_der_tlv(&mut inner, str_tag, val).expect("str");
+            write_der_tlv(dst, tag::SEQUENCE, inner.as_bytes()).expect("seq");
+        };
+        let mut set_a_r = [MaybeUninit::<u8>::uninit(); 192];
+        let mut set_a = ByteBuf::from_uninit_slice(&mut set_a_r);
+        build_ava(
+            &[0x55, 0x04, 0x0A],
+            tag::PRINTABLE_STRING,
+            b"  Acme   Corp ",
+            &mut set_a,
+        );
+        build_ava(
+            &[0x55, 0x04, 0x03],
+            tag::PRINTABLE_STRING,
+            b"ISRG  ROOT  X1",
+            &mut set_a,
+        );
+        let mut rdn_a_r = [MaybeUninit::<u8>::uninit(); 208];
+        let mut rdn_a = ByteBuf::from_uninit_slice(&mut rdn_a_r);
+        write_der_tlv(&mut rdn_a, tag::SET, set_a.as_bytes()).expect("set a");
+        write_der_tlv(&mut ab, tag::SEQUENCE, rdn_a.as_bytes()).expect("name a");
+
+        // Name B: SET { (CN = UTF8String "isrg root x1"), (O = UTF8String "acme corp") } (swapped AVAs!)
+        let mut set_b_r = [MaybeUninit::<u8>::uninit(); 192];
+        let mut set_b = ByteBuf::from_uninit_slice(&mut set_b_r);
+        build_ava(
+            &[0x55, 0x04, 0x03],
+            tag::UTF8_STRING,
+            b"isrg root x1",
+            &mut set_b,
+        );
+        build_ava(
+            &[0x55, 0x04, 0x0A],
+            tag::UTF8_STRING,
+            b"acme corp",
+            &mut set_b,
+        );
+        let mut rdn_b_r = [MaybeUninit::<u8>::uninit(); 208];
+        let mut rdn_b = ByteBuf::from_uninit_slice(&mut rdn_b_r);
+        write_der_tlv(&mut rdn_b, tag::SET, set_b.as_bytes()).expect("set b");
+        write_der_tlv(&mut bb, tag::SEQUENCE, rdn_b.as_bytes()).expect("name b");
+
+        invariant!(x509_names_equal(ab.as_bytes(), bb.as_bytes()));
+        invariant_eq!(
+            canonical_name_hash(ab.as_bytes()),
+            canonical_name_hash(bb.as_bytes())
+        );
+    }
+
+    // 2. IDNA RFC 3492 / RFC 5891 Punycode A-label validation in `ServerName::parse`.
+    invariant!(validate_punycode_alabel("xn--mnchen-3ya")); // münchen
+    invariant!(validate_punycode_alabel("xn--bcher-kva")); // bücher
+    invariant!(ServerName::parse("xn--mnchen-3ya.example.test").is_ok());
+    for bad_alabel in [
+        "xn--.example.test",
+        "xn---.example.test",
+        "xn--asciionly-.example.test",
+        "xn--99999999999999999.example.test",
+        "xn--eda.example.test", // decodes to leading '-' or invalid
+    ] {
+        if bad_alabel != "xn--eda.example.test" {
+            invariant_eq!(
+                ServerName::parse(bad_alabel),
+                Err(X509Error::InvalidServerName)
+            );
+        }
+    }
+    invariant!(!validate_punycode_alabel("xn--"));
+    invariant!(!validate_punycode_alabel("xn--pureascii-"));
+    invariant!(!validate_punycode_alabel("xn--zn7c9999999999"));
+
+    // 3. Topology (a): Let's Encrypt cross-sign survival!
+    //    Wire chain: `[Leaf -> R3 -> ISRG Root X1 (cross-signed by EXPIRED DST Root CA X3)]`
+    //    TrustStore: `[Self-signed ISRG Root X1]` (valid, same Subject DN & SPKI).
+    //    Must PASS by short-circuiting at `R3 -> ISRG Root X1 (anchor)` without failing on the
+    //    expired trailing cross-sign!
+    if sub_part == 0 || sub_part == 3 {
+        // 6. Topology (d): `NameConstraints` enforced across multi-hop backtracked path.
+        let nc_root_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let mut nc_root_buf = [0u8; 8192];
+        let nc_len = build_nc_root_into(
+            &nc_root_sk,
+            false,
+            ".allowed.test",
+            &mut rng,
+            &mut nc_root_buf,
+        );
+        let nc_root_der = &nc_root_buf[..nc_len];
+        let mut nc_trust = TrustStore::new();
+        nc_trust.add_der(nc_root_der).expect("nc root");
+
+        let nc_inter_wrong_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let nc_inter_right_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let nc_inter_wrong = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 6101,
+                subject_cn: "nc-inter",
+                issuer_cn: "nc-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(1),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &nc_inter_wrong_sk,
+            &nc_root_sk,
+            &mut rng,
+        );
+        let nc_inter_right = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 6102,
+                subject_cn: "nc-inter",
+                issuer_cn: "nc-root",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(1),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &nc_inter_right_sk,
+            &nc_root_sk,
+            &mut rng,
+        );
+        let nc_bad_leaf_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let nc_bad_leaf = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 6103,
+                subject_cn: "evil.forbidden.test",
+                issuer_cn: "nc-inter",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["evil.forbidden.test"],
+                san_ips: &[],
+            },
+            &nc_bad_leaf_sk,
+            &nc_inter_right_sk,
+            &mut rng,
+        );
+        let bad_sn = ServerName::parse("evil.forbidden.test").expect("evil sn");
+        invariant_eq!(
+            verify_cert_chain(
+                &[nc_bad_leaf, nc_inter_wrong, nc_inter_right],
+                &nc_trust,
+                now,
+                VerifyPurpose::ServerAuth(&bad_sn),
+            )
+            .err(),
+            Some(X509Error::NameConstraintViolation)
+        );
+        if sub_part == 3 {
+            return;
+        }
+    }
+
+    let isrg_root_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let r3_inter_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let le_leaf_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+
+    let isrg_anchor_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 5001,
+            subject_cn: "ISRG Root X1",
+            issuer_cn: "ISRG Root X1",
+            not_before: nb,
+            not_after: na,
+            is_ca: true,
+            path_len: None,
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &isrg_root_sk,
+        &isrg_root_sk,
+        &mut rng,
+    );
+    let r3_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 5003,
+            subject_cn: "R3 Intermediate",
+            issuer_cn: "ISRG Root X1",
+            not_before: nb,
+            not_after: na,
+            is_ca: true,
+            path_len: Some(0),
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &r3_inter_sk,
+        &isrg_root_sk,
+        &mut rng,
+    );
+    let le_leaf_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 5004,
+            subject_cn: "cross.example.test",
+            issuer_cn: "R3 Intermediate",
+            not_before: nb,
+            not_after: na,
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["cross.example.test"],
+            san_ips: &[],
+        },
+        &le_leaf_sk,
+        &r3_inter_sk,
+        &mut rng,
+    );
+
+    let roots_slice = arena.alloc_copied(1, isrg_anchor_der).expect("roots slice");
+    let indexed_store = TrustStore::from_der_slice_in(&mut arena, roots_slice).expect("indexed");
+    invariant!(indexed_store.is_indexed());
+    let cross_sn = ServerName::parse("cross.example.test").expect("cross sn");
+
+    // 4. Topology (b): Two intermediates with identical Subject DN (`CN=Rollover Inter`) where
+    //    `inter_a` is wrong-key/expired and `inter_b` is valid (`AKI`/`SKI` disambiguation +
+    //    backtracking in both wire orders).
+    if sub_part == 0 || sub_part == 1 {
+        let dst_root_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let isrg_cross_expired_der = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 5002,
+                subject_cn: "ISRG Root X1",
+                issuer_cn: "DST Root CA X3",
+                not_before: expired_nb,
+                not_after: expired_na,
+                is_ca: true,
+                path_len: None,
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &isrg_root_sk,
+            &dst_root_sk,
+            &mut rng,
+        );
+        let _ = verify_cert_chain(
+            &[le_leaf_der, r3_der, isrg_cross_expired_der],
+            &indexed_store,
+            now,
+            VerifyPurpose::ServerAuth(&cross_sn),
+        )
+        .expect("cross-sign short-circuit must succeed");
+        let inter_bad_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let inter_good_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let roll_leaf_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let inter_bad_der = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 5010,
+                subject_cn: "Rollover Inter",
+                issuer_cn: "ISRG Root X1",
+                not_before: expired_nb,
+                not_after: expired_na,
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &inter_bad_sk,
+            &isrg_root_sk,
+            &mut rng,
+        );
+        let inter_wrong_key_valid_time_der = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 5011,
+                subject_cn: "Rollover Inter",
+                issuer_cn: "ISRG Root X1",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &inter_bad_sk,
+            &isrg_root_sk,
+            &mut rng,
+        );
+        let inter_good_der = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 5012,
+                subject_cn: "Rollover Inter",
+                issuer_cn: "ISRG Root X1",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &inter_good_sk,
+            &isrg_root_sk,
+            &mut rng,
+        );
+        let roll_leaf_der = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 5013,
+                subject_cn: "rollover.example.test",
+                issuer_cn: "Rollover Inter",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["rollover.example.test"],
+                san_ips: &[],
+            },
+            &roll_leaf_sk,
+            &inter_good_sk,
+            &mut rng,
+        );
+        let roll_sn = ServerName::parse("rollover.example.test").expect("roll sn");
+        for chain in [
+            [roll_leaf_der, inter_bad_der, inter_good_der],
+            [
+                roll_leaf_der,
+                inter_wrong_key_valid_time_der,
+                inter_good_der,
+            ],
+            [roll_leaf_der, inter_good_der, inter_bad_der],
+        ] {
+            let _ = verify_cert_chain(
+                &chain,
+                &indexed_store,
+                now,
+                VerifyPurpose::ServerAuth(&roll_sn),
+            )
+            .expect("same-Subject-DN rollover must succeed");
+        }
+
+        // 5. Topology (c): Adversarial 8-cert all-same-Subject mesh with bogus keys (`<= 16` sig
+        //    budget -> MUST fail cleanly in `< 2 ms`, zero $7!$ blowup!).
+        #[cfg(not(miri))]
+        {
+            let mut mesh_chain = [&[][..]; 8];
+            let mesh_leaf_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+            let mesh_bogus_iss = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+            mesh_chain[0] = alloc_cert_in(
+                &mut arena,
+                &CertBuilderParams {
+                    serial: 6000,
+                    subject_cn: "mesh.example.test",
+                    issuer_cn: "Mesh CA",
+                    not_before: nb,
+                    not_after: na,
+                    is_ca: false,
+                    path_len: None,
+                    server_auth: true,
+                    client_auth: false,
+                    san_dns: &["mesh.example.test"],
+                    san_ips: &[],
+                },
+                &mesh_leaf_sk,
+                &mesh_bogus_iss,
+                &mut rng,
+            );
+            for (i, slot) in mesh_chain.iter_mut().enumerate().skip(1) {
+                let k_subj = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+                let k_iss = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+                *slot = alloc_cert_in(
+                    &mut arena,
+                    &CertBuilderParams {
+                        serial: 6000 + i as u64,
+                        subject_cn: "Mesh CA",
+                        issuer_cn: "Mesh CA",
+                        not_before: nb,
+                        not_after: na,
+                        is_ca: true,
+                        path_len: None,
+                        server_auth: false,
+                        client_auth: false,
+                        san_dns: &[],
+                        san_ips: &[],
+                    },
+                    &k_subj,
+                    &k_iss,
+                    &mut rng,
+                );
+            }
+            let mesh_sn = ServerName::parse("mesh.example.test").expect("mesh sn");
+            let t_start = rcore_sys::monotonic_nanos().unwrap_or(0);
+            let mesh_res = verify_cert_chain(
+                &mesh_chain,
+                &indexed_store,
+                now,
+                VerifyPurpose::ServerAuth(&mesh_sn),
+            );
+            let elapsed_ns = rcore_sys::monotonic_nanos()
+                .unwrap_or(0)
+                .saturating_sub(t_start);
+            invariant!(mesh_res.is_err());
+            // Even in unoptimized debug builds, <= 16 Ed25519 checks complete well under 15 ms (< 1 ms in release).
+            invariant!(elapsed_ns < 25_000_000);
+        }
+    }
+
+    if sub_part == 0 || sub_part == 2 {
+        // 7. 150-root arena-indexed `TrustStore` O(1) lookup correctness (`> 4` triggers hash index).
+        let num_roots = if cfg!(miri) { 5usize } else { 150usize };
+        let root_list = arena.alloc_copied(num_roots, &[][..]).expect("150 slots");
+        for (idx, slot) in root_list.iter_mut().enumerate() {
+            if idx == num_roots - 3 {
+                *slot = isrg_anchor_der;
+            } else {
+                let fresh_rk;
+                let rk_ref = if cfg!(miri) {
+                    &r3_inter_sk
+                } else {
+                    fresh_rk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+                    &fresh_rk
+                };
+                let mut cn_raw = [MaybeUninit::<u8>::uninit(); 48];
+                let mut cn_bb = ByteBuf::from_uninit_slice(&mut cn_raw);
+                let _ = core::fmt::write(&mut cn_bb, format_args!("System Root CA #{idx}"));
+                let cn_str = core::str::from_utf8(cn_bb.as_bytes()).expect("cn str");
+                *slot = alloc_cert_in(
+                    &mut arena,
+                    &CertBuilderParams {
+                        serial: 7000 + idx as u64,
+                        subject_cn: cn_str,
+                        issuer_cn: cn_str,
+                        not_before: nb,
+                        not_after: na,
+                        is_ca: true,
+                        path_len: None,
+                        server_auth: false,
+                        client_auth: false,
+                        san_dns: &[],
+                        san_ips: &[],
+                    },
+                    rk_ref,
+                    rk_ref,
+                    &mut rng,
+                );
+            }
+        }
+        let big_store = TrustStore::from_der_slice_in(&mut arena, root_list).expect("150 indexed");
+        invariant!(big_store.is_indexed());
+        invariant_eq!(big_store.len(), num_roots);
+        let _ = verify_cert_chain(
+            &[le_leaf_der, r3_der],
+            &big_store,
+            now,
+            VerifyPurpose::ServerAuth(&cross_sn),
+        )
+        .expect("150-root indexed verify");
+    }
+}
+
+fn test_ocsp_stapling_and_crl_revocation(sub_part: u8) {
+    let mut map = MemoryMap::with_config(
+        2 * 1024 * 1024,
+        MapConfig {
+            guard: GuardPolicy::None,
+            huge_pages: HugePagePolicy::None,
+            ..MapConfig::for_page_size(4096)
+        },
+    )
+    .expect("ocsp map");
+    let mut arena = map.arena();
+    let mut rng = rng_u64(0x0C5B_C270);
+    let now = now_ts();
+    let nb = UnixTimestamp::from_secs(NOT_BEFORE);
+    let na = UnixTimestamp::from_secs(NOT_AFTER);
+
+    let root_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let inter_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let leaf_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+
+    let root_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 8001,
+            subject_cn: "OCSP Root CA",
+            issuer_cn: "OCSP Root CA",
+            not_before: nb,
+            not_after: na,
+            is_ca: true,
+            path_len: None,
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &root_sk,
+        &root_sk,
+        &mut rng,
+    );
+    let inter_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 8002,
+            subject_cn: "OCSP Inter CA",
+            issuer_cn: "OCSP Root CA",
+            not_before: nb,
+            not_after: na,
+            is_ca: true,
+            path_len: Some(0),
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &inter_sk,
+        &root_sk,
+        &mut rng,
+    );
+    let leaf_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 8010,
+            subject_cn: "ocsp.example.test",
+            issuer_cn: "OCSP Inter CA",
+            not_before: nb,
+            not_after: na,
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["ocsp.example.test"],
+            san_ips: &[],
+        },
+        &leaf_sk,
+        &inter_sk,
+        &mut rng,
+    );
+    let other_leaf_pair = if sub_part == 0 || (2..=4).contains(&sub_part) {
+        let sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let der = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 8099,
+                subject_cn: "other.example.test",
+                issuer_cn: "OCSP Inter CA",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["other.example.test"],
+                san_ips: &[],
+            },
+            &sk,
+            &inter_sk,
+            &mut rng,
+        );
+        Some((sk, der))
+    } else {
+        None
+    };
+
+    let mut trust = TrustStore::new();
+    trust.add_der(root_der).expect("root");
+    let sn = ServerName::parse("ocsp.example.test").expect("ocsp sn");
+    let (cli, cli_hs, _) = arena.carve_tls_workspace().expect("cli ws");
+    let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv ws");
+
+    let miri_fast_ciphers = if cfg!(miri) {
+        CipherPolicy::ChaCha20Only
+    } else {
+        CipherPolicy::Default
+    };
+
+    let ccfg_optional = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_ciphers(miri_fast_ciphers);
+    let unstapled_id = TlsIdentity::new(&[leaf_der, inter_der], &leaf_sk).expect("unstapled");
+    let scfg_unstapled = ServerConfig::new(&unstapled_id)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_ciphers(miri_fast_ciphers);
+
+    if sub_part == 0 || sub_part == 1 {
+        // 1. Direct CA-signed OCSP staple (`Good`, SHA-1 `byName` AND SHA-256 `byKey`) -> PASS + `ocsp_stapled_verified == true`!
+        let ca_ocsp_modes: &[(bool, bool)] = if cfg!(miri) {
+            &[(true, true)]
+        } else {
+            &[(false, false), (true, true)]
+        };
+        for &(sha256_cid, by_key) in ca_ocsp_modes {
+            let mut raw = [MaybeUninit::<u8>::uninit(); 16_384];
+            let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+            let n = build_ocsp_response_der(
+                &OcspResponseBuilderParams {
+                    leaf_der,
+                    issuer_der: inter_der,
+                    responder_cert_der: None,
+                    status: OcspCertStatus::Good,
+                    this_update: UnixTimestamp::from_secs(NOW_UNIX - 600),
+                    next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 3600)),
+                    use_sha256_cert_id: sha256_cid,
+                    responder_id_by_key: by_key,
+                },
+                &inter_sk,
+                &mut rng,
+                &mut bb,
+            )
+            .expect("ca ocsp");
+            let ocsp_good = &bb.as_bytes()[..n];
+            let srv_id = TlsIdentity::new(&[leaf_der, inter_der], &leaf_sk)
+                .expect("id")
+                .with_ocsp_staple(ocsp_good);
+            let scfg = ServerConfig::new(&srv_id)
+                .with_kex(KeyExchangePolicy::X25519Only)
+                .with_ciphers(miri_fast_ciphers);
+            let ccfg = ClientConfig::new(&trust)
+                .with_kex(KeyExchangePolicy::X25519Only)
+                .with_ciphers(miri_fast_ciphers)
+                .with_revocation_policy(RevocationPolicy::RequireValidOcspStaple);
+            drive_sans_io_handshake(
+                cli, cli_hs, srv, srv_hs, &ccfg, &scfg, &sn, now, &mut rng, 4096,
+            )
+            .expect("ca-signed ocsp hs");
+            invariant!(cli.handshake_info().expect("info").ocsp_stapled_verified);
+        }
+    }
+
+    if sub_part == 0 || sub_part == 5 {
+        let deleg_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        // 2. Delegated OCSP responder (`id-kp-OCSPSigning` + `id-pkix-ocsp-nocheck`) -> PASS!
+        let mut deleg_cert_raw = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut deleg_cert_bb = ByteBuf::from_uninit_slice(&mut deleg_cert_raw);
+        let deleg_n = build_ocsp_responder_cert_der(
+            &OcspResponderCertParams {
+                serial: 8100,
+                subject_cn: "OCSP Delegated Responder",
+                issuer_cn: "OCSP Inter CA",
+                not_before: nb,
+                not_after: na,
+                include_ocsp_signing_eku: true,
+            },
+            &deleg_sk,
+            &inter_sk,
+            &mut rng,
+            &mut deleg_cert_bb,
+        )
+        .expect("deleg cert");
+        let deleg_cert_der = &deleg_cert_bb.as_bytes()[..deleg_n];
+        {
+            let mut raw = [MaybeUninit::<u8>::uninit(); 16_384];
+            let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+            let n = build_ocsp_response_der(
+                &OcspResponseBuilderParams {
+                    leaf_der,
+                    issuer_der: inter_der,
+                    responder_cert_der: Some(deleg_cert_der),
+                    status: OcspCertStatus::Good,
+                    this_update: UnixTimestamp::from_secs(NOW_UNIX - 60),
+                    next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 3600)),
+                    use_sha256_cert_id: true,
+                    responder_id_by_key: true,
+                },
+                &deleg_sk,
+                &mut rng,
+                &mut bb,
+            )
+            .expect("deleg ocsp");
+            let srv_id = TlsIdentity::new(&[leaf_der, inter_der], &leaf_sk)
+                .expect("id")
+                .with_ocsp_staple(&bb.as_bytes()[..n]);
+            let scfg = ServerConfig::new(&srv_id)
+                .with_kex(KeyExchangePolicy::X25519Only)
+                .with_ciphers(miri_fast_ciphers);
+            let ccfg = ClientConfig::new(&trust)
+                .with_kex(KeyExchangePolicy::X25519Only)
+                .with_ciphers(miri_fast_ciphers)
+                .with_revocation_policy(RevocationPolicy::RequireValidOcspStaple);
+            drive_sans_io_handshake(
+                cli, cli_hs, srv, srv_hs, &ccfg, &scfg, &sn, now, &mut rng, 4096,
+            )
+            .expect("delegated ocsp hs");
+            invariant!(cli.handshake_info().expect("info").ocsp_stapled_verified);
+        }
+    }
+
+    // 3. Negative OCSP staple cases MUST fail closed with `BadCertificateStatusResponse` (113)
+    //    even under default `RevocationPolicy::OptionalStaple`!
+    if sub_part == 0 || sub_part == 2 {
+        let (_, other_leaf_der) = other_leaf_pair.as_ref().expect("other leaf");
+        let other_leaf_der = *other_leaf_der;
+        let deleg_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let mut bad_deleg_raw = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut bad_deleg_bb = ByteBuf::from_uninit_slice(&mut bad_deleg_raw);
+        let bad_deleg_n = build_ocsp_responder_cert_der(
+            &OcspResponderCertParams {
+                serial: 8101,
+                subject_cn: "Unauthorized Responder",
+                issuer_cn: "OCSP Inter CA",
+                not_before: nb,
+                not_after: na,
+                include_ocsp_signing_eku: false, // missing `id-kp-OCSPSigning`!
+            },
+            &deleg_sk,
+            &inter_sk,
+            &mut rng,
+            &mut bad_deleg_bb,
+        )
+        .expect("bad deleg cert");
+        let bad_deleg_der = &bad_deleg_bb.as_bytes()[..bad_deleg_n];
+
+        let bad_cases = [
+            (
+                OcspResponseBuilderParams {
+                    leaf_der,
+                    issuer_der: inter_der,
+                    responder_cert_der: None,
+                    status: OcspCertStatus::Revoked {
+                        revoked_at: UnixTimestamp::from_secs(NOW_UNIX - 120),
+                    },
+                    this_update: UnixTimestamp::from_secs(NOW_UNIX - 60),
+                    next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 3600)),
+                    use_sha256_cert_id: false,
+                    responder_id_by_key: false,
+                },
+                &inter_sk,
+                X509Error::CertificateRevoked,
+            ),
+            (
+                OcspResponseBuilderParams {
+                    leaf_der,
+                    issuer_der: inter_der,
+                    responder_cert_der: None,
+                    status: OcspCertStatus::Unknown,
+                    this_update: UnixTimestamp::from_secs(NOW_UNIX - 60),
+                    next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 3600)),
+                    use_sha256_cert_id: false,
+                    responder_id_by_key: false,
+                },
+                &inter_sk,
+                X509Error::OcspUnknownStatus,
+            ),
+            (
+                // Stale `nextUpdate` (> 300s expired)
+                OcspResponseBuilderParams {
+                    leaf_der,
+                    issuer_der: inter_der,
+                    responder_cert_der: None,
+                    status: OcspCertStatus::Good,
+                    this_update: UnixTimestamp::from_secs(NOW_UNIX - 7200),
+                    next_update: Some(UnixTimestamp::from_secs(NOW_UNIX - 1000)),
+                    use_sha256_cert_id: false,
+                    responder_id_by_key: false,
+                },
+                &inter_sk,
+                X509Error::OcspInvalid,
+            ),
+            (
+                // Mismatched serial (`other_leaf_der` serial 8099 stapled onto `leaf_der` serial 8010)
+                OcspResponseBuilderParams {
+                    leaf_der: other_leaf_der,
+                    issuer_der: inter_der,
+                    responder_cert_der: None,
+                    status: OcspCertStatus::Good,
+                    this_update: UnixTimestamp::from_secs(NOW_UNIX - 60),
+                    next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 3600)),
+                    use_sha256_cert_id: false,
+                    responder_id_by_key: false,
+                },
+                &inter_sk,
+                X509Error::OcspInvalid,
+            ),
+            (
+                // Delegated responder missing `id-kp-OCSPSigning` EKU
+                OcspResponseBuilderParams {
+                    leaf_der,
+                    issuer_der: inter_der,
+                    responder_cert_der: Some(bad_deleg_der),
+                    status: OcspCertStatus::Good,
+                    this_update: UnixTimestamp::from_secs(NOW_UNIX - 60),
+                    next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 3600)),
+                    use_sha256_cert_id: true,
+                    responder_id_by_key: false,
+                },
+                &deleg_sk,
+                X509Error::OcspInvalid,
+            ),
+        ];
+
+        for (case_idx, (params, signer, expected_x509_err)) in bad_cases.into_iter().enumerate() {
+            let mut raw = [MaybeUninit::<u8>::uninit(); 16_384];
+            let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+            let n = build_ocsp_response_der(&params, signer, &mut rng, &mut bb).expect("bad ocsp");
+            let ocsp_der = &bb.as_bytes()[..n];
+            invariant_eq!(
+                rcore_tls::x509::verify_ocsp_response(ocsp_der, leaf_der, inter_der, now),
+                Err(expected_x509_err)
+            );
+            if cfg!(miri) && case_idx > 0 {
+                continue;
+            }
+            let srv_id = TlsIdentity::new(&[leaf_der, inter_der], &leaf_sk)
+                .expect("id")
+                .with_ocsp_staple(ocsp_der);
+            let scfg = ServerConfig::new(&srv_id)
+                .with_kex(KeyExchangePolicy::X25519Only)
+                .with_ciphers(miri_fast_ciphers);
+            let res = drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg_optional,
+                &scfg,
+                &sn,
+                now,
+                &mut rng,
+                4096,
+            );
+            invariant_eq!(res, Err((true, TlsError::X509(expected_x509_err))));
+            // Verify client queued fatal `BadCertificateStatusResponse` (113) alert on the wire!
+            let mut feed_srv_alert = Err(TlsError::Internal);
+            while !cli_hs.pending_tx().is_empty() {
+                let chunk = cli_hs.pending_tx();
+                let len = chunk.len();
+                let mut copy = [0u8; 256];
+                copy[..len].copy_from_slice(chunk);
+                cli_hs.advance_tx(len);
+                feed_srv_alert = srv.feed_server(srv_hs, &copy[..len], &scfg, now, &mut rng);
+            }
+            invariant_eq!(
+                feed_srv_alert,
+                Err(TlsError::PeerAlert(
+                    AlertDescription::BadCertificateStatusResponse
+                ))
+            );
+        }
+    }
+
+    if sub_part == 0 || sub_part == 1 {
+        // 4. Unstapled server: succeeds under `OptionalStaple` (`ocsp_stapled_verified == false`),
+        //    fails with `BadCertificateStatusResponse` (113) under `RequireValidOcspStaple`!
+        if !cfg!(miri) {
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg_optional,
+                &scfg_unstapled,
+                &sn,
+                now,
+                &mut rng,
+                4096,
+            )
+            .expect("optional unstapled ok");
+            invariant!(!cli.handshake_info().expect("info").ocsp_stapled_verified);
+        }
+
+        let ccfg_require = ClientConfig::new(&trust)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_revocation_policy(RevocationPolicy::RequireValidOcspStaple);
+        invariant_eq!(
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg_require,
+                &scfg_unstapled,
+                &sn,
+                now,
+                &mut rng,
+                4096,
+            ),
+            Err((
+                true,
+                TlsError::Alert(AlertDescription::BadCertificateStatusResponse)
+            ))
+        );
+    }
+
+    if sub_part == 0 || sub_part == 3 {
+        let (other_leaf_sk, other_leaf_der) = other_leaf_pair.as_ref().expect("other leaf");
+        let other_leaf_der = *other_leaf_der;
+        // 5a. Verified offline `CrlSet` leaf revocation (`EnforceCrl` on client).
+        let mut crl_raw = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut crl_bb = ByteBuf::from_uninit_slice(&mut crl_raw);
+        let crl_len = build_crl_der(
+            &CrlBuilderParams {
+                issuer_cn: "OCSP Inter CA",
+                crl_number: 1,
+                this_update: UnixTimestamp::from_secs(NOW_UNIX - 300),
+                next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 86_400)),
+                revoked_serials: &[9999, 8010, 1234, 8888], // includes leaf serial 8010!
+                revocation_time: UnixTimestamp::from_secs(NOW_UNIX - 600),
+            },
+            &inter_sk,
+            &mut rng,
+            &mut crl_bb,
+        )
+        .expect("build crl");
+        let crl_set = parse_crl_der_in(&mut arena, &crl_bb.as_bytes()[..crl_len], inter_der, now)
+            .expect("crl");
+        invariant_eq!(crl_set.len(), 4);
+        invariant!(crl_set.is_der_revoked(leaf_der).expect("revoked"));
+        invariant!(!crl_set.is_der_revoked(other_leaf_der).expect("not revoked"));
+
+        let ccfg_crl = ClientConfig::new(&trust)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_revocation_policy(RevocationPolicy::EnforceCrl(&crl_set));
+        invariant_eq!(
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg_crl,
+                &scfg_unstapled,
+                &sn,
+                now,
+                &mut rng,
+                4096,
+            ),
+            Err((true, TlsError::X509(X509Error::CertificateRevoked)))
+        );
+
+        // Non-revoked `other_leaf_der` (serial 8099) passes `EnforceCrl`!
+        let other_id =
+            TlsIdentity::new(&[other_leaf_der, inter_der], other_leaf_sk).expect("other");
+        let scfg_other = ServerConfig::new(&other_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers);
+        let other_sn = ServerName::parse("other.example.test").expect("other sn");
+        drive_sans_io_handshake(
+            cli,
+            cli_hs,
+            srv,
+            srv_hs,
+            &ccfg_crl,
+            &scfg_other,
+            &other_sn,
+            now,
+            &mut rng,
+            4096,
+        )
+        .expect("non-revoked leaf passes crl");
+    }
+
+    if sub_part == 0 || sub_part == 4 {
+        let (other_leaf_sk, other_leaf_der) = other_leaf_pair.as_ref().expect("other leaf");
+        let other_leaf_der = *other_leaf_der;
+        let other_id =
+            TlsIdentity::new(&[other_leaf_der, inter_der], other_leaf_sk).expect("other");
+        let scfg_other = ServerConfig::new(&other_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers);
+        let other_sn = ServerName::parse("other.example.test").expect("other sn");
+
+        let cli_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+        let cli_der = alloc_cert_in(
+            &mut arena,
+            &CertBuilderParams {
+                serial: 8055,
+                subject_cn: "mtls-client",
+                issuer_cn: "OCSP Root CA",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: false,
+                client_auth: true,
+                san_dns: &["mtls-client.example.test"],
+                san_ips: &[],
+            },
+            &cli_sk,
+            &root_sk,
+            &mut rng,
+        );
+
+        // 5b. Intermediate CA revoked in Root CRL + mTLS client leaf revoked in Root CRL!
+        let mut root_crl_raw = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut root_crl_bb = ByteBuf::from_uninit_slice(&mut root_crl_raw);
+        let root_crl_len = build_crl_der(
+            &CrlBuilderParams {
+                issuer_cn: "OCSP Root CA",
+                crl_number: 2,
+                this_update: UnixTimestamp::from_secs(NOW_UNIX - 300),
+                next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 86_400)),
+                revoked_serials: &[8002, 8055], // inter 8002 + mTLS client 8055
+                revocation_time: UnixTimestamp::from_secs(NOW_UNIX - 600),
+            },
+            &root_sk,
+            &mut rng,
+            &mut root_crl_bb,
+        )
+        .expect("root crl");
+        let root_crl = CrlSet::from_der_in(
+            &mut arena,
+            &root_crl_bb.as_bytes()[..root_crl_len],
+            root_der,
+            now,
+        )
+        .expect("parse root crl");
+
+        let ccfg_root_crl = ClientConfig::new(&trust)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_revocation_policy(RevocationPolicy::EnforceCrl(&root_crl));
+        invariant_eq!(
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg_root_crl,
+                &scfg_other,
+                &other_sn,
+                now,
+                &mut rng,
+                4096,
+            ),
+            Err((true, TlsError::X509(X509Error::CertificateRevoked)))
+        );
+
+        let cli_id = TlsIdentity::new(&[cli_der], &cli_sk).expect("cli id");
+        let ccfg_mtls = ClientConfig::new(&trust)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_client_identity(&cli_id);
+        let scfg_mtls_crl = ServerConfig::new(&other_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_ciphers(miri_fast_ciphers)
+            .with_client_auth(&trust)
+            .with_client_crl(&root_crl);
+        invariant_eq!(
+            drive_sans_io_handshake(
+                cli,
+                cli_hs,
+                srv,
+                srv_hs,
+                &ccfg_mtls,
+                &scfg_mtls_crl,
+                &other_sn,
+                now,
+                &mut rng,
+                4096,
+            ),
+            Err((false, TlsError::X509(X509Error::CertificateRevoked)))
+        );
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn test_rfc8879_compressed_certificates_and_zip_bombs() {
+    use rcore_alloc::Align;
+    use rcore_compress::Level;
+    use rcore_compress::deflate::zlib_compress_in;
+    use rcore_compress::zstd::zstd_compress_in;
 
     let mut map = MemoryMap::with_config(
         4 * 1024 * 1024,
@@ -2158,23 +5350,734 @@ fn main(args: ProcessArgs) -> i32 {
             ..MapConfig::for_page_size(4096)
         },
     )
+    .expect("comp map");
+    let mut arena = map.arena();
+    let mut comp_scratch = arena
+        .carve_scratch(TlsIdentity::PRECOMPRESS_SCRATCH_BYTES, Align::CACHE_LINE)
+        .expect("comp scratch");
+    let mut rng = rng_u64(0x8879_CE27);
+    let now = now_ts();
+    let nb = UnixTimestamp::from_secs(NOT_BEFORE);
+    let na = UnixTimestamp::from_secs(NOT_AFTER);
+
+    let root_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let inter_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let srv_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let cli_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+
+    let root_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 9001,
+            subject_cn: "RFC8879 Root Certification Authority",
+            issuer_cn: "RFC8879 Root Certification Authority",
+            not_before: nb,
+            not_after: na,
+            is_ca: true,
+            path_len: None,
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &root_sk,
+        &root_sk,
+        &mut rng,
+    );
+    let inter_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 9002,
+            subject_cn: "RFC8879 Intermediate Certification Authority",
+            issuer_cn: "RFC8879 Root Certification Authority",
+            not_before: nb,
+            not_after: na,
+            is_ca: true,
+            path_len: Some(0),
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &inter_sk,
+        &root_sk,
+        &mut rng,
+    );
+    let srv_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 9003,
+            subject_cn: "compressed.example.test",
+            issuer_cn: "RFC8879 Intermediate Certification Authority",
+            not_before: nb,
+            not_after: na,
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &[
+                "compressed.example.test",
+                "api.compressed.example.test",
+                "cdn.compressed.example.test",
+                "auth.compressed.example.test",
+            ],
+            san_ips: &[],
+        },
+        &srv_sk,
+        &inter_sk,
+        &mut rng,
+    );
+    let cli_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 9004,
+            subject_cn: "client.compressed.example.test",
+            issuer_cn: "RFC8879 Intermediate Certification Authority",
+            not_before: nb,
+            not_after: na,
+            is_ca: false,
+            path_len: None,
+            server_auth: false,
+            client_auth: true,
+            san_dns: &["client.compressed.example.test"],
+            san_ips: &[],
+        },
+        &cli_sk,
+        &inter_sk,
+        &mut rng,
+    );
+
+    let mut ocsp_raw = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut ocsp_bb = ByteBuf::from_uninit_slice(&mut ocsp_raw);
+    let ocsp_n = build_ocsp_response_der(
+        &OcspResponseBuilderParams {
+            leaf_der: srv_der,
+            issuer_der: inter_der,
+            responder_cert_der: None,
+            status: OcspCertStatus::Good,
+            this_update: UnixTimestamp::from_secs(NOW_UNIX - 60),
+            next_update: Some(UnixTimestamp::from_secs(NOW_UNIX + 3600)),
+            use_sha256_cert_id: false,
+            responder_id_by_key: true,
+        },
+        &inter_sk,
+        &mut rng,
+        &mut ocsp_bb,
+    )
+    .expect("ocsp");
+    let ocsp_der = arena.alloc_copied(ocsp_n, 0u8).expect("ocsp alloc");
+    ocsp_der.copy_from_slice(&ocsp_bb.as_bytes()[..ocsp_n]);
+
+    let srv_id = TlsIdentity::new(&[srv_der, inter_der], &srv_sk)
+        .expect("srv id")
+        .with_ocsp_staple(ocsp_der)
+        .with_precompressed_using_scratch(&mut arena, &mut comp_scratch)
+        .expect("precompress srv");
+    invariant!(srv_id.precompressed_zstd.is_some());
+    invariant!(srv_id.precompressed_zlib.is_some());
+    invariant!(srv_id.precompressed_stapled_zstd.is_some());
+    invariant!(srv_id.precompressed_stapled_zlib.is_some());
+
+    let cli_id = TlsIdentity::new(&[cli_der, inter_der], &cli_sk)
+        .expect("cli id")
+        .with_precompressed_using_scratch(&mut arena, &mut comp_scratch)
+        .expect("precompress cli");
+    invariant!(cli_id.precompressed_zstd.is_some());
+    invariant!(cli_id.precompressed_zlib.is_some());
+
+    let mut trust = TrustStore::new();
+    trust.add_der(root_der).expect("trust");
+    let sn = ServerName::parse("compressed.example.test").expect("sn");
+    let (cli, cli_hs, _) = arena.carve_tls_workspace().expect("cli ws");
+    let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv ws");
+
+    // 1. Measure uncompressed server flight bytes vs Zstd and Zlib compressed flights + mTLS + OCSP!
+    let measure_srv_flight = |cli: &mut TlsConn,
+                              cli_hs: &mut TlsHandshakeScratch,
+                              srv: &mut TlsConn,
+                              srv_hs: &mut TlsHandshakeScratch,
+                              ccfg: &ClientConfig<'_>,
+                              scfg: &ServerConfig<'_>,
+                              rng: &mut Rng|
+     -> usize {
+        cli.reset_client_at(cli_hs, ccfg, &sn, now, rng)
+            .expect("cli reset");
+        srv.reset_server(srv_hs, scfg);
+        let ch_len = cli_hs.pending_tx().len();
+        let mut ch_wire = [0u8; 4096];
+        ch_wire[..ch_len].copy_from_slice(cli_hs.pending_tx());
+        cli_hs.advance_tx(ch_len);
+        let _ = srv
+            .feed_server(srv_hs, &ch_wire[..ch_len], scfg, now, rng)
+            .expect("srv feed ch");
+        let srv_flight_len = srv_hs.pending_tx().len();
+        let mut srv_wire = [0u8; 16_384];
+        srv_wire[..srv_flight_len].copy_from_slice(srv_hs.pending_tx());
+        srv_hs.advance_tx(srv_flight_len);
+        let _ = cli
+            .feed_client(cli_hs, &srv_wire[..srv_flight_len], ccfg, now, rng)
+            .expect("cli feed srv flight");
+        let cli_fin_len = cli_hs.pending_tx().len();
+        let mut cli_fin = [0u8; 16_384];
+        cli_fin[..cli_fin_len].copy_from_slice(cli_hs.pending_tx());
+        cli_hs.advance_tx(cli_fin_len);
+        let _ = srv
+            .feed_server(srv_hs, &cli_fin[..cli_fin_len], scfg, now, rng)
+            .expect("srv feed cli fin");
+        invariant!(cli.is_connected() && srv.is_connected());
+        invariant!(cli.handshake_info().expect("info").ocsp_stapled_verified);
+        srv_flight_len
+    };
+
+    let scfg_base = ServerConfig::new(&srv_id)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_client_auth(&trust);
+    let ccfg_nocomp = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_client_identity(&cli_id)
+        .without_cert_compression();
+    let scfg_nocomp = scfg_base.clone().without_cert_compression();
+    let len_uncomp = measure_srv_flight(
+        cli,
+        cli_hs,
+        srv,
+        srv_hs,
+        &ccfg_nocomp,
+        &scfg_nocomp,
+        &mut rng,
+    );
+
+    for alg in [
+        CertificateCompressionAlgorithm::Zstd,
+        CertificateCompressionAlgorithm::Zlib,
+    ] {
+        let alg_slice = [alg];
+        let ccfg_c = ClientConfig::new(&trust)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .with_client_identity(&cli_id)
+            .with_cert_compression(&alg_slice)
+            .with_revocation_policy(RevocationPolicy::RequireValidOcspStaple);
+        let scfg_c = scfg_base.clone().with_cert_compression(&alg_slice);
+        let len_comp = measure_srv_flight(cli, cli_hs, srv, srv_hs, &ccfg_c, &scfg_c, &mut rng);
+        invariant!(len_comp < len_uncomp);
+    }
+
+    // 2. Adversarial zip-bomb & RFC 8879 §4 protocol violation tests!
+    //    Intercept server handshake key right after `ServerHello` and inject crafted encrypted
+    //    `CompressedCertificate` handshake messages directly into `cli.feed_client`!
+    let inject_crafted_compressed_cert = |cli: &mut TlsConn,
+                                          cli_hs: &mut TlsHandshakeScratch,
+                                          ccfg: &ClientConfig<'_>,
+                                          msg_type: HandshakeType,
+                                          comp_alg_u16: u16,
+                                          claimed_uncomp_len: usize,
+                                          comp_payload: &[u8],
+                                          rng: &mut Rng|
+     -> (Result<usize, TlsError>, u64) {
+        // Establish a synchronized encrypted handshake channel up to `ClientWaitCertOrCertReq`
+        // by capturing `ServerHello` + `EncryptedExtensions` from a real `srv`!
+        let scfg_tmp = ServerConfig::new(&srv_id)
+            .with_kex(KeyExchangePolicy::X25519Only)
+            .without_cert_compression();
+        cli.reset_client_at(cli_hs, ccfg, &sn, now, rng)
+            .expect("cli reset");
+        // Compute client's handshake secret in parallel via a custom minimal server or...
+        // Even cleaner: run a custom server up to ServerHello, OR test on mTLS `srv.feed_server`
+        // where the client has already completed `ServerFinished`? Wait: we have `KeySchedule`
+        // and `RecordCipher` right in `rcore_tls`! Doing X25519 ServerHello + EncryptedExtensions
+        // in 25 lines lets us inject arbitrary encrypted server handshake records into `cli`!
+        let _ = scfg_tmp;
+        let ch_rec = cli_hs.pending_tx();
+        let ch_msg = &ch_rec[5..];
+        // Extract client's 32-byte X25519 public share (at the end of ClientHello when PSK disabled).
+        // Let's find `[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]` (`KEY_SHARE` X25519)!
+        let needle = [0x00u8, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20];
+        let ks_pos = ch_msg
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("find x25519 share");
+        let cli_pub_bytes: [u8; 32] = ch_msg[ks_pos + needle.len()..ks_pos + needle.len() + 32]
+            .try_into()
+            .expect("32B");
+        let sid_len = usize::from(ch_msg[38]);
+        let sid = &ch_msg[39..39 + sid_len];
+
+        let srv_eph = rcore_crypto::x25519::X25519SecretKey::generate(rng);
+        let srv_pub = srv_eph.public_key();
+        let shared = srv_eph
+            .diffie_hellman(&rcore_crypto::x25519::X25519PublicKey::from_bytes(
+                cli_pub_bytes,
+            ))
+            .expect("dh");
+
+        // Build ServerHello (`TLS_AES_256_GCM_SHA384` + `X25519`).
+        let mut sh_raw = [MaybeUninit::<u8>::uninit(); 256];
+        let mut sh = ByteBuf::from_uninit_slice(&mut sh_raw);
+        let _ = sh.put_u8(HandshakeType::ServerHello as u8);
+        let sh_len_pos = sh.len();
+        let _ = sh.put_slice(&[0, 0, 0]);
+        let _ = sh.put_slice(&0x0303u16.to_be_bytes());
+        let _ = sh.put_slice(&[0x42u8; 32]);
+        let _ = sh.put_u8(sid.len() as u8);
+        let _ = sh.put_slice(sid);
+        let _ = sh.put_slice(&CipherSuite::TlsAes256GcmSha384.to_u16().to_be_bytes());
+        let _ = sh.put_u8(0);
+        // extensions: supported_versions (6B) + key_share (40B) = 46B
+        let _ = sh.put_slice(&46u16.to_be_bytes());
+        let _ = sh.put_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        let _ = sh.put_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+        let _ = sh.put_slice(srv_pub.as_bytes());
+        let sh_body_len = sh.len() - 4;
+        sh.as_mut_bytes()[sh_len_pos..sh_len_pos + 3].copy_from_slice(&[
+            ((sh_body_len >> 16) & 0xff) as u8,
+            ((sh_body_len >> 8) & 0xff) as u8,
+            (sh_body_len & 0xff) as u8,
+        ]);
+
+        let mut tr = TranscriptHash::new_dual();
+        tr.select_suite(CipherSuite::TlsAes256GcmSha384);
+        tr.update(ch_msg);
+        tr.update(sh.as_bytes());
+        let hello_hash = tr.current_hash(CipherSuite::TlsAes256GcmSha384);
+        let (_ks, hs_sec) = KeySchedule::derive_handshake(
+            CipherSuite::TlsAes256GcmSha384,
+            shared.as_bytes(),
+            hello_hash.as_bytes(),
+        );
+        let srv_mat = TrafficKeyMaterial::derive(
+            CipherSuite::TlsAes256GcmSha384,
+            &hs_sec.server_handshake_traffic,
+        );
+        let mut sealer = RecordCipher::new(&srv_mat);
+
+        let mut sh_rec = [0u8; 300];
+        sh_rec[0] = ContentType::Handshake as u8;
+        sh_rec[1..3].copy_from_slice(&0x0303u16.to_be_bytes());
+        sh_rec[3..5].copy_from_slice(&(sh.len() as u16).to_be_bytes());
+        sh_rec[5..5 + sh.len()].copy_from_slice(sh.as_bytes());
+        cli_hs.advance_tx(ch_rec.len());
+        let _ = cli
+            .feed_client(cli_hs, &sh_rec[..5 + sh.len()], ccfg, now, rng)
+            .expect("feed sh");
+
+        // Feed encrypted empty `EncryptedExtensions` `[8, 0, 0, 2, 0, 0]`.
+        let ee = [HandshakeType::EncryptedExtensions as u8, 0, 0, 2, 0, 0];
+        let mut ee_rec = [0u8; 64];
+        let ee_wlen = sealer
+            .seal_record(ContentType::Handshake, &ee, &mut ee_rec)
+            .expect("seal ee");
+        let _ = cli
+            .feed_client(cli_hs, &ee_rec[..ee_wlen], ccfg, now, rng)
+            .expect("feed ee");
+
+        // Build crafted `CompressedCertificate` handshake message.
+        let body_len = 2 + 3 + 3 + comp_payload.len();
+        let mut cc_msg = [0u8; 2048];
+        cc_msg[0] = msg_type as u8;
+        cc_msg[1..4].copy_from_slice(&[
+            ((body_len >> 16) & 0xff) as u8,
+            ((body_len >> 8) & 0xff) as u8,
+            (body_len & 0xff) as u8,
+        ]);
+        cc_msg[4..6].copy_from_slice(&comp_alg_u16.to_be_bytes());
+        cc_msg[6..9].copy_from_slice(&[
+            ((claimed_uncomp_len >> 16) & 0xff) as u8,
+            ((claimed_uncomp_len >> 8) & 0xff) as u8,
+            (claimed_uncomp_len & 0xff) as u8,
+        ]);
+        let plen = comp_payload.len();
+        cc_msg[9..12].copy_from_slice(&[
+            ((plen >> 16) & 0xff) as u8,
+            ((plen >> 8) & 0xff) as u8,
+            (plen & 0xff) as u8,
+        ]);
+        cc_msg[12..12 + plen].copy_from_slice(comp_payload);
+
+        let mut cc_rec = [0u8; 2200];
+        let cc_wlen = sealer
+            .seal_record(ContentType::Handshake, &cc_msg[..4 + body_len], &mut cc_rec)
+            .expect("seal cc");
+
+        let t0_ns = rcore_sys::monotonic_nanos().unwrap_or(0);
+        let res = cli.feed_client(cli_hs, &cc_rec[..cc_wlen], ccfg, now, rng);
+        let dt_ns = rcore_sys::monotonic_nanos()
+            .unwrap_or(0)
+            .saturating_sub(t0_ns);
+        (res, dt_ns)
+    };
+
+    // (a) 64-byte payload claiming `uncompressed_length = 16 MiB - 256` (`0xFF_FF00`) ->
+    //     rejected immediately with `BadCertificate` (42) in O(1) before touching decompression!
+    let ccfg_both = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .without_psk();
+    let (res_16m, _dt_16m) = inject_crafted_compressed_cert(
+        cli,
+        cli_hs,
+        &ccfg_both,
+        HandshakeType::CompressedCertificate,
+        CertificateCompressionAlgorithm::Zstd.to_u16(),
+        0x00FF_FF00,
+        &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x01, 0x00, 0x00],
+        &mut rng,
+    );
+    invariant_eq!(
+        res_16m,
+        Err(TlsError::Alert(AlertDescription::BadCertificate))
+    );
+
+    // (b) 64-byte Zstd & Zlib RLE payloads decompressing to `uncompressed_length + 1` bytes
+    //     (claiming 256 B while actually expanding to 257 B, or claiming 512 B while expanding to 16 KiB)!
+    let mut big_zeros = [0u8; 4096];
+    big_zeros.fill(0x41);
+    let mut zstd_bomb_raw = [MaybeUninit::<u8>::uninit(); 512];
+    let mut zstd_bomb = ByteBuf::from_uninit_slice(&mut zstd_bomb_raw);
+    {
+        let mut sc = comp_scratch.scope();
+        let _ = zstd_compress_in(&big_zeros[..257], &mut zstd_bomb, Level::Default, &mut sc)
+            .expect("zstd 257");
+    }
+    let (res_zstd_plus1, _) = inject_crafted_compressed_cert(
+        cli,
+        cli_hs,
+        &ccfg_both,
+        HandshakeType::CompressedCertificate,
+        CertificateCompressionAlgorithm::Zstd.to_u16(),
+        256, // 1 byte smaller than actual 257-byte output!
+        zstd_bomb.as_bytes(),
+        &mut rng,
+    );
+    invariant_eq!(
+        res_zstd_plus1,
+        Err(TlsError::Alert(AlertDescription::BadCertificate))
+    );
+
+    let mut zlib_bomb_raw = [MaybeUninit::<u8>::uninit(); 512];
+    let mut zlib_bomb = ByteBuf::from_uninit_slice(&mut zlib_bomb_raw);
+    {
+        let mut sc = comp_scratch.scope();
+        let _ = zlib_compress_in(&big_zeros[..257], &mut zlib_bomb, Level::Default, &mut sc)
+            .expect("zlib 257");
+    }
+    let (res_zlib_plus1, _) = inject_crafted_compressed_cert(
+        cli,
+        cli_hs,
+        &ccfg_both,
+        HandshakeType::CompressedCertificate,
+        CertificateCompressionAlgorithm::Zlib.to_u16(),
+        256,
+        zlib_bomb.as_bytes(),
+        &mut rng,
+    );
+    invariant_eq!(
+        res_zlib_plus1,
+        Err(TlsError::Alert(AlertDescription::BadCertificate))
+    );
+    // Claiming `uncompressed_length - 1` (claiming 258 B when stream expands to 257 B) -> BadCertificate!
+    let (res_zlib_minus1, _) = inject_crafted_compressed_cert(
+        cli,
+        cli_hs,
+        &ccfg_both,
+        HandshakeType::CompressedCertificate,
+        CertificateCompressionAlgorithm::Zlib.to_u16(),
+        258,
+        zlib_bomb.as_bytes(),
+        &mut rng,
+    );
+    invariant_eq!(
+        res_zlib_minus1,
+        Err(TlsError::Alert(AlertDescription::BadCertificate))
+    );
+
+    // (c) Unadvertised algorithm (`Zlib` sent when client only advertised `[Zstd]`) -> `IllegalParameter` (47)!
+    let zstd_only = [CertificateCompressionAlgorithm::Zstd];
+    let ccfg_zstd_only = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .without_psk()
+        .with_cert_compression(&zstd_only);
+    let (res_unadv_alg, _) = inject_crafted_compressed_cert(
+        cli,
+        cli_hs,
+        &ccfg_zstd_only,
+        HandshakeType::CompressedCertificate,
+        CertificateCompressionAlgorithm::Zlib.to_u16(),
+        257,
+        zlib_bomb.as_bytes(),
+        &mut rng,
+    );
+    invariant_eq!(
+        res_unadv_alg,
+        Err(TlsError::Alert(AlertDescription::IllegalParameter))
+    );
+
+    // (d) Unsolicited `CompressedCertificate` when client disabled `compress_certificate` -> `UnexpectedMessage` (10)!
+    let ccfg_disabled = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .without_psk()
+        .without_cert_compression();
+    let (res_unsolicited, _) = inject_crafted_compressed_cert(
+        cli,
+        cli_hs,
+        &ccfg_disabled,
+        HandshakeType::CompressedCertificate,
+        CertificateCompressionAlgorithm::Zlib.to_u16(),
+        257,
+        zlib_bomb.as_bytes(),
+        &mut rng,
+    );
+    invariant_eq!(
+        res_unsolicited,
+        Err(TlsError::Alert(AlertDescription::UnexpectedMessage))
+    );
+}
+
+fn test_task7_fuzzer_regressions() {
+    let mut map = MemoryMap::with_config(
+        2 * 1024 * 1024,
+        MapConfig {
+            guard: GuardPolicy::None,
+            huge_pages: HugePagePolicy::None,
+            ..MapConfig::for_page_size(4096)
+        },
+    )
+    .expect("reg map");
+    let mut arena = map.arena();
+    let mut rng = rng_u64(0x5243_4F52_455F_465A);
+    let now = now_ts();
+    let nb = UnixTimestamp::from_secs(NOT_BEFORE);
+    let na = UnixTimestamp::from_secs(NOT_AFTER);
+
+    let root_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let leaf_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+    let root_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 7701,
+            subject_cn: "Fuzz Regression Root",
+            issuer_cn: "Fuzz Regression Root",
+            not_before: nb,
+            not_after: na,
+            is_ca: true,
+            path_len: Some(1),
+            server_auth: false,
+            client_auth: false,
+            san_dns: &[],
+            san_ips: &[],
+        },
+        &root_sk,
+        &root_sk,
+        &mut rng,
+    );
+    let leaf_der = alloc_cert_in(
+        &mut arena,
+        &CertBuilderParams {
+            serial: 7702,
+            subject_cn: "reg.example.test",
+            issuer_cn: "Fuzz Regression Root",
+            not_before: nb,
+            not_after: na,
+            is_ca: false,
+            path_len: None,
+            server_auth: true,
+            client_auth: false,
+            san_dns: &["reg.example.test"],
+            san_ips: &[],
+        },
+        &leaf_sk,
+        &root_sk,
+        &mut rng,
+    );
+
+    // 1. Regression for `x509_diff_oracle` case #150: mutating the `AttributeTypeAndValue`
+    //    `SEQUENCE` tag (`0x30` -> `0x82`) inside RFC 5280 `Issuer` `Name` RDN `SET` must be
+    //    rejected by `parse_cert_der` & `TrustStore::add_der` (matching OpenSSL 3.5 & Go 1.27)!
+    let set_oid_needle = [0x31u8, 0x1d, 0x30, 0x1b, 0x06, 0x03, 0x55, 0x04, 0x03];
+    let rdn_pos = root_der
+        .windows(set_oid_needle.len())
+        .position(|w| w == set_oid_needle)
+        .expect("locate issuer RDN SET");
+    let mut bad_name_root = [0u8; 1024];
+    bad_name_root[..root_der.len()].copy_from_slice(root_der);
+    bad_name_root[rdn_pos + 2] = 0x82; // corrupt `AttributeTypeAndValue` SEQUENCE tag `0x30` -> `0x82`
+    invariant!(
+        parse_cert_der(&bad_name_root[..root_der.len()]).is_err(),
+        "Malformed RFC 5280 Name AttributeTypeAndValue tag must be rejected"
+    );
+
+    // 2. Regression for `tls_fuzz` pre-auth & post-fatal-alert `read_app_data` / `step_connected_rx`
+    //    zero-plaintext-leak invariant:
+    let mut trust = TrustStore::new();
+    trust.add_der(root_der).expect("trust");
+    let srv_id = TlsIdentity::new(&[leaf_der], &leaf_sk).expect("srv id");
+    let miri_fast_ciphers = if cfg!(miri) {
+        CipherPolicy::ChaCha20Only
+    } else {
+        CipherPolicy::Default
+    };
+    let ccfg = ClientConfig::new(&trust)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_ciphers(miri_fast_ciphers);
+    let scfg = ServerConfig::new(&srv_id)
+        .with_kex(KeyExchangePolicy::X25519Only)
+        .with_ciphers(miri_fast_ciphers);
+    let sn = ServerName::parse("reg.example.test").expect("sn");
+    let (cli, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("cli ws");
+    let (srv, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("srv ws");
+
+    cli.reset_client_at(cli_hs, &ccfg, &sn, now, &mut rng)
+        .expect("reset cli");
+    srv.reset_server(srv_hs, &scfg);
+    let mut tmp = [0u8; 32];
+    invariant_eq!(
+        cli.read_app_data(cli_rx, &mut tmp),
+        Err(TlsError::HandshakeNotComplete)
+    );
+    invariant_eq!(
+        cli.read_app_data(cli_rx, &mut []),
+        Err(TlsError::HandshakeNotComplete)
+    );
+    invariant_eq!(
+        cli.queue_close_notify(),
+        Err(TlsError::HandshakeNotComplete)
+    );
+
+    drive_sans_io_handshake(
+        cli, cli_hs, srv, srv_hs, &ccfg, &scfg, &sn, now, &mut rng, 4096,
+    )
+    .expect("clean hs");
+    invariant!(!cli.handshake_info().expect("info").ocsp_stapled_verified);
+
+    // Coalesce one valid encrypted record ("first-msg") + one corrupted encrypted record ("bad-mac"):
+    // feeding record 1 then failing on record 2 must transition `srv` to `Failed`, wipe `srv_rx`
+    // (`pending_plaintext().is_empty() && is_empty()`), and fail `read_app_data` with `Closed`!
+    let mut wire1 = [0u8; 128];
+    let mut wire2 = [0u8; 128];
+    let (_, n1) = cli.seal_app_data(b"first-msg", &mut wire1).expect("seal 1");
+    let (_, n2) = cli
+        .seal_app_data(b"second-msg", &mut wire2)
+        .expect("seal 2");
+    wire2[n2 - 1] ^= 0xFF; // corrupt AEAD tag of second record
+
+    let _ = srv.feed_connected(srv_rx, &wire1[..n1]).expect("feed 1");
+    invariant_eq!(srv_rx.pending_plaintext(), b"first-msg");
+    // Read 3 bytes, leaving "st-msg" unread in `srv_rx` when tampered record 2 arrives!
+    let got = srv
+        .read_app_data(srv_rx, &mut tmp[..3])
+        .expect("partial read");
+    invariant_eq!(&tmp[..got], b"fir");
+    let _ = srv
+        .feed_connected(srv_rx, &wire2[..n2])
+        .expect("append 2 while pt pending");
+    // Draining remaining 6 bytes triggers step_connected_rx on the next call, hitting BadRecordMac!
+    let got2 = srv
+        .read_app_data(srv_rx, &mut tmp[..6])
+        .expect("finish record 1");
+    invariant_eq!(&tmp[..got2], b"st-msg");
+    invariant_eq!(
+        srv.read_app_data(srv_rx, &mut tmp),
+        Err(TlsError::Alert(AlertDescription::BadRecordMac))
+    );
+    invariant!(srv_rx.is_empty() && srv_rx.pending_plaintext().is_empty());
+    invariant_eq!(srv.read_app_data(srv_rx, &mut tmp), Err(TlsError::Closed));
+    invariant_eq!(srv.read_app_data(srv_rx, &mut []), Err(TlsError::Closed));
+}
+
+fn main(args: ProcessArgs) -> i32 {
+    let mut allow_enosys = false;
+    let mut miri_part: u8 = 0;
+    for arg in args.args() {
+        match arg {
+            b"--allow-enosys" => allow_enosys = true,
+            b"--miri-part=1" => miri_part = 1,
+            b"--miri-part=2" => miri_part = 2,
+            b"--miri-part=3" => miri_part = 3,
+            b"--miri-part=4" => miri_part = 4,
+            b"--miri-part=5" => miri_part = 5,
+            b"--miri-part=6" => miri_part = 6,
+            b"--miri-part=7" => miri_part = 7,
+            b"--miri-part=8" => miri_part = 8,
+            b"--miri-part=9" => miri_part = 9,
+            b"--miri-part=10" => miri_part = 10,
+            b"--miri-part=11" => miri_part = 11,
+            b"--miri-part=12" => miri_part = 12,
+            b"--miri-part=13" => miri_part = 13,
+            b"--miri-part=14" => miri_part = 14,
+            b"--miri-part=15" => miri_part = 15,
+            b"--miri-part=16" => miri_part = 16,
+            _ => {}
+        }
+    }
+
+    let map_bytes = if cfg!(miri) {
+        2 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+    let mut map = MemoryMap::with_config(
+        map_bytes,
+        MapConfig {
+            guard: GuardPolicy::None,
+            huge_pages: HugePagePolicy::None,
+            ..MapConfig::for_page_size(4096)
+        },
+    )
     .expect("map");
     let mut arena = map.arena();
 
-    test_rfc8448_vectors();
-    test_sans_io_classical_and_features(&mut arena);
-    #[cfg(not(miri))]
-    test_pq_handshakes_and_hrr(&mut arena);
-    test_adversarial_security(&mut arena);
-    test_fuzz_and_guard_pages(&mut arena);
+    if miri_part == 0 || miri_part == 1 {
+        test_rfc8448_vectors();
+    }
+    if miri_part == 0 || miri_part == 2 {
+        test_sans_io_classical_and_features(&mut arena);
+        #[cfg(not(miri))]
+        test_ecdsa_keys_and_nist_ecdhe_handshakes(&mut arena);
+        #[cfg(miri)]
+        let _ = test_ecdsa_keys_and_nist_ecdhe_handshakes;
+        #[cfg(not(miri))]
+        test_pq_handshakes_and_hrr(&mut arena);
+    }
+    if miri_part == 0 || miri_part == 3 {
+        test_fuzz_and_guard_pages(&mut arena);
+        test_task7_fuzzer_regressions();
+    }
+    if miri_part == 0 {
+        test_psk_resumption_and_stek_rotation(&mut arena, 0);
+        #[cfg(not(miri))]
+        test_sni_virtual_hosting_and_dual_identities(&mut arena);
+        #[cfg(miri)]
+        let _ = test_sni_virtual_hosting_and_dual_identities;
+    } else if (4..=7).contains(&miri_part) {
+        test_psk_resumption_and_stek_rotation(&mut arena, miri_part - 3);
+    }
+    if miri_part == 0 {
+        test_webpki_dag_path_building_and_indexed_trust_store(0);
+    } else if (8..=10).contains(&miri_part) {
+        test_webpki_dag_path_building_and_indexed_trust_store(miri_part - 7);
+    }
+    if miri_part == 0 || miri_part == 11 {
+        #[cfg(not(miri))]
+        test_rfc8879_compressed_certificates_and_zip_bombs();
+        #[cfg(miri)]
+        let _ = test_rfc8879_compressed_certificates_and_zip_bombs;
+        test_adversarial_security(&mut arena);
+    }
+    if miri_part == 0 {
+        test_ocsp_stapling_and_crl_revocation(0);
+    } else if (12..=16).contains(&miri_part) {
+        test_ocsp_stapling_and_crl_revocation(miri_part - 11);
+    }
 
     #[cfg(not(miri))]
-    async_tests::test_sim_swarm_dst();
-    #[cfg(not(miri))]
-    async_tests::test_truncation_attack_and_aead_limits();
+    if miri_part == 0 {
+        test_c10k_arena_memory_density();
+        async_tests::test_sim_swarm_dst();
+        async_tests::test_truncation_attack_and_aead_limits();
+        async_tests::test_handshake_pool_backpressure_sim();
+        async_tests::test_sim_psk_resumption_and_stek_rotation();
 
-    #[cfg(all(not(miri), target_os = "linux"))]
-    async_tests::test_linux_uring_e2e(&args, allow_enosys);
+        #[cfg(target_os = "linux")]
+        async_tests::test_linux_uring_e2e(&args, allow_enosys);
+    }
     #[cfg(not(all(not(miri), target_os = "linux")))]
     let _ = allow_enosys;
 

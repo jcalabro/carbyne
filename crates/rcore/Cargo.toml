@@ -60,7 +60,7 @@ cli = ["bytes", "text", "time", "rand", "encoding", "dep:rcore-cli"]
 io = ["net", "path", "dep:rcore-io"]
 runtime = ["bytes", "time", "rand", "ops", "io", "dep:rcore-runtime"]
 dns = ["collections", "hash", "ops", "runtime", "dep:rcore-dns"]
-tls = ["collections", "encoding", "crypto", "runtime", "dep:rcore-tls"]
+tls = ["collections", "hash", "encoding", "compress", "crypto", "runtime", "dep:rcore-tls"]
 http = ["encoding", "crypto", "ops", "dns", "tls", "runtime", "dep:rcore-http"]
 sim = ["cli", "runtime", "dep:rcore-sim"]
 

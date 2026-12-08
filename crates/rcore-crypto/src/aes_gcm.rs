@@ -15,7 +15,7 @@ use rcore_sys::CpuFeatures;
 
 use crate::aes::{Aes128, Aes256};
 pub use crate::chacha20poly1305::{AeadError, CounterNonce96};
-use crate::ghash::Ghash;
+use crate::ghash::GhashTable;
 use crate::secret::Zeroize;
 use crate::subtle::ct_eq_fixed;
 
@@ -27,8 +27,10 @@ const MAX_GCM_AAD_OR_IV: u64 = (1u64 << 61) - 1;
 /// NIST SP 800-38D AES-256-GCM AEAD (256-bit key, 96-bit standard nonce, 128-bit tag).
 pub struct Aes256Gcm {
     cipher: Aes256,
-    ghash_proto: Ghash,
+    ghash_proto: GhashTable,
 }
+
+const _: () = assert!(size_of::<Aes256Gcm>() <= 384);
 
 impl fmt::Debug for Aes256Gcm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,7 +71,7 @@ impl Aes256Gcm {
         let features = features.intersection(CpuFeatures::cached());
         let cipher = Aes256::with_features(key, features);
         let mut h = cipher.encrypt_block([0u8; 16]);
-        let ghash_proto = Ghash::with_features(&h, features);
+        let ghash_proto = GhashTable::new(&h);
         h.zeroize();
         Self {
             cipher,
@@ -111,7 +113,7 @@ impl Aes256Gcm {
         if (buffer.len() as u64) > MAX_GCM_PLAINTEXT || (aad.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::MessageTooLong);
         }
-        let mut j0 = compute_j0(&self.ghash_proto, nonce);
+        let mut j0 = compute_j0(&self.ghash_proto, self.cipher.features(), nonce);
         let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
         j0.zeroize();
@@ -147,12 +149,44 @@ impl Aes256Gcm {
         if (buffer.len() as u64) > MAX_GCM_PLAINTEXT || (aad.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::MessageTooLong);
         }
-        let mut j0 = compute_j0(&self.ghash_proto, nonce);
+        let mut j0 = compute_j0(&self.ghash_proto, self.cipher.features(), nonce);
         let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
         j0.zeroize();
 
-        let mut expected = compute_gcm_tag(&self.ghash_proto, aad, buffer, &tag_mask);
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        if let Some(mut expected) = self.cipher.ctr32_ghash_decrypt_in_place_hw(
+            &self.ghash_proto,
+            iv_prefix,
+            j0_ctr.wrapping_add(1),
+            aad,
+            buffer,
+        ) {
+            for (t, &m) in expected.iter_mut().zip(tag_mask.iter()) {
+                *t ^= m;
+            }
+            tag_mask.zeroize();
+            let ok = ct_eq_fixed(&expected, tag).to_bool();
+            expected.zeroize();
+            if !ok {
+                self.cipher
+                    .ctr32_xor_in_place(iv_prefix, j0_ctr.wrapping_add(1), buffer);
+                iv_prefix.zeroize();
+                j0_ctr.zeroize();
+                return Err(AeadError::AuthenticationFailed);
+            }
+            iv_prefix.zeroize();
+            j0_ctr.zeroize();
+            return Ok(());
+        }
+
+        let mut expected = compute_gcm_tag(
+            &self.ghash_proto,
+            self.cipher.features(),
+            aad,
+            buffer,
+            &tag_mask,
+        );
         tag_mask.zeroize();
         let ok = ct_eq_fixed(&expected, tag).to_bool();
         expected.zeroize();
@@ -236,7 +270,7 @@ impl Aes256Gcm {
 /// [`Aes256Gcm`] for 128-bit post-quantum security margin.
 pub struct Aes128Gcm {
     cipher: Aes128,
-    ghash_proto: Ghash,
+    ghash_proto: GhashTable,
 }
 
 impl fmt::Debug for Aes128Gcm {
@@ -276,7 +310,7 @@ impl Aes128Gcm {
         let features = features.intersection(CpuFeatures::cached());
         let cipher = Aes128::with_features(key, features);
         let mut h = cipher.encrypt_block([0u8; 16]);
-        let ghash_proto = Ghash::with_features(&h, features);
+        let ghash_proto = GhashTable::new(&h);
         h.zeroize();
         Self {
             cipher,
@@ -315,7 +349,7 @@ impl Aes128Gcm {
         if (buffer.len() as u64) > MAX_GCM_PLAINTEXT || (aad.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::MessageTooLong);
         }
-        let mut j0 = compute_j0(&self.ghash_proto, nonce);
+        let mut j0 = compute_j0(&self.ghash_proto, self.cipher.features(), nonce);
         let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
         j0.zeroize();
@@ -350,12 +384,44 @@ impl Aes128Gcm {
         if (buffer.len() as u64) > MAX_GCM_PLAINTEXT || (aad.len() as u64) > MAX_GCM_AAD_OR_IV {
             return Err(AeadError::MessageTooLong);
         }
-        let mut j0 = compute_j0(&self.ghash_proto, nonce);
+        let mut j0 = compute_j0(&self.ghash_proto, self.cipher.features(), nonce);
         let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
         j0.zeroize();
 
-        let mut expected = compute_gcm_tag(&self.ghash_proto, aad, buffer, &tag_mask);
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        if let Some(mut expected) = self.cipher.ctr32_ghash_decrypt_in_place_hw(
+            &self.ghash_proto,
+            iv_prefix,
+            j0_ctr.wrapping_add(1),
+            aad,
+            buffer,
+        ) {
+            for (t, &m) in expected.iter_mut().zip(tag_mask.iter()) {
+                *t ^= m;
+            }
+            tag_mask.zeroize();
+            let ok = ct_eq_fixed(&expected, tag).to_bool();
+            expected.zeroize();
+            if !ok {
+                self.cipher
+                    .ctr32_xor_in_place(iv_prefix, j0_ctr.wrapping_add(1), buffer);
+                iv_prefix.zeroize();
+                j0_ctr.zeroize();
+                return Err(AeadError::AuthenticationFailed);
+            }
+            iv_prefix.zeroize();
+            j0_ctr.zeroize();
+            return Ok(());
+        }
+
+        let mut expected = compute_gcm_tag(
+            &self.ghash_proto,
+            self.cipher.features(),
+            aad,
+            buffer,
+            &tag_mask,
+        );
         tag_mask.zeroize();
         let ok = ct_eq_fixed(&expected, tag).to_bool();
         expected.zeroize();
@@ -430,14 +496,14 @@ impl Aes128Gcm {
 }
 
 #[inline]
-fn compute_j0(ghash_proto: &Ghash, nonce: &[u8]) -> [u8; 16] {
+fn compute_j0(ghash_proto: &GhashTable, features: CpuFeatures, nonce: &[u8]) -> [u8; 16] {
     if nonce.len() == 12 {
         let mut j0 = [0u8; 16];
         j0[..12].copy_from_slice(nonce);
         j0[15] = 1;
         return j0;
     }
-    ghash_proto.hash_gcm_iv(nonce)
+    ghash_proto.hash_gcm_iv(features, nonce)
 }
 
 #[inline]
@@ -449,8 +515,14 @@ fn split_j0(j0: &[u8; 16]) -> ([u8; 12], u32) {
 }
 
 #[inline]
-fn compute_gcm_tag(ghash_proto: &Ghash, aad: &[u8], ct: &[u8], tag_mask: &[u8; 16]) -> [u8; 16] {
-    let mut tag = ghash_proto.hash_gcm_aead(aad, ct);
+fn compute_gcm_tag(
+    ghash_proto: &GhashTable,
+    features: CpuFeatures,
+    aad: &[u8],
+    ct: &[u8],
+    tag_mask: &[u8; 16],
+) -> [u8; 16] {
+    let mut tag = ghash_proto.hash_gcm_aead(features, aad, ct);
     for (t, &m) in tag.iter_mut().zip(tag_mask.iter()) {
         *t ^= m;
     }

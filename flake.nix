@@ -81,6 +81,7 @@
               pkgs.lld
               pkgs.mold-unwrapped
               pkgs.valgrind
+              pkgs.qemu-user
               pkgs.openssl
               pkgs.openssl.dev
               pkgs.go
@@ -89,6 +90,7 @@
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
             RCORE_OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
             RCORE_OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
+            RCORE_ARM64_VALGRIND_DIR = "${pkgsArm64.valgrind}";
             GOTOOLCHAIN = "local";
           } // pythonEnv);
 

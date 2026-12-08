@@ -73,6 +73,7 @@ pub enum HandshakeType {
     CertificateVerify = 15,
     Finished = 20,
     KeyUpdate = 24,
+    CompressedCertificate = 25,
     MessageHash = 254,
 }
 
@@ -90,6 +91,7 @@ impl HandshakeType {
             15 => Some(Self::CertificateVerify),
             20 => Some(Self::Finished),
             24 => Some(Self::KeyUpdate),
+            25 => Some(Self::CompressedCertificate),
             254 => Some(Self::MessageHash),
             _ => None,
         }
@@ -127,6 +129,7 @@ pub enum AlertDescription {
     HandshakeFailure = 40,
     BadCertificate = 42,
     UnsupportedCertificate = 43,
+    CertificateRevoked = 44,
     CertificateExpired = 45,
     CertificateUnknown = 46,
     IllegalParameter = 47,
@@ -140,6 +143,7 @@ pub enum AlertDescription {
     MissingExtension = 109,
     UnsupportedExtension = 110,
     UnrecognizedName = 112,
+    BadCertificateStatusResponse = 113,
     CertificateRequired = 116,
     NoApplicationProtocol = 120,
 }
@@ -156,6 +160,7 @@ impl AlertDescription {
             40 => Some(Self::HandshakeFailure),
             42 => Some(Self::BadCertificate),
             43 => Some(Self::UnsupportedCertificate),
+            44 => Some(Self::CertificateRevoked),
             45 => Some(Self::CertificateExpired),
             46 => Some(Self::CertificateUnknown),
             47 => Some(Self::IllegalParameter),
@@ -169,6 +174,7 @@ impl AlertDescription {
             109 => Some(Self::MissingExtension),
             110 => Some(Self::UnsupportedExtension),
             112 => Some(Self::UnrecognizedName),
+            113 => Some(Self::BadCertificateStatusResponse),
             116 => Some(Self::CertificateRequired),
             120 => Some(Self::NoApplicationProtocol),
             _ => None,
@@ -241,7 +247,7 @@ impl CipherSuite {
     }
 }
 
-/// Supported TLS 1.3 key-exchange named groups (PQ-first: RFC 10024 + CNSA 2.0 + X25519).
+/// Supported TLS 1.3 key-exchange named groups (PQ-first: RFC 10024 + CNSA 2.0 + X25519 + NIST ECDHE).
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NamedGroup {
@@ -251,6 +257,10 @@ pub enum NamedGroup {
     MlKem1024 = 0x0202,
     /// Classical X25519 (`0x001D`, RFC 8446).
     X25519 = 0x001D,
+    /// Classical NIST P-256 / `secp256r1` (`0x0017`, RFC 8446).
+    Secp256r1 = 0x0017,
+    /// Classical NIST P-384 / `secp384r1` (`0x0018`, RFC 8446).
+    Secp384r1 = 0x0018,
 }
 
 impl NamedGroup {
@@ -261,6 +271,8 @@ impl NamedGroup {
             0x11EC => Some(Self::X25519MlKem768),
             0x0202 => Some(Self::MlKem1024),
             0x001D => Some(Self::X25519),
+            0x0017 => Some(Self::Secp256r1),
+            0x0018 => Some(Self::Secp384r1),
             _ => None,
         }
     }
@@ -284,6 +296,8 @@ impl NamedGroup {
             Self::X25519MlKem768 => rcore_crypto::X25519MlKem768::PK_LEN,
             Self::MlKem1024 => rcore_crypto::MlKem1024::EK_LEN,
             Self::X25519 => 32,
+            Self::Secp256r1 => 65,
+            Self::Secp384r1 => 97,
         }
     }
 
@@ -294,6 +308,8 @@ impl NamedGroup {
             Self::X25519MlKem768 => rcore_crypto::X25519MlKem768::CT_LEN,
             Self::MlKem1024 => rcore_crypto::MlKem1024::CT_LEN,
             Self::X25519 => 32,
+            Self::Secp256r1 => 65,
+            Self::Secp384r1 => 97,
         }
     }
 
@@ -304,6 +320,8 @@ impl NamedGroup {
             Self::X25519MlKem768 => "X25519MLKEM768",
             Self::MlKem1024 => "MLKEM1024",
             Self::X25519 => "X25519",
+            Self::Secp256r1 => "secp256r1",
+            Self::Secp384r1 => "secp384r1",
         }
     }
 }
@@ -406,6 +424,44 @@ impl SignatureScheme {
     }
 }
 
+/// RFC 8879 TLS 1.3 Certificate Compression Algorithms (`compress_certificate` `0x001b`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CertificateCompressionAlgorithm {
+    /// RFC 1950 Zlib (`0x0001`).
+    Zlib = 0x0001,
+    /// RFC 8878 Zstandard (`0x0003`).
+    Zstd = 0x0003,
+}
+
+impl CertificateCompressionAlgorithm {
+    pub const DEFAULTS: [Self; 2] = [Self::Zstd, Self::Zlib];
+
+    #[must_use]
+    #[inline]
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            0x0001 => Some(Self::Zlib),
+            0x0003 => Some(Self::Zstd),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn to_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+/// TLS 1.3 `PskKeyExchangeMode` values (RFC 8446 §4.2.9).
+pub mod psk_mode {
+    /// PSK-only key establishment (no ephemeral DH/KEM — NOT accepted by `rcore-tls`).
+    pub const PSK_KE: u8 = 0;
+    /// PSK with (EC)DHE / PQ-KEM key establishment (forward-secret; mandatory in `rcore-tls`).
+    pub const PSK_DHE_KE: u8 = 1;
+}
+
 /// TLS 1.3 extension type constants.
 pub mod ext {
     pub const SERVER_NAME: u16 = 0;
@@ -414,8 +470,12 @@ pub mod ext {
     pub const SIGNATURE_ALGORITHMS: u16 = 13;
     pub const ALPN: u16 = 16;
     pub const SIGNED_CERTIFICATE_TIMESTAMP: u16 = 18;
+    pub const COMPRESS_CERTIFICATE: u16 = 27;
+    pub const PRE_SHARED_KEY: u16 = 41;
+    pub const EARLY_DATA: u16 = 42;
     pub const SUPPORTED_VERSIONS: u16 = 43;
     pub const COOKIE: u16 = 44;
+    pub const PSK_KEY_EXCHANGE_MODES: u16 = 45;
     pub const CERTIFICATE_AUTHORITIES: u16 = 47;
     pub const OID_FILTERS: u16 = 48;
     pub const SIGNATURE_ALGORITHMS_CERT: u16 = 50;

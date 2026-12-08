@@ -104,17 +104,27 @@ fn pair_to_bytes(p: (u64, u64)) -> [u8; 16] {
 }
 
 /// Precomputes `(H << 1) mod (x^128 + x^127 + x^126 + x^121 + 1)` in reflected `[lo, hi]`
-/// little-endian lane order, plus `lo ^ hi` for Karatsuba middle products.
+/// little-endian lane order.
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-const fn reflect_shift1_pair(pair: (u64, u64)) -> ([u64; 2], u64) {
+const fn reflect_shift1_pair(pair: (u64, u64)) -> [u64; 2] {
     let v128 = ((pair.0 as u128) << 64) | (pair.1 as u128);
     let top_mask = 0u128.wrapping_sub(v128 >> 127);
     let poly128 = (0xC200_0000_0000_0000_u128 << 64) | 1u128;
     let r = (v128 << 1) ^ (top_mask & poly128);
-    let lo = r as u64;
-    let hi = (r >> 64) as u64;
-    ([lo, hi], lo ^ hi)
+    [r as u64, (r >> 64) as u64]
+}
+
+/// Exact inverse of [`reflect_shift1_pair`], recovering `(hi, lo)` in 4 integer ops.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn unreflect_shift1_pair(rp: [u64; 2]) -> (u64, u64) {
+    let r = ((rp[1] as u128) << 64) | (rp[0] as u128);
+    let top_bit = r & 1;
+    let low_mask = 0u128.wrapping_sub(top_bit);
+    let poly128 = (0xC200_0000_0000_0000_u128 << 64) | 1u128;
+    let v128 = ((r ^ (low_mask & poly128)) >> 1) | (top_bit << 127);
+    ((v128 >> 64) as u64, v128 as u64)
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
@@ -136,23 +146,23 @@ const AVX512_VPCLMUL: CpuFeatures = CpuFeatures::X86_AVX512F
     clippy::too_many_lines
 )]
 unsafe fn __rcore_isa_avx512_vpclmul_ghash_blocks(
-    hp_ref: &[[u64; 2]; 16],
-    hp_xor: &[u64; 16],
+    hp_ref: &[[u64; 2]; 8],
     acc: &mut (u64, u64),
     blocks: &[[u8; 16]],
 ) {
     use core::arch::x86_64::{
         __m128i, __m512i, _mm_clmulepi64_si128, _mm_set_epi64x, _mm_shuffle_epi32, _mm_slli_si128,
         _mm_srli_si128, _mm_storeu_si128, _mm_xor_si128, _mm256_castsi256_si128,
-        _mm256_extracti128_si256, _mm256_xor_si256, _mm512_bsrli_epi128, _mm512_castsi512_si256,
-        _mm512_clmulepi64_epi128, _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_set_epi64,
-        _mm512_shuffle_epi8, _mm512_xor_si512, _mm512_zextsi128_si512,
+        _mm256_extracti128_si256, _mm256_xor_si256, _mm512_and_si512, _mm512_bslli_epi128,
+        _mm512_bsrli_epi128, _mm512_castsi512_si256, _mm512_clmulepi64_epi128,
+        _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_set_epi64, _mm512_shuffle_epi8,
+        _mm512_shuffle_epi32, _mm512_xor_si512, _mm512_zextsi128_si512,
     };
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
-    fn pack_h4(hp: &[[u64; 2]; 16], base_high: usize) -> __m512i {
+    fn pack_h4(hp: &[[u64; 2]; 8], base_high: usize) -> __m512i {
         // Lane 0 (low 128b) = H^(base_high), ..., Lane 3 (high 128b) = H^(base_high - 3).
         _mm512_set_epi64(
             hp[base_high - 4][1] as i64,
@@ -169,17 +179,25 @@ unsafe fn __rcore_isa_avx512_vpclmul_ghash_blocks(
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
-    fn pack_m4(hx: &[u64; 16], base_high: usize) -> __m512i {
-        _mm512_set_epi64(
-            0,
-            hx[base_high - 4] as i64,
-            0,
-            hx[base_high - 3] as i64,
-            0,
-            hx[base_high - 2] as i64,
-            0,
-            hx[base_high - 1] as i64,
-        )
+    fn derive_m512(p: __m512i, low64_mask: __m512i) -> __m512i {
+        _mm512_and_si512(_mm512_xor_si512(p, _mm512_bsrli_epi128::<8>(p)), low64_mask)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn mul_h8_512(p: __m512i, h8_512: __m512i, m8_512: __m512i, poly512: __m512i) -> __m512i {
+        let lo = _mm512_clmulepi64_epi128::<0x00>(p, h8_512);
+        let hi = _mm512_clmulepi64_epi128::<0x11>(p, h8_512);
+        let px = _mm512_xor_si512(p, _mm512_bsrli_epi128::<8>(p));
+        let mid_raw = _mm512_clmulepi64_epi128::<0x00>(px, m8_512);
+        let mid = _mm512_xor_si512(mid_raw, _mm512_xor_si512(lo, hi));
+        let lo_f = _mm512_xor_si512(lo, _mm512_bslli_epi128::<8>(mid));
+        let hi_f = _mm512_xor_si512(hi, _mm512_bsrli_epi128::<8>(mid));
+        let t1 = _mm512_clmulepi64_epi128::<0x10>(lo_f, poly512);
+        let s1 = _mm512_xor_si512(_mm512_shuffle_epi32::<0x4E>(lo_f), t1);
+        let t2 = _mm512_clmulepi64_epi128::<0x10>(s1, poly512);
+        _mm512_xor_si512(hi_f, _mm512_xor_si512(_mm512_shuffle_epi32::<0x4E>(s1), t2))
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
@@ -204,15 +222,31 @@ unsafe fn __rcore_isa_avx512_vpclmul_ghash_blocks(
         0x0809_0a0b_0c0d_0e0f_u64 as i64,
     );
     let poly128 = _mm_set_epi64x(0xC200_0000_0000_0000_u64 as i64, 0);
+    let poly512 = _mm512_set_epi64(
+        0xC200_0000_0000_0000_u64 as i64,
+        0,
+        0xC200_0000_0000_0000_u64 as i64,
+        0,
+        0xC200_0000_0000_0000_u64 as i64,
+        0,
+        0xC200_0000_0000_0000_u64 as i64,
+        0,
+    );
+    let low64_mask = _mm512_set_epi64(0, -1, 0, -1, 0, -1, 0, -1);
+    let h8_lo = hp_ref[7][0] as i64;
+    let h8_hi = hp_ref[7][1] as i64;
+    let h8_x = (hp_ref[7][0] ^ hp_ref[7][1]) as i64;
+    let h8_512 = _mm512_set_epi64(h8_hi, h8_lo, h8_hi, h8_lo, h8_hi, h8_lo, h8_hi, h8_lo);
+    let m8_512 = _mm512_set_epi64(0, h8_x, 0, h8_x, 0, h8_x, 0, h8_x);
 
-    let p_16_13 = pack_h4(hp_ref, 16);
-    let p_12_9 = pack_h4(hp_ref, 12);
     let p_8_5 = pack_h4(hp_ref, 8);
     let p_4_1 = pack_h4(hp_ref, 4);
-    let m_16_13 = pack_m4(hp_xor, 16);
-    let m_12_9 = pack_m4(hp_xor, 12);
-    let m_8_5 = pack_m4(hp_xor, 8);
-    let m_4_1 = pack_m4(hp_xor, 4);
+    let p_16_13 = mul_h8_512(p_8_5, h8_512, m8_512, poly512);
+    let p_12_9 = mul_h8_512(p_4_1, h8_512, m8_512, poly512);
+    let m_16_13 = derive_m512(p_16_13, low64_mask);
+    let m_12_9 = derive_m512(p_12_9, low64_mask);
+    let m_8_5 = derive_m512(p_8_5, low64_mask);
+    let m_4_1 = derive_m512(p_4_1, low64_mask);
 
     let mut y = _mm_set_epi64x(acc.0 as i64, acc.1 as i64);
 
@@ -298,11 +332,9 @@ unsafe fn __rcore_isa_avx512_vpclmul_ghash_blocks(
     pair_out.zeroize();
 
     if !rem.is_empty() {
-        let hp8 = hp_ref.first_chunk::<8>().unwrap_or(&[[0; 2]; 8]);
-        let hx8 = hp_xor.first_chunk::<8>().unwrap_or(&[0; 8]);
         // SAFETY: AVX-512 + VPCLMULQDQ implies AVX2 + VPCLMULQDQ.
         unsafe {
-            __rcore_isa_vpclmul_ghash_blocks(hp8, hx8, acc, rem);
+            __rcore_isa_vpclmul_ghash_blocks(hp_ref, acc, rem);
         }
     }
 }
@@ -321,7 +353,6 @@ unsafe fn __rcore_isa_avx512_vpclmul_ghash_blocks(
 )]
 unsafe fn __rcore_isa_vpclmul_ghash_blocks(
     hp_ref: &[[u64; 2]; 8],
-    hp_xor: &[u64; 8],
     acc: &mut (u64, u64),
     blocks: &[[u8; 16]],
 ) {
@@ -365,10 +396,30 @@ unsafe fn __rcore_isa_vpclmul_ghash_blocks(
         hp_ref[1][1] as i64,
         hp_ref[1][0] as i64,
     );
-    let m_87 = _mm256_set_epi64x(0, hp_xor[6] as i64, 0, hp_xor[7] as i64);
-    let m_65 = _mm256_set_epi64x(0, hp_xor[4] as i64, 0, hp_xor[5] as i64);
-    let m_43 = _mm256_set_epi64x(0, hp_xor[2] as i64, 0, hp_xor[3] as i64);
-    let m_21 = _mm256_set_epi64x(0, hp_xor[0] as i64, 0, hp_xor[1] as i64);
+    let m_87 = _mm256_set_epi64x(
+        0,
+        (hp_ref[6][0] ^ hp_ref[6][1]) as i64,
+        0,
+        (hp_ref[7][0] ^ hp_ref[7][1]) as i64,
+    );
+    let m_65 = _mm256_set_epi64x(
+        0,
+        (hp_ref[4][0] ^ hp_ref[4][1]) as i64,
+        0,
+        (hp_ref[5][0] ^ hp_ref[5][1]) as i64,
+    );
+    let m_43 = _mm256_set_epi64x(
+        0,
+        (hp_ref[2][0] ^ hp_ref[2][1]) as i64,
+        0,
+        (hp_ref[3][0] ^ hp_ref[3][1]) as i64,
+    );
+    let m_21 = _mm256_set_epi64x(
+        0,
+        (hp_ref[0][0] ^ hp_ref[0][1]) as i64,
+        0,
+        (hp_ref[1][0] ^ hp_ref[1][1]) as i64,
+    );
 
     let mut y = _mm_set_epi64x(acc.0 as i64, acc.1 as i64);
 
@@ -442,7 +493,7 @@ unsafe fn __rcore_isa_vpclmul_ghash_blocks(
     if !rem.is_empty() {
         // SAFETY: VPCLMULQDQ + AVX2 implies PCLMULQDQ + SSSE3.
         unsafe {
-            __rcore_isa_pclmul_ghash_blocks(hp_ref, hp_xor, acc, rem);
+            __rcore_isa_pclmul_ghash_blocks(hp_ref, acc, rem);
         }
     }
 }
@@ -460,7 +511,6 @@ unsafe fn __rcore_isa_vpclmul_ghash_blocks(
 )]
 unsafe fn __rcore_isa_pclmul_ghash_blocks(
     hp_ref: &[[u64; 2]; 8],
-    hp_xor: &[u64; 8],
     acc: &mut (u64, u64),
     blocks: &[[u8; 16]],
 ) {
@@ -522,7 +572,7 @@ unsafe fn __rcore_isa_pclmul_ghash_blocks(
         for i in 0..8 {
             // SAFETY: `hp_ref[i]` is 16 bytes (`[u64; 2]`).
             hp[i] = unsafe { _mm_loadu_si128(hp_ref[i].as_ptr().cast::<__m128i>()) };
-            hpx[i] = _mm_set_epi64x(0, hp_xor[i] as i64);
+            hpx[i] = _mm_set_epi64x(0, (hp_ref[i][0] ^ hp_ref[i][1]) as i64);
         }
         for oct in octs {
             // SAFETY: `oct[0]` is 16 bytes.
@@ -553,7 +603,7 @@ unsafe fn __rcore_isa_pclmul_ghash_blocks(
     if !rem.is_empty() {
         // SAFETY: `hp_ref[0]` is 16 bytes (`[u64; 2]`).
         let h1 = unsafe { _mm_loadu_si128(hp_ref[0].as_ptr().cast::<__m128i>()) };
-        let hx1 = _mm_set_epi64x(0, hp_xor[0] as i64);
+        let hx1 = _mm_set_epi64x(0, (hp_ref[0][0] ^ hp_ref[0][1]) as i64);
         for block in rem {
             // SAFETY: `block` is 16 bytes.
             let b = _mm_xor_si128(
@@ -590,7 +640,6 @@ unsafe fn __rcore_isa_pclmul_ghash_blocks(
 )]
 unsafe fn __rcore_isa_arm_pmull_ghash_blocks(
     hp_ref: &[[u64; 2]; 8],
-    hp_xor: &[u64; 8],
     acc: &mut (u64, u64),
     blocks: &[[u8; 16]],
 ) {
@@ -617,6 +666,11 @@ unsafe fn __rcore_isa_arm_pmull_ghash_blocks(
         let t2 = vmull_p64(x1_0, POLY_HI);
         let y = hi_f ^ ((u128::from(x1_0) << 64) | u128::from(x1_1)) ^ t2;
         ((y >> 64) as u64, y as u64)
+    }
+
+    let mut hp_xor = [0u64; 8];
+    for i in 0..8 {
+        hp_xor[i] = hp_ref[i][0] ^ hp_ref[i][1];
     }
 
     let mut y = *acc; // (y_hi, y_lo)
@@ -650,7 +704,175 @@ unsafe fn __rcore_isa_arm_pmull_ghash_blocks(
         y = reduce_pmull(lo, mid, hi);
     }
 
+    hp_xor.zeroize();
     *acc = y;
+}
+
+/// Compact 128-byte precomputed reflected `H^1..H^8` table shared by [`Ghash`], `Aes128Gcm`, and `Aes256Gcm`.
+#[derive(Clone)]
+pub(crate) struct GhashTable {
+    hp_ref: [[u64; 2]; 8],
+}
+
+impl Zeroize for GhashTable {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.hp_ref.zeroize();
+    }
+}
+
+impl GhashTable {
+    #[must_use]
+    pub(crate) fn new(h_bytes: &[u8; 16]) -> Self {
+        let h1 = bytes_to_pair(h_bytes);
+        let h2 = gf128_mul_portable(h1, h1);
+        let h3 = gf128_mul_portable(h2, h1);
+        let h4 = gf128_mul_portable(h2, h2);
+        let h5 = gf128_mul_portable(h4, h1);
+        let h6 = gf128_mul_portable(h4, h2);
+        let h7 = gf128_mul_portable(h4, h3);
+        let h8 = gf128_mul_portable(h4, h4);
+        let mut pairs = [h1, h2, h3, h4, h5, h6, h7, h8];
+        let mut hp_ref = [[0u64; 2]; 8];
+        for (dst, &p) in hp_ref.iter_mut().zip(pairs.iter()) {
+            *dst = reflect_shift1_pair(p);
+        }
+        for p in &mut pairs {
+            p.0.zeroize();
+            p.1.zeroize();
+        }
+        Self { hp_ref }
+    }
+
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) const fn hp_ref(&self) -> &[[u64; 2]; 8] {
+        &self.hp_ref
+    }
+
+    #[inline]
+    pub(crate) fn absorb_blocks_into(
+        &self,
+        features: CpuFeatures,
+        acc: &mut (u64, u64),
+        blocks: &[[u8; 16]],
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        if blocks.len() >= 16 && features.contains(AVX512_VPCLMUL) {
+            // SAFETY: `features` is intersected with `CpuFeatures::cached()`.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_avx512_vpclmul_ghash_blocks(&self.hp_ref, acc, blocks);
+            }
+            return;
+        }
+
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        if blocks.len() >= 8
+            && features.contains(CpuFeatures::X86_VPCLMULQDQ.union(CpuFeatures::X86_AVX2))
+        {
+            // SAFETY: `features` is intersected with `CpuFeatures::cached()`.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_vpclmul_ghash_blocks(&self.hp_ref, acc, blocks);
+            }
+            return;
+        }
+
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        if features.contains(CpuFeatures::X86_PCLMULQDQ.union(CpuFeatures::X86_SSSE3)) {
+            // SAFETY: `features` is intersected with `CpuFeatures::cached()`.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_pclmul_ghash_blocks(&self.hp_ref, acc, blocks);
+            }
+            return;
+        }
+
+        #[cfg(all(not(miri), target_arch = "aarch64"))]
+        if features.contains(CpuFeatures::ARM_PMULL) {
+            // SAFETY: `features` is intersected with `CpuFeatures::cached()`.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_arm_pmull_ghash_blocks(&self.hp_ref, acc, blocks);
+            }
+            return;
+        }
+
+        let _ = features;
+        let mut h = unreflect_shift1_pair(self.hp_ref[0]);
+        for block in blocks {
+            let b = bytes_to_pair(block);
+            *acc = gf128_mul_portable((acc.0 ^ b.0, acc.1 ^ b.1), h);
+        }
+        h.0.zeroize();
+        h.1.zeroize();
+    }
+
+    #[inline]
+    pub(crate) fn absorb_padded_into(
+        &self,
+        features: CpuFeatures,
+        acc: &mut (u64, u64),
+        data: &[u8],
+    ) {
+        let (blocks, rem) = data.as_chunks::<16>();
+        if !blocks.is_empty() {
+            self.absorb_blocks_into(features, acc, blocks);
+        }
+        if !rem.is_empty() {
+            let mut last = [0u8; 16];
+            if let Some(dst) = last.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.absorb_blocks_into(features, acc, core::slice::from_ref(&last));
+            last.zeroize();
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn hash_gcm_iv(&self, features: CpuFeatures, nonce: &[u8]) -> [u8; 16] {
+        let mut acc = (0u64, 0u64);
+        self.absorb_padded_into(features, &mut acc, nonce);
+        let mut len_block = [0u8; 16];
+        let bits = (nonce.len() as u64).wrapping_mul(8);
+        len_block[8..16].copy_from_slice(&bits.to_be_bytes());
+        self.absorb_blocks_into(features, &mut acc, core::slice::from_ref(&len_block));
+        let out = pair_to_bytes(acc);
+        acc.0.zeroize();
+        acc.1.zeroize();
+        out
+    }
+
+    #[must_use]
+    pub(crate) fn hash_gcm_aead(&self, features: CpuFeatures, aad: &[u8], ct: &[u8]) -> [u8; 16] {
+        let mut acc = (0u64, 0u64);
+        self.absorb_padded_into(features, &mut acc, aad);
+        self.absorb_padded_into(features, &mut acc, ct);
+        self.finalize_gcm_lengths(features, acc, aad.len(), ct.len())
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn finalize_gcm_lengths(
+        &self,
+        features: CpuFeatures,
+        mut acc: (u64, u64),
+        aad_len: usize,
+        ct_len: usize,
+    ) -> [u8; 16] {
+        let mut len_block = [0u8; 16];
+        len_block[..8].copy_from_slice(&((aad_len as u64).wrapping_mul(8)).to_be_bytes());
+        len_block[8..16].copy_from_slice(&((ct_len as u64).wrapping_mul(8)).to_be_bytes());
+        self.absorb_blocks_into(features, &mut acc, core::slice::from_ref(&len_block));
+        let out = pair_to_bytes(acc);
+        acc.0.zeroize();
+        acc.1.zeroize();
+        out
+    }
 }
 
 /// Block-oriented NIST SP 800-38D GHASH authenticator with precomputed reflected `H` powers.
@@ -661,9 +883,7 @@ unsafe fn __rcore_isa_arm_pmull_ghash_blocks(
 /// tail to [`Self::update_padded`].
 #[derive(Clone)]
 pub struct Ghash {
-    h: (u64, u64),
-    hp_ref: [[u64; 2]; 16],
-    hp_xor: [u64; 16],
+    table: GhashTable,
     acc: (u64, u64),
     features: CpuFeatures,
 }
@@ -677,10 +897,7 @@ impl core::fmt::Debug for Ghash {
 impl Zeroize for Ghash {
     #[inline]
     fn zeroize(&mut self) {
-        self.h.0.zeroize();
-        self.h.1.zeroize();
-        self.hp_ref.zeroize();
-        self.hp_xor.zeroize();
+        self.table.zeroize();
         self.acc.0.zeroize();
         self.acc.1.zeroize();
     }
@@ -705,78 +922,11 @@ impl Ghash {
     #[must_use]
     pub fn with_features(h_bytes: &[u8; 16], features: CpuFeatures) -> Self {
         let features = features.intersection(CpuFeatures::cached());
-        let h1 = bytes_to_pair(h_bytes);
-        let h2 = gf128_mul_portable(h1, h1);
-        let h3 = gf128_mul_portable(h2, h1);
-        let h4 = gf128_mul_portable(h2, h2);
-        let h5 = gf128_mul_portable(h4, h1);
-        let h6 = gf128_mul_portable(h4, h2);
-        let h7 = gf128_mul_portable(h4, h3);
-        let h8 = gf128_mul_portable(h4, h4);
-        let mut pairs = [(0u64, 0u64); 16];
-        pairs[..8].copy_from_slice(&[h1, h2, h3, h4, h5, h6, h7, h8]);
-
-        #[cfg(all(not(miri), target_arch = "x86_64"))]
-        let count = if features.contains(AVX512_VPCLMUL) {
-            let h9 = gf128_mul_portable(h8, h1);
-            let h10 = gf128_mul_portable(h8, h2);
-            let h11 = gf128_mul_portable(h8, h3);
-            let h12 = gf128_mul_portable(h8, h4);
-            let h13 = gf128_mul_portable(h8, h5);
-            let h14 = gf128_mul_portable(h8, h6);
-            let h15 = gf128_mul_portable(h8, h7);
-            let h16 = gf128_mul_portable(h8, h8);
-            pairs[8..16].copy_from_slice(&[h9, h10, h11, h12, h13, h14, h15, h16]);
-            16usize
-        } else {
-            8usize
-        };
-        #[cfg(not(all(not(miri), target_arch = "x86_64")))]
-        let count = 8usize;
-
-        let mut hp_ref = [[0u64; 2]; 16];
-        let mut hp_xor = [0u64; 16];
-        let mut i = 0usize;
-        while i < count {
-            if let (Some(r_slot), Some(x_slot), Some(&p)) =
-                (hp_ref.get_mut(i), hp_xor.get_mut(i), pairs.get(i))
-            {
-                let (rp, xp) = reflect_shift1_pair(p);
-                *r_slot = rp;
-                *x_slot = xp;
-            }
-            i += 1;
-        }
-        for p in &mut pairs {
-            p.0.zeroize();
-            p.1.zeroize();
-        }
         Self {
-            h: h1,
-            hp_ref,
-            hp_xor,
+            table: GhashTable::new(h_bytes),
             acc: (0, 0),
             features,
         }
-    }
-
-    #[cfg(all(not(miri), target_arch = "x86_64"))]
-    #[inline]
-    pub(crate) const fn hp_ref(&self) -> &[[u64; 2]; 16] {
-        &self.hp_ref
-    }
-
-    #[cfg(all(not(miri), target_arch = "x86_64"))]
-    #[inline]
-    pub(crate) const fn hp_xor(&self) -> &[u64; 16] {
-        &self.hp_xor
-    }
-
-    #[inline]
-    fn hp8(&self) -> (&[[u64; 2]; 8], &[u64; 8]) {
-        let r = self.hp_ref.first_chunk::<8>().unwrap_or(&[[0; 2]; 8]);
-        let x = self.hp_xor.first_chunk::<8>().unwrap_or(&[0; 8]);
-        (r, x)
     }
 
     /// Resets the running GHASH accumulator to zero while keeping precomputed `H` powers.
@@ -785,137 +935,18 @@ impl Ghash {
         self.acc = (0, 0);
     }
 
-    #[inline]
-    pub(crate) fn absorb_blocks_into(&self, acc: &mut (u64, u64), blocks: &[[u8; 16]]) {
-        if blocks.is_empty() {
-            return;
-        }
-        #[cfg(all(not(miri), target_arch = "x86_64"))]
-        if blocks.len() >= 16 && self.features.contains(AVX512_VPCLMUL) {
-            // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
-            #[allow(unsafe_code)]
-            unsafe {
-                __rcore_isa_avx512_vpclmul_ghash_blocks(&self.hp_ref, &self.hp_xor, acc, blocks);
-            }
-            return;
-        }
-
-        #[cfg(all(not(miri), target_arch = "x86_64"))]
-        if blocks.len() >= 8
-            && self
-                .features
-                .contains(CpuFeatures::X86_VPCLMULQDQ.union(CpuFeatures::X86_AVX2))
-        {
-            let (hp8, hx8) = self.hp8();
-            // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
-            #[allow(unsafe_code)]
-            unsafe {
-                __rcore_isa_vpclmul_ghash_blocks(hp8, hx8, acc, blocks);
-            }
-            return;
-        }
-
-        #[cfg(all(not(miri), target_arch = "x86_64"))]
-        if self
-            .features
-            .contains(CpuFeatures::X86_PCLMULQDQ.union(CpuFeatures::X86_SSSE3))
-        {
-            let (hp8, hx8) = self.hp8();
-            // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
-            #[allow(unsafe_code)]
-            unsafe {
-                __rcore_isa_pclmul_ghash_blocks(hp8, hx8, acc, blocks);
-            }
-            return;
-        }
-
-        #[cfg(all(not(miri), target_arch = "aarch64"))]
-        if self.features.contains(CpuFeatures::ARM_PMULL) {
-            let (hp8, hx8) = self.hp8();
-            // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
-            #[allow(unsafe_code)]
-            unsafe {
-                __rcore_isa_arm_pmull_ghash_blocks(hp8, hx8, acc, blocks);
-            }
-            return;
-        }
-
-        let _ = (self.hp8(), self.features);
-        for block in blocks {
-            let b = bytes_to_pair(block);
-            *acc = gf128_mul_portable((acc.0 ^ b.0, acc.1 ^ b.1), self.h);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn absorb_padded_into(&self, acc: &mut (u64, u64), data: &[u8]) {
-        let (blocks, rem) = data.as_chunks::<16>();
-        if !blocks.is_empty() {
-            self.absorb_blocks_into(acc, blocks);
-        }
-        if !rem.is_empty() {
-            let mut last = [0u8; 16];
-            if let Some(dst) = last.get_mut(..rem.len()) {
-                dst.copy_from_slice(rem);
-            }
-            self.absorb_blocks_into(acc, core::slice::from_ref(&last));
-            last.zeroize();
-        }
-    }
-
-    /// Computes `J0 = GHASH_H(IV || 0^(s+64) || [len(IV)_bits]_64)` without cloning `self`.
-    #[must_use]
-    pub(crate) fn hash_gcm_iv(&self, nonce: &[u8]) -> [u8; 16] {
-        let mut acc = (0u64, 0u64);
-        self.absorb_padded_into(&mut acc, nonce);
-        let mut len_block = [0u8; 16];
-        let bits = (nonce.len() as u64).wrapping_mul(8);
-        len_block[8..16].copy_from_slice(&bits.to_be_bytes());
-        self.absorb_blocks_into(&mut acc, core::slice::from_ref(&len_block));
-        let out = pair_to_bytes(acc);
-        acc.0.zeroize();
-        acc.1.zeroize();
-        out
-    }
-
-    /// Computes `GHASH_H(A || 0^v || C || 0^u || [len(A)_bits]_64 || [len(C)_bits]_64)` without cloning `self`.
-    #[must_use]
-    pub(crate) fn hash_gcm_aead(&self, aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        let mut acc = (0u64, 0u64);
-        self.absorb_padded_into(&mut acc, aad);
-        self.absorb_padded_into(&mut acc, ct);
-        self.finalize_gcm_lengths(acc, aad.len(), ct.len())
-    }
-
-    #[must_use]
-    #[inline]
-    pub(crate) fn finalize_gcm_lengths(
-        &self,
-        mut acc: (u64, u64),
-        aad_len: usize,
-        ct_len: usize,
-    ) -> [u8; 16] {
-        let mut len_block = [0u8; 16];
-        len_block[..8].copy_from_slice(&((aad_len as u64).wrapping_mul(8)).to_be_bytes());
-        len_block[8..16].copy_from_slice(&((ct_len as u64).wrapping_mul(8)).to_be_bytes());
-        self.absorb_blocks_into(&mut acc, core::slice::from_ref(&len_block));
-        let out = pair_to_bytes(acc);
-        acc.0.zeroize();
-        acc.1.zeroize();
-        out
-    }
-
     /// Feeds full 16-byte blocks into the GHASH state.
     pub fn update_blocks(&mut self, blocks: &[[u8; 16]]) {
         let mut acc = self.acc;
-        self.absorb_blocks_into(&mut acc, blocks);
+        self.table
+            .absorb_blocks_into(self.features, &mut acc, blocks);
         self.acc = acc;
     }
 
     /// Feeds `data` zero-padded to a 16-byte boundary per NIST SP 800-38D.
     pub fn update_padded(&mut self, data: &[u8]) {
         let mut acc = self.acc;
-        self.absorb_padded_into(&mut acc, data);
+        self.table.absorb_padded_into(self.features, &mut acc, data);
         self.acc = acc;
     }
 

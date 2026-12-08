@@ -35,7 +35,8 @@ use rcore_sys::sys::{close_fd, getrandom_fill, openat2_raw, read_fd};
 use rcore_sys::{ProcessArgs, ShardId, write_stderr_all, write_stdout_all};
 use rcore_time::{Clock, Duration, OsClock};
 use rcore_tls::{
-    ClientConfig as TlsClientConfig, ServerName, TlsConn, TlsStream, TrustStore, parse_pem_block,
+    ArenaTlsExt, ClientConfig as TlsClientConfig, ServerName, TlsStream, TrustStore,
+    parse_pem_block,
 };
 
 rcore_sys::entry!(main);
@@ -350,7 +351,7 @@ fn run_ws(
             .alloc_val(TlsClientConfig::new(ts_ref).with_alpn(&["http/1.1"]))
             .unwrap()
     });
-    let tls_slot = arena.alloc_val_with(TlsConn::new_client_unstarted).unwrap();
+    let (tls_slot, tls_hs, tls_rx) = arena.carve_tls_workspace().unwrap();
     let clock = arena.alloc_val(OsClock::from_args(args)).unwrap();
 
     let io_pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(32, 4096)).unwrap();
@@ -388,6 +389,8 @@ fn run_ws(
                 io_pool,
                 tcp,
                 tls_slot,
+                tls_hs,
+                tls_rx,
                 tcfg,
                 &sni,
                 clock.unix_now(),

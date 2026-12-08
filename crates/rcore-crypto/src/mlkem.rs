@@ -26,6 +26,8 @@ const ZETAS: [i16; 128] = build_zetas();
 const ZETAS_MONT: [i16; 128] = build_zetas_mont();
 /// `zeta^(2 * BitRev7(k) + 1) mod 3329` for `k in 0..128` (FIPS 203 Alg. 11).
 const GAMMAS: [i16; 128] = build_gammas();
+/// Centered Montgomery-scaled `(GAMMAS[k] * 2^16) mod+- 3329` in `[-1664, 1664]` for SIMD `MulNTT`.
+const GAMMAS_MONT: [i16; 128] = build_gammas_mont();
 
 const fn bitrev7(mut x: usize) -> u32 {
     let mut r = 0u32;
@@ -88,6 +90,21 @@ const fn build_gammas() -> [i16; 128] {
     let mut k = 0usize;
     while k < 128 {
         out[k] = pow_mod_q(17, 2 * bitrev7(k) + 1);
+        k += 1;
+    }
+    out
+}
+
+#[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
+const fn build_gammas_mont() -> [i16; 128] {
+    let mut out = [0i16; 128];
+    let mut k = 0usize;
+    while k < 128 {
+        let mut v = ((GAMMAS[k] as i32) << 16) % Q;
+        if v > Q / 2 {
+            v -= Q;
+        }
+        out[k] = v as i16;
         k += 1;
     }
     out
@@ -289,8 +306,22 @@ impl Poly {
     }
 
     /// FIPS 203 Algorithm 11 & 12: `MultiplyNTTs(self, rhs)` accumulated into `acc`.
-    #[allow(clippy::indexing_slicing)]
+    #[inline]
     fn mul_ntt_acc(&self, rhs: &Self, acc: &mut Self) {
+        self.mul_ntt_acc_with_features(rhs, acc, CpuFeatures::cached());
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    fn mul_ntt_acc_with_features(&self, rhs: &Self, acc: &mut Self, features: CpuFeatures) {
+        if crate::pq_simd::try_mlkem_mul_ntt_acc_with_features(
+            &self.0,
+            &rhs.0,
+            &mut acc.0,
+            &GAMMAS_MONT,
+            features,
+        ) {
+            return;
+        }
         for i in 0..128 {
             let a0 = i32::from(self.0[2 * i]);
             let a1 = i32::from(self.0[2 * i + 1]);
@@ -1128,6 +1159,7 @@ pub fn __audit_mlkem_poly_ops(a: &mut [i16; N], b: &[i16; N]) {
     pa.ntt_with_features(CpuFeatures::BASELINE);
     pb.ntt_with_features(CpuFeatures::BASELINE);
     let mut acc = Poly::default();
+    pa.mul_ntt_acc_with_features(&pb, &mut acc, CpuFeatures::BASELINE);
     pa.mul_ntt_acc(&pb, &mut acc);
     acc.inv_ntt_with_features(CpuFeatures::BASELINE);
     acc.ntt();
@@ -1135,21 +1167,37 @@ pub fn __audit_mlkem_poly_ops(a: &mut [i16; N], b: &[i16; N]) {
     *a = acc.0;
 }
 
-/// Dual-ISA NTT/INTT equivalence self-test (`CpuFeatures::BASELINE` vs `CpuFeatures::cached()`).
+/// Dual-ISA NTT/INTT/MulNTT equivalence self-test (`CpuFeatures::BASELINE` vs `CpuFeatures::cached()`).
 #[doc(hidden)]
 #[must_use]
 pub fn __test_mlkem_ntt_dual_isa(seed: &[u8; 32]) -> bool {
     let p_base = sample_ntt(seed, 0, 1);
-    let mut f_base = p_base;
-    let mut f_simd = p_base;
+    let q_base = sample_ntt(seed, 1, 2);
+    __test_mlkem_poly_dual_isa(&p_base.0, &q_base.0, &q_base.0)
+}
+
+/// Dual-ISA NTT/INTT/MulNTT equivalence self-test on caller-supplied polynomials in `[0, 3329)`.
+#[doc(hidden)]
+#[must_use]
+pub fn __test_mlkem_poly_dual_isa(a: &[i16; N], b: &[i16; N], init_acc: &[i16; N]) -> bool {
+    let mut f_base = Poly(*a);
+    let mut f_simd = Poly(*a);
     f_base.ntt_with_features(CpuFeatures::BASELINE);
     f_simd.ntt_with_features(CpuFeatures::cached());
     if f_base.0 != f_simd.0 {
         return false;
     }
+    let rhs = Poly(*b);
+    let mut acc_base = Poly(*init_acc);
+    let mut acc_simd = Poly(*init_acc);
+    f_base.mul_ntt_acc_with_features(&rhs, &mut acc_base, CpuFeatures::BASELINE);
+    f_simd.mul_ntt_acc_with_features(&rhs, &mut acc_simd, CpuFeatures::cached());
+    if acc_base.0 != acc_simd.0 {
+        return false;
+    }
     f_base.inv_ntt_with_features(CpuFeatures::BASELINE);
     f_simd.inv_ntt_with_features(CpuFeatures::cached());
-    f_base.0 == f_simd.0 && f_base.0 == p_base.0
+    f_base.0 == f_simd.0 && f_base.0 == *a
 }
 
 // =============================================================================

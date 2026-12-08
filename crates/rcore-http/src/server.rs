@@ -22,7 +22,10 @@ use rcore_rand::{Rng, Seed};
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::{Clock, Deadline, Duration, Instant, UnixTimestamp, format_http_date};
-use rcore_tls::{ServerConfig as TlsServerConfig, TlsConn, TlsStream};
+use rcore_tls::{
+    ArenaTlsExt, ServerConfig as TlsServerConfig, ServerName as TlsServerName, TlsConn, TlsPools,
+    TlsStream,
+};
 
 use crate::h1::{
     BodyFraming, ChunkStep, ChunkedDecoder, H1Error, H1ParseStatus, decode_http2_settings_header,
@@ -380,7 +383,7 @@ pub struct HttpServer<'a> {
     cfg: ServerConfig,
     io_pool: &'a IoPool<'a>,
     h2_pool: Option<Pool<'a, H2Session<'a>>>,
-    tls_pool: Option<Pool<'a, TlsConn>>,
+    tls_pools: Option<TlsPools<'a>>,
     date_cache: Cell<DateCache>,
     resp_scratch: RefCell<&'a mut [MaybeUninit<u8>]>,
     active_conns: Cell<u32>,
@@ -429,14 +432,14 @@ impl<'a> HttpServer<'a> {
             cfg,
             io_pool,
             h2_pool,
-            tls_pool: None,
+            tls_pools: None,
             date_cache: Cell::new(DateCache::new()),
             resp_scratch: RefCell::new(resp_scratch),
             active_conns: Cell::new(0),
         })
     }
 
-    /// Carves a shard-local `HttpServer` with pre-allocated HTTP/2 and PQ-first TLS 1.3 pools.
+    /// Carves a shard-local `HttpServer` with pre-allocated HTTP/2 and decoupled PQ-first TLS 1.3 pools.
     pub fn new_tls_in(
         arena: &mut Arena<'a>,
         io_pool: &'a IoPool<'a>,
@@ -444,12 +447,44 @@ impl<'a> HttpServer<'a> {
         max_h2_conns: u32,
         max_tls_conns: u32,
     ) -> Result<Self, AllocError> {
+        let max_hs = max_tls_conns.clamp(1, 128);
+        let max_rx = max_tls_conns.clamp(1, 256);
+        Self::new_tls_with_limits_in(
+            arena,
+            io_pool,
+            cfg,
+            max_h2_conns,
+            max_tls_conns,
+            max_hs,
+            max_rx,
+        )
+    }
+
+    /// Carves a shard-local `HttpServer` with explicit TLS session, concurrent-handshake, and RX-scratch limits.
+    pub fn new_tls_with_limits_in(
+        arena: &mut Arena<'a>,
+        io_pool: &'a IoPool<'a>,
+        cfg: ServerConfig,
+        max_h2_conns: u32,
+        max_tls_conns: u32,
+        max_concurrent_handshakes: u32,
+        max_rx_scratch: u32,
+    ) -> Result<Self, AllocError> {
         let mut srv = Self::new_in(arena, io_pool, cfg, max_h2_conns)?;
         if max_tls_conns > 0 {
-            srv.tls_pool =
-                Some(arena.carve_pool_aligned::<TlsConn>(max_tls_conns, Align::CACHE_LINE)?);
+            srv.tls_pools = Some(arena.carve_tls_pools(
+                max_tls_conns,
+                max_concurrent_handshakes.max(1),
+                max_rx_scratch.max(1),
+            )?);
         }
         Ok(srv)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn tls_pools(&self) -> Option<&TlsPools<'a>> {
+        self.tls_pools.as_ref()
     }
 
     #[must_use]
@@ -610,7 +645,7 @@ impl<'a> HttpServer<'a> {
                     let act = self.try_step_h1_head(
                         &stream,
                         &mut tx,
-                        false,
+                        None,
                         conn.raw_handle(),
                         ctx.now(),
                         clock,
@@ -679,6 +714,12 @@ impl<'a> HttpServer<'a> {
                 H1HeadAction::Error(err) => {
                     stats.protocol_errors = stats.protocol_errors.saturating_add(1);
                     self.send_simple_error(ctx, &conn, &mut tx, Version::Http11, err.status_code())
+                        .await;
+                    break 'conn;
+                }
+                H1HeadAction::StatusClose(err_code) => {
+                    stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                    self.send_simple_error(ctx, &conn, &mut tx, Version::Http11, err_code)
                         .await;
                     break 'conn;
                 }
@@ -962,21 +1003,23 @@ impl<'a> HttpServer<'a> {
         };
 
         let mut stats = ConnStats::default();
-        let Some(tls_pool) = &self.tls_pool else {
+        let Some(tls_pools) = &self.tls_pools else {
             let _ = ctx.close_raw(conn.into_raw(), None).await;
             return stats;
         };
-        let Some(mut tls_lease) = tls_pool.acquire_one_with(TlsConn::new_client_unstarted) else {
+        let Some(mut tls_lease) = tls_pools.acquire_session() else {
             let _ = ctx.close_raw(conn.into_raw(), None).await;
             return stats;
         };
 
         let hs_dl = Deadline::after(ctx.now(), self.cfg.header_read_timeout);
-        let Ok(mut tls) = TlsStream::accept(
+        let Ok(mut tls) = TlsStream::accept_pooled(
             ctx,
             self.io_pool,
             conn,
             &mut tls_lease,
+            &tls_pools.handshakes,
+            &tls_pools.rx_scratch,
             tls_cfg,
             clock.unix_now(),
             rng,
@@ -1020,6 +1063,7 @@ impl<'a> HttpServer<'a> {
                 self.serve_tls_h2_loop(
                     ctx,
                     &mut tls,
+                    tls_cfg,
                     &mut stream,
                     &mut tx,
                     clock,
@@ -1033,6 +1077,7 @@ impl<'a> HttpServer<'a> {
             self.serve_tls_h1_loop(
                 ctx,
                 &mut tls,
+                tls_cfg,
                 &mut stream,
                 &mut tx,
                 clock,
@@ -1055,6 +1100,7 @@ impl<'a> HttpServer<'a> {
         &self,
         ctx: ShardCtx<'a>,
         tls: &mut TlsStream<'_>,
+        tls_cfg: &TlsServerConfig<'_>,
         stream: &mut StreamBuf<'a>,
         tx: &mut TxSlot<'a>,
         clock: &C,
@@ -1080,7 +1126,7 @@ impl<'a> HttpServer<'a> {
                     let act = self.try_step_h1_head(
                         stream,
                         tx,
-                        true,
+                        Some((tls_cfg, tls.tls_conn())),
                         tls.tcp().raw_handle(),
                         ctx.now(),
                         clock,
@@ -1141,6 +1187,12 @@ impl<'a> HttpServer<'a> {
                 H1HeadAction::Error(err) => {
                     stats.protocol_errors = stats.protocol_errors.saturating_add(1);
                     self.send_tls_simple_error(ctx, tls, tx, Version::Http11, err.status_code())
+                        .await;
+                    break 'conn;
+                }
+                H1HeadAction::StatusClose(err_code) => {
+                    stats.protocol_errors = stats.protocol_errors.saturating_add(1);
+                    self.send_tls_simple_error(ctx, tls, tx, Version::Http11, err_code)
                         .await;
                     break 'conn;
                 }
@@ -1298,6 +1350,7 @@ impl<'a> HttpServer<'a> {
         &self,
         ctx: ShardCtx<'a>,
         tls: &mut TlsStream<'_>,
+        tls_cfg: &TlsServerConfig<'_>,
         stream: &mut StreamBuf<'a>,
         tx: &mut TxSlot<'a>,
         clock: &C,
@@ -1324,6 +1377,7 @@ impl<'a> HttpServer<'a> {
             let (has_out, conn_closed, more_pending_send) = self.drain_h2_batch(
                 stream,
                 tx,
+                Some((tls_cfg, tls.tls_conn())),
                 tls.tcp().raw_handle(),
                 ctx.now(),
                 clock,
@@ -1463,12 +1517,12 @@ impl<'a> HttpServer<'a> {
 
     /// Synchronous HTTP/1.x head parser + fast-path zero-copy response encoder.
     /// Kept non-async so `Headers<64>` and `ResponseBuilder` are never captured in the `Future`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn try_step_h1_head<'s, C, F>(
         &'s self,
         stream: &StreamBuf<'a>,
         tx: &mut TxSlot<'a>,
-        is_tls: bool,
+        tls_guard: Option<(&TlsServerConfig<'_>, &TlsConn)>,
         peer_handle: RawIoHandle,
         mono_now: Instant,
         clock: &C,
@@ -1479,6 +1533,7 @@ impl<'a> HttpServer<'a> {
         C: Clock + ?Sized,
         F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>),
     {
+        let is_tls = tls_guard.is_some();
         let readable = stream.readable();
         let mut req_headers = Headers::<DEFAULT_MAX_HEADERS>::new();
         match parse_request_head_into(readable, &mut req_headers, &self.cfg.limits) {
@@ -1514,6 +1569,54 @@ impl<'a> HttpServer<'a> {
                 let keep_alive = head.keep_alive
                     && (self.cfg.max_requests_per_conn == 0
                         || requests_served + 1 < u64::from(self.cfg.max_requests_per_conn));
+
+                if let Some((tls_cfg, tls_conn)) = tls_guard {
+                    let auth_str = head.host.map(|a| a.as_str()).or_else(|| {
+                        req_headers
+                            .get_known(WellKnownHeader::Host)
+                            .and_then(HeaderValue::as_str)
+                    });
+                    match verify_tls_http_authority(tls_cfg, tls_conn, auth_str, None) {
+                        TlsHostCheck::Allowed => {}
+                        TlsHostCheck::BadRequest => {
+                            return Some(H1HeadAction::Error(H1Error::InvalidHost));
+                        }
+                        TlsHostCheck::Misdirected => {
+                            if framing == BodyFraming::None {
+                                let date_hdr = self.cached_date(mono_now, clock);
+                                if let Some(tb) = tx.buf_mut() {
+                                    tb.clear();
+                                    let empty = Headers::<1>::new();
+                                    if tb
+                                        .write_with(|out| {
+                                            encode_response_head(
+                                                version,
+                                                StatusCode::MISDIRECTED_REQUEST,
+                                                &empty,
+                                                Some(0),
+                                                false,
+                                                keep_alive,
+                                                date_hdr.as_ref(),
+                                                out,
+                                            )
+                                        })
+                                        .is_ok()
+                                    {
+                                        return Some(H1HeadAction::SendDirect {
+                                            consume_len: head_len,
+                                            expect_continue: false,
+                                            keep_alive,
+                                            overflow: None,
+                                        });
+                                    }
+                                }
+                            }
+                            return Some(H1HeadAction::StatusClose(
+                                StatusCode::MISDIRECTED_REQUEST,
+                            ));
+                        }
+                    }
+                }
 
                 // Fast path: bodyless OR complete Content-Length body already resident in `stream`.
                 let inline_body_len = match framing {
@@ -1863,6 +1966,7 @@ impl<'a> HttpServer<'a> {
             let (has_out, conn_closed, more_pending_send) = self.drain_h2_batch(
                 stream,
                 tx,
+                None,
                 conn.raw_handle(),
                 ctx.now(),
                 clock,
@@ -1906,6 +2010,7 @@ impl<'a> HttpServer<'a> {
         &self,
         stream: &mut StreamBuf<'a>,
         tx: &mut TxSlot<'a>,
+        tls_guard: Option<(&TlsServerConfig<'_>, &TlsConn)>,
         peer_handle: RawIoHandle,
         mono_now: Instant,
         clock: &C,
@@ -2000,7 +2105,37 @@ impl<'a> HttpServer<'a> {
                                 stream_id,
                                 end_stream,
                             }) => {
-                                if end_stream {
+                                if let Some((tls_cfg, tls_conn)) = tls_guard
+                                    && let Some(err_status) =
+                                        check_h2_tls_authority(session, tls_cfg, tls_conn)
+                                {
+                                    let date_hdr = self.cached_date(mono_now, clock);
+                                    let empty = Headers::<1>::new();
+                                    if session
+                                        .conn
+                                        .send_response_headers(
+                                            stream_id,
+                                            err_status,
+                                            &empty,
+                                            date_hdr.as_ref(),
+                                            Some(0),
+                                            true,
+                                            out_buf,
+                                        )
+                                        .is_err()
+                                    {
+                                        conn_closed = true;
+                                        break;
+                                    }
+                                    if !end_stream {
+                                        let _ = session.conn.send_rst_stream(
+                                            stream_id,
+                                            H2ErrorCode::NoError,
+                                            out_buf,
+                                        );
+                                    }
+                                    stats.requests_served += 1;
+                                } else if end_stream {
                                     let date_hdr = self.cached_date(mono_now, clock);
                                     if !self.dispatch_h2_last_request(
                                         session,
@@ -2265,6 +2400,7 @@ enum H1HeadAction<'s, 'a> {
     Close,
     H2PriorKnowledge,
     Error(H1Error),
+    StatusClose(StatusCode),
     UpgradeH2c {
         head_len: usize,
         session: Lease<'s, H2Session<'a>>,
@@ -2283,6 +2419,74 @@ enum H1HeadAction<'s, 'a> {
         keep_alive: bool,
         expect_continue: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsHostCheck {
+    Allowed,
+    BadRequest,
+    Misdirected,
+}
+
+#[inline(never)]
+fn verify_tls_http_authority(
+    tls_cfg: &TlsServerConfig<'_>,
+    tls_conn: &TlsConn,
+    authority_opt: Option<&str>,
+    extra_host_hdr: Option<&str>,
+) -> TlsHostCheck {
+    let Some(auth_raw) = authority_opt else {
+        return TlsHostCheck::BadRequest;
+    };
+    if let Some(host_hdr) = extra_host_hdr
+        && !host_hdr.eq_ignore_ascii_case(auth_raw)
+    {
+        return TlsHostCheck::BadRequest;
+    }
+    let Ok(parsed_auth) = Authority::parse_http_host(auth_raw) else {
+        return TlsHostCheck::BadRequest;
+    };
+    let host_str = parsed_auth.host_str();
+    let clean = if host_str.starts_with('[') {
+        host_str
+    } else {
+        host_str.strip_suffix('.').unwrap_or(host_str)
+    };
+    let Ok(req_sn) = TlsServerName::parse(clean) else {
+        return TlsHostCheck::BadRequest;
+    };
+    if tls_cfg.authorize_http_authority(tls_conn, &req_sn, clean) {
+        TlsHostCheck::Allowed
+    } else {
+        TlsHostCheck::Misdirected
+    }
+}
+
+#[inline(never)]
+fn check_h2_tls_authority(
+    session: &H2Session<'_>,
+    tls_cfg: &TlsServerConfig<'_>,
+    tls_conn: &TlsConn,
+) -> Option<StatusCode> {
+    let req_hdrs = session.conn.last_request_headers()?;
+    let raw_storage = req_hdrs.storage.as_slice();
+    let mut host_hdr: Option<&str> = None;
+    for h in req_hdrs.headers.as_slice() {
+        if matches!(h.name, H2StoredName::Known(WellKnownHeader::Host)) {
+            host_hdr = core::str::from_utf8(span_bytes(raw_storage, h.value)).ok();
+            break;
+        }
+    }
+    let (auth_opt, extra_host) = if req_hdrs.authority().is_empty() {
+        (host_hdr, None)
+    } else {
+        (Some(req_hdrs.authority()), host_hdr)
+    };
+    match verify_tls_http_authority(tls_cfg, tls_conn, auth_opt, extra_host) {
+        TlsHostCheck::Allowed => None,
+        TlsHostCheck::BadRequest => Some(StatusCode::BAD_REQUEST),
+        TlsHostCheck::Misdirected => Some(StatusCode::MISDIRECTED_REQUEST),
+    }
 }
 
 struct TxSlot<'a> {

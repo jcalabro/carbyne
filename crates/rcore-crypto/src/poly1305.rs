@@ -1,5 +1,5 @@
 //! RFC 8439 Poly1305 one-time authenticator using constant-time 3-limb radix-2^44 portable
-//! arithmetic and runtime-dispatched `AVX2` 4-way vectorized radix-2^26 accumulation.
+//! arithmetic and runtime-dispatched `AVX2` / `NEON` 4-way vectorized radix-2^26 accumulation.
 //!
 //! Zero secret-dependent branches and volatile zeroization on [`Drop`].
 
@@ -295,7 +295,19 @@ impl Poly1305 {
                     self.absorb_4blocks(quad);
                 }
             }
-            #[cfg(not(all(not(miri), target_arch = "x86_64")))]
+            #[cfg(all(not(miri), target_arch = "aarch64"))]
+            if self.features.has_arm_neon() {
+                // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    __rcore_isa_arm_neon_poly1305_quads(&mut self.h, &self.r, &self.r_pows, quads);
+                }
+            } else {
+                for quad in quads {
+                    self.absorb_4blocks(quad);
+                }
+            }
+            #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
             {
                 let _ = self.features;
                 for quad in quads {
@@ -472,6 +484,72 @@ pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     mac.finalize()
 }
 
+#[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+const fn poly_r44_to_r26(mut a: [u64; 3]) -> [u64; 5] {
+    let mut i = 0;
+    while i < 2 {
+        let mut c = a[1] >> 44;
+        a[1] &= 0x0fff_ffff_ffff;
+        a[2] = a[2].wrapping_add(c);
+        c = a[2] >> 42;
+        a[2] &= 0x03ff_ffff_ffff;
+        a[0] = a[0].wrapping_add(c.wrapping_mul(5));
+        c = a[0] >> 44;
+        a[0] &= 0x0fff_ffff_ffff;
+        a[1] = a[1].wrapping_add(c);
+        i += 1;
+    }
+    [
+        a[0] & 0x3ff_ffff,
+        ((a[0] >> 26) | (a[1] << 18)) & 0x3ff_ffff,
+        (a[1] >> 8) & 0x3ff_ffff,
+        ((a[1] >> 34) | (a[2] << 10)) & 0x3ff_ffff,
+        a[2] >> 16,
+    ]
+}
+
+#[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+#[allow(clippy::indexing_slicing)]
+fn poly_pack_r26_to_r44(u: &mut [u64; 5]) -> [u64; 3] {
+    for _ in 0..2 {
+        let mut c = u[0] >> 26;
+        u[0] &= 0x3ff_ffff;
+        u[1] = u[1].wrapping_add(c);
+        c = u[1] >> 26;
+        u[1] &= 0x3ff_ffff;
+        u[2] = u[2].wrapping_add(c);
+        c = u[2] >> 26;
+        u[2] &= 0x3ff_ffff;
+        u[3] = u[3].wrapping_add(c);
+        c = u[3] >> 26;
+        u[3] &= 0x3ff_ffff;
+        u[4] = u[4].wrapping_add(c);
+        c = u[4] >> 26;
+        u[4] &= 0x3ff_ffff;
+        u[0] = u[0].wrapping_add(c.wrapping_mul(5));
+    }
+    let c0_last = u[0] >> 26;
+    u[0] &= 0x3ff_ffff;
+    u[1] = u[1].wrapping_add(c0_last);
+
+    let c1_last = u[1] >> 26;
+    u[1] &= 0x3ff_ffff;
+    u[2] = u[2].wrapping_add(c1_last);
+    let c2_last = u[2] >> 26;
+    u[2] &= 0x3ff_ffff;
+    u[3] = u[3].wrapping_add(c2_last);
+    let c3_last = u[3] >> 26;
+    u[3] &= 0x3ff_ffff;
+    u[4] = u[4].wrapping_add(c3_last);
+
+    [
+        u[0] | ((u[1] & 0x3_ffff) << 26),
+        (u[1] >> 18) | (u[2] << 8) | ((u[3] & 0x3ff) << 34),
+        (u[3] >> 10) | (u[4] << 16),
+    ]
+}
+
 /// Hardware `AVX2` 4-way parallel radix-2^26 `Poly1305` multi-block accumulator (`64` bytes/step).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
@@ -496,29 +574,6 @@ unsafe fn __rcore_isa_avx2_poly1305_quads(
         _mm256_slli_epi64, _mm256_srli_epi64, _mm256_storeu_si256, _mm256_unpackhi_epi64,
         _mm256_unpacklo_epi64,
     };
-
-    const fn r44_to_r26(mut a: [u64; 3]) -> [u64; 5] {
-        let mut i = 0;
-        while i < 2 {
-            let mut c = a[1] >> 44;
-            a[1] &= 0x0fff_ffff_ffff;
-            a[2] = a[2].wrapping_add(c);
-            c = a[2] >> 42;
-            a[2] &= 0x03ff_ffff_ffff;
-            a[0] = a[0].wrapping_add(c.wrapping_mul(5));
-            c = a[0] >> 44;
-            a[0] &= 0x0fff_ffff_ffff;
-            a[1] = a[1].wrapping_add(c);
-            i += 1;
-        }
-        [
-            a[0] & 0x3ff_ffff,
-            ((a[0] >> 26) | (a[1] << 18)) & 0x3ff_ffff,
-            (a[1] >> 8) & 0x3ff_ffff,
-            ((a[1] >> 34) | (a[2] << 10)) & 0x3ff_ffff,
-            a[2] >> 16,
-        ]
-    }
 
     #[target_feature(enable = "avx2")]
     #[unsafe(link_section = ".rcore_isa")]
@@ -615,11 +670,11 @@ unsafe fn __rcore_isa_avx2_poly1305_quads(
         [h0, h1, h2, h3, h4]
     }
 
-    let mut h26 = r44_to_r26(*h);
-    let mut r1 = r44_to_r26(*r);
-    let mut r2 = r44_to_r26(r_pows[0]);
-    let mut r3 = r44_to_r26(r_pows[1]);
-    let mut r4 = r44_to_r26(r_pows[2]);
+    let mut h26 = poly_r44_to_r26(*h);
+    let mut r1 = poly_r44_to_r26(*r);
+    let mut r2 = poly_r44_to_r26(r_pows[0]);
+    let mut r3 = poly_r44_to_r26(r_pows[1]);
+    let mut r4 = poly_r44_to_r26(r_pows[2]);
 
     let mask26 = _mm256_set1_epi64x(0x3ff_ffff);
     let hibit = _mm256_set1_epi64x(1 << 24);
@@ -704,44 +759,222 @@ unsafe fn __rcore_isa_avx2_poly1305_quads(
     }
     lanes.zeroize();
 
-    for _ in 0..2 {
-        let mut c = u[0] >> 26;
-        u[0] &= 0x3ff_ffff;
-        u[1] = u[1].wrapping_add(c);
-        c = u[1] >> 26;
-        u[1] &= 0x3ff_ffff;
-        u[2] = u[2].wrapping_add(c);
-        c = u[2] >> 26;
-        u[2] &= 0x3ff_ffff;
-        u[3] = u[3].wrapping_add(c);
-        c = u[3] >> 26;
-        u[3] &= 0x3ff_ffff;
-        u[4] = u[4].wrapping_add(c);
-        c = u[4] >> 26;
-        u[4] &= 0x3ff_ffff;
-        u[0] = u[0].wrapping_add(c.wrapping_mul(5));
+    *h = poly_pack_r26_to_r44(&mut u);
+
+    u.zeroize();
+    h26.zeroize();
+    r1.zeroize();
+    r2.zeroize();
+    r3.zeroize();
+    r4.zeroize();
+}
+
+/// Hardware `AArch64` `NEON` 4-way parallel radix-2^26 `Poly1305` multi-block accumulator (`64` bytes/step).
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+#[unsafe(link_section = ".rcore_isa")]
+#[inline(never)]
+#[allow(
+    unsafe_code,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+unsafe fn __rcore_isa_arm_neon_poly1305_quads(
+    h: &mut [u64; 3],
+    r: &[u64; 3],
+    r_pows: &[[u64; 3]; 3],
+    quads: &[[[u8; 16]; 4]],
+) {
+    use core::arch::aarch64::{
+        uint32x2_t, uint64x2_t, vaddq_u64, vaddvq_u64, vandq_u64, vdup_n_u32, vdupq_n_u64,
+        vld1_u32, vld1q_u8, vmlal_u32, vmovn_u64, vmull_u32, vorrq_u64, vreinterpretq_u64_u8,
+        vsetq_lane_u64, vshlq_n_u64, vshrq_n_u64, vtrn1q_u64, vtrn2q_u64,
+    };
+
+    #[target_feature(enable = "neon")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn load_pair_r26(
+        b0_bytes: &[u8; 16],
+        b1_bytes: &[u8; 16],
+        mask26: uint64x2_t,
+        hibit: uint64x2_t,
+    ) -> [uint64x2_t; 5] {
+        // SAFETY: `b0_bytes` is a 16-byte array.
+        let b0 = vreinterpretq_u64_u8(unsafe { vld1q_u8(b0_bytes.as_ptr()) });
+        // SAFETY: `b1_bytes` is a 16-byte array.
+        let b1 = vreinterpretq_u64_u8(unsafe { vld1q_u8(b1_bytes.as_ptr()) });
+        let t0 = vtrn1q_u64(b0, b1);
+        let t1 = vtrn2q_u64(b0, b1);
+        [
+            vandq_u64(t0, mask26),
+            vandq_u64(vshrq_n_u64::<26>(t0), mask26),
+            vandq_u64(
+                vorrq_u64(vshrq_n_u64::<52>(t0), vshlq_n_u64::<12>(t1)),
+                mask26,
+            ),
+            vandq_u64(vshrq_n_u64::<14>(t1), mask26),
+            vorrq_u64(vshrq_n_u64::<40>(t1), hibit),
+        ]
     }
-    let c0_last = u[0] >> 26;
-    u[0] &= 0x3ff_ffff;
-    u[1] = u[1].wrapping_add(c0_last);
 
-    // Note: `u[1]` can reach `2^26` on rare boundary carries (`u[1] >> 18` up to `256`), so fold
-    // `u[1] >> 26` into `u[2]` before bit-packing into radix-2^44!
-    let c1_last = u[1] >> 26;
-    u[1] &= 0x3ff_ffff;
-    u[2] = u[2].wrapping_add(c1_last);
-    let c2_last = u[2] >> 26;
-    u[2] &= 0x3ff_ffff;
-    u[3] = u[3].wrapping_add(c2_last);
-    let c3_last = u[3] >> 26;
-    u[3] &= 0x3ff_ffff;
-    u[4] = u[4].wrapping_add(c3_last);
+    #[target_feature(enable = "neon")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn mul_unreduced_pair(
+        u64v: &[uint64x2_t; 5],
+        rv: &[uint32x2_t; 5],
+        sv: &[uint32x2_t; 4],
+    ) -> [uint64x2_t; 5] {
+        let u = [
+            vmovn_u64(u64v[0]),
+            vmovn_u64(u64v[1]),
+            vmovn_u64(u64v[2]),
+            vmovn_u64(u64v[3]),
+            vmovn_u64(u64v[4]),
+        ];
+        macro_rules! dot5 {
+            ($b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr) => {{
+                let mut acc = vmull_u32(u[0], $b0);
+                acc = vmlal_u32(acc, u[1], $b1);
+                acc = vmlal_u32(acc, u[2], $b2);
+                acc = vmlal_u32(acc, u[3], $b3);
+                vmlal_u32(acc, u[4], $b4)
+            }};
+        }
+        [
+            dot5!(rv[0], sv[3], sv[2], sv[1], sv[0]),
+            dot5!(rv[1], rv[0], sv[3], sv[2], sv[1]),
+            dot5!(rv[2], rv[1], rv[0], sv[3], sv[2]),
+            dot5!(rv[3], rv[2], rv[1], rv[0], sv[3]),
+            dot5!(rv[4], rv[3], rv[2], rv[1], rv[0]),
+        ]
+    }
 
-    *h = [
-        u[0] | ((u[1] & 0x3_ffff) << 26),
-        (u[1] >> 18) | (u[2] << 8) | ((u[3] & 0x3ff) << 34),
-        (u[3] >> 10) | (u[4] << 16),
+    #[target_feature(enable = "neon")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn carry_reduce_pair(mut d: [uint64x2_t; 5], mask26: uint64x2_t) -> [uint64x2_t; 5] {
+        let c0 = vshrq_n_u64::<26>(d[0]);
+        let mut h0 = vandq_u64(d[0], mask26);
+        d[1] = vaddq_u64(d[1], c0);
+
+        let c1 = vshrq_n_u64::<26>(d[1]);
+        let mut h1 = vandq_u64(d[1], mask26);
+        d[2] = vaddq_u64(d[2], c1);
+
+        let c2 = vshrq_n_u64::<26>(d[2]);
+        let h2 = vandq_u64(d[2], mask26);
+        d[3] = vaddq_u64(d[3], c2);
+
+        let c3 = vshrq_n_u64::<26>(d[3]);
+        let h3 = vandq_u64(d[3], mask26);
+        d[4] = vaddq_u64(d[4], c3);
+
+        let c4 = vshrq_n_u64::<26>(d[4]);
+        let h4 = vandq_u64(d[4], mask26);
+
+        let c4_x5 = vaddq_u64(c4, vshlq_n_u64::<2>(c4));
+        h0 = vaddq_u64(h0, c4_x5);
+        let c0_2 = vshrq_n_u64::<26>(h0);
+        h0 = vandq_u64(h0, mask26);
+        h1 = vaddq_u64(h1, c0_2);
+
+        [h0, h1, h2, h3, h4]
+    }
+
+    #[target_feature(enable = "neon")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn pair_u32(a: u64, b: u64) -> uint32x2_t {
+        let arr = [a as u32, b as u32];
+        // SAFETY: `arr` is a 2-element `u32` array.
+        unsafe { vld1_u32(arr.as_ptr()) }
+    }
+
+    let mut h26 = poly_r44_to_r26(*h);
+    let mut r1 = poly_r44_to_r26(*r);
+    let mut r2 = poly_r44_to_r26(r_pows[0]);
+    let mut r3 = poly_r44_to_r26(r_pows[1]);
+    let mut r4 = poly_r44_to_r26(r_pows[2]);
+
+    let mask26 = vdupq_n_u64(0x3ff_ffff);
+    let hibit = vdupq_n_u64(1 << 24);
+    let zero = vdupq_n_u64(0);
+
+    let r4_v = [
+        vdup_n_u32(r4[0] as u32),
+        vdup_n_u32(r4[1] as u32),
+        vdup_n_u32(r4[2] as u32),
+        vdup_n_u32(r4[3] as u32),
+        vdup_n_u32(r4[4] as u32),
     ];
+    let s4_v = [
+        vdup_n_u32(r4[1].wrapping_mul(5) as u32),
+        vdup_n_u32(r4[2].wrapping_mul(5) as u32),
+        vdup_n_u32(r4[3].wrapping_mul(5) as u32),
+        vdup_n_u32(r4[4].wrapping_mul(5) as u32),
+    ];
+
+    let m0_lo = load_pair_r26(&quads[0][0], &quads[0][1], mask26, hibit);
+    let m0_hi = load_pair_r26(&quads[0][2], &quads[0][3], mask26, hibit);
+    let mut hv_lo = [
+        vaddq_u64(vsetq_lane_u64::<0>(h26[0], zero), m0_lo[0]),
+        vaddq_u64(vsetq_lane_u64::<0>(h26[1], zero), m0_lo[1]),
+        vaddq_u64(vsetq_lane_u64::<0>(h26[2], zero), m0_lo[2]),
+        vaddq_u64(vsetq_lane_u64::<0>(h26[3], zero), m0_lo[3]),
+        vaddq_u64(vsetq_lane_u64::<0>(h26[4], zero), m0_lo[4]),
+    ];
+    let mut hv_hi = m0_hi;
+
+    for quad in &quads[1..] {
+        hv_lo = carry_reduce_pair(mul_unreduced_pair(&hv_lo, &r4_v, &s4_v), mask26);
+        hv_hi = carry_reduce_pair(mul_unreduced_pair(&hv_hi, &r4_v, &s4_v), mask26);
+        let m_lo = load_pair_r26(&quad[0], &quad[1], mask26, hibit);
+        let m_hi = load_pair_r26(&quad[2], &quad[3], mask26, hibit);
+        for i in 0..5 {
+            hv_lo[i] = vaddq_u64(hv_lo[i], m_lo[i]);
+            hv_hi[i] = vaddq_u64(hv_hi[i], m_hi[i]);
+        }
+    }
+
+    let r_fin_lo = [
+        pair_u32(r4[0], r3[0]),
+        pair_u32(r4[1], r3[1]),
+        pair_u32(r4[2], r3[2]),
+        pair_u32(r4[3], r3[3]),
+        pair_u32(r4[4], r3[4]),
+    ];
+    let s_fin_lo = [
+        pair_u32(r4[1].wrapping_mul(5), r3[1].wrapping_mul(5)),
+        pair_u32(r4[2].wrapping_mul(5), r3[2].wrapping_mul(5)),
+        pair_u32(r4[3].wrapping_mul(5), r3[3].wrapping_mul(5)),
+        pair_u32(r4[4].wrapping_mul(5), r3[4].wrapping_mul(5)),
+    ];
+    let r_fin_hi = [
+        pair_u32(r2[0], r1[0]),
+        pair_u32(r2[1], r1[1]),
+        pair_u32(r2[2], r1[2]),
+        pair_u32(r2[3], r1[3]),
+        pair_u32(r2[4], r1[4]),
+    ];
+    let s_fin_hi = [
+        pair_u32(r2[1].wrapping_mul(5), r1[1].wrapping_mul(5)),
+        pair_u32(r2[2].wrapping_mul(5), r1[2].wrapping_mul(5)),
+        pair_u32(r2[3].wrapping_mul(5), r1[3].wrapping_mul(5)),
+        pair_u32(r2[4].wrapping_mul(5), r1[4].wrapping_mul(5)),
+    ];
+
+    let dfin_lo = mul_unreduced_pair(&hv_lo, &r_fin_lo, &s_fin_lo);
+    let dfin_hi = mul_unreduced_pair(&hv_hi, &r_fin_hi, &s_fin_hi);
+    let mut u = [0u64; 5];
+    for i in 0..5 {
+        u[i] = vaddvq_u64(vaddq_u64(dfin_lo[i], dfin_hi[i]));
+    }
+
+    *h = poly_pack_r26_to_r44(&mut u);
 
     u.zeroize();
     h26.zeroize();

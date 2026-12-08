@@ -710,11 +710,11 @@ unsafe fn __rcore_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
     }
 }
 
-/// Hardware `x86_64` AVX-512 + VAES + VPCLMULQDQ single-pass stitched `AES-GCM` encryption kernel.
+/// Hardware `x86_64` AVX-512 + VAES + VPCLMULQDQ single-pass stitched `AES-GCM` encrypt/decrypt kernel.
 ///
-/// Encrypts `512` bytes (`8 x __m512i`) per iteration with all `NR_PLUS_1` round keys in `zmm`
-/// registers, stores ciphertext once, and feeds the ciphertext ZMM vectors directly into 16-way
-/// `VPCLMULQDQ` GHASH without reloading from memory.
+/// Processes `512` bytes (`8 x __m512i`) per iteration with all `NR_PLUS_1` round keys in `zmm`
+/// registers, stores output once, and feeds ciphertext ZMM vectors directly into 16-way
+/// `VPCLMULQDQ` GHASH without a second memory pass.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes,vpclmulqdq")]
 #[unsafe(link_section = ".rcore_isa")]
@@ -728,10 +728,9 @@ unsafe fn __rcore_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
     clippy::too_many_lines,
     clippy::too_many_arguments
 )]
-unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_enc<const NR_PLUS_1: usize>(
+unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_crypt<const NR_PLUS_1: usize, const DECRYPT: bool>(
     rks: &[[u8; 16]; NR_PLUS_1],
-    hp_ref: &[[u64; 2]; 16],
-    hp_xor: &[u64; 16],
+    hp_ref: &[[u64; 2]; 8],
     iv_prefix: [u8; 12],
     counter: &mut u32,
     acc: &mut (u64, u64),
@@ -741,10 +740,11 @@ unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_enc<const NR_PLUS_1: usize>(
         __m128i, __m512i, _mm_clmulepi64_si128, _mm_loadu_si128, _mm_set_epi64x, _mm_shuffle_epi32,
         _mm_slli_si128, _mm_srli_si128, _mm_storeu_si128, _mm_xor_si128, _mm256_castsi256_si128,
         _mm256_extracti128_si256, _mm256_xor_si256, _mm512_add_epi32, _mm512_aesenc_epi128,
-        _mm512_aesenclast_epi128, _mm512_broadcast_i32x4, _mm512_bsrli_epi128,
-        _mm512_castsi512_si256, _mm512_clmulepi64_epi128, _mm512_extracti64x4_epi64,
-        _mm512_loadu_si512, _mm512_set_epi32, _mm512_set_epi64, _mm512_shuffle_epi8,
-        _mm512_storeu_si512, _mm512_xor_si512, _mm512_zextsi128_si512,
+        _mm512_aesenclast_epi128, _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_bslli_epi128,
+        _mm512_bsrli_epi128, _mm512_castsi512_si256, _mm512_clmulepi64_epi128,
+        _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_set_epi32, _mm512_set_epi64,
+        _mm512_shuffle_epi8, _mm512_shuffle_epi32, _mm512_storeu_si512, _mm512_xor_si512,
+        _mm512_zextsi128_si512,
     };
     #[repr(C, align(64))]
     struct Ghash512Pows {
@@ -764,21 +764,27 @@ unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_enc<const NR_PLUS_1: usize>(
     #[target_feature(enable = "avx512f,vaes")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
-    fn finish_store512(base: *mut u8, off: usize, bi: __m512i, kl: __m512i) -> __m512i {
+    fn finish_store512<const DEC: bool>(
+        base: *mut u8,
+        off: usize,
+        bi: __m512i,
+        kl: __m512i,
+    ) -> __m512i {
         // SAFETY: caller guarantees `off + 64` is within `base`'s writable chunk.
         let ptr = unsafe { base.add(off) }.cast::<__m512i>();
         // SAFETY: `ptr` points to 64 readable bytes.
-        let pt = unsafe { _mm512_loadu_si512(ptr) };
-        let ct = _mm512_xor_si512(pt, _mm512_aesenclast_epi128(bi, kl));
+        let inp = unsafe { _mm512_loadu_si512(ptr) };
+        let ks = _mm512_aesenclast_epi128(bi, kl);
+        let out = _mm512_xor_si512(inp, ks);
         // SAFETY: `ptr` points to 64 writable bytes.
-        unsafe { _mm512_storeu_si512(ptr, ct) };
-        ct
+        unsafe { _mm512_storeu_si512(ptr, out) };
+        if DEC { inp } else { out }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
-    fn pack_h4(hp: &[[u64; 2]; 16], base_high: usize) -> __m512i {
+    fn pack_h4(hp: &[[u64; 2]; 8], base_high: usize) -> __m512i {
         _mm512_set_epi64(
             hp[base_high - 4][1] as i64,
             hp[base_high - 4][0] as i64,
@@ -794,17 +800,25 @@ unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_enc<const NR_PLUS_1: usize>(
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
-    fn pack_m4(hx: &[u64; 16], base_high: usize) -> __m512i {
-        _mm512_set_epi64(
-            0,
-            hx[base_high - 4] as i64,
-            0,
-            hx[base_high - 3] as i64,
-            0,
-            hx[base_high - 2] as i64,
-            0,
-            hx[base_high - 1] as i64,
-        )
+    fn derive_m512(p: __m512i, low64_mask: __m512i) -> __m512i {
+        _mm512_and_si512(_mm512_xor_si512(p, _mm512_bsrli_epi128::<8>(p)), low64_mask)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
+    #[unsafe(link_section = ".rcore_isa")]
+    #[inline]
+    fn mul_h8_512(p: __m512i, h8_512: __m512i, m8_512: __m512i, poly512: __m512i) -> __m512i {
+        let lo = _mm512_clmulepi64_epi128::<0x00>(p, h8_512);
+        let hi = _mm512_clmulepi64_epi128::<0x11>(p, h8_512);
+        let px = _mm512_xor_si512(p, _mm512_bsrli_epi128::<8>(p));
+        let mid_raw = _mm512_clmulepi64_epi128::<0x00>(px, m8_512);
+        let mid = _mm512_xor_si512(mid_raw, _mm512_xor_si512(lo, hi));
+        let lo_f = _mm512_xor_si512(lo, _mm512_bslli_epi128::<8>(mid));
+        let hi_f = _mm512_xor_si512(hi, _mm512_bsrli_epi128::<8>(mid));
+        let t1 = _mm512_clmulepi64_epi128::<0x10>(lo_f, poly512);
+        let s1 = _mm512_xor_si512(_mm512_shuffle_epi32::<0x4E>(lo_f), t1);
+        let t2 = _mm512_clmulepi64_epi128::<0x10>(s1, poly512);
+        _mm512_xor_si512(hi_f, _mm512_xor_si512(_mm512_shuffle_epi32::<0x4E>(s1), t2))
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
@@ -919,18 +933,33 @@ unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_enc<const NR_PLUS_1: usize>(
     let rk13 = bcast_rk(rks, 13);
     let rk14 = bcast_rk(rks, 14);
 
+    let poly512 = _mm512_set_epi64(
+        0xC200_0000_0000_0000_u64 as i64,
+        0,
+        0xC200_0000_0000_0000_u64 as i64,
+        0,
+        0xC200_0000_0000_0000_u64 as i64,
+        0,
+        0xC200_0000_0000_0000_u64 as i64,
+        0,
+    );
+    let low64_mask = _mm512_set_epi64(0, -1, 0, -1, 0, -1, 0, -1);
+    let h8_lo = hp_ref[7][0] as i64;
+    let h8_hi = hp_ref[7][1] as i64;
+    let h8_x = (hp_ref[7][0] ^ hp_ref[7][1]) as i64;
+    let h8_512 = _mm512_set_epi64(h8_hi, h8_lo, h8_hi, h8_lo, h8_hi, h8_lo, h8_hi, h8_lo);
+    let m8_512 = _mm512_set_epi64(0, h8_x, 0, h8_x, 0, h8_x, 0, h8_x);
+    let p_8_5 = pack_h4(hp_ref, 8);
+    let p_4_1 = pack_h4(hp_ref, 4);
+    let p_16_13 = mul_h8_512(p_8_5, h8_512, m8_512, poly512);
+    let p_12_9 = mul_h8_512(p_4_1, h8_512, m8_512, poly512);
     let mut pows = Ghash512Pows {
-        p: [
-            pack_h4(hp_ref, 16),
-            pack_h4(hp_ref, 12),
-            pack_h4(hp_ref, 8),
-            pack_h4(hp_ref, 4),
-        ],
+        p: [p_16_13, p_12_9, p_8_5, p_4_1],
         m: [
-            pack_m4(hp_xor, 16),
-            pack_m4(hp_xor, 12),
-            pack_m4(hp_xor, 8),
-            pack_m4(hp_xor, 4),
+            derive_m512(p_16_13, low64_mask),
+            derive_m512(p_12_9, low64_mask),
+            derive_m512(p_8_5, low64_mask),
+            derive_m512(p_4_1, low64_mask),
         ],
     };
 
@@ -1076,16 +1105,16 @@ unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_enc<const NR_PLUS_1: usize>(
         };
 
         let base = chunk32.as_mut_ptr();
-        let ct0 = finish_store512(base, 0, b0, kl);
-        let ct1 = finish_store512(base, 64, b1, kl);
-        let ct2 = finish_store512(base, 128, b2, kl);
-        let ct3 = finish_store512(base, 192, b3, kl);
-        let ct4 = finish_store512(base, 256, b4, kl);
-        let ct5 = finish_store512(base, 320, b5, kl);
-        let ct6 = finish_store512(base, 384, b6, kl);
-        let ct7 = finish_store512(base, 448, b7, kl);
-
+        let ct0 = finish_store512::<DECRYPT>(base, 0, b0, kl);
+        let ct1 = finish_store512::<DECRYPT>(base, 64, b1, kl);
+        let ct2 = finish_store512::<DECRYPT>(base, 128, b2, kl);
+        let ct3 = finish_store512::<DECRYPT>(base, 192, b3, kl);
         y = ghash_step_16(y, ct0, ct1, ct2, ct3, &pows, bswap_ghash, poly128);
+
+        let ct4 = finish_store512::<DECRYPT>(base, 256, b4, kl);
+        let ct5 = finish_store512::<DECRYPT>(base, 320, b5, kl);
+        let ct6 = finish_store512::<DECRYPT>(base, 384, b6, kl);
+        let ct7 = finish_store512::<DECRYPT>(base, 448, b7, kl);
         y = ghash_step_16(y, ct4, ct5, ct6, ct7, &pows, bswap_ghash, poly128);
     }
 
@@ -1135,10 +1164,10 @@ unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_enc<const NR_PLUS_1: usize>(
         };
 
         let base = chunk16.as_mut_ptr();
-        let ct0 = finish_store512(base, 0, b0, kl);
-        let ct1 = finish_store512(base, 64, b1, kl);
-        let ct2 = finish_store512(base, 128, b2, kl);
-        let ct3 = finish_store512(base, 192, b3, kl);
+        let ct0 = finish_store512::<DECRYPT>(base, 0, b0, kl);
+        let ct1 = finish_store512::<DECRYPT>(base, 64, b1, kl);
+        let ct2 = finish_store512::<DECRYPT>(base, 128, b2, kl);
+        let ct3 = finish_store512::<DECRYPT>(base, 192, b3, kl);
 
         y = ghash_step_16(y, ct0, ct1, ct2, ct3, &pows, bswap_ghash, poly128);
     }
@@ -1149,11 +1178,16 @@ unsafe fn __rcore_isa_avx512_vaes_vpclmul_gcm_enc<const NR_PLUS_1: usize>(
     *acc = (pair_out[1], pair_out[0]);
     pair_out.zeroize();
 
-    // SAFETY: `pows` is `8 * 64 = 512` POD bytes on the stack.
-    let pows_bytes = unsafe {
-        core::slice::from_raw_parts_mut((&raw mut pows).cast::<u8>(), size_of_val(&pows))
-    };
-    crate::secret::zeroize_bytes(pows_bytes);
+    let zero512 = _mm512_xor_si512(poly512, poly512);
+    for slot in &mut pows.p {
+        // SAFETY: `slot` is an aligned writable `__m512i` on the stack.
+        unsafe { core::ptr::write_volatile(slot, zero512) };
+    }
+    for slot in &mut pows.m {
+        // SAFETY: `slot` is an aligned writable `__m512i` on the stack.
+        unsafe { core::ptr::write_volatile(slot, zero512) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     processed
 }
 
@@ -1613,11 +1647,9 @@ unsafe fn __rcore_isa_arm_aes_ctr32_xor<const NR_PLUS_1: usize>(
     }
 }
 
-/// Expanded AES-256 key schedule (both byte round keys for hardware AES and bitsliced round keys
-/// for constant-time portable execution). Automatically zeroized on [`Drop`].
+/// Expanded AES-256 key schedule (240-byte round keys + ISA dispatch mask). Automatically zeroized on [`Drop`].
 pub struct Aes256 {
     rks: [[u8; 16]; 15],
-    rks_bs: [[u64; 8]; 15],
     features: CpuFeatures,
 }
 
@@ -1631,7 +1663,6 @@ impl Zeroize for Aes256 {
     #[inline]
     fn zeroize(&mut self) {
         self.rks.zeroize();
-        self.rks_bs.zeroize();
     }
 }
 
@@ -1640,6 +1671,15 @@ impl Drop for Aes256 {
     fn drop(&mut self) {
         self.zeroize();
     }
+}
+
+#[inline]
+fn pack_round_keys_bs<const N: usize>(rks: &[[u8; 16]; N]) -> [[u64; 8]; N] {
+    let mut rks_bs = [[0u64; 8]; N];
+    for (dst, rk) in rks_bs.iter_mut().zip(rks.iter()) {
+        *dst = pack_round_key(rk);
+    }
+    rks_bs
 }
 
 impl Aes256 {
@@ -1658,19 +1698,12 @@ impl Aes256 {
     pub fn with_features(key: &[u8; 32], features: CpuFeatures) -> Self {
         let features = features.intersection(CpuFeatures::cached());
         let rks = expand_aes256_keys(key);
-        let mut rks_bs = [[0u64; 8]; 15];
-        // Skip bitsliced key packing when hardware AES is active (saves key-setup time).
-        let use_hw = has_hw_aes(features);
-        if !use_hw {
-            for (dst, rk) in rks_bs.iter_mut().zip(rks.iter()) {
-                *dst = pack_round_key(rk);
-            }
-        }
-        Self {
-            rks,
-            rks_bs,
-            features,
-        }
+        Self { rks, features }
+    }
+
+    #[inline]
+    pub(crate) const fn features(&self) -> CpuFeatures {
+        self.features
     }
 
     /// Encrypts a single 16-byte block.
@@ -1689,7 +1722,9 @@ impl Aes256 {
             #[allow(unsafe_code)]
             return unsafe { __rcore_isa_arm_aes_encrypt_block(&self.rks, block) };
         }
-        let mut out4 = encrypt_4blocks_portable(&self.rks_bs, &[block, [0; 16], [0; 16], [0; 16]]);
+        let mut rks_bs = pack_round_keys_bs(&self.rks);
+        let mut out4 = encrypt_4blocks_portable(&rks_bs, &[block, [0; 16], [0; 16], [0; 16]]);
+        rks_bs.zeroize();
         let res = out4[0];
         out4.zeroize();
         res
@@ -1703,22 +1738,24 @@ impl Aes256 {
             }
             return;
         }
+        let mut rks_bs = pack_round_keys_bs(&self.rks);
         let (quads, rem) = blocks.as_chunks_mut::<4>();
         for quad in quads {
-            *quad = encrypt_4blocks_portable(&self.rks_bs, quad);
+            *quad = encrypt_4blocks_portable(&rks_bs, quad);
         }
         if !rem.is_empty() {
             let mut pad = [[0u8; 16]; 4];
             for (dst, src) in pad.iter_mut().zip(rem.iter()) {
                 *dst = *src;
             }
-            let mut enc = encrypt_4blocks_portable(&self.rks_bs, &pad);
+            let mut enc = encrypt_4blocks_portable(&rks_bs, &pad);
             pad.zeroize();
             for (dst, src) in rem.iter_mut().zip(enc.iter()) {
                 *dst = *src;
             }
             enc.zeroize();
         }
+        rks_bs.zeroize();
     }
 
     /// Encrypts `buf` in-place in AES-256-CTR32 mode (`inc32` big-endian counter in bytes 12..16).
@@ -1780,7 +1817,7 @@ impl Aes256 {
     /// Single-pass stitched CTR-32 encryption + GHASH computation (eliminates second memory pass).
     pub(crate) fn ctr32_ghash_encrypt_in_place(
         &self,
-        ghash: &crate::ghash::Ghash,
+        ghash: &crate::ghash::GhashTable,
         iv_prefix: [u8; 12],
         counter: u32,
         aad: &[u8],
@@ -1791,14 +1828,13 @@ impl Aes256 {
             let mut ctr = counter;
             let total_ct_len = buf.len();
             let mut acc = (0u64, 0u64);
-            ghash.absorb_padded_into(&mut acc, aad);
+            ghash.absorb_padded_into(self.features, &mut acc, aad);
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
             #[allow(unsafe_code)]
             let done = unsafe {
-                __rcore_isa_avx512_vaes_vpclmul_gcm_enc(
+                __rcore_isa_avx512_vaes_vpclmul_gcm_crypt::<_, false>(
                     &self.rks,
                     ghash.hp_ref(),
-                    ghash.hp_xor(),
                     iv_prefix,
                     &mut ctr,
                     &mut acc,
@@ -1813,20 +1849,61 @@ impl Aes256 {
                 unsafe {
                     __rcore_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut ctr, tail);
                 }
-                ghash.absorb_padded_into(&mut acc, tail);
+                ghash.absorb_padded_into(self.features, &mut acc, tail);
             }
-            return ghash.finalize_gcm_lengths(acc, aad.len(), total_ct_len);
+            return ghash.finalize_gcm_lengths(self.features, acc, aad.len(), total_ct_len);
         }
 
         self.ctr32_xor_in_place(iv_prefix, counter, buf);
-        ghash.hash_gcm_aead(aad, buf)
+        ghash.hash_gcm_aead(self.features, aad, buf)
+    }
+
+    /// Single-pass stitched GHASH + CTR-32 decryption when AVX-512 `VAES+VPCLMULQDQ` is available.
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    pub(crate) fn ctr32_ghash_decrypt_in_place_hw(
+        &self,
+        ghash: &crate::ghash::GhashTable,
+        iv_prefix: [u8; 12],
+        counter: u32,
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Option<[u8; 16]> {
+        if buf.len() < 256 || !self.features.contains(AVX512_VAES_VPCLMUL) {
+            return None;
+        }
+        let mut ctr = counter;
+        let total_ct_len = buf.len();
+        let mut acc = (0u64, 0u64);
+        ghash.absorb_padded_into(self.features, &mut acc, aad);
+        // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
+        #[allow(unsafe_code)]
+        let done = unsafe {
+            __rcore_isa_avx512_vaes_vpclmul_gcm_crypt::<_, true>(
+                &self.rks,
+                ghash.hp_ref(),
+                iv_prefix,
+                &mut ctr,
+                &mut acc,
+                buf,
+            )
+        };
+        if let Some(tail) = buf.get_mut(done..)
+            && !tail.is_empty()
+        {
+            ghash.absorb_padded_into(self.features, &mut acc, tail);
+            // SAFETY: `AVX512_VAES_VPCLMUL` implies AES-NI.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut ctr, tail);
+            }
+        }
+        Some(ghash.finalize_gcm_lengths(self.features, acc, aad.len(), total_ct_len))
     }
 }
 
 /// Expanded AES-128 key schedule. Automatically zeroized on [`Drop`].
 pub struct Aes128 {
     rks: [[u8; 16]; 11],
-    rks_bs: [[u64; 8]; 11],
     features: CpuFeatures,
 }
 
@@ -1840,7 +1917,6 @@ impl Zeroize for Aes128 {
     #[inline]
     fn zeroize(&mut self) {
         self.rks.zeroize();
-        self.rks_bs.zeroize();
     }
 }
 
@@ -1867,18 +1943,12 @@ impl Aes128 {
     pub fn with_features(key: &[u8; 16], features: CpuFeatures) -> Self {
         let features = features.intersection(CpuFeatures::cached());
         let rks = expand_aes128_keys(key);
-        let mut rks_bs = [[0u64; 8]; 11];
-        let use_hw = has_hw_aes(features);
-        if !use_hw {
-            for (dst, rk) in rks_bs.iter_mut().zip(rks.iter()) {
-                *dst = pack_round_key(rk);
-            }
-        }
-        Self {
-            rks,
-            rks_bs,
-            features,
-        }
+        Self { rks, features }
+    }
+
+    #[inline]
+    pub(crate) const fn features(&self) -> CpuFeatures {
+        self.features
     }
 
     /// Encrypts a single 16-byte block.
@@ -1897,7 +1967,9 @@ impl Aes128 {
             #[allow(unsafe_code)]
             return unsafe { __rcore_isa_arm_aes_encrypt_block(&self.rks, block) };
         }
-        let mut out4 = encrypt_4blocks_portable(&self.rks_bs, &[block, [0; 16], [0; 16], [0; 16]]);
+        let mut rks_bs = pack_round_keys_bs(&self.rks);
+        let mut out4 = encrypt_4blocks_portable(&rks_bs, &[block, [0; 16], [0; 16], [0; 16]]);
+        rks_bs.zeroize();
         let res = out4[0];
         out4.zeroize();
         res
@@ -1911,22 +1983,24 @@ impl Aes128 {
             }
             return;
         }
+        let mut rks_bs = pack_round_keys_bs(&self.rks);
         let (quads, rem) = blocks.as_chunks_mut::<4>();
         for quad in quads {
-            *quad = encrypt_4blocks_portable(&self.rks_bs, quad);
+            *quad = encrypt_4blocks_portable(&rks_bs, quad);
         }
         if !rem.is_empty() {
             let mut pad = [[0u8; 16]; 4];
             for (dst, src) in pad.iter_mut().zip(rem.iter()) {
                 *dst = *src;
             }
-            let mut enc = encrypt_4blocks_portable(&self.rks_bs, &pad);
+            let mut enc = encrypt_4blocks_portable(&rks_bs, &pad);
             pad.zeroize();
             for (dst, src) in rem.iter_mut().zip(enc.iter()) {
                 *dst = *src;
             }
             enc.zeroize();
         }
+        rks_bs.zeroize();
     }
 
     /// Encrypts `buf` in-place in AES-128-CTR32 mode.
@@ -1989,7 +2063,7 @@ impl Aes128 {
     /// Single-pass stitched CTR-32 encryption + GHASH computation (eliminates second memory pass).
     pub(crate) fn ctr32_ghash_encrypt_in_place(
         &self,
-        ghash: &crate::ghash::Ghash,
+        ghash: &crate::ghash::GhashTable,
         iv_prefix: [u8; 12],
         counter: u32,
         aad: &[u8],
@@ -2000,14 +2074,13 @@ impl Aes128 {
             let mut ctr = counter;
             let total_ct_len = buf.len();
             let mut acc = (0u64, 0u64);
-            ghash.absorb_padded_into(&mut acc, aad);
+            ghash.absorb_padded_into(self.features, &mut acc, aad);
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
             #[allow(unsafe_code)]
             let done = unsafe {
-                __rcore_isa_avx512_vaes_vpclmul_gcm_enc(
+                __rcore_isa_avx512_vaes_vpclmul_gcm_crypt::<_, false>(
                     &self.rks,
                     ghash.hp_ref(),
-                    ghash.hp_xor(),
                     iv_prefix,
                     &mut ctr,
                     &mut acc,
@@ -2022,13 +2095,55 @@ impl Aes128 {
                 unsafe {
                     __rcore_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut ctr, tail);
                 }
-                ghash.absorb_padded_into(&mut acc, tail);
+                ghash.absorb_padded_into(self.features, &mut acc, tail);
             }
-            return ghash.finalize_gcm_lengths(acc, aad.len(), total_ct_len);
+            return ghash.finalize_gcm_lengths(self.features, acc, aad.len(), total_ct_len);
         }
 
         self.ctr32_xor_in_place(iv_prefix, counter, buf);
-        ghash.hash_gcm_aead(aad, buf)
+        ghash.hash_gcm_aead(self.features, aad, buf)
+    }
+
+    /// Single-pass stitched GHASH + CTR-32 decryption when AVX-512 `VAES+VPCLMULQDQ` is available.
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    pub(crate) fn ctr32_ghash_decrypt_in_place_hw(
+        &self,
+        ghash: &crate::ghash::GhashTable,
+        iv_prefix: [u8; 12],
+        counter: u32,
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Option<[u8; 16]> {
+        if buf.len() < 256 || !self.features.contains(AVX512_VAES_VPCLMUL) {
+            return None;
+        }
+        let mut ctr = counter;
+        let total_ct_len = buf.len();
+        let mut acc = (0u64, 0u64);
+        ghash.absorb_padded_into(self.features, &mut acc, aad);
+        // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
+        #[allow(unsafe_code)]
+        let done = unsafe {
+            __rcore_isa_avx512_vaes_vpclmul_gcm_crypt::<_, true>(
+                &self.rks,
+                ghash.hp_ref(),
+                iv_prefix,
+                &mut ctr,
+                &mut acc,
+                buf,
+            )
+        };
+        if let Some(tail) = buf.get_mut(done..)
+            && !tail.is_empty()
+        {
+            ghash.absorb_padded_into(self.features, &mut acc, tail);
+            // SAFETY: `AVX512_VAES_VPCLMUL` implies AES-NI.
+            #[allow(unsafe_code)]
+            unsafe {
+                __rcore_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut ctr, tail);
+            }
+        }
+        Some(ghash.finalize_gcm_lengths(self.features, acc, aad.len(), total_ct_len))
     }
 }
 
@@ -2072,6 +2187,7 @@ fn ctr32_xor_portable(cipher: &Aes256, iv_prefix: [u8; 12], mut counter: u32, bu
     }
 
     // 4-block parallel bitsliced CTR!
+    let mut rks_bs = pack_round_keys_bs(&cipher.rks);
     let mut ctrs = [[0u8; 16]; 4];
     for c in &mut ctrs {
         c[..12].copy_from_slice(&iv_prefix);
@@ -2084,7 +2200,7 @@ fn ctr32_xor_portable(cipher: &Aes256, iv_prefix: [u8; 12], mut counter: u32, bu
             c[12..16].copy_from_slice(&ci.to_be_bytes());
         }
         counter = counter.wrapping_add(4);
-        let mut ks = encrypt_4blocks_portable(&cipher.rks_bs, &ctrs);
+        let mut ks = encrypt_4blocks_portable(&rks_bs, &ctrs);
         for (blk_idx, ks_blk) in ks.iter().enumerate() {
             if let Some(dst) = batch.get_mut(blk_idx * 16..blk_idx * 16 + 16) {
                 for (d, &s) in dst.iter_mut().zip(ks_blk.iter()) {
@@ -2100,7 +2216,7 @@ fn ctr32_xor_portable(cipher: &Aes256, iv_prefix: [u8; 12], mut counter: u32, bu
             let ci = counter.wrapping_add(i as u32);
             c[12..16].copy_from_slice(&ci.to_be_bytes());
         }
-        let mut ks = encrypt_4blocks_portable(&cipher.rks_bs, &ctrs);
+        let mut ks = encrypt_4blocks_portable(&rks_bs, &ctrs);
         for ks_blk in &ks {
             if tail.is_empty() {
                 break;
@@ -2115,6 +2231,8 @@ fn ctr32_xor_portable(cipher: &Aes256, iv_prefix: [u8; 12], mut counter: u32, bu
         }
         ks.zeroize();
     }
+    ctrs.zeroize();
+    rks_bs.zeroize();
 }
 
 fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32, buf: &mut [u8]) {
@@ -2139,6 +2257,7 @@ fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32
         return;
     }
 
+    let mut rks_bs = pack_round_keys_bs(&cipher.rks);
     let mut ctrs = [[0u8; 16]; 4];
     for c in &mut ctrs {
         c[..12].copy_from_slice(&iv_prefix);
@@ -2151,7 +2270,7 @@ fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32
             c[12..16].copy_from_slice(&ci.to_be_bytes());
         }
         counter = counter.wrapping_add(4);
-        let mut ks = encrypt_4blocks_portable(&cipher.rks_bs, &ctrs);
+        let mut ks = encrypt_4blocks_portable(&rks_bs, &ctrs);
         for (blk_idx, ks_blk) in ks.iter().enumerate() {
             if let Some(dst) = batch.get_mut(blk_idx * 16..blk_idx * 16 + 16) {
                 for (d, &s) in dst.iter_mut().zip(ks_blk.iter()) {
@@ -2167,7 +2286,7 @@ fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32
             let ci = counter.wrapping_add(i as u32);
             c[12..16].copy_from_slice(&ci.to_be_bytes());
         }
-        let mut ks = encrypt_4blocks_portable(&cipher.rks_bs, &ctrs);
+        let mut ks = encrypt_4blocks_portable(&rks_bs, &ctrs);
         for ks_blk in &ks {
             if tail.is_empty() {
                 break;
@@ -2182,4 +2301,6 @@ fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32
         }
         ks.zeroize();
     }
+    ctrs.zeroize();
+    rks_bs.zeroize();
 }

@@ -23,7 +23,9 @@ rcore-collections = { workspace = true }
 rcore-bytes = { workspace = true }
 rcore-time = { workspace = true }
 rcore-rand = { workspace = true }
+rcore-hash = { workspace = true }
 rcore-encoding = { workspace = true }
+rcore-compress = { workspace = true }
 rcore-crypto = { workspace = true }
 rcore-net = { workspace = true }
 rcore-io = { workspace = true }
@@ -42,6 +44,14 @@ harness = false
 
 [[example]]
 name = "tls_interop"
+harness = false
+
+[[example]]
+name = "x509_diff_oracle"
+harness = false
+
+[[example]]
+name = "tls_fuzz"
 harness = false
 
 [lints]

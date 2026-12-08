@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.13"
 # ///
-"""5-gate live TLS 1.3 & PQ HTTPS interop + constant-time audit for `rcore-tls` & `rcore-http`.
+"""6-gate live TLS 1.3 & PQ HTTPS interop + constant-time + differential fuzzing audit.
 
 Gates:
   1. OpenSSL 3.5.9 bidirectional live TLS 1.3 interop (X25519MLKEM768, MLKEM1024, X25519,
@@ -14,6 +14,8 @@ Gates:
   4. Valgrind `ctgrind` secret-memory tainting audit (+ positive canary self-test)
   5. Live PQ-first HTTPS (`rcore_http_server --tls`) interop vs Go `net/http` (HTTP/2 & HTTP/1.1)
      and Python `http.client` (`VERIFY_X509_STRICT`) + `--allow-cidr` LPM check
+  6. Structure-aware X.509 ASN.1 DER differential fuzzing (10,000 mutated chains vs OpenSSL 3.5 &
+     Go 1.27) + stateful sans-I/O TLS 1.3 transcript/record fuzzer (25,000 sessions)
 """
 
 from __future__ import annotations
@@ -35,10 +37,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
-from _lib import REPO_ROOT, ScriptError, require_tool, run_cmd
+from _lib import REPO_ROOT, ScriptError, require_env_path, require_tool, run_cmd
 
 HOST_ARCH: Final[str] = platform.machine()
 HOST_TARGET: Final[str] = f"{HOST_ARCH}-unknown-linux-gnu"
+ARM64_TARGET: Final[str] = "aarch64-unknown-linux-gnu"
 CTGRIND_CANARY_EXIT: Final[int] = 99
 
 
@@ -48,6 +51,7 @@ class Tools:
     go: str
     valgrind: str
     interop: Path
+    arm64_interop: Path
     http_server: Path
 
 
@@ -77,6 +81,7 @@ class OpenSslServerCase:
     client_extra: list[str] = field(default_factory=list)
     expect_substring: str | None = None
     expect_fail: bool = False
+    naccept: int = 1
 
 
 def _free_port() -> int:
@@ -95,8 +100,11 @@ def _read_listen_addr(proc: subprocess.Popen[str], label: str) -> str:
     return line.split(" ", 1)[1]
 
 
-def _build_interop_bin() -> Path:
-    print("[Build] Compiling rcore-tls example `tls_interop` (release)...")
+def _build_interop_bins() -> tuple[Path, Path]:
+    print("[Build] Compiling rcore-tls example `tls_interop` (release x86_64 + aarch64)...")
+    targets = ["--target", HOST_TARGET]
+    if HOST_TARGET != ARM64_TARGET:
+        targets.extend(["--target", ARM64_TARGET])
     run_cmd(
         [
             "cargo",
@@ -106,14 +114,14 @@ def _build_interop_bin() -> Path:
             "rcore-tls",
             "--example",
             "tls_interop",
-            "--target",
-            HOST_TARGET,
+            *targets,
         ]
     )
     bin_path = REPO_ROOT / "target" / HOST_TARGET / "release" / "examples" / "tls_interop"
-    if not bin_path.exists():
-        raise ScriptError(f"tls_interop binary missing at {bin_path}")
-    return bin_path
+    arm_path = REPO_ROOT / "target" / ARM64_TARGET / "release" / "examples" / "tls_interop"
+    if not bin_path.exists() or not arm_path.exists():
+        raise ScriptError(f"tls_interop binary missing at {bin_path} or {arm_path}")
+    return bin_path, arm_path
 
 
 def _openssl(tools: Tools, args: list[str], cwd: Path) -> None:
@@ -339,7 +347,7 @@ def _run_openssl_server_case(tools: Tools, case: OpenSslServerCase) -> None:
             "-key",
             str(case.certs.key_pem),
             "-naccept",
-            "1",
+            str(case.naccept),
             "-quiet",
             *case.s_server_extra,
         ],
@@ -584,6 +592,24 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             expect_substring="group=X25519MLKEM768",
         ),
         OpenSslServerCase(
+            label="rcore-cli --resume -> openssl-srv [1-RTT psk_dhe_ke X25519MLKEM768 + ML-DSA-65]",
+            certs=c_d65,
+            s_server_extra=["-groups", "X25519MLKEM768", "-alpn", "h2,http/1.1"],
+            client_extra=[
+                "--sni",
+                "localhost",
+                "--alpn",
+                "h2,http/1.1",
+                "--resume",
+                "--send-bytes",
+                "4096",
+            ],
+            expect_substring=(
+                "group=X25519MLKEM768 cipher=TLS_AES_256_GCM_SHA384 alpn=h2 hrr=0 auth=1 resumed=1"
+            ),
+            naccept=2,
+        ),
+        OpenSslServerCase(
             label="rcore-cli rejects wrong SNI hostname from live OpenSSL",
             certs=c_ed,
             client_extra=["--sni", "evil.wrong.example"],
@@ -650,6 +676,465 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
         hs_line = next((ln for ln in out.splitlines() if ln.startswith("HANDSHAKE ")), "")
         print(f"  PASS: {label} ({hs_line})")
 
+    # OpenSSL s_client -sess_out / -sess_in 1-RTT psk_dhe_ke resumption against rcore-srv
+    payload_res = b"OPENSSL_PSK_RESUME_PAYLOAD\n"
+    ca_res = work / "rcore_srv_ossl_resume_ca.pem"
+    sess_pem = work / "ossl_cli_sess.pem"
+    srv_res = subprocess.Popen(
+        [
+            str(tools.interop),
+            "--server",
+            "127.0.0.1:0",
+            "--ca-out",
+            str(ca_res),
+            "--key-alg",
+            "mldsa65",
+            "--accept-count",
+            "2",
+            "--echo-bytes",
+            str(len(payload_res)),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        addr_res = _read_listen_addr(srv_res, "openssl-resume")
+        for step, sess_flag in [(0, "-sess_out"), (1, "-sess_in")]:
+            cli_r = subprocess.run(
+                [
+                    tools.openssl,
+                    "s_client",
+                    "-connect",
+                    addr_res,
+                    "-tls1_3",
+                    "-groups",
+                    "X25519MLKEM768",
+                    "-CAfile",
+                    str(ca_res),
+                    "-verify_return_error",
+                    "-verify_hostname",
+                    "localhost",
+                    "-servername",
+                    "localhost",
+                    sess_flag,
+                    str(sess_pem),
+                    "-quiet",
+                    "-ign_eof",
+                ],
+                input=payload_res,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if cli_r.returncode != 0 or payload_res not in cli_r.stdout:
+                raise ScriptError(
+                    f"openssl s_client resume step {step} failed (rc={cli_r.returncode}):\n"
+                    f"{cli_r.stderr.decode(errors='replace')}"
+                )
+        srv_res_out, srv_res_err = srv_res.communicate(timeout=10)
+        if (
+            srv_res.returncode != 0
+            or "resumed=0" not in srv_res_out
+            or "resumed=1" not in srv_res_out
+            or "SERVER_OK" not in srv_res_out
+        ):
+            raise ScriptError(
+                f"rcore-srv failed OpenSSL session resumption:\n{srv_res_out}\n{srv_res_err}"
+            )
+        print(
+            "  PASS: openssl-cli (-sess_out/-sess_in) -> rcore-srv "
+            "[1-RTT psk_dhe_ke X25519MLKEM768]"
+        )
+    finally:
+        if srv_res.poll() is None:
+            srv_res.kill()
+            srv_res.wait()
+
+    # Bidirectional OpenSSL 3.5 OCSP stapling + RFC 8879 CompressedCertificate (`zlib` & `zstd`)
+    _gate1_ocsp_and_cert_compression(tools, work, c_mtls)
+
+
+def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
+    tools: Tools, work: Path, c_mtls: CertBundle
+) -> None:
+    ocsp_ca_key = work / "ocsp_p256_ca.key"
+    ocsp_ca_pem = work / "ocsp_p256_ca.pem"
+    ocsp_leaf_key = work / "ocsp_p256_leaf.key"
+    ocsp_leaf_csr = work / "ocsp_p256_leaf.csr"
+    ocsp_leaf_pem = work / "ocsp_p256_leaf.pem"
+    ocsp_leaf_ext = work / "ocsp_p256_leaf.ext"
+    _gen_key(tools, "ecdsa-p256", ocsp_ca_key, work)
+    _openssl(
+        tools,
+        [
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            str(ocsp_ca_key),
+            "-out",
+            str(ocsp_ca_pem),
+            "-days",
+            "30",
+            "-subj",
+            "/CN=ossl-ocsp-root-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        work,
+    )
+    _gen_key(tools, "ecdsa-p256", ocsp_leaf_key, work)
+    _openssl(
+        tools,
+        [
+            "req",
+            "-new",
+            "-key",
+            str(ocsp_leaf_key),
+            "-out",
+            str(ocsp_leaf_csr),
+            "-subj",
+            "/CN=localhost",
+        ],
+        work,
+    )
+    ocsp_leaf_ext.write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n",
+        encoding="utf-8",
+    )
+    _openssl(
+        tools,
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(ocsp_leaf_csr),
+            "-CA",
+            str(ocsp_ca_pem),
+            "-CAkey",
+            str(ocsp_ca_key),
+            "-set_serial",
+            "0x4242",
+            "-out",
+            str(ocsp_leaf_pem),
+            "-days",
+            "7",
+            "-extfile",
+            str(ocsp_leaf_ext),
+        ],
+        work,
+    )
+
+    # Delegated OCSP responder cert (`id-kp-OCSPSigning` + `noCheck`) minted by OpenSSL 3.5
+    ocsp_resp_key = work / "ocsp_deleg.key"
+    ocsp_resp_csr = work / "ocsp_deleg.csr"
+    ocsp_resp_pem = work / "ocsp_deleg.pem"
+    ocsp_resp_ext = work / "ocsp_deleg.ext"
+    _gen_key(tools, "ecdsa-p256", ocsp_resp_key, work)
+    _openssl(
+        tools,
+        [
+            "req",
+            "-new",
+            "-key",
+            str(ocsp_resp_key),
+            "-out",
+            str(ocsp_resp_csr),
+            "-subj",
+            "/CN=ossl-ocsp-responder",
+        ],
+        work,
+    )
+    ocsp_resp_ext.write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature\n"
+        "extendedKeyUsage=OCSPSigning\n"
+        "noCheck=ignored\n",
+        encoding="utf-8",
+    )
+    _openssl(
+        tools,
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(ocsp_resp_csr),
+            "-CA",
+            str(ocsp_ca_pem),
+            "-CAkey",
+            str(ocsp_ca_key),
+            "-set_serial",
+            "0x4243",
+            "-out",
+            str(ocsp_resp_pem),
+            "-days",
+            "7",
+            "-extfile",
+            str(ocsp_resp_ext),
+        ],
+        work,
+    )
+
+    ocsp_req = work / "ocsp_req.der"
+    ocsp_good = work / "ocsp_good.der"
+    ocsp_deleg_good = work / "ocsp_deleg_good.der"
+    ocsp_revoked = work / "ocsp_revoked.der"
+    idx_good = work / "ocsp_index_good.txt"
+    idx_rev = work / "ocsp_index_rev.txt"
+    idx_good.write_text("V\t350101000000Z\t\t4242\tunknown\t/CN=localhost\n", encoding="utf-8")
+    idx_rev.write_text(
+        "R\t350101000000Z\t250101000000Z\t4242\tunknown\t/CN=localhost\n",
+        encoding="utf-8",
+    )
+    _openssl(
+        tools,
+        [
+            "ocsp",
+            "-issuer",
+            str(ocsp_ca_pem),
+            "-cert",
+            str(ocsp_leaf_pem),
+            "-reqout",
+            str(ocsp_req),
+            "-no_nonce",
+        ],
+        work,
+    )
+    _openssl(
+        tools,
+        [
+            "ocsp",
+            "-index",
+            str(idx_good),
+            "-rsigner",
+            str(ocsp_ca_pem),
+            "-rkey",
+            str(ocsp_ca_key),
+            "-CA",
+            str(ocsp_ca_pem),
+            "-reqin",
+            str(ocsp_req),
+            "-respout",
+            str(ocsp_good),
+            "-ndays",
+            "1",
+        ],
+        work,
+    )
+    _openssl(
+        tools,
+        [
+            "ocsp",
+            "-index",
+            str(idx_good),
+            "-rsigner",
+            str(ocsp_resp_pem),
+            "-rkey",
+            str(ocsp_resp_key),
+            "-CA",
+            str(ocsp_ca_pem),
+            "-reqin",
+            str(ocsp_req),
+            "-respout",
+            str(ocsp_deleg_good),
+            "-ndays",
+            "1",
+        ],
+        work,
+    )
+    _openssl(
+        tools,
+        [
+            "ocsp",
+            "-index",
+            str(idx_rev),
+            "-rsigner",
+            str(ocsp_ca_pem),
+            "-rkey",
+            str(ocsp_ca_key),
+            "-CA",
+            str(ocsp_ca_pem),
+            "-reqin",
+            str(ocsp_req),
+            "-respout",
+            str(ocsp_revoked),
+            "-ndays",
+            "1",
+        ],
+        work,
+    )
+
+    ocsp_bundle = CertBundle(ca_pem=ocsp_ca_pem, chain_pem=ocsp_leaf_pem, key_pem=ocsp_leaf_key)
+    for ocsp_case in [
+        OpenSslServerCase(
+            label="rcore-cli --require-ocsp -> openssl-srv [-status_file CA-signed GOOD]",
+            certs=ocsp_bundle,
+            s_server_extra=["-groups", "X25519MLKEM768", "-status_file", str(ocsp_good)],
+            client_extra=["--sni", "localhost", "--require-ocsp"],
+            expect_substring="ocsp=1",
+        ),
+        OpenSslServerCase(
+            label=(
+                "rcore-cli --require-ocsp -> openssl-srv [-status_file delegated OCSPSigning GOOD]"
+            ),
+            certs=ocsp_bundle,
+            s_server_extra=["-groups", "X25519MLKEM768", "-status_file", str(ocsp_deleg_good)],
+            client_extra=["--sni", "localhost", "--require-ocsp"],
+            expect_substring="ocsp=1",
+        ),
+        OpenSslServerCase(
+            label="rcore-cli rejects REVOKED OCSP staple from live OpenSSL s_server",
+            certs=ocsp_bundle,
+            s_server_extra=["-groups", "X25519MLKEM768", "-status_file", str(ocsp_revoked)],
+            client_extra=["--sni", "localhost"],
+            expect_fail=True,
+        ),
+    ]:
+        _run_openssl_server_case(tools, ocsp_case)
+
+    # OpenSSL `s_client -status` verifying stapled OCSP response from `rcore-srv --ocsp-staple`
+    payload_ocsp = b"OPENSSL_OCSP_STAPLE_CHECK\n"
+    srv_ocsp = subprocess.Popen(
+        [
+            str(tools.interop),
+            "--server",
+            "127.0.0.1:0",
+            "--cert",
+            str(ocsp_leaf_pem),
+            "--key",
+            str(ocsp_leaf_key),
+            "--ocsp-staple",
+            str(ocsp_good),
+            "--echo-bytes",
+            str(len(payload_ocsp)),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        addr_ocsp = _read_listen_addr(srv_ocsp, "openssl-cli -status -> rcore-srv")
+        cli_ocsp = subprocess.run(
+            [
+                tools.openssl,
+                "s_client",
+                "-connect",
+                addr_ocsp,
+                "-tls1_3",
+                "-groups",
+                "X25519MLKEM768",
+                "-CAfile",
+                str(ocsp_ca_pem),
+                "-verify_return_error",
+                "-verify_hostname",
+                "localhost",
+                "-servername",
+                "localhost",
+                "-status",
+                "-ign_eof",
+            ],
+            input=payload_ocsp,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        srv_o_out, srv_o_err = srv_ocsp.communicate(timeout=10)
+        cli_txt = cli_ocsp.stdout.decode(errors="replace")
+        if (
+            cli_ocsp.returncode != 0
+            or "OCSP Response Status: successful (0x0)" not in cli_txt
+            or "Cert Status: good" not in cli_txt
+            or "SERVER_OK" not in srv_o_out
+        ):
+            raise ScriptError(
+                f"openssl s_client -status -> rcore-srv failed:\n{cli_txt}\n"
+                f"{cli_ocsp.stderr.decode(errors='replace')}\n{srv_o_out}\n{srv_o_err}"
+            )
+        print("  PASS: openssl-cli (-status) -> rcore-srv [OCSP stapling verified by OpenSSL 3.5]")
+    finally:
+        if srv_ocsp.poll() is None:
+            srv_ocsp.kill()
+            srv_ocsp.wait()
+
+    # Live Linux `io_uring` TCP RFC 8879 CompressedCertificate (`zstd` & `zlib`) + OCSP + mTLS
+    for comp_alg in ("zstd", "zlib"):
+        srv_cc = subprocess.Popen(
+            [
+                str(tools.interop),
+                "--server",
+                "127.0.0.1:0",
+                "--cert",
+                str(ocsp_leaf_pem),
+                "--key",
+                str(ocsp_leaf_key),
+                "--ocsp-staple",
+                str(ocsp_deleg_good),
+                "--mtls-ca",
+                str(c_mtls.ca_pem),
+                "--cert-comp",
+                comp_alg,
+                "--alpn",
+                "h2,http/1.1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            addr_cc = _read_listen_addr(srv_cc, f"rfc8879-{comp_alg}")
+            cli_cc = subprocess.run(
+                [
+                    str(tools.interop),
+                    "--client",
+                    addr_cc,
+                    "--ca",
+                    str(ocsp_ca_pem),
+                    "--sni",
+                    "localhost",
+                    "--require-ocsp",
+                    "--cert-comp",
+                    comp_alg,
+                    "--client-cert",
+                    str(c_mtls.chain_pem),
+                    "--client-key",
+                    str(c_mtls.key_pem),
+                    "--alpn",
+                    "h2,http/1.1",
+                    "--send-bytes",
+                    "65536",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            srv_cc_out, srv_cc_err = srv_cc.communicate(timeout=10)
+            if (
+                cli_cc.returncode != 0
+                or "CLIENT_OK" not in cli_cc.stdout
+                or "ocsp=1" not in cli_cc.stdout
+                or "auth=1" not in srv_cc_out
+                or "SERVER_OK" not in srv_cc_out
+            ):
+                raise ScriptError(
+                    f"RFC 8879 {comp_alg} + OCSP + mTLS failed:\n"
+                    f"cli: {cli_cc.stdout}\n{cli_cc.stderr}\nsrv: {srv_cc_out}\n{srv_cc_err}"
+                )
+            print(
+                f"  PASS: rcore-cli <-> rcore-srv [RFC 8879 {comp_alg} CompressedCertificate "
+                "+ OCSP + mTLS + 64KiB]"
+            )
+        finally:
+            if srv_cc.poll() is None:
+                srv_cc.kill()
+                srv_cc.wait()
+
 
 GO_INTEROP_SRC: Final[str] = r"""package main
 
@@ -670,6 +1155,8 @@ func main() {
 	caPath := flag.String("ca", "", "ca pem")
 	kex := flag.String("kex", "pq", "pq|x25519")
 	alpn := flag.String("alpn", "h2", "alpn")
+	acceptCount := flag.Int("accept-count", 1, "connections to serve")
+	resume := flag.Bool("resume", false, "client session ticket resumption")
 	flag.Parse()
 
 	curves := []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
@@ -696,12 +1183,14 @@ func main() {
 		defer ln.Close()
 		fmt.Printf("LISTEN %s\n", ln.Addr().String())
 		os.Stdout.Sync()
-		conn, err := ln.Accept()
-		if err != nil {
-			panic(err)
+		for i := 0; i < *acceptCount; i++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				panic(err)
+			}
+			_, _ = io.Copy(conn, conn)
+			_ = conn.Close()
 		}
-		defer conn.Close()
-		_, _ = io.Copy(conn, conn)
 		return
 	}
 
@@ -722,40 +1211,55 @@ func main() {
 			CurvePreferences: curves,
 			NextProtos:       []string{*alpn, "http/1.1"},
 		}
-		conn, err := tls.Dial("tcp", *addr, cfg)
-		if err != nil {
-			panic(err)
+		dials := 1
+		if *resume {
+			cfg.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+			dials = 2
 		}
-		defer conn.Close()
-		st := conn.ConnectionState()
-		fmt.Printf(
-			"GO_CLIENT group=0x%04x cipher=0x%04x alpn=%s\n",
-			uint16(st.CurveID),
-			st.CipherSuite,
-			st.NegotiatedProtocol,
-		)
-		msg := make([]byte, 65536)
-		for i := range msg {
-			msg[i] = byte('a' + (i % 26))
-		}
-		errCh := make(chan error, 1)
-		go func() {
-			_, werr := conn.Write(msg)
-			errCh <- werr
-		}()
-		got := make([]byte, len(msg))
-		if _, err := io.ReadFull(conn, got); err != nil {
-			panic(err)
-		}
-		if werr := <-errCh; werr != nil {
-			panic(werr)
-		}
-		for i := range msg {
-			if got[i] != msg[i] {
-				panic("echo mismatch")
+		for attempt := 0; attempt < dials; attempt++ {
+			conn, err := tls.Dial("tcp", *addr, cfg)
+			if err != nil {
+				panic(err)
 			}
+			st := conn.ConnectionState()
+			resumedInt := 0
+			if st.DidResume {
+				resumedInt = 1
+			}
+			if *resume && attempt == 1 && !st.DidResume {
+				panic("expected Go client TLS 1.3 DidResume == true on attempt 1")
+			}
+			fmt.Printf(
+				"GO_CLIENT group=0x%04x cipher=0x%04x alpn=%s resumed=%d\n",
+				uint16(st.CurveID),
+				st.CipherSuite,
+				st.NegotiatedProtocol,
+				resumedInt,
+			)
+			msg := make([]byte, 65536)
+			for i := range msg {
+				msg[i] = byte('a' + (i % 26))
+			}
+			errCh := make(chan error, 1)
+			go func() {
+				_, werr := conn.Write(msg)
+				errCh <- werr
+			}()
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				panic(err)
+			}
+			if werr := <-errCh; werr != nil {
+				panic(werr)
+			}
+			for i := range msg {
+				if got[i] != msg[i] {
+					panic("echo mismatch")
+				}
+			}
+			_ = conn.CloseWrite()
+			_ = conn.Close()
 		}
-		_ = conn.CloseWrite()
 		return
 	}
 	os.Exit(2)
@@ -857,7 +1361,62 @@ def _gate2_go(tools: Tools, work: Path) -> None:
             srv.kill()
             srv.wait()
 
-    # 2b. Go crypto/tls client -> rcore-tls server
+    # 2b. rcore-tls client --resume -> Go crypto/tls server (2 connections)
+    srv_go_res = subprocess.Popen(
+        [
+            str(go_bin),
+            "-mode",
+            "server",
+            "-addr",
+            "127.0.0.1:0",
+            "-cert",
+            str(c_ed.chain_pem),
+            "-key",
+            str(c_ed.key_pem),
+            "-kex",
+            "pq",
+            "-alpn",
+            "h2",
+            "-accept-count",
+            "2",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        addr_go_res = _read_listen_addr(srv_go_res, "rcore-cli --resume -> go-srv")
+        cli_go_res = subprocess.run(
+            [
+                str(tools.interop),
+                "--client",
+                addr_go_res,
+                "--ca",
+                str(c_ed.ca_pem),
+                "--sni",
+                "localhost",
+                "--alpn",
+                "h2,http/1.1",
+                "--resume",
+                "--send-bytes",
+                "4096",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if cli_go_res.returncode != 0 or "resumed=1" not in cli_go_res.stdout:
+            raise ScriptError(
+                f"rcore-cli --resume -> go-srv failed:\n{cli_go_res.stdout}\n{cli_go_res.stderr}"
+            )
+        print("  PASS: rcore-cli --resume -> go-srv [1-RTT psk_dhe_ke X25519MLKEM768]")
+    finally:
+        if srv_go_res.poll() is None:
+            srv_go_res.kill()
+            srv_go_res.wait()
+
+    # 2c. Go crypto/tls client (with LRUClientSessionCache resumption) -> rcore-tls server
     ca_out = work / "rcore_go_srv_ca.pem"
     srv = subprocess.Popen(
         [
@@ -870,6 +1429,8 @@ def _gate2_go(tools: Tools, work: Path) -> None:
             "ed25519",
             "--alpn",
             "h2,http/1.1",
+            "--accept-count",
+            "2",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -890,6 +1451,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
                 "pq",
                 "-alpn",
                 "h2",
+                "-resume",
             ],
             capture_output=True,
             text=True,
@@ -897,12 +1459,18 @@ def _gate2_go(tools: Tools, work: Path) -> None:
             check=False,
         )
         srv_out, srv_err = srv.communicate(timeout=10)
-        if cli.returncode != 0 or "group=0x11ec" not in cli.stdout or "SERVER_OK" not in srv_out:
+        if (
+            cli.returncode != 0
+            or "group=0x11ec" not in cli.stdout
+            or "resumed=1" not in cli.stdout
+            or "resumed=1" not in srv_out
+            or "SERVER_OK" not in srv_out
+        ):
             raise ScriptError(
                 f"go-cli -> rcore-srv failed:\ncli: {cli.stdout}\n{cli.stderr}\n"
                 f"srv: {srv_out}\n{srv_err}"
             )
-        print(f"  PASS: go-cli -> rcore-srv [X25519MLKEM768 + 64KiB] ({cli.stdout.strip()})")
+        print("  PASS: go-cli (-resume) -> rcore-srv [1-RTT psk_dhe_ke X25519MLKEM768 + 64KiB]")
     finally:
         if srv.poll() is None:
             srv.kill()
@@ -979,6 +1547,8 @@ def _gate3b_python_cli_vs_rcore_srv(tools: Tools, work: Path) -> None:
             "ed25519",
             "--alpn",
             "http/1.1",
+            "--accept-count",
+            "2",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -993,30 +1563,41 @@ def _gate3b_python_cli_vs_rcore_srv(tools: Tools, work: Path) -> None:
         cli_ctx.check_hostname = True
         cli_ctx.set_alpn_protocols(["http/1.1"])
         payload = (b"PYTHON_3_14_SSL_TO_RCORE_TLS_" * 2048)[:65536]
-        with (
-            socket.create_connection((host, int(port_s)), timeout=10) as raw,
-            cli_ctx.wrap_socket(raw, server_hostname="localhost") as tls,
-        ):
-            alpn = tls.selected_alpn_protocol()
-            if alpn != "http/1.1":
-                raise ScriptError(f"unexpected ALPN from rcore-tls: {alpn!r}")
-            recvd = bytearray()
-            for off in range(0, len(payload), 4096):
-                chunk = payload[off : off + 4096]
-                tls.sendall(chunk)
-                while len(recvd) < off + len(chunk):
-                    part = tls.recv(4096)
-                    if not part:
-                        raise ScriptError("unexpected EOF from rcore-tls server")
-                    recvd.extend(part)
-            if bytes(recvd) != payload:
-                raise ScriptError("Python ssl echo mismatch")
-            tls.unwrap()
+        saved_session = None
+        for attempt in range(2):
+            with (
+                socket.create_connection((host, int(port_s)), timeout=10) as raw,
+                cli_ctx.wrap_socket(
+                    raw,
+                    server_hostname="localhost",
+                    session=saved_session,
+                ) as tls,
+            ):
+                if attempt == 1 and tls.session_reused is not True:
+                    raise ScriptError("Python ssl expected session_reused == True on attempt 1")
+                alpn = tls.selected_alpn_protocol()
+                if alpn != "http/1.1":
+                    raise ScriptError(f"unexpected ALPN from rcore-tls: {alpn!r}")
+                recvd = bytearray()
+                for off in range(0, len(payload), 4096):
+                    chunk = payload[off : off + 4096]
+                    tls.sendall(chunk)
+                    while len(recvd) < off + len(chunk):
+                        part = tls.recv(4096)
+                        if not part:
+                            raise ScriptError("unexpected EOF from rcore-tls server")
+                        recvd.extend(part)
+                if bytes(recvd) != payload:
+                    raise ScriptError("Python ssl echo mismatch")
+                saved_session = tls.session
+                tls.unwrap()
         srv_out, srv_err_s = srv.communicate(timeout=10)
-        if srv.returncode != 0 or "SERVER_OK" not in srv_out:
+        if srv.returncode != 0 or "SERVER_OK" not in srv_out or "resumed=1" not in srv_out:
             raise ScriptError(f"rcore-tls server failed for Python client:\n{srv_out}\n{srv_err_s}")
-        hs_srv = next((ln for ln in srv_out.splitlines() if ln.startswith("HANDSHAKE ")), "")
-        print(f"  PASS: python-ssl-cli -> rcore-srv [64KiB + ALPN http/1.1] ({hs_srv})")
+        hs_srv = [ln for ln in srv_out.splitlines() if ln.startswith("HANDSHAKE ")][-1]
+        print(
+            f"  PASS: python-ssl-cli -> rcore-srv [64KiB + ALPN http/1.1 + 1-RTT resume] ({hs_srv})"
+        )
     finally:
         if srv.poll() is None:
             srv.kill()
@@ -1032,8 +1613,38 @@ def _gate3_python_ssl(tools: Tools, work: Path) -> None:
     _gate3b_python_cli_vs_rcore_srv(tools, work)
 
 
+def _arm64_tls_memcheck_cmd(arm64_bin: Path) -> tuple[list[str], dict[str, str]]:
+    env = dict(os.environ)
+    if HOST_ARCH == "aarch64":
+        valgrind = require_tool("valgrind")
+        return [
+            valgrind,
+            "--tool=memcheck",
+            f"--error-exitcode={CTGRIND_CANARY_EXIT}",
+            str(arm64_bin),
+        ], env
+
+    qemu_arm = require_tool("qemu-aarch64")
+    vg_dir = require_env_path("RCORE_ARM64_VALGRIND_DIR")
+    vg_lib = vg_dir / "libexec" / "valgrind"
+    vg_bin = vg_dir / "bin" / "valgrind"
+    memcheck = vg_lib / "memcheck-arm64-linux"
+    if not memcheck.is_file():
+        raise ScriptError(f"missing Arm64 Valgrind memcheck tool at {memcheck}")
+    env["VALGRIND_LIB"] = str(vg_lib)
+    env["VALGRIND_LAUNCHER"] = str(vg_bin)
+    return [
+        qemu_arm,
+        "-cpu",
+        "max",
+        str(memcheck),
+        f"--error-exitcode={CTGRIND_CANARY_EXIT}",
+        str(arm64_bin),
+    ], env
+
+
 def _gate4_ctgrind(tools: Tools) -> None:
-    print("[Gate 4] Valgrind ctgrind constant-time audit on TLS 1.3 key schedule & record layer...")
+    print("[Gate 4] Dual-ISA (x86_64 + aarch64) Valgrind ctgrind audit on TLS 1.3 key schedule...")
     canary = subprocess.run(
         [
             tools.valgrind,
@@ -1048,7 +1659,7 @@ def _gate4_ctgrind(tools: Tools) -> None:
     )
     if canary.returncode != CTGRIND_CANARY_EXIT:
         raise ScriptError(
-            f"tls ctgrind canary failed to fire (got exit {canary.returncode}, "
+            f"x86_64 tls ctgrind canary failed to fire (got exit {canary.returncode}, "
             f"expected {CTGRIND_CANARY_EXIT})"
         )
     audit = subprocess.run(
@@ -1064,8 +1675,38 @@ def _gate4_ctgrind(tools: Tools) -> None:
         check=False,
     )
     if audit.returncode != 0 or "tls ctgrind ok" not in audit.stdout:
-        raise ScriptError(f"tls ctgrind audit failed (exit {audit.returncode}):\n{audit.stderr}")
-    print("  PASS: ctgrind canary fired (exit 99) and TLS audit reported 0 errors from 0 contexts")
+        raise ScriptError(
+            f"x86_64 tls ctgrind audit failed (exit {audit.returncode}):\n{audit.stderr}"
+        )
+
+    arm_cmd, arm_env = _arm64_tls_memcheck_cmd(tools.arm64_interop)
+    arm_canary = subprocess.run(
+        [*arm_cmd, "--ctgrind-canary"],
+        env=arm_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if arm_canary.returncode != CTGRIND_CANARY_EXIT:
+        raise ScriptError(
+            f"aarch64 tls ctgrind canary failed to fire (got exit {arm_canary.returncode}, "
+            f"expected {CTGRIND_CANARY_EXIT})"
+        )
+    arm_audit = subprocess.run(
+        [*arm_cmd, "--ctgrind"],
+        env=arm_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if arm_audit.returncode != 0 or "tls ctgrind ok" not in arm_audit.stdout:
+        raise ScriptError(
+            f"aarch64 tls ctgrind audit failed (exit {arm_audit.returncode}):\n{arm_audit.stderr}"
+        )
+    print(
+        "  PASS: x86_64 + aarch64 ctgrind canaries fired (exit 99) and TLS audits "
+        "reported 0 errors from 0 contexts"
+    )
 
 
 def _build_http_server_bin() -> Path:
@@ -1260,12 +1901,35 @@ def _gate5_live_https_server(tools: Tools, work: Path) -> None:
             srv.wait()
 
 
+def _gate6_differential_and_stateful_fuzz() -> None:
+    print(
+        "[Gate 6] Structure-aware X.509 differential fuzz (10k vs OpenSSL/Go) "
+        "+ stateful TLS 1.3 fuzz (25k)..."
+    )
+    fuzz_script = REPO_ROOT / "scripts" / "fuzz_x509_tls.py"
+    res = run_cmd(
+        [
+            sys.executable,
+            str(fuzz_script),
+            "--x509-iters",
+            "10000",
+            "--tls-iters",
+            "25000",
+        ]
+    )
+    for line in res.stdout.splitlines():
+        if line.strip():
+            print(line)
+
+
 def main() -> int:
+    interop_bin, arm64_interop_bin = _build_interop_bins()
     tools = Tools(
         openssl=require_tool("openssl"),
         go=require_tool("go"),
         valgrind=require_tool("valgrind"),
-        interop=_build_interop_bin(),
+        interop=interop_bin,
+        arm64_interop=arm64_interop_bin,
         http_server=_build_http_server_bin(),
     )
     with tempfile.TemporaryDirectory(prefix="rcore_tls_interop_") as tmp:
@@ -1276,7 +1940,9 @@ def main() -> int:
         _gate4_ctgrind(tools)
         _gate5_live_https_server(tools, work)
 
-    print("verify_tls ok (all 5 gates passed)")
+    _gate6_differential_and_stateful_fuzz()
+
+    print("verify_tls ok (all 6 gates passed)")
     return 0
 
 

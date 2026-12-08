@@ -14,98 +14,53 @@ use crate::subtle::{Choice, ConstantTimeEq};
 pub trait Zeroize {
     /// Overwrites all sensitive state in `self` with zeros using volatile writes.
     fn zeroize(&mut self);
-}
 
-impl Zeroize for bool {
+    /// Overwrites every element in `slice` with zeros using volatile writes.
+    #[doc(hidden)]
     #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, false);
+    fn zeroize_slice(slice: &mut [Self])
+    where
+        Self: Sized,
+    {
+        for elem in slice {
+            elem.zeroize();
+        }
     }
 }
 
-impl Zeroize for u8 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
+macro_rules! impl_zeroize_primitive {
+    ($($ty:ty => $zero:expr),* $(,)?) => {
+        $(
+            impl Zeroize for $ty {
+                #[inline]
+                fn zeroize(&mut self) {
+                    rcore_sys::mem::zeroize_val(self, $zero);
+                }
+
+                #[inline]
+                fn zeroize_slice(slice: &mut [Self]) {
+                    rcore_sys::mem::zeroize_primitives(slice);
+                }
+            }
+        )*
+    };
 }
 
-impl Zeroize for i8 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for u16 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for i16 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for u32 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for i32 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for u64 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for i64 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for u128 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for i128 {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for usize {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
-
-impl Zeroize for isize {
-    #[inline]
-    fn zeroize(&mut self) {
-        rcore_sys::mem::zeroize_val(self, 0);
-    }
-}
+impl_zeroize_primitive!(
+    bool => false,
+    u8 => 0,
+    i8 => 0,
+    u16 => 0,
+    i16 => 0,
+    u32 => 0,
+    i32 => 0,
+    u64 => 0,
+    i64 => 0,
+    u128 => 0,
+    i128 => 0,
+    usize => 0,
+    isize => 0,
+);
 
 impl Zeroize for [u8] {
     #[inline]
@@ -187,9 +142,7 @@ impl Zeroize for [isize] {
 impl<T: Zeroize, const N: usize> Zeroize for [T; N] {
     #[inline]
     fn zeroize(&mut self) {
-        for elem in self.iter_mut() {
-            elem.zeroize();
-        }
+        T::zeroize_slice(self.as_mut_slice());
     }
 }
 

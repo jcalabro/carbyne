@@ -104,6 +104,9 @@ const fn hex_nibble(b: u8) -> u8 {
 fn main(args: ProcessArgs) -> i32 {
     let full = args.env(b"RCORE_BENCH").is_some_and(|v| v == b"full")
         || args.args().any(|a| a == b"--full");
+    if args.args().any(|a| a == b"--baseline") {
+        let _ = CpuFeatures::restrict_cached(CpuFeatures::BASELINE);
+    }
     let mut filter: Option<&[u8]> = None;
     let mut arg_iter = args.args();
     while let Some(a) = arg_iter.next() {

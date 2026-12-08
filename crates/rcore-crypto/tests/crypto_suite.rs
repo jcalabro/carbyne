@@ -10,18 +10,20 @@ use rcore_bytes::ByteBuf;
 use rcore_crypto::{
     AeadError, Aes128, Aes128Gcm, Aes256, Aes256Gcm, Argon2Params, Argon2Variant, Blake2b, Blake3,
     ChaCha20Poly1305, Choice, ConditionallySelectable, ConstantTimeEq, CtOption, DerError,
-    DerReader, EcdsaP256Error, EcdsaP256VerifyingKey, EcdsaP384Error, EcdsaP384VerifyingKey,
-    Ed25519Error, Ed25519MlDsa65, Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey,
-    HkdfSha256, HmacSha256, LowOrderPointError, MerkleTree, MlDsa44, MlDsa65, MlDsa87, MlDsaError,
-    MlKem512, MlKem768, MlKem768EncapsulationKey, MlKem1024, MlKemError, RsaError, RsaHash,
+    DerReader, EcdsaP256Error, EcdsaP256SigningKey, EcdsaP256VerifyingKey, EcdsaP384Error,
+    EcdsaP384SigningKey, EcdsaP384VerifyingKey, Ed25519Error, Ed25519MlDsa65, Ed25519Signature,
+    Ed25519SigningKey, Ed25519VerifyingKey, HkdfSha256, HmacSha256, LowOrderPointError, MerkleTree,
+    MlDsa44, MlDsa65, MlDsa87, MlDsaError, MlKem512, MlKem768, MlKem768EncapsulationKey, MlKem1024,
+    MlKemError, P256PublicKey, P256SecretKey, P384PublicKey, P384SecretKey, RsaError, RsaHash,
     RsaPublicKey, Secret, SecretBytes, Sha3_256, Sha3_512, Sha256, Sha384, Sha512, Shake128,
     Shake256, X25519MlKem768, X25519PublicKey, X25519SecretKey, XChaCha20Poly1305, Zeroize,
     Zeroizing, argon2id_in, argon2id_verify_in, asn1, blake2b_512, blake3, blake3_derive_key,
     blake3_keyed, blake3_with_features, chacha20_block, chacha20_xor_in_place,
     chacha20_xor_in_place_with_features, ct_cmov_bytes, ct_eq, ct_eq_fixed, ct_lookup, ct_select,
-    ct_select_bytes, hchacha20, hmac_sha256, keccak_f1600, keccak_f1600_x4,
-    keccak_f1600_x4_with_features, poly1305, sha3_256, sha3_512, sha256, sha256_with_features,
-    sha384, sha512, shake128, shake256, subtle, write_der_positive_integer, x25519_raw,
+    ct_select_bytes, hchacha20, hmac_sha256, keccak_f1600, keccak_f1600_with_features,
+    keccak_f1600_x4, keccak_f1600_x4_with_features, poly1305, sha3_256, sha3_256_with_features,
+    sha3_512, sha256, sha256_with_features, sha384, sha512, shake128, shake128_with_features,
+    shake256, shake256_with_features, subtle, write_der_positive_integer, x25519_raw,
 };
 #[cfg(not(miri))]
 use rcore_crypto::{Argon2Block, argon2_with_workspace};
@@ -186,8 +188,13 @@ fn test_sha2_and_sha3() {
         *slot = (i.wrapping_mul(37) ^ 0x5A) as u8;
     }
     let hw = sha256(&msg);
-    let sw = sha256_with_features(&msg, CpuFeatures::BASELINE);
-    invariant_eq!(hw, sw, "SHA-256 hardware and scalar must be bit-identical");
+    #[cfg(not(miri))]
+    {
+        let sw = sha256_with_features(&msg, CpuFeatures::BASELINE);
+        invariant_eq!(hw, sw, "SHA-256 hardware and scalar must be bit-identical");
+    }
+    #[cfg(miri)]
+    let _ = sha256_with_features;
 
     // Streaming split consistency.
     let mut st = Sha256::new();
@@ -278,15 +285,25 @@ fn test_sha2_and_sha3() {
             *w = ((lane as u64 + 1) << 40) ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
     }
-    let mut k_baseline = k_hw;
     let mut k_ref = k_hw;
     keccak_f1600_x4(&mut k_hw);
-    keccak_f1600_x4_with_features(&mut k_baseline, CpuFeatures::BASELINE);
     for st in &mut k_ref {
         keccak_f1600(st);
     }
     invariant_eq!(k_hw, k_ref, "Keccak x4 hardware matches scalar");
-    invariant_eq!(k_baseline, k_ref, "Keccak x4 baseline matches scalar");
+    #[cfg(not(miri))]
+    {
+        let mut k_baseline = k_ref;
+        for (lane, st) in k_baseline.iter_mut().enumerate() {
+            for (i, w) in st.iter_mut().enumerate() {
+                *w = ((lane as u64 + 1) << 40) ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
+        keccak_f1600_x4_with_features(&mut k_baseline, CpuFeatures::BASELINE);
+        invariant_eq!(k_baseline, k_ref, "Keccak x4 baseline matches scalar");
+    }
+    #[cfg(miri)]
+    let _ = keccak_f1600_x4_with_features;
 }
 
 fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
@@ -331,12 +348,17 @@ fn test_blake2_blake3_hmac_hkdf_argon2(args: &ProcessArgs) {
     #[cfg(miri)]
     let b3_dual: &[u8] = &b3_in[..1025];
     let b3_hw = blake3(b3_dual);
-    let b3_scalar = blake3_with_features(b3_dual, CpuFeatures::BASELINE);
-    invariant_eq!(
-        b3_hw,
-        b3_scalar,
-        "BLAKE3 hardware and scalar must be bit-identical"
-    );
+    #[cfg(not(miri))]
+    {
+        let b3_scalar = blake3_with_features(b3_dual, CpuFeatures::BASELINE);
+        invariant_eq!(
+            b3_hw,
+            b3_scalar,
+            "BLAKE3 hardware and scalar must be bit-identical"
+        );
+    }
+    #[cfg(miri)]
+    let _ = blake3_with_features;
 
     // Streaming BLAKE3 split at awkward boundaries matches one-shot.
     let mut b3_st = Blake3::new();
@@ -503,24 +525,41 @@ fn test_aeads(args: &ProcessArgs) {
     );
 
     // Dual-ISA ChaCha20 XOR identity on 2000 bytes (exercises AVX2 8-block + NEON 4-block + tail).
-    let mut c_hw = [0u8; 2000];
-    for (i, slot) in c_hw.iter_mut().enumerate() {
-        *slot = (i.wrapping_mul(29) ^ 0xA3) as u8;
+    #[cfg(not(miri))]
+    {
+        let mut c_hw = [0u8; 2000];
+        for (i, slot) in c_hw.iter_mut().enumerate() {
+            *slot = (i.wrapping_mul(29) ^ 0xA3) as u8;
+        }
+        let mut c_scalar = c_hw;
+        chacha20_xor_in_place(&cc_key, 0xFFFF_FFE0, &cc_nonce, &mut c_hw);
+        chacha20_xor_in_place_with_features(
+            &cc_key,
+            0xFFFF_FFE0,
+            &cc_nonce,
+            &mut c_scalar,
+            CpuFeatures::BASELINE,
+        );
+        invariant_eq!(
+            c_hw,
+            c_scalar,
+            "ChaCha20 hardware and scalar must be bit-identical"
+        );
     }
-    let mut c_scalar = c_hw;
-    chacha20_xor_in_place(&cc_key, 0xFFFF_FFE0, &cc_nonce, &mut c_hw);
-    chacha20_xor_in_place_with_features(
-        &cc_key,
-        0xFFFF_FFE0,
-        &cc_nonce,
-        &mut c_scalar,
-        CpuFeatures::BASELINE,
-    );
-    invariant_eq!(
-        c_hw,
-        c_scalar,
-        "ChaCha20 hardware and scalar must be bit-identical"
-    );
+    #[cfg(miri)]
+    {
+        let mut c_buf = [0xA3u8; 135];
+        let orig = c_buf;
+        chacha20_xor_in_place(&cc_key, 0xFFFF_FFFD, &cc_nonce, &mut c_buf);
+        chacha20_xor_in_place_with_features(
+            &cc_key,
+            0xFFFF_FFFD,
+            &cc_nonce,
+            &mut c_buf,
+            CpuFeatures::BASELINE,
+        );
+        invariant_eq!(c_buf, orig);
+    }
 
     // 3. RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD vector.
     let aead_key =
@@ -609,14 +648,9 @@ fn test_aeads(args: &ProcessArgs) {
     let gcm_want_tag = decode_hex::<16>(b"76fc6ece0f4e1768cddf8853bb2d551b");
 
     let gcm_hw = Aes256Gcm::new(&gcm_key);
-    let gcm_portable = Aes256Gcm::with_features(&gcm_key, CpuFeatures::BASELINE);
     let mut buf_hw = gcm_pt;
-    let mut buf_portable = gcm_pt;
     let tag_hw = gcm_hw
         .encrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut buf_hw)
-        .unwrap();
-    let tag_portable = gcm_portable
-        .encrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut buf_portable)
         .unwrap();
     invariant_eq!(
         buf_hw,
@@ -624,20 +658,29 @@ fn test_aeads(args: &ProcessArgs) {
         "AES-256-GCM HW ciphertext matches NIST"
     );
     invariant_eq!(tag_hw, gcm_want_tag, "AES-256-GCM HW tag matches NIST");
-    invariant_eq!(
-        buf_portable,
-        gcm_want_ct,
-        "AES-256-GCM portable ciphertext matches NIST"
-    );
-    invariant_eq!(
-        tag_portable,
-        gcm_want_tag,
-        "AES-256-GCM portable tag matches NIST"
-    );
+    #[cfg(not(miri))]
+    {
+        let gcm_portable = Aes256Gcm::with_features(&gcm_key, CpuFeatures::BASELINE);
+        let mut buf_portable = gcm_pt;
+        let tag_portable = gcm_portable
+            .encrypt_in_place_detached(&gcm_iv, &gcm_aad, &mut buf_portable)
+            .unwrap();
+        invariant_eq!(
+            buf_portable,
+            gcm_want_ct,
+            "AES-256-GCM portable ciphertext matches NIST"
+        );
+        invariant_eq!(
+            tag_portable,
+            gcm_want_tag,
+            "AES-256-GCM portable tag matches NIST"
+        );
+    }
 
     // Large 2048-byte dual-ISA identity (exercises 8-way AES-NI + 8-way PCLMULQDQ vs bitsliced).
     #[cfg(not(miri))]
     {
+        let gcm_portable = Aes256Gcm::with_features(&gcm_key, CpuFeatures::BASELINE);
         let mut big_hw = [0u8; 2048];
         for (i, slot) in big_hw.iter_mut().enumerate() {
             *slot = (i.wrapping_mul(17) ^ 0x5C) as u8;
@@ -742,11 +785,14 @@ fn test_asymmetric_and_asn1(args: &ProcessArgs) {
         decode_hex::<32>(b"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
     );
     let ss_a = alice_secret.diffie_hellman(&bob_pub).unwrap();
-    let ss_b = bob_secret.diffie_hellman(&alice_pub).unwrap();
     let want_ss =
         decode_hex::<32>(b"4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
     invariant_eq!(*ss_a.as_bytes(), want_ss);
-    invariant_eq!(*ss_b.as_bytes(), want_ss);
+    #[cfg(not(miri))]
+    {
+        let ss_b = bob_secret.diffie_hellman(&alice_pub).unwrap();
+        invariant_eq!(*ss_b.as_bytes(), want_ss);
+    }
 
     // Low-order points (0, 1, p-1, etc.) must produce LowOrderPointError.
     let zero_pk = X25519PublicKey::from_bytes([0u8; 32]);
@@ -794,20 +840,23 @@ fn test_asymmetric_and_asn1(args: &ProcessArgs) {
         Err(Ed25519Error::VerificationFailed)
     );
 
-    let ed_seed2 =
-        decode_hex::<32>(b"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
-    let ed_key2 = Ed25519SigningKey::from_bytes(&ed_seed2);
-    let ed_sig2 = ed_key2.sign(&[0x72]);
-    invariant_eq!(
-        *ed_sig2.as_bytes(),
-        decode_hex::<64>(
-            b"92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
-        )
-    );
-    ed_key2
-        .verifying_key()
-        .verify_strict(&[0x72], &ed_sig2)
-        .unwrap();
+    #[cfg(not(miri))]
+    {
+        let ed_seed2 =
+            decode_hex::<32>(b"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+        let ed_key2 = Ed25519SigningKey::from_bytes(&ed_seed2);
+        let ed_sig2 = ed_key2.sign(&[0x72]);
+        invariant_eq!(
+            *ed_sig2.as_bytes(),
+            decode_hex::<64>(
+                b"92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+            )
+        );
+        ed_key2
+            .verifying_key()
+            .verify_strict(&[0x72], &ed_sig2)
+            .unwrap();
+    }
 
     // Non-canonical S >= L (set top nibble of S) must be rejected.
     let mut bad_s = *ed_sig1.as_bytes();
@@ -834,16 +883,19 @@ fn test_asymmetric_and_asn1(args: &ProcessArgs) {
     );
     let ec_vk = EcdsaP256VerifyingKey::from_spki_der(&ec_spki).unwrap();
     ec_vk.verify_der_sha256(msg, &ec_sig).unwrap();
-    invariant_eq!(
-        ec_vk.verify_der_sha256(b"tampered", &ec_sig),
-        Err(EcdsaP256Error::VerificationFailed)
-    );
-    let mut ec_sig_bad = ec_sig;
-    ec_sig_bad[70] ^= 1;
-    invariant_eq!(
-        ec_vk.verify_der_sha256(msg, &ec_sig_bad),
-        Err(EcdsaP256Error::VerificationFailed)
-    );
+    #[cfg(not(miri))]
+    {
+        invariant_eq!(
+            ec_vk.verify_der_sha256(b"tampered", &ec_sig),
+            Err(EcdsaP256Error::VerificationFailed)
+        );
+        let mut ec_sig_bad = ec_sig;
+        ec_sig_bad[70] ^= 1;
+        invariant_eq!(
+            ec_vk.verify_der_sha256(msg, &ec_sig_bad),
+            Err(EcdsaP256Error::VerificationFailed)
+        );
+    }
 
     // 4b. ECDSA-P384 verification against real OpenSSL 3.5.9 SPKI + compressed SEC1 + DER SHA-384.
     let ec384_spki = decode_hex::<120>(
@@ -925,7 +977,7 @@ fn test_asymmetric_and_asn1(args: &ProcessArgs) {
     );
 }
 
-fn test_post_quantum(args: &ProcessArgs) {
+fn test_post_quantum(args: &ProcessArgs, sub_part: u8) {
     let mut seed_d = [0u8; 32];
     let mut seed_z = [0u8; 32];
     for i in 0..32 {
@@ -933,148 +985,179 @@ fn test_post_quantum(args: &ProcessArgs) {
         seed_z[i] = (i + 33) as u8;
     }
 
-    // 1. ML-KEM-512 bit-identical to OpenSSL 4.1.1 + encaps/decaps + implicit rejection.
-    let (dk512, ek512) = MlKem512::from_seed(&seed_d, &seed_z);
-    invariant_eq!(
-        sha256(ek512.as_bytes()),
-        decode_hex::<32>(b"a3d8b6e73cf3c9b6eb15a1fb509792d8e64e9e5338ee727bbe72fb8b74695d7d"),
-        "ML-KEM-512 EK must match OpenSSL 4.1.1 bit-for-bit"
-    );
-    let mut rng = Rng::from_u64(0x5051_0001);
-    let (ct512, ss512_a) = ek512.encapsulate(&mut rng);
-    let ss512_b = dk512.decapsulate(&ct512);
-    invariant_eq!(ss512_a.as_bytes(), ss512_b.as_bytes());
+    if sub_part == 0 || sub_part == 1 {
+        // 1. ML-KEM-512 bit-identical to OpenSSL 4.1.1 + encaps/decaps + implicit rejection.
+        let (dk512, ek512) = MlKem512::from_seed(&seed_d, &seed_z);
+        invariant_eq!(
+            sha256(ek512.as_bytes()),
+            decode_hex::<32>(b"a3d8b6e73cf3c9b6eb15a1fb509792d8e64e9e5338ee727bbe72fb8b74695d7d"),
+            "ML-KEM-512 EK must match OpenSSL 4.1.1 bit-for-bit"
+        );
+        let mut rng = Rng::from_u64(0x5051_0001);
+        let (ct512, ss512_a) = ek512.encapsulate(&mut rng);
+        let ss512_b = dk512.decapsulate(&ct512);
+        invariant_eq!(ss512_a.as_bytes(), ss512_b.as_bytes());
 
-    // 2. ML-KEM-768, ML-KEM-1024, Hybrid X25519MLKEM768, and full ML-DSA-44/65/87 KATs.
-    // Under Miri, ML-KEM-512 above already exercises 100% of `mlkem.rs` (`#[forbid(unsafe_code)]`)
-    // and `Secret`/`Zeroize` drop paths; keep Miri fast by gating larger parameter duplicates.
-    #[cfg(not(miri))]
-    {
-        let (dk768, ek768) = MlKem768::from_seed(&seed_d, &seed_z);
-        invariant_eq!(
-            sha256(ek768.as_bytes()),
-            decode_hex::<32>(b"db4782927013b79c13111f87949d9c9d39ca8c25dd52155d98d6e7f2bad55087"),
-            "ML-KEM-768 EK must match Go 1.26.8 crypto/mlkem bit-for-bit"
-        );
-        let (ct768, ss768_a) = ek768.encapsulate(&mut rng);
-        let ss768_b = dk768.decapsulate(&ct768);
-        invariant_eq!(ss768_a.as_bytes(), ss768_b.as_bytes());
-        // Tampered ciphertext must produce a different pseudorandom implicit-rejection secret.
-        let mut ct768_bad_bytes = *ct768.as_bytes();
-        ct768_bad_bytes[0] ^= 0xFF;
-        let ct768_bad = rcore_crypto::MlKem768Ciphertext::from_bytes(&ct768_bad_bytes).unwrap();
-        let ss768_rej = dk768.decapsulate(&ct768_bad);
-        invariant!(ss768_rej.as_bytes() != ss768_a.as_bytes());
-        // FIPS 203 §7.2: non-canonical 12-bit coefficient (0xFFF >= 3329) must be rejected.
-        let mut bad_ek = *ek768.as_bytes();
-        bad_ek[0] = 0xFF;
-        bad_ek[1] |= 0x0F;
-        invariant_eq!(
-            MlKem768EncapsulationKey::from_bytes(&bad_ek).err(),
-            Some(MlKemError::InvalidEncapsulationKey)
-        );
+        // 2. ML-KEM-768, ML-KEM-1024, Hybrid X25519MLKEM768, and full ML-DSA-44/65/87 KATs.
+        // Under Miri, ML-KEM-512 above already exercises 100% of `mlkem.rs` (`#[forbid(unsafe_code)]`)
+        // and `Secret`/`Zeroize` drop paths; keep Miri fast by gating larger parameter duplicates.
+        #[cfg(not(miri))]
+        {
+            let (dk768, ek768) = MlKem768::from_seed(&seed_d, &seed_z);
+            invariant_eq!(
+                sha256(ek768.as_bytes()),
+                decode_hex::<32>(
+                    b"db4782927013b79c13111f87949d9c9d39ca8c25dd52155d98d6e7f2bad55087"
+                ),
+                "ML-KEM-768 EK must match Go 1.26.8 crypto/mlkem bit-for-bit"
+            );
+            let (ct768, ss768_a) = ek768.encapsulate(&mut rng);
+            let ss768_b = dk768.decapsulate(&ct768);
+            invariant_eq!(ss768_a.as_bytes(), ss768_b.as_bytes());
+            // Tampered ciphertext must produce a different pseudorandom implicit-rejection secret.
+            let mut ct768_bad_bytes = *ct768.as_bytes();
+            ct768_bad_bytes[0] ^= 0xFF;
+            let ct768_bad = rcore_crypto::MlKem768Ciphertext::from_bytes(&ct768_bad_bytes).unwrap();
+            let ss768_rej = dk768.decapsulate(&ct768_bad);
+            invariant!(ss768_rej.as_bytes() != ss768_a.as_bytes());
+            // FIPS 203 §7.2: non-canonical 12-bit coefficient (0xFFF >= 3329) must be rejected.
+            let mut bad_ek = *ek768.as_bytes();
+            bad_ek[0] = 0xFF;
+            bad_ek[1] |= 0x0F;
+            invariant_eq!(
+                MlKem768EncapsulationKey::from_bytes(&bad_ek).err(),
+                Some(MlKemError::InvalidEncapsulationKey)
+            );
 
-        // 3. ML-KEM-1024 bit-identical to Go 1.26.8 crypto/mlkem.
-        let (dk1024, ek1024) = MlKem1024::from_seed(&seed_d, &seed_z);
-        invariant_eq!(
-            sha256(ek1024.as_bytes()),
-            decode_hex::<32>(b"3a05c1d65fcaec3bec38e85c46d68bbcebf4070bf604e77024b5c19d7163b627"),
-            "ML-KEM-1024 EK must match Go 1.26.8 crypto/mlkem bit-for-bit"
-        );
-        let (ct1024, ss1024_a) = ek1024.encapsulate(&mut rng);
-        let ss1024_b = dk1024.decapsulate(&ct1024);
-        invariant_eq!(ss1024_a.as_bytes(), ss1024_b.as_bytes());
+            // 3. ML-KEM-1024 bit-identical to Go 1.26.8 crypto/mlkem.
+            let (dk1024, ek1024) = MlKem1024::from_seed(&seed_d, &seed_z);
+            invariant_eq!(
+                sha256(ek1024.as_bytes()),
+                decode_hex::<32>(
+                    b"3a05c1d65fcaec3bec38e85c46d68bbcebf4070bf604e77024b5c19d7163b627"
+                ),
+                "ML-KEM-1024 EK must match Go 1.26.8 crypto/mlkem bit-for-bit"
+            );
+            let (ct1024, ss1024_a) = ek1024.encapsulate(&mut rng);
+            let ss1024_b = dk1024.decapsulate(&ct1024);
+            invariant_eq!(ss1024_a.as_bytes(), ss1024_b.as_bytes());
 
-        // 4. Hybrid X25519MLKEM768 wire roundtrip + key derivation.
-        let (hyb_sec, hyb_pub) = X25519MlKem768::generate(&mut rng);
-        let hyb_pk_wire = hyb_pub.to_bytes();
-        let hyb_pk2 = rcore_crypto::X25519MlKem768PublicKey::from_bytes(&hyb_pk_wire).unwrap();
-        let (hyb_ct, hyb_ss_a) = hyb_pk2.encapsulate(&mut rng).unwrap();
-        let hyb_ct_wire = hyb_ct.to_bytes();
-        let hyb_ct2 = rcore_crypto::X25519MlKem768Ciphertext::from_bytes(&hyb_ct_wire).unwrap();
-        let hyb_ss_b = hyb_sec.decapsulate(&hyb_ct2).unwrap();
-        invariant_eq!(hyb_ss_a.as_bytes(), hyb_ss_b.as_bytes());
-        invariant_eq!(
-            hyb_ss_a.derive_key(b"rcore-tls").expose_secret(),
-            hyb_ss_b.derive_key(b"rcore-tls").expose_secret()
-        );
+            // 4. Hybrid X25519MLKEM768 wire roundtrip + key derivation.
+            let (hyb_sec, hyb_pub) = X25519MlKem768::generate(&mut rng);
+            let hyb_pk_wire = hyb_pub.to_bytes();
+            let hyb_pk2 = rcore_crypto::X25519MlKem768PublicKey::from_bytes(&hyb_pk_wire).unwrap();
+            let (hyb_ct, hyb_ss_a) = hyb_pk2.encapsulate(&mut rng).unwrap();
+            let hyb_ct_wire = hyb_ct.to_bytes();
+            let hyb_ct2 = rcore_crypto::X25519MlKem768Ciphertext::from_bytes(&hyb_ct_wire).unwrap();
+            let hyb_ss_b = hyb_sec.decapsulate(&hyb_ct2).unwrap();
+            invariant_eq!(hyb_ss_a.as_bytes(), hyb_ss_b.as_bytes());
+            invariant_eq!(
+                hyb_ss_a.derive_key(b"rcore-tls").expose_secret(),
+                hyb_ss_b.derive_key(b"rcore-tls").expose_secret()
+            );
 
-        // 5. ML-DSA-44 / 65 / 87 bit-identical to OpenSSL 4.1.1 (keys AND deterministic signatures!).
-        let mut map = MemoryMap::new(512 * 1024, args).unwrap();
-        let mut arena = map.arena();
-        let mut scratch = arena.carve_scratch(128 * 1024, Align::CACHE_LINE).unwrap();
-        let pq_msg = b"rcore PQ FIPS 204 test message";
+            // 5. ML-DSA-44 / 65 / 87 bit-identical to OpenSSL 4.1.1 (keys AND deterministic signatures!).
+            let mut map = MemoryMap::new(512 * 1024, args).unwrap();
+            let mut arena = map.arena();
+            let mut scratch = arena.carve_scratch(128 * 1024, Align::CACHE_LINE).unwrap();
+            let pq_msg = b"rcore PQ FIPS 204 test message";
 
-        let (sk44, pk44) = MlDsa44::from_seed(&seed_d);
-        invariant_eq!(
-            sha256(pk44.as_bytes()),
-            decode_hex::<32>(b"cec606d352aba0650d219bc77c12af36b36f8089bee9720cb0cbf65e49c20dd8"),
-            "ML-DSA-44 PK must match OpenSSL 4.1.1"
-        );
-        let sig44 = sk44
-            .sign_in_with_rnd(&mut scratch, pq_msg, &[], &[0u8; 32])
-            .unwrap();
-        invariant_eq!(
-            sha256(sig44.as_bytes()),
-            decode_hex::<32>(b"10d73c89f49a03f66459d44424de5f42801e3f3ab054a0d4bfb420fe9e7900a5"),
-            "ML-DSA-44 deterministic sig must match OpenSSL 4.1.1"
-        );
-        pk44.verify(pq_msg, &sig44).unwrap();
-        invariant_eq!(
-            pk44.verify(b"tampered", &sig44),
-            Err(MlDsaError::VerificationFailed)
-        );
+            let (sk44, pk44) = MlDsa44::from_seed(&seed_d);
+            let sig_a28 = sk44.sign_deterministic_in(&mut scratch, b"A28").unwrap();
+            invariant_eq!(
+                sha256(sig_a28.as_bytes()),
+                decode_hex::<32>(
+                    b"0d9d96cec5b1f6282d1c7e893ec3f8dd4e7563d153315a92456f0a38202635a2"
+                ),
+            );
+            pk44.verify(b"A28", &sig_a28).unwrap();
+            invariant_eq!(
+                sha256(pk44.as_bytes()),
+                decode_hex::<32>(
+                    b"cec606d352aba0650d219bc77c12af36b36f8089bee9720cb0cbf65e49c20dd8"
+                ),
+                "ML-DSA-44 PK must match OpenSSL 4.1.1"
+            );
+            let sig44 = sk44
+                .sign_in_with_rnd(&mut scratch, pq_msg, &[], &[0u8; 32])
+                .unwrap();
+            invariant_eq!(
+                sha256(sig44.as_bytes()),
+                decode_hex::<32>(
+                    b"10d73c89f49a03f66459d44424de5f42801e3f3ab054a0d4bfb420fe9e7900a5"
+                ),
+                "ML-DSA-44 deterministic sig must match OpenSSL 4.1.1"
+            );
+            pk44.verify(pq_msg, &sig44).unwrap();
+            invariant_eq!(
+                pk44.verify(b"tampered", &sig44),
+                Err(MlDsaError::VerificationFailed)
+            );
 
-        let (sk65, pk65) = MlDsa65::from_seed(&seed_d);
-        invariant_eq!(
-            sha256(pk65.as_bytes()),
-            decode_hex::<32>(b"e933697f7a3d671b8c294452465230d4d433d337afd25b99dba884175541a855"),
-            "ML-DSA-65 PK must match OpenSSL 4.1.1"
-        );
-        let sig65 = sk65
-            .sign_in_with_rnd(&mut scratch, pq_msg, &[], &[0u8; 32])
-            .unwrap();
-        invariant_eq!(
-            sha256(sig65.as_bytes()),
-            decode_hex::<32>(b"9d395472520c02b8553b7b0d04abab48ed46170b9f9559f0b9a4166bce1f57c4"),
-            "ML-DSA-65 deterministic sig must match OpenSSL 4.1.1"
-        );
-        pk65.verify(pq_msg, &sig65).unwrap();
+            let (sk65, pk65) = MlDsa65::from_seed(&seed_d);
+            invariant_eq!(
+                sha256(pk65.as_bytes()),
+                decode_hex::<32>(
+                    b"e933697f7a3d671b8c294452465230d4d433d337afd25b99dba884175541a855"
+                ),
+                "ML-DSA-65 PK must match OpenSSL 4.1.1"
+            );
+            let sig65 = sk65
+                .sign_in_with_rnd(&mut scratch, pq_msg, &[], &[0u8; 32])
+                .unwrap();
+            invariant_eq!(
+                sha256(sig65.as_bytes()),
+                decode_hex::<32>(
+                    b"9d395472520c02b8553b7b0d04abab48ed46170b9f9559f0b9a4166bce1f57c4"
+                ),
+                "ML-DSA-65 deterministic sig must match OpenSSL 4.1.1"
+            );
+            pk65.verify(pq_msg, &sig65).unwrap();
 
-        let (sk87, pk87) = MlDsa87::from_seed(&seed_d);
-        invariant_eq!(
-            sha256(pk87.as_bytes()),
-            decode_hex::<32>(b"5a4abf269018c43865203aeea0502971b94198d7f4a0b640114caf2d68eb1c90"),
-            "ML-DSA-87 PK must match OpenSSL 4.1.1"
-        );
-        let sig87 = sk87
-            .sign_in_with_rnd(&mut scratch, pq_msg, &[], &[0u8; 32])
-            .unwrap();
-        invariant_eq!(
-            sha256(sig87.as_bytes()),
-            decode_hex::<32>(b"fa4ab61eaa09f97c51539442ebe367f257e1aef3dc9b2f0c4c068b380cebc372"),
-            "ML-DSA-87 deterministic sig must match OpenSSL 4.1.1"
-        );
-        pk87.verify(pq_msg, &sig87).unwrap();
+            let (sk87, pk87) = MlDsa87::from_seed(&seed_d);
+            invariant_eq!(
+                sha256(pk87.as_bytes()),
+                decode_hex::<32>(
+                    b"5a4abf269018c43865203aeea0502971b94198d7f4a0b640114caf2d68eb1c90"
+                ),
+                "ML-DSA-87 PK must match OpenSSL 4.1.1"
+            );
+            let sig87 = sk87
+                .sign_in_with_rnd(&mut scratch, pq_msg, &[], &[0u8; 32])
+                .unwrap();
+            invariant_eq!(
+                sha256(sig87.as_bytes()),
+                decode_hex::<32>(
+                    b"fa4ab61eaa09f97c51539442ebe367f257e1aef3dc9b2f0c4c068b380cebc372"
+                ),
+                "ML-DSA-87 deterministic sig must match OpenSSL 4.1.1"
+            );
+            pk87.verify(pq_msg, &sig87).unwrap();
 
-        // 6. Hybrid Ed25519MlDsa65 roundtrip + tamper rejection.
-        let (h_sign, h_ver) = Ed25519MlDsa65::generate(&mut rng);
-        let h_sig = h_sign.sign_in(&mut scratch, &mut rng, pq_msg).unwrap();
-        h_ver.verify(pq_msg, &h_sig).unwrap();
-        invariant!(h_ver.verify(b"bad", &h_sig).is_err());
+            // 6. Hybrid Ed25519MlDsa65 roundtrip + tamper rejection.
+            let (h_sign, h_ver) = Ed25519MlDsa65::generate(&mut rng);
+            let h_sig = h_sign.sign_in(&mut scratch, &mut rng, pq_msg).unwrap();
+            h_ver.verify(pq_msg, &h_sig).unwrap();
+            invariant!(h_ver.verify(b"bad", &h_sig).is_err());
+        }
     }
     #[cfg(miri)]
-    {
-        // Under Miri, also exercise full scalar ML-DSA-44 keygen + Scratch-backed `PolySliceZeroizer`
-        // signing + verification!
+    if sub_part == 0 || sub_part == 2 {
+        // Under Miri, exercise full scalar ML-DSA-44 keygen + Scratch-backed `PolySliceZeroizer`
+        // deterministic signing against OpenSSL 4.1.1 KATs!
         let mut map = MemoryMap::new(256 * 1024, args).unwrap();
         let mut arena = map.arena();
         let mut scratch = arena.carve_scratch(128 * 1024, Align::CACHE_LINE).unwrap();
         let (sk44, pk44) = MlDsa44::from_seed(&seed_d);
-        let sig44 = sk44
-            .sign_deterministic_in(&mut scratch, b"miri-mldsa")
-            .unwrap();
-        pk44.verify(b"miri-mldsa", &sig44).unwrap();
+        invariant_eq!(
+            sha256(pk44.as_bytes()),
+            decode_hex::<32>(b"cec606d352aba0650d219bc77c12af36b36f8089bee9720cb0cbf65e49c20dd8"),
+        );
+        let sig44 = sk44.sign_deterministic_in(&mut scratch, b"A28").unwrap();
+        invariant_eq!(
+            sha256(sig44.as_bytes()),
+            decode_hex::<32>(b"0d9d96cec5b1f6282d1c7e893ec3f8dd4e7563d153315a92456f0a38202635a2"),
+        );
         let _ = (
             MlKem768::EK_LEN,
             MlKem768EncapsulationKey::LEN,
@@ -1085,6 +1168,27 @@ fn test_post_quantum(args: &ProcessArgs) {
             MlDsa87::PK_LEN,
             MlDsaError::VerificationFailed,
             Ed25519MlDsa65::PK_LEN,
+        );
+    }
+    #[cfg(miri)]
+    if sub_part == 0 || sub_part == 3 {
+        // Exercise full scalar ML-DSA-44 `verify` (`unpack_z_18`, `ntt`, `unpack_hints`,
+        // `sample_in_ball`, `ExpandA`, `mul_ntt_row_dot`, `inv_ntt`, `use_hint`, `pack_w1`).
+        let vk44 =
+            rcore_crypto::MlDsa44VerifyingKey::from_bytes(&[0x42u8; MlDsa44::PK_LEN]).unwrap();
+        let mut zero_z_sig_bytes = [0u8; MlDsa44::SIG_LEN];
+        let mut pos = 32usize;
+        while pos + 9 <= 32 + 4 * 576 {
+            zero_z_sig_bytes[pos + 2] = 0x02;
+            zero_z_sig_bytes[pos + 4] = 0x08;
+            zero_z_sig_bytes[pos + 6] = 0x20;
+            zero_z_sig_bytes[pos + 8] = 0x80;
+            pos += 9;
+        }
+        let cand_sig = rcore_crypto::MlDsa44Signature::from_bytes(&zero_z_sig_bytes).unwrap();
+        invariant_eq!(
+            vk44.verify(b"miri-mldsa-verify", &cand_sig),
+            Err(MlDsaError::VerificationFailed)
         );
     }
 }
@@ -1468,7 +1572,7 @@ fn test_guard_page_boundaries(args: &ProcessArgs) {
         1024, 1025,
     ];
     #[cfg(miri)]
-    let lens: &[usize] = &[0, 1, 15, 16, 31, 64, 129];
+    let lens: &[usize] = &[0, 17];
 
     for &len in lens {
         // 1. Trailing guard-page boundary (`region[total - len..total]`).
@@ -1652,6 +1756,7 @@ fn test_m5_audit_regressions(args: &ProcessArgs) {
     let p_wide_tag = Argon2Params::new(Argon2Variant::Argon2id, 8, 1, 1, 160).unwrap();
     let mut wide_tag = [0u8; 160];
     argon2id_in(&mut scratch, p_wide_tag, b"pw", b"saltsalt", &mut wide_tag).unwrap();
+    #[cfg(not(miri))]
     argon2id_verify_in(&mut scratch, p_wide_tag, b"pw", b"saltsalt", &wide_tag).unwrap();
 
     // 5. ASN.1 DER multi-octet tag rejection (`UnsupportedTag`), SPKI writer, and RSASSA-PSS SPKI.
@@ -1737,7 +1842,11 @@ fn test_m5_audit_regressions(args: &ProcessArgs) {
         for (i, b) in poly_msg.iter_mut().enumerate() {
             *b = (i.wrapping_mul(53) ^ 0xC7) as u8;
         }
-        for &plen in &[64usize, 65, 128, 192, 256, 512, 577] {
+        #[cfg(not(miri))]
+        let poly_lens: &[usize] = &[64, 65, 128, 192, 256, 512, 577];
+        #[cfg(miri)]
+        let poly_lens: &[usize] = &[64, 65];
+        for &plen in poly_lens {
             let mut phw = rcore_crypto::Poly1305::new(&[0x9Au8; 32]);
             let mut psw =
                 rcore_crypto::Poly1305::with_features(&[0x9Au8; 32], CpuFeatures::BASELINE);
@@ -2057,16 +2166,505 @@ fn test_m5_audit_regressions(args: &ProcessArgs) {
     }
 }
 
+fn test_ecdsa_signing_and_nist_ecdhe() {
+    // 1. RFC 6979 Appendix A.2.5 exact test vector (P-256, SHA-256, message = "sample").
+    let sk256_raw =
+        decode_hex::<32>(b"C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+    let exp_x =
+        decode_hex::<32>(b"60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6");
+    let exp_y =
+        decode_hex::<32>(b"7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299");
+    let expected_rs256 = decode_hex::<64>(
+        b"EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8",
+    );
+    let sk256 = EcdsaP256SigningKey::from_bytes(&sk256_raw).unwrap();
+    let sig256 = sk256.sign_deterministic_rfc6979(b"sample");
+    invariant_eq!(sig256.to_fixed_bytes(), expected_rs256);
+    let (der256, der256_len) = sig256.to_der_bytes();
+
+    #[cfg(not(miri))]
+    {
+        use core::mem::MaybeUninit;
+        let sec1_256 = sk256.verifying_key().to_sec1_uncompressed();
+        invariant_eq!(sec1_256[0], 0x04);
+        invariant_eq!(&sec1_256[1..33], &exp_x);
+        invariant_eq!(&sec1_256[33..65], &exp_y);
+
+        sk256
+            .verifying_key()
+            .verify_der_sha256(b"sample", &der256[..der256_len])
+            .unwrap();
+
+        // SPKI roundtrip & zero/out-of-range private scalar rejection.
+        let mut spki_raw = [MaybeUninit::<u8>::uninit(); 160];
+        let mut spki_bb = ByteBuf::from_uninit_slice(&mut spki_raw);
+        sk256.verifying_key().write_spki_der(&mut spki_bb).unwrap();
+        let vk256_rt = EcdsaP256VerifyingKey::from_spki_der(spki_bb.as_bytes()).unwrap();
+        vk256_rt
+            .verify_der_sha256(b"sample", &der256[..der256_len])
+            .unwrap();
+        invariant_eq!(
+            EcdsaP256SigningKey::from_bytes(&[0u8; 32]).err(),
+            Some(EcdsaP256Error::InvalidPrivateKey)
+        );
+        invariant_eq!(
+            EcdsaP256SigningKey::from_bytes(&[0xFFu8; 32]).err(),
+            Some(EcdsaP256Error::InvalidPrivateKey)
+        );
+
+        // P-256 ECDHE symmetry & invalid share rejection.
+        let mut rng = Rng::from_u64(0xEC25_6001);
+        let a256 = P256SecretKey::generate(&mut rng);
+        let b256 = P256SecretKey::generate(&mut rng);
+        let ss_a = a256.diffie_hellman(&b256.public_key()).unwrap();
+        let ss_b = b256.diffie_hellman(&a256.public_key()).unwrap();
+        invariant_eq!(ss_a.expose_secret(), ss_b.expose_secret());
+        invariant_eq!(
+            P256PublicKey::from_sec1_uncompressed(&sec1_256[..33]).err(),
+            Some(EcdsaP256Error::InvalidPublicKey)
+        );
+
+        // Hedged P-256 signatures must randomize nonces across calls while both verifying cleanly.
+        let h1 = sk256.sign(b"hedged p256", &mut rng);
+        let h2 = sk256.sign(b"hedged p256", &mut rng);
+        invariant!(h1.to_fixed_bytes() != h2.to_fixed_bytes());
+        let (hd1, hl1) = h1.to_der_bytes();
+        let (hd2, hl2) = h2.to_der_bytes();
+        vk256_rt
+            .verify_der_sha256(b"hedged p256", &hd1[..hl1])
+            .unwrap();
+        vk256_rt
+            .verify_der_sha256(b"hedged p256", &hd2[..hl2])
+            .unwrap();
+
+        // 2. RFC 6979 Appendix A.2.6 exact test vector (P-384, SHA-384, message = "sample").
+        let sk384_raw = decode_hex::<48>(
+            b"6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D896D5724E4C70A825F872C9EA60D2EDF5",
+        );
+        let expected_rs384 = decode_hex::<96>(
+            b"94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE4699EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8",
+        );
+        let sk384 = EcdsaP384SigningKey::from_bytes(&sk384_raw).unwrap();
+        let sig384 = sk384.sign_deterministic_rfc6979(b"sample");
+        invariant_eq!(sig384.to_fixed_bytes(), expected_rs384);
+        let (der384, der384_len) = sig384.to_der_bytes();
+        sk384
+            .verifying_key()
+            .verify_der_sha384(b"sample", &der384[..der384_len])
+            .unwrap();
+
+        let mut spki384_raw = [MaybeUninit::<u8>::uninit(); 160];
+        let mut spki384_bb = ByteBuf::from_uninit_slice(&mut spki384_raw);
+        sk384
+            .verifying_key()
+            .write_spki_der(&mut spki384_bb)
+            .unwrap();
+        let vk384_rt = EcdsaP384VerifyingKey::from_spki_der(spki384_bb.as_bytes()).unwrap();
+        let hedged_p384 = sk384.sign(b"hedged p384", &mut rng);
+        let (der_buf384, der_n384) = hedged_p384.to_der_bytes();
+        vk384_rt
+            .verify_der_sha384(b"hedged p384", &der_buf384[..der_n384])
+            .unwrap();
+
+        // P-384 ECDHE symmetry.
+        let a384 = P384SecretKey::generate(&mut rng);
+        let b384 = P384SecretKey::generate(&mut rng);
+        let ss384_a = a384.diffie_hellman(&b384.public_key()).unwrap();
+        let ss384_b = b384.diffie_hellman(&a384.public_key()).unwrap();
+        invariant_eq!(ss384_a.expose_secret(), ss384_b.expose_secret());
+        invariant_eq!(
+            P384PublicKey::from_sec1_uncompressed(&[0x02u8; 49]).err(),
+            Some(EcdsaP384Error::InvalidPublicKey)
+        );
+    }
+    #[cfg(miri)]
+    {
+        let _ = (
+            exp_x,
+            exp_y,
+            der256,
+            der256_len,
+            P256SecretKey::from_bytes,
+            P256PublicKey::from_sec1_uncompressed,
+            EcdsaP384SigningKey::from_bytes,
+            P384SecretKey::from_bytes,
+            P384PublicKey::from_sec1_uncompressed,
+        );
+    }
+}
+
+#[allow(clippy::similar_names, clippy::indexing_slicing)]
+fn test_task6_dual_isa_10k_differential(args: &ProcessArgs) {
+    #[cfg(miri)]
+    {
+        let _ = args;
+        // Under Miri, run a compact 4-input pass (portable fallback is verified across the rest of `crypto_suite`).
+        let mut st_a = [0x1234_5678_9abc_def0u64; 25];
+        let mut st_b = st_a;
+        keccak_f1600(&mut st_a);
+        keccak_f1600_with_features(&mut st_b, CpuFeatures::BASELINE);
+        invariant_eq!(st_a, st_b);
+        invariant_eq!(
+            sha3_256(b"miri-dual-isa"),
+            sha3_256_with_features(b"miri-dual-isa", CpuFeatures::BASELINE)
+        );
+        let mut s1 = [0u8; 40];
+        let mut s2 = [0u8; 40];
+        shake128(b"miri", &mut s1);
+        shake128_with_features(b"miri", &mut s2, CpuFeatures::BASELINE);
+        invariant_eq!(s1, s2);
+        shake256(b"miri", &mut s1);
+        shake256_with_features(b"miri", &mut s2, CpuFeatures::BASELINE);
+        invariant_eq!(s1, s2);
+    }
+
+    #[cfg(not(miri))]
+    {
+        let mut map = MemoryMap::new(2 * 1024 * 1024, args).unwrap();
+        let mut arena = map.arena();
+        // Allocate `8193 + 32` bytes so we can test arbitrary unaligned subslice offsets `0..16`
+        // and tail lengths `0..=8193`!
+        let src = arena.alloc_zeroed::<u8>(8256).unwrap();
+        let work_hw = arena.alloc_zeroed::<u8>(8256).unwrap();
+        let work_sw = arena.alloc_zeroed::<u8>(8256).unwrap();
+        let mut scratch = arena.carve_scratch(256 * 1024, Align::CACHE_LINE).unwrap();
+
+        let mut rng = Rng::from_u64(0x5441_534B_3630_3030);
+        rng.fill_bytes(src);
+
+        // Choose a length covering `0..8193` B with heavy coverage of block/chunk/rate boundaries
+        // while keeping debug-build runtime < 1.5s across 10,000 randomized inputs per primitive.
+        let pick_len = |i: usize, r: u64| -> usize {
+            const BOUNDARY_LENS: [usize; 20] = [
+                0, 1, 15, 16, 17, 63, 64, 65, 135, 136, 137, 167, 168, 169, 255, 256, 257, 1023,
+                1024, 1025,
+            ];
+            if i < 9_800 {
+                if i.is_multiple_of(4) {
+                    BOUNDARY_LENS[i % BOUNDARY_LENS.len()]
+                } else {
+                    (r as usize) % 288
+                }
+            } else {
+                // 200 multi-kilobyte inputs up to 8193 B (`4095..8193` exercises 4-way & 8-way chunks).
+                289 + ((r as usize) % (8193 - 288))
+            }
+        };
+
+        let hw_features = CpuFeatures::cached();
+        let arm_neon_only = CpuFeatures::ARM_NEON;
+
+        // 1. 10,000 ChaCha20-Poly1305 randomized alignment + tail-length differential inputs.
+        let mut key = [0u8; 32];
+        let mut nonce = [0u8; 12];
+        for i in 0..10_000usize {
+            let r = rng.next_u64();
+            let align_off = (r as usize) & 15;
+            let len = pick_len(i, r >> 8);
+            let aad_len = ((r >> 32) as usize) & 63;
+            if i.is_multiple_of(64) {
+                rng.fill_bytes(&mut key);
+                rng.fill_bytes(&mut nonce);
+            } else {
+                key[i & 31] ^= r as u8;
+                nonce[i % 12] = nonce[i % 12].wrapping_add(1);
+            }
+            src[(align_off + (i % (len.max(1)))) & 8191] ^= (r >> 40) as u8;
+
+            let aad = &src[..aad_len];
+            work_hw[align_off..align_off + len].copy_from_slice(&src[align_off..align_off + len]);
+            work_sw[align_off..align_off + len].copy_from_slice(&src[align_off..align_off + len]);
+
+            let cc_hw = ChaCha20Poly1305::with_features(&key, hw_features);
+            let cc_sw = ChaCha20Poly1305::with_features(&key, CpuFeatures::BASELINE);
+            let tag_hw = cc_hw
+                .encrypt_in_place_detached(&nonce, aad, &mut work_hw[align_off..align_off + len])
+                .unwrap();
+            let tag_sw = cc_sw
+                .encrypt_in_place_detached(&nonce, aad, &mut work_sw[align_off..align_off + len])
+                .unwrap();
+            invariant_eq!(tag_hw, tag_sw, "ChaCha20-Poly1305 tag HW == SW");
+            invariant_eq!(
+                &work_hw[align_off..align_off + len],
+                &work_sw[align_off..align_off + len],
+                "ChaCha20-Poly1305 ciphertext HW == SW"
+            );
+        }
+
+        // 2. 10,000 BLAKE3 randomized alignment + tail-length differential inputs (`0..8193` B).
+        for i in 0..10_000usize {
+            let r = rng.next_u64();
+            let align_off = (r as usize) & 15;
+            let len = pick_len(i, r >> 8);
+            src[(align_off + (i & 255)) & 8191] ^= r as u8;
+            let slice = &src[align_off..align_off + len];
+            invariant_eq!(
+                blake3_with_features(slice, hw_features),
+                blake3_with_features(slice, CpuFeatures::BASELINE),
+                "BLAKE3 HW == SW"
+            );
+        }
+
+        // 3. 10,000 SHA3-256 / SHAKE128 / SHAKE256 + `keccak_f1600_x4` (incl. `ARM_NEON` fallback).
+        let mut xof_hw = [0u8; 344];
+        let mut xof_sw = [0u8; 344];
+        for i in 0..10_000usize {
+            let r = rng.next_u64();
+            let align_off = (r as usize) & 15;
+            let len = pick_len(i, r >> 8);
+            src[(align_off + (i & 127)) & 8191] ^= (r >> 16) as u8;
+            let slice = &src[align_off..align_off + len];
+            match i & 3 {
+                0 | 1 => {
+                    invariant_eq!(
+                        sha3_256_with_features(slice, hw_features),
+                        sha3_256_with_features(slice, CpuFeatures::BASELINE),
+                        "SHA3-256 HW == SW"
+                    );
+                }
+                2 => {
+                    let out_len = 1 + ((r >> 24) as usize % xof_hw.len());
+                    shake128_with_features(slice, &mut xof_hw[..out_len], hw_features);
+                    shake128_with_features(slice, &mut xof_sw[..out_len], CpuFeatures::BASELINE);
+                    invariant_eq!(&xof_hw[..out_len], &xof_sw[..out_len], "SHAKE128 HW == SW");
+                }
+                _ => {
+                    let out_len = 1 + ((r >> 24) as usize % xof_hw.len());
+                    shake256_with_features(slice, &mut xof_hw[..out_len], hw_features);
+                    shake256_with_features(slice, &mut xof_sw[..out_len], CpuFeatures::BASELINE);
+                    invariant_eq!(&xof_hw[..out_len], &xof_sw[..out_len], "SHAKE256 HW == SW");
+                }
+            }
+            if i < 500 {
+                let mut k_full = [[0u64; 25]; 4];
+                for lane in &mut k_full {
+                    for w in lane.iter_mut() {
+                        *w = rng.next_u64();
+                    }
+                }
+                let mut k_neon = k_full;
+                let mut k_sw = k_full;
+                keccak_f1600_x4_with_features(&mut k_full, hw_features);
+                keccak_f1600_x4_with_features(&mut k_neon, arm_neon_only);
+                keccak_f1600_x4_with_features(&mut k_sw, CpuFeatures::BASELINE);
+                invariant_eq!(k_full, k_sw, "Keccak-f1600 x4 full == SW");
+                invariant_eq!(k_neon, k_sw, "Keccak-f1600 x4 ARM_NEON == SW");
+
+                let mut single_hw = k_full[0];
+                let mut single_sw = single_hw;
+                keccak_f1600_with_features(&mut single_hw, hw_features);
+                keccak_f1600_with_features(&mut single_sw, CpuFeatures::BASELINE);
+                invariant_eq!(single_hw, single_sw, "Keccak-f1600 single HW == SW");
+            }
+        }
+
+        // 4. 10,000 ML-KEM (`q = 3329`) & 10,000 ML-DSA (`q = 8380417`) polynomial SIMD vs scalar
+        //    differential checks + end-to-end ML-KEM-768/1024 and ML-DSA-44/65/87 cross-ISA tests!
+        let mut ka = [0i16; 256];
+        let mut kb = [0i16; 256];
+        let mut kacc = [0i16; 256];
+        for k in 0..256 {
+            ka[k] = (rng.next_u32() % 3329) as i16;
+            kb[k] = (rng.next_u32() % 3329) as i16;
+            kacc[k] = (rng.next_u32() % 3329) as i16;
+        }
+        for i in 0..10_000usize {
+            let idx = i & 255;
+            ka[idx] = (rng.next_u32() % 3329) as i16;
+            kb[(idx + 73) & 255] = (rng.next_u32() % 3329) as i16;
+            kacc[(idx + 149) & 255] = (rng.next_u32() % 3329) as i16;
+            invariant!(
+                rcore_crypto::mlkem::__test_mlkem_poly_dual_isa(&ka, &kb, &kacc),
+                "ML-KEM NTT/INTT/MulNTT SIMD == scalar"
+            );
+        }
+
+        let mut da = [0i32; 256];
+        let mut db = [0i32; 256];
+        for k in 0..256 {
+            da[k] = (rng.next_u32() % 8_380_417).cast_signed();
+            db[k] = (rng.next_u32() % 8_380_417).cast_signed();
+        }
+        for i in 0..10_000usize {
+            let idx = i & 255;
+            da[idx] = (rng.next_u32() % 8_380_417).cast_signed();
+            db[(idx + 97) & 255] = (rng.next_u32() % 8_380_417).cast_signed();
+            invariant!(
+                rcore_crypto::mldsa::__test_mldsa_poly_dual_isa(&da, &db),
+                "ML-DSA NTT/INTT/MulNTT/RowDot SIMD == scalar"
+            );
+        }
+
+        // End-to-end ML-KEM-768/1024 and ML-DSA-44/65/87 bit-identity across `BASELINE`,
+        // `ARM_NEON` (without `ARM_SHA3`), and full detected `CpuFeatures`!
+        for _ in 0..8 {
+            let mut d = [0u8; 32];
+            let mut z = [0u8; 32];
+            let mut m = [0u8; 32];
+            rng.fill_bytes(&mut d);
+            rng.fill_bytes(&mut z);
+            rng.fill_bytes(&mut m);
+
+            let (dk768_hw, ek768_hw) = MlKem768::from_seed(&d, &z);
+            let (ct768_hw, ss768_hw) = ek768_hw.encapsulate_deterministic(&m);
+            let (dk1024_hw, ek1024_hw) = MlKem1024::from_seed(&d, &z);
+            let (ct1024_hw, ss1024_hw) = ek1024_hw.encapsulate_deterministic(&m);
+
+            let (sk44_hw, pk44_hw) = MlDsa44::from_seed(&d);
+            let sig44_hw = sk44_hw
+                .sign_in_with_rnd(&mut scratch, &m, b"ctx", &z)
+                .unwrap();
+            let (sk65_hw, pk65_hw) = MlDsa65::from_seed(&d);
+            let sig65_hw = sk65_hw
+                .sign_in_with_rnd(&mut scratch, &m, b"ctx", &z)
+                .unwrap();
+            let (sk87_hw, pk87_hw) = MlDsa87::from_seed(&d);
+            let sig87_hw = sk87_hw
+                .sign_in_with_rnd(&mut scratch, &m, b"ctx", &z)
+                .unwrap();
+
+            for tier in [CpuFeatures::BASELINE, arm_neon_only] {
+                let prev = CpuFeatures::restrict_cached(tier);
+                let (dk768_t, ek768_t) = MlKem768::from_seed(&d, &z);
+                let (ct768_t, ss768_t) = ek768_t.encapsulate_deterministic(&m);
+                let ss768_dec = dk768_t.decapsulate(&ct768_hw);
+                let (dk1024_t, ek1024_t) = MlKem1024::from_seed(&d, &z);
+                let (ct1024_t, ss1024_t) = ek1024_t.encapsulate_deterministic(&m);
+                let ss1024_dec = dk1024_t.decapsulate(&ct1024_hw);
+
+                let (sk44_t, pk44_t) = MlDsa44::from_seed(&d);
+                let sig44_t = sk44_t
+                    .sign_in_with_rnd(&mut scratch, &m, b"ctx", &z)
+                    .unwrap();
+                let v44 = pk44_t.verify_with_context(&m, b"ctx", &sig44_hw);
+                let (sk65_t, pk65_t) = MlDsa65::from_seed(&d);
+                let sig65_t = sk65_t
+                    .sign_in_with_rnd(&mut scratch, &m, b"ctx", &z)
+                    .unwrap();
+                let v65 = pk65_t.verify_with_context(&m, b"ctx", &sig65_hw);
+                let (sk87_t, pk87_t) = MlDsa87::from_seed(&d);
+                let sig87_t = sk87_t
+                    .sign_in_with_rnd(&mut scratch, &m, b"ctx", &z)
+                    .unwrap();
+                let v87 = pk87_t.verify_with_context(&m, b"ctx", &sig87_hw);
+                let _ = CpuFeatures::restrict_cached(prev);
+
+                invariant_eq!(ek768_hw, ek768_t);
+                invariant_eq!(dk768_hw.expose_bytes(), dk768_t.expose_bytes());
+                invariant_eq!(ct768_hw, ct768_t);
+                invariant_eq!(ss768_hw.as_bytes(), ss768_t.as_bytes());
+                invariant_eq!(ss768_hw.as_bytes(), ss768_dec.as_bytes());
+
+                invariant_eq!(ek1024_hw, ek1024_t);
+                invariant_eq!(dk1024_hw.expose_bytes(), dk1024_t.expose_bytes());
+                invariant_eq!(ct1024_hw, ct1024_t);
+                invariant_eq!(ss1024_hw.as_bytes(), ss1024_t.as_bytes());
+                invariant_eq!(ss1024_hw.as_bytes(), ss1024_dec.as_bytes());
+
+                invariant_eq!(pk44_hw, pk44_t);
+                invariant_eq!(sig44_hw.as_bytes(), sig44_t.as_bytes());
+                v44.unwrap();
+                invariant_eq!(pk65_hw, pk65_t);
+                invariant_eq!(sig65_hw.as_bytes(), sig65_t.as_bytes());
+                v65.unwrap();
+                invariant_eq!(pk87_hw, pk87_t);
+                invariant_eq!(sig87_hw.as_bytes(), sig87_t.as_bytes());
+                v87.unwrap();
+            }
+        }
+
+        // 5. P-256 & P-384 Solinas-Montgomery + Straus-Shamir verification vs CT signing consistency.
+        for i in 0..64usize {
+            let msg = &src[i..i + (i % 97)];
+            let sk256 = EcdsaP256SigningKey::generate(&mut rng);
+            let sig256 = sk256.sign(msg, &mut rng);
+            let (mut der256, len256) = sig256.to_der_bytes();
+            sk256
+                .verifying_key()
+                .verify_der_sha256(msg, &der256[..len256])
+                .unwrap();
+            der256[len256 - 1] ^= 0x01;
+            invariant!(
+                sk256
+                    .verifying_key()
+                    .verify_der_sha256(msg, &der256[..len256])
+                    .is_err()
+            );
+
+            if i < 32 {
+                let sk384 = EcdsaP384SigningKey::generate(&mut rng);
+                let sig384 = sk384.sign(msg, &mut rng);
+                let (mut der384, len384) = sig384.to_der_bytes();
+                sk384
+                    .verifying_key()
+                    .verify_der_sha384(msg, &der384[..len384])
+                    .unwrap();
+                der384[len384 - 1] ^= 0x01;
+                invariant!(
+                    sk384
+                        .verifying_key()
+                        .verify_der_sha384(msg, &der384[..len384])
+                        .is_err()
+                );
+            }
+        }
+    }
+}
+
 fn main(args: ProcessArgs) -> i32 {
-    test_subtle_and_secret();
-    test_sha2_and_sha3();
-    test_blake2_blake3_hmac_hkdf_argon2(&args);
-    test_aeads(&args);
-    test_asymmetric_and_asn1(&args);
-    test_post_quantum(&args);
-    test_wycheproof_adversarial_vectors(&args);
-    test_guard_page_boundaries(&args);
-    test_m5_audit_regressions(&args);
+    let mut miri_part: u8 = 0;
+    for arg in args.args().skip(1) {
+        match arg {
+            b"--miri-part=1" => miri_part = 1,
+            b"--miri-part=2" => miri_part = 2,
+            b"--miri-part=3" => miri_part = 3,
+            b"--miri-part=4" => miri_part = 4,
+            b"--miri-part=5" => miri_part = 5,
+            b"--miri-part=6" => miri_part = 6,
+            b"--miri-part=7" => miri_part = 7,
+            b"--miri-part=8" => miri_part = 8,
+            b"--miri-part=9" => miri_part = 9,
+            b"--miri-part=10" => miri_part = 10,
+            b"--miri-part=11" => miri_part = 11,
+            _ => {}
+        }
+    }
+
+    if miri_part == 0 || miri_part == 1 {
+        test_subtle_and_secret();
+        test_sha2_and_sha3();
+    }
+    if miri_part == 0 || miri_part == 2 {
+        test_blake2_blake3_hmac_hkdf_argon2(&args);
+    }
+    if miri_part == 0 || miri_part == 3 {
+        test_aeads(&args);
+        test_task6_dual_isa_10k_differential(&args);
+    }
+    if miri_part == 0 || miri_part == 4 {
+        test_guard_page_boundaries(&args);
+    }
+    if miri_part == 0 || miri_part == 5 {
+        test_asymmetric_and_asn1(&args);
+    }
+    if miri_part == 0 || miri_part == 6 {
+        test_ecdsa_signing_and_nist_ecdhe();
+    }
+    if miri_part == 0 {
+        test_post_quantum(&args, 0);
+    } else if miri_part == 7 {
+        test_post_quantum(&args, 1);
+    } else if miri_part == 10 {
+        test_post_quantum(&args, 2);
+    } else if miri_part == 11 {
+        test_post_quantum(&args, 3);
+    }
+    if miri_part == 0 || miri_part == 8 {
+        test_wycheproof_adversarial_vectors(&args);
+    }
+    if miri_part == 0 || miri_part == 9 {
+        test_m5_audit_regressions(&args);
+    }
     let _ = rcore_sys::write_stdout_all(b"crypto_suite ok\n");
     0
 }

@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rcore_alloc::MemoryMap;
 use rcore_bytes::{ByteBuf, InlineStr};
 use rcore_cli::{ArgParser, CliItem, FlagSpec, format_error, format_help, parse_u16, parse_utf8};
+use rcore_collections::InlineVec;
 use rcore_crypto::Ed25519SigningKey;
 use rcore_encoding::base64;
 use rcore_encoding::json::JsonWriter;
@@ -93,14 +94,14 @@ const FLAGS: &[FlagSpec] = &[
         None,
         "cert",
         "PEM",
-        "Load server certificate chain PEM (with --tls and --key)",
+        "Load server certificate chain PEM (repeatable with matching --key)",
     ),
     FlagSpec::option(
         FLAG_KEY,
         None,
         "key",
         "PEM",
-        "Load PKCS#8 private key PEM (Ed25519 or ML-DSA-44/65/87)",
+        "Load PKCS#8/SEC1 private key PEM (repeatable: ML-DSA, Ed25519, ECDSA-P256/P384)",
     ),
     FlagSpec::option(
         FLAG_CA_OUT,
@@ -202,13 +203,15 @@ fn handle_route(
     }
 }
 
+const MAX_CLI_IDENTITIES: usize = 8;
+
 struct CliOpts<'a> {
     port: u16,
     max_shards: u16,
     tls: bool,
     ws: bool,
-    cert_path: Option<&'a [u8]>,
-    key_path: Option<&'a [u8]>,
+    cert_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
+    key_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
     ca_out: Option<&'a [u8]>,
     allow_cidr: Option<&'a str>,
     show_help: bool,
@@ -220,8 +223,8 @@ fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
         max_shards: 4,
         tls: false,
         ws: false,
-        cert_path: None,
-        key_path: None,
+        cert_paths: InlineVec::new(),
+        key_paths: InlineVec::new(),
         ca_out: None,
         allow_cidr: None,
         show_help: false,
@@ -247,8 +250,24 @@ fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
                 }
                 FLAG_TLS => opts.tls = true,
                 FLAG_WS => opts.ws = true,
-                FLAG_CERT => opts.cert_path = value,
-                FLAG_KEY => opts.key_path = value,
+                FLAG_CERT => {
+                    let Some(v) = value else {
+                        return Err(2);
+                    };
+                    if opts.cert_paths.try_push(v).is_err() {
+                        let _ = rcore_sys::write_stderr_all(b"too many --cert flags\n");
+                        return Err(2);
+                    }
+                }
+                FLAG_KEY => {
+                    let Some(v) = value else {
+                        return Err(2);
+                    };
+                    if opts.key_paths.try_push(v).is_err() {
+                        let _ = rcore_sys::write_stderr_all(b"too many --key flags\n");
+                        return Err(2);
+                    }
+                }
                 FLAG_CA_OUT => opts.ca_out = value,
                 FLAG_ALLOW_CIDR => {
                     let Some(s) = value.and_then(parse_utf8) else {
@@ -526,46 +545,53 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     let clock = OsClock::from_args(args);
-    let cert_path_opt = opts.cert_path;
-    let key_path_opt = opts.key_path;
-    if cert_path_opt.is_some() != key_path_opt.is_some() {
-        let _ = rcore_sys::write_stderr_all(b"--cert and --key must be provided together\n");
+    let cert_paths = opts.cert_paths;
+    let key_paths = opts.key_paths;
+    if cert_paths.len() != key_paths.len() {
+        let _ =
+            rcore_sys::write_stderr_all(b"--cert and --key must be provided in matching pairs\n");
         return 2;
     }
 
     // Validate external PEM files up front if provided (64 KiB covers PQ ML-DSA-87 chains).
-    if let (Some(cp), Some(kp)) = (cert_path_opt, key_path_opt) {
-        let Ok(mut tmp_map) = MemoryMap::new(256 * 1024, &args) else {
+    if !cert_paths.is_empty() {
+        let Ok(mut tmp_map) = MemoryMap::new(512 * 1024, &args) else {
             return 1;
         };
-        let mut tmp_arena = tmp_map.arena();
-        let Ok(cbuf) = tmp_arena.alloc_copied(65_536, 0u8) else {
-            return 1;
-        };
-        let Ok(kbuf) = tmp_arena.alloc_copied(65_536, 0u8) else {
-            return 1;
-        };
-        let Ok(clen) = read_file_bytes(cp, cbuf) else {
-            let _ = rcore_sys::write_stderr_all(b"failed to read --cert PEM file\n");
-            return 2;
-        };
-        let Ok(klen) = read_file_bytes(kp, kbuf) else {
-            let _ = rcore_sys::write_stderr_all(b"failed to read --key PEM file\n");
-            return 2;
-        };
-        let key_ok = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[])).is_ok();
-        rcore_crypto::zeroize_bytes(kbuf);
-        if !key_ok {
-            let _ = rcore_sys::write_stderr_all(b"invalid --key PKCS#8 PEM\n");
-            return 2;
-        }
-        if parse_cert_chain_pem_in(&mut tmp_arena, cbuf.get(..clen).unwrap_or(&[])).is_err() {
-            let _ = rcore_sys::write_stderr_all(b"invalid --cert PEM chain\n");
-            return 2;
+        for (&cp, &kp) in cert_paths
+            .as_slice()
+            .iter()
+            .zip(key_paths.as_slice().iter())
+        {
+            let mut tmp_arena = tmp_map.arena();
+            let Ok(cbuf) = tmp_arena.alloc_copied(65_536, 0u8) else {
+                return 1;
+            };
+            let Ok(kbuf) = tmp_arena.alloc_copied(65_536, 0u8) else {
+                return 1;
+            };
+            let Ok(clen) = read_file_bytes(cp, cbuf) else {
+                let _ = rcore_sys::write_stderr_all(b"failed to read --cert PEM file\n");
+                return 2;
+            };
+            let Ok(klen) = read_file_bytes(kp, kbuf) else {
+                let _ = rcore_sys::write_stderr_all(b"failed to read --key PEM file\n");
+                return 2;
+            };
+            let key_ok = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[])).is_ok();
+            rcore_crypto::zeroize_bytes(kbuf);
+            if !key_ok {
+                let _ = rcore_sys::write_stderr_all(b"invalid --key PKCS#8/SEC1 PEM\n");
+                return 2;
+            }
+            if parse_cert_chain_pem_in(&mut tmp_arena, cbuf.get(..clen).unwrap_or(&[])).is_err() {
+                let _ = rcore_sys::write_stderr_all(b"invalid --cert PEM chain\n");
+                return 2;
+            }
         }
     }
 
-    let ephemeral_certs = if opts.tls && cert_path_opt.is_none() {
+    let ephemeral_certs = if opts.tls && cert_paths.is_empty() {
         let Ok(certs) = generate_ephemeral_certs(clock.unix_now()) else {
             let _ = rcore_sys::write_stderr_all(b"failed to generate ephemeral TLS certs\n");
             return 1;
@@ -610,7 +636,7 @@ fn main(args: ProcessArgs) -> i32 {
     };
     let mut out_arena = out_map.arena();
     let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opts.port));
-    let use_tls = opts.tls || cert_path_opt.is_some();
+    let use_tls = opts.tls || !cert_paths.is_empty();
     let ws_mode = opts.ws;
 
     let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, clock, cfg, move |shard| {
@@ -667,28 +693,68 @@ fn main(args: ProcessArgs) -> i32 {
 
         // Build optional shard-local `TlsServerConfig` from either `--cert`/`--key` PEMs or ephemeral certs.
         let tls_cfg_opt: Option<&_> = if use_tls {
-            let srv_id: &_ = if let (Some(cp), Some(kp)) = (cert_path_opt, key_path_opt) {
-                let cbuf = shard
+            let alpn: &[&str] = if ws_mode {
+                &["http/1.1"]
+            } else {
+                &["h2", "http/1.1"]
+            };
+            let tls_cfg_val = if !cert_paths.is_empty() {
+                let mut comp_scratch = shard
                     .arena_mut()
-                    .alloc_copied(65_536, 0u8)
+                    .carve_scratch(
+                        TlsIdentity::PRECOMPRESS_SCRATCH_BYTES,
+                        rcore_alloc::Align::CACHE_LINE,
+                    )
                     .map_err(|_| Errno::ENOMEM)?;
-                let kbuf = shard
-                    .arena_mut()
-                    .alloc_copied(65_536, 0u8)
-                    .map_err(|_| Errno::ENOMEM)?;
-                let clen = read_file_bytes(cp, cbuf).map_err(|()| Errno::EIO)?;
-                let klen = read_file_bytes(kp, kbuf).map_err(|()| Errno::EIO)?;
-                let chain =
-                    parse_cert_chain_pem_in(shard.arena_mut(), cbuf.get(..clen).unwrap_or(&[]))
+                let mut loaded_ids: InlineVec<&TlsIdentity<'_>, MAX_CLI_IDENTITIES> =
+                    InlineVec::new();
+                for (&cp, &kp) in cert_paths
+                    .as_slice()
+                    .iter()
+                    .zip(key_paths.as_slice().iter())
+                {
+                    let cbuf = shard
+                        .arena_mut()
+                        .alloc_copied(65_536, 0u8)
+                        .map_err(|_| Errno::ENOMEM)?;
+                    let kbuf = shard
+                        .arena_mut()
+                        .alloc_copied(65_536, 0u8)
+                        .map_err(|_| Errno::ENOMEM)?;
+                    let clen = read_file_bytes(cp, cbuf).map_err(|()| Errno::EIO)?;
+                    let klen = read_file_bytes(kp, kbuf).map_err(|()| Errno::EIO)?;
+                    let chain =
+                        parse_cert_chain_pem_in(shard.arena_mut(), cbuf.get(..clen).unwrap_or(&[]))
+                            .map_err(|_| Errno::EIO)?;
+                    let parsed_key = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[]));
+                    rcore_crypto::zeroize_bytes(kbuf);
+                    let sk = parsed_key.map_err(|_| Errno::EIO)?;
+                    let sk_ref: &_ = shard.arena_mut().alloc_val(sk).map_err(|_| Errno::ENOMEM)?;
+                    let id_val = TlsIdentity::new(chain, sk_ref)
+                        .and_then(|id| {
+                            id.with_precompressed_using_scratch(
+                                shard.arena_mut(),
+                                &mut comp_scratch,
+                            )
+                        })
                         .map_err(|_| Errno::EIO)?;
-                let parsed_key = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[]));
-                rcore_crypto::zeroize_bytes(kbuf);
-                let sk = parsed_key.map_err(|_| Errno::EIO)?;
-                let sk_ref: &_ = shard.arena_mut().alloc_val(sk).map_err(|_| Errno::ENOMEM)?;
-                shard
+                    let id_ref: &_ = shard
+                        .arena_mut()
+                        .alloc_val(id_val)
+                        .map_err(|_| Errno::ENOMEM)?;
+                    let _ = loaded_ids.try_push(id_ref);
+                }
+                let Some(&first_id) = loaded_ids.as_slice().first() else {
+                    return Err(Errno::EINVAL);
+                };
+                let ids_slice = shard
                     .arena_mut()
-                    .alloc_val(TlsIdentity::new(chain, sk_ref).map_err(|_| Errno::EIO)?)
-                    .map_err(|_| Errno::ENOMEM)?
+                    .alloc_copied(loaded_ids.len(), first_id)
+                    .map_err(|_| Errno::ENOMEM)?;
+                ids_slice.copy_from_slice(loaded_ids.as_slice());
+                TlsServerConfig::new(first_id)
+                    .with_identities(ids_slice)
+                    .with_alpn(alpn)
             } else if let Some(certs) = ephemeral_certs {
                 let leaf_slice = shard
                     .arena_mut()
@@ -703,24 +769,21 @@ fn main(args: ProcessArgs) -> i32 {
                         &certs.leaf_seed,
                     )))
                     .map_err(|_| Errno::ENOMEM)?;
-                shard
+                let srv_id_val = TlsIdentity::new(&[leaf_slice], leaf_key_ref)
+                    .and_then(|id| id.with_precompressed_in(shard.arena_mut()))
+                    .map_err(|_| Errno::EIO)?;
+                let srv_id: &_ = shard
                     .arena_mut()
-                    .alloc_val(
-                        TlsIdentity::new(&[leaf_slice], leaf_key_ref).map_err(|_| Errno::EIO)?,
-                    )
-                    .map_err(|_| Errno::ENOMEM)?
+                    .alloc_val(srv_id_val)
+                    .map_err(|_| Errno::ENOMEM)?;
+                TlsServerConfig::new(srv_id).with_alpn(alpn)
             } else {
                 return Err(Errno::EINVAL);
-            };
-            let alpn: &[&str] = if ws_mode {
-                &["http/1.1"]
-            } else {
-                &["h2", "http/1.1"]
             };
             Some(
                 shard
                     .arena_mut()
-                    .alloc_val(TlsServerConfig::new(srv_id).with_alpn(alpn))
+                    .alloc_val(tls_cfg_val)
                     .map_err(|_| Errno::ENOMEM)?,
             )
         } else {
@@ -748,9 +811,9 @@ fn main(args: ProcessArgs) -> i32 {
 
         let base_rng_seed = os_seed_u64(0x544C_535F_2026);
         if ws_mode {
-            let ws_tls_pool: &_ = shard
+            let ws_tls_pools: &_ = shard
                 .arena_mut()
-                .carve_tls_pool(32)
+                .carve_tls_pools(32, 16, 16)
                 .and_then(|p| shard.arena_mut().alloc_val(p))
                 .map_err(|_| Errno::ENOMEM)?;
             let ws_msg_pool: &_ = shard
@@ -790,9 +853,7 @@ fn main(args: ProcessArgs) -> i32 {
                         let mut msg_buf = ByteBuf::from_uninit_slice(&mut msg_backing.raw);
                         let io_dl = ctx.deadline_in(Duration::from_secs_saturating(10));
                         let mut tls_lease = if tls_cfg_opt.is_some() {
-                            let Some(l) = ws_tls_pool
-                                .acquire_one_with(rcore_tls::TlsConn::new_client_unstarted)
-                            else {
+                            let Some(l) = ws_tls_pools.acquire_session() else {
                                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                                 return;
                             };
@@ -802,11 +863,13 @@ fn main(args: ProcessArgs) -> i32 {
                         };
                         let transport =
                             if let (Some(tcfg), Some(lease)) = (tls_cfg_opt, tls_lease.as_mut()) {
-                                match TlsStream::accept(
+                                match TlsStream::accept_pooled(
                                     ctx,
                                     io_pool,
                                     conn,
                                     lease,
+                                    &ws_tls_pools.handshakes,
+                                    &ws_tls_pools.rx_scratch,
                                     tcfg,
                                     clock_ref.unix_now(),
                                     &mut rng,

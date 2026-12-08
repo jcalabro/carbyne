@@ -620,14 +620,30 @@ pub fn zstd_decompress_in(
     max_output_len: usize,
     arena: &mut Arena<'_>,
 ) -> Result<usize, CompressError> {
+    if src.len() < 4 {
+        return Err(CompressError::UnexpectedEof);
+    }
+    // Carve reusable literals scratch bounded by `max_output_len` (`<= 128 KiB`) from `arena`.
+    let lit_buf = arena.alloc_zeroed::<u8>(MAX_BLOCK_SIZE.min(max_output_len).max(1))?;
+    zstd_decompress_with_scratch(src, out, max_output_len, lit_buf)
+}
+
+/// Decompresses one or more concatenated RFC 8878 Zstandard frames into `out` using an explicit
+/// caller-provided `lit_buf` (`len >= max_output_len.min(131_072).max(1)`), with zero allocation.
+pub fn zstd_decompress_with_scratch(
+    src: &[u8],
+    out: &mut ByteBuf<'_>,
+    max_output_len: usize,
+    lit_buf: &mut [u8],
+) -> Result<usize, CompressError> {
     let total_start = out.len();
     let mut pos = 0usize;
     if src.len() < 4 {
         return Err(CompressError::UnexpectedEof);
     }
-
-    // Carve reusable 128 KiB literals scratch + table state from `arena`.
-    let lit_buf = arena.alloc_zeroed::<u8>(MAX_BLOCK_SIZE)?;
+    if lit_buf.len() < MAX_BLOCK_SIZE.min(max_output_len).max(1) {
+        return Err(CompressError::Alloc);
+    }
 
     while pos < src.len() {
         let magic_bytes: [u8; 4] = src
@@ -896,8 +912,11 @@ fn decode_compressed_block(
                 }
             };
             bp += hdr_len;
-            if regen_size > lit_buf.len() {
+            if regen_size > MAX_BLOCK_SIZE {
                 return Err(CompressError::CorruptData);
+            }
+            if regen_size > max_total.saturating_sub(out.len()) || regen_size > lit_buf.len() {
+                return Err(CompressError::OutputLimitExceeded);
             }
             if lit_type == 0 {
                 let raw = block
@@ -967,8 +986,11 @@ fn decode_compressed_block(
                 }
             };
             bp += hdr_len;
-            if regen_size > lit_buf.len() {
+            if regen_size > MAX_BLOCK_SIZE {
                 return Err(CompressError::CorruptData);
+            }
+            if regen_size > max_total.saturating_sub(out.len()) || regen_size > lit_buf.len() {
+                return Err(CompressError::OutputLimitExceeded);
             }
             let payload = block
                 .get(bp..bp + comp_size)

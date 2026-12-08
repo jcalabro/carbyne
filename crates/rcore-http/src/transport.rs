@@ -33,7 +33,9 @@ impl From<TlsStreamError> for TransportError {
             TlsStreamError::Tls(t) => Self::Tls(t),
             TlsStreamError::Io(io) => Self::Io(io),
             TlsStreamError::UnexpectedEof => Self::UnexpectedEof,
-            TlsStreamError::PoolExhausted => Self::PoolExhausted,
+            TlsStreamError::PoolExhausted | TlsStreamError::HandshakePoolExhausted => {
+                Self::PoolExhausted
+            }
             TlsStreamError::BufferFull => Self::BufferFull,
         }
     }

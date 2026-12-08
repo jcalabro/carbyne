@@ -674,33 +674,35 @@ unsafe fn __rcore_isa_neon_blake3_hash4(
     out_cvs: &mut [[u32; 8]; 4],
 ) {
     use core::arch::aarch64::{
-        uint32x4_t, vaddq_u32, vdupq_n_u32, veorq_u32, vld1q_u32, vorrq_u32, vshlq_n_u32,
-        vshrq_n_u32, vst1q_u32,
+        uint32x4_t, vaddq_u32, vdupq_n_u32, veorq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u16_u32,
+        vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u32,
+        vrev32q_u16, vshrq_n_u32, vsliq_n_u32, vst1q_u32, vtrn1q_u32, vtrn1q_u64, vtrn2q_u32,
+        vtrn2q_u64,
     };
 
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
     fn rotr16(v: uint32x4_t) -> uint32x4_t {
-        vorrq_u32(vshrq_n_u32::<16>(v), vshlq_n_u32::<16>(v))
+        vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
     }
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
     fn rotr12(v: uint32x4_t) -> uint32x4_t {
-        vorrq_u32(vshrq_n_u32::<12>(v), vshlq_n_u32::<20>(v))
+        vsliq_n_u32::<20>(vshrq_n_u32::<12>(v), v)
     }
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
     fn rotr8(v: uint32x4_t) -> uint32x4_t {
-        vorrq_u32(vshrq_n_u32::<8>(v), vshlq_n_u32::<24>(v))
+        vsliq_n_u32::<24>(vshrq_n_u32::<8>(v), v)
     }
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".rcore_isa")]
     #[inline]
     fn rotr7(v: uint32x4_t) -> uint32x4_t {
-        vorrq_u32(vshrq_n_u32::<7>(v), vshlq_n_u32::<25>(v))
+        vsliq_n_u32::<25>(vshrq_n_u32::<7>(v), v)
     }
 
     let mut cv = [vdupq_n_u32(0); 8];
@@ -740,36 +742,27 @@ unsafe fn __rcore_isa_neon_blake3_hash4(
         if block_idx == 15 {
             block_flags |= CHUNK_END;
         }
-        for (w, slot) in m.iter_mut().enumerate() {
-            let o = byte_off + w * 4;
-            let tmp = [
-                u32::from_le_bytes([
-                    chunks[0][o],
-                    chunks[0][o + 1],
-                    chunks[0][o + 2],
-                    chunks[0][o + 3],
-                ]),
-                u32::from_le_bytes([
-                    chunks[1][o],
-                    chunks[1][o + 1],
-                    chunks[1][o + 2],
-                    chunks[1][o + 3],
-                ]),
-                u32::from_le_bytes([
-                    chunks[2][o],
-                    chunks[2][o + 1],
-                    chunks[2][o + 2],
-                    chunks[2][o + 3],
-                ]),
-                u32::from_le_bytes([
-                    chunks[3][o],
-                    chunks[3][o + 1],
-                    chunks[3][o + 2],
-                    chunks[3][o + 3],
-                ]),
-            ];
-            // SAFETY: 4-element `u32` array.
-            *slot = unsafe { vld1q_u32(tmp.as_ptr()) };
+        for grp in 0..4 {
+            let w_base = grp * 4;
+            let o = byte_off + w_base * 4;
+            // SAFETY: `o + 16 <= 1024 == CHUNK_LEN` for `block_idx < 16` and `grp < 4`.
+            let r0 = vreinterpretq_u32_u8(unsafe { vld1q_u8(chunks[0][o..o + 16].as_ptr()) });
+            // SAFETY: `o + 16 <= CHUNK_LEN`.
+            let r1 = vreinterpretq_u32_u8(unsafe { vld1q_u8(chunks[1][o..o + 16].as_ptr()) });
+            // SAFETY: `o + 16 <= CHUNK_LEN`.
+            let r2 = vreinterpretq_u32_u8(unsafe { vld1q_u8(chunks[2][o..o + 16].as_ptr()) });
+            // SAFETY: `o + 16 <= CHUNK_LEN`.
+            let r3 = vreinterpretq_u32_u8(unsafe { vld1q_u8(chunks[3][o..o + 16].as_ptr()) });
+
+            let t0 = vreinterpretq_u64_u32(vtrn1q_u32(r0, r1));
+            let t1 = vreinterpretq_u64_u32(vtrn2q_u32(r0, r1));
+            let t2 = vreinterpretq_u64_u32(vtrn1q_u32(r2, r3));
+            let t3 = vreinterpretq_u64_u32(vtrn2q_u32(r2, r3));
+
+            m[w_base] = vreinterpretq_u32_u64(vtrn1q_u64(t0, t2));
+            m[w_base + 1] = vreinterpretq_u32_u64(vtrn1q_u64(t1, t3));
+            m[w_base + 2] = vreinterpretq_u32_u64(vtrn2q_u64(t0, t2));
+            m[w_base + 3] = vreinterpretq_u32_u64(vtrn2q_u64(t1, t3));
         }
         let mut v = [
             cv[0],

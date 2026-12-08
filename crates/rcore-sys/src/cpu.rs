@@ -94,6 +94,28 @@ impl CpuFeatures {
         detect_and_cache(0, 0)
     }
 
+    /// Returns the physical/emulated hardware capabilities detected at process startup.
+    #[must_use]
+    #[inline]
+    pub fn detected() -> Self {
+        let raw = BOOT_FEATURES.load(Ordering::Relaxed);
+        if raw != UNINIT_SENTINEL {
+            return Self(raw);
+        }
+        detect_and_cache(0, 0)
+    }
+
+    /// Restricts [`CpuFeatures::cached`] to `detected() & allowed`, returning the previous mask.
+    ///
+    /// Safe because it can only mask off supported features, never enable unsupported instructions.
+    #[must_use]
+    pub fn restrict_cached(allowed: Self) -> Self {
+        let prev = Self::cached();
+        let restricted = Self::detected().intersection(allowed);
+        CACHED_FEATURES.store(restricted.bits(), Ordering::Relaxed);
+        prev
+    }
+
     /// Returns hardware capabilities detected directly from `(hwcap, hwcap2)` (and `CPUID` on `x86_64`).
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
@@ -128,6 +150,12 @@ impl CpuFeatures {
 
     #[must_use]
     #[inline]
+    pub const fn has_arm_neon(self) -> bool {
+        self.contains(Self::ARM_NEON)
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn has_arm_crc32(self) -> bool {
         self.contains(Self::ARM_CRC32)
     }
@@ -143,6 +171,12 @@ impl CpuFeatures {
     pub const fn has_arm_sha2(self) -> bool {
         self.contains(Self::ARM_SHA2)
     }
+
+    #[must_use]
+    #[inline]
+    pub const fn has_arm_sha3(self) -> bool {
+        self.contains(Self::ARM_SHA3)
+    }
 }
 
 impl fmt::Debug for CpuFeatures {
@@ -154,6 +188,7 @@ impl fmt::Debug for CpuFeatures {
 }
 
 const UNINIT_SENTINEL: u64 = u64::MAX;
+static BOOT_FEATURES: AtomicU64 = AtomicU64::new(UNINIT_SENTINEL);
 static CACHED_FEATURES: AtomicU64 = AtomicU64::new(UNINIT_SENTINEL);
 
 /// Initializes the cached [`CpuFeatures`] during `_start` from Linux ELF `auxv` values.
@@ -167,6 +202,7 @@ pub(crate) fn init_from_auxv(hwcap: usize, hwcap2: usize) {
 fn detect_and_cache(hwcap: usize, hwcap2: usize) -> CpuFeatures {
     let detected = detect_impl(hwcap, hwcap2);
     crate::invariant!(detected.bits() != UNINIT_SENTINEL);
+    BOOT_FEATURES.store(detected.bits(), Ordering::Relaxed);
     CACHED_FEATURES.store(detected.bits(), Ordering::Relaxed);
     detected
 }

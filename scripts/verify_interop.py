@@ -175,7 +175,13 @@ def _build_binaries() -> tuple[Path, Path, Path, Path]:
     return bins
 
 
-def _mint_openssl_pem_pair(openssl: str, work: Path, prefix: str, alg: str) -> PemCertPair:
+def _mint_openssl_pem_pair(
+    openssl: str,
+    work: Path,
+    prefix: str,
+    alg: str,
+    pkeyopts: tuple[str, ...] = (),
+) -> PemCertPair:
     ca_key = work / f"{prefix}_ca.key"
     ca_pem = work / f"{prefix}_ca.pem"
     leaf_key = work / f"{prefix}_leaf.key"
@@ -183,7 +189,11 @@ def _mint_openssl_pem_pair(openssl: str, work: Path, prefix: str, alg: str) -> P
     leaf_pem = work / f"{prefix}_leaf.pem"
     ext_cfg = work / f"{prefix}_leaf.ext"
 
-    run_cmd([openssl, "genpkey", "-algorithm", alg, "-out", str(ca_key)])
+    gen_opts: list[str] = []
+    for opt in pkeyopts:
+        gen_opts.extend(["-pkeyopt", opt])
+
+    run_cmd([openssl, "genpkey", "-algorithm", alg, *gen_opts, "-out", str(ca_key)])
     run_cmd(
         [
             openssl,
@@ -204,7 +214,7 @@ def _mint_openssl_pem_pair(openssl: str, work: Path, prefix: str, alg: str) -> P
             str(ca_pem),
         ],
     )
-    run_cmd([openssl, "genpkey", "-algorithm", alg, "-out", str(leaf_key)])
+    run_cmd([openssl, "genpkey", "-algorithm", alg, *gen_opts, "-out", str(leaf_key)])
     run_cmd(
         [
             openssl,
@@ -448,6 +458,7 @@ import tls from 'node:tls';
 
 const cert = fs.readFileSync(process.argv[2]);
 const key = fs.readFileSync(process.argv[3]);
+let doneConns = 0;
 
 const srv = tls.createServer(
   { cert, key, minVersion: 'TLSv1.3', ALPNProtocols: ['h2', 'http/1.1'] },
@@ -455,7 +466,7 @@ const srv = tls.createServer(
     sock.on('data', (chunk) => sock.write(chunk));
     sock.on('end', () => {
       sock.end();
-      srv.close();
+      if (++doneConns === 2) srv.close();
     });
   },
 );
@@ -485,15 +496,21 @@ srv.listen(0, '127.0.0.1', () => {
                 str(ed_certs.ca_pem),
                 "--alpn",
                 "h2,http/1.1",
+                "--resume",
                 "--send-bytes",
                 "65536",
             ],
         )
-        if "alpn=h2" not in cli_res.stdout:
-            raise ScriptError(f"rcore-tls -> Node.js TLS missing ALPN h2: {cli_res.stdout}")
+        if "alpn=h2" not in cli_res.stdout or "resumed=1" not in cli_res.stdout:
+            raise ScriptError(
+                f"rcore-tls -> Node.js TLS missing ALPN h2 or resumed=1: {cli_res.stdout}"
+            )
     finally:
         _stop_proc(node_srv)
-    return "Group A4: rcore-tls client -> Node.js 24 tls.createServer (TLS 1.3 + ALPN h2 + 64 KiB)"
+    return (
+        "Group A4: rcore-tls client (--resume) -> Node.js 24 tls.createServer "
+        "(TLS 1.3 1-RTT psk_dhe_ke + ALPN h2 + 64 KiB)"
+    )
 
 
 def _check_rcore_http_client_to_node(tools: InteropTools, work: Path, ed_certs: PemCertPair) -> str:
@@ -577,11 +594,234 @@ h1.listen(0, '127.0.0.1', () => {
     )
 
 
+def _check_dual_pq_and_ecdsa_single_port(tools: InteropTools, work: Path) -> str:
+    mldsa = _mint_openssl_pem_pair(tools.openssl, work, "dual_mldsa65", "ML-DSA-65")
+    ecdsa = _mint_openssl_pem_pair(
+        tools.openssl, work, "dual_ecdsa_p256", "EC", ("ec_paramgen_curve:P-256",)
+    )
+    port = _free_port()
+    srv = subprocess.Popen(
+        [
+            str(tools.http_server),
+            "--tls",
+            "--cert",
+            str(mldsa.leaf_pem),
+            "--key",
+            str(mldsa.key_pem),
+            "--cert",
+            str(ecdsa.leaf_pem),
+            "--key",
+            str(ecdsa.key_pem),
+            "--port",
+            str(port),
+            "--shards",
+            "1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_tcp_ready(port, srv, "group-a6-dual-pq-ecdsa")
+        # 1) PQ-capable OpenSSL 3.5 + curl negotiate `ML-DSA-65` against the dual-identity socket.
+        s_cli_pq = subprocess.run(
+            [
+                tools.openssl,
+                "s_client",
+                "-connect",
+                f"127.0.0.1:{port}",
+                "-servername",
+                "localhost",
+                "-tls1_3",
+                "-CAfile",
+                str(mldsa.ca_pem),
+                "-verify_return_error",
+                "-alpn",
+                "h2",
+            ],
+            input=b"",
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if s_cli_pq.returncode != 0 or b"ML-DSA-65" not in s_cli_pq.stdout:
+            raise ScriptError(
+                f"OpenSSL failed to negotiate ML-DSA-65 on dual server:\n"
+                f"{s_cli_pq.stdout!r}\n{s_cli_pq.stderr!r}"
+            )
+        curl_pq = run_cmd(
+            [
+                tools.curl,
+                "-sS",
+                "--fail",
+                "--http2",
+                "--tlsv1.3",
+                "--cacert",
+                str(mldsa.ca_pem),
+                "--resolve",
+                f"localhost:{port}:127.0.0.1",
+                f"https://localhost:{port}/health",
+            ]
+        )
+        if curl_pq.stdout != '{"status":"ok"}':
+            raise ScriptError(f"curl ML-DSA-65 dual server failed: {curl_pq.stdout!r}")
+
+        # 2) Classical-only clients (Node.js 24 `http2` + `421 Misdirected Request` check,
+        #    `curl --sigalgs ecdsa_secp256r1_sha256`, and Python 3.14) trusting ONLY `ecdsa.ca_pem`
+        #    negotiate `ECDSA-P256`, while PQ-capable Go 1.27 trusting ONLY `mldsa.ca_pem`
+        #    negotiates `ML-DSA-65` against the EXACT SAME listening socket!
+        curl_ecdsa = run_cmd(
+            [
+                tools.curl,
+                "-sS",
+                "--fail",
+                "--http2",
+                "--tlsv1.3",
+                "--sigalgs",
+                "ecdsa_secp256r1_sha256",
+                "--cacert",
+                str(ecdsa.ca_pem),
+                "--resolve",
+                f"localhost:{port}:127.0.0.1",
+                f"https://localhost:{port}/health",
+            ]
+        )
+        if curl_ecdsa.stdout != '{"status":"ok"}':
+            raise ScriptError(f"curl classical ECDSA-P256 fallback failed: {curl_ecdsa.stdout!r}")
+
+        node_dual = work / "node_dual_ecdsa_421.mjs"
+        node_dual.write_text(
+            """
+import fs from 'node:fs';
+import http2 from 'node:http2';
+import assert from 'node:assert/strict';
+
+const port = Number(process.argv[2]);
+const ca = fs.readFileSync(process.argv[3]);
+const client = http2.connect(`https://localhost:${port}`, {
+  ca,
+  servername: 'localhost',
+  minVersion: 'TLSv1.3',
+  sigalgs: 'ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256',
+});
+
+function reqWithAuthority(authority, path) {
+  return new Promise((resolve, reject) => {
+    const req = client.request({ ':method': 'GET', ':authority': authority, ':path': path });
+    let status = 0;
+    const chunks = [];
+    req.on('response', (h) => { status = Number(h[':status']); });
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve({ status, body: Buffer.concat(chunks).toString('utf8') }));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+const rMisdirected = await reqWithAuthority('other.example.test', '/health');
+assert.equal(rMisdirected.status, 421);
+const rGood = await reqWithAuthority(`localhost:${port}`, '/health');
+assert.equal(rGood.status, 200);
+assert.equal(rGood.body, '{"status":"ok"}');
+client.close();
+console.log('NODE_DUAL_ECDSA_421_OK');
+""",
+            encoding="utf-8",
+        )
+        r_node = run_cmd([tools.node, str(node_dual), str(port), str(ecdsa.ca_pem)])
+        if "NODE_DUAL_ECDSA_421_OK" not in r_node.stdout:
+            raise ScriptError(f"Node dual ECDSA + 421 failed: {r_node.stdout} {r_node.stderr}")
+
+        go_dual_dir = work / "go_dual_pq"
+        go_dual_dir.mkdir(exist_ok=True)
+        (go_dual_dir / "go.mod").write_text("module rcore_dual_go\n\ngo 1.24\n", encoding="utf-8")
+        (go_dual_dir / "main.go").write_text(
+            """package main
+
+import (
+\t"crypto/tls"
+\t"crypto/x509"
+\t"fmt"
+\t"io"
+\t"net/http"
+\t"os"
+)
+
+func main() {
+\taddr := os.Args[1]
+\tcaPEM, err := os.ReadFile(os.Args[2])
+\tif err != nil { panic(err) }
+\tpool := x509.NewCertPool()
+\tif !pool.AppendCertsFromPEM(caPEM) { panic("bad pq ca") }
+\ttr := &http.Transport{
+\t\tForceAttemptHTTP2: true,
+\t\tTLSClientConfig: &tls.Config{
+\t\t\tMinVersion: tls.VersionTLS13,
+\t\t\tRootCAs:    pool,
+\t\t\tServerName: "localhost",
+\t\t\tNextProtos: []string{"h2", "http/1.1"},
+\t\t},
+\t}
+\tdefer tr.CloseIdleConnections()
+\tcli := &http.Client{Transport: tr}
+\tresp, err := cli.Get("https://" + addr + "/health")
+\tif err != nil { panic(err) }
+\tbody, err := io.ReadAll(resp.Body)
+\tresp.Body.Close()
+\tif err != nil || resp.StatusCode != 200 || resp.Proto != "HTTP/2.0" ||
+\t\tstring(body) != `{"status":"ok"}` {
+\t\tpanic(fmt.Sprintf("bad go dual resp: %d %s %q", resp.StatusCode, resp.Proto, body))
+\t}
+\tfmt.Println("GO_DUAL_PQ_OK")
+}
+""",
+            encoding="utf-8",
+        )
+        go_env = dict(os.environ)
+        go_env["GOCACHE"] = str(work / "gocache_dual")
+        r_go = subprocess.run(
+            [tools.go, "run", ".", f"localhost:{port}", str(mldsa.ca_pem)],
+            cwd=go_dual_dir,
+            env=go_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if r_go.returncode != 0 or "GO_DUAL_PQ_OK" not in r_go.stdout:
+            raise ScriptError(f"Go dual ML-DSA-65 failed: {r_go.stdout} {r_go.stderr}")
+
+        py_ctx = ssl.create_default_context(cafile=str(mldsa.ca_pem))
+        py_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        py_ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+        conn = http.client.HTTPSConnection("localhost", port, context=py_ctx, timeout=5)
+        try:
+            conn.request("GET", "/health", headers={"Host": "wrong.example.test"})
+            r_421 = conn.getresponse()
+            _ = r_421.read()
+            if r_421.status != http.HTTPStatus.MISDIRECTED_REQUEST:
+                raise ScriptError(f"Python H1 expected 421 Misdirected Request, got {r_421.status}")
+            conn.request("GET", "/health", headers={"Host": "localhost"})
+            r_py = conn.getresponse()
+            b_py = r_py.read()
+            if r_py.status != http.HTTPStatus.OK or b_py != b'{"status":"ok"}':
+                raise ScriptError(f"Python dual HTTPS failed: {r_py.status} {b_py!r}")
+        finally:
+            conn.close()
+    finally:
+        _stop_proc(srv)
+    return (
+        "Group A6: Single-port dual ML-DSA-65 + ECDSA-P256 rcore_http_server "
+        "(OpenSSL/curl PQ + Go/Node/Python ECDSA + H2 421 guard)"
+    )
+
+
 def _group_a_node_and_curl(tools: InteropTools, work: Path, ed_certs: PemCertPair) -> list[str]:
     results = _check_node_and_curl_ed25519(tools, work, ed_certs)
     results.append(_check_curl_and_py_mldsa65(tools, work))
     results.append(_check_rcore_tls_to_node_server(tools, work, ed_certs))
     results.append(_check_rcore_http_client_to_node(tools, work, ed_certs))
+    results.append(_check_dual_pq_and_ecdsa_single_port(tools, work))
     return results
 
 

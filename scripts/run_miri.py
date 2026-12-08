@@ -57,49 +57,19 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "e2e_flagship_suite",
 )
 
-# Suites whose crates contain `unsafe` (or directly drive unsafe runtime/executor/SIMD internals).
-# Ordered longest-Tree-Borrows-first (LPT) so the parallel worker pool finishes with minimal tail.
-UNSAFE_DUAL_MODEL_SUITES_LPT: Final[tuple[str, ...]] = (
-    "crypto_suite",
-    "rt_executor_suite",
-    "rt_conformance_suite",
-    "smp_suite",
-    "collections_ext_suite",
-    "collections_suite",
-    "sim_suite",
-    "e2e_flagship_suite",
-    "sim_nemesis_gauntlet",
-    "process_signal_cli_suite",
-    "domain_suite",
-    "io_suite",
-    "text_suite",
-    "startup_and_mem",
-    "hash_suite",
-    "alloc_suite",
-    "uring_torture_suite",
-    "cpu_and_invariant_suite",
-)
-
-# Leaf crates that are 100% `#![forbid(unsafe_code)]`: verified under strict-provenance Stacked
-# Borrows by default (strictly tighter than Tree Borrows for safe-Rust callers of lower unsafe
-# crates). Pass `--all-tb` to also run Tree Borrows on these pure-safe suites.
-PURE_SAFE_SUITES_LPT: Final[tuple[str, ...]] = (
-    "compress_suite",
-    "debug_suite",
-    "http_suite",
-    "math_suite",
-    "encoding_suite",
-    "ops_suite",
-    "determinism_suite",
-    "cli_suite",
-    "net_suite",
-    "dns_suite",
-    "tls_suite",
-)
-
 SB_FLAGS: Final[str] = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
 TB_FLAGS: Final[str] = f"{SB_FLAGS} -Zmiri-tree-borrows"
 UNSET_ENV: Final[tuple[str, ...]] = ("RUST_SRC_PATH",)
+
+
+@dataclass(frozen=True, slots=True)
+class JobSpec:
+    suite: str
+    est_tb_s: int
+    est_sb_s: int
+    extra_args: tuple[str, ...] = ()
+    suffix: str | None = None
+    extra_miri_flags: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +77,7 @@ class MiriJob:
     label: str
     miri_flags: str
     launcher: Path
+    est_s: int
     extra_args: tuple[str, ...] = ()
 
 
@@ -116,6 +87,109 @@ class MiriResult:
     ok: bool
     elapsed_ms: int
     output: str
+
+
+# Suites whose crates contain `unsafe` (or directly test `unsafe` runtime/executor/SIMD internals).
+# Every spec here runs under BOTH Tree Borrows and Stacked Borrows.
+UNSAFE_DUAL_SPECS: Final[tuple[JobSpec, ...]] = (
+    JobSpec("rt_conformance_suite", 96, 10, ("--miri-part=1",), "[part 1/7]"),
+    JobSpec("rt_conformance_suite", 112, 12, ("--miri-part=2",), "[part 2/7]"),
+    JobSpec("rt_conformance_suite", 45, 8, ("--miri-part=3",), "[part 3/7]"),
+    JobSpec("rt_conformance_suite", 28, 5, ("--miri-part=4",), "[part 4/7]"),
+    JobSpec("rt_conformance_suite", 34, 5, ("--miri-part=5",), "[part 5/7]"),
+    JobSpec("rt_conformance_suite", 42, 8, ("--miri-part=6",), "[part 6/7]"),
+    JobSpec("rt_conformance_suite", 88, 9, ("--miri-part=7",), "[part 7/7]"),
+    JobSpec("crypto_suite", 13, 9, ("--miri-part=1",), "[part 1/11]"),
+    JobSpec("crypto_suite", 38, 17, ("--miri-part=2",), "[part 2/11]"),
+    JobSpec("crypto_suite", 26, 12, ("--miri-part=3",), "[part 3/11]"),
+    JobSpec("crypto_suite", 32, 16, ("--miri-part=4",), "[part 4/11]"),
+    JobSpec("rt_executor_suite", 10, 3, ("--miri-part=1",), "[part 1/8]"),
+    JobSpec("rt_executor_suite", 6, 2, ("--miri-part=2",), "[part 2/8]"),
+    JobSpec("rt_executor_suite", 25, 4, ("--miri-part=3",), "[part 3/8]"),
+    JobSpec("rt_executor_suite", 18, 3, ("--miri-part=4",), "[part 4/8]"),
+    JobSpec("rt_executor_suite", 9, 2, ("--miri-part=5",), "[part 5/8]"),
+    JobSpec("rt_executor_suite", 44, 4, ("--miri-part=6",), "[part 6/8]"),
+    JobSpec("rt_executor_suite", 72, 14, ("--miri-part=7",), "[part 7/8]"),
+    JobSpec("rt_executor_suite", 58, 6, ("--miri-part=8",), "[part 8/8]"),
+    JobSpec("smp_suite", 1, 1, ("--miri-part=1",), "[part 1/3]"),
+    JobSpec("smp_suite", 74, 35, ("--miri-part=2",), "[part 2/3]"),
+    JobSpec("smp_suite", 60, 5, ("--miri-part=3",), "[part 3/3]"),
+    JobSpec(
+        "smp_suite",
+        10,
+        3,
+        ("--miri-weak-mem",),
+        "[weak-mem seeds 0..2]",
+        "-Zmiri-many-seeds=0..2",
+    ),
+    JobSpec(
+        "smp_suite",
+        9,
+        3,
+        ("--miri-weak-mem",),
+        "[weak-mem seeds 2..4]",
+        "-Zmiri-many-seeds=2..4",
+    ),
+    JobSpec("collections_suite", 2, 2, ("--miri-part=1",), "[part 1/4]"),
+    JobSpec("collections_suite", 12, 8, ("--miri-part=2",), "[part 2/4]"),
+    JobSpec("collections_suite", 2, 1, ("--miri-part=4",), "[part 4/4]"),
+    JobSpec("io_suite", 52, 15),
+    JobSpec("domain_suite", 41, 12),
+    JobSpec("text_suite", 28, 10),
+    JobSpec("uring_torture_suite", 17, 9),
+    JobSpec("alloc_suite", 26, 5),
+    JobSpec("startup_and_mem", 25, 11),
+    JobSpec("hash_suite", 20, 8),
+    JobSpec("cpu_and_invariant_suite", 1, 1),
+)
+
+# Pure-safe (`#![forbid(unsafe_code)]`) suites and sub-suites: verified under strict-provenance
+# Stacked Borrows by default (strictly tighter than Tree Borrows for safe-Rust callers of lower
+# unsafe crates). Pass `--all-tb` to also run Tree Borrows on these pure-safe suites.
+PURE_SAFE_SPECS: Final[tuple[JobSpec, ...]] = (
+    JobSpec("crypto_suite", 85, 78, ("--miri-part=5",), "[part 5/11]"),
+    JobSpec("crypto_suite", 24, 19, ("--miri-part=6",), "[part 6/11]"),
+    JobSpec("crypto_suite", 24, 20, ("--miri-part=7",), "[part 7/11]"),
+    JobSpec("crypto_suite", 60, 50, ("--miri-part=8",), "[part 8/11]"),
+    JobSpec("crypto_suite", 36, 31, ("--miri-part=9",), "[part 9/11]"),
+    JobSpec("crypto_suite", 60, 52, ("--miri-part=10",), "[part 10/11]"),
+    JobSpec("crypto_suite", 22, 18, ("--miri-part=11",), "[part 11/11]"),
+    JobSpec("collections_suite", 10, 5, ("--miri-part=3",), "[part 3/4]"),
+    JobSpec("compress_suite", 38, 31, ("--miri-part=1",), "[part 1/2]"),
+    JobSpec("compress_suite", 45, 39, ("--miri-part=2",), "[part 2/2]"),
+    JobSpec("tls_suite", 18, 15, ("--miri-part=1",), "[part 1/16]"),
+    JobSpec("tls_suite", 48, 40, ("--miri-part=2",), "[part 2/16]"),
+    JobSpec("tls_suite", 54, 45, ("--miri-part=3",), "[part 3/16]"),
+    JobSpec("tls_suite", 82, 70, ("--miri-part=4",), "[part 4/16]"),
+    JobSpec("tls_suite", 66, 56, ("--miri-part=5",), "[part 5/16]"),
+    JobSpec("tls_suite", 84, 74, ("--miri-part=6",), "[part 6/16]"),
+    JobSpec("tls_suite", 86, 76, ("--miri-part=7",), "[part 7/16]"),
+    JobSpec("tls_suite", 58, 48, ("--miri-part=8",), "[part 8/16]"),
+    JobSpec("tls_suite", 32, 27, ("--miri-part=9",), "[part 9/16]"),
+    JobSpec("tls_suite", 27, 23, ("--miri-part=10",), "[part 10/16]"),
+    JobSpec("tls_suite", 74, 63, ("--miri-part=11",), "[part 11/16]"),
+    JobSpec("tls_suite", 78, 66, ("--miri-part=12",), "[part 12/16]"),
+    JobSpec("tls_suite", 76, 65, ("--miri-part=13",), "[part 13/16]"),
+    JobSpec("tls_suite", 88, 77, ("--miri-part=14",), "[part 14/16]"),
+    JobSpec("tls_suite", 92, 81, ("--miri-part=15",), "[part 15/16]"),
+    JobSpec("tls_suite", 60, 50, ("--miri-part=16",), "[part 16/16]"),
+    JobSpec("e2e_flagship_suite", 90, 19),
+    JobSpec("http_suite", 35, 30),
+    JobSpec("net_suite", 25, 17),
+    JobSpec("collections_ext_suite", 80, 26),
+    JobSpec("encoding_suite", 28, 27),
+    JobSpec("determinism_suite", 14, 8),
+    JobSpec("sim_nemesis_gauntlet", 50, 9),
+    JobSpec("process_signal_cli_suite", 22, 9),
+    JobSpec("sim_suite", 35, 11),
+    JobSpec("math_suite", 12, 9),
+    JobSpec("debug_suite", 10, 7),
+    JobSpec("cli_suite", 4, 3),
+    JobSpec("ops_suite", 2, 2),
+    JobSpec("dns_suite", 2, 1),
+)
+
+SB_ONLY_SPECS: Final[tuple[JobSpec, ...]] = (JobSpec("minimal_entry", 1, 1),)
 
 
 def _base_miri_env() -> dict[str, str]:
@@ -204,63 +278,31 @@ def _parse_args(
     return (tuple(packages), sb_only, tb_only, all_tb, shard)
 
 
-# Heavy Tree Borrows jobs in measured longest-first order (LPT) so both local workers
-# and snake-ordered CI shards balance evenly with minimal tail latency.
-TB_HEAVY_ORDER: Final[tuple[tuple[str, tuple[str, ...], str | None], ...]] = (
-    ("rt_executor_suite", ("--miri-part=4",), "[part 4/4]"),
-    ("rt_conformance_suite", (), None),
-    ("crypto_suite", (), None),
-    ("smp_suite", ("--miri-weak-mem",), "[weak-mem 4 seeds]"),
-    ("collections_suite", (), None),
-    ("smp_suite", ("--miri-part=2",), "[part 2/2]"),
-    ("e2e_flagship_suite", (), None),
-    ("rt_executor_suite", ("--miri-part=1",), "[part 1/4]"),
-    ("sim_suite", (), None),
-    ("rt_executor_suite", ("--miri-part=2",), "[part 2/4]"),
-    ("collections_ext_suite", (), None),
-    ("smp_suite", ("--miri-part=1",), "[part 1/2]"),
-    ("sim_nemesis_gauntlet", (), None),
-    ("domain_suite", (), None),
-    ("rt_executor_suite", ("--miri-part=3",), "[part 3/4]"),
-    ("process_signal_cli_suite", (), None),
-    ("io_suite", (), None),
-    ("text_suite", (), None),
-    ("alloc_suite", (), None),
-    ("startup_and_mem", (), None),
-    ("hash_suite", (), None),
-    ("uring_torture_suite", (), None),
-    ("cpu_and_invariant_suite", (), None),
-)
-
-
-def _tb_jobs(launchers: Mapping[str, Path], *, all_tb: bool) -> list[MiriJob]:
+def _expand_specs(
+    launchers: Mapping[str, Path],
+    specs: tuple[JobSpec, ...],
+    model_label: str,
+    base_flags: str,
+    *,
+    is_tb: bool,
+) -> list[MiriJob]:
     jobs: list[MiriJob] = []
-    for suite, extra_args, suffix in TB_HEAVY_ORDER:
-        launcher = launchers.get(suite)
+    for spec in specs:
+        launcher = launchers.get(spec.suite)
         if launcher is None:
             continue
-        is_weak = extra_args == ("--miri-weak-mem",)
-        flags = f"{TB_FLAGS} -Zmiri-many-seeds=0..4" if is_weak else TB_FLAGS
-        label = f"tree-borrows    :: {suite}" + (f" {suffix}" if suffix is not None else "")
+        flags = f"{base_flags} {spec.extra_miri_flags}".strip()
+        suffix = f" {spec.suffix}" if spec.suffix is not None else ""
         jobs.append(
-            MiriJob(label=label, miri_flags=flags, launcher=launcher, extra_args=extra_args)
+            MiriJob(
+                label=f"{model_label} :: {spec.suite}{suffix}",
+                miri_flags=flags,
+                launcher=launcher,
+                est_s=spec.est_tb_s if is_tb else spec.est_sb_s,
+                extra_args=spec.extra_args,
+            )
         )
-    if all_tb:
-        jobs.extend(_suite_jobs(launchers, PURE_SAFE_SUITES_LPT, "tree-borrows   ", TB_FLAGS))
     return jobs
-
-
-def _suite_jobs(
-    launchers: Mapping[str, Path],
-    suites: tuple[str, ...],
-    model_label: str,
-    miri_flags: str,
-) -> list[MiriJob]:
-    return [
-        MiriJob(label=f"{model_label} :: {suite}", miri_flags=miri_flags, launcher=launchers[suite])
-        for suite in suites
-        if suite in launchers
-    ]
 
 
 def _select_shard(jobs: list[MiriJob], shard: tuple[int, int]) -> list[MiriJob]:
@@ -283,30 +325,27 @@ def _build_jobs(
     tb_only: bool,
     all_tb: bool,
 ) -> list[MiriJob]:
-    # Submit longest Tree Borrows jobs first (LPT) so workers and CI shards finish evenly.
     jobs: list[MiriJob] = []
     if not sb_only:
-        jobs.extend(_tb_jobs(launchers, all_tb=all_tb))
+        jobs.extend(
+            _expand_specs(launchers, UNSAFE_DUAL_SPECS, "tree-borrows   ", TB_FLAGS, is_tb=True)
+        )
+        if all_tb:
+            jobs.extend(
+                _expand_specs(launchers, PURE_SAFE_SPECS, "tree-borrows   ", TB_FLAGS, is_tb=True)
+            )
     if not tb_only:
-        all_sb_suites = (*UNSAFE_DUAL_MODEL_SUITES_LPT, *PURE_SAFE_SUITES_LPT)
-        jobs.extend(_suite_jobs(launchers, all_sb_suites, "stacked-borrows", SB_FLAGS))
-        if "smp_suite" in launchers:
-            jobs.append(
-                MiriJob(
-                    label="stacked-borrows :: smp_suite [weak-mem 4 seeds]",
-                    miri_flags=f"{SB_FLAGS} -Zmiri-many-seeds=0..4",
-                    launcher=launchers["smp_suite"],
-                    extra_args=("--miri-weak-mem",),
-                )
-            )
-        if "minimal_entry" in launchers:
-            jobs.append(
-                MiriJob(
-                    label="stacked-borrows :: minimal_entry",
-                    miri_flags=SB_FLAGS,
-                    launcher=launchers["minimal_entry"],
-                )
-            )
+        jobs.extend(
+            _expand_specs(launchers, PURE_SAFE_SPECS, "stacked-borrows", SB_FLAGS, is_tb=False)
+        )
+        jobs.extend(
+            _expand_specs(launchers, UNSAFE_DUAL_SPECS, "stacked-borrows", SB_FLAGS, is_tb=False)
+        )
+        jobs.extend(
+            _expand_specs(launchers, SB_ONLY_SPECS, "stacked-borrows", SB_FLAGS, is_tb=False)
+        )
+    # Sort globally longest-first (LPT) across both models so heavy SB and TB jobs launch at t=0.
+    jobs.sort(key=lambda j: (-j.est_s, j.label))
     return jobs
 
 
@@ -341,6 +380,7 @@ def _execute_jobs(
 
 
 def main() -> int:
+    t_wall = time.perf_counter_ns()
     cargo = require_tool("cargo")
     miri = require_tool("miri")
     cargo_miri = require_tool("cargo-miri")
@@ -390,9 +430,13 @@ def main() -> int:
     if failed:
         return 1
 
+    wall_s = (time.perf_counter_ns() - t_wall) / 1_000_000_000
     mode = _mode_label(sb_only=sb_only, tb_only=tb_only)
     shard_suffix = f" [shard {shard[0]}/{shard[1]}]" if shard is not None else ""
-    print(f"miri ok ({completed} strict-provenance {mode} runs passed{shard_suffix})", flush=True)
+    msg = (
+        f"miri ok ({completed} strict-provenance {mode} runs passed{shard_suffix} in {wall_s:.1f}s)"
+    )
+    print(msg, flush=True)
     return 0
 
 
