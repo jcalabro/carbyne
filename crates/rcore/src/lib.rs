@@ -55,6 +55,8 @@ pub use rcore_rand as rand;
 pub use rcore_runtime as runtime;
 #[cfg(feature = "sim")]
 pub use rcore_sim as sim;
+#[cfg(feature = "storage")]
+pub use rcore_storage as storage;
 #[cfg(feature = "text")]
 pub use rcore_text as text;
 #[cfg(feature = "time")]

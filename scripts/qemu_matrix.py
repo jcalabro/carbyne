@@ -125,6 +125,8 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/rcore/dns_suite)" = "dns_suite ok" ]
 [ "$(/opt/rcore/tls_suite)" = "tls_suite ok" ]
 [ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
+[ "$(/opt/rcore/storage_suite)" = "storage_suite ok" ]
+[ "$(/opt/rcore/storage_dst_suite)" = "storage_dst_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/rcore/io_suite)" = "io_suite ok" ]
@@ -240,6 +242,8 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/rcore/dns_suite)" == "dns_suite ok" ]]
 [[ "$(/opt/rcore/tls_suite)" == "tls_suite ok" ]]
 [[ "$(/opt/rcore/http_suite)" == "http_suite ok" ]]
+[[ "$(/opt/rcore/storage_suite)" == "storage_suite ok" ]]
+[[ "$(/opt/rcore/storage_dst_suite)" == "storage_dst_suite ok" ]]
 [[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
 [[ "$(/opt/rcore/domain_suite)" == "domain_suite ok" ]]
 [[ "$(/opt/rcore/io_suite)" == "io_suite ok" ]]
@@ -299,6 +303,8 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/rcore/dns_suite)" = "dns_suite ok" ]
 [ "$(/opt/rcore/tls_suite)" = "tls_suite ok" ]
 [ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
+[ "$(/opt/rcore/storage_suite)" = "storage_suite ok" ]
+[ "$(/opt/rcore/storage_dst_suite)" = "storage_dst_suite ok" ]
 [ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/rcore/io_suite)" = "io_suite ok" ]
@@ -865,6 +871,8 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "dns_suite",
         "tls_suite",
         "http_suite",
+        "storage_suite",
+        "storage_dst_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
@@ -962,6 +970,8 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "dns_suite",
         "tls_suite",
         "http_suite",
+        "storage_suite",
+        "storage_dst_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
@@ -1026,6 +1036,8 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "dns_suite",
         "tls_suite",
         "http_suite",
+        "storage_suite",
+        "storage_dst_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
@@ -1221,6 +1233,14 @@ def _run_user_arm64_check(
         (
             require_binary(bins.rel_arm64, "http_suite", context="aarch64 release"),
             "http_suite ok",
+        ),
+        (
+            require_binary(bins.rel_arm64, "storage_suite", context="aarch64 release"),
+            "storage_suite ok",
+        ),
+        (
+            require_binary(bins.rel_arm64, "storage_dst_suite", context="aarch64 release"),
+            "storage_dst_suite ok",
         ),
     )
     expected_suites = (

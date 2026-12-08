@@ -40,6 +40,7 @@ rcore-crypto = { workspace = true }
 rcore-dns = { workspace = true }
 rcore-tls = { workspace = true }
 rcore-http = { workspace = true }
+rcore-storage = { workspace = true }
 
 [dev-dependencies]
 rcore-math = { workspace = true }
@@ -58,6 +59,10 @@ harness = false
 
 [[test]]
 name = "e2e_flagship_suite"
+harness = false
+
+[[test]]
+name = "storage_dst_suite"
 harness = false
 
 [[test]]

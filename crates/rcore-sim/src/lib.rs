@@ -32,6 +32,7 @@ pub mod net_swarm;
 pub mod shrink;
 pub mod smp;
 pub mod storage;
+pub mod storage_swarm;
 pub mod swarm;
 pub mod wheel;
 
@@ -55,6 +56,7 @@ pub use storage::{
     MAX_DENTRIES_PER_DIR, MAX_NAME_BYTES, MAX_SECTORS_PER_FILE, SECTOR_BYTES, SimStorage,
     SimStorageConfig, decode_statx_buffer,
 };
+pub use storage_swarm::run_m7_storage_seed;
 pub use swarm::{
     SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmProgress, SwarmProgressReporter,
     SwarmRunner, SwarmSummary, map_sim_memory,

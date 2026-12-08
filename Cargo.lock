@@ -25,6 +25,7 @@ dependencies = [
  "rcore-rand",
  "rcore-runtime",
  "rcore-sim",
+ "rcore-storage",
  "rcore-sys",
  "rcore-text",
  "rcore-time",
@@ -264,10 +265,26 @@ dependencies = [
  "rcore-path",
  "rcore-rand",
  "rcore-runtime",
+ "rcore-storage",
  "rcore-sys",
  "rcore-text",
  "rcore-time",
  "rcore-tls",
+]
+
+[[package]]
+name = "rcore-storage"
+version = "0.1.0"
+dependencies = [
+ "rcore-alloc",
+ "rcore-bytes",
+ "rcore-hash",
+ "rcore-io",
+ "rcore-path",
+ "rcore-rand",
+ "rcore-runtime",
+ "rcore-sys",
+ "rcore-time",
 ]
 
 [[package]]

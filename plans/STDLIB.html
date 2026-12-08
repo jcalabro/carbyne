@@ -1264,13 +1264,14 @@
         <article class="crate-card" data-ring="r6">
           <div class="crate-head">
             <h3 class="crate-title">crates/rcore-storage</h3>
-            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-plan">NEW</span></div>
+            <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-done">M7 DONE</span></div>
           </div>
           <p class="crate-desc">
-            Reusable sector-aligned, CRC32C-checksummed, hash-chained, torn-write-safe <strong><code>RecordLog</code> / <code>Wal</code></strong>
-            and atomic checkpointing primitives (generalizing <code>flagship</code>'s storage engine for any database or consensus service).
+            Reusable sector-aligned (`512 B`), hardware-CRC32C + XXH3-64 hash-chained, torn-write-safe <strong><code>RecordLog</code> / <code>Wal</code></strong>
+            (single &amp; batched group-commit appends, explicit <code>fdatasync</code>/<code>fsync</code>/<code>fsync_dir</code>, torn-tail truncation, mid-log corruption rejection, scrubbing)
+            and atomic <strong><code>CheckpointStore</code></strong> / <code>compact_wal_with_checkpoint</code> primitives.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-hash</code>, <code>rcore-path</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-hash</code>, <code>rcore-path</code>, <code>rcore-time</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span><span><strong>9.97 GB/s decode · 1M-seed DST</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r6">
@@ -1895,27 +1896,40 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
         </div>
       </article>
 
-      <article class="phase-card" data-status="next">
+      <article class="phase-card" data-status="done">
         <div class="phase-head">
           <h3 class="phase-title">M7 — Crash-Safe Storage Engine (<code>rcore-storage</code>) &amp; <code>flagship</code> Dogfooding</h3>
-          <span class="badge badge-next">NEXT UP · RING 6–7 COMPLETE</span>
+          <span class="badge badge-done">DONE · 1M-SEED DST PASS</span>
         </div>
         <div class="phase-cols">
           <div>
-            <h4>Goal</h4>
+            <h4>Goal &amp; Verified Metrics</h4>
             <p>
-              Generalize <code>flagship</code>'s durability layer into a reusable, crash-safe storage engine in
-              <code>rcore-storage</code>—running identically over <code>LinuxUring</code> and <code>rcore-sim</code>
-              <code>SimStorage</code> under torn sector writes, misdirected I/O, bitrot, <code>EIO</code>/<code>ENOSPC</code>,
-              and power-loss crashes—and migrate <code>flagship</code> onto it with zero duplicated WAL or checkpoint code.
+              Generalized <code>flagship</code>'s durability layer into a reusable, `#![no_std]` `#![forbid(unsafe_code)]`
+              crash-safe storage engine in <code>crates/rcore-storage</code> (re-exported under <code>rcore::storage</code>),
+              running identically over Linux <code>io_uring</code> (<code>UringReactor</code>) and <code>rcore-sim</code>
+              <code>SimStorage</code> with verified <strong>byte-for-byte identical</strong> on-disk <code>wal.log</code> and
+              <code>ckpt.dat</code> files, and migrated <code>flagship</code> onto it (net <strong>-15.1 KiB</strong> of duplicated
+              WAL/checkpoint code removed).
+              <code>microscope</code> steady-state profiling eliminated <code>xxh3::init_custom_secret</code>
+              (<code>624.7M &rarr; 0</code> cycles), cutting total cycles <strong>-19.8%</strong>, instructions <strong>-32.7%</strong>,
+              and cache misses <strong>-53.5%</strong> (<code>0.0%</code> bad speculation): CPU-0 pinned release
+              <code>wal_sector_decode</code> <strong>51.3 ns / 9.97 GB/s</strong>,
+              <code>wal_sector_encode</code> <strong>92.6 ns / 5.53 GB/s</strong>,
+              <code>ckpt_16k_encode</code> <strong>1.50 µs / 10.89 GB/s</strong>,
+              <code>ckpt_16k_verify</code> <strong>1.21 µs / 13.56 GB/s</strong>.
+              100% CI green: <strong>1,000,000-seed</strong> <code>rcore_sim --storage</code> Swarm DST gauntlet
+              (<code>19.98M</code> committed ops, <code>77.74M</code> events, <code>18.98M</code> hostile faults &amp; power-loss crashes,
+              <code>10</code> ASLR canaries in <strong>5.54 s</strong>), <code>4,096</code>-seed replicated <code>--flagship</code> Swarm DST
+              (<code>379 ms</code>), Miri Stacked &amp; Tree Borrows clean, 132 static x86_64/aarch64 ELFs verified, and 33/33 QEMU matrix checks.
             </p>
           </div>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick">M7.1</span><span><code>rcore-storage</code> sector-aligned, CRC32C-checksummed, hash-chained <code>RecordLog</code> / <code>Wal</code> (identity-tagged sector headers detecting torn writes, bitrot, dropped sectors, and misdirected I/O; explicit <code>fdatasync</code> &amp; parent <code>DirCap</code> fsync ordering; deterministic recovery with torn-tail truncation &amp; mid-log corruption rejection)</span></li>
-              <li><span class="tick">M7.2</span><span>Atomic checkpointing &amp; log compaction/truncation primitives (staged write + <code>fdatasync</code> + atomic <code>rename_at2</code> + parent <code>DirCap</code> fsync, verified against <code>SimStorage</code> crash &amp; fault injection)</span></li>
-              <li><span class="tick">M7.3</span><span><code>flagship</code> dogfooding &amp; 1M-seed <code>rcore-sim</code> storage/replication Swarm DST gauntlet (migrating <code>flagship</code>'s WAL/checkpoint path onto <code>rcore-storage</code>, twin-backend <code>LinuxUring</code> &harr; <code>rcore-sim</code> conformance, and <code>microscope</code> steady-state profiling)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M7.1:</strong> <code>rcore-storage</code> <code>512 B</code> sector-aligned, hardware-CRC32C + XXH3-64 hash-chained <code>RecordLog</code> / <code>Wal</code> (<code>LogIdentity</code>-tagged headers, zero-copy <code>append_with</code> &amp; batched group-commit <code>append_batch</code>, explicit <code>fdatasync</code>/<code>fsync</code> &amp; parent <code>DirCap</code> <code>fsync_dir</code> ordering, buffered multi-sector recovery handling uncompacted/compacted anchors, torn-tail truncation, mid-log corruption rejection, <code>truncate_to</code> suffix rollback, and read-only <code>scrub</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M7.2:</strong> Atomic <code>CheckpointStore</code> &amp; <code>compact_wal_with_checkpoint</code> primitives (staged <code>tmp</code> write + <code>fsync</code> + atomic <code>rename_at2</code> + parent <code>DirCap</code> <code>fsync_dir</code> before WAL reset; fast single-pass &amp; zero-extra-memory two-pass streaming <code>load_verified</code>, verified under <code>SimStorage</code> crash &amp; fault injection)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M7.3:</strong> <code>flagship</code> dogfooding onto <code>rcore-storage</code> (<code>ShardWalEngine</code> + <code>KvStateMachine</code>), twin-backend <code>LinuxUring</code> &harr; <code>SimStorage</code> byte-for-byte conformance suite (<code>storage_dst_suite</code>), <code>rcore_sim --storage</code> 1,000,000-seed Swarm DST gauntlet, and <code>microscope</code> steady-state profiling</span></li>
             </ul>
           </div>
         </div>

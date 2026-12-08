@@ -39,6 +39,7 @@ default = [
     "dns",
     "tls",
     "http",
+    "storage",
     "sim",
 ]
 alloc = ["dep:rcore-alloc"]
@@ -62,7 +63,8 @@ runtime = ["bytes", "time", "rand", "ops", "io", "dep:rcore-runtime"]
 dns = ["collections", "hash", "ops", "runtime", "dep:rcore-dns"]
 tls = ["collections", "hash", "encoding", "compress", "crypto", "runtime", "dep:rcore-tls"]
 http = ["encoding", "crypto", "ops", "dns", "tls", "runtime", "dep:rcore-http"]
-sim = ["cli", "runtime", "dep:rcore-sim"]
+storage = ["bytes", "hash", "path", "time", "runtime", "dep:rcore-storage"]
+sim = ["cli", "runtime", "storage", "dep:rcore-sim"]
 
 [dependencies]
 rcore-sys = { workspace = true }
@@ -87,6 +89,7 @@ rcore-runtime = { workspace = true, optional = true }
 rcore-dns = { workspace = true, optional = true }
 rcore-tls = { workspace = true, optional = true }
 rcore-http = { workspace = true, optional = true }
+rcore-storage = { workspace = true, optional = true }
 rcore-sim = { workspace = true, optional = true }
 
 [[test]]

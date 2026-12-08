@@ -31,12 +31,16 @@ use rcore_http::{
     BodyFraming, H1ParseStatus, Headers, HttpLimits, Method, StatusCode, Version,
     encode_request_head, encode_response_head, parse_request_head, parse_response_head,
 };
-use rcore_io::{DirCap, FileCap, ForeignIoBuf, IoBuf, IoPool, ShardId, TcpConn, TcpListenerCap};
+use rcore_io::{DirCap, ForeignIoBuf, IoBuf, IoPool, ShardId, TcpConn, TcpListenerCap};
 use rcore_net::SocketAddr;
-use rcore_path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
 use rcore_rand::{Rng, Seed};
 use rcore_runtime::ShardCtx;
 use rcore_runtime::sync::{Gate, Semaphore};
+use rcore_storage::{
+    CheckpointHeader, CheckpointStore, LogIdentity, RecordHeader, RecordLog, SyncMode,
+    WalRecoveryAnchor, checkpoint_total_bytes, compact_wal_with_checkpoint, decode_sector,
+    encode_checkpoint_with, encode_sector, verify_checkpoint_bytes,
+};
 use rcore_sys::Errno;
 use rcore_time::{Deadline, Duration};
 
@@ -49,12 +53,17 @@ use super::swarm::{SingleSeedRun, SwarmFailure};
 
 const ERRNO_ESTALE: Errno = Errno::from_raw(116);
 
-/// Hardware sector size (`512` bytes) used for WAL records and checkpoint alignment.
-pub const WAL_SECTOR_BYTES: usize = 512;
-/// Magic header `"RCOREWAL"` (`0x5243_4F52_4557_414C`).
-pub const WAL_MAGIC: u64 = 0x5243_4F52_4557_414C;
 /// Magic header `"RCORECKP"` (`0x5243_4F52_4543_4B50`) for atomic checkpoints.
-pub const CKPT_MAGIC: u64 = 0x5243_4F52_4543_4B50;
+pub use rcore_storage::CKPT_MAGIC;
+/// Initial hash-chain anchor seed for WAL sector 0 (`LSN 1`).
+pub use rcore_storage::GENESIS_CHAIN_HASH as GENESIS_CHAIN_SEED;
+/// Magic header `"RCOREWAL"` (`0x5243_4F52_4557_414C`).
+pub use rcore_storage::LOG_MAGIC as WAL_MAGIC;
+/// Hardware sector size (`512` bytes) used for WAL records and checkpoint alignment.
+pub use rcore_storage::SECTOR_BYTES as WAL_SECTOR_BYTES;
+/// Exact failure reason when verifying a `512 B` WAL sector on disk.
+pub use rcore_storage::SectorVerifyError as WalVerifyError;
+
 /// Magic header `"RRPC"` (`0x5252_5043`) for binary framed wire RPCs.
 pub const WIRE_MAGIC: u32 = 0x5252_5043;
 /// Fixed binary wire frame header size (`40` bytes, carrying full 64-bit `term` and `lsn`).
@@ -67,8 +76,8 @@ pub const MAX_VAL_LEN: usize = 256;
 
 const WAL_FILE_TAG_BASE: u32 = 0x5741_0000;
 const CKPT_FILE_TAG_BASE: u32 = 0x434B_0000;
-/// Initial hash-chain anchor seed for WAL sector 0 (`LSN 1`).
-pub const GENESIS_CHAIN_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+const KV_WAL_PAYLOAD_BYTES: usize = 304;
+const KV_CKPT_FORMAT_VERSION: u32 = 1;
 
 // ============================================================================
 // Portable Endian-Explicit Avalanche Checksum & Key Hash
@@ -180,25 +189,6 @@ impl WalOpKind {
     }
 }
 
-/// Exact failure reason when verifying a `512 B` WAL sector on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WalVerifyError {
-    /// All 512 bytes are `0x00` (unwritten pre-allocated tail).
-    ZeroTail,
-    /// Header magic != `WAL_MAGIC` (e.g. torn initial bytes).
-    BadMagic,
-    /// Full-sector checksum failed (torn multi-byte sector write `M2` or bitrot).
-    ChecksumMismatch,
-    /// Valid checksum, wrong `(cluster_id, node_id, shard_id, file_tag)` (misdirected write `M3`).
-    MisdirectedIdentity,
-    /// Valid checksum, wrong `byte_offset` within file (misdirected LBA `M3`).
-    MisdirectedOffset,
-    /// Valid checksum, `prev_checksum` or `lsn` broke continuity (phantom/dropped write `M3`).
-    BrokenHashChain,
-    /// Out-of-bounds `op_kind`, `key_len`, or `val_len`.
-    InvalidFields,
-}
-
 /// Fixed-capacity validated key (`1..=32` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KvKey {
@@ -300,38 +290,94 @@ impl WalRecord {
         self.val.get(..(self.val_len as usize)).unwrap_or(&[])
     }
 
-    /// Encodes this record into `dst[0..512]` and returns the `512 B` record checksum.
-    pub fn encode_into_sector(&self, dst: &mut [u8; WAL_SECTOR_BYTES]) -> u64 {
+    /// Encodes the application KV payload (`304 B`) into `dst[..304]`.
+    fn encode_payload_slice(&self, dst: &mut [u8]) {
         dst.fill(0);
-        put_le_u64(dst, 0, WAL_MAGIC);
-        put_le_u64(dst, 8, self.cluster_id);
-        put_le_u16(dst, 16, self.node_id);
-        put_le_u16(dst, 18, self.shard_id);
-        put_le_u32(dst, 20, self.file_tag);
-        put_le_u64(dst, 24, self.byte_offset);
-        put_le_u64(dst, 32, self.term);
-        put_le_u64(dst, 40, self.lsn);
-        dst[48] = self.op_kind as u8;
-        dst[49] = self.key.len;
-        put_le_u16(dst, 50, self.val_len);
-        put_le_u32(dst, 52, self.client_id);
-        put_le_u64(dst, 56, self.client_seq);
-        put_le_u64(dst, 64, self.prev_checksum);
-        if let Some(ks) = dst.get_mut(72..72 + MAX_KEY_LEN) {
+        put_u8(dst, 0, self.op_kind as u8);
+        put_u8(dst, 1, self.key.len);
+        put_le_u16(dst, 2, self.val_len);
+        put_le_u32(dst, 4, self.client_id);
+        put_le_u64(dst, 8, self.client_seq);
+        if let Some(ks) = dst.get_mut(16..16 + MAX_KEY_LEN) {
             ks.copy_from_slice(&self.key.bytes);
         }
-        if let Some(vs) = dst.get_mut(104..104 + MAX_VAL_LEN) {
+        if let Some(vs) = dst.get_mut(48..48 + MAX_VAL_LEN) {
             vs.copy_from_slice(&self.val);
         }
-        // Stamp deterministic canary sentinel near the end of the 512B sector (`496..504`) so
-        // partial sub-sector writes or zero-padded tears always perturb bytes `0..504`.
-        put_le_u64(dst, 496, self.lsn ^ 0xA5A5_5A5A_F0F0_0F0F);
-        let csum = checksum64(WAL_MAGIC, dst.get(..504).unwrap_or(&[]));
-        put_le_u64(dst, 504, csum);
-        csum
     }
 
-    /// Decodes and validates a `512 B` sector against expected identity, offset, LSN, and hash chain.
+    /// Encodes the application KV payload (`304 B`) carried inside an `rcore-storage` WAL sector.
+    fn encode_payload(&self, dst: &mut [u8; KV_WAL_PAYLOAD_BYTES]) {
+        self.encode_payload_slice(dst);
+    }
+
+    /// Decodes a [`WalRecord`] from an `rcore-storage` [`RecordHeader`] and its verified payload.
+    fn decode_from_storage(header: RecordHeader, payload: &[u8]) -> Result<Self, WalVerifyError> {
+        if payload.len() != KV_WAL_PAYLOAD_BYTES {
+            return Err(WalVerifyError::InvalidFields);
+        }
+        let Some(op_kind) = WalOpKind::from_u8(get_u8(payload, 0)) else {
+            return Err(WalVerifyError::InvalidFields);
+        };
+        let key_len = get_u8(payload, 1) as usize;
+        let val_len = get_le_u16(payload, 2) as usize;
+        if key_len > MAX_KEY_LEN
+            || val_len > MAX_VAL_LEN
+            || (op_kind != WalOpKind::NoopBarrier && key_len == 0)
+        {
+            return Err(WalVerifyError::InvalidFields);
+        }
+        let mut key_bytes = [0u8; MAX_KEY_LEN];
+        if let Some(src) = payload.get(16..16 + MAX_KEY_LEN) {
+            key_bytes.copy_from_slice(src);
+        }
+        let mut val = [0u8; MAX_VAL_LEN];
+        if let Some(src) = payload.get(48..48 + MAX_VAL_LEN) {
+            val.copy_from_slice(src);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(Self {
+            cluster_id: header.identity.cluster_id,
+            node_id: header.identity.node_id,
+            shard_id: header.identity.shard_id,
+            file_tag: header.identity.file_tag,
+            byte_offset: header.byte_offset,
+            term: header.term,
+            lsn: header.lsn,
+            op_kind,
+            client_id: get_le_u32(payload, 4),
+            client_seq: get_le_u64(payload, 8),
+            prev_checksum: header.prev_hash,
+            key: KvKey {
+                len: key_len as u8,
+                bytes: key_bytes,
+            },
+            val_len: val_len as u16,
+            val,
+        })
+    }
+
+    /// Encodes this record into `dst[0..512]` via `rcore-storage` and returns the 64-bit hash-chain
+    /// digest (`record_hash`).
+    pub fn encode_into_sector(&self, dst: &mut [u8; WAL_SECTOR_BYTES]) -> u64 {
+        let mut payload = [0u8; KV_WAL_PAYLOAD_BYTES];
+        self.encode_payload(&mut payload);
+        #[allow(clippy::cast_possible_truncation)]
+        let header = RecordHeader {
+            identity: LogIdentity::new(self.cluster_id, self.node_id, self.shard_id, self.file_tag),
+            byte_offset: self.byte_offset,
+            term: self.term,
+            lsn: self.lsn,
+            prev_hash: self.prev_checksum,
+            payload_len: KV_WAL_PAYLOAD_BYTES as u16,
+            flags: 0,
+            user_tag: u32::from(self.op_kind as u8),
+        };
+        encode_sector(&header, &payload, dst).map_or(0, |(_, h)| h)
+    }
+
+    /// Decodes and validates a `512 B` sector via `rcore-storage` against expected identity,
+    /// offset, LSN, and hash chain.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_sector(
         raw: &[u8; WAL_SECTOR_BYTES],
@@ -342,86 +388,21 @@ impl WalRecord {
         expected_lsn: u64,
         expected_prev_checksum: u64,
     ) -> Result<(Self, u64), WalVerifyError> {
-        if raw.iter().all(|&b| b == 0) {
-            return Err(WalVerifyError::ZeroTail);
-        }
-        let magic = get_le_u64(raw, 0);
-        if magic != WAL_MAGIC {
-            return Err(WalVerifyError::BadMagic);
-        }
-        let stored_csum = get_le_u64(raw, 504);
-        let computed_csum = checksum64(WAL_MAGIC, raw.get(..504).unwrap_or(&[]));
-        let end_sentinel = get_le_u64(raw, 496);
-        let lsn = get_le_u64(raw, 40);
-        if stored_csum != computed_csum || end_sentinel != (lsn ^ 0xA5A5_5A5A_F0F0_0F0F) {
-            return Err(WalVerifyError::ChecksumMismatch);
-        }
-
-        let cluster_id = get_le_u64(raw, 8);
-        let node_id = get_le_u16(raw, 16);
-        let shard_id = get_le_u16(raw, 18);
-        let file_tag = get_le_u32(raw, 20);
-        let expected_tag = WAL_FILE_TAG_BASE | u32::from(expected_shard);
-        if cluster_id != expected_cluster
-            || node_id != expected_node
-            || shard_id != expected_shard
-            || file_tag != expected_tag
-        {
-            return Err(WalVerifyError::MisdirectedIdentity);
-        }
-
-        let byte_offset = get_le_u64(raw, 24);
-        if byte_offset != expected_offset {
-            return Err(WalVerifyError::MisdirectedOffset);
-        }
-
-        let prev_checksum = get_le_u64(raw, 64);
-        if lsn != expected_lsn || prev_checksum != expected_prev_checksum {
-            return Err(WalVerifyError::BrokenHashChain);
-        }
-
-        let Some(op_kind) = WalOpKind::from_u8(raw[48]) else {
-            return Err(WalVerifyError::InvalidFields);
-        };
-        let key_len = raw[49] as usize;
-        let val_len = get_le_u16(raw, 50) as usize;
-        if key_len > MAX_KEY_LEN
-            || val_len > MAX_VAL_LEN
-            || (op_kind != WalOpKind::NoopBarrier && key_len == 0)
-        {
-            return Err(WalVerifyError::InvalidFields);
-        }
-
-        let mut key_bytes = [0u8; MAX_KEY_LEN];
-        if let Some(src) = raw.get(72..72 + MAX_KEY_LEN) {
-            key_bytes.copy_from_slice(src);
-        }
-        let mut val = [0u8; MAX_VAL_LEN];
-        if let Some(src) = raw.get(104..104 + MAX_VAL_LEN) {
-            val.copy_from_slice(src);
-        }
-
-        #[allow(clippy::cast_possible_truncation)]
-        let rec = Self {
-            cluster_id,
-            node_id,
-            shard_id,
-            file_tag,
-            byte_offset,
-            term: get_le_u64(raw, 32),
-            lsn,
-            op_kind,
-            client_id: get_le_u32(raw, 52),
-            client_seq: get_le_u64(raw, 56),
-            prev_checksum,
-            key: KvKey {
-                len: key_len as u8,
-                bytes: key_bytes,
-            },
-            val_len: val_len as u16,
-            val,
-        };
-        Ok((rec, stored_csum))
+        let expected_id = LogIdentity::new(
+            expected_cluster,
+            expected_node,
+            expected_shard,
+            WAL_FILE_TAG_BASE | u32::from(expected_shard),
+        );
+        let rec_ref = decode_sector(
+            raw,
+            expected_id,
+            expected_offset,
+            expected_lsn,
+            expected_prev_checksum,
+        )?;
+        let rec = Self::decode_from_storage(rec_ref.header, rec_ref.payload)?;
+        Ok((rec, rec_ref.record_hash))
     }
 }
 
@@ -659,103 +640,94 @@ impl<'a> KvStateMachine<'a> {
             .count()
     }
 
-    /// Returns the `512 B`-aligned byte length required to encode this state machine checkpoint.
+    const CKPT_PAYLOAD_HDR: usize = 8;
+    const CKPT_ENTRY_STRIDE: usize = 304;
+    const CKPT_DEDUP_STRIDE: usize = 24;
+
+    /// Returns the unpadded application payload byte length for a KV checkpoint.
     #[must_use]
-    pub fn checkpoint_byte_len(&self) -> usize {
-        const ENTRY_STRIDE: usize = 304;
-        const DEDUP_STRIDE: usize = 24;
-        let kv_bytes = self.live_count.saturating_mul(ENTRY_STRIDE);
-        let dedup_bytes = self.active_dedup_count().saturating_mul(DEDUP_STRIDE);
-        let raw_len = 64usize
-            .saturating_add(kv_bytes)
-            .saturating_add(dedup_bytes)
-            .saturating_add(8);
-        raw_len.div_ceil(WAL_SECTOR_BYTES) * WAL_SECTOR_BYTES
+    pub fn checkpoint_payload_len(&self) -> usize {
+        Self::CKPT_PAYLOAD_HDR
+            .saturating_add(self.live_count.saturating_mul(Self::CKPT_ENTRY_STRIDE))
+            .saturating_add(
+                self.active_dedup_count()
+                    .saturating_mul(Self::CKPT_DEDUP_STRIDE),
+            )
     }
 
-    /// Streams a `512 B`-sector-aligned checkpoint image sector-by-sector to `emit_sector`.
-    /// Layout:
-    /// - Header (`0..64`): `CKPT_MAGIC`, `cluster_id`, `node_id`, `shard_id`, `file_tag`,
-    ///   `snap_lsn`, `snap_term`, `chain_checksum`, `entry_count: u16`, `dedup_count: u16`,
-    ///   `total_bytes: u32`, `hdr_checksum: u64`.
-    /// - KV entries (`64..`): `304 B` each (`key_len: u8`, `val_len: u16`, `version_lsn: u64`,
-    ///   `key[32]`, `val[256]`).
-    /// - Dedup entries: `24 B` each (`client_id: u32`, `_pad: u32`, `client_seq: u64`,
-    ///   `applied_lsn: u64`).
-    /// - Zero-padded to `total_bytes - 8`, followed by an `8 B` sector-chained image checksum.
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
-    pub fn stream_checkpoint_sectors<F>(
+    /// Returns the `512 B`-aligned byte length required to encode this state machine checkpoint.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn checkpoint_byte_len(&self) -> usize {
+        checkpoint_total_bytes(self.checkpoint_payload_len() as u64)
+            .unwrap_or(WAL_SECTOR_BYTES as u64) as usize
+    }
+
+    /// Builds the `rcore-storage` [`CheckpointHeader`] for this state machine.
+    #[must_use]
+    pub fn checkpoint_header(
         &self,
         cluster_id: u64,
         node_id: u16,
         shard_id: u16,
         persisted_term: u64,
         chain_checksum: u64,
-        mut emit_sector: F,
-    ) -> Result<usize, Errno>
-    where
-        F: FnMut(usize, &[u8; WAL_SECTOR_BYTES]) -> Result<(), Errno>,
-    {
-        const ENTRY_STRIDE: usize = 304;
-        const DEDUP_STRIDE: usize = 24;
+    ) -> CheckpointHeader {
+        CheckpointHeader {
+            identity: LogIdentity::new(
+                cluster_id,
+                node_id,
+                shard_id,
+                CKPT_FILE_TAG_BASE | u32::from(shard_id),
+            ),
+            lsn: self.applied_lsn,
+            term: persisted_term.max(self.applied_term),
+            wal_chain_hash: chain_checksum,
+            payload_len: self.checkpoint_payload_len() as u64,
+            format_version: KV_CKPT_FORMAT_VERSION,
+        }
+    }
 
-        let dedup_cnt = self.active_dedup_count();
-        let aligned_len = self.checkpoint_byte_len();
-        let total_sectors = aligned_len / WAL_SECTOR_BYTES;
-        let snap_term = persisted_term.max(self.applied_term);
-        let file_tag = CKPT_FILE_TAG_BASE | u32::from(shard_id);
+    /// Streams any slice `[payload_off .. payload_off + dst.len()]` of the KV checkpoint payload
+    /// into `dst` with zero heap/arena allocations.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn fill_checkpoint_payload(&self, payload_off: u64, dst: &mut [u8]) -> Result<(), Errno> {
+        let req_start = payload_off as usize;
+        let req_end = req_start.saturating_add(dst.len());
+        let mut cursor = 0usize;
 
-        let mut sec = [0u8; WAL_SECTOR_BYTES];
-        let mut sec_pos = 0usize;
-        let mut sec_idx = 0usize;
-        let mut chain_acc = CKPT_MAGIC;
-
-        let mut push_slice = |mut src: &[u8],
-                              sec: &mut [u8; WAL_SECTOR_BYTES],
-                              sec_pos: &mut usize,
-                              sec_idx: &mut usize,
-                              chain_acc: &mut u64|
-         -> Result<(), Errno> {
-            while !src.is_empty() {
-                let avail = WAL_SECTOR_BYTES - *sec_pos;
-                let take = src.len().min(avail);
-                if let (Some(dst), Some(head)) =
-                    (sec.get_mut(*sec_pos..*sec_pos + take), src.get(..take))
-                {
-                    dst.copy_from_slice(head);
-                }
-                *sec_pos += take;
-                src = src.get(take..).unwrap_or(&[]);
-                if *sec_pos == WAL_SECTOR_BYTES && *sec_idx + 1 < total_sectors {
-                    *chain_acc = checksum64(*chain_acc, sec);
-                    emit_sector(*sec_idx, sec)?;
-                    sec.fill(0);
-                    *sec_pos = 0;
-                    *sec_idx += 1;
-                }
+        let copy_range = |dst: &mut [u8], cursor: &mut usize, src: &[u8]| {
+            let seg_start = *cursor;
+            let seg_end = seg_start + src.len();
+            *cursor = seg_end;
+            let lo = seg_start.max(req_start);
+            let hi = seg_end.min(req_end);
+            if lo < hi
+                && let (Some(d), Some(s)) = (
+                    dst.get_mut(lo - req_start..hi - req_start),
+                    src.get(lo - seg_start..hi - seg_start),
+                )
+            {
+                d.copy_from_slice(s);
             }
-            Ok(())
         };
 
-        let mut hdr = [0u8; 64];
-        put_le_u64(&mut hdr, 0, CKPT_MAGIC);
-        put_le_u64(&mut hdr, 8, cluster_id);
-        put_le_u16(&mut hdr, 16, node_id);
-        put_le_u16(&mut hdr, 18, shard_id);
-        put_le_u32(&mut hdr, 20, file_tag);
-        put_le_u64(&mut hdr, 24, self.applied_lsn);
-        put_le_u64(&mut hdr, 32, snap_term);
-        put_le_u64(&mut hdr, 40, chain_checksum);
-        put_le_u16(&mut hdr, 48, self.live_count as u16);
-        put_le_u16(&mut hdr, 50, dedup_cnt as u16);
-        put_le_u32(&mut hdr, 52, aligned_len as u32);
-        let hdr_csum = checksum64(CKPT_MAGIC, hdr.get(0..56).unwrap_or(&[]));
-        put_le_u64(&mut hdr, 56, hdr_csum);
-        push_slice(&hdr, &mut sec, &mut sec_pos, &mut sec_idx, &mut chain_acc)?;
+        // 8-byte payload mini-header: entry_count: u16, dedup_count: u16, reserved: u32.
+        let mut phdr = [0u8; Self::CKPT_PAYLOAD_HDR];
+        put_le_u16(&mut phdr, 0, self.live_count as u16);
+        put_le_u16(&mut phdr, 2, self.active_dedup_count() as u16);
+        copy_range(dst, &mut cursor, &phdr);
 
-        let mut rec_buf = [0u8; ENTRY_STRIDE];
+        let mut rec_buf = [0u8; Self::CKPT_ENTRY_STRIDE];
         for s in self.slots.iter() {
             if !s.occupied {
+                continue;
+            }
+            if cursor >= req_end {
+                return Ok(());
+            }
+            if cursor + Self::CKPT_ENTRY_STRIDE <= req_start {
+                cursor += Self::CKPT_ENTRY_STRIDE;
                 continue;
             }
             rec_buf.fill(0);
@@ -768,56 +740,32 @@ impl<'a> KvStateMachine<'a> {
             if let Some(vd) = rec_buf.get_mut(48..48 + MAX_VAL_LEN) {
                 vd.copy_from_slice(&s.val);
             }
-            push_slice(
-                &rec_buf,
-                &mut sec,
-                &mut sec_pos,
-                &mut sec_idx,
-                &mut chain_acc,
-            )?;
+            copy_range(dst, &mut cursor, &rec_buf);
         }
 
-        let mut dedup_buf = [0u8; DEDUP_STRIDE];
+        let mut dedup_buf = [0u8; Self::CKPT_DEDUP_STRIDE];
         for d in self.dedup.iter() {
             if d.client_id == 0 || d.applied_lsn == 0 {
+                continue;
+            }
+            if cursor >= req_end {
+                return Ok(());
+            }
+            if cursor + Self::CKPT_DEDUP_STRIDE <= req_start {
+                cursor += Self::CKPT_DEDUP_STRIDE;
                 continue;
             }
             dedup_buf.fill(0);
             put_le_u32(&mut dedup_buf, 0, d.client_id);
             put_le_u64(&mut dedup_buf, 8, d.client_seq);
             put_le_u64(&mut dedup_buf, 16, d.applied_lsn);
-            push_slice(
-                &dedup_buf,
-                &mut sec,
-                &mut sec_pos,
-                &mut sec_idx,
-                &mut chain_acc,
-            )?;
+            copy_range(dst, &mut cursor, &dedup_buf);
         }
 
-        let written = sec_idx * WAL_SECTOR_BYTES + sec_pos;
-        let zero_pad_total = aligned_len.saturating_sub(8).saturating_sub(written);
-        let zero_chunk = [0u8; 64];
-        let mut rem_pad = zero_pad_total;
-        while rem_pad > 0 {
-            let step = rem_pad.min(zero_chunk.len());
-            push_slice(
-                zero_chunk.get(..step).unwrap_or(&[]),
-                &mut sec,
-                &mut sec_pos,
-                &mut sec_idx,
-                &mut chain_acc,
-            )?;
-            rem_pad -= step;
-        }
-
-        let tail_csum = checksum64(chain_acc, sec.get(..504).unwrap_or(&[]));
-        put_le_u64(&mut sec, 504, tail_csum);
-        emit_sector(sec_idx, &sec)?;
-        Ok(aligned_len)
+        Ok(())
     }
 
-    /// Encodes a `512 B`-sector-aligned checkpoint image into `out`.
+    /// Encodes a `512 B`-sector-aligned checkpoint image into `out` via `rcore-storage`.
     pub fn encode_checkpoint(
         &self,
         cluster_id: u64,
@@ -827,88 +775,39 @@ impl<'a> KvStateMachine<'a> {
         out: &mut IoBuf<'_>,
     ) -> Result<usize, CapError> {
         let aligned_len = self.checkpoint_byte_len();
-        out.clear();
-        out.resize_zeroed(aligned_len)?;
-        let bytes = out.as_mut_slice();
-        self.stream_checkpoint_sectors(
+        let hdr = self.checkpoint_header(
             cluster_id,
             node_id,
             shard_id,
             self.applied_term,
             chain_checksum,
-            |sec_idx, sec_bytes| {
-                let off = sec_idx * WAL_SECTOR_BYTES;
-                bytes
-                    .get_mut(off..off + WAL_SECTOR_BYTES)
-                    .map_or(Err(Errno::ENOMEM), |dst| {
-                        dst.copy_from_slice(sec_bytes);
-                        Ok(())
-                    })
-            },
-        )
+        );
+        out.clear();
+        out.resize_zeroed(aligned_len)?;
+        encode_checkpoint_with(&hdr, out.as_mut_slice(), |payload_dst| {
+            self.fill_checkpoint_payload(0, payload_dst)
+        })
         .map_err(|_| CapError)
     }
 
-    fn validate_checkpoint_header(
-        &self,
-        hdr_sec: &[u8],
-        expected_cluster: u64,
-        expected_node: u16,
-        expected_shard: u16,
-    ) -> Result<(u64, u64, u64, usize, usize, usize), Errno> {
-        const ENTRY_STRIDE: usize = 304;
-        const DEDUP_STRIDE: usize = 24;
-
-        if hdr_sec.len() < WAL_SECTOR_BYTES || get_le_u64(hdr_sec, 0) != CKPT_MAGIC {
-            return Err(Errno::EINVAL);
+    fn reset_for_checkpoint_load(&mut self) {
+        self.index.clear();
+        for s in self.slots.iter_mut() {
+            *s = KvSlot::EMPTY;
         }
-        let stored_hdr_csum = get_le_u64(hdr_sec, 56);
-        let computed_hdr_csum = checksum64(CKPT_MAGIC, hdr_sec.get(0..56).unwrap_or(&[]));
-        if stored_hdr_csum != computed_hdr_csum {
-            return Err(Errno::EIO);
+        for d in self.dedup.iter_mut() {
+            *d = DedupSlot {
+                client_id: 0,
+                client_seq: 0,
+                applied_lsn: 0,
+            };
         }
-        let cluster_id = get_le_u64(hdr_sec, 8);
-        let node_id = get_le_u16(hdr_sec, 16);
-        let shard_id = get_le_u16(hdr_sec, 18);
-        let file_tag = get_le_u32(hdr_sec, 20);
-        if cluster_id != expected_cluster
-            || node_id != expected_node
-            || shard_id != expected_shard
-            || file_tag != (CKPT_FILE_TAG_BASE | u32::from(expected_shard))
-        {
-            return Err(Errno::EIO);
-        }
-        let snap_lsn = get_le_u64(hdr_sec, 24);
-        let snap_term = get_le_u64(hdr_sec, 32);
-        let chain_checksum = get_le_u64(hdr_sec, 40);
-        let entry_count = get_le_u16(hdr_sec, 48) as usize;
-        let dedup_count = get_le_u16(hdr_sec, 50) as usize;
-        let total_bytes = get_le_u32(hdr_sec, 52) as usize;
-        if total_bytes < WAL_SECTOR_BYTES || !total_bytes.is_multiple_of(WAL_SECTOR_BYTES) {
-            return Err(Errno::EINVAL);
-        }
-        let min_bytes = 64usize
-            .saturating_add(entry_count.saturating_mul(ENTRY_STRIDE))
-            .saturating_add(dedup_count.saturating_mul(DEDUP_STRIDE))
-            .saturating_add(8);
-        if min_bytes > total_bytes {
-            return Err(Errno::EINVAL);
-        }
-        if entry_count > self.slots.len() || dedup_count > self.dedup.len() {
-            return Err(Errno::ENOSPC);
-        }
-        Ok((
-            snap_lsn,
-            snap_term,
-            chain_checksum,
-            entry_count,
-            dedup_count,
-            total_bytes,
-        ))
+        self.live_count = 0;
+        self.dedup_cursor = 0;
     }
 
-    /// Restores state from a validated checkpoint image, returning `snap_chain_checksum`.
-    /// Validates checksums, bounds, and key uniqueness before mutating `self`.
+    /// Restores state from a validated `rcore-storage` checkpoint image, returning
+    /// `wal_chain_hash`. Validates checksums, bounds, and key uniqueness before mutating `self`.
     #[allow(clippy::too_many_lines)]
     pub fn load_checkpoint(
         &mut self,
@@ -917,35 +816,31 @@ impl<'a> KvStateMachine<'a> {
         expected_node: u16,
         expected_shard: u16,
     ) -> Result<u64, Errno> {
-        const ENTRY_STRIDE: usize = 304;
-        const DEDUP_STRIDE: usize = 24;
-
-        let (snap_lsn, snap_term, chain_checksum, entry_count, dedup_count, total_bytes) =
-            self.validate_checkpoint_header(raw, expected_cluster, expected_node, expected_shard)?;
-        if raw.len() < total_bytes {
+        let expected_id = LogIdentity::new(
+            expected_cluster,
+            expected_node,
+            expected_shard,
+            CKPT_FILE_TAG_BASE | u32::from(expected_shard),
+        );
+        let (hdr, payload) = verify_checkpoint_bytes(raw, expected_id).map_err(|_| Errno::EIO)?;
+        if hdr.format_version != KV_CKPT_FORMAT_VERSION || payload.len() < Self::CKPT_PAYLOAD_HDR {
             return Err(Errno::EINVAL);
         }
-
-        let total_sectors = total_bytes / WAL_SECTOR_BYTES;
-        let mut chain_acc = CKPT_MAGIC;
-        for s_idx in 0..total_sectors {
-            let s_off = s_idx * WAL_SECTOR_BYTES;
-            let Some(sec) = raw.get(s_off..s_off + WAL_SECTOR_BYTES) else {
-                return Err(Errno::EINVAL);
-            };
-            if s_idx + 1 < total_sectors {
-                chain_acc = checksum64(chain_acc, sec);
-            } else {
-                let expected_tail = checksum64(chain_acc, sec.get(..504).unwrap_or(&[]));
-                if get_le_u64(sec, 504) != expected_tail {
-                    return Err(Errno::EIO);
-                }
-            }
+        let entry_count = get_le_u16(payload, 0) as usize;
+        let dedup_count = get_le_u16(payload, 2) as usize;
+        let expected_len = Self::CKPT_PAYLOAD_HDR
+            .saturating_add(entry_count.saturating_mul(Self::CKPT_ENTRY_STRIDE))
+            .saturating_add(dedup_count.saturating_mul(Self::CKPT_DEDUP_STRIDE));
+        if payload.len() != expected_len {
+            return Err(Errno::EINVAL);
+        }
+        if entry_count > self.slots.len() || dedup_count > self.dedup.len() {
+            return Err(Errno::ENOSPC);
         }
 
         for idx in 0..entry_count {
-            let off = 64 + idx * ENTRY_STRIDE;
-            let Some(rec_src) = raw.get(off..off + ENTRY_STRIDE) else {
+            let off = Self::CKPT_PAYLOAD_HDR + idx * Self::CKPT_ENTRY_STRIDE;
+            let Some(rec_src) = payload.get(off..off + Self::CKPT_ENTRY_STRIDE) else {
                 return Err(Errno::EINVAL);
             };
             let klen = get_u8(rec_src, 0) as usize;
@@ -957,8 +852,8 @@ impl<'a> KvStateMachine<'a> {
                 return Err(Errno::EINVAL);
             };
             for prev in 0..idx {
-                let p_off = 64 + prev * ENTRY_STRIDE;
-                if let Some(p_src) = raw.get(p_off..p_off + ENTRY_STRIDE) {
+                let p_off = Self::CKPT_PAYLOAD_HDR + prev * Self::CKPT_ENTRY_STRIDE;
+                if let Some(p_src) = payload.get(p_off..p_off + Self::CKPT_ENTRY_STRIDE) {
                     let pk_len = get_u8(p_src, 0) as usize;
                     if pk_len == klen && p_src.get(16..16 + pk_len) == Some(k_i) {
                         return Err(Errno::EINVAL);
@@ -967,15 +862,10 @@ impl<'a> KvStateMachine<'a> {
             }
         }
 
-        self.index.clear();
-        for s in self.slots.iter_mut() {
-            *s = KvSlot::EMPTY;
-        }
-        self.live_count = 0;
-
+        self.reset_for_checkpoint_load();
         for idx in 0..entry_count {
-            let off = 64 + idx * ENTRY_STRIDE;
-            let Some(rec_src) = raw.get(off..off + ENTRY_STRIDE) else {
+            let off = Self::CKPT_PAYLOAD_HDR + idx * Self::CKPT_ENTRY_STRIDE;
+            let Some(rec_src) = payload.get(off..off + Self::CKPT_ENTRY_STRIDE) else {
                 return Err(Errno::EINVAL);
             };
             let klen = get_u8(rec_src, 0) as usize;
@@ -1015,17 +905,10 @@ impl<'a> KvStateMachine<'a> {
             self.live_count += 1;
         }
 
-        for d in self.dedup.iter_mut() {
-            *d = DedupSlot {
-                client_id: 0,
-                client_seq: 0,
-                applied_lsn: 0,
-            };
-        }
-        let dedup_base = 64 + entry_count * ENTRY_STRIDE;
+        let dedup_base = Self::CKPT_PAYLOAD_HDR + entry_count * Self::CKPT_ENTRY_STRIDE;
         for d_idx in 0..dedup_count {
-            let off = dedup_base + d_idx * DEDUP_STRIDE;
-            if let Some(d_src) = raw.get(off..off + DEDUP_STRIDE)
+            let off = dedup_base + d_idx * Self::CKPT_DEDUP_STRIDE;
+            if let Some(d_src) = payload.get(off..off + Self::CKPT_DEDUP_STRIDE)
                 && let Some(d_slot) = self.dedup.get_mut(d_idx)
             {
                 *d_slot = DedupSlot {
@@ -1036,9 +919,9 @@ impl<'a> KvStateMachine<'a> {
             }
         }
         self.dedup_cursor = dedup_count;
-        self.applied_lsn = snap_lsn;
-        self.applied_term = snap_term;
-        Ok(chain_checksum)
+        self.applied_lsn = hdr.lsn;
+        self.applied_term = hdr.term;
+        Ok(hdr.wal_chain_hash)
     }
 }
 
@@ -1075,195 +958,85 @@ pub struct WalStats {
 
 const PREPARED_RING_CAP: usize = 32;
 
-async fn read_sector_at<'b>(
-    ctx: ShardCtx<'b>,
-    file: &FileCap,
-    file_off: u64,
-    mut buf: IoBuf<'b>,
-    out_sec: &mut [u8; WAL_SECTOR_BYTES],
-    deadline: Option<Deadline>,
-) -> (Result<usize, Errno>, IoBuf<'b>) {
-    let mut got = 0usize;
-    out_sec.fill(0);
-    while got < WAL_SECTOR_BYTES {
-        buf.clear();
-        let (r_res, b_next) = ctx
-            .read_at(file, file_off + (got as u64), buf, deadline)
-            .await;
-        buf = b_next;
-        match r_res {
-            Ok(0) => return (Ok(got), buf),
-            Ok(n) => {
-                let take = n.min(WAL_SECTOR_BYTES - got);
-                if let (Some(dst), Some(src)) =
-                    (out_sec.get_mut(got..got + take), buf.as_slice().get(..take))
-                {
-                    dst.copy_from_slice(src);
-                }
-                got += take;
-            }
-            Err(e) => return (Err(e), buf),
-        }
-    }
-    (Ok(WAL_SECTOR_BYTES), buf)
+struct KvCheckpointStreamDecoder {
+    hdr_buf: [u8; KvStateMachine::CKPT_PAYLOAD_HDR],
+    hdr_fill: usize,
+    entry_count: usize,
+    dedup_count: usize,
+    rec_buf: [u8; KvStateMachine::CKPT_ENTRY_STRIDE],
+    rec_fill: usize,
+    cur_kv_idx: usize,
+    dedup_buf: [u8; KvStateMachine::CKPT_DEDUP_STRIDE],
+    dedup_fill: usize,
+    cur_dedup_idx: usize,
+    reset_done: bool,
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn load_checkpoint_from_file<'b>(
-    state: &mut KvStateMachine<'_>,
-    ctx: ShardCtx<'b>,
-    ck_file: &FileCap,
-    mut buf: IoBuf<'b>,
-    cluster_id: u64,
-    node_id: u16,
-    shard_id: u16,
-    deadline: Option<Deadline>,
-) -> (Result<u64, Errno>, IoBuf<'b>) {
-    const ENTRY_STRIDE: usize = 304;
-    const DEDUP_STRIDE: usize = 24;
-
-    let mut sec0 = [0u8; WAL_SECTOR_BYTES];
-    let (r0, b0) = read_sector_at(ctx, ck_file, 0, buf, &mut sec0, deadline).await;
-    buf = b0;
-    match r0 {
-        Ok(WAL_SECTOR_BYTES) => {}
-        Ok(_) => return (Err(Errno::EIO), buf),
-        Err(e) => return (Err(e), buf),
+impl KvCheckpointStreamDecoder {
+    const fn new() -> Self {
+        Self {
+            hdr_buf: [0u8; KvStateMachine::CKPT_PAYLOAD_HDR],
+            hdr_fill: 0,
+            entry_count: 0,
+            dedup_count: 0,
+            rec_buf: [0u8; KvStateMachine::CKPT_ENTRY_STRIDE],
+            rec_fill: 0,
+            cur_kv_idx: 0,
+            dedup_buf: [0u8; KvStateMachine::CKPT_DEDUP_STRIDE],
+            dedup_fill: 0,
+            cur_dedup_idx: 0,
+            reset_done: false,
+        }
     }
 
-    let (snap_lsn, snap_term, chain_checksum, entry_count, dedup_count, total_bytes) =
-        match state.validate_checkpoint_header(&sec0, cluster_id, node_id, shard_id) {
-            Ok(v) => v,
-            Err(e) => return (Err(e), buf),
-        };
-
-    // Two-pass sector streaming path (works for any `total_bytes` with zero extra Arena memory):
-    // Pass 1: Verify full sector-chained checksum and all record field bounds without mutating `state`.
-    let total_sectors = total_bytes / WAL_SECTOR_BYTES;
-    let mut chain_acc = CKPT_MAGIC;
-    let mut sec = [0u8; WAL_SECTOR_BYTES];
-    let mut rec_window = [0u8; ENTRY_STRIDE];
-    let mut rec_fill = 0usize;
-    let mut recs_checked = 0usize;
-    let kv_end_off = 64 + entry_count * ENTRY_STRIDE;
-
-    for s_idx in 0..total_sectors {
-        if s_idx == 0 {
-            sec = sec0;
-        } else {
-            let (rs, bs) = read_sector_at(
-                ctx,
-                ck_file,
-                (s_idx * WAL_SECTOR_BYTES) as u64,
-                buf,
-                &mut sec,
-                deadline,
-            )
-            .await;
-            buf = bs;
-            match rs {
-                Ok(WAL_SECTOR_BYTES) => {}
-                Ok(_) => return (Err(Errno::EIO), buf),
-                Err(e) => return (Err(e), buf),
-            }
-        }
-
-        if s_idx + 1 < total_sectors {
-            chain_acc = checksum64(chain_acc, &sec);
-        } else {
-            let expected_tail = checksum64(chain_acc, sec.get(..504).unwrap_or(&[]));
-            if get_le_u64(&sec, 504) != expected_tail {
-                return (Err(Errno::EIO), buf);
-            }
-        }
-
-        let sec_start = s_idx * WAL_SECTOR_BYTES;
-        let payload_from = if s_idx == 0 { 64usize } else { 0usize };
-        let payload_to = WAL_SECTOR_BYTES.min(kv_end_off.saturating_sub(sec_start));
-        if payload_from < payload_to
-            && let Some(mut slice) = sec.get(payload_from..payload_to)
-        {
-            while !slice.is_empty() && recs_checked < entry_count {
-                let need = ENTRY_STRIDE - rec_fill;
-                let take = slice.len().min(need);
-                if let (Some(dst), Some(head)) = (
-                    rec_window.get_mut(rec_fill..rec_fill + take),
-                    slice.get(..take),
+    #[allow(clippy::too_many_lines)]
+    fn feed(&mut self, state: &mut KvStateMachine<'_>, mut chunk: &[u8]) -> Result<(), Errno> {
+        while !chunk.is_empty() {
+            if self.hdr_fill < KvStateMachine::CKPT_PAYLOAD_HDR {
+                let need = KvStateMachine::CKPT_PAYLOAD_HDR - self.hdr_fill;
+                let take = chunk.len().min(need);
+                if let (Some(dst), Some(src)) = (
+                    self.hdr_buf.get_mut(self.hdr_fill..self.hdr_fill + take),
+                    chunk.get(..take),
                 ) {
-                    dst.copy_from_slice(head);
+                    dst.copy_from_slice(src);
                 }
-                rec_fill += take;
-                slice = slice.get(take..).unwrap_or(&[]);
-                if rec_fill == ENTRY_STRIDE {
-                    let klen = get_u8(&rec_window, 0) as usize;
-                    let vlen = get_le_u16(&rec_window, 2) as usize;
-                    if klen == 0 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN {
-                        return (Err(Errno::EINVAL), buf);
+                self.hdr_fill += take;
+                chunk = chunk.get(take..).unwrap_or(&[]);
+                if self.hdr_fill == KvStateMachine::CKPT_PAYLOAD_HDR {
+                    self.entry_count = get_le_u16(&self.hdr_buf, 0) as usize;
+                    self.dedup_count = get_le_u16(&self.hdr_buf, 2) as usize;
+                    if self.entry_count > state.slots.len() || self.dedup_count > state.dedup.len()
+                    {
+                        return Err(Errno::ENOSPC);
                     }
-                    rec_fill = 0;
-                    recs_checked += 1;
+                    state.reset_for_checkpoint_load();
+                    self.reset_done = true;
                 }
-            }
-        }
-    }
-
-    // Pass 2: Checksum and field bounds verified; apply entries and dedup slots into `state`.
-    state.index.clear();
-    for s in state.slots.iter_mut() {
-        *s = KvSlot::EMPTY;
-    }
-    for d in state.dedup.iter_mut() {
-        *d = DedupSlot {
-            client_id: 0,
-            client_seq: 0,
-            applied_lsn: 0,
-        };
-    }
-    state.live_count = 0;
-
-    let dedup_end_off = kv_end_off + dedup_count * DEDUP_STRIDE;
-    let mut rec_pos = 0usize;
-    let mut cur_kv_idx = 0usize;
-    let mut dedup_window = [0u8; DEDUP_STRIDE];
-    let mut dedup_pos = 0usize;
-    let mut cur_dedup_idx = 0usize;
-
-    for s_idx in 0..total_sectors {
-        let sec_start = s_idx * WAL_SECTOR_BYTES;
-        if sec_start >= dedup_end_off {
-            break;
-        }
-        if s_idx == 0 {
-            sec = sec0;
-        } else {
-            let (rs, bs) =
-                read_sector_at(ctx, ck_file, sec_start as u64, buf, &mut sec, deadline).await;
-            buf = bs;
-            if rs != Ok(WAL_SECTOR_BYTES) {
-                return (Err(Errno::EIO), buf);
-            }
-        }
-
-        for (b_i, &byte_val) in sec.iter().enumerate() {
-            let abs_off = sec_start + b_i;
-            if abs_off < 64 {
-                continue;
-            }
-            if abs_off < kv_end_off {
-                if let Some(dst) = rec_window.get_mut(rec_pos) {
-                    *dst = byte_val;
+            } else if self.cur_kv_idx < self.entry_count {
+                let need = KvStateMachine::CKPT_ENTRY_STRIDE - self.rec_fill;
+                let take = chunk.len().min(need);
+                if let (Some(dst), Some(src)) = (
+                    self.rec_buf.get_mut(self.rec_fill..self.rec_fill + take),
+                    chunk.get(..take),
+                ) {
+                    dst.copy_from_slice(src);
                 }
-                rec_pos += 1;
-                if rec_pos == ENTRY_STRIDE {
-                    let klen = get_u8(&rec_window, 0) as usize;
-                    let vlen = get_le_u16(&rec_window, 2) as usize;
-                    let ver = get_le_u64(&rec_window, 8);
+                self.rec_fill += take;
+                chunk = chunk.get(take..).unwrap_or(&[]);
+                if self.rec_fill == KvStateMachine::CKPT_ENTRY_STRIDE {
+                    let klen = get_u8(&self.rec_buf, 0) as usize;
+                    let vlen = get_le_u16(&self.rec_buf, 2) as usize;
+                    if klen == 0 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN {
+                        return Err(Errno::EINVAL);
+                    }
+                    let ver = get_le_u64(&self.rec_buf, 8);
                     let mut key_bytes = [0u8; MAX_KEY_LEN];
-                    if let Some(ks) = rec_window.get(16..16 + MAX_KEY_LEN) {
+                    if let Some(ks) = self.rec_buf.get(16..16 + MAX_KEY_LEN) {
                         key_bytes.copy_from_slice(ks);
                     }
                     let mut val_bytes = [0u8; MAX_VAL_LEN];
-                    if let Some(vs) = rec_window.get(48..48 + MAX_VAL_LEN) {
+                    if let Some(vs) = self.rec_buf.get(48..48 + MAX_VAL_LEN) {
                         val_bytes.copy_from_slice(vs);
                     }
                     #[allow(clippy::cast_possible_truncation)]
@@ -1272,11 +1045,11 @@ async fn load_checkpoint_from_file<'b>(
                         bytes: key_bytes,
                     };
                     #[allow(clippy::cast_possible_truncation)]
-                    let slot_u16 = cur_kv_idx as u16;
+                    let slot_u16 = self.cur_kv_idx as u16;
                     if state.index.try_insert(key, slot_u16).is_err() {
-                        return (Err(Errno::EINVAL), buf);
+                        return Err(Errno::EINVAL);
                     }
-                    if let Some(slot) = state.slots.get_mut(cur_kv_idx) {
+                    if let Some(slot) = state.slots.get_mut(self.cur_kv_idx) {
                         #[allow(clippy::cast_possible_truncation)]
                         {
                             *slot = KvSlot {
@@ -1289,234 +1062,78 @@ async fn load_checkpoint_from_file<'b>(
                         }
                     }
                     state.live_count += 1;
-                    cur_kv_idx += 1;
-                    rec_pos = 0;
+                    self.cur_kv_idx += 1;
+                    self.rec_fill = 0;
                 }
-            } else if abs_off < dedup_end_off {
-                if let Some(dst) = dedup_window.get_mut(dedup_pos) {
-                    *dst = byte_val;
+            } else if self.cur_dedup_idx < self.dedup_count {
+                let need = KvStateMachine::CKPT_DEDUP_STRIDE - self.dedup_fill;
+                let take = chunk.len().min(need);
+                if let (Some(dst), Some(src)) = (
+                    self.dedup_buf
+                        .get_mut(self.dedup_fill..self.dedup_fill + take),
+                    chunk.get(..take),
+                ) {
+                    dst.copy_from_slice(src);
                 }
-                dedup_pos += 1;
-                if dedup_pos == DEDUP_STRIDE {
-                    if let Some(d_slot) = state.dedup.get_mut(cur_dedup_idx) {
+                self.dedup_fill += take;
+                chunk = chunk.get(take..).unwrap_or(&[]);
+                if self.dedup_fill == KvStateMachine::CKPT_DEDUP_STRIDE {
+                    if let Some(d_slot) = state.dedup.get_mut(self.cur_dedup_idx) {
                         *d_slot = DedupSlot {
-                            client_id: get_le_u32(&dedup_window, 0),
-                            client_seq: get_le_u64(&dedup_window, 8),
-                            applied_lsn: get_le_u64(&dedup_window, 16),
+                            client_id: get_le_u32(&self.dedup_buf, 0),
+                            client_seq: get_le_u64(&self.dedup_buf, 8),
+                            applied_lsn: get_le_u64(&self.dedup_buf, 16),
                         };
                     }
-                    cur_dedup_idx += 1;
-                    dedup_pos = 0;
+                    self.cur_dedup_idx += 1;
+                    self.dedup_fill = 0;
                 }
+            } else {
+                return Err(Errno::EINVAL);
             }
         }
+        Ok(())
     }
 
-    state.dedup_cursor = dedup_count;
-    state.applied_lsn = snap_lsn;
-    state.applied_term = snap_term;
-    (Ok(chain_checksum), buf)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn has_valid_sector_after<'b>(
-    ctx: ShardCtx<'b>,
-    wal_file: &FileCap,
-    after_offset: u64,
-    min_lsn: u64,
-    cluster_id: u64,
-    node_id: u16,
-    shard_id: u16,
-    mut buf: IoBuf<'b>,
-    deadline: Option<Deadline>,
-) -> (Result<bool, Errno>, IoBuf<'b>) {
-    let expected_tag = WAL_FILE_TAG_BASE | u32::from(shard_id);
-    let mut probe_off = after_offset.saturating_add(WAL_SECTOR_BYTES as u64);
-    let mut sec = [0u8; WAL_SECTOR_BYTES];
-    loop {
-        let (rn, bn) = read_sector_at(ctx, wal_file, probe_off, buf, &mut sec, deadline).await;
-        buf = bn;
-        match rn {
-            Ok(0) => return (Ok(false), buf),
-            Ok(n) if n < WAL_SECTOR_BYTES => return (Ok(false), buf),
-            Ok(_) => {
-                let magic = get_le_u64(&sec, 0);
-                let lsn = get_le_u64(&sec, 40);
-                let stored_csum = get_le_u64(&sec, 504);
-                let computed_csum = checksum64(WAL_MAGIC, sec.get(..504).unwrap_or(&[]));
-                let sentinel = get_le_u64(&sec, 496);
-                if magic == WAL_MAGIC
-                    && stored_csum == computed_csum
-                    && sentinel == (lsn ^ 0xA5A5_5A5A_F0F0_0F0F)
-                    && get_le_u64(&sec, 8) == cluster_id
-                    && get_le_u16(&sec, 16) == node_id
-                    && get_le_u16(&sec, 18) == shard_id
-                    && get_le_u32(&sec, 20) == expected_tag
-                    && lsn > min_lsn
-                {
-                    return (Ok(true), buf);
-                }
-                probe_off = probe_off.saturating_add(WAL_SECTOR_BYTES as u64);
-            }
-            Err(e) => return (Err(e), buf),
+    const fn finish(
+        self,
+        state: &mut KvStateMachine<'_>,
+        hdr: CheckpointHeader,
+    ) -> Result<(), Errno> {
+        if !self.reset_done
+            || self.cur_kv_idx != self.entry_count
+            || self.cur_dedup_idx != self.dedup_count
+            || self.rec_fill != 0
+            || self.dedup_fill != 0
+        {
+            return Err(Errno::EINVAL);
         }
+        state.dedup_cursor = self.dedup_count;
+        state.applied_lsn = hdr.lsn;
+        state.applied_term = hdr.term;
+        Ok(())
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn write_checkpoint_atomic_for<'b>(
-    state: &KvStateMachine<'_>,
-    ctx: ShardCtx<'b>,
-    dir: &DirCap,
-    mut buf: IoBuf<'b>,
-    cluster_id: u64,
-    node_id: u16,
-    shard_id: u16,
-    persisted_term: u64,
-    chain_checksum: u64,
-    deadline: Option<Deadline>,
-) -> (Result<(), Errno>, IoBuf<'b>) {
-    if buf.capacity() < WAL_SECTOR_BYTES {
-        return (Err(Errno::ENOMEM), buf);
-    }
-    let mut tmp_name_buf = [0u8; 32];
-    let tmp_name = format_shard_filename("ckpt", shard_id, "tmp", &mut tmp_name_buf);
-    let mut dst_name_buf = [0u8; 32];
-    let dst_name = format_shard_filename("ckpt", shard_id, "dat", &mut dst_name_buf);
-
-    let how = OpenHow::new(
-        OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
-        FileMode::PRIVATE_FILE,
-        ResolveFlags::BENEATH,
-    )
-    .unwrap_or_else(|_| OpenHow::create_read_write(FileMode::PRIVATE_FILE));
-
-    let (open_res, b1) = ctx
-        .open_file_at(dir, tmp_name, how, None, buf, deadline)
-        .await;
-    buf = b1;
-    let tmp_file = match open_res {
-        Ok(f) => f,
-        Err(e) => return (Err(e), buf),
-    };
-
-    let total_bytes = state.checkpoint_byte_len();
-    if buf.capacity() >= total_bytes {
-        buf.clear();
-        if buf.resize_zeroed(total_bytes).is_err() {
-            let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-            return (Err(Errno::ENOMEM), buf);
-        }
-        let slice = buf.as_mut_slice();
-        if let Err(e) = state.stream_checkpoint_sectors(
-            cluster_id,
-            node_id,
-            shard_id,
-            persisted_term,
-            chain_checksum,
-            |s_idx, sec_bytes| {
-                let off = s_idx * WAL_SECTOR_BYTES;
-                slice
-                    .get_mut(off..off + WAL_SECTOR_BYTES)
-                    .map_or(Err(Errno::ENOMEM), |dst| {
-                        dst.copy_from_slice(sec_bytes);
-                        Ok(())
-                    })
-            },
-        ) {
-            let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-            return (Err(e), buf);
-        }
-        let (w_res, b2) = ctx.write_all_at(&tmp_file, 0, buf, deadline).await;
-        buf = b2;
-        if let Err(e) = w_res {
-            let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-            return (Err(e.errno), buf);
-        }
-    } else {
-        // Multi-chunk streaming write when `total_bytes > buf.capacity()`:
-        let total_sectors = total_bytes / WAL_SECTOR_BYTES;
-        let sectors_per_chunk = (buf.capacity() / WAL_SECTOR_BYTES).max(1);
-        let mut chunk_start = 0usize;
-        while chunk_start < total_sectors {
-            let chunk_end = (chunk_start + sectors_per_chunk).min(total_sectors);
-            let chunk_bytes = (chunk_end - chunk_start) * WAL_SECTOR_BYTES;
-            buf.clear();
-            if buf.resize_zeroed(chunk_bytes).is_err() {
-                let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-                return (Err(Errno::ENOMEM), buf);
-            }
-            let slice = buf.as_mut_slice();
-            if let Err(e) = state.stream_checkpoint_sectors(
-                cluster_id,
-                node_id,
-                shard_id,
-                persisted_term,
-                chain_checksum,
-                |s_idx, sec_bytes| {
-                    if s_idx >= chunk_start && s_idx < chunk_end {
-                        let rel = (s_idx - chunk_start) * WAL_SECTOR_BYTES;
-                        if let Some(dst) = slice.get_mut(rel..rel + WAL_SECTOR_BYTES) {
-                            dst.copy_from_slice(sec_bytes);
-                        }
-                    }
-                    Ok(())
-                },
-            ) {
-                let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-                return (Err(e), buf);
-            }
-            let file_off = (chunk_start * WAL_SECTOR_BYTES) as u64;
-            let (w_res, b_next) = ctx.write_all_at(&tmp_file, file_off, buf, deadline).await;
-            buf = b_next;
-            if let Err(e) = w_res {
-                let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-                return (Err(e.errno), buf);
-            }
-            chunk_start = chunk_end;
-        }
-    }
-
-    if let Err(e) = ctx.fsync(&tmp_file, false, deadline).await {
-        let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-        return (Err(e), buf);
-    }
-    let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-
-    let (ren_res, b3) = ctx
-        .rename_at2(dir, tmp_name, dir, dst_name, 0, buf, deadline)
-        .await;
-    buf = b3;
-    if let Err(e) = ren_res {
-        return (Err(e), buf);
-    }
-    if let Err(e) = ctx.fsync_dir(dir, deadline).await {
-        return (Err(e), buf);
-    }
-    (Ok(()), buf)
-}
-
-/// Per-shard crash-safe WAL + atomic checkpointer + deterministic `KvStateMachine`.
+/// Per-shard crash-safe WAL + atomic checkpointer + deterministic `KvStateMachine`,
+/// dogfooding `rcore_storage::{RecordLog, CheckpointStore}`.
 #[derive(Debug)]
 pub struct ShardWalEngine<'a> {
     cluster_id: u64,
     node_id: u16,
     shard_id: u16,
     dir: DirCap,
-    wal_file: FileCap,
-    next_offset: u64,
-    last_lsn: u64,
+    log: RecordLog,
     current_term: u64,
-    prev_checksum: u64,
     prepared_ring: &'a mut [Option<WalRecord>],
     pub state: KvStateMachine<'a>,
     pub stats: WalStats,
 }
 
 impl<'a> ShardWalEngine<'a> {
-    /// Opens or creates `wal_<shard>.log` (syncing parent `dir`!), loads any valid
-    /// `ckpt_<shard>.dat`, scans all `512 B` WAL sectors, truncates any uncommitted power-loss
-    /// tail sector, and replays committed entries into a fresh `KvStateMachine`.
+    /// Opens or creates `wal_<shard>.log` via `rcore-storage`, loads any valid
+    /// `ckpt_<shard>.dat`, scans and verifies all `512 B` WAL sectors, truncates any
+    /// uncommitted power-loss tail sector, and replays committed entries into `KvStateMachine`.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub async fn open_or_recover_in(
         arena: &mut Arena<'a>,
@@ -1544,223 +1161,98 @@ impl<'a> ShardWalEngine<'a> {
             return Err(Errno::ENOMEM);
         };
 
-        // 1. Optional checkpoint load (`ckpt_<shard>.dat`): only `ENOENT` means no checkpoint.
+        // 1. Optional atomic checkpoint load (`ckpt_<shard>.dat`) via `rcore_storage::CheckpointStore`.
         let mut ckpt_name_buf = [0u8; 32];
         let ckpt_name = format_shard_filename("ckpt", shard_id, "dat", &mut ckpt_name_buf);
-        let rd_how = OpenHow::read_only();
-        let mut snap_lsn = 0u64;
-        let mut snap_chain_csum = GENESIS_CHAIN_SEED;
-
-        let (ck_open, b1) = ctx
-            .open_file_at(&dir, ckpt_name, rd_how, None, buf, deadline)
-            .await;
+        let ckpt_id = LogIdentity::new(
+            cluster_id,
+            node_id,
+            shard_id,
+            CKPT_FILE_TAG_BASE | u32::from(shard_id),
+        );
+        let mut decoder = KvCheckpointStreamDecoder::new();
+        let (ck_res, b1) = CheckpointStore::load_verified(
+            ctx,
+            &dir,
+            ckpt_name,
+            ckpt_id,
+            buf,
+            deadline,
+            |_off, chunk| decoder.feed(&mut state, chunk),
+        )
+        .await;
         buf = b1;
-        match ck_open {
-            Ok(ck_file) => {
-                let (ck_res, b2) = load_checkpoint_from_file(
-                    &mut state, ctx, &ck_file, buf, cluster_id, node_id, shard_id, deadline,
-                )
-                .await;
-                buf = b2;
-                let _ = ctx.close_raw(ck_file.into_raw(), None).await;
-                match ck_res {
-                    Ok(cc) => {
-                        snap_lsn = state.applied_lsn();
-                        snap_chain_csum = cc;
-                    }
-                    Err(e) => {
-                        drop(buf);
-                        let _ = ctx.close_raw(dir.into_raw(), None).await;
-                        return Err(e);
-                    }
+        let anchor = match ck_res {
+            Ok(Some(hdr)) => {
+                if hdr.format_version != KV_CKPT_FORMAT_VERSION
+                    || decoder.finish(&mut state, hdr).is_err()
+                {
+                    drop(buf);
+                    let _ = ctx.close_raw(dir.into_raw(), None).await;
+                    return Err(Errno::EINVAL);
+                }
+                WalRecoveryAnchor::Checkpoint {
+                    lsn: hdr.lsn,
+                    chain_hash: hdr.wal_chain_hash,
                 }
             }
-            Err(Errno::ENOENT) => {}
+            Ok(None) => WalRecoveryAnchor::Genesis,
             Err(e) => {
                 drop(buf);
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
-                return Err(e);
+                return Err(e.to_errno());
             }
-        }
+        };
 
-        // 2. Open or create `wal_<shard>.log` and `fsync_dir(&dir)`.
+        // 2. Open/recover `wal_<shard>.log` via `rcore_storage::RecordLog`.
         let mut wal_name_buf = [0u8; 32];
         let wal_name = format_shard_filename("wal", shard_id, "log", &mut wal_name_buf);
-        let rw_create = OpenHow::new(
-            OpenFlags::RDWR | OpenFlags::CREAT,
-            FileMode::PRIVATE_FILE,
-            ResolveFlags::BENEATH,
+        let wal_id = LogIdentity::new(
+            cluster_id,
+            node_id,
+            shard_id,
+            WAL_FILE_TAG_BASE | u32::from(shard_id),
+        );
+        let (wal_res, b2) = RecordLog::open_or_recover(
+            ctx,
+            &dir,
+            wal_name,
+            wal_id,
+            anchor,
+            buf,
+            deadline,
+            |rec_ref| {
+                let rec = WalRecord::decode_from_storage(rec_ref.header, rec_ref.payload)
+                    .map_err(|_| Errno::EINVAL)?;
+                let _ = state.apply(&rec)?;
+                Ok(())
+            },
         )
-        .unwrap_or_else(|_| OpenHow::create_read_write(FileMode::PRIVATE_FILE));
-        let (w_open, b3) = ctx
-            .open_file_at(&dir, wal_name, rw_create, None, buf, deadline)
-            .await;
-        buf = b3;
-        let wal_file = match w_open {
-            Ok(f) => f,
+        .await;
+        drop(b2);
+        let (log, report) = match wal_res {
+            Ok(v) => v,
             Err(e) => {
-                drop(buf);
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
-                return Err(e);
+                return Err(e.to_errno());
             }
         };
-        if let Err(e) = ctx.fsync_dir(&dir, deadline).await {
-            drop(buf);
-            let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-            let _ = ctx.close_raw(dir.into_raw(), None).await;
-            return Err(e);
-        }
 
-        // 3. Sector-by-sector WAL verification and replay from offset 0:
-        let mut scan_off = 0u64;
-        let mut expected_lsn = 1u64;
-        let mut prev_csum = GENESIS_CHAIN_SEED;
-        let mut anchored_scan = false;
-        let mut highest_term = state.applied_term();
-        let mut wal_stats = WalStats::default();
-        let mut need_truncate_at: Option<u64> = None;
-        let mut sec = [0u8; WAL_SECTOR_BYTES];
-
-        loop {
-            let (r_res, b_next) =
-                read_sector_at(ctx, &wal_file, scan_off, buf, &mut sec, deadline).await;
-            buf = b_next;
-            let n = match r_res {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    drop(buf);
-                    let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-                    let _ = ctx.close_raw(dir.into_raw(), None).await;
-                    return Err(e);
-                }
-            };
-
-            if n < WAL_SECTOR_BYTES {
-                // Partial trailing sub-sector at true EOF: truncate cleanly unless uncompacted log
-                // did not yet reach `snap_lsn`.
-                if scan_off > 0 && expected_lsn <= snap_lsn {
-                    drop(buf);
-                    let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-                    let _ = ctx.close_raw(dir.into_raw(), None).await;
-                    return Err(Errno::EIO);
-                }
-                need_truncate_at = Some(scan_off);
-                wal_stats.truncated_tail_bytes =
-                    wal_stats.truncated_tail_bytes.saturating_add(n as u64);
-                break;
-            }
-
-            if !anchored_scan {
-                anchored_scan = true;
-                if snap_lsn > 0 {
-                    let is_uncompacted_genesis =
-                        get_le_u64(&sec, 0) == WAL_MAGIC && get_le_u64(&sec, 40) == 1;
-                    if !is_uncompacted_genesis {
-                        expected_lsn = snap_lsn + 1;
-                        prev_csum = snap_chain_csum;
-                    }
-                }
-            }
-
-            if let Ok((rec, csum)) = WalRecord::decode_sector(
-                &sec,
-                cluster_id,
-                node_id,
-                shard_id,
-                scan_off,
-                expected_lsn,
-                prev_csum,
-            ) {
-                prev_csum = csum;
-                highest_term = highest_term.max(rec.term);
-                if rec.lsn > snap_lsn {
-                    if let Err(e) = state.apply(&rec) {
-                        drop(buf);
-                        let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-                        let _ = ctx.close_raw(dir.into_raw(), None).await;
-                        return Err(e);
-                    }
-                    wal_stats.recovered_records += 1;
-                } else if rec.lsn == snap_lsn && prev_csum != snap_chain_csum {
-                    drop(buf);
-                    let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-                    let _ = ctx.close_raw(dir.into_raw(), None).await;
-                    return Err(Errno::EIO);
-                }
-                expected_lsn += 1;
-                scan_off += WAL_SECTOR_BYTES as u64;
-            } else {
-                // Distinguish power-loss torn tail from mid-log corruption before higher-LSN records.
-                let (later_res, b_probe) = has_valid_sector_after(
-                    ctx,
-                    &wal_file,
-                    scan_off,
-                    expected_lsn.max(snap_lsn),
-                    cluster_id,
-                    node_id,
-                    shard_id,
-                    buf,
-                    deadline,
-                )
-                .await;
-                buf = b_probe;
-                match later_res {
-                    Ok(true) | Err(_) => {
-                        drop(buf);
-                        let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-                        let _ = ctx.close_raw(dir.into_raw(), None).await;
-                        return Err(Errno::EIO);
-                    }
-                    Ok(false) => {}
-                }
-                if expected_lsn <= snap_lsn {
-                    drop(buf);
-                    let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-                    let _ = ctx.close_raw(dir.into_raw(), None).await;
-                    return Err(Errno::EIO);
-                }
-                need_truncate_at = Some(scan_off);
-                wal_stats.truncated_tail_bytes = wal_stats
-                    .truncated_tail_bytes
-                    .saturating_add(WAL_SECTOR_BYTES as u64);
-                break;
-            }
-        }
-
-        drop(buf);
-
-        let valid_bytes = if let Some(trunc_off) = need_truncate_at {
-            if let Err(e) = ctx.ftruncate(&wal_file, trunc_off, deadline).await {
-                let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-                let _ = ctx.close_raw(dir.into_raw(), None).await;
-                return Err(e);
-            }
-            if let Err(e) = ctx.fsync(&wal_file, false, deadline).await {
-                let _ = ctx.close_raw(wal_file.into_raw(), None).await;
-                let _ = ctx.close_raw(dir.into_raw(), None).await;
-                return Err(e);
-            }
-            trunc_off
-        } else {
-            scan_off
+        let wal_stats = WalStats {
+            recovered_records: report.replayed_records,
+            truncated_tail_bytes: report.truncated_tail_bytes,
+            appended_records: 0,
+            checkpoints_written: 0,
         };
-
-        let last_lsn = expected_lsn.saturating_sub(1).max(snap_lsn);
-        if last_lsn == snap_lsn && valid_bytes == 0 && snap_lsn > 0 {
-            prev_csum = snap_chain_csum;
-        }
+        let highest_term = state.applied_term().max(report.highest_term).max(1);
 
         Ok(Self {
             cluster_id,
             node_id,
             shard_id,
             dir,
-            wal_file,
-            next_offset: valid_bytes,
-            last_lsn,
-            current_term: highest_term.max(1),
-            prev_checksum: prev_csum,
+            log,
+            current_term: highest_term,
             prepared_ring,
             state,
             stats: wal_stats,
@@ -1794,42 +1286,38 @@ impl<'a> ShardWalEngine<'a> {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
             return Err(Errno::ENOMEM);
         };
+
         let mut ckpt_name_buf = [0u8; 32];
         let ckpt_name = format_shard_filename("ckpt", shard_id, "dat", &mut ckpt_name_buf);
-        let (_, b1) = ctx.unlink_at(&dir, ckpt_name, 0, buf, deadline).await;
+        let (_, b1) = CheckpointStore::remove_durable(ctx, &dir, ckpt_name, buf, deadline).await;
         buf = b1;
 
         let mut wal_name_buf = [0u8; 32];
         let wal_name = format_shard_filename("wal", shard_id, "log", &mut wal_name_buf);
-        let rw_trunc = OpenHow::new(
-            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
-            FileMode::PRIVATE_FILE,
-            ResolveFlags::BENEATH,
-        )
-        .unwrap_or_else(|_| OpenHow::create_read_write(FileMode::PRIVATE_FILE));
-        let (w_open, b2) = ctx
-            .open_file_at(&dir, wal_name, rw_trunc, None, buf, deadline)
-            .await;
+        let wal_id = LogIdentity::new(
+            cluster_id,
+            node_id,
+            shard_id,
+            WAL_FILE_TAG_BASE | u32::from(shard_id),
+        );
+        let (log_res, b2) =
+            RecordLog::format_fresh(ctx, &dir, wal_name, wal_id, buf, deadline).await;
         drop(b2);
-        let wal_file = match w_open {
-            Ok(f) => f,
+        let log = match log_res {
+            Ok(l) => l,
             Err(e) => {
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
-                return Err(e);
+                return Err(e.to_errno());
             }
         };
-        let _ = ctx.fsync(&wal_file, false, deadline).await;
-        let _ = ctx.fsync_dir(&dir, deadline).await;
+
         Ok(Self {
             cluster_id,
             node_id,
             shard_id,
             dir,
-            wal_file,
-            next_offset: 0,
-            last_lsn: 0,
+            log,
             current_term: 0,
-            prev_checksum: GENESIS_CHAIN_SEED,
             prepared_ring,
             state,
             stats: WalStats::default(),
@@ -1839,13 +1327,13 @@ impl<'a> ShardWalEngine<'a> {
     #[must_use]
     #[inline]
     pub const fn prev_checksum(&self) -> u64 {
-        self.prev_checksum
+        self.log.prev_hash()
     }
 
     #[must_use]
     #[inline]
     pub const fn last_lsn(&self) -> u64 {
-        self.last_lsn
+        self.log.last_lsn()
     }
 
     #[must_use]
@@ -1858,14 +1346,15 @@ impl<'a> ShardWalEngine<'a> {
     /// election up-to-date log criterion.
     #[must_use]
     pub fn last_log_term(&self) -> u64 {
-        if self.last_lsn == 0 {
+        let last_lsn = self.log.last_lsn();
+        if last_lsn == 0 {
             return 0;
         }
-        if self.last_lsn > self.state.applied_lsn() {
+        if last_lsn > self.state.applied_lsn() {
             #[allow(clippy::cast_possible_truncation)]
-            let slot_idx = (self.last_lsn as usize) % PREPARED_RING_CAP;
+            let slot_idx = (last_lsn as usize) % PREPARED_RING_CAP;
             if let Some(rec) = self.prepared_ring.get(slot_idx).copied().flatten()
-                && rec.lsn == self.last_lsn
+                && rec.lsn == last_lsn
             {
                 return rec.term;
             }
@@ -1880,9 +1369,9 @@ impl<'a> ShardWalEngine<'a> {
         }
     }
 
-    /// Appends a single `512 B` sector-aligned `WalRecord`, flushes via `fdatasync`, and applies
-    /// to `self.state` (`apply_immediately == true` for single-node/leader-commit, or `false` when
-    /// waiting for quorum commit).
+    /// Appends a single `512 B` sector-aligned `WalRecord` via `rcore-storage`, flushes via
+    /// `fdatasync`, and applies to `self.state` (`apply_immediately == true` for single-node /
+    /// leader-commit, or `false` when waiting for quorum commit).
     #[allow(clippy::too_many_arguments)]
     pub async fn append_and_sync<'b>(
         &mut self,
@@ -1901,53 +1390,49 @@ impl<'a> ShardWalEngine<'a> {
             return (Err(ERRNO_ESTALE), buf);
         }
         if !apply_immediately
-            && self.last_lsn.saturating_sub(self.state.applied_lsn()) >= PREPARED_RING_CAP as u64
+            && self.log.last_lsn().saturating_sub(self.state.applied_lsn())
+                >= PREPARED_RING_CAP as u64
         {
             return (Err(Errno::EBUSY), buf);
         }
         self.current_term = term;
-        let next_lsn = self.last_lsn + 1;
+        let next_lsn = self.log.last_lsn() + 1;
         let Some(rec) = WalRecord::new(
             self.cluster_id,
             self.node_id,
             self.shard_id,
-            self.next_offset,
+            self.log.next_offset(),
             term,
             next_lsn,
             op_kind,
             client_id,
             client_seq,
-            self.prev_checksum,
+            self.log.prev_hash(),
             key,
             value,
         ) else {
             return (Err(Errno::EINVAL), buf);
         };
 
-        buf.clear();
-        if buf.resize_zeroed(WAL_SECTOR_BYTES).is_err() {
-            return (Err(Errno::ENOMEM), buf);
-        }
-        let mut sec = [0u8; WAL_SECTOR_BYTES];
-        let csum = rec.encode_into_sector(&mut sec);
-        if let Some(dst) = buf.as_mut_slice().get_mut(..WAL_SECTOR_BYTES) {
-            dst.copy_from_slice(&sec);
-        }
-
-        let (w_res, b2) = ctx
-            .write_all_at(&self.wal_file, self.next_offset, buf, deadline)
+        let (app_res, b2) = self
+            .log
+            .append_with(
+                ctx,
+                buf,
+                term,
+                u32::from(op_kind as u8),
+                0,
+                KV_WAL_PAYLOAD_BYTES,
+                SyncMode::DataSync,
+                deadline,
+                |dst| rec.encode_payload_slice(dst),
+            )
             .await;
         buf = b2;
-        if let Err(err) = w_res {
-            return (Err(err.errno), buf);
-        }
-        if let Err(err) = ctx.fsync(&self.wal_file, true, deadline).await {
-            return (Err(err), buf);
-        }
-
-        self.next_offset += WAL_SECTOR_BYTES as u64;
-        self.last_lsn = next_lsn;
-        self.prev_checksum = csum;
+        let appended = match app_res {
+            Ok(a) => a,
+            Err(e) => return (Err(e.to_errno()), buf),
+        };
         self.stats.appended_records += 1;
 
         if apply_immediately {
@@ -1963,11 +1448,12 @@ impl<'a> ShardWalEngine<'a> {
                 *slot = Some(rec);
             }
         }
-        (Ok((rec, csum)), buf)
+        (Ok((rec, appended.record_hash)), buf)
     }
 
     /// Replicates a leader-prepared `WalRecord` at its exact `lsn` and `byte_offset` on a follower,
     /// enforcing monotonic `term` fencing (`M6`) and hash-chain continuity.
+    #[allow(clippy::too_many_lines)]
     pub async fn append_replica_record<'b>(
         &mut self,
         ctx: ShardCtx<'b>,
@@ -1981,9 +1467,9 @@ impl<'a> ShardWalEngine<'a> {
         }
         self.current_term = rec.term;
         if rec.lsn <= self.state.applied_lsn() {
-            return (Ok(self.last_lsn), buf);
+            return (Ok(self.log.last_lsn()), buf);
         }
-        if rec.lsn <= self.last_lsn {
+        if rec.lsn <= self.log.last_lsn() {
             #[allow(clippy::cast_possible_truncation)]
             let slot_idx = (rec.lsn as usize) % PREPARED_RING_CAP;
             let existing_opt = self.prepared_ring.get(slot_idx).copied().flatten();
@@ -2000,21 +1486,27 @@ impl<'a> ShardWalEngine<'a> {
                 if apply_immediately && rec.lsn == self.state.applied_lsn() + 1 {
                     let _ = self.state.apply(&existing);
                 }
-                return (Ok(self.last_lsn), buf);
+                return (Ok(self.log.last_lsn()), buf);
             }
 
             // Conflicting uncommitted suffix from an older term: truncate back to `rec.lsn - 1`
-            // and overwrite cleanly.
-            let trunc_offset = existing.byte_offset;
-            let trunc_prev_csum = existing.prev_checksum;
-            if let Err(e) = ctx.ftruncate(&self.wal_file, trunc_offset, deadline).await {
-                return (Err(e), buf);
-            }
-            if let Err(e) = ctx.fsync(&self.wal_file, true, deadline).await {
-                return (Err(e), buf);
+            // via `RecordLog::truncate_to` and overwrite cleanly.
+            let prev_last = self.log.last_lsn();
+            if let Err(e) = self
+                .log
+                .truncate_to(
+                    ctx,
+                    existing.byte_offset,
+                    rec.lsn - 1,
+                    existing.prev_checksum,
+                    deadline,
+                )
+                .await
+            {
+                return (Err(e.to_errno()), buf);
             }
             let mut purge = rec.lsn;
-            while purge <= self.last_lsn {
+            while purge <= prev_last {
                 #[allow(clippy::cast_possible_truncation)]
                 if let Some(s) = self
                     .prepared_ring
@@ -2024,15 +1516,13 @@ impl<'a> ShardWalEngine<'a> {
                 }
                 purge += 1;
             }
-            self.next_offset = trunc_offset;
-            self.last_lsn = rec.lsn - 1;
-            self.prev_checksum = trunc_prev_csum;
         }
-        if rec.lsn != self.last_lsn + 1 {
+        if rec.lsn != self.log.last_lsn() + 1 {
             return (Err(Errno::EAGAIN), buf);
         }
         if !apply_immediately
-            && self.last_lsn.saturating_sub(self.state.applied_lsn()) >= PREPARED_RING_CAP as u64
+            && self.log.last_lsn().saturating_sub(self.state.applied_lsn())
+                >= PREPARED_RING_CAP as u64
         {
             return (Err(Errno::EBUSY), buf);
         }
@@ -2040,34 +1530,29 @@ impl<'a> ShardWalEngine<'a> {
         rec.node_id = self.node_id;
         rec.shard_id = self.shard_id;
         rec.file_tag = WAL_FILE_TAG_BASE | u32::from(self.shard_id);
-        rec.byte_offset = self.next_offset;
-        rec.prev_checksum = self.prev_checksum;
+        rec.byte_offset = self.log.next_offset();
+        rec.prev_checksum = self.log.prev_hash();
 
-        buf.clear();
-        if buf.resize_zeroed(WAL_SECTOR_BYTES).is_err() {
-            return (Err(Errno::ENOMEM), buf);
-        }
-        let mut sec = [0u8; WAL_SECTOR_BYTES];
-        let csum = rec.encode_into_sector(&mut sec);
-        if let Some(dst) = buf.as_mut_slice().get_mut(..WAL_SECTOR_BYTES) {
-            dst.copy_from_slice(&sec);
-        }
-
-        let (w_res, b2) = ctx
-            .write_all_at(&self.wal_file, self.next_offset, buf, deadline)
+        let (app_res, b2) = self
+            .log
+            .append_with(
+                ctx,
+                buf,
+                rec.term,
+                u32::from(rec.op_kind as u8),
+                0,
+                KV_WAL_PAYLOAD_BYTES,
+                SyncMode::DataSync,
+                deadline,
+                |dst| rec.encode_payload_slice(dst),
+            )
             .await;
         buf = b2;
-        if let Err(e) = w_res {
-            return (Err(e.errno), buf);
+        if let Err(e) = app_res {
+            return (Err(e.to_errno()), buf);
         }
-        if let Err(e) = ctx.fsync(&self.wal_file, true, deadline).await {
-            return (Err(e), buf);
-        }
-
-        self.next_offset += WAL_SECTOR_BYTES as u64;
-        self.last_lsn = rec.lsn;
-        self.prev_checksum = csum;
         self.stats.appended_records += 1;
+
         if apply_immediately {
             let _ = self.state.apply(&rec);
         } else {
@@ -2088,7 +1573,7 @@ impl<'a> ShardWalEngine<'a> {
             return Err(ERRNO_ESTALE);
         }
         self.advance_term(term);
-        let target = commit_lsn.min(self.last_lsn);
+        let target = commit_lsn.min(self.log.last_lsn());
         while self.state.applied_lsn() < target {
             let next_lsn = self.state.applied_lsn() + 1;
             #[allow(clippy::cast_possible_truncation)]
@@ -2111,7 +1596,7 @@ impl<'a> ShardWalEngine<'a> {
     #[must_use]
     pub fn find_prepared_matching(&self, term: u64, key: KvKey, val: &[u8]) -> Option<u64> {
         let mut lsn = self.state.applied_lsn() + 1;
-        while lsn <= self.last_lsn {
+        while lsn <= self.log.last_lsn() {
             #[allow(clippy::cast_possible_truncation)]
             let idx = (lsn as usize) % PREPARED_RING_CAP;
             if let Some(rec) = self.prepared_ring.get(idx).copied().flatten()
@@ -2133,13 +1618,9 @@ impl<'a> ShardWalEngine<'a> {
         &mut self,
         src_state: &KvStateMachine<'_>,
         new_term: u64,
-        snap_chain_csum: u64,
+        _snap_chain_csum: u64,
     ) {
-        self.state.index.clear();
-        for sl in self.state.slots.iter_mut() {
-            *sl = KvSlot::EMPTY;
-        }
-        self.state.live_count = 0;
+        self.state.reset_for_checkpoint_load();
         for (k_i, src_slot) in src_state.slots.iter().enumerate() {
             if !src_slot.occupied {
                 continue;
@@ -2151,13 +1632,6 @@ impl<'a> ShardWalEngine<'a> {
             }
             self.state.live_count += 1;
         }
-        for d in self.state.dedup.iter_mut() {
-            *d = DedupSlot {
-                client_id: 0,
-                client_seq: 0,
-                applied_lsn: 0,
-            };
-        }
         for (d_slot, s_slot) in self.state.dedup.iter_mut().zip(src_state.dedup.iter()) {
             *d_slot = *s_slot;
         }
@@ -2167,17 +1641,11 @@ impl<'a> ShardWalEngine<'a> {
         for slot in self.prepared_ring.iter_mut() {
             *slot = None;
         }
-        self.last_lsn = src_state.applied_lsn;
         self.current_term = new_term;
-        self.prev_checksum = if src_state.applied_lsn == 0 {
-            GENESIS_CHAIN_SEED
-        } else {
-            snap_chain_csum
-        };
     }
 
     /// Atomically persists an authoritative quorum snapshot on disk BEFORE truncating the local
-    /// WAL or mutating in-memory state (`F1`/`F3` crash-safe order).
+    /// WAL or mutating in-memory state (`F1`/`F3` crash-safe order) via `rcore-storage`.
     pub async fn install_snapshot_durable<'b>(
         &mut self,
         ctx: ShardCtx<'b>,
@@ -2188,45 +1656,54 @@ impl<'a> ShardWalEngine<'a> {
         deadline: Option<Deadline>,
     ) -> (Result<(), Errno>, IoBuf<'b>) {
         if src_state.applied_lsn() > 0 {
-            let (ck_res, b1) = write_checkpoint_atomic_for(
-                src_state,
-                ctx,
-                &self.dir,
-                buf,
+            let mut tmp_name_buf = [0u8; 32];
+            let tmp_name = format_shard_filename("ckpt", self.shard_id, "tmp", &mut tmp_name_buf);
+            let mut dst_name_buf = [0u8; 32];
+            let dst_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut dst_name_buf);
+            let hdr = src_state.checkpoint_header(
                 self.cluster_id,
                 self.node_id,
                 self.shard_id,
                 new_term,
                 snap_chain_csum,
+            );
+            let (comp_res, b1) = compact_wal_with_checkpoint(
+                ctx,
+                &self.dir,
+                &mut self.log,
+                tmp_name,
+                dst_name,
+                &hdr,
+                buf,
                 deadline,
+                |off, dst| src_state.fill_checkpoint_payload(off, dst),
             )
             .await;
             buf = b1;
-            if let Err(e) = ck_res {
-                return (Err(e), buf);
+            if let Err(e) = comp_res {
+                return (Err(e.to_errno()), buf);
             }
             self.stats.checkpoints_written += 1;
-        }
-        if let Err(e) = ctx.ftruncate(&self.wal_file, 0, deadline).await {
-            return (Err(e), buf);
-        }
-        if let Err(e) = ctx.fsync(&self.wal_file, false, deadline).await {
-            return (Err(e), buf);
-        }
-        if src_state.applied_lsn() == 0 {
+        } else {
+            if let Err(e) = self
+                .log
+                .compact_reset(ctx, 0, GENESIS_CHAIN_SEED, deadline)
+                .await
+            {
+                return (Err(e.to_errno()), buf);
+            }
             let mut ckpt_name_buf = [0u8; 32];
             let ckpt_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut ckpt_name_buf);
-            let (_, b2) = ctx.unlink_at(&self.dir, ckpt_name, 0, buf, deadline).await;
+            let (_, b2) =
+                CheckpointStore::remove_durable(ctx, &self.dir, ckpt_name, buf, deadline).await;
             buf = b2;
-            let _ = ctx.fsync_dir(&self.dir, deadline).await;
         }
         self.copy_state_from(src_state, new_term, snap_chain_csum);
-        self.next_offset = 0;
         (Ok(()), buf)
     }
 
     /// Persists a pre-encoded checkpoint buffer (`ckpt_<shard>.tmp` -> `fsync` -> `rename_at2` ->
-    /// `fsync_dir`) before truncating `wal_<shard>.log` to `0`.
+    /// `fsync_dir`) via `CheckpointStore` before resetting `wal_<shard>.log` to `0`.
     pub async fn persist_preencoded_snapshot<'b>(
         &mut self,
         ctx: ShardCtx<'b>,
@@ -2234,63 +1711,49 @@ impl<'a> ShardWalEngine<'a> {
         has_ckpt: bool,
         deadline: Option<Deadline>,
     ) -> (Result<(), Errno>, IoBuf<'b>) {
+        let mut target_lsn = self.state.applied_lsn();
+        let mut target_hash = self.log.prev_hash();
         if has_ckpt {
+            // Read the pre-encoded checkpoint header so `compact_reset` anchors the WAL at the
+            // exact `(lsn, wal_chain_hash)` stored in the snapshot.
+            let ckpt_id = LogIdentity::new(
+                self.cluster_id,
+                self.node_id,
+                self.shard_id,
+                CKPT_FILE_TAG_BASE | u32::from(self.shard_id),
+            );
+            if let Ok((hdr, _)) = rcore_storage::decode_checkpoint_header(buf.as_slice(), ckpt_id) {
+                target_lsn = hdr.lsn;
+                target_hash = hdr.wal_chain_hash;
+            }
             let mut tmp_name_buf = [0u8; 32];
             let tmp_name = format_shard_filename("ckpt", self.shard_id, "tmp", &mut tmp_name_buf);
             let mut dst_name_buf = [0u8; 32];
             let dst_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut dst_name_buf);
-            let how = OpenHow::new(
-                OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
-                FileMode::PRIVATE_FILE,
-                ResolveFlags::BENEATH,
+            let (res, b1) = CheckpointStore::write_preencoded_atomic(
+                ctx, &self.dir, tmp_name, dst_name, buf, deadline,
             )
-            .unwrap_or_else(|_| OpenHow::create_read_write(FileMode::PRIVATE_FILE));
-
-            let (open_res, b1) = ctx
-                .open_file_at(&self.dir, tmp_name, how, None, buf, deadline)
-                .await;
+            .await;
             buf = b1;
-            let tmp_file = match open_res {
-                Ok(f) => f,
-                Err(e) => return (Err(e), buf),
-            };
-            let (w_res, b2) = ctx.write_all_at(&tmp_file, 0, buf, deadline).await;
-            buf = b2;
-            if let Err(e) = w_res {
-                let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-                return (Err(e.errno), buf);
-            }
-            if let Err(e) = ctx.fsync(&tmp_file, false, deadline).await {
-                let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-                return (Err(e), buf);
-            }
-            let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-            let (ren_res, b3) = ctx
-                .rename_at2(&self.dir, tmp_name, &self.dir, dst_name, 0, buf, deadline)
-                .await;
-            buf = b3;
-            if let Err(e) = ren_res {
-                return (Err(e), buf);
-            }
-            if let Err(e) = ctx.fsync_dir(&self.dir, deadline).await {
-                return (Err(e), buf);
+            if let Err(e) = res {
+                return (Err(e.to_errno()), buf);
             }
             self.stats.checkpoints_written += 1;
         }
-        if let Err(e) = ctx.ftruncate(&self.wal_file, 0, deadline).await {
-            return (Err(e), buf);
-        }
-        if let Err(e) = ctx.fsync(&self.wal_file, false, deadline).await {
-            return (Err(e), buf);
+        if let Err(e) = self
+            .log
+            .compact_reset(ctx, target_lsn, target_hash, deadline)
+            .await
+        {
+            return (Err(e.to_errno()), buf);
         }
         if !has_ckpt {
             let mut ckpt_name_buf = [0u8; 32];
             let ckpt_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut ckpt_name_buf);
-            let (_, b4) = ctx.unlink_at(&self.dir, ckpt_name, 0, buf, deadline).await;
-            buf = b4;
-            let _ = ctx.fsync_dir(&self.dir, deadline).await;
+            let (_, b2) =
+                CheckpointStore::remove_durable(ctx, &self.dir, ckpt_name, buf, deadline).await;
+            buf = b2;
         }
-        self.next_offset = 0;
         (Ok(()), buf)
     }
 
@@ -2308,56 +1771,68 @@ impl<'a> ShardWalEngine<'a> {
                 return (Err(e), buf);
             }
         }
-        if let Err(e) = ctx.ftruncate(&self.wal_file, 0, deadline).await {
-            return (Err(e), buf);
+        if let Err(e) = self
+            .log
+            .compact_reset(ctx, self.state.applied_lsn, self.log.prev_hash(), deadline)
+            .await
+        {
+            return (Err(e.to_errno()), buf);
         }
-        if let Err(e) = ctx.fsync(&self.wal_file, false, deadline).await {
-            return (Err(e), buf);
-        }
-        self.next_offset = 0;
         if self.state.applied_lsn == 0 {
             let mut ckpt_name_buf = [0u8; 32];
             let ckpt_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut ckpt_name_buf);
-            let (_, b2) = ctx.unlink_at(&self.dir, ckpt_name, 0, buf, deadline).await;
-            let _ = ctx.fsync_dir(&self.dir, deadline).await;
+            let (_, b2) =
+                CheckpointStore::remove_durable(ctx, &self.dir, ckpt_name, buf, deadline).await;
             return (Ok(()), b2);
         }
         (Ok(()), buf)
     }
 
     /// Writes an atomic full-state checkpoint (`ckpt_<shard>.tmp` -> `fsync` -> `rename_at2` ->
-    /// `fsync_dir`), suitable for running in a low-share `BackgroundCompaction` `SchedGroup`.
+    /// `fsync_dir`) via `rcore_storage::CheckpointStore`.
     pub async fn write_checkpoint_atomic<'b>(
         &mut self,
         ctx: ShardCtx<'b>,
         buf: IoBuf<'b>,
         deadline: Option<Deadline>,
     ) -> (Result<(), Errno>, IoBuf<'b>) {
-        if self.state.applied_lsn() != self.last_lsn {
+        if self.state.applied_lsn() != self.log.last_lsn() {
             return (Ok(()), buf);
         }
-        let (res, out_buf) = write_checkpoint_atomic_for(
-            &self.state,
-            ctx,
-            &self.dir,
-            buf,
+        let mut tmp_name_buf = [0u8; 32];
+        let tmp_name = format_shard_filename("ckpt", self.shard_id, "tmp", &mut tmp_name_buf);
+        let mut dst_name_buf = [0u8; 32];
+        let dst_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut dst_name_buf);
+        let hdr = self.state.checkpoint_header(
             self.cluster_id,
             self.node_id,
             self.shard_id,
             self.current_term,
-            self.prev_checksum,
+            self.log.prev_hash(),
+        );
+        let (res, out_buf) = CheckpointStore::write_atomic_stream(
+            ctx,
+            &self.dir,
+            tmp_name,
+            dst_name,
+            &hdr,
+            buf,
             deadline,
+            |off, dst| self.state.fill_checkpoint_payload(off, dst),
         )
         .await;
-        if res.is_ok() {
-            self.stats.checkpoints_written += 1;
+        match res {
+            Ok(_) => {
+                self.stats.checkpoints_written += 1;
+                (Ok(()), out_buf)
+            }
+            Err(e) => (Err(e.to_errno()), out_buf),
         }
-        (res, out_buf)
     }
 
-    /// Gracefully closes both `wal_file` and `dir` on the completion ring.
+    /// Gracefully closes both `log` and `dir` on the completion ring.
     pub async fn close(self, ctx: ShardCtx<'_>) {
-        let _ = ctx.close_raw(self.wal_file.into_raw(), None).await;
+        self.log.close(ctx).await;
         let _ = ctx.close_raw(self.dir.into_raw(), None).await;
     }
 }
@@ -5223,29 +4698,26 @@ fn reconcile_quorum_view_change<'a>(
                                         Some(false)
                                     } else {
                                         let need = src_wal.state.checkpoint_byte_len();
+                                        let hdr = src_wal.state.checkpoint_header(
+                                            CLUSTER_ID,
+                                            n_u16,
+                                            s_id.as_u16(),
+                                            new_term,
+                                            best_chain_csum,
+                                        );
                                         buf.clear();
                                         buf.resize_zeroed(need).ok()?;
-                                        let slice = buf.as_mut_slice();
-                                        src_wal
-                                            .state
-                                            .stream_checkpoint_sectors(
-                                                CLUSTER_ID,
-                                                n_u16,
-                                                s_id.as_u16(),
-                                                new_term,
-                                                best_chain_csum,
-                                                |sec_i, sec_b| {
-                                                    let off = sec_i * WAL_SECTOR_BYTES;
-                                                    slice
-                                                        .get_mut(off..off + WAL_SECTOR_BYTES)
-                                                        .map_or(Err(Errno::ENOMEM), |dst| {
-                                                            dst.copy_from_slice(sec_b);
-                                                            Ok(())
-                                                        })
-                                                },
-                                            )
-                                            .ok()
-                                            .map(|_| true)
+                                        encode_checkpoint_with(
+                                            &hdr,
+                                            buf.as_mut_slice(),
+                                            |payload_dst| {
+                                                src_wal
+                                                    .state
+                                                    .fill_checkpoint_payload(0, payload_dst)
+                                            },
+                                        )
+                                        .ok()
+                                        .map(|_| true)
                                     }
                                 })
                         };
@@ -5267,7 +4739,6 @@ fn reconcile_quorum_view_change<'a>(
                                         new_term,
                                         best_chain_csum,
                                     );
-                                    dst_wal.next_offset = 0;
                                 }
                             }
                         } else {

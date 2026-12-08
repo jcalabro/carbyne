@@ -23,6 +23,7 @@ use super::fault::{FaultFilter, SwarmProfile};
 use super::flagship::run_flagship_seed;
 use super::net_swarm::run_m6_net_seed;
 use super::smp::SimSmp;
+use super::storage_swarm::run_m7_storage_seed;
 use super::swarm::{
     SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmProgress, SwarmProgressReporter,
     SwarmRunner, map_sim_memory,
@@ -40,10 +41,12 @@ pub enum SimCliMode {
 
 /// Zero-allocation parsed options for the deterministic simulator CLI (`rcore_sim`).
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SimCliOptions {
     pub mode: SimCliMode,
     pub flagship: bool,
     pub net_m6: bool,
+    pub storage_m7: bool,
     pub seed: Seed,
     pub seed_u64: u64,
     pub seed_count: u32,
@@ -62,6 +65,7 @@ impl Default for SimCliOptions {
             mode: SimCliMode::Run,
             flagship: false,
             net_m6: false,
+            storage_m7: false,
             seed: Seed::from_u64(0x51A0_2026_0000_0001),
             seed_u64: 0x51A0_2026_0000_0001,
             seed_count: 1,
@@ -99,6 +103,7 @@ const FLAG_FLAGSHIP: u16 = 12;
 const FLAG_CANARY_EVERY: u16 = 13;
 const FLAG_STATS_EVERY: u16 = 14;
 const FLAG_NET: u16 = 15;
+const FLAG_STORAGE: u16 = 16;
 
 /// Static [`FlagSpec`] table for `rcore_sim`, dogfooding `rcore::cli`.
 pub const SIM_CLI_SPECS: &[FlagSpec] = &[
@@ -175,6 +180,12 @@ pub const SIM_CLI_SPECS: &[FlagSpec] = &[
         None,
         "net",
         "Run M6 networking Swarm workload (IpPrefixTrie + DNS + PQ TLS 1.3 + HTTP/2 batch)",
+    ),
+    FlagSpec::switch(
+        FLAG_STORAGE,
+        None,
+        "storage",
+        "Run M7 crash-safe storage Swarm workload (RecordLog + CheckpointStore + compaction)",
     ),
     FlagSpec::switch(
         FLAG_EXPLORE,
@@ -285,6 +296,11 @@ impl SimCliOptions {
                 }
                 CliItem::Flag { id: FLAG_NET, .. } => {
                     opts.net_m6 = true;
+                }
+                CliItem::Flag {
+                    id: FLAG_STORAGE, ..
+                } => {
+                    opts.storage_m7 = true;
                 }
                 CliItem::Flag {
                     id: FLAG_CANARY_EVERY,
@@ -727,8 +743,12 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             let t0 = clock.now();
             let is_flagship = opts.flagship;
             let is_net_m6 = opts.net_m6;
+            let is_storage_m7 = opts.storage_m7;
             if is_net_m6 {
                 camp_cfg.arena_bytes = camp_cfg.arena_bytes.max(12 * 1024 * 1024);
+                camp_cfg.require_buggify_if_seen = false;
+            } else if is_storage_m7 {
+                camp_cfg.arena_bytes = camp_cfg.arena_bytes.clamp(1024 * 1024, 2 * 1024 * 1024);
                 camp_cfg.require_buggify_if_seen = false;
             }
             let emit_progress = |prog: &SwarmProgress| {
@@ -755,6 +775,8 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 |arena, s, prof, filt| {
                     if is_net_m6 {
                         run_m6_net_seed(arena, s, prof, filt)
+                    } else if is_storage_m7 {
+                        run_m7_storage_seed(arena, s, prof, filt)
                     } else if is_flagship {
                         run_flagship_seed(
                             arena,
@@ -785,6 +807,8 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 |arena, s, prof, filt| {
                     if is_net_m6 {
                         run_m6_net_seed(arena, s, prof, filt)
+                    } else if is_storage_m7 {
+                        run_m7_storage_seed(arena, s, prof, filt)
                     } else if is_flagship {
                         run_flagship_seed(
                             arena,
@@ -817,6 +841,8 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                         out.clear();
                         let wl = if is_net_m6 {
                             "m6-net"
+                        } else if is_storage_m7 {
+                            "m7-storage"
                         } else if is_flagship {
                             "flagship"
                         } else {
@@ -848,7 +874,15 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                         | SwarmFailure::AslrDeterminismLeak { seed, .. } => seed,
                         _ => opts.seed,
                     };
-                    let flag_arg = if is_flagship { " --flagship" } else { "" };
+                    let flag_arg = if is_storage_m7 {
+                        " --storage"
+                    } else if is_net_m6 {
+                        " --net"
+                    } else if is_flagship {
+                        " --flagship"
+                    } else {
+                        ""
+                    };
                     let _ = write!(
                         out,
                         "rcore_sim FAIL: {fail:?}\nreproduce: rcore_sim{flag_arg} --seed "

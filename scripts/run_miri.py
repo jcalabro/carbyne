@@ -44,6 +44,7 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "dns_suite",
     "tls_suite",
     "http_suite",
+    "storage_suite",
     "determinism_suite",
     "domain_suite",
     "io_suite",
@@ -55,6 +56,7 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "smp_suite",
     "process_signal_cli_suite",
     "e2e_flagship_suite",
+    "storage_dst_suite",
 )
 
 SB_FLAGS: Final[str] = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
@@ -187,6 +189,8 @@ PURE_SAFE_SPECS: Final[tuple[JobSpec, ...]] = (
     JobSpec("cli_suite", 4, 3),
     JobSpec("ops_suite", 2, 2),
     JobSpec("dns_suite", 2, 1),
+    JobSpec("storage_suite", 5, 3),
+    JobSpec("storage_dst_suite", 18, 8),
 )
 
 SB_ONLY_SPECS: Final[tuple[JobSpec, ...]] = (JobSpec("minimal_entry", 1, 1),)

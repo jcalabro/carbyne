@@ -28,6 +28,7 @@ check-features:
     cargo check -p rcore --no-default-features --features dns --target {{host_target}}
     cargo check -p rcore --no-default-features --features tls --target {{host_target}}
     cargo check -p rcore --no-default-features --features http --target {{host_target}}
+    cargo check -p rcore --no-default-features --features storage --target {{host_target}}
     cargo check -p rcore --no-default-features --features runtime --target {{host_target}}
 
 # Build debug and release artifacts across supported Linux architectures
