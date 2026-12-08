@@ -131,7 +131,7 @@ pub unsafe fn __carbyne_miri_start(
     use core::sync::atomic::{AtomicBool, Ordering};
 
     const MAX_MIRI_ARGS: usize = 32;
-    const RANDOM_BYTES: [u8; 16] = *b"carbyne-miri-seed!";
+    const RANDOM_BYTES: [u8; 16] = *b"carbyne-miriseed";
     const EXEC_NAME: &[u8] = b"/miri/carbyne_bin\0";
     const ENV0: &[u8] = b"CARBYNE_ENV=miri\0";
     const ENV1: &[u8] = b"TERM=dumb\0";

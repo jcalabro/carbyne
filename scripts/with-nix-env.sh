@@ -15,20 +15,28 @@ PROBE_BIN="$2"
 shift 2
 
 # Fast path when already inside the target Nix devShell (e.g. CI `nix develop .#<shell>`).
-if [[ "${UV_PYTHON:-}" == /nix/store/* ]]; then
+# The probe must come from the Nix store: a host binary of the same name (such as a
+# rustup shim) does not mean the shell is loaded.
+probe_in_nix_store() {
+    local probe_path
+    probe_path="$(command -v "$PROBE_BIN" 2>/dev/null)" || return 1
+    [[ "$probe_path" == /nix/store/* ]]
+}
+
+if [[ "${UV_PYTHON:-}" == /nix/store/* ]] && probe_in_nix_store; then
     if [[ "$SHELL_NAME" == "qemu" ]]; then
-        if [[ -n "${KERNEL_X86_6_1:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+        if [[ -n "${KERNEL_X86_6_1:-}" ]]; then
             exec "$@"
         fi
     elif [[ "$SHELL_NAME" == "crypto" ]]; then
-        if [[ -n "${CARBYNE_OPENSSL_INCLUDE_DIR:-}" ]] && [[ -n "${CARBYNE_ARM64_VALGRIND_DIR:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+        if [[ -n "${CARBYNE_OPENSSL_INCLUDE_DIR:-}" ]] && [[ -n "${CARBYNE_ARM64_VALGRIND_DIR:-}" ]]; then
             exec "$@"
         fi
     elif [[ "$SHELL_NAME" == "interop" ]]; then
-        if [[ -n "${CARBYNE_INTEROP_SHELL:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+        if [[ -n "${CARBYNE_INTEROP_SHELL:-}" ]]; then
             exec "$@"
         fi
-    elif command -v "$PROBE_BIN" >/dev/null 2>&1; then
+    else
         exec "$@"
     fi
 fi
@@ -66,13 +74,40 @@ refresh_cache() {
     printf '%s\n' "$INPUT_HASH" > "$HASH_FILE"
 }
 
-if [[ ! -f "$ENV_FILE" || ! -f "$HASH_FILE" || "$(cat "$HASH_FILE")" != "$INPUT_HASH" ]]; then
-    (
-        flock 9
-        if [[ ! -f "$ENV_FILE" || ! -f "$HASH_FILE" || "$(cat "$HASH_FILE")" != "$INPUT_HASH" ]]; then
-            refresh_cache
+cache_is_stale() {
+    [[ ! -f "$ENV_FILE" || ! -f "$HASH_FILE" || "$(cat "$HASH_FILE")" != "$INPUT_HASH" ]]
+}
+
+# `mkdir` is the lock because `flock` does not exist on macOS. A lock whose owner has
+# died is removed. The cache files are replaced atomically, so losing a race here only
+# costs a redundant refresh.
+LOCK_DIR="$CACHE_DIR/${SHELL_NAME}.lock.d"
+
+acquire_lock() {
+    local owner
+    until mkdir "$LOCK_DIR" 2>/dev/null; do
+        owner="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+        if [[ -n "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then
+            rm -rf "$LOCK_DIR"
+            continue
         fi
-    ) 9>"$CACHE_DIR/${SHELL_NAME}.lock"
+        sleep 0.2
+    done
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    trap 'rm -rf "$LOCK_DIR"' EXIT
+}
+
+release_lock() {
+    rm -rf "$LOCK_DIR"
+    trap - EXIT
+}
+
+if cache_is_stale; then
+    acquire_lock
+    if cache_is_stale; then
+        refresh_cache
+    fi
+    release_lock
 fi
 
 # Clear outer toolchain vars before loading the isolated Nix devShell environment.
