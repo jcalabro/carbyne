@@ -31,17 +31,23 @@ pub use openssl::{OpenSslCrypto, OpenSslSigner};
 #[cfg(feature = "rustcrypto")]
 pub use rustcrypto::{RustCryptoProvider, RustCryptoSigner};
 
-/// Helper for parsing SPKI DER into `(alg_oid, optional_param_oid_or_raw, key_bit_string_bytes)`
-/// using `carbyne_crypto::asn1::DerReader`.
+/// `(alg_oid, optional_param_oid_or_raw, key_bit_string_bytes)` borrowed from SPKI DER.
 #[cfg(any(
     feature = "aws-lc",
     feature = "boring",
     feature = "openssl",
     feature = "rustcrypto"
 ))]
-pub(crate) fn split_spki_der(
-    spki: &[u8],
-) -> Result<(&[u8], Option<&[u8]>, &[u8]), carbyne_crypto::ProviderError> {
+type SpkiParts<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8]);
+
+/// Helper for parsing SPKI DER into [`SpkiParts`] using `carbyne_crypto::asn1::DerReader`.
+#[cfg(any(
+    feature = "aws-lc",
+    feature = "boring",
+    feature = "openssl",
+    feature = "rustcrypto"
+))]
+pub(crate) fn split_spki_der(spki: &[u8]) -> Result<SpkiParts<'_>, carbyne_crypto::ProviderError> {
     use carbyne_crypto::ProviderError;
     use carbyne_crypto::asn1::DerReader;
 
