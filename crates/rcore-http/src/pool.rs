@@ -34,12 +34,16 @@ use crate::types::{HttpLimits, Method, StatusCode, Version};
 pub struct ConnPoolConfig {
     /// Maximum idle connections retained across all origins.
     pub max_idle_conns: u32,
-    /// Idle TTL after which cached keep-alive/H2 connections are evicted (explicit `Clock`).
+    /// Idle TTL after which cached keep-alive/H2 connections are evicted.
     pub idle_ttl: Duration,
     /// Connect + TLS handshake timeout when dialing a new origin connection.
     pub dial_timeout: Duration,
     /// HTTP/2 limits used for ALPN-negotiated `h2` connections.
     pub h2_limits: HttpLimits,
+    /// Whether to carve TLS 1.3 session/handshake/RX pools and session cache from the arena.
+    pub enable_tls: bool,
+    /// Whether to carve an HTTP/2 connection pool from the arena (requires `enable_tls`).
+    pub enable_h2: bool,
 }
 
 impl Default for ConnPoolConfig {
@@ -49,7 +53,97 @@ impl Default for ConnPoolConfig {
             idle_ttl: Duration::from_secs_saturating(30),
             dial_timeout: Duration::from_secs_saturating(5),
             h2_limits: HttpLimits::STANDARD,
+            enable_tls: true,
+            enable_h2: true,
         }
+    }
+}
+
+impl ConnPoolConfig {
+    /// Lightweight cleartext HTTP/1.1-only pool configuration that skips carving TLS and HTTP/2
+    /// pools from the arena.
+    #[must_use]
+    #[inline]
+    pub const fn cleartext_http1(max_idle_conns: u32) -> Self {
+        Self {
+            max_idle_conns,
+            idle_ttl: Duration::from_secs_saturating(30),
+            dial_timeout: Duration::from_secs_saturating(5),
+            h2_limits: HttpLimits::STANDARD,
+            enable_tls: false,
+            enable_h2: false,
+        }
+    }
+}
+
+/// Explicit I/O, DNS, TLS, and wall-clock capabilities passed to [`ConnPool`] requests.
+///
+/// Monotonic time is read from `ctx.now()`; `clock` provides wall-clock [`UnixTimestamp`] for
+/// TLS certificate validity and session ticket expiration.
+pub struct PoolIo<'rt, 'c, 'a, F: DnsSocketFactory + ?Sized, C: Clock + ?Sized> {
+    pub ctx: ShardCtx<'rt>,
+    pub io_pool: &'rt IoPool<'rt>,
+    pub socket_factory: &'c F,
+    pub clock: &'c C,
+    pub dns: Option<(&'c DnsResolver<'a>, &'c DnsIo<'rt, 'c, F>)>,
+    pub tls_cfg: Option<&'c TlsClientConfig<'c>>,
+}
+
+impl<F: DnsSocketFactory + ?Sized, C: Clock + ?Sized> Clone for PoolIo<'_, '_, '_, F, C> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F: DnsSocketFactory + ?Sized, C: Clock + ?Sized> Copy for PoolIo<'_, '_, '_, F, C> {}
+
+impl<F: DnsSocketFactory + ?Sized, C: Clock + ?Sized> core::fmt::Debug
+    for PoolIo<'_, '_, '_, F, C>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PoolIo")
+            .field("has_dns", &self.dns.is_some())
+            .field("has_tls", &self.tls_cfg.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'rt, 'c, 'a, F: DnsSocketFactory + ?Sized, C: Clock + ?Sized> PoolIo<'rt, 'c, 'a, F, C> {
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        ctx: ShardCtx<'rt>,
+        io_pool: &'rt IoPool<'rt>,
+        socket_factory: &'c F,
+        clock: &'c C,
+    ) -> Self {
+        Self {
+            ctx,
+            io_pool,
+            socket_factory,
+            clock,
+            dns: None,
+            tls_cfg: None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_dns(
+        mut self,
+        resolver: &'c DnsResolver<'a>,
+        dns_io: &'c DnsIo<'rt, 'c, F>,
+    ) -> Self {
+        self.dns = Some((resolver, dns_io));
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_tls(mut self, tls_cfg: &'c TlsClientConfig<'c>) -> Self {
+        self.tls_cfg = Some(tls_cfg);
+        self
     }
 }
 
@@ -180,13 +274,8 @@ impl<'a> Origin<'a> {
     }
 }
 
-/// Shard-local bounded HTTP/1.1, HTTPS, and HTTP/2 connection pool backed by an [`Arena`].
-pub struct ConnPool<'a> {
-    cfg: ConnPoolConfig,
-    slots: &'a mut [Option<PooledSlot<'a>>],
-    tls_pools: &'a TlsPools<'a>,
-    tls_session_cache: &'a RefCell<TlsSessionCache<'a>>,
-    h2_pool: &'a Pool<'a, H2Connection>,
+#[derive(Default)]
+struct ConnPoolCounters {
     hits: Counter,
     misses: Counter,
     evictions: Counter,
@@ -195,106 +284,113 @@ pub struct ConnPool<'a> {
     tls_resumptions: Counter,
 }
 
+/// Shard-local bounded HTTP/1.1, HTTPS, and HTTP/2 connection pool backed by an [`Arena`].
+///
+/// Request methods take `&self`, enabling multiple concurrent in-flight requests on a shard.
+pub struct ConnPool<'a> {
+    cfg: ConnPoolConfig,
+    slots: RefCell<&'a mut [Option<PooledSlot<'a>>]>,
+    tls_pools: Option<&'a TlsPools<'a>>,
+    tls_session_cache: Option<&'a RefCell<TlsSessionCache<'a>>>,
+    h2_pool: Option<&'a Pool<'a, H2Connection>>,
+    counters: RefCell<ConnPoolCounters>,
+}
+
 impl core::fmt::Debug for ConnPool<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ConnPool")
-            .field("capacity", &self.slots.len())
+            .field("capacity", &self.slots.borrow().len())
             .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> ConnPool<'a> {
-    /// Carves a bounded [`ConnPool`] (slots + `Pool<TlsConn>` + `TlsSessionCache` + `Pool<H2Connection>`) from `arena`.
+    /// Carves a bounded [`ConnPool`] from `arena`, skipping TLS and HTTP/2 pool carving when
+    /// disabled in [`ConnPoolConfig`].
     pub fn new_in(arena: &mut Arena<'a>, cfg: ConnPoolConfig) -> Result<Self, AllocError> {
         let cap = cfg.max_idle_conns.max(1);
         let slots = arena.alloc_with(cap as usize, |_| None)?;
-        // +1 headroom so a single in-flight request can dial even when all idle slots are occupied.
+        // +1 headroom so an in-flight request can dial even when all idle slots are occupied.
         let max_sess = cap.saturating_add(1);
-        let max_hs = cap.min(16).saturating_add(1);
-        let max_rx = cap.min(16).saturating_add(1);
-        let tls_pools_val = arena.carve_tls_pools(max_sess, max_hs, max_rx)?;
-        let sess_cache_val =
-            TlsSessionCache::new_in(arena, (cap as usize).saturating_mul(2).max(8))?;
-        let h2_pool_val = arena.carve_pool::<H2Connection>(max_sess)?;
-        let tls_pools: &'a TlsPools<'a> = arena.alloc_val(tls_pools_val)?;
-        let tls_session_cache: &'a RefCell<TlsSessionCache<'a>> =
-            arena.alloc_val(RefCell::new(sess_cache_val))?;
-        let h2_pool: &'a Pool<'a, H2Connection> = arena.alloc_val(h2_pool_val)?;
+        let (tls_pools, tls_session_cache) = if cfg.enable_tls {
+            let max_hs = cap.min(16).saturating_add(1);
+            let max_rx = cap.min(16).saturating_add(1);
+            let tls_pools_val = arena.carve_tls_pools(max_sess, max_hs, max_rx)?;
+            let sess_cache_val =
+                TlsSessionCache::new_in(arena, (cap as usize).saturating_mul(2).max(8))?;
+            let tp: &'a TlsPools<'a> = arena.alloc_val(tls_pools_val)?;
+            let sc: &'a RefCell<TlsSessionCache<'a>> =
+                arena.alloc_val(RefCell::new(sess_cache_val))?;
+            (Some(tp), Some(sc))
+        } else {
+            (None, None)
+        };
+        let h2_pool = if cfg.enable_tls && cfg.enable_h2 {
+            let h2_pool_val = arena.carve_pool::<H2Connection>(max_sess)?;
+            let hp: &'a Pool<'a, H2Connection> = arena.alloc_val(h2_pool_val)?;
+            Some(hp)
+        } else {
+            None
+        };
         Ok(Self {
             cfg,
-            slots,
+            slots: RefCell::new(slots),
             tls_pools,
             tls_session_cache,
             h2_pool,
-            hits: Counter::new(0),
-            misses: Counter::new(0),
-            evictions: Counter::new(0),
-            stale_drops: Counter::new(0),
-            tls_handshakes: Counter::new(0),
-            tls_resumptions: Counter::new(0),
+            counters: RefCell::new(ConnPoolCounters::default()),
         })
     }
 
     /// Returns a snapshot of pool hit/miss/eviction/TLS metrics.
     #[must_use]
     pub fn stats(&self) -> ConnPoolStats {
-        let idle_conns = self.slots.iter().filter(|s| s.is_some()).count();
+        let idle_conns = self.slots.borrow().iter().filter(|s| s.is_some()).count();
+        let c = self.counters.borrow();
         ConnPoolStats {
-            hits: self.hits.get(),
-            misses: self.misses.get(),
-            evictions: self.evictions.get(),
-            stale_drops: self.stale_drops.get(),
-            tls_handshakes: self.tls_handshakes.get(),
-            tls_resumptions: self.tls_resumptions.get(),
+            hits: c.hits.get(),
+            misses: c.misses.get(),
+            evictions: c.evictions.get(),
+            stale_drops: c.stale_drops.get(),
+            tls_handshakes: c.tls_handshakes.get(),
+            tls_resumptions: c.tls_resumptions.get(),
             idle_conns,
         }
     }
 
     /// Evicts any idle connection whose `last_used + idle_ttl <= now`.
     pub async fn evict_expired<'rt>(
-        &mut self,
+        &self,
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         now: Instant,
     ) {
         let ttl_ns = self.cfg.idle_ttl.as_nanos();
-        for slot_opt in self.slots.iter_mut() {
-            let expired = slot_opt
-                .as_ref()
-                .is_some_and(|s| now.as_nanos().saturating_sub(s.last_used.as_nanos()) >= ttl_ns);
-            if expired && let Some(slot) = slot_opt.take() {
-                self.evictions.inc();
-                let (tcp, tls) = slot.into_close_parts();
-                close_conn_parts(ctx, io_pool, tcp, tls).await;
-            }
+        while let Some(slot) = self.take_one_expired(now, ttl_ns) {
+            self.counters.borrow_mut().evictions.inc();
+            let (tcp, tls) = slot.into_close_parts();
+            close_conn_parts(ctx, io_pool, tcp, tls).await;
         }
     }
 
     /// Cleanly shuts down and closes every idle connection currently retained in the pool.
-    pub async fn close_all_idle<'rt>(&mut self, ctx: ShardCtx<'rt>, io_pool: &'rt IoPool<'rt>) {
-        for slot_opt in self.slots.iter_mut() {
-            if let Some(slot) = slot_opt.take() {
-                let (tcp, tls) = slot.into_close_parts();
-                close_conn_parts(ctx, io_pool, tcp, tls).await;
-            }
+    pub async fn close_all_idle<'rt>(&self, ctx: ShardCtx<'rt>, io_pool: &'rt IoPool<'rt>) {
+        while let Some(slot) = self.take_one_idle() {
+            let (tcp, tls) = slot.into_close_parts();
+            close_conn_parts(ctx, io_pool, tcp, tls).await;
         }
     }
 
     /// Sends an HTTP/HTTPS request using a pooled idle connection if available, otherwise dials
-    /// via `dns` (or IP literal) + `socket_factory` + PQ-first `rcore-tls` (with ALPN `h2`/`http/1.1`).
+    /// via `io.dns` (or IP literal) + `io.socket_factory` + PQ-first `rcore-tls` (with ALPN `h2`/`http/1.1`).
     ///
     /// Automatically drops and re-dials once if a reused idle connection was closed/RST by the peer
     /// on an idempotent HTTP method (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`).
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub async fn send<'rt, F, C>(
-        &mut self,
-        ctx: ShardCtx<'rt>,
-        io_pool: &'rt IoPool<'rt>,
-        socket_factory: &F,
-        mut dns: Option<(&mut DnsResolver<'_>, &DnsIo<'rt, '_, C, F>)>,
-        tls_cfg: Option<&TlsClientConfig<'_>>,
-        clock: &C,
+    #[allow(clippy::too_many_lines)]
+    pub async fn send<F, C>(
+        &self,
+        io: &PoolIo<'_, '_, '_, F, C>,
         rng: &mut Rng,
         origin: Origin<'_>,
         req: &ClientRequest<'_>,
@@ -304,8 +400,8 @@ impl<'a> ConnPool<'a> {
         F: DnsSocketFactory + ?Sized,
         C: Clock + ?Sized,
     {
-        let now_mono = clock.now();
-        self.evict_expired(ctx, io_pool, now_mono).await;
+        let now_mono = io.ctx.now();
+        self.evict_expired(io.ctx, io.io_pool, now_mono).await;
         validate_origin_host(origin)?;
 
         let mut try_reuse = true;
@@ -313,36 +409,26 @@ impl<'a> ConnPool<'a> {
             let (mut slot, is_fresh) = if try_reuse
                 && let Some(s) = self.take_matching(origin.tls, origin.host, origin.port)
             {
-                self.hits.inc();
+                self.counters.borrow_mut().hits.inc();
                 (s, false)
             } else {
                 if try_reuse {
-                    self.misses.inc();
+                    self.counters.borrow_mut().misses.inc();
                 }
-                let s = self
-                    .resolve_and_dial(
-                        ctx,
-                        io_pool,
-                        socket_factory,
-                        dns.as_mut(),
-                        tls_cfg,
-                        clock,
-                        rng,
-                        origin,
-                    )
-                    .await?;
+                let s = self.resolve_and_dial(io, rng, origin).await?;
                 (s, true)
             };
 
             let saved_body_len = resp_body_out.len();
-            let ticket_store: &dyn SessionTicketStore = tls_cfg
-                .and_then(|c| c.session_cache)
-                .unwrap_or(self.tls_session_cache);
+            let tls_exec = self.tls_pools.zip(self.tls_session_cache).map(|(tp, sc)| {
+                let store: &dyn SessionTicketStore =
+                    io.tls_cfg.and_then(|c| c.session_cache).unwrap_or(sc);
+                (&tp.rx_scratch, store, io.clock.unix_now())
+            });
             match execute_on_slot(
-                ctx,
-                io_pool,
-                &self.tls_pools.rx_scratch,
-                (ticket_store, clock.unix_now()),
+                io.ctx,
+                io.io_pool,
+                tls_exec,
                 &mut slot,
                 is_fresh,
                 origin,
@@ -353,20 +439,20 @@ impl<'a> ConnPool<'a> {
             {
                 Ok(resp) => {
                     let to_close = if resp.keep_alive {
-                        slot.last_used = clock.now();
+                        slot.last_used = io.ctx.now();
                         self.put_slot_sync(slot)
                     } else {
                         Some(slot)
                     };
                     if let Some(victim) = to_close {
                         let (tcp, tls) = victim.into_close_parts();
-                        close_conn_parts(ctx, io_pool, tcp, tls).await;
+                        close_conn_parts(io.ctx, io.io_pool, tcp, tls).await;
                     }
                     return Ok(resp);
                 }
                 Err(err) => {
                     let (tcp, tls) = slot.into_close_parts();
-                    close_conn_parts(ctx, io_pool, tcp, tls).await;
+                    close_conn_parts(io.ctx, io.io_pool, tcp, tls).await;
                     let is_stale = matches!(
                         err,
                         ClientError::UnexpectedEof
@@ -377,7 +463,7 @@ impl<'a> ConnPool<'a> {
                         && is_idempotent(req.method)
                         && resp_body_out.len() == saved_body_len
                     {
-                        self.stale_drops.inc();
+                        self.counters.borrow_mut().stale_drops.inc();
                         try_reuse = false;
                         continue;
                     }
@@ -391,14 +477,9 @@ impl<'a> ConnPool<'a> {
     /// parallel HTTP/2 streams on a single pooled PQ-first TLS 1.3 connection when ALPN `h2`
     /// is negotiated (falling back sequentially over the pooled connection for HTTP/1.1).
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub async fn send_h2_batch<'rt, F, C>(
-        &mut self,
-        ctx: ShardCtx<'rt>,
-        io_pool: &'rt IoPool<'rt>,
-        socket_factory: &F,
-        mut dns: Option<(&mut DnsResolver<'_>, &DnsIo<'rt, '_, C, F>)>,
-        tls_cfg: Option<&TlsClientConfig<'_>>,
-        clock: &C,
+    pub async fn send_h2_batch<F, C>(
+        &self,
+        io: &PoolIo<'_, '_, '_, F, C>,
         rng: &mut Rng,
         origin: Origin<'_>,
         reqs: &[ClientRequest<'_>],
@@ -412,7 +493,7 @@ impl<'a> ConnPool<'a> {
         if reqs.is_empty() {
             return Ok(0);
         }
-        self.evict_expired(ctx, io_pool, clock.now()).await;
+        self.evict_expired(io.ctx, io.io_pool, io.ctx.now()).await;
         validate_origin_host(origin)?;
 
         let mut slot_opt: Option<PooledSlot<'a>> = None;
@@ -425,24 +506,12 @@ impl<'a> ConnPool<'a> {
                 if next_idx == 0
                     && let Some(s) = self.take_matching(origin.tls, origin.host, origin.port)
                 {
-                    self.hits.inc();
+                    self.counters.borrow_mut().hits.inc();
                     slot_opt = Some(s);
                     is_fresh = false;
                 } else {
-                    self.misses.inc();
-                    match self
-                        .resolve_and_dial(
-                            ctx,
-                            io_pool,
-                            socket_factory,
-                            dns.as_mut(),
-                            tls_cfg,
-                            clock,
-                            rng,
-                            origin,
-                        )
-                        .await
-                    {
+                    self.counters.borrow_mut().misses.inc();
+                    match self.resolve_and_dial(io, rng, origin).await {
                         Ok(s) => {
                             slot_opt = Some(s);
                             is_fresh = true;
@@ -468,15 +537,19 @@ impl<'a> ConnPool<'a> {
                     batch_err = Some(ClientError::UnexpectedEof);
                     break;
                 };
-                let (Some(tls_lease), Some(h2)) = (slot_ref.tls.as_mut(), slot_ref.h2.as_mut())
-                else {
+                let (Some(tls_lease), Some(h2), Some(tls_pools), Some(sess_cache)) = (
+                    slot_ref.tls.as_mut(),
+                    slot_ref.h2.as_mut(),
+                    self.tls_pools,
+                    self.tls_session_cache,
+                ) else {
                     batch_err = Some(ClientError::UnexpectedEof);
                     break;
                 };
                 let mut tls_stream = match TlsStream::from_established_pooled(
                     tcp_tmp,
                     tls_lease,
-                    &self.tls_pools.rx_scratch,
+                    &tls_pools.rx_scratch,
                 ) {
                     Ok(ts) => ts,
                     Err(e) => {
@@ -484,14 +557,15 @@ impl<'a> ConnPool<'a> {
                         break;
                     }
                 };
-                let ticket_store: &dyn SessionTicketStore = tls_cfg
+                let ticket_store: &dyn SessionTicketStore = io
+                    .tls_cfg
                     .and_then(|c| c.session_cache)
-                    .unwrap_or(self.tls_session_cache);
-                tls_stream.set_ticket_sink(ticket_store, clock.unix_now(), origin.port);
+                    .unwrap_or(sess_cache);
+                tls_stream.set_ticket_sink(ticket_store, io.clock.unix_now(), origin.port);
                 let r = https2_request_batch_inner(
-                    ctx,
+                    io.ctx,
                     &mut tls_stream,
-                    io_pool,
+                    io.io_pool,
                     h2,
                     is_fresh,
                     Some(origin),
@@ -517,20 +591,13 @@ impl<'a> ConnPool<'a> {
                 batch_err = Some(ClientError::Capacity);
                 break;
             };
-            let ticket_store: &dyn SessionTicketStore = tls_cfg
-                .and_then(|c| c.session_cache)
-                .unwrap_or(self.tls_session_cache);
+            let tls_exec = self.tls_pools.zip(self.tls_session_cache).map(|(tp, sc)| {
+                let store: &dyn SessionTicketStore =
+                    io.tls_cfg.and_then(|c| c.session_cache).unwrap_or(sc);
+                (&tp.rx_scratch, store, io.clock.unix_now())
+            });
             match execute_inner_on_slot(
-                ctx,
-                io_pool,
-                &self.tls_pools.rx_scratch,
-                (ticket_store, clock.unix_now()),
-                slot_ref,
-                is_fresh,
-                origin,
-                req,
-                None,
-                body,
+                io.ctx, io.io_pool, tls_exec, slot_ref, is_fresh, origin, req, None, body,
             )
             .await
             {
@@ -542,7 +609,7 @@ impl<'a> ConnPool<'a> {
                     next_idx += 1;
                     if !keep_alive && let Some(closed) = slot_opt.take() {
                         let (tcp, tls) = closed.into_close_parts();
-                        close_conn_parts(ctx, io_pool, tcp, tls).await;
+                        close_conn_parts(io.ctx, io.io_pool, tcp, tls).await;
                     }
                 }
                 Err(e) => {
@@ -555,30 +622,24 @@ impl<'a> ConnPool<'a> {
         if let Some(err) = batch_err {
             if let Some(s) = slot_opt {
                 let (tcp, tls) = s.into_close_parts();
-                close_conn_parts(ctx, io_pool, tcp, tls).await;
+                close_conn_parts(io.ctx, io.io_pool, tcp, tls).await;
             }
             Err(err)
         } else {
             if let Some(mut s) = slot_opt {
-                s.last_used = clock.now();
+                s.last_used = io.ctx.now();
                 if let Some(victim) = self.put_slot_sync(s) {
                     let (tcp, tls) = victim.into_close_parts();
-                    close_conn_parts(ctx, io_pool, tcp, tls).await;
+                    close_conn_parts(io.ctx, io.io_pool, tcp, tls).await;
                 }
             }
             Ok(next_idx)
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn resolve_and_dial<'rt, F, C>(
-        &mut self,
-        ctx: ShardCtx<'rt>,
-        io_pool: &'rt IoPool<'rt>,
-        socket_factory: &F,
-        dns: Option<&mut (&mut DnsResolver<'_>, &DnsIo<'rt, '_, C, F>)>,
-        tls_cfg: Option<&TlsClientConfig<'_>>,
-        clock: &C,
+    async fn resolve_and_dial<F, C>(
+        &self,
+        io: &PoolIo<'_, '_, '_, F, C>,
         rng: &mut Rng,
         origin: Origin<'_>,
     ) -> Result<PooledSlot<'a>, ClientError>
@@ -591,26 +652,14 @@ impl<'a> ConnPool<'a> {
         if let Ok(lit) = IpAddr::parse_str(unbracketed) {
             let _ = ips.try_push(lit);
         } else {
-            let Some((resolver, dns_io)) = dns else {
+            let Some((resolver, dns_io)) = io.dns else {
                 return Err(ClientError::Io(Errno::EINVAL));
             };
             resolve_all_ips(resolver, dns_io, rng, unbracketed, &mut ips).await?;
         }
         let mut last_err = ClientError::Io(Errno::EHOSTUNREACH);
         for &ip in ips.as_slice() {
-            match self
-                .dial_ip(
-                    ctx,
-                    io_pool,
-                    socket_factory,
-                    tls_cfg,
-                    clock,
-                    rng,
-                    origin,
-                    ip,
-                )
-                .await
-            {
+            match self.dial_ip(io, rng, origin, ip).await {
                 Ok(slot) => return Ok(slot),
                 Err(e) => last_err = e,
             }
@@ -618,14 +667,9 @@ impl<'a> ConnPool<'a> {
         Err(last_err)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn dial_ip<'rt, F, C>(
-        &mut self,
-        ctx: ShardCtx<'rt>,
-        io_pool: &'rt IoPool<'rt>,
-        socket_factory: &F,
-        tls_cfg: Option<&TlsClientConfig<'_>>,
-        clock: &C,
+    async fn dial_ip<F, C>(
+        &self,
+        io: &PoolIo<'_, '_, '_, F, C>,
         rng: &mut Rng,
         origin: Origin<'_>,
         ip: IpAddr,
@@ -635,33 +679,47 @@ impl<'a> ConnPool<'a> {
         C: Clock + ?Sized,
     {
         let dst_addr = SocketAddr::new(ip, origin.port);
-        let tcp = socket_factory
+        let tcp = io
+            .socket_factory
             .open_tcp(dst_addr.version())
             .map_err(ClientError::Io)?;
-        let dial_dl = Deadline::after(ctx.now(), self.cfg.dial_timeout);
-        if let Err(err) = ctx.connect(&tcp, dst_addr, dial_dl).await {
-            let _ = ctx.close_raw(tcp.into_raw(), None).await;
+        let dial_dl = Deadline::after(io.ctx.now(), self.cfg.dial_timeout);
+        if let Err(err) = io.ctx.connect(&tcp, dst_addr, dial_dl).await {
+            let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
             return Err(ClientError::Io(err));
         }
 
         if origin.tls {
-            let base_cfg = tls_cfg.ok_or(ClientError::Tls(TlsError::Internal))?;
-            let server_name =
-                ServerName::parse(origin.host).map_err(|e| ClientError::Tls(TlsError::X509(e)))?;
-            let Some(mut tls_lease) = self.tls_pools.acquire_session() else {
-                let _ = ctx.close_raw(tcp.into_raw(), None).await;
+            let (Some(tls_pools), Some(tls_session_cache)) =
+                (self.tls_pools, self.tls_session_cache)
+            else {
+                let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
+                return Err(ClientError::Tls(TlsError::Internal));
+            };
+            let Some(base_cfg) = io.tls_cfg else {
+                let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
+                return Err(ClientError::Tls(TlsError::Internal));
+            };
+            let server_name = match ServerName::parse(origin.host) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
+                    return Err(ClientError::Tls(TlsError::X509(e)));
+                }
+            };
+            let Some(mut tls_lease) = tls_pools.acquire_session() else {
+                let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
                 return Err(ClientError::PoolExhausted);
             };
-            self.tls_handshakes.inc();
-            let now_unix = clock.unix_now();
-            let dial_cfg = build_pool_dial_tls_cfg(base_cfg, self.tls_session_cache, origin.port);
+            self.counters.borrow_mut().tls_handshakes.inc();
+            let now_unix = io.clock.unix_now();
+            let dial_cfg = build_pool_dial_tls_cfg(base_cfg, tls_session_cache, origin.port);
             let mut tls_stream = TlsStream::connect_pooled(
-                ctx,
-                io_pool,
+                io.ctx,
+                io.io_pool,
                 tcp,
                 &mut tls_lease,
-                &self.tls_pools.handshakes,
-                &self.tls_pools.rx_scratch,
+                tls_pools,
                 &dial_cfg,
                 &server_name,
                 now_unix,
@@ -670,16 +728,19 @@ impl<'a> ConnPool<'a> {
             )
             .await?;
             if is_tls_resumed(&tls_stream) {
-                self.tls_resumptions.inc();
+                self.counters.borrow_mut().tls_resumptions.inc();
             }
             let alpn_h2 = is_tls_alpn_h2(&tls_stream);
             let h2 = if alpn_h2 {
-                let Some(h2_lease) = acquire_client_h2(self.h2_pool, self.cfg.h2_limits) else {
-                    let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(250));
-                    let _ = tls_stream.shutdown(ctx, io_pool, dl).await;
+                let Some(h2_lease) = self
+                    .h2_pool
+                    .and_then(|hp| acquire_client_h2(hp, self.cfg.h2_limits))
+                else {
+                    let dl = Deadline::after(io.ctx.now(), Duration::from_millis_saturating(250));
+                    let _ = tls_stream.shutdown(io.ctx, io.io_pool, dl).await;
                     let (tcp_back, _) = tls_stream.into_inner();
-                    let _ = ctx.shutdown(&tcp_back, ShutdownHow::Write, None).await;
-                    let _ = ctx.close_raw(tcp_back.into_raw(), None).await;
+                    let _ = io.ctx.shutdown(&tcp_back, ShutdownHow::Write, None).await;
+                    let _ = io.ctx.close_raw(tcp_back.into_raw(), None).await;
                     return Err(ClientError::PoolExhausted);
                 };
                 Some(h2_lease)
@@ -687,20 +748,35 @@ impl<'a> ConnPool<'a> {
                 None
             };
             let (tcp_back, _) = tls_stream.into_inner();
-            Ok(build_pooled_slot(
-                origin,
-                tcp_back,
-                Some(tls_lease),
-                h2,
-                clock.now(),
-            )?)
+            build_pooled_slot(origin, tcp_back, Some(tls_lease), h2, io.ctx.now())
         } else {
-            Ok(build_pooled_slot(origin, tcp, None, None, clock.now())?)
+            build_pooled_slot(origin, tcp, None, None, io.ctx.now())
         }
     }
 
-    fn take_matching(&mut self, is_tls: bool, host: &str, port: u16) -> Option<PooledSlot<'a>> {
-        for slot_opt in self.slots.iter_mut() {
+    fn take_one_expired(&self, now: Instant, ttl_ns: u64) -> Option<PooledSlot<'a>> {
+        for slot_opt in self.slots.borrow_mut().iter_mut() {
+            let expired = slot_opt
+                .as_ref()
+                .is_some_and(|s| now.as_nanos().saturating_sub(s.last_used.as_nanos()) >= ttl_ns);
+            if expired {
+                return slot_opt.take();
+            }
+        }
+        None
+    }
+
+    fn take_one_idle(&self) -> Option<PooledSlot<'a>> {
+        for slot_opt in self.slots.borrow_mut().iter_mut() {
+            if slot_opt.is_some() {
+                return slot_opt.take();
+            }
+        }
+        None
+    }
+
+    fn take_matching(&self, is_tls: bool, host: &str, port: u16) -> Option<PooledSlot<'a>> {
+        for slot_opt in self.slots.borrow_mut().iter_mut() {
             if slot_opt.as_ref().is_some_and(|s| {
                 s.key.is_tls == is_tls
                     && s.key.port == port
@@ -713,8 +789,9 @@ impl<'a> ConnPool<'a> {
     }
 
     /// Inserts `slot` into the pool, returning an LRU-evicted victim to close (if full).
-    fn put_slot_sync(&mut self, slot: PooledSlot<'a>) -> Option<PooledSlot<'a>> {
-        for s in self.slots.iter_mut() {
+    fn put_slot_sync(&self, slot: PooledSlot<'a>) -> Option<PooledSlot<'a>> {
+        let mut slots = self.slots.borrow_mut();
+        for s in slots.iter_mut() {
             if s.is_none() {
                 *s = Some(slot);
                 return None;
@@ -722,7 +799,7 @@ impl<'a> ConnPool<'a> {
         }
         let mut oldest_idx = 0usize;
         let mut oldest_ts = u64::MAX;
-        for (i, s) in self.slots.iter().enumerate() {
+        for (i, s) in slots.iter().enumerate() {
             if let Some(entry) = s
                 && entry.last_used.as_nanos() < oldest_ts
             {
@@ -730,9 +807,9 @@ impl<'a> ConnPool<'a> {
                 oldest_idx = i;
             }
         }
-        if let Some(victim_opt) = self.slots.get_mut(oldest_idx) {
+        if let Some(victim_opt) = slots.get_mut(oldest_idx) {
             if let Some(victim) = victim_opt.replace(slot) {
-                self.evictions.inc();
+                self.counters.borrow_mut().evictions.inc();
                 return Some(victim);
             }
             None
@@ -835,9 +912,9 @@ pub(crate) fn format_origin_host(origin: Origin<'_>) -> Result<InlineStr<264>, C
     Ok(out)
 }
 
-async fn resolve_all_ips<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized>(
-    resolver: &mut DnsResolver<'_>,
-    dns_io: &DnsIo<'_, '_, C, F>,
+async fn resolve_all_ips<F: DnsSocketFactory + ?Sized>(
+    resolver: &DnsResolver<'_>,
+    dns_io: &DnsIo<'_, '_, F>,
     rng: &mut Rng,
     host: &str,
     out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
@@ -872,8 +949,11 @@ async fn resolve_all_ips<C: Clock + ?Sized, F: DnsSocketFactory + ?Sized>(
 async fn execute_on_slot<'rt, 'p>(
     ctx: ShardCtx<'rt>,
     io_pool: &'rt IoPool<'rt>,
-    rx_pool: &'p Pool<'p, TlsRxScratch>,
-    ticket_sink: (&'p dyn SessionTicketStore, UnixTimestamp),
+    tls_exec: Option<(
+        &'p Pool<'p, TlsRxScratch>,
+        &'p dyn SessionTicketStore,
+        UnixTimestamp,
+    )>,
     slot: &mut PooledSlot<'_>,
     is_fresh: bool,
     origin: Origin<'_>,
@@ -890,8 +970,7 @@ async fn execute_on_slot<'rt, 'p>(
     let (version, status, body_len, keep_alive) = execute_inner_on_slot(
         ctx,
         io_pool,
-        rx_pool,
-        ticket_sink,
+        tls_exec,
         slot,
         is_fresh,
         origin,
@@ -911,8 +990,11 @@ async fn execute_on_slot<'rt, 'p>(
 async fn execute_inner_on_slot<'rt, 'p>(
     ctx: ShardCtx<'rt>,
     io_pool: &'rt IoPool<'rt>,
-    rx_pool: &'p Pool<'p, TlsRxScratch>,
-    ticket_sink: (&'p dyn SessionTicketStore, UnixTimestamp),
+    tls_exec: Option<(
+        &'p Pool<'p, TlsRxScratch>,
+        &'p dyn SessionTicketStore,
+        UnixTimestamp,
+    )>,
     slot: &mut PooledSlot<'_>,
     is_fresh: bool,
     origin: Origin<'_>,
@@ -921,9 +1003,11 @@ async fn execute_inner_on_slot<'rt, 'p>(
     resp_body_out: &mut ByteBuf<'_>,
 ) -> Result<(Version, StatusCode, usize, bool), ClientError> {
     if let Some(tls_lease) = slot.tls.as_mut() {
+        let (rx_pool, ticket_store, now_unix) =
+            tls_exec.ok_or(ClientError::Tls(TlsError::Internal))?;
         let tcp_tmp = slot.tcp.take().ok_or(ClientError::UnexpectedEof)?;
         let mut tls_stream = TlsStream::from_established_pooled(tcp_tmp, tls_lease, rx_pool)?;
-        tls_stream.set_ticket_sink(ticket_sink.0, ticket_sink.1, origin.port);
+        tls_stream.set_ticket_sink(ticket_store, now_unix, origin.port);
         let mut tr = TransportRef::Tls(&mut tls_stream);
         let res = if let Some(h2) = slot.h2.as_mut() {
             h2_request_transport_inner(

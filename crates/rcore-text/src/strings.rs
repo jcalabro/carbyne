@@ -78,10 +78,10 @@ pub fn truncate_char_boundary(s: &str, max_bytes: usize) -> &str {
 ///
 /// Rolls back `out` on [`CapError`] so partial output is never left behind.
 pub fn replace_into(
-    out: &mut ByteBuf<'_>,
     src: &str,
     from: &str,
     to: &str,
+    out: &mut ByteBuf<'_>,
 ) -> Result<usize, CapError> {
     let saved = out.len();
     if from.is_empty() {
@@ -116,7 +116,7 @@ pub fn replace_into(
 }
 
 /// Joins `parts` with `sep` into `out`, rolling back `out` on [`CapError`].
-pub fn join_into(out: &mut ByteBuf<'_>, parts: &[&str], sep: &str) -> Result<(), CapError> {
+pub fn join_into(parts: &[&str], sep: &str, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     let saved = out.len();
     for (idx, part) in parts.iter().enumerate() {
         if idx > 0 && out.put_slice(sep.as_bytes()).is_err() {
@@ -132,7 +132,7 @@ pub fn join_into(out: &mut ByteBuf<'_>, parts: &[&str], sep: &str) -> Result<(),
 }
 
 /// Repeats `s` `count` times into `out`, rolling back `out` on [`CapError`].
-pub fn repeat_into(out: &mut ByteBuf<'_>, s: &str, count: usize) -> Result<(), CapError> {
+pub fn repeat_into(s: &str, count: usize, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     let total = s.len().checked_mul(count).ok_or(CapError)?;
     if total > out.remaining() {
         return Err(CapError);

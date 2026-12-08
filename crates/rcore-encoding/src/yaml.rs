@@ -1789,7 +1789,7 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
                     let _ = self.out.put_slice(b"-.inf")?;
                 } else {
                     let start = self.out.len();
-                    format_f64(self.out, f)?;
+                    format_f64(f, self.out)?;
                     let written = self.out.as_bytes().get(start..).unwrap_or(&[]);
                     if !written.iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
                         let _ = self.out.put_slice(b".0")?;

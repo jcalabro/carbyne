@@ -1301,7 +1301,7 @@ impl<'a, 'b> JsonWriter<'a, 'b> {
             return Err(JsonError::at(JsonErrorKind::NonFiniteFloat, 0));
         }
         self.write_value(|out| {
-            format_f64(out, v)?;
+            format_f64(v, out)?;
             Ok(())
         })
     }

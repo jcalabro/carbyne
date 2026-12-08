@@ -1559,7 +1559,7 @@ impl<'a, 'b> TomlWriter<'a, 'b> {
             let _ = self.out.put_slice(b"-inf")?;
         } else {
             let start = self.out.len();
-            format_f64(self.out, v)?;
+            format_f64(v, self.out)?;
             let written = self.out.as_bytes().get(start..).unwrap_or(&[]);
             if !written.iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
                 let _ = self.out.put_slice(b".0")?;

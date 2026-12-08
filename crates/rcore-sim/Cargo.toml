@@ -22,13 +22,24 @@ path = "src/bin/rcore_sim.rs"
 test = false
 bench = false
 
+[features]
+default = ["workloads"]
+workloads = [
+    "dep:rcore-crypto",
+    "dep:rcore-dns",
+    "dep:rcore-tls",
+    "dep:rcore-http",
+    "dep:rcore-storage",
+    "dep:rcore-text",
+]
+
 [dependencies]
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
 rcore-collections = { workspace = true }
 rcore-bytes = { workspace = true }
 rcore-hash = { workspace = true }
-rcore-text = { workspace = true }
+rcore-text = { workspace = true, optional = true }
 rcore-time = { workspace = true }
 rcore-rand = { workspace = true }
 rcore-net = { workspace = true }
@@ -36,11 +47,11 @@ rcore-path = { workspace = true }
 rcore-cli = { workspace = true }
 rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }
-rcore-crypto = { workspace = true }
-rcore-dns = { workspace = true }
-rcore-tls = { workspace = true }
-rcore-http = { workspace = true }
-rcore-storage = { workspace = true }
+rcore-crypto = { workspace = true, optional = true }
+rcore-dns = { workspace = true, optional = true }
+rcore-tls = { workspace = true, optional = true }
+rcore-http = { workspace = true, optional = true, default-features = false }
+rcore-storage = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcore-math = { workspace = true }

@@ -88,7 +88,7 @@ rcore-io = { workspace = true, optional = true }
 rcore-runtime = { workspace = true, optional = true }
 rcore-dns = { workspace = true, optional = true }
 rcore-tls = { workspace = true, optional = true }
-rcore-http = { workspace = true, optional = true }
+rcore-http = { workspace = true, optional = true, default-features = false }
 rcore-storage = { workspace = true, optional = true }
 rcore-sim = { workspace = true, optional = true }
 

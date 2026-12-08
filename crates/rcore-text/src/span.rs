@@ -110,13 +110,13 @@ pub fn resolve_line_col(source: &str, byte_offset: usize) -> LineCol {
 ///     |          ^
 /// ```
 pub fn format_diagnostic(
-    out: &mut ByteBuf<'_>,
     source: &str,
     span: SourceSpan,
     message: &str,
+    out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
     let saved = out.len();
-    let res = format_diagnostic_inner(out, source, span, message);
+    let res = format_diagnostic_inner(source, span, message, out);
     if res.is_err() {
         out.truncate(saved);
     }
@@ -124,10 +124,10 @@ pub fn format_diagnostic(
 }
 
 fn format_diagnostic_inner(
-    out: &mut ByteBuf<'_>,
     source: &str,
     span: SourceSpan,
     message: &str,
+    out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
     let start = floor_char_boundary(source, span.start().min(source.len()));
     let lc = resolve_line_col(source, start);

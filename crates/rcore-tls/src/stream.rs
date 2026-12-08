@@ -18,6 +18,7 @@ use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::{Deadline, UnixTimestamp};
 
+use crate::TlsPools;
 use crate::handshake::{
     ClientConfig, ConnectedRecord, HandshakeInfo, RX_WIRE_CAP, ServerConfig, TlsConn, TlsError,
     TlsHandshakeScratch, TlsRxScratch,
@@ -228,24 +229,23 @@ pub struct TlsStream<'t> {
 }
 
 impl<'t> TlsStream<'t> {
-    /// Drives a full PQ-first TLS 1.3 client handshake leasing transient scratch from `hs_pool`
+    /// Drives a full PQ-first TLS 1.3 client handshake leasing transient scratch from `pools`
     /// and releasing + zeroizing it immediately upon handshake completion.
     #[allow(clippy::too_many_arguments)]
-    pub async fn connect_pooled<'rt, 'hs>(
+    pub async fn connect_pooled<'rt>(
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         conn: TcpConn,
         tls: &'t mut TlsConn,
-        hs_pool: &'hs Pool<'hs, TlsHandshakeScratch>,
-        rx_pool: &'t Pool<'t, TlsRxScratch>,
+        pools: &'t TlsPools<'t>,
         cfg: &ClientConfig<'t>,
         server_name: &ServerName,
         now: UnixTimestamp,
         rng: &mut Rng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
-        let mut stream = init_client_pooled(conn, tls, rx_pool, cfg, now);
-        let fail_err = match acquire_hs_lease(hs_pool) {
+        let mut stream = init_client_pooled(conn, tls, &pools.rx_scratch, cfg, now);
+        let fail_err = match acquire_hs_lease(&pools.handshakes) {
             Err(e) => e,
             Ok(mut hs) => {
                 if let Err(e) = stream
@@ -298,16 +298,15 @@ impl<'t> TlsStream<'t> {
         Err(fail_err)
     }
 
-    /// Drives a full PQ-first TLS 1.3 server handshake leasing transient scratch from `hs_pool`
+    /// Drives a full PQ-first TLS 1.3 server handshake leasing transient scratch from `pools`
     /// and releasing + zeroizing it immediately upon handshake completion.
     #[allow(clippy::too_many_arguments)]
-    pub async fn accept_pooled<'rt, 'hs>(
+    pub async fn accept_pooled<'rt>(
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         conn: TcpConn,
         tls: &'t mut TlsConn,
-        hs_pool: &'hs Pool<'hs, TlsHandshakeScratch>,
-        rx_pool: &'t Pool<'t, TlsRxScratch>,
+        pools: &'t TlsPools<'t>,
         cfg: &ServerConfig<'_>,
         now: UnixTimestamp,
         rng: &mut Rng,
@@ -317,12 +316,12 @@ impl<'t> TlsStream<'t> {
             conn,
             tls,
             rx: RxBacking::Pooled {
-                pool: rx_pool,
+                pool: &pools.rx_scratch,
                 lease: None,
             },
             ticket_sink: None,
         };
-        let fail_err = match acquire_hs_lease(hs_pool) {
+        let fail_err = match acquire_hs_lease(&pools.handshakes) {
             Err(e) => e,
             Ok(mut hs) => {
                 stream.tls.reset_server(&mut hs, cfg);

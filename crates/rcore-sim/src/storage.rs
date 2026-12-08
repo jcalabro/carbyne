@@ -8,7 +8,9 @@ use rcore_sys::Errno;
 
 use super::fault::{FaultController, FaultKind, fnv_mix_bytes, fnv_mix_u64};
 
-pub use rcore_storage::SECTOR_BYTES;
+pub const SECTOR_BYTES: usize = 512;
+#[cfg(feature = "workloads")]
+const _: () = assert!(SECTOR_BYTES == rcore_storage::SECTOR_BYTES);
 pub const MAX_SECTORS_PER_FILE: usize = 256; // 128 KiB per virtual file (configurable pool total)
 pub const MAX_DENTRIES_PER_DIR: usize = 32;
 pub const MAX_NAME_BYTES: usize = 60;

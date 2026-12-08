@@ -90,7 +90,7 @@ pub fn parse_hex_u64_ascii(bytes: &[u8]) -> Result<u64, IntParseError> {
 }
 
 /// Formats `bytes` as a compact binary human size (e.g., `"512 B"`, `"1.50 KiB"`, `"64.00 MiB"`).
-pub fn format_byte_size(out: &mut ByteBuf<'_>, bytes: u64) -> Result<(), CapError> {
+pub fn format_byte_size(bytes: u64, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     const UNITS: [&[u8]; 5] = [b" B", b" KiB", b" MiB", b" GiB", b" TiB"];
     let saved = out.len();
     let res = (|| {
@@ -128,14 +128,14 @@ pub fn format_byte_size(out: &mut ByteBuf<'_>, bytes: u64) -> Result<(), CapErro
 /// (`"42 ns"`, `"12.34 us"`, `"1.50 ms"`, `"3.25 s"`).
 #[inline]
 pub fn format_duration(
-    out: &mut ByteBuf<'_>,
     duration: rcore_time::Duration,
+    out: &mut ByteBuf<'_>,
 ) -> Result<(), CapError> {
-    format_duration_ns(out, duration.as_nanos())
+    format_duration_ns(duration.as_nanos(), out)
 }
 
 /// Formats `nanos` into a compact human-readable duration (`"42 ns"`, `"12.34 us"`, `"1.50 ms"`, `"3.25 s"`).
-pub fn format_duration_ns(out: &mut ByteBuf<'_>, nanos: u64) -> Result<(), CapError> {
+pub fn format_duration_ns(nanos: u64, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     let saved = out.len();
     let res = (|| {
         if nanos < 1_000 {

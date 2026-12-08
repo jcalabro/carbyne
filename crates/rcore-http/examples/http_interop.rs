@@ -24,7 +24,7 @@ use rcore_bytes::ByteBuf;
 use rcore_collections::InlineVec;
 use rcore_dns::{ArenaDnsExt, DnsIo, OsSocketFactory, ResolverConfig};
 use rcore_http::{
-    ArenaHttpExt, ClientRequest, ConnPoolConfig, Origin, StatusCode, WsCloseCode, WsLimits,
+    ArenaHttpExt, ClientRequest, ConnPoolConfig, Origin, PoolIo, StatusCode, WsCloseCode, WsLimits,
     WsMessageKind, WsStream,
 };
 use rcore_io::{IoPool, IoPoolConfig, bind_udp_socket, open_tcp_socket};
@@ -206,17 +206,17 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
     if is_h2 {
         let _ = reactor.spawn(async move {
             let mut crng = os_rng();
-            let dns_io = DnsIo::new(ctx, udp_ref, sock_factory, io_pool, clock);
+            let dns_io = DnsIo::new(ctx, udp_ref, sock_factory, io_pool);
+            let mut pool_io =
+                PoolIo::new(ctx, io_pool, sock_factory, clock).with_dns(resolver, &dns_io);
+            if let Some(tcfg) = tls_cfg_opt {
+                pool_io = pool_io.with_tls(tcfg);
+            }
             let origin = Origin::https("localhost", port);
             let mut statuses = [StatusCode::INTERNAL_SERVER_ERROR; 4];
             if conn_pool
                 .send_h2_batch(
-                    ctx,
-                    io_pool,
-                    sock_factory,
-                    Some((resolver, &dns_io)),
-                    tls_cfg_opt,
-                    clock,
+                    &pool_io,
                     &mut crng,
                     origin,
                     h2_reqs,
@@ -237,18 +237,7 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             }
             let mut follow_bb = ByteBuf::from_uninit_slice(b4);
             let Ok(resp) = conn_pool
-                .send(
-                    ctx,
-                    io_pool,
-                    sock_factory,
-                    Some((resolver, &dns_io)),
-                    tls_cfg_opt,
-                    clock,
-                    &mut crng,
-                    origin,
-                    h2_follow_req,
-                    &mut follow_bb,
-                )
+                .send(&pool_io, &mut crng, origin, h2_follow_req, &mut follow_bb)
                 .await
             else {
                 return;
@@ -274,7 +263,12 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
     } else {
         let _ = reactor.spawn(async move {
             let mut crng = os_rng();
-            let dns_io = DnsIo::new(ctx, udp_ref, sock_factory, io_pool, clock);
+            let dns_io = DnsIo::new(ctx, udp_ref, sock_factory, io_pool);
+            let mut pool_io =
+                PoolIo::new(ctx, io_pool, sock_factory, clock).with_dns(resolver, &dns_io);
+            if let Some(tcfg) = tls_cfg_opt {
+                pool_io = pool_io.with_tls(tcfg);
+            }
             let origin = if tls_cfg_opt.is_some() {
                 Origin::https("localhost", port)
             } else {
@@ -282,18 +276,7 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             };
             h2_bodies[0].clear();
             let status0 = conn_pool
-                .send(
-                    ctx,
-                    io_pool,
-                    sock_factory,
-                    Some((resolver, &dns_io)),
-                    tls_cfg_opt,
-                    clock,
-                    &mut crng,
-                    origin,
-                    h1_r0,
-                    &mut h2_bodies[0],
-                )
+                .send(&pool_io, &mut crng, origin, h1_r0, &mut h2_bodies[0])
                 .await
                 .map(|r| r.status);
             if status0 != Ok(StatusCode::OK) {
@@ -301,18 +284,7 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             }
             h2_bodies[1].clear();
             let status1 = conn_pool
-                .send(
-                    ctx,
-                    io_pool,
-                    sock_factory,
-                    Some((resolver, &dns_io)),
-                    tls_cfg_opt,
-                    clock,
-                    &mut crng,
-                    origin,
-                    h1_r1,
-                    &mut h2_bodies[1],
-                )
+                .send(&pool_io, &mut crng, origin, h1_r1, &mut h2_bodies[1])
                 .await
                 .map(|r| r.status);
             let st = conn_pool.stats();

@@ -49,7 +49,7 @@ pub use h2::{
 pub use hpack::{
     HpackDecodeErr, HpackDecoder, HpackEncoder, HpackError, huffman_decode, huffman_encode,
 };
-pub use pool::{ConnPool, ConnPoolConfig, ConnPoolStats, Origin};
+pub use pool::{ConnPool, ConnPoolConfig, ConnPoolStats, Origin, PoolIo};
 use rcore_alloc::{AllocError, Arena};
 use rcore_io::IoPool;
 pub use router::{
@@ -96,7 +96,7 @@ pub trait ArenaHttpExt<'a> {
     ) -> Result<&'a HttpServer<'a>, AllocError>;
 
     /// Carves a shard-local bounded HTTP/HTTPS/HTTP2 [`ConnPool`] from the arena.
-    fn carve_conn_pool(&mut self, cfg: ConnPoolConfig) -> Result<&'a mut ConnPool<'a>, AllocError>;
+    fn carve_conn_pool(&mut self, cfg: ConnPoolConfig) -> Result<&'a ConnPool<'a>, AllocError>;
 
     /// Carves a single [`H2Connection`] state machine in-place from the arena.
     fn carve_h2_conn(
@@ -128,9 +128,9 @@ impl<'a> ArenaHttpExt<'a> for Arena<'a> {
         self.alloc_val(srv).map(|r| &*r)
     }
 
-    fn carve_conn_pool(&mut self, cfg: ConnPoolConfig) -> Result<&'a mut ConnPool<'a>, AllocError> {
+    fn carve_conn_pool(&mut self, cfg: ConnPoolConfig) -> Result<&'a ConnPool<'a>, AllocError> {
         let pool = ConnPool::new_in(self, cfg)?;
-        self.alloc_val(pool)
+        self.alloc_val(pool).map(|r| &*r)
     }
 
     fn carve_h2_conn(

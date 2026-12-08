@@ -458,7 +458,7 @@ impl<'a, 'b> CsvWriter<'a, 'b> {
 
     pub fn write_f64(&mut self, v: f64) -> Result<(), CsvError> {
         self.write_sep()?;
-        format_f64(self.out, v)?;
+        format_f64(v, self.out)?;
         Ok(())
     }
 

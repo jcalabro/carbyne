@@ -517,16 +517,16 @@ fn format_decimal_into(
 /// Formats `value` as its exact shortest round-trip decimal representation into `out` (Ryu).
 ///
 /// Rolls back `out` on [`CapError`].
-pub fn format_f64(out: &mut ByteBuf<'_>, value: f64) -> Result<(), CapError> {
+pub fn format_f64(value: f64, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     let saved = out.len();
-    let res = format_f64_inner(out, value);
+    let res = format_f64_inner(value, out);
     if res.is_err() {
         out.truncate(saved);
     }
     res
 }
 
-fn format_f64_inner(out: &mut ByteBuf<'_>, value: f64) -> Result<(), CapError> {
+fn format_f64_inner(value: f64, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     let bits = value.to_bits();
     let neg = (bits >> 63) != 0;
     let ieee_exp = ((bits >> 52) & 0x7FF) as u32;
@@ -552,16 +552,16 @@ fn format_f64_inner(out: &mut ByteBuf<'_>, value: f64) -> Result<(), CapError> {
 }
 
 /// Formats `value` (`f32`) as its exact shortest round-trip decimal representation into `out` (Ryu).
-pub fn format_f32(out: &mut ByteBuf<'_>, value: f32) -> Result<(), CapError> {
+pub fn format_f32(value: f32, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     let saved = out.len();
-    let res = format_f32_inner(out, value);
+    let res = format_f32_inner(value, out);
     if res.is_err() {
         out.truncate(saved);
     }
     res
 }
 
-fn format_f32_inner(out: &mut ByteBuf<'_>, value: f32) -> Result<(), CapError> {
+fn format_f32_inner(value: f32, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     let bits = value.to_bits();
     let neg = (bits >> 31) != 0;
     let ieee_exp = (bits >> 23) & 0xFF;

@@ -467,6 +467,6 @@ fn alloc_i64_str<'a>(arena: &mut Arena<'a>, val: i64) -> Result<&'a str, ConfigE
 fn alloc_f64_str<'a>(arena: &mut Arena<'a>, val: f64) -> Result<&'a str, ConfigError> {
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 32];
     let mut buf = ByteBuf::from_uninit_slice(&mut raw);
-    format_f64(&mut buf, val)?;
+    format_f64(val, &mut buf)?;
     alloc_str_copy(arena, buf.as_bytes())
 }

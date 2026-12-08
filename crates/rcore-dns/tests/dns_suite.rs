@@ -22,8 +22,6 @@ use rcore_rand::{Rng, Seed};
 #[cfg(not(miri))]
 use rcore_sim::{LinkState, SimConfig, SimEngine, SimNet, SwarmProfile, map_sim_memory};
 use rcore_sys::ProcessArgs;
-#[cfg(not(miri))]
-use rcore_time::{Clock, ManualClock};
 use rcore_time::{Duration, Instant};
 
 fn check(cond: bool, code: i32) {
@@ -178,23 +176,6 @@ fn test_dns_cache_ttl_and_eviction() {
         rmsg.header().id == 0x1337 && rmsg.answers().count() == 2,
         17,
     );
-}
-
-#[cfg(not(miri))]
-#[derive(Clone, Copy)]
-struct SimClock<'a> {
-    now_ns: &'a Cell<u64>,
-}
-
-#[cfg(not(miri))]
-impl Clock for SimClock<'_> {
-    fn now(&self) -> Instant {
-        Instant::from_nanos(self.now_ns.get())
-    }
-
-    fn unix_now(&self) -> rcore_time::UnixTimestamp {
-        rcore_time::UnixTimestamp::from_unix_nanos(self.now_ns.get())
-    }
 }
 
 /// Runs a complete 4-node deterministic DNS scenario in `SimEngine`:
@@ -381,21 +362,16 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
     let resolver_val = arena
         .carve_dns_resolver(rcfg, hosts, 32, &mut cli_rng)
         .unwrap();
-    let resolver_slot = arena.alloc_val(resolver_val).unwrap();
-    let cli_clock_ns: &_ = arena.alloc_val(Cell::new(1_000_000_000u64)).unwrap();
+    let resolver_slot: &_ = arena.alloc_val(resolver_val).unwrap();
 
     if let Some((ctx3, pool3)) = sim.shard_handles(3, ShardId::new(0)) {
         let _ = sim.spawn_on(3, ShardId::new(0), async move {
-            let clk = SimClock {
-                now_ns: cli_clock_ns,
-            };
-            let io = DnsIo::new(ctx3, &cli_udp, tcp_pool, pool3, &clk);
+            let io = DnsIo::new(ctx3, &cli_udp, tcp_pool, pool3);
             let mut rng = cli_rng;
             let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
             let mut dg = 0xCBF2_9CE4_8422_2325u64;
 
             // 1. /etc/hosts hit.
-            cli_clock_ns.set(ctx3.now().as_nanos());
             let r_hosts = resolver_slot
                 .resolve_a(&io, &mut rng, "local.hosts", &mut out)
                 .await;
@@ -426,7 +402,6 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
 
             // 3. Search domain + CNAME chain + TC=1 TCP fallback (`alias` -> `alias.svc.internal` -> `app.svc.internal`).
             out.clear();
-            cli_clock_ns.set(ctx3.now().as_nanos());
             let r_alias = resolver_slot
                 .resolve_a(&io, &mut rng, "alias", &mut out)
                 .await;
@@ -438,7 +413,6 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
 
             // 4. Immediate cache hit (0 network roundtrips!).
             out.clear();
-            cli_clock_ns.set(ctx3.now().as_nanos());
             let r_cached = resolver_slot
                 .resolve_a(&io, &mut rng, "alias", &mut out)
                 .await;
@@ -446,7 +420,6 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
 
             // 5. Dual-stack A + AAAA resolution.
             out.clear();
-            cli_clock_ns.set(ctx3.now().as_nanos());
             let r_both = resolver_slot
                 .resolve_ips(&io, &mut rng, "app.svc.internal", &mut out)
                 .await;
@@ -455,7 +428,6 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
 
             // 6. NXDOMAIN negative cache.
             out.clear();
-            cli_clock_ns.set(ctx3.now().as_nanos());
             let r_nx1 = resolver_slot
                 .resolve_a(&io, &mut rng, "nope.svc.internal.", &mut out)
                 .await;
@@ -468,7 +440,6 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
             // 7. Big record triggering TC=1 TCP fallback again after failover window.
             let _ = ctx3.sleep(Duration::from_millis_saturating(30)).await;
             out.clear();
-            cli_clock_ns.set(ctx3.now().as_nanos());
             let r_big = resolver_slot
                 .resolve_a(&io, &mut rng, "big.svc.internal.", &mut out)
                 .await;
@@ -526,7 +497,7 @@ fn test_dns_sim_swarm_and_determinism() {
 fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
     use rcore_io::{IoPool, IoPoolConfig, bind_tcp_listener, bind_udp_socket};
     use rcore_runtime::{RuntimeError, ShardConfig, UringReactor, UringReactorConfig};
-    use rcore_time::{OsClock, UnixTimestamp};
+    use rcore_time::OsClock;
 
     let Ok(mut map) = MemoryMap::with_config(
         2 * 1024 * 1024,
@@ -587,13 +558,7 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
     rcfg.per_attempt_timeout = Duration::from_secs_saturating(2);
     let mut rng = Rng::from_seed(Seed::from_u64(0xE2E_D15));
     let resolver_val = arena.carve_dns_resolver(rcfg, b"", 8, &mut rng).unwrap();
-    let resolver = arena.alloc_val(resolver_val).unwrap();
-    let clock: &_ = arena
-        .alloc_val(ManualClock::new(
-            Instant::from_nanos(1_000_000),
-            UnixTimestamp::from_unix_nanos(1_000_000),
-        ))
-        .unwrap();
+    let resolver: &_ = arena.alloc_val(resolver_val).unwrap();
 
     let ctx = reactor.ctx();
     let _ = ctx.spawn(async move {
@@ -610,7 +575,7 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
         let _ = ctx.close_raw(srv_tcp.into_raw(), None).await;
     });
     let _ = ctx.spawn(async move {
-        let io = DnsIo::new(ctx, &cli_udp, &rcore_dns::OsSocketFactory, pool, clock);
+        let io = DnsIo::new(ctx, &cli_udp, &rcore_dns::OsSocketFactory, pool);
         let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
         let res = resolver
             .resolve_a(&io, &mut rng, "e2e.rcore.local", &mut out)

@@ -112,7 +112,7 @@ fn main(args: ProcessArgs) -> i32 {
     for i in 0..f_iters {
         let mut out = ByteBuf::from_uninit_slice(&mut raw);
         #[allow(clippy::cast_precision_loss)]
-        let _ = format_f64(&mut out, black_box((i as f64) * 0.123_456_789));
+        let _ = format_f64(black_box((i as f64) * 0.123_456_789), &mut out);
         acc ^= out.len();
     }
     let dt3 = monotonic_nanos().unwrap_or(0).saturating_sub(t3);

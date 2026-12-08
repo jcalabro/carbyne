@@ -2183,8 +2183,8 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
     use rcore_crypto::mldsa::MlDsa65SigningKey;
     use rcore_dns::{ArenaDnsExt, DnsIo, PreopenedTcpPool, ResolverConfig, StaticDnsZone};
     use rcore_http::{
-        ConnPool, ConnPoolConfig, HttpTransport, Origin, WsCloseCode, WsLimits, WsMessageKind,
-        WsOpcode, WsStream, https_request,
+        ConnPool, ConnPoolConfig, HttpTransport, Origin, PoolIo, WsCloseCode, WsLimits,
+        WsMessageKind, WsOpcode, WsStream, https_request,
     };
     use rcore_net::{DnsName, IpAddr, Ipv4Addr, ResolvConfig};
     use rcore_rand::{Rng, Seed};
@@ -2467,7 +2467,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             let resolver_val = arena
                 .carve_dns_resolver(dcfg, b"", 8, &mut drng)
                 .map_err(|_| 783)?;
-            let resolver: &mut rcore_dns::DnsResolver<'_> =
+            let resolver: &rcore_dns::DnsResolver<'_> =
                 arena.alloc_val(resolver_val).map_err(|_| 784)?;
             let pcfg = ConnPoolConfig {
                 max_idle_conns: 4,
@@ -2475,7 +2475,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 ..ConnPoolConfig::default()
             };
             let conn_pool_val = ConnPool::new_in(&mut arena, pcfg).map_err(|_| 785)?;
-            let conn_pool: &mut ConnPool<'_> = arena.alloc_val(conn_pool_val).map_err(|_| 786)?;
+            let conn_pool: &ConnPool<'_> = arena.alloc_val(conn_pool_val).map_err(|_| 786)?;
             let (wss_cli_tls, wss_cli_hs, wss_cli_rx) =
                 arena.carve_tls_workspace().map_err(|_| 787)?;
             let cli_clock: &_ = arena
@@ -2491,7 +2491,10 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
 
             let _ = sim.spawn_on(2, ShardId::ZERO, async move {
                 let mut crng = Rng::from_seed(Seed::from_u64(seed ^ 0xC11E));
-                let dns_io = DnsIo::new(ctx2, &cli_udp, tcp_pool, pool2, cli_clock);
+                let dns_io = DnsIo::new(ctx2, &cli_udp, tcp_pool, pool2);
+                let pool_io = PoolIo::new(ctx2, pool2, tcp_pool, cli_clock)
+                    .with_dns(resolver, &dns_io)
+                    .with_tls(tls_cli_h2);
                 let origin = Origin::https("api.rcore.internal", 8443);
                 let req = ClientRequest::get("/hello").host("api.rcore.internal");
                 // 1. First HTTPS request + 2 pooled hits + post-TTL re-dial (single loop keeps future tiny!).
@@ -2508,18 +2511,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                     cli_mono_ns.set(ctx2.now().as_nanos());
                     body.clear();
                     let Ok(resp) = conn_pool
-                        .send(
-                            ctx2,
-                            pool2,
-                            tcp_pool,
-                            Some((resolver, &dns_io)),
-                            Some(tls_cli_h2),
-                            cli_clock,
-                            &mut crng,
-                            origin,
-                            &req,
-                            &mut body,
-                        )
+                        .send(&pool_io, &mut crng, origin, &req, &mut body)
                         .await
                     else {
                         done_flag.set(true);
@@ -2681,8 +2673,8 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     use rcore_crypto::Ed25519SigningKey;
     use rcore_dns::PreopenedTcpPool;
     use rcore_http::{
-        ClientError, ConnPool, ConnPoolConfig, HttpTransport, Origin, WsCloseCode, WsLimits,
-        WsMessageKind, WsStream,
+        ClientError, ConnPool, ConnPoolConfig, HttpTransport, Origin, PoolIo, WsCloseCode,
+        WsLimits, WsMessageKind, WsStream,
     };
     use rcore_time::{Clock, Instant};
     use rcore_tls::{
@@ -2885,8 +2877,9 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     // Node 1: Client tasks verifying (A) HTTPS HTTP/1.1 + h2c-over-TLS rejection,
     // (B) ConnPool stale retry, and (C) plain `ws://` binary echo.
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
-        let cp_val = ConnPool::new_in(&mut arena, ConnPoolConfig::default()).map_err(|_| 828)?;
-        let conn_pool: &mut ConnPool<'_> = arena.alloc_val(cp_val).map_err(|_| 829)?;
+        let cp_val =
+            ConnPool::new_in(&mut arena, ConnPoolConfig::cleartext_http1(4)).map_err(|_| 828)?;
+        let conn_pool: &ConnPool<'_> = arena.alloc_val(cp_val).map_err(|_| 829)?;
         let cli_clock: &_ = arena.alloc_val(SimClock { mono_ns }).map_err(|_| 830)?;
         let (h2c_tls, h2c_hs, h2c_rx) = arena.carve_tls_workspace().map_err(|_| 831)?;
         let (h2c_tls2, h2c_hs2, h2c_rx2) = arena.carve_tls_workspace().map_err(|_| 831)?;
@@ -2992,6 +2985,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             let mut host_s = rcore_bytes::InlineStr::<32>::new();
             let _ = core::fmt::Write::write_fmt(&mut host_s, format_args!("{stale_ip}"));
             let stale_origin = Origin::http(host_s.as_str(), 8081);
+            let pool_io = PoolIo::new(ctx1, pool1, tcp_pool, cli_clock);
             let stale_req = ClientRequest::get("/stale").host(host_s.as_str());
             for step in 0..2u8 {
                 if step == 1 {
@@ -3000,21 +2994,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                 mono_ns.set(ctx1.now().as_nanos());
                 body.clear();
                 let sr = match conn_pool
-                    .send(
-                        ctx1,
-                        pool1,
-                        tcp_pool,
-                        None::<(
-                            &mut rcore_dns::DnsResolver<'_>,
-                            &rcore_dns::DnsIo<'_, '_, SimClock<'_>, PreopenedTcpPool<8>>,
-                        )>,
-                        None,
-                        cli_clock,
-                        &mut crng,
-                        stale_origin,
-                        &stale_req,
-                        &mut body,
-                    )
+                    .send(&pool_io, &mut crng, stale_origin, &stale_req, &mut body)
                     .await
                 {
                     Ok(v) => v,
@@ -3104,7 +3084,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
 fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
     use rcore_crypto::Ed25519SigningKey;
     use rcore_dns::OsSocketFactory;
-    use rcore_http::{ConnPool, ConnPoolConfig, Origin};
+    use rcore_http::{ConnPool, ConnPoolConfig, Origin, PoolIo};
     use rcore_net::IpAddr;
     use rcore_time::{Clock, Instant};
     use rcore_tls::{
@@ -3238,7 +3218,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
             .map_err(|_| rcore_sys::Errno::ENOMEM)?;
         let cp_val = ConnPool::new_in(shard.arena_mut(), ConnPoolConfig::default())
             .map_err(|_| rcore_sys::Errno::ENOMEM)?;
-        let conn_pool: &mut ConnPool<'_> = shard
+        let conn_pool: &ConnPool<'_> = shard
             .arena_mut()
             .alloc_val(cp_val)
             .map_err(|_| rcore_sys::Errno::ENOMEM)?;
@@ -3304,27 +3284,15 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
         let _ = shard.spawn(async move {
             let mut crng = Rng::from_seed(Seed::from_u64(0xE2E2));
             let mut body = ByteBuf::from_uninit_slice(body_backing);
+            let pool_io =
+                PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref).with_tls(tls_cli_cfg);
             let origin = Origin::https("127.0.0.1", local_port);
             let req = ClientRequest::get("/uring").host("127.0.0.1");
             let mut all_ok = true;
             for _ in 0..2 {
                 body.clear();
                 match conn_pool
-                    .send(
-                        ctx,
-                        io_pool,
-                        &OsSocketFactory,
-                        None::<(
-                            &mut rcore_dns::DnsResolver<'_>,
-                            &rcore_dns::DnsIo<'_, '_, FixedWallClock, OsSocketFactory>,
-                        )>,
-                        Some(tls_cli_cfg),
-                        clock_ref,
-                        &mut crng,
-                        origin,
-                        &req,
-                        &mut body,
-                    )
+                    .send(&pool_io, &mut crng, origin, &req, &mut body)
                     .await
                 {
                     Ok(r)
@@ -3354,15 +3322,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
             let batch_ok = matches!(
                 conn_pool
                     .send_h2_batch(
-                        ctx,
-                        io_pool,
-                        &OsSocketFactory,
-                        None::<(
-                            &mut rcore_dns::DnsResolver<'_>,
-                            &rcore_dns::DnsIo<'_, '_, FixedWallClock, OsSocketFactory>,
-                        )>,
-                        Some(tls_cli_cfg),
-                        clock_ref,
+                        &pool_io,
                         &mut crng,
                         origin,
                         &batch_reqs,
@@ -3742,8 +3702,8 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
 #[allow(clippy::too_many_lines)]
 fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
     use rcore_http::{
-        ArenaHttpExt, ConnPoolConfig, Origin, WsCloseCode, WsError, WsLimits, WsMessageKind,
-        WsStream,
+        ArenaHttpExt, ConnPoolConfig, Origin, PoolIo, WsCloseCode, WsError, WsLimits,
+        WsMessageKind, WsStream,
     };
 
     #[derive(Clone, Copy)]
@@ -3819,7 +3779,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
         let ws_srv_backing = arena.alloc_uninit::<u8>(40 * 1024).map_err(|_| 960)?;
 
         let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-            srv.serve_listener(ctx0, &http_ln, clk, None, Some(2), |req, res| {
+            srv.serve_listener(ctx0, &http_ln, clk, None, Some(3), |req, res| {
                 router.dispatch(req, res, |id, _params, req, res| match id {
                     1 => {
                         let host = req.host().unwrap_or("none");
@@ -3877,13 +3837,17 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
     // Node 1: Clients testing dot-segment normalization, default Host + case-insensitive ConnPool,
     // and 32 KiB single-frame WebSocket send/recv over 4 KiB IoPool + Pong payload + post-Close rejection!
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
-        let cp = arena
-            .carve_conn_pool(ConnPoolConfig::default())
+        let before_cp = arena.remaining();
+        let cp: &_ = arena
+            .carve_conn_pool(ConnPoolConfig::cleartext_http1(4))
             .map_err(|_| 961)?;
+        // Cleartext HTTP/1.1 pool skips TLS/H2 carving and uses < 4 KiB.
+        check(before_cp.saturating_sub(arena.remaining()) < 4096, 960)?;
         let h2_conn = arena
             .carve_h2_conn(H2Role::Client, HttpLimits::STANDARD)
             .map_err(|_| 962)?;
         let b_pool = arena.alloc_uninit::<u8>(256).map_err(|_| 963)?;
+        let b_pool2 = arena.alloc_uninit::<u8>(256).map_err(|_| 963)?;
         let b_h2 = arena.alloc_uninit::<u8>(4096).map_err(|_| 963)?;
         let ws_cli_backing = arena.alloc_uninit::<u8>(40 * 1024).map_err(|_| 964)?;
         #[allow(clippy::cast_possible_truncation)]
@@ -3892,6 +3856,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
             .map_err(|_| 964)?;
         let http_ip = http_addr.ip();
 
+        // Concurrent `ConnPool::send(&self, ...)` from two tasks sharing `&ConnPool` on one shard.
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
             let mut crng = Rng::from_seed(Seed::from_u64(0x9002));
             let mut out = ByteBuf::from_uninit_slice(b_pool);
@@ -3899,17 +3864,13 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
             let _ = core::fmt::Write::write_fmt(&mut ip_str, format_args!("{http_ip}"));
             let mut exp_body = rcore_bytes::InlineStr::<64>::new();
             let _ = core::fmt::Write::write_fmt(&mut exp_body, format_args!("http:{http_ip}:8080"));
-            // 1. ConnPool with IP literal & no `.host(...)` + `/files/%2e%2e/hello` dot-segment normalization!
+            let pool_io = PoolIo::new(ctx1, pool1, tcp_factory, clk);
+            let origin = Origin::http(ip_str.as_str(), 8080);
             let r1 = cp
                 .send(
-                    ctx1,
-                    pool1,
-                    tcp_factory,
-                    None,
-                    None,
-                    clk,
+                    &pool_io,
                     &mut crng,
-                    Origin::http(ip_str.as_str(), 8080),
+                    origin,
                     &ClientRequest::get("/files/%2e%2e/hello"),
                     &mut out,
                 )
@@ -3917,27 +3878,44 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
             let ok1 = r1.is_ok_and(|r| r.status == StatusCode::OK)
                 && out.as_bytes() == exp_body.as_bytes();
             out.clear();
-            // Second request reuses pooled slot (`hits == 1`).
             let r2 = cp
                 .send(
-                    ctx1,
-                    pool1,
-                    tcp_factory,
-                    None,
-                    None,
-                    clk,
+                    &pool_io,
                     &mut crng,
-                    Origin::http(ip_str.as_str(), 8080),
+                    origin,
                     &ClientRequest::get("/files/../hello"),
                     &mut out,
                 )
                 .await;
             let ok2 = r2.is_ok_and(|r| r.status == StatusCode::OK)
                 && out.as_bytes() == exp_body.as_bytes()
-                && cp.stats().hits == 1;
-            cp.close_all_idle(ctx1, pool1).await;
+                && cp.stats().hits >= 1;
             if ok1 && ok2 {
                 done_bits.set(done_bits.get() | 1);
+            }
+        });
+        let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+            let mut crng = Rng::from_seed(Seed::from_u64(0x9003));
+            let mut out = ByteBuf::from_uninit_slice(b_pool2);
+            let mut ip_str = rcore_bytes::InlineStr::<48>::new();
+            let _ = core::fmt::Write::write_fmt(&mut ip_str, format_args!("{http_ip}"));
+            let mut exp_body = rcore_bytes::InlineStr::<64>::new();
+            let _ = core::fmt::Write::write_fmt(&mut exp_body, format_args!("http:{http_ip}:8080"));
+            let pool_io = PoolIo::new(ctx1, pool1, tcp_factory, clk);
+            let origin = Origin::http(ip_str.as_str(), 8080);
+            let r = cp
+                .send(
+                    &pool_io,
+                    &mut crng,
+                    origin,
+                    &ClientRequest::get("/files/%2e%2e/hello"),
+                    &mut out,
+                )
+                .await;
+            if r.is_ok_and(|resp| resp.status == StatusCode::OK)
+                && out.as_bytes() == exp_body.as_bytes()
+            {
+                done_bits.set(done_bits.get() | 8);
             }
         });
 
@@ -4018,7 +3996,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
     }
 
     let _ = sim.run_until(5_000_000_000, 300_000);
-    check(done_bits.get() == 0b111, 965)?;
+    check(done_bits.get() == 0b1111, 965)?;
     Ok(())
 }
 

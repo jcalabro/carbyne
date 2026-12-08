@@ -14,8 +14,8 @@ use rcore_bytes::ByteBuf;
 use rcore_crypto::Ed25519SigningKey;
 use rcore_dns::{ArenaDnsExt, DnsIo, DnsResolver, PreopenedTcpPool, ResolverConfig, StaticDnsZone};
 use rcore_http::{
-    ArenaHttpExt, ClientRequest, ConnPool, ConnPoolConfig, Origin, Request, ResponseBuilder,
-    ServerConfig, StatusCode,
+    ArenaHttpExt, ClientRequest, ConnPool, ConnPoolConfig, Origin, PoolIo, Request,
+    ResponseBuilder, ServerConfig, StatusCode,
 };
 use rcore_io::ShardId;
 use rcore_net::{
@@ -335,12 +335,15 @@ pub fn run_m6_net_seed(
         let b1 = arena.alloc_uninit::<u8>(64).map_err(SwarmFailure::Alloc)?;
         let b2 = arena.alloc_uninit::<u8>(64).map_err(SwarmFailure::Alloc)?;
         let b3 = arena.alloc_uninit::<u8>(64).map_err(SwarmFailure::Alloc)?;
-        let resolver_ref: &mut DnsResolver<'_> = resolver;
-        let pool_ref: &mut ConnPool<'_> = conn_pool;
+        let resolver_ref: &DnsResolver<'_> = resolver;
+        let pool_ref: &ConnPool<'_> = conn_pool;
 
         let _ = sim.spawn_on(2, ShardId::ZERO, async move {
             let mut crng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0xC11E));
-            let dns_io = DnsIo::new(ctx2, &cli_udp, tcp_pool, pool2, cli_clock);
+            let dns_io = DnsIo::new(ctx2, &cli_udp, tcp_pool, pool2);
+            let pool_io = PoolIo::new(ctx2, pool2, tcp_pool, cli_clock)
+                .with_dns(resolver_ref, &dns_io)
+                .with_tls(tls_cli_cfg);
             let origin = Origin::https("svc.rcore.sim", 8443);
             let reqs = [
                 ClientRequest::post("/echo", b"pq-s0"),
@@ -358,12 +361,7 @@ pub fn run_m6_net_seed(
             mono_ns.set(ctx2.now().as_nanos());
             if pool_ref
                 .send_h2_batch(
-                    ctx2,
-                    pool2,
-                    tcp_pool,
-                    Some((resolver_ref, &dns_io)),
-                    Some(tls_cli_cfg),
-                    cli_clock,
+                    &pool_io,
                     &mut crng,
                     origin,
                     &reqs,
@@ -577,16 +575,7 @@ pub fn run_m6_tls_backpressure_seed(
                     ));
                     let dl = Some(ctx0.deadline_in(Duration::from_millis_saturating(600)));
                     let mut tls = match TlsStream::accept_pooled(
-                        ctx0,
-                        pool0,
-                        conn,
-                        &mut sess,
-                        &srv_pools.handshakes,
-                        &srv_pools.rx_scratch,
-                        scfg,
-                        now,
-                        &mut srng,
-                        dl,
+                        ctx0, pool0, conn, &mut sess, srv_pools, scfg, now, &mut srng, dl,
                     )
                     .await
                     {
@@ -642,17 +631,7 @@ pub fn run_m6_tls_backpressure_seed(
                         seed_u64 ^ 0xC11E ^ (u64::from(idx) << 8) ^ u64::from(attempt),
                     ));
                     let Ok(mut tls) = TlsStream::connect_pooled(
-                        ctx1,
-                        pool1,
-                        sock,
-                        &mut sess,
-                        &cli_pools.handshakes,
-                        &cli_pools.rx_scratch,
-                        ccfg,
-                        sni,
-                        now,
-                        &mut crng,
-                        dl,
+                        ctx1, pool1, sock, &mut sess, cli_pools, ccfg, sni, now, &mut crng, dl,
                     )
                     .await
                     else {

@@ -175,7 +175,7 @@ fn run_query(args: ProcessArgs, host: &str, ns: SocketAddr, aaaa: bool, force_tc
     };
     let _ = ctx.spawn(async move {
         let factory = OsSocketFactory;
-        let io = DnsIo::new(ctx, udp_ref, &factory, pool, &clock);
+        let io = DnsIo::new(ctx, udp_ref, &factory, pool);
         let mut first_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
         let mut second_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
         for round in 0..2u8 {

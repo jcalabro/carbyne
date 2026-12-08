@@ -20,9 +20,12 @@ use rcore_time::{Clock, Deadline, Duration, OsClock};
 use super::cluster::{RunOutcome, SimConfig, SimEngine};
 use super::explore::ScheduleExplorer;
 use super::fault::{FaultFilter, SwarmProfile};
+#[cfg(feature = "workloads")]
 use super::flagship::run_flagship_seed;
+#[cfg(feature = "workloads")]
 use super::net_swarm::run_m6_net_seed;
 use super::smp::SimSmp;
+#[cfg(feature = "workloads")]
 use super::storage_swarm::run_m7_storage_seed;
 use super::swarm::{
     SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmProgress, SwarmProgressReporter,
@@ -772,72 +775,52 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 None
             };
 
+            let dispatch_seed = |arena: &mut Arena<'_>,
+                                 s: Seed,
+                                 prof: SwarmProfile,
+                                 filt: Option<FaultFilter<'_>>|
+             -> Result<SingleSeedRun, SwarmFailure> {
+                match opts.workload {
+                    SimWorkload::Default => run_reference_cluster_seed(
+                        arena,
+                        s,
+                        prof,
+                        filt,
+                        opts.nodes,
+                        opts.shards,
+                        opts.chaos_ms,
+                    ),
+                    #[cfg(feature = "workloads")]
+                    SimWorkload::NetM6 => run_m6_net_seed(arena, s, prof, filt),
+                    #[cfg(feature = "workloads")]
+                    SimWorkload::StorageM7 => run_m7_storage_seed(arena, s, prof, filt),
+                    #[cfg(feature = "workloads")]
+                    SimWorkload::Flagship => run_flagship_seed(
+                        arena,
+                        s,
+                        prof,
+                        filt,
+                        opts.nodes,
+                        opts.shards,
+                        opts.chaos_ms,
+                    ),
+                    #[cfg(not(feature = "workloads"))]
+                    SimWorkload::NetM6 | SimWorkload::StorageM7 | SimWorkload::Flagship => {
+                        let _ = (arena, prof, filt);
+                        Err(SwarmFailure::SafetyViolation { seed: s, code: 1 })
+                    }
+                }
+            };
             #[cfg(target_os = "linux")]
             let res = SwarmRunner::run_campaign_parallel_with_progress(
                 camp_cfg,
                 opts.threads,
                 args.page_size(),
-                |arena, s, prof, filt| {
-                    if is_net_m6 {
-                        run_m6_net_seed(arena, s, prof, filt)
-                    } else if is_storage_m7 {
-                        run_m7_storage_seed(arena, s, prof, filt)
-                    } else if is_flagship {
-                        run_flagship_seed(
-                            arena,
-                            s,
-                            prof,
-                            filt,
-                            opts.nodes,
-                            opts.shards,
-                            opts.chaos_ms,
-                        )
-                    } else {
-                        run_reference_cluster_seed(
-                            arena,
-                            s,
-                            prof,
-                            filt,
-                            opts.nodes,
-                            opts.shards,
-                            opts.chaos_ms,
-                        )
-                    }
-                },
+                dispatch_seed,
                 reporter,
             );
             #[cfg(not(target_os = "linux"))]
-            let res = SwarmRunner::run_campaign_with_progress(
-                camp_cfg,
-                |arena, s, prof, filt| {
-                    if is_net_m6 {
-                        run_m6_net_seed(arena, s, prof, filt)
-                    } else if is_storage_m7 {
-                        run_m7_storage_seed(arena, s, prof, filt)
-                    } else if is_flagship {
-                        run_flagship_seed(
-                            arena,
-                            s,
-                            prof,
-                            filt,
-                            opts.nodes,
-                            opts.shards,
-                            opts.chaos_ms,
-                        )
-                    } else {
-                        run_reference_cluster_seed(
-                            arena,
-                            s,
-                            prof,
-                            filt,
-                            opts.nodes,
-                            opts.shards,
-                            opts.chaos_ms,
-                        )
-                    }
-                },
-                reporter,
-            );
+            let res = SwarmRunner::run_campaign_with_progress(camp_cfg, dispatch_seed, reporter);
             let elapsed_ns = clock.now().saturating_duration_since(t0).as_nanos().max(1);
 
             match res {

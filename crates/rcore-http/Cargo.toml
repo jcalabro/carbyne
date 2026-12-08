@@ -16,6 +16,10 @@ test = false
 doctest = false
 bench = false
 
+[features]
+default = ["server-bin"]
+server-bin = ["dep:rcore-cli"]
+
 [dependencies]
 rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
@@ -27,7 +31,7 @@ rcore-text = { workspace = true }
 rcore-encoding = { workspace = true }
 rcore-crypto = { workspace = true }
 rcore-ops = { workspace = true }
-rcore-cli = { workspace = true }
+rcore-cli = { workspace = true, optional = true }
 rcore-net = { workspace = true }
 rcore-io = { workspace = true }
 rcore-runtime = { workspace = true }
@@ -40,6 +44,7 @@ rcore-sim = { workspace = true }
 [[bin]]
 name = "rcore_http_server"
 path = "src/bin/rcore_http_server.rs"
+required-features = ["server-bin"]
 test = false
 bench = false
 

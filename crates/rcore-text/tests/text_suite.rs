@@ -195,15 +195,15 @@ fn test_strings_units_span() -> Result<(), i32> {
 
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 128];
     let mut out = ByteBuf::from_uninit_slice(&mut raw);
-    let n = replace_into(&mut out, "foo-bar-foo", "foo", "baz").map_err(|_| 208)?;
+    let n = replace_into("foo-bar-foo", "foo", "baz", &mut out).map_err(|_| 208)?;
     check(n == 2 && out.as_bytes() == b"baz-bar-baz", 209)?;
 
     out.clear();
-    join_into(&mut out, &["x", "yy", "zzz"], ",").map_err(|_| 210)?;
+    join_into(&["x", "yy", "zzz"], ",", &mut out).map_err(|_| 210)?;
     check(out.as_bytes() == b"x,yy,zzz", 211)?;
 
     out.clear();
-    repeat_into(&mut out, "ab", 3).map_err(|_| 212)?;
+    repeat_into("ab", 3, &mut out).map_err(|_| 212)?;
     check(out.as_bytes() == b"ababab", 213)?;
 
     let mut lines = lines_crlf("one\r\ntwo\nthree");
@@ -228,11 +228,11 @@ fn test_strings_units_span() -> Result<(), i32> {
     check(parse_hex_u64_ascii(b"deadBEEF") == Ok(0xDEAD_BEEF), 223)?;
 
     out.clear();
-    format_byte_size(&mut out, 1536).map_err(|_| 224)?;
+    format_byte_size(1536, &mut out).map_err(|_| 224)?;
     check(out.as_bytes() == b"1.50 KiB", 225)?;
 
     out.clear();
-    format_duration_ns(&mut out, 1_500_000).map_err(|_| 226)?;
+    format_duration_ns(1_500_000, &mut out).map_err(|_| 226)?;
     check(out.as_bytes() == b"1.50 ms", 227)?;
 
     // SourceSpan & diagnostic snapshot
@@ -241,7 +241,7 @@ fn test_strings_units_span() -> Result<(), i32> {
     let lc = resolve_line_col(src, span.start());
     check(lc == LineCol { line: 2, col: 11 }, 230)?;
     out.clear();
-    format_diagnostic(&mut out, src, span, "unexpected token").map_err(|_| 231)?;
+    format_diagnostic(src, span, "unexpected token", &mut out).map_err(|_| 231)?;
     check(
         out.as_bytes() == b"error[2:11]: unexpected token\n 2 | {\"a\": [1, ]}\n   |           ^\n",
         232,
@@ -253,7 +253,7 @@ fn test_strings_units_span() -> Result<(), i32> {
 fn check_f64_roundtrip(val: f64, code: i32) -> Result<(), i32> {
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
     let mut out = ByteBuf::from_uninit_slice(&mut raw);
-    format_f64(&mut out, val).map_err(|_| code)?;
+    format_f64(val, &mut out).map_err(|_| code)?;
     let parsed = parse_f64(out.as_bytes()).map_err(|_| code + 1)?;
     if val.is_nan() {
         check(parsed.is_nan(), code + 2)?;
@@ -266,7 +266,7 @@ fn check_f64_roundtrip(val: f64, code: i32) -> Result<(), i32> {
 fn check_f32_roundtrip(val: f32, code: i32) -> Result<(), i32> {
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
     let mut out = ByteBuf::from_uninit_slice(&mut raw);
-    format_f32(&mut out, val).map_err(|_| code)?;
+    format_f32(val, &mut out).map_err(|_| code)?;
     let parsed = parse_f32(out.as_bytes()).map_err(|_| code + 1)?;
     if val.is_nan() {
         check(parsed.is_nan(), code + 2)?;
@@ -415,7 +415,7 @@ fn test_floats() -> Result<(), i32> {
     for &v in f32_regressions {
         check_f32_roundtrip(v, 335)?;
         let mut fbuf = ByteBuf::from_uninit_slice(&mut fmt_raw);
-        format_f32(&mut fbuf, v).map_err(|_| 336)?;
+        format_f32(v, &mut fbuf).map_err(|_| 336)?;
         check(fbuf.len() <= 16, 337)?;
     }
     let neg_nan = parse_f64(b"-nan").map_err(|_| 338)?;
@@ -429,7 +429,7 @@ fn test_floats() -> Result<(), i32> {
         let mut buf = ByteBuf::from_uninit_slice(&mut raw);
         let src = "hello 🦀 world\n";
         let mid_emoji = SourceSpan::new(7, 8);
-        format_diagnostic(&mut buf, src, mid_emoji, "bad").map_err(|_| 342)?;
+        format_diagnostic(src, mid_emoji, "bad", &mut buf).map_err(|_| 342)?;
         check(!buf.is_empty(), 343)?;
     }
 
