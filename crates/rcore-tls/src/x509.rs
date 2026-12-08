@@ -55,8 +55,14 @@ const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F]; // 2.5.29.15
 const OID_EXT_SAN: &[u8] = &[0x55, 0x1D, 0x11]; // 2.5.29.17
 const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13]; // 2.5.29.19
 const OID_EXT_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x1E]; // 2.5.29.30
+const OID_EXT_CRL_DP: &[u8] = &[0x55, 0x1D, 0x1F]; // 2.5.29.31
+const OID_EXT_CERT_POLICIES: &[u8] = &[0x55, 0x1D, 0x20]; // 2.5.29.32
+const OID_EXT_POLICY_MAPPINGS: &[u8] = &[0x55, 0x1D, 0x21]; // 2.5.29.33
 const OID_EXT_AKI: &[u8] = &[0x55, 0x1D, 0x23]; // 2.5.29.35
+const OID_EXT_POLICY_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x24]; // 2.5.29.36
 const OID_EXT_EKU: &[u8] = &[0x55, 0x1D, 0x25]; // 2.5.29.37
+const OID_EXT_INHIBIT_ANY_POLICY: &[u8] = &[0x55, 0x1D, 0x36]; // 2.5.29.54
+const OID_EXT_AIA: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01]; // 1.3.6.1.5.5.7.1.1
 
 const OID_EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 const OID_EKU_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
@@ -710,8 +716,14 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
                 eku_client_auth = ca;
                 eku_ocsp_signing = ocsp_sig;
             } else if ext_oid == OID_EXT_SKI {
+                if critical {
+                    return Err(X509Error::InvalidExtension);
+                }
                 ski = Some(parse_ski_der(val)?);
             } else if ext_oid == OID_EXT_AKI {
+                if critical {
+                    return Err(X509Error::InvalidExtension);
+                }
                 aki = parse_aki_der(val)?;
             } else if ext_oid == OID_EXT_OCSP_NOCHECK {
                 if !val.is_empty() {
@@ -728,6 +740,38 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
             } else if ext_oid == OID_EXT_NAME_CONSTRAINTS {
                 validate_name_constraints_der(val)?;
                 name_constraints_raw = Some(val);
+            } else if ext_oid == OID_EXT_AIA {
+                if critical {
+                    return Err(X509Error::InvalidExtension);
+                }
+                validate_aia_der(val)?;
+            } else if ext_oid == OID_EXT_CRL_DP {
+                if critical {
+                    return Err(X509Error::UnknownCriticalExtension);
+                }
+                validate_crl_dp_der(val)?;
+            } else if ext_oid == OID_EXT_CERT_POLICIES {
+                if critical {
+                    return Err(X509Error::UnknownCriticalExtension);
+                }
+                validate_cert_policies_der(val)?;
+            } else if ext_oid == OID_EXT_POLICY_MAPPINGS {
+                if critical {
+                    return Err(X509Error::UnknownCriticalExtension);
+                }
+                validate_policy_mappings_der(val)?;
+            } else if ext_oid == OID_EXT_POLICY_CONSTRAINTS {
+                if critical {
+                    return Err(X509Error::UnknownCriticalExtension);
+                }
+                validate_policy_constraints_der(val)?;
+            } else if ext_oid == OID_EXT_INHIBIT_ANY_POLICY {
+                if critical {
+                    return Err(X509Error::UnknownCriticalExtension);
+                }
+                let mut ir = DerReader::new(val);
+                let _ = ir.read_positive_integer()?;
+                ir.finish()?;
             } else if critical {
                 return Err(X509Error::UnknownCriticalExtension);
             }
@@ -791,24 +835,253 @@ fn validate_x509_name_body(name_body: &[u8], allow_empty: bool) -> Result<(), De
             let atv = sr.read_tagged(tag::SEQUENCE)?;
             let mut ar = DerReader::new(atv);
             let _attr_oid = ar.read_oid()?;
-            let (_val_tag, _val_bytes) = ar.read_tlv()?;
+            let val_raw = ar.remaining();
+            let _ = ar.read_tlv()?;
             ar.finish()?;
+            validate_x509_any_tlv(val_raw, 0)?;
         }
     }
     Ok(())
 }
 
-fn validate_spki_body(spki_body: &[u8]) -> Result<(), DerError> {
+#[inline]
+const fn is_x509_printable_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b' ' | b'\''
+                | b'('
+                | b')'
+                | b'+'
+                | b','
+                | b'-'
+                | b'.'
+                | b'/'
+                | b':'
+                | b'='
+                | b'?'
+                | b'*'
+                | b'&'
+        )
+}
+
+const fn validate_implicit_integer(body: &[u8]) -> Result<(), DerError> {
+    let Some((&b0, rest)) = body.split_first() else {
+        return Err(DerError::NonCanonicalInteger);
+    };
+    if let Some((&b1, _)) = rest.split_first()
+        && ((b0 == 0x00 && (b1 & 0x80) == 0) || (b0 == 0xFF && (b1 & 0x80) != 0))
+    {
+        return Err(DerError::NonCanonicalInteger);
+    }
+    Ok(())
+}
+
+const fn validate_implicit_oid(body: &[u8]) -> Result<(), DerError> {
+    let Some((_, mut rest)) = body.split_first() else {
+        return Err(DerError::InvalidOid);
+    };
+    let Some(&last) = body.last() else {
+        return Err(DerError::InvalidOid);
+    };
+    if (last & 0x80) != 0 {
+        return Err(DerError::InvalidOid);
+    }
+    let mut at_arc_start = true;
+    while let Some((&b, next)) = rest.split_first() {
+        rest = next;
+        if at_arc_start && b == 0x80 {
+            return Err(DerError::InvalidOid);
+        }
+        at_arc_start = (b & 0x80) == 0;
+    }
+    Ok(())
+}
+
+fn validate_der_children(body: &[u8], depth: u8) -> Result<(), DerError> {
+    if depth > 8 {
+        return Err(DerError::LengthOverflow);
+    }
+    let mut cr = DerReader::new(body);
+    while !cr.is_empty() {
+        let start = cr.remaining();
+        let _ = cr.read_tlv()?;
+        let consumed = start.len().saturating_sub(cr.remaining().len());
+        let child_raw = start.get(..consumed).ok_or(DerError::Truncated)?;
+        validate_x509_any_tlv(child_raw, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn validate_x509_any_tlv(raw_tlv: &[u8], depth: u8) -> Result<(), DerError> {
+    if depth > 8 {
+        return Err(DerError::LengthOverflow);
+    }
+    let mut r = DerReader::new(raw_tlv);
+    let (t, v) = r.read_tlv()?;
+    r.finish()?;
+
+    if (t & 0xC0) != 0x00 {
+        if (t & 0x20) != 0 {
+            validate_der_children(v, depth)?;
+        }
+        return Ok(());
+    }
+
+    if (t & 0x20) != 0 {
+        if t != tag::SEQUENCE && t != tag::SET {
+            return Err(DerError::UnsupportedTag);
+        }
+        return validate_der_children(v, depth);
+    }
+
+    match t {
+        tag::BOOLEAN => {
+            let _ = DerReader::new(raw_tlv).read_bool()?;
+        }
+        tag::INTEGER | 0x0A => validate_implicit_integer(v)?,
+        tag::BIT_STRING => validate_implicit_bit_string(v)?,
+        tag::OCTET_STRING | 0x14 => {}
+        tag::NULL => {
+            if !v.is_empty() {
+                return Err(DerError::InvalidNull);
+            }
+        }
+        tag::OID => {
+            let _ = DerReader::new(raw_tlv).read_oid()?;
+        }
+        tag::UTF8_STRING => {
+            if core::str::from_utf8(v).is_err() {
+                return Err(DerError::UnsupportedTag);
+            }
+        }
+        0x12 => {
+            if !v.iter().all(|&b| b.is_ascii_digit() || b == b' ') {
+                return Err(DerError::UnsupportedTag);
+            }
+        }
+        tag::PRINTABLE_STRING => {
+            if !v.iter().copied().all(is_x509_printable_byte) {
+                return Err(DerError::UnsupportedTag);
+            }
+        }
+        tag::IA5_STRING => {
+            if !v.iter().all(u8::is_ascii) {
+                return Err(DerError::UnsupportedTag);
+            }
+        }
+        0x1A => {
+            if !v.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+                return Err(DerError::UnsupportedTag);
+            }
+        }
+        tag::UTC_TIME | tag::GENERALIZED_TIME => {
+            let _ = parse_x509_time(&mut DerReader::new(raw_tlv))?;
+        }
+        0x1C => {
+            let (chunks, rem) = v.as_chunks::<4>();
+            if !rem.is_empty() {
+                return Err(DerError::UnsupportedTag);
+            }
+            for &chunk in chunks {
+                let cp = u32::from_be_bytes(chunk);
+                if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                    return Err(DerError::UnsupportedTag);
+                }
+            }
+        }
+        0x1E => {
+            let (chunks, rem) = v.as_chunks::<2>();
+            if !rem.is_empty() {
+                return Err(DerError::UnsupportedTag);
+            }
+            for &chunk in chunks {
+                let cp = u16::from_be_bytes(chunk);
+                if (0xD800..=0xDFFF).contains(&cp)
+                    || (0xFDD0..=0xFDEF).contains(&cp)
+                    || cp == 0xFFFE
+                    || cp == 0xFFFF
+                {
+                    return Err(DerError::UnsupportedTag);
+                }
+            }
+        }
+        _ => return Err(DerError::UnsupportedTag),
+    }
+    Ok(())
+}
+
+fn validate_spki_body(spki_body: &[u8]) -> Result<(), X509Error> {
     let mut sr = DerReader::new(spki_body);
     let alg_body = sr.read_tagged(tag::SEQUENCE)?;
     let mut ar = DerReader::new(alg_body);
-    let _alg_oid = ar.read_oid()?;
-    if !ar.is_empty() {
-        let _params = ar.read_tlv()?;
+    let alg_oid = ar.read_oid()?;
+    let pk_bytes = sr.read_bit_string_bytes()?;
+    sr.finish()?;
+
+    if alg_oid == oid::RSA_ENCRYPTION {
+        ar.read_null()?;
         ar.finish()?;
+        validate_rsa_pkcs1_pubkey_der(pk_bytes)?;
+    } else if alg_oid == oid::RSASSA_PSS {
+        if !ar.is_empty() {
+            let _ = parse_rsassa_pss_params(&mut ar).map_err(|_| X509Error::InvalidPublicKey)?;
+            ar.finish()?;
+        }
+        validate_rsa_pkcs1_pubkey_der(pk_bytes)?;
+    } else if alg_oid == oid::EC_PUBLIC_KEY {
+        let curve_oid = ar.read_oid()?;
+        ar.finish()?;
+        if curve_oid == oid::SECP256R1 {
+            let _ = EcdsaP256VerifyingKey::from_sec1_bytes(pk_bytes)
+                .map_err(|_| X509Error::InvalidPublicKey)?;
+        } else if curve_oid == oid::SECP384R1 {
+            let _ = EcdsaP384VerifyingKey::from_sec1_bytes(pk_bytes)
+                .map_err(|_| X509Error::InvalidPublicKey)?;
+        } else {
+            return Err(X509Error::UnsupportedAlgorithm);
+        }
+    } else if alg_oid == oid::ED25519 {
+        ar.finish()?;
+        let arr: &[u8; 32] = pk_bytes
+            .try_into()
+            .map_err(|_| X509Error::InvalidPublicKey)?;
+        let _ = Ed25519VerifyingKey::from_bytes(arr).map_err(|_| X509Error::InvalidPublicKey)?;
+    } else if alg_oid == oid::ML_DSA_44 {
+        ar.finish()?;
+        if pk_bytes.len() != MlDsa44VerifyingKey::LEN {
+            return Err(X509Error::InvalidPublicKey);
+        }
+    } else if alg_oid == oid::ML_DSA_65 {
+        ar.finish()?;
+        if pk_bytes.len() != MlDsa65VerifyingKey::LEN {
+            return Err(X509Error::InvalidPublicKey);
+        }
+    } else if alg_oid == oid::ML_DSA_87 {
+        ar.finish()?;
+        if pk_bytes.len() != MlDsa87VerifyingKey::LEN {
+            return Err(X509Error::InvalidPublicKey);
+        }
+    } else {
+        return Err(X509Error::UnsupportedAlgorithm);
     }
-    let (_unused, _pk_bytes) = sr.read_bit_string()?;
-    sr.finish()
+    Ok(())
+}
+
+fn validate_rsa_pkcs1_pubkey_der(pk_bytes: &[u8]) -> Result<(), X509Error> {
+    let mut pr = DerReader::new(pk_bytes);
+    let (n, e) = pr
+        .read_sequence(|seq| {
+            let n = seq.read_positive_integer()?;
+            let e = seq.read_positive_integer()?;
+            Ok((n, e))
+        })
+        .map_err(|_| X509Error::InvalidPublicKey)?;
+    pr.finish().map_err(|_| X509Error::InvalidPublicKey)?;
+    if n.is_empty() || e.is_empty() || n.first() == Some(&0) || e.first() == Some(&0) {
+        return Err(X509Error::InvalidPublicKey);
+    }
+    Ok(())
 }
 
 const fn validate_implicit_bit_string(body: &[u8]) -> Result<(), DerError> {
@@ -1035,11 +1308,22 @@ fn parse_aki_der(val: &[u8]) -> Result<Option<&[u8]>, X509Error> {
     } else {
         None
     };
-    if ar.peek_tag() == Some(tag::context_constructed(1)) {
-        let _ = ar.read_tagged(tag::context_constructed(1))?;
-    }
-    if ar.peek_tag() == Some(tag::context_primitive(2)) {
-        let _ = ar.read_tagged(tag::context_primitive(2))?;
+    let has_issuer = if ar.peek_tag() == Some(tag::context_constructed(1)) {
+        let iss = ar.read_tagged(tag::context_constructed(1))?;
+        validate_general_names_body(iss, false)?;
+        true
+    } else {
+        false
+    };
+    let has_serial = if ar.peek_tag() == Some(tag::context_primitive(2)) {
+        let ser = ar.read_tagged(tag::context_primitive(2))?;
+        validate_implicit_integer(ser).map_err(|_| X509Error::InvalidExtension)?;
+        true
+    } else {
+        false
+    };
+    if has_issuer != has_serial {
+        return Err(X509Error::InvalidExtension);
     }
     ar.finish()?;
     Ok(key_id)
@@ -1387,14 +1671,210 @@ pub fn x509_names_equal(a_raw: &[u8], b_raw: &[u8]) -> bool {
     sra.is_empty() && srb.is_empty()
 }
 
+#[inline]
+const fn is_ipv4_mapped_ipv6(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, _, _, _, _, ..]
+    )
+}
+
+const fn is_valid_cidr_mask(mut mask: &[u8]) -> bool {
+    let mut seen_zero = false;
+    while let Some((&b, next)) = mask.split_first() {
+        mask = next;
+        if seen_zero {
+            if b != 0 {
+                return false;
+            }
+        } else {
+            match b {
+                0xFF => {}
+                0x00 | 0x80 | 0xC0 | 0xE0 | 0xF0 | 0xF8 | 0xFC | 0xFE => seen_zero = true,
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn validate_general_name(t: u8, v: &[u8], is_constraint: bool) -> Result<(), X509Error> {
+    match t {
+        0xA0 => {
+            let mut or = DerReader::new(v);
+            let _ = or.read_oid().map_err(|_| X509Error::InvalidExtension)?;
+            let inner = or
+                .read_tagged(tag::context_constructed(0))
+                .map_err(|_| X509Error::InvalidExtension)?;
+            or.finish().map_err(|_| X509Error::InvalidExtension)?;
+            validate_x509_any_tlv(inner, 0).map_err(|_| X509Error::InvalidExtension)?;
+        }
+        0x81 | 0x82 | 0x86 => {
+            if !v.iter().all(|&b| b.is_ascii() && b != 0) {
+                return Err(X509Error::InvalidExtension);
+            }
+        }
+        0xA3 | 0xA5 => {
+            validate_der_children(v, 0).map_err(|_| X509Error::InvalidExtension)?;
+        }
+        0xA4 => {
+            let mut dr = DerReader::new(v);
+            let name_body = dr
+                .read_tagged(tag::SEQUENCE)
+                .map_err(|_| X509Error::InvalidExtension)?;
+            dr.finish().map_err(|_| X509Error::InvalidExtension)?;
+            validate_x509_name_body(name_body, true).map_err(|_| X509Error::InvalidExtension)?;
+        }
+        0x87 => {
+            if is_constraint {
+                let mask = match v.len() {
+                    8 => v.get(4..8).ok_or(X509Error::InvalidExtension)?,
+                    32 => {
+                        if is_ipv4_mapped_ipv6(v) {
+                            return Err(X509Error::InvalidExtension);
+                        }
+                        v.get(16..32).ok_or(X509Error::InvalidExtension)?
+                    }
+                    _ => return Err(X509Error::InvalidExtension),
+                };
+                if !is_valid_cidr_mask(mask) {
+                    return Err(X509Error::InvalidExtension);
+                }
+            } else if v.len() == 16 {
+                if is_ipv4_mapped_ipv6(v) {
+                    return Err(X509Error::InvalidExtension);
+                }
+            } else if v.len() != 4 {
+                return Err(X509Error::InvalidExtension);
+            }
+        }
+        0x88 => {
+            validate_implicit_oid(v).map_err(|_| X509Error::InvalidExtension)?;
+        }
+        _ => return Err(X509Error::InvalidExtension),
+    }
+    Ok(())
+}
+
+fn validate_general_names_body(body: &[u8], is_constraint: bool) -> Result<(), X509Error> {
+    if body.is_empty() {
+        return Err(X509Error::InvalidExtension);
+    }
+    let mut sr = DerReader::new(body);
+    while !sr.is_empty() {
+        let (t, v) = sr.read_tlv()?;
+        validate_general_name(t, v, is_constraint)?;
+    }
+    Ok(())
+}
+
 fn validate_san_der(val: &[u8]) -> Result<(), X509Error> {
     let mut r = DerReader::new(val);
     let body = r.read_tagged(tag::SEQUENCE)?;
     r.finish()?;
+    validate_general_names_body(body, false)
+}
+
+fn validate_aia_der(val: &[u8]) -> Result<(), X509Error> {
+    let mut r = DerReader::new(val);
+    let body = r.read_tagged(tag::SEQUENCE)?;
+    r.finish()?;
+    if body.is_empty() {
+        return Err(X509Error::InvalidExtension);
+    }
     let mut sr = DerReader::new(body);
     while !sr.is_empty() {
-        let _ = sr.read_tlv()?;
+        let ad = sr.read_tagged(tag::SEQUENCE)?;
+        let mut ar = DerReader::new(ad);
+        let _method = ar.read_oid()?;
+        let (loc_t, loc_v) = ar.read_tlv()?;
+        ar.finish()?;
+        validate_general_name(loc_t, loc_v, false)?;
     }
+    Ok(())
+}
+
+fn validate_crl_dp_der(val: &[u8]) -> Result<(), X509Error> {
+    let mut r = DerReader::new(val);
+    let body = r.read_tagged(tag::SEQUENCE)?;
+    r.finish()?;
+    if body.is_empty() {
+        return Err(X509Error::InvalidExtension);
+    }
+    let mut sr = DerReader::new(body);
+    while !sr.is_empty() {
+        let dp = sr.read_tagged(tag::SEQUENCE)?;
+        validate_der_children(dp, 0).map_err(|_| X509Error::InvalidExtension)?;
+    }
+    Ok(())
+}
+
+fn validate_cert_policies_der(val: &[u8]) -> Result<(), X509Error> {
+    let mut r = DerReader::new(val);
+    let body = r.read_tagged(tag::SEQUENCE)?;
+    r.finish()?;
+    if body.is_empty() {
+        return Err(X509Error::InvalidExtension);
+    }
+    let mut seen: InlineVec<&[u8], MAX_EXTENSIONS> = InlineVec::new();
+    let mut sr = DerReader::new(body);
+    while !sr.is_empty() {
+        let pi = sr.read_tagged(tag::SEQUENCE)?;
+        let mut pr = DerReader::new(pi);
+        let p_oid = pr.read_oid()?;
+        if seen.as_slice().contains(&p_oid) || seen.try_push(p_oid).is_err() {
+            return Err(X509Error::InvalidExtension);
+        }
+        if !pr.is_empty() {
+            let quals = pr.read_tagged(tag::SEQUENCE)?;
+            validate_der_children(quals, 0).map_err(|_| X509Error::InvalidExtension)?;
+            pr.finish()?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_policy_mappings_der(val: &[u8]) -> Result<(), X509Error> {
+    let mut r = DerReader::new(val);
+    let body = r.read_tagged(tag::SEQUENCE)?;
+    r.finish()?;
+    if body.is_empty() {
+        return Err(X509Error::InvalidExtension);
+    }
+    let mut sr = DerReader::new(body);
+    while !sr.is_empty() {
+        let pm = sr.read_tagged(tag::SEQUENCE)?;
+        let mut pr = DerReader::new(pm);
+        let _ = pr.read_oid()?;
+        let _ = pr.read_oid()?;
+        pr.finish()?;
+    }
+    Ok(())
+}
+
+fn validate_policy_constraints_der(val: &[u8]) -> Result<(), X509Error> {
+    let mut r = DerReader::new(val);
+    let body = r.read_tagged(tag::SEQUENCE)?;
+    r.finish()?;
+    if body.is_empty() {
+        return Err(X509Error::InvalidExtension);
+    }
+    let mut pr = DerReader::new(body);
+    if pr.peek_tag() == Some(tag::context_primitive(0)) {
+        let v = pr.read_tagged(tag::context_primitive(0))?;
+        validate_implicit_integer(v).map_err(|_| X509Error::InvalidExtension)?;
+        if v.first().is_some_and(|&b| (b & 0x80) != 0) {
+            return Err(X509Error::InvalidExtension);
+        }
+    }
+    if pr.peek_tag() == Some(tag::context_primitive(1)) {
+        let v = pr.read_tagged(tag::context_primitive(1))?;
+        validate_implicit_integer(v).map_err(|_| X509Error::InvalidExtension)?;
+        if v.first().is_some_and(|&b| (b & 0x80) != 0) {
+            return Err(X509Error::InvalidExtension);
+        }
+    }
+    pr.finish()?;
     Ok(())
 }
 
@@ -1431,12 +1911,7 @@ fn validate_subtrees(bytes: &[u8]) -> Result<(), X509Error> {
         if !sr.is_empty() {
             return Err(X509Error::InvalidExtension);
         }
-        if t == 0x82 && core::str::from_utf8(v).is_err() {
-            return Err(X509Error::InvalidExtension);
-        }
-        if t == 0x87 && v.len() != 8 && v.len() != 32 {
-            return Err(X509Error::InvalidExtension);
-        }
+        validate_general_name(t, v, true)?;
     }
     Ok(())
 }

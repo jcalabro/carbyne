@@ -419,7 +419,7 @@ pub async fn send_all_on_conn<'a>(
     conn: &TcpConn,
     mut buf: IoBuf<'a>,
     deadline: Option<Deadline>,
-    zero_copy: bool,
+    mut zero_copy: bool,
 ) -> (Result<(), SendAllError>, IoBuf<'a>) {
     let total = buf.len();
     let mut written = 0usize;
@@ -479,6 +479,9 @@ pub async fn send_all_on_conn<'a>(
             }
             Ok(n) => {
                 written = written.saturating_add(n as usize);
+            }
+            Err(Errno::ENOMEM | Errno::EOPNOTSUPP) if zero_copy => {
+                zero_copy = false;
             }
             Err(err) => {
                 return (

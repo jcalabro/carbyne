@@ -2572,7 +2572,10 @@ impl<'a> LinuxUring<'a> {
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = len.min(dma_len);
                 sqe.op_flags = flags | MSG_NOSIGNAL;
-                if zero_copy && self.caps.op_send_zc {
+                if zero_copy
+                    && self.caps.op_send_zc
+                    && self.buf_reg_mode != BufRegMode::UnpinnedFallback
+                {
                     sqe.opcode = IORING_OP_SEND_ZC;
                     if self.caps.recvsend_fixed_buf
                         && let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index)

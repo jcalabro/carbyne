@@ -4671,19 +4671,107 @@ fn test_webpki_dag_path_building_and_indexed_trust_store(sub_part: u8) {
                 );
             }
             let mesh_sn = ServerName::parse("mesh.example.test").expect("mesh sn");
-            let t_start = rcore_sys::monotonic_nanos().unwrap_or(0);
             let mesh_res = verify_cert_chain(
                 &mesh_chain,
                 &indexed_store,
                 now,
                 VerifyPurpose::ServerAuth(&mesh_sn),
             );
-            let elapsed_ns = rcore_sys::monotonic_nanos()
-                .unwrap_or(0)
-                .saturating_sub(t_start);
             invariant!(mesh_res.is_err());
-            // Even in unoptimized debug builds, <= 16 Ed25519 checks complete well under 15 ms (< 1 ms in release).
-            invariant!(elapsed_ns < 25_000_000);
+
+            // Exact deterministic proof of `MAX_PATH_SIGNATURE_CHECKS = 16` budget boundary
+            // (zero wall-clock flakiness under QEMU TCG emulation):
+            // - 15 decoy roots + 1 valid root (16th signature check) -> `Ok`
+            // - 16 decoy roots + 1 valid root (17th signature check) -> `Err(BadSignature)`
+            let real_mesh_root_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+            let real_mesh_root_der = alloc_cert_in(
+                &mut arena,
+                &CertBuilderParams {
+                    serial: 6100,
+                    subject_cn: "Budget CA",
+                    issuer_cn: "Budget CA",
+                    not_before: nb,
+                    not_after: na,
+                    is_ca: true,
+                    path_len: None,
+                    server_auth: false,
+                    client_auth: false,
+                    san_dns: &[],
+                    san_ips: &[],
+                },
+                &real_mesh_root_sk,
+                &real_mesh_root_sk,
+                &mut rng,
+            );
+            let budget_leaf_der = alloc_cert_in(
+                &mut arena,
+                &CertBuilderParams {
+                    serial: 6101,
+                    subject_cn: "mesh.example.test",
+                    issuer_cn: "Budget CA",
+                    not_before: nb,
+                    not_after: na,
+                    is_ca: false,
+                    path_len: None,
+                    server_auth: true,
+                    client_auth: false,
+                    san_dns: &["mesh.example.test"],
+                    san_ips: &[],
+                },
+                &mesh_leaf_sk,
+                &real_mesh_root_sk,
+                &mut rng,
+            );
+            let mut decoys: [&[u8]; 17] = [&[]; 17];
+            for (di, slot) in decoys.iter_mut().take(16).enumerate() {
+                let dk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
+                *slot = alloc_cert_in(
+                    &mut arena,
+                    &CertBuilderParams {
+                        serial: 6200 + di as u64,
+                        subject_cn: "Budget CA",
+                        issuer_cn: "Budget CA",
+                        not_before: nb,
+                        not_after: na,
+                        is_ca: true,
+                        path_len: None,
+                        server_auth: false,
+                        client_auth: false,
+                        san_dns: &[],
+                        san_ips: &[],
+                    },
+                    &dk,
+                    &dk,
+                    &mut rng,
+                );
+            }
+            let mut roots_16: [&[u8]; 16] = [&[]; 16];
+            roots_16[..15].copy_from_slice(&decoys[..15]);
+            roots_16[15] = real_mesh_root_der;
+            let store_16 = TrustStore::from_der_slice(&roots_16).expect("store 16");
+            invariant!(
+                verify_cert_chain(
+                    &[budget_leaf_der],
+                    &store_16,
+                    now,
+                    VerifyPurpose::ServerAuth(&mesh_sn),
+                )
+                .is_ok(),
+                "16th signature check within MAX_PATH_SIGNATURE_CHECKS must succeed"
+            );
+
+            decoys[16] = real_mesh_root_der;
+            let store_17 = TrustStore::from_der_slice(&decoys).expect("store 17");
+            invariant!(
+                verify_cert_chain(
+                    &[budget_leaf_der],
+                    &store_17,
+                    now,
+                    VerifyPurpose::ServerAuth(&mesh_sn),
+                )
+                .is_err(),
+                "17th signature check past MAX_PATH_SIGNATURE_CHECKS must halt and fail"
+            );
         }
     }
 
@@ -5903,6 +5991,30 @@ fn test_task7_fuzzer_regressions() {
         parse_cert_der(&bad_name_root[..root_der.len()]).is_err(),
         "Malformed RFC 5280 Name AttributeTypeAndValue tag must be rejected"
     );
+
+    // 1b. Regression for `x509_diff_oracle` case #327315: flipping `AttributeValue` tag
+    //     from `PrintableString` (`0x13`) to `UTCTime` (`0x17`), primitive `SEQUENCE` (`0x10`),
+    //     or invalid `UTF8String` (`0x0C` + `0xFF`) must be rejected by `parse_cert_der`!
+    let attr_val_tag_pos = rdn_pos + set_oid_needle.len();
+    for bad_tag in [0x17u8, 0x10u8, 0x23u8] {
+        let mut bad_val_root = [0u8; 1024];
+        bad_val_root[..root_der.len()].copy_from_slice(root_der);
+        bad_val_root[attr_val_tag_pos] = bad_tag;
+        invariant!(
+            parse_cert_der(&bad_val_root[..root_der.len()]).is_err(),
+            "Malformed X.690 AttributeValue universal tag must be rejected"
+        );
+    }
+    {
+        let mut bad_utf8_root = [0u8; 1024];
+        bad_utf8_root[..root_der.len()].copy_from_slice(root_der);
+        bad_utf8_root[attr_val_tag_pos] = 0x0C; // UTF8String
+        bad_utf8_root[attr_val_tag_pos + 2] = 0xFF; // invalid UTF-8 byte
+        invariant!(
+            parse_cert_der(&bad_utf8_root[..root_der.len()]).is_err(),
+            "Invalid UTF8String inside X.509 Name must be rejected"
+        );
+    }
 
     // 2. Regression for `tls_fuzz` pre-auth & post-fatal-alert `read_app_data` / `step_connected_rx`
     //    zero-plaintext-leak invariant:

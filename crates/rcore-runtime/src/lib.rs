@@ -2612,19 +2612,26 @@ impl<'a> ShardCtx<'a> {
     pub async fn send_some(
         self,
         conn: &TcpConn,
-        buf: IoBuf<'a>,
+        mut buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-        zero_copy: bool,
+        mut zero_copy: bool,
     ) -> (Result<usize, Errno>, IoBuf<'a>) {
-        #[allow(clippy::cast_possible_truncation)]
-        let sub = Submission::send(conn, buf.len() as u32, 0, zero_copy);
-        let (res, dma) = self
-            .submit_io(sub, DmaResource::WriteBuf(buf), deadline)
-            .await;
-        let Some(out_buf) = dma.into_io_buf() else {
-            rcore_sys::exit(134);
-        };
-        (res.map(|n| n as usize), out_buf)
+        loop {
+            #[allow(clippy::cast_possible_truncation)]
+            let sub = Submission::send(conn, buf.len() as u32, 0, zero_copy);
+            let (res, dma) = self
+                .submit_io(sub, DmaResource::WriteBuf(buf), deadline)
+                .await;
+            let Some(out_buf) = dma.into_io_buf() else {
+                rcore_sys::exit(134);
+            };
+            if zero_copy && matches!(res, Err(Errno::ENOMEM | Errno::EOPNOTSUPP)) {
+                zero_copy = false;
+                buf = out_buf;
+                continue;
+            }
+            return (res.map(|n| n as usize), out_buf);
+        }
     }
 
     /// Transmits all `buf.len()` bytes on `conn` across any short writes, returning exact `bytes_written` on error.
