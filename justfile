@@ -17,7 +17,7 @@ verify-crate crate:
 
 # Format only modified Rust files (<0.1s) for fast inner-loop commits
 fmt-diff:
-    git status --porcelain -- 'crates/*.rs' | awk '{print $NF}' | xargs -r rustfmt --edition 2024
+    git status --porcelain -- 'crates/*.rs' 'providers/*.rs' | awk '{print $NF}' | xargs -r rustfmt --edition 2024
 
 # Verify umbrella crate compiles with --no-default-features and selective feature subsets
 check-features:
@@ -46,12 +46,12 @@ test:
 
 # Format all Rust and Python code (single rustfmt invocation avoids parallel child-mod write races)
 fmt:
-    find crates -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
+    find crates providers -path '*/target' -prune -o -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024
     bash ./scripts/with-nix-env.sh default ty ruff format scripts/*.py
 
 # Check Rust and Python formatting without modifying files
 fmt-check:
-    find crates -name '*.rs' -print0 | xargs -0 -P0 -n4 rustfmt --edition 2024 --check
+    find crates providers -path '*/target' -prune -o -name '*.rs' -print0 | xargs -0 -P0 -n4 rustfmt --edition 2024 --check
     bash ./scripts/with-nix-env.sh default ty ruff format --check scripts/*.py
 
 # Lint and typecheck all Rust and Python code with all warnings denied
@@ -65,6 +65,14 @@ lint:
     cargo clippy --workspace --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --lib --bins --tests --benches --examples -- -D warnings
     wait "$ruff_pid"
     wait "$ty_pid"
+
+# Lint each external crypto provider backend in providers/ with all warnings denied
+lint-providers:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for feature in aws-lc boring openssl rustcrypto; do
+        bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo clippy --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features "$feature" --tests -- -D warnings
+    done
 
 # Statically verify ELF headers, ABI notes, W^X, CFI frames, and multi-version ISA purity
 verify-elf:
@@ -122,13 +130,14 @@ test-providers:
     bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features openssl -- --nocapture
     bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features rustcrypto -- --nocapture
 
-# Run all fast checks (format, lint, features, build, test, ELF verification)
+# Run all fast checks (format, lint, provider lint, features, build, test, ELF verification)
 check:
     #!/usr/bin/env bash
     set -euo pipefail
     just fmt-check &
     fmt_pid=$!
     just lint
+    just lint-providers
     just check-features
     just build
     just test
