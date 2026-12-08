@@ -2305,21 +2305,26 @@ pub unsafe fn c_string_len(s: *const u8) -> usize {
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), not(feature = "hosted")))]
 static AUXV_HWCAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), not(feature = "hosted")))]
 static AUXV_HWCAP2: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(all(target_os = "linux", not(test), not(miri)))]
+#[cfg(all(target_os = "linux", not(test), not(miri), not(feature = "hosted")))]
 pub(crate) fn init_auxv_hwcaps(hwcap: usize, hwcap2: usize) {
     AUXV_HWCAP.store(hwcap, core::sync::atomic::Ordering::Relaxed);
     AUXV_HWCAP2.store(hwcap2, core::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 pub use symbols::__rcore_mem_anchor;
 
-#[cfg(all(not(test), not(miri)))]
+#[cfg(any(test, miri, feature = "hosted"))]
+#[doc(hidden)]
+#[allow(clippy::missing_const_for_fn)]
+pub extern "C" fn __rcore_mem_anchor() {}
+
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 #[allow(unsafe_code)]
 mod symbols {
     use core::ffi::{c_char, c_int, c_void};

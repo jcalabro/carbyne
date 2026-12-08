@@ -94,6 +94,28 @@
             GOTOOLCHAIN = "local";
           } // pythonEnv);
 
+          providers = pkgs.mkShell ({
+            packages = [
+              rustToolchain
+              pkgs.just
+              pkgs.cmake
+              pkgs.ninja
+              pkgs.perl
+              pkgs.pkg-config
+              pkgs.go
+              pkgs.clang
+              pkgs.llvmPackages.libclang
+              pkgs.openssl
+              pkgs.openssl.dev
+            ];
+
+            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
+            OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
+            GOTOOLCHAIN = "local";
+          } // pythonEnv);
+
           interop = pkgs.mkShellNoCC ({
             packages = [
               rustToolchain

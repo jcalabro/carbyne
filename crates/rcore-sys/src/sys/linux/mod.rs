@@ -69,16 +69,16 @@ const CLOCK_MONOTONIC: usize = 1;
 #[cfg(not(miri))]
 const RUSAGE_SELF: usize = 0;
 
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 pub use arch::_start as __rcore_start;
 
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 #[allow(unsafe_code)]
 unsafe extern "Rust" {
     fn __rcore_main(args: crate::ProcessArgs) -> i32;
 }
 
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 #[allow(unsafe_code)]
 extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
     // SAFETY: `initial_sp` is the unmodified stack pointer handed to `_start` by

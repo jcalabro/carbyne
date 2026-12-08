@@ -193,6 +193,7 @@ static CACHED_FEATURES: AtomicU64 = AtomicU64::new(UNINIT_SENTINEL);
 
 /// Initializes the cached [`CpuFeatures`] during `_start` from Linux ELF `auxv` values.
 #[inline]
+#[cfg(not(feature = "hosted"))]
 pub(crate) fn init_from_auxv(hwcap: usize, hwcap2: usize) {
     let _ = detect_and_cache(hwcap, hwcap2);
 }

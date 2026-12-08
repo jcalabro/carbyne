@@ -115,6 +115,13 @@ sim *args:
 test-qemu *args="":
     bash ./scripts/with-nix-env.sh qemu qemu-system-x86_64 uv run --no-project --script ./scripts/qemu_matrix.py {{args}}
 
+# Test external crypto provider adapters (aws-lc-rs, boring, rustcrypto, openssl) in providers/
+test-providers:
+    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/rcore-crypto-providers/Cargo.toml --features aws-lc -- --nocapture
+    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/rcore-crypto-providers/Cargo.toml --features boring -- --nocapture
+    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/rcore-crypto-providers/Cargo.toml --features openssl -- --nocapture
+    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/rcore-crypto-providers/Cargo.toml --features rustcrypto -- --nocapture
+
 # Run all fast checks (format, lint, features, build, test, ELF verification)
 check:
     #!/usr/bin/env bash

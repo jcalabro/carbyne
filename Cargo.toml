@@ -27,6 +27,7 @@ members = [
     "crates/rcore-sim",
     "crates/rcore",
 ]
+exclude = ["providers"]
 
 [workspace.package]
 version = "0.1.0"

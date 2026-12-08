@@ -108,7 +108,7 @@ pub(super) const SYS_OPENAT2: usize = 437;
 #[cfg(not(miri))]
 pub(super) const SYS_FUTEX_WAITV: usize = 449;
 
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 unsafe extern "C" {
     pub fn _start() -> !;
 }
@@ -120,7 +120,7 @@ unsafe extern "C" {
 // Both `.note.ABI-tag` and `_start` live in the same assembly unit so that
 // whenever the linker extracts `_start` from `librcore.rlib`, the ELF Linux
 // ABI note is guaranteed to be linked into the executable as well.
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 global_asm!(
     // ------------------------------------------------------------------------
     // ELF `.note.ABI-tag` (`PT_NOTE`, `NT_GNU_ABI_TAG`)

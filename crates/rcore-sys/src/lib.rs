@@ -93,7 +93,7 @@ pub fn exit(code: i32) -> ! {
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use mem::__rcore_mem_anchor;
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use sys::__rcore_start;
@@ -135,7 +135,7 @@ macro_rules! entry {
     };
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "hosted")))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     let _ = write_stderr_all(b"panic\n");

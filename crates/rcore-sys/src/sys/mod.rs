@@ -5,7 +5,7 @@ mod linux;
 #[doc(hidden)]
 pub use linux::__rcore_miri_start;
 
-#[cfg(all(target_os = "linux", not(test), not(miri)))]
+#[cfg(all(target_os = "linux", not(test), not(miri), not(feature = "hosted")))]
 #[doc(hidden)]
 pub use linux::__rcore_start;
 

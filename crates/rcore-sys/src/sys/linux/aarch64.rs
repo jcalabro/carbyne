@@ -108,7 +108,7 @@ pub(super) const SYS_OPENAT2: usize = 437;
 #[cfg(not(miri))]
 pub(super) const SYS_FUTEX_WAITV: usize = 449;
 
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 unsafe extern "C" {
     pub fn _start() -> !;
 }
@@ -116,7 +116,7 @@ unsafe extern "C" {
 // ============================================================================
 // Linux AArch64 ELF ABI Note & Process Entrypoint (`_start`)
 // ============================================================================
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 global_asm!(
     // ------------------------------------------------------------------------
     // ELF `.note.ABI-tag` (`PT_NOTE`, `NT_GNU_ABI_TAG`)
