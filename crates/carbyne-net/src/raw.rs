@@ -5,6 +5,7 @@ use super::socket::{SocketAddr, SocketAddrV4, SocketAddrV6};
 
 /// Linux `AF_INET` address family.
 pub const AF_INET: u16 = 2;
+
 /// Linux `AF_INET6` address family.
 pub const AF_INET6: u16 = 10;
 
@@ -13,8 +14,10 @@ pub const AF_INET6: u16 = 10;
 pub enum RawSockAddrError {
     /// Address family field was not `AF_INET` or `AF_INET6`.
     UnsupportedFamily(u16),
+
     /// Supplied `socklen` was smaller than the address family's struct size.
     LengthTooSmall,
+
     /// Supplied `socklen` exceeded `size_of::<SockAddrStorage>()`.
     LengthTooLarge,
 }
@@ -60,6 +63,7 @@ impl SockAddrIn {
         if self.sin_family != AF_INET {
             return Err(RawSockAddrError::UnsupportedFamily(self.sin_family));
         }
+
         Ok(SocketAddrV4::new(
             Ipv4Addr::from_octets(self.sin_addr),
             u16::from_be(self.sin_port_be),
@@ -121,6 +125,7 @@ impl SockAddrIn6 {
         if self.sin6_family != AF_INET6 {
             return Err(RawSockAddrError::UnsupportedFamily(self.sin6_family));
         }
+
         Ok(SocketAddrV6::new(
             Ipv6Addr::from_octets(self.sin6_addr),
             u16::from_be(self.sin6_port_be),
@@ -137,6 +142,7 @@ impl SockAddrIn6 {
         let [fl0, fl1, fl2, fl3] = self.sin6_flowinfo_be.to_ne_bytes();
         let a = self.sin6_addr;
         let [s0, s1, s2, s3] = self.sin6_scope_id.to_ne_bytes();
+
         [
             f0, f1, p0, p1, fl0, fl1, fl2, fl3, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
             a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], s0, s1, s2, s3,
@@ -182,6 +188,7 @@ impl SockAddrStorage {
         if let Some(dst) = storage.bytes.first_chunk_mut::<16>() {
             *dst = SockAddrIn::from_socket_addr(addr).to_bytes();
         }
+
         (storage, SockAddrIn::SIZE)
     }
 
@@ -192,6 +199,7 @@ impl SockAddrStorage {
         if let Some(dst) = storage.bytes.first_chunk_mut::<28>() {
             *dst = SockAddrIn6::from_socket_addr(addr).to_bytes();
         }
+
         (storage, SockAddrIn6::SIZE)
     }
 
@@ -227,18 +235,22 @@ impl SockAddrStorage {
         if socklen > Self::SIZE {
             return Err(RawSockAddrError::LengthTooLarge);
         }
+
         if socklen < 2 {
             return Err(RawSockAddrError::LengthTooSmall);
         }
+
         let family = self.family();
         match family {
             AF_INET => {
                 if socklen < SockAddrIn::SIZE {
                     return Err(RawSockAddrError::LengthTooSmall);
                 }
+
                 let Some(&raw) = self.bytes.first_chunk::<16>() else {
                     return Err(RawSockAddrError::LengthTooSmall);
                 };
+
                 match SockAddrIn::from_bytes(raw).to_socket_addr() {
                     Ok(v4) => Ok(SocketAddr::V4(v4)),
                     Err(e) => Err(e),
@@ -248,9 +260,11 @@ impl SockAddrStorage {
                 if socklen < SockAddrIn6::SIZE {
                     return Err(RawSockAddrError::LengthTooSmall);
                 }
+
                 let Some(&raw) = self.bytes.first_chunk::<28>() else {
                     return Err(RawSockAddrError::LengthTooSmall);
                 };
+
                 match SockAddrIn6::from_bytes(raw).to_socket_addr() {
                     Ok(v6) => Ok(SocketAddr::V6(v6)),
                     Err(e) => Err(e),

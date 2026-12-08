@@ -61,13 +61,16 @@ impl Xxh32 {
                 if let Some(dst) = self.buf.get_mut(self.buf_len..self.buf_len + input.len()) {
                     dst.copy_from_slice(input);
                 }
+
                 self.buf_len += input.len();
                 return;
             }
+
             let (head, rest) = input.split_at(need);
             if let Some(dst) = self.buf.get_mut(self.buf_len..16) {
                 dst.copy_from_slice(head);
             }
+
             self.process_stripe(&self.buf.clone());
             self.buf_len = 0;
             input = rest;
@@ -77,10 +80,12 @@ impl Xxh32 {
         for stripe in stripes {
             self.process_stripe(stripe);
         }
+
         if !rem.is_empty() {
             if let Some(dst) = self.buf.get_mut(..rem.len()) {
                 dst.copy_from_slice(rem);
             }
+
             self.buf_len = rem.len();
         }
     }
@@ -105,6 +110,7 @@ impl Xxh32 {
         } else {
             self.seed.wrapping_add(PRIME32_5)
         };
+
         h = h.wrapping_add(self.total_len as u32);
         finalize_tail(h, self.buf.get(..self.buf_len).unwrap_or(&[]))
     }
@@ -120,12 +126,14 @@ fn finalize_tail(mut h: u32, rem: &[u8]) -> u32 {
             .rotate_left(17)
             .wrapping_mul(PRIME32_4);
     }
+
     for &b in tail {
         h = h
             .wrapping_add(u32::from(b).wrapping_mul(PRIME32_5))
             .rotate_left(11)
             .wrapping_mul(PRIME32_1);
     }
+
     avalanche32(h)
 }
 
@@ -146,6 +154,7 @@ pub fn xxh32(input: &[u8], seed: u32) -> u32 {
             v3 = round32(v3, u32::from_le_bytes([a[8], a[9], a[10], a[11]]));
             v4 = round32(v4, u32::from_le_bytes([a[12], a[13], a[14], a[15]]));
         }
+
         let acc = v1
             .rotate_left(1)
             .wrapping_add(v2.rotate_left(7))
@@ -156,6 +165,7 @@ pub fn xxh32(input: &[u8], seed: u32) -> u32 {
     } else {
         seed.wrapping_add(PRIME32_5)
     };
+
     h = h.wrapping_add(input.len() as u32);
     finalize_tail(h, input)
 }

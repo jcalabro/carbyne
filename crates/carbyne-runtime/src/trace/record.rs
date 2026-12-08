@@ -121,12 +121,14 @@ impl FieldValue<'_> {
                 if s.len() > u16::MAX as usize {
                     return None;
                 }
+
                 2usize.wrapping_add(s.len())
             }
             Self::Bytes(b) => {
                 if b.len() > u16::MAX as usize {
                     return None;
                 }
+
                 2usize.wrapping_add(b.len())
             }
             Self::Ipv4(_) => 4,
@@ -135,6 +137,7 @@ impl FieldValue<'_> {
             Self::SocketAddr(SocketAddr::V6(_)) => 26,
             Self::Errno(_) => 2,
         };
+
         Some(1usize.wrapping_add(payload))
     }
 }
@@ -240,6 +243,7 @@ impl fmt::Display for DecodeError {
             Self::InvalidBool(_) => "invalid boolean byte in trace field",
             Self::FrameLengthMismatch => "trace record frame length mismatch",
         };
+
         f.pad(msg)
     }
 }
@@ -290,6 +294,7 @@ impl<'a> Iterator for FieldIter<'a> {
         if self.remaining == 0 {
             return None;
         }
+
         self.remaining = self.remaining.wrapping_sub(1);
         Some(decode_single_field(&mut self.reader))
     }
@@ -327,6 +332,7 @@ pub fn decode_record(frame: &[u8]) -> Result<RecordView<'_>, DecodeError> {
     for _ in 0..field_count {
         let _ = decode_single_field(&mut check_reader)?;
     }
+
     if !check_reader.is_empty() {
         return Err(DecodeError::FrameLengthMismatch);
     }
@@ -390,6 +396,7 @@ fn decode_single_field<'a>(r: &mut ByteReader<'a>) -> Result<Field<'a>, DecodeEr
             let port = r.read_u16_le().ok_or(DecodeError::Truncated)?;
             let flowinfo = r.read_u32_le().ok_or(DecodeError::Truncated)?;
             let scope_id = r.read_u32_le().ok_or(DecodeError::Truncated)?;
+
             FieldValue::SocketAddr(SocketAddr::V6(SocketAddrV6::new(
                 Ipv6Addr::from_octets(octets),
                 port,
@@ -420,6 +427,7 @@ pub(super) fn compute_frame_len(target: &str, msg: &str, fields: &[Field<'_>]) -
     {
         return None;
     }
+
     // Bounded sum: `24 + 255 + 65535 + 255 * (1 + 255 + 65538) = 16_844_129 < u32::MAX`.
     let mut total = RECORD_HEADER_LEN
         .wrapping_add(target.len())
@@ -428,15 +436,18 @@ pub(super) fn compute_frame_len(target: &str, msg: &str, fields: &[Field<'_>]) -
         if f.key.len() > u8::MAX as usize {
             return None;
         }
+
         let val_len = f.value.encoded_len()?;
         total = total
             .wrapping_add(1)
             .wrapping_add(f.key.len())
             .wrapping_add(val_len);
     }
+
     if total > u16::MAX as usize {
         return None;
     }
+
     Some(total)
 }
 
@@ -455,6 +466,7 @@ pub(super) const fn make_header_bytes(
     let ts_b = ts.to_le_bytes();
     let sp_b = span_raw.to_le_bytes();
     let ml = (msg_len as u16).to_le_bytes();
+
     [
         fl[0],
         fl[1],
@@ -497,6 +509,7 @@ pub(super) fn encode_frame_into_buf(
         w.put_array(hdr)?;
         w.put_slice(target.as_bytes())?;
         w.put_slice(message.as_bytes())?;
+
         for field in fields {
             w.put_u8(field.key.len() as u8)?;
             w.put_slice(field.key.as_bytes())?;
@@ -557,6 +570,7 @@ pub(super) fn encode_frame_into_buf(
                 }
             }
         }
+
         Ok::<(), CapError>(())
     });
 }
@@ -680,6 +694,7 @@ pub(super) fn decode_and_format_record(
                 return Err(err);
             }
         };
+
         if write_field_buf(out, &field).is_err() {
             out.truncate(start);
             validate_remaining_fields(&mut r, rem)?;
@@ -706,9 +721,11 @@ fn validate_remaining_fields(r: &mut ByteReader<'_>, mut rem: u8) -> Result<(), 
         rem = rem.wrapping_sub(1);
         let _ = decode_single_field(r)?;
     }
+
     if !r.is_empty() {
         return Err(DecodeError::FrameLengthMismatch);
     }
+
     Ok(())
 }
 
@@ -721,6 +738,7 @@ pub fn format_record_text(rec: &RecordView<'_>, buf: &mut ByteBuf<'_>) -> Result
         buf.truncate(start);
         return Err(CapError);
     }
+
     Ok(buf.len().wrapping_sub(start))
 }
 
@@ -732,31 +750,38 @@ pub fn format_record_str(rec: &RecordView<'_>, out: &mut FixedStr<'_>) -> Result
         out.put_dec_u64(rec.timestamp.as_nanos())?;
         out.try_push_str(" level=")?;
         out.try_push_str(rec.level.as_str())?;
+
         if let Some(span) = rec.span {
             out.try_push_str(" span=")?;
             out.put_dec_u64(span.get())?;
         }
+
         if !rec.target.is_empty() {
             out.try_push_str(" target=")?;
             write_ident_str(out, rec.target)?;
         }
+
         out.try_push_str(" msg=")?;
         write_quoted_str(out, rec.message)?;
         for item in rec.fields() {
             let Ok(field) = item else {
                 return Err(CapError);
             };
+
             out.try_push_str(" ")?;
             write_ident_str(out, field.key)?;
             out.try_push_str("=")?;
             format_field_value_str(field.value, out)?;
         }
+
         out.try_push_str("\n")
     })();
+
     if ok.is_err() {
         let _ = out.truncate(start);
         return Err(CapError);
     }
+
     Ok(out.len().wrapping_sub(start))
 }
 
@@ -789,14 +814,17 @@ fn write_record_prefix_buf(
             let _ = buf.put_array(*b" level=TRACE")?;
         }
     }
+
     if let Some(sp) = span {
         let _ = buf.put_array(*b" span=")?;
         let _ = buf.put_dec_u64(sp.get())?;
     }
+
     if !target.is_empty() {
         let _ = buf.put_array(*b" target=")?;
         write_ident_bytes(buf, target.as_bytes())?;
     }
+
     let _ = buf.put_array(*b" msg=")?;
     write_quoted_bytes(buf, message.as_bytes())
 }
@@ -816,6 +844,7 @@ fn write_field_buf(buf: &mut ByteBuf<'_>, field: &Field<'_>) -> Result<(), CapEr
             w.put_u8(b'=')
         })?;
     }
+
     format_field_value_buf(&field.value, buf)
 }
 
@@ -829,12 +858,15 @@ fn format_record_text_inner(rec: &RecordView<'_>, buf: &mut ByteBuf<'_>) -> Resu
         rec.target,
         rec.message,
     )?;
+
     for item in rec.fields() {
         let Ok(field) = item else {
             return Err(CapError);
         };
+
         write_field_buf(buf, &field)?;
     }
+
     buf.put_u8(b'\n')
 }
 
@@ -884,6 +916,7 @@ fn format_field_value_buf(val: &FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result
             let _ = buf.put_dec_u64(u64::from(e.as_raw()))?;
         }
     }
+
     Ok(())
 }
 
@@ -924,6 +957,7 @@ fn format_field_value_str(val: FieldValue<'_>, out: &mut FixedStr<'_>) -> Result
             out.put_dec_u64(u64::from(e.as_raw()))?;
         }
     }
+
     Ok(())
 }
 
@@ -948,8 +982,10 @@ const STR_ESCAPE_LUT: [bool; 256] = {
                 *slot = true;
             }
         }
+
         i = i.wrapping_add(1);
     }
+
     lut
 };
 
@@ -965,8 +1001,10 @@ const IDENT_QUOTE_LUT: [bool; 256] = {
                 *slot = true;
             }
         }
+
         i = i.wrapping_add(1);
     }
+
     lut
 };
 
@@ -983,8 +1021,10 @@ const fn find_escape_pos(bytes: &[u8]) -> Option<usize> {
         if byte_needs_escape(*b) {
             return Some(total.wrapping_sub(cur.len()));
         }
+
         cur = rest;
     }
+
     None
 }
 
@@ -993,13 +1033,16 @@ const fn ident_needs_quoting(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
+
     let mut cur = bytes;
     while let [b, rest @ ..] = cur {
         if matches!(IDENT_QUOTE_LUT.split_at(*b as usize).1.first(), Some(&true)) {
             return true;
         }
+
         cur = rest;
     }
+
     false
 }
 
@@ -1038,6 +1081,7 @@ fn write_quoted_bytes(buf: &mut ByteBuf<'_>, bytes: &[u8]) -> Result<(), CapErro
     if !prefix.is_empty() {
         let _ = buf.put_slice(prefix)?;
     }
+
     while !rem.is_empty() {
         if let Some(esc_pos) = find_escape_pos(rem) {
             if esc_pos > 0 {
@@ -1045,6 +1089,7 @@ fn write_quoted_bytes(buf: &mut ByteBuf<'_>, bytes: &[u8]) -> Result<(), CapErro
                 let _ = buf.put_slice(clean)?;
                 rem = after_clean;
             }
+
             if let [esc, after_esc @ ..] = rem {
                 match *esc {
                     b'"' => {
@@ -1071,6 +1116,7 @@ fn write_quoted_bytes(buf: &mut ByteBuf<'_>, bytes: &[u8]) -> Result<(), CapErro
                         ])?;
                     }
                 }
+
                 rem = after_esc;
             }
         } else {
@@ -1078,6 +1124,7 @@ fn write_quoted_bytes(buf: &mut ByteBuf<'_>, bytes: &[u8]) -> Result<(), CapErro
             break;
         }
     }
+
     buf.put_u8(b'"')
 }
 
@@ -1092,21 +1139,26 @@ fn write_quoted_str(out: &mut FixedStr<'_>, s: &str) -> Result<(), CapError> {
     let Some((prefix, mut rem)) = s.split_at_checked(first_esc) else {
         return Err(CapError);
     };
+
     if !prefix.is_empty() {
         out.try_push_str(prefix)?;
     }
+
     while !rem.is_empty() {
         if let Some(esc_pos) = find_escape_pos(rem.as_bytes()) {
             if esc_pos > 0 {
                 let Some((clean, after_clean)) = rem.split_at_checked(esc_pos) else {
                     return Err(CapError);
                 };
+
                 out.try_push_str(clean)?;
                 rem = after_clean;
             }
+
             let Some((esc_str, after_esc)) = rem.split_at_checked(1) else {
                 return Err(CapError);
             };
+
             if let [esc] = esc_str.as_bytes() {
                 match *esc {
                     b'"' => out.try_push_str("\\\"")?,
@@ -1122,11 +1174,13 @@ fn write_quoted_str(out: &mut FixedStr<'_>, s: &str) -> Result<(), CapError> {
                     }
                 }
             }
+
             rem = after_esc;
         } else {
             out.try_push_str(rem)?;
             break;
         }
     }
+
     out.try_push_str("\"")
 }

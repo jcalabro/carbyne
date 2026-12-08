@@ -38,6 +38,7 @@ impl fmt::Display for UriError {
             Self::InvalidPercentEncoding => "invalid percent-encoding in URI",
             Self::InvalidTargetForm => "invalid HTTP request-target form",
         };
+
         f.pad(msg)
     }
 }
@@ -82,6 +83,7 @@ impl<'a> Authority<'a> {
         let Some(&first) = bytes.first() else {
             return Err(UriError::InvalidAuthority);
         };
+
         if first == b'[' {
             let (host, host_raw, port) = parse_host_port(raw)?;
             return Ok(Self {
@@ -92,14 +94,17 @@ impl<'a> Authority<'a> {
                 port,
             });
         }
+
         // Single-pass scan for plain reg-name/IPv4 (forbids `@`, `%`, whitespace, CTLs).
         let mut i = 0usize;
         while i < bytes.len() && (URI_CHAR_FLAGS[usize::from(bytes[i])] & URI_REG_NAME) != 0 {
             i += 1;
         }
+
         if i == 0 {
             return Err(UriError::InvalidHost);
         }
+
         let (host_raw, port) = if i == bytes.len() {
             (raw, None)
         } else if bytes[i] == b':' {
@@ -109,11 +114,13 @@ impl<'a> Authority<'a> {
         } else {
             return Err(UriError::InvalidHost);
         };
+
         let host = if first.is_ascii_digit() {
             Ipv4Addr::parse_bytes(host_raw.as_bytes()).map_or(Host::RegName(host_raw), Host::Ipv4)
         } else {
             Host::RegName(host_raw)
         };
+
         Ok(Self {
             raw,
             userinfo: None,
@@ -137,6 +144,7 @@ impl<'a> Authority<'a> {
                 port: None,
             });
         }
+
         let bytes = raw.as_bytes();
         let (userinfo, host_port) = if let Some(at) = bytes.iter().position(|&b| b == b'@') {
             let ui = raw.get(..at).ok_or(UriError::InvalidAuthority)?;
@@ -196,12 +204,16 @@ impl<'a> Authority<'a> {
 pub enum UriForm {
     /// `/path?query` (most HTTP/1.x & HTTP/2 requests).
     Origin,
+
     /// `http://example.com/path?query` (proxy requests & general URIs).
     Absolute,
+
     /// `example.com:443` (`CONNECT`).
     Authority,
+
     /// `*` (`OPTIONS *`).
     Asterisk,
+
     /// General RFC 3986 relative reference (not starting with `/`).
     Relative,
 }
@@ -299,6 +311,7 @@ impl<'a> Uri<'a> {
                     let path = raw.get(..i).ok_or(UriError::InvalidPath)?;
                     let query = raw.get(i + 1..).ok_or(UriError::InvalidQuery)?;
                     validate_http_query(query.as_bytes())?;
+
                     return Ok((
                         Self {
                             raw,
@@ -319,6 +332,7 @@ impl<'a> Uri<'a> {
                     return Err(UriError::InvalidPath);
                 }
             }
+
             return Ok((
                 Self {
                     raw,
@@ -357,12 +371,15 @@ impl<'a> Uri<'a> {
             let Some(auth) = uri.authority else {
                 return Err(UriError::InvalidTargetForm);
             };
+
             if auth.host().is_empty() {
                 return Err(UriError::InvalidHost);
             }
+
             if uri.scheme.is_none() || auth.userinfo().is_some() || auth.host_str().contains('%') {
                 return Err(UriError::InvalidTargetForm);
             }
+
             return Ok((uri, UriForm::Absolute));
         }
 
@@ -372,6 +389,7 @@ impl<'a> Uri<'a> {
             if auth.port().is_none() {
                 return Err(UriError::InvalidTargetForm);
             }
+
             return Ok((
                 Self {
                     raw,
@@ -481,6 +499,7 @@ impl<'a> Iterator for QueryIter<'a> {
             if self.rest.is_empty() {
                 return None;
             }
+
             let (pair, next_rest) = match self.rest.as_bytes().iter().position(|&b| b == b'&') {
                 Some(idx) => (
                     self.rest.get(..idx).unwrap_or(""),
@@ -488,10 +507,12 @@ impl<'a> Iterator for QueryIter<'a> {
                 ),
                 None => (self.rest, ""),
             };
+
             self.rest = next_rest;
             if pair.is_empty() {
                 continue;
             }
+
             let kv = pair
                 .as_bytes()
                 .iter()
@@ -502,6 +523,7 @@ impl<'a> Iterator for QueryIter<'a> {
                         pair.get(eq + 1..).unwrap_or(""),
                     )
                 });
+
             return Some(kv);
         }
     }
@@ -541,8 +563,10 @@ pub fn normalize_path(path: &str, out: &mut ByteBuf<'_>) -> Result<usize, CapErr
                     out.truncate(saved);
                     return Err(CapError);
                 }
+
                 break;
             }
+
             input = if leading_slash {
                 input.get(seg_end..).unwrap_or("")
             } else {
@@ -558,8 +582,10 @@ pub fn normalize_path(path: &str, out: &mut ByteBuf<'_>) -> Result<usize, CapErr
                         out.truncate(saved);
                         return Err(CapError);
                     }
+
                     break;
                 }
+
                 input = input.get(seg_end..).unwrap_or("");
             } else {
                 input = input
@@ -572,6 +598,7 @@ pub fn normalize_path(path: &str, out: &mut ByteBuf<'_>) -> Result<usize, CapErr
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             input = input.get(seg_end..).unwrap_or("");
         }
     }
@@ -590,9 +617,11 @@ fn is_double_dot_seg(s: &str) -> bool {
     let Some(rest) = strip_dot_atom(b) else {
         return false;
     };
+
     let Some(tail) = strip_dot_atom(rest) else {
         return false;
     };
+
     tail.is_empty()
 }
 
@@ -601,6 +630,7 @@ fn strip_dot_atom(b: &[u8]) -> Option<&[u8]> {
     if let Some(rest) = b.strip_prefix(b".") {
         return Some(rest);
     }
+
     if b.len() >= 3
         && b.first() == Some(&b'%')
         && b.get(1) == Some(&b'2')
@@ -635,22 +665,27 @@ fn detect_scheme(s: &str) -> Result<(Option<&str>, &str), UriError> {
             if idx == 0 || !scheme_valid {
                 return Err(UriError::InvalidScheme);
             }
+
             let scheme = s.get(..idx).ok_or(UriError::InvalidScheme)?;
             let rest = s.get(idx + 1..).ok_or(UriError::InvalidScheme)?;
             return Ok((Some(scheme), rest));
         }
+
         if b == b'/' || b == b'?' || b == b'#' {
             return Ok((None, s));
         }
+
         let char_ok = if idx == 0 {
             b.is_ascii_alphabetic()
         } else {
             b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
         };
+
         if !char_ok {
             scheme_valid = false;
         }
     }
+
     Ok((None, s))
 }
 
@@ -695,6 +730,7 @@ fn parse_host_port(raw: &str) -> Result<(Host<'_>, &'_ str, Option<u16>), UriErr
     } else {
         Host::RegName(host_str)
     };
+
     Ok((host, host_str, port))
 }
 
@@ -702,24 +738,29 @@ fn parse_optional_port(tail: &str) -> Result<Option<u16>, UriError> {
     if tail.is_empty() {
         return Ok(None);
     }
+
     let Some(digits) = tail.strip_prefix(':') else {
         return Err(UriError::InvalidPort);
     };
+
     if digits.is_empty() {
         // RFC 3986 §3.2.3 allows empty port (`host:`), equivalent to omitted port.
         return Ok(None);
     }
+
     let mut val = 0u32;
     for &b in digits.as_bytes() {
         let d = b.wrapping_sub(b'0');
         if d > 9 {
             return Err(UriError::InvalidPort);
         }
+
         val = val * 10 + u32::from(d);
         if val > u32::from(u16::MAX) {
             return Err(UriError::InvalidPort);
         }
     }
+
     #[allow(clippy::cast_possible_truncation)]
     Ok(Some(val as u16))
 }
@@ -741,22 +782,28 @@ const URI_CHAR_FLAGS: [u8; 256] = {
             b,
             b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
         );
+
         let mut f = 0u8;
         if unreserved || sub_delim {
             f |= URI_REG_NAME | URI_USERINFO | URI_PATH | URI_QUERY;
         }
+
         if b == b':' {
             f |= URI_USERINFO | URI_PATH | URI_QUERY;
         }
+
         if b == b'@' || b == b'/' {
             f |= URI_PATH | URI_QUERY;
         }
+
         if b == b'?' {
             f |= URI_QUERY;
         }
+
         lut[i] = f;
         i += 1;
     }
+
     lut
 };
 
@@ -765,12 +812,15 @@ fn validate_pct_seq(bytes: &[u8], i: usize) -> Result<(), UriError> {
     let Some(&h1) = bytes.get(i + 1) else {
         return Err(UriError::InvalidPercentEncoding);
     };
+
     let Some(&h2) = bytes.get(i + 2) else {
         return Err(UriError::InvalidPercentEncoding);
     };
+
     if !h1.is_ascii_hexdigit() || !h2.is_ascii_hexdigit() {
         return Err(UriError::InvalidPercentEncoding);
     }
+
     Ok(())
 }
 
@@ -788,6 +838,7 @@ fn validate_class_with_pct(bytes: &[u8], mask: u8, err: UriError) -> Result<(), 
             return Err(err);
         }
     }
+
     Ok(())
 }
 
@@ -828,5 +879,6 @@ fn validate_http_query(bytes: &[u8]) -> Result<(), UriError> {
             return Err(UriError::InvalidQuery);
         }
     }
+
     Ok(())
 }

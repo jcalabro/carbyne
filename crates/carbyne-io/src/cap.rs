@@ -9,8 +9,10 @@ use carbyne_sys::Fd;
 pub enum RawIoHandle {
     /// Standard OS file descriptor (`Fd`).
     OsFd(Fd),
+
     /// `io_uring` shard-private registered direct descriptor (`IOSQE_FIXED_FILE`).
     DirectSlot { slot: u32, generation: u32 },
+
     /// Deterministic simulator (`carbyne::sim`) generational virtual descriptor.
     Virtual { id: u32, generation: u32 },
 }
@@ -59,8 +61,10 @@ impl RawIoHandle {
 pub enum DirectAlignError {
     /// File byte offset is not aligned to the file's required `O_DIRECT` alignment.
     UnalignedOffset { offset: u64, required: usize },
+
     /// Transfer byte length is not a multiple of the file's required `O_DIRECT` alignment.
     UnalignedLength { len: u32, required: usize },
+
     /// DMA buffer address is not aligned to the file's required `O_DIRECT` alignment.
     UnalignedBuffer {
         addr_low_bits: usize,
@@ -155,6 +159,7 @@ impl FileCap {
         } else {
             sector_align
         };
+
         Self {
             handle,
             direct_align: Some(align),
@@ -196,6 +201,7 @@ impl FileCap {
         let Some(align) = self.direct_align else {
             return Ok(());
         };
+
         let req = align.as_usize();
         let mask_usize = req - 1;
         let mask_u64 = req as u64 - 1;
@@ -206,15 +212,18 @@ impl FileCap {
                 required: req,
             });
         }
+
         if ((len as usize) & mask_usize) != 0 {
             return Err(DirectAlignError::UnalignedLength { len, required: req });
         }
+
         if (buf_addr & mask_usize) != 0 {
             return Err(DirectAlignError::UnalignedBuffer {
                 addr_low_bits: buf_addr & mask_usize,
                 required: req,
             });
         }
+
         Ok(())
     }
 }
@@ -250,8 +259,10 @@ impl TcpListenerCap {
 pub enum ShutdownHow {
     /// Further receptions will be disallowed (`SHUT_RD` = `0`).
     Read = 0,
+
     /// Further transmissions will be disallowed (`SHUT_WR` = `1`).
     Write = 1,
+
     /// Further receptions and transmissions will be disallowed (`SHUT_RDWR` = `2`).
     Both = 2,
 }

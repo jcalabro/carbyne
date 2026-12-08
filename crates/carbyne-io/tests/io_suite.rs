@@ -30,6 +30,7 @@ carbyne_sys::entry!(main);
 trait AmbiguousIfSend<A> {
     fn check_not_send() {}
 }
+
 impl<T: ?Sized> AmbiguousIfSend<()> for T {}
 struct IsSendToken;
 impl<T: ?Sized + Send> AmbiguousIfSend<IsSendToken> for T {}
@@ -37,6 +38,7 @@ impl<T: ?Sized + Send> AmbiguousIfSend<IsSendToken> for T {}
 trait AmbiguousIfSync<A> {
     fn check_not_sync() {}
 }
+
 impl<T: ?Sized> AmbiguousIfSync<()> for T {}
 struct IsSyncToken;
 impl<T: ?Sized + Sync> AmbiguousIfSync<IsSyncToken> for T {}
@@ -82,6 +84,7 @@ impl XorRng {
         if bound == 0 {
             return 0;
         }
+
         (self.next_u64() as usize) % bound
     }
 }
@@ -116,6 +119,7 @@ fn test_io_pool_and_slices(map: &mut MemoryMap) -> Result<(), i32> {
         ),
         10,
     )?;
+
     check(
         matches!(
             arena.carve_io_pool(IoPoolConfig {
@@ -128,6 +132,7 @@ fn test_io_pool_and_slices(map: &mut MemoryMap) -> Result<(), i32> {
         ),
         11,
     )?;
+
     check(
         matches!(
             arena.carve_io_pool(IoPoolConfig {
@@ -140,6 +145,7 @@ fn test_io_pool_and_slices(map: &mut MemoryMap) -> Result<(), i32> {
         ),
         12,
     )?;
+
     check(arena.remaining() == rem_before, 13)?;
 
     // Transactional OOM check on small sub-arena.
@@ -152,6 +158,7 @@ fn test_io_pool_and_slices(map: &mut MemoryMap) -> Result<(), i32> {
         ),
         15,
     )?;
+
     check(tiny.remaining() == tiny_rem, 16)?;
 
     // Carve valid 4K-aligned pool with 0xDE poison enabled.
@@ -195,6 +202,7 @@ fn test_io_pool_and_slices(map: &mut MemoryMap) -> Result<(), i32> {
     let Err((err, b0)) = b0.slice(0..100) else {
         return Err(36);
     };
+
     check(err == IoBufRangeError::OutOfBounds, 37)?;
     check(b0.as_slice() == b"hello-carbyne-dma", 38)?;
 
@@ -203,12 +211,14 @@ fn test_io_pool_and_slices(map: &mut MemoryMap) -> Result<(), i32> {
     for (dst, &byte) in rw.as_uninit_slice_mut().iter_mut().zip(b"-2026".iter()) {
         let _ = dst.write(byte);
     }
+
     // SAFETY: `[0..17]` was initialized above and `[17..22]` was just written.
     let mut b0 = unsafe { rw.finish_read(5) };
     check(b0.as_slice() == b"hello-carbyne-dma-2026", 40)?;
     b0.write_with(|bb| {
         let _ = bb.put_slice(b"-direct");
     });
+
     check(b0.as_slice() == b"hello-carbyne-dma-2026-direct", 40)?;
 
     let b0_raw_ptr = b0.as_ptr();
@@ -233,6 +243,7 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
         slot: 3,
         generation: 1,
     });
+
     check(dir.raw_handle().is_fixed_slot(), 50)?;
     let _ = dir.default_read_how();
     let _ = dir.into_raw();
@@ -250,6 +261,7 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
             }),
         53,
     )?;
+
     // Unaligned length rejected synchronously!
     check(
         Submission::write_at(&direct_file, 8192, 512, 0x10_0000)
@@ -259,6 +271,7 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
             }),
         54,
     )?;
+
     // Unaligned buffer address rejected synchronously!
     check(
         Submission::read_at(&direct_file, 0, 4096, 0x10_0200)
@@ -268,6 +281,7 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
             }),
         55,
     )?;
+
     // Aligned submission succeeds!
     let sub = Submission::read_at(&direct_file, 4096, 8192, 0x20_0000).map_err(|_| 56)?;
     check(sub.op.opcode() == OpCode::ReadAt, 57)?;
@@ -284,6 +298,7 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
         id: 1,
         generation: 1,
     });
+
     let accept_sub = Submission::accept(&listener, true);
     check(accept_sub.op.is_multishot(), 60)?;
 
@@ -291,6 +306,7 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
         id: 2,
         generation: 1,
     });
+
     let zc_sub = Submission::send(&conn, 1024, 0, true);
     check(zc_sub.op.is_zero_copy_tx(), 61)?;
 
@@ -298,6 +314,7 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
         id: 3,
         generation: 1,
     });
+
     let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9000));
     let udp_sub = Submission::send_to(&udp, peer, 64, 0);
     check(udp_sub.op.opcode() == OpCode::SendTo, 62)?;
@@ -329,6 +346,7 @@ fn test_foreign_lease_conservation(map: &mut MemoryMap) -> Result<(), i32> {
                 let Err(foreign) = foreign.try_reclaim_into_pool(&pool_b) else {
                     return Err(73);
                 };
+
                 let local = foreign.try_reclaim_into_pool(&pool_a).map_err(|_| 74)?;
                 check(local.as_slice() == b"xshard", 75)?;
                 drop(local);
@@ -370,6 +388,7 @@ fn test_foreign_lease_conservation(map: &mut MemoryMap) -> Result<(), i32> {
             .ok_or(84)?;
         check(lease.tag == k, 85)?;
         let foreign = lease.into_foreign(ShardId::new(2));
+
         if (k & 1) == 0 {
             let local = foreign.try_reclaim_into_pool(&typed_pool).map_err(|_| 86)?;
             drop(local);
@@ -377,6 +396,7 @@ fn test_foreign_lease_conservation(map: &mut MemoryMap) -> Result<(), i32> {
             drop(foreign);
         }
     }
+
     check(drops.load(Ordering::Relaxed) == 32, 87)?;
     check(
         typed_pool.available() == 16 && typed_pool.foreign_in_flight() == 0,
@@ -406,6 +426,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
             .map_err(|_| 94)?;
         *slot = Some(k);
     }
+
     check(table.is_full() && table.len() == 32, 95)?;
 
     let mut extra = pool.acquire_one().ok_or(96)?;
@@ -417,6 +438,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
     else {
         return Err(98);
     };
+
     let recovered_buf = recovered_dma.into_io_buf().ok_or(99)?;
     check(recovered_buf.as_slice() == b"unharmed-payload", 100)?;
     drop(recovered_buf);
@@ -426,6 +448,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
         id: 55,
         generation: 1,
     });
+
     let mut mismatch_buf = pool.acquire_one().ok_or(96)?;
     mismatch_buf.put_slice(b"safe-buf").map_err(|_| 97)?;
     // Oversized read length (`4096 > 512`) rejected synchronously!
@@ -439,6 +462,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
     else {
         return Err(98);
     };
+
     let mismatch_buf = returned_1.into_io_buf().ok_or(99)?;
     // Wrong direction (`WriteBuf` passed to `recv`) rejected synchronously!
     let Err(StageError {
@@ -451,6 +475,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
     else {
         return Err(98);
     };
+
     drop(returned_2);
 
     for k in keys.into_iter().flatten() {
@@ -459,6 +484,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
             101,
         )?;
     }
+
     while table.pop_next_staged().is_some() {}
     check(table.is_empty() && pool.available() == 48, 102)?;
 
@@ -468,6 +494,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
         id: 7,
         generation: 1,
     });
+
     {
         let mut zc_buf = pool.acquire_one().ok_or(103)?;
         zc_buf.put_slice(b"zc-frame-1").map_err(|_| 104)?;
@@ -491,6 +518,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
             matches!(d2, CompletionDisposition::CompletedWake { key, .. } if key == zc_key),
             110,
         )?;
+
         let (res, dma) = table.take_completed(zc_key).ok_or(111)?;
         check(res == Ok(10), 112)?;
         drop(dma);
@@ -508,6 +536,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
             )
             .map_err(|_| 116)?;
         let _ = table.pop_next_staged().ok_or(117)?;
+
         check(
             matches!(
                 table.cancel_or_drop(zc_key),
@@ -517,6 +546,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
             ),
             118,
         )?;
+
         check(table.pop_next_cancel_request() == Some(zc_key), 119)?;
         check(pool.in_use() == 1 && table.zombie_ops() == 1, 120)?;
 
@@ -526,6 +556,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
             d1 == CompletionDisposition::ZombieAwaitingFinalCqe { key: zc_key },
             121,
         )?;
+
         check(pool.in_use() == 1 && table.zombie_ops() == 1, 122)?;
 
         // Final `F_NOTIF` CQE arrives -> buffer is NOW reclaimed!
@@ -534,6 +565,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
             d2 == CompletionDisposition::ZombieReclaimed { key: zc_key },
             123,
         )?;
+
         check(
             pool.in_use() == 0 && table.zombie_ops() == 0 && table.is_empty(),
             124,
@@ -592,6 +624,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                             DmaResource::ReadBuf(buf),
                         ),
                     };
+
                     if let Ok(k) = res {
                         tracked[idx] = Some(k);
                     }
@@ -619,6 +652,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                         break;
                     }
                 }
+
                 while table.pop_next_cancel_request().is_some() {}
             }
             // Cancel / drop caller handle at random lifecycle point!
@@ -646,18 +680,22 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                             if !is_zc && !is_ms {
                                 let _ = dma.write_simulated_read(b"sim-read-bytes");
                             }
+
                             let flags = match rng.next_usize(4) {
                                 0 if is_zc || is_ms => CompletionFlags::MORE,
                                 1 if is_zc => CompletionFlags::NOTIF,
                                 _ => CompletionFlags::NONE,
                             };
+
                             let cqe_res = if rng.next_usize(8) == 0 {
                                 Err(Errno::ECANCELED)
                             } else {
                                 Ok(14)
                             };
+
                             Completion::for_key(k, cqe_res, flags)
                         });
+
                         if let Some(cqe) = cqe_opt {
                             let disp = table.complete_cqe(cqe);
                             if matches!(disp, CompletionDisposition::ZombieReclaimed { .. }) {
@@ -677,6 +715,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                         if let Some(buf) = dma.into_io_buf() {
                             let _ = buf.as_slice().len();
                         }
+
                         tracked[idx] = None;
                     } else if table.slot_state(k) == InFlightSlotState::Free {
                         tracked[idx] = None;
@@ -705,11 +744,13 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                     CompletionFlags::NONE,
                 ));
             }
+
             if table.slot_state(k) == InFlightSlotState::Zombie {
                 let _ = table.complete_cqe(Completion::for_key(k, Ok(0), CompletionFlags::NOTIF));
             }
         }
     }
+
     while table.pop_next_cancel_request().is_some() {}
 
     check(table.is_empty(), 137)?;
@@ -728,6 +769,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
         )) == CompletionDisposition::IgnoredInternalOrStale,
         140,
     )?;
+
     check(
         table.complete_cqe(Completion::from_raw_cqe(
             Completion::INTERNAL_WAKEUP_USER_DATA,
@@ -746,6 +788,7 @@ fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(),
         size_of::<Option<IoBuf<'static>>>() == 2 * size_of::<usize>(),
         151,
     )?;
+
     check(
         size_of::<ForeignIoBuf<'static>>() == 2 * size_of::<usize>(),
         152,
@@ -778,6 +821,7 @@ fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(),
         .map_err(|_| 156)?;
     // Cancel slot 3 mid-flight -> transitions to `Zombie` so `reap_cqe_buf_batch` exercises fallback!
     let cancelled_key = keys[3];
+
     check(
         matches!(
             table.cancel_or_drop(cancelled_key),
@@ -785,10 +829,12 @@ fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(),
         ),
         157,
     )?;
+
     let reaped = table.reap_cqe_buf_batch(&cqes, |i, _, res, buf_opt, _| {
         bufs[i] = buf_opt;
         results[i] = res;
     });
+
     check(reaped == 7, 158)?;
     check(table.is_empty() && table.zombie_ops() == 0, 159)?;
     check(pool.release_batch(&mut bufs) == 7, 160)?;
@@ -799,6 +845,7 @@ fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(),
         id: 77,
         generation: 1,
     });
+
     let mut local_buf = pool.acquire_one().ok_or(162)?;
     local_buf.put_slice(b"foreign-zc").map_err(|_| 163)?;
     let foreign_buf = local_buf.into_foreign(ShardId::new(0));
@@ -812,17 +859,20 @@ fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(),
     let f_view = table.pop_next_staged().ok_or(166)?;
     check(f_view.buf_index.is_none() && f_view.dma_len == 10, 167)?;
     let _ = table.cancel_or_drop(f_key);
+
     check(
         table.complete_cqe(Completion::for_key(f_key, Ok(10), CompletionFlags::MORE))
             == CompletionDisposition::ZombieAwaitingFinalCqe { key: f_key },
         168,
     )?;
+
     check(pool.foreign_in_flight() == 1, 169)?;
     check(
         table.complete_cqe(Completion::for_key(f_key, Ok(0), CompletionFlags::NOTIF))
             == CompletionDisposition::ZombieReclaimed { key: f_key },
         170,
     )?;
+
     check(pool.reap_foreign() == 1, 171)?;
     check(pool.foreign_in_flight() == 0 && pool.in_use() == 0, 172)?;
 
@@ -843,6 +893,7 @@ fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(),
             .map_err(|_| 178)?;
         check(pool.in_use() == 2, 179)?;
     }
+
     let _ = pool.reap_foreign();
     check(pool.in_use() == 0 && pool.available() == 32, 180)?;
 
@@ -885,6 +936,7 @@ fn test_uri_and_stream_buf(map: &mut MemoryMap) -> Result<(), i32> {
         Uri::parse("https://user:pw@[2001:db8::1]:8443/a/b?k=v+1&x=%2F#frag").map_err(|_| 181)?;
     check(u.scheme() == Some("https"), 182)?;
     let auth = u.authority().ok_or(183)?;
+
     check(
         auth.userinfo() == Some("user:pw")
             && auth.host() == Host::Ipv6(Ipv6Addr::parse_bytes(b"2001:db8::1").map_err(|_| 184)?)
@@ -893,10 +945,12 @@ fn test_uri_and_stream_buf(map: &mut MemoryMap) -> Result<(), i32> {
             && u.effective_port() == Some(8443),
         185,
     )?;
+
     check(
         u.path() == "/a/b" && u.query() == Some("k=v+1&x=%2F") && u.fragment() == Some("frag"),
         186,
     )?;
+
     let mut qp = u.query_pairs();
     check(qp.next() == Some(("k", "v+1")), 187)?;
     check(qp.next() == Some(("x", "%2F")), 188)?;
@@ -911,27 +965,32 @@ fn test_uri_and_stream_buf(map: &mut MemoryMap) -> Result<(), i32> {
     let (u_orig, f_orig) = Uri::parse_http_target("/api/v1?a=1").map_err(|_| 192)?;
     check(f_orig == UriForm::Origin && u_orig.path() == "/api/v1", 193)?;
     let (u_abs, f_abs) = Uri::parse_http_target("http://127.0.0.1/index").map_err(|_| 194)?;
+
     check(
         f_abs == UriForm::Absolute
             && u_abs.effective_port() == Some(80)
             && u_abs.authority().map(|a| a.host()) == Some(Host::Ipv4(Ipv4Addr::LOCALHOST)),
         195,
     )?;
+
     let (u_auth, f_auth) = Uri::parse_http_target("example.com:443").map_err(|_| 196)?;
     check(
         f_auth == UriForm::Authority && u_auth.effective_port() == Some(443),
         197,
     )?;
+
     let (_, f_ast) = Uri::parse_http_target("*").map_err(|_| 198)?;
     check(f_ast == UriForm::Asterisk, 199)?;
     check(
         Uri::parse_http_target("/bad#frag") == Err(UriError::InvalidFragment),
         200,
     )?;
+
     check(
         Uri::parse_http_target("/bad%2G") == Err(UriError::InvalidPercentEncoding),
         201,
     )?;
+
     check(
         Authority::parse("example.com:99999") == Err(UriError::InvalidPort),
         202,
@@ -946,6 +1005,7 @@ fn test_uri_and_stream_buf(map: &mut MemoryMap) -> Result<(), i32> {
         ("/a/b/.", b"/a/b/"),
         ("mid/content=5/../6", b"mid/6"),
     ];
+
     for &(inp, exp) in cases {
         let mut pbuf = carbyne_bytes::ByteBuf::from_uninit_slice(&mut praw);
         let n = normalize_path(inp, &mut pbuf).map_err(|_| 203)?;
@@ -960,15 +1020,18 @@ fn test_uri_and_stream_buf(map: &mut MemoryMap) -> Result<(), i32> {
     let mut sb = StreamBuf::new(pool.acquire_one().ok_or(206)?);
     sb.push_slice(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .map_err(|_| 207)?;
+
     check(
         sb.peek_line_crlf(64) == FrameStatus::Ready(b"GET / HTTP/1.1".as_slice()),
         208,
     )?;
+
     sb.consume(16);
     check(
         sb.peek_until(b'\n', 32) == FrameStatus::Ready(b"Host: x\r\n".as_slice()),
         209,
     )?;
+
     let mut dec = LineDecoder;
     check(sb.decode(&mut dec) == Ok(Some(8)), 210)?;
     check(sb.readable() == b"\r\n", 211)?;
@@ -1019,6 +1082,7 @@ fn run(args: ProcessArgs) -> Result<(), i32> {
         lock_in_ram: false,
         exclude_core_dump: true,
     };
+
     let mut map = MemoryMap::with_config(2 * 1024 * 1024, config).map_err(|_| 1)?;
 
     // Warm `.text` and QEMU TCG JIT translation blocks once before measuring steady-state zero-page-fault execution.

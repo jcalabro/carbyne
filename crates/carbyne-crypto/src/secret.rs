@@ -152,6 +152,7 @@ impl<T: Zeroize> Zeroize for Option<T> {
         if let Some(v) = self.as_mut() {
             v.zeroize();
         }
+
         *self = None;
     }
 }

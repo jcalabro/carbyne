@@ -62,6 +62,7 @@ impl SimConfig {
         } else {
             shards_per_node
         };
+
         Self {
             seed,
             num_nodes: nodes,
@@ -102,10 +103,12 @@ pub enum SimEvent {
         node_id: u16,
         shard_id: u16,
     },
+
     TimerWake {
         node_id: u16,
         shard_id: u16,
     },
+
     CqeDeliver {
         node_id: u16,
         shard_id: u16,
@@ -113,7 +116,9 @@ pub enum SimEvent {
         raw_res: i32,
         raw_flags: u32,
     },
+
     NetWire(NetWireEvent),
+
     SmpDeliver {
         node_id: u16,
         src_shard: u16,
@@ -183,14 +188,17 @@ impl DeadlockReport {
                 self.at_ns, seed_head, self.seed, self.stalled_tasks
             ),
         );
+
         if self.edge_len == 0 {
             let _ = out.put_slice(b"(stalled awaiting external I/O or unscheduled event)\n");
             return;
         }
+
         for (i, e) in self.edges.iter().take(self.edge_len).enumerate() {
             if i > 0 {
                 let _ = out.put_slice(b" -> ");
             }
+
             let _ = fmt::write(
                 out,
                 format_args!(
@@ -199,6 +207,7 @@ impl DeadlockReport {
                 ),
             );
         }
+
         if let Some(first) = self.edges.first().filter(|_| self.edge_len > 0) {
             let _ = fmt::write(
                 out,
@@ -219,8 +228,10 @@ impl DeadlockReport {
 pub enum RunOutcome {
     /// All spawned tasks across all online nodes completed cleanly.
     Quiescent { events_processed: u64, now_ns: u64 },
+
     /// Simulation reached the caller's virtual time or event-count limit.
     ReachedLimit { events_processed: u64, now_ns: u64 },
+
     /// Cluster reached event quiescence while tasks remained blocked in a wait cycle!
     Deadlocked(DeadlockReport),
 }
@@ -237,6 +248,7 @@ impl<'a> FaultBridge<'a> {
         let Some(mut fc) = self.ctrl.take() else {
             carbyne_sys::exit(137);
         };
+
         let out = f(&mut fc);
         self.ctrl.set(Some(fc));
         out
@@ -250,6 +262,7 @@ impl BuggifyHook for FaultBridge<'_> {
             site_hash ^= u64::from(b);
             site_hash = site_hash.wrapping_mul(0x0100_0000_01b3);
         }
+
         self.with(|fc| {
             fc.eval_buggify(
                 site_hash,
@@ -291,8 +304,10 @@ pub struct SimEngine<'a> {
     wheel: EventWheel<'a, SimEvent>,
     nodes: &'a mut [NodePartition],
     shards: &'a mut [ShardSimSlot<'a>],
+
     #[cfg(target_os = "linux")]
     node_topology: &'a carbyne_runtime::TopologyMap,
+
     reboot_arena: Arena<'a>,
     smp_listener: Option<&'a dyn SimCrashListener>,
     storage: SimStorage<'a>,
@@ -340,6 +355,7 @@ impl<'a> SimEngine<'a> {
         let storage = SimStorage::new_in(arena, cfg.storage)?;
         let net = SimNet::new_in(arena, cfg.net)?;
         let ipc = SimIpc::new_in(arena)?;
+
         let fc = FaultController::new_in(
             arena,
             cfg.seed,
@@ -347,11 +363,13 @@ impl<'a> SimEngine<'a> {
             cfg.max_recorded_faults,
             cfg.max_buggify_sites,
         )?;
+
         let fault_bridge: &'a FaultBridge<'a> = arena.alloc_val(FaultBridge {
             cur_ns: Cell::new(0),
             cur_node: Cell::new(0),
             ctrl: Cell::new(Some(fc)),
         })?;
+
         let tracer = Tracer::new_in(
             arena,
             cfg.trace_ring_bytes.max(512),
@@ -372,6 +390,7 @@ impl<'a> SimEngine<'a> {
             } else {
                 0
             };
+
             let boot_off = clock_rng.range_u64(5_000_000).unwrap_or(0);
             NodePartition {
                 part_bytes,
@@ -430,6 +449,7 @@ impl<'a> SimEngine<'a> {
         let avail_for_reboots = arena.remaining().saturating_sub(caller_headroom);
         let desired_reboot_bytes = part_bytes.saturating_mul(4).min(avail_for_reboots);
         let aligned_reboot_bytes = desired_reboot_bytes & !4_095usize;
+
         if aligned_reboot_bytes >= part_bytes
             && let Ok(reb) = arena.split(aligned_reboot_bytes, Align::PAGE_4K)
         {
@@ -528,6 +548,7 @@ impl<'a> SimEngine<'a> {
             if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
                 d.copy_from_slice(s);
             }
+
             n
         })
     }
@@ -539,11 +560,13 @@ impl<'a> SimEngine<'a> {
         if let Some(np) = self.nodes.get_mut(node_id as usize) {
             np.clock.set_skew_ppm(Instant::from_nanos(now), skew_ppm);
         }
+
         if self.is_node_online(node_id) {
             for s in 0..self.cfg.shards_per_node {
                 let Some(s_idx) = self.shard_index(node_id, s) else {
                     continue;
                 };
+
                 let next_local = self
                     .shards
                     .get(s_idx)
@@ -565,6 +588,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.storage.open_root_dir(node_id)
     }
 
@@ -576,6 +600,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.net.bind_tcp_listener(node_id, port)
     }
 
@@ -587,6 +612,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.net.bind_tcp_listener_v6(node_id, port)
     }
 
@@ -599,6 +625,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.net.bind_tcp_listener_typed(node_id, port, version)
     }
 
@@ -606,6 +633,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.net.open_tcp_socket(node_id)
     }
 
@@ -617,6 +645,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.net.open_tcp_socket_typed(node_id, version)
     }
 
@@ -628,6 +657,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.net.bind_udp_socket(node_id, port)
     }
 
@@ -639,6 +669,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.net.bind_udp_socket_v6(node_id, port)
     }
 
@@ -651,6 +682,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.net.bind_udp_socket_typed(node_id, port, version)
     }
 
@@ -664,6 +696,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return None;
         }
+
         let s_idx = self.shard_index(node_id, shard_id.as_u16())?;
         let slot = self.shards.get(s_idx)?;
         let exec = slot.exec.as_ref()?;
@@ -684,6 +717,7 @@ impl<'a> SimEngine<'a> {
         let Some((ctx, _)) = self.shard_handles(node_id, shard_id) else {
             return Err(FullError(fut));
         };
+
         let handle = ctx.spawn(fut)?;
         handle.detach();
         self.schedule_shard_poll(node_id, shard_id.as_u16(), self.wheel.now_ns());
@@ -697,6 +731,7 @@ impl<'a> SimEngine<'a> {
         while let Some((wnode, wshard)) = smp.pop_woken_sender_shard() {
             self.schedule_shard_poll(wnode, wshard, now.saturating_add(1));
         }
+
         while let Some(d) = smp.pop_staged_delivery() {
             let lat = self.fault_bridge.with(|fc| {
                 let p = *fc.profile();
@@ -707,6 +742,7 @@ impl<'a> SimEngine<'a> {
                     d.node_id,
                     u64::from(d.dst_shard),
                 );
+
                 if spike {
                     p.smp_spike_ns
                 } else {
@@ -718,12 +754,14 @@ impl<'a> SimEngine<'a> {
                         .saturating_add(fc.rng_mut().range_u64(span).unwrap_or(0))
                 }
             });
+
             let deliver_ns = smp.reserve_delivery_time(
                 d.node_id,
                 ShardId::new(d.src_shard),
                 ShardId::new(d.dst_shard),
                 now.saturating_add(lat),
             );
+
             self.push_wheel_checked(
                 deliver_ns,
                 SimEvent::SmpDeliver {
@@ -745,13 +783,16 @@ impl<'a> SimEngine<'a> {
         let Some(is_on) = self.nodes.get(node_id as usize).map(|n| n.online) else {
             return;
         };
+
         if !is_on {
             return;
         }
+
         let now = self.wheel.now_ns();
         self.fault_bridge.with(|fc| {
             fc.note_deterministic_event(FaultKind::NodeCrash, Instant::from_nanos(now), node_id);
         });
+
         if let Some(listener) = self.smp_listener {
             listener.on_node_crash(node_id);
         }
@@ -765,10 +806,12 @@ impl<'a> SimEngine<'a> {
                 slot.timer_token = None;
                 slot.timer_global_ns = u64::MAX;
                 let io_opt = slot.io_pool.take();
+
                 if let Some(mut ex) = slot.exec.take() {
                     ex.prepare_hard_crash_forget();
                     mem::forget(ex);
                 }
+
                 let _ = io_opt;
             }
         }
@@ -786,11 +829,13 @@ impl<'a> SimEngine<'a> {
                 dst_gen: 0,
             },
         ); 256];
+
         let rst_cnt = self.fault_bridge.with(|fc| {
             self.storage
                 .crash_node(node_id, Instant::from_nanos(now), fc);
             self.net.crash_node(node_id, now, fc, &mut rst_wire)
         });
+
         for &(at, w_ev) in rst_wire.iter().take(rst_cnt) {
             self.push_wheel_checked(at, SimEvent::NetWire(w_ev));
         }
@@ -811,6 +856,7 @@ impl<'a> SimEngine<'a> {
         if self.is_node_online(node_id) {
             return Ok(());
         }
+
         let part_bytes = self
             .nodes
             .get(node_id as usize)
@@ -828,6 +874,7 @@ impl<'a> SimEngine<'a> {
         if self.is_node_online(node_id) {
             return Ok(());
         }
+
         let now = self.wheel.now_ns();
         if let Some(np) = self.nodes.get_mut(node_id as usize) {
             let skew = np.clock.rate_ppm();
@@ -841,12 +888,14 @@ impl<'a> SimEngine<'a> {
                 },
             );
         }
+
         self.boot_node_shards_in(node_id, boot_arena)?;
         self.emit_trace_event(
             now,
             "sim.reboot_node",
             &[Field::u64("node", u64::from(node_id))],
         );
+
         Ok(())
     }
 
@@ -867,6 +916,7 @@ impl<'a> SimEngine<'a> {
         let now = self.wheel.now_ns();
         self.net.heal_all_links();
         self.set_swarm_profile(SwarmProfile::healing());
+
         let mut flushed = [(
             0u64,
             NetWireEvent::TcpFin {
@@ -874,6 +924,7 @@ impl<'a> SimEngine<'a> {
                 dst_gen: 0,
             },
         ); 64];
+
         loop {
             let n = self
                 .fault_bridge
@@ -881,10 +932,12 @@ impl<'a> SimEngine<'a> {
             if n == 0 {
                 break;
             }
+
             for &(at, w_ev) in flushed.iter().take(n) {
                 self.push_wheel_checked(at, SimEvent::NetWire(w_ev));
             }
         }
+
         self.emit_trace_event(now, "sim.heal_network", &[]);
     }
 
@@ -921,6 +974,7 @@ impl<'a> SimEngine<'a> {
                 if stalled > 0 {
                     return RunOutcome::Deadlocked(self.build_deadlock_report(stalled));
                 }
+
                 return RunOutcome::Quiescent {
                     events_processed: processed,
                     now_ns: self.wheel.now_ns(),
@@ -933,6 +987,7 @@ impl<'a> SimEngine<'a> {
                     now_ns: self.wheel.now_ns(),
                 };
             };
+
             processed = processed.wrapping_add(1);
             self.dispatch_event(at_ns, ev, smp_opt);
             if let Some(smp) = smp_opt {
@@ -954,6 +1009,7 @@ impl<'a> SimEngine<'a> {
             if !np.online {
                 continue;
             }
+
             for s in 0..self.cfg.shards_per_node {
                 #[allow(clippy::cast_possible_truncation)]
                 if let Some(s_idx) = self.shard_index(node_id as u16, s)
@@ -963,6 +1019,7 @@ impl<'a> SimEngine<'a> {
                 }
             }
         }
+
         sum
     }
 
@@ -1018,11 +1075,13 @@ impl<'a> SimEngine<'a> {
             scfg.node_id = node_id;
             scfg.max_tasks = self.cfg.max_tasks_per_shard;
             scfg.max_scopes = (self.cfg.max_tasks_per_shard / 2).max(8);
+
             scfg.inline_slabs = InlineSlabConfig::new(
                 self.cfg.max_tasks_per_shard,
                 (self.cfg.max_tasks_per_shard / 4).max(8),
                 8,
             );
+
             scfg.max_timers = self.cfg.max_timers_per_shard;
             scfg.timer_tick = Duration::from_nanos(1);
             scfg.max_inflight_io = self.cfg.max_io_per_shard;
@@ -1058,6 +1117,7 @@ impl<'a> SimEngine<'a> {
         if let Some(np) = self.nodes.get_mut(node_id as usize) {
             np.online = true;
         }
+
         Ok(())
     }
 
@@ -1070,6 +1130,7 @@ impl<'a> SimEngine<'a> {
                 {
                     slot.poll_scheduled = false;
                 }
+
                 self.drive_shard_tick(at_ns, node_id, shard_id, &[]);
             }
             SimEvent::TimerWake { node_id, shard_id } => {
@@ -1079,6 +1140,7 @@ impl<'a> SimEngine<'a> {
                     slot.timer_token = None;
                     slot.timer_global_ns = u64::MAX;
                 }
+
                 self.drive_shard_tick(at_ns, node_id, shard_id, &[]);
             }
             SimEvent::CqeDeliver {
@@ -1093,6 +1155,7 @@ impl<'a> SimEngine<'a> {
                     result: Ok(0),
                     flags: CompletionFlags::NONE,
                 }; 16];
+
                 let mut cqe_len =
                     decode_sim_cqe(op_key_raw, raw_res, raw_flags).map_or(0usize, |c| {
                         cqes[0] = c;
@@ -1110,9 +1173,11 @@ impl<'a> SimEngine<'a> {
                             ..
                         }) if n2 == node_id && s2 == shard_id
                     );
+
                     if !matches_same_shard {
                         break;
                     }
+
                     let Some((
                         _,
                         SimEvent::CqeDeliver {
@@ -1125,6 +1190,7 @@ impl<'a> SimEngine<'a> {
                     else {
                         break;
                     };
+
                     if let Some(c2) = decode_sim_cqe(k2, r2, f2)
                         && let Some(dst) = cqes.get_mut(cqe_len)
                     {
@@ -1166,6 +1232,7 @@ impl<'a> SimEngine<'a> {
                 if !self.is_node_online(node_id) {
                     return;
                 }
+
                 if let Some(smp) = smp_opt
                     && smp.deliver_one(node_id, ShardId::new(src_shard), ShardId::new(dst_shard))
                 {
@@ -1186,6 +1253,7 @@ impl<'a> SimEngine<'a> {
         }) else {
             return;
         };
+
         let Some(s_idx) = self.shard_index(node_id, shard_id) else {
             return;
         };
@@ -1198,19 +1266,23 @@ impl<'a> SimEngine<'a> {
             allocate_direct_slot: false,
             raw_val: 0,
         }; 32];
+
         let mut orphan_len = 0usize;
 
         {
             let Some(exec) = self.shards.get_mut(s_idx).and_then(|sl| sl.exec.as_mut()) else {
                 return;
             };
+
             let _ = exec.advance_time(local_now);
             let _ = exec.reap_completions(cqes);
             let _ = exec.poll_ready_tasks(self.cfg.poll_budget_per_tick);
+
             while orphan_len < orphans.len() {
                 let Some(orp) = exec.pop_orphaned_open() else {
                     break;
                 };
+
                 if let Some(dst) = orphans.get_mut(orphan_len) {
                     *dst = orp;
                     orphan_len += 1;
@@ -1231,19 +1303,23 @@ impl<'a> SimEngine<'a> {
                 let Some(exec) = self.shards.get_mut(s_idx).and_then(|sl| sl.exec.as_mut()) else {
                     return;
                 };
+
                 while cancel_len < cancels.len() {
                     let Some(ck) = exec.pop_cancel_request() else {
                         break;
                     };
+
                     if let Some(dst) = cancels.get_mut(cancel_len) {
                         *dst = Some(ck);
                         cancel_len += 1;
                     }
                 }
             }
+
             if cancel_len == 0 {
                 break;
             }
+
             for ck in cancels.iter().take(cancel_len).flatten() {
                 let _ = self.process_async_cancel(at_ns, node_id, shard_id, s_idx, *ck);
             }
@@ -1253,25 +1329,30 @@ impl<'a> SimEngine<'a> {
             key: None,
             op: OpDescriptor::Nop,
         }; 64];
+
         loop {
             let mut staged_len = 0usize;
             {
                 let Some(exec) = self.shards.get_mut(s_idx).and_then(|sl| sl.exec.as_mut()) else {
                     return;
                 };
+
                 let _ = exec.flush_staged_io(staged.len(), |view| {
                     if let Some(dst) = staged.get_mut(staged_len) {
                         *dst = StagedCapture {
                             key: Some(view.key),
                             op: view.submission.op,
                         };
+
                         staged_len += 1;
                     }
                 });
             }
+
             if staged_len == 0 {
                 break;
             }
+
             for &item in staged.iter().take(staged_len) {
                 if let Some(k) = item.key {
                     self.execute_flushed_op(at_ns, node_id, shard_id, s_idx, k, item.op);
@@ -1283,12 +1364,14 @@ impl<'a> SimEngine<'a> {
             let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                 return;
             };
+
             (exec.ctx().runnable_tasks() > 0, exec.next_timer_expiry())
         };
 
         if still_runnable {
             self.schedule_shard_poll(node_id, shard_id, at_ns.saturating_add(50));
         }
+
         self.sync_shard_timer_wake(at_ns, node_id, shard_id, s_idx, next_local_timer);
     }
 
@@ -1296,6 +1379,7 @@ impl<'a> SimEngine<'a> {
         let Some(dummy_key) = SlotKey::from_u64(1u64 << 32) else {
             return;
         };
+
         let raw = RawIoHandle::unpack_virtual_u32(orp.raw_val);
         if SimNet::is_net_handle(raw) {
             let step = self.fault_bridge.with(|fc| {
@@ -1310,6 +1394,7 @@ impl<'a> SimEngine<'a> {
                     fc,
                 )
             });
+
             for &(deliver_ns, w_ev) in step.wire_events.iter().take(step.wire_len) {
                 self.push_wheel_checked(deliver_ns, SimEvent::NetWire(w_ev));
             }
@@ -1339,6 +1424,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.ipc.open_signal_cap(node_id, shard_id.as_u16(), mask)
     }
 
@@ -1353,6 +1439,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return;
         }
+
         let s_u16 = shard_id.as_u16();
         let at_ns = self.wheel.now_ns();
         let Some((sig_idx, w_shard, op_key, max_bytes)) =
@@ -1360,13 +1447,16 @@ impl<'a> SimEngine<'a> {
         else {
             return;
         };
+
         let Some(s_idx) = self.shard_index(node_id, w_shard) else {
             return;
         };
+
         let res_opt = {
             let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                 return;
             };
+
             let ipc_ref = &mut self.ipc;
             exec.with_inflight_table(|table| {
                 table.with_driver_dma(op_key, |_, mut dma_view| {
@@ -1379,6 +1469,7 @@ impl<'a> SimEngine<'a> {
                 })
             })
         };
+
         if let Some(res) = res_opt {
             self.schedule_cqe(
                 at_ns.saturating_add(1),
@@ -1399,6 +1490,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.ipc.spawn_virtual_process(node_id)
     }
 
@@ -1436,6 +1528,7 @@ impl<'a> SimEngine<'a> {
         if !self.is_node_online(node_id) {
             return Err(Errno::ENODEV);
         }
+
         self.ipc.open_pipe_pair(node_id)
     }
 
@@ -1458,8 +1551,10 @@ impl<'a> SimEngine<'a> {
                 Err(Errno::ECANCELED),
                 CompletionFlags::NONE,
             );
+
             return Ok(0);
         }
+
         // Already-executed operations keep their real CQEs in `EventWheel` (`H2`: zero SendZc
         // `NOTIF` leaks, zero Open/Accept handle leaks, and exact Linux `-EALREADY` / `-ENOENT`!).
         let still_inflight = self
@@ -1493,8 +1588,10 @@ impl<'a> SimEngine<'a> {
                 Ok(0),
                 CompletionFlags::NONE,
             );
+
             return;
         }
+
         if let OpDescriptor::AsyncCancel { target_key } = op {
             let cancel_res = self.process_async_cancel(at_ns, node_id, shard_id, s_idx, target_key);
             self.schedule_cqe(
@@ -1505,6 +1602,7 @@ impl<'a> SimEngine<'a> {
                 cancel_res,
                 CompletionFlags::NONE,
             );
+
             return;
         }
 
@@ -1521,6 +1619,7 @@ impl<'a> SimEngine<'a> {
                 let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                     return;
                 };
+
                 let ipc_ref = &mut self.ipc;
                 exec.with_inflight_table(|table| {
                     table.with_driver_dma(op_key, |_, mut dma_view| {
@@ -1533,6 +1632,7 @@ impl<'a> SimEngine<'a> {
                                     Some(Ok(n)) => n as usize,
                                     _ => 0,
                                 };
+
                                 (written, pair)
                             })
                         } else {
@@ -1542,6 +1642,7 @@ impl<'a> SimEngine<'a> {
                     })
                 })
             };
+
             if let Some((imm_res_opt, wake_rx_opt)) = ipc_step {
                 if let Some(imm_res) = imm_res_opt {
                     self.schedule_cqe(
@@ -1553,6 +1654,7 @@ impl<'a> SimEngine<'a> {
                         CompletionFlags::NONE,
                     );
                 }
+
                 if let Some((pipe_idx, rx_shard, rx_key, max_b)) = wake_rx_opt
                     && let Some(rx_s_idx) = self.shard_index(node_id, rx_shard)
                 {
@@ -1562,6 +1664,7 @@ impl<'a> SimEngine<'a> {
                         else {
                             return;
                         };
+
                         let ipc_ref = &mut self.ipc;
                         rx_exec.with_inflight_table(|table| {
                             table.with_driver_dma(rx_key, |_, mut dma_view| {
@@ -1574,6 +1677,7 @@ impl<'a> SimEngine<'a> {
                             })
                         })
                     };
+
                     if let Some(rx_res) = rx_res_opt {
                         self.schedule_cqe(
                             at_ns.saturating_add(1),
@@ -1586,6 +1690,7 @@ impl<'a> SimEngine<'a> {
                     }
                 }
             }
+
             return;
         }
 
@@ -1606,6 +1711,7 @@ impl<'a> SimEngine<'a> {
                 let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                     return;
                 };
+
                 let net_ref = &mut self.net;
                 let bridge = self.fault_bridge;
                 exec.with_inflight_table(|table| {
@@ -1625,6 +1731,7 @@ impl<'a> SimEngine<'a> {
                                         fc,
                                     )
                                 });
+
                                 let peer_prefix = matches!(
                                     op,
                                     OpDescriptor::RecvFrom {
@@ -1632,6 +1739,7 @@ impl<'a> SimEngine<'a> {
                                         ..
                                     }
                                 );
+
                                 let written = step
                                     .completions
                                     .first()
@@ -1644,6 +1752,7 @@ impl<'a> SimEngine<'a> {
                                             0
                                         })
                                     });
+
                                 (written, step)
                             })
                         } else {
@@ -1664,9 +1773,11 @@ impl<'a> SimEngine<'a> {
                     })
                 })
             };
+
             if let Some(step) = net_out {
                 self.apply_net_step_output(at_ns, &step);
             }
+
             return;
         }
 
@@ -1675,6 +1786,7 @@ impl<'a> SimEngine<'a> {
             let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                 return;
             };
+
             let storage_ref = &mut self.storage;
             let bridge = self.fault_bridge;
             exec.with_inflight_table(|table| {
@@ -1696,6 +1808,7 @@ impl<'a> SimEngine<'a> {
                                         op_key,
                                     )
                                 });
+
                                 let written = plan.result.map_or(0usize, |n| n as usize);
                                 (written, plan)
                             })
@@ -1717,9 +1830,11 @@ impl<'a> SimEngine<'a> {
                                     )
                                 })
                             };
+
                             if plan.result.is_ok() {
                                 let _ = dma_view.write_simulated_read(&stat_out);
                             }
+
                             plan
                         }
                         _ => {
@@ -1763,13 +1878,16 @@ impl<'a> SimEngine<'a> {
             let Some(fill) = *fill_opt else {
                 continue;
             };
+
             let Some(s_idx) = self.shard_index(fill.node_id, fill.shard_id) else {
                 continue;
             };
+
             let res_opt = {
                 let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                     continue;
                 };
+
                 let net_ref = &mut self.net;
                 let bridge = self.fault_bridge;
                 exec.with_inflight_table(|table| {
@@ -1779,6 +1897,7 @@ impl<'a> SimEngine<'a> {
                         } else {
                             0
                         };
+
                         let cap = (fill.max_len as usize)
                             .saturating_add(prefix)
                             .min(dma_view.writable_capacity());
@@ -1792,6 +1911,7 @@ impl<'a> SimEngine<'a> {
                     })
                 })
             };
+
             if let Some(res) = res_opt {
                 self.drive_shard_tick(
                     at_ns,
@@ -1806,6 +1926,7 @@ impl<'a> SimEngine<'a> {
             let Some(c) = *comp_opt else {
                 continue;
             };
+
             if c.delay_ns == 0 {
                 self.drive_shard_tick(
                     at_ns,
@@ -1832,6 +1953,7 @@ impl<'a> SimEngine<'a> {
             let _ = carbyne_sys::write_stderr_all(
                 b"carbyne::sim::cluster EventWheel capacity exceeded (increase SimConfig::event_wheel_cap)\n",
             );
+
             carbyne_sys::exit(138);
         }
     }
@@ -1840,6 +1962,7 @@ impl<'a> SimEngine<'a> {
         let Some(s_idx) = self.shard_index(node_id, shard_id) else {
             return;
         };
+
         let already = self
             .shards
             .get(s_idx)
@@ -1847,6 +1970,7 @@ impl<'a> SimEngine<'a> {
         if already {
             return;
         }
+
         self.push_wheel_checked(at_ns, SimEvent::ShardPoll { node_id, shard_id });
         if let Some(sl) = self.shards.get_mut(s_idx) {
             sl.poll_scheduled = true;
@@ -1869,9 +1993,11 @@ impl<'a> SimEngine<'a> {
             {
                 let _ = self.wheel.cancel(old_tok);
             }
+
             if let Some(sl) = self.shards.get_mut(s_idx) {
                 sl.timer_global_ns = u64::MAX;
             }
+
             return;
         };
 
@@ -1902,6 +2028,7 @@ impl<'a> SimEngine<'a> {
         {
             let _ = self.wheel.cancel(old_tok);
         }
+
         let Ok(tok) = self
             .wheel
             .push(global_target, SimEvent::TimerWake { node_id, shard_id })
@@ -1909,8 +2036,10 @@ impl<'a> SimEngine<'a> {
             let _ = carbyne_sys::write_stderr_all(
                 b"carbyne::sim::cluster EventWheel capacity exceeded on TimerWake\n",
             );
+
             carbyne_sys::exit(138);
         };
+
         if let Some(sl) = self.shards.get_mut(s_idx) {
             sl.timer_token = Some(tok);
             sl.timer_global_ns = global_target;
@@ -1931,6 +2060,7 @@ impl<'a> SimEngine<'a> {
             Ok(n) => (n.min(i32::MAX as u32)) as i32,
             Err(e) => -i32::from(e.as_raw()),
         };
+
         self.push_wheel_checked(
             deliver_ns,
             SimEvent::CqeDeliver {
@@ -1952,21 +2082,25 @@ impl<'a> SimEngine<'a> {
             wait_kind: WaitKind::None,
             resource_id: 0,
         }; 64];
+
         let mut w_len = 0usize;
 
         for (node_id, np) in self.nodes.iter().enumerate() {
             if !np.online {
                 continue;
             }
+
             for s in 0..self.cfg.shards_per_node {
                 #[allow(clippy::cast_possible_truncation)]
                 let n_u16 = node_id as u16;
                 let Some(s_idx) = self.shard_index(n_u16, s) else {
                     continue;
                 };
+
                 let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                     continue;
                 };
+
                 exec.with_task_headers(|headers| {
                     for hdr in headers {
                         if hdr.task_key_raw != 0
@@ -1982,6 +2116,7 @@ impl<'a> SimEngine<'a> {
                                     wait_kind: wr.kind(),
                                     resource_id: wr.primary_id,
                                 };
+
                                 w_len += 1;
                             }
                         }
@@ -2008,17 +2143,21 @@ impl<'a> SimEngine<'a> {
                     *dst = edge;
                     path_len += 1;
                 }
+
                 if let Some(v) = visited.get_mut(cur_idx) {
                     *v = true;
                 }
+
                 let Some(cur) = all_waiting.get(cur_idx).copied() else {
                     break;
                 };
+
                 let Some(nxt) =
                     find_successor_waiter(all_waiting.get(..w_len).unwrap_or(&[]), cur_idx, cur)
                 else {
                     break;
                 };
+
                 if visited.get(nxt).copied().unwrap_or(false) {
                     if let Some(target_edge) = all_waiting.get(nxt).copied()
                         && let Some(pos) = path.iter().take(path_len).position(|e| {
@@ -2035,13 +2174,17 @@ impl<'a> SimEngine<'a> {
                                 *d = val;
                             }
                         }
+
                         cycle_len = pure_len;
                         found_cycle = true;
                     }
+
                     break;
                 }
+
                 cur_idx = nxt;
             }
+
             if found_cycle {
                 break;
             }
@@ -2071,6 +2214,7 @@ impl<'a> SimEngine<'a> {
         if node_id >= self.cfg.num_nodes || shard_id >= self.cfg.shards_per_node {
             return None;
         }
+
         Some((node_id as usize) * (self.cfg.shards_per_node as usize) + (shard_id as usize))
     }
 }
@@ -2094,6 +2238,7 @@ fn decode_sim_cqe(op_key_raw: u64, raw_res: i32, raw_flags: u32) -> Option<Compl
     } else {
         Err(Errno::from_raw((-raw_res) as u16))
     };
+
     Some(Completion::for_key(
         key,
         result,

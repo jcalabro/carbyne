@@ -170,6 +170,7 @@ fn sub_word_ct(w: [u8; 4]) -> [u8; 4] {
             *plane |= u64::from((b >> bit) & 1) << byte_idx;
         }
     }
+
     bitsliced_sbox(&mut q);
     let mut out = [0u8; 4];
     for (byte_idx, slot) in out.iter_mut().enumerate() {
@@ -180,8 +181,10 @@ fn sub_word_ct(w: [u8; 4]) -> [u8; 4] {
                 val |= (((plane >> byte_idx) & 1) as u8) << bit;
             }
         }
+
         *slot = val;
     }
+
     out
 }
 
@@ -202,6 +205,7 @@ fn pack_4blocks(blocks: &[[u8; 16]; 4]) -> [u64; 8] {
             q[7] |= u64::from((b >> 7) & 1) << shift;
         }
     }
+
     q
 }
 
@@ -223,6 +227,7 @@ fn unpack_4blocks(q: &[u64; 8]) -> [[u8; 16]; 4] {
                 | (((q[7] >> shift) & 1) << 7)) as u8;
         }
     }
+
     blocks
 }
 
@@ -237,6 +242,7 @@ fn pack_round_key(rk: &[u8; 16]) -> [u64; 8] {
             *plane |= mask << shift;
         }
     }
+
     q
 }
 
@@ -253,6 +259,7 @@ fn shift_rows_bs(q: &mut [u64; 8]) {
     const ROW1: u64 = 0x00F0_00F0_00F0_00F0;
     const ROW2: u64 = 0x0F00_0F00_0F00_0F00;
     const ROW3: u64 = 0xF000_F000_F000_F000;
+
     for plane in q.iter_mut() {
         let x = *plane;
         *plane = (x & ROW0)
@@ -284,12 +291,14 @@ fn mix_columns_bs(q: &mut [u64; 8]) {
     let mut r2 = [0u64; 8];
     let mut r3 = [0u64; 8];
     let mut d = [0u64; 8];
+
     for i in 0..8 {
         r1[i] = rot_row1(q[i]);
         r2[i] = rot_row2(q[i]);
         r3[i] = rot_row3(q[i]);
         d[i] = q[i] ^ r1[i];
     }
+
     // `2 * d` in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1`.
     let d7 = d[7];
     let mul2 = [d7, d[0] ^ d7, d[1], d[2] ^ d7, d[3] ^ d7, d[4], d[5], d[6]];
@@ -305,6 +314,7 @@ fn expand_aes128_keys(key: &[u8; 16]) -> [[u8; 16]; 11] {
     for i in 0..4 {
         w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
     }
+
     for i in 4..44 {
         let mut temp = w[i - 1];
         if i % 4 == 0 {
@@ -312,6 +322,7 @@ fn expand_aes128_keys(key: &[u8; 16]) -> [[u8; 16]; 11] {
             temp = sub_word_ct(temp);
             temp[0] ^= RCON[i / 4 - 1];
         }
+
         let prev = w[i - 4];
         w[i] = [
             prev[0] ^ temp[0],
@@ -320,12 +331,14 @@ fn expand_aes128_keys(key: &[u8; 16]) -> [[u8; 16]; 11] {
             prev[3] ^ temp[3],
         ];
     }
+
     let mut rks = [[0u8; 16]; 11];
     for r in 0..11 {
         for c in 0..4 {
             rks[r][4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
         }
     }
+
     w.zeroize();
     rks
 }
@@ -337,6 +350,7 @@ fn expand_aes256_keys(key: &[u8; 32]) -> [[u8; 16]; 15] {
     for i in 0..8 {
         w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
     }
+
     for i in 8..60 {
         let mut temp = w[i - 1];
         if i % 8 == 0 {
@@ -346,6 +360,7 @@ fn expand_aes256_keys(key: &[u8; 32]) -> [[u8; 16]; 15] {
         } else if i % 8 == 4 {
             temp = sub_word_ct(temp);
         }
+
         let prev = w[i - 8];
         w[i] = [
             prev[0] ^ temp[0],
@@ -354,12 +369,14 @@ fn expand_aes256_keys(key: &[u8; 32]) -> [[u8; 16]; 15] {
             prev[3] ^ temp[3],
         ];
     }
+
     let mut rks = [[0u8; 16]; 15];
     for r in 0..15 {
         for c in 0..4 {
             rks[r][4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
         }
     }
+
     w.zeroize();
     rks
 }
@@ -372,6 +389,7 @@ fn encrypt_4blocks_portable<const NR_PLUS_1: usize>(
     if let Some(rk0) = rks_bs.first() {
         add_round_key_bs(&mut q, rk0);
     }
+
     let last_idx = NR_PLUS_1 - 1;
     for rk in rks_bs.iter().skip(1).take(last_idx - 1) {
         bitsliced_sbox(&mut q);
@@ -379,11 +397,13 @@ fn encrypt_4blocks_portable<const NR_PLUS_1: usize>(
         mix_columns_bs(&mut q);
         add_round_key_bs(&mut q, rk);
     }
+
     bitsliced_sbox(&mut q);
     shift_rows_bs(&mut q);
     if let Some(rkl) = rks_bs.get(last_idx) {
         add_round_key_bs(&mut q, rkl);
     }
+
     let out = unpack_4blocks(&q);
     q.zeroize();
     out
@@ -415,6 +435,7 @@ unsafe fn __carbyne_isa_aesni_encrypt_block<const NR_PLUS_1: usize>(
         let k = unsafe { _mm_loadu_si128(rk.as_ptr().cast::<__m128i>()) };
         st = _mm_aesenc_si128(st, k);
     }
+
     if let Some(last) = rks.last() {
         // SAFETY: `last` is 16 bytes.
         let kl = unsafe { _mm_loadu_si128(last.as_ptr().cast::<__m128i>()) };
@@ -463,6 +484,7 @@ unsafe fn __carbyne_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
         _mm512_aesenclast_epi128, _mm512_broadcast_i32x4, _mm512_loadu_si512, _mm512_set_epi32,
         _mm512_shuffle_epi8, _mm512_storeu_si512, _mm512_xor_si512,
     };
+
     #[target_feature(enable = "avx512f")]
     #[unsafe(link_section = ".carbyne_isa")]
     #[inline]
@@ -530,6 +552,7 @@ unsafe fn __carbyne_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
         0x0706_0504,
         0x0302_0100,
     );
+
     let inc8 = _mm512_set_epi32(8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0);
 
     let c_init = *counter;
@@ -554,6 +577,7 @@ unsafe fn __carbyne_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
             0,
         ),
     );
+
     let mut ctr_le1 = _mm512_add_epi32(
         prefix512,
         _mm512_set_epi32(
@@ -622,6 +646,7 @@ unsafe fn __carbyne_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
         round8!(rk7, b0, b1, b2, b3, b4, b5, b6, b7);
         round8!(rk8, b0, b1, b2, b3, b4, b5, b6, b7);
         round8!(rk9, b0, b1, b2, b3, b4, b5, b6, b7);
+
         let kl = if NR_PLUS_1 == 15 {
             round8!(rk10, b0, b1, b2, b3, b4, b5, b6, b7);
             round8!(rk11, b0, b1, b2, b3, b4, b5, b6, b7);
@@ -681,6 +706,7 @@ unsafe fn __carbyne_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
         round4!(rk7);
         round4!(rk8);
         round4!(rk9);
+
         let kl = if NR_PLUS_1 == 15 {
             round4!(rk10);
             round4!(rk11);
@@ -749,6 +775,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
         _mm512_shuffle_epi8, _mm512_shuffle_epi32, _mm512_storeu_si512, _mm512_xor_si512,
         _mm512_zextsi128_si512,
     };
+
     #[repr(C, align(64))]
     struct Ghash512Pows {
         p: [__m512i; 4],
@@ -840,6 +867,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
         let x1 = _mm512_shuffle_epi8(ct1, bswap_ghash);
         let x2 = _mm512_shuffle_epi8(ct2, bswap_ghash);
         let x3 = _mm512_shuffle_epi8(ct3, bswap_ghash);
+
         let x0 = _mm512_xor_si512(
             _mm512_shuffle_epi8(ct0, bswap_ghash),
             _mm512_zextsi128_si512(y),
@@ -886,22 +914,27 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
             _mm512_castsi512_si256(lo512),
             _mm512_extracti64x4_epi64::<1>(lo512),
         );
+
         let lo = _mm_xor_si128(
             _mm256_castsi256_si128(lo256),
             _mm256_extracti128_si256::<1>(lo256),
         );
+
         let hi256 = _mm256_xor_si256(
             _mm512_castsi512_si256(hi512),
             _mm512_extracti64x4_epi64::<1>(hi512),
         );
+
         let hi = _mm_xor_si128(
             _mm256_castsi256_si128(hi256),
             _mm256_extracti128_si256::<1>(hi256),
         );
+
         let mid256 = _mm256_xor_si256(
             _mm512_castsi512_si256(mid512),
             _mm512_extracti64x4_epi64::<1>(mid512),
         );
+
         let mid_raw = _mm_xor_si128(
             _mm256_castsi256_si128(mid256),
             _mm256_extracti128_si256::<1>(mid256),
@@ -946,6 +979,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
         0xC200_0000_0000_0000_u64 as i64,
         0,
     );
+
     let low64_mask = _mm512_set_epi64(0, -1, 0, -1, 0, -1, 0, -1);
     let h8_lo = hp_ref[7][0] as i64;
     let h8_hi = hp_ref[7][1] as i64;
@@ -956,6 +990,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
     let p_4_1 = pack_h4(hp_ref, 4);
     let p_16_13 = mul_h8_512(p_8_5, h8_512, m8_512, poly512);
     let p_12_9 = mul_h8_512(p_4_1, h8_512, m8_512, poly512);
+
     let mut pows = Ghash512Pows {
         p: [p_16_13, p_12_9, p_8_5, p_4_1],
         m: [
@@ -991,6 +1026,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
         0x0706_0504,
         0x0302_0100,
     );
+
     let bswap_ghash = _mm512_set_epi64(
         0x0001_0203_0405_0607_u64 as i64,
         0x0809_0a0b_0c0d_0e0f_u64 as i64,
@@ -1001,6 +1037,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
         0x0001_0203_0405_0607_u64 as i64,
         0x0809_0a0b_0c0d_0e0f_u64 as i64,
     );
+
     let poly128 = _mm_set_epi64x(0xC200_0000_0000_0000_u64 as i64, 0);
     let inc8 = _mm512_set_epi32(8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0);
 
@@ -1026,6 +1063,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
             0,
         ),
     );
+
     let mut ctr_le1 = _mm512_add_epi32(
         prefix512,
         _mm512_set_epi32(
@@ -1047,6 +1085,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
             0,
         ),
     );
+
     let mut y = _mm_set_epi64x(acc.0 as i64, acc.1 as i64);
 
     macro_rules! round8 {
@@ -1097,6 +1136,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
         round8!(rk7, b0, b1, b2, b3, b4, b5, b6, b7);
         round8!(rk8, b0, b1, b2, b3, b4, b5, b6, b7);
         round8!(rk9, b0, b1, b2, b3, b4, b5, b6, b7);
+
         let kl = if NR_PLUS_1 == 15 {
             round8!(rk10, b0, b1, b2, b3, b4, b5, b6, b7);
             round8!(rk11, b0, b1, b2, b3, b4, b5, b6, b7);
@@ -1156,6 +1196,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
         round4!(rk7);
         round4!(rk8);
         round4!(rk9);
+
         let kl = if NR_PLUS_1 == 15 {
             round4!(rk10);
             round4!(rk11);
@@ -1186,10 +1227,12 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
         // SAFETY: `slot` is an aligned writable `__m512i` on the stack.
         unsafe { core::ptr::write_volatile(slot, zero512) };
     }
+
     for slot in &mut pows.m {
         // SAFETY: `slot` is an aligned writable `__m512i` on the stack.
         unsafe { core::ptr::write_volatile(slot, zero512) };
     }
+
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     processed
 }
@@ -1220,6 +1263,7 @@ unsafe fn __carbyne_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
         _mm256_aesenclast_epi128, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
         _mm256_set_epi32, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_xor_si256,
     };
+
     const {
         assert!(NR_PLUS_1 >= 2);
     }
@@ -1230,6 +1274,7 @@ unsafe fn __carbyne_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
     let prefix256 = _mm256_broadcastsi128_si256(unsafe {
         _mm_loadu_si128(base_le_ctr.as_ptr().cast::<__m128i>())
     });
+
     base_le_ctr.zeroize();
 
     let bswap_ctr = _mm256_set_epi32(
@@ -1242,6 +1287,7 @@ unsafe fn __carbyne_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
         0x0706_0504,
         0x0302_0100,
     );
+
     let inc4 = _mm256_set_epi32(4, 0, 0, 0, 4, 0, 0, 0);
 
     let c_init = *counter;
@@ -1258,6 +1304,7 @@ unsafe fn __carbyne_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
             0,
         ),
     );
+
     let mut ctr_le1 = _mm256_add_epi32(
         prefix256,
         _mm256_set_epi32(
@@ -1291,6 +1338,7 @@ unsafe fn __carbyne_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
         let k0 = _mm256_broadcastsi128_si256(unsafe {
             _mm_loadu_si128(rks[0].as_ptr().cast::<__m128i>())
         });
+
         let mut b0 = _mm256_xor_si256(_mm256_shuffle_epi8(l0, bswap_ctr), k0);
         let mut b1 = _mm256_xor_si256(_mm256_shuffle_epi8(l1, bswap_ctr), k0);
         let mut b2 = _mm256_xor_si256(_mm256_shuffle_epi8(l2, bswap_ctr), k0);
@@ -1305,6 +1353,7 @@ unsafe fn __carbyne_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
             let k = _mm256_broadcastsi128_si256(unsafe {
                 _mm_loadu_si128(rk.as_ptr().cast::<__m128i>())
             });
+
             b0 = _mm256_aesenc_epi128(b0, k);
             b1 = _mm256_aesenc_epi128(b1, k);
             b2 = _mm256_aesenc_epi128(b2, k);
@@ -1314,10 +1363,12 @@ unsafe fn __carbyne_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
             b6 = _mm256_aesenc_epi128(b6, k);
             b7 = _mm256_aesenc_epi128(b7, k);
         }
+
         // SAFETY: `rks[NR_PLUS_1 - 1]` is 16 bytes.
         let kl = _mm256_broadcastsi128_si256(unsafe {
             _mm_loadu_si128(rks[NR_PLUS_1 - 1].as_ptr().cast::<__m128i>())
         });
+
         b0 = _mm256_aesenclast_epi128(b0, kl);
         b1 = _mm256_aesenclast_epi128(b1, kl);
         b2 = _mm256_aesenclast_epi128(b2, kl);
@@ -1373,6 +1424,7 @@ unsafe fn __carbyne_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
         _mm_or_si128, _mm_set_epi32, _mm_shufflehi_epi16, _mm_slli_epi16, _mm_srli_epi16,
         _mm_storeu_si128, _mm_xor_si128,
     };
+
     #[target_feature(enable = "aes")]
     #[unsafe(link_section = ".carbyne_isa")]
     #[inline]
@@ -1403,6 +1455,7 @@ unsafe fn __carbyne_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
         0,
         0,
     ];
+
     // SAFETY: `preswapped` is 16 bytes.
     let prefix128 = unsafe { _mm_loadu_si128(preswapped.as_ptr().cast::<__m128i>()) };
     let inc1 = _mm_set_epi32(1, 0, 0, 0);
@@ -1446,6 +1499,7 @@ unsafe fn __carbyne_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
             b6 = _mm_aesenc_si128(b6, k);
             b7 = _mm_aesenc_si128(b7, k);
         }
+
         // SAFETY: `rks[NR_PLUS_1 - 1]` is 16 bytes.
         let kl = unsafe { _mm_loadu_si128(rks[NR_PLUS_1 - 1].as_ptr().cast::<__m128i>()) };
         let base = chunk8.as_mut_ptr();
@@ -1471,11 +1525,13 @@ unsafe fn __carbyne_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
         *counter = counter.wrapping_add(1);
         let mut st = _mm_xor_si128(bswap_ctr_sse2(ctr_le), k0);
         ctr_le = _mm_add_epi32(ctr_le, inc1);
+
         for rk in &rks[1..(NR_PLUS_1 - 1)] {
             // SAFETY: `rk` is 16 bytes.
             let k = unsafe { _mm_loadu_si128(rk.as_ptr().cast::<__m128i>()) };
             st = _mm_aesenc_si128(st, k);
         }
+
         st = _mm_aesenclast_si128(st, kl);
         let ptr = block.as_mut_ptr().cast::<__m128i>();
         // SAFETY: `block` is 16 bytes.
@@ -1493,6 +1549,7 @@ unsafe fn __carbyne_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
             let k = unsafe { _mm_loadu_si128(rk.as_ptr().cast::<__m128i>()) };
             st = _mm_aesenc_si128(st, k);
         }
+
         st = _mm_aesenclast_si128(st, kl);
         let mut ks = [0u8; 16];
         // SAFETY: `ks` is 16 writable bytes.
@@ -1500,6 +1557,7 @@ unsafe fn __carbyne_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
         for (d, &s) in tail.iter_mut().zip(ks.iter()) {
             *d ^= s;
         }
+
         ks.zeroize();
     }
 }
@@ -1526,6 +1584,7 @@ unsafe fn __carbyne_isa_arm_aes_encrypt_block<const NR_PLUS_1: usize>(
         let k = unsafe { vld1q_u8(rk.as_ptr()) };
         st = vaesmcq_u8(vaeseq_u8(st, k));
     }
+
     // SAFETY: penultimate round key is 16 bytes.
     let k_penult = unsafe { vld1q_u8(rks[NR_PLUS_1 - 2].as_ptr()) };
     st = vaeseq_u8(st, k_penult);
@@ -1558,6 +1617,7 @@ unsafe fn __carbyne_isa_arm_aes_ctr32_xor<const NR_PLUS_1: usize>(
         vaddq_u32, vaeseq_u8, vaesmcq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vld1q_u32,
         vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrev32q_u8, vst1q_u8,
     };
+
     const {
         assert!(NR_PLUS_1 >= 2);
     }
@@ -1602,6 +1662,7 @@ unsafe fn __carbyne_isa_arm_aes_ctr32_xor<const NR_PLUS_1: usize>(
             b[6] = vaesmcq_u8(vaeseq_u8(b[6], k));
             b[7] = vaesmcq_u8(vaeseq_u8(b[7], k));
         }
+
         let kp = rk_vec[NR_PLUS_1 - 2];
         let kl = rk_vec[NR_PLUS_1 - 1];
         for (i, bi) in b.iter_mut().enumerate() {
@@ -1624,6 +1685,7 @@ unsafe fn __carbyne_isa_arm_aes_ctr32_xor<const NR_PLUS_1: usize>(
         for &k in &rk_vec[..(NR_PLUS_1 - 2)] {
             st = vaesmcq_u8(vaeseq_u8(st, k));
         }
+
         let ptr = block.as_mut_ptr();
         // SAFETY: `block` is 16 bytes.
         let pt = unsafe { vld1q_u8(ptr) };
@@ -1639,6 +1701,7 @@ unsafe fn __carbyne_isa_arm_aes_ctr32_xor<const NR_PLUS_1: usize>(
         for &k in &rk_vec[..(NR_PLUS_1 - 2)] {
             st = vaesmcq_u8(vaeseq_u8(st, k));
         }
+
         st = veorq_u8(vaeseq_u8(st, rk_vec[NR_PLUS_1 - 2]), rk_vec[NR_PLUS_1 - 1]);
         let mut ks = [0u8; 16];
         // SAFETY: `ks` is 16 writable bytes.
@@ -1646,6 +1709,7 @@ unsafe fn __carbyne_isa_arm_aes_ctr32_xor<const NR_PLUS_1: usize>(
         for (d, &s) in tail.iter_mut().zip(ks.iter()) {
             *d ^= s;
         }
+
         ks.zeroize();
     }
 }
@@ -1682,6 +1746,7 @@ fn pack_round_keys_bs<const N: usize>(rks: &[[u8; 16]; N]) -> [[u64; 8]; N] {
     for (dst, rk) in rks_bs.iter_mut().zip(rks.iter()) {
         *dst = pack_round_key(rk);
     }
+
     rks_bs
 }
 
@@ -1719,12 +1784,14 @@ impl Aes256 {
             #[allow(unsafe_code)]
             return unsafe { __carbyne_isa_aesni_encrypt_block(&self.rks, block) };
         }
+
         #[cfg(all(not(miri), target_arch = "aarch64"))]
         if self.features.contains(CpuFeatures::ARM_AES) {
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
             #[allow(unsafe_code)]
             return unsafe { __carbyne_isa_arm_aes_encrypt_block(&self.rks, block) };
         }
+
         let mut rks_bs = pack_round_keys_bs(&self.rks);
         let mut out4 = encrypt_4blocks_portable(&rks_bs, &[block, [0; 16], [0; 16], [0; 16]]);
         rks_bs.zeroize();
@@ -1739,25 +1806,31 @@ impl Aes256 {
             for blk in blocks {
                 *blk = self.encrypt_block(*blk);
             }
+
             return;
         }
+
         let mut rks_bs = pack_round_keys_bs(&self.rks);
         let (quads, rem) = blocks.as_chunks_mut::<4>();
         for quad in quads {
             *quad = encrypt_4blocks_portable(&rks_bs, quad);
         }
+
         if !rem.is_empty() {
             let mut pad = [[0u8; 16]; 4];
             for (dst, src) in pad.iter_mut().zip(rem.iter()) {
                 *dst = *src;
             }
+
             let mut enc = encrypt_4blocks_portable(&rks_bs, &pad);
             pad.zeroize();
             for (dst, src) in rem.iter_mut().zip(enc.iter()) {
                 *dst = *src;
             }
+
             enc.zeroize();
         }
+
         rks_bs.zeroize();
     }
 
@@ -1778,6 +1851,7 @@ impl Aes256 {
             unsafe {
                 __carbyne_isa_avx512_vaes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
+
             return;
         }
 
@@ -1792,6 +1866,7 @@ impl Aes256 {
             unsafe {
                 __carbyne_isa_vaes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
+
             return;
         }
 
@@ -1802,6 +1877,7 @@ impl Aes256 {
             unsafe {
                 __carbyne_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
+
             return;
         }
 
@@ -1812,11 +1888,13 @@ impl Aes256 {
             unsafe {
                 __carbyne_isa_arm_aes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
+
             return;
         }
 
         ctr32_xor_portable(self, iv_prefix, counter, buf);
     }
+
     /// Single-pass stitched CTR-32 encryption + GHASH computation (eliminates second memory pass).
     pub(crate) fn ctr32_ghash_encrypt_in_place(
         &self,
@@ -1832,6 +1910,7 @@ impl Aes256 {
             let total_ct_len = buf.len();
             let mut acc = (0u64, 0u64);
             ghash.absorb_padded_into(self.features, &mut acc, aad);
+
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
             #[allow(unsafe_code)]
             let done = unsafe {
@@ -1844,6 +1923,7 @@ impl Aes256 {
                     buf,
                 )
             };
+
             if let Some(tail) = buf.get_mut(done..)
                 && !tail.is_empty()
             {
@@ -1852,8 +1932,10 @@ impl Aes256 {
                 unsafe {
                     __carbyne_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut ctr, tail);
                 }
+
                 ghash.absorb_padded_into(self.features, &mut acc, tail);
             }
+
             return ghash.finalize_gcm_lengths(self.features, acc, aad.len(), total_ct_len);
         }
 
@@ -1874,10 +1956,12 @@ impl Aes256 {
         if buf.len() < 256 || !self.features.contains(AVX512_VAES_VPCLMUL) {
             return None;
         }
+
         let mut ctr = counter;
         let total_ct_len = buf.len();
         let mut acc = (0u64, 0u64);
         ghash.absorb_padded_into(self.features, &mut acc, aad);
+
         // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
         #[allow(unsafe_code)]
         let done = unsafe {
@@ -1890,6 +1974,7 @@ impl Aes256 {
                 buf,
             )
         };
+
         if let Some(tail) = buf.get_mut(done..)
             && !tail.is_empty()
         {
@@ -1900,6 +1985,7 @@ impl Aes256 {
                 __carbyne_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut ctr, tail);
             }
         }
+
         Some(ghash.finalize_gcm_lengths(self.features, acc, aad.len(), total_ct_len))
     }
 }
@@ -1964,12 +2050,14 @@ impl Aes128 {
             #[allow(unsafe_code)]
             return unsafe { __carbyne_isa_aesni_encrypt_block(&self.rks, block) };
         }
+
         #[cfg(all(not(miri), target_arch = "aarch64"))]
         if self.features.contains(CpuFeatures::ARM_AES) {
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
             #[allow(unsafe_code)]
             return unsafe { __carbyne_isa_arm_aes_encrypt_block(&self.rks, block) };
         }
+
         let mut rks_bs = pack_round_keys_bs(&self.rks);
         let mut out4 = encrypt_4blocks_portable(&rks_bs, &[block, [0; 16], [0; 16], [0; 16]]);
         rks_bs.zeroize();
@@ -1984,25 +2072,31 @@ impl Aes128 {
             for blk in blocks {
                 *blk = self.encrypt_block(*blk);
             }
+
             return;
         }
+
         let mut rks_bs = pack_round_keys_bs(&self.rks);
         let (quads, rem) = blocks.as_chunks_mut::<4>();
         for quad in quads {
             *quad = encrypt_4blocks_portable(&rks_bs, quad);
         }
+
         if !rem.is_empty() {
             let mut pad = [[0u8; 16]; 4];
             for (dst, src) in pad.iter_mut().zip(rem.iter()) {
                 *dst = *src;
             }
+
             let mut enc = encrypt_4blocks_portable(&rks_bs, &pad);
             pad.zeroize();
             for (dst, src) in rem.iter_mut().zip(enc.iter()) {
                 *dst = *src;
             }
+
             enc.zeroize();
         }
+
         rks_bs.zeroize();
     }
 
@@ -2023,6 +2117,7 @@ impl Aes128 {
             unsafe {
                 __carbyne_isa_avx512_vaes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
+
             return;
         }
 
@@ -2037,6 +2132,7 @@ impl Aes128 {
             unsafe {
                 __carbyne_isa_vaes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
+
             return;
         }
 
@@ -2047,6 +2143,7 @@ impl Aes128 {
             unsafe {
                 __carbyne_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
+
             return;
         }
 
@@ -2057,6 +2154,7 @@ impl Aes128 {
             unsafe {
                 __carbyne_isa_arm_aes_ctr32_xor(&self.rks, iv_prefix, &mut counter, buf);
             }
+
             return;
         }
 
@@ -2078,6 +2176,7 @@ impl Aes128 {
             let total_ct_len = buf.len();
             let mut acc = (0u64, 0u64);
             ghash.absorb_padded_into(self.features, &mut acc, aad);
+
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
             #[allow(unsafe_code)]
             let done = unsafe {
@@ -2090,6 +2189,7 @@ impl Aes128 {
                     buf,
                 )
             };
+
             if let Some(tail) = buf.get_mut(done..)
                 && !tail.is_empty()
             {
@@ -2098,8 +2198,10 @@ impl Aes128 {
                 unsafe {
                     __carbyne_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut ctr, tail);
                 }
+
                 ghash.absorb_padded_into(self.features, &mut acc, tail);
             }
+
             return ghash.finalize_gcm_lengths(self.features, acc, aad.len(), total_ct_len);
         }
 
@@ -2120,10 +2222,12 @@ impl Aes128 {
         if buf.len() < 256 || !self.features.contains(AVX512_VAES_VPCLMUL) {
             return None;
         }
+
         let mut ctr = counter;
         let total_ct_len = buf.len();
         let mut acc = (0u64, 0u64);
         ghash.absorb_padded_into(self.features, &mut acc, aad);
+
         // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
         #[allow(unsafe_code)]
         let done = unsafe {
@@ -2136,6 +2240,7 @@ impl Aes128 {
                 buf,
             )
         };
+
         if let Some(tail) = buf.get_mut(done..)
             && !tail.is_empty()
         {
@@ -2146,6 +2251,7 @@ impl Aes128 {
                 __carbyne_isa_aesni_ctr32_xor(&self.rks, iv_prefix, &mut ctr, tail);
             }
         }
+
         Some(ghash.finalize_gcm_lengths(self.features, acc, aad.len(), total_ct_len))
     }
 }
@@ -2156,10 +2262,12 @@ const fn has_hw_aes(features: CpuFeatures) -> bool {
     {
         features.contains(CpuFeatures::X86_AES)
     }
+
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         features.contains(CpuFeatures::ARM_AES)
     }
+
     #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = features;
@@ -2173,19 +2281,23 @@ fn ctr32_xor_portable(cipher: &Aes256, iv_prefix: [u8; 12], mut counter: u32, bu
         let mut ctr = [0u8; 16];
         ctr[..12].copy_from_slice(&iv_prefix);
         let mut rest = buf;
+
         while !rest.is_empty() {
             ctr[12..16].copy_from_slice(&counter.to_be_bytes());
             counter = counter.wrapping_add(1);
             let mut ks = cipher.encrypt_block(ctr);
             let take = rest.len().min(16);
+
             if let (Some(dst), Some(src)) = (rest.get_mut(..take), ks.get(..take)) {
                 for (d, &s) in dst.iter_mut().zip(src.iter()) {
                     *d ^= s;
                 }
             }
+
             ks.zeroize();
             rest = rest.get_mut(take..).unwrap_or(&mut []);
         }
+
         return;
     }
 
@@ -2195,6 +2307,7 @@ fn ctr32_xor_portable(cipher: &Aes256, iv_prefix: [u8; 12], mut counter: u32, bu
     for c in &mut ctrs {
         c[..12].copy_from_slice(&iv_prefix);
     }
+
     let (batches, mut tail) = buf.as_chunks_mut::<64>();
     for batch in batches {
         for (i, c) in ctrs.iter_mut().enumerate() {
@@ -2202,6 +2315,7 @@ fn ctr32_xor_portable(cipher: &Aes256, iv_prefix: [u8; 12], mut counter: u32, bu
             let ci = counter.wrapping_add(i as u32);
             c[12..16].copy_from_slice(&ci.to_be_bytes());
         }
+
         counter = counter.wrapping_add(4);
         let mut ks = encrypt_4blocks_portable(&rks_bs, &ctrs);
         for (blk_idx, ks_blk) in ks.iter().enumerate() {
@@ -2211,29 +2325,36 @@ fn ctr32_xor_portable(cipher: &Aes256, iv_prefix: [u8; 12], mut counter: u32, bu
                 }
             }
         }
+
         ks.zeroize();
     }
+
     if !tail.is_empty() {
         for (i, c) in ctrs.iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let ci = counter.wrapping_add(i as u32);
             c[12..16].copy_from_slice(&ci.to_be_bytes());
         }
+
         let mut ks = encrypt_4blocks_portable(&rks_bs, &ctrs);
         for ks_blk in &ks {
             if tail.is_empty() {
                 break;
             }
+
             let take = tail.len().min(16);
             if let (Some(dst), Some(src)) = (tail.get_mut(..take), ks_blk.get(..take)) {
                 for (d, &s) in dst.iter_mut().zip(src.iter()) {
                     *d ^= s;
                 }
             }
+
             tail = tail.get_mut(take..).unwrap_or(&mut []);
         }
+
         ks.zeroize();
     }
+
     ctrs.zeroize();
     rks_bs.zeroize();
 }
@@ -2244,19 +2365,23 @@ fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32
         let mut ctr = [0u8; 16];
         ctr[..12].copy_from_slice(&iv_prefix);
         let mut rest = buf;
+
         while !rest.is_empty() {
             ctr[12..16].copy_from_slice(&counter.to_be_bytes());
             counter = counter.wrapping_add(1);
             let mut ks = cipher.encrypt_block(ctr);
             let take = rest.len().min(16);
+
             if let (Some(dst), Some(src)) = (rest.get_mut(..take), ks.get(..take)) {
                 for (d, &s) in dst.iter_mut().zip(src.iter()) {
                     *d ^= s;
                 }
             }
+
             ks.zeroize();
             rest = rest.get_mut(take..).unwrap_or(&mut []);
         }
+
         return;
     }
 
@@ -2265,6 +2390,7 @@ fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32
     for c in &mut ctrs {
         c[..12].copy_from_slice(&iv_prefix);
     }
+
     let (batches, mut tail) = buf.as_chunks_mut::<64>();
     for batch in batches {
         for (i, c) in ctrs.iter_mut().enumerate() {
@@ -2272,6 +2398,7 @@ fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32
             let ci = counter.wrapping_add(i as u32);
             c[12..16].copy_from_slice(&ci.to_be_bytes());
         }
+
         counter = counter.wrapping_add(4);
         let mut ks = encrypt_4blocks_portable(&rks_bs, &ctrs);
         for (blk_idx, ks_blk) in ks.iter().enumerate() {
@@ -2281,29 +2408,36 @@ fn ctr32_xor_portable_128(cipher: &Aes128, iv_prefix: [u8; 12], mut counter: u32
                 }
             }
         }
+
         ks.zeroize();
     }
+
     if !tail.is_empty() {
         for (i, c) in ctrs.iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let ci = counter.wrapping_add(i as u32);
             c[12..16].copy_from_slice(&ci.to_be_bytes());
         }
+
         let mut ks = encrypt_4blocks_portable(&rks_bs, &ctrs);
         for ks_blk in &ks {
             if tail.is_empty() {
                 break;
             }
+
             let take = tail.len().min(16);
             if let (Some(dst), Some(src)) = (tail.get_mut(..take), ks_blk.get(..take)) {
                 for (d, &s) in dst.iter_mut().zip(src.iter()) {
                     *d ^= s;
                 }
             }
+
             tail = tail.get_mut(take..).unwrap_or(&mut []);
         }
+
         ks.zeroize();
     }
+
     ctrs.zeroize();
     rks_bs.zeroize();
 }

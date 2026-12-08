@@ -44,6 +44,7 @@ pub use semver::{Comparator, ComparatorOp, SemVerError, Version, VersionReq};
 pub enum ValueArity {
     /// Boolean switch (`--quiet`, `-q`); rejects `--quiet=foo`.
     None,
+
     /// Value-bearing option (`--seed <HEX>`, `--seed=<HEX>`, `-s <HEX>`, `-s<HEX>`).
     Required,
 }
@@ -53,14 +54,19 @@ pub enum ValueArity {
 pub struct FlagSpec {
     /// Caller-chosen discriminant returned in [`CliItem::Flag::id`].
     pub id: u16,
+
     /// Optional single-byte ASCII short flag (e.g. `Some(b's')` for `-s`).
     pub short: Option<u8>,
+
     /// Long flag name without leading `--` (e.g. `"seed"` for `--seed`; empty for short-only).
     pub long: &'static str,
+
     /// Value requirement for this flag.
     pub arity: ValueArity,
+
     /// Placeholder shown in `--help` output when `arity == ValueArity::Required` (e.g. `"HEX"`).
     pub value_name: &'static str,
+
     /// Concise single-line description rendered in `--help`.
     pub help: &'static str,
 }
@@ -111,6 +117,7 @@ impl FlagSpec {
 pub enum CliItem<'a> {
     /// Matched a [`FlagSpec`] with `spec.id` and optional value bytes.
     Flag { id: u16, value: Option<&'a [u8]> },
+
     /// Positional non-flag argument (or any argument following `--`).
     Positional(&'a [u8]),
 }
@@ -120,21 +127,26 @@ pub enum CliItem<'a> {
 pub enum CliError<'a> {
     /// Unrecognized long option `--<flag>`.
     UnknownLongFlag(&'a [u8]),
+
     /// Unrecognized short option `-<ch>`.
     UnknownShortFlag(u8),
+
     /// Option required a value (`--<long>` or `-<short>`) at end of `argv`.
     MissingValue {
         long: &'static str,
         short: Option<u8>,
     },
+
     /// Boolean switch was given an `=value` suffix (`--quiet=1`).
     UnexpectedValue { long: &'static str, value: &'a [u8] },
+
     /// Invalid typed value for an option or positional argument.
     InvalidValue {
         flag: &'static str,
         value: &'a [u8],
         expected: &'static str,
     },
+
     /// Unexpected positional argument when a command accepts none or fewer positionals.
     UnexpectedPositional(&'a [u8]),
 }
@@ -161,6 +173,7 @@ impl fmt::Display for CliError<'_> {
                     f.write_str("-")?;
                     write_lossy_ascii(f, &[s])?;
                 }
+
                 f.write_str("'")
             }
             Self::UnexpectedValue { long, value } => {
@@ -181,6 +194,7 @@ impl fmt::Display for CliError<'_> {
                     f.write_str("' for '")?;
                     f.write_str(flag)?;
                 }
+
                 f.write_str("': expected ")?;
                 f.write_str(expected)
             }
@@ -295,6 +309,7 @@ where
                 self.cluster_rem = rest;
                 return Some(self.parse_short_char(first_ch));
             }
+
             // Bare `"-"` is a standard UNIX positional argument (stdin/stdout sentinel).
             return Some(Ok(CliItem::Positional(arg)));
         }
@@ -339,6 +354,7 @@ where
                     long: spec.long,
                     short: spec.short,
                 })?;
+
                 Ok(CliItem::Flag {
                     id: spec.id,
                     value: Some(val),
@@ -364,6 +380,7 @@ where
                         long: spec.long,
                         short: spec.short,
                     })?;
+
                     Ok(CliItem::Flag {
                         id: spec.id,
                         value: Some(val),
@@ -372,6 +389,7 @@ where
                     let attached = self.cluster_rem;
                     let val = attached.strip_prefix(b"=").unwrap_or(attached);
                     self.cluster_rem = b"";
+
                     Ok(CliItem::Flag {
                         id: spec.id,
                         value: Some(val),
@@ -400,10 +418,12 @@ pub fn format_help(
     } else {
         bin_name
     })?;
+
     if !usage_args.is_empty() {
         out.put_u8(b' ')?;
         let _ = out.put_slice(usage_args.as_bytes())?;
     }
+
     out.put_u8(b'\n')?;
 
     if !summary.is_empty() {
@@ -424,6 +444,7 @@ pub fn format_help(
             max_col = col;
         }
     }
+
     let pad_target = max_col.saturating_add(2).min(40);
 
     for s in specs {
@@ -438,10 +459,12 @@ pub fn format_help(
         } else {
             let _ = out.put_slice(b"    ")?;
         }
+
         if !s.long.is_empty() {
             let _ = out.put_slice(b"--")?;
             let _ = out.put_slice(s.long.as_bytes())?;
         }
+
         if s.arity == ValueArity::Required {
             let _ = out.put_slice(b" <")?;
             let vname = if s.value_name.is_empty() {
@@ -449,17 +472,21 @@ pub fn format_help(
             } else {
                 s.value_name
             };
+
             let _ = out.put_slice(vname.as_bytes())?;
             out.put_u8(b'>')?;
         }
+
         let written = out.len().saturating_sub(start_len);
         let spaces = pad_target.saturating_sub(written).max(2);
         for _ in 0..spaces {
             out.put_u8(b' ')?;
         }
+
         let _ = out.put_slice(s.help.as_bytes())?;
         out.put_u8(b'\n')?;
     }
+
     Ok(())
 }
 
@@ -475,14 +502,17 @@ const fn spec_left_width(s: &FlagSpec) -> usize {
     if !s.long.is_empty() {
         w = w.saturating_add(2).saturating_add(s.long.len());
     }
+
     if matches!(s.arity, ValueArity::Required) {
         let vn = if s.value_name.is_empty() {
             3
         } else {
             s.value_name.len()
         };
+
         w = w.saturating_add(3).saturating_add(vn);
     }
+
     w
 }
 
@@ -494,6 +524,7 @@ fn write_lossy_ascii(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
             write!(f, "\\x{b:02x}")?;
         }
     }
+
     Ok(())
 }
 
@@ -510,6 +541,7 @@ pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() {
         return None;
     }
+
     if let Some(hex) = bytes
         .strip_prefix(b"0x")
         .or_else(|| bytes.strip_prefix(b"0X"))
@@ -517,39 +549,47 @@ pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
         if !hex.contains(&b'_') {
             return carbyne_text::parse_hex_u64_ascii(hex).ok();
         }
+
         let mut val = 0u64;
         let mut any = false;
         for &b in hex {
             if b == b'_' {
                 continue;
             }
+
             let d = match b {
                 b'0'..=b'9' => u64::from(b - b'0'),
                 b'a'..=b'f' => u64::from(b - b'a' + 10),
                 b'A'..=b'F' => u64::from(b - b'A' + 10),
                 _ => return None,
             };
+
             val = val.checked_mul(16)?.checked_add(d)?;
             any = true;
         }
+
         return any.then_some(val);
     }
 
     if !bytes.contains(&b'_') {
         return carbyne_text::parse_u64_ascii(bytes).ok();
     }
+
     let mut val = 0u64;
     let mut any = false;
     for &b in bytes {
         if b == b'_' {
             continue;
         }
+
         if !b.is_ascii_digit() {
             return None;
         }
+
         val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
         any = true;
     }
+
     any.then_some(val)
 }
 
@@ -585,6 +625,7 @@ pub fn parse_i64(bytes: &[u8]) -> Option<i64> {
         },
         |r| (true, r),
     );
+
     let mag = parse_u64(rest)?;
     if neg {
         if mag == (1u64 << 63) {
@@ -624,6 +665,7 @@ pub fn parse_seed(bytes: &[u8]) -> Option<(Seed, u64)> {
     if let Some(pair) = parse_seed_256_hex(bytes) {
         return Some(pair);
     }
+
     let n = parse_u64(bytes)?;
     Some((Seed::from_u64(n), n))
 }
@@ -638,30 +680,37 @@ pub fn parse_seed_256_hex(bytes: &[u8]) -> Option<(Seed, u64)> {
     let mut raw = [0u8; 32];
     let mut nibbles = 0usize;
     let mut cur_byte = 0u8;
+
     for &b in hex {
         if b == b'_' {
             continue;
         }
+
         let d = match b {
             b'0'..=b'9' => b - b'0',
             b'a'..=b'f' => b - b'a' + 10,
             b'A'..=b'F' => b - b'A' + 10,
             _ => return None,
         };
+
         if (nibbles & 1) == 0 {
             cur_byte = d << 4;
         } else {
             let slot = raw.get_mut(nibbles / 2)?;
             *slot = cur_byte | d;
         }
+
         nibbles = nibbles.saturating_add(1);
     }
+
     if nibbles != 64 {
         return None;
     }
+
     let head = u64::from_le_bytes([
         raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
     ]);
+
     Some((Seed::from_bytes(raw), head))
 }
 

@@ -36,6 +36,7 @@ const P_MOD: [u64; 6] = [
     0xffff_ffff_ffff_ffff,
     0xffff_ffff_ffff_ffff,
 ];
+
 const P_MINUS_2: [u64; 6] = [
     0x0000_0000_ffff_fffd,
     0xffff_ffff_0000_0000,
@@ -44,6 +45,7 @@ const P_MINUS_2: [u64; 6] = [
     0xffff_ffff_ffff_ffff,
     0xffff_ffff_ffff_ffff,
 ];
+
 const P_R: [u64; 6] = [
     0xffff_ffff_0000_0001,
     0x0000_0000_ffff_ffff,
@@ -52,6 +54,7 @@ const P_R: [u64; 6] = [
     0x0000_0000_0000_0000,
     0x0000_0000_0000_0000,
 ];
+
 const P_R2: [u64; 6] = [
     0xffff_fffe_0000_0001,
     0x0000_0002_0000_0000,
@@ -60,7 +63,9 @@ const P_R2: [u64; 6] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_0000,
 ];
+
 const P_INV64: u64 = 0x0000_0001_0000_0001;
+
 const P_B_MONT: [u64; 6] = [
     0x0811_8871_9d41_2dcc,
     0xf729_add8_7a4c_32ec,
@@ -69,6 +74,7 @@ const P_B_MONT: [u64; 6] = [
     0xb62b_21f4_1f02_2094,
     0xcd08_114b_604f_bff9,
 ];
+
 const P_GX_MONT: [u64; 6] = [
     0x3dd0_7566_49c0_b528,
     0x20e3_78e2_a0d6_ce38,
@@ -77,6 +83,7 @@ const P_GX_MONT: [u64; 6] = [
     0x812f_f723_614e_de2b,
     0x4d3a_adc2_299e_1513,
 ];
+
 const P_GY_MONT: [u64; 6] = [
     0x2304_3dad_4b03_a4fe,
     0xa1bf_a8bf_7bb4_a9ac,
@@ -95,6 +102,7 @@ const N_MOD: [u64; 6] = [
     0xffff_ffff_ffff_ffff,
     0xffff_ffff_ffff_ffff,
 ];
+
 const N_MINUS_2: [u64; 6] = [
     0xecec_196a_ccc5_2971,
     0x581a_0db2_48b0_a77a,
@@ -103,6 +111,7 @@ const N_MINUS_2: [u64; 6] = [
     0xffff_ffff_ffff_ffff,
     0xffff_ffff_ffff_ffff,
 ];
+
 const N_R: [u64; 6] = [
     0x1313_e695_333a_d68d,
     0xa7e5_f24d_b74f_5885,
@@ -111,6 +120,7 @@ const N_R: [u64; 6] = [
     0x0000_0000_0000_0000,
     0x0000_0000_0000_0000,
 ];
+
 const N_R2: [u64; 6] = [
     0x2d31_9b24_19b4_09a9,
     0xff3d_81e5_df1a_a419,
@@ -119,6 +129,7 @@ const N_R2: [u64; 6] = [
     0x3fb0_5b7a_2826_6895,
     0x0c84_ee01_2b39_bf21,
 ];
+
 const N_INV64: u64 = 0x6ed4_6089_e88f_dc45;
 
 /// Error returned by ECDSA-P384 or P-384 ECDHE operations.
@@ -249,8 +260,10 @@ const fn from_be_bytes48(bytes: &[u8; 48]) -> [u64; 6] {
             bytes[off + 6],
             bytes[off + 7],
         ]);
+
         i += 1;
     }
+
     out
 }
 
@@ -272,6 +285,7 @@ const fn to_be_bytes48(limbs: [u64; 6]) -> [u8; 48] {
         out[off + 7] = b[7];
         i += 1;
     }
+
     out
 }
 
@@ -448,6 +462,7 @@ fn mont_pow6_public_exp_ct(
     let mut tbl = [r_one; 16];
     tbl[1] = base;
     let mut k = 2usize;
+
     while k < 16 {
         tbl[k] = if (k & 1) == 0 {
             let half = tbl[k >> 1];
@@ -455,16 +470,19 @@ fn mont_pow6_public_exp_ct(
         } else {
             mul_fn(tbl[k - 1], base)
         };
+
         k += 1;
     }
 
     let mut acc = r_one;
     let mut started = false;
     let mut limb_idx = 6usize;
+
     while limb_idx > 0 {
         limb_idx -= 1;
         let word = public_exp[limb_idx];
         let mut shift = 64u32;
+
         while shift > 0 {
             shift -= 4;
             if started {
@@ -473,6 +491,7 @@ fn mont_pow6_public_exp_ct(
                 acc = mul_fn(acc, acc);
                 acc = mul_fn(acc, acc);
             }
+
             let w = ((word >> shift) & 0xF) as usize;
             if w != 0 {
                 acc = if started { mul_fn(acc, tbl[w]) } else { tbl[w] };
@@ -480,6 +499,7 @@ fn mont_pow6_public_exp_ct(
             }
         }
     }
+
     tbl.zeroize();
     acc
 }
@@ -492,6 +512,7 @@ const fn fp384_pow_const(base: [u64; 6], exp: [u64; 6]) -> [u64; 6] {
         limb_idx -= 1;
         let word = exp[limb_idx];
         let mut bit = 64u32;
+
         while bit > 0 {
             bit -= 1;
             acc = fp384_mont_mul_const(acc, acc);
@@ -500,6 +521,7 @@ const fn fp384_pow_const(base: [u64; 6], exp: [u64; 6]) -> [u64; 6] {
             }
         }
     }
+
     acc
 }
 
@@ -528,6 +550,7 @@ impl Fp384 {
         if borrow == 0 {
             return None;
         }
+
         Some(Self(fp384_mont_mul_ct(u, P_R2)))
     }
 
@@ -620,12 +643,14 @@ impl Fp384 {
             0xffff_ffff_ffff_ffff,
             0x3fff_ffff_ffff_ffff,
         ];
+
         let root = Self(mont_pow6_public_exp_ct(
             self.0,
             P_PLUS_1_DIV_4,
             P_R,
             fp384_mont_mul_ct,
         ));
+
         if root.square() == self {
             Some(root)
         } else {
@@ -654,10 +679,12 @@ impl Fn384 {
         if is_zero6_const(u) {
             return None;
         }
+
         let (_, borrow) = sub6(u, N_MOD);
         if borrow == 0 {
             return None;
         }
+
         Some(Self(fn384_mont_mul_ct(u, N_R2)))
     }
 
@@ -1030,6 +1057,7 @@ impl ProjectivePoint384 {
             if step < 15 {
                 acc = acc.double().double().double().double();
             }
+
             let mut g = 0usize;
             while g < 6 {
                 let shift = step * 4;
@@ -1037,17 +1065,20 @@ impl ProjectivePoint384 {
                 let row = &G384_PRECOMP[g];
                 let mut selected = row[0];
                 let mut j = 1u8;
+
                 while j <= 15 {
                     let eq = Choice::from_u8((u16::from(w ^ j).wrapping_sub(1) >> 15) as u8);
                     selected = AffinePoint384::select_ct(&selected, &row[usize::from(j - 1)], eq);
                     j += 1;
                 }
+
                 let added = acc.add_mixed(&selected);
                 let nz = Choice::from_u8((u16::from(w).wrapping_neg() >> 15) as u8);
                 acc = Self::select_ct(&acc, &added, nz);
                 g += 1;
             }
         }
+
         acc
     }
 
@@ -1062,12 +1093,14 @@ impl ProjectivePoint384 {
         let mut tbl = [Self::IDENTITY; 16];
         tbl[1] = *point;
         let mut i = 2usize;
+
         while i < 16 {
             tbl[i] = if (i & 1) == 0 {
                 tbl[i >> 1].double()
             } else {
                 tbl[i - 1].add(point)
             };
+
             i += 1;
         }
 
@@ -1077,22 +1110,27 @@ impl ProjectivePoint384 {
             limb_idx -= 1;
             let word = scalar_limbs[limb_idx];
             let mut shift = 64u32;
+
             while shift > 0 {
                 shift -= 4;
                 if !(limb_idx == 5 && shift == 60) {
                     acc = acc.double().double().double().double();
                 }
+
                 let w = ((word >> shift) & 0xF) as u8;
                 let mut selected = tbl[0];
                 let mut j = 1u8;
+
                 while j < 16 {
                     let eq = Choice::from_u8((u16::from(w ^ j).wrapping_sub(1) >> 15) as u8);
                     selected = Self::select_ct(&selected, &tbl[usize::from(j)], eq);
                     j += 1;
                 }
+
                 acc = acc.add(&selected);
             }
         }
+
         tbl.zeroize();
         acc
     }
@@ -1105,26 +1143,31 @@ impl ProjectivePoint384 {
         let mut q_tbl = [Self::IDENTITY; 16];
         q_tbl[1] = *q;
         let mut i = 2usize;
+
         while i < 16 {
             q_tbl[i] = if (i & 1) == 0 {
                 q_tbl[i >> 1].double()
             } else {
                 q_tbl[i - 1].add(q)
             };
+
             i += 1;
         }
 
         let mut acc = Self::IDENTITY;
         let mut started = false;
         let mut step = 96u32;
+
         while step > 0 {
             step -= 1;
             if started {
                 acc = acc.double().double().double().double();
             }
+
             let u2_limb = (step >> 4) as usize;
             let u2_shift = (step & 15) * 4;
             let w_q = ((u2[u2_limb] >> u2_shift) & 0xF) as usize;
+
             if w_q != 0 {
                 acc = if started {
                     acc.add(&q_tbl[w_q])
@@ -1133,6 +1176,7 @@ impl ProjectivePoint384 {
                     q_tbl[w_q]
                 };
             }
+
             if step < 16 {
                 let shift = step * 4;
                 let mut g = 0usize;
@@ -1151,10 +1195,12 @@ impl ProjectivePoint384 {
                             }
                         };
                     }
+
                     g += 1;
                 }
             }
         }
+
         acc
     }
 
@@ -1166,6 +1212,7 @@ impl ProjectivePoint384 {
         let q1 = *q;
         let q2 = q1.double();
         let q3 = q2.add(&q1);
+
         let table = [
             Self::IDENTITY,
             q1,
@@ -1184,19 +1231,23 @@ impl ProjectivePoint384 {
             g3.add(&q2),
             g3.add(&q3),
         ];
+
         let mut acc = Self::IDENTITY;
         let mut started = false;
         let mut step = 192u32;
+
         while step > 0 {
             step -= 1;
             if started {
                 acc = acc.double().double();
             }
+
             let limb = (step >> 5) as usize;
             let shift = (step & 31) * 2;
             let w1 = ((u1[limb] >> shift) & 3) as usize;
             let w2 = ((u2[limb] >> shift) & 3) as usize;
             let idx = (w1 << 2) | w2;
+
             if idx != 0
                 && let Some(entry) = table.get(idx)
             {
@@ -1204,6 +1255,7 @@ impl ProjectivePoint384 {
                 started = true;
             }
         }
+
         acc
     }
 
@@ -1223,14 +1275,17 @@ const fn build_g384_precomp() -> [[AffinePoint384; 15]; 6] {
     let mut proj = [ProjectivePoint384::IDENTITY; 90];
     let mut base = ProjectivePoint384::GENERATOR;
     let mut g = 0usize;
+
     while g < 6 {
         proj[g * 15] = base;
         proj[g * 15 + 1] = base.double_const();
         let mut w = 2usize;
+
         while w < 15 {
             proj[g * 15 + w] = proj[g * 15 + w - 1].add_const(&base);
             w += 1;
         }
+
         if g < 5 {
             let mut d = 0usize;
             while d < 64 {
@@ -1238,12 +1293,14 @@ const fn build_g384_precomp() -> [[AffinePoint384; 15]; 6] {
                 d += 1;
             }
         }
+
         g += 1;
     }
 
     let mut z_prod = [Fp384::ONE; 90];
     z_prod[0] = proj[0].z;
     let mut i = 1usize;
+
     while i < 90 {
         z_prod[i] = z_prod[i - 1].mul_const(proj[i].z);
         i += 1;
@@ -1254,6 +1311,7 @@ const fn build_g384_precomp() -> [[AffinePoint384; 15]; 6] {
         x: Fp384::ZERO,
         y: Fp384::ZERO,
     }; 15]; 6];
+
     let mut idx = 89usize;
     while idx > 0 {
         let z_inv = inv.mul_const(z_prod[idx - 1]);
@@ -1262,12 +1320,15 @@ const fn build_g384_precomp() -> [[AffinePoint384; 15]; 6] {
             x: proj[idx].x.mul_const(z_inv),
             y: proj[idx].y.mul_const(z_inv),
         };
+
         idx -= 1;
     }
+
     out[0][0] = AffinePoint384 {
         x: proj[0].x.mul_const(inv),
         y: proj[0].y.mul_const(inv),
     };
+
     out
 }
 
@@ -1281,6 +1342,7 @@ const _: () = {
         G384_PRECOMP[0][0].x,
         G384_PRECOMP[0][0].y
     ));
+
     assert!(is_on_curve_const(
         G384_PRECOMP[5][14].x,
         G384_PRECOMP[5][14].y
@@ -1335,13 +1397,16 @@ impl EcdsaP384Signature {
         if r_slice.len() > 48 || s_slice.len() > 48 {
             return Err(EcdsaP384Error::InvalidSignature);
         }
+
         let mut rs = [0u8; 96];
         if let Some(dst) = rs.get_mut(48 - r_slice.len()..48) {
             dst.copy_from_slice(r_slice);
         }
+
         if let Some(dst) = rs.get_mut(96 - s_slice.len()..96) {
             dst.copy_from_slice(s_slice);
         }
+
         Self::from_fixed_bytes(&rs)
     }
 
@@ -1374,6 +1439,7 @@ impl EcdsaP384Signature {
         if let Some(dst) = out.get_mut(..len) {
             dst.copy_from_slice(bb.as_bytes());
         }
+
         (out, len)
     }
 }
@@ -1483,9 +1549,11 @@ impl EcdsaP384SigningKey {
             d_fn.zeroize();
             return Err(EcdsaP384Error::InvalidPrivateKey);
         }
+
         let mut d_limbs = d_fn.to_limbs_ct();
         let pub_pt = ProjectivePoint384::mul_base_ct(d_limbs);
         d_limbs.zeroize();
+
         Ok(Self {
             scalar_be: Secret::new(*bytes),
             scalar_fn: d_fn,
@@ -1558,8 +1626,10 @@ impl EcdsaP384SigningKey {
             if let Some(ent) = extra_entropy {
                 mac.update(ent);
             }
+
             k_mac = mac.finalize();
         }
+
         v = HmacSha384::mac(&k_mac, &v);
 
         {
@@ -1571,8 +1641,10 @@ impl EcdsaP384SigningKey {
             if let Some(ent) = extra_entropy {
                 mac.update(ent);
             }
+
             k_mac = mac.finalize();
         }
+
         v = HmacSha384::mac(&k_mac, &v);
         h1_octets.zeroize();
 
@@ -1584,6 +1656,7 @@ impl EcdsaP384SigningKey {
                 k_mac.zeroize();
                 return EcdsaP384Signature { rs };
             }
+
             let mut mac = HmacSha384::new(&k_mac);
             mac.update(&v);
             mac.update(&[0x00]);
@@ -1609,6 +1682,7 @@ impl fmt::Debug for EcdsaP384VerifyingKey {
 impl EcdsaP384VerifyingKey {
     /// IANA TLS 1.3 `NamedGroup` codepoint for `secp384r1` (RFC 8446).
     pub const TLS_NAMED_GROUP: u16 = 0x0018;
+
     /// IANA TLS 1.3 `SignatureScheme` codepoint for `ecdsa_secp384r1_sha384` (RFC 8446).
     pub const TLS_SIGNATURE_SCHEME: u16 = 0x0503;
 
@@ -1626,6 +1700,7 @@ impl EcdsaP384VerifyingKey {
                 if !is_on_curve(x, y) {
                     return Err(EcdsaP384Error::InvalidPublicKey);
                 }
+
                 (x, y)
             }
             49 if matches!(sec1.first().copied(), Some(0x02 | 0x03)) => {
@@ -1638,10 +1713,12 @@ impl EcdsaP384VerifyingKey {
                 if y == Fp384::ZERO && want_odd {
                     return Err(EcdsaP384Error::InvalidPublicKey);
                 }
+
                 let y_odd = (y.to_be_bytes()[47] & 1) != 0;
                 if y_odd != want_odd {
                     y = y.neg();
                 }
+
                 (x, y)
             }
             _ => return Err(EcdsaP384Error::InvalidPublicKey),
@@ -1691,8 +1768,10 @@ impl EcdsaP384VerifyingKey {
                     {
                         return Err(DerError::InvalidOid);
                     }
+
                     Ok(())
                 })?;
+
                 seq.read_bit_string_bytes()
             })
             .map_err(EcdsaP384Error::Der)?;
@@ -1727,6 +1806,7 @@ impl EcdsaP384VerifyingKey {
                 dst.copy_from_slice(digest);
             }
         }
+
         let z = Fn384::from_limbs_reduced_ct(from_be_bytes48(&z_bytes));
 
         let s_inv = s.invert_ct();
@@ -1741,6 +1821,7 @@ impl EcdsaP384VerifyingKey {
         let r_fp = Fp384::from_limbs(r_limbs).ok_or(EcdsaP384Error::VerificationFailed)?;
         let mut ok = pt.x == r_fp.mul(pt.z);
         let (r_plus_n, carry) = add6(r_limbs, N_MOD);
+
         if carry == 0
             && let Some(rn_fp) = Fp384::from_limbs(r_plus_n)
         {
@@ -1817,9 +1898,11 @@ impl P384PublicKey {
         if bytes.len() != Self::LEN || bytes.first().copied() != Some(0x04) {
             return Err(EcdsaP384Error::InvalidPublicKey);
         }
+
         let vk = EcdsaP384VerifyingKey::from_sec1_bytes(bytes)?;
         let mut sec1 = [0u8; Self::LEN];
         sec1.copy_from_slice(bytes);
+
         Ok(Self {
             sec1,
             point: vk.point,
@@ -1881,6 +1964,7 @@ impl P384SecretKey {
             d_fn.zeroize();
             return Err(EcdsaP384Error::InvalidPrivateKey);
         }
+
         let scalar_limbs = d_fn.to_limbs_ct();
         d_fn.zeroize();
         Ok(Self { scalar_limbs })
@@ -1895,6 +1979,7 @@ impl P384SecretKey {
         sec1[0] = 0x04;
         sec1[1..49].copy_from_slice(&x.to_be_bytes());
         sec1[49..97].copy_from_slice(&y.to_be_bytes());
+
         P384PublicKey {
             sec1,
             point: ProjectivePoint384 {
@@ -1914,6 +1999,7 @@ impl P384SecretKey {
         if !ok.to_bool() {
             return Err(EcdsaP384Error::InvalidPublicKey);
         }
+
         Ok(shared)
     }
 

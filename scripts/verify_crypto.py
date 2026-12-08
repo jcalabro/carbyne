@@ -34,9 +34,11 @@ from _lib import REPO_ROOT, ScriptError, require_env_path, require_tool, run_cmd
 ORACLE_BIN: Final[Path] = (
     REPO_ROOT / "target" / "x86_64-unknown-linux-gnu" / "profiling" / "examples" / "crypto_oracle"
 )
+
 ARM64_ORACLE_BIN: Final[Path] = (
     REPO_ROOT / "target" / "aarch64-unknown-linux-gnu" / "profiling" / "examples" / "crypto_oracle"
 )
+
 VALGRIND_ERR_EXIT: Final[int] = 99
 B3_CHUNK_LEN: Final[int] = 1024
 B3_BLOCK_LEN: Final[int] = 64
@@ -51,6 +53,7 @@ _B3_IV: Final[tuple[int, ...]] = (
     0x1F83D9AB,
     0x5BE0CD19,
 )
+
 _B3_PERM: Final[tuple[int, ...]] = (
     2,
     6,
@@ -69,6 +72,7 @@ _B3_PERM: Final[tuple[int, ...]] = (
     15,
     8,
 )
+
 _B3_CHUNK_START: Final[int] = 1 << 0
 _B3_CHUNK_END: Final[int] = 1 << 1
 _B3_PARENT: Final[int] = 1 << 2
@@ -120,6 +124,7 @@ def _hchacha20_ref(key: bytes, nonce16: bytes) -> bytes:
         qr(1, 6, 11, 12)
         qr(2, 7, 8, 13)
         qr(3, 4, 9, 14)
+
     return struct.pack("<8I", st[0], st[1], st[2], st[3], st[12], st[13], st[14], st[15])
 
 
@@ -157,6 +162,7 @@ def _b3_compress(
         block_len,
         flags,
     ]
+
     m = list(block_words)
     for _ in range(7):
         _b3_g(s, (0, 4, 8, 12), (m[0], m[1]))
@@ -168,9 +174,11 @@ def _b3_compress(
         _b3_g(s, (2, 7, 8, 13), (m[12], m[13]))
         _b3_g(s, (3, 4, 9, 14), (m[14], m[15]))
         m = [m[i] for i in _B3_PERM]
+
     for i in range(8):
         s[i] ^= s[i + 8]
         s[i + 8] ^= cv[i]
+
     return s
 
 
@@ -180,6 +188,7 @@ def _b3_chunk_output(
     cv = list(kw)
     if not chunk:
         return cv, [0] * 16, ctr, 0, flags | _B3_CHUNK_START | _B3_CHUNK_END
+
     off = 0
     blocks_done = 0
     while off < len(chunk):
@@ -190,9 +199,11 @@ def _b3_chunk_output(
         bflags = flags | (_B3_CHUNK_START if blocks_done == 0 else 0)
         if is_last:
             return cv, words, ctr, len(blk), bflags | _B3_CHUNK_END
+
         cv = _b3_compress(cv, words, ctr, B3_BLOCK_LEN, bflags)[:8]
         off += B3_BLOCK_LEN
         blocks_done += 1
+
     raise ScriptError("blake3 chunk loop unreachable")
 
 
@@ -206,17 +217,21 @@ def _blake3_ref(data: bytes, key_words: list[int] | None = None, flags: int = 0)
     stack: list[list[int]] = []
     off = 0
     chunk_ctr = 0
+
     while len(data) - off > B3_CHUNK_LEN:
         cv, words, ctr, blen, bflags = _b3_chunk_output(
             kw, data[off : off + B3_CHUNK_LEN], chunk_ctr, flags
         )
+
         new_cv = _b3_compress(cv, words, ctr, blen, bflags)[:8]
         chunk_ctr += 1
         total = chunk_ctr
+
         while (total & 1) == 0:
             left = stack.pop()
             new_cv = _b3_compress(list(kw), left + new_cv, 0, B3_BLOCK_LEN, flags | _B3_PARENT)[:8]
             total >>= 1
+
         stack.append(new_cv)
         off += B3_CHUNK_LEN
 
@@ -225,9 +240,11 @@ def _blake3_ref(data: bytes, key_words: list[int] | None = None, flags: int = 0)
         left = stack.pop()
         right = _b3_compress(*node_out)[:8]
         node_out = (list(kw), left + right, 0, B3_BLOCK_LEN, flags | _B3_PARENT)
+
     out_words = _b3_compress(
         node_out[0], node_out[1], node_out[2], node_out[3], node_out[4] | _B3_ROOT
     )[:8]
+
     return struct.pack("<8I", *out_words)
 
 
@@ -243,6 +260,7 @@ class OracleClient:
         stdin = self.proc.stdin
         if stdin is None:
             raise ScriptError("oracle stdin unavailable")
+
         stdin.write(struct.pack("<BI", op, len(payload)) + payload)
         stdin.flush()
         hdr = self._read_exact(5)
@@ -254,19 +272,23 @@ class OracleClient:
         stdout = self.proc.stdout
         if stdout is None:
             raise ScriptError("oracle stdout unavailable")
+
         chunks: list[bytes] = []
         got = 0
         while got < n:
             chunk = stdout.read(n - got)
             if not chunk:
                 raise ScriptError("oracle process exited unexpectedly")
+
             chunks.append(chunk)
             got += len(chunk)
+
         return b"".join(chunks)
 
     def close(self) -> None:
         if self.proc.stdin is not None:
             self.proc.stdin.close()
+
         rc = self.proc.wait(timeout=15)
         if rc != 0:
             raise ScriptError(f"oracle process exited with status {rc}")
@@ -914,6 +936,7 @@ def _build_oracle_binaries() -> tuple[Path, Path]:
         "--example",
         "crypto_oracle",
     ]
+
     res = subprocess.run(cmd, cwd=REPO_ROOT, check=False)
     _expect(res.returncode == 0, "failed to build x86_64 + aarch64 crypto_oracle examples")
     return ORACLE_BIN, ARM64_ORACLE_BIN
@@ -936,6 +959,7 @@ def _gate1_wycheproof() -> None:
         "x86_64-unknown-linux-gnu",
         "--tests",
     ]
+
     res = subprocess.run(cmd, cwd=REPO_ROOT, check=False)
     _expect(res.returncode == 0, "Gate 1 (crypto_suite) failed")
     print("  PASS: crypto_suite (NIST/RFC/FIPS + Wycheproof adversarial suite)")
@@ -948,6 +972,7 @@ def _find_openssl_flags() -> list[str]:
         (inc_dir / "openssl" / "evp.h").is_file(),
         f"OpenSSL headers not found under $CARBYNE_OPENSSL_INCLUDE_DIR ({inc_dir})",
     )
+
     return [
         f"-I{inc_dir}",
         f"-L{lib_dir}",
@@ -961,15 +986,19 @@ def _resolve_llvm_objdump() -> str:
     sysroot = Path(run_cmd([rustc, "--print", "sysroot"]).stdout.strip())
     vv_out = run_cmd([rustc, "-vV"]).stdout
     host_triple = ""
+
     for line in vv_out.splitlines():
         if line.startswith("host: "):
             host_triple = line.removeprefix("host: ").strip()
             break
+
     if not host_triple:
         raise ScriptError("failed to parse host triple from `rustc -vV`")
+
     objdump = sysroot / "lib" / "rustlib" / host_triple / "bin" / "llvm-objdump"
     if not objdump.is_file() or not os.access(objdump, os.X_OK):
         raise ScriptError(f"missing executable llvm-objdump in Rust sysroot: {objdump}")
+
     return str(objdump)
 
 
@@ -1000,6 +1029,7 @@ def _diff_python(carbyne: OracleClient, rng: random.Random) -> None:
         9216,
         16385,
     )
+
     for length in lengths:
         data = rng.randbytes(length)
         _expect(carbyne.call(1, data) == (0, hashlib.sha256(data).digest()), "sha256 mismatch")
@@ -1008,16 +1038,19 @@ def _diff_python(carbyne: OracleClient, rng: random.Random) -> None:
         _expect(carbyne.call(4, data) == (0, hashlib.sha3_256(data).digest()), "sha3_256 mismatch")
         _expect(carbyne.call(5, data) == (0, hashlib.sha3_512(data).digest()), "sha3_512 mismatch")
         xlen = rng.choice([0, 1, 32, 64, 168, 257])
+
         _expect(
             carbyne.call(6, struct.pack("<I", xlen) + data)
             == (0, hashlib.shake_128(data).digest(xlen)),
             "shake128 mismatch",
         )
+
         _expect(
             carbyne.call(7, struct.pack("<I", xlen) + data)
             == (0, hashlib.shake_256(data).digest(xlen)),
             "shake256 mismatch",
         )
+
         b2_out = rng.choice([1, 16, 32, 64])
         b2_key = rng.randbytes(rng.choice([0, 16, 32, 64]))
         _expect(
@@ -1025,6 +1058,7 @@ def _diff_python(carbyne: OracleClient, rng: random.Random) -> None:
             == (0, hashlib.blake2b(data, digest_size=b2_out, key=b2_key).digest()),
             "blake2b mismatch",
         )
+
         _expect(carbyne.call(9, b"\x00" + data) == (0, _blake3_ref(data)), "blake3 mismatch")
         hkey = rng.randbytes(rng.choice([0, 1, 32, 64, 100]))
         _expect(
@@ -1032,15 +1066,19 @@ def _diff_python(carbyne: OracleClient, rng: random.Random) -> None:
             == (0, hmac.new(hkey, data, hashlib.sha256).digest()),
             "hmac-sha256 mismatch",
         )
+
         py_cases += 10
+
     for _ in range(10):
         key = rng.randbytes(32)
         msg = rng.randbytes(rng.randint(0, 10_000))
         kw = list(struct.unpack("<8I", key))
+
         _expect(
             carbyne.call(9, b"\x01" + key + msg) == (0, _blake3_ref(msg, kw, _B3_KEYED)),
             "blake3 keyed mismatch",
         )
+
         ctx_s = f"carbyne-ctx-{rng.randint(0, 9999)}".encode()
         ctx_k = list(struct.unpack("<8I", _blake3_ref(ctx_s, list(_B3_IV), _B3_DERIVE_CTX)))
         _expect(
@@ -1048,7 +1086,9 @@ def _diff_python(carbyne: OracleClient, rng: random.Random) -> None:
             == (0, _blake3_ref(msg, ctx_k, _B3_DERIVE_KEY)),
             "blake3 derive_key mismatch",
         )
+
         py_cases += 2
+
     print(f"  PASS: Python 3.14 + BLAKE3 spec ({py_cases} differential cases, 0 mismatches)")
 
 
@@ -1064,6 +1104,7 @@ def _diff_openssl_classical(carbyne: OracleClient, ossl: OracleClient, rng: rand
     cc_lens = [0, 1, 15, 16, 17, 63, 64, 65, 255, 511, 512, 513, 1024, 4096] + [
         rng.randint(0, 2048) for _ in range(36)
     ]
+
     for length in cc_lens:
         key = rng.randbytes(32)
         nonce = rng.randbytes(12)
@@ -1086,6 +1127,7 @@ def _diff_openssl_classical(carbyne: OracleClient, ossl: OracleClient, rng: rand
         st_o, o_ct_tag = ossl.call(
             13, ref_subkey + subnonce + struct.pack("<I", len(aad)) + aad + pt
         )
+
         _expect(st_o == 0 and r_xout[32:] == o_ct_tag, "XChaCha20-Poly1305 mismatch vs OpenSSL")
         cases += 1
 
@@ -1111,6 +1153,7 @@ def _diff_openssl_classical(carbyne: OracleClient, ossl: OracleClient, rng: rand
         req = rng.randbytes(32) + rng.randbytes(length)
         _expect(carbyne.call(17, req) == ossl.call(17, req), "Ed25519 mismatch vs OpenSSL")
         cases += 1
+
     return cases + _diff_openssl_ecdsa_rsa(carbyne, ossl, rng)
 
 
@@ -1141,6 +1184,7 @@ def _diff_openssl_ecdsa_rsa(carbyne: OracleClient, ossl: OracleClient, rng: rand
         bad_ver = (
             struct.pack("<I", spki_len) + spki + struct.pack("<I", sig_len) + sig + msg + b"\x00"
         )
+
         _expect(carbyne.call(27, bad_ver)[0] != 0, "ECDSA-P384 accepted tampered msg")
         cases += 2
 
@@ -1155,6 +1199,7 @@ def _diff_openssl_ecdsa_rsa(carbyne: OracleClient, ossl: OracleClient, rng: rand
                 spki = resp[4 : 4 + spki_len]
                 (sig_len,) = struct.unpack("<I", resp[4 + spki_len : 8 + spki_len])
                 sig = resp[8 + spki_len : 8 + spki_len + sig_len]
+
                 ver = (
                     bytes([mode])
                     + struct.pack("<I", spki_len)
@@ -1163,10 +1208,13 @@ def _diff_openssl_ecdsa_rsa(carbyne: OracleClient, ossl: OracleClient, rng: rand
                     + sig
                     + msg
                 )
+
                 _expect(
                     carbyne.call(19, ver) == (0, b""), f"RSA-{bits} mode={mode:#x} verify failed"
                 )
+
                 cases += 1
+
     return cases
 
 
@@ -1203,6 +1251,7 @@ def _diff_openssl_mlkem(carbyne: OracleClient, ossl: OracleClient, rng: random.R
             _expect(st == 0, "carbyne mlkem decaps status")
             _expect(r_dec_o_ss == o_ss, f"ML-KEM variant {variant} carbyne decaps mismatch")
             cases += 3
+
     return cases
 
 
@@ -1217,6 +1266,7 @@ def _diff_openssl_mldsa(carbyne: OracleClient, ossl: OracleClient, rng: random.R
                 req_r = (
                     bytes([variant]) + seed + bytes(32) + struct.pack("<I", len(ctx)) + ctx + msg
                 )
+
                 st, r_out = carbyne.call(22, req_r)
                 _expect(st == 0, "carbyne mldsa failed")
                 r_pk, r_sig = r_out[:pk_l], r_out[pk_l:]
@@ -1230,6 +1280,7 @@ def _diff_openssl_mldsa(carbyne: OracleClient, ossl: OracleClient, rng: random.R
                     + r_sig
                     + msg
                 )
+
                 st, o_out = ossl.call(22, req_o)
                 _expect(st == 0, "openssl mldsa failed")
                 off = 0
@@ -1246,6 +1297,7 @@ def _diff_openssl_mldsa(carbyne: OracleClient, ossl: OracleClient, rng: random.R
                 _expect(r_pk == o_pk, f"ML-DSA variant {variant} PK mismatch")
                 _expect(r_sig == o_sig, f"ML-DSA variant {variant} det sig mismatch")
                 _expect(vok == 1, f"ML-DSA variant {variant} OpenSSL verify failed")
+
                 req_v = (
                     bytes([variant])
                     + struct.pack("<I", len(o_pk))
@@ -1256,9 +1308,11 @@ def _diff_openssl_mldsa(carbyne: OracleClient, ossl: OracleClient, rng: random.R
                     + ctx
                     + msg
                 )
+
                 st, _ = carbyne.call(23, req_v)
                 _expect(st == 0, f"ML-DSA variant {variant} carbyne verify failed")
                 cases += 4
+
     return cases
 
 
@@ -1267,6 +1321,7 @@ def _diff_openssl_tls_pq(carbyne: OracleClient, ossl: OracleClient, rng: random.
     hyb_pk_len = 1216
     hyb_ct_len = 1120
     hyb_enc_len = hyb_ct_len + 64
+
     # Bidirectional RFC 10024 X25519MLKEM768 (0x11EC) wire interoperability:
     # 1) carbyne client (1216B PK) -> OpenSSL server (1120B CT + 64B SS) -> carbyne decaps (64B SS)
     # 2) OpenSSL client (1216B PK) -> carbyne server (1120B CT + 64B SS) -> OpenSSL decaps (64B SS)
@@ -1300,6 +1355,7 @@ def _diff_openssl_tls_pq(carbyne: OracleClient, ossl: OracleClient, rng: random.
         st, r_raw = carbyne.call(26, bytes([alg]) + spki)
         _expect(st == 0 and r_raw == raw_pk, f"SPKI DER parse mismatch alg={alg}")
         cases += 1
+
     return cases
 
 
@@ -1316,25 +1372,30 @@ def _diff_openssl(carbyne: OracleClient, rng: random.Random) -> None:
     openssl_bin = require_tool("openssl")
     ossl_ver = _tool_version_line([openssl_bin, "version"]).split()[:2]
     ossl_label = " ".join(ossl_ver)
+
     with tempfile.TemporaryDirectory(prefix="carbyne_ossl_") as td:
         td_path = Path(td)
         c_src = td_path / "ossl_oracle.c"
         c_bin = td_path / "ossl_oracle"
         c_src.write_text(OPENSSL_C_SRC)
+
         res = subprocess.run(
             [gcc, "-O2", str(c_src), "-o", str(c_bin), *_find_openssl_flags()],
             capture_output=True,
             text=True,
             check=False,
         )
+
         if res.returncode != 0:
             raise ScriptError(f"failed to compile OpenSSL oracle:\n{res.stderr}")
+
         ossl = OracleClient(c_bin)
         try:
             total = _diff_openssl_classical(carbyne, ossl, rng)
             total += _diff_openssl_pqc(carbyne, ossl, rng)
         finally:
             ossl.close()
+
     print(f"  PASS: {ossl_label} C oracle ({total} bidirectional cases, 0 mismatches)")
 
 
@@ -1345,10 +1406,12 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
         "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
         "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
     )
+
     g384_sec1 = bytes.fromhex(
         "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
         "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
     )
+
     go_cases_in = []
     carbyne_ecdh_expected: list[tuple[bytes, bytes, bytes]] = []
     for _ in range(10):
@@ -1363,6 +1426,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
         st, r256 = carbyne.call(
             28, p256_sk + p256_peer_sec1 + struct.pack("<Q", rng.getrandbits(64)) + ed_msg
         )
+
         _expect(st == 0, "carbyne p256 sign/ecdh")
         (sp256_l,) = struct.unpack("<I", r256[:4])
         r256_spki = r256[4 : 4 + sp256_l]
@@ -1380,6 +1444,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
         st, r384 = carbyne.call(
             30, p384_sk + p384_peer_sec1 + struct.pack("<Q", rng.getrandbits(64)) + ed_msg
         )
+
         _expect(st == 0, "carbyne p384 sign/ecdh")
         (sp384_l,) = struct.unpack("<I", r384[:4])
         r384_spki = r384[4 : 4 + sp384_l]
@@ -1414,6 +1479,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
                 "p384_carbyne_sig": r384_sig.hex(),
             }
         )
+
     with tempfile.TemporaryDirectory(prefix="carbyne_go_") as gtd:
         gpath = Path(gtd) / "main.go"
         gpath.write_text(GO_ORACLE_SRC)
@@ -1424,8 +1490,10 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
             text=True,
             check=False,
         )
+
         if gres.returncode != 0:
             raise ScriptError(f"Go differential oracle failed:\n{gres.stderr}")
+
         go_outs = json.loads(gres.stdout)
 
     go_checks = 0
@@ -1436,6 +1504,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
         _expect(bytes.fromhex(gout["p384_ecdh"]) == exp_ecdh384, "go p384 ecdh")
         go_spki256 = bytes.fromhex(gout["p256_go_spki"])
         go_sig256 = bytes.fromhex(gout["p256_go_sig"])
+
         ver256 = (
             struct.pack("<I", len(go_spki256))
             + go_spki256
@@ -1443,6 +1512,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
             + go_sig256
             + ed_msg
         )
+
         _expect(carbyne.call(18, ver256) == (0, b""), "carbyne verify go p256 sig")
 
         go_spki384 = bytes.fromhex(gout["p384_go_spki"])
@@ -1454,6 +1524,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
             + go_sig384
             + ed_msg
         )
+
         _expect(carbyne.call(27, ver384) == (0, b""), "carbyne verify go p384 sig")
         go_checks += 6
 
@@ -1483,6 +1554,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
         iv = bytes.fromhex(cin["aes_iv"])
         aad = bytes.fromhex(cin["aes_aad"])
         pt = bytes.fromhex(cin["aes_pt"])
+
         gcm_req = (
             bytes.fromhex(cin["aes_key"])
             + struct.pack("<I", len(iv))
@@ -1491,6 +1563,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
             + aad
             + pt
         )
+
         st, r_gcm = carbyne.call(14, gcm_req)
         _expect(st == 0, "go gcm status")
         _expect(r_gcm == bytes.fromhex(gout["aes_ct_tag"]), "go gcm")
@@ -1501,6 +1574,7 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
         hkdf_req = (
             struct.pack("<II", 42, len(salt)) + salt + struct.pack("<I", len(ikm)) + ikm + info
         )
+
         st, r_hkdf = carbyne.call(11, hkdf_req)
         _expect(st == 0, "go hkdf status")
         _expect(r_hkdf == bytes.fromhex(gout["hkdf_out"]), "go hkdf")
@@ -1511,7 +1585,9 @@ def _diff_go(carbyne: OracleClient, rng: random.Random) -> None:  # noqa: PLR091
             carbyne.call(7, struct.pack("<I", 64) + s3d) == (0, bytes.fromhex(gout["shake256_64"])),
             "go shake256",
         )
+
         go_checks += 10
+
     print(f"  PASS: {go_ver} crypto/* stdlib ({go_checks} differential cases, 0 mismatches)")
 
 
@@ -1519,6 +1595,7 @@ def _gate2_differential(oracle_bin: Path) -> None:
     print("[Gate 2] Multi-language differential fuzzing (OpenSSL + Go + Python)...")
     rng = random.Random(0x5243_4F52_4505)  # noqa: S311
     carbyne = OracleClient(oracle_bin, ("--oracle",))
+
     try:
         _diff_python(carbyne, rng)
         _diff_openssl(carbyne, rng)
@@ -1560,6 +1637,7 @@ def _gate3_ctgrind(x86_oracle: Path, arm64_oracle: Path) -> None:
         text=True,
         check=False,
     )
+
     _expect(
         canary_x86.returncode == VALGRIND_ERR_EXIT,
         f"x86_64 ctgrind canary failed to fire (got exit {canary_x86.returncode}, expected 99)",
@@ -1577,6 +1655,7 @@ def _gate3_ctgrind(x86_oracle: Path, arm64_oracle: Path) -> None:
         text=True,
         check=False,
     )
+
     _expect(
         audit_x86.returncode == 0 and "ERROR SUMMARY: 0 errors from 0 contexts" in audit_x86.stderr,
         f"x86_64 ctgrind audit failed (exit={audit_x86.returncode}):\n{audit_x86.stderr}",
@@ -1587,6 +1666,7 @@ def _gate3_ctgrind(x86_oracle: Path, arm64_oracle: Path) -> None:
         f"--error-exitcode={VALGRIND_ERR_EXIT}",
         "--quiet",
     )
+
     canary_arm = subprocess.run(
         [*arm_canary_cmd, "--ctgrind-canary"],
         env=arm_env,
@@ -1594,6 +1674,7 @@ def _gate3_ctgrind(x86_oracle: Path, arm64_oracle: Path) -> None:
         text=True,
         check=False,
     )
+
     _expect(
         canary_arm.returncode == VALGRIND_ERR_EXIT,
         f"aarch64 ctgrind canary failed to fire (got exit {canary_arm.returncode}, expected 99)",
@@ -1604,6 +1685,7 @@ def _gate3_ctgrind(x86_oracle: Path, arm64_oracle: Path) -> None:
         f"--error-exitcode={VALGRIND_ERR_EXIT}",
         "--track-origins=yes",
     )
+
     audit_arm = subprocess.run(
         [*arm_audit_cmd, "--ctgrind"],
         env=arm_env2,
@@ -1611,10 +1693,12 @@ def _gate3_ctgrind(x86_oracle: Path, arm64_oracle: Path) -> None:
         text=True,
         check=False,
     )
+
     _expect(
         audit_arm.returncode == 0 and "ERROR SUMMARY: 0 errors from 0 contexts" in audit_arm.stderr,
         f"aarch64 ctgrind audit failed (exit={audit_arm.returncode}):\n{audit_arm.stderr}",
     )
+
     print(
         "  PASS: x86_64 + aarch64 ctgrind canaries fired (exit 99) and both audits "
         "reported 0 errors from 0 contexts"
@@ -1628,17 +1712,20 @@ def _disassemble_symbol(objdump: str, binary: Path, symbol_substr: str) -> list[
         text=True,
         check=True,
     )
+
     lines: list[str] = []
     capturing = False
     for line in res.stdout.splitlines():
         if re.match(r"^[0-9a-fA-F]+ <.*>:$", line):
             capturing = symbol_substr in line
             continue
+
         if capturing:
             if not line.strip():
                 capturing = False
             else:
                 lines.append(line)
+
     return lines
 
 
@@ -1653,6 +1740,7 @@ def _audit_x86_64_asm(objdump: str, x86_oracle: Path) -> None:
         insns = _disassemble_symbol(objdump, x86_oracle, sym)
         _expect(bool(insns), f"x86_64 audit anchor symbol not found in binary: {sym}")
         bad = [ln for ln in insns if cond_jumps.search(ln.split("\t")[-1])]
+
         if sym == "carbyne_audit_ct_lookup_16":
             jo_insns = [ln for ln in bad if re.search(r"\b(jo|jno)\b", ln.split("\t")[-1])]
             _expect(
@@ -1679,6 +1767,7 @@ def _audit_x86_64_asm(objdump: str, x86_oracle: Path) -> None:
         insns = _disassemble_symbol(objdump, x86_oracle, sym)
         _expect(bool(insns), f"x86_64 division-audit symbol missing from binary: {sym}")
         bad_div = [ln for ln in insns if div_re.search(ln.split("\t")[-1])]
+
         _expect(
             not bad_div,
             f"division instruction found in x86_64 {sym}:\n" + "\n".join(bad_div),
@@ -1689,6 +1778,7 @@ def _audit_aarch64_asm(objdump: str, arm64_oracle: Path) -> None:
     arm_cond_br = re.compile(
         r"\b(b\.(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv)|cbz|cbnz|tbz|tbnz)\b"
     )
+
     for sym in (
         "carbyne_audit_ct_eq",
         "carbyne_audit_ct_select_u64",
@@ -1699,6 +1789,7 @@ def _audit_aarch64_asm(objdump: str, arm64_oracle: Path) -> None:
         insns = _disassemble_symbol(objdump, arm64_oracle, sym)
         _expect(bool(insns), f"aarch64 audit anchor symbol not found in binary: {sym}")
         bad = [ln for ln in insns if arm_cond_br.search(ln.split("\t")[-1])]
+
         if "ct_lookup" in sym:
             ov_insns = [ln for ln in bad if re.search(r"\bb\.(?:vs|vc)\b", ln.split("\t")[-1])]
             _expect(
@@ -1733,6 +1824,7 @@ def _audit_aarch64_asm(objdump: str, arm64_oracle: Path) -> None:
         insns = _disassemble_symbol(objdump, arm64_oracle, sym)
         _expect(bool(insns), f"aarch64 division-audit symbol missing from binary: {sym}")
         bad_div = [ln for ln in insns if arm_div_re.search(ln.split("\t")[-1])]
+
         _expect(
             not bad_div,
             f"udiv/sdiv instruction found in aarch64 {sym}:\n" + "\n".join(bad_div),
@@ -1744,19 +1836,23 @@ def _gate4_dudect_and_asm(x86_oracle: Path, arm64_oracle: Path) -> None:
         "[Gate 4] Dudect Welch's t-test timing + dual-ISA (x86_64 + aarch64) "
         "llvm-objdump ASM audit..."
     )
+
     # Allow 1 automatic retry if transient OS/VM jitter spikes Welch's t on a shared runner.
     max_attempts = 2
     for attempt in range(1, max_attempts + 1):
         dudect = subprocess.run(
             [str(x86_oracle), "--dudect"], capture_output=True, text=True, check=False
         )
+
         warn_lines: list[str] = []
         for line in dudect.stdout.splitlines():
             print(f"  {line}")
             if line.startswith("dudect ") and "WARN" in line:
                 warn_lines.append(line)
+
         if dudect.returncode == 0 and not warn_lines:
             break
+
         reason = warn_lines[0] if warn_lines else f"exit={dudect.returncode}"
         if attempt < max_attempts:
             print(f"  RETRY: transient Dudect timing jitter ({reason}); re-measuring...")
@@ -1766,10 +1862,12 @@ def _gate4_dudect_and_asm(x86_oracle: Path, arm64_oracle: Path) -> None:
     objdump = _resolve_llvm_objdump()
     _audit_x86_64_asm(objdump, x86_oracle)
     _audit_aarch64_asm(objdump, arm64_oracle)
+
     print(
         "  PASS: llvm-objdump verified branchless subtle::* ops on x86_64 + aarch64 "
         "(zero secret/overflow branches)"
     )
+
     print(
         "  PASS: llvm-objdump verified ZERO div/idiv/udiv/sdiv instructions across "
         "x86_64 + aarch64 ML-KEM, ML-DSA, ECDSA-P256/P384, Poly1305, X25519 & RSA kernels"
@@ -1780,6 +1878,7 @@ def _gate5_zeroize(x86_oracle: Path, arm64_oracle: Path) -> None:
     print(
         "[Gate 5] Dual-ISA (x86_64 + aarch64) volatile zeroization runtime + disassembly audit..."
     )
+
     res = subprocess.run([str(x86_oracle), "--zeroize"], capture_output=True, text=True, check=True)
     _expect("zeroize ok" in res.stdout, f"x86_64 zeroize check failed: {res.stdout}")
     if platform.machine() == "aarch64":
@@ -1787,6 +1886,7 @@ def _gate5_zeroize(x86_oracle: Path, arm64_oracle: Path) -> None:
     else:
         qemu_arm = require_tool("qemu-aarch64")
         arm_cmd = [qemu_arm, "-cpu", "max", str(arm64_oracle), "--zeroize"]
+
     res_arm = subprocess.run(arm_cmd, capture_output=True, text=True, check=True)
     _expect("zeroize ok" in res_arm.stdout, f"aarch64 zeroize check failed: {res_arm.stdout}")
 
@@ -1794,6 +1894,7 @@ def _gate5_zeroize(x86_oracle: Path, arm64_oracle: Path) -> None:
     x86_stores = 0
     arm_stores = 0
     arm_store_re = re.compile(r"\b(strb|strh|str|stp|st1|zeroize_bytes)\b")
+
     for sym in (
         "carbyne_audit_zeroize_64",
         "carbyne_audit_secret_drop_32",
@@ -1808,20 +1909,25 @@ def _gate5_zeroize(x86_oracle: Path, arm64_oracle: Path) -> None:
             or "zeroize_bytes" in ln
             or ("mov" in ln and ("$0x0" in ln or "xmm" in ln or "ymm" in ln or "zmm" in ln))
         ]
+
         _expect(
             bool(stores_x86),
             f"x86_64 {sym} zeroization stores appear eliminated by DSE:\n" + "\n".join(insns_x86),
         )
+
         x86_stores += len(stores_x86)
 
         insns_arm = _disassemble_symbol(objdump, arm64_oracle, sym)
         _expect(bool(insns_arm), f"aarch64 {sym} not found in binary")
         stores_arm = [ln for ln in insns_arm if arm_store_re.search(ln)]
+
         _expect(
             bool(stores_arm),
             f"aarch64 {sym} zeroization stores appear eliminated by DSE:\n" + "\n".join(insns_arm),
         )
+
         arm_stores += len(stores_arm)
+
     print(
         f"  PASS: volatile zeroize + SecretBytes::drop verified on x86_64 ({x86_stores} ops) "
         f"and aarch64 ({arm_stores} ops)"

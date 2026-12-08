@@ -26,12 +26,14 @@ pub(crate) const fn pop<T>(buf: &mut [MaybeUninit<T>], len: &mut usize) -> Optio
     if *len == 0 {
         return None;
     }
+
     let idx = (*len).wrapping_sub(1);
     let (init, _) = buf.split_at_mut(*len);
     *len = idx;
     let Some(slot) = init.last_mut() else {
         return None;
     };
+
     // SAFETY: `idx` was within the initialized prefix and `*len` has been decremented.
     let val = unsafe { slot.assume_init_read() };
     poison_slot(slot);
@@ -44,6 +46,7 @@ pub(crate) fn truncate<T>(buf: &mut [MaybeUninit<T>], len: &mut usize, new_len: 
     if new_len >= *len {
         return;
     }
+
     let old_len = *len;
     *len = new_len;
     if let Some(tail) = buf.get_mut(new_len..old_len) {
@@ -53,6 +56,7 @@ pub(crate) fn truncate<T>(buf: &mut [MaybeUninit<T>], len: &mut usize, new_len: 
                 tail.assume_init_drop();
             }
         }
+
         poison_slice(tail);
     }
 }
@@ -84,6 +88,7 @@ where
                     ptr::copy(src, dst, unvisited);
                 }
             }
+
             let final_len = self.write.wrapping_add(unvisited);
             *self.len = final_len;
             if final_len < self.old_len
@@ -109,6 +114,7 @@ where
         let Some(src_slot) = guard.buf.get_mut(cur_read) else {
             break;
         };
+
         // SAFETY: `cur_read < old_len` holds an unvisited initialized `T`. If `keep` unwinds,
         // `guard.read == cur_read` so `RetainGuard::drop` preserves `cur_read..old_len`.
         let should_keep = keep(unsafe { src_slot.assume_init_mut() });
@@ -119,6 +125,7 @@ where
             if cur_write != cur_read {
                 guard.buf.swap(cur_write, cur_read);
             }
+
             guard.write = cur_write.wrapping_add(1);
         } else if mem::needs_drop::<T>()
             && let Some(drop_slot) = guard.buf.get_mut(cur_read)
@@ -139,6 +146,7 @@ pub(crate) const fn poison_slot<T>(slot: &mut MaybeUninit<T>) {
     {
         *slot = MaybeUninit::uninit();
     }
+
     #[cfg(not(miri))]
     {
         let _ = slot;
@@ -156,6 +164,7 @@ pub(crate) const fn poison_slice<T>(slice: &mut [MaybeUninit<T>]) {
             rem = rest;
         }
     }
+
     #[cfg(not(miri))]
     {
         let _ = slice;

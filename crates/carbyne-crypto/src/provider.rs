@@ -18,16 +18,22 @@ use crate::secret::Zeroize;
 pub enum ProviderError {
     /// AEAD authentication tag verification failed.
     AuthenticationFailed,
+
     /// Digital signature verification failed.
     BadSignature,
+
     /// Key material or SPKI DER is malformed or invalid.
     InvalidKey,
+
     /// Input ciphertext, public key, or parameter length is invalid.
     InvalidInput,
+
     /// Algorithm, curve, or scheme is not supported by this provider.
     UnsupportedAlgorithm,
+
     /// Caller-supplied output buffer is too small.
     BufferTooSmall,
+
     /// Provider-internal failure (e.g. FFI / HSM error).
     InternalError,
 }
@@ -128,12 +134,14 @@ pub fn parse_rsassa_pss_params(
         if params.peek_tag() != Some(tag::context_constructed(0)) {
             return Err(DerError::InvalidOid);
         }
+
         let hash = params.read_nested(tag::context_constructed(0), |inner| {
             inner.read_sequence(|hash_alg| {
                 let h = map_hash_oid(hash_alg.read_oid()?)?;
                 if !hash_alg.is_empty() {
                     hash_alg.read_null()?;
                 }
+
                 Ok(h)
             })
         })?;
@@ -141,21 +149,25 @@ pub fn parse_rsassa_pss_params(
         if params.peek_tag() != Some(tag::context_constructed(1)) {
             return Err(DerError::InvalidOid);
         }
+
         let mgf_hash = params.read_nested(tag::context_constructed(1), |inner| {
             inner.read_sequence(|mgf_alg| {
                 let mgf_oid = mgf_alg.read_oid()?;
                 if mgf_oid != oid::MGF1 {
                     return Err(DerError::InvalidOid);
                 }
+
                 mgf_alg.read_sequence(|mgf_h| {
                     let h = map_hash_oid(mgf_h.read_oid()?)?;
                     if !mgf_h.is_empty() {
                         mgf_h.read_null()?;
                     }
+
                     Ok(h)
                 })
             })
         })?;
+
         if mgf_hash != hash {
             return Err(DerError::InvalidOid);
         }
@@ -166,13 +178,16 @@ pub fn parse_rsassa_pss_params(
                 if raw.len() > 2 {
                     return Err(DerError::NonCanonicalInteger);
                 }
+
                 let mut val = 0usize;
                 for &b in raw {
                     val = (val << 8) | usize::from(b);
                 }
+
                 if val == 20 {
                     return Err(DerError::NonCanonicalInteger);
                 }
+
                 Ok(val)
             })?
         } else {
@@ -215,6 +230,7 @@ pub enum X509VerifyAlg {
     EcdsaSha384,
     EcdsaSha512,
     RsaPkcs1(ProviderRsaHash),
+
     RsaPss {
         hash: ProviderRsaHash,
         salt_len: usize,
@@ -225,8 +241,10 @@ pub enum X509VerifyAlg {
 pub trait StreamingHash<const N: usize>: Clone + fmt::Debug {
     /// Creates a fresh hash state.
     fn new() -> Self;
+
     /// Absorbs `data` into the running hash state.
     fn update(&mut self, data: &[u8]);
+
     /// Consumes the state and returns the `N`-byte digest.
     fn finalize(self) -> [u8; N];
 
@@ -433,6 +451,7 @@ fn hmac_generic<H: StreamingHash<N>, const N: usize, const BLOCK: usize>(
     for &p in parts {
         inner.update(p);
     }
+
     let mut inner_hash = inner.finalize();
 
     let mut outer = H::new();
@@ -455,6 +474,7 @@ fn hkdf_expand_generic<H: StreamingHash<N>, const N: usize, const BLOCK: usize>(
     if out.len() > 255 * N {
         return Err(ProviderError::InvalidInput);
     }
+
     let mut prev = [0u8; N];
     let mut has_prev = false;
     let mut counter: u8 = 1;
@@ -467,6 +487,7 @@ fn hkdf_expand_generic<H: StreamingHash<N>, const N: usize, const BLOCK: usize>(
             *slot = &prev;
             count += 1;
         }
+
         for &p in info_parts {
             if let Some(slot) = parts_buf.get_mut(count) {
                 *slot = p;
@@ -476,6 +497,7 @@ fn hkdf_expand_generic<H: StreamingHash<N>, const N: usize, const BLOCK: usize>(
                 return Err(ProviderError::InvalidInput);
             }
         }
+
         let ctr = [counter];
         if let Some(slot) = parts_buf.get_mut(count) {
             *slot = &ctr;
@@ -492,9 +514,11 @@ fn hkdf_expand_generic<H: StreamingHash<N>, const N: usize, const BLOCK: usize>(
         if let (Some(dst), Some(src)) = (out.get_mut(offset..offset + take), prev.get(..take)) {
             dst.copy_from_slice(src);
         }
+
         offset += take;
         counter = counter.wrapping_add(1);
     }
+
     prev.zeroize();
     Ok(())
 }
@@ -823,6 +847,7 @@ mod native_impl {
             let ss_dst = ss_out
                 .get_mut(..ss_len)
                 .ok_or(ProviderError::BufferTooSmall)?;
+
             match group {
                 KexGroup::X25519MlKem768 => {
                     let pk = X25519MlKem768PublicKey::from_bytes(peer_pub)
@@ -952,8 +977,10 @@ mod native_impl {
                         while !alg.is_empty() {
                             let _ = alg.read_tlv()?;
                         }
+
                         Ok(o)
                     })?;
+
                     let _ = seq.read_bit_string()?;
                     Ok(alg_oid)
                 })
@@ -1037,6 +1064,7 @@ mod native_impl {
                     if k.restriction() != RsaKeyRestriction::RsaEncryption {
                         return Err(ProviderError::UnsupportedAlgorithm);
                     }
+
                     k.verify_pss(RsaHash::Sha256, content, signature)
                         .map_err(|_| ProviderError::BadSignature)
                 }
@@ -1044,6 +1072,7 @@ mod native_impl {
                     if k.restriction() != RsaKeyRestriction::RsaEncryption {
                         return Err(ProviderError::UnsupportedAlgorithm);
                     }
+
                     k.verify_pss(RsaHash::Sha384, content, signature)
                         .map_err(|_| ProviderError::BadSignature)
                 }
@@ -1051,6 +1080,7 @@ mod native_impl {
                     if k.restriction() != RsaKeyRestriction::RsaEncryption {
                         return Err(ProviderError::UnsupportedAlgorithm);
                     }
+
                     k.verify_pss(RsaHash::Sha512, content, signature)
                         .map_err(|_| ProviderError::BadSignature)
                 }
@@ -1058,6 +1088,7 @@ mod native_impl {
                     if !matches!(k.restriction(), RsaKeyRestriction::PssOnly { .. }) {
                         return Err(ProviderError::UnsupportedAlgorithm);
                     }
+
                     k.verify_pss(RsaHash::Sha256, content, signature)
                         .map_err(|_| ProviderError::BadSignature)
                 }
@@ -1065,6 +1096,7 @@ mod native_impl {
                     if !matches!(k.restriction(), RsaKeyRestriction::PssOnly { .. }) {
                         return Err(ProviderError::UnsupportedAlgorithm);
                     }
+
                     k.verify_pss(RsaHash::Sha384, content, signature)
                         .map_err(|_| ProviderError::BadSignature)
                 }
@@ -1072,6 +1104,7 @@ mod native_impl {
                     if !matches!(k.restriction(), RsaKeyRestriction::PssOnly { .. }) {
                         return Err(ProviderError::UnsupportedAlgorithm);
                     }
+
                     k.verify_pss(RsaHash::Sha512, content, signature)
                         .map_err(|_| ProviderError::BadSignature)
                 }

@@ -47,12 +47,14 @@ fn match_char_class(pat: &str, mut p: usize, target: char) -> Option<(bool, usiz
         if c == ']' && !first {
             return Some((if negate { !matched } else { matched }, np));
         }
+
         first = false;
         let (start_c, after_start) = if c == '\\' {
             next_char(pat, np)?
         } else {
             (c, np)
         };
+
         p = after_start;
 
         // Check for `start-end` range (unless `-` is immediately followed by `]`).
@@ -65,16 +67,20 @@ fn match_char_class(pat: &str, mut p: usize, target: char) -> Option<(bool, usiz
             } else {
                 (end_raw, after_end)
             };
+
             p = after_range;
             if start_c <= target && target <= end_c {
                 matched = true;
             }
+
             continue;
         }
+
         if start_c == target {
             matched = true;
         }
     }
+
     None
 }
 
@@ -96,6 +102,7 @@ fn glob_match_impl(pat: &str, text: &str, path_mode: bool) -> bool {
                     while pat.get(after..).is_some_and(|r| r.starts_with('*')) {
                         after += 1;
                     }
+
                     // Handle `/**/` matching zero intermediate directories (e.g. `a/**/b` == `a/b`).
                     let at_seg_start = p == 0 || pat.as_bytes().get(p - 1) == Some(&b'/');
                     if at_seg_start && pat.get(after..).is_some_and(|r| r.starts_with('/')) {
@@ -104,11 +111,13 @@ fn glob_match_impl(pat: &str, text: &str, path_mode: bool) -> bool {
                         p = after + 1;
                         continue;
                     }
+
                     dstar = Some((after, t));
                     star = None;
                     p = after;
                     continue;
                 }
+
                 // Collapse consecutive `*` in flat mode.
                 let mut after = next_p;
                 if !path_mode {
@@ -116,6 +125,7 @@ fn glob_match_impl(pat: &str, text: &str, path_mode: bool) -> bool {
                         after += 1;
                     }
                 }
+
                 star = Some((after, t, !path_mode));
                 p = after;
                 continue;

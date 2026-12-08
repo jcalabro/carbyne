@@ -42,6 +42,7 @@ impl BenchOut {
         if n == 0 || divisor == 0 {
             return;
         }
+
         let min = samples[0] / divisor;
         let p50 = samples[n / 2] / divisor;
         let p99 = samples[(n * 99) / 100] / divisor;
@@ -78,6 +79,7 @@ fn push_padded(buf: &mut ByteBuf<'_>, val: u64, width: usize) {
     for _ in digits.len()..width {
         let _ = buf.put_u8(b' ');
     }
+
     let _ = buf.put_slice(digits);
 }
 
@@ -90,6 +92,7 @@ const fn sort_u64(samples: &mut [u64]) {
             samples[j] = samples[j - 1];
             j -= 1;
         }
+
         samples[j] = key;
         i += 1;
     }
@@ -99,11 +102,13 @@ fn is_full_mode(args: &ProcessArgs) -> bool {
     if args.env(b"CARBYNE_BENCH") == Some(b"full") {
         return true;
     }
+
     for arg in args.args() {
         if arg == b"--full" || arg == b"--bench" {
             return true;
         }
     }
+
     false
 }
 
@@ -131,8 +136,10 @@ fn bench_fixed_vec_and_ring(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
             for &v in &batch {
                 let _ = black_box(vec.try_push(black_box(v)));
             }
+
             let _ = black_box(vec.as_slice());
         }
+
         let t1 = carbyne_sys::monotonic_nanos().map_err(|_| 14)?;
         vec_single[t] = (t1.saturating_sub(t0) * 1000) / (iters * 64);
 
@@ -143,6 +150,7 @@ fn bench_fixed_vec_and_ring(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
             let _ = black_box(vec.try_extend_copied(black_box(&batch)));
             let _ = black_box(vec.as_slice());
         }
+
         let t3 = carbyne_sys::monotonic_nanos().map_err(|_| 16)?;
         vec_batch[t] = (t3.saturating_sub(t2) * 1000) / (iters * 64);
 
@@ -152,11 +160,14 @@ fn bench_fixed_vec_and_ring(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
             for &v in &batch {
                 let _ = ring.try_push(black_box(v));
             }
+
             for s in &mut sink {
                 *s = ring.pop().unwrap_or(0);
             }
+
             let _ = black_box(&sink);
         }
+
         let t5 = carbyne_sys::monotonic_nanos().map_err(|_| 18)?;
         ring_single[t] = (t5.saturating_sub(t4) * 1000) / (iters * 64);
 
@@ -167,6 +178,7 @@ fn bench_fixed_vec_and_ring(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
             let _ = ring.dequeue_copied(black_box(&mut sink));
             let _ = black_box(&sink);
         }
+
         let t7 = carbyne_sys::monotonic_nanos().map_err(|_| 20)?;
         ring_batch[t] = (t7.saturating_sub(t6) * 1000) / (iters * 64);
     }
@@ -178,18 +190,21 @@ fn bench_fixed_vec_and_ring(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
             1,
             b"ps/it",
         );
+
         out.print_hist(
             b"fixed_vec_batch_copy_64   ",
             &mut vec_batch[..trials],
             1,
             b"ps/it",
         );
+
         out.print_hist(
             b"ring_buf_single_rt_64     ",
             &mut ring_single[..trials],
             1,
             b"ps/it",
         );
+
         out.print_hist(
             b"ring_buf_batch_rt_64      ",
             &mut ring_batch[..trials],
@@ -222,6 +237,7 @@ fn bench_bitset_and_slotmap(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
             let _ = black_box(n);
             bs.release_batch(black_box(&ids[..n]));
         }
+
         let t1 = carbyne_sys::monotonic_nanos().map_err(|_| 34)?;
         bs_claim[t] = (t1.saturating_sub(t0) * 1000) / (iters * 64);
 
@@ -232,10 +248,12 @@ fn bench_bitset_and_slotmap(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
                 for &k in ks.iter() {
                     acc = acc.wrapping_add(*sm.get(k).unwrap_or(&0));
                 }
+
                 let _ = black_box(acc);
                 let _ = sm.remove_batch(ks);
             }
         }
+
         let t3 = carbyne_sys::monotonic_nanos().map_err(|_| 36)?;
         sm_rt[t] = (t3.saturating_sub(t2) * 1000) / (iters * 64);
     }
@@ -247,6 +265,7 @@ fn bench_bitset_and_slotmap(args: &ProcessArgs, full: bool, out: &mut BenchOut) 
             1,
             b"ps/id",
         );
+
         out.print_hist(
             b"slotmap_batch_ins_get_rm  ",
             &mut sm_rt[..trials],
@@ -278,6 +297,7 @@ fn bench_fixed_table(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Resu
             let _ = black_box(tbl.buckets());
             *sample = t1.saturating_sub(t0);
         }
+
         out.print_hist(
             b"table_1M_virgin_carve     ",
             &mut virgin_start,
@@ -307,6 +327,7 @@ fn bench_fixed_table(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Resu
             let k = i & ((cap as u64) - 1);
             acc = acc.wrapping_add(*tbl.get(black_box(&k)).unwrap_or(&0));
         }
+
         let _ = black_box(acc);
         let t1 = carbyne_sys::monotonic_nanos().map_err(|_| 47)?;
         hit_ns[t] = (t1.saturating_sub(t0) * 1000) / lookups;
@@ -319,6 +340,7 @@ fn bench_fixed_table(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Resu
                 miss += 1;
             }
         }
+
         let _ = black_box(miss);
         let t3 = carbyne_sys::monotonic_nanos().map_err(|_| 49)?;
         miss_ns[t] = (t3.saturating_sub(t2) * 1000) / lookups;
@@ -326,11 +348,13 @@ fn bench_fixed_table(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Resu
         let churn_ops = if full { 2048u64 } else { 32u64 };
         let base_k = (t as u64) * churn_ops;
         let t4 = carbyne_sys::monotonic_nanos().map_err(|_| 50)?;
+
         for i in 0..churn_ops {
             let evict = (base_k + i) & ((cap as u64) - 1);
             let _ = tbl.remove(&evict);
             let _ = tbl.try_insert(evict, evict.wrapping_mul(5));
         }
+
         let t5 = carbyne_sys::monotonic_nanos().map_err(|_| 51)?;
         churn_ns[t] = (t5.saturating_sub(t4) * 1000) / churn_ops;
     }
@@ -342,12 +366,14 @@ fn bench_fixed_table(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Resu
             1,
             b"ps/op",
         );
+
         out.print_hist(
             b"table_2k_get_miss         ",
             &mut miss_ns[..trials],
             1,
             b"ps/op",
         );
+
         out.print_hist(
             b"table_2k_rm_ins_churn     ",
             &mut churn_ns[..trials],
@@ -384,6 +410,7 @@ fn bench_bytes(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(),
             bb.clear();
             let _ = black_box(bb.put_dec_u64(black_box(123_456_789_012_345u64.wrapping_add(i))));
         }
+
         let t1 = carbyne_sys::monotonic_nanos().map_err(|_| 65)?;
         dec_ps[t] = (t1.saturating_sub(t0) * 1000) / iters;
 
@@ -399,6 +426,7 @@ fn bench_bytes(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(),
             let c = r.read_cstr().map_or(0, |s| s.to_bytes().len());
             let _ = black_box((a, b, c));
         }
+
         let t3 = carbyne_sys::monotonic_nanos().map_err(|_| 67)?;
         codec_ps[t] = (t3.saturating_sub(t2) * 1000) / iters;
 
@@ -408,6 +436,7 @@ fn bench_bytes(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(),
             let idx = carbyne_sys::mem::find_byte(black_box(haystack), 0);
             let _ = black_box(idx);
         }
+
         let t5 = carbyne_sys::monotonic_nanos().map_err(|_| 69)?;
         find_ps[t] = (t5.saturating_sub(t4) * 1000) / find_iters;
     }
@@ -419,12 +448,14 @@ fn bench_bytes(args: &ProcessArgs, full: bool, out: &mut BenchOut) -> Result<(),
             1,
             b"ps/op",
         );
+
         out.print_hist(
             b"bytebuf_wire_cstr_rt      ",
             &mut codec_ps[..trials],
             1,
             b"ps/op",
         );
+
         out.print_hist(
             b"simd_find_byte_4kb        ",
             &mut find_ps[..trials],
@@ -444,11 +475,13 @@ fn bench_bit_io_and_columnar(full: bool, out: &mut BenchOut) -> Result<(), i32> 
     let mut vals64 = [0u64; 256];
     let mut dec32 = [0u32; 256];
     let mut dec64 = [0u64; 256];
+
     for i in 0..256 {
         #[allow(clippy::cast_possible_truncation)]
         {
             vals32[i] = ((i * 31 + 7) & 0x1FFF) as u32;
         }
+
         vals64[i] = 1_700_000_000_000 + (i as u64) * 1_000 + ((i as u64) & 7);
     }
 
@@ -465,6 +498,7 @@ fn bench_bit_io_and_columnar(full: bool, out: &mut BenchOut) -> Result<(), i32> 
             let _ = bitpack_encode_u32(black_box(&vals32), 13, &mut buf);
             let _ = bitpack_decode_u32(buf.as_bytes(), 13, black_box(&mut dec32));
         }
+
         let t1 = carbyne_sys::monotonic_nanos().map_err(|_| 71)?;
         bp_ps[t] = (t1.saturating_sub(t0) * 1000) / (iters * 256);
 
@@ -474,6 +508,7 @@ fn bench_bit_io_and_columnar(full: bool, out: &mut BenchOut) -> Result<(), i32> 
             let _ = delta_bitpack_encode_u64(black_box(&vals64), &mut buf);
             let _ = delta_bitpack_decode_u64(buf.as_bytes(), black_box(&mut dec64));
         }
+
         let t3 = carbyne_sys::monotonic_nanos().map_err(|_| 73)?;
         delta_ps[t] = (t3.saturating_sub(t2) * 1000) / (iters * 256);
 
@@ -483,6 +518,7 @@ fn bench_bit_io_and_columnar(full: bool, out: &mut BenchOut) -> Result<(), i32> 
             let _ = rle_bitpack_encode_u32(black_box(&vals32), &mut buf);
             let _ = rle_bitpack_decode_u32(buf.as_bytes(), black_box(&mut dec32));
         }
+
         let t5 = carbyne_sys::monotonic_nanos().map_err(|_| 75)?;
         rle_ps[t] = (t5.saturating_sub(t4) * 1000) / (iters * 256);
 
@@ -494,15 +530,19 @@ fn bench_bit_io_and_columnar(full: bool, out: &mut BenchOut) -> Result<(), i32> 
                 for &v in black_box(&vals32) {
                     let _ = bw.write_bits(u64::from(v), 13);
                 }
+
                 let _ = bw.finish_one_padded();
             }
+
             let mut br = BitReader::new_msb(buf.as_bytes());
             let mut acc = 0u64;
             for _ in 0..256 {
                 acc ^= br.read_bits(13).unwrap_or(0);
             }
+
             let _ = black_box(acc);
         }
+
         let t7 = carbyne_sys::monotonic_nanos().map_err(|_| 77)?;
         bitio_ps[t] = (t7.saturating_sub(t6) * 1000) / (iters * 256);
     }
@@ -514,18 +554,21 @@ fn bench_bit_io_and_columnar(full: bool, out: &mut BenchOut) -> Result<(), i32> 
             1,
             b"ps/el",
         );
+
         out.print_hist(
             b"delta_bitpack_u64_rt_256  ",
             &mut delta_ps[..trials],
             1,
             b"ps/el",
         );
+
         out.print_hist(
             b"rle_bitpack_u32_rt_256    ",
             &mut rle_ps[..trials],
             1,
             b"ps/el",
         );
+
         out.print_hist(
             b"bit_io_msb_13b_rt_256     ",
             &mut bitio_ps[..trials],

@@ -41,6 +41,7 @@ fn key_to_words(key: &[u8; 32]) -> [u32; 8] {
     for (slot, &c) in out.iter_mut().zip(chunks.iter()) {
         *slot = u32::from_le_bytes(c);
     }
+
     out
 }
 
@@ -64,16 +65,19 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
         SIGMA[0], SIGMA[1], SIGMA[2], SIGMA[3], kw[0], kw[1], kw[2], kw[3], kw[4], kw[5], kw[6],
         kw[7], counter, nw[0], nw[1], nw[2],
     ];
+
     kw.zeroize();
     let mut state = initial;
     for _ in 0..10 {
         double_round(&mut state);
     }
+
     let mut out = [0u8; 64];
     let (chunks, _) = out.as_chunks_mut::<4>();
     for ((chunk, &s), &init) in chunks.iter_mut().zip(state.iter()).zip(initial.iter()) {
         *chunk = s.wrapping_add(init).to_le_bytes();
     }
+
     initial.zeroize();
     state.zeroize();
     out
@@ -91,22 +95,27 @@ pub fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
         u32::from_le_bytes(n_chunks[2]),
         u32::from_le_bytes(n_chunks[3]),
     ];
+
     let mut state = [
         SIGMA[0], SIGMA[1], SIGMA[2], SIGMA[3], kw[0], kw[1], kw[2], kw[3], kw[4], kw[5], kw[6],
         kw[7], nw[0], nw[1], nw[2], nw[3],
     ];
+
     kw.zeroize();
     for _ in 0..10 {
         double_round(&mut state);
     }
+
     let mut out = [0u8; 32];
     let mut selected = [
         state[0], state[1], state[2], state[3], state[12], state[13], state[14], state[15],
     ];
+
     let (chunks, _) = out.as_chunks_mut::<4>();
     for (chunk, &w) in chunks.iter_mut().zip(selected.iter()) {
         *chunk = w.to_le_bytes();
     }
+
     selected.zeroize();
     state.zeroize();
     out
@@ -132,6 +141,7 @@ pub fn chacha20_xor_in_place_with_features(
     if buf.is_empty() {
         return;
     }
+
     let blocks = (buf.len() as u64).div_ceil(64);
     carbyne_sys::invariant!(u64::from(counter).saturating_add(blocks) <= (1u64 << 32));
     let features = features.intersection(CpuFeatures::cached());
@@ -143,11 +153,13 @@ pub fn chacha20_xor_in_place_with_features(
         let n_batches = buf.len() / 1024;
         let fast_len = n_batches * 1024;
         let (fast, rest) = buf.split_at_mut(fast_len);
+
         // SAFETY: `features` is intersected with `CpuFeatures::cached()`, confirming AVX-512F.
         #[allow(unsafe_code)]
         unsafe {
             __carbyne_isa_avx512_chacha20_xor16(&kw, &nw, &mut counter, fast);
         }
+
         buf = rest;
     }
 
@@ -157,28 +169,34 @@ pub fn chacha20_xor_in_place_with_features(
             let n_batches = buf.len() / 512;
             let fast_len = n_batches * 512;
             let (fast, rest) = buf.split_at_mut(fast_len);
+
             // SAFETY: `features` is intersected with `CpuFeatures::cached()`, confirming AVX2.
             #[allow(unsafe_code)]
             unsafe {
                 __carbyne_isa_avx2_chacha20_xor8(&kw, &nw, &mut counter, fast);
             }
+
             buf = rest;
         }
+
         // Handle > 64-byte tails via a single 8-way AVX2 batch rather than up to 7 scalar blocks.
         if buf.len() > 64 {
             let mut pad = [0u8; 512];
             if let Some(dst) = pad.get_mut(..buf.len()) {
                 dst.copy_from_slice(buf);
             }
+
             let mut tmp_ctr = counter;
             // SAFETY: AVX2 verified above.
             #[allow(unsafe_code)]
             unsafe {
                 __carbyne_isa_avx2_chacha20_xor8(&kw, &nw, &mut tmp_ctr, &mut pad);
             }
+
             if let Some(src) = pad.get(..buf.len()) {
                 buf.copy_from_slice(src);
             }
+
             pad.zeroize();
             kw.zeroize();
             return;
@@ -191,27 +209,33 @@ pub fn chacha20_xor_in_place_with_features(
             let n_batches = buf.len() / 256;
             let fast_len = n_batches * 256;
             let (fast, rest) = buf.split_at_mut(fast_len);
+
             // SAFETY: NEON is baseline on AArch64.
             #[allow(unsafe_code)]
             unsafe {
                 __carbyne_isa_neon_chacha20_xor4(&kw, &nw, &mut counter, fast);
             }
+
             buf = rest;
         }
+
         if buf.len() > 64 {
             let mut pad = [0u8; 256];
             if let Some(dst) = pad.get_mut(..buf.len()) {
                 dst.copy_from_slice(buf);
             }
+
             let mut tmp_ctr = counter;
             // SAFETY: NEON verified above.
             #[allow(unsafe_code)]
             unsafe {
                 __carbyne_isa_neon_chacha20_xor4(&kw, &nw, &mut tmp_ctr, &mut pad);
             }
+
             if let Some(src) = pad.get(..buf.len()) {
                 buf.copy_from_slice(src);
             }
+
             pad.zeroize();
             kw.zeroize();
             return;
@@ -224,11 +248,13 @@ pub fn chacha20_xor_in_place_with_features(
         let mut ks = chacha20_block(key, counter, nonce);
         counter = counter.wrapping_add(1);
         let take = buf.len().min(64);
+
         if let (Some(dst), Some(src)) = (buf.get_mut(..take), ks.get(..take)) {
             for (d, &s) in dst.iter_mut().zip(src.iter()) {
                 *d ^= s;
             }
         }
+
         ks.zeroize();
         buf = buf.get_mut(take..).unwrap_or(&mut []);
     }
@@ -271,6 +297,7 @@ unsafe fn __carbyne_isa_avx512_chacha20_xor16(
         let t1 = _mm512_unpackhi_epi32(r0, r1);
         let t2 = _mm512_unpacklo_epi32(r2, r3);
         let t3 = _mm512_unpackhi_epi32(r2, r3);
+
         (
             _mm512_unpacklo_epi64(t0, t2),
             _mm512_unpackhi_epi64(t0, t2),
@@ -319,6 +346,7 @@ unsafe fn __carbyne_isa_avx512_chacha20_xor16(
             c.wrapping_add(1) as i32,
             c as i32,
         );
+
         *counter = c.wrapping_add(16);
 
         let mut x = init_const;
@@ -383,6 +411,7 @@ unsafe fn __carbyne_isa_avx512_chacha20_xor16(
                 }
             }};
         }
+
         xor_group4!(0, u0, u4, u8, u12);
         xor_group4!(1, u1, u5, u9, u13);
         xor_group4!(2, u2, u6, u10, u14);
@@ -452,6 +481,7 @@ unsafe fn __carbyne_isa_avx2_chacha20_xor8(
         0x0504_0706,
         0x0100_0302,
     );
+
     let shuf8 = _mm256_set_epi32(
         0x0e0d_0c0f,
         0x0a09_080b,
@@ -495,6 +525,7 @@ unsafe fn __carbyne_isa_avx2_chacha20_xor8(
             c.wrapping_add(1) as i32,
             c as i32,
         );
+
         *counter = c.wrapping_add(8);
 
         let mut x = init_const;
@@ -602,18 +633,21 @@ unsafe fn __carbyne_isa_neon_chacha20_xor4(
     fn rotl16(v: uint32x4_t) -> uint32x4_t {
         vorrq_u32(vshlq_n_u32::<16>(v), vshrq_n_u32::<16>(v))
     }
+
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".carbyne_isa")]
     #[inline]
     fn rotl12(v: uint32x4_t) -> uint32x4_t {
         vorrq_u32(vshlq_n_u32::<12>(v), vshrq_n_u32::<20>(v))
     }
+
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".carbyne_isa")]
     #[inline]
     fn rotl8(v: uint32x4_t) -> uint32x4_t {
         vorrq_u32(vshlq_n_u32::<8>(v), vshrq_n_u32::<24>(v))
     }
+
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".carbyne_isa")]
     #[inline]

@@ -27,9 +27,11 @@ fn with_stack_c_path<R, F: FnOnce(&CStr) -> Result<R, Errno>>(
     if bytes.is_empty() {
         return Err(Errno::EINVAL);
     }
+
     if bytes.len() >= 4096 {
         return Err(Errno::ENAMETOOLONG);
     }
+
     let mut scratch = [const { MaybeUninit::<u8>::uninit() }; 4096];
     let mut pb = PathBuf::from_uninit_slice(&mut scratch).map_err(|_| Errno::EINVAL)?;
     pb.set_bytes(bytes).map_err(|_| Errno::EINVAL)?;
@@ -56,8 +58,10 @@ pub fn open_dir_sync<'p>(
                 how.mode(),
                 how.resolve(),
             )?;
+
             Ok(DirCap::from_raw(RawIoHandle::OsFd(fd)))
         }
+
         #[cfg(miri)]
         {
             let _ = (base_dir, how, c_path);
@@ -78,6 +82,7 @@ pub fn mkdir_at_sync<'p>(
         {
             sys::mkdirat_raw(base_dir.as_raw(), c_path, mode.bits())
         }
+
         #[cfg(miri)]
         {
             let _ = (base_dir, mode, c_path);
@@ -98,6 +103,7 @@ pub fn unlink_at_sync<'p>(
         {
             sys::unlinkat_raw(base_dir.as_raw(), c_path, flags.bits())
         }
+
         #[cfg(miri)]
         {
             let _ = (base_dir, flags, c_path);
@@ -120,6 +126,7 @@ pub fn symlink_at_sync<'a, 'b>(
             {
                 sys::symlinkat_raw(target_c, new_dir.as_raw(), link_c)
             }
+
             #[cfg(miri)]
             {
                 let _ = (new_dir, target_c, link_c);
@@ -134,12 +141,14 @@ pub fn socket_local_addr(fd: Fd) -> Result<SocketAddr, Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     #[cfg(not(miri))]
     {
         let mut storage = SockAddrStorage::zeroed();
         let addrlen = sys::getsockname_raw(fd, storage.as_mut_bytes())?;
         storage.to_socket_addr(addrlen).map_err(|_| Errno::EINVAL)
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -151,12 +160,14 @@ pub fn socket_peer_addr(fd: Fd) -> Result<SocketAddr, Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     #[cfg(not(miri))]
     {
         let mut storage = SockAddrStorage::zeroed();
         let addrlen = sys::getpeername_raw(fd, storage.as_mut_bytes())?;
         storage.to_socket_addr(addrlen).map_err(|_| Errno::EINVAL)
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -173,6 +184,7 @@ pub fn tcp_peer_addr(conn: &TcpConn) -> Option<SocketAddr> {
             _ => None,
         }
     }
+
     #[cfg(miri)]
     {
         let _ = conn;
@@ -201,6 +213,7 @@ pub fn open_tcp_socket(version: IpVersion) -> Result<TcpConn, Errno> {
             IpVersion::V6 => usize::from(AF_INET6),
             IpVersion::V4 => usize::from(AF_INET),
         };
+
         let ty = SOCK_STREAM
             | (OpenFlags::NONBLOCK.bits() as usize)
             | (OpenFlags::CLOEXEC.bits() as usize);
@@ -211,12 +224,15 @@ pub fn open_tcp_socket(version: IpVersion) -> Result<TcpConn, Errno> {
             let _ = sys::close_fd(fd);
             return Err(err);
         }
+
         if let Err(err) = set_sockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1) {
             let _ = sys::close_fd(fd);
             return Err(err);
         }
+
         Ok(TcpConn::from_raw(RawIoHandle::OsFd(fd)))
     }
+
     #[cfg(miri)]
     {
         let _ = version;
@@ -246,6 +262,7 @@ pub fn bind_tcp_listener(
             SocketAddr::V4(_) => usize::from(AF_INET),
             SocketAddr::V6(_) => usize::from(AF_INET6),
         };
+
         let ty = SOCK_STREAM
             | (OpenFlags::NONBLOCK.bits() as usize)
             | (OpenFlags::CLOEXEC.bits() as usize);
@@ -255,10 +272,12 @@ pub fn bind_tcp_listener(
             if addr.is_ipv6() {
                 set_sockopt_i32(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)?;
             }
+
             set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)?;
             if reuse_port {
                 set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, 1)?;
             }
+
             set_sockopt_i32(fd, IPPROTO_TCP, TCP_NODELAY, 1)?;
 
             let (storage, socklen) = addr.to_storage();
@@ -279,6 +298,7 @@ pub fn bind_tcp_listener(
             }
         }
     }
+
     #[cfg(miri)]
     {
         let _ = (addr, backlog, reuse_port);
@@ -302,6 +322,7 @@ pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<(UdpSock, S
             SocketAddr::V4(_) => usize::from(AF_INET),
             SocketAddr::V6(_) => usize::from(AF_INET6),
         };
+
         let ty = SOCK_DGRAM
             | (OpenFlags::NONBLOCK.bits() as usize)
             | (OpenFlags::CLOEXEC.bits() as usize);
@@ -311,10 +332,12 @@ pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<(UdpSock, S
             if addr.is_ipv6() {
                 set_sockopt_i32(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)?;
             }
+
             if reuse_port {
                 set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)?;
                 set_sockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, 1)?;
             }
+
             let (storage, socklen) = addr.to_storage();
             let raw = storage
                 .as_bytes()
@@ -332,6 +355,7 @@ pub fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> Result<(UdpSock, S
             }
         }
     }
+
     #[cfg(miri)]
     {
         let _ = (addr, reuse_port);

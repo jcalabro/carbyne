@@ -242,14 +242,19 @@ impl SwarmProfile {
 pub struct RecordedFault {
     /// Monotonic index among activated faults (`0, 1, 2, ...`).
     pub activation_ord: u32,
+
     /// Monotonic decision call site index (`0, 1, 2, ...`).
     pub decision_seq: u64,
+
     /// Cluster timestamp when this fault activated.
     pub at_ns: u64,
+
     /// Node associated with the fault (`u16::MAX` if cluster-wide).
     pub node_id: u16,
+
     /// Fault category.
     pub kind: FaultKind,
+
     /// Site hash or auxiliary detail.
     pub detail: u64,
 }
@@ -298,6 +303,7 @@ impl Watermarks {
         for (dst, &src) in self.fault_hits.iter_mut().zip(other.fault_hits.iter()) {
             *dst = dst.saturating_add(src);
         }
+
         self.buggify_sites_seen = self.buggify_sites_seen.max(other.buggify_sites_seen);
         self.buggify_sites_fired = self.buggify_sites_fired.max(other.buggify_sites_fired);
     }
@@ -314,6 +320,7 @@ impl Watermarks {
         for &h in &self.fault_hits {
             s = s.saturating_add(h);
         }
+
         s
     }
 
@@ -329,10 +336,12 @@ impl Watermarks {
             FaultKind::StorageIoError,
             FaultKind::StorageNoSpace,
         ];
+
         let mut s = 0u64;
         for k in KINDS {
             s = s.saturating_add(self.hits(k));
         }
+
         s
     }
 
@@ -348,10 +357,12 @@ impl Watermarks {
             FaultKind::NetReset,
             FaultKind::NetworkPartition,
         ];
+
         let mut s = 0u64;
         for k in KINDS {
             s = s.saturating_add(self.hits(k));
         }
+
         s
     }
 }
@@ -362,6 +373,7 @@ impl Watermarks {
 pub struct FaultFilter<'a> {
     /// Bitset over `decision_seq` or `would_fire_ord` (`1` = allow fault, `0` = suppress fault).
     enabled_words: &'a [u64],
+
     max_ord: u32,
 }
 
@@ -381,6 +393,7 @@ impl<'a> FaultFilter<'a> {
         if ord >= self.max_ord {
             return false;
         }
+
         let wi = (ord as usize) >> 6;
         let bit = 1u64 << (ord & 63);
         self.enabled_words.get(wi).is_some_and(|&w| (w & bit) != 0)
@@ -435,6 +448,7 @@ impl<'a> FaultController<'a> {
         let filt_bytes = filter_word_cap
             .checked_mul(size_of::<u64>())
             .ok_or(AllocError::LayoutOverflow)?;
+
         arena.ensure_chunks_fit(&[
             (rec_bytes, carbyne_alloc::Align::of::<RecordedFault>()),
             (site_bytes, carbyne_alloc::Align::of::<BuggifySiteStat>()),
@@ -452,6 +466,7 @@ impl<'a> FaultController<'a> {
                 detail: 0,
             },
         )?;
+
         let sites = arena.alloc_copied(
             site_cap,
             BuggifySiteStat {
@@ -461,6 +476,7 @@ impl<'a> FaultController<'a> {
                 misses: 0,
             },
         )?;
+
         let filter_words = arena.alloc_zeroed::<u64>(filter_word_cap)?;
 
         Ok(Self {
@@ -503,6 +519,7 @@ impl<'a> FaultController<'a> {
                 ) {
                     dst.copy_from_slice(src);
                 }
+
                 self.filter_max_ord = Some(f.max_ord);
             }
             None => {
@@ -540,6 +557,7 @@ impl<'a> FaultController<'a> {
         if let Some(cnt) = self.fault_hits.get_mut(kind as usize) {
             *cnt = cnt.saturating_add(1);
         }
+
         let _ = (at, node_id);
     }
 
@@ -586,12 +604,14 @@ impl<'a> FaultController<'a> {
         if prob_ppm == 0 {
             return false;
         }
+
         let raw_hit = if prob_ppm >= 1_000_000 {
             true
         } else {
             let draw = (self.rng.next_u64() % 1_000_000) as u32;
             draw < prob_ppm
         };
+
         if !raw_hit {
             return false;
         }
@@ -612,6 +632,7 @@ impl<'a> FaultController<'a> {
         if let Some(cnt) = self.fault_hits.get_mut(kind as usize) {
             *cnt = cnt.saturating_add(1);
         }
+
         if let Some(slot) = self.recorded.get_mut(self.recorded_len) {
             *slot = RecordedFault {
                 activation_ord: ord,
@@ -621,8 +642,10 @@ impl<'a> FaultController<'a> {
                 kind,
                 detail,
             };
+
             self.recorded_len = self.recorded_len.wrapping_add(1);
         }
+
         true
     }
 
@@ -649,6 +672,7 @@ impl<'a> FaultController<'a> {
             node_id,
             site_hash,
         );
+
         if let Some(s) = self.sites.get_mut(site_idx) {
             if fired {
                 s.hits = s.hits.saturating_add(1);
@@ -656,6 +680,7 @@ impl<'a> FaultController<'a> {
                 s.misses = s.misses.saturating_add(1);
             }
         }
+
         fired
     }
 
@@ -666,6 +691,7 @@ impl<'a> FaultController<'a> {
                 return i;
             }
         }
+
         let idx = self.sites_len;
         if let Some(slot) = self.sites.get_mut(idx) {
             // Give each site its own deterministic Swarm activation bias around `base_ppm`.
@@ -675,12 +701,14 @@ impl<'a> FaultController<'a> {
                 2 => base_ppm.saturating_mul(2).min(800_000),
                 _ => base_ppm.saturating_mul(4).min(900_000),
             };
+
             *slot = BuggifySiteStat {
                 site_hash,
                 prob_ppm: mult.max(u32::from(base_ppm > 0) * 5_000),
                 hits: 0,
                 misses: 0,
             };
+
             self.sites_len = idx.wrapping_add(1);
             idx
         } else {
@@ -697,6 +725,7 @@ impl<'a> FaultController<'a> {
                 fired_sites = fired_sites.saturating_add(1);
             }
         }
+
         Watermarks {
             committed_ops: self.committed_ops,
             total_events,
@@ -717,6 +746,7 @@ impl<'a> FaultController<'a> {
             h = fnv_mix_u64(h, u64::from(f.kind as u8));
             h = fnv_mix_u64(h, f.detail);
         }
+
         h
     }
 }

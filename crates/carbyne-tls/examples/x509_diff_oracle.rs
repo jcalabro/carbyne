@@ -72,8 +72,10 @@ fn read_exact_stdin(dst: &mut [u8]) -> Result<bool, ()> {
         if n == 0 {
             return if off == 0 { Ok(false) } else { Err(()) };
         }
+
         off += n;
     }
+
     Ok(true)
 }
 
@@ -127,6 +129,7 @@ fn eval_one_case(r: &mut Reader<'_>, index_map: &mut MemoryMap) -> Option<u8> {
     if anchor_count > MAX_ANCHORS_PER_CASE {
         return None;
     }
+
     let mut anchors: [&[u8]; MAX_ANCHORS_PER_CASE] = [&[]; MAX_ANCHORS_PER_CASE];
     for slot in anchors.iter_mut().take(anchor_count) {
         let len = r.read_u32()? as usize;
@@ -137,6 +140,7 @@ fn eval_one_case(r: &mut Reader<'_>, index_map: &mut MemoryMap) -> Option<u8> {
     if chain_count > MAX_CHAIN_PER_CASE {
         return None;
     }
+
     let mut chain: [&[u8]; MAX_CHAIN_PER_CASE] = [&[]; MAX_CHAIN_PER_CASE];
     for slot in chain.iter_mut().take(chain_count) {
         let len = r.read_u32()? as usize;
@@ -148,6 +152,7 @@ fn eval_one_case(r: &mut Reader<'_>, index_map: &mut MemoryMap) -> Option<u8> {
         let Ok(s) = core::str::from_utf8(sn_bytes) else {
             return Some(error_code(Err(X509Error::InvalidServerName)));
         };
+
         match ServerName::parse(s) {
             Ok(sn) => Some(sn),
             Err(e) => return Some(error_code(Err(e))),
@@ -166,6 +171,7 @@ fn eval_one_case(r: &mut Reader<'_>, index_map: &mut MemoryMap) -> Option<u8> {
         Ok(store) => store,
         Err(e) => return Some(error_code(Err(e))),
     };
+
     let res_linear =
         verify_cert_chain(&chain[..chain_count], &linear_store, now, purpose).map(drop);
 
@@ -239,14 +245,17 @@ fn run_self_test() -> i32 {
     let Ok(sn) = ServerName::parse("app.example.test") else {
         return 1;
     };
+
     let anchors = [ca_bb.as_bytes()];
     let chain = [leaf_bb.as_bytes()];
     let Ok(store) = TrustStore::from_der_slice(&anchors) else {
         return 2;
     };
+
     if verify_cert_chain(&chain, &store, now, VerifyPurpose::ServerAuth(&sn)).is_err() {
         return 3;
     }
+
     let _ = write_stdout_all(b"x509_diff_oracle self-test ok\n");
     0
 }
@@ -260,13 +269,16 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = write_stderr_all(b"x509_diff_oracle: mmap failed\n");
         return 1;
     };
+
     let mut arena = map.arena();
     let Ok(in_buf) = arena.alloc_zeroed_aligned::<u8>(8 * 1024 * 1024, Align::CACHE_LINE) else {
         return 2;
     };
+
     let Ok(out_buf) = arena.alloc_zeroed_aligned::<u8>(256 * 1024, Align::CACHE_LINE) else {
         return 2;
     };
+
     let Ok(mut index_map) = MemoryMap::new(512 * 1024, &args) else {
         return 2;
     };
@@ -281,14 +293,17 @@ fn main(args: ProcessArgs) -> i32 {
                 return 3;
             }
         }
+
         let batch_len = u32::from_le_bytes(hdr) as usize;
         if batch_len == 0 {
             return 0;
         }
+
         if batch_len > in_buf.len() {
             let _ = write_stderr_all(b"x509_diff_oracle: batch exceeds 8 MiB buffer\n");
             return 4;
         }
+
         if read_exact_stdin(&mut in_buf[..batch_len]) != Ok(true) {
             let _ = write_stderr_all(b"x509_diff_oracle: truncated batch payload\n");
             return 5;
@@ -298,18 +313,22 @@ fn main(args: ProcessArgs) -> i32 {
         let Some(case_count_u32) = reader.read_u32() else {
             return 6;
         };
+
         let case_count = case_count_u32 as usize;
         if 4 + case_count > out_buf.len() {
             return 7;
         }
+
         out_buf[..4].copy_from_slice(&case_count_u32.to_le_bytes());
         for i in 0..case_count {
             let Some(code) = eval_one_case(&mut reader, &mut index_map) else {
                 let _ = write_stderr_all(b"x509_diff_oracle: malformed case encoding\n");
                 return 8;
             };
+
             out_buf[4 + i] = code;
         }
+
         if write_stdout_all(&out_buf[..4 + case_count]).is_err() {
             return 9;
         }

@@ -10,6 +10,7 @@ const MAX_SKEW_PPM: i32 = 250_000; // ±25% upper clamp so clock rate is always 
 pub struct SimClockConfig {
     /// Initial node-local monotonic boot offset in nanoseconds (e.g. staggered node uptimes).
     pub boot_offset_ns: u64,
+
     /// Oscillator rate skew in parts-per-million (`-250_000..=+250_000`, `0` = exact `1:1` rate).
     pub skew_ppm: i32,
 }
@@ -48,6 +49,7 @@ impl SimNodeClock {
         } else {
             cfg.skew_ppm
         };
+
         let rate_ppm = (1_000_000i64 + (clamped_skew as i64)) as u64;
         Self {
             anchor_global_ns: initial_global_ns,
@@ -98,6 +100,7 @@ impl SimNodeClock {
             } else {
                 (delta_global * u128::from(self.rate_ppm)) / PPM_SCALE
             };
+
             let candidate = u128::from(self.anchor_local_ns)
                 .saturating_add(scaled_local)
                 .min(u128::from(u64::MAX)) as u64;
@@ -105,6 +108,7 @@ impl SimNodeClock {
                 self.cur_local_ns = candidate;
             }
         }
+
         Instant::from_nanos(self.cur_local_ns)
     }
 
@@ -118,6 +122,7 @@ impl SimNodeClock {
         if target_ns <= self.cur_local_ns {
             return cur_global_ns;
         }
+
         let needed_local = (target_ns.saturating_sub(self.anchor_local_ns)) as u128;
         let global_delta = if self.rate_ppm == 1_000_000 {
             needed_local
@@ -128,12 +133,14 @@ impl SimNodeClock {
             let r = self.rate_ppm as u128;
             num.saturating_add(r - 1) / r
         };
+
         let abs_global = (self.anchor_global_ns as u128).saturating_add(global_delta);
         let clamped = if abs_global > (u64::MAX as u128) {
             u64::MAX
         } else {
             abs_global as u64
         };
+
         if clamped < cur_global_ns {
             cur_global_ns
         } else {

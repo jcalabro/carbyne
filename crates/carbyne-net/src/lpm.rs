@@ -48,6 +48,7 @@ const fn bit_v6(bits: u128, idx: u8) -> usize {
     } else {
         bits as u64
     };
+
     ((word >> (63u8.wrapping_sub(idx) & 63)) & 1) as usize
 }
 
@@ -80,6 +81,7 @@ fn trie_chunk_specs<Topo, V>(
     if topo_align > base_align || val_align > base_align {
         return Err(AllocError::AlignmentExceedsBase);
     }
+
     let topo_bytes = cap
         .checked_mul(size_of::<Topo>())
         .filter(|&b| b <= MAX_BYTES)
@@ -174,11 +176,13 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
         let cap = max_nodes.min((NONE - 1) as usize);
         let (chunks, topo_align) = trie_chunk_specs::<V4Topo, V>(cap, arena.base_alignment())?;
         arena.ensure_chunks_fit(&chunks)?;
+
         let topo = arena.alloc_with_aligned(cap, topo_align, |i| {
             #[allow(clippy::cast_possible_truncation)]
             let next = if i + 1 < cap { (i + 1) as u32 } else { NONE };
             V4Topo::free(next)
         })?;
+
         let values = arena.alloc_with(cap, |_| None)?;
         let free_head = if cap == 0 { NONE } else { 0 };
         Ok(Self {
@@ -223,9 +227,11 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
             let next = if i + 1 < cap { (i + 1) as u32 } else { NONE };
             *slot = V4Topo::free(next);
         }
+
         for v in self.values.iter_mut() {
             *v = None;
         }
+
         self.root = NONE;
         self.free_head = if cap == 0 { NONE } else { 0 };
         self.active_nodes = 0;
@@ -247,13 +253,16 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
         if idx == NONE {
             return Err(CapError);
         }
+
         let i = idx as usize;
         let (Some(slot), Some(val_slot)) = (self.topo.get_mut(i), self.values.get_mut(i)) else {
             return Err(CapError);
         };
+
         invariant!(!slot.in_use());
         let next = slot.children[0];
         let flags = FLAG_IN_USE | if value.is_some() { FLAG_HAS_VAL } else { 0 };
+
         *slot = V4Topo {
             children: [NONE, NONE],
             prefix,
@@ -261,6 +270,7 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
             flags,
             _pad: [0; 2],
         };
+
         *val_slot = value;
         self.free_head = next;
         self.active_nodes = self.active_nodes.saturating_add(1);
@@ -271,6 +281,7 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
         if idx == NONE {
             return;
         }
+
         let i = idx as usize;
         if let Some(slot) = self.topo.get_mut(i) {
             invariant!(slot.in_use());
@@ -278,6 +289,7 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
             if let Some(v) = self.values.get_mut(i) {
                 *v = None;
             }
+
             self.free_head = idx;
             self.active_nodes = self.active_nodes.saturating_sub(1);
         }
@@ -306,6 +318,7 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
             let Some(&node_copy) = self.topo.get(cur as usize) else {
                 return Err(CapError);
             };
+
             let cur_prefix = node_copy.prefix;
             let cur_len = node_copy.prefix_len;
             let common = common_prefix_v4(cur_prefix, cur_len, prefix, plen);
@@ -315,11 +328,13 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
                 let (Some(t), Some(vslot)) = (self.topo.get_mut(i), self.values.get_mut(i)) else {
                     return Err(CapError);
                 };
+
                 t.flags |= FLAG_HAS_VAL;
                 let prev = vslot.replace(value);
                 if prev.is_none() {
                     self.len = self.len.saturating_add(1);
                 }
+
                 return Ok(prev);
             }
 
@@ -331,9 +346,11 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
                     if let Some(node) = self.topo.get_mut(cur as usize) {
                         node.set_child(branch, leaf);
                     }
+
                     self.len = self.len.saturating_add(1);
                     return Ok(None);
                 }
+
                 parent = cur;
                 parent_branch = branch;
                 cur = child;
@@ -346,6 +363,7 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
                 if let Some(node) = self.topo.get_mut(new_idx as usize) {
                     node.set_child(cur_branch, cur);
                 }
+
                 self.set_child_or_root(parent, parent_branch, new_idx);
                 self.len = self.len.saturating_add(1);
                 return Ok(None);
@@ -354,16 +372,19 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
             if self.free_nodes_remaining() < 2 {
                 return Err(CapError);
             }
+
             let split_prefix = prefix & mask_v4(common);
             let split_idx = self.alloc_node(split_prefix, common, None)?;
             let leaf_idx = self.alloc_node(prefix, plen, Some(value))?;
             let cur_branch = bit_v4(cur_prefix, common);
             let leaf_branch = bit_v4(prefix, common);
             invariant!(cur_branch != leaf_branch);
+
             if let Some(split) = self.topo.get_mut(split_idx as usize) {
                 split.set_child(cur_branch, cur);
                 split.set_child(leaf_branch, leaf_idx);
             }
+
             self.set_child_or_root(parent, parent_branch, split_idx);
             self.len = self.len.saturating_add(1);
             return Ok(None);
@@ -397,26 +418,31 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
             if common < node_copy.prefix_len {
                 return None;
             }
+
             if node_copy.prefix_len == plen {
                 let i = cur as usize;
                 let removed = self.values.get_mut(i)?.take()?;
                 if let Some(t) = self.topo.get_mut(i) {
                     t.flags &= !FLAG_HAS_VAL;
                 }
+
                 self.len = self.len.saturating_sub(1);
                 let ancestors = path.get(..depth).unwrap_or(&[]);
                 self.prune_upward(cur, ancestors);
                 return Some(removed);
             }
+
             let branch = bit_v4(prefix, node_copy.prefix_len);
             let child = node_copy.child(branch);
             if child == NONE {
                 return None;
             }
+
             if let Some(slot) = path.get_mut(depth) {
                 *slot = (cur, branch);
                 depth += 1;
             }
+
             cur = child;
         }
     }
@@ -427,23 +453,28 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
             let Some(node) = self.topo.get(node_idx as usize) else {
                 return;
             };
+
             let [c0, c1] = node.children;
             if node.has_val() || (c0 != NONE && c1 != NONE) {
                 return;
             }
+
             let replacement = if c0 == NONE { c1 } else { c0 };
             self.free_node(node_idx);
             if depth == 0 {
                 self.root = replacement;
                 return;
             }
+
             depth -= 1;
             let Some(&(parent, branch)) = path.get(depth) else {
                 return;
             };
+
             if let Some(p) = self.topo.get_mut(parent as usize) {
                 p.set_child(branch, replacement);
             }
+
             node_idx = parent;
         }
     }
@@ -454,16 +485,20 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
         let plen = net.prefix_len();
         let prefix = net.addr().to_bits() & mask_v4(plen);
         let mut cur = self.root;
+
         while let Some(node) = self.topo.get(cur as usize) {
             let common = common_prefix_v4(node.prefix, node.prefix_len, prefix, plen);
             if common < node.prefix_len {
                 return None;
             }
+
             if node.prefix_len == plen {
                 return self.values.get(cur as usize)?.as_ref();
             }
+
             cur = node.child(bit_v4(prefix, node.prefix_len));
         }
+
         None
     }
 
@@ -501,18 +536,23 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
         let topo = &*self.topo;
         let mut cur = self.root;
         let mut best = NONE;
+
         while let Some(node) = topo.get(cur as usize) {
             if (bits ^ node.prefix).leading_zeros() < u32::from(node.prefix_len) {
                 break;
             }
+
             if node.has_val() {
                 best = cur;
             }
+
             if node.prefix_len == 32 {
                 break;
             }
+
             cur = node.child(bit_v4(bits, node.prefix_len));
         }
+
         if best == NONE { None } else { Some(best) }
     }
 
@@ -521,26 +561,31 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
         if self.root == NONE {
             return;
         }
+
         let mut stack = [NONE; 64];
         let mut sp = stack.get_mut(0).map_or(0usize, |slot| {
             *slot = self.root;
             1usize
         });
+
         while sp > 0 {
             sp -= 1;
             let Some(&idx) = stack.get(sp) else {
                 break;
             };
+
             let i = idx as usize;
             let Some(node) = self.topo.get(i) else {
                 continue;
             };
+
             if node.has_val()
                 && let Some(Some(val)) = self.values.get(i)
                 && let Ok(net) = Ipv4Net::new(Ipv4Addr::from_bits(node.prefix), node.prefix_len)
             {
                 f(net, val);
             }
+
             let [left, right] = node.children;
             if right != NONE
                 && let Some(slot) = stack.get_mut(sp)
@@ -548,6 +593,7 @@ impl<'a, V> Ipv4PrefixTrie<'a, V> {
                 *slot = right;
                 sp += 1;
             }
+
             if left != NONE
                 && let Some(slot) = stack.get_mut(sp)
             {
@@ -638,11 +684,13 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
         let cap = max_nodes.min((NONE - 1) as usize);
         let (chunks, topo_align) = trie_chunk_specs::<V6Topo, V>(cap, arena.base_alignment())?;
         arena.ensure_chunks_fit(&chunks)?;
+
         let topo = arena.alloc_with_aligned(cap, topo_align, |i| {
             #[allow(clippy::cast_possible_truncation)]
             let next = if i + 1 < cap { (i + 1) as u32 } else { NONE };
             V6Topo::free(next)
         })?;
+
         let values = arena.alloc_with(cap, |_| None)?;
         let free_head = if cap == 0 { NONE } else { 0 };
         Ok(Self {
@@ -686,9 +734,11 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
             let next = if i + 1 < cap { (i + 1) as u32 } else { NONE };
             *slot = V6Topo::free(next);
         }
+
         for v in self.values.iter_mut() {
             *v = None;
         }
+
         self.root = NONE;
         self.free_head = if cap == 0 { NONE } else { 0 };
         self.active_nodes = 0;
@@ -710,13 +760,16 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
         if idx == NONE {
             return Err(CapError);
         }
+
         let i = idx as usize;
         let (Some(slot), Some(val_slot)) = (self.topo.get_mut(i), self.values.get_mut(i)) else {
             return Err(CapError);
         };
+
         invariant!(!slot.in_use());
         let next = slot.children[0];
         let flags = FLAG_IN_USE | if value.is_some() { FLAG_HAS_VAL } else { 0 };
+
         *slot = V6Topo {
             prefix,
             children: [NONE, NONE],
@@ -724,6 +777,7 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
             flags,
             _pad: [0; 6],
         };
+
         *val_slot = value;
         self.free_head = next;
         self.active_nodes = self.active_nodes.saturating_add(1);
@@ -734,6 +788,7 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
         if idx == NONE {
             return;
         }
+
         let i = idx as usize;
         if let Some(slot) = self.topo.get_mut(i) {
             invariant!(slot.in_use());
@@ -741,6 +796,7 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
             if let Some(v) = self.values.get_mut(i) {
                 *v = None;
             }
+
             self.free_head = idx;
             self.active_nodes = self.active_nodes.saturating_sub(1);
         }
@@ -766,6 +822,7 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
             let Some(&node_copy) = self.topo.get(cur as usize) else {
                 return Err(CapError);
             };
+
             let cur_prefix = node_copy.prefix;
             let cur_len = node_copy.prefix_len;
             let common = common_prefix_v6(cur_prefix, cur_len, prefix, plen);
@@ -775,11 +832,13 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
                 let (Some(t), Some(vslot)) = (self.topo.get_mut(i), self.values.get_mut(i)) else {
                     return Err(CapError);
                 };
+
                 t.flags |= FLAG_HAS_VAL;
                 let prev = vslot.replace(value);
                 if prev.is_none() {
                     self.len = self.len.saturating_add(1);
                 }
+
                 return Ok(prev);
             }
 
@@ -791,9 +850,11 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
                     if let Some(node) = self.topo.get_mut(cur as usize) {
                         node.set_child(branch, leaf);
                     }
+
                     self.len = self.len.saturating_add(1);
                     return Ok(None);
                 }
+
                 parent = cur;
                 parent_branch = branch;
                 cur = child;
@@ -806,6 +867,7 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
                 if let Some(node) = self.topo.get_mut(new_idx as usize) {
                     node.set_child(cur_branch, cur);
                 }
+
                 self.set_child_or_root(parent, parent_branch, new_idx);
                 self.len = self.len.saturating_add(1);
                 return Ok(None);
@@ -814,16 +876,19 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
             if self.free_nodes_remaining() < 2 {
                 return Err(CapError);
             }
+
             let split_prefix = prefix & mask_v6(common);
             let split_idx = self.alloc_node(split_prefix, common, None)?;
             let leaf_idx = self.alloc_node(prefix, plen, Some(value))?;
             let cur_branch = bit_v6(cur_prefix, common);
             let leaf_branch = bit_v6(prefix, common);
             invariant!(cur_branch != leaf_branch);
+
             if let Some(split) = self.topo.get_mut(split_idx as usize) {
                 split.set_child(cur_branch, cur);
                 split.set_child(leaf_branch, leaf_idx);
             }
+
             self.set_child_or_root(parent, parent_branch, split_idx);
             self.len = self.len.saturating_add(1);
             return Ok(None);
@@ -857,26 +922,31 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
             if common < node_copy.prefix_len {
                 return None;
             }
+
             if node_copy.prefix_len == plen {
                 let i = cur as usize;
                 let removed = self.values.get_mut(i)?.take()?;
                 if let Some(t) = self.topo.get_mut(i) {
                     t.flags &= !FLAG_HAS_VAL;
                 }
+
                 self.len = self.len.saturating_sub(1);
                 let ancestors = path.get(..depth).unwrap_or(&[]);
                 self.prune_upward(cur, ancestors);
                 return Some(removed);
             }
+
             let branch = bit_v6(prefix, node_copy.prefix_len);
             let child = node_copy.child(branch);
             if child == NONE {
                 return None;
             }
+
             if let Some(slot) = path.get_mut(depth) {
                 *slot = (cur, branch);
                 depth += 1;
             }
+
             cur = child;
         }
     }
@@ -887,23 +957,28 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
             let Some(node) = self.topo.get(node_idx as usize) else {
                 return;
             };
+
             let [c0, c1] = node.children;
             if node.has_val() || (c0 != NONE && c1 != NONE) {
                 return;
             }
+
             let replacement = if c0 == NONE { c1 } else { c0 };
             self.free_node(node_idx);
             if depth == 0 {
                 self.root = replacement;
                 return;
             }
+
             depth -= 1;
             let Some(&(parent, branch)) = path.get(depth) else {
                 return;
             };
+
             if let Some(p) = self.topo.get_mut(parent as usize) {
                 p.set_child(branch, replacement);
             }
+
             node_idx = parent;
         }
     }
@@ -913,16 +988,20 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
         let plen = net.prefix_len();
         let prefix = net.addr().to_bits() & mask_v6(plen);
         let mut cur = self.root;
+
         while let Some(node) = self.topo.get(cur as usize) {
             let common = common_prefix_v6(node.prefix, node.prefix_len, prefix, plen);
             if common < node.prefix_len {
                 return None;
             }
+
             if node.prefix_len == plen {
                 return self.values.get(cur as usize)?.as_ref();
             }
+
             cur = node.child(bit_v6(prefix, node.prefix_len));
         }
+
         None
     }
 
@@ -958,18 +1037,23 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
         let topo = &*self.topo;
         let mut cur = self.root;
         let mut best = NONE;
+
         while let Some(node) = topo.get(cur as usize) {
             if (bits ^ node.prefix).leading_zeros() < u32::from(node.prefix_len) {
                 break;
             }
+
             if node.has_val() {
                 best = cur;
             }
+
             if node.prefix_len == 128 {
                 break;
             }
+
             cur = node.child(bit_v6(bits, node.prefix_len));
         }
+
         if best == NONE { None } else { Some(best) }
     }
 
@@ -977,26 +1061,31 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
         if self.root == NONE {
             return;
         }
+
         let mut stack = [NONE; 256];
         let mut sp = stack.get_mut(0).map_or(0usize, |slot| {
             *slot = self.root;
             1usize
         });
+
         while sp > 0 {
             sp -= 1;
             let Some(&idx) = stack.get(sp) else {
                 break;
             };
+
             let i = idx as usize;
             let Some(node) = self.topo.get(i) else {
                 continue;
             };
+
             if node.has_val()
                 && let Some(Some(val)) = self.values.get(i)
                 && let Ok(net) = Ipv6Net::new(Ipv6Addr::from_bits(node.prefix), node.prefix_len)
             {
                 f(net, val);
             }
+
             let [left, right] = node.children;
             if right != NONE
                 && let Some(slot) = stack.get_mut(sp)
@@ -1004,6 +1093,7 @@ impl<'a, V> Ipv6PrefixTrie<'a, V> {
                 *slot = right;
                 sp += 1;
             }
+
             if left != NONE
                 && let Some(slot) = stack.get_mut(sp)
             {
@@ -1142,8 +1232,10 @@ impl<'a, V> IpPrefixTrie<'a, V> {
 pub trait ArenaNetExt<'a> {
     fn carve_ipv4_trie<V>(&mut self, max_nodes: usize)
     -> Result<Ipv4PrefixTrie<'a, V>, AllocError>;
+
     fn carve_ipv6_trie<V>(&mut self, max_nodes: usize)
     -> Result<Ipv6PrefixTrie<'a, V>, AllocError>;
+
     fn carve_ip_trie<V>(
         &mut self,
         max_v4_nodes: usize,

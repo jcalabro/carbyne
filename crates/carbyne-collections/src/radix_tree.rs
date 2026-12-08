@@ -51,8 +51,10 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
         if x != y {
             break;
         }
+
         i += 1;
     }
+
     i
 }
 
@@ -67,6 +69,7 @@ impl<'a, V> RadixTree<'a, V> {
         if max_nodes > MAX_RADIX_NODES || max_label_bytes > u32::MAX as usize {
             return Err(AllocError::LayoutOverflow);
         }
+
         let mut nodes = FixedVec::new_in(arena, max_nodes)?;
         let labels = FixedVec::new_in(arena, max_label_bytes)?;
         let root = if max_nodes > 0 {
@@ -77,10 +80,12 @@ impl<'a, V> RadixTree<'a, V> {
                 next_sibling: NONE_NODE,
                 value: None,
             });
+
             0
         } else {
             NONE_NODE
         };
+
         Ok(Self {
             nodes,
             labels,
@@ -114,6 +119,7 @@ impl<'a, V> RadixTree<'a, V> {
         self.labels.clear();
         self.free_head = NONE_NODE;
         self.len = 0;
+
         if self.nodes.capacity() > 0 {
             let _ = self.nodes.try_push(RadixNode {
                 edge_off: 0,
@@ -122,6 +128,7 @@ impl<'a, V> RadixTree<'a, V> {
                 next_sibling: NONE_NODE,
                 value: None,
             });
+
             self.root = 0;
         } else {
             self.root = NONE_NODE;
@@ -133,6 +140,7 @@ impl<'a, V> RadixTree<'a, V> {
         let Some(n) = self.nodes.as_slice().get(node_idx as usize) else {
             return &[];
         };
+
         let start = n.edge_off as usize;
         let end = start + n.edge_len as usize;
         self.labels.as_slice().get(start..end).unwrap_or(&[])
@@ -149,6 +157,7 @@ impl<'a, V> RadixTree<'a, V> {
         if free >= needed {
             return true;
         }
+
         let mut cur = self.free_head;
         while cur != NONE_NODE && free < needed {
             free += 1;
@@ -158,6 +167,7 @@ impl<'a, V> RadixTree<'a, V> {
                 .get(cur as usize)
                 .map_or(NONE_NODE, |n| n.next_sibling);
         }
+
         free >= needed
     }
 
@@ -169,6 +179,7 @@ impl<'a, V> RadixTree<'a, V> {
             let node = self.nodes.as_mut_slice().get_mut(idx as usize)?;
             invariant!(node.first_child == FREE_TAG);
             self.free_head = node.next_sibling;
+
             *node = RadixNode {
                 edge_off,
                 edge_len,
@@ -176,11 +187,14 @@ impl<'a, V> RadixTree<'a, V> {
                 next_sibling: NONE_NODE,
                 value,
             };
+
             return Some(idx);
         }
+
         if self.nodes.is_full() {
             return None;
         }
+
         let idx = self.nodes.len() as u32;
         let _ = self.nodes.try_push(RadixNode {
             edge_off,
@@ -189,6 +203,7 @@ impl<'a, V> RadixTree<'a, V> {
             next_sibling: NONE_NODE,
             value,
         });
+
         Some(idx)
     }
 
@@ -208,6 +223,7 @@ impl<'a, V> RadixTree<'a, V> {
         if bytes.len() > self.labels.remaining() {
             return None;
         }
+
         let off = self.labels.len() as u32;
         let len = u32::try_from(bytes.len()).ok()?;
         let _ = self.labels.try_extend_copied(bytes);
@@ -223,12 +239,15 @@ impl<'a, V> RadixTree<'a, V> {
                 if b == first_byte {
                     return Some(cur);
                 }
+
                 if b > first_byte {
                     return None;
                 }
             }
+
             cur = self.nodes.as_slice().get(cur as usize)?.next_sibling;
         }
+
         None
     }
 
@@ -246,6 +265,7 @@ impl<'a, V> RadixTree<'a, V> {
             {
                 break;
             }
+
             prev = cur;
             cur = self
                 .nodes
@@ -253,9 +273,11 @@ impl<'a, V> RadixTree<'a, V> {
                 .get(cur as usize)
                 .map_or(NONE_NODE, |n| n.next_sibling);
         }
+
         if let Some(c) = self.nodes.as_mut_slice().get_mut(child as usize) {
             c.next_sibling = cur;
         }
+
         if prev == NONE_NODE {
             if let Some(p) = self.nodes.as_mut_slice().get_mut(parent as usize) {
                 p.first_child = child;
@@ -293,11 +315,14 @@ impl<'a, V> RadixTree<'a, V> {
                     if let Some(c) = self.nodes.as_mut_slice().get_mut(cur as usize) {
                         c.next_sibling = new_child;
                     }
+
                     break;
                 }
+
                 cur = nxt;
             }
         }
+
         if let Some(nc) = self.nodes.as_mut_slice().get_mut(new_child as usize) {
             nc.next_sibling = old_next;
         }
@@ -330,8 +355,10 @@ impl<'a, V> RadixTree<'a, V> {
                     if let Some(c) = self.nodes.as_mut_slice().get_mut(cur as usize) {
                         c.next_sibling = child_next;
                     }
+
                     break;
                 }
+
                 cur = nxt;
             }
         }
@@ -356,8 +383,10 @@ impl<'a, V> RadixTree<'a, V> {
                     if prev.is_none() {
                         self.len += 1;
                     }
+
                     return Ok(prev);
                 }
+
                 return Err(FullError(value));
             };
 
@@ -366,15 +395,18 @@ impl<'a, V> RadixTree<'a, V> {
                 if !self.has_free_nodes(1) || rem.len() > self.labels.remaining() {
                     return Err(FullError(value));
                 }
+
                 let Some((off, len)) = self.append_label(rem) else {
                     return Err(FullError(value));
                 };
+
                 let Some(leaf) = self.alloc_node(off, len, Some(value)) else {
                     invariant!(false);
                     loop {
                         core::hint::spin_loop();
                     }
                 };
+
                 self.link_child_sorted(cur, leaf, first_b);
                 self.len += 1;
                 return Ok(None);
@@ -384,8 +416,10 @@ impl<'a, V> RadixTree<'a, V> {
                 let Some(cn) = self.nodes.as_slice().get(child as usize) else {
                     return Err(FullError(value));
                 };
+
                 (cn.edge_off, cn.edge_len as usize)
             };
+
             let lcp = common_prefix_len(rem, self.edge_bytes(child));
             invariant!(lcp >= 1);
 
@@ -412,6 +446,7 @@ impl<'a, V> RadixTree<'a, V> {
                         core::hint::spin_loop();
                     }
                 };
+
                 self.replace_child_link(cur, child, split_node);
 
                 if let Some(cn) = self.nodes.as_mut_slice().get_mut(child as usize) {
@@ -419,6 +454,7 @@ impl<'a, V> RadixTree<'a, V> {
                     cn.edge_len = (edge_len - lcp) as u32;
                     cn.next_sibling = NONE_NODE;
                 }
+
                 let child_first = self.edge_first_byte(child).unwrap_or(0);
                 self.link_child_sorted(split_node, child, child_first);
             } else {
@@ -428,6 +464,7 @@ impl<'a, V> RadixTree<'a, V> {
                         core::hint::spin_loop();
                     }
                 };
+
                 self.replace_child_link(cur, child, split_node);
 
                 if let Some(cn) = self.nodes.as_mut_slice().get_mut(child as usize) {
@@ -435,6 +472,7 @@ impl<'a, V> RadixTree<'a, V> {
                     cn.edge_len = (edge_len - lcp) as u32;
                     cn.next_sibling = NONE_NODE;
                 }
+
                 let child_first = self.edge_first_byte(child).unwrap_or(0);
                 self.link_child_sorted(split_node, child, child_first);
 
@@ -445,14 +483,17 @@ impl<'a, V> RadixTree<'a, V> {
                         core::hint::spin_loop();
                     }
                 };
+
                 let Some(leaf) = self.alloc_node(off, len, Some(value)) else {
                     invariant!(false);
                     loop {
                         core::hint::spin_loop();
                     }
                 };
+
                 self.link_child_sorted(split_node, leaf, suf_first);
             }
+
             self.len += 1;
             return Ok(None);
         }
@@ -481,6 +522,7 @@ impl<'a, V> RadixTree<'a, V> {
         if self.root == NONE_NODE {
             return None;
         }
+
         let mut cur = self.root;
         let mut rem = key;
         while let Some(&first_b) = rem.first() {
@@ -489,9 +531,11 @@ impl<'a, V> RadixTree<'a, V> {
             if !rem.starts_with(edge) {
                 return None;
             }
+
             rem = rem.get(edge.len()..)?;
             cur = child;
         }
+
         Some(cur)
     }
 
@@ -501,6 +545,7 @@ impl<'a, V> RadixTree<'a, V> {
         if self.root == NONE_NODE {
             return None;
         }
+
         let mut cur = self.root;
         let mut matched = 0usize;
         let mut best: Option<(usize, u32)> = if self
@@ -519,13 +564,16 @@ impl<'a, V> RadixTree<'a, V> {
             let Some(child) = self.find_child(cur, first_b) else {
                 break;
             };
+
             let edge = self.edge_bytes(child);
             if !rem.starts_with(edge) {
                 break;
             }
+
             matched += edge.len();
             rem = rem.get(edge.len()..).unwrap_or(&[]);
             cur = child;
+
             if self
                 .nodes
                 .as_slice()
@@ -535,6 +583,7 @@ impl<'a, V> RadixTree<'a, V> {
                 best = Some((matched, cur));
             }
         }
+
         let (len, idx) = best?;
         let val = self.nodes.as_slice().get(idx as usize)?.value.as_ref()?;
         Some((len, val))
@@ -545,6 +594,7 @@ impl<'a, V> RadixTree<'a, V> {
         if self.root == NONE_NODE {
             return None;
         }
+
         // Track ancestor chain for dead-leaf pruning (supports deep keys; falls back gracefully).
         let mut path = [NONE_NODE; 64];
         let mut depth = 0usize;
@@ -555,12 +605,14 @@ impl<'a, V> RadixTree<'a, V> {
             if let Some(slot) = path.get_mut(depth) {
                 *slot = cur;
             }
+
             depth += 1;
             let child = self.find_child(cur, first_b)?;
             let edge = self.edge_bytes(child);
             if !rem.starts_with(edge) {
                 return None;
             }
+
             rem = rem.get(edge.len()..)?;
             cur = child;
         }
@@ -587,10 +639,12 @@ impl<'a, V> RadixTree<'a, V> {
             if !is_dead {
                 break;
             }
+
             self.unlink_child(parent, node);
             self.free_node(node);
             node = parent;
         }
+
         Some(removed)
     }
 
@@ -602,6 +656,7 @@ impl<'a, V> RadixTree<'a, V> {
         if self.root == NONE_NODE {
             return;
         }
+
         key_buf.clear();
         self.visit_subtree(self.root, key_buf, &mut visit);
     }
@@ -618,27 +673,34 @@ impl<'a, V> RadixTree<'a, V> {
         if self.root == NONE_NODE {
             return;
         }
+
         key_buf.clear();
         let mut cur = self.root;
         let mut rem = prefix;
+
         while let Some(&first_b) = rem.first() {
             let Some(child) = self.find_child(cur, first_b) else {
                 return;
             };
+
             let edge = self.edge_bytes(child);
             let lcp = common_prefix_len(rem, edge);
             if lcp < rem.len() && lcp < edge.len() {
                 return;
             }
+
             if key_buf.try_extend_copied(edge).is_err() {
                 return;
             }
+
             cur = child;
             if lcp == rem.len() {
                 break;
             }
+
             rem = rem.get(edge.len()..).unwrap_or(&[]);
         }
+
         self.visit_subtree(cur, key_buf, &mut visit);
     }
 
@@ -654,6 +716,7 @@ impl<'a, V> RadixTree<'a, V> {
             if let Some(v) = n.value.as_ref() {
                 visit(key_buf.as_slice(), v);
             }
+
             if n.first_child != NONE_NODE
                 && let Some(slot) = stack.get_mut(0)
             {
@@ -673,8 +736,10 @@ impl<'a, V> RadixTree<'a, V> {
                     let prev_len = stack.get(sp).map_or(0, |s| s.2);
                     key_buf.truncate(prev_len);
                 }
+
                 continue;
             }
+
             let next_sib = self
                 .nodes
                 .as_slice()
@@ -690,19 +755,23 @@ impl<'a, V> RadixTree<'a, V> {
                 key_buf.truncate(saved_len);
                 continue;
             }
+
             if let Some(cn) = self.nodes.as_slice().get(child as usize) {
                 if let Some(v) = cn.value.as_ref() {
                     visit(key_buf.as_slice(), v);
                 }
+
                 if cn.first_child != NONE_NODE && sp < stack.len() {
                     if let Some(slot) = stack.get_mut(sp) {
                         *slot = (child, cn.first_child, saved_len);
                     }
+
                     sp += 1;
                     let _ = parent;
                     continue;
                 }
             }
+
             key_buf.truncate(saved_len);
         }
     }

@@ -19,17 +19,22 @@ use crate::sha3::{Shake128, Shake128x4, Shake256, Shake256x4};
 use crate::subtle::{Choice, ConstantTimeEq, ct_eq, ct_ge_u32, ct_gt_u32, ct_le_u32};
 
 const Q: i32 = 8_380_417;
+
 /// `Q^-1 mod 2^32 = 58_728_449` (for signed Montgomery reduction).
 const QINV: i32 = 58_728_449;
+
 /// `2^64 mod Q = 2_365_951` (converts Montgomery-reduced product back to standard domain).
 const R2_MOD_Q: i32 = 2_365_951;
+
 /// `(256^-1 * 2^32) mod Q = 16_382`.
 const INV_N_MONT: i32 = 16_382;
+
 const N: usize = 256;
 const D_BITS: u32 = 13;
 
 /// `(1753^BitRev8(k) * 2^32) mod 8380417` for `k in 0..256` (FIPS 204 §8.5, Montgomery-scaled).
 const ZETAS_MONT: [i32; 256] = build_zetas_mont();
+
 /// `((Q - 1753^BitRev8(k)) * 2^32) mod 8380417` for `k in 0..256` (inverse NTT twiddles).
 const NEG_ZETAS_MONT: [i32; 256] = build_neg_zetas_mont();
 
@@ -41,9 +46,11 @@ const fn bitrev8(mut x: usize) -> u32 {
         {
             r = (r << 1) | ((x & 1) as u32);
         }
+
         x >>= 1;
         i += 1;
     }
+
     r
 }
 
@@ -54,9 +61,11 @@ const fn pow_mod_q(mut base: i64, mut exp: u32) -> i32 {
         if (exp & 1) != 0 {
             acc = (acc * base) % q;
         }
+
         base = (base * base) % q;
         exp >>= 1;
     }
+
     #[allow(clippy::cast_possible_truncation)]
     {
         acc as i32
@@ -68,11 +77,13 @@ const fn build_zetas_mont() -> [i32; 256] {
     let mut out = [0i32; 256];
     let q = Q as i64;
     let mut k = 0usize;
+
     while k < 256 {
         let z = pow_mod_q(1753, bitrev8(k)) as i64;
         out[k] = ((z << 32) % q) as i32;
         k += 1;
     }
+
     out
 }
 
@@ -81,11 +92,13 @@ const fn build_neg_zetas_mont() -> [i32; 256] {
     let mut out = [0i32; 256];
     let q = Q as i64;
     let mut k = 0usize;
+
     while k < 256 {
         let z = (Q - pow_mod_q(1753, bitrev8(k))) as i64;
         out[k] = ((z << 32) % q) as i32;
         k += 1;
     }
+
     out
 }
 
@@ -110,6 +123,7 @@ impl fmt::Display for MlDsaError {
             Self::VerificationFailed => "ML-DSA signature verification failed",
             Self::Alloc(_) => "ML-DSA scratch allocation failed",
         };
+
         f.write_str(msg)
     }
 }
@@ -214,6 +228,7 @@ const fn inf_norm(p: &Poly) -> i32 {
         max_v = (v & gt) | (max_v & !gt);
         i += 1;
     }
+
     max_v
 }
 
@@ -227,6 +242,7 @@ impl Poly {
             out.0[i] = mod_add(self.0[i], rhs.0[i]);
             i += 1;
         }
+
         out
     }
 
@@ -249,6 +265,7 @@ impl Poly {
             out.0[i] = mod_sub(self.0[i], rhs.0[i]);
             i += 1;
         }
+
         out
     }
 
@@ -262,6 +279,7 @@ impl Poly {
         if crate::pq_simd::try_mldsa_ntt_with_features(&mut self.0, &ZETAS_MONT, features) {
             return;
         }
+
         let mut m = 0usize;
         let mut len = 128usize;
         while len >= 1 {
@@ -275,10 +293,13 @@ impl Poly {
                     self.0[j + len] = a.wrapping_sub(t);
                     self.0[j] = a.wrapping_add(t);
                 }
+
                 start += 2 * len;
             }
+
             len >>= 1;
         }
+
         for c in &mut self.0 {
             *c = mod_pos(*c);
         }
@@ -294,6 +315,7 @@ impl Poly {
         if crate::pq_simd::try_mldsa_inv_ntt_with_features(&mut self.0, &NEG_ZETAS_MONT, features) {
             return;
         }
+
         let mut m = 256usize;
         let mut len = 1usize;
         while len < 256 {
@@ -308,15 +330,19 @@ impl Poly {
                     self.0[j + len] =
                         montgomery_reduce(neg_z.wrapping_mul(i64::from(t.wrapping_sub(b))));
                 }
+
                 start += 2 * len;
             }
+
             if len == 16 {
                 for c in &mut self.0 {
                     *c = reduce32(*c);
                 }
             }
+
             len <<= 1;
         }
+
         // Multiply by `256^-1 mod Q` via Montgomery reduction (`INV_N_MONT = 256^-1 * 2^32 mod Q`).
         let f = i64::from(INV_N_MONT);
         for c in &mut self.0 {
@@ -335,9 +361,11 @@ impl Poly {
         if crate::pq_simd::try_mldsa_mul_ntt_with_features(&self.0, &rhs.0, &mut out.0, features) {
             return out;
         }
+
         for ((d, &a), &b) in out.0.iter_mut().zip(self.0.iter()).zip(rhs.0.iter()) {
             *d = mod_mul(a, b);
         }
+
         out
     }
 
@@ -359,6 +387,7 @@ impl Poly {
         if crate::pq_simd::try_mldsa_row_dot_with_features(a_row, b_vec, &mut out.0, features) {
             return out;
         }
+
         let cols = a_row.len().min(b_vec.len());
         for coeff in 0..N {
             let mut sum = 0i64;
@@ -367,12 +396,14 @@ impl Poly {
                     i64::from(a_row[j].0[coeff]).wrapping_mul(i64::from(b_vec[j].0[coeff])),
                 );
             }
+
             let t = montgomery_reduce(sum);
             let r = montgomery_reduce(i64::from(t).wrapping_mul(i64::from(R2_MOD_Q)));
             let pos = caddq(r);
             let diff = pos.wrapping_sub(Q);
             out.0[coeff] = diff.wrapping_add(Q & (diff >> 31));
         }
+
         out
     }
 }
@@ -400,6 +431,7 @@ const fn decompose(r: i32, gamma2: i32) -> (i32, i32) {
         r1 = r1.wrapping_mul(11_275).wrapping_add(1 << 23) >> 24;
         r1 ^= (43i32.wrapping_sub(r1) >> 31) & r1;
     }
+
     let mut r0 = r.wrapping_sub(r1.wrapping_mul(2 * gamma2));
     r0 = r0.wrapping_sub((((Q - 1) / 2).wrapping_sub(r0) >> 31) & Q);
     (r1, r0)
@@ -431,6 +463,7 @@ const fn use_hint(h: bool, r: i32, gamma2: i32) -> i32 {
     if !h {
         return r1;
     }
+
     if r0 > 0 {
         if r1 == m - 1 { 0 } else { r1 + 1 }
     } else if r1 == 0 {
@@ -455,6 +488,7 @@ fn rej_ntt_poly(rho: &[u8; 32], col: u8, row: u8) -> Poly {
     let mut poly = Poly::default();
     let mut buf = [0u8; 168];
     let mut j = 0usize;
+
     while j < N {
         reader.squeeze(&mut buf);
         let mut pos = 0usize;
@@ -464,12 +498,14 @@ fn rej_ntt_poly(rho: &[u8; 32], col: u8, row: u8) -> Poly {
             let b2 = i32::from(buf[pos + 2] & 0x7F);
             pos += 3;
             let cand = b0 | (b1 << 8) | (b2 << 16);
+
             if cand < Q {
                 poly.0[j] = cand;
                 j += 1;
             }
         }
     }
+
     poly
 }
 
@@ -480,6 +516,7 @@ fn rej_ntt_poly_x4(rho: &[u8; 32], coords: [(u8, u8); 4]) -> [Poly; 4] {
     let mut in1 = [0u8; 34];
     let mut in2 = [0u8; 34];
     let mut in3 = [0u8; 34];
+
     for (dst, (col, row)) in [
         (&mut in0, coords[0]),
         (&mut in1, coords[1]),
@@ -490,10 +527,12 @@ fn rej_ntt_poly_x4(rho: &[u8; 32], coords: [(u8, u8); 4]) -> [Poly; 4] {
         dst[32] = col;
         dst[33] = row;
     }
+
     let mut xof = Shake128x4::absorb_short([&in0, &in1, &in2, &in3]);
     let mut polys = [Poly::default(); 4];
     let mut filled = [0usize; 4];
     let mut bufs = [[0u8; 168]; 4];
+
     while filled[0] < N || filled[1] < N || filled[2] < N || filled[3] < N {
         xof.squeeze_block(&mut bufs);
         for lane in 0..4 {
@@ -501,6 +540,7 @@ fn rej_ntt_poly_x4(rho: &[u8; 32], coords: [(u8, u8); 4]) -> [Poly; 4] {
             if j >= N {
                 continue;
             }
+
             let buf = &bufs[lane];
             let mut pos = 0usize;
             while pos + 3 <= buf.len() && j < N {
@@ -509,14 +549,17 @@ fn rej_ntt_poly_x4(rho: &[u8; 32], coords: [(u8, u8); 4]) -> [Poly; 4] {
                 let b2 = i32::from(buf[pos + 2] & 0x7F);
                 pos += 3;
                 let cand = b0 | (b1 << 8) | (b2 << 16);
+
                 if cand < Q {
                     polys[lane].0[j] = cand;
                     j += 1;
                 }
             }
+
             filled[lane] = j;
         }
     }
+
     polys
 }
 
@@ -527,6 +570,7 @@ fn rej_bounded_poly_x4(rho_prime: &[u8; 64], nonces: [u16; 4], eta: i32) -> [Pol
     let mut in1 = [0u8; 66];
     let mut in2 = [0u8; 66];
     let mut in3 = [0u8; 66];
+
     for (dst, nonce) in [
         (&mut in0, nonces[0]),
         (&mut in1, nonces[1]),
@@ -536,10 +580,12 @@ fn rej_bounded_poly_x4(rho_prime: &[u8; 64], nonces: [u16; 4], eta: i32) -> [Pol
         dst[..64].copy_from_slice(rho_prime);
         dst[64..66].copy_from_slice(&nonce.to_le_bytes());
     }
+
     let mut xof = Shake256x4::absorb_short([&in0, &in1, &in2, &in3]);
     let mut polys = [Poly::default(); 4];
     let mut filled = [0usize; 4];
     let mut bufs = [[0u8; 136]; 4];
+
     while filled[0] < N || filled[1] < N || filled[2] < N || filled[3] < N {
         xof.squeeze_block(&mut bufs);
         for lane in 0..4 {
@@ -547,10 +593,12 @@ fn rej_bounded_poly_x4(rho_prime: &[u8; 64], nonces: [u16; 4], eta: i32) -> [Pol
             if j >= N {
                 continue;
             }
+
             for &byte in &bufs[lane] {
                 if j >= N {
                     break;
                 }
+
                 let z0 = i32::from(byte & 0x0F);
                 let z1 = i32::from(byte >> 4);
                 if eta == 2 {
@@ -559,6 +607,7 @@ fn rej_bounded_poly_x4(rho_prime: &[u8; 64], nonces: [u16; 4], eta: i32) -> [Pol
                         polys[lane].0[j] = mod_pos(2 - rem0);
                         j += 1;
                     }
+
                     if z1 < 15 && j < N {
                         let rem1 = z1 - ((z1 * 13) >> 6) * 5;
                         polys[lane].0[j] = mod_pos(2 - rem1);
@@ -569,15 +618,18 @@ fn rej_bounded_poly_x4(rho_prime: &[u8; 64], nonces: [u16; 4], eta: i32) -> [Pol
                         polys[lane].0[j] = mod_pos(4 - z0);
                         j += 1;
                     }
+
                     if z1 < 9 && j < N {
                         polys[lane].0[j] = mod_pos(4 - z1);
                         j += 1;
                     }
                 }
             }
+
             filled[lane] = j;
         }
     }
+
     bufs.zeroize();
     in0.zeroize();
     in1.zeroize();
@@ -593,6 +645,7 @@ fn expand_mask_poly_x4(rho_pp: &[u8; 64], nonces: [u16; 4], gamma1: i32) -> [Pol
     let mut in1 = [0u8; 66];
     let mut in2 = [0u8; 66];
     let mut in3 = [0u8; 66];
+
     for (dst, nonce) in [
         (&mut in0, nonces[0]),
         (&mut in1, nonces[1]),
@@ -602,9 +655,11 @@ fn expand_mask_poly_x4(rho_pp: &[u8; 64], nonces: [u16; 4], gamma1: i32) -> [Pol
         dst[..64].copy_from_slice(rho_pp);
         dst[64..66].copy_from_slice(&nonce.to_le_bytes());
     }
+
     let mut xof = Shake256x4::absorb_short([&in0, &in1, &in2, &in3]);
     let mut out = [Poly::default(); 4];
     let mut blk = [[0u8; 136]; 4];
+
     if gamma1 == (1 << 17) {
         let mut raw = [[0u8; 576]; 4];
         for b in 0..4 {
@@ -613,11 +668,13 @@ fn expand_mask_poly_x4(rho_pp: &[u8; 64], nonces: [u16; 4], gamma1: i32) -> [Pol
                 raw[lane][b * 136..(b + 1) * 136].copy_from_slice(&blk[lane]);
             }
         }
+
         xof.squeeze_block(&mut blk);
         for lane in 0..4 {
             raw[lane][544..576].copy_from_slice(&blk[lane][..32]);
             out[lane] = unpack_z_18(&raw[lane], gamma1);
         }
+
         raw.zeroize();
     } else {
         let mut raw = [[0u8; 640]; 4];
@@ -627,13 +684,16 @@ fn expand_mask_poly_x4(rho_pp: &[u8; 64], nonces: [u16; 4], gamma1: i32) -> [Pol
                 raw[lane][b * 136..(b + 1) * 136].copy_from_slice(&blk[lane]);
             }
         }
+
         xof.squeeze_block(&mut blk);
         for lane in 0..4 {
             raw[lane][544..640].copy_from_slice(&blk[lane][..96]);
             out[lane] = unpack_z_20(&raw[lane], gamma1);
         }
+
         raw.zeroize();
     }
+
     blk.zeroize();
     in0.zeroize();
     in1.zeroize();
@@ -653,12 +713,14 @@ fn rej_bounded_poly(rho_prime: &[u8; 64], nonce: u16, eta: i32) -> Poly {
     let mut poly = Poly::default();
     let mut buf = [0u8; 136];
     let mut j = 0usize;
+
     while j < N {
         reader.squeeze(&mut buf);
         for &byte in &buf {
             if j >= N {
                 break;
             }
+
             let z0 = i32::from(byte & 0x0F);
             let z1 = i32::from(byte >> 4);
             if eta == 2 {
@@ -667,6 +729,7 @@ fn rej_bounded_poly(rho_prime: &[u8; 64], nonce: u16, eta: i32) -> Poly {
                     poly.0[j] = mod_pos(2 - rem0);
                     j += 1;
                 }
+
                 if z1 < 15 && j < N {
                     let rem1 = z1 - ((z1 * 13) >> 6) * 5;
                     poly.0[j] = mod_pos(2 - rem1);
@@ -678,6 +741,7 @@ fn rej_bounded_poly(rho_prime: &[u8; 64], nonce: u16, eta: i32) -> Poly {
                     poly.0[j] = mod_pos(4 - z0);
                     j += 1;
                 }
+
                 if z1 < 9 && j < N {
                     poly.0[j] = mod_pos(4 - z1);
                     j += 1;
@@ -685,6 +749,7 @@ fn rej_bounded_poly(rho_prime: &[u8; 64], nonce: u16, eta: i32) -> Poly {
             }
         }
     }
+
     buf.zeroize();
     reader.zeroize();
     poly
@@ -705,22 +770,26 @@ fn sample_in_ball(c_tilde: &[u8], tau: usize) -> Poly {
     let mut poly = Poly::default();
     let mut buf = [0u8; 136];
     let mut pos = buf.len();
+
     for i in (N - tau)..N {
         let j = loop {
             if pos == buf.len() {
                 reader.squeeze(&mut buf);
                 pos = 0;
             }
+
             let cand = usize::from(buf[pos]);
             pos += 1;
             if cand <= i {
                 break cand;
             }
         };
+
         poly.0[i] = poly.0[j];
         poly.0[j] = if (signs & 1) == 0 { 1 } else { Q - 1 };
         signs >>= 1;
     }
+
     poly
 }
 
@@ -789,6 +858,7 @@ fn unpack_t1(bytes: &[u8]) -> Poly {
         p.0[4 * i + 2] = ((b2 >> 4) | (b3 << 4)) & 0x3FF;
         p.0[4 * i + 3] = ((b3 >> 6) | (b4 << 2)) & 0x3FF;
     }
+
     p
 }
 
@@ -804,6 +874,7 @@ fn pack_t0(p: &Poly, out: &mut [u8]) {
         for j in 0..8 {
             t[j] = (1i32 << (D_BITS - 1)).wrapping_sub(p.0[8 * i + j]) as u32;
         }
+
         let o = 13 * i;
         out[o] = t[0] as u8;
         out[o + 1] = ((t[0] >> 8) | (t[1] << 5)) as u8;
@@ -832,6 +903,7 @@ fn unpack_t0(bytes: &[u8]) -> Poly {
         for j in 0..13 {
             b[j] = i32::from(bytes[o + j]);
         }
+
         let t = [
             (b[0] | (b[1] << 8)) & 0x1FFF,
             ((b[1] >> 5) | (b[2] << 3) | (b[3] << 11)) & 0x1FFF,
@@ -842,10 +914,12 @@ fn unpack_t0(bytes: &[u8]) -> Poly {
             ((b[9] >> 6) | (b[10] << 2) | (b[11] << 10)) & 0x1FFF,
             ((b[11] >> 3) | (b[12] << 5)) & 0x1FFF,
         ];
+
         for j in 0..8 {
             p.0[8 * i + j] = mod_pos(half.wrapping_sub(t[j]));
         }
     }
+
     p
 }
 
@@ -862,6 +936,7 @@ fn pack_eta(p: &Poly, eta: i32, out: &mut [u8]) {
             for j in 0..8 {
                 t[j] = eta.wrapping_sub(center(p.0[8 * i + j])) as u8;
             }
+
             let o = 3 * i;
             out[o] = t[0] | (t[1] << 3) | (t[2] << 6);
             out[o + 1] = (t[2] >> 2) | (t[3] << 1) | (t[4] << 4) | (t[5] << 7);
@@ -888,6 +963,7 @@ fn unpack_eta_ct(bytes: &[u8], eta: i32) -> (Poly, Choice) {
             let b0 = i32::from(bytes[o]);
             let b1 = i32::from(bytes[o + 1]);
             let b2 = i32::from(bytes[o + 2]);
+
             let t = [
                 b0 & 7,
                 (b0 >> 3) & 7,
@@ -898,6 +974,7 @@ fn unpack_eta_ct(bytes: &[u8], eta: i32) -> (Poly, Choice) {
                 (b2 >> 2) & 7,
                 (b2 >> 5) & 7,
             ];
+
             for j in 0..8 {
                 ok &= ct_le_u32(t[j] as u32, 4);
                 p.0[8 * i + j] = mod_pos(eta.wrapping_sub(t[j]));
@@ -914,6 +991,7 @@ fn unpack_eta_ct(bytes: &[u8], eta: i32) -> (Poly, Choice) {
             p.0[2 * i + 1] = mod_pos(eta.wrapping_sub(t1));
         }
     }
+
     (p, ok)
 }
 
@@ -930,6 +1008,7 @@ fn pack_z(p: &Poly, gamma1: i32, out: &mut [u8]) {
             for j in 0..4 {
                 t[j] = gamma1.wrapping_sub(center(p.0[4 * i + j])) as u32;
             }
+
             let o = 9 * i;
             out[o] = t[0] as u8;
             out[o + 1] = (t[0] >> 8) as u8;
@@ -971,6 +1050,7 @@ fn unpack_z_18(bytes: &[u8], gamma1: i32) -> Poly {
             i32::from(bytes[o + 7]),
             i32::from(bytes[o + 8]),
         ];
+
         let t0 = (b[0] | (b[1] << 8) | (b[2] << 16)) & 0x3_FFFF;
         let t1 = ((b[2] >> 2) | (b[3] << 6) | (b[4] << 14)) & 0x3_FFFF;
         let t2 = ((b[4] >> 4) | (b[5] << 4) | (b[6] << 12)) & 0x3_FFFF;
@@ -980,6 +1060,7 @@ fn unpack_z_18(bytes: &[u8], gamma1: i32) -> Poly {
         p.0[4 * i + 2] = mod_pos(gamma1.wrapping_sub(t2));
         p.0[4 * i + 3] = mod_pos(gamma1.wrapping_sub(t3));
     }
+
     p
 }
 
@@ -998,6 +1079,7 @@ fn unpack_z_20(bytes: &[u8], gamma1: i32) -> Poly {
         p.0[2 * i] = mod_pos(gamma1.wrapping_sub(t0));
         p.0[2 * i + 1] = mod_pos(gamma1.wrapping_sub(t1));
     }
+
     p
 }
 
@@ -1052,6 +1134,7 @@ fn pack_hints<const K: usize>(hints: &[[u8; N]; K], omega: usize, out: &mut [u8]
                 idx += 1;
             }
         }
+
         out[omega + i] = idx as u8;
     }
 }
@@ -1062,6 +1145,7 @@ fn unpack_hints<const K: usize>(bytes: &[u8], omega: usize) -> Option<[[bool; N]
     if bytes.len() != omega + K {
         return None;
     }
+
     let mut hints = [[false; N]; K];
     let mut idx = 0usize;
     for i in 0..K {
@@ -1069,20 +1153,24 @@ fn unpack_hints<const K: usize>(bytes: &[u8], omega: usize) -> Option<[[bool; N]
         if limit < idx || limit > omega {
             return None;
         }
+
         let first = idx;
         while idx < limit {
             if idx > first && bytes[idx] <= bytes[idx - 1] {
                 return None;
             }
+
             hints[i][usize::from(bytes[idx])] = true;
             idx += 1;
         }
     }
+
     for &b in &bytes[idx..omega] {
         if b != 0 {
             return None;
         }
     }
+
     Some(hints)
 }
 
@@ -1139,6 +1227,7 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
     let total_s = L + K;
     let mut s_all = [Poly::default(); 15]; // max L + K = 7 + 8 = 15 (ML-DSA-87)
     let mut s_idx = 0usize;
+
     while s_idx + 4 <= total_s {
         let mut batch = rej_bounded_poly_x4(
             &rho_prime,
@@ -1150,19 +1239,23 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
             ],
             cfg.eta,
         );
+
         s_all[s_idx..s_idx + 4].copy_from_slice(&batch);
         batch.zeroize();
         s_idx += 4;
     }
+
     while s_idx < total_s {
         s_all[s_idx] = rej_bounded_poly(&rho_prime, s_idx as u16, cfg.eta);
         s_idx += 1;
     }
+
     for j in 0..L {
         s1[j] = s_all[j];
         s1_hat[j] = s1[j];
         s1_hat[j].ntt();
     }
+
     s2[..K].copy_from_slice(&s_all[L..L + K]);
     s_all.zeroize();
     rho_prime.zeroize();
@@ -1171,6 +1264,7 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
     let mut t1 = [Poly::default(); K];
     let mut t0 = [Poly::default(); K];
     let mut a_row = [Poly::default(); L];
+
     for i in 0..K {
         let mut j = 0usize;
         while j + 4 <= L {
@@ -1183,21 +1277,26 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
                     ((j + 3) as u8, i as u8),
                 ],
             );
+
             a_row[j..j + 4].copy_from_slice(&batch);
             j += 4;
         }
+
         while j < L {
             a_row[j] = rej_ntt_poly(&rho, j as u8, i as u8);
             j += 1;
         }
+
         let mut ti = Poly::mul_ntt_row_dot(&a_row, &s1_hat);
         ti.inv_ntt();
         ti.add_assign(&s2[i]);
+
         for c_idx in 0..N {
             let (hi, lo) = power2round(ti.0[c_idx]);
             t1[i].0[c_idx] = hi;
             t0[i].0[c_idx] = lo;
         }
+
         ti.zeroize();
     }
 
@@ -1218,14 +1317,17 @@ fn mldsa_keygen_internal<const K: usize, const L: usize>(
     sk_out[32..64].copy_from_slice(&k_seed);
     sk_out[64..128].copy_from_slice(&tr);
     let mut pos = 128usize;
+
     for s1_j in &s1 {
         pack_eta(s1_j, cfg.eta, &mut sk_out[pos..pos + cfg.eta_poly_bytes]);
         pos += cfg.eta_poly_bytes;
     }
+
     for s2_i in &s2 {
         pack_eta(s2_i, cfg.eta, &mut sk_out[pos..pos + cfg.eta_poly_bytes]);
         pos += cfg.eta_poly_bytes;
     }
+
     for t0_i in &t0 {
         pack_t0(t0_i, &mut sk_out[pos..pos + 416]);
         pos += 416;
@@ -1255,6 +1357,7 @@ fn mldsa_validate_sk_derive_pk<const K: usize, const L: usize>(
     let mut pos = 128usize;
     let mut s1_hat = [Poly::default(); L];
     let mut valid = Choice::TRUE;
+
     for slot in &mut s1_hat {
         let (p, ok) = unpack_eta_ct(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta);
         valid &= ok;
@@ -1262,6 +1365,7 @@ fn mldsa_validate_sk_derive_pk<const K: usize, const L: usize>(
         slot.ntt();
         pos += cfg.eta_poly_bytes;
     }
+
     let mut s2 = [Poly::default(); K];
     for slot in &mut s2 {
         let (p, ok) = unpack_eta_ct(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta);
@@ -1269,6 +1373,7 @@ fn mldsa_validate_sk_derive_pk<const K: usize, const L: usize>(
         *slot = p;
         pos += cfg.eta_poly_bytes;
     }
+
     let mut unpacked_t0 = [Poly::default(); K];
     for slot in &mut unpacked_t0 {
         *slot = unpack_t0(&sk[pos..pos + 416]);
@@ -1289,22 +1394,27 @@ fn mldsa_validate_sk_derive_pk<const K: usize, const L: usize>(
                     ((j + 3) as u8, i as u8),
                 ],
             );
+
             a_row[j..j + 4].copy_from_slice(&batch);
             j += 4;
         }
+
         while j < L {
             a_row[j] = rej_ntt_poly(&rho, j as u8, i as u8);
             j += 1;
         }
+
         let mut ti = Poly::mul_ntt_row_dot(&a_row, &s1_hat);
         ti.inv_ntt();
         ti.add_assign(&s2[i]);
         let mut t1_i = Poly::default();
+
         for c_idx in 0..N {
             let (hi, lo) = power2round(ti.0[c_idx]);
             t1_i.0[c_idx] = hi;
             valid &= mod_pos(lo).ct_eq(&unpacked_t0[i].0[c_idx]);
         }
+
         ti.zeroize();
         pack_t1(&t1_i, &mut pk_out[32 + i * 320..32 + (i + 1) * 320]);
     }
@@ -1362,6 +1472,7 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
     if ctx.len() > 255 {
         return Err(MlDsaError::ContextTooLong);
     }
+
     carbyne_sys::invariant!(secret_ws.len() >= 4 * L + 4 * K);
     let ws_guard = PolySliceZeroizer(secret_ws);
 
@@ -1392,6 +1503,7 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
         slot.ntt();
         pos += cfg.eta_poly_bytes;
     }
+
     for slot in s2_hat.iter_mut() {
         let (p, ok) = unpack_eta_ct(&sk[pos..pos + cfg.eta_poly_bytes], cfg.eta);
         eta_ok &= ok;
@@ -1399,10 +1511,12 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
         slot.ntt();
         pos += cfg.eta_poly_bytes;
     }
+
     if !eta_ok.to_bool() {
         k_seed.zeroize();
         return Err(MlDsaError::InvalidSecretKey);
     }
+
     for slot in t0_hat.iter_mut() {
         *slot = unpack_t0(&sk[pos..pos + 416]);
         slot.ntt();
@@ -1441,10 +1555,12 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
                 let flat = idx + lane;
                 *c_slot = ((flat % L) as u8, (flat / L) as u8);
             }
+
             let batch = rej_ntt_poly_x4(&rho, coords);
             a_buf[idx..idx + 4].copy_from_slice(&batch);
             idx += 4;
         }
+
         while idx < total {
             a_buf[idx] = rej_ntt_poly(&rho, (idx % L) as u8, (idx / L) as u8);
             idx += 1;
@@ -1472,18 +1588,22 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
                 ],
                 cfg.gamma1,
             );
+
             y[j..j + 4].copy_from_slice(&batch);
             batch.zeroize();
             j += 4;
         }
+
         while j < L {
             y[j] = expand_mask_poly(&rho_pp, kappa.wrapping_add(j as u16), cfg.gamma1);
             j += 1;
         }
+
         for col in 0..L {
             y_hat[col] = y[col];
             y_hat[col].ntt();
         }
+
         kappa = kappa.wrapping_add(L as u16);
 
         // `w = NTT^-1(A_hat * y_hat)` and hash `w1` into `c_tilde`.
@@ -1507,24 +1627,30 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
                             ((col + 3) as u8, i as u8),
                         ],
                     );
+
                     a_row[col..col + 4].copy_from_slice(&batch);
                     col += 4;
                 }
+
                 while col < L {
                     a_row[col] = rej_ntt_poly(&rho, col as u8, i as u8);
                     col += 1;
                 }
+
                 w[i] = Poly::mul_ntt_row_dot(&a_row, y_hat);
             }
+
             w[i].inv_ntt();
             let mut w1_i = Poly::default();
             for coeff_idx in 0..N {
                 w1_i.0[coeff_idx] = high_bits(w[i].0[coeff_idx], cfg.gamma2);
             }
+
             pack_w1(&w1_i, cfg.gamma2, &mut w1_poly_buf[..cfg.w1_poly_bytes]);
             w1_i.zeroize();
             c_xof.update(&w1_poly_buf[..cfg.w1_poly_bytes]);
         }
+
         w1_poly_buf.zeroize();
         c_xof
             .finalize_xof()
@@ -1542,6 +1668,7 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
             cs1_j.zeroize();
             z_reject |= ct_ge_u32(inf_norm(&z[col]) as u32, z_bound);
         }
+
         if z_reject.to_bool() {
             continue;
         }
@@ -1554,13 +1681,16 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
             w_minus_cs2[i] = w[i].sub(&cs2_i);
             cs2_i.zeroize();
             let mut r0_max = 0i32;
+
             for &coeff in &w_minus_cs2[i].0 {
                 let lb = branchless_abs_i32(low_bits(coeff, cfg.gamma2));
                 let gt = r0_max.wrapping_sub(lb) >> 31;
                 r0_max = (lb & gt) | (r0_max & !gt);
             }
+
             r0_reject |= ct_ge_u32(r0_max as u32, r0_bound);
         }
+
         if r0_reject.to_bool() {
             continue;
         }
@@ -1573,15 +1703,18 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
             ct0_i.inv_ntt();
             h_reject |= ct_ge_u32(inf_norm(&ct0_i) as u32, ct0_bound);
             let mut r_plus = w_minus_cs2[i].add(&ct0_i);
+
             for coeff_idx in 0..N {
                 let neg_ct0 = mod_sub(0, ct0_i.0[coeff_idx]);
                 let h_bit = make_hint_ct(neg_ct0, r_plus.0[coeff_idx], cfg.gamma2).unwrap_u8();
                 hints[i][coeff_idx] = h_bit;
                 hint_count = hint_count.wrapping_add(u32::from(h_bit));
             }
+
             ct0_i.zeroize();
             r_plus.zeroize();
         }
+
         h_reject |= ct_gt_u32(hint_count, cfg.omega as u32);
         if h_reject.to_bool() {
             hints.zeroize();
@@ -1595,6 +1728,7 @@ fn mldsa_sign_with_workspace<const K: usize, const L: usize>(
             pack_z(z_j, cfg.gamma1, &mut sig_out[spos..spos + cfg.z_poly_bytes]);
             spos += cfg.z_poly_bytes;
         }
+
         pack_hints::<K>(&hints, cfg.omega, &mut sig_out[spos..]);
         hints.zeroize();
         rho_pp.zeroize();
@@ -1628,6 +1762,7 @@ pub fn __audit_mldsa65_ct_candidate(
     let mut pos = 0usize;
     let mut ok = Choice::TRUE;
     let mut s1_hat = [Poly::default(); L];
+
     for slot in &mut s1_hat {
         let (p, e_ok) = unpack_eta_ct(&sk_secret_tail[pos..pos + cfg.eta_poly_bytes], cfg.eta);
         ok &= e_ok;
@@ -1635,6 +1770,7 @@ pub fn __audit_mldsa65_ct_candidate(
         slot.ntt();
         pos += cfg.eta_poly_bytes;
     }
+
     let mut s2_hat = [Poly::default(); K];
     for slot in &mut s2_hat {
         let (p, e_ok) = unpack_eta_ct(&sk_secret_tail[pos..pos + cfg.eta_poly_bytes], cfg.eta);
@@ -1643,6 +1779,7 @@ pub fn __audit_mldsa65_ct_candidate(
         slot.ntt();
         pos += cfg.eta_poly_bytes;
     }
+
     let mut t0_hat = [Poly::default(); K];
     for slot in &mut t0_hat {
         *slot = unpack_t0(&sk_secret_tail[pos..pos + 416]);
@@ -1654,6 +1791,7 @@ pub fn __audit_mldsa65_ct_candidate(
     for (j, y_slot) in y.iter_mut().enumerate() {
         *y_slot = expand_mask_poly(y_seed, j as u16, cfg.gamma1);
     }
+
     let w = [Poly::default(); K];
     let mut c_hat = sample_in_ball(c_tilde, cfg.tau);
     c_hat.ntt();
@@ -1667,6 +1805,7 @@ pub fn __audit_mldsa65_ct_candidate(
         reject |= ct_ge_u32(inf_norm(&z_j) as u32, (cfg.gamma1 - cfg.beta) as u32);
         pack_z(&z_j, cfg.gamma1, &mut z_packed_out[j * 640..(j + 1) * 640]);
     }
+
     let mut hint_count = 0u32;
     for i in 0..K {
         let mut cs2_i = c_hat.mul_ntt(&s2_hat[i]);
@@ -1674,24 +1813,29 @@ pub fn __audit_mldsa65_ct_candidate(
         let w_m = w[i].sub(&cs2_i);
         cs2_i.zeroize();
         let mut r0_max = 0i32;
+
         for &coeff in &w_m.0 {
             let lb = branchless_abs_i32(low_bits(coeff, cfg.gamma2));
             let gt = r0_max.wrapping_sub(lb) >> 31;
             r0_max = (lb & gt) | (r0_max & !gt);
         }
+
         reject |= ct_ge_u32(r0_max as u32, (cfg.gamma2 - cfg.beta) as u32);
 
         let mut t0_prod = c_hat.mul_ntt(&t0_hat[i]);
         t0_prod.inv_ntt();
         reject |= ct_ge_u32(inf_norm(&t0_prod) as u32, cfg.gamma2 as u32);
         let r_plus = w_m.add(&t0_prod);
+
         for coeff_idx in 0..N {
             let neg_ct0 = mod_sub(0, t0_prod.0[coeff_idx]);
             let h_bit = make_hint_ct(neg_ct0, r_plus.0[coeff_idx], cfg.gamma2).unwrap_u8();
             hint_count = hint_count.wrapping_add(u32::from(h_bit));
         }
+
         t0_prod.zeroize();
     }
+
     reject |= ct_gt_u32(hint_count, cfg.omega as u32);
     s1_hat.zeroize();
     s2_hat.zeroize();
@@ -1713,11 +1857,13 @@ pub fn __test_mldsa_ntt_dual_isa(seed: &[u8; 32]) -> bool {
     if f_base.0 != f_simd.0 {
         return false;
     }
+
     let m_base = f_base.mul_ntt_with_features(&p1, CpuFeatures::BASELINE);
     let m_simd = f_simd.mul_ntt_with_features(&p1, CpuFeatures::cached());
     if m_base.0 != m_simd.0 {
         return false;
     }
+
     let row_a = [f_base, p1];
     let row_b = [p1, f_base];
     let d_base = Poly::mul_ntt_row_dot_with_features(&row_a, &row_b, CpuFeatures::BASELINE);
@@ -1725,6 +1871,7 @@ pub fn __test_mldsa_ntt_dual_isa(seed: &[u8; 32]) -> bool {
     if d_base.0 != d_simd.0 {
         return false;
     }
+
     f_base.inv_ntt_with_features(CpuFeatures::BASELINE);
     f_simd.inv_ntt_with_features(CpuFeatures::cached());
     f_base.0 == f_simd.0 && f_base.0 == p0.0
@@ -1746,15 +1893,18 @@ fn mldsa_verify_internal<const K: usize, const L: usize>(
     let c_tilde = &sig[..cfg.c_tilde_len];
     let mut spos = cfg.c_tilde_len;
     let mut z_hat = [Poly::default(); L];
+
     for slot in &mut z_hat {
         let z_j = unpack_z(&sig[spos..spos + cfg.z_poly_bytes], cfg.gamma1);
         if inf_norm(&z_j) >= cfg.gamma1 - cfg.beta {
             return Err(MlDsaError::VerificationFailed);
         }
+
         *slot = z_j;
         slot.ntt();
         spos += cfg.z_poly_bytes;
     }
+
     let hints = unpack_hints::<K>(&sig[spos..], cfg.omega).ok_or(MlDsaError::InvalidSignature)?;
 
     let mut rho = [0u8; 32];
@@ -1788,18 +1938,22 @@ fn mldsa_verify_internal<const K: usize, const L: usize>(
                     ((col + 3) as u8, i as u8),
                 ],
             );
+
             a_row[col..col + 4].copy_from_slice(&batch);
             col += 4;
         }
+
         while col < L {
             a_row[col] = rej_ntt_poly(&rho, col as u8, i as u8);
             col += 1;
         }
+
         let mut w_i = Poly::mul_ntt_row_dot(&a_row, &z_hat);
         let mut t1_i = unpack_t1(&pk[32 + i * 320..32 + (i + 1) * 320]);
         for coeff in &mut t1_i.0 {
             *coeff = mod_pos(*coeff << D_BITS);
         }
+
         t1_i.ntt();
         let ct1_i = c_hat.mul_ntt(&t1_i);
         w_i = w_i.sub(&ct1_i);
@@ -1809,6 +1963,7 @@ fn mldsa_verify_internal<const K: usize, const L: usize>(
         for coeff_idx in 0..N {
             high_w1.0[coeff_idx] = use_hint(hints[i][coeff_idx], w_i.0[coeff_idx], cfg.gamma2);
         }
+
         pack_w1(&high_w1, cfg.gamma2, &mut w1_poly_buf[..cfg.w1_poly_bytes]);
         c_xof.update(&w1_poly_buf[..cfg.w1_poly_bytes]);
     }
@@ -2274,12 +2429,14 @@ pub fn __audit_mldsa_poly_ops(a: &mut [i32; N], b: &[i32; N]) -> u8 {
     prod.ntt();
     prod.inv_ntt();
     let mut h = Choice::FALSE;
+
     for (dst, &x) in a.iter_mut().zip(prod.0.iter()) {
         let (p1, p0) = power2round(x);
         let (d1, d0) = decompose(x, CFG_65.gamma2);
         h |= make_hint_ct(d1, p1, CFG_44.gamma2);
         *dst = p0.wrapping_add(d0);
     }
+
     h.unwrap_u8()
 }
 
@@ -2294,12 +2451,14 @@ pub fn __test_mldsa_poly_dual_isa(a: &[i32; N], b: &[i32; N]) -> bool {
     if f_base.0 != f_simd.0 {
         return false;
     }
+
     let rhs = Poly(*b);
     let m_base = f_base.mul_ntt_with_features(&rhs, CpuFeatures::BASELINE);
     let m_simd = f_simd.mul_ntt_with_features(&rhs, CpuFeatures::cached());
     if m_base.0 != m_simd.0 {
         return false;
     }
+
     let row = [f_base, rhs];
     let vec = [rhs, m_base];
     let d_base = Poly::mul_ntt_row_dot_with_features(&row, &vec, CpuFeatures::BASELINE);
@@ -2307,6 +2466,7 @@ pub fn __test_mldsa_poly_dual_isa(a: &[i32; N], b: &[i32; N]) -> bool {
     if d_base.0 != d_simd.0 {
         return false;
     }
+
     f_base.inv_ntt_with_features(CpuFeatures::BASELINE);
     f_simd.inv_ntt_with_features(CpuFeatures::cached());
     f_base.0 == f_simd.0 && f_base.0 == *a

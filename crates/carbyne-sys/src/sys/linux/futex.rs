@@ -12,17 +12,22 @@ use crate::Errno;
 
 #[cfg(not(miri))]
 const CLOCK_REALTIME_ID: usize = 0;
+
 #[cfg(not(miri))]
 const CLOCK_MONOTONIC_ID: usize = 1;
 
 #[cfg(not(miri))]
 const FUTEX_WAIT: usize = 0;
+
 #[cfg(not(miri))]
 const FUTEX_WAKE: usize = 1;
+
 #[cfg(not(miri))]
 const FUTEX_PRIVATE_FLAG: usize = 128;
+
 #[cfg(not(miri))]
 const FUTEX_WAIT_PRIVATE: usize = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
+
 #[cfg(not(miri))]
 const FUTEX_WAKE_PRIVATE: usize = FUTEX_WAKE | FUTEX_PRIVATE_FLAG;
 
@@ -227,6 +232,7 @@ fn raw_futex_wait(
         } else {
             FUTEX_WAIT
         };
+
         let ts = timeout_nanos.map(nanos_to_timespec);
         let ts_ptr = ts
             .as_ref()
@@ -243,6 +249,7 @@ fn raw_futex_wait(
                 Arg::int(0),
             )
         };
+
         super::decode(ret).map(|_| ())
     }
 
@@ -254,10 +261,12 @@ fn raw_futex_wait(
         if word.load(Ordering::Relaxed) != expected {
             return Err(Errno::EAGAIN);
         }
+
         if let Some(d_ns) = timeout_nanos {
             if d_ns == 0 {
                 return Err(Errno::ETIMEDOUT);
             }
+
             for _ in 0..4 {
                 super::clone::miri_yield_thread();
                 if word.load(Ordering::Relaxed) != expected
@@ -266,13 +275,16 @@ fn raw_futex_wait(
                     return Ok(());
                 }
             }
+
             return Err(Errno::ETIMEDOUT);
         }
+
         while word.load(Ordering::Relaxed) == expected
             && MIRI_FUTEX_EPOCH.load(Ordering::Relaxed) == start_epoch
         {
             super::clone::miri_yield_thread();
         }
+
         Ok(())
     }
 }
@@ -293,6 +305,7 @@ fn raw_futex_wake(word: &AtomicU32, count: u32) -> Result<usize, Errno> {
                 Arg::int(0),
             )
         };
+
         super::decode(ret)
     }
 
@@ -348,6 +361,7 @@ pub fn futex_waitv_nanos(
                 Arg::int(clock_id),
             )
         };
+
         super::decode(ret)
     }
 
@@ -392,6 +406,7 @@ impl FutexBarrier {
         if self.party_count <= 1 {
             return true;
         }
+
         let cur_gen = self.generation.load(Ordering::Acquire);
         let prev = self.arrived.fetch_add(1, Ordering::AcqRel);
         if prev.wrapping_add(1) == self.party_count {
@@ -400,9 +415,11 @@ impl FutexBarrier {
             let _ = self.generation.wake_all();
             return true;
         }
+
         while self.generation.load(Ordering::Acquire) == cur_gen {
             let _ = self.generation.wait_nanos(cur_gen, None);
         }
+
         false
     }
 
@@ -412,6 +429,7 @@ impl FutexBarrier {
         if count == 0 || self.party_count <= 1 {
             return;
         }
+
         for _ in 0..count {
             let prev = self.arrived.fetch_add(1, Ordering::AcqRel);
             if prev.wrapping_add(1) == self.party_count {

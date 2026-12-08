@@ -20,8 +20,10 @@ const fn build_tables() -> [[u32; 256]; 8] {
             } else {
                 crc >>= 1;
             }
+
             b += 1;
         }
+
         tables[0][i] = crc;
         i += 1;
     }
@@ -34,8 +36,10 @@ const fn build_tables() -> [[u32; 256]; 8] {
             tables[t][idx] = tables[0][(prev & 0xFF) as usize] ^ (prev >> 8);
             idx += 1;
         }
+
         t += 1;
     }
+
     tables
 }
 
@@ -60,6 +64,7 @@ pub fn crc32_with_features(crc: u32, data: &[u8], features: CpuFeatures) -> u32 
     if data.is_empty() {
         return crc;
     }
+
     let features = features.intersection(CpuFeatures::cached());
 
     #[cfg(all(not(miri), target_arch = "aarch64"))]
@@ -123,9 +128,11 @@ const fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
         if (vec & 1) != 0 {
             sum ^= mat[idx];
         }
+
         vec >>= 1;
         idx += 1;
     }
+
     sum
 }
 
@@ -138,6 +145,7 @@ const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
         out[n] = gf2_matrix_times(mat, mat[n]);
         n += 1;
     }
+
     out
 }
 
@@ -153,6 +161,7 @@ pub const fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
     odd[0] = POLY;
     let mut row = 1u32;
     let mut n = 1usize;
+
     while n < 32 {
         odd[n] = row;
         row <<= 1;
@@ -167,6 +176,7 @@ pub const fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
         if (len2 & 1) != 0 {
             crc1 = gf2_matrix_times(&even, crc1);
         }
+
         len2 >>= 1;
         if len2 == 0 {
             break;
@@ -176,6 +186,7 @@ pub const fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
         if (len2 & 1) != 0 {
             crc1 = gf2_matrix_times(&odd, crc1);
         }
+
         len2 >>= 1;
         if len2 == 0 {
             break;
@@ -199,17 +210,21 @@ fn __carbyne_isa_arm_crc32(init: u32, data: &[u8]) -> u32 {
     for &chunk in chunks {
         crc = __crc32d(crc, u64::from_le_bytes(chunk));
     }
+
     if let Some((&w, rest)) = rem.split_first_chunk::<4>() {
         crc = __crc32w(crc, u32::from_le_bytes(w));
         rem = rest;
     }
+
     if let Some((&h, rest)) = rem.split_first_chunk::<2>() {
         crc = __crc32h(crc, u16::from_le_bytes(h));
         rem = rest;
     }
+
     if let Some((&b, _)) = rem.split_first() {
         crc = __crc32b(crc, b);
     }
+
     !crc
 }
 

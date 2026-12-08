@@ -34,6 +34,7 @@ impl core::fmt::Display for ElfError {
             Self::SectionOutOfBounds => "ELF section out of bounds",
             Self::InvalidDwarf => "malformed DWARF debug_line program",
         };
+
         f.write_str(msg)
     }
 }
@@ -106,8 +107,10 @@ impl Sym64 {
 pub struct ElfNote<'a> {
     /// Note owner name (trailing NUL stripped when present).
     pub name: &'a [u8],
+
     /// Note descriptor payload.
     pub desc: &'a [u8],
+
     /// Note type (`NT_*`).
     pub note_type: u32,
 }
@@ -198,17 +201,21 @@ impl<'a> Elf64View<'a> {
         if data.len() < 64 {
             return Err(ElfError::Truncated);
         }
+
         if data.get(0..4) != Some(b"\x7fELF".as_slice()) {
             return Err(ElfError::BadMagic);
         }
+
         if data.get(4).copied() != Some(2) {
             return Err(ElfError::Not64Bit);
         }
+
         let endian = match data.get(5).copied() {
             Some(1) => ElfEndian::Little,
             Some(2) => ElfEndian::Big,
             _ => return Err(ElfError::BadEndian),
         };
+
         if data.get(6).copied() != Some(1) {
             return Err(ElfError::BadVersion);
         }
@@ -219,6 +226,7 @@ impl<'a> Elf64View<'a> {
         if e_version != 1 {
             return Err(ElfError::BadVersion);
         }
+
         let e_entry = read_u64(data, 24, endian)?;
         let e_phoff = read_u64(data, 32, endian)?;
         let e_shoff = read_u64(data, 40, endian)?;
@@ -232,6 +240,7 @@ impl<'a> Elf64View<'a> {
             if e_phentsize < 56 {
                 return Err(ElfError::InvalidTable);
             }
+
             let total = u64::from(e_phnum)
                 .checked_mul(u64::from(e_phentsize))
                 .and_then(|n| e_phoff.checked_add(n))
@@ -240,10 +249,12 @@ impl<'a> Elf64View<'a> {
                 return Err(ElfError::Truncated);
             }
         }
+
         if e_shnum > 0 {
             if e_shentsize < 64 {
                 return Err(ElfError::InvalidTable);
             }
+
             let total = u64::from(e_shnum)
                 .checked_mul(u64::from(e_shentsize))
                 .and_then(|n| e_shoff.checked_add(n))
@@ -316,6 +327,7 @@ impl<'a> Elf64View<'a> {
         if idx >= self.e_phnum as usize {
             return Err(ElfError::InvalidTable);
         }
+
         let off = usize::try_from(
             self.e_phoff
                 .checked_add((idx as u64).saturating_mul(u64::from(self.e_phentsize)))
@@ -339,6 +351,7 @@ impl<'a> Elf64View<'a> {
         if idx >= self.e_shnum as usize {
             return Err(ElfError::InvalidTable);
         }
+
         let off = usize::try_from(
             self.e_shoff
                 .checked_add((idx as u64).saturating_mul(u64::from(self.e_shentsize)))
@@ -364,6 +377,7 @@ impl<'a> Elf64View<'a> {
         if shdr.sh_type == SHT_NOBITS {
             return Ok(&[]);
         }
+
         let start = usize::try_from(shdr.sh_offset).map_err(|_| ElfError::SectionOutOfBounds)?;
         let size = usize::try_from(shdr.sh_size).map_err(|_| ElfError::SectionOutOfBounds)?;
         let end = start
@@ -380,6 +394,7 @@ impl<'a> Elf64View<'a> {
         if self.e_shstrndx == 0 || self.e_shstrndx >= self.e_shnum {
             return None;
         }
+
         let shdr = self.section_header(self.e_shstrndx as usize).ok()?;
         self.section_bytes(&shdr).ok()
     }
@@ -399,12 +414,14 @@ impl<'a> Elf64View<'a> {
             let Ok(shdr) = self.section_header(idx) else {
                 continue;
             };
+
             if read_cstr(strtab, shdr.sh_name as usize) == Some(target)
                 && let Ok(bytes) = self.section_bytes(&shdr)
             {
                 return Some((idx, shdr, bytes));
             }
         }
+
         None
     }
 
@@ -415,6 +432,7 @@ impl<'a> Elf64View<'a> {
             let Ok(ph) = self.program_header(idx) else {
                 continue;
             };
+
             if ph.p_type == PT_LOAD {
                 let end = ph.p_vaddr.saturating_add(ph.p_filesz);
                 if vaddr >= ph.p_vaddr && vaddr < end {
@@ -422,6 +440,7 @@ impl<'a> Elf64View<'a> {
                 }
             }
         }
+
         None
     }
 
@@ -437,6 +456,7 @@ impl<'a> Elf64View<'a> {
         if off.saturating_add(24) > symtab_bytes.len() {
             return Err(ElfError::Truncated);
         }
+
         Ok(Sym64 {
             st_name: read_u32(symtab_bytes, off, self.endian)?,
             st_info: symtab_bytes
@@ -461,18 +481,23 @@ impl<'a> Elf64View<'a> {
                 let Ok(shdr) = self.section_header(idx) else {
                     continue;
                 };
+
                 if shdr.sh_type != target_type {
                     continue;
                 }
+
                 let Ok(sym_bytes) = self.section_bytes(&shdr) else {
                     continue;
                 };
+
                 let Ok(str_shdr) = self.section_header(shdr.sh_link as usize) else {
                     continue;
                 };
+
                 let Ok(strtab) = self.section_bytes(&str_shdr) else {
                     continue;
                 };
+
                 let stride = usize::try_from(shdr.sh_entsize).unwrap_or(24).max(24);
                 let count = sym_bytes.len() / stride;
                 let mut best: Option<(&'a str, Sym64)> = None;
@@ -481,14 +506,17 @@ impl<'a> Elf64View<'a> {
                     let Ok(sym) = self.symbol_at(sym_bytes, stride, s_idx) else {
                         break;
                     };
+
                     if sym.st_value == 0 || sym.st_name == 0 {
                         continue;
                     }
+
                     let covers = if sym.st_size > 0 {
                         addr >= sym.st_value && addr < sym.st_value.saturating_add(sym.st_size)
                     } else {
                         addr == sym.st_value
                     };
+
                     if covers
                         && let Some(name) = sym.name(strtab)
                         && !name.is_empty()
@@ -499,16 +527,19 @@ impl<'a> Elf64View<'a> {
                                 (sym.st_size < prev.st_size || prev.st_size == 0) && sym.st_size > 0
                             }
                         };
+
                         if replace {
                             best = Some((name, sym));
                         }
                     }
                 }
+
                 if best.is_some() {
                     return best;
                 }
             }
         }
+
         None
     }
 
@@ -519,38 +550,48 @@ impl<'a> Elf64View<'a> {
             let Ok(ph) = self.program_header(idx) else {
                 continue;
             };
+
             if ph.p_type != PT_NOTE {
                 continue;
             }
+
             let Ok(off) = usize::try_from(ph.p_offset) else {
                 continue;
             };
+
             let Ok(sz) = usize::try_from(ph.p_filesz) else {
                 continue;
             };
+
             let Some(bytes) = off.checked_add(sz).and_then(|end| self.data.get(off..end)) else {
                 continue;
             };
+
             let align = if ph.p_align == 8 { 8 } else { 4 };
             if let Some(id) = find_gnu_build_id_in_notes(bytes, self.endian, align) {
                 return Some(id);
             }
         }
+
         for idx in 0..self.shnum() {
             let Ok(sh) = self.section_header(idx) else {
                 continue;
             };
+
             if sh.sh_type != SHT_NOTE {
                 continue;
             }
+
             let Ok(bytes) = self.section_bytes(&sh) else {
                 continue;
             };
+
             let align = if sh.sh_addralign == 8 { 8 } else { 4 };
             if let Some(id) = find_gnu_build_id_in_notes(bytes, self.endian, align) {
                 return Some(id);
             }
         }
+
         None
     }
 
@@ -559,6 +600,7 @@ impl<'a> Elf64View<'a> {
         let Some((_, _, debug_line)) = self.section_by_name(".debug_line") else {
             return Ok(None);
         };
+
         find_line_for_addr(debug_line, self.endian, addr)
     }
 }
@@ -581,6 +623,7 @@ pub fn next_note<'a>(
     if p.saturating_add(12) > bytes.len() {
         return None;
     }
+
     let namesz = read_u32(bytes, p, endian).ok()? as usize;
     let descsz = read_u32(bytes, p + 4, endian).ok()? as usize;
     let note_type = read_u32(bytes, p + 8, endian).ok()?;
@@ -592,6 +635,7 @@ pub fn next_note<'a>(
     let desc_end = desc_start.checked_add(descsz)?;
     let desc = bytes.get(desc_start..desc_end)?;
     *pos = align_up(desc_end, align);
+
     Some(ElfNote {
         name,
         desc,
@@ -606,6 +650,7 @@ fn find_gnu_build_id_in_notes(bytes: &[u8], endian: ElfEndian, align: usize) -> 
             return Some(note.desc);
         }
     }
+
     None
 }
 
@@ -628,13 +673,16 @@ fn read_dwarf_uleb128(buf: &[u8], pos: &mut usize) -> Result<u64, ElfError> {
                 if shift >= 64 {
                     return Err(ElfError::InvalidDwarf);
                 }
+
                 result |= u64::from(b & 0x7F) << shift;
                 if (b & 0x80) == 0 {
                     *pos += idx + 1;
                     return Ok(result);
                 }
+
                 shift += 7;
             }
+
             Err(ElfError::Truncated)
         }
         Err(_) => Err(ElfError::InvalidDwarf),
@@ -655,6 +703,7 @@ fn read_dwarf_sleb128(buf: &[u8], pos: &mut usize) -> Result<i64, ElfError> {
                 if shift >= 64 {
                     return Err(ElfError::InvalidDwarf);
                 }
+
                 result |= u64::from(b & 0x7F) << shift;
                 shift += 7;
                 if (b & 0x80) == 0 {
@@ -662,10 +711,12 @@ fn read_dwarf_sleb128(buf: &[u8], pos: &mut usize) -> Result<i64, ElfError> {
                     if shift < 64 && (b & 0x40) != 0 {
                         signed |= !0i64 << shift;
                     }
+
                     *pos += idx + 1;
                     return Ok(signed);
                 }
             }
+
             Err(ElfError::Truncated)
         }
         Err(_) => Err(ElfError::InvalidDwarf),
@@ -693,6 +744,7 @@ fn lookup_v2_file<'a>(
     if file_index == 0 {
         return ("", "");
     }
+
     let mut pos = 0usize;
     let mut idx = 1u64;
     let mut found_file = "";
@@ -702,24 +754,30 @@ fn lookup_v2_file<'a>(
         if files_blob.get(pos).copied() == Some(0) {
             break;
         }
+
         let Ok(name) = read_dwarf_cstr(files_blob, &mut pos) else {
             break;
         };
+
         let Ok(dir_idx) = read_dwarf_uleb128(files_blob, &mut pos) else {
             break;
         };
+
         // Skip mtime and length
         if read_dwarf_uleb128(files_blob, &mut pos).is_err() {
             break;
         }
+
         if read_dwarf_uleb128(files_blob, &mut pos).is_err() {
             break;
         }
+
         if idx == file_index {
             found_file = name;
             found_dir_idx = dir_idx;
             break;
         }
+
         idx += 1;
     }
 
@@ -731,16 +789,20 @@ fn lookup_v2_file<'a>(
             if dirs_blob.get(dpos).copied() == Some(0) {
                 break;
             }
+
             let Ok(dname) = read_dwarf_cstr(dirs_blob, &mut dpos) else {
                 break;
             };
+
             if didx == found_dir_idx {
                 found_dir = dname;
                 break;
             }
+
             didx += 1;
         }
     }
+
     (found_dir, found_file)
 }
 
@@ -789,6 +851,7 @@ fn match_prev_row<'a>(
             end_sequence: false,
         });
     }
+
     None
 }
 
@@ -849,6 +912,7 @@ pub fn find_line_for_addr(
             p += 4;
             hl
         };
+
         let prog_start = p.checked_add(header_len).ok_or(ElfError::InvalidDwarf)?;
         if prog_start > unit.len() {
             return Err(ElfError::Truncated);
@@ -859,6 +923,7 @@ pub fn find_line_for_addr(
         if min_inst_len == 0 {
             return Err(ElfError::InvalidDwarf);
         }
+
         let max_ops_per_inst = if version >= 4 {
             let m = u64::from(unit.get(p).copied().ok_or(ElfError::Truncated)?);
             p += 1;
@@ -866,6 +931,7 @@ pub fn find_line_for_addr(
         } else {
             1u64
         };
+
         let default_is_stmt = unit.get(p).copied().ok_or(ElfError::Truncated)? != 0;
         p += 1;
         let line_base = i64::from(
@@ -874,6 +940,7 @@ pub fn find_line_for_addr(
                 .ok_or(ElfError::Truncated)?
                 .cast_signed(),
         );
+
         p += 1;
         let line_range = unit.get(p).copied().ok_or(ElfError::Truncated)?;
         p += 1;
@@ -895,8 +962,10 @@ pub fn find_line_for_addr(
                     p += 1;
                     break;
                 }
+
                 let _ = read_dwarf_cstr(unit, &mut p)?;
             }
+
             let dirs_end = p;
             let files_start = p;
             while p < prog_start {
@@ -904,11 +973,13 @@ pub fn find_line_for_addr(
                     p += 1;
                     break;
                 }
+
                 let _ = read_dwarf_cstr(unit, &mut p)?;
                 let _ = read_dwarf_uleb128(unit, &mut p)?;
                 let _ = read_dwarf_uleb128(unit, &mut p)?;
                 let _ = read_dwarf_uleb128(unit, &mut p)?;
             }
+
             let files_end = p;
             (
                 unit.get(dirs_start..dirs_end).unwrap_or(&[]),
@@ -936,6 +1007,7 @@ pub fn find_line_for_addr(
                 if ext_end > unit.len() || ext_len == 0 {
                     return Err(ElfError::Truncated);
                 }
+
                 let ext_op = unit.get(pc).copied().ok_or(ElfError::Truncated)?;
                 pc += 1;
                 match ext_op {
@@ -947,6 +1019,7 @@ pub fn find_line_for_addr(
                         {
                             return Ok(Some(row));
                         }
+
                         state = LineState::reset(default_is_stmt);
                         prev_row = None;
                     }
@@ -958,10 +1031,12 @@ pub fn find_line_for_addr(
                             (4, _) if remaining >= 4 => u64::from(read_u32(unit, pc, endian)?),
                             _ => return Err(ElfError::InvalidDwarf),
                         };
+
                         state.op_index = 0;
                     }
                     _ => {}
                 }
+
                 pc = ext_end;
             } else if opcode < opcode_base {
                 // Standard opcode
@@ -973,6 +1048,7 @@ pub fn find_line_for_addr(
                         {
                             return Ok(Some(row));
                         }
+
                         prev_row = Some(state);
                     }
                     2 => {
@@ -982,6 +1058,7 @@ pub fn find_line_for_addr(
                         state.address = state.address.saturating_add(
                             (total_ops / max_ops_per_inst).saturating_mul(min_inst_len),
                         );
+
                         state.op_index = total_ops % max_ops_per_inst;
                     }
                     3 => {
@@ -1009,12 +1086,14 @@ pub fn find_line_for_addr(
                         if line_range == 0 {
                             return Err(ElfError::InvalidDwarf);
                         }
+
                         let adjusted = u64::from(255 - opcode_base);
                         let op_adv = adjusted / u64::from(line_range);
                         let total_ops = state.op_index.saturating_add(op_adv);
                         state.address = state.address.saturating_add(
                             (total_ops / max_ops_per_inst).saturating_mul(min_inst_len),
                         );
+
                         state.op_index = total_ops % max_ops_per_inst;
                     }
                     9 => {
@@ -1043,6 +1122,7 @@ pub fn find_line_for_addr(
                 if line_range == 0 {
                     return Err(ElfError::InvalidDwarf);
                 }
+
                 let adjusted = u64::from(opcode - opcode_base);
                 let op_adv = adjusted / u64::from(line_range);
                 let line_inc = line_base + (adjusted % u64::from(line_range)).cast_signed();
@@ -1059,6 +1139,7 @@ pub fn find_line_for_addr(
                 {
                     return Ok(Some(row));
                 }
+
                 prev_row = Some(state);
             }
         }

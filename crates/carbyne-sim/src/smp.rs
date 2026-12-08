@@ -38,6 +38,7 @@ impl<'a> WaiterQueue<'a> {
                 return;
             }
         }
+
         if let Some(dst) = self.items.get_mut(self.len) {
             *dst = Some((ctx, key));
             self.len += 1;
@@ -48,6 +49,7 @@ impl<'a> WaiterQueue<'a> {
         if self.len == 0 {
             return None;
         }
+
         let first = self.items.first().copied().flatten();
         for i in 1..self.len {
             if let Some(val) = self.items.get(i).copied()
@@ -56,10 +58,12 @@ impl<'a> WaiterQueue<'a> {
                 *dst = val;
             }
         }
+
         self.len -= 1;
         if let Some(last) = self.items.get_mut(self.len) {
             *last = None;
         }
+
         first
     }
 
@@ -71,6 +75,7 @@ impl<'a> WaiterQueue<'a> {
                 break;
             }
         }
+
         if let Some(idx) = pos {
             for i in (idx + 1)..self.len {
                 if let Some(val) = self.items.get(i).copied()
@@ -79,6 +84,7 @@ impl<'a> WaiterQueue<'a> {
                     *dst = val;
                 }
             }
+
             self.len -= 1;
             if let Some(last) = self.items.get_mut(self.len) {
                 *last = None;
@@ -152,6 +158,7 @@ impl PendingDeliveryRing {
         {
             return;
         }
+
         if let Some(slot) = self.woken_senders.get_mut(self.woken_len) {
             *slot = (node_id, shard_id);
             self.woken_len += 1;
@@ -162,6 +169,7 @@ impl PendingDeliveryRing {
         if self.woken_len == 0 {
             return None;
         }
+
         self.woken_len -= 1;
         self.woken_senders.get(self.woken_len).copied()
     }
@@ -170,6 +178,7 @@ impl PendingDeliveryRing {
         if self.len >= self.items.len() {
             return false;
         }
+
         let idx = (self.head + self.len) & (self.items.len() - 1);
         if let Some(slot) = self.items.get_mut(idx) {
             *slot = d;
@@ -184,6 +193,7 @@ impl PendingDeliveryRing {
         if self.len == 0 {
             return None;
         }
+
         let item = self.items.get(self.head).copied()?;
         self.head = (self.head + 1) & (self.items.len() - 1);
         self.len -= 1;
@@ -266,6 +276,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
             let rem = idx % per_node;
             let src = (rem / shards) as u16;
             let dst = (rem % shards) as u16;
+
             ChannelSlot {
                 node_id: n_id,
                 src_shard: src,
@@ -291,6 +302,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 NONE_SLOT
             },
         })?;
+
         let pending = arena.alloc_val(PendingDeliveryRing::new())?;
 
         Ok(Self {
@@ -310,6 +322,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
         let Some(mut guard) = self.inner.take() else {
             carbyne_sys::exit(136);
         };
+
         let out = f(&mut guard);
         self.inner.set(Some(guard));
         out
@@ -320,6 +333,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
         let Some(ring) = self.pending_deliveries.take() else {
             return false;
         };
+
         let ok = ring.push(d);
         self.pending_deliveries.set(Some(ring));
         ok
@@ -349,6 +363,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
         {
             return None;
         }
+
         let s = self.shards_per_node as usize;
         Some((node_id as usize) * s * s + (src.as_usize()) * s + dst.as_usize())
     }
@@ -372,6 +387,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
             if !can_send || st.free_head == NONE_SLOT {
                 return Err(msg);
             }
+
             let slot_idx = st.free_head;
             let next_free = st.pool.get(slot_idx as usize).map_or(NONE_SLOT, |s| s.next);
             st.free_head = next_free;
@@ -380,6 +396,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 p_slot.value = Some(msg);
                 p_slot.next = NONE_SLOT;
             }
+
             if let Some(ch) = st.channels.get_mut(c_idx) {
                 let old_tail = ch.transit_tail;
                 if old_tail == NONE_SLOT {
@@ -387,6 +404,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 } else if let Some(prev_s) = st.pool.get_mut(old_tail as usize) {
                     prev_s.next = slot_idx;
                 }
+
                 ch.transit_tail = slot_idx;
                 ch.in_use = ch.in_use.wrapping_add(1);
                 Ok(SmpDelivery {
@@ -415,6 +433,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                         ShardId::new(d.dst_shard),
                     );
                 }
+
                 Ok(())
             }
             Err(unmoved) => Err(FullError(unmoved)),
@@ -432,15 +451,18 @@ impl<'a, T: 'a> SimSmp<'a, T> {
         let Some(c_idx) = self.chan_index(node_id, src, dst) else {
             return candidate_ns;
         };
+
         self.with_inner(|st| {
             let Some(ch) = st.channels.get_mut(c_idx) else {
                 return candidate_ns;
             };
+
             let deliver_ns = if candidate_ns <= ch.last_delivery_ns {
                 ch.last_delivery_ns.saturating_add(1)
             } else {
                 candidate_ns
             };
+
             ch.last_delivery_ns = deliver_ns;
             deliver_ns
         })
@@ -452,41 +474,50 @@ impl<'a, T: 'a> SimSmp<'a, T> {
         let Some(c_idx) = self.chan_index(node_id, src, dst) else {
             return false;
         };
+
         let to_wake = self.with_inner(|st| {
             let (head_slot, waiter) = {
                 let ch = st.channels.get_mut(c_idx)?;
                 if ch.transit_head == NONE_SLOT {
                     return None;
                 }
+
                 (ch.transit_head, ch.recv_waiters.pop_front())
             };
+
             let next_transit = st.pool.get_mut(head_slot as usize).map_or(NONE_SLOT, |s| {
                 let n = s.next;
                 s.next = NONE_SLOT;
                 n
             });
+
             if let Some(ch) = st.channels.get_mut(c_idx) {
                 ch.transit_head = next_transit;
                 if next_transit == NONE_SLOT {
                     ch.transit_tail = NONE_SLOT;
                 }
+
                 let old_ready_tail = ch.ready_tail;
                 if old_ready_tail == NONE_SLOT {
                     ch.ready_head = head_slot;
                 } else if let Some(prev_r) = st.pool.get_mut(old_ready_tail as usize) {
                     prev_r.next = head_slot;
                 }
+
                 ch.ready_tail = head_slot;
             }
+
             Some(waiter)
         });
 
         let Some(waiter_opt) = to_wake else {
             return false;
         };
+
         if let Some((w_ctx, w_tk)) = waiter_opt {
             let _ = w_ctx.wake_task_key(w_tk);
         }
+
         true
     }
 
@@ -498,11 +529,14 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                 let Some(ch) = st.channels.get_mut(c_idx) else {
                     return (None, None);
                 };
+
                 if ch.ready_head == NONE_SLOT {
                     return (None, None);
                 }
+
                 (ch.ready_head, ch.send_waiters.pop_front())
             };
+
             let (val, next_ready) =
                 st.pool
                     .get_mut(head_slot as usize)
@@ -512,14 +546,17 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                         s.next = st.free_head;
                         (v, n)
                     });
+
             st.free_head = head_slot;
             if let Some(ch) = st.channels.get_mut(c_idx) {
                 ch.ready_head = next_ready;
                 if next_ready == NONE_SLOT {
                     ch.ready_tail = NONE_SLOT;
                 }
+
                 ch.in_use = ch.in_use.saturating_sub(1);
             }
+
             (val, waiter)
         });
 
@@ -531,6 +568,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
             ring.push_woken_sender(s_ctx.node_id(), s_ctx.shard_id().as_u16());
             self.pending_deliveries.set(Some(ring));
         }
+
         val_opt
     }
 
@@ -571,6 +609,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
         if node_id >= self.num_nodes {
             return;
         }
+
         if let Some(ring) = self.pending_deliveries.take() {
             let count = ring.len;
             for _ in 0..count {
@@ -580,6 +619,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                     let _ = ring.push(d);
                 }
             }
+
             let mut kept_woken = 0usize;
             for i in 0..ring.woken_len {
                 if let Some(&(wn, ws)) = ring.woken_senders.get(i)
@@ -588,9 +628,11 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                     if let Some(dst) = ring.woken_senders.get_mut(kept_woken) {
                         *dst = (wn, ws);
                     }
+
                     kept_woken += 1;
                 }
             }
+
             ring.woken_len = kept_woken;
             self.pending_deliveries.set(Some(ring));
         }
@@ -599,11 +641,13 @@ impl<'a, T: 'a> SimSmp<'a, T> {
             let s = self.shards_per_node as usize;
             let start = (node_id as usize) * s * s;
             let end = start + s * s;
+
             for c_idx in start..end {
                 let (mut t_cur, mut r_cur) = {
                     let Some(ch) = st.channels.get_mut(c_idx) else {
                         continue;
                     };
+
                     let th = ch.transit_head;
                     let rh = ch.ready_head;
                     ch.transit_head = NONE_SLOT;
@@ -615,6 +659,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                     ch.recv_waiters.clear();
                     (th, rh)
                 };
+
                 while t_cur != NONE_SLOT {
                     let next = st.pool.get_mut(t_cur as usize).map_or(NONE_SLOT, |slot| {
                         core::mem::forget(slot.value.take());
@@ -622,9 +667,11 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                         slot.next = st.free_head;
                         n
                     });
+
                     st.free_head = t_cur;
                     t_cur = next;
                 }
+
                 while r_cur != NONE_SLOT {
                     let next = st.pool.get_mut(r_cur as usize).map_or(NONE_SLOT, |slot| {
                         core::mem::forget(slot.value.take());
@@ -632,6 +679,7 @@ impl<'a, T: 'a> SimSmp<'a, T> {
                         slot.next = st.free_head;
                         n
                     });
+
                     st.free_head = r_cur;
                     r_cur = next;
                 }
@@ -658,9 +706,11 @@ impl<T> Drop for SimSmp<'_, T> {
                 ch.ready_tail = NONE_SLOT;
                 ch.in_use = 0;
             }
+
             for slot in guard.pool.iter_mut() {
                 drop(slot.value.take());
             }
+
             self.inner.set(Some(guard));
         }
     }
@@ -692,6 +742,7 @@ impl<'a, T: 'a> Future for SmpSendFuture<'_, 'a, T> {
         let Some(m) = this.msg.take() else {
             return Poll::Ready(Ok(()));
         };
+
         match this.smp.try_send(this.src_ctx, this.dst_shard, m) {
             Ok(()) => {
                 this.parked_key = None;
@@ -702,6 +753,7 @@ impl<'a, T: 'a> Future for SmpSendFuture<'_, 'a, T> {
                 let Some(tk) = this.src_ctx.current_task_key() else {
                     return Poll::Ready(Err(FullError(unmoved)));
                 };
+
                 let Some(c_idx) = this.smp.chan_index(
                     this.src_ctx.node_id(),
                     this.src_ctx.shard_id(),
@@ -709,6 +761,7 @@ impl<'a, T: 'a> Future for SmpSendFuture<'_, 'a, T> {
                 ) else {
                     return Poll::Ready(Err(FullError(unmoved)));
                 };
+
                 this.msg = Some(unmoved);
                 this.parked_key = Some(tk);
                 this.smp.with_inner(|st| {
@@ -716,6 +769,7 @@ impl<'a, T: 'a> Future for SmpSendFuture<'_, 'a, T> {
                         ch.send_waiters.push_unique(this.src_ctx, tk);
                     }
                 });
+
                 this.src_ctx
                     .set_current_wait_reason(WaitReason::smp_call(this.dst_shard.as_u16()));
                 Poll::Pending
@@ -769,6 +823,7 @@ impl<'a, T: 'a> Future for SmpRecvFuture<'_, 'a, T> {
             this.dst_ctx.set_current_wait_reason(WaitReason::NONE);
             return Poll::Ready(v);
         }
+
         if let Some(tk) = this.dst_ctx.current_task_key()
             && let Some(c_idx) = this.smp.chan_index(
                 this.dst_ctx.node_id(),
@@ -782,9 +837,11 @@ impl<'a, T: 'a> Future for SmpRecvFuture<'_, 'a, T> {
                     ch.recv_waiters.push_unique(this.dst_ctx, tk);
                 }
             });
+
             this.dst_ctx
                 .set_current_wait_reason(WaitReason::smp_call(this.src_shard.as_u16()));
         }
+
         Poll::Pending
     }
 }

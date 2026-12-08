@@ -21,6 +21,7 @@ fn emit_metric(name: &[u8], ops: u64, elapsed_ns: u64) {
     let _ = buf.put_slice(name);
     let _ = buf.put_slice(b": ");
     let ns_per_op_x100 = elapsed_ns.saturating_mul(100).checked_div(ops).unwrap_or(0);
+
     let _ = core::fmt::write(
         &mut buf,
         format_args!(
@@ -31,6 +32,7 @@ fn emit_metric(name: &[u8], ops: u64, elapsed_ns: u64) {
             elapsed_ns / 1_000_000
         ),
     );
+
     let _ = write_stdout_all(buf.as_bytes());
 }
 
@@ -51,6 +53,7 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::with_config(512 * 1024, cfg) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let mut trie4 = arena.carve_ipv4_trie::<u32>(3072).unwrap();
     let mut trie6 = arena.carve_ipv6_trie::<u32>(3072).unwrap();
@@ -77,6 +80,7 @@ fn main(args: ProcessArgs) -> i32 {
     for p in &mut probes4 {
         *p = Ipv4Addr::from_bits(rng.next_u32());
     }
+
     for p in &mut probes6 {
         let bits = (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
         *p = Ipv6Addr::from_bits(bits);
@@ -90,6 +94,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc = acc.wrapping_add(u64::from(v));
         }
     }
+
     let dt4 = now_ns().saturating_sub(t0);
     let _ = black_box(acc);
     emit_metric(b"lpm_v4_1k_lookup", lpm_iters, dt4);
@@ -102,6 +107,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc6 = acc6.wrapping_add(u64::from(v));
         }
     }
+
     let dt6 = now_ns().saturating_sub(t1);
     let _ = black_box(acc6);
     emit_metric(b"lpm_v6_1k_lookup", lpm_iters, dt6);
@@ -110,6 +116,7 @@ fn main(args: ProcessArgs) -> i32 {
     let mut qraw = [MaybeUninit::<u8>::uninit(); 256];
     let t2 = now_ns();
     let mut qsum = 0usize;
+
     for i in 0..dns_iters {
         let mut qbuf = ByteBuf::from_uninit_slice(&mut qraw);
         let n = encode_dns_query(
@@ -123,6 +130,7 @@ fn main(args: ProcessArgs) -> i32 {
         .unwrap();
         qsum = qsum.wrapping_add(n);
     }
+
     let dt_enc = now_ns().saturating_sub(t2);
     let _ = black_box(qsum);
     emit_metric(b"dns_encode_query", dns_iters, dt_enc);
@@ -134,6 +142,7 @@ fn main(args: ProcessArgs) -> i32 {
         qtype: DnsRecordType::A,
         qclass: DnsClass::In,
     };
+
     let ans = [
         DnsRecord {
             name: qname,
@@ -150,6 +159,7 @@ fn main(args: ProcessArgs) -> i32 {
             rdata: DnsRdata::A(Ipv4Addr::new(10, 0, 1, 2)),
         },
     ];
+
     let hdr = DnsHeader {
         id: 0x1234,
         is_response: true,
@@ -166,6 +176,7 @@ fn main(args: ProcessArgs) -> i32 {
         nscount: 0,
         arcount: 0,
     };
+
     let rlen = encode_dns_message(hdr, &[q], &ans, &[], &[], &mut rbuf).unwrap();
     let resp_slice = &rbuf.as_bytes()[..rlen];
 
@@ -177,6 +188,7 @@ fn main(args: ProcessArgs) -> i32 {
             rsum = rsum.wrapping_add(rr.ttl as usize);
         }
     }
+
     let dt_dec = now_ns().saturating_sub(t3);
     let _ = black_box(rsum);
     emit_metric(b"dns_parse_2a_resp", dns_iters, dt_dec);
@@ -184,10 +196,12 @@ fn main(args: ProcessArgs) -> i32 {
     let resolv_sample = b"search svc.cluster.local cluster.local\nnameserver 10.96.0.10\noptions ndots:5 timeout:2 attempts:2 edns0\n";
     let t4 = now_ns();
     let mut resolv_sum = 0usize;
+
     for _ in 0..(dns_iters / 2) {
         let c = ResolvConfig::parse(black_box(resolv_sample));
         resolv_sum = resolv_sum.wrapping_add(c.nameservers.len());
     }
+
     let dt_rc = now_ns().saturating_sub(t4);
     let _ = black_box(resolv_sum);
     emit_metric(b"resolv_conf_parse", dns_iters / 2, dt_rc);

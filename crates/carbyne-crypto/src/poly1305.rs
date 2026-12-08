@@ -79,6 +79,7 @@ impl Poly1305 {
         let t0 = u64::from_le_bytes([
             key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
         ]);
+
         let t1 = u64::from_le_bytes([
             key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
         ]);
@@ -96,6 +97,7 @@ impl Poly1305 {
         let pad0 = u64::from_le_bytes([
             key[16], key[17], key[18], key[19], key[20], key[21], key[22], key[23],
         ]);
+
         let pad1 = u64::from_le_bytes([
             key[24], key[25], key[26], key[27], key[28], key[29], key[30], key[31],
         ]);
@@ -155,11 +157,13 @@ impl Poly1305 {
             let r3 = Self::mul_r_pow(r2, self.r, self.s1, self.s2);
             let r4 = Self::mul_r_pow(r3, self.r, self.s1, self.s2);
             self.r_pows = [r2, r3, r4];
+
             self.s_pows = [
                 [r2[1].wrapping_mul(20), r2[2].wrapping_mul(20)],
                 [r3[1].wrapping_mul(20), r3[2].wrapping_mul(20)],
                 [r4[1].wrapping_mul(20), r4[2].wrapping_mul(20)],
             ];
+
             self.has_pows = true;
         }
     }
@@ -260,6 +264,7 @@ impl Poly1305 {
         if data.is_empty() {
             return;
         }
+
         if self.buf_len > 0 {
             let need = 16 - self.buf_len;
             let take = need.min(data.len());
@@ -269,6 +274,7 @@ impl Poly1305 {
             ) {
                 dst.copy_from_slice(src);
             }
+
             self.buf_len += take;
             data = data.get(take..).unwrap_or(&[]);
             if self.buf_len == 16 {
@@ -295,6 +301,7 @@ impl Poly1305 {
                     self.absorb_4blocks(quad);
                 }
             }
+
             #[cfg(all(not(miri), target_arch = "aarch64"))]
             if self.features.has_arm_neon() {
                 // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
@@ -312,6 +319,7 @@ impl Poly1305 {
                     self.absorb_4blocks(quad);
                 }
             }
+
             #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
             {
                 let _ = self.features;
@@ -320,13 +328,16 @@ impl Poly1305 {
                 }
             }
         }
+
         for block in tail_blocks {
             self.absorb_block(block, false);
         }
+
         if !rem.is_empty() {
             if let Some(dst) = self.buf.get_mut(..rem.len()) {
                 dst.copy_from_slice(rem);
             }
+
             self.buf_len = rem.len();
         }
     }
@@ -349,6 +360,7 @@ impl Poly1305 {
         let t0 = u64::from_le_bytes([
             block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
         ]);
+
         let t1 = u64::from_le_bytes([
             block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
         ]);
@@ -407,9 +419,11 @@ impl Poly1305 {
             {
                 dst.copy_from_slice(src);
             }
+
             if let Some(slot) = last.get_mut(self.buf_len) {
                 *slot = 1;
             }
+
             self.absorb_block(&last, true);
             last.zeroize();
         }
@@ -504,6 +518,7 @@ const fn poly_r44_to_r26(mut a: [u64; 3]) -> [u64; 5] {
         a[1] = a[1].wrapping_add(c);
         i += 1;
     }
+
     [
         a[0] & 0x3ff_ffff,
         ((a[0] >> 26) | (a[1] << 18)) & 0x3ff_ffff,
@@ -534,6 +549,7 @@ fn poly_pack_r26_to_r44(u: &mut [u64; 5]) -> [u64; 3] {
         u[4] &= 0x3ff_ffff;
         u[0] = u[0].wrapping_add(c.wrapping_mul(5));
     }
+
     let c0_last = u[0] >> 26;
     u[0] &= 0x3ff_ffff;
     u[1] = u[1].wrapping_add(c0_last);
@@ -595,6 +611,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
         let b = _mm256_unpackhi_epi64(lo, hi);
         let t0 = _mm256_permute4x64_epi64::<0xD8>(a);
         let t1 = _mm256_permute4x64_epi64::<0xD8>(b);
+
         [
             _mm256_and_si256(t0, mask26),
             _mm256_and_si256(_mm256_srli_epi64::<26>(t0), mask26),
@@ -624,6 +641,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
                 )
             }};
         }
+
         [
             dot5!(
                 u[0], rv[0], u[1], sv[3], u[2], sv[2], u[3], sv[1], u[4], sv[0]
@@ -691,6 +709,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
         _mm256_set1_epi64x(r4[3] as i64),
         _mm256_set1_epi64x(r4[4] as i64),
     ];
+
     let s4_v = [
         _mm256_set1_epi64x(r4[1].wrapping_mul(5) as i64),
         _mm256_set1_epi64x(r4[2].wrapping_mul(5) as i64),
@@ -724,6 +743,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
         _mm256_set_epi64x(r1[3] as i64, r2[3] as i64, r3[3] as i64, r4[3] as i64),
         _mm256_set_epi64x(r1[4] as i64, r2[4] as i64, r3[4] as i64, r4[4] as i64),
     ];
+
     let s_fin = [
         _mm256_set_epi64x(
             r1[1].wrapping_mul(5) as i64,
@@ -754,6 +774,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
     let dfin = mul_unreduced(&hv, &r_fin, &s_fin);
     let mut lanes = [0u64; 4];
     let mut u = [0u64; 5];
+
     for i in 0..5 {
         // SAFETY: `lanes` is 32 writable bytes.
         unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), dfin[i]) };
@@ -762,6 +783,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
             .wrapping_add(lanes[2])
             .wrapping_add(lanes[3]);
     }
+
     lanes.zeroize();
 
     *h = poly_pack_r26_to_r44(&mut u);
@@ -813,6 +835,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
         let b1 = vreinterpretq_u64_u8(unsafe { vld1q_u8(b1_bytes.as_ptr()) });
         let t0 = vtrn1q_u64(b0, b1);
         let t1 = vtrn2q_u64(b0, b1);
+
         [
             vandq_u64(t0, mask26),
             vandq_u64(vshrq_n_u64::<26>(t0), mask26),
@@ -840,6 +863,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
             vmovn_u64(u64v[3]),
             vmovn_u64(u64v[4]),
         ];
+
         macro_rules! dot5 {
             ($b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr) => {{
                 let mut acc = vmull_u32(u[0], $b0);
@@ -849,6 +873,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
                 vmlal_u32(acc, u[4], $b4)
             }};
         }
+
         [
             dot5!(rv[0], sv[3], sv[2], sv[1], sv[0]),
             dot5!(rv[1], rv[0], sv[3], sv[2], sv[1]),
@@ -916,6 +941,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
         vdup_n_u32(r4[3] as u32),
         vdup_n_u32(r4[4] as u32),
     ];
+
     let s4_v = [
         vdup_n_u32(r4[1].wrapping_mul(5) as u32),
         vdup_n_u32(r4[2].wrapping_mul(5) as u32),
@@ -932,6 +958,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
         vaddq_u64(vsetq_lane_u64::<0>(h26[3], zero), m0_lo[3]),
         vaddq_u64(vsetq_lane_u64::<0>(h26[4], zero), m0_lo[4]),
     ];
+
     let mut hv_hi = m0_hi;
 
     for quad in &quads[1..] {
@@ -939,6 +966,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
         hv_hi = carry_reduce_pair(mul_unreduced_pair(&hv_hi, &r4_v, &s4_v), mask26);
         let m_lo = load_pair_r26(&quad[0], &quad[1], mask26, hibit);
         let m_hi = load_pair_r26(&quad[2], &quad[3], mask26, hibit);
+
         for i in 0..5 {
             hv_lo[i] = vaddq_u64(hv_lo[i], m_lo[i]);
             hv_hi[i] = vaddq_u64(hv_hi[i], m_hi[i]);
@@ -952,12 +980,14 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
         pair_u32(r4[3], r3[3]),
         pair_u32(r4[4], r3[4]),
     ];
+
     let s_fin_lo = [
         pair_u32(r4[1].wrapping_mul(5), r3[1].wrapping_mul(5)),
         pair_u32(r4[2].wrapping_mul(5), r3[2].wrapping_mul(5)),
         pair_u32(r4[3].wrapping_mul(5), r3[3].wrapping_mul(5)),
         pair_u32(r4[4].wrapping_mul(5), r3[4].wrapping_mul(5)),
     ];
+
     let r_fin_hi = [
         pair_u32(r2[0], r1[0]),
         pair_u32(r2[1], r1[1]),
@@ -965,6 +995,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
         pair_u32(r2[3], r1[3]),
         pair_u32(r2[4], r1[4]),
     ];
+
     let s_fin_hi = [
         pair_u32(r2[1].wrapping_mul(5), r1[1].wrapping_mul(5)),
         pair_u32(r2[2].wrapping_mul(5), r1[2].wrapping_mul(5)),

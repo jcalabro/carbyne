@@ -24,11 +24,13 @@ fn write_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
         {
             digits[i] = b'0' + (v % 10) as u8;
         }
+
         v /= 10;
         if v == 0 {
             break;
         }
     }
+
     let slice = &digits[i..];
     let end = (*pos + slice.len()).min(buf.len());
     let take = end - *pos;
@@ -61,10 +63,12 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::new(128 * 1024, &args) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let Ok(data) = arena.alloc_zeroed::<u8>(64 * 1024) else {
         return 2;
     };
+
     data.fill(b'a');
     data[64 * 1024 - 2] = b'\r';
     data[64 * 1024 - 1] = b'\n';
@@ -77,6 +81,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..iters {
         acc ^= memchr(black_box(data), b'\n').unwrap_or(0);
     }
+
     let dt0 = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
     report(
         b"memchr_64k",
@@ -88,6 +93,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..iters {
         acc ^= find_crlf(black_box(data)).unwrap_or(0);
     }
+
     let dt1 = monotonic_nanos().unwrap_or(0).saturating_sub(t1);
     report(
         b"find_crlf_64k",
@@ -99,6 +105,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..iters {
         acc ^= validate_utf8(black_box(data)).map_or(0, str::len);
     }
+
     let dt2 = monotonic_nanos().unwrap_or(0).saturating_sub(t2);
     report(
         b"validate_utf8_64k",
@@ -109,12 +116,14 @@ fn main(args: ProcessArgs) -> i32 {
     let f_iters: u64 = if full { 1_000_000 } else { 1_000 };
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
     let t3 = monotonic_nanos().unwrap_or(0);
+
     for i in 0..f_iters {
         let mut out = ByteBuf::from_uninit_slice(&mut raw);
         #[allow(clippy::cast_precision_loss)]
         let _ = format_f64(black_box((i as f64) * 0.123_456_789), &mut out);
         acc ^= out.len();
     }
+
     let dt3 = monotonic_nanos().unwrap_or(0).saturating_sub(t3);
     report(b"ryu_format_f64", dt3 / f_iters.max(1), b" ns/op");
 
@@ -126,6 +135,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= v.to_bits() as usize;
         }
     }
+
     let dt4 = monotonic_nanos().unwrap_or(0).saturating_sub(t4);
     report(b"eisel_lemire_parse_f64", dt4 / f_iters.max(1), b" ns/op");
 
@@ -134,11 +144,13 @@ fn main(args: ProcessArgs) -> i32 {
     let mut enc_raw = [const { MaybeUninit::<u8>::uninit() }; 8192];
     let mut enc_raw2 = [const { MaybeUninit::<u8>::uninit() }; 8192];
     let t5 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..enc_iters {
         let mut eb = ByteBuf::from_uninit_slice(&mut enc_raw);
         let _ = latin1_to_utf8(black_box(&data[..4096]), &mut eb);
         acc ^= eb.len();
     }
+
     let dt5 = monotonic_nanos().unwrap_or(0).saturating_sub(t5);
     report(
         b"latin1_to_utf8_4k",
@@ -155,6 +167,7 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = utf16le_to_utf8(b1.as_bytes(), &mut b2);
         acc ^= b2.len();
     }
+
     let dt6 = monotonic_nanos().unwrap_or(0).saturating_sub(t6);
     report(
         b"utf16le_2k_roundtrip",
@@ -170,6 +183,7 @@ fn main(args: ProcessArgs) -> i32 {
         for _ in 0..rx_iters {
             acc ^= re.find(black_box(line)).map_or(0, |m| m.end());
         }
+
         let dt7 = monotonic_nanos().unwrap_or(0).saturating_sub(t7);
         report(b"regex_find_http_line", dt7 / rx_iters.max(1), b" ns/op");
 
@@ -180,6 +194,7 @@ fn main(args: ProcessArgs) -> i32 {
                 black_box("crates/carbyne-text/src/regex.rs"),
             ));
         }
+
         let dt8 = monotonic_nanos().unwrap_or(0).saturating_sub(t8);
         report(b"glob_match_path", dt8 / rx_iters.max(1), b" ns/op");
     }

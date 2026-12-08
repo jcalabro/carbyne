@@ -20,10 +20,13 @@ const EMPTY_BUCKET: u32 = u32::MAX;
 pub enum PutOutcome<K, V> {
     /// Key was newly inserted without eviction.
     Inserted,
+
     /// Existing key's value was updated in place, returning the previous value.
     Replaced(V),
+
     /// Cache was full; returns the evicted `(key, value)` pair.
     Evicted { key: K, value: V },
+
     /// Cache has zero capacity; returns the uninserted `(key, value)` pair.
     ZeroCapacity { key: K, value: V },
 }
@@ -72,6 +75,7 @@ impl<'a, K, V, S> LruCache<'a, K, V, S> {
         let num_buckets = bucket_table_len(capacity)?;
         let list = IntrusiveList::new_in(arena, capacity)?;
         let buckets = arena.alloc_copied(num_buckets, EMPTY_BUCKET)?;
+
         Ok(Self {
             list,
             buckets,
@@ -131,6 +135,7 @@ where
         if self.buckets.is_empty() {
             return None;
         }
+
         let mask = self.buckets.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut slot = (hash as usize) & mask;
@@ -139,14 +144,17 @@ where
             if idx == EMPTY_BUCKET {
                 return Some((slot, None));
             }
+
             if let Some(entry) = self.list.get(idx)
                 && entry.hash == hash
                 && entry.key.borrow() == key
             {
                 return Some((slot, Some(idx)));
             }
+
             slot = (slot + 1) & mask;
         }
+
         None
     }
 
@@ -158,6 +166,7 @@ where
         if self.buckets.is_empty() {
             return None;
         }
+
         let mask = self.buckets.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut slot = (hash as usize) & mask;
@@ -166,14 +175,17 @@ where
             if idx == EMPTY_BUCKET {
                 return Some((slot, None));
             }
+
             if let Some(entry) = self.list.get(idx)
                 && entry.hash == hash
                 && eq(&entry.key)
             {
                 return Some((slot, Some(idx)));
             }
+
             slot = (slot + 1) & mask;
         }
+
         None
     }
 
@@ -190,19 +202,24 @@ where
         #[allow(clippy::cast_possible_truncation)]
         let mut slot = (hash as usize) & mask;
         let mut found = None;
+
         for _ in 0..self.buckets.len() {
             let Some(&b) = self.buckets.get(slot) else {
                 break;
             };
+
             if b == target_idx {
                 found = Some(slot);
                 break;
             }
+
             if b == EMPTY_BUCKET {
                 break;
             }
+
             slot = (slot + 1) & mask;
         }
+
         if let Some(hole) = found {
             let list_ref = &self.list;
             backward_shift_delete(self.buckets, hole, |idx| {
@@ -223,6 +240,7 @@ where
         let (_, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         self.list.get(idx).map(|e| &e.value)
     }
 
@@ -238,6 +256,7 @@ where
         let (_, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let moved = self.list.move_to_front(idx);
         invariant!(moved);
         self.list.get(idx).map(|e| &e.value)
@@ -255,6 +274,7 @@ where
         let (_, Some(idx)) = self.probe_by(hash, eq)? else {
             return None;
         };
+
         let moved = self.list.move_to_front(idx);
         invariant!(moved);
         self.list.get(idx).map(|e| &e.value)
@@ -270,10 +290,12 @@ where
         let (hole, Some(idx)) = self.probe_by(hash, eq)? else {
             return None;
         };
+
         let list_ref = &self.list;
         backward_shift_delete(self.buckets, hole, |i| {
             list_ref.get(i).map_or(0, |e| e.hash)
         });
+
         self.list.remove(idx).map(|e| e.value)
     }
 
@@ -289,6 +311,7 @@ where
         let (_, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let moved = self.list.move_to_front(idx);
         invariant!(moved);
         self.list.get_mut(idx).map(|e| &mut e.value)
@@ -299,6 +322,7 @@ where
         if self.capacity() == 0 {
             return PutOutcome::ZeroCapacity { key, value };
         }
+
         let hash = hash_value(&self.hasher, &key);
         if let Some((_, Some(idx))) = self.probe(hash, &key) {
             let moved = self.list.move_to_front(idx);
@@ -333,6 +357,7 @@ where
                 *b = new_idx;
                 break;
             }
+
             slot = (slot + 1) & mask;
         }
 
@@ -352,10 +377,12 @@ where
         let (slot, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let list_ref = &self.list;
         backward_shift_delete(self.buckets, slot, |i| {
             list_ref.get(i).map_or(0, |e| e.hash)
         });
+
         self.list.remove(idx).map(|e| e.value)
     }
 
@@ -442,6 +469,7 @@ impl<'a, K, V, S> S3FifoCache<'a, K, V, S> {
         } else {
             0
         };
+
         let main_cap = capacity.saturating_sub(small_cap);
         let ghost_cap = main_cap;
         let num_buckets = bucket_table_len(capacity)?;
@@ -524,6 +552,7 @@ where
         if self.buckets.is_empty() {
             return None;
         }
+
         let mask = self.buckets.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut slot = (hash as usize) & mask;
@@ -532,6 +561,7 @@ where
             if idx == EMPTY_BUCKET {
                 return Some((slot, None));
             }
+
             if let Some(Some(node)) = self.nodes.as_slice().get(idx as usize)
                 && node.active
                 && node.hash == hash
@@ -539,8 +569,10 @@ where
             {
                 return Some((slot, Some(idx)));
             }
+
             slot = (slot + 1) & mask;
         }
+
         None
     }
 
@@ -556,8 +588,10 @@ where
                 *b = idx;
                 return;
             }
+
             slot = (slot + 1) & mask;
         }
+
         invariant!(false);
     }
 
@@ -567,19 +601,24 @@ where
         #[allow(clippy::cast_possible_truncation)]
         let mut slot = (hash as usize) & mask;
         let mut found = None;
+
         for _ in 0..self.buckets.len() {
             let Some(&b) = self.buckets.get(slot) else {
                 break;
             };
+
             if b == target_idx {
                 found = Some(slot);
                 break;
             }
+
             if b == EMPTY_BUCKET {
                 break;
             }
+
             slot = (slot + 1) & mask;
         }
+
         if let Some(hole) = found {
             let nodes_ref = self.nodes.as_slice();
             backward_shift_delete(self.buckets, hole, |idx| {
@@ -596,11 +635,13 @@ where
         if self.ghost_cap == 0 || self.ghost_set.contains(&hash) {
             return;
         }
+
         if self.ghost_ring.len() >= self.ghost_cap
             && let Some(old_h) = self.ghost_ring.pop()
         {
             let _ = self.ghost_set.remove(&old_h);
         }
+
         let _ = self.ghost_ring.try_push(hash);
         let _ = self.ghost_set.insert(hash);
     }
@@ -611,8 +652,10 @@ where
             if let Some(slot) = self.nodes.as_mut_slice().get_mut(idx as usize) {
                 *slot = Some(node);
             }
+
             return idx;
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let idx = self.nodes.len() as u32;
         let ok = self.nodes.try_push(Some(node)).is_ok();
@@ -641,6 +684,7 @@ where
                 }
                 _ => continue,
             };
+
             if action {
                 let _ = self.main.try_push(idx);
             } else {
@@ -656,6 +700,7 @@ where
                 return Some((node.key, node.value));
             }
         }
+
         None
     }
 
@@ -674,12 +719,14 @@ where
                 }
                 _ => continue,
             };
+
             if promote {
                 // Make room in main if full, then push promoted entry.
                 let mut evicted = None;
                 if self.main.len() >= self.main_cap {
                     evicted = self.evict_main();
                 }
+
                 let _ = self.main.try_push(idx);
                 if evicted.is_some() {
                     return evicted;
@@ -698,6 +745,7 @@ where
                 return Some((node.key, node.value));
             }
         }
+
         None
     }
 
@@ -708,9 +756,11 @@ where
         {
             return Some(ev);
         }
+
         if let Some(ev) = self.evict_main() {
             return Some(ev);
         }
+
         self.evict_small()
     }
 
@@ -726,6 +776,7 @@ where
         let (_, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         self.nodes
             .as_slice()
             .get(idx as usize)
@@ -745,6 +796,7 @@ where
         let (_, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let node = self
             .nodes
             .as_mut_slice()
@@ -766,6 +818,7 @@ where
         let (_, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let node = self
             .nodes
             .as_mut_slice()
@@ -780,6 +833,7 @@ where
         if self.capacity == 0 {
             return PutOutcome::ZeroCapacity { key, value };
         }
+
         let hash = hash_value(&self.hasher, &key);
         if let Some((_, Some(idx))) = self.probe(hash, &key)
             && let Some(Some(node)) = self.nodes.as_mut_slice().get_mut(idx as usize)
@@ -813,6 +867,7 @@ where
             queue: target_queue,
             active: true,
         });
+
         self.insert_bucket(hash, idx);
         match target_queue {
             QueueKind::Small => {
@@ -822,6 +877,7 @@ where
                 let _ = self.main.try_push(idx);
             }
         }
+
         self.len += 1;
         invariant!(self.len <= self.capacity);
 
@@ -841,6 +897,7 @@ where
         let (slot, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let nodes_ref = self.nodes.as_slice();
         backward_shift_delete(self.buckets, slot, |i| {
             nodes_ref
@@ -848,6 +905,7 @@ where
                 .and_then(Option::as_ref)
                 .map_or(0, |n| n.hash)
         });
+
         let node = self.free_slot(idx)?;
         self.len -= 1;
         Some(node.value)
@@ -866,6 +924,7 @@ where
                 }
             }
         }
+
         if self.main.is_full() {
             let n = self.main.len();
             for _ in 0..n {

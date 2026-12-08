@@ -26,11 +26,13 @@ fn fill_xxh_sanity_buf(buf: &mut [u8]) {
     const PRIME32: u64 = 2_654_435_761;
     const PRIME64: u64 = 11_400_714_785_074_694_797;
     let mut byte_gen = PRIME32;
+
     for slot in buf.iter_mut() {
         #[allow(clippy::cast_possible_truncation)]
         {
             *slot = (byte_gen >> 56) as u8;
         }
+
         byte_gen = byte_gen.wrapping_mul(PRIME64);
     }
 }
@@ -68,6 +70,7 @@ fn test_crc_vectors_and_combine() -> Result<(), i32> {
             desc[i] = (31 - i) as u8;
         }
     }
+
     check(crc32c(&asc) == 0x46DD_794E, 104)?;
     check(crc32c(&desc) == 0x113F_DB5C, 105)?;
 
@@ -142,6 +145,7 @@ fn test_siphash_vectors() -> Result<(), i32> {
     let k0 = u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
     let k1 = u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15]);
     let mut msg = [0u8; 64];
+
     for (i, slot) in msg.iter_mut().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         {
@@ -159,6 +163,7 @@ fn test_siphash_vectors() -> Result<(), i32> {
         (16, 0x3f2a_cc7f_57c2_9bdb),
         (63, 0x958a_324c_eb06_4572),
     ];
+
     for &(len, exp) in expected_24 {
         check(siphash24(k0, k1, &msg[..len]) == exp, 200)?;
 
@@ -168,6 +173,7 @@ fn test_siphash_vectors() -> Result<(), i32> {
         for &b in &msg[..len] {
             h.write(&[b]);
         }
+
         check(h.finish() == exp, 201)?;
     }
 
@@ -178,6 +184,7 @@ fn test_siphash_vectors() -> Result<(), i32> {
         (15, 0xd320_d86d_2a51_9956),
         (63, 0x9d19_9062_b7bb_b3a8),
     ];
+
     for &(len, exp) in expected_13 {
         check(siphash13(k0, k1, &msg[..len]) == exp, 202)?;
 
@@ -186,6 +193,7 @@ fn test_siphash_vectors() -> Result<(), i32> {
         for &b in &msg[..len] {
             h.write(&[b]);
         }
+
         check(h.finish() == exp, 203)?;
     }
 
@@ -280,6 +288,7 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
     let xxh3_lens: &[usize] = &[
         48, 80, 128, 129, 195, 240, 241, 403, 512, 1024, 2048, 2240, 2367,
     ];
+
     #[cfg(miri)]
     let xxh3_seeds: &[u64] = &[0u64];
     #[cfg(not(miri))]
@@ -290,11 +299,13 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
             let h128_base = xxh3_128_with_features(slice, seed, CpuFeatures::BASELINE);
             let h128_fast = xxh3_128_with_features(slice, seed, cached);
             check(h128_base == h128_fast, 313)?;
+
             if len > 240 {
                 #[allow(clippy::cast_possible_truncation)]
                 let lo64 = h128_fast as u64;
                 check(lo64 == xxh3_64_with_seed(slice, seed), 314)?;
             }
+
             let mut st = Xxh3Hasher128::with_seed(seed);
             st.update(slice);
             check(st.finalize() == h128_fast, 315)?;
@@ -305,6 +316,7 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
     let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
     let trials = if cfg!(miri) { 1 } else { 400 };
     let max_fuzz_len = if cfg!(miri) { 32 } else { buf.len() };
+
     for t in 0..trials {
         #[allow(clippy::cast_possible_truncation)]
         let len = (rng.next_u64() as usize) % max_fuzz_len;
@@ -314,6 +326,7 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
         let mut st64 = Xxh3Hasher64::with_seed(seed);
         let mut st128 = Xxh3Hasher128::with_seed(seed);
         let mut pos = 0usize;
+
         while pos < len {
             #[allow(clippy::cast_possible_truncation)]
             let step = ((rng.next_u64() as usize) % 300) + 1;
@@ -322,6 +335,7 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
             st128.update(&slice[pos..end]);
             pos = end;
         }
+
         check(st64.finalize() == xxh3_64_with_seed(slice, seed), 320)?;
         check(st128.finalize() == xxh3_128_with_seed(slice, seed), 321)?;
     }
@@ -341,15 +355,18 @@ fn test_consistent_hashing(args: &ProcessArgs) -> Result<(), i32> {
     check(jump_hash(12345, 0) == 0 && jump_hash(12345, 1) == 0, 400)?;
     let mut moved = 0usize;
     let samples = if cfg!(miri) { 24 } else { 10_000 };
+
     for k in 0..samples as u64 {
         let b10 = jump_hash(k, 10);
         let b11 = jump_hash(k, 11);
         check(b10 < 10 && b11 < 11, 401)?;
+
         if b10 != b11 {
             check(b11 == 10, 402)?;
             moved += 1;
         }
     }
+
     // ~1/11th of keys should move (allow generous tolerance for small miri sample)
     check(moved > 0 && moved < samples / 4, 403)?;
 
@@ -357,6 +374,7 @@ fn test_consistent_hashing(args: &ProcessArgs) -> Result<(), i32> {
     check(rendezvous_hash(42, &[]).is_none(), 404)?;
     let nodes = [100u64, 200, 300, 400, 500];
     let rend_samples = if cfg!(miri) { 16u64 } else { 200u64 };
+
     for k in 0..rend_samples {
         let idx = rendezvous_hash(k, &nodes).ok_or(405)?;
         check(idx < nodes.len(), 406)?;
@@ -371,6 +389,7 @@ fn test_consistent_hashing(args: &ProcessArgs) -> Result<(), i32> {
         MaglevTable::build_in(&mut arena, &mut scratch, &[], 97).is_err(),
         409,
     )?;
+
     check(
         matches!(
             MaglevTable::build_in(&mut arena, &mut scratch, &nodes, 100),
@@ -386,11 +405,13 @@ fn test_consistent_hashing(args: &ProcessArgs) -> Result<(), i32> {
     check(scratch.remaining() == scratch_before, 415)?;
     check(table.table_size() == m_prime, 412)?;
     let mut counts = [0u32; 5];
+
     for k in 0..(m_prime as u64) {
         let idx = table.lookup(k) as usize;
         check(idx < 5, 413)?;
         counts[idx] += 1;
     }
+
     let min_c = if cfg!(miri) { 2 } else { 45 };
     let max_c = if cfg!(miri) { 5 } else { 55 };
     for &c in &counts {
@@ -421,16 +442,19 @@ fn test_simd_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
                 == crc32c_with_features(0, tail, CpuFeatures::BASELINE),
             502,
         )?;
+
         check(
             crc32_with_features(0, tail, cached)
                 == crc32_with_features(0, tail, CpuFeatures::BASELINE),
             503,
         )?;
+
         check(
             xxh3_64_with_features(tail, 0, cached)
                 == xxh3_64_with_features(tail, 0, CpuFeatures::BASELINE),
             504,
         )?;
+
         check(
             xxh3_128_with_features(tail, 0, cached)
                 == xxh3_128_with_features(tail, 0, CpuFeatures::BASELINE),
@@ -461,6 +485,7 @@ fn test_adler32_xxh32_xxh64() -> Result<(), i32> {
     check(carbyne_hash::xxh32(&buf[..14], 0) == 0x1208_E7E2, 614)?;
     check(carbyne_hash::xxh32(&buf[..14], PRIME32) == 0x6AF1_D1FE, 615)?;
     check(carbyne_hash::xxh32(&buf[..222], 0) == 0x5BD1_1DBD, 616)?;
+
     check(
         carbyne_hash::xxh32(&buf[..222], PRIME32) == 0x5880_3C5F,
         617,
@@ -470,30 +495,37 @@ fn test_adler32_xxh32_xxh64() -> Result<(), i32> {
         carbyne_hash::xxh64(&buf[..0], 0) == 0xEF46_DB37_51D8_E999,
         620,
     )?;
+
     check(
         carbyne_hash::xxh64(&buf[..0], PRIME64) == 0xAC75_FDA2_929B_17EF,
         621,
     )?;
+
     check(
         carbyne_hash::xxh64(&buf[..1], 0) == 0xE934_A84A_DB05_2768,
         622,
     )?;
+
     check(
         carbyne_hash::xxh64(&buf[..1], PRIME64) == 0x5014_6076_43A9_B4C3,
         623,
     )?;
+
     check(
         carbyne_hash::xxh64(&buf[..14], 0) == 0x8282_DCC4_994E_35C8,
         624,
     )?;
+
     check(
         carbyne_hash::xxh64(&buf[..14], PRIME64) == 0xC3BD_6BF6_3DEB_6DF0,
         625,
     )?;
+
     check(
         carbyne_hash::xxh64(&buf[..222], 0) == 0xB641_AE8C_B691_C174,
         626,
     )?;
+
     check(
         carbyne_hash::xxh64(&buf[..222], PRIME64) == 0x20CB_8AB7_AE10_C14A,
         627,
@@ -504,21 +536,25 @@ fn test_adler32_xxh32_xxh64() -> Result<(), i32> {
         let mut a = carbyne_hash::Adler32::new();
         let mut h32 = carbyne_hash::Xxh32::new(PRIME32);
         let mut h64 = carbyne_hash::Xxh64::new(PRIME64);
+
         for chunk in buf[..222].chunks(split) {
             a.update(chunk);
             h32.update(chunk);
             h64.update(chunk);
         }
+
         check(a.finish() == carbyne_hash::adler32(&buf[..222]), 630)?;
         check(
             h32.finish() == carbyne_hash::xxh32(&buf[..222], PRIME32),
             631,
         )?;
+
         check(
             h64.finish() == carbyne_hash::xxh64(&buf[..222], PRIME64),
             632,
         )?;
     }
+
     Ok(())
 }
 

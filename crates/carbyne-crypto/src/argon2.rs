@@ -51,8 +51,10 @@ impl Zeroize for Argon2Block {
 pub enum Argon2Variant {
     /// Data-dependent indexing (maximum GPU resistance; vulnerable to side channels).
     Argon2d = 0,
+
     /// Data-independent indexing (side-channel resistant).
     Argon2i = 1,
+
     /// Hybrid (recommended default per RFC 9106 §4): side-channel resistant first half-pass,
     /// data-dependent thereafter.
     #[default]
@@ -64,12 +66,16 @@ pub enum Argon2Variant {
 pub struct Argon2Params {
     /// Variant (`Argon2id` recommended).
     pub variant: Argon2Variant,
+
     /// Memory cost in KiB (1 KiB = one [`Argon2Block`]; minimum `8 * lanes`).
     pub m_cost_kib: u32,
+
     /// Number of passes / iterations (`>= 1`).
     pub t_cost: u32,
+
     /// Degree of parallelism / lanes (`1..=2^24 - 1`).
     pub lanes: u32,
+
     /// Desired output tag length in bytes (`>= 4`).
     pub tag_len: u32,
 }
@@ -118,6 +124,7 @@ impl Argon2Params {
             lanes,
             tag_len,
         };
+
         match p.validate() {
             Ok(()) => Ok(p),
             Err(e) => Err(e),
@@ -129,18 +136,23 @@ impl Argon2Params {
         if self.lanes == 0 || self.lanes >= (1 << 24) {
             return Err(Argon2Error::InvalidLanes);
         }
+
         if self.t_cost == 0 {
             return Err(Argon2Error::InvalidTimeCost);
         }
+
         if self.tag_len < 4 {
             return Err(Argon2Error::InvalidTagLen);
         }
+
         let Some(min_mem) = self.lanes.checked_mul(8) else {
             return Err(Argon2Error::InvalidMemoryCost);
         };
+
         if self.m_cost_kib < min_mem {
             return Err(Argon2Error::InvalidMemoryCost);
         }
+
         Ok(())
     }
 
@@ -150,12 +162,15 @@ impl Argon2Params {
         if self.lanes == 0 {
             return 0;
         }
+
         let Some(unit) = self.lanes.checked_mul(SYNC_POINTS) else {
             return 0;
         };
+
         if unit == 0 {
             return 0;
         }
+
         ((self.m_cost_kib / unit) * unit) as usize
     }
 }
@@ -191,6 +206,7 @@ impl fmt::Display for Argon2Error {
             Self::PasswordMismatch => "Argon2 password verification tag mismatch",
             Self::Alloc(_) => "Argon2 scratch allocation failed",
         };
+
         f.write_str(msg)
     }
 }
@@ -215,6 +231,7 @@ pub fn argon2_with_workspace(
     if salt.len() < 8 {
         return Err(Argon2Error::SaltTooShort);
     }
+
     if u32::try_from(password.len()).is_err()
         || u32::try_from(salt.len()).is_err()
         || u32::try_from(secret.len()).is_err()
@@ -223,6 +240,7 @@ pub fn argon2_with_workspace(
     {
         return Err(Argon2Error::InputTooLong);
     }
+
     if out.len() != params.tag_len as usize {
         return Err(Argon2Error::OutputLenMismatch);
     }
@@ -261,6 +279,7 @@ pub fn argon2_with_workspace(
             bytes_to_block(&raw_block, slot);
         }
     }
+
     h0.zeroize();
     h0_ext.zeroize();
     raw_block.zeroize();
@@ -286,6 +305,7 @@ pub fn argon2_with_workspace(
                 } else {
                     0usize
                 };
+
                 let mut addr_counter = 0u64;
 
                 if data_independent {
@@ -313,6 +333,7 @@ pub fn argon2_with_workspace(
                             compress_g(&zero_block, &addr_input, &mut tmp_block, &mut r_scratch);
                             compress_g(&zero_block, &tmp_block, &mut addr_block, &mut r_scratch);
                         }
+
                         let val = addr_block.0.get(index % 128).copied().unwrap_or(0);
                         #[allow(clippy::cast_possible_truncation)]
                         (val as u32, (val >> 32) as u32)
@@ -361,6 +382,7 @@ pub fn argon2_with_workspace(
             }
         }
     }
+
     let mut final_bytes = [0u8; 1024];
     block_to_bytes(&final_block, &mut final_bytes);
     blake2b_long(&final_bytes, out);
@@ -397,6 +419,7 @@ pub fn argon2_in(
     let workspace = scope
         .alloc_zeroed::<Argon2Block>(n_blocks)
         .map_err(Argon2Error::Alloc)?;
+
     argon2_with_workspace(
         params,
         password,
@@ -422,6 +445,7 @@ pub fn argon2id_in(
     if params.variant != Argon2Variant::Argon2id {
         return Err(Argon2Error::InvalidVariant);
     }
+
     argon2_in(scratch, params, password, salt, &[], &[], out)
 }
 
@@ -439,10 +463,12 @@ pub fn argon2id_verify_in(
     if params.variant != Argon2Variant::Argon2id {
         return Err(Argon2Error::InvalidVariant);
     }
+
     params.validate()?;
     if expected_tag.len() != params.tag_len as usize {
         return Err(Argon2Error::OutputLenMismatch);
     }
+
     let n_blocks = params.required_blocks();
     let mut scope = scratch.scope();
     let workspace = scope
@@ -452,10 +478,12 @@ pub fn argon2id_verify_in(
         .alloc_zeroed::<u8>(expected_tag.len())
         .map_err(Argon2Error::Alloc)?;
     let res = argon2_with_workspace(params, password, salt, &[], &[], workspace, computed);
+
     if let Err(e) = res {
         computed.zeroize();
         return Err(e);
     }
+
     let ok = ct_eq(computed, expected_tag).to_bool();
     computed.zeroize();
     if ok {
@@ -476,6 +504,7 @@ fn compute_h0(
     let Some(mut h) = Blake2b::new(64) else {
         return [0u8; 64];
     };
+
     h.update(&params.lanes.to_le_bytes());
     h.update(&params.tag_len.to_le_bytes());
     h.update(&params.m_cost_kib.to_le_bytes());
@@ -504,6 +533,7 @@ fn blake2b_long(input: &[u8], out: &mut [u8]) {
             h.update(input);
             h.finalize_into(out);
         }
+
         return;
     }
 
@@ -513,25 +543,31 @@ fn blake2b_long(input: &[u8], out: &mut [u8]) {
         h.update(input);
         h.finalize_into(&mut v);
     }
+
     if let Some(dst) = out.get_mut(..32) {
         dst.copy_from_slice(&v[..32]);
     }
+
     let mut pos = 32usize;
     while out_len - pos > 64 {
         if let Some(mut h) = Blake2b::new(64) {
             h.update(&v);
             h.finalize_into(&mut v);
         }
+
         if let Some(dst) = out.get_mut(pos..pos + 32) {
             dst.copy_from_slice(&v[..32]);
         }
+
         pos += 32;
     }
+
     let rem = out_len - pos;
     if let (Some(mut h), Some(dst)) = (Blake2b::new(rem), out.get_mut(pos..)) {
         h.update(&v);
         h.finalize_into(dst);
     }
+
     v.zeroize();
 }
 

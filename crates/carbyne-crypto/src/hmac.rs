@@ -61,6 +61,7 @@ impl<D: Digest> Hmac<D> {
             assert!(D::BLOCK_LEN <= MAX_BLOCK_LEN);
             assert!(D::OUTPUT_LEN <= MAX_BLOCK_LEN);
         }
+
         let mut key_block = [0u8; MAX_BLOCK_LEN];
         let block_len = D::BLOCK_LEN;
 
@@ -70,6 +71,7 @@ impl<D: Digest> Hmac<D> {
             if let Some(dst) = key_block.get_mut(..h_bytes.len()) {
                 dst.copy_from_slice(h_bytes);
             }
+
             hashed.zeroize();
         } else if let Some(dst) = key_block.get_mut(..key.len()) {
             dst.copy_from_slice(key);
@@ -91,6 +93,7 @@ impl<D: Digest> Hmac<D> {
         if let Some(ip) = ipad.get(..block_len) {
             inner.update(ip);
         }
+
         if let Some(op) = opad.get(..block_len) {
             outer.update(op);
         }
@@ -169,12 +172,16 @@ impl<D: Digest> Hmac<D> {
 
 /// HMAC-SHA256 (RFC 2104 + FIPS 180-4).
 pub type HmacSha256 = Hmac<Sha256>;
+
 /// HMAC-SHA384 (RFC 2104 + FIPS 180-4).
 pub type HmacSha384 = Hmac<Sha384>;
+
 /// HMAC-SHA512 (RFC 2104 + FIPS 180-4).
 pub type HmacSha512 = Hmac<Sha512>;
+
 /// HMAC-SHA3-256 (RFC 2104 + FIPS 202).
 pub type HmacSha3_256 = Hmac<Sha3_256>;
+
 /// HMAC-SHA3-512 (RFC 2104 + FIPS 202).
 pub type HmacSha3_512 = Hmac<Sha3_512>;
 

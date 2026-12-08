@@ -14,8 +14,10 @@ use crate::{IoBuf, IoSlice, IoSliceMut};
 pub enum FrameStatus<T> {
     /// Complete frame ready for consumption.
     Ready(T),
+
     /// More bytes must be read from the transport before a full frame is present.
     NeedMore,
+
     /// Exceeded the caller's maximum frame length limit without finding the delimiter.
     ExceededLimit,
 }
@@ -25,6 +27,7 @@ pub enum FrameStatus<T> {
 pub enum DecodeOutcome<T> {
     /// Decoded `item` consuming `consumed` bytes from the front of the stream buffer.
     Complete { item: T, consumed: usize },
+
     /// Need at least `hint` additional bytes before decoding can succeed.
     NeedMore(usize),
 }
@@ -99,6 +102,7 @@ impl<'pool> StreamBuf<'pool> {
         let Some(buf) = &self.buf else {
             return &[];
         };
+
         buf.as_slice().get(self.read_pos..).unwrap_or(&[])
     }
 
@@ -134,9 +138,11 @@ impl<'pool> StreamBuf<'pool> {
         let Some(buf) = &mut self.buf else {
             return;
         };
+
         let avail = buf.len().saturating_sub(self.read_pos);
         let take = n.min(avail);
         self.read_pos += take;
+
         if self.read_pos >= buf.len() {
             self.read_pos = 0;
             buf.clear();
@@ -149,15 +155,18 @@ impl<'pool> StreamBuf<'pool> {
         let Some(buf) = &mut self.buf else {
             return;
         };
+
         if self.read_pos == 0 {
             return;
         }
+
         let total = buf.len();
         if self.read_pos >= total {
             self.read_pos = 0;
             buf.clear();
             return;
         }
+
         let unread = total - self.read_pos;
         buf.as_mut_slice().copy_within(self.read_pos..total, 0);
         buf.truncate(unread);
@@ -178,9 +187,11 @@ impl<'pool> StreamBuf<'pool> {
         if data.len() > self.spare_tail() {
             self.compact();
         }
+
         let Some(buf) = &mut self.buf else {
             return Err(CapError);
         };
+
         buf.put_slice(data)
     }
 
@@ -201,13 +212,16 @@ impl<'pool> StreamBuf<'pool> {
         if self.spare_tail() == 0 {
             self.compact();
         }
+
         let buf = self.buf.take()?;
         let start = buf.len();
         let cap = buf.capacity();
+
         if start >= cap {
             self.buf = Some(buf);
             return None;
         }
+
         match buf.slice_mut(start..cap) {
             Ok(slice) => Some(slice),
             Err((_, recovered)) => {
@@ -224,6 +238,7 @@ impl<'pool> StreamBuf<'pool> {
         if self.read_pos > buf.len() {
             self.read_pos = buf.len();
         }
+
         self.buf = Some(buf);
     }
 
@@ -234,15 +249,19 @@ impl<'pool> StreamBuf<'pool> {
         let search_len = data.len().min(max_len.saturating_add(2));
         let window = data.get(..search_len).unwrap_or(data);
         let mut i = 0usize;
+
         while i + 1 < window.len() {
             if window.get(i).copied() == Some(b'\r') && window.get(i + 1).copied() == Some(b'\n') {
                 if i > max_len {
                     return FrameStatus::ExceededLimit;
                 }
+
                 return FrameStatus::Ready(window.get(..i).unwrap_or(&[]));
             }
+
             i += 1;
         }
+
         if data.len() >= max_len.saturating_add(2)
             || (data.len() == max_len.saturating_add(1) && data.last().copied() != Some(b'\r'))
         {
@@ -261,6 +280,7 @@ impl<'pool> StreamBuf<'pool> {
         if let Some(pos) = window.iter().position(|&b| b == delim) {
             return FrameStatus::Ready(window.get(..=pos).unwrap_or(&[]));
         }
+
         if data.len() >= max_len {
             FrameStatus::ExceededLimit
         } else {
@@ -323,6 +343,7 @@ impl<'pool> WriteBuf<'pool> {
         let Some(buf) = &self.buf else {
             return &[];
         };
+
         buf.as_slice().get(self.sent_pos..).unwrap_or(&[])
     }
 
@@ -363,9 +384,11 @@ impl<'pool> WriteBuf<'pool> {
             self.sent_pos = 0;
             return;
         };
+
         if self.sent_pos == 0 {
             return;
         }
+
         let total = buf.len();
         if self.sent_pos >= total {
             buf.clear();
@@ -374,6 +397,7 @@ impl<'pool> WriteBuf<'pool> {
             buf.as_mut_slice().copy_within(self.sent_pos..total, 0);
             buf.truncate(rem);
         }
+
         self.sent_pos = 0;
     }
 
@@ -383,9 +407,11 @@ impl<'pool> WriteBuf<'pool> {
         if src.len() > self.remaining() && self.sent_pos > 0 {
             self.compact();
         }
+
         let Some(buf) = &mut self.buf else {
             return Err(CapError);
         };
+
         buf.put_slice(src)
     }
 
@@ -402,6 +428,7 @@ impl<'pool> WriteBuf<'pool> {
             self.sent_pos = 0;
             return;
         };
+
         let avail = buf.len().saturating_sub(self.sent_pos);
         self.sent_pos += n.min(avail);
         if self.sent_pos >= buf.len() {
@@ -419,6 +446,7 @@ impl<'pool> WriteBuf<'pool> {
             self.buf = Some(buf);
             return None;
         }
+
         match buf.slice(self.sent_pos..end) {
             Ok(slice) => Some(slice),
             Err((_, recovered)) => {

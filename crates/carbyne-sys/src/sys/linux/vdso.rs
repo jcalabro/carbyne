@@ -27,11 +27,13 @@ const ET_DYN: u16 = 3;
 
 #[cfg(target_arch = "x86_64")]
 const EXPECTED_MACHINE: u16 = 62; // EM_X86_64
+
 #[cfg(target_arch = "aarch64")]
 const EXPECTED_MACHINE: u16 = 183; // EM_AARCH64
 
 #[cfg(target_arch = "x86_64")]
 const TARGET_SYM: &[u8] = b"__vdso_clock_gettime";
+
 #[cfg(target_arch = "aarch64")]
 const TARGET_SYM: &[u8] = b"__kernel_clock_gettime";
 
@@ -137,6 +139,7 @@ fn parse_phdr(bytes: &[u8], off: usize) -> Option<Elf64Phdr> {
     if !off.is_multiple_of(8) {
         return None;
     }
+
     let slice = bytes.get(off..off.checked_add(ELF64_PHDR_SIZE)?)?;
     Some(Elf64Phdr {
         p_type: read_u32_le(slice, 0)?,
@@ -178,12 +181,14 @@ impl<'a> LoadMap<'a> {
         let Some(slot) = self.segs.get_mut(self.len) else {
             return false;
         };
+
         *slot = LoadSeg {
             start,
             end,
             flags,
             data,
         };
+
         self.len += 1;
         true
     }
@@ -199,8 +204,10 @@ impl<'a> LoadMap<'a> {
                 let rel = off - seg.start;
                 return seg.data.get(rel..rel.checked_add(size)?);
             }
+
             i += 1;
         }
+
         None
     }
 
@@ -212,6 +219,7 @@ impl<'a> LoadMap<'a> {
         if !off.is_multiple_of(4) {
             return None;
         }
+
         let s = self.slice_at(off, 4)?;
         read_u32_le(s, 0)
     }
@@ -220,6 +228,7 @@ impl<'a> LoadMap<'a> {
         if !off.is_multiple_of(8) {
             return None;
         }
+
         let s = self.slice_at(off, ELF64_DYN_SIZE)?;
         Some(Elf64Dyn {
             d_tag: read_i64_le(s, 0)?,
@@ -231,6 +240,7 @@ impl<'a> LoadMap<'a> {
         if !off.is_multiple_of(8) {
             return None;
         }
+
         let s = self.slice_at(off, ELF64_SYM_SIZE)?;
         Some(Elf64Sym {
             st_name: read_u32_le(s, 0)?,
@@ -255,8 +265,10 @@ impl<'a> LoadMap<'a> {
             {
                 return true;
             }
+
             i += 1;
         }
+
         false
     }
 }
@@ -272,6 +284,7 @@ fn sym_name_matches(
     let Some(end_in_strtab) = name_off.checked_add(needed) else {
         return false;
     };
+
     if end_in_strtab > strsz {
         return false;
     }
@@ -279,6 +292,7 @@ fn sym_name_matches(
     let Some(start) = strtab_off.checked_add(name_off) else {
         return false;
     };
+
     let Some(bytes) = load_map.slice_at(start, needed) else {
         return false;
     };
@@ -286,6 +300,7 @@ fn sym_name_matches(
     let Some((prefix, nul)) = bytes.split_at_checked(TARGET_SYM.len()) else {
         return false;
     };
+
     prefix == TARGET_SYM && nul == [0]
 }
 
@@ -326,9 +341,11 @@ const fn sysv_hash(name: &[u8]) -> u32 {
         if g != 0 {
             h ^= g >> 24;
         }
+
         h &= !g;
         i += 1;
     }
+
     h
 }
 
@@ -341,6 +358,7 @@ const fn gnu_hash(name: &[u8]) -> u32 {
         h = h.wrapping_shl(5).wrapping_add(h).wrapping_add(b as u32);
         i += 1;
     }
+
     h
 }
 
@@ -394,6 +412,7 @@ where
             if base_vaddr.is_some() {
                 return None;
             }
+
             base_vaddr = Some(ph.p_vaddr);
         } else if ph.p_type == PT_DYNAMIC {
             dyn_vaddr = Some(ph.p_vaddr);
@@ -412,12 +431,14 @@ where
             if ph.p_filesz > ph.p_memsz {
                 return None;
             }
+
             let rel = ph.p_vaddr.checked_sub(base_vaddr)?;
             // In an in-memory kernel vDSO mapping, `ehdr + rel` only matches file content when
             // `rel == p_offset` (no unshifted file-to-VA skew).
             if rel != ph.p_offset {
                 return None;
             }
+
             let start = usize::try_from(rel).ok()?;
             let len = usize::try_from(ph.p_filesz).ok()?;
             let end = start.checked_add(len)?;
@@ -436,6 +457,7 @@ where
     if !load_map.contains_range(dyn_off, dyn_filesz) {
         return None;
     }
+
     let dyn_count = (dyn_filesz / ELF64_DYN_SIZE).min(MAX_DYN_ENTRIES);
 
     let mut strtab_off: Option<usize> = None;
@@ -475,6 +497,7 @@ where
     if !load_map.contains_range(strtab_off, strsz) {
         return None;
     }
+
     if syment.is_some_and(|s| s != ELF64_SYM_SIZE) {
         return None;
     }
@@ -504,6 +527,7 @@ pub(crate) fn resolve_clock_gettime_offset_from_slice(image: &[u8]) -> Option<us
     if !image.as_ptr().addr().is_multiple_of(8) {
         return None;
     }
+
     let initial_limit = image.len().min(MIN_PAGE_BYTES);
     let initial_page = image.get(..initial_limit)?;
     let ehdr_addr = image.as_ptr().addr() as u64;

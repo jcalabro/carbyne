@@ -13,8 +13,10 @@ use crate::hist::HdrHist;
 pub enum MetricsError {
     /// Metric name failed Prometheus/OpenMetrics syntax `[a-zA-Z_:][a-zA-Z0-9_:]*`.
     InvalidMetricName,
+
     /// Label name failed `[a-zA-Z_][a-zA-Z0-9_]*`.
     InvalidLabelName,
+
     /// Output [`ByteBuf`] lacked capacity.
     OutputTooSmall,
 }
@@ -128,6 +130,7 @@ impl Ewma {
         } else {
             alpha
         };
+
         Self {
             alpha: clamped,
             value: 0.0,
@@ -146,6 +149,7 @@ impl Ewma {
             self.value = sample;
             self.initialized = true;
         }
+
         self.value
     }
 
@@ -160,6 +164,7 @@ impl Ewma {
             self.last_update = Some(now);
             return self.value;
         }
+
         let dt_ns = self
             .last_update
             .map_or(0, |prev| now.saturating_duration_since(prev).as_nanos());
@@ -200,9 +205,11 @@ fn valid_metric_name(name: &str) -> bool {
     let Some(first) = iter.next() else {
         return false;
     };
+
     if !(first.is_ascii_alphabetic() || first == b'_' || first == b':') {
         return false;
     }
+
     iter.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
 }
 
@@ -212,9 +219,11 @@ fn valid_label_name(name: &str) -> bool {
     let Some(first) = iter.next() else {
         return false;
     };
+
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
+
     iter.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -241,6 +250,7 @@ fn write_escaped(out: &mut ByteBuf<'_>, s: &str, escape_quote: bool) -> Result<(
             }
         }
     }
+
     Ok(())
 }
 
@@ -252,15 +262,18 @@ fn write_labels(
     if labels.is_empty() && extra_le.is_none() {
         return Ok(());
     }
+
     out.put_u8(b'{').map_err(|_| MetricsError::OutputTooSmall)?;
     let mut first = true;
     for &(k, v) in labels {
         if !valid_label_name(k) {
             return Err(MetricsError::InvalidLabelName);
         }
+
         if !first {
             out.put_u8(b',').map_err(|_| MetricsError::OutputTooSmall)?;
         }
+
         first = false;
         let _ = out
             .put_slice(k.as_bytes())
@@ -271,10 +284,12 @@ fn write_labels(
         write_escaped(out, v, true)?;
         out.put_u8(b'"').map_err(|_| MetricsError::OutputTooSmall)?;
     }
+
     if let Some(le) = extra_le {
         if !first {
             out.put_u8(b',').map_err(|_| MetricsError::OutputTooSmall)?;
         }
+
         let _ = out
             .put_slice(b"le=\"")
             .map_err(|_| MetricsError::OutputTooSmall)?;
@@ -283,6 +298,7 @@ fn write_labels(
             .map_err(|_| MetricsError::OutputTooSmall)?;
         out.put_u8(b'"').map_err(|_| MetricsError::OutputTooSmall)?;
     }
+
     out.put_u8(b'}').map_err(|_| MetricsError::OutputTooSmall)?;
     Ok(())
 }
@@ -334,6 +350,7 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
         if !valid_metric_name(name) {
             return Err(MetricsError::InvalidMetricName);
         }
+
         let _ = self
             .out
             .put_slice(b"# HELP ")
@@ -377,6 +394,7 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
         if !valid_metric_name(name) {
             return Err(MetricsError::InvalidMetricName);
         }
+
         let _ = self
             .out
             .put_slice(name.as_bytes())
@@ -395,6 +413,7 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
         if !valid_metric_name(name) {
             return Err(MetricsError::InvalidMetricName);
         }
+
         let _ = self
             .out
             .put_slice(name.as_bytes())
@@ -422,16 +441,19 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
         let mut cursor_acc = 0u64;
         let mut prev_bound = 0u64;
         let mut monotonic = true;
+
         for (i, &bound) in bucket_bounds.iter().enumerate() {
             if i > 0 && bound < prev_bound {
                 monotonic = false;
             }
+
             prev_bound = bound;
             let count = if monotonic {
                 hist.advance_count_le(bound, &mut cursor_idx, &mut cursor_acc)
             } else {
                 hist.count_le(bound)
             };
+
             let le_str = fmt_u64_stack(bound, &mut num_buf);
             let _ = self
                 .out
@@ -444,6 +466,7 @@ impl<'a, 'b> OpenMetricsWriter<'a, 'b> {
             write_labels(self.out, labels, Some(le_str))?;
             writeln!(self.out, " {count}").map_err(|_| MetricsError::OutputTooSmall)?;
         }
+
         // +Inf bucket
         let _ = self
             .out
@@ -498,10 +521,12 @@ fn fmt_u64_stack(mut v: u64, buf: &mut [u8; 24]) -> &str {
         if let Some(slot) = buf.get_mut(pos) {
             *slot = b'0' + (v % 10) as u8;
         }
+
         v /= 10;
         if v == 0 {
             break;
         }
     }
+
     core::str::from_utf8(buf.get(pos..).unwrap_or(b"0")).unwrap_or("0")
 }

@@ -25,8 +25,10 @@ const fn build_decode_table(alphabet: &[u8; 64]) -> [u8; 256] {
         {
             table[alphabet[i] as usize] = i as u8;
         }
+
         i += 1;
     }
+
     table
 }
 
@@ -95,6 +97,7 @@ impl Base64Config {
         let Some(base) = full.checked_mul(4) else {
             return None;
         };
+
         let tail = if rem == 0 {
             0
         } else if self.pad {
@@ -102,6 +105,7 @@ impl Base64Config {
         } else {
             rem + 1
         };
+
         base.checked_add(tail)
     }
 
@@ -119,9 +123,11 @@ impl Base64Config {
         if needed > out.remaining() {
             return Err(CapError);
         }
+
         let alph = self.alphabet;
         let (blocks, rest_src) = src.as_chunks::<48>();
         let mut batch = [0u8; 64];
+
         for block in blocks {
             let mut oi = 0usize;
             for &[b0, b1, b2] in block.as_chunks::<3>().0 {
@@ -132,6 +138,7 @@ impl Base64Config {
                 batch[oi + 3] = alph[(n & 0x3F) as usize];
                 oi += 4;
             }
+
             let _ = out.put_slice(&batch)?;
         }
 
@@ -145,6 +152,7 @@ impl Base64Config {
             batch[oi + 3] = alph[(n & 0x3F) as usize];
             oi += 4;
         }
+
         if oi > 0 {
             let _ = out.put_slice(&batch[..oi])?;
         }
@@ -154,6 +162,7 @@ impl Base64Config {
                 let n = u32::from(*b0) << 16;
                 let c0 = alph[((n >> 18) & 0x3F) as usize];
                 let c1 = alph[((n >> 12) & 0x3F) as usize];
+
                 if self.pad {
                     let _ = out.put_slice(&[c0, c1, b'=', b'='])?;
                 } else {
@@ -165,6 +174,7 @@ impl Base64Config {
                 let c0 = alph[((n >> 18) & 0x3F) as usize];
                 let c1 = alph[((n >> 12) & 0x3F) as usize];
                 let c2 = alph[((n >> 6) & 0x3F) as usize];
+
                 if self.pad {
                     let _ = out.put_slice(&[c0, c1, c2, b'='])?;
                 } else {
@@ -184,10 +194,12 @@ impl Base64Config {
         if src.is_empty() {
             return Ok(0);
         }
+
         let body = if self.pad {
             if !src.len().is_multiple_of(4) {
                 return Err(Base64Error::InvalidLength);
             }
+
             if src.ends_with(b"==") {
                 src.get(..src.len() - 2).unwrap_or(&[])
             } else if src.ends_with(b"=") {
@@ -199,6 +211,7 @@ impl Base64Config {
             if src.ends_with(b"=") {
                 return Err(Base64Error::InvalidPadding);
             }
+
             src
         };
 
@@ -206,6 +219,7 @@ impl Base64Config {
         if rem_len == 1 {
             return Err(Base64Error::InvalidLength);
         }
+
         let out_len = (body.len() / 4) * 3 + if rem_len == 0 { 0 } else { rem_len - 1 };
         if out_len > out.remaining() {
             return Err(Base64Error::Capacity);
@@ -215,6 +229,7 @@ impl Base64Config {
         let tbl = self.decode_table;
         let (blocks, rest_body) = body.as_chunks::<64>();
         let mut batch = [0u8; 48];
+
         for (bi, block) in blocks.iter().enumerate() {
             let mut oi = 0usize;
             for (qi, &[c0, c1, c2, c3]) in block.as_chunks::<4>().0.iter().enumerate() {
@@ -222,6 +237,7 @@ impl Base64Config {
                 let v1 = tbl[usize::from(c1)];
                 let v2 = tbl[usize::from(c2)];
                 let v3 = tbl[usize::from(c3)];
+
                 if (v0 | v1 | v2 | v3) == INVALID {
                     let bad_off = invalid_quad_offset(v0, v1, v2);
                     out.truncate(saved);
@@ -229,6 +245,7 @@ impl Base64Config {
                         offset: bi * 64 + qi * 4 + bad_off,
                     });
                 }
+
                 let n = (u32::from(v0) << 18)
                     | (u32::from(v1) << 12)
                     | (u32::from(v2) << 6)
@@ -238,6 +255,7 @@ impl Base64Config {
                 batch[oi + 2] = n as u8;
                 oi += 3;
             }
+
             if out.put_slice(&batch).is_err() {
                 out.truncate(saved);
                 return Err(Base64Error::Capacity);
@@ -247,11 +265,13 @@ impl Base64Config {
         let base_off = blocks.len() * 64;
         let (quads, tail) = rest_body.as_chunks::<4>();
         let mut oi = 0usize;
+
         for (qi, &[c0, c1, c2, c3]) in quads.iter().enumerate() {
             let v0 = tbl[usize::from(c0)];
             let v1 = tbl[usize::from(c1)];
             let v2 = tbl[usize::from(c2)];
             let v3 = tbl[usize::from(c3)];
+
             if (v0 | v1 | v2 | v3) == INVALID {
                 let bad_off = invalid_quad_offset(v0, v1, v2);
                 out.truncate(saved);
@@ -259,6 +279,7 @@ impl Base64Config {
                     offset: base_off + qi * 4 + bad_off,
                 });
             }
+
             let n = (u32::from(v0) << 18)
                 | (u32::from(v1) << 12)
                 | (u32::from(v2) << 6)
@@ -268,6 +289,7 @@ impl Base64Config {
             batch[oi + 2] = n as u8;
             oi += 3;
         }
+
         if oi > 0 && out.put_slice(&batch[..oi]).is_err() {
             out.truncate(saved);
             return Err(Base64Error::Capacity);
@@ -309,14 +331,17 @@ fn decode_tail(
             if v0 == INVALID {
                 return Err(Base64Error::InvalidChar { offset: tail_base });
             }
+
             if v1 == INVALID {
                 return Err(Base64Error::InvalidChar {
                     offset: tail_base + 1,
                 });
             }
+
             if (v1 & 0x0F) != 0 {
                 return Err(Base64Error::NonCanonicalTrailingBits);
             }
+
             out.put_u8((v0 << 2) | (v1 >> 4))
                 .map_err(|_| Base64Error::Capacity)
         }
@@ -324,6 +349,7 @@ fn decode_tail(
             let v0 = tbl.get(usize::from(*c0)).copied().unwrap_or(INVALID);
             let v1 = tbl.get(usize::from(*c1)).copied().unwrap_or(INVALID);
             let v2 = tbl.get(usize::from(*c2)).copied().unwrap_or(INVALID);
+
             if v0 == INVALID || v1 == INVALID || v2 == INVALID {
                 let off = if v0 == INVALID {
                     0
@@ -332,13 +358,16 @@ fn decode_tail(
                 } else {
                     2
                 };
+
                 return Err(Base64Error::InvalidChar {
                     offset: tail_base + off,
                 });
             }
+
             if (v2 & 0x03) != 0 {
                 return Err(Base64Error::NonCanonicalTrailingBits);
             }
+
             let b0 = (v0 << 2) | (v1 >> 4);
             let b1 = (v1 << 4) | (v2 >> 2);
             let _ = out

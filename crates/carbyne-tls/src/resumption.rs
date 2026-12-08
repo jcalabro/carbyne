@@ -24,19 +24,25 @@ use carbyne_net::IpAddr;
 
 /// RFC 8446 §4.6.1 hard maximum ticket lifetime (7 days in seconds).
 pub const MAX_TICKET_LIFETIME_SECS: u32 = 604_800;
+
 /// Default [`TicketKeyRing`] STEK rotation interval (`3,600` seconds = 1 hour).
 pub const DEFAULT_STEK_ROTATION_SECS: u32 = 3_600;
+
 /// Default issued session ticket lifetime (`43,200` seconds = 12 hours).
 pub const DEFAULT_TICKET_LIFETIME_SECS: u32 = 43_200;
+
 /// Public STEK identifier length (`16` bytes, bound as AEAD AAD).
 pub const STEK_KEY_NAME_LEN: usize = 16;
+
 /// Maximum serialized opaque ticket size stored by [`TlsSessionCache`] (`1,024` bytes).
 pub const MAX_SESSION_TICKET_LEN: usize = 1024;
+
 /// Maximum single-use tickets queued per origin inside one [`TlsSessionCache`] slot.
 pub const MAX_TICKETS_PER_ORIGIN: usize = 2;
 
 const TICKET_FORMAT_VERSION: u8 = 1;
 const TICKET_PLAINTEXT_LEN: usize = 88;
+
 /// Total wire length of an `carbyne-tls` stateless ticket (`16` `key_name` + `12` nonce + `88` ct + `16` tag).
 pub const STATELESS_TICKET_WIRE_LEN: usize = STEK_KEY_NAME_LEN + 12 + TICKET_PLAINTEXT_LEN + 16;
 
@@ -48,9 +54,11 @@ const TICKET_FLAG_HAS_SNI: u8 = 1 << 1;
 pub enum ResumptionPolicy {
     /// Disable session ticket issuance and PSK resumption completely.
     Disabled,
+
     /// Enable `psk_dhe_ke` resumption only when mTLS client certificates are NOT required (default).
     #[default]
     ServerAuthOnly,
+
     /// Explicitly allow `psk_dhe_ke` resumption even when `ServerConfig::client_trust_store` is configured,
     /// carrying the `peer_authenticated` bit across the STEK-authenticated ticket.
     AllowMtlsResumption,
@@ -76,11 +84,13 @@ pub(crate) fn canonical_host_tag_128_with<C: CryptoProvider>(host: &str) -> [u8;
     for (dst, &b) in lower.iter_mut().zip(host.as_bytes().iter()) {
         *dst = b.to_ascii_lowercase();
     }
+
     let digest = C::Sha256::digest(lower.get(..n).unwrap_or(&[]));
     let mut out = [0u8; 16];
     if let Some(src) = digest.get(..16) {
         out.copy_from_slice(src);
     }
+
     out
 }
 
@@ -134,6 +144,7 @@ impl<C: CryptoProvider> TicketKeyWith<C> {
         rng.fill_bytes(raw_key.expose_secret_mut());
         rng.fill_bytes(nonce_base.expose_secret_mut());
         let aead = C::Aes256Gcm::new(raw_key.expose_secret());
+
         Self {
             key_name,
             aead,
@@ -211,6 +222,7 @@ impl<C: CryptoProvider> Zeroize for TicketKeyRingWith<C> {
         if let Some(prev) = self.previous.as_mut() {
             prev.zeroize();
         }
+
         self.previous = None;
     }
 }
@@ -296,10 +308,12 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
         if elapsed < rot && !worn_out {
             return false;
         }
+
         let mut next_key = TicketKeyWith::<C>::generate(now, rng);
         while next_key.key_name == self.current.key_name {
             rng.fill_bytes(&mut next_key.key_name);
         }
+
         if elapsed >= rot.saturating_mul(2) {
             self.previous = None;
             self.current = next_key;
@@ -307,6 +321,7 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
             let old_current = core::mem::replace(&mut self.current, next_key);
             self.previous = Some(old_current);
         }
+
         true
     }
 
@@ -329,23 +344,27 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
         if self.current.next_counter >= AES_GCM_MAX_RECORDS {
             return None;
         }
+
         let ctr = self.current.next_counter;
         self.current.next_counter = ctr.wrapping_add(1);
 
         let mut hedge4 = [0u8; 4];
         rng.fill_bytes(&mut hedge4);
         let mut nonce = *self.current.nonce_base.expose_secret();
+
         for i in 0..4 {
             if let (Some(d), Some(&h)) = (nonce.get_mut(i), hedge4.get(i)) {
                 *d ^= h;
             }
         }
+
         let ctr_be = ctr.to_be_bytes();
         for i in 0..8 {
             if let (Some(d), Some(&c)) = (nonce.get_mut(4 + i), ctr_be.get(i)) {
                 *d ^= c;
             }
         }
+
         hedge4.zeroize();
 
         let max_key_window = i64::from(self.rotation_interval_secs)
@@ -360,26 +379,33 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
         let suite_be = suite.to_u16().to_be_bytes();
         pt[1] = suite_be[0];
         pt[2] = suite_be[1];
+
         #[allow(clippy::cast_possible_truncation)]
         {
             pt[3] = psk.len() as u8;
         }
+
         if let Some(dst) = pt.get_mut(4..4 + psk.len()) {
             dst.copy_from_slice(psk.as_bytes());
         }
+
         if let Some(dst) = pt.get_mut(52..60) {
             dst.copy_from_slice(&now.secs().to_be_bytes());
         }
+
         if let Some(dst) = pt.get_mut(60..64) {
             dst.copy_from_slice(&effective_lifetime.to_be_bytes());
         }
+
         if let Some(dst) = pt.get_mut(64..68) {
             dst.copy_from_slice(&ticket_age_add.to_be_bytes());
         }
+
         let mut flags = 0u8;
         if peer_authenticated {
             flags |= TICKET_FLAG_PEER_AUTH;
         }
+
         if let Some(host) = sni {
             flags |= TICKET_FLAG_HAS_SNI;
             let tag = canonical_host_tag_128_with::<C>(host);
@@ -387,6 +413,7 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
                 dst.copy_from_slice(&tag);
             }
         }
+
         pt[84] = flags;
 
         let tag_res =
@@ -402,15 +429,19 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
         if let Some(dst) = out.get_mut(0..16) {
             dst.copy_from_slice(&self.current.key_name);
         }
+
         if let Some(dst) = out.get_mut(16..28) {
             dst.copy_from_slice(&nonce);
         }
+
         if let Some(dst) = out.get_mut(28..28 + TICKET_PLAINTEXT_LEN) {
             dst.copy_from_slice(&pt);
         }
+
         if let Some(dst) = out.get_mut(28 + TICKET_PLAINTEXT_LEN..STATELESS_TICKET_WIRE_LEN) {
             dst.copy_from_slice(&tag);
         }
+
         pt.zeroize();
         nonce.zeroize();
         Some(effective_lifetime)
@@ -431,6 +462,7 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
         if wire.len() != STATELESS_TICKET_WIRE_LEN {
             return None;
         }
+
         let key_name = wire.first_chunk::<STEK_KEY_NAME_LEN>()?;
         let nonce = wire.get(16..28)?.first_chunk::<12>()?;
         let ct_src = wire.get(28..28 + TICKET_PLAINTEXT_LEN)?;
@@ -471,25 +503,30 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
             if buf[0] != TICKET_FORMAT_VERSION {
                 return None;
             }
+
             let suite = CipherSuite::from_u16(u16::from_be_bytes([buf[1], buf[2]]))?;
             let psk_len = usize::from(buf[3]);
             if psk_len != suite.hash_len() || psk_len > MAX_HASH_LEN {
                 return None;
             }
+
             let issued_secs = i64::from_be_bytes(*buf.get(52..60)?.first_chunk::<8>()?);
             let lifetime_secs = u32::from_be_bytes(*buf.get(60..64)?.first_chunk::<4>()?);
             if lifetime_secs == 0 || lifetime_secs > MAX_TICKET_LIFETIME_SECS {
                 return None;
             }
+
             if now.secs() < issued_secs
                 || now.secs().saturating_sub(issued_secs) > i64::from(lifetime_secs)
             {
                 return None;
             }
+
             let ticket_age_add = u32::from_be_bytes(*buf.get(64..68)?.first_chunk::<4>()?);
             let sni_tag = buf.get(68..84)?.first_chunk::<16>()?;
             let flags = buf[84];
             let ticket_has_sni = (flags & TICKET_FLAG_HAS_SNI) != 0;
+
             match (ticket_has_sni, client_hello_sni) {
                 (true, Some(s)) => {
                     let expected_tag = canonical_host_tag_128_with::<C>(s);
@@ -511,6 +548,7 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
                 peer_authenticated: (flags & TICKET_FLAG_PEER_AUTH) != 0,
             })
         })();
+
         buf.zeroize();
         parsed
     }
@@ -531,6 +569,7 @@ impl SessionCacheKey {
         if let Ok(sn) = ServerName::parse(host) {
             return Self::from_server_name_with::<C>(&sn, port);
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let host_len = host.len().min(253) as u8;
         Self {
@@ -652,6 +691,7 @@ impl CachedSessionTicket {
         if self.lifetime_secs == 0 || self.ticket.is_empty() {
             return false;
         }
+
         let age = now.secs().saturating_sub(self.received_at.secs());
         now.secs() >= self.received_at.secs() && age <= (self.lifetime_secs as i64)
     }
@@ -743,6 +783,7 @@ impl<'a> TlsSessionCache<'a> {
                 }
             }
         }
+
         n
     }
 
@@ -760,6 +801,7 @@ impl<'a> TlsSessionCache<'a> {
             ticket.zeroize();
             return;
         }
+
         ticket.lifetime_secs = ticket.lifetime_secs.min(MAX_TICKET_LIFETIME_SECS);
         self.clock_gen = self.clock_gen.wrapping_add(1);
         let touch = self.clock_gen;
@@ -778,6 +820,7 @@ impl<'a> TlsSessionCache<'a> {
                     slot.tickets[0] = slot.tickets[1].take();
                     slot.tickets[1] = Some(ticket);
                 }
+
                 return;
             }
         }
@@ -802,6 +845,7 @@ impl<'a> TlsSessionCache<'a> {
                 Some(_) => {}
             }
         }
+
         if let Some(dst) = self.slots.get_mut(target_idx) {
             let mut new_slot = OriginTicketSlot::empty();
             new_slot.key = key;
@@ -831,9 +875,11 @@ impl<'a> TlsSessionCache<'a> {
             let Some(slot) = slot_opt.as_mut() else {
                 continue;
             };
+
             if &slot.key != key {
                 continue;
             }
+
             slot.last_touch_gen = touch;
             let mut picked: Option<CachedSessionTicket> = None;
             for entry in &mut slot.tickets {
@@ -842,18 +888,23 @@ impl<'a> TlsSessionCache<'a> {
                     *entry = None;
                     continue;
                 }
+
                 if picked.is_none() && entry.as_ref().is_some_and(|t| cipher_predicate(t.suite)) {
                     picked = entry.take();
                 }
             }
+
             if slot.tickets[0].is_none() && slot.tickets[1].is_some() {
                 slot.tickets[0] = slot.tickets[1].take();
             }
+
             if slot.is_empty() {
                 *slot_opt = None;
             }
+
             return picked;
         }
+
         None
     }
 }
@@ -889,6 +940,7 @@ impl SessionTicketStore for core::cell::RefCell<TlsSessionCache<'_>> {
         let Ok(mut guard) = self.try_borrow_mut() else {
             return None;
         };
+
         guard.take_ticket(key, now, |suite| ciphers.allows(suite))
     }
 }

@@ -32,6 +32,7 @@ impl<T> Drop for FixedVec<'_, T> {
         {
             self.clear();
         }
+
         #[cfg(not(miri))]
         if mem::needs_drop::<T>() {
             self.clear();
@@ -122,6 +123,7 @@ impl<'a, T> FixedVec<'a, T> {
         let Some(slot) = self.buf.get_mut(idx) else {
             return Err(FullError(value));
         };
+
         let written = slot.write(value);
         self.len = idx.wrapping_add(1);
         Ok(written)
@@ -140,6 +142,7 @@ impl<'a, T> FixedVec<'a, T> {
         if index >= self.len {
             return None;
         }
+
         let last = self.len.wrapping_sub(1);
         self.buf.swap(index, last);
         self.pop()
@@ -151,6 +154,7 @@ impl<'a, T> FixedVec<'a, T> {
         if index >= self.len {
             return None;
         }
+
         self.as_mut_slice().split_at_mut(index).1.rotate_left(1);
         self.pop()
     }
@@ -180,6 +184,7 @@ impl<'a, T> FixedVec<'a, T> {
             let _ = dst.write_copy_of_slice(src_prefix);
             self.len = self.len.wrapping_add(n);
         }
+
         n
     }
 
@@ -193,6 +198,7 @@ impl<'a, T> FixedVec<'a, T> {
         let Some(dst) = self.buf.split_at_mut(self.len).1.get_mut(..n) else {
             return Err(CapError);
         };
+
         let written = dst.write_copy_of_slice(src);
         self.len = self.len.wrapping_add(n);
         Ok(written)
@@ -215,10 +221,12 @@ impl<'a, T> FixedVec<'a, T> {
         else {
             return Err(CapError);
         };
+
         let written = dst.write_copy_of_slice(&items);
         let Some(arr) = written.as_mut_array::<N>() else {
             return Err(CapError);
         };
+
         self.len = self.len.wrapping_add(N);
         Ok(arr)
     }
@@ -235,12 +243,15 @@ impl<'a, T> FixedVec<'a, T> {
         if dist == 0 || dist > self.len {
             return Err(CapError);
         }
+
         let Some(new_len) = self.len.checked_add(len) else {
             return Err(CapError);
         };
+
         if new_len > self.buf.len() {
             return Err(CapError);
         }
+
         if len == 0 {
             return Ok(());
         }
@@ -266,6 +277,7 @@ impl<'a, T> FixedVec<'a, T> {
             if let (Some(src), Some(first)) = (init.get(start..cur), out.get_mut(..dist)) {
                 first.copy_from_slice(src);
             }
+
             let mut written = dist;
             while written < len {
                 let step = written.min(len - written);
@@ -273,6 +285,7 @@ impl<'a, T> FixedVec<'a, T> {
                 if let (Some(src), Some(target)) = (filled.get(..step), rest.get_mut(..step)) {
                     target.copy_from_slice(src);
                 }
+
                 written += step;
             }
         }
@@ -290,6 +303,7 @@ impl<'a, T> FixedVec<'a, T> {
         let Some(dst) = self.buf.split_at_mut(self.len).1.get_mut(..count) else {
             return Err(CapError);
         };
+
         let written = carbyne_alloc::zero_init_slice(dst);
         self.len = self.len.wrapping_add(count);
         Ok(written)
@@ -303,6 +317,7 @@ impl<'a, T> FixedVec<'a, T> {
         let Some(dst) = self.buf.split_at_mut(self.len).1.get_mut(..count) else {
             return Err(CapError);
         };
+
         let written = carbyne_alloc::init_slice_with(dst, init);
         self.len = self.len.wrapping_add(count);
         Ok(written)

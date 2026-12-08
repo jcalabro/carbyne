@@ -14,17 +14,22 @@ use crate::error::{SectorVerifyError, StorageError};
 
 /// Hardware sector size (`512` bytes) for WAL records and checkpoint alignment.
 pub const SECTOR_BYTES: usize = 512;
+
 /// Fixed header size at the start of every WAL sector (`64` bytes, one cache line).
 pub const SECTOR_HEADER_BYTES: usize = 64;
+
 /// Fixed trailer size at the end of every WAL sector (`8 B` sentinel + `4 B` CRC32C + `8 B` hash).
 pub const SECTOR_TRAILER_BYTES: usize = 20;
+
 /// Maximum inline payload bytes carried in a single `512 B` WAL sector (`428` bytes).
 pub const MAX_SECTOR_PAYLOAD: usize = SECTOR_BYTES - SECTOR_HEADER_BYTES - SECTOR_TRAILER_BYTES;
 
 /// Magic header `"CRBYNWAL"` (`0x4352_4259_4E57_414C`).
 pub const LOG_MAGIC: u64 = 0x4352_4259_4E57_414C;
+
 /// Initial hash-chain anchor seed for WAL sector 0 (`LSN 1`).
 pub const GENESIS_CHAIN_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
+
 /// Tail sentinel XOR mask stamped at bytes `492..500` of every sector.
 pub const TAIL_SENTINEL_MASK: u64 = 0xA5A5_5A5A_F0F0_0F0F;
 
@@ -133,6 +138,7 @@ pub(crate) fn get_le_u16(src: &[u8], off: usize) -> u16 {
     if let Some(s) = src.get(off..off + 2) {
         b.copy_from_slice(s);
     }
+
     u16::from_le_bytes(b)
 }
 
@@ -142,6 +148,7 @@ pub(crate) fn get_le_u32(src: &[u8], off: usize) -> u32 {
     if let Some(s) = src.get(off..off + 4) {
         b.copy_from_slice(s);
     }
+
     u32::from_le_bytes(b)
 }
 
@@ -151,6 +158,7 @@ pub(crate) fn get_le_u64(src: &[u8], off: usize) -> u64 {
     if let Some(s) = src.get(off..off + 8) {
         b.copy_from_slice(s);
     }
+
     u64::from_le_bytes(b)
 }
 
@@ -161,6 +169,7 @@ pub(crate) fn is_all_zero_sector(raw: &[u8; SECTOR_BYTES]) -> bool {
     for &chunk in raw.as_chunks::<8>().0 {
         acc |= u64::from_le_bytes(chunk);
     }
+
     acc == 0
 }
 
@@ -187,9 +196,11 @@ pub fn encode_sector_into_slice(
     if payload.len() > MAX_SECTOR_PAYLOAD {
         return Err(StorageError::PayloadTooLarge);
     }
+
     let Some(sec) = dst.get_mut(..SECTOR_BYTES) else {
         return Err(StorageError::BufferTooSmall);
     };
+
     let payload_len = payload.len() as u16;
 
     put_le_u64(sec, 0, LOG_MAGIC);
@@ -209,6 +220,7 @@ pub fn encode_sector_into_slice(
     if let Some(p_dst) = sec.get_mut(SECTOR_HEADER_BYTES..payload_end) {
         p_dst.copy_from_slice(payload);
     }
+
     if let Some(pad_dst) = sec.get_mut(payload_end..SENTINEL_OFF) {
         pad_dst.fill(0);
     }
@@ -235,6 +247,7 @@ where
     if payload_len > MAX_SECTOR_PAYLOAD {
         return Err(StorageError::PayloadTooLarge);
     }
+
     let Some(sec) = dst.get_mut(..SECTOR_BYTES) else {
         return Err(StorageError::BufferTooSmall);
     };
@@ -256,6 +269,7 @@ where
     if let Some(p_dst) = sec.get_mut(SECTOR_HEADER_BYTES..payload_end) {
         fill_payload(p_dst);
     }
+
     if let Some(pad_dst) = sec.get_mut(payload_end..SENTINEL_OFF) {
         pad_dst.fill(0);
     }
@@ -282,6 +296,7 @@ pub fn decode_sector(
         if is_all_zero_sector(raw) {
             return Err(SectorVerifyError::ZeroTail);
         }
+
         return Err(SectorVerifyError::BadMagic);
     }
 
@@ -309,6 +324,7 @@ pub fn decode_sector(
         shard_id: get_le_u16(raw, 18),
         file_tag: get_le_u32(raw, 20),
     };
+
     if identity != expected_identity {
         return Err(SectorVerifyError::MisdirectedIdentity);
     }
@@ -363,27 +379,33 @@ pub fn is_valid_later_sector(
     if get_le_u64(raw, 0) != LOG_MAGIC {
         return false;
     }
+
     let lsn = get_le_u64(raw, 40);
     if lsn <= min_lsn {
         return false;
     }
+
     if get_le_u64(raw, SENTINEL_OFF) != (lsn ^ TAIL_SENTINEL_MASK) {
         return false;
     }
+
     let stored_crc = get_le_u32(raw, CRC32C_OFF);
     if stored_crc != crc32c(raw.get(..CRC32C_OFF).unwrap_or(&[])) {
         return false;
     }
+
     let stored_hash = get_le_u64(raw, HASH_OFF);
     if stored_hash != xxh3_64(raw.get(..HASH_OFF).unwrap_or(&[])) {
         return false;
     }
+
     let identity = LogIdentity {
         cluster_id: get_le_u64(raw, 8),
         node_id: get_le_u16(raw, 16),
         shard_id: get_le_u16(raw, 18),
         file_tag: get_le_u32(raw, 20),
     };
+
     identity == expected_identity && usize::from(get_le_u16(raw, 56)) <= MAX_SECTOR_PAYLOAD
 }
 

@@ -9,6 +9,7 @@ fn range_u64_core<R: RngCore + ?Sized>(rng: &mut R, upper: u64) -> Option<u64> {
     if upper == 0 {
         return None;
     }
+
     let mut m = u128::from(rng.next_u64()) * u128::from(upper);
     #[allow(clippy::cast_possible_truncation)]
     let mut l = m as u64;
@@ -22,6 +23,7 @@ fn range_u64_core<R: RngCore + ?Sized>(rng: &mut R, upper: u64) -> Option<u64> {
             }
         }
     }
+
     #[allow(clippy::cast_possible_truncation)]
     Some((m >> 64) as u64)
 }
@@ -31,10 +33,12 @@ fn range_inclusive_u64_core<R: RngCore + ?Sized>(rng: &mut R, lo: u64, hi: u64) 
     if lo > hi {
         return None;
     }
+
     let span = hi.wrapping_sub(lo);
     if span == u64::MAX {
         return Some(rng.next_u64());
     }
+
     Some(lo.wrapping_add(range_u64_core(rng, span + 1)?))
 }
 
@@ -49,6 +53,7 @@ fn range_usize_core<R: RngCore + ?Sized>(rng: &mut R, upper: usize) -> Option<us
 pub enum ZipfError {
     /// Population size `n` was zero.
     ZeroPopulation,
+
     /// Skew exponent was negative, NaN, or infinite.
     InvalidSkew,
 }
@@ -68,10 +73,13 @@ impl core::error::Error for ZipfError {}
 enum ZipfMode {
     /// `n == 1` or `skew == 0.0` (uniform).
     Trivial,
+
     /// `|1.0 - skew| <= 1e-15` (`H(x) = ln(x)`).
     Harmonic,
+
     /// `|1.0 - skew| <= 0.5` (`H(x) = expm1(q * ln(x)) / q`, cancellation-free near `skew = 1`).
     NearHarmonic,
+
     /// `|1.0 - skew| > 0.5` (`H(x) = exp(q * ln(x)) / q`, full dynamic range for extreme skew).
     Power,
 }
@@ -107,6 +115,7 @@ impl Zipf {
         if n == 0 {
             return Err(ZipfError::ZeroPopulation);
         }
+
         if !skew.is_finite() || skew < 0.0 {
             return Err(ZipfError::InvalidSkew);
         }
@@ -146,6 +155,7 @@ impl Zipf {
         } else {
             (-2.0 * expm1_f64(skew * ln_f64(0.75))).max(f64::MIN_POSITIVE)
         };
+
         let fast_x_limit = (n.min(1u64 << 51) as f64) + 0.5;
 
         Ok(Self {
@@ -185,6 +195,7 @@ impl Zipf {
             if self.n == 1 {
                 return 0;
             }
+
             return range_u64_core(rng, self.n).unwrap_or(0);
         }
 
@@ -231,6 +242,7 @@ pub fn weighted_index<R: RngCore + ?Sized>(rng: &mut R, weights: &[u64]) -> Opti
     for &w in weights {
         total = total.checked_add(w)?;
     }
+
     if total == 0 {
         return None;
     }
@@ -240,6 +252,7 @@ pub fn weighted_index<R: RngCore + ?Sized>(rng: &mut R, weights: &[u64]) -> Opti
         if pick < w {
             return Some(idx);
         }
+
         pick -= w;
     }
 
@@ -285,6 +298,7 @@ pub fn swarm_weights<const N: usize>(
                         break;
                     }
                 }
+
                 zero_left -= 1;
             }
         }

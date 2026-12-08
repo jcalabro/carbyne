@@ -27,8 +27,10 @@ pub enum SyncMode {
     /// Flush file data via `fdatasync` (fast durable commit when metadata size is synced or
     /// preallocated; `SimStorage` treats `fdatasync` as persisting written sectors and size).
     DataSync,
+
     /// Flush both file data and inode metadata via full `fsync`.
     FullSync,
+
     /// Write to page cache without syncing yet; caller must issue [`RecordLog::sync`] before
     /// acknowledging durability.
     None,
@@ -39,6 +41,7 @@ pub enum SyncMode {
 pub enum WalRecoveryAnchor {
     /// No prior checkpoint exists; WAL must start at LSN 1 chained from [`GENESIS_CHAIN_HASH`].
     Genesis,
+
     /// A verified checkpoint at `lsn` with `chain_hash` has already been loaded.
     ///
     /// Recovery seamlessly handles both:
@@ -103,16 +106,22 @@ pub struct BatchAppendResult {
 pub struct WalRecoveryReport {
     /// Total valid WAL records scanned from disk (including pre-checkpoint records if uncompacted).
     pub scanned_records: u64,
+
     /// Records with `lsn > anchor.lsn` delivered to the replay callback.
     pub replayed_records: u64,
+
     /// Trailing partial or torn bytes truncated during recovery.
     pub truncated_tail_bytes: u64,
+
     /// Highest `term` observed across all valid scanned records.
     pub highest_term: u64,
+
     /// Highest committed LSN after recovery.
     pub last_lsn: u64,
+
     /// Hash-chain tip at `last_lsn`.
     pub prev_hash: u64,
+
     /// Valid byte length of the WAL file after any tail truncation.
     pub valid_bytes: u64,
 }
@@ -147,11 +156,13 @@ pub(crate) async fn read_chunk_at<'b>(
     buf.clear();
     let (r0, b0) = ctx.read_at(file, file_off, buf, deadline).await;
     buf = b0;
+
     let first = match r0 {
         Ok(0) => return (Ok(0), buf),
         Ok(n) => n.min(target),
         Err(e) => return (Err(e), buf),
     };
+
     if first >= target || (first >= SECTOR_BYTES && first.is_multiple_of(SECTOR_BYTES)) {
         return (Ok(first), buf);
     }
@@ -164,6 +175,7 @@ pub(crate) async fn read_chunk_at<'b>(
         if let (Some(dst), Some(src)) = (sec.get_mut(..first), buf.as_slice().get(..first)) {
             dst.copy_from_slice(src);
         }
+
         let mut got = first;
         while got < SECTOR_BYTES {
             buf.clear();
@@ -171,6 +183,7 @@ pub(crate) async fn read_chunk_at<'b>(
                 .read_at(file, file_off + (got as u64), buf, deadline)
                 .await;
             buf = bn;
+
             match rn {
                 Ok(0) => break,
                 Ok(n) => {
@@ -180,16 +193,19 @@ pub(crate) async fn read_chunk_at<'b>(
                     {
                         dst.copy_from_slice(src);
                     }
+
                     got += take;
                 }
                 Err(e) => return (Err(e), buf),
             }
         }
+
         buf.clear();
         let _ = buf.resize_zeroed(got);
         if let (Some(dst), Some(src)) = (buf.as_mut_slice().get_mut(..got), sec.get(..got)) {
             dst.copy_from_slice(src);
         }
+
         return (Ok(got), buf);
     }
 
@@ -215,6 +231,7 @@ async fn read_single_sector<'b>(
             .read_at(file, file_off + (got as u64), buf, deadline)
             .await;
         buf = b_next;
+
         match r_res {
             Ok(0) => return (Ok(got), buf),
             Ok(n) => {
@@ -224,11 +241,13 @@ async fn read_single_sector<'b>(
                 {
                     dst.copy_from_slice(src);
                 }
+
                 got += take;
             }
             Err(e) => return (Err(e), buf),
         }
     }
+
     (Ok(SECTOR_BYTES), buf)
 }
 
@@ -252,6 +271,7 @@ async fn has_valid_sector_after<'b>(
                 if is_valid_later_sector(&sec, identity, min_lsn) {
                     return (Ok(true), buf);
                 }
+
                 probe_off = probe_off.saturating_add(SECTOR_BYTES as u64);
             }
             Err(e) => return (Err(e), buf),
@@ -264,6 +284,7 @@ async fn has_valid_sector_after<'b>(
 pub enum SyncKind {
     /// Full `fsync` (flushes file data and inode metadata).
     Full,
+
     /// `fdatasync` (flushes file data and required size metadata only).
     DataOnly,
 }
@@ -319,6 +340,7 @@ impl RecordLog {
             Ok(f) => f,
             Err(e) => return (Err(StorageError::Io(e)), buf),
         };
+
         if let Err(e) = ctx.fsync_dir(dir, deadline).await {
             let _ = ctx.close_raw(file.into_raw(), None).await;
             return (Err(StorageError::Io(e)), buf);
@@ -368,6 +390,7 @@ impl RecordLog {
                             buf,
                         );
                     }
+
                     need_truncate_at = Some(scan_off);
                     truncated_tail_bytes = truncated_tail_bytes.saturating_add(rem as u64);
                     break 'scan;
@@ -407,6 +430,7 @@ impl RecordLog {
                             let _ = ctx.close_raw(file.into_raw(), None).await;
                             return (Err(StorageError::Callback(cb_err)), buf);
                         }
+
                         replayed_records += 1;
                     } else if rec.header.lsn == snap_lsn && prev_hash != snap_hash {
                         let _ = ctx.close_raw(file.into_raw(), None).await;
@@ -452,6 +476,7 @@ impl RecordLog {
                         }
                         Ok(false) => {}
                     }
+
                     if expected_lsn <= snap_lsn {
                         let _ = ctx.close_raw(file.into_raw(), None).await;
                         return (
@@ -462,6 +487,7 @@ impl RecordLog {
                             buf,
                         );
                     }
+
                     need_truncate_at = Some(scan_off);
                     truncated_tail_bytes = truncated_tail_bytes.saturating_add(SECTOR_BYTES as u64);
                     break 'scan;
@@ -474,10 +500,12 @@ impl RecordLog {
                 let _ = ctx.close_raw(file.into_raw(), None).await;
                 return (Err(StorageError::Io(e)), buf);
             }
+
             if let Err(e) = ctx.fsync(&file, false, deadline).await {
                 let _ = ctx.close_raw(file.into_raw(), None).await;
                 return (Err(StorageError::Io(e)), buf);
             }
+
             trunc_off
         } else {
             scan_off
@@ -495,6 +523,7 @@ impl RecordLog {
             sync_ops: u64::from(need_truncate_at.is_some()),
             truncations: u64::from(need_truncate_at.is_some()),
         };
+
         let report = WalRecoveryReport {
             scanned_records,
             replayed_records,
@@ -504,6 +533,7 @@ impl RecordLog {
             prev_hash,
             valid_bytes,
         };
+
         let wal = Self {
             file,
             identity,
@@ -512,6 +542,7 @@ impl RecordLog {
             prev_hash,
             stats,
         };
+
         (Ok((wal, report)), buf)
     }
 
@@ -535,18 +566,22 @@ impl RecordLog {
             .open_file_at(dir, filename, rw_trunc, None, buf, deadline)
             .await;
         buf = b1;
+
         let file = match open_res {
             Ok(f) => f,
             Err(e) => return (Err(StorageError::Io(e)), buf),
         };
+
         if let Err(e) = ctx.fsync(&file, false, deadline).await {
             let _ = ctx.close_raw(file.into_raw(), None).await;
             return (Err(StorageError::Io(e)), buf);
         }
+
         if let Err(e) = ctx.fsync_dir(dir, deadline).await {
             let _ = ctx.close_raw(file.into_raw(), None).await;
             return (Err(StorageError::Io(e)), buf);
         }
+
         let wal = Self {
             file,
             identity,
@@ -555,6 +590,7 @@ impl RecordLog {
             prev_hash: GENESIS_CHAIN_HASH,
             stats: WalStats::default(),
         };
+
         (Ok(wal), buf)
     }
 
@@ -607,6 +643,7 @@ impl RecordLog {
         if buf.capacity() < SECTOR_BYTES {
             return (Err(StorageError::BufferTooSmall), buf);
         }
+
         if payload_len > MAX_SECTOR_PAYLOAD {
             return (Err(StorageError::PayloadTooLarge), buf);
         }
@@ -614,6 +651,7 @@ impl RecordLog {
         let next_lsn = self.last_lsn + 1;
         let offset = self.next_offset;
         let prev_hash = self.prev_hash;
+
         let header = RecordHeader {
             identity: self.identity,
             byte_offset: offset,
@@ -629,6 +667,7 @@ impl RecordLog {
         if buf.resize_zeroed(SECTOR_BYTES).is_err() {
             return (Err(StorageError::BufferTooSmall), buf);
         }
+
         let (crc, rec_hash) = match encode_sector_with_into_slice(
             &header,
             payload_len,
@@ -715,10 +754,12 @@ impl RecordLog {
                 buf,
             );
         }
+
         let max_sectors_per_chunk = buf.capacity() / SECTOR_BYTES;
         if max_sectors_per_chunk == 0 {
             return (Err(StorageError::BufferTooSmall), buf);
         }
+
         for e in entries {
             if e.payload.len() > MAX_SECTOR_PAYLOAD {
                 return (Err(StorageError::PayloadTooLarge), buf);
@@ -741,11 +782,13 @@ impl RecordLog {
             if buf.resize_zeroed(chunk_bytes).is_err() {
                 return (Err(StorageError::BufferTooSmall), buf);
             }
+
             let slice = buf.as_mut_slice();
             for rel in 0..chunk_count {
                 let Some(entry) = entries.get(idx + rel) else {
                     return (Err(StorageError::InvalidArgument), buf);
                 };
+
                 cur_lsn += 1;
                 let header = RecordHeader {
                     identity: self.identity,
@@ -757,14 +800,17 @@ impl RecordLog {
                     flags: entry.flags,
                     user_tag: entry.user_tag,
                 };
+
                 let dst_off = rel * SECTOR_BYTES;
                 let Some(dst) = slice.get_mut(dst_off..dst_off + SECTOR_BYTES) else {
                     return (Err(StorageError::BufferTooSmall), buf);
                 };
+
                 let (_, rec_hash) = match encode_sector_into_slice(&header, entry.payload, dst) {
                     Ok(v) => v,
                     Err(e) => return (Err(e), buf),
                 };
+
                 cur_hash = rec_hash;
                 cur_off += SECTOR_BYTES as u64;
             }
@@ -776,6 +822,7 @@ impl RecordLog {
             if let Err(err) = w_res {
                 return (Err(StorageError::Io(err.errno)), buf);
             }
+
             idx += chunk_count;
         }
 
@@ -862,6 +909,7 @@ impl RecordLog {
         if !new_offset.is_multiple_of(SECTOR_BYTES as u64) || new_offset > self.next_offset {
             return Err(StorageError::InvalidArgument);
         }
+
         ctx.ftruncate(&self.file, new_offset, deadline)
             .await
             .map_err(StorageError::Io)?;
@@ -893,11 +941,13 @@ impl RecordLog {
             .map_err(StorageError::Io)?;
         self.next_offset = 0;
         self.last_lsn = new_base_lsn;
+
         self.prev_hash = if new_base_lsn == 0 {
             GENESIS_CHAIN_HASH
         } else {
             new_base_hash
         };
+
         self.stats.truncations += 1;
         self.stats.sync_ops += 1;
         Ok(())
@@ -914,6 +964,7 @@ impl RecordLog {
         if buf.capacity() < SECTOR_BYTES {
             return (Err(StorageError::BufferTooSmall), buf);
         }
+
         let snap_lsn = anchor.snap_lsn();
         let snap_hash = anchor.snap_hash();
         let mut scan_off = 0u64;
@@ -934,6 +985,7 @@ impl RecordLog {
                 Ok(n) => n,
                 Err(e) => return (Err(StorageError::Io(e)), buf),
             };
+
             let mut pos = 0usize;
             while pos < got {
                 if got - pos < SECTOR_BYTES {
@@ -945,9 +997,11 @@ impl RecordLog {
                         buf,
                     );
                 }
+
                 if let Some(src) = buf.as_slice().get(pos..pos + SECTOR_BYTES) {
                     sec.copy_from_slice(src);
                 }
+
                 if !anchored_scan {
                     anchored_scan = true;
                     if snap_lsn > 0 {
@@ -964,6 +1018,7 @@ impl RecordLog {
                         }
                     }
                 }
+
                 match decode_sector(&sec, self.identity, scan_off, expected_lsn, prev_hash) {
                     Ok(rec) => {
                         if snap_lsn > 0
@@ -978,6 +1033,7 @@ impl RecordLog {
                                 buf,
                             );
                         }
+
                         prev_hash = rec.record_hash;
                         highest_term = highest_term.max(rec.header.term);
                         scanned_records += 1;
@@ -994,6 +1050,7 @@ impl RecordLog {
         if last_lsn == snap_lsn && scan_off == 0 && snap_lsn > 0 {
             prev_hash = snap_hash;
         }
+
         (
             Ok(WalRecoveryReport {
                 scanned_records,

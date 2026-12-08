@@ -43,8 +43,10 @@ impl EncodeSet {
             if unreserved {
                 let _ = safe.try_set(b as usize);
             }
+
             b += 1;
         }
+
         let mut i = 0usize;
         while i < allow_extra.len() {
             #[allow(clippy::indexing_slicing)]
@@ -53,8 +55,10 @@ impl EncodeSet {
             if c != b'%' {
                 let _ = safe.try_set(c as usize);
             }
+
             i += 1;
         }
+
         Self { safe }
     }
 
@@ -67,12 +71,16 @@ impl EncodeSet {
 
 /// Strict RFC 3986 unreserved set (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
 pub const COMPONENT: EncodeSet = EncodeSet::new(b"");
+
 /// URI path segment set (allows sub-delims, `:`, `@`).
 pub const PATH_SEGMENT: EncodeSet = EncodeSet::new(b"!$&'()*+,;=:@");
+
 /// URI full path set (allows `/` plus `PATH_SEGMENT`).
 pub const PATH: EncodeSet = EncodeSet::new(b"!$&'()*+,;=:@/");
+
 /// URI query set (allows `/` and `?` plus sub-delims).
 pub const QUERY: EncodeSet = EncodeSet::new(b"!$&'()*+,;=:@/?");
+
 /// URI query key/value component set (excludes `&`, `=`, `+` so pair splitting stays unambiguous).
 pub const QUERY_VALUE: EncodeSet = EncodeSet::new(b"!$'()*,;:@/?");
 
@@ -85,22 +93,27 @@ pub fn encode(src: &[u8], set: EncodeSet, out: &mut ByteBuf<'_>) -> Result<usize
         if set.is_unencoded(b) {
             continue;
         }
+
         if i > run_start && out.put_slice(&src[run_start..i]).is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
+
         let hi = HEX_UPPER[(b >> 4) as usize];
         let lo = HEX_UPPER[(b & 0x0F) as usize];
         if out.put_slice(&[b'%', hi, lo]).is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
+
         run_start = i + 1;
     }
+
     if run_start < src.len() && out.put_slice(&src[run_start..]).is_err() {
         out.truncate(saved);
         return Err(CapError);
     }
+
     Ok(out.len() - saved)
 }
 
@@ -129,6 +142,7 @@ pub fn encode_form(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError>
             }
         }
     }
+
     Ok(out.len() - saved)
 }
 
@@ -169,28 +183,34 @@ fn decode_inner(
                 out.truncate(saved);
                 return Err(PercentDecodeError::InvalidEscape { offset: i });
             };
+
             let Some(l) = src.get(i + 2).copied().and_then(hex_nibble) else {
                 out.truncate(saved);
                 return Err(PercentDecodeError::InvalidEscape { offset: i });
             };
+
             if out.put_u8((h << 4) | l).is_err() {
                 out.truncate(saved);
                 return Err(PercentDecodeError::Capacity);
             }
+
             i += 3;
         } else if plus_as_space && b == b'+' {
             if out.put_u8(b' ').is_err() {
                 out.truncate(saved);
                 return Err(PercentDecodeError::Capacity);
             }
+
             i += 1;
         } else {
             if out.put_u8(b).is_err() {
                 out.truncate(saved);
                 return Err(PercentDecodeError::Capacity);
             }
+
             i += 1;
         }
     }
+
     Ok(out.len() - saved)
 }

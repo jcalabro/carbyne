@@ -24,6 +24,7 @@ use carbyne_sys::ProcessArgs;
 carbyne_sys::entry!(main);
 
 struct TinyRng(u64);
+
 impl TinyRng {
     const fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -32,6 +33,7 @@ impl TinyRng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
+
     const fn next_u256(&mut self) -> U256 {
         U256([
             self.next_u64(),
@@ -46,6 +48,7 @@ struct StackFmt {
     buf: [u8; 256],
     len: usize,
 }
+
 impl StackFmt {
     const fn new() -> Self {
         Self {
@@ -53,10 +56,12 @@ impl StackFmt {
             len: 0,
         }
     }
+
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 }
+
 impl core::fmt::Write for StackFmt {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let bytes = s.as_bytes();
@@ -64,6 +69,7 @@ impl core::fmt::Write for StackFmt {
         if bytes.len() > avail {
             return Err(core::fmt::Error);
         }
+
         self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
         self.len += bytes.len();
         Ok(())
@@ -74,9 +80,11 @@ const fn ulp_diff_f64(a: f64, b: f64) -> u64 {
     if a.is_nan() && b.is_nan() {
         return 0;
     }
+
     if a.is_nan() || b.is_nan() {
         return u64::MAX;
     }
+
     let ua = a.to_bits();
     let ub = b.to_bits();
     // Map IEEE-754 bits to monotone unsigned space
@@ -85,11 +93,13 @@ const fn ulp_diff_f64(a: f64, b: f64) -> u64 {
     } else {
         ua | (1u64 << 63)
     };
+
     let mb = if (ub >> 63) != 0 {
         !ub
     } else {
         ub | (1u64 << 63)
     };
+
     ma.abs_diff(mb)
 }
 
@@ -182,6 +192,7 @@ fn test_libm() -> i32 {
             0x3ffac23600a95be4,
         ),
     ];
+
     for (idx, &(xb, sb, cb, tb)) in TRIG.iter().enumerate() {
         let x = f64::from_bits(xb);
         let (s, c) = libm::sincos(x);
@@ -209,6 +220,7 @@ fn test_libm() -> i32 {
         (0x4024000000000000, 0x40d5829dcf950560, 0x40d5825dcf950560),
         (0x4086280000000000, 0x7fdd422d2be5dc9b, 0x7fdd422d2be5dc9b),
     ];
+
     for (idx, &(xb, eb, em1b)) in EXP.iter().enumerate() {
         let x = f64::from_bits(xb);
         if ulp_diff_f64(libm::exp(x), f64::from_bits(eb)) > 1
@@ -293,6 +305,7 @@ fn test_libm() -> i32 {
             0x4072c00000000000,
         ),
     ];
+
     for (idx, &(xb, lnb, l2b, l10b)) in LOG.iter().enumerate() {
         let x = f64::from_bits(xb);
         if ulp_diff_f64(libm::ln(x), f64::from_bits(lnb)) > 1
@@ -369,15 +382,18 @@ fn test_libm() -> i32 {
         if ulp_diff_f64(sq * sq, x) > 2 {
             return 70;
         }
+
         let el = libm::exp(libm::ln(x));
         if (el - x).abs() > x * 1e-14 {
             return 71;
         }
+
         let (s, c) = libm::sincos(x);
         if (s * s + c * c - 1.0).abs() > 1e-14 {
             return 72;
         }
     }
+
     0
 }
 
@@ -393,6 +409,7 @@ fn test_uint() -> bool {
     {
         return false;
     }
+
     if U256::from_str_radix("", 10) != Err(UintParseError::Empty)
         || U256::from_str_radix("123", 1) != Err(UintParseError::InvalidRadix)
         || U256::from_str_radix("xyz", 16) != Err(UintParseError::InvalidDigit)
@@ -405,9 +422,11 @@ fn test_uint() -> bool {
     let Ok(parsed_max) = U256::from_str_radix(max_str, 10) else {
         return false;
     };
+
     if parsed_max != U256::MAX {
         return false;
     }
+
     let mut fmt_buf = StackFmt::new();
     let _ = write!(fmt_buf, "{parsed_max}");
     if fmt_buf.as_str() != max_str {
@@ -419,22 +438,27 @@ fn test_uint() -> bool {
         let a = rng.next_u256();
         let b_shift = (rng.next_u64() % 256) as u32;
         let b = rng.next_u256() >> b_shift;
+
         if !b.is_zero() {
             let Some((q, r)) = a.div_rem(b) else {
                 return false;
             };
+
             if r >= b {
                 return false;
             }
+
             let recon = q.widening_mul(b).checked_add(U512::from_u256(r));
             if recon != Some(U512::from_u256(a)) {
                 return false;
             }
         }
+
         // Bytes round-trip
         if U256::from_le_bytes(a.to_le_bytes()) != a || U256::from_be_bytes(a.to_be_bytes()) != a {
             return false;
         }
+
         // isqrt invariant: s^2 <= a < (s+1)^2
         let s = a.isqrt();
         let sq = s.widening_mul(s);
@@ -456,15 +480,19 @@ fn test_decimal() -> bool {
     let Ok(d01) = Decimal::parse("0.1") else {
         return false;
     };
+
     let Ok(d02) = Decimal::parse("0.2") else {
         return false;
     };
+
     let Ok(d03) = Decimal::parse("0.3") else {
         return false;
     };
+
     let Some(sum) = d01.checked_add(d02) else {
         return false;
     };
+
     if sum != d03 {
         return false;
     }
@@ -473,9 +501,11 @@ fn test_decimal() -> bool {
     let Ok(a) = Decimal::parse("1.0") else {
         return false;
     };
+
     let Ok(b) = Decimal::parse("1.00") else {
         return false;
     };
+
     if a != b || a.normalize().scale() != 0 {
         return false;
     }
@@ -484,6 +514,7 @@ fn test_decimal() -> bool {
     let Ok(sci) = Decimal::parse("-1.25e-3") else {
         return false;
     };
+
     let mut sbuf = StackFmt::new();
     let _ = write!(sbuf, "{sci}");
     if sbuf.as_str() != "-0.00125" {
@@ -494,9 +525,11 @@ fn test_decimal() -> bool {
     let Ok(two_five) = Decimal::parse("2.5") else {
         return false;
     };
+
     let Ok(three_five) = Decimal::parse("3.5") else {
         return false;
     };
+
     if two_five.round_dp_with_strategy(0, RoundingStrategy::MidpointNearestEven)
         != Decimal::from_i64(2)
         || three_five.round_dp_with_strategy(0, RoundingStrategy::MidpointNearestEven)
@@ -515,23 +548,28 @@ fn test_decimal() -> bool {
     let Some(third) = Decimal::ONE.checked_div(Decimal::from_i64(3)) else {
         return false;
     };
+
     let mut tbuf = StackFmt::new();
     let _ = write!(tbuf, "{third}");
     if tbuf.as_str() != "0.3333333333333333333333333333" {
         return false;
     }
+
     let Some(rem) = Decimal::from_i64(10).checked_rem(Decimal::from_i64(3)) else {
         return false;
     };
+
     if rem != Decimal::ONE || Decimal::ONE.checked_div(Decimal::ZERO).is_some() {
         return false;
     }
+
     if Decimal::parse("") != Err(DecimalError::Empty)
         || Decimal::parse("abc") != Err(DecimalError::InvalidSyntax)
         || Decimal::new(1, 29) != Err(DecimalError::ScaleOutOfRange)
     {
         return false;
     }
+
     true
 }
 
@@ -547,9 +585,11 @@ fn test_geom_and_color() -> bool {
         Vec3::new(0.0, 1.0, 3.0),
         Vec3::new(4.0, 0.0, 1.0),
     );
+
     let Some(m3_inv) = m3.inverse() else {
         return false;
     };
+
     let id3 = m3.mul_mat3(m3_inv);
     if (id3.x_axis.x - 1.0).abs() > 1e-5
         || id3.x_axis.y.abs() > 1e-5
@@ -564,6 +604,7 @@ fn test_geom_and_color() -> bool {
     let Some(m4_inv) = m4.inverse() else {
         return false;
     };
+
     let p4 = Vec4::new(1.0, 2.0, 3.0, 1.0);
     let back = m4_inv.mul_vec4(m4.mul_vec4(p4));
     if (back - p4).length() > 1e-4 {
@@ -576,10 +617,12 @@ fn test_geom_and_color() -> bool {
     if inset.size() != Size::new(90.0, 40.0) || !inset.contains(Point::new(15.0, 25.0)) {
         return false;
     }
+
     let xf = Transform2D::translate(10.0, 20.0).then(Transform2D::scale(2.0, 2.0));
     let Some(xf_inv) = xf.inverse() else {
         return false;
     };
+
     let pt = Point::new(7.0, -3.0);
     let rt_pt = xf_inv.transform_point(xf.transform_point(pt));
     if (rt_pt.x - pt.x).abs() > 1e-5 || (rt_pt.y - pt.y).abs() > 1e-5 {
@@ -594,18 +637,21 @@ fn test_geom_and_color() -> bool {
     {
         return false;
     }
+
     for v in 0..=255u8 {
         let back = color::linear_to_srgb_u8(color::srgb_u8_to_linear(v));
         if back != v {
             return false;
         }
     }
+
     let contrast = Rgba8::WHITE
         .to_linear()
         .contrast_ratio(Rgba8::BLACK.to_linear());
     if (contrast - 21.0).abs() > 1e-4 {
         return false;
     }
+
     let sample = Rgba8::rgb(64, 180, 230);
     let ok = sample
         .to_linear()
@@ -617,6 +663,7 @@ fn test_geom_and_color() -> bool {
     if sample.r.abs_diff(ok.r) > 1 || sample.g.abs_diff(ok.g) > 1 || sample.b.abs_diff(ok.b) > 1 {
         return false;
     }
+
     let hsl_back = Hsl::from_rgba8(sample).to_rgba8();
     if sample.r.abs_diff(hsl_back.r) > 1
         || sample.g.abs_diff(hsl_back.g) > 1
@@ -624,10 +671,12 @@ fn test_geom_and_color() -> bool {
     {
         return false;
     }
+
     let blended = Rgba8::rgba(255, 0, 0, 128).blend_over(Rgba8::BLUE);
     if blended.a != 255 || blended.r == 0 || blended.b == 0 {
         return false;
     }
+
     let _ = LinearRgba::new(0.0, 0.0, 0.0, 1.0);
     true
 }
@@ -639,6 +688,7 @@ fn test_algo(arena: &mut Arena<'_>) -> bool {
     let Ok(buf) = arena.alloc_zeroed::<u64>(n) else {
         return false;
     };
+
     let Ok(ref_buf) = arena.alloc_zeroed::<u64>(n) else {
         return false;
     };
@@ -655,6 +705,7 @@ fn test_algo(arena: &mut Arena<'_>) -> bool {
                 _ => ((i * 2) % n) as u64 ^ 0x555, // sawtooth / organ-pipe
             };
         }
+
         ref_buf.copy_from_slice(buf);
         algo::pdqsort(buf);
         for w in buf.windows(2) {
@@ -662,31 +713,38 @@ fn test_algo(arena: &mut Arena<'_>) -> bool {
                 return false;
             }
         }
+
         // Check radix sort matches pdqsort identically
         let Ok(mut scratch) = arena.split(n * 32 + 4096, Align::CACHE_LINE) else {
             return false;
         };
+
         let Ok(rad) = scratch.alloc_zeroed::<u64>(n) else {
             return false;
         };
+
         rad.copy_from_slice(ref_buf);
         if algo::radix_sort_u64_in(rad, &mut scratch).is_err() || rad != buf {
             return false;
         }
+
         // Check quickselect finds exact median
         let Ok(sel) = scratch.alloc_zeroed::<u64>(n) else {
             return false;
         };
+
         sel.copy_from_slice(ref_buf);
         let mid = n / 2;
         if algo::quickselect(sel, mid).copied() != Some(buf[mid]) {
             return false;
         }
+
         for &x in &sel[..mid] {
             if x > sel[mid] {
                 return false;
             }
         }
+
         for &x in &sel[mid + 1..] {
             if x < sel[mid] {
                 return false;
@@ -698,22 +756,28 @@ fn test_algo(arena: &mut Arena<'_>) -> bool {
     let Ok(mut s_arena) = arena.split(n * 128 + 4096, Align::CACHE_LINE) else {
         return false;
     };
+
     let Ok(pairs) = s_arena.alloc_with(n, |i| ((rng.next_u64() % 17), i as u32)) else {
         return false;
     };
+
     let Ok(pairs_rad) = s_arena.alloc_copied(n, (0u64, 0u32)) else {
         return false;
     };
+
     pairs_rad.copy_from_slice(pairs);
     if algo::stable_sort_by_in(pairs, &mut s_arena, |a, b| a.0.cmp(&b.0)).is_err() {
         return false;
     }
+
     if algo::radix_sort_by_key_u64_in(pairs_rad, &mut s_arena, |p| p.0).is_err() {
         return false;
     }
+
     if pairs != pairs_rad {
         return false;
     }
+
     for w in pairs.windows(2) {
         if w[0].0 > w[1].0 || (w[0].0 == w[1].0 && w[0].1 >= w[1].1) {
             return false;
@@ -724,9 +788,11 @@ fn test_algo(arena: &mut Arena<'_>) -> bool {
     let Ok(u32_arr) = s_arena.alloc_with(n, |_| rng.next_u64() as u32) else {
         return false;
     };
+
     let Ok(u32_ref) = s_arena.alloc_zeroed::<u32>(n) else {
         return false;
     };
+
     u32_ref.copy_from_slice(u32_arr);
     algo::pdqsort(u32_ref);
     if algo::radix_sort_u32_in(u32_arr, &mut s_arena).is_err() || u32_arr != u32_ref {
@@ -741,6 +807,7 @@ fn test_algo(arena: &mut Arena<'_>) -> bool {
     if algo::topo_sort_in(&offsets, &edges, &mut order, &mut s_arena).is_err() {
         return false;
     }
+
     if order[0] != 0 || order[3] != 3 {
         return false;
     }
@@ -758,9 +825,11 @@ fn main(args: ProcessArgs) -> i32 {
     } else {
         2 * 1024 * 1024
     };
+
     let Ok(mut map) = MemoryMap::new(map_bytes, &args) else {
         return 1;
     };
+
     let mut arena = map.arena();
 
     let rc = test_libm();
@@ -770,18 +839,22 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = carbyne_sys::write_stderr_all(msg.as_str().as_bytes());
         return 10;
     }
+
     if !test_uint() {
         let _ = carbyne_sys::write_stderr_all(b"math_suite: test_uint failed\n");
         return 11;
     }
+
     if !test_decimal() {
         let _ = carbyne_sys::write_stderr_all(b"math_suite: test_decimal failed\n");
         return 12;
     }
+
     if !test_geom_and_color() {
         let _ = carbyne_sys::write_stderr_all(b"math_suite: test_geom_and_color failed\n");
         return 13;
     }
+
     if !test_algo(&mut arena) {
         let _ = carbyne_sys::write_stderr_all(b"math_suite: test_algo failed\n");
         return 14;

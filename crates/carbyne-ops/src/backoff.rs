@@ -12,11 +12,14 @@ use carbyne_time::Duration;
 pub enum JitterMode {
     /// Deterministic exponential schedule with no randomization.
     None,
+
     /// Uniform in `[0, cap_delay]`.
     #[default]
     Full,
+
     /// Uniform in `[cap_delay / 2, cap_delay]`.
     Equal,
+
     /// Decorrelated jitter: `min(max, uniform(initial, prev_delay * 3))`.
     Decorrelated,
 }
@@ -26,11 +29,15 @@ pub enum JitterMode {
 pub struct BackoffConfig {
     pub initial: Duration,
     pub max: Duration,
+
     /// Rational growth multiplier `factor_num / factor_den` (default `2 / 1`).
     pub factor_num: u32,
+
     pub factor_den: u32,
+
     /// Optional cap on retry attempts (`None` = unlimited).
     pub max_attempts: Option<u32>,
+
     pub jitter: JitterMode,
 }
 
@@ -63,12 +70,15 @@ impl Backoff {
         if cfg.factor_den == 0 {
             cfg.factor_den = 1;
         }
+
         if cfg.factor_num == 0 {
             cfg.factor_num = 1;
         }
+
         if cfg.max < cfg.initial {
             cfg.max = cfg.initial;
         }
+
         let init_ns = cfg.initial.as_nanos();
         Self {
             cfg,
@@ -99,6 +109,7 @@ impl Backoff {
         {
             return None;
         }
+
         let max_ns = self.cfg.max.as_nanos();
         let init_ns = self.cfg.initial.as_nanos();
         let cap = self.cur_cap_ns.min(max_ns);

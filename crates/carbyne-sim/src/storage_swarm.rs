@@ -84,15 +84,18 @@ impl OracleEntry {
                 return;
             }
         }
+
         let slot = if n < MAX_CANDIDATES_PER_LSN {
             self.count += 1;
             n
         } else {
             MAX_CANDIDATES_PER_LSN - 1
         };
+
         if let Some(t) = self.terms.get_mut(slot) {
             *t = term;
         }
+
         if let Some(g) = self.tags.get_mut(slot) {
             *g = user_tag;
         }
@@ -107,6 +110,7 @@ impl OracleEntry {
                 return true;
             }
         }
+
         false
     }
 }
@@ -142,9 +146,11 @@ impl StorageOracle {
         if let Some(slot) = self.entries.get_mut(idx) {
             slot.push(term, user_tag);
         }
+
         if term > self.current_term {
             self.current_term = term;
         }
+
         if durable && lsn > self.committed_lsn {
             self.committed_lsn = lsn;
             self.ops_committed += 1;
@@ -157,12 +163,15 @@ impl StorageOracle {
         let Some(slot) = self.entries.get(idx) else {
             return false;
         };
+
         if !slot.matches(term, user_tag) {
             return false;
         }
+
         if payload.len() != RECORD_PAYLOAD_LEN {
             return false;
         }
+
         let mut expected = [0u8; RECORD_PAYLOAD_LEN];
         fill_record_payload(self.seed_u64, lsn, user_tag, &mut expected);
         payload == expected.as_slice()
@@ -183,6 +192,7 @@ fn has_disk_corruption_fault(sim: &SimEngine<'_>) -> bool {
         FaultKind::StorageMisdirectedWrite,
         FaultKind::StoragePhantomWrite,
     ];
+
     kinds
         .iter()
         .any(|&k| f.get(k as usize).copied().unwrap_or(0) > 0)
@@ -208,6 +218,7 @@ pub fn run_m7_storage_seed(
     cfg.node_partition_bytes = 128 * 1024;
     cfg.trace_ring_bytes = 4 * 1024;
     cfg.max_recorded_faults = 128;
+
     cfg.storage = SimStorageConfig {
         num_nodes: 1,
         max_inodes_per_node: 16,
@@ -215,6 +226,7 @@ pub fn run_m7_storage_seed(
         max_sectors_per_node: 128,
         max_open_handles: 16,
     };
+
     cfg.net.max_sockets = 2;
     cfg.net.packet_pool_cap = 2;
     cfg.net.ephemeral_port_limit = 8;
@@ -236,6 +248,7 @@ pub fn run_m7_storage_seed(
         let Ok(dir) = sim.open_node_root_dir(0) else {
             return Err(SwarmFailure::SafetyViolation { seed, code: 701 });
         };
+
         let Some((ctx, pool)) = sim.shard_handles(0, ShardId::ZERO) else {
             return Err(SwarmFailure::SafetyViolation { seed, code: 702 });
         };
@@ -250,6 +263,7 @@ pub fn run_m7_storage_seed(
                 oracle_ref.borrow_mut().violation = Some(703);
                 return;
             };
+
             let mut rng = Rng::from_u64(epoch_rng_seed);
 
             // 1. Load optional atomic checkpoint and verify payload against oracle.
@@ -276,8 +290,10 @@ pub fn run_m7_storage_seed(
                                 ckpt_mismatch = true;
                             }
                         }
+
                         pos += take;
                     }
+
                     ckpt_bytes_seen += chunk.len() as u64;
                     Ok(())
                 },
@@ -297,12 +313,14 @@ pub fn run_m7_storage_seed(
                         let _ = ctx.close_raw(dir.into_raw(), None).await;
                         return;
                     }
+
                     let min_ckpt = oracle_ref.borrow().last_ckpt_lsn;
                     if hdr.lsn < min_ckpt {
                         oracle_ref.borrow_mut().violation = Some(711);
                         let _ = ctx.close_raw(dir.into_raw(), None).await;
                         return;
                     }
+
                     // Verify payload contents against `hdr.lsn`.
                     let mut payload_ok = true;
                     let (v_res, b_ver) = CheckpointStore::load_verified(
@@ -326,22 +344,27 @@ pub fn run_m7_storage_seed(
                                         return Err(Errno::EIO);
                                     }
                                 }
+
                                 pos += take;
                             }
+
                             Ok(())
                         },
                     )
                     .await;
                     buf = b_ver;
+
                     if v_res.is_ok() && !payload_ok {
                         oracle_ref.borrow_mut().violation = Some(712);
                         let _ = ctx.close_raw(dir.into_raw(), None).await;
                         return;
                     }
+
                     ckpt_lsn_seen = hdr.lsn;
                     if hdr.lsn > oracle_ref.borrow().last_ckpt_lsn {
                         oracle_ref.borrow_mut().last_ckpt_lsn = hdr.lsn;
                     }
+
                     WalRecoveryAnchor::Checkpoint {
                         lsn: hdr.lsn,
                         chain_hash: hdr.wal_chain_hash,
@@ -353,6 +376,7 @@ pub fn run_m7_storage_seed(
                         let _ = ctx.close_raw(dir.into_raw(), None).await;
                         return;
                     }
+
                     WalRecoveryAnchor::Genesis
                 }
                 Err(StorageError::Io(_)) => {
@@ -373,10 +397,12 @@ pub fn run_m7_storage_seed(
                     if let Ok(wal) = f_res {
                         let _ = wal.close(ctx).await;
                     }
+
                     let _ = ctx.close_raw(dir.into_raw(), None).await;
                     return;
                 }
             };
+
             let _ = ckpt_mismatch;
 
             // 2. Open and recover WAL, validating every replayed record against the oracle.
@@ -395,6 +421,7 @@ pub fn run_m7_storage_seed(
                         replay_ok = false;
                         return Err(Errno::EINVAL);
                     }
+
                     if !oracle_ref.borrow().verify_record(
                         rec.header.lsn,
                         rec.header.term,
@@ -404,6 +431,7 @@ pub fn run_m7_storage_seed(
                         replay_ok = false;
                         return Err(Errno::EINVAL);
                     }
+
                     last_replayed_lsn = rec.header.lsn;
                     Ok(())
                 },
@@ -436,6 +464,7 @@ pub fn run_m7_storage_seed(
                     if let Ok(w) = f_res {
                         let _ = w.close(ctx).await;
                     }
+
                     let _ = ctx.close_raw(dir.into_raw(), None).await;
                     return;
                 }
@@ -455,10 +484,12 @@ pub fn run_m7_storage_seed(
                     o.recovered_lsn_on_722 = report.last_lsn;
                     o.violation = Some(722);
                 }
+
                 let _ = wal.close(ctx).await;
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
                 return;
             }
+
             // Any uncommitted record that DID survive recovery is now part of the durable prefix.
             if report.last_lsn > min_committed {
                 oracle_ref.borrow_mut().committed_lsn = report.last_lsn;
@@ -471,6 +502,7 @@ pub fn run_m7_storage_seed(
                 if cur_lsn as usize >= MAX_ORACLE_LSN - 4 {
                     break;
                 }
+
                 let action = rng.next_u64() % 10;
                 let term = oracle_ref.borrow().current_term + u64::from(action == 9);
 
@@ -484,11 +516,13 @@ pub fn run_m7_storage_seed(
                     oracle_ref
                         .borrow_mut()
                         .record_written(next_lsn, term, user_tag, false);
+
                     let sync_mode = if action & 1 == 0 {
                         SyncMode::DataSync
                     } else {
                         SyncMode::FullSync
                     };
+
                     let (ares, b_next) = wal
                         .append(
                             ctx,
@@ -521,6 +555,7 @@ pub fn run_m7_storage_seed(
                     fill_record_payload(seed_u64, cur_lsn + 2, base_tag + 1, &mut p1);
                     fill_record_payload(seed_u64, cur_lsn + 3, base_tag + 2, &mut p2);
                     fill_record_payload(seed_u64, cur_lsn + 4, base_tag + 3, &mut p3);
+
                     for i in 0..batch_len {
                         oracle_ref.borrow_mut().record_written(
                             cur_lsn + 1 + (i as u64),
@@ -529,6 +564,7 @@ pub fn run_m7_storage_seed(
                             false,
                         );
                     }
+
                     let all_entries = [
                         AppendEntry {
                             term,
@@ -555,11 +591,13 @@ pub fn run_m7_storage_seed(
                             payload: &p3,
                         },
                     ];
+
                     let slice = all_entries.get(..batch_len).unwrap_or(&[]);
                     let (bres, b_next) = wal
                         .append_batch(ctx, buf, slice, SyncMode::DataSync, None)
                         .await;
                     buf = b_next;
+
                     if bres.is_ok() {
                         for i in 0..batch_len {
                             oracle_ref.borrow_mut().record_written(
@@ -580,6 +618,7 @@ pub fn run_m7_storage_seed(
                         payload_len: CKPT_PAYLOAD_LEN as u64,
                         format_version: CKPT_FORMAT_VER,
                     };
+
                     let (cres, b_next) = CheckpointStore::write_atomic_stream(
                         ctx,
                         &dir,
@@ -610,6 +649,7 @@ pub fn run_m7_storage_seed(
                         payload_len: CKPT_PAYLOAD_LEN as u64,
                         format_version: CKPT_FORMAT_VER,
                     };
+
                     let (cres, b_next) = compact_wal_with_checkpoint(
                         ctx,
                         &dir,

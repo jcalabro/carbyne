@@ -64,6 +64,7 @@ impl CpuSet {
         if (cpu_id as usize) >= MAX_CPUS {
             return None;
         }
+
         let mut set = Self::empty();
         let _ = set.insert(cpu_id);
         Some(set)
@@ -75,6 +76,7 @@ impl CpuSet {
         let Some(slot) = self.words.get_mut(idx >> 6) else {
             return false;
         };
+
         let bit = 1u64 << (idx & 63);
         let was_unset = (*slot & bit) == 0;
         *slot |= bit;
@@ -96,6 +98,7 @@ impl CpuSet {
         let Some(&word) = self.words.get(idx >> 6) else {
             return false;
         };
+
         (word & (1u64 << (idx & 63))) != 0
     }
 
@@ -107,6 +110,7 @@ impl CpuSet {
             total += w.count_ones();
             rem = tail;
         }
+
         total
     }
 
@@ -125,9 +129,11 @@ impl CpuSet {
             if w != 0 {
                 return Some(((i << 6) as u16) | (w.trailing_zeros() as u16));
             }
+
             i += 1;
             rem = tail;
         }
+
         None
     }
 
@@ -141,6 +147,7 @@ impl CpuSet {
         {
             *dst = a & b;
         }
+
         out
     }
 
@@ -190,10 +197,13 @@ impl Iterator for CpuSetIter {
                 if let Some(slot) = self.words.get_mut(self.word_idx) {
                     *slot = w & (w - 1);
                 }
+
                 return Some(((self.word_idx << 6) as u16) | tz);
             }
+
             self.word_idx += 1;
         }
+
         None
     }
 }
@@ -213,6 +223,7 @@ pub fn get_thread_affinity() -> Result<CpuSet, Errno> {
                 Arg::mut_ptr(&raw mut set),
             )
         };
+
         match super::decode(ret) {
             Ok(_) => Ok(set),
             Err(Errno::EINVAL) => {
@@ -230,6 +241,7 @@ pub fn get_thread_affinity() -> Result<CpuSet, Errno> {
                         Arg::mut_ptr(&raw mut wide),
                     )
                 };
+
                 let _ = super::decode(wide_ret)?;
                 set.words.copy_from_slice(&wide.0[..CPUSET_WORDS]);
                 Ok(set)
@@ -244,6 +256,7 @@ pub fn get_thread_affinity() -> Result<CpuSet, Errno> {
         for c in 0..4u16 {
             let _ = set.insert(c);
         }
+
         Ok(set)
     }
 }
@@ -266,6 +279,7 @@ pub fn set_thread_affinity(mask: &CpuSet) -> Result<(), Errno> {
                 Arg::ptr(&raw const *mask),
             )
         };
+
         let _ = super::decode(ret)?;
         Ok(())
     }
@@ -283,12 +297,14 @@ pub fn parse_cpu_list(bytes: &[u8]) -> Option<CpuSet> {
     if trimmed.is_empty() {
         return Some(CpuSet::empty());
     }
+
     let mut out = CpuSet::empty();
     for part in trimmed.split(|&b| b == b',') {
         let seg = trim_ascii(part);
         if seg.is_empty() {
             return None;
         }
+
         if let Some(dash_pos) = seg.iter().position(|&b| b == b'-') {
             let lo_bytes = seg.get(..dash_pos)?;
             let hi_bytes = seg.get(dash_pos + 1..)?;
@@ -297,11 +313,13 @@ pub fn parse_cpu_list(bytes: &[u8]) -> Option<CpuSet> {
             if lo_u64 > hi_u64 || hi_u64 >= MAX_CPUS as u64 {
                 return None;
             }
+
             let mut cur = lo_u64;
             while cur <= hi_u64 {
                 if let Ok(c16) = u16::try_from(cur) {
                     let _ = out.insert(c16);
                 }
+
                 cur += 1;
             }
         } else {
@@ -309,10 +327,12 @@ pub fn parse_cpu_list(bytes: &[u8]) -> Option<CpuSet> {
             if val >= MAX_CPUS as u64 {
                 return None;
             }
+
             let c16 = u16::try_from(val).ok()?;
             let _ = out.insert(c16);
         }
     }
+
     Some(out)
 }
 
@@ -325,6 +345,7 @@ const fn trim_ascii(mut s: &[u8]) -> &[u8] {
             break;
         }
     }
+
     while let Some((&last, rest)) = s.split_last() {
         if last.is_ascii_whitespace() {
             s = rest;
@@ -332,6 +353,7 @@ const fn trim_ascii(mut s: &[u8]) -> &[u8] {
             break;
         }
     }
+
     s
 }
 
@@ -341,13 +363,16 @@ pub(crate) fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
     if s.is_empty() {
         return None;
     }
+
     let mut acc = 0u64;
     for &b in s {
         if !b.is_ascii_digit() {
             return None;
         }
+
         acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
+
     Some(acc)
 }
 
@@ -361,10 +386,13 @@ pub struct CoreInfo {
     pub package_id: u16,
     pub ccx_id: u16,
     pub numa_node: u16,
+
     /// Single-thread relative speed normalized to `1..=1024` (`1024` = fastest core in map).
     pub capacity: u16,
+
     /// Raw frequency (`kHz`), ACPI CPPC `highest_perf`, or `cpu_capacity` reported by the OS.
     pub raw_perf: u64,
+
     /// `true` for P-cores (`capacity >= 896`), `false` for E-cores / dense efficiency cores.
     pub is_performance_core: bool,
 }
@@ -383,6 +411,7 @@ impl CoreInfo {
 pub struct TopologyConfig {
     /// Upper bound on discovered shards (`1..=64`).
     pub max_shards: u16,
+
     /// When `false` (default), selects 1 logical CPU per physical core, skipping SMT siblings.
     pub include_smt: bool,
 }
@@ -416,6 +445,7 @@ impl TopologyConfig {
         } else {
             max_shards
         };
+
         self.max_shards = clamped;
         self
     }
@@ -512,6 +542,7 @@ impl TopologyMap {
             if cand_len >= candidates.len() {
                 break;
             }
+
             #[cfg(not(miri))]
             let info = probe_single_cpu(cpu_id, &numa_map, perf_source);
             #[cfg(miri)]
@@ -532,6 +563,7 @@ impl TopologyMap {
                 if seen_primary.contains(info.smt_primary_cpu) {
                     continue;
                 }
+
                 let _ = seen_primary.insert(info.smt_primary_cpu);
             }
 
@@ -567,6 +599,7 @@ impl TopologyMap {
                 is_performance_core: true,
             };
         }
+
         let slice = raw.get(..count).unwrap_or(&[]);
         Self::from_cores(
             slice,
@@ -603,15 +636,18 @@ impl TopologyMap {
                         break;
                     }
                 }
+
                 if let Some(idx) = existing_idx {
                     if let Some(prev) = filtered.get_mut(idx)
                         && cand.cpu_id < prev.cpu_id
                     {
                         *prev = cand;
                     }
+
                     continue;
                 }
             }
+
             if let Some(dst) = filtered.get_mut(filt_len) {
                 *dst = cand;
                 filt_len += 1;
@@ -624,20 +660,24 @@ impl TopologyMap {
             let Some(item) = filtered.get(i).copied() else {
                 continue;
             };
+
             let mut j = i;
             while j > 0 {
                 let Some(prev) = filtered.get(j - 1).copied() else {
                     break;
                 };
+
                 if core_sort_lt(&item, &prev) {
                     if let Some(dst) = filtered.get_mut(j) {
                         *dst = prev;
                     }
+
                     j -= 1;
                 } else {
                     break;
                 }
             }
+
             if let Some(dst) = filtered.get_mut(j) {
                 *dst = item;
             }
@@ -657,6 +697,7 @@ impl TopologyMap {
             let Some(mut c) = filtered.get(i).copied() else {
                 continue;
             };
+
             let raw = c.raw_perf.max(1);
             let norm = raw
                 .saturating_mul(1024)
@@ -681,6 +722,7 @@ impl TopologyMap {
             let Some(cur) = selected.get(i) else {
                 continue;
             };
+
             let mut seen_ccx = false;
             let mut seen_numa = false;
             for j in 0..i {
@@ -688,14 +730,17 @@ impl TopologyMap {
                     if prev.package_id == cur.package_id && prev.ccx_id == cur.ccx_id {
                         seen_ccx = true;
                     }
+
                     if prev.numa_node == cur.numa_node {
                         seen_numa = true;
                     }
                 }
             }
+
             if !seen_ccx {
                 num_ccx = num_ccx.saturating_add(1);
             }
+
             if !seen_numa {
                 num_numa = num_numa.saturating_add(1);
             }
@@ -772,6 +817,7 @@ impl TopologyMap {
         if shard.as_u16() >= self.num_shards {
             return 0;
         }
+
         let target = u8::try_from(shard.as_u16()).unwrap_or(u8::MAX);
         let mut count = 0u16;
         for &b in &self.hash_ring {
@@ -779,6 +825,7 @@ impl TopologyMap {
                 count += 1;
             }
         }
+
         count
     }
 
@@ -788,6 +835,7 @@ impl TopologyMap {
         let (Some(ca), Some(cb)) = (self.core_for_shard(a), self.core_for_shard(b)) else {
             return false;
         };
+
         ca.package_id == cb.package_id && ca.ccx_id == cb.ccx_id
     }
 
@@ -797,6 +845,7 @@ impl TopologyMap {
         let (Some(ca), Some(cb)) = (self.core_for_shard(a), self.core_for_shard(b)) else {
             return false;
         };
+
         ca.numa_node == cb.numa_node
     }
 }
@@ -806,15 +855,19 @@ const fn core_sort_lt(a: &CoreInfo, b: &CoreInfo) -> bool {
     if a.numa_node != b.numa_node {
         return a.numa_node < b.numa_node;
     }
+
     if a.package_id != b.package_id {
         return a.package_id < b.package_id;
     }
+
     if a.ccx_id != b.ccx_id {
         return a.ccx_id < b.ccx_id;
     }
+
     if a.raw_perf != b.raw_perf {
         return a.raw_perf > b.raw_perf;
     }
+
     a.cpu_id < b.cpu_id
 }
 
@@ -834,6 +887,7 @@ fn build_weighted_hash_ring(cores: &[CoreInfo]) -> [u8; HASH_RING_SLOTS] {
     for c in cores.iter().take(n) {
         total_cap = total_cap.saturating_add(u64::from(c.capacity.max(1)));
     }
+
     total_cap = total_cap.max(1);
 
     let mut quotas = [0u16; MAX_SHARDS];
@@ -847,9 +901,11 @@ fn build_weighted_hash_ring(cores: &[CoreInfo]) -> [u8; HASH_RING_SLOTS] {
         if let Some(qs) = quotas.get_mut(i) {
             *qs = q;
         }
+
         if let Some(rs) = remainders.get_mut(i) {
             *rs = rem;
         }
+
         assigned = assigned.saturating_add(q);
     }
 
@@ -862,11 +918,13 @@ fn build_weighted_hash_ring(cores: &[CoreInfo]) -> [u8; HASH_RING_SLOTS] {
             if used_bonus.get(i).copied().unwrap_or(true) {
                 continue;
             }
+
             if !found {
                 best_idx = i;
                 found = true;
                 continue;
             }
+
             let r_i = remainders.get(i).copied().unwrap_or(0);
             let r_b = remainders.get(best_idx).copied().unwrap_or(0);
             let c_i = cores.get(i).map_or(0, |c| c.capacity);
@@ -875,16 +933,20 @@ fn build_weighted_hash_ring(cores: &[CoreInfo]) -> [u8; HASH_RING_SLOTS] {
                 best_idx = i;
             }
         }
+
         if !found {
             used_bonus = [false; MAX_SHARDS];
             continue;
         }
+
         if let Some(ub) = used_bonus.get_mut(best_idx) {
             *ub = true;
         }
+
         if let Some(qs) = quotas.get_mut(best_idx) {
             *qs = qs.saturating_add(1);
         }
+
         assigned = assigned.saturating_add(1);
     }
 
@@ -897,10 +959,12 @@ fn build_weighted_hash_ring(cores: &[CoreInfo]) -> [u8; HASH_RING_SLOTS] {
                     donor = j;
                 }
             }
+
             if quotas.get(donor).copied().unwrap_or(0) > 1 {
                 if let Some(dq) = quotas.get_mut(donor) {
                     *dq -= 1;
                 }
+
                 if let Some(iq) = quotas.get_mut(i) {
                     *iq = 1;
                 }
@@ -928,11 +992,13 @@ fn build_weighted_hash_ring(cores: &[CoreInfo]) -> [u8; HASH_RING_SLOTS] {
             if rem_quotas.get(i).copied().unwrap_or(0) == 0 {
                 continue;
             }
+
             if !has_best {
                 best = i;
                 has_best = true;
                 continue;
             }
+
             let w_i = cur_weights.get(i).copied().unwrap_or(i32::MIN);
             let w_b = cur_weights.get(best).copied().unwrap_or(i32::MIN);
             let q_i = quotas.get(i).copied().unwrap_or(0);
@@ -945,9 +1011,11 @@ fn build_weighted_hash_ring(cores: &[CoreInfo]) -> [u8; HASH_RING_SLOTS] {
         if let Some(cw) = cur_weights.get_mut(best) {
             *cw = cw.saturating_sub(total_weight);
         }
+
         if let Some(rq) = rem_quotas.get_mut(best) {
             *rq = rq.saturating_sub(1);
         }
+
         *slot = best as u8;
     }
 
@@ -977,12 +1045,14 @@ impl SmallPath {
         if self.len.saturating_add(src.len()).saturating_add(1) > self.buf.len() {
             return false;
         }
+
         if let Some(dst) = self.buf.get_mut(self.len..self.len + src.len()) {
             dst.copy_from_slice(src);
             self.len += src.len();
             if let Some(nul) = self.buf.get_mut(self.len) {
                 *nul = 0;
             }
+
             true
         } else {
             false
@@ -1004,9 +1074,11 @@ impl SmallPath {
                 if let Some(d) = tmp.get_mut(pos) {
                     *d = b'0' + ((val % 10) as u8);
                 }
+
                 val /= 10;
             }
         }
+
         self.push_bytes(tmp.get(pos..).unwrap_or(b"0"))
     }
 
@@ -1030,11 +1102,13 @@ fn read_sysfs_cpuset(path_no_nul: &[u8]) -> Option<CpuSet> {
     if !sp.push_bytes(path_no_nul) {
         return None;
     }
+
     let mut buf = [0u8; 4096];
     let n = read_sysfs_c_path(sp.as_cstr()?, &mut buf)?;
     if n >= buf.len() {
         return None;
     }
+
     parse_cpu_list(buf.get(..n)?)
 }
 
@@ -1047,11 +1121,13 @@ fn read_cpu_attr_u64(cpu_id: u16, suffix: &[u8]) -> Option<u64> {
     {
         return None;
     }
+
     let mut buf = [0u8; 64];
     let n = read_sysfs_c_path(sp.as_cstr()?, &mut buf)?;
     if n >= buf.len() {
         return None;
     }
+
     parse_u64_ascii(buf.get(..n)?)
 }
 
@@ -1064,11 +1140,13 @@ fn read_cpu_attr_cpuset(cpu_id: u16, suffix: &[u8]) -> Option<CpuSet> {
     {
         return None;
     }
+
     let mut buf = [0u8; 4096];
     let n = read_sysfs_c_path(sp.as_cstr()?, &mut buf)?;
     if n >= buf.len() {
         return None;
     }
+
     parse_cpu_list(buf.get(..n)?)
 }
 
@@ -1078,6 +1156,7 @@ fn probe_numa_cpu_table() -> [u16; MAX_CPUS] {
     let Some(online_nodes) = read_sysfs_cpuset(b"/sys/devices/system/node/online") else {
         return cpu_to_node;
     };
+
     for node_id in &online_nodes {
         let mut sp = SmallPath::new();
         if !sp.push_bytes(b"/sys/devices/system/node/node")
@@ -1086,22 +1165,27 @@ fn probe_numa_cpu_table() -> [u16; MAX_CPUS] {
         {
             continue;
         }
+
         let mut buf = [0u8; 4096];
         let Some(n) = sp.as_cstr().and_then(|p| read_sysfs_c_path(p, &mut buf)) else {
             continue;
         };
+
         if n >= buf.len() {
             continue;
         }
+
         let Some(set) = buf.get(..n).and_then(parse_cpu_list) else {
             continue;
         };
+
         for cpu in &set {
             if let Some(dst) = cpu_to_node.get_mut(cpu as usize) {
                 *dst = node_id;
             }
         }
     }
+
     cpu_to_node
 }
 
@@ -1119,15 +1203,19 @@ fn select_perf_source(active: &CpuSet) -> PerfMetricSource {
     let Some(first_cpu) = active.first() else {
         return PerfMetricSource::Uniform;
     };
+
     if read_cpu_attr_u64(first_cpu, b"/cpu_capacity").is_some_and(|v| v > 0) {
         return PerfMetricSource::CpuCapacity;
     }
+
     if read_cpu_attr_u64(first_cpu, b"/cpufreq/cpuinfo_max_freq").is_some_and(|v| v > 0) {
         return PerfMetricSource::CpufreqMaxKhz;
     }
+
     if read_cpu_attr_u64(first_cpu, b"/acpi_cppc/highest_perf").is_some_and(|v| v > 0) {
         return PerfMetricSource::AcpiCppcHighest;
     }
+
     PerfMetricSource::Uniform
 }
 
@@ -1198,6 +1286,7 @@ pub enum ReusePortSteer {
     /// Steers incoming connections/datagrams deterministically by kernel Toeplitz L4 flow hash
     /// (`SKF_AD_RXHASH % num_sockets`).
     ByRxHash { num_sockets: u16 },
+
     /// Steers incoming connections/datagrams to `SKF_AD_CPU % num_sockets` for softirq locality.
     ByCpuModulo { num_sockets: u16 },
 }
@@ -1230,10 +1319,12 @@ pub fn attach_reuseport_cbpf(fd: Fd, steer: ReusePortSteer) -> Result<(), Errno>
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     let (ad_k, num_sockets) = match steer {
         ReusePortSteer::ByRxHash { num_sockets } => (0xFFFF_F020u32, num_sockets),
         ReusePortSteer::ByCpuModulo { num_sockets } => (0xFFFF_F024u32, num_sockets),
     };
+
     if num_sockets == 0 {
         return Err(Errno::EINVAL);
     }
@@ -1266,11 +1357,13 @@ pub fn attach_reuseport_cbpf(fd: Fd, steer: ReusePortSteer) -> Result<(), Errno>
                 k: 0,
             },
         ];
+
         let prog = SockFprog {
             len: 3,
             pad: [0; 6],
             filter: insns.as_ptr(),
         };
+
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
         // SAFETY: `prog` and `insns` live on stack for the duration of `setsockopt`.
         let ret = unsafe {
@@ -1283,6 +1376,7 @@ pub fn attach_reuseport_cbpf(fd: Fd, steer: ReusePortSteer) -> Result<(), Errno>
                 Arg::int(size_of::<SockFprog>()),
             )
         };
+
         let _ = super::decode(ret)?;
         Ok(())
     }

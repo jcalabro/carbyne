@@ -40,6 +40,7 @@ fn emit_metric(name: &[u8], ops: u64, elapsed_ns: u64) {
     let _ = buf.put_slice(name);
     let _ = buf.put_slice(b": ");
     let ns_x100 = elapsed_ns.saturating_mul(100).checked_div(ops).unwrap_or(0);
+
     let _ = core::fmt::write(
         &mut buf,
         format_args!(
@@ -50,6 +51,7 @@ fn emit_metric(name: &[u8], ops: u64, elapsed_ns: u64) {
             elapsed_ns / 1_000_000
         ),
     );
+
     let _ = write_stdout_all(buf.as_bytes());
 }
 
@@ -64,6 +66,7 @@ fn emit_throughput(name: &[u8], bytes: u64, elapsed_ns: u64) {
         .saturating_mul(100_000)
         .checked_div(elapsed_ns)
         .unwrap_or(0);
+
     let _ = core::fmt::write(
         &mut buf,
         format_args!(
@@ -74,6 +77,7 @@ fn emit_throughput(name: &[u8], bytes: u64, elapsed_ns: u64) {
             elapsed_ns / 1_000_000
         ),
     );
+
     let _ = write_stdout_all(buf.as_bytes());
 }
 
@@ -92,6 +96,7 @@ fn drive_hs(
     let _ = cli.reset_client(cli_hs, ccfg, sni, rng);
     srv.reset_server(srv_hs, scfg);
     let mut tmp = [0u8; 8192];
+
     while !cli.is_connected() || !srv.is_connected() {
         while !cli_hs.pending_tx().is_empty() {
             let n = cli_hs.pending_tx().len().min(tmp.len());
@@ -99,6 +104,7 @@ fn drive_hs(
             cli_hs.advance_tx(n);
             let _ = srv.feed_server(srv_hs, &tmp[..n], scfg, now, rng);
         }
+
         while !srv_hs.pending_tx().is_empty() {
             let n = srv_hs.pending_tx().len().min(tmp.len());
             tmp[..n].copy_from_slice(&srv_hs.pending_tx()[..n]);
@@ -134,10 +140,12 @@ fn bench_record_cipher(name: &[u8], suite: CipherSuite, iters: u64) {
         else {
             break;
         };
+
         if let Ok((_, pt)) = opener.open_in_place(black_box(&mut wire[..wlen])) {
             acc = acc.wrapping_add(pt.len());
         }
     }
+
     let dt = now_ns().saturating_sub(s0);
     let _ = black_box(acc);
     emit_throughput(name, iters * 16_384, dt);
@@ -156,10 +164,12 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::with_config(2 * 1024 * 1024, cfg) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let Ok((cli, cli_hs, _)) = arena.carve_tls_workspace() else {
         return 1;
     };
+
     let Ok((srv, srv_hs, _)) = arena.carve_tls_workspace() else {
         return 1;
     };
@@ -176,6 +186,7 @@ fn main(args: ProcessArgs) -> i32 {
             );
         }
     }
+
     let _ = black_box(warm_acc);
 
     // 1. Record AEAD round-trip (seal + open 16 KiB records)
@@ -184,11 +195,13 @@ fn main(args: ProcessArgs) -> i32 {
         CipherSuite::TlsAes256GcmSha384,
         rec_iters,
     );
+
     bench_record_cipher(
         b"tls_rec_aes128_gcm_16k_rt",
         CipherSuite::TlsAes128GcmSha256,
         rec_iters,
     );
+
     bench_record_cipher(
         b"tls_rec_chacha20_16k_rt",
         CipherSuite::TlsChaCha20Poly1305Sha256,
@@ -238,6 +251,7 @@ fn main(args: ProcessArgs) -> i32 {
             VerifyPurpose::ServerAuth(&sni),
         ));
     }
+
     emit_metric(
         b"tls_x509_verify_ed25519",
         x509_iters,
@@ -283,6 +297,7 @@ fn main(args: ProcessArgs) -> i32 {
                 target_root_sk = Some(rk);
             }
         }
+
         let target_rk = target_root_sk.unwrap();
         let leaf_150_sk = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
         let mut l_raw = [MaybeUninit::<u8>::uninit(); 2048];
@@ -322,6 +337,7 @@ fn main(args: ProcessArgs) -> i32 {
                 VerifyPurpose::ServerAuth(&sni),
             ));
         }
+
         emit_metric(
             b"tls_x509_verify_2tier_1root_indexed",
             x509_iters,
@@ -337,6 +353,7 @@ fn main(args: ProcessArgs) -> i32 {
                 VerifyPurpose::ServerAuth(&sni),
             ));
         }
+
         emit_metric(
             b"tls_x509_verify_2tier_150roots_indexed",
             x509_iters,
@@ -380,6 +397,7 @@ fn main(args: ProcessArgs) -> i32 {
                 VerifyPurpose::ServerAuth(&sni),
             ));
         }
+
         emit_metric(
             b"tls_trust_lookup_150roots_linear",
             lookup_iters,
@@ -395,6 +413,7 @@ fn main(args: ProcessArgs) -> i32 {
                 VerifyPurpose::ServerAuth(&sni),
             ));
         }
+
         emit_metric(
             b"tls_trust_lookup_150roots_indexed",
             lookup_iters,
@@ -405,11 +424,13 @@ fn main(args: ProcessArgs) -> i32 {
     let ccfg_pq = ClientConfig::new(&ed_trust);
     let scfg_pq = ServerConfig::new(&ed_id);
     let s_pq = now_ns();
+
     for _ in 0..hs_iters {
         drive_hs(
             cli, cli_hs, srv, srv_hs, &ccfg_pq, &scfg_pq, &sni, now, &mut rng,
         );
     }
+
     emit_metric(
         b"tls_hs_x25519mlkem768_ed25519",
         hs_iters,
@@ -419,11 +440,13 @@ fn main(args: ProcessArgs) -> i32 {
     let ccfg_x = ClientConfig::new(&ed_trust).with_kex(KeyExchangePolicy::X25519Only);
     let scfg_x = ServerConfig::new(&ed_id).with_kex(KeyExchangePolicy::X25519Only);
     let s_x = now_ns();
+
     for _ in 0..hs_iters {
         drive_hs(
             cli, cli_hs, srv, srv_hs, &ccfg_x, &scfg_x, &sni, now, &mut rng,
         );
     }
+
     emit_metric(
         b"tls_hs_x25519_ed25519",
         hs_iters,
@@ -461,6 +484,7 @@ fn main(args: ProcessArgs) -> i32 {
     let ccfg_full_pq = ClientConfig::new(&pq_trust).with_ciphers(CipherPolicy::Aes256Only);
     let scfg_full_pq = ServerConfig::new(&pq_id).with_ciphers(CipherPolicy::Aes256Only);
     let s_full = now_ns();
+
     for _ in 0..hs_iters {
         drive_hs(
             cli,
@@ -474,6 +498,7 @@ fn main(args: ProcessArgs) -> i32 {
             &mut rng,
         );
     }
+
     emit_metric(
         b"tls_hs_x25519mlkem768_mldsa65",
         hs_iters,

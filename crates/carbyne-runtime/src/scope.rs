@@ -38,9 +38,11 @@ where
         if let Poll::Ready(out_a) = a_pin.as_mut().poll(cx) {
             return Poll::Ready(Either::Left(out_a));
         }
+
         if let Poll::Ready(out_b) = b_pin.as_mut().poll(cx) {
             return Poll::Ready(Either::Right(out_b));
         }
+
         Poll::Pending
     })
     .await
@@ -57,9 +59,11 @@ pub async fn with_deadline<F: Future>(
     let Some(dl) = deadline else {
         return Ok(fut.await);
     };
+
     if dl.is_expired(ctx.now()) {
         return Err(Errno::ETIMEDOUT);
     }
+
     match race(fut, ctx.sleep_until(dl.instant())).await {
         Either::Left(val) => Ok(val),
         Either::Right(res) => match res {
@@ -85,10 +89,12 @@ impl Future for YieldNow<'_> {
         if self.yielded {
             return Poll::Ready(());
         }
+
         self.yielded = true;
         if !self.ctx.schedule_current_task_yield() {
             cx.waker().wake_by_ref();
         }
+
         Poll::Pending
     }
 }
@@ -110,10 +116,12 @@ impl Future for Sleep<'_> {
         if self.done {
             return Poll::Ready(Ok(()));
         }
+
         if self.ctx.now() >= self.target {
             if let Some(tok) = self.token.take() {
                 self.ctx.cancel_timer(tok);
             }
+
             self.done = true;
             return Poll::Ready(Ok(()));
         }
@@ -124,6 +132,7 @@ impl Future for Sleep<'_> {
                 self.done = true;
                 return Poll::Ready(Ok(()));
             }
+
             self.ctx
                 .update_timer_waiter(tok, self.ctx.current_task_key(), cx.waker());
             self.ctx
@@ -138,6 +147,7 @@ impl Future for Sleep<'_> {
             self.done = true;
             return Poll::Ready(Err(Errno::ENOMEM));
         };
+
         self.token = Some(tok);
         self.ctx
             .set_current_wait_reason(WaitReason::timer(self.target.as_nanos()));
@@ -199,6 +209,7 @@ impl Future for TaskHandle<'_> {
         {
             return Poll::Ready(());
         }
+
         self.ctx
             .set_current_wait_reason(WaitReason::join_task(self.id.to_u64()));
         Poll::Pending
@@ -338,9 +349,11 @@ impl<'a> Future for IoFuture<'a> {
             if let Some(tok) = self.timer_token.take() {
                 self.ctx.cancel_timer(tok);
             }
+
             if self.cancel_requested_on_timeout && res == Err(Errno::ECANCELED) {
                 res = Err(Errno::ETIMEDOUT);
             }
+
             let _ = self.ctx.consume_coop_budget();
             return Poll::Ready((res, dma));
         }
@@ -364,6 +377,7 @@ impl<'a> Future for IoFuture<'a> {
                 if let Some(tok) = self.timer_token.take() {
                     self.ctx.cancel_timer(tok);
                 }
+
                 match self.ctx.cancel_staged_or_request_async_cancel(key) {
                     Ok((opt_res, dma)) => {
                         self.op_key = None;
@@ -396,6 +410,7 @@ impl<'a> Future for IoFuture<'a> {
             self.io_opcode,
             self.handle_id,
         ));
+
         Poll::Pending
     }
 }
@@ -405,6 +420,7 @@ impl Drop for IoFuture<'_> {
         if let Some(tok) = self.timer_token.take() {
             self.ctx.cancel_timer(tok);
         }
+
         if let Some(key) = self.op_key.take() {
             let act = self.ctx.drop_io_future(key);
             let _ = act;
@@ -465,6 +481,7 @@ pub async fn send_all_on_conn<'a>(
                 buf_fallback_unreachable(),
             );
         };
+
         buf = recovered;
 
         match res {
@@ -539,20 +556,24 @@ impl IoMultishot<'_> {
         if let Some(err) = self.immediate_err.take() {
             return Some((Err(err), CompletionFlags::NONE));
         }
+
         let mut timer_token: Option<TimerToken> = None;
         let out = poll_fn(|cx| {
             let Some(key) = self.op_key else {
                 return Poll::Ready(None);
             };
+
             if let Some(item) = self.ctx.pop_io_multishot_item(key) {
                 let _ = self.ctx.consume_coop_budget();
                 return Poll::Ready(Some(item));
             }
+
             if let Some((res, _)) = self.ctx.try_take_io_completed(key) {
                 self.op_key = None;
                 let _ = self.ctx.consume_coop_budget();
                 return Poll::Ready(Some((res, CompletionFlags::NONE)));
             }
+
             if let Some(dl) = deadline {
                 let expired = if let Some(tok) = timer_token {
                     if self.ctx.take_timer_fired(tok) {
@@ -564,9 +585,11 @@ impl IoMultishot<'_> {
                 } else {
                     dl.is_expired(self.ctx.now())
                 };
+
                 if expired {
                     return Poll::Ready(Some((Err(Errno::ETIMEDOUT), CompletionFlags::NONE)));
                 }
+
                 if timer_token.is_none() {
                     timer_token = self.ctx.register_timer(
                         dl.instant(),
@@ -578,6 +601,7 @@ impl IoMultishot<'_> {
                         .update_timer_waiter(tok, self.ctx.current_task_key(), cx.waker());
                 }
             }
+
             self.ctx
                 .register_io_waiter(key, self.ctx.current_task_key(), cx.waker());
             self.ctx.set_current_wait_reason(WaitReason::io(
@@ -585,12 +609,14 @@ impl IoMultishot<'_> {
                 self.io_opcode,
                 self.handle_id,
             ));
+
             Poll::Pending
         })
         .await;
         if let Some(tok) = timer_token.take() {
             self.ctx.cancel_timer(tok);
         }
+
         out
     }
 }

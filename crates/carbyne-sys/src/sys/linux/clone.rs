@@ -17,11 +17,13 @@ use crate::Errno;
 
 /// Linux `clone3` `struct clone_args` version sizes (`include/uapi/linux/sched.h`).
 pub const CLONE_ARGS_SIZE_VER0: usize = 64;
+
 pub const CLONE_ARGS_SIZE_VER1: usize = 80;
 pub const CLONE_ARGS_SIZE_VER2: usize = 88;
 
 /// Kernel `CLONE_*` bitflags (`include/uapi/linux/sched.h`).
 pub const CLONE_VM: u64 = 0x0000_0100;
+
 pub const CLONE_FS: u64 = 0x0000_0200;
 pub const CLONE_FILES: u64 = 0x0000_0400;
 pub const CLONE_SIGHAND: u64 = 0x0000_0800;
@@ -48,8 +50,10 @@ pub const TID_STARTING_SENTINEL: u32 = u32::MAX;
 
 #[cfg(not(miri))]
 const SIG_BLOCK: usize = 0;
+
 #[cfg(not(miri))]
 const SIG_SETMASK: usize = 2;
+
 #[cfg(not(miri))]
 const KERNEL_SIGSET_BYTES: usize = 8;
 
@@ -97,8 +101,10 @@ impl SigSet {
             if sig >= 1 && sig <= 64 {
                 bits &= !(1u64 << (sig - 1));
             }
+
             rem = tail;
         }
+
         Self { bits }
     }
 
@@ -108,6 +114,7 @@ impl SigSet {
         if signo == 0 || signo > 64 {
             return false;
         }
+
         (self.bits & (1u64 << (signo - 1))) != 0
     }
 
@@ -180,6 +187,7 @@ pub fn mask_async_signals() -> Result<SigSet, Errno> {
                 Arg::int(KERNEL_SIGSET_BYTES),
             )
         };
+
         let _ = super::decode(ret)?;
         Ok(prev)
     }
@@ -205,6 +213,7 @@ pub fn restore_sigmask(mask: SigSet) -> Result<(), Errno> {
                 Arg::int(KERNEL_SIGSET_BYTES),
             )
         };
+
         let _ = super::decode(ret)?;
         Ok(())
     }
@@ -297,6 +306,7 @@ pub unsafe fn spawn_clone3_thread(
     let ret = unsafe {
         arch::__carbyne_clone3_spawn((&raw const cl_args).cast::<u8>(), CLONE_ARGS_SIZE_VER0)
     };
+
     let final_ret = if matches!(super::decode(ret), Err(Errno::ENOSYS | Errno::EPERM)) {
         let flags_usize = usize::try_from(THREAD_CLONE_FLAGS).unwrap_or(0);
         let tid_mut_ptr = ptr::from_ref(tid_futex.as_atomic())
@@ -310,6 +320,7 @@ pub unsafe fn spawn_clone3_thread(
     } else {
         ret
     };
+
     match super::decode(final_ret) {
         Ok(tid) => Ok(tid as u32),
         Err(err) => {
@@ -324,6 +335,7 @@ pub unsafe fn spawn_clone3_thread(
 pub enum ChildExitStatus {
     /// Child exited normally via `_exit(code)`.
     Exited(i32),
+
     /// Child was terminated by fatal signal `signo` (e.g. `SIGSEGV = 11` on guard-page overflow).
     Signaled(i32),
 }
@@ -366,6 +378,7 @@ where
                 Arg::int(CLONE_ARGS_SIZE_VER0),
             )
         };
+
         let pid = super::decode(ret)?;
         if pid == 0 {
             let code = child_fn();
@@ -385,6 +398,7 @@ where
                     Arg::mut_ptr(ptr::null_mut::<u8>()),
                 )
             };
+
             match super::decode(w_ret) {
                 Ok(_) => break,
                 Err(Errno::EINTR) => {}
@@ -425,6 +439,7 @@ pub unsafe fn miri_spawn_thread(entry: extern "Rust" fn(*mut u8), arg: *mut u8) 
     unsafe extern "Rust" {
         fn miri_thread_spawn(f: extern "Rust" fn(*mut u8), arg: *mut u8) -> usize;
     }
+
     // SAFETY: Caller guarantees `arg` is valid for `entry` on the spawned thread.
     unsafe { miri_thread_spawn(entry, arg) }
 }
@@ -441,6 +456,7 @@ pub unsafe fn miri_join_thread(native_id: usize) -> bool {
     unsafe extern "Rust" {
         fn miri_thread_join(id: usize) -> bool;
     }
+
     // SAFETY: Caller guarantees `native_id` is a live unjoined Miri thread ID.
     unsafe { miri_thread_join(native_id) }
 }
@@ -453,6 +469,7 @@ pub fn miri_yield_thread() {
     unsafe extern "C" {
         fn sched_yield() -> i32;
     }
+
     // SAFETY: Cooperative yield into Miri's thread scheduler.
     let _ = unsafe { sched_yield() };
 }

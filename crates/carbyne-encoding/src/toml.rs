@@ -11,6 +11,7 @@ use carbyne_time::civil::{Date, DateTime, TimeOfDay, UtcOffset};
 
 /// Default maximum nesting depth for arrays and inline tables.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
+
 /// Hard ceiling on nesting depth.
 pub const MAX_ALLOWED_DEPTH: usize = 128;
 
@@ -188,6 +189,7 @@ impl<'a> TomlValue<'a> {
                 return Some(v);
             }
         }
+
         None
     }
 
@@ -198,6 +200,7 @@ impl<'a> TomlValue<'a> {
         for seg in dotted.split('.') {
             cur = cur.get(seg)?;
         }
+
         Some(cur)
     }
 }
@@ -211,8 +214,10 @@ impl<'a> TomlValue<'a> {
 pub enum TomlEvent<'a> {
     /// `[a.b]` standard table header with its parsed key path.
     TableHeader(&'a [&'a str]),
+
     /// `[[a.b]]` array-of-tables header with its parsed key path.
     ArrayTableHeader(&'a [&'a str]),
+
     /// `k1.k2 = value` key-value assignment within the current table.
     KeyValue {
         path: &'a [&'a str],
@@ -270,15 +275,19 @@ impl<'a> TomlReader<'a> {
                 if b == b'\n' {
                     break;
                 }
+
                 if b == b'\r' && self.input.get(self.pos + 1) == Some(&b'\n') {
                     break;
                 }
+
                 if is_forbidden_control(b) {
                     return Err(TomlError::at(TomlErrorKind::InvalidControlChar, self.pos));
                 }
+
                 self.pos += 1;
             }
         }
+
         Ok(())
     }
 
@@ -321,22 +330,27 @@ impl<'a> TomlReader<'a> {
         let Some(b) = self.peek() else {
             return Ok(None);
         };
+
         if b == b'[' {
             let is_array = self.input.get(self.pos + 1) == Some(&b'[');
             self.pos += if is_array { 2 } else { 1 };
             let path = self.parse_key_path_in(arena)?;
             self.skip_inline_ws();
+
             if is_array {
                 if self.input.get(self.pos..self.pos + 2) != Some(b"]]") {
                     return Err(TomlError::at(TomlErrorKind::UnexpectedByte, self.pos));
                 }
+
                 self.pos += 2;
             } else {
                 if self.peek() != Some(b']') {
                     return Err(TomlError::at(TomlErrorKind::UnexpectedByte, self.pos));
                 }
+
                 self.pos += 1;
             }
+
             self.expect_eol_or_eof()?;
             return Ok(Some(if is_array {
                 TomlEvent::ArrayTableHeader(path)
@@ -350,6 +364,7 @@ impl<'a> TomlReader<'a> {
         if self.peek() != Some(b'=') {
             return Err(TomlError::at(TomlErrorKind::UnexpectedByte, self.pos));
         }
+
         self.pos += 1;
         self.skip_inline_ws();
         let value = self.parse_value_in(arena, scratch, 0)?;
@@ -365,6 +380,7 @@ impl<'a> TomlReader<'a> {
             if segs.try_push(seg).is_err() {
                 return Err(TomlError::at(TomlErrorKind::MaxDepthExceeded, self.pos));
             }
+
             self.skip_inline_ws();
             if self.peek() == Some(b'.') {
                 self.pos += 1;
@@ -372,6 +388,7 @@ impl<'a> TomlReader<'a> {
                 break;
             }
         }
+
         let mut dst = FixedVec::<&'a str>::new_in(arena, segs.len())?;
         let _ = dst.try_extend_copied(segs.as_slice());
         Ok(dst.into_slice())
@@ -386,6 +403,7 @@ impl<'a> TomlReader<'a> {
                 while self.peek().is_some_and(is_bare_key_byte) {
                     self.pos += 1;
                 }
+
                 let slice = self.input.get(start..self.pos).unwrap_or(&[]);
                 core::str::from_utf8(slice)
                     .map_err(|_| TomlError::at(TomlErrorKind::InvalidUtf8, start))
@@ -403,9 +421,11 @@ impl<'a> TomlReader<'a> {
         if depth > self.max_depth {
             return Err(TomlError::at(TomlErrorKind::MaxDepthExceeded, self.pos));
         }
+
         let Some(b) = self.peek() else {
             return Err(TomlError::at(TomlErrorKind::UnexpectedEof, self.pos));
         };
+
         match b {
             b'"' => {
                 let multi = self.input.get(self.pos..self.pos + 3) == Some(b"\"\"\"");
@@ -441,10 +461,12 @@ impl<'a> TomlReader<'a> {
                 self.pos += 1;
                 break;
             }
+
             let val = self.parse_value_in(arena, &mut sc, depth)?;
             if tmp.try_push(val).is_err() {
                 return Err(TomlError::at(TomlErrorKind::Capacity, self.pos));
             }
+
             self.skip_ws_and_comments()?;
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -455,6 +477,7 @@ impl<'a> TomlReader<'a> {
                 _ => return Err(TomlError::at(TomlErrorKind::UnexpectedByte, self.pos)),
             }
         }
+
         let mut dst = FixedVec::<TomlValue<'a>>::new_in(arena, tmp.len())?;
         let _ = dst.try_extend_copied(tmp.as_slice());
         Ok(TomlValue::Array(dst.into_slice()))
@@ -469,13 +492,16 @@ impl<'a> TomlReader<'a> {
         let open_pos = self.pos;
         self.pos += 1; // '{'
         self.skip_inline_ws();
+
         if self.peek() == Some(b'}') {
             self.pos += 1;
             return Ok(TomlValue::Table(&[]));
         }
+
         let mut sc = scratch.checkpoint();
         let max_nodes = (self.input.len().saturating_sub(open_pos) / 2).clamp(32, 256);
         let mut builder = DocBuilder::new(&mut sc, max_nodes)?;
+
         loop {
             self.skip_inline_ws();
             let path = self.parse_key_path_in(arena)?;
@@ -483,12 +509,14 @@ impl<'a> TomlReader<'a> {
             if self.peek() != Some(b'=') {
                 return Err(TomlError::at(TomlErrorKind::InvalidInlineTable, self.pos));
             }
+
             self.pos += 1;
             self.skip_inline_ws();
             let val = {
                 let mut val_sc = sc.checkpoint();
                 self.parse_value_in(arena, &mut val_sc, depth)?
             };
+
             builder.insert_kv(0, path, val, open_pos)?;
             self.skip_inline_ws();
             match self.peek() {
@@ -507,6 +535,7 @@ impl<'a> TomlReader<'a> {
                 _ => return Err(TomlError::at(TomlErrorKind::InvalidInlineTable, self.pos)),
             }
         }
+
         builder.freeze(arena, 0)
     }
 
@@ -522,11 +551,14 @@ impl<'a> TomlReader<'a> {
                     self.pos += 1;
                     return Ok(s);
                 }
+
                 if b == b'\n' || b == b'\r' || is_forbidden_control(b) {
                     return Err(TomlError::at(TomlErrorKind::InvalidControlChar, self.pos));
                 }
+
                 self.pos += 1;
             }
+
             return Err(TomlError::at(TomlErrorKind::UnexpectedEof, open));
         }
 
@@ -537,6 +569,7 @@ impl<'a> TomlReader<'a> {
         } else if self.input.get(self.pos..self.pos + 2) == Some(b"\r\n") {
             self.pos += 2;
         }
+
         let start = self.pos;
         while let Some(b) = self.peek() {
             if b == b'\'' && self.input.get(self.pos..self.pos + 3) == Some(b"'''") {
@@ -545,17 +578,21 @@ impl<'a> TomlReader<'a> {
                 while q_count < 5 && self.input.get(self.pos + q_count) == Some(&b'\'') {
                     q_count += 1;
                 }
+
                 let extra = q_count - 3;
                 let end = self.pos + extra;
                 self.pos += q_count;
                 return core::str::from_utf8(self.input.get(start..end).unwrap_or(&[]))
                     .map_err(|_| TomlError::at(TomlErrorKind::InvalidUtf8, start));
             }
+
             if b != b'\n' && b != b'\r' && is_forbidden_control(b) {
                 return Err(TomlError::at(TomlErrorKind::InvalidControlChar, self.pos));
             }
+
             self.pos += 1;
         }
+
         Err(TomlError::at(TomlErrorKind::UnexpectedEof, open))
     }
 
@@ -586,27 +623,32 @@ impl<'a> TomlReader<'a> {
             let Some(&b) = self.input.get(scan) else {
                 return Err(TomlError::at(TomlErrorKind::UnexpectedEof, open));
             };
+
             if b == b'"' {
                 if !multiline {
                     content_end = scan;
                     after_close = scan + 1;
                     break;
                 }
+
                 if self.input.get(scan..scan + 3) == Some(b"\"\"\"") {
                     let mut q_count = 3usize;
                     while q_count < 5 && self.input.get(scan + q_count) == Some(&b'"') {
                         q_count += 1;
                     }
+
                     let extra = q_count - 3;
                     content_end = scan + extra;
                     unescaped_len += extra;
                     after_close = scan + q_count;
                     break;
                 }
+
                 unescaped_len += 1;
                 scan += 1;
                 continue;
             }
+
             if b == b'\\' {
                 has_escapes = true;
                 let (add_len, step) = scan_toml_escape(self.input, scan, multiline)?;
@@ -614,12 +656,15 @@ impl<'a> TomlReader<'a> {
                 scan += step;
                 continue;
             }
+
             if !multiline && (b == b'\n' || b == b'\r') {
                 return Err(TomlError::at(TomlErrorKind::InvalidString, scan));
             }
+
             if b != b'\n' && b != b'\r' && is_forbidden_control(b) {
                 return Err(TomlError::at(TomlErrorKind::InvalidControlChar, scan));
             }
+
             unescaped_len += 1;
             scan += 1;
         }
@@ -645,6 +690,7 @@ impl<'a> TomlReader<'a> {
             if matches!(b, b',' | b']' | b'}' | b'#' | b'\n' | b'\r' | b'\t') {
                 break;
             }
+
             if b == b' ' {
                 // Only continue across a single space if preceded by YYYY-MM-DD and followed by HH:MM.
                 let so_far = self.pos - start;
@@ -657,32 +703,42 @@ impl<'a> TomlReader<'a> {
                     self.pos += 1;
                     continue;
                 }
+
                 break;
             }
+
             self.pos += 1;
         }
+
         let raw = self.input.get(start..self.pos).unwrap_or(&[]);
         if raw.is_empty() {
             return Err(TomlError::at(TomlErrorKind::UnexpectedByte, start));
         }
+
         if raw == b"true" {
             return Ok(TomlValue::Bool(true));
         }
+
         if raw == b"false" {
             return Ok(TomlValue::Bool(false));
         }
+
         if raw == b"inf" || raw == b"+inf" {
             return Ok(TomlValue::Float(f64::INFINITY));
         }
+
         if raw == b"-inf" {
             return Ok(TomlValue::Float(f64::NEG_INFINITY));
         }
+
         if raw == b"nan" || raw == b"+nan" || raw == b"-nan" {
             return Ok(TomlValue::Float(f64::NAN));
         }
+
         if looks_like_datetime(raw) {
             return parse_toml_datetime(raw, start).map(TomlValue::Datetime);
         }
+
         parse_toml_number(raw, start)
     }
 }
@@ -705,6 +761,7 @@ fn scan_toml_escape(
     let Some(&esc) = input.get(pos + 1) else {
         return Err(TomlError::at(TomlErrorKind::InvalidEscape, pos));
     };
+
     match esc {
         b'b' | b't' | b'n' | b'f' | b'r' | b'"' | b'\\' => Ok((1, 2)),
         b'u' => {
@@ -738,9 +795,11 @@ fn scan_toml_escape(
                     _ => break,
                 }
             }
+
             if !saw_nl {
                 return Err(TomlError::at(TomlErrorKind::InvalidEscape, pos));
             }
+
             Ok((0, i - pos))
         }
         _ => Err(TomlError::at(TomlErrorKind::InvalidEscape, pos)),
@@ -760,9 +819,11 @@ fn unescape_toml_string(
             i += 1;
             continue;
         }
+
         let Some(&esc) = raw.get(i + 1) else {
             return Err(TomlError::at(TomlErrorKind::InvalidEscape, base_off + i));
         };
+
         match esc {
             b'b' => {
                 out.put_u8(0x08)?;
@@ -821,6 +882,7 @@ fn unescape_toml_string(
             _ => return Err(TomlError::at(TomlErrorKind::InvalidEscape, base_off + i)),
         }
     }
+
     Ok(())
 }
 
@@ -836,8 +898,10 @@ fn parse_hex_n(bytes: &[u8], start: usize, n: usize, err_pos: usize) -> Result<u
             b'A'..=b'F' => u32::from(b - b'A') + 10,
             _ => return Err(TomlError::at(TomlErrorKind::InvalidEscape, err_pos)),
         };
+
         val = (val << 4) | d;
     }
+
     Ok(val)
 }
 
@@ -874,30 +938,37 @@ fn parse_time_part(raw: &[u8], err_pos: usize) -> Result<(TimeOfDay, usize), Tom
     if raw.len() < 8 || raw.get(2) != Some(&b':') || raw.get(5) != Some(&b':') {
         return Err(TomlError::at(TomlErrorKind::InvalidDatetime, err_pos));
     }
+
     let hour = parse_2d(raw, 0, err_pos)?;
     let min = parse_2d(raw, 3, err_pos)?;
     let sec = parse_2d(raw, 6, err_pos)?;
     let mut pos = 8usize;
     let mut nanos = 0u32;
+
     if raw.get(pos) == Some(&b'.') {
         pos += 1;
         let mut scale = 100_000_000u32;
         let mut digits = 0usize;
+
         while let Some(&b) = raw.get(pos) {
             if !b.is_ascii_digit() {
                 break;
             }
+
             if scale > 0 {
                 nanos += u32::from(b - b'0') * scale;
                 scale /= 10;
             }
+
             digits += 1;
             pos += 1;
         }
+
         if digits == 0 {
             return Err(TomlError::at(TomlErrorKind::InvalidDatetime, err_pos));
         }
     }
+
     let tod = TimeOfDay::new(hour, min, sec, nanos)
         .ok_or_else(|| TomlError::at(TomlErrorKind::InvalidDatetime, err_pos))?;
     Ok((tod, pos))
@@ -909,11 +980,14 @@ fn parse_toml_datetime(raw: &[u8], err_pos: usize) -> Result<TomlDatetime, TomlE
         if consumed != raw.len() {
             return Err(TomlError::at(TomlErrorKind::InvalidDatetime, err_pos));
         }
+
         return Ok(TomlDatetime::LocalTime(time));
     }
+
     if raw.len() < 10 || raw.get(4) != Some(&b'-') || raw.get(7) != Some(&b'-') {
         return Err(TomlError::at(TomlErrorKind::InvalidDatetime, err_pos));
     }
+
     let year = parse_4d(raw, 0, err_pos)?;
     let month = parse_2d(raw, 5, err_pos)?;
     let day = parse_2d(raw, 8, err_pos)?;
@@ -922,15 +996,18 @@ fn parse_toml_datetime(raw: &[u8], err_pos: usize) -> Result<TomlDatetime, TomlE
     if raw.len() == 10 {
         return Ok(TomlDatetime::LocalDate(date));
     }
+
     if !matches!(raw.get(10), Some(b'T' | b't' | b' ')) {
         return Err(TomlError::at(TomlErrorKind::InvalidDatetime, err_pos));
     }
+
     let rest = raw.get(11..).unwrap_or(&[]);
     let (time, used) = parse_time_part(rest, err_pos)?;
     let tz = rest.get(used..).unwrap_or(&[]);
     if tz.is_empty() {
         return Ok(TomlDatetime::LocalDateTime { date, time });
     }
+
     let offset = if tz == b"Z" || tz == b"z" {
         UtcOffset::UTC
     } else if tz.len() == 6 && matches!(tz.first(), Some(b'+' | b'-')) && tz.get(3) == Some(&b':') {
@@ -942,6 +1019,7 @@ fn parse_toml_datetime(raw: &[u8], err_pos: usize) -> Result<TomlDatetime, TomlE
     } else {
         return Err(TomlError::at(TomlErrorKind::InvalidDatetime, err_pos));
     };
+
     Ok(TomlDatetime::OffsetDateTime(DateTime {
         date,
         time,
@@ -953,6 +1031,7 @@ fn parse_radix_int(digits: &[u8], radix: u64, err_pos: usize) -> Result<i64, Tom
     if digits.is_empty() || digits.first() == Some(&b'_') || digits.last() == Some(&b'_') {
         return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
     }
+
     let mut acc = 0u64;
     let mut prev_under = false;
     for &b in digits {
@@ -960,9 +1039,11 @@ fn parse_radix_int(digits: &[u8], radix: u64, err_pos: usize) -> Result<i64, Tom
             if prev_under {
                 return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
             }
+
             prev_under = true;
             continue;
         }
+
         prev_under = false;
         let d = match b {
             b'0'..=b'9' => u64::from(b - b'0'),
@@ -970,14 +1051,17 @@ fn parse_radix_int(digits: &[u8], radix: u64, err_pos: usize) -> Result<i64, Tom
             b'A'..=b'F' => u64::from(b - b'A') + 10,
             _ => return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos)),
         };
+
         if d >= radix {
             return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
         }
+
         acc = acc
             .checked_mul(radix)
             .and_then(|v| v.checked_add(d))
             .ok_or_else(|| TomlError::at(TomlErrorKind::InvalidNumber, err_pos))?;
     }
+
     i64::try_from(acc).map_err(|_| TomlError::at(TomlErrorKind::InvalidNumber, err_pos))
 }
 
@@ -986,9 +1070,11 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
     if let Some(hex) = raw.strip_prefix(b"0x") {
         return parse_radix_int(hex, 16, err_pos).map(TomlValue::Integer);
     }
+
     if let Some(oct) = raw.strip_prefix(b"0o") {
         return parse_radix_int(oct, 8, err_pos).map(TomlValue::Integer);
     }
+
     if let Some(bin) = raw.strip_prefix(b"0b") {
         return parse_radix_int(bin, 2, err_pos).map(TomlValue::Integer);
     }
@@ -999,6 +1085,7 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
         Some(b'-') => (true, raw.get(1..).unwrap_or(&[])),
         _ => (false, raw),
     };
+
     if body.is_empty() {
         return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
     }
@@ -1008,9 +1095,11 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
         if body.len() > 1 && body.first() == Some(&b'0') {
             return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
         }
+
         if body.first() == Some(&b'_') || body.last() == Some(&b'_') {
             return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
         }
+
         let mut mag = 0u64;
         let mut prev_under = false;
         for &b in body {
@@ -1018,18 +1107,22 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
                 if prev_under {
                     return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
                 }
+
                 prev_under = true;
                 continue;
             }
+
             if !b.is_ascii_digit() {
                 return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
             }
+
             prev_under = false;
             mag = mag
                 .checked_mul(10)
                 .and_then(|v| v.checked_add(u64::from(b - b'0')))
                 .ok_or_else(|| TomlError::at(TomlErrorKind::InvalidNumber, err_pos))?;
         }
+
         let val = if neg {
             if mag == (i64::MAX as u64) + 1 {
                 i64::MIN
@@ -1040,6 +1133,7 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
         } else {
             i64::try_from(mag).map_err(|_| TomlError::at(TomlErrorKind::InvalidNumber, err_pos))?
         };
+
         return Ok(TomlValue::Integer(val));
     }
 
@@ -1048,6 +1142,7 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
     if neg {
         let _ = clean.try_push(b'-');
     }
+
     let mut i = 0usize;
     // Integer part
     let int_start = i;
@@ -1059,19 +1154,23 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
             if i == int_start || !body.get(i + 1).is_some_and(u8::is_ascii_digit) {
                 return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
             }
+
             i += 1;
         } else {
             break;
         }
     }
+
     if i == int_start || (i - int_start > 1 && body.first() == Some(&b'0')) {
         return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
     }
+
     // Optional fraction part
     if body.get(i) == Some(&b'.') {
         let _ = clean.try_push(b'.');
         i += 1;
         let frac_start = i;
+
         while let Some(&b) = body.get(i) {
             if b.is_ascii_digit() {
                 let _ = clean.try_push(b);
@@ -1080,15 +1179,18 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
                 if i == frac_start || !body.get(i + 1).is_some_and(u8::is_ascii_digit) {
                     return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
                 }
+
                 i += 1;
             } else {
                 break;
             }
         }
+
         if i == frac_start {
             return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
         }
     }
+
     // Optional exponent part
     if matches!(body.get(i), Some(b'e' | b'E')) {
         let _ = clean.try_push(b'e');
@@ -1099,6 +1201,7 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
             let _ = clean.try_push(sign);
             i += 1;
         }
+
         let exp_start = i;
         while let Some(&b) = body.get(i) {
             if b.is_ascii_digit() {
@@ -1108,18 +1211,22 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
                 if i == exp_start || !body.get(i + 1).is_some_and(u8::is_ascii_digit) {
                     return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
                 }
+
                 i += 1;
             } else {
                 break;
             }
         }
+
         if i == exp_start {
             return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
         }
     }
+
     if i != body.len() {
         return Err(TomlError::at(TomlErrorKind::InvalidNumber, err_pos));
     }
+
     let f = parse_f64(clean.as_slice())
         .map_err(|_| TomlError::at(TomlErrorKind::InvalidNumber, err_pos))?;
     Ok(TomlValue::Float(f))
@@ -1134,6 +1241,7 @@ fn parse_toml_number<'a>(raw: &[u8], err_pos: usize) -> Result<TomlValue<'a>, To
 #[derive(Clone, Copy)]
 enum BuildNode<'a> {
     Leaf(TomlValue<'a>),
+
     Table {
         first_entry: u32,
         last_entry: u32,
@@ -1141,6 +1249,7 @@ enum BuildNode<'a> {
         explicit: bool,
         closed: bool,
     },
+
     ArrayOfTables {
         first_item: u32,
         last_item: u32,
@@ -1174,6 +1283,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
         let mut nodes = FixedVec::new_in(sc, max_nodes)?;
         let entries = FixedVec::new_in(sc, max_nodes)?;
         let arr_links = FixedVec::new_in(sc, max_nodes)?;
+
         let _ = nodes.try_push(BuildNode::Table {
             first_entry: NODE_NONE,
             last_entry: NODE_NONE,
@@ -1181,6 +1291,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
             explicit: false,
             closed: false,
         });
+
         Ok(Self {
             nodes,
             entries,
@@ -1194,6 +1305,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
         if self.nodes.try_push(node).is_err() {
             return Err(TomlError::at(TomlErrorKind::Capacity, err_pos));
         }
+
         Ok(idx)
     }
 
@@ -1203,14 +1315,17 @@ impl<'a, 's> DocBuilder<'a, 's> {
         else {
             return None;
         };
+
         let mut cur = first_entry;
         while cur != NODE_NONE {
             let e = self.entries.as_slice().get(cur as usize)?;
             if e.key == key {
                 return Some(e.node_idx);
             }
+
             cur = e.next;
         }
+
         None
     }
 
@@ -1234,6 +1349,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
         {
             return Err(TomlError::at(TomlErrorKind::Capacity, err_pos));
         }
+
         let Some(BuildNode::Table {
             first_entry,
             last_entry,
@@ -1243,6 +1359,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
         else {
             return Err(TomlError::at(TomlErrorKind::TableRedefined, err_pos));
         };
+
         if *first_entry == NODE_NONE {
             *first_entry = entry_idx;
             *last_entry = entry_idx;
@@ -1253,6 +1370,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
                 pe.next = entry_idx;
             }
         }
+
         *count += 1;
         Ok(())
     }
@@ -1292,10 +1410,12 @@ impl<'a, 's> DocBuilder<'a, 's> {
                     },
                     err_pos,
                 )?;
+
                 self.add_entry(cur, seg, new_tbl, err_pos)?;
                 cur = new_tbl;
             }
         }
+
         Ok(cur)
     }
 
@@ -1327,6 +1447,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
                 },
                 err_pos,
             )?;
+
             self.add_entry(parent, last, tbl, err_pos)?;
             Ok(tbl)
         }
@@ -1348,6 +1469,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
             },
             err_pos,
         )?;
+
         let link_idx = self.arr_links.len() as u32;
         if self
             .arr_links
@@ -1367,6 +1489,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
             else {
                 return Err(TomlError::at(TomlErrorKind::TableRedefined, err_pos));
             };
+
             let prev = *last_item;
             *last_item = link_idx;
             *count += 1;
@@ -1382,8 +1505,10 @@ impl<'a, 's> DocBuilder<'a, 's> {
                 },
                 err_pos,
             )?;
+
             self.add_entry(parent, last, arr, err_pos)?;
         }
+
         Ok(item_tbl)
     }
 
@@ -1401,6 +1526,7 @@ impl<'a, 's> DocBuilder<'a, 's> {
         if self.find_entry(target_tbl, last).is_some() {
             return Err(TomlError::at(TomlErrorKind::DuplicateKey, err_pos));
         }
+
         let leaf = self.push_node(BuildNode::Leaf(val), err_pos)?;
         self.add_entry(target_tbl, last, leaf, err_pos)
     }
@@ -1418,10 +1544,12 @@ impl<'a, 's> DocBuilder<'a, 's> {
                     let Some(e) = self.entries.as_slice().get(cur as usize) else {
                         break;
                     };
+
                     let child_val = self.freeze(arena, e.node_idx)?;
                     let _ = pairs.try_push((e.key, child_val));
                     cur = e.next;
                 }
+
                 Ok(TomlValue::Table(pairs.into_slice()))
             }
             Some(BuildNode::ArrayOfTables {
@@ -1433,10 +1561,12 @@ impl<'a, 's> DocBuilder<'a, 's> {
                     let Some(l) = self.arr_links.as_slice().get(cur as usize) else {
                         break;
                     };
+
                     let item_val = self.freeze(arena, l.node_idx)?;
                     let _ = items.try_push(item_val);
                     cur = l.next;
                 }
+
                 Ok(TomlValue::Array(items.into_slice()))
             }
             None => Err(TomlError::at(TomlErrorKind::Capacity, 0)),
@@ -1536,6 +1666,7 @@ impl<'a, 'b> TomlWriter<'a, 'b> {
                 c => self.out.put_u8(c)?,
             }
         }
+
         self.out.put_u8(b'"')?;
         Ok(())
     }
@@ -1565,6 +1696,7 @@ impl<'a, 'b> TomlWriter<'a, 'b> {
                 let _ = self.out.put_slice(b".0")?;
             }
         }
+
         Ok(())
     }
 
@@ -1587,6 +1719,7 @@ impl<'a, 'b> TomlWriter<'a, 'b> {
                 self.out.put_u8(b'T')?;
                 write_time(self.out, dt.time)?;
                 let secs = dt.offset.seconds();
+
                 if secs == 0 {
                     self.out.put_u8(b'Z')?;
                 } else {
@@ -1599,6 +1732,7 @@ impl<'a, 'b> TomlWriter<'a, 'b> {
                         write_2d(self.out, (abs_min % 60) as u8)?;
                     }
                 }
+
                 Ok(())
             }
         }
@@ -1617,8 +1751,10 @@ impl<'a, 'b> TomlWriter<'a, 'b> {
                     if i > 0 {
                         let _ = self.out.put_slice(b", ")?;
                     }
+
                     self.write_value(item)?;
                 }
+
                 self.out.put_u8(b']')?;
                 Ok(())
             }
@@ -1628,10 +1764,12 @@ impl<'a, 'b> TomlWriter<'a, 'b> {
                     if i > 0 {
                         let _ = self.out.put_slice(b", ")?;
                     }
+
                     self.write_key(k)?;
                     let _ = self.out.put_slice(b" = ")?;
                     self.write_value(v)?;
                 }
+
                 self.out.put_u8(b'}')?;
                 Ok(())
             }
@@ -1692,8 +1830,10 @@ impl<'a, 'b> TomlWriter<'a, 'b> {
             if i > 0 {
                 self.out.put_u8(b'.')?;
             }
+
             self.write_key(seg)?;
         }
+
         let _ = self.out.put_slice(b"]\n")?;
         Ok(())
     }
@@ -1722,25 +1862,31 @@ fn write_time(out: &mut ByteBuf<'_>, t: TimeOfDay) -> Result<(), TomlError> {
     out.put_u8(b':')?;
     write_2d(out, t.second())?;
     let ns = t.nanosecond();
+
     if ns > 0 {
         out.put_u8(b'.')?;
         let mut digits = [b'0'; 9];
         let mut rem = ns;
+
         for slot in digits.iter_mut().rev() {
             #[allow(clippy::cast_possible_truncation)]
             {
                 *slot = b'0' + (rem % 10) as u8;
             }
+
             rem /= 10;
         }
+
         let mut end = 9usize;
         while end > 1 && digits.get(end - 1) == Some(&b'0') {
             end -= 1;
         }
+
         if let Some(slice) = digits.get(..end) {
             let _ = out.put_slice(slice)?;
         }
     }
+
     Ok(())
 }
 
@@ -1753,6 +1899,7 @@ pub fn write_document(doc: &TomlValue<'_>, out: &mut ByteBuf<'_>) -> Result<(), 
     for (k, v) in entries {
         w.write_kv(k, v)?;
     }
+
     Ok(())
 }
 
@@ -1918,8 +2065,10 @@ impl<T: TomlEncodeValue, const N: usize> TomlEncodeValue for InlineVec<T, N> {
             if i > 0 {
                 let _ = w.out.put_slice(b", ")?;
             }
+
             item.toml_encode_val(w)?;
         }
+
         w.out.put_u8(b']')?;
         Ok(())
     }
@@ -1937,6 +2086,7 @@ impl<'a, T: TomlDecodeValue<'a>, const N: usize> TomlDecodeValue<'a> for InlineV
                 return Err(TomlError::at(TomlErrorKind::Capacity, 0));
             }
         }
+
         Ok(out)
     }
 }

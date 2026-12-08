@@ -203,6 +203,7 @@ fn sha1_ws_only(parts: &[&[u8]]) -> [u8; 20] {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
+
     let mut block = [0u8; 64];
     let mut blen = 0usize;
     let mut total_bytes = 0u64;
@@ -215,6 +216,7 @@ fn sha1_ws_only(parts: &[&[u8]]) -> [u8; 20] {
                 *slot = u32::from_be_bytes(*c);
             }
         }
+
         for i in 16..80 {
             let v = w.get(i - 3).copied().unwrap_or(0)
                 ^ w.get(i - 8).copied().unwrap_or(0)
@@ -224,11 +226,13 @@ fn sha1_ws_only(parts: &[&[u8]]) -> [u8; 20] {
                 *slot = v.rotate_left(1);
             }
         }
+
         let mut a = state[0];
         let mut b = state[1];
         let mut c = state[2];
         let mut d = state[3];
         let mut e = state[4];
+
         for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
@@ -236,6 +240,7 @@ fn sha1_ws_only(parts: &[&[u8]]) -> [u8; 20] {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
                 _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
             };
+
             let temp = a
                 .rotate_left(5)
                 .wrapping_add(f)
@@ -248,6 +253,7 @@ fn sha1_ws_only(parts: &[&[u8]]) -> [u8; 20] {
             b = a;
             a = temp;
         }
+
         state[0] = state[0].wrapping_add(a);
         state[1] = state[1].wrapping_add(b);
         state[2] = state[2].wrapping_add(c);
@@ -264,6 +270,7 @@ fn sha1_ws_only(parts: &[&[u8]]) -> [u8; 20] {
             if let (Some(src), Some(dst)) = (rem.get(..take), block.get_mut(blen..blen + take)) {
                 dst.copy_from_slice(src);
             }
+
             blen += take;
             rem = rem.get(take..).unwrap_or(&[]);
             if blen == 64 {
@@ -276,20 +283,24 @@ fn sha1_ws_only(parts: &[&[u8]]) -> [u8; 20] {
     if let Some(slot) = block.get_mut(blen) {
         *slot = 0x80;
     }
+
     blen += 1;
     if blen > 56 {
         if let Some(z) = block.get_mut(blen..) {
             z.fill(0);
         }
+
         compress(&mut h, &block);
         block.fill(0);
     } else if let Some(z) = block.get_mut(blen..56) {
         z.fill(0);
     }
+
     let bit_len = total_bytes.wrapping_mul(8).to_be_bytes();
     if let Some(tail) = block.get_mut(56..64) {
         tail.copy_from_slice(&bit_len);
     }
+
     compress(&mut h, &block);
 
     let mut out = [0u8; 20];
@@ -298,6 +309,7 @@ fn sha1_ws_only(parts: &[&[u8]]) -> [u8; 20] {
             dst.copy_from_slice(&word.to_be_bytes());
         }
     }
+
     out
 }
 
@@ -310,6 +322,7 @@ pub fn compute_ws_accept_key(client_key: &str) -> Option<InlineStr<28>> {
     if trimmed.len() != 24 {
         return None;
     }
+
     let mut raw_dec = [MaybeUninit::<u8>::uninit(); 24];
     let mut dec_buf = ByteBuf::from_uninit_slice(&mut raw_dec);
     let dec_len = base64::STANDARD
@@ -341,6 +354,7 @@ pub fn generate_ws_key(rng: &mut Rng) -> InlineStr<24> {
     if let Ok(s) = core::str::from_utf8(enc_buf.as_bytes()) {
         let _ = out.try_push_str(s);
     }
+
     out
 }
 
@@ -356,6 +370,7 @@ pub fn apply_ws_mask_in_place(payload: &mut [u8], mask: [u8; 4]) {
     let m64 = u64::from(m32) | (u64::from(m32) << 32);
     let (chunks8, rest) = payload.as_chunks_mut::<8>();
     let (blocks64, tail8) = chunks8.as_chunks_mut::<8>();
+
     for [c0, c1, c2, c3, c4, c5, c6, c7] in blocks64 {
         *c0 = (u64::from_ne_bytes(*c0) ^ m64).to_ne_bytes();
         *c1 = (u64::from_ne_bytes(*c1) ^ m64).to_ne_bytes();
@@ -366,9 +381,11 @@ pub fn apply_ws_mask_in_place(payload: &mut [u8], mask: [u8; 4]) {
         *c6 = (u64::from_ne_bytes(*c6) ^ m64).to_ne_bytes();
         *c7 = (u64::from_ne_bytes(*c7) ^ m64).to_ne_bytes();
     }
+
     for c in tail8 {
         *c = (u64::from_ne_bytes(*c) ^ m64).to_ne_bytes();
     }
+
     for (i, b) in rest.iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
@@ -385,6 +402,7 @@ pub fn apply_ws_mask_offset(payload: &mut [u8], mask: [u8; 4], offset: usize) {
         mask[(s + 2) & 3],
         mask[(s + 3) & 3],
     ];
+
     apply_ws_mask_in_place(payload, rotated);
 }
 
@@ -401,13 +419,16 @@ pub fn decode_ws_header_only(
     let Some(&[b0, b1]) = buf.first_chunk::<2>() else {
         return Ok(WsDecodeStatus::NeedMore);
     };
+
     if (b0 & 0x70) != 0 {
         return Err(WsError::ReservedBitsSet);
     }
+
     let fin = (b0 & 0x80) != 0;
     let Some(opcode) = WsOpcode::from_u8(b0 & 0x0F) else {
         return Err(WsError::InvalidOpcode);
     };
+
     let masked = (b1 & 0x80) != 0;
     let expect_masked = expected_from_peer == WsRole::Client;
     if masked != expect_masked {
@@ -421,26 +442,32 @@ pub fn decode_ws_header_only(
             let Some(ext) = buf.get(2..4).and_then(<[u8]>::first_chunk::<2>) else {
                 return Ok(WsDecodeStatus::NeedMore);
             };
+
             let n = usize::from(u16::from_be_bytes(*ext));
             if n < 126 {
                 return Err(WsError::NonMinimalLength);
             }
+
             (n, 4usize)
         }
         _ => {
             let Some(ext) = buf.get(2..10).and_then(<[u8]>::first_chunk::<8>) else {
                 return Ok(WsDecodeStatus::NeedMore);
             };
+
             let raw = u64::from_be_bytes(*ext);
             if (raw & (1u64 << 63)) != 0 {
                 return Err(WsError::ProtocolError);
             }
+
             if raw <= 65_535 {
                 return Err(WsError::NonMinimalLength);
             }
+
             let Ok(n) = usize::try_from(raw) else {
                 return Err(WsError::FrameTooLarge);
             };
+
             (n, 10usize)
         }
     };
@@ -449,10 +476,12 @@ pub fn decode_ws_header_only(
         if !fin {
             return Err(WsError::ControlFrameFragmented);
         }
+
         if payload_len > MAX_CONTROL_PAYLOAD {
             return Err(WsError::ControlFrameTooLarge);
         }
     }
+
     if payload_len > limits.max_frame_bytes {
         return Err(WsError::FrameTooLarge);
     }
@@ -461,6 +490,7 @@ pub fn decode_ws_header_only(
         let Some(m) = buf.get(pos..pos + 4).and_then(<[u8]>::first_chunk::<4>) else {
             return Ok(WsDecodeStatus::NeedMore);
         };
+
         pos += 4;
         Some(*m)
     } else {
@@ -492,6 +522,7 @@ pub fn decode_ws_frame_header(
             let Some(total) = hdr.header_len.checked_add(hdr.payload_len) else {
                 return Err(WsError::FrameTooLarge);
             };
+
             if buf.len() < total {
                 Ok(WsDecodeStatus::NeedMore)
             } else {
@@ -513,15 +544,18 @@ pub fn encode_ws_frame(
         if !fin {
             return Err(WsError::ControlFrameFragmented);
         }
+
         if payload.len() > MAX_CONTROL_PAYLOAD {
             return Err(WsError::ControlFrameTooLarge);
         }
     }
+
     let start = out.len();
     let res = (|| -> Result<usize, WsError> {
         let b0 = (if fin { 0x80 } else { 0 }) | (opcode as u8);
         let mbit = if mask.is_some() { 0x80u8 } else { 0 };
         out.put_u8(b0).map_err(|_| WsError::BufferFull)?;
+
         #[allow(clippy::cast_possible_truncation)]
         if payload.len() <= 125 {
             out.put_u8(mbit | (payload.len() as u8))
@@ -537,9 +571,11 @@ pub fn encode_ws_frame(
                 .put_slice(&(payload.len() as u64).to_be_bytes())
                 .map_err(|_| WsError::BufferFull)?;
         }
+
         if let Some(m) = mask {
             let _ = out.put_slice(&m).map_err(|_| WsError::BufferFull)?;
         }
+
         let payload_off = out.len();
         let _ = out.put_slice(payload).map_err(|_| WsError::BufferFull)?;
         if let Some(m) = mask
@@ -549,11 +585,14 @@ pub fn encode_ws_frame(
         {
             apply_ws_mask_in_place(dst, m);
         }
+
         Ok(out.len().saturating_sub(start))
     })();
+
     if res.is_err() {
         out.truncate(start);
     }
+
     res
 }
 
@@ -569,6 +608,7 @@ pub fn validate_ws_upgrade_request(
     if method != Method::Get {
         return Err(WsError::InvalidHandshake);
     }
+
     let mut has_upgrade_ws = false;
     let mut has_conn_upgrade = false;
     let mut has_version_13 = false;
@@ -578,6 +618,7 @@ pub fn validate_ws_upgrade_request(
         let Some(val) = h.value.as_str() else {
             continue;
         };
+
         if h.name.as_known() == Some(WellKnownHeader::Upgrade) {
             for tok in val.split(',') {
                 if tok.trim().eq_ignore_ascii_case("websocket") {
@@ -602,6 +643,7 @@ pub fn validate_ws_upgrade_request(
             if ws_key.is_some() {
                 return Err(WsError::InvalidHandshake);
             }
+
             ws_key = Some(val);
         }
     }
@@ -609,6 +651,7 @@ pub fn validate_ws_upgrade_request(
     if !has_upgrade_ws || !has_conn_upgrade || !has_version_13 {
         return Err(WsError::InvalidHandshake);
     }
+
     let key = ws_key.ok_or(WsError::InvalidHandshake)?;
     compute_ws_accept_key(key).ok_or(WsError::InvalidHandshake)
 }
@@ -622,11 +665,13 @@ pub fn encode_ws_upgrade_response(
     if accept_key.is_empty() || !accept_key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
         return Err(WsError::InvalidHandshake);
     }
+
     if let Some(proto) = subprotocol
         && (proto.is_empty() || !proto.bytes().all(crate::types::is_tchar))
     {
         return Err(WsError::InvalidHandshake);
     }
+
     let start = out.len();
     let res = (|| -> Result<usize, WsError> {
         let _ = out
@@ -638,6 +683,7 @@ pub fn encode_ws_upgrade_response(
             .put_slice(accept_key.as_bytes())
             .map_err(|_| WsError::BufferFull)?;
         let _ = out.put_slice(b"\r\n").map_err(|_| WsError::BufferFull)?;
+
         if let Some(proto) = subprotocol {
             let _ = out
                 .put_slice(b"Sec-WebSocket-Protocol: ")
@@ -647,12 +693,15 @@ pub fn encode_ws_upgrade_response(
                 .map_err(|_| WsError::BufferFull)?;
             let _ = out.put_slice(b"\r\n").map_err(|_| WsError::BufferFull)?;
         }
+
         let _ = out.put_slice(b"\r\n").map_err(|_| WsError::BufferFull)?;
         Ok(out.len().saturating_sub(start))
     })();
+
     if res.is_err() {
         out.truncate(start);
     }
+
     res
 }
 
@@ -672,11 +721,13 @@ pub fn encode_ws_upgrade_request(
     {
         return Err(WsError::InvalidHandshake);
     }
+
     if let Some(proto) = subprotocol
         && (proto.is_empty() || !proto.bytes().all(crate::types::is_tchar))
     {
         return Err(WsError::InvalidHandshake);
     }
+
     let start = out.len();
     let res = (|| -> Result<usize, WsError> {
         let _ = out.put_slice(b"GET ").map_err(|_| WsError::BufferFull)?;
@@ -698,6 +749,7 @@ pub fn encode_ws_upgrade_request(
             .put_slice(key_b64.as_bytes())
             .map_err(|_| WsError::BufferFull)?;
         let _ = out.put_slice(b"\r\n").map_err(|_| WsError::BufferFull)?;
+
         if let Some(proto) = subprotocol {
             let _ = out
                 .put_slice(b"Sec-WebSocket-Protocol: ")
@@ -707,12 +759,15 @@ pub fn encode_ws_upgrade_request(
                 .map_err(|_| WsError::BufferFull)?;
             let _ = out.put_slice(b"\r\n").map_err(|_| WsError::BufferFull)?;
         }
+
         let _ = out.put_slice(b"\r\n").map_err(|_| WsError::BufferFull)?;
         Ok(out.len().saturating_sub(start))
     })();
+
     if res.is_err() {
         out.truncate(start);
     }
+
     res
 }
 
@@ -738,10 +793,12 @@ pub fn validate_ws_upgrade_response_with_proto(
         let Some(req_proto) = requested_subprotocol else {
             return Err(WsError::InvalidHandshake);
         };
+
         if !req_proto.split(',').any(|cand| cand.trim() == chosen) {
             return Err(WsError::InvalidHandshake);
         }
     }
+
     Ok(())
 }
 
@@ -753,15 +810,18 @@ fn validate_ws_upgrade_response_inner<'a>(
     if status != StatusCode::SWITCHING_PROTOCOLS {
         return Err(WsError::InvalidHandshake);
     }
+
     let mut has_upgrade = false;
     let mut has_conn = false;
     let mut accept_ok = false;
     let mut seen_accept = false;
     let mut chosen_proto: Option<&'a str> = None;
+
     for h in headers.as_slice() {
         let Some(v) = h.value.as_str() else {
             continue;
         };
+
         if h.name.as_known() == Some(WellKnownHeader::Upgrade) {
             for tok in v.split(',') {
                 if tok.trim().eq_ignore_ascii_case("websocket") {
@@ -778,6 +838,7 @@ fn validate_ws_upgrade_response_inner<'a>(
             if seen_accept {
                 return Err(WsError::InvalidHandshake);
             }
+
             seen_accept = true;
             accept_ok = v.trim() == expected_accept;
         } else if h
@@ -796,13 +857,16 @@ fn validate_ws_upgrade_response_inner<'a>(
             if chosen_proto.is_some() {
                 return Err(WsError::InvalidHandshake);
             }
+
             let p = v.trim();
             if p.is_empty() || !p.bytes().all(crate::types::is_tchar) {
                 return Err(WsError::InvalidHandshake);
             }
+
             chosen_proto = Some(p);
         }
     }
+
     if has_upgrade && has_conn && accept_ok {
         Ok(chosen_proto)
     } else {
@@ -897,6 +961,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
             transport.shutdown_and_close(ctx, io_pool, None).await;
             return Err(WsError::InvalidHandshake);
         };
+
         let req_res = (|| -> Result<carbyne_io::IoBuf<'p>, WsError> {
             let mut b = io_pool
                 .acquire_one()
@@ -908,6 +973,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                 .map_err(|_| WsError::BufferFull)?;
             Ok(b)
         })();
+
         let req_buf = match req_res {
             Ok(b) => b,
             Err(e) => {
@@ -915,6 +981,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                 return Err(e);
             }
         };
+
         if let Err(e) = transport
             .write_all(ctx, io_pool, req_buf.as_slice(), deadline)
             .await
@@ -923,12 +990,14 @@ impl<'t, 'p> WsStream<'t, 'p> {
             transport.shutdown_and_close(ctx, io_pool, None).await;
             return Err(e.into());
         }
+
         drop(req_buf);
 
         let Some(rx_buf) = io_pool.acquire_one() else {
             transport.shutdown_and_close(ctx, io_pool, None).await;
             return Err(WsError::Transport(TransportError::PoolExhausted));
         };
+
         let mut rx = StreamBuf::new(rx_buf);
 
         loop {
@@ -953,6 +1022,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                     }
                 }
             }
+
             match transport
                 .recv_into_stream(ctx, io_pool, &mut rx, deadline)
                 .await
@@ -994,6 +1064,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                 .map_err(|_| WsError::BufferFull)?;
             Ok(b)
         })();
+
         let resp_buf = match resp_res {
             Ok(b) => b,
             Err(e) => {
@@ -1001,6 +1072,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                 return Err(e);
             }
         };
+
         if let Err(e) = transport
             .write_all(ctx, io_pool, resp_buf.as_slice(), deadline)
             .await
@@ -1009,6 +1081,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
             transport.shutdown_and_close(ctx, io_pool, None).await;
             return Err(e.into());
         }
+
         drop(resp_buf);
         Ok(Self {
             transport,
@@ -1052,12 +1125,14 @@ impl<'t, 'p> WsStream<'t, 'p> {
             if !fin {
                 return Err(WsError::ControlFrameFragmented);
             }
+
             if payload.len() > MAX_CONTROL_PAYLOAD {
                 return Err(WsError::ControlFrameTooLarge);
             }
         } else if self.close_sent {
             return Err(WsError::Closed(None));
         }
+
         let mask = self.next_mask(rng);
         // Encode header (max 14 bytes) into a tiny stack buffer, then stream payload in pool chunks.
         let mut hdr_raw = [MaybeUninit::<u8>::uninit(); 16];
@@ -1065,6 +1140,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         let b0 = (if fin { 0x80 } else { 0 }) | (opcode as u8);
         let mbit = if mask.is_some() { 0x80u8 } else { 0 };
         hdr.put_u8(b0).map_err(|_| WsError::BufferFull)?;
+
         #[allow(clippy::cast_possible_truncation)]
         if payload.len() <= 125 {
             hdr.put_u8(mbit | (payload.len() as u8))
@@ -1080,6 +1156,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                 .put_slice(&(payload.len() as u64).to_be_bytes())
                 .map_err(|_| WsError::BufferFull)?;
         }
+
         if let Some(m) = mask {
             let _ = hdr.put_slice(&m).map_err(|_| WsError::BufferFull)?;
         }
@@ -1096,6 +1173,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                     .map_err(|_| WsError::BufferFull)?;
                 sent_hdr = true;
             }
+
             let space = io_b.remaining();
             let take = (payload.len() - off).min(space);
             // Align chunk take to multiple of 4 when masking multi-chunk payloads!
@@ -1104,22 +1182,27 @@ impl<'t, 'p> WsStream<'t, 'p> {
             } else {
                 take
             };
+
             if take > 0 {
                 let pstart = io_b.len();
                 let src = payload.get(off..off + take).unwrap_or(&[]);
                 io_b.put_slice(src).map_err(|_| WsError::BufferFull)?;
+
                 if let Some(m) = mask
                     && let Some(dst) = io_b.as_mut_slice().get_mut(pstart..pstart + take)
                 {
                     apply_ws_mask_in_place(dst, m);
                 }
+
                 off += take;
             }
+
             self.transport
                 .write_all(ctx, io_pool, io_b.as_slice(), deadline)
                 .await?;
             drop(io_b);
         }
+
         Ok(())
     }
 
@@ -1209,19 +1292,24 @@ impl<'t, 'p> WsStream<'t, 'p> {
         if self.close_sent {
             return Ok(());
         }
+
         if !WsCloseCode::is_valid_wire_code(code) {
             return Err(WsError::InvalidCloseCode);
         }
+
         if 2 + reason.len() > MAX_CONTROL_PAYLOAD {
             return Err(WsError::ControlFrameTooLarge);
         }
+
         let mut body = [0u8; MAX_CONTROL_PAYLOAD];
         if let Some(c) = body.get_mut(0..2) {
             c.copy_from_slice(&code.to_be_bytes());
         }
+
         if let Some(r) = body.get_mut(2..2 + reason.len()) {
             r.copy_from_slice(reason.as_bytes());
         }
+
         let res = self
             .send_frame(
                 ctx,
@@ -1254,12 +1342,14 @@ impl<'t, 'p> WsStream<'t, 'p> {
         if self.close_received {
             return Err(WsError::Closed(None));
         }
+
         let start_len = out.len();
         let mut utf8_checked_up_to = start_len;
         let peer_role = match self.role {
             WsRole::Client => WsRole::Server,
             WsRole::Server => WsRole::Client,
         };
+
         let mut frag_kind: Option<WsMessageKind> = None;
 
         loop {
@@ -1309,6 +1399,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                         }
                     }
                 }
+
                 let mut ctrl_data = [0u8; MAX_CONTROL_PAYLOAD];
                 if let (Some(src), Some(dst)) = (
                     self.rx.readable().get(hdr.header_len..total_frame),
@@ -1319,6 +1410,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                         apply_ws_mask_in_place(dst, m);
                     }
                 }
+
                 self.rx.consume(total_frame);
                 let payload = ctrl_data.get(..hdr.payload_len).unwrap_or(&[]);
 
@@ -1335,6 +1427,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                                 out.truncate(start_len);
                                 return Err(WsError::BufferFull);
                             }
+
                             return Ok((WsMessageKind::Pong, payload.len()));
                         }
                     }
@@ -1342,16 +1435,19 @@ impl<'t, 'p> WsStream<'t, 'p> {
                         out.truncate(start_len);
                         let code = parse_and_validate_close_body(payload)?;
                         self.close_received = true;
+
                         if !self.close_sent {
                             let reply_code = code.unwrap_or(WsCloseCode::Normal as u16);
                             let _ = self
                                 .send_close_raw(ctx, io_pool, reply_code, "", rng, deadline)
                                 .await;
                         }
+
                         return Ok((WsMessageKind::Close(code), 0));
                     }
                     _ => {}
                 }
+
                 continue;
             }
 
@@ -1361,6 +1457,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                         out.truncate(start_len);
                         return Err(WsError::ProtocolError);
                     }
+
                     if hdr.opcode == WsOpcode::Text {
                         WsMessageKind::Text
                     } else {
@@ -1372,6 +1469,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                         out.truncate(start_len);
                         return Err(WsError::ProtocolError);
                     };
+
                     k
                 }
                 _ => {
@@ -1388,6 +1486,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                 out.truncate(start_len);
                 return Err(WsError::MessageTooLarge);
             }
+
             if out.remaining() < hdr.payload_len {
                 out.truncate(start_len);
                 return Err(WsError::BufferFull);
@@ -1413,18 +1512,22 @@ impl<'t, 'p> WsStream<'t, 'p> {
                         }
                     }
                 }
+
                 let take = (hdr.payload_len - frame_off).min(self.rx.readable_len());
                 let pstart = out.len();
                 let src = self.rx.readable().get(..take).unwrap_or(&[]);
+
                 if out.put_slice(src).is_err() {
                     out.truncate(start_len);
                     return Err(WsError::BufferFull);
                 }
+
                 if let Some(m) = hdr.mask
                     && let Some(dst) = out.as_mut_bytes().get_mut(pstart..pstart + take)
                 {
                     apply_ws_mask_offset(dst, m, frame_off);
                 }
+
                 self.rx.consume(take);
                 frame_off += take;
 
@@ -1452,8 +1555,10 @@ impl<'t, 'p> WsStream<'t, 'p> {
                     out.truncate(start_len);
                     return Err(WsError::InvalidUtf8);
                 }
+
                 return Ok((kind, msg_len));
             }
+
             frag_kind = Some(kind);
         }
     }
@@ -1485,6 +1590,7 @@ fn check_upgrade_resp_sync(
                 expected_accept,
                 requested_subprotocol,
             )?;
+
             Ok(Some(head_len))
         }
         Ok(H1ParseStatus::H2PriorKnowledge) | Err(_) => Err(WsError::InvalidHandshake),
@@ -1495,19 +1601,24 @@ fn parse_and_validate_close_body(body: &[u8]) -> Result<Option<u16>, WsError> {
     if body.is_empty() {
         return Ok(None);
     }
+
     if body.len() == 1 {
         return Err(WsError::ProtocolError);
     }
+
     let Some(&[hi, lo]) = body.first_chunk::<2>() else {
         return Err(WsError::ProtocolError);
     };
+
     let code = u16::from_be_bytes([hi, lo]);
     if !WsCloseCode::is_valid_wire_code(code) {
         return Err(WsError::InvalidCloseCode);
     }
+
     let reason = body.get(2..).unwrap_or(&[]);
     if core::str::from_utf8(reason).is_err() {
         return Err(WsError::InvalidUtf8);
     }
+
     Ok(Some(code))
 }

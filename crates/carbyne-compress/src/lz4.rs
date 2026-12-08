@@ -25,6 +25,7 @@ const HASH_SIZE: usize = 1 << HASH_LOG;
 pub enum BlockMaxSize {
     #[default]
     Kb64 = 4,
+
     Kb256 = 5,
     Mb1 = 6,
     Mb4 = 7,
@@ -79,6 +80,7 @@ fn read_u32_le(src: &[u8], pos: usize) -> u32 {
     let Some(s) = src.get(pos..pos + 4) else {
         return 0;
     };
+
     if let [b0, b1, b2, b3] = *s {
         u32::from_le_bytes([b0, b1, b2, b3])
     } else {
@@ -97,6 +99,7 @@ fn write_ext_len(out: &mut ByteBuf<'_>, mut len: usize) -> Result<(), CompressEr
         out.put_u8(255).map_err(|_| CompressError::OutputTooSmall)?;
         len -= 255;
     }
+
     #[allow(clippy::cast_possible_truncation)]
     out.put_u8(len as u8)
         .map_err(|_| CompressError::OutputTooSmall)
@@ -129,6 +132,7 @@ pub fn compress_block_in(
         if let Some(slot) = table.get_mut(hash4(read_u32_le(src, 0))) {
             *slot = 1; // store `pos + 1` so 0 means empty
         }
+
         let mut ip = 1usize;
 
         while ip <= mf_limit {
@@ -144,6 +148,7 @@ pub fn compress_block_in(
                 if let Some(slot) = table.get_mut(h) {
                     *slot = (ip + 1) as u32;
                 }
+
                 if cand != 0 {
                     let cpos = (cand - 1) as usize;
                     if ip > cpos && ip - cpos <= MAX_DISTANCE && read_u32_le(src, cpos) == seq {
@@ -152,6 +157,7 @@ pub fn compress_block_in(
                         break;
                     }
                 }
+
                 ip += step;
                 search_match_nb += 1;
                 step = search_match_nb >> 6;
@@ -194,11 +200,13 @@ pub fn compress_block_in(
             if lit_len >= 15 {
                 write_ext_len(out, lit_len - 15)?;
             }
+
             if lit_len > 0 {
                 let _ = out
                     .put_slice(src.get(anchor..ip).unwrap_or(&[]))
                     .map_err(|_| CompressError::OutputTooSmall)?;
             }
+
             let _ = out
                 .put_slice(&(offset as u16).to_le_bytes())
                 .map_err(|_| CompressError::OutputTooSmall)?;
@@ -211,6 +219,7 @@ pub fn compress_block_in(
             if ip > mf_limit {
                 break;
             }
+
             // Populate hash for ip - 2 to improve next match density.
             if ip >= 2 {
                 let h_prev = hash4(read_u32_le(src, ip - 2));
@@ -229,6 +238,7 @@ pub fn compress_block_in(
     if last_lits >= 15 {
         write_ext_len(out, last_lits - 15)?;
     }
+
     if last_lits > 0 {
         let _ = out
             .put_slice(src.get(anchor..n).unwrap_or(&[]))
@@ -292,6 +302,7 @@ fn decompress_block_with_dict(
         if next_out > max_total {
             return Err(CompressError::OutputLimitExceeded);
         }
+
         let _ = out
             .put_slice(lits)
             .map_err(|_| CompressError::OutputTooSmall)?;
@@ -308,6 +319,7 @@ fn decompress_block_with_dict(
         } else {
             return Err(CompressError::UnexpectedEof);
         };
+
         if offset == 0 {
             return Err(CompressError::CorruptData);
         }
@@ -352,26 +364,32 @@ pub fn compress_frame_in(
     if opts.block_checksum {
         flg |= 0x10;
     }
+
     if opts.content_size {
         flg |= 0x08;
     }
+
     if opts.content_checksum {
         flg |= 0x04;
     }
+
     let bd: u8 = (opts.block_max_size as u8) << 4;
 
     let mut hdr = [0u8; 10];
     hdr[0] = flg;
     hdr[1] = bd;
+
     let hdr_len = if opts.content_size {
         let sz = (src.len() as u64).to_le_bytes();
         if let Some(dst) = hdr.get_mut(2..10) {
             dst.copy_from_slice(&sz);
         }
+
         10
     } else {
         2
     };
+
     let hdr_slice = hdr.get(..hdr_len).unwrap_or(&[]);
     let hc = (xxh32(hdr_slice, 0) >> 8) as u8;
     let _ = out
@@ -407,6 +425,7 @@ pub fn compress_frame_in(
         let _ = out
             .put_slice(block_payload)
             .map_err(|_| CompressError::OutputTooSmall)?;
+
         if opts.block_checksum {
             let bchk = xxh32(block_payload, 0);
             let _ = out
@@ -439,6 +458,7 @@ fn compress_block_stack(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Comp
     if src.is_empty() {
         return Ok(0);
     }
+
     let mut table = [0u32; S_SIZE];
     let n = src.len();
     let mut anchor = 0usize;
@@ -450,12 +470,14 @@ fn compress_block_stack(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Comp
         if let Some(s) = table.get_mut(h0) {
             *s = 1;
         }
+
         let mut ip = 1usize;
         while ip <= mf_limit {
             let mut step = 1usize;
             let mut search_nb: usize = 1 << 6;
             let mut ref_pos = 0usize;
             let mut found = false;
+
             while ip <= mf_limit {
                 let seq = read_u32_le(src, ip);
                 let h = (seq.wrapping_mul(2_654_435_761) >> (32 - S_LOG)) as usize;
@@ -463,6 +485,7 @@ fn compress_block_stack(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Comp
                 if let Some(s) = table.get_mut(h) {
                     *s = (ip + 1) as u32;
                 }
+
                 if cand != 0 {
                     let cpos = (cand - 1) as usize;
                     if ip > cpos && ip - cpos <= MAX_DISTANCE && read_u32_le(src, cpos) == seq {
@@ -471,17 +494,21 @@ fn compress_block_stack(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Comp
                         break;
                     }
                 }
+
                 ip += step;
                 search_nb += 1;
                 step = search_nb >> 6;
             }
+
             if !found {
                 break;
             }
+
             while ip > anchor && ref_pos > 0 && src.get(ip - 1) == src.get(ref_pos - 1) {
                 ip -= 1;
                 ref_pos -= 1;
             }
+
             let max_ext = match_limit.saturating_sub(ip + MIN_MATCH);
             let mlen = MIN_MATCH
                 + if max_ext > 0 {
@@ -495,6 +522,7 @@ fn compress_block_stack(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Comp
                 } else {
                     0
                 };
+
             let lit_len = ip - anchor;
             let offset = ip - ref_pos;
             let mlen_minus4 = mlen - MIN_MATCH;
@@ -503,17 +531,20 @@ fn compress_block_stack(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Comp
             if lit_len >= 15 {
                 write_ext_len(out, lit_len - 15)?;
             }
+
             if lit_len > 0 {
                 let _ = out
                     .put_slice(src.get(anchor..ip).unwrap_or(&[]))
                     .map_err(|_| CompressError::OutputTooSmall)?;
             }
+
             let _ = out
                 .put_slice(&(offset as u16).to_le_bytes())
                 .map_err(|_| CompressError::OutputTooSmall)?;
             if mlen_minus4 >= 15 {
                 write_ext_len(out, mlen_minus4 - 15)?;
             }
+
             ip += mlen;
             anchor = ip;
         }
@@ -525,11 +556,13 @@ fn compress_block_stack(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Comp
     if last_lits >= 15 {
         write_ext_len(out, last_lits - 15)?;
     }
+
     if last_lits > 0 {
         let _ = out
             .put_slice(src.get(anchor..n).unwrap_or(&[]))
             .map_err(|_| CompressError::OutputTooSmall)?;
     }
+
     Ok(out.len() - start_len)
 }
 
@@ -556,6 +589,7 @@ pub fn decompress_frame(
         } else {
             return Err(CompressError::UnexpectedEof);
         };
+
         pos += 4;
 
         // Skippable frame
@@ -566,6 +600,7 @@ pub fn decompress_frame(
             } else {
                 return Err(CompressError::UnexpectedEof);
             };
+
             pos = pos
                 .checked_add(4)
                 .and_then(|p| p.checked_add(skip_len))
@@ -573,6 +608,7 @@ pub fn decompress_frame(
             if pos > src.len() {
                 return Err(CompressError::UnexpectedEof);
             }
+
             continue;
         }
 
@@ -592,10 +628,12 @@ pub fn decompress_frame(
         if (flg >> 6) != 1 || (flg & 0x02) != 0 {
             return Err(CompressError::InvalidHeader);
         }
+
         // BD bits 7 and 3..0 are reserved (must be 0).
         if (bd & 0x8f) != 0 {
             return Err(CompressError::InvalidHeader);
         }
+
         let block_max = BlockMaxSize::from_bd_code((bd >> 4) & 0x07)
             .ok_or(CompressError::InvalidHeader)?
             .bytes();
@@ -613,9 +651,11 @@ pub fn decompress_frame(
             } else {
                 return Err(CompressError::UnexpectedEof);
             };
+
             if sz > max_output_len as u64 {
                 return Err(CompressError::OutputLimitExceeded);
             }
+
             Some(sz)
         } else {
             None
@@ -647,14 +687,17 @@ pub fn decompress_frame(
             } else {
                 return Err(CompressError::UnexpectedEof);
             };
+
             if bsz_word == 0 {
                 break; // EndMark
             }
+
             let uncompressed = (bsz_word & 0x8000_0000) != 0;
             let blen = (bsz_word & 0x7fff_ffff) as usize;
             if blen > block_max {
                 return Err(CompressError::CorruptData);
             }
+
             let bend = pos.checked_add(blen).ok_or(CompressError::UnexpectedEof)?;
             let block_data = src.get(pos..bend).ok_or(CompressError::UnexpectedEof)?;
             pos = bend;
@@ -667,6 +710,7 @@ pub fn decompress_frame(
                 } else {
                     return Err(CompressError::UnexpectedEof);
                 };
+
                 if xxh32(block_data, 0) != expected_bchk {
                     return Err(CompressError::ChecksumMismatch);
                 }
@@ -682,6 +726,7 @@ pub fn decompress_frame(
                 if block_data.len() > rem_budget {
                     return Err(CompressError::OutputLimitExceeded);
                 }
+
                 let _ = out
                     .put_slice(block_data)
                     .map_err(|_| CompressError::OutputTooSmall)?;
@@ -693,12 +738,14 @@ pub fn decompress_frame(
                 } else {
                     frame_out_start
                 };
+
                 let max_for_block = (out.len() - dict_base) + rem_budget.min(block_max);
                 let written = if b_indep {
                     decompress_block(block_data, out, rem_budget.min(block_max))?
                 } else {
                     decompress_block_with_dict(block_data, out, dict_base, max_for_block)?
                 };
+
                 if written > block_max {
                     return Err(CompressError::CorruptData);
                 }
@@ -718,6 +765,7 @@ pub fn decompress_frame(
             } else {
                 return Err(CompressError::UnexpectedEof);
             };
+
             if content_hasher.finish() != expected_cchk {
                 return Err(CompressError::ChecksumMismatch);
             }

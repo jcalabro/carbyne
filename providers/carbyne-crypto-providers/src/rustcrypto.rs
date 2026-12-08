@@ -42,12 +42,15 @@ impl rand_core::RngCore for Rng06<'_> {
     fn next_u32(&mut self) -> u32 {
         self.0.next_u32()
     }
+
     fn next_u64(&mut self) -> u64 {
         self.0.next_u64()
     }
+
     fn fill_bytes(&mut self, dest: &mut [u8]) {
         self.0.fill_bytes(dest);
     }
+
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
         self.0.fill_bytes(dest);
         Ok(())
@@ -67,9 +70,11 @@ impl StreamingHash<32> for RcSha256 {
     fn new() -> Self {
         Self(Sha256::new())
     }
+
     fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
+
     fn finalize(self) -> [u8; 32] {
         self.0.finalize().into()
     }
@@ -82,9 +87,11 @@ impl StreamingHash<48> for RcSha384 {
     fn new() -> Self {
         Self(Sha384::new())
     }
+
     fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
+
     fn finalize(self) -> [u8; 48] {
         self.0.finalize().into()
     }
@@ -157,6 +164,7 @@ pub enum RcEphemeralKx {
         mlkem: Option<Box<ml_kem::DecapsulationKey<MlKem768>>>,
         x25519: Option<x25519_dalek::StaticSecret>,
     },
+
     MlKem1024(Option<Box<ml_kem::DecapsulationKey<MlKem1024>>>),
     X25519(Option<x25519_dalek::StaticSecret>),
     Secp256r1(Option<p256::ecdh::EphemeralSecret>),
@@ -189,6 +197,7 @@ pub enum RcVerifyingKey {
     Ed25519(ed25519_dalek::VerifyingKey),
     EcdsaP256(p256::ecdsa::VerifyingKey),
     EcdsaP384(p384::ecdsa::VerifyingKey),
+
     Rsa {
         key: rsa::RsaPublicKey,
         pss_only: bool,
@@ -326,6 +335,7 @@ impl CryptoProvider for RustCryptoProvider {
                 if peer_pub.len() != 1216 {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 let ek = ml_kem::EncapsulationKey::<MlKem768>::new(
                     peer_pub[..1184]
                         .try_into()
@@ -384,6 +394,7 @@ impl CryptoProvider for RustCryptoProvider {
                 if !x_ss.was_contributory() {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 ct_dst.copy_from_slice(x_pk.as_bytes());
                 ss_dst.copy_from_slice(x_ss.as_bytes());
                 Ok((ct_len, ss_len))
@@ -426,6 +437,7 @@ impl CryptoProvider for RustCryptoProvider {
                 if peer_ct.len() != 1120 {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 let dk = mlkem.ok_or(ProviderError::InternalError)?;
                 let x_sk = x25519.ok_or(ProviderError::InternalError)?;
                 let ml_ct = peer_ct[..1088]
@@ -439,6 +451,7 @@ impl CryptoProvider for RustCryptoProvider {
                 if !x_ss.was_contributory() {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 ss_dst[..32].copy_from_slice(&ml_ss);
                 ss_dst[32..64].copy_from_slice(x_ss.as_bytes());
                 Ok(ss_len)
@@ -461,6 +474,7 @@ impl CryptoProvider for RustCryptoProvider {
                 if !ss.was_contributory() {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 ss_dst.copy_from_slice(ss.as_bytes());
                 Ok(ss_len)
             }
@@ -524,6 +538,7 @@ impl CryptoProvider for RustCryptoProvider {
             let p = param_raw.ok_or(ProviderError::InvalidKey)?;
             let mut pr = carbyne_crypto::asn1::DerReader::new(p);
             let curve = pr.read_oid().map_err(|_| ProviderError::InvalidKey)?;
+
             if curve == oid::SECP256R1 {
                 let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(key_bytes)
                     .map_err(|_| ProviderError::InvalidKey)?;
@@ -908,6 +923,7 @@ impl TlsSigner for RustCryptoSigner {
                     .map_err(|_| ProviderError::BufferTooSmall)?;
             }
         }
+
         Ok(out.len().saturating_sub(start))
     }
 }

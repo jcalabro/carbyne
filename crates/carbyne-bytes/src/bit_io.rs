@@ -12,6 +12,7 @@ use crate::ByteBuf;
 pub enum BitOrder {
     /// Least-significant bit first (Deflate, Zstd, `BitPack`, Parquet).
     Lsb,
+
     /// Most-significant bit first (HPACK Huffman, network headers).
     Msb,
 }
@@ -21,8 +22,10 @@ pub enum BitOrder {
 pub enum BitError {
     /// Requested more bits or bytes than remain in the input slice.
     UnexpectedEof,
+
     /// Requested a bit width greater than 64.
     InvalidWidth,
+
     /// Destination [`ByteBuf`] lacks capacity for the encoded bytes.
     Capacity,
 }
@@ -43,12 +46,15 @@ impl core::error::Error for BitError {}
 #[derive(Debug, Clone, Copy)]
 pub struct BitReader<'a> {
     buf: &'a [u8],
+
     /// Next unread byte index in `buf`.
     byte_pos: usize,
+
     /// Buffered bits:
     /// - `BitOrder::Lsb`: valid bits live in `[0..bits_in_acc)`, upper bits are `0`.
     /// - `BitOrder::Msb`: valid bits live in `[64 - bits_in_acc..64)`, lower bits are `0`.
     acc: u64,
+
     bits_in_acc: u32,
     order: BitOrder,
 }
@@ -128,11 +134,13 @@ impl<'a> BitReader<'a> {
         if self.bits_in_acc > 56 {
             return;
         }
+
         let rem = self.buf.get(self.byte_pos..).unwrap_or(&[]);
         if let Some(chunk) = rem.first_chunk::<8>() {
             let consume_u32 = (64 - self.bits_in_acc) >> 3;
             let consume = consume_u32 as usize;
             let shift_bits = consume_u32 * 8;
+
             match self.order {
                 BitOrder::Lsb => {
                     let word = u64::from_le_bytes(*chunk);
@@ -145,11 +153,13 @@ impl<'a> BitReader<'a> {
                     self.acc |= (word & mask) >> self.bits_in_acc;
                 }
             }
+
             self.byte_pos += consume;
             self.bits_in_acc += shift_bits;
         } else {
             self.refill_tail();
         }
+
         invariant!(self.bits_in_acc <= 64);
         invariant!(self.byte_pos <= self.buf.len());
     }
@@ -160,6 +170,7 @@ impl<'a> BitReader<'a> {
             let Some(&b) = self.buf.get(self.byte_pos) else {
                 break;
             };
+
             self.byte_pos += 1;
             match self.order {
                 BitOrder::Lsb => {
@@ -169,6 +180,7 @@ impl<'a> BitReader<'a> {
                     self.acc |= u64::from(b) << (56 - self.bits_in_acc);
                 }
             }
+
             self.bits_in_acc += 8;
         }
     }
@@ -184,6 +196,7 @@ impl<'a> BitReader<'a> {
                 } else {
                     self.acc & ((1u64 << n) - 1)
                 };
+
                 self.acc = if n == 64 { 0 } else { self.acc >> n };
                 v
             }
@@ -193,6 +206,7 @@ impl<'a> BitReader<'a> {
                 v
             }
         };
+
         self.bits_in_acc -= n;
         val
     }
@@ -206,6 +220,7 @@ impl<'a> BitReader<'a> {
                 return Err(BitError::UnexpectedEof);
             }
         }
+
         Ok(self.take_from_acc(1) != 0)
     }
 
@@ -215,19 +230,24 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return Ok(0);
         }
+
         if n > 64 {
             return Err(BitError::InvalidWidth);
         }
+
         if self.bits_in_acc >= n {
             return Ok(self.take_from_acc(n));
         }
+
         self.refill();
         if self.bits_in_acc >= n {
             return Ok(self.take_from_acc(n));
         }
+
         if self.bits_remaining() < n as usize {
             return Err(BitError::UnexpectedEof);
         }
+
         // Only reachable when `n` is 57..=64 and `bits_in_acc` is 57..n.
         self.read_bits_split(n)
     }
@@ -242,11 +262,13 @@ impl<'a> BitReader<'a> {
         if self.bits_in_acc < rest_n {
             return Err(BitError::UnexpectedEof);
         }
+
         let rest = self.take_from_acc(rest_n);
         let combined = match self.order {
             BitOrder::Lsb => first | (rest << first_n),
             BitOrder::Msb => (first << rest_n) | rest,
         };
+
         Ok(combined)
     }
 
@@ -256,12 +278,15 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return Ok(0);
         }
+
         if n > 64 {
             return Err(BitError::InvalidWidth);
         }
+
         if self.bits_in_acc < n {
             self.refill();
         }
+
         if self.bits_in_acc >= n {
             let val = match self.order {
                 BitOrder::Lsb => {
@@ -273,8 +298,10 @@ impl<'a> BitReader<'a> {
                 }
                 BitOrder::Msb => self.acc >> (64 - n),
             };
+
             return Ok(val);
         }
+
         let mut clone = *self;
         clone.read_bits(n)
     }
@@ -285,15 +312,18 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return Ok(());
         }
+
         if n > self.bits_remaining() {
             return Err(BitError::UnexpectedEof);
         }
+
         let in_acc = self.bits_in_acc as usize;
         if n <= in_acc {
             #[allow(clippy::cast_possible_truncation)]
             let _ = self.take_from_acc(n as u32);
             return Ok(());
         }
+
         let rem_bits = n - in_acc;
         self.acc = 0;
         self.bits_in_acc = 0;
@@ -302,10 +332,12 @@ impl<'a> BitReader<'a> {
         let tail_bits = (rem_bits & 7) as u32;
         self.byte_pos += skip_bytes;
         invariant!(self.byte_pos <= self.buf.len());
+
         if tail_bits > 0 {
             self.refill();
             let _ = self.take_from_acc(tail_bits);
         }
+
         Ok(())
     }
 
@@ -316,6 +348,7 @@ impl<'a> BitReader<'a> {
         if rem == 0 {
             return 0;
         }
+
         #[allow(clippy::cast_possible_truncation)]
         {
             self.take_from_acc(rem) as u8
@@ -352,10 +385,12 @@ impl<'a> BitReader<'a> {
 pub struct BitWriter<'a, 'b> {
     out: &'a mut ByteBuf<'b>,
     start_len: usize,
+
     /// Buffered bits (`bits_in_acc < 64`):
     /// - `BitOrder::Lsb`: valid bits live in `[0..bits_in_acc)`, upper bits are `0`.
     /// - `BitOrder::Msb`: valid bits live in `[64 - bits_in_acc..64)`, lower bits are `0`.
     acc: u64,
+
     bits_in_acc: u32,
     order: BitOrder,
 }
@@ -419,9 +454,11 @@ impl<'a, 'b> BitWriter<'a, 'b> {
         if n == 0 {
             return Ok(());
         }
+
         if n > 64 {
             return Err(BitError::InvalidWidth);
         }
+
         invariant!(self.bits_in_acc < 64);
 
         let v = if n == 64 {
@@ -429,6 +466,7 @@ impl<'a, 'b> BitWriter<'a, 'b> {
         } else {
             value & ((1u64 << n) - 1)
         };
+
         let space = 64 - self.bits_in_acc;
 
         match self.order {
@@ -457,6 +495,7 @@ impl<'a, 'b> BitWriter<'a, 'b> {
                 }
             }
         }
+
         invariant!(self.bits_in_acc < 64);
         Ok(())
     }
@@ -469,21 +508,26 @@ impl<'a, 'b> BitWriter<'a, 'b> {
         if full_bytes == 0 {
             return Ok(());
         }
+
         if self.out.remaining() < full_bytes {
             return Err(BitError::Capacity);
         }
+
         let bytes = match self.order {
             BitOrder::Lsb => self.acc.to_le_bytes(),
             BitOrder::Msb => self.acc.to_be_bytes(),
         };
+
         if let Some(slice) = bytes.get(..full_bytes) {
             let _ = self.out.put_slice(slice).map_err(|_| BitError::Capacity)?;
         }
+
         let shift = full_bytes_u32 * 8;
         match self.order {
             BitOrder::Lsb => self.acc >>= shift,
             BitOrder::Msb => self.acc <<= shift,
         }
+
         self.bits_in_acc -= shift;
         invariant!(self.bits_in_acc < 8);
         Ok(())
@@ -498,6 +542,7 @@ impl<'a, 'b> BitWriter<'a, 'b> {
             let fill = if pad_ones { (1u64 << pad) - 1 } else { 0 };
             self.write_bits(fill, pad)?;
         }
+
         self.flush_bytes()
     }
 
@@ -516,6 +561,7 @@ impl<'a, 'b> BitWriter<'a, 'b> {
         if self.out.remaining() < bytes_needed {
             return Err(BitError::Capacity);
         }
+
         self.align_to_byte(false)?;
         Ok(self.out.len() - self.start_len)
     }
@@ -528,6 +574,7 @@ impl<'a, 'b> BitWriter<'a, 'b> {
         if self.out.remaining() < bytes_needed {
             return Err(BitError::Capacity);
         }
+
         self.align_to_byte(true)?;
         Ok(self.out.len() - self.start_len)
     }

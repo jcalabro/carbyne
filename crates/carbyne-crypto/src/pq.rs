@@ -160,6 +160,7 @@ impl X25519MlKem768PublicKey {
         if bytes.len() != Self::LEN {
             return Err(HybridKemError::InvalidPublicKeyLength);
         }
+
         let mlkem_bytes = bytes
             .get(..MlKem768EncapsulationKey::LEN)
             .ok_or(HybridKemError::InvalidPublicKeyLength)?;
@@ -170,6 +171,7 @@ impl X25519MlKem768PublicKey {
             MlKem768EncapsulationKey::from_bytes(mlkem_bytes).map_err(HybridKemError::MlKem)?;
         let mut x_arr = [0u8; 32];
         x_arr.copy_from_slice(x_slice);
+
         Ok(Self {
             mlkem,
             x25519: X25519PublicKey::from_bytes(x_arr),
@@ -265,6 +267,7 @@ impl X25519MlKem768Ciphertext {
         if bytes.len() != Self::LEN {
             return Err(HybridKemError::InvalidCiphertextLength);
         }
+
         let ct_bytes = bytes
             .get(..MlKem768Ciphertext::LEN)
             .ok_or(HybridKemError::InvalidCiphertextLength)?;
@@ -274,6 +277,7 @@ impl X25519MlKem768Ciphertext {
         let mlkem = MlKem768Ciphertext::from_bytes(ct_bytes).map_err(HybridKemError::MlKem)?;
         let mut x_arr = [0u8; 32];
         x_arr.copy_from_slice(x_slice);
+
         Ok(Self {
             mlkem,
             x25519: X25519PublicKey::from_bytes(x_arr),
@@ -338,6 +342,7 @@ impl X25519MlKem768SecretKey {
         let (dk_pq, ek_pq) = MlKem768DecapsulationKey::generate(rng);
         let sk_x = X25519SecretKey::generate(rng);
         let pk_x = sk_x.public_key();
+
         (
             Self {
                 mlkem: dk_pq,
@@ -360,6 +365,7 @@ impl X25519MlKem768SecretKey {
         let (dk_pq, ek_pq) = MlKem768DecapsulationKey::from_seed(mlkem_d, mlkem_z);
         let sk_x = X25519SecretKey::from_bytes(*x25519_seed);
         let pk_x = sk_x.public_key();
+
         (
             Self {
                 mlkem: dk_pq,
@@ -406,6 +412,7 @@ pub struct X25519MlKem768;
 impl X25519MlKem768 {
     /// IANA TLS 1.3 `NamedGroup` codepoint for `X25519MLKEM768` (RFC 10024).
     pub const TLS_NAMED_GROUP: u16 = 0x11EC;
+
     pub const PK_LEN: usize = X25519MlKem768PublicKey::LEN;
     pub const CT_LEN: usize = X25519MlKem768Ciphertext::LEN;
     pub const SS_LEN: usize = X25519MlKem768SharedSecret::LEN;
@@ -481,6 +488,7 @@ impl Ed25519MlDsa65VerifyingKey {
         if bytes.len() != Self::LEN {
             return Err(HybridSigError::InvalidLength);
         }
+
         let mut ed_arr = [0u8; 32];
         ed_arr.copy_from_slice(bytes.get(..32).ok_or(HybridSigError::InvalidLength)?);
         let ed25519 = Ed25519VerifyingKey::from_bytes(&ed_arr).map_err(HybridSigError::Ed25519)?;
@@ -536,6 +544,7 @@ impl Ed25519MlDsa65VerifyingKey {
             message,
             context,
         )?;
+
         self.ed25519
             .verify_strict(&ed_digest, &sig.ed25519)
             .map_err(HybridSigError::Ed25519)?;
@@ -568,11 +577,13 @@ impl Ed25519MlDsa65Signature {
         if bytes.len() != Self::LEN {
             return Err(HybridSigError::InvalidLength);
         }
+
         let mut ed_arr = [0u8; 64];
         ed_arr.copy_from_slice(bytes.get(..64).ok_or(HybridSigError::InvalidLength)?);
         let mldsa =
             MlDsa65Signature::from_bytes(bytes.get(64..).ok_or(HybridSigError::InvalidLength)?)
                 .map_err(HybridSigError::MlDsa)?;
+
         Ok(Self {
             ed25519: Ed25519Signature::from_bytes(ed_arr),
             mldsa,
@@ -654,6 +665,7 @@ impl Ed25519MlDsa65SigningKey {
         let ed_sign = Ed25519SigningKey::from_bytes(ed25519_seed);
         let ed_pub = ed_sign.verifying_key();
         let (dsa_sign, dsa_pub) = MlDsa65SigningKey::from_seed(mldsa_xi);
+
         (
             Self {
                 ed25519: ed_sign,
@@ -700,6 +712,7 @@ impl Ed25519MlDsa65SigningKey {
             message,
             context,
         )?;
+
         let ed_sig = self.ed25519.sign(&ed_digest);
         let dsa_sig = self
             .mldsa
@@ -733,6 +746,7 @@ impl Ed25519MlDsa65SigningKey {
             message,
             context,
         )?;
+
         let ed_sig = self.ed25519.sign(&ed_digest);
         let dsa_sig = self
             .mldsa
@@ -783,6 +797,7 @@ fn hybrid_sig_transcripts(
     if context.len() > 255 {
         return Err(HybridSigError::ContextTooLong);
     }
+
     let ctx_len = [context.len() as u8];
     let msg_len = (message.len() as u64).to_le_bytes();
 

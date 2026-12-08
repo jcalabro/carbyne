@@ -26,6 +26,7 @@ fn write_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
             break;
         }
     }
+
     let slice = &digits[i..];
     let end = (*pos + slice.len()).min(buf.len());
     let take = end - *pos;
@@ -59,11 +60,13 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::new(4 * 1024 * 1024, &args) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let payload_len = 32 * 1024usize;
     let Ok(payload) = arena.alloc_zeroed::<u8>(payload_len) else {
         return 2;
     };
+
     let pattern = b"{\"ts\":1700000000,\"level\":\"INFO\",\"target\":\"carbyne::http\",\"msg\":\"request ok\",\"status\":200,\"bytes\":1024}\n";
     for (i, slot) in payload.iter_mut().enumerate() {
         *slot = pattern[i % pattern.len()] ^ ((i / 256) as u8 & 3);
@@ -72,15 +75,19 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(comp_mem) = arena.alloc_uninit::<u8>(64 * 1024) else {
         return 3;
     };
+
     let Ok(out_mem) = arena.alloc_uninit::<u8>(64 * 1024) else {
         return 4;
     };
+
     let Ok(comp_saved) = arena.alloc_zeroed::<u8>(64 * 1024) else {
         return 6;
     };
+
     let Ok(mut scratch) = arena.carve_scratch(1024 * 1024, Align::CACHE_LINE) else {
         return 5;
     };
+
     let mut acc = 0usize;
 
     // 1. LZ4 Block compress & decompress
@@ -93,6 +100,7 @@ fn main(args: ProcessArgs) -> i32 {
         comp_saved[..lz4_len].copy_from_slice(c.as_bytes());
         acc ^= lz4_len;
     }
+
     let dt0 = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
     if full {
         report_mbs(b"lz4_block_comp      ", (payload_len as u64) * trials, dt0);
@@ -104,6 +112,7 @@ fn main(args: ProcessArgs) -> i32 {
         acc ^=
             decompress_block(black_box(&comp_saved[..lz4_len]), &mut d, payload_len).unwrap_or(0);
     }
+
     let dt1 = monotonic_nanos().unwrap_or(0).saturating_sub(t1);
     if full {
         report_mbs(
@@ -117,6 +126,7 @@ fn main(args: ProcessArgs) -> i32 {
     let d_trials = (trials / 4).max(2);
     let mut def_len = 0usize;
     let t2 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..d_trials {
         let mut sc = scratch.scope();
         let mut c = ByteBuf::from_uninit_slice(comp_mem);
@@ -125,6 +135,7 @@ fn main(args: ProcessArgs) -> i32 {
         comp_saved[..def_len].copy_from_slice(c.as_bytes());
         acc ^= def_len;
     }
+
     let dt2 = monotonic_nanos().unwrap_or(0).saturating_sub(t2);
     if full {
         report_mbs(
@@ -139,6 +150,7 @@ fn main(args: ProcessArgs) -> i32 {
         let mut d = ByteBuf::from_uninit_slice(out_mem);
         acc ^= inflate(black_box(&comp_saved[..def_len]), &mut d, payload_len).unwrap_or(0);
     }
+
     let dt3 = monotonic_nanos().unwrap_or(0).saturating_sub(t3);
     if full {
         report_mbs(b"deflate_inflate     ", (payload_len as u64) * trials, dt3);
@@ -155,6 +167,7 @@ fn main(args: ProcessArgs) -> i32 {
         comp_saved[..zstd_len].copy_from_slice(c.as_bytes());
         acc ^= zstd_len;
     }
+
     let dt4 = monotonic_nanos().unwrap_or(0).saturating_sub(t4);
     if full {
         report_mbs(
@@ -176,6 +189,7 @@ fn main(args: ProcessArgs) -> i32 {
         )
         .unwrap_or(0);
     }
+
     let dt5 = monotonic_nanos().unwrap_or(0).saturating_sub(t5);
     if full {
         report_mbs(b"zstd_decomp         ", (payload_len as u64) * trials, dt5);

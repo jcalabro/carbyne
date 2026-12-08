@@ -73,20 +73,28 @@ const fn kex_to_named_group(group: KexGroup) -> NamedGroup {
 
 /// Maximum ALPN protocols advertised or supported.
 pub const MAX_ALPN_PROTOCOLS: usize = 4;
+
 /// Maximum length of a single ALPN protocol identifier (e.g. `"h2"`, `"http/1.1"`).
 pub const MAX_ALPN_LEN: usize = 32;
+
 /// Inline ALPN storage inside compact [`TlsConn`] (`<= 1,024` B).
 const INLINE_ALPN_CAP: usize = 20;
+
 /// Inline SNI prefix always present on [`TlsConn`] (servers extend this by `+48` bytes to `64` B).
 const INLINE_SNI_HEAD_CAP: usize = 16;
+
 /// Maximum certificate chain length held in a [`TlsIdentity`].
 pub const MAX_IDENTITY_CERTS: usize = 4;
+
 /// Outgoing TLS handshake flight buffer capacity inside [`TlsHandshakeScratch`] (multi-cert ML-DSA-87).
 pub const TX_WIRE_CAP: usize = 48 * 1024;
+
 /// Incoming TLS ciphertext buffer capacity inside [`TlsHandshakeScratch`] and [`TlsRxScratch`].
 pub const RX_WIRE_CAP: usize = MAX_RECORD_WIRE_LEN + 2048;
+
 /// Legacy constant retained for API compatibility (decrypted plaintext now lives in-place).
 pub const APP_RX_CAP: usize = MAX_PLAINTEXT_LEN + 1024;
+
 /// Maximum consecutive non-progress control records (0-byte `AppData`, CCS, `KeyUpdate`, NST) tolerated.
 const MAX_CONSECUTIVE_CONTROL_RECORDS: u8 = 32;
 
@@ -96,14 +104,19 @@ pub enum KeyExchangePolicy {
     /// PQ-first default: `X25519MLKEM768` -> `MLKEM1024` -> `X25519` -> `secp256r1` -> `secp384r1`.
     #[default]
     PqFirst,
+
     /// Strict CNSA 2.0 / pure-PQ: `MLKEM1024` (0x0202) only, refuses downgrade.
     Cnsa20,
+
     /// Post-quantum only: `X25519MLKEM768` -> `MLKEM1024`, refuses classical-only peers.
     PqOnly,
+
     /// Classical `X25519` only (for interop / HRR testing).
     X25519Only,
+
     /// Classical NIST `secp256r1` (`0x0017`) only (for FIPS / HRR testing).
     Secp256r1Only,
+
     /// Classical NIST `secp384r1` (`0x0018`) only (for FIPS / CNSA classical testing).
     Secp384r1Only,
 }
@@ -150,10 +163,13 @@ pub enum CipherPolicy {
     /// `[TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256]`.
     #[default]
     Default,
+
     /// `TLS_AES_256_GCM_SHA384` only (CNSA 2.0).
     Aes256Only,
+
     /// `TLS_CHACHA20_POLY1305_SHA256` only.
     ChaCha20Only,
+
     /// `TLS_AES_128_GCM_SHA256` only.
     Aes128Only,
 }
@@ -202,9 +218,11 @@ pub enum RevocationPolicy<'a> {
     /// `Unknown`, stale, or malformed staples), while allowing connections without a staple.
     #[default]
     OptionalStaple,
+
     /// Require a valid, fresh `CertStatus::Good` stapled RFC 6960 OCSP response on the leaf
     /// certificate (`bad_certificate_status_response` `113` if absent or invalid).
     RequireValidOcspStaple,
+
     /// Enforce a verified offline [`CrlSet`] against the certificate chain (in addition to
     /// validating any stapled OCSP response if present).
     EnforceCrl(&'a CrlSet<'a>),
@@ -222,8 +240,10 @@ pub struct PrecompressedCert<'a> {
 pub enum ConnectedRecord<'b> {
     /// Non-empty decrypted application plaintext slice inside the caller's record buffer.
     AppData(&'b [u8]),
+
     /// Post-handshake control record (`KeyUpdate`, `NewSessionTicket`, 0-byte `AppData`, or warning `user_canceled`).
     Control,
+
     /// Authenticated peer `close_notify` alert (`is_peer_closed()` is now `true`).
     CloseNotify,
 }
@@ -286,6 +306,7 @@ impl<'a> TlsIdentity<'a> {
         if certs.is_empty() || certs.len() > MAX_IDENTITY_CERTS {
             return Err(TlsError::X509(X509Error::EmptyChain));
         }
+
         let mut expected_spki_raw = [MaybeUninit::<u8>::uninit(); 3072];
         let mut expected_spki = ByteBuf::from_uninit_slice(&mut expected_spki_raw);
         signing_key
@@ -299,13 +320,16 @@ impl<'a> TlsIdentity<'a> {
             if idx == 0 && parsed.spki_raw != expected_spki.as_bytes() {
                 return Err(TlsError::X509(X509Error::InvalidPublicKey));
             }
+
             // RFC 8446 §4.2.3: check intermediate certificate signatures against
             // `signature_algorithms_cert`, skipping any trailing self-issued root CA.
             if idx > 0 && !(parsed.is_ca && parsed.issuer_raw == parsed.subject_raw) {
                 let _ = chain_sig_algs.try_push(parsed.sig_alg);
             }
+
             let _ = cert_chain_der.try_push(c);
         }
+
         Ok(Self {
             cert_chain_der,
             signing_key,
@@ -359,9 +383,11 @@ impl<'a> TlsIdentity<'a> {
                 out_arena,
                 scratch,
             )?;
+
             self.precompressed_stapled_zstd = zstd_st;
             self.precompressed_stapled_zlib = zlib_st;
         }
+
         Ok(self)
     }
 
@@ -413,6 +439,7 @@ impl<'a> TlsIdentity<'a> {
 pub enum SniRule<'a> {
     /// Exact ASCII case-insensitive DNS hostname match (e.g. `"api.example.com"`).
     Exact(&'a str),
+
     /// Single-label leftmost wildcard (`"*.example.com"` with `>= 2` suffix labels): matches
     /// `"foo.example.com"`, never bare `"example.com"` or multi-label `"a.b.example.com"`.
     Wildcard(&'a str),
@@ -425,6 +452,7 @@ impl SniRule<'_> {
         if host.is_empty() || IpAddr::parse_str(host).is_ok() {
             return false;
         }
+
         match self {
             Self::Exact(domain) => {
                 let d = domain.strip_suffix('.').unwrap_or(domain);
@@ -599,6 +627,7 @@ impl<'a> ClientConfig<'a> {
                 let _ = self.alpn.try_push(p);
             }
         }
+
         self
     }
 
@@ -747,6 +776,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
         if let Some(&first) = identities.first() {
             self.identity = first;
         }
+
         self
     }
 
@@ -781,6 +811,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
                 let _ = self.alpn.try_push(p);
             }
         }
+
         self
     }
 
@@ -837,12 +868,14 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
                 return Some(idx);
             }
         }
+
         // 2. Single-label RFC 9525 §6.3 wildcard rules second.
         for (idx, entry) in self.sni_hosts.iter().enumerate() {
             if matches!(entry.rule, SniRule::Wildcard(_)) && entry.rule.matches(host) {
                 return Some(idx);
             }
         }
+
         None
     }
 
@@ -851,6 +884,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
         for entry in self.sni_hosts.iter().take(vhost_idx) {
             base = base.saturating_add(entry.identities.len());
         }
+
         u16::try_from(base).unwrap_or(u16::MAX)
     }
 
@@ -858,20 +892,24 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
         if core::ptr::eq(target, self.identity) {
             return 0;
         }
+
         for (i, &id) in self.fallback_identities.iter().enumerate() {
             if core::ptr::eq(target, id) {
                 return u16::try_from(1 + i).unwrap_or(u16::MAX);
             }
         }
+
         let mut cursor = 1usize.saturating_add(self.fallback_identities.len());
         for entry in self.sni_hosts {
             for &id in entry.identities {
                 if core::ptr::eq(target, id) {
                     return u16::try_from(cursor).unwrap_or(u16::MAX);
                 }
+
                 cursor = cursor.saturating_add(1);
             }
         }
+
         u16::MAX
     }
 
@@ -882,11 +920,14 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
             let Some(entry) = self.sni_hosts.get(vh_idx) else {
                 return Err(AlertDescription::HandshakeFailure);
             };
+
             if entry.identities.is_empty() {
                 return Err(AlertDescription::HandshakeFailure);
             }
+
             return Ok(self.vhost_base_flat_index(vh_idx));
         }
+
         if self.strict_sni && self.cert_resolver.is_none() {
             // When `sni_hosts` is empty, `strict_sni` checks the default host's leaf SANs.
             if self.sni_hosts.is_empty()
@@ -900,12 +941,15 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
                         .iter()
                         .any(|id| cert_matches_server_name(id.leaf_der(), &sn))
                 };
+
                 if matched_default {
                     return Ok(u16::from(!self.fallback_identities.is_empty()));
                 }
             }
+
             return Err(AlertDescription::UnrecognizedName);
         }
+
         Ok(u16::from(!self.fallback_identities.is_empty()))
     }
 
@@ -921,6 +965,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
             if !id.supports_client_sig_algs(info.sig_algs, info.cert_sig_algs) {
                 return Err(AlertDescription::HandshakeFailure);
             }
+
             return Ok((id, self.flat_index_for_ptr(id)));
         }
 
@@ -928,6 +973,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
             let Some(entry) = self.sni_hosts.get(vh_idx) else {
                 return Err(AlertDescription::HandshakeFailure);
             };
+
             let base = self.vhost_base_flat_index(vh_idx);
             for (offset, &id) in entry.identities.iter().enumerate() {
                 if id.supports_client_sig_algs(info.sig_algs, info.cert_sig_algs) {
@@ -936,6 +982,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
                     return Ok((id, flat));
                 }
             }
+
             return Err(AlertDescription::HandshakeFailure);
         }
 
@@ -948,6 +995,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
                     return Ok((id, flat));
                 }
             }
+
             return Err(AlertDescription::HandshakeFailure);
         }
 
@@ -969,20 +1017,25 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
         if idx == 0 {
             return Some(self.identity);
         }
+
         if idx == usize::from(u16::MAX) {
             return None;
         }
+
         let fb_off = idx - 1;
         if let Some(&id) = self.fallback_identities.get(fb_off) {
             return Some(id);
         }
+
         let mut rem = fb_off - self.fallback_identities.len();
         for entry in self.sni_hosts {
             if let Some(&id) = entry.identities.get(rem) {
                 return Some(id);
             }
+
             rem -= entry.identities.len();
         }
+
         None
     }
 
@@ -999,13 +1052,16 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
         if idx < fb_end || idx == usize::from(u16::MAX) {
             return None;
         }
+
         let mut rem = idx - fb_end;
         for (vh_idx, entry) in self.sni_hosts.iter().enumerate() {
             if rem < entry.identities.len() {
                 return Some(vh_idx);
             }
+
             rem -= entry.identities.len();
         }
+
         None
     }
 
@@ -1024,6 +1080,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
         if self.strict_sni && (!tls.has_negotiated_sni() || !tls.sni_matches_host(clean_host)) {
             return false;
         }
+
         if !self.sni_hosts.is_empty() && self.cert_resolver.is_none() {
             let conn_vh = self.selected_vhost_index(tls);
             let req_vh = self.match_sni_host_index(req_name.sni_hostname());
@@ -1031,6 +1088,7 @@ impl<'a, C: CryptoProvider> ServerConfigWith<'a, C> {
                 return false;
             }
         }
+
         self.selected_leaf_der(tls).map_or_else(
             || tls.has_negotiated_sni() && tls.sni_matches_host(clean_host),
             |leaf_der| cert_matches_server_name(leaf_der, req_name),
@@ -1166,6 +1224,7 @@ impl<C: CryptoProvider> Zeroize for TlsHandshakeScratchWith<C> {
         if let Some(eph) = self.ephemeral.as_mut() {
             eph.zeroize();
         }
+
         self.ephemeral = None;
         self.offered_psk = None;
         self.key_schedule = None;
@@ -1178,11 +1237,13 @@ impl<C: CryptoProvider> Zeroize for TlsHandshakeScratchWith<C> {
         self.legacy_session_id_len = 0;
         self.cert_req_context.as_mut_slice().zeroize();
         self.cert_req_context.clear();
+
         if self.hs_hi > self.hs_buf.len() {
             let _ = self
                 .hs_buf
                 .try_extend_zeroed(self.hs_hi - self.hs_buf.len());
         }
+
         self.hs_buf.as_mut_slice().zeroize();
         self.hs_buf.clear();
         self.hs_hi = 0;
@@ -1269,6 +1330,7 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
         let avail = self.tx_wire.len().saturating_sub(self.tx_wire_pos);
         let take = n.min(avail);
         self.tx_wire_pos += take;
+
         if self.tx_wire_pos >= self.tx_wire.len() {
             self.tx_wire_pos = 0;
             self.tx_wire.clear();
@@ -1309,6 +1371,7 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
                     .as_mut_slice()
                     .copy_within(self.rx_wire_pos..self.rx_wire_pos + rem, 0);
             }
+
             self.rx_wire.truncate(rem);
             self.rx_wire_pos = 0;
         }
@@ -1321,19 +1384,23 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
         if wire_in.is_empty() {
             return 0;
         }
+
         let mut copied = 0usize;
         if self.rx_wire_unread() < RECORD_HEADER_LEN {
             let need_hdr = (RECORD_HEADER_LEN - self.rx_wire_unread()).min(wire_in.len());
             if self.rx_wire.remaining() < need_hdr {
                 self.compact_rx_wire();
             }
+
             if let Some(src) = wire_in.get(..need_hdr) {
                 copied += self.rx_wire.extend_copied(src);
             }
+
             if self.rx_wire_unread() < RECORD_HEADER_LEN {
                 return copied;
             }
         }
+
         let Some(hdr) = self
             .rx_wire_slice()
             .first_chunk::<RECORD_HEADER_LEN>()
@@ -1341,11 +1408,13 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
         else {
             return copied;
         };
+
         let rec_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
         if rec_len > MAX_CIPHERTEXT_LEN {
             // Let record processing reject with `RecordOverflow` immediately on the 5-byte header.
             return copied;
         }
+
         let total_rec = RECORD_HEADER_LEN + rec_len;
         let need_body = total_rec
             .saturating_sub(self.rx_wire_unread())
@@ -1354,10 +1423,12 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
             if self.rx_wire.remaining() < need_body {
                 self.compact_rx_wire();
             }
+
             if let Some(src) = wire_in.get(copied..copied + need_body) {
                 copied += self.rx_wire.extend_copied(src);
             }
         }
+
         copied
     }
 
@@ -1365,6 +1436,7 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
         let avail = self.rx_wire_unread();
         let take = total_rec.min(avail);
         self.rx_wire_pos += take;
+
         if self.rx_wire_pos >= self.rx_wire.len() {
             self.rx_wire.clear();
             self.rx_wire_pos = 0;
@@ -1379,6 +1451,7 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
                     .as_mut_slice()
                     .copy_within(self.tx_wire_pos..self.tx_wire_pos + rem, 0);
             }
+
             self.tx_wire_pos = 0;
             self.tx_wire.truncate(rem);
         }
@@ -1388,16 +1461,20 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
         if self.hs_buf.remaining() < len {
             return Err(AlertDescription::DecodeError);
         }
+
         let start = self.rx_wire_pos + RECORD_HEADER_LEN;
         let Some(src) = self.rx_wire.as_slice().get(start..start + len) else {
             return Err(AlertDescription::InternalError);
         };
+
         if self.hs_buf.try_extend_copied(src).is_err() {
             return Err(AlertDescription::DecodeError);
         }
+
         if self.hs_buf.len() > self.hs_hi {
             self.hs_hi = self.hs_buf.len();
         }
+
         Ok(())
     }
 
@@ -1405,20 +1482,25 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
         if self.hs_buf.len() < 4 {
             return Ok(None);
         }
+
         let Some(&[ht_raw, b0, b1, b2]) = self.hs_buf.as_slice().first_chunk::<4>() else {
             return Ok(None);
         };
+
         let body_len = ((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize);
         let total = 4usize.saturating_add(body_len);
         if total > MAX_HANDSHAKE_MSG_LEN {
             return Err(TlsError::Alert(AlertDescription::DecodeError));
         }
+
         if self.hs_buf.len() < total {
             return Ok(None);
         }
+
         let Some(hs_type) = HandshakeType::from_u8(ht_raw) else {
             return Err(TlsError::Alert(AlertDescription::UnexpectedMessage));
         };
+
         Ok(Some((hs_type, total)))
     }
 
@@ -1428,6 +1510,7 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
         if rem > 0 {
             self.hs_buf.as_mut_slice().copy_within(total..cur_len, 0);
         }
+
         self.hs_buf.truncate(rem);
     }
 
@@ -1453,6 +1536,7 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
             if self.tx_wire.remaining() < total {
                 return Err(TlsError::BufferFull);
             }
+
             let [v0, v1] = legacy_ver.to_be_bytes();
             #[allow(clippy::cast_possible_truncation)]
             let [l0, l1] = (chunk_len as u16).to_be_bytes();
@@ -1460,6 +1544,7 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
             let Some(src) = payload.get(offset..offset + chunk_len) else {
                 return Err(TlsError::Internal);
             };
+
             let start = self.tx_wire.len();
             if self.tx_wire.try_extend_copied(&hdr).is_err()
                 || self.tx_wire.try_extend_copied(src).is_err()
@@ -1467,8 +1552,10 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
                 self.tx_wire.truncate(start);
                 return Err(TlsError::BufferFull);
             }
+
             offset += chunk_len;
         }
+
         Ok(())
     }
 }
@@ -1497,6 +1584,7 @@ impl Zeroize for TlsRxScratch {
         if self.hi > self.buf.len() {
             let _ = self.buf.try_extend_zeroed(self.hi - self.buf.len());
         }
+
         self.buf.as_mut_slice().zeroize();
         self.buf.clear();
         self.pt_pos = 0;
@@ -1595,6 +1683,7 @@ impl TlsRxScratch {
                     .as_mut_slice()
                     .copy_within(self.wire_pos..self.wire_pos + wire_len, 0);
             }
+
             self.pt_pos = 0;
             self.pt_end = 0;
             self.wire_pos = 0;
@@ -1605,11 +1694,13 @@ impl TlsRxScratch {
                     .as_mut_slice()
                     .copy_within(self.pt_pos..self.pt_end, 0);
             }
+
             if self.wire_pos > pt_len && wire_len > 0 {
                 self.buf
                     .as_mut_slice()
                     .copy_within(self.wire_pos..self.wire_pos + wire_len, pt_len);
             }
+
             self.pt_pos = 0;
             self.pt_end = pt_len;
             self.wire_pos = pt_len;
@@ -1623,16 +1714,19 @@ impl TlsRxScratch {
         if plaintext.is_empty() {
             return Ok(());
         }
+
         invariant!(self.is_empty());
         if self.buf.try_extend_copied(plaintext).is_err() {
             return Err(TlsError::BufferFull);
         }
+
         self.pt_pos = 0;
         self.pt_end = plaintext.len();
         self.wire_pos = plaintext.len();
         if self.buf.len() > self.hi {
             self.hi = self.buf.len();
         }
+
         Ok(())
     }
 
@@ -1641,13 +1735,16 @@ impl TlsRxScratch {
         if wire_in.is_empty() {
             return 0;
         }
+
         if self.buf.remaining() < wire_in.len() {
             self.compact();
         }
+
         let n = self.buf.extend_copied(wire_in);
         if self.buf.len() > self.hi {
             self.hi = self.buf.len();
         }
+
         n
     }
 }
@@ -1725,11 +1822,13 @@ fn canonical_sni_blake3_128<C: CryptoProvider>(host: &str) -> [u8; 16] {
     for (dst, &b) in lower.iter_mut().zip(host.as_bytes().iter()) {
         *dst = b.to_ascii_lowercase();
     }
+
     let digest = C::Sha256::digest(lower.get(..n).unwrap_or(&[]));
     let mut out = [0u8; 16];
     if let Some(src) = digest.get(..16) {
         out.copy_from_slice(src);
     }
+
     out
 }
 
@@ -1791,24 +1890,29 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.role == Role::Server {
             self.role_secret_or_sni_tail.zeroize();
         }
+
         self.sni_blake3_128 = [0u8; 16];
         self.sni_len = 0;
         let Some(h) = host else {
             return;
         };
+
         if h.is_empty() || h.len() > 253 {
             return;
         }
+
         #[allow(clippy::cast_possible_truncation)]
         {
             self.sni_len = h.len() as u8;
         }
+
         self.sni_blake3_128 = canonical_sni_blake3_128::<C>(h);
         let hb = h.as_bytes();
         let head_n = hb.len().min(INLINE_SNI_HEAD_CAP);
         if let (Some(dst), Some(src)) = (self.sni_head.get_mut(..head_n), hb.get(..head_n)) {
             dst.copy_from_slice(src);
         }
+
         if self.role == Role::Server && hb.len() > INLINE_SNI_HEAD_CAP {
             let tail_n = (hb.len() - INLINE_SNI_HEAD_CAP).min(MAX_HASH_LEN);
             if let (Some(dst), Some(src)) = (
@@ -1826,11 +1930,13 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.sni_len == 0 {
             return None;
         }
+
         let total = usize::from(self.sni_len);
         let mut s = InlineStr::<253>::new();
         let head_n = total.min(INLINE_SNI_HEAD_CAP);
         let head_s = core::str::from_utf8(self.sni_head.get(..head_n).unwrap_or(&[])).ok()?;
         s.try_push_str(head_s).ok()?;
+
         if self.role == Role::Server && total > INLINE_SNI_HEAD_CAP {
             let tail_n = (total - INLINE_SNI_HEAD_CAP).min(MAX_HASH_LEN);
             let tail_b = self
@@ -1841,6 +1947,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             let tail_s = core::str::from_utf8(tail_b).ok()?;
             s.try_push_str(tail_s).ok()?;
         }
+
         DnsName::parse(s.as_str()).ok()
     }
 
@@ -1854,6 +1961,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if let Some(dst) = self.alpn_buf.get_mut(..p.len()) {
                 dst.copy_from_slice(p.as_bytes());
             }
+
             #[allow(clippy::cast_possible_truncation)]
             {
                 self.alpn_len = p.len() as u8;
@@ -1865,6 +1973,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.alpn_len == 0 {
             return None;
         }
+
         let b = self.alpn_buf.get(..usize::from(self.alpn_len))?;
         let ps = core::str::from_utf8(b).ok()?;
         let mut out = InlineStr::<MAX_ALPN_LEN>::new();
@@ -1879,16 +1988,19 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.sni_len == 0 || candidate_host.len() != usize::from(self.sni_len) {
             return false;
         }
+
         let inline_cap = if self.role == Role::Server {
             INLINE_SNI_HEAD_CAP + MAX_HASH_LEN
         } else {
             INLINE_SNI_HEAD_CAP
         };
+
         if candidate_host.len() <= inline_cap
             && let Some(sni) = self.reconstruct_sni()
         {
             return sni.as_str().eq_ignore_ascii_case(candidate_host);
         }
+
         canonical_sni_blake3_128::<C>(candidate_host) == self.sni_blake3_128
     }
 
@@ -1909,14 +2021,17 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if !matches!(self.role, Role::Client) {
             return None;
         }
+
         let host_len = if self.sni_len > 0 {
             self.sni_len
         } else {
             self.sni_head[0]
         };
+
         if host_len == 0 {
             return None;
         }
+
         Some(SessionCacheKey::from_precomputed(
             self.sni_blake3_128,
             host_len,
@@ -1981,31 +2096,37 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         hs.client_enable_psk = cfg.enable_psk;
         hs.client_request_ocsp = cfg.request_ocsp_staple
             || matches!(cfg.revocation, RevocationPolicy::RequireValidOcspStaple);
+
         for &alg in cfg.cert_compression {
             if !hs.local_cert_comp_algs.as_slice().contains(&alg) {
                 let _ = hs.local_cert_comp_algs.try_push(alg);
             }
         }
+
         for &s in cfg.sig_algs {
             if s.allowed_in_cert_verify() {
                 let _ = hs.client_sig_algs.try_push(s);
             }
         }
+
         if hs.client_sig_algs.is_empty() {
             return Err(TlsError::Alert(AlertDescription::HandshakeFailure));
         }
+
         if let Some(csigs) = cfg.cert_sig_algs {
             hs.client_emit_cert_sig_algs = !csigs.is_empty();
             for &s in csigs {
                 let _ = hs.client_cert_sig_algs.try_push(s);
             }
         }
+
         for &p in cfg.alpn.as_slice() {
             let mut s = InlineStr::<MAX_ALPN_LEN>::new();
             if s.try_push_str(p).is_ok() {
                 let _ = hs.offered_alpn.try_push(s);
             }
         }
+
         let cache_key =
             SessionCacheKey::from_server_name_with::<C>(server_name, cfg.session_cache_port);
         if let Some(host) = server_name.sni_hostname() {
@@ -2013,11 +2134,13 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if s.try_push_str(host).is_ok() {
                 hs.sni_full = Some(s);
             }
+
             self.set_sni_str(Some(host));
         } else {
             self.sni_blake3_128 = cache_key.host_tag();
             self.sni_head[0] = cache_key.host_len();
         }
+
         if cfg.enable_psk
             && let Some(cache) = cfg.session_cache
             && let Some(ticket) = cache.take_valid_ticket(&cache_key, now, cfg.ciphers)
@@ -2030,6 +2153,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 now,
             });
         }
+
         rng.fill_bytes(&mut hs.client_random);
         rng.fill_bytes(&mut hs.legacy_session_id);
         hs.legacy_session_id_len = 32;
@@ -2049,12 +2173,14 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         self.clear_common(hs, Role::Server, Phase::ServerWaitClientHello);
         hs.kex_policy = cfg.kex;
         hs.cipher_policy = cfg.ciphers;
+
         for &p in cfg.alpn.as_slice() {
             let mut s = InlineStr::<MAX_ALPN_LEN>::new();
             if s.try_push_str(p).is_ok() {
                 let _ = hs.offered_alpn.try_push(s);
             }
         }
+
         hs.server_require_alpn = cfg.require_alpn_match;
         hs.client_auth_requested = cfg.client_trust_store.is_some();
         if cfg.client_trust_store.is_some() {
@@ -2090,6 +2216,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if !self.is_connected() {
             return None;
         }
+
         Some(HandshakeInfo {
             cipher_suite: self.suite?,
             named_group: self.group?,
@@ -2120,9 +2247,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.phase == Phase::Failed {
             return Err(TlsError::Closed);
         }
+
         let Some(server_name) = hs.expected_server_name else {
             return Err(TlsError::HandshakeNotComplete);
         };
+
         let mut consumed = 0usize;
         while !self.is_connected() {
             let step = hs.fill_next_record(wire_in.get(consumed..).unwrap_or(&[]));
@@ -2132,6 +2261,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 break;
             }
         }
+
         Ok(consumed)
     }
 
@@ -2152,6 +2282,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.phase == Phase::Failed {
             return Err(TlsError::Closed);
         }
+
         let mut consumed = 0usize;
         while !self.is_connected() {
             let step = hs.fill_next_record(wire_in.get(consumed..).unwrap_or(&[]));
@@ -2161,6 +2292,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 break;
             }
         }
+
         Ok(consumed)
     }
 
@@ -2187,19 +2319,23 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             let Some(cipher) = self.write_cipher.as_mut() else {
                 return Err(TlsError::Internal);
             };
+
             let n = cipher
                 .seal_record(ContentType::Handshake, &msg, dst)
                 .map_err(|e| match e {
                     RecordError::BufferTooSmall => TlsError::BufferFull,
                     other => TlsError::Record(other),
                 })?;
+
             self.pending_ku = PendingKeyUpdate::None;
             if req {
                 self.set_flag(FLAG_REQUESTED_PEER_KU, true);
             }
+
             self.rotate_write_key()?;
             return Ok(n);
         }
+
         if let Some((level, desc)) = self.pending_alert {
             let alert = [level as u8, desc as u8];
             if let Some(cipher) = self.write_cipher.as_mut() {
@@ -2209,20 +2345,25 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         RecordError::BufferTooSmall => TlsError::BufferFull,
                         other => TlsError::Record(other),
                     })?;
+
                 self.pending_alert = None;
                 return Ok(n);
             }
+
             if dst.len() < RECORD_HEADER_LEN + 2 {
                 return Err(TlsError::BufferFull);
             }
+
             let [v0, v1] = LEGACY_VERSION_TLS12.to_be_bytes();
             let raw = [ContentType::Alert as u8, v0, v1, 0, 2, alert[0], alert[1]];
             if let Some(out) = dst.get_mut(..7) {
                 out.copy_from_slice(&raw);
             }
+
             self.pending_alert = None;
             return Ok(7);
         }
+
         Ok(0)
     }
 
@@ -2238,9 +2379,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.phase == Phase::Failed || self.is_local_closed() {
             return Err(TlsError::Closed);
         }
+
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+
         if self
             .write_cipher
             .as_ref()
@@ -2249,12 +2392,15 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         {
             self.pending_ku = PendingKeyUpdate::SendNoReq;
         }
+
         if self.has_pending_control_tx() {
             return Err(TlsError::BufferFull);
         }
+
         let Some(cipher) = self.write_cipher.as_mut() else {
             return Err(TlsError::Internal);
         };
+
         cipher
             .seal_in_place(ContentType::ApplicationData, buf, plaintext_len)
             .map_err(|e| match e {
@@ -2273,9 +2419,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.phase == Phase::Failed || self.is_local_closed() {
             return Err(TlsError::Closed);
         }
+
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+
         if self
             .write_cipher
             .as_ref()
@@ -2284,17 +2432,20 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         {
             self.pending_ku = PendingKeyUpdate::SendNoReq;
         }
+
         let mut wire_written = 0usize;
         while self.has_pending_control_tx() {
             let Some(rem_dst) = dst.get_mut(wire_written..) else {
                 break;
             };
+
             match self.seal_pending_control(rem_dst) {
                 Ok(n) => wire_written += n,
                 Err(TlsError::BufferFull) if wire_written > 0 => return Ok((0, wire_written)),
                 Err(e) => return Err(e),
             }
         }
+
         let mut pt_consumed = 0usize;
         let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
         while pt_consumed < plaintext.len() {
@@ -2302,6 +2453,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if space <= overhead {
                 break;
             }
+
             let take = (plaintext.len() - pt_consumed)
                 .min(space - overhead)
                 .min(MAX_PLAINTEXT_LEN);
@@ -2311,12 +2463,15 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             ) else {
                 break;
             };
+
             if let Some(pt_dst) = out_slice.get_mut(RECORD_HEADER_LEN..RECORD_HEADER_LEN + take) {
                 pt_dst.copy_from_slice(src);
             }
+
             let rec_wire = self.seal_app_data_in_place(out_slice, take)?;
             pt_consumed += take;
             wire_written += rec_wire;
+
             if self
                 .write_cipher
                 .as_ref()
@@ -2326,6 +2481,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 break;
             }
         }
+
         Ok((pt_consumed, wire_written))
     }
 
@@ -2334,15 +2490,18 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.phase == Phase::Failed || self.is_local_closed() {
             return Err(TlsError::Closed);
         }
+
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+
         self.pending_ku = if request_peer_update || self.pending_ku == PendingKeyUpdate::SendWithReq
         {
             PendingKeyUpdate::SendWithReq
         } else {
             PendingKeyUpdate::SendNoReq
         };
+
         Ok(())
     }
 
@@ -2351,12 +2510,15 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.is_local_closed() {
             return Ok(());
         }
+
         if self.phase == Phase::Failed {
             return Err(TlsError::Closed);
         }
+
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+
         self.set_flag(FLAG_LOCAL_CLOSED, true);
         self.pending_alert = Some((AlertLevel::Warning, AlertDescription::CloseNotify));
         Ok(())
@@ -2370,32 +2532,41 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.phase == Phase::Failed {
             return Err(TlsError::Closed);
         }
+
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+
         if self.is_peer_closed() && !wire.is_empty() {
             return Err(self.queue_fatal_alert_connected(AlertDescription::UnexpectedMessage));
         }
+
         let Some(&[ct_raw, v0, v1, l0, l1]) = wire.first_chunk::<RECORD_HEADER_LEN>() else {
             return Ok(None);
         };
+
         let Some(outer_ct) = ContentType::from_u8(ct_raw) else {
             return Err(self.queue_fatal_alert_connected(AlertDescription::UnexpectedMessage));
         };
+
         let rec_len = usize::from(u16::from_be_bytes([l0, l1]));
         if rec_len > MAX_CIPHERTEXT_LEN {
             return Err(self.queue_fatal_alert_connected(AlertDescription::RecordOverflow));
         }
+
         if u16::from_be_bytes([v0, v1]) != LEGACY_VERSION_TLS12 {
             return Err(self.queue_fatal_alert_connected(AlertDescription::ProtocolVersion));
         }
+
         if outer_ct != ContentType::ApplicationData {
             return Err(self.queue_fatal_alert_connected(AlertDescription::UnexpectedMessage));
         }
+
         let total = RECORD_HEADER_LEN + rec_len;
         if wire.len() < total {
             return Ok(None);
         }
+
         Ok(Some(total))
     }
 
@@ -2418,18 +2589,23 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some(total) = self.next_connected_record_len(record_wire)? else {
             return Err(TlsError::BufferFull);
         };
+
         if record_wire.len() != total {
             return Err(TlsError::Internal);
         }
+
         let Some(hdr_arr) = record_wire.first_chunk::<RECORD_HEADER_LEN>().copied() else {
             return Err(TlsError::Internal);
         };
+
         let Some(cipher) = self.read_cipher.as_mut() else {
             return Err(TlsError::Internal);
         };
+
         let Some(payload_mut) = record_wire.get_mut(RECORD_HEADER_LEN..total) else {
             return Err(TlsError::Internal);
         };
+
         let (inner_ct, pt_len) = match cipher.open_record_in_place(&hdr_arr, payload_mut) {
             Ok(v) => v,
             Err(RecordError::RecordOverflow) => {
@@ -2460,10 +2636,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         self.queue_fatal_alert_connected(AlertDescription::UnexpectedMessage)
                     );
                 }
+
                 if pt_len == 0 {
                     self.note_control_record_connected()?;
                     return Ok(ConnectedRecord::Control);
                 }
+
                 self.consecutive_control_records = 0;
                 let pt = record_wire
                     .get(RECORD_HEADER_LEN..RECORD_HEADER_LEN + pt_len)
@@ -2476,6 +2654,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         self.queue_fatal_alert_connected(AlertDescription::UnexpectedMessage)
                     );
                 }
+
                 let alert_bytes = record_wire
                     .get(RECORD_HEADER_LEN..RECORD_HEADER_LEN + pt_len)
                     .ok_or(TlsError::Internal)?;
@@ -2514,12 +2693,15 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.phase == Phase::Failed {
             return Err(TlsError::Closed);
         }
+
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+
         if self.is_peer_closed() && !wire_in.is_empty() {
             return Err(self.queue_fatal_alert_connected(AlertDescription::UnexpectedMessage));
         }
+
         let consumed = rx.append_wire(wire_in);
         self.step_connected_rx_with_cache(rx, cache_ctx)?;
         Ok(consumed)
@@ -2541,9 +2723,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             rx.clear();
             return Err(TlsError::Closed);
         }
+
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+
         while rx.pending_plaintext().is_empty() && rx.has_pending_wire() {
             let wire_slice = rx.buf.as_slice().get(rx.wire_pos..).unwrap_or(&[]);
             let total = match self.next_connected_record_len(wire_slice) {
@@ -2553,23 +2737,28 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     if self.phase == Phase::Failed {
                         rx.clear();
                     }
+
                     return Err(e);
                 }
             };
+
             let start = rx.wire_pos;
             let end = start + total;
             let Some(rec_mut) = rx.buf.as_mut_slice().get_mut(start..end) else {
                 return Err(TlsError::Internal);
             };
+
             let opened = match self.open_connected_record_with_cache(rec_mut, cache_ctx) {
                 Ok(opened) => opened,
                 Err(e) => {
                     if self.phase == Phase::Failed {
                         rx.clear();
                     }
+
                     return Err(e);
                 }
             };
+
             match opened {
                 ConnectedRecord::AppData(pt) => {
                     let pt_len = pt.len();
@@ -2593,12 +2782,14 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         rx.clear();
                         return Err(err);
                     }
+
                     rx.wire_pos = 0;
                     rx.buf.clear();
                     return Ok(());
                 }
             }
         }
+
         Ok(())
     }
 
@@ -2624,21 +2815,26 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             rx.clear();
             return Err(TlsError::Closed);
         }
+
         if !self.is_connected() {
             return Err(TlsError::HandshakeNotComplete);
         }
+
         if dst.is_empty() {
             return Ok(0);
         }
+
         self.step_connected_rx_with_cache(rx, cache_ctx)?;
         let avail = rx.pending_plaintext();
         let n = avail.len().min(dst.len());
+
         if n > 0
             && let (Some(src), Some(out)) = (avail.get(..n), dst.get_mut(..n))
         {
             out.copy_from_slice(src);
             rx.consume_plaintext(n);
         }
+
         Ok(n)
     }
 
@@ -2651,6 +2847,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.consecutive_control_records > MAX_CONSECUTIVE_CONTROL_RECORDS {
             return Err(self.queue_fatal_alert_connected(AlertDescription::UnexpectedMessage));
         }
+
         Ok(())
     }
 
@@ -2667,20 +2864,25 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some(&[level_raw, desc_raw]) = alert_bytes.first_chunk::<2>() else {
             return Err(self.queue_fatal_alert_connected(AlertDescription::DecodeError));
         };
+
         if alert_bytes.len() != 2 {
             return Err(self.queue_fatal_alert_connected(AlertDescription::DecodeError));
         }
+
         let Some(level) = AlertLevel::from_u8(level_raw) else {
             return Err(self.queue_fatal_alert_connected(AlertDescription::IllegalParameter));
         };
+
         if desc_raw == AlertDescription::CloseNotify as u8 {
             self.set_flag(FLAG_PEER_CLOSED, true);
             return Ok(ConnectedRecord::CloseNotify);
         }
+
         if desc_raw == AlertDescription::UserCanceled as u8 && level == AlertLevel::Warning {
             self.note_control_record_connected()?;
             return Ok(ConnectedRecord::Control);
         }
+
         let desc = AlertDescription::from_u8(desc_raw).unwrap_or(AlertDescription::InternalError);
         self.phase = Phase::Failed;
         Err(TlsError::PeerAlert(desc))
@@ -2702,10 +2904,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                                 self.queue_fatal_alert_connected(AlertDescription::DecodeError)
                             );
                         }
+
                         let Some(ht) = HandshakeType::from_u8(ht_raw) else {
                             return Err(self
                                 .queue_fatal_alert_connected(AlertDescription::UnexpectedMessage));
                         };
+
                         match ht {
                             HandshakeType::KeyUpdate => {
                                 if body_len != 1 {
@@ -2713,6 +2917,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                                         AlertDescription::DecodeError,
                                     ));
                                 }
+
                                 if slice.len() >= 5 {
                                     // RFC 8446 §5.1: key change must end on record boundary.
                                     if slice.len() != 5 {
@@ -2720,10 +2925,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                                             AlertDescription::UnexpectedMessage,
                                         ));
                                     }
+
                                     self.note_control_record_connected()?;
                                     self.on_key_update_connected(slice.get(4..5).unwrap_or(&[]))?;
                                     return Ok(());
                                 }
+
                                 self.post_hs_stage = PostHsStage::KeyUpdateBody;
                                 self.post_hs_rem = 1;
                                 return Ok(());
@@ -2740,6 +2947,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                                     {
                                         self.post_hs_rem = (body_len - avail_body) as u16;
                                     }
+
                                     self.post_hs_stage = PostHsStage::SkipNstBody;
                                     return Ok(());
                                 }
@@ -2754,10 +2962,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         if let Some(dst) = self.post_hs_hdr.get_mut(..slice.len()) {
                             dst.copy_from_slice(slice);
                         }
+
                         #[allow(clippy::cast_possible_truncation)]
                         {
                             self.post_hs_len = slice.len() as u8;
                         }
+
                         self.post_hs_stage = PostHsStage::Header;
                         return Ok(());
                     }
@@ -2770,20 +2980,24 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     {
                         dst.copy_from_slice(src);
                     }
+
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         self.post_hs_len = (cur + need) as u8;
                     }
+
                     slice = slice.get(need..).unwrap_or(&[]);
                     if self.post_hs_len < 4 {
                         return Ok(());
                     }
+
                     let [ht_raw, b0, b1, b2] = self.post_hs_hdr;
                     self.post_hs_len = 0;
                     let body_len = ((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize);
                     if 4usize.saturating_add(body_len) > MAX_HANDSHAKE_MSG_LEN {
                         return Err(self.queue_fatal_alert_connected(AlertDescription::DecodeError));
                     }
+
                     match HandshakeType::from_u8(ht_raw) {
                         Some(HandshakeType::KeyUpdate) => {
                             if body_len != 1 {
@@ -2791,6 +3005,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                                     self.queue_fatal_alert_connected(AlertDescription::DecodeError)
                                 );
                             }
+
                             self.post_hs_stage = PostHsStage::KeyUpdateBody;
                             self.post_hs_rem = 1;
                         }
@@ -2801,10 +3016,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                                     self.queue_fatal_alert_connected(AlertDescription::DecodeError)
                                 );
                             }
+
                             #[allow(clippy::cast_possible_truncation)]
                             {
                                 self.post_hs_rem = body_len as u16;
                             }
+
                             self.post_hs_stage = PostHsStage::SkipNstBody;
                         }
                         _ => {
@@ -2819,6 +3036,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                             self.queue_fatal_alert_connected(AlertDescription::UnexpectedMessage)
                         );
                     }
+
                     self.post_hs_stage = PostHsStage::Idle;
                     self.post_hs_rem = 0;
                     self.note_control_record_connected()?;
@@ -2831,6 +3049,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     {
                         self.post_hs_rem -= take as u16;
                     }
+
                     slice = slice.get(take..).unwrap_or(&[]);
                     if self.post_hs_rem == 0 {
                         self.post_hs_stage = PostHsStage::Idle;
@@ -2838,6 +3057,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -2850,9 +3070,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some(lifetime_b) = r.read_bytes(4).and_then(|b| b.first_chunk::<4>()) else {
             return Err(self.queue_fatal_alert_connected(AlertDescription::DecodeError));
         };
+
         let Some(age_add_b) = r.read_bytes(4).and_then(|b| b.first_chunk::<4>()) else {
             return Err(self.queue_fatal_alert_connected(AlertDescription::DecodeError));
         };
+
         let lifetime = u32::from_be_bytes(*lifetime_b);
         let age_add = u32::from_be_bytes(*age_add_b);
         let nonce = r
@@ -2864,12 +3086,14 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if ticket.is_empty() {
             return Err(self.queue_fatal_alert_connected(AlertDescription::DecodeError));
         }
+
         let exts = r
             .read_vec_u16()
             .ok_or_else(|| self.queue_fatal_alert_connected(AlertDescription::DecodeError))?;
         if !r.is_empty() {
             return Err(self.queue_fatal_alert_connected(AlertDescription::DecodeError));
         }
+
         check_no_duplicate_extensions(exts)
             .map_err(|desc| self.queue_fatal_alert_connected(desc))?;
         let mut er = WireReader::new(exts);
@@ -2914,6 +3138,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -2921,14 +3146,17 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if body.len() != 1 {
             return Err(self.queue_fatal_alert_connected(AlertDescription::DecodeError));
         }
+
         let req = body.first().copied().unwrap_or(255);
         if req > 1 {
             return Err(self.queue_fatal_alert_connected(AlertDescription::IllegalParameter));
         }
+
         self.rotate_read_key()?;
         if req == 1 && !self.is_local_closed() && self.pending_ku == PendingKeyUpdate::None {
             self.pending_ku = PendingKeyUpdate::SendNoReq;
         }
+
         Ok(())
     }
 
@@ -2940,10 +3168,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 .get(..suite.hash_len())
                 .unwrap_or(&[]),
         );
+
         let next = next_traffic_secret_with::<C>(suite, &cur);
         let mat = TrafficKeyMaterial::derive_with::<C>(suite, &next);
         self.read_cipher = Some(RecordCipherWith::<C>::new(&mat));
         self.read_app_secret.zeroize();
+
         if let Some(dst) = self
             .read_app_secret
             .expose_secret_mut()
@@ -2951,6 +3181,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         {
             dst.copy_from_slice(next.as_bytes());
         }
+
         self.set_flag(FLAG_REQUESTED_PEER_KU, false);
         Ok(())
     }
@@ -2963,10 +3194,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 .get(..suite.hash_len())
                 .unwrap_or(&[]),
         );
+
         let next = next_traffic_secret_with::<C>(suite, &cur);
         let mat = TrafficKeyMaterial::derive_with::<C>(suite, &next);
         self.write_cipher = Some(RecordCipherWith::<C>::new(&mat));
         self.write_app_secret.zeroize();
+
         if let Some(dst) = self
             .write_app_secret
             .expose_secret_mut()
@@ -2974,6 +3207,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         {
             dst.copy_from_slice(next.as_bytes());
         }
+
         Ok(())
     }
 
@@ -2984,9 +3218,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             Role::Client => (server_app, client_app),
             Role::Server => (client_app, server_app),
         };
+
         if let Some(dst) = self.read_app_secret.expose_secret_mut().get_mut(..rd.len()) {
             dst.copy_from_slice(rd.as_bytes());
         }
+
         if let Some(dst) = self
             .write_app_secret
             .expose_secret_mut()
@@ -3008,6 +3244,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.consecutive_control_records > MAX_CONSECUTIVE_CONTROL_RECORDS {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
         }
+
         Ok(())
     }
 
@@ -3024,20 +3261,24 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             let Some(chunk) = plaintext.get(offset..offset + take) else {
                 return Err(TlsError::Internal);
             };
+
             let Some(cipher) = self.write_cipher.as_mut() else {
                 return Err(TlsError::Internal);
             };
+
             let _ = cipher
                 .seal_record_into_vec(content_type, chunk, &mut hs.tx_wire)
                 .map_err(|e| match e {
                     RecordError::BufferTooSmall => TlsError::BufferFull,
                     other => TlsError::Record(other),
                 })?;
+
             offset += take;
             if plaintext.is_empty() {
                 break;
             }
         }
+
         Ok(())
     }
 
@@ -3053,6 +3294,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         } else {
             let _ = hs.write_plaintext_record(ContentType::Alert, &alert);
         }
+
         TlsError::Alert(desc)
     }
 
@@ -3061,6 +3303,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             hs.sent_ccs = true;
             hs.write_plaintext_record(ContentType::ChangeCipherSpec, &[1u8])?;
         }
+
         Ok(())
     }
 
@@ -3072,6 +3315,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if len != 2 {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         let start = hs.rx_wire_pos + RECORD_HEADER_LEN;
         let Some(&[level_raw, desc_raw]) = hs
             .rx_wire
@@ -3081,20 +3325,25 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         };
+
         let Some(level) = AlertLevel::from_u8(level_raw) else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         };
+
         if desc_raw == AlertDescription::CloseNotify as u8 {
             if !hs.hs_buf.is_empty() {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
             }
+
             self.set_flag(FLAG_PEER_CLOSED, true);
             self.phase = Phase::Failed;
             return Err(TlsError::Closed);
         }
+
         if desc_raw == AlertDescription::UserCanceled as u8 && level == AlertLevel::Warning {
             return self.note_control_record_hs(hs);
         }
+
         let desc = AlertDescription::from_u8(desc_raw).unwrap_or(AlertDescription::InternalError);
         self.phase = Phase::Failed;
         Err(TlsError::PeerAlert(desc))
@@ -3107,6 +3356,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if hs.rx_wire_unread() < RECORD_HEADER_LEN {
             return Ok(None);
         }
+
         let Some(hdr_arr) = hs
             .rx_wire_slice()
             .first_chunk::<RECORD_HEADER_LEN>()
@@ -3114,10 +3364,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         else {
             return Ok(None);
         };
+
         let [ct_raw, v0, v1, l0, l1] = hdr_arr;
         let Some(outer_ct) = ContentType::from_u8(ct_raw) else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
         };
+
         let legacy_ver = u16::from_be_bytes([v0, v1]);
         let rec_len = usize::from(u16::from_be_bytes([l0, l1]));
 
@@ -3127,6 +3379,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         } else {
             MAX_PLAINTEXT_LEN
         };
+
         if rec_len > max_len {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::RecordOverflow));
         }
@@ -3151,6 +3404,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
             }
+
             return Ok(Some((ContentType::ChangeCipherSpec, 1, total_rec)));
         }
 
@@ -3158,14 +3412,17 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if outer_ct != ContentType::ApplicationData {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
             }
+
             let start = hs.rx_wire_pos + RECORD_HEADER_LEN;
             let end = hs.rx_wire_pos + total_rec;
             let Some(cipher) = self.read_cipher.as_mut() else {
                 return Err(TlsError::Internal);
             };
+
             let Some(payload_mut) = hs.rx_wire.as_mut_slice().get_mut(start..end) else {
                 return Err(TlsError::Internal);
             };
+
             let (inner_ct, pt_len) = match cipher.open_record_in_place(&hdr_arr, payload_mut) {
                 Ok(v) => v,
                 Err(RecordError::RecordOverflow) => {
@@ -3178,14 +3435,17 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::BadRecordMac));
                 }
             };
+
             Ok(Some((inner_ct, pt_len, total_rec)))
         } else {
             if outer_ct == ContentType::ApplicationData {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
             }
+
             if rec_len == 0 && matches!(outer_ct, ContentType::Handshake | ContentType::Alert) {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
             }
+
             Ok(Some((outer_ct, rec_len, total_rec)))
         }
     }
@@ -3210,6 +3470,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let mut msg_raw = [MaybeUninit::<u8>::uninit(); 4096];
         let mut buf = ByteBuf::from_uninit_slice(&mut msg_raw);
         let mut psk_binder_patch: Option<(usize, usize)> = None;
+
         let res = (|| -> Result<(), CapError> {
             put_u8(&mut buf, HandshakeType::ClientHello as u8)?;
             let hs_len_pos = buf.len();
@@ -3219,6 +3480,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             put_slice(&mut buf, &hs.client_random)?;
             #[allow(clippy::cast_possible_truncation)]
             put_u8(&mut buf, hs.legacy_session_id_len as u8)?;
+
             put_slice(
                 &mut buf,
                 hs.legacy_session_id
@@ -3303,6 +3565,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     put_u16(&mut buf, (1 + comp_algs.len() * 2) as u16)?;
                     put_u8(&mut buf, (comp_algs.len() * 2) as u8)?;
                 }
+
                 for &alg in comp_algs {
                     put_u16(&mut buf, alg.to_u16())?;
                 }
@@ -3314,12 +3577,14 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 put_u16(&mut buf, 0)?;
                 let alpn_list_len_pos = buf.len();
                 put_u16(&mut buf, 0)?;
+
                 for proto in hs.offered_alpn.as_slice() {
                     let b = proto.as_bytes();
                     #[allow(clippy::cast_possible_truncation)]
                     put_u8(&mut buf, b.len() as u8)?;
                     put_slice(&mut buf, b)?;
                 }
+
                 patch_u16_len(&mut buf, alpn_list_len_pos)?;
                 patch_u16_len(&mut buf, alpn_ext_len_pos)?;
             }
@@ -3372,6 +3637,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     put_u16(&mut buf, (1 + hash_len) as u16)?;
                     put_u8(&mut buf, hash_len as u8)?;
                 }
+
                 put_slice(&mut buf, [0u8; MAX_HASH_LEN].get(..hash_len).unwrap_or(&[]))?;
                 patch_u16_len(&mut buf, psk_ext_len_pos)?;
                 psk_binder_patch = Some((truncated_len, hash_len));
@@ -3381,6 +3647,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             patch_u24_len(&mut buf, hs_len_pos)?;
             Ok(())
         })();
+
         if res.is_err() {
             return Err(TlsError::BufferFull);
         }
@@ -3391,17 +3658,20 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             let mut tr = hs.transcript.clone();
             tr.update(buf.as_bytes().get(..truncated_len).unwrap_or(&[]));
             let th = tr.current_hash(offered.ticket.suite);
+
             let binder = compute_finished_verify_data_with::<C>(
                 offered.ticket.suite,
                 &offered.binder_key,
                 th.as_bytes(),
             );
+
             let Some(dst) = buf
                 .as_mut_bytes()
                 .get_mut(truncated_len + 3..truncated_len + 3 + hash_len)
             else {
                 return Err(TlsError::Internal);
             };
+
             dst.copy_from_slice(binder.as_bytes());
         }
 
@@ -3412,6 +3682,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         } else {
             LEGACY_VERSION_TLS10
         };
+
         hs.write_plaintext_record_with_version(ContentType::Handshake, ver, ch_bytes)
     }
 
@@ -3426,6 +3697,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some((ct, len, total_rec)) = self.decrypt_next_hs_record_in_place(hs)? else {
             return Ok(false);
         };
+
         match ct {
             ContentType::ChangeCipherSpec => {
                 hs.consume_rx_wire(total_rec);
@@ -3436,6 +3708,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     hs.consume_rx_wire(total_rec);
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
                 }
+
                 let res = self.handle_hs_rx_alert(hs, len);
                 hs.consume_rx_wire(total_rec);
                 res?;
@@ -3450,6 +3723,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 if let Err(desc) = res {
                     return Err(self.queue_fatal_alert_hs(hs, desc));
                 }
+
                 loop {
                     let next_hs = match hs.peek_complete_handshake() {
                         Ok(v) => v,
@@ -3458,9 +3732,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         }
                         Err(e) => return Err(e),
                     };
+
                     let Some((hs_type, total)) = next_hs else {
                         break;
                     };
+
                     self.handle_client_handshake_msg(
                         hs,
                         hs_type,
@@ -3470,10 +3746,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         now,
                         rng,
                     )?;
+
                     hs.pop_handshake_bytes(total);
                 }
             }
         }
+
         Ok(true)
     }
 
@@ -3497,6 +3775,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if let Some(src) = hs.hs_buf.as_slice().get(..total) {
             let _ = msg_buf.put_slice(src);
         }
+
         let full_msg = msg_buf.as_bytes();
         let body = full_msg.get(4..).unwrap_or(&[]);
 
@@ -3505,6 +3784,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 if hs.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
                 }
+
                 self.consecutive_control_records = 0;
                 self.client_on_server_hello(hs, full_msg, body, rng)
             }
@@ -3512,11 +3792,13 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 self.consecutive_control_records = 0;
                 self.client_on_encrypted_extensions(hs, body)?;
                 hs.transcript.update(full_msg);
+
                 self.phase = if self.has_flag(FLAG_RESUMED) {
                     Phase::ClientWaitFinished
                 } else {
                     Phase::ClientWaitCertOrCertReq
                 };
+
                 Ok(())
             }
             (Phase::ClientWaitCertOrCertReq, HandshakeType::CertificateRequest) => {
@@ -3559,6 +3841,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 if hs.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
                 }
+
                 self.consecutive_control_records = 0;
                 self.client_on_server_finished(hs, full_msg, body, cfg, rng)
             }
@@ -3581,6 +3864,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if ver != LEGACY_VERSION_TLS12 {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::ProtocolVersion));
         }
+
         let rnd = r
             .read_bytes(32)
             .ok_or_else(|| self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError))?;
@@ -3595,21 +3879,25 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         let suite_raw = r
             .read_u16()
             .ok_or_else(|| self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError))?;
         let Some(suite) = CipherSuite::from_u16(suite_raw) else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         };
+
         if !hs.cipher_policy.allows(suite) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         let comp = r
             .read_u8()
             .ok_or_else(|| self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError))?;
         if comp != 0 {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         let exts_bytes = r
             .read_vec_u16()
             .ok_or_else(|| self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError))?;
@@ -3650,6 +3938,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                             self.queue_fatal_alert_hs(hs, AlertDescription::ProtocolVersion)
                         );
                     }
+
                     got_sv = true;
                 }
                 ext::KEY_SHARE => {
@@ -3657,27 +3946,32 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let g_raw = kr.read_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     let Some(g) = NamedGroup::from_u16(g_raw) else {
                         return Err(
                             self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
                         );
                     };
+
                     if is_hrr {
                         if !kr.is_empty() {
                             return Err(
                                 self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                             );
                         }
+
                         hrr_group = Some(g);
                     } else {
                         let kex_bytes = kr.read_vec_u16().ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         if !kr.is_empty() {
                             return Err(
                                 self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                             );
                         }
+
                         sh_share = Some((g, kex_bytes));
                     }
                 }
@@ -3686,9 +3980,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let ck = cr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !cr.is_empty() || ck.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     cookie = Some(ck);
                 }
                 ext::PRE_SHARED_KEY if !is_hrr => {
@@ -3698,18 +3994,22 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                             self.queue_fatal_alert_hs(hs, AlertDescription::UnsupportedExtension)
                         );
                     };
+
                     let mut pr = WireReader::new(ed);
                     let sel_id = pr.read_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !pr.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     if sel_id != 0 || offered_suite.uses_sha384() != suite.uses_sha384() {
                         return Err(
                             self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
                         );
                     }
+
                     got_psk = true;
                 }
                 _ => {
@@ -3719,6 +4019,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 }
             }
         }
+
         if !got_sv {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::MissingExtension));
         }
@@ -3727,10 +4028,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if self.has_flag(FLAG_GOT_HRR) {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
             }
+
             let sel_group = if let Some(g) = hrr_group {
                 if !hs.kex_policy.allows(g) {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
                 }
+
                 if hs
                     .ephemeral
                     .as_ref()
@@ -3738,6 +4041,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
                 }
+
                 g
             } else if cookie.is_some() {
                 let Some(cur_group) = hs
@@ -3747,10 +4051,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 else {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::InternalError));
                 };
+
                 cur_group
             } else {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
             };
+
             // RFC 8446 §4.1.2 / §4.2.11: drop PSK in CH2 if HRR picked a mismatched KDF hash.
             if hs
                 .offered_psk
@@ -3759,6 +4065,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             {
                 hs.offered_psk = None;
             }
+
             self.set_flag(FLAG_GOT_HRR, true);
             self.suite = Some(suite);
             self.group = Some(sel_group);
@@ -3772,9 +4079,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if self.has_flag(FLAG_GOT_HRR) && self.suite != Some(suite) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         let Some((sh_group, server_share)) = sh_share else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::MissingExtension));
         };
+
         if self.has_flag(FLAG_GOT_HRR) && self.group != Some(sh_group) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
@@ -3782,6 +4091,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some(ephemeral) = hs.ephemeral.take() else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::InternalError));
         };
+
         if kex_to_named_group(C::kx_group(&ephemeral)) != sh_group {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
@@ -3801,6 +4111,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             let Some(mut off) = offered else {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::InternalError));
             };
+
             self.set_flag(FLAG_RESUMED, true);
             self.set_flag(FLAG_PEER_AUTHENTICATED, true);
             let pair = KeySchedule::derive_handshake_with_psk_and_provider::<C>(
@@ -3809,6 +4120,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 shared_buf.expose_secret().get(..shared_len).unwrap_or(&[]),
                 hello_hash.as_bytes(),
             );
+
             off.zeroize();
             pair
         } else {
@@ -3819,6 +4131,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 hello_hash.as_bytes(),
             )
         };
+
         let srv_mat =
             TrafficKeyMaterial::derive_with::<C>(suite, &hs_secrets.server_handshake_traffic);
         let cli_mat =
@@ -3844,6 +4157,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if !r.is_empty() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         check_no_duplicate_extensions(exts_bytes)
             .map_err(|desc| self.queue_fatal_alert_hs(hs, desc))?;
         let mut er = WireReader::new(exts_bytes);
@@ -3868,23 +4182,29 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                             self.queue_fatal_alert_hs(hs, AlertDescription::UnsupportedExtension)
                         );
                     }
+
                     let mut ar = WireReader::new(ed);
                     let list = ar.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !ar.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut lr = WireReader::new(list);
                     let proto_b = lr.read_vec_u8().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !lr.is_empty() || proto_b.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let proto_s = core::str::from_utf8(proto_b).map_err(|_| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
                     })?;
+
                     if !hs
                         .offered_alpn
                         .as_slice()
@@ -3896,6 +4216,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                             self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
                         );
                     }
+
                     self.set_alpn_str(Some(proto_s));
                 }
                 ext::SUPPORTED_GROUPS => {}
@@ -3906,6 +4227,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -3924,10 +4246,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if !r.is_empty() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         check_no_duplicate_extensions(exts_b)
             .map_err(|desc| self.queue_fatal_alert_hs(hs, desc))?;
         let mut er = WireReader::new(exts_b);
         let mut has_sig_alg = false;
+
         while !er.is_empty() {
             let et = er
                 .read_u16()
@@ -3954,14 +4278,17 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 }
             }
         }
+
         if !has_sig_alg {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::MissingExtension));
         }
+
         hs.client_auth_requested = true;
         hs.cert_req_context.clear();
         if hs.cert_req_context.try_extend_copied(ctx_b).is_err() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         Ok(())
     }
 
@@ -3981,6 +4308,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         {
             return Err(self.queue_fatal_alert_hs(hs, desc));
         }
+
         self.client_on_certificate(hs, decomp.as_bytes(), cfg, server_name, now)
     }
 
@@ -3998,10 +4326,12 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if chain.is_empty() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         let crl_opt = match cfg.revocation {
             RevocationPolicy::EnforceCrl(crl) => Some(crl),
             RevocationPolicy::OptionalStaple | RevocationPolicy::RequireValidOcspStaple => None,
         };
+
         let (pk, leaf_issuer) = match verify_cert_chain_full_with::<C>(
             chain.as_slice(),
             cfg.trust_store,
@@ -4026,6 +4356,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     self.queue_fatal_alert_hs(hs, AlertDescription::BadCertificateStatusResponse);
                 return Err(TlsError::X509(e));
             }
+
             self.set_flag(FLAG_OCSP_STAPLED_VERIFIED, true);
         } else if matches!(cfg.revocation, RevocationPolicy::RequireValidOcspStaple) {
             return Err(
@@ -4054,30 +4385,37 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if !r.is_empty() || sig.is_empty() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         let Some(scheme) = SignatureScheme::from_u16(scheme_raw) else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         };
+
         if !scheme.allowed_in_cert_verify() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         if peer_is_server
             && !hs.client_sig_algs.is_empty()
             && !hs.client_sig_algs.as_slice().contains(&scheme)
         {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         let Some(pk) = hs.peer_pub_key.as_ref() else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::InternalError));
         };
+
         let th = hs.transcript.current_hash(suite);
         let mut content = [0u8; 160];
         let clen = build_cert_verify_content(peer_is_server, th.as_bytes(), &mut content);
+
         if pk
             .verify_tls_cert_verify(scheme, content.get(..clen).unwrap_or(&[]), sig)
             .is_err()
         {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecryptError));
         }
+
         self.peer_sig_scheme = Some(scheme);
         Ok(())
     }
@@ -4094,19 +4432,23 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if body.len() != suite.hash_len() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         let th_before = hs.transcript.current_hash(suite);
         let Some(srv_hs) = hs.server_hs_secret.as_ref() else {
             return Err(TlsError::Internal);
         };
+
         if !verify_finished_data_with::<C>(suite, srv_hs, th_before.as_bytes(), body) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecryptError));
         }
+
         hs.transcript.update(full_msg);
 
         let th_srv_fin = hs.transcript.current_hash(suite);
         let Some(mut ks) = hs.key_schedule.take() else {
             return Err(TlsError::Internal);
         };
+
         let app_secrets = ks.derive_application_with::<C>(th_srv_fin.as_bytes());
         let srv_app_mat =
             TrafficKeyMaterial::derive_with::<C>(suite, &app_secrets.server_app_traffic);
@@ -4134,6 +4476,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         }
                     }
                 }
+
                 if !sent_compressed {
                     self.emit_certificate_msg(
                         hs,
@@ -4142,6 +4485,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         None,
                     )?;
                 }
+
                 self.emit_cert_verify_msg(hs, false, id.signing_key, rng)?;
             } else {
                 self.emit_certificate_msg(hs, ctx_copy.as_slice(), &[], None)?;
@@ -4152,6 +4496,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some(cli_hs) = hs.client_hs_secret.as_ref() else {
             return Err(TlsError::Internal);
         };
+
         let fin_mac = compute_finished_verify_data_with::<C>(suite, cli_hs, th_cli.as_bytes());
         #[allow(clippy::cast_possible_truncation)]
         let fin_hdr = [HandshakeType::Finished as u8, 0, 0, fin_mac.len() as u8];
@@ -4166,6 +4511,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let th_cli_fin = hs.transcript.current_hash(suite);
         let res_master = ks.derive_resumption_master_secret_with::<C>(th_cli_fin.as_bytes());
         self.role_secret_or_sni_tail.zeroize();
+
         if let Some(dst) = self
             .role_secret_or_sni_tail
             .expose_secret_mut()
@@ -4197,6 +4543,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some((ct, len, total_rec)) = self.decrypt_next_hs_record_in_place(hs)? else {
             return Ok(false);
         };
+
         match ct {
             ContentType::ChangeCipherSpec => {
                 hs.consume_rx_wire(total_rec);
@@ -4207,6 +4554,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     hs.consume_rx_wire(total_rec);
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
                 }
+
                 let res = self.handle_hs_rx_alert(hs, len);
                 hs.consume_rx_wire(total_rec);
                 res?;
@@ -4221,6 +4569,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 if let Err(desc) = res {
                     return Err(self.queue_fatal_alert_hs(hs, desc));
                 }
+
                 loop {
                     let next_hs = match hs.peek_complete_handshake() {
                         Ok(v) => v,
@@ -4229,14 +4578,17 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         }
                         Err(e) => return Err(e),
                     };
+
                     let Some((hs_type, total)) = next_hs else {
                         break;
                     };
+
                     self.handle_server_handshake_msg(hs, hs_type, total, cfg, now, rng)?;
                     hs.pop_handshake_bytes(total);
                 }
             }
         }
+
         Ok(true)
     }
 
@@ -4255,6 +4607,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if let Some(src) = hs.hs_buf.as_slice().get(..total) {
             let _ = msg_buf.put_slice(src);
         }
+
         let full_msg = msg_buf.as_bytes();
         let body = full_msg.get(4..).unwrap_or(&[]);
 
@@ -4266,6 +4619,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 if hs.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
                 }
+
                 self.consecutive_control_records = 0;
                 self.server_on_client_hello(hs, full_msg, body, cfg, now, rng)
             }
@@ -4280,6 +4634,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 self.consecutive_control_records = 0;
                 let mut decomp_raw = [MaybeUninit::<u8>::uninit(); MAX_HANDSHAKE_MSG_LEN];
                 let mut decomp = ByteBuf::from_uninit_slice(&mut decomp_raw);
+
                 if let Err(desc) = decompress_compressed_cert_body(
                     body,
                     hs.local_cert_comp_algs.as_slice(),
@@ -4287,6 +4642,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 ) {
                     return Err(self.queue_fatal_alert_hs(hs, desc));
                 }
+
                 self.server_verify_client_cert_body(hs, decomp.as_bytes(), cfg, now)?;
                 hs.transcript.update(full_msg);
                 self.phase = Phase::ServerWaitClientCertVerify;
@@ -4303,6 +4659,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 if hs.hs_buf.len() != total {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
                 }
+
                 self.consecutive_control_records = 0;
                 self.server_on_client_finished(hs, full_msg, body, cfg, now, rng)
             }
@@ -4327,6 +4684,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if ver != LEGACY_VERSION_TLS12 {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::ProtocolVersion));
         }
+
         let cli_rnd = r
             .read_bytes(32)
             .ok_or_else(|| self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError))?;
@@ -4336,6 +4694,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if sid.len() > 32 {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         if self.has_flag(FLAG_GOT_HRR) {
             let prev_sid = hs
                 .legacy_session_id
@@ -4349,26 +4708,31 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if let Some(dst) = hs.legacy_session_id.get_mut(..sid.len()) {
                 dst.copy_from_slice(sid);
             }
+
             hs.legacy_session_id_len = sid.len();
         }
+
         let suites_raw = r
             .read_vec_u16()
             .ok_or_else(|| self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError))?;
         if suites_raw.is_empty() || !suites_raw.len().is_multiple_of(2) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         let comp = r
             .read_vec_u8()
             .ok_or_else(|| self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError))?;
         if comp != [0] {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         let exts_bytes = r
             .read_vec_u16()
             .ok_or_else(|| self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError))?;
         if !r.is_empty() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         check_no_duplicate_extensions(exts_bytes)
             .map_err(|desc| self.queue_fatal_alert_hs(hs, desc))?;
 
@@ -4381,13 +4745,16 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     break;
                 }
             }
+
             if chosen_suite.is_some() {
                 break;
             }
         }
+
         let Some(suite) = chosen_suite else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::HandshakeFailure));
         };
+
         if self.has_flag(FLAG_GOT_HRR) && self.suite != Some(suite) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
@@ -4426,9 +4793,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let list = vr.read_vec_u8().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !vr.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut lr = WireReader::new(list);
                     while let Some(v) = lr.read_u16() {
                         if v == TLS_VERSION_13 {
@@ -4442,9 +4811,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let list = gr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !gr.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut lr = WireReader::new(list);
                     while let Some(g_raw) = lr.read_u16() {
                         if let Some(g) = NamedGroup::from_u16(g_raw)
@@ -4460,28 +4831,34 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let list = kr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !kr.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut lr = WireReader::new(list);
                     while !lr.is_empty() {
                         let g_raw = lr.read_u16().ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         let bytes = lr.read_vec_u16().ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         if bytes.is_empty() {
                             return Err(
                                 self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                             );
                         }
+
                         raw_key_share_count += 1;
                         if let Some(g) = NamedGroup::from_u16(g_raw) {
                             if cli_shares.as_slice().iter().any(|(eg, _)| *eg == g) {
                                 return Err(self
                                     .queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
                             }
+
                             let _ = cli_shares.try_push((g, bytes));
                         }
                     }
@@ -4492,9 +4869,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let list = sr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !sr.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut lr = WireReader::new(list);
                     while let Some(s_raw) = lr.read_u16() {
                         if let Some(scheme) = SignatureScheme::from_u16(s_raw)
@@ -4511,9 +4890,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let list = sr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !sr.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut lr = WireReader::new(list);
                     while let Some(s_raw) = lr.read_u16() {
                         if let Some(scheme) = SignatureScheme::from_u16(s_raw)
@@ -4528,26 +4909,32 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let list = nr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !nr.is_empty() || list.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut lr = WireReader::new(list);
                     while !lr.is_empty() {
                         let name_type = lr.read_u8().ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         let name_b = lr.read_vec_u16().ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         if name_type == 0 {
                             if cli_sni.is_some() {
                                 return Err(self
                                     .queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
                             }
+
                             let Ok(s) = core::str::from_utf8(name_b) else {
                                 return Err(self
                                     .queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
                             };
+
                             if s.is_empty()
                                 || s.ends_with('.')
                                 || IpAddr::parse_str(s).is_ok()
@@ -4556,6 +4943,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                                 return Err(self
                                     .queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
                             }
+
                             cli_sni = Some(s);
                         }
                     }
@@ -4565,19 +4953,23 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let list = ar.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !ar.is_empty() || list.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut lr = WireReader::new(list);
                     while !lr.is_empty() {
                         let pb = lr.read_vec_u8().ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         if pb.is_empty() {
                             return Err(
                                 self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                             );
                         }
+
                         if let Ok(ps) = core::str::from_utf8(pb) {
                             let _ = cli_alpn.try_push(ps);
                         }
@@ -4589,9 +4981,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let modes = mr.read_vec_u8().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !mr.is_empty() || modes.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     if modes.contains(&psk_mode::PSK_DHE_KE) {
                         cli_allows_psk_dhe = true;
                     }
@@ -4600,6 +4994,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     if !ed.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     saw_early_data = true;
                 }
                 ext::STATUS_REQUEST => {
@@ -4607,15 +5002,19 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     let st_type = sr.read_u8().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     let _resp_ids = sr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     let _req_exts = sr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !sr.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     if st_type == 1 {
                         cli_wants_ocsp_staple = true;
                     }
@@ -4631,55 +5030,68 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                             self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
                         );
                     }
+
                     let mut pr = WireReader::new(ed);
                     let ids_raw = pr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     let binders_wire_len = pr.remaining();
                     let binders_raw = pr.read_vec_u16().ok_or_else(|| {
                         self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                     })?;
+
                     if !pr.is_empty() || ids_raw.is_empty() || binders_raw.is_empty() {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     }
+
                     let mut ir = WireReader::new(ids_raw);
                     let mut id_count = 0usize;
                     while !ir.is_empty() {
                         let id_b = ir.read_vec_u16().ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         let _age = ir.read_bytes(4).ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         if id_b.is_empty() {
                             return Err(
                                 self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                             );
                         }
+
                         id_count += 1;
                     }
+
                     let mut br = WireReader::new(binders_raw);
                     let mut binder_count = 0usize;
                     while !br.is_empty() {
                         let b_b = br.read_vec_u8().ok_or_else(|| {
                             self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                         })?;
+
                         if b_b.len() < 32 {
                             return Err(
                                 self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError)
                             );
                         }
+
                         binder_count += 1;
                     }
+
                     if id_count == 0 || id_count != binder_count || id_count > usize::from(u16::MAX)
                     {
                         return Err(
                             self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter)
                         );
                     }
+
                     let Some(truncated_len) = full_msg.len().checked_sub(binders_wire_len) else {
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
                     };
+
                     offered_psk_raw = Some((ids_raw, binders_raw, truncated_len));
                 }
                 _ => {}
@@ -4689,20 +5101,25 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if !supports_tls13 {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::ProtocolVersion));
         }
+
         if offered_psk_raw.is_some() && !saw_psk_modes {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::MissingExtension));
         }
+
         if saw_early_data && offered_psk_raw.is_none() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
+
         if !has_supported_groups || !has_key_share {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::MissingExtension));
         }
+
         for &(g, _) in cli_shares.as_slice() {
             if !cli_groups.as_slice().contains(&g) {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
             }
         }
+
         if self.has_flag(FLAG_GOT_HRR) && (raw_key_share_count != 1 || cli_shares.len() != 1) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
@@ -4718,11 +5135,14 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     }
                 }
             }
+
             if matched_alpn.is_none() && hs.server_require_alpn {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::NoApplicationProtocol));
             }
+
             self.set_alpn_str(matched_alpn);
         }
+
         hs.sni_full = None;
         if let Some(host) = cli_sni {
             let mut s = InlineStr::<253>::new();
@@ -4730,6 +5150,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 hs.sni_full = Some(s);
             }
         }
+
         self.set_sni_str(cli_sni);
 
         // Enforce `strict_sni` virtual-host routing up front before HRR or PSK acceptance.
@@ -4741,6 +5162,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         } else {
             cli_sig_algs.as_slice()
         };
+
         let ch_info = ClientHelloInfo {
             sni: cli_sni,
             sig_algs: cli_sig_algs.as_slice(),
@@ -4760,14 +5182,17 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if self.has_flag(FLAG_GOT_HRR) {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
             }
+
             if !(offered_psk_raw.is_some() && cli_allows_psk_dhe && cfg.resumption_enabled()) {
                 if !has_sig_algs {
                     return Err(self.queue_fatal_alert_hs(hs, AlertDescription::MissingExtension));
                 }
+
                 let _ = cfg
                     .resolve_identity(&ch_info)
                     .map_err(|desc| self.queue_fatal_alert_hs(hs, desc))?;
             }
+
             let mut hrr_pick: Option<NamedGroup> = None;
             for &pref in hs.kex_policy.groups() {
                 if cli_groups.as_slice().contains(&pref) {
@@ -4775,15 +5200,18 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     break;
                 }
             }
+
             let Some(sel_group) = hrr_pick else {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::HandshakeFailure));
             };
+
             self.set_flag(FLAG_GOT_HRR, true);
             self.suite = Some(suite);
             self.group = Some(sel_group);
             if let Some(dst) = hs.legacy_session_id.get_mut(..sid.len()) {
                 dst.copy_from_slice(sid);
             }
+
             hs.legacy_session_id_len = sid.len();
 
             hs.transcript.select_suite(suite);
@@ -4808,6 +5236,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             let mut ir = WireReader::new(ids_raw);
             let mut br = WireReader::new(binders_raw);
             let mut idx = 0u16;
+
             while let (Some(id_b), Some(_age), Some(binder_b)) =
                 (ir.read_vec_u16(), ir.read_bytes(4), br.read_vec_u8())
             {
@@ -4820,15 +5249,18 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     tr.select_suite(suite);
                     tr.update(truncated_ch);
                     let th = tr.current_hash(suite);
+
                     // RFC 8446 §4.2.11: matched ticket with invalid binder MUST abort handshake!
                     if !verify_finished_data_with::<C>(suite, &binder_key, th.as_bytes(), binder_b)
                     {
                         drop(stek_ring);
                         return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecryptError));
                     }
+
                     accepted_psk = Some((idx, opened.psk, opened.peer_authenticated));
                     break;
                 }
+
                 idx = idx.saturating_add(1);
             }
         }
@@ -4837,6 +5269,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if !has_sig_algs {
                 return Err(self.queue_fatal_alert_hs(hs, AlertDescription::MissingExtension));
             }
+
             let (sel_id, sel_idx) = cfg
                 .resolve_identity(&ch_info)
                 .map_err(|desc| self.queue_fatal_alert_hs(hs, desc))?;
@@ -4850,6 +5283,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some((sel_group, client_share)) = ready_share else {
             return Err(TlsError::Internal);
         };
+
         if self.has_flag(FLAG_GOT_HRR) && self.group != Some(sel_group) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::IllegalParameter));
         }
@@ -4880,6 +5314,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             sel_psk_idx,
             rng,
         )?;
+
         Self::emit_middlebox_ccs(hs)?;
 
         let hello_hash = hs.transcript.current_hash(suite);
@@ -4892,6 +5327,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 shared_buf.expose_secret().get(..shared_len).unwrap_or(&[]),
                 hello_hash.as_bytes(),
             );
+
             psk_secret.zeroize();
             pair
         } else {
@@ -4901,6 +5337,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 hello_hash.as_bytes(),
             )
         };
+
         let srv_hs_mat =
             TrafficKeyMaterial::derive_with::<C>(suite, &hs_secrets.server_handshake_traffic);
         let cli_hs_mat =
@@ -4916,6 +5353,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             if cfg.client_trust_store.is_some() {
                 self.emit_cert_request(hs)?;
             }
+
             let send_staple = cli_wants_ocsp_staple && active_id.ocsp_staple_der.is_some();
             let mut chosen_comp: Option<(CertificateCompressionAlgorithm, PrecompressedCert<'_>)> =
                 None;
@@ -4927,6 +5365,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     break;
                 }
             }
+
             if let Some((alg, precomp)) = chosen_comp {
                 self.emit_compressed_certificate_msg(hs, alg, precomp)?;
             } else {
@@ -4935,6 +5374,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 } else {
                     None
                 };
+
                 self.emit_certificate_msg(
                     hs,
                     &[],
@@ -4942,6 +5382,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     staple_opt,
                 )?;
             }
+
             self.emit_cert_verify_msg(hs, true, active_id.signing_key, rng)?;
         }
 
@@ -4949,6 +5390,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some(srv_hs) = hs.server_hs_secret.as_ref() else {
             return Err(TlsError::Internal);
         };
+
         let fin_mac =
             compute_finished_verify_data_with::<C>(suite, srv_hs, th_before_fin.as_bytes());
         #[allow(clippy::cast_possible_truncation)]
@@ -4967,6 +5409,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let srv_app_mat =
             TrafficKeyMaterial::derive_with::<C>(suite, &app_secrets.server_app_traffic);
         self.write_cipher = Some(RecordCipherWith::<C>::new(&srv_app_mat));
+
         self.install_app_secrets(
             &app_secrets.client_app_traffic,
             &app_secrets.server_app_traffic,
@@ -4977,6 +5420,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         } else {
             Phase::ServerWaitClientFinished
         };
+
         Ok(())
     }
 
@@ -5041,9 +5485,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             patch_u24_len(&mut buf, hs_len_pos)?;
             Ok(())
         })();
+
         if res.is_err() {
             return Err(TlsError::BufferFull);
         }
+
         let sh_bytes = buf.as_bytes();
         hs.transcript.update(sh_bytes);
         hs.write_plaintext_record(ContentType::Handshake, sh_bytes)
@@ -5059,12 +5505,14 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             .alpn_buf
             .get(..usize::from(self.alpn_len))
             .unwrap_or(&[]);
+
         let res = (|| -> Result<(), CapError> {
             put_u8(&mut buf, HandshakeType::EncryptedExtensions as u8)?;
             let hs_len_pos = buf.len();
             put_u24(&mut buf, 0)?;
             let exts_pos = buf.len();
             put_u16(&mut buf, 0)?;
+
             if !alpn_b.is_empty() {
                 put_u16(&mut buf, ext::ALPN)?;
                 #[allow(clippy::cast_possible_truncation)]
@@ -5075,13 +5523,16 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 put_u8(&mut buf, alpn_b.len() as u8)?;
                 put_slice(&mut buf, alpn_b)?;
             }
+
             patch_u16_len(&mut buf, exts_pos)?;
             patch_u24_len(&mut buf, hs_len_pos)?;
             Ok(())
         })();
+
         if res.is_err() {
             return Err(TlsError::BufferFull);
         }
+
         let msg = buf.as_bytes();
         hs.transcript.update(msg);
         self.seal_into_hs_tx(hs, ContentType::Handshake, msg)
@@ -5097,12 +5548,14 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let Some(trust) = cfg.client_trust_store else {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::UnexpectedMessage));
         };
+
         let mut chain: InlineVec<&[u8], MAX_CHAIN_DEPTH> = InlineVec::new();
         let _ = parse_certificate_msg(body, hs.cert_req_context.as_slice(), false, &mut chain)
             .map_err(|desc| self.queue_fatal_alert_hs(hs, desc))?;
         if chain.is_empty() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::CertificateRequired));
         }
+
         match verify_cert_chain_full_with::<C>(
             chain.as_slice(),
             trust,
@@ -5161,6 +5614,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     put_u16(&mut buf, (1 + comp_algs.len() * 2) as u16)?;
                     put_u8(&mut buf, (comp_algs.len() * 2) as u8)?;
                 }
+
                 for &alg in comp_algs {
                     put_u16(&mut buf, alg.to_u16())?;
                 }
@@ -5170,9 +5624,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             patch_u24_len(&mut buf, hs_len_pos)?;
             Ok(())
         })();
+
         if res.is_err() {
             return Err(TlsError::BufferFull);
         }
+
         let msg = buf.as_bytes();
         hs.transcript.update(msg);
         self.seal_into_hs_tx(hs, ContentType::Handshake, msg)
@@ -5196,9 +5652,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             patch_u24_len(&mut buf, hs_len_pos)?;
             Ok(())
         })();
+
         if res.is_err() {
             return Err(TlsError::BufferFull);
         }
+
         let msg = buf.as_bytes();
         hs.transcript.update(msg);
         self.seal_into_hs_tx(hs, ContentType::Handshake, msg)
@@ -5224,9 +5682,11 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             patch_u24_len(&mut buf, hs_len_pos)?;
             Ok(())
         })();
+
         if res.is_err() {
             return Err(TlsError::BufferFull);
         }
+
         let msg = buf.as_bytes();
         hs.transcript.update(msg);
         self.seal_into_hs_tx(hs, ContentType::Handshake, msg)
@@ -5257,19 +5717,23 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             put_u8(&mut buf, HandshakeType::CertificateVerify as u8)?;
             let hs_len_pos = buf.len();
             put_u24(&mut buf, 0)?;
+
             put_u16(
                 &mut buf,
                 signature_scheme_from_provider(signing_key.scheme()).to_u16(),
             )?;
+
             #[allow(clippy::cast_possible_truncation)]
             put_u16(&mut buf, sig_bytes.len() as u16)?;
             put_slice(&mut buf, sig_bytes)?;
             patch_u24_len(&mut buf, hs_len_pos)?;
             Ok(())
         })();
+
         if res.is_err() {
             return Err(TlsError::BufferFull);
         }
+
         let msg = buf.as_bytes();
         hs.transcript.update(msg);
         self.seal_into_hs_tx(hs, ContentType::Handshake, msg)
@@ -5288,13 +5752,16 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         if body.len() != suite.hash_len() {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecodeError));
         }
+
         let th = hs.transcript.current_hash(suite);
         let Some(cli_hs) = hs.client_hs_secret.as_ref() else {
             return Err(TlsError::Internal);
         };
+
         if !verify_finished_data_with::<C>(suite, cli_hs, th.as_bytes(), body) {
             return Err(self.queue_fatal_alert_hs(hs, AlertDescription::DecryptError));
         }
+
         hs.transcript.update(full_msg);
 
         let cli_app = HashSecret::from_slice(
@@ -5303,6 +5770,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                 .get(..suite.hash_len())
                 .unwrap_or(&[]),
         );
+
         let cli_app_mat = TrafficKeyMaterial::derive_with::<C>(suite, &cli_app);
         self.read_cipher = Some(RecordCipherWith::<C>::new(&cli_app_mat));
         hs.client_hs_secret = None;
@@ -5322,6 +5790,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             let peer_auth = self.has_flag(FLAG_PEER_AUTHENTICATED);
             let mut stek_ring = ring_cell.borrow_mut();
             let mut wire_ticket = [0u8; STATELESS_TICKET_WIRE_LEN];
+
             for nonce_byte in [0u8, 1u8] {
                 let nonce = [nonce_byte];
                 let age_add = rng.next_u32();
@@ -5330,6 +5799,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                     res_master.as_bytes(),
                     &nonce,
                 );
+
                 if let Some(lifetime_secs) = stek_ring.seal_ticket(
                     suite,
                     &psk,
@@ -5358,15 +5828,18 @@ impl<C: CryptoProvider> TlsConnWith<C> {
                         patch_u24_len(&mut nst_buf, len_pos)?;
                         Ok(())
                     })();
+
                     if ok.is_ok() {
                         self.seal_into_hs_tx(hs, ContentType::Handshake, nst_buf.as_bytes())?;
                     }
                 }
             }
+
             wire_ticket.zeroize();
         } else {
             hs.key_schedule = None;
         }
+
         Ok(())
     }
 }
@@ -5388,8 +5861,10 @@ fn check_no_duplicate_extensions(exts_bytes: &[u8]) -> Result<(), AlertDescripti
                 return Err(AlertDescription::IllegalParameter);
             }
         }
+
         idx += 1;
     }
+
     Ok(())
 }
 
@@ -5404,6 +5879,7 @@ fn encode_certificate_body(
     put_slice(out, ctx_bytes)?;
     let list_pos = out.len();
     put_u24(out, 0)?;
+
     for (idx, &cert_der) in certs.iter().enumerate() {
         put_u24(out, cert_der.len())?;
         put_slice(out, cert_der)?;
@@ -5424,6 +5900,7 @@ fn encode_certificate_body(
             put_u16(out, 0)?;
         }
     }
+
     patch_u24_len(out, list_pos)?;
     Ok(())
 }
@@ -5451,6 +5928,7 @@ fn precompress_cert_body_pair<'a>(
         let mut sc = scratch.scope();
         let n = zstd_compress_in(raw_body, &mut comp_buf, CompressLevel::Default, &mut sc)
             .map_err(|_| TlsError::BufferFull)?;
+
         if n > 0 && n < raw_body.len() {
             let stored = out_arena
                 .alloc_copied(n, 0u8)
@@ -5470,6 +5948,7 @@ fn precompress_cert_body_pair<'a>(
         let mut sc = scratch.scope();
         let n = zlib_compress_in(raw_body, &mut comp_buf, CompressLevel::Default, &mut sc)
             .map_err(|_| TlsError::BufferFull)?;
+
         if n > 0 && n < raw_body.len() {
             let stored = out_arena
                 .alloc_copied(n, 0u8)
@@ -5496,6 +5975,7 @@ fn parse_compress_cert_ext(
     if !r.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
         return Err(AlertDescription::DecodeError);
     }
+
     let mut lr = WireReader::new(list);
     while let Some(code) = lr.read_u16() {
         if let Some(alg) = CertificateCompressionAlgorithm::from_u16(code)
@@ -5504,6 +5984,7 @@ fn parse_compress_cert_ext(
             let _ = out.try_push(alg);
         }
     }
+
     Ok(())
 }
 
@@ -5528,6 +6009,7 @@ fn decompress_compressed_cert_body(
     if advertised_algs.is_empty() {
         return Err(AlertDescription::UnexpectedMessage);
     }
+
     let mut r = WireReader::new(body);
     let alg_raw = r.read_u16().ok_or(AlertDescription::DecodeError)?;
     let uncomp_len = r.read_u24().ok_or(AlertDescription::DecodeError)?;
@@ -5535,15 +6017,19 @@ fn decompress_compressed_cert_body(
     if !r.is_empty() || comp_data.is_empty() {
         return Err(AlertDescription::DecodeError);
     }
+
     let Some(alg) = CertificateCompressionAlgorithm::from_u16(alg_raw) else {
         return Err(AlertDescription::IllegalParameter);
     };
+
     if !advertised_algs.contains(&alg) {
         return Err(AlertDescription::IllegalParameter);
     }
+
     if uncomp_len == 0 || uncomp_len > MAX_HANDSHAKE_MSG_LEN - 4 {
         return Err(AlertDescription::BadCertificate);
     }
+
     let written = match alg {
         CertificateCompressionAlgorithm::Zlib => zlib_decompress(comp_data, out, uncomp_len)
             .map_err(|_| AlertDescription::BadCertificate)?,
@@ -5551,9 +6037,11 @@ fn decompress_compressed_cert_body(
             zstd_decompress_cert_bounded(comp_data, out, uncomp_len)?
         }
     };
+
     if written != uncomp_len {
         return Err(AlertDescription::BadCertificate);
     }
+
     Ok(())
 }
 
@@ -5568,19 +6056,23 @@ fn parse_certificate_msg<'a>(
     if ctx != expected_ctx {
         return Err(AlertDescription::IllegalParameter);
     }
+
     let list = r.read_vec_u24().ok_or(AlertDescription::DecodeError)?;
     if !r.is_empty() {
         return Err(AlertDescription::DecodeError);
     }
+
     let mut lr = WireReader::new(list);
     let mut leaf_ocsp: Option<&'a [u8]> = None;
     let mut cert_idx = 0usize;
+
     while !lr.is_empty() {
         let cert_der = lr.read_vec_u24().ok_or(AlertDescription::DecodeError)?;
         let cert_exts = lr.read_vec_u16().ok_or(AlertDescription::DecodeError)?;
         if cert_der.is_empty() {
             return Err(AlertDescription::DecodeError);
         }
+
         check_no_duplicate_extensions(cert_exts)?;
         let mut er = WireReader::new(cert_exts);
         while !er.is_empty() {
@@ -5590,15 +6082,18 @@ fn parse_certificate_msg<'a>(
                 if !allow_status_request {
                     return Err(AlertDescription::UnsupportedExtension);
                 }
+
                 let mut sr = WireReader::new(ed);
                 let st_type = sr.read_u8().ok_or(AlertDescription::DecodeError)?;
                 if st_type != 1 {
                     return Err(AlertDescription::IllegalParameter);
                 }
+
                 let ocsp_der = sr.read_vec_u24().ok_or(AlertDescription::DecodeError)?;
                 if !sr.is_empty() || ocsp_der.is_empty() {
                     return Err(AlertDescription::DecodeError);
                 }
+
                 if cert_idx == 0 {
                     leaf_ocsp = Some(ocsp_der);
                 }
@@ -5606,11 +6101,13 @@ fn parse_certificate_msg<'a>(
                 return Err(AlertDescription::UnsupportedExtension);
             }
         }
+
         let _ = out
             .try_push(cert_der)
             .map_err(|_| AlertDescription::BadCertificate)?;
         cert_idx += 1;
     }
+
     Ok(leaf_ocsp)
 }
 

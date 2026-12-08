@@ -41,15 +41,18 @@ fn parse_u16(s: &str) -> Option<u16> {
     if s.is_empty() {
         return None;
     }
+
     for &b in s.as_bytes() {
         if !b.is_ascii_digit() {
             return None;
         }
+
         val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
         if val > u32::from(u16::MAX) {
             return None;
         }
     }
+
     Some(val as u16)
 }
 
@@ -72,10 +75,12 @@ fn build_zone() -> StaticDnsZone<32> {
     zone.add_aaaa(api, 120, Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x42))
         .unwrap();
     zone.add_cname(alias, 120, api).unwrap();
+
     for last in 1u8..=6u8 {
         zone.add_a(big, 120, Ipv4Addr::new(198, 51, 100, last))
             .unwrap();
     }
+
     zone
 }
 
@@ -86,11 +91,13 @@ fn run_serve(args: ProcessArgs, req_port: u16) -> i32 {
         let Ok((udp, actual)) = bind_udp_socket(bind_addr, false) else {
             continue;
         };
+
         if let Ok((tcp, _)) = bind_tcp_listener(actual, 64, false) {
             bound_pair = Some((udp, tcp, actual));
             break;
         }
     }
+
     let Some((udp, tcp, listen_addr)) = bound_pair else {
         die("failed to bind matching UDP+TCP port");
     };
@@ -122,6 +129,7 @@ fn run_serve(args: ProcessArgs, req_port: u16) -> i32 {
             let _ = zone.serve_udp_once(ctx, udp_ref, pool, None).await;
         }
     });
+
     let _ = ctx.spawn(async move {
         loop {
             if let Ok(accepted) = ctx.accept(tcp_ref, None).await {
@@ -130,6 +138,7 @@ fn run_serve(args: ProcessArgs, req_port: u16) -> i32 {
             }
         }
     });
+
     let _ = reactor.run_until_done();
     0
 }
@@ -173,17 +182,20 @@ fn run_query(args: ProcessArgs, host: &str, ns: SocketAddr, aaaa: bool, force_tc
     } else {
         DnsRecordType::A
     };
+
     let _ = ctx.spawn(async move {
         let factory = OsSocketFactory;
         let io = DnsIo::new(ctx, udp_ref, &factory, pool);
         let mut first_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
         let mut second_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+
         for round in 0..2u8 {
             let dst = if round == 0 {
                 &mut first_ips
             } else {
                 &mut second_ips
             };
+
             if resolver
                 .resolve_typed(&io, &mut rng, host_ref, qtype, dst)
                 .await
@@ -192,31 +204,38 @@ fn run_query(args: ProcessArgs, host: &str, ns: SocketAddr, aaaa: bool, force_tc
                 return;
             }
         }
+
         if first_ips.as_slice() == second_ips.as_slice() {
             let stats = resolver.stats();
             let mut out_raw = [MaybeUninit::<u8>::uninit(); 512];
             let mut out = ByteBuf::from_uninit_slice(&mut out_raw);
             let _ = write!(out, "OK ips=");
+
             for (idx, ip) in first_ips.as_slice().iter().enumerate() {
                 if idx > 0 {
                     let _ = write!(out, ",");
                 }
+
                 let _ = write!(out, "{ip}");
             }
+
             let _ = writeln!(
                 out,
                 " udp={} tcp_fallbacks={} cache_hits={}",
                 stats.udp_queries, stats.tcp_fallbacks, stats.cache_hits
             );
+
             let _ = write_stdout_all(out.as_bytes());
             ok_flag.set(true);
         }
     });
+
     let _ = reactor.run_until_done();
 
     if !ok_flag.get() {
         die("dns resolution failed");
     }
+
     0
 }
 
@@ -225,6 +244,7 @@ fn main(args: ProcessArgs) -> i32 {
     for a in args.args() {
         let _ = cli_args.try_push(a);
     }
+
     let slice = cli_args.as_slice();
     let mut serve = false;
     let mut port = 0u16;
@@ -266,14 +286,17 @@ fn main(args: ProcessArgs) -> i32 {
             "--tcp" => force_tcp = true,
             _ => die("unknown argument"),
         }
+
         i += 1;
     }
 
     if serve {
         return run_serve(args, port);
     }
+
     if let (Some(host), Some(ns)) = (query_host, ns_addr) {
         return run_query(args, host, ns, aaaa, force_tcp);
     }
+
     die("usage: dns_interop (--serve [--port N] | --query HOST --ns IP:PORT [--aaaa] [--tcp])")
 }

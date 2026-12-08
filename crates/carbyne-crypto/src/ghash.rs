@@ -221,6 +221,7 @@ unsafe fn __carbyne_isa_avx512_vpclmul_ghash_blocks(
         0x0001_0203_0405_0607_u64 as i64,
         0x0809_0a0b_0c0d_0e0f_u64 as i64,
     );
+
     let poly128 = _mm_set_epi64x(0xC200_0000_0000_0000_u64 as i64, 0);
     let poly512 = _mm512_set_epi64(
         0xC200_0000_0000_0000_u64 as i64,
@@ -232,6 +233,7 @@ unsafe fn __carbyne_isa_avx512_vpclmul_ghash_blocks(
         0xC200_0000_0000_0000_u64 as i64,
         0,
     );
+
     let low64_mask = _mm512_set_epi64(0, -1, 0, -1, 0, -1, 0, -1);
     let h8_lo = hp_ref[7][0] as i64;
     let h8_hi = hp_ref[7][1] as i64;
@@ -258,16 +260,19 @@ unsafe fn __carbyne_isa_avx512_vpclmul_ghash_blocks(
             unsafe { _mm512_loadu_si512(hex[4].as_ptr().cast::<__m512i>()) },
             bswap512,
         );
+
         // SAFETY: `hex[8..12]` is 64 contiguous bytes inside `hex`.
         let x2 = _mm512_shuffle_epi8(
             unsafe { _mm512_loadu_si512(hex[8].as_ptr().cast::<__m512i>()) },
             bswap512,
         );
+
         // SAFETY: `hex[12..16]` is 64 contiguous bytes inside `hex`.
         let x3 = _mm512_shuffle_epi8(
             unsafe { _mm512_loadu_si512(hex[12].as_ptr().cast::<__m512i>()) },
             bswap512,
         );
+
         // SAFETY: `hex[0..4]` is 64 contiguous bytes inside `hex`.
         let x0_raw = _mm512_shuffle_epi8(
             unsafe { _mm512_loadu_si512(hex[0].as_ptr().cast::<__m512i>()) },
@@ -304,6 +309,7 @@ unsafe fn __carbyne_isa_avx512_vpclmul_ghash_blocks(
         let x0 = _mm512_xor_si512(x0_raw, _mm512_zextsi128_si512(y));
         lo512 = _mm512_xor_si512(lo512, _mm512_clmulepi64_epi128::<0x00>(x0, p_16_13));
         hi512 = _mm512_xor_si512(hi512, _mm512_clmulepi64_epi128::<0x11>(x0, p_16_13));
+
         mid512 = _mm512_xor_si512(
             mid512,
             _mm512_clmulepi64_epi128::<0x00>(
@@ -369,6 +375,7 @@ unsafe fn __carbyne_isa_vpclmul_ghash_blocks(
         0x0001_0203_0405_0607_u64 as i64,
         0x0809_0a0b_0c0d_0e0f_u64 as i64,
     );
+
     let poly128 = _mm_set_epi64x(0xC200_0000_0000_0000_u64 as i64, 0);
 
     // Pair powers `(H^8, H^7)`, `(H^6, H^5)`, `(H^4, H^3)`, `(H^2, H^1)` into 4 YMM registers.
@@ -378,42 +385,49 @@ unsafe fn __carbyne_isa_vpclmul_ghash_blocks(
         hp_ref[7][1] as i64,
         hp_ref[7][0] as i64,
     );
+
     let p_65 = _mm256_set_epi64x(
         hp_ref[4][1] as i64,
         hp_ref[4][0] as i64,
         hp_ref[5][1] as i64,
         hp_ref[5][0] as i64,
     );
+
     let p_43 = _mm256_set_epi64x(
         hp_ref[2][1] as i64,
         hp_ref[2][0] as i64,
         hp_ref[3][1] as i64,
         hp_ref[3][0] as i64,
     );
+
     let p_21 = _mm256_set_epi64x(
         hp_ref[0][1] as i64,
         hp_ref[0][0] as i64,
         hp_ref[1][1] as i64,
         hp_ref[1][0] as i64,
     );
+
     let m_87 = _mm256_set_epi64x(
         0,
         (hp_ref[6][0] ^ hp_ref[6][1]) as i64,
         0,
         (hp_ref[7][0] ^ hp_ref[7][1]) as i64,
     );
+
     let m_65 = _mm256_set_epi64x(
         0,
         (hp_ref[4][0] ^ hp_ref[4][1]) as i64,
         0,
         (hp_ref[5][0] ^ hp_ref[5][1]) as i64,
     );
+
     let m_43 = _mm256_set_epi64x(
         0,
         (hp_ref[2][0] ^ hp_ref[2][1]) as i64,
         0,
         (hp_ref[3][0] ^ hp_ref[3][1]) as i64,
     );
+
     let m_21 = _mm256_set_epi64x(
         0,
         (hp_ref[0][0] ^ hp_ref[0][1]) as i64,
@@ -430,16 +444,19 @@ unsafe fn __carbyne_isa_vpclmul_ghash_blocks(
             unsafe { _mm256_loadu_si256(oct[0].as_ptr().cast::<__m256i>()) },
             bswap256,
         );
+
         // SAFETY: `oct[2..4]` is 32 contiguous bytes inside `oct`.
         let x23 = _mm256_shuffle_epi8(
             unsafe { _mm256_loadu_si256(oct[2].as_ptr().cast::<__m256i>()) },
             bswap256,
         );
+
         // SAFETY: `oct[4..6]` is 32 contiguous bytes inside `oct`.
         let x45 = _mm256_shuffle_epi8(
             unsafe { _mm256_loadu_si256(oct[4].as_ptr().cast::<__m256i>()) },
             bswap256,
         );
+
         // SAFETY: `oct[6..8]` is 32 contiguous bytes inside `oct`.
         let x67 = _mm256_shuffle_epi8(
             unsafe { _mm256_loadu_si256(oct[6].as_ptr().cast::<__m256i>()) },
@@ -466,10 +483,12 @@ unsafe fn __carbyne_isa_vpclmul_ghash_blocks(
             _mm256_castsi256_si128(lo256),
             _mm256_extracti128_si256::<1>(lo256),
         );
+
         let hi = _mm_xor_si128(
             _mm256_castsi256_si128(hi256),
             _mm256_extracti128_si256::<1>(hi256),
         );
+
         let mid_raw = _mm_xor_si128(
             _mm256_castsi256_si128(mid256),
             _mm256_extracti128_si256::<1>(mid256),
@@ -562,6 +581,7 @@ unsafe fn __carbyne_isa_pclmul_ghash_blocks(
         0x0001_0203_0405_0607_u64 as i64,
         0x0809_0a0b_0c0d_0e0f_u64 as i64,
     );
+
     let poly = _mm_set_epi64x(0xC200_0000_0000_0000_u64 as i64, 0);
     let mut y = _mm_set_epi64x(acc.0 as i64, acc.1 as i64);
 
@@ -574,6 +594,7 @@ unsafe fn __carbyne_isa_pclmul_ghash_blocks(
             hp[i] = unsafe { _mm_loadu_si128(hp_ref[i].as_ptr().cast::<__m128i>()) };
             hpx[i] = _mm_set_epi64x(0, (hp_ref[i][0] ^ hp_ref[i][1]) as i64);
         }
+
         for oct in octs {
             // SAFETY: `oct[0]` is 16 bytes.
             let b0 = _mm_xor_si128(
@@ -583,6 +604,7 @@ unsafe fn __carbyne_isa_pclmul_ghash_blocks(
                     bswap,
                 ),
             );
+
             let mut lo = _mm_clmulepi64_si128::<0x00>(b0, hp[7]);
             let mut hi = _mm_clmulepi64_si128::<0x11>(b0, hp[7]);
             let b0_xor = _mm_xor_si128(b0, _mm_srli_si128::<8>(b0));
@@ -594,8 +616,10 @@ unsafe fn __carbyne_isa_pclmul_ghash_blocks(
                     unsafe { _mm_loadu_si128(oct[k].as_ptr().cast::<__m128i>()) },
                     bswap,
                 );
+
                 karatsuba_acc(bk, hp[7 - k], hpx[7 - k], &mut lo, &mut mid, &mut hi);
             }
+
             y = reduce_reflected(lo, mid, hi, poly);
         }
     }
@@ -613,6 +637,7 @@ unsafe fn __carbyne_isa_pclmul_ghash_blocks(
                     bswap,
                 ),
             );
+
             let lo = _mm_clmulepi64_si128::<0x00>(b, h1);
             let hi = _mm_clmulepi64_si128::<0x11>(b, h1);
             let b_xor = _mm_xor_si128(b, _mm_srli_si128::<8>(b));
@@ -691,6 +716,7 @@ unsafe fn __carbyne_isa_arm_pmull_ghash_blocks(
             hi ^= vmull_p64(pk.0, hk[1]);
             mid ^= vmull_p64(pk.1 ^ pk.0, hp_xor[7 - k]);
         }
+
         y = reduce_pmull(lo, mid, hi);
     }
 
@@ -737,10 +763,12 @@ impl GhashTable {
         for (dst, &p) in hp_ref.iter_mut().zip(pairs.iter()) {
             *dst = reflect_shift1_pair(p);
         }
+
         for p in &mut pairs {
             p.0.zeroize();
             p.1.zeroize();
         }
+
         Self { hp_ref }
     }
 
@@ -760,6 +788,7 @@ impl GhashTable {
         if blocks.is_empty() {
             return;
         }
+
         #[cfg(all(not(miri), target_arch = "x86_64"))]
         if blocks.len() >= 16 && features.contains(AVX512_VPCLMUL) {
             // SAFETY: `features` is intersected with `CpuFeatures::cached()`.
@@ -767,6 +796,7 @@ impl GhashTable {
             unsafe {
                 __carbyne_isa_avx512_vpclmul_ghash_blocks(&self.hp_ref, acc, blocks);
             }
+
             return;
         }
 
@@ -779,6 +809,7 @@ impl GhashTable {
             unsafe {
                 __carbyne_isa_vpclmul_ghash_blocks(&self.hp_ref, acc, blocks);
             }
+
             return;
         }
 
@@ -789,6 +820,7 @@ impl GhashTable {
             unsafe {
                 __carbyne_isa_pclmul_ghash_blocks(&self.hp_ref, acc, blocks);
             }
+
             return;
         }
 
@@ -799,6 +831,7 @@ impl GhashTable {
             unsafe {
                 __carbyne_isa_arm_pmull_ghash_blocks(&self.hp_ref, acc, blocks);
             }
+
             return;
         }
 
@@ -808,6 +841,7 @@ impl GhashTable {
             let b = bytes_to_pair(block);
             *acc = gf128_mul_portable((acc.0 ^ b.0, acc.1 ^ b.1), h);
         }
+
         h.0.zeroize();
         h.1.zeroize();
     }
@@ -823,11 +857,13 @@ impl GhashTable {
         if !blocks.is_empty() {
             self.absorb_blocks_into(features, acc, blocks);
         }
+
         if !rem.is_empty() {
             let mut last = [0u8; 16];
             if let Some(dst) = last.get_mut(..rem.len()) {
                 dst.copy_from_slice(rem);
             }
+
             self.absorb_blocks_into(features, acc, core::slice::from_ref(&last));
             last.zeroize();
         }

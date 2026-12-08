@@ -84,6 +84,7 @@ impl<'a> Gate<'a> {
             waiters,
             fallback_waiter: None,
         }))?;
+
         Ok(Self {
             id,
             inner,
@@ -116,6 +117,7 @@ impl<'a> Gate<'a> {
         if b.closing {
             return Err(GateClosedError);
         }
+
         b.holders = b.holders.wrapping_add(1);
         Ok(GateGuard {
             gate: self,
@@ -145,6 +147,7 @@ impl<'a> Gate<'a> {
                 ext.wake();
             }
         }
+
         loop {
             let next_w = {
                 let mut b = self.inner.borrow_mut();
@@ -152,8 +155,10 @@ impl<'a> Gate<'a> {
                 let Some(k) = next_k else {
                     break;
                 };
+
                 b.waiters.remove(k)
             };
+
             if let Some(mut w) = next_w {
                 if let Some(tk) = w.waiter_task.take() {
                     let _ = w.ctx.wake_task_key(tk);
@@ -180,12 +185,14 @@ impl Drop for GateGuard<'_> {
         if !self.active {
             return;
         }
+
         self.active = false;
         let should_notify = {
             let mut b = self.gate.inner.borrow_mut();
             b.holders = b.holders.wrapping_sub(1);
             b.closing && b.holders == 0
         };
+
         if should_notify {
             self.gate.notify_all_closed();
         }
@@ -211,6 +218,7 @@ impl Future for GateCloseFuture<'_> {
             if let Some(wk) = self.waiter_key.take() {
                 let _ = b.waiters.remove(wk);
             }
+
             return Poll::Ready(());
         }
 
@@ -239,6 +247,7 @@ impl Future for GateCloseFuture<'_> {
                 ext_waker: Some(cx.waker().clone()),
             });
         }
+
         drop(b);
         self.ctx
             .set_current_wait_reason(WaitReason::gate(self.gate.id));

@@ -33,6 +33,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
+
     h
 }
 
@@ -90,6 +91,7 @@ where
     let mutant_res = SwarmRunner::run_campaign(kill_cfg, |arena, s, prof, filt| {
         runner(true, arena, s, prof, filt)
     });
+
     check(
         matches!(mutant_res, Err(SwarmFailure::SafetyViolation { .. })),
         err_base,
@@ -104,6 +106,7 @@ where
     let ctrl_res = SwarmRunner::run_campaign(ctrl_cfg, |arena, s, prof, filt| {
         runner(false, arena, s, prof, filt)
     });
+
     check(ctrl_res.is_ok(), err_base + 1);
 }
 
@@ -136,6 +139,7 @@ fn gauntlet_m1_unsynced_parent_dir() {
                     let Some(mut buf) = pool.acquire_one() else {
                         return;
                     };
+
                     let (f_res, b1) = ctx
                         .open_file_at(&root, b"wal_001.tmp", create_trunc_how(), None, buf, None)
                         .await;
@@ -145,6 +149,7 @@ fn gauntlet_m1_unsynced_parent_dir() {
                         let _ = buf.put_slice(b"COMMITTED_TX_99");
                         let (w_res, b2) = ctx.write_all_at(&f, 0, buf, None).await;
                         buf = b2;
+
                         if w_res.is_ok() && ctx.fsync(&f, false, None).await.is_ok() {
                             let _ = ctx.close_raw(f.into_raw(), None).await;
                             let (ren_res, b3) = ctx
@@ -159,14 +164,17 @@ fn gauntlet_m1_unsynced_parent_dir() {
                                 )
                                 .await;
                             buf = b3;
+
                             if ren_res.is_ok() {
                                 if !is_mutant {
                                     let _ = ctx.fsync_dir(&root, None).await;
                                 }
+
                                 comm_ref.set(true);
                             }
                         }
                     }
+
                     drop(buf);
                     let _ = ctx.close_raw(root.into_raw(), None).await;
                 });
@@ -187,11 +195,13 @@ fn gauntlet_m1_unsynced_parent_dir() {
             let root2 = sim
                 .open_node_root_dir(0)
                 .map_err(|_| SwarmFailure::SafetyViolation { seed, code: 3 })?;
+
             if let Some((ctx, pool)) = sim.shard_handles(0, ShardId::new(0)) {
                 let _ = sim.spawn_on(0, ShardId::new(0), async move {
                     let Some(buf) = pool.acquire_one() else {
                         return;
                     };
+
                     let (f_res, b2) = ctx
                         .open_file_at(
                             &root2,
@@ -206,6 +216,7 @@ fn gauntlet_m1_unsynced_parent_dir() {
                         let mut full = [0u8; 15];
                         let mut got = 0usize;
                         let mut cur_b = b2;
+
                         while got < 15 {
                             let (r_res, next_b) = ctx.read_at(&f, got as u64, cur_b, None).await;
                             cur_b = next_b;
@@ -219,21 +230,26 @@ fn gauntlet_m1_unsynced_parent_dir() {
                                 }
                             }
                         }
+
                         if got == 15 && &full == b"COMMITTED_TX_99" {
                             rec_ref.set(true);
                         }
+
                         drop(cur_b);
                         let _ = ctx.close_raw(f.into_raw(), None).await;
                     } else {
                         drop(b2);
                     }
+
                     let _ = ctx.close_raw(root2.into_raw(), None).await;
                 });
             }
+
             let _ = sim.run_until(carbyne_time::Instant::from_nanos(40_000_000), 10_000);
             if !recovered_ok.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 101 });
             }
+
             sim.note_committed_ops(1);
             Ok(SingleSeedRun {
                 digest: sim.digest(),
@@ -272,6 +288,7 @@ fn gauntlet_m2_torn_sector_checksum_blindness() {
                     let Some(mut buf) = pool.acquire_one() else {
                         return;
                     };
+
                     let (f_res, b1) = ctx
                         .open_file_at(&root, b"wal.bin", create_trunc_how(), None, buf, None)
                         .await;
@@ -293,14 +310,17 @@ fn gauntlet_m2_torn_sector_checksum_blindness() {
                             let csum = fnv1a(&s[16..4096]);
                             s[8..16].copy_from_slice(&csum.to_le_bytes());
                         }
+
                         let (_, b3) = ctx.write_all_at(&f, 0, buf, None).await;
                         buf = b3;
                         let _ = ctx.close_raw(f.into_raw(), None).await;
                     }
+
                     drop(buf);
                     let _ = ctx.close_raw(root.into_raw(), None).await;
                 });
             }
+
             let _ = sim.run_until(carbyne_time::Instant::from_nanos(20_000_000), 10_000);
             sim.crash_node(0);
             sim.reboot_node(0).map_err(SwarmFailure::Alloc)?;
@@ -312,11 +332,13 @@ fn gauntlet_m2_torn_sector_checksum_blindness() {
             let root2 = sim
                 .open_node_root_dir(0)
                 .map_err(|_| SwarmFailure::SafetyViolation { seed, code: 2 })?;
+
             if let Some((ctx, pool)) = sim.shard_handles(0, ShardId::new(0)) {
                 let _ = sim.spawn_on(0, ShardId::new(0), async move {
                     let Some(buf) = pool.acquire_one() else {
                         return;
                     };
+
                     let (f_res, b1) = ctx
                         .open_file_at(&root2, b"wal.bin", OpenHow::read_only(), None, buf, None)
                         .await;
@@ -330,12 +352,14 @@ fn gauntlet_m2_torn_sector_checksum_blindness() {
                                     .and_then(|x| x.try_into().ok())
                                     .unwrap_or([0; 8]),
                             );
+
                             let actual_csum = fnv1a(s.get(16..4096).unwrap_or(&[]));
                             let accepted = if is_mutant {
                                 has_magic
                             } else {
                                 has_magic && stored_csum == actual_csum
                             };
+
                             if accepted
                                 && s.get(16..4096)
                                     .is_some_and(|p| p.iter().any(|&b| b != 0xA5))
@@ -343,18 +367,22 @@ fn gauntlet_m2_torn_sector_checksum_blindness() {
                                 corr_ref.set(true);
                             }
                         }
+
                         drop(b2);
                         let _ = ctx.close_raw(f.into_raw(), None).await;
                     } else {
                         drop(b1);
                     }
+
                     let _ = ctx.close_raw(root2.into_raw(), None).await;
                 });
             }
+
             let _ = sim.run_until(carbyne_time::Instant::from_nanos(40_000_000), 10_000);
             if corrupted_accepted.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 102 });
             }
+
             sim.note_committed_ops(1);
             Ok(SingleSeedRun {
                 digest: sim.digest(),
@@ -394,6 +422,7 @@ fn gauntlet_m3_misdirected_or_phantom_write() {
                     let Some(mut buf) = pool.acquire_one() else {
                         return;
                     };
+
                     let (f_res, b1) = ctx
                         .open_file_at(&root, b"data.db", create_trunc_how(), None, buf, None)
                         .await;
@@ -416,6 +445,7 @@ fn gauntlet_m3_misdirected_or_phantom_write() {
                             let (_, b_next) = ctx.write_all_at(&f, off, buf, None).await;
                             buf = b_next;
                         }
+
                         let _ = ctx.fsync(&f, false, None).await;
 
                         fill_page(&mut buf, 0, 2, 0xEE);
@@ -431,28 +461,34 @@ fn gauntlet_m3_misdirected_or_phantom_write() {
                                     .and_then(|x| x.try_into().ok())
                                     .unwrap_or([0; 8]),
                             );
+
                             let lba = u64::from_le_bytes(
                                 s.get(8..16)
                                     .and_then(|x| x.try_into().ok())
                                     .unwrap_or([0; 8]),
                             );
+
                             let epoch = u64::from_le_bytes(
                                 s.get(16..24)
                                     .and_then(|x| x.try_into().ok())
                                     .unwrap_or([0; 8]),
                             );
+
                             let csum_ok = stored_csum == fnv1a(s.get(8..4096).unwrap_or(&[]));
                             let accepted = if is_mutant {
                                 csum_ok
                             } else {
                                 csum_ok && lba == 0 && epoch == 2
                             };
+
                             if accepted && s.get(24) != Some(&0xEE) {
                                 bad_ref.set(true);
                             }
                         }
+
                         let _ = ctx.close_raw(f.into_raw(), None).await;
                     }
+
                     drop(buf);
                     let _ = ctx.close_raw(root.into_raw(), None).await;
                 });
@@ -462,6 +498,7 @@ fn gauntlet_m3_misdirected_or_phantom_write() {
             if bad_read.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 103 });
             }
+
             sim.note_committed_ops(1);
             Ok(SingleSeedRun {
                 digest: sim.digest(),
@@ -527,6 +564,7 @@ fn gauntlet_m4_tcp_message_boundary_assumption() {
                                     }
                                 }
                             }
+
                             if got == 256
                                 && stream[0..128] == [0xAA; 128]
                                 && stream[128..256] == [0xBB; 128]
@@ -534,9 +572,11 @@ fn gauntlet_m4_tcp_message_boundary_assumption() {
                                 ok_ref.set(true);
                             }
                         }
+
                         drop(buf);
                         let _ = ctx0.close_raw(conn.into_raw(), None).await;
                     }
+
                     let _ = ctx0.close_raw(listener.into_raw(), None).await;
                 });
             }
@@ -558,6 +598,7 @@ fn gauntlet_m4_tcp_message_boundary_assumption() {
                         let (_, b2) = ctx1.send_all(&cli, buf, None).await;
                         drop(b2);
                     }
+
                     let _ = ctx1.close_raw(cli.into_raw(), None).await;
                 });
             }
@@ -566,6 +607,7 @@ fn gauntlet_m4_tcp_message_boundary_assumption() {
             if !frames_ok.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 104 });
             }
+
             sim.note_committed_ops(1);
             Ok(SingleSeedRun {
                 digest: sim.digest(),
@@ -612,10 +654,12 @@ fn gauntlet_m5_unchecked_short_write() {
                                 Ok(n) => total += n,
                             }
                         }
+
                         rx_ref.set(total);
                         drop(buf);
                         let _ = ctx0.close_raw(conn.into_raw(), None).await;
                     }
+
                     let _ = ctx0.close_raw(listener.into_raw(), None).await;
                 });
             }
@@ -639,6 +683,7 @@ fn gauntlet_m5_unchecked_short_write() {
                             drop(b2);
                         }
                     }
+
                     let _ = ctx1.close_raw(cli.into_raw(), None).await;
                 });
             }
@@ -647,6 +692,7 @@ fn gauntlet_m5_unchecked_short_write() {
             if received_bytes.get() != 256 {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 105 });
             }
+
             sim.note_committed_ops(1);
             Ok(SingleSeedRun {
                 digest: sim.digest(),
@@ -681,6 +727,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                     6,
                 )
             });
+
             if do_asym {
                 sim.set_node_clock_skew_ppm(0, -150_000);
                 sim.set_node_clock_skew_ppm(1, 150_000);
@@ -722,6 +769,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                     let Some(mut buf) = pool2.acquire_one() else {
                         return;
                     };
+
                     let dl = Deadline::after(ctx2.now(), Duration::from_millis_saturating(80));
                     loop {
                         let (res, b2) = ctx2.recv_from(&wit_srv, buf, dl).await;
@@ -729,6 +777,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                         let Ok(n) = res else {
                             break;
                         };
+
                         if n >= 12 {
                             let s = buf.as_slice();
                             let op = s[0];
@@ -738,6 +787,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                             if op == 1 && req_ep > w_epoch_ref.get() {
                                 w_epoch_ref.set(req_ep);
                             }
+
                             let ok_byte = u8::from(req_ep >= w_epoch_ref.get());
                             buf.clear();
                             let _ = buf.put_slice(&[ok_byte]);
@@ -746,6 +796,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                             buf = b3;
                         }
                     }
+
                     drop(buf);
                     let _ = ctx2.close_raw(wit_srv.into_raw(), None).await;
                 });
@@ -757,6 +808,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                     let Some(mut buf) = pool0.acquire_one() else {
                         return;
                     };
+
                     buf.clear();
                     let _ = buf.put_slice(b"HB");
                     let (_, b2) = ctx0.send_to(&hb_tx_0, hb_addr_1, buf, None).await;
@@ -791,10 +843,12 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                     let Some(mut buf) = pool1.acquire_one() else {
                         return;
                     };
+
                     // On Node 1 (+150,000 ppm fast clock), 36ms local = 31.3ms global.
                     let hb_dl = Deadline::after(ctx1.now(), Duration::from_millis_saturating(36));
                     let (hb_res, b2) = ctx1.recv_from(&hb_udp_1, buf, hb_dl).await;
                     buf = b2;
+
                     if hb_res.is_err() {
                         let mut pkt = [0u8; 12];
                         pkt[0] = 1;
@@ -813,6 +867,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
                             n1_ref.set(true);
                         }
                     }
+
                     drop(buf);
                     let _ = ctx1.close_raw(wit_cli_1.into_raw(), None).await;
                     let _ = ctx1.close_raw(hb_udp_1.into_raw(), None).await;
@@ -823,6 +878,7 @@ fn gauntlet_m6_asymmetric_split_brain_lease() {
             if node0_leader_at_check.get() && node1_leader_at_check.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 106 });
             }
+
             sim.note_committed_ops(1);
             Ok(SingleSeedRun {
                 digest: sim.digest(),
@@ -861,6 +917,7 @@ fn gauntlet_m7_out_of_order_nvme_reordering() {
                     let Some(mut buf) = pool.acquire_one() else {
                         return;
                     };
+
                     let (f_res, b1) = ctx
                         .open_file_at(&root, b"tx.wal", create_trunc_how(), None, buf, None)
                         .await;
@@ -883,6 +940,7 @@ fn gauntlet_m7_out_of_order_nvme_reordering() {
                         buf = b3;
                         let _ = ctx.close_raw(f.into_raw(), None).await;
                     }
+
                     drop(buf);
                     let _ = ctx.close_raw(root.into_raw(), None).await;
                 });
@@ -899,11 +957,13 @@ fn gauntlet_m7_out_of_order_nvme_reordering() {
             let root2 = sim
                 .open_node_root_dir(0)
                 .map_err(|_| SwarmFailure::SafetyViolation { seed, code: 2 })?;
+
             if let Some((ctx, pool)) = sim.shard_handles(0, ShardId::new(0)) {
                 let _ = sim.spawn_on(0, ShardId::new(0), async move {
                     let Some(buf) = pool.acquire_one() else {
                         return;
                     };
+
                     let (f_res, b1) = ctx
                         .open_file_at(&root2, b"tx.wal", OpenHow::read_only(), None, buf, None)
                         .await;
@@ -916,14 +976,17 @@ fn gauntlet_m7_out_of_order_nvme_reordering() {
                             {
                                 v_ref.set(true);
                             }
+
                             drop(b3);
                         } else {
                             drop(b2);
                         }
+
                         let _ = ctx.close_raw(f.into_raw(), None).await;
                     } else {
                         drop(b1);
                     }
+
                     let _ = ctx.close_raw(root2.into_raw(), None).await;
                 });
             }
@@ -932,6 +995,7 @@ fn gauntlet_m7_out_of_order_nvme_reordering() {
             if violated.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 107 });
             }
+
             sim.note_committed_ops(1);
             Ok(SingleSeedRun {
                 digest: sim.digest(),
@@ -977,11 +1041,13 @@ fn gauntlet_m8_cross_shard_stale_handle_aba() {
                     let Ok(key_a) = sessions_ref.borrow_mut().try_insert(1) else {
                         return;
                     };
+
                     let wire_tok = if is_mutant {
                         u64::from(key_a.index())
                     } else {
                         key_a.to_u64()
                     };
+
                     let _ = smp_ref.send(ctx0, ShardId::new(1), wire_tok).await;
 
                     let _ = ctx0.sleep(Duration::from_micros_saturating(40)).await;
@@ -1014,9 +1080,11 @@ fn gauntlet_m8_cross_shard_stale_handle_aba() {
                 carbyne_time::Instant::from_nanos(10_000_000),
                 10_000,
             );
+
             if aba_corrupted.get() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 108 });
             }
+
             let mut wm: Watermarks = sim.watermarks();
             wm.committed_ops = 1;
             Ok(SingleSeedRun {
@@ -1041,6 +1109,7 @@ fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
         gauntlet_m7_out_of_order_nvme_reordering();
         gauntlet_m8_cross_shard_stale_handle_aba();
     }
+
     let _ = carbyne_sys::write_stdout_all(b"sim_nemesis_gauntlet ok (8/8 mutants killed)\n");
     0
 }

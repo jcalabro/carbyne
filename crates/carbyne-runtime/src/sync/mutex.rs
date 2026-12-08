@@ -110,6 +110,7 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
             keys_by_slot,
             waiters,
         }))?;
+
         let data = arena.alloc_val(RefCell::new(value))?;
 
         Ok(Self {
@@ -145,9 +146,11 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
         if m.locked || m.head.is_some() {
             return None;
         }
+
         let guard = self.data.try_borrow_mut().ok()?;
         m.locked = true;
         m.owner_task_raw = 0;
+
         Some(LocalMutexGuard {
             guard,
             _unlock: UnlockOnDrop { mutex: self },
@@ -181,6 +184,7 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
                     m.owner_task_raw = 0;
                     return;
                 };
+
                 Self::unlink_locked(&mut m, hk);
                 if let Some(w) = m.waiters.get_mut(hk) {
                     w.state = MutexWaiterState::Granted;
@@ -194,6 +198,7 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
                 }
             }
         };
+
         if let Some(tk) = next_wake.1 {
             let _ = next_wake.0.wake_task_key(tk);
         } else if let Some(ext) = next_wake.2 {
@@ -206,10 +211,12 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
         if let Some(ks) = m.keys_by_slot.get_mut(slot_idx as usize) {
             *ks = Some(key);
         }
+
         if let Some(tk) = m.tail {
             if let Some(t_node) = m.waiters.get_mut(tk) {
                 t_node.next_slot = slot_idx;
             }
+
             if let Some(cur) = m.waiters.get_mut(key) {
                 cur.prev_slot = tk.index();
                 cur.next_slot = NONE_U32;
@@ -219,8 +226,10 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
                 cur.prev_slot = NONE_U32;
                 cur.next_slot = NONE_U32;
             }
+
             m.head = Some(key);
         }
+
         m.tail = Some(key);
     }
 
@@ -228,6 +237,7 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
         let Some(node) = m.waiters.get_mut(key) else {
             return;
         };
+
         let was_head = m.head == Some(key);
         let was_tail = m.tail == Some(key);
         let prev_idx = node.prev_slot;
@@ -237,29 +247,35 @@ impl<'a, T: 'a> LocalMutex<'a, T> {
         if !was_head && prev_idx == NONE_U32 {
             return;
         }
+
         let prev_key = if prev_idx == NONE_U32 {
             None
         } else {
             m.keys_by_slot.get(prev_idx as usize).copied().flatten()
         };
+
         let next_key = if next_idx == NONE_U32 {
             None
         } else {
             m.keys_by_slot.get(next_idx as usize).copied().flatten()
         };
+
         if let Some(pk) = prev_key
             && let Some(pn) = m.waiters.get_mut(pk)
         {
             pn.next_slot = next_idx;
         }
+
         if let Some(nk) = next_key
             && let Some(nn) = m.waiters.get_mut(nk)
         {
             nn.prev_slot = prev_idx;
         }
+
         if was_head {
             m.head = next_key;
         }
+
         if was_tail {
             m.tail = prev_key;
         }
@@ -336,6 +352,7 @@ impl<'a, T: 'a> Future for LocalMutexLock<'a, T> {
         {
             return res;
         }
+
         self.poll_initial(cur_tk, cur_raw, cx)
     }
 }
@@ -352,6 +369,7 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
             let m = self.mutex.meta.borrow();
             (m.waiters.get(wk).map(|w| w.state), m.owner_task_raw)
         };
+
         match state_and_owner.0 {
             Some(MutexWaiterState::Granted) => {
                 {
@@ -360,18 +378,22 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                     if let Some(ks) = m.keys_by_slot.get_mut(wk.index() as usize) {
                         *ks = None;
                     }
+
                     m.owner_task_raw = cur_raw;
                 }
+
                 self.waiter_key = None;
                 self.done = true;
                 if let Some(tok) = self.timer_token.take() {
                     self.ctx.cancel_timer(tok);
                 }
+
                 let _ = self.ctx.consume_coop_budget();
                 let Ok(guard) = self.mutex.data.try_borrow_mut() else {
                     self.mutex.unlock_or_pass();
                     return Some(Poll::Ready(Err(Errno::EBUSY)));
                 };
+
                 Some(Poll::Ready(Ok(LocalMutexGuard {
                     guard,
                     _unlock: UnlockOnDrop { mutex: self.mutex },
@@ -388,19 +410,23 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                     } else {
                         dl.is_expired(self.ctx.now())
                     };
+
                     if expired {
                         self.cancel_waiter();
                         self.done = true;
                         return Some(Poll::Ready(Err(Errno::ETIMEDOUT)));
                     }
+
                     if let Some(tok) = self.timer_token {
                         self.ctx.update_timer_waiter(tok, cur_tk, cx.waker());
                     }
                 }
+
                 if let Some(w) = self.mutex.meta.borrow_mut().waiters.get_mut(wk) {
                     w.waiter_task = cur_tk;
                     w.ext_waker = Some(cx.waker().clone());
                 }
+
                 self.ctx
                     .set_current_wait_reason(WaitReason::mutex(self.mutex.id, state_and_owner.1));
                 Some(Poll::Pending)
@@ -426,26 +452,32 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                 self.done = true;
                 return Poll::Ready(Err(Errno::ETIMEDOUT));
             }
+
             if !m.locked && m.head.is_none() {
                 if !self.ctx.consume_coop_budget() {
                     if !self.ctx.schedule_current_task_yield() {
                         cx.waker().wake_by_ref();
                     }
+
                     return Poll::Pending;
                 }
+
                 let Ok(guard) = self.mutex.data.try_borrow_mut() else {
                     self.done = true;
                     return Poll::Ready(Err(Errno::EBUSY));
                 };
+
                 m.locked = true;
                 m.owner_task_raw = cur_raw;
                 self.done = true;
+
                 return Poll::Ready(Ok(LocalMutexGuard {
                     guard,
                     _unlock: UnlockOnDrop { mutex: self.mutex },
                     _not_send: PhantomData,
                 }));
             }
+
             let Ok(wk) = m.waiters.try_insert(MutexWaiter {
                 ctx: self.ctx,
                 state: MutexWaiterState::Waiting,
@@ -457,6 +489,7 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                 self.done = true;
                 return Poll::Ready(Err(Errno::ENOMEM));
             };
+
             LocalMutex::<T>::push_waiter_locked(&mut m, wk);
             self.waiter_key = Some(wk);
             m.owner_task_raw
@@ -467,6 +500,7 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                 .ctx
                 .register_timer(dl.instant(), cur_tk, Some(cx.waker()));
         }
+
         self.ctx
             .set_current_wait_reason(WaitReason::mutex(self.mutex.id, owner_raw));
         Poll::Pending
@@ -478,9 +512,11 @@ impl<T> LocalMutexLock<'_, T> {
         if let Some(tok) = self.timer_token.take() {
             self.ctx.cancel_timer(tok);
         }
+
         let Some(wk) = self.waiter_key.take() else {
             return;
         };
+
         let pass_lock = {
             let mut m = self.mutex.meta.borrow_mut();
             LocalMutex::<T>::unlink_locked(&mut m, wk);
@@ -491,8 +527,10 @@ impl<T> LocalMutexLock<'_, T> {
             if let Some(ks) = m.keys_by_slot.get_mut(wk.index() as usize) {
                 *ks = None;
             }
+
             was_granted
         };
+
         if pass_lock {
             self.mutex.unlock_or_pass();
         }

@@ -189,6 +189,7 @@ impl SignalSet {
         if !sig.is_maskable_async() {
             return Err(SignalError::UnmaskableSignal(sig));
         }
+
         self.raw.insert(sig.as_u32());
         Ok(self)
     }
@@ -198,6 +199,7 @@ impl SignalSet {
         if !sig.is_maskable_async() {
             return Err(SignalError::UnmaskableSignal(sig));
         }
+
         self.raw.insert(sig.as_u32());
         Ok(())
     }
@@ -258,6 +260,7 @@ impl SignalInfo {
         if signo == 0 || signo > 64 {
             return None;
         }
+
         let signal = Signal::from_raw(signo as u8)?;
         let errno = i32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
         let code = i32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
@@ -267,6 +270,7 @@ impl SignalInfo {
         let value_u64 = u64::from_ne_bytes([
             raw[48], raw[49], raw[50], raw[51], raw[52], raw[53], raw[54], raw[55],
         ]);
+
         Some(Self {
             signal,
             errno,
@@ -311,6 +315,7 @@ impl SignalCap {
         if mask.is_empty() {
             return Err(Errno::EINVAL);
         }
+
         let prev = carbyne_sys::sys::block_signals(mask.as_sigset())?;
         match carbyne_sys::sys::signalfd_open_or_update(None, mask.as_sigset()) {
             Ok(fd) => Ok((
@@ -334,15 +339,18 @@ impl SignalCap {
         if new_mask.is_empty() {
             return Err(Errno::EINVAL);
         }
+
         let RawIoHandle::OsFd(fd) = self.handle else {
             return Err(Errno::EOPNOTSUPP);
         };
+
         let prev = carbyne_sys::sys::block_signals(new_mask.as_sigset())?;
         if let Err(err) = carbyne_sys::sys::signalfd_open_or_update(Some(fd), new_mask.as_sigset())
         {
             let _ = carbyne_sys::sys::clone::restore_sigmask(prev);
             return Err(err);
         }
+
         self.mask = new_mask;
         Ok(())
     }
@@ -388,6 +396,7 @@ impl SignalCap {
         if max_records == 0 {
             return (Err(Errno::EINVAL), buf);
         }
+
         let max_bytes = max_records * SIGNALFD_SIGINFO_BYTES;
         let (res, out_buf) = ctx.read_stream(self.handle, buf, max_bytes, deadline).await;
         match res {
@@ -409,6 +418,7 @@ impl SignalCap {
         if buf.capacity() < SIGNALFD_SIGINFO_BYTES {
             return (Err(Errno::EINVAL), buf);
         }
+
         let (res, out_buf) = ctx
             .read_stream(self.handle, buf, SIGNALFD_SIGINFO_BYTES, deadline)
             .await;
@@ -423,6 +433,7 @@ impl SignalCap {
                     status: 0,
                     value_u64: 0,
                 }; 1];
+
                 if Self::decode_batch(out_buf.as_slice(), &mut one) == 1 {
                     (Ok(one[0]), out_buf)
                 } else {
@@ -443,17 +454,21 @@ impl SignalCap {
             let Some(chunk) = bytes.get(offset..offset + SIGNALFD_SIGINFO_BYTES) else {
                 break;
             };
+
             let Ok(arr) = <&[u8; SIGNALFD_SIGINFO_BYTES]>::try_from(chunk) else {
                 break;
             };
+
             if let Some(info) = SignalInfo::decode_raw(arr)
                 && let Some(dst) = out.get_mut(count)
             {
                 *dst = info;
                 count += 1;
             }
+
             offset += SIGNALFD_SIGINFO_BYTES;
         }
+
         count
     }
 
@@ -463,9 +478,11 @@ impl SignalCap {
         if out.is_empty() {
             return Ok(0);
         }
+
         let RawIoHandle::OsFd(fd) = self.handle else {
             return Err(Errno::EOPNOTSUPP);
         };
+
         let mut raw_buf = [0u8; SIGNALFD_SIGINFO_BYTES * 8];
         let mut total = 0usize;
         while total < out.len() {
@@ -474,12 +491,14 @@ impl SignalCap {
             let Some(win) = raw_buf.get_mut(..req_bytes) else {
                 break;
             };
+
             match carbyne_sys::sys::read_fd(fd, win) {
                 Ok(n) if n >= SIGNALFD_SIGINFO_BYTES => {
                     if let (Some(src), Some(dst)) = (win.get(..n), out.get_mut(total..)) {
                         let decoded = Self::decode_batch(src, dst);
                         total += decoded;
                     }
+
                     if n < req_bytes {
                         break;
                     }
@@ -489,6 +508,7 @@ impl SignalCap {
                 Err(err) => return Err(err),
             }
         }
+
         Ok(total)
     }
 }

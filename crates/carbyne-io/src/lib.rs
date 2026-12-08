@@ -58,11 +58,13 @@ pub use table::{
 /// Extension methods on [`carbyne_alloc::Arena`] for carving completion I/O pools and tables.
 pub trait ArenaIoExt<'a> {
     fn carve_io_pool(&mut self, config: IoPoolConfig) -> Result<IoPool<'a>, IoPoolError>;
+
     fn carve_foreign_pool<T>(
         &mut self,
         capacity: u32,
         align: carbyne_alloc::Align,
     ) -> Result<ForeignPool<'a, T>, carbyne_alloc::AllocError>;
+
     fn carve_inflight_table<'pool>(
         &mut self,
         capacity: u32,

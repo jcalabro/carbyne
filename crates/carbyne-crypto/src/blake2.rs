@@ -85,6 +85,7 @@ impl Blake2b {
         if out_len == 0 || out_len > Self::MAX_OUT_LEN || key.len() > Self::MAX_KEY_LEN {
             return None;
         }
+
         let mut h = IV;
         h[0] ^= 0x0101_0000 ^ ((key.len() as u64) << 8) ^ (out_len as u64);
         let mut state = Self {
@@ -94,12 +95,15 @@ impl Blake2b {
             buf_len: 0,
             out_len,
         };
+
         if !key.is_empty() {
             if let Some(dst) = state.buf.get_mut(..key.len()) {
                 dst.copy_from_slice(key);
             }
+
             state.buf_len = 128;
         }
+
         Some(state)
     }
 
@@ -125,6 +129,7 @@ impl Blake2b {
             ) {
                 dst.copy_from_slice(src);
             }
+
             self.buf_len += take;
             data = data.get(take..).unwrap_or(&[]);
             if !data.is_empty() && self.buf_len == 128 {
@@ -150,6 +155,7 @@ impl Blake2b {
             if let Some(dst) = self.buf.get_mut(..data.len()) {
                 dst.copy_from_slice(data);
             }
+
             self.buf_len = data.len();
         }
     }
@@ -161,6 +167,7 @@ impl Blake2b {
         if let Some(tail) = self.buf.get_mut(self.buf_len..) {
             tail.fill(0);
         }
+
         compress(&mut self.h, &self.buf, self.t, true);
 
         let mut full = [0u8; 64];
@@ -168,9 +175,11 @@ impl Blake2b {
         for (chunk, &w) in chunks.iter_mut().zip(self.h.iter()) {
             *chunk = w.to_le_bytes();
         }
+
         if let Some(src) = full.get(..self.out_len) {
             out.copy_from_slice(src);
         }
+
         full.zeroize();
     }
 
@@ -213,6 +222,7 @@ pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
         buf_len: 0,
         out_len: 32,
     };
+
     h.update(data);
     h.finalize_32()
 }
@@ -232,6 +242,7 @@ pub fn blake2b_512(data: &[u8]) -> [u8; 64] {
         buf_len: 0,
         out_len: 64,
     };
+
     h.update(data);
     h.finalize_64()
 }
@@ -265,6 +276,7 @@ pub fn blake2b_keyed(key: &[u8], data: &[u8], out: &mut [u8]) -> Option<()> {
     if key.is_empty() {
         return None;
     }
+
     let mut h = Blake2b::new_keyed(key, out.len())?;
     h.update(data);
     h.finalize_into(out);
@@ -277,14 +289,17 @@ pub fn blake2b_verify_keyed(key: &[u8], data: &[u8], expected_tag: &[u8]) -> Cho
     if key.is_empty() || expected_tag.is_empty() || expected_tag.len() > Blake2b::MAX_OUT_LEN {
         return Choice::FALSE;
     }
+
     let Some(mut h) = Blake2b::new_keyed(key, expected_tag.len()) else {
         return Choice::FALSE;
     };
+
     h.update(data);
     let mut actual_buf = [0u8; Blake2b::MAX_OUT_LEN];
     let Some(actual) = actual_buf.get_mut(..expected_tag.len()) else {
         return Choice::FALSE;
     };
+
     h.finalize_into(actual);
     let ok = ct_eq(actual, expected_tag);
     actual_buf.zeroize();

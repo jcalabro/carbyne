@@ -20,6 +20,7 @@ const DYN_DATA_CAP: usize = 4096;
 
 /// Fixed descriptor ring capacity for the dynamic table (power of 2; `128 * 32 == 4096`).
 const DYN_ENTRIES_CAP: usize = 128;
+
 const DYN_ENTRIES_MASK: usize = DYN_ENTRIES_CAP - 1;
 
 /// Per-entry RFC 7541 §4.1 overhead in octets.
@@ -47,8 +48,10 @@ const STATIC_H2_HEADER: [CachedH2Header; STATIC_TABLE_LEN] = {
                 None => CachedH2Header::Custom,
             },
         };
+
         i += 1;
     }
+
     out
 };
 
@@ -60,18 +63,25 @@ const DECODE_SCRATCH_CAP: usize = 16_384;
 pub enum HpackError {
     /// Input ended before completing an integer, string literal, or header representation.
     Truncated,
+
     /// Prefix integer overflowed `u32` or exceeded 5 continuation bytes.
     IntegerOverflow,
+
     /// Referenced header index `0` or an index beyond `61 + dynamic_len`.
     InvalidIndex,
+
     /// Dynamic table size update exceeded the protocol-configured maximum size.
     DynamicTableSizeExceeded,
+
     /// Dynamic table size update appeared after a header field representation in a block.
     MisplacedTableSizeUpdate,
+
     /// Invalid Huffman stream (EOS symbol, padding > 7 bits, or non-1 padding bit).
     InvalidHuffman,
+
     /// Decoded header string exceeded internal decoder scratch capacity.
     HeaderBlockTooLarge,
+
     /// Caller-provided output buffer or fixed dynamic table backing storage lacks capacity.
     Capacity,
 }
@@ -81,6 +91,7 @@ pub enum HpackError {
 pub enum HpackDecodeErr<E> {
     /// Wire-level HPACK protocol error.
     Hpack(HpackError),
+
     /// Error returned by the caller's header callback.
     Callback(E),
 }
@@ -104,6 +115,7 @@ impl fmt::Display for HpackError {
             Self::HeaderBlockTooLarge => "decoded HPACK header string exceeds limit",
             Self::Capacity => "HPACK buffer capacity exceeded",
         };
+
         f.write_str(msg)
     }
 }
@@ -155,12 +167,15 @@ pub fn encode_int(
         if let Some(slot) = tmp.get_mut(len) {
             *slot = ((rem & 0x7f) as u8) | 0x80;
         }
+
         rem >>= 7;
         len += 1;
     }
+
     if let Some(slot) = tmp.get_mut(len) {
         *slot = rem as u8;
     }
+
     len += 1;
 
     let slice = tmp.get(..len).ok_or(CapError)?;
@@ -202,6 +217,7 @@ pub fn decode_int(src: &[u8], prefix_bits: u8) -> Result<(u32, usize), HpackErro
         if (byte & 0x80) == 0 {
             return Ok((value, pos));
         }
+
         shift += 7;
     }
 }
@@ -220,6 +236,7 @@ fn huffman_encoded_len(src: &[u8]) -> Option<usize> {
         let (_, len) = HUFFMAN_TABLE[usize::from(b)];
         bits = bits.checked_add(usize::from(len))?;
     }
+
     Some(bits.div_ceil(8))
 }
 
@@ -240,6 +257,7 @@ pub fn huffman_encode(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapErr
         bw.write_bits(u64::from(code), u32::from(bits))
             .map_err(|_| CapError)?;
     }
+
     bw.finish_one_padded().map_err(|_| CapError)
 }
 
@@ -261,6 +279,7 @@ pub fn huffman_decode(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, HpackE
                 out.truncate(start_len);
                 return Err(HpackError::InvalidHuffman);
             }
+
             if (entry & HUFFMAN_FLAG_EMIT) != 0 {
                 let sym = ((entry >> 8) & 0xff) as u8;
                 if out.put_u8(sym).is_err() {
@@ -268,6 +287,7 @@ pub fn huffman_decode(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, HpackE
                     return Err(HpackError::Capacity);
                 }
             }
+
             state = (entry & 0xff) as u8;
         }
     }
@@ -296,6 +316,7 @@ fn hpack_tag(bytes: &[u8]) -> u32 {
     let Some(&first) = bytes.first() else {
         return 0;
     };
+
     let last = bytes.last().copied().unwrap_or(first);
     let mid = bytes.get(len >> 1).copied().unwrap_or(first);
     let qtr = bytes.get(len >> 2).copied().unwrap_or(first);
@@ -390,14 +411,17 @@ impl DynamicTable {
         if self.len == 0 {
             return;
         }
+
         let Some(&oldest) = self.entries.get(self.head) else {
             return;
         };
+
         let raw_bytes = usize::from(oldest.name_len) + usize::from(oldest.value_len);
         self.used_start += raw_bytes;
         self.size = self.size.saturating_sub(raw_bytes + ENTRY_OVERHEAD);
         self.head = (self.head + 1) & DYN_ENTRIES_MASK;
         self.len -= 1;
+
         if self.len == 0 {
             self.used_start = 0;
             self.used_end = 0;
@@ -416,6 +440,7 @@ impl DynamicTable {
         if shift == 0 {
             return;
         }
+
         self.data.copy_within(self.used_start..self.used_end, 0);
         self.used_end -= shift;
         self.used_start = 0;
@@ -423,6 +448,7 @@ impl DynamicTable {
         let Ok(shift_u16) = u16::try_from(shift) else {
             return;
         };
+
         for i in 0..self.len {
             let slot = (self.head + i) & DYN_ENTRIES_MASK;
             if let Some(entry) = self.entries.get_mut(slot) {
@@ -444,6 +470,7 @@ impl DynamicTable {
             self.clear();
             return Ok(());
         };
+
         let Some(entry_size) = raw_len.checked_add(ENTRY_OVERHEAD) else {
             self.clear();
             return Ok(());
@@ -484,6 +511,7 @@ impl DynamicTable {
         let name_tag = hpack_tag(name);
         let val_tag = hpack_tag(value);
         let entry_slot = self.entries.get_mut(slot).ok_or(HpackError::Capacity)?;
+
         *entry_slot = DynEntry {
             offset,
             name_len,
@@ -492,6 +520,7 @@ impl DynamicTable {
             name_tag,
             val_tag,
         };
+
         let exact_hash = name_tag ^ val_tag.rotate_left(13);
         if let Some(h) = self
             .exact_hint
@@ -515,6 +544,7 @@ impl DynamicTable {
         if dyn_index >= self.len {
             return None;
         }
+
         let slot = self
             .head
             .wrapping_add(self.len)
@@ -542,9 +572,11 @@ impl DynamicTable {
         if self.len == 0 {
             return (None, None);
         }
+
         let Ok(nlen) = u16::try_from(name.len()) else {
             return (None, None);
         };
+
         let vlen = u16::try_from(value.len()).ok();
         let name_tag = hpack_tag(name);
         let val_tag = hpack_tag(value);
@@ -558,6 +590,7 @@ impl DynamicTable {
                     .copied()
                     .unwrap_or(DYN_HINT_EMPTY),
             );
+
             if hint_slot < DYN_ENTRIES_CAP {
                 let age = hint_slot.wrapping_sub(self.head) & DYN_ENTRIES_MASK;
                 if age < self.len
@@ -570,6 +603,7 @@ impl DynamicTable {
                     let start = usize::from(entry.offset);
                     let mid = start + usize::from(nlen);
                     let end = mid + usize::from(vl);
+
                     if self.data.get(start..mid).is_some_and(|s| s == name)
                         && self.data.get(mid..end).is_some_and(|s| s == value)
                     {
@@ -601,17 +635,21 @@ impl DynamicTable {
             let Some(&entry) = self.entries.get(slot) else {
                 break;
             };
+
             if entry.name_len != nlen || entry.name_tag != name_tag {
                 continue;
             }
+
             let start = usize::from(entry.offset);
             let mid = start + usize::from(nlen);
             if self.data.get(start..mid).is_none_or(|s| s != name) {
                 continue;
             }
+
             let Ok(hpack_idx) = u32::try_from(STATIC_TABLE_LEN + 1 + dyn_idx) else {
                 break;
             };
+
             if let Some(vl) = vlen
                 && entry.value_len == vl
                 && entry.val_tag == val_tag
@@ -621,10 +659,12 @@ impl DynamicTable {
                     return (Some(hpack_idx), Some(hpack_idx));
                 }
             }
+
             if name_match.is_none() {
                 name_match = Some(hpack_idx);
             }
         }
+
         (None, name_match)
     }
 }
@@ -679,6 +719,7 @@ impl HpackDecoder {
         } else {
             max_protocol_table_size
         };
+
         Self {
             table: DynamicTable::new(clamped),
             max_protocol_table_size: clamped,
@@ -718,6 +759,7 @@ impl HpackDecoder {
         if idx == 0 {
             return Err(HpackError::InvalidIndex);
         }
+
         if idx <= STATIC_TABLE_LEN {
             let (name, value) = STATIC_TABLE
                 .get(idx - 1)
@@ -729,6 +771,7 @@ impl HpackDecoder {
                 .ok_or(HpackError::InvalidIndex)?;
             return Ok((name, value, kind));
         }
+
         self.table
             .get_h2(idx - STATIC_TABLE_LEN - 1)
             .ok_or(HpackError::InvalidIndex)
@@ -764,6 +807,7 @@ impl HpackDecoder {
             HpackError::Capacity => HpackError::HeaderBlockTooLarge,
             other => other,
         })?;
+
         Ok(DecodedSlice::Scratch(
             scratch_start,
             scratch_start + written,
@@ -836,6 +880,7 @@ impl HpackDecoder {
         {
             *first_cb_err = Some(e);
         }
+
         Ok(())
     }
 
@@ -879,6 +924,7 @@ impl HpackDecoder {
                     pos += consumed;
                     idx
                 };
+
                 let (name, value, kind) = self.lookup_index_h2(index)?;
                 if first_cb_err.is_none()
                     && let Err(e) = on_header(name, value, kind)
@@ -890,6 +936,7 @@ impl HpackDecoder {
                 if seen_header {
                     return Err(HpackDecodeErr::Hpack(HpackError::MisplacedTableSizeUpdate));
                 }
+
                 let rest = block.get(pos..).ok_or(HpackError::Truncated)?;
                 let (new_size_u32, consumed) = decode_int(rest, 5)?;
                 pos += consumed;
@@ -898,6 +945,7 @@ impl HpackDecoder {
                 if new_size > self.max_protocol_table_size {
                     return Err(HpackDecodeErr::Hpack(HpackError::DynamicTableSizeExceeded));
                 }
+
                 self.table.set_max_size(new_size);
             } else {
                 // RFC 7541 §6.2.1 (`01xxxxxx`), §6.2.2 (`0000xxxx`), and §6.2.3 (`0001xxxx`).
@@ -907,6 +955,7 @@ impl HpackDecoder {
                 } else {
                     (4, false)
                 };
+
                 self.decode_literal_cold(
                     block,
                     &mut pos,
@@ -921,6 +970,7 @@ impl HpackDecoder {
         if let Some(e) = first_cb_err {
             return Err(HpackDecodeErr::Callback(e));
         }
+
         Ok(())
     }
 }
@@ -1099,6 +1149,7 @@ fn encode_string(data: &[u8], huffman: bool, out: &mut ByteBuf<'_>) -> Result<()
         let _ = huffman_encode(data, out)?;
         return Ok(());
     }
+
     let len_u32 = u32::try_from(data.len()).map_err(|_| CapError)?;
     encode_int(7, 0x00, len_u32, out)?;
     let _ = out.put_slice(data)?;
@@ -1134,6 +1185,7 @@ impl HpackEncoder {
         } else {
             (max_table_size, None)
         };
+
         Self {
             table: DynamicTable::new(effective),
             pending_min_size: pending,
@@ -1166,6 +1218,7 @@ impl HpackEncoder {
             self.pending_min_size
                 .map_or(effective, |prev| prev.min(effective)),
         );
+
         self.pending_final_size = Some(effective);
     }
 
@@ -1173,12 +1226,14 @@ impl HpackEncoder {
         let Some(final_size) = self.pending_final_size else {
             return Ok(());
         };
+
         if let Some(min_size) = self.pending_min_size
             && min_size < final_size
         {
             let min_u32 = u32::try_from(min_size).map_err(|_| CapError)?;
             encode_int(5, 0x20, min_u32, out)?;
         }
+
         let final_u32 = u32::try_from(final_size).map_err(|_| CapError)?;
         encode_int(5, 0x20, final_u32, out)?;
         self.pending_min_size = None;
@@ -1193,6 +1248,7 @@ impl HpackEncoder {
             #[allow(clippy::cast_possible_truncation)]
             return out.put_u8(0x80 | (idx as u8));
         }
+
         encode_int(7, 0x80, idx, out)
     }
 
@@ -1206,6 +1262,7 @@ impl HpackEncoder {
                 _ => {}
             }
         }
+
         self.encode_header(b":method", method.as_bytes(), false, true, out)
     }
 
@@ -1219,6 +1276,7 @@ impl HpackEncoder {
                 _ => {}
             }
         }
+
         self.encode_header(b":scheme", scheme.as_bytes(), false, true, out)
     }
 
@@ -1233,6 +1291,7 @@ impl HpackEncoder {
         if self.pending_final_size.is_none() && status.as_u16() == 200 {
             return out.put_u8(0x88);
         }
+
         let start_len = out.len();
         let saved_min = self.pending_min_size;
         let saved_final = self.pending_final_size;
@@ -1243,6 +1302,7 @@ impl HpackEncoder {
             self.pending_min_size = saved_min;
             self.pending_final_size = saved_final;
         }
+
         res
     }
 
@@ -1262,9 +1322,11 @@ impl HpackEncoder {
             500 => Some(14u32),
             _ => None,
         };
+
         if let Some(idx) = static_idx {
             return encode_int(7, 0x80, idx, out);
         }
+
         // Literal without indexing with static name index 8 (`:status`).
         encode_int(4, 0x00, 8, out)?;
         let digits = status.to_ascii_bytes();
@@ -1296,6 +1358,7 @@ impl HpackEncoder {
             self.pending_min_size = saved_min;
             self.pending_final_size = saved_final;
         }
+
         res
     }
 
@@ -1316,10 +1379,12 @@ impl HpackEncoder {
             if let Some(idx) = static_exact {
                 return Self::encode_indexed_fast(idx, out);
             }
+
             let (dyn_exact, dyn_name) = self.table.find(name, value);
             if let Some(idx) = dyn_exact {
                 return Self::encode_indexed_fast(idx, out);
             }
+
             return self.encode_literal_cold(
                 name,
                 value,
@@ -1353,6 +1418,7 @@ impl HpackEncoder {
                 out.put_u8(0x10)?;
                 encode_string(name, huffman, out)?;
             }
+
             return encode_string(value, huffman, out);
         }
 
@@ -1370,6 +1436,7 @@ impl HpackEncoder {
                 out.put_u8(0x40)?;
                 encode_string(name, huffman, out)?;
             }
+
             encode_string(value, huffman, out)?;
             // Insert only after wire bytes succeeded so `CapError` leaves encoder state untouched.
             let _ = self.table.insert(name, value, CachedH2Header::Invalid);
@@ -1382,6 +1449,7 @@ impl HpackEncoder {
                 out.put_u8(0x00)?;
                 encode_string(name, huffman, out)?;
             }
+
             encode_string(value, huffman, out)
         }
     }

@@ -78,6 +78,7 @@ fn verify_sector_codec_exhaustive() {
     let Ok(dec) = decode_sector(&sec, id, 1024, 3, GENESIS_CHAIN_HASH) else {
         fail(11, b"decode_sector valid failed");
     };
+
     if dec.header != hdr || dec.payload != payload || dec.crc32c != crc || dec.record_hash != hash {
         fail(12, b"decode_sector roundtrip mismatch");
     }
@@ -96,6 +97,7 @@ fn verify_sector_codec_exhaustive() {
         LogIdentity::new(id.cluster_id, id.node_id, id.shard_id + 1, id.file_tag),
         LogIdentity::new(id.cluster_id, id.node_id, id.shard_id, id.file_tag ^ 1),
     ];
+
     for wid in wrong_ids {
         if decode_sector(&sec, wid, 1024, 3, GENESIS_CHAIN_HASH)
             != Err(SectorVerifyError::MisdirectedIdentity)
@@ -117,6 +119,7 @@ fn verify_sector_codec_exhaustive() {
     {
         fail(16, b"expected BrokenHashChain on LSN");
     }
+
     if decode_sector(&sec, id, 1024, 3, GENESIS_CHAIN_HASH ^ 1)
         != Err(SectorVerifyError::BrokenHashChain)
     {
@@ -133,9 +136,11 @@ fn verify_sector_codec_exhaustive() {
         } else {
             SectorVerifyError::ChecksumMismatch
         };
+
         if decode_sector(&flipped, id, 1024, 3, GENESIS_CHAIN_HASH) != Err(expected) {
             fail(18, b"single-bit flip not rejected");
         }
+
         byte_idx += 1;
     }
 
@@ -147,6 +152,7 @@ fn verify_sector_codec_exhaustive() {
         if decode_sector(&torn, id, 1024, 3, GENESIS_CHAIN_HASH).is_ok() {
             fail(19, b"torn sector accepted");
         }
+
         cut += 1;
     }
 
@@ -156,12 +162,15 @@ fn verify_sector_codec_exhaustive() {
         payload_len: MAX_SECTOR_PAYLOAD as u16,
         ..hdr
     };
+
     if encode_sector(&max_hdr, &max_payload, &mut sec).is_err() {
         fail(20, b"max payload encode failed");
     }
+
     let Ok(dec_max) = decode_sector(&sec, id, 1024, 3, GENESIS_CHAIN_HASH) else {
         fail(21, b"max payload decode failed");
     };
+
     if dec_max.payload != max_payload.as_slice() {
         fail(22, b"max payload mismatch");
     }
@@ -175,9 +184,11 @@ fn verify_sector_codec_exhaustive() {
     if !is_valid_later_sector(&sec, id, 2) {
         fail(24, b"expected is_valid_later_sector == true");
     }
+
     if is_valid_later_sector(&sec, id, 3) {
         fail(25, b"expected is_valid_later_sector == false for equal lsn");
     }
+
     let mut bad_later = sec;
     bad_later[200] ^= 0x01;
     if is_valid_later_sector(&bad_later, id, 2) {
@@ -198,6 +209,7 @@ fn verify_checkpoint_codec_exhaustive() {
         for b in &mut payload_buf[..sz] {
             *b = (rng.next_u64() & 0xFF) as u8;
         }
+
         let hdr = CheckpointHeader {
             identity: id,
             lsn: 42 + (sz as u64),
@@ -206,12 +218,15 @@ fn verify_checkpoint_codec_exhaustive() {
             payload_len: sz as u64,
             format_version: 1,
         };
+
         let Some(expected_total) = checkpoint_total_bytes(sz as u64) else {
             fail(30, b"checkpoint_total_bytes failed");
         };
+
         let Ok(written) = encode_checkpoint_into(&hdr, &payload_buf[..sz], &mut img_buf) else {
             fail(31, b"encode_checkpoint_into failed");
         };
+
         if written as u64 != expected_total || !written.is_multiple_of(SECTOR_BYTES) {
             fail(32, b"checkpoint size alignment mismatch");
         }
@@ -219,6 +234,7 @@ fn verify_checkpoint_codec_exhaustive() {
         let Ok((dec_hdr, dec_payload)) = verify_checkpoint_bytes(&img_buf[..written], id) else {
             fail(33, b"verify_checkpoint_bytes failed");
         };
+
         if dec_hdr != hdr || dec_payload != &payload_buf[..sz] {
             fail(34, b"checkpoint roundtrip mismatch");
         }
@@ -255,6 +271,7 @@ fn verify_checkpoint_codec_exhaustive() {
         {
             fail(38, b"expected BodyChecksumMismatch on trailer");
         }
+
         if sz > 0 {
             let mut pflip = img_buf;
             pflip[CKPT_HEADER_BYTES + sz / 2] ^= 0x04;
@@ -308,8 +325,10 @@ fn cleanup_dir(dir_path: &[u8], files: &[&[u8]]) {
         for f in files {
             let _ = unlink_at_sync(dfd, *f, carbyne_path::UnlinkFlags::NONE);
         }
+
         let _ = sys::close_fd(fd);
     }
+
     let _ = unlink_at_sync(
         DirFd::AT_FDCWD,
         dir_path,
@@ -329,13 +348,16 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
     let Ok(mut map) = MemoryMap::with_config(4 * 1024 * 1024, cfg) else {
         fail(50, b"MemoryMap failed");
     };
+
     let mut arena = map.arena();
     let Ok(pool_val) = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(8, 4096)) else {
         fail(51, b"IoPool alloc failed");
     };
+
     let Ok(pool_mut) = arena.alloc_val(pool_val) else {
         fail(51, b"IoPool box failed");
     };
+
     let pool: &_ = pool_mut;
 
     let done = core::cell::Cell::new(false);
@@ -351,6 +373,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         }
         Err(_) => fail(52, b"UringReactor init failed"),
     };
+
     let ctx = reactor.ctx();
 
     let Ok(dir) = open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE) else {
@@ -365,6 +388,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Some(buf) = pool.acquire_one() else {
             fail(54, b"pool empty");
         };
+
         let (open_res, mut buf) = RecordLog::open_or_recover(
             ctx,
             dir_ref,
@@ -379,6 +403,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok((mut wal, rep)) = open_res else {
             fail(55, b"fresh open_or_recover failed");
         };
+
         if rep.last_lsn != 0 || rep.scanned_records != 0 {
             fail(56, b"fresh WAL should be empty");
         }
@@ -402,6 +427,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok(r1) = a1 else {
             fail(57, b"append LSN 1 failed");
         };
+
         if r1.lsn != 1 || r1.byte_offset != 0 {
             fail(58, b"LSN 1 metadata mismatch");
         }
@@ -482,6 +508,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
                 payload: b"rec_013",
             },
         ];
+
         let (bres, b2) = wal
             .append_batch(ctx, buf, &entries, SyncMode::DataSync, None)
             .await;
@@ -489,9 +516,11 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok(br) = bres else {
             fail(59, b"append_batch failed");
         };
+
         if br.first_lsn != 2 || br.last_lsn != 13 || br.count != 12 {
             fail(60, b"append_batch result mismatch");
         }
+
         let batch_last_hash = br.last_record_hash;
         if let (Some(b), Some(a)) = (pf_before, page_fault_counts().ok())
             && a.major != b.major
@@ -505,9 +534,11 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok(report) = scrub_out else {
             fail(62, b"scrub failed");
         };
+
         if report.scanned_records != 13 || report.last_lsn != 13 || report.highest_term != 3 {
             fail(63, b"scrub report mismatch");
         }
+
         let _ = wal.close(ctx).await;
 
         // Phase B: Inject a torn trailing 137-byte sub-sector at EOF -> verify clean tail truncation.
@@ -520,6 +551,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok(f) = f_res else {
             fail(66, b"reopen for torn tail injection failed");
         };
+
         buf.clear();
         let _ = buf.resize_zeroed(137);
         buf.as_mut_slice().fill(0xCC);
@@ -528,6 +560,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         if w_res.is_err() {
             fail(67, b"torn tail write failed");
         }
+
         let _ = ctx.fsync(&f, false, None).await;
         let _ = ctx.close_raw(f.into_raw(), None).await;
 
@@ -545,6 +578,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
                 if rec.header.lsn != replayed {
                     return Err(Errno::EINVAL);
                 }
+
                 Ok(())
             },
         )
@@ -553,6 +587,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok((mut wal, rep)) = rec_res else {
             fail(68, b"torn-tail recovery failed");
         };
+
         if replayed != 13
             || rep.last_lsn != 13
             || rep.prev_hash != batch_last_hash
@@ -572,6 +607,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
             payload_len: large_payload_len as u64,
             format_version: 1,
         };
+
         let (comp_res, b7) = compact_wal_with_checkpoint(
             ctx,
             dir_ref,
@@ -585,6 +621,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
                 for (i, b) in dst.iter_mut().enumerate() {
                     *b = ((off + (i as u64)).wrapping_mul(31) & 0xFF) as u8;
                 }
+
                 Ok(())
             },
         )
@@ -593,6 +630,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         if comp_res.is_err() {
             fail(70, b"compact_wal_with_checkpoint failed");
         }
+
         if wal.next_offset() != 0 || wal.last_lsn() != 13 {
             fail(71, b"post-compaction WAL state mismatch");
         }
@@ -612,6 +650,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
                 payload: b"post_compact_15",
             },
         ];
+
         let (p_res, b8) = wal
             .append_batch(ctx, buf, &post, SyncMode::DataSync, None)
             .await;
@@ -619,6 +658,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         if p_res.is_err() {
             fail(72, b"post-compaction append_batch failed");
         }
+
         let _ = wal.close(ctx).await;
 
         // Phase D: Load verified multi-chunk checkpoint + recover compacted WAL, then inject mid-log
@@ -638,6 +678,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
                         return Err(Errno::EIO);
                     }
                 }
+
                 verified_bytes += chunk.len() as u64;
                 Ok(())
             },
@@ -647,6 +688,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok(Some(hdr)) = ck_res else {
             fail(75, b"load_verified multi-chunk checkpoint failed");
         };
+
         if hdr.lsn != 13 || verified_bytes != 6000 {
             fail(76, b"loaded checkpoint metadata or payload length mismatch");
         }
@@ -668,6 +710,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
                 if rec.header.lsn != 13 + post_replayed {
                     return Err(Errno::EINVAL);
                 }
+
                 Ok(())
             },
         )
@@ -676,9 +719,11 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok((wal, rep)) = w_res else {
             fail(77, b"post-compaction WAL recovery failed");
         };
+
         if post_replayed != 2 || rep.last_lsn != 15 || rep.highest_term != 4 {
             fail(78, b"post-compaction recovery report mismatch");
         }
+
         let _ = wal.close(ctx).await;
 
         // Corrupt byte 100 of sector 0 (LSN 14) while sector 1 (LSN 15) remains valid.
@@ -689,6 +734,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         let Ok(f) = f_res else {
             fail(79, b"reopen for mid-log corruption failed");
         };
+
         buf.clear();
         let _ = buf.resize_zeroed(16);
         buf.as_mut_slice().fill(0xFF);
@@ -697,6 +743,7 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
         if cw.is_err() {
             fail(80, b"corrupt write failed");
         }
+
         let _ = ctx.fsync(&f, false, None).await;
         let _ = ctx.close_raw(f.into_raw(), None).await;
 
@@ -722,9 +769,11 @@ fn verify_linux_uring_e2e(args: &ProcessArgs) {
             }) => {}
             _ => fail(81, b"expected MidLogCorruption at offset 0, lsn 14"),
         }
+
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         done_ref.set(true);
     });
+
     if reactor.run_until_done().is_err() || !done.get() {
         fail(82, b"reactor E2E did not complete");
     }
@@ -744,4 +793,5 @@ fn main(args: ProcessArgs) -> i32 {
     let _ = carbyne_sys::write_stdout_all(b"storage_suite ok\n");
     0
 }
+
 carbyne_sys::entry!(main);

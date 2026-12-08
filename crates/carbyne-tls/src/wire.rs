@@ -5,23 +5,31 @@ use carbyne_collections::CapError;
 
 /// TLS 1.3 record header length (`type: u8, legacy_version: u16, length: u16`).
 pub const RECORD_HEADER_LEN: usize = 5;
+
 /// Maximum TLS 1.3 plaintext fragment length (RFC 8446 §5.1).
 pub const MAX_PLAINTEXT_LEN: usize = 16_384;
+
 /// Maximum TLS 1.3 inner plaintext overhead (1B content type + up to 255B padding, RFC 8446 §5.2).
 pub const MAX_INNER_OVERHEAD: usize = 256;
+
 /// AEAD authentication tag length for all TLS 1.3 cipher suites.
 pub const AEAD_TAG_LEN: usize = 16;
+
 /// Maximum TLS 1.3 ciphertext record payload (`2^14 + 256`, RFC 8446 §5.2).
 pub const MAX_CIPHERTEXT_LEN: usize = MAX_PLAINTEXT_LEN + MAX_INNER_OVERHEAD;
+
 /// Maximum total encrypted record size on the wire (`5 + 16_640`).
 pub const MAX_RECORD_WIRE_LEN: usize = RECORD_HEADER_LEN + MAX_CIPHERTEXT_LEN;
+
 /// Maximum reassembled handshake message size (48 KiB, fits multi-cert ML-DSA-87 chains).
 pub const MAX_HANDSHAKE_MSG_LEN: usize = 49_152;
 
 /// Legacy TLS record version `0x0303` (TLS 1.2) used in TLS 1.3 record headers.
 pub const LEGACY_VERSION_TLS12: u16 = 0x0303;
+
 /// Legacy TLS 1.0 record version `0x0301` permitted on initial `ClientHello` record (RFC 8446 §5.1).
 pub const LEGACY_VERSION_TLS10: u16 = 0x0301;
+
 /// TLS 1.3 protocol version in `supported_versions` extension (`0x0304`).
 pub const TLS_VERSION_13: u16 = 0x0304;
 
@@ -33,6 +41,7 @@ pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
 
 /// RFC 8446 §4.1.3 TLS 1.2 downgrade protection sentinel in `ServerHello.random[24..32]`.
 pub const DOWNGRADE_SENTINEL_TLS12: [u8; 8] = [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01];
+
 /// RFC 8446 §4.1.3 TLS 1.1/1.0 downgrade protection sentinel in `ServerHello.random[24..32]`.
 pub const DOWNGRADE_SENTINEL_TLS11: [u8; 8] = [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00];
 
@@ -188,8 +197,10 @@ impl AlertDescription {
 pub enum CipherSuite {
     /// `TLS_AES_256_GCM_SHA384` (0x1302) — default first (CNSA 2.0 + 256-bit PQ symmetric).
     TlsAes256GcmSha384 = 0x1302,
+
     /// `TLS_CHACHA20_POLY1305_SHA256` (0x1303).
     TlsChaCha20Poly1305Sha256 = 0x1303,
+
     /// `TLS_AES_128_GCM_SHA256` (0x1301).
     TlsAes128GcmSha256 = 0x1301,
 }
@@ -253,12 +264,16 @@ impl CipherSuite {
 pub enum NamedGroup {
     /// Hybrid X25519 + ML-KEM-768 (`0x11EC`, RFC 10024 — default).
     X25519MlKem768 = 0x11EC,
+
     /// Pure post-quantum ML-KEM-1024 (`0x0202`, CNSA 2.0 / FIPS 203).
     MlKem1024 = 0x0202,
+
     /// Classical X25519 (`0x001D`, RFC 8446).
     X25519 = 0x001D,
+
     /// Classical NIST P-256 / `secp256r1` (`0x0017`, RFC 8446).
     Secp256r1 = 0x0017,
+
     /// Classical NIST P-384 / `secp384r1` (`0x0018`, RFC 8446).
     Secp384r1 = 0x0018,
 }
@@ -342,8 +357,10 @@ pub enum SignatureScheme {
     RsaPssPssSha256 = 0x0809,
     RsaPssPssSha384 = 0x080A,
     RsaPssPssSha512 = 0x080B,
+
     /// Allowed ONLY in `signature_algorithms_cert` (X.509 chains), FORBIDDEN in `CertificateVerify`.
     RsaPkcs1Sha256 = 0x0401,
+
     RsaPkcs1Sha384 = 0x0501,
     RsaPkcs1Sha512 = 0x0601,
 }
@@ -430,6 +447,7 @@ impl SignatureScheme {
 pub enum CertificateCompressionAlgorithm {
     /// RFC 1950 Zlib (`0x0001`).
     Zlib = 0x0001,
+
     /// RFC 8878 Zstandard (`0x0003`).
     Zstd = 0x0003,
 }
@@ -458,6 +476,7 @@ impl CertificateCompressionAlgorithm {
 pub mod psk_mode {
     /// PSK-only key establishment (no ephemeral DH/KEM — NOT accepted by `carbyne-tls`).
     pub const PSK_KE: u8 = 0;
+
     /// PSK with (EC)DHE / PQ-KEM key establishment (forward-secret; mandatory in `carbyne-tls`).
     pub const PSK_DHE_KE: u8 = 1;
 }
@@ -512,6 +531,7 @@ impl<'a> WireReader<'a> {
         let Some((&b, rest)) = self.rem.split_first() else {
             return None;
         };
+
         self.rem = rest;
         Some(b)
     }
@@ -521,6 +541,7 @@ impl<'a> WireReader<'a> {
         let Some((chunk, rest)) = self.rem.split_first_chunk::<2>() else {
             return None;
         };
+
         self.rem = rest;
         Some(u16::from_be_bytes(*chunk))
     }
@@ -530,6 +551,7 @@ impl<'a> WireReader<'a> {
         let Some((&[b0, b1, b2], rest)) = self.rem.split_first_chunk::<3>() else {
             return None;
         };
+
         self.rem = rest;
         Some(((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize))
     }
@@ -539,6 +561,7 @@ impl<'a> WireReader<'a> {
         let Some((head, tail)) = self.rem.split_at_checked(len) else {
             return None;
         };
+
         self.rem = tail;
         Some(head)
     }
@@ -548,6 +571,7 @@ impl<'a> WireReader<'a> {
         let Some(len) = self.read_u8() else {
             return None;
         };
+
         self.read_bytes(len as usize)
     }
 
@@ -556,6 +580,7 @@ impl<'a> WireReader<'a> {
         let Some(len) = self.read_u16() else {
             return None;
         };
+
         self.read_bytes(len as usize)
     }
 
@@ -564,6 +589,7 @@ impl<'a> WireReader<'a> {
         let Some(len) = self.read_u24() else {
             return None;
         };
+
         self.read_bytes(len)
     }
 }
@@ -583,12 +609,14 @@ pub fn put_u24(buf: &mut ByteBuf<'_>, v: usize) -> Result<(), CapError> {
     if v > 0x00FF_FFFF {
         return Err(CapError);
     }
+
     #[allow(clippy::cast_possible_truncation)]
     let b = [
         ((v >> 16) & 0xFF) as u8,
         ((v >> 8) & 0xFF) as u8,
         (v & 0xFF) as u8,
     ];
+
     buf.put_slice(&b).map(|_| ())
 }
 
@@ -612,12 +640,14 @@ pub fn patch_u24_len(buf: &mut ByteBuf<'_>, pos: usize) -> Result<(), CapError> 
     if body_len > 0x00FF_FFFF {
         return Err(CapError);
     }
+
     #[allow(clippy::cast_possible_truncation)]
     let b = [
         ((body_len >> 16) & 0xFF) as u8,
         ((body_len >> 8) & 0xFF) as u8,
         (body_len & 0xFF) as u8,
     ];
+
     let slot = buf.as_mut_bytes().get_mut(pos..pos + 3).ok_or(CapError)?;
     slot.copy_from_slice(&b);
     Ok(())

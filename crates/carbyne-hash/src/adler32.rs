@@ -56,6 +56,7 @@ impl Adler32 {
                 a += u32::from(b7);
                 b += a;
             }
+
             for &byte in rem {
                 a += u32::from(byte);
                 b += a;

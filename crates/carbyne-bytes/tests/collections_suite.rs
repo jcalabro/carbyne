@@ -66,6 +66,7 @@ impl Rng {
         if bound == 0 {
             return 0;
         }
+
         (self.next_u64() as usize) % bound
     }
 }
@@ -105,11 +106,13 @@ impl Hasher for ConstHasher {
     fn finish(&self) -> u64 {
         self.0
     }
+
     fn write(&mut self, _bytes: &[u8]) {}
 }
 
 impl BuildHasher for ConstBuildHasher {
     type Hasher = ConstHasher;
+
     fn build_hasher(&self) -> ConstHasher {
         ConstHasher(self.0)
     }
@@ -129,6 +132,7 @@ fn test_fixed_vec(args: &ProcessArgs) -> Result<(), i32> {
         sv.is_empty() && sv.capacity() == 4 && sv.remaining() == 4,
         101,
     )?;
+
     check(sv.pop().is_none(), 102)?;
     check(sv.remove(0).is_none(), 103)?;
     check(sv.swap_remove(0).is_none(), 104)?;
@@ -212,6 +216,7 @@ fn test_fixed_vec(args: &ProcessArgs) -> Result<(), i32> {
         check(frozen.len() == 1 && frozen[0].id == 2, 141)?;
         check(drops.get() == 3, 142)?; // `into_slice` did not drop
     }
+
     check(drops.get() == 3, 143)?;
 
     // ZST with Drop
@@ -225,6 +230,7 @@ fn test_fixed_vec(args: &ProcessArgs) -> Result<(), i32> {
         let _ = zv.pop();
         check(zst_drops.get() == 1, 147)?;
     }
+
     check(zst_drops.get() == 5, 148)?;
 
     // Zero-capacity & OOM
@@ -232,10 +238,12 @@ fn test_fixed_vec(args: &ProcessArgs) -> Result<(), i32> {
     check(zv0.is_empty() && zv0.is_full(), 150)?;
     check(zv0.try_push(1) == Err(FullError(1)), 151)?;
     let rem_before = arena.remaining();
+
     check(
         arena.carve_vec::<u64>(1_000_000).err() == Some(AllocError::OutOfMemory),
         152,
     )?;
+
     check(arena.remaining() == rem_before, 153)?;
 
     // try_extend_array + Borrow/BorrowMut/Ord/Hash traits
@@ -245,6 +253,7 @@ fn test_fixed_vec(args: &ProcessArgs) -> Result<(), i32> {
         av.try_extend_array([10, 20, 30]) == Ok(&mut [10, 20, 30]),
         154,
     )?;
+
     check(av.try_extend_array([40, 50, 60, 70]) == Err(CapError), 155)?;
     check(av.as_slice() == [10, 20, 30], 156)?;
     BorrowMut::<[u32]>::borrow_mut(&mut av)[1] = 25;
@@ -254,6 +263,7 @@ fn test_fixed_vec(args: &ProcessArgs) -> Result<(), i32> {
     let _ = bv.try_extend_array([10, 25, 31]);
     check(av < bv && av.cmp(&bv) == Ordering::Less, 158)?;
     let bh = FastBuildHasher::with_seed(123);
+
     check(
         bh.hash_one(&av) == bh.hash_one([10u32, 25, 30].as_slice()),
         159,
@@ -289,6 +299,7 @@ fn test_ring_buf(args: &ProcessArgs) -> Result<(), i32> {
     for i in 0u32..8 {
         rb.try_push(100 + i).map_err(|_| 209)?;
     }
+
     check(rb.is_full() && rb.len() == 8 && rb.remaining() == 0, 210)?;
     check(rb.try_push(999) == Err(FullError(999)), 211)?;
     check(rb.front() == Some(&100) && rb.back() == Some(&107), 212)?;
@@ -312,6 +323,7 @@ fn test_ring_buf(args: &ProcessArgs) -> Result<(), i32> {
         rb.try_enqueue_copied(&[1, 2, 3, 4, 5, 6]) == Err(CapError),
         219,
     )?;
+
     check(rb.len() == 3, 220)?;
     rb.try_enqueue_copied(&[200, 201, 202, 203, 204])
         .map_err(|_| 221)?;
@@ -330,12 +342,14 @@ fn test_ring_buf(args: &ProcessArgs) -> Result<(), i32> {
             dr.try_push(DropItem { drops: &drops, id })
                 .map_err(|_| 228)?;
         }
+
         check(dr.consume_front(2) == 2 && drops.get() == 2, 229)?;
         let popped = dr.pop();
         check(popped.is_some() && drops.get() == 2, 230)?;
         drop(popped);
         check(drops.get() == 3, 231)?;
     }
+
     check(drops.get() == 4, 232)?;
 
     // Non-Copy (without Drop) `dequeue_uninit`
@@ -344,12 +358,14 @@ fn test_ring_buf(args: &ProcessArgs) -> Result<(), i32> {
     for i in 10..14 {
         ncr.try_push(NonCopy(i)).map_err(|_| 234)?;
     }
+
     let mut nc_out = [const { MaybeUninit::<NonCopy>::uninit() }; 4];
     let slice = ncr.dequeue_uninit(&mut nc_out);
     check(
         slice == [NonCopy(10), NonCopy(11), NonCopy(12), NonCopy(13)],
         235,
     )?;
+
     check(ncr.is_empty(), 236)?;
 
     // Overflowing capacity request
@@ -362,10 +378,12 @@ fn test_ring_buf(args: &ProcessArgs) -> Result<(), i32> {
     let mut eq_a = arena.carve_ring::<u32>(4).map_err(|_| 238)?;
     let mut eq_b = arena.carve_ring::<u32>(8).map_err(|_| 239)?;
     check(eq_a.__set_empty_cursor(3), 240)?;
+
     for x in [11u32, 22, 33, 44] {
         eq_a.try_push(x).map_err(|_| 241)?;
         eq_b.try_push(x).map_err(|_| 242)?;
     }
+
     check(eq_a == eq_b, 243)?;
     let _ = eq_b.pop();
     check(eq_a != eq_b, 244)?;
@@ -391,6 +409,7 @@ fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
             bs.len() == blen && bs.is_empty() && bs.count_ones() == 0,
             303,
         )?;
+
         check(bs.count_zeros() == blen, 304)?;
         check(bs.try_set(blen) == Err(CapError), 305)?;
         check(!bs.contains(blen), 306)?;
@@ -398,6 +417,7 @@ fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
         bs.fill_all();
         check(bs.count_ones() == blen && bs.is_full(), 307)?;
         check(bs.first_zero().is_none(), 308)?;
+
         if blen > 0 {
             check(bs.first_one() == Some(0), 309)?;
         } else {
@@ -422,6 +442,7 @@ fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
     for (i, &id) in batch.iter().enumerate() {
         check(id as usize == i && bs.contains(i), 316)?;
     }
+
     let n2 = bs.claim_next_zeros(&mut batch);
     check(n2 == 30 && bs.is_full(), 317)?;
     check(bs.claim_next_zeros(&mut batch) == 0, 318)?;
@@ -440,15 +461,18 @@ fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
     let _ = b.set(65);
     let _ = b.set(69);
     a.union_with(&b);
+
     check(
         a.count_ones() == 3 && a.contains(1) && a.contains(65) && a.contains(69),
         324,
     )?;
+
     a.intersect_with(&b);
     check(
         a.count_ones() == 2 && !a.contains(1) && a.contains(65) && a.contains(69),
         325,
     )?;
+
     a.difference_with(&b);
     check(a.is_empty(), 326)?;
 
@@ -458,6 +482,7 @@ fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
     mbs.fill_all();
     mbs2.fill_all();
     check(mbs == mbs2, 329)?;
+
     let rel_ids = [
         0u32, 1, 2, 3, // 4 in full word 0
         63, 64, 65, 66, // crosses word 0 -> word 1
@@ -465,14 +490,17 @@ fn test_bit_set(args: &ProcessArgs) -> Result<(), i32> {
         192, 195, 199, 200, // 3 in partial tail word 3 + 1 OOB (200)
         999, // remainder OOB
     ];
+
     mbs.release_batch(&rel_ids);
     check(mbs != mbs2, 330)?;
     check(mbs.count_zeros() == 15, 331)?;
+
     for &id in &rel_ids {
         if (id as usize) < 200 {
             check(!mbs.contains(id as usize), 332)?;
         }
     }
+
     check(
         assert_fused(mbs.iter_ones()) && assert_fused(mbs.iter_zeros()),
         333,
@@ -512,6 +540,7 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
         kb.index() == ka.index() && kb.generation() != ka.generation(),
         411,
     )?;
+
     check(sm.get(ka).is_none(), 412)?; // ABA blocked!
     check(sm.get(kb) == Some(&222), 413)?;
 
@@ -527,25 +556,30 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
         sm.get_disjoint_mut([kb, kb]).err() == Some(DisjointError::DuplicateKey),
         419,
     )?;
+
     check(
         sm.get_disjoint_mut([kb, ka]).err() == Some(DisjointError::InvalidKey),
         420,
     )?;
+
     {
         let [rb, rd] = sm.get_disjoint_mut([kb, kd]).map_err(|_| 421)?;
         *rb += 1;
         *rd += 1;
     }
+
     check(sm.get(kb) == Some(&223) && sm.get(kd) == Some(&445), 422)?;
 
     // Batch remove + batch insert
     check(sm.remove_batch(&[ka, kb, kc, kb]) == 2, 423)?;
     check(sm.len() == 2, 424)?;
     let mut batch_keys = [const { MaybeUninit::<SlotKey>::uninit() }; 3];
+
     check(
         sm.insert_batch_with(&mut batch_keys, |i| i as u64).is_err(),
         425,
     )?;
+
     check(sm.len() == 2, 426)?; // transactional!
     let inserted = sm
         .insert_batch_with(&mut batch_keys[..2], |i| 700 + i as u64)
@@ -571,6 +605,7 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
         let _ = dsm.remove(k1);
         check(drops.get() == 1, 432)?;
     }
+
     check(drops.get() == 2, 433)?;
 
     let rem_before = arena.remaining();
@@ -578,6 +613,7 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
         arena.carve_slot_map::<[u64; 16]>(100_000).err() == Some(AllocError::OutOfMemory),
         434,
     )?;
+
     check(arena.remaining() == rem_before, 435)?;
 
     // Regression: SlotMap::clear() ABA immunity across both pre-removed and live-at-clear keys!
@@ -608,6 +644,7 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
             csm.is_empty() && csm.remaining() == 4 && clear_drops.get() == 3,
             441,
         )?;
+
         // Repeated clear on empty map must not corrupt free_stack or generations
         csm.clear();
         check(csm.is_empty() && csm.remaining() == 4, 442)?;
@@ -628,6 +665,7 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
                 444,
             )?;
         }
+
         check(
             csm.get(pre_rm).is_none()
                 && csm.get(live_a).is_none()
@@ -635,6 +673,7 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
                 && csm.remove(live_a).is_none(),
             445,
         )?;
+
         let fk0 = fresh[0];
         let fk1 = fresh[1];
         check(csm.remove_batch(&[live_a, fk0, fk0, fk1]) == 2, 446)?;
@@ -671,6 +710,7 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
     for i in 0u64..14 {
         check(t.try_insert(i, i * 10) == Ok(None), 507)?;
     }
+
     check(t.is_full(), 508)?;
     // Overwriting existing key when full MUST succeed!
     check(t.try_insert(7, 777) == Ok(Some(70)), 509)?;
@@ -689,6 +729,7 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
     for i in 0u64..28 {
         check(ct.try_insert(i, i + 1000) == Ok(None), 514)?;
     }
+
     for round in 0u64..churn_rounds {
         let evict = round;
         let add = round + 28;
@@ -696,9 +737,11 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
         check(ct.try_insert(add, add + 1000) == Ok(None), 516)?;
         check(ct.len() == 28, 517)?;
     }
+
     for k in churn_rounds..(churn_rounds + 28) {
         check(ct.get(&k) == Some(&(k + 1000)), 518)?;
     }
+
     check(
         ct.get(&0).is_none() && ct.get(&(churn_rounds - 1)).is_none(),
         519,
@@ -711,6 +754,7 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
         let _ = ta.try_insert(i * 13, i);
         let _ = tb.try_insert(i * 13, i);
     }
+
     let mut ia = ta.iter();
     let mut ib = tb.iter();
     for _ in 0..32 {
@@ -731,6 +775,7 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
                 },
             );
         }
+
         // Overwrite drops old value
         let old = dt
             .try_insert(
@@ -749,6 +794,7 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
         dt.rehash_in_place();
         check(drops.get() == 2, 528)?;
     }
+
     check(drops.get() == 17, 529)?;
 
     let rem_before = arena.remaining();
@@ -756,6 +802,7 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
         arena.carve_table::<u64, [u64; 32]>(100_000, 1).err() == Some(AllocError::OutOfMemory),
         530,
     )?;
+
     check(arena.remaining() == rem_before, 531)?;
 
     // Verify FastBuildHasher is explicitly seeded
@@ -769,6 +816,7 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
         h_raw.write(b"");
         check(h_raw.finish() != raw_fin, 533)?;
         check(bh.hash_one(("a", "")) != bh.hash_one(("", "a")), 534)?;
+
         check(
             bh.hash_one([1u8, 2, 3, 4, 5, 6, 7].as_slice())
                 != bh.hash_one([1u8, 2, 3, 4, 5, 6, 7, 7].as_slice()),
@@ -806,6 +854,7 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
             h.write(&sample[..len]);
             *slot = h.finish();
         }
+
         for i in 0..hashes.len() {
             for j in (i + 1)..hashes.len() {
                 check(hashes[i] != hashes[j], 538)?;
@@ -824,16 +873,20 @@ fn test_fixed_table(args: &ProcessArgs) -> Result<(), i32> {
         k2.try_push_str("beta").map_err(|_| 543)?;
         check(str_tbl.try_insert(k1, 10) == Ok(None), 544)?;
         check(str_tbl.try_insert(k2, 20) == Ok(None), 545)?;
+
         check(
             str_tbl.contains_key("alpha") && str_tbl.get("alpha") == Some(&10),
             546,
         )?;
+
         if let Some(v) = str_tbl.get_mut("beta") {
             *v = 25;
         }
+
         check(str_tbl.remove("beta") == Some(25), 547)?;
         str_tbl.clear();
         check(str_tbl.is_empty() && str_tbl.get("alpha").is_none(), 548)?;
+
         check(
             assert_fused(str_tbl.iter()) && assert_fused(str_tbl.iter_mut()),
             549,
@@ -880,14 +933,17 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
         check(r.read_u32_be() == Some(0xcafe_babe), 618)?;
         check(r.read_u64_le() == Some(0x0123_4567_89ab_cdef), 619)?;
         check(r.read_u64_be() == Some(0xfedc_ba98_7654_3210), 620)?;
+
         check(
             r.read_u128_le() == Some(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210),
             621,
         )?;
+
         check(
             r.read_u128_be() == Some(0x1111_2222_3333_4444_5555_6666_7777_8888),
             622,
         )?;
+
         check(r.is_empty(), 623)?;
         // Sad path: reading past EOF returns None without panicking
         check(
@@ -907,15 +963,18 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
         bb.clear();
         check(bb.put_dec_u64(100) == Ok(&b"100"[..]), 629)?;
         bb.clear();
+
         check(
             bb.put_dec_u64(u64::MAX) == Ok(&b"18446744073709551615"[..]),
             630,
         )?;
+
         bb.clear();
         check(
             bb.put_dec_i64(i64::MIN) == Ok(&b"-9223372036854775808"[..]),
             631,
         )?;
+
         bb.clear();
         check(bb.put_dec_i64(-1) == Ok(&b"-1"[..]), 632)?;
         bb.clear();
@@ -923,6 +982,7 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
         bb.clear();
         check(bb.put_hex_u64(0xdead_beef) == Ok(&b"deadbeef"[..]), 634)?;
         bb.clear();
+
         check(
             bb.put_hex_upper_u64(u64::MAX) == Ok(&b"FFFFFFFFFFFFFFFF"[..]),
             635,
@@ -934,6 +994,7 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
             .put_cstr_from_bytes(b"/var/lib/carbyne/wal")
             .map_err(|_| 636)?;
         check(cstr.to_bytes() == b"/var/lib/carbyne/wal", 637)?;
+
         check(
             bb.put_cstr_from_bytes(b"abc\0def") == Err(CStrError::InteriorNul),
             638,
@@ -948,12 +1009,14 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
             0, 1, 2, 3, 7, 8, 14, 15, 16, 17, 23, 30, 31, 32, 33, 47, 48, 49, 62, 63, 64, 65, 79,
             80, 88, 89,
         ];
+
         for &pos in nul_positions {
             probe_buf[pos] = 0;
             check(
                 bb.put_cstr_from_bytes(&probe_buf[..=pos]) == Err(CStrError::InteriorNul),
                 639,
             )?;
+
             probe_buf[pos] = b'x';
         }
 
@@ -962,6 +1025,7 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
             tiny.put_cstr_from_bytes(b"1234") == Err(CStrError::CapacityExceeded),
             641,
         )?;
+
         check(tiny.is_empty(), 642)?;
 
         // ByteReader read_until & read_cstr (happy + sad)
@@ -971,6 +1035,7 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
             r2.read_cstr().map(core::ffi::CStr::to_bytes) == Some(&b"beta"[..]),
             644,
         )?;
+
         check(r2.read_until(b':').is_none(), 645)?; // unchanged
         check(r2.read_cstr().is_none(), 646)?; // unchanged
         check(r2.as_slice() == b"gamma", 647)?;
@@ -1008,11 +1073,13 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
         let spare = bb.spare_capacity_mut();
         let _ = spare[0].write(b'R');
         let _ = spare[1].write(b'C');
+
         #[allow(unsafe_code)]
         // SAFETY: First 2 bytes of `bb` were initialized via `spare_capacity_mut()`.
         unsafe {
             bb.set_len(2);
         }
+
         check(bb.as_bytes() == b"RC", 667)?;
 
         // Verify 10^k boundaries (k = 0..=19) against core::fmt::Write + exact CapError bounds
@@ -1022,6 +1089,7 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
         let pow10_exponents: &[u32] = &[
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
         ];
+
         for &exp_k in pow10_exponents {
             let pow10 = 10u64.saturating_pow(exp_k);
             for cand in [pow10.saturating_sub(1), pow10, pow10.saturating_add(1)] {
@@ -1042,6 +1110,7 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
                         670,
                     )?;
                 }
+
                 let mut exact = ByteBuf::from_uninit_slice(&mut tight_raw[..exp.len()]);
                 check(
                     exact.put_dec_u64(cand) == Ok(exp) && exact.remaining() == 0,
@@ -1143,6 +1212,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                                 model[j] = model[j + 1];
                                 j += 1;
                             }
+
                             mlen -= 1;
                             check(got == Some(exp), 709)?;
                         } else {
@@ -1155,6 +1225,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         for b in &mut batch[..batch_len] {
                             *b = rng.next_u64();
                         }
+
                         let copied = vec.extend_copied(&batch[..batch_len]);
                         let exp = batch_len.min(cap - mlen);
                         check(copied == exp, 711)?;
@@ -1177,9 +1248,11 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                                 w += 1;
                             }
                         }
+
                         mlen = w;
                     }
                 }
+
                 check(vec.as_slice() == &model[..mlen], 712)?;
             }
         }
@@ -1222,6 +1295,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         for b in &mut batch[..blen] {
                             *b = rng.next_u64();
                         }
+
                         let enq = rb.enqueue_copied(&batch[..blen]);
                         let exp = blen.min(cap - mlen);
                         check(enq == exp, 718)?;
@@ -1246,6 +1320,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         mlen -= exp;
                     }
                 }
+
                 check(rb.len() == mlen, 721)?;
                 let (s1, s2) = rb.as_slices();
                 check(
@@ -1281,6 +1356,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         let mut out = [0u32; 16];
                         let got = bs.claim_next_zeros(&mut out[..want]);
                         let mut exp_count = 0usize;
+
                         for (i, m) in model.iter_mut().take(bits).enumerate() {
                             if !*m && exp_count < want {
                                 *m = true;
@@ -1288,6 +1364,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                                 exp_count += 1;
                             }
                         }
+
                         check(got == exp_count, 727)?;
                     }
                     _ => {
@@ -1298,6 +1375,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                                 ones += 1;
                             }
                         }
+
                         check(bs.count_ones() == ones, 729)?;
                     }
                 }
@@ -1320,6 +1398,7 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         let v = rng.next_u64();
                         let live = keys[..cap].iter().filter(|x| x.is_some()).count();
                         let res = sm.try_insert(v);
+
                         if live < cap {
                             let k = res.map_err(|_| 731)?;
                             let slot = keys[..cap].iter_mut().find(|x| x.is_none()).ok_or(732)?;
@@ -1401,9 +1480,11 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
                         let exp = model[..cap].iter().find_map(|e| {
                             e.and_then(|(k, v)| if k == key { Some(v) } else { None })
                         });
+
                         check(tbl.get(&key).copied() == exp, 745)?;
                     }
                 }
+
                 check(tbl.len() == mlen, 746)?;
             }
         }
@@ -1434,6 +1515,7 @@ fn run_prefaulted_collections_pass(
         check(tbl.try_insert(1, 2) == Ok(None), 823)?;
         check(tbl.get(&1) == Some(&2), 824)?;
     }
+
     let flt1 = carbyne_sys::page_fault_counts().map_err(|_| 825)?;
     Ok((
         flt1.minor.saturating_sub(flt0.minor),
@@ -1471,6 +1553,7 @@ fn test_guard_pages_and_zero_faults(args: &ProcessArgs) -> Result<(), i32> {
         if len >= 16 {
             check(r.read_u128_le().is_some(), 807)?;
         }
+
         let mut fh = FastHasher::with_seed(0x42);
         fh.write(tail);
         let _ = core::hint::black_box(fh.finish());
@@ -1512,6 +1595,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
         vec.is_empty() && vec.capacity() == 4 && vec.remaining() == 4,
         900,
     )?;
+
     check(vec.pop().is_none() && vec.remove(0).is_none(), 901)?;
     let _ = vec.try_push(10).map_err(|_| 902)?;
     let _ = vec.try_push(30).map_err(|_| 903)?;
@@ -1559,6 +1643,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
                 .try_push(DropItem { drops: &drops, id })
                 .map_err(|_| 927)?;
         }
+
         let mut it = dv.into_iter();
         check(it.next().map(|x| x.id) == Some(1), 928)?;
         check(it.next_back().map(|x| x.id) == Some(4), 929)?;
@@ -1566,6 +1651,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
         check(it.len() == 2, 931)?;
         // Remaining 2 items (ids 2, 3) dropped when `it` drops.
     }
+
     check(drops.get() == 4, 932)?;
 
     let zst_drops = Cell::new(0usize);
@@ -1576,6 +1662,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
         let _ = zv.remove(0);
         check(zst_drops.get() == 1, 935)?;
     }
+
     check(zst_drops.get() == 2, 936)?;
 
     // Zero-capacity InlineVec edge case
@@ -1590,6 +1677,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
     let mut oracle = [0u32; 16];
     let mut olen = 0usize;
     let iters = if cfg!(miri) { 64 } else { 10_000 };
+
     for _ in 0..iters {
         let op = rng.next_usize(6);
         match op {
@@ -1608,6 +1696,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
                 let idx = rng.next_usize(olen + 2);
                 let val = u32::try_from(rng.next_usize(1000)).unwrap_or(0);
                 let res = iv.try_insert(idx, val);
+
                 if olen < 16 && idx <= olen {
                     check(res.is_ok(), 942)?;
                     let mut pos = olen;
@@ -1615,6 +1704,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
                         oracle[pos] = oracle[pos - 1];
                         pos -= 1;
                     }
+
                     oracle[idx] = val;
                     olen += 1;
                 } else {
@@ -1640,6 +1730,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
                         oracle[pos] = oracle[pos + 1];
                         pos += 1;
                     }
+
                     olen -= 1;
                 } else {
                     check(got.is_none(), 947)?;
@@ -1662,15 +1753,18 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
                 let pivot = u32::try_from(rng.next_usize(1000)).unwrap_or(0);
                 iv.retain(|x| *x >= pivot);
                 let mut write_idx = 0usize;
+
                 for read_idx in 0..olen {
                     if oracle[read_idx] >= pivot {
                         oracle[write_idx] = oracle[read_idx];
                         write_idx += 1;
                     }
                 }
+
                 olen = write_idx;
             }
         }
+
         check(iv.as_slice() == &oracle[..olen], 950)?;
     }
 
@@ -1681,6 +1775,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
         s_copy == "Hello" && s_copy.len() == 5 && s_copy.remaining() == 11,
         952,
     )?;
+
     s.try_push_str(", ").map_err(|_| 953)?;
     s.try_push_char('🦀').map_err(|_| 954)?;
     check(s.as_str() == "Hello, 🦀" && s.len() == 11, 955)?;
@@ -1712,6 +1807,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
         tiny.put_dec_i64(-123) == Err(CapError) && tiny.is_empty(),
         967,
     )?;
+
     let mut fmt_s = InlineStr::<16>::new();
     write!(fmt_s, "n={}", 42).map_err(|_| 968)?;
     check(fmt_s == "n=42", 969)?;
@@ -1752,14 +1848,17 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
         check(br.peek_bits(64) == Ok(0xDEAD_BEEF_CAFE_BABE), 1017)?;
         check(br.read_bits(64) == Ok(0xDEAD_BEEF_CAFE_BABE), 1018)?;
         check(br.read_bits(0) == Ok(0), 1019)?;
+
         check(
             br.read_bits(59) == Ok(0x123_4567_89AB_CDEF & ((1u64 << 59) - 1)),
             1020,
         )?;
+
         check(br.read_aligned_bytes(4) == Ok(b"SYNC".as_slice()), 1021)?;
         check(br.read_bits(3) == Ok(0b101), 1022)?;
         // Remaining 5 padding bits must all be 1s from `finish_one_padded`
         check(br.align_to_byte() == 0b1_1111, 1023)?;
+
         check(
             br.is_empty() && br.read_bit() == Err(BitError::UnexpectedEof),
             1024,
@@ -1774,6 +1873,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
             let mut widths = [0u32; 64];
             let mut vals = [0u64; 64];
             let mut total_bits = 0usize;
+
             for i in 0..64 {
                 let w = (rng.next_u64() % 65) as u32;
                 let mask = if w == 64 {
@@ -1783,19 +1883,23 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
                 } else {
                     (1u64 << w) - 1
                 };
+
                 widths[i] = w;
                 vals[i] = rng.next_u64() & mask;
                 total_bits += w as usize;
             }
+
             let exact_bytes = total_bits.div_ceil(8);
             let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
             // Exact capacity fit check
             let mut exact_buf = ByteBuf::from_uninit_slice(&mut raw[..exact_bytes]);
+
             {
                 let mut bw = BitWriter::new(&mut exact_buf, order);
                 for i in 0..64 {
                     bw.write_bits(vals[i], widths[i]).map_err(|_| 1025)?;
                 }
+
                 check(bw.bits_written() == total_bits, 1026)?;
                 let n = bw.finish_zero_padded().map_err(|_| 1027)?;
                 check(n == exact_bytes, 1028)?;
@@ -1806,8 +1910,10 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
                 if i % 7 == 0 && widths[i] > 0 {
                     check(br.peek_bits(widths[i]) == Ok(vals[i]), 1029)?;
                 }
+
                 check(br.read_bits(widths[i]) == Ok(vals[i]), 1030)?;
             }
+
             check(br.align_to_byte() == 0, 1031)?;
             check(br.is_empty(), 1032)?;
 
@@ -1817,6 +1923,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
             for &w in &widths[..32] {
                 skipped += w as usize;
             }
+
             br2.skip_bits(skipped).map_err(|_| 1033)?;
             check(br2.bit_position() == skipped, 1034)?;
             for i in 32..64 {
@@ -1829,13 +1936,16 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
     for v in [0i32, -1, 1, -2, 2, i32::MIN, i32::MAX, -123_456, 789_012] {
         check(zigzag_decode_i32(zigzag_encode_i32(v)) == v, 1040)?;
     }
+
     for v in [0i64, -1, 1, -2, 2, i64::MIN, i64::MAX, -9_876_543_210, 42] {
         check(zigzag_decode_i64(zigzag_encode_i64(v)) == v, 1041)?;
     }
+
     check(
         bit_width_u32(0) == 0 && bit_width_u32(1) == 1 && bit_width_u32(u32::MAX) == 32,
         1042,
     )?;
+
     check(
         bit_width_u64(0) == 0 && bit_width_u64(1) == 1 && bit_width_u64(u64::MAX) == 64,
         1043,
@@ -1850,6 +1960,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
         25, 26, 27, 28, 29, 30, 31, 32,
     ];
+
     for &width in u32_widths {
         let mask = if width == 32 {
             u32::MAX
@@ -1858,6 +1969,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
         } else {
             (1u32 << width) - 1
         };
+
         let mut src = [0u32; 37];
         for s in &mut src {
             #[allow(clippy::cast_possible_truncation)]
@@ -1865,30 +1977,36 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
                 *s = (rng.next_u64() as u32) & mask;
             }
         }
+
         let mut enc = ByteBuf::from_uninit_slice(&mut enc_raw);
         let written = bitpack_encode_u32(&src, width, &mut enc).map_err(|_| 1045)?;
         check(
             written == columnar::bitpack_encoded_len(src.len(), width).unwrap_or(usize::MAX),
             1046,
         )?;
+
         let mut dec = [0xFFFF_FFFFu32; 37];
         let consumed = bitpack_decode_u32(enc.as_bytes(), width, &mut dec).map_err(|_| 1047)?;
         check(consumed == written && dec == src, 1048)?;
     }
+
     // Out-of-range value & invalid width errors
     let mut enc = ByteBuf::from_uninit_slice(&mut enc_raw);
     check(
         bitpack_encode_u32(&[8], 3, &mut enc) == Err(ColumnarError::ValueOutOfRange),
         1049,
     )?;
+
     check(
         bitpack_encode_u32(&[0], 33, &mut enc) == Err(ColumnarError::InvalidBitWidth),
         1050,
     )?;
+
     check(
         bitpack_encode_u64(&[16], 4, &mut enc) == Err(ColumnarError::ValueOutOfRange),
         1051,
     )?;
+
     check(
         bitpack_encode_u64(&[0], 65, &mut enc) == Err(ColumnarError::InvalidBitWidth),
         1052,
@@ -1908,6 +2026,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
         25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
         48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
     ];
+
     for &width in u64_widths {
         let mask = if width == 64 {
             u64::MAX
@@ -1916,10 +2035,12 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
         } else {
             (1u64 << width) - 1
         };
+
         let mut src = [0u64; 33];
         for s in &mut src {
             *s = rng.next_u64() & mask;
         }
+
         enc.clear();
         let written = bitpack_encode_u64(&src, width, &mut enc).map_err(|_| 1054)?;
         let mut dec = [u64::MAX; 33];
@@ -1957,6 +2078,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
     for (i, slot) in ts.iter_mut().enumerate() {
         *slot = 1_700_000_000_000 + (i as u64) * 1_000;
     }
+
     enc.clear();
     let ts_bytes = delta_bitpack_encode_u64(&ts, &mut enc).map_err(|_| 1064)?;
     check(ts_bytes <= 20, 1065)?;
@@ -1974,11 +2096,13 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
         let w = delta_bitpack_encode_u64(slice, &mut enc).map_err(|_| 1068)?;
         let mut out = [0u64; 8];
         let (cnt, used) = delta_bitpack_decode_u64(enc.as_bytes(), &mut out).map_err(|_| 1069)?;
+
         check(
             cnt == slice.len() && used == w && &out[..cnt] == slice,
             1070,
         )?;
     }
+
     for slice in [
         &[][..],
         &[i64::MIN][..],
@@ -1988,6 +2112,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
         let w = delta_bitpack_encode_i64(slice, &mut enc).map_err(|_| 1071)?;
         let mut out = [0i64; 8];
         let (cnt, used) = delta_bitpack_decode_i64(enc.as_bytes(), &mut out).map_err(|_| 1072)?;
+
         check(
             cnt == slice.len() && used == w && &out[..cnt] == slice,
             1073,
@@ -2008,22 +2133,26 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
             0xFF
         };
     }
+
     enc.clear();
     let rle_written = rle_encode_bytes(&rle_in, &mut enc).map_err(|_| 1075)?;
     check(rle_written < 100, 1076)?;
     let mut dec_raw = [const { MaybeUninit::<u8>::uninit() }; 320];
     let mut dec_buf = ByteBuf::from_uninit_slice(&mut dec_raw);
     let rle_dec = rle_decode_bytes(enc.as_bytes(), &mut dec_buf).map_err(|_| 1077)?;
+
     check(
         rle_dec == rle_in.len() && dec_buf.as_bytes() == rle_in,
         1078,
     )?;
+
     // Truncated byte RLE errors atomically
     let saved_len = dec_buf.len();
     check(
         rle_decode_bytes(&[0x85], &mut dec_buf) == Err(ColumnarError::UnexpectedEof),
         1079,
     )?;
+
     check(dec_buf.len() == saved_len, 1080)?;
 
     // 7. Hybrid RLE/BitPack for u32 & u64 (all-zero, constant, mixed runs+random, full width)
@@ -2045,6 +2174,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
             }
         };
     }
+
     enc.clear();
     let h32_w = rle_bitpack_encode_u32(&h32, &mut enc).map_err(|_| 1082)?;
     let mut h32_out = [0u32; 128];
@@ -2062,6 +2192,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
             0xDEAD_BEEF
         };
     }
+
     enc.clear();
     let h64_w = rle_bitpack_encode_u64(&h64, &mut enc).map_err(|_| 1085)?;
     let mut h64_out = [0u64; 96];
@@ -2099,17 +2230,21 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
         test_bit_set(args)?;
         test_slot_map(args)?;
     }
+
     if miri_part == 0 || miri_part == 2 {
         test_fixed_table(args)?;
         test_bytes_and_str(args)?;
         test_inline_vec_and_str()?;
     }
+
     if miri_part == 0 || miri_part == 3 {
         test_bit_io_and_columnar()?;
     }
+
     if miri_part == 0 || miri_part == 4 {
         test_differential_fuzz(args)?;
     }
+
     #[cfg(not(miri))]
     test_guard_pages_and_zero_faults(args)?;
     Ok(())

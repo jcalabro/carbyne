@@ -49,6 +49,7 @@ impl<'a, E: Copy> EventWheel<'a, E> {
             TimerWheelError::Alloc(a) => a,
             TimerWheelError::ZeroTick => AllocError::LayoutOverflow,
         })?;
+
         Ok(Self {
             wheel,
             total_pushed: 0,

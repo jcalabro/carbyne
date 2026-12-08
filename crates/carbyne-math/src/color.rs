@@ -212,12 +212,14 @@ impl Rgba8 {
             [b'#', rest @ ..] => rest,
             _ => raw,
         };
+
         match *hex {
             [r, g, b] => {
                 let (Some(r), Some(g), Some(b)) = (hex_nibble(r), hex_nibble(g), hex_nibble(b))
                 else {
                     return Err(ColorError::InvalidHexDigit);
                 };
+
                 Ok(Self::rgb(r * 17, g * 17, b * 17))
             }
             [r, g, b, a] => {
@@ -226,6 +228,7 @@ impl Rgba8 {
                 else {
                     return Err(ColorError::InvalidHexDigit);
                 };
+
                 Ok(Self::rgba(r * 17, g * 17, b * 17, a * 17))
             }
             [r0, r1, g0, g1, b0, b1] => {
@@ -234,6 +237,7 @@ impl Rgba8 {
                 else {
                     return Err(ColorError::InvalidHexDigit);
                 };
+
                 Ok(Self::rgb(r, g, b))
             }
             [r0, r1, g0, g1, b0, b1, a0, a1] => {
@@ -245,6 +249,7 @@ impl Rgba8 {
                 ) else {
                     return Err(ColorError::InvalidHexDigit);
                 };
+
                 Ok(Self::rgba(r, g, b, a))
             }
             _ => Err(ColorError::InvalidLength),
@@ -263,6 +268,7 @@ impl Rgba8 {
         out[4] = hex(self.g);
         out[5] = hex(self.b >> 4);
         out[6] = hex(self.b);
+
         let len = if self.a == 255 {
             7
         } else {
@@ -270,6 +276,7 @@ impl Rgba8 {
             out[8] = hex(self.a);
             9
         };
+
         core::str::from_utf8(out.get(..len).unwrap_or(b"#000000")).unwrap_or("#000000")
     }
 
@@ -291,9 +298,11 @@ impl Rgba8 {
         if self.a == 255 {
             return self;
         }
+
         if self.a == 0 {
             return dst;
         }
+
         self.to_linear().over(dst.to_linear()).to_srgb8()
     }
 }
@@ -332,6 +341,7 @@ impl LinearRgba {
         if out_a <= 0.0 {
             return Self::new(0.0, 0.0, 0.0, 0.0);
         }
+
         let inv_out = 1.0 / out_a;
         Self {
             r: (self.r * self.a + dst.r * dst.a * inv_sa) * inv_out,
@@ -463,11 +473,13 @@ impl Hsl {
         if d == 0.0 {
             return Self::new(0.0, 0.0, l, f32::from(c.a) / 255.0);
         }
+
         let s = if l > 0.5 {
             d / (2.0 - max - min)
         } else {
             d / (max + min)
         };
+
         let mut h = if max == r {
             (g - b) / d + if g < b { 6.0 } else { 0.0 }
         } else if max == g {
@@ -475,6 +487,7 @@ impl Hsl {
         } else {
             (r - g) / d + 4.0
         };
+
         h *= 60.0;
         Self::new(h, s, l, f32::from(c.a) / 255.0)
     }
@@ -487,6 +500,7 @@ impl Hsl {
         let c = (1.0 - crate::libm::fabsf(2.0 * l - 1.0)) * s;
         let x = c * (1.0 - crate::libm::fabsf((h / 60.0) % 2.0 - 1.0));
         let m = l - 0.5 * c;
+
         let (r1, g1, b1) = if h < 60.0 {
             (c, x, 0.0)
         } else if h < 120.0 {
@@ -500,6 +514,7 @@ impl Hsl {
         } else {
             (c, 0.0, x)
         };
+
         Rgba8 {
             r: roundf((r1 + m) * 255.0).clamp(0.0, 255.0) as u8,
             g: roundf((g1 + m) * 255.0).clamp(0.0, 255.0) as u8,

@@ -15,8 +15,10 @@ pub enum DiffOp {
         b_start: usize,
         len: usize,
     },
+
     /// Delete `a[a_start..a_start + len]`.
     Delete { a_start: usize, len: usize },
+
     /// Insert `b[b_start..b_start + len]`.
     Insert { b_start: usize, len: usize },
 }
@@ -26,6 +28,7 @@ pub enum DiffOp {
 pub enum DiffError {
     /// Destination arena ran out of space.
     Alloc(AllocError),
+
     /// Caller scratch buffer ran out of space.
     ScratchExhausted,
 }
@@ -72,6 +75,7 @@ impl<'s> OpCollector<'s> {
                 len
             }
         };
+
         if op_len == 0 {
             return Ok(());
         }
@@ -97,6 +101,7 @@ impl<'s> OpCollector<'s> {
                         b_start: b0,
                         len: l0 + l1,
                     };
+
                     return Ok(());
                 }
                 (
@@ -113,6 +118,7 @@ impl<'s> OpCollector<'s> {
                         a_start: a0,
                         len: l0 + l1,
                     };
+
                     return Ok(());
                 }
                 (
@@ -129,6 +135,7 @@ impl<'s> OpCollector<'s> {
                         b_start: b0,
                         len: l0 + l1,
                     };
+
                     return Ok(());
                 }
                 _ => {}
@@ -138,6 +145,7 @@ impl<'s> OpCollector<'s> {
         let Some(slot) = self.buf.get_mut(self.len) else {
             return Err(DiffError::ScratchExhausted);
         };
+
         *slot = op;
         self.len += 1;
         Ok(())
@@ -159,6 +167,7 @@ impl<'s> OpCollector<'s> {
                         if del_len == 0 {
                             del_start = a_start;
                         }
+
                         del_len += len;
                         j += 1;
                     }
@@ -166,6 +175,7 @@ impl<'s> OpCollector<'s> {
                         if ins_len == 0 {
                             ins_start = b_start;
                         }
+
                         ins_len += len;
                         j += 1;
                     }
@@ -182,8 +192,10 @@ impl<'s> OpCollector<'s> {
                             len: del_len,
                         };
                     }
+
                     write += 1;
                 }
+
                 if ins_len > 0 {
                     if let Some(slot) = self.buf.get_mut(write) {
                         *slot = DiffOp::Insert {
@@ -191,13 +203,16 @@ impl<'s> OpCollector<'s> {
                             len: ins_len,
                         };
                     }
+
                     write += 1;
                 }
+
                 let removed = j - write;
                 if removed > 0 {
                     self.buf.copy_within(j..self.len, write);
                     self.len -= removed;
                 }
+
                 i = write;
             } else {
                 i = j.max(i + 1);
@@ -238,6 +253,7 @@ fn find_middle_snake<T: Eq>(
     if let Some(slot) = vf.get_mut((offset + 1) as usize) {
         *slot = 0;
     }
+
     if let Some(slot) = vb.get_mut((offset + 1) as usize) {
         *slot = 0;
     }
@@ -255,6 +271,7 @@ fn find_middle_snake<T: Eq>(
             } else {
                 vf.get((offset + k - 1) as usize).copied().unwrap_or(0) + 1
             };
+
             let y_start = x_start - k;
 
             let mut x = x_start;
@@ -271,6 +288,7 @@ fn find_middle_snake<T: Eq>(
                 x += adv;
                 y += adv;
             }
+
             if let Some(slot) = vf.get_mut((offset + k) as usize) {
                 *slot = x;
             }
@@ -287,6 +305,7 @@ fn find_middle_snake<T: Eq>(
                     );
                 }
             }
+
             k += 2;
         }
 
@@ -302,6 +321,7 @@ fn find_middle_snake<T: Eq>(
             } else {
                 vb.get((offset + k - 1) as usize).copied().unwrap_or(0) + 1
             };
+
             let by_start = bx_start - k;
 
             let mut bx = bx_start;
@@ -322,6 +342,7 @@ fn find_middle_snake<T: Eq>(
                 bx += adv;
                 by += adv;
             }
+
             if let Some(slot) = vb.get_mut((offset + k) as usize) {
                 *slot = bx;
             }
@@ -337,6 +358,7 @@ fn find_middle_snake<T: Eq>(
                     return (x, y, u, v);
                 }
             }
+
             k += 2;
         }
     }
@@ -360,6 +382,7 @@ fn myers_recurse<T: Eq>(
     while prefix < min_len && a.get(prefix) == b.get(prefix) {
         prefix += 1;
     }
+
     if prefix > 0 {
         out.push(DiffOp::Equal {
             a_start: a_off,
@@ -405,6 +428,7 @@ fn myers_recurse<T: Eq>(
                 a_start: a_rem_off,
                 len: a_mid.len(),
             })?;
+
             out.push(DiffOp::Insert {
                 b_start: b_rem_off,
                 len: b_mid.len(),
@@ -419,6 +443,7 @@ fn myers_recurse<T: Eq>(
                 vb,
                 out,
             )?;
+
             if u > x {
                 out.push(DiffOp::Equal {
                     a_start: a_rem_off + x,
@@ -426,6 +451,7 @@ fn myers_recurse<T: Eq>(
                     len: u - x,
                 })?;
             }
+
             myers_recurse(
                 a_mid.get(u..).unwrap_or(&[]),
                 a_rem_off + u,
@@ -445,6 +471,7 @@ fn myers_recurse<T: Eq>(
             len: suffix,
         })?;
     }
+
     Ok(())
 }
 
@@ -491,6 +518,7 @@ pub fn myers_diff_in<'a, T: Eq>(
             len: 0,
         },
     )?;
+
     dest.copy_from_slice(final_slice);
     Ok(dest)
 }
@@ -551,6 +579,7 @@ fn patience_recurse<T: Eq + Hash>(
     while prefix < min_len && a.get(prefix) == b.get(prefix) {
         prefix += 1;
     }
+
     if prefix > 0 {
         out.push(DiffOp::Equal {
             a_start: a_off,
@@ -616,10 +645,12 @@ fn patience_recurse<T: Eq + Hash>(
                     slot.a_count = 1;
                     break;
                 }
+
                 if slot.hash == h && a_mid.get(slot.a_idx as usize) == Some(item) {
                     slot.a_count = slot.a_count.saturating_add(1);
                     break;
                 }
+
                 idx = (idx + 1) & mask;
             }
         }
@@ -632,13 +663,16 @@ fn patience_recurse<T: Eq + Hash>(
                 if slot.is_empty() {
                     break;
                 }
+
                 if slot.hash == h && a_mid.get(slot.a_idx as usize) == Some(item) {
                     if slot.b_count == 0 {
                         slot.b_idx = j as u32;
                     }
+
                     slot.b_count = slot.b_count.saturating_add(1);
                     break;
                 }
+
                 idx = (idx + 1) & mask;
             }
         }
@@ -657,6 +691,7 @@ fn patience_recurse<T: Eq + Hash>(
                 if slot.is_empty() {
                     break;
                 }
+
                 if slot.hash == h && a_mid.get(slot.a_idx as usize) == Some(item) {
                     if slot.a_count == 1
                         && slot.b_count == 1
@@ -666,8 +701,10 @@ fn patience_recurse<T: Eq + Hash>(
                         *m = (slot.a_idx, slot.b_idx);
                         match_count += 1;
                     }
+
                     break;
                 }
+
                 idx = (idx + 1) & mask;
             }
         }
@@ -689,24 +726,29 @@ fn patience_recurse<T: Eq + Hash>(
                 // Lower-bound binary search on `pile_tops[..num_piles]`
                 let mut lo = 0usize;
                 let mut hi = num_piles;
+
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
                     let mid_m = pile_tops.get(mid).copied().unwrap_or(0);
                     let mid_b = matches.get(mid_m).map_or(0, |p| p.1);
+
                     if mid_b < b_val {
                         lo = mid + 1;
                     } else {
                         hi = mid;
                     }
                 }
+
                 if lo > 0
                     && let Some(prev) = prev_link.get_mut(m_idx)
                 {
                     *prev = pile_tops.get(lo - 1).copied().unwrap_or(usize::MAX);
                 }
+
                 if let Some(slot) = pile_tops.get_mut(lo) {
                     *slot = m_idx;
                 }
+
                 if lo == num_piles {
                     num_piles += 1;
                 }
@@ -721,6 +763,7 @@ fn patience_recurse<T: Eq + Hash>(
                 if let (Some(dst), Some(&(ai, bi))) = (lis.get_mut(slot_idx), matches.get(cur)) {
                     *dst = (ai as usize, bi as usize);
                 }
+
                 cur = prev_link.get(cur).copied().unwrap_or(usize::MAX);
             }
 
@@ -739,14 +782,17 @@ fn patience_recurse<T: Eq + Hash>(
                         out,
                     )?;
                 }
+
                 out.push(DiffOp::Equal {
                     a_start: a_rem_off + ai,
                     b_start: b_rem_off + bi,
                     len: 1,
                 })?;
+
                 prev_a = ai + 1;
                 prev_b = bi + 1;
             }
+
             if prev_a < a_mid.len() || prev_b < b_mid.len() {
                 myers_recurse(
                     a_mid.get(prev_a..).unwrap_or(&[]),
@@ -768,6 +814,7 @@ fn patience_recurse<T: Eq + Hash>(
             len: suffix,
         })?;
     }
+
     Ok(())
 }
 
@@ -813,6 +860,7 @@ pub fn patience_diff_in<'a, T: Eq + Hash>(
             len: 0,
         },
     )?;
+
     dest.copy_from_slice(final_slice);
     Ok(dest)
 }
@@ -827,6 +875,7 @@ fn put_usize_dec(mut n: usize, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     if n == 0 {
         return out.put_u8(b'0');
     }
+
     while n > 0 && i > 0 {
         i -= 1;
         #[allow(clippy::cast_possible_truncation)]
@@ -834,11 +883,14 @@ fn put_usize_dec(mut n: usize, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
         if let Some(slot) = buf.get_mut(i) {
             *slot = digit;
         }
+
         n /= 10;
     }
+
     if let Some(slice) = buf.get(i..) {
         let _ = out.put_slice(slice)?;
     }
+
     Ok(())
 }
 
@@ -875,6 +927,7 @@ pub fn format_unified_diff(
         while let Some(DiffOp::Equal { .. }) = ops.get(idx) {
             idx += 1;
         }
+
         if idx >= ops.len() {
             break;
         }
@@ -883,6 +936,7 @@ pub fn format_unified_diff(
         let hunk_first = idx;
         let mut hunk_last = idx;
         let mut scan = idx + 1;
+
         while scan < ops.len() {
             match ops.get(scan).copied() {
                 Some(DiffOp::Equal { len, .. }) => {
@@ -950,6 +1004,7 @@ pub fn format_unified_diff(
             a_count += len;
             b_count += len;
         }
+
         for op_idx in hunk_first..=hunk_last {
             match ops.get(op_idx).copied() {
                 Some(DiffOp::Equal {
@@ -960,9 +1015,11 @@ pub fn format_unified_diff(
                     if a_start_opt.is_none() {
                         a_start_opt = Some(a_start);
                     }
+
                     if b_start_opt.is_none() {
                         b_start_opt = Some(b_start);
                     }
+
                     a_count += len;
                     b_count += len;
                 }
@@ -970,26 +1027,31 @@ pub fn format_unified_diff(
                     if a_start_opt.is_none() {
                         a_start_opt = Some(a_start);
                     }
+
                     a_count += len;
                 }
                 Some(DiffOp::Insert { b_start, len }) => {
                     if b_start_opt.is_none() {
                         b_start_opt = Some(b_start);
                     }
+
                     b_count += len;
                 }
                 None => {}
             }
         }
+
         if let Some((ta, tb, len)) = trail_ctx
             && len > 0
         {
             if a_start_opt.is_none() {
                 a_start_opt = Some(ta);
             }
+
             if b_start_opt.is_none() {
                 b_start_opt = Some(tb);
             }
+
             a_count += len;
             b_count += len;
         }
@@ -1005,6 +1067,7 @@ pub fn format_unified_diff(
                 0
             }
         });
+
         let b_zero_pos = b_start_opt.unwrap_or_else(|| {
             if hunk_first > 0 {
                 match ops.get(hunk_first - 1).copied() {
@@ -1022,6 +1085,7 @@ pub fn format_unified_diff(
         } else {
             a_zero_pos + 1
         };
+
         let right_hdr_start = if b_count == 0 {
             b_zero_pos
         } else {
@@ -1044,9 +1108,11 @@ pub fn format_unified_diff(
                 if let Some(&line) = a.get(i) {
                     let _ = out.put_slice(line.as_bytes())?;
                 }
+
                 out.put_u8(b'\n')?;
             }
         }
+
         for op_idx in hunk_first..=hunk_last {
             match ops.get(op_idx).copied() {
                 Some(DiffOp::Equal { a_start, len, .. }) => {
@@ -1055,6 +1121,7 @@ pub fn format_unified_diff(
                         if let Some(&line) = a.get(i) {
                             let _ = out.put_slice(line.as_bytes())?;
                         }
+
                         out.put_u8(b'\n')?;
                     }
                 }
@@ -1064,6 +1131,7 @@ pub fn format_unified_diff(
                         if let Some(&line) = a.get(i) {
                             let _ = out.put_slice(line.as_bytes())?;
                         }
+
                         out.put_u8(b'\n')?;
                     }
                 }
@@ -1073,18 +1141,21 @@ pub fn format_unified_diff(
                         if let Some(&line) = b.get(i) {
                             let _ = out.put_slice(line.as_bytes())?;
                         }
+
                         out.put_u8(b'\n')?;
                     }
                 }
                 None => {}
             }
         }
+
         if let Some((ta, _, len)) = trail_ctx {
             for i in ta..(ta + len) {
                 out.put_u8(b' ')?;
                 if let Some(&line) = a.get(i) {
                     let _ = out.put_slice(line.as_bytes())?;
                 }
+
                 out.put_u8(b'\n')?;
             }
         }

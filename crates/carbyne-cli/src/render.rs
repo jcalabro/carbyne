@@ -13,6 +13,7 @@ pub const MAX_TABLE_COLS: usize = 32;
 pub enum Align {
     #[default]
     Left,
+
     Center,
     Right,
 }
@@ -22,13 +23,17 @@ pub enum Align {
 pub enum BorderStyle {
     /// Space-separated columns, no border glyphs.
     Plain,
+
     /// Pure 7-bit ASCII box (`+`, `-`, `|`).
     Ascii,
+
     /// Unicode box-drawing (`┌`, `─`, `┬`, `┐`, `│`, `├`, `┼`, `┤`, `└`, `┴`, `┘`).
     #[default]
     UnicodeBox,
+
     /// Unicode box-drawing with rounded outer corners (`╭`, `╮`, `╰`, `╯`).
     Rounded,
+
     /// GitHub-flavored Markdown pipe table.
     Markdown,
 }
@@ -93,6 +98,7 @@ fn put_spaces(count: usize, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     for _ in 0..count {
         out.put_u8(b' ')?;
     }
+
     Ok(())
 }
 
@@ -109,10 +115,12 @@ fn write_rule(
         if idx > 0 {
             let _ = out.put_slice(mid.as_bytes())?;
         }
+
         for _ in 0..(w + 2) {
             let _ = out.put_slice(fill.as_bytes())?;
         }
     }
+
     let _ = out.put_slice(right.as_bytes())?;
     out.put_u8(b'\n')
 }
@@ -130,6 +138,7 @@ fn write_cell(
         Align::Right => (pad, 0),
         Align::Center => (pad / 2, pad - pad / 2),
     };
+
     put_spaces(left_pad, out)?;
     let _ = out.put_slice(text.as_bytes())?;
     put_spaces(right_pad, out)
@@ -145,6 +154,7 @@ fn write_row(
     if let Some(v) = border_v {
         let _ = out.put_slice(v.as_bytes())?;
     }
+
     for (col_idx, &w) in widths.iter().enumerate() {
         let text = cells.get(col_idx).copied().unwrap_or("");
         let align = aligns.get(col_idx).copied().unwrap_or(Align::Left);
@@ -157,9 +167,11 @@ fn write_row(
             if col_idx > 0 {
                 let _ = out.put_slice(b"  ")?;
             }
+
             write_cell(text, w, align, out)?;
         }
     }
+
     out.put_u8(b'\n')
 }
 
@@ -178,6 +190,7 @@ pub fn render_table(
     for row in rows {
         ncols = ncols.max(row.len());
     }
+
     ncols = ncols.min(MAX_TABLE_COLS);
     if ncols == 0 {
         return Ok(0);
@@ -189,6 +202,7 @@ pub fn render_table(
             *w = (*w).max(visible_display_width(h));
         }
     }
+
     for row in rows {
         for (i, &cell) in row.iter().take(ncols).enumerate() {
             if let Some(w) = widths.get_mut(i) {
@@ -196,6 +210,7 @@ pub fn render_table(
             }
         }
     }
+
     let col_widths = widths.get(..ncols).unwrap_or(&[]);
 
     match style {
@@ -203,6 +218,7 @@ pub fn render_table(
             if !headers.is_empty() {
                 write_row(headers, col_widths, aligns, None, out)?;
             }
+
             for row in rows {
                 write_row(row, col_widths, aligns, None, out)?;
             }
@@ -215,6 +231,7 @@ pub fn render_table(
                     let align = aligns.get(i).copied().unwrap_or(Align::Left);
                     let dashes = w.max(3);
                     out.put_u8(b' ')?;
+
                     match align {
                         Align::Left => {
                             for _ in 0..dashes {
@@ -225,6 +242,7 @@ pub fn render_table(
                             for _ in 0..(dashes - 1) {
                                 out.put_u8(b'-')?;
                             }
+
                             out.put_u8(b':')?;
                         }
                         Align::Center => {
@@ -232,13 +250,17 @@ pub fn render_table(
                             for _ in 0..(dashes - 2) {
                                 out.put_u8(b'-')?;
                             }
+
                             out.put_u8(b':')?;
                         }
                     }
+
                     let _ = out.put_slice(b" |")?;
                 }
+
                 out.put_u8(b'\n')?;
             }
+
             for row in rows {
                 write_row(row, col_widths, aligns, Some("|"), out)?;
             }
@@ -249,14 +271,17 @@ pub fn render_table(
                 BorderStyle::Rounded => &ROUNDED_GLYPHS,
                 _ => &UNICODE_GLYPHS,
             };
+
             write_rule(col_widths, g.tl, g.tm, g.tr, g.h, out)?;
             if !headers.is_empty() {
                 write_row(headers, col_widths, aligns, Some(g.v), out)?;
                 write_rule(col_widths, g.ml, g.mm, g.mr, g.h, out)?;
             }
+
             for row in rows {
                 write_row(row, col_widths, aligns, Some(g.v), out)?;
             }
+
             write_rule(col_widths, g.bl, g.bm, g.br, g.h, out)?;
         }
     }
@@ -296,11 +321,13 @@ pub fn format_progress_bar(
     let start = out.len();
     let width = bar_width.max(1);
     let clamped = if total == 0 { 0 } else { current.min(total) };
+
     let total_eighths = if total == 0 {
         0u128
     } else {
         (u128::from(clamped) * (width as u128) * 8) / u128::from(total)
     };
+
     #[allow(clippy::cast_possible_truncation)]
     let full_cells = (total_eighths / 8) as usize;
     #[allow(clippy::cast_possible_truncation)]
@@ -329,6 +356,7 @@ pub fn format_progress_bar(
             out.put_u8(b'-')?;
         }
     }
+
     let _ = out.put_slice(b"] ")?;
     let pct = if total == 0 {
         0u64
@@ -337,6 +365,7 @@ pub fn format_progress_bar(
         let p = ((u128::from(clamped) * 100) / u128::from(total)) as u64;
         p
     };
+
     put_u64_padded3(pct, out)?;
     out.put_u8(b'%')?;
     Ok(out.len() - start)
@@ -359,6 +388,7 @@ pub fn format_sparkline(
         min_v = min_v.min(v);
         max_v = max_v.max(v);
     }
+
     let span = max_v.saturating_sub(min_v);
 
     for &v in values {
@@ -369,6 +399,7 @@ pub fn format_sparkline(
             let idx = ((u128::from(v - min_v) * 7) / u128::from(span)) as usize;
             idx.min(7)
         };
+
         if unicode {
             let glyph = SPARK_UNICODE.get(level).copied().unwrap_or("▁");
             let _ = out.put_slice(glyph.as_bytes())?;
@@ -377,5 +408,6 @@ pub fn format_sparkline(
             out.put_u8(ch)?;
         }
     }
+
     Ok(out.len() - start)
 }

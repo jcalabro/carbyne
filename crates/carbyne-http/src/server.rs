@@ -82,6 +82,7 @@ impl DateCache {
             self.last_unix_sec = sec;
             self.valid = true;
         }
+
         Some(&self.formatted)
     }
 
@@ -97,6 +98,7 @@ impl DateCache {
         if self.valid && self.last_mono_sec == mono_sec {
             return Some(self.formatted);
         }
+
         let unix_now = clock.unix_now();
         let unix_sec = unix_now.secs();
         if !self.valid || self.last_unix_sec != unix_sec {
@@ -105,6 +107,7 @@ impl DateCache {
             self.last_unix_sec = unix_sec;
             self.valid = true;
         }
+
         self.last_mono_sec = mono_sec;
         Some(self.formatted)
     }
@@ -114,16 +117,22 @@ impl DateCache {
 #[derive(Debug, Clone, Copy)]
 pub struct ServerConfig {
     pub limits: HttpLimits,
+
     /// Deadline for reading a complete request head (Slowloris defense -> `408 Request Timeout`).
     pub header_read_timeout: Duration,
+
     /// Idle keep-alive timeout between requests on persistent connections.
     pub idle_keepalive_timeout: Duration,
+
     /// Deadline for flushing a response buffer.
     pub write_timeout: Duration,
+
     /// Maximum requests served per HTTP/1.1 connection (`0` = unlimited).
     pub max_requests_per_conn: u32,
+
     /// Automatically emit RFC 9110 `date:` response header from explicit [`Clock`].
     pub emit_date_header: bool,
+
     /// Maximum buffered response body bytes in [`ResponseBuilder`] (`16 KiB` default).
     pub max_response_body_bytes: usize,
 }
@@ -227,6 +236,7 @@ impl<'a> ResponseBuilder<'a> {
         {
             return Err(HeaderError::ServerManaged);
         }
+
         let hv = HeaderValue::from_str_checked(value)?;
         self.headers.push(hn, hv)?;
         Ok(())
@@ -243,6 +253,7 @@ impl<'a> ResponseBuilder<'a> {
         if name.is_transport_managed() {
             return Err(HeaderError::ServerManaged);
         }
+
         self.headers.append_known(name, value)
     }
 
@@ -257,6 +268,7 @@ impl<'a> ResponseBuilder<'a> {
         if name.is_transport_managed() {
             return Err(HeaderError::ServerManaged);
         }
+
         self.headers.set_known(name, value)
     }
 
@@ -428,6 +440,7 @@ impl<'a> HttpServer<'a> {
         } else {
             None
         };
+
         Ok(Self {
             cfg,
             io_pool,
@@ -478,6 +491,7 @@ impl<'a> HttpServer<'a> {
                 max_rx_scratch.max(1),
             )?);
         }
+
         Ok(srv)
     }
 
@@ -522,6 +536,7 @@ impl<'a> HttpServer<'a> {
         if !self.cfg.emit_date_header {
             return None;
         }
+
         let mut cache = self.date_cache.get();
         let out = cache.get_for_instant(mono_now, clock);
         self.date_cache.set(cache);
@@ -550,9 +565,11 @@ impl<'a> HttpServer<'a> {
             if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
                 break;
             }
+
             if max_conns.is_some_and(|limit| accepted >= limit) {
                 break;
             }
+
             let accept_dl =
                 shutdown.map(|_| Deadline::after(ctx.now(), Duration::from_nanos(50_000_000)));
             match ctx.accept(listener, accept_dl.flatten()).await {
@@ -563,6 +580,7 @@ impl<'a> HttpServer<'a> {
                         let mut h = handler;
                         let _ = self.serve_connection(ctx, conn, clock, &mut h).await;
                     });
+
                     if spawned.is_err() {
                         let _ = ctx.close_raw(raw_handle, None).await;
                     }
@@ -589,6 +607,7 @@ impl<'a> HttpServer<'a> {
                 if self.active_connections() == 0 {
                     break;
                 }
+
                 let _ = ctx.sleep(Duration::from_nanos(25_000_000)).await;
             }
         }
@@ -619,6 +638,7 @@ impl<'a> HttpServer<'a> {
             let _ = ctx.close_raw(conn.raw_handle(), None).await;
             return stats;
         };
+
         let Some(tx_raw) = self.io_pool.acquire_one() else {
             drop(read_buf);
             let _ = ctx.close_raw(conn.raw_handle(), None).await;
@@ -652,10 +672,12 @@ impl<'a> HttpServer<'a> {
                         stats.requests_served,
                         handler,
                     );
+
                     if let Some(action) = act {
                         break action;
                     }
                 }
+
                 match ctx
                     .recv_into_stream(&conn, &mut stream, read_deadline)
                     .await
@@ -680,6 +702,7 @@ impl<'a> HttpServer<'a> {
                             )
                             .await;
                         }
+
                         break H1HeadAction::Close;
                     }
                     Err(_) => break H1HeadAction::Close,
@@ -692,10 +715,12 @@ impl<'a> HttpServer<'a> {
                     let Some(pool) = &self.h2_pool else {
                         break 'conn;
                     };
+
                     let limits = self.cfg.limits;
                     let Some(mut session) = pool.acquire_one_with(|| H2Session::new(limits)) else {
                         break 'conn;
                     };
+
                     stats.upgraded_to_h2 = true;
                     self.serve_h2_loop(
                         ctx,
@@ -732,6 +757,7 @@ impl<'a> HttpServer<'a> {
                     if !tx.flush_current(ctx, &conn, wdl).await {
                         break 'conn;
                     }
+
                     stats.requests_served += 1;
                     stats.upgraded_to_h2 = true;
                     self.serve_h2_loop(
@@ -774,11 +800,13 @@ impl<'a> HttpServer<'a> {
                     } else if !tx.flush_current(ctx, &conn, wdl).await {
                         break 'conn;
                     }
+
                     if let Some(extra) = overflow
                         && !tx.send_owned(ctx, &conn, extra, wdl).await
                     {
                         break 'conn;
                     }
+
                     stats.requests_served += 1;
                     if !keep_alive {
                         break 'conn;
@@ -812,6 +840,7 @@ impl<'a> HttpServer<'a> {
                     let Some(mut head_buf) = self.io_pool.acquire_one() else {
                         break 'conn;
                     };
+
                     if head_buf
                         .put_slice(stream.readable().get(..head_len).unwrap_or(&[]))
                         .is_err()
@@ -827,6 +856,7 @@ impl<'a> HttpServer<'a> {
                         .await;
                         break 'conn;
                     }
+
                     stream.consume(head_len);
 
                     if expect_continue {
@@ -835,6 +865,7 @@ impl<'a> HttpServer<'a> {
                             tb.clear();
                             let _ = tb.put_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
                         }
+
                         if !tx.flush_current(ctx, &conn, wdl).await {
                             break 'conn;
                         }
@@ -843,6 +874,7 @@ impl<'a> HttpServer<'a> {
                     let Some(mut body_buf) = self.io_pool.acquire_one() else {
                         break 'conn;
                     };
+
                     let body_res = read_h1_body(
                         ctx,
                         &conn,
@@ -870,17 +902,20 @@ impl<'a> HttpServer<'a> {
                             ) else {
                                 break 'conn;
                             };
+
                             drop(body_buf);
                             drop(head_buf);
                             let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
                             if !tx.flush_current(ctx, &conn, wdl).await {
                                 break 'conn;
                             }
+
                             if let Some(extra) = overflow
                                 && !tx.send_owned(ctx, &conn, extra, wdl).await
                             {
                                 break 'conn;
                             }
+
                             stats.requests_served += 1;
                             if !keep_alive {
                                 break 'conn;
@@ -927,6 +962,7 @@ impl<'a> HttpServer<'a> {
             {
                 break;
             }
+
             if let Some(limit) = max_conns
                 && accepted >= limit
             {
@@ -941,6 +977,7 @@ impl<'a> HttpServer<'a> {
                     let raw_handle = conn.raw_handle();
                     let conn_seed =
                         rng_seed.wrapping_add(accepted.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
                     let spawned = ctx.spawn(async move {
                         let mut h = handler;
                         let mut rng = Rng::from_seed(Seed::from_u64(conn_seed));
@@ -948,6 +985,7 @@ impl<'a> HttpServer<'a> {
                             .serve_tls_connection(ctx, conn, tls_cfg, clock, &mut rng, &mut h)
                             .await;
                     });
+
                     if spawned.is_err() {
                         let _ = ctx.close_raw(raw_handle, None).await;
                     }
@@ -973,6 +1011,7 @@ impl<'a> HttpServer<'a> {
                 if self.active_connections() == 0 {
                     break;
                 }
+
                 let _ = ctx.sleep(Duration::from_nanos(25_000_000)).await;
             }
         }
@@ -1007,6 +1046,7 @@ impl<'a> HttpServer<'a> {
             let _ = ctx.close_raw(conn.into_raw(), None).await;
             return stats;
         };
+
         let Some(mut tls_lease) = tls_pools.acquire_session() else {
             let _ = ctx.close_raw(conn.into_raw(), None).await;
             return stats;
@@ -1041,6 +1081,7 @@ impl<'a> HttpServer<'a> {
             let _ = ctx.close_raw(tcp.into_raw(), None).await;
             return stats;
         };
+
         let Some(tx_raw) = self.io_pool.acquire_one() else {
             drop(read_buf);
             let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
@@ -1132,10 +1173,12 @@ impl<'a> HttpServer<'a> {
                         stats.requests_served,
                         handler,
                     );
+
                     if let Some(action) = act {
                         break action;
                     }
                 }
+
                 match tls
                     .read_into_stream(ctx, self.io_pool, stream, read_deadline)
                     .await
@@ -1162,6 +1205,7 @@ impl<'a> HttpServer<'a> {
                             )
                             .await;
                         }
+
                         break H1HeadAction::Close;
                     }
                     Err(_) => break H1HeadAction::Close,
@@ -1211,9 +1255,11 @@ impl<'a> HttpServer<'a> {
                     {
                         break 'conn;
                     }
+
                     if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
                         break 'conn;
                     }
+
                     if let Some(extra) = overflow
                         && tls
                             .write_all(ctx, self.io_pool, extra.as_slice(), wdl)
@@ -1222,6 +1268,7 @@ impl<'a> HttpServer<'a> {
                     {
                         break 'conn;
                     }
+
                     stats.requests_served += 1;
                     if !keep_alive {
                         break 'conn;
@@ -1251,9 +1298,11 @@ impl<'a> HttpServer<'a> {
                         .await;
                         break 'conn;
                     }
+
                     let Some(mut head_buf) = self.io_pool.acquire_one() else {
                         break 'conn;
                     };
+
                     if head_buf
                         .put_slice(stream.readable().get(..head_len).unwrap_or(&[]))
                         .is_err()
@@ -1269,6 +1318,7 @@ impl<'a> HttpServer<'a> {
                         .await;
                         break 'conn;
                     }
+
                     stream.consume(head_len);
                     if expect_continue {
                         let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
@@ -1280,9 +1330,11 @@ impl<'a> HttpServer<'a> {
                             break 'conn;
                         }
                     }
+
                     let Some(mut body_buf) = self.io_pool.acquire_one() else {
                         break 'conn;
                     };
+
                     let body_res = read_h1_body_tls(
                         ctx,
                         self.io_pool,
@@ -1311,12 +1363,14 @@ impl<'a> HttpServer<'a> {
                             ) else {
                                 break 'conn;
                             };
+
                             drop(body_buf);
                             drop(head_buf);
                             let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
                             if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
                                 break 'conn;
                             }
+
                             if let Some(extra) = overflow
                                 && tls
                                     .write_all(ctx, self.io_pool, extra.as_slice(), wdl)
@@ -1325,6 +1379,7 @@ impl<'a> HttpServer<'a> {
                             {
                                 break 'conn;
                             }
+
                             stats.requests_served += 1;
                             if !keep_alive {
                                 break 'conn;
@@ -1365,6 +1420,7 @@ impl<'a> HttpServer<'a> {
             tb.write_with(|out| session.conn.encode_local_settings(out))
                 .is_ok()
         });
+
         if ok {
             let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
             if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
@@ -1384,24 +1440,29 @@ impl<'a> HttpServer<'a> {
                 stats,
                 handler,
             );
+
             if has_out {
                 let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
                 if !self.flush_tx_tls(ctx, tls, tx, wdl).await {
                     return;
                 }
             }
+
             if conn_closed {
                 return;
             }
+
             if more_pending_send {
                 continue;
             }
+
             if stream.readable_len() >= 9
                 && let Some(fh) = FrameHeader::decode(stream.readable())
                 && stream.readable_len() >= 9 + (fh.length as usize)
             {
                 continue;
             }
+
             let rdl = Deadline::after(ctx.now(), self.cfg.idle_keepalive_timeout);
             match tls.read_into_stream(ctx, self.io_pool, stream, rdl).await {
                 Ok(0) | Err(_) => return,
@@ -1420,9 +1481,11 @@ impl<'a> HttpServer<'a> {
         let Some(tb) = tx.buf_mut() else {
             return false;
         };
+
         if tb.is_empty() {
             return true;
         }
+
         let ok = tls
             .write_all(ctx, self.io_pool, tb.as_slice(), deadline)
             .await
@@ -1447,6 +1510,7 @@ impl<'a> HttpServer<'a> {
             })
             .is_ok()
         });
+
         if ok {
             let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
             let _ = self.flush_tx_tls(ctx, tls, tx, wdl).await;
@@ -1468,6 +1532,7 @@ impl<'a> HttpServer<'a> {
                 crate::transport::TransportError::PoolExhausted,
             ));
         };
+
         let mut stream = StreamBuf::new(read_buf);
         let deadline = Deadline::after(ctx.now(), self.cfg.header_read_timeout);
 
@@ -1482,6 +1547,7 @@ impl<'a> HttpServer<'a> {
                     }
                 }
             }
+
             match transport
                 .recv_into_stream(ctx, self.io_pool, &mut stream, deadline)
                 .await
@@ -1535,6 +1601,7 @@ impl<'a> HttpServer<'a> {
         let is_tls = tls_guard.is_some();
         let readable = stream.readable();
         let mut req_headers = Headers::<DEFAULT_MAX_HEADERS>::new();
+
         match parse_request_head_into(readable, &mut req_headers, &self.cfg.limits) {
             Ok(H1ParseStatus::NeedMore) => None,
             Ok(H1ParseStatus::H2PriorKnowledge) => Some(H1HeadAction::H2PriorKnowledge),
@@ -1544,6 +1611,7 @@ impl<'a> HttpServer<'a> {
                     if is_tls {
                         return Some(H1HeadAction::Error(H1Error::InvalidH2cUpgrade));
                     }
+
                     if head.framing == BodyFraming::None
                         && let Some(session) = self.try_prepare_h2c_upgrade(
                             &req_headers,
@@ -1575,6 +1643,7 @@ impl<'a> HttpServer<'a> {
                             .get_known(WellKnownHeader::Host)
                             .and_then(HeaderValue::as_str)
                     });
+
                     match verify_tls_http_authority(tls_cfg, tls_conn, auth_str, None) {
                         TlsHostCheck::Allowed => {}
                         TlsHostCheck::BadRequest => {
@@ -1610,6 +1679,7 @@ impl<'a> HttpServer<'a> {
                                     }
                                 }
                             }
+
                             return Some(H1HeadAction::StatusClose(
                                 StatusCode::MISDIRECTED_REQUEST,
                             ));
@@ -1633,17 +1703,20 @@ impl<'a> HttpServer<'a> {
                     else {
                         return Some(H1HeadAction::Error(H1Error::InvalidTarget));
                     };
+
                     let body = readable.get(head_len..head_len + body_len).unwrap_or(&[]);
                     let scheme = if is_tls {
                         Some("https")
                     } else {
                         head.target.scheme().or(Some("http"))
                     };
+
                     let authority = head.host.map(|a| a.as_str()).or_else(|| {
                         req_headers
                             .get_known(WellKnownHeader::Host)
                             .and_then(HeaderValue::as_str)
                     });
+
                     let req = Request {
                         version,
                         method: head.method,
@@ -1656,6 +1729,7 @@ impl<'a> HttpServer<'a> {
                         body,
                         peer_handle,
                     };
+
                     let Ok(overflow) = self.encode_h1_response_direct(
                         version,
                         is_head_req,
@@ -1668,6 +1742,7 @@ impl<'a> HttpServer<'a> {
                     ) else {
                         return Some(H1HeadAction::Close);
                     };
+
                     return Some(H1HeadAction::SendDirect {
                         consume_len: head_len + body_len,
                         expect_continue: false,
@@ -1727,11 +1802,13 @@ impl<'a> HttpServer<'a> {
         let date_hdr = self.cached_date(mono_now, clock);
         let mut scratch_guard = self.resp_scratch.borrow_mut();
         let mut resp_b = ResponseBuilder::new(&mut scratch_guard);
+
         let authority = host.map(|a| a.as_str()).or_else(|| {
             headers
                 .get_known(WellKnownHeader::Host)
                 .and_then(HeaderValue::as_str)
         });
+
         let req = Request {
             version: Version::Http11,
             method,
@@ -1744,6 +1821,7 @@ impl<'a> HttpServer<'a> {
             body: &[],
             peer_handle,
         };
+
         handler(&req, &mut resp_b);
 
         let ok = tx_buf.write_with(|out| {
@@ -1756,6 +1834,7 @@ impl<'a> HttpServer<'a> {
             {
                 return false;
             }
+
             let _ = finish_h2_response_into(
                 &mut session,
                 self.io_pool,
@@ -1765,12 +1844,15 @@ impl<'a> HttpServer<'a> {
                 &resp_b,
                 out,
             );
+
             true
         });
+
         if !ok {
             tx_buf.clear();
             return None;
         }
+
         Some(session)
     }
 
@@ -1816,6 +1898,7 @@ impl<'a> HttpServer<'a> {
                 )
             })
         });
+
         if head_res.is_err() {
             return Err(());
         }
@@ -1863,6 +1946,7 @@ impl<'a> HttpServer<'a> {
         else {
             return Err(());
         };
+
         let mut norm_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
         let clean_path = normalize_request_path(head.target.path(), &mut norm_raw).ok_or(())?;
         let scheme = if is_tls {
@@ -1870,11 +1954,13 @@ impl<'a> HttpServer<'a> {
         } else {
             head.target.scheme().or(Some("http"))
         };
+
         let authority = head.host.map(|a| a.as_str()).or_else(|| {
             req_headers
                 .get_known(WellKnownHeader::Host)
                 .and_then(HeaderValue::as_str)
         });
+
         let req = Request {
             version,
             method: head.method,
@@ -1887,6 +1973,7 @@ impl<'a> HttpServer<'a> {
             body: body_slice,
             peer_handle,
         };
+
         self.encode_h1_response_direct(
             version,
             is_head_req,
@@ -1925,6 +2012,7 @@ impl<'a> HttpServer<'a> {
                 })
                 .is_ok()
         });
+
         if ok {
             let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
             let _ = tx.flush_current(ctx, conn, wdl).await;
@@ -1953,6 +2041,7 @@ impl<'a> HttpServer<'a> {
                 tb.write_with(|out| session.conn.encode_local_settings(out))
                     .is_ok()
             });
+
             if ok {
                 let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
                 if !tx.flush_current(ctx, conn, wdl).await {
@@ -2024,6 +2113,7 @@ impl<'a> HttpServer<'a> {
         let Some(tx_buf) = tx.buf_mut() else {
             return (false, true, false);
         };
+
         tx_buf.clear();
 
         let (conn_closed, more_pending) = tx_buf.write_with(|out_buf| {
@@ -2037,6 +2127,7 @@ impl<'a> HttpServer<'a> {
                     conn_closed = true;
                     break;
                 };
+
                 match event {
                     Some(H2Event::Data {
                         stream_id,
@@ -2064,9 +2155,11 @@ impl<'a> HttpServer<'a> {
                                     overflow = true;
                                 }
                             }
+
                             if consumed > 0 {
                                 stream.consume(consumed);
                             }
+
                             if overflow {
                                 let _ = session.pending_reqs.swap_remove(pos);
                                 let _ = session.conn.send_rst_stream(
@@ -2089,6 +2182,7 @@ impl<'a> HttpServer<'a> {
                                     conn_closed = true;
                                     break;
                                 }
+
                                 stats.requests_served += 1;
                             }
                         } else if consumed > 0 {
@@ -2099,6 +2193,7 @@ impl<'a> HttpServer<'a> {
                         if consumed > 0 {
                             stream.consume(consumed);
                         }
+
                         match other {
                             Some(H2Event::RequestHeaders {
                                 stream_id,
@@ -2126,6 +2221,7 @@ impl<'a> HttpServer<'a> {
                                         conn_closed = true;
                                         break;
                                     }
+
                                     if !end_stream {
                                         let _ = session.conn.send_rst_stream(
                                             stream_id,
@@ -2133,6 +2229,7 @@ impl<'a> HttpServer<'a> {
                                             out_buf,
                                         );
                                     }
+
                                     stats.requests_served += 1;
                                 } else if end_stream {
                                     let date_hdr = self.cached_date(mono_now, clock);
@@ -2146,6 +2243,7 @@ impl<'a> HttpServer<'a> {
                                         conn_closed = true;
                                         break;
                                     }
+
                                     stats.requests_served += 1;
                                 } else if !self.queue_pending_h2_req(session, stream_id, out_buf) {
                                     let _ = session.conn.send_rst_stream(
@@ -2175,6 +2273,7 @@ impl<'a> HttpServer<'a> {
                                         conn_closed = true;
                                         break;
                                     }
+
                                     stats.requests_served += 1;
                                 }
                             }
@@ -2187,6 +2286,7 @@ impl<'a> HttpServer<'a> {
                                 {
                                     let _ = session.pending_reqs.swap_remove(pos);
                                 }
+
                                 if let Some(pos) = session
                                     .pending_resps
                                     .as_slice()
@@ -2222,6 +2322,7 @@ impl<'a> HttpServer<'a> {
                                         out_buf,
                                     );
                                 }
+
                                 if consumed == 0 {
                                     break;
                                 }
@@ -2229,11 +2330,13 @@ impl<'a> HttpServer<'a> {
                         }
                     }
                 }
+
                 if out_buf.remaining() < 4096 {
                     more_pending |= !session.pending_resps.is_empty();
                     break;
                 }
             }
+
             (conn_closed, more_pending)
         });
 
@@ -2249,15 +2352,19 @@ impl<'a> HttpServer<'a> {
         if session.pending_reqs.is_full() {
             return false;
         }
+
         let Some(req_hdrs) = session.conn.last_request_headers() else {
             return false;
         };
+
         let Some(mut buf) = self.io_pool.acquire_one() else {
             return false;
         };
+
         if buf.put_slice(req_hdrs.storage.as_slice()).is_err() {
             return false;
         }
+
         let body_start = buf.len();
         let entry = PendingH2Req {
             stream_id,
@@ -2269,6 +2376,7 @@ impl<'a> HttpServer<'a> {
             body_start,
             buf,
         };
+
         session.pending_reqs.try_push(entry).is_ok()
     }
 
@@ -2289,6 +2397,7 @@ impl<'a> HttpServer<'a> {
             let Some(req_hdrs) = session.conn.last_request_headers() else {
                 return false;
             };
+
             let sid = req_hdrs.stream_id;
             let ran = {
                 let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
@@ -2305,14 +2414,17 @@ impl<'a> HttpServer<'a> {
                     handler,
                 )
             };
+
             let Some(is_head) = ran else {
                 let _ = session
                     .conn
                     .send_rst_stream(sid, H2ErrorCode::ProtocolError, out_buf);
                 return true;
             };
+
             (sid, is_head)
         };
+
         finish_h2_response_into(
             session,
             self.io_pool,
@@ -2342,6 +2454,7 @@ impl<'a> HttpServer<'a> {
         let m_bytes = span_bytes(hdr_bytes, done.method);
         let scheme_str = core::str::from_utf8(span_bytes(hdr_bytes, done.scheme)).unwrap_or("");
         let auth_str = core::str::from_utf8(span_bytes(hdr_bytes, done.authority)).unwrap_or("");
+
         let Ok(path_str) = core::str::from_utf8(span_bytes(hdr_bytes, done.path)) else {
             let _ =
                 session
@@ -2358,6 +2471,7 @@ impl<'a> HttpServer<'a> {
                     core::str::from_utf8(span_bytes(hdr_bytes, s)).unwrap_or(""),
                 ),
             };
+
             let _ = hdrs.push(
                 name,
                 HeaderValue::from_validated_bytes(span_bytes(hdr_bytes, h.value)),
@@ -2383,6 +2497,7 @@ impl<'a> HttpServer<'a> {
                     .send_rst_stream(done.stream_id, H2ErrorCode::ProtocolError, out_buf);
             return true;
         };
+
         finish_h2_response_into(
             session,
             self.io_pool,
@@ -2400,16 +2515,19 @@ enum H1HeadAction<'s, 'a> {
     H2PriorKnowledge,
     Error(H1Error),
     StatusClose(StatusCode),
+
     UpgradeH2c {
         head_len: usize,
         session: Lease<'s, H2Session<'a>>,
     },
+
     SendDirect {
         consume_len: usize,
         expect_continue: bool,
         keep_alive: bool,
         overflow: Option<IoBuf<'a>>,
     },
+
     ReadBody {
         head_len: usize,
         version: Version,
@@ -2437,23 +2555,28 @@ fn verify_tls_http_authority(
     let Some(auth_raw) = authority_opt else {
         return TlsHostCheck::BadRequest;
     };
+
     if let Some(host_hdr) = extra_host_hdr
         && !host_hdr.eq_ignore_ascii_case(auth_raw)
     {
         return TlsHostCheck::BadRequest;
     }
+
     let Ok(parsed_auth) = Authority::parse_http_host(auth_raw) else {
         return TlsHostCheck::BadRequest;
     };
+
     let host_str = parsed_auth.host_str();
     let clean = if host_str.starts_with('[') {
         host_str
     } else {
         host_str.strip_suffix('.').unwrap_or(host_str)
     };
+
     let Ok(req_sn) = TlsServerName::parse(clean) else {
         return TlsHostCheck::BadRequest;
     };
+
     if tls_cfg.authorize_http_authority(tls_conn, &req_sn, clean) {
         TlsHostCheck::Allowed
     } else {
@@ -2470,17 +2593,20 @@ fn check_h2_tls_authority(
     let req_hdrs = session.conn.last_request_headers()?;
     let raw_storage = req_hdrs.storage.as_slice();
     let mut host_hdr: Option<&str> = None;
+
     for h in req_hdrs.headers.as_slice() {
         if matches!(h.name, H2StoredName::Known(WellKnownHeader::Host)) {
             host_hdr = core::str::from_utf8(span_bytes(raw_storage, h.value)).ok();
             break;
         }
     }
+
     let (auth_opt, extra_host) = if req_hdrs.authority().is_empty() {
         (host_hdr, None)
     } else {
         (Some(req_hdrs.authority()), host_hdr)
     };
+
     match verify_tls_http_authority(tls_cfg, tls_conn, auth_opt, extra_host) {
         TlsHostCheck::Allowed => None,
         TlsHostCheck::BadRequest => Some(StatusCode::BAD_REQUEST),
@@ -2511,10 +2637,12 @@ impl<'a> TxSlot<'a> {
         let Some(buf) = self.buf.take() else {
             return false;
         };
+
         if buf.is_empty() {
             self.buf = Some(buf);
             return true;
         }
+
         let (res, returned) = ctx.send_all(conn, buf, deadline).await;
         self.buf = Some(returned);
         res.is_ok()
@@ -2531,13 +2659,16 @@ impl<'a> TxSlot<'a> {
         let Some(mut tmp) = io_pool.acquire_one() else {
             return false;
         };
+
         if tmp.put_slice(prefix).is_err() {
             return false;
         }
+
         let (res, _ret) = ctx.send_all(conn, tmp, deadline).await;
         if res.is_err() {
             return false;
         }
+
         self.flush_current(ctx, conn, deadline).await
     }
 
@@ -2587,6 +2718,7 @@ fn handle_peer_addr(handle: RawIoHandle) -> Option<SocketAddr> {
             _ => None,
         }
     }
+
     #[cfg(not(all(target_os = "linux", not(miri))))]
     {
         let _ = handle;
@@ -2606,6 +2738,7 @@ fn normalize_request_path<'p>(
     {
         return Some(raw_path);
     }
+
     let mut bb = ByteBuf::from_uninit_slice(scratch);
     let _ = normalize_path(raw_path, &mut bb).ok()?;
     core::str::from_utf8(bb.into_slice()).ok()
@@ -2635,12 +2768,14 @@ where
     } else {
         Uri::parse_http_target(path_str).ok()?
     };
+
     let mut norm_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
     let clean_path = if method == Method::Connect {
         ""
     } else {
         normalize_request_path(target.path(), &mut norm_raw)?
     };
+
     let scheme = (!scheme_str.is_empty()).then_some(scheme_str);
     let authority = if authority_str.is_empty() {
         hdrs.get_known(WellKnownHeader::Host)
@@ -2648,6 +2783,7 @@ where
     } else {
         Some(authority_str)
     };
+
     let req = Request {
         version: Version::Http2,
         method,
@@ -2660,6 +2796,7 @@ where
         body,
         peer_handle,
     };
+
     handler(&req, resp_b);
     Some(method == Method::Head)
 }
@@ -2676,6 +2813,7 @@ fn finish_h2_response_into<'a>(
     let resp_body = resp_b.body_bytes();
     let emit_body = !is_head && !resp_b.status().forbids_body();
     let end_stream = !emit_body || resp_body.is_empty();
+
     let hdr_res = with_response_headers(resp_b, |hdrs| {
         session.conn.send_response_headers(
             stream_id,
@@ -2687,14 +2825,17 @@ fn finish_h2_response_into<'a>(
             out_buf,
         )
     });
+
     if hdr_res.is_err() {
         let _ = session.conn.send_goaway(
             session.conn.last_peer_stream_id(),
             H2ErrorCode::InternalError,
             out_buf,
         );
+
         return false;
     }
+
     if !end_stream {
         let sent = session
             .conn
@@ -2704,6 +2845,7 @@ fn finish_h2_response_into<'a>(
             queue_pending_h2_resp(session, io_pool, stream_id, resp_body, sent, out_buf);
         }
     }
+
     true
 }
 
@@ -2762,15 +2904,18 @@ fn flush_pending_h2_resps(
                 }
             }
         }
+
         if finished || remove {
             let _ = pending.swap_remove(idx);
         } else {
             idx += 1;
         }
+
         if out_buf.remaining() < 512 {
             break;
         }
     }
+
     needs_more_out
 }
 
@@ -2790,6 +2935,7 @@ async fn read_h1_body<'a>(
             if total > max_body_bytes || total > (out.remaining() as u64) {
                 return Err(StatusCode::CONTENT_TOO_LARGE);
             }
+
             let target = usize::try_from(total).map_err(|_| StatusCode::CONTENT_TOO_LARGE)?;
             while out.len() < target {
                 if !stream.is_empty() {
@@ -2799,6 +2945,7 @@ async fn read_h1_body<'a>(
                     stream.consume(take);
                     continue;
                 }
+
                 match ctx.recv_into_stream(conn, stream, deadline).await {
                     Ok(0) => return Err(StatusCode::BAD_REQUEST),
                     Ok(_) => {}
@@ -2808,6 +2955,7 @@ async fn read_h1_body<'a>(
                     Err(_) => return Err(StatusCode::BAD_REQUEST),
                 }
             }
+
             Ok(())
         }
         BodyFraming::Chunked => {
@@ -2879,6 +3027,7 @@ async fn read_h1_body_tls<'a>(
             if total > max_body_bytes || total > (out.remaining() as u64) {
                 return Err(StatusCode::CONTENT_TOO_LARGE);
             }
+
             let target = usize::try_from(total).map_err(|_| StatusCode::CONTENT_TOO_LARGE)?;
             while out.len() < target {
                 if !stream.is_empty() {
@@ -2888,6 +3037,7 @@ async fn read_h1_body_tls<'a>(
                     stream.consume(take);
                     continue;
                 }
+
                 match tls.read_into_stream(ctx, io_pool, stream, deadline).await {
                     Ok(0) => return Err(StatusCode::BAD_REQUEST),
                     Ok(_) => {}
@@ -2897,6 +3047,7 @@ async fn read_h1_body_tls<'a>(
                     Err(_) => return Err(StatusCode::BAD_REQUEST),
                 }
             }
+
             Ok(())
         }
         BodyFraming::Chunked => {

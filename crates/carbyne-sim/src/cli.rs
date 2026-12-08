@@ -47,6 +47,7 @@ pub enum SimCliMode {
 pub enum SimWorkload {
     #[default]
     Default,
+
     Flagship,
     NetM6,
     StorageM7,
@@ -345,6 +346,7 @@ impl SimCliOptions {
                 }
             }
         }
+
         Ok(opts)
     }
 }
@@ -359,6 +361,7 @@ fn format_seed_cli_arg(seed: Seed, out: &mut ByteBuf<'_>) {
     const fn nibble_hex(n: u8) -> u8 {
         if n < 10 { b'0' + n } else { b'a' + (n - 10) }
     }
+
     let _ = out.put_slice(b"0x");
     for &b in seed.as_bytes() {
         let _ = out.put_u8(nibble_hex(b >> 4));
@@ -393,11 +396,13 @@ pub fn format_progress_line(prog: &SwarmProgress, out: &mut ByteBuf<'_>) {
     let elapsed_ms = prog.elapsed.as_millis();
     let secs_whole = elapsed_ms / 1_000;
     let secs_tenths = (elapsed_ms % 1_000) / 100;
+
     let pct_x10 = if prog.seed_count > 0 {
         (u64::from(prog.seeds_completed) * 1_000) / u64::from(prog.seed_count)
     } else {
         0
     };
+
     let span_nanos = u128::from(prog.elapsed.as_nanos().max(1));
     let seeds_per_sec = (u128::from(prog.seeds_completed) * 1_000_000_000) / span_nanos;
     let mev_x100 = (u128::from(prog.total_events) * 100_000) / span_nanos;
@@ -431,6 +436,7 @@ fn write_sim_help(stream: fn(&[u8]) -> Result<(), carbyne_sys::Errno>) {
         SIM_CLI_SPECS,
         &mut help_buf,
     );
+
     let _ = stream(help_buf.as_bytes());
 }
 
@@ -461,6 +467,7 @@ pub fn run_reference_cluster_seed(
     let Ok((listener, srv_addr)) = sim.bind_tcp_listener(0, 9000) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 1 });
     };
+
     let Ok(root_dir_0) = sim.open_node_root_dir(0) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 2 });
     };
@@ -472,6 +479,7 @@ pub fn run_reference_cluster_seed(
             run_server_shard0(ctx0, pool0, listener, root_dir_0, smp, shards, comm_ref),
         );
     }
+
     if shards > 1
         && let Some((ctx0_s1, _)) = sim.shard_handles(0, ShardId::new(1))
     {
@@ -505,12 +513,14 @@ pub fn run_reference_cluster_seed(
         .now()
         .saturating_add(Duration::from_millis_saturating(500));
     let out2 = sim.run_with_smp_until(smp, heal_end, 200_000);
+
     if let RunOutcome::Deadlocked(rep) = out2 {
         return Err(SwarmFailure::Deadlocked {
             seed,
             stalled_tasks: rep.stalled_tasks,
         });
     }
+
     if sim.total_active_tasks() != 0 {
         return Err(SwarmFailure::LivenessFailure { seed, code: 3 });
     }
@@ -519,9 +529,11 @@ pub fn run_reference_cluster_seed(
         let Ok((listener2, srv_addr2)) = sim.bind_tcp_listener(0, 9001) else {
             return Err(SwarmFailure::LivenessFailure { seed, code: 4 });
         };
+
         let Ok(root_dir_2) = sim.open_node_root_dir(0) else {
             return Err(SwarmFailure::LivenessFailure { seed, code: 5 });
         };
+
         if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
             let _ = sim.spawn_on(
                 0,
@@ -529,11 +541,13 @@ pub fn run_reference_cluster_seed(
                 run_server_shard0(ctx0, pool0, listener2, root_dir_2, smp, shards, comm_ref),
             );
         }
+
         if shards > 1
             && let Some((ctx0_s1, _)) = sim.shard_handles(0, ShardId::new(1))
         {
             let _ = sim.spawn_on(0, ShardId::new(1), run_worker_shard1(ctx0_s1, smp));
         }
+
         if let Ok(cli_sock2) = sim.open_tcp_socket(client_node)
             && let Some((cli_ctx, cli_pool)) = sim.shard_handles(client_node, ShardId::new(0))
         {
@@ -543,6 +557,7 @@ pub fn run_reference_cluster_seed(
                 run_client_workload(cli_ctx, cli_pool, cli_sock2, srv_addr2),
             );
         }
+
         let heal_end2 = sim
             .now()
             .saturating_add(Duration::from_millis_saturating(500));
@@ -553,6 +568,7 @@ pub fn run_reference_cluster_seed(
                 stalled_tasks: rep.stalled_tasks,
             });
         }
+
         if sim.total_active_tasks() != 0 || !committed_flag.get() {
             return Err(SwarmFailure::LivenessFailure { seed, code: 6 });
         }
@@ -561,6 +577,7 @@ pub fn run_reference_cluster_seed(
     if committed_flag.get() {
         sim.note_committed_ops(1);
     }
+
     Ok(SingleSeedRun {
         digest: sim.digest(),
         trace_digest: sim.trace_digest(),
@@ -586,6 +603,7 @@ async fn run_server_shard0<'a>(
         if shards > 1 {
             let _ = smp.send(ctx, ShardId::new(1), WORKER_SHUTDOWN).await;
         }
+
         let _ = ctx.close_raw(listener.into_raw(), None).await;
         let _ = ctx.close_raw(root_dir.into_raw(), None).await;
         return;
@@ -595,11 +613,13 @@ async fn run_server_shard0<'a>(
         if shards > 1 {
             let _ = smp.send(ctx, ShardId::new(1), WORKER_SHUTDOWN).await;
         }
+
         let _ = ctx.close_raw(conn.into_raw(), None).await;
         let _ = ctx.close_raw(listener.into_raw(), None).await;
         let _ = ctx.close_raw(root_dir.into_raw(), None).await;
         return;
     };
+
     let mut received = [0u8; 16];
     let mut got = 0usize;
     while got < 16 {
@@ -640,17 +660,20 @@ async fn run_server_shard0<'a>(
             .open_file_at(&root_dir, b"wal.log", how, None, buf, dl)
             .await;
         buf = b2;
+
         if let Ok(wal_file) = open_res {
             buf.clear();
             let _ = buf.put_slice(&received);
             let (w_res, b3) = ctx.write_all_at(&wal_file, 0, buf, dl).await;
             buf = b3;
+
             if w_res.is_ok()
                 && ctx.fsync(&wal_file, false, dl).await.is_ok()
                 && ctx.fsync_dir(&root_dir, dl).await.is_ok()
             {
                 committed_flag.set(true);
             }
+
             let _ = ctx.close_raw(wal_file.into_raw(), None).await;
         }
 
@@ -663,6 +686,7 @@ async fn run_server_shard0<'a>(
     if shards > 1 {
         let _ = smp.send(ctx, ShardId::new(1), WORKER_SHUTDOWN).await;
     }
+
     drop(buf);
     let _ = ctx.close_raw(conn.into_raw(), None).await;
     let _ = ctx.close_raw(listener.into_raw(), None).await;
@@ -676,6 +700,7 @@ async fn run_worker_shard1<'a>(ctx: ShardCtx<'a>, smp: &'a SimSmp<'a, u64>) {
         if v == WORKER_SHUTDOWN {
             break;
         }
+
         let _ = smp.send(ctx, ShardId::new(0), v.wrapping_add(1)).await;
     }
 }
@@ -695,6 +720,7 @@ async fn run_client_workload<'a>(
         let _ = buf.put_slice(&req);
         let (s_res, b2) = ctx.send_all(&conn, buf, dl).await;
         buf = b2;
+
         if s_res.is_ok() {
             let mut got = 0usize;
             while got < 16 {
@@ -706,8 +732,10 @@ async fn run_client_workload<'a>(
                 }
             }
         }
+
         drop(buf);
     }
+
     let _ = ctx.close_raw(conn.into_raw(), None).await;
 }
 
@@ -749,6 +777,7 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             } else {
                 opts.canary_every
             };
+
             camp_cfg.require_buggify_if_seen = opts.seed_count >= 4;
 
             let clock = OsClock::from_args(args);
@@ -756,6 +785,7 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             let is_flagship = opts.workload == SimWorkload::Flagship;
             let is_net_m6 = opts.workload == SimWorkload::NetM6;
             let is_storage_m7 = opts.workload == SimWorkload::StorageM7;
+
             if is_net_m6 {
                 camp_cfg.arena_bytes = camp_cfg.arena_bytes.max(12 * 1024 * 1024);
                 camp_cfg.require_buggify_if_seen = false;
@@ -763,12 +793,14 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 camp_cfg.arena_bytes = camp_cfg.arena_bytes.clamp(1024 * 1024, 2 * 1024 * 1024);
                 camp_cfg.require_buggify_if_seen = false;
             }
+
             let emit_progress = |prog: &SwarmProgress| {
                 let mut pbuf = [core::mem::MaybeUninit::uninit(); 320];
                 let mut pout = ByteBuf::from_uninit_slice(&mut pbuf);
                 format_progress_line(prog, &mut pout);
                 let _ = carbyne_sys::write_stdout_all(pout.as_bytes());
             };
+
             let reporter = if !opts.quiet && !opts.stats_interval.is_zero() {
                 Some(SwarmProgressReporter {
                     clock: &clock,
@@ -815,6 +847,7 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                     }
                 }
             };
+
             #[cfg(target_os = "linux")]
             let res = SwarmRunner::run_campaign_parallel_with_progress(
                 camp_cfg,
@@ -823,6 +856,7 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 dispatch_seed,
                 reporter,
             );
+
             #[cfg(not(target_os = "linux"))]
             let res = SwarmRunner::run_campaign_with_progress(camp_cfg, dispatch_seed, reporter);
             let elapsed_ns = clock.now().saturating_duration_since(t0).as_nanos().max(1);
@@ -840,6 +874,7 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                         } else {
                             "cluster"
                         };
+
                         let _ = writeln!(
                             out,
                             "carbyne_sim ok | workload={wl} seed=0x{:016x} seeds={} canaries={} ops={} events={} faults={} buggify={} elapsed_ms={} digest=0x{:016x}",
@@ -853,8 +888,10 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                             elapsed_ns / 1_000_000,
                             sum.campaign_digest,
                         );
+
                         let _ = carbyne_sys::write_stdout_all(out.as_bytes());
                     }
+
                     0
                 }
                 Err(fail) => {
@@ -866,6 +903,7 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                         | SwarmFailure::AslrDeterminismLeak { seed, .. } => seed,
                         _ => opts.seed,
                     };
+
                     let flag_arg = if is_storage_m7 {
                         " --storage"
                     } else if is_net_m6 {
@@ -875,16 +913,19 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                     } else {
                         ""
                     };
+
                     let _ = write!(
                         out,
                         "carbyne_sim FAIL: {fail:?}\nreproduce: carbyne_sim{flag_arg} --seed "
                     );
+
                     format_seed_cli_arg(fail_seed, &mut out);
                     let _ = writeln!(
                         out,
                         " --nodes {} --shards {} --chaos-ms {}",
                         opts.nodes, opts.shards, opts.chaos_ms,
                     );
+
                     let _ = carbyne_sys::write_stderr_all(out.as_bytes());
                     1
                 }
@@ -897,13 +938,16 @@ fn run_explore_mode(quiet: bool) -> i32 {
     let Ok(mut map) = map_sim_memory(2 * 1024 * 1024) else {
         return 1;
     };
+
     let Ok(mut scratch) = map.arena().carve_scratch(1024 * 1024, Align::PAGE_4K) else {
         return 1;
     };
+
     let res = ScheduleExplorer::explore_all(&mut scratch, 128, |_arena, cursor| {
         let a = cursor.choose(2);
         let b = cursor.choose(3);
         let c = cursor.fork_bool();
+
         if a < 2 && b < 3 {
             let _ = c;
             Ok(())
@@ -911,6 +955,7 @@ fn run_explore_mode(quiet: bool) -> i32 {
             Err(())
         }
     });
+
     match res {
         Ok(sum) if sum.exhausted_all && sum.interleavings_explored == 12 => {
             if !quiet {
@@ -921,8 +966,10 @@ fn run_explore_mode(quiet: bool) -> i32 {
                     "carbyne_sim explore ok | interleavings={} max_depth={} exhausted={}",
                     sum.interleavings_explored, sum.max_depth_reached, sum.exhausted_all
                 );
+
                 let _ = carbyne_sys::write_stdout_all(out.as_bytes());
             }
+
             0
         }
         _ => 1,
@@ -936,10 +983,12 @@ fn run_wheel_bench(seed: Seed, quiet: bool) -> i32 {
     let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let Ok(mut wheel) = EventWheel::new_in(&mut arena, 8_192, 0, 0u64) else {
         return 1;
     };
+
     let mut rng = Rng::from_seed(seed);
     for i in 0..4_096u64 {
         let delta = 1 + (rng.next_u64() & 0xFFFF);
@@ -949,6 +998,7 @@ fn run_wheel_bench(seed: Seed, quiet: bool) -> i32 {
     let total_ops = 1_000_000u64;
     let t0 = carbyne_sys::monotonic_nanos().unwrap_or(0);
     let mut acc = 0u64;
+
     for i in 0..total_ops {
         if let Some((at_ns, payload)) = wheel.pop_next() {
             acc = acc.wrapping_add(payload);
@@ -956,6 +1006,7 @@ fn run_wheel_bench(seed: Seed, quiet: bool) -> i32 {
             let _ = wheel.push(at_ns.wrapping_add(delta), i);
         }
     }
+
     let dt_ns = carbyne_sys::monotonic_nanos()
         .unwrap_or(t0)
         .saturating_sub(t0)
@@ -975,7 +1026,9 @@ fn run_wheel_bench(seed: Seed, quiet: bool) -> i32 {
             mev_x100 / 100,
             mev_x100 % 100,
         );
+
         let _ = carbyne_sys::write_stdout_all(out.as_bytes());
     }
+
     0
 }

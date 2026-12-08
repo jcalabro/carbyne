@@ -479,8 +479,10 @@ const _: () = {
 pub enum UringTier {
     /// Linux 6.12 – 7.3+: `NO_MMAP | NO_SQARRAY | DEFER_TASKRUN | SINGLE_ISSUER | min_wait_usec`.
     Tier1Optimal,
+
     /// Linux 6.1 – 6.11 LTS: `SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN` + `SINGLE_MMAP` + multishot.
     Tier2ModernLts,
+
     /// Linux 5.10 / 5.15 LTS floor: `CQSIZE | CLAMP`, single-shot auto-rearm, `eventfd` wakeup.
     Tier3Baseline,
 }
@@ -490,10 +492,13 @@ pub enum UringTier {
 pub enum BufRegMode {
     /// No pool registered yet.
     None,
+
     /// Locked via `IORING_REGISTER_BUFFERS` / `BUFFERS2` (`READ_FIXED` / `WRITE_FIXED` active).
     PinnedFixed,
+
     /// Cloned zero-copy from a peer shard's ring via `IORING_REGISTER_CLONE_BUFFERS` (6.12+).
     ClonedFixed,
+
     /// Unpinned fallback (`RLIMIT_MEMLOCK` exceeded or disabled by [`KernelCapMask`]).
     UnpinnedFallback,
 }
@@ -630,20 +635,27 @@ pub struct ProbedCaps {
 pub struct UringConfig {
     /// Requested SQ ring entries (`8..=32768`, rounded up to power of two).
     pub sq_entries: u32,
+
     /// Requested CQ ring entries (`>= sq_entries`, rounded up to power of two; e.g. `128` for CQ overflow torture).
     pub cq_entries: u32,
+
     /// Maximum concurrent `InFlightTable` slots for pinned kernel `OpSidecar` descriptors.
     pub max_inflight_ops: u32,
+
     /// Shard-private direct descriptor table capacity (`0` disables direct descriptor table).
     pub direct_file_capacity: u32,
+
     /// Optional provided buffer ring entry count (`0` disables, otherwise power-of-two `<= 16384`).
     pub pbuf_entries: u16,
+
     /// Opt-in incremental provided-buffer consumption (`IOU_PBUF_RING_INC`, Linux 6.12+).
     /// When `false` (default), each completion consumes a whole buffer; when `true`, the kernel
     /// packs multiple receives into one buffer and sets [`CompletionFlags::BUF_MORE`] until full.
     pub pbuf_incremental: bool,
+
     /// Optional sub-batch coalescing wait window in microseconds on Tier 1 (`IORING_FEAT_MIN_TIMEOUT`).
     pub min_wait_usec: u32,
+
     /// Capability filter (`KernelCapMask::ALL` in production).
     pub cap_mask: KernelCapMask,
 }
@@ -742,14 +754,17 @@ impl<'a> ProvidedBufGroup<'a> {
         if entries == 0 || !entries.is_power_of_two() || entries > 16_384 {
             return Err(AllocError::LayoutOverflow);
         }
+
         let ring_align = arena.base_alignment().min(Align::PAGE_64K);
         let ring = arena.alloc_zeroed_aligned::<PbufSlotShared>(entries as usize, ring_align)?;
         let inc_offsets = arena.alloc_zeroed::<u32>(entries as usize)?;
+
         let sw_ring = if with_sw_fallback {
             Some(RingBuf::new_in(arena, entries as usize)?)
         } else {
             None
         };
+
         Ok(Self {
             ring,
             mask: entries - 1,
@@ -801,6 +816,7 @@ impl<'a> ProvidedBufGroup<'a> {
         if self.in_ring_count >= self.capacity {
             return false;
         }
+
         if let Some(sw) = &mut self.sw_ring
             && sw
                 .try_push(SwProvidedBuf {
@@ -812,6 +828,7 @@ impl<'a> ProvidedBufGroup<'a> {
         {
             return false;
         }
+
         if let Some(off_slot) = self.inc_offsets.get_mut(bid as usize) {
             *off_slot = 0;
         }
@@ -830,6 +847,7 @@ impl<'a> ProvidedBufGroup<'a> {
         if let Some(head) = self.ring.first() {
             head.tail.store(new_tail, Ordering::Release);
         }
+
         true
     }
 
@@ -844,6 +862,7 @@ impl<'a> ProvidedBufGroup<'a> {
         let cur_off = self.inc_offsets.get(bid as usize).copied().unwrap_or(0);
         let start = cur_off as usize;
         let end = start.saturating_add(bytes as usize);
+
         if buf_more && self.incremental {
             if let Some(slot) = self.inc_offsets.get_mut(bid as usize) {
                 *slot = cur_off.saturating_add(bytes);
@@ -851,6 +870,7 @@ impl<'a> ProvidedBufGroup<'a> {
         } else if let Some(slot) = self.inc_offsets.get_mut(bid as usize) {
             *slot = 0;
         }
+
         (start, end)
     }
 
@@ -859,6 +879,7 @@ impl<'a> ProvidedBufGroup<'a> {
         if let Some(sw) = &mut self.sw_ring {
             let _ = sw.pop();
         }
+
         self.in_ring_count = self.in_ring_count.saturating_sub(1);
     }
 
@@ -929,12 +950,14 @@ impl OpSidecar {
 #[derive(Clone, Copy)]
 enum RearmKind {
     None,
+
     Accept {
         key: SlotKey,
         listener: RawIoHandle,
         allocate_direct_slot: bool,
         in_kernel: bool,
     },
+
     RecvProvided {
         key: SlotKey,
         sock: RawIoHandle,
@@ -991,10 +1014,12 @@ impl RemoteWakeHandle {
                 Err(err) => Err(err),
             };
         }
+
         let rfd = self.ring_fd.load(Ordering::Acquire);
         if rfd < 0 {
             return Err(Errno::EBADF);
         }
+
         #[cfg(not(miri))]
         {
             let mut sqe = IoUringSqe {
@@ -1004,14 +1029,17 @@ impl RemoteWakeHandle {
                 off: Completion::INTERNAL_WAKEUP_USER_DATA,
                 ..IoUringSqe::zeroed()
             };
+
             let _ = LinuxUring::raw_register(
                 u32::MAX,
                 IORING_REGISTER_SEND_MSG_RING,
                 (&raw mut sqe).cast::<u8>(),
                 1,
             )?;
+
             Ok(())
         }
+
         #[cfg(miri)]
         {
             Err(Errno::ENOSYS)
@@ -1061,6 +1089,7 @@ impl RingPointers {
         if self.local_sq_tail.wrapping_sub(self.cached_sq_head) < self.sq_entries {
             return true;
         }
+
         // SAFETY: `sq_head` points to live shared ring header `AtomicU32`.
         self.cached_sq_head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
         self.local_sq_tail.wrapping_sub(self.cached_sq_head) < self.sq_entries
@@ -1072,6 +1101,7 @@ impl RingPointers {
         if !self.has_sq_space() {
             return false;
         }
+
         let idx = (self.local_sq_tail & self.sq_mask) as usize;
         // SAFETY: `idx < self.sq_entries` within `self.sqes`; `cached_sq_head` Acquire load proved slot is free.
         let dst = unsafe { self.sqes.add(idx) };
@@ -1080,6 +1110,7 @@ impl RingPointers {
         unsafe {
             ptr::write(dst, sqe);
         }
+
         self.local_sq_tail = self.local_sq_tail.wrapping_add(1);
         true
     }
@@ -1093,6 +1124,7 @@ impl RingPointers {
         if prev_ktail != self.local_sq_tail {
             ktail_ref.store(self.local_sq_tail, Ordering::Release);
         }
+
         // SAFETY: `sq_head` points to live shared ring `AtomicU32`.
         let khead = unsafe { (*self.sq_head).load(Ordering::Acquire) };
         self.cached_sq_head = khead;
@@ -1160,6 +1192,7 @@ impl RingPointers {
                 break;
             }
         }
+
         if head != start_head {
             head_ref.store(head, Ordering::Release);
         }
@@ -1176,6 +1209,7 @@ impl RingPointers {
                 false
             }
         });
+
         found
     }
 }
@@ -1222,9 +1256,11 @@ impl<'a> MockSharedRing<'a> {
         if !sq_entries.is_power_of_two() || !cq_entries.is_power_of_two() {
             return Err(AllocError::LayoutOverflow);
         }
+
         let sqes = arena.alloc_zeroed::<IoUringSqe>(sq_entries as usize)?;
         let hdr_u32 = arena.alloc_zeroed::<AtomicU32>(16)?;
         let cqes = arena.alloc_zeroed::<IoUringCqe>(cq_entries as usize)?;
+
         let sq_arr = if with_sq_array {
             let arr = arena.alloc_zeroed::<u32>(sq_entries as usize)?;
             for (i, slot) in arr.iter_mut().enumerate() {
@@ -1233,10 +1269,12 @@ impl<'a> MockSharedRing<'a> {
                     *slot = i as u32;
                 }
             }
+
             Some(arr.as_mut_ptr())
         } else {
             None
         };
+
         let [
             sq_head,
             sq_tail,
@@ -1250,6 +1288,7 @@ impl<'a> MockSharedRing<'a> {
         else {
             return Err(AllocError::LayoutOverflow);
         };
+
         Ok(Self {
             ptrs: RingPointers {
                 sq_head: ptr::from_ref(sq_head),
@@ -1303,6 +1342,7 @@ impl<'a> MockSharedRing<'a> {
             if cq_tail.wrapping_sub(cq_head) >= self.ptrs.cq_entries {
                 break;
             }
+
             let raw_pos = (sq_head & self.ptrs.sq_mask) as usize;
             let sqe_idx = if let Some(arr) = self.ptrs.sq_array {
                 // SAFETY: `raw_pos < sq_entries` in `sq_array`.
@@ -1312,6 +1352,7 @@ impl<'a> MockSharedRing<'a> {
             } else {
                 raw_pos
             };
+
             // SAFETY: `sqe_idx < sq_entries` in `sqes`.
             let sqe_p = unsafe { self.ptrs.sqes.add(sqe_idx) };
             // SAFETY: Written before `sq_tail` Release store.
@@ -1326,6 +1367,7 @@ impl<'a> MockSharedRing<'a> {
             unsafe {
                 ptr::write(cqe_p, cqe);
             }
+
             cq_tail = cq_tail.wrapping_add(1);
             processed = processed.wrapping_add(1);
         }
@@ -1423,6 +1465,7 @@ impl<'a> LinuxUring<'a> {
         if !cfg.cap_mask.allows(KernelCapMask::ALLOW_RING_SETUP) {
             return Err(RuntimeError::UnsupportedKernel);
         }
+
         #[cfg(miri)]
         {
             let _ = arena;
@@ -1504,6 +1547,7 @@ impl<'a> LinuxUring<'a> {
                 } else {
                     0u32
                 };
+
                 if no_iowait {
                     enter_base_flags |= IORING_ENTER_NO_IOWAIT;
                 }
@@ -1539,6 +1583,7 @@ impl<'a> LinuxUring<'a> {
                 } else {
                     (0, false)
                 };
+
                 let tier3_direct_bits = if !sparse_files && direct_file_cap > 0 {
                     Some(BitSet::new_in(arena, direct_file_cap as usize)?)
                 } else {
@@ -1552,6 +1597,7 @@ impl<'a> LinuxUring<'a> {
                         PBUF_BGID_DEFAULT,
                         !mask.allows(KernelCapMask::ALLOW_PBUF_RING),
                     )?;
+
                     if mask.allows(KernelCapMask::ALLOW_PBUF_RING) {
                         Self::register_pbuf_group(
                             enter_ring_id,
@@ -1560,6 +1606,7 @@ impl<'a> LinuxUring<'a> {
                             cfg.pbuf_incremental && mask.allows(KernelCapMask::ALLOW_PBUF_INC),
                         );
                     }
+
                     Some(group)
                 } else {
                     None
@@ -1584,6 +1631,7 @@ impl<'a> LinuxUring<'a> {
                             .map_err(|_| RuntimeError::UnsupportedKernel)?,
                     )
                 };
+
                 let wake_handle = arena.alloc_val(RemoteWakeHandle::new(
                     ring_fd.as_raw(),
                     eventfd.map_or(-1, Fd::as_raw),
@@ -1667,9 +1715,11 @@ impl<'a> LinuxUring<'a> {
                     if let Some(slot) = registered_ring_slot {
                         Self::unregister_ring_fd(ring_fd, slot);
                     }
+
                     for region in mmap_regions.into_iter().flatten() {
                         region.unmap();
                     }
+
                     let _ = carbyne_sys::sys::close_fd(ring_fd);
                     Err(err)
                 }
@@ -1690,6 +1740,7 @@ impl<'a> LinuxUring<'a> {
         if self.closed || self.leaked_on_wedge {
             return;
         }
+
         self.closed = true;
         self.wake_handle.disable();
 
@@ -1706,6 +1757,7 @@ impl<'a> LinuxUring<'a> {
                     min_left: 0,
                     resv: [0; 5],
                 };
+
                 let _ = Self::raw_register(
                     self.enter_ring_id,
                     IORING_UNREGISTER_PBUF_RING | self.register_op_flag,
@@ -1797,6 +1849,7 @@ impl<'a> LinuxUring<'a> {
                 ..IoUringSqe::zeroed()
             });
         }
+
         if self.timeout_armed {
             ok &= self.ptrs.push_sqe(IoUringSqe {
                 opcode: IORING_OP_ASYNC_CANCEL,
@@ -1811,8 +1864,10 @@ impl<'a> LinuxUring<'a> {
                 ..IoUringSqe::zeroed()
             });
         }
+
         ok
     }
+
     /// Raw POSIX `ring_fd` for cross-shard `IORING_OP_MSG_RING` (`flags = 0`) and `CLONE_BUFFERS`.
     #[must_use]
     #[inline]
@@ -1859,30 +1914,36 @@ impl<'a> LinuxUring<'a> {
         if self.buf_reg_mode == BufRegMode::UnpinnedFallback {
             return Ok(BufRegMode::UnpinnedFallback);
         }
+
         #[cfg(not(miri))]
         {
             let (slab_ptr, slab_len) = pool.slab_region();
             if slab_len == 0 {
                 return Ok(BufRegMode::None);
             }
+
             let chunk_count = slab_len.div_ceil(FIXED_SLAB_CHUNK_BYTES);
             if chunk_count > MAX_FIXED_SLAB_CHUNKS {
                 self.buf_reg_mode = BufRegMode::UnpinnedFallback;
                 return Ok(BufRegMode::UnpinnedFallback);
             }
+
             let mut slab_iovs = [KernelIoVec {
                 iov_base: ptr::null_mut(),
                 iov_len: 0,
             }; MAX_FIXED_SLAB_CHUNKS];
+
             for (i, iov) in slab_iovs.iter_mut().take(chunk_count).enumerate() {
                 let off = i * FIXED_SLAB_CHUNK_BYTES;
                 let len = (slab_len - off).min(FIXED_SLAB_CHUNK_BYTES);
                 let base = slab_ptr.as_ptr().wrapping_add(off);
+
                 *iov = KernelIoVec {
                     iov_base: base,
                     iov_len: len,
                 };
             }
+
             let reg_res = Self::raw_register(
                 self.enter_ring_id,
                 IORING_REGISTER_BUFFERS | self.register_op_flag,
@@ -1908,6 +1969,7 @@ impl<'a> LinuxUring<'a> {
                 Err(err) => Err(err),
             }
         }
+
         #[cfg(miri)]
         {
             let _ = pool;
@@ -1943,6 +2005,7 @@ impl<'a> LinuxUring<'a> {
                     nr: src_ring.reg_buf_count,
                     pad: [0; 3],
                 };
+
                 if Self::raw_register(
                     self.enter_ring_id,
                     IORING_REGISTER_CLONE_BUFFERS | self.register_op_flag,
@@ -1957,9 +2020,11 @@ impl<'a> LinuxUring<'a> {
                     self.reg_buf_count = src_ring.reg_buf_count;
                     return Ok(BufRegMode::ClonedFixed);
                 }
+
                 self.caps.clone_buffers = false;
             }
         }
+
         self.register_io_pool(pool)
     }
 
@@ -1987,6 +2052,7 @@ impl<'a> LinuxUring<'a> {
             user_data: Completion::INTERNAL_WAKEUP_USER_DATA,
             ..IoUringSqe::zeroed()
         };
+
         self.ptrs.push_sqe(sqe)
     }
 
@@ -1999,6 +2065,7 @@ impl<'a> LinuxUring<'a> {
     /// `IORING_OP_MSG_RING` SQEs so sender CQE reaping can detect failed `MSG_RING` deliveries
     /// and trigger `eventfd`/`futex` fallback for `dst_shard`.
     pub const MSG_RING_SENT_PREFIX: u64 = 0xFFFF_FFF0_0000_0000;
+
     pub const MSG_RING_SENT_MASK: u64 = 0xFFFF_FFFF_FFFF_0000;
 
     #[inline]
@@ -2006,6 +2073,7 @@ impl<'a> LinuxUring<'a> {
         if !self.caps.op_msg_ring || target_ring_fd.as_raw() < 0 {
             return false;
         }
+
         let sqe = IoUringSqe {
             opcode: IORING_OP_MSG_RING,
             flags: if self.caps.cqe_skip_success {
@@ -2020,6 +2088,7 @@ impl<'a> LinuxUring<'a> {
             user_data: Self::MSG_RING_SENT_PREFIX | u64::from(dst_shard),
             ..IoUringSqe::zeroed()
         };
+
         self.ptrs.push_sqe(sqe)
     }
 
@@ -2096,9 +2165,11 @@ impl<'a> LinuxUring<'a> {
                             )) {
                                 return false;
                             }
+
                             self.set_rearm(slot_idx, RearmKind::None);
                             return true;
                         }
+
                         self.set_rearm(slot_idx, RearmKind::None);
                     }
                     RearmKind::RecvProvided {
@@ -2115,25 +2186,30 @@ impl<'a> LinuxUring<'a> {
                             )) {
                                 return false;
                             }
+
                             if let Some(buf) = active_buf
                                 && let Some(pbuf) = &mut self.pbuf
                             {
                                 pbuf.return_unused_sw_buf(buf);
                             }
+
                             self.set_rearm(slot_idx, RearmKind::None);
                             return true;
                         }
+
                         if let Some(buf) = active_buf
                             && let Some(pbuf) = &mut self.pbuf
                         {
                             pbuf.return_unused_sw_buf(buf);
                         }
+
                         self.set_rearm(slot_idx, RearmKind::None);
                     }
                     _ => {}
                 }
             }
         }
+
         let sqe = IoUringSqe {
             opcode: IORING_OP_ASYNC_CANCEL,
             fd: -1,
@@ -2146,6 +2222,7 @@ impl<'a> LinuxUring<'a> {
             user_data: Completion::INTERNAL_CANCEL_USER_DATA,
             ..IoUringSqe::zeroed()
         };
+
         self.ptrs.push_sqe(sqe)
     }
 
@@ -2159,6 +2236,7 @@ impl<'a> LinuxUring<'a> {
             user_data: Completion::INTERNAL_ORPHAN_CLOSE_USER_DATA,
             ..IoUringSqe::zeroed()
         };
+
         if orphan.allocate_direct_slot {
             sqe.fd = 0;
             sqe.file_index = orphan.raw_val.saturating_add(1);
@@ -2166,6 +2244,7 @@ impl<'a> LinuxUring<'a> {
                 if let Some(bits) = &mut self.tier3_direct_bits {
                     let _ = bits.clear_bit(orphan.raw_val as usize);
                 }
+
                 Some(true)
             } else {
                 None
@@ -2231,6 +2310,7 @@ impl<'a> LinuxUring<'a> {
         if self.active_rearms != 0 {
             self.set_rearm(slot_idx, RearmKind::None);
         }
+
         let mut sqe = IoUringSqe {
             user_data: key.to_u64(),
             ..IoUringSqe::zeroed()
@@ -2250,11 +2330,13 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(handle) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.fd = fd;
                 sqe.flags = fl;
                 sqe.off = offset;
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = len.min(dma_len);
+
                 if offset != u64::MAX
                     && let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index)
                 {
@@ -2273,11 +2355,13 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(handle) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.fd = fd;
                 sqe.flags = fl;
                 sqe.off = offset;
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = len.min(dma_len);
+
                 if offset != u64::MAX
                     && let Some(bi) = self.fixed_buf_index_for(dma_ptr, sqe.len, buf_index)
                 {
@@ -2291,6 +2375,7 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(handle) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_FSYNC;
                 sqe.fd = fd;
                 sqe.flags = fl;
@@ -2305,6 +2390,7 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(handle) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_FALLOCATE;
                 sqe.fd = fd;
                 sqe.flags = fl;
@@ -2317,6 +2403,7 @@ impl<'a> LinuxUring<'a> {
                     let Some((fd, fl)) = Self::encode_target_handle(handle) else {
                         return self.fail_bad_handle(key);
                     };
+
                     sqe.opcode = IORING_OP_FTRUNCATE;
                     sqe.fd = fd;
                     sqe.flags = fl;
@@ -2325,6 +2412,7 @@ impl<'a> LinuxUring<'a> {
                     if self.synthetic_cqes.is_full() {
                         return false;
                     }
+
                     let res = match handle {
                         RawIoHandle::OsFd(fd) => {
                             carbyne_sys::sys::ftruncate_fd(fd, len).map(|()| 0)
@@ -2332,6 +2420,7 @@ impl<'a> LinuxUring<'a> {
                         RawIoHandle::DirectSlot { .. } => Err(Errno::EOPNOTSUPP),
                         RawIoHandle::Virtual { .. } => Err(Errno::EBADF),
                     };
+
                     return self
                         .synthetic_cqes
                         .try_push(Completion::for_key(key, res, CompletionFlags::NONE))
@@ -2348,9 +2437,11 @@ impl<'a> LinuxUring<'a> {
                 let RawIoHandle::OsFd(dfd) = dir else {
                     return self.fail_bad_handle(key);
                 };
+
                 let Some(sc) = self.sidecars.get_mut(slot_idx) else {
                     return self.fail_bad_handle(key);
                 };
+
                 let resolved_how = if direct_io {
                     let Ok(h) = how.with_direct() else {
                         return self.push_synthetic_cqe(Completion::for_key(
@@ -2359,16 +2450,19 @@ impl<'a> LinuxUring<'a> {
                             CompletionFlags::NONE,
                         ));
                     };
+
                     h
                 } else {
                     how
                 };
+
                 sc.open_how = resolved_how;
                 sqe.opcode = IORING_OP_OPENAT2;
                 sqe.fd = dfd.as_raw();
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = OpenHow::SIZE as u32;
                 sqe.off = (&raw const sc.open_how).addr() as u64;
+
                 if allocate_direct_slot {
                     if !self.caps.direct_descriptors {
                         return self.push_synthetic_cqe(Completion::for_key(
@@ -2377,6 +2471,7 @@ impl<'a> LinuxUring<'a> {
                             CompletionFlags::NONE,
                         ));
                     }
+
                     // Linux `io_openat2_prep` rejects `O_CLOEXEC` when installing into the ring's
                     // fixed file table (`file_slot != 0`), because direct descriptors are scoped
                     // to the `O_CLOEXEC` ring fd and never enter the POSIX fd table.
@@ -2388,6 +2483,7 @@ impl<'a> LinuxUring<'a> {
                             CompletionFlags::NONE,
                         ));
                     };
+
                     sqe.file_index = fidx;
                 }
             }
@@ -2401,6 +2497,7 @@ impl<'a> LinuxUring<'a> {
                 let RawIoHandle::OsFd(dfd) = dir else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_STATX;
                 sqe.fd = dfd.as_raw();
                 sqe.addr = (dma_ptr.addr() as u64).wrapping_add(u64::from(path_offset));
@@ -2412,6 +2509,7 @@ impl<'a> LinuxUring<'a> {
                 let RawIoHandle::OsFd(dfd) = dir else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_UNLINKAT;
                 sqe.fd = dfd.as_raw();
                 sqe.addr = dma_ptr.addr() as u64;
@@ -2421,6 +2519,7 @@ impl<'a> LinuxUring<'a> {
                 let RawIoHandle::OsFd(dfd) = dir else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_MKDIRAT;
                 sqe.fd = dfd.as_raw();
                 sqe.addr = dma_ptr.addr() as u64;
@@ -2437,6 +2536,7 @@ impl<'a> LinuxUring<'a> {
                 else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_RENAMEAT;
                 sqe.fd = old_dfd.as_raw();
                 sqe.addr = dma_ptr.addr() as u64;
@@ -2468,11 +2568,13 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(listener) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_ACCEPT;
                 sqe.fd = fd;
                 sqe.flags = fl;
                 let nonblock = carbyne_path::OpenFlags::NONBLOCK.bits() as u32;
                 let cloexec = carbyne_path::OpenFlags::CLOEXEC.bits() as u32;
+
                 if allocate_direct_slot {
                     if !self.caps.direct_descriptors {
                         return self.push_synthetic_cqe(Completion::for_key(
@@ -2481,6 +2583,7 @@ impl<'a> LinuxUring<'a> {
                             CompletionFlags::NONE,
                         ));
                     }
+
                     let Some(fidx) = self.claim_direct_file_index(slot_idx) else {
                         return self.push_synthetic_cqe(Completion::for_key(
                             key,
@@ -2488,6 +2591,7 @@ impl<'a> LinuxUring<'a> {
                             CompletionFlags::NONE,
                         ));
                     };
+
                     sqe.file_index = fidx;
                     sqe.op_flags = nonblock;
                 } else {
@@ -2524,9 +2628,11 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(sock) else {
                     return self.fail_bad_handle(key);
                 };
+
                 let Some(sc) = self.sidecars.get_mut(slot_idx) else {
                     return self.fail_bad_handle(key);
                 };
+
                 let (storage, socklen) = peer.to_storage();
                 sc.addr = storage;
                 sqe.opcode = IORING_OP_CONNECT;
@@ -2544,10 +2650,12 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(sock) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_RECV;
                 sqe.fd = fd;
                 sqe.flags = fl;
                 sqe.op_flags = flags;
+
                 if multishot {
                     if self.caps.multishot_recv {
                         let bgid = self
@@ -2596,11 +2704,13 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(sock) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.fd = fd;
                 sqe.flags = fl;
                 sqe.addr = dma_ptr.addr() as u64;
                 sqe.len = len.min(dma_len);
                 sqe.op_flags = flags | MSG_NOSIGNAL;
+
                 if zero_copy
                     && self.caps.op_send_zc
                     && self.buf_reg_mode != BufRegMode::UnpinnedFallback
@@ -2625,15 +2735,18 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(sock) else {
                     return self.fail_bad_handle(key);
                 };
+
                 let Some(sc) = self.sidecars.get_mut(slot_idx) else {
                     return self.fail_bad_handle(key);
                 };
+
                 let (storage, socklen) = peer.to_storage();
                 sc.addr = storage;
                 sc.iov = KernelIoVec {
                     iov_base: dma_ptr,
                     iov_len: len.min(dma_len) as usize,
                 };
+
                 sc.msg = LinuxMsgHdr {
                     msg_name: sc.addr.as_mut_bytes().as_mut_ptr(),
                     msg_namelen: socklen,
@@ -2645,6 +2758,7 @@ impl<'a> LinuxUring<'a> {
                     msg_flags: 0,
                     pad1: 0,
                 };
+
                 sqe.opcode = IORING_OP_SENDMSG;
                 sqe.fd = fd;
                 sqe.flags = fl;
@@ -2661,9 +2775,11 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(sock) else {
                     return self.fail_bad_handle(key);
                 };
+
                 let Some(sc) = self.sidecars.get_mut(slot_idx) else {
                     return self.fail_bad_handle(key);
                 };
+
                 if with_peer {
                     let prefix = SockAddrStorage::SIZE;
                     if dma_len < prefix {
@@ -2673,12 +2789,14 @@ impl<'a> LinuxUring<'a> {
                             CompletionFlags::NONE,
                         ));
                     }
+
                     let payload_cap = dma_len - prefix;
                     let payload_ptr = dma_ptr.wrapping_add(prefix as usize);
                     sc.iov = KernelIoVec {
                         iov_base: payload_ptr,
                         iov_len: len.min(payload_cap) as usize,
                     };
+
                     sc.msg = LinuxMsgHdr {
                         msg_name: dma_ptr,
                         msg_namelen: prefix,
@@ -2696,6 +2814,7 @@ impl<'a> LinuxUring<'a> {
                         iov_base: dma_ptr,
                         iov_len: len.min(dma_len) as usize,
                     };
+
                     sc.msg = LinuxMsgHdr {
                         msg_name: sc.addr.as_mut_bytes().as_mut_ptr(),
                         msg_namelen: SockAddrStorage::SIZE,
@@ -2708,6 +2827,7 @@ impl<'a> LinuxUring<'a> {
                         pad1: 0,
                     };
                 }
+
                 sqe.opcode = IORING_OP_RECVMSG;
                 sqe.fd = fd;
                 sqe.flags = fl;
@@ -2719,6 +2839,7 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(sock) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_SHUTDOWN;
                 sqe.fd = fd;
                 sqe.flags = fl;
@@ -2736,6 +2857,7 @@ impl<'a> LinuxUring<'a> {
                         CompletionFlags::NONE,
                     ));
                 }
+
                 sqe.opcode = IORING_OP_MSG_RING;
                 sqe.flags = 0; // Must NEVER pass `IOSQE_FIXED_FILE` on a ring fd!
                 sqe.fd = target_ring_fd.as_raw();
@@ -2747,6 +2869,7 @@ impl<'a> LinuxUring<'a> {
                 let Some((fd, fl)) = Self::encode_target_handle(handle) else {
                     return self.fail_bad_handle(key);
                 };
+
                 sqe.opcode = IORING_OP_POLL_ADD;
                 sqe.fd = fd;
                 sqe.flags = fl;
@@ -2768,19 +2891,23 @@ impl<'a> LinuxUring<'a> {
                                     {
                                         return false;
                                     }
+
                                     let _ = self.push_synthetic_cqe(Completion::for_key(
                                         target_key,
                                         Err(Errno::ECANCELED),
                                         CompletionFlags::NONE,
                                     ));
+
                                     let _ = self.push_synthetic_cqe(Completion::for_key(
                                         key,
                                         Ok(1),
                                         CompletionFlags::NONE,
                                     ));
+
                                     self.set_rearm(t_idx, RearmKind::None);
                                     return true;
                                 }
+
                                 self.set_rearm(t_idx, RearmKind::None);
                             }
                             RearmKind::RecvProvided {
@@ -2795,38 +2922,46 @@ impl<'a> LinuxUring<'a> {
                                     {
                                         return false;
                                     }
+
                                     let _ = self.push_synthetic_cqe(Completion::for_key(
                                         target_key,
                                         Err(Errno::ECANCELED),
                                         CompletionFlags::NONE,
                                     ));
+
                                     let _ = self.push_synthetic_cqe(Completion::for_key(
                                         key,
                                         Ok(1),
                                         CompletionFlags::NONE,
                                     ));
+
                                     if let Some(buf) = active_buf
                                         && let Some(pbuf) = &mut self.pbuf
                                     {
                                         pbuf.return_unused_sw_buf(buf);
                                     }
+
                                     self.set_rearm(t_idx, RearmKind::None);
                                     return true;
                                 }
+
                                 if let Some(buf) = active_buf
                                     && let Some(pbuf) = &mut self.pbuf
                                 {
                                     pbuf.return_unused_sw_buf(buf);
                                 }
+
                                 self.set_rearm(t_idx, RearmKind::None);
                             }
                             _ => {}
                         }
                     }
                 }
+
                 sqe.opcode = IORING_OP_ASYNC_CANCEL;
                 sqe.fd = -1;
                 sqe.addr = target_key.to_u64();
+
                 sqe.op_flags = if self.caps.tier == UringTier::Tier3Baseline {
                     0
                 } else {
@@ -2845,6 +2980,7 @@ impl<'a> LinuxUring<'a> {
         if out.is_empty() {
             return Ok(0);
         }
+
         let mut count = 0usize;
 
         loop {
@@ -2852,11 +2988,13 @@ impl<'a> LinuxUring<'a> {
                 let Some(syn) = self.synthetic_cqes.pop() else {
                     break;
                 };
+
                 if let Some(dst) = out.get_mut(count) {
                     *dst = syn;
                     count = count.wrapping_add(1);
                 }
             }
+
             if count >= out.len() {
                 break;
             }
@@ -2865,6 +3003,7 @@ impl<'a> LinuxUring<'a> {
             let mut raw_batch: carbyne_collections::InlineVec<IoUringCqe, 64> =
                 carbyne_collections::InlineVec::new();
             let batch_cap = out.len().wrapping_sub(count).min(64);
+
             self.ptrs.drain_cqes(|raw_cqe| {
                 let _ = raw_batch.try_push(raw_cqe);
                 raw_batch.len() < batch_cap
@@ -2874,17 +3013,21 @@ impl<'a> LinuxUring<'a> {
                 if (raw_cqe.flags & IORING_CQE_F_SKIP) != 0 {
                     continue;
                 }
+
                 if raw_cqe.user_data == Completion::INTERNAL_TIMEOUT_USER_DATA {
                     self.timeout_armed = false;
                     continue;
                 }
+
                 if raw_cqe.user_data == Completion::INTERNAL_EVENTFD_USER_DATA {
                     self.eventfd_armed = false;
                     if raw_cqe.res != -i32::from(Errno::ECANCELED.as_raw()) && !self.closed {
                         rearm_eventfd = true;
                     }
+
                     continue;
                 }
+
                 if (raw_cqe.user_data & Self::MSG_RING_SENT_MASK) == Self::MSG_RING_SENT_PREFIX
                     && raw_cqe.res >= 0
                 {
@@ -2896,6 +3039,7 @@ impl<'a> LinuxUring<'a> {
                 if self.active_tier3_direct != 0 {
                     self.finish_tier3_direct_open(&mut comp);
                 }
+
                 if self.active_rearms != 0 {
                     self.intercept_tier3_rearm(&mut comp);
                 } else if let Some(bid) = comp.flags.provided_buffer_id()
@@ -2903,6 +3047,7 @@ impl<'a> LinuxUring<'a> {
                 {
                     pbuf.on_kernel_buffer_retired(bid, comp.flags.has_buffer_more());
                 }
+
                 if let Some(dst) = out.get_mut(count) {
                     *dst = comp;
                     count = count.wrapping_add(1);
@@ -2912,24 +3057,29 @@ impl<'a> LinuxUring<'a> {
             if rearm_eventfd {
                 self.arm_eventfd_read();
             }
+
             if count >= out.len() {
                 break;
             }
+
             if self.ptrs.cq_ready() > 0 {
                 continue;
             }
+
             if (self.ptrs.sq_flags_bits() & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0 {
                 self.flush_overflow_or_taskrun()?;
                 if self.ptrs.cq_ready() > 0 {
                     continue;
                 }
             }
+
             break;
         }
 
         if !self.pending_rearms.is_empty() {
             self.drain_pending_rearms()?;
         }
+
         Ok(count)
     }
 
@@ -2939,12 +3089,15 @@ impl<'a> LinuxUring<'a> {
         if self.eventfd.is_some() && !self.eventfd_armed && !self.closed {
             self.arm_eventfd_read();
         }
+
         if !self.pending_rearms.is_empty() {
             self.drain_pending_rearms()?;
         }
+
         let to_submit = self.ptrs.flush_sq_tail();
         let mut total_submitted = 0usize;
         let mut rem = to_submit;
+
         loop {
             let sq_flags = self.ptrs.sq_flags_bits();
             let need_getevents = (sq_flags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0
@@ -2952,25 +3105,30 @@ impl<'a> LinuxUring<'a> {
             if rem == 0 && !need_getevents {
                 return Ok(total_submitted);
             }
+
             let mut flags = self.enter_base_flags;
             if need_getevents {
                 flags |= IORING_ENTER_GETEVENTS;
             }
+
             if (sq_flags & IORING_SQ_NEED_WAKEUP) != 0 {
                 flags |= IORING_ENTER_SQ_WAKEUP;
             }
+
             let n = self.enter_loop(rem, 0, flags, ptr::null(), 0)?;
             total_submitted = total_submitted.wrapping_add(n);
             let after_rem = self.ptrs.unsubmitted_sqes();
             if after_rem == 0 {
                 return Ok(total_submitted);
             }
+
             // Pre-6.15 kernels stop `io_submit_sqes` early while `IORING_SQ_CQ_OVERFLOW` cannot
             // flush into a full CQ ring (and `IORING_ENTER_GETEVENTS` masks `-EBUSY` into `Ok(0)`).
             // Surface `Err(Errno::EBUSY)` whenever staged SQEs stall so the caller reaps CQEs.
             if after_rem >= rem {
                 return Err(Errno::EBUSY);
             }
+
             rem = after_rem;
         }
     }
@@ -2986,6 +3144,7 @@ impl<'a> LinuxUring<'a> {
         if self.eventfd.is_some() && !self.eventfd_armed && !self.closed {
             self.arm_eventfd_read();
         }
+
         if !self.pending_rearms.is_empty() {
             self.drain_pending_rearms()?;
         }
@@ -3010,11 +3169,13 @@ impl<'a> LinuxUring<'a> {
                     min_wait_usec: self.min_wait_usec,
                     ts: (&raw const *self.timeout_ts).addr() as u64,
                 };
+
                 let mut flags =
                     self.enter_base_flags | IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG;
                 if (self.ptrs.sq_flags_bits() & IORING_SQ_NEED_WAKEUP) != 0 {
                     flags |= IORING_ENTER_SQ_WAKEUP;
                 }
+
                 return match self.enter_once(
                     to_submit,
                     min_complete,
@@ -3034,6 +3195,7 @@ impl<'a> LinuxUring<'a> {
                 if !self.ptrs.has_sq_space() {
                     let _ = self.submit_nonblocking()?;
                 }
+
                 let _ = self.ptrs.push_sqe(IoUringSqe {
                     opcode: IORING_OP_ASYNC_CANCEL,
                     fd: -1,
@@ -3041,11 +3203,14 @@ impl<'a> LinuxUring<'a> {
                     user_data: Completion::INTERNAL_CANCEL_USER_DATA,
                     ..IoUringSqe::zeroed()
                 });
+
                 let _ = self.submit_nonblocking()?;
             }
+
             if !self.ptrs.has_sq_space() {
                 let _ = self.submit_nonblocking()?;
             }
+
             let t_sqe = IoUringSqe {
                 opcode: IORING_OP_TIMEOUT,
                 fd: -1,
@@ -3055,9 +3220,11 @@ impl<'a> LinuxUring<'a> {
                 user_data: Completion::INTERNAL_TIMEOUT_USER_DATA,
                 ..IoUringSqe::zeroed()
             };
+
             if !self.ptrs.push_sqe(t_sqe) {
                 return Err(Errno::EBUSY);
             }
+
             self.timeout_armed = true;
         }
 
@@ -3070,6 +3237,7 @@ impl<'a> LinuxUring<'a> {
                 min_wait_usec: self.min_wait_usec,
                 ts: 0,
             };
+
             flags |= IORING_ENTER_EXT_ARG;
             return match self.enter_once(
                 to_submit,
@@ -3121,15 +3289,18 @@ impl<'a> LinuxUring<'a> {
         {
             return None;
         }
+
         let off = dma_ptr.addr().wrapping_sub(self.reg_slab_base);
         let end = off.checked_add(xfer_len as usize)?;
         if end > self.reg_slab_len {
             return None;
         }
+
         let chunk = off >> FIXED_SLAB_CHUNK_SHIFT;
         if xfer_len > 0 && ((end - 1) >> FIXED_SLAB_CHUNK_SHIFT) != chunk {
             return None;
         }
+
         if (chunk as u32) < self.reg_buf_count {
             Some(chunk as u16)
         } else {
@@ -3142,15 +3313,18 @@ impl<'a> LinuxUring<'a> {
         let Some(bits) = &mut self.tier3_direct_bits else {
             return Some(IORING_FILE_INDEX_ALLOC);
         };
+
         let mut out = [0u32; 1];
         if bits.claim_next_zeros(&mut out) != 1 {
             return None;
         }
+
         let direct_slot = out[0];
         if let Some(pend) = self.tier3_pending_direct.get_mut(slot_idx) {
             *pend = direct_slot;
             self.active_tier3_direct = self.active_tier3_direct.saturating_add(1);
         }
+
         Some(direct_slot.saturating_add(1))
     }
 
@@ -3158,14 +3332,17 @@ impl<'a> LinuxUring<'a> {
         let Some(key) = comp.slot_key() else {
             return;
         };
+
         let slot_idx = key.index() as usize;
         let Some(pend) = self.tier3_pending_direct.get_mut(slot_idx) else {
             return;
         };
+
         let direct_slot = *pend;
         if direct_slot == u32::MAX {
             return;
         }
+
         *pend = u32::MAX;
         self.active_tier3_direct = self.active_tier3_direct.saturating_sub(1);
         match comp.result {
@@ -3184,6 +3361,7 @@ impl<'a> LinuxUring<'a> {
         if self.synthetic_cqes.is_full() {
             return false;
         }
+
         self.push_synthetic_cqe(Completion::for_key(
             key,
             Err(Errno::EBADF),
@@ -3195,9 +3373,11 @@ impl<'a> LinuxUring<'a> {
         if self.eventfd_armed || self.closed {
             return;
         }
+
         let Some(efd) = self.eventfd else {
             return;
         };
+
         let sqe = IoUringSqe {
             opcode: IORING_OP_READ,
             fd: efd.as_raw(),
@@ -3207,6 +3387,7 @@ impl<'a> LinuxUring<'a> {
             user_data: Completion::INTERNAL_EVENTFD_USER_DATA,
             ..IoUringSqe::zeroed()
         };
+
         if self.ptrs.push_sqe(sqe) {
             self.eventfd_armed = true;
         }
@@ -3217,9 +3398,11 @@ impl<'a> LinuxUring<'a> {
         let Some(slot) = self.rearms.get_mut(slot_idx) else {
             return;
         };
+
         let was_active = !matches!(*slot, RearmKind::None);
         let now_active = !matches!(kind, RearmKind::None);
         *slot = kind;
+
         if !was_active && now_active {
             self.active_rearms = self.active_rearms.saturating_add(1);
         } else if was_active && !now_active {
@@ -3234,8 +3417,10 @@ impl<'a> LinuxUring<'a> {
             {
                 pbuf.on_kernel_buffer_retired(bid, comp.flags.has_buffer_more());
             }
+
             return;
         };
+
         let slot_idx = key.index() as usize;
         let Some(kind) = self.rearms.get(slot_idx).copied() else {
             if let Some(bid) = comp.flags.provided_buffer_id()
@@ -3243,8 +3428,10 @@ impl<'a> LinuxUring<'a> {
             {
                 pbuf.on_kernel_buffer_retired(bid, comp.flags.has_buffer_more());
             }
+
             return;
         };
+
         match kind {
             RearmKind::Accept {
                 key: r_key,
@@ -3263,6 +3450,7 @@ impl<'a> LinuxUring<'a> {
                             in_kernel: false,
                         },
                     );
+
                     let _ = self.pending_rearms.try_push(key);
                 } else {
                     self.set_rearm(slot_idx, RearmKind::None);
@@ -3285,6 +3473,7 @@ impl<'a> LinuxUring<'a> {
                             pbuf.on_kernel_buffer_retired(buf.bid, false);
                         }
                     }
+
                     self.set_rearm(
                         slot_idx,
                         RearmKind::RecvProvided {
@@ -3295,6 +3484,7 @@ impl<'a> LinuxUring<'a> {
                             in_kernel: false,
                         },
                     );
+
                     let _ = self.pending_rearms.try_push(key);
                 }
                 Ok(_) | Err(_) => {
@@ -3303,6 +3493,7 @@ impl<'a> LinuxUring<'a> {
                     {
                         pbuf.return_unused_sw_buf(buf);
                     }
+
                     self.set_rearm(slot_idx, RearmKind::None);
                 }
             },
@@ -3324,11 +3515,13 @@ impl<'a> LinuxUring<'a> {
                 if to_submit == 0 {
                     break;
                 }
+
                 let _ = self.enter_loop(to_submit, 0, self.enter_base_flags, ptr::null(), 0)?;
                 if self.ptrs.sq_space() == 0 {
                     break;
                 }
             }
+
             let _ = self.pending_rearms.pop();
             let slot_idx = key.index() as usize;
             let kind = self
@@ -3336,6 +3529,7 @@ impl<'a> LinuxUring<'a> {
                 .get(slot_idx)
                 .copied()
                 .unwrap_or(RearmKind::None);
+
             match kind {
                 RearmKind::Accept {
                     key: r_key,
@@ -3347,6 +3541,7 @@ impl<'a> LinuxUring<'a> {
                         self.set_rearm(slot_idx, RearmKind::None);
                         continue;
                     };
+
                     let nonblock = carbyne_path::OpenFlags::NONBLOCK.bits() as u32;
                     let cloexec = carbyne_path::OpenFlags::CLOEXEC.bits() as u32;
                     let (file_index, op_flags) = if allocate_direct_slot {
@@ -3357,12 +3552,15 @@ impl<'a> LinuxUring<'a> {
                                 Err(Errno::ENFILE),
                                 CompletionFlags::NONE,
                             ));
+
                             continue;
                         };
+
                         (fidx, nonblock)
                     } else {
                         (0, cloexec | nonblock)
                     };
+
                     let sqe = IoUringSqe {
                         opcode: IORING_OP_ACCEPT,
                         fd,
@@ -3372,6 +3570,7 @@ impl<'a> LinuxUring<'a> {
                         user_data: key.to_u64(),
                         ..IoUringSqe::zeroed()
                     };
+
                     if self.ptrs.push_sqe(sqe) {
                         self.set_rearm(
                             slot_idx,
@@ -3403,6 +3602,7 @@ impl<'a> LinuxUring<'a> {
                                 user_data: key.to_u64(),
                                 ..IoUringSqe::zeroed()
                             };
+
                             if self.ptrs.push_sqe(sqe) {
                                 self.set_rearm(
                                     slot_idx,
@@ -3433,6 +3633,7 @@ impl<'a> LinuxUring<'a> {
                 _ => {}
             }
         }
+
         Ok(())
     }
 
@@ -3445,6 +3646,7 @@ impl<'a> LinuxUring<'a> {
             self.ptrs.clear_taskrun_flag();
             let _ = self.enter_loop(0, 0, flags, ptr::null(), 0)?;
         }
+
         Ok(())
     }
 
@@ -3501,6 +3703,7 @@ impl<'a> LinuxUring<'a> {
                 )
             }
         }
+
         #[cfg(miri)]
         {
             let _ = (to_submit, min_complete, flags, arg, argsz);
@@ -3579,17 +3782,20 @@ impl<'a> LinuxUring<'a> {
                         let _ = b.write(0);
                     }
                 }
+
                 let mut dirtied = false;
 
                 for no_sqarr in [try_no_sqarr, false] {
                     if !try_no_sqarr && no_sqarr {
                         continue;
                     }
+
                     if dirtied {
                         for b in &mut *mem_slice {
                             let _ = b.write(0);
                         }
                     }
+
                     dirtied = true;
 
                     let sqes_raw = (sq_req as usize)
@@ -3600,6 +3806,7 @@ impl<'a> LinuxUring<'a> {
                     else {
                         break;
                     };
+
                     let base_ptr = sqes_part.as_mut_ptr().cast::<u8>();
                     let rings_ptr = rings_part.as_mut_ptr().cast::<u8>();
 
@@ -3610,9 +3817,11 @@ impl<'a> LinuxUring<'a> {
                     if no_sqarr {
                         flags |= IORING_SETUP_NO_SQARRAY;
                     }
+
                     if mask.allows(KernelCapMask::ALLOW_SINGLE_ISSUER) {
                         flags |= IORING_SETUP_SINGLE_ISSUER;
                     }
+
                     if mask.allows(KernelCapMask::ALLOW_DEFER_TASKRUN) {
                         flags |= IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
                     } else if mask.allows(KernelCapMask::ALLOW_COOP_TASKRUN) {
@@ -3624,6 +3833,7 @@ impl<'a> LinuxUring<'a> {
                         flags,
                         ..IoUringParams::default()
                     };
+
                     params.sq_off.user_addr = base_ptr.addr() as u64;
                     params.cq_off.user_addr = rings_ptr.addr() as u64;
 
@@ -3635,6 +3845,7 @@ impl<'a> LinuxUring<'a> {
                                 rings_ptr,
                                 base_ptr.cast::<IoUringSqe>(),
                             );
+
                             return Ok((fd, params, ptrs, [None, None, None], true));
                         }
                         Err(Errno::ENOSYS | Errno::EPERM) => {
@@ -3682,16 +3893,19 @@ impl<'a> LinuxUring<'a> {
             if cand_flags == 0 {
                 continue;
             }
+
             let mut params = IoUringParams {
                 cq_entries: cq_req,
                 flags: cand_flags,
                 ..IoUringParams::default()
             };
+
             match Self::raw_setup(sq_req, &mut params) {
                 Ok(fd) => {
                     if let Ok((ptrs, regions)) = Self::mmap_kernel_rings(fd, &params) {
                         return Ok((fd, params, ptrs, regions, false));
                     }
+
                     let _ = carbyne_sys::sys::close_fd(fd);
                     return Err(RuntimeError::Alloc(AllocError::OutOfMemory));
                 }
@@ -3717,6 +3931,7 @@ impl<'a> LinuxUring<'a> {
             (params.sq_off.array as usize)
                 .saturating_add((params.sq_entries as usize).saturating_mul(size_of::<u32>()))
         };
+
         let cq_ring_sz = (params.cq_off.cqes as usize)
             .saturating_add((params.cq_entries as usize).saturating_mul(size_of::<IoUringCqe>()));
         let sqes_sz = (params.sq_entries as usize).saturating_mul(size_of::<IoUringSqe>());
@@ -3731,6 +3946,7 @@ impl<'a> LinuxUring<'a> {
                 ptr: p,
                 len: map_sz,
             });
+
             (p.as_ptr(), p.as_ptr())
         } else {
             let sp = carbyne_sys::sys::mmap_shared_fd(sq_ring_sz, fd, IORING_OFF_SQ_RING)?;
@@ -3738,6 +3954,7 @@ impl<'a> LinuxUring<'a> {
                 ptr: sp,
                 len: sq_ring_sz,
             });
+
             let cp = match carbyne_sys::sys::mmap_shared_fd(cq_ring_sz, fd, IORING_OFF_CQ_RING) {
                 Ok(p) => p,
                 Err(err) => {
@@ -3749,10 +3966,12 @@ impl<'a> LinuxUring<'a> {
                     return Err(err);
                 }
             };
+
             regions[1] = Some(MappedRegion {
                 ptr: cp,
                 len: cq_ring_sz,
             });
+
             (sp.as_ptr(), cp.as_ptr())
         };
 
@@ -3762,9 +3981,11 @@ impl<'a> LinuxUring<'a> {
                 for r in regions.into_iter().flatten() {
                     r.unmap();
                 }
+
                 return Err(err);
             }
         };
+
         regions[2] = Some(MappedRegion {
             ptr: sqes_nn,
             len: sqes_sz,
@@ -3825,6 +4046,7 @@ impl<'a> LinuxUring<'a> {
                     *slot = i as u32;
                 }
             }
+
             Some(arr)
         };
 
@@ -3873,6 +4095,7 @@ impl<'a> LinuxUring<'a> {
             resv2: [0; 3],
             ops: [IoUringProbeOp::default(); 64],
         };
+
         Self::raw_register(
             ring_fd.as_raw().cast_unsigned(),
             IORING_REGISTER_PROBE,
@@ -3891,6 +4114,7 @@ impl<'a> LinuxUring<'a> {
             resv: 0,
             data: u64::from(raw),
         };
+
         let n = Self::raw_register(raw, IORING_REGISTER_RING_FDS, (&raw mut up).cast::<u8>(), 1)
             .ok()?;
         if n == 1 && up.offset != u32::MAX {
@@ -3907,6 +4131,7 @@ impl<'a> LinuxUring<'a> {
             resv: 0,
             data: 0,
         };
+
         let _ = Self::raw_register(
             ring_fd.as_raw().cast_unsigned(),
             IORING_UNREGISTER_RING_FDS,
@@ -3931,6 +4156,7 @@ impl<'a> LinuxUring<'a> {
                 data: 0,
                 tags: 0,
             };
+
             if Self::raw_register(
                 enter_ring_id,
                 IORING_REGISTER_FILES2 | reg_flag,
@@ -3944,12 +4170,14 @@ impl<'a> LinuxUring<'a> {
                     len: cap,
                     resv: 0,
                 };
+
                 let _ = Self::raw_register(
                     enter_ring_id,
                     IORING_REGISTER_FILE_ALLOC_RANGE | reg_flag,
                     (&raw mut range).cast::<u8>(),
                     0,
                 );
+
                 return (cap, true);
             }
         }
@@ -3967,6 +4195,7 @@ impl<'a> LinuxUring<'a> {
         {
             return (clamped, false);
         }
+
         (0, false)
     }
 
@@ -3986,6 +4215,7 @@ impl<'a> LinuxUring<'a> {
                 min_left: 0,
                 resv: [0; 5],
             };
+
             if Self::raw_register(
                 enter_ring_id,
                 IORING_REGISTER_PBUF_RING | reg_flag,
@@ -4008,6 +4238,7 @@ impl<'a> LinuxUring<'a> {
             min_left: 0,
             resv: [0; 5],
         };
+
         if Self::raw_register(
             enter_ring_id,
             IORING_REGISTER_PBUF_RING | reg_flag,

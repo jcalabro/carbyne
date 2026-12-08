@@ -16,14 +16,19 @@ use super::sched::{MAX_SCHED_GROUPS, SchedGroupId};
 pub struct DiskSchedConfig {
     /// Whether userspace disk fair-queueing is active (`false` bypasses with zero overhead).
     pub enabled: bool,
+
     /// Maximum concurrent disk operations permitted in the kernel/NVMe queue (`>= 1`).
     pub max_inflight_iops: u32,
+
     /// Maximum concurrent disk transfer bytes permitted in the kernel/NVMe queue (`>= 4096`).
     pub max_inflight_bytes: u64,
+
     /// Minimum virtual-byte charge unit (`4096` bytes).
     pub quantum_bytes: u32,
+
     /// Write byte-cost multiplier in percent relative to reads (`200` = 2.0x write cost on `NVMe`).
     pub write_weight_pct: u16,
+
     /// Virtual byte cost charged for `fsync` / `fdatasync` barriers.
     pub fsync_virtual_bytes: u32,
 }
@@ -236,6 +241,7 @@ impl<'a> DiskIoScheduler<'a> {
         if !self.cfg.enabled {
             return false;
         }
+
         match *op {
             OpDescriptor::ReadAt { offset, .. } | OpDescriptor::WriteAt { offset, .. } => {
                 offset != u64::MAX
@@ -303,12 +309,14 @@ impl<'a> DiskIoScheduler<'a> {
         let Some(gq) = self.groups.get_mut(g_idx) else {
             return false;
         };
+
         if gq.ring.is_full() && (gq.live_count as usize) < gq.ring.capacity() {
             let old_len = gq.ring.len();
             for _ in 0..old_len {
                 let Some(entry) = gq.ring.pop() else {
                     break;
                 };
+
                 let is_live = queued_keys
                     .get(entry.key.index() as usize)
                     .is_some_and(|qk| qk.key_raw == entry.key.to_u64());
@@ -317,6 +325,7 @@ impl<'a> DiskIoScheduler<'a> {
                 }
             }
         }
+
         let was_empty = gq.live_count == 0;
         if gq
             .ring
@@ -334,12 +343,14 @@ impl<'a> DiskIoScheduler<'a> {
         {
             return false;
         }
+
         if was_empty
             && let Some(m) = min_vrt
             && (gq.vruntime.wrapping_sub(m) as i64) < 0
         {
             gq.vruntime = m;
         }
+
         gq.live_count = gq.live_count.saturating_add(1);
         self.active_mask |= 1u8 << g_idx;
         if let Some(q_slot) = self.queued_keys.get_mut(key.index() as usize) {
@@ -348,6 +359,7 @@ impl<'a> DiskIoScheduler<'a> {
                 group_idx: g_idx as u8,
             };
         }
+
         self.queued_live = self.queued_live.wrapping_add(1);
         true
     }
@@ -365,20 +377,24 @@ impl<'a> DiskIoScheduler<'a> {
         {
             return false;
         }
+
         if let Some(q_slot) = self.queued_keys.get_mut(idx)
             && q_slot.key_raw == raw
         {
             let g_idx = q_slot.group_idx as usize;
             q_slot.key_raw = 0;
             self.queued_live = self.queued_live.saturating_sub(1);
+
             if let Some(gq) = self.groups.get_mut(g_idx) {
                 gq.live_count = gq.live_count.saturating_sub(1);
                 if gq.live_count == 0 {
                     self.active_mask &= !(1u8 << g_idx);
                 }
             }
+
             return true;
         }
+
         false
     }
 
@@ -387,6 +403,7 @@ impl<'a> DiskIoScheduler<'a> {
         let Some((_, op)) = self.pick_earliest_vfinish_group() else {
             return false;
         };
+
         self.can_admit(op.bytes_ticket)
     }
 
@@ -405,6 +422,7 @@ impl<'a> DiskIoScheduler<'a> {
         if gq.live_count == 0 {
             self.active_mask &= !(1u8 << g_idx);
         }
+
         let sh = u64::from(gq.shares.max(1));
         let delta_vrt = (popped.virtual_cost.saturating_mul(1024) / sh).max(1);
         gq.vruntime = gq.vruntime.wrapping_add(delta_vrt);
@@ -417,12 +435,14 @@ impl<'a> DiskIoScheduler<'a> {
         if let Some(q_slot) = self.queued_keys.get_mut(slot_idx) {
             q_slot.key_raw = 0;
         }
+
         if let Some(t_slot) = self.inflight_tickets.get_mut(slot_idx) {
             *t_slot = InflightTicket {
                 key_raw: popped.key.to_u64(),
                 bytes: popped.bytes_ticket,
             };
         }
+
         self.queued_live = self.queued_live.saturating_sub(1);
         self.inflight_iops = self.inflight_iops.wrapping_add(1);
         self.inflight_bytes = self
@@ -437,9 +457,11 @@ impl<'a> DiskIoScheduler<'a> {
         if !self.cfg.enabled || cqe.flags.has_more() {
             return;
         }
+
         let Some(key) = cqe.slot_key() else {
             return;
         };
+
         let slot_idx = key.index() as usize;
         let raw = key.to_u64();
         if let Some(ticket) = self.inflight_tickets.get_mut(slot_idx)
@@ -458,9 +480,11 @@ impl<'a> DiskIoScheduler<'a> {
         if self.inflight_iops == 0 {
             return true;
         }
+
         if self.inflight_iops >= self.cfg.max_inflight_iops {
             return false;
         }
+
         self.inflight_bytes.saturating_add(bytes_ticket as u64) <= self.cfg.max_inflight_bytes
     }
 
@@ -482,6 +506,7 @@ impl<'a> DiskIoScheduler<'a> {
                 });
             }
         }
+
         min_v
     }
 
@@ -497,12 +522,15 @@ impl<'a> DiskIoScheduler<'a> {
                 self.active_mask &= !(1u8 << g);
                 continue;
             };
+
             let Some(gq) = self.groups.get(g) else {
                 continue;
             };
+
             let sh = u64::from(gq.shares.max(1));
             let delta_vrt = (head.virtual_cost.saturating_mul(1024) / sh).max(1);
             let vfinish = gq.vruntime.wrapping_add(delta_vrt);
+
             match best {
                 None => best = Some((g, head, vfinish, gq.shares)),
                 Some((_, _, best_vf, best_sh)) => {
@@ -513,6 +541,7 @@ impl<'a> DiskIoScheduler<'a> {
                 }
             }
         }
+
         best.map(|(g, op, _, _)| (g, op))
     }
 
@@ -526,8 +555,10 @@ impl<'a> DiskIoScheduler<'a> {
             if live {
                 return Some(front);
             }
+
             let _ = gq.ring.pop();
         }
+
         None
     }
 }

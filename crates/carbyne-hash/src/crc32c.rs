@@ -20,8 +20,10 @@ const fn build_tables() -> [[u32; 256]; 8] {
             } else {
                 crc >>= 1;
             }
+
             b += 1;
         }
+
         tables[0][i] = crc;
         i += 1;
     }
@@ -34,8 +36,10 @@ const fn build_tables() -> [[u32; 256]; 8] {
             tables[t][idx] = tables[0][(prev & 0xFF) as usize] ^ (prev >> 8);
             idx += 1;
         }
+
         t += 1;
     }
+
     tables
 }
 
@@ -60,6 +64,7 @@ pub fn crc32c_with_features(crc: u32, data: &[u8], features: CpuFeatures) -> u32
     if data.is_empty() {
         return crc;
     }
+
     // Intersect with detected hardware capabilities so safe callers can never forge unsupported ISAs.
     let features = features.intersection(CpuFeatures::cached());
 
@@ -132,9 +137,11 @@ const fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
         if (vec & 1) != 0 {
             sum ^= mat[idx];
         }
+
         vec >>= 1;
         idx += 1;
     }
+
     sum
 }
 
@@ -147,6 +154,7 @@ const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
         out[n] = gf2_matrix_times(mat, mat[n]);
         n += 1;
     }
+
     out
 }
 
@@ -158,6 +166,7 @@ const fn build_shift_matrix(mut len: usize) -> [u32; 32] {
     odd[0] = POLY;
     let mut row = 1u32;
     let mut n = 1usize;
+
     while n < 32 {
         odd[n] = row;
         row <<= 1;
@@ -184,8 +193,10 @@ const fn build_shift_matrix(mut len: usize) -> [u32; 32] {
                 next[j] = gf2_matrix_times(&even, acc[j]);
                 j += 1;
             }
+
             acc = next;
         }
+
         len >>= 1;
         if len == 0 {
             break;
@@ -199,8 +210,10 @@ const fn build_shift_matrix(mut len: usize) -> [u32; 32] {
                 next[j] = gf2_matrix_times(&odd, acc[j]);
                 j += 1;
             }
+
             acc = next;
         }
+
         len >>= 1;
         if len == 0 {
             break;
@@ -222,6 +235,7 @@ pub const fn crc32c_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
     odd[0] = POLY;
     let mut row = 1u32;
     let mut n = 1usize;
+
     while n < 32 {
         odd[n] = row;
         row <<= 1;
@@ -236,6 +250,7 @@ pub const fn crc32c_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
         if (len2 & 1) != 0 {
             crc1 = gf2_matrix_times(&even, crc1);
         }
+
         len2 >>= 1;
         if len2 == 0 {
             break;
@@ -245,6 +260,7 @@ pub const fn crc32c_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
         if (len2 & 1) != 0 {
             crc1 = gf2_matrix_times(&odd, crc1);
         }
+
         len2 >>= 1;
         if len2 == 0 {
             break;
@@ -261,14 +277,17 @@ const fn build_shift_byte_table(len: usize) -> [[u32; 256]; 4] {
     let mat = build_shift_matrix(len);
     let mut tbl = [[0u32; 256]; 4];
     let mut byte_idx = 0usize;
+
     while byte_idx < 4 {
         let mut val = 0u32;
         while val < 256 {
             tbl[byte_idx][val as usize] = gf2_matrix_times(&mat, val << (byte_idx * 8));
             val += 1;
         }
+
         byte_idx += 1;
     }
+
     tbl
 }
 
@@ -325,6 +344,7 @@ fn __carbyne_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
         let [l0, l1, l2] = block.as_chunks::<LANE_BYTES>().0 else {
             continue;
         };
+
         let (Some(w0s), Some(w1s), Some(w2s)) = (
             l0.as_chunks::<8>().0.as_array::<{ LANE_BYTES / 8 }>(),
             l1.as_chunks::<8>().0.as_array::<{ LANE_BYTES / 8 }>(),
@@ -332,6 +352,7 @@ fn __carbyne_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
         ) else {
             continue;
         };
+
         let mut c0 = crc;
         let mut c1 = 0u64;
         let mut c2 = 0u64;
@@ -355,6 +376,7 @@ fn __carbyne_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
         let [l0, l1, l2] = block.as_chunks::<SMALL_LANE_BYTES>().0 else {
             continue;
         };
+
         let (Some(w0s), Some(w1s), Some(w2s)) = (
             l0.as_chunks::<8>().0.as_array::<{ SMALL_LANE_BYTES / 8 }>(),
             l1.as_chunks::<8>().0.as_array::<{ SMALL_LANE_BYTES / 8 }>(),
@@ -362,6 +384,7 @@ fn __carbyne_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
         ) else {
             continue;
         };
+
         let mut c0 = crc;
         let mut c1 = 0u64;
         let mut c2 = 0u64;
@@ -408,17 +431,21 @@ fn __carbyne_isa_arm_crc32c(init: u32, data: &[u8]) -> u32 {
     for &chunk in chunks {
         crc = __crc32cd(crc, u64::from_le_bytes(chunk));
     }
+
     if let Some((&w, rest)) = rem.split_first_chunk::<4>() {
         crc = __crc32cw(crc, u32::from_le_bytes(w));
         rem = rest;
     }
+
     if let Some((&h, rest)) = rem.split_first_chunk::<2>() {
         crc = __crc32ch(crc, u16::from_le_bytes(h));
         rem = rest;
     }
+
     if let Some((&b, _)) = rem.split_first() {
         crc = __crc32cb(crc, b);
     }
+
     !crc
 }
 

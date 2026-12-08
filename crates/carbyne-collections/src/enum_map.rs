@@ -77,6 +77,7 @@ impl<E: EnumIndex, const WORDS: usize> EnumSet<E, WORDS> {
                 "EnumSet WORDS * 64 must be >= E::COUNT"
             );
         }
+
         Self {
             bits: SmallBitSet::new(),
             _marker: PhantomData,
@@ -92,12 +93,14 @@ impl<E: EnumIndex, const WORDS: usize> EnumSet<E, WORDS> {
                 "EnumSet WORDS * 64 must be >= E::COUNT"
             );
         }
+
         let mut bits = SmallBitSet::new();
         let mut i = 0usize;
         while i < E::COUNT {
             let _ = bits.try_set(i);
             i += 1;
         }
+
         Self {
             bits,
             _marker: PhantomData,
@@ -258,6 +261,7 @@ impl<E: EnumIndex, V: Copy, const N: usize> EnumMap<E, V, N> {
         const {
             assert!(N == E::COUNT, "EnumMap N must equal E::COUNT");
         }
+
         Self {
             values: [value; N],
             _marker: PhantomData,
@@ -276,6 +280,7 @@ impl<E: EnumIndex, V, const N: usize> EnumMap<E, V, N> {
         const {
             assert!(N == E::COUNT, "EnumMap N must equal E::COUNT");
         }
+
         let values = core::array::from_fn(|i| {
             let Some(variant) = E::from_index(i) else {
                 invariant!(false);
@@ -284,8 +289,10 @@ impl<E: EnumIndex, V, const N: usize> EnumMap<E, V, N> {
                     core::hint::spin_loop();
                 }
             };
+
             init(variant)
         });
+
         Self {
             values,
             _marker: PhantomData,
@@ -300,6 +307,7 @@ impl<E: EnumIndex, V, const N: usize> EnumMap<E, V, N> {
         const {
             assert!(N == E::COUNT, "EnumMap N must equal E::COUNT");
         }
+
         let idx = key.to_index();
         invariant!(idx < N);
         &self.values[idx]
@@ -313,6 +321,7 @@ impl<E: EnumIndex, V, const N: usize> EnumMap<E, V, N> {
         const {
             assert!(N == E::COUNT, "EnumMap N must equal E::COUNT");
         }
+
         let idx = key.to_index();
         invariant!(idx < N);
         &mut self.values[idx]

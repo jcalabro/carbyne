@@ -58,8 +58,10 @@ pub(crate) fn split_spki_der(
                 } else {
                     None
                 };
+
                 Ok((o, p))
             })?;
+
             let key_bytes = seq.read_bit_string_bytes()?;
             Ok((alg_oid, param_raw, key_bytes))
         })

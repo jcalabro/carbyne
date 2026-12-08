@@ -123,15 +123,19 @@ impl HttpTransport<'_> {
                     let Some(chunk) = data.get(..take) else {
                         break;
                     };
+
                     if buf.put_slice(chunk).is_err() {
                         return Err(TransportError::BufferFull);
                     }
+
                     let (res, _buf) = ctx.send_all(conn, buf, deadline).await;
                     if let Err(err) = res {
                         return Err(TransportError::Io(err.errno));
                     }
+
                     data = data.get(take..).unwrap_or(&[]);
                 }
+
                 Ok(())
             }
             Self::Tls(tls) => tls
@@ -159,6 +163,7 @@ impl HttpTransport<'_> {
                     Self::Tls(s) => s.into_inner(),
                     Self::Plain(_) => return,
                 };
+
                 let _ = ctx.shutdown(&conn, ShutdownHow::Write, None).await;
                 let _ = ctx.close_raw(conn.into_raw(), None).await;
             }

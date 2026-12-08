@@ -44,10 +44,13 @@ const STATE_AFFINITY_ERR: u32 = 2;
 pub enum ThreadError {
     /// Stack reservation was smaller than [`MIN_THREAD_STACK_BYTES`] plus closure/return frame.
     StackTooSmall,
+
     /// Provided [`MemoryMap`] lacked leading/trailing `PROT_NONE` guard pages.
     MissingGuardPages,
+
     /// Underlying `clone3` or thread syscall failed.
     Spawn(Errno),
+
     /// Strict CPU affinity pinning failed on child startup.
     Affinity(Errno),
 }
@@ -77,6 +80,7 @@ impl core::error::Error for ThreadError {
 pub struct ThreadConfig {
     /// Optional CPU mask applied via `sched_setaffinity` on the child thread *before* running `f()`.
     pub affinity: Option<CpuSet>,
+
     /// If `true` (default), abort running `f()` and return `Err(ThreadError::Affinity(err))` on
     /// join when `set_thread_affinity` fails; if `false`, treat pinning as best-effort.
     pub strict_affinity: bool,
@@ -150,6 +154,7 @@ impl ThreadStack {
             lock_in_ram: false,
             exclude_core_dump: false,
         };
+
         let map = MemoryMap::with_config(requested, cfg)?;
         Ok(Self { map })
     }
@@ -160,9 +165,11 @@ impl ThreadStack {
         if !map.has_guard_pages() {
             return Err((ThreadError::MissingGuardPages, map));
         }
+
         if map.capacity() < MIN_THREAD_STACK_BYTES + 4096 {
             return Err((ThreadError::StackTooSmall, map));
         }
+
         Ok(Self { map })
     }
 
@@ -189,10 +196,13 @@ struct StackCommon {
     has_affinity: bool,
     strict_affinity: bool,
     affinity: CpuSet,
+
     #[cfg(miri)]
     miri_thread_id: AtomicUsize,
+
     #[cfg(miri)]
     miri_join_done: AtomicBool,
+
     next_scoped: AtomicPtr<Self>,
     next_drained: AtomicPtr<Self>,
     drop_unharvested_fn: unsafe fn(*mut Self),
@@ -257,6 +267,7 @@ unsafe fn drop_unharvested_impl<T>(common_ptr: *mut StackCommon) {
     if frame.common.harvested.swap(true, Ordering::AcqRel) {
         return;
     }
+
     if frame.common.state.load(Ordering::Acquire) == STATE_FINISHED_OK {
         // SAFETY: Child initialized `output` before storing `STATE_FINISHED_OK` with `Release`.
         unsafe {
@@ -301,6 +312,7 @@ where
     unsafe {
         ctrl.frame.output.write(out);
     }
+
     ctrl.frame
         .common
         .state
@@ -338,6 +350,7 @@ unsafe fn join_os_thread(common_ptr: *mut StackCommon) {
             if tid == 0 {
                 break;
             }
+
             let _ = common.tid_futex.wait_kernel_cleartid_nanos(tid, None);
         }
     }
@@ -351,6 +364,7 @@ unsafe fn join_os_thread(common_ptr: *mut StackCommon) {
                 // SAFETY: Single winner joins the live Miri thread created by `miri_spawn_thread`.
                 let _ = unsafe { carbyne_sys::sys::clone::miri_join_thread(native) };
             }
+
             common.miri_join_done.store(true, Ordering::Release);
         } else {
             while !common.miri_join_done.load(Ordering::Acquire) {
@@ -370,17 +384,21 @@ unsafe fn harvest_result<T>(common_ptr: *mut StackCommon) -> Result<T, ThreadErr
     unsafe {
         join_os_thread(common_ptr);
     }
+
     // SAFETY: `common_ptr` is the `#[repr(C)]` first field of `ThreadOutputFrame<T>` (`ThreadControl<T, F>`).
     let frame = unsafe { &*common_ptr.cast::<ThreadOutputFrame<T>>() };
     let already_harvested = frame.common.harvested.swap(true, Ordering::AcqRel);
     let st = frame.common.state.load(Ordering::Acquire);
+
     if st == STATE_AFFINITY_ERR {
         let code = frame.common.affinity_errno.load(Ordering::Relaxed) as u16;
         return Err(ThreadError::Affinity(Errno::from_raw(code)));
     }
+
     if already_harvested || st != STATE_FINISHED_OK {
         return Err(ThreadError::Spawn(Errno::EINVAL));
     }
+
     // SAFETY: Single winner of `harvested.swap(true)` when `st == STATE_FINISHED_OK`.
     let val = unsafe { frame.output.take() };
     Ok(val)
@@ -392,6 +410,7 @@ unsafe fn join_and_drop_common(ptr: *mut StackCommon) {
     unsafe {
         join_os_thread(ptr);
     }
+
     // SAFETY: `ptr` points to live `StackCommon`.
     let drop_fn = unsafe { (*ptr).drop_unharvested_fn };
     // SAFETY: Drops unharvested `T` at most once after thread exit.
@@ -417,13 +436,16 @@ where
     let Some(end_addr) = base_addr.checked_add(usable_len) else {
         return Err((ThreadError::StackTooSmall, f));
     };
+
     let Some(unaligned_ctrl) = end_addr.checked_sub(ctrl_size) else {
         return Err((ThreadError::StackTooSmall, f));
     };
+
     let ctrl_addr = unaligned_ctrl & !(ctrl_align - 1);
     if ctrl_addr < base_addr {
         return Err((ThreadError::StackTooSmall, f));
     }
+
     let stack_len = (ctrl_addr - base_addr) & !15;
     if stack_len < MIN_THREAD_STACK_BYTES {
         return Err((ThreadError::StackTooSmall, f));
@@ -484,6 +506,7 @@ where
                 ctrl_ptr.cast::<u8>(),
             )
         };
+
         if let Err(err) = spawn_res {
             // Recover `f` intact so the caller never loses resources on `EAGAIN` / `ENOMEM`.
             // SAFETY: No child thread started, so `ctrl.func` holds initialized `f`.
@@ -502,6 +525,7 @@ where
                 ctrl_ptr.cast::<u8>(),
             )
         };
+
         ctrl.frame
             .common
             .miri_thread_id
@@ -571,6 +595,7 @@ impl<T> Drop for JoinHandle<T> {
         unsafe {
             join_and_drop_common(ptr);
         }
+
         // SAFETY: Kernel thread has completely exited userspace; safe to unmap `self.stack`.
         unsafe {
             ManuallyDrop::drop(&mut self.stack);
@@ -623,6 +648,7 @@ impl Drop for ScopeDropGuard<'_> {
             if cur.is_null() {
                 break;
             }
+
             while !cur.is_null() {
                 // SAFETY: `cur` lives inside a `&'scope mut ThreadStack` that outlives `ScopeDropGuard`.
                 let cur_ref = unsafe { &*cur };
@@ -632,6 +658,7 @@ impl Drop for ScopeDropGuard<'_> {
                 unsafe {
                     join_os_thread(cur);
                 }
+
                 cur_ref.next_drained.store(all_joined, Ordering::Relaxed);
                 all_joined = cur;
                 cur = next;
@@ -650,6 +677,7 @@ impl Drop for ScopeDropGuard<'_> {
             unsafe {
                 drop_fn(node);
             }
+
             node = next;
         }
     }
@@ -736,6 +764,7 @@ impl<'scope> ThreadScope<'scope, '_> {
             unsafe {
                 (*node_ptr).next_scoped.store(cur_head, Ordering::Relaxed);
             }
+
             match self.data.head.compare_exchange_weak(
                 cur_head,
                 node_ptr,
@@ -763,12 +792,14 @@ where
     let data = ScopeData {
         head: AtomicPtr::new(ptr::null_mut()),
     };
+
     let guard = ScopeDropGuard { data: &data };
     let scope_token = ThreadScope {
         data: &data,
         _scope: PhantomData,
         _env: PhantomData,
     };
+
     let out = body(&scope_token);
     drop(guard);
     out

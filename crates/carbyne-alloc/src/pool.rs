@@ -19,8 +19,10 @@ use super::{Align, AllocError, Arena, MAX_ALLOC_BYTES, Zeroable, round_up_pow2};
 struct PoolFreeList<'a> {
     free_slots: NonNull<NonNull<u8>>,
     free_top: Cell<u32>,
+
     #[cfg(miri)]
     slot_size: usize,
+
     _marker: PhantomData<&'a ()>,
 }
 
@@ -351,11 +353,13 @@ impl<'a, T> Pool<'a, T> {
             unsafe {
                 self.pop_stack_leases(target, stack_base, stack_top);
             }
+
             if INIT {
                 for lease in target.iter_mut().flatten() {
                     init_slot(lease.ptr.cast::<u8>());
                 }
             }
+
             return count;
         }
 
@@ -369,6 +373,7 @@ impl<'a, T> Pool<'a, T> {
                 self.pop_stack_leases(from_stack_out, stack_base, stack_top);
             }
         }
+
         let from_bump_u32 = count_u32.wrapping_sub(stack_top_u32);
         self.bump_next.set(bump_cur_u32.wrapping_add(from_bump_u32));
 
@@ -402,6 +407,7 @@ impl<'a, T> Pool<'a, T> {
                         }),
                     );
                 }
+
                 // SAFETY: Advances within `slots_base[..=capacity * stride]` (one-past-end on last slot).
                 cur_ptr = unsafe { cur_ptr.add(stride) };
             }
@@ -435,6 +441,7 @@ impl<'a, T> Pool<'a, T> {
             let stack_slot = unsafe { stack_base.add(pos) };
             // SAFETY: `stack_slot` holds an initialized returned slot pointer.
             let slot_ptr = unsafe { ptr::read(stack_slot) };
+
             // SAFETY: Caller guarantees `*dst` is `None`.
             unsafe {
                 ptr::write(
@@ -468,6 +475,7 @@ impl<'a, T> Pool<'a, T> {
             let Some(uninit) = self.acquire_one_uninit() else {
                 break;
             };
+
             *dst = Some(uninit.write(init(idx)));
             acquired = acquired.wrapping_add(1);
         }
@@ -509,11 +517,13 @@ impl<'a, T> Pool<'a, T> {
             let Some(uninit) = self.acquire_one_uninit() else {
                 return Err(AllocError::OutOfMemory);
             };
+
             let idx = guard.acquired;
             let val = init(idx);
             if let Some(dst) = guard.out.get_mut(idx) {
                 *dst = Some(uninit.write(val));
             }
+
             guard.acquired = idx.wrapping_add(1);
         }
 
@@ -545,6 +555,7 @@ impl<'a, T> Pool<'a, T> {
         if next == self.capacity {
             return None;
         }
+
         self.bump_next.set(next.wrapping_add(1));
 
         let slot_ptr = if size_of::<T>() == 0 {
@@ -635,6 +646,7 @@ impl<'a, T> Pool<'a, T> {
                     released = released.wrapping_add(1);
                 }
             }
+
             return released;
         }
 
@@ -642,6 +654,7 @@ impl<'a, T> Pool<'a, T> {
         let Some(slice) = leases.get_mut(start..) else {
             return 0;
         };
+
         let mut top = self.freelist.free_top.get();
         let stack_base = self.freelist.free_slots.as_ptr();
         let self_fl: *const PoolFreeList<'_> = &raw const self.freelist;
@@ -671,6 +684,7 @@ impl<'a, T> Pool<'a, T> {
                     unsafe {
                         ptr::write(dst, raw_ptr);
                     }
+
                     top = top.wrapping_add(1);
                 } else {
                     top = return_foreign_slot(&self.freelist, top, manual.freelist, raw_ptr);
@@ -694,16 +708,20 @@ impl<'a, T> Pool<'a, T> {
             if a.is_some() | b.is_some() | c.is_some() | d.is_some() {
                 return i;
             }
+
             i = i.wrapping_add(4);
             rem = tail;
         }
+
         while let Some((slot, tail)) = rem.split_first() {
             if slot.is_some() {
                 return i;
             }
+
             i = i.wrapping_add(1);
             rem = tail;
         }
+
         i
     }
 }

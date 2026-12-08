@@ -782,12 +782,14 @@ class BatchOracleWorker:
     def eval_batch(self, batch_frame: bytes, expected_count: int) -> bytes:
         if self.proc.stdin is None or self.proc.stdout is None:
             raise ScriptError(f"{self.name} pipes unavailable")
+
         self.proc.stdin.write(batch_frame)
         self.proc.stdin.flush()
 
         want = 4 + expected_count
         chunks: list[bytes] = []
         got = 0
+
         while got < want:
             chunk = self.proc.stdout.read(want - got)
             if not chunk:
@@ -796,14 +798,18 @@ class BatchOracleWorker:
                     if self.proc.stderr is not None
                     else ""
                 )
+
                 rc = self.proc.wait()
                 raise ScriptError(f"{self.name} crashed/exited unexpectedly (rc={rc}):\n{err}")
+
             chunks.append(chunk)
             got += len(chunk)
+
         reply = b"".join(chunks)
         (got_count,) = struct.unpack_from("<I", reply, 0)
         if got_count != expected_count:
             raise ScriptError(f"{self.name} returned count {got_count} != {expected_count}")
+
         return reply[4:]
 
     def close(self) -> None:
@@ -813,7 +819,9 @@ class BatchOracleWorker:
                 self.proc.stdin.flush()
             except BrokenPipeError:
                 pass
+
             self.proc.stdin.close()
+
         rc = self.proc.wait(timeout=10)
         if rc != 0:
             err = (
@@ -821,6 +829,7 @@ class BatchOracleWorker:
                 if self.proc.stderr is not None
                 else ""
             )
+
             raise ScriptError(f"{self.name} exited with non-zero code {rc}:\n{err}")
 
 
@@ -834,10 +843,12 @@ def encode_batch(cases: Sequence[X509Case]) -> bytes:
         for a in c.anchors:
             parts.append(struct.pack("<I", len(a)))
             parts.append(a)
+
         parts.append(struct.pack("<H", len(c.chain)))
         for cert in c.chain:
             parts.append(struct.pack("<I", len(cert)))
             parts.append(cert)
+
     body = b"".join(parts)
     return struct.pack("<I", len(body)) + body
 
@@ -874,11 +885,14 @@ def scan_der_nodes(der: bytes, max_nodes: int = 128) -> list[DerNode]:
                 n_len = b1 & 0x7F
                 if pos + 2 + n_len > end:
                     break
+
                 val_len = int.from_bytes(der[pos + 2 : pos + 2 + n_len], "big")
                 hdr_len = 2 + n_len
+
             node_end = pos + hdr_len + val_len
             if node_end > end:
                 break
+
             node = DerNode(offset=pos, hdr_len=hdr_len, val_len=val_len, tag=tag)
             nodes.append(node)
             # Recurse into constructed TLVs and X.509 extension `OCTET STRING` wrappers.
@@ -888,13 +902,16 @@ def scan_der_nodes(der: bytes, max_nodes: int = 128) -> list[DerNode]:
                 and der[node.val_start] == DER_TAG_SEQUENCE
             ):
                 stack.append((node.val_start, node_end))
+
             pos = node_end
+
     return nodes
 
 
 def _encode_der_len(length: int) -> bytes:
     if length < DER_SHORT_LEN_LIMIT:
         return bytes([length])
+
     raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
     return bytes([DER_SHORT_LEN_LIMIT | len(raw)]) + raw
 
@@ -918,9 +935,11 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 new_len_bytes = bytes([0x81, nd.val_len])
             else:
                 new_len_bytes = bytes([0x83, 0x00, (nd.val_len >> 8) & 0xFF, nd.val_len & 0xFF])
+
             mutated = (
                 cert[: nd.offset + 1] + new_len_bytes + cert[nd.val_start : nd.end] + cert[nd.end :]
             )
+
             return mutated, "overlong_der_len"
 
         case 1 if nodes:
@@ -932,6 +951,7 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 + b"\x00\x00"
                 + cert[nd.end :]
             )
+
             return mutated, "indefinite_ber_len"
 
         case 2:
@@ -952,6 +972,7 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                         new_val = b"\x00"
                     case _:
                         new_val = b""
+
                 mutated = (
                     cert[: nd.offset]
                     + bytes([DER_TAG_INTEGER])
@@ -959,12 +980,14 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     + new_val
                     + cert[nd.end :]
                 )
+
                 return mutated, "integer_canonicality"
 
         case 4:
             bits = [
                 n for n in nodes if n.tag == DER_TAG_BIT_STRING and n.val_len >= DER_MIN_TLV_BYTES
             ]
+
             if bits:
                 nd = rng.choice(bits)
                 ba = bytearray(cert)
@@ -985,11 +1008,13 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 for n in nodes
                 if n.tag in (DER_TAG_UTC_TIME, DER_TAG_GEN_TIME) and n.val_len >= DER_MIN_TIME_BYTES
             ]
+
             if times:
                 nd = rng.choice(times)
                 wrong_century = (
                     b"20490101000000Z" if nd.tag == DER_TAG_UTC_TIME else b"490101000000Z"
                 )
+
                 bad_time = rng.choice(
                     (
                         b"250229000000Z",
@@ -1000,6 +1025,7 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                         wrong_century,
                     )
                 )
+
                 new_tag = rng.choice((nd.tag, DER_TAG_UTC_TIME, DER_TAG_GEN_TIME))
                 mutated = (
                     cert[: nd.offset]
@@ -1008,6 +1034,7 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     + bad_time
                     + cert[nd.end :]
                 )
+
                 return mutated, "x509_time_mutation"
 
         case 7 if nodes:
@@ -1041,6 +1068,7 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                             b"",
                         )
                     )
+
                     mutated = (
                         cert[: nd.offset]
                         + b"\x82"
@@ -1057,6 +1085,7 @@ def mutate_cert_der(  # noqa: C901, PLR0911, PLR0912, PLR0915
                         + bad_ip
                         + cert[nd.end :]
                     )
+
                 return mutated, "san_edge_mutation"
 
         case 10 if len(cert) > DER_MIN_TRUNC_BYTES:
@@ -1112,6 +1141,7 @@ def mutate_x509_case(base: X509Case, rng: random.Random) -> X509Case:
                     4_102_444_800,
                 )
             )
+
             tag = "timestamp_boundary"
         case 8:
             server_name = rng.choice(
@@ -1130,6 +1160,7 @@ def mutate_x509_case(base: X509Case, rng: random.Random) -> X509Case:
                     "bad..host",
                 )
             )
+
             tag = "server_name_mutation"
         case _:
             topo = rng.randrange(5)
@@ -1144,6 +1175,7 @@ def mutate_x509_case(base: X509Case, rng: random.Random) -> X509Case:
                     purpose = 1 - purpose
                 case _:
                     chain = []
+
             tag = f"topology_{topo}"
 
     return X509Case(
@@ -1172,11 +1204,13 @@ def _build_carbyne_examples() -> tuple[Path, Path]:
             HOST_TARGET,
         ]
     )
+
     rel_dir = REPO_ROOT / "target" / HOST_TARGET / "release" / "examples"
     x509_bin = rel_dir / "x509_diff_oracle"
     tls_bin = rel_dir / "tls_fuzz"
     if not x509_bin.is_file() or not tls_bin.is_file():
         raise ScriptError("failed to build x509_diff_oracle / tls_fuzz release examples")
+
     return x509_bin, tls_bin
 
 
@@ -1187,6 +1221,7 @@ def _compile_openssl_worker(tmp_dir: Path) -> Path:
     c_src = tmp_dir / "openssl_x509_worker.c"
     out_bin = tmp_dir / "openssl_x509_worker"
     c_src.write_text(OPENSSL_X509_WORKER_C, encoding="utf-8")
+
     run_cmd(
         [
             cc,
@@ -1203,6 +1238,7 @@ def _compile_openssl_worker(tmp_dir: Path) -> Path:
             str(out_bin),
         ]
     )
+
     return out_bin
 
 
@@ -1227,6 +1263,7 @@ def _compile_go_worker(tmp_dir: Path) -> tuple[Path, list[X509Case]]:
         )
         for item in raw_list
     ]
+
     return out_bin, corpus
 
 
@@ -1249,6 +1286,7 @@ def _eval_x509_worker_shard(job: X509ShardJob) -> tuple[int, int, int]:
     agreed_accept = 0
     agreed_reject = 0
     stricter_carbyne = 0
+
     try:
         done = job.start_idx
         while done < job.end_idx:
@@ -1259,6 +1297,7 @@ def _eval_x509_worker_shard(job: X509ShardJob) -> tuple[int, int, int]:
                 case_rng = random.Random(  # noqa: S311
                     job.seed ^ ((global_idx + 1) * 0x9E37_79B9_7F4A_7C15)
                 )
+
                 base_case = job.corpus[global_idx % len(job.corpus)]
                 batch.append(mutate_x509_case(base_case, case_rng))
 
@@ -1301,6 +1340,7 @@ def _eval_x509_worker_shard(job: X509ShardJob) -> tuple[int, int, int]:
         carbyne_w.close()
         ossl_w.close()
         go_w.close()
+
     return agreed_accept, agreed_reject, stricter_carbyne
 
 
@@ -1321,16 +1361,19 @@ def run_x509_differential_fuzz(
         carbyne_w = BatchOracleWorker("carbyne-x509", [str(x509_oracle_bin)])
         ossl_w = BatchOracleWorker("openssl-3.5-x509", [str(ossl_bin)])
         go_w = BatchOracleWorker("go-1.27-x509", [str(go_bin)])
+
         try:
             base_frame = encode_batch(corpus)
             r_base = carbyne_w.eval_batch(base_frame, len(corpus))
             o_base = ossl_w.eval_batch(base_frame, len(corpus))
             g_base = go_w.eval_batch(base_frame, len(corpus))
+
             for idx, case in enumerate(corpus):
                 want_ok = bool(case.expect_valid)
                 r_ok = r_base[idx] == 0
                 o_ok = o_base[idx] == 0
                 g_ok = g_base[idx] == 0
+
                 if (r_ok, o_ok, g_ok) != (want_ok, want_ok, want_ok):
                     r_name = X509_ERROR_NAMES.get(r_base[idx], str(r_base[idx]))
                     raise ScriptError(
@@ -1358,6 +1401,7 @@ def run_x509_differential_fuzz(
         agreed_accept = 0
         agreed_reject = 0
         stricter_carbyne = 0
+
         with ThreadPoolExecutor(max_workers=len(shards)) as pool:
             futs = [
                 pool.submit(
@@ -1375,6 +1419,7 @@ def run_x509_differential_fuzz(
                 )
                 for s_start, s_end in shards
             ]
+
             for fut in futs:
                 acc, rej, st = fut.result()
                 agreed_accept += acc
@@ -1384,6 +1429,7 @@ def run_x509_differential_fuzz(
     dt_total = time.monotonic() - t0
     dt_fuzz = time.monotonic() - t_fuzz0
     rate = iters / max(dt_fuzz, 1e-6)
+
     print(
         f"  PASS: X.509 differential fuzzing ({iters} mutated chains in {dt_fuzz:.2f}s "
         f"[{dt_total:.2f}s incl worker compile], {rate:,.0f} chains/s; "
@@ -1417,8 +1463,10 @@ def main() -> int:
             iters=args.x509_iters,
             reproduce_case=args.reproduce_case,
         )
+
     if args.tls_iters > 0:
         run_tls_stateful_fuzz(tls_bin, seed=args.seed, iters=args.tls_iters)
+
     return 0
 
 

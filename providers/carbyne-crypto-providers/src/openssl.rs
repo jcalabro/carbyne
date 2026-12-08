@@ -46,9 +46,11 @@ impl StreamingHash<32> for OpenSslSha256 {
     fn new() -> Self {
         Self(Hasher::new(MessageDigest::sha256()).expect("SHA-256"))
     }
+
     fn update(&mut self, data: &[u8]) {
         let _ = self.0.update(data);
     }
+
     fn finalize(mut self) -> [u8; 32] {
         let d = self.0.finish().expect("SHA-256 finish");
         let mut out = [0u8; 32];
@@ -70,9 +72,11 @@ impl StreamingHash<48> for OpenSslSha384 {
     fn new() -> Self {
         Self(Hasher::new(MessageDigest::sha384()).expect("SHA-384"))
     }
+
     fn update(&mut self, data: &[u8]) {
         let _ = self.0.update(data);
     }
+
     fn finalize(mut self) -> [u8; 48] {
         let d = self.0.finish().expect("SHA-384 finish");
         let mut out = [0u8; 48];
@@ -161,6 +165,7 @@ fn ossl_keygen_by_name(name: &core::ffi::CStr) -> Result<PKey<Private>, Provider
         if pkey.is_null() {
             return Err(ProviderError::UnsupportedAlgorithm);
         }
+
         Ok(PKey::from_ptr(pkey))
     }
 }
@@ -177,9 +182,11 @@ fn ossl_mlkem_pub_from_raw(
             raw.as_ptr(),
             raw.len(),
         );
+
         if pkey.is_null() {
             return Err(ProviderError::InvalidInput);
         }
+
         Ok(PKey::from_ptr(pkey))
     }
 }
@@ -194,11 +201,13 @@ fn ossl_kem_encapsulate(
         if ctx.is_null() {
             return Err(ProviderError::InternalError);
         }
+
         let init_ok = openssl_sys::EVP_PKEY_encapsulate_init(ctx, ptr::null());
         if init_ok <= 0 {
             openssl_sys::EVP_PKEY_CTX_free(ctx);
             return Err(ProviderError::UnsupportedAlgorithm);
         }
+
         let mut ct_len = ct_dst.len();
         let mut ss_len = ss_dst.len();
         let rc = openssl_sys::EVP_PKEY_encapsulate(
@@ -208,10 +217,12 @@ fn ossl_kem_encapsulate(
             ss_dst.as_mut_ptr(),
             &mut ss_len,
         );
+
         openssl_sys::EVP_PKEY_CTX_free(ctx);
         if rc <= 0 {
             return Err(ProviderError::InternalError);
         }
+
         Ok((ct_len, ss_len))
     }
 }
@@ -226,11 +237,13 @@ fn ossl_kem_decapsulate(
         if ctx.is_null() {
             return Err(ProviderError::InternalError);
         }
+
         let init_ok = openssl_sys::EVP_PKEY_decapsulate_init(ctx, ptr::null());
         if init_ok <= 0 {
             openssl_sys::EVP_PKEY_CTX_free(ctx);
             return Err(ProviderError::UnsupportedAlgorithm);
         }
+
         let mut ss_len = ss_dst.len();
         let rc = openssl_sys::EVP_PKEY_decapsulate(
             ctx,
@@ -239,10 +252,12 @@ fn ossl_kem_decapsulate(
             ct.as_ptr(),
             ct.len(),
         );
+
         openssl_sys::EVP_PKEY_CTX_free(ctx);
         if rc <= 0 {
             return Err(ProviderError::InvalidInput);
         }
+
         Ok(ss_len)
     }
 }
@@ -258,6 +273,7 @@ fn ossl_ec_keygen_and_pub(nid: Nid, dst: &mut [u8]) -> Result<PKey<Private>, Pro
     if bytes.len() != dst.len() {
         return Err(ProviderError::BufferTooSmall);
     }
+
     dst.copy_from_slice(&bytes);
     PKey::from_ec_key(ec).map_err(|_| ProviderError::InternalError)
 }
@@ -286,6 +302,7 @@ fn ossl_ecdh(
     if ss.len() != ss_dst.len() {
         return Err(ProviderError::InvalidInput);
     }
+
     ss_dst.copy_from_slice(&ss);
     Ok(())
 }
@@ -299,6 +316,7 @@ pub enum OpenSslEphemeralKx {
         mlkem: Option<PKey<Private>>,
         x25519: Option<PKey<Private>>,
     },
+
     MlKem1024(Option<PKey<Private>>),
     X25519(Option<PKey<Private>>),
     Secp256r1(Option<PKey<Private>>),
@@ -391,6 +409,7 @@ impl CryptoProvider for OpenSslCrypto {
                     .map_err(|_| ProviderError::InternalError)?;
                 dst[..1184].copy_from_slice(&ml_pk);
                 dst[1184..1216].copy_from_slice(&x_pk);
+
                 Ok((
                     OpenSslEphemeralKx::X25519MlKem768 {
                         mlkem: Some(ml_sk),
@@ -457,6 +476,7 @@ impl CryptoProvider for OpenSslCrypto {
                 if peer_pub.len() != 1216 {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 let ml_peer = ossl_mlkem_pub_from_raw(c"ML-KEM-768", &peer_pub[..1184])?;
                 let _ = ossl_kem_encapsulate(&ml_peer, &mut ct_dst[..1088], &mut ss_dst[..32])?;
 
@@ -515,6 +535,7 @@ impl CryptoProvider for OpenSslCrypto {
                 if peer_ct.len() != 1120 {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 let ml_sk = mlkem.ok_or(ProviderError::InternalError)?;
                 let x_sk = x25519.ok_or(ProviderError::InternalError)?;
                 let _ = ossl_kem_decapsulate(&ml_sk, &peer_ct[..1088], &mut ss_dst[..32])?;
@@ -567,6 +588,7 @@ impl CryptoProvider for OpenSslCrypto {
             let p = param_raw.ok_or(ProviderError::InvalidKey)?;
             let mut pr = carbyne_crypto::asn1::DerReader::new(p);
             let curve = pr.read_oid().map_err(|_| ProviderError::InvalidKey)?;
+
             if curve == oid::SECP256R1 {
                 OpenSslKeyKind::EcdsaP256
             } else if curve == oid::SECP384R1 {
@@ -577,6 +599,7 @@ impl CryptoProvider for OpenSslCrypto {
         } else {
             return Err(ProviderError::UnsupportedAlgorithm);
         };
+
         let pkey = PKey::public_key_from_der(spki_der).map_err(|_| ProviderError::InvalidKey)?;
         Ok(OpenSslVerifyingKey { kind, pkey })
     }
@@ -623,6 +646,7 @@ impl CryptoProvider for OpenSslCrypto {
             }
             _ => return Err(ProviderError::UnsupportedAlgorithm),
         };
+
         if ok {
             Ok(())
         } else {
@@ -679,6 +703,7 @@ impl CryptoProvider for OpenSslCrypto {
             ) => verify_rsa_pss(&key.pkey, map_md(hash), tbs_raw, signature)?,
             _ => return Err(ProviderError::UnsupportedAlgorithm),
         };
+
         if ok {
             Ok(())
         } else {
@@ -801,6 +826,7 @@ impl TlsSigner for OpenSslSigner {
             }
             _ => return Err(ProviderError::UnsupportedAlgorithm),
         };
+
         let n = sig.len();
         out.put_slice(&sig)
             .map_err(|_| ProviderError::BufferTooSmall)?;

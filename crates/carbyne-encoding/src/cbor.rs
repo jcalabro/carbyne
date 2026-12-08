@@ -12,6 +12,7 @@ use carbyne_text::validate_utf8;
 
 /// Default maximum nesting depth for arrays, maps, and nested tags.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
+
 /// Hard ceiling on nesting depth.
 pub const MAX_ALLOWED_DEPTH: usize = 256;
 
@@ -107,6 +108,7 @@ impl From<AllocError> for CborError {
 pub struct CborOptions {
     pub max_depth: usize,
     pub allow_indefinite: bool,
+
     /// Enforces RFC 8949 §4.2.1 preferred minimal argument lengths and forbids indefinite encoding.
     pub deterministic: bool,
 }
@@ -147,16 +149,19 @@ pub fn f16_to_f64(bits: u16) -> f64 {
         if mant == 0 {
             return f64::from_bits(sign);
         }
+
         // Subnormal: value = (-1)^sign * 2^-14 * (mant / 1024) = (-1)^sign * mant * 2^-24
         let shift = mant.leading_zeros() - 21; // normalize leading 1 to bit 10
         let norm_mant = u64::from((mant << shift) & 0x03FF);
         let f64_exp = u64::from(1023u32 - 14 - shift);
         return f64::from_bits(sign | (f64_exp << 52) | (norm_mant << 42));
     }
+
     if exp == 31 {
         let f64_mant = u64::from(mant) << 42;
         return f64::from_bits(sign | (0x7FFu64 << 52) | f64_mant);
     }
+
     let f64_exp = u64::from(exp + (1023 - 15));
     let f64_mant = u64::from(mant) << 42;
     f64::from_bits(sign | (f64_exp << 52) | f64_mant)
@@ -170,6 +175,7 @@ pub fn f64_to_f16_exact(v: f64) -> Option<u16> {
     if v.is_nan() {
         return Some(0x7E00);
     }
+
     let bits = v.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
     let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
@@ -178,17 +184,21 @@ pub fn f64_to_f16_exact(v: f64) -> Option<u16> {
     if bits.trailing_zeros() >= 63 {
         return Some(sign);
     }
+
     if exp == 1024 && mant == 0 {
         return Some(sign | 0x7C00);
     }
+
     if (-14..=15).contains(&exp) {
         if (mant & ((1u64 << 42) - 1)) != 0 {
             return None;
         }
+
         let h_exp = ((exp + 15).cast_unsigned() as u16) << 10;
         let h_mant = (mant >> 42) as u16;
         return Some(sign | h_exp | h_mant);
     }
+
     if (-24..=-15).contains(&exp) {
         let shift = (-14 - exp).cast_unsigned(); // 1..=10
         let full_mant = (1u64 << 52) | mant;
@@ -196,9 +206,11 @@ pub fn f64_to_f16_exact(v: f64) -> Option<u16> {
         if (full_mant & ((1u64 << low_shift) - 1)) != 0 {
             return None;
         }
+
         let h_mant = (full_mant >> low_shift) as u16;
         return Some(sign | h_mant);
     }
+
     None
 }
 
@@ -309,6 +321,7 @@ impl<'a> CborReader<'a> {
         if ai < 24 {
             return Ok((major, ai, Arg::Value(u64::from(ai)), start));
         }
+
         match ai {
             24 => {
                 let &v = self
@@ -319,6 +332,7 @@ impl<'a> CborReader<'a> {
                 if self.opts.deterministic && v < 24 && major != MajorType::SimpleOrFloat {
                     return Err(CborError::at(CborErrorKind::NonCanonical, start));
                 }
+
                 Ok((major, ai, Arg::Value(u64::from(v)), start))
             }
             25 => {
@@ -332,6 +346,7 @@ impl<'a> CborReader<'a> {
                 if self.opts.deterministic && major != MajorType::SimpleOrFloat && v <= 0xFF {
                     return Err(CborError::at(CborErrorKind::NonCanonical, start));
                 }
+
                 Ok((major, ai, Arg::Value(u64::from(v)), start))
             }
             26 => {
@@ -345,6 +360,7 @@ impl<'a> CborReader<'a> {
                 if self.opts.deterministic && major != MajorType::SimpleOrFloat && v <= 0xFFFF {
                     return Err(CborError::at(CborErrorKind::NonCanonical, start));
                 }
+
                 Ok((major, ai, Arg::Value(u64::from(v)), start))
             }
             27 => {
@@ -355,18 +371,21 @@ impl<'a> CborReader<'a> {
                     .ok_or_else(|| CborError::at(CborErrorKind::UnexpectedEof, self.pos))?;
                 self.pos += 8;
                 let v = u64::from_be_bytes(bytes);
+
                 if self.opts.deterministic
                     && major != MajorType::SimpleOrFloat
                     && u32::try_from(v).is_ok()
                 {
                     return Err(CborError::at(CborErrorKind::NonCanonical, start));
                 }
+
                 Ok((major, ai, Arg::Value(v), start))
             }
             31 => {
                 if !self.opts.allow_indefinite || self.opts.deterministic {
                     return Err(CborError::at(CborErrorKind::IndefiniteNotAllowed, start));
                 }
+
                 Ok((major, ai, Arg::Indefinite, start))
             }
             _ => Err(CborError::at(CborErrorKind::InvalidAdditionalInfo, start)),
@@ -440,6 +459,7 @@ impl<'a> CborReader<'a> {
         if major != MajorType::SimpleOrFloat {
             return Err(CborError::at(CborErrorKind::TypeMismatch, start));
         }
+
         match (ai, arg) {
             (25, Arg::Value(bits)) => Ok(f16_to_f64(bits as u16)),
             (26, Arg::Value(bits)) => {
@@ -447,6 +467,7 @@ impl<'a> CborReader<'a> {
                 if self.opts.deterministic && f64_to_f16_exact(v).is_some() {
                     return Err(CborError::at(CborErrorKind::NonCanonical, start));
                 }
+
                 Ok(v)
             }
             (27, Arg::Value(bits)) => {
@@ -459,6 +480,7 @@ impl<'a> CborReader<'a> {
                         return Err(CborError::at(CborErrorKind::NonCanonical, start));
                     }
                 }
+
                 Ok(v)
             }
             _ => Err(CborError::at(CborErrorKind::TypeMismatch, start)),
@@ -471,9 +493,11 @@ impl<'a> CborReader<'a> {
         if major != MajorType::Bytes {
             return Err(CborError::at(CborErrorKind::TypeMismatch, start));
         }
+
         let Arg::Value(len_u64) = arg else {
             return Err(CborError::at(CborErrorKind::IndefiniteNotAllowed, start));
         };
+
         let len = usize::try_from(len_u64)
             .map_err(|_| CborError::at(CborErrorKind::UnexpectedEof, start))?;
         let end = self
@@ -495,6 +519,7 @@ impl<'a> CborReader<'a> {
         if major != MajorType::Bytes {
             return Err(CborError::at(CborErrorKind::TypeMismatch, start));
         }
+
         match arg {
             Arg::Value(len_u64) => {
                 let len = usize::try_from(len_u64)
@@ -507,10 +532,12 @@ impl<'a> CborReader<'a> {
                     .input
                     .get(self.pos..end)
                     .ok_or_else(|| CborError::at(CborErrorKind::UnexpectedEof, self.pos))?;
+
                 if out.put_slice(slice).is_err() {
                     out.truncate(saved);
                     return Err(CborError::at(CborErrorKind::Capacity, start));
                 }
+
                 self.pos = end;
                 Ok(len)
             }
@@ -522,6 +549,7 @@ impl<'a> CborReader<'a> {
                         return Err(CborError::at(CborErrorKind::Capacity, start));
                     }
                 }
+
                 self.read_break()?;
                 Ok(out.len() - saved)
             }
@@ -534,9 +562,11 @@ impl<'a> CborReader<'a> {
         if major != MajorType::Text {
             return Err(CborError::at(CborErrorKind::TypeMismatch, start));
         }
+
         let Arg::Value(len_u64) = arg else {
             return Err(CborError::at(CborErrorKind::IndefiniteNotAllowed, start));
         };
+
         let len = usize::try_from(len_u64)
             .map_err(|_| CborError::at(CborErrorKind::UnexpectedEof, start))?;
         let end = self
@@ -560,6 +590,7 @@ impl<'a> CborReader<'a> {
         if major != MajorType::Text {
             return Err(CborError::at(CborErrorKind::TypeMismatch, start));
         }
+
         match arg {
             Arg::Value(len_u64) => {
                 let len = usize::try_from(len_u64)
@@ -575,10 +606,12 @@ impl<'a> CborReader<'a> {
                 let _ = validate_utf8(slice).map_err(|e| {
                     CborError::at(CborErrorKind::InvalidUtf8, self.pos + e.valid_up_to)
                 })?;
+
                 if out.put_slice(slice).is_err() {
                     out.truncate(saved);
                     return Err(CborError::at(CborErrorKind::Capacity, start));
                 }
+
                 self.pos = end;
                 Ok(len)
             }
@@ -590,6 +623,7 @@ impl<'a> CborReader<'a> {
                         return Err(CborError::at(CborErrorKind::Capacity, start));
                     }
                 }
+
                 self.read_break()?;
                 Ok(out.len() - saved)
             }
@@ -602,6 +636,7 @@ impl<'a> CborReader<'a> {
         if major != MajorType::Array {
             return Err(CborError::at(CborErrorKind::TypeMismatch, start));
         }
+
         match arg {
             Arg::Value(n) => {
                 let len = usize::try_from(n)
@@ -618,6 +653,7 @@ impl<'a> CborReader<'a> {
         if major != MajorType::Map {
             return Err(CborError::at(CborErrorKind::TypeMismatch, start));
         }
+
         match arg {
             Arg::Value(n) => {
                 let len = usize::try_from(n)
@@ -650,12 +686,14 @@ impl<'a> CborReader<'a> {
         if depth > self.opts.max_depth.min(MAX_ALLOWED_DEPTH) {
             return Err(CborError::at(CborErrorKind::MaxDepthExceeded, self.pos));
         }
+
         let (major, ai, arg, start) = self.read_head()?;
         match major {
             MajorType::Unsigned | MajorType::Negative => {
                 if matches!(arg, Arg::Indefinite) {
                     return Err(CborError::at(CborErrorKind::InvalidAdditionalInfo, start));
                 }
+
                 Ok(())
             }
             MajorType::Bytes => match arg {
@@ -669,6 +707,7 @@ impl<'a> CborReader<'a> {
                     if end > self.input.len() {
                         return Err(CborError::at(CborErrorKind::UnexpectedEof, self.pos));
                     }
+
                     self.pos = end;
                     Ok(())
                 }
@@ -676,6 +715,7 @@ impl<'a> CborReader<'a> {
                     while !self.is_break() {
                         let _ = self.read_bytes()?;
                     }
+
                     self.read_break()
                 }
             },
@@ -694,6 +734,7 @@ impl<'a> CborReader<'a> {
                     let _ = validate_utf8(slice).map_err(|e| {
                         CborError::at(CborErrorKind::InvalidUtf8, self.pos + e.valid_up_to)
                     })?;
+
                     self.pos = end;
                     Ok(())
                 }
@@ -701,6 +742,7 @@ impl<'a> CborReader<'a> {
                     while !self.is_break() {
                         let _ = self.read_text()?;
                     }
+
                     self.read_break()
                 }
             },
@@ -711,12 +753,14 @@ impl<'a> CborReader<'a> {
                     for _ in 0..count {
                         self.skip_value_depth(depth + 1)?;
                     }
+
                     Ok(())
                 }
                 Arg::Indefinite => {
                     while !self.is_break() {
                         self.skip_value_depth(depth + 1)?;
                     }
+
                     self.read_break()
                 }
             },
@@ -728,6 +772,7 @@ impl<'a> CborReader<'a> {
                         self.skip_value_depth(depth + 1)?;
                         self.skip_value_depth(depth + 1)?;
                     }
+
                     Ok(())
                 }
                 Arg::Indefinite => {
@@ -736,8 +781,10 @@ impl<'a> CborReader<'a> {
                         if self.is_break() {
                             return Err(CborError::at(CborErrorKind::UnexpectedBreak, self.pos));
                         }
+
                         self.skip_value_depth(depth + 1)?;
                     }
+
                     self.read_break()
                 }
             },
@@ -745,18 +792,21 @@ impl<'a> CborReader<'a> {
                 if matches!(arg, Arg::Indefinite) {
                     return Err(CborError::at(CborErrorKind::InvalidAdditionalInfo, start));
                 }
+
                 self.skip_value_depth(depth + 1)
             }
             MajorType::SimpleOrFloat => {
                 if ai == 31 {
                     return Err(CborError::at(CborErrorKind::UnexpectedBreak, start));
                 }
+
                 if ai == 24
                     && let Arg::Value(v) = arg
                     && v < 32
                 {
                     return Err(CborError::at(CborErrorKind::InvalidSimpleValue, start));
                 }
+
                 Ok(())
             }
         }
@@ -806,6 +856,7 @@ impl<'a, 'b> CborWriter<'a, 'b> {
                 b[7],
             ])?;
         }
+
         Ok(())
     }
 
@@ -868,6 +919,7 @@ impl<'a, 'b> CborWriter<'a, 'b> {
         } else {
             return Err(CborError::at(CborErrorKind::InvalidSimpleValue, 0));
         }
+
         Ok(())
     }
 
@@ -901,10 +953,12 @@ impl<'a, 'b> CborWriter<'a, 'b> {
         if let Some(h) = f64_to_f16_exact(v) {
             return self.write_f16_bits(h);
         }
+
         let f32_v = v as f32;
         if f64::from(f32_v).to_bits() == v.to_bits() {
             return self.write_f32(f32_v);
         }
+
         self.write_f64(v)
     }
 
@@ -918,6 +972,7 @@ impl<'a, 'b> CborWriter<'a, 'b> {
             self.out.truncate(saved);
             return Err(CborError::at(CborErrorKind::Capacity, 0));
         }
+
         Ok(())
     }
 
@@ -929,6 +984,7 @@ impl<'a, 'b> CborWriter<'a, 'b> {
             self.out.truncate(saved);
             return Err(CborError::at(CborErrorKind::Capacity, 0));
         }
+
         Ok(())
     }
 
@@ -974,8 +1030,10 @@ impl<'a, 'b> CborWriter<'a, 'b> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CborValue<'a> {
     Unsigned(u64),
+
     /// Represents `-1 - n` (covers full RFC 8949 Major Type 1 range down to `-2^64`).
     Negative(u64),
+
     Bytes(&'a [u8]),
     Text(&'a str),
     Array(&'a [Self]),
@@ -1068,6 +1126,7 @@ impl<'a> CborValue<'a> {
         let Self::Map(pairs) = *self else {
             return None;
         };
+
         for (k, v) in pairs {
             if let Self::Text(ks) = *k
                 && ks == key
@@ -1075,6 +1134,7 @@ impl<'a> CborValue<'a> {
                 return Some(v);
             }
         }
+
         None
     }
 }
@@ -1102,6 +1162,7 @@ fn parse_item_in<'a>(
     if depth > r.opts.max_depth.min(MAX_ALLOWED_DEPTH) {
         return Err(CborError::at(CborErrorKind::MaxDepthExceeded, r.pos));
     }
+
     let (major, ai, arg, start) = r.read_head()?;
     match major {
         MajorType::Unsigned => match arg {
@@ -1136,12 +1197,14 @@ fn parse_item_in<'a>(
                         .checked_add(probe.read_bytes()?.len())
                         .ok_or_else(|| CborError::at(CborErrorKind::Overflow, start))?;
                 }
+
                 probe.read_break()?;
                 let mut buf = ByteBuf::new_in(arena, total)?;
                 while !r.is_break() {
                     let chunk = r.read_bytes()?;
                     let _ = buf.put_slice(chunk)?;
                 }
+
                 r.read_break()?;
                 Ok(CborValue::Bytes(buf.into_slice()))
             }
@@ -1161,6 +1224,7 @@ fn parse_item_in<'a>(
                 let s = validate_utf8(slice).map_err(|e| {
                     CborError::at(CborErrorKind::InvalidUtf8, r.pos + e.valid_up_to)
                 })?;
+
                 r.pos = end;
                 Ok(CborValue::Text(s))
             }
@@ -1172,12 +1236,14 @@ fn parse_item_in<'a>(
                         .checked_add(probe.read_text()?.len())
                         .ok_or_else(|| CborError::at(CborErrorKind::Overflow, start))?;
                 }
+
                 probe.read_break()?;
                 let mut buf = ByteBuf::new_in(arena, total)?;
                 while !r.is_break() {
                     let chunk = r.read_text()?;
                     let _ = buf.put_slice(chunk.as_bytes())?;
                 }
+
                 r.read_break()?;
                 let s = validate_utf8(buf.into_slice())
                     .map_err(|_| CborError::at(CborErrorKind::InvalidUtf8, start))?;
@@ -1193,6 +1259,7 @@ fn parse_item_in<'a>(
                     if c > r.remaining() {
                         return Err(CborError::at(CborErrorKind::UnexpectedEof, start));
                     }
+
                     c
                 }
                 Arg::Indefinite => {
@@ -1202,19 +1269,23 @@ fn parse_item_in<'a>(
                         probe.skip_value_depth(depth + 1)?;
                         c += 1;
                     }
+
                     probe.read_break()?;
                     c
                 }
             };
+
             let mut sc = scratch.checkpoint();
             let mut tmp = FixedVec::<CborValue<'a>>::new_in(&mut sc, count)?;
             for _ in 0..count {
                 let item = parse_item_in(arena, &mut sc, r, depth + 1)?;
                 let _ = tmp.try_push(item);
             }
+
             if matches!(arg, Arg::Indefinite) {
                 r.read_break()?;
             }
+
             let mut dst = FixedVec::<CborValue<'a>>::new_in(arena, count)?;
             let _ = dst.try_extend_copied(tmp.as_slice());
             Ok(CborValue::Array(dst.into_slice()))
@@ -1227,6 +1298,7 @@ fn parse_item_in<'a>(
                     if c.saturating_mul(2) > r.remaining() {
                         return Err(CborError::at(CborErrorKind::UnexpectedEof, start));
                     }
+
                     c
                 }
                 Arg::Indefinite => {
@@ -1237,20 +1309,25 @@ fn parse_item_in<'a>(
                         if probe.is_break() {
                             return Err(CborError::at(CborErrorKind::UnexpectedBreak, probe.pos));
                         }
+
                         probe.skip_value_depth(depth + 1)?;
                         c += 1;
                     }
+
                     probe.read_break()?;
                     c
                 }
             };
+
             let mut sc = scratch.checkpoint();
             let mut tmp = FixedVec::<(CborValue<'a>, CborValue<'a>)>::new_in(&mut sc, count)?;
             let mut prev_key_bytes: Option<&'a [u8]> = None;
+
             for _ in 0..count {
                 let key_start = r.pos;
                 let k = parse_item_in(arena, &mut sc, r, depth + 1)?;
                 let key_end = r.pos;
+
                 if r.opts.deterministic {
                     let key_wire = r.input.get(key_start..key_end).unwrap_or(&[]);
                     if let Some(prev) = prev_key_bytes
@@ -1258,14 +1335,18 @@ fn parse_item_in<'a>(
                     {
                         return Err(CborError::at(CborErrorKind::NonCanonical, key_start));
                     }
+
                     prev_key_bytes = Some(key_wire);
                 }
+
                 let v = parse_item_in(arena, &mut sc, r, depth + 1)?;
                 let _ = tmp.try_push((k, v));
             }
+
             if matches!(arg, Arg::Indefinite) {
                 r.read_break()?;
             }
+
             let mut dst = FixedVec::<(CborValue<'a>, CborValue<'a>)>::new_in(arena, count)?;
             let _ = dst.try_extend_copied(tmp.as_slice());
             Ok(CborValue::Map(dst.into_slice()))
@@ -1274,6 +1355,7 @@ fn parse_item_in<'a>(
             let Arg::Value(tag) = arg else {
                 return Err(CborError::at(CborErrorKind::InvalidAdditionalInfo, start));
             };
+
             let inner = parse_item_in(arena, scratch, r, depth + 1)?;
             let boxed = arena.alloc_val(inner)?;
             Ok(CborValue::Tag(tag, boxed))
@@ -1292,6 +1374,7 @@ fn parse_item_in<'a>(
                 if r.opts.deterministic && f64_to_f16_exact(v).is_some() {
                     return Err(CborError::at(CborErrorKind::NonCanonical, start));
                 }
+
                 Ok(CborValue::Float(v))
             }
             (27, Arg::Value(bits)) => {
@@ -1304,6 +1387,7 @@ fn parse_item_in<'a>(
                         return Err(CborError::at(CborErrorKind::NonCanonical, start));
                     }
                 }
+
                 Ok(CborValue::Float(v))
             }
             (31, _) => Err(CborError::at(CborErrorKind::UnexpectedBreak, start)),
@@ -1324,6 +1408,7 @@ pub fn write_value(val: &CborValue<'_>, w: &mut CborWriter<'_, '_>) -> Result<()
             for item in items {
                 write_value(item, w)?;
             }
+
             Ok(())
         }
         CborValue::Map(pairs) => {
@@ -1332,6 +1417,7 @@ pub fn write_value(val: &CborValue<'_>, w: &mut CborWriter<'_, '_>) -> Result<()
                 write_value(k, w)?;
                 write_value(v, w)?;
             }
+
             Ok(())
         }
         CborValue::Tag(tag, inner) => {
@@ -1374,6 +1460,7 @@ fn write_value_det_inner(
             for item in items {
                 write_value_det_inner(item, w, scratch)?;
             }
+
             Ok(())
         }
         CborValue::Map(pairs) => {
@@ -1381,6 +1468,7 @@ fn write_value_det_inner(
             if pairs.is_empty() {
                 return Ok(());
             }
+
             let mut sc = scratch.checkpoint();
             // Encode each key into a scratch arena buffer to sort by wire bytes (RFC 8949 §4.2.1).
             let mut entries = FixedVec::<(usize, usize, usize)>::new_in(&mut sc, pairs.len())?;
@@ -1390,15 +1478,18 @@ fn write_value_det_inner(
                 .max(512)
                 .min(sc.remaining() / 2);
             let mut key_buf = ByteBuf::new_in(&mut sc, key_buf_cap)?;
+
             for (idx, (k, _)) in pairs.iter().enumerate() {
                 let start = key_buf.len();
                 {
                     let mut kw = CborWriter::new(&mut key_buf);
                     write_value_det_inner(k, &mut kw, &mut sc)?;
                 }
+
                 let end = key_buf.len();
                 let _ = entries.try_push((start, end, idx));
             }
+
             let all_keys = key_buf.as_bytes();
             // Insertion sort on encoded key slices (fast & deterministic, zero alloc).
             let slice = entries.as_mut_slice();
@@ -1413,9 +1504,11 @@ fn write_value_det_inner(
                         j -= 1;
                         continue;
                     }
+
                     break;
                 }
             }
+
             for i in 1..slice.len() {
                 if let (Some(&(a0, a1, _)), Some(&(b0, b1, _))) = (slice.get(i - 1), slice.get(i))
                     && all_keys.get(a0..a1) == all_keys.get(b0..b1)
@@ -1423,14 +1516,17 @@ fn write_value_det_inner(
                     return Err(CborError::at(CborErrorKind::DuplicateKey, 0));
                 }
             }
+
             for &(start, end, idx) in slice.iter() {
                 if let Some(kbytes) = all_keys.get(start..end) {
                     let _ = w.out.put_slice(kbytes)?;
                 }
+
                 if let Some((_, v)) = pairs.get(idx) {
                     write_value_det_inner(v, w, &mut sc)?;
                 }
             }
+
             Ok(())
         }
         CborValue::Tag(tag, inner) => {
@@ -1611,6 +1707,7 @@ impl<T: CborEncode, const N: usize> CborEncode for InlineVec<T, N> {
         for item in self.as_slice() {
             item.cbor_encode(w)?;
         }
+
         Ok(())
     }
 }
@@ -1634,8 +1731,10 @@ impl<'a, T: CborDecode<'a>, const N: usize> CborDecode<'a> for InlineVec<T, N> {
                     return Err(CborError::at(CborErrorKind::Capacity, pos));
                 }
             }
+
             r.read_break()?;
         }
+
         Ok(out)
     }
 }

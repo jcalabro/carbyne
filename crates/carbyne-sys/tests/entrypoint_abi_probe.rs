@@ -164,6 +164,7 @@ fn verify_kernel_startup_frame(args: ProcessArgs) -> Result<i32, i32> {
                 check(val == req, 33)?;
                 saw_expected_arg = true;
             }
+
             idx += 2;
         } else if arg == b"--exit-code" {
             let raw = args.arg(idx + 1).ok_or(34)?;
@@ -189,6 +190,7 @@ fn main(args: ProcessArgs) -> i32 {
             if carbyne_sys::write_stdout(b"entrypoint_abi_probe ok\n") != Ok(24) {
                 return 39;
             }
+
             exit_code
         }
         Err(code) => code,

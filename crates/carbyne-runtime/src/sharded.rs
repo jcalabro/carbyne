@@ -40,16 +40,22 @@ use super::{RuntimeError, ShardConfig, ShardCtx, UringReactor, UringReactorConfi
 pub enum ShardedError {
     /// Coordinator `Arena` ran out of space for `SmpMesh` or shard result slots.
     MeshAlloc(AllocError),
+
     /// Topology discovery or thread affinity syscall failed.
     Topology(Errno),
+
     /// Mapping a worker `ThreadStack` or NUMA-local shard `MemoryMap` failed.
     Map(MapError),
+
     /// Spawning or joining a `clone3` worker thread failed.
     Thread(ThreadError),
+
     /// Per-shard `UringReactor` initialization failed (e.g. `RuntimeError::UnsupportedKernel`).
     Reactor { shard: ShardId, err: RuntimeError },
+
     /// Per-shard `IoPool` allocation or registration failed.
     IoPool { shard: ShardId, err: IoPoolError },
+
     /// User shard workload returned `Err((shard, errno))`.
     Workload { shard: ShardId, err: Errno },
 }
@@ -114,22 +120,31 @@ impl From<ThreadError> for ShardedError {
 pub struct ShardedConfig {
     /// Explicit topology override (`None` probes `/sys/devices/system/{cpu,node}` + affinity).
     pub topology: Option<TopologyMap>,
+
     /// Optional shard cap applied when probing hardware topology (`None` uses all physical cores).
     pub max_shards: Option<u16>,
+
     /// Base OS page size (`>= 4096`, e.g. `args.page_size()`).
     pub page_size: usize,
+
     /// Usable bytes mapped & pre-faulted per shard *after* pinning to that shard's CPU core.
     pub shard_arena_bytes: usize,
+
     /// Usable downward stack bytes per `clone3` worker thread (`>= 20 KiB`, surrounded by `PROT_NONE` guards).
     pub thread_stack_bytes: usize,
+
     /// Bounded SPSC ring capacity per `(src, dst)` shard pair in `SmpMesh` (power-of-two `>= 2`).
     pub smp_ring_capacity: u32,
+
     /// Template per-shard `UringReactorConfig` (`shard_id` and derived `seed` are specialized per shard).
     pub reactor: UringReactorConfig,
+
     /// Optional per-shard `IoPool` carved in each shard's NUMA-local `MemoryMap` and registered on its ring.
     pub io_pool: Option<IoPoolConfig>,
+
     /// When `true` (default), pins every shard thread via `sched_setaffinity` *before* mapping its `MemoryMap`.
     pub pin_threads: bool,
+
     /// When `true` (default), masks async POSIX signals across all shard threads while keeping fault signals unblocked.
     pub mask_signals: bool,
 }
@@ -208,6 +223,7 @@ fn resolve_topology(config: &ShardedConfig) -> Result<TopologyMap, ShardedError>
             if let Some(cap) = config.max_shards {
                 tcfg = tcfg.with_max_shards(cap);
             }
+
             TopologyMap::probe_with_config(tcfg).map_err(ShardedError::Topology)
         },
         |mut t| {
@@ -221,6 +237,7 @@ fn resolve_topology(config: &ShardedConfig) -> Result<TopologyMap, ShardedError>
                         .with_max_shards(cap),
                 );
             }
+
             Ok(t)
         },
     )
@@ -285,6 +302,7 @@ impl ShardedMaps {
         } else {
             None
         };
+
         let _restore = CallerAffinityRestore {
             saved_affinity,
             saved_sigmask: None,
@@ -296,6 +314,7 @@ impl ShardedMaps {
             page_size: config.page_size,
             pin_threads: config.pin_threads,
         };
+
         let cfg_ref = &init_cfg;
 
         let shard_maps = thread_scope(
@@ -311,6 +330,7 @@ impl ShardedMaps {
                     let Some(st_ref) = st_opt.as_mut() else {
                         continue;
                     };
+
                     let sid = ShardId::new((w_idx + 1) as u16);
                     let h = s
                         .spawn(st_ref, ThreadConfig::new(), move || {
@@ -325,6 +345,7 @@ impl ShardedMaps {
                 let mut maps: [Option<MemoryMap>; MAX_SHARDS] = [const { None }; MAX_SHARDS];
                 let res0 = map_one_shard_numa(ShardId::ZERO, cfg_ref);
                 let mut first_err: Option<ShardedError> = None;
+
                 match res0 {
                     Ok(m) => {
                         if let Some(dst) = maps.first_mut() {
@@ -355,9 +376,11 @@ impl ShardedMaps {
                         }
                     }
                 }
+
                 if let Some(err) = first_err {
                     return Err(err);
                 }
+
                 Ok(maps)
             },
         )?;
@@ -394,6 +417,7 @@ fn map_one_shard_numa(
     if cfg.pin_threads {
         set_thread_affinity(&core.cpuset()).map_err(ShardedError::Topology)?;
     }
+
     let mcfg = MapConfig {
         page_size: cfg.page_size,
         min_align: Align::PAGE_4K,
@@ -403,6 +427,7 @@ fn map_one_shard_numa(
         lock_in_ram: false,
         exclude_core_dump: true,
     };
+
     MemoryMap::with_config(cfg.shard_bytes, mcfg).map_err(ShardedError::Map)
 }
 
@@ -527,6 +552,7 @@ impl<'s, M: Send + 's> ShardRuntime<'s, M> {
             if self.endpoint.mesh().is_shutdown_requested() && self.reactor.is_quiescent() {
                 return Ok(ticks);
             }
+
             let _ = self.reactor.tick_for_mesh(true)?;
             ticks = ticks.wrapping_add(1);
         }
@@ -562,6 +588,7 @@ impl Drop for CallerAffinityRestore {
         if let Some(mask) = &self.saved_affinity {
             let _ = set_thread_affinity(mask);
         }
+
         if let Some(sig) = self.saved_sigmask {
             let _ = restore_sigmask(sig);
         }
@@ -599,6 +626,7 @@ impl ShardedRuntime {
         let n = num_shards as usize;
         let mut coord_arena = maps.coord_map.arena();
         let mut out_vec = FixedVec::<R>::new_in(&mut coord_arena, n)?;
+
         Self::run_with_maps_inner(
             &maps.topology,
             &mut coord_arena,
@@ -609,6 +637,7 @@ impl ShardedRuntime {
             config,
             shard_fn,
         )?;
+
         Ok(out_vec.into_slice())
     }
 
@@ -638,6 +667,7 @@ impl ShardedRuntime {
         let num_shards = maps.topology.num_shards().clamp(1, MAX_SHARDS as u16);
         let n = num_shards as usize;
         let mut out_vec = FixedVec::<R>::new_in(out_arena, n)?;
+
         {
             let mut coord_arena = maps.coord_map.arena();
             Self::run_with_maps_inner(
@@ -651,6 +681,7 @@ impl ShardedRuntime {
                 shard_fn,
             )?;
         }
+
         Ok(out_vec.into_slice())
     }
 
@@ -697,11 +728,13 @@ impl ShardedRuntime {
         } else {
             None
         };
+
         let saved_sigmask = if config.mask_signals {
             Some(mask_async_signals().map_err(ShardedError::Topology)?)
         } else {
             None
         };
+
         let _restore_guard = CallerAffinityRestore {
             saved_affinity,
             saved_sigmask,
@@ -738,6 +771,7 @@ impl ShardedRuntime {
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
                     return Err(ShardedError::Topology(Errno::EINVAL));
                 };
+
                 let Some(worker_arena) = shard_arenas.get_mut(w_idx + 1).and_then(Option::take)
                 else {
                     shared_ref.has_init_err.store(true, Ordering::Release);
@@ -745,6 +779,7 @@ impl ShardedRuntime {
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
                     return Err(ShardedError::Topology(Errno::EINVAL));
                 };
+
                 let sid = ShardId::new((w_idx + 1) as u16);
                 let default_core = SINGLE_SHARD_TOPOLOGY.core_for_shard(ShardId::ZERO).copied();
                 let Some(core) = topology_ref.core_for_shard(sid).copied().or(default_core) else {
@@ -753,11 +788,13 @@ impl ShardedRuntime {
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
                     return Err(ShardedError::Topology(Errno::EINVAL));
                 };
+
                 let tcfg = if config.pin_threads {
                     ThreadConfig::new().with_affinity(core.cpuset(), false)
                 } else {
                     ThreadConfig::new()
                 };
+
                 match s.spawn(stack_ref, tcfg, move || {
                     run_one_shard(sid, worker_arena, shared_ref, shard_fn_ref)
                 }) {
@@ -825,9 +862,11 @@ impl ShardedRuntime {
             if let Some(e) = init_err {
                 return Err(e);
             }
+
             if let Some(e) = work_err {
                 return Err(e);
             }
+
             Ok(())
         })
     }
@@ -874,11 +913,13 @@ where
             });
         }
     };
+
     reactor.executor().set_topology(shared.topology);
 
     let mut io_pool_ref = None;
     let mut buf_reg_mode = BufRegMode::None;
     let mut local_init_err: Option<ShardedError> = None;
+
     if !shared.has_init_err.load(Ordering::Acquire)
         && let Some(pcfg) = shared.config.io_pool
     {
@@ -899,6 +940,7 @@ where
                         shard: sid,
                         err: IoPoolError::Alloc(aerr),
                     });
+
                     shared.has_init_err.store(true, Ordering::Release);
                 }
             },
@@ -907,6 +949,7 @@ where
                     shard: sid,
                     err: perr,
                 });
+
                 shared.has_init_err.store(true, Ordering::Release);
             }
         }
@@ -917,6 +960,7 @@ where
         let _ = shared.ready_barrier.wait();
         return ShardOutcome::InitErr(ShardedError::MeshAlloc(AllocError::OutOfMemory));
     };
+
     let endpoint_ref = match arena.alloc_val(ep) {
         Ok(ep_ref) => &*ep_ref,
         Err(aerr) => {
@@ -983,11 +1027,14 @@ fn derive_shard_seed(base: Seed, sid: ShardId) -> Seed {
     if let Some(b0) = bytes.get_mut(0) {
         *b0 ^= s[0];
     }
+
     if let Some(b1) = bytes.get_mut(1) {
         *b1 ^= s[1];
     }
+
     if let Some(b31) = bytes.get_mut(31) {
         *b31 = b31.wrapping_add(s[0].wrapping_mul(0x9E));
     }
+
     Seed::from_bytes(bytes)
 }

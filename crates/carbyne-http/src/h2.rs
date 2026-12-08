@@ -25,10 +25,13 @@ pub const FRAME_HEADER_LEN: usize = 9;
 
 /// RFC 9113 §6.5.2 default maximum frame payload size (`16_384` bytes).
 pub const DEFAULT_MAX_FRAME_SIZE: u32 = 16_384;
+
 /// RFC 9113 §6.5.2 maximum legal `SETTINGS_MAX_FRAME_SIZE` (`2^24 - 1`).
 pub const MAX_ALLOWED_FRAME_SIZE: u32 = 16_777_215;
+
 /// RFC 9113 §6.9.2 initial flow-control window (`65_535` bytes).
 pub const DEFAULT_INITIAL_WINDOW_SIZE: i32 = 65_535;
+
 /// RFC 9113 §6.9.1 maximum flow-control window (`2^31 - 1`).
 pub const MAX_FLOW_WINDOW: i32 = i32::MAX;
 
@@ -123,6 +126,7 @@ impl core::fmt::Display for H2ErrorCode {
             Self::InadequateSecurity => "INADEQUATE_SECURITY",
             Self::Http11Required => "HTTP_1_1_REQUIRED",
         };
+
         f.write_str(msg)
     }
 }
@@ -152,6 +156,7 @@ impl FrameHeader {
             | (u32::from(*b.get(7)?) << 8)
             | u32::from(*b.get(8)?))
             & 0x7FFF_FFFF;
+
         Some(Self {
             length,
             frame_type,
@@ -175,6 +180,7 @@ impl FrameHeader {
             ((sid >> 8) & 0xFF) as u8,
             (sid & 0xFF) as u8,
         ];
+
         let _ = out.put_slice(&bytes)?;
         Ok(())
     }
@@ -309,6 +315,7 @@ fn push_span(storage: &mut H2ByteStorage, bytes: &[u8]) -> Option<H2Span> {
     let start_u16 = u16::try_from(start).ok()?;
     let len_u16 = u16::try_from(bytes.len()).ok()?;
     let _ = storage.buf.try_extend_copied(bytes).ok()?;
+
     Some(H2Span {
         start: start_u16,
         len: len_u16,
@@ -395,6 +402,7 @@ impl H2RequestHeaders {
                 H2StoredName::Known(k) => k.as_str(),
                 H2StoredName::Custom(s) => s.as_str(buf),
             };
+
             (name, h.value.slice(buf))
         })
     }
@@ -407,6 +415,7 @@ impl H2RequestHeaders {
                 return core::str::from_utf8(v).ok();
             }
         }
+
         None
     }
 
@@ -419,6 +428,7 @@ impl H2RequestHeaders {
                 H2StoredName::Known(k) => HeaderName::Known(k),
                 H2StoredName::Custom(s) => HeaderName::from_validated_custom(s.as_str(buf)),
             };
+
             let val = HeaderValue::from_validated_bytes(h.value.slice(buf));
             let _ = out.push(name, val);
         }
@@ -472,6 +482,7 @@ impl H2ResponseHeaders {
                 H2StoredName::Known(k) => k.as_str(),
                 H2StoredName::Custom(s) => s.as_str(buf),
             };
+
             (name, h.value.slice(buf))
         })
     }
@@ -484,6 +495,7 @@ impl H2ResponseHeaders {
                 return core::str::from_utf8(v).ok();
             }
         }
+
         None
     }
 }
@@ -502,14 +514,17 @@ enum H2LastHeaders {
 pub enum H2Event {
     /// Complete validated request header block received (server role); inspect via [`H2Connection::last_request_headers`].
     RequestHeaders { stream_id: u32, end_stream: bool },
+
     /// Complete validated response header block received (client role); inspect via [`H2Connection::last_response_headers`].
     ResponseHeaders {
         stream_id: u32,
         status: StatusCode,
         end_stream: bool,
     },
+
     /// Stream trailers received (with `END_STREAM`).
     Trailers { stream_id: u32 },
+
     /// Application `DATA` chunk received at `src[offset..offset + len]`.
     Data {
         stream_id: u32,
@@ -517,15 +532,19 @@ pub enum H2Event {
         len: usize,
         end_stream: bool,
     },
+
     /// Stream `stream_id` was reset (by peer `RST_STREAM` or locally enforced protocol/flow error).
     StreamReset { stream_id: u32, error: H2ErrorCode },
+
     /// Peer sent `GOAWAY`.
     GoAway {
         last_stream_id: u32,
         error: H2ErrorCode,
     },
+
     /// Peer sent `PING ACK`.
     PingAck([u8; 8]),
+
     /// Peer updated `SETTINGS`.
     SettingsApplied,
 }
@@ -623,6 +642,7 @@ impl H2Connection {
         let clamped_table = limits.h2_header_table_size.min(4_096);
         let clamped_init_win = limits.h2_initial_window_size.min(MAX_FLOW_WINDOW as u32);
         let clamped_hdr_list = u32::try_from(limits.max_header_bytes.min(8_192)).unwrap_or(8_192);
+
         let local_settings = H2Settings {
             header_table_size: clamped_table,
             enable_push: false,
@@ -635,10 +655,12 @@ impl H2Connection {
                 .clamp(DEFAULT_MAX_FRAME_SIZE, MAX_ALLOWED_FRAME_SIZE),
             max_header_list_size: clamped_hdr_list,
         };
+
         let (next_local_stream_id, last_headers) = match role {
             H2Role::Client => (1, H2LastHeaders::Response(H2ResponseHeaders::empty())),
             H2Role::Server => (2, H2LastHeaders::Request(H2RequestHeaders::empty())),
         };
+
         Self {
             role,
             limits,
@@ -736,6 +758,7 @@ impl H2Connection {
         let Some(idx) = self.find_stream_idx(stream_id) else {
             return 0;
         };
+
         let sw = self
             .streams
             .as_slice()
@@ -750,15 +773,18 @@ impl H2Connection {
         if self.preface_sent {
             return Ok(());
         }
+
         let saved = out.len();
         if self.role == H2Role::Client && out.put_slice(CLIENT_PREFACE).is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
+
         if self.encode_local_settings(out).is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
+
         self.preface_sent = true;
         Ok(())
     }
@@ -768,6 +794,7 @@ impl H2Connection {
         if !payload.len().is_multiple_of(6) {
             return Err(self.conn_err(H2ErrorCode::FrameSizeError));
         }
+
         self.apply_peer_settings(payload, None)
     }
 
@@ -789,6 +816,7 @@ impl H2Connection {
             trailers_received: false,
             is_head_request: false,
         };
+
         self.streams
             .try_push(stream)
             .map(|_| ())
@@ -805,30 +833,35 @@ impl H2Connection {
             SETTING_HEADER_TABLE_SIZE,
             self.local_settings.header_table_size,
         );
+
         put_setting(
             &mut payload,
             &mut p,
             SETTING_ENABLE_PUSH,
             u32::from(self.local_settings.enable_push),
         );
+
         put_setting(
             &mut payload,
             &mut p,
             SETTING_MAX_CONCURRENT_STREAMS,
             self.local_settings.max_concurrent_streams,
         );
+
         put_setting(
             &mut payload,
             &mut p,
             SETTING_INITIAL_WINDOW_SIZE,
             self.local_settings.initial_window_size,
         );
+
         put_setting(
             &mut payload,
             &mut p,
             SETTING_MAX_FRAME_SIZE,
             self.local_settings.max_frame_size,
         );
+
         put_setting(
             &mut payload,
             &mut p,
@@ -843,9 +876,11 @@ impl H2Connection {
             flags: 0,
             stream_id: 0,
         };
+
         if out.remaining() < FRAME_HEADER_LEN + p {
             return Err(CapError);
         }
+
         hdr.encode(out)?;
         let _ = out.put_slice(payload.get(..p).unwrap_or(&[]))?;
         Ok(())
@@ -872,11 +907,14 @@ impl H2Connection {
                 if !CLIENT_PREFACE.starts_with(src) {
                     return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
                 }
+
                 return Ok((0, None));
             }
+
             if src.get(..CLIENT_PREFACE.len()) != Some(CLIENT_PREFACE.as_slice()) {
                 return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
             }
+
             self.preface_verified = true;
             consumed += CLIENT_PREFACE.len();
         }
@@ -885,6 +923,7 @@ impl H2Connection {
         if rem.len() < FRAME_HEADER_LEN {
             return Ok((consumed, None));
         }
+
         let Some(fh) = FrameHeader::decode(rem) else {
             return Ok((consumed, None));
         };
@@ -905,6 +944,7 @@ impl H2Connection {
         if rem.len() < total_frame {
             return Ok((consumed, None));
         }
+
         let payload_offset = consumed + FRAME_HEADER_LEN;
         let payload = rem.get(FRAME_HEADER_LEN..total_frame).unwrap_or(&[]);
         consumed += total_frame;
@@ -914,6 +954,7 @@ impl H2Connection {
             if fh.frame_type != FRAME_CONTINUATION || fh.stream_id != cont.stream_id {
                 return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
             }
+
             let ev = self.handle_continuation(fh, payload, out)?;
             return Ok((consumed, ev));
         }
@@ -989,18 +1030,22 @@ impl H2Connection {
             if Authority::parse_http_host(authority).is_err() {
                 return Err(CapError);
             }
+
             Some(authority)
         } else if let Some(hv) = headers.get_known(WellKnownHeader::Host) {
             let Some(hs) = hv.as_str() else {
                 return Err(CapError);
             };
+
             if Authority::parse_http_host(hs).is_err() {
                 return Err(CapError);
             }
+
             Some(hs)
         } else {
             None
         };
+
         if is_connect {
             if effective_auth.is_none() {
                 return Err(CapError);
@@ -1009,10 +1054,12 @@ impl H2Connection {
             if !is_valid_h2_scheme(scheme.as_bytes()) || !is_valid_h2_path(path.as_bytes()) {
                 return Err(CapError);
             }
+
             if path == "*" && method != Method::Options {
                 return Err(CapError);
             }
         }
+
         if headers
             .as_slice()
             .iter()
@@ -1030,6 +1077,7 @@ impl H2Connection {
             if !is_connect {
                 self.hpack_enc.encode_scheme(scheme, &mut hblock)?;
             }
+
             if let Some(auth) = effective_auth {
                 self.hpack_enc.encode_header(
                     b":authority",
@@ -1039,6 +1087,7 @@ impl H2Connection {
                     &mut hblock,
                 )?;
             }
+
             if !is_connect {
                 self.hpack_enc.encode_header(
                     b":path",
@@ -1048,14 +1097,17 @@ impl H2Connection {
                     &mut hblock,
                 )?;
             }
+
             encode_regular_headers_hpack(
                 &mut self.hpack_enc,
                 headers,
                 effective_auth.is_some(),
                 &mut hblock,
             )?;
+
             self.write_header_block_frames(stream_id, hblock.as_bytes(), end_stream, out)
         })();
+
         if enc_res.is_err() {
             // HPACK encoder dynamic table may have mutated; poison to prevent peer desync.
             self.encoder_poisoned = true;
@@ -1082,6 +1134,7 @@ impl H2Connection {
             trailers_received: false,
             is_head_request: method == Method::Head,
         };
+
         let _ = self.streams.try_push(stream).map_err(|_| CapError)?;
         Ok(stream_id)
     }
@@ -1101,9 +1154,11 @@ impl H2Connection {
         if self.encoder_poisoned {
             return Err(CapError);
         }
+
         let Some(idx) = self.find_stream_idx(stream_id) else {
             return Err(CapError);
         };
+
         if let Some(st) = self.streams.as_slice().get(idx)
             && (matches!(st.state, StreamState::HalfClosedLocal | StreamState::Closed)
                 || (st.response_sent && !status.is_informational()))
@@ -1129,6 +1184,7 @@ impl H2Connection {
                 self.hpack_enc
                     .encode_header(b"date", date, false, true, &mut hblock)?;
             }
+
             if !status.forbids_body()
                 && headers.get_known(WellKnownHeader::ContentLength).is_none()
                 && let Some(len) = body_len
@@ -1136,6 +1192,7 @@ impl H2Connection {
                 let mut cl_raw = [const { MaybeUninit::<u8>::uninit() }; 24];
                 let mut cl_buf = ByteBuf::from_uninit_slice(&mut cl_raw);
                 crate::semantics::put_u64(&mut cl_buf, len)?;
+
                 self.hpack_enc.encode_header(
                     b"content-length",
                     cl_buf.as_bytes(),
@@ -1144,9 +1201,11 @@ impl H2Connection {
                     &mut hblock,
                 )?;
             }
+
             encode_regular_headers_hpack(&mut self.hpack_enc, headers, false, &mut hblock)?;
             self.write_header_block_frames(stream_id, hblock.as_bytes(), end_stream, out)
         })();
+
         if enc_res.is_err() {
             self.encoder_poisoned = true;
             return Err(CapError);
@@ -1156,6 +1215,7 @@ impl H2Connection {
             if !status.is_informational() {
                 st.response_sent = true;
             }
+
             if end_stream {
                 if st.state == StreamState::HalfClosedRemote {
                     st.state = StreamState::Closed;
@@ -1167,6 +1227,7 @@ impl H2Connection {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -1182,6 +1243,7 @@ impl H2Connection {
         let Some(idx) = self.find_stream_idx(stream_id) else {
             return Ok(0);
         };
+
         let stream_win = self
             .streams
             .as_slice()
@@ -1197,9 +1259,11 @@ impl H2Connection {
                     flags: FLAG_END_STREAM,
                     stream_id,
                 };
+
                 hdr.encode(out)?;
                 self.close_local_stream(stream_id);
             }
+
             return Ok(0);
         }
 
@@ -1213,6 +1277,7 @@ impl H2Connection {
             if avail_out == 0 {
                 break;
             }
+
             let chunk_len = (to_send - sent).min(max_frame).min(avail_out);
             let is_final = end_stream && (sent + chunk_len == data.len());
             #[allow(clippy::cast_possible_truncation)]
@@ -1222,6 +1287,7 @@ impl H2Connection {
                 flags: if is_final { FLAG_END_STREAM } else { 0 },
                 stream_id,
             };
+
             hdr.encode(out)?;
             let _ = out.put_slice(data.get(sent..sent + chunk_len).unwrap_or(&[]))?;
 
@@ -1231,6 +1297,7 @@ impl H2Connection {
             if let Some(st) = self.streams.as_mut_slice().get_mut(idx) {
                 st.send_window -= delta;
             }
+
             sent += chunk_len;
             if is_final {
                 self.close_local_stream(stream_id);
@@ -1245,12 +1312,14 @@ impl H2Connection {
         if out.remaining() < FRAME_HEADER_LEN + 8 {
             return Err(CapError);
         }
+
         let hdr = FrameHeader {
             length: 8,
             frame_type: FRAME_PING,
             flags: if ack { FLAG_ACK } else { 0 },
             stream_id: 0,
         };
+
         hdr.encode(out)?;
         let _ = out.put_slice(&opaque)?;
         Ok(())
@@ -1266,25 +1335,30 @@ impl H2Connection {
         if out.remaining() < FRAME_HEADER_LEN + 4 {
             return Err(CapError);
         }
+
         let hdr = FrameHeader {
             length: 4,
             frame_type: FRAME_RST_STREAM,
             flags: 0,
             stream_id,
         };
+
         hdr.encode(out)?;
         let _ = out.put_slice(&(error as u32).to_be_bytes())?;
         if let Some(idx) = self.find_stream_idx(stream_id) {
             let peer_already_ended = self.streams.as_slice().get(idx).is_some_and(|s| {
                 matches!(s.state, StreamState::HalfClosedRemote | StreamState::Closed)
             });
+
             if peer_already_ended {
                 self.record_peer_closed(stream_id);
             } else {
                 self.record_local_reset(stream_id);
             }
+
             self.remove_stream_at(idx);
         }
+
         Ok(())
     }
 
@@ -1299,12 +1373,14 @@ impl H2Connection {
         if out.remaining() < FRAME_HEADER_LEN + 8 {
             return Err(CapError);
         }
+
         let hdr = FrameHeader {
             length: 8,
             frame_type: FRAME_GOAWAY,
             flags: 0,
             stream_id: 0,
         };
+
         hdr.encode(out)?;
         let _ = out.put_slice(&(last_stream_id & 0x7FFF_FFFF).to_be_bytes())?;
         let _ = out.put_slice(&(error as u32).to_be_bytes())?;
@@ -1321,12 +1397,14 @@ impl H2Connection {
         if out.remaining() < FRAME_HEADER_LEN + 4 {
             return Err(CapError);
         }
+
         let hdr = FrameHeader {
             length: 4,
             frame_type: FRAME_WINDOW_UPDATE,
             flags: 0,
             stream_id,
         };
+
         hdr.encode(out)?;
         let _ = out.put_slice(&(increment & 0x7FFF_FFFF).to_be_bytes())?;
         Ok(())
@@ -1360,6 +1438,7 @@ impl H2Connection {
         if self.conn_recv_window < 0 {
             return Err(self.emit_goaway_err(H2ErrorCode::FlowControlError, out));
         }
+
         self.conn_unacked_recv = self.conn_unacked_recv.saturating_add(fh.length);
         let conn_wu_thresh = ((DEFAULT_INITIAL_WINDOW_SIZE as u32) / 2).max(1);
         if self.conn_unacked_recv >= conn_wu_thresh {
@@ -1384,22 +1463,26 @@ impl H2Connection {
             if self.is_stream_idle(fh.stream_id) {
                 return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
             }
+
             if self.local_reset_ring.contains(&fh.stream_id) {
                 self.bump_control_flood(out)?;
                 return Ok(None);
             }
+
             return Err(self.emit_goaway_err(H2ErrorCode::StreamClosed, out));
         };
 
         let Some(st) = self.streams.as_mut_slice().get_mut(idx) else {
             return Err(self.emit_goaway_err(H2ErrorCode::InternalError, out));
         };
+
         if matches!(
             st.state,
             StreamState::HalfClosedRemote | StreamState::Closed
         ) {
             return Err(self.emit_goaway_err(H2ErrorCode::StreamClosed, out));
         }
+
         if !st.headers_received {
             return self.local_reset(fh.stream_id, H2ErrorCode::ProtocolError, out);
         }
@@ -1457,6 +1540,7 @@ impl H2Connection {
         if fh.stream_id == 0 {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         }
+
         let mut frag =
             strip_padding(fh.flags, payload).map_err(|code| self.emit_goaway_err(code, out))?;
 
@@ -1466,10 +1550,12 @@ impl H2Connection {
             if frag.len() < 5 {
                 return Err(self.emit_goaway_err(H2ErrorCode::FrameSizeError, out));
             }
+
             let dep = read_be_u32(frag) & 0x7FFF_FFFF;
             if dep == fh.stream_id {
                 self_dep_err = true;
             }
+
             frag = frag.get(5..).unwrap_or(&[]);
         }
 
@@ -1492,6 +1578,7 @@ impl H2Connection {
                     if !end_stream || s.trailers_received {
                         return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
                     }
+
                     action = ContAction::Trailer;
                 }
                 _ => {}
@@ -1507,6 +1594,7 @@ impl H2Connection {
             if (fh.stream_id & 1) == 0 || fh.stream_id <= self.last_peer_stream_id {
                 return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
             }
+
             self.last_peer_stream_id = fh.stream_id;
             if self_dep_err {
                 action = ContAction::Reset(H2ErrorCode::ProtocolError);
@@ -1530,6 +1618,7 @@ impl H2Connection {
                     trailers_received: false,
                     is_head_request: false,
                 };
+
                 if self.streams.try_push(stream).is_err() {
                     action = ContAction::Reset(H2ErrorCode::RefusedStream);
                 }
@@ -1539,6 +1628,7 @@ impl H2Connection {
             if (fh.stream_id & 1) == 0 || self.is_stream_idle(fh.stream_id) {
                 return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
             }
+
             return Err(self.emit_goaway_err(H2ErrorCode::StreamClosed, out));
         }
 
@@ -1552,6 +1642,7 @@ impl H2Connection {
             if frag.len() > self.limits.max_header_bytes {
                 return Err(self.emit_goaway_err(H2ErrorCode::EnhanceYourCalm, out));
             }
+
             return self.finish_header_block_slice(fh.stream_id, end_stream, action, frag, out);
         }
 
@@ -1563,6 +1654,7 @@ impl H2Connection {
             action,
             frames: 0,
         });
+
         Ok(None)
     }
 
@@ -1577,10 +1669,12 @@ impl H2Connection {
         let Some(mut cont) = self.cont else {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         };
+
         cont.frames = cont.frames.saturating_add(1);
         if cont.frames > self.limits.h2_max_continuation_frames {
             return Err(self.emit_goaway_err(H2ErrorCode::EnhanceYourCalm, out));
         }
+
         self.append_header_block_frag(payload, out)?;
         if (fh.flags & FLAG_END_HEADERS) != 0 {
             self.cont = None;
@@ -1588,6 +1682,7 @@ impl H2Connection {
             let mut copy_buf = ByteBuf::from_uninit_slice(&mut copy_raw);
             let _ = copy_buf.put_slice(self.header_block_buf.as_slice());
             self.header_block_buf.clear();
+
             return self.finish_header_block_slice(
                 cont.stream_id,
                 cont.end_stream,
@@ -1596,6 +1691,7 @@ impl H2Connection {
                 out,
             );
         }
+
         self.cont = Some(cont);
         Ok(None)
     }
@@ -1609,9 +1705,11 @@ impl H2Connection {
         if new_len > self.header_block_buf.capacity() || new_len > self.limits.max_header_bytes {
             return Err(self.emit_goaway_err(H2ErrorCode::EnhanceYourCalm, out));
         }
+
         if self.header_block_buf.try_extend_copied(frag).is_err() {
             return Err(self.emit_goaway_err(H2ErrorCode::EnhanceYourCalm, out));
         }
+
         Ok(())
     }
 
@@ -1658,8 +1756,10 @@ impl H2Connection {
             if decoded_bytes > max_discard {
                 return Err(H2ErrorCode::EnhanceYourCalm);
             }
+
             Ok(())
         });
+
         match res {
             Ok(()) => Ok(()),
             Err(HpackDecodeErr::Hpack(_)) => {
@@ -1679,6 +1779,7 @@ impl H2Connection {
         let max_headers = self.limits.max_headers;
         let mut decoded_list_size = 0usize;
         let mut header_count = 0usize;
+
         let res = self.hpack_dec.decode_h2(block, |name, value, kind| {
             decoded_list_size = decoded_list_size
                 .saturating_add(name.len())
@@ -1688,12 +1789,14 @@ impl H2Connection {
             if decoded_list_size > max_list_size || header_count > max_headers {
                 return Err(H2ErrorCode::EnhanceYourCalm);
             }
+
             match kind {
                 CachedH2Header::Custom => Ok(()),
                 CachedH2Header::Known(k) if !is_forbidden_trailer(k) => Ok(()),
                 _ => Err(H2ErrorCode::ProtocolError),
             }
         });
+
         match res {
             Ok(()) => {}
             Err(HpackDecodeErr::Hpack(_)) => {
@@ -1703,6 +1806,7 @@ impl H2Connection {
                 return self.local_reset(stream_id, code, out);
             }
         }
+
         if let Some(idx) = self.find_stream_idx(stream_id)
             && let Some(st) = self.streams.as_mut_slice().get_mut(idx)
         {
@@ -1712,6 +1816,7 @@ impl H2Connection {
             {
                 return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
             }
+
             if st.state == StreamState::HalfClosedLocal {
                 st.state = StreamState::Closed;
                 self.record_peer_closed(stream_id);
@@ -1721,6 +1826,7 @@ impl H2Connection {
                 st.state = StreamState::HalfClosedRemote;
             }
         }
+
         Ok(Some(H2Event::Trailers { stream_id }))
     }
 
@@ -1750,6 +1856,7 @@ impl H2Connection {
         let H2LastHeaders::Request(ref mut req_hdrs) = self.last_headers else {
             return Err(self.emit_goaway_err(H2ErrorCode::InternalError, out));
         };
+
         req_hdrs.reset();
         let req_regular = &mut req_hdrs.headers;
         let req_storage = &mut req_hdrs.storage;
@@ -1764,11 +1871,13 @@ impl H2Connection {
             if decoded_list_size > max_list_size || header_count > max_headers {
                 return Err(H2ErrorCode::EnhanceYourCalm);
             }
+
             let known = match kind {
                 CachedH2Header::PseudoMethod => {
                     if saw_regular || method.is_some() {
                         return Err(H2ErrorCode::ProtocolError);
                     }
+
                     method = Some(push_span(req_storage, value).ok_or(H2ErrorCode::RefusedStream)?);
                     return Ok(());
                 }
@@ -1776,6 +1885,7 @@ impl H2Connection {
                     if saw_regular || scheme.is_some() {
                         return Err(H2ErrorCode::ProtocolError);
                     }
+
                     scheme = Some(push_span(req_storage, value).ok_or(H2ErrorCode::RefusedStream)?);
                     return Ok(());
                 }
@@ -1783,6 +1893,7 @@ impl H2Connection {
                     if saw_regular || authority.is_some() {
                         return Err(H2ErrorCode::ProtocolError);
                     }
+
                     authority =
                         Some(push_span(req_storage, value).ok_or(H2ErrorCode::RefusedStream)?);
                     return Ok(());
@@ -1791,6 +1902,7 @@ impl H2Connection {
                     if saw_regular || path.is_some() {
                         return Err(H2ErrorCode::ProtocolError);
                     }
+
                     path = Some(push_span(req_storage, value).ok_or(H2ErrorCode::RefusedStream)?);
                     return Ok(());
                 }
@@ -1806,6 +1918,7 @@ impl H2Connection {
                 if content_length.is_some() {
                     return Err(H2ErrorCode::ProtocolError);
                 }
+
                 let cl = parse_u64_ascii(value).map_err(|_| H2ErrorCode::ProtocolError)?;
                 content_length = Some(cl);
             } else if known == Some(WellKnownHeader::Host) {
@@ -1814,6 +1927,7 @@ impl H2Connection {
                 if host_header.is_some() {
                     return Err(H2ErrorCode::ProtocolError);
                 }
+
                 let val_span = push_span(req_storage, value).ok_or(H2ErrorCode::RefusedStream)?;
                 host_header = Some(val_span);
                 let _ = req_regular
@@ -1830,6 +1944,7 @@ impl H2Connection {
                         .put_slice(b"; ")
                         .map_err(|_| H2ErrorCode::RefusedStream)?;
                 }
+
                 let _ = cookie_buf
                     .put_slice(value)
                     .map_err(|_| H2ErrorCode::RefusedStream)?;
@@ -1842,6 +1957,7 @@ impl H2Connection {
                     push_span(req_storage, name).ok_or(H2ErrorCode::RefusedStream)?,
                 ),
             };
+
             let val_span = push_span(req_storage, value).ok_or(H2ErrorCode::RefusedStream)?;
             let _ = req_regular
                 .try_push(H2StoredHeader {
@@ -1866,6 +1982,7 @@ impl H2Connection {
             let Some(val_span) = push_span(req_storage, cookie_buf.as_bytes()) else {
                 return self.local_reset(stream_id, H2ErrorCode::RefusedStream, out);
             };
+
             if req_regular
                 .try_push(H2StoredHeader {
                     name: H2StoredName::Known(WellKnownHeader::Cookie),
@@ -1881,6 +1998,7 @@ impl H2Connection {
         let Some(m) = method else {
             return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
         };
+
         let storage_slice = req_storage.as_slice();
         if let (Some(auth), Some(h)) = (authority, host_header)
             && !auth
@@ -1889,19 +2007,23 @@ impl H2Connection {
         {
             return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
         }
+
         let m_str = m.as_str(storage_slice);
         let (sc, pa) = if m_str == "CONNECT" {
             if authority.is_none() || scheme.is_some() || path.is_some() {
                 return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
             }
+
             (H2Span::EMPTY, H2Span::EMPTY)
         } else {
             let (Some(s), Some(p)) = (scheme, path) else {
                 return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
             };
+
             if p.as_str(storage_slice) == "*" && m_str != "OPTIONS" {
                 return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
             }
+
             (s, p)
         };
 
@@ -1956,6 +2078,7 @@ impl H2Connection {
         let H2LastHeaders::Response(ref mut resp_hdrs) = self.last_headers else {
             return Err(self.emit_goaway_err(H2ErrorCode::InternalError, out));
         };
+
         resp_hdrs.reset();
         let resp_regular = &mut resp_hdrs.headers;
         let resp_storage = &mut resp_hdrs.storage;
@@ -1969,11 +2092,13 @@ impl H2Connection {
             if decoded_list_size > max_list_size || header_count > max_headers {
                 return Err(H2ErrorCode::EnhanceYourCalm);
             }
+
             let known = match kind {
                 CachedH2Header::PseudoStatus => {
                     if saw_regular || status.is_some() {
                         return Err(H2ErrorCode::ProtocolError);
                     }
+
                     status =
                         Some(StatusCode::parse_bytes(value).ok_or(H2ErrorCode::ProtocolError)?);
                     return Ok(());
@@ -1988,20 +2113,24 @@ impl H2Connection {
                     return Err(H2ErrorCode::ProtocolError);
                 }
             };
+
             saw_regular = true;
             if known == Some(WellKnownHeader::ContentLength) {
                 if content_length.is_some() {
                     return Err(H2ErrorCode::ProtocolError);
                 }
+
                 content_length =
                     Some(parse_u64_ascii(value).map_err(|_| H2ErrorCode::ProtocolError)?);
             }
+
             let stored_name = match known {
                 Some(k) => H2StoredName::Known(k),
                 None => H2StoredName::Custom(
                     push_span(resp_storage, name).ok_or(H2ErrorCode::RefusedStream)?,
                 ),
             };
+
             let val_span = push_span(resp_storage, value).ok_or(H2ErrorCode::RefusedStream)?;
             let _ = resp_regular
                 .try_push(H2StoredHeader {
@@ -2025,6 +2154,7 @@ impl H2Connection {
         let Some(st_code) = status else {
             return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
         };
+
         if st_code.is_informational() && end_stream {
             return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
         }
@@ -2042,16 +2172,20 @@ impl H2Connection {
                 if st_code == StatusCode::NO_CONTENT && content_length.is_some_and(|cl| cl != 0) {
                     return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
                 }
+
                 let expected_cl = if st.is_head_request || st_code.forbids_body() {
                     Some(0)
                 } else {
                     content_length
                 };
+
                 if end_stream && expected_cl.is_some_and(|cl| cl != 0) {
                     return self.local_reset(stream_id, H2ErrorCode::ProtocolError, out);
                 }
+
                 st.expected_content_length = expected_cl;
             }
+
             if end_stream {
                 if st.state == StreamState::HalfClosedLocal {
                     st.state = StreamState::Closed;
@@ -2080,14 +2214,17 @@ impl H2Connection {
         if fh.stream_id == 0 {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         }
+
         if payload.len() != 5 {
             return Err(self.emit_goaway_err(H2ErrorCode::FrameSizeError, out));
         }
+
         let dep = read_be_u32(payload) & 0x7FFF_FFFF;
         if dep == fh.stream_id {
             self.bump_control_flood(out)?;
             return self.local_reset(fh.stream_id, H2ErrorCode::ProtocolError, out);
         }
+
         Ok(None)
     }
 
@@ -2100,12 +2237,15 @@ impl H2Connection {
         if fh.stream_id == 0 {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         }
+
         if payload.len() != 4 {
             return Err(self.emit_goaway_err(H2ErrorCode::FrameSizeError, out));
         }
+
         if self.is_stream_idle(fh.stream_id) {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         }
+
         let error = H2ErrorCode::from_u32(read_be_u32(payload));
         if let Some(idx) = self.find_stream_idx(fh.stream_id) {
             let unresponded = self
@@ -2122,6 +2262,7 @@ impl H2Connection {
                 }
             }
         }
+
         Ok(Some(H2Event::StreamReset {
             stream_id: fh.stream_id,
             error,
@@ -2137,18 +2278,23 @@ impl H2Connection {
         if fh.stream_id != 0 {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         }
+
         if (fh.flags & FLAG_ACK) != 0 {
             if !payload.is_empty() {
                 return Err(self.emit_goaway_err(H2ErrorCode::FrameSizeError, out));
             }
+
             return Ok(None);
         }
+
         if !payload.len().is_multiple_of(6) {
             return Err(self.emit_goaway_err(H2ErrorCode::FrameSizeError, out));
         }
+
         if payload.is_empty() {
             self.bump_control_flood(out)?;
         }
+
         self.apply_peer_settings(payload, Some(out))?;
         self.peer_settings_received = true;
 
@@ -2159,9 +2305,11 @@ impl H2Connection {
             flags: FLAG_ACK,
             stream_id: 0,
         };
+
         if out.remaining() < FRAME_HEADER_LEN {
             return Err(self.emit_goaway_err(H2ErrorCode::InternalError, out));
         }
+
         let _ = ack.encode(out);
         Ok(Some(H2Event::SettingsApplied))
     }
@@ -2189,6 +2337,7 @@ impl H2Connection {
                             self.conn_err(H2ErrorCode::ProtocolError)
                         });
                     }
+
                     self.peer_settings.enable_push = val == 1;
                 }
                 SETTING_MAX_CONCURRENT_STREAMS => {
@@ -2202,10 +2351,12 @@ impl H2Connection {
                             self.conn_err(H2ErrorCode::FlowControlError)
                         });
                     }
+
                     let old_win = i64::from(self.peer_settings.initial_window_size);
                     let new_win = i64::from(val);
                     let delta = new_win - old_win;
                     self.peer_settings.initial_window_size = val;
+
                     for st in self.streams.as_mut_slice() {
                         let updated = i64::from(st.send_window) + delta;
                         if updated > i64::from(MAX_FLOW_WINDOW) {
@@ -2215,6 +2366,7 @@ impl H2Connection {
                                 self.conn_err(H2ErrorCode::FlowControlError)
                             });
                         }
+
                         #[allow(clippy::cast_possible_truncation)]
                         {
                             st.send_window = updated as i32;
@@ -2229,6 +2381,7 @@ impl H2Connection {
                             self.conn_err(H2ErrorCode::ProtocolError)
                         });
                     }
+
                     self.peer_settings.max_frame_size = val;
                 }
                 SETTING_MAX_HEADER_LIST_SIZE => {
@@ -2239,6 +2392,7 @@ impl H2Connection {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -2251,14 +2405,17 @@ impl H2Connection {
         if fh.stream_id != 0 {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         }
+
         if payload.len() != 8 {
             return Err(self.emit_goaway_err(H2ErrorCode::FrameSizeError, out));
         }
+
         let mut opaque = [0u8; 8];
         opaque.copy_from_slice(payload);
         if (fh.flags & FLAG_ACK) != 0 {
             return Ok(Some(H2Event::PingAck(opaque)));
         }
+
         self.bump_control_flood(out)?;
         let _ = Self::send_ping(opaque, true, out);
         Ok(None)
@@ -2273,12 +2430,15 @@ impl H2Connection {
         if fh.stream_id != 0 {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         }
+
         if payload.len() < 8 {
             return Err(self.emit_goaway_err(H2ErrorCode::FrameSizeError, out));
         }
+
         let last_stream_id = read_be_u32(payload) & 0x7FFF_FFFF;
         let error = H2ErrorCode::from_u32(read_be_u32(payload.get(4..).unwrap_or(&[])));
         self.goaway_received = true;
+
         Ok(Some(H2Event::GoAway {
             last_stream_id,
             error,
@@ -2294,11 +2454,13 @@ impl H2Connection {
         if payload.len() != 4 {
             return Err(self.emit_goaway_err(H2ErrorCode::FrameSizeError, out));
         }
+
         let inc = read_be_u32(payload) & 0x7FFF_FFFF;
         if inc == 0 {
             if fh.stream_id == 0 {
                 return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
             }
+
             self.bump_control_flood(out)?;
             return self.local_reset(fh.stream_id, H2ErrorCode::ProtocolError, out);
         }
@@ -2308,10 +2470,12 @@ impl H2Connection {
             if next > i64::from(MAX_FLOW_WINDOW) {
                 return Err(self.emit_goaway_err(H2ErrorCode::FlowControlError, out));
             }
+
             #[allow(clippy::cast_possible_truncation)]
             {
                 self.conn_send_window = next as i32;
             }
+
             return Ok(None);
         }
 
@@ -2321,6 +2485,7 @@ impl H2Connection {
                 if next > i64::from(MAX_FLOW_WINDOW) {
                     return self.local_reset(fh.stream_id, H2ErrorCode::FlowControlError, out);
                 }
+
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     st.send_window = next as i32;
@@ -2329,6 +2494,7 @@ impl H2Connection {
         } else if self.is_stream_idle(fh.stream_id) {
             return Err(self.emit_goaway_err(H2ErrorCode::ProtocolError, out));
         }
+
         Ok(None)
     }
 
@@ -2350,6 +2516,7 @@ impl H2Connection {
             if out.remaining() < total_needed {
                 return Err(CapError);
             }
+
             let flags = FLAG_END_HEADERS | u8::from(end_stream);
             #[allow(clippy::cast_possible_truncation)]
             let hdr = FrameHeader {
@@ -2358,10 +2525,12 @@ impl H2Connection {
                 flags,
                 stream_id,
             };
+
             hdr.encode(out)?;
             let _ = out.put_slice(block)?;
             return Ok(());
         }
+
         Self::write_header_block_frames_continued(max_frame, stream_id, block, end_stream, out)
     }
 
@@ -2381,6 +2550,7 @@ impl H2Connection {
         if out.remaining() < total_needed {
             return Err(CapError);
         }
+
         let mut off = 0usize;
         let mut first = true;
         loop {
@@ -2390,9 +2560,11 @@ impl H2Connection {
             if first && end_stream {
                 flags |= FLAG_END_STREAM;
             }
+
             if is_last {
                 flags |= FLAG_END_HEADERS;
             }
+
             #[allow(clippy::cast_possible_truncation)]
             let hdr = FrameHeader {
                 length: chunk_len as u32,
@@ -2404,6 +2576,7 @@ impl H2Connection {
                 flags,
                 stream_id,
             };
+
             hdr.encode(out)?;
             let _ = out.put_slice(block.get(off..off + chunk_len).unwrap_or(&[]))?;
             off += chunk_len;
@@ -2412,6 +2585,7 @@ impl H2Connection {
                 break;
             }
         }
+
         Ok(())
     }
 
@@ -2427,6 +2601,7 @@ impl H2Connection {
         {
             return false;
         }
+
         match self.role {
             H2Role::Server => {
                 if (stream_id & 1) == 1 {
@@ -2449,6 +2624,7 @@ impl H2Connection {
         if let Some(slot) = self.local_reset_ring.get_mut(self.local_reset_cursor) {
             *slot = stream_id;
         }
+
         self.local_reset_cursor = (self.local_reset_cursor + 1) % self.local_reset_ring.len();
     }
 
@@ -2456,6 +2632,7 @@ impl H2Connection {
         if let Some(slot) = self.peer_closed_ring.get_mut(self.peer_closed_cursor) {
             *slot = stream_id;
         }
+
         self.peer_closed_cursor = (self.peer_closed_cursor + 1) % self.peer_closed_ring.len();
     }
 
@@ -2490,6 +2667,7 @@ impl H2Connection {
             H2Role::Server => (stream_id & 1) == 1,
             H2Role::Client => (stream_id & 1) == 0,
         };
+
         let _ = self.send_rst_stream(stream_id, code, out);
         if is_peer_opened {
             self.rapid_reset_count = self.rapid_reset_count.saturating_add(1);
@@ -2497,6 +2675,7 @@ impl H2Connection {
                 return Err(self.emit_goaway_err(H2ErrorCode::EnhanceYourCalm, out));
             }
         }
+
         Ok(Some(H2Event::StreamReset {
             stream_id,
             error: code,
@@ -2512,6 +2691,7 @@ impl H2Connection {
         } else {
             0u32
         };
+
         self.rapid_reset_count >>= shift;
         self.control_flood_count >>= shift;
     }
@@ -2521,6 +2701,7 @@ impl H2Connection {
         if self.control_flood_count > self.limits.h2_max_control_flood {
             return Err(self.emit_goaway_err(H2ErrorCode::EnhanceYourCalm, out));
         }
+
         Ok(())
     }
 
@@ -2574,6 +2755,7 @@ pub(crate) fn classify_h2_header(name: &[u8], value: &[u8]) -> CachedH2Header {
         let Ok(val_str) = core::str::from_utf8(value) else {
             return CachedH2Header::Invalid;
         };
+
         return match name {
             b":method" if Method::parse(value).is_ok() => CachedH2Header::PseudoMethod,
             b":scheme" if is_valid_h2_scheme(value) => CachedH2Header::PseudoScheme,
@@ -2585,6 +2767,7 @@ pub(crate) fn classify_h2_header(name: &[u8], value: &[u8]) -> CachedH2Header {
             _ => CachedH2Header::Invalid,
         };
     }
+
     match validate_h2_regular_header(name, value) {
         Ok(Some(k)) => CachedH2Header::Known(k),
         Ok(None) => CachedH2Header::Custom,
@@ -2600,15 +2783,18 @@ fn validate_h2_regular_header(
     let parsed_name = HeaderName::parse_h2(name).map_err(|_| H2ErrorCode::ProtocolError)?;
     let _ = HeaderValue::parse_h2(value).map_err(|_| H2ErrorCode::ProtocolError)?;
     let known = parsed_name.as_known();
+
     if let Some(k) = known {
         // RFC 9113 §8.2.2: connection-specific headers are strictly forbidden in HTTP/2.
         if (k.bit() & H2_FORBIDDEN_MASK) != 0 {
             return Err(H2ErrorCode::ProtocolError);
         }
+
         if k == WellKnownHeader::Te && value != b"trailers" {
             return Err(H2ErrorCode::ProtocolError);
         }
     }
+
     Ok(known)
 }
 
@@ -2645,11 +2831,13 @@ fn encode_regular_headers_hpack<const N: usize>(
                 if skip_host && k == WellKnownHeader::Host {
                     continue;
                 }
+
                 let bit = k.bit();
                 // Strip HTTP/1.x hop-by-hop connection headers automatically when emitting HTTP/2.
                 if (bit & H2_FORBIDDEN_MASK) != 0 {
                     continue;
                 }
+
                 let sensitive = (bit & H2_SENSITIVE_MASK) != 0;
                 // `WellKnownHeader::as_str` is already canonical lowercase ASCII.
                 enc.encode_header(k.as_str().as_bytes(), val, sensitive, true, out)?;
@@ -2661,11 +2849,13 @@ fn encode_regular_headers_hpack<const N: usize>(
                     if raw_name.len() > 256 {
                         return Err(CapError);
                     }
+
                     let mut lower = [0u8; 256];
                     let n = raw_name.len();
                     for (dst, &b) in lower.iter_mut().take(n).zip(raw_name.iter()) {
                         *dst = b.to_ascii_lowercase();
                     }
+
                     enc.encode_header(lower.get(..n).unwrap_or(&[]), val, sensitive, true, out)?;
                 } else {
                     enc.encode_header(raw_name, val, sensitive, true, out)?;
@@ -2673,6 +2863,7 @@ fn encode_regular_headers_hpack<const N: usize>(
             }
         }
     }
+
     Ok(())
 }
 
@@ -2680,13 +2871,16 @@ fn strip_padding(flags: u8, payload: &[u8]) -> Result<&[u8], H2ErrorCode> {
     if (flags & FLAG_PADDED) == 0 {
         return Ok(payload);
     }
+
     let Some(&pad_len) = payload.first() else {
         return Err(H2ErrorCode::FrameSizeError);
     };
+
     let pad = usize::from(pad_len);
     if 1 + pad > payload.len() {
         return Err(H2ErrorCode::ProtocolError);
     }
+
     Ok(payload.get(1..payload.len() - pad).unwrap_or(&[]))
 }
 
@@ -2696,6 +2890,7 @@ fn read_be_u32(src: &[u8]) -> u32 {
     if let Some(s) = src.get(..4) {
         b.copy_from_slice(s);
     }
+
     u32::from_be_bytes(b)
 }
 
@@ -2704,9 +2899,11 @@ fn put_setting(buf: &mut [u8], pos: &mut usize, id: u16, val: u32) {
     if let Some(s) = buf.get_mut(*pos..*pos + 2) {
         s.copy_from_slice(&id.to_be_bytes());
     }
+
     if let Some(s) = buf.get_mut(*pos + 2..*pos + 6) {
         s.copy_from_slice(&val.to_be_bytes());
     }
+
     *pos += 6;
 }
 
@@ -2716,6 +2913,7 @@ fn is_valid_h2_scheme(bytes: &[u8]) -> bool {
     let Some((&first, rest)) = bytes.split_first() else {
         return false;
     };
+
     first.is_ascii_alphabetic()
         && rest
             .iter()
@@ -2729,8 +2927,10 @@ fn is_valid_h2_path(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
+
     if bytes == b"*" {
         return true;
     }
+
     bytes.first() == Some(&b'/') && bytes.iter().all(|&b| (0x21..=0x7E).contains(&b))
 }

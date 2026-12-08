@@ -24,8 +24,10 @@ use crate::wal::{RecordLog, read_chunk_at};
 
 /// Magic header `"CRBYNCKP"` (`0x4352_4259_4E43_4B50`) for atomic checkpoints.
 pub const CKPT_MAGIC: u64 = 0x4352_4259_4E43_4B50;
+
 /// Fixed header size at offset `0..64` of every checkpoint file.
 pub const CKPT_HEADER_BYTES: usize = 64;
+
 /// Fixed trailer size at the end of the final `512 B` sector (`4 B` CRC32C + `4 B` sectors + `8 B` hash).
 pub const CKPT_TRAILER_BYTES: usize = 16;
 
@@ -52,9 +54,11 @@ pub const fn checkpoint_total_bytes(payload_len: u64) -> Option<u64> {
     let Some(raw) = (CKPT_HEADER_BYTES as u64).checked_add(payload_len) else {
         return None;
     };
+
     let Some(with_trailer) = raw.checked_add(CKPT_TRAILER_BYTES as u64) else {
         return None;
     };
+
     let sec = SECTOR_BYTES as u64;
     let rem = with_trailer % sec;
     let aligned = if rem == 0 {
@@ -63,11 +67,14 @@ pub const fn checkpoint_total_bytes(payload_len: u64) -> Option<u64> {
         let Some(a) = with_trailer.checked_add(sec - rem) else {
             return None;
         };
+
         a
     };
+
     if aligned > MAX_CHECKPOINT_BYTES {
         return None;
     }
+
     Some(aligned)
 }
 
@@ -94,9 +101,11 @@ pub fn decode_checkpoint_header(
     if raw.len() < CKPT_HEADER_BYTES {
         return Err(CheckpointVerifyError::Truncated);
     }
+
     if get_le_u64(raw, 0) != CKPT_MAGIC {
         return Err(CheckpointVerifyError::BadMagic);
     }
+
     let stored_hcrc = get_le_u32(raw, 60);
     let computed_hcrc = crc32c(raw.get(..60).unwrap_or(&[]));
     if stored_hcrc != computed_hcrc {
@@ -109,6 +118,7 @@ pub fn decode_checkpoint_header(
         shard_id: get_le_u16(raw, 18),
         file_tag: get_le_u32(raw, 20),
     };
+
     if identity != expected_identity {
         return Err(CheckpointVerifyError::MisdirectedIdentity);
     }
@@ -126,6 +136,7 @@ pub fn decode_checkpoint_header(
         payload_len,
         format_version: get_le_u32(raw, 56),
     };
+
     Ok((hdr, total_bytes))
 }
 
@@ -144,6 +155,7 @@ where
     let Some(total_u64) = checkpoint_total_bytes(header.payload_len) else {
         return Err(StorageError::PayloadTooLarge);
     };
+
     let total = total_u64 as usize;
     if dst.len() < total {
         return Err(StorageError::BufferTooSmall);
@@ -156,6 +168,7 @@ where
     if let Some(p_dst) = out.get_mut(CKPT_HEADER_BYTES..payload_end) {
         fill_payload(p_dst).map_err(StorageError::Callback)?;
     }
+
     let trailer_off = total - CKPT_TRAILER_BYTES;
     if let Some(pad) = out.get_mut(payload_end..trailer_off) {
         pad.fill(0);
@@ -181,6 +194,7 @@ pub fn encode_checkpoint_into(
     if payload.len() as u64 != header.payload_len {
         return Err(StorageError::InvalidArgument);
     }
+
     encode_checkpoint_with(header, dst, |p_dst| {
         p_dst.copy_from_slice(payload);
         Ok(())
@@ -198,6 +212,7 @@ pub fn verify_checkpoint_bytes(
     if raw.len() < total {
         return Err(CheckpointVerifyError::Truncated);
     }
+
     let img = raw.get(..total).ok_or(CheckpointVerifyError::Truncated)?;
     let trailer_off = total - CKPT_TRAILER_BYTES;
     let stored_crc = get_le_u32(img, trailer_off);
@@ -208,6 +223,7 @@ pub fn verify_checkpoint_bytes(
     if stored_sectors != total_sectors as u32 {
         return Err(CheckpointVerifyError::InvalidLayout);
     }
+
     let computed_crc = crc32c(img.get(..trailer_off).unwrap_or(&[]));
     if stored_crc != computed_crc {
         return Err(CheckpointVerifyError::BodyChecksumMismatch);
@@ -222,6 +238,7 @@ pub fn verify_checkpoint_bytes(
     let Some(payload) = img.get(CKPT_HEADER_BYTES..payload_end) else {
         return Err(CheckpointVerifyError::InvalidLayout);
     };
+
     Ok((hdr, payload))
 }
 
@@ -248,6 +265,7 @@ impl CheckpointStore {
         if payload.len() as u64 != header.payload_len {
             return (Err(StorageError::InvalidArgument), buf);
         }
+
         Self::write_atomic_stream(
             ctx,
             dir,
@@ -263,6 +281,7 @@ impl CheckpointStore {
                 let Some(src) = payload.get(start..end) else {
                     return Err(Errno::EINVAL);
                 };
+
                 dst.copy_from_slice(src);
                 Ok(())
             },
@@ -294,9 +313,11 @@ impl CheckpointStore {
         if buf.capacity() < SECTOR_BYTES {
             return (Err(StorageError::BufferTooSmall), buf);
         }
+
         let Some(total_u64) = checkpoint_total_bytes(header.payload_len) else {
             return (Err(StorageError::PayloadTooLarge), buf);
         };
+
         let total = total_u64 as usize;
 
         let how = OpenHow::new(
@@ -333,6 +354,7 @@ impl CheckpointStore {
                 let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
                 return (Err(StorageError::BufferTooSmall), buf);
             }
+
             let slice = buf.as_mut_slice();
 
             for s_idx in chunk_start..chunk_end {
@@ -356,6 +378,7 @@ impl CheckpointStore {
                     let in_sec_lo = (p_abs_lo - sec_abs_start) as usize;
                     let in_sec_hi = (p_abs_hi - sec_abs_start) as usize;
                     let payload_off = p_abs_lo - (CKPT_HEADER_BYTES as u64);
+
                     if let Some(p_dst) = sec.get_mut(in_sec_lo..in_sec_hi)
                         && let Err(e) = fill_payload(payload_off, p_dst)
                     {
@@ -381,10 +404,12 @@ impl CheckpointStore {
             let file_off = (chunk_start * SECTOR_BYTES) as u64;
             let (w_res, b_next) = ctx.write_all_at(&tmp_file, file_off, buf, deadline).await;
             buf = b_next;
+
             if let Err(e) = w_res {
                 let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
                 return (Err(StorageError::Io(e.errno)), buf);
             }
+
             chunk_start = chunk_end;
         }
 
@@ -392,6 +417,7 @@ impl CheckpointStore {
             let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
             return (Err(StorageError::Io(e)), buf);
         }
+
         let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
 
         let (ren_res, b2) = ctx
@@ -409,9 +435,11 @@ impl CheckpointStore {
         if let Err(e) = ren_res {
             return (Err(StorageError::Io(e)), buf);
         }
+
         if let Err(e) = ctx.fsync_dir(dir, deadline).await {
             return (Err(StorageError::Io(e)), buf);
         }
+
         (Ok(total), buf)
     }
 
@@ -440,16 +468,19 @@ impl CheckpointStore {
             Ok(f) => f,
             Err(e) => return (Err(StorageError::Io(e)), buf),
         };
+
         let (w_res, b2) = ctx.write_all_at(&tmp_file, 0, buf, deadline).await;
         buf = b2;
         if let Err(e) = w_res {
             let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
             return (Err(StorageError::Io(e.errno)), buf);
         }
+
         if let Err(e) = ctx.fsync(&tmp_file, false, deadline).await {
             let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
             return (Err(StorageError::Io(e)), buf);
         }
+
         let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
 
         let (ren_res, b3) = ctx
@@ -467,9 +498,11 @@ impl CheckpointStore {
         if let Err(e) = ren_res {
             return (Err(StorageError::Io(e)), buf);
         }
+
         if let Err(e) = ctx.fsync_dir(dir, deadline).await {
             return (Err(StorageError::Io(e)), buf);
         }
+
         (Ok(()), buf)
     }
 
@@ -500,11 +533,13 @@ impl CheckpointStore {
         if buf.capacity() < SECTOR_BYTES {
             return (Err(StorageError::BufferTooSmall), buf);
         }
+
         let rd_how = OpenHow::read_only();
         let (open_res, b1) = ctx
             .open_file_at(dir, dst_name, rd_how, None, buf, deadline)
             .await;
         buf = b1;
+
         let ck_file = match open_res {
             Ok(f) => f,
             Err(Errno::ENOENT) => return (Ok(None), buf),
@@ -514,6 +549,7 @@ impl CheckpointStore {
         let max_chunk_bytes = (buf.capacity() / SECTOR_BYTES) * SECTOR_BYTES;
         let (r0, b2) = read_chunk_at(ctx, &ck_file, 0, buf, max_chunk_bytes, deadline).await;
         buf = b2;
+
         let first_len = match r0 {
             Ok(n) if n >= SECTOR_BYTES => n,
             Ok(_) => {
@@ -536,6 +572,7 @@ impl CheckpointStore {
                 return (Err(StorageError::Checkpoint(e)), buf);
             }
         };
+
         let total = total_u64 as usize;
 
         // Fast single-pass path when the entire checkpoint was already read into `buf`.
@@ -548,11 +585,13 @@ impl CheckpointStore {
                 Ok((_, p)) => p,
                 Err(e) => return (Err(StorageError::Checkpoint(e)), buf),
             };
+
             if !payload.is_empty()
                 && let Err(e) = on_payload_chunk(0, payload)
             {
                 return (Err(StorageError::Callback(e)), buf);
             }
+
             return (Ok(Some(hdr)), buf);
         }
 
@@ -575,6 +614,7 @@ impl CheckpointStore {
                         buf,
                     );
                 };
+
                 if s_idx + 1 < total_sectors {
                     crc.update(sec);
                     hasher.update(sec);
@@ -584,6 +624,7 @@ impl CheckpointStore {
                     let stored_crc = get_le_u32(sec, in_sec_trailer);
                     let stored_sectors = get_le_u32(sec, in_sec_trailer + 4);
                     let stored_chain = get_le_u64(sec, 504);
+
                     if stored_sectors != total_sectors as u32 {
                         let _ = ctx.close_raw(ck_file.into_raw(), None).await;
                         return (
@@ -593,6 +634,7 @@ impl CheckpointStore {
                             buf,
                         );
                     }
+
                     if stored_crc != crc.finalize() {
                         let _ = ctx.close_raw(ck_file.into_raw(), None).await;
                         return (
@@ -602,6 +644,7 @@ impl CheckpointStore {
                             buf,
                         );
                     }
+
                     hasher.update(sec.get(..504).unwrap_or(&[]));
                     if stored_chain != hasher.finalize() {
                         let _ = ctx.close_raw(ck_file.into_raw(), None).await;
@@ -613,17 +656,21 @@ impl CheckpointStore {
                         );
                     }
                 }
+
                 s_idx += 1;
                 pos += SECTOR_BYTES;
                 file_off += SECTOR_BYTES as u64;
             }
+
             if s_idx >= total_sectors {
                 break;
             }
+
             let remaining = (total_sectors - s_idx) * SECTOR_BYTES;
             let want = remaining.min(max_chunk_bytes);
             let (rn, bn) = read_chunk_at(ctx, &ck_file, file_off, buf, want, deadline).await;
             buf = bn;
+
             have_len = match rn {
                 Ok(n) if n >= SECTOR_BYTES => n,
                 Ok(_) => {
@@ -650,6 +697,7 @@ impl CheckpointStore {
             let (rn, bn) =
                 read_chunk_at(ctx, &ck_file, p_file_off, buf, want_clamped, deadline).await;
             buf = bn;
+
             let got = match rn {
                 Ok(n) if n > 0 => n,
                 Ok(_) => {
@@ -669,10 +717,12 @@ impl CheckpointStore {
             let chunk_end_abs = p_file_off + (got as u64);
             let lo = chunk_start_abs.max(CKPT_HEADER_BYTES as u64);
             let hi = chunk_end_abs.min(payload_end_abs);
+
             if lo < hi {
                 let rel_lo = (lo - chunk_start_abs) as usize;
                 let rel_hi = (hi - chunk_start_abs) as usize;
                 let payload_off = lo - (CKPT_HEADER_BYTES as u64);
+
                 if let Some(chunk) = buf.as_slice().get(rel_lo..rel_hi)
                     && let Err(e) = on_payload_chunk(payload_off, chunk)
                 {
@@ -680,6 +730,7 @@ impl CheckpointStore {
                     return (Err(StorageError::Callback(e)), buf);
                 }
             }
+
             p_file_off = chunk_end_abs;
         }
 
@@ -703,9 +754,11 @@ impl CheckpointStore {
             Ok(()) | Err(Errno::ENOENT) => {}
             Err(e) => return (Err(StorageError::Io(e)), buf),
         }
+
         if let Err(e) = ctx.fsync_dir(dir, deadline).await {
             return (Err(StorageError::Io(e)), buf);
         }
+
         (Ok(()), buf)
     }
 }
@@ -744,11 +797,13 @@ where
         Ok(n) => n,
         Err(e) => return (Err(e), buf),
     };
+
     if let Err(e) = wal
         .compact_reset(ctx, header.lsn, header.wal_chain_hash, deadline)
         .await
     {
         return (Err(e), buf);
     }
+
     (Ok(total_bytes), buf)
 }

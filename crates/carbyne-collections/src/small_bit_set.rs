@@ -60,6 +60,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
         if word >= WORDS {
             return false;
         }
+
         (self.words[word] & (1u64 << (bit & 63))) != 0
     }
 
@@ -71,6 +72,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
         if word >= WORDS {
             return Err(CapError);
         }
+
         let mask = 1u64 << (bit & 63);
         let prev = (self.words[word] & mask) != 0;
         self.words[word] |= mask;
@@ -85,6 +87,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
         if word >= WORDS {
             return Err(CapError);
         }
+
         let mask = 1u64 << (bit & 63);
         let prev = (self.words[word] & mask) != 0;
         self.words[word] &= !mask;
@@ -99,6 +102,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
         if word >= WORDS {
             return Err(CapError);
         }
+
         let mask = 1u64 << (bit & 63);
         self.words[word] ^= mask;
         Ok((self.words[word] & mask) != 0)
@@ -130,8 +134,10 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             if self.words[i] != 0 {
                 return false;
             }
+
             i += 1;
         }
+
         true
     }
 
@@ -146,6 +152,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             total += self.words[i].count_ones() as usize;
             i += 1;
         }
+
         total
     }
 
@@ -167,8 +174,10 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             if w != 0 {
                 return Some((i << 6) + (w.trailing_zeros() as usize));
             }
+
             i += 1;
         }
+
         None
     }
 
@@ -183,8 +192,10 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             if inv != 0 {
                 return Some((i << 6) + (inv.trailing_zeros() as usize));
             }
+
             i += 1;
         }
+
         None
     }
 
@@ -201,6 +212,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
                 return Some((i << 6) + (63 - w.leading_zeros() as usize));
             }
         }
+
         None
     }
 
@@ -215,6 +227,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             out[i] = self.words[i] | other.words[i];
             i += 1;
         }
+
         Self { words: out }
     }
 
@@ -229,6 +242,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             out[i] = self.words[i] & other.words[i];
             i += 1;
         }
+
         Self { words: out }
     }
 
@@ -243,6 +257,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             out[i] = self.words[i] & !other.words[i];
             i += 1;
         }
+
         Self { words: out }
     }
 
@@ -257,6 +272,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             out[i] = self.words[i] ^ other.words[i];
             i += 1;
         }
+
         Self { words: out }
     }
 
@@ -271,6 +287,7 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             out[i] = !self.words[i];
             i += 1;
         }
+
         Self { words: out }
     }
 
@@ -284,8 +301,10 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             if (self.words[i] & !other.words[i]) != 0 {
                 return false;
             }
+
             i += 1;
         }
+
         true
     }
 
@@ -299,8 +318,10 @@ impl<const WORDS: usize> SmallBitSet<WORDS> {
             if (self.words[i] & other.words[i]) != 0 {
                 return false;
             }
+
             i += 1;
         }
+
         true
     }
 
@@ -333,8 +354,10 @@ impl<const WORDS: usize> Iterator for SmallBitSetOnesIter<WORDS> {
                 *w &= *w - 1;
                 return Some((self.word_idx << 6) + tz);
             }
+
             self.word_idx += 1;
         }
+
         None
     }
 }

@@ -168,8 +168,10 @@ impl<'a> CsvField<'a> {
                 out.truncate(saved);
                 return Err(CsvError::at(CsvErrorKind::Capacity, self.offset));
             }
+
             return Ok(self.raw.len());
         }
+
         let bytes = self.raw.as_bytes();
         let mut i = 0usize;
         while let Some(&b) = bytes.get(i) {
@@ -177,12 +179,14 @@ impl<'a> CsvField<'a> {
                 out.truncate(saved);
                 return Err(CsvError::at(CsvErrorKind::Capacity, self.offset));
             }
+
             if b == self.quote && bytes.get(i + 1) == Some(&self.quote) {
                 i += 2;
             } else {
                 i += 1;
             }
         }
+
         Ok(out.len() - saved)
     }
 
@@ -191,6 +195,7 @@ impl<'a> CsvField<'a> {
         if !self.has_escaped_quotes {
             return Ok(self.raw);
         }
+
         let mut buf = ByteBuf::new_in(arena, self.unescaped_len)?;
         let _ = self.unescape_into(&mut buf)?;
         validate_utf8(buf.into_slice())
@@ -243,9 +248,11 @@ impl<'a> CsvReader<'a> {
         if self.in_row {
             while self.next_field()?.is_some() {}
         }
+
         if self.pos >= self.input.len() {
             return Ok(false);
         }
+
         self.in_row = true;
         self.row_has_more = true;
         Ok(true)
@@ -280,6 +287,7 @@ impl<'a> CsvReader<'a> {
                     i += 2;
                     continue;
                 }
+
                 // Closing quote found at `i`.
                 let slice = self
                     .input
@@ -288,6 +296,7 @@ impl<'a> CsvReader<'a> {
                 let raw = validate_utf8(slice).map_err(|e| {
                     CsvError::at(CsvErrorKind::InvalidUtf8, content_start + e.valid_up_to)
                 })?;
+
                 let after = i + 1;
                 match self.input.get(after) {
                     None => {
@@ -313,6 +322,7 @@ impl<'a> CsvReader<'a> {
                         return Err(CsvError::at(CsvErrorKind::UnexpectedQuote, after));
                     }
                 }
+
                 return Ok(CsvField {
                     raw,
                     has_escaped_quotes: has_escaped,
@@ -321,9 +331,11 @@ impl<'a> CsvReader<'a> {
                     unescaped_len,
                 });
             }
+
             unescaped_len += 1;
             i += 1;
         }
+
         Err(CsvError::at(CsvErrorKind::UnclosedQuote, open_pos))
     }
 
@@ -401,6 +413,7 @@ impl<'a, 'b> CsvWriter<'a, 'b> {
         if self.col > 0 {
             self.out.put_u8(self.cfg.delimiter)?;
         }
+
         self.col += 1;
         Ok(())
     }
@@ -410,10 +423,12 @@ impl<'a, 'b> CsvWriter<'a, 'b> {
         let saved = self.out.len();
         let saved_col = self.col;
         let res = self.write_field_inner(value);
+
         if res.is_err() {
             self.out.truncate(saved);
             self.col = saved_col;
         }
+
         res
     }
 
@@ -422,10 +437,12 @@ impl<'a, 'b> CsvWriter<'a, 'b> {
         let bytes = value.as_bytes();
         let needs_quote = memchr3(bytes, self.cfg.delimiter, b'\n', b'\r').is_some()
             || carbyne_text::memchr(bytes, self.cfg.quote).is_some();
+
         if !needs_quote {
             let _ = self.out.put_slice(bytes)?;
             return Ok(());
         }
+
         self.out.put_u8(self.cfg.quote)?;
         let mut rem = bytes;
         while let Some(pos) = carbyne_text::memchr(rem, self.cfg.quote) {
@@ -434,12 +451,15 @@ impl<'a, 'b> CsvWriter<'a, 'b> {
             {
                 let _ = self.out.put_slice(head)?;
             }
+
             let _ = self.out.put_slice(&[self.cfg.quote, self.cfg.quote])?;
             rem = rem.get(pos + 1..).unwrap_or(&[]);
         }
+
         if !rem.is_empty() {
             let _ = self.out.put_slice(rem)?;
         }
+
         self.out.put_u8(self.cfg.quote)?;
         Ok(())
     }
@@ -475,6 +495,7 @@ impl<'a, 'b> CsvWriter<'a, 'b> {
         } else {
             self.out.put_u8(b'\n')?;
         }
+
         self.col = 0;
         Ok(())
     }
@@ -537,12 +558,14 @@ pub fn parse_table_in<'a>(
     let mut total_rows = 0usize;
     let mut expected_cols: Option<usize> = None;
     let mut max_cols = 0usize;
+
     while counter.next_row()? {
         let row_pos = counter.position();
         let mut cols = 0usize;
         while counter.next_field()?.is_some() {
             cols += 1;
         }
+
         if let Some(exp) = expected_cols {
             if !cfg.flexible_columns && cols != exp {
                 return Err(CsvError::at(CsvErrorKind::ColumnCountMismatch, row_pos));
@@ -550,9 +573,11 @@ pub fn parse_table_in<'a>(
         } else {
             expected_cols = Some(cols);
         }
+
         if cols > max_cols {
             max_cols = cols;
         }
+
         total_rows += 1;
     }
 
@@ -568,6 +593,7 @@ pub fn parse_table_in<'a>(
     } else {
         total_rows
     };
+
     let mut sc = scratch.checkpoint();
     let mut tmp_fields = FixedVec::<&'a str>::new_in(&mut sc, max_cols)?;
     let mut row_slices = FixedVec::<&'a [&'a str]>::new_in(arena, data_rows)?;
@@ -581,14 +607,17 @@ pub fn parse_table_in<'a>(
             let s = field.into_str_in(arena)?;
             let _ = tmp_fields.try_push(s);
         }
+
         let mut row_vec = FixedVec::<&'a str>::new_in(arena, tmp_fields.len())?;
         let _ = row_vec.try_extend_copied(tmp_fields.as_slice());
         let row_slice = row_vec.into_slice();
+
         if has_header && row_idx == 0 {
             headers = Some(row_slice);
         } else {
             let _ = row_slices.try_push(row_slice);
         }
+
         row_idx += 1;
     }
 
@@ -737,10 +766,12 @@ impl<const N: usize> CsvDecodeField<'_> for InlineStr<N> {
         if field.unescaped_len() > N {
             return Err(CsvError::at(CsvErrorKind::Capacity, field.offset()));
         }
+
         if let Some(s) = field.as_unescaped() {
             return Self::try_from_str(s)
                 .map_err(|_| CsvError::at(CsvErrorKind::Capacity, field.offset()));
         }
+
         let mut stack = [const { MaybeUninit::<u8>::uninit() }; N];
         let mut buf = ByteBuf::from_uninit_slice(&mut stack);
         let _ = field.unescape_into(&mut buf)?;

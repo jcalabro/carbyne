@@ -124,6 +124,7 @@ impl Date {
         if dim == 0 || day == 0 || day > dim {
             return None;
         }
+
         Some(Self { year, month, day })
     }
 
@@ -167,6 +168,7 @@ impl Date {
         let Some(z) = days.checked_add(719_468) else {
             return None;
         };
+
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
         let doe = z - era * 146_097;
         let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
@@ -179,6 +181,7 @@ impl Date {
         if year_i64 < i32::MIN as i64 || year_i64 > i32::MAX as i64 {
             return None;
         }
+
         Some(Self {
             year: year_i64 as i32,
             month: m as u8,
@@ -204,6 +207,7 @@ impl Date {
         } else {
             0
         };
+
         base + leap + self.day as u16
     }
 }
@@ -231,6 +235,7 @@ impl TimeOfDay {
         if hour > 23 || minute > 59 || second > 59 || nanosecond >= 1_000_000_000 {
             return None;
         }
+
         Some(Self {
             hour,
             minute,
@@ -286,6 +291,7 @@ impl UtcOffset {
         if seconds < -86_340 || seconds > 86_340 || seconds % 60 != 0 {
             return None;
         }
+
         Some(Self { seconds })
     }
 
@@ -295,6 +301,7 @@ impl UtcOffset {
         if hours > 23 || minutes > 59 {
             return None;
         }
+
         let mag = (hours as i32) * 3600 + (minutes as i32) * 60;
         Some(Self {
             seconds: if neg { -mag } else { mag },
@@ -328,10 +335,12 @@ impl DateTime {
         let Some(date) = Date::from_days_since_unix_epoch(days) else {
             return None;
         };
+
         let hour = (sod / 3600) as u8;
         let rem = sod % 3600;
         let minute = (rem / 60) as u8;
         let second = (rem % 60) as u8;
+
         Some(Self {
             date,
             time: TimeOfDay {
@@ -352,13 +361,16 @@ impl DateTime {
         let Some(day_secs) = days.checked_mul(SECS_PER_DAY) else {
             return None;
         };
+
         let Some(local_secs) = day_secs.checked_add(self.time.seconds_since_midnight() as i64)
         else {
             return None;
         };
+
         let Some(utc_secs) = local_secs.checked_sub(self.offset.seconds() as i64) else {
             return None;
         };
+
         UnixTimestamp::from_secs_nanos(utc_secs, self.time.nanosecond)
     }
 
@@ -372,6 +384,7 @@ impl DateTime {
             out.truncate(saved);
             return Err(CapError);
         }
+
         Ok(())
     }
 
@@ -381,6 +394,7 @@ impl DateTime {
         if !(0..=9999).contains(&self.date.year) {
             return Err(CapError);
         }
+
         let mut buf = [0u8; 35];
         let mut pos = 0usize;
 
@@ -403,6 +417,7 @@ impl DateTime {
             let mut n = self.time.nanosecond;
             let mut frac = [0u8; 9];
             let mut i = 9usize;
+
             while i > 0 {
                 i -= 1;
                 if let Some(slot) = frac.get_mut(i) {
@@ -411,12 +426,15 @@ impl DateTime {
                         *slot = b'0' + (n % 10) as u8;
                     }
                 }
+
                 n /= 10;
             }
+
             let mut trim = 9usize;
             while trim > 1 && frac.get(trim - 1).copied() == Some(b'0') {
                 trim -= 1;
             }
+
             for &b in frac.get(..trim).unwrap_or(&[]) {
                 put_1(&mut buf, &mut pos, b);
             }
@@ -445,26 +463,32 @@ impl DateTime {
         if input.len() < 20 {
             return Err(TimeParseError::InvalidFormat);
         }
+
         let year = parse_4(input, 0)?;
         if input.get(4).copied() != Some(b'-') {
             return Err(TimeParseError::InvalidFormat);
         }
+
         let month = parse_2(input, 5)?;
         if input.get(7).copied() != Some(b'-') {
             return Err(TimeParseError::InvalidFormat);
         }
+
         let day = parse_2(input, 8)?;
         if !matches!(input.get(10).copied(), Some(b'T' | b't' | b' ')) {
             return Err(TimeParseError::InvalidFormat);
         }
+
         let hour = parse_2(input, 11)?;
         if input.get(13).copied() != Some(b':') {
             return Err(TimeParseError::InvalidFormat);
         }
+
         let minute = parse_2(input, 14)?;
         if input.get(16).copied() != Some(b':') {
             return Err(TimeParseError::InvalidFormat);
         }
+
         let second = parse_2(input, 17)?;
 
         let mut pos = 19usize;
@@ -473,17 +497,21 @@ impl DateTime {
             pos += 1;
             let frac_start = pos;
             let mut scale = 100_000_000u32;
+
             while let Some(&b) = input.get(pos) {
                 let d = b.wrapping_sub(b'0');
                 if d > 9 {
                     break;
                 }
+
                 if scale > 0 {
                     nanos += u32::from(d) * scale;
                     scale /= 10;
                 }
+
                 pos += 1;
             }
+
             if pos == frac_start {
                 return Err(TimeParseError::InvalidFormat);
             }
@@ -498,6 +526,7 @@ impl DateTime {
                 if pos + 6 != input.len() || input.get(pos + 3).copied() != Some(b':') {
                     return Err(TimeParseError::InvalidFormat);
                 }
+
                 let oh = parse_2(input, pos + 1)?;
                 let om = parse_2(input, pos + 4)?;
                 pos += 6;
@@ -539,6 +568,7 @@ pub fn format_http_date(ts: UnixTimestamp) -> Option<[u8; 29]> {
     if !(0..=9999).contains(&dt.date.year) {
         return None;
     }
+
     let mut out = [0u8; 29];
     let mut pos = 0usize;
     let wk = WEEKDAY_NAMES
@@ -596,9 +626,11 @@ const fn utc_parts_to_unix(
     let Some(date) = Date::new(year, month, day) else {
         return Err(TimeParseError::OutOfRange);
     };
+
     let Some(time) = TimeOfDay::new(hour, minute, clamped_sec, 0) else {
         return Err(TimeParseError::OutOfRange);
     };
+
     match (DateTime {
         date,
         time,
@@ -660,11 +692,13 @@ pub fn parse_http_date_with_pivot(
             let yy = parse_2(rest, 8)?;
             let now_year = DateTime::from_unix_utc(now).map_or(2019, |dt| dt.date.year);
             let mut year = now_year.div_euclid(100) * 100 + i32::from(yy);
+
             if year - now_year > 50 {
                 year -= 100;
             } else if now_year - year > 50 {
                 year += 100;
             }
+
             return utc_parts_to_unix(
                 year,
                 month,
@@ -692,10 +726,12 @@ pub fn parse_http_date_with_pivot(
             if d > 9 {
                 return Err(TimeParseError::InvalidFormat);
             }
+
             d
         } else {
             parse_2(input, 8)?
         };
+
         #[allow(clippy::cast_possible_wrap)]
         return utc_parts_to_unix(
             parse_4(input, 20)? as i32,
@@ -737,6 +773,7 @@ impl HlcTimestamp {
         if physical_ms >= (1u64 << 48) {
             return None;
         }
+
         Some(Self((physical_ms << 16) | (logical as u64)))
     }
 
@@ -791,11 +828,14 @@ impl HybridLogicalClock {
             let Some(next_logical) = self.last.logical().checked_add(1) else {
                 return None;
             };
+
             HlcTimestamp::new(prev_ms, next_logical)
         };
+
         if let Some(ts) = next {
             self.last = ts;
         }
+
         next
     }
 
@@ -821,6 +861,7 @@ impl HybridLogicalClock {
         if rem_ms > wall_ms.saturating_add(max_drift_ms) {
             return None;
         }
+
         let max_ms = if wall_ms >= prev_ms && wall_ms >= rem_ms {
             wall_ms
         } else if prev_ms >= rem_ms {
@@ -835,19 +876,23 @@ impl HybridLogicalClock {
             } else {
                 remote.logical()
             };
+
             let Some(v) = hi.checked_add(1) else {
                 return None;
             };
+
             v
         } else if max_ms == prev_ms {
             let Some(v) = self.last.logical().checked_add(1) else {
                 return None;
             };
+
             v
         } else if max_ms == rem_ms {
             let Some(v) = remote.logical().checked_add(1) else {
                 return None;
             };
+
             v
         } else {
             0
@@ -857,6 +902,7 @@ impl HybridLogicalClock {
         if let Some(ts) = next {
             self.last = ts;
         }
+
         next
     }
 
@@ -868,6 +914,7 @@ impl HybridLogicalClock {
         if secs < 0 {
             return None;
         }
+
         let wall_ms = (secs.cast_unsigned())
             .saturating_mul(1_000)
             .saturating_add((wall.subsec_nanos() / 1_000_000) as u64);
@@ -886,6 +933,7 @@ impl HybridLogicalClock {
         if secs < 0 {
             return None;
         }
+
         let wall_ms = (secs.cast_unsigned())
             .saturating_mul(1_000)
             .saturating_add((wall.subsec_nanos() / 1_000_000) as u64);
@@ -905,6 +953,7 @@ impl HybridLogicalClock {
         if secs < 0 {
             return None;
         }
+
         let wall_ms = (secs.cast_unsigned())
             .saturating_mul(1_000)
             .saturating_add((wall.subsec_nanos() / 1_000_000) as u64);
@@ -970,6 +1019,7 @@ fn parse_2(buf: &[u8], off: usize) -> Result<u8, TimeParseError> {
     if d0 > 9 || d1 > 9 {
         return Err(TimeParseError::InvalidFormat);
     }
+
     Ok(d0 * 10 + d1)
 }
 

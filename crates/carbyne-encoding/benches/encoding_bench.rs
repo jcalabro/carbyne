@@ -87,11 +87,13 @@ fn write_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
         {
             digits[i] = b'0' + (v % 10) as u8;
         }
+
         v /= 10;
         if v == 0 {
             break;
         }
     }
+
     let slice = &digits[i..];
     let end = (*pos + slice.len()).min(buf.len());
     let take = end - *pos;
@@ -154,6 +156,7 @@ fn main(args: ProcessArgs) -> i32 {
             }
         }
     }
+
     let dt0 = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
     report(
         b"json_layerA_stream_decode",
@@ -165,10 +168,12 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::new(128 * 1024, &args) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let Ok(mut scratch) = arena.split(64 * 1024, Align::CACHE_LINE) else {
         return 2;
     };
+
     let t1 = monotonic_nanos().unwrap_or(0);
     for _ in 0..iters {
         let mut doc_sc = arena.checkpoint();
@@ -181,6 +186,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= v.get("id").and_then(JsonValue::as_u64).unwrap_or(0);
         }
     }
+
     let dt1 = monotonic_nanos().unwrap_or(0).saturating_sub(t1);
     report(
         b"json_layerB_dom_decode",
@@ -195,6 +201,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= o.id ^ u64::from(o.qty);
         }
     }
+
     let dt2 = monotonic_nanos().unwrap_or(0).saturating_sub(t2);
     report(
         b"json_layerC_macro_decode",
@@ -211,6 +218,7 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = carbyne_encoding::json::JsonEncode::json_encode(black_box(&sample), &mut w);
         acc ^= ob.len() as u64;
     }
+
     let dt3 = monotonic_nanos().unwrap_or(0).saturating_sub(t3);
     report(
         b"json_layerC_macro_encode",
@@ -224,6 +232,7 @@ fn main(args: ProcessArgs) -> i32 {
     let mut b64_enc_raw = [const { MaybeUninit::<u8>::uninit() }; 6000];
     let mut b64_dec_raw = [const { MaybeUninit::<u8>::uninit() }; 4096];
     let t4 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..b64_iters {
         let mut eb = ByteBuf::from_uninit_slice(&mut b64_enc_raw);
         let mut db = ByteBuf::from_uninit_slice(&mut b64_dec_raw);
@@ -231,6 +240,7 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = base64::STANDARD.decode(eb.as_bytes(), &mut db);
         acc ^= db.len() as u64;
     }
+
     let dt4 = monotonic_nanos().unwrap_or(0).saturating_sub(t4);
     report(
         b"base64_4k_roundtrip",
@@ -248,6 +258,7 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = base32::RFC4648.decode(eb.as_bytes(), &mut db);
         acc ^= db.len() as u64;
     }
+
     let dt5 = monotonic_nanos().unwrap_or(0).saturating_sub(t5);
     report(
         b"base32_4k_roundtrip",
@@ -261,6 +272,7 @@ fn main(args: ProcessArgs) -> i32 {
     let mut small_dec = [const { MaybeUninit::<u8>::uninit() }; 64];
     let k_iters = iters / 4;
     let t6 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..k_iters {
         let mut eb = ByteBuf::from_uninit_slice(&mut small_enc);
         let mut db = ByteBuf::from_uninit_slice(&mut small_dec);
@@ -268,6 +280,7 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = base58::BITCOIN.decode(eb.as_bytes(), &mut db);
         acc ^= db.len() as u64;
     }
+
     let dt6 = monotonic_nanos().unwrap_or(0).saturating_sub(t6);
     report(b"base58_32b_roundtrip", dt6 / k_iters.max(1), b" ns/op");
 
@@ -277,6 +290,7 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = base62::encode_u64(black_box(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)), &mut eb);
         acc ^= base62::decode_u64(eb.as_bytes()).unwrap_or(0);
     }
+
     let dt7 = monotonic_nanos().unwrap_or(0).saturating_sub(t7);
     report(b"base62_u64_roundtrip", dt7 / iters.max(1), b" ns/op");
 
@@ -287,9 +301,11 @@ fn main(args: ProcessArgs) -> i32 {
         let mut cw = CsvWriter::new(&mut csv_buf);
         let _ = csv::CsvEncodeRow::csv_encode_row(&sample, &mut cw);
     }
+
     let csv_bytes = csv_buf.as_bytes();
     let csv_total = iters * (csv_bytes.len() as u64);
     let t8 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..iters {
         let mut r = CsvReader::new(black_box(csv_bytes));
         if r.next_row().unwrap_or(false)
@@ -298,6 +314,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= o.id ^ u64::from(o.qty);
         }
     }
+
     let dt8 = monotonic_nanos().unwrap_or(0).saturating_sub(t8);
     report(
         b"csv_layerC_macro_decode",
@@ -318,6 +335,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= tbl.row_count() as u64;
         }
     }
+
     let dt8b = monotonic_nanos().unwrap_or(0).saturating_sub(t8b);
     report(
         b"csv_layerB_table_decode",
@@ -351,6 +369,7 @@ fn main(args: ProcessArgs) -> i32 {
             }
         }
     }
+
     let dt9a = monotonic_nanos().unwrap_or(0).saturating_sub(t9a);
     report(
         b"cbor_layerA_stream_decode",
@@ -370,6 +389,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= v.get_text("id").and_then(CborValue::as_u64).unwrap_or(0);
         }
     }
+
     let dt9b = monotonic_nanos().unwrap_or(0).saturating_sub(t9b);
     report(
         b"cbor_layerB_dom_decode",
@@ -383,6 +403,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= o.id ^ u64::from(o.qty);
         }
     }
+
     let dt9c = monotonic_nanos().unwrap_or(0).saturating_sub(t9c);
     report(
         b"cbor_layerC_macro_decode",
@@ -405,6 +426,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= v.get("id").and_then(TomlValue::as_u64).unwrap_or(0);
         }
     }
+
     let dt10 = monotonic_nanos().unwrap_or(0).saturating_sub(t10);
     report(
         b"toml_layerB_dom_decode",
@@ -421,6 +443,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= o.id ^ u64::from(o.qty);
         }
     }
+
     let dt10c = monotonic_nanos().unwrap_or(0).saturating_sub(t10c);
     report(
         b"toml_layerC_macro_decode",
@@ -447,6 +470,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= v.get("id").and_then(YamlValue::as_u64).unwrap_or(0);
         }
     }
+
     let dt11 = monotonic_nanos().unwrap_or(0).saturating_sub(t11);
     report(
         b"yaml_layerB_dom_decode",
@@ -466,6 +490,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= o.id ^ u64::from(o.qty);
         }
     }
+
     let dt11c = monotonic_nanos().unwrap_or(0).saturating_sub(t11c);
     report(
         b"yaml_layerC_macro_decode",

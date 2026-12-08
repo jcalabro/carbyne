@@ -151,6 +151,7 @@ macro_rules! impl_aws_lc_aead {
 
 impl_aws_lc_aead!(AwsLcAes128Gcm, &aws_lc_rs::aead::AES_128_GCM, 16);
 impl_aws_lc_aead!(AwsLcAes256Gcm, &aws_lc_rs::aead::AES_256_GCM, 32);
+
 impl_aws_lc_aead!(
     AwsLcChaCha20Poly1305,
     &aws_lc_rs::aead::CHACHA20_POLY1305,
@@ -166,6 +167,7 @@ pub enum AwsLcEphemeralKx {
         mlkem: Option<DecapsulationKey>,
         x25519: Option<EphemeralPrivateKey>,
     },
+
     MlKem1024(Option<DecapsulationKey>),
     X25519(Option<EphemeralPrivateKey>),
     Secp256r1(Option<EphemeralPrivateKey>),
@@ -350,6 +352,7 @@ impl CryptoProvider for AwsLcCrypto {
                 if peer_pub.len() != 1216 {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 let ek = EncapsulationKey::new(&kem::ML_KEM_768, &peer_pub[..1184])
                     .map_err(|_| ProviderError::InvalidInput)?;
                 let (ct, ml_ss) = ek.encapsulate().map_err(|_| ProviderError::InternalError)?;
@@ -399,6 +402,7 @@ impl CryptoProvider for AwsLcCrypto {
                         Ok(())
                     },
                 )?;
+
                 ct_dst.copy_from_slice(pk.as_ref());
                 Ok((ct_len, ss_len))
             }
@@ -417,6 +421,7 @@ impl CryptoProvider for AwsLcCrypto {
                         Ok(())
                     },
                 )?;
+
                 ct_dst.copy_from_slice(pk.as_ref());
                 Ok((ct_len, ss_len))
             }
@@ -435,6 +440,7 @@ impl CryptoProvider for AwsLcCrypto {
                         Ok(())
                     },
                 )?;
+
                 ct_dst.copy_from_slice(pk.as_ref());
                 Ok((ct_len, ss_len))
             }
@@ -456,11 +462,13 @@ impl CryptoProvider for AwsLcCrypto {
                 if peer_ct.len() != 1120 {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 let dk = mlkem.ok_or(ProviderError::InternalError)?;
                 let x_sk = x25519.ok_or(ProviderError::InternalError)?;
                 let ml_ss = dk
                     .decapsulate(Ciphertext::from(&peer_ct[..1088]))
                     .map_err(|_| ProviderError::InvalidInput)?;
+
                 let x_ss = agreement::agree_ephemeral(
                     x_sk,
                     AgreementPubKey::new(&agreement::X25519, &peer_ct[1088..1120]),
@@ -471,6 +479,7 @@ impl CryptoProvider for AwsLcCrypto {
                         Ok(b)
                     },
                 )?;
+
                 ss_dst[..32].copy_from_slice(ml_ss.as_ref());
                 ss_dst[32..64].copy_from_slice(&x_ss);
                 Ok(ss_len)
@@ -494,6 +503,7 @@ impl CryptoProvider for AwsLcCrypto {
                         Ok(())
                     },
                 )?;
+
                 Ok(ss_len)
             }
             AwsLcEphemeralKx::Secp256r1(sk) => {
@@ -507,6 +517,7 @@ impl CryptoProvider for AwsLcCrypto {
                         Ok(())
                     },
                 )?;
+
                 Ok(ss_len)
             }
             AwsLcEphemeralKx::Secp384r1(sk) => {
@@ -520,6 +531,7 @@ impl CryptoProvider for AwsLcCrypto {
                         Ok(())
                     },
                 )?;
+
                 Ok(ss_len)
             }
         }
@@ -543,6 +555,7 @@ impl CryptoProvider for AwsLcCrypto {
             let p = param_raw.ok_or(ProviderError::InvalidKey)?;
             let mut pr = carbyne_crypto::asn1::DerReader::new(p);
             let curve = pr.read_oid().map_err(|_| ProviderError::InvalidKey)?;
+
             if curve == oid::SECP256R1 {
                 AwsLcKeyKind::EcdsaP256
             } else if curve == oid::SECP384R1 {
@@ -553,6 +566,7 @@ impl CryptoProvider for AwsLcCrypto {
         } else {
             return Err(ProviderError::UnsupportedAlgorithm);
         };
+
         Ok(AwsLcVerifyingKey {
             kind,
             key_bytes: key_bytes.to_vec(),
@@ -590,6 +604,7 @@ impl CryptoProvider for AwsLcCrypto {
             }
             _ => return Err(ProviderError::UnsupportedAlgorithm),
         };
+
         UnparsedPublicKey::new(alg, &key.key_bytes)
             .verify(content, signature)
             .map_err(|_| ProviderError::BadSignature)
@@ -647,6 +662,7 @@ impl CryptoProvider for AwsLcCrypto {
             ) => &signature::RSA_PSS_2048_8192_SHA512,
             _ => return Err(ProviderError::UnsupportedAlgorithm),
         };
+
         UnparsedPublicKey::new(v_alg, &key.key_bytes)
             .verify(tbs_raw, signature)
             .map_err(|_| ProviderError::BadSignature)
@@ -675,11 +691,13 @@ impl CryptoProvider for AwsLcCrypto {
         // Note: `aws-lc-rs::hkdf::Prk` does not expose raw PRK bytes; HMAC-SHA-256(salt, ikm)
         // is RFC 5869 §2.2 HKDF-Extract using AWS-LC's FIPS HMAC.
         let _ = prk;
+
         let effective_salt = if salt.is_empty() {
             &[0u8; 32][..]
         } else {
             salt
         };
+
         out.copy_from_slice(&Self::hmac_sha256(effective_salt, ikm));
         out
     }
@@ -690,6 +708,7 @@ impl CryptoProvider for AwsLcCrypto {
         } else {
             salt
         };
+
         Self::hmac_sha384(effective_salt, ikm)
     }
 
@@ -848,6 +867,7 @@ impl TlsSigner for AwsLcSigner {
                     .map_err(|_| ProviderError::BufferTooSmall)?;
             }
         }
+
         Ok(out.len().saturating_sub(start))
     }
 }

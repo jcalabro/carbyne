@@ -27,6 +27,7 @@ impl fmt::Display for UintParseError {
             Self::InvalidRadix => "radix must be in 2..=36",
             Self::Overflow => "integer overflow",
         };
+
         f.write_str(msg)
     }
 }
@@ -99,6 +100,7 @@ fn cmp_limbs<const N: usize>(a: &[u64; N], b: &[u64; N]) -> Ordering {
             ord => return ord,
         }
     }
+
     Ordering::Equal
 }
 
@@ -108,12 +110,15 @@ fn shl_limbs<const N: usize>(limbs: [u64; N], bits: u32) -> [u64; N] {
     if bits == 0 {
         return limbs;
     }
+
     if bits >= total_bits {
         return [0; N];
     }
+
     let word_shift = (bits / 64) as usize;
     let bit_shift = bits & 63;
     let mut out = [0u64; N];
+
     for i in word_shift..N {
         let lo = limbs.get(i - word_shift).copied().unwrap_or(0);
         let val = if bit_shift == 0 {
@@ -124,12 +129,15 @@ fn shl_limbs<const N: usize>(limbs: [u64; N], bits: u32) -> [u64; N] {
             } else {
                 0
             };
+
             (lo << bit_shift) | prev
         };
+
         if let Some(slot) = out.get_mut(i) {
             *slot = val;
         }
     }
+
     out
 }
 
@@ -139,12 +147,15 @@ fn shr_limbs<const N: usize>(limbs: [u64; N], bits: u32) -> [u64; N] {
     if bits == 0 {
         return limbs;
     }
+
     if bits >= total_bits {
         return [0; N];
     }
+
     let word_shift = (bits / 64) as usize;
     let bit_shift = bits & 63;
     let mut out = [0u64; N];
+
     for i in 0..(N - word_shift) {
         let hi = limbs.get(i + word_shift).copied().unwrap_or(0);
         let val = if bit_shift == 0 {
@@ -153,10 +164,12 @@ fn shr_limbs<const N: usize>(limbs: [u64; N], bits: u32) -> [u64; N] {
             let next = limbs.get(i + word_shift + 1).copied().unwrap_or(0) << (64 - bit_shift);
             (hi >> bit_shift) | next
         };
+
         if let Some(slot) = out.get_mut(i) {
             *slot = val;
         }
     }
+
     out
 }
 
@@ -170,6 +183,7 @@ fn leading_zeros_limbs<const N: usize>(limbs: &[u64; N]) -> u32 {
             break;
         }
     }
+
     zeros
 }
 
@@ -183,6 +197,7 @@ fn trailing_zeros_limbs<const N: usize>(limbs: &[u64; N]) -> u32 {
             break;
         }
     }
+
     zeros
 }
 
@@ -201,9 +216,11 @@ fn div_rem_limbs<const N: usize>(
     while d_len > 0 && divisor.get(d_len - 1).copied().unwrap_or(0) == 0 {
         d_len -= 1;
     }
+
     if d_len == 0 {
         return None;
     }
+
     match cmp_limbs(&dividend, &divisor) {
         Ordering::Less => return Some(([0; N], dividend)),
         Ordering::Equal => {
@@ -211,6 +228,7 @@ fn div_rem_limbs<const N: usize>(
             if let Some(slot) = one.first_mut() {
                 *slot = 1;
             }
+
             return Some((one, [0; N]));
         }
         Ordering::Greater => {}
@@ -222,17 +240,21 @@ fn div_rem_limbs<const N: usize>(
         invariant!(d != 0);
         let mut q = [0u64; N];
         let mut rem = 0u128;
+
         for i in (0..N).rev() {
             let num = (rem << 64) | u128::from(dividend.get(i).copied().unwrap_or(0));
             if let Some(slot) = q.get_mut(i) {
                 *slot = (num / u128::from(d)) as u64;
             }
+
             rem = num % u128::from(d);
         }
+
         let mut r = [0u64; N];
         if let Some(slot) = r.first_mut() {
             *slot = rem as u64;
         }
+
         return Some((q, r));
     }
 
@@ -240,6 +262,7 @@ fn div_rem_limbs<const N: usize>(
     while u_len > 0 && dividend.get(u_len - 1).copied().unwrap_or(0) == 0 {
         u_len -= 1;
     }
+
     invariant!(u_len >= d_len && d_len >= 2);
 
     // D1: Normalize so MSB of divisor's top limb is 1.
@@ -255,6 +278,7 @@ fn div_rem_limbs<const N: usize>(
                 *slot = divisor.get(i).copied().unwrap_or(0);
             }
         }
+
         for i in 0..u_len {
             if let Some(slot) = un.get_mut(i) {
                 *slot = dividend.get(i).copied().unwrap_or(0);
@@ -269,12 +293,15 @@ fn div_rem_limbs<const N: usize>(
                 *slot = (hi << shift) | (lo >> rshift);
             }
         }
+
         if let Some(slot) = vn.first_mut() {
             *slot = divisor.first().copied().unwrap_or(0) << shift;
         }
+
         if let Some(slot) = un.get_mut(u_len) {
             *slot = dividend.get(u_len - 1).copied().unwrap_or(0) >> rshift;
         }
+
         for i in (1..u_len).rev() {
             let hi = dividend.get(i).copied().unwrap_or(0);
             let lo = dividend.get(i - 1).copied().unwrap_or(0);
@@ -282,6 +309,7 @@ fn div_rem_limbs<const N: usize>(
                 *slot = (hi << shift) | (lo >> rshift);
             }
         }
+
         if let Some(slot) = un.first_mut() {
             *slot = dividend.first().copied().unwrap_or(0) << shift;
         }
@@ -325,8 +353,10 @@ fn div_rem_limbs<const N: usize>(
             if let Some(slot) = un.get_mut(j + i) {
                 *slot = diff as u64;
             }
+
             borrow = i128::from((prod >> 64) as u64) - (diff >> 64);
         }
+
         let ui_top = i128::from(un.get(j + d_len).copied().unwrap_or(0));
         let top_diff = ui_top - borrow;
         if let Some(slot) = un.get_mut(j + d_len) {
@@ -345,8 +375,10 @@ fn div_rem_limbs<const N: usize>(
                 if let Some(slot) = un.get_mut(j + i) {
                     *slot = sum;
                 }
+
                 carry = c;
             }
+
             if let Some(slot) = un.get_mut(j + d_len) {
                 *slot = slot.wrapping_add(u64::from(carry));
             }
@@ -375,6 +407,7 @@ fn div_rem_limbs<const N: usize>(
             }
         }
     }
+
     invariant!(cmp_limbs(&r, &divisor) == Ordering::Less);
     Some((q, r))
 }
@@ -395,10 +428,12 @@ fn fmt_limbs_dec<const N: usize>(mut limbs: [u64; N], f: &mut fmt::Formatter<'_>
             if let Some(slot) = limbs.get_mut(i) {
                 *slot = q;
             }
+
             if q != 0 {
                 non_zero = true;
             }
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let mut chunk = rem as u32;
         if non_zero {
@@ -407,6 +442,7 @@ fn fmt_limbs_dec<const N: usize>(mut limbs: [u64; N], f: &mut fmt::Formatter<'_>
                 if let Some(slot) = buf.get_mut(pos) {
                     *slot = b'0' + (chunk % 10) as u8;
                 }
+
                 chunk /= 10;
             }
         } else {
@@ -415,14 +451,17 @@ fn fmt_limbs_dec<const N: usize>(mut limbs: [u64; N], f: &mut fmt::Formatter<'_>
                 if let Some(slot) = buf.get_mut(pos) {
                     *slot = b'0' + (chunk % 10) as u8;
                 }
+
                 chunk /= 10;
                 if chunk == 0 {
                     break;
                 }
             }
+
             break;
         }
     }
+
     let slice = buf.get(pos..).unwrap_or(b"0");
     let s = core::str::from_utf8(slice).unwrap_or("0");
     f.write_str(s)
@@ -439,6 +478,7 @@ fn fmt_limbs_hex<const N: usize>(
             if limb == 0 {
                 continue;
             }
+
             started = true;
             if upper {
                 write!(f, "{limb:X}")?;
@@ -451,9 +491,11 @@ fn fmt_limbs_hex<const N: usize>(
             write!(f, "{limb:016x}")?;
         }
     }
+
     if !started {
         f.write_str("0")?;
     }
+
     Ok(())
 }
 
@@ -464,6 +506,7 @@ fn digit_value(b: u8, radix: u32) -> Option<u32> {
         b'A'..=b'Z' => u32::from(b - b'A') + 10,
         _ => return None,
     };
+
     (v < radix).then_some(v)
 }
 
@@ -524,6 +567,7 @@ impl U256 {
         let b = self.0[1].to_le_bytes();
         let c = self.0[2].to_le_bytes();
         let d = self.0[3].to_le_bytes();
+
         [
             a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5],
             b[6], b[7], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[0], d[1], d[2], d[3],
@@ -547,6 +591,7 @@ impl U256 {
         let b = self.0[2].to_be_bytes();
         let c = self.0[1].to_be_bytes();
         let d = self.0[0].to_be_bytes();
+
         [
             a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5],
             b[6], b[7], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], d[0], d[1], d[2], d[3],
@@ -724,6 +769,7 @@ impl U256 {
         if idx >= Self::BITS {
             return false;
         }
+
         let word = self.0.get((idx / 64) as usize).copied().unwrap_or(0);
         ((word >> (idx & 63)) & 1) != 0
     }
@@ -734,6 +780,7 @@ impl U256 {
         if self.is_zero() {
             return Self::ZERO;
         }
+
         let b = self.bits();
         let mut x = Self::ONE << b.div_ceil(2);
         loop {
@@ -742,9 +789,11 @@ impl U256 {
                 (sum, false) => sum >> 1,
                 (sum, true) => (sum >> 1) | (Self::ONE << 255),
             };
+
             if next >= x {
                 return x;
             }
+
             x = next;
         }
     }
@@ -755,6 +804,7 @@ impl U256 {
         if modulus.is_zero() {
             return None;
         }
+
         let wide = self.widening_mul(rhs);
         let (_, rem) = wide.div_rem(U512::from_u256(modulus))?;
         Some(rem.low_u256())
@@ -766,20 +816,24 @@ impl U256 {
         if modulus.is_zero() {
             return None;
         }
+
         if modulus == Self::ONE {
             return Some(Self::ZERO);
         }
+
         let mut base = self.checked_rem(modulus)?;
         let mut acc = Self::ONE;
         while !exp.is_zero() {
             if (exp.0[0] & 1) != 0 {
                 acc = acc.mul_mod(base, modulus)?;
             }
+
             exp = exp >> 1;
             if !exp.is_zero() {
                 base = base.mul_mod(base, modulus)?;
             }
         }
+
         Some(acc)
     }
 
@@ -788,25 +842,30 @@ impl U256 {
         if !(2..=36).contains(&radix) {
             return Err(UintParseError::InvalidRadix);
         }
+
         let mut acc = Self::ZERO;
         let mut any = false;
         for &b in s.as_bytes() {
             if b == b'_' {
                 continue;
             }
+
             let d = digit_value(b, radix).ok_or(UintParseError::InvalidDigit)?;
             let (scaled, carry) = acc.widening_mul_u64(u64::from(radix));
             if carry != 0 {
                 return Err(UintParseError::Overflow);
             }
+
             acc = scaled
                 .checked_add(Self::from_u64(u64::from(d)))
                 .ok_or(UintParseError::Overflow)?;
             any = true;
         }
+
         if !any {
             return Err(UintParseError::Empty);
         }
+
         Ok(acc)
     }
 }
@@ -853,6 +912,7 @@ impl fmt::UpperHex for U256 {
 
 impl Shl<u32> for U256 {
     type Output = Self;
+
     #[inline]
     fn shl(self, rhs: u32) -> Self {
         Self(shl_limbs(self.0, rhs))
@@ -861,6 +921,7 @@ impl Shl<u32> for U256 {
 
 impl Shr<u32> for U256 {
     type Output = Self;
+
     #[inline]
     fn shr(self, rhs: u32) -> Self {
         Self(shr_limbs(self.0, rhs))
@@ -869,6 +930,7 @@ impl Shr<u32> for U256 {
 
 impl BitAnd for U256 {
     type Output = Self;
+
     #[inline]
     fn bitand(self, rhs: Self) -> Self {
         Self([
@@ -882,6 +944,7 @@ impl BitAnd for U256 {
 
 impl BitOr for U256 {
     type Output = Self;
+
     #[inline]
     fn bitor(self, rhs: Self) -> Self {
         Self([
@@ -895,6 +958,7 @@ impl BitOr for U256 {
 
 impl BitXor for U256 {
     type Output = Self;
+
     #[inline]
     fn bitxor(self, rhs: Self) -> Self {
         Self([
@@ -908,6 +972,7 @@ impl BitXor for U256 {
 
 impl Not for U256 {
     type Output = Self;
+
     #[inline]
     fn not(self) -> Self {
         Self([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
@@ -916,6 +981,7 @@ impl Not for U256 {
 
 impl Add for U256 {
     type Output = Self;
+
     #[inline]
     fn add(self, rhs: Self) -> Self {
         self.wrapping_add(rhs)
@@ -924,6 +990,7 @@ impl Add for U256 {
 
 impl Sub for U256 {
     type Output = Self;
+
     #[inline]
     fn sub(self, rhs: Self) -> Self {
         self.wrapping_sub(rhs)
@@ -997,6 +1064,7 @@ impl U512 {
                 *slot = u64::from_le_bytes(arr);
             }
         }
+
         Self(out)
     }
 
@@ -1009,6 +1077,7 @@ impl U512 {
                 dst.copy_from_slice(&limb.to_le_bytes());
             }
         }
+
         out
     }
 
@@ -1023,6 +1092,7 @@ impl U512 {
                 *slot = u64::from_be_bytes(arr);
             }
         }
+
         Self(out)
     }
 
@@ -1035,6 +1105,7 @@ impl U512 {
                 dst.copy_from_slice(&limb.to_be_bytes());
             }
         }
+
         out
     }
 
@@ -1102,6 +1173,7 @@ impl U512 {
             if ai == 0 {
                 continue;
             }
+
             let mut carry = 0u64;
             for (j, &bj) in rhs.0.iter().enumerate() {
                 let k = i + j;
@@ -1111,15 +1183,18 @@ impl U512 {
                     if let Some(slot) = out.get_mut(k) {
                         *slot = lo;
                     }
+
                     carry = hi;
                 } else if bj != 0 {
                     ovf = true;
                 }
             }
+
             if carry != 0 {
                 ovf = true;
             }
         }
+
         (Self(out), ovf)
     }
 
@@ -1170,25 +1245,30 @@ impl U512 {
         if !(2..=36).contains(&radix) {
             return Err(UintParseError::InvalidRadix);
         }
+
         let mut acc = Self::ZERO;
         let mut any = false;
         for &b in s.as_bytes() {
             if b == b'_' {
                 continue;
             }
+
             let d = digit_value(b, radix).ok_or(UintParseError::InvalidDigit)?;
             let (scaled, carry) = acc.widening_mul_u64(u64::from(radix));
             if carry != 0 {
                 return Err(UintParseError::Overflow);
             }
+
             acc = scaled
                 .checked_add(Self::from_u64(u64::from(d)))
                 .ok_or(UintParseError::Overflow)?;
             any = true;
         }
+
         if !any {
             return Err(UintParseError::Empty);
         }
+
         Ok(acc)
     }
 }
@@ -1235,6 +1315,7 @@ impl fmt::UpperHex for U512 {
 
 impl Shl<u32> for U512 {
     type Output = Self;
+
     #[inline]
     fn shl(self, rhs: u32) -> Self {
         Self(shl_limbs(self.0, rhs))
@@ -1243,6 +1324,7 @@ impl Shl<u32> for U512 {
 
 impl Shr<u32> for U512 {
     type Output = Self;
+
     #[inline]
     fn shr(self, rhs: u32) -> Self {
         Self(shr_limbs(self.0, rhs))

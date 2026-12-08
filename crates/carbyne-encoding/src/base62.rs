@@ -14,6 +14,7 @@ const fn build_decode_table() -> [u8; 256] {
         t[ALPHABET[i] as usize] = i as u8;
         i += 1;
     }
+
     t
 }
 
@@ -52,11 +53,13 @@ pub fn encode_u64(mut v: u64, out: &mut ByteBuf<'_>) -> Result<usize, CapError> 
         if let Some(slot) = buf.get_mut(i) {
             *slot = ALPHABET.get(d).copied().unwrap_or(b'0');
         }
+
         v /= 62;
         if v == 0 {
             break;
         }
     }
+
     let slice = buf.get(i..).ok_or(CapError)?;
     let _ = out.put_slice(slice)?;
     Ok(slice.len())
@@ -67,17 +70,20 @@ pub fn decode_u64(src: &[u8]) -> Result<u64, Base62Error> {
     if src.is_empty() {
         return Err(Base62Error::Empty);
     }
+
     let mut acc = 0u64;
     for (idx, &b) in src.iter().enumerate() {
         let d = DECODE_TABLE.get(usize::from(b)).copied().unwrap_or(INVALID);
         if d == INVALID {
             return Err(Base62Error::InvalidChar { offset: idx });
         }
+
         acc = acc
             .checked_mul(62)
             .and_then(|v| v.checked_add(u64::from(d)))
             .ok_or(Base62Error::Overflow)?;
     }
+
     Ok(acc)
 }
 
@@ -92,11 +98,13 @@ pub fn encode_u128(mut v: u128, out: &mut ByteBuf<'_>) -> Result<usize, CapError
         if let Some(slot) = buf.get_mut(i) {
             *slot = ALPHABET.get(d).copied().unwrap_or(b'0');
         }
+
         v /= 62;
         if v == 0 {
             break;
         }
     }
+
     let slice = buf.get(i..).ok_or(CapError)?;
     let _ = out.put_slice(slice)?;
     Ok(slice.len())
@@ -107,17 +115,20 @@ pub fn decode_u128(src: &[u8]) -> Result<u128, Base62Error> {
     if src.is_empty() {
         return Err(Base62Error::Empty);
     }
+
     let mut acc = 0u128;
     for (idx, &b) in src.iter().enumerate() {
         let d = DECODE_TABLE.get(usize::from(b)).copied().unwrap_or(INVALID);
         if d == INVALID {
             return Err(Base62Error::InvalidChar { offset: idx });
         }
+
         acc = acc
             .checked_mul(62)
             .and_then(|v| v.checked_add(u128::from(d)))
             .ok_or(Base62Error::Overflow)?;
     }
+
     Ok(acc)
 }
 
@@ -127,6 +138,7 @@ pub fn encode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError
     if src.is_empty() {
         return Ok(0);
     }
+
     let saved = out.len();
     let leading_zeros = src.iter().take_while(|&&b| b == 0).count();
     let rem = src.get(leading_zeros..).unwrap_or(&[]);
@@ -148,8 +160,10 @@ pub fn encode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError
             out.truncate(saved);
             return Err(CapError);
         }
+
         left -= 64;
     }
+
     if left > 0
         && let Some(tail) = zeros.get(..left)
         && out.put_slice(tail).is_err()
@@ -171,6 +185,7 @@ pub fn encode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             j -= 1;
             if let Some(slot) = work.get_mut(j) {
                 carry += 256 * u32::from(*slot);
@@ -178,8 +193,10 @@ pub fn encode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError
                 carry /= 62;
             }
         }
+
         high = j;
     }
+
     while high < work_len && work.get(high) == Some(&0) {
         high += 1;
     }
@@ -193,9 +210,11 @@ pub fn encode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError
             *dst = ch;
         }
     }
+
     if let Some(prefix) = work.get_mut(..leading_zeros) {
         prefix.fill(b'0');
     }
+
     out.truncate(saved + final_len);
     Ok(final_len)
 }
@@ -206,6 +225,7 @@ pub fn decode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Base62Er
     if src.is_empty() {
         return Ok(0);
     }
+
     let saved = out.len();
     let leading_zeros = src.iter().take_while(|&&b| b == b'0').count();
     let rem = src.get(leading_zeros..).unwrap_or(&[]);
@@ -237,8 +257,10 @@ pub fn decode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Base62Er
             out.truncate(saved);
             return Err(Base62Error::Capacity);
         }
+
         left -= 64;
     }
+
     if left > 0
         && let Some(tail) = zeros.get(..left)
         && out.put_slice(tail).is_err()
@@ -260,6 +282,7 @@ pub fn decode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Base62Er
                 out.truncate(saved);
                 return Err(Base62Error::Capacity);
             }
+
             j -= 1;
             if let Some(slot) = work.get_mut(j) {
                 carry += 62 * u32::from(*slot);
@@ -267,8 +290,10 @@ pub fn decode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Base62Er
                 carry >>= 8;
             }
         }
+
         high = j;
     }
+
     while high < work_len && work.get(high) == Some(&0) {
         high += 1;
     }
@@ -281,9 +306,11 @@ pub fn decode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Base62Er
             *dst = b;
         }
     }
+
     if let Some(prefix) = work.get_mut(..leading_zeros) {
         prefix.fill(0);
     }
+
     out.truncate(saved + final_len);
     Ok(final_len)
 }

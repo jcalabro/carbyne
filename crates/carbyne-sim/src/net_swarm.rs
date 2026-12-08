@@ -45,6 +45,7 @@ impl Clock for SimMonoClock<'_> {
     fn now(&self) -> Instant {
         Instant::from_nanos(self.mono_ns.get())
     }
+
     fn unix_now(&self) -> UnixTimestamp {
         UnixTimestamp::from_secs(NOW_S)
     }
@@ -72,9 +73,11 @@ pub fn run_m6_net_seed(
     let Ok(allow_net) = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 2 });
     };
+
     let Ok(allow_net6) = Ipv6Net::new(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0), 64) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 2 });
     };
+
     if trie.insert(IpNet::V4(allow_net), true).is_err()
         || trie.insert(IpNet::V6(allow_net6), true).is_err()
         || !trie.contains_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
@@ -110,6 +113,7 @@ pub fn run_m6_net_seed(
     }) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 5 });
     };
+
     let Ok((https_ln, https_addr)) = (if use_ipv6 {
         sim.bind_tcp_listener_v6(1, 8443)
     } else {
@@ -117,9 +121,11 @@ pub fn run_m6_net_seed(
     }) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 6 });
     };
+
     let Ok((cli_udp, _)) = sim.bind_udp_socket(2, 0) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 7 });
     };
+
     let tcp_pool = arena
         .alloc_val(PreopenedTcpPool::<8>::new())
         .map_err(SwarmFailure::Alloc)?;
@@ -127,6 +133,7 @@ pub fn run_m6_net_seed(
         if let Ok(s) = sim.open_tcp_socket_typed(2, carbyne_net::IpVersion::V4) {
             let _ = tcp_pool.push(s);
         }
+
         if let Ok(s) = sim.open_tcp_socket_typed(2, carbyne_net::IpVersion::V6) {
             let _ = tcp_pool.push_v6(s);
         }
@@ -160,6 +167,7 @@ pub fn run_m6_net_seed(
     ) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 9 });
     };
+
     let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
     let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
     let Ok(llen) = build_cert_der(
@@ -188,14 +196,17 @@ pub fn run_m6_net_seed(
     if let Some(src) = root_bb.as_bytes().get(..rlen) {
         root_der.copy_from_slice(src);
     }
+
     let leaf_der = arena.alloc_copied(llen, 0u8).map_err(SwarmFailure::Alloc)?;
     if let Some(src) = leaf_bb.as_bytes().get(..llen) {
         leaf_der.copy_from_slice(src);
     }
+
     let leaf_k_ref = arena.alloc_val(leaf_k).map_err(SwarmFailure::Alloc)?;
     let Ok(srv_id_val) = TlsIdentity::new(&[leaf_der], leaf_k_ref) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 14 });
     };
+
     let srv_id = arena.alloc_val(srv_id_val).map_err(SwarmFailure::Alloc)?;
     let tls_srv_cfg = arena
         .alloc_val(TlsServerConfig::new(srv_id).with_alpn(&["h2", "http/1.1"]))
@@ -204,6 +215,7 @@ pub fn run_m6_net_seed(
     if trust_val.add_der(root_der).is_err() {
         return Err(SwarmFailure::SafetyViolation { seed, code: 17 });
     }
+
     let trust = arena.alloc_val(trust_val).map_err(SwarmFailure::Alloc)?;
     let tls_cli_cfg = arena
         .alloc_val(TlsClientConfig::new(trust).with_alpn(&["h2", "http/1.1"]))
@@ -213,6 +225,7 @@ pub fn run_m6_net_seed(
     let Ok(svc_name) = DnsName::parse("svc.carbyne.sim") else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 21 });
     };
+
     match https_addr.ip() {
         IpAddr::V4(node1_v4) => {
             if zone.add_a(svc_name, 300, node1_v4).is_err() {
@@ -229,11 +242,13 @@ pub fn run_m6_net_seed(
                     return Err(SwarmFailure::SafetyViolation { seed, code: 22 });
                 }
             }
+
             if zone.add_aaaa(svc_name, 300, node1_v6).is_err() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 22 });
             }
         }
     }
+
     let zone_ref = arena.alloc_val(zone).map_err(SwarmFailure::Alloc)?;
     let done_flag: &_ = arena
         .alloc_val(Cell::new(false))
@@ -253,6 +268,7 @@ pub fn run_m6_net_seed(
                 let Some(rx_buf) = pool0.acquire_one() else {
                     break;
                 };
+
                 let dl = ctx0.deadline_in(Duration::from_millis_saturating(25));
                 let (rres, rx_ret) = ctx0.recv_from_peer(&dns_udp, rx_buf, Some(dl)).await;
                 if let Ok((n, peer)) = rres {
@@ -268,8 +284,10 @@ pub fn run_m6_net_seed(
                         drop(tx_ret);
                     }
                 }
+
                 drop(rx_ret);
             }
+
             let _ = ctx0.close_raw(dns_udp.into_raw(), None).await;
         });
     }
@@ -285,6 +303,7 @@ pub fn run_m6_net_seed(
         let srv_clock = arena
             .alloc_val(SimMonoClock { mono_ns })
             .map_err(SwarmFailure::Alloc)?;
+
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
             let mut srng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0x5E20));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(4));
@@ -310,6 +329,7 @@ pub fn run_m6_net_seed(
                     )
                     .await;
             }
+
             let _ = ctx1.close_raw(https_ln.into_raw(), None).await;
         });
     }
@@ -347,12 +367,14 @@ pub fn run_m6_net_seed(
                 .with_dns(resolver_ref, &dns_io)
                 .with_tls(tls_cli_cfg);
             let origin = Origin::https("svc.carbyne.sim", 8443);
+
             let reqs = [
                 ClientRequest::post("/echo", b"pq-s0"),
                 ClientRequest::post("/echo", b"pq-s1").host("svc.carbyne.sim"),
                 ClientRequest::post("/echo", b"pq-s2"),
                 ClientRequest::post("/echo", b"pq-s3").host("svc.carbyne.sim:8443"),
             ];
+
             let mut statuses = [StatusCode::INTERNAL_SERVER_ERROR; 4];
             let mut bodies = [
                 ByteBuf::from_uninit_slice(b0),
@@ -360,6 +382,7 @@ pub fn run_m6_net_seed(
                 ByteBuf::from_uninit_slice(b2),
                 ByteBuf::from_uninit_slice(b3),
             ];
+
             mono_ns.set(ctx2.now().as_nanos());
             if pool_ref
                 .send_h2_batch(
@@ -382,6 +405,7 @@ pub fn run_m6_net_seed(
                     ok_flag.set(true);
                 }
             }
+
             pool_ref.close_all_idle(ctx2, pool2).await;
             let _ = ctx2.close_raw(cli_udp.into_raw(), None).await;
             done_flag.set(true);
@@ -392,12 +416,14 @@ pub fn run_m6_net_seed(
     if !ok_flag.get() {
         return Err(SwarmFailure::SafetyViolation { seed, code: 99 });
     }
+
     if let Some(srv) = srv_opt
         && let Some(tp) = srv.tls_pools()
         && (tp.sessions.in_use() != 0 || tp.handshakes.in_use() != 0 || tp.rx_scratch.in_use() != 0)
     {
         return Err(SwarmFailure::SafetyViolation { seed, code: 100 });
     }
+
     for node_id in 0..3u16 {
         if let Some((_, io_pool)) = sim.shard_handles(node_id, ShardId::ZERO)
             && io_pool.available() != io_pool.capacity()
@@ -405,6 +431,7 @@ pub fn run_m6_net_seed(
             return Err(SwarmFailure::SafetyViolation { seed, code: 101 });
         }
     }
+
     sim.note_committed_ops(4);
     Ok(SingleSeedRun {
         digest: sim.digest(),
@@ -474,6 +501,7 @@ pub fn run_m6_tls_backpressure_seed(
     ) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 202 });
     };
+
     let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
     let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
     let Ok(llen) = build_cert_der(
@@ -502,14 +530,17 @@ pub fn run_m6_tls_backpressure_seed(
     if let Some(src) = root_bb.as_bytes().get(..rlen) {
         root_der.copy_from_slice(src);
     }
+
     let leaf_der = arena.alloc_copied(llen, 0u8).map_err(SwarmFailure::Alloc)?;
     if let Some(src) = leaf_bb.as_bytes().get(..llen) {
         leaf_der.copy_from_slice(src);
     }
+
     let leaf_k_ref = arena.alloc_val(leaf_k).map_err(SwarmFailure::Alloc)?;
     let Ok(srv_id_val) = TlsIdentity::new(&[leaf_der], leaf_k_ref) else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 204 });
     };
+
     let srv_id: &_ = arena.alloc_val(srv_id_val).map_err(SwarmFailure::Alloc)?;
     let scfg: &_ = arena
         .alloc_val(TlsServerConfig::new(srv_id).with_kex(KeyExchangePolicy::X25519Only))
@@ -518,6 +549,7 @@ pub fn run_m6_tls_backpressure_seed(
     if trust_val.add_der(root_der).is_err() {
         return Err(SwarmFailure::SafetyViolation { seed, code: 205 });
     }
+
     let trust: &_ = arena.alloc_val(trust_val).map_err(SwarmFailure::Alloc)?;
     let ccfg: &_ = arena
         .alloc_val(TlsClientConfig::new(trust).with_kex(KeyExchangePolicy::X25519Only))
@@ -525,6 +557,7 @@ pub fn run_m6_tls_backpressure_seed(
     let Ok(sni_val) = ServerName::parse("bp.carbyne.sim") else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 206 });
     };
+
     let sni: &_ = arena.alloc_val(sni_val).map_err(SwarmFailure::Alloc)?;
 
     let srv_pools_val = arena
@@ -566,15 +599,18 @@ pub fn run_m6_tls_backpressure_seed(
                 else {
                     continue;
                 };
+
                 let raw_handle = conn.raw_handle();
                 let spawned = ctx0.spawn(async move {
                     let Some(mut sess) = srv_pools.acquire_session() else {
                         let _ = ctx0.close_raw(conn.into_raw(), None).await;
                         return;
                     };
+
                     let mut srng = Rng::from_seed(Seed::from_u64(
                         seed_u64 ^ 0x5E20 ^ u64::from(completed.get()),
                     ));
+
                     let dl = Some(ctx0.deadline_in(Duration::from_millis_saturating(600)));
                     let mut tls = match TlsStream::accept_pooled(
                         ctx0, pool0, conn, &mut sess, srv_pools, scfg, now, &mut srng, dl,
@@ -588,6 +624,7 @@ pub fn run_m6_tls_backpressure_seed(
                         }
                         Err(_) => return,
                     };
+
                     let mut buf = [0u8; 32];
                     if let Ok(n) = tls.read_some(ctx0, pool0, &mut buf, dl).await
                         && n > 0
@@ -597,14 +634,17 @@ pub fn run_m6_tls_backpressure_seed(
                             let _ = tls.write_all(ctx0, pool0, echo, dl).await;
                         }
                     }
+
                     let _ = tls.shutdown(ctx0, pool0, dl).await;
                     let (raw, _) = tls.into_inner();
                     let _ = ctx0.close_raw(raw.into_raw(), None).await;
                 });
+
                 if spawned.is_err() {
                     let _ = ctx0.close_raw(raw_handle, None).await;
                 }
             }
+
             let _ = ctx0.close_raw(ln.into_raw(), None).await;
         });
     }
@@ -618,20 +658,24 @@ pub fn run_m6_tls_backpressure_seed(
                     let Some(sock) = sock_slots.get(si).and_then(Cell::take) else {
                         return;
                     };
+
                     let dl = Some(ctx1.deadline_in(Duration::from_millis_saturating(600)));
                     if ctx1.connect(&sock, addr, dl).await.is_err() {
                         let _ = ctx1.close_raw(sock.into_raw(), None).await;
                         let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
                         continue;
                     }
+
                     let Some(mut sess) = cli_pools.acquire_session() else {
                         let _ = ctx1.close_raw(sock.into_raw(), None).await;
                         let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
                         continue;
                     };
+
                     let mut crng = Rng::from_seed(Seed::from_u64(
                         seed_u64 ^ 0xC11E ^ (u64::from(idx) << 8) ^ u64::from(attempt),
                     ));
+
                     let Ok(mut tls) = TlsStream::connect_pooled(
                         ctx1, pool1, sock, &mut sess, cli_pools, ccfg, sni, now, &mut crng, dl,
                     )
@@ -643,6 +687,7 @@ pub fn run_m6_tls_backpressure_seed(
                             .await;
                         continue;
                     };
+
                     let msg = [b'S', (idx & 0xFF) as u8, b'K', b'U'];
                     if tls.write_all(ctx1, pool1, &msg, dl).await.is_err() {
                         let (raw, _) = tls.into_inner();
@@ -650,6 +695,7 @@ pub fn run_m6_tls_backpressure_seed(
                         let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
                         continue;
                     }
+
                     let mut out = [0u8; 16];
                     if let Ok(n) = tls.read_some(ctx1, pool1, &mut out, dl).await
                         && n == msg.len()
@@ -661,11 +707,13 @@ pub fn run_m6_tls_backpressure_seed(
                         completed.set(completed.get() + 1);
                         return;
                     }
+
                     let (raw, _) = tls.into_inner();
                     let _ = ctx1.close_raw(raw.into_raw(), None).await;
                     let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
                 }
             });
+
             if spawned.is_err() {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 207 });
             }
@@ -681,12 +729,14 @@ pub fn run_m6_tls_backpressure_seed(
                 }
             }
         });
+
         let _ = sim.run_until(Instant::from_nanos(8_100_000_000), 15_000);
     }
 
     if completed.get() != 16 || shed_count.get() == 0 {
         return Err(SwarmFailure::SafetyViolation { seed, code: 208 });
     }
+
     if srv_pools.sessions.available() != srv_pools.sessions.capacity()
         || srv_pools.handshakes.available() != srv_pools.handshakes.capacity()
         || srv_pools.rx_scratch.available() != srv_pools.rx_scratch.capacity()
@@ -696,6 +746,7 @@ pub fn run_m6_tls_backpressure_seed(
     {
         return Err(SwarmFailure::SafetyViolation { seed, code: 209 });
     }
+
     for node_id in 0..2u16 {
         if let Some((_, io_pool)) = sim.shard_handles(node_id, ShardId::ZERO)
             && io_pool.available() != io_pool.capacity()

@@ -114,6 +114,7 @@ impl<'a> LayeredConfig<'a> {
                 source: ConfigSource::Default,
             },
         )?;
+
         Ok(Self { entries, len: 0 })
     }
 
@@ -149,12 +150,15 @@ impl<'a> LayeredConfig<'a> {
                     entry.value = value;
                     entry.source = source;
                 }
+
                 return Ok(());
             }
         }
+
         let Some(slot) = self.entries.get_mut(self.len) else {
             return Err(ConfigError::Capacity(CapError));
         };
+
         *slot = ConfigEntry { key, value, source };
         self.len += 1;
         Ok(())
@@ -197,12 +201,14 @@ impl<'a> LayeredConfig<'a> {
                     if saved > 0 {
                         prefix.put_u8(b'.').map_err(|_| ConfigError::KeyTooLong)?;
                     }
+
                     let _ = prefix
                         .put_slice(k.as_bytes())
                         .map_err(|_| ConfigError::KeyTooLong)?;
                     self.bind_toml_value(child, prefix, arena)?;
                     prefix.truncate(saved);
                 }
+
                 Ok(())
             }
             TomlValue::String(s) => {
@@ -259,12 +265,14 @@ impl<'a> LayeredConfig<'a> {
                     if saved > 0 {
                         prefix.put_u8(b'.').map_err(|_| ConfigError::KeyTooLong)?;
                     }
+
                     let _ = prefix
                         .put_slice(k.as_bytes())
                         .map_err(|_| ConfigError::KeyTooLong)?;
                     self.bind_yaml_value(child, prefix, arena)?;
                     prefix.truncate(saved);
                 }
+
                 Ok(())
             }
             YamlValue::Str(s) => {
@@ -309,9 +317,11 @@ impl<'a> LayeredConfig<'a> {
             let Some(rest) = raw_k.strip_prefix(pfx) else {
                 continue;
             };
+
             if rest.is_empty() {
                 continue;
             }
+
             let mut key_buf = ByteBuf::from_uninit_slice(&mut key_raw);
             let mut i = 0usize;
             while i < rest.len() {
@@ -324,10 +334,12 @@ impl<'a> LayeredConfig<'a> {
                     i += 1;
                 }
             }
+
             let key = alloc_str_copy(arena, key_buf.as_bytes())?;
             let val = alloc_str_copy(arena, raw_v)?;
             self.set(key, val, ConfigSource::Env)?;
         }
+
         Ok(())
     }
 
@@ -345,18 +357,23 @@ impl<'a> LayeredConfig<'a> {
             let Some(eq) = raw.iter().position(|&b| b == b'=') else {
                 continue;
             };
+
             let Some(raw_k) = raw.get(..eq) else {
                 continue;
             };
+
             let Some(raw_v) = raw.get(eq + 1..) else {
                 continue;
             };
+
             let Some(rest) = raw_k.strip_prefix(pfx) else {
                 continue;
             };
+
             if rest.is_empty() {
                 continue;
             }
+
             let mut key_buf = ByteBuf::from_uninit_slice(&mut key_raw);
             let mut i = 0usize;
             while i < rest.len() {
@@ -369,10 +386,12 @@ impl<'a> LayeredConfig<'a> {
                     i += 1;
                 }
             }
+
             let key = alloc_str_copy(arena, key_buf.as_bytes())?;
             let val = alloc_str_copy(arena, raw_v)?;
             self.set(key, val, ConfigSource::Env)?;
         }
+
         Ok(())
     }
 
@@ -443,6 +462,7 @@ fn alloc_i64_str<'a>(arena: &mut Arena<'a>, val: i64) -> Result<&'a str, ConfigE
     let mut pos = tmp.len();
     let neg = val < 0;
     let mut mag = val.unsigned_abs();
+
     loop {
         pos -= 1;
         #[allow(clippy::cast_possible_truncation)]
@@ -450,17 +470,20 @@ fn alloc_i64_str<'a>(arena: &mut Arena<'a>, val: i64) -> Result<&'a str, ConfigE
         if let Some(slot) = tmp.get_mut(pos) {
             *slot = ch;
         }
+
         mag /= 10;
         if mag == 0 {
             break;
         }
     }
+
     if neg && pos > 0 {
         pos -= 1;
         if let Some(slot) = tmp.get_mut(pos) {
             *slot = b'-';
         }
     }
+
     alloc_str_copy(arena, tmp.get(pos..).unwrap_or(b"0"))
 }
 

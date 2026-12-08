@@ -35,6 +35,7 @@ impl BenchOut {
         if n == 0 || ops == 0 {
             return;
         }
+
         let min = (samples_ns[0] * 1000) / ops;
         let p50 = (samples_ns[n / 2] * 1000) / ops;
         let p99 = (samples_ns[(n * 99) / 100] * 1000) / ops;
@@ -71,6 +72,7 @@ fn push_padded(buf: &mut ByteBuf<'_>, val: u64, width: usize) {
     for _ in digits.len()..width {
         let _ = buf.put_u8(b' ');
     }
+
     let _ = buf.put_slice(digits);
 }
 
@@ -82,11 +84,13 @@ fn is_full_mode(args: ProcessArgs) -> bool {
     if args.env(b"CARBYNE_BENCH") == Some(b"full") {
         return true;
     }
+
     for arg in args.args() {
         if arg == b"--full" || arg == b"--bench" {
             return true;
         }
     }
+
     false
 }
 
@@ -103,9 +107,11 @@ fn bench_net(clock: OsClock, trials: usize, iters: u64, out: &mut BenchOut) {
                 acc = acc.wrapping_add(ip.to_bits());
             }
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"net::ipv4_parse           ",
         &mut samples[..trials],
@@ -123,9 +129,11 @@ fn bench_net(clock: OsClock, trials: usize, iters: u64, out: &mut BenchOut) {
                 acc = acc.wrapping_add(n);
             }
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"net::ipv4_fmt             ",
         &mut samples[..trials],
@@ -144,9 +152,11 @@ fn bench_net(clock: OsClock, trials: usize, iters: u64, out: &mut BenchOut) {
                 }
             }
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"net::ipv6_parse_fmt       ",
         &mut samples[..trials],
@@ -165,9 +175,11 @@ fn bench_net(clock: OsClock, trials: usize, iters: u64, out: &mut BenchOut) {
                 }
             }
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"net::sockaddr_v6_rt       ",
         &mut samples[..trials],
@@ -186,14 +198,17 @@ fn bench_path(clock: OsClock, trials: usize, iters: u64, out: &mut BenchOut) -> 
         let t0 = clock.now().as_nanos();
         let mut acc = 0usize;
         let mut pb = PathBuf::from_uninit_slice(&mut path_raw).map_err(|_| 2)?;
+
         for _ in 0..iters {
             if pb.normalize_beneath(black_box(src_path)).is_ok() {
                 acc = acc.wrapping_add(pb.as_cstr().to_bytes().len());
             }
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"path::normalize_beneath   ",
         &mut samples[..trials],
@@ -213,15 +228,18 @@ fn bench_path(clock: OsClock, trials: usize, iters: u64, out: &mut BenchOut) -> 
             let par_len = p.parent().map_or(0, PathSlice::len);
             acc = acc.wrapping_add(fn_len.wrapping_add(par_len));
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"path::file_name_parent    ",
         &mut samples[..trials],
         iters,
         b"ps/op",
     );
+
     Ok(())
 }
 
@@ -259,15 +277,18 @@ fn bench_trace_emit_only(
                 ],
             );
         }
+
         let _ = black_box(tracer.len_bytes());
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"trace::emit_only          ",
         &mut samples[..trials],
         iters,
         b"ps/op",
     );
+
     Ok(())
 }
 
@@ -307,6 +328,7 @@ fn bench_trace_full_rt(
                     Field::addr("peer", addr),
                 ],
             );
+
             if let Ok(Some(frame)) = tracer.pop_record_bytes(&mut scratch)
                 && let Ok(rec) = decode_record(frame)
             {
@@ -316,15 +338,18 @@ fn bench_trace_full_rt(
                 }
             }
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"trace::emit_dec_fmt       ",
         &mut samples[..trials],
         iters,
         b"ps/op",
     );
+
     Ok(())
 }
 
@@ -367,20 +392,24 @@ fn bench_trace_drain(
                     ],
                 );
             }
+
             let mut out_buf = ByteBuf::from_uninit_slice(&mut drain_raw);
             if let Ok(cnt) = tracer.drain_formatted(&mut out_buf, &mut scratch) {
                 acc = acc.wrapping_add(cnt.wrapping_add(out_buf.len()));
             }
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"trace::drain_formatted_ev ",
         &mut samples[..trials],
         batch_iters * 8,
         b"ps/op",
     );
+
     Ok(())
 }
 
@@ -400,6 +429,7 @@ fn main(args: ProcessArgs) -> i32 {
                 warm = warm.wrapping_add(black_box(i));
             }
         }
+
         let _ = black_box(warm);
     }
 
@@ -407,12 +437,15 @@ fn main(args: ProcessArgs) -> i32 {
     if let Err(c) = bench_path(clock, trials, iters, &mut out) {
         return c;
     }
+
     if let Err(c) = bench_trace_emit_only(clock, trials, iters, &mut out) {
         return c;
     }
+
     if let Err(c) = bench_trace_full_rt(clock, trials, iters, &mut out) {
         return c;
     }
+
     if let Err(c) = bench_trace_drain(clock, trials, iters, &mut out) {
         return c;
     }

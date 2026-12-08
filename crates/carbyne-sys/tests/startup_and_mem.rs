@@ -50,6 +50,7 @@ fn verify_live_args(proc_args: ProcessArgs) -> Result<(), i32> {
         if fwd_count == 0 {
             check(item == first_arg, 15)?;
         }
+
         fwd_count += 1;
     }
 
@@ -171,6 +172,7 @@ fn verify_synthetic_soundness_and_env_prefixes() -> Result<(), i32> {
             .is_none(),
         42,
     )?;
+
     check(
         bad_frame
             .build(
@@ -182,6 +184,7 @@ fn verify_synthetic_soundness_and_env_prefixes() -> Result<(), i32> {
             .is_none(),
         42,
     )?;
+
     check(
         bad_frame
             .build(0, &[], &[], &[SyntheticAux::Int(AuxKey::NULL, 0)])
@@ -206,10 +209,12 @@ fn verify_synthetic_soundness_and_env_prefixes() -> Result<(), i32> {
     check(pargs.aux_ptr(AuxKey::RANDOM) == Some(rnd16.as_ptr()), 42)?;
     Ok(())
 }
+
 // Deterministic property test: generates 64 distinct synthetic ELF startup frames
 // from a xorshift64 PRNG and verifies forward/reverse iteration, lookups, and auxv.
 #[cfg(miri)]
 const PROP_SEEDS: usize = 16;
+
 #[cfg(not(miri))]
 const PROP_SEEDS: usize = 64;
 
@@ -244,6 +249,7 @@ fn verify_property_frames() -> Result<(), i32> {
             for dst_byte in s_buf.iter_mut().take(len) {
                 *dst_byte = u8::try_from((next_u64(&mut rng) % 254) + 1).unwrap_or(b'x');
             }
+
             s_buf[len] = 0;
         }
 
@@ -256,6 +262,7 @@ fn verify_property_frames() -> Result<(), i32> {
             for dst_byte in s_buf.iter_mut().skip(3).take(vlen) {
                 *dst_byte = u8::try_from((next_u64(&mut rng) % 254) + 1).unwrap_or(b'y');
             }
+
             s_buf[3 + vlen] = 0;
         }
 
@@ -299,6 +306,7 @@ fn verify_property_frames() -> Result<(), i32> {
             back_idx -= 1;
             check(parsed.arg(back_idx) == Some(item), 66)?;
         }
+
         check(back_idx == 0, 67)?;
 
         for e in 0..env_count {
@@ -376,6 +384,7 @@ fn verify_mem_routines() -> Result<(), i32> {
         cmp_pos > 0 && cmp_neg < 0 && cmp_eq == 0 && cmp_zero == 0,
         86,
     )?;
+
     check(carbyne_sys::mem::compare(b"abc", b"") > 0, 86)?;
     check(carbyne_sys::mem::compare(b"", b"abc") < 0, 86)?;
     check(carbyne_sys::mem::compare(b"abc", b"abcdef") < 0, 86)?;
@@ -421,10 +430,12 @@ fn verify_mem_routines() -> Result<(), i32> {
             for (i, byte) in a.iter_mut().enumerate() {
                 *byte = u8::try_from((i * 13 + len + off) & 0xff).unwrap_or(0);
             }
+
             carbyne_sys::mem::fill(&mut b, 0xee);
             let copied_n =
                 carbyne_sys::mem::copy_nonoverlapping(&mut b[off..off + len], &a[off..off + len]);
             check(copied_n == len, 88)?;
+
             check(
                 carbyne_sys::mem::compare(&a[off..off + len], &b[off..off + len]) == 0,
                 89,
@@ -436,11 +447,13 @@ fn verify_mem_routines() -> Result<(), i32> {
                     let orig = b[off + pos];
                     b[off + pos] = orig.wrapping_add(1);
                     let expected = i32::from(a[off + pos]) - i32::from(b[off + pos]);
+
                     check(
                         carbyne_sys::mem::compare(&a[off..off + len], &b[off..off + len])
                             == expected,
                         90,
                     )?;
+
                     b[off + pos] = orig;
                 }
             }
@@ -515,6 +528,7 @@ fn verify_provenance_memmove() -> Result<(), i32> {
                 carbyne_sys::mem::copy_elements_within(&mut work, 0, shift, count),
                 95,
             )?;
+
             for i in 0..count {
                 let item = work[shift + i];
                 check(
@@ -530,6 +544,7 @@ fn verify_provenance_memmove() -> Result<(), i32> {
                 carbyne_sys::mem::copy_elements_within(&mut work, shift, 0, count),
                 97,
             )?;
+
             for i in 0..count {
                 let item = work[i];
                 check(
@@ -573,6 +588,7 @@ fn verify_simd_boundaries() -> Result<(), i32> {
                     _ => b'A',
                 };
             }
+
             cbuf.0[off + len] = 0;
             let cstr = CStr::from_bytes_until_nul(&cbuf.0[off..]).map_err(|_| 99)?;
             check(carbyne_sys::mem::c_str_len(cstr) == len, 100)?;
@@ -596,6 +612,7 @@ fn verify_simd_boundaries() -> Result<(), i32> {
                     == if pos == 0 { 0 } else { -1 },
                 101,
             )?;
+
             check(carbyne_sys::mem::compare(&s1[..len], &s2[..len]) == -1, 102)?;
             check(carbyne_sys::mem::compare(&s2[..len], &s1[..len]) == 1, 103)?;
             s2[pos] = 0x7e;
@@ -610,18 +627,21 @@ fn verify_simd_boundaries() -> Result<(), i32> {
     let mut big_src = [0u8; 2112];
     let mut big_dst = [0u8; 2112];
     let fill_5a = [0x5au8; 2112];
+
     for (i, b) in big_src.iter_mut().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         {
             *b = ((i.wrapping_mul(37).wrapping_add(1)) as u8) | 1;
         }
     }
+
     #[cfg(miri)]
     let big_sizes: &[usize] = &[0, 1, 15, 16, 32, 33, 64, 65, 128, 2048, 2049, 2100];
     #[cfg(not(miri))]
     let big_sizes: &[usize] = &[
         0, 1, 15, 16, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 513, 2048, 2049, 2100,
     ];
+
     for &n in big_sizes {
         carbyne_sys::mem::fill(&mut big_dst[..n], 0x5a);
         check(big_dst[..n] == fill_5a[..n], 105)?;
@@ -629,19 +649,23 @@ fn verify_simd_boundaries() -> Result<(), i32> {
             carbyne_sys::mem::copy_nonoverlapping(&mut big_dst[..n], &big_src[..n]) == n,
             106,
         )?;
+
         check(
             carbyne_sys::mem::compare(&big_dst[..n], &big_src[..n]) == 0,
             107,
         )?;
+
         check(carbyne_sys::mem::find_byte(&big_dst[..n], 0).is_none(), 108)?;
         if n > 0 {
             let hit = n / 2;
             big_dst[hit] = 0;
             let (cs, suffix) = carbyne_sys::mem::split_cstr_prefix(&big_dst[..n]).ok_or(109)?;
+
             check(
                 cs.to_bytes().len() == hit && suffix.len() == n - hit - 1,
                 110,
             )?;
+
             big_dst[hit] = big_src[hit];
         }
     }
@@ -657,6 +681,7 @@ fn verify_zeroize() -> Result<(), i32> {
             if start + len > raw.len() {
                 continue;
             }
+
             raw.fill(0xA5);
             carbyne_sys::mem::zeroize_bytes(&mut raw[start..start + len]);
             check(raw[..start].iter().all(|&b| b == 0xA5), 111)?;

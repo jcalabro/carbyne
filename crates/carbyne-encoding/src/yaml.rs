@@ -134,6 +134,7 @@ pub fn resolve_core_scalar(raw: &str) -> YamlValue<'_> {
     {
         return YamlValue::Int(i);
     }
+
     if let Some(oct) = raw.strip_prefix("0o")
         && !oct.is_empty()
         && let Ok(v) = u64::from_str_radix(oct, 8)
@@ -163,16 +164,20 @@ fn parse_yaml_dec_int(bytes: &[u8]) -> Option<i64> {
         Some(b'-') => (true, bytes.get(1..)?),
         _ => (false, bytes),
     };
+
     if body.is_empty() {
         return None;
     }
+
     let mut mag = 0u64;
     for &b in body {
         if !b.is_ascii_digit() {
             return None;
         }
+
         mag = mag.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
+
     if neg {
         if mag == (i64::MAX as u64) + 1 {
             Some(i64::MIN)
@@ -189,15 +194,18 @@ fn is_yaml_float_syntax(bytes: &[u8]) -> bool {
         Some(b'+' | b'-') => bytes.get(1..).unwrap_or(&[]),
         _ => bytes,
     };
+
     if body.is_empty() {
         return false;
     }
+
     let mut i = 0usize;
     let mut has_digits_before = false;
     while body.get(i).is_some_and(u8::is_ascii_digit) {
         has_digits_before = true;
         i += 1;
     }
+
     let mut has_dot = false;
     let mut has_digits_after = false;
     if body.get(i) == Some(&b'.') {
@@ -208,9 +216,11 @@ fn is_yaml_float_syntax(bytes: &[u8]) -> bool {
             i += 1;
         }
     }
+
     if !has_digits_before && !has_digits_after {
         return false;
     }
+
     let mut has_exp = false;
     if matches!(body.get(i), Some(b'e' | b'E')) {
         has_exp = true;
@@ -218,14 +228,17 @@ fn is_yaml_float_syntax(bytes: &[u8]) -> bool {
         if matches!(body.get(i), Some(b'+' | b'-')) {
             i += 1;
         }
+
         let exp_start = i;
         while body.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
+
         if i == exp_start {
             return false;
         }
     }
+
     (has_dot || has_exp) && i == body.len()
 }
 
@@ -328,6 +341,7 @@ impl<'a> YamlValue<'a> {
                 return Some(v);
             }
         }
+
         None
     }
 }
@@ -357,11 +371,13 @@ pub struct YamlReader<'a> {
 #[derive(Debug, Clone, Copy)]
 enum WalkFrame<'a> {
     Single(YamlValue<'a>),
+
     Map {
         entries: &'a [(&'a str, YamlValue<'a>)],
         idx: usize,
         emit_val: bool,
     },
+
     Seq {
         items: &'a [YamlValue<'a>],
         idx: usize,
@@ -393,6 +409,7 @@ impl<'a> YamlReader<'a> {
                         idx: 0,
                         emit_val: false,
                     });
+
                     Some(YamlEvent::MapStart)
                 }
                 YamlValue::Seq(items) => {
@@ -409,12 +426,14 @@ impl<'a> YamlReader<'a> {
                 let Some(&(k, v)) = entries.get(idx) else {
                     return Some(YamlEvent::MapEnd);
                 };
+
                 if emit_val {
                     let _ = self.stack.try_push(WalkFrame::Map {
                         entries,
                         idx: idx + 1,
                         emit_val: false,
                     });
+
                     match v {
                         YamlValue::Map(sub) => {
                             let _ = self.stack.try_push(WalkFrame::Map {
@@ -422,6 +441,7 @@ impl<'a> YamlReader<'a> {
                                 idx: 0,
                                 emit_val: false,
                             });
+
                             Some(YamlEvent::MapStart)
                         }
                         YamlValue::Seq(sub) => {
@@ -436,6 +456,7 @@ impl<'a> YamlReader<'a> {
                         idx,
                         emit_val: true,
                     });
+
                     Some(YamlEvent::Key(k))
                 }
             }
@@ -443,10 +464,12 @@ impl<'a> YamlReader<'a> {
                 let Some(&v) = items.get(idx) else {
                     return Some(YamlEvent::SeqEnd);
                 };
+
                 let _ = self.stack.try_push(WalkFrame::Seq {
                     items,
                     idx: idx + 1,
                 });
+
                 match v {
                     YamlValue::Map(sub) => {
                         let _ = self.stack.try_push(WalkFrame::Map {
@@ -454,6 +477,7 @@ impl<'a> YamlReader<'a> {
                             idx: 0,
                             emit_val: false,
                         });
+
                         Some(YamlEvent::MapStart)
                     }
                     YamlValue::Seq(sub) => {
@@ -508,6 +532,7 @@ impl<'a, 's> Parser<'a, 's> {
                 err_pos,
             ));
         }
+
         Ok(())
     }
 
@@ -563,37 +588,46 @@ impl<'a, 's> Parser<'a, 's> {
             while self.input.get(i) == Some(&b' ') {
                 i += 1;
             }
+
             if self.input.get(i) == Some(&b'\t') {
                 // Tab only allowed if the rest of the line is empty/comment.
                 let mut j = i;
                 while matches!(self.input.get(j), Some(b' ' | b'\t')) {
                     j += 1;
                 }
+
                 if self.is_line_end(j) || self.input.get(j) == Some(&b'#') {
                     self.pos = j;
                     self.skip_comment_to_eol();
                     if !self.consume_newline() {
                         return Ok(());
                     }
+
                     continue;
                 }
+
                 return Err(YamlError::at(YamlErrorKind::TabIndentation, i));
             }
+
             if self.input.get(i) == Some(&b'#') {
                 self.pos = i;
                 self.skip_comment_to_eol();
                 if !self.consume_newline() {
                     return Ok(());
                 }
+
                 continue;
             }
+
             if self.is_line_end(i) {
                 self.pos = i;
                 if !self.consume_newline() {
                     return Ok(());
                 }
+
                 continue;
             }
+
             self.pos = line_start;
             return Ok(());
         }
@@ -605,9 +639,11 @@ impl<'a, 's> Parser<'a, 's> {
         while self.input.get(i) == Some(&b' ') {
             i += 1;
         }
+
         if self.input.get(i) == Some(&b'\t') {
             return Err(YamlError::at(YamlErrorKind::TabIndentation, i));
         }
+
         Ok(i - self.pos)
     }
 
@@ -634,6 +670,7 @@ impl<'a, 's> Parser<'a, 's> {
                 return Ok(());
             }
         }
+
         if self
             .anchors
             .try_push(AnchorEntry {
@@ -645,6 +682,7 @@ impl<'a, 's> Parser<'a, 's> {
         {
             return Err(YamlError::at(YamlErrorKind::MaxAnchorsExceeded, err_pos));
         }
+
         Ok(())
     }
 
@@ -657,6 +695,7 @@ impl<'a, 's> Parser<'a, 's> {
                 return Ok(val);
             }
         }
+
         Err(YamlError::at(YamlErrorKind::UnknownAlias, err_pos))
     }
 
@@ -669,11 +708,14 @@ impl<'a, 's> Parser<'a, 's> {
             ) {
                 break;
             }
+
             self.pos += 1;
         }
+
         if self.pos == start {
             return Err(YamlError::at(YamlErrorKind::UnexpectedToken, start));
         }
+
         core::str::from_utf8(self.input.get(start..self.pos).unwrap_or(&[]))
             .map_err(|_| YamlError::at(YamlErrorKind::InvalidUtf8, start))
     }
@@ -687,11 +729,13 @@ impl<'a, 's> Parser<'a, 's> {
         if self.pos >= self.input.len() {
             return Ok(YamlValue::Null);
         }
+
         // Optional `---` document start marker
         if self.is_doc_marker_at(self.pos, *b"---") {
             self.pos += 3;
             self.skip_hws();
             self.skip_comment_to_eol();
+
             if self.consume_newline() {
                 self.skip_blank_and_comment_lines()?;
             } else if self.pos < self.input.len() {
@@ -699,12 +743,15 @@ impl<'a, 's> Parser<'a, 's> {
                 return self.parse_inline_value(arena, sc, 0, 0);
             }
         }
+
         if self.pos >= self.input.len() || self.is_doc_marker_at(self.pos, *b"...") {
             return Ok(YamlValue::Null);
         }
+
         let indent = self.measure_indent()?;
         let val = self.parse_block_node(arena, sc, indent, 0)?;
         self.skip_blank_and_comment_lines()?;
+
         if self.is_doc_marker_at(self.pos, *b"...") {
             self.pos += 3;
             self.skip_hws();
@@ -712,6 +759,7 @@ impl<'a, 's> Parser<'a, 's> {
             let _ = self.consume_newline();
             self.skip_blank_and_comment_lines()?;
         }
+
         Ok(val)
     }
 
@@ -726,13 +774,16 @@ impl<'a, 's> Parser<'a, 's> {
         if depth > self.limits.max_depth {
             return Err(YamlError::at(YamlErrorKind::MaxDepthExceeded, self.pos));
         }
+
         let content_pos = self.pos + indent;
         if self.is_seq_entry_at(content_pos) {
             return self.parse_block_seq(arena, sc, indent, depth);
         }
+
         if self.line_has_mapping_colon(content_pos) {
             return self.parse_block_map(arena, sc, indent, depth);
         }
+
         self.pos = content_pos;
         let val = self.parse_inline_value(arena, sc, indent, depth)?;
         self.skip_hws();
@@ -756,9 +807,11 @@ impl<'a, 's> Parser<'a, 's> {
         let Some(&first) = self.input.get(start) else {
             return false;
         };
+
         if matches!(first, b'[' | b'{' | b'*' | b'|' | b'>') {
             return false;
         }
+
         if first == b'"' || first == b'\'' {
             let q = first;
             let mut i = start + 1;
@@ -767,36 +820,45 @@ impl<'a, 's> Parser<'a, 's> {
                     i += 2;
                     continue;
                 }
+
                 if q == b'\'' && b == b'\'' && self.input.get(i + 1) == Some(&b'\'') {
                     i += 2;
                     continue;
                 }
+
                 if b == q {
                     let mut j = i + 1;
                     while matches!(self.input.get(j), Some(b' ' | b'\t')) {
                         j += 1;
                     }
+
                     return self.input.get(j) == Some(&b':')
                         && matches!(
                             self.input.get(j + 1),
                             None | Some(b' ' | b'\t' | b'\n' | b'\r')
                         );
                 }
+
                 if b == b'\n' || b == b'\r' {
                     return false;
                 }
+
                 i += 1;
             }
+
             return false;
         }
+
         let mut i = start;
         while let Some(&b) = self.input.get(i) {
             if b == b'\n' || b == b'\r' {
                 return false;
             }
+
             if b == b'#' && i > start && matches!(self.input.get(i - 1), Some(b' ' | b'\t')) {
                 return false;
             }
+
             if b == b':'
                 && matches!(
                     self.input.get(i + 1),
@@ -805,8 +867,10 @@ impl<'a, 's> Parser<'a, 's> {
             {
                 return true;
             }
+
             i += 1;
         }
+
         false
     }
 
@@ -828,23 +892,28 @@ impl<'a, 's> Parser<'a, 's> {
             if self.pos >= self.input.len() || self.is_doc_marker_at(self.pos, *b"...") {
                 break;
             }
+
             let ind = self.measure_indent()?;
             if ind < seq_indent {
                 break;
             }
+
             if ind > seq_indent {
                 return Err(YamlError::at(YamlErrorKind::InvalidIndentation, self.pos));
             }
+
             let dash_pos = self.pos + ind;
             if !self.is_seq_entry_at(dash_pos) {
                 break;
             }
+
             self.pos = dash_pos + 1; // consume '-'
             let mut spaces = 0usize;
             while self.peek() == Some(b' ') {
                 self.pos += 1;
                 spaces += 1;
             }
+
             self.skip_comment_to_eol();
             let item = if self.is_line_end(self.pos) {
                 let _ = self.consume_newline();
@@ -912,19 +981,24 @@ impl<'a, 's> Parser<'a, 's> {
                 if self.pos >= self.input.len() || self.is_doc_marker_at(self.pos, *b"...") {
                     break;
                 }
+
                 let ind = self.measure_indent()?;
                 if ind < map_indent {
                     break;
                 }
+
                 if ind > map_indent {
                     return Err(YamlError::at(YamlErrorKind::InvalidIndentation, self.pos));
                 }
+
                 let content = self.pos + ind;
                 if self.is_seq_entry_at(content) || !self.line_has_mapping_colon(content) {
                     break;
                 }
+
                 self.pos = content;
             }
+
             first_line = false;
 
             let key_pos = self.pos;
@@ -932,10 +1006,12 @@ impl<'a, 's> Parser<'a, 's> {
             if pairs.as_slice().iter().any(|&(k, _)| k == key) {
                 return Err(YamlError::at(YamlErrorKind::DuplicateKey, key_pos));
             }
+
             self.skip_hws();
             if self.peek() != Some(b':') {
                 return Err(YamlError::at(YamlErrorKind::UnexpectedToken, self.pos));
             }
+
             self.pos += 1; // ':'
             self.skip_hws();
 
@@ -982,6 +1058,7 @@ impl<'a, 's> Parser<'a, 's> {
                 let weight = self.expanded_nodes.saturating_sub(nodes_before).max(1);
                 self.register_anchor(aname, val, weight, apos)?;
             }
+
             if pairs.try_push((key, val)).is_err() {
                 return Err(YamlError::at(YamlErrorKind::Capacity, key_pos));
             }
@@ -1002,6 +1079,7 @@ impl<'a, 's> Parser<'a, 's> {
                     if b == b'\n' || b == b'\r' {
                         break;
                     }
+
                     if b == b':'
                         && matches!(
                             self.input.get(self.pos + 1),
@@ -1010,12 +1088,15 @@ impl<'a, 's> Parser<'a, 's> {
                     {
                         break;
                     }
+
                     self.pos += 1;
                 }
+
                 let mut end = self.pos;
                 while end > start && matches!(self.input.get(end - 1), Some(b' ' | b'\t')) {
                     end -= 1;
                 }
+
                 core::str::from_utf8(self.input.get(start..end).unwrap_or(&[]))
                     .map_err(|_| YamlError::at(YamlErrorKind::InvalidUtf8, start))
             }
@@ -1032,6 +1113,7 @@ impl<'a, 's> Parser<'a, 's> {
         if depth > self.limits.max_depth {
             return Err(YamlError::at(YamlErrorKind::MaxDepthExceeded, self.pos));
         }
+
         self.skip_hws();
 
         // Optional leading anchor `&name value`
@@ -1079,6 +1161,7 @@ impl<'a, 's> Parser<'a, 's> {
             let weight = self.expanded_nodes.saturating_sub(nodes_before).max(1);
             self.register_anchor(name, val, weight, apos)?;
         }
+
         Ok(val)
     }
 
@@ -1101,10 +1184,12 @@ impl<'a, 's> Parser<'a, 's> {
                 self.pos += 1;
                 break;
             }
+
             let v = self.parse_flow_value(arena, &mut local_sc, depth)?;
             if items.try_push(v).is_err() {
                 return Err(YamlError::at(YamlErrorKind::Capacity, self.pos));
             }
+
             self.skip_flow_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -1116,6 +1201,7 @@ impl<'a, 's> Parser<'a, 's> {
                 Some(_) => return Err(YamlError::at(YamlErrorKind::UnexpectedToken, self.pos)),
             }
         }
+
         let mut dst = FixedVec::<YamlValue<'a>>::new_in(arena, items.len())?;
         let _ = dst.try_extend_copied(items.as_slice());
         Ok(YamlValue::Seq(dst.into_slice()))
@@ -1140,15 +1226,18 @@ impl<'a, 's> Parser<'a, 's> {
                 self.pos += 1;
                 break;
             }
+
             let key_pos = self.pos;
             let key = match self.peek() {
                 Some(b'"') => self.parse_double_quoted(arena)?,
                 Some(b'\'') => self.parse_single_quoted(arena)?,
                 _ => self.parse_plain_scalar(true)?,
             };
+
             if pairs.as_slice().iter().any(|&(k, _)| k == key) {
                 return Err(YamlError::at(YamlErrorKind::DuplicateKey, key_pos));
             }
+
             self.skip_flow_ws();
             let val = if self.peek() == Some(b':') {
                 self.pos += 1;
@@ -1163,9 +1252,11 @@ impl<'a, 's> Parser<'a, 's> {
                 self.charge_nodes(1, self.pos)?;
                 YamlValue::Null
             };
+
             if pairs.try_push((key, val)).is_err() {
                 return Err(YamlError::at(YamlErrorKind::Capacity, key_pos));
             }
+
             self.skip_flow_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -1177,6 +1268,7 @@ impl<'a, 's> Parser<'a, 's> {
                 Some(_) => return Err(YamlError::at(YamlErrorKind::UnexpectedToken, self.pos)),
             }
         }
+
         let mut dst = FixedVec::<(&'a str, YamlValue<'a>)>::new_in(arena, pairs.len())?;
         let _ = dst.try_extend_copied(pairs.as_slice());
         Ok(YamlValue::Map(dst.into_slice()))
@@ -1191,6 +1283,7 @@ impl<'a, 's> Parser<'a, 's> {
         if depth > self.limits.max_depth {
             return Err(YamlError::at(YamlErrorKind::MaxDepthExceeded, self.pos));
         }
+
         self.skip_flow_ws();
         let anchor = if self.peek() == Some(b'&') {
             let apos = self.pos;
@@ -1201,6 +1294,7 @@ impl<'a, 's> Parser<'a, 's> {
         } else {
             None
         };
+
         let nodes_before = self.expanded_nodes;
         let val = match self.peek() {
             Some(b'*') => {
@@ -1225,10 +1319,12 @@ impl<'a, 's> Parser<'a, 's> {
                 resolve_core_scalar(raw)
             }
         };
+
         if let Some((name, apos)) = anchor {
             let weight = self.expanded_nodes.saturating_sub(nodes_before).max(1);
             self.register_anchor(name, val, weight, apos)?;
         }
+
         Ok(val)
     }
 
@@ -1248,15 +1344,18 @@ impl<'a, 's> Parser<'a, 's> {
             if b == b'\n' || b == b'\r' {
                 break;
             }
+
             if b == b'#'
                 && self.pos > start
                 && matches!(self.input.get(self.pos - 1), Some(b' ' | b'\t'))
             {
                 break;
             }
+
             if in_flow && matches!(b, b',' | b']' | b'}' | b'[' | b'{') {
                 break;
             }
+
             if in_flow
                 && b == b':'
                 && matches!(
@@ -1266,12 +1365,15 @@ impl<'a, 's> Parser<'a, 's> {
             {
                 break;
             }
+
             self.pos += 1;
         }
+
         let mut end = self.pos;
         while end > start && matches!(self.input.get(end - 1), Some(b' ' | b'\t')) {
             end -= 1;
         }
+
         core::str::from_utf8(self.input.get(start..end).unwrap_or(&[]))
             .map_err(|_| YamlError::at(YamlErrorKind::InvalidUtf8, start))
     }
@@ -1283,6 +1385,7 @@ impl<'a, 's> Parser<'a, 's> {
         let mut has_doubled = false;
         let mut len = 0usize;
         let mut scan = self.pos;
+
         while let Some(&b) = self.input.get(scan) {
             if b == b'\'' {
                 if self.input.get(scan + 1) == Some(&b'\'') {
@@ -1291,12 +1394,14 @@ impl<'a, 's> Parser<'a, 's> {
                     scan += 2;
                     continue;
                 }
+
                 let raw = self.input.get(start..scan).unwrap_or(&[]);
                 self.pos = scan + 1;
                 if !has_doubled {
                     return core::str::from_utf8(raw)
                         .map_err(|_| YamlError::at(YamlErrorKind::InvalidUtf8, start));
                 }
+
                 let mut buf = ByteBuf::new_in(arena, len)?;
                 let mut i = 0usize;
                 while let Some(&c) = raw.get(i) {
@@ -1307,12 +1412,15 @@ impl<'a, 's> Parser<'a, 's> {
                         i += 1;
                     }
                 }
+
                 return validate_utf8(buf.into_slice())
                     .map_err(|_| YamlError::at(YamlErrorKind::InvalidUtf8, start));
             }
+
             len += 1;
             scan += 1;
         }
+
         Err(YamlError::at(YamlErrorKind::UnclosedQuote, open))
     }
 
@@ -1332,11 +1440,13 @@ impl<'a, 's> Parser<'a, 's> {
                     return core::str::from_utf8(raw)
                         .map_err(|_| YamlError::at(YamlErrorKind::InvalidUtf8, start));
                 }
+
                 let mut buf = ByteBuf::new_in(arena, out_len)?;
                 unescape_yaml_double(raw, start, &mut buf)?;
                 return validate_utf8(buf.into_slice())
                     .map_err(|_| YamlError::at(YamlErrorKind::InvalidUtf8, start));
             }
+
             if b == b'\\' {
                 has_esc = true;
                 let (add, step) = scan_yaml_escape(self.input, scan)?;
@@ -1344,9 +1454,11 @@ impl<'a, 's> Parser<'a, 's> {
                 scan += step;
                 continue;
             }
+
             out_len += 1;
             scan += 1;
         }
+
         Err(YamlError::at(YamlErrorKind::UnclosedQuote, open))
     }
 
@@ -1380,6 +1492,7 @@ impl<'a, 's> Parser<'a, 's> {
                 _ => break,
             }
         }
+
         self.skip_hws();
         self.skip_comment_to_eol();
         if !self.consume_newline() {
@@ -1398,6 +1511,7 @@ impl<'a, 's> Parser<'a, 's> {
                 while self.input.get(probe + sp) == Some(&b' ') {
                     sp += 1;
                 }
+
                 if self.is_line_end(probe + sp) {
                     probe += sp;
                     if self.input.get(probe) == Some(&b'\r')
@@ -1407,11 +1521,14 @@ impl<'a, 's> Parser<'a, 's> {
                     } else if probe < self.input.len() {
                         probe += 1;
                     }
+
                     continue;
                 }
+
                 found = Some(sp);
                 break;
             }
+
             match found {
                 Some(ind) if ind > parent_indent || parent_indent == 0 => ind,
                 _ => return Ok(""),
@@ -1426,13 +1543,16 @@ impl<'a, 's> Parser<'a, 's> {
             while self.input.get(scan + sp) == Some(&b' ') {
                 sp += 1;
             }
+
             if !self.is_line_end(scan + sp) && sp < block_indent {
                 break;
             }
+
             let line_start = scan;
             while !self.is_line_end(scan) {
                 scan += 1;
             }
+
             max_bytes += (scan - line_start) + 1;
             if self.input.get(scan) == Some(&b'\r') && self.input.get(scan + 1) == Some(&b'\n') {
                 scan += 2;
@@ -1453,10 +1573,12 @@ impl<'a, 's> Parser<'a, 's> {
             while cur + sp < block_end && self.input.get(cur + sp) == Some(&b' ') {
                 sp += 1;
             }
+
             let mut eol = cur + sp;
             while eol < block_end && !self.is_line_end(eol) {
                 eol += 1;
             }
+
             let next_cur = if eol < block_end
                 && self.input.get(eol) == Some(&b'\r')
                 && self.input.get(eol + 1) == Some(&b'\n')
@@ -1475,6 +1597,7 @@ impl<'a, 's> Parser<'a, 's> {
                 } else if chomp == 1 {
                     buf.put_u8(b'\n')?;
                 }
+
                 cur = next_cur;
                 continue;
             }
@@ -1497,6 +1620,7 @@ impl<'a, 's> Parser<'a, 's> {
                     buf.put_u8(b' ')?;
                 }
             }
+
             let _ = buf.put_slice(line_bytes)?;
             has_content = true;
             trailing_empty = 0;
@@ -1534,8 +1658,10 @@ fn parse_yaml_hex(bytes: &[u8], start: usize, n: usize, err_pos: usize) -> Resul
             b'A'..=b'F' => u32::from(b - b'A') + 10,
             _ => return Err(YamlError::at(YamlErrorKind::InvalidEscape, err_pos)),
         };
+
         val = (val << 4) | d;
     }
+
     Ok(val)
 }
 
@@ -1543,6 +1669,7 @@ fn scan_yaml_escape(input: &[u8], pos: usize) -> Result<(usize, usize), YamlErro
     let Some(&esc) = input.get(pos + 1) else {
         return Err(YamlError::at(YamlErrorKind::InvalidEscape, pos));
     };
+
     match esc {
         b'0' | b'a' | b'b' | b't' | b'\t' | b'n' | b'v' | b'f' | b'r' | b'e' | b' ' | b'"'
         | b'/' | b'\\' => Ok((1, 2)),
@@ -1583,14 +1710,17 @@ fn unescape_yaml_double(
             i += 1;
             continue;
         }
+
         let Some(&esc) = raw.get(i + 1) else {
             return Err(YamlError::at(YamlErrorKind::InvalidEscape, base_off + i));
         };
+
         let mut emit_char = |c: char| -> Result<(), YamlError> {
             let mut tmp = [0u8; 4];
             let _ = out.put_slice(c.encode_utf8(&mut tmp).as_bytes())?;
             Ok(())
         };
+
         match esc {
             b'0' => {
                 out.put_u8(0)?;
@@ -1684,6 +1814,7 @@ fn unescape_yaml_double(
             _ => return Err(YamlError::at(YamlErrorKind::InvalidEscape, base_off + i)),
         }
     }
+
     Ok(())
 }
 
@@ -1721,6 +1852,7 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
         for _ in 0..spaces {
             self.out.put_u8(b' ')?;
         }
+
         Ok(())
     }
 
@@ -1730,6 +1862,7 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
             let _ = self.out.put_slice(s.as_bytes())?;
             return Ok(());
         }
+
         self.out.put_u8(b'"')?;
         for &b in s.as_bytes() {
             match b {
@@ -1758,6 +1891,7 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
                 c => self.out.put_u8(c)?,
             }
         }
+
         self.out.put_u8(b'"')?;
         Ok(())
     }
@@ -1795,6 +1929,7 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
                         let _ = self.out.put_slice(b".0")?;
                     }
                 }
+
                 Ok(())
             }
             YamlValue::Str(s) => self.write_str(s),
@@ -1803,11 +1938,13 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
                     let _ = self.out.put_slice(b"[]")?;
                     return Ok(());
                 }
+
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         self.out.put_u8(b'\n')?;
                         self.write_indent(indent)?;
                     }
+
                     match item {
                         YamlValue::Map(m) if !m.is_empty() => {
                             let _ = self.out.put_slice(b"-\n")?;
@@ -1825,6 +1962,7 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
                         }
                     }
                 }
+
                 Ok(())
             }
             YamlValue::Map(entries) => {
@@ -1832,11 +1970,13 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
                     let _ = self.out.put_slice(b"{}")?;
                     return Ok(());
                 }
+
                 for (i, (k, v)) in entries.iter().enumerate() {
                     if i > 0 {
                         self.out.put_u8(b'\n')?;
                         self.write_indent(indent)?;
                     }
+
                     self.write_str(k)?;
                     match v {
                         YamlValue::Map(m) if !m.is_empty() => {
@@ -1855,6 +1995,7 @@ impl<'a, 'b> YamlWriter<'a, 'b> {
                         }
                     }
                 }
+
                 Ok(())
             }
         }
@@ -1892,10 +2033,12 @@ fn needs_yaml_quoting(s: &str) -> bool {
     if s.is_empty() {
         return true;
     }
+
     // Quote if Core Schema would parse this plain string as non-String.
     if !matches!(resolve_core_scalar(s), YamlValue::Str(_)) {
         return true;
     }
+
     let bytes = s.as_bytes();
     if matches!(
         bytes.first(),
@@ -1925,17 +2068,21 @@ fn needs_yaml_quoting(s: &str) -> bool {
     {
         return true;
     }
+
     for (i, &b) in bytes.iter().enumerate() {
         if b < 0x20 || b == 0x7F || matches!(b, b'[' | b']' | b'{' | b'}' | b',') {
             return true;
         }
+
         if b == b':' && matches!(bytes.get(i + 1), None | Some(b' ' | b'\t')) {
             return true;
         }
+
         if b == b'#' && i > 0 && matches!(bytes.get(i - 1), Some(b' ' | b'\t')) {
             return true;
         }
     }
+
     false
 }
 
@@ -2117,14 +2264,17 @@ impl<T: YamlEncode, const N: usize> YamlEncode for InlineVec<T, N> {
             let _ = w.out.put_slice(b"[]")?;
             return Ok(());
         }
+
         for (i, item) in self.as_slice().iter().enumerate() {
             if i > 0 {
                 w.write_nl()?;
                 w.write_indent_pub(indent)?;
             }
+
             let _ = w.out.put_slice(b"- ")?;
             item.yaml_encode(w, indent + 2)?;
         }
+
         Ok(())
     }
 
@@ -2146,6 +2296,7 @@ impl<'a, T: YamlDecode<'a>, const N: usize> YamlDecode<'a> for InlineVec<T, N> {
                 return Err(YamlError::at(YamlErrorKind::Capacity, 0));
             }
         }
+
         Ok(out)
     }
 }

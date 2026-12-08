@@ -41,6 +41,7 @@ impl fmt::Debug for X25519PublicKey {
 impl X25519PublicKey {
     /// IANA TLS 1.3 `NamedGroup` codepoint for `x25519` (RFC 8446).
     pub const TLS_NAMED_GROUP: u16 = 0x001D;
+
     pub const LEN: usize = 32;
 
     #[must_use]
@@ -56,6 +57,7 @@ impl X25519PublicKey {
         if key_bytes.len() != Self::LEN {
             return Err(DerError::InvalidBitString);
         }
+
         let mut arr = [0u8; 32];
         arr.copy_from_slice(key_bytes);
         Ok(Self(arr))
@@ -182,6 +184,7 @@ impl X25519SecretKey {
         if is_zero.to_bool() {
             return Err(LowOrderPointError);
         }
+
         Ok(X25519SharedSecret(secret))
     }
 }
@@ -236,6 +239,7 @@ pub fn x25519_raw(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
         &mut z_3,
         Choice::from_u8(swap),
     );
+
     swap.zeroize();
 
     let out = x_2.mul(z_2.invert()).to_bytes();

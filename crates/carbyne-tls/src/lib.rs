@@ -246,6 +246,7 @@ impl<'a> ArenaTlsExt<'a> for Arena<'a> {
             .carve_pool_aligned::<TlsHandshakeScratchWith<C>>(max_handshakes, Align::CACHE_LINE)?;
         let rx_scratch =
             self.carve_pool_aligned::<TlsRxScratch>(max_rx_scratch, Align::CACHE_LINE)?;
+
         Ok(TlsPoolsWith {
             sessions,
             handshakes,

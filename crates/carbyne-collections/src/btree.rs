@@ -65,6 +65,7 @@ impl<K, V> BTreeNode<K, V> {
         for k in slice {
             idx += usize::from(k.borrow() < key);
         }
+
         if let Some(k) = slice.get(idx)
             && k.borrow() == key
         {
@@ -84,8 +85,10 @@ impl<K, V> BTreeNode<K, V> {
             {
                 *slot = prev;
             }
+
             i -= 1;
         }
+
         if let Some(slot) = self.children.get_mut(pos) {
             *slot = child;
         }
@@ -96,17 +99,21 @@ impl<K, V> BTreeNode<K, V> {
         invariant!(pos < child_count && child_count <= MAX_CHILDREN);
         let removed = self.children.get(pos).copied().unwrap_or(NONE_NODE);
         let mut i = pos;
+
         while i + 1 < child_count {
             if let Some(&next) = self.children.get(i + 1)
                 && let Some(slot) = self.children.get_mut(i)
             {
                 *slot = next;
             }
+
             i += 1;
         }
+
         if let Some(slot) = self.children.get_mut(child_count - 1) {
             *slot = NONE_NODE;
         }
+
         removed
     }
 }
@@ -141,8 +148,10 @@ impl<'a, K, V> BTreeMap<'a, K, V> {
             if n >= NONE_NODE as usize {
                 return Err(AllocError::LayoutOverflow);
             }
+
             n
         };
+
         let nodes = FixedVec::new_in(arena, max_nodes)?;
         Ok(Self {
             nodes,
@@ -200,6 +209,7 @@ impl<'a, K, V> BTreeMap<'a, K, V> {
                 return idx;
             }
         }
+
         let idx = self.nodes.len() as u32;
         let pushed = self.nodes.try_push(BTreeNode::new(is_leaf)).is_ok();
         invariant!(pushed);
@@ -215,6 +225,7 @@ impl<'a, K, V> BTreeMap<'a, K, V> {
             if let Some(slot) = node.children.first_mut() {
                 *slot = self.free_head;
             }
+
             self.free_head = idx;
         }
     }
@@ -226,11 +237,13 @@ impl<'a, K, V> BTreeMap<'a, K, V> {
         if cur == NONE_NODE {
             return None;
         }
+
         loop {
             let node = self.nodes.as_slice().get(cur as usize)?;
             if node.is_leaf {
                 return Some((node.keys.first()?, node.vals.first()?));
             }
+
             cur = *node.children.first()?;
         }
     }
@@ -242,11 +255,13 @@ impl<'a, K, V> BTreeMap<'a, K, V> {
         if cur == NONE_NODE {
             return None;
         }
+
         loop {
             let node = self.nodes.as_slice().get(cur as usize)?;
             if node.is_leaf {
                 return Some((node.keys.last()?, node.vals.last()?));
             }
+
             cur = *node.children.get(node.len())?;
         }
     }
@@ -260,6 +275,7 @@ impl<'a, K, V> BTreeMap<'a, K, V> {
             depth: 0,
             remaining: self.len,
         };
+
         it.descend_left(self.root);
         it
     }
@@ -273,6 +289,7 @@ impl<'a, K, V> BTreeMap<'a, K, V> {
             depth: 0,
             remaining: self.len,
         };
+
         it.descend_right(self.root);
         it
     }
@@ -306,10 +323,12 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     if node.is_leaf {
                         return None;
                     }
+
                     cur = *node.children.get(idx)?;
                 }
             }
         }
+
         None
     }
 
@@ -330,10 +349,12 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                         if node.is_leaf {
                             return None;
                         }
+
                         (None, *node.children.get(idx)?)
                     }
                 }
             };
+
             if let Some(idx) = found {
                 return self
                     .nodes
@@ -341,8 +362,10 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     .get_mut(cur as usize)
                     .and_then(|n| n.vals.as_mut_slice().get_mut(idx));
             }
+
             cur = next_child;
         }
+
         None
     }
 
@@ -368,13 +391,16 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     if idx < node.len() {
                         best = Some((cur, idx));
                     }
+
                     if node.is_leaf {
                         break;
                     }
+
                     cur = *node.children.get(idx)?;
                 }
             }
         }
+
         let (n_idx, k_idx) = best?;
         let node = self.nodes.as_slice().get(n_idx as usize)?;
         Some((
@@ -398,14 +424,18 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                 Ok(i) => i + 1,
                 Err(i) => i,
             };
+
             if idx < node.len() {
                 best = Some((cur, idx));
             }
+
             if node.is_leaf {
                 break;
             }
+
             cur = *node.children.get(idx)?;
         }
+
         let (n_idx, k_idx) = best?;
         let node = self.nodes.as_slice().get(n_idx as usize)?;
         Some((
@@ -441,6 +471,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     core::hint::spin_loop();
                 }
             };
+
             invariant!(child.len() == MAX_KEYS);
             // Pop upper `MIN_KEYS` entries in reverse, then reverse into `right_keys`/`right_vals`.
             for _ in 0..MIN_KEYS {
@@ -449,6 +480,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     let _ = right_vals.try_push(v);
                 }
             }
+
             right_keys.as_mut_slice().reverse();
             right_vals.as_mut_slice().reverse();
 
@@ -465,10 +497,12 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                         if let Some(dst) = right_children.get_mut(i) {
                             *dst = *src;
                         }
+
                         *src = NONE_NODE;
                     }
                 }
             }
+
             invariant!(child.len() == MIN_KEYS);
             (mk, mv)
         };
@@ -493,10 +527,12 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
         if self.capacity == 0 {
             return Err(FullError((key, value)));
         }
+
         if self.len == self.capacity {
             if let Some(existing) = self.get_mut(&key) {
                 return Ok(Some(core::mem::replace(existing, value)));
             }
+
             return Err(FullError((key, value)));
         }
 
@@ -506,6 +542,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                 let _ = n.keys.try_push(key);
                 let _ = n.vals.try_push(value);
             }
+
             self.root = root;
             self.len = 1;
             return Ok(None);
@@ -524,6 +561,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
             {
                 *c0 = old_root;
             }
+
             self.root = new_root;
             self.split_child(new_root, 0);
         }
@@ -535,6 +573,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     invariant!(false);
                     return Err(FullError((key, value)));
                 };
+
                 let sr = node.search(&key);
                 let ci = match sr {
                     Ok(_) => NONE_NODE,
@@ -546,6 +585,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                         }
                     }
                 };
+
                 (node.is_leaf, sr, ci)
             };
 
@@ -556,6 +596,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     {
                         return Ok(Some(core::mem::replace(v_slot, value)));
                     }
+
                     invariant!(false);
                     return Err(FullError((key, value)));
                 }
@@ -565,10 +606,12 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                             let _ = node.keys.try_insert(idx, key);
                             let _ = node.vals.try_insert(idx, value);
                         }
+
                         self.len += 1;
                         invariant!(self.len <= self.capacity);
                         return Ok(None);
                     }
+
                     let child_full = self
                         .nodes
                         .as_slice()
@@ -596,6 +639,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                             _ => {}
                         }
                     }
+
                     cur = self
                         .nodes
                         .as_slice()
@@ -617,15 +661,18 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     core::hint::spin_loop();
                 }
             };
+
             let old_children = p.len() + 1;
             let left = p.children.get(ci).copied().unwrap_or(NONE_NODE);
             let right = p.remove_child(ci + 1, old_children);
+
             let (Some(sk), Some(sv)) = (p.keys.remove(ci), p.vals.remove(ci)) else {
                 invariant!(false);
                 loop {
                     core::hint::spin_loop();
                 }
             };
+
             (left, right, sk, sv, p.keys.is_empty())
         };
 
@@ -638,22 +685,26 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     core::hint::spin_loop();
                 }
             };
+
             let leaf = r.is_leaf;
             let count = r.len() + 1;
             core::mem::swap(&mut r_keys, &mut r.keys);
             core::mem::swap(&mut r_vals, &mut r.vals);
             (r.children, count, leaf)
         };
+
         self.free_node(right_idx);
 
         if let Some(left) = self.nodes.as_mut_slice().get_mut(left_idx as usize) {
             let old_left_children = left.len() + 1;
             let _ = left.keys.try_push(sep_k);
             let _ = left.vals.try_push(sep_v);
+
             for (k, v) in r_keys.into_iter().zip(r_vals) {
                 let _ = left.keys.try_push(k);
                 let _ = left.vals.try_push(v);
             }
+
             if !r_leaf {
                 for i in 0..r_child_count {
                     if let Some(&rc) = r_children.get(i)
@@ -663,6 +714,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     }
                 }
             }
+
             invariant!(left.len() <= MAX_KEYS);
         }
 
@@ -670,6 +722,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
             self.root = left_idx;
             self.free_node(parent_idx);
         }
+
         left_idx
     }
 
@@ -682,17 +735,20 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                 invariant!(false);
                 return NONE_NODE;
             };
+
             let c = p.children.get(ci).copied().unwrap_or(NONE_NODE);
             let l = if ci > 0 {
                 p.children.get(ci - 1).copied().unwrap_or(NONE_NODE)
             } else {
                 NONE_NODE
             };
+
             let r = if ci < p.len() {
                 p.children.get(ci + 1).copied().unwrap_or(NONE_NODE)
             } else {
                 NONE_NODE
             };
+
             (c, l, r, p.len())
         };
 
@@ -718,23 +774,28 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     invariant!(false);
                     return child_idx;
                 };
+
                 let old_c = l.len() + 1;
                 let bc = if l.is_leaf {
                     NONE_NODE
                 } else {
                     l.remove_child(old_c - 1, old_c)
                 };
+
                 let (Some(k), Some(v)) = (l.keys.pop(), l.vals.pop()) else {
                     invariant!(false);
                     return child_idx;
                 };
+
                 (k, v, bc, l.is_leaf)
             };
+
             let (down_k, down_v) = {
                 let Some(p) = self.nodes.as_mut_slice().get_mut(parent_idx as usize) else {
                     invariant!(false);
                     return child_idx;
                 };
+
                 let (Some(pk), Some(pv)) = (
                     p.keys.as_mut_slice().get_mut(ci - 1),
                     p.vals.as_mut_slice().get_mut(ci - 1),
@@ -742,11 +803,13 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     invariant!(false);
                     return child_idx;
                 };
+
                 (
                     core::mem::replace(pk, borrowed_k),
                     core::mem::replace(pv, borrowed_v),
                 )
             };
+
             if let Some(c) = self.nodes.as_mut_slice().get_mut(child_idx as usize) {
                 let old_c = c.len() + 1;
                 let _ = c.keys.try_insert(0, down_k);
@@ -755,6 +818,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     c.insert_child(0, borrowed_child, old_c);
                 }
             }
+
             return child_idx;
         }
 
@@ -771,23 +835,28 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     invariant!(false);
                     return child_idx;
                 };
+
                 let old_c = r.len() + 1;
                 let bc = if r.is_leaf {
                     NONE_NODE
                 } else {
                     r.remove_child(0, old_c)
                 };
+
                 let (Some(k), Some(v)) = (r.keys.remove(0), r.vals.remove(0)) else {
                     invariant!(false);
                     return child_idx;
                 };
+
                 (k, v, bc, r.is_leaf)
             };
+
             let (down_k, down_v) = {
                 let Some(p) = self.nodes.as_mut_slice().get_mut(parent_idx as usize) else {
                     invariant!(false);
                     return child_idx;
                 };
+
                 let (Some(pk), Some(pv)) = (
                     p.keys.as_mut_slice().get_mut(ci),
                     p.vals.as_mut_slice().get_mut(ci),
@@ -795,11 +864,13 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     invariant!(false);
                     return child_idx;
                 };
+
                 (
                     core::mem::replace(pk, borrowed_k),
                     core::mem::replace(pv, borrowed_v),
                 )
             };
+
             if let Some(c) = self.nodes.as_mut_slice().get_mut(child_idx as usize) {
                 let new_child_pos = c.len() + 1;
                 let _ = c.keys.try_push(down_k);
@@ -808,6 +879,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                     *slot = borrowed_child;
                 }
             }
+
             return child_idx;
         }
 
@@ -828,12 +900,15 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                 let node = self.nodes.as_mut_slice().get_mut(cur as usize)?;
                 let k = node.keys.remove(0)?;
                 let v = node.vals.remove(0)?;
+
                 if node.keys.is_empty() && cur == self.root {
                     self.root = NONE_NODE;
                     self.free_node(cur);
                 }
+
                 return Some((k, v));
             }
+
             cur = self.ensure_child_above_min(cur, 0);
         }
     }
@@ -846,16 +921,20 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                 let node = self.nodes.as_slice().get(cur as usize)?;
                 (node.is_leaf, node.len())
             };
+
             if is_leaf {
                 let node = self.nodes.as_mut_slice().get_mut(cur as usize)?;
                 let k = node.keys.pop()?;
                 let v = node.vals.pop()?;
+
                 if node.keys.is_empty() && cur == self.root {
                     self.root = NONE_NODE;
                     self.free_node(cur);
                 }
+
                 return Some((k, v));
             }
+
             cur = self.ensure_child_above_min(cur, last_ci);
         }
     }
@@ -865,6 +944,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
         if self.root == NONE_NODE {
             return None;
         }
+
         let pair = self.remove_min_from(self.root)?;
         self.len -= 1;
         Some(pair)
@@ -875,6 +955,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
         if self.root == NONE_NODE {
             return None;
         }
+
         let pair = self.remove_max_from(self.root)?;
         self.len -= 1;
         Some(pair)
@@ -899,22 +980,26 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
         if self.root == NONE_NODE {
             return None;
         }
+
         let mut cur = self.root;
         loop {
             let (is_leaf, search_res) = {
                 let node = self.nodes.as_slice().get(cur as usize)?;
                 (node.is_leaf, node.search(key))
             };
+
             match search_res {
                 Ok(idx) => {
                     if is_leaf {
                         let node = self.nodes.as_mut_slice().get_mut(cur as usize)?;
                         let k = node.keys.remove(idx)?;
                         let v = node.vals.remove(idx)?;
+
                         if node.keys.is_empty() && cur == self.root {
                             self.root = NONE_NODE;
                             self.free_node(cur);
                         }
+
                         self.len -= 1;
                         return Some((k, v));
                     }
@@ -925,6 +1010,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                         let node = self.nodes.as_slice().get(cur as usize)?;
                         (*node.children.get(idx)?, *node.children.get(idx + 1)?)
                     };
+
                     let left_len = self
                         .nodes
                         .as_slice()
@@ -938,6 +1024,7 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                         self.len -= 1;
                         return Some((old_k, old_v));
                     }
+
                     let right_len = self
                         .nodes
                         .as_slice()
@@ -951,12 +1038,14 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
                         self.len -= 1;
                         return Some((old_k, old_v));
                     }
+
                     cur = self.merge_children(cur, idx);
                 }
                 Err(idx) => {
                     if is_leaf {
                         return None;
                     }
+
                     cur = self.ensure_child_above_min(cur, idx);
                 }
             }
@@ -976,11 +1065,13 @@ impl<K: Ord, V> BTreeMap<'_, K, V> {
             depth: 0,
             remaining: self.len,
         };
+
         match range.start_bound() {
             Bound::Unbounded => inner.descend_left(self.root),
             Bound::Included(k) => inner.seek_start(self.root, k, false),
             Bound::Excluded(k) => inner.seek_start(self.root, k, true),
         }
+
         BTreeMapRangeIter {
             inner,
             range,
@@ -1014,12 +1105,15 @@ impl<K, V> BTreeMapIter<'_, K, V> {
             } else {
                 break;
             }
+
             let Some(node) = self.nodes.get(cur as usize) else {
                 break;
             };
+
             if node.is_leaf {
                 break;
             }
+
             cur = node.children.first().copied().unwrap_or(NONE_NODE);
         }
     }
@@ -1033,6 +1127,7 @@ impl<K, V> BTreeMapIter<'_, K, V> {
             let Some(node) = self.nodes.get(cur as usize) else {
                 break;
             };
+
             let idx = match node.search(key) {
                 Ok(i) => {
                     if exclude_equal {
@@ -1042,20 +1137,24 @@ impl<K, V> BTreeMapIter<'_, K, V> {
                             *slot = (cur, i);
                             self.depth += 1;
                         }
+
                         return;
                     }
                 }
                 Err(i) => i,
             };
+
             if idx < node.len()
                 && let Some(slot) = self.stack.get_mut(self.depth)
             {
                 *slot = (cur, idx);
                 self.depth += 1;
             }
+
             if node.is_leaf {
                 break;
             }
+
             cur = node.children.get(idx).copied().unwrap_or(NONE_NODE);
         }
     }
@@ -1072,20 +1171,25 @@ impl<'a, K, V> Iterator for BTreeMapIter<'a, K, V> {
                 self.depth -= 1;
                 continue;
             }
+
             let pair = (
                 node.keys.as_slice().get(key_idx)?,
                 node.vals.as_slice().get(key_idx)?,
             );
+
             if let Some(top) = self.stack.get_mut(self.depth - 1) {
                 top.1 = key_idx + 1;
             }
+
             if !node.is_leaf {
                 let right_child = node.children.get(key_idx + 1).copied().unwrap_or(NONE_NODE);
                 self.descend_left(right_child);
             }
+
             self.remaining = self.remaining.saturating_sub(1);
             return Some(pair);
         }
+
         None
     }
 
@@ -1130,15 +1234,18 @@ impl<K, V> BTreeMapRevIter<'_, K, V> {
             let Some(node) = self.nodes.get(cur as usize) else {
                 break;
             };
+
             if let Some(slot) = self.stack.get_mut(self.depth) {
                 *slot = (cur, node.len());
                 self.depth += 1;
             } else {
                 break;
             }
+
             if node.is_leaf {
                 break;
             }
+
             cur = node.children.get(node.len()).copied().unwrap_or(NONE_NODE);
         }
     }
@@ -1154,22 +1261,27 @@ impl<'a, K, V> Iterator for BTreeMapRevIter<'a, K, V> {
                 self.depth -= 1;
                 continue;
             }
+
             let key_idx = count_left - 1;
             let node = self.nodes.get(node_idx as usize)?;
             let pair = (
                 node.keys.as_slice().get(key_idx)?,
                 node.vals.as_slice().get(key_idx)?,
             );
+
             if let Some(top) = self.stack.get_mut(self.depth - 1) {
                 top.1 = key_idx;
             }
+
             if !node.is_leaf {
                 let left_child = node.children.get(key_idx).copied().unwrap_or(NONE_NODE);
                 self.descend_right(left_child);
             }
+
             self.remaining = self.remaining.saturating_sub(1);
             return Some(pair);
         }
+
         None
     }
 
@@ -1210,6 +1322,7 @@ where
             Bound::Included(hi) => k.borrow() <= hi,
             Bound::Excluded(hi) => k.borrow() < hi,
         };
+
         if in_bounds {
             Some((k, v))
         } else {

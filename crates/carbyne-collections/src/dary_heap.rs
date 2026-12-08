@@ -40,6 +40,7 @@ impl<'a, T, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
         const {
             assert!(D >= 2, "DaryHeap branching factor D must be >= 2");
         }
+
         Ok(Self {
             data: FixedVec::new_in(arena, capacity)?,
         })
@@ -52,6 +53,7 @@ impl<'a, T, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
         const {
             assert!(D >= 2, "DaryHeap branching factor D must be >= 2");
         }
+
         Self {
             data: FixedVec::from_uninit_slice(buf),
         }
@@ -127,6 +129,7 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
         const {
             assert!(D >= 2, "DaryHeap branching factor D must be >= 2");
         }
+
         let mut heap = Self { data: vec };
         let n = heap.data.len();
         if n > 1 {
@@ -136,9 +139,11 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
                 if idx == 0 {
                     break;
                 }
+
                 idx -= 1;
             }
         }
+
         heap
     }
 
@@ -151,9 +156,11 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
                 (Some(child), Some(par)) => Self::has_higher_priority(child, par),
                 _ => false,
             };
+
             if !should_swap {
                 break;
             }
+
             slice.swap(idx, parent);
             idx = parent;
         }
@@ -168,24 +175,30 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
             if first_child >= n {
                 break;
             }
+
             let last_child = first_child.saturating_add(D).min(n);
             let mut best = first_child;
             let mut c = first_child + 1;
+
             while c < last_child {
                 if let (Some(cand), Some(cur_best)) = (slice.get(c), slice.get(best))
                     && Self::has_higher_priority(cand, cur_best)
                 {
                     best = c;
                 }
+
                 c += 1;
             }
+
             let should_swap = match (slice.get(best), slice.get(idx)) {
                 (Some(b), Some(cur)) => Self::has_higher_priority(b, cur),
                 _ => false,
             };
+
             if !should_swap {
                 break;
             }
+
             slice.swap(idx, best);
             idx = best;
         }
@@ -206,10 +219,12 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
         if self.data.is_empty() {
             return None;
         }
+
         let top = self.data.swap_remove(0)?;
         if !self.data.is_empty() {
             self.sift_down(0);
         }
+
         Some(top)
     }
 
@@ -237,6 +252,7 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
             self.sift_down(0);
             return old;
         }
+
         value
     }
 
@@ -248,10 +264,12 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
         if values.len() > self.data.remaining() {
             return Err(CapError);
         }
+
         let old_len = self.data.len();
         let _ = self.data.try_extend_copied(values)?;
         let new_len = self.data.len();
         invariant!(new_len == old_len + values.len());
+
         if values.len() * 2 >= new_len && new_len > 1 {
             // Bulk Floyd heapify is faster when inserting a substantial fraction of the heap.
             let mut idx = (new_len - 2) / D;
@@ -260,6 +278,7 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
                 if idx == 0 {
                     break;
                 }
+
                 idx -= 1;
             }
         } else {
@@ -267,6 +286,7 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
                 self.sift_up(idx);
             }
         }
+
         Ok(())
     }
 
@@ -277,9 +297,11 @@ impl<'a, T: Ord, const D: usize, const MAX: bool> DaryHeap<'a, T, D, MAX> {
             let Some(v) = self.pop() else {
                 break;
             };
+
             *slot = v;
             n += 1;
         }
+
         n
     }
 }

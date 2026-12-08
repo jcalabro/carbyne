@@ -142,6 +142,7 @@ impl<'a> Arena<'a> {
                 let (part, rest) = whole.split_at_mut(stride);
                 let (exact, _) = part.split_at_mut(bytes_each);
                 slab = rest;
+
                 Self {
                     rest: exact,
                     base_align,
@@ -227,6 +228,7 @@ impl<'a> Arena<'a> {
         let Some(slot) = self.alloc_uninit::<T>(1)?.first_mut() else {
             return Err(AllocError::OutOfMemory);
         };
+
         Ok(slot.write(value))
     }
 
@@ -239,6 +241,7 @@ impl<'a> Arena<'a> {
         let Some(slot) = self.alloc_uninit::<T>(1)?.first_mut() else {
             return Err(AllocError::OutOfMemory);
         };
+
         Ok(slot.write(init()))
     }
 
@@ -305,6 +308,7 @@ impl<'a> Arena<'a> {
                 let _ = slot.write(value);
             }
         }
+
         // SAFETY: All `count` elements in `uninit` were initialized above (or `T` is zero-sized).
         Ok(unsafe { uninit.assume_init_mut() })
     }
@@ -379,6 +383,7 @@ impl<'a> Arena<'a> {
         if align > self.base_align {
             return Err(AllocError::AlignmentExceedsBase);
         }
+
         if byte_len > MAX_ALLOC_BYTES {
             return Err(AllocError::LayoutOverflow);
         }
@@ -412,6 +417,7 @@ impl<'a> Arena<'a> {
             if align > self.base_align {
                 return Err(AllocError::AlignmentExceedsBase);
             }
+
             if len > 0 {
                 let pad = base.wrapping_add(used).wrapping_neg() & (align.as_usize() - 1);
                 used = used
@@ -421,6 +427,7 @@ impl<'a> Arena<'a> {
                 if used > MAX_ALLOC_BYTES {
                     return Err(AllocError::LayoutOverflow);
                 }
+
                 if used > rem {
                     return Err(AllocError::OutOfMemory);
                 }

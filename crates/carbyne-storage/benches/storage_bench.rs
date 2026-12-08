@@ -30,6 +30,7 @@ fn emit_metric(name: &[u8], ops: u64, bytes_per_op: u64, elapsed_ns: u64) {
         .saturating_mul(10_000)
         .checked_div(elapsed_ns)
         .unwrap_or(0);
+
     let _ = core::fmt::write(
         &mut buf,
         format_args!(
@@ -42,6 +43,7 @@ fn emit_metric(name: &[u8], ops: u64, bytes_per_op: u64, elapsed_ns: u64) {
             elapsed_ns / 1_000_000
         ),
     );
+
     let _ = write_stdout_all(buf.as_bytes());
 }
 
@@ -54,6 +56,7 @@ fn main(args: ProcessArgs) -> i32 {
     let id = LogIdentity::new(0x5243_4F52_455F_3037, 0, 1, 0x5741_0001);
     let payload = [0x5Au8; 256];
     let mut sec = [0u8; SECTOR_BYTES];
+
     let mut hdr = RecordHeader {
         identity: id,
         byte_offset: 0,
@@ -72,11 +75,13 @@ fn main(args: ProcessArgs) -> i32 {
         hdr.lsn = i + 1;
         hdr.byte_offset = i * (SECTOR_BYTES as u64);
         hdr.prev_hash = acc;
+
         if let Ok((_, h)) = encode_sector(black_box(&hdr), black_box(&payload), black_box(&mut sec))
         {
             acc = h;
         }
     }
+
     let dt_enc = now_ns().saturating_sub(t0);
     let _ = black_box(acc);
     emit_metric(
@@ -93,11 +98,13 @@ fn main(args: ProcessArgs) -> i32 {
     let _ = encode_sector(&hdr, &payload, &mut sec);
     let t1 = now_ns();
     let mut sum = 0u64;
+
     for _ in 0..sector_iters {
         if let Ok(rec) = decode_sector(black_box(&sec), id, 0, 1, GENESIS_CHAIN_HASH) {
             sum = sum.wrapping_add(rec.record_hash);
         }
     }
+
     let dt_dec = now_ns().saturating_sub(t1);
     let _ = black_box(sum);
     emit_metric(
@@ -117,9 +124,11 @@ fn main(args: ProcessArgs) -> i32 {
         payload_len: ck_payload.len() as u64,
         format_version: 1,
     };
+
     let mut ck_img = [0u8; 16_384];
     let t2 = now_ns();
     let mut ck_bytes = 0usize;
+
     for _ in 0..ckpt_iters {
         if let Ok(n) = encode_checkpoint_into(
             black_box(&ck_hdr),
@@ -129,6 +138,7 @@ fn main(args: ProcessArgs) -> i32 {
             ck_bytes = n;
         }
     }
+
     let dt_ck_enc = now_ns().saturating_sub(t2);
     emit_metric(b"ckpt_16k_encode", ckpt_iters, ck_bytes as u64, dt_ck_enc);
 
@@ -139,10 +149,12 @@ fn main(args: ProcessArgs) -> i32 {
             ck_acc = ck_acc.wrapping_add(h.lsn + p.len() as u64);
         }
     }
+
     let dt_ck_ver = now_ns().saturating_sub(t3);
     let _ = black_box(ck_acc);
     emit_metric(b"ckpt_16k_verify", ckpt_iters, ck_bytes as u64, dt_ck_ver);
 
     0
 }
+
 carbyne_sys::entry!(main);

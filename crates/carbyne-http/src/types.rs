@@ -68,6 +68,7 @@ impl<'a> Method<'a> {
         if raw.is_empty() {
             return Err(HeaderError::InvalidMethod);
         }
+
         match raw {
             b"GET" => Ok(Self::Get),
             b"HEAD" => Ok(Self::Head),
@@ -82,6 +83,7 @@ impl<'a> Method<'a> {
                 if !raw.iter().all(|&b| is_tchar(b)) {
                     return Err(HeaderError::InvalidMethod);
                 }
+
                 let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidMethod)?;
                 Ok(Self::Extension(ExtensionMethod(s)))
             }
@@ -205,12 +207,14 @@ impl StatusCode {
         if raw.len() != 3 {
             return None;
         }
+
         let d0 = raw.first()?.wrapping_sub(b'0');
         let d1 = raw.get(1)?.wrapping_sub(b'0');
         let d2 = raw.get(2)?.wrapping_sub(b'0');
         if d0 > 9 || d1 > 9 || d2 > 9 {
             return None;
         }
+
         Self::from_u16(u16::from(d0) * 100 + u16::from(d1) * 10 + u16::from(d2))
     }
 
@@ -349,6 +353,7 @@ impl fmt::Display for HeaderError {
             Self::ServerManaged => "header is managed by the HTTP transport",
             Self::Capacity => "header table capacity exceeded",
         };
+
         f.write_str(msg)
     }
 }
@@ -383,8 +388,10 @@ const TCHAR_LUT: [u8; 256] = {
         ) {
             lut[i] = 1;
         }
+
         i += 1;
     }
+
     lut
 };
 
@@ -399,8 +406,10 @@ const H2_NAME_LUT: [u8; 256] = {
         } else if TCHAR_LUT[i] != 0 {
             lut[i] = 1;
         }
+
         i += 1;
     }
+
     lut
 };
 
@@ -413,8 +422,10 @@ const FIELD_VAL_BAD_LUT: [u8; 256] = {
         if !(b == b'\t' || (b >= 0x20 && b != 0x7F)) {
             lut[i] = 1;
         }
+
         i += 1;
     }
+
     lut
 };
 
@@ -448,6 +459,7 @@ const fn pack4(pat: &[u8], off: usize) -> (u64, u64) {
         ci_mask_byte(pat[off + 2]),
         ci_mask_byte(pat[off + 3]),
     ]) as u64;
+
     let w = u32::from_le_bytes([pat[off], pat[off + 1], pat[off + 2], pat[off + 3]]) as u64;
     (m, w)
 }
@@ -464,6 +476,7 @@ const fn pack8(pat: &[u8], off: usize) -> (u64, u64) {
         ci_mask_byte(pat[off + 6]),
         ci_mask_byte(pat[off + 7]),
     ]);
+
     let w = u64::from_le_bytes([
         pat[off],
         pat[off + 1],
@@ -474,6 +487,7 @@ const fn pack8(pat: &[u8], off: usize) -> (u64, u64) {
         pat[off + 6],
         pat[off + 7],
     ]);
+
     (m, w)
 }
 
@@ -526,6 +540,7 @@ impl<const N: usize> CiPat<N> {
             let (m0, w0) = pack8(pat, 0);
             let (m1, w1) = pack8(pat, 8);
             let (m2, w2) = pack8(pat, N - 8);
+
             Self {
                 m0,
                 w0,
@@ -543,6 +558,7 @@ impl<const N: usize> CiPat<N> {
         if raw.len() != N {
             return false;
         }
+
         if N == 2 {
             let g0 = u16::from_le_bytes([raw[0], raw[1]]);
             (g0 | (self.m0 as u16)) == (self.w0 as u16)
@@ -558,11 +574,13 @@ impl<const N: usize> CiPat<N> {
             let g0 = u64::from_le_bytes([
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
             ]);
+
             (g0 | self.m0) == self.w0
         } else if N >= 9 && N <= 16 {
             let g0 = u64::from_le_bytes([
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
             ]);
+
             let g1 = u64::from_le_bytes([
                 raw[N - 8],
                 raw[N - 7],
@@ -573,14 +591,17 @@ impl<const N: usize> CiPat<N> {
                 raw[N - 2],
                 raw[N - 1],
             ]);
+
             ((g0 | self.m0) == self.w0) && ((g1 | self.m1) == self.w1)
         } else {
             let g0 = u64::from_le_bytes([
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
             ]);
+
             let g1 = u64::from_le_bytes([
                 raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
             ]);
+
             let g2 = u64::from_le_bytes([
                 raw[N - 8],
                 raw[N - 7],
@@ -591,6 +612,7 @@ impl<const N: usize> CiPat<N> {
                 raw[N - 2],
                 raw[N - 1],
             ]);
+
             ((g0 | self.m0) == self.w0)
                 && ((g1 | self.m1) == self.w1)
                 && ((g2 | self.m2) == self.w2)
@@ -690,6 +712,7 @@ impl WellKnownHeader {
         let Some(&first) = raw.first() else {
             return None;
         };
+
         match (raw.len(), first | 0x20) {
             (2, b't') if const { CiPat::new(b"te") }.matches(raw) => Some(Self::Te),
             (4, b'h') if const { CiPat::new(b"host") }.matches(raw) => Some(Self::Host),
@@ -769,6 +792,7 @@ impl WellKnownHeader {
             _ => None,
         }
     }
+
     /// Exact lowercase match against well-known header names (for RFC 9113 HTTP/2 fast path).
     #[must_use]
     #[inline]
@@ -865,16 +889,20 @@ impl<'a> HeaderName<'a> {
         if raw.is_empty() {
             return Err(HeaderError::InvalidName);
         }
+
         if let Some(known) = WellKnownHeader::from_bytes_ignore_case(raw) {
             return Ok(Self::Known(known));
         }
+
         let mut ok = 1u8;
         for &b in raw {
             ok &= TCHAR_LUT[usize::from(b)];
         }
+
         if ok == 0 {
             return Err(HeaderError::InvalidName);
         }
+
         let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidName)?;
         Ok(Self::Custom(CustomHeaderName(s)))
     }
@@ -886,10 +914,12 @@ impl<'a> HeaderName<'a> {
         if raw.is_empty() {
             return Err(HeaderError::InvalidName);
         }
+
         // All `WellKnownHeader` names are lowercase valid `tchar+`, so exact match skips the LUT scan.
         if let Some(known) = WellKnownHeader::from_bytes_exact(raw) {
             return Ok(Self::Known(known));
         }
+
         let mut flags = 0u8;
         let mut ok = 1u8;
         for &b in raw {
@@ -897,12 +927,15 @@ impl<'a> HeaderName<'a> {
             flags |= v;
             ok &= v;
         }
+
         if (flags & 2) != 0 {
             return Err(HeaderError::UppercaseInHttp2);
         }
+
         if ok == 0 {
             return Err(HeaderError::InvalidName);
         }
+
         let s = core::str::from_utf8(raw).map_err(|_| HeaderError::InvalidName)?;
         Ok(Self::Custom(CustomHeaderName(s)))
     }
@@ -971,9 +1004,11 @@ impl<'a> HeaderValue<'a> {
         for &b in raw {
             bad |= FIELD_VAL_BAD_LUT[usize::from(b)];
         }
+
         if bad != 0 {
             return Err(HeaderError::InvalidValue);
         }
+
         Ok(Self(raw))
     }
 
@@ -982,6 +1017,7 @@ impl<'a> HeaderValue<'a> {
         if matches!(raw.first(), Some(b' ' | b'\t')) || matches!(raw.last(), Some(b' ' | b'\t')) {
             return Err(HeaderError::InvalidValue);
         }
+
         Self::parse(raw)
     }
 
@@ -1111,6 +1147,7 @@ impl<'a, const N: usize> Headers<'a, N> {
                 break;
             }
         }
+
         if let Some(idx) = first_idx {
             let has_dup = self
                 .items
@@ -1132,8 +1169,10 @@ impl<'a, const N: usize> Headers<'a, N> {
                     }
                 });
             }
+
             return Ok(());
         }
+
         self.push(HeaderName::Known(name), v)
             .map_err(HeaderError::from)
     }
@@ -1146,6 +1185,7 @@ impl<'a, const N: usize> Headers<'a, N> {
                 return Some(h.value);
             }
         }
+
         None
     }
 
@@ -1155,11 +1195,13 @@ impl<'a, const N: usize> Headers<'a, N> {
         if let Some(known) = WellKnownHeader::from_bytes_ignore_case(name.as_bytes()) {
             return self.get_known(known);
         }
+
         for h in self.items.as_slice() {
             if h.name.eq_ignore_case(name) {
                 return Some(h.value);
             }
         }
+
         None
     }
 
@@ -1190,6 +1232,7 @@ impl<'a, const N: usize> Headers<'a, N> {
             let _ = out.put_slice(h.value.as_bytes())?;
             let _ = out.put_slice(b"\r\n")?;
         }
+
         Ok(())
     }
 }
@@ -1199,24 +1242,34 @@ impl<'a, const N: usize> Headers<'a, N> {
 pub struct HttpLimits {
     /// Maximum HTTP/1.x request-line length (`414 URI Too Long` / `400`).
     pub max_request_line_bytes: usize,
+
     /// Maximum total header block bytes (`431 Request Header Fields Too Large`).
     pub max_header_bytes: usize,
+
     /// Maximum header count per message (`431`).
     pub max_headers: usize,
+
     /// Maximum body size accepted by buffered handlers (`413 Content Too Large`).
     pub max_body_bytes: u64,
+
     /// Maximum concurrent streams per HTTP/2 connection (`SETTINGS_MAX_CONCURRENT_STREAMS`).
     pub h2_max_concurrent_streams: u32,
+
     /// Maximum HTTP/2 frame payload size (`16_384..=16_777_215`).
     pub h2_max_frame_size: u32,
+
     /// Maximum HPACK dynamic table size (`SETTINGS_HEADER_TABLE_SIZE`).
     pub h2_header_table_size: u32,
+
     /// Initial HTTP/2 stream flow-control window (`SETTINGS_INITIAL_WINDOW_SIZE`).
     pub h2_initial_window_size: u32,
+
     /// Rapid-reset (`RST_STREAM`) budget per connection before `ENHANCE_YOUR_CALM` (CVE-2023-44487).
     pub h2_max_rapid_resets: u32,
+
     /// Maximum consecutive `CONTINUATION` frames per header block (CVE-2024-27316).
     pub h2_max_continuation_frames: u16,
+
     /// Maximum consecutive zero-length / control-flood frames before `ENHANCE_YOUR_CALM`.
     pub h2_max_control_flood: u32,
 }

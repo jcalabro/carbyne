@@ -39,6 +39,7 @@ impl BenchOut {
         if n == 0 || divisor == 0 {
             return;
         }
+
         let min = samples[0] / divisor;
         let p50 = samples[n / 2] / divisor;
         let p99 = samples[(n * 99) / 100] / divisor;
@@ -75,6 +76,7 @@ fn push_padded(buf: &mut ByteBuf<'_>, val: u64, width: usize) {
     for _ in digits.len()..width {
         let _ = buf.put_u8(b' ');
     }
+
     let _ = buf.put_slice(digits);
 }
 
@@ -86,11 +88,13 @@ fn is_full_mode(args: ProcessArgs) -> bool {
     if args.env(b"CARBYNE_BENCH") == Some(b"full") {
         return true;
     }
+
     for arg in args.args() {
         if arg == b"--full" || arg == b"--bench" {
             return true;
         }
     }
+
     false
 }
 
@@ -109,6 +113,7 @@ fn main(args: ProcessArgs) -> i32 {
         } else {
             b"--- carbyne determinism_bench (full, syscall fallback) ---\n".as_slice()
         };
+
         let _ = carbyne_sys::write_stdout_all(header);
     }
 
@@ -120,9 +125,11 @@ fn main(args: ProcessArgs) -> i32 {
         for _ in 0..clock_iters {
             acc = acc.wrapping_add(clock.now().as_nanos());
         }
+
         let _ = black_box(acc);
         *s = clock.now().saturating_duration_since(t0).as_nanos();
     }
+
     if full {
         out.print_hist(
             b"OsClock::now (vDSO)        ",
@@ -139,9 +146,11 @@ fn main(args: ProcessArgs) -> i32 {
         for _ in 0..clock_iters {
             acc = acc.wrapping_add(sys_clock.now().as_nanos());
         }
+
         let _ = black_box(acc);
         *s = clock.now().saturating_duration_since(t0).as_nanos();
     }
+
     if full {
         out.print_hist(
             b"OsClock::now (syscall)     ",
@@ -155,10 +164,12 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::new(2 * 1024 * 1024, &args) else {
         return 10;
     };
+
     let mut arena = map.arena();
     let Ok(mut wheel) = arena.carve_timer_wheel(4096, Duration::MILLISECOND, Instant::EPOCH) else {
         return 11;
     };
+
     let batch_timers = if full { 1024usize } else { 32usize };
     let mut expired = [TimerToken::DANGLING; 256];
 
@@ -166,10 +177,12 @@ fn main(args: ProcessArgs) -> i32 {
         wheel.clear();
         let base = wheel.now();
         let t0 = clock.now();
+
         for i in 0..batch_timers {
             let dl = base.saturating_add(Duration::from_millis_saturating((i as u64) + 1));
             let _ = black_box(wheel.schedule(dl));
         }
+
         let mut drained = 0usize;
         let end = base.saturating_add(Duration::from_millis_saturating((batch_timers as u64) + 10));
         while drained < batch_timers {
@@ -177,11 +190,14 @@ fn main(args: ProcessArgs) -> i32 {
             if n == 0 {
                 break;
             }
+
             drained += n;
         }
+
         let _ = black_box(drained);
         *s = clock.now().saturating_duration_since(t0).as_nanos();
     }
+
     if full {
         out.print_hist(
             b"TimerWheel sched+expire    ",
@@ -195,14 +211,17 @@ fn main(args: ProcessArgs) -> i32 {
     let mut rng = Rng::from_u64(0xfeed_face_dead_beef);
     let mut buf = [0u8; 4096];
     let fill_rounds = if full { 128u64 } else { 4u64 };
+
     for s in samples.iter_mut().take(trials) {
         let t0 = clock.now();
         for _ in 0..fill_rounds {
             rng.fill_bytes(&mut buf);
             let _ = black_box(buf[0]);
         }
+
         *s = clock.now().saturating_duration_since(t0).as_nanos();
     }
+
     if full {
         out.print_hist(
             b"Rng::fill_bytes (4 KiB)    ",
@@ -220,8 +239,10 @@ fn main(args: ProcessArgs) -> i32 {
             cc.fill_bytes(&mut buf);
             let _ = black_box(buf[0]);
         }
+
         *s = clock.now().saturating_duration_since(t0).as_nanos();
     }
+
     if full {
         out.print_hist(
             b"ChaCha8Rng::fill (4 KiB)   ",
@@ -235,6 +256,7 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(zipf) = Zipf::new(1_000_000, 1.0) else {
         return 13;
     };
+
     let zipf_iters = if full { 4_096u64 } else { 32u64 };
     for s in samples.iter_mut().take(trials) {
         let t0 = clock.now();
@@ -242,9 +264,11 @@ fn main(args: ProcessArgs) -> i32 {
         for _ in 0..zipf_iters {
             acc = acc.wrapping_add(zipf.sample(&mut rng));
         }
+
         let _ = black_box(acc);
         *s = clock.now().saturating_duration_since(t0).as_nanos();
     }
+
     if full {
         out.print_hist(
             b"Zipf(1M, 1.0)::sample      ",

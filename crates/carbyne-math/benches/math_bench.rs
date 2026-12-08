@@ -26,6 +26,7 @@ fn write_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
             break;
         }
     }
+
     let slice = &digits[i..];
     let end = (*pos + slice.len()).min(buf.len());
     let take = end - *pos;
@@ -59,6 +60,7 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::new(4 * 1024 * 1024, &args) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let mut acc_f = 0.0f64;
     let mut acc_u = 0u64;
@@ -68,6 +70,7 @@ fn main(args: ProcessArgs) -> i32 {
     for i in 1..=iters {
         acc_f += libm::sqrt(black_box(i as f64 * 0.12345));
     }
+
     let dt0 = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
     if full {
         report(
@@ -83,6 +86,7 @@ fn main(args: ProcessArgs) -> i32 {
         let x = ((i & 1023) as f64) * 0.01 + 0.1;
         acc_f += libm::exp(black_box(libm::ln(black_box(x))));
     }
+
     let dt1 = monotonic_nanos().unwrap_or(0).saturating_sub(t1);
     if full {
         report(
@@ -98,6 +102,7 @@ fn main(args: ProcessArgs) -> i32 {
         let (s, c) = libm::sincos(black_box((i & 4095) as f64 * 0.01));
         acc_f += s + c;
     }
+
     let dt2 = monotonic_nanos().unwrap_or(0).saturating_sub(t2);
     if full {
         report(
@@ -115,6 +120,7 @@ fn main(args: ProcessArgs) -> i32 {
         0x5555_aaaa,
         0x9999,
     ]);
+
     let ub = U256([0x0fed_cba9_8765_4321, 0x1111_2222_3333_4444, 7, 0]);
     let t3 = monotonic_nanos().unwrap_or(0);
     for _ in 0..u_iters {
@@ -125,6 +131,7 @@ fn main(args: ProcessArgs) -> i32 {
         acc_u ^= w.0[0] ^ q.0[0] ^ r.0[0];
         ua = ua.wrapping_add(U256::ONE);
     }
+
     let dt3 = monotonic_nanos().unwrap_or(0).saturating_sub(t3);
     if full {
         report(b"u256_mul_div        ", dt3 / u_iters.max(1), b" ns/op");
@@ -134,12 +141,14 @@ fn main(args: ProcessArgs) -> i32 {
     let d1 = Decimal::parse("12345.6789").unwrap_or(Decimal::ONE);
     let d2 = Decimal::parse("0.0825").unwrap_or(Decimal::ONE);
     let t4 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..u_iters {
         let p = black_box(d1)
             .checked_mul(black_box(d2))
             .unwrap_or(Decimal::ZERO);
         acc_u ^= p.mantissa_u128() as u64;
     }
+
     let dt4 = monotonic_nanos().unwrap_or(0).saturating_sub(t4);
     if full {
         report(b"decimal_mul         ", dt4 / u_iters.max(1), b" ns/op");
@@ -151,11 +160,13 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(orig) = arena.alloc_zeroed::<u64>(sort_n) else {
         return 2;
     };
+
     let mut seed = 0x1234_5678_9abc_def0u64;
     for slot in orig.iter_mut() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         *slot = seed;
     }
+
     let Ok(work) = arena.alloc_zeroed::<u64>(sort_n) else {
         return 3;
     };
@@ -166,6 +177,7 @@ fn main(args: ProcessArgs) -> i32 {
         algo::pdqsort(black_box(work));
         acc_u ^= work[0] ^ work[sort_n - 1];
     }
+
     let dt5 = monotonic_nanos().unwrap_or(0).saturating_sub(t5);
     if full {
         report(
@@ -178,6 +190,7 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut rad_scratch) = arena.carve_scratch(128 * 1024, Align::CACHE_LINE) else {
         return 4;
     };
+
     let t6 = monotonic_nanos().unwrap_or(0);
     for _ in 0..sort_trials {
         let mut sc = rad_scratch.scope();
@@ -185,6 +198,7 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = algo::radix_sort_u64_in(black_box(work), &mut sc);
         acc_u ^= work[0] ^ work[sort_n - 1];
     }
+
     let dt6 = monotonic_nanos().unwrap_or(0).saturating_sub(t6);
     if full {
         report(

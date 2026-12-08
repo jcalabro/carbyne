@@ -48,6 +48,7 @@ impl Writer {
             if self.len == self.buf.len() {
                 self.flush();
             }
+
             self.buf[self.len] = b;
             self.len += 1;
         }
@@ -57,6 +58,7 @@ impl Writer {
         let mut tmp = [0u8; 24];
         let mut idx = tmp.len();
         let mut v = val;
+
         if v == 0 {
             idx -= 1;
             tmp[idx] = b'0';
@@ -72,6 +74,7 @@ impl Writer {
         for _ in digits..width {
             self.push_bytes(b" ");
         }
+
         self.push_bytes(&tmp[idx..]);
     }
 }
@@ -85,6 +88,7 @@ const fn sort_u64(samples: &mut [u64]) {
             samples[j] = samples[j - 1];
             j -= 1;
         }
+
         samples[j] = key;
         i += 1;
     }
@@ -127,11 +131,13 @@ fn is_full_mode(args: &ProcessArgs) -> bool {
     if args.env(b"CARBYNE_BENCH") == Some(b"full") {
         return true;
     }
+
     for arg in args.args() {
         if arg == b"--full" || arg == b"--bench" {
             return true;
         }
     }
+
     false
 }
 
@@ -141,6 +147,7 @@ fn bench_mmap_and_tlb(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
     } else {
         4 * 1024 * 1024
     };
+
     let trials = if full { 5usize } else { 2usize };
     let lookups = if full { 256_000u64 } else { 16_384u64 };
 
@@ -156,6 +163,7 @@ fn bench_mmap_and_tlb(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
     let mut map_4k = MemoryMap::with_config(bytes, base_cfg).map_err(|_| 17)?;
     let words_len_4k = map_4k.capacity() / 8;
     let mask_4k = words_len_4k - 1;
+
     let words_4k = {
         let mut arena_4k = map_4k.arena();
         arena_4k.alloc_zeroed::<u64>(words_len_4k).map_err(|_| 19)?
@@ -173,6 +181,7 @@ fn bench_mmap_and_tlb(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
         // On fragmented hosts, `kcompactd` may migrate movable 4K pages via temporary migration
         // PTEs (`ru_minflt`); demand-paging 256 MiB would incur 65,536 minor faults.
         let max_migration_faults = (bytes / args.page_size().max(4096)) as u64 / 64;
+
         if flt1.major != flt0.major || flt1.minor.saturating_sub(flt0.minor) > max_migration_faults
         {
             return Err(15);
@@ -195,6 +204,7 @@ fn bench_mmap_and_tlb(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
             1_000,
             b"us",
         );
+
         report_hist(
             out,
             b"dep_lookup_256mb_4k_base  ",
@@ -202,6 +212,7 @@ fn bench_mmap_and_tlb(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
             1_000,
             b"ns",
         );
+
         report_hist(
             out,
             b"dep_lookup_256mb_2m_thp   ",
@@ -233,6 +244,7 @@ fn run_dependent_chase_slice(words: &[u64], mask: usize, iters: u64) -> Result<u
         let v = words[idx];
         state = state.wrapping_add(v ^ 1);
     }
+
     let _ = black_box(state);
     let t1 = carbyne_sys::monotonic_nanos().map_err(|_| 21)?;
     Ok(t1.saturating_sub(t0))
@@ -289,6 +301,7 @@ fn bench_arena_and_scratch(args: &ProcessArgs, full: bool, out: &mut Writer) -> 
                 let d_slice = sc.alloc_zeroed::<u64>(slice_words).map_err(|_| 37)?;
                 let _ = black_box(d_slice[0]);
             }
+
             let d1 = carbyne_sys::monotonic_nanos().map_err(|_| 38)?;
             dirty_us[i] = d1.saturating_sub(d0);
         }
@@ -314,6 +327,7 @@ fn bench_arena_and_scratch(args: &ProcessArgs, full: bool, out: &mut Writer) -> 
                 let v = c[0].write(tick ^ 7);
                 acc = acc.wrapping_add(*v);
             }
+
             let _ = black_box(acc);
             let elapsed_ns = carbyne_sys::monotonic_nanos()
                 .map_err(|_| 43)?
@@ -330,6 +344,7 @@ fn bench_arena_and_scratch(args: &ProcessArgs, full: bool, out: &mut Writer) -> 
             1_000,
             b"ns",
         );
+
         report_hist(
             out,
             b"scratch_memset_zeroed_1mb ",
@@ -337,6 +352,7 @@ fn bench_arena_and_scratch(args: &ProcessArgs, full: bool, out: &mut Writer) -> 
             1_000,
             b"us",
         );
+
         report_hist(
             out,
             b"scratch_scope_tick_2alloc ",
@@ -357,6 +373,7 @@ fn pool_single_round(pool: &Pool<'_, Slot64>, count: usize) -> Result<(), i32> {
         let uninit = pool.acquire_one_uninit().ok_or(55)?;
         *slot = Some(uninit.write(Slot64([1; 8])));
     }
+
     let _ = black_box(&held);
     Ok(())
 }
@@ -368,6 +385,7 @@ fn pool_batch64_round(pool: &Pool<'_, Slot64>) -> Result<(), i32> {
     if got != 64 {
         return Err(56);
     }
+
     let _ = black_box(&batch);
     let _ = pool.release_batch(&mut batch);
     Ok(())
@@ -380,6 +398,7 @@ fn pool_batch64_uninit_round(pool: &Pool<'_, Slot64>) -> Result<(), i32> {
     if got != 64 {
         return Err(57);
     }
+
     let _ = black_box(&batch);
     let _ = pool.release_uninit_batch(&mut batch);
     Ok(())
@@ -410,6 +429,7 @@ fn bench_pool_throughput(args: &ProcessArgs, full: bool, out: &mut Writer) -> Re
         for _ in 0..rounds {
             pool_single_round(black_box(&pool), 64)?;
         }
+
         let t1 = carbyne_sys::monotonic_nanos().map_err(|_| 53)?;
         single_ps[s] = ((t1.saturating_sub(t0)) * 1_000) / items;
 
@@ -417,6 +437,7 @@ fn bench_pool_throughput(args: &ProcessArgs, full: bool, out: &mut Writer) -> Re
         for _ in 0..rounds {
             pool_batch64_round(black_box(&pool))?;
         }
+
         let b1 = carbyne_sys::monotonic_nanos().map_err(|_| 58)?;
         batch_copy_ps[s] = ((b1.saturating_sub(b0)) * 1_000) / items;
 
@@ -424,6 +445,7 @@ fn bench_pool_throughput(args: &ProcessArgs, full: bool, out: &mut Writer) -> Re
         for _ in 0..rounds {
             pool_batch64_uninit_round(black_box(&pool))?;
         }
+
         let u1 = carbyne_sys::monotonic_nanos().map_err(|_| 60)?;
         batch_uninit_ps[s] = ((u1.saturating_sub(u0)) * 1_000) / items;
     }
@@ -436,6 +458,7 @@ fn bench_pool_throughput(args: &ProcessArgs, full: bool, out: &mut Writer) -> Re
             1,
             b"ps",
         );
+
         report_hist(
             out,
             b"pool_batch64_copied_64B   ",
@@ -443,6 +466,7 @@ fn bench_pool_throughput(args: &ProcessArgs, full: bool, out: &mut Writer) -> Re
             1,
             b"ps",
         );
+
         report_hist(
             out,
             b"pool_batch64_uninit_64B   ",
@@ -482,6 +506,7 @@ fn bench_mem_routines(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
                 black_box(&*buf_b),
             ));
         }
+
         let _ = black_box(acc);
         let t1 = carbyne_sys::monotonic_nanos().map_err(|_| 74)?;
         cmp_ns[s] = t1.saturating_sub(t0) / iters;
@@ -495,6 +520,7 @@ fn bench_mem_routines(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
                 buf_len - 1,
             ));
         }
+
         let m1 = carbyne_sys::monotonic_nanos().map_err(|_| 76)?;
         move_back_ns[s] = m1.saturating_sub(m0) / iters;
     }
@@ -507,6 +533,7 @@ fn bench_mem_routines(args: &ProcessArgs, full: bool, out: &mut Writer) -> Resul
             1,
             b"ns",
         );
+
         report_hist(
             out,
             b"mem_move_backward_64kb    ",

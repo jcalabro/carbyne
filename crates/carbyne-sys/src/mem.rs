@@ -125,10 +125,12 @@ pub fn value_barrier_u64(mut v: u64) -> u64 {
             options(nomem, nostack, preserves_flags),
         );
     }
+
     #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
     {
         v = core::hint::black_box(v);
     }
+
     v
 }
 
@@ -211,6 +213,7 @@ unsafe fn zeroize_raw(dst: *mut u8, len: usize) {
             unsafe { ptr::write_volatile(slot, 0u8) };
             i += 1;
         }
+
         while i + 8 <= len {
             // SAFETY: `i + 8 <= len` and `dst.add(i)` is 8-byte aligned.
             let slot = unsafe { dst.add(i) }.cast::<u64>();
@@ -218,6 +221,7 @@ unsafe fn zeroize_raw(dst: *mut u8, len: usize) {
             unsafe { ptr::write_volatile(slot, 0u64) };
             i += 8;
         }
+
         while i < len {
             // SAFETY: `i < len`, so `dst.add(i)` is a valid writable byte.
             let slot = unsafe { dst.add(i) };
@@ -271,6 +275,7 @@ pub fn zeroize_slice<T: Copy>(dst: &mut [T], zero: T) {
         // SAFETY: `slot` is a valid, aligned, exclusively borrowed `T`.
         unsafe { ptr::write_volatile(slot, zero) };
     }
+
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
@@ -294,6 +299,7 @@ pub fn copy_bytes_to_uninit<'a>(dst: &'a mut [MaybeUninit<u8>], src: &[u8]) -> &
         let _ =
             unsafe { copy_nonoverlapping_bytes(dst.as_mut_ptr().cast::<u8>(), src.as_ptr(), n) };
     }
+
     // SAFETY: `dst[..n]` was just initialized from `src[..n]`.
     unsafe { dst.split_at_mut(n).0.assume_init_mut() }
 }
@@ -373,6 +379,7 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
             return Some(i);
         }
     }
+
     None
 }
 
@@ -562,6 +569,7 @@ pub fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
             return Some(i);
         }
     }
+
     None
 }
 
@@ -1131,6 +1139,7 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
         unsafe {
             copy_nonoverlapping_x86(dst, src, n);
         }
+
         dst
     }
 
@@ -1183,10 +1192,12 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
             unsafe {
                 ptr::write(dp, val);
             }
+
             // SAFETY: Prevents lowering to recursive `memcpy`.
             unsafe {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));
             }
+
             i = i.wrapping_add(1);
         }
 
@@ -1203,6 +1214,7 @@ unsafe fn copy_overlapping_x86(dst: *mut u8, src: *const u8, n: usize) {
         unsafe {
             copy_small_up_to_32_x86(dst, src, n);
         }
+
         return;
     }
 
@@ -1277,6 +1289,7 @@ unsafe fn copy_overlapping_aarch64(dst: *mut u8, src: *const u8, n: usize) {
         unsafe {
             copy_small_up_to_32_aarch64(dst, src, n);
         }
+
         return;
     }
 
@@ -1382,6 +1395,7 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
         unsafe {
             copy_overlapping_x86(dst, src, n);
         }
+
         dst
     }
 
@@ -1391,6 +1405,7 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
         unsafe {
             copy_overlapping_aarch64(dst, src, n);
         }
+
         dst
     }
 
@@ -1405,6 +1420,7 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
                 n,
             );
         }
+
         dst
     }
 
@@ -1427,6 +1443,7 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
                 unsafe {
                     ptr::write(dp, val);
                 }
+
                 // SAFETY: Prevents lowering to recursive `memmove`.
                 unsafe {
                     core::arch::asm!("", options(nomem, nostack, preserves_flags));
@@ -1445,10 +1462,12 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
                 unsafe {
                     ptr::write(dp, val);
                 }
+
                 // SAFETY: Prevents lowering to recursive `memmove`.
                 unsafe {
                     core::arch::asm!("", options(nomem, nostack, preserves_flags));
                 }
+
                 i = i.wrapping_add(1);
             }
         }
@@ -1696,6 +1715,7 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
         unsafe {
             fill_bytes_x86(dst, byte, n);
         }
+
         dst
     }
 
@@ -1705,6 +1725,7 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
         unsafe {
             fill_bytes_aarch64(dst, byte, n);
         }
+
         dst
     }
 
@@ -1714,6 +1735,7 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
         unsafe {
             ptr::write_bytes(dst, byte, n);
         }
+
         dst
     }
 
@@ -1727,10 +1749,12 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
             unsafe {
                 ptr::write(dp, byte);
             }
+
             // SAFETY: Prevents lowering to recursive `memset`.
             unsafe {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));
             }
+
             i = i.wrapping_add(1);
         }
 
@@ -1793,11 +1817,13 @@ fn compare_lt16(a: &[u8], b: &[u8]) -> i32 {
         if a0 != b0 {
             return diff_u64(a0, b0);
         }
+
         if let (Some(&t1), Some(&t2)) = (a.last_chunk::<8>(), b.last_chunk::<8>()) {
             let a1 = u64::from_ne_bytes(t1);
             let b1 = u64::from_ne_bytes(t2);
             return if a1 == b1 { 0 } else { diff_u64(a1, b1) };
         }
+
         return 0;
     }
 
@@ -1807,11 +1833,13 @@ fn compare_lt16(a: &[u8], b: &[u8]) -> i32 {
         if a0 != b0 {
             return diff_u32(a0, b0);
         }
+
         if let (Some(&t1), Some(&t2)) = (a.last_chunk::<4>(), b.last_chunk::<4>()) {
             let a1 = u32::from_ne_bytes(t1);
             let b1 = u32::from_ne_bytes(t2);
             return if a1 == b1 { 0 } else { diff_u32(a1, b1) };
         }
+
         return 0;
     }
 
@@ -2050,6 +2078,7 @@ fn compare_ge16_portable(s1: &[u8], s2: &[u8]) -> i32 {
         let bw = u128::from_ne_bytes(t2);
         return if aw == bw { 0 } else { diff_u128(aw, bw) };
     }
+
     0
 }
 
@@ -2307,6 +2336,7 @@ pub unsafe fn c_string_len(s: *const u8) -> usize {
 
 #[cfg(all(target_os = "linux", not(miri), not(feature = "hosted")))]
 static AUXV_HWCAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(all(target_os = "linux", not(miri), not(feature = "hosted")))]
 static AUXV_HWCAP2: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 

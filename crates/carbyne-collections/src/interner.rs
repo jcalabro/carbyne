@@ -96,10 +96,12 @@ impl<'a, S> StringInterner<'a, S> {
         if max_bytes > u32::MAX as usize {
             return Err(AllocError::LayoutOverflow);
         }
+
         let num_buckets = bucket_table_len(max_strings)?;
         let bytes = FixedVec::new_in(arena, max_bytes)?;
         let spans = FixedVec::new_in(arena, max_strings)?;
         let buckets = arena.alloc_copied(num_buckets, EMPTY_BUCKET)?;
+
         Ok(Self {
             bytes,
             spans,
@@ -184,17 +186,20 @@ impl<S: BuildHasher> StringInterner<'_, S> {
         if self.buckets.is_empty() {
             return None;
         }
+
         let mask = self.buckets.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut slot = (hash as usize) & mask;
         let spans = self.spans.as_slice();
         let bytes = self.bytes.as_slice();
         let target = s.as_bytes();
+
         for _ in 0..self.buckets.len() {
             let idx = *self.buckets.get(slot)?;
             if idx == EMPTY_BUCKET {
                 return Some((slot, None));
             }
+
             if let Some(span) = spans.get(idx as usize)
                 && span.hash == hash
                 && span.len as usize == target.len()
@@ -205,8 +210,10 @@ impl<S: BuildHasher> StringInterner<'_, S> {
                     return Some((slot, Some(idx)));
                 }
             }
+
             slot = (slot + 1) & mask;
         }
+
         None
     }
 
@@ -218,6 +225,7 @@ impl<S: BuildHasher> StringInterner<'_, S> {
         let (_, Some(idx)) = self.probe(hash, s)? else {
             return None;
         };
+
         Sym::from_index(idx)
     }
 
@@ -229,14 +237,17 @@ impl<S: BuildHasher> StringInterner<'_, S> {
         if self.buckets.is_empty() {
             return Err(CapError);
         }
+
         let hash = hash_value(&self.hasher, s);
         let (slot, found) = self.probe(hash, s).ok_or(CapError)?;
         if let Some(idx) = found {
             return Sym::from_index(idx).ok_or(CapError);
         }
+
         if self.spans.is_full() || s.len() > self.bytes.remaining() {
             return Err(CapError);
         }
+
         let offset = self.bytes.len() as u32;
         let len = u32::try_from(s.len()).map_err(|_| CapError)?;
         let new_idx = self.spans.len() as u32;
@@ -248,6 +259,7 @@ impl<S: BuildHasher> StringInterner<'_, S> {
         if let Some(b) = self.buckets.get_mut(slot) {
             *b = new_idx;
         }
+
         Ok(sym)
     }
 }

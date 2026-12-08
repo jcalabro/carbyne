@@ -84,9 +84,11 @@ const fn pow5_factor(mut value: u64) -> u32 {
         if r != 0 {
             break;
         }
+
         value = q;
         count += 1;
     }
+
     count
 }
 
@@ -160,6 +162,7 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
             (1u64 << DOUBLE_MANTISSA_BITS) | ieee_mantissa,
         )
     };
+
     let even = (m2 & 1) == 0;
     let accept_bounds = even;
 
@@ -181,6 +184,7 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
         let i = (-e2 + q as i32 + k) as u32;
         let mul = POW5_INV_SPLIT.get(q as usize).copied().unwrap_or((0, 0));
         (vm, vr, vp) = mul_shift_all64(m2, mul, i, mm_shift);
+
         if q <= 21 {
             if mv.is_multiple_of(5) {
                 vr_is_trailing_zeros = multiple_of_power_of_5(mv, q);
@@ -200,6 +204,7 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
         #[allow(clippy::cast_sign_loss)]
         let mul = POW5_SPLIT.get(i as usize).copied().unwrap_or((0, 0));
         (vm, vr, vp) = mul_shift_all64(m2, mul, j, mm_shift);
+
         if q <= 1 {
             vr_is_trailing_zeros = true;
             if accept_bounds {
@@ -222,6 +227,7 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
             if vp_div10 <= vm_div10 {
                 break;
             }
+
             let vm_mod10 = (vm % 10) as u32;
             let vr_div10 = vr / 10;
             #[allow(clippy::cast_possible_truncation)]
@@ -234,6 +240,7 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
             vm = vm_div10;
             removed += 1;
         }
+
         if vm_is_trailing_zeros {
             loop {
                 let vm_div10 = vm / 10;
@@ -241,6 +248,7 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
                 if vm_mod10 != 0 {
                     break;
                 }
+
                 let vp_div10 = vp / 10;
                 let vr_div10 = vr / 10;
                 #[allow(clippy::cast_possible_truncation)]
@@ -253,9 +261,11 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
                 removed += 1;
             }
         }
+
         if vr_is_trailing_zeros && last_removed_digit == 5 && (vr & 1) == 0 {
             last_removed_digit = 4;
         }
+
         vr + u64::from(
             (vr == vm && (!accept_bounds || !vm_is_trailing_zeros)) || last_removed_digit >= 5,
         )
@@ -263,6 +273,7 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
         let mut round_up = false;
         let vp_div100 = vp / 100;
         let vm_div100 = vm / 100;
+
         if vp_div100 > vm_div100 {
             let vr_div100 = vr / 100;
             let vr_mod100 = vr % 100;
@@ -272,12 +283,14 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
             vm = vm_div100;
             removed += 2;
         }
+
         loop {
             let vp_div10 = vp / 10;
             let vm_div10 = vm / 10;
             if vp_div10 <= vm_div10 {
                 break;
             }
+
             let vr_div10 = vr / 10;
             let vr_mod10 = vr % 10;
             round_up = vr_mod10 >= 5;
@@ -286,6 +299,7 @@ fn ryu_d2d(ieee_mantissa: u64, ieee_exponent: u32) -> (u64, i32) {
             vm = vm_div10;
             removed += 1;
         }
+
         vr + u64::from(vr == vm || round_up)
     };
 
@@ -313,6 +327,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
             u64::from((1u32 << FLOAT_MANTISSA_BITS) | ieee_mantissa),
         )
     };
+
     let even = (m2 & 1) == 0;
     let accept_bounds = even;
     let mv = 4 * m2;
@@ -333,6 +348,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
         let i = (-e2 + q as i32 + k) as u32;
         let mul = POW5_INV_SPLIT.get(q as usize).copied().unwrap_or((0, 0));
         (vm, vr, vp) = mul_shift_all64(m2, mul, i, mm_shift);
+
         if q <= 9 {
             if mv.is_multiple_of(5) {
                 vr_is_trailing_zeros = multiple_of_power_of_5(mv, q);
@@ -352,6 +368,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
         #[allow(clippy::cast_sign_loss)]
         let mul = POW5_SPLIT.get(i as usize).copied().unwrap_or((0, 0));
         (vm, vr, vp) = mul_shift_all64(m2, mul, j, mm_shift);
+
         if q <= 1 {
             vr_is_trailing_zeros = true;
             if accept_bounds {
@@ -374,6 +391,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
             if vp_div10 <= vm_div10 {
                 break;
             }
+
             let vm_mod10 = (vm % 10) as u32;
             let vr_div10 = vr / 10;
             #[allow(clippy::cast_possible_truncation)]
@@ -386,6 +404,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
             vm = vm_div10;
             removed += 1;
         }
+
         if vm_is_trailing_zeros {
             loop {
                 let vm_div10 = vm / 10;
@@ -393,6 +412,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
                 if vm_mod10 != 0 {
                     break;
                 }
+
                 let vp_div10 = vp / 10;
                 let vr_div10 = vr / 10;
                 #[allow(clippy::cast_possible_truncation)]
@@ -405,9 +425,11 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
                 removed += 1;
             }
         }
+
         if vr_is_trailing_zeros && last_removed_digit == 5 && (vr & 1) == 0 {
             last_removed_digit = 4;
         }
+
         vr + u64::from(
             (vr == vm && (!accept_bounds || !vm_is_trailing_zeros)) || last_removed_digit >= 5,
         )
@@ -418,6 +440,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
             if vp_div10 <= vm_div10 {
                 break;
             }
+
             let vr_div10 = vr / 10;
             #[allow(clippy::cast_possible_truncation)]
             let vr_mod10 = (vr % 10) as u8;
@@ -427,6 +450,7 @@ fn ryu_f2d(ieee_mantissa: u32, ieee_exponent: u32) -> (u64, i32) {
             vm = vm_div10;
             removed += 1;
         }
+
         vr + u64::from(vr == vm || last_removed_digit >= 5)
     };
 
@@ -447,6 +471,7 @@ fn format_decimal_into(
     let n_digits = decimal_length17(mant) as usize;
     let mut v = mant;
     let mut i = n_digits;
+
     while i > 0 {
         i -= 1;
         if let Some(slot) = digits.get_mut(i) {
@@ -455,6 +480,7 @@ fn format_decimal_into(
                 *slot = b'0' + (v % 10) as u8;
             }
         }
+
         v /= 10;
     }
 
@@ -471,6 +497,7 @@ fn format_decimal_into(
         if let Some(int_part) = dslice.get(..int_len) {
             let _ = out.put_slice(int_part)?;
         }
+
         let frac_part = dslice.get(int_len..).unwrap_or(&[]);
         if frac_part.is_empty() {
             let _ = out.put_slice(b".0")?;
@@ -486,6 +513,7 @@ fn format_decimal_into(
         for _ in 0..zeros {
             let _ = out.put_slice(b"0")?;
         }
+
         let _ = out.put_slice(dslice)?;
     } else if (0..=15).contains(&sci_exp) && exp >= 0 {
         // Plain integer-like form: `12300.0`
@@ -495,18 +523,21 @@ fn format_decimal_into(
         for _ in 0..zeros {
             let _ = out.put_slice(b"0")?;
         }
+
         let _ = out.put_slice(b".0")?;
     } else {
         // Scientific notation: `1.23e45`
         if let Some(&first) = dslice.first() {
             let _ = out.put_slice(&[first])?;
         }
+
         if n_digits > 1
             && let Some(rest) = dslice.get(1..)
         {
             let _ = out.put_slice(b".")?;
             let _ = out.put_slice(rest)?;
         }
+
         let _ = out.put_slice(b"e")?;
         let _ = out.put_dec_i64(i64::from(sci_exp))?;
     }
@@ -523,6 +554,7 @@ pub fn format_f64(value: f64, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     if res.is_err() {
         out.truncate(saved);
     }
+
     res
 }
 
@@ -540,8 +572,10 @@ fn format_f64_inner(value: f64, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
         } else {
             let _ = out.put_slice(b"inf")?;
         }
+
         return Ok(());
     }
+
     if ieee_exp == 0 && ieee_mant == 0 {
         let _ = out.put_slice(if neg { b"-0.0" } else { b"0.0" })?;
         return Ok(());
@@ -558,6 +592,7 @@ pub fn format_f32(value: f32, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
     if res.is_err() {
         out.truncate(saved);
     }
+
     res
 }
 
@@ -575,8 +610,10 @@ fn format_f32_inner(value: f32, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
         } else {
             let _ = out.put_slice(b"inf")?;
         }
+
         return Ok(());
     }
+
     if ieee_exp == 0 && ieee_mant == 0 {
         let _ = out.put_slice(if neg { b"-0.0" } else { b"0.0" })?;
         return Ok(());
@@ -604,6 +641,7 @@ fn parse_decimal_syntax(bytes: &[u8]) -> Result<ParsedDecimal<'_>, FloatParseErr
     if bytes.is_empty() {
         return Err(FloatParseError::Empty);
     }
+
     let mut pos = 0usize;
     let neg = match bytes.first().copied() {
         Some(b'-') => {
@@ -628,6 +666,7 @@ fn parse_decimal_syntax(bytes: &[u8]) -> Result<ParsedDecimal<'_>, FloatParseErr
         if d > 9 {
             break;
         }
+
         if sig_digits == 0 && d == 0 {
             // Skip leading zeros
         } else if sig_digits < 19 {
@@ -637,10 +676,13 @@ fn parse_decimal_syntax(bytes: &[u8]) -> Result<ParsedDecimal<'_>, FloatParseErr
             if d != 0 {
                 truncated = true;
             }
+
             extra_int_zeros += 1;
         }
+
         pos += 1;
     }
+
     let int_end = pos;
 
     let mut frac_start = pos;
@@ -655,6 +697,7 @@ fn parse_decimal_syntax(bytes: &[u8]) -> Result<ParsedDecimal<'_>, FloatParseErr
             if d > 9 {
                 break;
             }
+
             if sig_digits == 0 && d == 0 {
                 frac_shift -= 1;
             } else if sig_digits < 19 {
@@ -664,8 +707,10 @@ fn parse_decimal_syntax(bytes: &[u8]) -> Result<ParsedDecimal<'_>, FloatParseErr
             } else if d != 0 {
                 truncated = true;
             }
+
             pos += 1;
         }
+
         frac_end = pos;
     }
 
@@ -689,20 +734,25 @@ fn parse_decimal_syntax(bytes: &[u8]) -> Result<ParsedDecimal<'_>, FloatParseErr
             }
             _ => false,
         };
+
         let exp_start = pos;
         while let Some(&b) = bytes.get(pos) {
             let d = b.wrapping_sub(b'0');
             if d > 9 {
                 break;
             }
+
             if exp_val < 1_000_000 {
                 exp_val = exp_val * 10 + i64::from(d);
             }
+
             pos += 1;
         }
+
         if pos == exp_start {
             return Err(FloatParseError::InvalidSyntax);
         }
+
         if exp_neg {
             exp_val = -exp_val;
         }
@@ -756,6 +806,7 @@ fn try_eisel_lemire_f64(w: u64, q: i64) -> Option<f64> {
     if !(-291..=308).contains(&q) || w == 0 {
         return None;
     }
+
     #[allow(clippy::cast_possible_truncation)]
     let q32 = q as i32;
     let (p5_hi, p5_lo) = eisel_lemire_pow5(q32)?;
@@ -790,11 +841,13 @@ fn try_eisel_lemire_f64(w: u64, q: i64) -> Option<f64> {
     // Defer exact midpoint ties (including `±16` `lo` margin) to exact fallback.
     let round_mask = (1u64 << (upperbit + 9)) - 1;
     let round_rem = hi & round_mask;
+
     if (m & 1) == 1
         && (round_rem == 0 && lo <= 16 || round_rem == round_mask && lo >= u64::MAX - 16)
     {
         return None;
     }
+
     // Reject subnormal boundary or overflow edge to exact fallback for simplicity and 100% accuracy.
     if exp2 <= 0 || exp2 >= 2047 {
         return None;
@@ -821,6 +874,7 @@ fn try_eisel_lemire_f32(w: u64, q: i64) -> Option<f32> {
     if !(-65..=45).contains(&q) || w == 0 {
         return None;
     }
+
     #[allow(clippy::cast_possible_truncation)]
     let q32 = q as i32;
     let (p5_hi, p5_lo) = eisel_lemire_pow5(q32)?;
@@ -850,11 +904,13 @@ fn try_eisel_lemire_f32(w: u64, q: i64) -> Option<f32> {
     let mut exp2 = ((217_706i64 * q) >> 16) + 63 - i64::from(lz) + i64::from(upperbit) + 127;
     let round_mask = (1u64 << (upperbit + 38)) - 1;
     let round_rem = hi & round_mask;
+
     if (m & 1) == 1
         && (round_rem == 0 && lo <= 16 || round_rem == round_mask && lo >= u64::MAX - 16)
     {
         return None;
     }
+
     if exp2 <= 0 || exp2 >= 255 {
         return None;
     }
@@ -903,12 +959,14 @@ impl StackDecimal {
             if !started && d == 0 {
                 continue;
             }
+
             started = true;
             int_count = int_count.saturating_add(1);
             if dec.len < 768 {
                 if let Some(slot) = dec.digits.get_mut(dec.len) {
                     *slot = d;
                 }
+
                 dec.len += 1;
             } else if d != 0 {
                 dec.truncated = true;
@@ -922,11 +980,13 @@ impl StackDecimal {
                 leading_frac_zeros = leading_frac_zeros.saturating_add(1);
                 continue;
             }
+
             started = true;
             if dec.len < 768 {
                 if let Some(slot) = dec.digits.get_mut(dec.len) {
                     *slot = d;
                 }
+
                 dec.len += 1;
             } else if d != 0 {
                 dec.truncated = true;
@@ -943,6 +1003,7 @@ impl StackDecimal {
         } else {
             -leading_frac_zeros
         };
+
         dec.decimal_point = base_dp;
         dec
     }
@@ -960,9 +1021,11 @@ impl StackDecimal {
         const POW2_DEC_ADD: [usize; 29] = [
             0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 9, 9,
         ];
+
         if self.len == 0 {
             return;
         }
+
         let add = POW2_DEC_ADD.get(shift as usize).copied().unwrap_or(1);
         let new_cap = (self.len + add).min(780);
         // Shift digits right by `add` to make room for carry digits.
@@ -974,8 +1037,10 @@ impl StackDecimal {
                     self.truncated = true;
                 }
             }
+
             self.len = drop_from;
         }
+
         let mut i = self.len;
         while i > 0 {
             i -= 1;
@@ -984,6 +1049,7 @@ impl StackDecimal {
                 *slot = val;
             }
         }
+
         for z in 0..add {
             if let Some(slot) = self.digits.get_mut(z) {
                 *slot = 0;
@@ -996,14 +1062,17 @@ impl StackDecimal {
             idx -= 1;
             let d = u64::from(self.digits.get(idx).copied().unwrap_or(0));
             let v = (d << shift) + carry;
+
             if let Some(slot) = self.digits.get_mut(idx) {
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     *slot = (v % 10) as u8;
                 }
             }
+
             carry = v / 10;
         }
+
         invariant!(carry == 0);
 
         // Strip any unused leading zeros from `add`.
@@ -1011,6 +1080,7 @@ impl StackDecimal {
         while lead < new_cap && self.digits.get(lead).copied() == Some(0) {
             lead += 1;
         }
+
         let total = self.len + add;
         if lead > 0 && lead < total {
             let new_len = total - lead;
@@ -1020,22 +1090,27 @@ impl StackDecimal {
                     *slot = v;
                 }
             }
+
             self.len = new_len;
         } else {
             self.len = total;
         }
+
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         {
             self.decimal_point += (add - lead) as i32;
         }
+
         if self.len > 768 {
             for j in 768..self.len {
                 if self.digits.get(j).copied().unwrap_or(0) != 0 {
                     self.truncated = true;
                 }
             }
+
             self.len = 768;
         }
+
         while self.len > 0 && self.digits.get(self.len - 1).copied() == Some(0) {
             self.len -= 1;
         }
@@ -1046,6 +1121,7 @@ impl StackDecimal {
         if self.len == 0 {
             return;
         }
+
         let mut rem = 0u64;
         let mut read = 0usize;
         let mut write = 0usize;
@@ -1057,14 +1133,17 @@ impl StackDecimal {
             } else {
                 0
             };
+
             read += 1;
             let cur = rem * 10 + d;
             let q = cur >> shift;
             rem = cur & mask;
+
             if write == 0 && q == 0 {
                 self.decimal_point -= 1;
                 continue;
             }
+
             if write < 768 {
                 if let Some(slot) = self.digits.get_mut(write) {
                     #[allow(clippy::cast_possible_truncation)]
@@ -1072,12 +1151,14 @@ impl StackDecimal {
                         *slot = q as u8;
                     }
                 }
+
                 write += 1;
             } else if q != 0 || rem != 0 {
                 self.truncated = true;
                 break;
             }
         }
+
         self.len = write;
         while self.len > 0 && self.digits.get(self.len - 1).copied() == Some(0) {
             self.len -= 1;
@@ -1093,8 +1174,10 @@ impl StackDecimal {
                     return 1;
                 }
             }
+
             return 0;
         }
+
         #[allow(clippy::cast_sign_loss)]
         let dp = self.decimal_point as usize;
         let mut acc = 0u64;
@@ -1104,14 +1187,17 @@ impl StackDecimal {
             } else {
                 0
             });
+
             acc = acc * 10 + d;
         }
+
         // Check fractional part starting at `dp`
         let frac0 = if dp < self.len {
             self.digits.get(dp).copied().unwrap_or(0)
         } else {
             0
         };
+
         if frac0 > 5 {
             acc += 1;
         } else if frac0 == 5 {
@@ -1120,6 +1206,7 @@ impl StackDecimal {
                 acc += 1;
             }
         }
+
         acc
     }
 
@@ -1128,11 +1215,13 @@ impl StackDecimal {
         if self.len == 0 {
             return 0;
         }
+
         // Quick bounds check: `f64` max ~ 1.8e308, min subnormal ~ 5e-324.
         if self.decimal_point > 320 {
             #[allow(clippy::cast_sign_loss)]
             return (max_exp as u64) << mantissa_bits;
         }
+
         if self.decimal_point < -340 {
             return 0;
         }
@@ -1145,18 +1234,22 @@ impl StackDecimal {
             } else {
                 self.decimal_point.cast_unsigned().min(28)
             };
+
             self.right_shift(shift);
             exp2 += shift.cast_signed();
         }
+
         while self.decimal_point <= 0 {
             let shift = if self.decimal_point < -10 {
                 28
             } else {
                 (-self.decimal_point + 1).cast_unsigned().min(28)
             };
+
             self.left_shift(shift);
             exp2 -= shift.cast_signed();
         }
+
         // Now `value` is in `[1, 10)`. Fine-tune into `[1, 2)`.
         while self.decimal_point > 1
             || (self.decimal_point == 1 && self.digits.first().copied().unwrap_or(0) >= 2)
@@ -1178,6 +1271,7 @@ impl StackDecimal {
             if s < -2 {
                 return 0;
             }
+
             biased_exp = 0;
             s
         } else {
@@ -1242,21 +1336,27 @@ fn parse_raw_exponent(bytes: &[u8]) -> i64 {
                 }
                 _ => false,
             };
+
             let mut val = 0i64;
             while let Some(&b) = bytes.get(i) {
                 let d = b.wrapping_sub(b'0');
                 if d > 9 {
                     break;
                 }
+
                 if val < 1_000_000 {
                     val = val * 10 + i64::from(d);
                 }
+
                 i += 1;
             }
+
             return if neg { -val } else { val };
         }
+
         i += 1;
     }
+
     0
 }
 
@@ -1268,15 +1368,19 @@ const fn parse_special_f64(bytes: &[u8]) -> Option<f64> {
     {
         return Some(f64::INFINITY);
     }
+
     if bytes.eq_ignore_ascii_case(b"-inf") || bytes.eq_ignore_ascii_case(b"-infinity") {
         return Some(f64::NEG_INFINITY);
     }
+
     if bytes.eq_ignore_ascii_case(b"nan") || bytes.eq_ignore_ascii_case(b"+nan") {
         return Some(f64::NAN);
     }
+
     if bytes.eq_ignore_ascii_case(b"-nan") {
         return Some(-f64::NAN);
     }
+
     None
 }
 
@@ -1300,14 +1404,17 @@ fn try_clinger_f64(w: u64, q: i64) -> Option<f64> {
     if w > ((1u64 << 53) - 1) {
         return None;
     }
+
     if (0..=22).contains(&q) {
         let p = POW10_F64.get(q as usize).copied()?;
         return Some((w as f64) * p);
     }
+
     if (-22..0).contains(&q) {
         let p = POW10_F64.get((-q) as usize).copied()?;
         return Some((w as f64) / p);
     }
+
     None
 }
 
@@ -1322,14 +1429,17 @@ fn try_clinger_f32(w: u64, q: i64) -> Option<f32> {
     if w > ((1u64 << 24) - 1) {
         return None;
     }
+
     if (0..=10).contains(&q) {
         let p = POW10_F32.get(q as usize).copied()?;
         return Some((w as f32) * p);
     }
+
     if (-10..0).contains(&q) {
         let p = POW10_F32.get((-q) as usize).copied()?;
         return Some((w as f32) / p);
     }
+
     None
 }
 
@@ -1338,6 +1448,7 @@ pub fn parse_f64(bytes: &[u8]) -> Result<f64, FloatParseError> {
     if bytes.is_empty() {
         return Err(FloatParseError::Empty);
     }
+
     if let Some(v) = parse_special_f64(bytes) {
         return Ok(v);
     }
@@ -1351,6 +1462,7 @@ pub fn parse_f64(bytes: &[u8]) -> Result<f64, FloatParseError> {
         if let Some(val) = try_clinger_f64(parsed.mantissa, parsed.exp10) {
             return Ok(if parsed.neg { -val } else { val });
         }
+
         if let Some(val) = try_eisel_lemire_f64(parsed.mantissa, parsed.exp10) {
             return Ok(if parsed.neg { -val } else { val });
         }
@@ -1362,6 +1474,7 @@ pub fn parse_f64(bytes: &[u8]) -> Result<f64, FloatParseError> {
     if parsed.neg {
         bits |= 1u64 << 63;
     }
+
     Ok(f64::from_bits(bits))
 }
 
@@ -1370,6 +1483,7 @@ pub fn parse_f32(bytes: &[u8]) -> Result<f32, FloatParseError> {
     if bytes.is_empty() {
         return Err(FloatParseError::Empty);
     }
+
     if let Some(v) = parse_special_f64(bytes) {
         if v.is_nan() {
             return Ok(if v.is_sign_negative() {
@@ -1378,6 +1492,7 @@ pub fn parse_f32(bytes: &[u8]) -> Result<f32, FloatParseError> {
                 f32::from_bits(0x7FC0_0000)
             });
         }
+
         #[allow(clippy::cast_possible_truncation)]
         return Ok(v as f32);
     }
@@ -1391,6 +1506,7 @@ pub fn parse_f32(bytes: &[u8]) -> Result<f32, FloatParseError> {
         if let Some(val) = try_clinger_f32(parsed.mantissa, parsed.exp10) {
             return Ok(if parsed.neg { -val } else { val });
         }
+
         if let Some(val) = try_eisel_lemire_f32(parsed.mantissa, parsed.exp10) {
             return Ok(if parsed.neg { -val } else { val });
         }
@@ -1404,5 +1520,6 @@ pub fn parse_f32(bytes: &[u8]) -> Result<f32, FloatParseError> {
     if parsed.neg {
         bits |= 1u32 << 31;
     }
+
     Ok(f32::from_bits(bits))
 }

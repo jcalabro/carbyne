@@ -51,15 +51,20 @@ use crate::wire::SignatureScheme;
 
 /// Maximum certificate chain depth verified (leaf + intermediates + root).
 pub const MAX_CHAIN_DEPTH: usize = 8;
+
 /// Maximum cryptographic signature verifications allowed across all DFS path-building attempts
 /// on a single `verify_cert_chain` call (bounds adversarial cross-sign graph amplification).
 pub const MAX_PATH_SIGNATURE_CHECKS: u8 = 16;
+
 /// Default clock-skew tolerance applied to OCSP `thisUpdate` / `nextUpdate` freshness checks (`5m`).
 pub const OCSP_CLOCK_SKEW_SECS: i64 = 300;
+
 /// Maximum age allowed for an OCSP `SingleResponse` that omits `nextUpdate` (`7d`).
 const OCSP_MAX_AGE_WITHOUT_NEXT_UPDATE_SECS: i64 = 7 * 86_400;
+
 /// Maximum extensions inspected per X.509 certificate.
 const MAX_EXTENSIONS: usize = 32;
+
 /// Maximum permitted/excluded subtrees per `NameConstraints` extension.
 const MAX_CONSTRAINTS: usize = 16;
 
@@ -85,6 +90,7 @@ const OID_EKU_ANY: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
 const OID_OCSP_BASIC: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
 const OID_EXT_OCSP_NOCHECK: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x05];
 const OID_SHA1: &[u8] = &[0x2B, 0x0E, 0x03, 0x02, 0x1A]; // 1.3.14.3.2.26 (`id-sha1`)
+
 #[cfg(feature = "native-crypto")]
 const OID_ATTR_CN: &[u8] = &[0x55, 0x04, 0x03]; // 2.5.4.3
 
@@ -93,6 +99,7 @@ const OID_ATTR_CN: &[u8] = &[0x55, 0x04, 0x03]; // 2.5.4.3
 pub enum VerifyPurpose<'a> {
     /// TLS server authentication — always binds verification to a validated [`ServerName`].
     ServerAuth(&'a ServerName),
+
     /// TLS mTLS client authentication.
     ClientAuth,
 }
@@ -116,11 +123,14 @@ impl ServerName {
             if !matches!(ip, IpAddr::V6(_)) {
                 return Err(X509Error::InvalidServerName);
             }
+
             return Ok(Self::Ip(ip));
         }
+
         if let Ok(ip) = IpAddr::parse_str(input) {
             return Ok(Self::Ip(ip));
         }
+
         let name = DnsName::parse_hostname(input).map_err(|_| X509Error::InvalidServerName)?;
         for label in name.as_str().split('.') {
             if label.len() >= 4
@@ -132,6 +142,7 @@ impl ServerName {
                 return Err(X509Error::InvalidServerName);
             }
         }
+
         Ok(Self::Dns(name))
     }
 
@@ -248,6 +259,7 @@ pub enum CertSigAlg {
     EcdsaSha384,
     EcdsaSha512,
     RsaPkcs1(ProviderRsaHash),
+
     RsaPss {
         hash: ProviderRsaHash,
         salt_len: usize,
@@ -430,9 +442,11 @@ impl<C: CryptoProvider> CertPublicKeyWith<C> {
         if !scheme.allowed_in_cert_verify() {
             return Err(X509Error::UnsupportedAlgorithm);
         }
+
         let Some(p_scheme) = map_tls_scheme(scheme) else {
             return Err(X509Error::UnsupportedAlgorithm);
         };
+
         C::verify_tls_cert_verify(&self.0, p_scheme, content, signature)
             .map_err(map_provider_verify_err)
     }
@@ -482,10 +496,12 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
         if v_bytes.len() != 1 {
             return Err(X509Error::InvalidVersion);
         }
+
         let v = v_bytes.first().copied().unwrap_or(0);
         if v > 2 {
             return Err(X509Error::InvalidVersion);
         }
+
         v
     } else {
         0
@@ -519,6 +535,7 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
         let na = parse_x509_time(vr)?;
         Ok((nb, na))
     })?;
+
     if not_before > not_after {
         return Err(X509Error::InvalidTime);
     }
@@ -544,13 +561,16 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
         if version == 0 {
             return Err(X509Error::InvalidVersion);
         }
+
         let uid = tr.read_tagged(tag::context_primitive(1))?;
         validate_implicit_bit_string(uid)?;
     }
+
     if tr.peek_tag() == Some(tag::context_primitive(2)) {
         if version == 0 {
             return Err(X509Error::InvalidVersion);
         }
+
         let uid = tr.read_tagged(tag::context_primitive(2))?;
         validate_implicit_bit_string(uid)?;
     }
@@ -577,12 +597,15 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
         if version != 2 {
             return Err(X509Error::InvalidVersion);
         }
+
         let ext_seq = tr.read_nested(tag::context_constructed(3), |er| {
             er.read_tagged(tag::SEQUENCE)
         })?;
+
         if ext_seq.is_empty() {
             return Err(X509Error::InvalidExtension);
         }
+
         let mut er = DerReader::new(ext_seq);
         let mut seen_oids: InlineVec<&[u8], MAX_EXTENSIONS> = InlineVec::new();
         while !er.is_empty() {
@@ -592,9 +615,11 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
             if seen_oids.as_slice().contains(&ext_oid) {
                 return Err(X509Error::DuplicateExtension);
             }
+
             if seen_oids.try_push(ext_oid).is_err() {
                 return Err(X509Error::InvalidExtension);
             }
+
             let critical = if xr.peek_tag() == Some(tag::BOOLEAN) {
                 let c = xr.read_bool()?;
                 // DER default value (false) must not be explicitly encoded; still tolerate non-critical?
@@ -602,10 +627,12 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
                 if !c {
                     return Err(X509Error::InvalidExtension);
                 }
+
                 true
             } else {
                 false
             };
+
             let val = xr.read_octet_string()?;
             xr.finish()?;
 
@@ -629,11 +656,13 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
                 if critical {
                     return Err(X509Error::InvalidExtension);
                 }
+
                 ski = Some(parse_ski_der(val)?);
             } else if ext_oid == OID_EXT_AKI {
                 if critical {
                     return Err(X509Error::InvalidExtension);
                 }
+
                 aki = parse_aki_der(val)?;
             } else if ext_oid == OID_EXT_OCSP_NOCHECK {
                 if !val.is_empty() {
@@ -641,6 +670,7 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
                     nr.read_null()?;
                     nr.finish()?;
                 }
+
                 has_ocsp_nocheck = true;
             } else if ext_oid == OID_EXT_SAN {
                 // Validate SAN SEQUENCE structure eagerly.
@@ -654,31 +684,37 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
                 if critical {
                     return Err(X509Error::InvalidExtension);
                 }
+
                 validate_aia_der(val)?;
             } else if ext_oid == OID_EXT_CRL_DP {
                 if critical {
                     return Err(X509Error::UnknownCriticalExtension);
                 }
+
                 validate_crl_dp_der(val)?;
             } else if ext_oid == OID_EXT_CERT_POLICIES {
                 if critical {
                     return Err(X509Error::UnknownCriticalExtension);
                 }
+
                 validate_cert_policies_der(val)?;
             } else if ext_oid == OID_EXT_POLICY_MAPPINGS {
                 if critical {
                     return Err(X509Error::UnknownCriticalExtension);
                 }
+
                 validate_policy_mappings_der(val)?;
             } else if ext_oid == OID_EXT_POLICY_CONSTRAINTS {
                 if critical {
                     return Err(X509Error::UnknownCriticalExtension);
                 }
+
                 validate_policy_constraints_der(val)?;
             } else if ext_oid == OID_EXT_INHIBIT_ANY_POLICY {
                 if critical {
                     return Err(X509Error::UnknownCriticalExtension);
                 }
+
                 let mut ir = DerReader::new(val);
                 let _ = ir.read_positive_integer()?;
                 ir.finish()?;
@@ -687,6 +723,7 @@ pub fn parse_cert_der(raw_der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
             }
         }
     }
+
     tr.finish()?;
 
     // RFC 5280 §4.1.2.6 / §4.2.1.6: if `subject` is empty, `cA` must be false and `SAN` must be critical.
@@ -734,12 +771,14 @@ fn validate_x509_name_body(name_body: &[u8], allow_empty: bool) -> Result<(), De
             Err(DerError::UnsupportedTag)
         };
     }
+
     let mut nr = DerReader::new(name_body);
     while !nr.is_empty() {
         let rdn_set = nr.read_tagged(tag::SET)?;
         if rdn_set.is_empty() {
             return Err(DerError::UnsupportedTag);
         }
+
         let mut sr = DerReader::new(rdn_set);
         while !sr.is_empty() {
             let atv = sr.read_tagged(tag::SEQUENCE)?;
@@ -751,6 +790,7 @@ fn validate_x509_name_body(name_body: &[u8], allow_empty: bool) -> Result<(), De
             validate_x509_any_tlv(val_raw, 0)?;
         }
     }
+
     Ok(())
 }
 
@@ -779,11 +819,13 @@ const fn validate_implicit_integer(body: &[u8]) -> Result<(), DerError> {
     let Some((&b0, rest)) = body.split_first() else {
         return Err(DerError::NonCanonicalInteger);
     };
+
     if let Some((&b1, _)) = rest.split_first()
         && ((b0 == 0x00 && (b1 & 0x80) == 0) || (b0 == 0xFF && (b1 & 0x80) != 0))
     {
         return Err(DerError::NonCanonicalInteger);
     }
+
     Ok(())
 }
 
@@ -791,20 +833,25 @@ const fn validate_implicit_oid(body: &[u8]) -> Result<(), DerError> {
     let Some((_, mut rest)) = body.split_first() else {
         return Err(DerError::InvalidOid);
     };
+
     let Some(&last) = body.last() else {
         return Err(DerError::InvalidOid);
     };
+
     if (last & 0x80) != 0 {
         return Err(DerError::InvalidOid);
     }
+
     let mut at_arc_start = true;
     while let Some((&b, next)) = rest.split_first() {
         rest = next;
         if at_arc_start && b == 0x80 {
             return Err(DerError::InvalidOid);
         }
+
         at_arc_start = (b & 0x80) == 0;
     }
+
     Ok(())
 }
 
@@ -812,6 +859,7 @@ fn validate_der_children(body: &[u8], depth: u8) -> Result<(), DerError> {
     if depth > 8 {
         return Err(DerError::LengthOverflow);
     }
+
     let mut cr = DerReader::new(body);
     while !cr.is_empty() {
         let start = cr.remaining();
@@ -820,6 +868,7 @@ fn validate_der_children(body: &[u8], depth: u8) -> Result<(), DerError> {
         let child_raw = start.get(..consumed).ok_or(DerError::Truncated)?;
         validate_x509_any_tlv(child_raw, depth + 1)?;
     }
+
     Ok(())
 }
 
@@ -827,6 +876,7 @@ fn validate_x509_any_tlv(raw_tlv: &[u8], depth: u8) -> Result<(), DerError> {
     if depth > 8 {
         return Err(DerError::LengthOverflow);
     }
+
     let mut r = DerReader::new(raw_tlv);
     let (t, v) = r.read_tlv()?;
     r.finish()?;
@@ -835,6 +885,7 @@ fn validate_x509_any_tlv(raw_tlv: &[u8], depth: u8) -> Result<(), DerError> {
         if (t & 0x20) != 0 {
             validate_der_children(v, depth)?;
         }
+
         return Ok(());
     }
 
@@ -842,6 +893,7 @@ fn validate_x509_any_tlv(raw_tlv: &[u8], depth: u8) -> Result<(), DerError> {
         if t != tag::SEQUENCE && t != tag::SET {
             return Err(DerError::UnsupportedTag);
         }
+
         return validate_der_children(v, depth);
     }
 
@@ -893,6 +945,7 @@ fn validate_x509_any_tlv(raw_tlv: &[u8], depth: u8) -> Result<(), DerError> {
             if !rem.is_empty() {
                 return Err(DerError::UnsupportedTag);
             }
+
             for &chunk in chunks {
                 let cp = u32::from_be_bytes(chunk);
                 if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
@@ -905,6 +958,7 @@ fn validate_x509_any_tlv(raw_tlv: &[u8], depth: u8) -> Result<(), DerError> {
             if !rem.is_empty() {
                 return Err(DerError::UnsupportedTag);
             }
+
             for &chunk in chunks {
                 let cp = u16::from_be_bytes(chunk);
                 if (0xD800..=0xDFFF).contains(&cp)
@@ -918,6 +972,7 @@ fn validate_x509_any_tlv(raw_tlv: &[u8], depth: u8) -> Result<(), DerError> {
         }
         _ => return Err(DerError::UnsupportedTag),
     }
+
     Ok(())
 }
 
@@ -938,6 +993,7 @@ fn validate_spki_body(spki_body: &[u8]) -> Result<(), X509Error> {
             let _ = parse_rsassa_pss_params(&mut ar).map_err(|_| X509Error::InvalidPublicKey)?;
             ar.finish()?;
         }
+
         validate_rsa_pkcs1_pubkey_der(pk_bytes)?;
     } else if alg_oid == oid::EC_PUBLIC_KEY {
         let curve_oid = ar.read_oid()?;
@@ -952,6 +1008,7 @@ fn validate_spki_body(spki_body: &[u8]) -> Result<(), X509Error> {
                     (pk_bytes.len(), pk_bytes.first().copied()),
                     (65, Some(0x04)) | (33, Some(0x02 | 0x03))
                 );
+
                 if !valid_sec1 {
                     return Err(X509Error::InvalidPublicKey);
                 }
@@ -966,6 +1023,7 @@ fn validate_spki_body(spki_body: &[u8]) -> Result<(), X509Error> {
                     (pk_bytes.len(), pk_bytes.first().copied()),
                     (97, Some(0x04)) | (49, Some(0x02 | 0x03))
                 );
+
                 if !valid_sec1 {
                     return Err(X509Error::InvalidPublicKey);
                 }
@@ -1000,6 +1058,7 @@ fn validate_spki_body(spki_body: &[u8]) -> Result<(), X509Error> {
     } else {
         return Err(X509Error::UnsupportedAlgorithm);
     }
+
     Ok(())
 }
 
@@ -1016,6 +1075,7 @@ fn validate_rsa_pkcs1_pubkey_der(pk_bytes: &[u8]) -> Result<(), X509Error> {
     if n.is_empty() || e.is_empty() || n.first() == Some(&0) || e.first() == Some(&0) {
         return Err(X509Error::InvalidPublicKey);
     }
+
     Ok(())
 }
 
@@ -1023,15 +1083,18 @@ const fn validate_implicit_bit_string(body: &[u8]) -> Result<(), DerError> {
     let Some(&unused) = body.first() else {
         return Err(DerError::Truncated);
     };
+
     if unused > 7 || (body.len() == 1 && unused != 0) {
         return Err(DerError::InvalidBitString);
     }
+
     if unused > 0
         && let Some(&last) = body.last()
         && (last & ((1u8 << unused) - 1)) != 0
     {
         return Err(DerError::InvalidBitString);
     }
+
     Ok(())
 }
 
@@ -1064,18 +1127,21 @@ fn parse_sig_alg(alg_body: &[u8], _subject_spki: &[u8]) -> Result<CertSigAlg, X5
         if !r.is_empty() {
             r.read_null()?;
         }
+
         r.finish()?;
         Ok(CertSigAlg::RsaPkcs1(ProviderRsaHash::Sha256))
     } else if alg_oid == oid::SHA384_WITH_RSA_ENCRYPTION {
         if !r.is_empty() {
             r.read_null()?;
         }
+
         r.finish()?;
         Ok(CertSigAlg::RsaPkcs1(ProviderRsaHash::Sha384))
     } else if alg_oid == oid::SHA512_WITH_RSA_ENCRYPTION {
         if !r.is_empty() {
             r.read_null()?;
         }
+
         r.finish()?;
         Ok(CertSigAlg::RsaPkcs1(ProviderRsaHash::Sha512))
     } else if alg_oid == oid::RSASSA_PSS {
@@ -1092,10 +1158,12 @@ fn parse_small_uint(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() || bytes.len() > 4 {
         return None;
     }
+
     let mut v = 0u32;
     for &b in bytes {
         v = (v << 8) | u32::from(b);
     }
+
     Some(v)
 }
 
@@ -1106,18 +1174,21 @@ fn parse_x509_time(r: &mut DerReader<'_>) -> Result<UnixTimestamp, DerError> {
             if bytes.len() != 13 || bytes.get(12) != Some(&b'Z') {
                 return Err(DerError::UnsupportedTag);
             }
+
             let yy = parse_2digits(bytes.get(0..2).ok_or(DerError::Truncated)?)?;
             let year = if yy >= 50 {
                 1900i32 + i32::from(yy)
             } else {
                 2000i32 + i32::from(yy)
             };
+
             (year, bytes.get(2..12).ok_or(DerError::Truncated)?)
         }
         tag::GENERALIZED_TIME => {
             if bytes.len() != 15 || bytes.get(14) != Some(&b'Z') {
                 return Err(DerError::UnsupportedTag);
             }
+
             let hi = parse_2digits(bytes.get(0..2).ok_or(DerError::Truncated)?)?;
             let lo = parse_2digits(bytes.get(2..4).ok_or(DerError::Truncated)?)?;
             let year = i32::from(hi) * 100 + i32::from(lo);
@@ -1130,6 +1201,7 @@ fn parse_x509_time(r: &mut DerReader<'_>) -> Result<UnixTimestamp, DerError> {
             });
         }
     };
+
     let month = parse_2digits(rest.get(0..2).ok_or(DerError::Truncated)?)?;
     let day = parse_2digits(rest.get(2..4).ok_or(DerError::Truncated)?)?;
     let hour = parse_2digits(rest.get(4..6).ok_or(DerError::Truncated)?)?;
@@ -1150,9 +1222,11 @@ const fn parse_2digits(s: &[u8]) -> Result<u8, DerError> {
     let Some(&[a, b]) = s.first_chunk::<2>() else {
         return Err(DerError::Truncated);
     };
+
     if !a.is_ascii_digit() || !b.is_ascii_digit() {
         return Err(DerError::UnsupportedTag);
     }
+
     Ok((a - b'0') * 10 + (b - b'0'))
 }
 
@@ -1161,20 +1235,24 @@ fn parse_basic_constraints(val: &[u8]) -> Result<(bool, Option<u32>), X509Error>
     let body = r.read_tagged(tag::SEQUENCE)?;
     r.finish()?;
     let mut br = DerReader::new(body);
+
     let is_ca = if br.peek_tag() == Some(tag::BOOLEAN) {
         br.read_bool()?
     } else {
         false
     };
+
     let path_len = if br.peek_tag() == Some(tag::INTEGER) {
         if !is_ca {
             return Err(X509Error::InvalidExtension);
         }
+
         let int_b = br.read_positive_integer()?;
         Some(parse_small_uint(int_b).ok_or(X509Error::InvalidExtension)?)
     } else {
         None
     };
+
     br.finish()?;
     Ok((is_ca, path_len))
 }
@@ -1186,6 +1264,7 @@ fn parse_key_usage(val: &[u8]) -> Result<(bool, bool, bool), X509Error> {
     if bytes.is_empty() {
         return Err(X509Error::InvalidKeyUsage);
     }
+
     let first = bytes.first().copied().unwrap_or(0);
     let digital_signature = (first & 0x80) != 0;
     let key_cert_sign = (first & 0x04) != 0;
@@ -1200,22 +1279,27 @@ fn parse_eku(val: &[u8]) -> Result<(bool, bool, bool), X509Error> {
     if body.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut er = DerReader::new(body);
     let mut server_auth = false;
     let mut client_auth = false;
     let mut ocsp_signing = false;
+
     while !er.is_empty() {
         let o = er.read_oid()?;
         if o == OID_EKU_SERVER_AUTH || o == OID_EKU_ANY {
             server_auth = true;
         }
+
         if o == OID_EKU_CLIENT_AUTH || o == OID_EKU_ANY {
             client_auth = true;
         }
+
         if o == OID_EKU_OCSP_SIGNING {
             ocsp_signing = true;
         }
     }
+
     Ok((server_auth, client_auth, ocsp_signing))
 }
 
@@ -1226,6 +1310,7 @@ fn parse_ski_der(val: &[u8]) -> Result<&[u8], X509Error> {
     if id.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     Ok(id)
 }
 
@@ -1234,15 +1319,18 @@ fn parse_aki_der(val: &[u8]) -> Result<Option<&[u8]>, X509Error> {
     let body = r.read_tagged(tag::SEQUENCE)?;
     r.finish()?;
     let mut ar = DerReader::new(body);
+
     let key_id = if ar.peek_tag() == Some(tag::context_primitive(0)) {
         let id = ar.read_tagged(tag::context_primitive(0))?;
         if id.is_empty() {
             return Err(X509Error::InvalidExtension);
         }
+
         Some(id)
     } else {
         None
     };
+
     let has_issuer = if ar.peek_tag() == Some(tag::context_constructed(1)) {
         let iss = ar.read_tagged(tag::context_constructed(1))?;
         validate_general_names_body(iss, false)?;
@@ -1250,6 +1338,7 @@ fn parse_aki_der(val: &[u8]) -> Result<Option<&[u8]>, X509Error> {
     } else {
         false
     };
+
     let has_serial = if ar.peek_tag() == Some(tag::context_primitive(2)) {
         let ser = ar.read_tagged(tag::context_primitive(2))?;
         validate_implicit_integer(ser).map_err(|_| X509Error::InvalidExtension)?;
@@ -1257,9 +1346,11 @@ fn parse_aki_der(val: &[u8]) -> Result<Option<&[u8]>, X509Error> {
     } else {
         false
     };
+
     if has_issuer != has_serial {
         return Err(X509Error::InvalidExtension);
     }
+
     ar.finish()?;
     Ok(key_id)
 }
@@ -1274,9 +1365,11 @@ pub fn validate_punycode_alabel(label: &str) -> bool {
     if label.len() <= 4 || label.len() > 63 {
         return false;
     }
+
     let Some(payload) = label.get(4..) else {
         return false;
     };
+
     let pbytes = payload.as_bytes();
     let mut decoded = [0u32; 64];
     let mut out_len = 0usize;
@@ -1287,16 +1380,20 @@ pub fn validate_punycode_alabel(label: &str) -> bool {
             if !(b.is_ascii_alphanumeric() || b == b'-') {
                 return false;
             }
+
             let Some(slot) = decoded.get_mut(out_len) else {
                 return false;
             };
+
             *slot = u32::from(b.to_ascii_lowercase());
             out_len += 1;
         }
+
         dpos + 1
     } else {
         0
     };
+
     let enc = pbytes.get(code_start..).unwrap_or(&[]);
     if enc.is_empty() {
         return false;
@@ -1312,10 +1409,12 @@ pub fn validate_punycode_alabel(label: &str) -> bool {
         let old_i = i;
         let mut w: u32 = 1;
         let mut k: u32 = 36;
+
         loop {
             let Some(&b) = enc.get(pos) else {
                 return false;
             };
+
             pos += 1;
             let digit: u32 = match b {
                 b'a'..=b'z' => u32::from(b - b'a'),
@@ -1323,12 +1422,15 @@ pub fn validate_punycode_alabel(label: &str) -> bool {
                 b'0'..=b'9' => 26 + u32::from(b - b'0'),
                 _ => return false,
             };
+
             let Some(prod) = digit.checked_mul(w) else {
                 return false;
             };
+
             let Some(next_i) = i.checked_add(prod) else {
                 return false;
             };
+
             i = next_i;
             let t = if k <= bias {
                 1
@@ -1337,12 +1439,15 @@ pub fn validate_punycode_alabel(label: &str) -> bool {
             } else {
                 k - bias
             };
+
             if digit < t {
                 break;
             }
+
             let Some(next_w) = w.checked_mul(36 - t) else {
                 return false;
             };
+
             w = next_w;
             k = k.saturating_add(36);
         }
@@ -1350,42 +1455,52 @@ pub fn validate_punycode_alabel(label: &str) -> bool {
         let Ok(out_plus_1) = u32::try_from(out_len + 1) else {
             return false;
         };
+
         if out_len >= 63 {
             return false;
         }
+
         let mut delta = if old_i == 0 {
             (i - old_i) / 700
         } else {
             (i - old_i) / 2
         };
+
         delta = delta.saturating_add(delta / out_plus_1);
         let mut bk: u32 = 0;
         while delta > ((36 - 1) * 26) / 2 {
             delta /= 36 - 1;
             bk = bk.saturating_add(36);
         }
+
         bias = bk.saturating_add((36 * delta) / (delta + 38));
 
         let Some(next_n) = n.checked_add(i / out_plus_1) else {
             return false;
         };
+
         n = next_n;
         if !(0x80..=0x10_FFFF).contains(&n) || (0xD800..=0xDFFF).contains(&n) {
             return false;
         }
+
         saw_non_ascii = true;
         let ins = (i % out_plus_1) as usize;
         let mut s = out_len;
+
         while s > ins {
             let prev = decoded.get(s - 1).copied().unwrap_or(0);
             if let Some(dst) = decoded.get_mut(s) {
                 *dst = prev;
             }
+
             s -= 1;
         }
+
         if let Some(dst) = decoded.get_mut(ins) {
             *dst = n;
         }
+
         out_len += 1;
         i += 1;
     }
@@ -1393,11 +1508,13 @@ pub fn validate_punycode_alabel(label: &str) -> bool {
     if !saw_non_ascii || out_len == 0 {
         return false;
     }
+
     if decoded.first() == Some(&u32::from(b'-'))
         || decoded.get(out_len - 1) == Some(&u32::from(b'-'))
     {
         return false;
     }
+
     true
 }
 
@@ -1425,10 +1542,12 @@ impl<'a> CanonicalStrIter<'a> {
         while raw.get(start) == Some(&b' ') {
             start += 1;
         }
+
         let mut end = raw.len();
         while end > start && raw.get(end - 1) == Some(&b' ') {
             end -= 1;
         }
+
         Self {
             bytes: raw.get(start..end).unwrap_or(&[]),
             idx: 0,
@@ -1447,13 +1566,16 @@ impl Iterator for CanonicalStrIter<'_> {
                 self.pending_space = true;
                 continue;
             }
+
             if self.pending_space {
                 self.pending_space = false;
                 self.idx -= 1;
                 return Some(b' ');
             }
+
             return Some(b.to_ascii_lowercase());
         }
+
         None
     }
 }
@@ -1462,19 +1584,24 @@ fn atv_equal(a_atv: &[u8], b_atv: &[u8]) -> bool {
     if a_atv == b_atv {
         return true;
     }
+
     let (mut ra, mut rb) = (DerReader::new(a_atv), DerReader::new(b_atv));
     let (Ok(oid_a), Ok(oid_b)) = (ra.read_oid(), rb.read_oid()) else {
         return false;
     };
+
     if oid_a != oid_b {
         return false;
     }
+
     let (Ok((ta, va)), Ok((tb, vb))) = (ra.read_tlv(), rb.read_tlv()) else {
         return false;
     };
+
     if !ra.is_empty() || !rb.is_empty() {
         return false;
     }
+
     if is_x509_foldable_string_tag(ta) && is_x509_foldable_string_tag(tb) {
         CanonicalStrIter::new(va).eq(CanonicalStrIter::new(vb))
     } else {
@@ -1503,6 +1630,7 @@ fn hash_canonical_atv(atv: &[u8]) -> u64 {
     } else {
         h.write(atv);
     }
+
     h.finish()
 }
 
@@ -1515,34 +1643,41 @@ pub fn canonical_name_hash(name_raw: &[u8]) -> u64 {
         outer.write(name_raw);
         return outer.finish();
     };
+
     if !r.is_empty() {
         outer.write(name_raw);
         return outer.finish();
     }
+
     let mut sr = DerReader::new(seq);
     while !sr.is_empty() {
         let Ok(rdn_set) = sr.read_tagged(tag::SET) else {
             outer.write(name_raw);
             return outer.finish();
         };
+
         let mut rr = DerReader::new(rdn_set);
         let mut set_sum = 0u64;
         let mut set_xor = 0u64;
         let mut count = 0u32;
+
         while !rr.is_empty() {
             let Ok(atv) = rr.read_tagged(tag::SEQUENCE) else {
                 outer.write(name_raw);
                 return outer.finish();
             };
+
             let ah = hash_canonical_atv(atv);
             set_sum = set_sum.wrapping_add(ah);
             set_xor ^= ah.rotate_left(17);
             count = count.wrapping_add(1);
         }
+
         outer.write(&count.to_le_bytes());
         outer.write(&set_sum.to_le_bytes());
         outer.write(&set_xor.to_le_bytes());
     }
+
     outer.finish()
 }
 
@@ -1552,41 +1687,51 @@ pub fn x509_names_equal(a_raw: &[u8], b_raw: &[u8]) -> bool {
     if a_raw == b_raw {
         return true;
     }
+
     let (mut ra, mut rb) = (DerReader::new(a_raw), DerReader::new(b_raw));
     let (Ok(seq_a), Ok(seq_b)) = (ra.read_tagged(tag::SEQUENCE), rb.read_tagged(tag::SEQUENCE))
     else {
         return false;
     };
+
     if !ra.is_empty() || !rb.is_empty() {
         return false;
     }
+
     let (mut sra, mut srb) = (DerReader::new(seq_a), DerReader::new(seq_b));
     while !sra.is_empty() && !srb.is_empty() {
         let (Ok(rdn_a), Ok(rdn_b)) = (sra.read_tagged(tag::SET), srb.read_tagged(tag::SET)) else {
             return false;
         };
+
         let mut atvs_a: InlineVec<&[u8], 8> = InlineVec::new();
         let mut atvs_b: InlineVec<&[u8], 8> = InlineVec::new();
         let (mut rra, mut rrb) = (DerReader::new(rdn_a), DerReader::new(rdn_b));
+
         while !rra.is_empty() {
             let Ok(atv) = rra.read_tagged(tag::SEQUENCE) else {
                 return false;
             };
+
             if atvs_a.try_push(atv).is_err() {
                 return false;
             }
         }
+
         while !rrb.is_empty() {
             let Ok(atv) = rrb.read_tagged(tag::SEQUENCE) else {
                 return false;
             };
+
             if atvs_b.try_push(atv).is_err() {
                 return false;
             }
         }
+
         if atvs_a.len() != atvs_b.len() {
             return false;
         }
+
         let mut matched_b = 0u8;
         for &a_atv in atvs_a.as_slice() {
             let mut found = false;
@@ -1598,11 +1743,13 @@ pub fn x509_names_equal(a_raw: &[u8], b_raw: &[u8]) -> bool {
                     break;
                 }
             }
+
             if !found {
                 return false;
             }
         }
     }
+
     sra.is_empty() && srb.is_empty()
 }
 
@@ -1630,6 +1777,7 @@ const fn is_valid_cidr_mask(mut mask: &[u8]) -> bool {
             }
         }
     }
+
     true
 }
 
@@ -1668,10 +1816,12 @@ fn validate_general_name(t: u8, v: &[u8], is_constraint: bool) -> Result<(), X50
                         if is_ipv4_mapped_ipv6(v) {
                             return Err(X509Error::InvalidExtension);
                         }
+
                         v.get(16..32).ok_or(X509Error::InvalidExtension)?
                     }
                     _ => return Err(X509Error::InvalidExtension),
                 };
+
                 if !is_valid_cidr_mask(mask) {
                     return Err(X509Error::InvalidExtension);
                 }
@@ -1688,6 +1838,7 @@ fn validate_general_name(t: u8, v: &[u8], is_constraint: bool) -> Result<(), X50
         }
         _ => return Err(X509Error::InvalidExtension),
     }
+
     Ok(())
 }
 
@@ -1695,11 +1846,13 @@ fn validate_general_names_body(body: &[u8], is_constraint: bool) -> Result<(), X
     if body.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut sr = DerReader::new(body);
     while !sr.is_empty() {
         let (t, v) = sr.read_tlv()?;
         validate_general_name(t, v, is_constraint)?;
     }
+
     Ok(())
 }
 
@@ -1717,6 +1870,7 @@ fn validate_aia_der(val: &[u8]) -> Result<(), X509Error> {
     if body.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut sr = DerReader::new(body);
     while !sr.is_empty() {
         let ad = sr.read_tagged(tag::SEQUENCE)?;
@@ -1726,6 +1880,7 @@ fn validate_aia_der(val: &[u8]) -> Result<(), X509Error> {
         ar.finish()?;
         validate_general_name(loc_t, loc_v, false)?;
     }
+
     Ok(())
 }
 
@@ -1736,11 +1891,13 @@ fn validate_crl_dp_der(val: &[u8]) -> Result<(), X509Error> {
     if body.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut sr = DerReader::new(body);
     while !sr.is_empty() {
         let dp = sr.read_tagged(tag::SEQUENCE)?;
         validate_der_children(dp, 0).map_err(|_| X509Error::InvalidExtension)?;
     }
+
     Ok(())
 }
 
@@ -1751,6 +1908,7 @@ fn validate_cert_policies_der(val: &[u8]) -> Result<(), X509Error> {
     if body.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut seen: InlineVec<&[u8], MAX_EXTENSIONS> = InlineVec::new();
     let mut sr = DerReader::new(body);
     while !sr.is_empty() {
@@ -1760,12 +1918,14 @@ fn validate_cert_policies_der(val: &[u8]) -> Result<(), X509Error> {
         if seen.as_slice().contains(&p_oid) || seen.try_push(p_oid).is_err() {
             return Err(X509Error::InvalidExtension);
         }
+
         if !pr.is_empty() {
             let quals = pr.read_tagged(tag::SEQUENCE)?;
             validate_der_children(quals, 0).map_err(|_| X509Error::InvalidExtension)?;
             pr.finish()?;
         }
     }
+
     Ok(())
 }
 
@@ -1776,6 +1936,7 @@ fn validate_policy_mappings_der(val: &[u8]) -> Result<(), X509Error> {
     if body.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut sr = DerReader::new(body);
     while !sr.is_empty() {
         let pm = sr.read_tagged(tag::SEQUENCE)?;
@@ -1784,6 +1945,7 @@ fn validate_policy_mappings_der(val: &[u8]) -> Result<(), X509Error> {
         let _ = pr.read_oid()?;
         pr.finish()?;
     }
+
     Ok(())
 }
 
@@ -1794,6 +1956,7 @@ fn validate_policy_constraints_der(val: &[u8]) -> Result<(), X509Error> {
     if body.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut pr = DerReader::new(body);
     if pr.peek_tag() == Some(tag::context_primitive(0)) {
         let v = pr.read_tagged(tag::context_primitive(0))?;
@@ -1802,6 +1965,7 @@ fn validate_policy_constraints_der(val: &[u8]) -> Result<(), X509Error> {
             return Err(X509Error::InvalidExtension);
         }
     }
+
     if pr.peek_tag() == Some(tag::context_primitive(1)) {
         let v = pr.read_tagged(tag::context_primitive(1))?;
         validate_implicit_integer(v).map_err(|_| X509Error::InvalidExtension)?;
@@ -1809,6 +1973,7 @@ fn validate_policy_constraints_der(val: &[u8]) -> Result<(), X509Error> {
             return Err(X509Error::InvalidExtension);
         }
     }
+
     pr.finish()?;
     Ok(())
 }
@@ -1820,15 +1985,18 @@ fn validate_name_constraints_der(val: &[u8]) -> Result<(), X509Error> {
     if body.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut nr = DerReader::new(body);
     if nr.peek_tag() == Some(tag::context_constructed(0)) {
         let sub = nr.read_tagged(tag::context_constructed(0))?;
         validate_subtrees(sub)?;
     }
+
     if nr.peek_tag() == Some(tag::context_constructed(1)) {
         let sub = nr.read_tagged(tag::context_constructed(1))?;
         validate_subtrees(sub)?;
     }
+
     nr.finish()?;
     Ok(())
 }
@@ -1837,6 +2005,7 @@ fn validate_subtrees(bytes: &[u8]) -> Result<(), X509Error> {
     if bytes.is_empty() {
         return Err(X509Error::InvalidExtension);
     }
+
     let mut r = DerReader::new(bytes);
     while !r.is_empty() {
         let seq = r.read_tagged(tag::SEQUENCE)?;
@@ -1846,8 +2015,10 @@ fn validate_subtrees(bytes: &[u8]) -> Result<(), X509Error> {
         if !sr.is_empty() {
             return Err(X509Error::InvalidExtension);
         }
+
         validate_general_name(t, v, true)?;
     }
+
     Ok(())
 }
 
@@ -1865,9 +2036,11 @@ pub fn verify_cert_name(cert: &ParsedCert<'_>, target: &ServerName) -> Result<()
     let Some(san_der) = cert.san_raw else {
         return Err(X509Error::HostnameMismatch);
     };
+
     let mut r = DerReader::new(san_der);
     let body = r.read_tagged(tag::SEQUENCE)?;
     let mut sr = DerReader::new(body);
+
     while !sr.is_empty() {
         let (t, v) = sr.read_tlv()?;
         match (target, t) {
@@ -1896,6 +2069,7 @@ pub fn verify_cert_name(cert: &ParsedCert<'_>, target: &ServerName) -> Result<()
             _ => {}
         }
     }
+
     Err(X509Error::HostnameMismatch)
 }
 
@@ -1911,36 +2085,45 @@ pub fn dns_san_matches(pattern: &str, hostname: &str) -> bool {
     if pat.is_empty() || host.is_empty() {
         return false;
     }
+
     // Never match IP literals against DNS SANs.
     if IpAddr::parse_str(host).is_ok() {
         return false;
     }
+
     // Reject non-ASCII / control / whitespace characters in pattern.
     for &b in pat.as_bytes() {
         if b <= 0x20 || b >= 0x7F {
             return false;
         }
     }
+
     if !pat.as_bytes().contains(&b'*') {
         return pat.eq_ignore_ascii_case(host);
     }
+
     // Wildcard MUST be strictly `*.<suffix>` with no other `*` and at least two labels in `<suffix>`.
     let Some(suffix) = pat.strip_prefix("*.") else {
         return false;
     };
+
     if suffix.as_bytes().contains(&b'*') || !suffix.as_bytes().contains(&b'.') {
         return false;
     }
+
     // Split host into leftmost label and remaining suffix.
     let Some(dot_pos) = host.as_bytes().iter().position(|&b| b == b'.') else {
         return false;
     };
+
     if dot_pos == 0 {
         return false;
     }
+
     let Some(host_suffix) = host.get(dot_pos + 1..) else {
         return false;
     };
+
     suffix.eq_ignore_ascii_case(host_suffix)
 }
 
@@ -1963,6 +2146,7 @@ fn check_name_constraints(
     let mut r = DerReader::new(nc_der);
     let body = r.read_tagged(tag::SEQUENCE)?;
     let mut nr = DerReader::new(body);
+
     if nr.peek_tag() == Some(tag::context_constructed(0)) {
         let sub = nr.read_tagged(tag::context_constructed(0))?;
         collect_subtrees(
@@ -1972,6 +2156,7 @@ fn check_name_constraints(
             &mut permitted_other,
         )?;
     }
+
     if nr.peek_tag() == Some(tag::context_constructed(1)) {
         let sub = nr.read_tagged(tag::context_constructed(1))?;
         collect_subtrees(
@@ -1993,6 +2178,7 @@ fn check_name_constraints(
         if is_leaf && (!permitted_dns.is_empty() || !permitted_ip.is_empty()) {
             return Err(X509Error::NameConstraintViolation);
         }
+
         return Ok(());
     };
 
@@ -2008,6 +2194,7 @@ fn check_name_constraints(
             {
                 return Err(X509Error::NameConstraintViolation);
             }
+
             if !permitted_dns.is_empty()
                 && !permitted_dns
                     .as_slice()
@@ -2020,6 +2207,7 @@ fn check_name_constraints(
             if v.len() != 4 && v.len() != 16 {
                 return Err(X509Error::NameConstraintViolation);
             }
+
             if excluded_ip
                 .as_slice()
                 .iter()
@@ -2027,6 +2215,7 @@ fn check_name_constraints(
             {
                 return Err(X509Error::NameConstraintViolation);
             }
+
             if !permitted_ip.is_empty()
                 && !permitted_ip
                     .as_slice()
@@ -2040,6 +2229,7 @@ fn check_name_constraints(
             return Err(X509Error::NameConstraintViolation);
         }
     }
+
     Ok(())
 }
 
@@ -2057,6 +2247,7 @@ fn collect_subtrees<'a>(
         if !sr.is_empty() {
             return Err(X509Error::InvalidExtension);
         }
+
         if t == 0x82 {
             let s = core::str::from_utf8(v).map_err(|_| X509Error::InvalidExtension)?;
             let _ = dns_out
@@ -2066,6 +2257,7 @@ fn collect_subtrees<'a>(
             if v.len() != 8 && v.len() != 32 {
                 return Err(X509Error::InvalidExtension);
             }
+
             let _ = ip_out
                 .try_push(v)
                 .map_err(|_| X509Error::InvalidExtension)?;
@@ -2075,6 +2267,7 @@ fn collect_subtrees<'a>(
                 .map_err(|_| X509Error::InvalidExtension)?;
         }
     }
+
     Ok(())
 }
 
@@ -2082,6 +2275,7 @@ fn dns_is_strict_subdomain(child: &str, parent: &str) -> bool {
     if child.len() <= parent.len() {
         return false;
     }
+
     let split = child.len() - parent.len();
     child.as_bytes().get(split - 1) == Some(&b'.')
         && child
@@ -2099,20 +2293,24 @@ fn dns_matches_permitted(san: &str, permitted: &str) -> bool {
     if san_clean.is_empty() {
         return false;
     }
+
     // RFC 5280 §4.2.1.10: empty dNSName constraint matches every DNS name.
     if c_clean.is_empty() {
         return true;
     }
+
     let (is_wild, san_base) = san_clean
         .strip_prefix("*.")
         .map_or((false, san_clean), |base| (true, base));
     if san_base.is_empty() || san_base.as_bytes().contains(&b'*') {
         return false;
     }
+
     if let Some(sub_only) = c_clean.strip_prefix('.') {
         if sub_only.is_empty() {
             return true;
         }
+
         if is_wild {
             dns_is_equal_or_subdomain(san_base, sub_only)
         } else {
@@ -2129,16 +2327,19 @@ fn dns_matches_excluded(san: &str, excluded: &str) -> bool {
     if san_clean.is_empty() || c_clean.is_empty() {
         return true;
     }
+
     let (is_wild, san_base) = san_clean
         .strip_prefix("*.")
         .map_or((false, san_clean), |base| (true, base));
     if san_base.is_empty() || san_base.as_bytes().contains(&b'*') {
         return true;
     }
+
     if let Some(sub_only) = c_clean.strip_prefix('.') {
         if sub_only.is_empty() {
             return true;
         }
+
         if is_wild {
             dns_is_equal_or_subdomain(san_base, sub_only)
                 || dns_is_strict_subdomain(sub_only, san_base)
@@ -2162,8 +2363,10 @@ fn ip_in_constraint(ip: &[u8], constraint: &[u8]) -> bool {
                 return false;
             }
         }
+
         return true;
     }
+
     if ip.len() == 16 && constraint.len() == 32 {
         for i in 0..16 {
             let a = ip.get(i).copied().unwrap_or(0);
@@ -2173,8 +2376,10 @@ fn ip_in_constraint(ip: &[u8], constraint: &[u8]) -> bool {
                 return false;
             }
         }
+
         return true;
     }
+
     false
 }
 
@@ -2194,6 +2399,7 @@ struct TrustAnchorEntry<'a> {
 enum TrustRoots<'a> {
     Inline(InlineVec<&'a [u8], 16>),
     Arena(&'a [&'a [u8]]),
+
     Indexed {
         roots: &'a [&'a [u8]],
         entries: &'a [TrustAnchorEntry<'a>],
@@ -2227,6 +2433,7 @@ impl<'a> TrustStore<'a> {
         for &der in roots {
             let _ = parse_cert_der(der)?;
         }
+
         Ok(Self {
             roots: TrustRoots::Arena(roots),
         })
@@ -2243,6 +2450,7 @@ impl<'a> TrustStore<'a> {
                 roots: TrustRoots::Arena(roots),
             });
         }
+
         let dummy_parsed = parse_cert_der(roots.first().copied().unwrap_or(&[]))?;
         let entries = arena
             .alloc_copied(
@@ -2271,6 +2479,7 @@ impl<'a> TrustStore<'a> {
             } else {
                 parse_cert_der(der)?
             };
+
             let h = canonical_name_hash(parsed.subject_raw);
             if let Some(dst) = entries.get_mut(idx) {
                 *dst = TrustAnchorEntry {
@@ -2278,6 +2487,7 @@ impl<'a> TrustStore<'a> {
                     parsed,
                 };
             }
+
             let idx_u32 = u32::try_from(idx).map_err(|_| X509Error::BufferTooSmall)?;
             let start = (h as usize) & mask;
             for step in 0..table_len {
@@ -2326,19 +2536,23 @@ impl<'a> TrustStore<'a> {
             .map_err(|_| X509Error::BufferTooSmall)?;
         let mut added = 0usize;
         let mut der_raw = [MaybeUninit::<u8>::uninit(); 12_288];
+
         loop {
             let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
             let Ok((n, rest)) = parse_pem_block(pem, "CERTIFICATE", &mut bb) else {
                 break;
             };
+
             pem = rest;
             let bytes = bb.as_bytes().get(..n).unwrap_or(&[]);
             if parse_cert_der(bytes).is_err() {
                 continue;
             }
+
             let Some(slot) = slots.get_mut(added) else {
                 break;
             };
+
             let stored = arena
                 .alloc_copied(n, 0u8)
                 .map_err(|_| X509Error::BufferTooSmall)?;
@@ -2346,9 +2560,11 @@ impl<'a> TrustStore<'a> {
             *slot = stored;
             added += 1;
         }
+
         if added == 0 {
             return Err(X509Error::PemFormat);
         }
+
         let frozen: &'a [&'a [u8]] = slots.get(..added).unwrap_or(&[]);
         Self::from_der_slice_in(arena, frozen)
     }
@@ -2370,10 +2586,12 @@ impl<'a> TrustStore<'a> {
             .map_err(|_| X509Error::PemFormat)?;
         let mut total = 0usize;
         let mut reached_eof = false;
+
         while total < file_scratch.len() {
             let Some(dst) = file_scratch.get_mut(total..) else {
                 break;
             };
+
             match carbyne_sys::sys::read_fd(fd, dst) {
                 Ok(0) => {
                     reached_eof = true;
@@ -2386,18 +2604,21 @@ impl<'a> TrustStore<'a> {
                 }
             }
         }
+
         if reached_eof {
             let _ = carbyne_sys::sys::close_fd(fd);
         } else {
             let mut probe = [0u8; 1];
             let more = carbyne_sys::sys::read_fd(fd, &mut probe);
             let _ = carbyne_sys::sys::close_fd(fd);
+
             match more {
                 Ok(0) => {}
                 Ok(_) => return Err(X509Error::BufferTooSmall),
                 Err(_) => return Err(X509Error::PemFormat),
             }
         }
+
         let pem = file_scratch.get(..total).unwrap_or(&[]);
         Self::from_pem_bundle_in(arena, pem, max_roots)
     }
@@ -2417,11 +2638,13 @@ impl<'a> TrustStore<'a> {
             c"/etc/ssl/ca-bundle.pem",
             c"/etc/ssl/cert.pem",
         ];
+
         for &path in SYSTEM_CA_PATHS {
             if let Ok(store) = Self::load_pem_file_in(arena, path, 256, file_scratch) {
                 return Ok(store);
             }
         }
+
         Err(X509Error::PemFormat)
     }
 
@@ -2463,6 +2686,7 @@ impl<'a> TrustStore<'a> {
                 if buckets.is_empty() {
                     return false;
                 }
+
                 let mask = buckets.len() - 1;
                 #[allow(clippy::cast_possible_truncation)]
                 let start = (leaf_subject_hash as usize) & mask;
@@ -2474,6 +2698,7 @@ impl<'a> TrustStore<'a> {
                     if slot == u32::MAX {
                         return false;
                     }
+
                     if let Some(e) = entries.get(slot as usize)
                         && e.subject_norm_hash == leaf_subject_hash
                         && e.parsed.raw_der == leaf_der
@@ -2481,6 +2706,7 @@ impl<'a> TrustStore<'a> {
                         return true;
                     }
                 }
+
                 false
             }
         }
@@ -2519,6 +2745,7 @@ impl<'a> TrustStore<'a> {
                 if buckets.is_empty() {
                     return;
                 }
+
                 let mask = buckets.len() - 1;
                 #[allow(clippy::cast_possible_truncation)]
                 let start = (issuer_hash as usize) & mask;
@@ -2530,6 +2757,7 @@ impl<'a> TrustStore<'a> {
                     if slot == u32::MAX {
                         break;
                     }
+
                     if let Some(e) = entries.get(slot as usize)
                         && e.subject_norm_hash == issuer_hash
                         && x509_names_equal(e.parsed.subject_raw, issuer_raw)
@@ -2562,9 +2790,11 @@ fn insert_ranked_cert<'a, const CAP: usize>(
     if list.len() >= CAP {
         return;
     }
+
     let cand_score = candidate_priority_score(&cand, child_aki, now);
     let _ = list.try_push(cand);
     let mut pos = list.len().saturating_sub(1);
+
     while pos > 0 {
         let prev_score = list
             .as_slice()
@@ -2573,6 +2803,7 @@ fn insert_ranked_cert<'a, const CAP: usize>(
         if cand_score <= prev_score {
             break;
         }
+
         let slice = list.as_mut_slice();
         slice.swap(pos - 1, pos);
         pos -= 1;
@@ -2585,8 +2816,10 @@ fn insert_ranked_cert<'a, const CAP: usize>(
 pub enum VerifiedLeafIssuer<'c, 't> {
     /// Leaf certificate was directly pinned in [`TrustStore`] (self-signed).
     PinnedLeaf(&'c [u8]),
+
     /// Leaf certificate was signed by an intermediate certificate in `chain_der`.
     Intermediate(&'c [u8]),
+
     /// Leaf certificate was signed directly by a root anchor in [`TrustStore`].
     TrustAnchor(&'t [u8]),
 }
@@ -2641,6 +2874,7 @@ pub fn verify_cert_chain_full_with<'c, 't, C: CryptoProvider>(
     if chain_der.is_empty() {
         return Err(X509Error::EmptyChain);
     }
+
     if chain_der.len() > MAX_CHAIN_DEPTH {
         return Err(X509Error::ChainTooLong);
     }
@@ -2652,6 +2886,7 @@ pub fn verify_cert_chain_full_with<'c, 't, C: CryptoProvider>(
         if let Some(sh) = subject_hashes.get_mut(idx) {
             *sh = canonical_name_hash(c.subject_raw);
         }
+
         let _ = parsed.try_push(c).map_err(|_| X509Error::ChainTooLong)?;
     }
 
@@ -2664,10 +2899,12 @@ pub fn verify_cert_chain_full_with<'c, 't, C: CryptoProvider>(
     if leaf.has_key_usage && !leaf.ku_digital_signature {
         return Err(X509Error::InvalidKeyUsage);
     }
+
     check_eku_purpose(&leaf, purpose)?;
     if let VerifyPurpose::ServerAuth(target) = purpose {
         verify_cert_name(&leaf, target)?;
     }
+
     if let Some(crl_set) = crl
         && crl_set.is_cert_revoked(&leaf)
     {
@@ -2692,6 +2929,7 @@ pub fn verify_cert_chain_full_with<'c, 't, C: CryptoProvider>(
     let mut chain_path: InlineVec<ParsedCert<'c>, MAX_CHAIN_DEPTH> = InlineVec::new();
     let _ = chain_path.try_push(leaf);
     let mut sig_budget = MAX_PATH_SIGNATURE_CHECKS;
+
     let mut dfs_ctx = ChainDfsCtx {
         parsed: parsed.as_slice(),
         subject_hashes: &subject_hashes,
@@ -2701,6 +2939,7 @@ pub fn verify_cert_chain_full_with<'c, 't, C: CryptoProvider>(
         crl,
         sig_budget: &mut sig_budget,
     };
+
     let winning_issuer = verify_chain_dfs::<C>(&mut dfs_ctx, &mut chain_path, 1u32, 0u32)?;
     let leaf_pk = CertPublicKeyWith::<C>::from_spki_der(leaf.spki_raw)?;
     Ok((leaf_pk, winning_issuer))
@@ -2743,6 +2982,7 @@ const fn check_eku_purpose(
             _ => {}
         }
     }
+
     Ok(())
 }
 
@@ -2753,6 +2993,7 @@ fn check_ca_constraints_on_subordinates(
     for (idx, sub) in subordinates.iter().enumerate() {
         check_name_constraints(ca, sub, idx == 0)?;
     }
+
     Ok(())
 }
 
@@ -2789,6 +3030,7 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
     let Some(&cur) = chain_path.as_slice().last() else {
         return Err(X509Error::EmptyChain);
     };
+
     let issuer_hash = canonical_name_hash(cur.issuer_raw);
     let mut best_err: Option<X509Error> = None;
 
@@ -2801,6 +3043,7 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
         ctx.now,
         &mut anchors,
     );
+
     for root in anchors.as_slice() {
         let pre_check = (|| -> Result<CertPublicKeyWith<C>, X509Error> {
             check_validity(root, ctx.now)?;
@@ -2808,18 +3051,22 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
             if root.version != 0 && !root.is_ca {
                 return Err(X509Error::NotACa);
             }
+
             if root.has_key_usage && !root.ku_key_cert_sign {
                 return Err(X509Error::InvalidKeyUsage);
             }
+
             check_eku_purpose(root, ctx.purpose)?;
             if let Some(max_pl) = root.path_len_constraint
                 && intermediates_below > max_pl
             {
                 return Err(X509Error::PathLenExceeded);
             }
+
             check_ca_constraints_on_subordinates(root, chain_path.as_slice())?;
             CertPublicKeyWith::<C>::from_spki_der(root.spki_raw)
         })();
+
         let root_pk = match pre_check {
             Ok(pk) => pk,
             Err(e) => {
@@ -2827,9 +3074,11 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
                 continue;
             }
         };
+
         if *ctx.sig_budget == 0 {
             return Err(best_err.unwrap_or(X509Error::BadSignature));
         }
+
         *ctx.sig_budget -= 1;
         match verify_link_signature(&root_pk, &cur) {
             Ok(()) => {
@@ -2839,6 +3088,7 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
                     .map_or(VerifiedLeafIssuer::TrustAnchor(root.raw_der), |first_int| {
                         VerifiedLeafIssuer::Intermediate(first_int.raw_der)
                     });
+
                 return Ok(leaf_issuer);
             }
             Err(e) => record_best_err(&mut best_err, e),
@@ -2856,13 +3106,16 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
         if (used_mask & bit) != 0 {
             continue;
         }
+
         let cand_hash = ctx.subject_hashes.get(idx).copied().unwrap_or(0);
         if cand_hash != issuer_hash || !x509_names_equal(cand.subject_raw, cur.issuer_raw) {
             continue;
         }
+
         let cand_score = candidate_priority_score(&cand, cur.aki, ctx.now);
         let _ = cands.try_push((idx, cand));
         let mut pos = cands.len().saturating_sub(1);
+
         while pos > 0 {
             let prev_score = cands
                 .as_slice()
@@ -2871,6 +3124,7 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
             if cand_score <= prev_score {
                 break;
             }
+
             cands.as_mut_slice().swap(pos - 1, pos);
             pos -= 1;
         }
@@ -2883,23 +3137,28 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
             if !cand.is_ca {
                 return Err(X509Error::NotACa);
             }
+
             if cand.has_key_usage && !cand.ku_key_cert_sign {
                 return Err(X509Error::InvalidKeyUsage);
             }
+
             check_eku_purpose(&cand, ctx.purpose)?;
             if let Some(max_pl) = cand.path_len_constraint
                 && intermediates_below > max_pl
             {
                 return Err(X509Error::PathLenExceeded);
             }
+
             if let Some(crl_set) = ctx.crl
                 && crl_set.is_cert_revoked(&cand)
             {
                 return Err(X509Error::CertificateRevoked);
             }
+
             check_ca_constraints_on_subordinates(&cand, chain_path.as_slice())?;
             CertPublicKeyWith::<C>::from_spki_der(cand.spki_raw)
         })();
+
         let cand_pk = match pre_check {
             Ok(pk) => pk,
             Err(e) => {
@@ -2907,9 +3166,11 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
                 continue;
             }
         };
+
         if *ctx.sig_budget == 0 {
             return Err(best_err.unwrap_or(X509Error::BadSignature));
         }
+
         *ctx.sig_budget -= 1;
         match verify_link_signature(&cand_pk, &cur) {
             Ok(()) => {
@@ -2919,9 +3180,11 @@ fn verify_chain_dfs<'c, 't, C: CryptoProvider>(
                 } else {
                     intermediates_below.saturating_add(1)
                 };
+
                 if chain_path.try_push(cand).is_err() {
                     return Err(X509Error::ChainTooLong);
                 }
+
                 let res = verify_chain_dfs::<C>(ctx, chain_path, used_mask | bit, next_below);
                 let _ = chain_path.pop();
                 match res {
@@ -2940,9 +3203,11 @@ fn check_validity(cert: &ParsedCert<'_>, now: UnixTimestamp) -> Result<(), X509E
     if now < cert.not_before {
         return Err(X509Error::NotYetValid);
     }
+
     if now > cert.not_after {
         return Err(X509Error::Expired);
     }
+
     Ok(())
 }
 
@@ -3005,11 +3270,13 @@ pub fn parse_pem_block<'a>(
         if matches!(b, b'\r' | b'\n' | b' ' | b'\t') {
             continue;
         }
+
         if b64_buf.put_u8(b).is_err() {
             b64_buf.as_mut_bytes().zeroize();
             return Err(X509Error::BufferTooSmall);
         }
     }
+
     let res = base64::STANDARD
         .decode(b64_buf.as_bytes(), out)
         .map_err(|_| X509Error::PemFormat);
@@ -3022,6 +3289,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
+
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
@@ -3038,6 +3306,7 @@ pub fn parse_cert_chain_pem_in<'a>(
         let Ok((n, rest)) = parse_pem_block(pem, "CERTIFICATE", &mut bb) else {
             break;
         };
+
         pem = rest;
         let bytes = bb.as_bytes().get(..n).unwrap_or(&[]);
         let _ = parse_cert_der(bytes)?;
@@ -3049,9 +3318,11 @@ pub fn parse_cert_chain_pem_in<'a>(
             .try_push(stored)
             .map_err(|_| X509Error::ChainTooLong)?;
     }
+
     if slices.is_empty() || find_subslice(pem, b"-----BEGIN CERTIFICATE-----").is_some() {
         return Err(X509Error::PemFormat);
     }
+
     let out = arena
         .alloc_copied(slices.len(), &[][..])
         .map_err(|_| X509Error::BufferTooSmall)?;
@@ -3072,6 +3343,7 @@ pub fn parse_pkcs8_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Erro
                 actual: ver_tag,
             });
         }
+
         let (alg_oid, alg_param_oid) = seq.read_sequence(|alg| {
             let o = alg.read_oid()?;
             let param = if o == oid::EC_PUBLIC_KEY {
@@ -3079,24 +3351,31 @@ pub fn parse_pkcs8_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Erro
             } else {
                 None
             };
+
             if !alg.is_empty() {
                 return Err(DerError::TrailingBytes);
             }
+
             Ok((o, param))
         })?;
+
         let priv_octet = seq.read_octet_string()?;
         // RFC 5958 §2: optional `[0] IMPLICIT Attributes` and (for v2) `[1] IMPLICIT PublicKey`.
         if seq.peek_tag() == Some(tag::context_constructed(0)) {
             let _ = seq.read_tagged(tag::context_constructed(0))?;
         }
+
         if seq.peek_tag() == Some(tag::context_primitive(1)) {
             if ver_bytes != [1] {
                 return Err(DerError::UnsupportedTag);
             }
+
             let _ = seq.read_tagged(tag::context_primitive(1))?;
         }
+
         Ok((alg_oid, alg_param_oid, priv_octet))
     })?;
+
     if !outer.is_empty() {
         return Err(X509Error::Der(DerError::TrailingBytes));
     }
@@ -3112,9 +3391,11 @@ pub fn parse_pkcs8_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Erro
         if !kr.is_empty() || seed_bytes.len() != 32 {
             return Err(X509Error::InvalidPublicKey);
         }
+
         let Some(seed) = seed_bytes.first_chunk::<32>() else {
             return Err(X509Error::InvalidPublicKey);
         };
+
         return Ok(TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(seed)));
     }
 
@@ -3128,6 +3409,7 @@ pub fn parse_pkcs8_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Erro
             TlsSigningKey::MlDsa44,
         );
     }
+
     if alg_oid == oid::ML_DSA_65 {
         return parse_mldsa_pkcs8_payload(
             priv_octet,
@@ -3138,6 +3420,7 @@ pub fn parse_pkcs8_private_key_der(der: &[u8]) -> Result<TlsSigningKey, X509Erro
             TlsSigningKey::MlDsa65,
         );
     }
+
     if alg_oid == oid::ML_DSA_87 {
         return parse_mldsa_pkcs8_payload(
             priv_octet,
@@ -3172,12 +3455,14 @@ fn parse_sec1_ec_private_key_inner(
                 actual: ver_tag,
             });
         }
+
         let priv_scalar = seq.read_octet_string()?;
         let inner_curve = if seq.peek_tag() == Some(tag::context_constructed(0)) {
             Some(seq.read_nested(tag::context_constructed(0), DerReader::read_oid)?)
         } else {
             None
         };
+
         let pub_bits = if seq.peek_tag() == Some(tag::context_constructed(1)) {
             Some(seq.read_nested(
                 tag::context_constructed(1),
@@ -3186,8 +3471,10 @@ fn parse_sec1_ec_private_key_inner(
         } else {
             None
         };
+
         Ok((priv_scalar, inner_curve, pub_bits))
     })?;
+
     r.finish()?;
 
     if let (Some(outer_c), Some(inner_c)) = (outer_curve_oid, inner_curve_oid)
@@ -3195,6 +3482,7 @@ fn parse_sec1_ec_private_key_inner(
     {
         return Err(X509Error::InvalidPublicKey);
     }
+
     let curve_oid = outer_curve_oid
         .or(inner_curve_oid)
         .ok_or(X509Error::UnsupportedAlgorithm)?;
@@ -3203,9 +3491,11 @@ fn parse_sec1_ec_private_key_inner(
         if priv_scalar.len() != 32 {
             return Err(X509Error::InvalidPublicKey);
         }
+
         let Some(arr) = priv_scalar.first_chunk::<32>() else {
             return Err(X509Error::InvalidPublicKey);
         };
+
         let sk = EcdsaP256SigningKey::from_bytes(arr).map_err(|_| X509Error::InvalidPublicKey)?;
         if let Some(pub_bytes) = pub_sec1 {
             let parsed_vk = EcdsaP256VerifyingKey::from_sec1_bytes(pub_bytes)
@@ -3219,6 +3509,7 @@ fn parse_sec1_ec_private_key_inner(
                 return Err(X509Error::InvalidPublicKey);
             }
         }
+
         return Ok(TlsSigningKey::EcdsaP256(sk));
     }
 
@@ -3226,9 +3517,11 @@ fn parse_sec1_ec_private_key_inner(
         if priv_scalar.len() != 48 {
             return Err(X509Error::InvalidPublicKey);
         }
+
         let Some(arr) = priv_scalar.first_chunk::<48>() else {
             return Err(X509Error::InvalidPublicKey);
         };
+
         let sk = EcdsaP384SigningKey::from_bytes(arr).map_err(|_| X509Error::InvalidPublicKey)?;
         if let Some(pub_bytes) = pub_sec1 {
             let parsed_vk = EcdsaP384VerifyingKey::from_sec1_bytes(pub_bytes)
@@ -3242,6 +3535,7 @@ fn parse_sec1_ec_private_key_inner(
                 return Err(X509Error::InvalidPublicKey);
             }
         }
+
         return Ok(TlsSigningKey::EcdsaP384(sk));
     }
 
@@ -3262,6 +3556,7 @@ fn parse_mldsa_pkcs8_payload<K, E>(
     {
         return Ok(wrap(from_seed(seed)));
     }
+
     if priv_octet.len() == expanded_len {
         return from_expanded(priv_octet)
             .map(wrap)
@@ -3273,29 +3568,36 @@ fn parse_mldsa_pkcs8_payload<K, E>(
     if !r.is_empty() {
         return Err(X509Error::InvalidPublicKey);
     }
+
     // RFC 9881: `seed [0] IMPLICIT OCTET STRING (32)` or `OCTET STRING (32 | expanded_len)`.
     if t == 0x80 {
         let Some(seed) = v.first_chunk::<32>() else {
             return Err(X509Error::InvalidPublicKey);
         };
+
         if v.len() != 32 {
             return Err(X509Error::InvalidPublicKey);
         }
+
         return Ok(wrap(from_seed(seed)));
     }
+
     if t == tag::OCTET_STRING {
         if let Some(seed) = v.first_chunk::<32>()
             && v.len() == 32
         {
             return Ok(wrap(from_seed(seed)));
         }
+
         if v.len() == expanded_len {
             return from_expanded(v)
                 .map(wrap)
                 .map_err(|_| X509Error::InvalidPublicKey);
         }
+
         return Err(X509Error::InvalidPublicKey);
     }
+
     // RFC 9881 `both`: `SEQUENCE { seed OCTET STRING(32), expandedKey OCTET STRING }`.
     if t == tag::SEQUENCE {
         let mut inner = DerReader::new(v);
@@ -3308,15 +3610,19 @@ fn parse_mldsa_pkcs8_payload<K, E>(
         if !inner.is_empty() || seed_bytes.len() != 32 || exp_bytes.len() != expanded_len {
             return Err(X509Error::InvalidPublicKey);
         }
+
         let Some(seed) = seed_bytes.first_chunk::<32>() else {
             return Err(X509Error::InvalidPublicKey);
         };
+
         let sk = from_seed(seed);
         if !ct_eq(expose_expanded(&sk), exp_bytes).to_bool() {
             return Err(X509Error::InvalidPublicKey);
         }
+
         return Ok(wrap(sk));
     }
+
     Err(X509Error::InvalidPublicKey)
 }
 
@@ -3331,6 +3637,7 @@ pub fn parse_private_key_pem(pem: &[u8]) -> Result<TlsSigningKey, X509Error> {
         bb.as_mut_bytes().zeroize();
         return res;
     }
+
     bb.as_mut_bytes().zeroize();
     bb.clear();
     let (n, _) = match parse_pem_block(pem, "EC PRIVATE KEY", &mut bb) {
@@ -3340,6 +3647,7 @@ pub fn parse_private_key_pem(pem: &[u8]) -> Result<TlsSigningKey, X509Error> {
             return Err(e);
         }
     };
+
     let res = parse_sec1_private_key_der(bb.as_bytes().get(..n).unwrap_or(&[]));
     bb.as_mut_bytes().zeroize();
     res
@@ -3442,10 +3750,12 @@ impl TlsSigningKey {
             Self::MlDsa65(sk) => Sha256::digest(sk.verifying_key().as_bytes()),
             Self::MlDsa87(sk) => Sha256::digest(sk.verifying_key().as_bytes()),
         };
+
         let mut id = [0u8; 20];
         if let Some(src) = hash.first_chunk::<20>() {
             id.copy_from_slice(src);
         }
+
         id
     }
 
@@ -3472,6 +3782,7 @@ impl TlsSigningKey {
                 write_spki_no_params(out, oid::ML_DSA_87, sk.verifying_key().as_bytes())?;
             }
         }
+
         Ok(())
     }
 
@@ -3518,6 +3829,7 @@ impl TlsSigningKey {
                     .map_err(|_| X509Error::BufferTooSmall)?;
             }
         }
+
         Ok(out.len().saturating_sub(start))
     }
 }
@@ -3602,9 +3914,11 @@ pub fn build_cert_der(
                 write_der_positive_integer(&mut bc_body, b.get(nz..).unwrap_or(&[0]))?;
             }
         }
+
         let mut bc_seq_raw = [MaybeUninit::<u8>::uninit(); 32];
         let mut bc_seq = ByteBuf::from_uninit_slice(&mut bc_seq_raw);
         write_der_tlv(&mut bc_seq, tag::SEQUENCE, bc_body.as_bytes())?;
+
         write_extension(
             &mut exts,
             OID_EXT_BASIC_CONSTRAINTS,
@@ -3622,6 +3936,7 @@ pub fn build_cert_der(
         } else {
             (0x80u8, 7u8) // digitalSignature (bit 0)
         };
+
         let mut ku_raw = [MaybeUninit::<u8>::uninit(); 8];
         let mut ku = ByteBuf::from_uninit_slice(&mut ku_raw);
         write_der_bit_string(&mut ku, unused, &[ku_byte])?;
@@ -3656,9 +3971,11 @@ pub fn build_cert_der(
         if params.server_auth {
             write_der_oid(&mut eku_inner, OID_EKU_SERVER_AUTH)?;
         }
+
         if params.client_auth {
             write_der_oid(&mut eku_inner, OID_EKU_CLIENT_AUTH)?;
         }
+
         let mut eku_seq_raw = [MaybeUninit::<u8>::uninit(); 40];
         let mut eku_seq = ByteBuf::from_uninit_slice(&mut eku_seq_raw);
         write_der_tlv(&mut eku_seq, tag::SEQUENCE, eku_inner.as_bytes())?;
@@ -3672,6 +3989,7 @@ pub fn build_cert_der(
         for &dns in params.san_dns {
             write_der_tlv(&mut san_inner, tag::context_primitive(2), dns.as_bytes())?;
         }
+
         for &ip in params.san_ips {
             match ip {
                 IpAddr::V4(v4) => {
@@ -3682,6 +4000,7 @@ pub fn build_cert_der(
                 }
             }
         }
+
         let mut san_seq_raw = [MaybeUninit::<u8>::uninit(); 528];
         let mut san_seq = ByteBuf::from_uninit_slice(&mut san_seq_raw);
         write_der_tlv(&mut san_seq, tag::SEQUENCE, san_inner.as_bytes())?;
@@ -3752,6 +4071,7 @@ fn write_extension(
     if critical {
         write_der_tlv(&mut body, tag::BOOLEAN, &[0xFF])?;
     }
+
     write_der_tlv(&mut body, tag::OCTET_STRING, value_der)?;
     write_der_tlv(out, tag::SEQUENCE, body.as_bytes())?;
     Ok(())
@@ -3766,6 +4086,7 @@ fn write_x509_time(out: &mut ByteBuf<'_>, ts: UnixTimestamp) -> Result<(), X509E
     let hour = dt.time.hour();
     let min = dt.time.minute();
     let sec = dt.time.second();
+
     if (1950..=2049).contains(&year) {
         let yy = (year % 100).unsigned_abs();
         #[allow(clippy::cast_possible_truncation)]
@@ -3784,6 +4105,7 @@ fn write_x509_time(out: &mut ByteBuf<'_>, ts: UnixTimestamp) -> Result<(), X509E
             b'0' + (sec % 10),
             b'Z',
         ];
+
         write_der_tlv(out, tag::UTC_TIME, &buf)?;
     } else {
         let year_u = year.unsigned_abs();
@@ -3805,8 +4127,10 @@ fn write_x509_time(out: &mut ByteBuf<'_>, ts: UnixTimestamp) -> Result<(), X509E
             b'0' + (sec % 10),
             b'Z',
         ];
+
         write_der_tlv(out, tag::GENERALIZED_TIME, &buf)?;
     }
+
     Ok(())
 }
 
@@ -3819,6 +4143,7 @@ fn write_generalized_time(out: &mut ByteBuf<'_>, ts: UnixTimestamp) -> Result<()
     let hour = dt.time.hour();
     let min = dt.time.minute();
     let sec = dt.time.second();
+
     #[allow(clippy::cast_possible_truncation)]
     let buf = [
         b'0' + ((year_u / 1000) % 10) as u8,
@@ -3837,6 +4162,7 @@ fn write_generalized_time(out: &mut ByteBuf<'_>, ts: UnixTimestamp) -> Result<()
         b'0' + (sec % 10),
         b'Z',
     ];
+
     write_der_tlv(out, tag::GENERALIZED_TIME, &buf)?;
     Ok(())
 }
@@ -3867,6 +4193,7 @@ fn sha1_identifier_digest(data: &[u8]) -> [u8; 20] {
                 *dst = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
             }
         }
+
         for t in 16..80 {
             let v = w.get(t - 3).copied().unwrap_or(0)
                 ^ w.get(t - 8).copied().unwrap_or(0)
@@ -3876,6 +4203,7 @@ fn sha1_identifier_digest(data: &[u8]) -> [u8; 20] {
                 *dst = v.rotate_left(1);
             }
         }
+
         let [mut a, mut b, mut c, mut d, mut e] = *state;
         for (t, &wt) in w.iter().enumerate() {
             let (f, k) = if t < 20 {
@@ -3887,6 +4215,7 @@ fn sha1_identifier_digest(data: &[u8]) -> [u8; 20] {
             } else {
                 (b ^ c ^ d, 0xCA62_C1D6u32)
             };
+
             let temp = a
                 .rotate_left(5)
                 .wrapping_add(f)
@@ -3899,6 +4228,7 @@ fn sha1_identifier_digest(data: &[u8]) -> [u8; 20] {
             b = a;
             a = temp;
         }
+
         let [s0, s1, s2, s3, s4] = *state;
         *state = [
             s0.wrapping_add(a),
@@ -3916,25 +4246,31 @@ fn sha1_identifier_digest(data: &[u8]) -> [u8; 20] {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
+
     let (blocks, rem) = data.as_chunks::<64>();
     for blk in blocks {
         compress(&mut state, blk);
     }
+
     let mut pad = [0u8; 128];
     if let Some(dst) = pad.get_mut(..rem.len()) {
         dst.copy_from_slice(rem);
     }
+
     if let Some(b) = pad.get_mut(rem.len()) {
         *b = 0x80;
     }
+
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let total_pad = if rem.len() < 56 { 64 } else { 128 };
     if let Some(len_dst) = pad.get_mut(total_pad - 8..total_pad) {
         len_dst.copy_from_slice(&bit_len.to_be_bytes());
     }
+
     if let Some(first) = pad.first_chunk::<64>() {
         compress(&mut state, first);
     }
+
     if total_pad == 128
         && let Some(second) = pad.get(64..128).and_then(|s| s.first_chunk::<64>())
     {
@@ -3947,6 +4283,7 @@ fn sha1_identifier_digest(data: &[u8]) -> [u8; 20] {
             dst.copy_from_slice(&word.to_be_bytes());
         }
     }
+
     out
 }
 
@@ -3956,6 +4293,7 @@ fn extract_spki_public_key_bytes(spki_raw: &[u8]) -> Result<&[u8], X509Error> {
         let _ = seq.read_tagged(tag::SEQUENCE)?;
         seq.read_bit_string_bytes()
     })?;
+
     r.finish()?;
     Ok(key_bytes)
 }
@@ -3964,6 +4302,7 @@ fn parse_ocsp_generalized_time(r: &mut DerReader<'_>) -> Result<UnixTimestamp, X
     if r.peek_tag() != Some(tag::GENERALIZED_TIME) {
         return Err(X509Error::OcspInvalid);
     }
+
     parse_x509_time(r).map_err(|_| X509Error::OcspInvalid)
 }
 
@@ -3979,21 +4318,25 @@ fn check_ocsp_extensions_non_critical(ext_seq: &[u8]) -> Result<(), X509Error> {
         if seen.as_slice().contains(&ext_oid) || seen.try_push(ext_oid).is_err() {
             return Err(X509Error::OcspInvalid);
         }
+
         let critical = if xr.peek_tag() == Some(tag::BOOLEAN) {
             let c = xr.read_bool().map_err(|_| X509Error::OcspInvalid)?;
             if !c {
                 return Err(X509Error::OcspInvalid);
             }
+
             true
         } else {
             false
         };
+
         let _ = xr.read_octet_string().map_err(|_| X509Error::OcspInvalid)?;
         xr.finish().map_err(|_| X509Error::OcspInvalid)?;
         if critical {
             return Err(X509Error::OcspInvalid);
         }
     }
+
     Ok(())
 }
 
@@ -4046,12 +4389,14 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
             if st_tag != TAG_ENUMERATED || st_val != [0x00] {
                 return Err(DerError::UnsupportedTag);
             }
+
             seq.read_nested(tag::context_constructed(0), |rb| {
                 rb.read_sequence(|rbs| {
                     let rtype = rbs.read_oid()?;
                     if rtype != OID_OCSP_BASIC {
                         return Err(DerError::UnsupportedTag);
                     }
+
                     rbs.read_octet_string()
                 })
             })
@@ -4081,6 +4426,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
     let sig_bytes = bseq
         .read_bit_string_bytes()
         .map_err(|_| X509Error::OcspInvalid)?;
+
     let certs_seq_opt = if bseq.peek_tag() == Some(tag::context_constructed(0)) {
         Some(
             bseq.read_nested(tag::context_constructed(0), |cr| {
@@ -4091,6 +4437,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
     } else {
         None
     };
+
     bseq.finish().map_err(|_| X509Error::OcspInvalid)?;
 
     // 3. ResponseData ::= SEQUENCE { version [0] OPTIONAL, responderID, producedAt, responses, responseExtensions [1] OPTIONAL }
@@ -4103,6 +4450,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
             return Err(X509Error::OcspInvalid);
         }
     }
+
     let responder_id = if rd.peek_tag() == Some(tag::context_constructed(1)) {
         let name_outer = rd
             .read_tagged(tag::context_constructed(1))
@@ -4120,6 +4468,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
         if kh.len() != 20 {
             return Err(X509Error::OcspInvalid);
         }
+
         ResponderIdRef::ByKey(kh)
     } else {
         return Err(X509Error::OcspInvalid);
@@ -4136,6 +4485,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
     if responses_body.is_empty() {
         return Err(X509Error::OcspInvalid);
     }
+
     if rd.peek_tag() == Some(tag::context_constructed(1)) {
         let ext_seq = rd
             .read_nested(tag::context_constructed(1), |er| {
@@ -4144,6 +4494,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
             .map_err(|_| X509Error::OcspInvalid)?;
         check_ocsp_extensions_non_critical(ext_seq)?;
     }
+
     rd.finish().map_err(|_| X509Error::OcspInvalid)?;
 
     // 4. Authenticate OCSP responder signature (direct CA OR CA-issued id-kp-OCSPSigning responder).
@@ -4158,6 +4509,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
             if count >= MAX_CHAIN_DEPTH {
                 return Err(X509Error::OcspInvalid);
             }
+
             count += 1;
             let c_rem = cr.remaining();
             let _ = cr
@@ -4168,29 +4520,37 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
             let Ok(resp_cert) = parse_cert_der(cert_der) else {
                 continue;
             };
+
             if !responder_id.matches_cert(&resp_cert)? {
                 continue;
             }
+
             // RFC 6960 §4.2.2.2: Delegated responder MUST be issued directly by the CA that
             // issued the target certificate and carry `id-kp-OCSPSigning` in ExtendedKeyUsage.
             if !x509_names_equal(resp_cert.issuer_raw, issuer.subject_raw) {
                 continue;
             }
+
             if resp_cert.is_ca || !resp_cert.has_eku || !resp_cert.eku_ocsp_signing {
                 continue;
             }
+
             if resp_cert.has_key_usage && !resp_cert.ku_digital_signature {
                 continue;
             }
+
             if check_validity(&resp_cert, now).is_err() {
                 continue;
             }
+
             if verify_link_signature(&issuer_pk, &resp_cert).is_err() {
                 continue;
             }
+
             let Ok(resp_pk) = CertPublicKeyWith::<C>::from_spki_der(resp_cert.spki_raw) else {
                 continue;
             };
+
             if resp_pk
                 .verify_cert_signature(sig_alg, tbs_raw, sig_bytes)
                 .is_ok()
@@ -4200,6 +4560,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
             }
         }
     }
+
     if !sig_authenticated {
         return Err(X509Error::OcspInvalid);
     }
@@ -4219,11 +4580,14 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
                     if !halg.is_empty() {
                         halg.read_null()?;
                     }
+
                     if !halg.is_empty() {
                         return Err(DerError::TrailingBytes);
                     }
+
                     Ok(o)
                 })?;
+
                 let name_hash = cid.read_octet_string()?;
                 let key_hash = cid.read_octet_string()?;
                 let serial = cid.read_integer_bytes()?;
@@ -4234,6 +4598,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
                 if serial != leaf.serial_raw {
                     return Ok(false);
                 }
+
                 if hash_oid == OID_SHA1 {
                     let exp_n = sha1_identifier_digest(issuer.subject_raw);
                     let exp_k = sha1_identifier_digest(issuer_spki_bits);
@@ -4256,6 +4621,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
             if !st_body.is_empty() {
                 return Err(X509Error::OcspInvalid);
             }
+
             OcspCertStatus::Good
         } else if st_tag == tag::context_constructed(1) {
             let mut rvr = DerReader::new(st_body);
@@ -4266,10 +4632,12 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
                     if et != TAG_ENUMERATED || ev.len() != 1 {
                         return Err(DerError::UnsupportedTag);
                     }
+
                     Ok(())
                 })
                 .map_err(|_| X509Error::OcspInvalid)?;
             }
+
             rvr.finish().map_err(|_| X509Error::OcspInvalid)?;
             OcspCertStatus::Revoked {
                 revoked_at: rev_time,
@@ -4278,6 +4646,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
             if !st_body.is_empty() {
                 return Err(X509Error::OcspInvalid);
             }
+
             OcspCertStatus::Unknown
         } else {
             return Err(X509Error::OcspInvalid);
@@ -4295,6 +4664,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
         } else {
             None
         };
+
         if sr.peek_tag() == Some(tag::context_constructed(1)) {
             let sext = sr
                 .read_nested(tag::context_constructed(1), |er| {
@@ -4303,12 +4673,14 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
                 .map_err(|_| X509Error::OcspInvalid)?;
             check_ocsp_extensions_non_critical(sext)?;
         }
+
         sr.finish().map_err(|_| X509Error::OcspInvalid)?;
 
         if id_matches {
             if matched_status.is_some() {
                 return Err(X509Error::OcspInvalid);
             }
+
             matched_status = Some((status, this_update, next_update));
         }
     }
@@ -4322,6 +4694,7 @@ pub fn verify_ocsp_response_with<C: CryptoProvider>(
     if this_s > now_s.saturating_add(OCSP_CLOCK_SKEW_SECS) {
         return Err(X509Error::OcspInvalid);
     }
+
     if let Some(nu) = next_update {
         let next_s = nu.secs();
         if next_s < this_s || now_s > next_s.saturating_add(OCSP_CLOCK_SKEW_SECS) {
@@ -4405,6 +4778,7 @@ pub fn build_ocsp_responder_cert_der(
     let mut bc_seq_raw = [MaybeUninit::<u8>::uninit(); 16];
     let mut bc_seq = ByteBuf::from_uninit_slice(&mut bc_seq_raw);
     write_der_tlv(&mut bc_seq, tag::SEQUENCE, &[])?;
+
     write_extension(
         &mut exts,
         OID_EXT_BASIC_CONSTRAINTS,
@@ -4465,9 +4839,11 @@ pub fn build_ocsp_responder_cert_der(
 pub struct OcspResponseBuilderParams<'a> {
     pub leaf_der: &'a [u8],
     pub issuer_der: &'a [u8],
+
     /// `None` when `signer_key` is the issuing CA itself; `Some(responder_cert_der)` for a
     /// delegated OCSP responder included in `BasicOCSPResponse.certs`.
     pub responder_cert_der: Option<&'a [u8]>,
+
     pub status: OcspCertStatus,
     pub this_update: UnixTimestamp,
     pub next_update: Option<UnixTimestamp>,
@@ -4487,6 +4863,7 @@ pub fn build_ocsp_response_der(
     let leaf = parse_cert_der(params.leaf_der)?;
     let issuer = parse_cert_der(params.issuer_der)?;
     let issuer_spki_bits = extract_spki_public_key_bytes(issuer.spki_raw)?;
+
     let responder_cert = match params.responder_cert_der {
         Some(d) => parse_cert_der(d)?,
         None => issuer,
@@ -4497,6 +4874,7 @@ pub fn build_ocsp_response_der(
     let mut cid_body = ByteBuf::from_uninit_slice(&mut cid_body_raw);
     let mut halg_raw = [MaybeUninit::<u8>::uninit(); 32];
     let mut halg = ByteBuf::from_uninit_slice(&mut halg_raw);
+
     if params.use_sha256_cert_id {
         write_der_oid(&mut halg, oid::SHA256)?;
         write_der_null(&mut halg)?;
@@ -4514,11 +4892,13 @@ pub fn build_ocsp_response_der(
         write_der_tlv(&mut cid_body, tag::OCTET_STRING, &nh)?;
         write_der_tlv(&mut cid_body, tag::OCTET_STRING, &kh)?;
     }
+
     write_der_tlv(&mut cid_body, tag::INTEGER, leaf.serial_raw)?;
 
     let mut sr_body_raw = [MaybeUninit::<u8>::uninit(); 384];
     let mut sr_body = ByteBuf::from_uninit_slice(&mut sr_body_raw);
     write_der_tlv(&mut sr_body, tag::SEQUENCE, cid_body.as_bytes())?;
+
     match params.status {
         OcspCertStatus::Good => {
             write_der_tlv(&mut sr_body, tag::context_primitive(0), &[])?;
@@ -4527,6 +4907,7 @@ pub fn build_ocsp_response_der(
             let mut rev_raw = [MaybeUninit::<u8>::uninit(); 32];
             let mut rev_buf = ByteBuf::from_uninit_slice(&mut rev_raw);
             write_generalized_time(&mut rev_buf, revoked_at)?;
+
             write_der_tlv(
                 &mut sr_body,
                 tag::context_constructed(1),
@@ -4537,6 +4918,7 @@ pub fn build_ocsp_response_der(
             write_der_tlv(&mut sr_body, tag::context_primitive(2), &[])?;
         }
     }
+
     write_generalized_time(&mut sr_body, params.this_update)?;
     if let Some(nu) = params.next_update {
         let mut nu_raw = [MaybeUninit::<u8>::uninit(); 32];
@@ -4566,6 +4948,7 @@ pub fn build_ocsp_response_der(
             responder_cert.subject_raw,
         )?;
     }
+
     write_generalized_time(&mut rd_body, params.this_update)?;
     write_der_tlv(&mut rd_body, tag::SEQUENCE, responses.as_bytes())?;
 
@@ -4588,10 +4971,12 @@ pub fn build_ocsp_response_der(
         .map_err(|_| X509Error::BufferTooSmall)?;
     write_der_tlv(&mut basic_body, tag::SEQUENCE, sig_alg.as_bytes())?;
     write_der_bit_string(&mut basic_body, 0, sig_buf.as_bytes())?;
+
     if let Some(rc_der) = params.responder_cert_der {
         let mut certs_seq_raw = [MaybeUninit::<u8>::uninit(); 8192];
         let mut certs_seq = ByteBuf::from_uninit_slice(&mut certs_seq_raw);
         write_der_tlv(&mut certs_seq, tag::SEQUENCE, rc_der)?;
+
         write_der_tlv(
             &mut basic_body,
             tag::context_constructed(0),
@@ -4606,6 +4991,7 @@ pub fn build_ocsp_response_der(
     let mut resp_bytes_body_raw = [MaybeUninit::<u8>::uninit(); 14_464];
     let mut resp_bytes_body = ByteBuf::from_uninit_slice(&mut resp_bytes_body_raw);
     write_der_oid(&mut resp_bytes_body, OID_OCSP_BASIC)?;
+
     write_der_tlv(
         &mut resp_bytes_body,
         tag::OCTET_STRING,
@@ -4623,6 +5009,7 @@ pub fn build_ocsp_response_der(
     let mut outer_body_raw = [MaybeUninit::<u8>::uninit(); 14_528];
     let mut outer_body = ByteBuf::from_uninit_slice(&mut outer_body_raw);
     write_der_tlv(&mut outer_body, TAG_ENUMERATED, &[0x00])?;
+
     write_der_tlv(
         &mut outer_body,
         tag::context_constructed(0),
@@ -4692,6 +5079,7 @@ impl<'a> CrlSet<'a> {
                 .checked_add(validate_and_count_crl_der::<C>(crl_der, issuer_der, now)?)
                 .ok_or(X509Error::BufferTooSmall)?;
         }
+
         if total_entries == 0 {
             return Ok(Self { entries: &[] });
         }
@@ -4717,6 +5105,7 @@ impl<'a> CrlSet<'a> {
             if tr.peek_tag() == Some(tag::INTEGER) {
                 let _ = tr.read_integer_bytes()?;
             }
+
             let _ = tr.read_tagged(tag::SEQUENCE)?; // signature alg
             let iss_rem = tr.remaining();
             let _ = tr.read_tagged(tag::SEQUENCE)?;
@@ -4732,6 +5121,7 @@ impl<'a> CrlSet<'a> {
             if matches!(tr.peek_tag(), Some(tag::UTC_TIME | tag::GENERALIZED_TIME)) {
                 let _ = parse_x509_time(&mut tr)?;
             }
+
             if tr.peek_tag() == Some(tag::SEQUENCE) {
                 let rev_seq = tr.read_tagged(tag::SEQUENCE)?;
                 let mut rr = DerReader::new(rev_seq);
@@ -4743,6 +5133,7 @@ impl<'a> CrlSet<'a> {
                         .alloc_copied(ser.len(), 0u8)
                         .map_err(|_| X509Error::BufferTooSmall)?;
                     stored_ser.copy_from_slice(ser);
+
                     if let Some(dst) = entries.get_mut(cursor) {
                         *dst = CrlRevokedEntry {
                             issuer_norm_hash: iss_hash,
@@ -4750,6 +5141,7 @@ impl<'a> CrlSet<'a> {
                             serial_raw: stored_ser,
                         };
                     }
+
                     cursor += 1;
                 }
             }
@@ -4763,25 +5155,31 @@ impl<'a> CrlSet<'a> {
                 let Some(cur) = entries.get(i).copied() else {
                     continue;
                 };
+
                 let mut j = i;
                 while j >= gap {
                     let Some(prev) = entries.get(j - gap).copied() else {
                         break;
                     };
+
                     if (prev.issuer_norm_hash, prev.serial_raw)
                         <= (cur.issuer_norm_hash, cur.serial_raw)
                     {
                         break;
                     }
+
                     if let Some(dst) = entries.get_mut(j) {
                         *dst = prev;
                     }
+
                     j -= gap;
                 }
+
                 if let Some(dst) = entries.get_mut(j) {
                     *dst = cur;
                 }
             }
+
             gap /= 2;
         }
 
@@ -4804,20 +5202,25 @@ impl<'a> CrlSet<'a> {
         if self.entries.is_empty() {
             return false;
         }
+
         let target_hash = canonical_name_hash(cert.issuer_raw);
         let key = (target_hash, cert.serial_raw);
         let mut idx = self
             .entries
             .partition_point(|e| (e.issuer_norm_hash, e.serial_raw) < key);
+
         while let Some(e) = self.entries.get(idx) {
             if (e.issuer_norm_hash, e.serial_raw) != key {
                 break;
             }
+
             if x509_names_equal(e.issuer_raw, cert.issuer_raw) {
                 return true;
             }
+
             idx += 1;
         }
+
         false
     }
 
@@ -4870,6 +5273,7 @@ fn validate_and_count_crl_der<C: CryptoProvider>(
     if issuer.version != 0 && !issuer.is_ca {
         return Err(X509Error::NotACa);
     }
+
     if issuer.has_key_usage && !issuer.ku_crl_sign {
         return Err(X509Error::InvalidKeyUsage);
     }
@@ -4902,6 +5306,7 @@ fn validate_and_count_crl_der<C: CryptoProvider>(
         if vb != [0x01] {
             return Err(X509Error::InvalidVersion);
         }
+
         1u8
     } else {
         0u8
@@ -4932,11 +5337,13 @@ fn validate_and_count_crl_der<C: CryptoProvider>(
     if now < this_update {
         return Err(X509Error::NotYetValid);
     }
+
     if matches!(tr.peek_tag(), Some(tag::UTC_TIME | tag::GENERALIZED_TIME)) {
         let next_update = parse_x509_time(&mut tr)?;
         if next_update < this_update {
             return Err(X509Error::InvalidTime);
         }
+
         if now > next_update {
             return Err(X509Error::Expired);
         }
@@ -4948,31 +5355,37 @@ fn validate_and_count_crl_der<C: CryptoProvider>(
         if rev_seq.is_empty() {
             return Err(X509Error::InvalidExtension);
         }
+
         let mut rr = DerReader::new(rev_seq);
         while !rr.is_empty() {
             let item = rr.read_tagged(tag::SEQUENCE)?;
             let mut ir = DerReader::new(item);
             let _serial = ir.read_integer_bytes()?;
             let _rev_date = parse_x509_time(&mut ir)?;
+
             if ir.peek_tag() == Some(tag::SEQUENCE) {
                 if version != 1 {
                     return Err(X509Error::InvalidVersion);
                 }
+
                 let entry_exts = ir.read_tagged(tag::SEQUENCE)?;
                 let mut er = DerReader::new(entry_exts);
                 while !er.is_empty() {
                     let eb = er.read_tagged(tag::SEQUENCE)?;
                     let mut xr = DerReader::new(eb);
                     let eoid = xr.read_oid()?;
+
                     let crit = if xr.peek_tag() == Some(tag::BOOLEAN) {
                         let c = xr.read_bool()?;
                         if !c {
                             return Err(X509Error::InvalidExtension);
                         }
+
                         true
                     } else {
                         false
                     };
+
                     let _ = xr.read_octet_string()?;
                     xr.finish()?;
                     if crit && eoid != OID_CRL_REASON {
@@ -4980,6 +5393,7 @@ fn validate_and_count_crl_der<C: CryptoProvider>(
                     }
                 }
             }
+
             ir.finish()?;
             count += 1;
         }
@@ -4989,9 +5403,11 @@ fn validate_and_count_crl_der<C: CryptoProvider>(
         if version != 1 {
             return Err(X509Error::InvalidVersion);
         }
+
         let crl_exts = tr.read_nested(tag::context_constructed(0), |er| {
             er.read_tagged(tag::SEQUENCE)
         })?;
+
         let mut er = DerReader::new(crl_exts);
         let mut seen: InlineVec<&[u8], MAX_EXTENSIONS> = InlineVec::new();
         while !er.is_empty() {
@@ -5001,15 +5417,18 @@ fn validate_and_count_crl_der<C: CryptoProvider>(
             if seen.as_slice().contains(&eoid) || seen.try_push(eoid).is_err() {
                 return Err(X509Error::DuplicateExtension);
             }
+
             let crit = if xr.peek_tag() == Some(tag::BOOLEAN) {
                 let c = xr.read_bool()?;
                 if !c {
                     return Err(X509Error::InvalidExtension);
                 }
+
                 true
             } else {
                 false
             };
+
             let _ = xr.read_octet_string()?;
             xr.finish()?;
             if crit && eoid != OID_EXT_AKI && eoid != OID_CRL_NUMBER {
@@ -5017,6 +5436,7 @@ fn validate_and_count_crl_der<C: CryptoProvider>(
             }
         }
     }
+
     tr.finish()?;
 
     let sig_alg = parse_sig_alg(outer_alg_body, issuer.spki_raw)?;
@@ -5074,6 +5494,7 @@ pub fn build_crl_der(
             write_x509_time(&mut item, params.revocation_time)?;
             write_der_tlv(&mut rev_list, tag::SEQUENCE, item.as_bytes())?;
         }
+
         write_der_tlv(&mut tbs, tag::SEQUENCE, rev_list.as_bytes())?;
     }
 
@@ -5090,6 +5511,7 @@ pub fn build_crl_der(
         write_der_tlv(&mut aki_seq, tag::SEQUENCE, aki_inner.as_bytes())?;
         write_extension(&mut exts, OID_EXT_AKI, false, aki_seq.as_bytes())?;
     }
+
     {
         let num = params.crl_number.max(1).to_be_bytes();
         let first_nz = num.iter().position(|&b| b != 0).unwrap_or(7);
@@ -5098,6 +5520,7 @@ pub fn build_crl_der(
         write_der_positive_integer(&mut num_buf, num.get(first_nz..).unwrap_or(&[1]))?;
         write_extension(&mut exts, OID_CRL_NUMBER, false, num_buf.as_bytes())?;
     }
+
     let mut exts_seq_raw = [MaybeUninit::<u8>::uninit(); 192];
     let mut exts_seq = ByteBuf::from_uninit_slice(&mut exts_seq_raw);
     write_der_tlv(&mut exts_seq, tag::SEQUENCE, exts.as_bytes())?;

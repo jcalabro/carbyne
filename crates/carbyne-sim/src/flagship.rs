@@ -64,11 +64,13 @@ pub use carbyne_storage::SectorVerifyError as WalVerifyError;
 
 /// Magic header `"RRPC"` (`0x5252_5043`) for binary framed wire RPCs.
 pub const WIRE_MAGIC: u32 = 0x5252_5043;
+
 /// Fixed binary wire frame header size (`40` bytes, carrying full 64-bit `term` and `lsn`).
 pub const WIRE_HEADER_BYTES: usize = 40;
 
 /// Maximum inline key length in bytes (`32`).
 pub const MAX_KEY_LEN: usize = 32;
+
 /// Maximum inline value length in bytes (`256`).
 pub const MAX_VAL_LEN: usize = 256;
 
@@ -141,6 +143,7 @@ fn get_le_u16(src: &[u8], off: usize) -> u16 {
     if let Some(s) = src.get(off..off + 2) {
         b.copy_from_slice(s);
     }
+
     u16::from_le_bytes(b)
 }
 
@@ -150,6 +153,7 @@ fn get_le_u32(src: &[u8], off: usize) -> u32 {
     if let Some(s) = src.get(off..off + 4) {
         b.copy_from_slice(s);
     }
+
     u32::from_le_bytes(b)
 }
 
@@ -159,6 +163,7 @@ fn get_le_u64(src: &[u8], off: usize) -> u64 {
     if let Some(s) = src.get(off..off + 8) {
         b.copy_from_slice(s);
     }
+
     u64::from_le_bytes(b)
 }
 
@@ -206,6 +211,7 @@ impl KvKey {
         if src.is_empty() || src.len() > MAX_KEY_LEN {
             return None;
         }
+
         let mut bytes = [0u8; MAX_KEY_LEN];
         bytes.get_mut(..src.len())?.copy_from_slice(src);
         Some(Self {
@@ -260,10 +266,12 @@ impl WalRecord {
         if value.len() > MAX_VAL_LEN {
             return None;
         }
+
         let mut val = [0u8; MAX_VAL_LEN];
         if !value.is_empty() {
             val.get_mut(..value.len())?.copy_from_slice(value);
         }
+
         Some(Self {
             cluster_id,
             node_id,
@@ -299,6 +307,7 @@ impl WalRecord {
         if let Some(ks) = dst.get_mut(16..16 + MAX_KEY_LEN) {
             ks.copy_from_slice(&self.key.bytes);
         }
+
         if let Some(vs) = dst.get_mut(48..48 + MAX_VAL_LEN) {
             vs.copy_from_slice(&self.val);
         }
@@ -314,9 +323,11 @@ impl WalRecord {
         if payload.len() != KV_WAL_PAYLOAD_BYTES {
             return Err(WalVerifyError::InvalidFields);
         }
+
         let Some(op_kind) = WalOpKind::from_u8(get_u8(payload, 0)) else {
             return Err(WalVerifyError::InvalidFields);
         };
+
         let key_len = get_u8(payload, 1) as usize;
         let val_len = get_le_u16(payload, 2) as usize;
         if key_len > MAX_KEY_LEN
@@ -325,14 +336,17 @@ impl WalRecord {
         {
             return Err(WalVerifyError::InvalidFields);
         }
+
         let mut key_bytes = [0u8; MAX_KEY_LEN];
         if let Some(src) = payload.get(16..16 + MAX_KEY_LEN) {
             key_bytes.copy_from_slice(src);
         }
+
         let mut val = [0u8; MAX_VAL_LEN];
         if let Some(src) = payload.get(48..48 + MAX_VAL_LEN) {
             val.copy_from_slice(src);
         }
+
         #[allow(clippy::cast_possible_truncation)]
         Ok(Self {
             cluster_id: header.identity.cluster_id,
@@ -371,6 +385,7 @@ impl WalRecord {
             flags: 0,
             user_tag: u32::from(self.op_kind as u8),
         };
+
         encode_sector(&header, &payload, dst).map_or(0, |(_, h)| h)
     }
 
@@ -392,6 +407,7 @@ impl WalRecord {
             expected_shard,
             WAL_FILE_TAG_BASE | u32::from(expected_shard),
         );
+
         let rec_ref = decode_sector(
             raw,
             expected_id,
@@ -399,6 +415,7 @@ impl WalRecord {
             expected_lsn,
             expected_prev_checksum,
         )?;
+
         let rec = Self::decode_from_storage(rec_ref.header, rec_ref.payload)?;
         Ok((rec, rec_ref.record_hash))
     }
@@ -458,11 +475,13 @@ impl<'a> KvStateMachine<'a> {
         let dcap = dedup_cap.max(8);
         let index = FixedTable::new_in(arena, cap * 2, hash_seed)?;
         let slots = arena.alloc_with(cap, |_| KvSlot::EMPTY)?;
+
         let dedup = arena.alloc_with(dcap, |_| DedupSlot {
             client_id: 0,
             client_seq: 0,
             applied_lsn: 0,
         })?;
+
         Ok(Self {
             index,
             slots,
@@ -504,11 +523,13 @@ impl<'a> KvStateMachine<'a> {
         if client_id == 0 {
             return None;
         }
+
         for d in self.dedup.iter() {
             if d.client_id == client_id && d.client_seq == client_seq && d.applied_lsn != 0 {
                 return Some(d.applied_lsn);
             }
         }
+
         None
     }
 
@@ -516,12 +537,14 @@ impl<'a> KvStateMachine<'a> {
         if client_id == 0 || self.dedup.is_empty() {
             return;
         }
+
         for d in self.dedup.iter_mut() {
             if d.client_id == client_id && d.client_seq == client_seq {
                 d.applied_lsn = lsn;
                 return;
             }
         }
+
         let pos = self.dedup_cursor % self.dedup.len();
         if let Some(slot) = self.dedup.get_mut(pos) {
             *slot = DedupSlot {
@@ -530,6 +553,7 @@ impl<'a> KvStateMachine<'a> {
                 applied_lsn: lsn,
             };
         }
+
         self.dedup_cursor = self.dedup_cursor.wrapping_add(1);
     }
 
@@ -542,6 +566,7 @@ impl<'a> KvStateMachine<'a> {
         if !slot.occupied {
             return None;
         }
+
         let v = slot.val.get(..(slot.val_len as usize))?;
         Some((v, slot.version_lsn))
     }
@@ -552,9 +577,11 @@ impl<'a> KvStateMachine<'a> {
         if rec.lsn <= self.applied_lsn {
             return Ok(self.applied_lsn);
         }
+
         if rec.lsn != self.applied_lsn + 1 {
             return Err(Errno::EINVAL);
         }
+
         if let Some(prev_lsn) = self.check_dedup(rec.client_id, rec.client_seq) {
             self.applied_lsn = rec.lsn;
             self.applied_term = rec.term;
@@ -574,6 +601,7 @@ impl<'a> KvStateMachine<'a> {
                     let Some(free_idx) = self.slots.iter().position(|s| !s.occupied) else {
                         return Err(Errno::ENOSPC);
                     };
+
                     let idx_u16 = free_idx as u16;
                     let _ = self
                         .index
@@ -588,6 +616,7 @@ impl<'a> KvStateMachine<'a> {
                             version_lsn: rec.lsn,
                         };
                     }
+
                     self.live_count += 1;
                 }
             }
@@ -596,6 +625,7 @@ impl<'a> KvStateMachine<'a> {
                     if let Some(slot) = self.slots.get_mut(idx as usize) {
                         *slot = KvSlot::EMPTY;
                     }
+
                     self.live_count = self.live_count.saturating_sub(1);
                 }
             }
@@ -618,15 +648,18 @@ impl<'a> KvStateMachine<'a> {
             if !s.occupied {
                 continue;
             }
+
             let kh = checksum64(0x1111_2222_3333_4444, s.key.as_bytes());
             let vh = checksum64(
                 kh ^ s.version_lsn,
                 s.val.get(..(s.val_len as usize)).unwrap_or(&[]),
             );
+
             let entry_mix = splitmix64(kh ^ vh.rotate_left(17) ^ s.version_lsn);
             sum = sum.wrapping_add(entry_mix);
             xor ^= entry_mix.rotate_left(9);
         }
+
         let head = splitmix64(self.applied_lsn ^ ((self.live_count as u64) << 32));
         splitmix64(head ^ sum ^ xor)
     }
@@ -700,6 +733,7 @@ impl<'a> KvStateMachine<'a> {
             *cursor = seg_end;
             let lo = seg_start.max(req_start);
             let hi = seg_end.min(req_end);
+
             if lo < hi
                 && let (Some(d), Some(s)) = (
                     dst.get_mut(lo - req_start..hi - req_start),
@@ -721,13 +755,16 @@ impl<'a> KvStateMachine<'a> {
             if !s.occupied {
                 continue;
             }
+
             if cursor >= req_end {
                 return Ok(());
             }
+
             if cursor + Self::CKPT_ENTRY_STRIDE <= req_start {
                 cursor += Self::CKPT_ENTRY_STRIDE;
                 continue;
             }
+
             rec_buf.fill(0);
             put_u8(&mut rec_buf, 0, s.key.len);
             put_le_u16(&mut rec_buf, 2, s.val_len);
@@ -735,9 +772,11 @@ impl<'a> KvStateMachine<'a> {
             if let Some(kd) = rec_buf.get_mut(16..16 + MAX_KEY_LEN) {
                 kd.copy_from_slice(&s.key.bytes);
             }
+
             if let Some(vd) = rec_buf.get_mut(48..48 + MAX_VAL_LEN) {
                 vd.copy_from_slice(&s.val);
             }
+
             copy_range(dst, &mut cursor, &rec_buf);
         }
 
@@ -746,13 +785,16 @@ impl<'a> KvStateMachine<'a> {
             if d.client_id == 0 || d.applied_lsn == 0 {
                 continue;
             }
+
             if cursor >= req_end {
                 return Ok(());
             }
+
             if cursor + Self::CKPT_DEDUP_STRIDE <= req_start {
                 cursor += Self::CKPT_DEDUP_STRIDE;
                 continue;
             }
+
             dedup_buf.fill(0);
             put_le_u32(&mut dedup_buf, 0, d.client_id);
             put_le_u64(&mut dedup_buf, 8, d.client_seq);
@@ -780,6 +822,7 @@ impl<'a> KvStateMachine<'a> {
             self.applied_term,
             chain_checksum,
         );
+
         out.clear();
         out.resize_zeroed(aligned_len)?;
         encode_checkpoint_with(&hdr, out.as_mut_slice(), |payload_dst| {
@@ -793,6 +836,7 @@ impl<'a> KvStateMachine<'a> {
         for s in self.slots.iter_mut() {
             *s = KvSlot::EMPTY;
         }
+
         for d in self.dedup.iter_mut() {
             *d = DedupSlot {
                 client_id: 0,
@@ -800,6 +844,7 @@ impl<'a> KvStateMachine<'a> {
                 applied_lsn: 0,
             };
         }
+
         self.live_count = 0;
         self.dedup_cursor = 0;
     }
@@ -820,10 +865,12 @@ impl<'a> KvStateMachine<'a> {
             expected_shard,
             CKPT_FILE_TAG_BASE | u32::from(expected_shard),
         );
+
         let (hdr, payload) = verify_checkpoint_bytes(raw, expected_id).map_err(|_| Errno::EIO)?;
         if hdr.format_version != KV_CKPT_FORMAT_VERSION || payload.len() < Self::CKPT_PAYLOAD_HDR {
             return Err(Errno::EINVAL);
         }
+
         let entry_count = get_le_u16(payload, 0) as usize;
         let dedup_count = get_le_u16(payload, 2) as usize;
         let expected_len = Self::CKPT_PAYLOAD_HDR
@@ -832,6 +879,7 @@ impl<'a> KvStateMachine<'a> {
         if payload.len() != expected_len {
             return Err(Errno::EINVAL);
         }
+
         if entry_count > self.slots.len() || dedup_count > self.dedup.len() {
             return Err(Errno::ENOSPC);
         }
@@ -841,14 +889,17 @@ impl<'a> KvStateMachine<'a> {
             let Some(rec_src) = payload.get(off..off + Self::CKPT_ENTRY_STRIDE) else {
                 return Err(Errno::EINVAL);
             };
+
             let klen = get_u8(rec_src, 0) as usize;
             let vlen = get_le_u16(rec_src, 2) as usize;
             if klen == 0 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN {
                 return Err(Errno::EINVAL);
             }
+
             let Some(k_i) = rec_src.get(16..16 + klen) else {
                 return Err(Errno::EINVAL);
             };
+
             for prev in 0..idx {
                 let p_off = Self::CKPT_PAYLOAD_HDR + prev * Self::CKPT_ENTRY_STRIDE;
                 if let Some(p_src) = payload.get(p_off..p_off + Self::CKPT_ENTRY_STRIDE) {
@@ -866,6 +917,7 @@ impl<'a> KvStateMachine<'a> {
             let Some(rec_src) = payload.get(off..off + Self::CKPT_ENTRY_STRIDE) else {
                 return Err(Errno::EINVAL);
             };
+
             let klen = get_u8(rec_src, 0) as usize;
             let vlen = get_le_u16(rec_src, 2) as usize;
             let ver = get_le_u64(rec_src, 8);
@@ -873,15 +925,18 @@ impl<'a> KvStateMachine<'a> {
             if let Some(ks) = rec_src.get(16..16 + MAX_KEY_LEN) {
                 key_bytes.copy_from_slice(ks);
             }
+
             let mut val_bytes = [0u8; MAX_VAL_LEN];
             if let Some(vs) = rec_src.get(48..48 + MAX_VAL_LEN) {
                 val_bytes.copy_from_slice(vs);
             }
+
             #[allow(clippy::cast_possible_truncation)]
             let key = KvKey {
                 len: klen as u8,
                 bytes: key_bytes,
             };
+
             #[allow(clippy::cast_possible_truncation)]
             let idx_u16 = idx as u16;
             let _ = self
@@ -900,6 +955,7 @@ impl<'a> KvStateMachine<'a> {
                     };
                 }
             }
+
             self.live_count += 1;
         }
 
@@ -916,6 +972,7 @@ impl<'a> KvStateMachine<'a> {
                 };
             }
         }
+
         self.dedup_cursor = dedup_count;
         self.applied_lsn = hdr.lsn;
         self.applied_term = hdr.term;
@@ -937,6 +994,7 @@ fn format_shard_filename<'b>(
     let mut bb = ByteBuf::from_uninit_slice(&mut uninit);
     let _ = write!(bb, "{prefix}_{shard_id}.{suffix}");
     let len = bb.len().min(32);
+
     if let Some(dst) = out.get_mut(..len) {
         dst.copy_from_slice(bb.as_bytes().get(..len).unwrap_or(&[]));
         dst
@@ -999,6 +1057,7 @@ impl KvCheckpointStreamDecoder {
                 ) {
                     dst.copy_from_slice(src);
                 }
+
                 self.hdr_fill += take;
                 chunk = chunk.get(take..).unwrap_or(&[]);
                 if self.hdr_fill == KvStateMachine::CKPT_PAYLOAD_HDR {
@@ -1008,6 +1067,7 @@ impl KvCheckpointStreamDecoder {
                     {
                         return Err(Errno::ENOSPC);
                     }
+
                     state.reset_for_checkpoint_load();
                     self.reset_done = true;
                 }
@@ -1020,6 +1080,7 @@ impl KvCheckpointStreamDecoder {
                 ) {
                     dst.copy_from_slice(src);
                 }
+
                 self.rec_fill += take;
                 chunk = chunk.get(take..).unwrap_or(&[]);
                 if self.rec_fill == KvStateMachine::CKPT_ENTRY_STRIDE {
@@ -1028,25 +1089,30 @@ impl KvCheckpointStreamDecoder {
                     if klen == 0 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN {
                         return Err(Errno::EINVAL);
                     }
+
                     let ver = get_le_u64(&self.rec_buf, 8);
                     let mut key_bytes = [0u8; MAX_KEY_LEN];
                     if let Some(ks) = self.rec_buf.get(16..16 + MAX_KEY_LEN) {
                         key_bytes.copy_from_slice(ks);
                     }
+
                     let mut val_bytes = [0u8; MAX_VAL_LEN];
                     if let Some(vs) = self.rec_buf.get(48..48 + MAX_VAL_LEN) {
                         val_bytes.copy_from_slice(vs);
                     }
+
                     #[allow(clippy::cast_possible_truncation)]
                     let key = KvKey {
                         len: klen as u8,
                         bytes: key_bytes,
                     };
+
                     #[allow(clippy::cast_possible_truncation)]
                     let slot_u16 = self.cur_kv_idx as u16;
                     if state.index.try_insert(key, slot_u16).is_err() {
                         return Err(Errno::EINVAL);
                     }
+
                     if let Some(slot) = state.slots.get_mut(self.cur_kv_idx) {
                         #[allow(clippy::cast_possible_truncation)]
                         {
@@ -1059,6 +1125,7 @@ impl KvCheckpointStreamDecoder {
                             };
                         }
                     }
+
                     state.live_count += 1;
                     self.cur_kv_idx += 1;
                     self.rec_fill = 0;
@@ -1073,6 +1140,7 @@ impl KvCheckpointStreamDecoder {
                 ) {
                     dst.copy_from_slice(src);
                 }
+
                 self.dedup_fill += take;
                 chunk = chunk.get(take..).unwrap_or(&[]);
                 if self.dedup_fill == KvStateMachine::CKPT_DEDUP_STRIDE {
@@ -1083,6 +1151,7 @@ impl KvCheckpointStreamDecoder {
                             applied_lsn: get_le_u64(&self.dedup_buf, 16),
                         };
                     }
+
                     self.cur_dedup_idx += 1;
                     self.dedup_fill = 0;
                 }
@@ -1090,6 +1159,7 @@ impl KvCheckpointStreamDecoder {
                 return Err(Errno::EINVAL);
             }
         }
+
         Ok(())
     }
 
@@ -1106,6 +1176,7 @@ impl KvCheckpointStreamDecoder {
         {
             return Err(Errno::EINVAL);
         }
+
         state.dedup_cursor = self.dedup_count;
         state.applied_lsn = hdr.lsn;
         state.applied_term = hdr.term;
@@ -1150,10 +1221,12 @@ impl<'a> ShardWalEngine<'a> {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
             return Err(Errno::ENOMEM);
         };
+
         let Ok(prepared_ring) = arena.alloc_with(PREPARED_RING_CAP, |_| None) else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
             return Err(Errno::ENOMEM);
         };
+
         let Some(mut buf) = pool.acquire_one() else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
             return Err(Errno::ENOMEM);
@@ -1168,6 +1241,7 @@ impl<'a> ShardWalEngine<'a> {
             shard_id,
             CKPT_FILE_TAG_BASE | u32::from(shard_id),
         );
+
         let mut decoder = KvCheckpointStreamDecoder::new();
         let (ck_res, b1) = CheckpointStore::load_verified(
             ctx,
@@ -1180,6 +1254,7 @@ impl<'a> ShardWalEngine<'a> {
         )
         .await;
         buf = b1;
+
         let anchor = match ck_res {
             Ok(Some(hdr)) => {
                 if hdr.format_version != KV_CKPT_FORMAT_VERSION
@@ -1189,6 +1264,7 @@ impl<'a> ShardWalEngine<'a> {
                     let _ = ctx.close_raw(dir.into_raw(), None).await;
                     return Err(Errno::EINVAL);
                 }
+
                 WalRecoveryAnchor::Checkpoint {
                     lsn: hdr.lsn,
                     chain_hash: hdr.wal_chain_hash,
@@ -1211,6 +1287,7 @@ impl<'a> ShardWalEngine<'a> {
             shard_id,
             WAL_FILE_TAG_BASE | u32::from(shard_id),
         );
+
         let (wal_res, b2) = RecordLog::open_or_recover(
             ctx,
             &dir,
@@ -1242,6 +1319,7 @@ impl<'a> ShardWalEngine<'a> {
             appended_records: 0,
             checkpoints_written: 0,
         };
+
         let highest_term = state.applied_term().max(report.highest_term).max(1);
 
         Ok(Self {
@@ -1276,10 +1354,12 @@ impl<'a> ShardWalEngine<'a> {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
             return Err(Errno::ENOMEM);
         };
+
         let Ok(prepared_ring) = arena.alloc_with(PREPARED_RING_CAP, |_| None) else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
             return Err(Errno::ENOMEM);
         };
+
         let Some(mut buf) = pool.acquire_one() else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
             return Err(Errno::ENOMEM);
@@ -1298,6 +1378,7 @@ impl<'a> ShardWalEngine<'a> {
             shard_id,
             WAL_FILE_TAG_BASE | u32::from(shard_id),
         );
+
         let (log_res, b2) =
             RecordLog::format_fresh(ctx, &dir, wal_name, wal_id, buf, deadline).await;
         drop(b2);
@@ -1348,6 +1429,7 @@ impl<'a> ShardWalEngine<'a> {
         if last_lsn == 0 {
             return 0;
         }
+
         if last_lsn > self.state.applied_lsn() {
             #[allow(clippy::cast_possible_truncation)]
             let slot_idx = (last_lsn as usize) % PREPARED_RING_CAP;
@@ -1357,6 +1439,7 @@ impl<'a> ShardWalEngine<'a> {
                 return rec.term;
             }
         }
+
         self.state.applied_term()
     }
 
@@ -1387,12 +1470,14 @@ impl<'a> ShardWalEngine<'a> {
         if term < self.current_term {
             return (Err(Errno::ESTALE), buf);
         }
+
         if !apply_immediately
             && self.log.last_lsn().saturating_sub(self.state.applied_lsn())
                 >= PREPARED_RING_CAP as u64
         {
             return (Err(Errno::EBUSY), buf);
         }
+
         self.current_term = term;
         let next_lsn = self.log.last_lsn() + 1;
         let Some(rec) = WalRecord::new(
@@ -1431,6 +1516,7 @@ impl<'a> ShardWalEngine<'a> {
             Ok(a) => a,
             Err(e) => return (Err(e.to_errno()), buf),
         };
+
         self.stats.appended_records += 1;
 
         if apply_immediately {
@@ -1446,6 +1532,7 @@ impl<'a> ShardWalEngine<'a> {
                 *slot = Some(rec);
             }
         }
+
         (Ok((rec, appended.record_hash)), buf)
     }
 
@@ -1463,10 +1550,12 @@ impl<'a> ShardWalEngine<'a> {
         if rec.term < self.current_term {
             return (Err(Errno::ESTALE), buf);
         }
+
         self.current_term = rec.term;
         if rec.lsn <= self.state.applied_lsn() {
             return (Ok(self.log.last_lsn()), buf);
         }
+
         if rec.lsn <= self.log.last_lsn() {
             #[allow(clippy::cast_possible_truncation)]
             let slot_idx = (rec.lsn as usize) % PREPARED_RING_CAP;
@@ -1474,6 +1563,7 @@ impl<'a> ShardWalEngine<'a> {
             let Some(existing) = existing_opt.filter(|e| e.lsn == rec.lsn) else {
                 return (Err(Errno::EIO), buf);
             };
+
             let same_entry = existing.term == rec.term
                 && existing.op_kind == rec.op_kind
                 && existing.client_id == rec.client_id
@@ -1484,6 +1574,7 @@ impl<'a> ShardWalEngine<'a> {
                 if apply_immediately && rec.lsn == self.state.applied_lsn() + 1 {
                     let _ = self.state.apply(&existing);
                 }
+
                 return (Ok(self.log.last_lsn()), buf);
             }
 
@@ -1503,6 +1594,7 @@ impl<'a> ShardWalEngine<'a> {
             {
                 return (Err(e.to_errno()), buf);
             }
+
             let mut purge = rec.lsn;
             while purge <= prev_last {
                 #[allow(clippy::cast_possible_truncation)]
@@ -1512,12 +1604,15 @@ impl<'a> ShardWalEngine<'a> {
                 {
                     *s = None;
                 }
+
                 purge += 1;
             }
         }
+
         if rec.lsn != self.log.last_lsn() + 1 {
             return (Err(Errno::EAGAIN), buf);
         }
+
         if !apply_immediately
             && self.log.last_lsn().saturating_sub(self.state.applied_lsn())
                 >= PREPARED_RING_CAP as u64
@@ -1549,6 +1644,7 @@ impl<'a> ShardWalEngine<'a> {
         if let Err(e) = app_res {
             return (Err(e.to_errno()), buf);
         }
+
         self.stats.appended_records += 1;
 
         if apply_immediately {
@@ -1562,6 +1658,7 @@ impl<'a> ShardWalEngine<'a> {
                 *slot = Some(rec);
             }
         }
+
         (Ok(rec.lsn), buf)
     }
 
@@ -1570,6 +1667,7 @@ impl<'a> ShardWalEngine<'a> {
         if term < self.current_term {
             return Err(Errno::ESTALE);
         }
+
         self.advance_term(term);
         let target = commit_lsn.min(self.log.last_lsn());
         while self.state.applied_lsn() < target {
@@ -1579,14 +1677,18 @@ impl<'a> ShardWalEngine<'a> {
             let Some(rec) = self.prepared_ring.get(slot_idx).copied().flatten() else {
                 break;
             };
+
             if rec.lsn != next_lsn {
                 break;
             }
+
             let _ = self.state.apply(&rec)?;
         }
+
         if self.state.applied_term < term {
             self.state.applied_term = term;
         }
+
         Ok(self.state.applied_lsn())
     }
 
@@ -1605,8 +1707,10 @@ impl<'a> ShardWalEngine<'a> {
             {
                 return Some(lsn);
             }
+
             lsn += 1;
         }
+
         None
     }
 
@@ -1623,22 +1727,27 @@ impl<'a> ShardWalEngine<'a> {
             if !src_slot.occupied {
                 continue;
             }
+
             #[allow(clippy::cast_possible_truncation)]
             let _ = self.state.index.try_insert(src_slot.key, k_i as u16);
             if let Some(d_slot) = self.state.slots.get_mut(k_i) {
                 *d_slot = *src_slot;
             }
+
             self.state.live_count += 1;
         }
+
         for (d_slot, s_slot) in self.state.dedup.iter_mut().zip(src_state.dedup.iter()) {
             *d_slot = *s_slot;
         }
+
         self.state.dedup_cursor = src_state.dedup_cursor;
         self.state.applied_lsn = src_state.applied_lsn;
         self.state.applied_term = new_term;
         for slot in self.prepared_ring.iter_mut() {
             *slot = None;
         }
+
         self.current_term = new_term;
     }
 
@@ -1658,6 +1767,7 @@ impl<'a> ShardWalEngine<'a> {
             let tmp_name = format_shard_filename("ckpt", self.shard_id, "tmp", &mut tmp_name_buf);
             let mut dst_name_buf = [0u8; 32];
             let dst_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut dst_name_buf);
+
             let hdr = src_state.checkpoint_header(
                 self.cluster_id,
                 self.node_id,
@@ -1665,6 +1775,7 @@ impl<'a> ShardWalEngine<'a> {
                 new_term,
                 snap_chain_csum,
             );
+
             let (comp_res, b1) = compact_wal_with_checkpoint(
                 ctx,
                 &self.dir,
@@ -1681,6 +1792,7 @@ impl<'a> ShardWalEngine<'a> {
             if let Err(e) = comp_res {
                 return (Err(e.to_errno()), buf);
             }
+
             self.stats.checkpoints_written += 1;
         } else {
             if let Err(e) = self
@@ -1690,12 +1802,14 @@ impl<'a> ShardWalEngine<'a> {
             {
                 return (Err(e.to_errno()), buf);
             }
+
             let mut ckpt_name_buf = [0u8; 32];
             let ckpt_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut ckpt_name_buf);
             let (_, b2) =
                 CheckpointStore::remove_durable(ctx, &self.dir, ckpt_name, buf, deadline).await;
             buf = b2;
         }
+
         self.copy_state_from(src_state, new_term, snap_chain_csum);
         (Ok(()), buf)
     }
@@ -1720,11 +1834,13 @@ impl<'a> ShardWalEngine<'a> {
                 self.shard_id,
                 CKPT_FILE_TAG_BASE | u32::from(self.shard_id),
             );
+
             if let Ok((hdr, _)) = carbyne_storage::decode_checkpoint_header(buf.as_slice(), ckpt_id)
             {
                 target_lsn = hdr.lsn;
                 target_hash = hdr.wal_chain_hash;
             }
+
             let mut tmp_name_buf = [0u8; 32];
             let tmp_name = format_shard_filename("ckpt", self.shard_id, "tmp", &mut tmp_name_buf);
             let mut dst_name_buf = [0u8; 32];
@@ -1737,8 +1853,10 @@ impl<'a> ShardWalEngine<'a> {
             if let Err(e) = res {
                 return (Err(e.to_errno()), buf);
             }
+
             self.stats.checkpoints_written += 1;
         }
+
         if let Err(e) = self
             .log
             .compact_reset(ctx, target_lsn, target_hash, deadline)
@@ -1746,6 +1864,7 @@ impl<'a> ShardWalEngine<'a> {
         {
             return (Err(e.to_errno()), buf);
         }
+
         if !has_ckpt {
             let mut ckpt_name_buf = [0u8; 32];
             let ckpt_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut ckpt_name_buf);
@@ -1753,6 +1872,7 @@ impl<'a> ShardWalEngine<'a> {
                 CheckpointStore::remove_durable(ctx, &self.dir, ckpt_name, buf, deadline).await;
             buf = b2;
         }
+
         (Ok(()), buf)
     }
 
@@ -1770,6 +1890,7 @@ impl<'a> ShardWalEngine<'a> {
                 return (Err(e), buf);
             }
         }
+
         if let Err(e) = self
             .log
             .compact_reset(ctx, self.state.applied_lsn, self.log.prev_hash(), deadline)
@@ -1777,6 +1898,7 @@ impl<'a> ShardWalEngine<'a> {
         {
             return (Err(e.to_errno()), buf);
         }
+
         if self.state.applied_lsn == 0 {
             let mut ckpt_name_buf = [0u8; 32];
             let ckpt_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut ckpt_name_buf);
@@ -1784,6 +1906,7 @@ impl<'a> ShardWalEngine<'a> {
                 CheckpointStore::remove_durable(ctx, &self.dir, ckpt_name, buf, deadline).await;
             return (Ok(()), b2);
         }
+
         (Ok(()), buf)
     }
 
@@ -1798,10 +1921,12 @@ impl<'a> ShardWalEngine<'a> {
         if self.state.applied_lsn() != self.log.last_lsn() {
             return (Ok(()), buf);
         }
+
         let mut tmp_name_buf = [0u8; 32];
         let tmp_name = format_shard_filename("ckpt", self.shard_id, "tmp", &mut tmp_name_buf);
         let mut dst_name_buf = [0u8; 32];
         let dst_name = format_shard_filename("ckpt", self.shard_id, "dat", &mut dst_name_buf);
+
         let hdr = self.state.checkpoint_header(
             self.cluster_id,
             self.node_id,
@@ -1809,6 +1934,7 @@ impl<'a> ShardWalEngine<'a> {
             self.current_term,
             self.log.prev_hash(),
         );
+
         let (res, out_buf) = CheckpointStore::write_atomic_stream(
             ctx,
             &self.dir,
@@ -1926,10 +2052,12 @@ impl RpcFrame {
         if value.len() > MAX_VAL_LEN {
             return None;
         }
+
         let mut val = [0u8; MAX_VAL_LEN];
         if !value.is_empty() {
             val.get_mut(..value.len())?.copy_from_slice(value);
         }
+
         Some(Self {
             is_http: false,
             keep_alive: true,
@@ -1973,9 +2101,11 @@ impl RpcFrame {
         if let Some(kd) = b.get_mut(WIRE_HEADER_BYTES..WIRE_HEADER_BYTES + klen) {
             kd.copy_from_slice(self.key.as_bytes());
         }
+
         if let Some(vd) = b.get_mut(WIRE_HEADER_BYTES + klen..total) {
             vd.copy_from_slice(self.value_bytes());
         }
+
         let csum = checksum64(u64::from(WIRE_MAGIC), b);
         dst.put_slice(&csum.to_le_bytes())?;
         Ok(total + 8)
@@ -1995,6 +2125,7 @@ impl RpcFrame {
             RpcStatus::BadRequest => StatusCode::BAD_REQUEST,
             RpcStatus::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         };
+
         let body = self.value_bytes();
         let mut shard_s = InlineStr::<8>::new();
         let mut req_s = InlineStr::<24>::new();
@@ -2020,6 +2151,7 @@ impl RpcFrame {
             None,
             &mut hdr,
         )?;
+
         dst.clear();
         dst.put_slice(hdr.as_bytes())?;
         dst.put_slice(body)?;
@@ -2051,12 +2183,15 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
         if buf.len() < WIRE_HEADER_BYTES + 8 {
             return DecodePoll::NeedMoreBytes;
         }
+
         if get_le_u32(buf, 0) != WIRE_MAGIC {
             return DecodePoll::ProtocolError;
         }
+
         let Some(op) = RpcOp::from_u8(get_u8(buf, 4)) else {
             return DecodePoll::ProtocolError;
         };
+
         let status = RpcStatus::from_u8(get_u8(buf, 5));
         let klen = get_u8(buf, 6) as usize;
         let keep_alive = get_u8(buf, 7) != 0;
@@ -2064,16 +2199,19 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
         if klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN {
             return DecodePoll::ProtocolError;
         }
+
         let body_end = WIRE_HEADER_BYTES + klen + vlen;
         let total = body_end + 8;
         if buf.len() < total {
             return DecodePoll::NeedMoreBytes;
         }
+
         let expected_csum = checksum64(u64::from(WIRE_MAGIC), buf.get(..body_end).unwrap_or(&[]));
         let wire_csum = get_le_u64(buf, body_end);
         if expected_csum != wire_csum {
             return DecodePoll::ProtocolError;
         }
+
         let mut key_bytes = [0u8; MAX_KEY_LEN];
         if klen > 0
             && let Some(ks) = buf.get(WIRE_HEADER_BYTES..WIRE_HEADER_BYTES + klen)
@@ -2081,6 +2219,7 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
         {
             kd.copy_from_slice(ks);
         }
+
         let mut val = [0u8; MAX_VAL_LEN];
         if vlen > 0
             && let Some(vs) = buf.get(WIRE_HEADER_BYTES + klen..body_end)
@@ -2088,6 +2227,7 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
         {
             vd.copy_from_slice(vs);
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let frame = RpcFrame {
             is_http: false,
@@ -2105,6 +2245,7 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
             val_len: vlen as u16,
             val,
         };
+
         return DecodePoll::Frame {
             frame,
             consumed: total,
@@ -2119,6 +2260,7 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
         max_body_bytes: MAX_VAL_LEN as u64,
         ..HttpLimits::STANDARD
     };
+
     let (head, head_len) = match parse_request_head::<16>(buf, &limits) {
         Ok(H1ParseStatus::Complete { head, head_len }) => (head, head_len),
         Ok(H1ParseStatus::NeedMore) => {
@@ -2137,9 +2279,11 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
             let Ok(cl) = usize::try_from(n) else {
                 return DecodePoll::ProtocolError;
             };
+
             if cl > MAX_VAL_LEN {
                 return DecodePoll::ProtocolError;
             }
+
             cl
         }
         BodyFraming::Chunked | BodyFraming::CloseDelimited | BodyFraming::Tunnel => {
@@ -2150,6 +2294,7 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
     let mut req_id = 0u64;
     let mut client_id = 0u32;
     let mut http_term = 0u64;
+
     for h in head.headers.as_slice() {
         let name = h.name.as_str();
         let val = h.value.as_bytes();
@@ -2160,16 +2305,19 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
             else {
                 return DecodePoll::ProtocolError;
             };
+
             client_id = cid;
         } else if name.eq_ignore_ascii_case("x-request-id") {
             let Ok(rid) = carbyne_text::parse_u64_ascii(val) else {
                 return DecodePoll::ProtocolError;
             };
+
             req_id = rid;
         } else if name.eq_ignore_ascii_case("x-term") {
             let Ok(t) = carbyne_text::parse_u64_ascii(val) else {
                 return DecodePoll::ProtocolError;
             };
+
             http_term = t;
         }
     }
@@ -2186,12 +2334,14 @@ pub fn try_decode_request_stream(buf: &[u8]) -> DecodePoll {
         let Some(k) = KvKey::from_slice(raw_k) else {
             return DecodePoll::ProtocolError;
         };
+
         let m_op = match head.method {
             Method::Get => RpcOp::Get,
             Method::Put => RpcOp::Put,
             Method::Delete => RpcOp::Delete,
             _ => return DecodePoll::ProtocolError,
         };
+
         (m_op, k)
     } else {
         return DecodePoll::ProtocolError;
@@ -2246,6 +2396,7 @@ pub fn try_decode_http_response(buf: &[u8]) -> Option<DecodedHttpResponse> {
         max_body_bytes: MAX_VAL_LEN as u64,
         ..HttpLimits::STANDARD
     };
+
     let H1ParseStatus::Complete { head, head_len } =
         parse_response_head::<16>(buf, Method::Get, &limits).ok()?
     else {
@@ -2259,6 +2410,7 @@ pub fn try_decode_http_response(buf: &[u8]) -> Option<DecodedHttpResponse> {
             if cl > MAX_VAL_LEN {
                 return None;
             }
+
             cl
         }
         BodyFraming::Chunked | BodyFraming::CloseDelimited | BodyFraming::Tunnel => return None,
@@ -2268,6 +2420,7 @@ pub fn try_decode_http_response(buf: &[u8]) -> Option<DecodedHttpResponse> {
     let mut has_req_id = false;
     let mut req_id = 0u64;
     let mut lsn = 0u64;
+
     for h in head.headers.as_slice() {
         let name = h.name.as_str();
         let val = h.value.as_bytes();
@@ -2287,11 +2440,13 @@ pub fn try_decode_http_response(buf: &[u8]) -> Option<DecodedHttpResponse> {
     if buf.len() < total {
         return None;
     }
+
     let mut body = [0u8; MAX_VAL_LEN];
     if content_len > 0 {
         body.get_mut(..content_len)?
             .copy_from_slice(buf.get(head_len..total)?);
     }
+
     #[allow(clippy::cast_possible_truncation)]
     Some(DecodedHttpResponse {
         status_code: head.status.as_u16(),
@@ -2337,6 +2492,7 @@ impl StreamAccum {
         if self.len.saturating_add(data.len()) > self.buf.len() {
             return Err(CapError);
         }
+
         if let Some(dst) = self.buf.get_mut(self.len..self.len + data.len()) {
             dst.copy_from_slice(data);
             self.len += data.len();
@@ -2351,6 +2507,7 @@ impl StreamAccum {
             self.len = 0;
             return;
         }
+
         self.buf.copy_within(n..self.len, 0);
         self.len -= n;
     }
@@ -2379,6 +2536,7 @@ pub enum FlagshipSmpMsg<'s> {
         key: KvKey,
         payload_buf: ForeignIoBuf<'s>,
     },
+
     /// Completed response returning `payload_buf` back to `origin_shard` for `try_reclaim_into_pool`.
     ForwardResp {
         reply_slot: SlotKey,
@@ -2387,6 +2545,7 @@ pub enum FlagshipSmpMsg<'s> {
         lsn: u64,
         payload_buf: ForeignIoBuf<'s>,
     },
+
     /// Graceful cluster/server shutdown broadcast initiated by `SignalCap` (`SIGTERM`/`SIGINT`) or test driver.
     Shutdown,
 }
@@ -2455,16 +2614,19 @@ impl FlagshipClient {
         if self.poisoned {
             return (Err(Errno::EPIPE), buf);
         }
+
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let Some(mut req) = RpcFrame::new_wire_req(op, self.client_id, seq, key, value) else {
             return (Err(Errno::EINVAL), buf);
         };
+
         req.term = term;
         req.lsn = lsn;
         if req.encode_wire(&mut buf).is_err() {
             return (Err(Errno::ENOMEM), buf);
         }
+
         let (s_res, b1) = ctx.send_all(&self.conn, buf, deadline).await;
         buf = b1;
         if let Err(e) = s_res {
@@ -2480,6 +2642,7 @@ impl FlagshipClient {
                         self.poisoned = true;
                         return (Err(Errno::EPROTO), buf);
                     }
+
                     return (Ok(frame), buf);
                 }
                 DecodePoll::ProtocolError => {
@@ -2488,9 +2651,11 @@ impl FlagshipClient {
                 }
                 DecodePoll::NeedMoreBytes => {}
             }
+
             buf.clear();
             let (r_res, b2) = ctx.recv_some(&self.conn, buf, deadline).await;
             buf = b2;
+
             match r_res {
                 Ok(0) => {
                     self.poisoned = true;
@@ -2540,13 +2705,16 @@ impl FlagshipClient {
         if self.poisoned {
             return (Err(Errno::EPIPE), buf);
         }
+
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         buf.clear();
+
         {
             let Ok(parsed_method) = Method::parse(method.as_bytes()) else {
                 return (Err(Errno::EINVAL), buf);
             };
+
             let mut cid_s = InlineStr::<16>::new();
             let mut seq_s = InlineStr::<24>::new();
             let mut term_s = InlineStr::<24>::new();
@@ -2559,6 +2727,7 @@ impl FlagshipClient {
             let _ = hdrs.append("x-term", term_s.as_str());
             let mut hdr_mem = [core::mem::MaybeUninit::uninit(); 256];
             let mut hdr = ByteBuf::from_uninit_slice(&mut hdr_mem);
+
             if encode_request_head(
                 parsed_method,
                 path,
@@ -2575,6 +2744,7 @@ impl FlagshipClient {
                 return (Err(Errno::ENOMEM), buf);
             }
         }
+
         let (s_res, b1) = ctx.send_all(&self.conn, buf, deadline).await;
         buf = b1;
         if let Err(e) = s_res {
@@ -2589,11 +2759,14 @@ impl FlagshipClient {
                     self.poisoned = true;
                     return (Err(Errno::EPROTO), buf);
                 }
+
                 return (Ok(resp), buf);
             }
+
             buf.clear();
             let (r_res, b2) = ctx.recv_some(&self.conn, buf, deadline).await;
             buf = b2;
+
             match r_res {
                 Ok(0) => {
                     self.poisoned = true;
@@ -2643,6 +2816,7 @@ const MAX_SWARM_SHARDS: usize = 4;
 const ORACLE_KEY_SPACE: usize = 8;
 const CLUSTER_ID: u64 = 0x5243_4F52_455F_3832;
 static HEAL_DISABLE_WORDS: [u64; 0] = [];
+
 type OracleLogItem = (u64, u8, KvKey, [u8; 16], u8);
 
 #[derive(Debug, Clone, Copy)]
@@ -2686,6 +2860,7 @@ impl LinearizabilityOracle {
         let Some(kh) = self.keys.get_mut(key_idx) else {
             return;
         };
+
         let mut v16 = [0u8; 16];
         let vlen = val.len().min(16);
         if let Some(dst) = v16.get_mut(..vlen)
@@ -2693,12 +2868,14 @@ impl LinearizabilityOracle {
         {
             dst.copy_from_slice(src);
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let vlen_u8 = vlen as u8;
         let slot_idx = (kh.indeterminate_len as usize) % kh.indeterminate.len();
         if let Some(slot) = kh.indeterminate.get_mut(slot_idx) {
             *slot = (term, v16, vlen_u8);
         }
+
         if (kh.indeterminate_len as usize) < kh.indeterminate.len() {
             kh.indeterminate_len += 1;
         }
@@ -2720,6 +2897,7 @@ impl LinearizabilityOracle {
         {
             *prev_hi = lsn;
         }
+
         let mut v16 = [0u8; 16];
         let vlen = val.len().min(16);
         if let Some(dst) = v16.get_mut(..vlen)
@@ -2727,6 +2905,7 @@ impl LinearizabilityOracle {
         {
             dst.copy_from_slice(src);
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let vlen_u8 = vlen as u8;
         #[allow(clippy::cast_possible_truncation)]
@@ -2742,9 +2921,11 @@ impl LinearizabilityOracle {
                 return false;
             }
         }
+
         if let Some(slot) = self.committed_log.get_mut(log_slot) {
             *slot = Some((lsn, op as u8, key, v16, vlen_u8));
         }
+
         if let Some(kh) = self.keys.get_mut(key_idx) {
             match op {
                 WalOpKind::Put => {
@@ -2752,12 +2933,14 @@ impl LinearizabilityOracle {
                         if lsn == old_lsn && (old_v != v16 || old_len != vlen_u8) {
                             return false;
                         }
+
                         if lsn >= old_lsn {
                             kh.confirmed = Some((lsn, term, v16, vlen_u8));
                         }
                     } else {
                         kh.confirmed = Some((lsn, term, v16, vlen_u8));
                     }
+
                     // Prune any indeterminate attempts from `<= term` since this write succeeded:
                     let mut write_pos = 0usize;
                     let count = (kh.indeterminate_len as usize).min(kh.indeterminate.len());
@@ -2768,9 +2951,11 @@ impl LinearizabilityOracle {
                             if let Some(dst) = kh.indeterminate.get_mut(write_pos) {
                                 *dst = att;
                             }
+
                             write_pos += 1;
                         }
                     }
+
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         kh.indeterminate_len = write_pos as u8;
@@ -2783,6 +2968,7 @@ impl LinearizabilityOracle {
                 WalOpKind::NoopBarrier => {}
             }
         }
+
         self.total_committed_writes = self.total_committed_writes.saturating_add(1);
         true
     }
@@ -2791,6 +2977,7 @@ impl LinearizabilityOracle {
         let Some(kh) = self.keys.get(key_idx) else {
             return false;
         };
+
         let att_count = (kh.indeterminate_len as usize).min(kh.indeterminate.len());
         match (kh.confirmed, actual) {
             (Some((conf_lsn, conf_term, conf_v, conf_sz)), Some((got_v, got_lsn))) => {
@@ -2798,6 +2985,7 @@ impl LinearizabilityOracle {
                 if got_v == conf_slice && got_lsn >= conf_lsn {
                     return true;
                 }
+
                 if got_lsn > conf_lsn {
                     for i in 0..att_count {
                         if let Some((att_term, att_v, att_sz)) = kh.indeterminate.get(i)
@@ -2810,6 +2998,7 @@ impl LinearizabilityOracle {
                         }
                     }
                 }
+
                 false
             }
             (Some(_), None) => false,
@@ -2818,6 +3007,7 @@ impl LinearizabilityOracle {
                 if got_lsn == 0 {
                     return false;
                 }
+
                 for i in 0..att_count {
                     if let Some((_, att_v, att_sz)) = kh.indeterminate.get(i) {
                         let att_slice = att_v.get(..(*att_sz as usize)).unwrap_or(&[]);
@@ -2826,6 +3016,7 @@ impl LinearizabilityOracle {
                         }
                     }
                 }
+
                 false
             }
         }
@@ -2879,6 +3070,7 @@ pub fn run_flagship_seed(
     cfg.trace_ring_bytes = 4_096;
     cfg.max_recorded_faults = 256;
     cfg.max_buggify_sites = 32;
+
     cfg.storage = SimStorageConfig {
         num_nodes: nodes,
         max_inodes_per_node: 16,
@@ -2886,6 +3078,7 @@ pub fn run_flagship_seed(
         sector_pool_cap: 384,
         max_sectors_per_node: 160,
     };
+
     cfg.net = SimNetConfig {
         num_nodes: nodes,
         max_sockets: 96,
@@ -2922,6 +3115,7 @@ pub fn run_flagship_seed(
         let rpc_sem =
             Semaphore::new_with_id_in(arena, sync_base | 1, 8, 16).map_err(SwarmFailure::Alloc)?;
         let gate = Gate::new_with_id_in(arena, sync_base | 2, 4).map_err(SwarmFailure::Alloc)?;
+
         *cell.borrow_mut() = Some(SimShardSlot {
             wal: None,
             pending,
@@ -2984,6 +3178,7 @@ pub fn run_flagship_seed(
         r1_cap_ns,
         seed,
     )?;
+
     if safety_err.get() != 0 {
         return Err(SwarmFailure::SafetyViolation {
             seed,
@@ -3055,6 +3250,7 @@ pub fn run_flagship_seed(
             r2_cap_ns,
             seed,
         )?;
+
         if safety_err.get() != 0 {
             return Err(SwarmFailure::SafetyViolation {
                 seed,
@@ -3087,12 +3283,14 @@ pub fn run_flagship_seed(
         reinit_rebooted_node_slots(arena, shard_states, victim, shards)
             .map_err(SwarmFailure::Alloc)?;
         boot_single_node_services(&mut sim, arena, shard_states, smp, victim, shards, 1)?;
+
         let reb_out = sim.run_with_smp_until(
             smp,
             sim.now()
                 .saturating_add(Duration::from_millis_saturating(60)),
             60_000,
         );
+
         if let RunOutcome::Deadlocked(rep) = reb_out {
             return Err(SwarmFailure::Deadlocked {
                 seed,
@@ -3137,6 +3335,7 @@ pub fn run_flagship_seed(
         heal_deadline_ns,
         seed,
     )?;
+
     if safety_err.get() != 0 {
         return Err(SwarmFailure::SafetyViolation {
             seed,
@@ -3153,12 +3352,14 @@ pub fn run_flagship_seed(
             .saturating_add(Duration::from_millis_saturating(200)),
         100_000,
     );
+
     if let RunOutcome::Deadlocked(rep) = drain_out {
         return Err(SwarmFailure::Deadlocked {
             seed,
             stalled_tasks: rep.stalled_tasks,
         });
     }
+
     if sim.total_active_tasks() != 0 {
         return Err(SwarmFailure::LivenessFailure { seed, code: 901 });
     }
@@ -3167,6 +3368,7 @@ pub fn run_flagship_seed(
         let o = oracle.borrow();
         (o.total_committed_writes, o.total_verified_reads)
     };
+
     if writes == 0 || reads == 0 {
         return Err(SwarmFailure::LivenessFailure { seed, code: 902 });
     }
@@ -3180,20 +3382,25 @@ pub fn run_flagship_seed(
             {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 903 });
             }
+
             let slot_idx = (n as usize) * (shards as usize) + (s as usize);
             let Some(cell) = shard_states.get(slot_idx) else {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 904 });
             };
+
             let guard = cell.borrow();
             let Some(st) = guard.as_ref() else {
                 return Err(SwarmFailure::LivenessFailure { seed, code: 905 });
             };
+
             if st.gate.holders() != 0 {
                 return Err(SwarmFailure::SafetyViolation { seed, code: 906 });
             }
+
             let Some(wal) = st.wal.as_ref() else {
                 return Err(SwarmFailure::LivenessFailure { seed, code: 907 });
             };
+
             let d = wal.state.canonical_digest();
             let a_lsn = wal.state.applied_lsn();
             if let (Some(expected_d), Some(expected_lsn)) = (ref_digest, ref_lsn) {
@@ -3225,6 +3432,7 @@ pub fn run_flagship_seed(
                     }
                 },
             );
+
             let slot_idx = owner_shard.as_usize();
             if let Some(cell) = shard_states.get(slot_idx) {
                 let guard = cell.borrow();
@@ -3280,6 +3488,7 @@ fn reinit_rebooted_node_slots<'a>(
         let pending = SlotMap::new_in(arena, 16)?;
         let rpc_sem = Semaphore::new_with_id_in(arena, sync_base | 1, 8, 16)?;
         let gate = Gate::new_with_id_in(arena, sync_base | 2, 4)?;
+
         if let Some(cell) = shard_states.get(base + s) {
             *cell.borrow_mut() = Some(SimShardSlot {
                 wal: None,
@@ -3290,6 +3499,7 @@ fn reinit_rebooted_node_slots<'a>(
             });
         }
     }
+
     Ok(())
 }
 
@@ -3306,6 +3516,7 @@ fn boot_online_node_services<'a>(
     for n in 0..nodes {
         boot_single_node_services(sim, arena, shard_states, smp, n, shards, initial_term)?;
     }
+
     Ok(())
 }
 
@@ -3324,6 +3535,7 @@ fn boot_single_node_services<'a>(
         let Ok(root_dir) = sim.open_node_root_dir(node_id) else {
             return Err(SwarmFailure::Alloc(AllocError::OutOfMemory));
         };
+
         let repair_dir_opt = sim.open_node_root_dir(node_id).ok();
         let port = 10_000u16
             .saturating_add(node_id * 100)
@@ -3340,6 +3552,7 @@ fn boot_single_node_services<'a>(
         let Some(slot_cell) = shard_states.get(slot_idx) else {
             return Err(SwarmFailure::Alloc(AllocError::OutOfMemory));
         };
+
         if let Some((_, addr)) = listener_opt
             && let Some(st) = slot_cell.borrow_mut().as_mut()
         {
@@ -3365,6 +3578,7 @@ fn boot_single_node_services<'a>(
             );
         }
     }
+
     Ok(())
 }
 
@@ -3387,16 +3601,20 @@ async fn run_sim_shard_daemon<'a>(
         let mut guard = wal_arena_cell.borrow_mut();
         guard.split(44 * 1024, Align::PAGE_4K)
     };
+
     let Ok(mut sub_arena) = sub_res else {
         if let Some(rd) = repair_dir_opt {
             let _ = ctx.close_raw(rd.into_raw(), None).await;
         }
+
         if let Some(l) = listener_opt {
             let _ = ctx.close_raw(l.into_raw(), None).await;
         }
+
         let _ = ctx.close_raw(root_dir.into_raw(), None).await;
         return;
     };
+
     let wal_res = ShardWalEngine::open_or_recover_in(
         &mut sub_arena,
         ctx,
@@ -3415,6 +3633,7 @@ async fn run_sim_shard_daemon<'a>(
             if let Some(rd) = repair_dir_opt {
                 let _ = ctx.close_raw(rd.into_raw(), None).await;
             }
+
             wal.advance_term(initial_term);
             Some(wal)
         }
@@ -3425,6 +3644,7 @@ async fn run_sim_shard_daemon<'a>(
                     let rem = guard.remaining();
                     guard.split(rem, Align::PAGE_4K)
                 };
+
                 if let Ok(mut rep_arena) = rep_sub {
                     ShardWalEngine::format_fresh_in(
                         &mut rep_arena,
@@ -3472,6 +3692,7 @@ async fn run_sim_shard_daemon<'a>(
         if peer == ctx.shard_id().as_u16() {
             continue;
         }
+
         let _ = ctx.spawn(run_sim_smp_peer_rx(
             ctx,
             pool,
@@ -3498,6 +3719,7 @@ async fn run_sim_tcp_acceptor<'a>(
         if closing {
             break;
         }
+
         let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(25));
         match ctx.accept(&listener, dl).await {
             Ok(conn) => {
@@ -3533,6 +3755,7 @@ async fn run_sim_tcp_acceptor<'a>(
             }
         }
     }
+
     let _ = ctx.close_raw(listener.into_raw(), None).await;
 }
 
@@ -3549,15 +3772,18 @@ async fn handle_sim_ingress_conn<'a>(
     let conn = TcpConn::from_raw(raw_conn);
     let _ = ctx.buggify("flagship.ingress_conn");
     let sem_opt = slot_cell.borrow().as_ref().map(|st| st.rpc_sem);
+
     let Some(sem) = sem_opt else {
         let _ = ctx.close_raw(conn.into_raw(), None).await;
         return;
     };
+
     let sem_dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(40));
     let Ok(_permit) = sem.acquire(ctx, 1, sem_dl).await else {
         let _ = ctx.close_raw(conn.into_raw(), None).await;
         return;
     };
+
     let Some(mut buf) = pool.acquire_one() else {
         let _ = ctx.close_raw(conn.into_raw(), None).await;
         return;
@@ -3575,17 +3801,20 @@ async fn handle_sim_ingress_conn<'a>(
                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                 return;
             };
+
             buf = val_slice_buf;
 
             let mut resp = frame;
             resp.status = resp_status;
             resp.lsn = lsn;
+
             if resp_status == RpcStatus::Ok && frame.op == RpcOp::Get {
                 let vlen = buf.len().min(MAX_VAL_LEN);
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     resp.val_len = vlen as u16;
                 }
+
                 if let Some(vd) = resp.val.get_mut(..vlen)
                     && let Some(vs) = buf.as_slice().get(..vlen)
                 {
@@ -3604,13 +3833,16 @@ async fn handle_sim_ingress_conn<'a>(
             } else {
                 resp.encode_wire(&mut buf).is_ok()
             };
+
             if !enc_ok {
                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                 return;
             }
+
             let send_dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(60));
             let (s_res, b_after) = ctx.send_all(&conn, buf, send_dl).await;
             buf = b_after;
+
             if s_res.is_err() || !frame.keep_alive {
                 drop(buf);
                 let _ = ctx.close_raw(conn.into_raw(), None).await;
@@ -3622,12 +3854,14 @@ async fn handle_sim_ingress_conn<'a>(
         buf.clear();
         let (r_res, b_rx) = ctx.recv_some(&conn, buf, recv_dl).await;
         buf = b_rx;
+
         match r_res {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if accum.push(buf.as_slice().get(..n).unwrap_or(&[])).is_err() {
                     break;
                 }
+
                 if matches!(
                     try_decode_request_stream(accum.as_bytes()),
                     DecodePoll::ProtocolError
@@ -3684,6 +3918,7 @@ async fn dispatch_sim_request<'a>(
             })
             .ok()
     });
+
     let Some(reply_slot) = reply_slot_opt else {
         return (RpcStatus::Overloaded, ctx.shard_id().as_u16(), 0, Some(buf));
     };
@@ -3693,8 +3928,10 @@ async fn dispatch_sim_request<'a>(
         if let Some(st) = slot_cell.borrow_mut().as_mut() {
             let _ = st.pending.remove(reply_slot);
         }
+
         return (RpcStatus::BadRequest, ctx.shard_id().as_u16(), 0, Some(buf));
     }
+
     let foreign = buf.into_foreign(ctx.shard_id());
     let msg = FlagshipSmpMsg::ForwardReq {
         origin_shard: ctx.shard_id(),
@@ -3712,6 +3949,7 @@ async fn dispatch_sim_request<'a>(
         if let Some(st) = slot_cell.borrow_mut().as_mut() {
             let _ = st.pending.remove(reply_slot);
         }
+
         if let FlagshipSmpMsg::ForwardReq { payload_buf, .. } = unmoved
             && let Ok(reclaimed) = payload_buf.try_reclaim_into_pool(pool)
         {
@@ -3722,6 +3960,7 @@ async fn dispatch_sim_request<'a>(
                 Some(reclaimed),
             );
         }
+
         return (
             RpcStatus::Overloaded,
             ctx.shard_id().as_u16(),
@@ -3739,8 +3978,10 @@ async fn dispatch_sim_request<'a>(
                     return st.pending.remove(reply_slot).and_then(|s| s.completed);
                 }
             }
+
             None
         });
+
         if let Some((status, served, lsn, ret_foreign)) = ready {
             let reclaimed = ret_foreign
                 .try_reclaim_into_pool(pool)
@@ -3748,10 +3989,12 @@ async fn dispatch_sim_request<'a>(
                 .or_else(|| pool.acquire_one());
             return (status, served, lsn, reclaimed);
         }
+
         if wait_dl.is_some_and(|d| d.is_expired(ctx.now())) {
             if let Some(st) = slot_cell.borrow_mut().as_mut() {
                 let _ = st.pending.remove(reply_slot);
             }
+
             return (
                 RpcStatus::Overloaded,
                 ctx.shard_id().as_u16(),
@@ -3759,6 +4002,7 @@ async fn dispatch_sim_request<'a>(
                 pool.acquire_one(),
             );
         }
+
         let _ = ctx
             .sleep_until(
                 ctx.now()
@@ -3785,6 +4029,7 @@ async fn execute_local_shard_op<'a>(
                 let _ = buf.put_slice(v);
                 Some(lsn)
             });
+
             if let Some(lsn) = found {
                 (RpcStatus::Ok, served, lsn, buf)
             } else {
@@ -3796,12 +4041,15 @@ async fn execute_local_shard_op<'a>(
             let Some(mut wal) = wal_opt else {
                 return (RpcStatus::Overloaded, served, 0, buf);
             };
+
             if frame.term < wal.current_term() {
                 if let Some(st) = slot_cell.borrow_mut().as_mut() {
                     st.wal = Some(wal);
                 }
+
                 return (RpcStatus::StaleTerm, served, 0, buf);
             }
+
             let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(60));
             let term = wal.current_term().max(frame.term);
             if frame.lsn == 0 {
@@ -3822,6 +4070,7 @@ async fn execute_local_shard_op<'a>(
                 if let Some(st) = slot_cell.borrow_mut().as_mut() {
                     st.wal = Some(wal);
                 }
+
                 match app_res {
                     Ok((rec, _)) => {
                         b2.clear();
@@ -3848,12 +4097,15 @@ async fn execute_local_shard_op<'a>(
                     if let Some(st) = slot_cell.borrow_mut().as_mut() {
                         st.wal = Some(wal);
                     }
+
                     return (RpcStatus::BadRequest, served, 0, buf);
                 };
+
                 let (rep_res, mut b2) = wal.append_replica_record(ctx, buf, rec, false, dl).await;
                 if let Some(st) = slot_cell.borrow_mut().as_mut() {
                     st.wal = Some(wal);
                 }
+
                 match rep_res {
                     Ok(lsn) => {
                         b2.clear();
@@ -3869,13 +4121,16 @@ async fn execute_local_shard_op<'a>(
             let Some(mut wal) = wal_opt else {
                 return (RpcStatus::Overloaded, served, 0, buf);
             };
+
             let req_term = frame.term.max(1);
             if req_term < wal.current_term() {
                 if let Some(st) = slot_cell.borrow_mut().as_mut() {
                     st.wal = Some(wal);
                 }
+
                 return (RpcStatus::StaleTerm, served, 0, buf);
             }
+
             let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(60));
             let term = wal.current_term().max(req_term);
 
@@ -3889,9 +4144,11 @@ async fn execute_local_shard_op<'a>(
                         let (_, b_ck) = wal.write_checkpoint_atomic(ctx, b2, dl).await;
                         b2 = b_ck;
                     }
+
                     if let Some(st) = slot_cell.borrow_mut().as_mut() {
                         st.wal = Some(wal);
                     }
+
                     b2.clear();
                     return match c_res {
                         Ok(_) => (RpcStatus::Created, served, prep_lsn, b2),
@@ -3899,11 +4156,13 @@ async fn execute_local_shard_op<'a>(
                         Err(_) => (RpcStatus::InternalError, served, 0, b2),
                     };
                 }
+
                 // In quorum-replicated terms (`term >= 2`), never fall back to an unreplicated append.
                 if term >= 2 {
                     if let Some(st) = slot_cell.borrow_mut().as_mut() {
                         st.wal = Some(wal);
                     }
+
                     buf.clear();
                     return (RpcStatus::BadRequest, served, 0, buf);
                 }
@@ -3914,6 +4173,7 @@ async fn execute_local_shard_op<'a>(
             } else {
                 WalOpKind::Put
             };
+
             let (app_res, mut b2) = wal
                 .append_and_sync(
                     ctx,
@@ -3932,9 +4192,11 @@ async fn execute_local_shard_op<'a>(
                 let (_, b_ck) = wal.write_checkpoint_atomic(ctx, b2, dl).await;
                 b2 = b_ck;
             }
+
             if let Some(st) = slot_cell.borrow_mut().as_mut() {
                 st.wal = Some(wal);
             }
+
             match app_res {
                 Ok((rec, _)) => {
                     let st_code = if frame.op == RpcOp::Put {
@@ -3942,6 +4204,7 @@ async fn execute_local_shard_op<'a>(
                     } else {
                         RpcStatus::Ok
                     };
+
                     b2.clear();
                     (st_code, served, rec.lsn, b2)
                 }
@@ -3954,12 +4217,15 @@ async fn execute_local_shard_op<'a>(
             let Some(mut wal) = wal_opt else {
                 return (RpcStatus::Overloaded, served, 0, buf);
             };
+
             if frame.term < wal.current_term() {
                 if let Some(st) = slot_cell.borrow_mut().as_mut() {
                     st.wal = Some(wal);
                 }
+
                 return (RpcStatus::StaleTerm, served, 0, buf);
             }
+
             let c_res = wal.commit_up_to(frame.term, frame.lsn);
             let mut b2 = buf;
             if c_res.is_ok() && ctx.buggify("flagship.force_checkpoint") {
@@ -3967,9 +4233,11 @@ async fn execute_local_shard_op<'a>(
                 let (_, b_ck) = wal.write_checkpoint_atomic(ctx, b2, dl).await;
                 b2 = b_ck;
             }
+
             if let Some(st) = slot_cell.borrow_mut().as_mut() {
                 st.wal = Some(wal);
             }
+
             b2.clear();
             match c_res {
                 Ok(applied) => (RpcStatus::Ok, served, applied, b2),
@@ -3996,6 +4264,7 @@ async fn run_sim_smp_peer_rx<'a>(
                 if let Some(gate) = gate_opt {
                     gate.close(ctx).await;
                 }
+
                 break;
             }
             FlagshipSmpMsg::ForwardReq {
@@ -4014,6 +4283,7 @@ async fn run_sim_smp_peer_rx<'a>(
                     drop(payload_buf);
                     continue;
                 };
+
                 let mut val = [0u8; MAX_VAL_LEN];
                 let vlen = payload_buf.len().min(MAX_VAL_LEN);
                 if let Some(vd) = val.get_mut(..vlen)
@@ -4021,6 +4291,7 @@ async fn run_sim_smp_peer_rx<'a>(
                 {
                     vd.copy_from_slice(vs);
                 }
+
                 #[allow(clippy::cast_possible_truncation)]
                 let frame = RpcFrame {
                     is_http: false,
@@ -4035,6 +4306,7 @@ async fn run_sim_smp_peer_rx<'a>(
                     val_len: vlen as u16,
                     val,
                 };
+
                 let (status, served, lsn, out_local) =
                     execute_local_shard_op(ctx, slot_cell, &frame, local_buf).await;
                 payload_buf.clear();
@@ -4066,6 +4338,7 @@ async fn run_sim_smp_peer_rx<'a>(
                     slot.completed = Some((status, served_shard, lsn, payload_buf));
                     slot.waiter_task
                 });
+
                 if let Some(tk) = wake_key {
                     let _ = ctx.wake_task_key(tk);
                 }
@@ -4100,6 +4373,7 @@ fn spawn_quorum_client_batch<'a>(
         round_done.set(true);
         return;
     }
+
     let srv_addr_opt = shard_states
         .get((leader_node as usize) * (shards as usize))
         .and_then(|c| c.borrow().as_ref().and_then(|st| st.listener_addr));
@@ -4112,6 +4386,7 @@ fn spawn_quorum_client_batch<'a>(
     if !sim.is_node_online(client_node) {
         client_node = leader_node;
     }
+
     let Ok(scratch) = arena.alloc_val(ClientBatchScratch {
         leader: None,
         peers: [const { None }; MAX_SWARM_NODES],
@@ -4119,10 +4394,12 @@ fn spawn_quorum_client_batch<'a>(
         round_done.set(true);
         return;
     };
+
     let Ok(cli_sock) = sim.open_tcp_socket(client_node) else {
         round_done.set(true);
         return;
     };
+
     let Some((cli_ctx, cli_pool)) = sim.shard_handles(client_node, ShardId::ZERO) else {
         let _ = cli_sock.into_raw();
         round_done.set(true);
@@ -4135,6 +4412,7 @@ fn spawn_quorum_client_batch<'a>(
         if p_node == leader_node || !sim.is_node_online(p_node) {
             continue;
         }
+
         if let Some(p_addr) = shard_states
             .get((p_node as usize) * (shards as usize))
             .and_then(|c| c.borrow().as_ref().and_then(|st| st.listener_addr))
@@ -4171,12 +4449,15 @@ fn spawn_quorum_client_batch<'a>(
                     pc.close(cli_ctx).await;
                 }
             }
+
             if must_succeed {
                 safety_err.set(80_000 + u32::from(ce.as_raw()));
             }
+
             round_done.set(true);
             return;
         }
+
         let Some(mut buf) = cli_pool.acquire_one() else {
             let _ = cli_ctx.close_raw(cli_sock.into_raw(), None).await;
             for p_slot in &mut scratch.peers {
@@ -4184,9 +4465,11 @@ fn spawn_quorum_client_batch<'a>(
                     pc.close(cli_ctx).await;
                 }
             }
+
             round_done.set(true);
             return;
         };
+
         scratch.leader = Some(FlagshipClient::new(cli_sock, round_id * 100));
 
         let hz_res = if let Some(lc) = scratch.leader.as_mut() {
@@ -4199,6 +4482,7 @@ fn spawn_quorum_client_batch<'a>(
         } else {
             Err(Errno::EINVAL)
         };
+
         if let Ok(hz) = hz_res {
             if hz.status_code != 200 || hz.body.get(..2) != Some(b"OK") {
                 safety_err.set(802);
@@ -4206,11 +4490,13 @@ fn spawn_quorum_client_batch<'a>(
                 if let Some(lc) = scratch.leader.take() {
                     lc.close(cli_ctx).await;
                 }
+
                 for p_slot in &mut scratch.peers {
                     if let Some(pc) = p_slot.take() {
                         pc.close(cli_ctx).await;
                     }
                 }
+
                 round_done.set(true);
                 return;
             }
@@ -4220,11 +4506,13 @@ fn spawn_quorum_client_batch<'a>(
             if let Some(lc) = scratch.leader.take() {
                 lc.close(cli_ctx).await;
             }
+
             for p_slot in &mut scratch.peers {
                 if let Some(pc) = p_slot.take() {
                     pc.close(cli_ctx).await;
                 }
             }
+
             round_done.set(true);
             return;
         }
@@ -4233,18 +4521,22 @@ fn spawn_quorum_client_batch<'a>(
             let key_idx = ((round_id as usize) * 2 + k_step) % ORACLE_KEY_SPACE;
             let key = make_test_key(key_idx);
             let mut val_arr = [0u8; 16];
+
             let val_len = {
                 let mut val_mem = [core::mem::MaybeUninit::uninit(); 16];
                 let mut val_bb = ByteBuf::from_uninit_slice(&mut val_mem);
                 let _ = write!(val_bb, "v{round_id}_{k_step}_t{term}");
                 let n = val_bb.len().min(16);
+
                 if let Some(d) = val_arr.get_mut(..n)
                     && let Some(s) = val_bb.as_bytes().get(..n)
                 {
                     d.copy_from_slice(s);
                 }
+
                 n
             };
+
             let val_slice = val_arr.get(..val_len).unwrap_or(&[]);
 
             let owner_shard = if shards <= 1 {
@@ -4279,6 +4571,7 @@ fn spawn_quorum_client_batch<'a>(
                     )
                     .await;
                 buf = b_l;
+
                 match lr {
                     Ok(lf) if lf.status == RpcStatus::Ok && lf.lsn > 0 => Some(lf.lsn),
                     _ => None,
@@ -4286,11 +4579,13 @@ fn spawn_quorum_client_batch<'a>(
             } else {
                 None
             };
+
             let Some(prep_lsn) = leader_prep_lsn else {
                 if must_succeed {
                     safety_err.set(811);
                     break;
                 }
+
                 continue;
             };
 
@@ -4300,6 +4595,7 @@ fn spawn_quorum_client_batch<'a>(
                 let Some(pc) = pc_opt.as_mut() else {
                     continue;
                 };
+
                 let pdl = Deadline::after(cli_ctx.now(), Duration::from_millis_saturating(rpc_ms));
                 let (vr, b_p) = pc
                     .call_wire_with_term(
@@ -4314,6 +4610,7 @@ fn spawn_quorum_client_batch<'a>(
                     )
                     .await;
                 buf = b_p;
+
                 match vr {
                     Ok(vframe) if vframe.status == RpcStatus::Ok => {
                         follower_votes += 1;
@@ -4323,6 +4620,7 @@ fn spawn_quorum_client_batch<'a>(
                     }
                     _ => {}
                 }
+
                 let _ = cli_ctx.buggify("flagship.repl_vote");
             }
 
@@ -4331,6 +4629,7 @@ fn spawn_quorum_client_batch<'a>(
                     safety_err.set(809);
                     break;
                 }
+
                 continue;
             }
 
@@ -4344,12 +4643,14 @@ fn spawn_quorum_client_batch<'a>(
                     "/kv/{}",
                     core::str::from_utf8(key.as_bytes()).unwrap_or("k00")
                 );
+
                 let n = path_bb.len().min(24);
                 if let Some(d) = http_path_arr.get_mut(..n)
                     && let Some(s) = path_bb.as_bytes().get(..n)
                 {
                     d.copy_from_slice(s);
                 }
+
                 n
             };
 
@@ -4364,6 +4665,7 @@ fn spawn_quorum_client_batch<'a>(
                         .call_http_with_term(cli_ctx, buf, "PUT", p_str, term, val_slice, cdl)
                         .await;
                     buf = b2;
+
                     match pr {
                         Ok(resp) if resp.status_code == 201 => Some(resp.lsn),
                         _ => None,
@@ -4401,6 +4703,7 @@ fn spawn_quorum_client_batch<'a>(
                     key,
                     val_slice,
                 );
+
                 if !ok {
                     safety_err.set(804);
                     break;
@@ -4410,6 +4713,7 @@ fn spawn_quorum_client_batch<'a>(
                     let Some(pc) = pc_opt.as_mut() else {
                         continue;
                     };
+
                     let fdl =
                         Deadline::after(cli_ctx.now(), Duration::from_millis_saturating(rpc_ms));
                     let (_, b_c) = pc
@@ -4437,6 +4741,7 @@ fn spawn_quorum_client_batch<'a>(
                         .unwrap_or("/kv/k00");
                         let (gr, b3) = lc.call_http(cli_ctx, buf, "GET", p_str, b"", gdl).await;
                         buf = b3;
+
                         if let Ok(gresp) = gr
                             && gresp.status_code == 200
                         {
@@ -4446,6 +4751,7 @@ fn spawn_quorum_client_batch<'a>(
                                 safety_err.set(805);
                                 break;
                             }
+
                             oracle.borrow_mut().total_verified_reads += 1;
                         } else if must_succeed {
                             safety_err.set(806);
@@ -4461,6 +4767,7 @@ fn spawn_quorum_client_batch<'a>(
                                 safety_err.set(807);
                                 break;
                             }
+
                             oracle.borrow_mut().total_verified_reads += 1;
                         } else if must_succeed {
                             safety_err.set(808);
@@ -4478,11 +4785,13 @@ fn spawn_quorum_client_batch<'a>(
         if let Some(lc) = scratch.leader.take() {
             lc.close(cli_ctx).await;
         }
+
         for p_slot in &mut scratch.peers {
             if let Some(pc) = p_slot.take() {
                 pc.close(cli_ctx).await;
             }
         }
+
         round_done.set(true);
     });
 }
@@ -4497,6 +4806,7 @@ fn online_wals_all_parked(
         if !sim.is_node_online(n) {
             continue;
         }
+
         for s in 0..shards {
             let idx = (n as usize) * (shards as usize) + (s as usize);
             let present = shard_states
@@ -4507,6 +4817,7 @@ fn online_wals_all_parked(
             }
         }
     }
+
     true
 }
 
@@ -4526,6 +4837,7 @@ fn run_until_round_quiesced<'a>(
         guards += 1;
         let step_ns = sim.now_ns().saturating_add(40_000_000).min(cap_ns);
         let out = sim.run_with_smp_until(smp, carbyne_time::Instant::from_nanos(step_ns), 25_000);
+
         match out {
             RunOutcome::Deadlocked(rep) => {
                 return Err(SwarmFailure::Deadlocked {
@@ -4540,10 +4852,12 @@ fn run_until_round_quiesced<'a>(
             } => break,
             RunOutcome::ReachedLimit { .. } => {}
         }
+
         if round_done.get() && online_wals_all_parked(sim, shard_states, nodes, shards) {
             break;
         }
     }
+
     Ok(())
 }
 
@@ -4576,6 +4890,7 @@ fn drain_until_online_wals_parked<'a>(
             RunOutcome::ReachedLimit { .. } => {}
         }
     }
+
     Ok(())
 }
 
@@ -4594,8 +4909,10 @@ fn reconcile_quorum_view_change<'a>(
         if must_converge {
             return Err(SwarmFailure::LivenessFailure { seed, code: 911 });
         }
+
         return Ok(None);
     }
+
     let mut spawned_installs = false;
     let mut target_lsns = [0u64; MAX_SWARM_SHARDS];
     let mut target_digests = [0u64; MAX_SWARM_SHARDS];
@@ -4609,6 +4926,7 @@ fn reconcile_quorum_view_change<'a>(
             if !sim.is_node_online(n as u16) {
                 continue;
             }
+
             let idx = n * (shards as usize) + s;
             if let Some(cell) = shard_states.get(idx)
                 && let Some(wal) = cell.borrow().as_ref().and_then(|st| st.wal.as_ref())
@@ -4629,6 +4947,7 @@ fn reconcile_quorum_view_change<'a>(
         let Some(best_cell) = shard_states.get(best_idx) else {
             continue;
         };
+
         let best_chain_csum = {
             let mut b_guard = best_cell.borrow_mut();
             b_guard
@@ -4640,9 +4959,11 @@ fn reconcile_quorum_view_change<'a>(
                     if let Some(tl) = target_lsns.get_mut(s) {
                         *tl = b_wal.last_lsn();
                     }
+
                     if let Some(td) = target_digests.get_mut(s) {
                         *td = b_wal.state.canonical_digest();
                     }
+
                     b_wal.prev_checksum()
                 })
         };
@@ -4652,6 +4973,7 @@ fn reconcile_quorum_view_change<'a>(
             if n == b_node || !sim.is_node_online(n as u16) {
                 continue;
             }
+
             let dst_idx = n * (shards as usize) + s;
             let Some(dst_cell) = shard_states.get(dst_idx) else {
                 continue;
@@ -4674,6 +4996,7 @@ fn reconcile_quorum_view_change<'a>(
                             let top = dw.last_lsn();
                             let _ = dw.commit_up_to(new_term, top);
                         }
+
                         dw.last_lsn() != sw.last_lsn()
                             || dw.state.canonical_digest() != sw.state.canonical_digest()
                     }
@@ -4695,6 +5018,7 @@ fn reconcile_quorum_view_change<'a>(
                     let Some(mut buf) = pool.acquire_one() else {
                         return;
                     };
+
                     let mut wal_opt = dst_cell.borrow_mut().as_mut().and_then(|st| st.wal.take());
                     if let Some(mut dst_wal) = wal_opt.take() {
                         let staged = {
@@ -4715,6 +5039,7 @@ fn reconcile_quorum_view_change<'a>(
                                             new_term,
                                             best_chain_csum,
                                         );
+
                                         buf.clear();
                                         buf.resize_zeroed(need).ok()?;
                                         encode_checkpoint_with(
@@ -4739,6 +5064,7 @@ fn reconcile_quorum_view_change<'a>(
                                 .persist_preencoded_snapshot(ctx, buf, has_ckpt, dl)
                                 .await;
                             drop(b_out);
+
                             if p_res.is_ok() {
                                 let src_guard = best_cell.borrow();
                                 if let Some(src_wal) =
@@ -4754,6 +5080,7 @@ fn reconcile_quorum_view_change<'a>(
                         } else {
                             drop(buf);
                         }
+
                         if let Some(st) = dst_cell.borrow_mut().as_mut() {
                             st.wal = Some(dst_wal);
                         }
@@ -4772,6 +5099,7 @@ fn reconcile_quorum_view_change<'a>(
                 .saturating_add(Duration::from_millis_saturating(100)),
             80_000,
         );
+
         if let RunOutcome::Deadlocked(rep) = snap_out {
             return Err(SwarmFailure::Deadlocked {
                 seed,
@@ -4792,6 +5120,7 @@ fn reconcile_quorum_view_change<'a>(
             if !sim.is_node_online(n as u16) {
                 continue;
             }
+
             let idx = n * (shards as usize) + s;
             if shard_states.get(idx).is_some_and(|cell| {
                 cell.borrow()
@@ -4802,6 +5131,7 @@ fn reconcile_quorum_view_change<'a>(
                 fenced += 1;
             }
         }
+
         if fenced < quorum {
             return Ok(None);
         }
@@ -4814,11 +5144,13 @@ fn reconcile_quorum_view_change<'a>(
         if !sim.is_node_online(n as u16) {
             continue;
         }
+
         let mut all_shards_ready = true;
         for s in 0..(shards as usize) {
             let idx = n * (shards as usize) + s;
             let exp_lsn = target_lsns.get(s).copied().unwrap_or(0);
             let exp_dig = target_digests.get(s).copied().unwrap_or(0);
+
             let ready = shard_states.get(idx).is_some_and(|cell| {
                 cell.borrow()
                     .as_ref()
@@ -4829,16 +5161,19 @@ fn reconcile_quorum_view_change<'a>(
                             && w.state.canonical_digest() == exp_dig
                     })
             });
+
             if !ready {
                 all_shards_ready = false;
                 break;
             }
         }
+
         if all_shards_ready {
             #[allow(clippy::cast_possible_truncation)]
             {
                 elected_leader = Some(n as u16);
             }
+
             break;
         }
     }
@@ -4864,6 +5199,7 @@ fn initiate_graceful_cluster_shutdown<'a>(
                     if let Some(g) = gate_opt {
                         g.close(ctx).await;
                     }
+
                     for peer in 0..shards {
                         if peer != s {
                             let _ = smp
@@ -4899,6 +5235,7 @@ fn close_all_wal_handles<'a>(
             }
         }
     }
+
     let _ = sim.run_with_smp_until(
         smp,
         sim.now()

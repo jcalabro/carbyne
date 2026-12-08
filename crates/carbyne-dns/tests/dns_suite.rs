@@ -39,6 +39,7 @@ fn map_mem(size: usize) -> MemoryMap {
     let Ok(m) = MemoryMap::with_config(size, cfg) else {
         carbyne_sys::exit(9);
     };
+
     m
 }
 
@@ -46,6 +47,7 @@ fn test_dns_cache_ttl_and_eviction() {
     let mut map = map_mem(128 * 1024);
     let mut arena = map.arena();
     let mut cache = arena.carve_dns_cache(4, 0x1122_3344, 0x5566_7788).unwrap();
+
     cache.set_ttl_bounds(
         Duration::from_secs_saturating(2),
         Duration::from_secs_saturating(60),
@@ -66,6 +68,7 @@ fn test_dns_cache_ttl_and_eviction() {
         0,
         t0,
     );
+
     check(cache.get(&n1_lower, DnsRecordType::A, t0).is_none(), 10);
 
     // TTL=1 (> 0) is clamped up to min_ttl (2s).
@@ -76,6 +79,7 @@ fn test_dns_cache_ttl_and_eviction() {
         1,
         t0,
     );
+
     check(
         cache.get(
             &n1_lower,
@@ -84,6 +88,7 @@ fn test_dns_cache_ttl_and_eviction() {
         ) == Some(CachedOutcome::Addresses(ips.clone())),
         10,
     );
+
     // Subsequent TTL=0 response evicts the previously cached entry immediately.
     cache.put(
         &n1,
@@ -92,6 +97,7 @@ fn test_dns_cache_ttl_and_eviction() {
         0,
         t0,
     );
+
     check(cache.get(&n1_lower, DnsRecordType::A, t0).is_none(), 10);
 
     // Re-insert TTL=1 and verify expiration at t0 + 2s.
@@ -115,10 +121,12 @@ fn test_dns_cache_ttl_and_eviction() {
             name: n1,
             qtype: DnsRecordType::A,
         };
+
         let k_lo = carbyne_dns::DnsCacheKey {
             name: n1_lower,
             qtype: DnsRecordType::A,
         };
+
         check(k_up == k_lo, 11);
         check(hasher.hash_one(k_up) == hasher.hash_one(k_lo), 11);
     }
@@ -131,6 +139,7 @@ fn test_dns_cache_ttl_and_eviction() {
             == Some(CachedOutcome::NxDomain),
         12,
     );
+
     check(
         cache
             .get(&nx, DnsRecordType::A, Instant::from_nanos(11_000_000_000))
@@ -144,6 +153,7 @@ fn test_dns_cache_ttl_and_eviction() {
         let dn = DnsName::parse(s).unwrap();
         cache.put(&dn, DnsRecordType::A, CachedOutcome::NoData, 30, t0);
     }
+
     check(cache.len() == 4, 14);
     check(
         cache
@@ -151,6 +161,7 @@ fn test_dns_cache_ttl_and_eviction() {
             .is_none(),
         15,
     );
+
     check(
         cache.get(&DnsName::parse("e.test").unwrap(), DnsRecordType::A, t0)
             == Some(CachedOutcome::NoData),
@@ -172,6 +183,7 @@ fn test_dns_cache_ttl_and_eviction() {
         .answer_query(&qbuf.as_bytes()[..qlen], true, &mut rbuf)
         .unwrap();
     let rmsg = DnsMessage::parse(&rbuf.as_bytes()[..rlen]).unwrap();
+
     check(
         rmsg.header().id == 0x1337 && rmsg.answers().count() == 2,
         17,
@@ -188,16 +200,19 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
     let Ok(mut map) = map_sim_memory(8 * 1024 * 1024) else {
         carbyne_sys::exit(20);
     };
+
     let mut arena = map.arena();
     let mut cfg = SimConfig::new(Seed::from_u64(seed_val), 4, 1);
     cfg.profile = SwarmProfile::healthy();
     cfg.profile.tcp_split_ppm = 900_000; // Extreme 1B TCP splits on TC=1 fallback!
     cfg.profile.net_short_write_ppm = 750_000;
+
     if chaotic {
         cfg.profile.net_drop_ppm = 150_000;
         cfg.profile.net_duplicate_ppm = 150_000;
         cfg.profile.net_reorder_ppm = 200_000;
     }
+
     cfg.io_bufs_per_shard = 16;
     cfg.net.max_sockets = 64;
     cfg.net.packet_pool_cap = 256;
@@ -209,18 +224,23 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
     let Ok((dns0_udp, dns0_addr)) = sim.bind_udp_socket(0, 53) else {
         carbyne_sys::exit(22);
     };
+
     let Ok((dns0_tcp, _)) = sim.bind_tcp_listener(0, 53) else {
         carbyne_sys::exit(23);
     };
+
     let Ok((dns1_udp, dns1_addr)) = sim.bind_udp_socket(1, 53) else {
         carbyne_sys::exit(24);
     };
+
     let Ok((dns1_tcp, _)) = sim.bind_tcp_listener(1, 53) else {
         carbyne_sys::exit(25);
     };
+
     let Ok((spoofer_udp, _)) = sim.bind_udp_socket(2, 53) else {
         carbyne_sys::exit(26);
     };
+
     let Ok((cli_udp, cli_udp_addr)) = sim.bind_udp_socket(3, 0) else {
         carbyne_sys::exit(27);
     };
@@ -271,8 +291,10 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
                     .serve_udp_once(ctx0, &dns0_udp, pool0, Some(dl))
                     .await;
             }
+
             let _ = ctx0.close_raw(dns0_udp.into_raw(), None).await;
         });
+
         let _ = sim.spawn_on(0, ShardId::new(0), async move {
             while !done_flag.get() {
                 let dl = ctx0.deadline_in(Duration::from_millis_saturating(10));
@@ -284,6 +306,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
                     let _ = ctx0.close_raw(conn.into_raw(), None).await;
                 }
             }
+
             let _ = ctx0.close_raw(dns0_tcp.into_raw(), None).await;
         });
     }
@@ -297,8 +320,10 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
                     .serve_udp_once(ctx1, &dns1_udp, pool1, Some(dl))
                     .await;
             }
+
             let _ = ctx1.close_raw(dns1_udp.into_raw(), None).await;
         });
+
         let _ = sim.spawn_on(1, ShardId::new(0), async move {
             while !done_flag.get() {
                 let dl = ctx1.deadline_in(Duration::from_millis_saturating(10));
@@ -310,6 +335,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
                     let _ = ctx1.close_raw(conn.into_raw(), None).await;
                 }
             }
+
             let _ = ctx1.close_raw(dns1_tcp.into_raw(), None).await;
         });
     }
@@ -323,6 +349,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
                 if done_flag.get() {
                     break;
                 }
+
                 if let Some(mut buf) = pool2.acquire_one() {
                     buf.clear();
                     // Malicious bogus response packet from Node 2 IP.
@@ -330,12 +357,15 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
                         burst, 0x99, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                         0x03, b'a', b'p', b'p', 0x00, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0,
                     ];
+
                     let _ = buf.put_slice(&fake_pkt);
                     let (_r, buf2) = ctx2.send_to(&spoofer_udp, cli_udp_addr, buf, None).await;
                     drop(buf2);
                 }
+
                 let _ = ctx2.sleep(Duration::from_millis_saturating(2)).await;
             }
+
             let _ = ctx2.close_raw(spoofer_udp.into_raw(), None).await;
         });
     }
@@ -390,10 +420,12 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
             let r_v6_lit = resolver_slot
                 .resolve_ips(&io, &mut rng, "[::1]", &mut out)
                 .await;
+
             check(
                 r_v6_lit == Ok(1) && out.as_slice() == [IpAddr::V6(Ipv6Addr::LOCALHOST)],
                 31,
             );
+
             out.clear();
             let r_bad_host = resolver_slot
                 .resolve_a(&io, &mut rng, "[not-an-ip]", &mut out)
@@ -409,6 +441,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
                 r_alias == Ok(1) && out.as_slice() == [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 77))],
                 32,
             );
+
             dg = dg.wrapping_mul(0x100_0000_01B3) ^ 0x4D;
 
             // 4. Immediate cache hit (0 network roundtrips!).
@@ -443,10 +476,12 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
             let r_big = resolver_slot
                 .resolve_a(&io, &mut rng, "big.svc.internal.", &mut out)
                 .await;
+
             check(
                 r_big == Ok(1) && out.as_slice() == [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 88))],
                 37,
             );
+
             dg = dg.wrapping_mul(0x100_0000_01B3) ^ 0x58;
 
             let snap = resolver_slot.stats();
@@ -468,6 +503,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
     check(done_flag.get(), 38);
     check(stats_hits.get() >= 2, 39);
     check(stats_tcp.get() >= 1, 40);
+
     (
         result_digest.get(),
         stats_hits.get(),
@@ -509,6 +545,7 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
     ) else {
         carbyne_sys::exit(60);
     };
+
     let mut arena = map.arena();
     let pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)).unwrap();
     let pool: &IoPool<'_> = arena.alloc_val(pool_val).unwrap();
@@ -517,6 +554,7 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
     shard_cfg.max_timers = 16;
     shard_cfg.max_inflight_io = 32;
     let rcfg_u = UringReactorConfig::new(shard_cfg);
+
     let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u) {
         Ok(r) => r,
         Err(RuntimeError::UnsupportedKernel) if allow_enosys => return,
@@ -527,6 +565,7 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
     let Ok((srv_udp, srv_addr)) = bind_udp_socket(loop_any, false) else {
         carbyne_sys::exit(62);
     };
+
     let Ok((srv_tcp, tcp_addr)) = bind_tcp_listener(
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, srv_addr.port())),
         8,
@@ -535,6 +574,7 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
         let _ = srv_udp;
         return;
     };
+
     check(tcp_addr.port() == srv_addr.port(), 63);
     let Ok((cli_udp, _)) = bind_udp_socket(loop_any, false) else {
         carbyne_sys::exit(64);
@@ -566,26 +606,31 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
         let _ = zone_ref.serve_udp_once(ctx, &srv_udp, pool, Some(dl)).await;
         let _ = ctx.close_raw(srv_udp.into_raw(), None).await;
     });
+
     let _ = ctx.spawn(async move {
         let dl = ctx.deadline_in(Duration::from_secs_saturating(2));
         if let Ok(conn) = ctx.accept(&srv_tcp, Some(dl)).await {
             let _ = zone_ref.serve_tcp_once(ctx, &conn, pool, Some(dl)).await;
             let _ = ctx.close_raw(conn.into_raw(), None).await;
         }
+
         let _ = ctx.close_raw(srv_tcp.into_raw(), None).await;
     });
+
     let _ = ctx.spawn(async move {
         let io = DnsIo::new(ctx, &cli_udp, &carbyne_dns::OsSocketFactory, pool);
         let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
         let res = resolver
             .resolve_a(&io, &mut rng, "e2e.carbyne.local", &mut out)
             .await;
+
         if res == Ok(1)
             && out.as_slice() == [IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42))]
             && resolver.stats().tcp_fallbacks == 1
         {
             ok_flag.set(true);
         }
+
         done.set(true);
         let _ = ctx.close_raw(cli_udp.into_raw(), None).await;
     });
@@ -594,8 +639,10 @@ fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
         if done.get() {
             break;
         }
+
         let _ = reactor.tick(true);
     }
+
     check(ok_flag.get(), 65);
     let _ = SimNet::node_ip(0);
     let mut raw = [MaybeUninit::<u8>::uninit(); 16];
@@ -610,6 +657,7 @@ fn main(args: ProcessArgs) -> i32 {
         test_dns_sim_swarm_and_determinism();
         test_dns_real_linux_uring_e2e(&args, allow_enosys);
     }
+
     let _ = allow_enosys;
     let _ = carbyne_sys::write_stdout_all(b"dns_suite ok\n");
     0

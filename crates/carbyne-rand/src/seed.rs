@@ -26,6 +26,7 @@ impl fmt::Debug for Seed {
                 f.write_str(s)?;
             }
         }
+
         f.write_str(")")
     }
 }
@@ -92,6 +93,7 @@ impl Seed {
         let w1 = u32::from_le_bytes([b4, b5, b6, b7]);
         let w2 = u32::from_le_bytes([b8, b9, b10, b11]);
         let w3 = u32::from_le_bytes([b12, b13, b14, b15]);
+
         let key = [
             w0,
             w1,

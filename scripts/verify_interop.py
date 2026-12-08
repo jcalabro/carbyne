@@ -92,11 +92,13 @@ def _wait_tcp_ready(port: int, proc: subprocess.Popen[str], label: str) -> None:
             err = proc.stderr.read() if proc.stderr else ""
             out = proc.stdout.read() if proc.stdout else ""
             raise ScriptError(f"[{label}] exited early ({proc.returncode}): {out} {err}")
+
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.1):
                 return
         except OSError:
             time.sleep(0.02)
+
     raise ScriptError(f"[{label}] timed out waiting for 127.0.0.1:{port}")
 
 
@@ -106,19 +108,24 @@ def _wait_file_ready(path: Path, proc: subprocess.Popen[str], label: str) -> Non
         if proc.poll() is not None:
             err = proc.stderr.read() if proc.stderr else ""
             raise ScriptError(f"[{label}] exited early ({proc.returncode}): {err}")
+
         if path.exists() and path.stat().st_size > 0:
             return
+
         time.sleep(0.02)
+
     raise ScriptError(f"[{label}] timed out waiting for {path}")
 
 
 def _read_listen_addr(proc: subprocess.Popen[str], label: str) -> str:
     if proc.stdout is None:
         raise ScriptError(f"[{label}] stdout pipe missing")
+
     line = proc.stdout.readline().strip()
     if not line.startswith("LISTEN "):
         err = proc.stderr.read() if proc.stderr else ""
         raise ScriptError(f"[{label}] failed to listen: {line!r} {err}")
+
     return line.split(" ", 1)[1]
 
 
@@ -138,6 +145,7 @@ def _build_binaries() -> tuple[Path, Path, Path, Path]:
         "[Build] Compiling release interop targets "
         "(tls_interop, carbyne_http_server, http_interop, dns_interop)"
     )
+
     run_cmd(
         [
             "cargo",
@@ -161,6 +169,7 @@ def _build_binaries() -> tuple[Path, Path, Path, Path]:
             "dns_interop",
         ]
     )
+
     base = REPO_ROOT / "target" / HOST_TARGET / "release"
     bins = (
         base / "examples" / "tls_interop",
@@ -168,9 +177,11 @@ def _build_binaries() -> tuple[Path, Path, Path, Path]:
         base / "examples" / "http_interop",
         base / "examples" / "dns_interop",
     )
+
     for b in bins:
         if not b.is_file():
             raise ScriptError(f"missing built binary: {b}")
+
     print(f"[Build] Ready in {time.monotonic() - t0:.2f}s")
     return bins
 
@@ -214,6 +225,7 @@ def _mint_openssl_pem_pair(
             str(ca_pem),
         ],
     )
+
     run_cmd([openssl, "genpkey", "-algorithm", alg, *gen_opts, "-out", str(leaf_key)])
     run_cmd(
         [
@@ -228,6 +240,7 @@ def _mint_openssl_pem_pair(
             str(leaf_csr),
         ],
     )
+
     ext_cfg.write_text(
         "basicConstraints=critical,CA:FALSE\n"
         "keyUsage=critical,digitalSignature\n"
@@ -235,6 +248,7 @@ def _mint_openssl_pem_pair(
         "subjectAltName=DNS:localhost,IP:127.0.0.1\n",
         encoding="utf-8",
     )
+
     run_cmd(
         [
             openssl,
@@ -255,6 +269,7 @@ def _mint_openssl_pem_pair(
             str(leaf_pem),
         ],
     )
+
     return PemCertPair(ca_pem=ca_pem, leaf_pem=leaf_pem, key_pem=leaf_key)
 
 
@@ -285,6 +300,7 @@ def _check_node_and_curl_ed25519(
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         _wait_tcp_ready(port, srv, "group-a-ed25519-http")
         node_script = work / "node_https_check.mjs"
@@ -360,9 +376,11 @@ console.log('NODE_HTTPS_OK');
 """,
             encoding="utf-8",
         )
+
         res = run_cmd([tools.node, str(node_script), str(port), str(ed_certs.ca_pem)])
         if "NODE_HTTPS_OK" not in res.stdout:
             raise ScriptError(f"Node HTTPS check failed: {res.stdout} {res.stderr}")
+
         results.append(
             "Group A1: Node.js 24 http2 + https -> carbyne_http_server (--cert/--key Ed25519 PEM)"
         )
@@ -381,11 +399,14 @@ console.log('NODE_HTTPS_OK');
                 f"https://localhost:{port}/json",
             ],
         )
+
         if '"protocol":"HTTP/2"' not in curl_res.stdout:
             raise ScriptError(f"curl --http2 Ed25519 /json mismatch: {curl_res.stdout!r}")
+
         results.append("Group A2: curl --http2 --tlsv1.3 -> carbyne_http_server (Ed25519 PEM)")
     finally:
         _stop_proc(srv)
+
     return results
 
 
@@ -409,6 +430,7 @@ def _check_curl_and_py_mldsa65(tools: InteropTools, work: Path) -> str:
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         _wait_tcp_ready(pq_port, pq_srv, "group-a-mldsa65-http")
         curl_pq = run_cmd(
@@ -429,6 +451,7 @@ def _check_curl_and_py_mldsa65(tools: InteropTools, work: Path) -> str:
                 f"https://localhost:{pq_port}/echo",
             ],
         )
+
         if curl_pq.stdout != "PQ_MLDSA65_CURL_H2_OK":
             raise ScriptError(f"curl ML-DSA-65 /echo mismatch: {curl_pq.stdout!r}")
 
@@ -436,6 +459,7 @@ def _check_curl_and_py_mldsa65(tools: InteropTools, work: Path) -> str:
         py_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         py_ctx.verify_flags |= ssl.VERIFY_X509_STRICT
         conn = http.client.HTTPSConnection("localhost", pq_port, context=py_ctx, timeout=5)
+
         try:
             conn.request("GET", "/health", headers={"Host": "localhost"})
             r = conn.getresponse()
@@ -446,6 +470,7 @@ def _check_curl_and_py_mldsa65(tools: InteropTools, work: Path) -> str:
             conn.close()
     finally:
         _stop_proc(pq_srv)
+
     return "Group A3: curl --http2 + Python strict -> carbyne_http_server (PQ ML-DSA-65 PEM)"
 
 
@@ -479,12 +504,14 @@ srv.listen(0, '127.0.0.1', () => {
 """,
         encoding="utf-8",
     )
+
     node_srv = subprocess.Popen(
         [tools.node, str(node_tls_srv_script), str(ed_certs.leaf_pem), str(ed_certs.key_pem)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         addr = _read_listen_addr(node_srv, "node-tls-server")
         cli_res = run_cmd(
@@ -503,12 +530,14 @@ srv.listen(0, '127.0.0.1', () => {
                 "65536",
             ],
         )
+
         if "alpn=h2" not in cli_res.stdout or "resumed=1" not in cli_res.stdout:
             raise ScriptError(
                 f"carbyne-tls -> Node.js TLS missing ALPN h2 or resumed=1: {cli_res.stdout}"
             )
     finally:
         _stop_proc(node_srv)
+
     return (
         "Group A4: carbyne-tls client (--resume) -> Node.js 24 tls.createServer "
         "(TLS 1.3 1-RTT psk_dhe_ke + ALPN h2 + 64 KiB)"
@@ -565,18 +594,21 @@ h1.listen(0, '127.0.0.1', () => {
 """,
         encoding="utf-8",
     )
+
     node_srv = subprocess.Popen(
         [tools.node, str(node_http_srv_script), str(ed_certs.leaf_pem), str(ed_certs.key_pem)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         ports_str = _read_listen_addr(node_srv, "node-http-h2-server")
         h1_port, h2_port = ports_str.split(":", 1)
         r_h1 = run_cmd([str(tools.http_interop), "--mode", "h1", "--port", h1_port])
         if "HTTP_INTEROP_OK mode=h1 hits=1" not in r_h1.stdout:
             raise ScriptError(f"carbyne-http H1 client -> Node.js failed: {r_h1.stdout}")
+
         r_h2 = run_cmd(
             [
                 str(tools.http_interop),
@@ -588,10 +620,12 @@ h1.listen(0, '127.0.0.1', () => {
                 str(ed_certs.ca_pem),
             ]
         )
+
         if "HTTP_INTEROP_OK mode=h2 hits=1 tls_hs=1" not in r_h2.stdout:
             raise ScriptError(f"carbyne-http H2 client -> Node.js failed: {r_h2.stdout}")
     finally:
         _stop_proc(node_srv)
+
     return (
         "Group A5: carbyne-http ConnPool client -> Node.js 24 "
         "(HTTP/1.1 keep-alive + 4-stream TLS 1.3 HTTP/2 batch & reuse)"
@@ -603,6 +637,7 @@ def _check_dual_pq_and_ecdsa_single_port(tools: InteropTools, work: Path) -> str
     ecdsa = _mint_openssl_pem_pair(
         tools.openssl, work, "dual_ecdsa_p256", "EC", ("ec_paramgen_curve:P-256",)
     )
+
     port = _free_port()
     srv = subprocess.Popen(
         [
@@ -625,6 +660,7 @@ def _check_dual_pq_and_ecdsa_single_port(tools: InteropTools, work: Path) -> str
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         _wait_tcp_ready(port, srv, "group-a6-dual-pq-ecdsa")
         # 1) PQ-capable OpenSSL 3.5 + curl negotiate `ML-DSA-65` against the dual-identity socket.
@@ -648,11 +684,13 @@ def _check_dual_pq_and_ecdsa_single_port(tools: InteropTools, work: Path) -> str
             timeout=10,
             check=False,
         )
+
         if s_cli_pq.returncode != 0 or b"ML-DSA-65" not in s_cli_pq.stdout:
             raise ScriptError(
                 f"OpenSSL failed to negotiate ML-DSA-65 on dual server:\n"
                 f"{s_cli_pq.stdout!r}\n{s_cli_pq.stderr!r}"
             )
+
         curl_pq = run_cmd(
             [
                 tools.curl,
@@ -667,6 +705,7 @@ def _check_dual_pq_and_ecdsa_single_port(tools: InteropTools, work: Path) -> str
                 f"https://localhost:{port}/health",
             ]
         )
+
         if curl_pq.stdout != '{"status":"ok"}':
             raise ScriptError(f"curl ML-DSA-65 dual server failed: {curl_pq.stdout!r}")
 
@@ -690,6 +729,7 @@ def _check_dual_pq_and_ecdsa_single_port(tools: InteropTools, work: Path) -> str
                 f"https://localhost:{port}/health",
             ]
         )
+
         if curl_ecdsa.stdout != '{"status":"ok"}':
             raise ScriptError(f"curl classical ECDSA-P256 fallback failed: {curl_ecdsa.stdout!r}")
 
@@ -732,6 +772,7 @@ console.log('NODE_DUAL_ECDSA_421_OK');
 """,
             encoding="utf-8",
         )
+
         r_node = run_cmd([tools.node, str(node_dual), str(port), str(ecdsa.ca_pem)])
         if "NODE_DUAL_ECDSA_421_OK" not in r_node.stdout:
             raise ScriptError(f"Node dual ECDSA + 421 failed: {r_node.stdout} {r_node.stderr}")
@@ -739,6 +780,7 @@ console.log('NODE_DUAL_ECDSA_421_OK');
         go_dual_dir = work / "go_dual_pq"
         go_dual_dir.mkdir(exist_ok=True)
         (go_dual_dir / "go.mod").write_text("module carbyne_dual_go\n\ngo 1.24\n", encoding="utf-8")
+
         (go_dual_dir / "main.go").write_text(
             """package main
 
@@ -781,6 +823,7 @@ func main() {
 """,
             encoding="utf-8",
         )
+
         go_env = dict(os.environ)
         go_env["GOCACHE"] = str(work / "gocache_dual")
         r_go = subprocess.run(
@@ -792,6 +835,7 @@ func main() {
             timeout=30,
             check=False,
         )
+
         if r_go.returncode != 0 or "GO_DUAL_PQ_OK" not in r_go.stdout:
             raise ScriptError(f"Go dual ML-DSA-65 failed: {r_go.stdout} {r_go.stderr}")
 
@@ -799,12 +843,14 @@ func main() {
         py_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         py_ctx.verify_flags |= ssl.VERIFY_X509_STRICT
         conn = http.client.HTTPSConnection("localhost", port, context=py_ctx, timeout=5)
+
         try:
             conn.request("GET", "/health", headers={"Host": "wrong.example.test"})
             r_421 = conn.getresponse()
             _ = r_421.read()
             if r_421.status != http.HTTPStatus.MISDIRECTED_REQUEST:
                 raise ScriptError(f"Python H1 expected 421 Misdirected Request, got {r_421.status}")
+
             conn.request("GET", "/health", headers={"Host": "localhost"})
             r_py = conn.getresponse()
             b_py = r_py.read()
@@ -814,6 +860,7 @@ func main() {
             conn.close()
     finally:
         _stop_proc(srv)
+
     return (
         "Group A6: Single-port dual ML-DSA-65 + ECDSA-P256 carbyne_http_server "
         "(OpenSSL/curl PQ + Go/Node/Python ECDSA + H2 421 guard)"
@@ -854,11 +901,13 @@ def _group_b_go_and_python(tools: InteropTools, work: Path, ed_certs: PemCertPai
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         _wait_tcp_ready(port, srv, "group-b-go-py-http")
         go_dir = work / "go_interop"
         go_dir.mkdir(exist_ok=True)
         (go_dir / "go.mod").write_text("module carbyne_interop_go\n\ngo 1.24\n", encoding="utf-8")
+
         (go_dir / "main.go").write_text(
             """package main
 
@@ -939,6 +988,7 @@ func main() {
 """,
             encoding="utf-8",
         )
+
         go_res = subprocess.run(
             [tools.go, "run", ".", f"127.0.0.1:{port}", str(ed_certs.ca_pem)],
             cwd=go_dir,
@@ -946,8 +996,10 @@ func main() {
             text=True,
             check=False,
         )
+
         if go_res.returncode != 0 or "GO_PQ_H2_CONCURRENT_OK" not in go_res.stdout:
             raise ScriptError(f"Go concurrent H2 failed: {go_res.stdout} {go_res.stderr}")
+
         results.append(
             "Group B1: Go 1.27 4-stream HTTP/2 + X25519MLKEM768 -> "
             "carbyne_http_server (Ed25519 PEM)"
@@ -957,6 +1009,7 @@ func main() {
         py_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         py_ctx.verify_flags |= ssl.VERIFY_X509_STRICT
         conn = http.client.HTTPSConnection("localhost", port, context=py_ctx, timeout=5)
+
         try:
             conn.request("GET", "/users/interop-42", headers={"Host": "localhost"})
             r = conn.getresponse()
@@ -965,6 +1018,7 @@ func main() {
                 raise ScriptError(f"Python HTTPS /users failed: {r.status} {body!r}")
         finally:
             conn.close()
+
         results.append(
             "Group B2: Python 3.14 VERIFY_X509_STRICT -> carbyne_http_server (Ed25519 PEM)"
         )
@@ -983,12 +1037,14 @@ def _ws_mask_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
     b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
     mask = b"\x37\xfa\x21\x3d"
     length = len(payload)
+
     if length < WS_LEN_16:
         hdr = bytes([b0, 0x80 | length]) + mask
     elif length < WS_SMALL_LIMIT:
         hdr = bytes([b0, 0x80 | WS_LEN_16]) + struct.pack("!H", length) + mask
     else:
         hdr = bytes([b0, 0x80 | WS_LEN_64]) + struct.pack("!Q", length) + mask
+
     masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
     return hdr + masked
 
@@ -999,7 +1055,9 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
         chunk = sock.recv(n - len(buf))
         if not chunk:
             raise ScriptError("unexpected EOF on stream")
+
         buf.extend(chunk)
+
     return bytes(buf)
 
 
@@ -1009,11 +1067,13 @@ def _ws_read_frame(sock: socket.socket) -> tuple[bool, int, bytes]:
     opcode = b0 & 0x0F
     if b1 & 0x80:
         raise ScriptError("server sent masked WebSocket frame (RFC 6455 violation)")
+
     length = b1 & 0x7F
     if length == WS_LEN_16:
         (length,) = struct.unpack("!H", _recv_exact(sock, 2))
     elif length == WS_LEN_64:
         (length,) = struct.unpack("!Q", _recv_exact(sock, 8))
+
     return fin, opcode, _recv_exact(sock, length)
 
 
@@ -1022,6 +1082,7 @@ def _py_ws_upgrade(sock: socket.socket, port: int) -> None:
     expected_accept = base64.b64encode(
         hashlib.sha1(key.encode("ascii") + WS_GUID).digest()  # noqa: S324
     ).decode("ascii")
+
     req = (
         f"GET /ws HTTP/1.1\r\n"
         f"Host: localhost:{port}\r\n"
@@ -1030,13 +1091,16 @@ def _py_ws_upgrade(sock: socket.socket, port: int) -> None:
         f"Sec-WebSocket-Key: {key}\r\n"
         f"Sec-WebSocket-Version: 13\r\n\r\n"
     ).encode("ascii")
+
     sock.sendall(req)
     resp = b""
     while b"\r\n\r\n" not in resp:
         chunk = sock.recv(4096)
         if not chunk:
             raise ScriptError("WebSocket upgrade EOF")
+
         resp += chunk
+
     if b"101 Switching Protocols" not in resp or expected_accept.encode("ascii") not in resp:
         raise ScriptError(f"bad WebSocket 101 response: {resp!r}")
 
@@ -1049,6 +1113,7 @@ def _py_ws_exercise(port: int, ca_pem: Path | None) -> None:
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.verify_flags |= ssl.VERIFY_X509_STRICT
         sock = ctx.wrap_socket(raw_sock, server_hostname="localhost")
+
     try:
         _py_ws_upgrade(sock, port)
 
@@ -1068,6 +1133,7 @@ def _py_ws_exercise(port: int, ca_pem: Path | None) -> None:
                 seen_text = True
             else:
                 raise ScriptError(f"unexpected WS frame: fin={fin} op={op} data={data!r}")
+
         if not (seen_pong and seen_text):
             raise ScriptError("missing Pong or fragmented Text echo")
 
@@ -1094,6 +1160,7 @@ def _ws_server_send_frame(opcode: int, payload: bytes) -> bytes:
         hdr = bytes([b0, WS_LEN_16]) + struct.pack("!H", length)
     else:
         hdr = bytes([b0, WS_LEN_64]) + struct.pack("!Q", length)
+
     return hdr + payload
 
 
@@ -1103,11 +1170,13 @@ def _ws_server_read_client_frame(sock: socket.socket) -> tuple[bool, int, bytes]
     opcode = b0 & 0x0F
     if not (b1 & 0x80):
         raise ScriptError("client sent unmasked WebSocket frame")
+
     length = b1 & 0x7F
     if length == WS_LEN_16:
         (length,) = struct.unpack("!H", _recv_exact(sock, 2))
     elif length == WS_LEN_64:
         (length,) = struct.unpack("!Q", _recv_exact(sock, 8))
+
     mask = _recv_exact(sock, 4)
     masked = _recv_exact(sock, length)
     return fin, opcode, bytes(b ^ mask[i & 3] for i, b in enumerate(masked))
@@ -1120,19 +1189,24 @@ def _py_wss_handle_session(tls_conn: ssl.SSLSocket) -> None:
         chunk = tls_conn.recv(4096)
         if not chunk:
             raise ScriptError("WSS client EOF before upgrade")
+
         req += chunk
+
     headers: dict[str, str] = {}
     for line in req.decode("ascii").split("\r\n")[1:]:
         if ":" in line:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
+
     ws_key = headers.get("sec-websocket-key", "")
     proto = headers.get("sec-websocket-protocol", "")
     if proto != "chat":
         raise ScriptError(f"expected subprotocol chat, got {proto!r}")
+
     accept = base64.b64encode(
         hashlib.sha1(ws_key.encode("ascii") + WS_GUID).digest()  # noqa: S324
     ).decode("ascii")
+
     resp = (
         "HTTP/1.1 101 Switching Protocols\r\n"
         "Upgrade: websocket\r\n"
@@ -1140,6 +1214,7 @@ def _py_wss_handle_session(tls_conn: ssl.SSLSocket) -> None:
         f"Sec-WebSocket-Accept: {accept}\r\n"
         "Sec-WebSocket-Protocol: chat\r\n\r\n"
     ).encode("ascii")
+
     tls_conn.sendall(resp)
     while True:
         _fin, op, payload = _ws_server_read_client_frame(tls_conn)
@@ -1180,6 +1255,7 @@ def _group_c_websocket(tools: InteropTools, work: Path, ed_certs: PemCertPair) -
         stderr=subprocess.PIPE,
         text=True,
     )
+
     wss_srv = subprocess.Popen(
         [
             str(tools.http_server),
@@ -1196,6 +1272,7 @@ def _group_c_websocket(tools: InteropTools, work: Path, ed_certs: PemCertPair) -
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         _wait_tcp_ready(ws_port, ws_srv, "group-c-ws")
         _wait_file_ready(wss_ca, wss_srv, "group-c-wss")
@@ -1247,14 +1324,17 @@ console.log('NODE_WS_WSS_OK');
 """,
             encoding="utf-8",
         )
+
         node_env = os.environ.copy()
         node_env["NODE_EXTRA_CA_CERTS"] = str(wss_ca)
         res = run_cmd(
             [tools.node, str(node_ws), str(ws_port), str(wss_port)],
             env=node_env,
         )
+
         if "NODE_WS_WSS_OK" not in res.stdout:
             raise ScriptError(f"Node WebSocket check failed: {res.stdout} {res.stderr}")
+
         results.append(
             "Group C1: Node.js 24 WebSocket -> carbyne_http_server --ws (ws:// + PQ wss://)"
         )
@@ -1277,11 +1357,13 @@ console.log('NODE_WS_WSS_OK');
         py_wss_ln.settimeout(5.0)
         py_wss_port = int(py_wss_ln.getsockname()[1])
         wss_errs: list[str] = []
+
         t_wss = threading.Thread(
             target=_py_wss_server_once,
             args=(py_wss_ln, ed_certs.leaf_pem, ed_certs.key_pem, wss_errs),
             daemon=True,
         )
+
         t_wss.start()
         r_wss_cli = run_cmd(
             [
@@ -1296,9 +1378,11 @@ console.log('NODE_WS_WSS_OK');
                 "chat",
             ]
         )
+
         t_wss.join(timeout=3.0)
         if wss_errs or "HTTP_INTEROP_OK mode=ws" not in r_wss_cli.stdout:
             raise ScriptError(f"WsStream wss:// client failed: {wss_errs} {r_wss_cli.stdout}")
+
         results.append(
             "Group C3: carbyne-http WsStream client -> Python TLS 1.3 & carbyne "
             "(subprotocol + Ping/Pong + 20 KiB streaming)"
@@ -1322,8 +1406,10 @@ def _parse_dns_qname(pkt: bytes, off: int) -> tuple[str, int]:
         off += 1
         if ln == 0:
             break
+
         labels.append(pkt[off : off + ln].decode("ascii"))
         off += ln
+
     return ".".join(labels).lower(), off
 
 
@@ -1366,6 +1452,7 @@ def _bind_matching_udp_tcp() -> tuple[socket.socket, socket.socket, int]:
         tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         udp_sock.bind(("127.0.0.1", 0))
         port = int(udp_sock.getsockname()[1])
+
         try:
             tcp_sock.bind(("127.0.0.1", port))
             tcp_sock.listen(16)
@@ -1374,6 +1461,7 @@ def _bind_matching_udp_tcp() -> tuple[socket.socket, socket.socket, int]:
             tcp_sock.close()
         else:
             return udp_sock, tcp_sock, port
+
     raise ScriptError("failed to bind matching UDP+TCP port for Python DNS oracle")
 
 
@@ -1386,6 +1474,7 @@ def _dns_udp_worker(udp_sock: socket.socket, stop: threading.Event) -> None:
                 continue
             except OSError:
                 break
+
             with contextlib.suppress(OSError, ScriptError, struct.error, UnicodeDecodeError):
                 udp_sock.sendto(_build_py_dns_reply(pkt, is_tcp=False), peer)
 
@@ -1399,6 +1488,7 @@ def _dns_tcp_worker(tcp_sock: socket.socket, stop: threading.Event) -> None:
                 continue
             except OSError:
                 break
+
             with (
                 conn,
                 contextlib.suppress(OSError, ScriptError, struct.error, UnicodeDecodeError),
@@ -1415,12 +1505,15 @@ def _start_py_dns_oracle() -> tuple[int, threading.Event, list[threading.Thread]
     udp_sock.settimeout(0.1)
     tcp_sock.settimeout(0.1)
     stop = threading.Event()
+
     threads = [
         threading.Thread(target=_dns_udp_worker, args=(udp_sock, stop), daemon=True),
         threading.Thread(target=_dns_tcp_worker, args=(tcp_sock, stop), daemon=True),
     ]
+
     for t in threads:
         t.start()
+
     return port, stop, threads
 
 
@@ -1443,6 +1536,7 @@ def _check_dns_resolver_vs_py_oracle(tools: InteropTools) -> str:
         q_aaaa = run_cmd(
             [str(tools.dns_interop), "--query", "py.carbyne.test", "--ns", ns, "--aaaa"]
         )
+
         if "ips=2001:db8::7" not in q_aaaa.stdout or "cache_hits=1" not in q_aaaa.stdout:
             raise ScriptError(f"carbyne-dns AAAA query mismatch: {q_aaaa.stdout!r}")
 
@@ -1473,6 +1567,7 @@ def _group_d_dns(tools: InteropTools) -> list[str]:
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         listen_addr = _read_listen_addr(dns_srv, "dns_interop --serve")
         port = listen_addr.split(":", 1)[1]
@@ -1491,12 +1586,15 @@ def _group_d_dns(tools: InteropTools) -> list[str]:
                     qtype,
                 ],
             )
+
             return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
 
         if run_dig("api.carbyne.test", "A") != ["198.51.100.42"]:
             raise ScriptError("dig A mismatch")
+
         if run_dig("api.carbyne.test", "AAAA") != ["2001:db8::42"]:
             raise ScriptError("dig AAAA mismatch")
+
         cname_out = run_dig("alias.carbyne.test", "A")
         if "api.carbyne.test." not in cname_out or "198.51.100.42" not in cname_out:
             raise ScriptError(f"dig CNAME mismatch: {cname_out!r}")
@@ -1539,6 +1637,7 @@ def main() -> int:
             "[Interop] Running 4 parallel groups "
             "(Node.js 24, Go 1.27, Python 3.14, OpenSSL, curl, dig)"
         )
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             futs = [
                 pool.submit(_group_a_node_and_curl, tools, work, ed_certs),
@@ -1546,12 +1645,14 @@ def main() -> int:
                 pool.submit(_group_c_websocket, tools, work, ed_certs),
                 pool.submit(_group_d_dns, tools),
             ]
+
             all_lines: list[str] = []
             for fut in futs:
                 all_lines.extend(fut.result())
 
     for line in all_lines:
         print(f"  PASS: {line}")
+
     elapsed = time.monotonic() - t_start
     print(f"verify_interop ok ({len(all_lines)} live multi-tool checks passed in {elapsed:.2f}s)")
     return 0

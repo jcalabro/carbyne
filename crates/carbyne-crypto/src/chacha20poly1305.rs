@@ -19,14 +19,19 @@ use crate::subtle::ct_eq_fixed;
 pub enum AeadError {
     /// Authentication tag verification failed (plaintext was not decrypted or was wiped).
     AuthenticationFailed,
+
     /// Input exceeds the cipher's maximum safe message length (counter overflow protection).
     MessageTooLong,
+
     /// Nonce length is invalid for the selected AEAD mode (e.g. empty nonce in GCM).
     InvalidNonceLength,
+
     /// Destination buffer does not have enough capacity to append the 16-byte tag.
     BufferTooSmall,
+
     /// Input ciphertext is shorter than the 16-byte authentication tag.
     CiphertextTooShort,
+
     /// Monotonic [`CounterNonce96`] sequence exhausted all `2^64` counter values.
     NonceExhausted,
 }
@@ -41,6 +46,7 @@ impl fmt::Display for AeadError {
             Self::CiphertextTooShort => "ciphertext shorter than 16-byte authentication tag",
             Self::NonceExhausted => "96-bit AEAD counter nonce sequence exhausted",
         };
+
         f.write_str(msg)
     }
 }
@@ -289,11 +295,13 @@ impl CounterNonce96 {
         if self.exhausted {
             return Err(AeadError::NonceExhausted);
         }
+
         let cur = self.counter;
         match cur.checked_add(1) {
             Some(next) => self.counter = next,
             None => self.exhausted = true,
         }
+
         let mut out = [0u8; 12];
         out[..4].copy_from_slice(&self.prefix);
         out[4..12].copy_from_slice(&cur.to_be_bytes());
@@ -404,6 +412,7 @@ impl ChaCha20Poly1305 {
         if (buffer.len() as u64) > MAX_CHACHA_PLAINTEXT {
             return Err(AeadError::MessageTooLong);
         }
+
         let key = self.key.expose_secret();
         let mut otk_block = chacha20_block(key, 0, nonce);
         let mut otk = [0u8; 32];
@@ -431,6 +440,7 @@ impl ChaCha20Poly1305 {
         if (buffer.len() as u64) > MAX_CHACHA_PLAINTEXT {
             return Err(AeadError::MessageTooLong);
         }
+
         let key = self.key.expose_secret();
         let mut otk_block = chacha20_block(key, 0, nonce);
         let mut otk = [0u8; 32];
@@ -459,6 +469,7 @@ impl ChaCha20Poly1305 {
         if buf.remaining() < Self::TAG_LEN {
             return Err(AeadError::BufferTooSmall);
         }
+
         let tag = self.encrypt_in_place_detached(nonce, aad, buf.as_mut_bytes())?;
         let _ = buf.put_slice(&tag).map_err(|_| AeadError::BufferTooSmall)?;
         Ok(())
@@ -475,11 +486,13 @@ impl ChaCha20Poly1305 {
         if total < Self::TAG_LEN {
             return Err(AeadError::CiphertextTooShort);
         }
+
         let ct_len = total - Self::TAG_LEN;
         let mut tag = [0u8; 16];
         if let Some(t) = buf.as_bytes().get(ct_len..) {
             tag.copy_from_slice(t);
         }
+
         let ct_slice = buf
             .as_mut_bytes()
             .get_mut(..ct_len)

@@ -38,6 +38,7 @@ impl Ipv4Net {
         if prefix_len > Self::MAX_PREFIX_LEN {
             return Err(PrefixLenError);
         }
+
         Ok(Self { addr, prefix_len })
     }
 
@@ -130,17 +131,21 @@ impl Ipv4Net {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
+
         let (addr, rest) = match parse_ipv4_prefix(input) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
+
         let [b'/', len_bytes @ ..] = rest else {
             return Err(AddrParseError::InvalidSyntax);
         };
+
         let prefix_len = match parse_prefix_len_dec(len_bytes, Self::MAX_PREFIX_LEN) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
+
         Ok(Self { addr, prefix_len })
     }
 
@@ -157,6 +162,7 @@ impl Ipv4Net {
             buf.truncate(start);
             return Err(CapError);
         }
+
         Ok(buf.len().wrapping_sub(start))
     }
 
@@ -168,6 +174,7 @@ impl Ipv4Net {
             let _ = out.truncate(start);
             return Err(CapError);
         }
+
         Ok(out.len().wrapping_sub(start))
     }
 }
@@ -212,6 +219,7 @@ impl Ipv6Net {
         if prefix_len > Self::MAX_PREFIX_LEN {
             return Err(PrefixLenError);
         }
+
         Ok(Self { addr, prefix_len })
     }
 
@@ -304,17 +312,21 @@ impl Ipv6Net {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
+
         let (addr, rest) = match parse_ipv6_prefix(input) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
+
         let [b'/', len_bytes @ ..] = rest else {
             return Err(AddrParseError::InvalidSyntax);
         };
+
         let prefix_len = match parse_prefix_len_dec(len_bytes, Self::MAX_PREFIX_LEN) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
+
         Ok(Self { addr, prefix_len })
     }
 
@@ -331,6 +343,7 @@ impl Ipv6Net {
             buf.truncate(start);
             return Err(CapError);
         }
+
         Ok(buf.len().wrapping_sub(start))
     }
 
@@ -342,6 +355,7 @@ impl Ipv6Net {
             let _ = out.truncate(start);
             return Err(CapError);
         }
+
         Ok(out.len().wrapping_sub(start))
     }
 }
@@ -466,6 +480,7 @@ impl IpNet {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
+
         if slice_has_colon(input) {
             match Ipv6Net::parse_bytes(input) {
                 Ok(v6) => Ok(Self::V6(v6)),

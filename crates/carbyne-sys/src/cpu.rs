@@ -91,6 +91,7 @@ impl CpuFeatures {
         if raw != UNINIT_SENTINEL {
             return Self(raw);
         }
+
         detect_and_cache(0, 0)
     }
 
@@ -102,6 +103,7 @@ impl CpuFeatures {
         if raw != UNINIT_SENTINEL {
             return Self(raw);
         }
+
         detect_and_cache(0, 0)
     }
 
@@ -214,10 +216,12 @@ fn detect_impl(_hwcap: usize, _hwcap2: usize) -> CpuFeatures {
     {
         CpuFeatures::X86_SSE2
     }
+
     #[cfg(target_arch = "aarch64")]
     {
         CpuFeatures::ARM_NEON
     }
+
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         CpuFeatures::BASELINE
@@ -241,18 +245,23 @@ fn detect_impl(_hwcap: usize, _hwcap2: usize) -> CpuFeatures {
     if (feat_ecx & (1 << 9)) != 0 {
         bits |= CpuFeatures::X86_SSSE3.bits();
     }
+
     if (feat_ecx & (1 << 19)) != 0 {
         bits |= CpuFeatures::X86_SSE4_1.bits();
     }
+
     if (feat_ecx & (1 << 20)) != 0 {
         bits |= CpuFeatures::X86_SSE4_2.bits();
     }
+
     if (feat_ecx & (1 << 23)) != 0 {
         bits |= CpuFeatures::X86_POPCNT.bits();
     }
+
     if (feat_ecx & (1 << 1)) != 0 {
         bits |= CpuFeatures::X86_PCLMULQDQ.bits();
     }
+
     if (feat_ecx & (1 << 25)) != 0 {
         bits |= CpuFeatures::X86_AES.bits();
     }
@@ -279,26 +288,32 @@ fn detect_impl(_hwcap: usize, _hwcap2: usize) -> CpuFeatures {
         if (leaf7.ebx & (1 << 3)) != 0 {
             bits |= CpuFeatures::X86_BMI1.bits();
         }
+
         if (leaf7.ebx & (1 << 8)) != 0 {
             bits |= CpuFeatures::X86_BMI2.bits();
         }
+
         if (leaf7.ebx & (1 << 29)) != 0 {
             bits |= CpuFeatures::X86_SHA.bits();
         }
+
         if ymm_os_ready && (leaf7.ebx & (1 << 5)) != 0 {
             bits |= CpuFeatures::X86_AVX2.bits();
             if (leaf7.ecx & (1 << 9)) != 0 {
                 bits |= CpuFeatures::X86_VAES.bits();
             }
+
             if (leaf7.ecx & (1 << 10)) != 0 {
                 bits |= CpuFeatures::X86_VPCLMULQDQ.bits();
             }
         }
+
         if avx512_os_ready && (leaf7.ebx & (1 << 16)) != 0 {
             bits |= CpuFeatures::X86_AVX512F.bits();
             if (leaf7.ebx & (1 << 31)) != 0 {
                 bits |= CpuFeatures::X86_AVX512VL.bits();
             }
+
             if (leaf7.ebx & (1 << 30)) != 0 {
                 bits |= CpuFeatures::X86_AVX512BW.bits();
             }
@@ -327,6 +342,7 @@ unsafe fn __carbyne_isa_xsave_read_xcr0() -> u64 {
             options(nomem, nostack, preserves_flags),
         );
     }
+
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
@@ -349,36 +365,47 @@ const fn detect_impl(hwcap: usize, hwcap2: usize) -> CpuFeatures {
     if (hwcap & HWCAP_ASIMD) != 0 {
         bits |= CpuFeatures::ARM_NEON.bits();
     }
+
     if (hwcap & HWCAP_AES) != 0 {
         bits |= CpuFeatures::ARM_AES.bits();
     }
+
     if (hwcap & HWCAP_PMULL) != 0 {
         bits |= CpuFeatures::ARM_PMULL.bits();
     }
+
     if (hwcap & HWCAP_SHA1) != 0 {
         bits |= CpuFeatures::ARM_SHA1.bits();
     }
+
     if (hwcap & HWCAP_SHA2) != 0 {
         bits |= CpuFeatures::ARM_SHA2.bits();
     }
+
     if (hwcap & HWCAP_CRC32) != 0 {
         bits |= CpuFeatures::ARM_CRC32.bits();
     }
+
     if (hwcap & HWCAP_ATOMICS) != 0 {
         bits |= CpuFeatures::ARM_ATOMICS.bits();
     }
+
     if (hwcap & HWCAP_SHA3) != 0 {
         bits |= CpuFeatures::ARM_SHA3.bits();
     }
+
     if (hwcap & HWCAP_SHA512) != 0 {
         bits |= CpuFeatures::ARM_SHA512.bits();
     }
+
     if (hwcap & HWCAP_SVE) != 0 {
         bits |= CpuFeatures::ARM_SVE.bits();
     }
+
     if (hwcap2 & HWCAP2_BTI) != 0 {
         bits |= CpuFeatures::ARM_BTI.bits();
     }
+
     CpuFeatures(bits)
 }
 

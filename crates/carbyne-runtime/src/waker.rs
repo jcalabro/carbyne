@@ -8,17 +8,20 @@ use carbyne_alloc::{AllocError, Arena};
 /// Maximum concurrent live shards/sim-executors registered for external `core::task::Waker` dispatch.
 #[cfg(target_pointer_width = "64")]
 pub const MAX_WAKER_SHARDS: usize = 512;
+
 #[cfg(target_pointer_width = "32")]
 pub const MAX_WAKER_SHARDS: usize = 64;
 
 /// Maximum `max_tasks` per shard representable in packed strict-provenance `RawWaker` words.
 #[cfg(target_pointer_width = "64")]
 pub const MAX_WAKER_SLOTS_PER_SHARD: u32 = 65_535;
+
 #[cfg(target_pointer_width = "32")]
 pub const MAX_WAKER_SLOTS_PER_SHARD: u32 = 4_095;
 
 #[cfg(target_pointer_width = "64")]
 const MAX_EPOCH: u32 = 0x00FF_FFFF;
+
 #[cfg(target_pointer_width = "32")]
 const MAX_EPOCH: u32 = 0x0000_00FF;
 
@@ -79,6 +82,7 @@ impl WakerRegistry {
             let Some(slot) = self.slots.get(idx) else {
                 continue;
             };
+
             if slot
                 .claimed
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -89,6 +93,7 @@ impl WakerRegistry {
                     // Permanently retired slot; leave `claimed == true` so epoch never wraps.
                     continue;
                 }
+
                 let next_epoch = prev_epoch.wrapping_add(1);
                 slot.epoch.store(next_epoch, Ordering::Relaxed);
                 slot.page.store(page.as_ptr(), Ordering::Release);
@@ -97,6 +102,7 @@ impl WakerRegistry {
                 return Some((idx as u16, next_epoch));
             }
         }
+
         None
     }
 
@@ -104,14 +110,17 @@ impl WakerRegistry {
         let Some(slot) = self.slots.get(reg_idx as usize) else {
             return;
         };
+
         let prev = slot.readers_alive.fetch_and(!ALIVE_BIT, Ordering::AcqRel);
         if (prev & ALIVE_BIT) == 0 {
             return;
         }
+
         // Wait for any in-flight `waker_wake_by_ref` / `waker_clone` readers to exit before freeing `'a`.
         while (slot.readers_alive.load(Ordering::Acquire) & !ALIVE_BIT) != 0 {
             core::hint::spin_loop();
         }
+
         slot.page.store(ptr::null_mut(), Ordering::Release);
         if slot.epoch.load(Ordering::Relaxed) < MAX_EPOCH {
             slot.claimed.store(false, Ordering::Release);
@@ -136,12 +145,14 @@ impl WakerRegistry {
                 .fetch_sub(READER_STRIDE, Ordering::Release);
             return None;
         }
+
         if slot.epoch.load(Ordering::Acquire) != expected_epoch {
             let _ = slot
                 .readers_alive
                 .fetch_sub(READER_STRIDE, Ordering::Release);
             return None;
         }
+
         let ptr = slot.page.load(Ordering::Acquire);
         let out = if ptr.is_null() {
             None
@@ -150,6 +161,7 @@ impl WakerRegistry {
             // which blocks `unregister` from releasing the shard `Arena` until `fetch_sub` below.
             Some(f(unsafe { &*ptr }))
         };
+
         let _ = slot
             .readers_alive
             .fetch_sub(READER_STRIDE, Ordering::Release);
@@ -165,6 +177,7 @@ const fn pack_waker_word(reg_idx: u16, epoch: u32, slot_idx: u16, gen_odd_or_zer
     } else {
         (((gen_odd_or_zero >> 1) & 0x3FFF) as usize).wrapping_add(1)
     };
+
     (reg_idx as usize)
         | ((slot_idx as usize) << 9)
         | (gen_tag << 25)
@@ -197,6 +210,7 @@ const fn pack_waker_word(reg_idx: u16, epoch: u32, slot_idx: u16, gen_odd_or_zer
     } else {
         (((gen_odd_or_zero >> 1) & 0x1F) as usize).wrapping_add(1)
     };
+
     ((reg_idx as usize) & 0x3F)
         | (((slot_idx as usize) & 0xFFF) << 6)
         | (gen_tag << 18)
@@ -229,6 +243,7 @@ fn waker_clone(data: *const ()) -> RawWaker {
     if gen_tag != 0 {
         return RawWaker::new(data, &SHARD_WAKER_VTABLE);
     }
+
     // Cloning from `&Context::waker()` (`gen_tag == 0`) snapshots the live task's generation tag
     // so the cloned `Waker` can never spuriously wake a future task that reuses `slot_idx`.
     let snapped = WAKER_REGISTRY
@@ -236,6 +251,7 @@ fn waker_clone(data: *const ()) -> RawWaker {
             if !page.ever_used.load(Ordering::Relaxed) {
                 page.ever_used.store(true, Ordering::Release);
             }
+
             page.slot_state
                 .get(slot_idx)
                 .map_or(0, |s| (s.load(Ordering::Acquire) & SLOT_TAG_MASK) as u16)
@@ -249,6 +265,7 @@ fn waker_clone(data: *const ()) -> RawWaker {
         let odd_gen = (snapped.wrapping_sub(1) << 1) | 1;
         pack_waker_word(reg_idx as u16, epoch, slot_idx as u16, odd_gen)
     };
+
     RawWaker::new(ptr::without_provenance(new_word), &SHARD_WAKER_VTABLE)
 }
 
@@ -263,22 +280,27 @@ fn waker_wake_by_ref(data: *const ()) {
     if epoch == 0 {
         return;
     }
+
     let _ = WAKER_REGISTRY.with_pinned_page(reg_idx, epoch, |page| {
         if !page.ever_used.load(Ordering::Relaxed) {
             page.ever_used.store(true, Ordering::Release);
         }
+
         let Some(state_cell) = page.slot_state.get(slot_idx) else {
             return;
         };
+
         let mut s = state_cell.load(Ordering::Relaxed);
         loop {
             let cur_tag = (s & SLOT_TAG_MASK) as u16;
             if cur_tag == 0 || (gen_tag != 0 && cur_tag != gen_tag) {
                 return;
             }
+
             if (s & SLOT_WOKEN_BIT) != 0 {
                 return;
             }
+
             match state_cell.compare_exchange_weak(
                 s,
                 s | SLOT_WOKEN_BIT,
@@ -289,6 +311,7 @@ fn waker_wake_by_ref(data: *const ()) {
                 Err(actual) => s = actual,
             }
         }
+
         let wi = slot_idx >> 6;
         let bit = 1u64 << (slot_idx & 63);
         if let Some(w_cell) = page.remote_words.get(wi) {
@@ -347,6 +370,7 @@ impl WakerPage<'_> {
         if out.is_empty() || !self.has_pending.swap(false, Ordering::Acquire) {
             return 0;
         }
+
         let cap = out.len();
         let mut count = 0usize;
         let mut more_remain = false;
@@ -357,12 +381,15 @@ impl WakerPage<'_> {
                     more_remain = true;
                     break;
                 }
+
                 continue;
             }
+
             let cur = word.load(Ordering::Relaxed);
             if cur == 0 {
                 continue;
             }
+
             let rem_cap = cap.wrapping_sub(count);
             let base = (wi << 6) as u32;
             if (cur.count_ones() as usize) <= rem_cap {
@@ -383,6 +410,7 @@ impl WakerPage<'_> {
                         more_remain = true;
                         break;
                     }
+
                     bits &= bits - 1;
                 }
             } else {
@@ -394,6 +422,7 @@ impl WakerPage<'_> {
                     scan &= !bit;
                     mask_to_clear |= bit;
                     let slot_idx = base | tz;
+
                     if self.take_valid_woken(slot_idx)
                         && let Some(dst) = out.get_mut(count)
                     {
@@ -401,6 +430,7 @@ impl WakerPage<'_> {
                         count = count.wrapping_add(1);
                     }
                 }
+
                 let prev = word.fetch_and(!mask_to_clear, Ordering::Acquire);
                 if (prev & !mask_to_clear) != 0 {
                     more_remain = true;
@@ -411,6 +441,7 @@ impl WakerPage<'_> {
         if more_remain {
             self.has_pending.store(true, Ordering::Release);
         }
+
         count
     }
 }
@@ -434,6 +465,7 @@ impl<'a> WakerTable<'a> {
         if max_tasks > MAX_WAKER_SLOTS_PER_SHARD {
             return Err(AllocError::LayoutOverflow);
         }
+
         let cap = max_tasks as usize;
         let word_count = cap.div_ceil(64);
         let notify_enabled = notify.is_some();
@@ -442,6 +474,7 @@ impl<'a> WakerTable<'a> {
             let mut probe = arena.checkpoint();
             let _ = probe.alloc_with(word_count, |_| AtomicU64::new(0))?;
             let _ = probe.alloc_with(cap, |_| AtomicU32::new(0))?;
+
             let _ = probe.alloc_val(WakerPage {
                 remote_words: &[],
                 slot_state: &[],
@@ -450,6 +483,7 @@ impl<'a> WakerTable<'a> {
                 notify_enabled: AtomicBool::new(notify_enabled),
                 notify,
             })?;
+
             let _ = probe.alloc_uninit::<Waker>(cap)?;
             let _ = probe.alloc_uninit::<UnsafeCell<Context<'a>>>(cap)?;
         }
@@ -464,6 +498,7 @@ impl<'a> WakerTable<'a> {
             notify_enabled: AtomicBool::new(notify_enabled),
             notify,
         })?;
+
         let page_nn: NonNull<WakerPage<'static>> = NonNull::from(page).cast();
         let Some((reg_idx, epoch)) = WAKER_REGISTRY.register(page_nn) else {
             return Err(AllocError::OutOfMemory);

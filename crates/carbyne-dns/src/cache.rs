@@ -64,9 +64,11 @@ fn has_ascii_uppercase_fast(bytes: &[u8]) -> bool {
         mask |= swar_upper_mask_u64(u64::from_ne_bytes(*chunk));
         off += 8;
     }
+
     if mask != 0 {
         return true;
     }
+
     if let Some(rem) = bytes.get(off..) {
         for &b in rem {
             if b.is_ascii_uppercase() {
@@ -74,6 +76,7 @@ fn has_ascii_uppercase_fast(bytes: &[u8]) -> bool {
             }
         }
     }
+
     false
 }
 
@@ -94,23 +97,27 @@ fn hash_dns_key_parts<H: Hasher>(name: &str, qtype: DnsRecordType, state: &mut H
         let mut folded = [core::mem::MaybeUninit::<u8>::uninit(); 256];
         let mut bb = carbyne_bytes::ByteBuf::from_uninit_slice(&mut folded);
         let mut off = 0usize;
+
         while let Some(chunk) = bytes.get(off..).and_then(|s| s.first_chunk::<8>()) {
             let x = u64::from_ne_bytes(*chunk);
             let low = (x | (swar_upper_mask_u64(x) >> 2)).to_ne_bytes();
             let _ = bb.put_slice(&low);
             off += 8;
         }
+
         if let Some(rem) = bytes.get(off..) {
             for &b in rem {
                 let _ = bb.put_u8(b.to_ascii_lowercase());
             }
         }
+
         state.write(bb.as_bytes());
     } else {
         for &b in bytes {
             state.write_u8(b.to_ascii_lowercase());
         }
     }
+
     state.write_u16(qtype.to_u16());
 }
 
@@ -237,6 +244,7 @@ impl<'a> DnsCache<'a> {
                             added += 1;
                         }
                     }
+
                     return Some(DnsCacheHit::Addresses(added));
                 }
                 CachedOutcome::NxDomain => return Some(DnsCacheHit::NxDomain),
@@ -245,11 +253,13 @@ impl<'a> DnsCache<'a> {
             Some(_) => true,
             None => false,
         };
+
         if expired {
             let _ = self.lru.remove_by_hash(hash, |k| {
                 k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
             });
         }
+
         None
     }
 
@@ -269,11 +279,13 @@ impl<'a> DnsCache<'a> {
             Some(_) => true,
             None => return None,
         };
+
         if expired {
             let _ = self.lru.remove_by_hash(hash, |k| {
                 k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
             });
         }
+
         None
     }
 
@@ -292,19 +304,23 @@ impl<'a> DnsCache<'a> {
         if self.lru.capacity() == 0 {
             return;
         }
+
         if ttl_secs == 0 {
             let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
             let name_str = name.as_str();
             let _ = self.lru.remove_by_hash(hash, |k| {
                 k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
             });
+
             return;
         }
+
         let raw_ttl = Duration::from_secs_saturating(u64::from(ttl_secs));
         let cap_ttl = match outcome {
             CachedOutcome::Addresses(_) => self.max_ttl,
             CachedOutcome::NxDomain | CachedOutcome::NoData => self.neg_max_ttl,
         };
+
         let clamped = if raw_ttl < self.min_ttl {
             self.min_ttl
         } else if raw_ttl > cap_ttl {
@@ -312,6 +328,7 @@ impl<'a> DnsCache<'a> {
         } else {
             raw_ttl
         };
+
         let expires_at = Instant::from_nanos(now.as_nanos().saturating_add(clamped.as_nanos()));
         let key = DnsCacheKey::new(name, qtype);
         let _ = self.lru.put(

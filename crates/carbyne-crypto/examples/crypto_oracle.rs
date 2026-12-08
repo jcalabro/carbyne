@@ -139,6 +139,7 @@ fn valgrind_make_mem_undefined(buf: &[u8]) {
         0,
         0,
     ];
+
     // SAFETY: Valgrind x86-64 client-request sequence; architecturally a pure NOP outside Valgrind.
     unsafe {
         core::arch::asm!(
@@ -166,6 +167,7 @@ fn valgrind_make_mem_defined(buf: &[u8]) {
         0,
         0,
     ];
+
     // SAFETY: Valgrind x86-64 client-request sequence; architecturally a pure NOP outside Valgrind.
     unsafe {
         core::arch::asm!(
@@ -193,6 +195,7 @@ fn valgrind_make_mem_undefined(buf: &[u8]) {
         0,
         0,
     ];
+
     // SAFETY: Valgrind AArch64 client-request sequence; architecturally a pure NOP outside Valgrind.
     unsafe {
         core::arch::asm!(
@@ -220,6 +223,7 @@ fn valgrind_make_mem_defined(buf: &[u8]) {
         0,
         0,
     ];
+
     // SAFETY: Valgrind AArch64 client-request sequence; architecturally a pure NOP outside Valgrind.
     unsafe {
         core::arch::asm!(
@@ -248,6 +252,7 @@ fn run_ctgrind_canary() -> i32 {
     if black_box(secret[0]) == 0x42 {
         let _ = write_stdout_all(b"canary-branch-taken\n");
     }
+
     0
 }
 
@@ -364,12 +369,14 @@ fn run_ctgrind_audit() -> i32 {
     let mut z_packed = [0u8; 5 * 640];
     valgrind_make_mem_undefined(&sk65_tail);
     valgrind_make_mem_undefined(&y_seed);
+
     let cand_choice = carbyne_crypto::mldsa::__audit_mldsa65_ct_candidate(
         &sk65_tail,
         &c_tilde,
         &y_seed,
         &mut z_packed,
     );
+
     let cand_u8 = cand_choice.unwrap_u8();
     valgrind_make_mem_defined(core::slice::from_ref(&cand_u8));
     valgrind_make_mem_defined(&z_packed);
@@ -556,9 +563,11 @@ fn write_u64_dec(mut v: u64) {
             {
                 buf[pos] = b'0' + (v % 10) as u8;
             }
+
             v /= 10;
         }
     }
+
     let _ = write_stdout_all(&buf[pos..]);
 }
 
@@ -575,6 +584,7 @@ fn report_dudect(name: &[u8], t_abs: f64) -> bool {
     if frac < 10 {
         let _ = write_stdout_all(b"0");
     }
+
     write_u64_dec(frac);
     // Standard Dudect conservative threshold for 10k-50k samples: |t| < 4.5 (or < 10.0 on noisy VM).
     let pass = t_abs < 4.5;
@@ -614,6 +624,7 @@ where
         let t1 = read_ticks();
         *slot = t1.wrapping_sub(t0);
     }
+
     carbyne_math::algo::pdqsort(&mut warmup_times);
     let cutoff = warmup_times[460]
         .saturating_mul(2)
@@ -630,6 +641,7 @@ where
         measure(s);
         let t1 = read_ticks();
         let dt = t1.wrapping_sub(t0);
+
         if dt <= cutoff {
             #[allow(clippy::cast_precision_loss)]
             let x = dt as f64;
@@ -640,6 +652,7 @@ where
             }
         }
     }
+
     let t = welch_t(&c0, &c1).abs();
     report_dudect(name, t)
 }
@@ -655,6 +668,7 @@ fn run_dudect_suite() -> i32 {
         let mut b_diff0 = [0xAAu8; 32];
         b_diff0[0] = 0x00;
         let mut rhs = CacheAligned([0u8; 32]);
+
         all_ok &= run_dudect_check(
             b"ct_eq_32B",
             40_000,
@@ -712,6 +726,7 @@ fn run_dudect_suite() -> i32 {
             CacheAligned(Aes256Gcm::new(&[0u8; 32])),
             CacheAligned([0u8; 256]),
         );
+
         all_ok &= run_dudect_check(
             b"aes256_gcm_hw",
             20_000,
@@ -733,6 +748,7 @@ fn run_dudect_suite() -> i32 {
             CacheAligned(Aes256Gcm::with_features(&[0u8; 32], CpuFeatures::BASELINE)),
             CacheAligned([0u8; 64]),
         );
+
         all_ok &= run_dudect_check(
             b"aes256_gcm_soft",
             6_000,
@@ -755,6 +771,7 @@ fn run_dudect_suite() -> i32 {
             CacheAligned(ChaCha20Poly1305::new(&[0u8; 32])),
             CacheAligned([0u8; 512]),
         );
+
         all_ok &= run_dudect_check(
             b"chacha20_poly1305",
             20_000,
@@ -779,6 +796,7 @@ fn run_dudect_suite() -> i32 {
         let mut ct_bad_b = ct_valid_b;
         ct_bad_b[0] ^= 0xFF;
         let mut ct = CacheAligned(ct_valid);
+
         all_ok &= run_dudect_check(
             b"mlkem768_decaps_valid_vs_reject",
             4_000,
@@ -806,6 +824,7 @@ fn run_dudect_suite() -> i32 {
         let mut gcm_bad15 = gcm_tag;
         gcm_bad15[15] ^= 0x80;
         let mut state = (CacheAligned(gcm_bad0), CacheAligned(gcm_ct));
+
         all_ok &= run_dudect_check(
             b"aes256_gcm_tag_verify_pos0_vs_pos15",
             10_000,
@@ -837,6 +856,7 @@ fn run_dudect_suite() -> i32 {
         let mut cc_bad15 = cc_valid_tag;
         cc_bad15[15] ^= 0x80;
         let mut state = (CacheAligned(cc_bad0), CacheAligned(cc_ct));
+
         all_ok &= run_dudect_check(
             b"chacha20_poly1305_tag_pos0_vs_pos15",
             10_000,
@@ -885,6 +905,7 @@ fn run_dudect_suite() -> i32 {
     } else {
         b"dudect failed\n"
     });
+
     i32::from(!all_ok)
 }
 
@@ -894,6 +915,7 @@ fn run_zeroize_check() -> i32 {
     if !buf.iter().all(|&b| b == 0) {
         return 1;
     }
+
     carbyne_audit_secret_drop_32(SecretBytes::new([0xCDu8; 32]));
     let mut ec_sk = EcdsaP256SigningKey::from_bytes(&[0x42u8; 32]).unwrap();
     carbyne_audit_ecdsa_p256_zeroize(&mut ec_sk);
@@ -913,6 +935,7 @@ fn read_exact_stdin(dst: &mut [u8]) -> bool {
             Ok(n) => got += n,
         }
     }
+
     true
 }
 
@@ -948,12 +971,14 @@ fn run_oracle(args: &ProcessArgs) -> i32 {
         if !read_exact_stdin(&mut hdr) {
             return 0;
         }
+
         let op = hdr[0];
         let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         if len > in_buf.len() || !read_exact_stdin(&mut in_buf[..len]) {
             write_reply(1, b"bad-req");
             return 2;
         }
+
         let req = &in_buf[..len];
         handle_op(op, req, out_buf, &mut scratch);
     }
@@ -970,10 +995,12 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let mut h_sw = Sha256::with_features(CpuFeatures::BASELINE);
             h_sw.update(req);
             let d_sw = h_sw.finalize();
+
             if d_hw != d_sw {
                 write_reply(2, b"sha256-isa-mismatch");
                 return;
             }
+
             write_reply(0, &d_hw);
         }
         2 => {
@@ -1047,10 +1074,12 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                     (d, d)
                 }
             };
+
             if d_hw != d_sw {
                 write_reply(2, b"blake3-isa-mismatch");
                 return;
             }
+
             write_reply(0, &d_hw);
         }
         10 => {
@@ -1086,6 +1115,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let pwd = &req[off..off + plen];
             off += plen;
             let salt = &req[off..];
+
             #[allow(clippy::cast_possible_truncation)]
             let params = Argon2Params {
                 variant: Argon2Variant::Argon2id,
@@ -1094,6 +1124,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                 lanes: p_cost,
                 tag_len: out_len as u32,
             };
+
             argon2id_in(scratch, params, pwd, salt, &mut out[..out_len]).unwrap();
             write_reply(0, &out[..out_len]);
         }
@@ -1116,10 +1147,12 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             sw_buf.copy_from_slice(pt);
             let cc_sw = ChaCha20Poly1305::with_features(key, CpuFeatures::BASELINE);
             let tag_sw = cc_sw.encrypt_in_place_detached(nonce, aad, sw_buf).unwrap();
+
             if tag != tag_sw || sw_buf != &out[..pt.len()] {
                 write_reply(2, b"chacha20poly1305-isa-mismatch");
                 return;
             }
+
             out[pt.len()..pt.len() + 16].copy_from_slice(&tag);
             write_reply(0, &out[..pt.len() + 16]);
         }
@@ -1147,10 +1180,12 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let tag_sw = g_sw
                 .encrypt_in_place_detached_var_nonce(iv, aad, sw_buf)
                 .unwrap();
+
             if tag_hw != tag_sw || sw_buf != &out[..pt.len()] {
                 write_reply(2, b"aes256gcm-isa-mismatch");
                 return;
             }
+
             out[pt.len()..pt.len() + 16].copy_from_slice(&tag_hw);
             write_reply(0, &out[..pt.len() + 16]);
         }
@@ -1177,10 +1212,12 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let tag_sw = g_sw
                 .encrypt_in_place_detached_var_nonce(iv, aad, sw_buf)
                 .unwrap();
+
             if tag_hw != tag_sw || sw_buf != &out[..pt.len()] {
                 write_reply(2, b"aes128gcm-isa-mismatch");
                 return;
             }
+
             out[pt.len()..pt.len() + 16].copy_from_slice(&tag_hw);
             write_reply(0, &out[..pt.len() + 16]);
         }
@@ -1189,6 +1226,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let scalar: [u8; 32] = req[0..32].try_into().unwrap();
             let peer: [u8; 32] = req[32..64].try_into().unwrap();
             let sk = X25519SecretKey::from_bytes(scalar);
+
             match sk.diffie_hellman(&X25519PublicKey::from_bytes(peer)) {
                 Ok(ss) => write_reply(0, ss.as_bytes()),
                 Err(_) => write_reply(1, b"low-order"),
@@ -1229,6 +1267,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                 2 => RsaHash::Sha512,
                 _ => RsaHash::Sha256,
             };
+
             off = 1;
             let spki_len = read_u32_le(req, &mut off).unwrap();
             let spki = &req[off..off + spki_len];
@@ -1254,15 +1293,18 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let d: &[u8; 32] = req[1..33].try_into().unwrap();
             let z: &[u8; 32] = req[33..65].try_into().unwrap();
             let m: &[u8; 32] = req[65..97].try_into().unwrap();
+
             match variant {
                 0 => {
                     let (dk, ek) = MlKem512::from_seed(d, z);
                     let (ct, ss) = ek.encapsulate_deterministic(m);
                     let ss2 = dk.decapsulate(&ct);
+
                     if ss.as_bytes() != ss2.as_bytes() {
                         write_reply(2, b"mlkem512-self");
                         return;
                     }
+
                     let ek_b = ek.as_bytes();
                     let ct_b = ct.as_bytes();
                     out[..ek_b.len()].copy_from_slice(ek_b);
@@ -1275,10 +1317,12 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                     let (dk, ek) = MlKem768::from_seed(d, z);
                     let (ct, ss) = ek.encapsulate_deterministic(m);
                     let ss2 = dk.decapsulate(&ct);
+
                     if ss.as_bytes() != ss2.as_bytes() {
                         write_reply(2, b"mlkem768-self");
                         return;
                     }
+
                     let ek_b = ek.as_bytes();
                     let ct_b = ct.as_bytes();
                     out[..ek_b.len()].copy_from_slice(ek_b);
@@ -1291,10 +1335,12 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                     let (dk, ek) = MlKem1024::from_seed(d, z);
                     let (ct, ss) = ek.encapsulate_deterministic(m);
                     let ss2 = dk.decapsulate(&ct);
+
                     if ss.as_bytes() != ss2.as_bytes() {
                         write_reply(2, b"mlkem1024-self");
                         return;
                     }
+
                     let ek_b = ek.as_bytes();
                     let ct_b = ct.as_bytes();
                     out[..ek_b.len()].copy_from_slice(ek_b);
@@ -1311,6 +1357,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let d: &[u8; 32] = req[1..33].try_into().unwrap();
             let z: &[u8; 32] = req[33..65].try_into().unwrap();
             let ct_bytes = &req[65..];
+
             let ss = match variant {
                 0 => MlKem512::from_seed(d, z)
                     .0
@@ -1322,6 +1369,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                     .0
                     .decapsulate(&MlKem1024Ciphertext::from_bytes(ct_bytes).unwrap()),
             };
+
             write_reply(0, ss.as_bytes());
         }
         22 => {
@@ -1334,6 +1382,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let ctx = &req[off..off + ctx_len];
             off += ctx_len;
             let msg = &req[off..];
+
             match variant {
                 0 => {
                     let (sk, pk) = MlDsa44::from_seed(seed);
@@ -1381,6 +1430,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let ctx = &req[off..off + ctx_len];
             off += ctx_len;
             let msg = &req[off..];
+
             let ok = match variant {
                 0 => MlDsa44VerifyingKey::from_bytes(pk_b)
                     .and_then(|pk| {
@@ -1401,6 +1451,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
                     })
                     .is_ok(),
             };
+
             write_reply(u8::from(!ok), &[]);
         }
         24 => {
@@ -1410,6 +1461,7 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             let z: &[u8; 32] = req[32..64].try_into().unwrap();
             let x: &[u8; 32] = req[64..96].try_into().unwrap();
             let (sk, pk) = X25519MlKem768::from_seeds(d, z, x);
+
             if req.len() == 96 {
                 let wire_pk = pk.to_bytes();
                 write_reply(0, &wire_pk);
@@ -1562,10 +1614,12 @@ fn handle_op(op: u8, req: &[u8], out: &mut [u8], scratch: &mut Scratch<'_>) {
             dec_chk.copy_from_slice(&out[32..32 + pt.len()]);
             xcc.decrypt_in_place_detached(nonce, aad, dec_chk, &tag)
                 .unwrap();
+
             if dec_chk != pt {
                 write_reply(2, b"xchacha20-roundtrip");
                 return;
             }
+
             out[32 + pt.len()..48 + pt.len()].copy_from_slice(&tag);
             write_reply(0, &out[..48 + pt.len()]);
         }
@@ -1591,6 +1645,7 @@ fn main(args: ProcessArgs) -> i32 {
         carbyne_audit_x25519_dh as *const () as usize,
         carbyne_audit_rsa_verify as *const () as usize,
     ]);
+
     match args.arg(1) {
         Some(b"--oracle") => run_oracle(&args),
         Some(b"--ctgrind") => run_ctgrind_audit(),
@@ -1601,6 +1656,7 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = write_stdout_all(
                 b"usage: crypto_oracle [--oracle|--ctgrind|--ctgrind-canary|--dudect|--zeroize]\n",
             );
+
             1
         }
     }

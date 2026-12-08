@@ -39,6 +39,7 @@ impl fmt::Display for SemVerError {
             Self::InvalidComparator => "invalid SemVer version comparator",
             Self::TooManyComparators => "too many SemVer comparators",
         };
+
         f.write_str(msg)
     }
 }
@@ -104,6 +105,7 @@ impl Version {
                 if rhs.is_empty() {
                     return Err(SemVerError::InvalidIdentifier);
                 }
+
                 (lhs, Some(rhs))
             }
             None => (input, None),
@@ -121,6 +123,7 @@ impl Version {
                 if rhs.is_empty() {
                     return Err(SemVerError::InvalidIdentifier);
                 }
+
                 (lhs, Some(rhs))
             }
             None => (before_build, None),
@@ -188,14 +191,17 @@ impl Version {
         put_u64(self.minor, out)?;
         out.put_u8(b'.')?;
         put_u64(self.patch, out)?;
+
         if !self.pre.is_empty() {
             out.put_u8(b'-')?;
             let _ = out.put_slice(self.pre.as_bytes())?;
         }
+
         if !self.build.is_empty() {
             out.put_u8(b'+')?;
             let _ = out.put_slice(self.build.as_bytes())?;
         }
+
         Ok(out.len() - start)
     }
 }
@@ -241,9 +247,11 @@ impl fmt::Display for Version {
         if !self.pre.is_empty() {
             write!(f, "-{}", self.pre.as_str())?;
         }
+
         if !self.build.is_empty() {
             write!(f, "+{}", self.build.as_str())?;
         }
+
         Ok(())
     }
 }
@@ -253,19 +261,23 @@ fn parse_numeric_ident(s: &str) -> Result<u64, SemVerError> {
     if bytes.is_empty() {
         return Err(SemVerError::InvalidNumber);
     }
+
     if bytes.len() > 1 && bytes.first().copied() == Some(b'0') {
         return Err(SemVerError::LeadingZero);
     }
+
     let mut acc = 0u64;
     for &b in bytes {
         if !b.is_ascii_digit() {
             return Err(SemVerError::InvalidNumber);
         }
+
         acc = acc
             .checked_mul(10)
             .and_then(|v| v.checked_add(u64::from(b - b'0')))
             .ok_or(SemVerError::Overflow)?;
     }
+
     Ok(acc)
 }
 
@@ -283,10 +295,12 @@ fn validate_prerelease(pre: &str) -> Result<(), SemVerError> {
         if ident.is_empty() || !ident.bytes().all(is_ident_char) {
             return Err(SemVerError::InvalidIdentifier);
         }
+
         if is_all_digits(ident) && ident.len() > 1 && ident.starts_with('0') {
             return Err(SemVerError::LeadingZero);
         }
     }
+
     Ok(())
 }
 
@@ -296,6 +310,7 @@ fn validate_build(build: &str) -> Result<(), SemVerError> {
             return Err(SemVerError::InvalidIdentifier);
         }
     }
+
     Ok(())
 }
 
@@ -322,6 +337,7 @@ fn cmp_prerelease(a: &str, b: &str) -> Ordering {
                             (false, true) => Ordering::Greater,
                             (false, false) => sa.cmp(sb),
                         };
+
                         if ord != Ordering::Equal {
                             return ord;
                         }
@@ -342,14 +358,17 @@ fn put_u64(mut n: u64, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
         if let Some(slot) = digits.get_mut(i) {
             *slot = ch;
         }
+
         n /= 10;
         if n == 0 {
             break;
         }
     }
+
     if let Some(slice) = digits.get(i..) {
         let _ = out.put_slice(slice)?;
     }
+
     Ok(())
 }
 
@@ -368,6 +387,7 @@ pub enum ComparatorOp {
     Tilde,
     Caret,
     Wildcard,
+
     /// Unconstrained `*` wildcard matching any version.
     Any,
 }
@@ -390,6 +410,7 @@ impl Comparator {
         if s.is_empty() {
             return Err(SemVerError::InvalidComparator);
         }
+
         if s == "*" {
             return Ok(Self {
                 op: ComparatorOp::Any,
@@ -418,6 +439,7 @@ impl Comparator {
             // Bare version defaults to Caret (Cargo convention) unless wildcard present
             (ComparatorOp::Caret, s)
         };
+
         let rest = rest.trim();
 
         // Strip `+build` if present (ignored in comparators).
@@ -425,6 +447,7 @@ impl Comparator {
             Some(idx) => rest.get(..idx).ok_or(SemVerError::InvalidComparator)?,
             None => rest,
         };
+
         let (core_part, pre_part) = match before_build.find('-') {
             Some(idx) => {
                 let lhs = before_build
@@ -436,6 +459,7 @@ impl Comparator {
                 if rhs.is_empty() {
                     return Err(SemVerError::InvalidIdentifier);
                 }
+
                 (lhs, Some(rhs))
             }
             None => (before_build, None),
@@ -459,6 +483,7 @@ impl Comparator {
             }
             Some(ms) => Some(parse_numeric_ident(ms)?),
         };
+
         let patch = match p2 {
             None => None,
             Some("*" | "x" | "X") => {
@@ -500,16 +525,19 @@ impl Comparator {
                 if ver.major != self.major {
                     return false;
                 }
+
                 if let Some(m) = self.minor
                     && ver.minor != m
                 {
                     return false;
                 }
+
                 if let Some(p) = self.patch
                     && ver.patch != p
                 {
                     return false;
                 }
+
                 self.pre.as_str() == ver.pre.as_str()
             }
             ComparatorOp::Greater => match (self.minor, self.patch) {
@@ -529,17 +557,20 @@ impl Comparator {
                 if ver.major != self.major {
                     return false;
                 }
+
                 if let Some(m) = self.minor
                     && ver.minor != m
                 {
                     return false;
                 }
+
                 true
             }
             ComparatorOp::Tilde => {
                 if ver < &lower {
                     return false;
                 }
+
                 self.minor.map_or(ver.major == self.major, |m| {
                     ver.major == self.major && ver.minor == m
                 })
@@ -548,6 +579,7 @@ impl Comparator {
                 if ver < &lower {
                     return false;
                 }
+
                 if self.major > 0 {
                     ver.major == self.major
                 } else if let Some(m) = self.minor {
@@ -579,6 +611,7 @@ impl VersionReq {
         if s.is_empty() {
             return Err(SemVerError::Empty);
         }
+
         let mut comparators = InlineVec::<Comparator, 8>::new();
         for part in s.split(',') {
             let cmp = Comparator::parse(part)?;
@@ -586,6 +619,7 @@ impl VersionReq {
                 .try_push(cmp)
                 .map_err(|_| SemVerError::TooManyComparators)?;
         }
+
         Ok(Self { comparators })
     }
 
@@ -610,6 +644,7 @@ impl VersionReq {
         {
             return false;
         }
+
         if ver.is_prerelease() {
             return self.comparators.as_slice().iter().any(|c| {
                 !c.pre.is_empty()
@@ -618,6 +653,7 @@ impl VersionReq {
                     && c.patch.unwrap_or(0) == ver.patch
             });
         }
+
         true
     }
 }

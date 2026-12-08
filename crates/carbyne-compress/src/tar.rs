@@ -62,6 +62,7 @@ pub enum PathPolicy {
     /// Reject absolute paths, `..` traversal, interior NULs, empty paths, and escaping links.
     #[default]
     StrictRelative,
+
     /// Allow raw NUL-free paths without lexical traversal enforcement.
     Permissive,
 }
@@ -109,6 +110,7 @@ impl fmt::Display for TarError {
             Self::OutputTooSmall => "destination ByteBuf lacked capacity for tar archive",
             Self::PathTooLong => "path exceeds tar field limit",
         };
+
         f.write_str(msg)
     }
 }
@@ -136,13 +138,16 @@ fn validate_path(raw: &[u8], policy: PathPolicy) -> Result<PathSlice<'_>, TarErr
     if policy == PathPolicy::Permissive {
         return Ok(ps);
     }
+
     if trimmed.is_empty() || ps.is_absolute() || !ps.is_lexically_beneath() {
         return Err(TarError::UnsafePath);
     }
+
     // Reject backslashes (Windows-style traversal) and ASCII control characters.
     if raw.iter().any(|&b| b == b'\\' || b < 0x20) {
         return Err(TarError::UnsafePath);
     }
+
     Ok(ps)
 }
 
@@ -156,12 +161,15 @@ fn validate_link_target<'a>(
     if policy == PathPolicy::Permissive {
         return Ok(target);
     }
+
     if target.is_empty() || target.is_absolute() {
         return Err(TarError::UnsafePath);
     }
+
     if target_raw.iter().any(|&b| b == b'\\' || b < 0x20) {
         return Err(TarError::UnsafePath);
     }
+
     // Compute lexical depth of entry's parent directory and verify target never climbs above root.
     let mut depth: isize = 0;
     if let Some(parent) = entry_path.parent() {
@@ -173,6 +181,7 @@ fn validate_link_target<'a>(
             }
         }
     }
+
     for comp in target.components() {
         match comp {
             Component::ParentDir => {
@@ -186,6 +195,7 @@ fn validate_link_target<'a>(
             Component::RootDir => return Err(TarError::UnsafePath),
         }
     }
+
     Ok(target)
 }
 
@@ -196,10 +206,12 @@ fn trim_nul_and_space(field: &[u8]) -> &[u8] {
     while start < s.len() && matches!(s.get(start), Some(b' ' | b'\t')) {
         start += 1;
     }
+
     let mut stop = s.len();
     while stop > start && matches!(s.get(stop - 1), Some(b' ' | b'\t')) {
         stop -= 1;
     }
+
     s.get(start..stop).unwrap_or(&[])
 }
 
@@ -216,10 +228,12 @@ fn parse_tar_number(field: &[u8]) -> Result<u64, TarError> {
         if (first & 0x40) != 0 {
             return Err(TarError::InvalidNumber);
         }
+
         let mut val = u64::from(first & 0x3f);
         for &b in field.get(1..).unwrap_or(&[]) {
             val = val.checked_shl(8).ok_or(TarError::InvalidNumber)? | u64::from(b);
         }
+
         return Ok(val);
     }
 
@@ -227,16 +241,19 @@ fn parse_tar_number(field: &[u8]) -> Result<u64, TarError> {
     if s.is_empty() {
         return Ok(0);
     }
+
     let mut val = 0u64;
     for &b in s {
         if !(b'0'..=b'7').contains(&b) {
             return Err(TarError::InvalidNumber);
         }
+
         val = val
             .checked_mul(8)
             .and_then(|v| v.checked_add(u64::from(b - b'0')))
             .ok_or(TarError::InvalidNumber)?;
     }
+
     Ok(val)
 }
 
@@ -244,6 +261,7 @@ fn verify_header_checksum(hdr: &[u8; BLOCK_SIZE]) -> Result<(), TarError> {
     let expected = parse_tar_number(hdr.get(148..156).unwrap_or(&[]))?;
     let mut unsigned_sum = 0u64;
     let mut signed_sum = 0i64;
+
     for (i, &b) in hdr.iter().enumerate() {
         let byte = if (148..156).contains(&i) { b' ' } else { b };
         unsigned_sum += u64::from(byte);
@@ -252,6 +270,7 @@ fn verify_header_checksum(hdr: &[u8; BLOCK_SIZE]) -> Result<(), TarError> {
             signed_sum += i64::from(byte as i8);
         }
     }
+
     if unsigned_sum == expected || (signed_sum >= 0 && signed_sum.cast_unsigned() == expected) {
         Ok(())
     } else {
@@ -263,13 +282,16 @@ fn parse_pax_u64(s: &[u8]) -> Option<u64> {
     if s.is_empty() {
         return None;
     }
+
     let mut val = 0u64;
     for &b in s {
         if !b.is_ascii_digit() {
             return None;
         }
+
         val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
+
     Some(val)
 }
 
@@ -296,12 +318,14 @@ fn parse_pax_records<'a>(data: &'a [u8], out: &mut PaxOverrides<'a>) -> Result<(
         if rec_len <= sp + 2 || pos + rec_len > data.len() {
             return Err(TarError::InvalidHeader);
         }
+
         let rec = data
             .get(pos..pos + rec_len)
             .ok_or(TarError::InvalidHeader)?;
         if rec.last() != Some(&b'\n') {
             return Err(TarError::InvalidHeader);
         }
+
         let kv = rec.get(sp + 1..rec_len - 1).unwrap_or(&[]);
         let eq = kv
             .iter()
@@ -309,6 +333,7 @@ fn parse_pax_records<'a>(data: &'a [u8], out: &mut PaxOverrides<'a>) -> Result<(
             .ok_or(TarError::InvalidHeader)?;
         let key = kv.get(..eq).unwrap_or(&[]);
         let val = kv.get(eq + 1..).unwrap_or(&[]);
+
         match key {
             b"path" => out.path = Some(val),
             b"linkpath" => out.linkpath = Some(val),
@@ -323,8 +348,10 @@ fn parse_pax_records<'a>(data: &'a [u8], out: &mut PaxOverrides<'a>) -> Result<(
             }
             _ => {}
         }
+
         pos += rec_len;
     }
+
     Ok(())
 }
 
@@ -384,6 +411,7 @@ impl<'a> TarReader<'a> {
             if self.pos == self.data.len() {
                 return Ok(None);
             }
+
             let hdr_slice = self
                 .data
                 .get(self.pos..self.pos + BLOCK_SIZE)
@@ -398,6 +426,7 @@ impl<'a> TarReader<'a> {
                 {
                     self.pos += BLOCK_SIZE;
                 }
+
                 return Ok(None);
             }
 
@@ -412,6 +441,7 @@ impl<'a> TarReader<'a> {
                 if meta_len > 64 * 1024 {
                     return Err(TarError::LimitExceeded);
                 }
+
                 let payload = self
                     .data
                     .get(self.pos..self.pos + meta_len)
@@ -424,6 +454,7 @@ impl<'a> TarReader<'a> {
                 if self.pos > self.data.len() {
                     return Err(TarError::Truncated);
                 }
+
                 match typeflag {
                     b'x' => next_pax = Some(payload),
                     b'g' => self.global_pax = Some(payload),
@@ -431,6 +462,7 @@ impl<'a> TarReader<'a> {
                     b'K' => gnu_longlink = Some(trim_nul(payload)),
                     _ => {}
                 }
+
                 continue;
             }
 
@@ -443,6 +475,7 @@ impl<'a> TarReader<'a> {
             if let Some(gp) = self.global_pax {
                 parse_pax_records(gp, &mut pax)?;
             }
+
             if let Some(np) = next_pax {
                 parse_pax_records(np, &mut pax)?;
             }
@@ -451,6 +484,7 @@ impl<'a> TarReader<'a> {
             if size > self.limits.max_entry_size {
                 return Err(TarError::LimitExceeded);
             }
+
             let size_usize = usize::try_from(size).map_err(|_| TarError::LimitExceeded)?;
             let data = self
                 .data
@@ -487,6 +521,7 @@ impl<'a> TarReader<'a> {
                 } else {
                     b""
                 };
+
                 if prefix.is_empty() {
                     name
                 } else {
@@ -494,15 +529,19 @@ impl<'a> TarReader<'a> {
                     if total > path_buf.len() {
                         return Err(TarError::PathTooLong);
                     }
+
                     if let Some(d) = path_buf.get_mut(..prefix.len()) {
                         d.copy_from_slice(prefix);
                     }
+
                     if let Some(slash) = path_buf.get_mut(prefix.len()) {
                         *slash = b'/';
                     }
+
                     if let Some(d) = path_buf.get_mut(prefix.len() + 1..total) {
                         d.copy_from_slice(name);
                     }
+
                     path_buf.get(..total).unwrap_or(&[])
                 }
             };
@@ -547,21 +586,26 @@ fn write_octal(dst: &mut [u8], mut val: u64) -> Result<(), TarError> {
     if dst.len() < 2 {
         return Err(TarError::InvalidHeader);
     }
+
     let last = dst.len() - 1;
     if let Some(slot) = dst.get_mut(last) {
         *slot = 0;
     }
+
     for i in (0..last).rev() {
         #[allow(clippy::cast_possible_truncation)]
         let digit = b'0' + (val & 7) as u8;
         if let Some(slot) = dst.get_mut(i) {
             *slot = digit;
         }
+
         val >>= 3;
     }
+
     if val != 0 {
         return Err(TarError::InvalidNumber);
     }
+
     Ok(())
 }
 
@@ -569,10 +613,12 @@ fn finalize_header(hdr: &mut [u8; BLOCK_SIZE]) -> Result<(), TarError> {
     if let Some(chk) = hdr.get_mut(148..156) {
         chk.fill(b' ');
     }
+
     let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
     if let Some(chk) = hdr.get_mut(148..155) {
         write_octal(chk, sum)?;
     }
+
     hdr[155] = b' ';
     Ok(())
 }
@@ -582,14 +628,17 @@ fn format_pax_record(key: &[u8], val: &[u8], out: &mut ByteBuf<'_>) -> Result<()
     let base = 1 + key.len() + 1 + val.len() + 1;
     let mut digits = 1usize;
     let mut pow = 10usize;
+
     while base + digits >= pow {
         digits += 1;
         pow *= 10;
     }
+
     let total = base + digits;
     let mut num_buf = [0u8; 20];
     let mut n = total;
     let mut pos = num_buf.len();
+
     while n > 0 {
         pos -= 1;
         if let Some(slot) = num_buf.get_mut(pos) {
@@ -598,8 +647,10 @@ fn format_pax_record(key: &[u8], val: &[u8], out: &mut ByteBuf<'_>) -> Result<()
                 *slot = b'0' + (n % 10) as u8;
             }
         }
+
         n /= 10;
     }
+
     let _ = out
         .put_slice(num_buf.get(pos..).unwrap_or(b"0"))
         .map_err(|_| TarError::OutputTooSmall)?;
@@ -669,30 +720,37 @@ impl<'a, 'b> TarWriter<'a, 'b> {
             if raw_path.len() > 100 {
                 format_pax_record(b"path", raw_path, &mut pax_buf)?;
             }
+
             if raw_link.len() > 100 {
                 format_pax_record(b"linkpath", raw_link, &mut pax_buf)?;
             }
+
             let pax_bytes = pax_buf.as_bytes();
             let mut phdr = [0u8; BLOCK_SIZE];
             let pax_name = b"PaxHeader/entry";
             if let Some(d) = phdr.get_mut(..pax_name.len()) {
                 d.copy_from_slice(pax_name);
             }
+
             write_octal(phdr.get_mut(100..108).unwrap_or(&mut []), 0o644)?;
             write_octal(phdr.get_mut(108..116).unwrap_or(&mut []), 0)?;
             write_octal(phdr.get_mut(116..124).unwrap_or(&mut []), 0)?;
+
             write_octal(
                 phdr.get_mut(124..136).unwrap_or(&mut []),
                 pax_bytes.len() as u64,
             )?;
+
             write_octal(phdr.get_mut(136..148).unwrap_or(&mut []), mtime)?;
             phdr[156] = b'x';
             if let Some(m) = phdr.get_mut(257..263) {
                 m.copy_from_slice(b"ustar\0");
             }
+
             if let Some(v) = phdr.get_mut(263..265) {
                 v.copy_from_slice(b"00");
             }
+
             finalize_header(&mut phdr)?;
             let _ = self
                 .out
@@ -706,10 +764,12 @@ impl<'a, 'b> TarWriter<'a, 'b> {
         if let (Some(d), Some(s)) = (hdr.get_mut(..name_copy), raw_path.get(..name_copy)) {
             d.copy_from_slice(s);
         }
+
         write_octal(
             hdr.get_mut(100..108).unwrap_or(&mut []),
             u64::from(mode.bits()),
         )?;
+
         write_octal(hdr.get_mut(108..116).unwrap_or(&mut []), uid)?;
         write_octal(hdr.get_mut(116..124).unwrap_or(&mut []), gid)?;
         write_octal(hdr.get_mut(124..136).unwrap_or(&mut []), data.len() as u64)?;
@@ -719,12 +779,15 @@ impl<'a, 'b> TarWriter<'a, 'b> {
         if let (Some(d), Some(s)) = (hdr.get_mut(157..157 + link_copy), raw_link.get(..link_copy)) {
             d.copy_from_slice(s);
         }
+
         if let Some(m) = hdr.get_mut(257..263) {
             m.copy_from_slice(b"ustar\0");
         }
+
         if let Some(v) = hdr.get_mut(263..265) {
             v.copy_from_slice(b"00");
         }
+
         finalize_header(&mut hdr)?;
 
         let _ = self
@@ -734,6 +797,7 @@ impl<'a, 'b> TarWriter<'a, 'b> {
         if !data.is_empty() {
             self.write_padded_data(data)?;
         }
+
         Ok(())
     }
 
@@ -751,6 +815,7 @@ impl<'a, 'b> TarWriter<'a, 'b> {
                 .put_slice(zeros.get(..pad).unwrap_or(&[]))
                 .map_err(|_| TarError::OutputTooSmall)?;
         }
+
         Ok(())
     }
 

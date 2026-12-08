@@ -28,6 +28,7 @@ use carbyne_sys::ProcessArgs;
 carbyne_sys::entry!(main);
 
 struct TinyRng(u64);
+
 impl TinyRng {
     const fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -44,9 +45,11 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
     let Ok(mut scratch) = arena.carve_scratch(sc_bytes, Align::CACHE_LINE) else {
         return 1;
     };
+
     let Ok(comp_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 2;
     };
+
     let Ok(out_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 3;
     };
@@ -55,22 +58,26 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
     let rle_full = [b'A'; 4096];
     let mut rng = TinyRng(0x42);
     let mut rand_full = [0u8; 4096];
+
     for b in rand_full
         .iter_mut()
         .take(if cfg!(miri) { 128 } else { 4096 })
     {
         *b = rng.next_u64() as u8;
     }
+
     let rle: &[u8] = if cfg!(miri) {
         &rle_full[..128]
     } else {
         &rle_full
     };
+
     let rand_data: &[u8] = if cfg!(miri) {
         &rand_full[..128]
     } else {
         &rand_full
     };
+
     let samples: &[&[u8]] = if cfg!(miri) {
         &[
             b"",
@@ -96,10 +103,12 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
         if compress_block_in(sample, &mut comp, &mut sc).is_err() {
             return 10 + i as i32;
         }
+
         let mut dec = ByteBuf::from_uninit_slice(out_mem);
         let Ok(n) = decompress_block(comp.as_bytes(), &mut dec, sample.len() + 64) else {
             return 20 + i as i32;
         };
+
         if n != sample.len() || dec.as_bytes() != sample {
             return 30 + i as i32;
         }
@@ -112,16 +121,19 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
         content_checksum: true,
         content_size: true,
     };
+
     for (i, &sample) in samples.iter().enumerate() {
         let mut sc = scratch.scope();
         let mut comp = ByteBuf::from_uninit_slice(comp_mem);
         if compress_frame_in(sample, &mut comp, opts, &mut sc).is_err() {
             return 40 + i as i32;
         }
+
         let mut dec = ByteBuf::from_uninit_slice(out_mem);
         let Ok(n) = decompress_frame(comp.as_bytes(), &mut dec, sample.len() + 64) else {
             return 50 + i as i32;
         };
+
         if n != sample.len() || dec.as_bytes() != sample {
             return 60 + i as i32;
         }
@@ -134,18 +146,21 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
         if compress_frame_in(rle, &mut comp, opts, &mut sc).is_err() {
             return 70;
         }
+
         let mut dec = ByteBuf::from_uninit_slice(out_mem);
         if decompress_frame(comp.as_bytes(), &mut dec, 100)
             != Err(CompressError::OutputLimitExceeded)
         {
             return 71;
         }
+
         // Corrupt last byte (content checksum)
         let mut tampered = [0u8; 256];
         let clen = comp.len();
         tampered[..clen].copy_from_slice(comp.as_bytes());
         tampered[clen - 1] ^= 0xff;
         dec.clear();
+
         if decompress_frame(&tampered[..clen], &mut dec, 8192)
             != Err(CompressError::ChecksumMismatch)
         {
@@ -170,9 +185,11 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
     let Ok(mut scratch) = arena.carve_scratch(sc_bytes, Align::CACHE_LINE) else {
         return 1;
     };
+
     let Ok(comp_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 2;
     };
+
     let Ok(out_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 3;
     };
@@ -183,15 +200,18 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
         let Ok(n) = zlib_decompress(vectors::PY_ZLIB, &mut dec, 8192) else {
             return 10;
         };
+
         if n != vectors::PY_PAYLOAD.len() || dec.as_bytes() != vectors::PY_PAYLOAD {
             return 11;
         }
     }
+
     {
         let mut dec = ByteBuf::from_uninit_slice(out_mem);
         let Ok(n) = gzip_decompress(vectors::PY_GZIP, &mut dec, 8192) else {
             return 12;
         };
+
         if n != vectors::PY_PAYLOAD.len() || dec.as_bytes() != vectors::PY_PAYLOAD {
             return 13;
         }
@@ -204,16 +224,19 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
     } else {
         &rle_full
     };
+
     let samples: &[&[u8]] = if cfg!(miri) {
         &[b"", b"x", b"abcabcabcabc hello deflate hello deflate!", rle]
     } else {
         &[b"", b"x", vectors::PY_PAYLOAD, vectors::PY_LARGE_TEXT, rle]
     };
+
     let levels: &[Level] = if cfg!(miri) {
         &[Level::Store, Level::Default]
     } else {
         &[Level::Store, Level::Fast, Level::Default, Level::Best]
     };
+
     for &lvl in levels {
         for (i, &sample) in samples.iter().enumerate() {
             let mut comp = ByteBuf::from_uninit_slice(comp_mem);
@@ -223,9 +246,11 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
             if deflate_compress_in(sample, &mut comp, lvl, &mut sc).is_err() {
                 return 20 + i as i32;
             }
+
             let Ok(n) = inflate(comp.as_bytes(), &mut dec, sample.len() + 64) else {
                 return 30 + i as i32;
             };
+
             if n != sample.len() || dec.as_bytes() != sample {
                 return 40 + i as i32;
             }
@@ -237,6 +262,7 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
                 if zlib_compress_in(sample, &mut comp, lvl, &mut sc2).is_err() {
                     return 50 + i as i32;
                 }
+
                 if zlib_decompress(comp.as_bytes(), &mut dec, sample.len() + 64) != Ok(sample.len())
                     || dec.as_bytes() != sample
                 {
@@ -249,6 +275,7 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
                 if gzip_compress_in(sample, &mut comp, lvl, &mut sc3).is_err() {
                     return 70 + i as i32;
                 }
+
                 if gzip_decompress(comp.as_bytes(), &mut dec, sample.len() + 64) != Ok(sample.len())
                     || dec.as_bytes() != sample
                 {
@@ -266,11 +293,13 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
         {
             return 90;
         }
+
         let mut tampered = [0u8; 512];
         let zlen = vectors::PY_ZLIB.len();
         tampered[..zlen].copy_from_slice(vectors::PY_ZLIB);
         tampered[zlen - 1] ^= 0x01;
         dec.clear();
+
         if zlib_decompress(&tampered[..zlen], &mut dec, 8192)
             != Err(CompressError::ChecksumMismatch)
         {
@@ -287,9 +316,11 @@ fn test_zstd(arena: &mut Arena<'_>) -> i32 {
     let Ok(mut scratch) = arena.carve_scratch(sc_bytes, Align::CACHE_LINE) else {
         return 1;
     };
+
     let Ok(comp_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 2;
     };
+
     let Ok(out_mem) = arena.alloc_uninit::<u8>(buf_bytes) else {
         return 3;
     };
@@ -307,12 +338,14 @@ fn test_zstd(arena: &mut Arena<'_>) -> i32 {
             (vectors::PY_ZSTD_4STREAM, vectors::PY_LARGE_TEXT),
         ]
     };
+
     for (idx, &(comp, expected)) in py_vecs.iter().enumerate() {
         let mut sc = scratch.scope();
         let mut dec = ByteBuf::from_uninit_slice(out_mem);
         let Ok(n) = zstd_decompress_in(comp, &mut dec, expected.len() + 64, &mut sc) else {
             return 10 + idx as i32;
         };
+
         if n != expected.len() || dec.as_bytes() != expected {
             return 20 + idx as i32;
         }
@@ -325,11 +358,13 @@ fn test_zstd(arena: &mut Arena<'_>) -> i32 {
     } else {
         &rle_full
     };
+
     let samples: &[&[u8]] = if cfg!(miri) {
         &[b"", b"hi", b"zstd roundtrip zstd roundtrip zstd!", rle]
     } else {
         &[b"", b"hi", vectors::PY_PAYLOAD, vectors::PY_LARGE_TEXT, rle]
     };
+
     for &lvl in &[Level::Store, Level::Default] {
         for (i, &sample) in samples.iter().enumerate() {
             let mut sc = scratch.scope();
@@ -337,12 +372,14 @@ fn test_zstd(arena: &mut Arena<'_>) -> i32 {
             if zstd_compress_in(sample, &mut comp, lvl, &mut sc).is_err() {
                 return 30 + i as i32;
             }
+
             let mut sc2 = scratch.scope();
             let mut dec = ByteBuf::from_uninit_slice(out_mem);
             let Ok(n) = zstd_decompress_in(comp.as_bytes(), &mut dec, sample.len() + 64, &mut sc2)
             else {
                 return 40 + i as i32;
             };
+
             if n != sample.len() || dec.as_bytes() != sample {
                 return 50 + i as i32;
             }
@@ -358,12 +395,14 @@ fn test_zstd(arena: &mut Arena<'_>) -> i32 {
         {
             return 60;
         }
+
         let mut tampered = [0u8; 512];
         let zlen = vectors::PY_ZSTD_L3.len();
         tampered[..zlen].copy_from_slice(vectors::PY_ZSTD_L3);
         tampered[zlen - 1] ^= 0x80;
         let mut sc2 = scratch.scope();
         dec.clear();
+
         if zstd_decompress_in(&tampered[..zlen], &mut dec, 8192, &mut sc2)
             != Err(CompressError::ChecksumMismatch)
         {
@@ -381,6 +420,7 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
     let Ok(Some(entry)) = reader.next_entry(&mut pbuf) else {
         return 10;
     };
+
     if entry.entry_type != EntryType::Regular
         || entry.data != b"hello from python pax tar!\n"
         || entry.mode != FileMode::STANDARD_FILE
@@ -388,6 +428,7 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
     {
         return 11;
     }
+
     if reader.next_entry(&mut pbuf) != Ok(None) {
         return 12;
     }
@@ -396,6 +437,7 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
     let Ok(tar_mem) = arena.alloc_uninit::<u8>(32 * 1024) else {
         return 1;
     };
+
     let mut tbuf = ByteBuf::from_uninit_slice(tar_mem);
     let long_path = "deep/nested/directory/with/a/very/long/path/segment_0123456789/segment_0123456789/segment_0123456789/payload.bin";
     {
@@ -419,6 +461,7 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
         {
             return 20;
         }
+
         // Traversal & absolute paths must be rejected on write!
         if w.append_file("../escape.txt", FileMode::STANDARD_FILE, 0, b"x")
             != Err(TarError::UnsafePath)
@@ -427,6 +470,7 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
         {
             return 21;
         }
+
         if w.finish().is_err() {
             return 22;
         }
@@ -436,21 +480,27 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
     let Ok(Some(e0)) = r.next_entry(&mut pbuf) else {
         return 30;
     };
+
     if e0.entry_type != EntryType::Directory || e0.path.as_bytes() != b"deep" {
         return 31;
     }
+
     let Ok(Some(e1)) = r.next_entry(&mut pbuf) else {
         return 32;
     };
+
     if e1.path.as_bytes() != b"hello.txt" || e1.data != b"carbyne tar ok" {
         return 33;
     }
+
     let Ok(Some(e2)) = r.next_entry(&mut pbuf) else {
         return 34;
     };
+
     if e2.path.as_bytes() != long_path.as_bytes() || e2.data != b"pax body" {
         return 35;
     }
+
     if r.next_entry(&mut pbuf) != Ok(None) {
         return 36;
     }
@@ -465,10 +515,12 @@ fn test_tar(arena: &mut Arena<'_>) -> i32 {
     bad_tar[156] = b'0';
     let sum: u32 = bad_tar[..512].iter().map(|&b| u32::from(b)).sum();
     let mut s = sum;
+
     for i in (148..154).rev() {
         bad_tar[i] = b'0' + (s & 7) as u8;
         s >>= 3;
     }
+
     bad_tar[154] = 0;
     bad_tar[155] = b' ';
     let mut bad_r = TarReader::new(&bad_tar);
@@ -483,9 +535,11 @@ fn emit_oracle(arena: &mut Arena<'_>) -> i32 {
     let Ok(mut scratch) = arena.carve_scratch(1024 * 1024, Align::CACHE_LINE) else {
         return 1;
     };
+
     let Ok(out_mem) = arena.alloc_uninit::<u8>(64 * 1024) else {
         return 2;
     };
+
     let write_framed = |bytes: &[u8]| {
         let len = (bytes.len() as u32).to_le_bytes();
         let _ = carbyne_sys::write_stdout_all(&len);
@@ -499,8 +553,10 @@ fn emit_oracle(arena: &mut Arena<'_>) -> i32 {
         if zlib_compress_in(vectors::PY_LARGE_TEXT, &mut b, Level::Default, &mut sc).is_err() {
             return 10;
         }
+
         write_framed(b.as_bytes());
     }
+
     // 2. Gzip
     {
         let mut sc = scratch.scope();
@@ -508,8 +564,10 @@ fn emit_oracle(arena: &mut Arena<'_>) -> i32 {
         if gzip_compress_in(vectors::PY_LARGE_TEXT, &mut b, Level::Best, &mut sc).is_err() {
             return 11;
         }
+
         write_framed(b.as_bytes());
     }
+
     // 3. Zstd (compressed block with LZ77 + predefined FSE + XXH64 checksum)
     {
         let mut sc = scratch.scope();
@@ -517,8 +575,10 @@ fn emit_oracle(arena: &mut Arena<'_>) -> i32 {
         if zstd_compress_in(vectors::PY_LARGE_TEXT, &mut b, Level::Default, &mut sc).is_err() {
             return 12;
         }
+
         write_framed(b.as_bytes());
     }
+
     // 4. Tar (PAX + USTAR)
     {
         let mut b = ByteBuf::from_uninit_slice(out_mem);
@@ -541,8 +601,10 @@ fn emit_oracle(arena: &mut Arena<'_>) -> i32 {
         {
             return 13;
         }
+
         write_framed(b.as_bytes());
     }
+
     0
 }
 
@@ -552,9 +614,11 @@ fn main(args: ProcessArgs) -> i32 {
     } else {
         4 * 1024 * 1024
     };
+
     let Ok(mut map) = MemoryMap::new(map_bytes, &args) else {
         return 1;
     };
+
     let mut arena = map.arena();
 
     if args.args().any(|a| a == b"--emit-oracle") {
@@ -576,18 +640,21 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = carbyne_sys::write_stderr_all(b"compress_suite: lz4 failed\n");
             return rc1;
         }
+
         let rc2 = test_deflate(&mut arena);
         if rc2 != 0 {
             let _ = carbyne_sys::write_stderr_all(b"compress_suite: deflate failed\n");
             return 100 + rc2;
         }
     }
+
     if miri_part == 0 || miri_part == 2 {
         let rc3 = test_zstd(&mut arena);
         if rc3 != 0 {
             let _ = carbyne_sys::write_stderr_all(b"compress_suite: zstd failed\n");
             return 200 + rc3;
         }
+
         let rc4 = test_tar(&mut arena);
         if rc4 != 0 {
             let _ = carbyne_sys::write_stderr_all(b"compress_suite: tar failed\n");

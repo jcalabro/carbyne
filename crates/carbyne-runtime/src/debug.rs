@@ -48,12 +48,16 @@ pub enum WaitKind {
 pub struct WaitReason {
     /// Primary target identifier (`deadline_ns`, `op_key_raw`, resource `id`, `target_task_raw`, or `dst_shard`).
     pub primary_id: u64,
+
     /// Secondary argument (`needed_permits`, `handle_id`, or `owner_task_raw`).
     pub secondary_arg: u64,
+
     /// [`WaitKind`] discriminant.
     pub kind: u8,
+
     /// Optional [`carbyne_io::OpCode`] byte when `kind == WaitKind::Io`.
     pub io_opcode: u8,
+
     pub reserved: [u8; 6],
 }
 
@@ -296,6 +300,7 @@ impl TaskHeader {
             self.wait_secondary = 0;
             self.wait_io_opcode = 0;
         }
+
         self.wait_kind = WaitKind::None as u8;
     }
 
@@ -308,6 +313,7 @@ impl TaskHeader {
             self.wait_secondary = 0;
             self.wait_io_opcode = 0;
         }
+
         self.wait_kind = WaitKind::None as u8;
     }
 
@@ -380,6 +386,7 @@ impl Log2Hist {
             let cur = cell.load(Ordering::Relaxed);
             cell.store(cur.wrapping_add(1), Ordering::Relaxed);
         }
+
         let total = self.count.load(Ordering::Relaxed);
         self.count.store(total.wrapping_add(1), Ordering::Relaxed);
     }
@@ -397,6 +404,7 @@ impl Log2Hist {
         if total == 0 || quantile_den == 0 {
             return 0;
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let target = ((u128::from(total) * u128::from(quantile_num.min(quantile_den)))
             .div_ceil(u128::from(quantile_den))) as u64;
@@ -413,6 +421,7 @@ impl Log2Hist {
                 };
             }
         }
+
         u64::MAX
     }
 }
@@ -441,6 +450,7 @@ pub struct ShardDebugHeader {
 // valid for the lifetime of the shard registration.
 #[allow(unsafe_code)]
 unsafe impl Send for ShardDebugHeader {}
+
 // SAFETY: External readers inspect atomic heartbeats and contiguous `#[repr(C)]` tables.
 #[allow(unsafe_code)]
 unsafe impl Sync for ShardDebugHeader {}
@@ -532,6 +542,7 @@ impl DebugRoot {
                 return Some(idx);
             }
         }
+
         None
     }
 

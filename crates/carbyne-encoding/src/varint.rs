@@ -62,17 +62,21 @@ pub fn encode_uleb128(mut v: u64, out: &mut ByteBuf<'_>) -> Result<usize, CapErr
         if v != 0 {
             byte |= 0x80;
         }
+
         if let Some(slot) = tmp.get_mut(len) {
             *slot = byte;
         }
+
         len += 1;
         if v == 0 {
             break;
         }
     }
+
     if let Some(slice) = tmp.get(..len) {
         let _ = out.put_slice(slice)?;
     }
+
     Ok(len)
 }
 
@@ -84,16 +88,20 @@ pub fn decode_uleb128(src: &[u8]) -> Result<(u64, usize), VarintError> {
         if idx == 9 && byte > 1 {
             return Err(VarintError::Overflow);
         }
+
         if (byte & 0x80) == 0 {
             if idx > 0 && byte == 0 {
                 return Err(VarintError::NonCanonical);
             }
+
             result |= u64::from(byte) << shift;
             return Ok((result, idx + 1));
         }
+
         result |= u64::from(byte & 0x7F) << shift;
         shift += 7;
     }
+
     Err(VarintError::Truncated)
 }
 
@@ -105,16 +113,20 @@ pub fn decode_uleb128_u32(src: &[u8]) -> Result<(u32, usize), VarintError> {
         if idx == 4 && byte > 0x0F {
             return Err(VarintError::Overflow);
         }
+
         if (byte & 0x80) == 0 {
             if idx > 0 && byte == 0 {
                 return Err(VarintError::NonCanonical);
             }
+
             result |= u32::from(byte) << shift;
             return Ok((result, idx + 1));
         }
+
         result |= u32::from(byte & 0x7F) << shift;
         shift += 7;
     }
+
     Err(VarintError::Truncated)
 }
 
@@ -131,17 +143,21 @@ pub fn encode_sleb128(mut v: i64, out: &mut ByteBuf<'_>) -> Result<usize, CapErr
         if !done {
             byte |= 0x80;
         }
+
         if let Some(slot) = tmp.get_mut(len) {
             *slot = byte;
         }
+
         len += 1;
         if done {
             break;
         }
     }
+
     if let Some(slice) = tmp.get(..len) {
         let _ = out.put_slice(slice)?;
     }
+
     Ok(len)
 }
 
@@ -150,26 +166,32 @@ pub fn decode_sleb128(src: &[u8]) -> Result<(i64, usize), VarintError> {
     let mut result = 0u64;
     let mut shift = 0u32;
     let mut prev_bit6 = false;
+
     for (idx, &byte) in src.iter().enumerate() {
         if idx == 9 && byte != 0x00 && byte != 0x7F {
             return Err(VarintError::Overflow);
         }
+
         if (byte & 0x80) == 0 {
             if idx > 0 && ((byte == 0x00 && !prev_bit6) || (byte == 0x7F && prev_bit6)) {
                 return Err(VarintError::NonCanonical);
             }
+
             result |= u64::from(byte) << shift;
             shift += 7;
             let mut signed = result.cast_signed();
             if shift < 64 && (byte & 0x40) != 0 {
                 signed |= !0i64 << shift;
             }
+
             return Ok((signed, idx + 1));
         }
+
         result |= u64::from(byte & 0x7F) << shift;
         prev_bit6 = (byte & 0x40) != 0;
         shift += 7;
     }
+
     Err(VarintError::Truncated)
 }
 
@@ -178,26 +200,32 @@ pub fn decode_sleb128_i32(src: &[u8]) -> Result<(i32, usize), VarintError> {
     let mut result = 0u32;
     let mut shift = 0u32;
     let mut prev_bit6 = false;
+
     for (idx, &byte) in src.iter().enumerate() {
         if idx == 4 && !(byte <= 0x07 || (0x78..=0x7F).contains(&byte)) {
             return Err(VarintError::Overflow);
         }
+
         if (byte & 0x80) == 0 {
             if idx > 0 && ((byte == 0x00 && !prev_bit6) || (byte == 0x7F && prev_bit6)) {
                 return Err(VarintError::NonCanonical);
             }
+
             result |= u32::from(byte) << shift;
             shift += 7;
             let mut signed = result.cast_signed();
             if shift < 32 && (byte & 0x40) != 0 {
                 signed |= !0i32 << shift;
             }
+
             return Ok((signed, idx + 1));
         }
+
         result |= u32::from(byte & 0x7F) << shift;
         prev_bit6 = (byte & 0x40) != 0;
         shift += 7;
     }
+
     Err(VarintError::Truncated)
 }
 
@@ -221,6 +249,7 @@ pub fn encode_prefix_varint(v: u64, out: &mut ByteBuf<'_>) -> Result<usize, CapE
         out.put_u8(b0)?;
         return Ok(1);
     }
+
     if v < (1u64 << 56) {
         let total = prefix_varint_min_len(v);
         let extra = total - 1;
@@ -228,8 +257,10 @@ pub fn encode_prefix_varint(v: u64, out: &mut ByteBuf<'_>) -> Result<usize, CapE
         if let Some(slice) = encoded.get(..total) {
             let _ = out.put_slice(slice)?;
         }
+
         return Ok(total);
     }
+
     let mut buf = [0u8; 9];
     buf[1..9].copy_from_slice(&v.to_le_bytes());
     let _ = out.put_slice(&buf)?;
@@ -244,20 +275,25 @@ pub fn decode_prefix_varint(src: &[u8]) -> Result<(u64, usize), VarintError> {
     if src.len() < total {
         return Err(VarintError::Truncated);
     }
+
     let mut raw = [0u8; 8];
     let val = if extra == 8 {
         if let Some(s) = src.get(1..9) {
             raw.copy_from_slice(s);
         }
+
         u64::from_le_bytes(raw)
     } else {
         if let (Some(dst), Some(s)) = (raw.get_mut(..total), src.get(..total)) {
             dst.copy_from_slice(s);
         }
+
         u64::from_le_bytes(raw) >> total
     };
+
     if total != prefix_varint_min_len(val) {
         return Err(VarintError::NonCanonical);
     }
+
     Ok((val, total))
 }

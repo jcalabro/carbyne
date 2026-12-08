@@ -141,10 +141,12 @@ impl<const N: usize> InlineStr<N> {
         if src.len() > self.remaining() {
             return Err(CapError);
         }
+
         let end = self.len.wrapping_add(src.len());
         if let Some(dst) = self.buf.get_mut(self.len..end) {
             dst.copy_from_slice(src);
         }
+
         self.len = end;
         invariant!(self.len <= N);
         Ok(())
@@ -157,6 +159,7 @@ impl<const N: usize> InlineStr<N> {
         if !src.is_ascii() {
             return Err(CapError);
         }
+
         self.try_push_ascii_bytes(src)
     }
 
@@ -168,10 +171,12 @@ impl<const N: usize> InlineStr<N> {
         if src.len() > self.remaining() {
             return Err(CapError);
         }
+
         let end = self.len.wrapping_add(src.len());
         if let Some(dst) = self.buf.get_mut(self.len..end) {
             dst.copy_from_slice(src);
         }
+
         self.len = end;
         invariant!(self.len <= N);
         Ok(())
@@ -185,6 +190,7 @@ impl<const N: usize> InlineStr<N> {
         while take > 0 && !s.is_char_boundary(take) {
             take = take.wrapping_sub(1);
         }
+
         if let Some(prefix) = s.as_bytes().get(..take) {
             let end = self.len.wrapping_add(take);
             if let Some(dst) = self.buf.get_mut(self.len..end) {
@@ -194,6 +200,7 @@ impl<const N: usize> InlineStr<N> {
                 return take;
             }
         }
+
         0
     }
 
@@ -224,11 +231,13 @@ impl<const N: usize> InlineStr<N> {
             let rem = ((v % 100) as usize).wrapping_mul(2);
             v /= 100;
             i = i.wrapping_sub(2);
+
             if let (Some(pair), Some(dst)) = (DEC_PAIR_LUT.get(rem..rem + 2), tmp.get_mut(i..i + 2))
             {
                 dst.copy_from_slice(pair);
             }
         }
+
         if v < 10 {
             i = i.wrapping_sub(1);
             if let Some(slot) = tmp.get_mut(i) {
@@ -246,6 +255,7 @@ impl<const N: usize> InlineStr<N> {
                 dst.copy_from_slice(pair);
             }
         }
+
         tmp.get(i..)
             .map_or(Ok(()), |digits| self.try_push_ascii_bytes(digits))
     }
@@ -257,10 +267,12 @@ impl<const N: usize> InlineStr<N> {
         if v < 0 {
             self.try_push_str("-")?;
         }
+
         if let Err(err) = self.put_dec_u64(v.unsigned_abs()) {
             self.len = orig_len;
             return Err(err);
         }
+
         Ok(())
     }
 
@@ -275,11 +287,13 @@ impl<const N: usize> InlineStr<N> {
             if let (Some(&ch), Some(slot)) = (HEX_LOWER_LUT.get(nib), tmp.get_mut(i)) {
                 *slot = ch;
             }
+
             v >>= 4;
             if v == 0 {
                 break;
             }
         }
+
         tmp.get(i..)
             .map_or(Ok(()), |digits| self.try_push_ascii_bytes(digits))
     }
@@ -291,9 +305,11 @@ impl<const N: usize> InlineStr<N> {
         if new_len >= self.len {
             return true;
         }
+
         if !self.as_str().is_char_boundary(new_len) {
             return false;
         }
+
         self.len = new_len;
         true
     }

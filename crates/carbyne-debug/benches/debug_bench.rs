@@ -17,15 +17,18 @@ fn write_u64(n: u64, out: &mut ByteBuf<'_>) {
     let mut buf = [0u8; 24];
     let mut i = buf.len();
     let mut v = n;
+
     if v == 0 {
         let _ = out.put_u8(b'0');
         return;
     }
+
     while v > 0 && i > 0 {
         i -= 1;
         buf[i] = b'0' + (v % 10) as u8;
         v /= 10;
     }
+
     let _ = out.put_slice(&buf[i..]);
 }
 
@@ -49,14 +52,17 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::new(1024 * 1024, &args) else {
         return 1;
     };
+
     let mut root = map.arena();
     let Ok(out_raw) = root.alloc_uninit::<u8>(128 * 1024) else {
         return 2;
     };
+
     let mut out = ByteBuf::from_uninit_slice(out_raw);
     let Ok(mut diff_out) = root.carve_scratch(64 * 1024, Align::of::<u128>()) else {
         return 3;
     };
+
     let Ok(mut scratch) = root.carve_scratch(256 * 1024, Align::of::<u128>()) else {
         return 4;
     };
@@ -66,6 +72,7 @@ fn main(args: ProcessArgs) -> i32 {
     for (i, slot) in payload.iter_mut().enumerate() {
         *slot = ((i * 37 + 13) & 0xFF) as u8;
     }
+
     let t0 = monotonic_nanos().unwrap_or(0);
     for _ in 0..hd_iters {
         out.clear();
@@ -73,8 +80,10 @@ fn main(args: ProcessArgs) -> i32 {
         else {
             return 5;
         };
+
         let _ = black_box(n);
     }
+
     report(
         b"hexdump_16k",
         monotonic_nanos().unwrap_or(0).saturating_sub(t0),
@@ -104,8 +113,10 @@ fn main(args: ProcessArgs) -> i32 {
         ) else {
             return 6;
         };
+
         let _ = black_box(ops.len());
     }
+
     report(
         b"myers_512_5pct",
         monotonic_nanos().unwrap_or(0).saturating_sub(t1),
@@ -123,8 +134,10 @@ fn main(args: ProcessArgs) -> i32 {
         ) else {
             return 7;
         };
+
         let _ = black_box(ops.len());
     }
+
     report(
         b"patience_512_5pct",
         monotonic_nanos().unwrap_or(0).saturating_sub(t2),

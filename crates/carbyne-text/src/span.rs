@@ -28,6 +28,7 @@ impl SourceSpan {
                 offset as u32
             }
         };
+
         let l = if len > u32::MAX as usize {
             u32::MAX
         } else {
@@ -36,6 +37,7 @@ impl SourceSpan {
                 len as u32
             }
         };
+
         Self {
             offset: off,
             len: l,
@@ -86,10 +88,12 @@ pub fn resolve_line_col(source: &str, byte_offset: usize) -> LineCol {
     let mut line = 1u32;
     let mut line_start = 0usize;
     let mut pos = 0usize;
+
     while let Some(rem) = prefix.get(pos..) {
         let Some(nl) = memchr(rem, b'\n') else {
             break;
         };
+
         line = line.saturating_add(1);
         pos = pos + nl + 1;
         line_start = pos;
@@ -120,6 +124,7 @@ pub fn format_diagnostic(
     if res.is_err() {
         out.truncate(saved);
     }
+
     res
 }
 
@@ -151,12 +156,14 @@ fn format_diagnostic_inner(
         .get(start..)
         .and_then(|r| memchr(r, b'\n'))
         .map_or(source.len(), |rel| start + rel);
+
     let line_end =
         if line_end_raw > line_start && bytes.get(line_end_raw - 1).copied() == Some(b'\r') {
             line_end_raw - 1
         } else {
             line_end_raw
         };
+
     let line_text = source.get(line_start..line_end).unwrap_or("");
 
     // Line number width
@@ -172,11 +179,13 @@ fn format_diagnostic_inner(
     for _ in 0..num_width {
         let _ = out.put_slice(b" ")?;
     }
+
     let _ = out.put_slice(b" | ")?;
     let col_offset = lc.col.saturating_sub(1) as usize;
     for _ in 0..col_offset {
         let _ = out.put_slice(b" ")?;
     }
+
     let span_end = floor_char_boundary(source, span.end().min(line_end)).max(start);
     let highlight_chars = source
         .get(start..span_end)
@@ -184,6 +193,7 @@ fn format_diagnostic_inner(
     for _ in 0..highlight_chars {
         let _ = out.put_slice(b"^")?;
     }
+
     let _ = out.put_slice(b"\n")?;
     Ok(())
 }
@@ -194,5 +204,6 @@ const fn digit_count(mut n: u32) -> usize {
         n /= 10;
         d += 1;
     }
+
     d
 }

@@ -66,6 +66,7 @@ where
             }
         }
     }
+
     true
 }
 
@@ -78,15 +79,18 @@ where
         if left >= end {
             break;
         }
+
         let right = left + 1;
         let child = if right < end && is_less(slice, left, right, cmp) {
             right
         } else {
             left
         };
+
         if !is_less(slice, root, child, cmp) {
             break;
         }
+
         slice.swap(root, child);
         root = child;
     }
@@ -100,9 +104,11 @@ where
     if n <= 1 {
         return;
     }
+
     for start in (0..n / 2).rev() {
         sift_down_by(slice, start, n, cmp);
     }
+
     for end in (1..n).rev() {
         slice.swap(0, end);
         sift_down_by(slice, 0, end, cmp);
@@ -117,6 +123,7 @@ where
     if is_less(slice, b, a, cmp) {
         slice.swap(a, b);
     }
+
     if is_less(slice, c, b, cmp) {
         slice.swap(b, c);
         if is_less(slice, b, a, cmp) {
@@ -168,6 +175,7 @@ where
         sort2(slice, 0, mid);
         slice.swap(0, mid);
     }
+
     swaps == 0
 }
 
@@ -185,9 +193,11 @@ where
     while l < r && is_less(slice, l, 0, cmp) {
         l += 1;
     }
+
     while r > l && !is_less(slice, r - 1, 0, cmp) {
         r -= 1;
     }
+
     let already_partitioned = l >= r;
 
     while l < r {
@@ -197,6 +207,7 @@ where
         while l < r && is_less(slice, l, 0, cmp) {
             l += 1;
         }
+
         while r > l && !is_less(slice, r - 1, 0, cmp) {
             r -= 1;
         }
@@ -215,20 +226,25 @@ where
     let len = slice.len();
     let mut l = 1usize;
     let mut r = len;
+
     loop {
         while l < r && !is_less(slice, 0, l, cmp) {
             l += 1;
         }
+
         while r > l && is_less(slice, 0, r - 1, cmp) {
             r -= 1;
         }
+
         if l >= r {
             break;
         }
+
         r -= 1;
         slice.swap(l, r);
         l += 1;
     }
+
     l
 }
 
@@ -238,16 +254,19 @@ fn break_patterns<T>(slice: &mut [T]) {
     if len < 8 {
         return;
     }
+
     let mut seed = len as u64 ^ 0x9e37_79b9_7f4a_7c15;
     let mut next_idx = |bound: usize| -> usize {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
+
         #[allow(clippy::cast_possible_truncation)]
         {
             (seed as usize) % bound
         }
     };
+
     let mid = len / 2;
     let half = len / 4;
     if half > 0 {
@@ -276,12 +295,14 @@ fn pdqsort_recurse<'a, T, F>(
             insertion_sort_by(slice, cmp);
             return;
         }
+
         if !was_balanced {
             break_patterns(slice);
             if limit == 0 {
                 heapsort_by(slice, cmp);
                 return;
             }
+
             limit -= 1;
         }
 
@@ -339,6 +360,7 @@ where
     if n <= 1 {
         return;
     }
+
     let limit = n.bit_width();
     pdqsort_recurse(slice, None, limit, &mut cmp);
 }
@@ -376,6 +398,7 @@ where
     if n <= 1 {
         return Ok(());
     }
+
     if n <= INSERTION_THRESHOLD {
         insertion_sort_by(slice, &mut cmp);
         return Ok(());
@@ -384,6 +407,7 @@ where
     let Some(&first) = slice.first() else {
         return Ok(());
     };
+
     let scratch = arena.alloc_copied(n, first)?;
 
     // Phase 1: insertion sort runs of size `RUN`.
@@ -393,6 +417,7 @@ where
         if let Some(sub) = slice.get_mut(start..end) {
             insertion_sort_by(sub, &mut cmp);
         }
+
         start = end;
     }
 
@@ -405,6 +430,7 @@ where
         } else {
             merge_pass(scratch, slice, width, &mut cmp);
         }
+
         src_is_slice = !src_is_slice;
         width = width.saturating_mul(2);
     }
@@ -412,6 +438,7 @@ where
     if !src_is_slice {
         slice.copy_from_slice(scratch);
     }
+
     Ok(())
 }
 
@@ -425,35 +452,43 @@ where
         let mid = (left + width).min(n);
         let right = (mid + width).min(n);
         let (mut i, mut j, mut k) = (left, mid, left);
+
         while i < mid && j < right {
             let take_right = match (src.get(j), src.get(i)) {
                 (Some(b), Some(a)) => cmp(b, a) == Ordering::Less,
                 _ => false,
             };
+
             if take_right {
                 if let (Some(d), Some(&v)) = (dst.get_mut(k), src.get(j)) {
                     *d = v;
                 }
+
                 j += 1;
             } else {
                 if let (Some(d), Some(&v)) = (dst.get_mut(k), src.get(i)) {
                     *d = v;
                 }
+
                 i += 1;
             }
+
             k += 1;
         }
+
         if i < mid
             && let (Some(d), Some(s)) = (dst.get_mut(k..k + (mid - i)), src.get(i..mid))
         {
             d.copy_from_slice(s);
             k += mid - i;
         }
+
         if j < right
             && let (Some(d), Some(s)) = (dst.get_mut(k..k + (right - j)), src.get(j..right))
         {
             d.copy_from_slice(s);
         }
+
         left = right;
     }
 }
@@ -470,6 +505,7 @@ pub fn radix_sort_u32_in(slice: &mut [u32], arena: &mut Arena<'_>) -> Result<(),
         pdqsort(slice);
         return Ok(());
     }
+
     let tmp = arena.alloc_zeroed::<u32>(n)?;
     let mut counts = [[0usize; 256]; 4];
     for &v in slice.iter() {
@@ -486,12 +522,14 @@ pub fn radix_sort_u32_in(slice: &mut [u32], arena: &mut Arena<'_>) -> Result<(),
         if hist.contains(&n) {
             continue;
         }
+
         let mut sum = 0usize;
         for c in hist.iter_mut() {
             let cur = *c;
             *c = sum;
             sum += cur;
         }
+
         let shift = (pass * 8) as u32;
         if in_slice {
             for &v in slice.iter() {
@@ -500,6 +538,7 @@ pub fn radix_sort_u32_in(slice: &mut [u32], arena: &mut Arena<'_>) -> Result<(),
                 if let Some(slot) = tmp.get_mut(pos) {
                     *slot = v;
                 }
+
                 if let Some(h) = hist.get_mut(b) {
                     *h = pos + 1;
                 }
@@ -511,17 +550,20 @@ pub fn radix_sort_u32_in(slice: &mut [u32], arena: &mut Arena<'_>) -> Result<(),
                 if let Some(slot) = slice.get_mut(pos) {
                     *slot = v;
                 }
+
                 if let Some(h) = hist.get_mut(b) {
                     *h = pos + 1;
                 }
             }
         }
+
         in_slice = !in_slice;
     }
 
     if !in_slice {
         slice.copy_from_slice(tmp);
     }
+
     Ok(())
 }
 
@@ -533,6 +575,7 @@ pub fn radix_sort_u64_in(slice: &mut [u64], arena: &mut Arena<'_>) -> Result<(),
         pdqsort(slice);
         return Ok(());
     }
+
     let tmp = arena.alloc_zeroed::<u64>(n)?;
     let first = slice.first().copied().unwrap_or(0);
     let mut c0 = [0usize; 256];
@@ -543,33 +586,42 @@ pub fn radix_sort_u64_in(slice: &mut [u64], arena: &mut Arena<'_>) -> Result<(),
     let mut c5 = [0usize; 256];
     let mut c6 = [0usize; 256];
     let mut c7 = [0usize; 256];
+
     for &v in slice.iter() {
         let bytes = v.to_le_bytes();
         if let Some(h) = c0.get_mut(usize::from(bytes[0])) {
             *h += 1;
         }
+
         if let Some(h) = c1.get_mut(usize::from(bytes[1])) {
             *h += 1;
         }
+
         if let Some(h) = c2.get_mut(usize::from(bytes[2])) {
             *h += 1;
         }
+
         if let Some(h) = c3.get_mut(usize::from(bytes[3])) {
             *h += 1;
         }
+
         if let Some(h) = c4.get_mut(usize::from(bytes[4])) {
             *h += 1;
         }
+
         if let Some(h) = c5.get_mut(usize::from(bytes[5])) {
             *h += 1;
         }
+
         if let Some(h) = c6.get_mut(usize::from(bytes[6])) {
             *h += 1;
         }
+
         if let Some(h) = c7.get_mut(usize::from(bytes[7])) {
             *h += 1;
         }
     }
+
     let first_bytes = first.to_le_bytes();
     let mut counts: [&mut [usize; 256]; 8] = [
         &mut c0, &mut c1, &mut c2, &mut c3, &mut c4, &mut c5, &mut c6, &mut c7,
@@ -581,12 +633,14 @@ pub fn radix_sort_u64_in(slice: &mut [u64], arena: &mut Arena<'_>) -> Result<(),
         if hist.get(fb).copied() == Some(n) {
             continue;
         }
+
         let mut sum = 0usize;
         for c in hist.iter_mut() {
             let cur = *c;
             *c = sum;
             sum += cur;
         }
+
         let shift = (pass * 8) as u32;
         if in_slice {
             for &v in slice.iter() {
@@ -611,12 +665,14 @@ pub fn radix_sort_u64_in(slice: &mut [u64], arena: &mut Arena<'_>) -> Result<(),
                 }
             }
         }
+
         in_slice = !in_slice;
     }
 
     if !in_slice {
         slice.copy_from_slice(tmp);
     }
+
     Ok(())
 }
 
@@ -634,9 +690,11 @@ where
     if n <= 32 {
         return stable_sort_by_in(slice, arena, |a, b| key(a).cmp(&key(b)));
     }
+
     let Some(&first) = slice.first() else {
         return Ok(());
     };
+
     let tmp = arena.alloc_copied(n, first)?;
     let mut counts = [[0usize; 256]; 8];
     for item in slice.iter() {
@@ -654,12 +712,14 @@ where
         if hist.contains(&n) {
             continue;
         }
+
         let mut sum = 0usize;
         for c in hist.iter_mut() {
             let cur = *c;
             *c = sum;
             sum += cur;
         }
+
         let shift = (pass * 8) as u32;
         if in_slice {
             for item in slice.iter() {
@@ -668,6 +728,7 @@ where
                 if let Some(slot) = tmp.get_mut(pos) {
                     *slot = *item;
                 }
+
                 if let Some(h) = hist.get_mut(b) {
                     *h = pos + 1;
                 }
@@ -679,17 +740,20 @@ where
                 if let Some(slot) = slice.get_mut(pos) {
                     *slot = *item;
                 }
+
                 if let Some(h) = hist.get_mut(b) {
                     *h = pos + 1;
                 }
             }
         }
+
         in_slice = !in_slice;
     }
 
     if !in_slice {
         slice.copy_from_slice(tmp);
     }
+
     Ok(())
 }
 
@@ -712,6 +776,7 @@ where
     if nth >= slice.len() {
         return None;
     }
+
     let orig_nth = nth;
     let mut sub = &mut *slice;
     let mut limit = sub.len().bit_width().saturating_mul(2);
@@ -721,6 +786,7 @@ where
             heapsort_by(sub, &mut cmp);
             break;
         }
+
         limit -= 1;
 
         let mid = sub.len() / 2;
@@ -746,6 +812,7 @@ where
     if sub.len() <= INSERTION_THRESHOLD {
         insertion_sort_by(sub, &mut cmp);
     }
+
     slice.get_mut(orig_nth)
 }
 
@@ -758,10 +825,13 @@ where
 pub enum TopoError {
     /// Arena lacked space for temporary in-degree/queue buffers.
     Alloc(AllocError),
+
     /// `offsets` length did not match `node_count + 1` or contained invalid CSR offsets/targets.
     InvalidGraph,
+
     /// Caller output slice has fewer than `node_count` slots.
     OutputTooSmall,
+
     /// Directed graph contains at least one cycle.
     Cycle,
 }
@@ -811,10 +881,12 @@ pub fn topo_sort_in(
             Err(TopoError::InvalidGraph)
         };
     }
+
     let n = offsets.len() - 1;
     if out.len() != n {
         return Err(TopoError::InvalidGraph);
     }
+
     let last_off = offsets.last().copied().unwrap_or(0) as usize;
     if last_off > edges.len() {
         return Err(TopoError::InvalidGraph);
@@ -830,6 +902,7 @@ pub fn topo_sort_in(
         if off < prev || (off as usize) > edges.len() {
             return Err(TopoError::InvalidGraph);
         }
+
         prev = off;
     }
 
@@ -839,6 +912,7 @@ pub fn topo_sort_in(
         let Some(slot) = in_deg.get_mut(dst as usize) else {
             return Err(TopoError::InvalidGraph);
         };
+
         *slot = slot.checked_add(1).ok_or(TopoError::InvalidGraph)?;
     }
 
@@ -852,6 +926,7 @@ pub fn topo_sort_in(
                     *slot = u as u32;
                 }
             }
+
             q_tail += 1;
         }
     }
@@ -863,12 +938,14 @@ pub fn topo_sort_in(
         if let Some(slot) = out.get_mut(emitted) {
             *slot = u;
         }
+
         emitted += 1;
 
         let u_idx = u as usize;
         let start = offsets.get(u_idx).copied().unwrap_or(0) as usize;
         let end = offsets.get(u_idx + 1).copied().unwrap_or(0) as usize;
         let neighbors = edges.get(start..end).unwrap_or(&[]);
+
         for &v in neighbors {
             if let Some(deg) = in_deg.get_mut(v as usize) {
                 invariant!(*deg > 0);
@@ -877,6 +954,7 @@ pub fn topo_sort_in(
                     if let Some(slot) = queue.get_mut(q_tail) {
                         *slot = v;
                     }
+
                     q_tail += 1;
                 }
             }
@@ -886,6 +964,7 @@ pub fn topo_sort_in(
     if emitted != n {
         return Err(TopoError::Cycle);
     }
+
     invariant!(q_tail == n && q_head == n);
     Ok(())
 }

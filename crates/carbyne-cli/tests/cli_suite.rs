@@ -36,6 +36,7 @@ fn test_semver() {
         "1.1.0",
         "2.0.0",
     ];
+
     for w in chain.windows(2) {
         let a = Version::parse(w[0]).unwrap();
         let b = Version::parse(w[1]).unwrap();
@@ -51,6 +52,7 @@ fn test_semver() {
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
     let mut buf = ByteBuf::from_uninit_slice(&mut raw);
     let _ = v2.format_into(&mut buf).unwrap();
+
     invariant!(
         buf.as_bytes() == b"1.0.0-alpha+20130313144700",
         "format round-trip"
@@ -71,9 +73,11 @@ fn test_semver() {
         "1.2.3+build..1",
         "1.2.3.4",
     ];
+
     for s in bad {
         invariant!(Version::parse(s).is_err(), "invalid SemVer rejected");
     }
+
     invariant!(
         Version::parse("01.0.0") == Err(SemVerError::LeadingZero),
         "leading zero error"
@@ -85,18 +89,22 @@ fn test_semver() {
         caret_major.matches(&Version::parse("1.2.3").unwrap()),
         "^1.2.3 exact"
     );
+
     invariant!(
         caret_major.matches(&Version::parse("1.9.9").unwrap()),
         "^1.2.3 minor bump"
     );
+
     invariant!(
         !caret_major.matches(&Version::parse("2.0.0").unwrap()),
         "^1.2.3 blocks 2.0.0"
     );
+
     invariant!(
         !caret_major.matches(&Version::parse("1.2.2").unwrap()),
         "^1.2.3 blocks lower"
     );
+
     invariant!(
         !caret_major.matches(&Version::parse("1.3.0-alpha.1").unwrap()),
         "caret blocks prerelease unless opted in"
@@ -107,6 +115,7 @@ fn test_semver() {
         caret_zero_minor.matches(&Version::parse("0.2.9").unwrap()),
         "^0.2.3 patch"
     );
+
     invariant!(
         !caret_zero_minor.matches(&Version::parse("0.3.0").unwrap()),
         "^0.2.3 blocks 0.3.0"
@@ -117,6 +126,7 @@ fn test_semver() {
         caret_zero_patch.matches(&Version::parse("0.0.3").unwrap()),
         "^0.0.3 exact"
     );
+
     invariant!(
         !caret_zero_patch.matches(&Version::parse("0.0.4").unwrap()),
         "^0.0.3 blocks 0.0.4"
@@ -127,6 +137,7 @@ fn test_semver() {
         tilde.matches(&Version::parse("1.2.9").unwrap()),
         "~1.2.3 patch"
     );
+
     invariant!(
         !tilde.matches(&Version::parse("1.3.0").unwrap()),
         "~1.2.3 blocks 1.3.0"
@@ -137,10 +148,12 @@ fn test_semver() {
         range.matches(&Version::parse("1.2.0").unwrap()),
         "range lower"
     );
+
     invariant!(
         range.matches(&Version::parse("1.99.0").unwrap()),
         "range mid"
     );
+
     invariant!(
         !range.matches(&Version::parse("2.0.0").unwrap()),
         "range upper excl"
@@ -152,6 +165,7 @@ fn test_semver() {
         wild.matches(&Version::parse("1.2.42").unwrap()),
         "1.2.* high"
     );
+
     invariant!(
         !wild.matches(&Version::parse("1.3.0").unwrap()),
         "1.2.* mismatch"
@@ -162,6 +176,7 @@ fn test_semver() {
         pre_req.matches(&Version::parse("1.2.3-alpha.2").unwrap()),
         "prerelease allowed on matching m.m.p"
     );
+
     invariant!(
         !pre_req.matches(&Version::parse("1.2.4-alpha.1").unwrap()),
         "prerelease blocked on other m.m.p"
@@ -173,10 +188,12 @@ fn test_semver() {
         zero_wild.matches(&Version::parse("0.1.0").unwrap()),
         "0.* matches 0.1.0"
     );
+
     invariant!(
         !zero_wild.matches(&Version::parse("1.0.0").unwrap()),
         "0.* must not match 1.0.0"
     );
+
     let any_wild = VersionReq::parse("*").unwrap();
     invariant!(
         any_wild.matches(&Version::parse("0.1.0").unwrap())
@@ -199,10 +216,12 @@ fn test_ansi_and_render(args: &ProcessArgs) {
         let mut w = AnsiWriter::new(&mut buf, true);
         w.write_styled(style, "hello").unwrap();
     }
+
     invariant!(
         buf.as_bytes() == b"\x1b[1;4;38;2;10;200;255;48;5;235mhello\x1b[0m",
         "TrueColor + SGR sequence"
     );
+
     invariant!(
         visible_display_width(core::str::from_utf8(buf.as_bytes()).unwrap()) == 5,
         "ANSI escapes have 0 visible width"
@@ -242,14 +261,17 @@ fn test_ansi_and_render(args: &ProcessArgs) {
     .unwrap();
     let tbl = core::str::from_utf8(buf.as_bytes()).unwrap();
     invariant!(n == tbl.len() && n > 0, "table rendered");
+
     invariant!(
         tbl.contains("┌───────┬───────┐\n"),
         "unicode box top rule exact width"
     );
+
     invariant!(
         tbl.contains("│ 日本  │  1000 │\n"),
         "CJK width + right align exact"
     );
+
     invariant!(
         tbl.contains("│ \x1b[32malpha\x1b[0m │    42 │\n"),
         "ANSI cell aligned by visible width"
@@ -266,6 +288,7 @@ fn test_ansi_and_render(args: &ProcessArgs) {
     )
     .unwrap();
     let md = core::str::from_utf8(buf.as_bytes()).unwrap();
+
     invariant!(
         md.contains("| ----- | ----: |\n"),
         "markdown alignment separator"
@@ -278,6 +301,7 @@ fn test_ansi_and_render(args: &ProcessArgs) {
         core::str::from_utf8(buf.as_bytes()).unwrap() == "[█████     ]  50%",
         "unicode progress bar 50%"
     );
+
     buf.clear();
     let _ = format_progress_bar(100, 100, 8, false, &mut buf).unwrap();
     invariant!(
@@ -292,6 +316,7 @@ fn test_ansi_and_render(args: &ProcessArgs) {
         core::str::from_utf8(buf.as_bytes()).unwrap() == "▁▂▃▄▅▆▇█",
         "unicode sparkline 8 levels"
     );
+
     buf.clear();
     let _ = format_sparkline(&[0, 1, 2, 3, 4, 5, 6, 7], false, &mut buf).unwrap();
     invariant!(buf.as_bytes() == b"._-:=+*#", "ascii sparkline 8 levels");
@@ -320,6 +345,7 @@ fn test_layered_config(args: &ProcessArgs) {
             == Some(carbyne_net::IpAddr::V4(carbyne_net::Ipv4Addr::LOCALHOST)),
         "LayeredConfig::get_ip"
     );
+
     invariant!(
         cfg.get_socket_addr("server.addr")
             == Some(carbyne_net::SocketAddr::new(
@@ -328,6 +354,7 @@ fn test_layered_config(args: &ProcessArgs) {
             )),
         "LayeredConfig::get_socket_addr"
     );
+
     invariant!(
         cfg.get_path("server.data_dir")
             .is_some_and(|p| p.as_bytes() == b"var/lib/carbyne"),
@@ -360,6 +387,7 @@ workers: 16
         (b"APP_SERVER__PORT", b"9443"),
         (b"APP_WORKERS", b"32"),
     ];
+
     cfg.load_env_pairs(env_pairs, "APP_", &mut arena).unwrap();
 
     // Layer 4: CLI overrides workers
@@ -374,26 +402,31 @@ workers: 16
         e_host.value == "0.0.0.0" && e_host.source == ConfigSource::FileToml,
         "host from TOML"
     );
+
     let e_port = cfg.get_entry("server.port").unwrap();
     invariant!(
         e_port.value == "9443" && e_port.source == ConfigSource::Env,
         "port from Env"
     );
+
     let e_workers = cfg.get_entry("workers").unwrap();
     invariant!(
         e_workers.value == "64" && e_workers.source == ConfigSource::Cli,
         "workers from CLI"
     );
+
     let e_debug = cfg.get_entry("app.debug").unwrap();
     invariant!(
         cfg.get_bool("app.debug") == Some(true) && e_debug.source == ConfigSource::FileYaml,
         "debug from YAML"
     );
+
     invariant!(cfg.get_u64("server.port") == Some(9443), "typed u64");
     invariant!(
         cfg.get_duration("server.timeout") == Duration::from_secs(15),
         "typed duration"
     );
+
     invariant!(
         cfg.get_semver("app.version") == Some(Version::parse("2.3.4-rc.1").unwrap()),
         "typed semver"

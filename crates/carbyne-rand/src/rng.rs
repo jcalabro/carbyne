@@ -55,6 +55,7 @@ impl Rng {
                 ],
             };
         }
+
         Self { s: w }
     }
 
@@ -126,6 +127,7 @@ impl Rng {
             s3 = s3.rotate_left(45);
             *chunk = result.to_le_bytes();
         }
+
         self.s = [s0, s1, s2, s3];
 
         if !rem.is_empty() {
@@ -151,6 +153,7 @@ impl Rng {
             s3 = s3.rotate_left(45);
             *slot = result;
         }
+
         self.s = [s0, s1, s2, s3];
     }
 
@@ -224,10 +227,12 @@ impl Rng {
         if lo > hi {
             return None;
         }
+
         let span = hi - lo;
         if span == u64::MAX {
             return Some(self.next_u64());
         }
+
         match self.range_u64(span + 1) {
             Some(offset) => Some(lo + offset),
             None => None,
@@ -244,9 +249,11 @@ impl Rng {
         if denominator == 0 || numerator == 0 {
             return false;
         }
+
         if numerator >= denominator {
             return true;
         }
+
         match self.range_u32(denominator) {
             Some(v) => v < numerator,
             None => false,
@@ -302,6 +309,7 @@ impl Rng {
                 2 => JUMP[2],
                 _ => JUMP[3],
             };
+
             let mut b = 0u32;
             while b < 64 {
                 if (jump_word & (1u64 << b)) != 0 {
@@ -310,9 +318,11 @@ impl Rng {
                     s2 ^= self.s[2];
                     s3 ^= self.s[3];
                 }
+
                 let _ = self.next_u64();
                 b += 1;
             }
+
             i += 1;
         }
 
@@ -474,6 +484,7 @@ impl ChaCha8Rng {
             ) {
                 dst.copy_from_slice(src);
             }
+
             self.pos += take;
             dest = dest.get_mut(take..).unwrap_or(&mut []);
         }
@@ -527,6 +538,7 @@ impl ChaCha8Rng {
             if let Some(src) = self.buf.get(..take) {
                 dest.copy_from_slice(src);
             }
+
             self.pos = take;
         }
     }
@@ -541,6 +553,7 @@ impl ChaCha8Rng {
                 *slot = u64::from_le_bytes(*bytes);
             }
         }
+
         for slot in rem {
             *slot = self.next_u64();
         }

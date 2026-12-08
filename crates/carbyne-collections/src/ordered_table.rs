@@ -22,9 +22,11 @@ pub(crate) fn bucket_table_len(capacity: usize) -> Result<usize, AllocError> {
     if capacity == 0 {
         return Ok(0);
     }
+
     if capacity > MAX_ORDERED_CAP {
         return Err(AllocError::LayoutOverflow);
     }
+
     // Load factor <= 67% -> min_buckets = ceil(capacity * 3 / 2), rounded up to power of 2.
     let min_buckets = capacity
         .checked_mul(3)
@@ -53,23 +55,29 @@ where
     let mask = buckets.len().wrapping_sub(1);
     invariant!(buckets.len().is_power_of_two());
     let mut cur = (hole + 1) & mask;
+
     while let Some(&idx) = buckets.get(cur) {
         if idx == EMPTY_BUCKET {
             break;
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let origin = (hash_of(idx) as usize) & mask;
         // Distance from `origin` to `cur` vs distance from `origin` to `hole` (mod `buckets.len()`).
         let dist_cur = cur.wrapping_sub(origin) & mask;
         let dist_hole = hole.wrapping_sub(origin) & mask;
+
         if dist_hole < dist_cur {
             if let Some(h) = buckets.get_mut(hole) {
                 *h = idx;
             }
+
             hole = cur;
         }
+
         cur = (cur + 1) & mask;
     }
+
     if let Some(h) = buckets.get_mut(hole) {
         *h = EMPTY_BUCKET;
     }
@@ -111,6 +119,7 @@ impl<'a, K, V, S> OrderedTable<'a, K, V, S> {
         let entries = FixedVec::new_in(arena, capacity)?;
         let hashes = FixedVec::new_in(arena, capacity)?;
         let buckets = arena.alloc_copied(num_buckets, EMPTY_BUCKET)?;
+
         Ok(Self {
             entries,
             hashes,
@@ -228,16 +237,19 @@ where
         if self.buckets.is_empty() {
             return None;
         }
+
         let mask = self.buckets.len() - 1;
         #[allow(clippy::cast_possible_truncation)]
         let mut slot = (hash as usize) & mask;
         let entries = self.entries.as_slice();
         let hashes = self.hashes.as_slice();
+
         for _ in 0..self.buckets.len() {
             let idx = *self.buckets.get(slot)?;
             if idx == EMPTY_BUCKET {
                 return Some((slot, None));
             }
+
             let i = idx as usize;
             if hashes.get(i) == Some(&hash)
                 && let Some((k, _)) = entries.get(i)
@@ -245,8 +257,10 @@ where
             {
                 return Some((slot, Some(idx)));
             }
+
             slot = (slot + 1) & mask;
         }
+
         None
     }
 
@@ -274,6 +288,7 @@ where
         let (_, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let i = idx as usize;
         let (k, v) = self.entries.as_slice().get(i)?;
         Some((i, k, v))
@@ -302,6 +317,7 @@ where
         let (_, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         self.entries
             .as_mut_slice()
             .get_mut(idx as usize)
@@ -315,27 +331,34 @@ where
         if self.buckets.is_empty() {
             return Err(FullError((key, value)));
         }
+
         let hash = hash_value(&self.hasher, &key);
         let Some((slot, found)) = self.probe(hash, &key) else {
             return Err(FullError((key, value)));
         };
+
         if let Some(idx) = found {
             if let Some((_, v_slot)) = self.entries.as_mut_slice().get_mut(idx as usize) {
                 return Ok(Some(core::mem::replace(v_slot, value)));
             }
+
             return Err(FullError((key, value)));
         }
+
         if self.entries.is_full() {
             return Err(FullError((key, value)));
         }
+
         let new_idx = self.entries.len() as u32;
         if let Err(FullError((k, v))) = self.entries.try_push((key, value)) {
             return Err(FullError((k, v)));
         }
+
         let _ = self.hashes.try_push(hash);
         if let Some(b) = self.buckets.get_mut(slot) {
             *b = new_idx;
         }
+
         invariant!(self.entries.len() == self.hashes.len());
         Ok(None)
     }
@@ -361,6 +384,7 @@ where
         let (slot, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let hashes_slice = self.hashes.as_slice();
         backward_shift_delete(self.buckets, slot, |i| {
             hashes_slice.get(i as usize).copied().unwrap_or(0)
@@ -380,19 +404,23 @@ where
                 .unwrap_or(0);
             let mask = self.buckets.len() - 1;
             let mut cur = (moved_hash as usize) & mask;
+
             for _ in 0..self.buckets.len() {
                 if let Some(b) = self.buckets.get_mut(cur) {
                     if *b == last_idx {
                         *b = idx;
                         break;
                     }
+
                     if *b == EMPTY_BUCKET {
                         break;
                     }
                 }
+
                 cur = (cur + 1) & mask;
             }
         }
+
         invariant!(self.entries.len() == self.hashes.len());
         Some(removed)
     }
@@ -417,6 +445,7 @@ where
         let (slot, Some(idx)) = self.probe(hash, key)? else {
             return None;
         };
+
         let hashes_slice = self.hashes.as_slice();
         backward_shift_delete(self.buckets, slot, |i| {
             hashes_slice.get(i as usize).copied().unwrap_or(0)
@@ -428,9 +457,11 @@ where
         if let Some(tail) = self.entries.as_mut_slice().get_mut(i..=last) {
             tail.rotate_left(1);
         }
+
         if let Some(tail) = self.hashes.as_mut_slice().get_mut(i..=last) {
             tail.rotate_left(1);
         }
+
         let removed = self.entries.pop()?;
         let _ = self.hashes.pop();
 
@@ -440,6 +471,7 @@ where
                 *b -= 1;
             }
         }
+
         invariant!(self.entries.len() == self.hashes.len());
         Some(removed)
     }
@@ -450,27 +482,33 @@ where
         if self.entries.is_empty() {
             return None;
         }
+
         let last_idx = (self.entries.len() - 1) as u32;
         let last_hash = *self.hashes.as_slice().last()?;
         let mask = self.buckets.len() - 1;
         let mut cur = (last_hash as usize) & mask;
         let mut found_slot = None;
+
         for _ in 0..self.buckets.len() {
             let b = *self.buckets.get(cur)?;
             if b == last_idx {
                 found_slot = Some(cur);
                 break;
             }
+
             if b == EMPTY_BUCKET {
                 break;
             }
+
             cur = (cur + 1) & mask;
         }
+
         let slot = found_slot?;
         let hashes_slice = self.hashes.as_slice();
         backward_shift_delete(self.buckets, slot, |i| {
             hashes_slice.get(i as usize).copied().unwrap_or(0)
         });
+
         let _ = self.hashes.pop();
         let removed = self.entries.pop()?;
         invariant!(self.entries.len() == self.hashes.len());

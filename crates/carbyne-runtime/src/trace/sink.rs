@@ -17,6 +17,7 @@ use super::record::{
 pub enum OverflowPolicy {
     /// Reject the incoming event, preserving earlier records (root-cause preservation).
     DropNewest,
+
     /// Evict whole oldest records from the ring head until the new record fits (flight recorder).
     DropOldest,
 }
@@ -26,10 +27,13 @@ pub enum OverflowPolicy {
 pub enum EmitOutcome {
     /// Record was encoded and appended to the ring buffer.
     Written { bytes: usize, evicted: usize },
+
     /// Event was below the configured verbosity threshold (`level > max_level`).
     Filtered,
+
     /// Ring had insufficient space under [`OverflowPolicy::DropNewest`].
     Dropped,
+
     /// Single record exceeded the ring's total capacity or the 65535-byte frame limit.
     TooLarge,
 }
@@ -39,6 +43,7 @@ pub enum EmitOutcome {
 pub enum PopRecordError {
     /// Caller's destination slice was smaller than the next record's `frame_len`.
     BufferTooSmall { needed: usize },
+
     /// Ring head contained a corrupted or partially consumed frame.
     CorruptFrame,
 }
@@ -49,6 +54,7 @@ impl fmt::Display for PopRecordError {
             Self::BufferTooSmall { .. } => "destination buffer smaller than trace record frame",
             Self::CorruptFrame => "corrupted or partially consumed trace record frame",
         };
+
         f.pad(msg)
     }
 }
@@ -216,6 +222,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
         if to_consume == 0 {
             return 0;
         }
+
         if to_consume == avail {
             self.ring.clear();
             self.partial_frame_rem = 0;
@@ -230,6 +237,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
                 self.partial_frame_rem = partial.wrapping_sub(rem) as u16;
                 return to_consume;
             }
+
             let _ = self.ring.consume_front(partial);
             rem = rem.wrapping_sub(partial);
             self.partial_frame_rem = 0;
@@ -254,6 +262,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
                 break;
             }
         }
+
         to_consume
     }
 
@@ -296,6 +305,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
                         evicted = evicted.wrapping_add(1);
                         self.stats.evicted_events = self.stats.evicted_events.wrapping_add(1);
                     }
+
                     while frame_len > self.ring.remaining() {
                         if let Some(old_len) = self.peek_front_frame_len()
                             && old_len >= RECORD_HEADER_LEN
@@ -358,6 +368,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
             let _ = self.ring.enqueue_copied(&hdr);
             let _ = self.ring.enqueue_copied(target.as_bytes());
             let _ = self.ring.enqueue_copied(message.as_bytes());
+
             for &field in fields {
                 encode_field(field, &mut |chunk| {
                     let _ = self.ring.enqueue_copied(chunk);
@@ -432,22 +443,28 @@ impl<'a, C: Clock> Tracer<'a, C> {
         if self.ring.is_empty() {
             return Ok(None);
         }
+
         if self.partial_frame_rem != 0 {
             return Err(PopRecordError::CorruptFrame);
         }
+
         let Some(frame_len) = self.peek_front_frame_len() else {
             return Err(PopRecordError::CorruptFrame);
         };
+
         if frame_len < RECORD_HEADER_LEN || frame_len > self.ring.len() {
             return Err(PopRecordError::CorruptFrame);
         }
+
         let Some(target) = dst.get_mut(..frame_len) else {
             return Err(PopRecordError::BufferTooSmall { needed: frame_len });
         };
+
         let copied = self.ring.dequeue_copied(target);
         if copied != frame_len {
             return Err(PopRecordError::CorruptFrame);
         }
+
         Ok(Some(&*target))
     }
 
@@ -466,9 +483,11 @@ impl<'a, C: Clock> Tracer<'a, C> {
             if self.partial_frame_rem != 0 {
                 return Err(DecodeError::Truncated);
             }
+
             let Some(frame_len) = self.peek_front_frame_len() else {
                 return Err(DecodeError::Truncated);
             };
+
             if frame_len < RECORD_HEADER_LEN || frame_len > self.ring.len() {
                 return Err(DecodeError::FrameLengthMismatch);
             }
@@ -498,6 +517,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
                 Err(CapError) => break,
             }
         }
+
         Ok(count)
     }
 
@@ -511,14 +531,17 @@ impl<'a, C: Clock> Tracer<'a, C> {
         if format == LogFormat::Logfmt {
             return self.drain_formatted(out, scratch);
         }
+
         let mut count = 0usize;
         while !self.ring.is_empty() {
             if self.partial_frame_rem != 0 {
                 return Err(DecodeError::Truncated);
             }
+
             let Some(frame_len) = self.peek_front_frame_len() else {
                 return Err(DecodeError::Truncated);
             };
+
             if frame_len < RECORD_HEADER_LEN || frame_len > self.ring.len() {
                 return Err(DecodeError::FrameLengthMismatch);
             }
@@ -548,6 +571,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
                 Err(CapError) => break,
             }
         }
+
         Ok(count)
     }
 
@@ -580,6 +604,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
             [b0] => [*b0, *s2.first()?],
             [] => return None,
         };
+
         Some(usize::from(u16::from_le_bytes(pair)))
     }
 
@@ -589,6 +614,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
         if let (Some(d1), Some(src1)) = (dst.get_mut(..n1), s1.get(..n1)) {
             d1.copy_from_slice(src1);
         }
+
         let rem = dst.len().saturating_sub(n1);
         if rem > 0
             && let (Some(d2), Some(src2)) = (dst.get_mut(n1..n1 + rem), s2.get(..rem))

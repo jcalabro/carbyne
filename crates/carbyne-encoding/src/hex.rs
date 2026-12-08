@@ -49,6 +49,7 @@ fn encode_with_lut(src: &[u8], out: &mut ByteBuf<'_>, lut: &[u8; 16]) -> Result<
     if needed > out.remaining() {
         return Err(CapError);
     }
+
     let mut chunk = [0u8; 64];
     let (blocks, tail) = src.as_chunks::<32>();
     for block in blocks {
@@ -56,15 +57,19 @@ fn encode_with_lut(src: &[u8], out: &mut ByteBuf<'_>, lut: &[u8; 16]) -> Result<
             dst[0] = lut[(b >> 4) as usize];
             dst[1] = lut[(b & 0x0F) as usize];
         }
+
         let _ = out.put_slice(&chunk)?;
     }
+
     if !tail.is_empty() {
         for (dst, &b) in chunk.as_chunks_mut::<2>().0.iter_mut().zip(tail.iter()) {
             dst[0] = lut[(b >> 4) as usize];
             dst[1] = lut[(b & 0x0F) as usize];
         }
+
         let _ = out.put_slice(&chunk[..tail.len() * 2])?;
     }
+
     Ok(needed)
 }
 
@@ -83,10 +88,12 @@ pub fn decode(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, HexDecodeError
     if !src.len().is_multiple_of(2) {
         return Err(HexDecodeError::OddLength);
     }
+
     let out_len = src.len() / 2;
     if out_len > out.remaining() {
         return Err(HexDecodeError::Capacity);
     }
+
     let saved = out.len();
     let (pairs, _) = src.as_chunks::<2>();
     for (idx, &[h, l]) in pairs.iter().enumerate() {
@@ -94,16 +101,19 @@ pub fn decode(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, HexDecodeError
             out.truncate(saved);
             return Err(HexDecodeError::InvalidChar { offset: idx * 2 });
         };
+
         let Some(lo) = decode_nibble(l) else {
             out.truncate(saved);
             return Err(HexDecodeError::InvalidChar {
                 offset: idx * 2 + 1,
             });
         };
+
         if out.put_u8((hi << 4) | lo).is_err() {
             out.truncate(saved);
             return Err(HexDecodeError::Capacity);
         }
     }
+
     Ok(out_len)
 }

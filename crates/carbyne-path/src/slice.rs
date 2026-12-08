@@ -10,10 +10,13 @@ use carbyne_sys::mem::{find_byte, rfind_byte};
 pub enum PathError {
     /// Input contained an interior NUL (`0x00`) byte.
     InteriorNul,
+
     /// Backing buffer lacked room for the path bytes plus the mandatory trailing NUL.
     CapacityExceeded,
+
     /// Component was empty, `.`, `..`, or contained a `/` separator.
     InvalidComponent,
+
     /// Path was absolute or traversed above the capability directory root via `..`.
     EscapesRoot,
 }
@@ -26,6 +29,7 @@ impl fmt::Display for PathError {
             Self::InvalidComponent => "invalid single path component",
             Self::EscapesRoot => "path escapes capability root",
         };
+
         f.pad(msg)
     }
 }
@@ -110,6 +114,7 @@ impl<'a> PathSlice<'a> {
         if find_byte(bytes, 0).is_some() {
             return Err(PathError::InteriorNul);
         }
+
         Ok(Self { bytes })
     }
 
@@ -212,6 +217,7 @@ impl<'a> PathSlice<'a> {
         if dot == 0 {
             return None;
         }
+
         Some(Self::from_validated(bytes.split_at(dot.wrapping_add(1)).1))
     }
 
@@ -238,6 +244,7 @@ impl<'a> PathSlice<'a> {
                 return false;
             }
         }
+
         true
     }
 
@@ -251,6 +258,7 @@ impl<'a> PathSlice<'a> {
                 return false;
             }
         }
+
         true
     }
 
@@ -260,6 +268,7 @@ impl<'a> PathSlice<'a> {
         if self.is_absolute() {
             return false;
         }
+
         let mut depth = 0usize;
         for comp in self.components() {
             match comp {
@@ -269,6 +278,7 @@ impl<'a> PathSlice<'a> {
                     if depth == 0 {
                         return false;
                     }
+
                     depth -= 1;
                 }
                 Component::Normal(_) => {
@@ -276,6 +286,7 @@ impl<'a> PathSlice<'a> {
                 }
             }
         }
+
         true
     }
 }
@@ -391,10 +402,13 @@ impl<'a> From<&'a CStr> for FilePath<'a> {
 pub enum Component<'a> {
     /// Leading `/` root directory.
     RootDir,
+
     /// Current directory `.` (only yielded when leading).
     CurDir,
+
     /// Parent directory `..`.
     ParentDir,
+
     /// A normal path segment containing no `/` and no NUL bytes.
     Normal(PathSlice<'a>),
 }
@@ -453,9 +467,11 @@ impl<'a> Components<'a> {
         if comps.front == State::Body {
             comps.trim_left();
         }
+
         if comps.back == State::Body {
             comps.trim_right();
         }
+
         PathSlice::from_validated(comps.path)
     }
 
@@ -489,6 +505,7 @@ impl<'a> Components<'a> {
         let (extra, comp) = find_byte(self.path, b'/').map_or((0usize, self.path), |idx| {
             (1usize, self.path.split_at(idx).0)
         });
+
         (
             comp.len().wrapping_add(extra),
             Self::parse_single_component(comp),
@@ -501,6 +518,7 @@ impl<'a> Components<'a> {
         let (extra, comp) = rfind_byte(body, b'/').map_or((0usize, body), |idx| {
             (1usize, body.split_at(idx.wrapping_add(1)).1)
         });
+
         (
             comp.len().wrapping_add(extra),
             Self::parse_single_component(comp),
@@ -528,12 +546,14 @@ impl<'a> Components<'a> {
             if self.path.len() <= start {
                 return;
             }
+
             let (_, body) = self.path.split_at(start);
             let trim_n = match body {
                 [.., b'/'] | [b'.'] => 1usize,
                 [.., b'/', b'.'] => 2usize,
                 _ => return,
             };
+
             let new_len = self.path.len().wrapping_sub(trim_n);
             self.path = self.path.split_at(new_len).0;
         }
@@ -578,6 +598,7 @@ impl<'a> Iterator for Components<'a> {
                 State::Done => break,
             }
         }
+
         None
     }
 }
@@ -615,6 +636,7 @@ impl DoubleEndedIterator for Components<'_> {
                 State::Done => break,
             }
         }
+
         None
     }
 }

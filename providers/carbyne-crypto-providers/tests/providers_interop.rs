@@ -140,6 +140,7 @@ fn run_handshake<C: CryptoProvider, S: CryptoProvider>(
                 .feed_server(srv_hs, &tx, &scfg, now, &mut rng)
                 .expect("srv feed");
         }
+
         if !srv_hs.pending_tx().is_empty() {
             let tx = srv_hs.pending_tx().to_vec();
             srv_hs.advance_tx(tx.len());
@@ -147,6 +148,7 @@ fn run_handshake<C: CryptoProvider, S: CryptoProvider>(
                 .feed_client(cli_hs, &tx, &ccfg, now, &mut rng)
                 .expect("cli feed");
         }
+
         if cli.is_connected() && srv.is_connected() {
             break;
         }
@@ -163,6 +165,7 @@ fn run_handshake<C: CryptoProvider, S: CryptoProvider>(
     let msg = b"carbyne cross-provider TLS 1.3 payload";
     let (consumed, wlen) = cli.seal_app_data(msg, &mut wire).expect("cli seal");
     assert_eq!(consumed, msg.len());
+
     match srv
         .open_connected_record(&mut wire[..wlen])
         .expect("srv open")
@@ -174,6 +177,7 @@ fn run_handshake<C: CryptoProvider, S: CryptoProvider>(
     let reply = b"ack from server";
     let (consumed, wlen) = srv.seal_app_data(reply, &mut wire).expect("srv seal");
     assert_eq!(consumed, reply.len());
+
     match cli
         .open_connected_record(&mut wire[..wlen])
         .expect("cli open")
@@ -189,6 +193,7 @@ fn run_handshake<C: CryptoProvider, S: CryptoProvider>(
             .expect("open ku"),
         ConnectedRecord::Control
     );
+
     let ack_len = srv.seal_pending_control(&mut wire).expect("seal ack");
     assert_eq!(
         cli.open_connected_record(&mut wire[..ack_len])
@@ -223,6 +228,7 @@ fn exercise_provider_matrix<P: CryptoProvider>(name: &str) {
         NamedGroup::X25519MlKem768,
         CipherSuite::TlsAes256GcmSha384,
     );
+
     run_handshake::<NativeCrypto, P>(
         &pq_root,
         &pq_leaf,
@@ -232,6 +238,7 @@ fn exercise_provider_matrix<P: CryptoProvider>(name: &str) {
         NamedGroup::X25519MlKem768,
         CipherSuite::TlsAes256GcmSha384,
     );
+
     run_handshake::<P, P>(
         &pq_root,
         &pq_leaf,

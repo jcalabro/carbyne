@@ -23,6 +23,7 @@ use carbyne_time::Deadline;
 
 const AT_EMPTY_PATH: u32 = 0x1000;
 const VIRT_STATUS_SIGNALED_BIT: u32 = 1 << 29;
+
 type ChildStdioTriplet = (Option<Fd>, Option<Fd>, Option<Fd>);
 
 /// Encodes an [`ExitStatus`] into a non-negative 31-bit virtual `PollAdd` CQE result for `SimEngine`.
@@ -57,6 +58,7 @@ pub(crate) const fn decode_virtual_exit_status(packed: u32) -> ExitStatus {
         } else {
             raw28 as i32
         };
+
         ExitStatus::Exited(signed)
     }
 }
@@ -132,9 +134,11 @@ impl PipeReadCap {
                     let Some(chunk) = scratch_buf.as_slice().get(..n) else {
                         return (Err(Errno::EPROTO), scratch_buf);
                     };
+
                     if dst.put_slice(chunk).is_err() {
                         return (Err(Errno::ENOSPC), scratch_buf);
                     }
+
                     total = total.saturating_add(n);
                 }
                 Err(err) => return (Err(err), scratch_buf),
@@ -211,10 +215,13 @@ pub fn pipe_pair() -> Result<(PipeReadCap, PipeWriteCap), Errno> {
 pub enum StdioSpec {
     /// Inherit the parent process's corresponding descriptor (`0`, `1`, or `2`).
     Inherit,
+
     /// Redirect the stream to `/dev/null`.
     Null,
+
     /// Allocate a fresh pipe and return the parent-side [`PipeWriteCap`] / [`PipeReadCap`] in [`SpawnedChild`].
     Piped,
+
     /// Duplicate an explicit OS descriptor onto the child's stream.
     Fd(Fd),
 }
@@ -224,8 +231,10 @@ pub enum StdioSpec {
 pub enum ExecutableSpec<'a> {
     /// Execute an open [`FileCap`] directly via `execveat(fd, "", ..., AT_EMPTY_PATH)`.
     File(&'a FileCap),
+
     /// Execute `path` relative to `dir` via `execveat(dir_fd, path, ..., 0)`.
     AtDir { dir: &'a DirCap, path: &'a [u8] },
+
     /// Execute `path` relative to `AT_FDCWD` (or absolute path) via `execveat(AT_FDCWD, path, ..., 0)`.
     Path(&'a [u8]),
 }
@@ -235,6 +244,7 @@ pub enum ExecutableSpec<'a> {
 pub enum ExitStatus {
     /// Child terminated via `_exit(code)` / `exit_group(code)`.
     Exited(i32),
+
     /// Child was killed by uncaught signal `sig`.
     Signaled(Signal),
 }
@@ -294,8 +304,10 @@ impl fmt::Display for ExitStatus {
 pub enum SpawnError {
     /// Temporary `Arena` / `Scratch` lacked space to stage NUL-terminated `argv`/`envp` tables.
     ScratchExhausted(AllocError),
+
     /// An `argv`, `envp`, or executable path byte slice contained an interior `0x00` byte.
     InteriorNul,
+
     /// OS syscall (`pipe2`, `clone3`, `dup3`, `fchdir`, or `execveat`) failed with `Errno`.
     Os(Errno),
 }
@@ -439,10 +451,12 @@ impl<'a> ProcessCommand<'a> {
         let (mut pending, err_rx) = self.launch_with_status_pipe(scratch)?;
         let mut code_buf = [0u8; 2];
         let mut got = 0usize;
+
         while got < 2 {
             let Some(dst) = code_buf.get_mut(got..) else {
                 break;
             };
+
             match carbyne_sys::sys::read_fd(err_rx, dst) {
                 Ok(0) => break,
                 Ok(n) => got = got.saturating_add(n),
@@ -455,12 +469,14 @@ impl<'a> ProcessCommand<'a> {
                 }
             }
         }
+
         let _ = carbyne_sys::sys::close_fd(err_rx);
         if got >= 2 {
             let raw_err = u16::from_le_bytes(code_buf);
             let _ = pending.child.reap_after_exec_failure_sync();
             return Err(SpawnError::Os(Errno::from_raw(raw_err)));
         }
+
         Ok(pending)
     }
 
@@ -488,6 +504,7 @@ impl<'a> ProcessCommand<'a> {
                 {
                     let _ = carbyne_sys::sys::close_fd(rx);
                 }
+
                 if let Some(mut p) = self.pending.take() {
                     let _ = p.child.send_signal(Signal::SIGKILL);
                     let _ = p.child.reap_after_exec_failure_sync();
@@ -504,14 +521,17 @@ impl<'a> ProcessCommand<'a> {
                     err_rx: Some(err_rx),
                 })
         };
+
         async move {
             let mut guard = match launch_res {
                 Ok(g) => g,
                 Err(err) => return (Err(err), buf),
             };
+
             let Some(rx_fd) = guard.err_rx else {
                 return (Err(SpawnError::Os(Errno::EBADF)), buf);
             };
+
             let (read_res, out_buf) = ctx
                 .read_stream(RawIoHandle::OsFd(rx_fd), buf, 2, deadline)
                 .await;
@@ -520,9 +540,11 @@ impl<'a> ProcessCommand<'a> {
             {
                 let _ = carbyne_sys::sys::close_fd(rx);
             }
+
             let Some(mut pending) = guard.pending.take() else {
                 return (Err(SpawnError::Os(Errno::EBADF)), out_buf);
             };
+
             match read_res {
                 Ok(0) => (Ok(pending), out_buf),
                 Ok(n) if n >= 2 => {
@@ -531,6 +553,7 @@ impl<'a> ProcessCommand<'a> {
                         b.first().copied().unwrap_or(22),
                         b.get(1).copied().unwrap_or(0),
                     ]);
+
                     let _ = pending.child.wait(ctx, None).await;
                     (Err(SpawnError::Os(Errno::from_raw(raw_err))), out_buf)
                 }
@@ -560,12 +583,14 @@ impl<'a> ProcessCommand<'a> {
                 let RawIoHandle::OsFd(fd) = fcap.raw_handle() else {
                     return Err(SpawnError::Os(Errno::EBADF));
                 };
+
                 (fd.as_raw(), c"", AT_EMPTY_PATH)
             }
             ExecutableSpec::AtDir { dir, path } => {
                 let RawIoHandle::OsFd(dfd) = dir.raw_handle() else {
                     return Err(SpawnError::Os(Errno::EBADF));
                 };
+
                 let c_path = stage_cstr_in(scratch, path)?;
                 (dfd.as_raw(), c_path, 0)
             }
@@ -589,6 +614,7 @@ impl<'a> ProcessCommand<'a> {
         } else {
             self.argv
         };
+
         let argv_ptrs = stage_cstr_table_in(scratch, use_argv)?;
 
         let envp_ptrs: &[carbyne_sys::sys::CStrPtr<'_>] = if let Some(p_args) = self.inherit_from {
@@ -599,6 +625,7 @@ impl<'a> ProcessCommand<'a> {
                 let ep = stage_cstr_table_in(scratch, self.envp)?;
                 ep.get(..ep.len().saturating_sub(1)).unwrap_or(&[])
             };
+
             let ptrs = scratch.alloc_with(env_count + 1, |_| carbyne_sys::sys::CStrPtr::NULL)?;
             let mut idx = 0usize;
             for entry in p_args.envs() {
@@ -611,24 +638,29 @@ impl<'a> ProcessCommand<'a> {
                     let ov_key = ov.split(|&b| b == b'=').next().unwrap_or(ov);
                     ov_key == entry_key
                 });
+
                 if overridden {
                     continue;
                 }
+
                 let c = stage_cstr_in(scratch, entry_bytes)?;
                 if let Some(slot) = ptrs.get_mut(idx) {
                     *slot = carbyne_sys::sys::CStrPtr::from_cstr(c);
                     idx += 1;
                 }
             }
+
             for &ep in extra_ptrs {
                 if let Some(slot) = ptrs.get_mut(idx) {
                     *slot = ep;
                     idx += 1;
                 }
             }
+
             if let Some(term) = ptrs.get_mut(idx) {
                 *term = carbyne_sys::sys::CStrPtr::NULL;
             }
+
             ptrs.get(..=idx).unwrap_or(&[])
         } else {
             stage_cstr_table_in(scratch, self.envp)?
@@ -659,11 +691,13 @@ impl<'a> ProcessCommand<'a> {
                     let RawIoHandle::OsFd(r_fd) = r.raw_handle() else {
                         return Err(Errno::EBADF);
                     };
+
                     child_stdin_pipe = Some(r);
                     parent_stdin = Some(w);
                     Some(r_fd)
                 }
             };
+
             let out_fd = match self.stdout {
                 StdioSpec::Inherit => None,
                 StdioSpec::Null => dev_null_fd,
@@ -673,11 +707,13 @@ impl<'a> ProcessCommand<'a> {
                     let RawIoHandle::OsFd(w_fd) = w.raw_handle() else {
                         return Err(Errno::EBADF);
                     };
+
                     parent_stdout = Some(r);
                     child_stdout_pipe = Some(w);
                     Some(w_fd)
                 }
             };
+
             let err_fd = match self.stderr {
                 StdioSpec::Inherit => None,
                 StdioSpec::Null => dev_null_fd,
@@ -687,11 +723,13 @@ impl<'a> ProcessCommand<'a> {
                     let RawIoHandle::OsFd(w_fd) = w.raw_handle() else {
                         return Err(Errno::EBADF);
                     };
+
                     parent_stderr = Some(r);
                     child_stderr_pipe = Some(w);
                     Some(w_fd)
                 }
             };
+
             Ok((in_fd, out_fd, err_fd))
         })();
 
@@ -701,6 +739,7 @@ impl<'a> ProcessCommand<'a> {
                 if let Some(nfd) = dev_null_fd {
                     let _ = carbyne_sys::sys::close_fd(nfd);
                 }
+
                 return Err(SpawnError::Os(err));
             }
         };
@@ -774,6 +813,7 @@ impl Drop for ChildProcess {
             if self.reaped_status.is_none() {
                 let _ = carbyne_sys::sys::waitid_pidfd(fd, true);
             }
+
             let _ = carbyne_sys::sys::close_fd(fd);
         }
     }
@@ -809,6 +849,7 @@ impl ChildProcess {
         let RawIoHandle::OsFd(fd) = self.pidfd else {
             return Err(Errno::EOPNOTSUPP);
         };
+
         carbyne_sys::sys::pidfd_send_signal(fd, sig.as_u32())
     }
 
@@ -819,9 +860,11 @@ impl ChildProcess {
         if let Some(status) = self.reaped_status {
             return Ok(Some(status));
         }
+
         let RawIoHandle::OsFd(fd) = self.pidfd else {
             return Err(Errno::EOPNOTSUPP);
         };
+
         if let Some(sys_st) = carbyne_sys::sys::waitid_pidfd(fd, true)? {
             let status = ExitStatus::from_sys(sys_st);
             self.reaped_status = Some(status);
@@ -850,6 +893,7 @@ impl ChildProcess {
                     self.reaped_status = Some(status);
                     return Ok(status);
                 }
+
                 let _ = ctx.poll_ready(self.pidfd, POLLIN, deadline).await?;
             },
             RawIoHandle::Virtual { .. } => {
@@ -867,6 +911,7 @@ impl ChildProcess {
         let RawIoHandle::OsFd(fd) = self.pidfd else {
             return Ok(None);
         };
+
         let sys_st = carbyne_sys::sys::waitid_pidfd(fd, false)?;
         let st = sys_st.map(ExitStatus::from_sys);
         self.reaped_status = st;
@@ -881,6 +926,7 @@ fn stage_cstr_in<'s>(
     if raw.contains(&0) {
         return Err(SpawnError::InteriorNul);
     }
+
     let buf = scratch.alloc_with(raw.len() + 1, |i| raw.get(i).copied().unwrap_or(0))?;
     core::ffi::CStr::from_bytes_with_nul(buf).map_err(|_| SpawnError::InteriorNul)
 }
@@ -896,8 +942,10 @@ fn stage_cstr_table_in<'s>(
             *slot = carbyne_sys::sys::CStrPtr::from_cstr(c);
         }
     }
+
     if let Some(last) = staged_slices.last_mut() {
         *last = carbyne_sys::sys::CStrPtr::NULL;
     }
+
     Ok(staged_slices)
 }

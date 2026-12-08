@@ -60,6 +60,7 @@ fn read_le_u32(data: &[u8], off: usize) -> u32 {
     if let Some(s) = data.get(off..off + 4) {
         b.copy_from_slice(s);
     }
+
     u32::from_le_bytes(b)
 }
 
@@ -69,6 +70,7 @@ fn read_le_u64(data: &[u8], off: usize) -> u64 {
     if let Some(s) = data.get(off..off + 8) {
         b.copy_from_slice(s);
     }
+
     u64::from_le_bytes(b)
 }
 
@@ -152,11 +154,14 @@ fn init_custom_secret(seed: u64) -> [u8; SECRET_DEFAULT_SIZE] {
         if let Some(dst) = out.get_mut(i..i + 8) {
             dst.copy_from_slice(&lo.to_le_bytes());
         }
+
         if let Some(dst) = out.get_mut(i + 8..i + 16) {
             dst.copy_from_slice(&hi.to_le_bytes());
         }
+
         i += 16;
     }
+
     out
 }
 
@@ -343,6 +348,7 @@ fn __carbyne_isa_avx2_accumulate_stripe(
     let [in0, in1] = stripe.as_chunks::<32>().0 else {
         return;
     };
+
     let [sec0, sec1] = sec.as_chunks::<32>().0 else {
         return;
     };
@@ -378,6 +384,7 @@ fn __carbyne_isa_avx2_xxh3_accumulate_loop(
     let [acc0, acc1] = acc.as_chunks_mut::<4>().0 else {
         return;
     };
+
     let mut a0 = __carbyne_isa_avx2_load_acc_m256i(acc0);
     let mut a1 = __carbyne_isa_avx2_load_acc_m256i(acc1);
 
@@ -510,6 +517,7 @@ fn accumulate_stripes(
         unsafe {
             __carbyne_isa_avx2_xxh3_accumulate_loop(acc, input, secret, nb_stripes);
         }
+
         return;
     }
 
@@ -527,8 +535,10 @@ fn accumulate_stripes(
                     accumulate_512_sse2(acc, inp, sec);
                 }
             }
+
             n += 1;
         }
+
         return;
     }
 
@@ -546,8 +556,10 @@ fn accumulate_stripes(
                     accumulate_512_neon(acc, inp, sec);
                 }
             }
+
             n += 1;
         }
+
         return;
     }
 
@@ -560,6 +572,7 @@ fn accumulate_stripes(
         ) {
             accumulate_512_scalar(acc, inp, sec);
         }
+
         n += 1;
     }
 }
@@ -573,6 +586,7 @@ fn scramble_acc(acc: &mut [u64; 8], secret: &[u8], features: CpuFeatures) {
         unsafe {
             __carbyne_isa_avx2_xxh3_scramble_acc(acc, secret);
         }
+
         return;
     }
 
@@ -583,6 +597,7 @@ fn scramble_acc(acc: &mut [u64; 8], secret: &[u8], features: CpuFeatures) {
         unsafe {
             scramble_acc_sse2(acc, secret);
         }
+
         return;
     }
 
@@ -615,6 +630,7 @@ fn __carbyne_isa_avx2_xxh3_hash_long_loop(
     let [acc0, acc1] = acc.as_chunks_mut::<4>().0 else {
         return;
     };
+
     let mut a0 = __carbyne_isa_avx2_load_acc_m256i(acc0);
     let mut a1 = __carbyne_isa_avx2_load_acc_m256i(acc1);
 
@@ -626,9 +642,11 @@ fn __carbyne_isa_avx2_xxh3_hash_long_loop(
     else {
         return;
     };
+
     let [last_s0, last_s1] = last_sec.as_chunks::<32>().0 else {
         return;
     };
+
     let lsk0 = __carbyne_isa_avx2_load_m256i(last_s0);
     let lsk1 = __carbyne_isa_avx2_load_m256i(last_s1);
 
@@ -651,6 +669,7 @@ fn __carbyne_isa_avx2_xxh3_hash_long_loop(
                 _mm256_mul_epu32(sc0, prime32),
                 _mm256_slli_epi64::<32>(_mm256_mul_epu32(_mm256_srli_epi64::<32>(sc0), prime32)),
             );
+
             let sc1 = _mm256_xor_si256(_mm256_xor_si256(a1, _mm256_srli_epi64::<47>(a1)), lsk1);
             a1 = _mm256_add_epi64(
                 _mm256_mul_epu32(sc1, prime32),
@@ -706,6 +725,7 @@ fn hash_long_internal_loop(
         unsafe {
             __carbyne_isa_avx2_xxh3_hash_long_loop(acc, input, secret);
         }
+
         return;
     }
 
@@ -801,40 +821,47 @@ fn len_17to128_64b(input: &[u8], secret: &[u8], seed: u64) -> u64 {
                     secret.get(96..).unwrap_or(&[]),
                     seed,
                 ));
+
                 acc = acc.wrapping_add(mix16b(
                     input.get(len - 64..).unwrap_or(&[]),
                     secret.get(112..).unwrap_or(&[]),
                     seed,
                 ));
             }
+
             acc = acc.wrapping_add(mix16b(
                 input.get(32..).unwrap_or(&[]),
                 secret.get(64..).unwrap_or(&[]),
                 seed,
             ));
+
             acc = acc.wrapping_add(mix16b(
                 input.get(len - 48..).unwrap_or(&[]),
                 secret.get(80..).unwrap_or(&[]),
                 seed,
             ));
         }
+
         acc = acc.wrapping_add(mix16b(
             input.get(16..).unwrap_or(&[]),
             secret.get(32..).unwrap_or(&[]),
             seed,
         ));
+
         acc = acc.wrapping_add(mix16b(
             input.get(len - 32..).unwrap_or(&[]),
             secret.get(48..).unwrap_or(&[]),
             seed,
         ));
     }
+
     acc = acc.wrapping_add(mix16b(input, secret, seed));
     acc = acc.wrapping_add(mix16b(
         input.get(len - 16..).unwrap_or(&[]),
         secret.get(16..).unwrap_or(&[]),
         seed,
     ));
+
     avalanche(acc)
 }
 
@@ -844,14 +871,17 @@ fn len_129to240_64b(input: &[u8], secret: &[u8], seed: u64) -> u64 {
     let mut acc = (len as u64).wrapping_mul(PRIME64_1);
     let nb_rounds = len / 16;
     let mut i = 0usize;
+
     while i < 8 {
         acc = acc.wrapping_add(mix16b(
             input.get(16 * i..).unwrap_or(&[]),
             secret.get(16 * i..).unwrap_or(&[]),
             seed,
         ));
+
         i += 1;
     }
+
     acc = avalanche(acc);
     let mut j = 8usize;
     while j < nb_rounds {
@@ -862,13 +892,16 @@ fn len_129to240_64b(input: &[u8], secret: &[u8], seed: u64) -> u64 {
                 .unwrap_or(&[]),
             seed,
         ));
+
         j += 1;
     }
+
     acc = acc.wrapping_add(mix16b(
         input.get(len - 16..).unwrap_or(&[]),
         secret.get(136 - MIDSIZE_LASTOFFSET..).unwrap_or(&[]),
         seed,
     ));
+
     avalanche(acc)
 }
 
@@ -893,9 +926,11 @@ pub fn xxh3_64_with_features(data: &[u8], seed: u64, features: CpuFeatures) -> u
     if data.len() <= 16 {
         return len_0to16_64b(data, &DEFAULT_SECRET, seed);
     }
+
     if data.len() <= 128 {
         return len_17to128_64b(data, &DEFAULT_SECRET, seed);
     }
+
     if data.len() <= MIDSIZE_MAX {
         return len_129to240_64b(data, &DEFAULT_SECRET, seed);
     }
@@ -1013,6 +1048,7 @@ fn len_17to128_128b(input: &[u8], secret: &[u8], seed: u64) -> u128 {
                     seed,
                 );
             }
+
             acc = mix32b(
                 acc,
                 input.get(32..).unwrap_or(&[]),
@@ -1021,6 +1057,7 @@ fn len_17to128_128b(input: &[u8], secret: &[u8], seed: u64) -> u128 {
                 seed,
             );
         }
+
         acc = mix32b(
             acc,
             input.get(16..).unwrap_or(&[]),
@@ -1029,6 +1066,7 @@ fn len_17to128_128b(input: &[u8], secret: &[u8], seed: u64) -> u128 {
             seed,
         );
     }
+
     acc = mix32b(
         acc,
         input,
@@ -1036,6 +1074,7 @@ fn len_17to128_128b(input: &[u8], secret: &[u8], seed: u64) -> u128 {
         secret,
         seed,
     );
+
     let lo = avalanche(acc.0.wrapping_add(acc.1));
     let hi = avalanche(
         acc.0
@@ -1053,6 +1092,7 @@ fn len_129to240_128b(input: &[u8], secret: &[u8], seed: u64) -> u128 {
     let nb_rounds = len / 32;
     let mut acc = ((len as u64).wrapping_mul(PRIME64_1), 0u64);
     let mut i = 0usize;
+
     while i < 4 {
         acc = mix32b(
             acc,
@@ -1061,8 +1101,10 @@ fn len_129to240_128b(input: &[u8], secret: &[u8], seed: u64) -> u128 {
             secret.get(32 * i..).unwrap_or(&[]),
             seed,
         );
+
         i += 1;
     }
+
     acc.0 = avalanche(acc.0);
     acc.1 = avalanche(acc.1);
 
@@ -1077,8 +1119,10 @@ fn len_129to240_128b(input: &[u8], secret: &[u8], seed: u64) -> u128 {
                 .unwrap_or(&[]),
             seed,
         );
+
         j += 1;
     }
+
     acc = mix32b(
         acc,
         input.get(len - 16..).unwrap_or(&[]),
@@ -1086,6 +1130,7 @@ fn len_129to240_128b(input: &[u8], secret: &[u8], seed: u64) -> u128 {
         secret.get(136 - MIDSIZE_LASTOFFSET - 16..).unwrap_or(&[]),
         0u64.wrapping_sub(seed),
     );
+
     let lo = avalanche(acc.0.wrapping_add(acc.1));
     let hi = avalanche(
         acc.0
@@ -1118,9 +1163,11 @@ pub fn xxh3_128_with_features(data: &[u8], seed: u64, features: CpuFeatures) -> 
     if data.len() <= 16 {
         return len_0to16_128b(data, &DEFAULT_SECRET, seed);
     }
+
     if data.len() <= 128 {
         return len_17to128_128b(data, &DEFAULT_SECRET, seed);
     }
+
     if data.len() <= MIDSIZE_MAX {
         return len_129to240_128b(data, &DEFAULT_SECRET, seed);
     }
@@ -1133,6 +1180,7 @@ pub fn xxh3_128_with_features(data: &[u8], seed: u64, features: CpuFeatures) -> 
         custom = init_custom_secret(seed);
         &custom
     };
+
     hash_long_internal_loop(&mut acc, data, secret, features);
 
     let lo = merge_accs(
@@ -1140,6 +1188,7 @@ pub fn xxh3_128_with_features(data: &[u8], seed: u64, features: CpuFeatures) -> 
         secret.get(SECRET_MERGEACCS_START..).unwrap_or(&[]),
         (data.len() as u64).wrapping_mul(PRIME64_1),
     );
+
     let hi = merge_accs(
         &acc,
         secret
@@ -1147,6 +1196,7 @@ pub fn xxh3_128_with_features(data: &[u8], seed: u64, features: CpuFeatures) -> 
             .unwrap_or(&[]),
         !(data.len() as u64).wrapping_mul(PRIME64_2),
     );
+
     u128::from(lo) | (u128::from(hi) << 64)
 }
 
@@ -1172,6 +1222,7 @@ impl Xxh3State {
         } else {
             init_custom_secret(seed)
         };
+
         Self::with_precomputed_secret(seed, secret)
     }
 
@@ -1197,6 +1248,7 @@ impl Xxh3State {
             let stripes_to_end = NB_STRIPES_PER_BLOCK - self.nb_stripes_so_far;
             let stripes_after = nb_stripes - stripes_to_end;
             let sec_off = self.nb_stripes_so_far * SECRET_CONSUME_RATE;
+
             accumulate_stripes(
                 &mut self.acc,
                 input,
@@ -1204,6 +1256,7 @@ impl Xxh3State {
                 stripes_to_end,
                 features,
             );
+
             scramble_acc(&mut self.acc, last_secret, features);
             accumulate_stripes(
                 &mut self.acc,
@@ -1212,6 +1265,7 @@ impl Xxh3State {
                 stripes_after,
                 features,
             );
+
             self.nb_stripes_so_far = stripes_after;
         } else {
             let sec_off = self.nb_stripes_so_far * SECRET_CONSUME_RATE;
@@ -1222,8 +1276,10 @@ impl Xxh3State {
                 nb_stripes,
                 features,
             );
+
             self.nb_stripes_so_far += nb_stripes;
         }
+
         invariant!(self.nb_stripes_so_far < NB_STRIPES_PER_BLOCK);
     }
 
@@ -1231,6 +1287,7 @@ impl Xxh3State {
         if input.is_empty() {
             return;
         }
+
         self.total_len = self.total_len.wrapping_add(input.len() as u64);
 
         // Fast path: fits inside internal 256-byte buffer.
@@ -1241,6 +1298,7 @@ impl Xxh3State {
             {
                 dst.copy_from_slice(input);
             }
+
             self.buffered_size += input.len();
             return;
         }
@@ -1254,6 +1312,7 @@ impl Xxh3State {
             ) {
                 dst.copy_from_slice(src);
             }
+
             offset += load_size;
             let buf_copy = self.buf;
             self.consume_stripes(&buf_copy, INTERNAL_BUFFER_STRIPES, features);
@@ -1267,17 +1326,20 @@ impl Xxh3State {
             let block_len = NB_STRIPES_PER_BLOCK * STRIPE_LEN;
             let mut pos = offset;
             let end_full = offset + full_bytes;
+
             while end_full - pos >= block_len {
                 let slice = input.get(pos..).unwrap_or(&[]);
                 self.consume_stripes(slice, NB_STRIPES_PER_BLOCK, features);
                 pos += block_len;
             }
+
             let rem_stripes = (end_full - pos) / STRIPE_LEN;
             if rem_stripes > 0 {
                 let slice = input.get(pos..).unwrap_or(&[]);
                 self.consume_stripes(slice, rem_stripes, features);
                 pos += rem_stripes * STRIPE_LEN;
             }
+
             // Save the last 64 bytes right before `pos` at the end of `self.buf` so digest_long
             // can read the final overlapping stripe if `buffered_size < 64`.
             if let (Some(dst), Some(src)) = (
@@ -1286,6 +1348,7 @@ impl Xxh3State {
             ) {
                 dst.copy_from_slice(src);
             }
+
             offset = pos;
         }
 
@@ -1293,6 +1356,7 @@ impl Xxh3State {
         if let Some(dst) = self.buf.get_mut(..tail.len()) {
             dst.copy_from_slice(tail);
         }
+
         self.buffered_size = tail.len();
         invariant!(self.buffered_size <= INTERNAL_BUFFER_SIZE);
     }
@@ -1319,6 +1383,7 @@ impl Xxh3State {
                     to_end,
                     features,
                 );
+
                 scramble_acc(&mut acc, last_secret, features);
                 accumulate_stripes(
                     &mut acc,
@@ -1338,6 +1403,7 @@ impl Xxh3State {
                     features,
                 );
             }
+
             let last_stripe = self
                 .buf
                 .get(self.buffered_size - STRIPE_LEN..self.buffered_size)
@@ -1361,12 +1427,14 @@ impl Xxh3State {
             ) {
                 dst.copy_from_slice(src);
             }
+
             if let (Some(dst), Some(src)) = (
                 last_stripe.get_mut(catchup..),
                 self.buf.get(..self.buffered_size),
             ) {
                 dst.copy_from_slice(src);
             }
+
             let _ = &mut nb_stripes_so_far;
             accumulate_stripes(
                 &mut acc,
@@ -1378,6 +1446,7 @@ impl Xxh3State {
                 features,
             );
         }
+
         acc
     }
 
@@ -1387,6 +1456,7 @@ impl Xxh3State {
             let slice = self.buf.get(..self.total_len as usize).unwrap_or(&[]);
             return xxh3_64_with_features(slice, self.seed, features);
         }
+
         let acc = self.digest_long(features);
         merge_accs(
             &acc,
@@ -1401,12 +1471,14 @@ impl Xxh3State {
             let slice = self.buf.get(..self.total_len as usize).unwrap_or(&[]);
             return xxh3_128_with_features(slice, self.seed, features);
         }
+
         let acc = self.digest_long(features);
         let lo = merge_accs(
             &acc,
             self.secret.get(SECRET_MERGEACCS_START..).unwrap_or(&[]),
             self.total_len.wrapping_mul(PRIME64_1),
         );
+
         let hi = merge_accs(
             &acc,
             self.secret
@@ -1414,6 +1486,7 @@ impl Xxh3State {
                 .unwrap_or(&[]),
             !self.total_len.wrapping_mul(PRIME64_2),
         );
+
         u128::from(lo) | (u128::from(hi) << 64)
     }
 }
@@ -1533,6 +1606,7 @@ impl Xxh3BuildHasher {
         } else {
             init_custom_secret(seed)
         };
+
         Self { seed, secret }
     }
 }

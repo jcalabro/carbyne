@@ -62,6 +62,7 @@ fn test_ipv4() -> Result<(), i32> {
         ("10.20.30.40", Ipv4Addr::new(10, 20, 30, 40)),
         ("192.168.100.200", Ipv4Addr::new(192, 168, 100, 200)),
     ];
+
     let mut raw_buf = [const { MaybeUninit::<u8>::uninit() }; 32];
     let mut raw_str = [const { MaybeUninit::<u8>::uninit() }; 32];
     for (text, expected) in valid_cases {
@@ -88,6 +89,7 @@ fn test_ipv4() -> Result<(), i32> {
         Ipv4Addr::BROADCAST.write_to_buf(&mut tight_buf) == Err(CapError),
         34,
     )?;
+
     check(tight_buf.is_empty(), 35)?;
 
     // Invalid IPv4 cases.
@@ -106,9 +108,11 @@ fn test_ipv4() -> Result<(), i32> {
         ("-1.2.3.4", AddrParseError::InvalidSyntax),
         ("1.2.3.", AddrParseError::InvalidSyntax),
     ];
+
     for (text, expected_err) in invalid_cases {
         check(Ipv4Addr::parse_str(text) == Err(expected_err), 36)?;
     }
+
     Ok(())
 }
 
@@ -119,14 +123,17 @@ fn test_ipv6() -> Result<(), i32> {
         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).is_unicast_link_local(),
         42,
     )?;
+
     check(
         Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1).is_unique_local(),
         43,
     )?;
+
     check(
         Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).is_multicast(),
         44,
     )?;
+
     check(
         Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).is_documentation(),
         45,
@@ -195,6 +202,7 @@ fn test_ipv6() -> Result<(), i32> {
         "::192.0.2.1:5",
         "2001:db8::1 ",
     ];
+
     for bad in invalid_v6 {
         check(Ipv6Addr::parse_str(bad).is_err(), 54)?;
     }
@@ -261,20 +269,24 @@ fn test_socket_addr_and_cidr_and_raw() -> Result<(), i32> {
     check(n4.contains(Ipv4Addr::new(10, 20, 99, 1)), 78)?;
     check(!n4.contains(Ipv4Addr::new(10, 21, 0, 1)), 79)?;
     let n4_sub = Ipv4Net::parse_str("10.20.5.0/24").map_err(|_| 80)?;
+
     check(
         n4.contains_net(n4_sub) && n4.overlaps(n4_sub) && !n4_sub.contains_net(n4),
         81,
     )?;
+
     check(
         Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0)
             .map_err(|_| 82)?
             .contains(Ipv4Addr::BROADCAST),
         83,
     )?;
+
     check(
         Ipv4Net::new(Ipv4Addr::LOCALHOST, 33) == Err(PrefixLenError),
         84,
     )?;
+
     check(
         Ipv4Net::parse_str("10.0.0.0/33") == Err(AddrParseError::InvalidPrefixLen),
         85,
@@ -285,18 +297,22 @@ fn test_socket_addr_and_cidr_and_raw() -> Result<(), i32> {
         n6.network() == Ipv6Addr::new(0x2001, 0x0db8, 0xabcd, 0, 0, 0, 0, 0),
         87,
     )?;
+
     check(
         n6.contains(Ipv6Addr::new(0x2001, 0x0db8, 0xabcd, 0xffff, 1, 2, 3, 4)),
         88,
     )?;
+
     check(
         !n6.contains(Ipv6Addr::new(0x2001, 0x0db8, 0xabce, 0, 0, 0, 0, 1)),
         89,
     )?;
+
     check(
         Ipv6Net::new(Ipv6Addr::LOCALHOST, 129) == Err(PrefixLenError),
         90,
     )?;
+
     check(
         IpNet::parse_str("2001:db8::/32")
             .map_err(|_| 91)?
@@ -319,6 +335,7 @@ fn test_socket_addr_and_cidr_and_raw() -> Result<(), i32> {
         0x000a_bcde,
         12,
     );
+
     let raw6 = sa6_full.to_raw();
     check(raw6.sin6_family == AF_INET6, 99)?;
     check(raw6.sin6_port_be == 9001u16.to_be(), 100)?;
@@ -333,10 +350,12 @@ fn test_socket_addr_and_cidr_and_raw() -> Result<(), i32> {
         SocketAddr::from_storage(&st4, len4) == Ok(SocketAddr::V4(sa4)),
         106,
     )?;
+
     check(
         SocketAddr::from_storage(&st4, 15) == Err(RawSockAddrError::LengthTooSmall),
         107,
     )?;
+
     check(
         SocketAddr::from_storage(&st4, 129) == Err(RawSockAddrError::LengthTooLarge),
         108,
@@ -348,6 +367,7 @@ fn test_socket_addr_and_cidr_and_raw() -> Result<(), i32> {
         SocketAddr::from_storage(&st6, len6) == Ok(SocketAddr::V6(sa6_full)),
         110,
     )?;
+
     check(
         SocketAddr::from_storage(&st6, 27) == Err(RawSockAddrError::LengthTooSmall),
         111,
@@ -368,6 +388,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
         PathSlice::from_bytes(b"abc\0def") == Err(PathError::InteriorNul),
         120,
     )?;
+
     check(
         PathSlice::from_utf8("foo\0") == Err(PathError::InteriorNul),
         121,
@@ -376,18 +397,22 @@ fn test_path_and_capabilities() -> Result<(), i32> {
     let fp = FilePath::from_cstr(c"/var/log/app.tar.gz");
     let ps = fp.as_slice();
     check(ps.is_absolute() && !ps.is_relative(), 122)?;
+
     check(
         ps.file_name().map(PathSlice::as_bytes) == Some(b"app.tar.gz".as_slice()),
         123,
     )?;
+
     check(
         ps.file_stem().map(PathSlice::as_bytes) == Some(b"app.tar".as_slice()),
         124,
     )?;
+
     check(
         ps.extension().map(PathSlice::as_bytes) == Some(b"gz".as_slice()),
         125,
     )?;
+
     check(
         ps.parent().map(PathSlice::as_bytes) == Some(b"/var/log".as_slice()),
         126,
@@ -398,6 +423,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
         dotfile.file_stem().map(PathSlice::as_bytes) == Some(b".bashrc".as_slice()),
         128,
     )?;
+
     check(dotfile.extension().is_none(), 129)?;
 
     check(PathSlice::ROOT.parent().is_none(), 130)?;
@@ -407,23 +433,28 @@ fn test_path_and_capabilities() -> Result<(), i32> {
     let messy = PathSlice::from_utf8("///a//b/./c/../d/").map_err(|_| 132)?;
     let mut comps = messy.components();
     check(comps.next() == Some(Component::RootDir), 133)?;
+
     check(
         matches!(comps.next(), Some(Component::Normal(n)) if n.as_bytes() == b"a"),
         134,
     )?;
+
     check(
         matches!(comps.next(), Some(Component::Normal(n)) if n.as_bytes() == b"b"),
         135,
     )?;
+
     check(
         matches!(comps.next(), Some(Component::Normal(n)) if n.as_bytes() == b"c"),
         136,
     )?;
+
     check(comps.next() == Some(Component::ParentDir), 137)?;
     check(
         matches!(comps.next(), Some(Component::Normal(n)) if n.as_bytes() == b"d"),
         138,
     )?;
+
     check(comps.next().is_none(), 139)?;
 
     // Capability confinement predicate.
@@ -433,24 +464,28 @@ fn test_path_and_capabilities() -> Result<(), i32> {
             .is_lexically_beneath(),
         141,
     )?;
+
     check(
         PathSlice::from_utf8("a/b/../c")
             .map_err(|_| 142)?
             .is_lexically_beneath(),
         143,
     )?;
+
     check(
         !PathSlice::from_utf8("../escape")
             .map_err(|_| 144)?
             .is_lexically_beneath(),
         145,
     )?;
+
     check(
         !PathSlice::from_utf8("a/../../escape")
             .map_err(|_| 146)?
             .is_lexically_beneath(),
         147,
     )?;
+
     check(!PathSlice::ROOT.is_lexically_beneath(), 148)?;
 
     // PathBuf inline trailing NUL invariant & operations.
@@ -503,6 +538,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
         ("a/b/c/../../d", "a/d"),
         ("../../x/./y/../z", "../../x/z"),
     ];
+
     for (src, expected) in norm_cases {
         let s = PathSlice::from_utf8(src).map_err(|_| 171)?;
         pb.normalize_from(s).map_err(|_| 172)?;
@@ -520,6 +556,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
             == Err(PathError::EscapesRoot),
         180,
     )?;
+
     check(
         pb.normalize_beneath(PathSlice::from_utf8("a/../../etc/passwd").map_err(|_| 181)?)
             == Err(PathError::EscapesRoot),
@@ -531,6 +568,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
         DirFd::AT_FDCWD.as_raw() == -100 && DirFd::AT_FDCWD.is_at_fdcwd(),
         183,
     )?;
+
     let dir = DirFd::from_fd(Fd::from_raw(7));
     check(dir.as_raw() == 7 && !dir.is_at_fdcwd(), 184)?;
 
@@ -538,6 +576,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
         FileMode::from_bits(0o644) == Some(FileMode::STANDARD_FILE),
         185,
     )?;
+
     check(FileMode::from_bits(0o7777).is_some(), 186)?;
     check(FileMode::from_bits(0o10000).is_none(), 187)?;
 
@@ -547,10 +586,12 @@ fn test_path_and_capabilities() -> Result<(), i32> {
         ResolveFlags::CONFINED.contains(ResolveFlags::NO_SYMLINKS),
         190,
     )?;
+
     check(
         !(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT).is_valid(),
         191,
     )?;
+
     check(ResolveFlags::from_bits(0x40).is_none(), 192)?;
 
     let ro = OpenHow::read_only();
@@ -569,6 +610,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
             == Err(OpenHowError::InvalidAccessMode),
         198,
     )?;
+
     check(
         OpenHow::new(
             OpenFlags::RDONLY,
@@ -577,6 +619,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
         ) == Err(OpenHowError::ConflictingResolveFlags),
         199,
     )?;
+
     check(
         OpenHow::new(
             OpenFlags::RDONLY,
@@ -607,10 +650,12 @@ fn test_trace_sink() -> Result<(), i32> {
         tracer.debug(None, "net", "ignored", &[]) == EmitOutcome::Filtered,
         212,
     )?;
+
     check(
         tracer.trace(None, "net", "ignored2", &[]) == EmitOutcome::Filtered,
         213,
     )?;
+
     check(
         tracer.is_empty() && tracer.stats().filtered_events == 2,
         214,
@@ -622,6 +667,7 @@ fn test_trace_sink() -> Result<(), i32> {
     let v6 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 9);
     let sa4 = SocketAddr::V4(SocketAddrV4::new(v4, 8080));
     let sa6 = SocketAddr::V6(SocketAddrV6::new(v6, 443, 0x1234, 3));
+
     let fields = [
         Field::u64("u", 99),
         Field::i64("i", -7),
@@ -652,6 +698,7 @@ fn test_trace_sink() -> Result<(), i32> {
         ),
         217,
     )?;
+
     let frame = tracer
         .pop_record_bytes(&mut scratch)
         .map_err(|_| 218)?
@@ -669,6 +716,7 @@ fn test_trace_sink() -> Result<(), i32> {
         check(decoded == fields[idx], 227)?;
         idx += 1;
     }
+
     check(idx == fields.len(), 228)?;
 
     // Format text into ByteBuf and FixedStr, verify identical output.
@@ -680,6 +728,7 @@ fn test_trace_sink() -> Result<(), i32> {
     let mut text_str = FixedStr::from_uninit_slice(&mut str_raw);
     let n2 = format_record_str(&rec, &mut text_str).map_err(|_| 230)?;
     check(n1 == n2 && text_buf.as_bytes() == text_str.as_bytes(), 231)?;
+
     check(
         text_str
             .as_str()
@@ -701,6 +750,7 @@ fn test_trace_sink() -> Result<(), i32> {
             _ => return Err(233),
         }
     }
+
     check(dropped && filled > 0, 234)?;
 
     // Switch to DropOldest (flight recorder) and emit 50 more events, forcing wraparound evictions.
@@ -713,6 +763,7 @@ fn test_trace_sink() -> Result<(), i32> {
             _ => return Err(235),
         }
     }
+
     check(total_evicted > 0, 236)?;
 
     // Every remaining record in the ring must decode cleanly and have monotonically increasing seq.
@@ -724,6 +775,7 @@ fn test_trace_sink() -> Result<(), i32> {
         prev_ts = r.timestamp.as_nanos();
         remaining_count += 1;
     }
+
     check(remaining_count > 0 && tracer.is_empty(), 240)?;
 
     // TooLarge event.
@@ -738,6 +790,7 @@ fn test_trace_sink() -> Result<(), i32> {
     for i in 0u64..6 {
         let _ = tracer.info(None, "d", "line", &[Field::u64("i", i)]);
     }
+
     let mut small_out_raw = [const { MaybeUninit::<u8>::uninit() }; 90];
     let mut small_out = ByteBuf::from_uninit_slice(&mut small_out_raw);
     let drained1 = tracer
@@ -757,10 +810,12 @@ fn test_trace_sink() -> Result<(), i32> {
     bad_ver[0] = u8::try_from(RECORD_HEADER_LEN).map_err(|_| 248)?;
     bad_ver[2] = RECORD_VERSION + 1;
     bad_ver[3] = Level::Info as u8;
+
     check(
         decode_record(&bad_ver) == Err(DecodeError::UnsupportedVersion(RECORD_VERSION + 1)),
         248,
     )?;
+
     bad_ver[2] = RECORD_VERSION;
     bad_ver[3] = 99;
     check(
@@ -792,6 +847,7 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
         } else {
             (hi << 64) | lo
         };
+
         let v6 = Ipv6Addr::from_bits(bits);
         buf.clear();
         let _ = v6.write_to_buf(&mut buf).map_err(|_| 262)?;
@@ -804,6 +860,7 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
         } else {
             SocketAddr::V6(SocketAddrV6::new(v6, port, 0, rng.next_u32() & 0xff))
         };
+
         buf.clear();
         let _ = sa.write_to_buf(&mut buf).map_err(|_| 264)?;
         check(SocketAddr::parse_bytes(buf.as_bytes()) == Ok(sa), 265)?;
@@ -821,17 +878,20 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
             let pick = (rng.next_u32() as usize) % alphabet.len();
             *b = alphabet[pick];
         }
+
         let sample = &fuzz_buf[..len];
         if let Ok(ip) = IpAddr::parse_bytes(sample) {
             let mut out = ByteBuf::from_uninit_slice(&mut fmt_raw);
             let _ = ip.write_to_buf(&mut out).map_err(|_| 267)?;
             check(IpAddr::parse_bytes(out.as_bytes()) == Ok(ip), 268)?;
         }
+
         if let Ok(sa) = SocketAddr::parse_bytes(sample) {
             let mut out = ByteBuf::from_uninit_slice(&mut fmt_raw);
             let _ = sa.write_to_buf(&mut out).map_err(|_| 269)?;
             check(SocketAddr::parse_bytes(out.as_bytes()) == Ok(sa), 270)?;
         }
+
         let _ = IpNet::parse_bytes(sample);
         let _ = decode_record(sample);
     }
@@ -841,6 +901,7 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
     let mut p_in_raw = [const { MaybeUninit::<u8>::uninit() }; 96];
     let mut p1_raw = [const { MaybeUninit::<u8>::uninit() }; 96];
     let mut p2_raw = [const { MaybeUninit::<u8>::uninit() }; 96];
+
     for _ in 0..(iters / 2) {
         let mut p_in = ByteBuf::from_uninit_slice(&mut p_in_raw);
         let segs = 1 + ((rng.next_u32() as usize) % 10);
@@ -848,9 +909,11 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
             if s > 0 && (rng.next_u32() & 1) == 0 {
                 let _ = p_in.put_u8(b'/');
             }
+
             let tok = tokens[(rng.next_u32() as usize) % tokens.len()];
             let _ = p_in.put_slice(tok);
         }
+
         let slice = PathSlice::from_bytes(p_in.as_bytes()).map_err(|_| 271)?;
         let mut p1 = PathBuf::from_uninit_slice(&mut p1_raw).map_err(|_| 272)?;
         let mut p2 = PathBuf::from_uninit_slice(&mut p2_raw).map_err(|_| 273)?;
@@ -872,6 +935,7 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
     .ok_or(278)?;
     let mut popped = 0u64;
     let mut scratch = [0u8; 256];
+
     for step in 0..(iters / 2) {
         let _ = clock.advance(Duration::NANOSECOND);
         let _ = tracer.info(
@@ -880,6 +944,7 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
             "ev",
             &[Field::u64("k", rng.next_u64())],
         );
+
         if rng.next_u32().trailing_zeros() >= 2
             && let Some(frame) = tracer.pop_record_bytes(&mut scratch).map_err(|_| 279)?
         {
@@ -887,10 +952,12 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
             popped += 1;
         }
     }
+
     while let Some(frame) = tracer.pop_record_bytes(&mut scratch).map_err(|_| 281)? {
         let _ = decode_record(frame).map_err(|_| 282)?;
         popped += 1;
     }
+
     let stats = tracer.stats();
     check(stats.written_events == popped + stats.evicted_events, 283)?;
 
@@ -915,10 +982,12 @@ fn run_prefaulted_tracer_pass(
                 Field::ip("ip", IpAddr::V4(Ipv4Addr::LOCALHOST)),
             ],
         );
+
         if let Some(frame) = tracer.pop_record_bytes(scratch).map_err(|_| 301)? {
             let _ = decode_record(frame).map_err(|_| 302)?;
         }
     }
+
     Ok(())
 }
 
@@ -937,6 +1006,7 @@ fn test_guard_page_boundaries(args: &ProcessArgs) -> Result<(), i32> {
         b"[fe80::1%42]:65535",
         b"/var/lib/carbyne/wal/0001.seg",
     ];
+
     for sample in samples {
         page[..sample.len()].copy_from_slice(sample);
         let head_ro: &[u8] = &page[..sample.len()];
@@ -965,6 +1035,7 @@ fn test_guard_page_boundaries(args: &ProcessArgs) -> Result<(), i32> {
     // Capacity is 15 bytes (+ 1 NUL at the very last byte before PROT_NONE).
     pb.set_bytes(b"0123456789abcde").map_err(|_| 295)?;
     check(pb.as_cstr() == c"0123456789abcde", 296)?;
+
     check(
         pb.set_bytes(b"0123456789abcdef") == Err(PathError::CapacityExceeded),
         297,
@@ -1070,14 +1141,17 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         Ipv4Net::parse_str("10.0.0.0/65536") == Err(AddrParseError::InvalidPrefixLen),
         318,
     )?;
+
     check(
         Ipv6Net::parse_str("::1/65536") == Err(AddrParseError::InvalidPrefixLen),
         319,
     )?;
+
     check(
         SocketAddrV4::parse_str("1.2.3.4bad:80") == Err(AddrParseError::InvalidSyntax),
         320,
     )?;
+
     check(
         SocketAddrV6::parse_str("[::1/64]:80") == Err(AddrParseError::InvalidSyntax),
         321,
@@ -1095,15 +1169,18 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         ("/a/.", Some(b"/")),
         ("f.tar.gz/.././x.", Some(b"f.tar.gz/..")),
     ];
+
     for (inp, exp) in parent_cases {
         let p = PathSlice::from_utf8(inp).map_err(|_| 322)?;
         check(p.parent().map(PathSlice::as_bytes) == exp, 323)?;
     }
+
     let p_dot_trail = PathSlice::from_utf8("dir/sub/.").map_err(|_| 324)?;
     check(
         p_dot_trail.file_name().map(PathSlice::as_bytes) == Some(b"sub".as_slice()),
         324,
     )?;
+
     check(
         p_dot_trail.ends_with(PathSlice::from_utf8("sub").map_err(|_| 325)?),
         325,
@@ -1117,6 +1194,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
             == Some(PathSlice::from_utf8("gamma").map_err(|_| 326)?),
         326,
     )?;
+
     check(comps.as_path().as_bytes() == b"/alpha/./beta", 327)?;
     check(comps.next() == Some(Component::RootDir), 328)?;
     check(comps.as_path().as_bytes() == b"alpha/./beta", 329)?;
@@ -1132,17 +1210,20 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
     let mut tiny_raw = [const { MaybeUninit::<u8>::uninit() }; 9]; // usable capacity = 8 bytes
     let mut tiny_pb = PathBuf::from_uninit_slice(&mut tiny_raw).map_err(|_| 333)?;
     tiny_pb.set_bytes(b"keep").map_err(|_| 333)?;
+
     check(
         tiny_pb.normalize_beneath(PathSlice::from_utf8("../escape").map_err(|_| 334)?)
             == Err(PathError::EscapesRoot),
         334,
     )?;
+
     check(tiny_pb == "keep" && tiny_pb.as_cstr() == c"keep", 335)?;
     check(
         tiny_pb.normalize_from(PathSlice::from_utf8("0123456789").map_err(|_| 336)?)
             == Err(PathError::CapacityExceeded),
         336,
     )?;
+
     check(tiny_pb == "keep" && tiny_pb.as_cstr() == c"keep", 337)?;
     // Long segment cancelled by `..` fits inside 8-byte PathBuf!
     tiny_pb
@@ -1158,6 +1239,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
     for _ in 0..36 {
         let _ = long_in.put_slice(b"segment_abcdefgh/./cancel_me/../");
     }
+
     let _ = long_in.put_slice(b"leaf.wal");
     check(long_in.len() > 512, 340)?;
     let mut long_out_raw = [const { MaybeUninit::<u8>::uninit() }; 700];
@@ -1165,6 +1247,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
     long_pb
         .normalize_beneath(PathSlice::from_bytes(long_in.as_bytes()).map_err(|_| 341)?)
         .map_err(|_| 341)?;
+
     check(
         long_pb
             .as_path_slice()
@@ -1181,6 +1264,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
             && (OpenFlags::RDWR | OpenFlags::CREAT).access_mode() == OpenFlags::RDWR,
         343,
     )?;
+
     check(
         OpenHow::new(
             OpenFlags::TMPFILE | OpenFlags::RDONLY,
@@ -1189,6 +1273,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         ) == Err(OpenHowError::InvalidAccessMode),
         344,
     )?;
+
     check(
         OpenHow::new(
             OpenFlags::TMPFILE | OpenFlags::WRONLY | OpenFlags::CREAT,
@@ -1197,6 +1282,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         ) == Err(OpenHowError::InvalidFlags),
         345,
     )?;
+
     check(
         OpenHow::new(
             OpenFlags::from_bits(0o2000_0000) | OpenFlags::WRONLY,
@@ -1205,6 +1291,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         ) == Err(OpenHowError::InvalidFlags),
         346,
     )?;
+
     check(
         OpenHow::new(
             OpenFlags::PATH | OpenFlags::CREAT,
@@ -1213,6 +1300,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         ) == Err(OpenHowError::InvalidFlags),
         347,
     )?;
+
     check(
         OpenHow::new(
             OpenFlags::PATH | OpenFlags::WRONLY,
@@ -1221,6 +1309,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         ) == Err(OpenHowError::InvalidFlags),
         348,
     )?;
+
     check(
         OpenHow::new(
             OpenFlags::from_bits(1u64 << 60),
@@ -1247,6 +1336,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         "nul=\x00 ansi=\x1b[31m del=\x7f utf8=λ",
         &[Field::str("bad key=x\n", "v\x0b\x0c"), Field::u64("", 1)],
     );
+
     let mut scratch = [0u8; 256];
     let frame = tracer
         .pop_record_bytes(&mut scratch)
@@ -1282,14 +1372,17 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
     ) else {
         return Err(360);
     };
+
     let _ = sm_tr.info(None, "b", "second_frame", &[Field::u64("k", 2)]);
     // Consume 1 byte (splitting the u16 header!) then 10 more bytes of frame 1.
     check(sm_tr.consume_raw_bytes(1) == 1, 361)?;
     check(sm_tr.consume_raw_bytes(10) == 10, 361)?;
+
     check(
         sm_tr.pop_record_bytes(&mut scratch) == Err(PopRecordError::CorruptFrame),
         362,
     )?;
+
     // Finish consuming frame 1 -> ring head must now align cleanly on frame 2!
     let rem1 = flen1 - 11;
     check(sm_tr.consume_raw_bytes(rem1) == rem1, 363)?;
@@ -1303,6 +1396,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
     for seq in 0..8u64 {
         let _ = sm_tr.info(None, "b", "wrap_survivor", &[Field::u64("k", seq)]);
     }
+
     tb.clear();
     let mut big_out_raw = [const { MaybeUninit::<u8>::uninit() }; 1024];
     let mut big_out = ByteBuf::from_uninit_slice(&mut big_out_raw);
@@ -1325,10 +1419,12 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
                     carbyne_sys::mem::rfind_byte(sub, b'/') == Some(len - 1),
                     369,
                 )?;
+
                 if len > 1 {
                     sub[len - 1] = b'.';
                     check(carbyne_sys::mem::rfind_byte(sub, b'/') == Some(0), 370)?;
                 }
+
                 sub[0] = b'.';
             }
         }
@@ -1365,6 +1461,7 @@ fn test_slog_json_and_console() -> Result<(), i32> {
     let n_json = tr.drain_json(&mut out, &mut []).map_err(|_| 381)?;
     check(n_json == 1 && tr.is_empty(), 382)?;
     let js = core::str::from_utf8(out.as_bytes()).map_err(|_| 383)?;
+
     check(
         js == "{\"ts_ns\":42000,\"level\":\"WARN\",\"span\":7,\"target\":\"carbyne::http\",\"msg\":\"bad \\\"quote\\\"\\\\line\\n\\u0001\",\"status\":503,\"retry\":true,\"path\":\"/api/v1\"}\n",
         384,
@@ -1377,12 +1474,14 @@ fn test_slog_json_and_console() -> Result<(), i32> {
         "ready",
         &[Field::u64("port", 8080), Field::str("mode", "h2c")],
     );
+
     out.clear();
     let n_con = tr
         .drain_console(&mut out, &mut [], false)
         .map_err(|_| 385)?;
     check(n_con == 1, 386)?;
     let plain = core::str::from_utf8(out.as_bytes()).map_err(|_| 387)?;
+
     check(
         plain == "42000ns INFO  net: ready port=8080 mode=h2c\n",
         388,
@@ -1393,10 +1492,12 @@ fn test_slog_json_and_console() -> Result<(), i32> {
     let n_ansi = tr.drain_console(&mut out, &mut [], true).map_err(|_| 389)?;
     check(n_ansi == 1, 390)?;
     let colored = core::str::from_utf8(out.as_bytes()).map_err(|_| 391)?;
+
     check(
         colored.contains("\x1b[1;31mERROR\x1b[0m") && colored.contains("\x1b[36mcode\x1b[0m=-5"),
         392,
     )?;
+
     Ok(())
 }
 
@@ -1404,30 +1505,39 @@ fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = test_ipv4() {
         return code;
     }
+
     if let Err(code) = test_ipv6() {
         return code;
     }
+
     if let Err(code) = test_socket_addr_and_cidr_and_raw() {
         return code;
     }
+
     if let Err(code) = test_path_and_capabilities() {
         return code;
     }
+
     if let Err(code) = test_trace_sink() {
         return code;
     }
+
     if let Err(code) = test_slog_json_and_console() {
         return code;
     }
+
     if let Err(code) = test_deterministic_fuzz() {
         return code;
     }
+
     if let Err(code) = test_guard_page_boundaries(&args) {
         return code;
     }
+
     if let Err(code) = test_audit_regressions(&args) {
         return code;
     }
+
     let _ = carbyne_sys::write_stdout_all(b"domain_suite ok\n");
     0
 }

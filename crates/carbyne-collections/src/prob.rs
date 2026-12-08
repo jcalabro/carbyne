@@ -140,6 +140,7 @@ impl<'a> BloomFilter<'a> {
                 return false;
             }
         }
+
         true
     }
 
@@ -161,6 +162,7 @@ impl<'a> BloomFilter<'a> {
         if self.bits.len() != other.bits.len() || self.k != other.k || self.seed != other.seed {
             return Err(CapError);
         }
+
         self.bits.union_with(&other.bits);
         Ok(())
     }
@@ -175,6 +177,7 @@ impl<'a> BloomFilter<'a> {
 pub enum XorBuildError {
     /// Arena or scratch workspace lacked memory.
     Alloc(AllocError),
+
     /// Peeling did not converge (typically caused by duplicate keys in the input slice).
     PeelFailed,
 }
@@ -296,6 +299,7 @@ impl<'a> XorFilter<'a> {
                 if counts.get(slot).copied().unwrap_or(0) != 1 {
                     continue;
                 }
+
                 let k = xor_mask.get(slot).copied().unwrap_or(0);
                 let _ = stack_key.try_push(k);
                 #[allow(clippy::cast_possible_truncation)]
@@ -330,6 +334,7 @@ impl<'a> XorFilter<'a> {
                         *dst = fp ^ cur;
                     }
                 }
+
                 return Ok(Self {
                     fingerprints,
                     block_len,
@@ -354,19 +359,23 @@ impl<'a> XorFilter<'a> {
         for item in items {
             let _ = hashed.try_push(hash_item(seed, item));
         }
+
         hashed.as_mut_slice().sort_unstable();
         // Deduplicate sorted hashes in place.
         let mut unique_len = 0usize;
         let slice = hashed.as_mut_slice();
+
         for i in 0..slice.len() {
             let v = slice.get(i).copied().unwrap_or(0);
             if unique_len == 0 || slice.get(unique_len - 1) != Some(&v) {
                 if let Some(dst) = slice.get_mut(unique_len) {
                     *dst = v;
                 }
+
                 unique_len += 1;
             }
         }
+
         let unique = slice.get(..unique_len).unwrap_or(&[]);
         // Build into `arena` using remaining scratch checkpoint after `hashed`.
         let mut inner_sc = sc.checkpoint();
@@ -387,6 +396,7 @@ impl<'a> XorFilter<'a> {
         if self.empty {
             return false;
         }
+
         let (h0, h1, h2, fp) = xor8_hashes(key, self.seed, self.block_len);
         let f0 = self.fingerprints.get(h0).copied().unwrap_or(0);
         let f1 = self.fingerprints.get(h1).copied().unwrap_or(0);
@@ -428,6 +438,7 @@ impl<'a> HyperLogLog<'a> {
         let p = precision.clamp(4, 16);
         let m = 1usize << p;
         let registers = arena.alloc_zeroed::<u8>(m)?;
+
         Ok(Self {
             registers,
             precision: p,
@@ -460,6 +471,7 @@ impl<'a> HyperLogLog<'a> {
         let idx = (hash >> (64 - p)) as usize;
         let rem = (hash << p) | (1u64 << (p - 1));
         let rho = (rem.leading_zeros() + 1) as u8;
+
         if let Some(reg) = self.registers.get_mut(idx)
             && rho > *reg
         {
@@ -489,22 +501,26 @@ impl<'a> HyperLogLog<'a> {
             64 => 0.709,
             _ => 0.7213 / (1.0 + 1.079 / m_f),
         };
+
         let mut inv_sum = 0.0f64;
         let mut zeros = 0usize;
         for &r in self.registers.iter() {
             if r == 0 {
                 zeros += 1;
             }
+
             // Exact 2^(-r) via IEEE-754 exponent bits (`1023 - r`).
             let exp_bits = u64::from(1023u32.saturating_sub(u32::from(r))) << 52;
             inv_sum += f64::from_bits(exp_bits);
         }
+
         let raw_est = alpha * m_f * m_f / inv_sum;
         let est = if raw_est <= 2.5 * m_f && zeros > 0 {
             m_f * carbyne_math::libm::ln(m_f / (zeros as f64))
         } else {
             raw_est
         };
+
         if est <= 0.0 { 0 } else { (est + 0.5) as u64 }
     }
 
@@ -513,11 +529,13 @@ impl<'a> HyperLogLog<'a> {
         if self.precision != other.precision || self.seed != other.seed {
             return Err(CapError);
         }
+
         for (dst, &src) in self.registers.iter_mut().zip(other.registers.iter()) {
             if src > *dst {
                 *dst = src;
             }
         }
+
         Ok(())
     }
 }
@@ -557,6 +575,7 @@ impl<'a> CountMinSketch<'a> {
         let w = width.max(1);
         let len = d.checked_mul(w).ok_or(AllocError::LayoutOverflow)?;
         let counters = arena.alloc_zeroed::<u64>(len)?;
+
         Ok(Self {
             counters,
             depth: d,
@@ -607,6 +626,7 @@ impl<'a> CountMinSketch<'a> {
                 *c = c.saturating_add(count);
             }
         }
+
         self.total = self.total.saturating_add(count);
     }
 
@@ -617,6 +637,7 @@ impl<'a> CountMinSketch<'a> {
         let h1 = hash_item(self.seed, item);
         let h2 = splitmix64(h1 ^ self.seed) | 1;
         let mut min_val = u64::MAX;
+
         for row in 0..self.depth {
             let idx = self.row_col(h1, h2, row);
             if let Some(&c) = self.counters.get(idx)
@@ -625,6 +646,7 @@ impl<'a> CountMinSketch<'a> {
                 min_val = c;
             }
         }
+
         let target = min_val.saturating_add(count);
         for row in 0..self.depth {
             let idx = self.row_col(h1, h2, row);
@@ -634,6 +656,7 @@ impl<'a> CountMinSketch<'a> {
                 *c = target;
             }
         }
+
         self.total = self.total.saturating_add(count);
     }
 
@@ -644,6 +667,7 @@ impl<'a> CountMinSketch<'a> {
         let h1 = hash_item(self.seed, item);
         let h2 = splitmix64(h1 ^ self.seed) | 1;
         let mut min_val = u64::MAX;
+
         for row in 0..self.depth {
             let idx = self.row_col(h1, h2, row);
             if let Some(&c) = self.counters.get(idx)
@@ -652,6 +676,7 @@ impl<'a> CountMinSketch<'a> {
                 min_val = c;
             }
         }
+
         invariant!(min_val != u64::MAX || self.total == u64::MAX);
         min_val
     }
@@ -661,9 +686,11 @@ impl<'a> CountMinSketch<'a> {
         if self.depth != other.depth || self.width != other.width || self.seed != other.seed {
             return Err(CapError);
         }
+
         for (dst, &src) in self.counters.iter_mut().zip(other.counters.iter()) {
             *dst = dst.saturating_add(src);
         }
+
         self.total = self.total.saturating_add(other.total);
         Ok(())
     }

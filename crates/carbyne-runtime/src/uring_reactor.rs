@@ -39,6 +39,7 @@ impl UringReactorConfig {
         } else {
             shard.max_inflight_io
         };
+
         Self {
             shard,
             uring: UringConfig::new(max_io, shard.max_inflight_io),
@@ -104,6 +105,7 @@ impl<'a> UringReactor<'a> {
         if cfg.shard.initial_now == Instant::EPOCH {
             cfg.shard.initial_now = clock.now();
         }
+
         cfg.uring.max_inflight_ops = cfg.uring.max_inflight_ops.max(cfg.shard.max_inflight_io);
 
         // Probe and construct `LinuxUring` FIRST so `ENOSYS` fails cleanly before registering globals.
@@ -329,6 +331,7 @@ impl<'a> UringReactor<'a> {
             let _ = self.tick(true)?;
             ticks = ticks.wrapping_add(1);
         }
+
         Ok(ticks)
     }
 
@@ -392,14 +395,17 @@ impl<'a> UringReactor<'a> {
                     Err(err) => return Err(err),
                 }
             }
+
             let Some(staged_sqe) = self.ring.try_close_orphaned_open(orphan) else {
                 break;
             };
+
             let _ = self.executor.pop_orphaned_open();
             if staged_sqe {
                 self.pending_orphan_closes = self.pending_orphan_closes.wrapping_add(1);
             }
         }
+
         Ok(())
     }
 
@@ -415,9 +421,11 @@ impl<'a> UringReactor<'a> {
                     let _ = self.executor.consume_cancel_request();
                     continue;
                 }
+
                 // `synthetic_cqes` temporarily full; wait until next reap pass.
                 break;
             }
+
             if self.ring.sq_space_remaining() == 0 {
                 match self.ring.submit_nonblocking() {
                     Ok(_) => {}
@@ -425,6 +433,7 @@ impl<'a> UringReactor<'a> {
                     Err(err) => return Err(err),
                 }
             }
+
             if self.ring.push_async_cancel(cancel_key) {
                 let _ = self.executor.consume_cancel_request();
                 pushed = pushed.wrapping_add(1);
@@ -432,6 +441,7 @@ impl<'a> UringReactor<'a> {
                 break;
             }
         }
+
         Ok(pushed)
     }
 
@@ -444,12 +454,15 @@ impl<'a> UringReactor<'a> {
         if !ignore_dropped_overflow && self.ring.cq_overflow_count() > 0 {
             return Err(Errno::ENOMEM);
         }
+
         if let Some(pool) = self.foreign_pool {
             let _ = pool.reap_foreign();
         }
+
         if let Some(smp) = &self.smp_binding {
             let _ = smp.poll_inbound();
         }
+
         let _ = self.executor.drain_external_wakers();
         let ms_headroom = self.executor.available_multishot_nodes();
         let budget = self.max_reap_per_tick.min(ms_headroom.max(1));
@@ -462,16 +475,19 @@ impl<'a> UringReactor<'a> {
             let Some(buf_window) = self.cqe_scratch.get_mut(..rem) else {
                 break;
             };
+
             let n = self.ring.reap_batch(buf_window)?;
             if n == 0 {
                 break;
             }
+
             if let Some(got) = buf_window.get_mut(..n) {
                 let mut out_idx = 0usize;
                 for i in 0..got.len() {
                     let Some(&cqe) = got.get(i) else {
                         continue;
                     };
+
                     if cqe.user_data == Completion::INTERNAL_ORPHAN_CLOSE_USER_DATA {
                         self.pending_orphan_closes = self.pending_orphan_closes.saturating_sub(1);
                     } else if (cqe.user_data & LinuxUring::MSG_RING_SENT_MASK)
@@ -489,15 +505,18 @@ impl<'a> UringReactor<'a> {
                         if let Some(dst_slot) = got.get_mut(out_idx) {
                             *dst_slot = cqe;
                         }
+
                         out_idx = out_idx.wrapping_add(1);
                     }
                 }
+
                 if let Some(exec_slice) = got.get(..out_idx)
                     && !exec_slice.is_empty()
                 {
                     let _ = self.ring.reap_into_executor(&mut self.executor, exec_slice);
                 }
             }
+
             total_reaped = total_reaped.wrapping_add(n);
             if n < rem {
                 break;
@@ -512,6 +531,7 @@ impl<'a> UringReactor<'a> {
         if !self.disk_sched.is_enabled() {
             return;
         }
+
         let grp_cnt = self.executor.ctx().sched_group_count();
         while self.synced_groups < grp_cnt {
             if let Some(gid) = SchedGroupId::from_raw(self.synced_groups)
@@ -519,6 +539,7 @@ impl<'a> UringReactor<'a> {
             {
                 self.disk_sched.set_group_shares(gid, cfg.shares);
             }
+
             self.synced_groups = self.synced_groups.wrapping_add(1);
         }
     }
@@ -533,15 +554,18 @@ impl<'a> UringReactor<'a> {
                     Err(Errno::EBUSY) => break,
                     Err(err) => return Err(err),
                 }
+
                 if self.ring.sq_space_remaining() == 0 {
                     break;
                 }
             }
+
             let batch_limit = if self.disk_sched.is_enabled() {
                 64
             } else {
                 self.ring.sq_space_remaining().min(64)
             };
+
             if batch_limit == 0 {
                 break;
             }
@@ -549,6 +573,7 @@ impl<'a> UringReactor<'a> {
             let mut stalled = false;
             let ring = &mut *self.ring;
             let ds = &mut self.disk_sched;
+
             let n = self.executor.try_flush_staged_io(batch_limit, |view| {
                 if ds.should_schedule(&view.submission.op) {
                     if ds.enqueue(&view) {
@@ -561,6 +586,7 @@ impl<'a> UringReactor<'a> {
                     if ring.sq_space_remaining() == 0 {
                         let _ = ring.submit_nonblocking();
                     }
+
                     if ring.push_staged_op(&view) {
                         pushed = pushed.wrapping_add(1);
                         true
@@ -570,6 +596,7 @@ impl<'a> UringReactor<'a> {
                     }
                 }
             });
+
             if n == 0 || stalled {
                 break;
             }
@@ -583,13 +610,16 @@ impl<'a> UringReactor<'a> {
                         Err(Errno::EBUSY) => break,
                         Err(err) => return Err(err),
                     }
+
                     if self.ring.sq_space_remaining() == 0 {
                         break;
                     }
                 }
+
                 let Some(op) = self.disk_sched.pop_admissible() else {
                     break;
                 };
+
                 if self.ring.push_raw_op(
                     op.key,
                     &op.submission,
@@ -605,6 +635,7 @@ impl<'a> UringReactor<'a> {
                         Err(Errno::EAGAIN),
                         carbyne_io::CompletionFlags::NONE,
                     ));
+
                     let _ = self.disk_sched.enqueue_raw(
                         op.key,
                         op.submission,
@@ -612,6 +643,7 @@ impl<'a> UringReactor<'a> {
                         op.dma_len,
                         op.buf_index,
                     );
+
                     break;
                 }
             }
@@ -620,6 +652,7 @@ impl<'a> UringReactor<'a> {
         if let Some(smp) = &self.smp_binding {
             let _ = smp.flush_outbound(self.ring);
         }
+
         self.drain_orphaned_opens()?;
         Ok(pushed)
     }
@@ -639,6 +672,7 @@ impl<'a> UringReactor<'a> {
                     Err(err) => return Err(err),
                 }
             }
+
             return Ok(());
         }
 
@@ -646,6 +680,7 @@ impl<'a> UringReactor<'a> {
         let active_tasks = self.executor.ctx().active_tasks();
         let keep_parking_on_smp =
             park_on_smp && self.smp_binding.as_ref().is_some_and(|s| !s.is_shutdown());
+
         if !keep_parking_on_smp
             && active_tasks == 0
             && live_io == 0
@@ -658,6 +693,7 @@ impl<'a> UringReactor<'a> {
                     Err(err) => return Err(err),
                 }
             }
+
             return Ok(());
         }
 
@@ -692,6 +728,7 @@ impl<'a> UringReactor<'a> {
                     Err(err) => return Err(err),
                 }
             }
+
             return Ok(());
         }
 
@@ -699,6 +736,7 @@ impl<'a> UringReactor<'a> {
         if let Some(smp) = &self.smp_binding {
             smp.finish_sleep();
         }
+
         match enter_res {
             Ok(_) | Err(Errno::EBUSY) => Ok(()),
             Err(err) => Err(err),

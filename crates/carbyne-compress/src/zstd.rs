@@ -32,6 +32,7 @@ const LL_BASE: [u32; 36] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
     128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 ];
+
 const LL_BITS: [u8; 36] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
     12, 13, 14, 15, 16,
@@ -43,6 +44,7 @@ const ML_BASE: [u32; 53] = [
     28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027,
     2051, 4099, 8195, 16387, 32771, 65539,
 ];
+
 const ML_BITS: [u8; 53] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
@@ -50,17 +52,20 @@ const ML_BITS: [u8; 53] = [
 
 // RFC 8878 Section 3.1.1.3.2.2 predefined FSE default probability distributions
 const LL_DEFAULT_LOG: u8 = 6;
+
 const LL_DEFAULT_DIST: [i16; 36] = [
     4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
     -1, -1, -1, -1,
 ];
 
 const OF_DEFAULT_LOG: u8 = 5;
+
 const OF_DEFAULT_DIST: [i16; 29] = [
     1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
 ];
 
 const ML_DEFAULT_LOG: u8 = 6;
+
 const ML_DEFAULT_DIST: [i16; 53] = [
     1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
@@ -72,6 +77,7 @@ const ML_DEFAULT_DIST: [i16; 53] = [
 
 struct RevBitReader<'a> {
     data: &'a [u8],
+
     /// Number of unread bits remaining from the start of `data`.
     bits_left: usize,
 }
@@ -82,6 +88,7 @@ impl<'a> RevBitReader<'a> {
         if last == 0 {
             return Err(CompressError::CorruptData);
         }
+
         let lz = last.leading_zeros() as usize;
         // Total bits = data.len() * 8 - (lz + 1) to strip the sentinel 1-bit and leading zeros.
         let bits_left = data
@@ -104,9 +111,11 @@ impl<'a> RevBitReader<'a> {
         if n_usize == 0 {
             return Ok(0);
         }
+
         if n_usize > self.bits_left || n_usize > 32 {
             return Err(CompressError::CorruptData);
         }
+
         let new_left = self.bits_left - n_usize;
         self.bits_left = new_left;
 
@@ -123,13 +132,16 @@ impl<'a> RevBitReader<'a> {
                     a |= u64::from(b) << (i * 8);
                 }
             }
+
             a
         };
+
         let mask = if n_usize == 32 {
             u64::from(u32::MAX)
         } else {
             (1u64 << n_usize) - 1
         };
+
         Ok(((acc >> bit_off) & mask) as u32)
     }
 
@@ -140,10 +152,12 @@ impl<'a> RevBitReader<'a> {
         if self.bits_left == 0 {
             return 0;
         }
+
         let avail = self.bits_left.min(n_usize);
         let start = self.bits_left - avail;
         let byte_idx = start >> 3;
         let bit_off = start & 7;
+
         let acc = if let Some(chunk) = self.data.get(byte_idx..byte_idx + 8)
             && let Ok(arr) = <[u8; 8]>::try_from(chunk)
         {
@@ -155,8 +169,10 @@ impl<'a> RevBitReader<'a> {
                     a |= u64::from(b) << (i * 8);
                 }
             }
+
             a
         };
+
         let val = ((acc >> bit_off) & ((1u64 << avail) - 1)) as u32;
         val << (n_usize - avail)
     }
@@ -167,6 +183,7 @@ impl<'a> RevBitReader<'a> {
         if n_usize > self.bits_left {
             return Err(CompressError::CorruptData);
         }
+
         self.bits_left -= n_usize;
         Ok(())
     }
@@ -212,6 +229,7 @@ impl FseTable {
             num_bits: 0,
             baseline: 0,
         };
+
         t
     }
 
@@ -219,6 +237,7 @@ impl FseTable {
         if usize::from(accuracy_log) > MAX_FSE_LOG {
             return Err(CompressError::CorruptData);
         }
+
         let table_size = 1usize << accuracy_log;
         let table_mask = table_size - 1;
         let step = (table_size >> 1) + (table_size >> 3) + 3;
@@ -236,23 +255,28 @@ impl FseTable {
                 if high_threshold == 0 {
                     return Err(CompressError::CorruptData);
                 }
+
                 high_threshold -= 1;
                 if let Some(e) = t.entries.get_mut(high_threshold) {
                     e.symbol = sym as u8;
                 }
+
                 if let Some(sn) = sym_next.get_mut(sym) {
                     *sn = 1;
                 }
+
                 total_prob += 1;
             } else if prob > 0 {
                 if let Some(sn) = sym_next.get_mut(sym) {
                     *sn = prob as u16;
                 }
+
                 total_prob += i32::from(prob);
             } else if prob < -1 {
                 return Err(CompressError::CorruptData);
             }
         }
+
         if total_prob != table_size as i32 {
             return Err(CompressError::CorruptData);
         }
@@ -263,10 +287,12 @@ impl FseTable {
             if prob <= 0 {
                 continue;
             }
+
             for _ in 0..prob {
                 if let Some(e) = t.entries.get_mut(pos) {
                     e.symbol = sym as u8;
                 }
+
                 loop {
                     pos = (pos + step) & table_mask;
                     if pos < high_threshold {
@@ -275,6 +301,7 @@ impl FseTable {
                 }
             }
         }
+
         if pos != 0 {
             return Err(CompressError::CorruptData);
         }
@@ -286,14 +313,17 @@ impl FseTable {
             if next_state == 0 {
                 return Err(CompressError::CorruptData);
             }
+
             if let Some(sn) = sym_next.get_mut(sym) {
                 *sn = next_state + 1;
             }
+
             let high_bit = next_state.ilog2();
             let nb = accuracy_log.saturating_sub(high_bit as u8);
             let baseline = ((u32::from(next_state) << nb) as usize)
                 .checked_sub(table_size)
                 .ok_or(CompressError::CorruptData)? as u16;
+
             if let Some(e) = t.entries.get_mut(i) {
                 e.num_bits = nb;
                 e.baseline = baseline;
@@ -312,23 +342,28 @@ impl FseTable {
         if src.is_empty() {
             return Err(CompressError::UnexpectedEof);
         }
+
         let mut bit_pos = 0usize;
         let read_fwd = |pos: &mut usize, n: u32| -> Result<u32, CompressError> {
             if n == 0 {
                 return Ok(0);
             }
+
             let end_bit = *pos + (n as usize);
             if end_bit > src.len() * 8 {
                 return Err(CompressError::UnexpectedEof);
             }
+
             let byte_idx = *pos >> 3;
             let bit_off = *pos & 7;
             let mut acc = 0u64;
+
             for i in 0..5 {
                 if let Some(&b) = src.get(byte_idx + i) {
                     acc |= u64::from(b) << (i * 8);
                 }
             }
+
             *pos = end_bit;
             Ok(((acc >> bit_off) & ((1u64 << n) - 1)) as u32)
         };
@@ -355,6 +390,7 @@ impl FseTable {
                         break;
                     }
                 }
+
                 sym = sym.saturating_add(zeros);
                 if sym > max_sym {
                     return Err(CompressError::CorruptData);
@@ -364,6 +400,7 @@ impl FseTable {
             let max_val = (2 * threshold - 1) - remaining;
             let small_bits = nb_bits - 1;
             let low = read_fwd(&mut bit_pos, small_bits)? as i32;
+
             let raw_val = if low < max_val {
                 low
             } else {
@@ -382,9 +419,11 @@ impl FseTable {
             if remaining < 1 {
                 return Err(CompressError::CorruptData);
             }
+
             if let Some(p) = probs.get_mut(sym) {
                 *p = prob as i16;
             }
+
             prev_was_zero = prob == 0;
             sym += 1;
 
@@ -397,6 +436,7 @@ impl FseTable {
         if remaining != 1 {
             return Err(CompressError::CorruptData);
         }
+
         let consumed = bit_pos.div_ceil(8);
         let table = Self::build_from_probs(probs.get(..sym).unwrap_or(&[]), accuracy_log)?;
         Ok((table, consumed))
@@ -444,6 +484,7 @@ impl ZstdHuffTable {
             let payload = src
                 .get(1..1 + bytes_needed)
                 .ok_or(CompressError::UnexpectedEof)?;
+
             for i in 0..nw {
                 let b = payload.get(i / 2).copied().unwrap_or(0);
                 let w = if (i & 1) == 0 { b >> 4 } else { b & 0x0f };
@@ -451,6 +492,7 @@ impl ZstdHuffTable {
                     *slot = w;
                 }
             }
+
             (nw, 1 + bytes_needed)
         } else {
             let comp_len = usize::from(hdr);
@@ -468,10 +510,12 @@ impl ZstdHuffTable {
                 if count >= 255 {
                     return Err(CompressError::CorruptData);
                 }
+
                 let e1 = fse.entry(state1);
                 if let Some(slot) = weights.get_mut(count) {
                     *slot = e1.symbol;
                 }
+
                 count += 1;
                 if rbr.bits_remaining() < usize::from(e1.num_bits) {
                     // Emit final state2 symbol and stop.
@@ -479,29 +523,36 @@ impl ZstdHuffTable {
                     if let Some(slot) = weights.get_mut(count) {
                         *slot = e2.symbol;
                     }
+
                     count += 1;
                     break;
                 }
+
                 state1 = usize::from(e1.baseline) + rbr.read_bits(e1.num_bits)? as usize;
 
                 if count >= 255 {
                     return Err(CompressError::CorruptData);
                 }
+
                 let e2 = fse.entry(state2);
                 if let Some(slot) = weights.get_mut(count) {
                     *slot = e2.symbol;
                 }
+
                 count += 1;
                 if rbr.bits_remaining() < usize::from(e2.num_bits) {
                     let e1_last = fse.entry(state1);
                     if let Some(slot) = weights.get_mut(count) {
                         *slot = e1_last.symbol;
                     }
+
                     count += 1;
                     break;
                 }
+
                 state2 = usize::from(e2.baseline) + rbr.read_bits(e2.num_bits)? as usize;
             }
+
             (count, 1 + comp_len)
         };
 
@@ -514,27 +565,33 @@ impl ZstdHuffTable {
             if usize::from(w) > MAX_HUFF_BITS {
                 return Err(CompressError::CorruptData);
             }
+
             if w > 0 {
                 weight_sum += 1u32 << (w - 1);
             }
         }
+
         if weight_sum == 0 {
             return Err(CompressError::CorruptData);
         }
+
         let max_bits = (32 - weight_sum.leading_zeros()) as u8;
         if usize::from(max_bits) > MAX_HUFF_BITS {
             return Err(CompressError::CorruptData);
         }
+
         let left = (1u32 << max_bits)
             .checked_sub(weight_sum)
             .ok_or(CompressError::CorruptData)?;
         if left == 0 || !left.is_power_of_two() {
             return Err(CompressError::CorruptData);
         }
+
         let last_weight = (left.trailing_zeros() + 1) as u8;
         if let Some(slot) = weights.get_mut(num_weights) {
             *slot = last_weight;
         }
+
         let total_syms = num_weights + 1;
 
         // Build direct `1 << max_bits` lookup table (RFC 8878 Section 4.2.1).
@@ -553,9 +610,11 @@ impl ZstdHuffTable {
             if let Some(ri) = rank_idx.get_mut(w) {
                 *ri = idx;
             }
+
             let cnt = usize::from(rank_count.get(w).copied().unwrap_or(0));
             idx += cnt << (w - 1);
         }
+
         if idx != (1usize << max_bits) {
             return Err(CompressError::CorruptData);
         }
@@ -566,6 +625,7 @@ impl ZstdHuffTable {
             if w == 0 {
                 continue;
             }
+
             let wu = usize::from(w);
             let nb_bits = max_bits + 1 - w;
             let span = 1usize << (wu - 1);
@@ -573,10 +633,12 @@ impl ZstdHuffTable {
             if let Some(ri) = rank_idx.get_mut(wu) {
                 *ri = start + span;
             }
+
             let entry = HuffEntry {
                 sym: sym as u8,
                 nb_bits,
             };
+
             if let Some(dst) = table.entries.get_mut(start..start + span) {
                 dst.fill(entry);
             }
@@ -589,6 +651,7 @@ impl ZstdHuffTable {
         if self.max_bits == 0 {
             return Err(CompressError::CorruptData);
         }
+
         let mut rbr = RevBitReader::new(stream)?;
         let mb = self.max_bits;
         for out_b in dst.iter_mut() {
@@ -597,12 +660,15 @@ impl ZstdHuffTable {
             if entry.nb_bits == 0 {
                 return Err(CompressError::CorruptData);
             }
+
             rbr.consume(entry.nb_bits)?;
             *out_b = entry.sym;
         }
+
         if rbr.bits_remaining() != 0 {
             return Err(CompressError::CorruptData);
         }
+
         Ok(())
     }
 }
@@ -623,6 +689,7 @@ pub fn zstd_decompress_in(
     if src.len() < 4 {
         return Err(CompressError::UnexpectedEof);
     }
+
     // Carve reusable literals scratch bounded by `max_output_len` (`<= 128 KiB`) in a checkpointed scope.
     let mut sc = arena.checkpoint();
     let lit_buf = sc.alloc_zeroed::<u8>(MAX_BLOCK_SIZE.min(max_output_len).max(1))?;
@@ -642,6 +709,7 @@ pub fn zstd_decompress_with_scratch(
     if src.len() < 4 {
         return Err(CompressError::UnexpectedEof);
     }
+
     if lit_buf.len() < MAX_BLOCK_SIZE.min(max_output_len).max(1) {
         return Err(CompressError::Alloc);
     }
@@ -669,6 +737,7 @@ pub fn zstd_decompress_with_scratch(
             if pos > src.len() {
                 return Err(CompressError::UnexpectedEof);
             }
+
             continue;
         }
 
@@ -681,6 +750,7 @@ pub fn zstd_decompress_with_scratch(
         if (fhd & 0x08) != 0 {
             return Err(CompressError::InvalidHeader); // reserved bit must be 0
         }
+
         let fcs_flag = fhd >> 6;
         let single_segment = (fhd & 0x20) != 0;
         let content_checksum = (fhd & 0x04) != 0;
@@ -705,6 +775,7 @@ pub fn zstd_decompress_with_scratch(
             2 => 2,
             _ => 4,
         };
+
         if dict_id_len > 0 {
             // Custom dictionaries unsupported; ensure bytes exist and reject cleanly.
             let _ = src
@@ -750,6 +821,7 @@ pub fn zstd_decompress_with_scratch(
             if fcs > max_output_len as u64 {
                 return Err(CompressError::OutputLimitExceeded);
             }
+
             if single_segment {
                 window_size = fcs;
             }
@@ -784,6 +856,7 @@ pub fn zstd_decompress_with_scratch(
                     if block_size > MAX_BLOCK_SIZE {
                         return Err(CompressError::CorruptData);
                     }
+
                     let raw = src
                         .get(pos..pos + block_size)
                         .ok_or(CompressError::UnexpectedEof)?;
@@ -791,6 +864,7 @@ pub fn zstd_decompress_with_scratch(
                     if out.len().saturating_add(raw.len()) > max_total {
                         return Err(CompressError::OutputLimitExceeded);
                     }
+
                     let _ = out
                         .put_slice(raw)
                         .map_err(|_| CompressError::OutputTooSmall)?;
@@ -800,11 +874,13 @@ pub fn zstd_decompress_with_scratch(
                     if block_size > MAX_BLOCK_SIZE {
                         return Err(CompressError::CorruptData);
                     }
+
                     let byte = src.get(pos).copied().ok_or(CompressError::UnexpectedEof)?;
                     pos += 1;
                     if out.len().saturating_add(block_size) > max_total {
                         return Err(CompressError::OutputLimitExceeded);
                     }
+
                     let fill = [byte; 32];
                     let mut rem = block_size;
                     while rem >= 32 {
@@ -813,6 +889,7 @@ pub fn zstd_decompress_with_scratch(
                             .map_err(|_| CompressError::OutputTooSmall)?;
                         rem -= 32;
                     }
+
                     if rem > 0 {
                         let _ = out
                             .put_slice(fill.get(..rem).unwrap_or(&[]))
@@ -824,6 +901,7 @@ pub fn zstd_decompress_with_scratch(
                     if block_size > MAX_BLOCK_SIZE {
                         return Err(CompressError::CorruptData);
                     }
+
                     let block = src
                         .get(pos..pos + block_size)
                         .ok_or(CompressError::UnexpectedEof)?;
@@ -856,6 +934,7 @@ pub fn zstd_decompress_with_scratch(
         {
             return Err(CompressError::CorruptData);
         }
+
         if content_checksum {
             let chk_b: [u8; 4] = src
                 .get(pos..pos + 4)
@@ -912,13 +991,16 @@ fn decode_compressed_block(
                     )
                 }
             };
+
             bp += hdr_len;
             if regen_size > MAX_BLOCK_SIZE {
                 return Err(CompressError::CorruptData);
             }
+
             if regen_size > max_total.saturating_sub(out.len()) || regen_size > lit_buf.len() {
                 return Err(CompressError::OutputLimitExceeded);
             }
+
             if lit_type == 0 {
                 let raw = block
                     .get(bp..bp + regen_size)
@@ -934,6 +1016,7 @@ fn decode_compressed_block(
                     d.fill(byte);
                 }
             }
+
             regen_size
         }
         2 | 3 => {
@@ -986,13 +1069,16 @@ fn decode_compressed_block(
                     )
                 }
             };
+
             bp += hdr_len;
             if regen_size > MAX_BLOCK_SIZE {
                 return Err(CompressError::CorruptData);
             }
+
             if regen_size > max_total.saturating_sub(out.len()) || regen_size > lit_buf.len() {
                 return Err(CompressError::OutputLimitExceeded);
             }
+
             let payload = block
                 .get(bp..bp + comp_size)
                 .ok_or(CompressError::UnexpectedEof)?;
@@ -1005,6 +1091,7 @@ fn decode_compressed_block(
             } else {
                 payload
             };
+
             let tbl = huff_table.as_ref().ok_or(CompressError::CorruptData)?;
 
             if four_streams {
@@ -1023,6 +1110,7 @@ fn decode_compressed_block(
                 if off4 > streams_data.len() {
                     return Err(CompressError::CorruptData);
                 }
+
                 let q = regen_size.div_ceil(4);
                 let d1_end = q.min(regen_size);
                 let d2_end = (q * 2).min(regen_size);
@@ -1032,14 +1120,17 @@ fn decode_compressed_block(
                     streams_data.get(off1..off2).unwrap_or(&[]),
                     lit_buf.get_mut(0..d1_end).unwrap_or(&mut []),
                 )?;
+
                 tbl.decode_stream(
                     streams_data.get(off2..off3).unwrap_or(&[]),
                     lit_buf.get_mut(d1_end..d2_end).unwrap_or(&mut []),
                 )?;
+
                 tbl.decode_stream(
                     streams_data.get(off3..off4).unwrap_or(&[]),
                     lit_buf.get_mut(d2_end..d3_end).unwrap_or(&mut []),
                 )?;
+
                 tbl.decode_stream(
                     streams_data.get(off4..).unwrap_or(&[]),
                     lit_buf.get_mut(d3_end..regen_size).unwrap_or(&mut []),
@@ -1050,6 +1141,7 @@ fn decode_compressed_block(
                     .ok_or(CompressError::CorruptData)?;
                 tbl.decode_stream(streams_data, dst)?;
             }
+
             regen_size
         }
         _ => return Err(CompressError::CorruptData),
@@ -1080,6 +1172,7 @@ fn decode_compressed_block(
         if out.len().saturating_add(lit_len) > max_total {
             return Err(CompressError::OutputLimitExceeded);
         }
+
         let _ = out
             .put_slice(lit_buf.get(..lit_len).unwrap_or(&[]))
             .map_err(|_| CompressError::OutputTooSmall)?;
@@ -1091,6 +1184,7 @@ fn decode_compressed_block(
     if (modes & 0x03) != 0 {
         return Err(CompressError::CorruptData); // reserved bits must be 0
     }
+
     let ll_mode = (modes >> 6) & 3;
     let of_mode = (modes >> 4) & 3;
     let ml_mode = (modes >> 2) & 3;
@@ -1106,6 +1200,7 @@ fn decode_compressed_block(
         35,
         9,
     )?;
+
     load_seq_table(
         of_mode,
         block,
@@ -1116,6 +1211,7 @@ fn decode_compressed_block(
         31,
         8,
     )?;
+
     load_seq_table(
         ml_mode,
         block,
@@ -1195,6 +1291,7 @@ fn decode_compressed_block(
                     if off == 0 {
                         return Err(CompressError::CorruptData);
                     }
+
                     rep[2] = rep[1];
                     rep[1] = rep[0];
                     rep[0] = off;
@@ -1225,9 +1322,11 @@ fn decode_compressed_block(
         if lit_end > lit_len {
             return Err(CompressError::CorruptData);
         }
+
         if out.len().saturating_add(lit_take) > max_total {
             return Err(CompressError::OutputLimitExceeded);
         }
+
         let _ = out
             .put_slice(lit_buf.get(lit_pos..lit_end).unwrap_or(&[]))
             .map_err(|_| CompressError::OutputTooSmall)?;
@@ -1237,6 +1336,7 @@ fn decode_compressed_block(
         if actual_offset == 0 || actual_offset > produced_in_frame || actual_offset > max_dist {
             return Err(CompressError::CorruptData);
         }
+
         copy_match(out, actual_offset, match_len, max_total)?;
     }
 
@@ -1250,6 +1350,7 @@ fn decode_compressed_block(
         if out.len().saturating_add(rem_lits) > max_total {
             return Err(CompressError::OutputLimitExceeded);
         }
+
         let _ = out
             .put_slice(lit_buf.get(lit_pos..lit_len).unwrap_or(&[]))
             .map_err(|_| CompressError::OutputTooSmall)?;
@@ -1282,6 +1383,7 @@ fn load_seq_table(
             if usize::from(sym) > max_sym {
                 return Err(CompressError::CorruptData);
             }
+
             *slot = Some(FseTable::build_rle(sym));
         }
         2 => {
@@ -1296,6 +1398,7 @@ fn load_seq_table(
             }
         }
     }
+
     Ok(())
 }
 
@@ -1315,12 +1418,14 @@ fn encode_ll(ll: u32) -> (u8, u32, u8) {
     if ll < 16 {
         return (ll as u8, 0, 0);
     }
+
     for i in (16..LL_BASE.len()).rev() {
         let base = LL_BASE.get(i).copied().unwrap_or(0);
         if ll >= base {
             return (i as u8, ll - base, LL_BITS.get(i).copied().unwrap_or(0));
         }
     }
+
     (0, 0, 0)
 }
 
@@ -1330,12 +1435,14 @@ fn encode_ml(ml: u32) -> (u8, u32, u8) {
     if ml < 35 {
         return ((ml - 3) as u8, 0, 0);
     }
+
     for i in (32..ML_BASE.len()).rev() {
         let base = ML_BASE.get(i).copied().unwrap_or(3);
         if ml >= base {
             return (i as u8, ml - base, ML_BITS.get(i).copied().unwrap_or(0));
         }
     }
+
     (0, 0, 0)
 }
 
@@ -1361,6 +1468,7 @@ fn fse_encode_step(table: &FseTable, sym: u8, next_state: usize) -> Option<(usiz
             }
         }
     }
+
     None
 }
 
@@ -1406,6 +1514,7 @@ pub fn zstd_compress_in(
     } else {
         (3u8, 8usize)
     };
+
     let fhd = (fcs_flag << 6) | 0x20 | 0x04;
     out.put_u8(fhd).map_err(|_| CompressError::OutputTooSmall)?;
     match fcs_bytes_len {
@@ -1511,6 +1620,7 @@ pub fn zstd_compress_in(
                 if let Some(slot) = ht.get_mut(h) {
                     *slot = (ip + 1) as u32;
                 }
+
                 if cand != 0 {
                     let cpos = (cand - 1) as usize;
                     if ip > cpos && read_u32_zstd(block, cpos) == seq4 {
@@ -1522,6 +1632,7 @@ pub fn zstd_compress_in(
                         } else {
                             0
                         };
+
                         let ll = ip - anchor;
                         if ll > 0
                             && let (Some(d), Some(s)) =
@@ -1530,6 +1641,7 @@ pub fn zstd_compress_in(
                             d.copy_from_slice(s);
                             lit_len += ll;
                         }
+
                         let dist = ip - cpos;
                         // Encode repeat offset when possible for higher ratio.
                         let offset_val = if ll > 0 && dist == rep[0] {
@@ -1557,12 +1669,14 @@ pub fn zstd_compress_in(
                                 match_len: mlen as u32,
                             };
                         }
+
                         seq_len += 1;
                         ip += mlen;
                         anchor = ip;
                         continue;
                     }
                 }
+
                 ip += 1;
             }
 
@@ -1650,6 +1764,7 @@ fn encode_compressed_block(
             .put_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8])
             .map_err(|_| CompressError::OutputTooSmall)?;
     }
+
     let _ = out
         .put_slice(lits)
         .map_err(|_| CompressError::OutputTooSmall)?;
@@ -1691,10 +1806,12 @@ fn encode_compressed_block(
         bw.write_bits(u64::from(ll_ex), u32::from(ll_b))
             .map_err(|_| CompressError::OutputTooSmall)?;
     }
+
     if ml_b > 0 {
         bw.write_bits(u64::from(ml_ex), u32::from(ml_b))
             .map_err(|_| CompressError::OutputTooSmall)?;
     }
+
     if of_b > 0 {
         bw.write_bits(u64::from(of_ex), u32::from(of_b))
             .map_err(|_| CompressError::OutputTooSmall)?;
@@ -1719,22 +1836,27 @@ fn encode_compressed_block(
             bw.write_bits(u64::from(of_fse_bits), u32::from(of_fse_nb))
                 .map_err(|_| CompressError::OutputTooSmall)?;
         }
+
         if ml_fse_nb > 0 {
             bw.write_bits(u64::from(ml_fse_bits), u32::from(ml_fse_nb))
                 .map_err(|_| CompressError::OutputTooSmall)?;
         }
+
         if ll_fse_nb > 0 {
             bw.write_bits(u64::from(ll_fse_bits), u32::from(ll_fse_nb))
                 .map_err(|_| CompressError::OutputTooSmall)?;
         }
+
         if lb > 0 {
             bw.write_bits(u64::from(lex), u32::from(lb))
                 .map_err(|_| CompressError::OutputTooSmall)?;
         }
+
         if mb > 0 {
             bw.write_bits(u64::from(mex), u32::from(mb))
                 .map_err(|_| CompressError::OutputTooSmall)?;
         }
+
         if ob > 0 {
             bw.write_bits(u64::from(oex), u32::from(ob))
                 .map_err(|_| CompressError::OutputTooSmall)?;

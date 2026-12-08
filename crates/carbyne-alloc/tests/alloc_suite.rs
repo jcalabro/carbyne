@@ -80,6 +80,7 @@ fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
         MemoryMap::new(0, args).err() == Some(MapError::InvalidSize),
         14,
     )?;
+
     check(
         MemoryMap::new(usize::MAX, args).err() == Some(MapError::InvalidSize),
         15,
@@ -101,6 +102,7 @@ fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
     let mut bad_huge = MapConfig::for_args(args);
     bad_huge.huge_pages = HugePagePolicy::Explicit2Mb;
     bad_huge.guard = GuardPolicy::Pages(1);
+
     check(
         MemoryMap::with_config(2 * 1024 * 1024, bad_huge).err() == Some(MapError::InvalidConfig),
         18,
@@ -109,6 +111,7 @@ fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
     let mut bad_huge_ps = MapConfig::for_page_size(4 * 1024 * 1024);
     bad_huge_ps.huge_pages = HugePagePolicy::Explicit2Mb;
     bad_huge_ps.guard = GuardPolicy::None;
+
     check(
         MemoryMap::with_config(4 * 1024 * 1024, bad_huge_ps).err() == Some(MapError::InvalidConfig),
         18,
@@ -136,11 +139,13 @@ fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
     cfg_64k_unguarded.huge_pages = HugePagePolicy::None;
     let mut map_c = MemoryMap::with_config(65_536, cfg_64k_unguarded).map_err(|_| 201)?;
     check(map_c.alignment() == Align::PAGE_64K, 202)?;
+
     {
         let mut c = map_c.arena();
         let sc = c.alloc_zeroed::<u8>(65_536).map_err(|_| 203)?;
         check(sc.as_ptr().addr().is_multiple_of(65_536), 204)?;
     }
+
     map_c.unmap().map_err(|_| 205)?;
 
     let mut cfg_64k_128k = MapConfig::for_page_size(65_536);
@@ -149,11 +154,13 @@ fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
     cfg_64k_128k.min_align = Align::new(131_072).ok_or(206)?;
     let mut map_d = MemoryMap::with_config(65_536, cfg_64k_128k).map_err(|_| 207)?;
     check(map_d.alignment().as_usize() == 131_072, 208)?;
+
     {
         let mut d = map_d.arena();
         let sd = d.alloc_zeroed::<u8>(65_536).map_err(|_| 209)?;
         check(sd.as_ptr().addr().is_multiple_of(131_072), 210)?;
     }
+
     map_d.unmap().map_err(|_| 211)?;
 
     {
@@ -196,6 +203,7 @@ fn run_prefaulted_2mb_pass(args: &ProcessArgs) -> Result<(u64, u64), i32> {
             i += step;
         }
     }
+
     let faults_after = carbyne_sys::page_fault_counts().map_err(|_| 38)?;
 
     // Reuse root `map.arena()` after previous arena ended: dirty pages must still zero cleanly!
@@ -235,6 +243,7 @@ fn test_zero_page_faults_and_root_reuse(args: &ProcessArgs) -> Result<(), i32> {
             check(buf.iter().all(|&w| w == 0), 216)?;
             buf[0] = 0x55aa;
         }
+
         check(!root.is_virgin_zeroed(), 217)?;
         {
             let mut cp2 = root.checkpoint();
@@ -243,6 +252,7 @@ fn test_zero_page_faults_and_root_reuse(args: &ProcessArgs) -> Result<(), i32> {
             check(buf[0] == 0, 220)?;
         }
     }
+
     virgin_map.unmap().map_err(|_| 221)?;
 
     Ok(())
@@ -287,6 +297,7 @@ fn test_zst_and_empty_slices(args: &ProcessArgs) -> Result<(), i32> {
         empty_pool.capacity() == 0 && empty_pool.available() == 0,
         63,
     )?;
+
     check(empty_pool.acquire_one(1).is_none(), 64)?;
 
     let zst_pool = arena.carve_pool::<DropZst<'_>>(8).map_err(|_| 65)?;
@@ -327,6 +338,7 @@ fn test_zst_and_empty_slices(args: &ProcessArgs) -> Result<(), i32> {
         check(uninit_bytes.len() == 32, 224)?;
         let _ = uninit_bytes[0].write(0x42);
     }
+
     uninit_map.unmap().map_err(|_| 225)?;
 
     Ok(())
@@ -342,12 +354,14 @@ fn test_pool_drop_reentrancy_and_rollback(args: &ProcessArgs) -> Result<(), i32>
         arena.split_array::<4>(65_536, Align::PAGE_4K).err() == Some(AllocError::OutOfMemory),
         81,
     )?;
+
     check(arena.remaining() == rem_before, 82)?;
 
     check(
         arena.carve_pool::<PageBlock>(64).err() == Some(AllocError::OutOfMemory),
         83,
     )?;
+
     check(arena.remaining() == rem_before, 84)?;
 
     let drops = Cell::new(0usize);
@@ -363,6 +377,7 @@ fn test_pool_drop_reentrancy_and_rollback(args: &ProcessArgs) -> Result<(), i32>
         let n = pool.acquire_uninit(&mut uninit_batch);
         check(n == 3 && pool.available() == 3, 87)?;
     }
+
     check(drops.get() == 0 && pool.available() == 6, 88)?;
 
     // Hostile reentrancy: `init` closure acquires & drops an extra slot from `pool` mid-batch!
@@ -375,12 +390,14 @@ fn test_pool_drop_reentrancy_and_rollback(args: &ProcessArgs) -> Result<(), i32>
                 counter: &drops,
                 tag: 900,
             });
+
             drop(temp);
             held_side = pool.acquire_one(DropRecord {
                 counter: &drops,
                 tag: 901,
             });
         }
+
         DropRecord {
             counter: &drops,
             tag: u64::try_from(idx).unwrap_or(0) + 100,
@@ -413,11 +430,13 @@ fn test_pool_drop_reentrancy_and_rollback(args: &ProcessArgs) -> Result<(), i32>
                 tag: 777,
             });
         }
+
         DropRecord {
             counter: &drops,
             tag: u64::try_from(idx).unwrap_or(0),
         }
     });
+
     check(res == Err(AllocError::OutOfMemory), 94)?;
     check(full_req.iter().all(Option::is_none), 95)?;
     check(stolen.is_some() && pool.in_use() == 1, 96)?;
@@ -468,6 +487,7 @@ fn test_e2e_engine_simulation(args: &ProcessArgs) -> Result<(), i32> {
         check(core_arena.remaining() == 64 * 1024, 102)?;
         let metrics = core_arena.alloc_zeroed::<AtomicU64>(16).map_err(|_| 103)?;
         metrics[0].store(u64::try_from(core_id + 1).unwrap_or(0), Ordering::Relaxed);
+
         check(
             metrics[0].load(Ordering::Relaxed) == u64::try_from(core_id + 1).unwrap_or(0),
             104,
@@ -494,6 +514,7 @@ fn test_e2e_engine_simulation(args: &ProcessArgs) -> Result<(), i32> {
             temp[0] = header[0] + 10;
             index[usize::try_from(tick).unwrap_or(0)] = temp[0];
         }
+
         // `nested` rewound; allocate again in the same space inside `scope`.
         let after = scope.alloc_zeroed::<u64>(64).map_err(|_| 112)?;
         check(after[0] == 0, 113)?;
@@ -543,6 +564,7 @@ fn test_property_invariants(args: &ProcessArgs) -> Result<(), i32> {
             slice_a.as_ptr().addr().is_multiple_of(align.as_usize()),
             123,
         )?;
+
         check(slice_a.iter().all(|&v| v == 0), 124)?;
         for (i, v) in slice_a.iter_mut().enumerate() {
             *v = u64::try_from(i).unwrap_or(0) ^ 0xa5a5_5a5a_f0f0_0f0f;
@@ -564,6 +586,7 @@ fn test_property_invariants(args: &ProcessArgs) -> Result<(), i32> {
             (&raw const *l1_reused).addr() == addr1 && *l1_reused == 30,
             130,
         )?;
+
         check(*l0 == 10, 131)?;
     }
 
@@ -626,6 +649,7 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
                     b: u8::try_from(tag & 0xff).unwrap_or(0),
                     c: u32::try_from(tag >> 32).unwrap_or(0),
                 };
+
                 if let Some(lease) = odd_pool.acquire_one(val) {
                     odd_held[slot] = Some((lease, tag));
                 }
@@ -644,6 +668,7 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
                 let mut batch: [Option<Lease<'_, CacheLineBlock>>; 4] = [const { None }; 4];
                 let tag = next_u64(&mut rng);
                 let got = line_pool.acquire_copied(&mut batch, CacheLineBlock([tag; 8]));
+
                 for lease in batch.into_iter().take(got).flatten() {
                     check((&raw const *lease).addr().is_multiple_of(64), 148)?;
                     let dst_idx =
@@ -664,6 +689,7 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
                         counter: &drop_counter,
                         tag,
                     });
+
                     drop_held[slot] = Some((lease, tag));
                 }
             }
@@ -678,6 +704,7 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
                     if let Ok(sub) = cp.alloc_copied::<u8>(37, 0x5a) {
                         check(sub[0] == 0x5a && sub[36] == 0x5a, 151)?;
                     }
+
                     check(buf[0] == u64::try_from(step).unwrap_or(0), 152)?;
                 }
             }
@@ -691,12 +718,15 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
             153,
         )?;
     }
+
     for (lease, tag) in odd_held.into_iter().flatten() {
         check(lease.a == tag, 154)?;
     }
+
     for (lease, tag) in line_held.into_iter().flatten() {
         check(lease.0 == [tag; 8], 155)?;
     }
+
     for (lease, tag) in drop_held.into_iter().flatten() {
         check(lease.tag == tag, 156)?;
         expected_drops += 1;
@@ -735,6 +765,7 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
         fn finish(&self) -> u64 {
             self.0
         }
+
         fn write(&mut self, bytes: &[u8]) {
             for &b in bytes {
                 self.0 = self
@@ -749,6 +780,7 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
         buf: [u8; 64],
         len: usize,
     }
+
     impl Write for BufFmt {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
             let n = s.len().min(self.buf.len() - self.len);
@@ -769,11 +801,13 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
             empty_split.is_virgin_zeroed() && root.is_virgin_zeroed(),
             173,
         )?;
+
         let empty_arr = root
             .split_array::<0>(64, Align::of::<u8>())
             .map_err(|_| 174)?;
         check(empty_arr.is_empty() && root.is_virgin_zeroed(), 175)?;
         let mut empty_sc = root.carve_scratch(0, Align::of::<u8>()).map_err(|_| 176)?;
+
         check(
             empty_sc.capacity() == 0
                 && empty_sc.scope().remaining() == 0
@@ -801,6 +835,7 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
             pool.available() == 0 && pre.iter().all(|x| x.as_deref() == Some(&555)),
             183,
         )?;
+
         pool.try_acquire_zeroed(&mut pre).map_err(|_| 184)?;
         check(pre.iter().all(|x| x.as_deref() == Some(&0)), 185)?;
 
@@ -810,17 +845,21 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
         *la.as_mut() = 10;
         *BorrowMut::<u64>::borrow_mut(&mut la) = 20;
         check(*la.as_ref() == 20 && *Borrow::<u64>::borrow(&la) == 20, 187)?;
+
         check(
             la != lb && la > lb && la.cmp(&lb) == CmpOrdering::Greater,
             188,
         )?;
+
         let mut h = SimpleHasher(0);
         la.hash(&mut h);
         check(h.finish() != 0, 189)?;
+
         let mut fmt_out = BufFmt {
             buf: [0; 64],
             len: 0,
         };
+
         let _ = write!(&mut fmt_out, "{la:?} {pool:?}");
         check(fmt_out.len > 0, 190)?;
         drop(la);
@@ -844,20 +883,24 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
         let z_sat = root.alloc_zeroed::<Saturating<u32>>(4).map_err(|_| 191)?;
         let z_tup1 = root.alloc_zeroed::<(u8,)>(4).map_err(|_| 191)?;
         let z_tup3 = root.alloc_zeroed::<(u8, u64, u16)>(4).map_err(|_| 191)?;
+
         check(
             !z_bool[0] && z_char[0] == '\0' && z_f32[0] == 0.0 && z_f64[0] == 0.0,
             192,
         )?;
+
         check(
             const_ptrs[0].is_null()
                 && mut_ptrs[0].is_null()
                 && atomic_ptrs[0].load(Ordering::Relaxed).is_null(),
             193,
         )?;
+
         check(
             z_opt[0].is_none() && plain_cells[0].get() == 0 && *raw_cells[0].get_mut() == 0,
             194,
         )?;
+
         check(
             z_wrap[0].0 == 0 && z_sat[0].0 == 0 && z_tup1[0].0 == 0 && z_tup3[0] == (0, 0, 0),
             195,
@@ -869,14 +912,17 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
             zpool.acquire_copied(&mut zbatch, ZeroSizedAligned4K) == 2,
             197,
         )?;
+
         let mut za = zbatch[0].take().ok_or(198)?;
         let mut zb = zbatch[1].take().ok_or(198)?;
         let rza: &mut ZeroSizedAligned4K = &mut za;
         let rzb: &mut ZeroSizedAligned4K = &mut zb;
+
         check(
             (&raw const *rza).addr().is_multiple_of(4096) && *rza == *rzb,
             199,
         )?;
+
         drop(za);
         drop(zb);
 
@@ -886,6 +932,7 @@ fn test_miri_aliasing_traits_and_boundaries(args: &ProcessArgs) -> Result<(), i3
             exact_63.carve_pool::<u64>(4).err() == Some(AllocError::OutOfMemory),
             200,
         )?;
+
         check(exact_63.remaining() == 63, 200)?;
         let mut exact_64 = root.split(64, Align::of::<u64>()).map_err(|_| 200)?;
         let exact_pool = exact_64.carve_pool::<u64>(4).map_err(|_| 200)?;
@@ -908,6 +955,7 @@ fn test_scratch_zeroize_all(args: &ProcessArgs) -> Result<(), i32> {
             let secret = scope.alloc_copied::<u8>(256, 0xCC).map_err(|_| 232)?;
             check(secret.iter().all(|&b| b == 0xCC), 233)?;
         }
+
         scratch.zeroize_all();
         // Re-allocating as uninit + reading is UB; verify via alloc_uninit + alloc_zeroed and
         // confirm scratch capacity was fully reset and scrubbed.
@@ -915,6 +963,7 @@ fn test_scratch_zeroize_all(args: &ProcessArgs) -> Result<(), i32> {
         let buf = scope2.alloc_zeroed::<u8>(256).map_err(|_| 234)?;
         check(buf.iter().all(|&b| b == 0), 235)?;
     }
+
     map.unmap().map_err(|_| 236)?;
     Ok(())
 }

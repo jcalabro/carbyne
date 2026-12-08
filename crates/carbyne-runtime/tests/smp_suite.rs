@@ -80,6 +80,7 @@ fn step_formal_dfs(st: FormalState, explored: &mut u64) {
         if st.b_parked && has_undrained && !st.wake_triggered {
             fail(10, b"formal Dekker model found lost wakeup interleaving!");
         }
+
         return;
     }
 
@@ -95,6 +96,7 @@ fn step_formal_dfs(st: FormalState, explored: &mut u64) {
             }
             _ => {}
         }
+
         next.pc_a += 1;
         step_formal_dfs(next, explored);
     }
@@ -111,6 +113,7 @@ fn step_formal_dfs(st: FormalState, explored: &mut u64) {
             }
             _ => {}
         }
+
         next.pc_c += 1;
         step_formal_dfs(next, explored);
     }
@@ -125,9 +128,11 @@ fn step_formal_dfs(st: FormalState, explored: &mut u64) {
                 if next.tail_a == 1 {
                     next.b_drained_a = true;
                 }
+
                 if next.tail_c == 1 {
                     next.b_drained_c = true;
                 }
+
                 if next.b_drained_a && next.b_drained_c {
                     next.b_aborted = true;
                     next.pc_b = 5;
@@ -156,6 +161,7 @@ fn step_formal_dfs(st: FormalState, explored: &mut u64) {
             }
             _ => {}
         }
+
         next.pc_b += 1;
         step_formal_dfs(next, explored);
     }
@@ -179,6 +185,7 @@ fn verify_formal_dekker_exhaustively() {
         a_saw_sleeping: false,
         c_saw_sleeping: false,
     };
+
     let mut schedules = 0u64;
     step_formal_dfs(init, &mut schedules);
     if schedules < 10_000 {
@@ -187,6 +194,7 @@ fn verify_formal_dekker_exhaustively() {
             b"expected >10,000 explored formal 3-thread Dekker schedules",
         );
     }
+
     verify_formal_multi_msg_fastpath();
 }
 
@@ -218,6 +226,7 @@ fn step_fastpath_dfs(st: FastPathState, explored: &mut u64) {
                 b"formal multi-msg fastpath model found lost wakeup interleaving!",
             );
         }
+
         return;
     }
 
@@ -252,6 +261,7 @@ fn step_fastpath_dfs(st: FastPathState, explored: &mut u64) {
             }
             _ => {}
         }
+
         next.pc_a += 1;
         step_fastpath_dfs(next, explored);
     }
@@ -278,6 +288,7 @@ fn step_fastpath_dfs(st: FastPathState, explored: &mut u64) {
             }
             _ => {}
         }
+
         next.pc_b += 1;
         step_fastpath_dfs(next, explored);
     }
@@ -297,6 +308,7 @@ fn verify_formal_multi_msg_fastpath() {
         a_saw_bit_set: false,
         a_saw_sleeping: false,
     };
+
     let mut schedules = 0u64;
     step_fastpath_dfs(init, &mut schedules);
     if schedules < 500 {
@@ -330,6 +342,7 @@ fn check_child_stack_alignment() -> usize {
 static STATIC_DROPS: AtomicUsize = AtomicUsize::new(0);
 
 struct StaticDropGuard;
+
 impl Drop for StaticDropGuard {
     fn drop(&mut self) {
         let _ = STATIC_DROPS.fetch_add(1, Ordering::SeqCst);
@@ -341,6 +354,7 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
     let Ok(mut stack) = ThreadStack::new(64 * 1024, page_size) else {
         fail(20, b"ThreadStack::new failed");
     };
+
     let reuse_iters = if cfg!(miri) || quick { 3usize } else { 32usize };
     for i in 0..reuse_iters {
         let Ok(handle) = thread::spawn(stack, ThreadConfig::new(), move || {
@@ -348,10 +362,12 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
             if (aligned_addr & 15) != 0 {
                 return Err(Errno::EFAULT);
             }
+
             Ok(i.wrapping_mul(17).wrapping_add(3))
         }) else {
             fail(21, b"thread::spawn failed during reuse loop");
         };
+
         let (res, returned_stack) = handle.join_into_stack();
         stack = returned_stack;
         match res {
@@ -368,8 +384,10 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
         let Ok(drop_handle) = thread::spawn(stack, ThreadConfig::new(), || StaticDropGuard) else {
             fail(23, b"thread::spawn StaticDropGuard failed");
         };
+
         drop(drop_handle);
     }
+
     if STATIC_DROPS.load(Ordering::SeqCst) != 1 {
         fail(
             24,
@@ -386,9 +404,11 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
         lock_in_ram: false,
         exclude_core_dump: false,
     };
+
     let Ok(tiny_map) = MemoryMap::with_config(4096, tiny_cfg) else {
         fail(25, b"tiny MemoryMap failed");
     };
+
     match ThreadStack::from_memory_map(tiny_map) {
         Err((ThreadError::StackTooSmall, _recovered)) => {}
         Ok(_) | Err(_) => fail(26, b"expected StackTooSmall on 4 KiB stack"),
@@ -398,9 +418,11 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
         guard: GuardPolicy::None,
         ..tiny_cfg
     };
+
     let Ok(unguarded_map) = MemoryMap::with_config(64 * 1024, unguarded_cfg) else {
         fail(26, b"unguarded MemoryMap failed");
     };
+
     match ThreadStack::from_memory_map(unguarded_map) {
         Err((ThreadError::MissingGuardPages, _recovered)) => {}
         Ok(_) | Err(_) => fail(
@@ -412,12 +434,15 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
     let Ok(mut s1) = ThreadStack::new(64 * 1024, page_size) else {
         fail(27, b"scope stack 1 failed");
     };
+
     let Ok(mut s2) = ThreadStack::new(64 * 1024, page_size) else {
         fail(28, b"scope stack 2 failed");
     };
+
     let Ok(mut s3) = ThreadStack::new(64 * 1024, page_size) else {
         fail(29, b"scope stack 3 failed");
     };
+
     let scoped_drops = AtomicUsize::new(0);
     let shared_acc = AtomicU64::new(0);
     let local_array = [10u64, 20, 30, 40];
@@ -430,12 +455,14 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
         }) else {
             fail(30, b"scope spawn 1 failed");
         };
+
         let Ok(h2) = s.spawn(&mut s2, ThreadConfig::new(), || {
             let _ = shared_acc.fetch_add(300, Ordering::SeqCst);
             DropCounter(&scoped_drops)
         }) else {
             fail(31, b"scope spawn 2 failed");
         };
+
         let Ok(h3) = s.spawn(&mut s3, ThreadConfig::new(), || {
             let _ = shared_acc.fetch_add(600, Ordering::SeqCst);
             42u64
@@ -453,6 +480,7 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
     if shared_acc.load(Ordering::SeqCst) != 1000 {
         fail(34, b"scoped threads shared_acc != 1000");
     }
+
     if scoped_drops.load(Ordering::SeqCst) != 2 {
         fail(
             35,
@@ -471,12 +499,15 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
     let Ok(mut st_outer) = ThreadStack::new(64 * 1024, page_size) else {
         fail(35, b"st_outer failed");
     };
+
     let Ok(mut st_nested) = ThreadStack::new(64 * 1024, page_size) else {
         fail(35, b"st_nested failed");
     };
+
     let Ok(mut st_w) = ThreadStack::new(64 * 1024, page_size) else {
         fail(35, b"st_w failed");
     };
+
     let Ok(mut st_z) = ThreadStack::new(64 * 1024, page_size) else {
         fail(35, b"st_z failed");
     };
@@ -487,6 +518,7 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
         let nested_slot = &mut st_nested;
         let drops_nested_ref = &nested_drops;
         let ran_nested_ref = &nested_ran;
+
         let Ok(h_outer) = s.spawn(&mut st_outer, ThreadConfig::new(), move || {
             let Ok(h_nested) = s.spawn(nested_slot, ThreadConfig::new(), move || {
                 ran_nested_ref.store(77, Ordering::SeqCst);
@@ -494,22 +526,26 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
             }) else {
                 fail(35, b"nested scope spawn failed");
             };
+
             core::mem::forget(h_nested);
         }) else {
             fail(35, b"outer scope spawn failed");
         };
+
         core::mem::forget(h_outer);
 
         let sd_ref = &sibling_drops;
         let Ok(h_w) = s.spawn(&mut st_w, ThreadConfig::new(), move || DropCounter(sd_ref)) else {
             fail(35, b"sibling w spawn failed");
         };
+
         let Ok(h_z) = s.spawn(&mut st_z, ThreadConfig::new(), move || {
             let dc = h_w.join().unwrap_or_else(|_| fail(35, b"h_w join failed"));
             drop(dc);
         }) else {
             fail(35, b"sibling z spawn failed");
         };
+
         core::mem::forget(h_z);
     });
 
@@ -519,6 +555,7 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
             b"nested forgotten scoped thread did not complete and drop before scope exit!",
         );
     }
+
     if sibling_drops.load(Ordering::SeqCst) != 1 {
         fail(
             35,
@@ -539,9 +576,11 @@ fn verify_threads_and_scopes(page_size: usize, quick: bool) {
                 b"SigSet::all_async_signals must block SIGTERM(15) and leave SIGSEGV(11)/SIGILL(4)/SIGBUS(7) unblocked",
             );
         }
+
         let Ok(prev) = mask_async_signals() else {
             fail(37, b"mask_async_signals syscall failed");
         };
+
         if restore_sigmask(prev).is_err() {
             fail(38, b"restore_sigmask syscall failed");
         }
@@ -559,11 +598,13 @@ fn deliberate_stack_overflow(depth: u64) -> u64 {
     let mut frame = [0u8; 4096];
     frame[0] = (depth & 0xFF) as u8;
     let frame_ref = core::hint::black_box(&mut frame);
+
     let next = if depth < 1_000_000 {
         deliberate_stack_overflow(depth + 1)
     } else {
         0
     };
+
     let read_back = core::hint::black_box(frame_ref[0]);
     next.wrapping_add(u64::from(read_back))
 }
@@ -574,10 +615,12 @@ fn verify_guard_page_stack_overflow(page_size: usize) {
         let Ok(stack) = ThreadStack::new(24 * 1024, page_size) else {
             return 50;
         };
+
         let Ok(handle) = thread::spawn(stack, ThreadConfig::new(), || deliberate_stack_overflow(1))
         else {
             return 51;
         };
+
         let _ = handle.join();
         0
     }) {
@@ -619,9 +662,11 @@ fn verify_futex_and_waitv(page_size: usize) {
     let Ok(mut st1) = ThreadStack::new(64 * 1024, page_size) else {
         fail(47, b"futex stack 1 failed");
     };
+
     let Ok(mut st2) = ThreadStack::new(64 * 1024, page_size) else {
         fail(48, b"futex stack 2 failed");
     };
+
     let barrier = FutexBarrier::new(3);
     let words = [
         FutexWord::new(10),
@@ -640,10 +685,12 @@ fn verify_futex_and_waitv(page_size: usize) {
         }) else {
             fail(49, b"futex barrier spawn 1 failed");
         };
+
         let Ok(h2) = s.spawn(&mut st2, ThreadConfig::new(), move || {
             for _ in 0..4 {
                 let _ = b_ref.wait();
             }
+
             if let Some(w2) = w_ref.get(2) {
                 w2.store(31, Ordering::Release);
                 let _ = w2.wake_one();
@@ -664,10 +711,12 @@ fn verify_futex_and_waitv(page_size: usize) {
                 FutexWaitv::private_u32(&words[2], 30),
                 FutexWaitv::private_u32(&words[3], 40),
             ];
+
             loop {
                 if words[2].load(Ordering::Acquire) == 31 {
                     break;
                 }
+
                 match futex_waitv_nanos(
                     &waiters,
                     Some(Duration::from_secs_saturating(2).as_nanos()),
@@ -676,6 +725,7 @@ fn verify_futex_and_waitv(page_size: usize) {
                         if idx != 2 {
                             fail(51, b"futex_waitv woke unexpected waiter index");
                         }
+
                         break;
                     }
                     Err(Errno::EAGAIN | Errno::EINTR) => {}
@@ -684,6 +734,7 @@ fn verify_futex_and_waitv(page_size: usize) {
                 }
             }
         }
+
         #[cfg(miri)]
         {
             let probe = [FutexWaitv::private_u32(&words[0], 10)];
@@ -704,6 +755,7 @@ fn verify_topology_and_reuseport() {
     let Some(parsed) = parse_cpu_list(b"0-3, 8, 12-15\n") else {
         fail(60, b"parse_cpu_list valid range failed");
     };
+
     if parsed.count() != 9
         || !parsed.contains(0)
         || !parsed.contains(3)
@@ -713,6 +765,7 @@ fn verify_topology_and_reuseport() {
     {
         fail(61, b"parse_cpu_list bitmask mismatch");
     }
+
     if parse_cpu_list(b"5-2").is_some() || parse_cpu_list(b"1024").is_some() {
         fail(
             62,
@@ -738,6 +791,7 @@ fn verify_topology_and_reuseport() {
         let cpu = idx as u16;
         let phys = if cpu >= 12 { cpu - 12 } else { cpu };
         let is_p = phys < 4;
+
         *slot = CoreInfo {
             shard_id: ShardId::ZERO,
             cpu_id: cpu,
@@ -759,20 +813,25 @@ fn verify_topology_and_reuseport() {
             b"hybrid 24T -> 12P/E physical topology summary mismatch",
         );
     }
+
     for s in 0..12u16 {
         let Some(c) = topo.core_for_shard(ShardId::new(s)) else {
             fail(64, b"missing core_for_shard");
         };
+
         if c.cpu_id != s {
             fail(65, b"expected physical core cpu_id == s");
         }
+
         if s < 4 && (!c.is_performance_core || c.capacity != 1024) {
             fail(66, b"P-core capacity normalization mismatch");
         }
+
         if s >= 4 && (c.is_performance_core || c.capacity >= 700 || c.capacity < 600) {
             fail(67, b"E-core capacity normalization mismatch");
         }
     }
+
     if !topo.are_same_ccx(ShardId::new(0), ShardId::new(3))
         || topo.are_same_ccx(ShardId::new(0), ShardId::new(4))
     {
@@ -783,6 +842,7 @@ fn verify_topology_and_reuseport() {
     for s in 0..12u16 {
         ring_sum += topo.ring_slots_for_shard(ShardId::new(s));
     }
+
     let p0_slots = topo.ring_slots_for_shard(ShardId::new(0));
     let e4_slots = topo.ring_slots_for_shard(ShardId::new(4));
     if ring_sum != 1024 || p0_slots <= e4_slots || p0_slots < 95 || e4_slots < 55 {
@@ -804,10 +864,12 @@ fn verify_topology_and_reuseport() {
     let Ok(live_topo) = TopologyMap::probe() else {
         fail(71, b"live TopologyMap::probe() failed");
     };
+
     let Ok(live_smt) = TopologyMap::probe_with_config(TopologyConfig::default().with_smt(true))
     else {
         fail(71, b"live TopologyMap::probe_with_config(smt=true) failed");
     };
+
     if live_topo.num_shards() == 0 || live_smt.num_shards() < live_topo.num_shards() {
         fail(
             72,
@@ -824,6 +886,7 @@ fn verify_topology_and_reuseport() {
                     carbyne_io::RawIoHandle::OsFd(fd) => fd,
                     _ => carbyne_sys::Fd::STDIN,
                 };
+
                 if let Err(err) =
                     attach_reuseport_cbpf(raw_fd0, ReusePortSteer::ByRxHash { num_sockets: 2 })
                     && err != Errno::ENOPROTOOPT
@@ -834,10 +897,12 @@ fn verify_topology_and_reuseport() {
                         b"attach_reuseport_cbpf failed on live SO_REUSEPORT socket",
                     );
                 }
+
                 if let carbyne_io::RawIoHandle::OsFd(fd1) = l1.into_raw() {
                     let _ = carbyne_sys::sys::close_fd(fd1);
                 }
             }
+
             if let carbyne_io::RawIoHandle::OsFd(fd0) = l0.into_raw() {
                 let _ = carbyne_sys::sys::close_fd(fd0);
             }
@@ -863,9 +928,11 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
     } else {
         12 * 1024 * 1024
     };
+
     let Ok(mut map) = MemoryMap::with_config(map_bytes, MapConfig::for_page_size(page_size)) else {
         fail(80, b"SmpMesh MemoryMap failed");
     };
+
     let mut arena = map.arena();
 
     let num_shards: u16 = if cfg!(miri) {
@@ -875,6 +942,7 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
     } else {
         4
     };
+
     let n = num_shards as usize;
     let msgs_per_peer: u64 = if cfg!(miri) {
         if miri_weak_only { 4 } else { 2 }
@@ -889,6 +957,7 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
     let Ok(mesh_val) = SmpMesh::<WireMsg<'_>>::new_in(&mut arena, num_shards, 8) else {
         fail(81, b"SmpMesh::new_in failed");
     };
+
     let Ok(mesh) = arena.alloc_val(mesh_val) else {
         fail(82, b"alloc SmpMesh failed");
     };
@@ -898,9 +967,11 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
         let Some(ep0) = mesh.claim_endpoint(ShardId::ZERO) else {
             fail(83, b"initial claim_endpoint(0) failed");
         };
+
         if mesh.claim_endpoint(ShardId::ZERO).is_some() {
             fail(84, b"duplicate claim_endpoint(0) must return None");
         }
+
         drop(ep0);
     }
 
@@ -911,6 +982,7 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
         let Ok(sub) = arena.split(sub_bytes, Align::PAGE_4K) else {
             fail(85, b"split per-shard sub-arena failed");
         };
+
         *slot = Some(sub);
     }
 
@@ -919,6 +991,7 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
         let Ok(st) = ThreadStack::new(64 * 1024, page_size) else {
             fail(86, b"worker ThreadStack failed");
         };
+
         *slot = Some(st);
     }
 
@@ -938,17 +1011,21 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
             let Some(st_ref) = st_opt.as_mut() else {
                 continue;
             };
+
             let Some(mut sub_arena) = sub_opt.take() else {
                 continue;
             };
+
             #[allow(clippy::cast_possible_truncation)]
             let my_sid = ShardId::new(idx as u16);
             let Some(ep_val) = mesh.claim_endpoint(my_sid) else {
                 fail(87, b"claim_endpoint for worker failed");
             };
+
             let Ok(ep) = sub_arena.alloc_val(ep_val) else {
                 fail(87, b"alloc worker endpoint failed");
             };
+
             let b_start = &start_barrier;
             let b_done = &done_exchange_barrier;
             let rx_cnt = &total_received;
@@ -961,9 +1038,11 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
                 else {
                     fail(88, b"worker IoPool::new_in failed");
                 };
+
                 let Ok(pool_mut) = sub_arena.alloc_val(pool_val) else {
                     fail(89, b"worker alloc_val IoPool failed");
                 };
+
                 let pool: &_ = pool_mut;
 
                 let mut scfg =
@@ -976,9 +1055,11 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
                     scfg.max_inflight_io = 16;
                     scfg.inline_slabs = InlineSlabConfig::new(12, 2, 2);
                 }
+
                 let Ok(mut exec) = ShardExecutor::new_in(&mut sub_arena, scfg) else {
                     fail(90, b"worker ShardExecutor::new_in failed");
                 };
+
                 let ctx = exec.ctx();
                 let smp = ep.local();
 
@@ -992,6 +1073,7 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
                                 if dst == my_sid {
                                     continue;
                                 }
+
                                 let tag =
                                     (u64::from(my_sid.as_u16()) << 40) | (u64::from(p) << 32) | seq;
                                 let msg = if seq.trailing_zeros() >= 2
@@ -1005,10 +1087,12 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
                                 } else {
                                     WireMsg::Seq { seq, tag }
                                 };
+
                                 if smp.send(ctx, dst, msg, None).await.is_err() {
                                     fail(91, b"async smp.send failed");
                                 }
                             }
+
                             if (seq & 7) == 7 {
                                 ctx.yield_now().await;
                             }
@@ -1026,10 +1110,12 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
                         let mut next_seq = [0u64; 4];
                         let mut got = 0u64;
                         let mut local_sum = 0u64;
+
                         while got < expected_from_peers {
                             let Ok((src, msg)) = smp.recv_any(ctx, None).await else {
                                 fail(93, b"async smp.recv_any failed");
                             };
+
                             let s_i = src.as_usize();
                             let exp = next_seq.get(s_i).copied().unwrap_or(u64::MAX);
                             match msg {
@@ -1037,18 +1123,21 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
                                     if seq != exp {
                                         fail(94, b"SmpMesh FIFO sequence violation on Seq!");
                                     }
+
                                     let expected_tag = (u64::from(src.as_u16()) << 40)
                                         | (u64::from(my_sid.as_u16()) << 32)
                                         | seq;
                                     if tag != expected_tag {
                                         fail(95, b"SmpMesh payload corruption on Seq!");
                                     }
+
                                     local_sum = local_sum.wrapping_add(seq + 1);
                                 }
                                 WireMsg::Buf { buf, seq } => {
                                     if seq != exp || buf.origin() != src || buf.len() != 8 {
                                         fail(96, b"SmpMesh ForeignIoBuf metadata/FIFO violation!");
                                     }
+
                                     let s8 = buf.as_slice();
                                     let mut arr = [0u8; 8];
                                     arr.copy_from_slice(s8);
@@ -1056,21 +1145,26 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
                                     let expected_tag = (u64::from(src.as_u16()) << 40)
                                         | (u64::from(my_sid.as_u16()) << 32)
                                         | seq;
+
                                     if tag != expected_tag {
                                         fail(
                                             97,
                                             b"SmpMesh ForeignIoBuf zero-copy bytes corrupted!",
                                         );
                                     }
+
                                     smp.return_foreign_buf(buf);
                                     local_sum = local_sum.wrapping_add(seq + 1);
                                 }
                             }
+
                             if let Some(ns) = next_seq.get_mut(s_i) {
                                 *ns = exp + 1;
                             }
+
                             got += 1;
                         }
+
                         let _ = rx_cnt.fetch_add(got, Ordering::AcqRel);
                         let _ = rx_sum.fetch_add(local_sum, Ordering::AcqRel);
                     })
@@ -1107,6 +1201,7 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
             }) else {
                 fail(100, b"spawn weak-memory worker failed");
             };
+
             handles[idx] = Some(h);
         }
 
@@ -1123,6 +1218,7 @@ fn verify_smp_weak_memory_and_foreign_leases(page_size: usize, quick: bool, miri
     if total_received.load(Ordering::Acquire) != expected_total_msgs {
         fail(102, b"total_received message count mismatch");
     }
+
     if total_checksum.load(Ordering::Acquire) != expected_checksum {
         fail(103, b"total_checksum sum mismatch");
     }
@@ -1140,23 +1236,29 @@ fn verify_smp_future_deadlines(page_size: usize) {
     } else {
         2 * 1024 * 1024
     };
+
     let Ok(mut map) = MemoryMap::with_config(dl_map_bytes, MapConfig::for_page_size(page_size))
     else {
         fail(104, b"deadline map failed");
     };
+
     let mut arena = map.arena();
     let Ok(mesh_val) = SmpMesh::<u64>::new_in(&mut arena, 2, 2) else {
         fail(105, b"deadline SmpMesh failed");
     };
+
     let Ok(mesh) = arena.alloc_val(mesh_val) else {
         fail(106, b"alloc deadline SmpMesh failed");
     };
+
     let Some(ep0_val) = mesh.claim_endpoint(ShardId::ZERO) else {
         fail(107, b"claim ep0 failed");
     };
+
     if mesh.claim_endpoint(ShardId::ZERO).is_some() {
         fail(107, b"duplicate claim_endpoint(0) must return None");
     }
+
     let Ok(ep0) = arena.alloc_val(ep0_val) else {
         fail(107, b"alloc ep0 failed");
     };
@@ -1164,6 +1266,7 @@ fn verify_smp_future_deadlines(page_size: usize) {
     let mut scfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x7777));
     scfg.initial_now = Instant::from_nanos(1_000_000);
     scfg.register_debug_root = false;
+
     if cfg!(miri) {
         scfg.max_tasks = 16;
         scfg.max_scopes = 4;
@@ -1171,9 +1274,11 @@ fn verify_smp_future_deadlines(page_size: usize) {
         scfg.max_inflight_io = 16;
         scfg.inline_slabs = InlineSlabConfig::new(12, 2, 2);
     }
+
     let Ok(mut exec) = ShardExecutor::new_in(&mut arena, scfg) else {
         fail(108, b"deadline exec failed");
     };
+
     let ctx = exec.ctx();
     let smp = ep0.local();
 
@@ -1188,6 +1293,7 @@ fn verify_smp_future_deadlines(page_size: usize) {
         .unwrap_or_else(|_| {
             fail(110, b"alloc ok_flag failed");
         });
+
     if ctx
         .spawn(async move {
             let dl = Deadline::at(Instant::from_nanos(2_000_000));
@@ -1198,11 +1304,13 @@ fn verify_smp_future_deadlines(page_size: usize) {
                     b"expected SmpSendError::TimedOut(999) with intact message",
                 );
             }
+
             let dl2 = Deadline::at(Instant::from_nanos(3_000_000));
             let recv_res = smp.recv(ctx, ShardId::new(1), Some(dl2)).await;
             if recv_res != Err(Errno::ETIMEDOUT) {
                 fail(112, b"expected ETIMEDOUT on empty SmpRecvFuture");
             }
+
             ok_flag.set(true);
         })
         .is_err()
@@ -1223,22 +1331,27 @@ fn verify_smp_future_deadlines(page_size: usize) {
     let Some(ep1) = mesh.claim_endpoint(ShardId::new(1)) else {
         fail(115, b"claim ep1 failed");
     };
+
     let smp1 = ep1.local();
     let mut dst_uninit = [core::mem::MaybeUninit::<u64>::uninit(); 2];
     if smp1.recv_batch_uninit(ShardId::ZERO, &mut dst_uninit[..1]) != [111] {
         fail(116, b"recv_batch_uninit first item mismatch");
     }
+
     // Now `head == 1`, `tail == 2`; sending `[333]` writes slot `0` (wraparound!), then draining `2`
     // reads `[slot 1 = 222, slot 0 = 333]` across the wraparound boundary!
     if smp.send_batch_copy(ShardId::new(1), &[333, 444]) != 1 {
         fail(117, b"send_batch_copy wraparound count mismatch");
     }
+
     if smp1.recv_batch_uninit(ShardId::ZERO, &mut dst_uninit) != [222, 333] {
         fail(118, b"recv_batch_uninit wraparound slice mismatch");
     }
+
     if smp.stage_batch_copy(ShardId::new(1), &[555, 666]) != 2 || smp.flush_staged() != 2 {
         fail(119, b"stage_batch_copy + flush_staged mismatch");
     }
+
     let mut slice_sum = 0u64;
     if smp1.drain_slice_copy(ShardId::ZERO, 4, |sl| {
         // Regression (`H2`): re-entrant `try_recv` inside `drain_slice_copy` must return `None`.
@@ -1248,6 +1361,7 @@ fn verify_smp_future_deadlines(page_size: usize) {
                 b"re-entrant try_recv inside drain_slice_copy succeeded!",
             );
         }
+
         for &x in sl {
             slice_sum += x;
         }
@@ -1265,16 +1379,19 @@ fn verify_smp_future_deadlines(page_size: usize) {
                 b"re-entrant try_send inside send_batch_with succeeded!",
             );
         }
+
         Some(888)
     }) != 1
     {
         fail(119, b"send_batch_with single item failed");
     }
+
     let mut got_reent = 0u64;
     if smp1.drain_from(ShardId::ZERO, 1, |v| {
         if smp1.try_recv(ShardId::ZERO).is_some() {
             fail(119, b"re-entrant try_recv inside drain_from succeeded!");
         }
+
         got_reent = v;
     }) != 1
         || got_reent != 888
@@ -1297,22 +1414,27 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
     } else {
         4 * 1024 * 1024
     };
+
     let Ok(mut map) = MemoryMap::with_config(mw_bytes, MapConfig::for_page_size(page_size)) else {
         fail(119, b"many_waiters map failed");
     };
+
     let mut arena = map.arena();
     let Ok(mesh_val) = SmpMesh::<u64>::new_in(&mut arena, 2, 2) else {
         fail(119, b"many_waiters SmpMesh failed");
     };
+
     let Ok(mesh) = arena.alloc_val(mesh_val) else {
         fail(119, b"alloc many_waiters SmpMesh failed");
     };
+
     let (Some(ep0_v), Some(ep1_v)) = (
         mesh.claim_endpoint(ShardId::ZERO),
         mesh.claim_endpoint(ShardId::new(1)),
     ) else {
         fail(119, b"claim many_waiters endpoints failed");
     };
+
     let (Ok(ep0), Ok(ep1)) = (arena.alloc_val(ep0_v), arena.alloc_val(ep1_v)) else {
         fail(119, b"alloc many_waiters endpoints failed");
     };
@@ -1323,6 +1445,7 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
     let Ok(mut exec) = ShardExecutor::new_in(&mut arena, scfg) else {
         fail(119, b"many_waiters exec failed");
     };
+
     let ctx = exec.ctx();
     let smp0 = ep0.local();
     let smp1 = ep1.local();
@@ -1349,6 +1472,7 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
             else {
                 fail(119, b"same-task race(send, send) failed!");
             };
+
             completed_sends.set(completed_sends.get() + 1);
         })
         .is_err()
@@ -1368,6 +1492,7 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
                 {
                     fail(119, b"many-waiter smp0.send failed");
                 }
+
                 completed_sends.set(completed_sends.get() + 1);
             })
             .is_err()
@@ -1389,6 +1514,7 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
         if smp1.try_recv(ShardId::ZERO).is_some() {
             drained += 1;
         }
+
         let _ = smp0.poll_inbound_waiters();
         let _ = exec.poll_ready_tasks(128);
         let _ = smp0.flush_staged();
@@ -1396,9 +1522,11 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
             fail(119, b"many-waiter drain hung!");
         }
     }
+
     while smp1.try_recv(ShardId::ZERO).is_some() {
         drained += 1;
     }
+
     // 2 prefilled + 1 race winner + `extra_tasks` messages total!
     #[allow(clippy::cast_possible_truncation)]
     let expected_drained = (extra_tasks + 3) as usize;
@@ -1410,6 +1538,7 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
     if smp0.try_send(ShardId::new(1), 1).is_err() || smp0.try_send(ShardId::new(1), 2).is_err() {
         fail(119, b"shutdown prefill failed");
     }
+
     let shutdown_recovered: &_ = arena
         .alloc_val(core::cell::Cell::new(0u64))
         .unwrap_or_else(|_| fail(119, b"alloc shutdown_recovered failed"));
@@ -1424,10 +1553,12 @@ fn verify_smp_many_waiters_and_shutdown(page_size: usize) {
     {
         fail(119, b"spawn shutdown sender failed");
     }
+
     let _ = exec.poll_ready_tasks(16);
     mesh.request_shutdown();
     let _ = smp0.poll_inbound_waiters();
     let _ = exec.poll_ready_tasks(16);
+
     if shutdown_recovered.get() != 7777 {
         fail(
             119,
@@ -1448,14 +1579,17 @@ enum RpcWire<'a> {
         req_id: u64,
         reply_to: ShardId,
     },
+
     ZeroCopyEcho {
         buf: ForeignIoBuf<'a>,
         reply_to: ShardId,
     },
+
     Pong {
         req_id: u64,
         from: ShardId,
     },
+
     ZeroCopyAck {
         checksum: u64,
         from: ShardId,
@@ -1483,6 +1617,7 @@ fn verify_sharded_runtime_tier(
     } else {
         (TopologyMap::uniform(4), false)
     };
+
     let n_shards = use_topo.num_shards();
 
     let base_seed = Seed::from_u64(0x6006_2026);
@@ -1494,6 +1629,7 @@ fn verify_sharded_runtime_tier(
         .with_smp_capacity(128)
         .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
         .with_pinning(pin);
+
     let scfg = ShardedConfig {
         reactor: rcfg,
         ..scfg
@@ -1596,12 +1732,14 @@ fn verify_sharded_runtime_tier(
                                 if from == ShardId::ZERO {
                                     fail(124, b"expected Pong from worker shard != 0");
                                 }
+
                                 acc = acc.wrapping_add(req_id + 1);
                             }
                             Ok((_, RpcWire::ZeroCopyAck { checksum, from })) => {
                                 if from == ShardId::ZERO {
                                     fail(124, b"expected ZeroCopyAck from worker shard != 0");
                                 }
+
                                 acc = acc.wrapping_add(checksum.wrapping_sub(0xABCD_0000) + 1);
                             }
                             _ => fail(125, b"unexpected reply variant on Shard 0"),
@@ -1633,6 +1771,7 @@ fn verify_sharded_runtime_tier(
                 if pool.available() != pool.capacity() || pool.foreign_in_flight() != 0 {
                     fail(127, b"Shard 0 IoPool lease leak at shutdown!");
                 }
+
                 Ok(done_sum.get())
             } else {
                 // Worker Shards `1..N`: sleep in `io_uring_enter` until woken by `MSG_RING`/`eventfd`,
@@ -1671,8 +1810,10 @@ fn verify_sharded_runtime_tier(
                             }
                             _ => {}
                         }
+
                         count += 1;
                     }
+
                     served.set(count);
                 });
 
@@ -1680,6 +1821,7 @@ fn verify_sharded_runtime_tier(
                 if pool.available() != pool.capacity() || pool.foreign_in_flight() != 0 {
                     fail(128, b"Worker shard IoPool lease leak at shutdown!");
                 }
+
                 Ok(served.get())
             }
         });
@@ -1689,12 +1831,14 @@ fn verify_sharded_runtime_tier(
             let expected_sum = rpcs_per_client * (rpcs_per_client + 1) / 2;
             let s0_sum = outputs.first().copied().unwrap_or(0);
             let workers_served: u64 = outputs.get(1..).map_or(0, |sl| sl.iter().copied().sum());
+
             if s0_sum != expected_sum || workers_served != rpcs_per_client {
                 fail(
                     129,
                     b"ShardedRuntime multi-core RPC sum or served count mismatch!",
                 );
             }
+
             true
         }
         Err(ShardedError::Reactor {
@@ -1712,6 +1856,7 @@ fn verify_sharded_oneshot_and_idle_sleep(args: &ProcessArgs, clock: OsClock) {
     else {
         fail(131, b"oneshot out_map failed");
     };
+
     let mut out_arena = out_map.arena();
     let scfg = ShardedConfig::with_page_size(page_size, Seed::from_u64(0x6006_7777))
         .with_topology(TopologyMap::uniform(2))
@@ -1726,14 +1871,17 @@ fn verify_sharded_oneshot_and_idle_sleep(args: &ProcessArgs, clock: OsClock) {
         let sid = rt.shard_id();
         let ctx = rt.ctx();
         let smp = rt.smp();
+
         if sid == ShardId::ZERO {
             let _ = rt.spawn(async move {
                 while !smp.mesh().is_shard_sleeping(ShardId::new(1)) {
                     let _ = ctx.sleep(Duration::from_micros_saturating(50)).await;
                 }
+
                 smp.mesh().request_shutdown();
             });
         }
+
         // Shard 1 spawns ZERO tasks — must enter `STATE_SLEEPING` and wake cleanly on `request_shutdown()`!
         let ticks = rt.run_until_mesh_shutdown()?;
         Ok(ticks)
@@ -1759,25 +1907,31 @@ fn verify_zero_fault_single_process_smp_burst(page_size: usize) {
     } else {
         4 * 1024 * 1024
     };
+
     let Ok(mut map) = MemoryMap::with_config(mw_bytes, MapConfig::for_page_size(page_size)) else {
         fail(135, b"zero-fault map failed");
     };
+
     let mut arena = map.arena();
     let Ok(mesh_val) = SmpMesh::<u64>::new_in(&mut arena, 2, 256) else {
         fail(136, b"zero-fault SmpMesh failed");
     };
+
     let Ok(mesh) = arena.alloc_val(mesh_val) else {
         fail(137, b"zero-fault alloc mesh failed");
     };
+
     let (Some(ep0), Some(ep1)) = (
         mesh.claim_endpoint(ShardId::ZERO),
         mesh.claim_endpoint(ShardId::new(1)),
     ) else {
         fail(138, b"zero-fault claim endpoints failed");
     };
+
     let Ok(mut st1) = ThreadStack::new(64 * 1024, page_size) else {
         fail(139, b"zero-fault stack failed");
     };
+
     let b_ready = FutexBarrier::new(2);
     let b_done = FutexBarrier::new(2);
     let total = 200_000usize;
@@ -1795,16 +1949,19 @@ fn verify_zero_fault_single_process_smp_burst(page_size: usize) {
             let smp1 = ep1.local();
             let mut got = 0usize;
             let mut sum = 0u64;
+
             while got < total {
                 let n = smp1.drain_from(ShardId::ZERO, 64, |v| {
                     sum = sum.wrapping_add(v);
                 });
+
                 if n == 0 {
                     ep1.park_on_futex(Some(Duration::from_millis_saturating(2)));
                 } else {
                     got += n;
                 }
             }
+
             let _ = bd.wait();
             sum
         }) else {
@@ -1815,6 +1972,7 @@ fn verify_zero_fault_single_process_smp_burst(page_size: usize) {
         for (i, slot) in tx_batch.iter_mut().enumerate() {
             *slot = (i + 1) as u64;
         }
+
         let _ = b_ready.wait();
 
         let Ok(before) = carbyne_sys::page_fault_counts() else {
@@ -1848,6 +2006,7 @@ fn verify_zero_fault_single_process_smp_burst(page_size: usize) {
         let Ok(rx_sum) = h1.join() else {
             fail(144, b"zero-fault join failed");
         };
+
         if rx_sum == 0 {
             fail(145, b"zero-fault rx_sum == 0");
         }
@@ -1894,10 +2053,12 @@ fn main(args: ProcessArgs) -> i32 {
             verify_guard_page_stack_overflow(page_size);
         }
     }
+
     if miri_part == 0 || miri_part == 2 {
         verify_futex_and_waitv(page_size);
         verify_topology_and_reuseport();
     }
+
     if miri_part == 0 {
         verify_smp_weak_memory_and_foreign_leases(page_size, quick_vm, false);
     } else if miri_part == 3 {
@@ -1914,11 +2075,13 @@ fn main(args: ProcessArgs) -> i32 {
             KernelCapMask::TIER2_MODERN_LTS,
             KernelCapMask::TIER3_BASELINE,
         ];
+
         for mask in masks {
             if !verify_sharded_runtime_tier(&args, clock, mask, allow_enosys, quick_vm) {
                 break;
             }
         }
+
         if !allow_enosys && !quick_vm {
             verify_sharded_oneshot_and_idle_sleep(&args, clock);
             verify_zero_fault_single_process_smp_burst(page_size);

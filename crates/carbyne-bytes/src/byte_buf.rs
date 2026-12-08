@@ -42,6 +42,7 @@ const POW10_U64: [u64; 20] = [
 
 #[allow(clippy::redundant_pub_crate)]
 pub const HEX_LOWER_LUT: &[u8; 16] = b"0123456789abcdef";
+
 const HEX_UPPER_LUT: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Error returned by [`ByteBuf::put_cstr_from_bytes`].
@@ -49,6 +50,7 @@ const HEX_UPPER_LUT: &[u8; 16] = b"0123456789ABCDEF";
 pub enum CStrError {
     /// Input contained an interior NUL (`0x00`) byte.
     InteriorNul,
+
     /// Remaining buffer capacity cannot hold `bytes.len() + 1`.
     CapacityExceeded,
 }
@@ -192,11 +194,13 @@ impl<'a> ByteBuf<'a> {
         let Some(dst) = self.spare_capacity_mut().get_mut(..n) else {
             return Err(CapError);
         };
+
         let _ = carbyne_sys::mem::copy_bytes_to_uninit(dst, src);
         // SAFETY: `copy_bytes_to_uninit` initialized all `n` bytes of `dst`.
         unsafe {
             self.set_len(start.wrapping_add(n));
         }
+
         Ok(self.as_mut_bytes().split_at_mut(start).1)
     }
 
@@ -223,6 +227,7 @@ impl<'a> ByteBuf<'a> {
             rem: self.spare_capacity_mut(),
             cap,
         };
+
         f(&mut writer)?;
         let written = writer.written();
         // SAFETY: `UninitWriter` only shrinks `rem` from the front as each byte is initialized,
@@ -230,6 +235,7 @@ impl<'a> ByteBuf<'a> {
         unsafe {
             self.set_len(start.wrapping_add(written));
         }
+
         Ok(written)
     }
 
@@ -410,11 +416,13 @@ impl<'a> ByteBuf<'a> {
         let Some(dst) = self.spare_capacity_mut().get_mut(..len) else {
             return Err(CapError);
         };
+
         format_dec_u64_exact(dst, v);
         // SAFETY: `format_dec_u64_exact` initialized all `len` bytes of `dst`.
         unsafe {
             self.set_len(start.wrapping_add(len));
         }
+
         Ok(self.as_bytes().split_at(start).1)
     }
 
@@ -431,20 +439,24 @@ impl<'a> ByteBuf<'a> {
         let Some(dst) = self.spare_capacity_mut().get_mut(..total_len) else {
             return Err(CapError);
         };
+
         let digits_dst = if neg {
             let Some((sign, rest)) = dst.split_first_mut() else {
                 return Err(CapError);
             };
+
             let _ = sign.write(b'-');
             rest
         } else {
             dst
         };
+
         format_dec_u64_exact(digits_dst, mag);
         // SAFETY: Both sign byte (if negative) and all `digits_len` bytes were initialized above.
         unsafe {
             self.set_len(start.wrapping_add(total_len));
         }
+
         Ok(self.as_bytes().split_at(start).1)
     }
 
@@ -469,15 +481,18 @@ impl<'a> ByteBuf<'a> {
         let Some(dst) = self.spare_capacity_mut().get_mut(..len) else {
             return Err(CapError);
         };
+
         for slot in dst.iter_mut().rev() {
             let ch = lut.get((v & 0x0f) as usize).copied().unwrap_or(b'0');
             let _ = slot.write(ch);
             v >>= 4;
         }
+
         // SAFETY: Every element of `dst` (`len` bytes) was initialized in the loop above.
         unsafe {
             self.set_len(start.wrapping_add(len));
         }
+
         Ok(self.as_bytes().split_at(start).1)
     }
 
@@ -489,6 +504,7 @@ impl<'a> ByteBuf<'a> {
         if find_byte(bytes, 0).is_some() {
             return Err(CStrError::InteriorNul);
         }
+
         let start = self.len();
         let _ = self
             .write_uninit(|w| {
@@ -508,10 +524,12 @@ const fn decimal_len_u64(v: u64) -> usize {
     let bits = 64u32.wrapping_sub(v_or_1.leading_zeros()) as usize;
     let t = bits.wrapping_mul(1233) >> 12;
     let thresh = POW10_U64.split_at(t).1.first().copied();
+
     let cmp = match thresh {
         Some(val) => v_or_1 >= val,
         None => false,
     };
+
     t.wrapping_add(cmp as usize)
 }
 
@@ -676,6 +694,7 @@ impl<'a> UninitWriter<'a> {
         let Some((slot, rest)) = whole.split_first_mut() else {
             return Err(CapError);
         };
+
         let _ = slot.write(b);
         self.rem = rest;
         Ok(())
@@ -686,6 +705,7 @@ impl<'a> UninitWriter<'a> {
         if self.rem.len() < N {
             return Err(CapError);
         }
+
         let whole = core::mem::take(&mut self.rem);
         let (dst, rest) = whole.split_at_mut(N);
         let _ = dst.write_copy_of_slice(&arr);
@@ -699,6 +719,7 @@ impl<'a> UninitWriter<'a> {
         if self.rem.len() < n {
             return Err(CapError);
         }
+
         let whole = core::mem::take(&mut self.rem);
         let (dst, rest) = whole.split_at_mut(n);
         let _ = carbyne_sys::mem::copy_bytes_to_uninit(dst, src);
@@ -716,6 +737,7 @@ pub const fn push_uninit_byte(
     let Some((slot, rest)) = rem.split_first_mut() else {
         return Err(CapError);
     };
+
     let _ = slot.write(b);
     Ok(rest)
 }
@@ -729,6 +751,7 @@ pub const fn push_uninit_array<const N: usize>(
     if rem.len() < N {
         return Err(CapError);
     }
+
     let (dst, rest) = rem.split_at_mut(N);
     let _ = dst.write_copy_of_slice(&arr);
     Ok(rest)
@@ -744,10 +767,12 @@ pub const fn str_from_utf8_fast(bytes: &[u8]) -> Result<&str, core::str::Utf8Err
     if len == 0 {
         return Ok("");
     }
+
     if len <= 16 && is_ascii_up_to_16(bytes) {
         // SAFETY: Every byte in `bytes` was proven `< 0x80` (valid single-byte ASCII UTF-8).
         return Ok(unsafe { core::str::from_utf8_unchecked(bytes) });
     }
+
     core::str::from_utf8(bytes)
 }
 
@@ -758,11 +783,13 @@ const fn is_ascii_up_to_16(bytes: &[u8]) -> bool {
         let w1 = u64::from_ne_bytes(c1);
         return ((w0 | w1) & 0x8080_8080_8080_8080) == 0;
     }
+
     if let (Some(&c0), Some(&c1)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
         let d0 = u32::from_ne_bytes(c0);
         let d1 = u32::from_ne_bytes(c1);
         return ((d0 | d1) & 0x8080_8080) == 0;
     }
+
     match bytes {
         [a] => (*a & 0x80) == 0,
         [a, b] => ((*a | *b) & 0x80) == 0,

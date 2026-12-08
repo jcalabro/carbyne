@@ -114,6 +114,7 @@ fn test_h1_invariants() -> Result<(), i32> {
         ),
         (b"GET * HTTP/1.1\r\nHost: a\r\n\r\n", H1Error::InvalidTarget),
     ];
+
     let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
     for (idx, &(raw, expected)) in bad_requests.iter().enumerate() {
         let got = parse_request_head_into(raw, &mut hdrs, &limits).err();
@@ -133,6 +134,7 @@ fn test_h1_invariants() -> Result<(), i32> {
         ),
         120,
     )?;
+
     check(
         matches!(
             parse_request_head_into(CLIENT_PREFACE, &mut hdrs, &limits),
@@ -140,10 +142,12 @@ fn test_h1_invariants() -> Result<(), i32> {
         ),
         121,
     )?;
+
     check(
         HeaderValue::parse(b"ok\r\nEvil: injected") == Err(HeaderError::InvalidValue),
         122,
     )?;
+
     check(
         HeaderName::parse(b"Bad Name") == Err(HeaderError::InvalidName),
         123,
@@ -153,6 +157,7 @@ fn test_h1_invariants() -> Result<(), i32> {
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
     let mut out = ByteBuf::from_uninit_slice(&mut raw);
     let empty_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
+
     check(
         encode_request_head(
             Method::Get,
@@ -166,6 +171,7 @@ fn test_h1_invariants() -> Result<(), i32> {
         .is_err(),
         124,
     )?;
+
     check(
         encode_request_head(
             Method::Get,
@@ -179,6 +185,7 @@ fn test_h1_invariants() -> Result<(), i32> {
         .is_err(),
         125,
     )?;
+
     check(
         encode_request_head(
             Method::Get,
@@ -192,6 +199,7 @@ fn test_h1_invariants() -> Result<(), i32> {
         .is_err(),
         126,
     )?;
+
     check(
         encode_request_head(
             Method::Get,
@@ -213,20 +221,24 @@ fn test_h1_invariants() -> Result<(), i32> {
         rb.header("Content-Length", "99") == Err(HeaderError::ServerManaged),
         128,
     )?;
+
     check(
         rb.header_known(WellKnownHeader::TransferEncoding, "chunked")
             == Err(HeaderError::ServerManaged),
         129,
     )?;
+
     rb.write_body(b"stale").map_err(|_| 130)?;
     rb.text(StatusCode::OK, "first");
     rb.json_bytes(StatusCode::CREATED, b"{}");
+
     check(
         rb.status() == StatusCode::CREATED
             && rb.body_bytes() == b"{}"
             && rb.headers().count_known(WellKnownHeader::ContentType) == 1,
         131,
     )?;
+
     rb.write_body(b"fresh").map_err(|_| 132)?;
     check(rb.body_bytes() == b"fresh", 133)?;
 
@@ -249,6 +261,7 @@ fn test_h1_invariants() -> Result<(), i32> {
             .contains("content-length"),
         136,
     )?;
+
     let H1ParseStatus::Complete {
         head: conn_head, ..
     } = parse_response_head::<DEFAULT_MAX_HEADERS>(
@@ -260,6 +273,7 @@ fn test_h1_invariants() -> Result<(), i32> {
     else {
         return Err(138);
     };
+
     check(
         conn_head.framing == BodyFraming::Tunnel && !conn_head.keep_alive,
         139,
@@ -274,12 +288,14 @@ fn test_h1_invariants() -> Result<(), i32> {
             .is_err(),
         140,
     )?;
+
     check(
         ChunkedDecoder::new(1024)
             .decode(b"5;bad\x07ext\r\nhello\r\n", &mut c_out)
             .is_err(),
         141,
     )?;
+
     let mut cdec = ChunkedDecoder::new(1024);
     check(
         matches!(
@@ -288,6 +304,7 @@ fn test_h1_invariants() -> Result<(), i32> {
         ),
         142,
     )?;
+
     check(
         matches!(
             cdec.decode(b"o\r\n0\r\n\r\n", &mut c_out),
@@ -327,6 +344,7 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
             ],
         ),
     ];
+
     let mut enc_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
     let mut dec_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
     for &(plain, wire) in vectors {
@@ -337,11 +355,13 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
         let _ = huffman_decode(wire, &mut db).map_err(|_| 202)?;
         check(db.as_bytes() == plain, 203)?;
     }
+
     let mut db = ByteBuf::from_uninit_slice(&mut dec_raw);
     check(
         huffman_decode(&[0xFF, 0xFF, 0xFF, 0xFF], &mut db) == Err(HpackError::InvalidHuffman),
         204,
     )?;
+
     db.clear();
     check(
         huffman_decode(&[0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbe], &mut db)
@@ -358,6 +378,7 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
         .map_err(|_| 206)?;
     enc.encode_header(b"x-sync", b"value-after-err", false, false, &mut blk)
         .map_err(|_| 207)?;
+
     check(
         matches!(
             dec.decode(blk.as_bytes(), |n, _| if n == b"x-bad" {
@@ -369,6 +390,7 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
         ),
         208,
     )?;
+
     blk.clear();
     enc.encode_header(b"x-sync", b"value-after-err", false, false, &mut blk)
         .map_err(|_| 209)?;
@@ -377,19 +399,23 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
         if n == b"x-sync" && v == b"value-after-err" {
             saw_sync = true;
         }
+
         Ok(())
     })
     .map_err(|_| 210)?;
     check(saw_sync, 211)?;
+
     check(
         dec.decode(&[0x82, 0x20], |_, _| Ok::<(), ()>(())).is_err(),
         212,
     )?;
+
     check(
         dec.decode(&[0x3F, 0xE2, 0x01], |_, _| Ok::<(), ()>(()))
             .is_err(),
         213,
     )?;
+
     check(dec.decode(&[0x80], |_, _| Ok::<(), ()>(())).is_err(), 214)?;
 
     // 2. HTTP/2: large >300-byte JWT Authorization + RFC 9113 §8.2.3 cookie joining + 12 KiB DATA.
@@ -433,6 +459,7 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
         .map_err(|_| 223)?;
     s_out.clear();
     let (_, ev_hdr) = server.step(c_out.as_bytes(), &mut s_out).map_err(|_| 224)?;
+
     check(
         matches!(
             ev_hdr,
@@ -443,6 +470,7 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
         ),
         225,
     )?;
+
     let rh = server.last_request_headers().ok_or(226)?;
     check(
         rh.method() == "POST"
@@ -460,6 +488,7 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
         .map_err(|_| 228)?;
     check(sent == 12_000, 229)?;
     let (dn, ev_big) = server.step(c_out.as_bytes(), &mut s_out).map_err(|_| 230)?;
+
     check(
         dn == c_out.len()
             && matches!(
@@ -497,6 +526,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
     .encode(&mut c_out)
     .map_err(|_| 240)?;
     let _ = c_out.put_slice(&0u32.to_be_bytes());
+
     check(
         bad.step(c_out.as_bytes(), &mut s_out)
             .err()
@@ -508,6 +538,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
     bad2.mark_preface_verified();
     c_out.clear();
     H2Connection::send_window_update(0, 0x7FFF_FFFF, &mut c_out).map_err(|_| 242)?;
+
     check(
         bad2.step(c_out.as_bytes(), &mut s_out)
             .err()
@@ -527,6 +558,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
     .encode(&mut c_out)
     .map_err(|_| 244)?;
     let _ = c_out.put_slice(&0u32.to_be_bytes());
+
     check(
         bad3.step(c_out.as_bytes(), &mut s_out)
             .err()
@@ -542,6 +574,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
     let mut rr_cli = H2Connection::new(H2Role::Client, tight);
     let empty_h = Headers::<DEFAULT_MAX_HEADERS>::new();
     let mut got_calm = false;
+
     for _ in 0..5 {
         c_out.clear();
         s_out.clear();
@@ -553,6 +586,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
         rr_cli
             .send_rst_stream(sid, H2ErrorCode::Cancel, &mut c_out)
             .map_err(|_| 247)?;
+
         if rr_srv
             .step(c_out.as_bytes(), &mut s_out)
             .err()
@@ -562,6 +596,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
             break;
         }
     }
+
     check(got_calm, 248)?;
 
     // CVE-2024-27316 CONTINUATION flood & interleaved frame rejection.
@@ -591,6 +626,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
     let mut ping_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
     let mut ping_buf = ByteBuf::from_uninit_slice(&mut ping_raw);
     H2Connection::send_ping([0; 8], false, &mut ping_buf).map_err(|_| 253)?;
+
     check(
         cs_inter
             .step(ping_buf.as_bytes(), &mut s_out)
@@ -620,6 +656,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
             break;
         }
     }
+
     check(cont_calm, 256)?;
 
     // SETTINGS_INITIAL_WINDOW_SIZE overflow -> FLOW_CONTROL_ERROR.
@@ -636,6 +673,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
     .map_err(|_| 257)?;
     let _ = c_out.put_slice(&SETTING_INITIAL_WINDOW_SIZE.to_be_bytes());
     let _ = c_out.put_slice(&0x8000_0000u32.to_be_bytes());
+
     check(
         bad_win
             .step(c_out.as_bytes(), &mut s_out)
@@ -680,6 +718,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
     let (_, ev_mm) = s_check
         .step(c_out.as_bytes(), &mut s_out)
         .map_err(|_| 266)?;
+
     check(
         matches!(
             ev_mm,
@@ -698,6 +737,7 @@ fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
         FRAME_PING,
         FRAME_PRIORITY,
     );
+
     Ok(())
 }
 
@@ -719,6 +759,7 @@ fn test_semantics_invariants() -> Result<(), i32> {
         "Sun, 06 Nov 2099 08:49:37 GMT",
     )
     .map_err(|_| 304)?;
+
     check(
         evaluate_preconditions(Method::Get, &h, Some(cur_etag), Some(lm), now)
             == PreconditionResult::Proceed,
@@ -750,6 +791,7 @@ fn test_semantics_invariants() -> Result<(), i32> {
             HeaderValue::parse(b"\xff\xfe").map_err(|_| 312)?,
         )
         .map_err(|_| 313)?;
+
     check(
         evaluate_preconditions(Method::Put, &bad_im, Some(et), None, now)
             == PreconditionResult::PreconditionFailed,
@@ -761,6 +803,7 @@ fn test_semantics_invariants() -> Result<(), i32> {
         matches!(parse_byte_ranges(b"bytes=0-9, -5", 100), RangeOutcome::Satisfiable(ref r) if r.len() == 2 && r.as_slice()[1].start == 95),
         315,
     )?;
+
     check(
         parse_byte_ranges(b"bytes=500-600", 100) == RangeOutcome::NotSatisfiable
             && parse_byte_ranges(b"BYTES=0-99,0-99", 100) == RangeOutcome::Ignore,
@@ -785,10 +828,12 @@ fn test_semantics_invariants() -> Result<(), i32> {
     sc.http_only = true;
     sc.same_site = Some(SameSite::Strict);
     sc.format_into(&mut buf).map_err(|_| 318)?;
+
     check(
         buf.as_bytes() == b"sid=xyz; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Strict",
         319,
     )?;
+
     buf.clear();
     check(
         SetCookie::new("sid", "a; Path=/x")
@@ -804,6 +849,7 @@ fn test_semantics_invariants() -> Result<(), i32> {
         ) == Some("application/json"),
         321,
     )?;
+
     let mt = MediaType::parse("multipart/form-data; boundary=\"---abc\"").ok_or(322)?;
     check(mt.param("boundary") == Some("---abc"), 323)?;
     let cc = CacheControl::parse("public, max-age=60, immutable");
@@ -816,6 +862,7 @@ fn test_semantics_invariants() -> Result<(), i32> {
         retry_ms: None,
         data: "hi",
     };
+
     check(bad_sse.write_into(&mut buf).is_err(), 325)?;
     let sse = SseEvent {
         event: Some("msg"),
@@ -823,11 +870,13 @@ fn test_semantics_invariants() -> Result<(), i32> {
         retry_ms: Some(1000),
         data: "a\r\nb\rc\nd",
     };
+
     sse.write_into(&mut buf).map_err(|_| 326)?;
     check(
         buf.as_bytes() == b"event: msg\nid: 1\nretry: 1000\ndata: a\ndata: b\ndata: c\ndata: d\n\n",
         327,
     )?;
+
     Ok(())
 }
 
@@ -849,6 +898,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         Method::Delete,
         Method::Patch,
     ];
+
     let paths = [
         "/",
         "/health",
@@ -856,6 +906,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         "/api/v1/items/99?expand=true&limit=10",
         "/a/b/c",
     ];
+
     let mut wire_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
     let mut body_raw = [const { MaybeUninit::<u8>::uninit() }; 512];
     let mut dec_raw = [const { MaybeUninit::<u8>::uninit() }; 512];
@@ -869,6 +920,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         } else {
             Version::Http10
         };
+
         let mut req_h = Headers::<DEFAULT_MAX_HEADERS>::new();
         req_h.append("x-trace-id", "abc-123").map_err(|_| 400)?;
         if rng.range_usize(2).unwrap_or(0) == 1 {
@@ -876,6 +928,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
                 .append_known(WellKnownHeader::Accept, "application/json")
                 .map_err(|_| 401)?;
         }
+
         let blen = rng.range_usize(64).unwrap_or(0);
         let mut body_buf = ByteBuf::from_uninit_slice(&mut body_raw);
         for _ in 0..blen {
@@ -907,11 +960,13 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
                 ),
                 404,
             )?;
+
             let Ok(H1ParseStatus::Complete { head, head_len }) =
                 parse_request_head_into(wire.as_bytes(), &mut parsed_hdrs, &limits)
             else {
                 return Err(405);
             };
+
             check(
                 head_len == wire.len()
                     && head.method == m
@@ -927,11 +982,13 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         wire.clear();
         let src_body = body_buf.as_bytes();
         let mut off = 0usize;
+
         while off < src_body.len() {
             let take = 1 + rng.range_usize((src_body.len() - off).min(16)).unwrap_or(0);
             encode_chunk(&src_body[off..off + take], &mut wire).map_err(|_| 407)?;
             off += take;
         }
+
         encode_chunk_end::<DEFAULT_MAX_HEADERS>(None, &mut wire).map_err(|_| 408)?;
 
         let mut cdec = ChunkedDecoder::new(1024);
@@ -939,10 +996,12 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         let mut feed = ByteBuf::from_uninit_slice(&mut feed_raw);
         let mut wpos = 0usize;
         let mut done = false;
+
         while wpos < wire.len() {
             let step_n = 1 + rng.range_usize((wire.len() - wpos).min(7)).unwrap_or(0);
             let _ = feed.put_slice(&wire.as_bytes()[wpos..wpos + step_n]);
             wpos += step_n;
+
             match cdec
                 .decode(feed.as_bytes(), &mut dec_out)
                 .map_err(|_| 409)?
@@ -961,6 +1020,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
                 ChunkStep::NeedMore | ChunkStep::OutputFull => {}
             }
         }
+
         check(done && dec_out.as_bytes() == src_body, 411)?;
     }
 
@@ -976,6 +1036,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         b"cookie",
         b"x-custom-long-header-name",
     ];
+
     let hvals: &[&[u8]] = &[
         b"GET",
         b"/users/42",
@@ -985,6 +1046,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         b"session=xyz; theme=dark",
         b"",
     ];
+
     let mut hblk_raw = [const { MaybeUninit::<u8>::uninit() }; 2_048];
     let hpack_rounds = if cfg!(miri) { 4 } else { 80 };
     for _ in 0..hpack_rounds {
@@ -992,9 +1054,11 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
             let new_sz = rng.range_usize(513).unwrap_or(256);
             enc.set_max_table_size(new_sz);
         }
+
         let mut hblk = ByteBuf::from_uninit_slice(&mut hblk_raw);
         let n_hdrs = 1 + rng.range_usize(8).unwrap_or(0);
         let mut expected: [(usize, usize); 8] = [(0, 0); 8];
+
         for slot in expected.iter_mut().take(n_hdrs) {
             let ni = rng.range_usize(hnames.len()).unwrap_or(0);
             let vi = rng.range_usize(hvals.len()).unwrap_or(0);
@@ -1004,12 +1068,14 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
                 .map_err(|_| 412)?;
             *slot = (ni, vi);
         }
+
         let mut idx = 0usize;
         let mut mismatch = false;
         dec.decode::<(), _>(hblk.as_bytes(), |k, v| {
             if idx >= n_hdrs || k != hnames[expected[idx].0] || v != hvals[expected[idx].1] {
                 mismatch = true;
             }
+
             idx += 1;
             Ok(())
         })
@@ -1035,10 +1101,12 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         r.get("/users/:uid", 99) == Err(RouteError::DuplicateRoute),
         430,
     )?;
+
     check(
         r.get("/a/*mid/b", 99) == Err(RouteError::MidPathWildcard),
         431,
     )?;
+
     check(
         r.get("/:a/:b/:c/:d/:e/:f/:g/:h/:i", 99) == Err(RouteError::TooManyParams),
         432,
@@ -1063,6 +1131,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
             Some(("rest", "anything/else")),
         ),
     ];
+
     let mut params = RouteParams::new();
     for (i, &(m, p, exp_h, exp_param)) in cases.iter().enumerate() {
         let res = r.lookup_into(m, p, &mut params);
@@ -1071,16 +1140,19 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         if let Some((k, v)) = exp_param {
             check(params.get(k) == Some(v), 460)?;
         }
+
         // `lookup` must agree 100% with `lookup_into`.
         check(
             matches!(r.lookup(m, p), RouteMatch::Matched { handler, .. } if handler == exp_h),
             461,
         )?;
     }
+
     // 405 Method Not Allowed with exact Allow:
     let mut r_405 = RadixRouter::<u8, 8>::new();
     r_405.get("/items/:id", 1).map_err(|_| 462)?;
     r_405.post("/items/:id", 2).map_err(|_| 463)?;
+
     if let RouteResult::MethodNotAllowed { allowed } =
         r_405.lookup_into(Method::Delete, "/items/7", &mut params)
     {
@@ -1091,6 +1163,7 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
     } else {
         return Err(466);
     }
+
     check(
         r_405.lookup_into(Method::Get, "/missing", &mut params) == RouteResult::NotFound,
         467,
@@ -1113,6 +1186,7 @@ fn test_fuzz_parsers() -> Result<(), i32> {
         b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\nConnection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABk\r\n\r\n",
     ];
+
     let chunk_corpus: &[u8] = b"5;ext=1\r\nhello\r\n0\r\nx-t: v\r\n\r\n";
 
     let mut scratch = [0u8; 256];
@@ -1124,6 +1198,7 @@ fn test_fuzz_parsers() -> Result<(), i32> {
         let len = base.len().min(scratch.len());
         scratch[..len].copy_from_slice(&base[..len]);
         let mutations = 1 + rng.range_usize(6).unwrap_or(0);
+
         for _ in 0..mutations {
             let pos = rng.range_usize(len).unwrap_or(0);
             #[allow(clippy::cast_possible_truncation)]
@@ -1131,11 +1206,13 @@ fn test_fuzz_parsers() -> Result<(), i32> {
                 scratch[pos] = rng.next_u64() as u8;
             }
         }
+
         {
             let slice = &scratch[..len];
             let mut hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
             let _ = parse_request_head_into(slice, &mut hdrs, &limits);
             let _ = parse_response_head::<DEFAULT_MAX_HEADERS>(slice, Method::Get, &limits);
+
             if let Ok(s) = core::str::from_utf8(slice) {
                 let _ = Uri::parse_http_target(s);
                 let _ = Authority::parse_http_host(s);
@@ -1143,6 +1220,7 @@ fn test_fuzz_parsers() -> Result<(), i32> {
                 let _ = negotiate_accept(s, &["text/plain", "application/json"]);
                 for _ in CookieIter::new(s) {}
             }
+
             let _ = parse_byte_ranges(slice, 1024);
         }
 
@@ -1150,10 +1228,12 @@ fn test_fuzz_parsers() -> Result<(), i32> {
         let clen = chunk_corpus.len();
         scratch[..clen].copy_from_slice(chunk_corpus);
         let cpos = rng.range_usize(clen).unwrap_or(0);
+
         #[allow(clippy::cast_possible_truncation)]
         {
             scratch[cpos] ^= (rng.next_u64() as u8).max(1);
         }
+
         let mut cdec = ChunkedDecoder::new(512);
         let mut cout = ByteBuf::from_uninit_slice(&mut out_raw);
         let _ = cdec.decode(&scratch[..clen], &mut cout);
@@ -1166,6 +1246,7 @@ fn test_fuzz_parsers() -> Result<(), i32> {
                 *b = rng.next_u64() as u8;
             }
         }
+
         cout.clear();
         let _ = huffman_decode(&scratch[..hlen], &mut cout);
         let mut hdec = HpackDecoder::new(256);
@@ -1176,6 +1257,7 @@ fn test_fuzz_parsers() -> Result<(), i32> {
         h2_srv.mark_preface_verified();
         cout.clear();
         let n_frames = 1 + rng.range_usize(4).unwrap_or(0);
+
         for _ in 0..n_frames {
             #[allow(clippy::cast_possible_truncation)]
             let plen = rng.range_usize(32).unwrap_or(0) as u32;
@@ -1185,15 +1267,18 @@ fn test_fuzz_parsers() -> Result<(), i32> {
             let flags = rng.next_u64() as u8;
             #[allow(clippy::cast_possible_truncation)]
             let sid = (rng.next_u64() % 8) as u32;
+
             let fh = FrameHeader {
                 length: plen,
                 frame_type: ftype,
                 flags,
                 stream_id: sid,
             };
+
             if fh.encode(&mut cout).is_err() {
                 break;
             }
+
             for _ in 0..plen {
                 #[allow(clippy::cast_possible_truncation)]
                 if cout.put_u8(rng.next_u64() as u8).is_err() {
@@ -1201,9 +1286,11 @@ fn test_fuzz_parsers() -> Result<(), i32> {
                 }
             }
         }
+
         let mut off = 0usize;
         let mut step_out_raw = [const { MaybeUninit::<u8>::uninit() }; 512];
         let mut steps = 0usize;
+
         while off < cout.len() && steps < 32 {
             steps += 1;
             let mut sout = ByteBuf::from_uninit_slice(&mut step_out_raw);
@@ -1233,6 +1320,7 @@ fn encode_h2_upgrade_followup(tx: &mut carbyne_io::IoBuf<'_>) {
     let _ = enc.encode_header(b":authority", b"localhost", false, false, &mut hb);
     let _ = enc.encode_header(b":path", b"/users/33", false, false, &mut hb);
     tx.clear();
+
     tx.write_with(|out| {
         let _ = out.put_slice(CLIENT_PREFACE);
         let _ = FrameHeader {
@@ -1325,12 +1413,14 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
         .map_err(|_| 504)?;
     let c8_body_backing: &mut [MaybeUninit<u8>] = arena.alloc_uninit(8 * 1024).map_err(|_| 504)?;
     let c8_payload: &[u8] = arena.alloc_with(6_000, |_| b'H').map_err(|_| 504)?;
+
     let c8_hdrs: &_ = {
         let mut h = Headers::<DEFAULT_MAX_HEADERS>::new();
         let _ = h.append_known(
             WellKnownHeader::Authorization,
             "Bearer aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         );
+
         arena.alloc_val(h).map_err(|_| 504)?
     };
 
@@ -1354,6 +1444,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
     if chaotic_rst {
         sim_cfg.profile.net_rst_ppm = 250_000;
     }
+
     let mut engine = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 510)?;
 
     let (listener, addr) = engine
@@ -1427,6 +1518,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                 let mut raw = [const { MaybeUninit::<u8>::uninit() }; 256];
                 let mut body = ByteBuf::from_uninit_slice(&mut raw);
                 let req = ClientRequest::get("/hello").version(Version::Http10);
+
                 if let Ok(resp) = http1_request(ctx, &c_h10, io_pool, &req, &mut body).await
                     && resp.status == StatusCode::OK
                     && !resp.keep_alive
@@ -1435,6 +1527,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                     done_mask.set(done_mask.get() | (1 << 0));
                 }
             }
+
             let _ = ctx.close_raw(c_h10.raw_handle(), None).await;
         })
         .map_err(|_| 530)?;
@@ -1481,10 +1574,12 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                     r.status == StatusCode::METHOD_NOT_ALLOWED
                         && r.header("allow") == Some("GET, HEAD")
                 });
+
                 if ok1 && ok2 && ok3 {
                     done_mask.set(done_mask.get() | (1 << 1));
                 }
             }
+
             let _ = ctx.close_raw(c_h11.raw_handle(), None).await;
         })
         .map_err(|_| 531)?;
@@ -1500,6 +1595,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                 let _ = tx.put_slice(pipe_req);
                 let (sres, tx_back) = ctx.send_all(&c_pipe, tx, None).await;
                 drop(tx_back);
+
                 if sres.is_ok() {
                     let mut raw_acc = [const { MaybeUninit::<u8>::uninit() }; 1_024];
                     let mut acc = ByteBuf::from_uninit_slice(&mut raw_acc);
@@ -1513,6 +1609,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                             }
                         }
                     }
+
                     let s = core::str::from_utf8(acc.as_bytes()).unwrap_or("");
                     if s.contains("world") && s.contains("\r\n\r\n9") && s.ends_with("\r\n\r\nABCD")
                     {
@@ -1520,6 +1617,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                     }
                 }
             }
+
             let _ = ctx.close_raw(c_pipe.raw_handle(), None).await;
         })
         .map_err(|_| 532)?;
@@ -1535,6 +1633,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                 let _ = tx.put_slice(req);
                 let (sres, tx_back) = ctx.send_all(&c_chunked, tx, None).await;
                 drop(tx_back);
+
                 if sres.is_ok() {
                     let mut raw_acc = [const { MaybeUninit::<u8>::uninit() }; 512];
                     let mut acc = ByteBuf::from_uninit_slice(&mut raw_acc);
@@ -1548,6 +1647,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                             }
                         }
                     }
+
                     let bytes = acc.as_bytes();
                     if bytes.starts_with(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n")
                         && bytes.ends_with(b"\r\n\r\nhello-chunk")
@@ -1556,6 +1656,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                     }
                 }
             }
+
             let _ = ctx.close_raw(c_chunked.raw_handle(), None).await;
         })
         .map_err(|_| 533)?;
@@ -1571,6 +1672,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                 let _ = tx.put_slice(req);
                 let (sres, tx_back) = ctx.send_all(&c_too_large, tx, None).await;
                 drop(tx_back);
+
                 if sres.is_ok() {
                     let mut raw_acc = [const { MaybeUninit::<u8>::uninit() }; 256];
                     let mut acc = ByteBuf::from_uninit_slice(&mut raw_acc);
@@ -1584,11 +1686,13 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                             }
                         }
                     }
+
                     if acc.as_bytes().starts_with(b"HTTP/1.1 413 ") {
                         done_mask.set(done_mask.get() | (1 << 4));
                     }
                 }
             }
+
             let _ = ctx.close_raw(c_too_large.raw_handle(), None).await;
         })
         .map_err(|_| 534)?;
@@ -1603,6 +1707,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                 let _ = tx.put_slice(b"GET /hello HTTP/1.1\r\nHost: slow");
                 let (sres, tx_back) = ctx.send_all(&c_slow, tx, None).await;
                 drop(tx_back);
+
                 if sres.is_ok() {
                     let mut raw_acc = [const { MaybeUninit::<u8>::uninit() }; 256];
                     let mut acc = ByteBuf::from_uninit_slice(&mut raw_acc);
@@ -1616,11 +1721,13 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                             }
                         }
                     }
+
                     if acc.as_bytes().starts_with(b"HTTP/1.1 408 ") {
                         done_mask.set(done_mask.get() | (1 << 5));
                     }
                 }
             }
+
             let _ = ctx.close_raw(c_slow.raw_handle(), None).await;
         })
         .map_err(|_| 535)?;
@@ -1636,6 +1743,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                 let upg_req = b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n";
                 let _ = tx.put_slice(upg_req);
                 let (sres, mut tx) = ctx.send_all(&c_h2c_upg, tx, None).await;
+
                 if sres.is_ok() {
                     let mut raw_acc = [const { MaybeUninit::<u8>::uninit() }; 1_024];
                     let mut acc = ByteBuf::from_uninit_slice(&mut raw_acc);
@@ -1652,6 +1760,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                             }
                         }
                     }
+
                     let got_101 = acc.as_bytes().starts_with(
                         b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: h2c\r\n\r\n",
                     ) && acc.as_bytes().windows(5).any(|w| w == b"world");
@@ -1661,6 +1770,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                         encode_h2_upgrade_followup(&mut tx);
                         let (s2, tx_back) = ctx.send_all(&c_h2c_upg, tx, None).await;
                         drop(tx_back);
+
                         if s2.is_ok() {
                             acc.clear();
                             for _ in 0..128 {
@@ -1681,6 +1791,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                     }
                 }
             }
+
             let _ = ctx.close_raw(c_h2c_upg.raw_handle(), None).await;
         })
         .map_err(|_| 536)?;
@@ -1711,6 +1822,7 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                     done_mask.set(done_mask.get() | (1 << 7));
                 }
             }
+
             let _ = ctx.close_raw(c_h2_reuse.raw_handle(), None).await;
         })
         .map_err(|_| 537)?;
@@ -1730,15 +1842,18 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                     let mut stream3_ok = false;
                     let mut stream1_done = false;
                     let mut stream_buf = carbyne_io::StreamBuf::new(rx);
+
                     for _ in 0..256 {
                         while stream_buf.readable_len() >= 9 {
                             let Some(fh) = FrameHeader::decode(stream_buf.readable()) else {
                                 break;
                             };
+
                             let total = 9 + (fh.length as usize);
                             if stream_buf.readable_len() < total {
                                 break;
                             }
+
                             let payload = stream_buf.readable().get(9..total).unwrap_or(&[]);
                             if fh.frame_type == FRAME_DATA && fh.stream_id == 1 {
                                 stream1_bytes += payload.len();
@@ -1751,36 +1866,44 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
                             {
                                 stream3_ok = true;
                             }
+
                             stream_buf.consume(total);
                         }
+
                         if stream1_done && stream3_ok {
                             break;
                         }
+
                         if stream1_bytes > 0 && !stream1_done {
                             tx.clear();
                             tx.write_with(|out| {
                                 let _ = H2Connection::send_window_update(1, 2048, out);
                             });
+
                             let (_, t2) = ctx.send_all(&c_h2_mux, tx, None).await;
                             tx = t2;
                         }
+
                         let dl = Deadline::after(ctx.now(), Duration::from_nanos(2_000_000_000));
                         match ctx.recv_into_stream(&c_h2_mux, &mut stream_buf, dl).await {
                             Ok(0) | Err(_) => break,
                             Ok(_) => {}
                         }
                     }
+
                     rx = stream_buf.take_buf().unwrap_or_else(|| {
                         io_pool
                             .acquire_one()
                             .unwrap_or_else(|| carbyne_sys::exit(99))
                     });
+
                     drop(rx);
                     if stream1_done && stream1_bytes == 4096 && stream3_ok {
                         done_mask.set(done_mask.get() | (1 << 8));
                     }
                 }
             }
+
             let _ = ctx.close_raw(c_h2_mux.raw_handle(), None).await;
         })
         .map_err(|_| 538)?;
@@ -1808,9 +1931,11 @@ fn test_dst_swarm_and_determinism(args: &ProcessArgs) -> Result<(), i32> {
                 &mut m,
                 format_args!("dst seed {idx} mask=0x{mask:x} reqs={reqs}\n"),
             );
+
             let _ = carbyne_sys::write_stderr_all(m.as_bytes());
             return Err(550);
         }
+
         if idx == 0 {
             first_res = (mask, reqs);
         }
@@ -1852,6 +1977,7 @@ fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
         let Some(io_pool) = shard.io_pool() else {
             return Err(carbyne_sys::Errno::ENOMEM);
         };
+
         let (listener, bound) = bind_tcp_listener(bind_addr, 64, true)?;
         let server_val = HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 8)
             .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
@@ -1973,6 +2099,7 @@ fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
                     ok = ok3 && ok4;
                 }
             }
+
             client_ok.set(ok);
             E2E_SHUTDOWN.store(true, Ordering::Release);
         });
@@ -1985,6 +2112,7 @@ fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
         {
             return Err(carbyne_sys::Errno::EIO);
         }
+
         Ok(1)
     });
 
@@ -2012,6 +2140,7 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
     if accept.as_str() != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
         return Err(701);
     }
+
     if compute_ws_accept_key("short").is_some()
         || compute_ws_accept_key("not-valid-base64-at-all!").is_some()
     {
@@ -2032,6 +2161,7 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
         &mut bb,
     )
     .map_err(|_| 704)?;
+
     {
         let mut req_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
         match parse_request_head_into(bb.as_bytes(), &mut req_hdrs, &HttpLimits::STANDARD) {
@@ -2072,13 +2202,16 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
             a[i] = v;
             b[i] = v;
         }
+
         apply_ws_mask_in_place(&mut a[..len], mask);
         for (i, byte) in b[..len].iter_mut().enumerate() {
             *byte ^= mask[i & 3];
         }
+
         if a[..len] != b[..len] {
             return Err(711);
         }
+
         apply_ws_mask_in_place(&mut a[..len], mask);
         for (i, &byte) in a.iter().enumerate().take(len) {
             #[allow(clippy::cast_possible_truncation)]
@@ -2098,6 +2231,7 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
                 *p = (i ^ 0x5A) as u8;
             }
         }
+
         let mut fb = ByteBuf::from_uninit_slice(&mut fraw);
         let _ = encode_ws_frame(true, WsOpcode::Binary, Some(mask), &payload[..len], &mut fb)
             .map_err(|_| 713)?;
@@ -2107,9 +2241,11 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
         else {
             return Err(715);
         };
+
         if !hdr.fin || hdr.opcode != WsOpcode::Binary || hdr.payload_len != len {
             return Err(716);
         }
+
         let mut dec = [0u8; 512];
         dec[..len].copy_from_slice(&fb.as_bytes()[hdr.header_len..hdr.header_len + len]);
         apply_ws_mask_in_place(&mut dec[..len], hdr.mask.ok_or(717)?);
@@ -2127,11 +2263,13 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
     {
         return Err(720);
     }
+
     if decode_ws_frame_header(&[0x81, 0x00], WsRole::Client, WsLimits::STANDARD)
         != Err(WsError::MaskingViolation)
     {
         return Err(721);
     }
+
     if decode_ws_frame_header(
         &[0x81, 0x80, 0, 0, 0, 0],
         WsRole::Server,
@@ -2140,6 +2278,7 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
     {
         return Err(722);
     }
+
     // Non-minimal 16-bit length encoding for payload len 5 (< 126) MUST fail!
     if decode_ws_frame_header(
         &[0x82, 0x7E, 0x00, 0x05],
@@ -2149,12 +2288,14 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
     {
         return Err(723);
     }
+
     // Fragmented Ping (FIN=0) MUST fail!
     if decode_ws_frame_header(&[0x09, 0x00], WsRole::Server, WsLimits::STANDARD)
         != Err(WsError::ControlFrameFragmented)
     {
         return Err(724);
     }
+
     // Ping > 125 bytes MUST fail!
     if decode_ws_frame_header(
         &[0x89, 0x7E, 0x00, 0x7E],
@@ -2164,12 +2305,14 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
     {
         return Err(725);
     }
+
     // Invalid close codes!
     for bad_code in [0u16, 999, 1004, 1005, 1006, 1015, 2999, 5000] {
         if WsCloseCode::is_valid_wire_code(bad_code) {
             return Err(726);
         }
     }
+
     if !WsCloseCode::is_valid_wire_code(1000) || !WsCloseCode::is_valid_wire_code(4000) {
         return Err(727);
     }
@@ -2183,6 +2326,7 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
         let _ = decode_ws_frame_header(&fbuf[..l], WsRole::Client, WsLimits::STANDARD);
         let _ = decode_ws_frame_header(&fbuf[..l], WsRole::Server, WsLimits::STANDARD);
     }
+
     Ok(())
 }
 
@@ -2195,16 +2339,19 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
         ConnPool, ConnPoolConfig, HttpTransport, Origin, PoolIo, WsCloseCode, WsLimits,
         WsMessageKind, WsOpcode, WsStream, https_request,
     };
+
     use carbyne_net::{DnsName, IpAddr, Ipv4Addr, ResolvConfig};
     use carbyne_rand::{Rng, Seed};
     use carbyne_sim::{SimConfig, SimEngine, SwarmProfile};
     use carbyne_sys::ShardId;
     use carbyne_time::{Clock, Duration, Instant, UnixTimestamp};
+
     use carbyne_tls::{
         ArenaTlsExt, CertBuilderParams, ClientConfig as TlsClientConfig,
         ServerConfig as TlsServerConfig, ServerName, TlsIdentity, TlsSigningKey, TlsStream,
         TrustStore, build_cert_der,
     };
+
     use core::cell::Cell;
 
     const NOW_S: i64 = 1_760_000_000;
@@ -2212,10 +2359,12 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
     struct SimClock<'c> {
         mono_ns: &'c Cell<u64>,
     }
+
     impl Clock for SimClock<'_> {
         fn now(&self) -> Instant {
             Instant::from_nanos(self.mono_ns.get())
         }
+
         fn unix_now(&self) -> UnixTimestamp {
             UnixTimestamp::from_secs(NOW_S)
         }
@@ -2328,6 +2477,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
         let IpAddr::V4(node1_v4) = https_addr.ip() else {
             return Err(771);
         };
+
         zone.add_a(
             DnsName::parse("api.carbyne.internal").map_err(|_| 772)?,
             300,
@@ -2350,6 +2500,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                         .serve_udp_once(ctx0, &dns_udp, pool0, Some(dl))
                         .await;
                 }
+
                 let _ = ctx0.close_raw(dns_udp.into_raw(), None).await;
             });
         }
@@ -2360,6 +2511,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 idle_keepalive_timeout: Duration::from_secs_saturating(2),
                 ..ServerConfig::default()
             };
+
             let http_srv_val =
                 HttpServer::new_tls_in(&mut arena, pool1, srv_cfg, 4, 4).map_err(|_| 779)?;
             let http_srv: &_ = arena.alloc_val(http_srv_val).map_err(|_| 780)?;
@@ -2378,6 +2530,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                     let Ok(conn) = ctx1.accept(&https_ln, Some(dl)).await else {
                         break;
                     };
+
                     srv_mono_ns.set(ctx1.now().as_nanos());
                     let mut srng = Rng::from_seed(Seed::from_u64(seed ^ 0x5E77 ^ idx));
                     let mut handler = |req: &Request<'_>, resp: &mut ResponseBuilder<'_>| {
@@ -2388,6 +2541,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                             resp.set_status(StatusCode::NOT_FOUND);
                         }
                     };
+
                     let fut = http_srv.serve_tls_connection(
                         ctx1,
                         conn,
@@ -2396,11 +2550,14 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                         &mut srng,
                         &mut handler,
                     );
+
                     if size_of_val(&fut) > 2048 {
                         return;
                     }
+
                     let _ = fut.await;
                 }
+
                 let _ = ctx1.close_raw(https_ln.into_raw(), None).await;
             });
 
@@ -2460,9 +2617,11 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                                 Ok((WsMessageKind::Ping | WsMessageKind::Pong, _)) => {}
                             }
                         }
+
                         ws.close(ctx1, pool1, Some(dl)).await;
                     }
                 }
+
                 let _ = ctx1.close_raw(wss_ln.into_raw(), None).await;
             });
         }
@@ -2479,11 +2638,13 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 .map_err(|_| 783)?;
             let resolver: &carbyne_dns::DnsResolver<'_> =
                 arena.alloc_val(resolver_val).map_err(|_| 784)?;
+
             let pcfg = ConnPoolConfig {
                 max_idle_conns: 4,
                 idle_ttl: Duration::from_millis_saturating(200),
                 ..ConnPoolConfig::default()
             };
+
             let conn_pool_val = ConnPool::new_in(&mut arena, pcfg).map_err(|_| 785)?;
             let conn_pool: &ConnPool<'_> = arena.alloc_val(conn_pool_val).map_err(|_| 786)?;
             let (wss_cli_tls, wss_cli_hs, wss_cli_rx) =
@@ -2509,6 +2670,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 let req = ClientRequest::get("/hello").host("api.carbyne.internal");
                 // 1. First HTTPS request + 2 pooled hits + post-TTL re-dial (single loop keeps future tiny!).
                 let mut body = ByteBuf::from_uninit_slice(body_backing);
+
                 for step in 0..4u8 {
                     if step == 3 {
                         let st1 = conn_pool.stats();
@@ -2516,8 +2678,10 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                             done_flag.set(true);
                             return;
                         }
+
                         let _ = ctx2.sleep(Duration::from_millis_saturating(250)).await;
                     }
+
                     cli_mono_ns.set(ctx2.now().as_nanos());
                     body.clear();
                     let Ok(resp) = conn_pool
@@ -2527,6 +2691,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                         done_flag.set(true);
                         return;
                     };
+
                     if resp.status != StatusCode::OK
                         || resp.version != Version::Http2
                         || body.as_bytes() != b"hello-pq-h2"
@@ -2535,14 +2700,17 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                         return;
                     }
                 }
+
                 let st2 = conn_pool.stats();
                 if st2.evictions != 1 || st2.misses != 2 || st2.tls_handshakes != 2 {
                     done_flag.set(true);
                     return;
                 }
+
                 conn_pool.close_all_idle(ctx2, pool2).await;
                 let _ = ctx2.close_raw(cli_udp.into_raw(), None).await;
                 pool_ok.set(true);
+
                 if wss_ok.get() {
                     ok_flag.set(true);
                     done_flag.set(true);
@@ -2557,6 +2725,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                     done_flag.set(true);
                     return;
                 }
+
                 let sni = ServerName::parse("api.carbyne.internal").unwrap();
                 let Ok(tls) = TlsStream::connect(
                     ctx2,
@@ -2576,6 +2745,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                     done_flag.set(true);
                     return;
                 };
+
                 let Ok(mut ws) = WsStream::connect_tls(
                     ctx2,
                     pool2,
@@ -2625,6 +2795,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 let mut wbuf = ByteBuf::from_uninit_slice(w_backing);
                 let mut got_pong = false;
                 let mut got_text = false;
+
                 for _ in 0..4 {
                     wbuf.clear();
                     match ws
@@ -2639,6 +2810,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                         _ => break,
                     }
                 }
+
                 let _ = ws
                     .send_close(ctx2, pool2, WsCloseCode::Normal, "bye", &mut crng, Some(dl))
                     .await;
@@ -2653,6 +2825,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 } else {
                     done_flag.set(true);
                 }
+
                 let _ = https_request;
                 let _ = Ipv4Addr::LOCALHOST;
             });
@@ -2662,6 +2835,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
         if !ok_flag.get() {
             return Err(790);
         }
+
         Ok(sim.digest())
     }
 
@@ -2670,6 +2844,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
     if d1 != d2 {
         return Err(799);
     }
+
     Ok(())
 }
 
@@ -2686,6 +2861,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
         ClientError, ConnPool, ConnPoolConfig, HttpTransport, Origin, PoolIo, WsCloseCode,
         WsLimits, WsMessageKind, WsStream,
     };
+
     use carbyne_time::{Clock, Instant};
     use carbyne_tls::{
         ArenaTlsExt, CertBuilderParams, ClientConfig as TlsClientConfig,
@@ -2697,10 +2873,12 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     struct SimClock<'a> {
         mono_ns: &'a Cell<u64>,
     }
+
     impl Clock for SimClock<'_> {
         fn now(&self) -> Instant {
             Instant::from_nanos(self.mono_ns.get())
         }
+
         fn unix_now(&self) -> UnixTimestamp {
             UnixTimestamp::from_secs(NOW_S)
         }
@@ -2724,6 +2902,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     let ws_cli_sock = sim.open_tcp_socket(1).map_err(|_| 819)?;
     let tcp_pool: &PreopenedTcpPool<8> =
         arena.alloc_val(PreopenedTcpPool::new()).map_err(|_| 820)?;
+
     for _ in 0..6 {
         let s = sim.open_tcp_socket(1).map_err(|_| 821)?;
         let _ = tcp_pool.push(s);
@@ -2830,6 +3009,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                         .await;
                 }
             }
+
             let _ = ctx0.close_raw(h1_tls_ln.into_raw(), None).await;
         });
 
@@ -2842,11 +3022,13 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                         let (_, b) = ctx0.recv_some(&conn, buf, None).await;
                         drop(b);
                     }
+
                     if let Some(mut tx) = pool0.acquire_one() {
                         let _ = tx.put_slice(resp);
                         let (_, b) = ctx0.send_all(&conn, tx, None).await;
                         drop(b);
                     }
+
                     // Let client read the 200 keep-alive response before closing the socket:
                     // on idx 0 this makes the parked idle pool slot stale; on idx 1 this lets
                     // the retried request cleanly receive the response before teardown.
@@ -2857,6 +3039,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                     let _ = ctx0.close_raw(conn.into_raw(), None).await;
                 }
             }
+
             let _ = ctx0.close_raw(stale_ln.into_raw(), None).await;
         });
 
@@ -2878,8 +3061,10 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                         .send_binary(ctx0, pool0, &wb.as_bytes()[..n], &mut srng, Some(dl))
                         .await;
                 }
+
                 ws.close(ctx0, pool0, Some(dl)).await;
             }
+
             let _ = ctx0.close_raw(ws_ln.into_raw(), None).await;
         });
     }
@@ -2903,6 +3088,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             let mut crng = Rng::from_seed(Seed::from_u64(0x2001));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(2));
             let mut body = ByteBuf::from_uninit_slice(body_a);
+
             if ctx1
                 .connect(&h2c_cli_sock, h1_tls_addr, Some(dl))
                 .await
@@ -2910,6 +3096,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             {
                 return;
             }
+
             let sni = ServerName::parse("h1.carbyne.local").unwrap();
             let Ok(mut tls) = TlsStream::connect(
                 ctx1,
@@ -2928,17 +3115,20 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             else {
                 return;
             };
+
             let req = ClientRequest::get("/ping").host("h1.carbyne.local");
             let Ok(r1) = carbyne_http::https1_request(ctx1, &mut tls, pool1, &req, &mut body).await
             else {
                 return;
             };
+
             if r1.status != StatusCode::OK
                 || r1.version != Version::Http11
                 || body.as_bytes() != b"pong-h1-tls"
             {
                 return;
             }
+
             let _ = tls.shutdown(ctx1, pool1, Some(dl)).await;
             let (tcp_done, _) = tls.into_inner();
             let _ = ctx1.close_raw(tcp_done.into_raw(), None).await;
@@ -2949,6 +3139,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             else {
                 return;
             };
+
             if ctx1
                 .connect(&h2c_sock2, h1_tls_addr, Some(dl))
                 .await
@@ -2956,6 +3147,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             {
                 return;
             }
+
             let Ok(mut tls2) = TlsStream::connect(
                 ctx1,
                 pool1,
@@ -2973,6 +3165,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             else {
                 return;
             };
+
             let _ = tls2
                 .write_all(ctx1, pool1, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", Some(dl))
                 .await;
@@ -2997,10 +3190,12 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             let stale_origin = Origin::http(host_s.as_str(), 8081);
             let pool_io = PoolIo::new(ctx1, pool1, tcp_pool, cli_clock);
             let stale_req = ClientRequest::get("/stale").host(host_s.as_str());
+
             for step in 0..2u8 {
                 if step == 1 {
                     let _ = ctx1.sleep(Duration::from_millis_saturating(10)).await;
                 }
+
                 mono_ns.set(ctx1.now().as_nanos());
                 body.clear();
                 let sr = match conn_pool
@@ -3015,15 +3210,18 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                             ClientError::PoolExhausted => 1201,
                             _ => 1299,
                         };
+
                         b_err.set(i32::from(step) * 10000 + code);
                         return;
                     }
                 };
+
                 if sr.status != StatusCode::OK || body.as_bytes() != b"retry" {
                     b_err.set(i32::from(step) * 10000 + 2000);
                     return;
                 }
             }
+
             let st = conn_pool.stats();
             conn_pool.close_all_idle(ctx1, pool1).await;
             if st.stale_drops == 1 {
@@ -3040,6 +3238,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             if ctx1.connect(&ws_cli_sock, ws_addr, Some(dl)).await.is_err() {
                 return;
             }
+
             let Ok(mut ws) = WsStream::connect_plain(
                 ctx1,
                 pool1,
@@ -3055,15 +3254,18 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             else {
                 return;
             };
+
             let payload = [0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99];
             let _ = ws
                 .send_binary(ctx1, pool1, &payload, &mut crng, Some(dl))
                 .await;
             let mut wb = ByteBuf::from_uninit_slice(ws_cli_buf);
+
             let got_bin = matches!(
                 ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl)).await,
                 Ok((WsMessageKind::Binary, 6)) if wb.as_bytes() == payload
             );
+
             let _ = ws
                 .send_close(ctx1, pool1, WsCloseCode::Normal, "", &mut crng, Some(dl))
                 .await;
@@ -3078,12 +3280,15 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     if !ok_a.get() {
         return Err(841);
     }
+
     if b_err.get() != 1 {
         return Err(b_err.get());
     }
+
     if !ok_c.get() {
         return Err(843);
     }
+
     Ok(())
 }
 
@@ -3097,6 +3302,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
     use carbyne_http::{ConnPool, ConnPoolConfig, Origin, PoolIo};
     use carbyne_net::IpAddr;
     use carbyne_time::{Clock, Instant};
+
     use carbyne_tls::{
         CertBuilderParams, ClientConfig as TlsClientConfig, ServerConfig as TlsServerConfig,
         TlsIdentity, TlsSigningKey, TrustStore, build_cert_der,
@@ -3108,6 +3314,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
         fn now(&self) -> Instant {
             self.0.now()
         }
+
         fn unix_now(&self) -> UnixTimestamp {
             UnixTimestamp::from_secs(NOW_S)
         }
@@ -3131,6 +3338,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
         let Some(io_pool) = shard.io_pool() else {
             return Err(carbyne_sys::Errno::ENOMEM);
         };
+
         let (listener, bound) = bind_tcp_listener(bind_addr, 32, true)?;
         let local_port = bound.port();
 
@@ -3288,6 +3496,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
                     )
                     .await;
             }
+
             let _ = ctx.close_raw(listener.into_raw(), None).await;
         });
 
@@ -3299,6 +3508,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
             let origin = Origin::https("127.0.0.1", local_port);
             let req = ClientRequest::get("/uring").host("127.0.0.1");
             let mut all_ok = true;
+
             for _ in 0..2 {
                 body.clear();
                 match conn_pool
@@ -3315,6 +3525,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
                     }
                 }
             }
+
             // Also multiplex 4 concurrent HTTP/2 streams on the SAME pooled PQ TLS 1.3 connection!
             let batch_reqs = [
                 ClientRequest::post("/echo", b"m0").host("127.0.0.1"),
@@ -3322,6 +3533,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
                 ClientRequest::post("/echo", b"m2").host("127.0.0.1"),
                 ClientRequest::post("/echo", b"m3").host("127.0.0.1"),
             ];
+
             let mut statuses = [StatusCode::INTERNAL_SERVER_ERROR; 4];
             let mut bodies = [
                 ByteBuf::from_uninit_slice(b0),
@@ -3329,6 +3541,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
                 ByteBuf::from_uninit_slice(b2),
                 ByteBuf::from_uninit_slice(b3),
             ];
+
             let batch_ok = matches!(
                 conn_pool
                     .send_h2_batch(
@@ -3358,6 +3571,7 @@ fn test_real_linux_uring_https_e2e(args: &ProcessArgs) -> Result<(), i32> {
         if !client_ok.get() || io_pool.in_use() != 0 {
             return Err(carbyne_sys::Errno::EIO);
         }
+
         Ok(1)
     });
 
@@ -3381,6 +3595,7 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
     let step = ChunkedDecoder::new(1024)
         .decode(b"5\r\nhello\r\n0\r\n\r\n", &mut c_out)
         .map_err(|_| 900)?;
+
     check(
         step == ChunkStep::Done {
             consumed: 15,
@@ -3401,6 +3616,7 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
             == Some(H1Error::InvalidTarget),
         902,
     )?;
+
     check(
         parse_request_head_into(
             b"CONNECT a.com:443 HTTP/1.1\r\nHost: b.com:443\r\n\r\n",
@@ -3411,6 +3627,7 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
             == Some(H1Error::HostTargetMismatch),
         903,
     )?;
+
     check(
         parse_request_head_into(
             b"GET ftp://a.com/x HTTP/1.1\r\nHost: a.com\r\n\r\n",
@@ -3433,6 +3650,7 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
             == Some(H1Error::ConflictingFraming),
         905,
     )?;
+
     check(
         parse_response_head::<DEFAULT_MAX_HEADERS>(
             b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -3443,6 +3661,7 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
             == Some(H1Error::InvalidTransferEncoding),
         906,
     )?;
+
     check(
         parse_response_head::<DEFAULT_MAX_HEADERS>(
             b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n",
@@ -3462,6 +3681,7 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
         .map_err(|_| 908)?;
     dh.set_known(WellKnownHeader::ContentType, "application/json")
         .map_err(|_| 908)?;
+
     check(
         dh.count_known(WellKnownHeader::ContentType) == 1
             && dh
@@ -3478,6 +3698,7 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
         mt.param("boundary") == Some("a;b") && mt.param("charset") == Some("utf-8"),
         911,
     )?;
+
     check(
         negotiate_accept(
             r#"text/plain; q=0.2, text/plain; ext="x,y"; q=0.9, application/json; q=0.5"#,
@@ -3492,13 +3713,16 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
         rr.get("missing-slash", 1) == Err(RouteError::InvalidPattern),
         913,
     )?;
+
     check(
         rr.get("/users/:", 1) == Err(RouteError::InvalidPattern),
         914,
     )?;
+
     rr.get("/*rest", 1).map_err(|_| 915)?;
     rr.add(MethodMask::OPTIONS, "*", 2).map_err(|_| 915)?;
     let mut rp = RouteParams::new();
+
     check(
         rr.lookup_into(Method::Options, "*", &mut rp) == RouteResult::Matched(2)
             && rr.lookup_into(Method::Get, "*", &mut rp)
@@ -3526,6 +3750,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
         let mut out_b = ByteBuf::from_uninit_slice(&mut out_raw);
         let _ = in_b.put_slice(CLIENT_PREFACE);
         H2Connection::send_ping([1; 8], false, &mut in_b).map_err(|_| 920)?;
+
         check(
             srv.step(in_b.as_bytes(), &mut out_b)
                 .err()
@@ -3546,6 +3771,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
         .map_err(|_| 922)?;
         let _ = in_b.put_slice(&carbyne_http::h2::SETTING_ENABLE_PUSH.to_be_bytes());
         let _ = in_b.put_slice(&1u32.to_be_bytes());
+
         check(
             cli.step(in_b.as_bytes(), &mut out_b)
                 .err()
@@ -3589,6 +3815,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
         .map_err(|_| 929)?;
     s_b.clear();
     let _ = srv.step(io_b.as_bytes(), &mut s_b).map_err(|_| 930)?;
+
     check(
         srv.last_request_headers()
             .and_then(|r| r.get_header(long_upper_name))
@@ -3628,6 +3855,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
     .map_err(|_| 939)?;
     io_b.put_u8(0x82).map_err(|_| 939)?;
     s_b.clear();
+
     check(
         srv.step(io_b.as_bytes(), &mut s_b)
             .err()
@@ -3650,6 +3878,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
         .is_err(),
         941,
     )?;
+
     check(
         cli.send_request_headers(
             Method::Get,
@@ -3663,6 +3892,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
         .is_err(),
         942,
     )?;
+
     let mut cli2 = H2Connection::new(H2Role::Client, limits);
     cli2.mark_preface_verified();
     let mut srv2 = H2Connection::new(H2Role::Server, limits);
@@ -3694,6 +3924,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
     .map_err(|_| 945)?;
     io_b.clear();
     let (_, head_ev) = cli2.step(s_b.as_bytes(), &mut io_b).map_err(|_| 946)?;
+
     check(
         matches!(
             head_ev,
@@ -3705,6 +3936,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
         ),
         947,
     )?;
+
     Ok(())
 }
 
@@ -3720,10 +3952,12 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
     struct SimClk<'a> {
         ns: &'a Cell<u64>,
     }
+
     impl carbyne_time::Clock for SimClk<'_> {
         fn now(&self) -> carbyne_time::Instant {
             carbyne_time::Instant::from_nanos(self.ns.get())
         }
+
         fn unix_now(&self) -> UnixTimestamp {
             UnixTimestamp::from_secs(1_765_000_000)
         }
@@ -3732,6 +3966,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
     struct PreTcp<const N: usize> {
         q: core::cell::RefCell<carbyne_collections::InlineVec<carbyne_io::TcpConn, N>>,
     }
+
     impl<const N: usize> carbyne_dns::DnsSocketFactory for PreTcp<N> {
         fn open_tcp(
             &self,
@@ -3766,10 +4001,12 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
             q: core::cell::RefCell::new(carbyne_collections::InlineVec::new()),
         })
         .map_err(|_| 956)?;
+
     for _ in 0..4 {
         let s = sim.open_tcp_socket(1).map_err(|_| 956)?;
         let _ = tcp_factory.q.borrow_mut().try_push(s);
     }
+
     let h2_big_sock = sim.open_tcp_socket(1).map_err(|_| 957)?;
     let ws_cli_sock = sim.open_tcp_socket(1).map_err(|_| 957)?;
 
@@ -3838,8 +4075,10 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
                         .send_close(ctx0, pool0, WsCloseCode::Normal, "bye", &mut srng, Some(dl))
                         .await;
                 }
+
                 ws.close(ctx0, pool0, Some(dl)).await;
             }
+
             let _ = ctx0.close_raw(ws_ln.into_raw(), None).await;
         });
     }
@@ -3904,6 +4143,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
                 done_bits.set(done_bits.get() | 1);
             }
         });
+
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
             let mut crng = Rng::from_seed(Seed::from_u64(0x9003));
             let mut out = ByteBuf::from_uninit_slice(b_pool2);
@@ -3922,6 +4162,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
                     &mut out,
                 )
                 .await;
+
             if r.is_ok_and(|resp| resp.status == StatusCode::OK)
                 && out.as_bytes() == exp_body.as_bytes()
             {
@@ -3948,6 +4189,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
                     done_bits.set(done_bits.get() | 2);
                 }
             }
+
             let _ = ctx1.close_raw(h2_big_sock.into_raw(), None).await;
         });
 
@@ -3978,17 +4220,20 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
                         .await,
                     Ok((WsMessageKind::Pong, 7))
                 ) && wb.as_bytes() == b"pong-42";
+
                 wb.clear();
                 let bin_ok = matches!(
                     ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl)).await,
                     Ok((WsMessageKind::Binary, n)) if n == 32 * 1024
                 ) && wb.as_bytes() == ws_big_payload;
+
                 wb.clear();
                 let close_ok = matches!(
                     ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl))
                         .await,
                     Ok((WsMessageKind::Close(Some(1000)), 0))
                 );
+
                 let after_close_rejected = matches!(
                     ws.recv_message(ctx1, pool1, &mut wb, &mut crng, Some(dl))
                         .await,
@@ -3997,6 +4242,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst() -> Result<(), i32> {
                     ws.send_text(ctx1, pool1, "late", &mut crng, Some(dl)).await,
                     Err(WsError::Closed(_))
                 );
+
                 ws.close(ctx1, pool1, Some(dl)).await;
                 if sent_ok && pong_ok && bin_ok && close_ok && after_close_rejected {
                     done_bits.set(done_bits.get() | 4);
@@ -4030,6 +4276,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         fn now(&self) -> Instant {
             Instant::from_nanos(0)
         }
+
         fn unix_now(&self) -> UnixTimestamp {
             UnixTimestamp::from_secs(NOW_S)
         }
@@ -4073,6 +4320,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
     let nb = UnixTimestamp::from_secs(NOW_S - 3600);
     let na = UnixTimestamp::from_secs(NOW_S + 86_400);
     let mut der_raw = [MaybeUninit::<u8>::uninit(); 12_288];
+
     let root_der: &[u8] = {
         let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
         let n = build_cert_der(
@@ -4099,6 +4347,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         s.copy_from_slice(&bb.as_bytes()[..n]);
         s
     };
+
     let foo_pq_der: &[u8] = {
         let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
         let n = build_cert_der(
@@ -4125,6 +4374,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         s.copy_from_slice(&bb.as_bytes()[..n]);
         s
     };
+
     let foo_ec_der: &[u8] = {
         let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
         let n = build_cert_der(
@@ -4151,6 +4401,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         s.copy_from_slice(&bb.as_bytes()[..n]);
         s
     };
+
     let bar_ed_der: &[u8] = {
         let mut bb = ByteBuf::from_uninit_slice(&mut der_raw);
         let n = build_cert_der(
@@ -4249,6 +4500,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                         .await;
                 }
             }
+
             let _ = ctx0.close_raw(https_ln.into_raw(), None).await;
         });
     }
@@ -4278,6 +4530,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             {
                 return;
             }
+
             let foo_sn = ServerName::parse("foo.example.test").unwrap();
             let Ok(mut tls_h2) = TlsStream::connect(
                 ctx1,
@@ -4296,14 +4549,17 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             else {
                 return;
             };
+
             if tls_h2.handshake_info().and_then(|i| i.peer_sig_scheme)
                 != Some(SignatureScheme::MlDsa65)
             {
                 return;
             }
+
             let Some(rb) = pool1.acquire_one() else {
                 return;
             };
+
             let mut stream_in = carbyne_io::StreamBuf::new(rb);
             // Send H2 client preface + SETTINGS, then 4 sequential requests on streams 1, 3, 5, 7!
             for (expected_status, auth) in [
@@ -4316,6 +4572,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                     let mut tx_bb = ByteBuf::from_uninit_slice(tx_raw);
                     let _ = h2c.write_initial_preface(&mut tx_bb);
                     let empty_h = Headers::<4>::new();
+
                     let Ok(sid) = h2c.send_request_headers(
                         Method::Get,
                         "https",
@@ -4327,6 +4584,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                     ) else {
                         return;
                     };
+
                     if tls_h2
                         .write_all(ctx1, pool1, tx_bb.as_bytes(), Some(dl))
                         .await
@@ -4334,8 +4592,10 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                     {
                         return;
                     }
+
                     sid
                 };
+
                 let mut got_status: Option<StatusCode> = None;
                 let mut stream_done = false;
                 while !stream_done {
@@ -4344,6 +4604,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                         if cons > 0 {
                             stream_in.consume(cons);
                         }
+
                         match ev_opt {
                             Some(H2Event::ResponseHeaders {
                                 stream_id,
@@ -4366,6 +4627,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                             _ => {}
                         }
                     }
+
                     if !out_bb.is_empty()
                         && tls_h2
                             .write_all(ctx1, pool1, out_bb.as_bytes(), Some(dl))
@@ -4374,6 +4636,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                     {
                         return;
                     }
+
                     if !stream_done
                         && tls_h2
                             .read_into_stream(ctx1, pool1, &mut stream_in, Some(dl))
@@ -4383,10 +4646,12 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                         return;
                     }
                 }
+
                 if got_status != Some(expected_status) {
                     return;
                 }
             }
+
             drop(stream_in);
             let _ = tls_h2.shutdown(ctx1, pool1, Some(dl)).await;
             let (tcp_h2, _) = tls_h2.into_inner();
@@ -4398,6 +4663,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             let mut crng = Rng::from_seed(Seed::from_u64(0x4213));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
             let foo_sn = ServerName::parse("foo.example.test").unwrap();
+
             // 2) Classical-only (`ECDSA-P256`) client connects to the EXACT SAME listener for
             //    `foo.example.test` and negotiates `ECDSA-P256`!
             if ctx1
@@ -4407,6 +4673,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             {
                 return;
             }
+
             let Ok(mut tls_ec) = TlsStream::connect(
                 ctx1,
                 pool1,
@@ -4424,6 +4691,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             else {
                 return;
             };
+
             let ok = tls_ec.handshake_info().and_then(|i| i.peer_sig_scheme)
                 == Some(SignatureScheme::EcdsaSecp256r1Sha256);
             let _ = tls_ec.shutdown(ctx1, pool1, Some(dl)).await;
@@ -4438,6 +4706,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             let mut crng = Rng::from_seed(Seed::from_u64(0x4214));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
             let mut body = ByteBuf::from_uninit_slice(body_buf);
+
             // 3) HTTP/1.1 keep-alive connection to `api.bar.example.test` (`*.bar.example.test`
             //    under `strict_sni = true`): `Host: other.bar.example.test` returns `421`,
             //    and next request on the SAME connection for `Host: api.bar.example.test` returns `200`!
@@ -4448,6 +4717,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             {
                 return;
             }
+
             let bar_sn = ServerName::parse("api.bar.example.test").unwrap();
             let Ok(mut tls_h1) = TlsStream::connect(
                 ctx1,
@@ -4466,6 +4736,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             else {
                 return;
             };
+
             let mut both_ok = true;
             for (idx, host_str, want_status) in [
                 (
@@ -4483,6 +4754,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                     both_ok = false;
                     break;
                 };
+
                 if resp.status != want_status
                     || (idx == 1 && body.as_bytes() != b"api.bar.example.test")
                 {
@@ -4490,6 +4762,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                     break;
                 }
             }
+
             let _ = tls_h1.shutdown(ctx1, pool1, Some(dl)).await;
             let (tcp_h1, _) = tls_h1.into_inner();
             let _ = ctx1.close_raw(tcp_h1.into_raw(), None).await;
@@ -4510,6 +4783,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_semantics_invariants()?;
     test_ws_rfc6455_and_fuzz()?;
     test_m6_audit_sans_io_regressions()?;
+
     {
         let mut backing = [MaybeUninit::uninit(); 64];
         let mut bb = ByteBuf::from_uninit_slice(&mut backing);
@@ -4519,12 +4793,14 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
         if parsed.weak || parsed.tag.len() != 32 {
             return Err(392);
         }
+
         if !carbyne_http::constant_time_token_eq(b"secret-token-123", b"secret-token-123")
             || carbyne_http::constant_time_token_eq(b"secret-token-123", b"secret-token-124")
         {
             return Err(393);
         }
     }
+
     test_property_h1_hpack_and_router()?;
     test_fuzz_parsers()?;
     #[cfg(not(miri))]

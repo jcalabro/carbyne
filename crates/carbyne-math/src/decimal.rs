@@ -55,14 +55,19 @@ const POW10_U128: [u128; 29] = [
 pub enum RoundingStrategy {
     /// Banker's rounding (round half to nearest even digit).
     MidpointNearestEven,
+
     /// Round half away from zero (`+0.5 -> +1`, `-0.5 -> -1`).
     MidpointAwayFromZero,
+
     /// Round half toward zero (`+0.5 -> 0`, `-0.5 -> 0`).
     MidpointTowardZero,
+
     /// Truncate toward zero.
     ToZero,
+
     /// Ceiling (toward `+infinity`).
     ToPositiveInfinity,
+
     /// Floor (toward `-infinity`).
     ToNegativeInfinity,
 }
@@ -86,6 +91,7 @@ impl fmt::Display for DecimalError {
             Self::Overflow => "decimal overflow",
             Self::DivisionByZero => "decimal division by zero",
         };
+
         f.write_str(msg)
     }
 }
@@ -125,21 +131,25 @@ impl Decimal {
         hi: 0,
         flags: 0,
     };
+
     pub const ONE: Self = Self {
         lo: 1,
         hi: 0,
         flags: 0,
     };
+
     pub const MAX: Self = Self {
         lo: u64::MAX,
         hi: u32::MAX,
         flags: 0,
     };
+
     pub const MIN: Self = Self {
         lo: u64::MAX,
         hi: u32::MAX,
         flags: SIGN_BIT,
     };
+
     pub const MAX_SCALE: u8 = MAX_SCALE;
 
     /// Constructs a [`Decimal`] from a signed 128-bit mantissa (must fit in 96 bits) and `scale <= 28`.
@@ -147,6 +157,7 @@ impl Decimal {
         if scale > MAX_SCALE {
             return Err(DecimalError::ScaleOutOfRange);
         }
+
         let neg = mantissa < 0;
         let mag = mantissa.unsigned_abs();
         Self::from_u128_parts(mag, scale, neg)
@@ -158,9 +169,11 @@ impl Decimal {
         if scale > MAX_SCALE {
             return Err(DecimalError::ScaleOutOfRange);
         }
+
         if mag > MAX_MANTISSA {
             return Err(DecimalError::Overflow);
         }
+
         let sign = if neg && mag != 0 { SIGN_BIT } else { 0 };
         Ok(Self {
             lo: mag as u64,
@@ -259,11 +272,13 @@ impl Decimal {
         if m == 0 {
             return Self::ZERO;
         }
+
         let mut s = self.scale();
         while s > 0 && m.is_multiple_of(10) {
             m /= 10;
             s -= 1;
         }
+
         invariant!(s <= MAX_SCALE && m <= MAX_MANTISSA);
         Self {
             lo: m as u64,
@@ -279,6 +294,7 @@ impl Decimal {
         if dp >= cur_scale {
             return self;
         }
+
         let drop = usize::from(cur_scale - dp);
         let div = POW10_U128.get(drop).copied().unwrap_or(1);
         let mag = self.mantissa_u128();
@@ -304,9 +320,11 @@ impl Decimal {
         if self.is_zero() {
             return Some(rhs);
         }
+
         if rhs.is_zero() {
             return Some(self);
         }
+
         let sa = self.scale();
         let sb = rhs.scale();
         let target_scale = sa.max(sb);
@@ -338,6 +356,7 @@ impl Decimal {
         if self.is_zero() || rhs.is_zero() {
             return Some(Self::ZERO);
         }
+
         let neg = self.is_negative() ^ rhs.is_negative();
         let scale = u32::from(self.scale()) + u32::from(rhs.scale());
         let a = U256::from_u128(self.mantissa_u128());
@@ -352,9 +371,11 @@ impl Decimal {
         if rhs.is_zero() {
             return None;
         }
+
         if self.is_zero() {
             return Some(Self::ZERO);
         }
+
         let neg = self.is_negative() ^ rhs.is_negative();
         let mut num = U256::from_u128(self.mantissa_u128());
         let den = U256::from_u128(rhs.mantissa_u128());
@@ -377,12 +398,15 @@ impl Decimal {
                         Ordering::Equal => (q.low_u64() & 1) == 1,
                         Ordering::Less => false,
                     };
+
                     if round_up {
                         q = q.checked_add(U256::ONE)?;
                     }
                 }
+
                 break;
             }
+
             // Check if multiplying quotient by 10 would exceed 96-bit mantissa.
             let next_q = q.checked_mul(ten)?;
             if next_q > max_mant {
@@ -392,11 +416,14 @@ impl Decimal {
                     Ordering::Equal => (q.low_u64() & 1) == 1,
                     Ordering::Less => false,
                 };
+
                 if round_up {
                     q = q.checked_add(U256::ONE)?;
                 }
+
                 break;
             }
+
             q = next_q;
             num = rem.checked_mul(ten)?;
             scale += 1;
@@ -409,6 +436,7 @@ impl Decimal {
                 q = q.checked_mul(factor)?;
                 scale = 0;
             }
+
             pack_u256_scaled(q, scale as u32, neg)
         }
     }
@@ -419,9 +447,11 @@ impl Decimal {
         if rhs.is_zero() {
             return None;
         }
+
         if self.is_zero() {
             return Some(Self::ZERO);
         }
+
         let target_scale = self.scale().max(rhs.scale());
         let a = U256::from_u128(self.mantissa_u128())
             .checked_mul(pow10_u256(u32::from(target_scale - self.scale())))?;
@@ -437,6 +467,7 @@ impl Decimal {
         if bytes.is_empty() {
             return Err(DecimalError::Empty);
         }
+
         let mut idx = 0usize;
         let neg = match bytes.first().copied() {
             Some(b'-') => {
@@ -463,6 +494,7 @@ impl Decimal {
                     if carry != 0 {
                         return Err(DecimalError::Overflow);
                     }
+
                     mant = scaled
                         .checked_add(U256::from_u64(u64::from(b - b'0')))
                         .ok_or(DecimalError::Overflow)?;
@@ -470,6 +502,7 @@ impl Decimal {
                     if seen_dot {
                         frac_digits += 1;
                     }
+
                     idx += 1;
                 }
                 b'.' if !seen_dot => {
@@ -492,12 +525,14 @@ impl Decimal {
                         }
                         _ => false,
                     };
+
                     let mut exp_digits = 0u32;
                     let mut exp_val = 0i32;
                     while let Some(&eb) = bytes.get(idx) {
                         if !eb.is_ascii_digit() {
                             return Err(DecimalError::InvalidSyntax);
                         }
+
                         exp_val = exp_val
                             .checked_mul(10)
                             .and_then(|v| v.checked_add(i32::from(eb - b'0')))
@@ -505,9 +540,11 @@ impl Decimal {
                         exp_digits += 1;
                         idx += 1;
                     }
+
                     if exp_digits == 0 {
                         return Err(DecimalError::InvalidSyntax);
                     }
+
                     exp_part = if exp_neg { -exp_val } else { exp_val };
                     break;
                 }
@@ -518,6 +555,7 @@ impl Decimal {
         if digits == 0 {
             return Err(DecimalError::InvalidSyntax);
         }
+
         if mant.is_zero() {
             let final_scale = (frac_digits - exp_part).clamp(0, i32::from(MAX_SCALE));
             #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
@@ -529,11 +567,13 @@ impl Decimal {
             if scale < -29 {
                 return Err(DecimalError::Overflow);
             }
+
             #[allow(clippy::cast_sign_loss)]
             let factor = pow10_u256((-scale) as u32);
             mant = mant.checked_mul(factor).ok_or(DecimalError::Overflow)?;
             scale = 0;
         }
+
         #[allow(clippy::cast_sign_loss)]
         pack_u256_scaled(mant, scale as u32, neg).ok_or(DecimalError::Overflow)
     }
@@ -549,6 +589,7 @@ fn should_round_up(
     if rem == 0 {
         return false;
     }
+
     let cmp_half = (rem.saturating_mul(2)).cmp(&div);
     match strategy {
         RoundingStrategy::ToZero => false,
@@ -571,11 +612,13 @@ const fn pow10_u256(mut exp: u32) -> U256 {
         if (exp & 1) != 0 {
             acc = acc.wrapping_mul(base);
         }
+
         exp >>= 1;
         if exp > 0 {
             base = base.wrapping_mul(base);
         }
     }
+
     acc
 }
 
@@ -589,9 +632,11 @@ fn pack_u256_scaled(mut val: U256, mut scale: u32, neg: bool) -> Option<Decimal>
         if scale == 0 {
             return None;
         }
+
         if last_rem != 0 {
             sticky = true;
         }
+
         let (q, r) = val.div_rem(ten)?;
         val = q;
         last_rem = r.low_u64();
@@ -606,10 +651,12 @@ fn pack_u256_scaled(mut val: U256, mut scale: u32, neg: bool) -> Option<Decimal>
             if scale == 0 {
                 return None;
             }
+
             let (q, r) = val.div_rem(ten)?;
             let r_u64 = r.low_u64();
             val = q;
             scale -= 1;
+
             if r_u64 > 5 || (r_u64 == 5 && (val.low_u64() & 1) == 1) {
                 val = val.checked_add(U256::ONE)?;
                 if val > max_mant {
@@ -648,11 +695,13 @@ impl Ord for Decimal {
         if self.is_zero() && other.is_zero() {
             return Ordering::Equal;
         }
+
         match (self.is_negative(), other.is_negative()) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
             _ => {}
         }
+
         let sa = self.scale();
         let sb = other.scale();
         let mag_ord = if sa == sb {
@@ -665,6 +714,7 @@ impl Ord for Decimal {
                 .wrapping_mul(pow10_u256(u32::from(max_s - sb)));
             a.cmp(&b)
         };
+
         if self.is_negative() {
             mag_ord.reverse()
         } else {
@@ -685,9 +735,11 @@ impl fmt::Display for Decimal {
         if self.is_negative() {
             f.write_str("-")?;
         }
+
         let mut mag = self.mantissa_u128();
         let mut digits = [b'0'; 32];
         let mut pos = digits.len();
+
         if mag == 0 {
             pos -= 1;
         } else {
@@ -699,20 +751,24 @@ impl fmt::Display for Decimal {
                         *slot = b'0' + (mag % 10) as u8;
                     }
                 }
+
                 mag /= 10;
             }
         }
+
         let slice = digits.get(pos..).unwrap_or(b"0");
         let scale = usize::from(self.scale());
         if scale == 0 {
             let s = core::str::from_utf8(slice).unwrap_or("0");
             return f.write_str(s);
         }
+
         if slice.len() <= scale {
             f.write_str("0.")?;
             for _ in 0..(scale - slice.len()) {
                 f.write_str("0")?;
             }
+
             let s = core::str::from_utf8(slice).unwrap_or("0");
             f.write_str(s)
         } else {

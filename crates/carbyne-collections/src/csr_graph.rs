@@ -18,6 +18,7 @@ use crate::{BitSet, FixedVec, RingBuf};
 pub enum CsrError {
     /// Arena or scratch allocation failed.
     Alloc(AllocError),
+
     /// An edge referenced a node index `>= num_nodes`.
     NodeOutOfBounds,
 }
@@ -77,6 +78,7 @@ impl<'a> CsrGraph<'a, ()> {
         if m > u32::MAX as usize {
             return Err(CsrError::Alloc(AllocError::LayoutOverflow));
         }
+
         let offsets_len = n.checked_add(1).ok_or(AllocError::LayoutOverflow)?;
         for &(u, v) in edges {
             if u >= num_nodes || v >= num_nodes {
@@ -104,11 +106,13 @@ impl<'a> CsrGraph<'a, ()> {
                 *slot += 1;
             }
         }
+
         let mut acc = 0u32;
         for slot in offsets.iter_mut() {
             acc += *slot;
             *slot = acc;
         }
+
         invariant!(acc as usize == m);
 
         if let Some(src_prefix) = offsets.get(..n) {
@@ -149,6 +153,7 @@ impl<'a, E: Copy> CsrGraph<'a, E> {
         if m > u32::MAX as usize {
             return Err(CsrError::Alloc(AllocError::LayoutOverflow));
         }
+
         let offsets_len = n.checked_add(1).ok_or(AllocError::LayoutOverflow)?;
         for &(u, v, _) in edges {
             if u >= num_nodes || v >= num_nodes {
@@ -171,6 +176,7 @@ impl<'a, E: Copy> CsrGraph<'a, E> {
             m.checked_mul(size_of::<E>())
                 .ok_or(AllocError::LayoutOverflow)?
         };
+
         arena.ensure_chunks_fit(&[
             (offsets_bytes, Align::of::<u32>()),
             (targets_bytes, Align::of::<u32>()),
@@ -183,11 +189,13 @@ impl<'a, E: Copy> CsrGraph<'a, E> {
                 *slot += 1;
             }
         }
+
         let mut acc = 0u32;
         for slot in offsets.iter_mut() {
             acc += *slot;
             *slot = acc;
         }
+
         invariant!(acc as usize == m);
 
         if let Some(src_prefix) = offsets.get(..n) {
@@ -204,11 +212,13 @@ impl<'a, E: Copy> CsrGraph<'a, E> {
                     if let Some(t) = targets.get_mut(pos) {
                         *t = v;
                     }
+
                     if let Some(ws) = w_buf.get_mut(pos) {
                         *ws = w;
                     }
                 }
             }
+
             w_buf
         } else {
             &[]
@@ -231,16 +241,19 @@ impl<'a, E: Copy> CsrGraph<'a, E> {
         let n = self.num_nodes();
         let m = self.num_edges();
         let offsets = arena.alloc_zeroed::<u32>(n + 1)?;
+
         for &v in self.targets {
             if let Some(slot) = offsets.get_mut(v as usize + 1) {
                 *slot += 1;
             }
         }
+
         let mut acc = 0u32;
         for slot in offsets.iter_mut() {
             acc += *slot;
             *slot = acc;
         }
+
         invariant!(acc as usize == m);
 
         let mut sc = scratch.checkpoint();
@@ -261,12 +274,14 @@ impl<'a, E: Copy> CsrGraph<'a, E> {
                         if let Some(t) = targets.get_mut(pos) {
                             *t = u as u32;
                         }
+
                         if let Some(ws) = w_buf.get_mut(pos) {
                             *ws = w;
                         }
                     }
                 }
             }
+
             w_buf
         } else {
             &[]
@@ -346,6 +361,7 @@ impl<E> CsrGraph<'_, E> {
         if (start as usize) >= n {
             return Ok(0);
         }
+
         let mut sc = scratch.checkpoint();
         let mut visited = BitSet::new_in(&mut sc, n)?;
         let mut queue = RingBuf::<(u32, u32)>::new_in(&mut sc, n)?;
@@ -364,6 +380,7 @@ impl<E> CsrGraph<'_, E> {
                 }
             }
         }
+
         Ok(count)
     }
 
@@ -382,6 +399,7 @@ impl<E> CsrGraph<'_, E> {
         if (start as usize) >= n {
             return Ok(0);
         }
+
         let mut sc = scratch.checkpoint();
         let mut visited = BitSet::new_in(&mut sc, n)?;
         let mut stack = FixedVec::<u32>::new_in(&mut sc, n)?;
@@ -400,6 +418,7 @@ impl<E> CsrGraph<'_, E> {
                 }
             }
         }
+
         Ok(count)
     }
 
@@ -415,9 +434,11 @@ impl<E> CsrGraph<'_, E> {
         let Some(dst) = out.get_mut(..n) else {
             return Err(TopoError::OutputTooSmall);
         };
+
         if n == 0 {
             return Ok(0);
         }
+
         carbyne_math::topo_sort_in(self.offsets, self.targets, dst, scratch)?;
         Ok(n)
     }

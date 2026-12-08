@@ -40,6 +40,7 @@ pub use inline_str::InlineStr;
 pub trait ArenaBytesExt<'a> {
     fn carve_byte_buf(&mut self, capacity: usize)
     -> Result<ByteBuf<'a>, carbyne_alloc::AllocError>;
+
     fn carve_str(
         &mut self,
         byte_capacity: usize,

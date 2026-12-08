@@ -114,10 +114,12 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
         let Ok(msg) = DnsMessage::parse(query_packet) else {
             return None;
         };
+
         let req_hdr = msg.header();
         if req_hdr.is_response || req_hdr.qdcount != 1 {
             return None;
         }
+
         let q = msg.questions().next()?;
 
         let mut answers: InlineVec<DnsRecord<'_>, 32> = InlineVec::new();
@@ -131,6 +133,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
                 if !entry.name.eq_ignore_ascii_case(&cur_name) {
                     continue;
                 }
+
                 name_exists = true;
                 match (q.qtype, entry.rdata) {
                     (DnsRecordType::A, StaticZoneRdata::A(ip)) => {
@@ -159,6 +162,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
                             ttl: entry.ttl,
                             rdata: DnsRdata::Cname(target),
                         });
+
                         if q.qtype != DnsRecordType::Cname {
                             next_cname = Some(target);
                         }
@@ -166,6 +170,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
                     _ => {}
                 }
             }
+
             if let Some(target) = next_cname {
                 cur_name = target;
             } else {
@@ -238,6 +243,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
             hdr.truncated = true;
             return encode_dns_message(hdr, &[q], &[], &[], &[], out).ok();
         }
+
         Some(encoded_len)
     }
 
@@ -252,6 +258,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
         if self.answer_query(query, true, &mut resp_buf).is_none() {
             return false;
         }
+
         tx_buf.clear();
         tx_buf.write_with(|out| encode_dns_tcp_frame(resp_buf.as_bytes(), out).is_ok())
     }
@@ -267,6 +274,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
         let Some(rx_buf) = pool.acquire_one() else {
             return Err(Errno::ENOBUFS);
         };
+
         let (res, rx_buf) = ctx.recv_from_peer(sock, rx_buf, deadline).await;
         let (n, peer) = match res {
             Ok(v) => v,
@@ -275,10 +283,12 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
                 return Err(e);
             }
         };
+
         let Some(mut tx_buf) = pool.acquire_one() else {
             drop(rx_buf);
             return Err(Errno::ENOBUFS);
         };
+
         let answered =
             self.build_udp_reply_into_iobuf(rx_buf.as_slice().get(..n).unwrap_or(&[]), &mut tx_buf);
         drop(rx_buf);
@@ -287,6 +297,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
             drop(tx_ret);
             let _ = sres?;
         }
+
         Ok(answered)
     }
 
@@ -301,6 +312,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
         let Some(raw_rx) = pool.acquire_one() else {
             return Err(Errno::ENOBUFS);
         };
+
         let mut stream = StreamBuf::new(raw_rx);
         loop {
             match decode_dns_tcp_frame(stream.readable()) {
@@ -308,6 +320,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
                     let Some(mut tx_buf) = pool.acquire_one() else {
                         return Err(Errno::ENOBUFS);
                     };
+
                     let answered = self.build_tcp_reply_into_iobuf(frame, &mut tx_buf);
                     if answered {
                         let (sres, tx_ret) = ctx.send_all(conn, tx_buf, deadline).await;
@@ -316,6 +329,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
                             return Err(err.errno);
                         }
                     }
+
                     return Ok(answered);
                 }
                 Ok(None) => {

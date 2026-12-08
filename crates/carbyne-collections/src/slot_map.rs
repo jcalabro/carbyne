@@ -62,9 +62,11 @@ impl SlotKey {
         if (gen_raw & 1) == 0 {
             return None;
         }
+
         let Some(generation) = NonZeroU32::new(gen_raw) else {
             return None;
         };
+
         Some(Self {
             index: raw as u32,
             generation,
@@ -116,6 +118,7 @@ impl<V> Drop for SlotMap<'_, V> {
         {
             self.clear();
         }
+
         #[cfg(not(miri))]
         if mem::needs_drop::<V>() {
             self.clear();
@@ -189,9 +192,11 @@ impl<'a, V> SlotMap<'a, V> {
         if idx >= gens.len() {
             return false;
         }
+
         let Some(&cur_gen) = gens.split_at(idx).1.first() else {
             return false;
         };
+
         cur_gen == key.generation.get()
     }
 
@@ -206,6 +211,7 @@ impl<'a, V> SlotMap<'a, V> {
         if let Some(slot) = self.values.get_mut(idx as usize) {
             let _ = slot.write(value);
         }
+
         self.len = self.len.wrapping_add(1);
 
         Ok(SlotKey {
@@ -256,6 +262,7 @@ impl<'a, V> SlotMap<'a, V> {
                         .truncate(self.free_len_initial.wrapping_sub(self.free_popped));
                     self.map.len = self.map.len.wrapping_add(self.free_popped as u32);
                 }
+
                 while self.written > 0 {
                     self.written = self.written.wrapping_sub(1);
                     if let Some(slot) = self.out.get(self.written) {
@@ -270,6 +277,7 @@ impl<'a, V> SlotMap<'a, V> {
         let Ok(count_u32) = u32::try_from(keys_out.len()) else {
             return Err(CapError);
         };
+
         if count_u32 > self.remaining() {
             return Err(CapError);
         }
@@ -301,20 +309,24 @@ impl<'a, V> SlotMap<'a, V> {
             let gens = map.gens.as_mut_slice();
             let values = map.values.split_at_mut(live_bound).0;
             let out_free = guard.out.split_at_mut(from_free).0;
+
             for (i, out_slot) in out_free.iter_mut().enumerate() {
                 let free_pos = free_len.wrapping_sub(1).wrapping_sub(i);
                 let Some(&idx) = free_slice.get(free_pos) else {
                     break;
                 };
+
                 let slot_idx = idx as usize;
                 let (Some(g), Some(val_slot)) = (gens.get_mut(slot_idx), values.get_mut(slot_idx))
                 else {
                     break;
                 };
+
                 let prev_gen = *g;
                 debug_assert_eq!(prev_gen & 1, 0);
                 let next_gen = prev_gen | 1;
                 let generation = NonZeroU32::new(next_gen).unwrap_or(NonZeroU32::MIN);
+
                 let key = SlotKey {
                     index: idx,
                     generation,
@@ -346,6 +358,7 @@ impl<'a, V> SlotMap<'a, V> {
             let values_tail = map.values.get_mut(bump_start..).unwrap_or(&mut []);
             let out_bump = guard.out.split_at_mut(from_free).1;
             let mut bump_written = 0usize;
+
             for ((k, out_slot), val_slot) in out_bump
                 .iter_mut()
                 .enumerate()
@@ -364,6 +377,7 @@ impl<'a, V> SlotMap<'a, V> {
                 bump_written = bump_written.wrapping_add(1);
                 guard.written = guard.written.wrapping_add(1);
             }
+
             if bump_written > 0 {
                 let gens_spare = map.gens.spare_capacity_mut();
                 if let Some(dst) = gens_spare.get_mut(..bump_written) {
@@ -372,6 +386,7 @@ impl<'a, V> SlotMap<'a, V> {
                     unsafe {
                         map.gens.set_len(bump_start.wrapping_add(bump_written));
                     }
+
                     map.len = map.len.wrapping_add(bump_written as u32);
                 }
             }
@@ -396,6 +411,7 @@ impl<'a, V> SlotMap<'a, V> {
         let Ok(count_u32) = u32::try_from(count) else {
             return Err(CapError);
         };
+
         if count_u32 > self.remaining() {
             return Err(CapError);
         }
@@ -408,22 +424,26 @@ impl<'a, V> SlotMap<'a, V> {
             let free_slice = self.free_stack.as_slice();
             let gens = self.gens.as_mut_slice();
             let values = self.values.split_at_mut(live_bound).0;
+
             for i in 0..from_free {
                 let Some(&idx) = free_slice.get(free_len.wrapping_sub(1).wrapping_sub(i)) else {
                     break;
                 };
+
                 let idx_usize = idx as usize;
                 let (Some(g_slot), Some(val_slot)) =
                     (gens.get_mut(idx_usize), values.get_mut(idx_usize))
                 else {
                     break;
                 };
+
                 let next_gen = g_slot.wrapping_add(1) | 1;
                 let raw = (u64::from(next_gen) << 32) | u64::from(idx);
                 let val = init(i, raw);
                 *g_slot = next_gen;
                 let _ = val_slot.write(val);
             }
+
             self.free_stack.truncate(free_len.wrapping_sub(from_free));
         }
 
@@ -449,9 +469,11 @@ impl<'a, V> SlotMap<'a, V> {
         if !self.contains_key(key) {
             return None;
         }
+
         let Some(slot) = self.values.split_at(key.index as usize).1.first() else {
             return None;
         };
+
         // SAFETY: `contains_key` proved `gens[idx]` is odd and matches `key.generation`, so initialized.
         Some(unsafe { slot.assume_init_ref() })
     }
@@ -464,9 +486,11 @@ impl<'a, V> SlotMap<'a, V> {
         if !self.contains_key(key) {
             return None;
         }
+
         let Some(slot) = self.values.split_at_mut(key.index as usize).1.first_mut() else {
             return None;
         };
+
         // SAFETY: `contains_key` proved `values[idx]` is live and uniquely borrowed via `&mut self`.
         Some(unsafe { slot.assume_init_mut() })
     }
@@ -506,19 +530,23 @@ impl<'a, V> SlotMap<'a, V> {
         if self.gens.len() > self.values.len() {
             return 0;
         }
+
         let mut removed = 0usize;
         let gens = self.gens.as_mut_slice();
         let values = &mut *self.values;
         let free_stack = &mut self.free_stack;
+
         for &key in keys {
             let idx = key.index as usize;
             let Some(cur_gen) = gens.get_mut(idx) else {
                 continue;
             };
+
             let key_gen = key.generation.get();
             if *cur_gen != key_gen {
                 continue;
             }
+
             let next_gen = key_gen.wrapping_add(1);
             *cur_gen = next_gen;
             if let Some(val_slot) = values.get_mut(idx) {
@@ -528,13 +556,17 @@ impl<'a, V> SlotMap<'a, V> {
                         val_slot.assume_init_drop();
                     }
                 }
+
                 uninit_buf::poison_slot(val_slot);
             }
+
             if next_gen != 0 {
                 let _ = free_stack.try_push(key.index);
             }
+
             removed = removed.wrapping_add(1);
         }
+
         self.len = self.len.wrapping_sub(removed as u32);
         removed
     }
@@ -552,6 +584,7 @@ impl<'a, V> SlotMap<'a, V> {
                 removed = removed.wrapping_add(1);
             }
         }
+
         removed
     }
 
@@ -572,6 +605,7 @@ impl<'a, V> SlotMap<'a, V> {
         if self.gens.len() > self.values.len() {
             return 0;
         }
+
         let live_bound = self.gens.len();
         let gens = self.gens.as_mut_slice();
         let values = self.values.split_at_mut(live_bound).0;
@@ -586,32 +620,40 @@ impl<'a, V> SlotMap<'a, V> {
             if (key_gen & 1) == 0 {
                 continue;
             }
+
             let idx_usize = idx as usize;
             let (Some(cur_gen), Some(val_slot)) =
                 (gens.get_mut(idx_usize), values.get_mut(idx_usize))
             else {
                 continue;
             };
+
             if *cur_gen != key_gen {
                 continue;
             }
+
             // SAFETY: `*cur_gen == key_gen` (odd) proves `values[idx_usize]` is initialized.
             let val = unsafe { val_slot.assume_init_read() };
             uninit_buf::poison_slot(val_slot);
             *cur_gen = key_gen.wrapping_add(1);
+
             if let Some(dst) = free_spare.get_mut(removed) {
                 let _ = dst.write(idx);
                 removed = removed.wrapping_add(1);
             }
+
             on_removed(val);
         }
+
         if removed > 0 {
             // SAFETY: `removed` entries were written to `free_spare[0..removed]`.
             unsafe {
                 self.free_stack.set_len(old_free_len.wrapping_add(removed));
             }
+
             self.len = self.len.wrapping_sub(removed as u32);
         }
+
         removed
     }
 
@@ -657,27 +699,33 @@ impl<'a, V> SlotMap<'a, V> {
             let Some(cur_gen) = gens.get_mut(idx_usize) else {
                 continue;
             };
+
             if *cur_gen != key_gen {
                 continue;
             }
+
             let Some(val_slot) = values.get_mut(idx_usize) else {
                 continue;
             };
+
             // SAFETY: `cur_gen == key_gen` (odd live generation) proves `val_slot` is initialized.
             if !pred(unsafe { val_slot.assume_init_ref() }) {
                 continue;
             }
+
             let next_gen = key_gen.wrapping_add(1);
             *cur_gen = next_gen;
             // SAFETY: `val_slot` was live; move ownership out before poisoning.
             let val = unsafe { val_slot.assume_init_read() };
             uninit_buf::poison_slot(val_slot);
+
             if next_gen != 0
                 && let Some(dst) = free_spare.get_mut(pushed)
             {
                 let _ = dst.write(idx);
                 pushed = pushed.wrapping_add(1);
             }
+
             removed = removed.wrapping_add(1);
             on_removed(i, key, val);
         }
@@ -688,9 +736,11 @@ impl<'a, V> SlotMap<'a, V> {
                 self.free_stack.set_len(free_len.wrapping_add(pushed));
             }
         }
+
         if removed > 0 {
             self.len = self.len.wrapping_sub(removed as u32);
         }
+
         removed
     }
 
@@ -704,6 +754,7 @@ impl<'a, V> SlotMap<'a, V> {
         if *cur_gen != key_gen {
             return None;
         }
+
         let val_slot = self.values.get_mut(idx as usize)?;
         // SAFETY: `cur_gen == key_gen` (odd live generation) proves `val_slot` is initialized.
         if !pred(unsafe { val_slot.assume_init_ref() }) {
@@ -719,6 +770,7 @@ impl<'a, V> SlotMap<'a, V> {
         if next_gen != 0 {
             let _ = self.free_stack.try_push(idx);
         }
+
         self.len = self.len.wrapping_sub(1);
         Some(val)
     }
@@ -741,6 +793,7 @@ impl<'a, V> SlotMap<'a, V> {
                 if next_g != 0 {
                     let _ = self.free_stack.try_push(i as u32);
                 }
+
                 self.len = self.len.wrapping_sub(1);
 
                 if let Some(val_slot) = self.values.get_mut(i) {
@@ -750,6 +803,7 @@ impl<'a, V> SlotMap<'a, V> {
                             val_slot.assume_init_drop();
                         }
                     }
+
                     uninit_buf::poison_slot(val_slot);
                 }
 
@@ -794,6 +848,7 @@ impl<'a, V> SlotMap<'a, V> {
             if let Some(g) = self.gens.as_mut_slice().get_mut(idx as usize) {
                 *g = next_gen;
             }
+
             let nz = NonZeroU32::new(next_gen).unwrap_or(NonZeroU32::MIN);
             (idx, nz)
         } else {
@@ -833,6 +888,7 @@ impl<'a, V> Iterator for SlotMapIter<'a, V> {
             self.idx = i.wrapping_add(1);
             self.gens = rest_g;
             self.values = rest_v;
+
             if (g & 1) != 0
                 && let Some(generation) = NonZeroU32::new(g)
             {
@@ -848,6 +904,7 @@ impl<'a, V> Iterator for SlotMapIter<'a, V> {
                 ));
             }
         }
+
         None
     }
 
@@ -889,6 +946,7 @@ impl<'a, V> Iterator for SlotMapIterMut<'a, V> {
             self.idx = i.wrapping_add(1);
             self.gens = rest_g;
             self.values = rest_v;
+
             if (g & 1) != 0
                 && let Some(generation) = NonZeroU32::new(g)
             {
@@ -905,6 +963,7 @@ impl<'a, V> Iterator for SlotMapIterMut<'a, V> {
                 ));
             }
         }
+
         None
     }
 

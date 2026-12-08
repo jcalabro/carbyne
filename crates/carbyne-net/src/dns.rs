@@ -12,16 +12,22 @@ use crate::{Ipv4Addr, Ipv6Addr};
 
 /// Fixed 12-byte DNS message header size (RFC 1035 §4.1.1).
 pub const DNS_HEADER_LEN: usize = 12;
+
 /// Maximum RFC 1035 label length in bytes.
 pub const MAX_DNS_LABEL_LEN: usize = 63;
+
 /// Maximum RFC 1035 wire-encoded domain name length (including terminating root `0x00`).
 pub const MAX_DNS_WIRE_NAME_LEN: usize = 255;
+
 /// Maximum text representation length (without trailing root dot: `253` bytes).
 pub const MAX_DNS_TEXT_NAME_LEN: usize = 253;
+
 /// Maximum allowed compression pointer hops while decoding a single domain name.
 pub const MAX_COMPRESSION_HOPS: usize = 16;
+
 /// Standard UDP DNS payload size without EDNS0 (RFC 1035 §4.2.1).
 pub const CLASSIC_UDP_PAYLOAD_SIZE: u16 = 512;
+
 /// Recommended EDNS0 UDP payload size avoiding IPv4/IPv6 fragmentation (DNS Flag Day 2020).
 pub const DEFAULT_EDNS_UDP_SIZE: u16 = 1232;
 
@@ -68,6 +74,7 @@ impl fmt::Display for DnsWireError {
             Self::TooManyRecords => "DNS message exceeds record limit",
             Self::BufferTooSmall => "destination buffer too small for DNS wire encoding",
         };
+
         f.pad(msg)
     }
 }
@@ -126,6 +133,7 @@ impl DnsName {
                 Err(DnsWireError::EmptyLabel)
             };
         }
+
         if trimmed.len() > MAX_DNS_TEXT_NAME_LEN {
             return Err(DnsWireError::NameTooLong);
         }
@@ -133,30 +141,37 @@ impl DnsName {
         let mut text = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
         let mut wire_len = 1usize; // terminating root 0x00
         let mut first = true;
+
         for label in trimmed.split('.') {
             if label.is_empty() {
                 return Err(DnsWireError::EmptyLabel);
             }
+
             if label.len() > MAX_DNS_LABEL_LEN {
                 return Err(DnsWireError::InvalidLabelLength);
             }
+
             for &b in label.as_bytes() {
                 if b <= 0x20 || b >= 0x7F {
                     return Err(DnsWireError::InvalidNameChar);
                 }
             }
+
             wire_len = wire_len.saturating_add(1 + label.len());
             if wire_len > MAX_DNS_WIRE_NAME_LEN {
                 return Err(DnsWireError::NameTooLong);
             }
+
             if !first {
                 text.try_push_str(".")
                     .map_err(|_| DnsWireError::NameTooLong)?;
             }
+
             first = false;
             text.try_push_str(label)
                 .map_err(|_| DnsWireError::NameTooLong)?;
         }
+
         Ok(Self { text })
     }
 
@@ -169,6 +184,7 @@ impl DnsName {
         if !name.is_hostname() {
             return Err(DnsWireError::InvalidNameChar);
         }
+
         Ok(name)
     }
 
@@ -189,26 +205,32 @@ impl DnsName {
         if self.is_root() {
             return false;
         }
+
         let mut last_label = "";
         for label in self.as_str().split('.') {
             if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
                 return false;
             }
+
             let bytes = label.as_bytes();
             if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
                 return false;
             }
+
             for &b in bytes {
                 let ok = b.is_ascii_alphanumeric() || b == b'-' || (allow_underscore && b == b'_');
                 if !ok {
                     return false;
                 }
             }
+
             last_label = label;
         }
+
         if allow_underscore && last_label.as_bytes().contains(&b'_') {
             return false;
         }
+
         !last_label.bytes().all(|b| b.is_ascii_digit())
     }
 
@@ -231,6 +253,7 @@ impl DnsName {
         if !self.text.as_bytes().iter().any(u8::is_ascii_uppercase) {
             return *self;
         }
+
         let mut out = *self;
         out.text.as_mut_str().make_ascii_lowercase();
         out
@@ -259,6 +282,7 @@ impl DnsName {
         if out.remaining() < need {
             return Err(DnsWireError::BufferTooSmall);
         }
+
         let start = out.len();
         let bytes = self.text.as_bytes();
         if !bytes.is_empty() {
@@ -273,9 +297,11 @@ impl DnsName {
                     if let Some(lbl) = bytes.get(label_start..i) {
                         put_bytes(out, lbl)?;
                     }
+
                     label_start = i + 1;
                 }
             }
+
             let len = bytes.len() - label_start;
             invariant!(len > 0 && len <= MAX_DNS_LABEL_LEN);
             #[allow(clippy::cast_possible_truncation)]
@@ -285,6 +311,7 @@ impl DnsName {
                 put_bytes(out, lbl)?;
             }
         }
+
         out.put_u8(0).map_err(|_| DnsWireError::BufferTooSmall)?;
         invariant!(out.len().saturating_sub(start) == need);
         Ok(())
@@ -307,6 +334,7 @@ impl DnsName {
         if offset >= packet.len() {
             return Err(DnsWireError::Truncated);
         }
+
         let mut text = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
         let mut cur = offset;
         let mut end_offset = 0usize;
@@ -319,6 +347,7 @@ impl DnsName {
             let Some(&len_byte) = packet.get(cur) else {
                 return Err(DnsWireError::Truncated);
             };
+
             match len_byte & 0xC0 {
                 0x00 => {
                     let label_len = len_byte as usize;
@@ -327,13 +356,16 @@ impl DnsName {
                         if total_wire > MAX_DNS_WIRE_NAME_LEN {
                             return Err(DnsWireError::NameTooLong);
                         }
+
                         let next_off = if jumped { end_offset } else { cur + 1 };
                         return Ok((Self { text }, next_off));
                     }
+
                     total_wire = total_wire.saturating_add(1 + label_len);
                     if total_wire > MAX_DNS_WIRE_NAME_LEN {
                         return Err(DnsWireError::NameTooLong);
                     }
+
                     let label_start = cur + 1;
                     let label_end = label_start
                         .checked_add(label_len)
@@ -341,21 +373,25 @@ impl DnsName {
                     let label_bytes = packet
                         .get(label_start..label_end)
                         .ok_or(DnsWireError::Truncated)?;
+
                     if !text.is_empty() {
                         text.try_push_ascii(b".")
                             .map_err(|_| DnsWireError::NameTooLong)?;
                     }
+
                     if allow_rname_dot {
                         let mut prev = 0u8;
                         for (idx, &b) in label_bytes.iter().enumerate() {
                             if b <= 0x20 || b >= 0x7F {
                                 return Err(DnsWireError::InvalidNameChar);
                             }
+
                             if b == b'.'
                                 && (idx == 0 || idx + 1 >= label_bytes.len() || prev == b'.')
                             {
                                 return Err(DnsWireError::InvalidNameChar);
                             }
+
                             prev = b;
                         }
                     } else {
@@ -365,6 +401,7 @@ impl DnsName {
                             }
                         }
                     }
+
                     text.try_push_ascii(label_bytes)
                         .map_err(|_| DnsWireError::NameTooLong)?;
                     cur = label_end;
@@ -373,21 +410,26 @@ impl DnsName {
                     let Some(&low) = packet.get(cur + 1) else {
                         return Err(DnsWireError::Truncated);
                     };
+
                     let ptr = (usize::from(len_byte & 0x3F) << 8) | usize::from(low);
                     if ptr < DNS_HEADER_LEN || ptr >= packet.len() {
                         return Err(DnsWireError::PointerOutOfBounds);
                     }
+
                     if ptr >= min_jump_target {
                         return Err(DnsWireError::CompressionLoop);
                     }
+
                     hops += 1;
                     if hops > MAX_COMPRESSION_HOPS {
                         return Err(DnsWireError::CompressionLoop);
                     }
+
                     if !jumped {
                         end_offset = cur + 2;
                         jumped = true;
                     }
+
                     min_jump_target = ptr;
                     cur = ptr;
                 }
@@ -600,6 +642,7 @@ impl DnsHeader {
         let Some(hdr) = packet.first_chunk::<DNS_HEADER_LEN>() else {
             return Err(DnsWireError::Truncated);
         };
+
         let id = u16::from_be_bytes([hdr[0], hdr[1]]);
         let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
         Ok(Self {
@@ -626,25 +669,32 @@ impl DnsHeader {
         if self.is_response {
             flags |= 0x8000;
         }
+
         flags |= u16::from(self.opcode.to_u8()) << 11;
         if self.authoritative {
             flags |= 0x0400;
         }
+
         if self.truncated {
             flags |= 0x0200;
         }
+
         if self.recursion_desired {
             flags |= 0x0100;
         }
+
         if self.recursion_available {
             flags |= 0x0080;
         }
+
         if self.authentic_data {
             flags |= 0x0020;
         }
+
         if self.checking_disabled {
             flags |= 0x0010;
         }
+
         flags |= u16::from(self.rcode.to_u8());
 
         let id_bytes = self.id.to_be_bytes();
@@ -653,6 +703,7 @@ impl DnsHeader {
         let an_bytes = self.ancount.to_be_bytes();
         let ns_bytes = self.nscount.to_be_bytes();
         let additional_bytes = self.arcount.to_be_bytes();
+
         let raw = [
             id_bytes[0],
             id_bytes[1],
@@ -667,6 +718,7 @@ impl DnsHeader {
             additional_bytes[0],
             additional_bytes[1],
         ];
+
         put_bytes(out, &raw)
     }
 }
@@ -691,6 +743,7 @@ impl DnsQuestion {
         let Some(tail) = packet.get(off..).and_then(|s| s.first_chunk::<4>()) else {
             return Err(DnsWireError::Truncated);
         };
+
         let qtype = DnsRecordType::from_u16(u16::from_be_bytes([tail[0], tail[1]]));
         let qclass = DnsClass::from_u16(u16::from_be_bytes([tail[2], tail[3]]));
         Ok((
@@ -713,17 +766,21 @@ pub enum DnsRdata<'a> {
     Cname(DnsName),
     Ns(DnsName),
     Ptr(DnsName),
+
     Mx {
         preference: u16,
         exchange: DnsName,
     },
+
     Txt(&'a [u8]),
+
     Srv {
         priority: u16,
         weight: u16,
         port: u16,
         target: DnsName,
     },
+
     Soa {
         mname: DnsName,
         rname: DnsName,
@@ -733,6 +790,7 @@ pub enum DnsRdata<'a> {
         expire: u32,
         minimum: u32,
     },
+
     Opt {
         udp_payload_size: u16,
         extended_rcode: u8,
@@ -740,6 +798,7 @@ pub enum DnsRdata<'a> {
         dnssec_ok: bool,
         data: &'a [u8],
     },
+
     Unknown {
         rtype: u16,
         data: &'a [u8],
@@ -770,6 +829,7 @@ impl<'a> Iterator for TxtIter<'a> {
             self.rem = &[];
             return Some(Err(DnsWireError::InvalidRdataLength));
         };
+
         self.rem = tail;
         Some(Ok(chunk))
     }
@@ -793,6 +853,7 @@ impl<'a> DnsRecord<'a> {
         let Some(hdr) = packet.get(off..).and_then(|s| s.first_chunk::<10>()) else {
             return Err(DnsWireError::Truncated);
         };
+
         let rtype_raw = u16::from_be_bytes([hdr[0], hdr[1]]);
         let class_raw = u16::from_be_bytes([hdr[2], hdr[3]]);
         let ttl = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
@@ -812,18 +873,22 @@ impl<'a> DnsRecord<'a> {
                 let Some(oct) = rdata_bytes.first_chunk::<4>() else {
                     return Err(DnsWireError::InvalidRdataLength);
                 };
+
                 if rdata_bytes.len() != 4 {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
+
                 DnsRdata::A(Ipv4Addr::from_octets(*oct))
             }
             DnsRecordType::Aaaa => {
                 let Some(oct) = rdata_bytes.first_chunk::<16>() else {
                     return Err(DnsWireError::InvalidRdataLength);
                 };
+
                 if rdata_bytes.len() != 16 {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
+
                 DnsRdata::Aaaa(Ipv6Addr::from_octets(*oct))
             }
             DnsRecordType::Cname => {
@@ -831,6 +896,7 @@ impl<'a> DnsRecord<'a> {
                 if end != rdata_end {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
+
                 DnsRdata::Cname(target)
             }
             DnsRecordType::Ns => {
@@ -838,6 +904,7 @@ impl<'a> DnsRecord<'a> {
                 if end != rdata_end {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
+
                 DnsRdata::Ns(target)
             }
             DnsRecordType::Ptr => {
@@ -845,17 +912,20 @@ impl<'a> DnsRecord<'a> {
                 if end != rdata_end {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
+
                 DnsRdata::Ptr(target)
             }
             DnsRecordType::Mx => {
                 let Some(pref) = rdata_bytes.first_chunk::<2>() else {
                     return Err(DnsWireError::InvalidRdataLength);
                 };
+
                 let preference = u16::from_be_bytes(*pref);
                 let (exchange, end) = DnsName::decode_wire(packet, rdata_start + 2)?;
                 if end != rdata_end {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
+
                 DnsRdata::Mx {
                     preference,
                     exchange,
@@ -872,12 +942,14 @@ impl<'a> DnsRecord<'a> {
                         return Err(DnsWireError::InvalidRdataLength);
                     }
                 }
+
                 DnsRdata::Txt(rdata_bytes)
             }
             DnsRecordType::Srv => {
                 let Some(prefix) = rdata_bytes.first_chunk::<6>() else {
                     return Err(DnsWireError::InvalidRdataLength);
                 };
+
                 let priority = u16::from_be_bytes([prefix[0], prefix[1]]);
                 let weight = u16::from_be_bytes([prefix[2], prefix[3]]);
                 let port = u16::from_be_bytes([prefix[4], prefix[5]]);
@@ -885,6 +957,7 @@ impl<'a> DnsRecord<'a> {
                 if end != rdata_end {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
+
                 DnsRdata::Srv {
                     priority,
                     weight,
@@ -898,12 +971,14 @@ impl<'a> DnsRecord<'a> {
                 if o2.checked_add(20) != Some(rdata_end) {
                     return Err(DnsWireError::InvalidRdataLength);
                 }
+
                 let Some(nums) = packet
                     .get(o2..rdata_end)
                     .and_then(|s| s.first_chunk::<20>())
                 else {
                     return Err(DnsWireError::InvalidRdataLength);
                 };
+
                 DnsRdata::Soa {
                     mname,
                     rname,
@@ -920,6 +995,7 @@ impl<'a> DnsRecord<'a> {
                 #[allow(clippy::cast_possible_truncation)]
                 let version = ((ttl >> 16) & 0xFF) as u8;
                 let dnssec_ok = (ttl & 0x8000) != 0;
+
                 DnsRdata::Opt {
                     udp_payload_size: class_raw,
                     extended_rcode,
@@ -964,6 +1040,7 @@ impl<'a> DnsRecord<'a> {
             }
             _ => (self.rtype.to_u16(), self.class.to_u16(), self.ttl),
         };
+
         put_bytes(out, &rtype_u16.to_be_bytes())?;
         put_bytes(out, &class_u16.to_be_bytes())?;
         put_bytes(out, &ttl_u32.to_be_bytes())?;
@@ -1020,10 +1097,12 @@ impl<'a> DnsRecord<'a> {
         let Ok(rdlen_u16) = u16::try_from(rdlen) else {
             return Err(DnsWireError::InvalidRdataLength);
         };
+
         let bytes = rdlen_u16.to_be_bytes();
         if let Some(slot) = out.as_mut_bytes().get_mut(rdlen_pos..rdlen_pos + 2) {
             slot.copy_from_slice(&bytes);
         }
+
         Ok(())
     }
 }
@@ -1056,22 +1135,27 @@ impl<'a> DnsMessage<'a> {
             let (_, next) = DnsQuestion::decode(packet, off)?;
             off = next;
         }
+
         let an_offset = off;
         for _ in 0..header.ancount {
             let (rr, next) = DnsRecord::decode(packet, off)?;
             if rr.rtype == DnsRecordType::Opt {
                 return Err(DnsWireError::InvalidOptRecord);
             }
+
             off = next;
         }
+
         let ns_offset = off;
         for _ in 0..header.nscount {
             let (rr, next) = DnsRecord::decode(packet, off)?;
             if rr.rtype == DnsRecordType::Opt {
                 return Err(DnsWireError::InvalidOptRecord);
             }
+
             off = next;
         }
+
         let ar_offset = off;
         let mut seen_opt = false;
         for _ in 0..header.arcount {
@@ -1080,10 +1164,13 @@ impl<'a> DnsMessage<'a> {
                 if seen_opt || !rr.name.is_root() {
                     return Err(DnsWireError::InvalidOptRecord);
                 }
+
                 seen_opt = true;
             }
+
             off = next;
         }
+
         let end_offset = off;
 
         invariant!(DNS_HEADER_LEN <= an_offset);
@@ -1189,10 +1276,12 @@ impl Iterator for QuestionIter<'_> {
         if self.remaining == 0 {
             return None;
         }
+
         let Ok((q, next)) = DnsQuestion::decode(self.packet, self.offset) else {
             self.remaining = 0;
             return None;
         };
+
         self.offset = next;
         self.remaining -= 1;
         Some(q)
@@ -1214,10 +1303,12 @@ impl<'a> Iterator for RecordIter<'a> {
         if self.remaining == 0 {
             return None;
         }
+
         let Ok((rr, next)) = DnsRecord::decode(self.packet, self.offset) else {
             self.remaining = 0;
             return None;
         };
+
         self.offset = next;
         self.remaining -= 1;
         Some(rr)
@@ -1250,6 +1341,7 @@ pub fn encode_dns_query(
         nscount: 0,
         arcount: u16::from(edns_udp_size.is_some()),
     };
+
     header.encode(out)?;
     DnsQuestion {
         name: *name,
@@ -1273,6 +1365,7 @@ pub fn encode_dns_query(
         }
         .encode(out)?;
     }
+
     Ok(out.len().saturating_sub(start))
 }
 
@@ -1294,15 +1387,19 @@ pub fn encode_dns_message(
     for q in questions {
         q.encode(out)?;
     }
+
     for rr in answers {
         rr.encode(out)?;
     }
+
     for rr in authorities {
         rr.encode(out)?;
     }
+
     for rr in additionals {
         rr.encode(out)?;
     }
+
     Ok(out.len().saturating_sub(start))
 }
 
@@ -1311,6 +1408,7 @@ pub fn encode_dns_tcp_frame(payload: &[u8], out: &mut ByteBuf<'_>) -> Result<usi
     let Ok(len_u16) = u16::try_from(payload.len()) else {
         return Err(DnsWireError::InvalidRdataLength);
     };
+
     let start = out.len();
     put_bytes(out, &len_u16.to_be_bytes())?;
     put_bytes(out, payload)?;
@@ -1323,16 +1421,20 @@ pub fn decode_dns_tcp_frame(buf: &[u8]) -> Result<Option<(&[u8], usize)>, DnsWir
     let Some(hdr) = buf.first_chunk::<2>() else {
         return Ok(None);
     };
+
     let len = usize::from(u16::from_be_bytes(*hdr));
     if len < DNS_HEADER_LEN {
         return Err(DnsWireError::Truncated);
     }
+
     let total = 2 + len;
     if buf.len() < total {
         return Ok(None);
     }
+
     let Some(payload) = buf.get(2..total) else {
         return Err(DnsWireError::Truncated);
     };
+
     Ok(Some((payload, total)))
 }

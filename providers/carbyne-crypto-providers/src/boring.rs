@@ -45,9 +45,11 @@ impl StreamingHash<32> for BoringSha256 {
     fn new() -> Self {
         Self(Hasher::new(MessageDigest::sha256()).expect("SHA-256"))
     }
+
     fn update(&mut self, data: &[u8]) {
         let _ = self.0.update(data);
     }
+
     fn finalize(mut self) -> [u8; 32] {
         let d = self.0.finish().expect("SHA-256 finish");
         let mut out = [0u8; 32];
@@ -69,9 +71,11 @@ impl StreamingHash<48> for BoringSha384 {
     fn new() -> Self {
         Self(Hasher::new(MessageDigest::sha384()).expect("SHA-384"))
     }
+
     fn update(&mut self, data: &[u8]) {
         let _ = self.0.update(data);
     }
+
     fn finalize(mut self) -> [u8; 48] {
         let d = self.0.finish().expect("SHA-384 finish");
         let mut out = [0u8; 48];
@@ -151,6 +155,7 @@ fn boring_x25519_pub_from_raw(raw: &[u8]) -> Result<PKey<Public>, ProviderError>
     if raw.len() != 32 {
         return Err(ProviderError::InvalidInput);
     }
+
     let mut spki_raw = [core::mem::MaybeUninit::<u8>::uninit(); 64];
     let mut spki = ByteBuf::from_uninit_slice(&mut spki_raw);
     write_spki_no_params(&mut spki, oid::X25519, raw).map_err(|_| ProviderError::InvalidInput)?;
@@ -168,6 +173,7 @@ fn boring_ec_keygen_and_pub(nid: Nid, dst: &mut [u8]) -> Result<PKey<Private>, P
     if bytes.len() != dst.len() {
         return Err(ProviderError::BufferTooSmall);
     }
+
     dst.copy_from_slice(&bytes);
     PKey::from_ec_key(ec).map_err(|_| ProviderError::InternalError)
 }
@@ -196,6 +202,7 @@ fn boring_ecdh(
     if ss.len() != ss_dst.len() {
         return Err(ProviderError::InvalidInput);
     }
+
     ss_dst.copy_from_slice(&ss);
     Ok(())
 }
@@ -209,6 +216,7 @@ pub enum BoringEphemeralKx {
         mlkem: Option<MlKemPrivateKey>,
         x25519: Option<PKey<Private>>,
     },
+
     MlKem1024(Option<MlKemPrivateKey>),
     X25519(Option<PKey<Private>>),
     Secp256r1(Option<PKey<Private>>),
@@ -298,6 +306,7 @@ impl CryptoProvider for BoringCrypto {
                     .map_err(|_| ProviderError::InternalError)?;
                 dst[..1184].copy_from_slice(ml_pk.as_bytes());
                 dst[1184..1216].copy_from_slice(&x_pk);
+
                 Ok((
                     BoringEphemeralKx::X25519MlKem768 {
                         mlkem: Some(ml_sk),
@@ -363,6 +372,7 @@ impl CryptoProvider for BoringCrypto {
                 if peer_pub.len() != 1216 {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 let ml_pk = MlKemPublicKey::from_slice(MlKemAlg::MlKem768, &peer_pub[..1184])
                     .map_err(|_| ProviderError::InvalidInput)?;
                 let (ml_ct, ml_ss) = ml_pk
@@ -431,6 +441,7 @@ impl CryptoProvider for BoringCrypto {
                 if peer_ct.len() != 1120 {
                     return Err(ProviderError::InvalidInput);
                 }
+
                 let ml_sk = mlkem.ok_or(ProviderError::InternalError)?;
                 let x_sk = x25519.ok_or(ProviderError::InternalError)?;
                 let ml_ss = ml_sk
@@ -501,6 +512,7 @@ impl CryptoProvider for BoringCrypto {
             let curve = pr.read_oid().map_err(|_| ProviderError::InvalidKey)?;
             let pkey =
                 PKey::public_key_from_der(spki_der).map_err(|_| ProviderError::InvalidKey)?;
+
             if curve == oid::SECP256R1 {
                 Ok(BoringVerifyingKey::EcdsaP256(pkey))
             } else if curve == oid::SECP384R1 {
@@ -714,6 +726,7 @@ fn verify_boring_rsa_pss(
         .map_err(|_| ProviderError::InternalError)?;
     v.set_rsa_mgf1_md(md)
         .map_err(|_| ProviderError::InternalError)?;
+
     if v.verify_oneshot(sig, msg)
         .map_err(|_| ProviderError::BadSignature)?
     {
@@ -733,6 +746,7 @@ pub enum BoringSigner {
         scheme: TlsVerifyScheme,
         key: MlDsaPrivateKey,
     },
+
     PKey {
         scheme: TlsVerifyScheme,
         pkey: PKey<Private>,
@@ -797,6 +811,7 @@ impl TlsSigner for BoringSigner {
                     TlsVerifyScheme::MlDsa87 => oid::ML_DSA_87,
                     _ => return Err(ProviderError::UnsupportedAlgorithm),
                 };
+
                 write_spki_no_params(out, oid_bytes, &raw)
                     .map_err(|_| ProviderError::BufferTooSmall)?;
                 Ok(())
@@ -842,6 +857,7 @@ impl TlsSigner for BoringSigner {
                 _ => return Err(ProviderError::UnsupportedAlgorithm),
             },
         };
+
         let n = sig.len();
         out.put_slice(&sig)
             .map_err(|_| ProviderError::BufferTooSmall)?;

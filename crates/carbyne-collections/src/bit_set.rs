@@ -40,6 +40,7 @@ impl<'a> BitSet<'a> {
         let word_count = bit_len.div_ceil(64);
         let used = words.get_mut(..word_count)?;
         used.fill(0);
+
         Some(Self {
             words: used,
             bit_len,
@@ -77,6 +78,7 @@ impl<'a> BitSet<'a> {
         for &w in self.words.iter() {
             total = total.wrapping_add(w.count_ones() as usize);
         }
+
         total
     }
 
@@ -98,9 +100,11 @@ impl<'a> BitSet<'a> {
         if bit >= self.bit_len {
             return false;
         }
+
         let Some(&w) = self.words.get(bit >> 6) else {
             return false;
         };
+
         (w & (1u64 << (bit & 63))) != 0
     }
 
@@ -110,9 +114,11 @@ impl<'a> BitSet<'a> {
         if bit >= self.bit_len {
             return Err(CapError);
         }
+
         let Some(w) = self.words.get_mut(bit >> 6) else {
             return Err(CapError);
         };
+
         let mask = 1u64 << (bit & 63);
         let prev = (*w & mask) != 0;
         *w |= mask;
@@ -131,9 +137,11 @@ impl<'a> BitSet<'a> {
         if bit >= self.bit_len {
             return false;
         }
+
         let Some(w) = self.words.get_mut(bit >> 6) else {
             return false;
         };
+
         let mask = 1u64 << (bit & 63);
         let prev = (*w & mask) != 0;
         *w &= !mask;
@@ -162,6 +170,7 @@ impl<'a> BitSet<'a> {
                 return Some((wi << 6).wrapping_add(w.trailing_zeros() as usize));
             }
         }
+
         None
     }
 
@@ -176,11 +185,13 @@ impl<'a> BitSet<'a> {
             } else {
                 u64::MAX
             };
+
             let inv = !w & valid_mask;
             if inv != 0 {
                 return Some((wi << 6).wrapping_add(inv.trailing_zeros() as usize));
             }
         }
+
         None
     }
 
@@ -195,6 +206,7 @@ impl<'a> BitSet<'a> {
         let Some(last_wi) = self.words.len().checked_sub(1) else {
             return 0;
         };
+
         let tail_mask = self.tail_valid_mask();
         let mut claimed = 0usize;
 
@@ -226,11 +238,13 @@ impl<'a> BitSet<'a> {
                         *slot = base_u32 | (i as u32);
                     }
                 }
+
                 *word_ref = u64::MAX;
                 claimed = claimed.wrapping_add(64);
                 if claimed == out.len() {
                     break;
                 }
+
                 continue;
             }
 
@@ -240,6 +254,7 @@ impl<'a> BitSet<'a> {
                 if inv == 0 {
                     break;
                 }
+
                 let tz = inv.trailing_zeros();
                 *slot = base_u32 | tz;
                 set_mask |= 1u64 << tz;
@@ -282,6 +297,7 @@ impl<'a> BitSet<'a> {
                     {
                         *w &= !clear_mask;
                     }
+
                     cur_wi = w0;
                     clear_mask = m;
                 }
@@ -291,6 +307,7 @@ impl<'a> BitSet<'a> {
                     if bit >= bit_len {
                         continue;
                     }
+
                     let wi = bit >> 6;
                     let mask = 1u64 << (bit & 63);
                     if wi == cur_wi {
@@ -301,6 +318,7 @@ impl<'a> BitSet<'a> {
                         {
                             *w &= !clear_mask;
                         }
+
                         cur_wi = wi;
                         clear_mask = mask;
                     }
@@ -313,6 +331,7 @@ impl<'a> BitSet<'a> {
             if bit >= bit_len {
                 continue;
             }
+
             let wi = bit >> 6;
             let mask = 1u64 << (bit & 63);
             if wi == cur_wi {
@@ -323,6 +342,7 @@ impl<'a> BitSet<'a> {
                 {
                     *w &= !clear_mask;
                 }
+
                 cur_wi = wi;
                 clear_mask = mask;
             }
@@ -341,6 +361,7 @@ impl<'a> BitSet<'a> {
         for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
             *dst |= src;
         }
+
         self.mask_tail();
     }
 
@@ -353,6 +374,7 @@ impl<'a> BitSet<'a> {
                 *d &= s;
             }
         }
+
         if let Some(rest) = self.words.get_mut(shared..) {
             rest.fill(0);
         }
@@ -433,6 +455,7 @@ impl Iterator for BitSetOnesIter<'_> {
             self.word_idx = self.word_idx.wrapping_add(1);
             self.current = w;
         }
+
         let tz = self.current.trailing_zeros() as usize;
         self.current &= self.current - 1;
         Some((self.word_idx.wrapping_sub(1) << 6).wrapping_add(tz))
@@ -459,13 +482,16 @@ impl Iterator for BitSetZerosIter<'_> {
             let &w = self.words.get(self.word_idx)?;
             let next_wi = self.word_idx.wrapping_add(1);
             self.word_idx = next_wi;
+
             let valid = if next_wi == self.words.len() {
                 self.tail_mask
             } else {
                 u64::MAX
             };
+
             self.current = !w & valid;
         }
+
         let tz = self.current.trailing_zeros() as usize;
         self.current &= self.current - 1;
         Some((self.word_idx.wrapping_sub(1) << 6).wrapping_add(tz))

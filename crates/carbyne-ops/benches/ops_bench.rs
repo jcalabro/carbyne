@@ -23,6 +23,7 @@ fn write_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
             break;
         }
     }
+
     let slice = &digits[i..];
     let end = (*pos + slice.len()).min(buf.len());
     let take = end - *pos;
@@ -56,6 +57,7 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::new(1024 * 1024, &args) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let Ok(mut hist) = HdrHist::new_in(&mut arena, 10_000_000, 3) else {
         return 2;
@@ -65,6 +67,7 @@ fn main(args: ProcessArgs) -> i32 {
     for i in 0..iters {
         let _ = hist.record(black_box((i.wrapping_mul(2_654_435_761)) & 0x007f_ffff));
     }
+
     let dt0 = monotonic_nanos().unwrap_or(0).saturating_sub(t0);
     if full {
         report(
@@ -77,6 +80,7 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut gcra) = Gcra::new(Duration::from_nanos(100), 100) else {
         return 3;
     };
+
     let mut acc = 0u64;
     let t1 = monotonic_nanos().unwrap_or(0);
     for i in 0..iters {
@@ -87,6 +91,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc += 1;
         }
     }
+
     let dt1 = monotonic_nanos().unwrap_or(0).saturating_sub(t1);
     if full {
         report(
@@ -105,6 +110,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc += 1;
         }
     }
+
     let dt2 = monotonic_nanos().unwrap_or(0).saturating_sub(t2);
     if full {
         report(

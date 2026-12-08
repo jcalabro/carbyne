@@ -12,16 +12,22 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 pub struct HexdumpOptions {
     /// Starting offset printed in the left gutter.
     pub base_offset: u64,
+
     /// Number of input bytes rendered per line (clamped to `>= 1`).
     pub bytes_per_line: usize,
+
     /// Insert an extra space after every `group_size` bytes (`0` disables grouping).
     pub group_size: usize,
+
     /// Append the `|...|` printable ASCII gutter.
     pub show_ascii: bool,
+
     /// Collapse consecutive identical lines to a single `*` (hexdump) or `...` (byte-diff).
     pub collapse_duplicates: bool,
+
     /// Emit uppercase hex digits (`A-F`) instead of lowercase (`a-f`).
     pub uppercase: bool,
+
     /// Append a trailing offset summary line (standard `hexdump -C` trailer).
     pub show_final_offset: bool,
 }
@@ -78,9 +84,11 @@ fn put_hex_offset(offset: u64, lut: &[u8; 16], out: &mut ByteBuf<'_>) -> Result<
             *dst = ch;
         }
     }
+
     if let Some(slice) = buf.get(..width) {
         let _ = out.put_slice(slice)?;
     }
+
     Ok(())
 }
 
@@ -92,6 +100,7 @@ fn put_hex_byte(byte: u8, lut: &[u8; 16], out: &mut ByteBuf<'_>) -> Result<(), C
         lut.get(hi).copied().unwrap_or(b'0'),
         lut.get(lo).copied().unwrap_or(b'0'),
     ];
+
     let _ = out.put_slice(&pair)?;
     Ok(())
 }
@@ -116,12 +125,14 @@ fn write_hex_columns(
                 out.put_u8(b' ')?;
             }
         }
+
         if let Some(&b) = row.get(i) {
             put_hex_byte(b, lut, out)?;
         } else {
             let _ = out.put_slice(&missing_marker)?;
         }
     }
+
     Ok(())
 }
 
@@ -130,6 +141,7 @@ fn write_ascii_gutter(row: &[u8], out: &mut ByteBuf<'_>) -> Result<(), CapError>
     for &b in row {
         out.put_u8(printable_ascii(b))?;
     }
+
     out.put_u8(b'|')?;
     Ok(())
 }
@@ -142,6 +154,7 @@ const HEX_PAIR_LOWER: [[u8; 2]; 256] = {
         t[i] = [HEX_LOWER[i >> 4], HEX_LOWER[i & 0x0F]];
         i += 1;
     }
+
     t
 };
 
@@ -153,6 +166,7 @@ const HEX_PAIR_UPPER: [[u8; 2]; 256] = {
         t[i] = [HEX_UPPER[i >> 4], HEX_UPPER[i & 0x0F]];
         i += 1;
     }
+
     t
 };
 
@@ -172,6 +186,7 @@ fn format_hexdump_row_fast(
     } else {
         &HEX_PAIR_LOWER
     };
+
     let mut pos = 0usize;
 
     // 8- or 16-digit hex offset using 2-byte pair LUT
@@ -182,11 +197,14 @@ fn format_hexdump_row_fast(
         if let Some(dst) = line.get_mut(pos..pos + 2) {
             dst.copy_from_slice(&p);
         }
+
         pos += 2;
     }
+
     if let Some(dst) = line.get_mut(pos..pos + 2) {
         dst.copy_from_slice(b"  ");
     }
+
     pos += 2;
 
     let is_partial = row.len() < bpl;
@@ -195,14 +213,17 @@ fn format_hexdump_row_fast(
             if let Some(slot) = line.get_mut(pos) {
                 *slot = b' ';
             }
+
             pos += 1;
             if opts.group_size > 0 && i % opts.group_size == 0 {
                 if let Some(slot) = line.get_mut(pos) {
                     *slot = b' ';
                 }
+
                 pos += 1;
             }
         }
+
         if let Some(&b) = row.get(i) {
             let p = pairs.get(usize::from(b)).copied().unwrap_or(*b"00");
             if let Some(dst) = line.get_mut(pos..pos + 2) {
@@ -211,6 +232,7 @@ fn format_hexdump_row_fast(
         } else if is_partial && let Some(dst) = line.get_mut(pos..pos + 2) {
             dst.copy_from_slice(b"  ");
         }
+
         pos += 2;
     }
 
@@ -218,27 +240,33 @@ fn format_hexdump_row_fast(
         if let Some(dst) = line.get_mut(pos..pos + 3) {
             dst.copy_from_slice(b"  |");
         }
+
         pos += 3;
         for &b in row {
             if let Some(slot) = line.get_mut(pos) {
                 *slot = printable_ascii(b);
             }
+
             pos += 1;
         }
+
         if let Some(slot) = line.get_mut(pos) {
             *slot = b'|';
         }
+
         pos += 1;
     }
 
     if let Some(slot) = line.get_mut(pos) {
         *slot = b'\n';
     }
+
     pos += 1;
 
     if let Some(slice) = line.get(..pos) {
         let _ = out.put_slice(slice)?;
     }
+
     Ok(())
 }
 
@@ -288,9 +316,11 @@ pub fn format_hexdump(
                 if opts.show_ascii {
                     write_ascii_gutter(row, out)?;
                 }
+
                 out.put_u8(b'\n')?;
             }
         }
+
         offset = end;
     }
 
@@ -332,6 +362,7 @@ pub fn format_byte_diff(
         } else {
             &[]
         };
+
         let row_b = if offset < b.len() {
             b.get(offset..b_end).unwrap_or(&[])
         } else {
@@ -353,6 +384,7 @@ pub fn format_byte_diff(
                 if opts.show_ascii {
                     write_ascii_gutter(row_a, out)?;
                 }
+
                 out.put_u8(b'\n')?;
             }
         } else {
@@ -366,6 +398,7 @@ pub fn format_byte_diff(
             if opts.show_ascii {
                 write_ascii_gutter(row_a, out)?;
             }
+
             out.put_u8(b'\n')?;
 
             // `+` row (right)
@@ -376,6 +409,7 @@ pub fn format_byte_diff(
             if opts.show_ascii {
                 write_ascii_gutter(row_b, out)?;
             }
+
             out.put_u8(b'\n')?;
 
             // Caret annotation row
@@ -384,9 +418,11 @@ pub fn format_byte_diff(
             } else {
                 8
             };
+
             for _ in 0..(off_width + 4) {
                 out.put_u8(b' ')?;
             }
+
             let row_cols = row_a.len().max(row_b.len());
             for i in 0..row_cols {
                 if i > 0 {
@@ -395,12 +431,14 @@ pub fn format_byte_diff(
                         out.put_u8(b' ')?;
                     }
                 }
+
                 if row_a.get(i) == row_b.get(i) {
                     let _ = out.put_slice(b"  ")?;
                 } else {
                     let _ = out.put_slice(b"^^")?;
                 }
             }
+
             out.put_u8(b'\n')?;
         }
 

@@ -85,12 +85,14 @@ impl Hasher for FastHasher {
                         .copied()
                         .map_or(0, u32::from_le_bytes),
                 );
+
                 let hi = u64::from(
                     bytes
                         .last_chunk::<4>()
                         .copied()
                         .map_or(0, u32::from_le_bytes),
                 );
+
                 ((lo << 32) | hi, 0)
             } else {
                 match bytes {
@@ -300,6 +302,7 @@ mod group {
             if self.0 == 0 {
                 return None;
             }
+
             let tz = self.0.trailing_zeros() as usize;
             self.0 &= self.0 - 1;
             Some(tz)
@@ -416,6 +419,7 @@ mod group {
             if self.0 == 0 {
                 return None;
             }
+
             let lane = self.0.trailing_zeros() as usize >> 2;
             self.0 &= self.0 - 1;
             Some(lane)
@@ -544,6 +548,7 @@ mod group {
             if self.0 == 0 {
                 return None;
             }
+
             let tz = self.0.trailing_zeros() as usize;
             self.0 &= self.0 - 1;
             Some(tz)
@@ -568,6 +573,7 @@ mod group {
                     mask |= 1u16 << i;
                 }
             }
+
             BitMask(mask)
         }
 
@@ -584,6 +590,7 @@ mod group {
                     mask |= 1u16 << i;
                 }
             }
+
             BitMask(mask)
         }
     }
@@ -620,6 +627,7 @@ impl<K, V, S> Drop for FixedTable<'_, K, V, S> {
         {
             self.drop_entries_in_place();
         }
+
         #[cfg(not(miri))]
         if mem::needs_drop::<(K, V)>() {
             self.drop_entries_in_place();
@@ -662,6 +670,7 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
         if ctrl_len > MAX_ALLOC_BYTES {
             return Err(AllocError::LayoutOverflow);
         }
+
         let slots_bytes = checked_bytes::<(K, V)>(buckets)?;
 
         arena.ensure_two_chunks_fit(
@@ -749,6 +758,7 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
             {
                 self.drop_entries_in_place();
             }
+
             #[cfg(not(miri))]
             if mem::needs_drop::<(K, V)>() {
                 self.drop_entries_in_place();
@@ -763,6 +773,7 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
         if had_tombstones {
             carbyne_sys::mem::fill(self.ctrl, i32::from(CTRL_EMPTY));
         }
+
         self.growth_left = max_load;
     }
 
@@ -771,6 +782,7 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
         if self.len == 0 {
             return;
         }
+
         let buckets = self.slots.len();
         for i in 0..buckets {
             if self.ctrl.get(i).copied().is_some_and(is_occupied) {
@@ -786,6 +798,7 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
                             slot.assume_init_drop();
                         }
                     }
+
                     uninit_buf::poison_slot(slot);
                 }
 
@@ -835,6 +848,7 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
         if let Some(c) = self.ctrl.get_mut(index) {
             *c = byte;
         }
+
         if let Some(c) = self.ctrl.get_mut(mirror) {
             *c = byte;
         }
@@ -930,10 +944,12 @@ where
             if self.ctrl.get(insert_idx).copied() == Some(CTRL_EMPTY) {
                 self.growth_left = self.growth_left.wrapping_sub(1);
             }
+
             self.set_ctrl(insert_idx, tag);
             if let Some(slot) = self.slots.get_mut(insert_idx) {
                 let _ = slot.write((key, value));
             }
+
             self.len = self.len.wrapping_add(1);
             return Ok(None);
         }
@@ -1008,6 +1024,7 @@ where
         if let Some(slot) = self.slots.get_mut(insert_idx) {
             let _ = slot.write((key, value));
         }
+
         self.len = self.len.wrapping_add(1);
 
         Ok(None)
@@ -1046,6 +1063,7 @@ where
         } else {
             false
         };
+
         if was_never_full {
             self.set_ctrl(idx, CTRL_EMPTY);
             self.growth_left = self.growth_left.wrapping_add(1);
@@ -1080,6 +1098,7 @@ where
         if buckets == 0 {
             return;
         }
+
         let mask = self.bucket_mask();
 
         // Pass 1: TOMBSTONE -> EMPTY, OCCUPIED -> TOMBSTONE (pending relocation),
@@ -1092,6 +1111,7 @@ where
                 CTRL_EMPTY
             };
         }
+
         if let (Some(src_head), Some(dst_mirror)) = (
             main_ctrl.get(..GROUP_WIDTH),
             mirror_ctrl.get_mut(..GROUP_WIDTH),
@@ -1127,6 +1147,7 @@ where
                     if let Some(vacated) = self.slots.get_mut(idx) {
                         uninit_buf::poison_slot(vacated);
                     }
+
                     break;
                 }
 
@@ -1190,6 +1211,7 @@ where
             if let Some(bit) = grp.match_empty_or_deleted().lowest_set_bit() {
                 return pos.wrapping_add(bit) & mask;
             }
+
             stride = stride.wrapping_add(GROUP_WIDTH);
             pos = pos.wrapping_add(stride) & mask;
         }
@@ -1229,6 +1251,7 @@ impl<'a, K, V> Iterator for FixedTableIter<'a, K, V> {
                 return Some((k, v));
             }
         }
+
         None
     }
 
@@ -1267,6 +1290,7 @@ impl<'a, K, V> Iterator for FixedTableIterMut<'a, K, V> {
             let (slot, rest_s) = slots.split_first_mut()?;
             self.ctrl = rest_c;
             self.slots = rest_s;
+
             if is_occupied(c) {
                 // SAFETY: Occupied control byte guarantees `slot` is initialized; `split_first_mut`
                 // proves disjointness for lifetime `'a`.
@@ -1275,6 +1299,7 @@ impl<'a, K, V> Iterator for FixedTableIterMut<'a, K, V> {
                 return Some((&*k, v));
             }
         }
+
         None
     }
 
@@ -1323,12 +1348,14 @@ const fn buckets_for_capacity(capacity: usize) -> Result<usize, AllocError> {
     let Some(scaled) = capacity.checked_mul(8) else {
         return Err(AllocError::LayoutOverflow);
     };
+
     let min_buckets = scaled.div_ceil(7);
     let clamped = if min_buckets < GROUP_WIDTH {
         GROUP_WIDTH
     } else {
         min_buckets
     };
+
     match clamped.checked_next_power_of_two() {
         Some(b) => Ok(b),
         None => Err(AllocError::LayoutOverflow),

@@ -15,10 +15,13 @@ use carbyne_sys::invariant;
 pub enum HistError {
     /// Caller `Arena` lacked space for bucket counters.
     Alloc,
+
     /// `sig_figs` was outside `1..=3` or `max_value < 2`.
     InvalidConfig,
+
     /// Recorded value exceeded `max_value`.
     OutOfRange,
+
     /// Attempted to merge histograms with incompatible `(sig_figs, max_value)` geometry.
     IncompatibleGeometry,
 }
@@ -40,6 +43,7 @@ impl fmt::Display for HistError {
             Self::OutOfRange => "sample exceeded HdrHist max_value",
             Self::IncompatibleGeometry => "cannot merge HdrHist with different geometry",
         };
+
         f.write_str(msg)
     }
 }
@@ -50,6 +54,7 @@ const fn compute_geometry(max_value: u64, sig_figs: u8) -> Option<(u8, u32, usiz
     if sig_figs < 1 || sig_figs > 3 || max_value < 2 {
         return None;
     }
+
     // `sub_bucket_count = 2 * sub_bucket_half_count`:
     // sig_figs=1 -> half_bits=4 (32 sub-buckets, 16 per octave -> <= 6.25% error)
     // sig_figs=2 -> half_bits=7 (256 sub-buckets, 128 per octave -> <= 0.78% error)
@@ -59,6 +64,7 @@ const fn compute_geometry(max_value: u64, sig_figs: u8) -> Option<(u8, u32, usiz
         2 => 7,
         _ => 10,
     };
+
     let sub_bits = (half_bits as u32) + 1;
     let highest_bit = max_value.ilog2();
     let bucket_count = if highest_bit < sub_bits {
@@ -66,6 +72,7 @@ const fn compute_geometry(max_value: u64, sig_figs: u8) -> Option<(u8, u32, usiz
     } else {
         (highest_bit - sub_bits) + 2
     };
+
     let half_count = 1usize << half_bits;
     let total = (bucket_count as usize + 1) * half_count;
     Some((half_bits, bucket_count, total))
@@ -115,6 +122,7 @@ impl<'a> HdrHist<'a> {
         let counts = arena.alloc_zeroed::<u64>(total)?;
         let sub_bucket_mask = (1u64 << (u32::from(half_bits) + 1)) - 1;
         invariant!(counts.len() == total && sub_bucket_mask >= 31);
+
         Ok(Self {
             counts,
             max_value,
@@ -224,12 +232,14 @@ impl<'a> HdrHist<'a> {
             let s = (shifted & (half - 1)) + half;
             (b, s)
         };
+
         if bucket_idx == 0 {
             sub_idx as u64
         } else {
             let lo = (sub_idx as u64) << bucket_idx;
             let step = 1u64 << bucket_idx;
             let hi = lo.saturating_add(step - 1);
+
             if hi > self.max_value {
                 self.max_value
             } else {
@@ -257,9 +267,11 @@ impl<'a> HdrHist<'a> {
         if value > self.max_value {
             return Err(HistError::OutOfRange);
         }
+
         if count == 0 {
             return Ok(());
         }
+
         let idx = self.index_for(value);
         let slot = self.counts.get_mut(idx).ok_or(HistError::OutOfRange)?;
         *slot = slot.saturating_add(count);
@@ -270,9 +282,11 @@ impl<'a> HdrHist<'a> {
         if value < self.min_value {
             self.min_value = value;
         }
+
         if value > self.max_recorded {
             self.max_recorded = value;
         }
+
         Ok(())
     }
 
@@ -285,20 +299,25 @@ impl<'a> HdrHist<'a> {
         {
             return Err(HistError::IncompatibleGeometry);
         }
+
         if other.total_count == 0 {
             return Ok(());
         }
+
         for (dst, &src) in self.counts.iter_mut().zip(other.counts.iter()) {
             *dst = dst.saturating_add(src);
         }
+
         self.total_count = self.total_count.saturating_add(other.total_count);
         self.sum = self.sum.saturating_add(other.sum);
         if other.min_value < self.min_value {
             self.min_value = other.min_value;
         }
+
         if other.max_recorded > self.max_recorded {
             self.max_recorded = other.max_recorded;
         }
+
         Ok(())
     }
 
@@ -309,6 +328,7 @@ impl<'a> HdrHist<'a> {
         if self.total_count == 0 || den == 0 {
             return 0;
         }
+
         let clamped_num = num.min(den);
         let target = ((u128::from(self.total_count) * u128::from(clamped_num))
             .div_ceil(u128::from(den)))
@@ -319,11 +339,13 @@ impl<'a> HdrHist<'a> {
             if c == 0 {
                 continue;
             }
+
             acc = acc.saturating_add(c);
             if acc >= target {
                 return self.value_upper_bound_for(idx).min(self.max_recorded);
             }
         }
+
         self.max_recorded
     }
 
@@ -384,17 +406,21 @@ impl<'a> HdrHist<'a> {
         if self.total_count == 0 {
             return 0;
         }
+
         if upper_bound >= self.max_recorded {
             return self.total_count;
         }
+
         let max_idx = self.index_for(upper_bound.min(self.max_value));
         let end = max_idx.saturating_add(1).min(self.counts.len());
         if let Some(slice) = self.counts.get(*cursor_idx..end) {
             for &c in slice {
                 *cursor_acc = cursor_acc.saturating_add(c);
             }
+
             *cursor_idx = end;
         }
+
         *cursor_acc
     }
 
@@ -424,6 +450,7 @@ impl Iterator for RecordedIter<'_, '_> {
                 return Some((self.hist.value_upper_bound_for(cur), c));
             }
         }
+
         None
     }
 }

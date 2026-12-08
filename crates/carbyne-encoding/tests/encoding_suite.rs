@@ -121,18 +121,22 @@ fn test_hex_and_percent() -> Result<(), i32> {
     let mut tight_raw = [const { MaybeUninit::<u8>::uninit() }; 5];
     let mut tight = ByteBuf::from_uninit_slice(&mut tight_raw);
     tight.put_u8(b'X').map_err(|_| 111)?;
+
     check(
         hex::encode_lower(b"\x01\x02\x03", &mut tight) == Err(CapError) && tight.as_bytes() == b"X",
         112,
     )?;
+
     check(
         hex::decode(b"abc", &mut dec) == Err(HexDecodeError::OddLength),
         113,
     )?;
+
     check(
         hex::decode(b"0g", &mut dec) == Err(HexDecodeError::InvalidChar { offset: 1 }),
         114,
     )?;
+
     check(
         hex::decode(b"z0", &mut dec) == Err(HexDecodeError::InvalidChar { offset: 0 }),
         115,
@@ -145,6 +149,7 @@ fn test_hex_and_percent() -> Result<(), i32> {
         bad_set.is_unencoded(b'+') && bad_set.is_unencoded(b'/'),
         121,
     )?;
+
     check(!percent::QUERY_VALUE.is_unencoded(b'&'), 122)?;
     check(!percent::QUERY_VALUE.is_unencoded(b'='), 123)?;
     check(!percent::QUERY_VALUE.is_unencoded(b'+'), 124)?;
@@ -153,10 +158,12 @@ fn test_hex_and_percent() -> Result<(), i32> {
     dec.clear();
     let _ = percent::encode(b"hello world/a?b=1&c=100%", percent::COMPONENT, &mut enc)
         .map_err(|_| 125)?;
+
     check(
         enc.as_bytes() == b"hello%20world%2Fa%3Fb%3D1%26c%3D100%25",
         126,
     )?;
+
     let _ = percent::decode(enc.as_bytes(), &mut dec).map_err(|_| 127)?;
     check(dec.as_bytes() == b"hello world/a?b=1&c=100%", 128)?;
 
@@ -178,6 +185,7 @@ fn test_hex_and_percent() -> Result<(), i32> {
         percent::decode(b"bad%2", &mut dec) == Err(PercentDecodeError::InvalidEscape { offset: 3 }),
         137,
     )?;
+
     check(
         percent::decode(b"bad%2G", &mut dec)
             == Err(PercentDecodeError::InvalidEscape { offset: 3 }),
@@ -203,12 +211,14 @@ fn test_base64_exhaustive() -> Result<(), i32> {
         (b"fooba", b"Zm9vYmE="),
         (b"foobar", b"Zm9vYmFy"),
     ];
+
     let configs: [Base64Config; 4] = [
         base64::STANDARD,
         base64::STANDARD_NO_PAD,
         base64::URL_SAFE,
         base64::URL_SAFE_NO_PAD,
     ];
+
     for &(plain, expected_std) in vectors {
         for (ci, cfg) in configs.iter().enumerate() {
             enc.clear();
@@ -219,6 +229,7 @@ fn test_base64_exhaustive() -> Result<(), i32> {
             if ci == 0 {
                 check(enc.as_bytes() == expected_std, 153)?;
             }
+
             let dlen = cfg.decode(enc.as_bytes(), &mut dec).map_err(|_| 154)?;
             check(dlen == plain.len() && dec.as_bytes() == plain, 155)?;
         }
@@ -243,6 +254,7 @@ fn test_base64_exhaustive() -> Result<(), i32> {
             let input: &[u8] = if padded { &buf_pad } else { &buf_pad[..2] };
             dec.clear();
             let res = cfg.decode(input, &mut dec);
+
             if v1.trailing_zeros() >= 4 {
                 check(
                     res == Ok(1) && dec.as_bytes() == [(19u8 << 2) | (v1 >> 4)],
@@ -252,6 +264,7 @@ fn test_base64_exhaustive() -> Result<(), i32> {
                 check(res == Err(Base64Error::NonCanonicalTrailingBits), 161)?;
             }
         }
+
         // 3-char tail: low 2 bits of c2 must be 0
         for v2 in 0u8..64 {
             let c0 = alph[5];
@@ -261,6 +274,7 @@ fn test_base64_exhaustive() -> Result<(), i32> {
             let input: &[u8] = if padded { &buf_pad } else { &buf_pad[..3] };
             dec.clear();
             let res = cfg.decode(input, &mut dec);
+
             if v2.trailing_zeros() >= 2 {
                 let b0 = (5u8 << 2) | (42u8 >> 4);
                 let b1 = (42u8 << 4) | (v2 >> 2);
@@ -277,14 +291,17 @@ fn test_base64_exhaustive() -> Result<(), i32> {
         base64::URL_SAFE_NO_PAD.decode(b"Zg==", &mut dec) == Err(Base64Error::InvalidPadding),
         164,
     )?;
+
     check(
         base64::STANDARD.decode(b"Zg", &mut dec) == Err(Base64Error::InvalidLength),
         165,
     )?;
+
     check(
         base64::STANDARD_NO_PAD.decode(b"A", &mut dec) == Err(Base64Error::InvalidLength),
         166,
     )?;
+
     check(
         base64::STANDARD.decode(b"Zm9!", &mut dec) == Err(Base64Error::InvalidChar { offset: 3 }),
         167,
@@ -315,11 +332,13 @@ fn test_varints_exhaustive() -> Result<(), i32> {
         1u64 << 63,
         u64::MAX,
     ];
+
     for &v in u_vals {
         enc.clear();
         let n_u = encode_uleb128(v, &mut enc).map_err(|_| 170)?;
         let (got, used) = decode_uleb128(enc.as_bytes()).map_err(|_| 171)?;
         check(got == v && used == n_u, 172)?;
+
         if let Ok(v32) = u32::try_from(v) {
             let (got32, used32) = decode_uleb128_u32(enc.as_bytes()).map_err(|_| 173)?;
             check(got32 == v32 && used32 == n_u, 174)?;
@@ -341,10 +360,12 @@ fn test_varints_exhaustive() -> Result<(), i32> {
         let mut buf = [0x80u8; 10];
         buf[0] = 0x81;
         buf[len - 1] = 0x00;
+
         check(
             decode_uleb128(&buf[..len]) == Err(VarintError::NonCanonical),
             180,
         )?;
+
         if len <= 5 {
             check(
                 decode_uleb128_u32(&buf[..len]) == Err(VarintError::NonCanonical),
@@ -352,25 +373,30 @@ fn test_varints_exhaustive() -> Result<(), i32> {
             )?;
         }
     }
+
     check(
         decode_uleb128(&[0x80; 10]) == Err(VarintError::Overflow),
         182,
     )?;
+
     check(
         decode_uleb128(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02])
             == Err(VarintError::Overflow),
         183,
     )?;
+
     check(decode_uleb128(&[0x80]) == Err(VarintError::Truncated), 184)?;
     check(decode_uleb128(&[]) == Err(VarintError::Truncated), 185)?;
     check(
         decode_uleb128_u32(&[0x80; 5]) == Err(VarintError::Overflow),
         186,
     )?;
+
     check(
         decode_uleb128_u32(&[0x80, 0x80, 0x80, 0x80, 0x10]) == Err(VarintError::Overflow),
         187,
     )?;
+
     check(
         decode_uleb128_u32(&[0x80]) == Err(VarintError::Truncated),
         188,
@@ -402,12 +428,14 @@ fn test_varints_exhaustive() -> Result<(), i32> {
         i64::MIN,
         i64::MAX,
     ];
+
     for &v in i_vals {
         check(zigzag_decode_i64(zigzag_encode_i64(v)) == v, 190)?;
         enc.clear();
         let n_s = encode_sleb128(v, &mut enc).map_err(|_| 191)?;
         let (got, used) = decode_sleb128(enc.as_bytes()).map_err(|_| 192)?;
         check(got == v && used == n_s, 193)?;
+
         if let Ok(v32) = i32::try_from(v) {
             check(zigzag_decode_i32(zigzag_encode_i32(v32)) == v32, 194)?;
             let (got32, used32) = decode_sleb128_i32(enc.as_bytes()).map_err(|_| 195)?;
@@ -425,10 +453,12 @@ fn test_varints_exhaustive() -> Result<(), i32> {
         let mut pos_nc = [0x80u8; 10];
         pos_nc[len - 2] = 0x81; // bit6 = 0
         pos_nc[len - 1] = 0x00;
+
         check(
             decode_sleb128(&pos_nc[..len]) == Err(VarintError::NonCanonical),
             200,
         )?;
+
         if len <= 5 {
             check(
                 decode_sleb128_i32(&pos_nc[..len]) == Err(VarintError::NonCanonical),
@@ -439,10 +469,12 @@ fn test_varints_exhaustive() -> Result<(), i32> {
         let mut neg_nc = [0xFFu8; 10];
         neg_nc[len - 2] = 0xFE; // bit6 = 1
         neg_nc[len - 1] = 0x7F;
+
         check(
             decode_sleb128(&neg_nc[..len]) == Err(VarintError::NonCanonical),
             202,
         )?;
+
         if len <= 5 {
             check(
                 decode_sleb128_i32(&neg_nc[..len]) == Err(VarintError::NonCanonical),
@@ -450,23 +482,28 @@ fn test_varints_exhaustive() -> Result<(), i32> {
             )?;
         }
     }
+
     check(
         decode_sleb128(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01])
             == Err(VarintError::Overflow),
         204,
     )?;
+
     check(
         decode_sleb128(&[0x80; 10]) == Err(VarintError::Overflow),
         205,
     )?;
+
     check(
         decode_sleb128_i32(&[0x80, 0x80, 0x80, 0x80, 0x08]) == Err(VarintError::Overflow),
         206,
     )?;
+
     check(
         decode_sleb128_i32(&[0xFF, 0xFF, 0xFF, 0xFF, 0x77]) == Err(VarintError::Overflow),
         207,
     )?;
+
     check(
         decode_sleb128_i32(&[0x80; 5]) == Err(VarintError::Overflow),
         208,
@@ -485,11 +522,13 @@ fn test_varints_exhaustive() -> Result<(), i32> {
                 let encoded = ((val << total) | (1u64 << extra)).to_le_bytes();
                 buf[..total].copy_from_slice(&encoded[..total]);
             }
+
             check(
                 decode_prefix_varint(&buf[..total]) == Err(VarintError::NonCanonical),
                 210,
             )?;
         }
+
         // Minimum valid value for this length MUST decode cleanly
         let min_valid = 1u64 << (7 * extra);
         enc.clear();
@@ -498,10 +537,12 @@ fn test_varints_exhaustive() -> Result<(), i32> {
         let (got, used) = decode_prefix_varint(enc.as_bytes()).map_err(|_| 213)?;
         check(got == min_valid && used == total, 214)?;
     }
+
     check(
         decode_prefix_varint(&[]) == Err(VarintError::Truncated),
         215,
     )?;
+
     check(
         decode_prefix_varint(&[0x00, 1, 2, 3]) == Err(VarintError::Truncated),
         216,
@@ -521,6 +562,7 @@ fn test_json_layers_and_features(
     let mut tags = InlineVec::new();
     let _ = tags.try_push(InlineStr::try_from_str("rust").map_err(|_| 302)?);
     let _ = tags.try_push(InlineStr::try_from_str("no_std").map_err(|_| 303)?);
+
     let user = UserRecord {
         id: 42,
         name: InlineStr::try_from_str("Alice \"A\"\n🦀").map_err(|_| 304)?,
@@ -557,10 +599,12 @@ fn test_json_layers_and_features(
         dom.get("name").and_then(JsonValue::as_str) == Some("Alice \"A\"\n🦀"),
         312,
     )?;
+
     check(
         dom.get("active").and_then(JsonValue::as_bool) == Some(true),
         313,
     )?;
+
     check(dom.get("note").is_some_and(JsonValue::is_null), 314)?;
     check(
         dom.get("tags")
@@ -577,6 +621,7 @@ fn test_json_layers_and_features(
         dom.write_to(&mut w).map_err(|_| 316)?;
         w.finish().map_err(|_| 317)?;
     }
+
     check(out2.as_bytes() == out.as_bytes(), 318)?;
 
     // 2. Borrowed struct with `JsonRawStr`, `JsonNumber`, and field renames
@@ -589,6 +634,7 @@ fn test_json_layers_and_features(
             && ren.opt == Some(7),
         321,
     )?;
+
     out2.clear();
     to_byte_buf(&ren, &mut out2).map_err(|_| 322)?;
     check(out2.as_bytes() == ren_in, 323)?;
@@ -600,18 +646,21 @@ fn test_json_layers_and_features(
             .is_err_and(|e| e.kind == JsonErrorKind::DuplicateKey),
         324,
     )?;
+
     let dup_esc = br#"{"user-id":1,"user\u002did":2,"type":"x","amount":1}"#;
     check(
         from_bytes::<RenamedRecord<'_>>(dup_esc)
             .is_err_and(|e| e.kind == JsonErrorKind::DuplicateKey),
         325,
     )?;
+
     let dup_opt = br#"{"user-id":1,"type":"x","amount":1,"opt_val":null,"opt_val":3}"#;
     check(
         from_bytes::<RenamedRecord<'_>>(dup_opt)
             .is_err_and(|e| e.kind == JsonErrorKind::DuplicateKey),
         326,
     )?;
+
     let missing_req = br#"{"user-id":1,"amount":1}"#;
     check(
         from_bytes::<RenamedRecord<'_>>(missing_req)
@@ -626,6 +675,7 @@ fn test_json_layers_and_features(
             .is_err_and(|e| e.kind == JsonErrorKind::DuplicateKey),
         330,
     )?;
+
     let lw = parse_value_in_with_policy(
         &mut arena,
         &mut scratch,
@@ -640,6 +690,7 @@ fn test_json_layers_and_features(
             && lw.get("b").and_then(JsonValue::as_u64) == Some(88),
         332,
     )?;
+
     let ka = parse_value_in_with_policy(
         &mut arena,
         &mut scratch,
@@ -660,10 +711,12 @@ fn test_json_layers_and_features(
         JsonNumber::parse("0").map(JsonNumber::as_i64) == Ok(Some(0)),
         340,
     )?;
+
     check(
         JsonNumber::parse("1e400").is_ok_and(|n| n.as_f64().is_none()),
         341,
     )?;
+
     for (idx, &bad_num) in [
         "", " 1", "1 ", "01", "-01", "+1", "-", "1.", "1e", "1e+", "1a", "NaN", "Infinity",
     ]
@@ -685,10 +738,12 @@ fn test_json_layers_and_features(
     let mut long_target = ByteBuf::from_uninit_slice(&mut long_target_raw);
     long_json.put_u8(b'"').map_err(|_| 360)?;
     let deep_n = if cfg!(miri) { 65 } else { 80 };
+
     for _ in 0..deep_n {
         let _ = long_json.put_slice(b"abc\\u0041").map_err(|_| 361)?;
         let _ = long_target.put_slice(b"abcA").map_err(|_| 362)?;
     }
+
     let _ = long_json.put_slice(b"\\uD83E\\uDD80\"").map_err(|_| 363)?;
     let _ = long_target.put_slice("🦀".as_bytes()).map_err(|_| 364)?;
     let target_str = core::str::from_utf8(long_target.as_bytes()).map_err(|_| 365)?;
@@ -709,6 +764,7 @@ fn test_json_layers_and_features(
         ei.kind == JsonErrorKind::InvalidNumber && ei.span.offset == 3 && ei.span.len == 3,
         376,
     )?;
+
     let mut ru = JsonReader::new(b"   1.5");
     let eu = ru.read_u64().err().ok_or(377)?;
     check(
@@ -718,6 +774,7 @@ fn test_json_layers_and_features(
             && ru.position() == ri.position(),
         378,
     )?;
+
     let mut ru_neg = JsonReader::new(b"  -42");
     let eu_neg = ru_neg.read_u64().err().ok_or(379)?;
     check(
@@ -726,6 +783,7 @@ fn test_json_layers_and_features(
             && eu_neg.span.len == 3,
         380,
     )?;
+
     let mut rf = JsonReader::new(b"  1e400");
     let ef = rf.read_f64().err().ok_or(381)?;
     check(
@@ -737,15 +795,18 @@ fn test_json_layers_and_features(
     let mut big_raw = [const { MaybeUninit::<u8>::uninit() }; 2048];
     let mut big_json = ByteBuf::from_uninit_slice(&mut big_raw);
     let arr_n: u64 = if cfg!(miri) { 16 } else { 80 };
+
     {
         let mut w = JsonWriter::new(&mut big_json);
         w.begin_array().map_err(|_| 385)?;
         for i in 0..arr_n {
             w.write_u64(i).map_err(|_| 386)?;
         }
+
         w.end_array().map_err(|_| 387)?;
         w.finish().map_err(|_| 388)?;
     }
+
     let big_dom = parse_value_in(
         &mut arena,
         &mut scratch,
@@ -756,6 +817,7 @@ fn test_json_layers_and_features(
     let arr = big_dom.as_array().ok_or(390)?;
     #[allow(clippy::cast_possible_truncation)]
     let expected_len = arr_n as usize;
+
     check(
         arr.len() == expected_len && arr[expected_len - 1].as_u64() == Some(arr_n - 1),
         391,
@@ -795,6 +857,7 @@ fn test_json_corpus_and_state_machines(
         b"{}",
         b" \t\r\n { \t \"k\" : [ 1 , true , false , null , {} , [] ] } \r\n ",
     ];
+
     for (i, &doc) in valid_corpus.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let base = 410 + (i as i32) * 2;
@@ -858,6 +921,7 @@ fn test_json_corpus_and_state_machines(
         (b"true false", JsonErrorKind::TrailingCharacters, 548),
         (b"{}[]", JsonErrorKind::TrailingCharacters, 549),
     ];
+
     for &(bad, want, code) in hostile {
         let mut rd = JsonReader::new(bad);
         let res = rd.skip_value().and_then(|()| rd.finish());
@@ -877,27 +941,32 @@ fn test_json_corpus_and_state_machines(
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             650,
         )?;
+
         check(
             w.key("a")
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             651,
         )?;
+
         check(
             w.end_object()
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             652,
         )?;
+
         check(
             w.end_array()
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             653,
         )?;
+
         w.write_null().map_err(|_| 654)?;
         check(
             w.write_bool(true)
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             655,
         )?;
+
         w.finish().map_err(|_| 656)?;
     }
 
@@ -910,63 +979,76 @@ fn test_json_corpus_and_state_machines(
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             661,
         )?;
+
         check(
             w.begin_array()
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             662,
         )?;
+
         check(
             w.end_array()
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             663,
         )?;
+
         w.key("k").map_err(|_| 664)?;
         check(
             w.key("k2")
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             665,
         )?;
+
         check(
             w.end_object()
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             666,
         )?;
+
         check(
             w.finish()
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             667,
         )?;
+
         w.begin_array().map_err(|_| 668)?;
         check(
             w.key("bad")
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             669,
         )?;
+
         check(
             w.end_object()
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             670,
         )?;
+
         check(
             w.write_f64(f64::NAN)
                 .is_err_and(|e| e.kind == JsonErrorKind::NonFiniteFloat),
             671,
         )?;
+
         check(
             w.write_f64(f64::INFINITY)
                 .is_err_and(|e| e.kind == JsonErrorKind::NonFiniteFloat),
             672,
         )?;
+
         w.write_i64(-5).map_err(|_| 673)?;
         w.end_array().map_err(|_| 674)?;
         w.end_object().map_err(|_| 675)?;
+
         check(
             w.begin_object()
                 .is_err_and(|e| e.kind == JsonErrorKind::InvalidWriterState),
             676,
         )?;
+
         w.finish().map_err(|_| 677)?;
     }
+
     check(wbuf.as_bytes() == br#"{"k":[-5]}"#, 678)?;
 
     // 4. `JsonReader` mismatched containers + unclosed `finish()` (no panics!)
@@ -976,17 +1058,20 @@ fn test_json_corpus_and_state_machines(
             .is_err_and(|e| e.kind == JsonErrorKind::TypeMismatch),
         680,
     )?;
+
     check(
         rm.next_array_item()
             .is_err_and(|e| e.kind == JsonErrorKind::TypeMismatch),
         681,
     )?;
+
     rm.begin_array().map_err(|_| 682)?;
     check(
         rm.next_object_key()
             .is_err_and(|e| e.kind == JsonErrorKind::TypeMismatch),
         683,
     )?;
+
     check(
         rm.finish()
             .is_err_and(|e| e.kind == JsonErrorKind::UnexpectedEof),
@@ -1000,6 +1085,7 @@ fn test_json_corpus_and_state_machines(
             .is_err_and(|e| e.kind == JsonErrorKind::TypeMismatch),
         686,
     )?;
+
     check(
         ro.finish()
             .is_err_and(|e| e.kind == JsonErrorKind::UnexpectedEof),
@@ -1012,16 +1098,19 @@ fn test_json_corpus_and_state_machines(
             .is_err_and(|e| e.kind == JsonErrorKind::MaxDepthExceeded),
         690,
     )?;
+
     check(
         JsonWriter::with_max_depth(&mut wbuf, MAX_ALLOWED_DEPTH + 1)
             .is_err_and(|e| e.kind == JsonErrorKind::MaxDepthExceeded),
         691,
     )?;
+
     check(
         parse_value_in(&mut arena, &mut scratch, b"1", MAX_ALLOWED_DEPTH + 1)
             .is_err_and(|e| e.kind == JsonErrorKind::MaxDepthExceeded),
         692,
     )?;
+
     check(
         from_bytes_with_max_depth::<u64>(b"1", MAX_ALLOWED_DEPTH + 1)
             .is_err_and(|e| e.kind == JsonErrorKind::MaxDepthExceeded),
@@ -1057,10 +1146,12 @@ fn test_json_depth_boundaries(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) ->
             for _ in 0..limit {
                 w.begin_array().map_err(|_| 703)?;
             }
+
             w.write_u64(1).map_err(|_| 704)?;
             for _ in 0..limit {
                 w.end_array().map_err(|_| 705)?;
             }
+
             w.finish().map_err(|_| 706)?;
         }
 
@@ -1082,6 +1173,7 @@ fn test_json_depth_boundaries(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) ->
             for _ in 0..limit {
                 w.begin_array().map_err(|_| 711)?;
             }
+
             check(
                 w.begin_array()
                     .is_err_and(|e| e.kind == JsonErrorKind::MaxDepthExceeded),
@@ -1094,6 +1186,7 @@ fn test_json_depth_boundaries(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) ->
         for _ in 0..=limit {
             wbuf.put_u8(b'[').map_err(|_| 713)?;
         }
+
         wbuf.put_u8(b'1').map_err(|_| 714)?;
         for _ in 0..=limit {
             wbuf.put_u8(b']').map_err(|_| 715)?;
@@ -1105,6 +1198,7 @@ fn test_json_depth_boundaries(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) ->
                 .is_err_and(|e| e.kind == JsonErrorKind::MaxDepthExceeded),
             717,
         )?;
+
         if limit <= dom_max_tested {
             let mut ac = arena.checkpoint();
             check(
@@ -1130,6 +1224,7 @@ fn gen_random_json(
     } else {
         rng.next_range(7)
     };
+
     match choice {
         0 => w.write_null().map_err(|_| 800),
         1 => w.write_bool((rng.next_u8() & 1) != 0).map_err(|_| 801),
@@ -1153,16 +1248,19 @@ fn gen_random_json(
             for _ in 0..n {
                 gen_random_json(rng, w, depth + 1, max_depth, max_branch)?;
             }
+
             w.end_array().map_err(|_| 806)
         }
         _ => {
             w.begin_object().map_err(|_| 807)?;
             let keys = ["k0", "k1", "k2", "k3", "k4", "k\"5", "k\n6"];
             let n = rng.next_range(max_branch);
+
             for k in keys.iter().take(n) {
                 w.key(k).map_err(|_| 808)?;
                 gen_random_json(rng, w, depth + 1, max_depth, max_branch)?;
             }
+
             w.end_object().map_err(|_| 809)
         }
     }
@@ -1187,12 +1285,14 @@ fn test_differential_and_properties(
     let mut raw2 = [const { MaybeUninit::<u8>::uninit() }; 512];
     let mut enc = ByteBuf::from_uninit_slice(&mut raw1);
     let mut dec = ByteBuf::from_uninit_slice(&mut raw2);
+
     let b64_cfgs = [
         base64::STANDARD,
         base64::STANDARD_NO_PAD,
         base64::URL_SAFE,
         base64::URL_SAFE_NO_PAD,
     ];
+
     let pct_sets = [
         percent::COMPONENT,
         percent::PATH_SEGMENT,
@@ -1206,6 +1306,7 @@ fn test_differential_and_properties(
         for b in &mut src_buf[..len] {
             *b = rng.next_u8();
         }
+
         let src = &src_buf[..len];
 
         // Hex lower & upper
@@ -1241,6 +1342,7 @@ fn test_differential_and_properties(
             let _ = percent::decode(enc.as_bytes(), &mut dec).map_err(|_| 833)?;
             check(dec.as_bytes() == src, 834)?;
         }
+
         enc.clear();
         dec.clear();
         let _ = percent::encode_form(src, &mut enc).map_err(|_| 835)?;
@@ -1278,6 +1380,7 @@ fn test_differential_and_properties(
             gen_random_json(&mut rng, &mut w, 0, gen_depth, gen_branch)?;
             w.finish().map_err(|_| 850)?;
         }
+
         let bytes = jb1.as_bytes();
 
         // `skip_value` + DOM round-trip idempotence
@@ -1288,11 +1391,13 @@ fn test_differential_and_properties(
         let dom1 =
             parse_value_in(&mut ac, &mut scratch, bytes, DEFAULT_MAX_DEPTH).map_err(|_| 852)?;
         let mut jb2 = ByteBuf::from_uninit_slice(&mut jraw2);
+
         {
             let mut w = JsonWriter::new(&mut jb2);
             dom1.write_to(&mut w).map_err(|_| 853)?;
             w.finish().map_err(|_| 854)?;
         }
+
         check(jb2.as_bytes() == bytes, 855)?;
         let dom2 = parse_value_in(&mut ac, &mut scratch, jb2.as_bytes(), DEFAULT_MAX_DEPTH)
             .map_err(|_| 856)?;
@@ -1303,10 +1408,12 @@ fn test_differential_and_properties(
         mut_buf[..n].copy_from_slice(bytes);
         let mutations = 1 + rng.next_range(3);
         let mut cur_len = n;
+
         for _ in 0..mutations {
             if cur_len == 0 {
                 break;
             }
+
             match rng.next_range(3) {
                 0 => {
                     let pos = rng.next_range(cur_len);
@@ -1323,6 +1430,7 @@ fn test_differential_and_properties(
                 }
             }
         }
+
         let mutated = &mut_buf[..cur_len];
         let mut rd = JsonReader::new(mutated);
         let skip_ok = rd.skip_value().and_then(|()| rd.finish()).is_ok();
@@ -1453,6 +1561,7 @@ fn test_base32_base58_base62() -> Result<(), i32> {
         (b"fooba", b"MZXW6YTB"),
         (b"foobar", b"MZXW6YTBOI======"),
     ];
+
     let rfc_hex: &[(&[u8], &[u8])] = &[
         (b"", b""),
         (b"f", b"CO======"),
@@ -1462,6 +1571,7 @@ fn test_base32_base58_base62() -> Result<(), i32> {
         (b"fooba", b"CPNMUOJ1"),
         (b"foobar", b"CPNMUOJ1E8======"),
     ];
+
     for (&(plain, exp_std), &(_, exp_hex)) in rfc_std.iter().zip(rfc_hex.iter()) {
         for &(cfg, expected) in &[
             (base32::RFC4648, Some(exp_std)),
@@ -1478,6 +1588,7 @@ fn test_base32_base58_base62() -> Result<(), i32> {
             if let Some(exp) = expected {
                 check(enc.as_bytes() == exp, 1003)?;
             }
+
             let dlen = cfg.decode(enc.as_bytes(), &mut dec).map_err(|_| 1004)?;
             check(dlen == plain.len() && dec.as_bytes() == plain, 1005)?;
         }
@@ -1498,6 +1609,7 @@ fn test_base32_base58_base62() -> Result<(), i32> {
         .decode(b"iOlO-Io1o", &mut dec2)
         .map_err(|_| 1008)?;
     check(dec.as_bytes() == dec2.as_bytes() && dec.len() == 5, 1009)?;
+
     check(
         base32::CROCKFORD.decode(b"MY======", &mut dec) == Err(Base32Error::InvalidPadding),
         1010,
@@ -1509,35 +1621,43 @@ fn test_base32_base58_base62() -> Result<(), i32> {
         base32::RFC4648.decode(b"MZ======", &mut dec) == Err(Base32Error::NonCanonicalTrailingBits),
         1011,
     )?;
+
     check(
         base32::RFC4648_NO_PAD.decode(b"MZ", &mut dec)
             == Err(Base32Error::NonCanonicalTrailingBits),
         1012,
     )?;
+
     check(
         base32::RFC4648.decode(b"MZXR====", &mut dec) == Err(Base32Error::NonCanonicalTrailingBits),
         1013,
     )?;
+
     check(
         base32::RFC4648_NO_PAD.decode(b"A", &mut dec) == Err(Base32Error::InvalidLength),
         1014,
     )?;
+
     check(
         base32::RFC4648_NO_PAD.decode(b"AAA", &mut dec) == Err(Base32Error::InvalidLength),
         1015,
     )?;
+
     check(
         base32::RFC4648_NO_PAD.decode(b"AAAAAA", &mut dec) == Err(Base32Error::InvalidLength),
         1016,
     )?;
+
     check(
         base32::RFC4648.decode(b"MY===!===", &mut dec) == Err(Base32Error::InvalidLength),
         1017,
     )?;
+
     check(
         base32::RFC4648.decode(b"MZXW6!==", &mut dec) == Err(Base32Error::InvalidPadding),
         1018,
     )?;
+
     check(
         base32::RFC4648.decode(b"MZXW!===", &mut dec)
             == Err(Base32Error::InvalidChar { offset: 4 }),
@@ -1556,6 +1676,7 @@ fn test_base32_base58_base62() -> Result<(), i32> {
         ),
         (b"\x00\x00\x28\x7f\xb4\xcd", b"11233QC4"),
     ];
+
     for &(plain, expected) in b58_btc {
         enc.clear();
         dec.clear();
@@ -1575,11 +1696,13 @@ fn test_base32_base58_base62() -> Result<(), i32> {
             .map_err(|_| 1025)?;
         check(d2 == plain.len() && dec.as_bytes() == plain, 1026)?;
     }
+
     // Bitcoin '0', 'O', 'I', 'l' are invalid
     check(
         base58::BITCOIN.decode(b"1230", &mut dec) == Err(Base58Error::InvalidChar { offset: 3 }),
         1027,
     )?;
+
     check(
         base58::BITCOIN.decode(b"1O2", &mut dec) == Err(Base58Error::InvalidChar { offset: 1 }),
         1028,
@@ -1593,21 +1716,25 @@ fn test_base32_base58_base62() -> Result<(), i32> {
         let got = base62::decode_u64(enc.as_bytes()).map_err(|_| 1032)?;
         check(got == v, 1033)?;
     }
+
     check(
         base62::decode_u64(b"ZZZZZZZZZZZZ") == Err(Base62Error::Overflow),
         1034,
     )?;
+
     check(base62::decode_u64(b"") == Err(Base62Error::Empty), 1035)?;
     check(
         base62::decode_u64(b"12!3") == Err(Base62Error::InvalidChar { offset: 2 }),
         1036,
     )?;
+
     for &v in &[0u128, 1, 61, 62, u128::from(u64::MAX), u128::MAX] {
         enc.clear();
         let _ = base62::encode_u128(v, &mut enc).map_err(|_| 1037)?;
         let got = base62::decode_u128(enc.as_bytes()).map_err(|_| 1038)?;
         check(got == v, 1039)?;
     }
+
     check(
         base62::decode_u128(b"ZZZZZZZZZZZZZZZZZZZZZZZZ") == Err(Base62Error::Overflow),
         1040,
@@ -1622,6 +1749,7 @@ fn test_base32_base58_base62() -> Result<(), i32> {
         for b in &mut msg[..len] {
             *b = rng.next_u8();
         }
+
         let s = &msg[..len];
         for cfg in [base32::RFC4648, base32::CROCKFORD] {
             enc.clear();
@@ -1630,6 +1758,7 @@ fn test_base32_base58_base62() -> Result<(), i32> {
             let _ = cfg.decode(enc.as_bytes(), &mut dec).map_err(|_| 1042)?;
             check(dec.as_bytes() == s, 1043)?;
         }
+
         enc.clear();
         dec.clear();
         let _ = base58::BITCOIN.encode(s, &mut enc).map_err(|_| 1044)?;
@@ -1667,10 +1796,12 @@ fn test_csv_rfc4180(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<()
     let mut f2_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
     let mut f2_buf = ByteBuf::from_uninit_slice(&mut f2_raw);
     let _ = f2.unescape_into(&mut f2_buf).map_err(|_| 1215)?;
+
     check(
         f2.as_unescaped().is_none() && f2_buf.as_bytes() == b"d\"e",
         1216,
     )?;
+
     check(f3.as_unescaped() == Some("line1\r\nline2"), 1217)?;
     check(f4.as_unescaped() == Some(""), 1218)?;
 
@@ -1694,6 +1825,7 @@ fn test_csv_rfc4180(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<()
         .is_err_and(|e| e.kind == CsvErrorKind::UnclosedQuote),
         1224,
     )?;
+
     check(
         csv::parse_table_in(
             &mut arena,
@@ -1705,6 +1837,7 @@ fn test_csv_rfc4180(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<()
         .is_err_and(|e| e.kind == CsvErrorKind::UnexpectedQuote),
         1225,
     )?;
+
     check(
         csv::parse_table_in(
             &mut arena,
@@ -1725,6 +1858,7 @@ fn test_csv_rfc4180(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<()
         active: true,
         note: Some(InlineStr::try_from_str("say \"hi\"").map_err(|_| 1231)?),
     };
+
     let t2 = CsvTrade {
         id: 78,
         symbol: InlineStr::try_from_str("ETH").map_err(|_| 1232)?,
@@ -1732,6 +1866,7 @@ fn test_csv_rfc4180(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<()
         active: false,
         note: None,
     };
+
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 256];
     let mut buf = ByteBuf::from_uninit_slice(&mut raw);
     {
@@ -1739,6 +1874,7 @@ fn test_csv_rfc4180(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<()
         csv::CsvEncodeRow::csv_encode_row(&t1, &mut w).map_err(|_| 1233)?;
         csv::CsvEncodeRow::csv_encode_row(&t2, &mut w).map_err(|_| 1234)?;
     }
+
     let mut rr = CsvReader::new(buf.as_bytes());
     check(rr.next_row().map_err(|_| 1234)?, 1235)?;
     let got1: CsvTrade = csv::CsvDecodeRow::csv_decode_row(&mut rr).map_err(|_| 1236)?;
@@ -1786,6 +1922,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
             &[0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
         ),
     ];
+
     for &(val, wire) in u_vecs {
         out.clear();
         CborWriter::new(&mut out).write_u64(val).map_err(|_| 1300)?;
@@ -1805,6 +1942,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
             &[0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
         ),
     ];
+
     for &(val, wire) in i_vecs {
         out.clear();
         CborWriter::new(&mut out).write_i64(val).map_err(|_| 1305)?;
@@ -1813,6 +1951,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
         check(r.read_i64().map_err(|_| 1307)? == val, 1308)?;
         r.finish().map_err(|_| 1309)?;
     }
+
     // -2^64 (Negative(u64::MAX)) via read_i128 and DOM
     let neg_max = &[0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
     let mut r_neg = CborReader::new(neg_max);
@@ -1834,6 +1973,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
         (0x7c00, f64::INFINITY),
         (0xfc00, f64::NEG_INFINITY),
     ];
+
     for &(bits16, val) in f16_vecs {
         let got = cbor::f16_to_f64(bits16);
         check(got.to_bits() == val.to_bits(), 1312)?;
@@ -1846,11 +1986,13 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
         let expected_wire = [0xf9, hi, lo];
         check(out.as_bytes() == expected_wire, 1315)?;
         let mut r = CborReader::with_options(out.as_bytes(), CborOptions::DETERMINISTIC);
+
         check(
             r.read_f64().map_err(|_| 1316)?.to_bits() == val.to_bits(),
             1317,
         )?;
     }
+
     check(cbor::f16_to_f64(0x7e00).is_nan(), 1318)?;
     out.clear();
     CborWriter::new(&mut out)
@@ -1861,6 +2003,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
     CborWriter::new(&mut out)
         .write_f64_preferred(1.1)
         .map_err(|_| 1321)?;
+
     check(
         out.as_bytes() == [0xfb, 0x3f, 0xf1, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a],
         1322,
@@ -1876,6 +2019,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
     let indef_text = &[
         0x7f, 0x65, b's', b't', b'r', b'e', b'a', 0x64, b'm', b'i', b'n', b'g', 0xff,
     ];
+
     let val_indef_t =
         cbor::parse_value_in(&mut arena, &mut scratch, indef_text, CborOptions::DEFAULT)
             .map_err(|_| 1327)?;
@@ -1898,6 +2042,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
         .is_err_and(|e| e.kind == CborErrorKind::NonCanonical),
         1331,
     )?;
+
     check(
         cbor::parse_value_in(
             &mut arena,
@@ -1908,6 +2053,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
         .is_err_and(|e| e.kind == CborErrorKind::IndefiniteNotAllowed),
         1332,
     )?;
+
     // Unsorted map {2: 0, 1: 0} -> rejected in deterministic mode, accepted in default
     let unsorted_map = &[0xa2, 0x02, 0x00, 0x01, 0x00];
     check(
@@ -1920,6 +2066,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
         .is_err_and(|e| e.kind == CborErrorKind::NonCanonical),
         1333,
     )?;
+
     let parsed_u =
         cbor::parse_value_in(&mut arena, &mut scratch, unsorted_map, CborOptions::DEFAULT)
             .map_err(|_| 1334)?;
@@ -1936,6 +2083,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
         flag: true,
         opt: Some(7),
     };
+
     out.clear();
     cbor::to_byte_buf(&pkt, &mut out).map_err(|_| 1341)?;
     let got_pkt: CborPacket = cbor::from_bytes(out.as_bytes()).map_err(|_| 1342)?;
@@ -1947,10 +2095,12 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
         CborOptions::DEFAULT,
     )
     .map_err(|_| 1344)?;
+
     check(
         dom.get_text("n").and_then(CborValue::as_str) == Some("hello-cbor"),
         1345,
     )?;
+
     check(
         dom.get_text("delta").and_then(CborValue::as_i64) == Some(-999),
         1346,
@@ -1961,6 +2111,7 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
     let fuzz_n = if cfg!(miri) { 24 } else { 200 };
     let mut mut_buf = [0u8; 128];
     let base_len = out.len().min(128);
+
     for _ in 0..fuzz_n {
         mut_buf[..base_len].copy_from_slice(&out.as_bytes()[..base_len]);
         let mut cur_len = base_len;
@@ -1968,12 +2119,14 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
             if cur_len == 0 {
                 break;
             }
+
             if rng.next_range(3) == 0 {
                 cur_len = rng.next_range(cur_len);
             } else {
                 mut_buf[rng.next_range(cur_len)] = rng.next_u8();
             }
         }
+
         let mutated = &mut_buf[..cur_len];
         let mut rd = CborReader::new(mutated);
         let skip_ok = rd.skip_value().and_then(|()| rd.finish()).is_ok();
@@ -2034,52 +2187,64 @@ sku = 284758393
         doc.get("title").and_then(TomlValue::as_str) == Some("TOML \"Example\" A 🦀"),
         1501,
     )?;
+
     check(
         doc.get("literal").and_then(TomlValue::as_str) == Some(r"C:\Users\nodejs\templates"),
         1502,
     )?;
+
     check(
         doc.get("multi_basic").and_then(TomlValue::as_str) == Some("The quick brown fox jumps."),
         1503,
     )?;
+
     check(
         doc.get("multi_lit").and_then(TomlValue::as_str) == Some(r"raw\nline"),
         1504,
     )?;
+
     check(
         doc.get("dec_int").and_then(TomlValue::as_i64) == Some(1_000_000),
         1505,
     )?;
+
     check(
         doc.get("neg_min").and_then(TomlValue::as_i64) == Some(i64::MIN),
         1506,
     )?;
+
     check(
         doc.get("hex_int").and_then(TomlValue::as_i64) == Some(0xdead_beef),
         1507,
     )?;
+
     check(
         doc.get("oct_int").and_then(TomlValue::as_i64) == Some(0o755),
         1508,
     )?;
+
     check(
         doc.get("bin_int").and_then(TomlValue::as_i64) == Some(0b1101_0110),
         1509,
     )?;
+
     check(
         doc.get("pos_inf").and_then(TomlValue::as_f64) == Some(f64::INFINITY),
         1510,
     )?;
+
     check(
         doc.get("neg_inf").and_then(TomlValue::as_f64) == Some(f64::NEG_INFINITY),
         1511,
     )?;
+
     check(
         doc.get("nan_val")
             .and_then(TomlValue::as_f64)
             .is_some_and(f64::is_nan),
         1512,
     )?;
+
     check(
         doc.get("odt").and_then(TomlValue::as_datetime)
             == Some(TomlDatetime::OffsetDateTime(DateTime {
@@ -2089,6 +2254,7 @@ sku = 284758393
             })),
         1515,
     )?;
+
     check(
         doc.get("odt_space").and_then(TomlValue::as_datetime)
             == Some(TomlDatetime::OffsetDateTime(DateTime {
@@ -2098,11 +2264,13 @@ sku = 284758393
             })),
         1519,
     )?;
+
     check(
         doc.get("ld").and_then(TomlValue::as_datetime)
             == Some(TomlDatetime::LocalDate(Date::new(1979, 5, 27).ok_or(1520)?)),
         1521,
     )?;
+
     check(
         doc.get("lt").and_then(TomlValue::as_datetime)
             == Some(TomlDatetime::LocalTime(
@@ -2110,6 +2278,7 @@ sku = 284758393
             )),
         1523,
     )?;
+
     check(
         doc.get("inline_nested")
             .and_then(|t| t.get("a"))
@@ -2118,6 +2287,7 @@ sku = 284758393
             == Some(2),
         1524,
     )?;
+
     check(
         doc.get("owner")
             .and_then(|t| t.get("info"))
@@ -2126,6 +2296,7 @@ sku = 284758393
             == Some("Tom"),
         1525,
     )?;
+
     let prods = doc
         .get("products")
         .and_then(TomlValue::as_array)
@@ -2145,6 +2316,7 @@ sku = 284758393
     {
         ev_count += 1;
     }
+
     check(ev_count == 3, 1530)?;
 
     // Invalid TOML v1.0.0 rejections
@@ -2159,6 +2331,7 @@ sku = 284758393
         (b"x = \"line1\nline2\"\n", TomlErrorKind::InvalidString),
         (b"d = 2024-02-30\n", TomlErrorKind::InvalidDatetime),
     ];
+
     for (idx, &(src, kind)) in bad_toml.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let code = 1540 + idx as i32;
@@ -2180,6 +2353,7 @@ sku = 284758393
         },
         note: None,
     };
+
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
     let mut buf = ByteBuf::from_uninit_slice(&mut raw);
     toml::to_byte_buf(&cfg, &mut buf).map_err(|_| 1561)?;
@@ -2201,34 +2375,42 @@ fn test_yaml_12_core(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
             1700,
         )?;
     }
+
     check(
         yaml::resolve_core_scalar("true") == YamlValue::Bool(true),
         1701,
     )?;
+
     check(
         yaml::resolve_core_scalar("True") == YamlValue::Bool(true),
         1702,
     )?;
+
     check(
         yaml::resolve_core_scalar("FALSE") == YamlValue::Bool(false),
         1703,
     )?;
+
     check(yaml::resolve_core_scalar("null") == YamlValue::Null, 1704)?;
     check(yaml::resolve_core_scalar("~") == YamlValue::Null, 1705)?;
     check(yaml::resolve_core_scalar("010") == YamlValue::Int(10), 1706)?;
     check(yaml::resolve_core_scalar("0o10") == YamlValue::Int(8), 1707)?;
+
     check(
         yaml::resolve_core_scalar("0x10") == YamlValue::Int(16),
         1708,
     )?;
+
     check(
         yaml::resolve_core_scalar(".inf").as_f64() == Some(f64::INFINITY),
         1709,
     )?;
+
     check(
         yaml::resolve_core_scalar("-.Inf").as_f64() == Some(f64::NEG_INFINITY),
         1710,
     )?;
+
     check(
         yaml::resolve_core_scalar(".NaN")
             .as_f64()
@@ -2266,18 +2448,22 @@ fold_clip: >
         doc.get("country").and_then(YamlValue::as_str) == Some("NO"),
         1721,
     )?;
+
     check(
         doc.get("dec_not_oct").and_then(YamlValue::as_i64) == Some(10),
         1722,
     )?;
+
     check(
         doc.get("oct").and_then(YamlValue::as_i64) == Some(0o755),
         1723,
     )?;
+
     check(
         doc.get("hex").and_then(YamlValue::as_i64) == Some(255),
         1724,
     )?;
+
     check(
         doc.get("prod")
             .and_then(|m| m.get("timeout"))
@@ -2285,11 +2471,13 @@ fold_clip: >
             == Some(30),
         1725,
     )?;
+
     let items = doc.get("items").and_then(YamlValue::as_seq).ok_or(1726)?;
     check(
         items.len() == 2 && items[1].get("name").and_then(YamlValue::as_str) == Some("beta"),
         1727,
     )?;
+
     check(
         doc.get("flow_map")
             .and_then(|m| m.get("k2"))
@@ -2297,10 +2485,12 @@ fold_clip: >
             == Some("hi\n\"there\""),
         1728,
     )?;
+
     check(
         doc.get("lit_strip").and_then(YamlValue::as_str) == Some("line1\nline2"),
         1729,
     )?;
+
     check(
         doc.get("fold_clip").and_then(YamlValue::as_str) == Some("hello world\n"),
         1730,
@@ -2316,6 +2506,7 @@ fold_clip: >
         while yr.next_event().is_some() {
             events += 1;
         }
+
         check(events > 20, 1732)?;
     }
 
@@ -2344,6 +2535,7 @@ e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
         .is_err_and(|e| e.kind == YamlErrorKind::UnknownAlias),
         1741,
     )?;
+
     check(
         yaml::parse_document_in(
             &mut arena,
@@ -2354,6 +2546,7 @@ e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
         .is_err_and(|e| e.kind == YamlErrorKind::TabIndentation),
         1742,
     )?;
+
     check(
         yaml::parse_document_in(
             &mut arena,
@@ -2377,6 +2570,7 @@ e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
         },
         tag: Some(InlineStr::try_from_str("v1").map_err(|_| 1752)?),
     };
+
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
     let mut buf = ByteBuf::from_uninit_slice(&mut raw);
     yaml::to_byte_buf(&ycfg, &mut buf).map_err(|_| 1753)?;
@@ -2426,17 +2620,20 @@ fn write_code_err(code: i32) {
     let mut v = code.unsigned_abs();
     let mut digits = [0u8; 10];
     let mut i = digits.len();
+
     loop {
         i -= 1;
         #[allow(clippy::cast_possible_truncation)]
         {
             digits[i] = b'0' + (v % 10) as u8;
         }
+
         v /= 10;
         if v == 0 {
             break;
         }
     }
+
     let slice = &digits[i..];
     buf[pos..pos + slice.len()].copy_from_slice(slice);
     pos += slice.len();

@@ -58,6 +58,7 @@ impl<D: Digest> Hkdf<D> {
             Some(s) if !s.is_empty() => Hmac::<D>::mac(s, ikm),
             _ => Hmac::<D>::mac(D::ZERO_OUTPUT.as_ref(), ikm),
         };
+
         Self { prk }
     }
 
@@ -86,6 +87,7 @@ impl<D: Digest> Hkdf<D> {
         if okm.len() > max_len {
             return Err(HkdfLengthError);
         }
+
         if okm.is_empty() {
             return Ok(());
         }
@@ -101,9 +103,11 @@ impl<D: Digest> Hkdf<D> {
             if has_prev {
                 mac.update(prev.as_ref());
             }
+
             for &part in infos {
                 mac.update(part);
             }
+
             mac.update(&[counter]);
             prev = mac.finalize();
 
@@ -158,7 +162,9 @@ impl<D: Digest> Hkdf<D> {
 
 /// HKDF-SHA256 (RFC 5869 + FIPS 180-4).
 pub type HkdfSha256 = Hkdf<Sha256>;
+
 /// HKDF-SHA384 (RFC 5869 + FIPS 180-4).
 pub type HkdfSha384 = Hkdf<Sha384>;
+
 /// HKDF-SHA512 (RFC 5869 + FIPS 180-4).
 pub type HkdfSha512 = Hkdf<Sha512>;

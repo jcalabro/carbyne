@@ -54,6 +54,7 @@ pub struct Choice(u8);
 impl Choice {
     /// Constant-time `false` (`0`).
     pub const FALSE: Self = Self(0);
+
     /// Constant-time `true` (`1`).
     pub const TRUE: Self = Self(1);
 
@@ -428,6 +429,7 @@ impl<T: ConstantTimeEq, const N: usize> ConstantTimeEq for [T; N] {
         for (a, b) in self.iter().zip(other.iter()) {
             acc &= a.ct_eq(b);
         }
+
         acc
     }
 }
@@ -441,16 +443,19 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> Choice {
     if a.len() != b.len() {
         return Choice::FALSE;
     }
+
     let (a_chunks, a_rem) = a.as_chunks::<8>();
     let (b_chunks, b_rem) = b.as_chunks::<8>();
     let mut acc64 = 0u64;
     for (&xc, &yc) in a_chunks.iter().zip(b_chunks.iter()) {
         acc64 |= u64::from_ne_bytes(xc) ^ u64::from_ne_bytes(yc);
     }
+
     let mut acc8 = 0u8;
     for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         acc8 |= x ^ y;
     }
+
     ct_is_zero_u64(acc64 | u64::from(acc8))
 }
 
@@ -616,6 +621,7 @@ impl<T: ConditionallySelectable, const N: usize> ConditionallySelectable for [T;
         for (dst, src) in out.iter_mut().zip(b.iter()) {
             *dst = T::ct_select_precomputed_mask(dst, src, choice, mask_u64);
         }
+
         out
     }
 }
@@ -653,6 +659,7 @@ pub fn ct_lookup<T: ConditionallySelectable + Default>(table: &[T], index: usize
     for (i, entry) in table.iter().enumerate() {
         acc.ct_assign(entry, i.ct_eq(&index));
     }
+
     acc
 }
 

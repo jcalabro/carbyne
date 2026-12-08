@@ -54,10 +54,12 @@ impl SocketAddrV4 {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
+
         let (ip, rest) = match parse_ipv4_prefix(input) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
+
         match rest {
             [] | [b':'] => Err(AddrParseError::MissingPort),
             [b':', port_bytes @ ..] => match parse_u16_dec(port_bytes) {
@@ -96,6 +98,7 @@ impl SocketAddrV4 {
             let _ = out.truncate(start);
             return Err(CapError);
         }
+
         Ok(out.len().wrapping_sub(start))
     }
 }
@@ -197,28 +200,35 @@ impl SocketAddrV6 {
         let [first, body @ ..] = input else {
             return Err(AddrParseError::Empty);
         };
+
         if *first != b'[' {
             return Err(AddrParseError::InvalidSyntax);
         }
+
         let (ip, mut rest) = match parse_ipv6_prefix(body) {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
+
         let scope_id = if let [b'%', after_pct @ ..] = rest {
             let mut scan = after_pct;
             let mut scope_len = 0usize;
             let mut found_bracket = false;
+
             while let [b, next @ ..] = scan {
                 if *b == b']' {
                     found_bracket = true;
                     break;
                 }
+
                 scope_len = scope_len.wrapping_add(1);
                 scan = next;
             }
+
             if !found_bracket {
                 return Err(AddrParseError::MissingPort);
             }
+
             let (scope_bytes, tail) = after_pct.split_at(scope_len);
             rest = tail;
             match parse_u32_dec(scope_bytes) {
@@ -252,6 +262,7 @@ impl SocketAddrV6 {
             w.put_u8(b'%')?;
             write_u32_dec_uninit(w, self.scope_id)?;
         }
+
         let mut rem = w.take_rem();
         rem = push_uninit_array(rem, *b"]:")?;
         rem = write_u16_dec_uninit_slice(rem, self.port)?;
@@ -278,6 +289,7 @@ impl SocketAddrV6 {
             let _ = out.truncate(start);
             return Err(CapError);
         }
+
         Ok(out.len().wrapping_sub(start))
     }
 }

@@ -46,6 +46,7 @@ ALLOWED_ISA_SYMBOL_MARKER: Final[str] = "__carbyne_isa_"
 DEBUG_CORE_ARCH_STUB_RE: Final[re.Pattern[str]] = re.compile(
     r"4core9core_arch(?:3x86|6x86_64|7aarch64|10arm_shared|3arm)"
 )
+
 # Rust `compiler_builtins` outline-atomics stubs check `__aarch64_have_lse_atomics` (`AT_HWCAP`
 # `HWCAP_ATOMICS`) at runtime before executing LSE instructions, falling back to Armv8.0 LL/SC.
 ARM64_LSE_INSN_RE: Final[re.Pattern[str]] = re.compile(
@@ -54,6 +55,7 @@ ARM64_LSE_INSN_RE: Final[re.Pattern[str]] = re.compile(
     r"|ld(?:add|clr|eor|set|smax|smin|umax|umin)(?:a|al|l)?[bh]?"
     r")\b"
 )
+
 ARM64_OUTLINE_CBZ_W16_RE: Final[re.Pattern[str]] = re.compile(r"^cbz\s+w16,")
 
 FORBIDDEN_X86_V2PLUS_RE: Final[re.Pattern[str]] = re.compile(
@@ -145,10 +147,12 @@ def resolve_llvm_tools() -> LlvmTools:
     sysroot = Path(run_cmd([rustc, "--print", "sysroot"]).stdout.strip())
     vv_out = run_cmd([rustc, "-vV"]).stdout
     host_triple = ""
+
     for line in vv_out.splitlines():
         if line.startswith("host: "):
             host_triple = line.removeprefix("host: ").strip()
             break
+
     if not host_triple:
         raise ScriptError("failed to parse host triple from `rustc -vV`")
 
@@ -158,6 +162,7 @@ def resolve_llvm_tools() -> LlvmTools:
     for tool in (readobj, objdump):
         if not tool.is_file() or not os.access(tool, os.X_OK):
             raise ScriptError(f"missing executable LLVM tool: {tool}")
+
     return LlvmTools(readobj=readobj, objdump=objdump)
 
 
@@ -209,6 +214,7 @@ def _verify_readobj_invariants(tools: LlvmTools, binary: Path, arch: Arch) -> in
     output = run_cmd(
         [str(tools.readobj), "--elf-output-style=GNU", "-h", "-l", "-n", str(binary)]
     ).stdout
+
     scan = _scan_readobj_lines(output, arch.expected_machine)
     bad_rwe = RWE_TOKEN_RE.search(output) is not None
     ok_note = "NT_GNU_ABI_TAG" in output
@@ -227,6 +233,7 @@ def _verify_readobj_invariants(tools: LlvmTools, binary: Path, arch: Arch) -> in
         and ok_abi
         and scan.entry_addr > 0
     )
+
     if not valid:
         raise ScriptError(
             f"ELF structural/security invariant failed for {binary} "
@@ -243,6 +250,7 @@ def _verify_start_sequence(tools: LlvmTools, binary: Path, arch: Arch, entry_add
     cmd = [str(tools.objdump), "-d"]
     if arch is Arch.X86_64:
         cmd.append("--x86-asm-syntax=intel")
+
     cmd.extend(
         [
             f"--start-address=0x{entry_addr:x}",
@@ -250,6 +258,7 @@ def _verify_start_sequence(tools: LlvmTools, binary: Path, arch: Arch, entry_add
             str(binary),
         ]
     )
+
     disasm = run_cmd(cmd).stdout
     for pattern in arch.start_patterns:
         if pattern.search(disasm) is None:
@@ -279,8 +288,10 @@ def _verify_cfi_undefined_regs(tools: LlvmTools, binary: Path, arch: Arch) -> No
             for line in proc.stdout:
                 if needle_a in line:
                     found_a = True
+
                 if needle_b in line:
                     found_b = True
+
                 if found_a and found_b:
                     proc.terminate()
                     break
@@ -297,6 +308,7 @@ def _scan_isa_disasm(
     current_section = ""
     current_sym = ""
     prev_insn = ""
+
     for raw_line in lines:
         sec_match = SECTION_HDR_RE.match(raw_line)
         if sec_match is not None:
@@ -304,6 +316,7 @@ def _scan_isa_disasm(
             current_sym = ""
             prev_insn = ""
             continue
+
         hdr_match = FUNC_HDR_RE.match(raw_line)
         if hdr_match is not None:
             current_sym = hdr_match.group(1)
@@ -314,11 +327,14 @@ def _scan_isa_disasm(
                 and ALLOWED_ISA_SYMBOL_MARKER not in current_sym
             ):
                 return f"non-dispatched symbol in {ALLOWED_ISA_SECTION}: {current_sym}"
+
             continue
+
         if current_section == ALLOWED_ISA_SECTION or (
             is_debug and DEBUG_CORE_ARCH_STUB_RE.search(current_sym) is not None
         ):
             continue
+
         line = TRAILING_SYM_RE.sub("", raw_line.rstrip())
         match = INSN_LINE_RE.match(line)
         if match is not None:
@@ -328,7 +344,9 @@ def _scan_isa_disasm(
                 and ARM64_OUTLINE_CBZ_W16_RE.match(prev_insn) is not None
             ):
                 return f"{current_section} {current_sym}: {line.strip()}"
+
             prev_insn = insn
+
     return None
 
 
@@ -341,6 +359,7 @@ def _verify_isa_purity(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: 
     else:
         forbidden_re = FORBIDDEN_ARM64_EXT_RE
         label = "post-Armv8.0-baseline"
+
     cmd.append(str(binary))
 
     with subprocess.Popen(
@@ -357,8 +376,10 @@ def _verify_isa_purity(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: 
             if proc.stdout is not None
             else None
         )
+
         if offending_line is not None:
             proc.terminate()
+
         stderr_text = proc.stderr.read().strip() if proc.stderr is not None else ""
         rc = proc.wait()
 
@@ -366,6 +387,7 @@ def _verify_isa_purity(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: 
         raise ScriptError(
             f"{label} instruction or register in baseline binary {binary}: {offending_line}"
         )
+
     if rc != 0:
         raise ScriptError(f"llvm-objdump failed (exit {rc}) on {binary}: {stderr_text}")
 
@@ -391,6 +413,7 @@ def verify_suite_binaries(
     for suite in (*SUITE_NAMES, *BIN_NAMES):
         if suite in BIN_NAMES and suite not in debug_x86:
             continue
+
         targets.extend(
             (
                 (
@@ -421,6 +444,7 @@ def verify_suite_binaries(
             pool.submit(verify_binary, tools, binary, arch, is_debug=is_debug)
             for binary, arch, is_debug in targets
         ]
+
         for future in futures:
             future.result()
 
@@ -439,6 +463,7 @@ def main() -> int:
         "--tests",
         "--message-format=json",
     ]
+
     dbg_out = run_cmd([cargo, "build", *common_args]).stdout
     rel_out = run_cmd([cargo, "build", "--release", *common_args]).stdout
 
@@ -448,6 +473,7 @@ def main() -> int:
         debug_arm64=parse_cargo_binaries(dbg_out, target_triple=ARM64_TARGET),
         release_arm64=parse_cargo_binaries(rel_out, target_triple=ARM64_TARGET),
     )
+
     print(f"verify-elf ok ({count} debug/release x86_64 + aarch64 binaries verified)")
     return 0
 

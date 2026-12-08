@@ -10,8 +10,10 @@ use super::record::{DecodeError, FieldValue, Level, RecordView, decode_record};
 pub enum LogFormat {
     /// Compact key=value logfmt line.
     Logfmt,
+
     /// `slog`-style RFC 8259 JSON line (NDJSON).
     Json,
+
     /// Human-readable `slog`-style console line (optionally ANSI-colored).
     Console { color: bool },
 }
@@ -54,6 +56,7 @@ fn write_json_str(buf: &mut ByteBuf<'_>, s: &str) -> Result<(), CapError> {
             _ => buf.put_u8(b)?,
         }
     }
+
     buf.put_u8(b'"')
 }
 
@@ -73,6 +76,7 @@ fn write_json_field_value(val: FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<
             } else {
                 let _ = buf.put_slice(b"false")?;
             }
+
             Ok(())
         }
         FieldValue::Str(s) => write_json_str(buf, s),
@@ -81,6 +85,7 @@ fn write_json_field_value(val: FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<
             for &b in bytes {
                 let _ = buf.put_array([hex_digit(b >> 4), hex_digit(b)])?;
             }
+
             buf.put_u8(b'"')
         }
         FieldValue::Hex(v) => {
@@ -125,32 +130,39 @@ pub fn format_record_json(rec: &RecordView<'_>, buf: &mut ByteBuf<'_>) -> Result
         let _ = buf.put_slice(b",\"level\":\"")?;
         let _ = buf.put_slice(rec.level.as_str().as_bytes())?;
         buf.put_u8(b'"')?;
+
         if let Some(span) = rec.span {
             let _ = buf.put_slice(b",\"span\":")?;
             let _ = buf.put_dec_u64(span.get())?;
         }
+
         if !rec.target.is_empty() {
             let _ = buf.put_slice(b",\"target\":")?;
             write_json_str(buf, rec.target)?;
         }
+
         let _ = buf.put_slice(b",\"msg\":")?;
         write_json_str(buf, rec.message)?;
         for item in rec.fields() {
             let Ok(field) = item else {
                 return Err(CapError);
             };
+
             buf.put_u8(b',')?;
             write_json_str(buf, field.key)?;
             buf.put_u8(b':')?;
             write_json_field_value(field.value, buf)?;
         }
+
         let _ = buf.put_slice(b"}\n")?;
         Ok(())
     })();
+
     if res.is_err() {
         buf.truncate(start);
         return Err(CapError);
     }
+
     Ok(buf.len().wrapping_sub(start))
 }
 
@@ -204,6 +216,7 @@ fn write_console_value(val: FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<(),
             for &b in bytes {
                 let _ = buf.put_array([hex_digit(b >> 4), hex_digit(b)])?;
             }
+
             Ok(())
         }
         FieldValue::Hex(v) => {
@@ -249,6 +262,7 @@ pub fn format_record_console(
         if color {
             let _ = buf.put_slice(b"\x1b[2m")?;
         }
+
         let _ = buf.put_dec_u64(rec.timestamp.as_nanos())?;
         let _ = buf.put_slice(b"ns")?;
         if color {
@@ -258,21 +272,25 @@ pub fn format_record_console(
             buf.put_u8(b' ')?;
             let _ = buf.put_slice(level_plain_padded(rec.level))?;
         }
+
         if let Some(span) = rec.span {
             let _ = buf.put_slice(b" #")?;
             let _ = buf.put_dec_u64(span.get())?;
         }
+
         if !rec.target.is_empty() {
             buf.put_u8(b' ')?;
             if color {
                 let _ = buf.put_slice(b"\x1b[2m")?;
             }
+
             let _ = buf.put_slice(rec.target.as_bytes())?;
             let _ = buf.put_slice(b":")?;
             if color {
                 let _ = buf.put_slice(b"\x1b[0m")?;
             }
         }
+
         buf.put_u8(b' ')?;
         let _ = buf.put_slice(rec.message.as_bytes())?;
 
@@ -280,6 +298,7 @@ pub fn format_record_console(
             let Ok(field) = item else {
                 return Err(CapError);
             };
+
             buf.put_u8(b' ')?;
             if color {
                 let _ = buf.put_slice(b"\x1b[36m")?;
@@ -289,14 +308,18 @@ pub fn format_record_console(
                 let _ = buf.put_slice(field.key.as_bytes())?;
                 buf.put_u8(b'=')?;
             }
+
             write_console_value(field.value, buf)?;
         }
+
         buf.put_u8(b'\n')
     })();
+
     if res.is_err() {
         buf.truncate(start);
         return Err(CapError);
     }
+
     Ok(buf.len().wrapping_sub(start))
 }
 
@@ -311,5 +334,6 @@ pub(super) fn decode_and_format_with(
         LogFormat::Json => format_record_json(&rec, out),
         LogFormat::Console { color } => format_record_console(&rec, out, color),
     };
+
     Ok(res)
 }

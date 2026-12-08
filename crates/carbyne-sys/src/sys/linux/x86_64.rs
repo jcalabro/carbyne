@@ -7,104 +7,154 @@ use core::ptr;
 
 #[cfg(not(miri))]
 pub(super) const SYS_READ: usize = 0;
+
 #[cfg(not(miri))]
 pub(super) const SYS_WRITE: usize = 1;
+
 #[cfg(not(miri))]
 pub(super) const SYS_CLOSE: usize = 3;
+
 #[cfg(not(miri))]
 pub(super) const SYS_MMAP: usize = 9;
+
 #[cfg(not(miri))]
 pub(super) const SYS_MPROTECT: usize = 10;
+
 #[cfg(not(miri))]
 pub(super) const SYS_MUNMAP: usize = 11;
+
 #[cfg(not(miri))]
 pub(super) const SYS_RT_SIGPROCMASK: usize = 14;
+
 #[cfg(not(miri))]
 pub(super) const SYS_MADVISE: usize = 28;
+
 #[cfg(not(miri))]
 pub(super) const SYS_GETPID: usize = 39;
+
 #[cfg(not(miri))]
 pub(super) const SYS_SOCKET: usize = 41;
+
 #[cfg(not(miri))]
 pub(super) const SYS_BIND: usize = 49;
+
 #[cfg(not(miri))]
 pub(super) const SYS_LISTEN: usize = 50;
+
 #[cfg(not(miri))]
 pub(super) const SYS_GETSOCKNAME: usize = 51;
+
 #[cfg(not(miri))]
 pub(super) const SYS_GETPEERNAME: usize = 52;
+
 #[cfg(not(miri))]
 pub(super) const SYS_SETSOCKOPT: usize = 54;
+
 #[cfg(not(miri))]
 pub(super) const SYS_CLONE: usize = 56;
+
 #[cfg(not(miri))]
 pub(super) const SYS_EXIT: usize = 60;
+
 #[cfg(not(miri))]
 pub(super) const SYS_KILL: usize = 62;
+
 #[cfg(not(miri))]
 pub(super) const SYS_FCNTL: usize = 72;
+
 #[cfg(not(miri))]
 pub(super) const SYS_FTRUNCATE: usize = 77;
+
 #[cfg(not(miri))]
 pub(super) const SYS_FCHDIR: usize = 81;
+
 #[cfg(not(miri))]
 pub(super) const SYS_GETRUSAGE: usize = 98;
+
 #[cfg(not(miri))]
 pub(super) const SYS_GETPPID: usize = 110;
+
 #[cfg(not(miri))]
 pub(super) const SYS_MLOCK: usize = 149;
+
 #[cfg(not(miri))]
 pub(super) const SYS_PRCTL: usize = 157;
+
 #[cfg(not(miri))]
 pub(super) const SYS_GETTID: usize = 186;
+
 #[cfg(not(miri))]
 pub(super) const SYS_FUTEX: usize = 202;
+
 #[cfg(not(miri))]
 pub(super) const SYS_SCHED_SETAFFINITY: usize = 203;
+
 #[cfg(not(miri))]
 pub(super) const SYS_SCHED_GETAFFINITY: usize = 204;
+
 #[cfg(not(miri))]
 pub(super) const SYS_CLOCK_GETTIME: usize = 228;
+
 #[cfg(not(miri))]
 pub(super) const SYS_EXIT_GROUP: usize = 231;
+
 #[cfg(not(miri))]
 pub(super) const SYS_TGKILL: usize = 234;
+
 #[cfg(not(miri))]
 pub(super) const SYS_WAITID: usize = 247;
+
 #[cfg(not(miri))]
 pub(super) const SYS_MKDIRAT: usize = 258;
+
 #[cfg(not(miri))]
 pub(super) const SYS_UNLINKAT: usize = 263;
+
 #[cfg(not(miri))]
 pub(super) const SYS_SYMLINKAT: usize = 266;
+
 #[cfg(not(miri))]
 pub(super) const SYS_SIGNALFD4: usize = 289;
+
 #[cfg(not(miri))]
 pub(super) const SYS_EVENTFD2: usize = 290;
+
 #[cfg(not(miri))]
 pub(super) const SYS_DUP3: usize = 292;
+
 #[cfg(not(miri))]
 pub(super) const SYS_PIPE2: usize = 293;
+
 #[cfg(not(miri))]
 pub(super) const SYS_GETRANDOM: usize = 318;
+
 #[cfg(not(miri))]
 pub(super) const SYS_EXECVEAT: usize = 322;
+
 #[cfg(not(miri))]
 pub(super) const SYS_MLOCK2: usize = 325;
+
 #[cfg(not(miri))]
 pub(super) const SYS_PIDFD_SEND_SIGNAL: usize = 424;
+
 #[cfg(not(miri))]
 pub(super) const SYS_IO_URING_SETUP: usize = 425;
+
 #[cfg(not(miri))]
 pub(super) const SYS_IO_URING_ENTER: usize = 426;
+
 #[cfg(not(miri))]
 pub(super) const SYS_IO_URING_REGISTER: usize = 427;
+
 #[cfg(not(miri))]
 pub(super) const SYS_PIDFD_OPEN: usize = 434;
+
 #[cfg(not(miri))]
 pub(super) const SYS_CLONE3: usize = 435;
+
 #[cfg(not(miri))]
 pub(super) const SYS_OPENAT2: usize = 437;
+
 #[cfg(not(miri))]
 pub(super) const SYS_FUTEX_WAITV: usize = 449;
 
@@ -240,6 +290,7 @@ pub(super) unsafe fn syscall0(nr: usize) -> isize {
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -258,6 +309,7 @@ pub(super) unsafe fn syscall1(nr: usize, a1: Arg) -> isize {
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -277,6 +329,7 @@ pub(super) unsafe fn syscall2(nr: usize, a1: Arg, a2: Arg) -> isize {
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -297,6 +350,7 @@ pub(super) unsafe fn syscall3(nr: usize, a1: Arg, a2: Arg, a3: Arg) -> isize {
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -317,6 +371,7 @@ pub(super) unsafe fn syscall3_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg) -> isize 
             options(nostack, readonly),
         );
     }
+
     ret
 }
 
@@ -338,6 +393,7 @@ pub(super) unsafe fn syscall4(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg) -> 
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -359,6 +415,7 @@ pub(super) unsafe fn syscall4_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg) 
             options(nostack, readonly),
         );
     }
+
     ret
 }
 
@@ -381,6 +438,7 @@ pub(super) unsafe fn syscall5(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg, a5:
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -403,6 +461,7 @@ pub(super) unsafe fn syscall5_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg, 
             options(nostack, readonly),
         );
     }
+
     ret
 }
 
@@ -435,6 +494,7 @@ pub(super) unsafe fn syscall6(
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -466,6 +526,7 @@ pub(super) unsafe fn syscall_mmap(
             options(nostack),
         );
     }
+
     ret
 }
 
@@ -476,6 +537,7 @@ pub(super) unsafe fn syscall_mmap(
 #[cfg(not(miri))]
 unsafe extern "C" {
     pub(super) fn __carbyne_clone3_spawn(cl_args: *const u8, size: usize) -> isize;
+
     pub(super) fn __carbyne_clone_fallback(
         flags: usize,
         child_sp: *mut u8,

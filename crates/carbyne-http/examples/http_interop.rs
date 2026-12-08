@@ -55,15 +55,18 @@ fn parse_u16(s: &str) -> Option<u16> {
     if s.is_empty() {
         return None;
     }
+
     for &b in s.as_bytes() {
         if !b.is_ascii_digit() {
             return None;
         }
+
         val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
         if val > u32::from(u16::MAX) {
             return None;
         }
     }
+
     Some(val as u16)
 }
 
@@ -80,11 +83,13 @@ fn read_file_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, ()> {
     if path.len() >= cbuf.len() {
         return Err(());
     }
+
     cbuf[..path.len()].copy_from_slice(path);
     cbuf[path.len()] = 0;
     let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
     let fd = openat2_raw(AT_FDCWD, cstr, O_RDONLY, 0, 0).map_err(|_| ())?;
     let mut total = 0usize;
+
     while total < out.len() {
         match read_fd(fd, &mut out[total..]) {
             Ok(0) => {
@@ -98,6 +103,7 @@ fn read_file_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, ()> {
             }
         }
     }
+
     let mut extra = [0u8; 1];
     let eof = matches!(read_fd(fd, &mut extra), Ok(0));
     let _ = close_fd(fd);
@@ -109,6 +115,7 @@ fn os_rng() -> Rng {
     if getrandom_fill(&mut seed).is_err() {
         die("getrandom failed");
     }
+
     Rng::from_seed(Seed::from_bytes(seed))
 }
 
@@ -134,12 +141,14 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
         ts.add_der(ca_der).unwrap_or_else(|_| die("bad CA DER"));
         &*arena.alloc_val(ts).unwrap()
     });
+
     let tls_cfg_opt = trust_opt.map(|ts| {
         let alpn: &'static [&'static str] = if is_h2 {
             &["h2", "http/1.1"]
         } else {
             &["http/1.1"]
         };
+
         &*arena
             .alloc_val(TlsClientConfig::new(ts).with_alpn(alpn))
             .unwrap()
@@ -212,6 +221,7 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             if let Some(tcfg) = tls_cfg_opt {
                 pool_io = pool_io.with_tls(tcfg);
             }
+
             let origin = Origin::https("localhost", port);
             let mut statuses = [StatusCode::INTERNAL_SERVER_ERROR; 4];
             if conn_pool
@@ -228,6 +238,7 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             {
                 return;
             }
+
             if !statuses.iter().all(|&s| s == StatusCode::OK)
                 || h2_bodies[1].as_bytes() != b"carbyne-h2-stream-1"
                 || h2_bodies[2].as_bytes() != b"carbyne-h2-stream-2"
@@ -235,6 +246,7 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             {
                 return;
             }
+
             let mut follow_bb = ByteBuf::from_uninit_slice(b4);
             let Ok(resp) = conn_pool
                 .send(&pool_io, &mut crng, origin, h2_follow_req, &mut follow_bb)
@@ -242,6 +254,7 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             else {
                 return;
             };
+
             let st = conn_pool.stats();
             if resp.status == StatusCode::OK
                 && follow_bb.as_bytes() == b"carbyne-h2-reuse"
@@ -255,9 +268,11 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
                     "HTTP_INTEROP_OK mode=h2 hits={} tls_hs={}",
                     st.hits, st.tls_handshakes
                 );
+
                 let _ = write_stdout_all(out.as_bytes());
                 ok_flag.set(true);
             }
+
             conn_pool.close_all_idle(ctx, io_pool).await;
         });
     } else {
@@ -269,11 +284,13 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             if let Some(tcfg) = tls_cfg_opt {
                 pool_io = pool_io.with_tls(tcfg);
             }
+
             let origin = if tls_cfg_opt.is_some() {
                 Origin::https("localhost", port)
             } else {
                 Origin::http("localhost", port)
             };
+
             h2_bodies[0].clear();
             let status0 = conn_pool
                 .send(&pool_io, &mut crng, origin, h1_r0, &mut h2_bodies[0])
@@ -282,12 +299,14 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
             if status0 != Ok(StatusCode::OK) {
                 return;
             }
+
             h2_bodies[1].clear();
             let status1 = conn_pool
                 .send(&pool_io, &mut crng, origin, h1_r1, &mut h2_bodies[1])
                 .await
                 .map(|r| r.status);
             let st = conn_pool.stats();
+
             if status1 == Ok(StatusCode::OK)
                 && h2_bodies[1].as_bytes() == b"carbyne-h1-keepalive"
                 && st.hits == 1
@@ -298,9 +317,11 @@ fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]
                 let _ = write_stdout_all(out.as_bytes());
                 ok_flag.set(true);
             }
+
             conn_pool.close_all_idle(ctx, io_pool).await;
         });
     }
+
     let _ = reactor.run_until_done();
     i32::from(!ok_flag.get())
 }
@@ -323,6 +344,7 @@ fn run_ws(
             .alloc_val(TlsClientConfig::new(ts_ref).with_alpn(&["http/1.1"]))
             .unwrap()
     });
+
     let (tls_slot, tls_hs, tls_rx) = arena.carve_tls_workspace().unwrap();
     let clock = arena.alloc_val(OsClock::from_args(args)).unwrap();
 
@@ -340,6 +362,7 @@ fn run_ws(
     for (i, b) in big_tx.iter_mut().enumerate() {
         *b = (i.wrapping_mul(37) ^ 0x5A) as u8;
     }
+
     let rx_storage = arena.alloc_uninit::<u8>(32 * 1024).unwrap();
 
     let _ = reactor.spawn(async move {
@@ -349,6 +372,7 @@ fn run_ws(
         let Ok(tcp) = open_tcp_socket(carbyne_net::IpVersion::V4) else {
             return;
         };
+
         if ctx.connect(&tcp, peer, dl).await.is_err() {
             let _ = ctx.close_raw(tcp.into_raw(), None).await;
             return;
@@ -373,6 +397,7 @@ fn run_ws(
             else {
                 return;
             };
+
             WsStream::connect_tls(
                 ctx,
                 io_pool,
@@ -399,6 +424,7 @@ fn run_ws(
             )
             .await
         };
+
         let Ok(mut ws) = ws_res else {
             return;
         };
@@ -411,12 +437,14 @@ fn run_ws(
         {
             return;
         }
+
         let mut bb = ByteBuf::from_uninit_slice(rx_storage);
         let Ok((WsMessageKind::Pong, _)) =
             ws.recv_message(ctx, io_pool, &mut bb, &mut rng, dl).await
         else {
             return;
         };
+
         if bb.as_bytes() != b"cli-ping" {
             return;
         }
@@ -429,12 +457,14 @@ fn run_ws(
         {
             return;
         }
+
         bb.clear();
         let Ok((WsMessageKind::Text, _)) =
             ws.recv_message(ctx, io_pool, &mut bb, &mut rng, dl).await
         else {
             return;
         };
+
         if bb.as_bytes() != b"hello-from-carbyne-ws-client" {
             return;
         }
@@ -447,12 +477,14 @@ fn run_ws(
         {
             return;
         }
+
         bb.clear();
         let Ok((WsMessageKind::Binary, _)) =
             ws.recv_message(ctx, io_pool, &mut bb, &mut rng, dl).await
         else {
             return;
         };
+
         if bb.as_bytes() != &*big_tx {
             return;
         }
@@ -465,17 +497,20 @@ fn run_ws(
         {
             return;
         }
+
         bb.clear();
         let Ok((WsMessageKind::Close(Some(1000)), _)) =
             ws.recv_message(ctx, io_pool, &mut bb, &mut rng, dl).await
         else {
             return;
         };
+
         ws.close(ctx, io_pool, dl).await;
 
         let _ = write_stdout_all(b"HTTP_INTEROP_OK mode=ws\n");
         ok_flag.set(true);
     });
+
     let _ = reactor.run_until_done();
     i32::from(!ok_flag.get())
 }
@@ -485,6 +520,7 @@ fn main(args: ProcessArgs) -> i32 {
     for a in args.args() {
         let _ = cli_args.try_push(a);
     }
+
     let slice = cli_args.as_slice();
     let mut mode: Option<&str> = None;
     let mut port: Option<u16> = None;
@@ -517,12 +553,14 @@ fn main(args: ProcessArgs) -> i32 {
             }
             _ => die("unknown argument"),
         }
+
         i += 1;
     }
 
     let Some(p) = port else {
         die("missing --port");
     };
+
     match mode {
         Some("h1") => run_h1_or_h2(args, false, p, ca_path),
         Some("h2") => run_h1_or_h2(args, true, p, ca_path),

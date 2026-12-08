@@ -51,10 +51,12 @@ enum AeadInstance<C: CryptoProvider> {
         aead: C::Aes256Gcm,
         iv: [u8; IV_LEN],
     },
+
     Aes128Gcm {
         aead: C::Aes128Gcm,
         iv: [u8; IV_LEN],
     },
+
     ChaCha20Poly1305 {
         aead: C::ChaCha20Poly1305,
         iv: [u8; IV_LEN],
@@ -82,8 +84,10 @@ impl<C: CryptoProvider> Zeroize for AeadInstance<C> {
 
 /// RFC 8446 §5.5 conservative per-key record limit for AES-GCM (`2^24` records, well under `2^24.5`).
 pub const AES_GCM_MAX_RECORDS: u64 = 1u64 << 24;
+
 /// Conservative per-key record limit for ChaCha20-Poly1305 (`2^36` records).
 pub const CHACHA20_MAX_RECORDS: u64 = 1u64 << 36;
+
 /// Headroom reserved before `max_records()` so `TlsConn` proactively rotates keys via `KeyUpdate`.
 pub const KEY_UPDATE_HEADROOM: u64 = 1024;
 
@@ -135,6 +139,7 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
                 if let Some(src) = raw_key.get(..16) {
                     k16.copy_from_slice(src);
                 }
+
                 let c = C::Aes128Gcm::new(&k16);
                 k16.zeroize();
                 AeadInstance::Aes128Gcm { aead: c, iv }
@@ -144,6 +149,7 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
                 iv,
             },
         };
+
         Self { aead, seq: 0 }
     }
 
@@ -182,6 +188,7 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
                 *dst ^= s;
             }
         }
+
         nonce
     }
 
@@ -215,14 +222,17 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
         if plaintext_len > MAX_PLAINTEXT_LEN {
             return Err(RecordError::RecordOverflow);
         }
+
         if self.seq >= self.max_records() {
             return Err(RecordError::SequenceExhausted);
         }
+
         let inner_len = plaintext_len + 1;
         let encrypted_len = inner_len + AEAD_TAG_LEN;
         if encrypted_len > MAX_CIPHERTEXT_LEN {
             return Err(RecordError::RecordOverflow);
         }
+
         let total_wire = RECORD_HEADER_LEN + encrypted_len;
         if buf.len() < total_wire {
             return Err(RecordError::BufferTooSmall);
@@ -236,6 +246,7 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
         if let Some(hdr) = buf.get_mut(..RECORD_HEADER_LEN) {
             hdr.copy_from_slice(&aad);
         }
+
         let ct_pos = RECORD_HEADER_LEN + plaintext_len;
         let tag_pos = ct_pos + 1;
         if let Some(slot) = buf.get_mut(ct_pos) {
@@ -247,6 +258,7 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
             nonce.zeroize();
             return Err(RecordError::BufferTooSmall);
         };
+
         let tag_res = match &self.aead {
             AeadInstance::Aes256Gcm { aead, .. } => {
                 aead.encrypt_in_place_detached(&nonce, &aad, cipher_slice)
@@ -258,11 +270,13 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
                 aead.encrypt_in_place_detached(&nonce, &aad, cipher_slice)
             }
         };
+
         nonce.zeroize();
         let tag = tag_res.map_err(|_| RecordError::RecordOverflow)?;
         if let Some(tag_dst) = buf.get_mut(tag_pos..total_wire) {
             tag_dst.copy_from_slice(&tag);
         }
+
         self.seq = self.seq.wrapping_add(1);
         invariant!(total_wire == RECORD_HEADER_LEN + plaintext_len + 1 + AEAD_TAG_LEN);
         Ok(total_wire)
@@ -280,13 +294,16 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
         if plaintext.len() > MAX_PLAINTEXT_LEN {
             return Err(RecordError::RecordOverflow);
         }
+
         let total_wire = RECORD_HEADER_LEN + plaintext.len() + 1 + AEAD_TAG_LEN;
         if dst.len() < total_wire {
             return Err(RecordError::BufferTooSmall);
         }
+
         if let Some(out_pt) = dst.get_mut(RECORD_HEADER_LEN..RECORD_HEADER_LEN + plaintext.len()) {
             out_pt.copy_from_slice(plaintext);
         }
+
         self.seal_in_place(content_type, dst, plaintext.len())
     }
 
@@ -301,14 +318,17 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
         if plaintext.len() > MAX_PLAINTEXT_LEN {
             return Err(RecordError::RecordOverflow);
         }
+
         if self.seq >= self.max_records() {
             return Err(RecordError::SequenceExhausted);
         }
+
         let inner_len = plaintext.len() + 1;
         let encrypted_len = inner_len + AEAD_TAG_LEN;
         if encrypted_len > MAX_CIPHERTEXT_LEN {
             return Err(RecordError::RecordOverflow);
         }
+
         let total_wire = RECORD_HEADER_LEN + encrypted_len;
         if out.remaining() < total_wire {
             return Err(RecordError::BufferTooSmall);
@@ -323,11 +343,13 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
         if out.try_extend_copied(&aad).is_err() {
             return Err(RecordError::BufferTooSmall);
         }
+
         let body_start = out.len();
         if out.try_extend_copied(plaintext).is_err() || out.try_push(content_type as u8).is_err() {
             out.truncate(start);
             return Err(RecordError::BufferTooSmall);
         }
+
         let tag_pos = out.len();
         let mut nonce = self.record_nonce();
         let Some(cipher_slice) = out.as_mut_slice().get_mut(body_start..tag_pos) else {
@@ -335,6 +357,7 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
             out.truncate(start);
             return Err(RecordError::BufferTooSmall);
         };
+
         let tag_res = match &self.aead {
             AeadInstance::Aes256Gcm { aead, .. } => {
                 aead.encrypt_in_place_detached(&nonce, &aad, cipher_slice)
@@ -346,15 +369,18 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
                 aead.encrypt_in_place_detached(&nonce, &aad, cipher_slice)
             }
         };
+
         nonce.zeroize();
         let Ok(tag) = tag_res else {
             out.truncate(start);
             return Err(RecordError::RecordOverflow);
         };
+
         if out.try_extend_copied(&tag).is_err() {
             out.truncate(start);
             return Err(RecordError::BufferTooSmall);
         }
+
         self.seq = self.seq.wrapping_add(1);
         invariant!(out.len() == start + total_wire);
         Ok(total_wire)
@@ -371,9 +397,11 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
         if payload.len() > MAX_CIPHERTEXT_LEN {
             return Err(RecordError::RecordOverflow);
         }
+
         if payload.len() < AEAD_TAG_LEN + 1 {
             return Err(RecordError::BadRecordMac);
         }
+
         if self.seq >= self.max_records() {
             return Err(RecordError::SequenceExhausted);
         }
@@ -383,6 +411,7 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
         let Some(tag) = tag_slice.first_chunk::<AEAD_TAG_LEN>() else {
             return Err(RecordError::BadRecordMac);
         };
+
         let mut nonce = self.record_nonce();
 
         let res = match &self.aead {
@@ -396,10 +425,12 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
                 aead.decrypt_in_place_detached(&nonce, aad, cipher_slice, tag)
             }
         };
+
         nonce.zeroize();
         if res.is_err() {
             return Err(RecordError::BadRecordMac);
         }
+
         self.seq = self.seq.wrapping_add(1);
 
         // RFC 8446 §5.4: strip trailing zero padding bytes to find inner ContentType.
@@ -411,19 +442,24 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
                 let Some(ct) = ContentType::from_u8(b) else {
                     return Err(RecordError::InvalidInnerContentType);
                 };
+
                 if ct == ContentType::ChangeCipherSpec {
                     return Err(RecordError::InvalidInnerContentType);
                 }
+
                 if idx > MAX_PLAINTEXT_LEN {
                     return Err(RecordError::RecordOverflow);
                 }
+
                 // RFC 8446 §5.1: zero-length Handshake / Alert fragments are forbidden.
                 if idx == 0 && matches!(ct, ContentType::Handshake | ContentType::Alert) {
                     return Err(RecordError::UnexpectedZeroLength);
                 }
+
                 return Ok((ct, idx));
             }
         }
+
         Err(RecordError::InvalidInnerContentType)
     }
 
@@ -436,23 +472,28 @@ impl<C: CryptoProvider> RecordCipherWith<C> {
         let Some(hdr) = record.first_chunk::<RECORD_HEADER_LEN>().copied() else {
             return Err(RecordError::BadRecordMac);
         };
+
         let [ct_raw, v0, v1, l0, l1] = hdr;
         if ct_raw != ContentType::ApplicationData as u8
             || u16::from_be_bytes([v0, v1]) != LEGACY_VERSION_TLS12
         {
             return Err(RecordError::InvalidInnerContentType);
         }
+
         let rec_len = usize::from(u16::from_be_bytes([l0, l1]));
         if rec_len > MAX_CIPHERTEXT_LEN {
             return Err(RecordError::RecordOverflow);
         }
+
         let total = RECORD_HEADER_LEN + rec_len;
         if record.len() != total {
             return Err(RecordError::BadRecordMac);
         }
+
         let Some(payload) = record.get_mut(RECORD_HEADER_LEN..total) else {
             return Err(RecordError::BadRecordMac);
         };
+
         let (ct, pt_len) = self.open_record_in_place(&hdr, payload)?;
         let pt = record
             .get(RECORD_HEADER_LEN..RECORD_HEADER_LEN + pt_len)

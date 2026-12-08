@@ -239,39 +239,49 @@ impl Vec4 {
 
 impl Add for Vec2 {
     type Output = Self;
+
     #[inline]
     fn add(self, r: Self) -> Self {
         Self::new(self.x + r.x, self.y + r.y)
     }
 }
+
 impl Sub for Vec2 {
     type Output = Self;
+
     #[inline]
     fn sub(self, r: Self) -> Self {
         Self::new(self.x - r.x, self.y - r.y)
     }
 }
+
 impl Mul<f32> for Vec2 {
     type Output = Self;
+
     #[inline]
     fn mul(self, s: f32) -> Self {
         Self::new(self.x * s, self.y * s)
     }
 }
+
 impl Div<f32> for Vec2 {
     type Output = Self;
+
     #[inline]
     fn div(self, s: f32) -> Self {
         Self::new(self.x / s, self.y / s)
     }
 }
+
 impl Neg for Vec2 {
     type Output = Self;
+
     #[inline]
     fn neg(self) -> Self {
         Self::new(-self.x, -self.y)
     }
 }
+
 impl AddAssign for Vec2 {
     #[inline]
     fn add_assign(&mut self, r: Self) {
@@ -279,6 +289,7 @@ impl AddAssign for Vec2 {
         self.y += r.y;
     }
 }
+
 impl SubAssign for Vec2 {
     #[inline]
     fn sub_assign(&mut self, r: Self) {
@@ -286,6 +297,7 @@ impl SubAssign for Vec2 {
         self.y -= r.y;
     }
 }
+
 impl MulAssign<f32> for Vec2 {
     #[inline]
     fn mul_assign(&mut self, s: f32) {
@@ -296,34 +308,43 @@ impl MulAssign<f32> for Vec2 {
 
 impl Add for Vec3 {
     type Output = Self;
+
     #[inline]
     fn add(self, r: Self) -> Self {
         Self::new(self.x + r.x, self.y + r.y, self.z + r.z)
     }
 }
+
 impl Sub for Vec3 {
     type Output = Self;
+
     #[inline]
     fn sub(self, r: Self) -> Self {
         Self::new(self.x - r.x, self.y - r.y, self.z - r.z)
     }
 }
+
 impl Mul<f32> for Vec3 {
     type Output = Self;
+
     #[inline]
     fn mul(self, s: f32) -> Self {
         Self::new(self.x * s, self.y * s, self.z * s)
     }
 }
+
 impl Div<f32> for Vec3 {
     type Output = Self;
+
     #[inline]
     fn div(self, s: f32) -> Self {
         Self::new(self.x / s, self.y / s, self.z / s)
     }
 }
+
 impl Neg for Vec3 {
     type Output = Self;
+
     #[inline]
     fn neg(self) -> Self {
         Self::new(-self.x, -self.y, -self.z)
@@ -332,27 +353,34 @@ impl Neg for Vec3 {
 
 impl Add for Vec4 {
     type Output = Self;
+
     #[inline]
     fn add(self, r: Self) -> Self {
         Self::new(self.x + r.x, self.y + r.y, self.z + r.z, self.w + r.w)
     }
 }
+
 impl Sub for Vec4 {
     type Output = Self;
+
     #[inline]
     fn sub(self, r: Self) -> Self {
         Self::new(self.x - r.x, self.y - r.y, self.z - r.z, self.w - r.w)
     }
 }
+
 impl Mul<f32> for Vec4 {
     type Output = Self;
+
     #[inline]
     fn mul(self, s: f32) -> Self {
         Self::new(self.x * s, self.y * s, self.z * s, self.w * s)
     }
 }
+
 impl Neg for Vec4 {
     type Output = Self;
+
     #[inline]
     fn neg(self) -> Self {
         Self::new(-self.x, -self.y, -self.z, -self.w)
@@ -447,6 +475,7 @@ impl Mat3 {
         if det == 0.0 || !det.is_finite() {
             return None;
         }
+
         let inv_det = 1.0 / det;
         let c1 = self.z_axis.cross(self.x_axis);
         let c2 = self.x_axis.cross(self.y_axis);
@@ -526,6 +555,7 @@ impl Mat4 {
         let rcp_w = 1.0 / (right - left);
         let rcp_h = 1.0 / (top - bottom);
         let rcp_d = 1.0 / (near - far);
+
         Self::from_cols(
             Vec4::new(2.0 * rcp_w, 0.0, 0.0, 0.0),
             Vec4::new(0.0, 2.0 * rcp_h, 0.0, 0.0),
@@ -558,6 +588,7 @@ impl Mat4 {
         let f = (center - eye).normalize_or_zero();
         let s = f.cross(up).normalize_or_zero();
         let u = s.cross(f);
+
         Self::from_cols(
             Vec4::new(s.x, u.x, -f.x, 0.0),
             Vec4::new(s.y, u.y, -f.y, 0.0),
@@ -602,6 +633,7 @@ impl Mat4 {
             self.z_axis.truncate(),
             self.w_axis.truncate(),
         );
+
         let (x, y, z, w) = (self.x_axis.w, self.y_axis.w, self.z_axis.w, self.w_axis.w);
         let s = a.cross(b);
         let t = c.cross(d);
@@ -618,6 +650,7 @@ impl Mat4 {
             self.z_axis.truncate(),
             self.w_axis.truncate(),
         );
+
         let (x, y, z, w) = (self.x_axis.w, self.y_axis.w, self.z_axis.w, self.w_axis.w);
         let s = a.cross(b);
         let t = c.cross(d);
@@ -627,6 +660,7 @@ impl Mat4 {
         if det == 0.0 || !det.is_finite() {
             return None;
         }
+
         let inv_det = 1.0 / det;
         let s = s * inv_det;
         let t = t * inv_det;
@@ -864,6 +898,7 @@ impl Rect {
             x1: self.x1.min(other.x1),
             y1: self.y1.min(other.y1),
         };
+
         if r.is_empty() { None } else { Some(r) }
     }
 
@@ -873,9 +908,11 @@ impl Rect {
         if self.is_empty() {
             return other;
         }
+
         if other.is_empty() {
             return self;
         }
+
         Self {
             x0: self.x0.min(other.x0),
             y0: self.y0.min(other.y0),
@@ -992,6 +1029,7 @@ impl Transform2D {
         let p1 = self.transform_point(Point::new(r.x1, r.y0));
         let p2 = self.transform_point(Point::new(r.x0, r.y1));
         let p3 = self.transform_point(Point::new(r.x1, r.y1));
+
         Rect {
             x0: p0.x.min(p1.x).min(p2.x).min(p3.x),
             y0: p0.y.min(p1.y).min(p2.y).min(p3.y),
@@ -1012,6 +1050,7 @@ impl Transform2D {
         if det == 0.0 || !det.is_finite() {
             return None;
         }
+
         let inv = 1.0 / det;
         Some(Self {
             a: self.d * inv,

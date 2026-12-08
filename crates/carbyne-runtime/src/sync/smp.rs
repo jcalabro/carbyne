@@ -37,6 +37,7 @@ const SHARD_WAITER_CAPACITY: u32 = 1024;
 pub enum SleepDecision {
     /// No inbound SPSC messages or space-freed notifications are pending; caller may block in kernel.
     CanPark,
+
     /// Inbound work or shutdown arrived concurrently; caller must abort blocking and drain next tick.
     AbortDrain,
 }
@@ -46,8 +47,10 @@ pub enum SleepDecision {
 pub enum SmpSendError<M> {
     /// Target `ShardId` is out of bounds (`>= num_shards`) or caller lacked task context.
     InvalidTarget(M),
+
     /// `Deadline` expired while the bounded `(src -> dst)` SPSC ring remained full; returns `M` intact.
     TimedOut(M),
+
     /// [`SmpMesh::request_shutdown`] fired while the bounded `(src -> dst)` SPSC ring remained full;
     /// returns `M` intact so callers never deadlock at shutdown.
     Shutdown(M),
@@ -97,6 +100,7 @@ unsafe fn wake_shard_state_key(state_ptr: *const (), key: SlotKey) -> bool {
     if state_ptr.is_null() {
         return false;
     }
+
     // SAFETY: `state_ptr` points to live `ShardState` while the owning `SmpSendFuture` /
     // `SmpRecvFuture` is parked (removed synchronously in `Future::drop` before `'ctx` ends).
     let ctx = unsafe { ShardCtx::from_raw_state_ptr(state_ptr) };
@@ -134,8 +138,10 @@ impl WaiterQueue {
                 node.task_key = task_key;
                 return true;
             }
+
             *existing = None;
         }
+
         let prev_tail = self.tail;
         let Ok(slot) = pool.try_insert(WaiterNode {
             state_ptr: ctx.raw_state_ptr(),
@@ -146,6 +152,7 @@ impl WaiterQueue {
         }) else {
             return false;
         };
+
         if let Some(pt) = prev_tail {
             if let Some(pnode) = pool.get_mut(pt) {
                 pnode.next = Some(slot);
@@ -153,6 +160,7 @@ impl WaiterQueue {
         } else {
             self.head = Some(slot);
         }
+
         self.tail = Some(slot);
         *existing = Some(slot);
         true
@@ -162,6 +170,7 @@ impl WaiterQueue {
         let Some(removed) = pool.remove(slot) else {
             return;
         };
+
         if let Some(prev) = removed.prev {
             if let Some(pnode) = pool.get_mut(prev) {
                 pnode.next = removed.next;
@@ -169,6 +178,7 @@ impl WaiterQueue {
         } else {
             self.head = removed.next;
         }
+
         if let Some(next) = removed.next {
             if let Some(nnode) = pool.get_mut(next) {
                 nnode.prev = removed.prev;
@@ -183,10 +193,12 @@ impl WaiterQueue {
         let mut count = 0usize;
         let mut cur_opt = self.head.take();
         self.tail = None;
+
         while let Some(cur) = cur_opt {
             let Some(node) = pool.remove(cur) else {
                 break;
             };
+
             cur_opt = node.next;
             // SAFETY: `node` was registered by a live parked future on this shard.
             let ok = unsafe { (node.wake_fn)(node.state_ptr, node.task_key) };
@@ -194,6 +206,7 @@ impl WaiterQueue {
                 count += 1;
             }
         }
+
         count
     }
 
@@ -204,6 +217,7 @@ impl WaiterQueue {
             let Some(node) = pool.remove(cur) else {
                 break;
             };
+
             cur_opt = node.next;
         }
     }
@@ -275,8 +289,10 @@ struct ShardNode<'a> {
     claimed: AtomicBool,
     auto_flush_bound: AtomicBool,
     ring_fd: AtomicI32,
+
     #[cfg(target_os = "linux")]
     remote_wake: AtomicPtr<RemoteWakeHandle>,
+
     wakeups_received: AtomicU64,
     _pad_shared: [u8; 80],
     dirty_outbound: Cell<u64>,
@@ -370,6 +386,7 @@ impl<M> SmpMesh<'_, M> {
         } else {
             num_shards as usize
         };
+
         let cap = (if ring_capacity < 2 { 2 } else { ring_capacity }).next_power_of_two() as usize;
         let chans = n.saturating_mul(n);
         let line_bytes = chans.saturating_mul(512);
@@ -389,6 +406,7 @@ impl<M> SmpMesh<'_, M> {
         if src.as_u16() >= self.num_shards || dst.as_u16() >= self.num_shards {
             return None;
         }
+
         let n = self.num_shards as usize;
         Some(src.as_usize() * n + dst.as_usize())
     }
@@ -478,6 +496,7 @@ impl<M> SmpMesh<'_, M> {
         // SAFETY: `[start .. start + first)` is producer-owned within `[0..cap]`.
         let dst0 = unsafe { self.ring_span_mut(chan_idx, start, first) };
         write_copy_span(dst0, src0);
+
         if !src1.is_empty() {
             // SAFETY: `[0 .. src1.len())` is producer-owned wraparound span within `[0..cap]`.
             let dst1 = unsafe { self.ring_span_mut(chan_idx, 0, src1.len()) };
@@ -500,10 +519,12 @@ impl<M> SmpMesh<'_, M> {
         let (dst0, dst1) = dst.split_at_mut(first);
         // SAFETY: `[start .. start + first)` holds initialized consumer-owned slots.
         let src0 = unsafe { self.ring_span_ref(chan_idx, start, first) };
+
         for (d, s) in dst0.iter_mut().zip(src0.iter()) {
             // SAFETY: Slot was initialized by producer and is read once.
             let _ = d.write(unsafe { s.assume_init_read() });
         }
+
         if !dst1.is_empty() {
             // SAFETY: `[0 .. dst1.len())` holds initialized wraparound consumer-owned slots.
             let src1 = unsafe { self.ring_span_ref(chan_idx, 0, dst1.len()) };
@@ -530,10 +551,12 @@ impl<M> SmpMesh<'_, M> {
         let second = count - first;
         // SAFETY: `[start .. start + first)` holds initialized consumer-owned slots.
         let src0 = unsafe { self.ring_span_ref(chan_idx, start, first) };
+
         for s in src0 {
             // SAFETY: Slot was initialized by producer and is moved out once.
             f(unsafe { s.assume_init_read() });
         }
+
         if second > 0 {
             // SAFETY: `[0 .. second)` holds initialized wraparound consumer-owned slots.
             let src1 = unsafe { self.ring_span_ref(chan_idx, 0, second) };
@@ -557,10 +580,12 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         if num_shards == 0 || (num_shards as usize) > MAX_SHARDS {
             return Err(AllocError::LayoutOverflow);
         }
+
         let raw_cap = ring_capacity.max(2);
         if raw_cap > (1u32 << 24) {
             return Err(AllocError::LayoutOverflow);
         }
+
         let cap = raw_cap.next_power_of_two();
         let n = num_shards as usize;
         let chan_count = n.checked_mul(n).ok_or(AllocError::LayoutOverflow)?;
@@ -574,6 +599,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         let raw_ring_bytes = (cap as usize)
             .checked_mul(elem_size)
             .ok_or(AllocError::LayoutOverflow)?;
+
         let ring_byte_stride = if elem_size == 0 {
             0
         } else {
@@ -582,6 +608,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
                 .ok_or(AllocError::LayoutOverflow)?)
                 & !(stride_granularity - 1)
         };
+
         let total_slot_bytes = chan_count
             .checked_mul(ring_byte_stride)
             .ok_or(AllocError::LayoutOverflow)?;
@@ -594,6 +621,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
             for _ in 0..n {
                 let _ = SlotMap::<WaiterNode>::new_in(&mut probe, SHARD_WAITER_CAPACITY)?;
             }
+
             let _ = probe.alloc_uninit::<AtomicBool>(1)?;
             if total_slot_bytes > 0 {
                 let _ = probe.split_raw(total_slot_bytes, slot_align)?;
@@ -609,6 +637,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
             busy: Cell::new(false),
             send_waiters: Cell::new(WaiterQueue::new()),
         })?;
+
         let consumers = arena.alloc_with(chan_count, |_| ConsumerLine {
             head_published: AtomicU32::new(0),
             sender_waiting: AtomicBool::new(false),
@@ -639,6 +668,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
                 waiter_pool: RefCell::new(wpool),
             });
         }
+
         let shards: &'a [ShardNode<'a>] = shards_vec.into_slice();
 
         let shutdown_flag = arena.alloc_val(AtomicBool::new(false))?;
@@ -672,6 +702,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         if node.claimed.swap(true, Ordering::AcqRel) {
             return None;
         }
+
         Some(SmpEndpoint {
             mesh: self,
             shard,
@@ -710,9 +741,11 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         let Some(node) = self.shards.get(dst.as_usize()) else {
             return;
         };
+
         if node.sleep_state.load(Ordering::SeqCst) != STATE_SLEEPING {
             return;
         }
+
         if node
             .sleep_state
             .compare_exchange(
@@ -725,6 +758,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         {
             return;
         }
+
         let _ = node.wakeups_received.fetch_add(1, Ordering::Relaxed);
         self.force_wake_claimed_node(node);
     }
@@ -744,6 +778,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
                 }
             }
         }
+
         let _ = node.sleep_state.wake_one();
     }
 
@@ -761,9 +796,11 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         let Some(node) = self.shards.get(dst.as_usize()) else {
             return;
         };
+
         if node.sleep_state.load(Ordering::SeqCst) != STATE_SLEEPING {
             return;
         }
+
         if node
             .sleep_state
             .compare_exchange(
@@ -776,6 +813,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         {
             return;
         }
+
         let _ = node.wakeups_received.fetch_add(1, Ordering::Relaxed);
 
         // Prefer zero-extra-syscall in-ring `IORING_OP_MSG_RING` when supported and SQ has space;
@@ -784,6 +822,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
         if rfd >= 0 && sender_ring.push_wakeup_msg_ring(Fd::from_raw(rfd), dst.as_u16()) {
             return;
         }
+
         self.force_wake_claimed_node(node);
     }
 }
@@ -794,6 +833,7 @@ impl<M> Drop for SmpMesh<'_, M> {
         if !needs_drop::<M>() || size_of::<M>() == 0 {
             return;
         }
+
         let n = self.num_shards as usize;
         let chan_count = n.saturating_mul(n);
         for c_idx in 0..chan_count {
@@ -801,6 +841,7 @@ impl<M> Drop for SmpMesh<'_, M> {
             else {
                 continue;
             };
+
             let tail = prod.local_tail.get();
             let mut head = cons.local_head.get();
             while head != tail {
@@ -809,6 +850,7 @@ impl<M> Drop for SmpMesh<'_, M> {
                 unsafe {
                     ptr::drop_in_place(slot_p.cast::<M>());
                 }
+
                 head = head.wrapping_add(1);
             }
         }
@@ -846,14 +888,17 @@ impl<M> Drop for SmpEndpoint<'_, '_, M> {
             clear_all_in_cell(&node.any_recv_waiters, &mut wpool);
             let n = self.mesh.num_shards as usize;
             let me = self.shard.as_usize();
+
             for peer in 0..n {
                 if let Some(prod) = self.mesh.producers.get(me * n + peer) {
                     clear_all_in_cell(&prod.send_waiters, &mut wpool);
                 }
+
                 if let Some(cons) = self.mesh.consumers.get(peer * n + me) {
                     clear_all_in_cell(&cons.recv_waiters, &mut wpool);
                 }
             }
+
             drop(wpool);
             node.claimed.store(false, Ordering::Release);
         }
@@ -913,11 +958,13 @@ impl<'mesh, 'a, M: Send + 'a> SmpEndpoint<'mesh, 'a, M> {
         if local.prepare_sleep() == SleepDecision::AbortDrain {
             return;
         }
+
         if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
             let _ = node
                 .sleep_state
                 .wait_nanos(STATE_SLEEPING, timeout.map(Duration::as_nanos));
         }
+
         local.finish_sleep();
     }
 }
@@ -1041,6 +1088,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(c_idx) = self.mesh.chan_idx(self.shard, dst) else {
             return Err(FullError(msg));
         };
+
         let (Some(prod), Some(cons), Some(my_node)) = (
             self.mesh.producers.get(c_idx),
             self.mesh.consumers.get(c_idx),
@@ -1068,6 +1116,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         unsafe {
             ptr::write(slot_p, MaybeUninit::new(msg));
         }
+
         prod.local_tail.set(tail.wrapping_add(1));
         my_node
             .dirty_outbound
@@ -1096,9 +1145,11 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         if count == 0 {
             return 0;
         }
+
         let Some(c_idx) = self.mesh.chan_idx(self.shard, dst) else {
             return 0;
         };
+
         let (Some(prod), Some(cons), Some(my_node)) = (
             self.mesh.producers.get(c_idx),
             self.mesh.consumers.get(c_idx),
@@ -1115,6 +1166,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let mut cached_head = prod.cached_head.get();
         let cap = self.mesh.ring_cap;
         let mut free = cap.saturating_sub(tail.wrapping_sub(cached_head)) as usize;
+
         if free < count {
             cached_head = cons.head_published.load(Ordering::Acquire);
             prod.cached_head.set(cached_head);
@@ -1153,9 +1205,11 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         if count == 0 {
             return 0;
         }
+
         let Some(c_idx) = self.mesh.chan_idx(self.shard, dst) else {
             return 0;
         };
+
         let (Some(prod), Some(cons)) = (
             self.mesh.producers.get(c_idx),
             self.mesh.consumers.get(c_idx),
@@ -1171,6 +1225,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let mut cached_head = prod.cached_head.get();
         let cap = self.mesh.ring_cap;
         let mut free = cap.saturating_sub(tail.wrapping_sub(cached_head)) as usize;
+
         if free < count {
             cached_head = cons.head_published.load(Ordering::Acquire);
             prod.cached_head.set(cached_head);
@@ -1208,9 +1263,11 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         if count == 0 {
             return 0;
         }
+
         let Some(c_idx) = self.mesh.chan_idx(self.shard, dst) else {
             return 0;
         };
+
         let (Some(prod), Some(cons)) = (
             self.mesh.producers.get(c_idx),
             self.mesh.consumers.get(c_idx),
@@ -1228,6 +1285,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             .mesh
             .ring_cap
             .saturating_sub(tail.wrapping_sub(cached_head))) as usize;
+
         if free < count {
             cached_head = cons.head_published.load(Ordering::Acquire);
             prod.cached_head.set(cached_head);
@@ -1247,11 +1305,13 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             let Some(val) = gen_fn(written) else {
                 break;
             };
+
             let slot_p = self.mesh.slot_ptr(c_idx, tail);
             // SAFETY: `written < free` guarantees exclusive write to uninitialized ring slot.
             unsafe {
                 ptr::write(slot_p, MaybeUninit::new(val));
             }
+
             tail = tail.wrapping_add(1);
             written += 1;
         }
@@ -1262,6 +1322,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             prod.tail_published.store(tail, Ordering::Release);
             self.notify_peer_after_publish(dst, None);
         }
+
         written
     }
 
@@ -1274,10 +1335,12 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return 0;
         };
+
         let mut dirty = my_node.dirty_outbound.replace(0);
         if dirty == 0 {
             return 0;
         }
+
         let mut committed_msgs = 0usize;
         while dirty != 0 {
             let dst_idx = dirty.trailing_zeros() as u16;
@@ -1285,6 +1348,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             committed_msgs =
                 committed_msgs.wrapping_add(self.commit_peer(ShardId::new(dst_idx), None));
         }
+
         committed_msgs
     }
 
@@ -1296,10 +1360,12 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return 0;
         };
+
         let mut dirty = my_node.dirty_outbound.replace(0);
         if dirty == 0 {
             return 0;
         }
+
         let mut committed_msgs = 0usize;
         while dirty != 0 {
             let dst_idx = dirty.trailing_zeros() as u16;
@@ -1307,6 +1373,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             committed_msgs = committed_msgs
                 .wrapping_add(self.commit_peer(ShardId::new(dst_idx), Some(&mut *ring)));
         }
+
         committed_msgs
     }
 
@@ -1315,15 +1382,18 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(c_idx) = self.mesh.chan_idx(self.shard, dst) else {
             return 0;
         };
+
         let Some(prod) = self.mesh.producers.get(c_idx) else {
             return 0;
         };
+
         let tail = prod.local_tail.get();
         let prev = prod.committed_tail.get();
         let delta = tail.wrapping_sub(prev) as usize;
         if delta == 0 {
             return 0;
         }
+
         prod.committed_tail.set(tail);
         prod.tail_published.store(tail, Ordering::Release);
         self.notify_peer_after_publish(dst, ring);
@@ -1335,6 +1405,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(dst_node) = self.mesh.shards.get(dst.as_usize()) else {
             return;
         };
+
         let my_bit = 1u64 << self.shard.as_u16();
         if (dst_node.pending_senders_mask.load(Ordering::Relaxed) & my_bit) == 0 {
             let _ = dst_node
@@ -1351,14 +1422,17 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
                     .fetch_or(my_bit, Ordering::SeqCst);
             }
         }
+
         if dst == self.shard {
             return;
         }
+
         #[cfg(target_os = "linux")]
         if let Some(r) = ring {
             self.mesh.wake_shard_via_ring(dst, r);
             return;
         }
+
         let _ = ring;
         self.mesh.wake_shard_direct(dst);
     }
@@ -1387,6 +1461,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let _ = self.drain_from(src, 1, |m| {
             out = Some(m);
         });
+
         out
     }
 
@@ -1402,9 +1477,11 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         if max_items == 0 {
             return 0;
         }
+
         let Some(c_idx) = self.mesh.chan_idx(src, self.shard) else {
             return 0;
         };
+
         let (Some(prod), Some(cons)) = (
             self.mesh.producers.get(c_idx),
             self.mesh.consumers.get(c_idx),
@@ -1419,11 +1496,13 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let head = cons.local_head.get();
         let mut cached_tail = cons.cached_tail.get();
         let mut avail = cached_tail.wrapping_sub(head) as usize;
+
         if avail < max_items {
             cached_tail = prod.tail_published.load(Ordering::Acquire);
             if cached_tail == head {
                 return 0;
             }
+
             cons.cached_tail.set(cached_tail);
             avail = cached_tail.wrapping_sub(head) as usize;
         }
@@ -1474,9 +1553,11 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         if max_items == 0 {
             return &mut [];
         }
+
         let Some(c_idx) = self.mesh.chan_idx(src, self.shard) else {
             return &mut [];
         };
+
         let (Some(prod), Some(cons)) = (
             self.mesh.producers.get(c_idx),
             self.mesh.consumers.get(c_idx),
@@ -1491,6 +1572,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let head = cons.local_head.get();
         let mut cached_tail = cons.cached_tail.get();
         let mut avail = cached_tail.wrapping_sub(head) as usize;
+
         if avail < max_items {
             cached_tail = prod.tail_published.load(Ordering::Acquire);
             cons.cached_tail.set(cached_tail);
@@ -1503,6 +1585,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let to_read = avail.min(max_items);
         let start = (head & self.mesh.ring_mask) as usize;
         let init_prefix = dst.get_mut(..to_read).unwrap_or(&mut []);
+
         // SAFETY: `to_read <= avail` guarantees initialized consumer-owned slots starting at `start`.
         unsafe {
             self.mesh
@@ -1542,9 +1625,11 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         if max_items == 0 {
             return 0;
         }
+
         let Some(c_idx) = self.mesh.chan_idx(src, self.shard) else {
             return 0;
         };
+
         let (Some(prod), Some(cons)) = (
             self.mesh.producers.get(c_idx),
             self.mesh.consumers.get(c_idx),
@@ -1559,6 +1644,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let head = cons.local_head.get();
         let mut cached_tail = cons.cached_tail.get();
         let mut avail = cached_tail.wrapping_sub(head) as usize;
+
         if avail < max_items {
             cached_tail = prod.tail_published.load(Ordering::Acquire);
             cons.cached_tail.set(cached_tail);
@@ -1606,6 +1692,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         if n == 0 {
             return None;
         }
+
         let start = my_node.rr_cursor.get() % n;
         for step in 0..n {
             let cand = ShardId::new((start + step) % n);
@@ -1614,6 +1701,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
                 return Some((cand, msg));
             }
         }
+
         None
     }
 
@@ -1625,6 +1713,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return 0;
         };
+
         let mut woken = 0usize;
         let n = self.mesh.num_shards as usize;
         let me = self.shard.as_usize();
@@ -1669,6 +1758,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
                 if let Some(cons) = self.mesh.consumers.get(peer_idx * n + me) {
                     woken = woken.wrapping_add(wake_all_in_cell(&cons.recv_waiters, &mut wpool));
                 }
+
                 if let Some(prod) = self.mesh.producers.get(me * n + peer_idx) {
                     woken = woken.wrapping_add(wake_all_in_cell(&prod.send_waiters, &mut wpool));
                 }
@@ -1684,6 +1774,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return false;
         };
+
         my_node.dirty_outbound.get() != 0
             || my_node.pending_senders_mask.load(Ordering::Acquire) != 0
             || my_node.space_freed_mask.load(Ordering::Acquire) != 0
@@ -1699,6 +1790,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
             return SleepDecision::CanPark;
         };
+
         if my_node.pending_senders_mask.load(Ordering::Acquire) != 0
             || my_node.space_freed_mask.load(Ordering::Acquire) != 0
             || self.mesh.shutdown_flag.load(Ordering::Acquire)
@@ -1817,6 +1909,7 @@ impl<M> SmpSendFuture<'_, '_, '_, '_, M> {
         if let Some(tok) = self.timer_tok.take() {
             self.ctx.cancel_timer(tok);
         }
+
         if let Some(slot) = self.parked_slot.take()
             && let Some(c_idx) = self.local.mesh.chan_idx(self.local.shard, self.dst)
             && let (Some(prod), Some(my_node)) = (
@@ -1845,6 +1938,7 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
         let Some(m) = this.msg.take() else {
             return Poll::Ready(Ok(()));
         };
+
         if this.ctx.shard_id() != this.local.shard {
             return Poll::Ready(Err(SmpSendError::InvalidTarget(m)));
         }
@@ -1864,6 +1958,7 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                 {
                     let _ = this.local.commit_peer(this.dst, None);
                 }
+
                 this.cleanup_wait();
                 this.ctx.set_current_wait_reason(WaitReason::NONE);
                 Poll::Ready(Ok(()))
@@ -1874,6 +1969,7 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                     this.ctx.set_current_wait_reason(WaitReason::NONE);
                     return Poll::Ready(Err(SmpSendError::Shutdown(unmoved)));
                 }
+
                 if let Some(dl) = this.deadline {
                     let fired = this
                         .timer_tok
@@ -1881,15 +1977,18 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                     if fired {
                         this.timer_tok = None;
                     }
+
                     if fired || dl.is_expired(this.ctx.now()) {
                         this.cleanup_wait();
                         this.ctx.set_current_wait_reason(WaitReason::NONE);
                         return Poll::Ready(Err(SmpSendError::TimedOut(unmoved)));
                     }
                 }
+
                 let Some(tk) = this.ctx.current_task_key() else {
                     return Poll::Ready(Err(SmpSendError::InvalidTarget(unmoved)));
                 };
+
                 let (Some(prod), Some(cons), Some(my_node)) = (
                     this.local.mesh.producers.get(c_idx),
                     this.local.mesh.consumers.get(c_idx),
@@ -1906,6 +2005,7 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                         sw.register(&mut wpool, &mut this.parked_slot, this.ctx, tk)
                     })
                 };
+
                 if !registered {
                     cx.waker().wake_by_ref();
                 }
@@ -1920,6 +2020,7 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                 let fresh_head = cons.head_published.load(Ordering::SeqCst);
                 let cur_tail = prod.local_tail.get();
                 let mut msg_to_park = unmoved;
+
                 if cur_tail.wrapping_sub(fresh_head) < this.local.mesh.ring_cap {
                     match this.local.stage_send(this.dst, msg_to_park) {
                         Ok(()) => {
@@ -1932,12 +2033,14 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                             {
                                 let _ = this.local.commit_peer(this.dst, None);
                             }
+
                             this.cleanup_wait();
                             // Only clear `sender_waiting` if NO other sender futures remain parked
                             // on this channel (avoiding stranding sibling sender tasks!).
                             if prod.send_waiters.get().is_empty() {
                                 cons.sender_waiting.store(false, Ordering::SeqCst);
                             }
+
                             this.ctx.set_current_wait_reason(WaitReason::NONE);
                             return Poll::Ready(Ok(()));
                         }
@@ -1994,6 +2097,7 @@ impl<M> SmpRecvFuture<'_, '_, '_, '_, M> {
         if let Some(tok) = self.timer_tok.take() {
             self.ctx.cancel_timer(tok);
         }
+
         if let Some(slot) = self.parked_slot.take()
             && let Some(c_idx) = self.local.mesh.chan_idx(self.src, self.local.shard)
             && let (Some(cons), Some(my_node)) = (
@@ -2021,6 +2125,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
         if this.ctx.shard_id() != this.local.shard {
             return Poll::Ready(Err(Errno::EINVAL));
         }
+
         let Some(c_idx) = this.local.mesh.chan_idx(this.src, this.local.shard) else {
             return Poll::Ready(Err(Errno::EINVAL));
         };
@@ -2030,11 +2135,13 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
             this.ctx.set_current_wait_reason(WaitReason::NONE);
             return Poll::Ready(Ok(msg));
         }
+
         if this.local.mesh.is_shutdown_requested() {
             this.cleanup_wait();
             this.ctx.set_current_wait_reason(WaitReason::NONE);
             return Poll::Ready(Err(Errno::ECANCELED));
         }
+
         if let Some(dl) = this.deadline {
             let fired = this
                 .timer_tok
@@ -2042,15 +2149,18 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
             if fired {
                 this.timer_tok = None;
             }
+
             if fired || dl.is_expired(this.ctx.now()) {
                 this.cleanup_wait();
                 this.ctx.set_current_wait_reason(WaitReason::NONE);
                 return Poll::Ready(Err(Errno::ETIMEDOUT));
             }
         }
+
         let Some(tk) = this.ctx.current_task_key() else {
             return Poll::Ready(Err(Errno::EINVAL));
         };
+
         let (Some(cons), Some(my_node)) = (
             this.local.mesh.consumers.get(c_idx),
             this.local.mesh.shards.get(this.local.shard.as_usize()),
@@ -2064,6 +2174,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
                 rw.register(&mut wpool, &mut this.parked_slot, this.ctx, tk)
             })
         };
+
         if !registered {
             cx.waker().wake_by_ref();
         }
@@ -2073,6 +2184,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
             this.ctx.set_current_wait_reason(WaitReason::NONE);
             return Poll::Ready(Ok(msg));
         }
+
         if this.local.mesh.is_shutdown_requested() {
             this.cleanup_wait();
             this.ctx.set_current_wait_reason(WaitReason::NONE);
@@ -2091,6 +2203,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
                 }
             }
         }
+
         this.ctx
             .set_current_wait_reason(WaitReason::smp_call(this.src.as_u16()));
         Poll::Pending
@@ -2121,6 +2234,7 @@ impl<M> SmpRecvAnyFuture<'_, '_, '_, '_, M> {
         if let Some(tok) = self.timer_tok.take() {
             self.ctx.cancel_timer(tok);
         }
+
         if let Some(slot) = self.parked_slot.take()
             && let Some(my_node) = self.local.mesh.shards.get(self.local.shard.as_usize())
         {
@@ -2150,11 +2264,13 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
             this.ctx.set_current_wait_reason(WaitReason::NONE);
             return Poll::Ready(Ok(pair));
         }
+
         if this.local.mesh.is_shutdown_requested() {
             this.cleanup_wait();
             this.ctx.set_current_wait_reason(WaitReason::NONE);
             return Poll::Ready(Err(Errno::ECANCELED));
         }
+
         if let Some(dl) = this.deadline {
             let fired = this
                 .timer_tok
@@ -2162,15 +2278,18 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
             if fired {
                 this.timer_tok = None;
             }
+
             if fired || dl.is_expired(this.ctx.now()) {
                 this.cleanup_wait();
                 this.ctx.set_current_wait_reason(WaitReason::NONE);
                 return Poll::Ready(Err(Errno::ETIMEDOUT));
             }
         }
+
         let Some(tk) = this.ctx.current_task_key() else {
             return Poll::Ready(Err(Errno::EINVAL));
         };
+
         let Some(my_node) = this.local.mesh.shards.get(this.local.shard.as_usize()) else {
             return Poll::Ready(Err(Errno::EINVAL));
         };
@@ -2181,6 +2300,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
                 aw.register(&mut wpool, &mut this.parked_slot, this.ctx, tk)
             })
         };
+
         if !registered {
             cx.waker().wake_by_ref();
         }
@@ -2190,6 +2310,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
             this.ctx.set_current_wait_reason(WaitReason::NONE);
             return Poll::Ready(Ok(pair));
         }
+
         if this.local.mesh.is_shutdown_requested() {
             this.cleanup_wait();
             this.ctx.set_current_wait_reason(WaitReason::NONE);
@@ -2208,6 +2329,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
                 }
             }
         }
+
         this.ctx
             .set_current_wait_reason(WaitReason::smp_call(u16::MAX));
         Poll::Pending

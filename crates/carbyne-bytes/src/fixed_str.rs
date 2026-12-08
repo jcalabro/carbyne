@@ -105,6 +105,7 @@ impl<'a> FixedStr<'a> {
         while take > 0 && !s.is_char_boundary(take) {
             take = take.wrapping_sub(1);
         }
+
         if let Some(prefix) = s.as_bytes().get(..take) {
             self.0.put_slice_partial(prefix)
         } else {
@@ -148,9 +149,11 @@ impl<'a> FixedStr<'a> {
         if new_len >= self.len() {
             return true;
         }
+
         if !self.as_str().is_char_boundary(new_len) {
             return false;
         }
+
         self.0.truncate(new_len);
         true
     }

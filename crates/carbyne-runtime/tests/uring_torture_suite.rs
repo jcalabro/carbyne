@@ -41,9 +41,11 @@ impl<T: Copy> LocalVal<T> {
     const fn new(val: T) -> Self {
         Self(Cell::new(val))
     }
+
     const fn get(&self) -> T {
         self.0.get()
     }
+
     fn set(&self, val: T) {
         self.0.set(val);
     }
@@ -70,6 +72,7 @@ fn map_arena_mem(bytes: usize, args: ProcessArgs) -> MemoryMap {
     let Ok(m) = MemoryMap::with_config(bytes, cfg) else {
         fail(10, b"MemoryMap::with_config failed");
     };
+
     m
 }
 
@@ -85,6 +88,7 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
     let clock = OsClock::from_args(args);
     let shard_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x5400_0001));
     let r_cfg = UringReactorConfig::new(shard_cfg).with_cap_mask(KernelCapMask::SIMULATE_ENOSYS);
+
     match UringReactor::new_in(&mut arena, clock, r_cfg) {
         Err(RuntimeError::UnsupportedKernel) => {}
         _ => fail(11, b"expected UnsupportedKernel on SIMULATE_ENOSYS"),
@@ -103,6 +107,7 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
     let Ok(mut pbuf) = ProvidedBufGroup::new_unregistered_in(&mut arena, 16, 0, true) else {
         fail(13, b"ProvidedBufGroup::new_unregistered_in failed");
     };
+
     let mut dummy_slab = [0u8; 64];
     for fill_i in 0..16u16 {
         if !pbuf.try_publish_one(fill_i, dummy_slab.as_mut_ptr(), 64) {
@@ -112,27 +117,32 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
             );
         }
     }
+
     if pbuf.try_publish_one(16, dummy_slab.as_mut_ptr(), 64) {
         fail(
             14,
             b"ProvidedBufGroup::try_publish_one accepted past capacity!",
         );
     }
+
     for _ in 0..16 {
         pbuf.retire_mock_slot();
     }
+
     for step in 16..1040u32 {
         #[allow(clippy::cast_possible_truncation)]
         let bid = (step & 0x3FF) as u16;
         if !pbuf.try_publish_one(bid, dummy_slab.as_mut_ptr(), 64) {
             fail(14, b"ProvidedBufGroup::try_publish_one wrap failed");
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let expected_tail = step.wrapping_add(1) as u16;
         let slot = (step & 15) as u16;
         let Some((obs_tail, obs_addr, obs_len, obs_bid)) = pbuf.debug_slot(slot) else {
             fail(14, b"ProvidedBufGroup::debug_slot returned None");
         };
+
         if obs_tail != expected_tail
             || obs_addr != dummy_slab.as_ptr().addr() as u64
             || obs_len != 64
@@ -140,6 +150,7 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
         {
             fail(15, b"ProvidedBufGroup slot 0 tail/field corruption");
         }
+
         pbuf.retire_mock_slot();
     }
 
@@ -148,6 +159,7 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
         let Ok(mut mock) = MockSharedRing::new_in(&mut arena, 16, 32, with_arr) else {
             fail(16, b"MockSharedRing::new_in failed");
         };
+
         let rounds = if cfg!(miri) { 64u32 } else { 512u32 };
         for r in 0..rounds {
             for k in 0..16u32 {
@@ -159,34 +171,42 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
                     user_data: tag,
                     ..IoUringSqe::zeroed()
                 };
+
                 if !mock.push_sqe(sqe) {
                     fail(17, b"MockSharedRing::push_sqe unexpectedly full");
                 }
             }
+
             if mock.push_sqe(IoUringSqe::zeroed()) {
                 fail(18, b"MockSharedRing::push_sqe accepted past sq_entries");
             }
+
             if mock.flush_sq() != 16 {
                 fail(19, b"MockSharedRing::flush_sq mismatch");
             }
+
             let handled = mock.simulate_kernel_turn(|sqe| IoUringCqe {
                 user_data: sqe.user_data,
                 #[allow(clippy::cast_possible_wrap)]
                 res: sqe.len as i32,
                 flags: 0,
             });
+
             if handled != 16 {
                 fail(20, b"MockSharedRing::simulate_kernel_turn mismatch");
             }
+
             for k in 0..16u32 {
                 let tag = (u64::from(r) << 8) | u64::from(k);
                 let Some(cqe) = mock.pop_cqe() else {
                     fail(21, b"MockSharedRing::pop_cqe missing CQE");
                 };
+
                 if cqe.user_data != tag || cqe.result != Ok(r.wrapping_add(k)) {
                     fail(22, b"MockSharedRing CQE payload mismatch");
                 }
             }
+
             if mock.pop_cqe().is_some() {
                 fail(23, b"MockSharedRing extra CQE");
             }
@@ -202,9 +222,11 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
         write_weight_pct: 200,
         fsync_virtual_bytes: 16_384,
     };
+
     let Ok(mut ds) = DiskIoScheduler::new_in(&mut arena, 128, shares::DEFAULT, ds_cfg) else {
         fail(24, b"DiskIoScheduler::new_in failed");
     };
+
     let bg_grp = SchedGroupId::from_raw(1).unwrap_or(SchedGroupId::DEFAULT);
     let rt_grp = SchedGroupId::from_raw(2).unwrap_or(SchedGroupId::DEFAULT);
     ds.set_group_shares(bg_grp, shares::BACKGROUND);
@@ -213,11 +235,13 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
     let Ok(mut dummy_slots) = SlotMap::<u8>::new_in(&mut arena, 128) else {
         fail(25, b"SlotMap::new_in failed");
     };
+
     let mut bg_keys = [None; 32];
     for slot in &mut bg_keys {
         let Ok(k) = dummy_slots.try_insert(1) else {
             fail(26, b"dummy_slots full");
         };
+
         *slot = Some(k);
         let sub = Submission::new(OpDescriptor::WriteAt {
             handle: RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(3)),
@@ -235,9 +259,11 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
     let Some(first_bg) = ds.pop_admissible() else {
         fail(28, b"expected 1st bg op");
     };
+
     let Some(second_bg) = ds.pop_admissible() else {
         fail(29, b"expected 2nd bg op");
     };
+
     if ds.pop_admissible().is_some() {
         fail(30, b"DiskIoScheduler exceeded max_inflight_bytes");
     }
@@ -248,6 +274,7 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
         let Ok(k) = dummy_slots.try_insert(2) else {
             fail(31, b"dummy_slots rt full");
         };
+
         *slot = Some(k);
         let sub = Submission::new(OpDescriptor::ReadAt {
             handle: RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(3)),
@@ -265,6 +292,7 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
     if ds.cancel_queued(first_bg.key) {
         fail(33, b"cancel_queued returned true for already-inflight op");
     }
+
     if let Some(cancel_bg_k) = bg_keys[5]
         && !ds.cancel_queued(cancel_bg_k)
     {
@@ -277,23 +305,27 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
         Ok(128 * 1024),
         CompletionFlags::NONE,
     ));
+
     let Some(jumped) = ds.pop_admissible() else {
         fail(
             35,
             b"Realtime 4K read was not admitted after 1 bg completion",
         );
     };
+
     if jumped.submission.sched_group != rt_grp.as_u8() {
         fail(
             36,
             b"Realtime 4K read did not jump ahead of queued bg writes",
         );
     }
+
     ds.on_cqe(Completion::for_key(
         jumped.key,
         Ok(4096),
         CompletionFlags::NONE,
     ));
+
     ds.on_cqe(Completion::for_key(
         second_bg.key,
         Ok(128 * 1024),
@@ -308,16 +340,19 @@ fn test_miri_and_userspace_invariants(args: ProcessArgs) {
             if bg_seen > 2 {
                 fail(37, b"bg write bypassed waiting Realtime 4K read");
             }
+
             rt_seen += 1;
         } else {
             bg_seen += 1;
         }
+
         ds.on_cqe(Completion::for_key(
             op.key,
             Ok(op.bytes_ticket),
             CompletionFlags::NONE,
         ));
     }
+
     if rt_seen != 4
         || bg_seen != 31
         || ds.queued_count() != 0
@@ -344,6 +379,7 @@ fn parse_opts(args: ProcessArgs) -> CliOpts {
         allow_enosys: false,
         quick_vm: false,
     };
+
     for arg in args.args().skip(1) {
         if arg == b"--allow-enosys" {
             opts.allow_enosys = true;
@@ -351,6 +387,7 @@ fn parse_opts(args: ProcessArgs) -> CliOpts {
             opts.quick_vm = true;
         }
     }
+
     opts
 }
 
@@ -359,15 +396,18 @@ fn format_scratch_dir(buf: &mut [u8; 64], salt: u64) -> &[u8] {
     const PREFIX: &[u8] = b"/tmp/carbyne_uring_";
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut pos = 0usize;
+
     for &b in PREFIX {
         buf[pos] = b;
         pos += 1;
     }
+
     for shift in (0..16).rev() {
         let nib = ((salt >> (shift * 4)) & 0xF) as usize;
         buf[pos] = HEX[nib];
         pos += 1;
     }
+
     &buf[..pos]
 }
 
@@ -408,26 +448,32 @@ fn run_full_tier_functional_pass(
     ) else {
         fail(41, b"IoPool::new_in failed");
     };
+
     let Ok(io_pool) = arena.alloc_val(pool_val) else {
         fail(42, b"arena.alloc_val(IoPool) failed");
     };
+
     let io_pool: &IoPool<'_> = io_pool;
 
     let Ok(reg_mode) = reactor.register_io_pool(io_pool) else {
         fail(43, b"register_io_pool failed");
     };
+
     if !mask.without_fixed_buffers().eq(&mask) {
         // When fixed buffers are allowed, verify `clone_or_register_io_pool` onto a peer ring!
         let Ok(mut peer_ring) = LinuxUring::new_in(&mut arena, UringConfig::new(16, 16)) else {
             fail(44, b"peer LinuxUring::new_in failed");
         };
+
         let Ok(clone_mode) = peer_ring.clone_or_register_io_pool(reactor.ring(), io_pool) else {
             fail(45, b"clone_or_register_io_pool failed");
         };
+
         if reg_mode == BufRegMode::PinnedFixed {
             if reactor.ring().caps().no_iowait && clone_mode != BufRegMode::ClonedFixed {
                 fail(46, b"expected ClonedFixed on 6.15+ Tier 1 ring");
             }
+
             if !matches!(
                 clone_mode,
                 BufRegMode::ClonedFixed | BufRegMode::PinnedFixed
@@ -446,12 +492,14 @@ fn run_full_tier_functional_pass(
     let Ok(pbuf_backing) = arena.alloc_val([[0u8; 256]; 16]) else {
         fail(48, b"pbuf_backing alloc failed");
     };
+
     if let Some(pbg) = reactor.provided_buf_group_mut() {
         for (bid, chunk) in pbuf_backing.iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             pbg.publish_one(bid as u16, chunk.as_mut_ptr(), 256);
         }
     }
+
     let pbuf_ptr_base = pbuf_backing.as_ptr().cast::<[u8; 256]>();
 
     // Create isolated scratch directory in `/tmp`.
@@ -461,22 +509,27 @@ fn run_full_tier_functional_pass(
     let mut dir_path_buf = [0u8; 64];
     let dir_path = format_scratch_dir(&mut dir_path_buf, salt);
     let _ = carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, dir_path, FileMode::PRIVATE_DIR);
+
     let Ok(root_dir) = carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
     else {
         fail(49, b"open_dir_sync(/tmp/carbyne_uring_*) failed");
     };
+
     let Ok(root_dir_ref) = arena.alloc_val(root_dir) else {
         fail(50, b"alloc root_dir failed");
     };
+
     let root_dir_ref: &_ = root_dir_ref;
 
     let Ok(fs_done) = arena.alloc_val(LocalVal::new(false)) else {
         fail(51, b"alloc fs_done failed");
     };
+
     let fs_done: &LocalVal<bool> = fs_done;
     let Ok(net_done) = arena.alloc_val(LocalVal::new(false)) else {
         fail(52, b"alloc net_done failed");
     };
+
     let net_done: &LocalVal<bool> = net_done;
 
     let ctx = reactor.ctx();
@@ -539,6 +592,7 @@ fn run_full_tier_functional_pass(
                 let byte = ((i * 7 + 3) & 0xFF) as u8;
                 let _ = buf.put_slice(&[byte]);
             }
+
             let (w_res, b4) = ctx.write_all_at(&file, 0, buf, None).await;
             buf = b4;
             if w_res.is_err() {
@@ -548,6 +602,7 @@ fn run_full_tier_functional_pass(
             if ctx.fsync(&file, true, None).await.is_err() {
                 fail(58, b"fdatasync failed");
             }
+
             if ctx.fsync(&file, false, None).await.is_err() {
                 fail(59, b"fsync failed");
             }
@@ -557,6 +612,7 @@ fn run_full_tier_functional_pass(
             let Ok(st) = st_res else {
                 fail(60, b"statx failed");
             };
+
             if st.size != 3000 || !st.is_regular || st.is_dir {
                 fail(61, b"statx metadata mismatch");
             }
@@ -565,6 +621,7 @@ fn run_full_tier_functional_pass(
             if ctx.ftruncate(&file, 4096, None).await.is_err() {
                 fail(62, b"ftruncate(4096) failed");
             }
+
             let _ = ctx
                 .fallocate(&file, carbyne_path::FallocateMode::ALLOCATE, 0, 8192, None)
                 .await;
@@ -577,9 +634,11 @@ fn run_full_tier_functional_pass(
             let Ok(n_read) = r_res else {
                 fail(64, b"read_at failed");
             };
+
             if n_read != 2048 {
                 fail(65, b"read_at post-ftruncate length mismatch");
             }
+
             let data = buf.as_slice();
             for (i, &got) in data.iter().enumerate() {
                 #[allow(clippy::cast_possible_truncation)]
@@ -609,6 +668,7 @@ fn run_full_tier_functional_pass(
             if rn_res.is_err() {
                 fail(68, b"rename_at2 failed");
             }
+
             if ctx.fsync_dir(root_dir_ref, None).await.is_err() {
                 fail(69, b"fsync_dir failed");
             }
@@ -628,17 +688,21 @@ fn run_full_tier_functional_pass(
             let Ok(dfile) = df_res else {
                 fail(70, b"open_file_direct_at failed");
             };
+
             if !dfile.raw_handle().is_fixed_slot() {
                 fail(71, b"expected DirectSlot handle");
             }
+
             let (dr_res, b9) = ctx.read_at(&dfile, 0, buf, None).await;
             buf = b9;
             if dr_res != Ok(2048) {
                 fail(72, b"READ_FIXED over DirectSlot failed");
             }
+
             if ctx.close_raw(dfile.into_raw(), None).await.is_err() {
                 fail(73, b"IORING_OP_CLOSE on DirectSlot failed");
             }
+
             drop(buf);
 
             // Optional deterministic `-ENOSPC` verification when `/tmp/carbyne_full` (64K tmpfs) is mounted!
@@ -648,6 +712,7 @@ fn run_full_tier_functional_pass(
                 let Some(mut fbuf) = io_pool.acquire_one() else {
                     fail(78, b"acquire fbuf failed");
                 };
+
                 let (fo_res, fb1) = ctx
                     .open_file_at(
                         &full_dir,
@@ -663,6 +728,7 @@ fn run_full_tier_functional_pass(
                     let _ = fbuf.resize_zeroed(4096);
                     fbuf.as_mut_slice().fill(0x7E);
                     let mut saw_enospc = false;
+
                     for blk in 0..64u64 {
                         let (wr, fbn) = ctx.write_at(&ffile, blk * 4096, fbuf, None).await;
                         fbuf = fbn;
@@ -671,6 +737,7 @@ fn run_full_tier_functional_pass(
                             break;
                         }
                     }
+
                     let _ = ctx.close_raw(ffile.into_raw(), None).await;
                     let (_, fbu) = ctx
                         .unlink_at(
@@ -688,6 +755,7 @@ fn run_full_tier_functional_pass(
                 } else {
                     drop(fbuf);
                 }
+
                 let _ = ctx.close_raw(full_dir.into_raw(), None).await;
             }
 
@@ -732,14 +800,17 @@ fn run_full_tier_functional_pass(
             let Ok(cli1) = carbyne_io::open_tcp_socket(carbyne_net::IpVersion::V4) else {
                 fail(84, b"open_tcp_socket failed");
             };
+
             let Ok(h) = ctx.spawn(async move {}) else {
                 fail(85, b"inner spawn failed");
             };
+
             h.await;
 
             let Ok(scope) = ctx.create_scope() else {
                 fail(86, b"create_scope failed");
             };
+
             let listener_raw = listener.raw_handle();
             if scope
                 .spawn(async move {
@@ -747,9 +818,11 @@ fn run_full_tier_functional_pass(
                     let Ok(srv_conn) = ctx.accept_direct(&borrowed_listener, None).await else {
                         fail(87, b"accept_direct failed");
                     };
+
                     let Some(rbuf) = io_pool.acquire_one() else {
                         fail(88, b"acquire rbuf failed");
                     };
+
                     let (mut acc, mut cur_buf) = (0usize, rbuf);
                     let mut got_bytes = [0u8; 512];
                     while acc < 512 {
@@ -766,15 +839,18 @@ fn run_full_tier_functional_pass(
                             Err(_) => fail(89, b"srv recv_some failed"),
                         }
                     }
+
                     if acc != 512 || got_bytes[0] != 0x42 || got_bytes[511] != 0x42 {
                         fail(90, b"SEND_ZC payload mismatch on server");
                     }
+
                     // Expect EOF after client `shutdown(Write)`.
                     let (eof_r, nb2) = ctx.recv_some(&srv_conn, cur_buf, None).await;
                     drop(nb2);
                     if eof_r != Ok(0) {
                         fail(91, b"expected clean EOF after shutdown(Write)");
                     }
+
                     let _ = ctx.close_raw(srv_conn.into_raw(), None).await;
                 })
                 .is_err()
@@ -785,9 +861,11 @@ fn run_full_tier_functional_pass(
             if ctx.connect(&cli1, bound_addr, None).await.is_err() {
                 fail(93, b"cli1 connect failed");
             }
+
             let Some(mut sbuf) = io_pool.acquire_one() else {
                 fail(94, b"acquire sbuf failed");
             };
+
             let _ = sbuf.resize_zeroed(512);
             sbuf.as_mut_slice().fill(0x42);
             let (zc_res, sb2) = ctx.send_some(&cli1, sbuf, None, true).await;
@@ -795,15 +873,18 @@ fn run_full_tier_functional_pass(
             if zc_res != Ok(512) {
                 fail(95, b"send_some(zero_copy: true) failed");
             }
+
             if ctx.shutdown(&cli1, ShutdownHow::Write, None).await.is_err() {
                 fail(96, b"shutdown(Write) failed");
             }
+
             scope.join_all().await;
 
             // Server closed `srv_conn`; sending again on `cli1` MUST return `Err(EPIPE | ECONNRESET)` without SIGPIPE!
             let _ = ctx.sleep(Duration::from_millis_saturating(2)).await;
             let (pipe_res, sb3) = ctx.send_some(&cli1, sbuf, None, false).await;
             sbuf = sb3;
+
             if pipe_res.is_ok() {
                 let (pipe_res2, sb4) = ctx.send_some(&cli1, sbuf, None, false).await;
                 sbuf = sb4;
@@ -811,6 +892,7 @@ fn run_full_tier_functional_pass(
                     fail(97, b"expected EPIPE or ECONNRESET after peer close");
                 }
             }
+
             drop(sbuf);
             let _ = ctx.close_raw(cli1.into_raw(), None).await;
 
@@ -821,9 +903,11 @@ fn run_full_tier_functional_pass(
                 let Ok(c) = carbyne_io::open_tcp_socket(carbyne_net::IpVersion::V4) else {
                     fail(98, b"open_tcp_socket multishot failed");
                 };
+
                 if ctx.connect(&c, bound_addr, None).await.is_err() {
                     fail(99, b"connect multishot failed");
                 }
+
                 *slot = Some(c);
             }
 
@@ -832,10 +916,12 @@ fn run_full_tier_functional_pass(
                 let Some((Ok(raw_fd), _flags)) = ms_accept.next(None).await else {
                     fail(100, b"IoMultishot accept next() failed");
                 };
+
                 #[allow(clippy::cast_possible_wrap)]
                 let conn = carbyne_io::TcpConn::from_raw(RawIoHandle::OsFd(
                     carbyne_sys::Fd::from_raw(raw_fd as i32),
                 ));
+
                 if idx == 0 {
                     // Test multishot provided-buffer `Recv` on connection 0!
                     let mut ms_recv = ctx.submit_multishot(Submission::recv(&conn, 0, 0, true));
@@ -843,6 +929,7 @@ fn run_full_tier_functional_pass(
                         let Some(mut tx) = io_pool.acquire_one() else {
                             fail(101, b"acquire tx failed");
                         };
+
                         let _ = tx.put_slice(b"multishot-pbuf-hello!");
                         let (sr, tx2) = ctx.send_all(c0, tx, None).await;
                         drop(tx2);
@@ -850,18 +937,22 @@ fn run_full_tier_functional_pass(
                             fail(102, b"c0 send_all failed");
                         }
                     }
+
                     let mut received_total = 0usize;
                     let mut assembled = [0u8; 64];
                     while received_total < b"multishot-pbuf-hello!".len() {
                         let Some((Ok(n_bytes), cflags)) = ms_recv.next(None).await else {
                             fail(103, b"ms_recv next() failed");
                         };
+
                         let Some(bid) = cflags.provided_buffer_id() else {
                             fail(104, b"missing IORING_CQE_F_BUFFER provided_buffer_id");
                         };
+
                         if usize::from(bid) >= 16 {
                             fail(105, b"provided_buffer_id out of range");
                         }
+
                         #[allow(unsafe_code)]
                         // SAFETY: `bid < 16` is in bounds of the 16-entry `pbuf_backing` slab.
                         let chunk_ptr = unsafe { pbuf_ptr_base.add(usize::from(bid)) };
@@ -878,13 +969,17 @@ fn run_full_tier_functional_pass(
                             .copy_from_slice(chunk_slice);
                         received_total += n;
                     }
+
                     if &assembled[..21] != b"multishot-pbuf-hello!" {
                         fail(106, b"multishot pbuf payload mismatch");
                     }
+
                     drop(ms_recv);
                 }
+
                 *slot = Some(conn);
             }
+
             // Dropping `ms_accept` while active queues `ASYNC_CANCEL` and reclaims cleanly!
             drop(ms_accept);
 
@@ -892,11 +987,13 @@ fn run_full_tier_functional_pass(
                 // move out below
                 let _ = c;
             }
+
             for slot in &mut clients {
                 if let Some(c) = slot.take() {
                     let _ = ctx.close_raw(c.into_raw(), None).await;
                 }
             }
+
             for slot in &mut accepted_conns {
                 if let Some(c) = slot.take() {
                     let _ = ctx.close_raw(c.into_raw(), None).await;
@@ -908,40 +1005,49 @@ fn run_full_tier_functional_pass(
             if ctx.accept(&listener, Some(dl)).await != Err(carbyne_sys::Errno::ETIMEDOUT) {
                 fail(107, b"expected ETIMEDOUT on idle accept with 5ms deadline");
             }
+
             let _ = ctx.close_raw(listener.into_raw(), None).await;
 
             // 2D. UDP `SendTo` & `RecvFrom` (`IORING_OP_SENDMSG` / `RECVMSG` via pinned `OpSidecar`).
             let Ok((udp_a, addr_a)) = carbyne_io::bind_udp_socket(loop_any, false) else {
                 fail(108, b"bind_udp_socket A failed");
             };
+
             let Ok((udp_b, addr_b)) = carbyne_io::bind_udp_socket(loop_any, false) else {
                 fail(109, b"bind_udp_socket B failed");
             };
+
             let Some(mut u_tx) = io_pool.acquire_one() else {
                 fail(110, b"acquire u_tx failed");
             };
+
             let Some(u_rx) = io_pool.acquire_one() else {
                 fail(111, b"acquire u_rx failed");
             };
+
             let _ = u_tx.put_slice(b"carbyne-udp-datagram-ok");
             let (st_r, u_tx2) = ctx.send_to(&udp_a, addr_b, u_tx, None).await;
             drop(u_tx2);
             if st_r != Ok(23) {
                 fail(112, b"UDP send_to failed");
             }
+
             let (rf_r, mut u_rx2) = ctx.recv_from(&udp_b, u_rx, None).await;
             if rf_r != Ok(23) || u_rx2.as_slice() != b"carbyne-udp-datagram-ok" {
                 fail(113, b"UDP recv_from mismatch");
             }
+
             let Some(mut u_tx_p) = io_pool.acquire_one() else {
                 fail(110, b"acquire u_tx_p failed");
             };
+
             let _ = u_tx_p.put_slice(b"carbyne-udp-peer-addr-ok!!");
             let (st_p, u_tx_p2) = ctx.send_to(&udp_a, addr_b, u_tx_p, None).await;
             drop(u_tx_p2);
             if st_p != Ok(26) {
                 fail(112, b"UDP send_to peer failed");
             }
+
             u_rx2.clear();
             let (rp_r, u_rx3) = ctx.recv_from_peer(&udp_b, u_rx2, None).await;
             match rp_r {
@@ -949,6 +1055,7 @@ fn run_full_tier_functional_pass(
                     if peer == addr_a && u_rx3.as_slice() == b"carbyne-udp-peer-addr-ok!!" => {}
                 _ => fail(113, b"UDP recv_from_peer mismatch"),
             }
+
             drop(u_rx3);
             let _ = ctx.close_raw(udp_a.into_raw(), None).await;
             let _ = ctx.close_raw(udp_b.into_raw(), None).await;
@@ -978,12 +1085,14 @@ fn run_full_tier_functional_pass(
     let Ok(exhaust_done) = arena.alloc_val(LocalVal::new(false)) else {
         fail(74, b"alloc exhaust_done failed");
     };
+
     let exhaust_done: &LocalVal<bool> = exhaust_done;
     if reactor
         .spawn(async move {
             let Some(mut buf) = io_pool.acquire_one() else {
                 fail(74, b"acquire_one for direct slot exhaustion failed");
             };
+
             let mut held_direct: [Option<FileCap>; 8] = [const { None }; 8];
             for slot in &mut held_direct {
                 let (o_res, bn) = ctx
@@ -1000,8 +1109,10 @@ fn run_full_tier_functional_pass(
                 let Ok(fc) = o_res else {
                     fail(74, b"direct slot open before cap failed");
                 };
+
                 *slot = Some(fc);
             }
+
             let (over_res, b10) = ctx
                 .open_file_direct_at(
                     root_dir_ref,
@@ -1016,6 +1127,7 @@ fn run_full_tier_functional_pass(
             if over_res != Err(carbyne_sys::Errno::ENFILE) {
                 fail(75, b"expected ENFILE when direct descriptor table is full");
             }
+
             for slot in &mut held_direct {
                 if let Some(fc) = slot.take()
                     && ctx.close_raw(fc.into_raw(), None).await.is_err()
@@ -1023,6 +1135,7 @@ fn run_full_tier_functional_pass(
                     fail(76, b"closing held direct slot failed");
                 }
             }
+
             let (u1, b11) = ctx
                 .unlink_at(
                     root_dir_ref,
@@ -1046,12 +1159,14 @@ fn run_full_tier_functional_pass(
             if u1.is_err() || u2.is_err() {
                 fail(77, b"unlink_at cleanup failed");
             }
+
             exhaust_done.set(true);
         })
         .is_err()
     {
         fail(74, b"spawn direct slot exhaustion task failed");
     }
+
     if reactor.run_until_done().is_err() || !exhaust_done.get() {
         fail(74, b"direct slot exhaustion phase did not complete");
     }
@@ -1064,11 +1179,13 @@ fn run_full_tier_functional_pass(
         RawIoHandle::OsFd(fd) => fd,
         _ => carbyne_sys::Fd::from_raw(-1),
     });
+
     let _ = carbyne_io::unlink_at_sync(
         DirFd::AT_FDCWD,
         dir_path,
         carbyne_path::UnlinkFlags::REMOVEDIR,
     );
+
     Ok(())
 }
 
@@ -1095,19 +1212,23 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
     ) else {
         fail(121, b"IoPool::new_in 0xDE failed");
     };
+
     let Ok(io_pool) = arena.alloc_val(pool_v) else {
         fail(121, b"alloc io_pool 0xDE failed");
     };
+
     let io_pool: &_ = io_pool;
 
     let Ok(mut reactor) = UringReactor::new_in(&mut arena, clock, r_cfg) else {
         fail(120, b"UringReactor::new_in cancel torture failed");
     };
+
     let _ = reactor.register_io_pool(io_pool);
 
     let Ok((pipe_r, pipe_w)) = carbyne_sys::sys::pipe_nonblock() else {
         fail(122, b"pipe_nonblock failed");
     };
+
     let r_handle = RawIoHandle::OsFd(pipe_r);
 
     let mut completed_reads = 0usize;
@@ -1132,17 +1253,20 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
                     b"IoPool exhausted during cancel torture - Zombie leak!",
                 );
             };
+
             let sub = Submission::new(OpDescriptor::ReadAt {
                 handle: r_handle,
                 offset: u64::MAX,
                 len: 64,
                 direct: false,
             });
+
             let mut fut = ctx.submit_io(sub, DmaResource::ReadBuf(buf), None);
             let _ = core::pin::Pin::new(&mut fut).poll(&mut poll_cx);
             if i.trailing_zeros() >= 2 {
                 let _ = carbyne_sys::sys::write(pipe_w, &pattern);
             }
+
             *slot = Some(fut);
         }
 
@@ -1161,6 +1285,7 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
         if reactor.tick(false).is_err() {
             fail(126, b"reactor.tick(false) failed during cancel");
         }
+
         for slot in futs.iter_mut().take(wave) {
             if let Some(mut fut) = slot.take() {
                 if let core::task::Poll::Ready((res, dma)) =
@@ -1169,6 +1294,7 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
                     let Some(mut b) = dma.into_io_buf() else {
                         fail(124, b"missing IoBuf on completed race");
                     };
+
                     if let Ok(n) = res {
                         let n_usz = n as usize;
                         #[allow(unsafe_code)]
@@ -1176,12 +1302,14 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
                         unsafe {
                             b.set_init_len(512);
                         }
+
                         let full_slice = b.as_slice();
                         for &byte in &full_slice[..n_usz] {
                             if byte != wave_byte {
                                 fail(125, b"DMA UAF CORRUPTION DETECTED (wrong payload byte!)");
                             }
                         }
+
                         if completed_reads > 0 {
                             for &tail_b in &full_slice[n_usz..512] {
                                 if tail_b != 0xDE && tail_b != 0x00 {
@@ -1189,8 +1317,10 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
                                 }
                             }
                         }
+
                         completed_reads += 1;
                     }
+
                     drop(b);
                 } else {
                     cancelled_reads += 1;
@@ -1218,6 +1348,7 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
         if io_pool.available() != io_pool.capacity() {
             fail(127, b"IoPool slot leaked after Zombie drain");
         }
+
         done_ops += wave;
     }
 
@@ -1236,24 +1367,29 @@ fn run_live_cancel_poison_torture(args: ProcessArgs, total_ops: usize) {
         let dummy_waker = core::task::Waker::noop();
         let mut poll_cx = core::task::Context::from_waker(dummy_waker);
         let mut live_futs: [Option<carbyne_runtime::IoFuture<'_>>; 16] = [const { None }; 16];
+
         for slot in &mut live_futs {
             let Some(buf) = io_pool.acquire_one() else {
                 fail(129, b"IoPool acquire for drop-drain test failed");
             };
+
             let sub = Submission::new(OpDescriptor::ReadAt {
                 handle: r_handle,
                 offset: u64::MAX,
                 len: 64,
                 direct: false,
             });
+
             let mut fut = ctx.submit_io(sub, DmaResource::ReadBuf(buf), None);
             let _ = core::pin::Pin::new(&mut fut).poll(&mut poll_cx);
             *slot = Some(fut);
         }
+
         let _ = reactor.tick(false);
         drop(live_futs);
         // Drop `reactor` WITHOUT calling `run_until_done`: `Drop` must cancel & drain all 16 kernel ops!
         drop(reactor);
+
         if io_pool.available() != io_pool.capacity() {
             fail(
                 129,
@@ -1283,6 +1419,7 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
     let Ok(mut ring) = LinuxUring::new_in(&mut arena, cfg) else {
         fail(130, b"LinuxUring::new_in 128-CQ failed");
     };
+
     if ring.cq_entries() != 128 {
         // Kernel is allowed to round up only if < min, 128 is valid power-of-two >= 64.
         if ring.cq_entries() > 256 {
@@ -1300,6 +1437,7 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
         result: Ok(0),
         flags: CompletionFlags::NONE,
     }; 64];
+
     let mut reaped_total = 0u32;
     let mut seen_bits = carbyne_collections::SmallBitSet::<256>::new();
     let mut xor_acc = 0u64;
@@ -1316,31 +1454,38 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
             else {
                 fail(132, b"SlotKey::from_u64 failed");
             };
+
             if !ring.push_raw_op(key, &Submission::nop(), core::ptr::null_mut(), 0, None) {
                 fail(133, b"push_raw_op full during CQ flood");
             }
+
             sent += 1;
         }
+
         loop {
             match ring.submit_nonblocking() {
                 Ok(_) => {
                     if ring.is_cq_overflowing() {
                         saw_overflow = true;
                     }
+
                     break;
                 }
                 Err(carbyne_sys::Errno::EBUSY) => {
                     if !ring.is_cq_overflowing() {
                         fail(134, b"unexpected EBUSY without IORING_SQ_CQ_OVERFLOW");
                     }
+
                     saw_overflow = true;
                     let Ok(n) = ring.reap_batch(&mut batch) else {
                         fail(136, b"reap_batch failed during EBUSY overflow relief");
                     };
+
                     for cqe in batch.iter().take(n) {
                         if cqe.result != Ok(0) {
                             fail(137, b"CQE error in EBUSY overflow relief");
                         }
+
                         let idx = (cqe.user_data & 0xFFFF_FFFF) as usize;
                         if seen_bits.try_set(idx) != Ok(false) {
                             fail(
@@ -1348,6 +1493,7 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
                                 b"duplicate or out-of-bounds CQE key during CQ overflow!",
                             );
                         }
+
                         xor_acc ^= cqe.user_data;
                         reaped_total += 1;
                     }
@@ -1369,14 +1515,17 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
         let Ok(n) = ring.reap_batch(&mut batch) else {
             fail(136, b"reap_batch failed during 16k CQ overflow drain");
         };
+
         if n == 0 {
             let _ = ring.submit_and_wait(1, Some(Duration::from_millis_saturating(20)));
             continue;
         }
+
         for cqe in batch.iter().take(n) {
             if cqe.result != Ok(0) {
                 fail(137, b"CQE error in 16k overflow drain");
             }
+
             let idx = (cqe.user_data & 0xFFFF_FFFF) as usize;
             if seen_bits.try_set(idx) != Ok(false) {
                 fail(
@@ -1384,6 +1533,7 @@ fn run_cq_overflow_16k_gate(args: ProcessArgs) {
                     b"duplicate or out-of-bounds CQE key in 16k overflow drain!",
                 );
             }
+
             xor_acc ^= cqe.user_data;
             reaped_total += 1;
         }
@@ -1425,6 +1575,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
         write_weight_pct: 200,
         fsync_virtual_bytes: 16_384,
     };
+
     let r_cfg = UringReactorConfig::new(shard_cfg).with_disk_sched(ds_cfg);
     let Ok(mut reactor) = UringReactor::new_in(&mut arena, clock, r_cfg) else {
         fail(140, b"UringReactor::new_in DiskFQ failed");
@@ -1433,9 +1584,11 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
     let Ok(pool_val) = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(48, 128 * 1024)) else {
         fail(141, b"IoPool 128K failed");
     };
+
     let Ok(io_pool) = arena.alloc_val(pool_val) else {
         fail(142, b"alloc IoPool 128K failed");
     };
+
     let io_pool: &IoPool<'_> = io_pool;
     let _ = reactor.register_io_pool(io_pool);
 
@@ -1444,13 +1597,16 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
     let mut dir_buf = [0u8; 64];
     let dir_path = format_scratch_dir(&mut dir_buf, u64::from_le_bytes(entropy) ^ 0xFA12);
     let _ = carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, dir_path, FileMode::PRIVATE_DIR);
+
     let Ok(dir_cap) = carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
     else {
         fail(143, b"open_dir_sync DiskFQ failed");
     };
+
     let Ok(dir_ref) = arena.alloc_val(dir_cap) else {
         fail(144, b"alloc dir_cap failed");
     };
+
     let dir_ref: &_ = dir_ref;
 
     let ctx = reactor.ctx();
@@ -1459,6 +1615,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
     else {
         fail(145, b"create bg_group failed");
     };
+
     let Ok(rt_group) =
         ctx.create_sched_group(SchedGroupConfig::new("rt_point_read", shares::REALTIME))
     else {
@@ -1468,18 +1625,22 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
     let Ok(bg_done) = arena.alloc_val(AtomicBool::new(false)) else {
         fail(147, b"alloc bg_done failed");
     };
+
     let bg_done: &AtomicBool = bg_done;
     let Ok(p99_ok) = arena.alloc_val(AtomicBool::new(false)) else {
         fail(148, b"alloc p99_ok failed");
     };
+
     let p99_ok: &AtomicBool = p99_ok;
     let Ok(bg_completed_writes) = arena.alloc_val(AtomicU32::new(0)) else {
         fail(149, b"alloc bg_completed_writes failed");
     };
+
     let bg_completed_writes: &AtomicU32 = bg_completed_writes;
     let Ok(rt_max_wait_bg_ops) = arena.alloc_val(AtomicU64::new(0)) else {
         fail(150, b"alloc rt_max_wait_bg_ops failed");
     };
+
     let rt_max_wait_bg_ops: &AtomicU64 = rt_max_wait_bg_ops;
 
     // Spawn 16 concurrent background 128 KiB sequential writers in `bg_group` (`100` shares).
@@ -1489,6 +1650,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
                 let Some(mut buf) = io_pool.acquire_one() else {
                     fail(151, b"bg acquire failed");
                 };
+
                 let name = [b'b', b'g', b'_', b'a' + w_id, 0];
                 let (o_res, b1) = ctx
                     .open_file_at(
@@ -1504,19 +1666,23 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
                 let Ok(f) = o_res else {
                     fail(152, b"bg open failed");
                 };
+
                 let _ = buf.resize_zeroed(128 * 1024);
                 buf.as_mut_slice().fill(0x33);
                 for iter in 0..8u64 {
                     if bg_done.load(Ordering::Relaxed) {
                         break;
                     }
+
                     let (wr, bn) = ctx.write_at(&f, (iter & 3) * 128 * 1024, buf, None).await;
                     buf = bn;
                     if wr.is_err() {
                         fail(153, b"bg 128K write failed");
                     }
+
                     let _ = bg_completed_writes.fetch_add(1, Ordering::Relaxed);
                 }
+
                 let _ = ctx.close_raw(f.into_raw(), None).await;
                 let (_, bu) = ctx
                     .unlink_at(
@@ -1542,6 +1708,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
             let Some(mut buf) = io_pool.acquire_one() else {
                 fail(155, b"rt acquire failed");
             };
+
             let (o_res, b1) = ctx
                 .open_file_at(
                     dir_ref,
@@ -1556,6 +1723,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
             let Ok(fg_file) = o_res else {
                 fail(156, b"fg open failed");
             };
+
             let _ = buf.resize_zeroed(4096);
             buf.as_mut_slice().fill(0x99);
             let (wr, b2) = ctx.write_at(&fg_file, 0, buf, None).await;
@@ -1574,6 +1742,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
                 if rr != Ok(4096) {
                     fail(159, b"fg 4K read failed");
                 }
+
                 let dt_ns = clock
                     .now()
                     .checked_duration_since(t0)
@@ -1586,6 +1755,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
                     rt_max_wait_bg_ops.store(bg_delta, Ordering::Relaxed);
                 }
             }
+
             bg_done.store(true, Ordering::Relaxed);
 
             // Sort latency samples to inspect P97 (`samples[30]`) / max (`samples[31]`) and verify
@@ -1595,6 +1765,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
             samples.sort_unstable();
             let max_p97_ns = if quick_vm { 5_000_000_000 } else { 500_000_000 };
             let max_outlier_ns = 5_000_000_000;
+
             if rt_max_wait_bg_ops.load(Ordering::Relaxed) <= 6
                 && samples[30] < max_p97_ns
                 && samples[31] < max_outlier_ns
@@ -1622,6 +1793,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
     if reactor.run_until_done().is_err() {
         fail(161, b"DiskFQ run_until_done failed");
     }
+
     if !p99_ok.load(Ordering::Relaxed) {
         fail(
             162,
@@ -1633,6 +1805,7 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
         RawIoHandle::OsFd(fd) => fd,
         _ => carbyne_sys::Fd::from_raw(-1),
     });
+
     let _ = carbyne_io::unlink_at_sync(
         DirFd::AT_FDCWD,
         dir_path,
@@ -1659,18 +1832,22 @@ fn run_zero_page_fault_1m_gate(args: ProcessArgs, total_ops: u32, quick_vm: bool
     let Ok(pool_v) = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)) else {
         fail(170, b"IoPool::new_in zero-fault failed");
     };
+
     let Ok(io_pool) = arena.alloc_val(pool_v) else {
         fail(170, b"alloc io_pool zero-fault failed");
     };
+
     let io_pool: &_ = io_pool;
 
     let Ok(mut reactor) = UringReactor::new_in(&mut arena, clock, r_cfg) else {
         fail(170, b"UringReactor::new_in zero-fault failed");
     };
+
     let _ = reactor.register_io_pool(io_pool);
     let Ok((pipe_r, pipe_w)) = carbyne_sys::sys::pipe_nonblock() else {
         fail(170, b"pipe_nonblock zero-fault failed");
     };
+
     let r_cap = FileCap::new_buffered(RawIoHandle::OsFd(pipe_r));
     let w_cap = FileCap::new_buffered(RawIoHandle::OsFd(pipe_w));
     let mut cqe_buf = [Completion {
@@ -1698,12 +1875,14 @@ fn run_zero_page_fault_1m_gate(args: ProcessArgs, total_ops: u32, quick_vm: bool
     let Ok(after) = carbyne_sys::page_fault_counts() else {
         fail(172, b"page_fault_counts after failed");
     };
+
     let _ = carbyne_sys::sys::close_fd(pipe_r);
     let _ = carbyne_sys::sys::close_fd(pipe_w);
 
     let minor_delta = after.minor.saturating_sub(before.minor);
     let major_delta = after.major.saturating_sub(before.major);
     let max_minor = if quick_vm { 2 } else { 0 };
+
     if major_delta != 0 || minor_delta > max_minor {
         fail(
             173,
@@ -1728,15 +1907,18 @@ fn run_reactor_pipe_ops<'a>(
     let r_raw = r_cap.raw_handle();
     let w_raw = w_cap.raw_handle();
     let ctx = reactor.ctx();
+
     let _ = reactor.spawn(async move {
         let rc = FileCap::new_buffered(r_raw);
         let wc = FileCap::new_buffered(w_raw);
         let Some(mut wb) = io_pool.acquire_one() else {
             return;
         };
+
         let Some(mut rb) = io_pool.acquire_one() else {
             return;
         };
+
         for _ in 0..rounds {
             wb.clear();
             let _ = wb.put_slice(&[0x33u8; 64]);
@@ -1745,15 +1927,18 @@ fn run_reactor_pipe_ops<'a>(
             if wr != Ok(64) {
                 break;
             }
+
             let (rr, rb2) = ctx.read_at(&rc, u64::MAX, rb, None).await;
             rb = rb2;
             if rr != Ok(64) {
                 break;
             }
         }
+
         drop(wb);
         drop(rb);
     });
+
     if reactor.run_until_done().is_err() {
         fail(178, b"run_reactor_pipe_ops failed");
     }
@@ -1768,9 +1953,11 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
     let Ok(pool_v) = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)) else {
         fail(185, b"IoPool pbuf_inc failed");
     };
+
     let Ok(io_pool) = arena.alloc_val(pool_v) else {
         fail(185, b"alloc io_pool pbuf_inc failed");
     };
+
     let io_pool: &_ = io_pool;
 
     let mut shard_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x9BC7_1101));
@@ -1783,16 +1970,19 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
     let Ok(mut reactor) = UringReactor::new_in(&mut arena, clock, r_cfg) else {
         fail(185, b"UringReactor pbuf_inc failed");
     };
+
     let is_inc = reactor.ring().caps().pbuf_inc;
     let Ok(backing) = arena.alloc_zeroed::<[u8; 4096]>(8) else {
         fail(185, b"alloc pbuf_inc backing failed");
     };
+
     if let Some(pbuf) = reactor.provided_buf_group_mut() {
         // Publish ONLY slot 0 when incremental (`IOU_PBUF_RING_INC` packs multiple receives into `bid = 0`!),
         // or 2 slots on pre-6.12 kernels without `IOU_PBUF_RING_INC`.
         if !pbuf.try_publish_one(0, backing[0].as_mut_ptr(), 4096) {
             fail(185, b"try_publish_one(0) failed");
         }
+
         if !is_inc {
             let _ = pbuf.try_publish_one(1, backing[1].as_mut_ptr(), 4096);
         }
@@ -1802,16 +1992,20 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
     let Ok((listener, addr)) = carbyne_io::bind_tcp_listener(loop_any, 8, false) else {
         fail(186, b"bind pbuf_inc listener failed");
     };
+
     let Ok(cli) = carbyne_io::open_tcp_socket(carbyne_net::IpVersion::V4) else {
         fail(186, b"open_tcp_socket pbuf_inc failed");
     };
+
     let Ok(events) = arena.alloc_val([const { Cell::new((0u16, 0u32, false)) }; 4]) else {
         fail(186, b"alloc events failed");
     };
+
     let events: &_ = events;
     let Ok(ev_cnt) = arena.alloc_val(Cell::new(0usize)) else {
         fail(186, b"alloc ev_cnt failed");
     };
+
     let ev_cnt: &_ = ev_cnt;
 
     let ctx = reactor.ctx();
@@ -1820,14 +2014,17 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
         let c = carbyne_io::TcpConn::from_raw(cli_raw);
         let _ = ctx.connect(&c, addr, None).await;
     });
+
     let _ = reactor.spawn(async move {
         let Ok(srv) = ctx.accept(&listener, None).await else {
             return;
         };
+
         let mut ms = ctx.submit_multishot(Submission::recv(&srv, 0, 0, true));
         let Some(mut tx) = io_pool.acquire_one() else {
             return;
         };
+
         tx.clear();
         let _ = tx.put_slice(b"inc-part-one!");
         let (_, tx2) = ctx.send_all(&cli, tx, None).await;
@@ -1836,9 +2033,11 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
         let Some((Ok(n1), f1)) = ms.next(None).await else {
             fail(187, b"pbuf_inc first recv failed");
         };
+
         let Some(b1) = f1.provided_buffer_id() else {
             fail(187, b"pbuf_inc missing bid 1");
         };
+
         events[0].set((b1, n1, f1.has_buffer_more()));
         ev_cnt.set(1);
 
@@ -1850,9 +2049,11 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
         let Some((Ok(n2), f2)) = ms.next(None).await else {
             fail(187, b"pbuf_inc second recv failed");
         };
+
         let Some(b2) = f2.provided_buffer_id() else {
             fail(187, b"pbuf_inc missing bid 2");
         };
+
         events[1].set((b2, n2, f2.has_buffer_more()));
         ev_cnt.set(2);
 
@@ -1861,6 +2062,7 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
         let _ = ctx.close_raw(srv.into_raw(), None).await;
         let _ = ctx.close_raw(listener.into_raw(), None).await;
     });
+
     if reactor.run_until_done().is_err() || ev_cnt.get() != 2 {
         fail(188, b"pbuf_inc reactor run failed");
     }
@@ -1876,12 +2078,14 @@ fn run_pbuf_incremental_gate(args: ProcessArgs) {
                     b"expected IOU_PBUF_RING_INC BUF_MORE on single 4K bid=0!",
                 );
             }
+
             let (ws, we) = pbuf.consume_cqe_window(bid, n_bytes, more);
             let buf_arr = &backing[usize::from(bid)];
             assembled[out_pos..(out_pos + (we - ws))].copy_from_slice(&buf_arr[ws..we]);
             out_pos += we - ws;
         }
     }
+
     if &assembled[..26] != b"inc-part-one!inc-part-two!" {
         fail(
             189,
@@ -1901,13 +2105,16 @@ fn run_nop_batches(ring: &mut LinuxUring<'_>, cqe_buf: &mut [Completion; 128], t
             else {
                 fail(174, b"SlotKey::from_u64 failed");
             };
+
             if !ring.push_raw_op(k, &Submission::nop(), core::ptr::null_mut(), 0, None) {
                 fail(175, b"push_raw_op NOP failed");
             }
         }
+
         if ring.submit_and_wait(batch, None).is_err() {
             fail(176, b"submit_and_wait NOP batch failed");
         }
+
         let mut reaped = 0u32;
         while reaped < batch {
             match ring.reap_batch(cqe_buf) {
@@ -1923,6 +2130,7 @@ fn run_nop_batches(ring: &mut LinuxUring<'_>, cqe_buf: &mut [Completion; 128], t
                 Err(_) => fail(177, b"reap_batch NOP failed"),
             }
         }
+
         let _ = IORING_OP_NOP;
         done += batch;
     }
@@ -2001,6 +2209,7 @@ fn main(args: ProcessArgs) -> i32 {
     if write_stdout_all(b"uring_torture_suite ok\n").is_err() {
         return 1;
     }
+
     0
 }
 

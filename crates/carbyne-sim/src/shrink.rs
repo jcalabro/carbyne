@@ -72,9 +72,11 @@ impl FaultShrinker {
             let mut scope = scratch.scope();
             test_run(&mut scope, seed, profile, None, &mut init_captured)?
         };
+
         if !failed_initially {
             return Ok(None);
         }
+
         let mut captured = init_captured;
 
         let capped_total = cand_total.min((MAX_SHRINK_WORDS * 64) as u32);
@@ -84,6 +86,7 @@ impl FaultShrinker {
             for (dst, &src) in minimal_faults.iter_mut().zip(captured.iter()).take(m_len) {
                 *dst = Some(src);
             }
+
             return Ok(Some(ShrinkResult {
                 seed,
                 initial_fault_count: 0,
@@ -111,6 +114,7 @@ impl FaultShrinker {
                 let filt = FaultFilter::new(&zero_words, capped_total);
                 test_run(&mut scope, seed, profile, Some(filt), &mut trial_cap)?
             };
+
             trials += 1;
             if fails_zero {
                 let mut minimal_faults = [None; MAX_SHRUNK_FAULTS];
@@ -118,6 +122,7 @@ impl FaultShrinker {
                 for (dst, &src) in minimal_faults.iter_mut().zip(trial_cap.iter()).take(m_len) {
                     *dst = Some(src);
                 }
+
                 return Ok(Some(ShrinkResult {
                     seed,
                     initial_fault_count: capped_total,
@@ -144,21 +149,25 @@ impl FaultShrinker {
                     if trials >= max_trials {
                         break;
                     }
+
                     let lo = (c_idx * active_cnt) / cur_chunks;
                     let hi = ((c_idx + 1) * active_cnt) / cur_chunks;
                     if lo >= hi {
                         continue;
                     }
+
                     let mut cand_words = [0u64; MAX_SHRINK_WORDS];
                     for &ord in active_list.get(lo..hi).unwrap_or(&[]) {
                         set_bit(&mut cand_words, u32::from(ord), true);
                     }
+
                     let mut trial_cap = captured;
                     let (still_fails, _, rec_len) = {
                         let mut scope = scratch.scope();
                         let filt = FaultFilter::new(&cand_words, capped_total);
                         test_run(&mut scope, seed, profile, Some(filt), &mut trial_cap)?
                     };
+
                     trials += 1;
                     if still_fails {
                         active_words = cand_words;
@@ -172,6 +181,7 @@ impl FaultShrinker {
                     }
                 }
             }
+
             if reduced {
                 continue;
             }
@@ -182,21 +192,25 @@ impl FaultShrinker {
                 if trials >= max_trials {
                     break;
                 }
+
                 let lo = (c_idx * active_cnt) / cur_chunks;
                 let hi = ((c_idx + 1) * active_cnt) / cur_chunks;
                 if lo >= hi {
                     continue;
                 }
+
                 let mut cand_words = active_words;
                 for &ord in active_list.get(lo..hi).unwrap_or(&[]) {
                     set_bit(&mut cand_words, u32::from(ord), false);
                 }
+
                 let mut trial_cap = captured;
                 let (still_fails, _, _) = {
                     let mut scope = scratch.scope();
                     let filt = FaultFilter::new(&cand_words, capped_total);
                     test_run(&mut scope, seed, profile, Some(filt), &mut trial_cap)?
                 };
+
                 trials += 1;
                 if still_fails {
                     active_words = cand_words;
@@ -212,6 +226,7 @@ impl FaultShrinker {
                 if chunks >= active_cnt {
                     break;
                 }
+
                 chunks = (chunks * 2).min(active_cnt);
             }
         }
@@ -287,5 +302,6 @@ fn collect_set_bits(
             len += 1;
         }
     }
+
     len
 }

@@ -106,6 +106,7 @@ impl Fe {
         z2.0[4] ^= tz4;
         z3.0[4] ^= tz4;
     }
+
     pub(crate) const ZERO: Self = Self([0, 0, 0, 0, 0]);
     pub(crate) const ONE: Self = Self([1, 0, 0, 0, 0]);
 
@@ -153,6 +154,7 @@ impl Fe {
                 bytes[off + 7],
             ])
         }
+
         let l0 = load8(bytes, 0) & MASK51;
         let l1 = (load8(bytes, 6) >> 3) & MASK51;
         let l2 = (load8(bytes, 12) >> 6) & MASK51;
@@ -200,6 +202,7 @@ impl Fe {
         let b2 = w2.to_le_bytes();
         let b3 = w3.to_le_bytes();
         let mut i = 0usize;
+
         while i < 8 {
             out[i] = b0[i];
             out[8 + i] = b1[i];
@@ -207,6 +210,7 @@ impl Fe {
             out[24 + i] = b3[i];
             i += 1;
         }
+
         out
     }
 
@@ -540,6 +544,7 @@ impl Fe {
             self = self.square();
             i += 1;
         }
+
         self
     }
 
@@ -648,6 +653,7 @@ fn u64x4_to_bytes_le(w: [u64; 4]) -> [u8; 32] {
     for (chunk, &word) in chunks.iter_mut().zip(w.iter()) {
         *chunk = word.to_le_bytes();
     }
+
     out
 }
 
@@ -662,6 +668,7 @@ fn limbs4_lt(a: &[u64; 4], b: &[u64; 4]) -> Choice {
             .wrapping_sub(u128::from(borrow));
         borrow = ((diff >> 127) & 1) as u64;
     }
+
     Choice::from_u8(borrow as u8)
 }
 
@@ -673,12 +680,14 @@ const fn mul_l_small(k: u64) -> [u64; 5] {
     let mut out = [0u64; 5];
     let mut carry = 0u128;
     let mut i = 0usize;
+
     while i < 4 {
         let acc = (ORDER_L[i] as u128) * (k as u128) + carry;
         out[i] = acc as u64;
         carry = acc >> 64;
         i += 1;
     }
+
     out[4] = carry as u64;
     out
 }
@@ -696,8 +705,10 @@ fn mul_c_3(b: &[u64; 3]) -> [u64; 5] {
             p[i + j] = acc as u64;
             carry = acc >> 64;
         }
+
         p[i + 2] = carry as u64;
     }
+
     p
 }
 
@@ -722,10 +733,12 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         (w[6] >> 60) | (w[7] << 4),
         w[7] >> 60,
     ];
+
     let mut cb = mul_c_3(&b);
     b.zeroize();
     let mut delta1 = [0u64; 5];
     let mut borrow = 0u128;
+
     for i in 0..5 {
         let diff = u128::from(L22[i])
             .wrapping_sub(u128::from(cb[i]))
@@ -733,12 +746,14 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         delta1[i] = diff as u64;
         borrow = (diff >> 127) & 1;
     }
+
     cb.zeroize();
 
     let mut y = [0u64; 7];
     y[0] = a[0];
     y[1] = a[1];
     let mut carry = 0u128;
+
     for i in 0..5 {
         let sum = u128::from(a[i + 2])
             .wrapping_add(u128::from(delta1[i]))
@@ -746,6 +761,7 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         y[i + 2] = sum as u64;
         carry = sum >> 64;
     }
+
     a.zeroize();
     delta1.zeroize();
 
@@ -756,11 +772,13 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         (y[4] >> 60) | (y[5] << 4),
         (y[5] >> 60) | (y[6] << 4),
     ];
+
     y.zeroize();
     let mut cd = mul_c_3(&d);
     d.zeroize();
     let mut delta2 = [0u64; 5];
     borrow = 0;
+
     for i in 0..5 {
         let diff = u128::from(L32[i])
             .wrapping_sub(u128::from(cd[i]))
@@ -768,6 +786,7 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         delta2[i] = diff as u64;
         borrow = (diff >> 127) & 1;
     }
+
     cd.zeroize();
 
     let mut z = [0u64; 5];
@@ -779,6 +798,7 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         z[i] = sum as u64;
         carry = sum >> 64;
     }
+
     c_lo.zeroize();
     delta2.zeroize();
 
@@ -802,6 +822,7 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         delta3[i] = diff as u64;
         borrow = (diff >> 127) & 1;
     }
+
     ce.zeroize();
 
     let mut w_out = [0u64; 4];
@@ -813,6 +834,7 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         w_out[i] = sum as u64;
         carry = sum >> 64;
     }
+
     f.zeroize();
     delta3.zeroize();
 
@@ -826,6 +848,7 @@ fn scalar_reduce_limbs(w: &[u64; 8]) -> [u8; 32] {
         sub[i] = diff as u64;
         borrow = (diff >> 127) & 1;
     }
+
     let ge = ct_is_zero_u64(borrow as u64);
     w_out.ct_assign(&sub, ge);
     sub.zeroize();
@@ -843,6 +866,7 @@ pub(crate) fn scalar_reduce_wide(wide: &[u8; 64]) -> [u8; 32] {
     for (slot, &chunk) in w.iter_mut().zip(chunks.iter()) {
         *slot = u64::from_le_bytes(chunk);
     }
+
     let out = scalar_reduce_limbs(&w);
     w.zeroize();
     out
@@ -866,8 +890,10 @@ pub(crate) fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 3
             prod[i + j] = acc as u64;
             carry = acc >> 64;
         }
+
         prod[i + 4] = prod[i + 4].wrapping_add(carry as u64);
     }
+
     bw.zeroize();
 
     // Add `cw` into `prod[0..4]` propagating carry up to `prod[7]`.
@@ -879,6 +905,7 @@ pub(crate) fn scalar_mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 3
         prod[i] = s as u64;
         carry = s >> 64;
     }
+
     cw.zeroize();
     for slot in &mut prod[4..8] {
         let s = u128::from(*slot).wrapping_add(carry);
@@ -974,6 +1001,7 @@ const BASEPOINT_EXT: EdwardsPoint = {
         0x0001_ff60_5271_18fe,
         0x0002_1693_6d3c_d6e5,
     ]);
+
     let y = Fe([
         0x0006_6666_6666_6658,
         0x0004_cccc_cccc_cccc,
@@ -981,6 +1009,7 @@ const BASEPOINT_EXT: EdwardsPoint = {
         0x0003_3333_3333_3333,
         0x0006_6666_6666_6666,
     ]);
+
     EdwardsPoint {
         x,
         y,
@@ -1002,6 +1031,7 @@ const fn build_basepoint_table() -> ([[NielsPoint; 8]; 32], NielsPoint) {
     let mut pts = [EdwardsPoint::IDENTITY; 257];
     let mut base_i = BASEPOINT_EXT;
     let mut i = 0usize;
+
     while i < 32 {
         let mut cur = base_i;
         let mut j = 0usize;
@@ -1010,16 +1040,20 @@ const fn build_basepoint_table() -> ([[NielsPoint; 8]; 32], NielsPoint) {
             if j < 7 {
                 cur = cur.add(&base_i);
             }
+
             j += 1;
         }
+
         // Advance `base_i` by 256x = 8 doublings.
         let mut d = 0usize;
         while d < 8 {
             base_i = base_i.double();
             d += 1;
         }
+
         i += 1;
     }
+
     // `pts[256] = 2^256 * B` (reached after 32 * 8 = 256 doublings).
     pts[256] = base_i;
 
@@ -1027,18 +1061,22 @@ const fn build_basepoint_table() -> ([[NielsPoint; 8]; 32], NielsPoint) {
     let mut prefix = [Fe::ONE; 257];
     prefix[0] = pts[0].z;
     let mut k = 1usize;
+
     while k < 257 {
         prefix[k] = prefix[k - 1].mul(pts[k].z);
         k += 1;
     }
+
     let mut inv = prefix[256].invert();
     let mut z_inv = [Fe::ONE; 257];
     let mut r = 256usize;
+
     while r > 0 {
         z_inv[r] = inv.mul(prefix[r - 1]);
         inv = inv.mul(pts[r].z);
         r -= 1;
     }
+
     z_inv[0] = inv;
 
     let mut table = [[NielsPoint::IDENTITY; 8]; 32];
@@ -1051,8 +1089,10 @@ const fn build_basepoint_table() -> ([[NielsPoint; 8]; 32], NielsPoint) {
             y_minus_x: y.sub(x),
             xy2d: x.mul(y).mul(Fe::EDWARDS_2D),
         };
+
         idx += 1;
     }
+
     let x256 = pts[256].x.mul(z_inv[256]);
     let y256 = pts[256].y.mul(z_inv[256]);
     let overflow_pt = NielsPoint {
@@ -1060,6 +1100,7 @@ const fn build_basepoint_table() -> ([[NielsPoint; 8]; 32], NielsPoint) {
         y_minus_x: y256.sub(x256),
         xy2d: x256.mul(y256).mul(Fe::EDWARDS_2D),
     };
+
     (table, overflow_pt)
 }
 
@@ -1091,6 +1132,7 @@ impl EdwardsPoint {
         let f = d2.sub_unreduced(c);
         let g = d2.add(c);
         let h = b.add(a);
+
         Self {
             x: e.mul(f),
             y: g.mul(h),
@@ -1114,6 +1156,7 @@ impl EdwardsPoint {
             e[2 * i] = (scalar[i] & 0x0F) as i8;
             e[2 * i + 1] = (scalar[i] >> 4) as i8;
         }
+
         let mut carry = 0i8;
         for slot in &mut e {
             let v = slot.wrapping_add(carry);
@@ -1127,10 +1170,12 @@ impl EdwardsPoint {
             let abs_d = (digit ^ sign_mask).wrapping_sub(sign_mask) as u8;
             let mut n = NielsPoint::IDENTITY;
             let mut j = 0usize;
+
             while j < 8 {
                 n.ct_assign(&row[j], abs_d.ct_eq(&((j + 1) as u8)));
                 j += 1;
             }
+
             n.ct_neg(Choice::from_u8((sign_mask & 1) as u8));
             n
         };
@@ -1141,6 +1186,7 @@ impl EdwardsPoint {
             let n = select_signed(&table[i], e[2 * i + 1]);
             acc = acc.add_niels(&n);
         }
+
         // 4 doublings shift odd nibbles into their 16^(2*i + 1) positions.
         acc = acc.double().double().double().double();
         // Pass 2: even nibbles `e[2*i]`.
@@ -1148,6 +1194,7 @@ impl EdwardsPoint {
             let n = select_signed(&table[i], e[2 * i]);
             acc = acc.add_niels(&n);
         }
+
         // Conditional carry overflow `carry * 2^256 * B` (0 for all reduced scalars `< L`, 1 if top nibble > 7).
         let mut ov = NielsPoint::IDENTITY;
         ov.ct_assign(overflow_pt, (carry as u8).ct_eq(&1));
@@ -1164,6 +1211,7 @@ impl EdwardsPoint {
         if !is_canonical_fe_bytes(bytes).to_bool() {
             return None;
         }
+
         let sign = Choice::from_u8(bytes[31] >> 7);
         let y = Fe::from_bytes(bytes);
         let y2 = y.square();
@@ -1183,6 +1231,7 @@ impl EdwardsPoint {
         if !(eq_u | eq_neg_u).to_bool() {
             return None;
         }
+
         let x_sqrt_m1 = x.mul(Fe::SQRT_M1);
         x.ct_assign(&x_sqrt_m1, eq_neg_u);
 
@@ -1190,6 +1239,7 @@ impl EdwardsPoint {
         if (x.is_zero() & sign).to_bool() {
             return None;
         }
+
         let flip = x.is_negative() ^ sign;
         let neg_x = x.neg();
         x.ct_assign(&neg_x, flip);
@@ -1235,6 +1285,7 @@ impl EdwardsPoint {
         let f = d2.sub_unreduced(c);
         let g = d2.add(c);
         let h = b.add(a);
+
         Self {
             x: e.mul(f),
             y: g.mul(h),
@@ -1256,6 +1307,7 @@ impl EdwardsPoint {
         let e = h.sub_unreduced(xy.square());
         let g = a.sub(b);
         let f = c2.add(g);
+
         Self {
             x: e.mul(f),
             y: g.mul(h),
@@ -1303,6 +1355,7 @@ impl EdwardsPoint {
         if let Some(slot) = table.get_mut(1) {
             *slot = *self;
         }
+
         for i in 2..16 {
             let prev = table.get(i - 1).copied().unwrap_or(Self::IDENTITY);
             if let Some(slot) = table.get_mut(i) {
@@ -1319,6 +1372,7 @@ impl EdwardsPoint {
             for (idx, entry) in table.iter().enumerate() {
                 pick.ct_assign(entry, idx.ct_eq(&hi));
             }
+
             acc = acc.add(&pick);
 
             // Low nibble
@@ -1328,6 +1382,7 @@ impl EdwardsPoint {
             for (idx, entry) in table.iter().enumerate() {
                 pick_lo.ct_assign(entry, idx.ct_eq(&lo));
             }
+
             acc = acc.add(&pick_lo);
         }
 
@@ -1345,6 +1400,7 @@ impl EdwardsPoint {
             let mut out = [0i8; 257];
             let mut carry = 0i32;
             let mut bit = 0usize;
+
             while bit < 256 {
                 let cur = i32::from((s[bit >> 3] >> (bit & 7)) & 1) + carry;
                 if (cur & 1) == 0 {
@@ -1352,6 +1408,7 @@ impl EdwardsPoint {
                     bit += 1;
                     continue;
                 }
+
                 // Extract 4-bit window starting at `bit`.
                 let mut w = cur;
                 let mut k = 1usize;
@@ -1360,6 +1417,7 @@ impl EdwardsPoint {
                     w += i32::from((s[bk >> 3] >> (bk & 7)) & 1) << k;
                     k += 1;
                 }
+
                 let digit = if w >= 8 {
                     carry = 1;
                     w - 16
@@ -1367,19 +1425,23 @@ impl EdwardsPoint {
                     carry = 0;
                     w
                 };
+
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     out[bit] = digit as i8;
                 }
+
                 // Skip the next 3 zero bits (window width 4 -> next nonzero at bit + 4).
                 bit += 4;
             }
+
             if carry != 0 {
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     out[256] = carry as i8;
                 }
             }
+
             out
         }
 
@@ -1401,17 +1463,21 @@ impl EdwardsPoint {
             if started {
                 acc = acc.double();
             }
+
             let da = na[i];
             if da != 0 {
                 started = true;
                 let idx = (da.unsigned_abs() as usize - 1) >> 1;
                 let mut n = b_tbl[idx];
+
                 if da < 0 {
                     core::mem::swap(&mut n.y_plus_x, &mut n.y_minus_x);
                     n.xy2d = n.xy2d.neg();
                 }
+
                 acc = acc.add_niels(&n);
             }
+
             let db = nb[i];
             if db != 0 {
                 started = true;
@@ -1423,6 +1489,7 @@ impl EdwardsPoint {
                 }
             }
         }
+
         acc
     }
 }

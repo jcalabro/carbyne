@@ -7,6 +7,7 @@ use carbyne_sys::{CpuFeatures, invariant};
 pub struct Utf8Error {
     /// Byte offset up to which the input is valid UTF-8.
     pub valid_up_to: usize,
+
     /// Length of the invalid sequence, or `None` if an incomplete multi-byte sequence hit EOF.
     pub error_len: Option<u8>,
 }
@@ -45,12 +46,14 @@ fn memchr_scalar(haystack: &[u8], n1: u8) -> Option<usize> {
             return Some(ci * 8 + lane);
         }
     }
+
     let base = chunks.len() * 8;
     for (i, &b) in rem.iter().enumerate() {
         if b == n1 {
             return Some(base + i);
         }
     }
+
     None
 }
 
@@ -59,6 +62,7 @@ fn memchr2_scalar(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> {
     let s1 = splat_u64(n1);
     let s2 = splat_u64(n2);
     let (chunks, rem) = haystack.as_chunks::<8>();
+
     for (ci, &chunk) in chunks.iter().enumerate() {
         let word = u64::from_le_bytes(chunk);
         let mask = has_zero_byte(word ^ s1) | has_zero_byte(word ^ s2);
@@ -67,12 +71,14 @@ fn memchr2_scalar(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> {
             return Some(ci * 8 + lane);
         }
     }
+
     let base = chunks.len() * 8;
     for (i, &b) in rem.iter().enumerate() {
         if b == n1 || b == n2 {
             return Some(base + i);
         }
     }
+
     None
 }
 
@@ -82,6 +88,7 @@ fn memchr3_scalar(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
     let s2 = splat_u64(n2);
     let s3 = splat_u64(n3);
     let (chunks, rem) = haystack.as_chunks::<8>();
+
     for (ci, &chunk) in chunks.iter().enumerate() {
         let word = u64::from_le_bytes(chunk);
         let mask = has_zero_byte(word ^ s1) | has_zero_byte(word ^ s2) | has_zero_byte(word ^ s3);
@@ -90,12 +97,14 @@ fn memchr3_scalar(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
             return Some(ci * 8 + lane);
         }
     }
+
     let base = chunks.len() * 8;
     for (i, &b) in rem.iter().enumerate() {
         if b == n1 || b == n2 || b == n3 {
             return Some(base + i);
         }
     }
+
     None
 }
 
@@ -136,12 +145,14 @@ fn memchr_sse2(haystack: &[u8], n1: u8) -> Option<usize> {
             return Some(ci * 16 + mask.trailing_zeros() as usize);
         }
     }
+
     let base = chunks.len() * 16;
     for (i, &b) in rem.iter().enumerate() {
         if b == n1 {
             return Some(base + i);
         }
     }
+
     None
 }
 
@@ -154,6 +165,7 @@ fn memchr2_sse2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> {
     let v1 = _mm_set1_epi8(n1 as i8);
     let v2 = _mm_set1_epi8(n2 as i8);
     let (chunks, rem) = haystack.as_chunks::<16>();
+
     for (ci, chunk) in chunks.iter().enumerate() {
         let vec = load_m128i(chunk);
         let eq = _mm_or_si128(_mm_cmpeq_epi8(vec, v1), _mm_cmpeq_epi8(vec, v2));
@@ -162,12 +174,14 @@ fn memchr2_sse2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> {
             return Some(ci * 16 + mask.trailing_zeros() as usize);
         }
     }
+
     let base = chunks.len() * 16;
     for (i, &b) in rem.iter().enumerate() {
         if b == n1 || b == n2 {
             return Some(base + i);
         }
     }
+
     None
 }
 
@@ -181,6 +195,7 @@ fn memchr3_sse2(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
     let v2 = _mm_set1_epi8(n2 as i8);
     let v3 = _mm_set1_epi8(n3 as i8);
     let (chunks, rem) = haystack.as_chunks::<16>();
+
     for (ci, chunk) in chunks.iter().enumerate() {
         let vec = load_m128i(chunk);
         let eq12 = _mm_or_si128(_mm_cmpeq_epi8(vec, v1), _mm_cmpeq_epi8(vec, v2));
@@ -190,12 +205,14 @@ fn memchr3_sse2(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
             return Some(ci * 16 + mask.trailing_zeros() as usize);
         }
     }
+
     let base = chunks.len() * 16;
     for (i, &b) in rem.iter().enumerate() {
         if b == n1 || b == n2 || b == n3 {
             return Some(base + i);
         }
     }
+
     None
 }
 
@@ -216,6 +233,7 @@ fn __carbyne_isa_avx2_memchr(haystack: &[u8], n1: u8) -> Option<usize> {
             return Some(ci * 32 + mask.trailing_zeros() as usize);
         }
     }
+
     let base = chunks.len() * 32;
     memchr_sse2(rem, n1).map(|off| base + off)
 }
@@ -233,6 +251,7 @@ fn __carbyne_isa_avx2_memchr2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> 
     let v1 = _mm256_set1_epi8(n1 as i8);
     let v2 = _mm256_set1_epi8(n2 as i8);
     let (chunks, rem) = haystack.as_chunks::<32>();
+
     for (ci, chunk) in chunks.iter().enumerate() {
         let vec = __carbyne_isa_avx2_load_m256i(chunk);
         let eq = _mm256_or_si256(_mm256_cmpeq_epi8(vec, v1), _mm256_cmpeq_epi8(vec, v2));
@@ -241,6 +260,7 @@ fn __carbyne_isa_avx2_memchr2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> 
             return Some(ci * 32 + mask.trailing_zeros() as usize);
         }
     }
+
     let base = chunks.len() * 32;
     memchr2_sse2(rem, n1, n2).map(|off| base + off)
 }
@@ -259,6 +279,7 @@ fn __carbyne_isa_avx2_memchr3(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option
     let v2 = _mm256_set1_epi8(n2 as i8);
     let v3 = _mm256_set1_epi8(n3 as i8);
     let (chunks, rem) = haystack.as_chunks::<32>();
+
     for (ci, chunk) in chunks.iter().enumerate() {
         let vec = __carbyne_isa_avx2_load_m256i(chunk);
         let eq12 = _mm256_or_si256(_mm256_cmpeq_epi8(vec, v1), _mm256_cmpeq_epi8(vec, v2));
@@ -268,6 +289,7 @@ fn __carbyne_isa_avx2_memchr3(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option
             return Some(ci * 32 + mask.trailing_zeros() as usize);
         }
     }
+
     let base = chunks.len() * 32;
     memchr3_sse2(rem, n1, n2, n3).map(|off| base + off)
 }
@@ -295,12 +317,14 @@ pub fn memchr_with_features(haystack: &[u8], needle: u8, features: CpuFeatures) 
             #[allow(unsafe_code)]
             return unsafe { __carbyne_isa_avx2_memchr(haystack, needle) };
         }
+
         if haystack.len() >= 16 && features.contains(CpuFeatures::X86_SSE2) {
             // SAFETY: `SSE2` is mandatory on `x86_64` and confirmed by `features`.
             #[allow(unsafe_code)]
             return unsafe { memchr_sse2(haystack, needle) };
         }
     }
+
     let _ = features;
     memchr_scalar(haystack, needle)
 }
@@ -317,18 +341,21 @@ pub fn memrchr(haystack: &[u8], needle: u8) -> Option<usize> {
             let mut arr = [0u8; 8];
             arr.copy_from_slice(slice);
             let mask = has_zero_byte(u64::from_be_bytes(arr) ^ splat);
+
             if mask != 0 {
                 let lane = 7 - (mask.trailing_zeros() >> 3) as usize;
                 return Some(i + lane);
             }
         }
     }
+
     while i > 0 {
         i -= 1;
         if haystack.get(i).copied() == Some(needle) {
             return Some(i);
         }
     }
+
     None
 }
 
@@ -356,12 +383,14 @@ pub fn memchr2_with_features(
             #[allow(unsafe_code)]
             return unsafe { __carbyne_isa_avx2_memchr2(haystack, n1, n2) };
         }
+
         if haystack.len() >= 16 && features.contains(CpuFeatures::X86_SSE2) {
             // SAFETY: `SSE2` is mandatory on `x86_64` and confirmed by `features`.
             #[allow(unsafe_code)]
             return unsafe { memchr2_sse2(haystack, n1, n2) };
         }
     }
+
     let _ = features;
     memchr2_scalar(haystack, n1, n2)
 }
@@ -391,12 +420,14 @@ pub fn memchr3_with_features(
             #[allow(unsafe_code)]
             return unsafe { __carbyne_isa_avx2_memchr3(haystack, n1, n2, n3) };
         }
+
         if haystack.len() >= 16 && features.contains(CpuFeatures::X86_SSE2) {
             // SAFETY: `SSE2` is mandatory on `x86_64` and confirmed by `features`.
             #[allow(unsafe_code)]
             return unsafe { memchr3_sse2(haystack, n1, n2, n3) };
         }
     }
+
     let _ = features;
     memchr3_scalar(haystack, n1, n2, n3)
 }
@@ -413,8 +444,10 @@ pub fn find_crlf(haystack: &[u8]) -> Option<usize> {
         if haystack.get(idx + 1).copied() == Some(b'\n') {
             return Some(idx);
         }
+
         pos = idx + 1;
     }
+
     None
 }
 
@@ -435,6 +468,7 @@ fn maximal_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
         } else {
             needle.get(k - 1).copied().unwrap_or(0)
         };
+
         let lt = if reverse { a > b } else { a < b };
         if lt {
             j += k;
@@ -455,6 +489,7 @@ fn maximal_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
             p = 1;
         }
     }
+
     let split = if ms_valid { ms + 1 } else { 0 };
     (split, p)
 }
@@ -483,6 +518,7 @@ fn memmem_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             while i < m && needle.get(i) == haystack.get(pos + i) {
                 i += 1;
             }
+
             if i < m {
                 pos += i - ell + 1;
                 memory = 0;
@@ -491,9 +527,11 @@ fn memmem_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 while j > memory && needle.get(j - 1) == haystack.get(pos + j - 1) {
                     j -= 1;
                 }
+
                 if j <= memory {
                     return Some(pos);
                 }
+
                 pos += period;
                 memory = m - period;
             }
@@ -506,6 +544,7 @@ fn memmem_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             while i < m && needle.get(i) == haystack.get(pos + i) {
                 i += 1;
             }
+
             if i < m {
                 pos += i - ell + 1;
             } else {
@@ -513,13 +552,16 @@ fn memmem_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 while j > 0 && needle.get(j - 1) == haystack.get(pos + j - 1) {
                     j -= 1;
                 }
+
                 if j == 0 {
                     return Some(pos);
                 }
+
                 pos += q;
             }
         }
     }
+
     None
 }
 
@@ -529,9 +571,11 @@ pub fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
+
     if needle.len() > haystack.len() {
         return None;
     }
+
     let first = needle.first().copied()?;
     if needle.len() == 1 {
         return memchr(haystack, first);
@@ -548,21 +592,26 @@ pub fn memmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         let window = haystack.get(pos..limit)?;
         let rel = memchr(window, first)?;
         let idx = pos + rel;
+
         if haystack.get(idx + last_off).copied() == Some(last) {
             if haystack.get(idx..idx + needle.len()) == Some(needle) {
                 return Some(idx);
             }
+
             false_positives += 1;
             if false_positives >= 32 {
                 let rem = haystack.get(idx + 1..)?;
                 if rem.len() < needle.len() {
                     return None;
                 }
+
                 return memmem_two_way(rem, needle).map(|off| idx + 1 + off);
             }
         }
+
         pos = idx + 1;
     }
+
     None
 }
 
@@ -572,17 +621,21 @@ pub fn rmemmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(haystack.len());
     }
+
     if needle.len() > haystack.len() {
         return None;
     }
+
     let first = needle.first().copied()?;
     if needle.len() == 1 {
         return memrchr(haystack, first);
     }
+
     let last = needle.last().copied()?;
     let last_off = needle.len() - 1;
     let mut end = haystack.len() - last_off;
     let mut false_positives = 0usize;
+
     while end > 0 {
         let prefix = haystack.get(..end)?;
         let idx = memrchr(prefix, first)?;
@@ -590,6 +643,7 @@ pub fn rmemmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             if haystack.get(idx..idx + needle.len()) == Some(needle) {
                 return Some(idx);
             }
+
             false_positives += 1;
             if false_positives >= 32 {
                 // Linear-time fallback: scan forward through the remaining prefix `[0..idx + last_off]`
@@ -597,20 +651,25 @@ pub fn rmemmem(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 let bound = idx + last_off;
                 let mut cur = 0usize;
                 let mut rightmost = None;
+
                 while cur + needle.len() <= bound {
                     let slice = haystack.get(cur..bound)?;
                     let Some(rel) = memmem_two_way(slice, needle) else {
                         break;
                     };
+
                     let found = cur + rel;
                     rightmost = Some(found);
                     cur = found + 1;
                 }
+
                 return rightmost;
             }
         }
+
         end = idx;
     }
+
     None
 }
 
@@ -627,14 +686,17 @@ pub fn is_ascii(bytes: &[u8]) -> bool {
     for &c in chunks {
         acc |= u64::from_le_bytes(c);
     }
+
     if (acc & 0x8080_8080_8080_8080) != 0 {
         return false;
     }
+
     for &b in rem {
         if b >= 0x80 {
             return false;
         }
     }
+
     true
 }
 

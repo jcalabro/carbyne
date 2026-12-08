@@ -18,11 +18,13 @@ fn write_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
         {
             digits[i] = b'0' + (v % 10) as u8;
         }
+
         v /= 10;
         if v == 0 {
             break;
         }
     }
+
     let slice = &digits[i..];
     let end = (*pos + slice.len()).min(buf.len());
     let take = end - *pos;
@@ -43,6 +45,7 @@ fn report(name: &[u8], bytes_total: u64, elapsed_ns: u64) {
     } else {
         0
     };
+
     let mut line = [0u8; 128];
     let mut pos = 0usize;
     write_str(&mut line, &mut pos, name);
@@ -59,10 +62,12 @@ fn main(args: ProcessArgs) -> i32 {
     let Ok(mut map) = MemoryMap::new(128 * 1024, &args) else {
         return 1;
     };
+
     let mut arena = map.arena();
     let Ok(data) = arena.alloc_zeroed::<u8>(64 * 1024) else {
         return 2;
     };
+
     for (i, b) in data.iter_mut().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         {
@@ -78,6 +83,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..iters {
         acc ^= u64::from(crc32c(black_box(data)));
     }
+
     report(
         b"crc32c_64k",
         total_bytes,
@@ -88,6 +94,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..iters {
         acc ^= u64::from(crc32(black_box(data)));
     }
+
     report(
         b"crc32_64k",
         total_bytes,
@@ -98,6 +105,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..iters {
         acc ^= xxh3_64(black_box(data));
     }
+
     report(
         b"xxh3_64_64k",
         total_bytes,
@@ -111,6 +119,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= xxh3_128(black_box(data)) as u64;
         }
     }
+
     report(
         b"xxh3_128_64k",
         total_bytes,
@@ -122,6 +131,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..sip_iters {
         acc ^= siphash13(1, 2, black_box(data));
     }
+
     report(
         b"siphash13_64k",
         sip_iters * (data.len() as u64),

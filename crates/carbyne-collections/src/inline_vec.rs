@@ -41,6 +41,7 @@ impl<T, const N: usize> Drop for InlineVec<T, N> {
         {
             self.clear();
         }
+
         #[cfg(not(miri))]
         if mem::needs_drop::<T>() {
             self.clear();
@@ -54,6 +55,7 @@ impl<T: Clone, const N: usize> Clone for InlineVec<T, N> {
         for item in self.as_slice() {
             let _ = out.try_push(item.clone());
         }
+
         invariant!(out.len == self.len);
         out
     }
@@ -145,6 +147,7 @@ impl<T, const N: usize> InlineVec<T, N> {
         let Some(slot) = self.buf.get_mut(idx) else {
             return Err(FullError(value));
         };
+
         let written = slot.write(value);
         self.len = idx.wrapping_add(1);
         Ok(written)
@@ -159,6 +162,7 @@ impl<T, const N: usize> InlineVec<T, N> {
         if self.len == N || index > self.len {
             return Err(FullError(value));
         }
+
         let new_len = self.len.wrapping_add(1);
         let Some((first, rest)) = self
             .buf
@@ -167,12 +171,14 @@ impl<T, const N: usize> InlineVec<T, N> {
         else {
             return Err(FullError(value));
         };
+
         if !rest.is_empty() {
             rest.rotate_right(1);
             if let Some(r0) = rest.first_mut() {
                 mem::swap(first, r0);
             }
         }
+
         self.len = new_len;
         Ok(first.write(value))
     }
@@ -191,6 +197,7 @@ impl<T, const N: usize> InlineVec<T, N> {
         if index >= self.len {
             return None;
         }
+
         let last = self.len.wrapping_sub(1);
         self.buf.swap(index, last);
         self.pop()
@@ -202,6 +209,7 @@ impl<T, const N: usize> InlineVec<T, N> {
         if index >= self.len {
             return None;
         }
+
         self.as_mut_slice().split_at_mut(index).1.rotate_left(1);
         self.pop()
     }
@@ -239,6 +247,7 @@ impl<T, const N: usize> InlineVec<T, N> {
         let Some(dst) = self.buf.split_at_mut(self.len).1.get_mut(..count) else {
             return Err(CapError);
         };
+
         let written = carbyne_alloc::init_slice_with(dst, f);
         self.len = self.len.wrapping_add(count);
         Ok(written)
@@ -251,6 +260,7 @@ impl<T, const N: usize> InlineVec<T, N> {
         if self.len != N {
             return Err(self);
         }
+
         let this = ManuallyDrop::new(self);
         // SAFETY: `this.len == N` guarantees all `N` elements of `this.buf` are initialized,
         // and `ManuallyDrop` prevents `InlineVec::drop` from double-dropping them.
@@ -275,6 +285,7 @@ impl<T: Copy, const N: usize> InlineVec<T, N> {
         let Some(dst) = self.buf.split_at_mut(len).1.get_mut(..count) else {
             return Err(CapError);
         };
+
         let written = dst.write_copy_of_slice(src);
         self.len = len.wrapping_add(count);
         Ok(written)
@@ -287,6 +298,7 @@ impl<T: Copy, const N: usize> InlineVec<T, N> {
         if let Some(prefix) = src.get(..take) {
             let _ = self.try_extend_copied(prefix);
         }
+
         take
     }
 }
@@ -299,6 +311,7 @@ impl<T: Zeroable, const N: usize> InlineVec<T, N> {
         let Some(dst) = self.buf.split_at_mut(len).1.get_mut(..count) else {
             return Err(CapError);
         };
+
         let written = carbyne_alloc::zero_init_slice(dst);
         self.len = len.wrapping_add(count);
         Ok(written)
@@ -466,6 +479,7 @@ impl<T, const N: usize> Iterator for InlineVecIntoIter<T, N> {
         if self.head == self.tail {
             return None;
         }
+
         let idx = self.head;
         self.head = idx.wrapping_add(1);
         let slot = self.buf.get(idx)?;
@@ -487,6 +501,7 @@ impl<T, const N: usize> DoubleEndedIterator for InlineVecIntoIter<T, N> {
         if self.head == self.tail {
             return None;
         }
+
         let idx = self.tail.wrapping_sub(1);
         self.tail = idx;
         let slot = self.buf.get(idx)?;

@@ -21,6 +21,7 @@ pub fn map_sim_memory(bytes: usize) -> Result<MemoryMap, AllocError> {
         lock_in_ram: false,
         exclude_core_dump: true,
     };
+
     MemoryMap::with_config(bytes.max(65_536), cfg).map_err(|_| AllocError::OutOfMemory)
 }
 
@@ -29,22 +30,29 @@ pub fn map_sim_memory(bytes: usize) -> Result<MemoryMap, AllocError> {
 pub enum SwarmFailure {
     /// Safety invariant violated during Chaos or Healing phase.
     SafetyViolation { seed: Seed, code: u32 },
+
     /// Replicas failed to converge or drain queues during the Healing phase.
     LivenessFailure { seed: Seed, code: u32 },
+
     /// Cluster stalled with waiting tasks in a deadlock cycle.
     Deadlocked { seed: Seed, stalled_tasks: u32 },
+
     /// Dual-Arena ASLR Canary detected pointer-address leakage (`digest_a != digest_b`)!
     AslrDeterminismLeak {
         seed: Seed,
         digest_a: u64,
         digest_b: u64,
     },
+
     /// Vacuous campaign: `committed_ops == 0` across executed seeds (Proof S4).
     VacuousZeroCommits,
+
     /// Vacuous campaign: a required `FaultKind` had `0` activations across the seed batch.
     VacuousMissingFault(FaultKind),
+
     /// Vacuous campaign: `ctx.buggify` sites were encountered (`> 0`) yet `0` sites ever fired.
     VacuousBuggifyNeverFired,
+
     /// Arena or `MemoryMap` allocation failed.
     Alloc(AllocError),
 }
@@ -63,10 +71,13 @@ pub struct SwarmCampaignConfig {
     pub base_seed: Seed,
     pub seed_count: u32,
     pub arena_bytes: usize,
+
     /// Run Dual-Arena ASLR Canary every `N` seeds (`0` disables canary, `1` checks every seed).
     pub aslr_canary_every: u32,
+
     pub require_nonzero_commits: bool,
     pub require_buggify_if_seen: bool,
+
     /// Bitmask `(1 << (FaultKind as u8))` of fault categories that MUST fire `>= 1` time in the campaign.
     pub required_fault_mask: u32,
 }
@@ -207,6 +218,7 @@ impl SwarmRunner {
             let mut arena_a = map_a.arena();
             run_one(&mut arena_a, seed, profile, None)?
         };
+
         let res_b = {
             let mut arena_b = map_b.arena();
             let _ = arena_b
@@ -222,6 +234,7 @@ impl SwarmRunner {
                 digest_b: res_b.digest ^ res_b.trace_digest,
             });
         }
+
         Ok(res_a)
     }
 
@@ -277,6 +290,7 @@ impl SwarmRunner {
         } else {
             None
         };
+
         let mut canary_scratch = if let Some(ref mut cmap) = canary_map {
             let mut carena = cmap.arena();
             let _ = carena
@@ -305,6 +319,7 @@ impl SwarmRunner {
             } else {
                 cfg.base_seed.derive(b"sim.swarm_seed", u64::from(idx))
             };
+
             let mut prof_rng = Rng::from_seed(seed.derive(b"sim.swarm_profile", 0));
             let profile = SwarmProfile::from_swarm_rng(&mut prof_rng);
 
@@ -322,6 +337,7 @@ impl SwarmRunner {
                     .split(192, Align::CACHE_LINE)
                     .map_err(SwarmFailure::Alloc)?;
                 let res_b = run_one(&mut scope_b, seed, profile, None)?;
+
                 if run_res.digest != res_b.digest || run_res.trace_digest != res_b.trace_digest {
                     return Err(SwarmFailure::AslrDeterminismLeak {
                         seed,
@@ -345,6 +361,7 @@ impl SwarmRunner {
                     let step_ns = rep.interval.as_nanos().max(1);
                     let skips = ((elapsed_ns - next_report_ns) / step_ns).saturating_add(1);
                     next_report_ns = next_report_ns.saturating_add(skips.saturating_mul(step_ns));
+
                     let snap = SwarmProgress {
                         elapsed,
                         seeds_completed: idx.saturating_add(1),
@@ -357,6 +374,7 @@ impl SwarmRunner {
                         net_faults: agg_watermarks.net_faults(),
                         node_crashes: agg_watermarks.hits(FaultKind::NodeCrash),
                     };
+
                     (rep.on_progress)(&snap);
                 }
             }
@@ -478,6 +496,7 @@ impl SwarmRunner {
             } else {
                 None
             };
+
             let mut canary_scratch = if let Some(ref mut cmap) = canary_map {
                 let mut carena = cmap.arena();
                 let _ = carena
@@ -504,16 +523,19 @@ impl SwarmRunner {
                 if base >= cfg.seed_count || base >= fail_idx_ref.load(Ordering::Acquire) {
                     break;
                 }
+
                 let end = base.saturating_add(batch_stride).min(cfg.seed_count);
                 for idx in base..end {
                     if idx >= fail_idx_ref.load(Ordering::Acquire) {
                         break;
                     }
+
                     let seed = if idx == 0 {
                         cfg.base_seed
                     } else {
                         cfg.base_seed.derive(b"sim.swarm_seed", u64::from(idx))
                     };
+
                     let mut prof_rng = Rng::from_seed(seed.derive(b"sim.swarm_profile", 0));
                     let profile = SwarmProfile::from_swarm_rng(&mut prof_rng);
 
@@ -539,6 +561,7 @@ impl SwarmRunner {
                             abort_ref.store(true, Ordering::Release);
                             (idx, SwarmFailure::Alloc(e))
                         })?;
+
                         let res_b = match run_ref(&mut scope_b, seed, profile, None) {
                             Ok(r) => r,
                             Err(e) => {
@@ -547,6 +570,7 @@ impl SwarmRunner {
                                 return Err((idx, e));
                             }
                         };
+
                         if seed_out.digest != res_b.digest
                             || seed_out.trace_digest != res_b.trace_digest
                         {
@@ -615,6 +639,7 @@ impl SwarmRunner {
                                 let mut sum_disk = 0u64;
                                 let mut sum_net = 0u64;
                                 let mut sum_crashes = 0u64;
+
                                 for slot in live_ref.iter().take(num_threads) {
                                     sum_seeds = sum_seeds
                                         .saturating_add(slot.seeds_done.load(Ordering::Relaxed));
@@ -629,11 +654,13 @@ impl SwarmRunner {
                                     sum_disk = sum_disk.saturating_add(
                                         slot.storage_faults.load(Ordering::Relaxed),
                                     );
+
                                     sum_net = sum_net
                                         .saturating_add(slot.net_faults.load(Ordering::Relaxed));
                                     sum_crashes = sum_crashes
                                         .saturating_add(slot.node_crashes.load(Ordering::Relaxed));
                                 }
+
                                 let snap = SwarmProgress {
                                     elapsed,
                                     seeds_completed: sum_seeds.min(cfg.seed_count),
@@ -646,12 +673,15 @@ impl SwarmRunner {
                                     net_faults: sum_net,
                                     node_crashes: sum_crashes,
                                 };
+
                                 (rep.on_progress)(&snap);
                             }
+
                             rep_lock_ref.store(false, Ordering::Release);
                         }
                     }
                 }
+
                 if abort_ref.load(Ordering::Acquire)
                     && next_ref.load(Ordering::Relaxed) >= fail_idx_ref.load(Ordering::Acquire)
                 {
@@ -661,6 +691,7 @@ impl SwarmRunner {
 
             Ok((local_canaries, local_digest, local_wm))
         };
+
         let worker_body_ref = &worker_body;
 
         let mut agg_wm = Watermarks::new();
@@ -679,6 +710,7 @@ impl SwarmRunner {
                 let Some(st_ref) = st_opt.as_mut() else {
                     continue;
                 };
+
                 let worker_id = i + 1;
                 if let Ok(h) = s.spawn(st_ref, ThreadConfig::new(), move || {
                     worker_body_ref(worker_id)
@@ -724,6 +756,7 @@ impl SwarmRunner {
 
             best_err.map_or(Ok(()), |(_, e)| Err(e))
         });
+
         scope_out?;
 
         validate_watermarks(&cfg, &agg_wm)?;
@@ -761,17 +794,20 @@ fn validate_watermarks(
     if cfg.require_nonzero_commits && agg_watermarks.committed_ops == 0 {
         return Err(SwarmFailure::VacuousZeroCommits);
     }
+
     if cfg.require_buggify_if_seen
         && agg_watermarks.buggify_sites_seen > 0
         && agg_watermarks.buggify_sites_fired == 0
     {
         return Err(SwarmFailure::VacuousBuggifyNeverFired);
     }
+
     for kind in FaultKind::ALL {
         let bit = 1u32 << (kind as u8);
         if (cfg.required_fault_mask & bit) != 0 && agg_watermarks.hits(kind) == 0 {
             return Err(SwarmFailure::VacuousMissingFault(kind));
         }
     }
+
     Ok(())
 }

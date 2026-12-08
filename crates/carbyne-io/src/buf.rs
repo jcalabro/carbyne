@@ -34,10 +34,13 @@ const _: () = {
 pub struct IoPoolConfig {
     /// Number of fixed-size DMA buffers (`1..=u16::MAX`).
     pub capacity: u16,
+
     /// Size of each DMA buffer in bytes (must be a non-zero multiple of `align`).
     pub buf_size: u32,
+
     /// Alignment of every buffer slot (`>= Align::SECTOR_512`, typically `Align::PAGE_4K`).
     pub align: Align,
+
     /// Optional byte written across every released buffer before returning it to the freelist
     /// (e.g. `Some(0xDE)` in live-kernel cancellation torture tests).
     pub poison_on_release: Option<u8>,
@@ -81,10 +84,13 @@ impl IoPoolConfig {
 pub enum IoPoolError {
     /// `capacity` was `0`.
     ZeroCapacity,
+
     /// Buffer alignment was smaller than `Align::SECTOR_512` (`512` bytes).
     AlignmentBelowSector,
+
     /// `buf_size` was `0` or not an exact multiple of `align`.
     InvalidBufferSize,
+
     /// Underlying [`Arena`] allocation failed.
     Alloc(AllocError),
 }
@@ -123,6 +129,7 @@ impl core::error::Error for IoPoolError {
 pub enum IoBufRangeError {
     /// Start bound exceeded end bound.
     InvertedBounds,
+
     /// Range exceeded initialized bytes (for [`IoSlice`]) or total buffer capacity (for [`IoSliceMut`]).
     OutOfBounds,
 }
@@ -179,6 +186,7 @@ impl IoPoolInner<'_> {
             let _ =
                 unsafe { carbyne_sys::mem::fill_bytes(slot_ptr.as_ptr(), i32::from(byte), len) };
         }
+
         #[cfg(miri)]
         if self.poison_byte.get().is_none() && len > 0 {
             // SAFETY: `slot_ptr` uniquely owns `len` bytes with zero active references.
@@ -193,6 +201,7 @@ impl IoPoolInner<'_> {
         if self.poison_byte.get().is_some() || cfg!(miri) {
             self.poison_slot(self.slot_ptr(idx));
         }
+
         let top = self.free_top.get();
         if let Some(cell) = self.free_indices.get(top as usize) {
             cell.set(idx);
@@ -215,6 +224,7 @@ impl IoPoolInner<'_> {
         if !self.has_returned.load(Ordering::Acquire) {
             return 0;
         }
+
         self.reap_foreign_slow()
     }
 
@@ -225,6 +235,7 @@ impl IoPoolInner<'_> {
         if !self.has_returned.swap(false, Ordering::Acquire) {
             return 0;
         }
+
         let mut reaped = 0u32;
         let mut top = self.free_top.get();
 
@@ -232,6 +243,7 @@ impl IoPoolInner<'_> {
             if word_cell.load(Ordering::Relaxed) == 0 {
                 continue;
             }
+
             let mut bits = word_cell.swap(0, Ordering::Acquire);
             let word_base = (wi << 6) as u16;
             while bits != 0 {
@@ -240,6 +252,7 @@ impl IoPoolInner<'_> {
                 let idx = word_base | tz;
                 let slot_ptr = self.slot_ptr(idx);
                 self.poison_slot(slot_ptr);
+
                 if let Some(cell) = self.free_indices.get(top as usize) {
                     cell.set(idx);
                     top = top.wrapping_add(1);
@@ -252,6 +265,7 @@ impl IoPoolInner<'_> {
             self.free_top.set(top);
             let _ = self.in_flight_foreign.fetch_sub(reaped, Ordering::Relaxed);
         }
+
         reaped as usize
     }
 }
@@ -302,9 +316,11 @@ impl<'a> IoPool<'a> {
         if config.capacity == 0 {
             return Err(IoPoolError::ZeroCapacity);
         }
+
         if config.align < Align::SECTOR_512 {
             return Err(IoPoolError::AlignmentBelowSector);
         }
+
         let align_bytes = config.align.as_usize();
         let buf_bytes = config.buf_size as usize;
         if buf_bytes == 0 || buf_bytes > MAX_KERNEL_IO_BYTES || (buf_bytes & (align_bytes - 1)) != 0
@@ -491,6 +507,7 @@ impl<'a> IoPool<'a> {
         if top == 0 {
             return None;
         }
+
         let new_top = top.wrapping_sub(1);
         let idx = self.inner.free_indices.get(new_top as usize)?.get();
         self.inner.free_top.set(new_top);
@@ -548,6 +565,7 @@ impl<'a> IoPool<'a> {
                 unsafe {
                     ptr::write(dst, Some(IoBuf::new_empty(inner_ref, cur_idx)));
                 }
+
                 cur_idx = cur_idx.wrapping_add(1);
             }
         }
@@ -564,14 +582,17 @@ impl<'a> IoPool<'a> {
         if Self::find_first_some(out) < out.len() {
             let _ = self.release_batch(out);
         }
+
         if self.available() < out.len() {
             return Err(AllocError::OutOfMemory);
         }
+
         let n = self.acquire_batch(out);
         if n != out.len() {
             let _ = self.release_batch(out);
             return Err(AllocError::OutOfMemory);
         }
+
         Ok(())
     }
 
@@ -581,6 +602,7 @@ impl<'a> IoPool<'a> {
         if bufs.is_empty() {
             return 0;
         }
+
         if self.inner.poison_byte.get().is_some() || cfg!(miri) {
             return self.release_batch_slow(bufs);
         }
@@ -604,6 +626,7 @@ impl<'a> IoPool<'a> {
                     Self::return_cross_pool(&manual);
                     top = self.inner.free_top.get();
                 }
+
                 released = released.wrapping_add(1);
             }
         }
@@ -654,6 +677,7 @@ impl<'a> IoPool<'a> {
                     manual.pool.return_local(idx);
                     top = self.inner.free_top.get();
                 }
+
                 released = released.wrapping_add(1);
             }
         }
@@ -670,16 +694,20 @@ impl<'a> IoPool<'a> {
             if a.is_some() | b.is_some() | c.is_some() | d.is_some() {
                 break;
             }
+
             i = i.wrapping_add(4);
             rem = rest;
         }
+
         while let Some((head, rest)) = rem.split_first() {
             if head.is_some() {
                 break;
             }
+
             i = i.wrapping_add(1);
             rem = rest;
         }
+
         i
     }
 }
@@ -924,6 +952,7 @@ impl<'pool> IoBuf<'pool> {
             let w = bb.into_slice().len();
             (r, w)
         };
+
         self.set_len_u32(start.wrapping_add(written) as u32);
         res
     }
@@ -950,11 +979,13 @@ impl<'pool> IoBuf<'pool> {
         if src.len() > self.remaining() {
             return Err(CapError);
         }
+
         if !src.is_empty() {
             let cur = self.len_u32();
             let _ = carbyne_sys::mem::copy_bytes_to_uninit(self.spare_capacity_mut(), src);
             self.set_len_u32(cur.wrapping_add(src.len() as u32));
         }
+
         Ok(())
     }
 
@@ -965,6 +996,7 @@ impl<'pool> IoBuf<'pool> {
         if new_len > self.capacity() {
             return Err(CapError);
         }
+
         let cur = self.len();
         if new_len > cur
             && let Some(dst) = self
@@ -973,6 +1005,7 @@ impl<'pool> IoBuf<'pool> {
         {
             let _ = carbyne_sys::mem::fill_uninit(dst, 0);
         }
+
         self.set_len_u32(new_len as u32);
         Ok(())
     }
@@ -999,6 +1032,7 @@ impl<'pool> IoBuf<'pool> {
             Ok(pair) => pair,
             Err(err) => return Err((err, self)),
         };
+
         #[allow(clippy::cast_possible_truncation)]
         Ok(IoSlice {
             buf: self,
@@ -1017,6 +1051,7 @@ impl<'pool> IoBuf<'pool> {
             Ok(pair) => pair,
             Err(err) => return Err((err, self)),
         };
+
         #[allow(clippy::cast_possible_truncation)]
         Ok(IoSliceMut {
             buf: self,
@@ -1209,12 +1244,14 @@ impl<'pool> IoSliceMut<'pool> {
         if offset > self.buf.len() {
             let _ = self.buf.resize_zeroed(offset);
         }
+
         let uninit = self.as_uninit_slice_mut();
         let n = carbyne_sys::mem::copy_bytes_to_uninit(uninit, src).len();
         let end = offset.wrapping_add(n);
         if end > self.buf.len() {
             self.buf.set_len_u32(end as u32);
         }
+
         (n, self.buf)
     }
 
@@ -1238,16 +1275,19 @@ impl<'pool> IoSliceMut<'pool> {
         } else {
             fill(&mut [])
         };
+
         let n = written.min(target);
         if n > 0 {
             let offset = self.offset as usize;
             if offset > self.buf.len() {
                 let _ = self.buf.resize_zeroed(offset);
             }
+
             let end = offset.wrapping_add(n);
             if end > self.buf.len() {
                 self.buf.set_len_u32(end as u32);
             }
+
             (out, Ok(self.buf))
         } else {
             (out, Err(self))
@@ -1270,6 +1310,7 @@ impl<'pool> IoSliceMut<'pool> {
         if end > self.buf.len() {
             self.buf.set_len_u32(end as u32);
         }
+
         self.buf
     }
 }
@@ -1404,11 +1445,13 @@ impl<'pool> ForeignIoBuf<'pool> {
         if src.len() > rem {
             return Err(CapError);
         }
+
         if !src.is_empty() {
             let spare = self.as_uninit_full_mut().split_at_mut(cur as usize).1;
             let _ = carbyne_sys::mem::copy_bytes_to_uninit(spare, src);
             self.set_len_u32(cur.wrapping_add(src.len() as u32));
         }
+
         Ok(())
     }
 
@@ -1425,6 +1468,7 @@ impl<'pool> ForeignIoBuf<'pool> {
         if self.pool.owner_id != home_pool.inner.owner_id {
             return Err(self);
         }
+
         let manual = ManuallyDrop::new(self);
         let _ = manual
             .pool
@@ -1491,6 +1535,7 @@ impl<T> ForeignPoolInner<'_, T> {
         if size_of::<T>() == 0 {
             return self.slots_base.cast::<T>();
         }
+
         let off = (idx as usize).wrapping_mul(self.slot_stride);
         // SAFETY: `idx < capacity` inside `slots_base`, aligned to `T`.
         unsafe { self.slots_base.add(off) }.cast::<T>()
@@ -1506,6 +1551,7 @@ impl<T> ForeignPoolInner<'_, T> {
                 carbyne_sys::sys::miri_mark_uninit(raw_ptr.as_ptr().cast::<u8>(), size_of::<T>());
             }
         }
+
         #[cfg(not(miri))]
         {
             let _ = raw_ptr;
@@ -1533,6 +1579,7 @@ impl<T> ForeignPoolInner<'_, T> {
         if !self.has_returned.load(Ordering::Acquire) {
             return 0;
         }
+
         self.reap_foreign_slow()
     }
 
@@ -1543,6 +1590,7 @@ impl<T> ForeignPoolInner<'_, T> {
         if !self.has_returned.swap(false, Ordering::Acquire) {
             return 0;
         }
+
         let mut reaped = 0u32;
         let mut top = self.free_top.get();
 
@@ -1550,6 +1598,7 @@ impl<T> ForeignPoolInner<'_, T> {
             if word_cell.load(Ordering::Relaxed) == 0 {
                 continue;
             }
+
             let mut bits = word_cell.swap(0, Ordering::Acquire);
             let word_base = (wi << 6) as u32;
             while bits != 0 {
@@ -1557,6 +1606,7 @@ impl<T> ForeignPoolInner<'_, T> {
                 bits &= bits - 1;
                 let idx = word_base | tz;
                 let ptr = self.slot_ptr(idx);
+
                 #[cfg(miri)]
                 if size_of::<T>() > 0 {
                     // SAFETY: Foreign dropper already executed `drop_in_place` before `fetch_or(Release)`.
@@ -1568,10 +1618,12 @@ impl<T> ForeignPoolInner<'_, T> {
                         );
                     }
                 }
+
                 #[cfg(not(miri))]
                 {
                     let _ = ptr;
                 }
+
                 if let Some(cell) = self.free_indices.get(top as usize) {
                     cell.set(idx);
                     top = top.wrapping_add(1);
@@ -1584,6 +1636,7 @@ impl<T> ForeignPoolInner<'_, T> {
             self.free_top.set(top);
             let _ = self.in_flight_foreign.fetch_sub(reaped, Ordering::Relaxed);
         }
+
         reaped as usize
     }
 }
@@ -1625,6 +1678,7 @@ impl<'a, T> ForeignPool<'a, T> {
                 .map(|s| s & !mask)
                 .ok_or(AllocError::LayoutOverflow)?
         };
+
         let slab_bytes = cap
             .checked_mul(slot_stride)
             .ok_or(AllocError::LayoutOverflow)?;
@@ -1723,6 +1777,7 @@ impl<'a, T> ForeignPool<'a, T> {
                 ptr::write(ptr.as_ptr(), value);
             }
         }
+
         Some(ForeignLocalLease {
             pool: &self.inner,
             ptr,
@@ -1832,17 +1887,20 @@ impl<T> Drop for ForeignLocalLease<'_, T> {
             idx: u32,
             ptr: NonNull<T>,
         }
+
         impl<T> Drop for ReturnGuard<'_, T> {
             #[inline]
             fn drop(&mut self) {
                 self.pool.return_raw_local(self.idx, self.ptr);
             }
         }
+
         let _guard = ReturnGuard {
             pool: self.pool,
             idx: self.slot_index,
             ptr: self.ptr,
         };
+
         if mem::needs_drop::<T>() {
             // SAFETY: `self` uniquely owns an initialized `T` at `self.ptr`.
             unsafe {
@@ -1903,6 +1961,7 @@ impl<'pool, T> ForeignLease<'pool, T> {
         if self.pool.owner_id != home_pool.inner.owner_id {
             return Err(self);
         }
+
         let manual = ManuallyDrop::new(self);
         let _ = manual
             .pool
@@ -1944,16 +2003,19 @@ impl<T> Drop for ForeignLease<'_, T> {
             pool: &'a ForeignPoolInner<'a, T>,
             idx: u32,
         }
+
         impl<T> Drop for ForeignReturnGuard<'_, T> {
             #[inline]
             fn drop(&mut self) {
                 self.pool.return_raw_from_foreign(self.idx);
             }
         }
+
         let _guard = ForeignReturnGuard {
             pool: self.pool,
             idx: self.slot_index,
         };
+
         if mem::needs_drop::<T>() {
             // SAFETY: `self` uniquely owns `T` prior to `return_raw_from_foreign(Release)`.
             unsafe {
@@ -1973,16 +2035,20 @@ fn resolve_bounds<R: RangeBounds<usize>>(
         Bound::Excluded(&s) => s.checked_add(1).ok_or(IoBufRangeError::OutOfBounds)?,
         Bound::Unbounded => 0,
     };
+
     let end = match range.end_bound() {
         Bound::Included(&e) => e.checked_add(1).ok_or(IoBufRangeError::OutOfBounds)?,
         Bound::Excluded(&e) => e,
         Bound::Unbounded => limit,
     };
+
     if end > limit {
         return Err(IoBufRangeError::OutOfBounds);
     }
+
     if start > end {
         return Err(IoBufRangeError::InvertedBounds);
     }
+
     Ok((start, end))
 }

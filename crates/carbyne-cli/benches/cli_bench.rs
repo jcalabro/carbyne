@@ -16,6 +16,7 @@ fn write_u64(n: u64, out: &mut ByteBuf<'_>) {
     let mut buf = [0u8; 24];
     let mut i = buf.len();
     let mut v = n;
+
     loop {
         i -= 1;
         buf[i] = b'0' + (v % 10) as u8;
@@ -24,6 +25,7 @@ fn write_u64(n: u64, out: &mut ByteBuf<'_>) {
             break;
         }
     }
+
     let _ = out.put_slice(&buf[i..]);
 }
 
@@ -48,6 +50,7 @@ fn main(args: ProcessArgs) -> i32 {
         let v = Version::parse(black_box("1.14.2-rc.1+build.998")).unwrap();
         let _ = black_box(req.matches(&v));
     }
+
     report(
         b"semver_parse_match",
         monotonic_nanos().unwrap_or(0).saturating_sub(t0),
@@ -59,11 +62,13 @@ fn main(args: ProcessArgs) -> i32 {
     let ansi_line =
         b"\x1b[1;38;2;255;128;0mWARNING:\x1b[0m latency p99=\x1b[31m42.5ms\x1b[0m host=node-01\n";
     let t1 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..iters {
         out.clear();
         let n = strip_ansi(black_box(ansi_line), &mut out).unwrap();
         let _ = black_box(n);
     }
+
     report(
         b"strip_ansi_line",
         monotonic_nanos().unwrap_or(0).saturating_sub(t1),
@@ -73,21 +78,25 @@ fn main(args: ProcessArgs) -> i32 {
     let table_iters = if full { 50_000 } else { 500 };
     let headers = ["Crate", "p50", "p99", "Throughput"];
     let r0 = ["\x1b[32mcarbyne-math\x1b[0m", "8ns", "14ns", "125 M/s"];
+
     let r1 = [
         "\x1b[36mcarbyne-compress\x1b[0m",
         "1.2us",
         "2.1us",
         "3.2 GB/s",
     ];
+
     let r2 = ["\x1b[33mcarbyne-ops\x1b[0m", "5ns", "9ns", "200 M/s"];
     let rows: [&[&str]; 3] = [&r0, &r1, &r2];
     let aligns = [Align::Left, Align::Right, Align::Right, Align::Right];
     let t2 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..table_iters {
         out.clear();
         let n = render_table(&headers, &rows, &aligns, BorderStyle::UnicodeBox, &mut out).unwrap();
         let _ = black_box(n);
     }
+
     report(
         b"render_table_3x4",
         monotonic_nanos().unwrap_or(0).saturating_sub(t2),

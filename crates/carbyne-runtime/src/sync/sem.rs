@@ -166,6 +166,7 @@ impl<'a> Semaphore<'a> {
         if b.closed || b.head.is_some() || b.available < count {
             return None;
         }
+
         b.available = b.available.wrapping_sub(count);
         b.active_permits = b.active_permits.wrapping_add(count);
         Some(SemaphorePermit {
@@ -204,12 +205,14 @@ impl<'a> Semaphore<'a> {
                 let Some(hk) = b.head else {
                     break;
                 };
+
                 let _ = Self::unlink_waiter_locked(&mut b, hk);
                 b.waiters.get_mut(hk).map(|w| {
                     w.state = WaiterState::Closed;
                     (w.ctx, w.waiter_task.take(), w.ext_waker.take())
                 })
             };
+
             if let Some((w_ctx, tk_opt, ext_opt)) = woken {
                 if let Some(tk) = tk_opt {
                     let _ = w_ctx.wake_task_key(tk);
@@ -224,10 +227,12 @@ impl<'a> Semaphore<'a> {
         if count == 0 {
             return;
         }
+
         {
             let mut b = self.inner.borrow_mut();
             b.available = b.available.wrapping_add(count);
         }
+
         self.drain_satisfiable_head();
     }
 
@@ -238,6 +243,7 @@ impl<'a> Semaphore<'a> {
                 let Some(hk) = b.head else {
                     break;
                 };
+
                 let Some(needed) = b.waiters.get(hk).and_then(|w| match w.state {
                     WaiterState::Waiting { needed } => Some(needed),
                     _ => None,
@@ -245,6 +251,7 @@ impl<'a> Semaphore<'a> {
                     let _ = Self::unlink_waiter_locked(&mut b, hk);
                     continue;
                 };
+
                 if needed > b.total_permits {
                     let _ = Self::unlink_waiter_locked(&mut b, hk);
                     b.waiters.get_mut(hk).map(|w| {
@@ -257,12 +264,14 @@ impl<'a> Semaphore<'a> {
                     b.available = b.available.wrapping_sub(needed);
                     b.granted_pending = b.granted_pending.wrapping_add(needed);
                     let _ = Self::unlink_waiter_locked(&mut b, hk);
+
                     b.waiters.get_mut(hk).map(|w| {
                         w.state = WaiterState::Granted { permits: needed };
                         (w.ctx, w.waiter_task.take(), w.ext_waker.take())
                     })
                 }
             };
+
             if let Some((w_ctx, tk_opt, ext_opt)) = next_wake {
                 if let Some(tk) = tk_opt {
                     let _ = w_ctx.wake_task_key(tk);
@@ -278,11 +287,13 @@ impl<'a> Semaphore<'a> {
         if let Some(ks) = b.keys_by_slot.get_mut(slot_idx as usize) {
             *ks = Some(key);
         }
+
         let old_tail = b.tail;
         if let Some(tk) = old_tail {
             if let Some(t_node) = b.waiters.get_mut(tk) {
                 t_node.next_slot = slot_idx;
             }
+
             if let Some(cur_node) = b.waiters.get_mut(key) {
                 cur_node.prev_slot = tk.index();
                 cur_node.next_slot = NONE_U32;
@@ -292,8 +303,10 @@ impl<'a> Semaphore<'a> {
                 cur_node.prev_slot = NONE_U32;
                 cur_node.next_slot = NONE_U32;
             }
+
             b.head = Some(key);
         }
+
         b.tail = Some(key);
     }
 
@@ -301,6 +314,7 @@ impl<'a> Semaphore<'a> {
         let Some(node) = b.waiters.get_mut(key) else {
             return false;
         };
+
         let was_head = b.head == Some(key);
         let was_tail = b.tail == Some(key);
         let prev_idx = node.prev_slot;
@@ -318,6 +332,7 @@ impl<'a> Semaphore<'a> {
         } else {
             b.keys_by_slot.get(prev_idx as usize).copied().flatten()
         };
+
         let next_key = if next_idx == NONE_U32 {
             None
         } else {
@@ -329,17 +344,21 @@ impl<'a> Semaphore<'a> {
         {
             p_node.next_slot = next_idx;
         }
+
         if let Some(nk) = next_key
             && let Some(n_node) = b.waiters.get_mut(nk)
         {
             n_node.prev_slot = prev_idx;
         }
+
         if was_head {
             b.head = next_key;
         }
+
         if was_tail {
             b.tail = prev_key;
         }
+
         was_head
     }
 }
@@ -367,18 +386,21 @@ impl SemaphorePermit<'_> {
         let c = self.count;
         self.count = 0;
         let _ = self.ctx_opt;
+
         let new_total = {
             let mut b = self.sem.inner.borrow_mut();
             b.active_permits = b.active_permits.wrapping_sub(c);
             b.total_permits = b.total_permits.wrapping_sub(c);
             b.total_permits
         };
+
         // Fail any queued waiter whose `needed > new_total` so it cannot block the queue forever!
         loop {
             let invalid_wake = {
                 let mut b = self.sem.inner.borrow_mut();
                 let mut cur = b.head;
                 let mut found = None;
+
                 while let Some(k) = cur {
                     let next_idx = b.waiters.get(k).map_or(NONE_U32, |w| w.next_slot);
                     if b.waiters.get(k).is_some_and(|w| {
@@ -387,21 +409,25 @@ impl SemaphorePermit<'_> {
                         found = Some(k);
                         break;
                     }
+
                     cur = if next_idx == NONE_U32 {
                         None
                     } else {
                         b.keys_by_slot.get(next_idx as usize).copied().flatten()
                     };
                 }
+
                 let Some(bad_k) = found else {
                     break;
                 };
+
                 let _ = Semaphore::unlink_waiter_locked(&mut b, bad_k);
                 b.waiters.get_mut(bad_k).map(|w| {
                     w.state = WaiterState::Invalid;
                     (w.ctx, w.waiter_task.take(), w.ext_waker.take())
                 })
             };
+
             if let Some((w_ctx, tk_opt, ext_opt)) = invalid_wake {
                 if let Some(tk) = tk_opt {
                     let _ = w_ctx.wake_task_key(tk);
@@ -410,6 +436,7 @@ impl SemaphorePermit<'_> {
                 }
             }
         }
+
         self.sem.drain_satisfiable_head();
     }
 }
@@ -422,6 +449,7 @@ impl Drop for SemaphorePermit<'_> {
                 let mut b = self.sem.inner.borrow_mut();
                 b.active_permits = b.active_permits.wrapping_sub(self.count);
             }
+
             self.sem.release_permits(self.count);
         }
     }
@@ -447,11 +475,13 @@ impl<'a> Future for SemaphoreAcquire<'a> {
         if self.done {
             return Poll::Ready(Err(Errno::EINVAL));
         }
+
         if let Some(wk) = self.waiter_key
             && let Some(res) = self.poll_queued(wk, cx)
         {
             return res;
         }
+
         self.poll_initial(cx)
     }
 }
@@ -471,14 +501,17 @@ impl<'a> SemaphoreAcquire<'a> {
                     if let Some(ks) = b.keys_by_slot.get_mut(wk.index() as usize) {
                         *ks = None;
                     }
+
                     b.granted_pending = b.granted_pending.wrapping_sub(permits);
                     b.active_permits = b.active_permits.wrapping_add(permits);
                 }
+
                 self.waiter_key = None;
                 self.done = true;
                 if let Some(tok) = self.timer_token.take() {
                     self.ctx.cancel_timer(tok);
                 }
+
                 let _ = self.ctx.consume_coop_budget();
                 Some(Poll::Ready(Ok(SemaphorePermit {
                     sem: self.sem,
@@ -495,11 +528,13 @@ impl<'a> SemaphoreAcquire<'a> {
                         *ks = None;
                     }
                 }
+
                 self.waiter_key = None;
                 self.done = true;
                 if let Some(tok) = self.timer_token.take() {
                     self.ctx.cancel_timer(tok);
                 }
+
                 Some(Poll::Ready(Err(Errno::ECANCELED)))
             }
             Some(WaiterState::Invalid) => {
@@ -510,11 +545,13 @@ impl<'a> SemaphoreAcquire<'a> {
                         *ks = None;
                     }
                 }
+
                 self.waiter_key = None;
                 self.done = true;
                 if let Some(tok) = self.timer_token.take() {
                     self.ctx.cancel_timer(tok);
                 }
+
                 Some(Poll::Ready(Err(Errno::EINVAL)))
             }
             Some(WaiterState::Waiting { .. }) => {
@@ -524,16 +561,19 @@ impl<'a> SemaphoreAcquire<'a> {
                         self.done = true;
                         return Some(Poll::Ready(Err(Errno::ETIMEDOUT)));
                     }
+
                     if let Some(tok) = self.timer_token {
                         self.ctx
                             .update_timer_waiter(tok, self.ctx.current_task_key(), cx.waker());
                     }
                 }
+
                 let cur_tk = self.ctx.current_task_key();
                 if let Some(w) = self.sem.inner.borrow_mut().waiters.get_mut(wk) {
                     w.waiter_task = cur_tk;
                     w.ext_waker = Some(cx.waker().clone());
                 }
+
                 self.ctx
                     .set_current_wait_reason(WaitReason::semaphore(self.sem.id, self.count));
                 Some(Poll::Pending)
@@ -552,10 +592,12 @@ impl<'a> SemaphoreAcquire<'a> {
                 self.done = true;
                 return Poll::Ready(Err(Errno::ECANCELED));
             }
+
             if self.count > b.total_permits {
                 self.done = true;
                 return Poll::Ready(Err(Errno::EINVAL));
             }
+
             if let Some(dl) = self.deadline
                 && dl.is_expired(self.ctx.now())
             {
@@ -568,11 +610,14 @@ impl<'a> SemaphoreAcquire<'a> {
                     if !self.ctx.schedule_current_task_yield() {
                         cx.waker().wake_by_ref();
                     }
+
                     return Poll::Pending;
                 }
+
                 b.available = b.available.wrapping_sub(self.count);
                 b.active_permits = b.active_permits.wrapping_add(self.count);
                 self.done = true;
+
                 return Poll::Ready(Ok(SemaphorePermit {
                     sem: self.sem,
                     ctx_opt: Some(self.ctx),
@@ -593,6 +638,7 @@ impl<'a> SemaphoreAcquire<'a> {
                 self.done = true;
                 return Poll::Ready(Err(Errno::ENOMEM));
             };
+
             Semaphore::push_waiter_locked(&mut b, wk);
             drop(b);
             self.waiter_key = Some(wk);
@@ -605,6 +651,7 @@ impl<'a> SemaphoreAcquire<'a> {
                 Some(cx.waker()),
             );
         }
+
         self.ctx
             .set_current_wait_reason(WaitReason::semaphore(self.sem.id, self.count));
         Poll::Pending
@@ -617,6 +664,7 @@ impl<'a> SemaphoreAcquire<'a> {
             self.timer_token = None;
             return true;
         }
+
         dl.is_expired(self.ctx.now())
     }
 
@@ -624,9 +672,11 @@ impl<'a> SemaphoreAcquire<'a> {
         if let Some(tok) = self.timer_token.take() {
             self.ctx.cancel_timer(tok);
         }
+
         let Some(wk) = self.waiter_key.take() else {
             return;
         };
+
         let mut refund = 0u32;
         let unlinked_head = {
             let mut b = self.sem.inner.borrow_mut();
@@ -637,11 +687,14 @@ impl<'a> SemaphoreAcquire<'a> {
                 b.granted_pending = b.granted_pending.wrapping_sub(permits);
                 refund = permits;
             }
+
             if let Some(ks) = b.keys_by_slot.get_mut(wk.index() as usize) {
                 *ks = None;
             }
+
             was_head
         };
+
         if refund > 0 {
             self.sem.release_permits(refund);
         } else if unlinked_head {

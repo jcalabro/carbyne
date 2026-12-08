@@ -101,16 +101,19 @@ impl<'a> WaiterQueue<'a> {
         if let Some(ks) = self.keys_by_slot.get_mut(slot_idx as usize) {
             *ks = Some(key);
         }
+
         if let Some(tk) = self.tail {
             if let Some(tn) = self.nodes.get_mut(tk) {
                 tn.next_slot = slot_idx;
             }
+
             if let Some(cn) = self.nodes.get_mut(key) {
                 cn.prev_slot = tk.index();
             }
         } else {
             self.head = Some(key);
         }
+
         self.tail = Some(key);
         Some(key)
     }
@@ -119,6 +122,7 @@ impl<'a> WaiterQueue<'a> {
         let Some(node) = self.nodes.get_mut(key) else {
             return;
         };
+
         let was_head = self.head == Some(key);
         let was_tail = self.tail == Some(key);
         let prev_idx = node.prev_slot;
@@ -128,29 +132,35 @@ impl<'a> WaiterQueue<'a> {
         if !was_head && prev_idx == NONE_U32 {
             return;
         }
+
         let prev_key = if prev_idx == NONE_U32 {
             None
         } else {
             self.keys_by_slot.get(prev_idx as usize).copied().flatten()
         };
+
         let next_key = if next_idx == NONE_U32 {
             None
         } else {
             self.keys_by_slot.get(next_idx as usize).copied().flatten()
         };
+
         if let Some(pk) = prev_key
             && let Some(pn) = self.nodes.get_mut(pk)
         {
             pn.next_slot = next_idx;
         }
+
         if let Some(nk) = next_key
             && let Some(nn) = self.nodes.get_mut(nk)
         {
             nn.prev_slot = prev_idx;
         }
+
         if was_head {
             self.head = next_key;
         }
+
         if was_tail {
             self.tail = prev_key;
         }
@@ -240,6 +250,7 @@ impl<'a, T: 'a> LocalChannel<'a, T> {
         let ring = RingBuf::new_in(arena, ring_cap)?;
         let send_waiters = WaiterQueue::new_in(arena, w_cap)?;
         let recv_waiters = WaiterQueue::new_in(arena, w_cap)?;
+
         let inner = arena.alloc_val(RefCell::new(ChanInner {
             ring,
             closed: false,
@@ -291,9 +302,11 @@ impl<'a, T: 'a> LocalChannel<'a, T> {
             if b.closed {
                 return Err(FullError(item));
             }
+
             b.ring.try_push(item)?;
             b.recv_waiters.pop_notify_one()
         };
+
         Self::fire_wake(wake_rx);
         Ok(())
     }
@@ -306,28 +319,35 @@ impl<'a, T: 'a> LocalChannel<'a, T> {
             if b.closed {
                 return 0;
             }
+
             let mut count = 0usize;
             for slot in items.iter_mut() {
                 if b.ring.is_full() {
                     break;
                 }
+
                 if let Some(val) = slot.take() {
                     if let Err(FullError(unpushed)) = b.ring.try_push(val) {
                         *slot = Some(unpushed);
                         break;
                     }
+
                     count = count.wrapping_add(1);
                 }
             }
+
             count
         };
+
         for _ in 0..pushed {
             let wake_rx = self.inner.borrow_mut().recv_waiters.pop_notify_one();
             if wake_rx.is_none() {
                 break;
             }
+
             Self::fire_wake(wake_rx);
         }
+
         pushed
     }
 
@@ -342,8 +362,10 @@ impl<'a, T: 'a> LocalChannel<'a, T> {
             } else {
                 None
             };
+
             (v, w)
         };
+
         Self::fire_wake(wake_tx);
         val_opt
     }
@@ -354,14 +376,17 @@ impl<'a, T: 'a> LocalChannel<'a, T> {
             let mut b = self.inner.borrow_mut();
             b.ring.dequeue_uninit(dst)
         };
+
         let n = out.len();
         for _ in 0..n {
             let wake_tx = self.inner.borrow_mut().send_waiters.pop_notify_one();
             if wake_tx.is_none() {
                 break;
             }
+
             Self::fire_wake(wake_tx);
         }
+
         out
     }
 
@@ -373,13 +398,16 @@ impl<'a, T: 'a> LocalChannel<'a, T> {
             if w.is_none() {
                 break;
             }
+
             Self::fire_wake(w);
         }
+
         loop {
             let w = self.inner.borrow_mut().recv_waiters.pop_notify_one();
             if w.is_none() {
                 break;
             }
+
             Self::fire_wake(w);
         }
     }
@@ -458,6 +486,7 @@ impl<'a, T: 'a> Future for ChannelSendFuture<'a, T> {
             let Some(val) = this.item.take() else {
                 carbyne_sys::exit(134);
             };
+
             return Poll::Ready(Err(ChannelSendError::Closed(val)));
         }
 
@@ -475,17 +504,21 @@ impl<'a, T: 'a> Future for ChannelSendFuture<'a, T> {
                 if !this.ctx.schedule_current_task_yield() {
                     cx.waker().wake_by_ref();
                 }
+
                 return Poll::Pending;
             }
+
             this.cleanup_waiter(false);
             let Some(val) = this.item.take() else {
                 carbyne_sys::exit(134);
             };
+
             let wake_rx = {
                 let mut b = this.chan.inner.borrow_mut();
                 let _ = b.ring.try_push(val);
                 b.recv_waiters.pop_notify_one()
             };
+
             LocalChannel::<T>::fire_wake(wake_rx);
             return Poll::Ready(Ok(()));
         }
@@ -498,6 +531,7 @@ impl<'a, T: 'a> Future for ChannelSendFuture<'a, T> {
             let Some(val) = this.item.take() else {
                 carbyne_sys::exit(134);
             };
+
             return Poll::Ready(Err(ChannelSendError::TimedOut(val)));
         }
 
@@ -505,9 +539,11 @@ impl<'a, T: 'a> Future for ChannelSendFuture<'a, T> {
             if let Some(tok) = this.timer_token.take() {
                 this.ctx.cancel_timer(tok);
             }
+
             let Some(val) = this.item.take() else {
                 carbyne_sys::exit(134);
             };
+
             return Poll::Ready(Err(ChannelSendError::WaiterCapExceeded(val)));
         }
 
@@ -528,6 +564,7 @@ impl<T> ChannelSendFuture<'_, T> {
                     if let Some(ks) = b.send_waiters.keys_by_slot.get_mut(wk.index() as usize) {
                         *ks = None;
                     }
+
                     self.waiter_key = None;
                     true
                 } else {
@@ -547,8 +584,10 @@ impl<T> ChannelSendFuture<'_, T> {
             let Some(wk) = b.send_waiters.push(self.ctx, cur_tk, cx.waker().clone()) else {
                 return false;
             };
+
             self.waiter_key = Some(wk);
         }
+
         true
     }
 
@@ -556,9 +595,11 @@ impl<T> ChannelSendFuture<'_, T> {
         if let Some(tok) = self.timer_token.take() {
             self.ctx.cancel_timer(tok);
         }
+
         let Some(wk) = self.waiter_key.take() else {
             return;
         };
+
         let next_w = {
             let mut b = self.chan.inner.borrow_mut();
             b.send_waiters.unlink(wk);
@@ -566,12 +607,14 @@ impl<T> ChannelSendFuture<'_, T> {
             if let Some(ks) = b.send_waiters.keys_by_slot.get_mut(wk.index() as usize) {
                 *ks = None;
             }
+
             if forward_notify && was_notified && !b.ring.is_full() {
                 b.send_waiters.pop_notify_one()
             } else {
                 None
             }
         };
+
         if let Some((ctx, tk_opt, ext_opt)) = next_w {
             if let Some(tk) = tk_opt {
                 let _ = ctx.wake_task_key(tk);
@@ -626,8 +669,10 @@ impl<'a, T: 'a> Future for ChannelRecvFuture<'a, T> {
                 if !self.ctx.schedule_current_task_yield() {
                     cx.waker().wake_by_ref();
                 }
+
                 return Poll::Pending;
             }
+
             self.cleanup_waiter(false);
             let (val_opt, wake_tx) = {
                 let mut b = self.chan.inner.borrow_mut();
@@ -637,8 +682,10 @@ impl<'a, T: 'a> Future for ChannelRecvFuture<'a, T> {
                 } else {
                     None
                 };
+
                 (v, w)
             };
+
             LocalChannel::<T>::fire_wake(wake_tx);
             if let Some(v) = val_opt {
                 self.done = true;
@@ -685,6 +732,7 @@ fn check_timer_or_deadline(
         *timer_token = None;
         return true;
     }
+
     dl.is_expired(ctx.now())
 }
 
@@ -714,6 +762,7 @@ impl<T> ChannelRecvFuture<'_, T> {
                     if let Some(ks) = b.recv_waiters.keys_by_slot.get_mut(wk.index() as usize) {
                         *ks = None;
                     }
+
                     this_clear_key(&mut self.waiter_key);
                     true
                 } else {
@@ -733,8 +782,10 @@ impl<T> ChannelRecvFuture<'_, T> {
             let Some(wk) = b.recv_waiters.push(self.ctx, cur_tk, cx.waker().clone()) else {
                 return false;
             };
+
             self.waiter_key = Some(wk);
         }
+
         true
     }
 }
@@ -748,9 +799,11 @@ impl<T> ChannelRecvFuture<'_, T> {
         if let Some(tok) = self.timer_token.take() {
             self.ctx.cancel_timer(tok);
         }
+
         let Some(wk) = self.waiter_key.take() else {
             return;
         };
+
         let next_w = {
             let mut b = self.chan.inner.borrow_mut();
             b.recv_waiters.unlink(wk);
@@ -758,12 +811,14 @@ impl<T> ChannelRecvFuture<'_, T> {
             if let Some(ks) = b.recv_waiters.keys_by_slot.get_mut(wk.index() as usize) {
                 *ks = None;
             }
+
             if forward_notify && was_notified && !b.ring.is_empty() {
                 b.recv_waiters.pop_notify_one()
             } else {
                 None
             }
         };
+
         if let Some((ctx, tk_opt, ext_opt)) = next_w {
             if let Some(tk) = tk_opt {
                 let _ = ctx.wake_task_key(tk);

@@ -110,67 +110,82 @@ pub trait ArenaCollectionsExt<'a> {
         &mut self,
         capacity: usize,
     ) -> Result<FixedVec<'a, T>, carbyne_alloc::AllocError>;
+
     fn carve_ring<T>(
         &mut self,
         min_capacity: usize,
     ) -> Result<RingBuf<'a, T>, carbyne_alloc::AllocError>;
+
     fn carve_bitset(&mut self, bit_len: usize) -> Result<BitSet<'a>, carbyne_alloc::AllocError>;
+
     fn carve_slot_map<V>(
         &mut self,
         capacity: u32,
     ) -> Result<SlotMap<'a, V>, carbyne_alloc::AllocError>;
+
     fn carve_table<K, V>(
         &mut self,
         capacity: usize,
         seed: u64,
     ) -> Result<FixedTable<'a, K, V>, carbyne_alloc::AllocError>;
+
     fn carve_table_with_hasher<K, V, S>(
         &mut self,
         capacity: usize,
         hasher: S,
     ) -> Result<FixedTable<'a, K, V, S>, carbyne_alloc::AllocError>;
+
     fn carve_set<T>(
         &mut self,
         capacity: usize,
         seed: u64,
     ) -> Result<FixedSet<'a, T>, carbyne_alloc::AllocError>;
+
     fn carve_ordered_table<K, V>(
         &mut self,
         capacity: usize,
         seed: u64,
     ) -> Result<OrderedTable<'a, K, V>, carbyne_alloc::AllocError>;
+
     fn carve_heap<T>(
         &mut self,
         capacity: usize,
     ) -> Result<DaryHeap<'a, T>, carbyne_alloc::AllocError>;
+
     fn carve_btree_map<K, V>(
         &mut self,
         capacity: usize,
     ) -> Result<BTreeMap<'a, K, V>, carbyne_alloc::AllocError>;
+
     fn carve_btree_set<K>(
         &mut self,
         capacity: usize,
     ) -> Result<BTreeSet<'a, K>, carbyne_alloc::AllocError>;
+
     fn carve_lru<K, V>(
         &mut self,
         capacity: usize,
         seed: u64,
     ) -> Result<LruCache<'a, K, V>, carbyne_alloc::AllocError>;
+
     fn carve_s3fifo<K, V>(
         &mut self,
         capacity: usize,
         seed: u64,
     ) -> Result<S3FifoCache<'a, K, V>, carbyne_alloc::AllocError>;
+
     fn carve_interner(
         &mut self,
         max_strings: usize,
         max_bytes: usize,
         seed: u64,
     ) -> Result<StringInterner<'a>, carbyne_alloc::AllocError>;
+
     fn carve_intrusive_list<T>(
         &mut self,
         capacity: usize,
     ) -> Result<IntrusiveList<'a, T>, carbyne_alloc::AllocError>;
+
     fn carve_radix_tree<V>(
         &mut self,
         max_nodes: usize,

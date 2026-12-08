@@ -69,6 +69,7 @@ ARM64_USER_CPUS: Final[tuple[str, ...]] = (
 X86_KERNEL_FAULT_RE: Final[re.Pattern[str]] = re.compile(
     r"Kernel panic|Oops:|general protection fault|invalid opcode|segfault at"
 )
+
 ARM64_KERNEL_FAULT_RE: Final[re.Pattern[str]] = re.compile(
     r"Kernel panic|Unable to handle kernel|Unhandled fault"
 )
@@ -573,18 +574,22 @@ def _write_executable_script(dst: Path, content: str) -> None:
 def _force_rmtree(root: Path) -> None:
     if not root.exists():
         return
+
     for dirpath_str, dirnames, filenames in os.walk(root, followlinks=False):
         dirpath = Path(dirpath_str)
         if not dirpath.is_symlink():
             dirpath.chmod(0o700)
+
         for dname in dirnames:
             sub = dirpath / dname
             if not sub.is_symlink():
                 sub.chmod(0o700)
+
         for fname in filenames:
             fpath = dirpath / fname
             if not fpath.is_symlink():
                 fpath.chmod(0o600)
+
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -619,10 +624,12 @@ def _build_single_isa_binary(cargo: str, spec: IsaBuildSpec) -> Path:
             "RUSTFLAGS": spec.rustflags,
         },
     ).stdout
+
     bins = parse_cargo_binaries(out, target_triple=spec.target_triple)
     built = require_binary(
         bins, spec.test_name, context=f"{spec.target_triple} ({spec.target_dir.name})"
     )
+
     _copy_executable(built, spec.dest_path)
     return spec.dest_path
 
@@ -631,6 +638,7 @@ def _describe_build_targets(spec: GroupSpec) -> str:
     parts: list[str] = []
     if spec.need_x86_release:
         parts.append("x86_64 (debug + release)" if spec.need_x86_debug_all else "x86_64 (release)")
+
     if spec.need_arm64_release:
         if spec.need_arm64_debug_all:
             parts.append("aarch64 (debug + release + SVE)")
@@ -638,8 +646,10 @@ def _describe_build_targets(spec: GroupSpec) -> str:
             parts.append("aarch64 (release + SVE)")
         else:
             parts.append("aarch64 (release)")
+
     if spec.need_x86_isa_probes:
         parts.append("ISA-level probes")
+
     return ", ".join(parts)
 
 
@@ -647,12 +657,14 @@ def _build_baseline_targets(qenv: QemuEnv, spec: GroupSpec) -> tuple[str, str]:
     dbg_targets: list[str] = []
     if spec.need_x86_debug_all:
         dbg_targets.extend(("--target", X86_TARGET))
+
     if spec.need_arm64_debug_all:
         dbg_targets.extend(("--target", ARM64_TARGET))
 
     rel_targets: list[str] = []
     if spec.need_x86_release:
         rel_targets.extend(("--target", X86_TARGET))
+
     if spec.need_arm64_release:
         rel_targets.extend(("--target", ARM64_TARGET))
 
@@ -702,6 +714,7 @@ def _build_baseline_targets(qenv: QemuEnv, spec: GroupSpec) -> tuple[str, str]:
                 "--message-format=json",
             ]
         ).stdout
+
     return dbg_out, rel_out
 
 
@@ -723,6 +736,7 @@ def _build_all_binaries(qenv: QemuEnv, work_dir: Path, spec: GroupSpec) -> Built
         if spec.need_x86_isa_probes
         else {}
     )
+
     arm_sve_spec = (
         IsaBuildSpec(
             target_dir=REPO_ROOT / "target" / "isa-arm-sve",
@@ -739,6 +753,7 @@ def _build_all_binaries(qenv: QemuEnv, work_dir: Path, spec: GroupSpec) -> Built
     warm_isa_cache = (arm_sve_spec is not None and arm_sve_spec.target_dir.is_dir()) or any(
         s.target_dir.is_dir() for s in x86_specs.values()
     )
+
     if warm_isa_cache:
         dbg_out, rel_out = _build_baseline_targets(qenv, spec)
         isa_probes = {lvl: _build_single_isa_binary(qenv.cargo, s) for lvl, s in x86_specs.items()}
@@ -752,11 +767,13 @@ def _build_all_binaries(qenv: QemuEnv, work_dir: Path, spec: GroupSpec) -> Built
                 lvl: pool.submit(_build_single_isa_binary, qenv.cargo, s)
                 for lvl, s in x86_specs.items()
             }
+
             arm_sve_fut: Future[Path] | None = (
                 pool.submit(_build_single_isa_binary, qenv.cargo, arm_sve_spec)
                 if arm_sve_spec is not None
                 else None
             )
+
             dbg_out, rel_out = base_fut.result()
             isa_probes = {lvl: fut.result() for lvl, fut in x86_futs.items()}
             arm_sve = arm_sve_fut.result() if arm_sve_fut is not None else None
@@ -798,6 +815,7 @@ def _pack_cpio_newc(cpio_bin: str, rootfs_dir: Path, output_cpio: Path) -> None:
             stderr=subprocess.PIPE,
             check=False,
         )
+
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ScriptError(f"cpio archive creation failed for {output_cpio}: {err}")
@@ -810,6 +828,7 @@ def _build_pid1_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Pa
         require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release"),
         rootfs / "init",
     )
+
     out_cpio = work_dir / "initrd-pid1.cpio"
     _pack_cpio_newc(qenv.cpio, rootfs, out_cpio)
     return out_cpio
@@ -847,10 +866,12 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         require_binary(bins.dbg_x86, "entrypoint_abi_probe", context="x86_64 debug"),
         carbyne_dir / "probe_debug",
     )
+
     _copy_executable(
         require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release"),
         carbyne_dir / "probe_release",
     )
+
     for suite in (
         "kernel_edge_runner",
         "minimal_entry",
@@ -890,6 +911,7 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
             carbyne_dir / suite,
         )
+
     for lvl in X86_ISA_LEVELS:
         _copy_executable(bins.x86_isa_probes[lvl], carbyne_dir / f"probe_{lvl}")
 
@@ -905,9 +927,11 @@ def _copy_nix_closure(closure_info: Path, rootfs: Path) -> None:
         store_str = line.strip()
         if not store_str:
             continue
+
         src_pkg = Path(store_str)
         dst_pkg = rootfs / "nix" / "store" / src_pkg.name
         dst_pkg.mkdir(parents=True, exist_ok=True)
+
         for sub_name in ("bin", "sbin", "lib", "lib64", "libexec", "etc"):
             src_sub = src_pkg / sub_name
             dst_sub = dst_pkg / sub_name
@@ -951,6 +975,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release"),
         carbyne_dir / "probe_release",
     )
+
     for suite in (
         "kernel_edge_runner",
         "startup_and_mem",
@@ -1013,8 +1038,10 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release"),
         carbyne_dir / "probe_release",
     )
+
     if bins.arm_edge_sve is None:
         raise ScriptError("missing aarch64 SVE binary for musl_arm64 initrd")
+
     _copy_executable(bins.arm_edge_sve, carbyne_dir / "kernel_edge_runner_sve")
     for suite in (
         "kernel_edge_runner",
@@ -1072,21 +1099,25 @@ def _build_all_initrds(
         pid1_fut: Future[Path] | None = (
             pool.submit(_build_pid1_initrd, qenv, bins, work_dir) if spec.need_pid1_initrd else None
         )
+
         musl_x86_fut: Future[Path] | None = (
             pool.submit(_build_musl_x86_initrd, qenv, bins, work_dir)
             if spec.need_musl_x86_initrd
             else None
         )
+
         gnu_x86_fut: Future[Path] | None = (
             pool.submit(_build_gnu_x86_initrd, qenv, bins, work_dir)
             if spec.need_gnu_x86_initrd
             else None
         )
+
         musl_arm64_fut: Future[Path] | None = (
             pool.submit(_build_musl_arm64_initrd, qenv, bins, work_dir)
             if spec.need_musl_arm64_initrd
             else None
         )
+
         return InitrdSet(
             pid1=pid1_fut.result() if pid1_fut is not None else None,
             musl_x86=musl_x86_fut.result() if musl_x86_fut is not None else None,
@@ -1100,8 +1131,10 @@ def _format_vm_failure(label: str, qemu_stderr: str, serial_log: str) -> str:
     parts = [f"FAILED VM [{label}]"]
     if qemu_stderr.strip():
         parts.append(f"--- qemu stderr ---\n{qemu_stderr.strip()}")
+
     if tail.strip():
         parts.append(f"--- serial log tail ---\n{tail.strip()}")
+
     return "\n".join(parts)
 
 
@@ -1123,6 +1156,7 @@ def _invoke_qemu_vm(
             timeout=timeout_sec,
             check=False,
         )
+
         qemu_err = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p)
     except subprocess.TimeoutExpired as exc:
         timed_out = True
@@ -1131,6 +1165,7 @@ def _invoke_qemu_vm(
             if isinstance(exc.stderr, bytes)
             else (exc.stderr or "")
         )
+
         qemu_err = f"QEMU timed out after {timeout_sec}s\n{raw_err}".strip()
 
     serial_text = (
@@ -1138,6 +1173,7 @@ def _invoke_qemu_vm(
         if serial_log_path.is_file()
         else ""
     )
+
     return timed_out, qemu_err, serial_text
 
 
@@ -1149,6 +1185,7 @@ def _run_user_x86_check(
     probe = require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release")
     cpu_suite = require_binary(bins.rel_x86, "cpu_and_invariant_suite", context="x86_64 release")
     crypto_suite = require_binary(bins.rel_x86, "crypto_suite", context="x86_64 release")
+
     env = {
         "CARBYNE_EXPECT_ENV": "u_ok",
         "CARBYNE_PROBE_VAR": "u_ok",
@@ -1169,16 +1206,21 @@ def _run_user_x86_check(
             ],
             env=env,
         ).stdout.strip()
+
         if out != "entrypoint_abi_probe ok":
             raise ScriptError(f"qemu-x86_64 ({cpu}) unexpected output: {out!r}")
+
         cpu_out = run_cmd(
             [qenv.qemu_user_x86, "-cpu", cpu, "-B", "0x10000000", str(cpu_suite)],
         ).stdout.strip()
+
         if cpu_out != "cpu_and_invariant_suite ok":
             raise ScriptError(f"qemu-x86_64 ({cpu}) cpu_and_invariant_suite failed: {cpu_out!r}")
+
         crypto_out = run_cmd(
             [qenv.qemu_user_x86, "-cpu", cpu, "-B", "0x10000000", str(crypto_suite)],
         ).stdout.strip()
+
         if crypto_out != "crypto_suite ok":
             raise ScriptError(f"qemu-x86_64 ({cpu}) crypto_suite failed: {crypto_out!r}")
 
@@ -1188,6 +1230,7 @@ def _run_user_x86_check(
                 fut.result()
     except ScriptError as err:
         return CheckOutcome(check_id=check.check_id, label=check.label, ok=False, details=str(err))
+
     return CheckOutcome(check_id=check.check_id, label=check.label, ok=True)
 
 
@@ -1244,6 +1287,7 @@ def _run_user_arm64_check(
             "storage_dst_suite ok",
         ),
     )
+
     expected_suites = (
         *(
             (
@@ -1277,6 +1321,7 @@ def _run_user_arm64_check(
             "sim_nemesis_gauntlet ok (8/8 mutants killed)",
         ),
     )
+
     probe_env = {
         "CARBYNE_EXPECT_ENV": "arm_ok",
         "CARBYNE_PROBE_VAR": "arm_ok",
@@ -1288,18 +1333,23 @@ def _run_user_arm64_check(
             [qenv.qemu_user_arm64, "-cpu", cpu, str(probe), "--expect-arg", "arm_arg"],
             env=probe_env,
         ).stdout.strip()
+
         if probe_out != "entrypoint_abi_probe ok":
             raise ScriptError(f"qemu-aarch64 ({cpu}) probe output mismatch: {probe_out!r}")
+
         for suite_bin, expected in expected_suites:
             out = run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(suite_bin)]).stdout.strip()
             if out != expected:
                 raise ScriptError(f"qemu-aarch64 ({cpu}) {suite_bin.name} mismatch: {out!r}")
+
         for suite_bin, expected in enosys_suites:
             out = run_cmd(
                 [qenv.qemu_user_arm64, "-cpu", cpu, str(suite_bin), "--allow-enosys"]
             ).stdout.strip()
+
             if out != expected:
                 raise ScriptError(f"qemu-aarch64 ({cpu}) {suite_bin.name} mismatch: {out!r}")
+
         run_cmd([qenv.qemu_user_arm64, "-cpu", cpu, str(minimal)])
 
     try:
@@ -1308,6 +1358,7 @@ def _run_user_arm64_check(
                 fut.result()
     except ScriptError as err:
         return CheckOutcome(check_id=check.check_id, label=check.label, ok=False, details=str(err))
+
     return CheckOutcome(check_id=check.check_id, label=check.label, ok=True)
 
 
@@ -1341,12 +1392,14 @@ def _run_pid1_vm_check(
         "-append",
         "console=ttyS0 quiet panic=-1 rdinit=/init",
     ]
+
     timed_out, qemu_err, serial_text = _invoke_qemu_vm(cmd, serial_log, PID1_TIMEOUT_SEC)
     ok = (
         not timed_out
         and "entrypoint_abi_probe ok" in serial_text
         and "exitcode=0x00000000" in serial_text
     )
+
     details = "" if ok else _format_vm_failure(check.label, qemu_err, serial_text)
     return CheckOutcome(check_id=check.check_id, label=check.label, ok=ok, details=details)
 
@@ -1361,6 +1414,7 @@ def _run_x86_vm_check(
     host_cpus = os.cpu_count() or 2
     smp_cpus = str(max(2, min(8, host_cpus))) if check.accel == "kvm" else "1"
     mem_mb = "768M" if check.accel == "kvm" else "512M"
+
     cmd = [
         qenv.qemu_sys_x86,
         "-accel",
@@ -1387,6 +1441,7 @@ def _run_x86_vm_check(
         "-append",
         f"console=ttyS0 quiet panic=-1 {extra_kargs}{check.cmdline}",
     ]
+
     timed_out, qemu_err, serial_text = _invoke_qemu_vm(cmd, serial_log, X86_VM_TIMEOUT_SEC)
     ok = (
         not timed_out
@@ -1394,6 +1449,7 @@ def _run_x86_vm_check(
         and (check.extra_marker is None or check.extra_marker in serial_text)
         and X86_KERNEL_FAULT_RE.search(serial_text) is None
     )
+
     details = "" if ok else _format_vm_failure(check.label, qemu_err, serial_text)
     return CheckOutcome(check_id=check.check_id, label=check.label, ok=ok, details=details)
 
@@ -1430,6 +1486,7 @@ def _run_arm64_vm_check(
         "-append",
         "console=ttyAMA0 quiet panic=-1 nokaslr rdinit=/init",
     ]
+
     timed_out, qemu_err, serial_text = _invoke_qemu_vm(cmd, serial_log, ARM64_VM_TIMEOUT_SEC)
     ok = (
         not timed_out
@@ -1437,6 +1494,7 @@ def _run_arm64_vm_check(
         and (check.extra_marker is None or check.extra_marker in serial_text)
         and ARM64_KERNEL_FAULT_RE.search(serial_text) is None
     )
+
     details = "" if ok else _format_vm_failure(check.label, qemu_err, serial_text)
     return CheckOutcome(check_id=check.check_id, label=check.label, ok=ok, details=details)
 
@@ -1464,16 +1522,19 @@ def _host_has_avx512f() -> bool:
     cpuinfo = Path("/proc/cpuinfo")
     if not cpuinfo.is_file():
         return False
+
     for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.startswith("flags"):
             _, _, flags = line.partition(":")
             return "avx512f" in flags.split()
+
     return False
 
 
 def _require_initrd(path: Path | None, name: str) -> Path:
     if path is None:
         raise ScriptError(f"missing {name} initrd")
+
     return path
 
 
@@ -1514,6 +1575,7 @@ def _build_kernels_os_checks(
         (9, "Kernel Linux 7.3 Stable (Musl/BusyBox OS, root + UID 1000)", qenv.kernel_x86_7_3),
         (10, "Kernel Linux 7.3 Zen (Musl/BusyBox OS, root + UID 1000)", qenv.kernel_x86_zen),
     )
+
     for cid, label, kernel in kernel_matrix:
         checks.append(
             X86VmCheck(
@@ -1589,10 +1651,12 @@ def _build_kernels_os_checks(
                 "x86_64 CPU [KVM Hardware]: Host physical CPU "
                 "(-accel kvm -cpu host + AVX-512 x86-64-v4)"
             )
+
             kvm_extra: str | None = "AVX512_EXECUTED=1"
         else:
             kvm_label = "x86_64 CPU [KVM Hardware]: Host physical CPU (-accel kvm -cpu host)"
             kvm_extra = None
+
         checks.append(
             X86VmCheck(
                 check_id=31,
@@ -1755,6 +1819,7 @@ def _build_x86_tcg_checks(
             None,
         ),
     )
+
     if group == "x86-tcg-1":
         selected_tcg = tuple(s for s in tcg_x86_specs if s[0] <= X86_TCG_SHARD1_MAX_ID)
     elif group == "x86-tcg-2":
@@ -1835,10 +1900,13 @@ def _build_check_plan(qenv: QemuEnv, initrds: InitrdSet, group: QemuGroup) -> li
                 fast_cpu=fast_cpu,
             )
         )
+
     if group in ("all", "x86-tcg-1", "x86-tcg-2"):
         checks.extend(_build_x86_tcg_checks(qenv, initrds, group))
+
     if group in ("all", "aarch64"):
         checks.extend(_build_aarch64_checks(qenv, initrds, has_kvm=has_kvm))
+
     return checks
 
 
@@ -1846,12 +1914,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> QemuGroup:
     parser = argparse.ArgumentParser(
         description="Run the Nix-pinned QEMU hardware, kernel, and OS verification matrix."
     )
+
     parser.add_argument(
         "--group",
         choices=("all", "kernels-os", "x86-tcg-1", "x86-tcg-2", "aarch64"),
         default="all",
         help="Subset of the QEMU matrix to build and execute (default: all).",
     )
+
     ns = parser.parse_args(argv)
     match ns.group:
         case "all":
@@ -1873,6 +1943,7 @@ def main() -> int:
     spec = GROUP_SPECS[group]
     qenv = QemuEnv.from_environ()
     work_dir = Path(tempfile.mkdtemp(prefix="carbyne-qemu-matrix."))
+
     try:
         bins = _build_all_binaries(qenv, work_dir, spec)
 
@@ -1880,12 +1951,14 @@ def main() -> int:
             _log_step(
                 "Verifying static ELF headers, Linux ABI notes, W^X segments, and 64 KiB alignment"
             )
+
             elf_count = verify_suite_binaries(
                 debug_x86=bins.dbg_x86,
                 release_x86=bins.rel_x86,
                 debug_arm64=bins.dbg_arm64,
                 release_arm64=bins.rel_arm64,
             )
+
             print(f"verify-elf ok ({elf_count} debug/release x86_64 + aarch64 binaries verified)")
             print(
                 "  [PASS 01] ELF invariants verified on x86_64 and aarch64 "
@@ -1923,10 +1996,12 @@ def main() -> int:
         total = len(outcomes) + (1 if spec.verify_elf else 0)
         banner = "=" * 60
         print(f"\n{banner}")
+
         if group == "all":
             print(f"ALL {total} QEMU HARDWARE, KERNEL, AND OS VERIFICATION CHECKS PASSED!")
         else:
             print(f"ALL {total} QEMU VERIFICATION CHECKS PASSED (group={group})!")
+
         print(banner)
         return 0
     finally:

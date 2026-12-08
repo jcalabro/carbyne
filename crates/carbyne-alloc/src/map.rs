@@ -12,6 +12,7 @@ use super::{Align, Arena, MAX_ALLOC_BYTES, MapError, round_up_pow2};
 pub enum GuardPolicy {
     /// No `PROT_NONE` guard pages.
     None,
+
     /// Places at least `count` base pages of `PROT_NONE` virtual address space before and after
     /// the usable region (`0` physical RAM cost; faults immediately on underflow/overflow).
     Pages(usize),
@@ -22,10 +23,13 @@ pub enum GuardPolicy {
 pub enum HugePagePolicy {
     /// Use normal kernel page-table behavior without `MADV_HUGEPAGE` or `MAP_HUGETLB`.
     None,
+
     /// Aligns mappings `>= 2 MiB` to `2 MiB` and applies best-effort `MADV_HUGEPAGE`.
     Transparent,
+
     /// Requests dedicated `2 MiB` `hugetlbfs` pages (`MAP_HUGETLB | MAP_HUGE_2MB`).
     Explicit2Mb,
+
     /// Requests dedicated `1 GiB` `hugetlbfs` pages (`MAP_HUGETLB | MAP_HUGE_1GB`).
     Explicit1Gb,
 }
@@ -36,6 +40,7 @@ pub enum PrefaultPolicy {
     /// Synchronously faults all writable PTEs/PMDs at startup (`MADV_POPULATE_WRITE` with
     /// automatic volatile page-stride fallback) so runtime hot paths incur zero page faults.
     PopulateWrite,
+
     /// Reserves virtual memory without pre-faulting physical frames at startup.
     Lazy,
 }
@@ -83,8 +88,10 @@ impl MapConfig {
 pub struct MemoryMap {
     #[cfg(not(miri))]
     raw_ptr: NonNull<u8>,
+
     #[cfg(not(miri))]
     raw_len: usize,
+
     usable_ptr: NonNull<u8>,
     usable_len: usize,
     page_size: usize,
@@ -308,6 +315,7 @@ impl MemoryMap {
                 HugePagePolicy::Explicit1Gb => imp::MAP_HUGETLB | imp::MAP_HUGE_1GB,
                 HugePagePolicy::None | HugePagePolicy::Transparent => 0,
             };
+
             let ptr = imp::mmap_anonymous(usable_len, imp::PROT_READ | imp::PROT_WRITE, extra)
                 .map_err(MapError::Sys)?;
             (
@@ -346,6 +354,7 @@ impl MemoryMap {
                 ptr: raw,
                 len: reserve_len,
             };
+
             let raw_addr = raw.as_ptr().addr();
             let aligned_usable = raw_addr
                 .checked_add(guard_bytes)
@@ -430,6 +439,7 @@ impl MemoryMap {
                     let pages = unsafe {
                         slice::from_raw_parts_mut(ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
                     };
+
                     for page in pages.chunks_mut(4096) {
                         if let Some(first) = page.first_mut() {
                             // SAFETY: Volatile zero-byte write faults page writable without changing zero state.
@@ -499,6 +509,7 @@ impl MemoryMap {
                     self.base_align.as_usize(),
                 );
             }
+
             Ok(())
         }
     }

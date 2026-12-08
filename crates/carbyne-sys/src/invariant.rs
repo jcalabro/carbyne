@@ -28,6 +28,7 @@ pub fn invariant_failed(expr: &'static str, file: &'static str, line: u32) -> ! 
     if let Some(msg) = buf.get(..pos) {
         let _ = write_all(Fd::STDERR, msg);
     }
+
     trap()
 }
 
@@ -56,6 +57,7 @@ pub fn invariant_failed_msg(
     if let Some(out) = buf.get(..pos) {
         let _ = write_all(Fd::STDERR, out);
     }
+
     trap()
 }
 
@@ -64,11 +66,13 @@ fn push_bytes(buf: &mut [u8], pos: usize, src: &[u8]) -> usize {
     let Some(rem) = buf.get_mut(pos..) else {
         return pos;
     };
+
     let n = src.len().min(rem.len());
     if let (Some(dst), Some(part)) = (rem.get_mut(..n), src.get(..n)) {
         dst.copy_from_slice(part);
         return pos.saturating_add(n);
     }
+
     pos
 }
 
@@ -84,11 +88,13 @@ fn push_u32(buf: &mut [u8], pos: usize, mut val: u32) -> usize {
                 *slot = b'0' + (val % 10) as u8;
             }
         }
+
         val /= 10;
         if val == 0 {
             break;
         }
     }
+
     digits
         .get(i..)
         .map_or(pos, |slice| push_bytes(buf, pos, slice))

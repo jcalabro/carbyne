@@ -22,8 +22,10 @@ pub(crate) fn try_mldsa_ntt_with_features(
         unsafe {
             __carbyne_isa_avx2_mldsa_ntt(coeffs, zetas_mont);
         }
+
         return true;
     }
+
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     if features.intersection(CpuFeatures::cached()).has_arm_neon() {
         // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying NEON.
@@ -31,8 +33,10 @@ pub(crate) fn try_mldsa_ntt_with_features(
         unsafe {
             __carbyne_isa_arm_neon_mldsa_ntt(coeffs, zetas_mont);
         }
+
         return true;
     }
+
     let _ = (coeffs, zetas_mont, features);
     false
 }
@@ -51,8 +55,10 @@ pub(crate) fn try_mldsa_inv_ntt_with_features(
         unsafe {
             __carbyne_isa_avx2_mldsa_inv_ntt(coeffs, neg_zetas_mont);
         }
+
         return true;
     }
+
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     if features.intersection(CpuFeatures::cached()).has_arm_neon() {
         // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying NEON.
@@ -60,8 +66,10 @@ pub(crate) fn try_mldsa_inv_ntt_with_features(
         unsafe {
             __carbyne_isa_arm_neon_mldsa_inv_ntt(coeffs, neg_zetas_mont);
         }
+
         return true;
     }
+
     let _ = (coeffs, neg_zetas_mont, features);
     false
 }
@@ -81,8 +89,10 @@ pub(crate) fn try_mldsa_mul_ntt_with_features(
         unsafe {
             __carbyne_isa_avx2_mldsa_mul_ntt(lhs, rhs, out);
         }
+
         return true;
     }
+
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     if features.intersection(CpuFeatures::cached()).has_arm_neon() {
         // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying NEON.
@@ -90,8 +100,10 @@ pub(crate) fn try_mldsa_mul_ntt_with_features(
         unsafe {
             __carbyne_isa_arm_neon_mldsa_mul_ntt(lhs, rhs, out);
         }
+
         return true;
     }
+
     let _ = (lhs, rhs, out, features);
     false
 }
@@ -111,8 +123,10 @@ pub(crate) fn try_mldsa_row_dot_with_features(
         unsafe {
             __carbyne_isa_avx2_mldsa_row_dot(a_row, b_vec, out);
         }
+
         return true;
     }
+
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     if features.intersection(CpuFeatures::cached()).has_arm_neon() {
         // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying NEON.
@@ -120,8 +134,10 @@ pub(crate) fn try_mldsa_row_dot_with_features(
         unsafe {
             __carbyne_isa_arm_neon_mldsa_row_dot(a_row, b_vec, out);
         }
+
         return true;
     }
+
     let _ = (a_row, b_vec, out, features);
     false
 }
@@ -140,8 +156,10 @@ pub(crate) fn try_mlkem_ntt_with_features(
         unsafe {
             __carbyne_isa_avx2_mlkem_ntt(coeffs, zetas_mont);
         }
+
         return true;
     }
+
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     if features.intersection(CpuFeatures::cached()).has_arm_neon() {
         // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying NEON.
@@ -149,8 +167,10 @@ pub(crate) fn try_mlkem_ntt_with_features(
         unsafe {
             __carbyne_isa_arm_neon_mlkem_ntt(coeffs, zetas_mont);
         }
+
         return true;
     }
+
     let _ = (coeffs, zetas_mont, features);
     false
 }
@@ -169,8 +189,10 @@ pub(crate) fn try_mlkem_inv_ntt_with_features(
         unsafe {
             __carbyne_isa_avx2_mlkem_inv_ntt(coeffs, zetas_mont);
         }
+
         return true;
     }
+
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     if features.intersection(CpuFeatures::cached()).has_arm_neon() {
         // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying NEON.
@@ -178,8 +200,10 @@ pub(crate) fn try_mlkem_inv_ntt_with_features(
         unsafe {
             __carbyne_isa_arm_neon_mlkem_inv_ntt(coeffs, zetas_mont);
         }
+
         return true;
     }
+
     let _ = (coeffs, zetas_mont, features);
     false
 }
@@ -200,8 +224,10 @@ pub(crate) fn try_mlkem_mul_ntt_acc_with_features(
         unsafe {
             __carbyne_isa_avx2_mlkem_mul_ntt_acc(lhs, rhs, acc, gammas_mont);
         }
+
         return true;
     }
+
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     if features.intersection(CpuFeatures::cached()).has_arm_neon() {
         // SAFETY: `features` is intersected with `CpuFeatures::cached()`, verifying NEON.
@@ -209,8 +235,10 @@ pub(crate) fn try_mlkem_mul_ntt_acc_with_features(
         unsafe {
             __carbyne_isa_arm_neon_mlkem_mul_ntt_acc(lhs, rhs, acc, gammas_mont);
         }
+
         return true;
     }
+
     let _ = (lhs, rhs, acc, gammas_mont, features);
     false
 }
@@ -233,6 +261,7 @@ fn __carbyne_isa_avx2_mldsa_mont_mul8(
     use core::arch::x86_64::{
         _mm256_blend_epi32, _mm256_mul_epi32, _mm256_srli_epi64, _mm256_sub_epi64,
     };
+
     let p_even = _mm256_mul_epi32(a, z);
     let t_even = _mm256_mul_epi32(p_even, qinv_vec);
     let r_even = _mm256_sub_epi64(p_even, _mm256_mul_epi32(t_even, q_vec));
@@ -259,6 +288,7 @@ fn __carbyne_isa_avx2_mldsa_mod_pos8(
     use core::arch::x86_64::{
         _mm256_add_epi32, _mm256_and_si256, _mm256_mullo_epi32, _mm256_srai_epi32, _mm256_sub_epi32,
     };
+
     // reduce32: t = (v + 2^22) >> 23; r = v - t * Q
     let t = _mm256_srai_epi32::<23>(_mm256_add_epi32(v, half_23));
     let r = _mm256_sub_epi32(v, _mm256_mullo_epi32(t, q_vec));
@@ -311,6 +341,7 @@ fn __carbyne_isa_avx2_mldsa_canon_mont8(
     use core::arch::x86_64::{
         _mm256_add_epi32, _mm256_and_si256, _mm256_srai_epi32, _mm256_sub_epi32,
     };
+
     let pos = _mm256_add_epi32(r, _mm256_and_si256(_mm256_srai_epi32::<31>(r), q_vec));
     let diff = _mm256_sub_epi32(pos, q_vec);
     _mm256_add_epi32(diff, _mm256_and_si256(_mm256_srai_epi32::<31>(diff), q_vec))
@@ -356,6 +387,7 @@ unsafe fn __carbyne_isa_avx2_mldsa_row_dot(
         _mm256_add_epi64, _mm256_blend_epi32, _mm256_mul_epi32, _mm256_set1_epi32,
         _mm256_setzero_si256, _mm256_srli_epi64, _mm256_sub_epi64,
     };
+
     let q_vec = _mm256_set1_epi32(8_380_417);
     let qinv_vec = _mm256_set1_epi32(58_728_449);
     let r2_vec = _mm256_set1_epi32(2_365_951);
@@ -373,6 +405,7 @@ unsafe fn __carbyne_isa_avx2_mldsa_row_dot(
             let b_odd = _mm256_srli_epi64::<32>(b);
             sum_odd = _mm256_add_epi64(sum_odd, _mm256_mul_epi32(a_odd, b_odd));
         }
+
         let t_even = _mm256_mul_epi32(sum_even, qinv_vec);
         let r_even = _mm256_sub_epi64(sum_even, _mm256_mul_epi32(t_even, q_vec));
         let t_odd = _mm256_mul_epi32(sum_odd, qinv_vec);
@@ -416,6 +449,7 @@ unsafe fn __carbyne_isa_avx2_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: &[i3
             m += 1;
             let zv = _mm256_set1_epi32(zetas_mont[m]);
             let mut j = start;
+
             while j < start + len {
                 let a = __carbyne_isa_avx2_load_i32x8(coeffs, j);
                 let b = __carbyne_isa_avx2_load_i32x8(coeffs, j + len);
@@ -424,8 +458,10 @@ unsafe fn __carbyne_isa_avx2_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: &[i3
                 __carbyne_isa_avx2_store_i32x8(coeffs, j + len, _mm256_sub_epi32(a, t));
                 j += 8;
             }
+
             start += 2 * len;
         }
+
         len >>= 1;
     }
 
@@ -444,11 +480,13 @@ unsafe fn __carbyne_isa_avx2_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: &[i3
         let lo2 = _mm256_add_epi32(lo, t);
         let hi2 = _mm256_sub_epi32(lo, t);
         __carbyne_isa_avx2_store_i32x8(coeffs, start, _mm256_permute2x128_si256::<0x20>(lo2, hi2));
+
         __carbyne_isa_avx2_store_i32x8(
             coeffs,
             start + 8,
             _mm256_permute2x128_si256::<0x31>(lo2, hi2),
         );
+
         start += 16;
     }
 
@@ -487,14 +525,17 @@ unsafe fn __carbyne_isa_avx2_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: &[i3
         m += 8;
         let v0 = __carbyne_isa_avx2_load_i32x8(coeffs, start);
         let v1 = __carbyne_isa_avx2_load_i32x8(coeffs, start + 8);
+
         let lo = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(
             _mm256_castsi256_ps(v0),
             _mm256_castsi256_ps(v1),
         ));
+
         let hi = _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(
             _mm256_castsi256_ps(v0),
             _mm256_castsi256_ps(v1),
         ));
+
         let zv = _mm256_set_epi32(z7, z6, z3, z2, z5, z4, z1, z0);
         let t = __carbyne_isa_avx2_mldsa_mont_mul8(hi, zv, q_vec, qinv_vec);
         let lo2 = _mm256_add_epi32(lo, t);
@@ -551,14 +592,17 @@ unsafe fn __carbyne_isa_avx2_mldsa_inv_ntt(coeffs: &mut [i32; 256], neg_zetas_mo
         m -= 8;
         let v0 = __carbyne_isa_avx2_load_i32x8(coeffs, start);
         let v1 = __carbyne_isa_avx2_load_i32x8(coeffs, start + 8);
+
         let lo = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(
             _mm256_castsi256_ps(v0),
             _mm256_castsi256_ps(v1),
         ));
+
         let hi = _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(
             _mm256_castsi256_ps(v0),
             _mm256_castsi256_ps(v1),
         ));
+
         let zv = _mm256_set_epi32(z7, z6, z3, z2, z5, z4, z1, z0);
         let lo2 = _mm256_add_epi32(lo, hi);
         let hi2 = __carbyne_isa_avx2_mldsa_mont_mul8(_mm256_sub_epi32(lo, hi), zv, q_vec, qinv_vec);
@@ -601,11 +645,13 @@ unsafe fn __carbyne_isa_avx2_mldsa_inv_ntt(coeffs: &mut [i32; 256], neg_zetas_mo
         let lo2 = _mm256_add_epi32(lo, hi);
         let hi2 = __carbyne_isa_avx2_mldsa_mont_mul8(_mm256_sub_epi32(lo, hi), zv, q_vec, qinv_vec);
         __carbyne_isa_avx2_store_i32x8(coeffs, start, _mm256_permute2x128_si256::<0x20>(lo2, hi2));
+
         __carbyne_isa_avx2_store_i32x8(
             coeffs,
             start + 8,
             _mm256_permute2x128_si256::<0x31>(lo2, hi2),
         );
+
         start += 16;
     }
 
@@ -617,12 +663,14 @@ unsafe fn __carbyne_isa_avx2_mldsa_inv_ntt(coeffs: &mut [i32; 256], neg_zetas_mo
             m -= 1;
             let zv = _mm256_set1_epi32(neg_zetas_mont[m]);
             let mut j = s;
+
             while j < s + len {
                 let a = __carbyne_isa_avx2_load_i32x8(coeffs, j);
                 let b = __carbyne_isa_avx2_load_i32x8(coeffs, j + len);
                 let sum = _mm256_add_epi32(a, b);
                 let diff =
                     __carbyne_isa_avx2_mldsa_mont_mul8(_mm256_sub_epi32(a, b), zv, q_vec, qinv_vec);
+
                 if len == 16 {
                     let ts = _mm256_srai_epi32::<23>(_mm256_add_epi32(sum, half_23));
                     __carbyne_isa_avx2_store_i32x8(
@@ -633,11 +681,14 @@ unsafe fn __carbyne_isa_avx2_mldsa_inv_ntt(coeffs: &mut [i32; 256], neg_zetas_mo
                 } else {
                     __carbyne_isa_avx2_store_i32x8(coeffs, j, sum);
                 }
+
                 __carbyne_isa_avx2_store_i32x8(coeffs, j + len, diff);
                 j += 8;
             }
+
             s += 2 * len;
         }
+
         len <<= 1;
     }
 
@@ -651,6 +702,7 @@ unsafe fn __carbyne_isa_avx2_mldsa_inv_ntt(coeffs: &mut [i32; 256], neg_zetas_mo
             j,
             __carbyne_isa_avx2_mldsa_mod_pos8(scaled, q_vec, half_23),
         );
+
         j += 8;
     }
 }
@@ -692,6 +744,7 @@ fn __carbyne_isa_avx2_mlkem_barrett16(
         _mm256_add_epi16, _mm256_mulhi_epi16, _mm256_mullo_epi16, _mm256_set1_epi16,
         _mm256_srai_epi16, _mm256_sub_epi16,
     };
+
     // `t = (v * 20159 + 2^25) >> 26` using signed 16-bit mulhi (`>> 16`) + `>> 10`.
     let t = _mm256_mulhi_epi16(v, barrett_v);
     let t = _mm256_srai_epi16::<10>(_mm256_add_epi16(t, _mm256_set1_epi16(512)));
@@ -711,6 +764,7 @@ fn __carbyne_isa_avx2_mlkem_to_canon16(
     use core::arch::x86_64::{
         _mm256_add_epi16, _mm256_and_si256, _mm256_srai_epi16, _mm256_sub_epi16,
     };
+
     let r = __carbyne_isa_avx2_mlkem_barrett16(v, q_vec, barrett_v);
     let r = _mm256_add_epi16(r, _mm256_and_si256(_mm256_srai_epi16::<15>(r), q_vec));
     let d = _mm256_sub_epi16(r, q_vec);
@@ -779,6 +833,7 @@ unsafe fn __carbyne_isa_avx2_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: &[i1
             let zv = _mm256_set1_epi16(zetas_mont[m]);
             m += 1;
             let mut j = start;
+
             while j < start + len {
                 let a = __carbyne_isa_avx2_load_i16x16(coeffs, j);
                 let b = __carbyne_isa_avx2_load_i16x16(coeffs, j + len);
@@ -787,8 +842,10 @@ unsafe fn __carbyne_isa_avx2_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: &[i1
                 __carbyne_isa_avx2_store_i16x16(coeffs, j + len, _mm256_sub_epi16(a, t));
                 j += 16;
             }
+
             start += 2 * len;
         }
+
         len >>= 1;
     }
 
@@ -805,15 +862,18 @@ unsafe fn __carbyne_isa_avx2_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: &[i1
         let zv = _mm256_set_epi16(
             z1, z1, z1, z1, z1, z1, z1, z1, z0, z0, z0, z0, z0, z0, z0, z0,
         );
+
         let t = __carbyne_isa_avx2_mlkem_mont_mul16(hi, zv, q_vec, qinv_vec);
         let lo2 = _mm256_add_epi16(lo, t);
         let hi2 = _mm256_sub_epi16(lo, t);
         __carbyne_isa_avx2_store_i16x16(coeffs, start, _mm256_permute2x128_si256::<0x20>(lo2, hi2));
+
         __carbyne_isa_avx2_store_i16x16(
             coeffs,
             start + 16,
             _mm256_permute2x128_si256::<0x31>(lo2, hi2),
         );
+
         start += 32;
     }
 
@@ -832,6 +892,7 @@ unsafe fn __carbyne_isa_avx2_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: &[i1
         let zv = _mm256_set_epi16(
             z3, z3, z3, z3, z1, z1, z1, z1, z2, z2, z2, z2, z0, z0, z0, z0,
         );
+
         let t = __carbyne_isa_avx2_mlkem_mont_mul16(hi, zv, q_vec, qinv_vec);
         let lo2 = _mm256_add_epi16(lo, t);
         let hi2 = _mm256_sub_epi16(lo, t);
@@ -854,17 +915,21 @@ unsafe fn __carbyne_isa_avx2_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: &[i1
         m += 8;
         let v0 = __carbyne_isa_avx2_load_i16x16(coeffs, start);
         let v1 = __carbyne_isa_avx2_load_i16x16(coeffs, start + 16);
+
         let lo = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(
             _mm256_castsi256_ps(v0),
             _mm256_castsi256_ps(v1),
         ));
+
         let hi = _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(
             _mm256_castsi256_ps(v0),
             _mm256_castsi256_ps(v1),
         ));
+
         let zv = _mm256_set_epi16(
             z7, z7, z6, z6, z3, z3, z2, z2, z5, z5, z4, z4, z1, z1, z0, z0,
         );
+
         let t = __carbyne_isa_avx2_mlkem_mont_mul16(hi, zv, q_vec, qinv_vec);
         let lo2 = _mm256_add_epi16(lo, t);
         let hi2 = _mm256_sub_epi16(lo, t);
@@ -920,17 +985,21 @@ unsafe fn __carbyne_isa_avx2_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mont: 
         m -= 8;
         let v0 = __carbyne_isa_avx2_load_i16x16(coeffs, start);
         let v1 = __carbyne_isa_avx2_load_i16x16(coeffs, start + 16);
+
         let lo = _mm256_castps_si256(_mm256_shuffle_ps::<0x88>(
             _mm256_castsi256_ps(v0),
             _mm256_castsi256_ps(v1),
         ));
+
         let hi = _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(
             _mm256_castsi256_ps(v0),
             _mm256_castsi256_ps(v1),
         ));
+
         let zv = _mm256_set_epi16(
             z7, z7, z6, z6, z3, z3, z2, z2, z5, z5, z4, z4, z1, z1, z0, z0,
         );
+
         let lo2 = _mm256_add_epi16(lo, hi);
         let hi2 =
             __carbyne_isa_avx2_mlkem_mont_mul16(_mm256_sub_epi16(hi, lo), zv, q_vec, qinv_vec);
@@ -954,6 +1023,7 @@ unsafe fn __carbyne_isa_avx2_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mont: 
         let zv = _mm256_set_epi16(
             z3, z3, z3, z3, z1, z1, z1, z1, z2, z2, z2, z2, z0, z0, z0, z0,
         );
+
         let lo2 = _mm256_add_epi16(lo, hi);
         let hi2 =
             __carbyne_isa_avx2_mlkem_mont_mul16(_mm256_sub_epi16(hi, lo), zv, q_vec, qinv_vec);
@@ -975,15 +1045,18 @@ unsafe fn __carbyne_isa_avx2_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mont: 
         let zv = _mm256_set_epi16(
             z1, z1, z1, z1, z1, z1, z1, z1, z0, z0, z0, z0, z0, z0, z0, z0,
         );
+
         let lo2 = __carbyne_isa_avx2_mlkem_barrett16(_mm256_add_epi16(lo, hi), q_vec, barrett_v);
         let hi2 =
             __carbyne_isa_avx2_mlkem_mont_mul16(_mm256_sub_epi16(hi, lo), zv, q_vec, qinv_vec);
         __carbyne_isa_avx2_store_i16x16(coeffs, start, _mm256_permute2x128_si256::<0x20>(lo2, hi2));
+
         __carbyne_isa_avx2_store_i16x16(
             coeffs,
             start + 16,
             _mm256_permute2x128_si256::<0x31>(lo2, hi2),
         );
+
         start += 32;
     }
 
@@ -995,27 +1068,33 @@ unsafe fn __carbyne_isa_avx2_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mont: 
             m -= 1;
             let zv = _mm256_set1_epi16(zetas_mont[m]);
             let mut j = s;
+
             while j < s + len {
                 let a = __carbyne_isa_avx2_load_i16x16(coeffs, j);
                 let b = __carbyne_isa_avx2_load_i16x16(coeffs, j + len);
                 let sum = _mm256_add_epi16(a, b);
+
                 let diff = __carbyne_isa_avx2_mlkem_mont_mul16(
                     _mm256_sub_epi16(b, a),
                     zv,
                     q_vec,
                     qinv_vec,
                 );
+
                 let sum_out = if len == 32 {
                     __carbyne_isa_avx2_mlkem_barrett16(sum, q_vec, barrett_v)
                 } else {
                     sum
                 };
+
                 __carbyne_isa_avx2_store_i16x16(coeffs, j, sum_out);
                 __carbyne_isa_avx2_store_i16x16(coeffs, j + len, diff);
                 j += 16;
             }
+
             s += 2 * len;
         }
+
         len <<= 1;
     }
 
@@ -1029,6 +1108,7 @@ unsafe fn __carbyne_isa_avx2_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mont: 
             j,
             __carbyne_isa_avx2_mlkem_to_canon16(scaled, q_vec, barrett_v),
         );
+
         j += 16;
     }
 }
@@ -1099,14 +1179,17 @@ unsafe fn __carbyne_isa_avx2_mlkem_mul_ntt_acc(
             _mm256_and_si256(a_lo, mask_even),
             _mm256_slli_epi32::<16>(a_lo),
         );
+
         let a1_lo = _mm256_or_si256(
             _mm256_and_si256(_mm256_srai_epi32::<16>(a_lo), mask_even),
             _mm256_and_si256(a_lo, _mm256_set1_epi32(!0x0000_FFFF)),
         );
+
         let b1_b0_lo = _mm256_or_si256(
             _mm256_and_si256(_mm256_srai_epi32::<16>(b_lo), mask_even),
             _mm256_slli_epi32::<16>(b_lo),
         );
+
         // Look at lanes of `a0_lo` = `[a0, a0, ...]`, `b_lo` = `[b0, b1, ...]`:
         // `mont_mul(a0_lo, b_lo)` = `[a0*b0*R^-1, a0*b1*R^-1, ...]`!
         // And `a1_lo` = `[a1, a1, ...]`, `b1_b0_lo` = `[b1, b0, ...]`:
@@ -1117,12 +1200,14 @@ unsafe fn __carbyne_isa_avx2_mlkem_mul_ntt_acc(
         let a1g_lo = __carbyne_isa_avx2_mlkem_mont_mul16(a1_lo, g_sel_lo, q_vec, qinv_vec);
         let p0_lo = __carbyne_isa_avx2_mlkem_mont_mul16(a0_lo, b_lo, q_vec, qinv_vec);
         let p1_lo = __carbyne_isa_avx2_mlkem_mont_mul16(a1g_lo, b1_b0_lo, q_vec, qinv_vec);
+
         let c_lo = __carbyne_isa_avx2_mlkem_mont_mul16(
             _mm256_add_epi16(p0_lo, p1_lo),
             r2_vec,
             q_vec,
             qinv_vec,
         );
+
         __carbyne_isa_avx2_store_i16x16(
             acc,
             off,
@@ -1133,24 +1218,29 @@ unsafe fn __carbyne_isa_avx2_mlkem_mul_ntt_acc(
             _mm256_and_si256(a_hi, mask_even),
             _mm256_slli_epi32::<16>(a_hi),
         );
+
         let a1_hi = _mm256_or_si256(
             _mm256_and_si256(_mm256_srai_epi32::<16>(a_hi), mask_even),
             _mm256_and_si256(a_hi, _mm256_set1_epi32(!0x0000_FFFF)),
         );
+
         let b1_b0_hi = _mm256_or_si256(
             _mm256_and_si256(_mm256_srai_epi32::<16>(b_hi), mask_even),
             _mm256_slli_epi32::<16>(b_hi),
         );
+
         let g_sel_hi = _mm256_or_si256(_mm256_and_si256(g_hi_dup, mask_even), r1_even);
         let a1g_hi = __carbyne_isa_avx2_mlkem_mont_mul16(a1_hi, g_sel_hi, q_vec, qinv_vec);
         let p0_hi = __carbyne_isa_avx2_mlkem_mont_mul16(a0_hi, b_hi, q_vec, qinv_vec);
         let p1_hi = __carbyne_isa_avx2_mlkem_mont_mul16(a1g_hi, b1_b0_hi, q_vec, qinv_vec);
+
         let c_hi = __carbyne_isa_avx2_mlkem_mont_mul16(
             _mm256_add_epi16(p0_hi, p1_hi),
             r2_vec,
             q_vec,
             qinv_vec,
         );
+
         __carbyne_isa_avx2_store_i16x16(
             acc,
             off + 16,
@@ -1180,6 +1270,7 @@ fn __carbyne_isa_arm_neon_mldsa_mont_mul4(
         vget_low_s32, vmlsl_high_s32, vmlsl_s32, vmull_high_s32, vmull_s32, vmulq_s32,
         vreinterpretq_s32_s64, vuzp1q_s32, vuzp2q_s32,
     };
+
     let p_lo = vmull_s32(vget_low_s32(a), vget_low_s32(z));
     let p_hi = vmull_high_s32(a, z);
     let p_low32 = vuzp1q_s32(vreinterpretq_s32_s64(p_lo), vreinterpretq_s32_s64(p_hi));
@@ -1270,11 +1361,13 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_mul_ntt(
         let b = __carbyne_isa_arm_neon_load_i32x4(rhs, idx);
         let prod = __carbyne_isa_arm_neon_mldsa_mont_mul4(a, b, q_vec, qinv_vec);
         let red = __carbyne_isa_arm_neon_mldsa_mont_mul4(prod, r2_vec, q_vec, qinv_vec);
+
         __carbyne_isa_arm_neon_store_i32x4(
             out,
             idx,
             __carbyne_isa_arm_neon_mldsa_canon_mont4(red, q_vec),
         );
+
         idx += 4;
     }
 }
@@ -1293,6 +1386,7 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_row_dot(
         vdupq_n_s32, vdupq_n_s64, vget_low_s32, vmlal_high_s32, vmlal_s32, vmlsl_high_s32,
         vmlsl_s32, vmulq_s32, vreinterpretq_s32_s64, vuzp1q_s32, vuzp2q_s32,
     };
+
     let q_vec = vdupq_n_s32(8_380_417);
     let qinv_vec = vdupq_n_s32(58_728_449);
     let r2_vec = vdupq_n_s32(2_365_951);
@@ -1308,17 +1402,20 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_row_dot(
             sum_lo = vmlal_s32(sum_lo, vget_low_s32(a), vget_low_s32(b));
             sum_hi = vmlal_high_s32(sum_hi, a, b);
         }
+
         let sum_low32 = vuzp1q_s32(vreinterpretq_s32_s64(sum_lo), vreinterpretq_s32_s64(sum_hi));
         let t_q = vmulq_s32(sum_low32, qinv_vec);
         let r_lo = vmlsl_s32(sum_lo, vget_low_s32(t_q), vget_low_s32(q_vec));
         let r_hi = vmlsl_high_s32(sum_hi, t_q, q_vec);
         let t = vuzp2q_s32(vreinterpretq_s32_s64(r_lo), vreinterpretq_s32_s64(r_hi));
         let red = __carbyne_isa_arm_neon_mldsa_mont_mul4(t, r2_vec, q_vec, qinv_vec);
+
         __carbyne_isa_arm_neon_store_i32x4(
             out,
             idx,
             __carbyne_isa_arm_neon_mldsa_canon_mont4(red, q_vec),
         );
+
         idx += 4;
     }
 }
@@ -1355,6 +1452,7 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: 
             m += 1;
             let zv = vdupq_n_s32(zetas_mont[m]);
             let mut j = start;
+
             while j < start + len {
                 let a = __carbyne_isa_arm_neon_load_i32x4(coeffs, j);
                 let b = __carbyne_isa_arm_neon_load_i32x4(coeffs, j + len);
@@ -1363,8 +1461,10 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: 
                 __carbyne_isa_arm_neon_store_i32x4(coeffs, j + len, vsubq_s32(a, t));
                 j += 4;
             }
+
             start += 2 * len;
         }
+
         len >>= 1;
     }
 
@@ -1382,16 +1482,19 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: 
         let t = __carbyne_isa_arm_neon_mldsa_mont_mul4(hi, zv, q_vec, qinv_vec);
         let lo2 = vreinterpretq_s64_s32(vaddq_s32(lo, t));
         let hi2 = vreinterpretq_s64_s32(vsubq_s32(lo, t));
+
         __carbyne_isa_arm_neon_store_i32x4(
             coeffs,
             start,
             vreinterpretq_s32_s64(vtrn1q_s64(lo2, hi2)),
         );
+
         __carbyne_isa_arm_neon_store_i32x4(
             coeffs,
             start + 4,
             vreinterpretq_s32_s64(vtrn2q_s64(lo2, hi2)),
         );
+
         start += 8;
     }
 
@@ -1455,6 +1558,7 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_inv_ntt(
             neg_zetas_mont[m - 3],
             neg_zetas_mont[m - 4],
         ];
+
         m -= 4;
         // SAFETY: `z_arr` is a 4-element `i32` array.
         let zv = unsafe { vld1q_s32(z_arr.as_ptr()) };
@@ -1481,22 +1585,26 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_inv_ntt(
         let hi = vreinterpretq_s32_s64(vtrn2q_s64(v0, v1));
         let zv = vcombine_s32(vdup_n_s32(z0), vdup_n_s32(z1));
         let lo2 = vreinterpretq_s64_s32(vaddq_s32(lo, hi));
+
         let hi2 = vreinterpretq_s64_s32(__carbyne_isa_arm_neon_mldsa_mont_mul4(
             vsubq_s32(lo, hi),
             zv,
             q_vec,
             qinv_vec,
         ));
+
         __carbyne_isa_arm_neon_store_i32x4(
             coeffs,
             start,
             vreinterpretq_s32_s64(vtrn1q_s64(lo2, hi2)),
         );
+
         __carbyne_isa_arm_neon_store_i32x4(
             coeffs,
             start + 4,
             vreinterpretq_s32_s64(vtrn2q_s64(lo2, hi2)),
         );
+
         start += 8;
     }
 
@@ -1508,23 +1616,28 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_inv_ntt(
             m -= 1;
             let zv = vdupq_n_s32(neg_zetas_mont[m]);
             let mut j = s;
+
             while j < s + len {
                 let a = __carbyne_isa_arm_neon_load_i32x4(coeffs, j);
                 let b = __carbyne_isa_arm_neon_load_i32x4(coeffs, j + len);
                 let sum = vaddq_s32(a, b);
                 let diff =
                     __carbyne_isa_arm_neon_mldsa_mont_mul4(vsubq_s32(a, b), zv, q_vec, qinv_vec);
+
                 if len == 16 {
                     let ts = vshrq_n_s32::<23>(vaddq_s32(sum, half_23));
                     __carbyne_isa_arm_neon_store_i32x4(coeffs, j, vmlsq_s32(sum, ts, q_vec));
                 } else {
                     __carbyne_isa_arm_neon_store_i32x4(coeffs, j, sum);
                 }
+
                 __carbyne_isa_arm_neon_store_i32x4(coeffs, j + len, diff);
                 j += 4;
             }
+
             s += 2 * len;
         }
+
         len <<= 1;
     }
 
@@ -1538,6 +1651,7 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_inv_ntt(
             j,
             __carbyne_isa_arm_neon_mldsa_mod_pos4(scaled, q_vec, half_23),
         );
+
         j += 4;
     }
 }
@@ -1561,6 +1675,7 @@ fn __carbyne_isa_arm_neon_mlkem_mont_mul8(
         vget_low_s16, vmlsl_high_s16, vmlsl_s16, vmull_high_s16, vmull_s16, vmulq_s16,
         vreinterpretq_s16_s32, vuzp2q_s16,
     };
+
     let p_lo = vmull_s16(vget_low_s16(a), vget_low_s16(z_mont));
     let p_hi = vmull_high_s16(a, z_mont);
     let lo = vmulq_s16(a, z_mont);
@@ -1661,6 +1776,7 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: 
             let zv = vdupq_n_s16(zetas_mont[m]);
             m += 1;
             let mut j = start;
+
             while j < start + len {
                 let a = __carbyne_isa_arm_neon_load_i16x8(coeffs, j);
                 let b = __carbyne_isa_arm_neon_load_i16x8(coeffs, j + len);
@@ -1669,8 +1785,10 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: 
                 __carbyne_isa_arm_neon_store_i16x8(coeffs, j + len, vsubq_s16(a, t));
                 j += 8;
             }
+
             start += 2 * len;
         }
+
         len >>= 1;
     }
 
@@ -1688,16 +1806,19 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: 
         let t = __carbyne_isa_arm_neon_mlkem_mont_mul8(hi, zv, q_vec, qinv_vec);
         let lo2 = vreinterpretq_s64_s16(vaddq_s16(lo, t));
         let hi2 = vreinterpretq_s64_s16(vsubq_s16(lo, t));
+
         __carbyne_isa_arm_neon_store_i16x8(
             coeffs,
             start,
             vreinterpretq_s16_s64(vtrn1q_s64(lo2, hi2)),
         );
+
         __carbyne_isa_arm_neon_store_i16x8(
             coeffs,
             start + 8,
             vreinterpretq_s16_s64(vtrn2q_s64(lo2, hi2)),
         );
+
         start += 16;
     }
 
@@ -1715,16 +1836,19 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: 
         let t = __carbyne_isa_arm_neon_mlkem_mont_mul8(hi, zv, q_vec, qinv_vec);
         let lo2 = vreinterpretq_s32_s16(vaddq_s16(lo, t));
         let hi2 = vreinterpretq_s32_s16(vsubq_s16(lo, t));
+
         let out0 = __carbyne_isa_arm_neon_mlkem_to_canon8(
             vreinterpretq_s16_s32(vzip1q_s32(lo2, hi2)),
             q_vec,
             barrett_v,
         );
+
         let out1 = __carbyne_isa_arm_neon_mlkem_to_canon8(
             vreinterpretq_s16_s32(vzip2q_s32(lo2, hi2)),
             q_vec,
             barrett_v,
         );
+
         __carbyne_isa_arm_neon_store_i16x8(coeffs, start, out0);
         __carbyne_isa_arm_neon_store_i16x8(coeffs, start + 8, out1);
         start += 16;
@@ -1774,22 +1898,26 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mo
         let lo = vreinterpretq_s16_s32(vuzp1q_s32(v0, v1));
         let hi = vreinterpretq_s16_s32(vuzp2q_s32(v0, v1));
         let lo2 = vreinterpretq_s32_s16(vaddq_s16(lo, hi));
+
         let hi2 = vreinterpretq_s32_s16(__carbyne_isa_arm_neon_mlkem_mont_mul8(
             vsubq_s16(hi, lo),
             zv,
             q_vec,
             qinv_vec,
         ));
+
         __carbyne_isa_arm_neon_store_i16x8(
             coeffs,
             start,
             vreinterpretq_s16_s32(vzip1q_s32(lo2, hi2)),
         );
+
         __carbyne_isa_arm_neon_store_i16x8(
             coeffs,
             start + 8,
             vreinterpretq_s16_s32(vzip2q_s32(lo2, hi2)),
         );
+
         start += 16;
     }
 
@@ -1805,22 +1933,26 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mo
         let hi = vreinterpretq_s16_s64(vtrn2q_s64(v0, v1));
         let zv = vcombine_s16(vdup_n_s16(z0), vdup_n_s16(z1));
         let lo2 = vreinterpretq_s64_s16(vaddq_s16(lo, hi));
+
         let hi2 = vreinterpretq_s64_s16(__carbyne_isa_arm_neon_mlkem_mont_mul8(
             vsubq_s16(hi, lo),
             zv,
             q_vec,
             qinv_vec,
         ));
+
         __carbyne_isa_arm_neon_store_i16x8(
             coeffs,
             start,
             vreinterpretq_s16_s64(vtrn1q_s64(lo2, hi2)),
         );
+
         __carbyne_isa_arm_neon_store_i16x8(
             coeffs,
             start + 8,
             vreinterpretq_s16_s64(vtrn2q_s64(lo2, hi2)),
         );
+
         start += 16;
     }
 
@@ -1832,23 +1964,28 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mo
             m -= 1;
             let zv = vdupq_n_s16(zetas_mont[m]);
             let mut j = s;
+
             while j < s + len {
                 let a = __carbyne_isa_arm_neon_load_i16x8(coeffs, j);
                 let b = __carbyne_isa_arm_neon_load_i16x8(coeffs, j + len);
                 let sum = vaddq_s16(a, b);
                 let diff =
                     __carbyne_isa_arm_neon_mlkem_mont_mul8(vsubq_s16(b, a), zv, q_vec, qinv_vec);
+
                 let sum_out = if len == 8 || len == 32 {
                     __carbyne_isa_arm_neon_mlkem_barrett8(sum, q_vec, barrett_v)
                 } else {
                     sum
                 };
+
                 __carbyne_isa_arm_neon_store_i16x8(coeffs, j, sum_out);
                 __carbyne_isa_arm_neon_store_i16x8(coeffs, j + len, diff);
                 j += 8;
             }
+
             s += 2 * len;
         }
+
         len <<= 1;
     }
 
@@ -1862,6 +1999,7 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mo
             j,
             __carbyne_isa_arm_neon_mlkem_to_canon8(scaled, q_vec, barrett_v),
         );
+
         j += 8;
     }
 }
@@ -1911,10 +2049,12 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_mul_ntt_acc(
             __carbyne_isa_arm_neon_mlkem_mont_mul8(a.0, b.0, q_vec, qinv_vec),
             __carbyne_isa_arm_neon_mlkem_mont_mul8(a1g, b.1, q_vec, qinv_vec),
         );
+
         let c1_m = vaddq_s16(
             __carbyne_isa_arm_neon_mlkem_mont_mul8(a.0, b.1, q_vec, qinv_vec),
             __carbyne_isa_arm_neon_mlkem_mont_mul8(a.1, b.0, q_vec, qinv_vec),
         );
+
         let c0 = __carbyne_isa_arm_neon_mlkem_mont_mul8(c0_m, r2_vec, q_vec, qinv_vec);
         let c1 = __carbyne_isa_arm_neon_mlkem_mont_mul8(c1_m, r2_vec, q_vec, qinv_vec);
 

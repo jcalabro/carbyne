@@ -221,6 +221,7 @@ def _run_miri_job(
         unset_env=UNSET_ENV,
         check_rc=False,
     )
+
     elapsed_ms = round((time.perf_counter_ns() - t0) / 1_000_000)
     combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
     return MiriResult(
@@ -235,13 +236,16 @@ def _parse_shard(spec: str) -> tuple[int, int]:
     head, sep, tail = spec.partition("/")
     if not sep or "/" in tail:
         raise ScriptError(f"--shard expects I/N (e.g. 1/3), got: {spec!r}")
+
     try:
         index = int(head)
         total = int(tail)
     except ValueError as err:
         raise ScriptError(f"--shard expects integer I/N, got: {spec!r}") from err
+
     if total < 1 or not (1 <= index <= total):
         raise ScriptError(f"--shard index must satisfy 1 <= I <= N, got: {spec!r}")
+
     return (index, total)
 
 
@@ -254,16 +258,19 @@ def _parse_args(
     all_tb = False
     shard: tuple[int, int] | None = None
     i = 0
+
     while i < len(argv):
         arg = argv[i]
         if arg == "--package":
             if i + 1 >= len(argv):
                 raise ScriptError("--package requires a crate name")
+
             packages.append(argv[i + 1])
             i += 2
         elif arg == "--shard":
             if i + 1 >= len(argv):
                 raise ScriptError("--shard requires I/N (e.g. 1/3)")
+
             shard = _parse_shard(argv[i + 1])
             i += 2
         elif arg == "--sb-only":
@@ -277,8 +284,10 @@ def _parse_args(
             i += 1
         else:
             raise ScriptError(f"unsupported arguments to run_miri.py: {' '.join(argv)}")
+
     if sb_only and tb_only:
         raise ScriptError("--sb-only and --tb-only are mutually exclusive")
+
     return (tuple(packages), sb_only, tb_only, all_tb, shard)
 
 
@@ -295,6 +304,7 @@ def _expand_specs(
         launcher = launchers.get(spec.suite)
         if launcher is None:
             continue
+
         flags = f"{base_flags} {spec.extra_miri_flags}".strip()
         suffix = f" {spec.suffix}" if spec.suffix is not None else ""
         jobs.append(
@@ -306,6 +316,7 @@ def _expand_specs(
                 extra_args=spec.extra_args,
             )
         )
+
     return jobs
 
 
@@ -314,11 +325,13 @@ def _select_shard(jobs: list[MiriJob], shard: tuple[int, int]) -> list[MiriJob]:
     index, total = shard
     target = index - 1
     selected: list[MiriJob] = []
+
     for pos, job in enumerate(jobs):
         block, offset = divmod(pos, total)
         bucket = offset if block % 2 == 0 else (total - 1 - offset)
         if bucket == target:
             selected.append(job)
+
     return selected
 
 
@@ -334,20 +347,25 @@ def _build_jobs(
         jobs.extend(
             _expand_specs(launchers, UNSAFE_DUAL_SPECS, "tree-borrows   ", TB_FLAGS, is_tb=True)
         )
+
         if all_tb:
             jobs.extend(
                 _expand_specs(launchers, PURE_SAFE_SPECS, "tree-borrows   ", TB_FLAGS, is_tb=True)
             )
+
     if not tb_only:
         jobs.extend(
             _expand_specs(launchers, PURE_SAFE_SPECS, "stacked-borrows", SB_FLAGS, is_tb=False)
         )
+
         jobs.extend(
             _expand_specs(launchers, UNSAFE_DUAL_SPECS, "stacked-borrows", SB_FLAGS, is_tb=False)
         )
+
         jobs.extend(
             _expand_specs(launchers, SB_ONLY_SPECS, "stacked-borrows", SB_FLAGS, is_tb=False)
         )
+
     # Sort globally longest-first (LPT) across both models so heavy SB and TB jobs launch at t=0.
     jobs.sort(key=lambda j: (-j.est_s, j.label))
     return jobs
@@ -356,8 +374,10 @@ def _build_jobs(
 def _mode_label(*, sb_only: bool, tb_only: bool) -> str:
     if sb_only:
         return "Stacked Borrows"
+
     if tb_only:
         return "Tree Borrows"
+
     return "Stacked & Tree Borrows"
 
 
@@ -380,6 +400,7 @@ def _execute_jobs(
                 print(f"  [MIRI FAIL] {res.job.label}", file=sys.stderr, flush=True)
                 if res.output:
                     print(res.output, file=sys.stderr, flush=True)
+
     return (completed, failed)
 
 
@@ -396,6 +417,7 @@ def main() -> int:
         env=env,
         unset_env=UNSET_ENV,
     ).stdout.strip()
+
     if not sysroot:
         raise ScriptError("`cargo miri setup --print-sysroot` returned an empty path")
 
@@ -409,6 +431,7 @@ def main() -> int:
     if packages:
         for pkg in packages:
             build_cmd.extend(["-p", pkg])
+
         build_cmd.append("--tests")
     else:
         build_cmd.extend(["--workspace", "--tests"])
@@ -418,6 +441,7 @@ def main() -> int:
     selected_suites = (
         tuple(s for s in STACKED_SUITES if s in binaries) if packages else STACKED_SUITES
     )
+
     if not selected_suites:
         print(f"miri ok (0 miri suites in packages {', '.join(packages)})")
         return 0
@@ -426,6 +450,7 @@ def main() -> int:
         suite: require_binary(binaries, suite, context="miri --no-run", require_executable=False)
         for suite in selected_suites
     }
+
     jobs = _build_jobs(launchers, sb_only=sb_only, tb_only=tb_only, all_tb=all_tb)
     if shard is not None:
         jobs = _select_shard(jobs, shard)
@@ -440,6 +465,7 @@ def main() -> int:
     msg = (
         f"miri ok ({completed} strict-provenance {mode} runs passed{shard_suffix} in {wall_s:.1f}s)"
     )
+
     print(msg, flush=True)
     return 0
 

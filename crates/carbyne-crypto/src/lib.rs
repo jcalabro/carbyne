@@ -148,6 +148,7 @@ pub use hmac::{
 #[cfg(feature = "native")]
 #[allow(unsafe_code)]
 unsafe impl carbyne_alloc::Zeroable for Argon2Block {}
+
 #[cfg(feature = "native")]
 pub use mldsa::{
     MlDsa44, MlDsa44Signature, MlDsa44SigningKey, MlDsa44VerifyingKey, MlDsa65, MlDsa65Signature,

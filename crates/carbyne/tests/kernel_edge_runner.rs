@@ -36,28 +36,37 @@ const ENOSYS: isize = -38;
 
 #[cfg(target_arch = "x86_64")]
 const SYS_CLONE: usize = 56;
+
 #[cfg(target_arch = "x86_64")]
 const SYS_EXECVE: usize = 59;
+
 #[cfg(target_arch = "x86_64")]
 const SYS_WAIT4: usize = 61;
+
 #[cfg(target_arch = "x86_64")]
 const SYS_PRCTL: usize = 157;
+
 #[cfg(target_arch = "x86_64")]
 const SYS_ARCH_PRCTL: usize = 158;
 
 #[cfg(target_arch = "x86_64")]
 const ARCH_SHSTK_ENABLE: usize = 0x5001;
+
 #[cfg(target_arch = "x86_64")]
 const ARCH_SHSTK_SHSTK: usize = 0x1;
+
 #[cfg(target_arch = "x86_64")]
 const TARGET_EXIT_GROUP: u32 = 231;
 
 #[cfg(target_arch = "aarch64")]
 const SYS_CLONE: usize = 220;
+
 #[cfg(target_arch = "aarch64")]
 const SYS_EXECVE: usize = 221;
+
 #[cfg(target_arch = "aarch64")]
 const SYS_WAIT4: usize = 260;
+
 #[cfg(target_arch = "aarch64")]
 const SYS_PRCTL: usize = 167;
 
@@ -303,6 +312,7 @@ fn handle_dirty_reentry(args: ProcessArgs) -> i32 {
     if args.argc() != 2 {
         return 72;
     }
+
     if args.arg(0) != Some(b"dirty_loader") || args.arg(1) != Some(b"--dirty-check") {
         return 73;
     }
@@ -375,6 +385,7 @@ fn test_seccomp_exit_group_fallback(self_path: *const u8) -> Result<(), i32> {
         if nnp == EINVAL || nnp == ENOSYS {
             carbyne::exit(42);
         }
+
         if nnp < 0 {
             carbyne::exit(93);
         }
@@ -527,6 +538,7 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
         let _ = unsafe { ptr::read_volatile(underflow_ptr) };
         carbyne::exit(95);
     }
+
     let sig_under = wait_term_signal(pid_under)?;
     if sig_under != SIGSEGV && sig_under != SIGBUS {
         return Err(62);
@@ -542,8 +554,10 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
         unsafe {
             ptr::write_volatile(overflow_ptr, 0xff);
         }
+
         carbyne::exit(96);
     }
+
     let sig_over = wait_term_signal(pid_over)?;
     if sig_over != SIGSEGV && sig_over != SIGBUS {
         return Err(63);
@@ -554,6 +568,7 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
     for b in usable.iter_mut() {
         *b = b'Z';
     }
+
     for len in 0..=140usize {
         let start = cap - 1 - len;
         usable[cap - 1] = 0;
@@ -561,6 +576,7 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
         if carbyne::mem::c_str_len(cstr) != len {
             return Err(65);
         }
+
         usable[cap - 1] = b'Z';
 
         if len > 0 {
@@ -569,10 +585,12 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
             if carbyne::mem::compare(tail_a, head_b) != 0 {
                 return Err(66);
             }
+
             usable[cap - 1] = b'z';
             if carbyne::mem::compare(&usable[cap - len..cap], &usable[..len]) <= 0 {
                 return Err(67);
             }
+
             usable[cap - 1] = b'Z';
         }
     }
@@ -581,6 +599,7 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
     if !carbyne::mem::copy_within(usable, cap - 65, cap - 33, 33) {
         return Err(68);
     }
+
     if !carbyne::mem::copy_within(usable, 0, 1, 65) {
         return Err(69);
     }
@@ -591,6 +610,7 @@ fn test_mmap_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
         if carbyne::mem::rfind_byte(&usable[..len], b'/').is_some() {
             return Err(70);
         }
+
         let tail_start = usable.len() - len;
         if carbyne::mem::rfind_byte(&usable[tail_start..], b'/').is_some() {
             return Err(70);
@@ -630,6 +650,7 @@ fn test_openat2_kernel_abi() -> Result<(), i32> {
         let _ = carbyne::sys::close_fd(root_fd);
         return Err(85);
     };
+
     let _ = carbyne::sys::close_fd(cur_fd);
 
     // Escape attempts (`".."` and `"/."`) under `RESOLVE_BENEATH` must fail with `EXDEV`.
@@ -641,14 +662,17 @@ fn test_openat2_kernel_abi() -> Result<(), i32> {
             beneath_how.mode(),
             beneath_how.resolve(),
         );
+
         if esc_res != Err(Errno::EXDEV) {
             if let Ok(fd) = esc_res {
                 let _ = carbyne::sys::close_fd(fd);
             }
+
             let _ = carbyne::sys::close_fd(root_fd);
             return Err(86);
         }
     }
+
     let _ = carbyne::sys::close_fd(root_fd);
     Ok(())
 }
@@ -667,6 +691,7 @@ fn test_sockaddr_kernel_abi() -> Result<(), i32> {
             if b4.is_err() {
                 return Err(87);
             }
+
             let out4_len = g4.map_err(|_| 87)?;
             let parsed4 = SocketAddr::from_storage(&out4, out4_len).map_err(|_| 88)?;
             if parsed4.ip() != IpAddr::V4(Ipv4Addr::UNSPECIFIED) || parsed4.port() == 0 {
@@ -689,6 +714,7 @@ fn test_sockaddr_kernel_abi() -> Result<(), i32> {
             if b6.is_err() {
                 return Err(89);
             }
+
             let out6_len = g6.map_err(|_| 89)?;
             let parsed6 = SocketAddr::from_storage(&out6, out6_len).map_err(|_| 90)?;
             if parsed6.ip() != IpAddr::V6(Ipv6Addr::UNSPECIFIED) || parsed6.port() == 0 {
@@ -755,6 +781,7 @@ fn main(args: ProcessArgs) -> i32 {
             {
                 return 55;
             }
+
             return 56;
         }
 

@@ -102,6 +102,7 @@ mod imp {
         let t1 = _mm_unpacklo_epi32(w2, w3);
         let t2 = _mm_unpackhi_epi32(w0, w1);
         let t3 = _mm_unpackhi_epi32(w2, w3);
+
         (
             _mm_unpacklo_epi64(t0, t1),
             _mm_unpackhi_epi64(t0, t1),
@@ -168,18 +169,22 @@ mod imp {
                 let mut st = [
                     i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15,
                 ];
+
                 st = double_round4(
                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
                     st[11], st[12], st[13], st[14], st[15],
                 );
+
                 st = double_round4(
                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
                     st[11], st[12], st[13], st[14], st[15],
                 );
+
                 st = double_round4(
                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
                     st[11], st[12], st[13], st[14], st[15],
                 );
+
                 st = double_round4(
                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
                     st[11], st[12], st[13], st[14], st[15],
@@ -191,18 +196,21 @@ mod imp {
                     _mm_add_epi32(st[2], i2),
                     _mm_add_epi32(st[3], i3),
                 );
+
                 let (r1_b0, r1_b1, r1_b2, r1_b3) = transpose4x4(
                     _mm_add_epi32(st[4], i4),
                     _mm_add_epi32(st[5], i5),
                     _mm_add_epi32(st[6], i6),
                     _mm_add_epi32(st[7], i7),
                 );
+
                 let (r2_b0, r2_b1, r2_b2, r2_b3) = transpose4x4(
                     _mm_add_epi32(st[8], i8),
                     _mm_add_epi32(st[9], i9),
                     _mm_add_epi32(st[10], i10),
                     _mm_add_epi32(st[11], i11),
                 );
+
                 let (r3_b0, r3_b1, r3_b2, r3_b3) = transpose4x4(
                     _mm_add_epi32(st[12], i12),
                     _mm_add_epi32(st[13], i13),
@@ -231,6 +239,7 @@ mod imp {
                 else {
                     continue;
                 };
+
                 *o0 = store128_le(r0_b0);
                 *o1 = store128_le(r1_b0);
                 *o2 = store128_le(r2_b0);
@@ -259,6 +268,7 @@ mod imp {
                 k1.cast_signed(),
                 k0.cast_signed(),
             );
+
             let rk2 = _mm_set_epi32(
                 k7.cast_signed(),
                 k6.cast_signed(),
@@ -275,6 +285,7 @@ mod imp {
                     ((ctr >> 32) as u32).cast_signed(),
                     (ctr as u32).cast_signed(),
                 );
+
                 let (mut r0, mut r1, mut r2, mut r3) = (c0, rk1, rk2, i3);
                 for _ in 0..4 {
                     r0 = _mm_add_epi32(r0, r1);
@@ -307,6 +318,7 @@ mod imp {
                 let [o0, o1, o2, o3] = block.as_chunks_mut::<16>().0 else {
                     continue;
                 };
+
                 *o0 = store128_le(_mm_add_epi32(r0, c0));
                 *o1 = store128_le(_mm_add_epi32(r1, rk1));
                 *o2 = store128_le(_mm_add_epi32(r2, rk2));
@@ -434,6 +446,7 @@ mod imp {
         let t1 = vreinterpretq_u64_u32(vzip1q_u32(w2, w3));
         let t2 = vreinterpretq_u64_u32(vzip2q_u32(w0, w1));
         let t3 = vreinterpretq_u64_u32(vzip2q_u32(w2, w3));
+
         (
             vreinterpretq_u32_u64(vzip1q_u64(t0, t1)),
             vreinterpretq_u32_u64(vzip2q_u64(t0, t1)),
@@ -448,6 +461,7 @@ mod imp {
         let v64 = vreinterpretq_u64_u32(v);
         let lo = vgetq_lane_u64::<0>(v64).to_le_bytes();
         let hi = vgetq_lane_u64::<1>(v64).to_le_bytes();
+
         [
             lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3],
             hi[4], hi[5], hi[6], hi[7],
@@ -500,18 +514,22 @@ mod imp {
                 let mut st = [
                     i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15,
                 ];
+
                 st = double_round4(
                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
                     st[11], st[12], st[13], st[14], st[15],
                 );
+
                 st = double_round4(
                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
                     st[11], st[12], st[13], st[14], st[15],
                 );
+
                 st = double_round4(
                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
                     st[11], st[12], st[13], st[14], st[15],
                 );
+
                 st = double_round4(
                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10],
                     st[11], st[12], st[13], st[14], st[15],
@@ -523,18 +541,21 @@ mod imp {
                     vaddq_u32(st[2], i2),
                     vaddq_u32(st[3], i3),
                 );
+
                 let (r1_b0, r1_b1, r1_b2, r1_b3) = transpose4x4(
                     vaddq_u32(st[4], i4),
                     vaddq_u32(st[5], i5),
                     vaddq_u32(st[6], i6),
                     vaddq_u32(st[7], i7),
                 );
+
                 let (r2_b0, r2_b1, r2_b2, r2_b3) = transpose4x4(
                     vaddq_u32(st[8], i8),
                     vaddq_u32(st[9], i9),
                     vaddq_u32(st[10], i10),
                     vaddq_u32(st[11], i11),
                 );
+
                 let (r3_b0, r3_b1, r3_b2, r3_b3) = transpose4x4(
                     vaddq_u32(st[12], i12),
                     vaddq_u32(st[13], i13),
@@ -563,6 +584,7 @@ mod imp {
                 else {
                     continue;
                 };
+
                 *o0 = store128_le(r0_b0);
                 *o1 = store128_le(r1_b0);
                 *o2 = store128_le(r2_b0);
@@ -593,6 +615,7 @@ mod imp {
                 counter = counter.wrapping_add(1);
                 let i3 = make4(ctr as u32, (ctr >> 32) as u32, s_lo, s_hi);
                 let (mut r0, mut r1, mut r2, mut r3) = (c0, rk1, rk2, i3);
+
                 for _ in 0..4 {
                     r0 = vaddq_u32(r0, r1);
                     r3 = rotl16(veorq_u32(r3, r0));
@@ -624,6 +647,7 @@ mod imp {
                 let [o0, o1, o2, o3] = block.as_chunks_mut::<16>().0 else {
                     continue;
                 };
+
                 *o0 = store128_le(vaddq_u32(r0, c0));
                 *o1 = store128_le(vaddq_u32(r1, rk1));
                 *o2 = store128_le(vaddq_u32(r2, rk2));

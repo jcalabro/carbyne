@@ -606,6 +606,7 @@ const unsafe fn scan_null_terminated(start: *const *const u8) -> usize {
         if ptr.is_null() {
             return count;
         }
+
         count = count.wrapping_add(1);
     }
 }
@@ -706,6 +707,7 @@ impl<const N: usize> SyntheticStackFrame<N> {
             *self.slots.get_mut(cursor)? = arg.as_ptr().cast::<u8>();
             cursor += 1;
         }
+
         *self.slots.get_mut(cursor)? = ptr::null();
         cursor += 1;
 
@@ -713,6 +715,7 @@ impl<const N: usize> SyntheticStackFrame<N> {
             *self.slots.get_mut(cursor)? = env.as_ptr().cast::<u8>();
             cursor += 1;
         }
+
         *self.slots.get_mut(cursor)? = ptr::null();
         cursor += 1;
 
@@ -722,6 +725,7 @@ impl<const N: usize> SyntheticStackFrame<N> {
                 SyntheticAux::Random(bytes) => (AuxKey::RANDOM.as_raw(), bytes.as_ptr()),
                 SyntheticAux::ExecFn(path) => (AuxKey::EXECFN.as_raw(), path.as_ptr().cast::<u8>()),
             };
+
             *self.slots.get_mut(cursor)? = ptr::without_provenance(kind);
             *self.slots.get_mut(cursor + 1)? = val;
             cursor += 2;

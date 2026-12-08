@@ -33,6 +33,7 @@ impl fmt::Display for Ed25519Error {
             Self::InvalidSignature => "invalid or non-canonical Ed25519 signature",
             Self::VerificationFailed => "Ed25519 signature verification failed",
         };
+
         f.write_str(msg)
     }
 }
@@ -105,6 +106,7 @@ impl Hash for Ed25519VerifyingKey {
 impl Ed25519VerifyingKey {
     /// IANA TLS 1.3 `SignatureScheme` codepoint for `ed25519` (RFC 8446).
     pub const TLS_SIGNATURE_SCHEME: u16 = 0x0807;
+
     pub const LEN: usize = 32;
 
     /// Decodes a canonical 32-byte Ed25519 public key, rejecting non-canonical encodings and
@@ -114,6 +116,7 @@ impl Ed25519VerifyingKey {
         if point.is_small_order().to_bool() {
             return Err(Ed25519Error::SmallOrderKey);
         }
+
         Ok(Self {
             bytes: *bytes,
             point,
@@ -128,6 +131,7 @@ impl Ed25519VerifyingKey {
         if key_bytes.len() != Self::LEN {
             return Err(Ed25519Error::InvalidPublicKey);
         }
+
         let mut arr = [0u8; 32];
         arr.copy_from_slice(key_bytes);
         Self::from_bytes(&arr)
@@ -160,6 +164,7 @@ impl Ed25519VerifyingKey {
         if !scalar_is_canonical(&s_bytes).to_bool() {
             return Err(Ed25519Error::InvalidSignature);
         }
+
         let r_point = EdwardsPoint::decompress(&r_bytes).ok_or(Ed25519Error::InvalidSignature)?;
 
         // k = SHA-512(R || A || M) mod L

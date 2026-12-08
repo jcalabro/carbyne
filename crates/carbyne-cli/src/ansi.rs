@@ -10,8 +10,10 @@ use carbyne_text::char_display_width;
 pub enum ColorMode {
     /// Emit ANSI escape sequences whenever stdout/stderr is a TTY and `NO_COLOR` is unset.
     Auto,
+
     /// Always emit ANSI escape sequences.
     Always,
+
     /// Never emit ANSI escape sequences.
     Never,
 }
@@ -29,15 +31,18 @@ impl ColorMode {
                 if args.env(b"NO_COLOR").is_some_and(|v| !v.is_empty()) {
                     return false;
                 }
+
                 if args
                     .env(b"CLICOLOR_FORCE")
                     .is_some_and(|v| !v.is_empty() && v != b"0")
                 {
                     return true;
                 }
+
                 if args.env(b"TERM") == Some(b"dumb") {
                     return false;
                 }
+
                 is_tty
             }
         }
@@ -49,10 +54,13 @@ impl ColorMode {
 pub enum AnsiColor {
     #[default]
     Default,
+
     /// Standard 16 ANSI colors (`0..8` normal, `8..16` bright).
     Ansi16(u8),
+
     /// 256-color xterm palette index (`0..=255`).
     Ansi256(u8),
+
     /// 24-bit `TrueColor` RGB.
     Rgb(u8, u8, u8),
 }
@@ -171,6 +179,7 @@ impl Style {
         if self.is_plain() {
             return Ok(());
         }
+
         let _ = out.put_slice(b"\x1b[")?;
         let mut need_sep = false;
 
@@ -182,11 +191,13 @@ impl Style {
             (FLAG_REVERSE, 7),
             (FLAG_STRIKE, 9),
         ];
+
         for (bit, code) in attrs {
             if (self.flags & bit) != 0 {
                 if need_sep {
                     out.put_u8(b';')?;
                 }
+
                 put_u8_dec(code, out)?;
                 need_sep = true;
             }
@@ -224,12 +235,14 @@ fn write_color_sgr(
             if *need_sep {
                 out.put_u8(b';')?;
             }
+
             let base = if is_bg { 40u8 } else { 30u8 };
             let code = if idx < 8 {
                 base + idx
             } else {
                 base + 60 + (idx & 7)
             };
+
             put_u8_dec(code, out)?;
             *need_sep = true;
             Ok(())
@@ -238,6 +251,7 @@ fn write_color_sgr(
             if *need_sep {
                 out.put_u8(b';')?;
             }
+
             let _ = out.put_slice(if is_bg { b"48;5;" } else { b"38;5;" })?;
             put_u8_dec(idx, out)?;
             *need_sep = true;
@@ -247,6 +261,7 @@ fn write_color_sgr(
             if *need_sep {
                 out.put_u8(b';')?;
             }
+
             let _ = out.put_slice(if is_bg { b"48;2;" } else { b"38;2;" })?;
             put_u8_dec(r, out)?;
             out.put_u8(b';')?;
@@ -294,6 +309,7 @@ impl<'a, 'b> AnsiWriter<'a, 'b> {
         } else {
             let _ = self.out.put_slice(text.as_bytes())?;
         }
+
         Ok(())
     }
 }
@@ -303,6 +319,7 @@ fn ansi_seq_len(bytes: &[u8]) -> usize {
     if bytes.first().copied() != Some(0x1B) {
         return 0;
     }
+
     match bytes.get(1).copied() {
         Some(b'[') => {
             // CSI: ESC [ params intermediate final (final in 0x40..=0x7E)
@@ -313,6 +330,7 @@ fn ansi_seq_len(bytes: &[u8]) -> usize {
                     return i;
                 }
             }
+
             bytes.len()
         }
         Some(b']') => {
@@ -322,11 +340,14 @@ fn ansi_seq_len(bytes: &[u8]) -> usize {
                 if b == 0x07 {
                     return i + 1;
                 }
+
                 if b == 0x1B && bytes.get(i + 1).copied() == Some(b'\\') {
                     return i + 2;
                 }
+
                 i += 1;
             }
+
             bytes.len()
         }
         Some(_) => 2,
@@ -347,9 +368,11 @@ pub fn strip_ansi(input: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapError
             if let Some(chunk) = rem.get(..next_esc) {
                 let _ = out.put_slice(chunk)?;
             }
+
             i += next_esc;
         }
     }
+
     Ok(out.len() - start)
 }
 
@@ -360,6 +383,7 @@ pub fn visible_display_width(s: &str) -> usize {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut width = 0usize;
+
     while i < bytes.len() {
         let rem = bytes.get(i..).unwrap_or(&[]);
         if rem.first().copied() == Some(0x1B) {
@@ -371,8 +395,10 @@ pub fn visible_display_width(s: &str) -> usize {
                     width = width.saturating_add(usize::from(char_display_width(ch).unwrap_or(0)));
                 }
             }
+
             i += next_esc;
         }
     }
+
     width
 }

@@ -53,6 +53,7 @@ fn parse_u64_arg(bytes: &[u8]) -> Option<u64> {
         if hex.is_empty() {
             return None;
         }
+
         let mut acc = 0u64;
         for &b in hex {
             let nib = match b {
@@ -61,20 +62,25 @@ fn parse_u64_arg(bytes: &[u8]) -> Option<u64> {
                 b'A'..=b'F' => b - b'A' + 10,
                 _ => return None,
             };
+
             acc = acc.checked_mul(16)?.checked_add(u64::from(nib))?;
         }
+
         Some(acc)
     } else {
         if bytes.is_empty() {
             return None;
         }
+
         let mut acc = 0u64;
         for &b in bytes {
             if !b.is_ascii_digit() {
                 return None;
             }
+
             acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
         }
+
         Some(acc)
     }
 }
@@ -90,6 +96,7 @@ fn write_u64_dec(buf: &mut [u8], pos: &mut usize, mut v: u64) {
             break;
         }
     }
+
     let s = &tmp[i..];
     buf[*pos..*pos + s.len()].copy_from_slice(s);
     *pos += s.len();
@@ -99,6 +106,7 @@ fn write_u64_hex(buf: &mut [u8], pos: &mut usize, v: u64) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     buf[*pos..*pos + 2].copy_from_slice(b"0x");
     *pos += 2;
+
     for shift in (0..16).rev() {
         let nib = ((v >> (shift * 4)) & 0xF) as usize;
         buf[*pos] = HEX[nib];
@@ -174,6 +182,7 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
         &ed_ca_key,
         rng,
     );
+
     let ed_leaf_der = alloc_cert(
         arena,
         &CertBuilderParams {
@@ -198,6 +207,7 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
     let p256_root_key = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(rng));
     let p256_inter_key = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(rng));
     let p256_leaf_key = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(rng));
+
     let p256_root_der = alloc_cert(
         arena,
         &CertBuilderParams {
@@ -217,6 +227,7 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
         &p256_root_key,
         rng,
     );
+
     let p256_inter_der = alloc_cert(
         arena,
         &CertBuilderParams {
@@ -236,6 +247,7 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
         &p256_root_key,
         rng,
     );
+
     let p256_leaf_der = alloc_cert(
         arena,
         &CertBuilderParams {
@@ -255,6 +267,7 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
         &p256_inter_key,
         rng,
     );
+
     let mut ocsp_raw = [MaybeUninit::<u8>::uninit(); 4096];
     let mut ocsp_bb = ByteBuf::from_uninit_slice(&mut ocsp_raw);
     let _ = build_ocsp_response_der(
@@ -281,6 +294,7 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
     let (pq_leaf_sk, _) = MlDsa65::from_seed(&[0x32u8; 32]);
     let pq_ca_key = TlsSigningKey::MlDsa65(pq_ca_sk);
     let pq_leaf_key = TlsSigningKey::MlDsa65(pq_leaf_sk);
+
     let pq_ca_der = alloc_cert(
         arena,
         &CertBuilderParams {
@@ -300,6 +314,7 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
         &pq_ca_key,
         rng,
     );
+
     let pq_leaf_der = alloc_cert(
         arena,
         &CertBuilderParams {
@@ -342,6 +357,7 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
         &cli_ca_key,
         rng,
     );
+
     let cli_leaf_der = alloc_cert(
         arena,
         &CertBuilderParams {
@@ -426,15 +442,18 @@ where
         let cap = max_chunk.max(1);
         let step = (1 + (rng.next_u32() as usize % cap)).min(rem);
         let consumed = feed_fn(&wire[off..off + step], rng)?;
+
         if consumed == 0 {
             // Handshake completed mid-slice; caller handles remaining post-handshake bytes!
             return Ok(off);
         }
+
         off += consumed;
         if consumed < step {
             return Ok(off);
         }
     }
+
     Ok(off)
 }
 
@@ -445,6 +464,7 @@ fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u3
     if buf.len() < 6 {
         return false;
     }
+
     match op % 12 {
         0 => {
             // Bit-flip a random payload byte (corrupts ClientHello/ServerHello/Cert/Verify/Finished/AEAD tag).
@@ -461,6 +481,7 @@ fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u3
             if BAD_CTS[idx] == cur {
                 idx = (idx + 1) % BAD_CTS.len();
             }
+
             buf.as_mut_slice()[0] = BAD_CTS[idx];
             true
         }
@@ -485,6 +506,7 @@ fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u3
             const CTS: [u8; 4] = [0x14, 0x15, 0x16, 0x17];
             let ct = CTS[rng.next_u32() as usize % CTS.len()];
             let hdr = [ct, 0x03, 0x03, 0x00, 0x00];
+
             if buf.remaining() >= 5 {
                 let old_len = buf.len();
                 let _ = buf.try_extend_zeroed(5);
@@ -517,8 +539,10 @@ fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u3
                     if HTS[idx] == cur {
                         idx = (idx + 1) % HTS.len();
                     }
+
                     buf.as_mut_slice()[5] = HTS[idx];
                 }
+
                 true
             } else {
                 false
@@ -531,6 +555,7 @@ fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u3
             } else {
                 AlertLevel::Warning as u8
             };
+
             let desc = (rng.next_u32() & 0x7F) as u8;
             let alert_rec = [
                 ContentType::Alert as u8,
@@ -541,6 +566,7 @@ fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u3
                 level,
                 desc,
             ];
+
             if buf.remaining() >= 7 {
                 let old_len = buf.len();
                 let _ = buf.try_extend_zeroed(7);
@@ -603,6 +629,7 @@ fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u3
                 let last_idx = buf.len() - 1;
                 buf.as_mut_slice()[last_idx] ^= 0x01;
             }
+
             true
         }
         10 => {
@@ -611,6 +638,7 @@ fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u3
             for _ in 0..40 {
                 let _ = buf.try_extend_copied(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
             }
+
             true
         }
         _ => {
@@ -628,6 +656,7 @@ fn assert_post_error_closed(conn: &mut TlsConn, rx: &mut TlsRxScratch) {
         conn.seal_app_data(b"must-fail", &mut tmp).is_err(),
         "TlsConn must reject seal_app_data when unauthenticated or failed"
     );
+
     if !conn.is_connected() {
         invariant!(conn.handshake_info().is_none());
         invariant!(conn.read_app_data(rx, &mut tmp).is_err());
@@ -648,11 +677,13 @@ fn run_one_fuzz_iteration(
         stek_ring,
         session_cache,
     } = ws;
+
     let flight_a: &mut InlineVec<u8, FLIGHT_CAP> = flight_a;
     let flight_b: &mut InlineVec<u8, FLIGHT_CAP> = flight_b;
     let app_wire: &mut [u8] = app_wire;
     let now = UnixTimestamp::from_secs(NOW_SECS + i64::try_from(iter_idx % 600).unwrap_or(0));
     let profile = (rng.next_u32() as usize) % 6;
+
     // Choose mutation target:
     // - 0: clean golden execution with randomized 1..37B fragmentation + KeyUpdate + NST + close_notify!
     // - 1: mutate ClientHello flight -> server
@@ -707,6 +738,7 @@ fn run_one_fuzz_iteration(
             ServerConfig::new(&fixtures.server_ed_id).with_ticket_keys(&*stek_ring)
         }
     };
+
     if rng.next_u32().is_multiple_of(4) {
         c_cfg = c_cfg.with_ciphers(CipherPolicy::ChaCha20Only);
         s_cfg = s_cfg.with_ciphers(CipherPolicy::ChaCha20Only);
@@ -750,13 +782,16 @@ fn run_one_fuzz_iteration(
         let res = feed_fragmented(flight_a.as_slice(), rng, max_frag, |chunk, r| {
             srv.feed_server(&mut srv_hs, chunk, &s_cfg, now, r)
         });
+
         invariant!(
             !srv.is_connected(),
             "Server connected after single ClientHello flight!"
         );
+
         if res.is_err() {
             assert_post_error_closed(&mut srv, &mut srv_rx);
         }
+
         return;
     }
 
@@ -777,6 +812,7 @@ fn run_one_fuzz_iteration(
         let res = feed_fragmented(flight_b.as_slice(), rng, max_frag, |chunk, r| {
             cli.feed_client(&mut cli_hs, chunk, &c_cfg, now, r)
         });
+
         if tampered_crypto && (op % 12) != 8 {
             // Every mutation except pure plaintext record splitting (`op % 12 == 8` on HRR)
             // corrupts framing, transcript, signature, or AEAD tag and MUST NOT authenticate!
@@ -785,10 +821,12 @@ fn run_one_fuzz_iteration(
                 "Client transitioned to is_connected() on tampered server flight!"
             );
         }
+
         if res.is_err() {
             invariant!(!cli.is_connected());
             assert_post_error_closed(&mut cli, &mut cli_rx);
         }
+
         return;
     }
 
@@ -811,6 +849,7 @@ fn run_one_fuzz_iteration(
         {
             return;
         }
+
         drain_hs_tx(&mut srv_hs, flight_b);
         if feed_fragmented(flight_b.as_slice(), rng, max_frag, |chunk, r| {
             cli.feed_client(&mut cli_hs, chunk, &c_cfg, now, r)
@@ -834,15 +873,18 @@ fn run_one_fuzz_iteration(
         let res = feed_fragmented(flight_a.as_slice(), rng, max_frag, |chunk, r| {
             srv.feed_server(&mut srv_hs, chunk, &s_cfg, now, r)
         });
+
         if tampered_crypto {
             invariant!(
                 res.is_err() || !srv.is_connected(),
                 "Server transitioned to is_connected() on tampered ClientFinished/ClientCert flight!"
             );
         }
+
         if res.is_err() {
             assert_post_error_closed(&mut srv, &mut srv_rx);
         }
+
         return;
     }
 
@@ -864,9 +906,11 @@ fn run_one_fuzz_iteration(
         srv_hs.advance_tx(n);
         n
     };
+
     let _ = consumed_srv;
     drop(cli_hs);
     drop(srv_hs);
+
     invariant_eq!(
         pools.handshakes.available(),
         pools.handshakes.capacity(),
@@ -880,6 +924,7 @@ fn run_one_fuzz_iteration(
     if profile == 1 && !c_info.resumed {
         invariant!(c_info.ocsp_stapled_verified);
     }
+
     if profile == 3 && !s_info.resumed {
         invariant!(s_info.peer_authenticated);
     }
@@ -899,9 +944,11 @@ fn run_one_fuzz_iteration(
                 )
                 .is_err()
             );
+
             assert_post_error_closed(&mut cli, &mut cli_rx);
             return;
         }
+
         let _ = cli
             .feed_connected_with_cache(&mut cli_rx, &app_wire[..srv_post_hs_tx_len], cache_ctx)
             .unwrap();
@@ -932,6 +979,7 @@ fn run_one_fuzz_iteration(
             srv.open_connected_record(&mut app_wire[..cn_len]).unwrap(),
             ConnectedRecord::CloseNotify
         ));
+
         invariant!(srv.is_peer_closed());
     } else {
         // `fault_stage == 4`: Adversarial post-handshake record & control-plane attacks!
@@ -959,11 +1007,13 @@ fn run_one_fuzz_iteration(
                     0,
                     0,
                 ];
+
                 app_wire[..bogus.len()].copy_from_slice(&bogus);
                 invariant!(
                     srv.open_connected_record(&mut app_wire[..bogus.len()])
                         .is_err()
                 );
+
                 assert_post_error_closed(&mut srv, &mut srv_rx);
             }
             2 => {
@@ -976,6 +1026,7 @@ fn run_one_fuzz_iteration(
                     .feed_connected(&mut srv_rx, &app_wire[..cn_len])
                     .unwrap();
                 invariant!(srv.is_peer_closed());
+
                 invariant!(
                     srv.feed_connected(&mut srv_rx, &[0x17, 0x03, 0x03, 0x00, 0x11])
                         .is_err()
@@ -991,6 +1042,7 @@ fn run_one_fuzz_iteration(
                         break;
                     }
                 }
+
                 invariant!(
                     tripped,
                     "Consecutive empty ApplicationData record DoS guard must trip"
@@ -1003,6 +1055,7 @@ fn run_one_fuzz_iteration(
                 let mut saved = [0u8; 64];
                 saved[..n1].copy_from_slice(&app_wire[..n1]);
                 let _ = srv.open_connected_record(&mut app_wire[..n1]).unwrap();
+
                 invariant!(
                     srv.open_connected_record(&mut saved[..n1]).is_err(),
                     "Replayed TLS 1.3 record must fail AEAD sequence number check"
@@ -1023,6 +1076,7 @@ fn run_worker_chunk(
     let mut rng = Rng::from_u64(
         base_seed ^ (worker_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03,
     );
+
     for i in start_iter..end_iter {
         run_one_fuzz_iteration(i, fixtures, ws, &mut rng);
         invariant_eq!(
@@ -1030,11 +1084,13 @@ fn run_worker_chunk(
             ws.pools.sessions.capacity(),
             "TlsConn session lease leaked"
         );
+
         invariant_eq!(
             ws.pools.handshakes.available(),
             ws.pools.handshakes.capacity(),
             "TlsHandshakeScratch lease leaked"
         );
+
         invariant_eq!(
             ws.pools.rx_scratch.available(),
             ws.pools.rx_scratch.capacity(),
@@ -1056,18 +1112,21 @@ fn main(args: ProcessArgs) -> i32 {
                 let _ = write_stderr_all(b"tls_fuzz: invalid --seed\n");
                 return 2;
             };
+
             seed = val;
         } else if arg == b"--iters" {
             let Some(val) = it.next().and_then(parse_u64_arg) else {
                 let _ = write_stderr_all(b"tls_fuzz: invalid --iters\n");
                 return 2;
             };
+
             iters = val as usize;
         } else if arg == b"--threads" {
             let Some(val) = it.next().and_then(parse_u64_arg) else {
                 let _ = write_stderr_all(b"tls_fuzz: invalid --threads\n");
                 return 2;
             };
+
             threads_override = Some((val as usize).clamp(1, MAX_WORKERS));
         }
     }
@@ -1083,6 +1142,7 @@ fn main(args: ProcessArgs) -> i32 {
         let _ = write_stderr_all(b"tls_fuzz: mmap failed\n");
         return 1;
     };
+
     let page_size = map.page_size();
     let mut arena = map.arena();
     let mut init_rng = Rng::from_u64(seed);
@@ -1100,11 +1160,13 @@ fn main(args: ProcessArgs) -> i32 {
         let app_wire = arena
             .alloc_zeroed_aligned::<u8>(FLIGHT_CAP, Align::CACHE_LINE)
             .unwrap();
+
         let stek_ring = RefCell::new(TicketKeyRing::from_single_key(
             TicketKey::generate(UnixTimestamp::from_secs(NOW_SECS), &mut init_rng),
             3600,
             7200,
         ));
+
         let session_cache = RefCell::new(TlsSessionCache::new_in(&mut arena, 16).unwrap());
         let _ = workspaces.try_push(WorkerWorkspace {
             pools,
@@ -1132,6 +1194,7 @@ fn main(args: ProcessArgs) -> i32 {
             let st = carbyne_runtime::thread::ThreadStack::new(512 * 1024, page_size).unwrap();
             let _ = stacks.try_push(st);
         }
+
         let ws_slice = workspaces.as_mut_slice();
         let (ws0, other_ws) = ws_slice.split_first_mut().unwrap();
         let chunk = iters.div_ceil(num_workers);
@@ -1162,6 +1225,7 @@ fn main(args: ProcessArgs) -> i32 {
                     .unwrap();
                 let _ = handles.try_push(h);
             }
+
             run_worker_chunk(0, 0, chunk.min(iters), seed, fixtures_ref, ws0);
             while let Some(h) = handles.pop() {
                 h.join().unwrap();

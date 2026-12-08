@@ -93,10 +93,12 @@ def _free_port() -> int:
 def _read_listen_addr(proc: subprocess.Popen[str], label: str) -> str:
     if proc.stdout is None:
         raise ScriptError(f"[{label}] server stdout pipe missing")
+
     line = proc.stdout.readline().strip()
     if not line.startswith("LISTEN "):
         err = proc.stderr.read() if proc.stderr else ""
         raise ScriptError(f"[{label}] server failed to listen: {line!r} {err}")
+
     return line.split(" ", 1)[1]
 
 
@@ -105,6 +107,7 @@ def _build_interop_bins() -> tuple[Path, Path]:
     targets = ["--target", HOST_TARGET]
     if HOST_TARGET != ARM64_TARGET:
         targets.extend(["--target", ARM64_TARGET])
+
     run_cmd(
         [
             "cargo",
@@ -117,10 +120,12 @@ def _build_interop_bins() -> tuple[Path, Path]:
             *targets,
         ]
     )
+
     bin_path = REPO_ROOT / "target" / HOST_TARGET / "release" / "examples" / "tls_interop"
     arm_path = REPO_ROOT / "target" / ARM64_TARGET / "release" / "examples" / "tls_interop"
     if not bin_path.exists() or not arm_path.exists():
         raise ScriptError(f"tls_interop binary missing at {bin_path} or {arm_path}")
+
     return bin_path, arm_path
 
 
@@ -132,6 +137,7 @@ def _openssl(tools: Tools, args: list[str], cwd: Path) -> None:
         text=True,
         check=False,
     )
+
     if res.returncode != 0:
         raise ScriptError(f"openssl {' '.join(args)} failed (exit {res.returncode}):\n{res.stderr}")
 
@@ -179,6 +185,7 @@ def _gen_openssl_chain(tools: Tools, work: Path, spec: CertSpec) -> CertBundle:
     ca_key = work / f"{spec.prefix}_ca.key"
     ca_crt = work / f"{spec.prefix}_ca.pem"
     _gen_key(tools, spec.alg, ca_key, work)
+
     _openssl(
         tools,
         [
@@ -210,10 +217,12 @@ def _gen_openssl_chain(tools: Tools, work: Path, spec: CertSpec) -> CertBundle:
         inter_csr = work / f"{spec.prefix}_inter.csr"
         inter_crt = work / f"{spec.prefix}_inter.pem"
         inter_ext = work / f"{spec.prefix}_inter.ext"
+
         inter_ext.write_text(
             "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n",
             encoding="utf-8",
         )
+
         _gen_key(tools, spec.alg, inter_key, work)
         _openssl(
             tools,
@@ -229,6 +238,7 @@ def _gen_openssl_chain(tools: Tools, work: Path, spec: CertSpec) -> CertBundle:
             ],
             work,
         )
+
         _openssl(
             tools,
             [
@@ -250,6 +260,7 @@ def _gen_openssl_chain(tools: Tools, work: Path, spec: CertSpec) -> CertBundle:
             ],
             work,
         )
+
         issuer_key = inter_key
         issuer_crt = inter_crt
 
@@ -258,6 +269,7 @@ def _gen_openssl_chain(tools: Tools, work: Path, spec: CertSpec) -> CertBundle:
     leaf_crt = work / f"{spec.prefix}_leaf.pem"
     leaf_ext = work / f"{spec.prefix}_leaf.ext"
     eku = "clientAuth" if spec.client_auth else "serverAuth"
+
     leaf_ext.write_text(
         f"basicConstraints=critical,CA:FALSE\n"
         f"keyUsage=critical,digitalSignature\n"
@@ -265,6 +277,7 @@ def _gen_openssl_chain(tools: Tools, work: Path, spec: CertSpec) -> CertBundle:
         f"subjectAltName=DNS:{spec.san_dns},IP:127.0.0.1\n",
         encoding="utf-8",
     )
+
     _gen_key(tools, spec.alg, leaf_key, work)
     _openssl(
         tools,
@@ -280,11 +293,13 @@ def _gen_openssl_chain(tools: Tools, work: Path, spec: CertSpec) -> CertBundle:
         ],
         work,
     )
+
     validity_args = (
         ["-not_before", "20200101000000Z", "-not_after", "20210101000000Z"]
         if spec.expired
         else ["-days", "7"]
     )
+
     _openssl(
         tools,
         [
@@ -310,6 +325,7 @@ def _gen_openssl_chain(tools: Tools, work: Path, spec: CertSpec) -> CertBundle:
     chain_text = leaf_crt.read_text(encoding="utf-8")
     if inter_crt is not None:
         chain_text += inter_crt.read_text(encoding="utf-8")
+
     chain_pem.write_text(chain_text, encoding="utf-8")
     return CertBundle(ca_pem=ca_crt, chain_pem=chain_pem, key_pem=leaf_key, inter_pem=inter_crt)
 
@@ -318,11 +334,13 @@ def _start_echo_thread(srv: subprocess.Popen[bytes]) -> threading.Thread:
     def echo_loop() -> None:
         if srv.stdout is None or srv.stdin is None:
             return
+
         with contextlib.suppress(OSError):
             while True:
                 chunk = os.read(srv.stdout.fileno(), 4096)
                 if not chunk:
                     break
+
                 srv.stdin.write(chunk)
                 srv.stdin.flush()
 
@@ -355,6 +373,7 @@ def _run_openssl_server_case(tools: Tools, case: OpenSslServerCase) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+
     t = _start_echo_thread(srv)
     try:
         time.sleep(0.15)
@@ -372,32 +391,39 @@ def _run_openssl_server_case(tools: Tools, case: OpenSslServerCase) -> None:
             timeout=15,
             check=False,
         )
+
         if case.expect_fail:
             if cli.returncode == 0:
                 raise ScriptError(f"[{case.label}] expected failure, got success:\n{cli.stdout}")
+
             print(f"  PASS (neg): {case.label} -> rejected (exit {cli.returncode})")
             return
+
         if cli.returncode != 0 or "CLIENT_OK" not in cli.stdout:
             srv_err = srv.stderr.read().decode("utf-8", errors="replace") if srv.stderr else ""
             raise ScriptError(
                 f"[{case.label}] client failed (exit {cli.returncode}):\n"
                 f"stdout: {cli.stdout}\nstderr: {cli.stderr}\ns_server: {srv_err}"
             )
+
         if case.expect_substring is not None and case.expect_substring not in cli.stdout:
             raise ScriptError(
                 f"[{case.label}] expected {case.expect_substring!r} in:\n{cli.stdout}"
             )
+
         hs_line = next((ln for ln in cli.stdout.splitlines() if ln.startswith("HANDSHAKE ")), "")
         print(f"  PASS: {case.label} ({hs_line})")
     finally:
         if srv.stdin is not None:
             with contextlib.suppress(OSError):
                 srv.stdin.close()
+
         try:
             srv.wait(timeout=3)
         except subprocess.TimeoutExpired:
             srv.kill()
             srv.wait()
+
         t.join(timeout=1)
 
 
@@ -411,6 +437,7 @@ def _run_carbyne_server_vs_openssl_client(
     payload = b"HELLO_FROM_OPENSSL_3_5_9_TO_CARBYNE_TLS_1_3\n"
     safe = label.replace(" ", "_").replace("/", "_")
     ca_out = work / f"carbyne_srv_{safe}.pem"
+
     srv = subprocess.Popen(
         [
             str(tools.interop),
@@ -426,6 +453,7 @@ def _run_carbyne_server_vs_openssl_client(
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         addr = _read_listen_addr(srv, label)
         cli = subprocess.run(
@@ -451,6 +479,7 @@ def _run_carbyne_server_vs_openssl_client(
             timeout=15,
             check=False,
         )
+
         srv_out, srv_err = srv.communicate(timeout=10)
         if cli.returncode != 0 or payload not in cli.stdout:
             raise ScriptError(
@@ -458,11 +487,13 @@ def _run_carbyne_server_vs_openssl_client(
                 f"cli stderr: {cli.stderr.decode(errors='replace')}\n"
                 f"srv: {srv_out}\n{srv_err}"
             )
+
         if srv.returncode != 0 or "SERVER_OK" not in srv_out:
             raise ScriptError(
                 f"[{label}] carbyne-tls server failed (exit {srv.returncode}):\n"
                 f"{srv_out}\n{srv_err}"
             )
+
         return srv_out
     finally:
         if srv.poll() is None:
@@ -482,6 +513,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
     c_p384 = _gen_openssl_chain(tools, work, CertSpec("p384", "ecdsa-p384"))
     c_rsa = _gen_openssl_chain(tools, work, CertSpec("rsa2048", "rsa2048", three_tier=True))
     c_exp = _gen_openssl_chain(tools, work, CertSpec("expired", "ED25519", expired=True))
+
     c_mtls = _gen_openssl_chain(
         tools,
         work,
@@ -634,6 +666,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             expect_fail=True,
         ),
     ]
+
     for case in cases:
         _run_openssl_server_case(tools, case)
 
@@ -670,10 +703,12 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             "auth=1",
         ),
     ]
+
     for label, s_extra, c_extra, expect in srv_cases:
         out = _run_carbyne_server_vs_openssl_client(tools, work, label, s_extra, c_extra)
         if expect not in out:
             raise ScriptError(f"[{label}] expected {expect!r} in server stdout:\n{out}")
+
         hs_line = next((ln for ln in out.splitlines() if ln.startswith("HANDSHAKE ")), "")
         print(f"  PASS: {label} ({hs_line})")
 
@@ -681,6 +716,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
     payload_res = b"OPENSSL_PSK_RESUME_PAYLOAD\n"
     ca_res = work / "carbyne_srv_ossl_resume_ca.pem"
     sess_pem = work / "ossl_cli_sess.pem"
+
     srv_res = subprocess.Popen(
         [
             str(tools.interop),
@@ -699,6 +735,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         addr_res = _read_listen_addr(srv_res, "openssl-resume")
         for step, sess_flag in [(0, "-sess_out"), (1, "-sess_in")]:
@@ -728,11 +765,13 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
                 timeout=15,
                 check=False,
             )
+
             if cli_r.returncode != 0 or payload_res not in cli_r.stdout:
                 raise ScriptError(
                     f"openssl s_client resume step {step} failed (rc={cli_r.returncode}):\n"
                     f"{cli_r.stderr.decode(errors='replace')}"
                 )
+
         srv_res_out, srv_res_err = srv_res.communicate(timeout=10)
         if (
             srv_res.returncode != 0
@@ -743,6 +782,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             raise ScriptError(
                 f"carbyne-srv failed OpenSSL session resumption:\n{srv_res_out}\n{srv_res_err}"
             )
+
         print(
             "  PASS: openssl-cli (-sess_out/-sess_in) -> carbyne-srv "
             "[1-RTT psk_dhe_ke X25519MLKEM768]"
@@ -766,6 +806,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
     ocsp_leaf_pem = work / "ocsp_p256_leaf.pem"
     ocsp_leaf_ext = work / "ocsp_p256_leaf.ext"
     _gen_key(tools, "ecdsa-p256", ocsp_ca_key, work)
+
     _openssl(
         tools,
         [
@@ -787,6 +828,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         ],
         work,
     )
+
     _gen_key(tools, "ecdsa-p256", ocsp_leaf_key, work)
     _openssl(
         tools,
@@ -802,6 +844,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         ],
         work,
     )
+
     ocsp_leaf_ext.write_text(
         "basicConstraints=critical,CA:FALSE\n"
         "keyUsage=critical,digitalSignature\n"
@@ -809,6 +852,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         "subjectAltName=DNS:localhost,IP:127.0.0.1\n",
         encoding="utf-8",
     )
+
     _openssl(
         tools,
         [
@@ -838,6 +882,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
     ocsp_resp_pem = work / "ocsp_deleg.pem"
     ocsp_resp_ext = work / "ocsp_deleg.ext"
     _gen_key(tools, "ecdsa-p256", ocsp_resp_key, work)
+
     _openssl(
         tools,
         [
@@ -852,6 +897,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         ],
         work,
     )
+
     ocsp_resp_ext.write_text(
         "basicConstraints=critical,CA:FALSE\n"
         "keyUsage=critical,digitalSignature\n"
@@ -859,6 +905,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         "noCheck=ignored\n",
         encoding="utf-8",
     )
+
     _openssl(
         tools,
         [
@@ -889,10 +936,12 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
     idx_good = work / "ocsp_index_good.txt"
     idx_rev = work / "ocsp_index_rev.txt"
     idx_good.write_text("V\t350101000000Z\t\t4242\tunknown\t/CN=localhost\n", encoding="utf-8")
+
     idx_rev.write_text(
         "R\t350101000000Z\t250101000000Z\t4242\tunknown\t/CN=localhost\n",
         encoding="utf-8",
     )
+
     _openssl(
         tools,
         [
@@ -907,6 +956,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         ],
         work,
     )
+
     _openssl(
         tools,
         [
@@ -928,6 +978,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         ],
         work,
     )
+
     _openssl(
         tools,
         [
@@ -949,6 +1000,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         ],
         work,
     )
+
     _openssl(
         tools,
         [
@@ -1020,6 +1072,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         addr_ocsp = _read_listen_addr(srv_ocsp, "openssl-cli -status -> carbyne-srv")
         cli_ocsp = subprocess.run(
@@ -1046,6 +1099,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
             timeout=15,
             check=False,
         )
+
         srv_o_out, srv_o_err = srv_ocsp.communicate(timeout=10)
         cli_txt = cli_ocsp.stdout.decode(errors="replace")
         if (
@@ -1058,6 +1112,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
                 f"openssl s_client -status -> carbyne-srv failed:\n{cli_txt}\n"
                 f"{cli_ocsp.stderr.decode(errors='replace')}\n{srv_o_out}\n{srv_o_err}"
             )
+
         print(
             "  PASS: openssl-cli (-status) -> carbyne-srv [OCSP stapling verified by OpenSSL 3.5]"
         )
@@ -1090,6 +1145,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
             stderr=subprocess.PIPE,
             text=True,
         )
+
         try:
             addr_cc = _read_listen_addr(srv_cc, f"rfc8879-{comp_alg}")
             cli_cc = subprocess.run(
@@ -1118,6 +1174,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
                 timeout=15,
                 check=False,
             )
+
             srv_cc_out, srv_cc_err = srv_cc.communicate(timeout=10)
             if (
                 cli_cc.returncode != 0
@@ -1130,6 +1187,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
                     f"RFC 8879 {comp_alg} + OCSP + mTLS failed:\n"
                     f"cli: {cli_cc.stdout}\n{cli_cc.stderr}\nsrv: {srv_cc_out}\n{srv_cc_err}"
                 )
+
             print(
                 f"  PASS: carbyne-cli <-> carbyne-srv [RFC 8879 {comp_alg} CompressedCertificate "
                 "+ OCSP + mTLS + 64KiB]"
@@ -1281,6 +1339,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
     env = dict(os.environ)
     env["GOCACHE"] = str(work / "gocache")
     env["GOPATH"] = str(work / "gopath")
+
     subprocess.run(
         [tools.go, "build", "-o", str(go_bin), str(go_src)],
         cwd=work,
@@ -1333,6 +1392,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
             stderr=subprocess.PIPE,
             text=True,
         )
+
         try:
             addr = _read_listen_addr(srv, label)
             cli = subprocess.run(
@@ -1355,10 +1415,12 @@ def _gate2_go(tools: Tools, work: Path) -> None:
                 timeout=15,
                 check=False,
             )
+
             if cli.returncode != 0 or "CLIENT_OK" not in cli.stdout or expect not in cli.stdout:
                 raise ScriptError(
                     f"[{label}] failed (exit {cli.returncode}):\n{cli.stdout}\n{cli.stderr}"
                 )
+
             hs = next((ln for ln in cli.stdout.splitlines() if ln.startswith("HANDSHAKE ")), "")
             print(f"  PASS: {label} ({hs})")
         finally:
@@ -1388,6 +1450,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         addr_go_res = _read_listen_addr(srv_go_res, "carbyne-cli --resume -> go-srv")
         cli_go_res = subprocess.run(
@@ -1410,10 +1473,12 @@ def _gate2_go(tools: Tools, work: Path) -> None:
             timeout=15,
             check=False,
         )
+
         if cli_go_res.returncode != 0 or "resumed=1" not in cli_go_res.stdout:
             raise ScriptError(
                 f"carbyne-cli --resume -> go-srv failed:\n{cli_go_res.stdout}\n{cli_go_res.stderr}"
             )
+
         print("  PASS: carbyne-cli --resume -> go-srv [1-RTT psk_dhe_ke X25519MLKEM768]")
     finally:
         if srv_go_res.poll() is None:
@@ -1440,6 +1505,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         addr = _read_listen_addr(srv, "go-cli -> carbyne-srv")
         cli = subprocess.run(
@@ -1462,6 +1528,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
             timeout=15,
             check=False,
         )
+
         srv_out, srv_err = srv.communicate(timeout=10)
         if (
             cli.returncode != 0
@@ -1474,6 +1541,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
                 f"go-cli -> carbyne-srv failed:\ncli: {cli.stdout}\n{cli.stderr}\n"
                 f"srv: {srv_out}\n{srv_err}"
             )
+
         print("  PASS: go-cli (-resume) -> carbyne-srv [1-RTT psk_dhe_ke X25519MLKEM768 + 64KiB]")
     finally:
         if srv.poll() is None:
@@ -1501,6 +1569,7 @@ def _gate3a_carbyne_cli_vs_python_srv(tools: Tools, certs: CertBundle) -> None:
                     data = tls.recv(4096)
                     if not data:
                         break
+
                     tls.sendall(data)
         except BaseException as exc:  # noqa: BLE001
             srv_err.append(exc)
@@ -1528,12 +1597,14 @@ def _gate3a_carbyne_cli_vs_python_srv(tools: Tools, certs: CertBundle) -> None:
         timeout=15,
         check=False,
     )
+
     t.join(timeout=5)
     if cli.returncode != 0 or "CLIENT_OK" not in cli.stdout or srv_err:
         raise ScriptError(
             f"carbyne-cli -> python-ssl-srv failed (exit {cli.returncode}):\n"
             f"{cli.stdout}\n{cli.stderr}\nsrv_err={srv_err}"
         )
+
     hs = next((ln for ln in cli.stdout.splitlines() if ln.startswith("HANDSHAKE ")), "")
     print(f"  PASS: carbyne-cli -> python-ssl-srv [64KiB + ALPN h2] ({hs})")
 
@@ -1558,6 +1629,7 @@ def _gate3b_python_cli_vs_carbyne_srv(tools: Tools, work: Path) -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         host_port = _read_listen_addr(srv, "python-ssl-cli -> carbyne-srv")
         host, port_s = host_port.rsplit(":", 1)
@@ -1568,6 +1640,7 @@ def _gate3b_python_cli_vs_carbyne_srv(tools: Tools, work: Path) -> None:
         cli_ctx.set_alpn_protocols(["http/1.1"])
         payload = (b"PYTHON_3_14_SSL_TO_CARBYNE_TLS_" * 2048)[:65536]
         saved_session = None
+
         for attempt in range(2):
             with (
                 socket.create_connection((host, int(port_s)), timeout=10) as raw,
@@ -1579,9 +1652,11 @@ def _gate3b_python_cli_vs_carbyne_srv(tools: Tools, work: Path) -> None:
             ):
                 if attempt == 1 and tls.session_reused is not True:
                     raise ScriptError("Python ssl expected session_reused == True on attempt 1")
+
                 alpn = tls.selected_alpn_protocol()
                 if alpn != "http/1.1":
                     raise ScriptError(f"unexpected ALPN from carbyne-tls: {alpn!r}")
+
                 recvd = bytearray()
                 for off in range(0, len(payload), 4096):
                     chunk = payload[off : off + 4096]
@@ -1590,16 +1665,21 @@ def _gate3b_python_cli_vs_carbyne_srv(tools: Tools, work: Path) -> None:
                         part = tls.recv(4096)
                         if not part:
                             raise ScriptError("unexpected EOF from carbyne-tls server")
+
                         recvd.extend(part)
+
                 if bytes(recvd) != payload:
                     raise ScriptError("Python ssl echo mismatch")
+
                 saved_session = tls.session
                 tls.unwrap()
+
         srv_out, srv_err_s = srv.communicate(timeout=10)
         if srv.returncode != 0 or "SERVER_OK" not in srv_out or "resumed=1" not in srv_out:
             raise ScriptError(
                 f"carbyne-tls server failed for Python client:\n{srv_out}\n{srv_err_s}"
             )
+
         hs_srv = [ln for ln in srv_out.splitlines() if ln.startswith("HANDSHAKE ")][-1]
         print(
             "  PASS: python-ssl-cli -> carbyne-srv "
@@ -1615,6 +1695,7 @@ def _gate3_python_ssl(tools: Tools, work: Path) -> None:
     print(
         f"[Gate 3] Python {platform.python_version()} `ssl` bidirectional live TLS 1.3 interop..."
     )
+
     c_ed = _gen_openssl_chain(tools, work, CertSpec("py_ed", "ED25519"))
     _gate3a_carbyne_cli_vs_python_srv(tools, c_ed)
     _gate3b_python_cli_vs_carbyne_srv(tools, work)
@@ -1638,6 +1719,7 @@ def _arm64_tls_memcheck_cmd(arm64_bin: Path) -> tuple[list[str], dict[str, str]]
     memcheck = vg_lib / "memcheck-arm64-linux"
     if not memcheck.is_file():
         raise ScriptError(f"missing Arm64 Valgrind memcheck tool at {memcheck}")
+
     env["VALGRIND_LIB"] = str(vg_lib)
     env["VALGRIND_LAUNCHER"] = str(vg_bin)
     return [
@@ -1664,11 +1746,13 @@ def _gate4_ctgrind(tools: Tools) -> None:
         text=True,
         check=False,
     )
+
     if canary.returncode != CTGRIND_CANARY_EXIT:
         raise ScriptError(
             f"x86_64 tls ctgrind canary failed to fire (got exit {canary.returncode}, "
             f"expected {CTGRIND_CANARY_EXIT})"
         )
+
     audit = subprocess.run(
         [
             tools.valgrind,
@@ -1681,6 +1765,7 @@ def _gate4_ctgrind(tools: Tools) -> None:
         text=True,
         check=False,
     )
+
     if audit.returncode != 0 or "tls ctgrind ok" not in audit.stdout:
         raise ScriptError(
             f"x86_64 tls ctgrind audit failed (exit {audit.returncode}):\n{audit.stderr}"
@@ -1694,11 +1779,13 @@ def _gate4_ctgrind(tools: Tools) -> None:
         text=True,
         check=False,
     )
+
     if arm_canary.returncode != CTGRIND_CANARY_EXIT:
         raise ScriptError(
             f"aarch64 tls ctgrind canary failed to fire (got exit {arm_canary.returncode}, "
             f"expected {CTGRIND_CANARY_EXIT})"
         )
+
     arm_audit = subprocess.run(
         [*arm_cmd, "--ctgrind"],
         env=arm_env,
@@ -1706,10 +1793,12 @@ def _gate4_ctgrind(tools: Tools) -> None:
         text=True,
         check=False,
     )
+
     if arm_audit.returncode != 0 or "tls ctgrind ok" not in arm_audit.stdout:
         raise ScriptError(
             f"aarch64 tls ctgrind audit failed (exit {arm_audit.returncode}):\n{arm_audit.stderr}"
         )
+
     print(
         "  PASS: x86_64 + aarch64 ctgrind canaries fired (exit 99) and TLS audits "
         "reported 0 errors from 0 contexts"
@@ -1730,9 +1819,11 @@ def _build_http_server_bin() -> Path:
             "carbyne_http_server",
         ]
     )
+
     bin_path = REPO_ROOT / "target" / HOST_TARGET / "release" / "carbyne_http_server"
     if not bin_path.is_file():
         raise ScriptError(f"missing carbyne_http_server binary at {bin_path}")
+
     return bin_path
 
 
@@ -1741,6 +1832,7 @@ def _gate5a_python_https(port: int, ca_pem: Path) -> None:
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.check_hostname = True
     conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=10)
+
     try:
         conn.request("GET", "/health", headers={"Host": "localhost"})
         r1 = conn.getresponse()
@@ -1760,12 +1852,14 @@ def _gate5a_python_https(port: int, ca_pem: Path) -> None:
             "/health",
             headers={"Host": "localhost", "X-Forwarded-For": "198.51.100.7"},
         )
+
         r3 = conn.getresponse()
         _ = r3.read()
         if r3.status != http.HTTPStatus.FORBIDDEN:
             raise ScriptError(f"expected 403 from --allow-cidr LPM check, got {r3.status}")
     finally:
         conn.close()
+
     print("  PASS: python-https -> carbyne_http_server [PQ TLS 1.3 + HTTP/1.1 + IpPrefixTrie 403]")
 
 
@@ -1773,6 +1867,7 @@ def _gate5b_go_http2(tools: Tools, work: Path, port: int, ca_pem: Path) -> None:
     go_dir = work / "go_https"
     go_dir.mkdir(exist_ok=True)
     (go_dir / "go.mod").write_text("module carbyne_https_check\n\ngo 1.24\n", encoding="utf-8")
+
     (go_dir / "main.go").write_text(
         """package main
 
@@ -1844,6 +1939,7 @@ func main() {
 """,
         encoding="utf-8",
     )
+
     go_env = dict(os.environ)
     go_env["GOCACHE"] = str(work / "gocache")
     go_res = subprocess.run(
@@ -1855,9 +1951,11 @@ func main() {
         timeout=30,
         check=False,
     )
+
     if go_res.returncode != 0 or "GO_HTTPS_OK" not in go_res.stdout:
         msg = f"Go HTTPS/2 check failed (rc={go_res.returncode}):\n{go_res.stdout}\n{go_res.stderr}"
         raise ScriptError(msg)
+
     print(f"  PASS: go-http2 -> carbyne_http_server [{go_res.stdout.strip()}]")
 
 
@@ -1866,6 +1964,7 @@ def _gate5_live_https_server(tools: Tools, work: Path) -> None:
         "[Gate 5] Live PQ-first HTTPS (`carbyne_http_server --tls`) "
         "interop vs Go HTTP/2 & Python..."
     )
+
     ca_pem = work / "carbyne_http_ca.pem"
     srv = subprocess.Popen(
         [
@@ -1884,9 +1983,11 @@ def _gate5_live_https_server(tools: Tools, work: Path) -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
+
     try:
         if srv.stdout is None:
             raise ScriptError("carbyne_http_server stdout pipe unavailable")
+
         line = srv.stdout.readline().strip()
         prefix = "carbyne_http_server listening on https://127.0.0.1:"
         if not line.startswith(prefix):
@@ -1894,6 +1995,7 @@ def _gate5_live_https_server(tools: Tools, work: Path) -> None:
             raise ScriptError(
                 f"carbyne_http_server failed to start: stdout={line!r} stderr={err!r}"
             )
+
         port = int(line.removeprefix(prefix))
 
         _gate5a_python_https(port, ca_pem)
@@ -1904,6 +2006,7 @@ def _gate5_live_https_server(tools: Tools, work: Path) -> None:
         if srv.returncode != 0:
             msg = f"carbyne_http_server failed graceful SIGTERM (rc={srv.returncode}):\n{srv_err}"
             raise ScriptError(msg)
+
         print("  PASS: carbyne_http_server graceful SIGTERM drain (rc=0)")
     finally:
         if srv.poll() is None:
@@ -1916,6 +2019,7 @@ def _gate6_differential_and_stateful_fuzz() -> None:
         "[Gate 6] Structure-aware X.509 differential fuzz (10k vs OpenSSL/Go) "
         "+ stateful TLS 1.3 fuzz (25k)..."
     )
+
     fuzz_script = REPO_ROOT / "scripts" / "fuzz_x509_tls.py"
     res = run_cmd(
         [
@@ -1927,6 +2031,7 @@ def _gate6_differential_and_stateful_fuzz() -> None:
             "25000",
         ]
     )
+
     for line in res.stdout.splitlines():
         if line.strip():
             print(line)
@@ -1942,6 +2047,7 @@ def main() -> int:
         arm64_interop=arm64_interop_bin,
         http_server=_build_http_server_bin(),
     )
+
     with tempfile.TemporaryDirectory(prefix="carbyne_tls_interop_") as tmp:
         work = Path(tmp)
         _gate1_openssl(tools, work)

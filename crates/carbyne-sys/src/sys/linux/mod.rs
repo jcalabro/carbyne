@@ -24,48 +24,64 @@ use super::{Errno, Fd, PageFaults};
 
 #[cfg(not(miri))]
 pub const PROT_NONE: usize = 0x0;
+
 #[cfg(not(miri))]
 pub const PROT_READ: usize = 0x1;
+
 #[cfg(not(miri))]
 pub const PROT_WRITE: usize = 0x2;
 
 #[cfg(not(miri))]
 const MAP_SHARED: usize = 0x01;
+
 #[cfg(not(miri))]
 const MAP_PRIVATE: usize = 0x02;
+
 #[cfg(not(miri))]
 const MAP_ANONYMOUS: usize = 0x20;
+
 #[cfg(not(miri))]
 const MAP_POPULATE: usize = 0x0000_8000;
+
 #[cfg(not(miri))]
 pub const MAP_HUGETLB: usize = 0x0004_0000;
+
 #[cfg(not(miri))]
 pub const MAP_HUGE_2MB: usize = 21 << 26;
+
 #[cfg(not(miri))]
 pub const MAP_HUGE_1GB: usize = 30 << 26;
 
 #[cfg(not(miri))]
 pub const MADV_HUGEPAGE: usize = 14;
+
 #[cfg(not(miri))]
 pub const MADV_DONTDUMP: usize = 16;
+
 #[cfg(not(miri))]
 pub const MADV_POPULATE_WRITE: usize = 23;
 
 #[cfg(not(miri))]
 const O_RDWR: u64 = 0o2;
+
 #[cfg(not(miri))]
 const O_NONBLOCK: usize = 0o4000;
+
 #[cfg(not(miri))]
 const O_CLOEXEC: usize = 0o2_000_000;
+
 #[cfg(not(miri))]
 const AT_FDCWD_RAW: i32 = -100;
 
 #[cfg(not(miri))]
 const MLOCK_ONFAULT: usize = 0x01;
+
 #[cfg(not(miri))]
 const CLOCK_REALTIME: usize = 0;
+
 #[cfg(not(miri))]
 const CLOCK_MONOTONIC: usize = 1;
+
 #[cfg(not(miri))]
 const RUSAGE_SELF: usize = 0;
 
@@ -386,6 +402,7 @@ pub unsafe fn mprotect_region(ptr: NonNull<u8>, len: usize, prot: usize) -> Resu
             Arg::int(prot),
         )
     };
+
     let _ = decode(ret)?;
     Ok(())
 }
@@ -413,6 +430,7 @@ pub unsafe fn madvise_region(ptr: NonNull<u8>, len: usize, advice: usize) -> Res
             Arg::int(advice),
         )
     };
+
     let _ = decode(ret)?;
     Ok(())
 }
@@ -450,6 +468,7 @@ pub unsafe fn mlock_region(ptr: NonNull<u8>, len: usize, on_fault: bool) -> Resu
             let legacy = unsafe {
                 arch::syscall2(arch::SYS_MLOCK, Arg::mut_ptr(ptr.as_ptr()), Arg::int(len))
             };
+
             let _ = decode(legacy)?;
             Ok(())
         }
@@ -591,6 +610,7 @@ impl OsClockSource {
                 // initial stack, so `AT_SYSINFO_EHDR` points to the kernel's immutable vDSO image.
                 unsafe { vdso::resolve_clock_gettime(ehdr) }
             });
+
             Self { vdso_fn }
         }
 
@@ -600,6 +620,7 @@ impl OsClockSource {
                 // SAFETY: Exercises the full vDSO ELF64 parser under Miri when `AT_SYSINFO_EHDR` is present.
                 let _ = unsafe { vdso::resolve_clock_gettime_offset(ehdr) };
             }
+
             Self {}
         }
     }
@@ -630,9 +651,11 @@ impl OsClockSource {
                     .wrapping_mul(1_000_000_000)
                     .wrapping_add(u64::from(nsecs)));
             }
+
             if secs < 0 {
                 return Err(Errno::EINVAL);
             }
+
             secs_u64
                 .checked_mul(1_000_000_000)
                 .and_then(|base| base.checked_add(u64::from(nsecs)))
@@ -693,6 +716,7 @@ fn read_clock(
                 Arg::mut_ptr(&raw mut ts),
             )
         };
+
         let _ = decode(ret)?;
     }
 
@@ -758,6 +782,7 @@ pub fn getrandom(buf: &mut [u8]) -> Result<usize, Errno> {
                 Arg::int(0),
             )
         };
+
         decode(ret)
     }
 
@@ -866,6 +891,7 @@ pub fn page_fault_counts() -> Result<PageFaults, Errno> {
                 Arg::mut_ptr(&raw mut ru),
             )
         };
+
         let _ = decode(ret)?;
 
         let minor = u64::try_from(ru.ru_minflt).map_err(|_| Errno::EINVAL)?;
@@ -896,9 +922,11 @@ pub fn mmap_shared_fd(len: usize, fd: Fd, offset: u64) -> Result<NonNull<u8>, Er
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     if len == 0 {
         return Err(Errno::EINVAL);
     }
+
     let prot = PROT_READ | PROT_WRITE;
     let flags = MAP_SHARED | MAP_POPULATE;
     let fd_isize = fd.as_raw() as isize;
@@ -927,6 +955,7 @@ pub fn close_fd(fd: Fd) -> Result<(), Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     #[cfg(not(miri))]
     {
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
@@ -937,6 +966,7 @@ pub fn close_fd(fd: Fd) -> Result<(), Errno> {
             Err(err) => Err(err),
         }
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -949,9 +979,11 @@ pub fn read_fd(fd: Fd, buf: &mut [u8]) -> Result<usize, Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     if buf.is_empty() {
         return Ok(0);
     }
+
     #[cfg(not(miri))]
     {
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
@@ -964,8 +996,10 @@ pub fn read_fd(fd: Fd, buf: &mut [u8]) -> Result<usize, Errno> {
                 Arg::int(buf.len()),
             )
         };
+
         decode(ret)
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -978,9 +1012,11 @@ pub fn ftruncate_fd(fd: Fd, len: u64) -> Result<(), Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     if len > isize::MAX as u64 {
         return Err(Errno::EFBIG);
     }
+
     #[cfg(not(miri))]
     {
         let raw_fd = fd.as_raw().cast_unsigned() as usize;
@@ -992,9 +1028,11 @@ pub fn ftruncate_fd(fd: Fd, len: u64) -> Result<(), Errno> {
                 Arg::int(len as usize),
             )
         };
+
         let _ = decode(ret)?;
         Ok(())
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -1016,6 +1054,7 @@ pub fn eventfd_create() -> Result<Fd, Errno> {
         let fd_num = decode(ret)?;
         Ok(Fd::from_raw(fd_num as i32))
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -1037,9 +1076,11 @@ pub fn pipe_nonblock() -> Result<(Fd, Fd), Errno> {
                 Arg::int(flags),
             )
         };
+
         let _ = decode(ret)?;
         Ok((Fd::from_raw(fds[0]), Fd::from_raw(fds[1])))
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -1064,9 +1105,11 @@ pub fn pipe_cloexec() -> Result<(Fd, Fd), Errno> {
                 Arg::int(flags),
             )
         };
+
         let _ = decode(ret)?;
         Ok((Fd::from_raw(fds[0]), Fd::from_raw(fds[1])))
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -1083,6 +1126,7 @@ pub fn current_pid() -> u32 {
         let ret = unsafe { arch::syscall0(arch::SYS_GETPID) };
         ret.cast_unsigned() as u32
     }
+
     #[cfg(miri)]
     {
         1
@@ -1099,6 +1143,7 @@ pub fn parent_pid() -> u32 {
         let ret = unsafe { arch::syscall0(arch::SYS_GETPPID) };
         ret.cast_unsigned() as u32
     }
+
     #[cfg(miri)]
     {
         0
@@ -1122,9 +1167,11 @@ pub fn block_signals(set: clone::SigSet) -> Result<clone::SigSet, Errno> {
                 Arg::int(8),
             )
         };
+
         let _ = decode(ret)?;
         Ok(prev)
     }
+
     #[cfg(miri)]
     {
         let _ = set;
@@ -1147,6 +1194,7 @@ pub fn signalfd_open_or_update(existing: Option<Fd>, mask: clone::SigSet) -> Res
             Some(_) => return Err(Errno::EBADF),
             None => usize::MAX, // `(unsigned int)-1` / `-1isize as usize`
         };
+
         let flags = O_CLOEXEC | O_NONBLOCK;
         // SAFETY: `mask` is a valid 8-byte `kernel_sigset_t` on stack.
         let ret = unsafe {
@@ -1158,9 +1206,11 @@ pub fn signalfd_open_or_update(existing: Option<Fd>, mask: clone::SigSet) -> Res
                 Arg::int(flags),
             )
         };
+
         let raw = decode(ret)?;
         Ok(Fd::from_raw(raw as i32))
     }
+
     #[cfg(miri)]
     {
         let _ = (existing, mask);
@@ -1174,6 +1224,7 @@ pub fn send_signal_pid(pid: u32, signo: u32) -> Result<(), Errno> {
     if pid == 0 || signo == 0 || signo > 64 {
         return Err(Errno::EINVAL);
     }
+
     #[cfg(not(miri))]
     {
         // SAFETY: `kill(pid, sig)` takes two integer arguments.
@@ -1184,9 +1235,11 @@ pub fn send_signal_pid(pid: u32, signo: u32) -> Result<(), Errno> {
                 Arg::int(signo as usize),
             )
         };
+
         let _ = decode(ret)?;
         Ok(())
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -1199,6 +1252,7 @@ pub fn send_signal_thread(group_pid: u32, thread_id: u32, signo: u32) -> Result<
     if group_pid == 0 || thread_id == 0 || signo == 0 || signo > 64 {
         return Err(Errno::EINVAL);
     }
+
     #[cfg(not(miri))]
     {
         // SAFETY: `tgkill(tgid, tid, sig)` takes three integer arguments.
@@ -1210,9 +1264,11 @@ pub fn send_signal_thread(group_pid: u32, thread_id: u32, signo: u32) -> Result<
                 Arg::int(signo as usize),
             )
         };
+
         let _ = decode(ret)?;
         Ok(())
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -1226,6 +1282,7 @@ pub fn pidfd_send_signal(pidfd: Fd, signo: u32) -> Result<(), Errno> {
     if pidfd.as_raw() < 0 || signo == 0 || signo > 64 {
         return Err(Errno::EINVAL);
     }
+
     #[cfg(not(miri))]
     {
         let raw_fd = pidfd.as_raw().cast_unsigned() as usize;
@@ -1239,9 +1296,11 @@ pub fn pidfd_send_signal(pidfd: Fd, signo: u32) -> Result<(), Errno> {
                 Arg::int(0),
             )
         };
+
         let _ = decode(ret)?;
         Ok(())
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)
@@ -1255,6 +1314,7 @@ pub fn waitid_pidfd(pidfd: Fd, nohang: bool) -> Result<Option<clone::ChildExitSt
     if pidfd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     #[cfg(not(miri))]
     {
         const P_PIDFD: usize = 3;
@@ -1271,6 +1331,7 @@ pub fn waitid_pidfd(pidfd: Fd, nohang: bool) -> Result<Option<clone::ChildExitSt
         let raw_fd = pidfd.as_raw().cast_unsigned() as usize;
         let opts = WEXITED | WALL | if nohang { WNOHANG } else { 0 };
         let mut siginfo = SigInfoBuf([0u8; 128]);
+
         loop {
             // SAFETY: `siginfo` is a 128-byte, 8-byte aligned writable `siginfo_t` on stack.
             let ret = unsafe {
@@ -1283,6 +1344,7 @@ pub fn waitid_pidfd(pidfd: Fd, nohang: bool) -> Result<Option<clone::ChildExitSt
                     Arg::mut_ptr(core::ptr::null_mut::<u8>()),
                 )
             };
+
             match decode(ret) {
                 Ok(_) => break,
                 Err(Errno::EINTR) => {}
@@ -1294,6 +1356,7 @@ pub fn waitid_pidfd(pidfd: Fd, nohang: bool) -> Result<Option<clone::ChildExitSt
         if si_signo == 0 {
             return Ok(None);
         }
+
         let si_code =
             i32::from_ne_bytes([siginfo.0[8], siginfo.0[9], siginfo.0[10], siginfo.0[11]]);
         let si_status =
@@ -1307,6 +1370,7 @@ pub fn waitid_pidfd(pidfd: Fd, nohang: bool) -> Result<Option<clone::ChildExitSt
             Err(Errno::EPROTO)
         }
     }
+
     #[cfg(miri)]
     {
         let _ = nohang;
@@ -1340,12 +1404,14 @@ pub(crate) fn reap_pid_blocking(pid: u32) {
                     Arg::mut_ptr(core::ptr::null_mut::<u8>()),
                 )
             };
+
             match decode(ret) {
                 Err(Errno::EINTR) => {}
                 Ok(_) | Err(_) => break,
             }
         }
     }
+
     #[cfg(miri)]
     {
         let _ = pid;
@@ -1446,6 +1512,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                 Arg::int(clone::CLONE_ARGS_SIZE_VER0),
             )
         };
+
         let mut used_fallback_no_pidfd = false;
         let child_res = match decode(ret) {
             Ok(pid) => Ok(pid),
@@ -1462,6 +1529,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                         Arg::int(0),
                     )
                 };
+
                 match decode(fb_ret) {
                     Ok(pid) => Ok(pid),
                     Err(Errno::EINVAL | Errno::ENOSYS) => {
@@ -1477,6 +1545,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                                 Arg::int(0),
                             )
                         };
+
                         decode(plain_ret)
                     }
                     Err(err) => Err(err),
@@ -1508,9 +1577,11 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                             Arg::int(sig as usize),
                         )
                     };
+
                     if let Err(e) = decode(pr) {
                         return e;
                     }
+
                     if parent_pid() != expected_ppid {
                         exit_group(128 + (sig as i32));
                     }
@@ -1524,6 +1595,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                     if cwd.as_raw() < 0 {
                         return Errno::EBADF;
                     }
+
                     // SAFETY: `fchdir(fd)` takes one unsigned fd argument.
                     let fc = unsafe {
                         arch::syscall1(
@@ -1531,6 +1603,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                             Arg::int(cwd.as_raw().cast_unsigned() as usize),
                         )
                     };
+
                     if let Err(e) = decode(fc) {
                         return e;
                     }
@@ -1542,9 +1615,11 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                     if fd < 0 {
                         return Ok(fd);
                     }
+
                     if fd >= 3 {
                         return Ok(fd);
                     }
+
                     // SAFETY: `fcntl(fd, F_DUPFD_CLOEXEC, 3)` takes three integer arguments.
                     let r = unsafe {
                         arch::syscall3(
@@ -1554,6 +1629,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                             Arg::int(3),
                         )
                     };
+
                     decode(r).map(|v| v as i32)
                 };
 
@@ -1561,6 +1637,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                     Ok(fd) => fd,
                     Err(e) => return e,
                 };
+
                 err_report_fd = Fd::from_raw(safe_err_tx);
                 let safe_exec_dfd = if spec.exec_dfd >= 0 {
                     match dup_above_2(spec.exec_dfd) {
@@ -1576,6 +1653,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                     (1i32, spec.stdout_fd),
                     (2i32, spec.stderr_fd),
                 ];
+
                 let mut safe_sources = [-1i32; 3];
                 for (i, &(_target_fd, src_opt)) in targets.iter().enumerate() {
                     if let Some(src_fd) = src_opt {
@@ -1583,11 +1661,13 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                         if raw_s < 0 {
                             return Errno::EBADF;
                         }
+
                         // Relocate above 2 (also clears `O_CLOEXEC` if `raw_s == target_fd`).
                         let relocated = match dup_above_2(raw_s) {
                             Ok(fd) => fd,
                             Err(e) => return e,
                         };
+
                         if let Some(slot) = safe_sources.get_mut(i) {
                             *slot = relocated;
                         }
@@ -1606,6 +1686,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                                 Arg::int(0),
                             )
                         };
+
                         if let Err(e) = decode(dr) {
                             return e;
                         }
@@ -1624,6 +1705,7 @@ pub fn spawn_execveat_pidfd(spec: &RawProcessSpawnSpec<'_>) -> Result<(u32, Fd, 
                         Arg::int(spec.exec_flags as usize),
                     )
                 };
+
                 match decode(ex_ret) {
                     Ok(_) => Errno::EINVAL,
                     Err(e) => e,
@@ -1691,6 +1773,7 @@ pub fn openat2_raw(
         mode,
         resolve,
     };
+
     // SAFETY: `path` is a valid NUL-terminated `CStr` and `how` is a valid 24-byte `open_how`.
     let ret = unsafe {
         arch::syscall4_ro(
@@ -1701,6 +1784,7 @@ pub fn openat2_raw(
             Arg::int(size_of::<RawOpenHow>()),
         )
     };
+
     let raw = decode(ret)?;
     Ok(Fd::from_raw(raw as i32))
 }
@@ -1719,6 +1803,7 @@ pub fn mkdirat_raw(dir_fd: i32, path: &CStr, mode: u32) -> Result<(), Errno> {
             Arg::int(mode as usize),
         )
     };
+
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1737,6 +1822,7 @@ pub fn unlinkat_raw(dir_fd: i32, path: &CStr, flags: u32) -> Result<(), Errno> {
             Arg::int(flags as usize),
         )
     };
+
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1755,6 +1841,7 @@ pub fn symlinkat_raw(target: &CStr, new_dir_fd: i32, link: &CStr) -> Result<(), 
             Arg::ptr(link.as_ptr()),
         )
     };
+
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1776,6 +1863,7 @@ pub fn socket_raw(domain: usize, ty: usize, protocol: usize) -> Result<Fd, Errno
             Arg::int(protocol),
         )
     };
+
     Ok(Fd::from_raw(decode(ret)? as i32))
 }
 
@@ -1786,6 +1874,7 @@ pub fn setsockopt_raw(fd: Fd, level: usize, optname: usize, val: &[u8]) -> Resul
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `val` is readable for `val.len()` bytes.
     let ret = unsafe {
@@ -1798,6 +1887,7 @@ pub fn setsockopt_raw(fd: Fd, level: usize, optname: usize, val: &[u8]) -> Resul
             Arg::int(val.len()),
         )
     };
+
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1809,6 +1899,7 @@ pub fn bind_raw(fd: Fd, addr: &[u8]) -> Result<(), Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `addr` is readable for `addr.len()` bytes.
     let ret = unsafe {
@@ -1819,6 +1910,7 @@ pub fn bind_raw(fd: Fd, addr: &[u8]) -> Result<(), Errno> {
             Arg::int(addr.len()),
         )
     };
+
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1830,6 +1922,7 @@ pub fn listen_raw(fd: Fd, backlog: u32) -> Result<(), Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `listen(fd, backlog)` takes two integer arguments.
     let ret = unsafe {
@@ -1839,6 +1932,7 @@ pub fn listen_raw(fd: Fd, backlog: u32) -> Result<(), Errno> {
             Arg::int(backlog as usize),
         )
     };
+
     let _ = decode(ret)?;
     Ok(())
 }
@@ -1850,6 +1944,7 @@ pub fn getsockname_raw(fd: Fd, out: &mut [u8]) -> Result<u32, Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     let mut addrlen = u32::try_from(out.len()).unwrap_or(u32::MAX);
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `out` is writable for `addrlen` bytes and `addrlen` is writable on stack.
@@ -1861,6 +1956,7 @@ pub fn getsockname_raw(fd: Fd, out: &mut [u8]) -> Result<u32, Errno> {
             Arg::mut_ptr(&raw mut addrlen),
         )
     };
+
     let _ = decode(ret)?;
     Ok(addrlen)
 }
@@ -1872,6 +1968,7 @@ pub fn getpeername_raw(fd: Fd, out: &mut [u8]) -> Result<u32, Errno> {
     if fd.as_raw() < 0 {
         return Err(Errno::EBADF);
     }
+
     let mut addrlen = u32::try_from(out.len()).unwrap_or(u32::MAX);
     let raw_fd = fd.as_raw().cast_unsigned() as usize;
     // SAFETY: `out` is writable for `addrlen` bytes and `addrlen` is writable on stack.
@@ -1883,6 +1980,7 @@ pub fn getpeername_raw(fd: Fd, out: &mut [u8]) -> Result<u32, Errno> {
             Arg::mut_ptr(&raw mut addrlen),
         )
     };
+
     let _ = decode(ret)?;
     Ok(addrlen)
 }
@@ -1907,6 +2005,7 @@ pub unsafe fn io_uring_setup_raw(entries: u32, params_ptr: *mut u8) -> Result<Fd
             Arg::mut_ptr(params_ptr),
         )
     };
+
     let raw = decode(ret)?;
     Ok(Fd::from_raw(raw as i32))
 }
@@ -1938,6 +2037,7 @@ pub unsafe fn io_uring_enter_raw(
             Arg::int(argsz),
         )
     };
+
     decode(ret)
 }
 
@@ -1964,6 +2064,7 @@ pub unsafe fn io_uring_register_raw(
             Arg::int(nr_args),
         )
     };
+
     decode(ret)
 }
 
@@ -1979,6 +2080,7 @@ pub fn open_dev_null_rdwr() -> Result<Fd, Errno> {
             0,
         )
     }
+
     #[cfg(miri)]
     {
         Err(Errno::ENOSYS)

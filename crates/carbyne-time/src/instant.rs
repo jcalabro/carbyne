@@ -222,6 +222,7 @@ impl UnixTimestamp {
         if subsec_nanos >= NANOS_PER_SEC_U32 {
             return None;
         }
+
         Some(Self { secs, subsec_nanos })
     }
 
@@ -281,6 +282,7 @@ impl UnixTimestamp {
         let Some(s1) = self.secs.checked_add(add_secs) else {
             return None;
         };
+
         let Some(secs) = s1.checked_add(carry) else {
             return None;
         };
@@ -304,6 +306,7 @@ impl UnixTimestamp {
         let Some(s1) = self.secs.checked_sub(sub_secs) else {
             return None;
         };
+
         let Some(secs) = s1.checked_sub(borrow) else {
             return None;
         };
@@ -318,6 +321,7 @@ impl UnixTimestamp {
         if diff < 0 || diff > (u64::MAX as i128) {
             return None;
         }
+
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some(Duration::from_nanos(diff as u64))
     }

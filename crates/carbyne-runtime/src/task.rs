@@ -141,6 +141,7 @@ pub(crate) unsafe fn poll_erased<F: Future<Output = ()>>(
     // SAFETY: Task frames live at fixed arena addresses until dropped and are never moved.
     let fut_pin = unsafe { Pin::new_unchecked(fut_mut) };
     let res = fut_pin.poll(cx);
+
     if res.is_ready() {
         // Drop completed `F` immediately while LLVM knows the coroutine state is `Complete`
         // (constant-folding `Drop` to 0 instructions for `Copy`-capture async blocks!).
@@ -149,6 +150,7 @@ pub(crate) unsafe fn poll_erased<F: Future<Output = ()>>(
             ptr::drop_in_place(frame_ptr.cast::<F>());
         }
     }
+
     res
 }
 
@@ -175,6 +177,7 @@ impl<'a> FreeList<'a> {
             let raw = arena.alloc_zeroed::<u32>(capacity as usize)?;
             Cell::from_mut(raw).as_slice_of_cells()
         };
+
         Ok(Self {
             indices,
             top: Cell::new(0),
@@ -230,12 +233,14 @@ impl<'a> FreeList<'a> {
         if items.is_empty() {
             return;
         }
+
         let top = self.top.get() as usize;
         let end = top.wrapping_add(items.len());
         if let Some(dst) = self.indices.get(top..end) {
             for (d, &v) in dst.iter().zip(items.iter()) {
                 d.set(v);
             }
+
             self.top.set(end as u32);
         }
     }
@@ -248,10 +253,12 @@ impl<'a> FreeList<'a> {
         if count == 0 {
             return 0;
         }
+
         let top_cur = self.top.get() as usize;
         let from_free = count.min(top_cur);
         let new_top = top_cur.wrapping_sub(from_free);
         self.top.set(new_top as u32);
+
         if from_free > 0
             && let (Some(dst), Some(src)) = (
                 popped.get_mut(..from_free),
@@ -262,6 +269,7 @@ impl<'a> FreeList<'a> {
                 *d = s.get();
             }
         }
+
         let from_bump = count.wrapping_sub(from_free);
         if from_bump > 0 {
             let cur_bump = self.bump_next.get();
@@ -272,6 +280,7 @@ impl<'a> FreeList<'a> {
                 }
             }
         }
+
         count
     }
 }
@@ -330,6 +339,7 @@ impl<'a, const N: usize> SizeClassSlab<'a, N> {
                 carbyne_sys::sys::miri_mark_uninit(slot.bytes.get().cast::<u8>(), N);
             }
         }
+
         self.free.push(idx);
     }
 
@@ -338,10 +348,12 @@ impl<'a, const N: usize> SizeClassSlab<'a, N> {
         if indices.is_empty() {
             return;
         }
+
         #[cfg(miri)]
         for &idx in indices {
             self.free_raw(idx);
         }
+
         #[cfg(not(miri))]
         {
             self.free.push_batch(indices);
@@ -420,6 +432,7 @@ impl<'a> InlineTaskSlabs<'a> {
                 size_of::<F>() <= MAX_INLINE_TASK_BYTES,
                 "future exceeds 4 KiB inline shard slab limit; shrink state across .await or use Arena::carve_task_pool"
             );
+
             assert!(
                 align_of::<F>() <= TASK_SLAB_ALIGN,
                 "future alignment exceeds 64-byte task slab alignment"
@@ -464,6 +477,7 @@ impl<'a> InlineTaskSlabs<'a> {
         unsafe {
             ptr::write(raw_ptr.cast::<F>(), fut);
         }
+
         Ok((origin, slab_idx, raw_ptr))
     }
 
@@ -520,6 +534,7 @@ impl SmallBatchCursor<'_> {
         if raw_ptr.is_null() {
             return;
         }
+
         // SAFETY: `raw_ptr` has capacity `256 >= size_of::<F>()` and 64B alignment.
         unsafe {
             ptr::write(raw_ptr.cast::<F>(), fut);
@@ -531,8 +546,10 @@ impl SmallBatchCursor<'_> {
 pub(crate) struct TaskPoolCommon<'a> {
     #[cfg(miri)]
     slots_base: ptr::NonNull<u8>,
+
     free: FreeList<'a>,
     in_use: Cell<u32>,
+
     #[cfg(miri)]
     frame_stride: usize,
 }
@@ -549,11 +566,13 @@ impl TaskPoolCommon<'_> {
                     .as_ptr()
                     .add((idx as usize).wrapping_mul(self.frame_stride))
             };
+
             // SAFETY: Marks freed slot bytes uninitialized under Miri.
             unsafe {
                 carbyne_sys::sys::miri_mark_uninit(byte_ptr, self.frame_stride);
             }
         }
+
         self.free.push(idx);
         self.in_use.set(self.in_use.get().wrapping_sub(1));
     }
@@ -564,10 +583,12 @@ impl TaskPoolCommon<'_> {
         if indices.is_empty() {
             return;
         }
+
         #[cfg(miri)]
         for &idx in indices {
             self.release_slot(idx);
         }
+
         #[cfg(not(miri))]
         {
             self.free.push_batch(indices);
@@ -644,6 +665,7 @@ impl<'a, F: Future<Output = ()> + 'a> TaskPool<'a, F> {
                 let _ = probe.alloc_uninit::<TaskPoolSlot<F>>(cap)?;
                 let _ = probe.alloc_zeroed::<u32>(cap)?;
             }
+
             let _ = probe.alloc_uninit::<TaskPoolCommon<'a>>(1)?;
         }
 
@@ -655,6 +677,7 @@ impl<'a, F: Future<Output = ()> + 'a> TaskPool<'a, F> {
             // which has no validity invariants on uninitialized bytes.
             unsafe { slots_uninit.assume_init_ref() }
         };
+
         let free = FreeList::new_in(arena, capacity)?;
 
         let common = arena.alloc_val(TaskPoolCommon {
@@ -683,10 +706,12 @@ impl<'a, F: Future<Output = ()> + 'a> TaskPool<'a, F> {
         let Some(idx) = c.free.pop() else {
             return Err(FullError(fut));
         };
+
         let Some(slot) = self.slots.get(idx as usize) else {
             c.free.push(idx);
             return Err(FullError(fut));
         };
+
         c.in_use.set(c.in_use.get().wrapping_add(1));
 
         let frame_ptr = slot.frame.get().cast::<F>();
@@ -710,6 +735,7 @@ impl<'a, F: Future<Output = ()> + 'a> TaskPool<'a, F> {
         if count > 0 {
             c.in_use.set(c.in_use.get().wrapping_add(count as u32));
         }
+
         (
             PoolBatchCursor {
                 slots: self.slots,
@@ -743,6 +769,7 @@ impl<F> PoolBatchCursor<'_, F> {
         if raw_ptr.is_null() {
             return;
         }
+
         // SAFETY: Uniquely owned aligned slot for `F`.
         unsafe {
             ptr::write(raw_ptr.cast::<F>(), fut);

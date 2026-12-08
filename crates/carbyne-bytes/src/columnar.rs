@@ -13,12 +13,16 @@ use crate::{ByteBuf, ByteReader};
 pub enum ColumnarError {
     /// Destination buffer or slice lacks capacity.
     Capacity,
+
     /// Encoded stream ended prematurely.
     UnexpectedEof,
+
     /// Bit width exceeds the integer type's bit width (`> 32` for `u32`, `> 64` for `u64`).
     InvalidBitWidth,
+
     /// Input value does not fit in the requested bit width.
     ValueOutOfRange,
+
     /// Encoded stream violated format invariants (bad header, non-zero padding, overflow).
     Malformed,
 }
@@ -32,6 +36,7 @@ impl core::fmt::Display for ColumnarError {
             Self::ValueOutOfRange => "value does not fit in requested bit width",
             Self::Malformed => "malformed columnar stream",
         };
+
         f.write_str(msg)
     }
 }
@@ -53,14 +58,17 @@ fn put_varint_u64(mut v: u64, out: &mut ByteBuf<'_>) -> Result<(), ColumnarError
         if v != 0 {
             byte |= 0x80;
         }
+
         if let Some(slot) = buf.get_mut(len) {
             *slot = byte;
         }
+
         len += 1;
         if v == 0 {
             break;
         }
     }
+
     let slice = buf.get(..len).ok_or(ColumnarError::Malformed)?;
     let _ = out.put_slice(slice).map_err(|_| ColumnarError::Capacity)?;
     Ok(())
@@ -75,12 +83,15 @@ fn read_varint_u64(r: &mut ByteReader<'_>) -> Result<u64, ColumnarError> {
         if shift == 63 && b > 1 {
             return Err(ColumnarError::Malformed);
         }
+
         acc |= u64::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
             return Ok(acc);
         }
+
         shift += 7;
     }
+
     Err(ColumnarError::Malformed)
 }
 
@@ -140,6 +151,7 @@ pub fn max_bit_width_u32(values: &[u32]) -> u8 {
     for &v in values {
         or_all |= v;
     }
+
     bit_width_u32(or_all)
 }
 
@@ -151,6 +163,7 @@ pub fn max_bit_width_u64(values: &[u64]) -> u8 {
     for &v in values {
         or_all |= v;
     }
+
     bit_width_u64(or_all)
 }
 
@@ -161,6 +174,7 @@ pub const fn bitpack_encoded_len(count: usize, width: u8) -> Option<usize> {
     let Some(total_bits) = count.checked_mul(width as usize) else {
         return None;
     };
+
     Some(total_bits.div_ceil(8))
 }
 
@@ -179,6 +193,7 @@ pub fn bitpack_encode_u32(
     if width > 32 {
         return Err(ColumnarError::InvalidBitWidth);
     }
+
     let needed = bitpack_encoded_len(values.len(), width).ok_or(ColumnarError::Capacity)?;
     if out.remaining() < needed {
         return Err(ColumnarError::Capacity);
@@ -190,6 +205,7 @@ pub fn bitpack_encode_u32(
         for &v in values {
             or_all |= v;
         }
+
         if or_all > max_val {
             return Err(ColumnarError::ValueOutOfRange);
         }
@@ -234,6 +250,7 @@ pub fn bitpack_encode_u32(
             let mut bits = 0u32;
             let mut batch = [0u8; 64];
             let mut bi = 0usize;
+
             for &v in values {
                 acc |= u64::from(v) << bits;
                 bits += w;
@@ -243,18 +260,22 @@ pub fn bitpack_encode_u32(
                     if let Some(dst) = batch.get_mut(bi..bi + 4) {
                         dst.copy_from_slice(&word);
                     }
+
                     bi += 4;
                     acc >>= 32;
                     bits -= 32;
+
                     if bi == 64 {
                         if out.put_slice(&batch).is_err() {
                             out.truncate(saved);
                             return Err(ColumnarError::Capacity);
                         }
+
                         bi = 0;
                     }
                 }
             }
+
             if bits > 0 {
                 let tail_bytes = bits.div_ceil(8) as usize;
                 let bytes = acc.to_le_bytes();
@@ -265,6 +286,7 @@ pub fn bitpack_encode_u32(
                     bi += tail_bytes;
                 }
             }
+
             if bi > 0
                 && let Some(rem_b) = batch.get(..bi)
                 && out.put_slice(rem_b).is_err()
@@ -287,6 +309,7 @@ pub fn bitpack_decode_u32(src: &[u8], width: u8, out: &mut [u32]) -> Result<usiz
     if width > 32 {
         return Err(ColumnarError::InvalidBitWidth);
     }
+
     let needed = bitpack_encoded_len(out.len(), width).ok_or(ColumnarError::UnexpectedEof)?;
     let body = src.get(..needed).ok_or(ColumnarError::UnexpectedEof)?;
     if width == 0 || out.is_empty() {
@@ -319,6 +342,7 @@ pub fn bitpack_decode_u32(src: &[u8], width: u8, out: &mut [u32]) -> Result<usiz
             let mut acc = 0u64;
             let mut bits = 0u32;
             let mut pos = 0usize;
+
             for dst in out.iter_mut() {
                 if bits < w {
                     if let Some(chunk) = body.get(pos..pos + 4)
@@ -332,19 +356,23 @@ pub fn bitpack_decode_u32(src: &[u8], width: u8, out: &mut [u32]) -> Result<usiz
                             let Some(&b) = body.get(pos) else {
                                 return Err(ColumnarError::UnexpectedEof);
                             };
+
                             acc |= u64::from(b) << bits;
                             bits += 8;
                             pos += 1;
                         }
                     }
                 }
+
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     *dst = (acc & mask) as u32;
                 }
+
                 acc >>= w;
                 bits -= w;
             }
+
             if acc != 0 || pos != body.len() {
                 return Err(ColumnarError::Malformed);
             }
@@ -366,6 +394,7 @@ pub fn bitpack_encode_u64(
     if width > 64 {
         return Err(ColumnarError::InvalidBitWidth);
     }
+
     let needed = bitpack_encoded_len(values.len(), width).ok_or(ColumnarError::Capacity)?;
     if out.remaining() < needed {
         return Err(ColumnarError::Capacity);
@@ -377,6 +406,7 @@ pub fn bitpack_encode_u64(
         for &v in values {
             or_all |= v;
         }
+
         if or_all > max_val {
             return Err(ColumnarError::ValueOutOfRange);
         }
@@ -430,6 +460,7 @@ pub fn bitpack_encode_u64(
             let mut bits = 0u32;
             let mut batch = [0u8; 64];
             let mut bi = 0usize;
+
             for &v in values {
                 acc |= u128::from(v) << bits;
                 bits += w;
@@ -439,18 +470,22 @@ pub fn bitpack_encode_u64(
                     if let Some(dst) = batch.get_mut(bi..bi + 8) {
                         dst.copy_from_slice(&word);
                     }
+
                     bi += 8;
                     acc >>= 64;
                     bits -= 64;
+
                     if bi == 64 {
                         if out.put_slice(&batch).is_err() {
                             out.truncate(saved);
                             return Err(ColumnarError::Capacity);
                         }
+
                         bi = 0;
                     }
                 }
             }
+
             if bits > 0 {
                 let tail_bytes = bits.div_ceil(8) as usize;
                 #[allow(clippy::cast_possible_truncation)]
@@ -462,6 +497,7 @@ pub fn bitpack_encode_u64(
                     bi += tail_bytes;
                 }
             }
+
             if bi > 0
                 && let Some(rem_b) = batch.get(..bi)
                 && out.put_slice(rem_b).is_err()
@@ -484,6 +520,7 @@ pub fn bitpack_decode_u64(src: &[u8], width: u8, out: &mut [u64]) -> Result<usiz
     if width > 64 {
         return Err(ColumnarError::InvalidBitWidth);
     }
+
     let needed = bitpack_encoded_len(out.len(), width).ok_or(ColumnarError::UnexpectedEof)?;
     let body = src.get(..needed).ok_or(ColumnarError::UnexpectedEof)?;
     if width == 0 || out.is_empty() {
@@ -522,6 +559,7 @@ pub fn bitpack_decode_u64(src: &[u8], width: u8, out: &mut [u64]) -> Result<usiz
             let mut acc = 0u128;
             let mut bits = 0u32;
             let mut pos = 0usize;
+
             for dst in out.iter_mut() {
                 if bits < w {
                     if let Some(chunk) = body.get(pos..pos + 8)
@@ -535,19 +573,23 @@ pub fn bitpack_decode_u64(src: &[u8], width: u8, out: &mut [u64]) -> Result<usiz
                             let Some(&b) = body.get(pos) else {
                                 return Err(ColumnarError::UnexpectedEof);
                             };
+
                             acc |= u128::from(b) << bits;
                             bits += 8;
                             pos += 1;
                         }
                     }
                 }
+
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     *dst = (acc & mask) as u64;
                 }
+
                 acc >>= w;
                 bits -= w;
             }
+
             if acc != 0 || pos != body.len() {
                 return Err(ColumnarError::Malformed);
             }
@@ -570,6 +612,7 @@ pub fn delta_encode_u32_in_place(values: &mut [u32]) {
         if i > 0 {
             *slot = cur.wrapping_sub(prev);
         }
+
         prev = cur;
     }
 }
@@ -597,6 +640,7 @@ pub fn delta_encode_i32_in_place(values: &mut [i32]) {
         if i > 0 {
             *slot = cur.wrapping_sub(prev);
         }
+
         prev = cur;
     }
 }
@@ -624,6 +668,7 @@ pub fn delta_encode_u64_in_place(values: &mut [u64]) {
         if i > 0 {
             *slot = cur.wrapping_sub(prev);
         }
+
         prev = cur;
     }
 }
@@ -651,6 +696,7 @@ pub fn delta_encode_i64_in_place(values: &mut [i64]) {
         if i > 0 {
             *slot = cur.wrapping_sub(prev);
         }
+
         prev = cur;
     }
 }
@@ -687,6 +733,7 @@ pub fn delta_bitpack_encode_u64(
     if res.is_err() {
         out.truncate(saved);
     }
+
     res.map(|()| out.len() - saved)
 }
 
@@ -698,6 +745,7 @@ fn delta_bitpack_encode_u64_inner(
     let Some((&first, rest)) = values.split_first() else {
         return Ok(());
     };
+
     out.put_u64_le(first).map_err(|_| ColumnarError::Capacity)?;
     if rest.is_empty() {
         return Ok(());
@@ -710,6 +758,7 @@ fn delta_bitpack_encode_u64_inner(
         if d < min_delta {
             min_delta = d;
         }
+
         prev = v;
     }
 
@@ -721,6 +770,7 @@ fn delta_bitpack_encode_u64_inner(
         or_offsets |= offset;
         prev = v;
     }
+
     let width = bit_width_u64(or_offsets);
     invariant!(width <= 64);
 
@@ -740,6 +790,7 @@ fn delta_bitpack_encode_u64_inner(
     let mut bw = BitWriter::new_lsb(out);
     let w = u32::from(width);
     prev = first;
+
     for &v in rest {
         let d = v.wrapping_sub(prev).cast_signed();
         let offset = d.wrapping_sub(min_delta).cast_unsigned();
@@ -747,6 +798,7 @@ fn delta_bitpack_encode_u64_inner(
             .map_err(|_| ColumnarError::Capacity)?;
         prev = v;
     }
+
     let written = bw
         .finish_zero_padded()
         .map_err(|_| ColumnarError::Capacity)?;
@@ -767,6 +819,7 @@ pub fn delta_bitpack_decode_u64(
     if count > out.len() {
         return Err(ColumnarError::Capacity);
     }
+
     if count == 0 {
         return Ok((0, src.len() - r.remaining()));
     }
@@ -776,6 +829,7 @@ pub fn delta_bitpack_decode_u64(
     else {
         return Err(ColumnarError::Capacity);
     };
+
     *first_dst = first;
     if rest_dst.is_empty() {
         return Ok((1, src.len() - r.remaining()));
@@ -794,6 +848,7 @@ pub fn delta_bitpack_decode_u64(
             prev = prev.wrapping_add(min_u);
             *dst = prev;
         }
+
         return Ok((count, src.len() - r.remaining()));
     }
 
@@ -805,14 +860,17 @@ pub fn delta_bitpack_decode_u64(
     let mut br = BitReader::new_lsb(payload);
     let w = u32::from(width);
     let mut prev = first;
+
     for dst in rest_dst.iter_mut() {
         let offset = br.read_bits(w).map_err(|_| ColumnarError::UnexpectedEof)?;
         prev = prev.wrapping_add(min_u.wrapping_add(offset));
         *dst = prev;
     }
+
     if br.align_to_byte() != 0 {
         return Err(ColumnarError::Malformed);
     }
+
     Ok((count, src.len() - r.remaining()))
 }
 
@@ -826,6 +884,7 @@ pub fn delta_bitpack_encode_i64(
     if res.is_err() {
         out.truncate(saved);
     }
+
     res.map(|()| out.len() - saved)
 }
 
@@ -837,6 +896,7 @@ fn delta_bitpack_encode_i64_inner(
     let Some((&first, rest)) = values.split_first() else {
         return Ok(());
     };
+
     out.put_u64_le(first.cast_unsigned())
         .map_err(|_| ColumnarError::Capacity)?;
     if rest.is_empty() {
@@ -850,6 +910,7 @@ fn delta_bitpack_encode_i64_inner(
         if d < min_delta {
             min_delta = d;
         }
+
         prev = v;
     }
 
@@ -860,6 +921,7 @@ fn delta_bitpack_encode_i64_inner(
         or_offsets |= d.wrapping_sub(min_delta).cast_unsigned();
         prev = v;
     }
+
     let width = bit_width_u64(or_offsets);
     out.put_i64_le(min_delta)
         .map_err(|_| ColumnarError::Capacity)?;
@@ -873,15 +935,18 @@ fn delta_bitpack_encode_i64_inner(
     if out.remaining() < payload_bytes {
         return Err(ColumnarError::Capacity);
     }
+
     let mut bw = BitWriter::new_lsb(out);
     let w = u32::from(width);
     prev = first;
+
     for &v in rest {
         let d = v.wrapping_sub(prev);
         bw.write_bits(d.wrapping_sub(min_delta).cast_unsigned(), w)
             .map_err(|_| ColumnarError::Capacity)?;
         prev = v;
     }
+
     let _ = bw
         .finish_zero_padded()
         .map_err(|_| ColumnarError::Capacity)?;
@@ -901,6 +966,7 @@ pub fn delta_bitpack_decode_i64(
     if count > out.len() {
         return Err(ColumnarError::Capacity);
     }
+
     if count == 0 {
         return Ok((0, src.len() - r.remaining()));
     }
@@ -913,6 +979,7 @@ pub fn delta_bitpack_decode_i64(
     else {
         return Err(ColumnarError::Capacity);
     };
+
     *first_dst = first;
     if rest_dst.is_empty() {
         return Ok((1, src.len() - r.remaining()));
@@ -930,6 +997,7 @@ pub fn delta_bitpack_decode_i64(
             prev = prev.wrapping_add(min_delta);
             *dst = prev;
         }
+
         return Ok((count, src.len() - r.remaining()));
     }
 
@@ -941,15 +1009,18 @@ pub fn delta_bitpack_decode_i64(
     let mut br = BitReader::new_lsb(payload);
     let w = u32::from(width);
     let mut prev = first;
+
     for dst in rest_dst.iter_mut() {
         let offset = br.read_bits(w).map_err(|_| ColumnarError::UnexpectedEof)?;
         let delta = min_delta.wrapping_add(offset.cast_signed());
         prev = prev.wrapping_add(delta);
         *dst = prev;
     }
+
     if br.align_to_byte() != 0 {
         return Err(ColumnarError::Malformed);
     }
+
     Ok((count, src.len() - r.remaining()))
 }
 
@@ -970,6 +1041,7 @@ pub fn rle_encode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Colu
     if res.is_err() {
         out.truncate(saved);
     }
+
     res.map(|()| out.len() - saved)
 }
 
@@ -983,6 +1055,7 @@ fn rle_encode_bytes_inner(src: &[u8], out: &mut ByteBuf<'_>) -> Result<(), Colum
         while i + run < n && run < 130 && src.get(i + run) == Some(&b) {
             run += 1;
         }
+
         if run >= 3 {
             let hdr = 0x80u8 | ((run - 3) as u8);
             let _ = out
@@ -1001,8 +1074,10 @@ fn rle_encode_bytes_inner(src: &[u8], out: &mut ByteBuf<'_>) -> Result<(), Colum
             {
                 break;
             }
+
             i += 1;
         }
+
         let lit_len = i - lit_start;
         invariant!((1..=128).contains(&lit_len));
         out.put_u8((lit_len - 1) as u8)
@@ -1010,6 +1085,7 @@ fn rle_encode_bytes_inner(src: &[u8], out: &mut ByteBuf<'_>) -> Result<(), Colum
         let lit = src.get(lit_start..i).ok_or(ColumnarError::Malformed)?;
         let _ = out.put_slice(lit).map_err(|_| ColumnarError::Capacity)?;
     }
+
     Ok(())
 }
 
@@ -1022,6 +1098,7 @@ pub fn rle_decode_bytes(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Colu
     if res.is_err() {
         out.truncate(saved);
     }
+
     res.map(|()| out.len() - saved)
 }
 
@@ -1038,12 +1115,14 @@ fn rle_decode_bytes_inner(src: &[u8], out: &mut ByteBuf<'_>) -> Result<(), Colum
             if out.remaining() < count {
                 return Err(ColumnarError::Capacity);
             }
+
             let chunk = [val; 64];
             let mut rem = count;
             while rem >= 64 {
                 let _ = out.put_slice(&chunk).map_err(|_| ColumnarError::Capacity)?;
                 rem -= 64;
             }
+
             if rem > 0
                 && let Some(tail) = chunk.get(..rem)
             {
@@ -1051,6 +1130,7 @@ fn rle_decode_bytes_inner(src: &[u8], out: &mut ByteBuf<'_>) -> Result<(), Colum
             }
         }
     }
+
     Ok(())
 }
 
@@ -1074,6 +1154,7 @@ pub fn rle_bitpack_encode_u32(
     if res.is_err() {
         out.truncate(saved);
     }
+
     res.map(|()| out.len() - saved)
 }
 
@@ -1091,12 +1172,14 @@ fn rle_bitpack_encode_u32_inner(
     let val_bytes = usize::from(width.div_ceil(8));
     let mut i = 0usize;
     let n = values.len();
+
     while i < n {
         let v = *values.get(i).ok_or(ColumnarError::Malformed)?;
         let mut run = 1usize;
         while i + run < n && values.get(i + run) == Some(&v) {
             run += 1;
         }
+
         // Emit RLE when run >= 8 or when it covers the entire tail and beats bitpack.
         if run >= 8 || (i + run == n && run >= 4) {
             put_varint_u64((run as u64) << 1, out)?;
@@ -1115,18 +1198,22 @@ fn rle_bitpack_encode_u32_inner(
                 while look < 8 && i + look < n && values.get(i + look) == Some(&cur) {
                     look += 1;
                 }
+
                 if look >= 8 {
                     break;
                 }
             }
+
             i += 1;
         }
+
         let lit_len = i - lit_start;
         invariant!(lit_len >= 1);
         put_varint_u64(((lit_len as u64) << 1) | 1, out)?;
         let slice = values.get(lit_start..i).ok_or(ColumnarError::Malformed)?;
         let _ = bitpack_encode_u32(slice, width, out)?;
     }
+
     Ok(())
 }
 
@@ -1143,17 +1230,21 @@ pub fn rle_bitpack_decode_u32(
     if count > out.len() {
         return Err(ColumnarError::Capacity);
     }
+
     let width = r.read_u8().ok_or(ColumnarError::UnexpectedEof)?;
     if width > 32 {
         return Err(ColumnarError::InvalidBitWidth);
     }
+
     if count == 0 {
         return Ok((0, src.len() - r.remaining()));
     }
+
     if width == 0 {
         if let Some(dst) = out.get_mut(..count) {
             dst.fill(0);
         }
+
         return Ok((count, src.len() - r.remaining()));
     }
 
@@ -1163,6 +1254,7 @@ pub fn rle_bitpack_decode_u32(
     } else {
         (1u32 << width) - 1
     };
+
     let mut written = 0usize;
     while written < count {
         let hdr = read_varint_u64(&mut r)?;
@@ -1170,6 +1262,7 @@ pub fn rle_bitpack_decode_u32(
         if run_len == 0 || written + run_len > count {
             return Err(ColumnarError::Malformed);
         }
+
         let dst = out
             .get_mut(written..written + run_len)
             .ok_or(ColumnarError::Malformed)?;
@@ -1181,10 +1274,12 @@ pub fn rle_bitpack_decode_u32(
             if let Some(prefix) = le.get_mut(..val_bytes) {
                 prefix.copy_from_slice(raw);
             }
+
             let val = u32::from_le_bytes(le);
             if val > max_val {
                 return Err(ColumnarError::Malformed);
             }
+
             dst.fill(val);
         } else {
             let payload_len =
@@ -1194,8 +1289,10 @@ pub fn rle_bitpack_decode_u32(
                 .ok_or(ColumnarError::UnexpectedEof)?;
             let _ = bitpack_decode_u32(payload, width, dst)?;
         }
+
         written += run_len;
     }
+
     Ok((count, src.len() - r.remaining()))
 }
 
@@ -1211,6 +1308,7 @@ pub fn rle_bitpack_encode_u64(
     if res.is_err() {
         out.truncate(saved);
     }
+
     res.map(|()| out.len() - saved)
 }
 
@@ -1228,12 +1326,14 @@ fn rle_bitpack_encode_u64_inner(
     let val_bytes = usize::from(width.div_ceil(8));
     let mut i = 0usize;
     let n = values.len();
+
     while i < n {
         let v = *values.get(i).ok_or(ColumnarError::Malformed)?;
         let mut run = 1usize;
         while i + run < n && values.get(i + run) == Some(&v) {
             run += 1;
         }
+
         if run >= 8 || (i + run == n && run >= 4) {
             put_varint_u64((run as u64) << 1, out)?;
             let raw = v.to_le_bytes();
@@ -1250,18 +1350,22 @@ fn rle_bitpack_encode_u64_inner(
                 while look < 8 && i + look < n && values.get(i + look) == Some(&cur) {
                     look += 1;
                 }
+
                 if look >= 8 {
                     break;
                 }
             }
+
             i += 1;
         }
+
         let lit_len = i - lit_start;
         invariant!(lit_len >= 1);
         put_varint_u64(((lit_len as u64) << 1) | 1, out)?;
         let slice = values.get(lit_start..i).ok_or(ColumnarError::Malformed)?;
         let _ = bitpack_encode_u64(slice, width, out)?;
     }
+
     Ok(())
 }
 
@@ -1278,17 +1382,21 @@ pub fn rle_bitpack_decode_u64(
     if count > out.len() {
         return Err(ColumnarError::Capacity);
     }
+
     let width = r.read_u8().ok_or(ColumnarError::UnexpectedEof)?;
     if width > 64 {
         return Err(ColumnarError::InvalidBitWidth);
     }
+
     if count == 0 {
         return Ok((0, src.len() - r.remaining()));
     }
+
     if width == 0 {
         if let Some(dst) = out.get_mut(..count) {
             dst.fill(0);
         }
+
         return Ok((count, src.len() - r.remaining()));
     }
 
@@ -1298,6 +1406,7 @@ pub fn rle_bitpack_decode_u64(
     } else {
         (1u64 << width) - 1
     };
+
     let mut written = 0usize;
     while written < count {
         let hdr = read_varint_u64(&mut r)?;
@@ -1305,6 +1414,7 @@ pub fn rle_bitpack_decode_u64(
         if run_len == 0 || written + run_len > count {
             return Err(ColumnarError::Malformed);
         }
+
         let dst = out
             .get_mut(written..written + run_len)
             .ok_or(ColumnarError::Malformed)?;
@@ -1316,10 +1426,12 @@ pub fn rle_bitpack_decode_u64(
             if let Some(prefix) = le.get_mut(..val_bytes) {
                 prefix.copy_from_slice(raw);
             }
+
             let val = u64::from_le_bytes(le);
             if val > max_val {
                 return Err(ColumnarError::Malformed);
             }
+
             dst.fill(val);
         } else {
             let payload_len =
@@ -1329,7 +1441,9 @@ pub fn rle_bitpack_decode_u64(
                 .ok_or(ColumnarError::UnexpectedEof)?;
             let _ = bitpack_decode_u64(payload, width, dst)?;
         }
+
         written += run_len;
     }
+
     Ok((count, src.len() - r.remaining()))
 }

@@ -22,11 +22,13 @@ fn write_u64(buf: &mut [u8], pos: &mut usize, mut v: u64) {
         {
             digits[i] = b'0' + (v % 10) as u8;
         }
+
         v /= 10;
         if v == 0 {
             break;
         }
     }
+
     let slice = &digits[i..];
     let end = (*pos + slice.len()).min(buf.len());
     let take = end - *pos;
@@ -63,6 +65,7 @@ fn main(args: ProcessArgs) -> i32 {
     let mut acc = 0usize;
     let mut req_hdrs = Headers::<DEFAULT_MAX_HEADERS>::new();
     let t0 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..iters {
         if let Ok(carbyne_http::H1ParseStatus::Complete { head_len, .. }) =
             parse_request_head_into(black_box(req_bytes), &mut req_hdrs, &limits)
@@ -70,6 +73,7 @@ fn main(args: ProcessArgs) -> i32 {
             acc ^= head_len ^ req_hdrs.len();
         }
     }
+
     let dt0 = monotonic_nanos().unwrap_or(0).saturating_sub(t0).max(1);
     report(
         b"h1_parse_req",
@@ -83,6 +87,7 @@ fn main(args: ProcessArgs) -> i32 {
     let date = *b"Sat, 05 Dec 2026 22:00:00 GMT";
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
     let t1 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..iters {
         let mut out = ByteBuf::from_uninit_slice(&mut raw);
         let _ = encode_response_head(
@@ -95,8 +100,10 @@ fn main(args: ProcessArgs) -> i32 {
             Some(&date),
             &mut out,
         );
+
         acc ^= out.len();
     }
+
     let dt1 = monotonic_nanos().unwrap_or(0).saturating_sub(t1).max(1);
     report(
         b"h1_encode_resp",
@@ -112,16 +119,19 @@ fn main(args: ProcessArgs) -> i32 {
     let _ = router.get("/files/*rest", 4);
     let mut params = RouteParams::new();
     let t2 = monotonic_nanos().unwrap_or(0);
+
     for _ in 0..iters {
         let m = router.lookup_into(
             Method::Get,
             black_box("/api/v1/users/991/orders/42"),
             &mut params,
         );
+
         if let RouteResult::Matched(handler) = m {
             acc ^= (handler as usize) ^ params.len();
         }
     }
+
     let dt2 = monotonic_nanos().unwrap_or(0).saturating_sub(t2).max(1);
     report(
         b"router_lookup",
@@ -141,18 +151,22 @@ fn main(args: ProcessArgs) -> i32 {
     let _ = server.encode_local_settings(&mut s_out);
     // Complete handshake on both client and server.
     let mut off = 0usize;
+
     while off < c_out.len() {
         let mut tmp_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
         let mut tmp = ByteBuf::from_uninit_slice(&mut tmp_raw);
         let Ok((n, _)) = server.step(&c_out.as_bytes()[off..], &mut tmp) else {
             break;
         };
+
         if n == 0 {
             break;
         }
+
         off += n;
         let _ = s_out.put_slice(tmp.as_bytes());
     }
+
     let mut soff = 0usize;
     while soff < s_out.len() {
         let mut tmp_raw = [const { MaybeUninit::<u8>::uninit() }; 256];
@@ -160,9 +174,11 @@ fn main(args: ProcessArgs) -> i32 {
         let Ok((n, _)) = client.step(&s_out.as_bytes()[soff..], &mut tmp) else {
             break;
         };
+
         if n == 0 {
             break;
         }
+
         soff += n;
         if !tmp.is_empty() {
             let mut drop_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
@@ -170,6 +186,7 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = server.step(tmp.as_bytes(), &mut drop_buf);
         }
     }
+
     let empty_h = Headers::<DEFAULT_MAX_HEADERS>::new();
 
     let mut completed = 0u64;
@@ -196,6 +213,7 @@ fn main(args: ProcessArgs) -> i32 {
                 false,
                 &mut s_out,
             );
+
             let _ = server.send_data(sid, br#"{"status":"ok"}"#, true, &mut s_out);
             let mut pos = 0usize;
             while pos < s_out.len() {
@@ -203,9 +221,11 @@ fn main(args: ProcessArgs) -> i32 {
                 let Ok((n, ev)) = client.step(&s_out.as_bytes()[pos..], &mut c_out) else {
                     break;
                 };
+
                 if n == 0 {
                     break;
                 }
+
                 pos += n;
                 if matches!(
                     ev,
@@ -216,15 +236,18 @@ fn main(args: ProcessArgs) -> i32 {
                 ) {
                     completed += 1;
                 }
+
                 if !c_out.is_empty() {
                     let mut tmp_raw = [const { MaybeUninit::<u8>::uninit() }; 64];
                     let mut tmp = ByteBuf::from_uninit_slice(&mut tmp_raw);
                     let _ = server.step(c_out.as_bytes(), &mut tmp);
                 }
             }
+
             acc ^= s_out.len();
         }
     }
+
     let dt3 = monotonic_nanos().unwrap_or(0).saturating_sub(t3).max(1);
     report(
         b"h2_stream_roundtrip",
@@ -239,6 +262,7 @@ fn main(args: ProcessArgs) -> i32 {
     for _ in 0..iters {
         carbyne_http::apply_ws_mask_in_place(black_box(&mut ws_buf), ws_mask);
     }
+
     let dt4 = monotonic_nanos().unwrap_or(0).saturating_sub(t4).max(1);
     acc ^= usize::from(ws_buf[0]);
     report(

@@ -140,9 +140,11 @@ pub const fn trunc(x: f64) -> f64 {
     if exp < 0 {
         return f64::from_bits(bits & SIGN_MASK_F64);
     }
+
     if exp >= 52 {
         return x;
     }
+
     let mask = !((1u64 << (52 - exp)) - 1);
     f64::from_bits(bits & mask)
 }
@@ -155,9 +157,11 @@ pub const fn truncf(x: f32) -> f32 {
     if exp < 0 {
         return f32::from_bits(bits & SIGN_MASK_F32);
     }
+
     if exp >= 23 {
         return x;
     }
+
     let mask = !((1u32 << (23 - exp)) - 1);
     f32::from_bits(bits & mask)
 }
@@ -170,20 +174,24 @@ pub fn floor(x: f64) -> f64 {
     if exp >= 52 {
         return x;
     }
+
     if exp < 0 {
         if (bits & !SIGN_MASK_F64) == 0 {
             return x;
         }
+
         return if (bits & SIGN_MASK_F64) != 0 {
             -1.0
         } else {
             0.0
         };
     }
+
     let frac_mask = (1u64 << (52 - exp)) - 1;
     if (bits & frac_mask) == 0 {
         return x;
     }
+
     let truncated = f64::from_bits(bits & !frac_mask);
     if (bits & SIGN_MASK_F64) != 0 {
         truncated - 1.0
@@ -200,20 +208,24 @@ pub fn floorf(x: f32) -> f32 {
     if exp >= 23 {
         return x;
     }
+
     if exp < 0 {
         if (bits & !SIGN_MASK_F32) == 0 {
             return x;
         }
+
         return if (bits & SIGN_MASK_F32) != 0 {
             -1.0
         } else {
             0.0
         };
     }
+
     let frac_mask = (1u32 << (23 - exp)) - 1;
     if (bits & frac_mask) == 0 {
         return x;
     }
+
     let truncated = f32::from_bits(bits & !frac_mask);
     if (bits & SIGN_MASK_F32) != 0 {
         truncated - 1.0
@@ -244,6 +256,7 @@ pub fn round(x: f64) -> f64 {
     if !(abs < TWO_52) {
         return x;
     }
+
     let t = trunc(abs);
     let res = if abs - t >= 0.5 { t + 1.0 } else { t };
     f64::from_bits(res.to_bits() | sign)
@@ -258,6 +271,7 @@ pub fn roundf(x: f32) -> f32 {
     if !(abs < f32::from_bits((127 + 23) << 23)) {
         return x;
     }
+
     let t = truncf(abs);
     let res = if abs - t >= 0.5 { t + 1.0 } else { t };
     f32::from_bits(res.to_bits() | sign)
@@ -273,6 +287,7 @@ pub fn round_ties_even(x: f64) -> f64 {
     if !(abs < TWO_52) {
         return x;
     }
+
     let rounded = (abs + TWO_52) - TWO_52;
     f64::from_bits(rounded.to_bits() | sign)
 }
@@ -287,6 +302,7 @@ pub fn round_ties_evenf(x: f32) -> f32 {
     if !(abs < two_23) {
         return x;
     }
+
     let rounded = (abs + two_23) - two_23;
     f32::from_bits(rounded.to_bits() | sign)
 }
@@ -301,12 +317,15 @@ pub fn frexp(x: f64) -> (f64, i32) {
         if (bits & !SIGN_MASK_F64) == 0 {
             return (x, 0);
         }
+
         let (f, e) = frexp(x * TWO_54);
         return (f, e - 54);
     }
+
     if exp == 0x7ff {
         return (x, 0);
     }
+
     let frac = f64::from_bits((bits & !EXP_MASK_F64) | (1022u64 << 52));
     (frac, exp - 1022)
 }
@@ -336,6 +355,7 @@ pub fn scalbn(mut x: f64, mut n: i32) -> f64 {
             }
         }
     }
+
     let scale = f64::from_bits(((n + 1023) as u64) << 52);
     x * scale
 }
@@ -353,9 +373,11 @@ pub fn modf(x: f64) -> (f64, f64) {
     if x.is_nan() {
         return (x, x);
     }
+
     if x.is_infinite() {
         return (copysign(0.0, x), x);
     }
+
     let i = trunc(x);
     let f = if x == i { copysign(0.0, x) } else { x - i };
     (f, i)
@@ -367,20 +389,24 @@ pub fn nextafter(x: f64, y: f64) -> f64 {
     if x.is_nan() || y.is_nan() {
         return x + y;
     }
+
     if x == y {
         return y;
     }
+
     let mut ux = x.to_bits();
     if (ux & !SIGN_MASK_F64) == 0 {
         let sign = y.to_bits() & SIGN_MASK_F64;
         return f64::from_bits(sign | 1);
     }
+
     let inc = (x < y) == ((ux & SIGN_MASK_F64) == 0);
     if inc {
         ux = ux.wrapping_add(1);
     } else {
         ux = ux.wrapping_sub(1);
     }
+
     f64::from_bits(ux)
 }
 
@@ -398,6 +424,7 @@ pub const fn fmod(x: f64, y: f64) -> f64 {
     if uy == 0 || y.is_nan() || ex == 0x7ff {
         return f64::NAN;
     }
+
     if ux <= uy {
         return if ux == uy { f64::from_bits(sx) } else { x };
     }
@@ -411,6 +438,7 @@ pub const fn fmod(x: f64, y: f64) -> f64 {
     } else {
         ix = (ix & MANT_MASK_F64) | (1u64 << 52);
     }
+
     if ey == 0 {
         let shift = iy.leading_zeros() as i32 - 11;
         iy <<= shift;
@@ -427,9 +455,11 @@ pub const fn fmod(x: f64, y: f64) -> f64 {
                 return f64::from_bits(sx);
             }
         }
+
         ix <<= 1;
         n -= 1;
     }
+
     if ix >= iy {
         ix -= iy;
         if ix == 0 {
@@ -457,10 +487,12 @@ pub fn remainder(x: f64, y: f64) -> f64 {
     if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 {
         return f64::NAN;
     }
+
     let ay = fabs(y);
     if ay.is_infinite() {
         return x;
     }
+
     let sx = x.to_bits() & SIGN_MASK_F64;
     let mut ax = fabs(x);
     // Reduce mod 2*y when safe so parity of quotient is preserved.
@@ -469,9 +501,11 @@ pub fn remainder(x: f64, y: f64) -> f64 {
     } else {
         ax = fmod(ax, ay);
     }
+
     if ax == ay {
         return f64::from_bits(sx);
     }
+
     let half_y = if ay < f64::from_bits(0x0020_0000_0000_0000) {
         // Avoid underflow in ay * 0.5 for tiny subnormal y.
         if ax + ax > ay {
@@ -480,16 +514,19 @@ pub fn remainder(x: f64, y: f64) -> f64 {
                 ax -= ay;
             }
         }
+
         return f64::from_bits(ax.to_bits() ^ sx);
     } else {
         ay * 0.5
     };
+
     if ax > half_y {
         ax -= ay;
         if ax >= half_y {
             ax -= ay;
         }
     }
+
     f64::from_bits(ax.to_bits() ^ sx)
 }
 
@@ -505,9 +542,11 @@ pub fn sqrt(x: f64) -> f64 {
     if (bits & !SIGN_MASK_F64) == 0 {
         return x; // +0.0 -> +0.0, -0.0 -> -0.0
     }
+
     if (bits & SIGN_MASK_F64) != 0 {
         return f64::NAN;
     }
+
     let raw_exp = ((bits >> 52) & 0x7ff) as i32;
     if raw_exp == 0x7ff {
         return x; // +Inf or NaN
@@ -563,6 +602,7 @@ pub fn sqrt(x: f64) -> f64 {
     } else {
         (q & MANT_MASK_F64, out_e)
     };
+
     f64::from_bits(((final_exp + 1023) as u64) << 52 | final_mant)
 }
 
@@ -573,9 +613,11 @@ pub fn sqrtf(x: f32) -> f32 {
     if (bits & !SIGN_MASK_F32) == 0 {
         return x;
     }
+
     if (bits & SIGN_MASK_F32) != 0 {
         return f32::NAN;
     }
+
     let raw_exp = ((bits >> 23) & 0xff) as i32;
     if raw_exp == 0xff {
         return x;
@@ -625,6 +667,7 @@ pub fn sqrtf(x: f32) -> f32 {
     } else {
         ((q as u32) & MANT_MASK_F32, out_e)
     };
+
     f32::from_bits(((final_exp + 127) as u32) << 23 | final_mant)
 }
 
@@ -637,16 +680,19 @@ pub fn cbrt(x: f64) -> f64 {
     if ax_bits == 0 || ax_bits >= EXP_MASK_F64 {
         return x;
     }
+
     let ax = f64::from_bits(ax_bits);
     let (norm, e) = frexp(ax);
     // Write e = 3*q + r with r in {-1, 0, 1}
     let q = e.div_euclid(3);
     let r = e.rem_euclid(3);
+
     let m = match r {
         1 => norm * 2.0,
         2 => norm * 4.0,
         _ => norm,
     };
+
     // Initial cubic approximation on [0.5, 4.0)
     let mut t = 0.453_165 + m * (0.642_857 - m * 0.088_5);
     // 4 Halley iterations converge to full f64 precision
@@ -654,6 +700,7 @@ pub fn cbrt(x: f64) -> f64 {
         let t3 = t * t * t;
         t *= (t3 + 2.0 * m) / (2.0 * t3 + m);
     }
+
     // 1 Newton step in double-double precision for < 1 ULP
     let (t2_hi, t2_lo) = two_prod(t, t);
     let (t3_hi, t3_lo) = dd_mul_f64(t2_hi, t2_lo, t);
@@ -671,20 +718,25 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     if a.is_infinite() || b.is_infinite() {
         return f64::INFINITY;
     }
+
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
     }
+
     if a < b {
         core::mem::swap(&mut a, &mut b);
     }
+
     if a == 0.0 {
         return 0.0;
     }
+
     let ea = ((a.to_bits() >> 52) & 0x7ff) as i32;
     let eb = ((b.to_bits() >> 52) & 0x7ff) as i32;
     if ea - eb > 60 {
         return a + b;
     }
+
     let scale = if ea > 1023 + 450 {
         -600
     } else if eb < 1023 - 450 {
@@ -692,10 +744,12 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     } else {
         0
     };
+
     if scale != 0 {
         a = scalbn(a, scale);
         b = scalbn(b, scale);
     }
+
     let (a2_hi, a2_lo) = two_prod(a, a);
     let (b2_hi, b2_lo) = two_prod(b, b);
     let (s_hi, s_lo) = two_sum(a2_hi, b2_hi);
@@ -743,13 +797,16 @@ pub fn fma(x: f64, y: f64, z: f64) -> f64 {
     if x.is_nan() || y.is_nan() || z.is_nan() {
         return x * y + z;
     }
+
     if x.is_infinite() || y.is_infinite() || z.is_infinite() || x == 0.0 || y == 0.0 {
         return x * y + z;
     }
+
     let (fx, ex) = frexp(x);
     let (fy, ey) = frexp(y);
     let (fz, ez) = frexp(z);
     let ep = ex + ey;
+
     // Scale exponents into a safe range around 0 to avoid intermediate Dekker overflow/underflow.
     let shift = if ep > 400 || ep < -400 || ez > 400 || ez < -400 {
         // Compute directly in shifted space anchored at max(ep, ez).
@@ -757,10 +814,12 @@ pub fn fma(x: f64, y: f64, z: f64) -> f64 {
         if anchor - (if ep < ez { ep } else { ez }) > 120 {
             return x * y + z;
         }
+
         -anchor
     } else {
         0
     };
+
     let (sx, sy, sz) = if shift != 0 {
         (
             scalbn(fx, ex + shift / 2),
@@ -770,6 +829,7 @@ pub fn fma(x: f64, y: f64, z: f64) -> f64 {
     } else {
         (x, y, z)
     };
+
     let (p_hi, p_lo) = two_prod(sx, sy);
     let (s_hi, s_lo) = two_sum(p_hi, sz);
     let (r_hi, r_lo) = two_sum(s_hi, s_lo + p_lo);
@@ -808,12 +868,15 @@ pub fn ln(x: f64) -> f64 {
     if (raw_bits & !SIGN_MASK_F64) == 0 {
         return f64::NEG_INFINITY;
     }
+
     if (raw_bits & SIGN_MASK_F64) != 0 {
         return f64::NAN;
     }
+
     if raw_bits >= EXP_MASK_F64 {
         return x; // +Inf or NaN
     }
+
     let (bits, mut exp_k) = if raw_bits < (1u64 << 52) {
         ((x * TWO_54).to_bits(), -54i32)
     } else {
@@ -849,6 +912,7 @@ fn ln_hi_lo(x: f64) -> (f64, f64) {
     } else {
         (raw_bits, 0i32)
     };
+
     exp_k = exp_k.wrapping_add((((bits >> 52) & 0x7ff) as i32).wrapping_sub(1023));
     let mant = bits & MANT_MASK_F64;
     let norm_bits = if mant <= 0x0006_a09e_667f_3bcd {
@@ -857,12 +921,14 @@ fn ln_hi_lo(x: f64) -> (f64, f64) {
         exp_k = exp_k.wrapping_add(1);
         mant | (1022u64 << 52)
     };
+
     let frac = f64::from_bits(norm_bits) - 1.0;
     let (s, hfsq, poly) = ln_poly_terms(frac);
     // Split ln(1 + frac) = frac - hfsq + s*(hfsq + poly) accurately.
     let (t_hi, t_lo) = two_sum(frac, -hfsq);
     let rem = t_lo + s * (hfsq + poly);
     let (l_hi, l_lo) = two_sum(t_hi, rem);
+
     if exp_k == 0 {
         (l_hi, l_lo)
     } else {
@@ -881,20 +947,25 @@ pub fn ln1p(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     if x < -1.0 {
         return f64::NAN;
     }
+
     if x == -1.0 {
         return f64::NEG_INFINITY;
     }
+
     if x.is_infinite() {
         return f64::INFINITY;
     }
+
     let ax = fabs(x);
     if ax < f64::from_bits(0x3fd2_bec3_3301_8866) {
         if ax < f64::from_bits(0x3c90_0000_0000_0000) {
             return x;
         }
+
         let (ratio, hfsq, poly) = ln_poly_terms(x);
         return x - (hfsq - ratio * (hfsq + poly));
     }
@@ -923,6 +994,7 @@ pub fn ln1p(x: f64) -> f64 {
         } else {
             x - (sum_u - 1.0)
         };
+
         corr_u / sum_u
     } else {
         0.0
@@ -942,28 +1014,34 @@ pub fn log2(x: f64) -> f64 {
     if (raw_bits & !SIGN_MASK_F64) == 0 {
         return f64::NEG_INFINITY;
     }
+
     if (raw_bits & SIGN_MASK_F64) != 0 {
         return f64::NAN;
     }
+
     if raw_bits >= EXP_MASK_F64 {
         return x;
     }
+
     let (bits, mut exp_k) = if raw_bits < (1u64 << 52) {
         ((x * TWO_54).to_bits(), -54i32)
     } else {
         (raw_bits, 0i32)
     };
+
     exp_k += (((bits >> 52) & 0x7ff) as i32) - 1023;
     let mant = bits & MANT_MASK_F64;
     if mant == 0 {
         return f64::from(exp_k);
     }
+
     let norm_bits = if mant <= 0x0006_a09e_667f_3bcd {
         mant | (1023u64 << 52)
     } else {
         exp_k += 1;
         mant | (1022u64 << 52)
     };
+
     let f = f64::from_bits(norm_bits) - 1.0;
     let (s, hfsq, poly) = ln_poly_terms(f);
     let (hi, lo) = two_sum(f, -hfsq);
@@ -980,17 +1058,21 @@ pub fn log10(x: f64) -> f64 {
     if (raw_bits & !SIGN_MASK_F64) == 0 {
         return f64::NEG_INFINITY;
     }
+
     if (raw_bits & SIGN_MASK_F64) != 0 {
         return f64::NAN;
     }
+
     if raw_bits >= EXP_MASK_F64 {
         return x;
     }
+
     let (bits, mut exp_k) = if raw_bits < (1u64 << 52) {
         ((x * TWO_54).to_bits(), -54i32)
     } else {
         (raw_bits, 0i32)
     };
+
     exp_k += (((bits >> 52) & 0x7ff) as i32) - 1023;
     let mant = bits & MANT_MASK_F64;
     let norm_bits = if mant <= 0x0006_a09e_667f_3bcd {
@@ -999,6 +1081,7 @@ pub fn log10(x: f64) -> f64 {
         exp_k += 1;
         mant | (1022u64 << 52)
     };
+
     let f = f64::from_bits(norm_bits) - 1.0;
     let (s, hfsq, poly) = ln_poly_terms(f);
     let (hi, lo) = two_sum(f, -hfsq);
@@ -1048,12 +1131,15 @@ pub fn exp(x: f64) -> f64 {
         let pow2 = f64::from_bits((exp_k.wrapping_add(1023) as u64) << 52);
         return val_y * pow2;
     }
+
     if x.is_nan() {
         return x;
     }
+
     if x > EXP_MAX_X {
         return f64::INFINITY;
     }
+
     if x < EXP_MIN_X {
         return 0.0;
     }
@@ -1081,9 +1167,11 @@ fn exp_hi_lo(x_hi: f64, x_lo: f64) -> f64 {
     if x > EXP_MAX_X {
         return f64::INFINITY;
     }
+
     if x < EXP_MIN_X {
         return 0.0;
     }
+
     let shifted = x * INV_LN2 + MAGIC_ROUND;
     let dk = shifted - MAGIC_ROUND;
     let exp_k = shifted.to_bits() as i32;
@@ -1100,12 +1188,15 @@ pub fn exp2(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     if x >= 1024.0 {
         return f64::INFINITY;
     }
+
     if x <= -1075.0 {
         return 0.0;
     }
+
     let shifted = x + MAGIC_ROUND;
     let dk = shifted - MAGIC_ROUND;
     let exp_k = shifted.to_bits() as i32;
@@ -1113,6 +1204,7 @@ pub fn exp2(x: f64) -> f64 {
     if f == 0.0 {
         return scalbn(1.0, exp_k);
     }
+
     let (r_hi, r_lo) = two_prod(f, LN2_HI);
     let rem_lo = r_lo + f * LN2_LO;
     let rem = r_hi + rem_lo;
@@ -1127,16 +1219,20 @@ pub fn expm1(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     let ax = fabs(x);
     if ax <= 0.346_573_590_279_972_64 {
         if ax < f64::from_bits(0x3c90_0000_0000_0000) {
             return x;
         }
+
         return x + exp_poly_r2(x);
     }
+
     if x > EXP_MAX_X {
         return f64::INFINITY;
     }
+
     if x < -37.429_947_750_237_05 {
         return -1.0;
     }
@@ -1152,9 +1248,11 @@ pub fn expm1(x: f64) -> f64 {
     if exp_k == 0 {
         return e_minus_1;
     }
+
     if exp_k < -52 {
         return scalbn(1.0 + e_minus_1, exp_k) - 1.0;
     }
+
     let pow2 = scalbn(1.0, exp_k);
     if exp_k < 20 {
         (pow2 - 1.0) + pow2 * e_minus_1
@@ -1171,10 +1269,12 @@ fn classify_int(y: f64) -> (bool, bool) {
         // All IEEE-754 f64 >= 2^52 are even integers (except 2^52 itself is even too).
         return (true, false);
     }
+
     let t = trunc(ay);
     if t != ay {
         return (false, false);
     }
+
     let is_odd = (t as u64 & 1) == 1;
     (true, is_odd)
 }
@@ -1186,15 +1286,19 @@ pub fn pow(x: f64, y: f64) -> f64 {
     if y == 0.0 || x == 1.0 {
         return 1.0;
     }
+
     if x.is_nan() || y.is_nan() {
         return f64::NAN;
     }
+
     if y == 1.0 {
         return x;
     }
+
     if y == 2.0 {
         return x * x;
     }
+
     if y == 0.5 && x >= 0.0 {
         return sqrt(x);
     }
@@ -1207,6 +1311,7 @@ pub fn pow(x: f64, y: f64) -> f64 {
         if ax == 1.0 {
             return 1.0;
         }
+
         return if (ax > 1.0) ^ y_neg {
             f64::INFINITY
         } else {
@@ -1220,10 +1325,12 @@ pub fn pow(x: f64, y: f64) -> f64 {
         let res = if y_neg { f64::INFINITY } else { 0.0 };
         return if x_neg && y_is_odd { -res } else { res };
     }
+
     if x.is_infinite() {
         let res = if y_neg { 0.0 } else { f64::INFINITY };
         return if x_neg && y_is_odd { -res } else { res };
     }
+
     if x_neg && !y_is_int {
         return f64::NAN;
     }
@@ -1285,6 +1392,7 @@ fn rem_pio2(x: f64) -> (i32, f64, f64) {
     if ax <= PIO4_HI {
         return (0, x, 0.0);
     }
+
     if ax < 823_549.664_582_642_6 {
         // Cody-Waite 3-term reduction for |x| < 2^19 * pi/2.
         let fn_k = round_ties_even(x * INV_PIO2);
@@ -1296,6 +1404,7 @@ fn rem_pio2(x: f64) -> (i32, f64, f64) {
         let (hi, lo) = two_sum(r1, r_lo);
         return ((k & 3) as i32, hi, lo);
     }
+
     rem_pio2_large(x)
 }
 
@@ -1323,6 +1432,7 @@ fn rem_pio2_large(x: f64) -> (i32, f64, f64) {
         let idx = w0 + i;
         let cur = TWO_OVER_PI_WORDS.get(idx).copied().unwrap_or(0);
         let nxt = TWO_OVER_PI_WORDS.get(idx + 1).copied().unwrap_or(0);
+
         *slot = if bit_off == 0 {
             cur
         } else {
@@ -1336,13 +1446,16 @@ fn rem_pio2_large(x: f64) -> (i32, f64, f64) {
     let m128 = u128::from(m);
     let mut p = [0u32; 8];
     let mut carry = 0u128;
+
     for (idx, &wi) in w.iter().enumerate().rev() {
         let term = m128 * u128::from(wi) + carry;
         if let Some(slot) = p.get_mut(idx + 2) {
             *slot = term as u32;
         }
+
         carry = term >> 32;
     }
+
     p[1] = carry as u32;
     p[0] = (carry >> 32) as u32;
 
@@ -1363,6 +1476,7 @@ fn rem_pio2_large(x: f64) -> (i32, f64, f64) {
     for i in 0..64 {
         frac_hi = (frac_hi << 1) | u64::from(get_bit(int_end + 1 + i));
     }
+
     for i in 0..64 {
         frac_lo = (frac_lo << 1) | u64::from(get_bit(int_end + 65 + i));
     }
@@ -1385,6 +1499,7 @@ fn rem_pio2_large(x: f64) -> (i32, f64, f64) {
     let frac_hi_rem = (i128::from(frac_hi) - f_top_int) as f64 * f64::from_bits((1023 - 64) << 52);
     let f_bot = frac_hi_rem + (frac_lo as f64) * f64::from_bits((1023 - 128) << 52);
     let (mut f_hi, mut f_lo) = two_sum(f_top, f_bot);
+
     if frac_neg {
         f_hi = -f_hi;
         f_lo = -f_lo;
@@ -1400,6 +1515,7 @@ fn rem_pio2_large(x: f64) -> (i32, f64, f64) {
         r_hi = -r_hi;
         r_lo = -r_lo;
     }
+
     (q as i32, r_hi, r_lo)
 }
 
@@ -1441,9 +1557,11 @@ pub fn sin(x: f64) -> f64 {
     if !x.is_finite() {
         return f64::NAN;
     }
+
     if x == 0.0 {
         return x;
     }
+
     let (q, r_hi, r_lo) = rem_pio2(x);
     match q & 3 {
         0 => kernel_sin(r_hi, r_lo),
@@ -1458,6 +1576,7 @@ pub fn cos(x: f64) -> f64 {
     if !x.is_finite() {
         return f64::NAN;
     }
+
     let (q, r_hi, r_lo) = rem_pio2(x);
     match q & 3 {
         0 => kernel_cos(r_hi, r_lo),
@@ -1472,12 +1591,15 @@ pub fn sincos(x: f64) -> (f64, f64) {
     if !x.is_finite() {
         return (f64::NAN, f64::NAN);
     }
+
     if x == 0.0 {
         return (x, 1.0);
     }
+
     let (q, r_hi, r_lo) = rem_pio2(x);
     let s = kernel_sin(r_hi, r_lo);
     let c = kernel_cos(r_hi, r_lo);
+
     match q & 3 {
         0 => (s, c),
         1 => (c, -s),
@@ -1491,9 +1613,11 @@ pub fn tan(x: f64) -> f64 {
     if !x.is_finite() {
         return f64::NAN;
     }
+
     if x == 0.0 {
         return x;
     }
+
     let (q, r_hi, r_lo) = rem_pio2(x);
     let s = kernel_sin(r_hi, r_lo);
     let c = kernel_cos(r_hi, r_lo);
@@ -1535,12 +1659,14 @@ const ATAN_HI: [f64; 4] = [
     f64::from_bits(0x3fef_730b_d281_f69b), // atan(1.5) hi
     f64::from_bits(0x3ff9_21fb_5444_2d18), // atan(Inf) hi = pi/2
 ];
+
 const ATAN_LO: [f64; 4] = [
     f64::from_bits(0x3c7a_2b7f_222f_65e2),
     f64::from_bits(0x3c81_a626_3314_5c07),
     f64::from_bits(0x3c70_0788_7af0_cbbd),
     f64::from_bits(0x3c91_a626_3314_5c07),
 ];
+
 const AT: [f64; 11] = [
     f64::from_bits(0x3fd5_5555_5555_550d),
     f64::from_bits(0xbfc9_9999_9998_ebc4),
@@ -1561,6 +1687,7 @@ pub fn atan(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     let sign = x.to_bits() & SIGN_MASK_F64;
     let mut ax = fabs(x);
     if ax >= f64::from_bits(0x4410_0000_0000_0000) {
@@ -1568,11 +1695,13 @@ pub fn atan(x: f64) -> f64 {
         let res = ATAN_HI[3] + ATAN_LO[3];
         return f64::from_bits(res.to_bits() | sign);
     }
+
     let id: i32;
     if ax < 0.4375 {
         if ax < f64::from_bits(0x3e20_0000_0000_0000) {
             return x;
         }
+
         id = -1;
     } else if ax < 1.1875 {
         if ax < 0.6875 {
@@ -1594,6 +1723,7 @@ pub fn atan(x: f64) -> f64 {
     let w = z * z;
     let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
     let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
+
     let res = if id < 0 {
         ax - ax * (s1 + s2)
     } else {
@@ -1602,6 +1732,7 @@ pub fn atan(x: f64) -> f64 {
         let lo = ATAN_LO.get(idx).copied().unwrap_or(0.0);
         hi - ((ax * (s1 + s2) - lo) - ax)
     };
+
     f64::from_bits(res.to_bits() ^ sign)
 }
 
@@ -1614,6 +1745,7 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     if x.is_nan() || y.is_nan() {
         return f64::NAN;
     }
+
     let sy = (y.to_bits() & SIGN_MASK_F64) != 0;
     let sx = (x.to_bits() & SIGN_MASK_F64) != 0;
     let ay = fabs(y);
@@ -1627,17 +1759,21 @@ pub fn atan2(y: f64, x: f64) -> f64 {
             (true, true) => -(PI_HI + PI_LO),
         };
     }
+
     if ax == 0.0 {
         return if sy { -PIO2_HI } else { PIO2_HI };
     }
+
     if ax.is_infinite() {
         if ay.is_infinite() {
             let v = if sx { 3.0 * PIO4_HI } else { PIO4_HI };
             return if sy { -v } else { v };
         }
+
         let v = if sx { PI_HI + PI_LO } else { 0.0 };
         return if sy { -v } else { v };
     }
+
     if ay.is_infinite() {
         return if sy { -PIO2_HI } else { PIO2_HI };
     }
@@ -1661,6 +1797,7 @@ const ASIN_P: [f64; 6] = [
     f64::from_bits(0x3f49_efe0_7501_b288),
     f64::from_bits(0x3f02_3de1_0dfb_709d),
 ];
+
 const ASIN_Q: [f64; 5] = [
     1.0,
     f64::from_bits(0xc003_3a27_1c8a_2d4b),
@@ -1685,25 +1822,31 @@ pub fn asin(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     let sign = x.to_bits() & SIGN_MASK_F64;
     let ax = fabs(x);
     if ax > 1.0 {
         return f64::NAN;
     }
+
     if ax == 1.0 {
         let r = PIO2_HI + PIO2_LO;
         return f64::from_bits(r.to_bits() | sign);
     }
+
     if ax < 0.5 {
         if ax < f64::from_bits(0x3e40_0000_0000_0000) {
             return x;
         }
+
         let z = x * x;
         return x + x * asin_rational(z);
     }
+
     let z = 0.5 * (1.0 - ax);
     let s = sqrt(z);
     let r = asin_rational(z);
+
     let res = if ax > 0.975 {
         PIO2_HI - (2.0 * (s + s * r) - PIO2_LO)
     } else {
@@ -1713,6 +1856,7 @@ pub fn asin(x: f64) -> f64 {
         let q = PIO4_HI - 2.0 * w;
         PIO4_HI - (p - q)
     };
+
     f64::from_bits(res.to_bits() | sign)
 }
 
@@ -1722,24 +1866,30 @@ pub fn acos(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     let ax = fabs(x);
     if ax > 1.0 {
         return f64::NAN;
     }
+
     if x == 1.0 {
         return 0.0;
     }
+
     if x == -1.0 {
         return core::f64::consts::PI;
     }
+
     if ax < 0.5 {
         if ax < f64::from_bits(0x3c60_0000_0000_0000) {
             return PIO2_HI + PIO2_LO;
         }
+
         let z = x * x;
         let r = asin_rational(z);
         return PIO2_HI - (x - (PIO2_LO - x * r));
     }
+
     if x < 0.0 {
         let z = 0.5 * (1.0 + x);
         let s = sqrt(z);
@@ -1747,6 +1897,7 @@ pub fn acos(x: f64) -> f64 {
         let w = r * s - PIO2_LO;
         return 2.0 * (PIO2_HI - (s + w));
     }
+
     let z = 0.5 * (1.0 - x);
     let s = sqrt(z);
     let df = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
@@ -1789,12 +1940,14 @@ pub fn sinh(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
     }
+
     let sign = x.to_bits() & SIGN_MASK_F64;
     let ax = fabs(x);
     let mag = if ax < 22.0 {
         if ax < f64::from_bits(0x3e30_0000_0000_0000) {
             return x;
         }
+
         let t = expm1(ax);
         if ax < 1.0 {
             0.5 * (2.0 * t - t * t / (t + 1.0))
@@ -1809,6 +1962,7 @@ pub fn sinh(x: f64) -> f64 {
     } else {
         f64::INFINITY
     };
+
     f64::from_bits(mag.to_bits() | sign)
 }
 
@@ -1817,23 +1971,28 @@ pub fn cosh(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     let ax = fabs(x);
     if ax < 0.346_573_590_279_972_64 {
         let t = expm1(ax);
         let w = 1.0 + t;
         return 1.0 + (t * t) / (w + w);
     }
+
     if ax < 22.0 {
         let t = exp(ax);
         return 0.5 * t + 0.5 / t;
     }
+
     if ax < EXP_MAX_X {
         return 0.5 * exp(ax);
     }
+
     if ax <= 710.475_860_073_943_9 {
         let w = exp(0.5 * ax);
         return (0.5 * w) * w;
     }
+
     f64::INFINITY
 }
 
@@ -1842,12 +2001,14 @@ pub fn tanh(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     let sign = x.to_bits() & SIGN_MASK_F64;
     let ax = fabs(x);
     let mag = if ax < 22.0 {
         if ax < f64::from_bits(0x3e30_0000_0000_0000) {
             return x;
         }
+
         if ax >= 1.0 {
             let t = expm1(2.0 * ax);
             1.0 - 2.0 / (t + 2.0)
@@ -1858,6 +2019,7 @@ pub fn tanh(x: f64) -> f64 {
     } else {
         1.0
     };
+
     f64::from_bits(mag.to_bits() | sign)
 }
 
@@ -1866,6 +2028,7 @@ pub fn asinh(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
     }
+
     let sign = x.to_bits() & SIGN_MASK_F64;
     let ax = fabs(x);
     let mag = if ax < f64::from_bits(0x3e30_0000_0000_0000) {
@@ -1878,6 +2041,7 @@ pub fn asinh(x: f64) -> f64 {
         let t = ax * ax;
         ln1p(ax + t / (1.0 + sqrt(1.0 + t)))
     };
+
     f64::from_bits(mag.to_bits() | sign)
 }
 
@@ -1886,15 +2050,19 @@ pub fn acosh(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     if x < 1.0 {
         return f64::NAN;
     }
+
     if x == 1.0 {
         return 0.0;
     }
+
     if x.is_infinite() {
         return f64::INFINITY;
     }
+
     if x > f64::from_bits(0x41b0_0000_0000_0000) {
         ln(x) + core::f64::consts::LN_2
     } else if x > 2.0 {
@@ -1911,22 +2079,27 @@ pub fn atanh(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
+
     let sign = x.to_bits() & SIGN_MASK_F64;
     let ax = fabs(x);
     if ax > 1.0 {
         return f64::NAN;
     }
+
     if ax == 1.0 {
         return f64::from_bits(f64::INFINITY.to_bits() | sign);
     }
+
     if ax < f64::from_bits(0x3e30_0000_0000_0000) {
         return x;
     }
+
     let mag = if ax < 0.5 {
         let t = ax + ax;
         0.5 * ln1p(t + t * ax / (1.0 - ax))
     } else {
         0.5 * ln1p((ax + ax) / (1.0 - ax))
     };
+
     f64::from_bits(mag.to_bits() | sign)
 }

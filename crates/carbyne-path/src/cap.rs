@@ -61,6 +61,7 @@ impl FileMode {
         if (bits & !Self::VALID_MASK) != 0 {
             return None;
         }
+
         Some(Self(bits))
     }
 
@@ -83,6 +84,7 @@ impl OpenFlags {
     /// Read-only access mode (`0`). Because its bit pattern is zero, inspect access mode via
     /// [`Self::access_mode`] or [`Self::is_read_only`] rather than [`Self::contains`].
     pub const RDONLY: Self = Self(0o0);
+
     pub const WRONLY: Self = Self(0o1);
     pub const RDWR: Self = Self(0o2);
     pub const ACCMODE: Self = Self(0o3);
@@ -101,21 +103,25 @@ impl OpenFlags {
 
     #[cfg(target_arch = "aarch64")]
     pub const DIRECTORY: Self = Self(0o40000);
+
     #[cfg(not(target_arch = "aarch64"))]
     pub const DIRECTORY: Self = Self(0o200_000);
 
     #[cfg(target_arch = "aarch64")]
     pub const NOFOLLOW: Self = Self(0o100_000);
+
     #[cfg(not(target_arch = "aarch64"))]
     pub const NOFOLLOW: Self = Self(0o400_000);
 
     #[cfg(target_arch = "aarch64")]
     pub const DIRECT: Self = Self(0o200_000);
+
     #[cfg(not(target_arch = "aarch64"))]
     pub const DIRECT: Self = Self(0o40000);
 
     #[cfg(target_arch = "aarch64")]
     pub const LARGEFILE: Self = Self(0o400_000);
+
     #[cfg(not(target_arch = "aarch64"))]
     pub const LARGEFILE: Self = Self(0o100_000);
 
@@ -237,23 +243,31 @@ pub struct ResolveFlags(u64);
 
 impl ResolveFlags {
     pub const NONE: Self = Self(0);
+
     /// Block crossing mount-point boundaries (including bind mounts).
     pub const NO_XDEV: Self = Self(0x01);
+
     /// Block magic-link traversal (e.g. `/proc/self/fd/*`).
     pub const NO_MAGICLINKS: Self = Self(0x02);
+
     /// Block all symbolic link resolution.
     pub const NO_SYMLINKS: Self = Self(0x04);
+
     /// Prevent path resolution from escaping beneath `dirfd` (rejects absolute paths and `..`).
     pub const BENEATH: Self = Self(0x08);
+
     /// Treat `dirfd` as the root directory during resolution (chroot-like).
     pub const IN_ROOT: Self = Self(0x10);
+
     /// Only succeed if lookup can be satisfied from kernel dcache without blocking.
     pub const CACHED: Self = Self(0x20);
 
     /// Default resolution policy: confined beneath `dirfd`.
     pub const DEFAULT: Self = Self::BENEATH;
+
     /// Recommended capability policy: beneath `dirfd`, no symlinks, no magiclinks.
     pub const CONFINED: Self = Self(Self::BENEATH.0 | Self::NO_SYMLINKS.0 | Self::NO_MAGICLINKS.0);
+
     /// Strictest policy: confined plus no mount-point crossings.
     pub const STRICT: Self = Self(Self::CONFINED.0 | Self::NO_XDEV.0);
 
@@ -270,6 +284,7 @@ impl ResolveFlags {
         if (bits & !Self::ALL_KNOWN) != 0 {
             return None;
         }
+
         Some(Self(bits))
     }
 
@@ -329,11 +344,14 @@ impl BitAnd for ResolveFlags {
 pub enum OpenHowError {
     /// Access mode bits were `0o3` or incompatible with `O_TMPFILE` (which requires write access).
     InvalidAccessMode,
+
     /// Flags contained unknown bits or an illegal Linux combination (e.g. `O_PATH` with `O_CREAT`,
     /// `O_TMPFILE` with `O_CREAT`, or `__O_TMPFILE` without `O_DIRECTORY`).
     InvalidFlags,
+
     /// `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` were both set.
     ConflictingResolveFlags,
+
     /// Non-zero `mode` was supplied without `O_CREAT` or `O_TMPFILE` (kernel rejects with `EINVAL`).
     UnexpectedMode,
 }
@@ -346,6 +364,7 @@ impl fmt::Display for OpenHowError {
             Self::ConflictingResolveFlags => "conflicting openat2 resolve flags",
             Self::UnexpectedMode => "unexpected non-zero mode without O_CREAT or O_TMPFILE",
         };
+
         f.pad(msg)
     }
 }
@@ -359,6 +378,7 @@ pub struct UnlinkFlags(u32);
 
 impl UnlinkFlags {
     pub const NONE: Self = Self(0);
+
     /// Remove an empty directory (`AT_REMOVEDIR = 0x200`).
     pub const REMOVEDIR: Self = Self(0x200);
 
@@ -383,6 +403,7 @@ impl UnlinkFlags {
 
 impl BitOr for UnlinkFlags {
     type Output = Self;
+
     #[inline]
     fn bitor(self, rhs: Self) -> Self {
         Self(self.0 | rhs.0)
@@ -391,6 +412,7 @@ impl BitOr for UnlinkFlags {
 
 impl BitAnd for UnlinkFlags {
     type Output = Self;
+
     #[inline]
     fn bitand(self, rhs: Self) -> Self {
         Self(self.0 & rhs.0)
@@ -404,10 +426,13 @@ pub struct RenameFlags(u32);
 
 impl RenameFlags {
     pub const NONE: Self = Self(0);
+
     /// Fail with `EEXIST` if the target path already exists (`RENAME_NOREPLACE = 1`).
     pub const NOREPLACE: Self = Self(1);
+
     /// Atomically exchange two existing paths (`RENAME_EXCHANGE = 2`).
     pub const EXCHANGE: Self = Self(2);
+
     /// Create a whiteout entry at the source path (`RENAME_WHITEOUT = 4`).
     pub const WHITEOUT: Self = Self(4);
 
@@ -432,6 +457,7 @@ impl RenameFlags {
 
 impl BitOr for RenameFlags {
     type Output = Self;
+
     #[inline]
     fn bitor(self, rhs: Self) -> Self {
         Self(self.0 | rhs.0)
@@ -440,6 +466,7 @@ impl BitOr for RenameFlags {
 
 impl BitAnd for RenameFlags {
     type Output = Self;
+
     #[inline]
     fn bitand(self, rhs: Self) -> Self {
         Self(self.0 & rhs.0)
@@ -454,12 +481,16 @@ pub struct FallocateMode(u32);
 impl FallocateMode {
     /// Allocate and extend file size if `offset + len > size`.
     pub const ALLOCATE: Self = Self(0);
+
     /// Allocate space without changing file size (`FALLOC_FL_KEEP_SIZE = 0x01`).
     pub const KEEP_SIZE: Self = Self(0x01);
+
     /// Deallocate range and zero-fill reads (`FALLOC_FL_PUNCH_HOLE = 0x02`, requires `KEEP_SIZE`).
     pub const PUNCH_HOLE: Self = Self(0x02);
+
     /// Remove a byte range and shift subsequent data (`FALLOC_FL_COLLAPSE_RANGE = 0x08`).
     pub const COLLAPSE_RANGE: Self = Self(0x08);
+
     /// Zero a byte range (`FALLOC_FL_ZERO_RANGE = 0x10`).
     pub const ZERO_RANGE: Self = Self(0x10);
 
@@ -484,6 +515,7 @@ impl FallocateMode {
 
 impl BitOr for FallocateMode {
     type Output = Self;
+
     #[inline]
     fn bitor(self, rhs: Self) -> Self {
         Self(self.0 | rhs.0)
@@ -492,6 +524,7 @@ impl BitOr for FallocateMode {
 
 impl BitAnd for FallocateMode {
     type Output = Self;
+
     #[inline]
     fn bitand(self, rhs: Self) -> Self {
         Self(self.0 & rhs.0)
@@ -522,9 +555,11 @@ impl OpenHow {
         if !flags.access_mode_valid() {
             return Err(OpenHowError::InvalidAccessMode);
         }
+
         if (flags.0 & !OpenFlags::ALL_KNOWN) != 0 {
             return Err(OpenHowError::InvalidFlags);
         }
+
         if !resolve.is_valid() {
             return Err(OpenHowError::ConflictingResolveFlags);
         }
@@ -535,6 +570,7 @@ impl OpenHow {
             if (flags.0 & !OpenFlags::PATH_ALLOWED_MASK) != 0 {
                 return Err(OpenHowError::InvalidFlags);
             }
+
             if mode.bits() != 0 {
                 return Err(OpenHowError::UnexpectedMode);
             }
@@ -543,10 +579,12 @@ impl OpenHow {
                 if !flags.contains(OpenFlags::TMPFILE) || flags.contains(OpenFlags::CREAT) {
                     return Err(OpenHowError::InvalidFlags);
                 }
+
                 if flags.is_read_only() {
                     return Err(OpenHowError::InvalidAccessMode);
                 }
             }
+
             if !flags.requires_mode() && mode.bits() != 0 {
                 return Err(OpenHowError::UnexpectedMode);
             }
@@ -604,6 +642,7 @@ impl OpenHow {
         if !resolve.is_valid() {
             return Err(OpenHowError::ConflictingResolveFlags);
         }
+
         Ok(Self {
             flags: self.flags,
             mode: self.mode,
@@ -638,6 +677,7 @@ impl OpenHow {
         if (self.flags & OpenFlags::PATH.bits()) != 0 {
             return Err(OpenHowError::InvalidFlags);
         }
+
         Ok(Self {
             flags: self.flags | OpenFlags::DIRECT.bits(),
             mode: self.mode,

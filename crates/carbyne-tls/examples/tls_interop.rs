@@ -68,6 +68,7 @@ fn valgrind_make_mem_undefined(buf: &[u8]) {
         0,
         0,
     ];
+
     // SAFETY: Valgrind x86-64 client-request sequence; architecturally a pure NOP outside Valgrind.
     unsafe {
         core::arch::asm!(
@@ -95,6 +96,7 @@ fn valgrind_make_mem_defined(buf: &[u8]) {
         0,
         0,
     ];
+
     // SAFETY: Valgrind x86-64 client-request sequence; architecturally a pure NOP outside Valgrind.
     unsafe {
         core::arch::asm!(
@@ -122,6 +124,7 @@ fn valgrind_make_mem_undefined(buf: &[u8]) {
         0,
         0,
     ];
+
     // SAFETY: Valgrind AArch64 client-request sequence; architecturally a pure NOP outside Valgrind.
     unsafe {
         core::arch::asm!(
@@ -149,6 +152,7 @@ fn valgrind_make_mem_defined(buf: &[u8]) {
         0,
         0,
     ];
+
     // SAFETY: Valgrind AArch64 client-request sequence; architecturally a pure NOP outside Valgrind.
     unsafe {
         core::arch::asm!(
@@ -176,6 +180,7 @@ fn run_ctgrind_canary() -> i32 {
     if black_box(secret[0]) == 0x42 {
         let _ = write_stdout_all(b"canary-branch-taken\n");
     }
+
     0
 }
 
@@ -207,12 +212,14 @@ fn run_ctgrind_audit() -> i32 {
             &th2[..th_len],
             fin_ok.as_bytes(),
         );
+
         let eq2 = verify_finished_data(
             suite,
             &hs.server_handshake_traffic,
             &th2[..th_len],
             &fin_bad[..th_len],
         );
+
         let eq_u8 = u8::from(eq1) | (u8::from(eq2) << 1);
         valgrind_make_mem_defined(core::slice::from_ref(&eq_u8));
         let _ = black_box(eq_u8);
@@ -245,11 +252,13 @@ fn run_ctgrind_audit() -> i32 {
         valgrind_make_mem_undefined(&stek_nonce_base);
         let ts = UnixTimestamp::from_secs(1_775_000_000);
         let mut stek_rng = Rng::from_seed(Seed::from_u64(0x57EC_0001));
+
         let mut stek_ring = TicketKeyRing::from_single_key(
             TicketKey::from_raw_parts(stek_name, &stek_raw_key, stek_nonce_base, ts),
             3600,
             43_200,
         );
+
         let mut wire_ticket = [0u8; STATELESS_TICKET_WIRE_LEN];
         let life = stek_ring
             .seal_ticket(
@@ -267,11 +276,13 @@ fn run_ctgrind_audit() -> i32 {
         valgrind_make_mem_defined(&wire_ticket);
         valgrind_make_mem_defined(&stek_raw_key);
         valgrind_make_mem_defined(&stek_nonce_base);
+
         let verify_ring = TicketKeyRing::from_single_key(
             TicketKey::from_raw_parts(stek_name, &stek_raw_key, stek_nonce_base, ts),
             3600,
             43_200,
         );
+
         let opened = verify_ring
             .open_ticket(&wire_ticket, ts, Some("localhost"))
             .expect("open ticket");
@@ -298,6 +309,7 @@ fn run_ctgrind_audit() -> i32 {
         valgrind_make_mem_defined(&shared_secret);
         let _ = black_box((ct, plen, wire[5]));
     }
+
     let _ = write_stdout_all(b"tls ctgrind ok\n");
     0
 }
@@ -311,16 +323,19 @@ fn read_file_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, ()> {
     if path.len() >= cbuf.len() {
         return Err(());
     }
+
     cbuf[..path.len()].copy_from_slice(path);
     cbuf[path.len()] = 0;
     let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
     let fd = openat2_raw(AT_FDCWD, cstr, O_RDONLY, 0, 0).map_err(|_| ())?;
     let mut total = 0usize;
+
     loop {
         if total >= out.len() {
             let _ = close_fd(fd);
             return Err(());
         }
+
         match read_fd(fd, &mut out[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
@@ -330,6 +345,7 @@ fn read_file_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, ()> {
             }
         }
     }
+
     let _ = close_fd(fd);
     Ok(total)
 }
@@ -339,6 +355,7 @@ fn write_file_bytes(path: &[u8], data: &[u8]) -> Result<(), ()> {
     if path.len() >= cbuf.len() {
         return Err(());
     }
+
     cbuf[..path.len()].copy_from_slice(path);
     cbuf[path.len()] = 0;
     let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
@@ -355,10 +372,12 @@ fn encode_pem_cert(der: &[u8], out: &mut ByteBuf<'_>) -> Result<(), ()> {
     let mut b64_raw = [MaybeUninit::<u8>::uninit(); 16_384];
     let mut b64 = ByteBuf::from_uninit_slice(&mut b64_raw);
     let _ = base64::STANDARD.encode(der, &mut b64).map_err(|_| ())?;
+
     for chunk in b64.as_bytes().chunks(64) {
         let _ = out.put_slice(chunk).map_err(|_| ())?;
         out.put_u8(b'\n').map_err(|_| ())?;
     }
+
     let _ = out
         .put_slice(b"-----END CERTIFICATE-----\n")
         .map_err(|_| ())?;
@@ -453,6 +472,7 @@ fn emit_handshake_line(info: &HandshakeInfo) {
         .alpn
         .as_ref()
         .map_or("none", carbyne_bytes::InlineStr::as_str);
+
     let _ = writeln!(
         buf,
         "HANDSHAKE group={} cipher={} alpn={} hrr={} auth={} resumed={} ocsp={}",
@@ -464,6 +484,7 @@ fn emit_handshake_line(info: &HandshakeInfo) {
         u8::from(info.resumed),
         u8::from(info.ocsp_stapled_verified),
     );
+
     let _ = write_stdout_all(buf.as_bytes());
 }
 
@@ -476,19 +497,23 @@ fn load_pem_certs_into_arena<'a>(
     let mut rest = &pem_buf[..n];
     let mut certs = InlineVec::new();
     let mut der_raw = [MaybeUninit::<u8>::uninit(); 16_384];
+
     while !rest.is_empty() {
         let mut der_buf = ByteBuf::from_uninit_slice(&mut der_raw);
         let Ok((dlen, next)) = parse_pem_block(rest, "CERTIFICATE", &mut der_buf) else {
             break;
         };
+
         let slot = arena.alloc_copied(dlen, 0u8).map_err(|_| ())?;
         slot.copy_from_slice(&der_buf.as_bytes()[..dlen]);
         let _ = certs.try_push(&*slot);
         rest = next;
     }
+
     if certs.is_empty() {
         return Err(());
     }
+
     Ok(certs)
 }
 
@@ -567,11 +592,13 @@ fn main(args: ProcessArgs) -> i32 {
     for a in args.args() {
         let _ = argv.try_push(a);
     }
+
     let slice = argv.as_slice();
 
     if slice.contains(&b"--ctgrind-canary".as_slice()) {
         return run_ctgrind_canary();
     }
+
     if slice.contains(&b"--ctgrind".as_slice()) {
         return run_ctgrind_audit();
     }
@@ -580,6 +607,7 @@ fn main(args: ProcessArgs) -> i32 {
         let pos = slice.iter().position(|&x| x == flag)?;
         slice.get(pos + 1).copied()
     };
+
     let has_flag = |flag: &[u8]| -> bool { slice.contains(&flag) };
 
     let mut map = MemoryMap::with_config(
@@ -602,6 +630,7 @@ fn main(args: ProcessArgs) -> i32 {
         let seed = get_opt(b"--seed")
             .and_then(parse_u64_ascii)
             .unwrap_or(0xA11CE);
+
         let Ok((root_der, leaf_der, _)) = mint_self_signed_chain(
             alg,
             "client.carbyne.local",
@@ -613,6 +642,7 @@ fn main(args: ProcessArgs) -> i32 {
         ) else {
             return 2;
         };
+
         let mut pem_raw = [MaybeUninit::<u8>::uninit(); 24_576];
         let mut pem = ByteBuf::from_uninit_slice(&mut pem_raw);
         if encode_pem_cert(root_der, &mut pem).is_err()
@@ -620,12 +650,14 @@ fn main(args: ProcessArgs) -> i32 {
         {
             return 3;
         }
+
         pem.clear();
         if encode_pem_cert(leaf_der, &mut pem).is_err()
             || write_file_bytes(leaf_out, pem.as_bytes()).is_err()
         {
             return 4;
         }
+
         return 0;
     }
 
@@ -635,6 +667,7 @@ fn main(args: ProcessArgs) -> i32 {
     if let Some(a) = get_opt(b"--alpn").and_then(|b| core::str::from_utf8(b).ok()) {
         parse_alpn_csv(a, &mut alpn_list);
     }
+
     let do_key_update = has_flag(b"--key-update");
 
     let pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)).expect("pool");
@@ -655,10 +688,12 @@ fn main(args: ProcessArgs) -> i32 {
         let sni_str = core::str::from_utf8(get_opt(b"--sni").unwrap_or(b"localhost")).expect("sni");
         let sni = ServerName::parse(sni_str).expect("server name");
         let ca_path = get_opt(b"--ca").expect("--ca required");
+
         let Ok(ca_certs) = load_pem_certs_into_arena(ca_path, &mut arena) else {
             let _ = write_stderr_all(b"failed to load --ca\n");
             return 10;
         };
+
         let mut trust_val = TrustStore::new();
         for &c in ca_certs.as_slice() {
             if trust_val.add_der(c).is_err() {
@@ -666,6 +701,7 @@ fn main(args: ProcessArgs) -> i32 {
                 return 11;
             }
         }
+
         let trust: &_ = arena.alloc_val(trust_val).expect("trust");
 
         let do_resume = has_flag(b"--resume");
@@ -679,9 +715,11 @@ fn main(args: ProcessArgs) -> i32 {
         if has_flag(b"--require-ocsp") {
             ccfg_val = ccfg_val.with_revocation_policy(RevocationPolicy::RequireValidOcspStaple);
         }
+
         if let Some(comp_opt) = get_opt(b"--cert-comp") {
             ccfg_val = ccfg_val.with_cert_compression(parse_cert_comp(comp_opt));
         }
+
         if do_resume {
             ccfg_val = ccfg_val
                 .with_session_cache(sess_cache)
@@ -696,21 +734,26 @@ fn main(args: ProcessArgs) -> i32 {
             let Ok(certs) = load_pem_certs_into_arena(cert_path, &mut arena) else {
                 return 12;
             };
+
             let sk = if let Some(key_path) = get_opt(b"--client-key") {
                 let mut kbuf = [0u8; 32_768];
                 let Ok(klen) = read_file_bytes(key_path, &mut kbuf) else {
                     return 13;
                 };
+
                 let Ok(parsed) = parse_private_key_pem(&kbuf[..klen]) else {
                     return 13;
                 };
+
                 parsed
             } else {
                 let Ok(minted) = gen_key(key_alg, seed ^ 0x5555_AAAA) else {
                     return 13;
                 };
+
                 minted
             };
+
             let sk_ref: &_ = arena.alloc_val(sk).expect("sk");
             let cid_val = TlsIdentity::new(certs.as_slice(), sk_ref)
                 .expect("cid")
@@ -735,15 +778,18 @@ fn main(args: ProcessArgs) -> i32 {
                     let _ = write_stderr_all(b"socket failed\n");
                     return;
                 };
+
                 let dl = ctx.deadline_in(Duration::from_secs_saturating(10));
                 if ctx.connect(&sock, addr, Some(dl)).await.is_err() {
                     let _ = write_stderr_all(b"connect failed\n");
                     let _ = ctx.close_raw(sock.into_raw(), None).await;
                     return;
                 }
+
                 let mut rng = Rng::from_seed(Seed::from_u64(
                     0xC11E_7150 ^ now.secs().cast_unsigned() ^ (attempt as u64),
                 ));
+
                 let mut tls = match TlsStream::connect(
                     ctx,
                     pool,
@@ -769,6 +815,7 @@ fn main(args: ProcessArgs) -> i32 {
                         return;
                     }
                 };
+
                 if let Some(info) = tls.handshake_info() {
                     emit_handshake_line(&info);
                     if do_resume && attempt == 1 && !info.resumed {
@@ -785,6 +832,7 @@ fn main(args: ProcessArgs) -> i32 {
                 let mut rx = [0u8; 1024];
                 let mut rem = send_bytes;
                 let mut offset = 0usize;
+
                 while rem > 0 {
                     if do_key_update
                         && offset == 1024
@@ -794,10 +842,12 @@ fn main(args: ProcessArgs) -> i32 {
                         exit_code.set(21);
                         return;
                     }
+
                     let take = rem.min(tx.len());
                     for (i, b) in tx[..take].iter_mut().enumerate() {
                         *b = b'A' + (((offset + i) % 26) as u8);
                     }
+
                     if tls
                         .write_all(ctx, pool, &tx[..take], Some(dl))
                         .await
@@ -807,6 +857,7 @@ fn main(args: ProcessArgs) -> i32 {
                         exit_code.set(22);
                         return;
                     }
+
                     let mut got = 0usize;
                     while got < take {
                         match tls.read_some(ctx, pool, &mut rx[got..take], Some(dl)).await {
@@ -823,19 +874,23 @@ fn main(args: ProcessArgs) -> i32 {
                             }
                         }
                     }
+
                     if rx[..take] != tx[..take] {
                         let _ = write_stderr_all(b"echo mismatch\n");
                         exit_code.set(25);
                         return;
                     }
+
                     offset += take;
                     rem -= take;
                 }
+
                 if do_key_update && send_bytes <= 1024 {
                     if tls.key_update(ctx, pool, true, Some(dl)).await.is_err() {
                         exit_code.set(26);
                         return;
                     }
+
                     if tls
                         .write_all(ctx, pool, b"AFTER-KU", Some(dl))
                         .await
@@ -844,6 +899,7 @@ fn main(args: ProcessArgs) -> i32 {
                         exit_code.set(27);
                         return;
                     }
+
                     let mut got = 0usize;
                     while got < 8 {
                         let Ok(n) = tls.read_some(ctx, pool, &mut rx[got..8], Some(dl)).await
@@ -851,21 +907,26 @@ fn main(args: ProcessArgs) -> i32 {
                             exit_code.set(28);
                             return;
                         };
+
                         if n == 0 {
                             exit_code.set(28);
                             return;
                         }
+
                         got += n;
                     }
+
                     if &rx[..8] != b"AFTER-KU" {
                         exit_code.set(29);
                         return;
                     }
                 }
+
                 let _ = tls.shutdown(ctx, pool, Some(dl)).await;
                 let (sock, _) = tls.into_inner();
                 let _ = ctx.close_raw(sock.into_raw(), None).await;
             }
+
             let _ = write_stdout_all(b"CLIENT_OK\n");
             exit_code.set(0);
         });
@@ -890,15 +951,18 @@ fn main(args: ProcessArgs) -> i32 {
                     let _ = write_stderr_all(b"load --cert failed\n");
                     return 30;
                 };
+
                 let mut kbuf = [0u8; 32_768];
                 let Ok(klen) = read_file_bytes(key_path, &mut kbuf) else {
                     let _ = write_stderr_all(b"load --key failed\n");
                     return 30;
                 };
+
                 let Ok(sk) = parse_private_key_pem(&kbuf[..klen]) else {
                     let _ = write_stderr_all(b"parse --key failed\n");
                     return 30;
                 };
+
                 let sk_ref: &_ = arena.alloc_val(sk).expect("srv_sk");
                 TlsIdentity::new(certs.as_slice(), sk_ref).expect("srv_id")
             } else {
@@ -915,6 +979,7 @@ fn main(args: ProcessArgs) -> i32 {
                     let _ = write_stderr_all(b"mint cert failed\n");
                     return 30;
                 };
+
                 let mut pem_raw = [MaybeUninit::<u8>::uninit(); 24_576];
                 let mut pem = ByteBuf::from_uninit_slice(&mut pem_raw);
                 if encode_pem_cert(root_der, &mut pem).is_err()
@@ -923,6 +988,7 @@ fn main(args: ProcessArgs) -> i32 {
                     let _ = write_stderr_all(b"write ca-out failed\n");
                     return 31;
                 }
+
                 TlsIdentity::new(&[leaf_der], leaf_k).expect("srv_id")
             };
 
@@ -932,10 +998,12 @@ fn main(args: ProcessArgs) -> i32 {
                 let _ = write_stderr_all(b"load --ocsp-staple failed\n");
                 return 31;
             };
+
             let oslice = arena.alloc_copied(olen, 0u8).expect("ocsp slice");
             oslice.copy_from_slice(&obuf[..olen]);
             id_val = id_val.with_ocsp_staple(oslice);
         }
+
         id_val = id_val
             .with_precompressed_in(&mut arena)
             .expect("precompress srv_id");
@@ -959,10 +1027,12 @@ fn main(args: ProcessArgs) -> i32 {
                 let _ = write_stderr_all(b"load mtls-ca failed\n");
                 return 32;
             };
+
             let mut ctrust = TrustStore::new();
             for &c in ca_certs.as_slice() {
                 let _ = ctrust.add_der(c);
             }
+
             let ctrust_ref: &_ = arena.alloc_val(ctrust).expect("ctrust");
             scfg_val = scfg_val.with_client_auth(ctrust_ref);
         }
@@ -991,9 +1061,11 @@ fn main(args: ProcessArgs) -> i32 {
                     let _ = write_stderr_all(b"accept failed\n");
                     return;
                 };
+
                 let mut rng = Rng::from_seed(Seed::from_u64(
                     0x5E77_7150 ^ now.secs().cast_unsigned() ^ (idx as u64),
                 ));
+
                 let mut tls = match TlsStream::accept(
                     ctx,
                     pool,
@@ -1018,12 +1090,15 @@ fn main(args: ProcessArgs) -> i32 {
                         return;
                     }
                 };
+
                 if let Some(info) = tls.handshake_info() {
                     emit_handshake_line(&info);
                 }
+
                 let mut buf = [0u8; 1024];
                 let mut ku_done = false;
                 let mut echoed = 0usize;
+
                 loop {
                     match tls.read_some(ctx, pool, &mut buf, Some(dl)).await {
                         Ok(0) => break,
@@ -1032,10 +1107,12 @@ fn main(args: ProcessArgs) -> i32 {
                                 ku_done = true;
                                 let _ = tls.key_update(ctx, pool, true, Some(dl)).await;
                             }
+
                             if tls.write_all(ctx, pool, &buf[..n], Some(dl)).await.is_err() {
                                 exit_code.set(41);
                                 return;
                             }
+
                             echoed += n;
                             if echo_limit.is_some_and(|lim| echoed >= lim) {
                                 break;
@@ -1047,10 +1124,12 @@ fn main(args: ProcessArgs) -> i32 {
                         }
                     }
                 }
+
                 let _ = tls.shutdown(ctx, pool, Some(dl)).await;
                 let (sock, _) = tls.into_inner();
                 let _ = ctx.close_raw(sock.into_raw(), None).await;
             }
+
             let _ = ctx.close_raw(listener.into_raw(), None).await;
             let _ = write_stdout_all(b"SERVER_OK\n");
             exit_code.set(0);

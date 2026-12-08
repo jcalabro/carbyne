@@ -30,21 +30,26 @@ impl ExploreCursor<'_> {
         if arity <= 1 {
             return 0;
         }
+
         let d = self.cur_depth;
         if d >= MAX_EXPLORE_DEPTH {
             self.depth_truncated = true;
             return 0;
         }
+
         self.cur_depth = d + 1;
         if d < self.prefix_len {
             return self.stack.get(d).map_or(0, |f| f.chosen.min(arity - 1));
         }
+
         if let Some(slot) = self.stack.get_mut(d) {
             *slot = ChoiceFrame { chosen: 0, arity };
         }
+
         if self.cur_depth > self.effective_len {
             self.effective_len = self.cur_depth;
         }
+
         0
     }
 
@@ -84,6 +89,7 @@ impl ScheduleExplorer {
             chosen: 0,
             arity: 1,
         }; MAX_EXPLORE_DEPTH];
+
         let mut prefix_len = 0usize;
         let mut runs = 0u64;
         let mut max_depth = 0usize;
@@ -99,12 +105,14 @@ impl ScheduleExplorer {
                     effective_len: prefix_len,
                     depth_truncated: false,
                 };
+
                 scenario(&mut scope, &mut cursor)?;
                 (
                     cursor.effective_len.min(cursor.cur_depth),
                     cursor.depth_truncated,
                 )
             };
+
             any_truncated |= truncated;
             runs = runs.wrapping_add(1);
             if used_len > max_depth {

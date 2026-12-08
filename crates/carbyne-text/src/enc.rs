@@ -18,14 +18,19 @@ use crate::search::{memchr, memchr2, validate_utf8};
 pub enum EncError {
     /// Destination [`ByteBuf`] lacks capacity.
     Capacity,
+
     /// Input byte length is not a multiple of the code-unit width (2 for UTF-16, 4 for UTF-32).
     OddLength,
+
     /// Encountered an unpaired or malformed UTF-16 surrogate code unit (`0xD800..=0xDFFF`).
     InvalidSurrogate { offset: usize },
+
     /// Encountered an invalid Unicode scalar value (`> 0x10FFFF` or surrogate in UTF-32/WTF-8).
     InvalidCodePoint { offset: usize },
+
     /// Input UTF-8/WTF-8 sequence is malformed.
     InvalidUtf8 { offset: usize },
+
     /// Unicode scalar cannot be represented in the target single-byte encoding.
     Unmappable { offset: usize },
 }
@@ -140,6 +145,7 @@ pub const fn decode_surrogate_pair(high: u16, low: u16) -> Option<char> {
     if !matches!(high, 0xD800..=0xDBFF) || !matches!(low, 0xDC00..=0xDFFF) {
         return None;
     }
+
     let cp = 0x1_0000u32 + (((high as u32) - 0xD800) << 10) + ((low as u32) - 0xDC00);
     char::from_u32(cp)
 }
@@ -212,9 +218,11 @@ fn utf8_to_utf16_inner<const BE: bool>(
                 bytes[i + 6],
                 bytes[i + 7],
             ];
+
             if (u64::from_ne_bytes(chunk) & 0x8080_8080_8080_8080) != 0 {
                 break;
             }
+
             for k in 0..8 {
                 if BE {
                     batch[bi + k * 2] = 0;
@@ -224,9 +232,11 @@ fn utf8_to_utf16_inner<const BE: bool>(
                     batch[bi + k * 2 + 1] = 0;
                 }
             }
+
             bi += 16;
             i += 8;
         }
+
         while bi < 64 && i < bytes.len() && bytes[i] < 0x80 {
             if BE {
                 batch[bi] = 0;
@@ -235,14 +245,17 @@ fn utf8_to_utf16_inner<const BE: bool>(
                 batch[bi] = bytes[i];
                 batch[bi + 1] = 0;
             }
+
             bi += 2;
             i += 1;
         }
+
         if bi > 0 {
             if out.put_slice(&batch[..bi]).is_err() {
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             continue;
         }
 
@@ -250,6 +263,7 @@ fn utf8_to_utf16_inner<const BE: bool>(
         let Some(c) = src.get(i..).and_then(|s| s.chars().next()) else {
             break;
         };
+
         i += c.len_utf8();
         let (u0, u1) = encode_utf16_scalar(c);
         let r0 = if BE {
@@ -257,22 +271,26 @@ fn utf8_to_utf16_inner<const BE: bool>(
         } else {
             out.put_u16_le(u0)
         };
+
         if r0.is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
+
         if let Some(low) = u1 {
             let r1 = if BE {
                 out.put_u16_be(low)
             } else {
                 out.put_u16_le(low)
             };
+
             if r1.is_err() {
                 out.truncate(saved);
                 return Err(CapError);
             }
         }
     }
+
     Ok(out.len() - saved)
 }
 
@@ -306,10 +324,12 @@ fn utf16_to_utf8_inner<const BE: bool, const ALLOW_WTF8: bool>(
     if !src.len().is_multiple_of(2) {
         return Err(EncError::OddLength);
     }
+
     let saved = out.len();
     let (units, _) = src.as_chunks::<2>();
     let mut i = 0usize;
     let mut batch = [0u8; 64];
+
     while i < units.len() {
         // SWAR 4-unit (8-byte) ASCII fast path: single mask checks all 4 UTF-16 units < 0x80.
         let mut bi = 0usize;
@@ -319,14 +339,17 @@ fn utf16_to_utf8_inner<const BE: bool, const ALLOW_WTF8: bool>(
             let [c0, c1] = units[i + 2];
             let [d0, d1] = units[i + 3];
             let raw = u64::from_le_bytes([a0, a1, b0, b1, c0, c1, d0, d1]);
+
             let mask = if BE {
                 0x80FF_80FF_80FF_80FF
             } else {
                 0xFF80_FF80_FF80_FF80
             };
+
             if (raw & mask) != 0 {
                 break;
             }
+
             if BE {
                 batch[bi] = a1;
                 batch[bi + 1] = b1;
@@ -338,32 +361,39 @@ fn utf16_to_utf8_inner<const BE: bool, const ALLOW_WTF8: bool>(
                 batch[bi + 2] = c0;
                 batch[bi + 3] = d0;
             }
+
             bi += 4;
             i += 4;
         }
+
         while bi < 64 && i < units.len() {
             let [b0, b1] = units[i];
             let (hi, lo) = if BE { (b0, b1) } else { (b1, b0) };
             if hi != 0 || lo >= 0x80 {
                 break;
             }
+
             batch[bi] = lo;
             bi += 1;
             i += 1;
         }
+
         if bi > 0 {
             if out.put_slice(&batch[..bi]).is_err() {
                 out.truncate(saved);
                 return Err(EncError::Capacity);
             }
+
             continue;
         }
+
         let pair = units[i];
         let u = if BE {
             u16::from_be_bytes(pair)
         } else {
             u16::from_le_bytes(pair)
         };
+
         if (0xD800..=0xDBFF).contains(&u) {
             if let Some(&next_pair) = units.get(i + 1) {
                 let low = if BE {
@@ -371,46 +401,57 @@ fn utf16_to_utf8_inner<const BE: bool, const ALLOW_WTF8: bool>(
                 } else {
                     u16::from_le_bytes(next_pair)
                 };
+
                 if let Some(c) = decode_surrogate_pair(u, low) {
                     if put_char_utf8(c, out).is_err() {
                         out.truncate(saved);
                         return Err(EncError::Capacity);
                     }
+
                     i += 2;
                     continue;
                 }
             }
+
             if ALLOW_WTF8 {
                 if put_surrogate_wtf8(u, out).is_err() {
                     out.truncate(saved);
                     return Err(EncError::Capacity);
                 }
+
                 i += 1;
                 continue;
             }
+
             out.truncate(saved);
             return Err(EncError::InvalidSurrogate { offset: i * 2 });
         }
+
         if (0xDC00..=0xDFFF).contains(&u) {
             if ALLOW_WTF8 {
                 if put_surrogate_wtf8(u, out).is_err() {
                     out.truncate(saved);
                     return Err(EncError::Capacity);
                 }
+
                 i += 1;
                 continue;
             }
+
             out.truncate(saved);
             return Err(EncError::InvalidSurrogate { offset: i * 2 });
         }
+
         if let Some(c) = char::from_u32(u32::from(u))
             && put_char_utf8(c, out).is_err()
         {
             out.truncate(saved);
             return Err(EncError::Capacity);
         }
+
         i += 1;
     }
+
     Ok(out.len() - saved)
 }
 
@@ -431,6 +472,7 @@ fn wtf8_to_utf16_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
     let saved = out.len();
     let mut i = 0usize;
     let mut prev_was_high_surrogate = false;
+
     while let Some(&b0) = src.get(i) {
         let (cp, len) = if b0 < 0x80 {
             (u32::from(b0), 1usize)
@@ -439,20 +481,24 @@ fn wtf8_to_utf16_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
                 out.truncate(saved);
                 return Err(EncError::InvalidUtf8 { offset: i });
             };
+
             if (b1 & 0xC0) != 0x80 {
                 out.truncate(saved);
                 return Err(EncError::InvalidUtf8 { offset: i });
             }
+
             ((u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F), 2)
         } else if (0xE0..=0xEF).contains(&b0) {
             let (Some(&b1), Some(&b2)) = (src.get(i + 1), src.get(i + 2)) else {
                 out.truncate(saved);
                 return Err(EncError::InvalidUtf8 { offset: i });
             };
+
             if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b0 == 0xE0 && b1 < 0xA0) {
                 out.truncate(saved);
                 return Err(EncError::InvalidUtf8 { offset: i });
             }
+
             let v =
                 (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b2 & 0x3F);
             (v, 3)
@@ -463,6 +509,7 @@ fn wtf8_to_utf16_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
                 out.truncate(saved);
                 return Err(EncError::InvalidUtf8 { offset: i });
             };
+
             if (b1 & 0xC0) != 0x80
                 || (b2 & 0xC0) != 0x80
                 || (b3 & 0xC0) != 0x80
@@ -472,6 +519,7 @@ fn wtf8_to_utf16_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
                 out.truncate(saved);
                 return Err(EncError::InvalidUtf8 { offset: i });
             }
+
             let v = (u32::from(b0 & 0x07) << 18)
                 | (u32::from(b1 & 0x3F) << 12)
                 | (u32::from(b2 & 0x3F) << 6)
@@ -487,6 +535,7 @@ fn wtf8_to_utf16_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
             out.truncate(saved);
             return Err(EncError::InvalidSurrogate { offset: i });
         }
+
         prev_was_high_surrogate = (0xD800..=0xDBFF).contains(&cp);
 
         if cp <= 0xFFFF {
@@ -495,6 +544,7 @@ fn wtf8_to_utf16_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
             } else {
                 out.put_u16_le(cp as u16)
             };
+
             if r.is_err() {
                 out.truncate(saved);
                 return Err(EncError::Capacity);
@@ -503,18 +553,22 @@ fn wtf8_to_utf16_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
             let adj = cp - 0x1_0000;
             let hi = (0xD800 + (adj >> 10)) as u16;
             let lo = (0xDC00 + (adj & 0x3FF)) as u16;
+
             let r = if be {
                 out.put_u16_be(hi).and_then(|()| out.put_u16_be(lo))
             } else {
                 out.put_u16_le(hi).and_then(|()| out.put_u16_le(lo))
             };
+
             if r.is_err() {
                 out.truncate(saved);
                 return Err(EncError::Capacity);
             }
         }
+
         i += len;
     }
+
     Ok(out.len() - saved)
 }
 
@@ -540,11 +594,13 @@ fn utf8_to_utf32_inner(src: &str, out: &mut ByteBuf<'_>, be: bool) -> Result<usi
         } else {
             out.put_u32_le(c as u32)
         };
+
         if r.is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
     }
+
     Ok(out.len() - saved)
 }
 
@@ -562,6 +618,7 @@ fn utf32_to_utf8_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
     if !src.len().is_multiple_of(4) {
         return Err(EncError::OddLength);
     }
+
     let saved = out.len();
     let (chunks, _) = src.as_chunks::<4>();
     for (idx, &raw) in chunks.iter().enumerate() {
@@ -570,15 +627,18 @@ fn utf32_to_utf8_inner(src: &[u8], out: &mut ByteBuf<'_>, be: bool) -> Result<us
         } else {
             u32::from_le_bytes(raw)
         };
+
         let Some(c) = char::from_u32(cp) else {
             out.truncate(saved);
             return Err(EncError::InvalidCodePoint { offset: idx * 4 });
         };
+
         if put_char_utf8(c, out).is_err() {
             out.truncate(saved);
             return Err(EncError::Capacity);
         }
     }
+
     Ok(out.len() - saved)
 }
 
@@ -600,19 +660,24 @@ fn ascii_prefix_len(bytes: &[u8]) -> usize {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     let mut pos = 0usize;
     let (chunks, _) = bytes.as_chunks::<8>();
+
     for &c in chunks {
         let w = u64::from_ne_bytes(c);
         if (w & HIGH_BITS) != 0 {
             break;
         }
+
         pos += 8;
     }
+
     while let Some(&b) = bytes.get(pos) {
         if b >= 0x80 {
             break;
         }
+
         pos += 1;
     }
+
     pos
 }
 
@@ -629,20 +694,25 @@ pub fn latin1_to_utf8(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapErr
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             rem = rem.get(asc..).unwrap_or(&[]);
         }
+
         while let Some((&b, rest)) = rem.split_first() {
             if b < 0x80 {
                 break;
             }
+
             let pair = [0xC0 | (b >> 6), 0x80 | (b & 0x3F)];
             if out.put_slice(&pair).is_err() {
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             rem = rest;
         }
     }
+
     Ok(out.len() - saved)
 }
 
@@ -653,6 +723,7 @@ pub fn utf8_to_latin1(src: &str, out: &mut ByteBuf<'_>) -> Result<usize, EncErro
     let mut rem = src.as_bytes();
     let mut offset = 0usize;
     let asc = ascii_prefix_len(rem);
+
     if asc > 0 {
         if let Some(head) = rem.get(..asc)
             && out.put_slice(head).is_err()
@@ -660,9 +731,11 @@ pub fn utf8_to_latin1(src: &str, out: &mut ByteBuf<'_>) -> Result<usize, EncErro
             out.truncate(saved);
             return Err(EncError::Capacity);
         }
+
         offset += asc;
         rem = rem.get(asc..).unwrap_or(&[]);
     }
+
     if !rem.is_empty() {
         let s = core::str::from_utf8(rem).map_err(|_| EncError::InvalidUtf8 { offset })?;
         for c in s.chars() {
@@ -671,13 +744,16 @@ pub fn utf8_to_latin1(src: &str, out: &mut ByteBuf<'_>) -> Result<usize, EncErro
                 out.truncate(saved);
                 return Err(EncError::Unmappable { offset });
             }
+
             if out.put_u8(cp as u8).is_err() {
                 out.truncate(saved);
                 return Err(EncError::Capacity);
             }
+
             offset += c.len_utf8();
         }
     }
+
     Ok(out.len() - saved)
 }
 
@@ -694,12 +770,15 @@ pub fn win1252_to_utf8(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapEr
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             rem = rem.get(asc..).unwrap_or(&[]);
         }
+
         while let Some((&b, rest)) = rem.split_first() {
             if b < 0x80 {
                 break;
             }
+
             if b < 0xA0 {
                 let c = WIN1252_80_9F
                     .get(usize::from(b - 0x80))
@@ -716,9 +795,11 @@ pub fn win1252_to_utf8(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapEr
                     return Err(CapError);
                 }
             }
+
             rem = rest;
         }
     }
+
     Ok(out.len() - saved)
 }
 
@@ -739,18 +820,23 @@ pub fn utf8_to_win1252(src: &str, out: &mut ByteBuf<'_>) -> Result<usize, EncErr
                     break;
                 }
             }
+
             let Some(b) = found else {
                 out.truncate(saved);
                 return Err(EncError::Unmappable { offset });
             };
+
             b
         };
+
         if out.put_u8(byte).is_err() {
             out.truncate(saved);
             return Err(EncError::Capacity);
         }
+
         offset += c.len_utf8();
     }
+
     Ok(out.len() - saved)
 }
 
@@ -765,6 +851,7 @@ fn maximal_ill_formed_subpart(bytes: &[u8]) -> usize {
     let Some(&b0) = bytes.first() else {
         return 0;
     };
+
     let is_cont = |b: u8| (b & 0xC0) == 0x80;
     match b0 {
         0xE0 => {
@@ -827,6 +914,7 @@ pub fn utf8_lossy_into(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapEr
     const REPLACEMENT: &[u8; 3] = &[0xEF, 0xBF, 0xBD];
     let saved = out.len();
     let mut rem = src;
+
     while !rem.is_empty() {
         match validate_utf8(rem) {
             Ok(valid) => {
@@ -834,6 +922,7 @@ pub fn utf8_lossy_into(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapEr
                     out.truncate(saved);
                     return Err(CapError);
                 }
+
                 break;
             }
             Err(err) => {
@@ -845,16 +934,19 @@ pub fn utf8_lossy_into(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, CapEr
                     out.truncate(saved);
                     return Err(CapError);
                 }
+
                 if out.put_slice(REPLACEMENT).is_err() {
                     out.truncate(saved);
                     return Err(CapError);
                 }
+
                 let bad_slice = rem.get(good..).unwrap_or(&[]);
                 let skip = maximal_ill_formed_subpart(bad_slice).max(1);
                 rem = bad_slice.get(skip..).unwrap_or(&[]);
             }
         }
     }
+
     Ok(out.len() - saved)
 }
 
@@ -874,21 +966,26 @@ pub fn normalize_lf_into(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, Cap
             out.truncate(saved);
             return Err(CapError);
         }
+
         if out.put_u8(b'\n').is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
+
         let skip = if rem.get(pos + 1) == Some(&b'\n') {
             pos + 2
         } else {
             pos + 1
         };
+
         rem = rem.get(skip..).unwrap_or(&[]);
     }
+
     if !rem.is_empty() && out.put_slice(rem).is_err() {
         out.truncate(saved);
         return Err(CapError);
     }
+
     Ok(out.len() - saved)
 }
 
@@ -904,21 +1001,26 @@ pub fn normalize_crlf_into(src: &[u8], out: &mut ByteBuf<'_>) -> Result<usize, C
             out.truncate(saved);
             return Err(CapError);
         }
+
         if out.put_slice(b"\r\n").is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
+
         let skip = if rem.get(pos) == Some(&b'\r') && rem.get(pos + 1) == Some(&b'\n') {
             pos + 2
         } else {
             pos + 1
         };
+
         rem = rem.get(skip..).unwrap_or(&[]);
     }
+
     if !rem.is_empty() && out.put_slice(rem).is_err() {
         out.truncate(saved);
         return Err(CapError);
     }
+
     Ok(out.len() - saved)
 }
 
@@ -1031,6 +1133,7 @@ fn in_sorted_ranges(cp: u32, table: &[(u32, u32)]) -> bool {
         let Some(&(start, end)) = table.get(mid) else {
             break;
         };
+
         if cp < start {
             hi = mid;
         } else if cp > end {
@@ -1039,6 +1142,7 @@ fn in_sorted_ranges(cp: u32, table: &[(u32, u32)]) -> bool {
             return true;
         }
     }
+
     false
 }
 
@@ -1054,18 +1158,23 @@ pub fn char_display_width(c: char) -> Option<u8> {
     if (0x20..=0x7E).contains(&cp) {
         return Some(1);
     }
+
     if cp == 0 {
         return Some(0);
     }
+
     if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
         return None;
     }
+
     if in_sorted_ranges(cp, ZERO_WIDTH_RANGES) {
         return Some(0);
     }
+
     if in_sorted_ranges(cp, WIDE_RANGES) {
         return Some(2);
     }
+
     Some(1)
 }
 
@@ -1082,12 +1191,15 @@ pub fn str_display_width(s: &str) -> usize {
             break;
         }
     }
+
     if all_printable_ascii {
         return bytes.len();
     }
+
     let mut width = 0usize;
     for c in s.chars() {
         width += usize::from(char_display_width(c).unwrap_or(0));
     }
+
     width
 }

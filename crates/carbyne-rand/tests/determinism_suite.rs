@@ -36,14 +36,17 @@ fn test_time_value_types() -> Result<(), i32> {
     check(Duration::from_secs(u64::MAX).is_none(), 18)?;
     check(Duration::from_millis(u64::MAX).is_none(), 19)?;
     check(Duration::from_micros(u64::MAX).is_none(), 20)?;
+
     check(
         Duration::from_secs_saturating(u64::MAX) == Duration::MAX,
         21,
     )?;
+
     check(
         Duration::from_millis_saturating(u64::MAX) == Duration::MAX,
         22,
     )?;
+
     check(
         Duration::from_micros_saturating(u64::MAX) == Duration::MAX,
         23,
@@ -61,23 +64,28 @@ fn test_time_value_types() -> Result<(), i32> {
         Duration::MAX.checked_add(Duration::NANOSECOND).is_none(),
         31,
     )?;
+
     check(
         Duration::MAX.saturating_add(Duration::SECOND) == Duration::MAX,
         32,
     )?;
+
     check(
         Duration::ZERO.checked_sub(Duration::NANOSECOND).is_none(),
         33,
     )?;
+
     check(
         Duration::ZERO.saturating_sub(Duration::SECOND) == Duration::ZERO,
         34,
     )?;
+
     check(Duration::SECOND.checked_div(0).is_none(), 35)?;
     check(
         Duration::SECOND.checked_div(4) == Duration::from_millis(250),
         36,
     )?;
+
     check(Duration::MAX.checked_mul(2).is_none(), 37)?;
     check(Duration::MAX.saturating_mul(2) == Duration::MAX, 38)?;
     check(
@@ -92,10 +100,12 @@ fn test_time_value_types() -> Result<(), i32> {
         Instant::MAX.saturating_add(Duration::SECOND) == Instant::MAX,
         43,
     )?;
+
     check(
         Instant::EPOCH.checked_sub(Duration::NANOSECOND).is_none(),
         44,
     )?;
+
     check(
         Instant::EPOCH.saturating_sub(Duration::SECOND) == Instant::EPOCH,
         45,
@@ -107,6 +117,7 @@ fn test_time_value_types() -> Result<(), i32> {
         t2.checked_duration_since(t1) == Some(Duration::from_nanos(5_500)),
         46,
     )?;
+
     check(t1.checked_duration_since(t2).is_none(), 47)?;
     check(t1.saturating_duration_since(t2) == Duration::ZERO, 48)?;
     check(t1.abs_diff(t2) == Duration::from_nanos(5_500), 49)?;
@@ -116,26 +127,32 @@ fn test_time_value_types() -> Result<(), i32> {
     check(!dl.is_expired(Instant::from_nanos(10_499)), 51)?;
     check(dl.is_expired(Instant::from_nanos(10_500)), 52)?;
     check(dl.is_expired(Instant::from_nanos(10_501)), 53)?;
+
     check(
         dl.remaining(Instant::from_nanos(10_200)) == Duration::from_nanos(300),
         54,
     )?;
+
     check(
         dl.checked_remaining(Instant::from_nanos(10_501)).is_none(),
         55,
     )?;
+
     check(
         dl.overdue(Instant::from_nanos(10_600)) == Duration::from_nanos(100),
         56,
     )?;
+
     check(
         Instant::MAX.deadline_after(Duration::NANOSECOND).is_none(),
         57,
     )?;
+
     check(
         Deadline::after_saturating(Instant::MAX, Duration::SECOND) == Deadline::NEVER,
         58,
     )?;
+
     check(Deadline::IMMEDIATE.is_expired(Instant::EPOCH), 59)?;
 
     // UnixTimestamp negative timestamps, normalization, Ord, carry/borrow.
@@ -143,16 +160,19 @@ fn test_time_value_types() -> Result<(), i32> {
         UnixTimestamp::from_secs_nanos(0, 1_000_000_000).is_none(),
         60,
     )?;
+
     let neg_1ms = UnixTimestamp::from_millis(-1);
     check(
         neg_1ms.secs() == -1 && neg_1ms.subsec_nanos() == 999_000_000,
         61,
     )?;
+
     let neg_1000ms = UnixTimestamp::from_millis(-1_000);
     check(
         neg_1000ms.secs() == -1 && neg_1000ms.subsec_nanos() == 0,
         62,
     )?;
+
     let pos_1ms = UnixTimestamp::from_millis(1);
     check(neg_1000ms < neg_1ms, 63)?;
     check(neg_1ms < UnixTimestamp::UNIX_EPOCH, 64)?;
@@ -166,10 +186,12 @@ fn test_time_value_types() -> Result<(), i32> {
         .checked_sub(Duration::from_millis(2).ok_or(69)?)
         .ok_or(70)?;
     check(back == neg_1ms, 71)?;
+
     check(
         pos_1ms.checked_duration_since(neg_1ms) == Duration::from_millis(2),
         72,
     )?;
+
     check(neg_1ms.checked_duration_since(pos_1ms).is_none(), 73)?;
 
     let max_ts = UnixTimestamp::from_secs_nanos(i64::MAX, 999_999_999).ok_or(74)?;
@@ -190,6 +212,7 @@ fn test_clocks(args: ProcessArgs) -> Result<(), i32> {
         Instant::from_nanos(1_000),
         UnixTimestamp::from_secs(1_700_000_000),
     );
+
     let (m0, u0) = read_via_capability(&manual);
     check(m0 == Instant::from_nanos(1_000), 100)?;
     check(u0 == UnixTimestamp::from_secs(1_700_000_000), 101)?;
@@ -215,6 +238,7 @@ fn test_clocks(args: ProcessArgs) -> Result<(), i32> {
         .advance_to(Instant::from_nanos(2_000_001_000))
         .ok_or(109)?;
     check(delta == Duration::SECOND, 110)?;
+
     check(
         manual.unix_now() == UnixTimestamp::from_secs(1_600_000_001),
         111,
@@ -243,11 +267,13 @@ fn test_clocks(args: ProcessArgs) -> Result<(), i32> {
     let s_mono = os_sys.now();
     let s_unix = os_sys.unix_now();
     check(c_mono.abs_diff(s_mono) < Duration::SECOND, 119)?;
+
     let unix_diff = if c_unix >= s_unix {
         c_unix.checked_duration_since(s_unix)
     } else {
         s_unix.checked_duration_since(c_unix)
     };
+
     check(
         unix_diff.is_some_and(|d| d < Duration::from_secs(5).unwrap_or(Duration::MAX)),
         120,
@@ -267,6 +293,7 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
             == Some(TimerWheelError::ZeroTick),
         201,
     )?;
+
     check(arena.remaining() == rem_before, 202)?;
 
     // Undersized arena must fail atomically without mutating arena cursor.
@@ -277,6 +304,7 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
             == Some(TimerWheelError::Alloc(AllocError::OutOfMemory)),
         203,
     )?;
+
     check(tiny_arena.remaining() == tiny_rem, 204)?;
 
     // Sub-tick exact nanosecond precision: never fire early, never fire late.
@@ -306,6 +334,7 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
         wheel.next_expiry() == Some(Instant::from_nanos(1_000_000)),
         212,
     )?;
+
     check(
         wheel.advance_to(Instant::from_nanos(999_999), &mut out) == 0,
         213,
@@ -315,6 +344,7 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
         wheel.advance_to(Instant::from_nanos(1_000_000), &mut out) == 1,
         214,
     )?;
+
     check(out[0] == t_exact, 215)?;
     check(
         wheel.next_expiry() == Some(Instant::from_nanos(1_000_001)),
@@ -325,28 +355,33 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
         wheel.advance_to(Instant::from_nanos(1_000_001), &mut out) == 1,
         217,
     )?;
+
     check(out[0] == t_plus1, 218)?;
 
     check(
         wheel.advance_to(Instant::from_nanos(1_499_999), &mut out) == 0,
         219,
     )?;
+
     check(
         wheel.advance_to(Instant::from_nanos(1_500_000), &mut out) == 1,
         220,
     )?;
+
     check(out[0] == t_mid, 221)?;
 
     check(
         wheel.advance_to(Instant::from_nanos(1_999_999), &mut out) == 1,
         222,
     )?;
+
     check(out[0] == t_end, 223)?;
 
     check(
         wheel.advance_to(Instant::from_nanos(2_000_000), &mut out) == 1,
         224,
     )?;
+
     check(out[0] == t_next, 225)?;
     check(wheel.is_empty() && wheel.next_expiry().is_none(), 226)?;
 
@@ -360,11 +395,13 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
     let mut small = [t_exact; 3];
     let mut seen = [false; 25];
     let mut total_expired = 0usize;
+
     loop {
         let n = wheel.advance_to(Instant::from_nanos(100_000_000), &mut small);
         if n == 0 {
             break;
         }
+
         for tok in small.iter().take(n) {
             let mut found = false;
             for (idx, &orig) in scheduled.iter().enumerate() {
@@ -375,10 +412,12 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
                     break;
                 }
             }
+
             check(found, 229)?;
             total_expired += 1;
         }
     }
+
     check(total_expired == 25 && wheel.is_empty(), 230)?;
 
     // ABA safety and TimerToken raw u64 round-trip.
@@ -389,10 +428,12 @@ fn test_timer_wheel_core(args: ProcessArgs) -> Result<(), i32> {
         .schedule(Instant::from_nanos(10))
         .map_err(|_| 232)?;
     check(TimerToken::from_u64(first.to_u64()) == Some(first), 233)?;
+
     check(
         aba_wheel.schedule(Instant::from_nanos(20)) == Err(CapError),
         234,
     )?;
+
     check(aba_wheel.cancel(first), 235)?;
     check(!aba_wheel.cancel(first), 236)?;
 
@@ -446,6 +487,7 @@ fn test_timer_wheel_all_levels_and_overflow(args: ProcessArgs) -> Result<(), i32
                 255,
             )?;
         }
+
         let n = wheel.advance_to(Instant::from_nanos(ns), &mut out);
         check(n == 1 && out[0] == tokens[i], 256)?;
     }
@@ -523,6 +565,7 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                         check(wheel.deadline_of(tok) == Some(dl), 267)?;
                         let was_overdue = dl < wheel.now();
                         let mut inserted = false;
+
                         for entry in &mut model {
                             if entry.is_none() {
                                 *entry = Some((tok, dl, was_overdue));
@@ -531,6 +574,7 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                                 break;
                             }
                         }
+
                         check(inserted, 268)?;
                     }
                 }
@@ -597,8 +641,10 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                                     break;
                                 }
                             }
+
                             check(matched, 272)?;
                         }
+
                         // Even mid-drain, `wheel.now()` must never overshoot any non-overdue live timer!
                         for entry in &model {
                             if let Some((_, mdl, overdue)) = *entry
@@ -607,10 +653,12 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                                 check(wheel.now() <= mdl, 278)?;
                             }
                         }
+
                         if n < batch_cap {
                             break;
                         }
                     }
+
                     cur_now = target;
                     check(wheel.now() == cur_now, 279)?;
 
@@ -642,6 +690,7 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
                     });
                 }
             }
+
             check(wheel.next_expiry() == expected_min, 275)?;
         }
     }
@@ -685,11 +734,13 @@ fn test_rand_determinism_and_os_entropy(args: ProcessArgs) -> Result<(), i32> {
     let mut parent = Rng::from_seed(root);
     let mut child = parent.fork();
     let mut same_count = 0usize;
+
     for _ in 0..32 {
         if parent.next_u64() == child.next_u64() {
             same_count += 1;
         }
     }
+
     check(same_count == 0, 313)?;
 
     // 5. ChaCha8Rng chunk-invariance, seekability, and stream separation.
@@ -701,10 +752,12 @@ fn test_rand_determinism_and_os_entropy(args: ProcessArgs) -> Result<(), i32> {
     let mut chunked = [0u8; 256];
     let sizes = [1usize, 3, 7, 15, 38, 64, 65, 63];
     let mut off = 0usize;
+
     for sz in sizes {
         c_chunked.fill_bytes(&mut chunked[off..off + sz]);
         off += sz;
     }
+
     check(off == 256 && full == chunked, 314)?;
 
     // Seek directly to block 2 (byte offset 128) and verify exact match.
@@ -742,11 +795,13 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     let mut cc_or = 0u64;
     let mut rng_bits = [0usize; 64];
     let mut cc_bits = [0usize; 64];
+
     for _ in 0..bit_samples {
         let a = rng.next_u64();
         let b = cc.next_u64();
         rng_or |= a;
         cc_or |= b;
+
         if !cfg!(miri) {
             for bit in 0..64 {
                 rng_bits[bit] += usize::from((a >> bit) & 1 != 0);
@@ -754,6 +809,7 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
             }
         }
     }
+
     check(rng_or == u64::MAX && cc_or == u64::MAX, 329)?;
     if !cfg!(miri) {
         let lo = (bit_samples * 45) / 100;
@@ -780,6 +836,7 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
         check(v < 13, 340)?;
         buckets[usize::try_from(v).unwrap_or(0)] += 1;
     }
+
     if !cfg!(miri) {
         let exp = range_n / 13;
         let tol = exp / 5 + 20;
@@ -797,6 +854,7 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
         let code = perm4_index(arr).ok_or(342)?;
         perm_counts[code] += 1;
     }
+
     if !cfg!(miri) {
         let exp_p = shuf_n / 24;
         let tol_p = exp_p / 3 + 20;
@@ -812,11 +870,13 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     check(rng.chance(200, 100), 347)?;
     let chance_n = if cfg!(miri) { 64usize } else { 20_000usize };
     let mut hits = 0usize;
+
     for _ in 0..chance_n {
         if rng.chance(1, 4) {
             hits += 1;
         }
     }
+
     if !cfg!(miri) {
         check(
             hits >= (chance_n * 20) / 100 && hits <= (chance_n * 30) / 100,
@@ -829,14 +889,17 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
         Zipf::new(0, 1.0).err() == Some(ZipfError::ZeroPopulation),
         350,
     )?;
+
     check(
         Zipf::new(10, -0.5).err() == Some(ZipfError::InvalidSkew),
         351,
     )?;
+
     check(
         Zipf::new(10, f64::NAN).err() == Some(ZipfError::InvalidSkew),
         352,
     )?;
+
     check(
         Zipf::new(10, f64::INFINITY).err() == Some(ZipfError::InvalidSkew),
         353,
@@ -851,15 +914,18 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     let z_harm = Zipf::new(8, 1.0).map_err(|_| 356)?;
     let zipf_n = if cfg!(miri) { 32usize } else { 60_000usize };
     let mut zcounts = [0usize; 8];
+
     for _ in 0..zipf_n {
         let k = z_harm.sample(&mut rng);
         check(k < 8, 357)?;
         zcounts[usize::try_from(k).unwrap_or(0)] += 1;
     }
+
     // H_8 = 1 + 1/2 + ... + 1/8 = 2.717857...; P(0) = 1 / H_8 ≈ 0.3679, P(1) ≈ 0.1840.
     let c0 = zcounts[0];
     let c1 = zcounts[1];
     let c2 = zcounts[2];
+
     if !cfg!(miri) {
         check(c0 > c1 && c1 > c2 && c2 > zcounts[7], 358)?;
         check(c0 >= (zipf_n * 32) / 100 && c0 <= (zipf_n * 42) / 100, 359)?;
@@ -876,6 +942,7 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
             steep_0 += 1;
         }
     }
+
     if !cfg!(miri) {
         check(steep_0 > c0, 363)?;
     }
@@ -898,6 +965,7 @@ fn test_rand_statistics_and_distributions() -> Result<(), i32> {
         let idx = weighted_index(&mut rng, &[1, 3, 6]).ok_or(369)?;
         w_hits[idx] += 1;
     }
+
     if !cfg!(miri) {
         check(w_hits[2] > w_hits[1] && w_hits[1] > w_hits[0], 370)?;
     }
@@ -917,20 +985,24 @@ fn perm4_index(p: [u8; 4]) -> Option<usize> {
     let mut used = [false; 4];
     let mut rank = 0usize;
     let fact = [6usize, 2, 1, 1];
+
     for (pos, &val) in p.iter().enumerate() {
         let v = usize::from(val);
         if v >= 4 || used[v] {
             return None;
         }
+
         let mut smaller_unused = 0usize;
         for &u in used.iter().take(v) {
             if !u {
                 smaller_unused += 1;
             }
         }
+
         rank += smaller_unused * fact[pos];
         used[v] = true;
     }
+
     Some(rank)
 }
 
@@ -1006,6 +1078,7 @@ fn test_zeroable_time_rand_sys(args: ProcessArgs) -> Result<(), i32> {
     let mut leases: [Option<Lease<'_, ZeroSlot>>; 2] = [None, None];
     check(pool.acquire_zeroed(&mut leases) == 2, 420)?;
     let lease = leases[0].as_ref().ok_or(421)?;
+
     check(
         lease.0 == Instant::EPOCH && lease.1.is_none() && lease.2 == Seed::from_bytes([0u8; 32]),
         422,
@@ -1039,6 +1112,7 @@ fn test_timer_wheel_regressions_and_fastdiv(args: ProcessArgs) -> Result<(), i32
             w.advance_to(Instant::from_nanos(1_200), &mut out1) == 1,
             438,
         )?;
+
         check(out1[0] == tok && w.now() == Instant::from_nanos(1_200), 439)?;
     }
 
@@ -1089,22 +1163,26 @@ fn test_timer_wheel_regressions_and_fastdiv(args: ProcessArgs) -> Result<(), i32
             w.advance_to(target, &mut out1) == 1 && out1[0] == tok_e1_a,
             456,
         )?;
+
         check(w.now() <= w.next_expiry().ok_or(457)?, 458)?;
 
         check(
             w.advance_to(target, &mut out1) == 1 && out1[0] == tok_e1_b,
             459,
         )?;
+
         check(w.now() <= w.next_expiry().ok_or(460)?, 461)?;
 
         check(
             w.advance_to(target, &mut out1) == 1 && out1[0] == tok_e2_a,
             462,
         )?;
+
         check(
             w.advance_to(target, &mut out1) == 0 && w.now() == target,
             463,
         )?;
+
         check(w.len() == 1 && w.contains(tok_never), 464)?;
     }
 
@@ -1125,6 +1203,7 @@ fn test_timer_wheel_regressions_and_fastdiv(args: ProcessArgs) -> Result<(), i32
         u64::MAX - 1,
         u64::MAX,
     ];
+
     for &tick in &tricky_ticks {
         let mut scope = arena.checkpoint();
         let mut w = TimerWheel::new_in(&mut scope, 8, Duration::from_nanos(tick), Instant::EPOCH)
@@ -1139,6 +1218,7 @@ fn test_timer_wheel_regressions_and_fastdiv(args: ProcessArgs) -> Result<(), i32
                 467,
             )?;
         }
+
         check(
             w.advance_to(Instant::from_nanos(boundary), &mut out) == 1 && out[0] == tok,
             468,
@@ -1161,6 +1241,7 @@ fn test_chacha8_vectors_and_counter_wrap() -> Result<(), i32> {
         0x01b0_86da_a342_4a31,
         0x42fe_0c0e_b8fd_7b38,
     ];
+
     for &want in &expected_zero_u64 {
         check(zero_cc.next_u64() == want, 500)?;
     }
@@ -1171,10 +1252,12 @@ fn test_chacha8_vectors_and_counter_wrap() -> Result<(), i32> {
     for (i, b) in seq_key.iter_mut().enumerate() {
         *b = u8::try_from(i).unwrap_or(0);
     }
+
     let mut seq_cc = ChaCha8Rng::with_stream(Seed::from_bytes(seq_key), 0x0102_0304_0506_0708);
     seq_cc.set_block_counter(1);
     let mut big_out = [0u8; 320]; // exercises 4-block SIMD (256B) + 1-block SIMD (64B)
     seq_cc.fill_bytes(&mut big_out);
+
     let expected_seq_u64: [u64; 8] = [
         0x8ab0_5f1f_0117_91f9,
         0x62c8_59ce_f0e0_79d5,
@@ -1185,6 +1268,7 @@ fn test_chacha8_vectors_and_counter_wrap() -> Result<(), i32> {
         0xea23_e9b3_4b57_f800,
         0xfa92_42fe_13b2_e855,
     ];
+
     for (idx, &want) in expected_seq_u64.iter().enumerate() {
         let got = u64::from_le_bytes(big_out[idx * 8..(idx + 1) * 8].try_into().unwrap_or([0; 8]));
         check(got == want, 501)?;
@@ -1203,6 +1287,7 @@ fn test_chacha8_vectors_and_counter_wrap() -> Result<(), i32> {
     let mut step_rng = ChaCha8Rng::from_seed(seed);
     let mut consumed = 0usize;
     let mut scratch = [0u8; 300];
+
     for &step in &[1usize, 7, 16, 39, 1, 63, 2, 127, 256, 13, 64] {
         step_rng.fill_bytes(&mut scratch[..step]);
         consumed += step;
@@ -1272,6 +1357,7 @@ fn test_zipf_continuity_and_extremes() -> Result<(), i32> {
                 hits0 += 1;
             }
         }
+
         if !cfg!(miri) {
             let got_p0 = (hits0 as f64) / (samples as f64);
             check((got_p0 - want_p0).abs() <= tol, 532)?;
@@ -1291,6 +1377,7 @@ fn test_zipf_continuity_and_extremes() -> Result<(), i32> {
         u64::MAX - 1,
         u64::MAX,
     ];
+
     let draws_per_pair = if cfg!(miri) { 1usize } else { 32usize };
     for &n in &extreme_ns {
         for &s in &extreme_skews {
@@ -1333,6 +1420,7 @@ fn build_synthetic_vdso_elf(use_gnu_hash_only: bool) -> ([u64; 128], usize) {
             words_buf[w_i] |= u64::from(b) << shift;
         }
     };
+
     let put_u16 = |w: &mut [u64; 128], off: usize, v: u16| put_bytes(w, off, &v.to_le_bytes());
     let put_u32 = |w: &mut [u64; 128], off: usize, v: u32| put_bytes(w, off, &v.to_le_bytes());
     let put_u64 = |w: &mut [u64; 128], off: usize, v: u64| put_bytes(w, off, &v.to_le_bytes());
@@ -1391,6 +1479,7 @@ fn build_synthetic_vdso_elf(use_gnu_hash_only: bool) -> ([u64; 128], usize) {
             .wrapping_add(gh)
             .wrapping_add(u32::from(b));
     }
+
     put_u32(&mut words, 0x240, 1);
     put_u32(&mut words, 0x244, 1);
     put_u32(&mut words, 0x248, 1);
@@ -1408,6 +1497,7 @@ fn build_synthetic_vdso_elf(use_gnu_hash_only: bool) -> ([u64; 128], usize) {
     put_u64(&mut words, 0x128, strsz as u64);
     put_u64(&mut words, 0x130, 11); // DT_SYMENT
     put_u64(&mut words, 0x138, 24);
+
     if use_gnu_hash_only {
         put_u64(&mut words, 0x140, 0x6fff_fef5); // DT_GNU_HASH
         put_u64(&mut words, 0x148, 0x240);
@@ -1415,6 +1505,7 @@ fn build_synthetic_vdso_elf(use_gnu_hash_only: bool) -> ([u64; 128], usize) {
         put_u64(&mut words, 0x140, 4); // DT_HASH
         put_u64(&mut words, 0x148, 0x200);
     }
+
     put_u64(&mut words, 0x150, 0); // DT_NULL
 
     (words, FN_OFF)
@@ -1474,12 +1565,14 @@ fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
     let fuzz_iters = if cfg!(miri) { 32usize } else { 2_000usize };
     let mut mutated_sysv = AlignedElfBuf(sysv.0);
     let mut mutated_gnu = AlignedElfBuf(gnu.0);
+
     for iter in 0..fuzz_iters {
         let (orig, work) = if (iter & 1) == 0 {
             (&sysv.0, &mut mutated_sysv.0)
         } else {
             (&gnu.0, &mut mutated_gnu.0)
         };
+
         let mutations = rng.range_usize(6).unwrap_or(0) + 1;
         let mut touched = [0usize; 6];
         for slot in touched.iter_mut().take(mutations) {
@@ -1487,11 +1580,13 @@ fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
             *slot = pos;
             work[pos] ^= (rng.next_u32() & 0xff) as u8;
         }
+
         let slice_len = rng.range_usize(work.len()).unwrap_or(0) + 1;
         let res = sys::__probe_vdso_elf(&work[..slice_len]);
         if let Some(off) = res {
             check(off < slice_len, 557)?;
         }
+
         for &pos in touched.iter().take(mutations) {
             work[pos] = orig[pos];
         }
@@ -1507,6 +1602,7 @@ fn test_civil_and_ids() -> Result<(), i32> {
         Date, DateTime, HlcTimestamp, HybridLogicalClock, TimeOfDay, UtcOffset, Weekday,
         format_http_date, parse_http_date, parse_http_date_with_pivot,
     };
+
     use core::mem::MaybeUninit;
 
     // 1. Howard Hinnant O(1) civil calendar round-trip across leap centuries & 100k days
@@ -1515,6 +1611,7 @@ fn test_civil_and_ids() -> Result<(), i32> {
     check(Date::new(2023, 2, 29).is_none(), 602)?;
     check(Date::new(2024, 2, 29).is_some(), 603)?;
     let epoch = Date::new(1970, 1, 1).ok_or(604)?;
+
     check(
         epoch.days_since_unix_epoch() == 0 && epoch.weekday() == Weekday::Thu,
         605,
@@ -1523,6 +1620,7 @@ fn test_civil_and_ids() -> Result<(), i32> {
     let span = if cfg!(miri) { 400i64 } else { 150_000i64 };
     let mut prev_date = Date::from_days_since_unix_epoch(-span).ok_or(606)?;
     let mut d = -span + 1;
+
     while d <= span {
         let cur = Date::from_days_since_unix_epoch(d).ok_or(607)?;
         check(cur.days_since_unix_epoch() == d, 608)?;
@@ -1539,9 +1637,11 @@ fn test_civil_and_ids() -> Result<(), i32> {
             && dt.offset == UtcOffset::from_hm(true, 5, 0).ok_or(613)?,
         614,
     )?;
+
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
     let mut buf = ByteBuf::from_uninit_slice(&mut raw);
     dt.format_rfc3339(&mut buf).map_err(|_| 615)?;
+
     check(
         buf.as_bytes() == b"2026-12-05T15:33:21.123456789-05:00",
         616,
@@ -1553,6 +1653,7 @@ fn test_civil_and_ids() -> Result<(), i32> {
     buf.clear();
     utc.format_rfc3339(&mut buf).map_err(|_| 620)?;
     check(buf.as_bytes() == b"2026-12-05T20:33:21.123456789Z", 621)?;
+
     check(
         DateTime::parse_rfc3339(b"2026-02-30T00:00:00Z").is_err(),
         622,
@@ -1562,10 +1663,12 @@ fn test_civil_and_ids() -> Result<(), i32> {
     let t_imf = parse_http_date(b"Sun, 06 Nov 1994 08:49:37 GMT").map_err(|_| 625)?;
     let t_850 = parse_http_date(b"Sunday, 06-Nov-94 08:49:37 GMT").map_err(|_| 626)?;
     let t_asc = parse_http_date(b"Sun Nov  6 08:49:37 1994").map_err(|_| 627)?;
+
     check(
         t_imf == t_850 && t_850 == t_asc && t_imf.secs() == 784_111_777,
         628,
     )?;
+
     let formatted = format_http_date(t_imf).ok_or(629)?;
     check(&formatted == b"Sun, 06 Nov 1994 08:49:37 GMT", 630)?;
     check(parse_http_date(b"garbage date").is_err(), 631)?;
@@ -1575,10 +1678,12 @@ fn test_civil_and_ids() -> Result<(), i32> {
     let t1 = hlc.tick(1000).ok_or(632)?;
     let t2 = hlc.tick(1000).ok_or(633)?;
     let t3 = hlc.tick(999).ok_or(634)?; // wall clock went backwards
+
     check(
         t1 < t2 && t2 < t3 && t3.physical_ms() == 1000 && t3.logical() == 2,
         635,
     )?;
+
     let remote = HlcTimestamp::new(1050, 7).ok_or(636)?;
     let t4 = hlc.observe(1001, remote).ok_or(637)?;
     check(
@@ -1595,14 +1700,17 @@ fn test_civil_and_ids() -> Result<(), i32> {
         Uuid::parse_str(core::str::from_utf8(&u4_str).map_err(|_| 641)?).map_err(|_| 642)?;
     check(u4_parsed == u4, 643)?;
     let u4_simple = u4.format_simple();
+
     check(
         Uuid::parse_str(core::str::from_utf8(&u4_simple).map_err(|_| 644)?).map_err(|_| 645)? == u4,
         646,
     )?;
+
     check(
         Uuid::parse_str("urn:uuid:00000000-0000-0000-0000-000000000000") == Ok(Uuid::NIL),
         647,
     )?;
+
     check(
         Uuid::parse_str("{ffffffff-ffff-ffff-ffff-ffffffffffff}") == Ok(Uuid::MAX),
         648,
@@ -1614,12 +1722,14 @@ fn test_civil_and_ids() -> Result<(), i32> {
         prev_v7.version() == 7 && prev_v7.timestamp_ms_v7() == 1_700_000_000_123,
         649,
     )?;
+
     // Review #1 L2, L1, M8 regressions
     check(
         Weekday::from_days_since_unix_epoch(i64::MAX)
             == Weekday::from_days_since_unix_epoch(i64::MAX % 7),
         660,
     )?;
+
     check(UtcOffset::from_seconds(90).is_none(), 661)?;
     check(UtcOffset::from_seconds(-3600).is_some(), 662)?;
     let leap = DateTime::parse_rfc3339(b"2016-12-31T23:59:60Z").map_err(|_| 663)?;
@@ -1639,6 +1749,7 @@ fn test_civil_and_ids() -> Result<(), i32> {
         DateTime::from_unix_utc(t_2105).ok_or(668)?.date.year() == 2105,
         669,
     )?;
+
     check(
         parse_http_date(b"Blahday, 06-Nov-94 08:49:37 GMT").is_err(),
         670,
@@ -1655,23 +1766,28 @@ fn test_civil_and_ids() -> Result<(), i32> {
         Uuid::parse_str("URN:UUID:00000000-0000-0000-0000-000000000000") == Ok(Uuid::NIL),
         674,
     )?;
+
     check(
         Uuid::parse_str("urn:uuid:00000000000000000000000000000000").is_err(),
         675,
     )?;
+
     check(
         Uuid::parse_str("{00000000000000000000000000000000}").is_err(),
         676,
     )?;
+
     check(Uuid::new_v7_monotonic(ts_id, u4, &mut rng).is_none(), 677)?;
     let max_v7 = Uuid::from_bytes([
         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xBF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
         0xFF,
     ]);
+
     check(
         Uuid::new_v7_monotonic(ts_id, max_v7, &mut rng).is_none(),
         678,
     )?;
+
     let huge_ts = UnixTimestamp::from_secs(i64::MAX / 2);
     check(
         Uuid::new_v7(huge_ts, &mut rng).timestamp_ms_v7() == 0xFFFF_FFFF_FFFF,
@@ -1691,18 +1807,22 @@ fn test_civil_and_ids() -> Result<(), i32> {
     let ulid_parsed =
         Ulid::parse_str(core::str::from_utf8(&ulid_buf).map_err(|_| 652)?).map_err(|_| 653)?;
     check(ulid_parsed == prev_ulid, 654)?;
+
     for _ in 0..32 {
         let next = Ulid::new_monotonic(ts_id, prev_ulid, &mut rng).ok_or(655)?;
         check(
             next > prev_ulid && next.format_str() > prev_ulid.format_str(),
             656,
         )?;
+
         prev_ulid = next;
     }
+
     check(
         Ulid::parse_str("7ZZZZZZZZZZZZZZZZZZZZZZZZZ") == Ok(Ulid::from_u128(u128::MAX)),
         657,
     )?;
+
     check(
         Ulid::parse_str("80000000000000000000000000") == Err(IdParseError::Overflow),
         658,

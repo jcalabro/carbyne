@@ -19,8 +19,10 @@ const fn build_decode_table(alphabet: &[u8; 32], case_insensitive: bool) -> [u8;
         if case_insensitive && b >= b'A' && b <= b'Z' {
             table[(b + 32) as usize] = i as u8;
         }
+
         i += 1;
     }
+
     table
 }
 
@@ -123,6 +125,7 @@ impl Base32Config {
         let Some(base) = full.checked_mul(8) else {
             return None;
         };
+
         let tail = match rem {
             0 => 0,
             _ if self.pad => 8,
@@ -131,6 +134,7 @@ impl Base32Config {
             3 => 5,
             _ => 7,
         };
+
         base.checked_add(tail)
     }
 
@@ -148,6 +152,7 @@ impl Base32Config {
         if needed > out.remaining() {
             return Err(CapError);
         }
+
         let alph = self.alphabet;
         let (chunks, rem) = src.as_chunks::<5>();
         let mut batch = [0u8; 64];
@@ -168,11 +173,13 @@ impl Base32Config {
             batch[bi + 6] = alph[((v >> 5) & 0x1F) as usize];
             batch[bi + 7] = alph[(v & 0x1F) as usize];
             bi += 8;
+
             if bi == batch.len() {
                 let _ = out.put_slice(&batch)?;
                 bi = 0;
             }
         }
+
         if bi > 0 {
             let _ = out.put_slice(&batch[..bi])?;
         }
@@ -220,6 +227,7 @@ impl Base32Config {
                 }
                 _ => 0,
             };
+
             let emit = if self.pad { 8 } else { count };
             let _ = out.put_slice(&tail[..emit])?;
         }
@@ -238,6 +246,7 @@ impl Base32Config {
         if src.is_empty() {
             return Ok(0);
         }
+
         let saved = out.len();
         let table = self.decode_table;
 
@@ -246,39 +255,48 @@ impl Base32Config {
             let mut acc = 0u64;
             let mut bits = 0u32;
             let mut sym_count = 0usize;
+
             for (idx, &b) in src.iter().enumerate() {
                 if b == b'-' {
                     continue;
                 }
+
                 if b == b'=' {
                     out.truncate(saved);
                     return Err(Base32Error::InvalidPadding);
                 }
+
                 let v = table[usize::from(b)];
                 if v == INVALID {
                     out.truncate(saved);
                     return Err(Base32Error::InvalidChar { offset: idx });
                 }
+
                 acc = (acc << 5) | u64::from(v);
                 bits += 5;
                 sym_count += 1;
+
                 if bits >= 8 {
                     bits -= 8;
                     if out.put_u8((acc >> bits) as u8).is_err() {
                         out.truncate(saved);
                         return Err(Base32Error::Capacity);
                     }
+
                     acc &= (1u64 << bits) - 1;
                 }
             }
+
             if matches!(sym_count % 8, 1 | 3 | 6) {
                 out.truncate(saved);
                 return Err(Base32Error::InvalidLength);
             }
+
             if acc != 0 {
                 out.truncate(saved);
                 return Err(Base32Error::NonCanonicalTrailingBits);
             }
+
             return Ok(out.len() - saved);
         }
 
@@ -287,18 +305,22 @@ impl Base32Config {
             if !src.len().is_multiple_of(8) {
                 return Err(Base32Error::InvalidLength);
             }
+
             let mut pad_count = 0usize;
             while pad_count < 6 && pad_count < src.len() && src[src.len() - 1 - pad_count] == b'=' {
                 pad_count += 1;
             }
+
             if !matches!(pad_count, 0 | 1 | 3 | 4 | 6) {
                 return Err(Base32Error::InvalidPadding);
             }
+
             &src[..src.len() - pad_count]
         } else {
             if src.ends_with(b"=") {
                 return Err(Base32Error::InvalidPadding);
             }
+
             src
         };
 
@@ -311,6 +333,7 @@ impl Base32Config {
             7 => 4,
             _ => return Err(Base32Error::InvalidLength),
         };
+
         let out_len = (body.len() / 8) * 5 + tail_bytes;
         if out_len > out.remaining() {
             return Err(Base32Error::Capacity);
@@ -319,6 +342,7 @@ impl Base32Config {
         let (chunks, rem) = body.as_chunks::<8>();
         let mut batch = [0u8; 40];
         let mut bi = 0usize;
+
         for (ci, c) in chunks.iter().enumerate() {
             let mut v = 0u64;
             for (j, &b) in c.iter().enumerate() {
@@ -327,22 +351,27 @@ impl Base32Config {
                     out.truncate(saved);
                     return Err(Base32Error::InvalidChar { offset: ci * 8 + j });
                 }
+
                 v = (v << 5) | u64::from(d);
             }
+
             batch[bi] = (v >> 32) as u8;
             batch[bi + 1] = (v >> 24) as u8;
             batch[bi + 2] = (v >> 16) as u8;
             batch[bi + 3] = (v >> 8) as u8;
             batch[bi + 4] = v as u8;
             bi += 5;
+
             if bi == batch.len() {
                 if out.put_slice(&batch).is_err() {
                     out.truncate(saved);
                     return Err(Base32Error::Capacity);
                 }
+
                 bi = 0;
             }
         }
+
         if bi > 0 && out.put_slice(&batch[..bi]).is_err() {
             out.truncate(saved);
             return Err(Base32Error::Capacity);
@@ -359,19 +388,23 @@ impl Base32Config {
                         offset: base_off + j,
                     });
                 }
+
                 v = (v << 5) | u64::from(d);
             }
+
             let extra_bits = (rem.len() * 5) - (tail_bytes * 8);
             if (v & ((1u64 << extra_bits) - 1)) != 0 {
                 out.truncate(saved);
                 return Err(Base32Error::NonCanonicalTrailingBits);
             }
+
             v >>= extra_bits;
             let mut tmp = [0u8; 4];
             for i in (0..tail_bytes).rev() {
                 tmp[i] = (v & 0xFF) as u8;
                 v >>= 8;
             }
+
             if out.put_slice(&tmp[..tail_bytes]).is_err() {
                 out.truncate(saved);
                 return Err(Base32Error::Capacity);

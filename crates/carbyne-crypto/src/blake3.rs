@@ -12,10 +12,13 @@ use crate::sha2::Digest;
 
 /// Standard BLAKE3 output size in bytes (256 bits).
 pub const OUT_LEN: usize = 32;
+
 /// BLAKE3 keyed-hash key size in bytes (256 bits).
 pub const KEY_LEN: usize = 32;
+
 /// BLAKE3 internal block size in bytes.
 pub const BLOCK_LEN: usize = 64;
+
 /// BLAKE3 Merkle leaf chunk size in bytes.
 pub const CHUNK_LEN: usize = 1024;
 
@@ -103,6 +106,7 @@ fn permute(m: &mut [u32; 16]) {
     for i in 0..16 {
         permuted[i] = m[MSG_PERMUTATION[i]];
     }
+
     *m = permuted;
 }
 
@@ -132,6 +136,7 @@ fn compress_portable(
         block_len,
         flags,
     ];
+
     let mut m = *block_words;
     round(&mut state, &m);
     permute(&mut m);
@@ -151,6 +156,7 @@ fn compress_portable(
         state[i] ^= state[i + 8];
         state[i + 8] ^= cv[i];
     }
+
     state
 }
 
@@ -161,6 +167,7 @@ fn words_from_le_bytes_64(bytes: &[u8; 64]) -> [u32; 16] {
     for (slot, &chunk) in out.iter_mut().zip(chunks.iter()) {
         *slot = u32::from_le_bytes(chunk);
     }
+
     out
 }
 
@@ -171,6 +178,7 @@ fn words_from_le_bytes_32(bytes: &[u8; 32]) -> [u32; 8] {
     for (slot, &chunk) in out.iter_mut().zip(chunks.iter()) {
         *slot = u32::from_le_bytes(chunk);
     }
+
     out
 }
 
@@ -188,6 +196,7 @@ fn cv_to_bytes(cv: &[u32; 8]) -> [u8; 32] {
     for (chunk, &w) in chunks.iter_mut().zip(cv.iter()) {
         *chunk = w.to_le_bytes();
     }
+
     out
 }
 
@@ -205,9 +214,11 @@ fn compress_chunk_scalar(
         if i == 0 {
             block_flags |= CHUNK_START;
         }
+
         if i == 15 {
             block_flags |= CHUNK_END;
         }
+
         let words = words_from_le_bytes_64(block);
         cv = first_8_words(compress_portable(
             &cv,
@@ -217,6 +228,7 @@ fn compress_chunk_scalar(
             block_flags,
         ));
     }
+
     cv
 }
 
@@ -268,6 +280,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
         let t1 = _mm512_unpackhi_epi32(r0, r1);
         let t2 = _mm512_unpacklo_epi32(r2, r3);
         let t3 = _mm512_unpackhi_epi32(r2, r3);
+
         (
             _mm512_unpacklo_epi64(t0, t2),
             _mm512_unpackhi_epi64(t0, t2),
@@ -286,18 +299,21 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
             load512(&chunks[2], off),
             load512(&chunks[3], off),
         );
+
         let (u4, u5, u6, u7) = transpose4_in128(
             load512(&chunks[4], off),
             load512(&chunks[5], off),
             load512(&chunks[6], off),
             load512(&chunks[7], off),
         );
+
         let (u8, u9, u10, u11) = transpose4_in128(
             load512(&chunks[8], off),
             load512(&chunks[9], off),
             load512(&chunks[10], off),
             load512(&chunks[11], off),
         );
+
         let (u12, u13, u14, u15) = transpose4_in128(
             load512(&chunks[12], off),
             load512(&chunks[13], off),
@@ -317,6 +333,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
                 m[$k + 12] = _mm512_shuffle_i32x4::<0xDD>(v1, v3);
             }};
         }
+
         finish_col!(0, u0, u4, u8, u12);
         finish_col!(1, u1, u5, u9, u13);
         finish_col!(2, u2, u6, u10, u14);
@@ -346,6 +363,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
         base_counter.wrapping_add(1) as u32 as i32,
         base_counter as u32 as i32,
     );
+
     let ctr_hi = _mm512_set_epi32(
         (base_counter.wrapping_add(15) >> 32) as u32 as i32,
         (base_counter.wrapping_add(14) >> 32) as u32 as i32,
@@ -364,6 +382,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
         (base_counter.wrapping_add(1) >> 32) as u32 as i32,
         (base_counter >> 32) as u32 as i32,
     );
+
     let iv0 = _mm512_set1_epi32(IV[0] as i32);
     let iv1 = _mm512_set1_epi32(IV[1] as i32);
     let iv2 = _mm512_set1_epi32(IV[2] as i32);
@@ -377,9 +396,11 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
         if block_idx == 0 {
             block_flags |= CHUNK_START;
         }
+
         if block_idx == 15 {
             block_flags |= CHUNK_END;
         }
+
         load_transpose16(chunks, byte_off, &mut m);
 
         let mut v = [
@@ -429,6 +450,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
             out_cvs[c][w] = lane[c];
         }
     }
+
     lane.zeroize();
 }
 
@@ -548,6 +570,7 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
         0x0504_0706,
         0x0100_0302,
     );
+
     let shuf8 = _mm256_set_epi32(
         0x0c0f_0e0d,
         0x080b_0a09,
@@ -574,6 +597,7 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
         base_counter.wrapping_add(1) as u32 as i32,
         base_counter as u32 as i32,
     );
+
     let ctr_hi = _mm256_set_epi32(
         (base_counter.wrapping_add(7) >> 32) as u32 as i32,
         (base_counter.wrapping_add(6) >> 32) as u32 as i32,
@@ -584,6 +608,7 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
         (base_counter.wrapping_add(1) >> 32) as u32 as i32,
         (base_counter >> 32) as u32 as i32,
     );
+
     let iv0 = _mm256_set1_epi32(IV[0] as i32);
     let iv1 = _mm256_set1_epi32(IV[1] as i32);
     let iv2 = _mm256_set1_epi32(IV[2] as i32);
@@ -598,6 +623,7 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
         if block_idx == 0 {
             block_flags |= CHUNK_START;
         }
+
         if block_idx == 15 {
             block_flags |= CHUNK_END;
         }
@@ -652,6 +678,7 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
             out_cvs[c][w] = lane[c];
         }
     }
+
     lane.zeroize();
 }
 
@@ -686,18 +713,21 @@ unsafe fn __carbyne_isa_neon_blake3_hash4(
     fn rotr16(v: uint32x4_t) -> uint32x4_t {
         vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
     }
+
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".carbyne_isa")]
     #[inline]
     fn rotr12(v: uint32x4_t) -> uint32x4_t {
         vsliq_n_u32::<20>(vshrq_n_u32::<12>(v), v)
     }
+
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".carbyne_isa")]
     #[inline]
     fn rotr8(v: uint32x4_t) -> uint32x4_t {
         vsliq_n_u32::<24>(vshrq_n_u32::<8>(v), v)
     }
+
     #[target_feature(enable = "neon")]
     #[unsafe(link_section = ".carbyne_isa")]
     #[inline]
@@ -716,12 +746,14 @@ unsafe fn __carbyne_isa_neon_blake3_hash4(
         base_counter.wrapping_add(2) as u32,
         base_counter.wrapping_add(3) as u32,
     ];
+
     let ctr_hi_arr = [
         (base_counter >> 32) as u32,
         (base_counter.wrapping_add(1) >> 32) as u32,
         (base_counter.wrapping_add(2) >> 32) as u32,
         (base_counter.wrapping_add(3) >> 32) as u32,
     ];
+
     // SAFETY: 4-element `u32` arrays.
     let ctr_lo = unsafe { vld1q_u32(ctr_lo_arr.as_ptr()) };
     // SAFETY: 4-element `u32` arrays.
@@ -739,9 +771,11 @@ unsafe fn __carbyne_isa_neon_blake3_hash4(
         if block_idx == 0 {
             block_flags |= CHUNK_START;
         }
+
         if block_idx == 15 {
             block_flags |= CHUNK_END;
         }
+
         for grp in 0..4 {
             let w_base = grp * 4;
             let o = byte_off + w_base * 4;
@@ -764,6 +798,7 @@ unsafe fn __carbyne_isa_neon_blake3_hash4(
             m[w_base + 2] = vreinterpretq_u32_u64(vtrn2q_u64(t0, t2));
             m[w_base + 3] = vreinterpretq_u32_u64(vtrn2q_u64(t1, t3));
         }
+
         let mut v = [
             cv[0],
             cv[1],
@@ -811,6 +846,7 @@ unsafe fn __carbyne_isa_neon_blake3_hash4(
             out_cvs[c][w] = lane[c];
         }
     }
+
     lane.zeroize();
 }
 
@@ -851,6 +887,7 @@ impl Output {
             self.block_len,
             self.flags,
         );
+
         let cv = first_8_words(full);
         full.zeroize();
         cv
@@ -865,6 +902,7 @@ impl Output {
             self.block_len,
             self.flags | ROOT,
         );
+
         let mut words = first_8_words(full);
         full.zeroize();
         let out = cv_to_bytes(&words);
@@ -881,11 +919,13 @@ impl Output {
             self.block_len,
             self.flags | ROOT,
         );
+
         let mut out = [0u8; 64];
         let (chunks, _) = out.as_chunks_mut::<4>();
         for (chunk, &w) in chunks.iter_mut().zip(words.iter()) {
             *chunk = w.to_le_bytes();
         }
+
         words.zeroize();
         out
     }
@@ -896,6 +936,7 @@ fn parent_output(left_cv: [u32; 8], right_cv: [u32; 8], key_words: [u32; 8], fla
     let mut block_words = [0u32; 16];
     block_words[..8].copy_from_slice(&left_cv);
     block_words[8..].copy_from_slice(&right_cv);
+
     Output {
         input_cv: key_words,
         block_words,
@@ -970,6 +1011,7 @@ impl ChunkState {
                     64,
                     self.flags | self.start_flag(),
                 );
+
                 words.zeroize();
                 self.cv = first_8_words(full);
                 full.zeroize();
@@ -977,18 +1019,22 @@ impl ChunkState {
                 self.block.zeroize();
                 self.block_len = 0;
             }
+
             let want = BLOCK_LEN - usize::from(self.block_len);
             let take = want.min(input.len());
             let start = usize::from(self.block_len);
+
             if let (Some(dst), Some(src)) =
                 (self.block.get_mut(start..start + take), input.get(..take))
             {
                 dst.copy_from_slice(src);
             }
+
             #[allow(clippy::cast_possible_truncation)]
             {
                 self.block_len += take as u8;
             }
+
             input = input.get(take..).unwrap_or(&[]);
         }
     }
@@ -999,6 +1045,7 @@ impl ChunkState {
         if let (Some(dst), Some(src)) = (padded.get_mut(..len), self.block.get(..len)) {
             dst.copy_from_slice(src);
         }
+
         let block_words = words_from_le_bytes_64(&padded);
         padded.zeroize();
         Output {
@@ -1090,6 +1137,7 @@ impl OutputReader {
                 .checked_add(out.len() as u128)
                 .is_some_and(|end| end <= MAX_XOF_BYTES)
         );
+
         while !out.is_empty() {
             #[allow(clippy::cast_possible_truncation)]
             let block_idx = (self.position / 64) as u64;
@@ -1100,6 +1148,7 @@ impl OutputReader {
                 self.cached_block_idx = block_idx;
                 self.has_cached_block = true;
             }
+
             let avail = 64 - block_off;
             let take = avail.min(out.len());
             if let (Some(dst), Some(src)) = (
@@ -1108,6 +1157,7 @@ impl OutputReader {
             ) {
                 dst.copy_from_slice(src);
             }
+
             self.position += take as u128;
             out = out.get_mut(take..).unwrap_or(&mut []);
         }
@@ -1152,11 +1202,13 @@ impl Zeroize for Blake3 {
                 slot.zeroize();
             }
         }
+
         self.cv_stack_len.zeroize();
         self.max_cv_stack_len.zeroize();
         if let Some(cv) = self.pending_cv.as_mut() {
             cv.zeroize();
         }
+
         self.pending_cv = None;
         self.flags.zeroize();
     }
@@ -1228,14 +1280,17 @@ impl Blake3 {
         let key_words = self.key_words;
         let flags = self.flags;
         self.chunk_state.zeroize();
+
         if let Some(used) = self.cv_stack.get_mut(..usize::from(self.max_cv_stack_len)) {
             for cv in used {
                 cv.zeroize();
             }
         }
+
         if let Some(mut p) = self.pending_cv.take() {
             p.zeroize();
         }
+
         self.chunk_state = ChunkState::new(key_words, 0, flags);
         self.cv_stack_len = 0;
         self.max_cv_stack_len = 0;
@@ -1267,6 +1322,7 @@ impl Blake3 {
             new_cv = parent_cv(left, new_cv, self.key_words, self.flags);
             total_chunks >>= 1;
         }
+
         self.push_stack(new_cv);
     }
 
@@ -1277,10 +1333,12 @@ impl Blake3 {
         if input.is_empty() {
             return;
         }
+
         if let Some(cv) = self.pending_cv.take() {
             let total = self.chunk_state.chunk_counter;
             self.add_chunk_chaining_value(cv, total);
         }
+
         while !input.is_empty() {
             // Fast path: when aligned to a chunk boundary, process 16 chunks in parallel with
             // AVX-512F, 8 chunks with AVX2, or 4 chunks with ARMv8 NEON.
@@ -1305,6 +1363,7 @@ impl Blake3 {
                             &mut cvs,
                         );
                     }
+
                     for (i, cv) in cvs.iter().copied().enumerate() {
                         if i == 15 && rest.is_empty() {
                             self.pending_cv = Some(cv);
@@ -1312,6 +1371,7 @@ impl Blake3 {
                             self.add_chunk_chaining_value(cv, base_ctr + (i as u64) + 1);
                         }
                     }
+
                     cvs.zeroize();
                     self.chunk_state = ChunkState::new(self.key_words, base_ctr + 16, self.flags);
                     input = rest;
@@ -1340,6 +1400,7 @@ impl Blake3 {
                             &mut cvs,
                         );
                     }
+
                     for (i, cv) in cvs.iter().copied().enumerate() {
                         if i == 7 && rest.is_empty() {
                             self.pending_cv = Some(cv);
@@ -1347,6 +1408,7 @@ impl Blake3 {
                             self.add_chunk_chaining_value(cv, base_ctr + (i as u64) + 1);
                         }
                     }
+
                     cvs.zeroize();
                     self.chunk_state = ChunkState::new(self.key_words, base_ctr + 8, self.flags);
                     input = rest;
@@ -1375,6 +1437,7 @@ impl Blake3 {
                             &mut cvs,
                         );
                     }
+
                     for (i, cv) in cvs.iter().copied().enumerate() {
                         if i == 3 && rest.is_empty() {
                             self.pending_cv = Some(cv);
@@ -1382,6 +1445,7 @@ impl Blake3 {
                             self.add_chunk_chaining_value(cv, base_ctr + (i as u64) + 1);
                         }
                     }
+
                     cvs.zeroize();
                     self.chunk_state = ChunkState::new(self.key_words, base_ctr + 4, self.flags);
                     input = rest;
@@ -1414,6 +1478,7 @@ impl Blake3 {
             if let Some(src) = input.get(..take) {
                 self.chunk_state.update(src);
             }
+
             input = input.get(take..).unwrap_or(&[]);
         }
     }
@@ -1428,11 +1493,13 @@ impl Blake3 {
                 parent_output(left, right_cv, self.key_words, self.flags)
             },
         );
+
         while remaining > 0 {
             remaining -= 1;
             let left = self.cv_stack.get(remaining).copied().unwrap_or([0u32; 8]);
             output = parent_output(left, output.chaining_value(), self.key_words, self.flags);
         }
+
         output
     }
 
@@ -1460,7 +1527,9 @@ impl Blake3 {
 impl Digest for Blake3 {
     const BLOCK_LEN: usize = BLOCK_LEN;
     const OUTPUT_LEN: usize = OUT_LEN;
+
     type Output = [u8; OUT_LEN];
+
     const ZERO_OUTPUT: Self::Output = [0u8; OUT_LEN];
 
     #[inline]
@@ -1582,11 +1651,14 @@ pub const MAX_MERKLE_CHUNKS: u64 = 1u64 << MAX_MERKLE_DEPTH;
 pub struct MerkleProof {
     /// Zero-based chunk index being proven.
     pub chunk_index: u64,
+
     /// Total number of chunks in the authenticated input (`1..=2^54`).
     pub total_chunks: u64,
+
     /// Sibling chaining values from leaf toward root (first `len` entries are active;
     /// trailing entries `len..MAX_MERKLE_DEPTH` must be all-zero).
     pub siblings: [[u8; 32]; MAX_MERKLE_DEPTH],
+
     /// Number of valid proof levels (must match the exact tree depth of `chunk_index` in `total_chunks`).
     pub len: usize,
 }
@@ -1607,12 +1679,14 @@ impl MerkleProof {
         } else {
             expected_input_len.div_ceil(CHUNK_LEN as u64)
         };
+
         if self.total_chunks != expected_total_chunks
             || self.total_chunks > MAX_MERKLE_CHUNKS
             || self.chunk_index >= self.total_chunks
         {
             return false;
         }
+
         let expected_chunk_len = if expected_input_len == 0 {
             0usize
         } else if self.chunk_index + 1 < expected_total_chunks {
@@ -1623,9 +1697,11 @@ impl MerkleProof {
                 (expected_input_len - self.chunk_index * (CHUNK_LEN as u64)) as usize
             }
         };
+
         if chunk_bytes.len() != expected_chunk_len {
             return false;
         }
+
         if self.len > MAX_MERKLE_DEPTH {
             return false;
         }
@@ -1636,11 +1712,13 @@ impl MerkleProof {
         let mut start = 0u64;
         let mut count = self.total_chunks;
         let mut expected_depth = 0usize;
+
         while count > 1 {
             let left_len = left_subtree_len_u64(count);
             let Some(dir_slot) = sib_is_right_top_down.get_mut(expected_depth) else {
                 return false;
             };
+
             if self.chunk_index < start + left_len {
                 *dir_slot = true;
                 count = left_len;
@@ -1649,8 +1727,10 @@ impl MerkleProof {
                 start += left_len;
                 count -= left_len;
             }
+
             expected_depth += 1;
         }
+
         if self.len != expected_depth {
             return false;
         }
@@ -1663,6 +1743,7 @@ impl MerkleProof {
                     trailing_or |= b;
                 }
             }
+
             if trailing_or != 0 {
                 return false;
             }
@@ -1682,6 +1763,7 @@ impl MerkleProof {
             let Some(sib_bytes) = self.siblings.get(level) else {
                 return false;
             };
+
             let sib_cv = words_from_le_bytes_32(sib_bytes);
             let sib_right = sib_is_right_top_down
                 .get(expected_depth - 1 - level)
@@ -1692,13 +1774,16 @@ impl MerkleProof {
             } else {
                 (sib_cv, cur_cv)
             };
+
             let parent = parent_output(left, right, IV, 0);
             if level + 1 == expected_depth {
                 let got = parent.root_hash_bytes();
                 return crate::subtle::ct_eq_fixed(&got, expected_root).to_bool();
             }
+
             cur_cv = parent.chaining_value();
         }
+
         false
     }
 }
@@ -1710,8 +1795,10 @@ impl MerkleProof {
 pub struct MerkleTree<'a> {
     /// Leaf chunk chaining values (length `chunk_count`).
     leaves: &'a mut [[u32; 8]],
+
     /// Root 32-byte BLAKE3 digest.
     root: [u8; 32],
+
     /// Original input byte length.
     input_len: usize,
 }
@@ -1735,6 +1822,7 @@ impl<'a> MerkleTree<'a> {
         } else {
             data.len().div_ceil(CHUNK_LEN)
         };
+
         let leaves = arena.alloc_zeroed::<[u32; 8]>(chunk_count)?;
 
         if data.is_empty() {
@@ -1743,6 +1831,7 @@ impl<'a> MerkleTree<'a> {
             if let Some(slot) = leaves.get_mut(0) {
                 *slot = out.chaining_value();
             }
+
             return Ok(Self {
                 leaves,
                 root: out.root_hash_bytes(),
@@ -1757,6 +1846,7 @@ impl<'a> MerkleTree<'a> {
             if let Some(slot) = leaves.get_mut(0) {
                 *slot = out.chaining_value();
             }
+
             return Ok(Self {
                 leaves,
                 root: out.root_hash_bytes(),
@@ -1783,9 +1873,11 @@ impl<'a> MerkleTree<'a> {
                 unsafe {
                     __carbyne_isa_avx512_blake3_hash16(batch, &IV, idx as u64, 0, &mut cvs);
                 }
+
                 if let Some(dst) = leaves.get_mut(idx..idx + 16) {
                     dst.copy_from_slice(&cvs);
                 }
+
                 idx += 16;
                 continue;
             }
@@ -1803,12 +1895,15 @@ impl<'a> MerkleTree<'a> {
                 unsafe {
                     __carbyne_isa_avx2_blake3_hash8(batch, &IV, idx as u64, 0, &mut cvs);
                 }
+
                 if let Some(dst) = leaves.get_mut(idx..idx + 8) {
                     dst.copy_from_slice(&cvs);
                 }
+
                 idx += 8;
                 continue;
             }
+
             #[cfg(all(not(miri), target_arch = "aarch64"))]
             if rem_bytes >= 4 * CHUNK_LEN
                 && features.contains(CpuFeatures::ARM_NEON)
@@ -1822,12 +1917,15 @@ impl<'a> MerkleTree<'a> {
                 unsafe {
                     __carbyne_isa_neon_blake3_hash4(batch, &IV, idx as u64, 0, &mut cvs);
                 }
+
                 if let Some(dst) = leaves.get_mut(idx..idx + 4) {
                     dst.copy_from_slice(&cvs);
                 }
+
                 idx += 4;
                 continue;
             }
+
             let _ = (rem_bytes, features);
 
             let end = (byte_start + CHUNK_LEN).min(data.len());
@@ -1837,6 +1935,7 @@ impl<'a> MerkleTree<'a> {
             if let Some(slot) = leaves.get_mut(idx) {
                 *slot = cs.output().chaining_value();
             }
+
             idx += 1;
         }
 
@@ -1875,12 +1974,14 @@ impl<'a> MerkleTree<'a> {
         if chunk_index >= self.leaves.len() {
             return None;
         }
+
         let mut proof = MerkleProof {
             chunk_index: chunk_index as u64,
             total_chunks: self.leaves.len() as u64,
             siblings: [[0u8; 32]; MAX_MERKLE_DEPTH],
             len: 0,
         };
+
         if self.leaves.len() == 1 {
             return Some(proof);
         }
@@ -1889,6 +1990,7 @@ impl<'a> MerkleTree<'a> {
         let mut start = 0usize;
         let mut count = self.leaves.len();
         let mut depth = 0usize;
+
         while count > 1 {
             let left_len = left_subtree_len(count);
             if chunk_index < start + left_len {
@@ -1903,12 +2005,15 @@ impl<'a> MerkleTree<'a> {
                 start += left_len;
                 count -= left_len;
             }
+
             depth += 1;
         }
+
         proof.len = depth;
         if let Some(s) = proof.siblings.get_mut(..depth) {
             s.reverse();
         }
+
         Some(proof)
     }
 }
@@ -1930,6 +2035,7 @@ fn subtree_cv(leaves: &[[u32; 8]]) -> [u32; 8] {
     if leaves.len() == 1 {
         return leaves.first().copied().unwrap_or([0u32; 8]);
     }
+
     let left_len = left_subtree_len(leaves.len());
     let (left, right) = leaves.split_at(left_len);
     parent_cv(subtree_cv(left), subtree_cv(right), IV, 0)

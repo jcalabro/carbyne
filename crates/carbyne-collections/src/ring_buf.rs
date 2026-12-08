@@ -31,6 +31,7 @@ impl<T> Drop for RingBuf<'_, T> {
         {
             self.clear();
         }
+
         #[cfg(not(miri))]
         if mem::needs_drop::<T>() {
             self.clear();
@@ -47,6 +48,7 @@ impl<'a, T> RingBuf<'a, T> {
         if len != 0 && !len.is_power_of_two() {
             return None;
         }
+
         Some(Self {
             buf,
             head: 0,
@@ -64,6 +66,7 @@ impl<'a, T> RingBuf<'a, T> {
                 .checked_next_power_of_two()
                 .ok_or(AllocError::LayoutOverflow)?
         };
+
         let buf = arena.alloc_uninit::<T>(cap)?;
         Ok(Self {
             buf,
@@ -114,6 +117,7 @@ impl<'a, T> RingBuf<'a, T> {
         if !self.is_empty() {
             return false;
         }
+
         self.head = cursor;
         self.tail = cursor;
         true
@@ -212,10 +216,12 @@ impl<'a, T> RingBuf<'a, T> {
         if index >= self.len() {
             return None;
         }
+
         let slot = self.head.wrapping_add(index) & self.mask();
         let Some(elem) = self.buf.split_at(slot).1.first() else {
             return None;
         };
+
         // SAFETY: `slot` holds an initialized live element.
         Some(unsafe { elem.assume_init_ref() })
     }
@@ -228,10 +234,12 @@ impl<'a, T> RingBuf<'a, T> {
         if index >= self.len() {
             return None;
         }
+
         let slot = self.head.wrapping_add(index) & self.mask();
         let Some(elem) = self.buf.split_at_mut(slot).1.first_mut() else {
             return None;
         };
+
         // SAFETY: `slot` holds an initialized live element.
         Some(unsafe { elem.assume_init_mut() })
     }
@@ -281,6 +289,7 @@ impl<'a, T> RingBuf<'a, T> {
         let Some(elem) = self.buf.get_mut(slot) else {
             return Err(FullError(value));
         };
+
         let _ = elem.write(value);
         self.tail = self.tail.wrapping_add(1);
         Ok(())
@@ -299,6 +308,7 @@ impl<'a, T> RingBuf<'a, T> {
         let Some(elem) = self.buf.split_at_mut(slot).1.first_mut() else {
             return None;
         };
+
         // SAFETY: `elem` held an initialized element now removed from `[head..tail)`.
         let val = unsafe { elem.assume_init_read() };
         uninit_buf::poison_slot(elem);
@@ -323,6 +333,7 @@ impl<'a, T> RingBuf<'a, T> {
         if let (Some(dst1), Some(src1)) = (s1.get_mut(..first), src.get(..first)) {
             let _ = dst1.write_copy_of_slice(src1);
         }
+
         if second > 0
             && let (Some(dst2), Some(src2)) = (s2.get_mut(..second), src.get(first..n))
         {
@@ -342,6 +353,7 @@ impl<'a, T> RingBuf<'a, T> {
         if src.len() > self.remaining() {
             return Err(CapError);
         }
+
         let _ = self.enqueue_copied(src);
         Ok(())
     }
@@ -373,6 +385,7 @@ impl<'a, T> RingBuf<'a, T> {
                 ptr::copy_nonoverlapping(src1.as_ptr(), dst1.as_mut_ptr(), first);
             }
         }
+
         uninit_buf::poison_slice(src1);
 
         if second > 0 {
@@ -382,6 +395,7 @@ impl<'a, T> RingBuf<'a, T> {
                     ptr::copy_nonoverlapping(src2.as_ptr(), dst2.as_mut_ptr(), second);
                 }
             }
+
             uninit_buf::poison_slice(src2);
         }
 
@@ -408,6 +422,7 @@ impl<'a, T> RingBuf<'a, T> {
         if let (Some(dst1), Some(src1)) = (dst.get_mut(..first), s1.get(..first)) {
             dst1.copy_from_slice(src1);
         }
+
         if second > 0
             && let (Some(dst2), Some(src2)) = (dst.get_mut(first..n), s2.get(..second))
         {
@@ -421,6 +436,7 @@ impl<'a, T> RingBuf<'a, T> {
             if let Some(p1) = hi.get_mut(..first) {
                 uninit_buf::poison_slice(p1);
             }
+
             if second > 0
                 && let Some(p2) = lo.get_mut(..second)
             {
@@ -455,6 +471,7 @@ impl<'a, T> RingBuf<'a, T> {
                     s1.assume_init_drop();
                 }
             }
+
             uninit_buf::poison_slice(s1);
         }
 
@@ -467,6 +484,7 @@ impl<'a, T> RingBuf<'a, T> {
                         s2.assume_init_drop();
                     }
                 }
+
                 uninit_buf::poison_slice(s2);
             }
         }
@@ -487,6 +505,7 @@ impl<T: PartialEq> PartialEq for RingBuf<'_, T> {
         if self.len() != other.len() {
             return false;
         }
+
         let (a1, a2) = self.as_slices();
         let (b1, b2) = other.as_slices();
         match a1.len().cmp(&b1.len()) {
@@ -524,6 +543,7 @@ impl RingBuf<'_, u8> {
         if frame_len == 0 {
             return Some(());
         }
+
         let (s1, _) = self.spare_slices_mut();
         let target = s1.get_mut(..frame_len)?;
         let expected_ptr = target.as_ptr().cast::<u8>();
@@ -531,11 +551,13 @@ impl RingBuf<'_, u8> {
         if !ptr::eq(written.as_ptr(), expected_ptr) || written.len() != frame_len {
             return None;
         }
+
         // SAFETY: `written` is a safe initialized `&[u8]` spanning the exact exclusive `target`
         // slice (`frame_len` bytes), so every byte in `target` was initialized by `f`.
         unsafe {
             self.advance_tail(frame_len);
         }
+
         Some(())
     }
 }

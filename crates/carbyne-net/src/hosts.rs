@@ -10,8 +10,10 @@ use crate::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 /// Default DNS server port (RFC 1035).
 pub const DNS_PORT: u16 = 53;
+
 /// Maximum nameservers retained from `/etc/resolv.conf`.
 pub const MAX_RESOLV_NAMESERVERS: usize = 8;
+
 /// Maximum search domains retained from `/etc/resolv.conf`.
 pub const MAX_RESOLV_SEARCH_DOMAINS: usize = 6;
 
@@ -46,6 +48,7 @@ impl<'a> Iterator for HostsNameIter<'a> {
             self.rem = "";
             return None;
         }
+
         let end = s.find([' ', '\t']).unwrap_or(s.len());
         let (tok, tail) = s.split_at(end);
         self.rem = tail;
@@ -77,37 +80,46 @@ impl<'a> Iterator for HostsIter<'a> {
             let Ok(text) = core::str::from_utf8(stripped) else {
                 continue;
             };
+
             let trimmed = text.trim_matches([' ', '\t', '\r']);
             if trimmed.is_empty() {
                 continue;
             }
+
             let Some(ws) = trimmed.find([' ', '\t']) else {
                 continue;
             };
+
             let (ip_tok, rest) = trimmed.split_at(ws);
             let ip = if let Some((ip_part, zone_part)) = ip_tok.split_once('%') {
                 if zone_part.is_empty() {
                     continue;
                 }
+
                 let Ok(v6) = Ipv6Addr::parse_str(ip_part) else {
                     continue;
                 };
+
                 IpAddr::V6(v6)
             } else {
                 let Ok(parsed) = IpAddr::parse_str(ip_tok) else {
                     continue;
                 };
+
                 parsed
             };
+
             let rest_trimmed = rest.trim_matches([' ', '\t']);
             if rest_trimmed.is_empty() {
                 continue;
             }
+
             return Some(HostsLine {
                 ip,
                 rest: rest_trimmed,
             });
         }
+
         None
     }
 }
@@ -123,16 +135,19 @@ pub fn lookup_hosts<const N: usize>(
     if needle.is_empty() {
         return 0;
     }
+
     let start_len = out.len();
     for entry in HostsIter::new(content) {
         let matched = entry.names().any(|alias| {
             let norm = alias.strip_suffix('.').unwrap_or(alias);
             norm.eq_ignore_ascii_case(needle)
         });
+
         if matched && !out.as_slice().contains(&entry.ip) && out.try_push(entry.ip).is_err() {
             break;
         }
     }
+
     out.len().saturating_sub(start_len)
 }
 
@@ -183,18 +198,22 @@ impl ResolvConfig {
             let Ok(text) = core::str::from_utf8(no_semi) else {
                 continue;
             };
+
             let trimmed = text.trim_matches([' ', '\t', '\r']);
             if trimmed.is_empty() {
                 continue;
             }
+
             let Some(ws) = trimmed.find([' ', '\t']) else {
                 continue;
             };
+
             let (directive, rest) = trimmed.split_at(ws);
             let args = rest.trim_matches([' ', '\t']);
             if args.is_empty() {
                 continue;
             }
+
             match directive {
                 "nameserver" => {
                     let tok = args.split([' ', '\t']).next().unwrap_or("");
@@ -220,6 +239,7 @@ impl ResolvConfig {
                         if norm.is_empty() {
                             continue;
                         }
+
                         let mut s = InlineStr::<MAX_DNS_TEXT_NAME_LEN>::new();
                         if s.try_push_str(norm).is_ok() && cfg.search.try_push(s).is_err() {
                             break;
@@ -252,6 +272,7 @@ impl ResolvConfig {
                 _ => {}
             }
         }
+
         cfg
     }
 
@@ -264,6 +285,7 @@ impl ResolvConfig {
                 DNS_PORT,
             )));
         }
+
         self
     }
 }
@@ -272,17 +294,21 @@ fn parse_nameserver_token(tok: &str) -> Option<SocketAddr> {
     if tok.is_empty() {
         return None;
     }
+
     if let Ok(sa) = SocketAddr::parse_str(tok) {
         return Some(sa);
     }
+
     if let Some((ip_part, zone_part)) = tok.split_once('%') {
         if zone_part.is_empty() {
             return None;
         }
+
         let v6 = Ipv6Addr::parse_str(ip_part).ok()?;
         let scope_id = parse_u32_ascii(zone_part).unwrap_or(0);
         return Some(SocketAddr::V6(SocketAddrV6::new(v6, DNS_PORT, 0, scope_id)));
     }
+
     IpAddr::parse_str(tok)
         .ok()
         .map(|ip| SocketAddr::new(ip, DNS_PORT))
@@ -292,16 +318,19 @@ fn parse_u32_ascii(s: &str) -> Option<u32> {
     if s.is_empty() {
         return None;
     }
+
     let mut acc = 0u64;
     for &b in s.as_bytes() {
         if !b.is_ascii_digit() {
             return None;
         }
+
         acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
         if acc > u64::from(u32::MAX) {
             return None;
         }
     }
+
     #[allow(clippy::cast_possible_truncation)]
     Some(acc as u32)
 }
@@ -310,13 +339,16 @@ fn parse_u8_ascii(s: &str) -> Option<u8> {
     if s.is_empty() {
         return None;
     }
+
     let mut acc = 0u32;
     for &b in s.as_bytes() {
         if !b.is_ascii_digit() {
             return None;
         }
+
         acc = acc.saturating_mul(10).saturating_add(u32::from(b - b'0'));
     }
+
     #[allow(clippy::cast_possible_truncation)]
     Some(acc.min(u32::from(u8::MAX)) as u8)
 }

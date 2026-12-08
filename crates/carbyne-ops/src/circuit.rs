@@ -10,8 +10,10 @@ use carbyne_time::{Duration, Instant};
 pub enum CircuitState {
     /// Normal operation; requests pass through.
     Closed,
+
     /// Tripped; requests are fast-failed until `cooldown` elapses.
     Open,
+
     /// Recovery probing; up to `half_open_max_probes` concurrent probes allowed.
     HalfOpen,
 }
@@ -21,10 +23,13 @@ pub enum CircuitState {
 pub struct CircuitConfig {
     /// Consecutive failures in `Closed` required to trip `Open` (`>= 1`).
     pub failure_threshold: u32,
+
     /// Consecutive successes in `HalfOpen` required to return to `Closed` (`>= 1`).
     pub success_threshold: u32,
+
     /// Duration to remain `Open` before transitioning to `HalfOpen`.
     pub cooldown: Duration,
+
     /// Maximum in-flight probe calls allowed simultaneously in `HalfOpen` (`>= 1`).
     pub half_open_max_probes: u32,
 }
@@ -55,9 +60,11 @@ enum InternalState {
     Closed {
         consecutive_failures: u32,
     },
+
     Open {
         opened_at: Instant,
     },
+
     HalfOpen {
         probes_in_flight: u32,
         consecutive_successes: u32,
@@ -79,6 +86,7 @@ impl CircuitBreaker {
         cfg.failure_threshold = cfg.failure_threshold.max(1);
         cfg.success_threshold = cfg.success_threshold.max(1);
         cfg.half_open_max_probes = cfg.half_open_max_probes.max(1);
+
         Self {
             cfg,
             state: InternalState::Closed {
@@ -124,6 +132,7 @@ impl CircuitBreaker {
                         probes_in_flight: 1,
                         consecutive_successes: 0,
                     };
+
                     self.stats.allowed = self.stats.allowed.saturating_add(1);
                     true
                 } else {

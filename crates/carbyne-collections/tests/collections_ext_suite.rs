@@ -42,6 +42,7 @@ impl Rng {
         if bound == 0 {
             return 0;
         }
+
         (self.next_u64() as usize) % bound
     }
 }
@@ -49,17 +50,20 @@ impl Rng {
 /// Pathological constant hasher forcing 100% hash collisions.
 #[derive(Debug, Clone, Copy)]
 struct ConstBuildHasher(u64);
+
 struct ConstHasher(u64);
 
 impl Hasher for ConstHasher {
     fn finish(&self) -> u64 {
         self.0
     }
+
     fn write(&mut self, _bytes: &[u8]) {}
 }
 
 impl BuildHasher for ConstBuildHasher {
     type Hasher = ConstHasher;
+
     fn build_hasher(&self) -> ConstHasher {
         ConstHasher(self.0)
     }
@@ -120,14 +124,17 @@ fn test_small_bitset_and_enum() -> Result<(), i32> {
         let _ = s.try_set(255);
         s
     };
+
     check(CONST_SET.count_ones() == 4, 100)?;
     check(CONST_SET.first_one() == Some(0), 101)?;
     check(CONST_SET.last_one() == Some(255), 102)?;
     check(CONST_SET.first_zero() == Some(1), 103)?;
+
     check(
         CONST_SET.test(63) && CONST_SET.test(64) && !CONST_SET.test(65),
         104,
     )?;
+
     check(!CONST_SET.test(256), 105)?;
 
     let mut s = CONST_SET;
@@ -141,6 +148,7 @@ fn test_small_bitset_and_enum() -> Result<(), i32> {
         ones[n] = bit;
         n += 1;
     }
+
     check(n == 4 && ones == [0, 63, 64, 255], 109)?;
 
     let mut a = SmallBitSet::<2>::new();
@@ -150,14 +158,17 @@ fn test_small_bitset_and_enum() -> Result<(), i32> {
     let _ = b.try_set(70);
     let _ = b.try_set(120);
     check(a.union(b).count_ones() == 3, 110)?;
+
     check(
         a.intersection(b).count_ones() == 1 && a.intersection(b).test(70),
         111,
     )?;
+
     check(
         a.difference(b).count_ones() == 1 && a.difference(b).test(5),
         112,
     )?;
+
     check(a.symmetric_difference(b).count_ones() == 2, 113)?;
     check(a.intersection(b).is_subset(&a), 114)?;
     check(a.difference(b).is_disjoint(&b), 115)?;
@@ -171,10 +182,12 @@ fn test_small_bitset_and_enum() -> Result<(), i32> {
     check(EnumSet::<Color>::all().len() == 4, 124)?;
     let mut collected = [Color::Red; 4];
     let mut ci = 0;
+
     for c in es.iter() {
         collected[ci] = c;
         ci += 1;
     }
+
     check(
         ci == 2 && collected[0] == Color::Green && collected[1] == Color::Alpha,
         125,
@@ -187,10 +200,12 @@ fn test_small_bitset_and_enum() -> Result<(), i32> {
         em.set(Color::Blue, 99) == 20 && *em.get(Color::Blue) == 99,
         127,
     )?;
+
     let mut sum = 0u32;
     for (_, &v) in em.iter() {
         sum += v;
     }
+
     check(sum == 139, 128)?;
     Ok(())
 }
@@ -231,11 +246,13 @@ fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
         for (i, item) in list.iter().enumerate() {
             vals[i] = item.v;
         }
+
         check(vals == [20, 5, 10], 207)?;
         // Reverse order: 10, 5, 20
         for (i, item) in list.iter_rev().enumerate() {
             vals[i] = item.v;
         }
+
         check(vals == [10, 5, 20], 208)?;
         let removed = list.remove(h2);
         check(removed.is_some_and(|d| d.v == 5) && list.len() == 2, 209)?;
@@ -246,6 +263,7 @@ fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
         check(list.back().is_some_and(|d| d.v == 20), 213)?;
         let _ = h0;
     }
+
     check(drops.get() == 3, 214)?;
 
     // FixedSet + set algebra
@@ -267,10 +285,12 @@ fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
     for i in 0..32u32 {
         check(ot.insert(i, i * 10) == Ok(None), 231)?;
     }
+
     check(
         ot.is_full() && ot.insert(99, 1) == Err(FullError((99, 1))),
         232,
     )?;
+
     // Updating existing key while full succeeds and preserves order
     check(ot.insert(5, 555) == Ok(Some(50)), 233)?;
     check(ot.get_index(5) == Some((&5, &555)), 234)?;
@@ -292,6 +312,7 @@ fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
     let mut olen = 0usize;
     let mut rng = Rng::new(0x0D01);
     let ops = if cfg!(miri) { 100 } else { 5_000 };
+
     for _ in 0..ops {
         let k = (rng.next_u64() % 96) as u32;
         let v = (rng.next_u64() & 0xFFFF) as u32;
@@ -339,8 +360,10 @@ fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
                 }
             }
         }
+
         check(ot2.as_slice() == &oracle[..olen], 249)?;
     }
+
     Ok(())
 }
 
@@ -362,6 +385,7 @@ fn test_dary_heap(args: &ProcessArgs) -> Result<(), i32> {
             *slot = (rng.next_u64() % 1000) as u32;
         }
     }
+
     min_h.push_slice(&data).map_err(|_| 303)?;
     max_h.push_slice(&data).map_err(|_| 304)?;
 
@@ -387,11 +411,13 @@ fn test_dary_heap(args: &ProcessArgs) -> Result<(), i32> {
     let mut h2 = DaryHeap::<u32, 4>::from_vec_heapify(fv);
     let mut prev = 0u32;
     let mut popped = 0usize;
+
     while let Some(v) = h2.pop() {
         check(v >= prev, 316)?;
         prev = v;
         popped += 1;
     }
+
     check(popped == 64, 317)?;
     Ok(())
 }
@@ -470,6 +496,7 @@ fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
                 check(idx < olen && oracle[idx] == (bk, bv), 410)?;
                 idx += 1;
             }
+
             check(idx == olen, 411)?;
 
             let mut ridx = olen;
@@ -477,16 +504,19 @@ fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
                 check(ridx > 0 && oracle[ridx - 1] == (bk, bv), 412)?;
                 ridx -= 1;
             }
+
             check(ridx == 0, 413)?;
 
             // lower_bound / upper_bound / range
             let probe = (rng.next_u64() % 230) as u32;
             let lb_exp = oracle[..olen].iter().find(|&&(ok, _)| ok >= probe).copied();
             let ub_exp = oracle[..olen].iter().find(|&&(ok, _)| ok > probe).copied();
+
             check(
                 btree.lower_bound(&probe).map(|(&k, &v)| (k, v)) == lb_exp,
                 414,
             )?;
+
             check(
                 btree.upper_bound(&probe).map(|(&k, &v)| (k, v)) == ub_exp,
                 415,
@@ -495,11 +525,13 @@ fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
             let lo = 40u32;
             let hi = 140u32;
             let mut rit = btree.range(lo..=hi);
+
             for &(ok, ov) in &oracle[..olen] {
                 if (lo..=hi).contains(&ok) {
                     check(rit.next() == Some((&ok, &ov)), 416)?;
                 }
             }
+
             check(rit.next().is_none(), 417)?;
         }
     }
@@ -509,6 +541,7 @@ fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
     for i in (0..64u32).rev() {
         check(bset.insert(i) == Ok(true), 421)?;
     }
+
     check(bset.first() == Some(&0) && bset.last() == Some(&63), 422)?;
     let mut prev = 0u32;
     for (idx, &k) in bset.iter().enumerate() {
@@ -529,11 +562,14 @@ fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
                 },
             );
         }
+
         for i in (0..40u32).step_by(2) {
             let _ = dm.remove(&i);
         }
+
         check(drops.get() == 20, 425)?;
     }
+
     check(drops.get() == 40, 426)?;
     Ok(())
 }
@@ -557,11 +593,13 @@ fn test_caches(args: &ProcessArgs) -> Result<(), i32> {
     check(lru.put(3, 30) == PutOutcome::Inserted, 504)?;
     // Touch 1 -> order MRU..LRU is 1, 3, 2
     check(lru.get(&1) == Some(&10), 505)?;
+
     // Insert 4 -> evicts 2
     check(
         lru.put(4, 40) == PutOutcome::Evicted { key: 2, value: 20 },
         506,
     )?;
+
     check(lru.peek(&2).is_none() && lru.peek(&4) == Some(&40), 507)?;
     // Update 3 in place -> no eviction, moves 3 to MRU
     check(lru.put(3, 300) == PutOutcome::Replaced(30), 508)?;
@@ -576,10 +614,12 @@ fn test_caches(args: &ProcessArgs) -> Result<(), i32> {
         let _ = s3.get(&k);
         let _ = s3.get(&k);
     }
+
     // Flood with 200 one-hit scan keys (never accessed again)
     for k in 100..300u32 {
         let _ = s3.put(k, k);
     }
+
     check(s3.len() == 20, 521)?;
     // All 5 hot keys must have survived the one-hit scan!
     let mut hot_hits = 0usize;
@@ -588,6 +628,7 @@ fn test_caches(args: &ProcessArgs) -> Result<(), i32> {
             hot_hits += 1;
         }
     }
+
     check(hot_hits == 5, 522)?;
     // Re-inserting a ghost key goes straight into Main
     check(s3.remove(&0) == Some(0) && s3.len() == 19, 523)?;
@@ -635,6 +676,7 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
     let n = if cfg!(miri) { 40usize } else { 1_000usize };
     let mut b1 = BloomFilter::with_expected_items_in(&mut arena, n, 10, 0xB100).map_err(|_| 702)?;
     let mut b2 = BloomFilter::with_expected_items_in(&mut arena, n, 10, 0xB100).map_err(|_| 703)?;
+
     for i in 0..n {
         if i % 2 == 0 {
             b1.insert(&(i as u64));
@@ -642,16 +684,19 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
             b2.insert(&(i as u64));
         }
     }
+
     b1.union_in_place(&b2).map_err(|_| 704)?;
     for i in 0..n {
         check(b1.contains(&(i as u64)), 705)?;
     }
+
     let mut fp = 0usize;
     for i in n..(n * 2) {
         if b1.contains(&(i as u64)) {
             fp += 1;
         }
     }
+
     // 10 bits/item theoretical FPR ~0.82%; assert < 5%
     check(fp * 20 <= n, 706)?;
 
@@ -660,11 +705,13 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
     for i in 0..n {
         let _ = keys.try_push((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5555);
     }
+
     let xf =
         XorFilter::build_in(&mut arena, &mut scratch, keys.as_slice(), 0x80F1).map_err(|_| 711)?;
     for &k in keys.as_slice() {
         check(xf.contains_key(k), 712)?;
     }
+
     let mut xfp = 0usize;
     for i in 0..n {
         let absent = ((i + n * 4) as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -672,6 +719,7 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
             xfp += 1;
         }
     }
+
     check(xfp * 30 <= n.max(30), 713)?;
 
     // Empty XorFilter
@@ -682,6 +730,7 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
     let hll_n = if cfg!(miri) { 120u64 } else { 10_000u64 };
     let mut hll_a = HyperLogLog::new_in(&mut arena, 12, 0x4110).map_err(|_| 720)?;
     let mut hll_b = HyperLogLog::new_in(&mut arena, 12, 0x4110).map_err(|_| 721)?;
+
     for i in 0..hll_n {
         if i % 2 == 0 {
             hll_a.add(&i);
@@ -689,6 +738,7 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
             hll_b.add(&i);
         }
     }
+
     hll_a.merge(&hll_b).map_err(|_| 722)?;
     let est = hll_a.count();
     // Standard error for p=12 (m=4096) is ~1.6%; allow generous bound (higher relative tol on small Miri n)
@@ -700,10 +750,12 @@ fn test_probabilistic(args: &ProcessArgs) -> Result<(), i32> {
     let cms_n = if cfg!(miri) { 60u64 } else { 500u64 };
     let mut cms_std = CountMinSketch::new_in(&mut arena, 4, 256, 0xC115).map_err(|_| 730)?;
     let mut cms_con = CountMinSketch::new_in(&mut arena, 4, 256, 0xC115).map_err(|_| 731)?;
+
     for i in 0..cms_n {
         cms_std.add(&i, 1);
         cms_con.add_conservative(&i, 1);
     }
+
     cms_std.add(&42u64, 500);
     cms_con.add_conservative(&42u64, 500);
     check(cms_std.estimate(&42u64) >= 501, 732)?;
@@ -734,13 +786,16 @@ fn test_radix_and_csr(args: &ProcessArgs) -> Result<(), i32> {
         (b"/app", 7),
         (b"/api/v1/user", 8),
     ];
+
     for &(k, v) in &routes {
         check(rt.insert(k, v) == Ok(None), 803)?;
     }
+
     check(rt.len() == 8, 804)?;
     for &(k, v) in &routes {
         check(rt.get(k) == Some(&v), 805)?;
     }
+
     check(rt.get(b"/api/v1/u").is_none(), 806)?;
 
     // Longest prefix match
@@ -748,26 +803,31 @@ fn test_radix_and_csr(args: &ProcessArgs) -> Result<(), i32> {
         rt.longest_prefix_match(b"/api/v1/users/42") == Some((13, &4)),
         807,
     )?;
+
     check(
         rt.longest_prefix_match(b"/api/v1/user/99") == Some((12, &8)),
         808,
     )?;
+
     check(
         rt.longest_prefix_match(b"/api/v3/foo") == Some((4, &2)),
         809,
     )?;
+
     check(rt.longest_prefix_match(b"/unknown") == Some((1, &1)), 810)?;
 
     // Prefix traversal yields exact lexicographic order
     let mut kbuf = FixedVec::<u8>::new_in(&mut arena, 64).map_err(|_| 811)?;
     let mut found = [0u32; 8];
     let mut fcnt = 0usize;
+
     rt.for_each_with_prefix(b"/api/v1", &mut kbuf, |_k, &v| {
         if fcnt < found.len() {
             found[fcnt] = v;
             fcnt += 1;
         }
     });
+
     // Lex order: "/api/v1" (3), "/api/v1/user" (8), "/api/v1/users" (4)
     check(fcnt == 3 && found[..3] == [3, 8, 4], 812)?;
 
@@ -776,6 +836,7 @@ fn test_radix_and_csr(args: &ProcessArgs) -> Result<(), i32> {
         rt.remove(b"/api/v1/users") == Some(4) && rt.get(b"/api/v1/users").is_none(),
         813,
     )?;
+
     check(rt.get(b"/api/v1/user") == Some(&8) && rt.len() == 7, 814)?;
     check(
         rt.insert(b"/api/v1/users", 44) == Ok(None) && rt.get(b"/api/v1/users") == Some(&44),
@@ -790,6 +851,7 @@ fn test_radix_and_csr(args: &ProcessArgs) -> Result<(), i32> {
         (2, 3, 40),
         (3, 4, 50),
     ];
+
     let g = CsrGraph::from_edges_in(&mut arena, &mut scratch, 5, &edges).map_err(|_| 820)?;
     check(g.num_nodes() == 5 && g.num_edges() == 5, 821)?;
     check(g.neighbors(0) == [1, 2], 822)?;
@@ -830,6 +892,7 @@ fn test_radix_and_csr(args: &ProcessArgs) -> Result<(), i32> {
     for (idx, &node) in topo.iter().enumerate() {
         pos[node as usize] = idx;
     }
+
     for &(u, v, _) in &edges {
         check(pos[u as usize] < pos[v as usize], 831)?;
     }
@@ -878,6 +941,7 @@ fn main(args: ProcessArgs) -> i32 {
             let mut n = code.unsigned_abs();
             let mut digits = [0u8; 16];
             let mut di = digits.len();
+
             loop {
                 di -= 1;
                 digits[di] = b'0' + (n % 10) as u8;
@@ -886,6 +950,7 @@ fn main(args: ProcessArgs) -> i32 {
                     break;
                 }
             }
+
             let d = &digits[di..];
             buf[pos..pos + d.len()].copy_from_slice(d);
             pos += d.len();

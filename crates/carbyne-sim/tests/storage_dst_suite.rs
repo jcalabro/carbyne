@@ -54,6 +54,7 @@ fn verify_seed_determinism_and_swarm(args: &ProcessArgs) {
     let Ok(mut map_a) = MemoryMap::with_config(2 * 1024 * 1024, cfg) else {
         fail(10, b"MemoryMap A failed");
     };
+
     let Ok(mut map_b) = MemoryMap::with_config(2 * 1024 * 1024, cfg) else {
         fail(11, b"MemoryMap B failed");
     };
@@ -72,9 +73,11 @@ fn verify_seed_determinism_and_swarm(args: &ProcessArgs) {
                 &mut bb,
                 format_args!("run_m7_storage_seed A failed: {err:?}"),
             );
+
             fail(12, bb.as_bytes());
         }
     };
+
     let mut arena_b = map_b.arena();
     let Ok(run_b) = run_m7_storage_seed(&mut arena_b, seed, profile, None) else {
         fail(13, b"run_m7_storage_seed B failed");
@@ -104,9 +107,11 @@ fn verify_seed_determinism_and_swarm(args: &ProcessArgs) {
                 &mut bb,
                 format_args!("storage SwarmRunner campaign failed: {err:?}"),
             );
+
             fail(15, bb.as_bytes());
         }
     };
+
     if summary.seeds_run != seed_count {
         fail(16, b"unexpected seeds_run");
     }
@@ -215,6 +220,7 @@ async fn run_conformance_workload<'a>(
             payload: b"delta_four",
         },
     ];
+
     let (ab, b3) = wal
         .append_batch(ctx, buf, &batch, SyncMode::DataSync, None)
         .await;
@@ -234,6 +240,7 @@ async fn run_conformance_workload<'a>(
         payload_len: 700,
         format_version: 1,
     };
+
     let (comp, b4) = compact_wal_with_checkpoint(
         ctx,
         &dir,
@@ -247,6 +254,7 @@ async fn run_conformance_workload<'a>(
             for (i, b) in dst.iter_mut().enumerate() {
                 *b = ((off + (i as u64)).wrapping_mul(17) ^ 0x5A) as u8;
             }
+
             Ok(())
         },
     )
@@ -280,6 +288,7 @@ async fn run_conformance_workload<'a>(
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     };
+
     let (a6_old, b6) = wal
         .append(
             ctx,
@@ -300,6 +309,7 @@ async fn run_conformance_workload<'a>(
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
+
     if wal
         .truncate_to(ctx, r5.byte_offset + 512, r5.lsn, r5.record_hash, None)
         .await
@@ -309,6 +319,7 @@ async fn run_conformance_workload<'a>(
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
+
     let (a6_new, b7) = wal
         .append(
             ctx,
@@ -329,6 +340,7 @@ async fn run_conformance_workload<'a>(
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     }
+
     let _ = wal.close(ctx).await;
 
     // 4. Reopen and verify recovery.
@@ -340,6 +352,7 @@ async fn run_conformance_workload<'a>(
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     };
+
     let (w_rec, b9) = RecordLog::open_or_recover(
         ctx,
         &dir,
@@ -359,6 +372,7 @@ async fn run_conformance_workload<'a>(
         let _ = ctx.close_raw(dir.into_raw(), None).await;
         return;
     };
+
     let _ = wal2.close(ctx).await;
 
     // 5. Read raw on-disk bytes of `wal.log` and `ckpt.dat` to compare across backends.
@@ -367,17 +381,21 @@ async fn run_conformance_workload<'a>(
         .open_file_at(&dir, b"wal.log", rd, None, buf, None)
         .await;
     buf = b10;
+
     if let Ok(f) = fw {
         buf.clear();
         let (rn, b11) = ctx.read_at(&f, 0, buf, None).await;
         buf = b11;
+
         if let Ok(n) = rn {
             let mut cap = out.borrow_mut();
             cap.wal_len = n;
             cap.wal_bytes[..n].copy_from_slice(&buf.as_slice()[..n]);
         }
+
         let _ = ctx.close_raw(f.into_raw(), None).await;
     }
+
     let (fc, b12) = ctx
         .open_file_at(&dir, b"ckpt.dat", rd, None, buf, None)
         .await;
@@ -386,13 +404,16 @@ async fn run_conformance_workload<'a>(
         buf.clear();
         let (rn, b13) = ctx.read_at(&f, 0, buf, None).await;
         buf = b13;
+
         if let Ok(n) = rn {
             let mut cap = out.borrow_mut();
             cap.ckpt_len = n;
             cap.ckpt_bytes[..n].copy_from_slice(&buf.as_slice()[..n]);
         }
+
         let _ = ctx.close_raw(f.into_raw(), None).await;
     }
+
     drop(buf);
     let _ = ctx.close_raw(dir.into_raw(), None).await;
 
@@ -410,9 +431,11 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
     let Ok(mut sim_map) = MemoryMap::with_config(4 * 1024 * 1024, cfg) else {
         fail(20, b"sim MemoryMap failed");
     };
+
     let mut sim_arena = sim_map.arena();
     let mut scfg = SimConfig::new(Seed::from_u64(0x1111), 1, 1);
     scfg.profile = SwarmProfile::healthy();
+
     scfg.storage = SimStorageConfig {
         num_nodes: 1,
         max_inodes_per_node: 16,
@@ -420,32 +443,39 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
         max_sectors_per_node: 128,
         max_open_handles: 16,
     };
+
     scfg.io_bufs_per_shard = 4;
     scfg.io_buf_size = 4096;
     let Ok(sim_cap_mut) = sim_arena.alloc_val(RefCell::new(ConformanceCapture::new())) else {
         fail(21, b"sim_cap alloc failed");
     };
+
     let sim_cap_ref: &RefCell<ConformanceCapture> = sim_cap_mut;
     let Ok(mut sim) = SimEngine::new_in(&mut sim_arena, scfg) else {
         fail(21, b"SimEngine init failed");
     };
+
     let Ok(sim_dir) = sim.open_node_root_dir(0) else {
         fail(22, b"sim open_node_root_dir failed");
     };
+
     let Some((sim_ctx, sim_pool)) = sim.shard_handles(0, ShardId::ZERO) else {
         fail(23, b"sim pool missing");
     };
+
     if sim
         .spawn_on(0, ShardId::ZERO, async move {
             let Some(buf) = sim_pool.acquire_one() else {
                 return;
             };
+
             run_conformance_workload(sim_ctx, sim_dir, buf, sim_cap_ref).await;
         })
         .is_err()
     {
         fail(24, b"sim spawn failed");
     }
+
     let _ = sim.run_until(carbyne_time::Instant::from_nanos(100_000_000), 10_000);
 
     // Now run the exact same workload on real Linux `io_uring`.
@@ -463,21 +493,26 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
     let Ok(mut rt_map) = MemoryMap::with_config(4 * 1024 * 1024, cfg) else {
         fail(25, b"rt MemoryMap failed");
     };
+
     let mut rt_arena = rt_map.arena();
     let Ok(pool_val) = IoPool::new_in(&mut rt_arena, IoPoolConfig::page_4k(4, 4096)) else {
         fail(26, b"rt IoPool failed");
     };
+
     let Ok(pool_mut) = rt_arena.alloc_val(pool_val) else {
         fail(26, b"rt IoPool box failed");
     };
+
     let rt_pool: &_ = pool_mut;
 
     let Ok(rt_cap_mut) = rt_arena.alloc_val(RefCell::new(ConformanceCapture::new())) else {
         fail(27, b"rt_cap alloc failed");
     };
+
     let rt_cap_ref: &RefCell<ConformanceCapture> = rt_cap_mut;
     let allow_enosys = args.args().any(|a| a == b"--allow-enosys");
     let rcfg = UringReactorConfig::new(ShardConfig::new(ShardId::new(0), Seed::from_u64(0x2222)));
+
     let mut reactor = match UringReactor::new_in(&mut rt_arena, OsClock::from_args(*args), rcfg) {
         Ok(r) => r,
         Err(_) if allow_enosys => {
@@ -486,20 +521,25 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
                 dir_path,
                 carbyne_path::UnlinkFlags::REMOVEDIR,
             );
+
             return;
         }
         Err(_) => fail(27, b"UringReactor init failed"),
     };
+
     let ctx = reactor.ctx();
     let Ok(rt_dir) = open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE) else {
         fail(28, b"open_dir_sync failed");
     };
+
     let _ = reactor.spawn(async move {
         let Some(buf) = rt_pool.acquire_one() else {
             return;
         };
+
         run_conformance_workload(ctx, rt_dir, buf, rt_cap_ref).await;
     });
+
     let _ = reactor.run_until_done();
 
     // Cleanup temp directory.
@@ -512,6 +552,7 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
         let _ = unlink_at_sync(dfd, b"ckpt.tmp", carbyne_path::UnlinkFlags::NONE);
         let _ = sys::close_fd(fd);
     }
+
     let _ = unlink_at_sync(
         DirFd::AT_FDCWD,
         dir_path,
@@ -523,6 +564,7 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
     if !sc.ok || !rc.ok {
         fail(29, b"conformance workload did not complete");
     }
+
     if sc.recovered_lsn != 6
         || rc.recovered_lsn != 6
         || sc.recovered_hash != rc.recovered_hash
@@ -533,18 +575,21 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
     {
         fail(30, b"twin-backend recovery metadata mismatch");
     }
+
     if sc.wal_len != 1024
         || rc.wal_len != 1024
         || sc.wal_bytes[..sc.wal_len] != rc.wal_bytes[..rc.wal_len]
     {
         fail(31, b"twin-backend wal.log bytes diverged");
     }
+
     if sc.ckpt_len != 1024
         || rc.ckpt_len != 1024
         || sc.ckpt_bytes[..sc.ckpt_len] != rc.ckpt_bytes[..rc.ckpt_len]
     {
         fail(32, b"twin-backend ckpt.dat bytes diverged");
     }
+
     let _ = OpenHow::read_only();
 }
 
@@ -556,4 +601,5 @@ fn main(args: ProcessArgs) -> i32 {
     let _ = carbyne_sys::write_stdout_all(b"storage_dst_suite ok\n");
     0
 }
+
 carbyne_sys::entry!(main);

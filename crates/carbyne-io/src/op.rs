@@ -14,6 +14,7 @@ use super::cap::{
 
 /// Byte offset inside an `IoBuf` where `Statx` stores its NUL-terminated path (`0..256` receives `struct statx`).
 pub const STATX_PATH_OFFSET: usize = 256;
+
 /// Standard `statx` field mask (`STATX_BASIC_STATS`).
 pub const STATX_BASIC_STATS: u32 = 0x0000_07FF;
 
@@ -61,6 +62,7 @@ pub fn decode_statx_buffer(buf: &[u8]) -> Option<FileStat> {
     if buf.len() < 56 {
         return None;
     }
+
     let block_size = u32::from_ne_bytes(buf.get(4..8)?.try_into().ok()?);
     let nlink = u32::from_ne_bytes(buf.get(16..20)?.try_into().ok()?);
     let mode_u16 = u16::from_ne_bytes(buf.get(28..30)?.try_into().ok()?);
@@ -82,6 +84,7 @@ pub fn decode_statx_buffer(buf: &[u8]) -> Option<FileStat> {
 
 /// Readiness event interest bitmasks for [`OpDescriptor::PollAdd`] (`include/uapi/asm-generic/poll.h`).
 pub const POLLIN: u32 = 0x0001;
+
 pub const POLLPRI: u32 = 0x0002;
 pub const POLLOUT: u32 = 0x0004;
 pub const POLLERR: u32 = 0x0008;
@@ -122,6 +125,7 @@ pub enum OpCode {
 pub enum OpDescriptor {
     /// Kernel / simulator ring protocol no-op (`IORING_OP_NOP`).
     Nop,
+
     /// Positional read at `offset` (or `u64::MAX` for current cursor / stream fd).
     ReadAt {
         handle: RawIoHandle,
@@ -129,6 +133,7 @@ pub enum OpDescriptor {
         len: u32,
         direct: bool,
     },
+
     /// Positional write at `offset` (or `u64::MAX` for append / stream fd).
     WriteAt {
         handle: RawIoHandle,
@@ -136,8 +141,10 @@ pub enum OpDescriptor {
         len: u32,
         direct: bool,
     },
+
     /// Full metadata + data durability barrier (`IORING_OP_FSYNC`, `F_FULLFSYNC` on macOS).
     Fsync { handle: RawIoHandle, datasync: bool },
+
     /// Pre-allocates disk blocks (`IORING_OP_FALLOCATE`).
     Fallocate {
         handle: RawIoHandle,
@@ -145,8 +152,10 @@ pub enum OpDescriptor {
         offset: u64,
         len: u64,
     },
+
     /// Truncates or extends a file (`IORING_OP_FTRUNCATE`).
     Ftruncate { handle: RawIoHandle, len: u64 },
+
     /// Capability-confined file open (`IORING_OP_OPENAT2`).
     /// The NUL-terminated relative path (`path_len` non-NUL bytes + `0x00`) resides at `[0..=path_len]`
     /// inside the operation's `WriteBuf`/`WriteSlice` `DmaResource` so it stays pinned through `Zombie`.
@@ -157,6 +166,7 @@ pub enum OpDescriptor {
         direct_io: bool,
         allocate_direct_slot: bool,
     },
+
     /// Queries file metadata (`IORING_OP_STATX`).
     /// Bytes `[0..256]` of the `ReadBuf` receive `struct statx` / [`FileStat`]; bytes
     /// `[path_offset..=path_offset + path_len]` hold the NUL-terminated path.
@@ -167,12 +177,14 @@ pub enum OpDescriptor {
         path_offset: u16,
         path_len: u16,
     },
+
     /// Unlinks a file or empty directory (`IORING_OP_UNLINKAT`); NUL-terminated path in `WriteBuf`.
     UnlinkAt {
         dir: RawIoHandle,
         path_len: u16,
         flags: u32,
     },
+
     /// Atomically renames `old_path\0` (`[0..=old_len]`) to `new_path\0` (`[new_offset..=new_offset + new_len]`) in `WriteBuf`.
     RenameAt2 {
         old_dir: RawIoHandle,
@@ -182,22 +194,27 @@ pub enum OpDescriptor {
         new_len: u16,
         flags: u32,
     },
+
     /// Creates a directory (`IORING_OP_MKDIRAT`); NUL-terminated path in `WriteBuf`.
     MkdirAt {
         dir: RawIoHandle,
         path_len: u16,
         mode: FileMode,
     },
+
     /// Closes an OS or direct descriptor (`IORING_OP_CLOSE`).
     Close { handle: RawIoHandle },
+
     /// Accepts incoming TCP connection(s) (`IORING_OP_ACCEPT`, single or multishot).
     Accept {
         listener: RawIoHandle,
         multishot: bool,
         allocate_direct_slot: bool,
     },
+
     /// Connects a stream socket to `peer` (`IORING_OP_CONNECT`).
     Connect { sock: RawIoHandle, peer: SocketAddr },
+
     /// Receives bytes from a connected socket (`IORING_OP_RECV`, single or multishot).
     Recv {
         sock: RawIoHandle,
@@ -205,6 +222,7 @@ pub enum OpDescriptor {
         flags: u32,
         multishot: bool,
     },
+
     /// Transmits bytes on a connected socket (`IORING_OP_SEND` or `IORING_OP_SEND_ZC`).
     Send {
         sock: RawIoHandle,
@@ -212,6 +230,7 @@ pub enum OpDescriptor {
         flags: u32,
         zero_copy: bool,
     },
+
     /// Transmits a UDP datagram to `peer`.
     SendTo {
         sock: RawIoHandle,
@@ -219,6 +238,7 @@ pub enum OpDescriptor {
         len: u32,
         flags: u32,
     },
+
     /// Receives a UDP datagram. When `with_peer` is `true`, the first
     /// `SockAddrStorage::SIZE` (128) bytes of the `ReadBuf` receive the
     /// sender's `SockAddrStorage` and the payload starts at byte offset 128.
@@ -228,16 +248,20 @@ pub enum OpDescriptor {
         flags: u32,
         with_peer: bool,
     },
+
     /// Shuts down half or both directions of a socket (`IORING_OP_SHUTDOWN`).
     Shutdown { sock: RawIoHandle, how: ShutdownHow },
+
     /// Injects a wakeup CQE directly into a peer shard's ring (`IORING_OP_MSG_RING`).
     MsgRing {
         target_ring_fd: Fd,
         user_data: u64,
         val: i32,
     },
+
     /// Cancels an in-flight operation by its `SlotKey` (`IORING_OP_ASYNC_CANCEL`).
     AsyncCancel { target_key: SlotKey },
+
     /// Awaits readiness events (`POLLIN` / `POLLOUT` / `POLLHUP`) on a pollable descriptor
     /// (`PidFd`, `SignalFd`, pipe, or socket via `IORING_OP_POLL_ADD`).
     PollAdd { handle: RawIoHandle, events: u32 },
@@ -380,6 +404,7 @@ impl Submission {
         if let Err(err) = file.validate_io(offset, len, buf_addr) {
             return Err(err);
         }
+
         Ok(Self::new(OpDescriptor::ReadAt {
             handle: file.raw_handle(),
             offset,
@@ -398,6 +423,7 @@ impl Submission {
         if let Err(err) = file.validate_io(offset, len, buf_addr) {
             return Err(err);
         }
+
         Ok(Self::new(OpDescriptor::WriteAt {
             handle: file.raw_handle(),
             offset,
@@ -600,6 +626,7 @@ impl Submission {
         if path.len() > (u16::MAX as usize).saturating_sub(STATX_PATH_OFFSET + 1) {
             return Err(Errno::EINVAL);
         }
+
         let total = STATX_PATH_OFFSET
             .checked_add(path.len())
             .and_then(|n| n.checked_add(1))
@@ -607,11 +634,13 @@ impl Submission {
         if total > buf.capacity() {
             return Err(Errno::ENAMETOOLONG);
         }
+
         buf.clear();
         buf.resize_zeroed(STATX_PATH_OFFSET)
             .map_err(|_| Errno::ENOMEM)?;
         buf.put_slice(path).map_err(|_| Errno::ENOMEM)?;
         buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
+
         Ok(Self::new(OpDescriptor::Statx {
             dir: dir.raw_handle(),
             mask,
@@ -674,6 +703,7 @@ impl Submission {
         if old_path.is_empty() || new_path.is_empty() {
             return Err(Errno::EINVAL);
         }
+
         let new_offset = old_path.len().checked_add(1).ok_or(Errno::EINVAL)?;
         let total = new_offset
             .checked_add(new_path.len())
@@ -682,11 +712,13 @@ impl Submission {
         if total > u16::MAX as usize || total > buf.capacity() {
             return Err(Errno::ENAMETOOLONG);
         }
+
         buf.clear();
         buf.put_slice(old_path).map_err(|_| Errno::ENOMEM)?;
         buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
         buf.put_slice(new_path).map_err(|_| Errno::ENOMEM)?;
         buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
+
         Ok(Self::new(OpDescriptor::RenameAt2 {
             old_dir: old_dir.raw_handle(),
             new_dir: new_dir.raw_handle(),
@@ -704,10 +736,12 @@ fn stage_c_path_into(buf: &mut IoBuf<'_>, path: PathSlice<'_>) -> Result<u16, Er
     if bytes.is_empty() {
         return Err(Errno::EINVAL);
     }
+
     let total = bytes.len().checked_add(1).ok_or(Errno::EINVAL)?;
     if total > u16::MAX as usize || total > buf.capacity() {
         return Err(Errno::ENAMETOOLONG);
     }
+
     buf.clear();
     buf.put_slice(bytes).map_err(|_| Errno::ENOMEM)?;
     buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
@@ -721,14 +755,19 @@ pub struct CompletionFlags(u32);
 
 impl CompletionFlags {
     pub const NONE: Self = Self(0);
+
     /// Provided buffer ID is encoded in the upper 16 bits (`IORING_CQE_F_BUFFER` = `1 << 0`).
     pub const BUFFER: Self = Self(1 << 0);
+
     /// Operation remains active and will produce additional CQEs (`IORING_CQE_F_MORE` = `1 << 1`).
     pub const MORE: Self = Self(1 << 1);
+
     /// Socket still had readable bytes at completion time (`IORING_CQE_F_SOCK_NONEMPTY` = `1 << 2`).
     pub const SOCK_NONEMPTY: Self = Self(1 << 2);
+
     /// Secondary notification CQE releasing zero-copy TX DMA (`IORING_CQE_F_NOTIF` = `1 << 3`).
     pub const NOTIF: Self = Self(1 << 3);
+
     /// Provided buffer still has remaining unconsumed bytes in incremental mode (`IORING_CQE_F_BUF_MORE` = `1 << 4`).
     pub const BUF_MORE: Self = Self(1 << 4);
 
@@ -808,6 +847,7 @@ impl Completion {
     /// even high-word tag! Specifically, `0x0000_0000_FFFF_FFFE` has `gen == 0` which `SlotKey::from_u64`
     /// unconditionally rejects!).
     pub const INTERNAL_CANCEL_USER_DATA: u64 = 0x0000_0000_FFFF_FFFE;
+
     pub const INTERNAL_WAKEUP_USER_DATA: u64 = 0x0000_0000_FFFF_FFFD;
     pub const INTERNAL_ORPHAN_CLOSE_USER_DATA: u64 = 0x0000_0000_FFFF_FFFC;
     pub const INTERNAL_EVENTFD_USER_DATA: u64 = 0x0000_0000_FFFF_FFFB;
@@ -835,10 +875,12 @@ impl Completion {
             } else {
                 neg as u16
             };
+
             Err(Errno::from_raw(code))
         } else {
             Ok(res.cast_unsigned())
         };
+
         Self {
             user_data,
             result,

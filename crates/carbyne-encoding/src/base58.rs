@@ -19,6 +19,7 @@ const fn build_decode_table(alphabet: &[u8; 58]) -> [u8; 256] {
         t[alphabet[i] as usize] = i as u8;
         i += 1;
     }
+
     t
 }
 
@@ -70,6 +71,7 @@ impl Base58Config {
         let Some(scaled) = input_len.checked_mul(138) else {
             return None;
         };
+
         (scaled / 100).checked_add(1)
     }
 
@@ -79,6 +81,7 @@ impl Base58Config {
         if src.is_empty() {
             return Ok(0);
         }
+
         let saved = out.len();
         let leading_zeros = src.iter().take_while(|&&b| b == 0).count();
         let rem = src.get(leading_zeros..).unwrap_or(&[]);
@@ -102,8 +105,10 @@ impl Base58Config {
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             left -= 64;
         }
+
         if left > 0
             && let Some(tail) = zeros.get(..left)
             && out.put_slice(tail).is_err()
@@ -119,6 +124,7 @@ impl Base58Config {
         let mut high = work_len;
         // Process 4 input bytes at a time in `u64` (4x fewer inner passes over `work`).
         let (quads, tail) = rem.as_chunks::<4>();
+
         for &chunk in quads {
             let mut carry = u64::from(u32::from_be_bytes(chunk));
             let mut j = work_len;
@@ -127,6 +133,7 @@ impl Base58Config {
                     out.truncate(saved);
                     return Err(CapError);
                 }
+
                 j -= 1;
                 if let Some(slot) = work.get_mut(j) {
                     carry += u64::from(*slot) << 32;
@@ -134,8 +141,10 @@ impl Base58Config {
                     carry /= 58;
                 }
             }
+
             high = j;
         }
+
         for &byte in tail {
             let mut carry = u32::from(byte);
             let mut j = work_len;
@@ -144,6 +153,7 @@ impl Base58Config {
                     out.truncate(saved);
                     return Err(CapError);
                 }
+
                 j -= 1;
                 if let Some(slot) = work.get_mut(j) {
                     carry += 256 * u32::from(*slot);
@@ -151,8 +161,10 @@ impl Base58Config {
                     carry /= 58;
                 }
             }
+
             high = j;
         }
+
         while high < work_len && work.get(high) == Some(&0) {
             high += 1;
         }
@@ -169,6 +181,7 @@ impl Base58Config {
                 *dst = ch;
             }
         }
+
         if let Some(prefix) = work.get_mut(..leading_zeros) {
             prefix.fill(zero_ch);
         }
@@ -184,6 +197,7 @@ impl Base58Config {
         if src.is_empty() {
             return Ok(0);
         }
+
         let saved = out.len();
         let zero_ch = self.alphabet.first().copied().unwrap_or(b'1');
         let leading_ones = src.iter().take_while(|&&b| b == zero_ch).count();
@@ -223,8 +237,10 @@ impl Base58Config {
                 out.truncate(saved);
                 return Err(Base58Error::Capacity);
             }
+
             left -= 64;
         }
+
         if left > 0
             && let Some(tail) = zeros.get(..left)
             && out.put_slice(tail).is_err()
@@ -240,6 +256,7 @@ impl Base58Config {
         let mut high = work_len;
         // Process 4 Base58 chars at a time (`58^4 = 11_316_496`, 4x fewer inner passes).
         let (quads, tail) = rem.as_chunks::<4>();
+
         for &[b0, b1, b2, b3] in quads {
             let d0 = u64::from(self.decode_table.get(usize::from(b0)).copied().unwrap_or(0));
             let d1 = u64::from(self.decode_table.get(usize::from(b1)).copied().unwrap_or(0));
@@ -247,11 +264,13 @@ impl Base58Config {
             let d3 = u64::from(self.decode_table.get(usize::from(b3)).copied().unwrap_or(0));
             let mut carry = ((d0 * 58 + d1) * 58 + d2) * 58 + d3;
             let mut j = work_len;
+
             while j > high || carry != 0 {
                 if j == 0 {
                     out.truncate(saved);
                     return Err(Base58Error::Capacity);
                 }
+
                 j -= 1;
                 if let Some(slot) = work.get_mut(j) {
                     carry += 11_316_496u64 * u64::from(*slot);
@@ -259,8 +278,10 @@ impl Base58Config {
                     carry >>= 8;
                 }
             }
+
             high = j;
         }
+
         for &b in tail {
             let mut carry = u32::from(self.decode_table.get(usize::from(b)).copied().unwrap_or(0));
             let mut j = work_len;
@@ -269,6 +290,7 @@ impl Base58Config {
                     out.truncate(saved);
                     return Err(Base58Error::Capacity);
                 }
+
                 j -= 1;
                 if let Some(slot) = work.get_mut(j) {
                     carry += 58 * u32::from(*slot);
@@ -276,8 +298,10 @@ impl Base58Config {
                     carry >>= 8;
                 }
             }
+
             high = j;
         }
+
         while high < work_len && work.get(high) == Some(&0) {
             high += 1;
         }
@@ -290,6 +314,7 @@ impl Base58Config {
                 *dst = b;
             }
         }
+
         if let Some(prefix) = work.get_mut(..leading_ones) {
             prefix.fill(0);
         }

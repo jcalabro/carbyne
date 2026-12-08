@@ -7,16 +7,22 @@ use carbyne_sys::Errno;
 pub enum SectorVerifyError {
     /// All 512 bytes are `0x00` (unwritten pre-allocated tail).
     ZeroTail,
+
     /// Header magic != `LOG_MAGIC` (e.g. torn initial bytes).
     BadMagic,
+
     /// Hardware CRC32C, end sentinel, or 64-bit hash-chain digest failed (torn write or bitrot).
     ChecksumMismatch,
+
     /// Valid checksum, wrong `(cluster_id, node_id, shard_id, file_tag)` (misdirected write).
     MisdirectedIdentity,
+
     /// Valid checksum, wrong `byte_offset` within file (misdirected LBA).
     MisdirectedOffset,
+
     /// Valid checksum, `prev_hash` or `lsn` broke continuity (phantom/dropped write).
     BrokenHashChain,
+
     /// Out-of-bounds `payload_len` or malformed header fields.
     InvalidFields,
 }
@@ -26,14 +32,19 @@ pub enum SectorVerifyError {
 pub enum CheckpointVerifyError {
     /// File is shorter than a single `512 B` sector or truncated before declared length.
     Truncated,
+
     /// Header magic != `CKPT_MAGIC`.
     BadMagic,
+
     /// Header CRC32C mismatch.
     HeaderChecksumMismatch,
+
     /// Wrong `(cluster_id, node_id, shard_id, file_tag)` identity.
     MisdirectedIdentity,
+
     /// Declared payload length or sector count is out of bounds.
     InvalidLayout,
+
     /// Full-file CRC32C or chained 64-bit digest mismatch.
     BodyChecksumMismatch,
 }
@@ -43,23 +54,31 @@ pub enum CheckpointVerifyError {
 pub enum StorageError {
     /// Underlying OS / `io_uring` / `SimStorage` I/O error.
     Io(Errno),
+
     /// Sector verification failure.
     Sector(SectorVerifyError),
+
     /// Mid-log corruption detected before valid higher-LSN records (must not be silently truncated).
     MidLogCorruption {
         /// Byte offset of the corrupted sector.
         offset: u64,
+
         /// Expected LSN at that offset.
         expected_lsn: u64,
     },
+
     /// Checkpoint verification failure.
     Checkpoint(CheckpointVerifyError),
+
     /// Caller `IoBuf` capacity is smaller than `SECTOR_BYTES` (`512 B`).
     BufferTooSmall,
+
     /// Record payload exceeds `MAX_SECTOR_PAYLOAD` (`428 B`).
     PayloadTooLarge,
+
     /// Invalid argument or unaligned offset.
     InvalidArgument,
+
     /// Application callback rejected a record or checkpoint payload during recovery.
     Callback(Errno),
 }
@@ -95,6 +114,7 @@ impl core::fmt::Display for SectorVerifyError {
             Self::BrokenHashChain => "WAL hash chain continuity broken",
             Self::InvalidFields => "invalid WAL sector header fields",
         };
+
         f.write_str(msg)
     }
 }
@@ -111,6 +131,7 @@ impl core::fmt::Display for CheckpointVerifyError {
             Self::InvalidLayout => "invalid checkpoint layout",
             Self::BodyChecksumMismatch => "checkpoint body checksum mismatch",
         };
+
         f.write_str(msg)
     }
 }

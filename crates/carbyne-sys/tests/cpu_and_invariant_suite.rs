@@ -24,6 +24,7 @@ fn test_cpu_features(args: ProcessArgs) {
         if cached.has_x86_avx2() {
             invariant!(cached.contains(CpuFeatures::X86_AVX));
         }
+
         // If AVX-512VL/BW is advertised, AVX-512F must be present.
         if cached.contains(CpuFeatures::X86_AVX512VL) || cached.contains(CpuFeatures::X86_AVX512BW)
         {
@@ -51,10 +52,12 @@ fn test_cpu_features(args: ProcessArgs) {
         CpuFeatures::ARM_PMULL,
         CpuFeatures::ARM_SHA2,
     ];
+
     for &a in &samples {
         invariant!(a.contains(CpuFeatures::BASELINE));
         invariant_eq!(a.union(a), a);
         invariant_eq!(a.intersection(a), a);
+
         for &b in &samples {
             let u = a.union(b);
             let i = a.intersection(b);
@@ -91,5 +94,6 @@ fn main(args: ProcessArgs) -> i32 {
     if carbyne_sys::write_stdout_all(b"cpu_and_invariant_suite ok\n").is_err() {
         return 1;
     }
+
     0
 }

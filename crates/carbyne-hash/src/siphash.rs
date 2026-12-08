@@ -61,6 +61,7 @@ impl<const C_ROUNDS: usize, const D_ROUNDS: usize> SipCore<C_ROUNDS, D_ROUNDS> {
             sip_round(&mut self.v0, &mut self.v1, &mut self.v2, &mut self.v3);
             i += 1;
         }
+
         self.v0 ^= msg;
     }
 
@@ -76,14 +77,17 @@ impl<const C_ROUNDS: usize, const D_ROUNDS: usize> SipCore<C_ROUNDS, D_ROUNDS> {
                     self.tail |= u64::from(b) << (self.tail_len * 8);
                     self.tail_len += 1;
                 }
+
                 invariant!(self.tail_len < 8);
                 return;
             }
+
             if let Some((head, rest)) = data.split_at_checked(need) {
                 for &b in head {
                     self.tail |= u64::from(b) << (self.tail_len * 8);
                     self.tail_len += 1;
                 }
+
                 let word = self.tail;
                 self.tail = 0;
                 self.tail_len = 0;
@@ -101,6 +105,7 @@ impl<const C_ROUNDS: usize, const D_ROUNDS: usize> SipCore<C_ROUNDS, D_ROUNDS> {
             self.tail |= u64::from(b) << (self.tail_len * 8);
             self.tail_len += 1;
         }
+
         invariant!(self.tail_len < 8);
     }
 
@@ -118,6 +123,7 @@ impl<const C_ROUNDS: usize, const D_ROUNDS: usize> SipCore<C_ROUNDS, D_ROUNDS> {
             sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
             c += 1;
         }
+
         v0 ^= b;
 
         v2 ^= 0xFF;
@@ -126,6 +132,7 @@ impl<const C_ROUNDS: usize, const D_ROUNDS: usize> SipCore<C_ROUNDS, D_ROUNDS> {
             sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
             d += 1;
         }
+
         v0 ^ v1 ^ v2 ^ v3
     }
 }

@@ -117,6 +117,7 @@ where
                 added += 1;
             }
         }
+
         Ok(added)
     }
 
@@ -168,6 +169,7 @@ where
         if self.len() > other.len() {
             return false;
         }
+
         self.iter().all(|v| other.contains(v))
     }
 

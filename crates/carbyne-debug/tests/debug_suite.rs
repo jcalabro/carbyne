@@ -34,6 +34,7 @@ impl Lcg {
         if bound == 0 {
             return 0;
         }
+
         ((self.next_u64() >> 16) as usize) % bound
     }
 }
@@ -53,11 +54,13 @@ fn verify_ops_reconstruct<T: Copy + Eq>(a: &[T], b: &[T], ops: &[DiffOp], scratc
                 invariant!(len > 0, "zero-length Equal op");
                 invariant!(a_start == a_pos, "Equal a_start discontinuity");
                 invariant!(b_start == b_pos, "Equal b_start discontinuity");
+
                 for i in 0..len {
                     invariant!(a[a_start + i] == b[b_start + i], "Equal element mismatch");
                     scratch_out[out_len] = a[a_start + i];
                     out_len += 1;
                 }
+
                 a_pos += len;
                 b_pos += len;
             }
@@ -73,6 +76,7 @@ fn verify_ops_reconstruct<T: Copy + Eq>(a: &[T], b: &[T], ops: &[DiffOp], scratc
                     scratch_out[out_len] = b[b_start + i];
                     out_len += 1;
                 }
+
                 b_pos += len;
             }
         }
@@ -92,9 +96,11 @@ fn exact_edit_distance(a: &[u8], b: &[u8]) -> usize {
     for i in 0..=n {
         dp[i * (m + 1)] = i as u16;
     }
+
     for (j, slot) in dp.iter_mut().enumerate().take(m + 1) {
         *slot = j as u16;
     }
+
     for i in 1..=n {
         for j in 1..=m {
             let cost = if a[i - 1] == b[j - 1] {
@@ -104,9 +110,11 @@ fn exact_edit_distance(a: &[u8], b: &[u8]) -> usize {
                 let ins = dp[i * (m + 1) + (j - 1)] + 1;
                 del.min(ins)
             };
+
             dp[i * (m + 1) + j] = cost;
         }
     }
+
     usize::from(dp[n * (m + 1) + m])
 }
 
@@ -118,6 +126,7 @@ fn ops_edit_distance(ops: &[DiffOp]) -> usize {
             DiffOp::Equal { .. } => {}
         }
     }
+
     d
 }
 
@@ -130,25 +139,30 @@ fn test_hexdump_and_byte_diff() {
     for (i, slot) in data[..16].iter_mut().enumerate() {
         *slot = b'A' + (i as u8);
     }
+
     // Two identical 16-byte lines of 0x00 -> second collapses to `*`.
     for slot in &mut data[48..53] {
         *slot = b'!';
     }
+
     let n = format_hexdump(&data, HexdumpOptions::canonical(), &mut buf).unwrap();
     let out = core::str::from_utf8(buf.as_bytes()).unwrap();
     invariant!(n == out.len() && n > 0, "hexdump wrote bytes");
+
     invariant!(
         out.contains(
             "00000000  41 42 43 44 45 46 47 48  49 4a 4b 4c 4d 4e 4f 50  |ABCDEFGHIJKLMNOP|\n"
         ),
         "first line matches canonical hexdump -C"
     );
+
     invariant!(
         out.contains(
             "00000010  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|\n*\n"
         ),
         "duplicate zero row collapsed to *"
     );
+
     invariant!(
         out.contains("00000030  21 21 21 21 21                                    |!!!!!|\n"),
         "partial final row aligned ASCII gutter"
@@ -161,10 +175,12 @@ fn test_hexdump_and_byte_diff() {
     let dn = format_byte_diff(a, b, HexdumpOptions::canonical(), &mut buf).unwrap();
     let diff_str = core::str::from_utf8(buf.as_bytes()).unwrap();
     invariant!(dn == diff_str.len(), "byte diff length");
+
     invariant!(
         diff_str.starts_with("...\n- 00000010"),
         "equal row collapsed"
     );
+
     invariant!(diff_str.contains("+ 00000010"), "plus row present");
     invariant!(diff_str.contains("^^"), "carets mark differing bytes");
     invariant!(diff_str.contains("--"), "missing bytes past EOF marked --");
@@ -196,14 +212,17 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
             2 => 10,
             _ => 26,
         };
+
         let n = rng.next_usize(max_seq_len);
         let m = rng.next_usize(max_seq_len);
         for slot in &mut a_buf[..n] {
             *slot = rng.next_usize(alphabet) as u8;
         }
+
         for slot in &mut b_buf[..m] {
             *slot = rng.next_usize(alphabet) as u8;
         }
+
         let a = &a_buf[..n];
         let b = &b_buf[..m];
 
@@ -211,6 +230,7 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
         verify_ops_reconstruct(a, b, m_ops, &mut recon);
         let expected_d = exact_edit_distance(a, b);
         let actual_d = ops_edit_distance(m_ops);
+
         invariant!(
             actual_d == expected_d,
             "Myers edit distance must be globally minimal"
@@ -231,6 +251,7 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
         "    let y = 2;",
         "}",
     ];
+
     let new_lines: &[&str] = &[
         "fn alpha() {",
         "    let x = 1;",
@@ -245,6 +266,7 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
         "    let y = 2;",
         "}",
     ];
+
     let p_ops = patience_diff_in(old_lines, new_lines, &mut arena, &mut scratch).unwrap();
     let mut line_recon = [""; 32];
     verify_ops_reconstruct(old_lines, new_lines, p_ops, &mut line_recon);
@@ -270,6 +292,7 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
  line5
 ";
     invariant!(u_len == expected_unified.len(), "unified diff length");
+
     invariant!(
         unified == expected_unified,
         "unified diff matches GNU diff -u byte-for-byte"
@@ -288,14 +311,17 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
     )
     .unwrap();
     let unified_p = core::str::from_utf8(u_buf.as_bytes()).unwrap();
+
     invariant!(
         unified_p.starts_with("--- a/demo.rs\n+++ b/demo.rs\n@@ -1,7 +1,12 @@\n"),
         "patience unified diff header covers full 7->12 file"
     );
+
     invariant!(
         unified_p.contains("+    let z = 3;\n"),
         "added line present"
     );
+
     invariant!(unified_p.contains("+fn gamma() {\n"), "gamma hunk present");
 
     // 4. Identical sequences emit 0 bytes of unified diff.
@@ -550,6 +576,7 @@ fn test_elf64_and_dwarf() {
         view.vaddr_to_offset(0x0040_1020) == Some(0x20),
         "vaddr->offset"
     );
+
     invariant!(
         view.vaddr_to_offset(0x0090_0000).is_none(),
         "unmapped vaddr"
@@ -565,6 +592,7 @@ fn test_elf64_and_dwarf() {
         name_foo == "foo" && sym_foo.st_value == 0x0040_1000,
         "foo resolved"
     );
+
     let (name_bar, _) = view.symbol_for_addr(0x0040_1050).unwrap();
     invariant!(name_bar == "bar", "bar resolved");
     invariant!(view.symbol_for_addr(0x0040_2000).is_none(), "unknown addr");
@@ -582,11 +610,13 @@ fn test_elf64_and_dwarf() {
         r1.dir == "src" && r1.file == "main.rs" && r1.line == 10 && r1.column == 4,
         "DWARF line 10 resolved"
     );
+
     let r2 = view.find_line(0x0040_1028).unwrap().unwrap();
     invariant!(
         r2.dir == "src" && r2.file == "main.rs" && r2.line == 25,
         "DWARF line 25 resolved"
     );
+
     invariant!(
         view.find_line(0x0040_1040).unwrap().is_none(),
         "end_sequence exclusive upper bound"
@@ -597,30 +627,36 @@ fn test_elf64_and_dwarf() {
         Elf64View::parse(&[]).err() == Some(ElfError::Truncated),
         "empty"
     );
+
     invariant!(
         Elf64View::parse(&[0u8; 64]).err() == Some(ElfError::BadMagic),
         "bad magic"
     );
+
     let fuzz_iters = if cfg!(miri) { 8usize } else { 200usize };
     let trunc_step = if cfg!(miri) { 47usize } else { 1usize };
     for trunc in (0..len).step_by(trunc_step) {
         let _ = Elf64View::parse(&img[..trunc]);
     }
+
     let mut rng = Lcg::new(0xE1F6_4F00_0000_0001);
     let mut fuzz = [0u8; 128];
     for _ in 0..fuzz_iters {
         for slot in &mut fuzz {
             *slot = (rng.next_u64() >> 24) as u8;
         }
+
         fuzz[0..4].copy_from_slice(b"\x7fELF");
         fuzz[4] = 2;
         fuzz[5] = 1;
         fuzz[6] = 1;
+
         if let Ok(v) = Elf64View::parse(&fuzz) {
             let _ = v.symbol_for_addr(0x1000);
             let _ = v.gnu_build_id();
             let _ = v.find_line(0x1000);
         }
+
         let _ = find_line_for_addr(&fuzz, ElfEndian::Little, 0x1000);
     }
 }

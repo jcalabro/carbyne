@@ -27,6 +27,7 @@ impl core::error::Error for RateLimitError {}
 pub enum LimitRejection {
     /// Request is temporarily throttled; retry after the given duration.
     RetryAfter(Duration),
+
     /// Request `cost` exceeds the limiter's maximum burst capacity and can never succeed.
     ExceedsBurst,
 }
@@ -62,8 +63,10 @@ impl core::error::Error for LimitRejection {}
 pub struct Gcra {
     emission_interval_ns: u128,
     burst_tolerance_ns: u128,
+
     /// Theoretical Arrival Time (`tat`) in nanoseconds from the [`Instant`] epoch.
     tat_ns: u128,
+
     initialized: bool,
 }
 
@@ -75,6 +78,7 @@ impl Gcra {
         if ei == 0 || burst == 0 {
             return Err(RateLimitError::ZeroRateOrBurst);
         }
+
         let dvt = ei.saturating_mul((burst - 1) as u128);
         Ok(Self {
             emission_interval_ns: ei,
@@ -89,6 +93,7 @@ impl Gcra {
         if rate_per_sec == 0 || burst == 0 {
             return Err(RateLimitError::ZeroRateOrBurst);
         }
+
         let ei_ns = 1_000_000_000u64 / rate_per_sec;
         let clamped = if ei_ns == 0 { 1 } else { ei_ns };
         Self::new(Duration::from_nanos(clamped), burst)
@@ -109,6 +114,7 @@ impl Gcra {
         if cost == 0 {
             return Ok(());
         }
+
         let now_ns = u128::from(now.as_nanos());
         let increment = self.emission_interval_ns.saturating_mul(u128::from(cost));
         // Max allowed burst window is `burst * emission_interval` (i.e. `dvt + emission_interval`).
@@ -118,11 +124,13 @@ impl Gcra {
         if increment > max_budget {
             return Err(LimitRejection::ExceedsBurst);
         }
+
         let tat = if self.initialized {
             self.tat_ns.max(now_ns)
         } else {
             now_ns
         };
+
         let new_tat = tat.saturating_add(increment);
         let allow_at = new_tat.saturating_sub(max_budget);
 
@@ -150,8 +158,10 @@ impl Gcra {
 pub struct TokenBucket {
     rate_per_sec: u64,
     burst: u64,
+
     /// Scaled tokens in `10^-9` fractional units (`tokens * 1_000_000_000`).
     tokens_scaled: u128,
+
     last_refill: Option<Instant>,
 }
 
@@ -163,6 +173,7 @@ impl TokenBucket {
         if rate_per_sec == 0 || burst == 0 {
             return Err(RateLimitError::ZeroRateOrBurst);
         }
+
         Ok(Self {
             rate_per_sec,
             burst,
@@ -180,6 +191,7 @@ impl TokenBucket {
             let added = dt_ns.saturating_mul(u128::from(self.rate_per_sec));
             self.tokens_scaled = self.tokens_scaled.saturating_add(added).min(cap_scaled);
         }
+
         self.last_refill = Some(now);
         invariant!(self.tokens_scaled <= cap_scaled);
     }
@@ -201,15 +213,18 @@ impl TokenBucket {
         if cost == 0 {
             return Ok(());
         }
+
         if cost > self.burst {
             return Err(LimitRejection::ExceedsBurst);
         }
+
         self.refill(now);
         let need = u128::from(cost).saturating_mul(TOKEN_SCALE);
         if self.tokens_scaled >= need {
             self.tokens_scaled -= need;
             return Ok(());
         }
+
         let deficit = need - self.tokens_scaled;
         let wait_ns = deficit
             .div_ceil(u128::from(self.rate_per_sec))

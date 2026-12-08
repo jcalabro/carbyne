@@ -15,10 +15,13 @@ use crate::search::{memchr, memmem};
 
 /// Maximum compiled NFA instructions supported by the stack-resident Thompson/PikeVM workspace.
 pub const MAX_STATES: usize = 512;
+
 /// Maximum number of capturing groups (group 0 = full match + up to 15 parenthesized groups).
 pub const MAX_CAPTURES: usize = 16;
+
 /// Maximum parser nesting depth (parentheses).
 pub const MAX_PARSE_DEPTH: usize = 64;
+
 /// Hard ceiling on bounded `{m,n}` repetition expansion to prevent Arena exhaustion.
 pub const MAX_REPEAT: usize = 256;
 
@@ -29,16 +32,22 @@ const STATE_WORDS: usize = MAX_STATES / 64; // 8 words = 64 bytes on stack
 pub enum RegexError {
     /// Arena lacked space for the compiled NFA bytecode.
     Alloc(AllocError),
+
     /// Compiled pattern exceeded [`MAX_STATES`] instructions.
     TooLarge,
+
     /// Parenthesis nesting exceeded [`MAX_PARSE_DEPTH`].
     MaxDepth,
+
     /// Invalid syntax at byte offset `offset`.
     Syntax { offset: usize },
+
     /// Unclosed group, class, or escape at byte offset `offset`.
     Unclosed { offset: usize },
+
     /// Bounded repetition `{m,n}` exceeded [`MAX_REPEAT`] or had `m > n`.
     InvalidRepeat { offset: usize },
+
     /// Too many capturing groups (`> MAX_CAPTURES - 1`).
     TooManyCaptures,
 }
@@ -139,6 +148,7 @@ impl<'a> Captures<'a> {
         if index >= MAX_CAPTURES || (self.present & (1u16 << index)) == 0 {
             return None;
         }
+
         let &(start, end) = self.slots.get(index)?;
         Some(Match {
             text: self.text,
@@ -191,6 +201,7 @@ impl CharClass {
             let slice = ranges.get(start..end).unwrap_or(&[]);
             slice.iter().any(|&(lo, hi)| c >= lo && c <= hi)
         };
+
         if self.negated { !hit } else { hit }
     }
 }
@@ -198,30 +209,37 @@ impl CharClass {
 #[derive(Debug, Clone, Copy)]
 enum Inst {
     Match,
+
     Char {
         ch: char,
         fold_ascii: bool,
         next: u16,
     },
+
     Any {
         dot_nl: bool,
         next: u16,
     },
+
     Class {
         class_idx: u16,
         next: u16,
     },
+
     Anchor {
         kind: AnchorKind,
         next: u16,
     },
+
     Split {
         a: u16,
         b: u16,
     },
+
     Jump {
         next: u16,
     },
+
     Save {
         slot: u8,
         next: u16,
@@ -321,6 +339,7 @@ impl<'b> Compiler<'_, 'b> {
         if idx >= MAX_STATES {
             return Err(RegexError::TooLarge);
         }
+
         let _ = self
             .insts
             .try_push(inst)
@@ -372,14 +391,17 @@ impl<'b> Compiler<'_, 'b> {
                 a: lhs.start,
                 b: rhs.start,
             })?;
+
             let join = self.emit(Inst::Jump { next: PATCH_NONE })?;
             self.set_next(lhs.end, join);
             self.set_next(rhs.end, join);
+
             lhs = Frag {
                 start: split,
                 end: join,
             };
         }
+
         Ok(lhs)
     }
 
@@ -389,6 +411,7 @@ impl<'b> Compiler<'_, 'b> {
             if c == '|' || c == ')' {
                 break;
             }
+
             let atom_start_pos = self.pos;
             let atom_start_groups = self.group_count;
             let atom = self.parse_atom()?;
@@ -397,6 +420,7 @@ impl<'b> Compiler<'_, 'b> {
                 self.parse_quantifier(atom, atom_start_pos, atom_end_pos, atom_start_groups)?;
             acc = Some(acc.map_or(piece, |prev| self.concat(prev, piece)));
         }
+
         acc.map_or_else(|| self.emit_empty(), Ok)
     }
 
@@ -411,6 +435,7 @@ impl<'b> Compiler<'_, 'b> {
         let Some(q) = self.peek_char() else {
             return Ok(frag);
         };
+
         match q {
             '*' | '+' | '?' => {
                 let _ = self.bump_char();
@@ -420,6 +445,7 @@ impl<'b> Compiler<'_, 'b> {
                 } else {
                     false
                 };
+
                 match q {
                     '*' => {
                         let join = self.emit(Inst::Jump { next: PATCH_NONE })?;
@@ -434,6 +460,7 @@ impl<'b> Compiler<'_, 'b> {
                                 b: join,
                             })?
                         };
+
                         self.set_next(frag.end, split);
                         Ok(Frag {
                             start: split,
@@ -453,6 +480,7 @@ impl<'b> Compiler<'_, 'b> {
                                 b: join,
                             })?
                         };
+
                         self.set_next(frag.end, split);
                         Ok(Frag {
                             start: frag.start,
@@ -472,6 +500,7 @@ impl<'b> Compiler<'_, 'b> {
                                 b: join,
                             })?
                         };
+
                         self.set_next(frag.end, join);
                         Ok(Frag {
                             start: split,
@@ -486,10 +515,12 @@ impl<'b> Compiler<'_, 'b> {
                 let Some((min_rep, max_rep, after_brace)) = self.try_parse_braced_repeat() else {
                     return Ok(frag);
                 };
+
                 if min_rep > MAX_REPEAT || max_rep.is_some_and(|mx| mx > MAX_REPEAT || mx < min_rep)
                 {
                     return Err(RegexError::InvalidRepeat { offset: brace_pos });
                 }
+
                 self.pos = after_brace;
                 let non_greedy = if self.peek_char() == Some('?') {
                     let _ = self.bump_char();
@@ -497,6 +528,7 @@ impl<'b> Compiler<'_, 'b> {
                 } else {
                     false
                 };
+
                 self.expand_repeat(
                     frag,
                     atom_start_pos,
@@ -516,19 +548,23 @@ impl<'b> Compiler<'_, 'b> {
         let mut i = self.pos + 1;
         let mut min_val = 0usize;
         let mut has_min = false;
+
         while let Some(&b) = bytes.get(i) {
             if !b.is_ascii_digit() {
                 break;
             }
+
             has_min = true;
             min_val = min_val
                 .saturating_mul(10)
                 .saturating_add(usize::from(b - b'0'));
             i += 1;
         }
+
         if !has_min {
             return None;
         }
+
         match bytes.get(i) {
             Some(b'}') => Some((min_val, Some(min_val), i + 1)),
             Some(b',') => {
@@ -536,18 +572,21 @@ impl<'b> Compiler<'_, 'b> {
                 if bytes.get(i) == Some(&b'}') {
                     return Some((min_val, None, i + 1));
                 }
+
                 let mut max_val = 0usize;
                 let mut has_max = false;
                 while let Some(&b) = bytes.get(i) {
                     if !b.is_ascii_digit() {
                         break;
                     }
+
                     has_max = true;
                     max_val = max_val
                         .saturating_mul(10)
                         .saturating_add(usize::from(b - b'0'));
                     i += 1;
                 }
+
                 if has_max && bytes.get(i) == Some(&b'}') {
                     Some((min_val, Some(max_val), i + 1))
                 } else {
@@ -591,6 +630,7 @@ impl<'b> Compiler<'_, 'b> {
             // `{0}` matches empty string (first_frag becomes dead bytecode).
             return self.emit_empty();
         }
+
         let mut acc: Option<Frag> = None;
         let mut used_first = false;
 
@@ -601,6 +641,7 @@ impl<'b> Compiler<'_, 'b> {
                 used_first = true;
                 first_frag
             };
+
             acc = Some(acc.map_or(piece, |prev| self.concat(prev, piece)));
         }
 
@@ -612,6 +653,7 @@ impl<'b> Compiler<'_, 'b> {
                     used_first = true;
                     first_frag
                 };
+
                 let join = self.emit(Inst::Jump { next: PATCH_NONE })?;
                 let split = if non_greedy {
                     self.emit(Inst::Split {
@@ -624,11 +666,13 @@ impl<'b> Compiler<'_, 'b> {
                         b: join,
                     })?
                 };
+
                 self.set_next(piece.end, join);
                 let opt = Frag {
                     start: split,
                     end: join,
                 };
+
                 acc = Some(acc.map_or(opt, |prev| self.concat(prev, opt)));
             }
         } else {
@@ -638,6 +682,7 @@ impl<'b> Compiler<'_, 'b> {
             } else {
                 first_frag
             };
+
             let join = self.emit(Inst::Jump { next: PATCH_NONE })?;
             let split = if non_greedy {
                 self.emit(Inst::Split {
@@ -650,11 +695,13 @@ impl<'b> Compiler<'_, 'b> {
                     b: join,
                 })?
             };
+
             self.set_next(piece.end, split);
             let star = Frag {
                 start: split,
                 end: join,
             };
+
             acc = Some(acc.map_or(star, |prev| self.concat(prev, star)));
         }
 
@@ -666,6 +713,7 @@ impl<'b> Compiler<'_, 'b> {
         let Some(c) = self.bump_char() else {
             return Err(RegexError::Syntax { offset: start_pos });
         };
+
         match c {
             '.' => self.emit_single(Inst::Any {
                 dot_nl: self.flags.dot_all,
@@ -703,6 +751,7 @@ impl<'b> Compiler<'_, 'b> {
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(RegexError::MaxDepth);
         }
+
         self.depth += 1;
         let saved_flags = self.flags;
 
@@ -714,6 +763,7 @@ impl<'b> Compiler<'_, 'b> {
                 if self.bump_char() != Some(')') {
                     return Err(RegexError::Unclosed { offset: open_pos });
                 }
+
                 Ok(inner)
             } else {
                 // Inline flags `(?ims)` or scoped `(?ims:...)`
@@ -734,12 +784,14 @@ impl<'b> Compiler<'_, 'b> {
                         _ => return Err(RegexError::Syntax { offset: self.pos }),
                     }
                 }
+
                 self.flags = new_flags;
                 let inner = self.parse_alternation()?;
                 self.flags = saved_flags;
                 if self.bump_char() != Some(')') {
                     return Err(RegexError::Unclosed { offset: open_pos });
                 }
+
                 Ok(inner)
             }
         } else {
@@ -747,11 +799,13 @@ impl<'b> Compiler<'_, 'b> {
             if group_id >= MAX_CAPTURES {
                 return Err(RegexError::TooManyCaptures);
             }
+
             self.group_count += 1;
             let inner = self.parse_alternation()?;
             if self.bump_char() != Some(')') {
                 return Err(RegexError::Unclosed { offset: open_pos });
             }
+
             #[allow(clippy::cast_possible_truncation)]
             let open_slot = (group_id * 2) as u8;
             let close_slot = open_slot + 1;
@@ -759,10 +813,12 @@ impl<'b> Compiler<'_, 'b> {
                 slot: open_slot,
                 next: PATCH_NONE,
             })?;
+
             let s_close = self.emit_single(Inst::Save {
                 slot: close_slot,
                 next: PATCH_NONE,
             })?;
+
             let a = self.concat(s_open, inner);
             Ok(self.concat(a, s_close))
         };
@@ -775,6 +831,7 @@ impl<'b> Compiler<'_, 'b> {
         let Some(c) = self.bump_char() else {
             return Err(RegexError::Unclosed { offset: esc_pos });
         };
+
         match c {
             'A' => self.emit_single(Inst::Anchor {
                 kind: AnchorKind::StartText,
@@ -796,6 +853,7 @@ impl<'b> Compiler<'_, 'b> {
                 let mut cls = CharClass::empty(matches!(c, 'D' | 'W' | 'S'));
                 add_shorthand_ascii(&mut cls.ascii, c.to_ascii_lowercase());
                 let idx = self.push_class(cls)?;
+
                 self.emit_single(Inst::Class {
                     class_idx: idx,
                     next: PATCH_NONE,
@@ -831,11 +889,13 @@ impl<'b> Compiler<'_, 'b> {
                     let _ = self.bump_char();
                     let mut val = 0u32;
                     let mut digits = 0usize;
+
                     while let Some(ch) = self.peek_char() {
                         if ch == '}' {
                             let _ = self.bump_char();
                             break;
                         }
+
                         let d = hex_val(ch).ok_or(RegexError::Syntax { offset: self.pos })?;
                         let _ = self.bump_char();
                         val = val
@@ -847,15 +907,18 @@ impl<'b> Compiler<'_, 'b> {
                             return Err(RegexError::Syntax { offset: esc_pos });
                         }
                     }
+
                     if digits == 0 {
                         return Err(RegexError::Syntax { offset: esc_pos });
                     }
+
                     char::from_u32(val).ok_or(RegexError::Syntax { offset: esc_pos })
                 } else {
                     let mut val = 0u32;
                     for _ in 0..4 {
                         val = (val << 4) | self.bump_hex(esc_pos)?;
                     }
+
                     char::from_u32(val).ok_or(RegexError::Syntax { offset: esc_pos })
                 }
             }
@@ -888,6 +951,7 @@ impl<'b> Compiler<'_, 'b> {
         } else {
             false
         };
+
         let mut cls = CharClass::empty(negated);
         let range_start = self.ranges.len() as u16;
         let mut first = true;
@@ -897,29 +961,35 @@ impl<'b> Compiler<'_, 'b> {
             let Some(c) = self.bump_char() else {
                 return Err(RegexError::Unclosed { offset: open_pos });
             };
+
             if c == ']' && !first {
                 break;
             }
+
             first = false;
 
             if c == '\\' {
                 let Some(ec) = self.bump_char() else {
                     return Err(RegexError::Unclosed { offset: open_pos });
                 };
+
                 if matches!(ec, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
                     add_shorthand_in_class(&mut cls.ascii, ec);
                     continue;
                 }
+
                 let start_ch = self.parse_escaped_char(ec, item_pos)?;
                 self.parse_class_item_or_range(start_ch, &mut cls, open_pos)?;
                 continue;
             }
+
             self.parse_class_item_or_range(c, &mut cls, open_pos)?;
         }
 
         cls.non_ascii_start = range_start;
         cls.non_ascii_len = (self.ranges.len() as u16) - range_start;
         let idx = self.push_class(cls)?;
+
         self.emit_single(Inst::Class {
             class_idx: idx,
             next: PATCH_NONE,
@@ -941,9 +1011,11 @@ impl<'b> Compiler<'_, 'b> {
                 self.add_class_char(cls, '-')?;
                 return Ok(());
             }
+
             let Some(end_raw) = self.bump_char() else {
                 return Err(RegexError::Unclosed { offset: open_pos });
             };
+
             let end_ch = if end_raw == '\\' {
                 let ec = self
                     .bump_char()
@@ -952,13 +1024,16 @@ impl<'b> Compiler<'_, 'b> {
             } else {
                 end_raw
             };
+
             if start_ch > end_ch {
                 return Err(RegexError::Syntax { offset: dash_pos });
             }
+
             self.add_class_range(cls, start_ch, end_ch)?;
         } else {
             self.add_class_char(cls, start_ch)?;
         }
+
         Ok(())
     }
 
@@ -974,6 +1049,7 @@ impl<'b> Compiler<'_, 'b> {
                 .try_push((ch, ch))
                 .map_err(|_| RegexError::TooLarge)?;
         }
+
         Ok(())
     }
 
@@ -997,6 +1073,7 @@ impl<'b> Compiler<'_, 'b> {
                     let _ = cls.ascii.try_set(usize::from(b ^ 0x20));
                 }
             }
+
             let _ = self
                 .ranges
                 .try_push(('\u{80}', hi))
@@ -1007,6 +1084,7 @@ impl<'b> Compiler<'_, 'b> {
                 .try_push((lo, hi))
                 .map_err(|_| RegexError::TooLarge)?;
         }
+
         Ok(())
     }
 }
@@ -1032,12 +1110,15 @@ fn add_shorthand_ascii(bits: &mut SmallBitSet<2>, kind: char) {
             for b in b'0'..=b'9' {
                 let _ = bits.try_set(usize::from(b));
             }
+
             for b in b'A'..=b'Z' {
                 let _ = bits.try_set(usize::from(b));
             }
+
             for b in b'a'..=b'z' {
                 let _ = bits.try_set(usize::from(b));
             }
+
             let _ = bits.try_set(usize::from(b'_'));
         }
         's' => {
@@ -1093,11 +1174,13 @@ fn extract_literal_prefix(insts: &[Inst], start: u16, out: &mut InlineVec<u8, 64
     let mut cur = start;
     let mut anchored = false;
     let mut steps = 0usize;
+
     while steps < 128 {
         steps += 1;
         let Some(&inst) = insts.get(cur as usize) else {
             break;
         };
+
         match inst {
             Inst::Jump { next } | Inst::Save { next, .. } => {
                 cur = next;
@@ -1109,6 +1192,7 @@ fn extract_literal_prefix(insts: &[Inst], start: u16, out: &mut InlineVec<u8, 64
                 if out.is_empty() {
                     anchored = true;
                 }
+
                 cur = next;
             }
             Inst::Char {
@@ -1121,14 +1205,17 @@ fn extract_literal_prefix(insts: &[Inst], start: u16, out: &mut InlineVec<u8, 64
                 if bytes.len() > out.remaining() {
                     break;
                 }
+
                 for &b in bytes {
                     let _ = out.try_push(b);
                 }
+
                 cur = next;
             }
             _ => break,
         }
     }
+
     anchored
 }
 
@@ -1148,10 +1235,12 @@ impl<'a> Regex<'a> {
             slot: 0,
             next: PATCH_NONE,
         })?;
+
         let s1 = compiler.emit_single(Inst::Save {
             slot: 1,
             next: PATCH_NONE,
         })?;
+
         let m = compiler.emit(Inst::Match)?;
         let f0 = compiler.concat(s0, body);
         let full = compiler.concat(f0, s1);
@@ -1213,9 +1302,11 @@ impl<'a> Regex<'a> {
         if start_pos > text.len() || !text.is_char_boundary(start_pos) {
             return None;
         }
+
         if self.anchored_start && start_pos > 0 {
             return None;
         }
+
         self.run_pikevm_find(text, start_pos)
     }
 
@@ -1231,9 +1322,11 @@ impl<'a> Regex<'a> {
         if start_pos > text.len() || !text.is_char_boundary(start_pos) {
             return None;
         }
+
         if self.anchored_start && start_pos > 0 {
             return None;
         }
+
         self.run_pikevm(text, start_pos)
     }
 
@@ -1265,18 +1358,22 @@ impl<'a> Regex<'a> {
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             if out.put_slice(replacement.as_bytes()).is_err() {
                 out.truncate(saved);
                 return Err(CapError);
             }
+
             last = m.end();
         }
+
         if let Some(tail) = text.as_bytes().get(last..)
             && out.put_slice(tail).is_err()
         {
             out.truncate(saved);
             return Err(CapError);
         }
+
         Ok(out.len() - saved)
     }
 
@@ -1299,10 +1396,12 @@ impl<'a> Regex<'a> {
             if visited.test(cur as usize) {
                 continue;
             }
+
             let _ = visited.try_set(cur as usize);
             let Some(&inst) = self.insts.get(cur as usize) else {
                 continue;
             };
+
             match inst {
                 Inst::Match => return true,
                 Inst::Jump { next } | Inst::Save { next, .. } => {
@@ -1322,6 +1421,7 @@ impl<'a> Regex<'a> {
                 }
             }
         }
+
         false
     }
 
@@ -1357,12 +1457,15 @@ impl<'a> Regex<'a> {
                 } else {
                     memmem(tail, self.prefix)
                 };
+
                 let Some(rel) = found else {
                     return false;
                 };
+
                 if self.anchored_start && pos + rel > 0 {
                     return false;
                 }
+
                 pos += rel;
             }
 
@@ -1382,6 +1485,7 @@ impl<'a> Regex<'a> {
                 let Some(&inst) = self.insts.get(pc as usize) else {
                     continue;
                 };
+
                 let matched_next = match inst {
                     Inst::Char {
                         ch: expected,
@@ -1393,6 +1497,7 @@ impl<'a> Regex<'a> {
                         } else {
                             ch == expected
                         };
+
                         ok.then_some(target)
                     }
                     Inst::Any {
@@ -1409,6 +1514,7 @@ impl<'a> Regex<'a> {
                         .then_some(target),
                     _ => None,
                 };
+
                 if let Some(target) = matched_next
                     && self.add_thompson_state(target, bytes, next_pos, next_list, next_vis)
                 {
@@ -1463,14 +1569,17 @@ impl<'a> Regex<'a> {
                 pc: start_pc,
                 start: match_start,
             });
+
             while let Some(mut th) = stack.pop() {
                 if vis.test(th.pc as usize) {
                     continue;
                 }
+
                 let _ = vis.try_set(th.pc as usize);
                 let Some(&inst) = self.insts.get(th.pc as usize) else {
                     continue;
                 };
+
                 match inst {
                     Inst::Match => {
                         *best_match = Some((th.start, pos));
@@ -1485,6 +1594,7 @@ impl<'a> Regex<'a> {
                             pc: b,
                             start: th.start,
                         });
+
                         let _ = stack.try_push(FindThread {
                             pc: a,
                             start: th.start,
@@ -1501,6 +1611,7 @@ impl<'a> Regex<'a> {
                     }
                 }
             }
+
             false
         };
 
@@ -1513,12 +1624,15 @@ impl<'a> Regex<'a> {
                 } else {
                     memmem(tail, self.prefix)
                 };
+
                 let Some(rel) = found else {
                     break;
                 };
+
                 if self.anchored_start && pos + rel > 0 {
                     break;
                 }
+
                 pos += rel;
             }
 
@@ -1530,10 +1644,12 @@ impl<'a> Regex<'a> {
                 if best.is_some() || self.anchored_start {
                     break;
                 }
+
                 cur_vis.clear_all();
                 let Some((_, next_pos)) = Self::next_char_fast(text, bytes, pos) else {
                     break;
                 };
+
                 pos = next_pos;
                 continue;
             }
@@ -1548,6 +1664,7 @@ impl<'a> Regex<'a> {
                 let Some(&inst) = self.insts.get(th.pc as usize) else {
                     continue;
                 };
+
                 let matched_next = match inst {
                     Inst::Char {
                         ch: expected,
@@ -1559,6 +1676,7 @@ impl<'a> Regex<'a> {
                         } else {
                             ch == expected
                         };
+
                         ok.then_some(target)
                     }
                     Inst::Any {
@@ -1575,6 +1693,7 @@ impl<'a> Regex<'a> {
                         .then_some(target),
                     _ => None,
                 };
+
                 if let Some(target) = matched_next
                     && add_thread(
                         target, th.start, next_pos, &mut stack, next_list, next_vis, &mut best,
@@ -1612,6 +1731,7 @@ impl<'a> Regex<'a> {
         if text.len() >= u32::MAX as usize {
             return None;
         }
+
         let bytes = text.as_bytes();
         let active_slots = self.group_count * 2;
         let mut buf_a = InlineVec::<Thread, MAX_CAP_THREADS>::new();
@@ -1639,14 +1759,17 @@ impl<'a> Regex<'a> {
                 pc: start_pc,
                 saves: init_saves,
             });
+
             while let Some(mut th) = stack.pop() {
                 if vis.test(th.pc as usize) {
                     continue;
                 }
+
                 let _ = vis.try_set(th.pc as usize);
                 let Some(&inst) = self.insts.get(th.pc as usize) else {
                     continue;
                 };
+
                 match inst {
                     Inst::Match => {
                         *best_match = Some(th.saves);
@@ -1661,6 +1784,7 @@ impl<'a> Regex<'a> {
                         if let Some(s) = th.saves.get_mut(usize::from(slot)) {
                             *s = pos as u32;
                         }
+
                         th.pc = target;
                         let _ = stack.try_push(th);
                     }
@@ -1669,6 +1793,7 @@ impl<'a> Regex<'a> {
                             pc: b,
                             saves: th.saves,
                         });
+
                         let _ = stack.try_push(Thread {
                             pc: a,
                             saves: th.saves,
@@ -1685,6 +1810,7 @@ impl<'a> Regex<'a> {
                     }
                 }
             }
+
             false
         };
 
@@ -1698,12 +1824,15 @@ impl<'a> Regex<'a> {
                 } else {
                     memmem(tail, self.prefix)
                 };
+
                 let Some(rel) = found else {
                     break;
                 };
+
                 if self.anchored_start && pos + rel > 0 {
                     break;
                 }
+
                 pos += rel;
             }
 
@@ -1725,10 +1854,12 @@ impl<'a> Regex<'a> {
                 if best.is_some() || self.anchored_start {
                     break;
                 }
+
                 cur_vis.clear_all();
                 let Some((_, next_pos)) = Self::next_char_fast(text, bytes, pos) else {
                     break;
                 };
+
                 pos = next_pos;
                 continue;
             }
@@ -1743,6 +1874,7 @@ impl<'a> Regex<'a> {
                 let Some(&inst) = self.insts.get(th.pc as usize) else {
                     continue;
                 };
+
                 let matched_next = match inst {
                     Inst::Char {
                         ch: expected,
@@ -1754,6 +1886,7 @@ impl<'a> Regex<'a> {
                         } else {
                             ch == expected
                         };
+
                         ok.then_some(target)
                     }
                     Inst::Any {
@@ -1770,6 +1903,7 @@ impl<'a> Regex<'a> {
                         .then_some(target),
                     _ => None,
                 };
+
                 if let Some(target) = matched_next
                     && add_thread(
                         target, th.saves, next_pos, &mut stack, next_list, next_vis, &mut best,
@@ -1788,6 +1922,7 @@ impl<'a> Regex<'a> {
         let raw = best?;
         let mut slots = [(0u32, 0u32); MAX_CAPTURES];
         let mut present = 0u16;
+
         for g in 0..(active_slots / 2) {
             let s = raw.get(g * 2).copied().unwrap_or(UNSET);
             let e = raw.get(g * 2 + 1).copied().unwrap_or(UNSET);
@@ -1801,6 +1936,7 @@ impl<'a> Regex<'a> {
                 present |= 1u16 << g;
             }
         }
+
         #[allow(clippy::cast_possible_truncation)]
         Some(Captures {
             text,
@@ -1827,6 +1963,7 @@ impl<'t> Iterator for FindIter<'_, '_, 't> {
         if self.done {
             return None;
         }
+
         let m = self.re.find_at(self.text, self.pos)?;
         if m.end() > m.start() {
             self.pos = m.end();
@@ -1835,6 +1972,7 @@ impl<'t> Iterator for FindIter<'_, '_, 't> {
         } else {
             self.done = true;
         }
+
         Some(m)
     }
 }

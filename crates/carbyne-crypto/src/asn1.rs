@@ -50,51 +50,73 @@ pub mod tag {
 pub mod oid {
     /// `1.2.840.113549.1.1.1` (`rsaEncryption`)
     pub const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+
     /// `1.2.840.113549.1.1.8` (`id-mgf1`)
     pub const MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+
     /// `1.2.840.113549.1.1.10` (`id-RSASSA-PSS`)
     pub const RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+
     /// `1.2.840.113549.1.1.11` (`sha256WithRSAEncryption`)
     pub const SHA256_WITH_RSA_ENCRYPTION: &[u8] =
         &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+
     /// `1.2.840.113549.1.1.12` (`sha384WithRSAEncryption`)
     pub const SHA384_WITH_RSA_ENCRYPTION: &[u8] =
         &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+
     /// `1.2.840.113549.1.1.13` (`sha512WithRSAEncryption`)
     pub const SHA512_WITH_RSA_ENCRYPTION: &[u8] =
         &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+
     /// `1.2.840.10045.2.1` (`id-ecPublicKey`)
     pub const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+
     /// `1.2.840.10045.3.1.7` (`prime256v1` / P-256)
     pub const SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
     /// `1.2.840.10045.4.3.2` (`ecdsa-with-SHA256`)
     pub const ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
     /// `1.2.840.10045.4.3.3` (`ecdsa-with-SHA384`)
     pub const ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+
     /// `1.2.840.10045.4.3.4` (`ecdsa-with-SHA512`)
     pub const ECDSA_WITH_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+
     /// `1.3.132.0.34` (`secp384r1` / P-384)
     pub const SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+
     /// `1.3.101.110` (`id-X25519`)
     pub const X25519: &[u8] = &[0x2b, 0x65, 0x6e];
+
     /// `1.3.101.112` (`id-Ed25519`)
     pub const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+
     /// `2.16.840.1.101.3.4.2.1` (`id-sha256`)
     pub const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+
     /// `2.16.840.1.101.3.4.2.2` (`id-sha384`)
     pub const SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+
     /// `2.16.840.1.101.3.4.2.3` (`id-sha512`)
     pub const SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+
     /// `2.16.840.1.101.3.4.4.1` (`id-alg-ml-kem-512`)
     pub const ML_KEM_512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x01];
+
     /// `2.16.840.1.101.3.4.4.2` (`id-alg-ml-kem-768`)
     pub const ML_KEM_768: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x02];
+
     /// `2.16.840.1.101.3.4.4.3` (`id-alg-ml-kem-1024`)
     pub const ML_KEM_1024: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x03];
+
     /// `2.16.840.1.101.3.4.3.17` (`id-ml-dsa-44`)
     pub const ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
+
     /// `2.16.840.1.101.3.4.3.18` (`id-ml-dsa-65`)
     pub const ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+
     /// `2.16.840.1.101.3.4.3.19` (`id-ml-dsa-87`)
     pub const ML_DSA_87: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
 }
@@ -201,6 +223,7 @@ impl<'a> DerReader<'a> {
         if (tag_byte & 0x1F) == 0x1F {
             return Err(DerError::UnsupportedTag);
         }
+
         let (&first_len, mut rest) = rest.split_first().ok_or(DerError::Truncated)?;
         let len = if (first_len & 0x80) == 0 {
             usize::from(first_len)
@@ -209,22 +232,27 @@ impl<'a> DerReader<'a> {
             if n_octets == 0 {
                 return Err(DerError::IndefiniteLength);
             }
+
             if n_octets > size_of::<usize>() || n_octets > 4 {
                 return Err(DerError::LengthOverflow);
             }
+
             let (len_bytes, after) = rest.split_at_checked(n_octets).ok_or(DerError::Truncated)?;
             // Leading zero byte in long-form length is forbidden in DER.
             if len_bytes.first().copied() == Some(0) {
                 return Err(DerError::NonCanonicalLength);
             }
+
             let mut value = 0usize;
             for &b in len_bytes {
                 value = (value << 8) | usize::from(b);
             }
+
             // Long form must only be used for lengths >= 128.
             if value < 128 {
                 return Err(DerError::NonCanonicalLength);
             }
+
             rest = after;
             value
         };
@@ -243,6 +271,7 @@ impl<'a> DerReader<'a> {
                 actual,
             });
         }
+
         Ok(val)
     }
 
@@ -303,6 +332,7 @@ impl<'a> DerReader<'a> {
         if (first & 0x80) != 0 {
             return Err(DerError::NegativeInteger);
         }
+
         if first == 0 && v.len() > 1 {
             Ok(v.get(1..).unwrap_or(v))
         } else {
@@ -317,12 +347,15 @@ impl<'a> DerReader<'a> {
         if unused > 7 {
             return Err(DerError::InvalidBitString);
         }
+
         if payload.is_empty() {
             if unused != 0 {
                 return Err(DerError::InvalidBitString);
             }
+
             return Ok((0, payload));
         }
+
         if unused > 0 {
             let last = payload.last().copied().unwrap_or(0);
             let mask = (1u8 << unused) - 1;
@@ -330,6 +363,7 @@ impl<'a> DerReader<'a> {
                 return Err(DerError::InvalidBitString);
             }
         }
+
         Ok((unused, payload))
     }
 
@@ -339,6 +373,7 @@ impl<'a> DerReader<'a> {
         if unused != 0 {
             return Err(DerError::InvalidBitString);
         }
+
         Ok(payload)
     }
 
@@ -359,12 +394,14 @@ fn validate_der_integer(v: &[u8]) -> Result<(), DerError> {
     let Some(&first) = v.first() else {
         return Err(DerError::NonCanonicalInteger);
     };
+
     if let Some(&second) = v.get(1) {
         // Leading 9 bits must not be all-zeros or all-ones (ITU-T X.690 §8.3.2).
         if (first == 0x00 && (second & 0x80) == 0) || (first == 0xFF && (second & 0x80) != 0) {
             return Err(DerError::NonCanonicalInteger);
         }
     }
+
     Ok(())
 }
 
@@ -372,6 +409,7 @@ fn validate_der_oid(v: &[u8]) -> Result<(), DerError> {
     if v.is_empty() {
         return Err(DerError::InvalidOid);
     }
+
     // Each subidentifier uses base-128 VLQ; 0x80 as the leading byte of a subidentifier is
     // non-canonical, and the last byte must have its continuation bit (0x80) clear.
     let mut start_of_subid = true;
@@ -379,11 +417,14 @@ fn validate_der_oid(v: &[u8]) -> Result<(), DerError> {
         if start_of_subid && b == 0x80 {
             return Err(DerError::InvalidOid);
         }
+
         start_of_subid = (b & 0x80) == 0;
     }
+
     if !start_of_subid {
         return Err(DerError::InvalidOid);
     }
+
     Ok(())
 }
 
@@ -410,6 +451,7 @@ pub fn write_der_len(buf: &mut ByteBuf<'_>, len: usize) -> Result<(), DerError> 
         #[allow(clippy::cast_possible_truncation)]
         return buf.put_u8(len as u8).map_err(|_| DerError::BufferTooSmall);
     }
+
     let bytes = len.to_be_bytes();
     let first_nz = bytes
         .iter()
@@ -422,6 +464,7 @@ pub fn write_der_len(buf: &mut ByteBuf<'_>, len: usize) -> Result<(), DerError> 
     if let Some(slice) = bytes.get(first_nz..) {
         let _ = buf.put_slice(slice).map_err(|_| DerError::BufferTooSmall)?;
     }
+
     Ok(())
 }
 
@@ -431,6 +474,7 @@ pub fn write_der_tlv(buf: &mut ByteBuf<'_>, tag_byte: u8, value: &[u8]) -> Resul
         (tag_byte & 0x1F) != 0x1F,
         "write_der_tlv requires single-octet DER tag"
     );
+
     buf.put_u8(tag_byte).map_err(|_| DerError::BufferTooSmall)?;
     write_der_len(buf, value.len())?;
     let _ = buf.put_slice(value).map_err(|_| DerError::BufferTooSmall)?;
@@ -460,12 +504,14 @@ pub fn write_der_bit_string(
     if unused_bits > 7 || (payload.is_empty() && unused_bits != 0) {
         return Err(DerError::InvalidBitString);
     }
+
     if unused_bits > 0 {
         let last = payload.last().copied().unwrap_or(0);
         if (last & ((1u8 << unused_bits) - 1)) != 0 {
             return Err(DerError::InvalidBitString);
         }
     }
+
     let body_len = 1usize
         .checked_add(payload.len())
         .ok_or(DerError::LengthOverflow)?;
@@ -488,6 +534,7 @@ pub fn write_der_positive_integer(buf: &mut ByteBuf<'_>, mag_be: &[u8]) -> Resul
         Some(idx) => mag_be.get(idx..).unwrap_or(&[0]),
         None => &[0u8],
     };
+
     let need_pad = trimmed.first().copied().unwrap_or(0) & 0x80 != 0;
     buf.put_u8(tag::INTEGER)
         .map_err(|_| DerError::BufferTooSmall)?;
@@ -495,6 +542,7 @@ pub fn write_der_positive_integer(buf: &mut ByteBuf<'_>, mag_be: &[u8]) -> Resul
     if need_pad {
         buf.put_u8(0x00).map_err(|_| DerError::BufferTooSmall)?;
     }
+
     let _ = buf
         .put_slice(trimmed)
         .map_err(|_| DerError::BufferTooSmall)?;
@@ -578,10 +626,13 @@ pub(crate) fn parse_spki_no_params<'a>(
             if oid != expected_oid {
                 return Err(DerError::InvalidOid);
             }
+
             Ok(())
         })?;
+
         spki.read_bit_string_bytes()
     })?;
+
     root.finish()?;
     Ok(key_bytes)
 }

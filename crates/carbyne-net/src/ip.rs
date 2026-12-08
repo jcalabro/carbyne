@@ -14,18 +14,25 @@ use carbyne_collections::CapError;
 pub enum AddrParseError {
     /// Input was empty.
     Empty,
+
     /// Syntax or character was invalid for the target address format.
     InvalidSyntax,
+
     /// A numeric component overflowed its valid range (e.g. octet `> 255`, port `> 65535`).
     ValueOverflow,
+
     /// Octet or hextet had a disallowed leading zero (e.g. `01.2.3.4`).
     LeadingZero,
+
     /// IPv6 address contained more than one `::` zero-compression marker.
     MultipleCompressions,
+
     /// Input had unexpected trailing bytes after a valid address.
     TrailingData,
+
     /// Prefix length in a CIDR notation exceeded 32 (IPv4) or 128 (IPv6).
     InvalidPrefixLen,
+
     /// Socket address was missing its required `:port` suffix or closing `]`.
     MissingPort,
 }
@@ -42,6 +49,7 @@ impl fmt::Display for AddrParseError {
             Self::InvalidPrefixLen => "invalid CIDR prefix length",
             Self::MissingPort => "missing port in socket address",
         };
+
         f.pad(msg)
     }
 }
@@ -161,6 +169,7 @@ impl Ipv4Addr {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
+
         match parse_ipv4_prefix(input) {
             Ok((addr, rest)) => {
                 if rest.is_empty() {
@@ -237,9 +246,11 @@ impl Ipv4Addr {
         let Some(slice) = arr.get(..len) else {
             return Err(CapError);
         };
+
         let Ok(s) = core::str::from_utf8(slice) else {
             return Err(CapError);
         };
+
         out.try_push_str(s)?;
         Ok(len)
     }
@@ -265,9 +276,11 @@ impl fmt::Display for Ipv4Addr {
         let Some(slice) = arr.get(..len) else {
             return Err(fmt::Error);
         };
+
         let Ok(s) = core::str::from_utf8(slice) else {
             return Err(fmt::Error);
         };
+
         f.pad(s)
     }
 }
@@ -348,6 +361,7 @@ impl Ipv6Addr {
         let [f0, f1] = s5.to_be_bytes();
         let [g0, g1] = s6.to_be_bytes();
         let [h0, h1] = s7.to_be_bytes();
+
         Self {
             octets: [
                 a0, a1, b0, b1, c0, c1, d0, d1, e0, e1, f0, f1, g0, g1, h0, h1,
@@ -390,6 +404,7 @@ impl Ipv6Addr {
             h0,
             h1,
         ] = self.octets;
+
         [
             u16::from_be_bytes([a0, a1]),
             u16::from_be_bytes([b0, b1]),
@@ -463,6 +478,7 @@ impl Ipv6Addr {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
+
         match parse_ipv6_prefix(input) {
             Ok((addr, rest)) => {
                 if rest.is_empty() {
@@ -496,13 +512,16 @@ impl Ipv6Addr {
                 b':', b':', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ];
+
             return (out, 2);
         }
+
         if bits == 1 {
             out = [
                 b':', b':', b'1', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ];
+
             return (out, 3);
         }
 
@@ -520,6 +539,7 @@ impl Ipv6Addr {
                 *p6 = b':';
                 rem = rest;
             }
+
             rem = write_u8_dec_slice(rem, a);
             rem = push_slice_byte(rem, b'.');
             rem = write_u8_dec_slice(rem, b);
@@ -543,12 +563,15 @@ impl Ipv6Addr {
                     *c1 = b':';
                     rem = rest;
                 }
+
                 idx = best_end;
                 continue;
             }
+
             if idx > 0 && idx != best_end {
                 rem = push_slice_byte(rem, b':');
             }
+
             rem = write_u16_hex_slice(rem, seg_at(segs, idx));
             idx = idx.wrapping_add(1);
         }
@@ -562,9 +585,11 @@ impl Ipv6Addr {
         if bits == 0 {
             return w.put_array(*b"::");
         }
+
         if bits == 1 {
             return w.put_array(*b"::1");
         }
+
         if let Some(v4) = self.to_ipv4_mapped() {
             w.put_array(*b"::ffff:")?;
             return v4.write_uninit(w);
@@ -582,12 +607,15 @@ impl Ipv6Addr {
                 idx = best_end;
                 continue;
             }
+
             if idx > 0 && idx != best_end {
                 rem = push_uninit_byte(rem, b':')?;
             }
+
             rem = write_u16_hex_uninit_slice(rem, seg_at(segs, idx))?;
             idx = idx.wrapping_add(1);
         }
+
         w.restore_rem(rem);
         Ok(())
     }
@@ -605,9 +633,11 @@ impl Ipv6Addr {
         let Some(slice) = arr.get(..len) else {
             return Err(CapError);
         };
+
         let Ok(s) = core::str::from_utf8(slice) else {
             return Err(CapError);
         };
+
         out.try_push_str(s)?;
         Ok(len)
     }
@@ -633,9 +663,11 @@ impl fmt::Display for Ipv6Addr {
         let Some(slice) = arr.get(..len) else {
             return Err(fmt::Error);
         };
+
         let Ok(s) = core::str::from_utf8(slice) else {
             return Err(fmt::Error);
         };
+
         f.pad(s)
     }
 }
@@ -786,6 +818,7 @@ impl IpAddr {
         if input.is_empty() {
             return Err(AddrParseError::Empty);
         }
+
         if slice_has_colon(input) {
             match Ipv6Addr::parse_bytes(input) {
                 Ok(v6) => Ok(Self::V6(v6)),
@@ -870,8 +903,10 @@ pub(super) const fn slice_has_colon(mut s: &[u8]) -> bool {
         if *b == b':' {
             return true;
         }
+
         s = rest;
     }
+
     false
 }
 
@@ -891,6 +926,7 @@ const fn dec_pair(val_lt_100: u8) -> [u8; 2] {
             return pair;
         }
     }
+
     *b"00"
 }
 
@@ -909,10 +945,12 @@ const fn push_slice_byte(rem: &mut [u8], b: u8) -> &mut [u8] {
     if rem.is_empty() {
         return rem;
     }
+
     let (slot, next) = rem.split_at_mut(1);
     if let [dst] = slot {
         *dst = b;
     }
+
     next
 }
 
@@ -922,11 +960,13 @@ const fn write_u8_dec_slice(rem: &mut [u8], v: u8) -> &mut [u8] {
         if rem.len() < 3 {
             return rem;
         }
+
         let (hundreds, tail_val) = if v >= 200 {
             (b'2', v.wrapping_sub(200))
         } else {
             (b'1', v.wrapping_sub(100))
         };
+
         let [d1, d2] = dec_pair(tail_val);
         let (dst, rest) = rem.split_at_mut(3);
         if let [o0, o1, o2] = dst {
@@ -934,17 +974,20 @@ const fn write_u8_dec_slice(rem: &mut [u8], v: u8) -> &mut [u8] {
             *o1 = d1;
             *o2 = d2;
         }
+
         rest
     } else if v >= 10 {
         if rem.len() < 2 {
             return rem;
         }
+
         let [d0, d1] = dec_pair(v);
         let (dst, rest) = rem.split_at_mut(2);
         if let [o0, o1] = dst {
             *o0 = d0;
             *o1 = d1;
         }
+
         rest
     } else {
         push_slice_byte(rem, b'0'.wrapping_add(v))
@@ -960,18 +1003,22 @@ pub(super) const fn write_u16_dec_uninit_slice(
     if v < 10 {
         return push_uninit_byte(rem, b'0'.wrapping_add(v as u8));
     }
+
     if v < 100 {
         return push_uninit_array(rem, dec_pair(v as u8));
     }
+
     if v < 10_000 {
         let hi = (v / 100) as u8;
         let [d2, d3] = dec_pair((v % 100) as u8);
         if hi < 10 {
             return push_uninit_array(rem, [b'0'.wrapping_add(hi), d2, d3]);
         }
+
         let [d0, d1] = dec_pair(hi);
         return push_uninit_array(rem, [d0, d1, d2, d3]);
     }
+
     let top = (v / 10_000) as u8;
     let rem4 = v % 10_000;
     let [d1, d2] = dec_pair((rem4 / 100) as u8);
@@ -987,6 +1034,7 @@ pub(super) fn write_u32_dec_uninit(w: &mut UninitWriter<'_>, mut v: u32) -> Resu
         w.restore_rem(rem);
         return Ok(());
     }
+
     let mut tmp = [0u8; 10];
     let mut pos = 10usize;
     while v > 0 {
@@ -999,6 +1047,7 @@ pub(super) fn write_u32_dec_uninit(w: &mut UninitWriter<'_>, mut v: u32) -> Resu
             *slot = b'0'.wrapping_add(digit);
         }
     }
+
     w.put_slice(tmp.split_at(pos).1)
 }
 
@@ -1013,6 +1062,7 @@ const fn write_u8_dec_uninit_slice(
         } else {
             (b'1', v.wrapping_sub(100))
         };
+
         let [d1, d2] = dec_pair(tail_val);
         push_uninit_array(rem, [hundreds, d1, d2])
     } else if v >= 10 {
@@ -1048,31 +1098,39 @@ const ZERO_RUN_LUT: [u8; 256] = {
         let mut cur_start = 0u8;
         let mut cur_len = 0u8;
         let mut bit = 0u8;
+
         while bit < 8 {
             if ((z >> bit) & 1) != 0 {
                 if cur_len == 0 {
                     cur_start = bit;
                 }
+
                 cur_len = cur_len.wrapping_add(1);
             } else {
                 if cur_len >= 2 && cur_len > best_len {
                     best_start = cur_start;
                     best_len = cur_len;
                 }
+
                 cur_len = 0;
             }
+
             bit = bit.wrapping_add(1);
         }
+
         if cur_len >= 2 && cur_len > best_len {
             best_start = cur_start;
             best_len = cur_len;
         }
+
         let (_, tail) = lut.split_at_mut(z);
         if let [slot, ..] = tail {
             *slot = (best_start << 4) | best_len;
         }
+
         z = z.wrapping_add(1);
     }
+
     lut
 };
 
@@ -1095,6 +1153,7 @@ const fn longest_zero_run(segs: [u16; 8]) -> (usize, usize) {
         Some(&v) => v,
         None => 0x80,
     };
+
     ((packed >> 4) as usize, (packed & 0x0f) as usize)
 }
 
@@ -1106,27 +1165,32 @@ const fn write_u16_hex_slice(rem: &mut [u8], v: u16) -> &mut [u8] {
         if rem.len() < 2 {
             return rem;
         }
+
         let (dst, rest) = rem.split_at_mut(2);
         if let [o0, o1] = dst {
             *o0 = hex_lower(v >> 4);
             *o1 = hex_lower(v);
         }
+
         rest
     } else if v < 0x1000 {
         if rem.len() < 3 {
             return rem;
         }
+
         let (dst, rest) = rem.split_at_mut(3);
         if let [o0, o1, o2] = dst {
             *o0 = hex_lower(v >> 8);
             *o1 = hex_lower(v >> 4);
             *o2 = hex_lower(v);
         }
+
         rest
     } else {
         if rem.len() < 4 {
             return rem;
         }
+
         let (dst, rest) = rem.split_at_mut(4);
         if let [o0, o1, o2, o3] = dst {
             *o0 = hex_lower(v >> 12);
@@ -1134,6 +1198,7 @@ const fn write_u16_hex_slice(rem: &mut [u8], v: u16) -> &mut [u8] {
             *o2 = hex_lower(v >> 4);
             *o3 = hex_lower(v);
         }
+
         rest
     }
 }
@@ -1168,10 +1233,12 @@ const fn hex_val(b: u8) -> Option<u16> {
     if d <= 9 {
         return Some(d as u16);
     }
+
     let h = (b | 0x20).wrapping_sub(b'a');
     if h <= 5 {
         return Some(h.wrapping_add(10) as u16);
     }
+
     None
 }
 
@@ -1183,6 +1250,7 @@ const fn parse_octet(s: &[u8]) -> Result<(u8, &[u8]), AddrParseError> {
     let [b0, rest0 @ ..] = s else {
         return Err(AddrParseError::InvalidSyntax);
     };
+
     let d0 = b0.wrapping_sub(b'0');
     if d0 > 9 {
         return Err(AddrParseError::InvalidSyntax);
@@ -1191,31 +1259,38 @@ const fn parse_octet(s: &[u8]) -> Result<(u8, &[u8]), AddrParseError> {
     let [b1, rest1 @ ..] = rest0 else {
         return Ok((d0, rest0));
     };
+
     let d1 = b1.wrapping_sub(b'0');
     if d1 > 9 {
         return Ok((d0, rest0));
     }
+
     if d0 == 0 {
         return Err(AddrParseError::LeadingZero);
     }
+
     let val2 = (d0 as u16).wrapping_mul(10).wrapping_add(d1 as u16);
 
     let [b2, rest2 @ ..] = rest1 else {
         return Ok((val2 as u8, rest1));
     };
+
     let d2 = b2.wrapping_sub(b'0');
     if d2 > 9 {
         return Ok((val2 as u8, rest1));
     }
+
     let val3 = val2.wrapping_mul(10).wrapping_add(d2 as u16);
     if val3 > 255 {
         return Err(AddrParseError::ValueOverflow);
     }
+
     if let [b3, ..] = rest2
         && b3.wrapping_sub(b'0') <= 9
     {
         return Err(AddrParseError::ValueOverflow);
     }
+
     Ok((val3 as u8, rest2))
 }
 
@@ -1226,27 +1301,34 @@ pub(super) const fn parse_ipv4_prefix(input: &[u8]) -> Result<(Ipv4Addr, &[u8]),
         Ok(parsed) => parsed,
         Err(err) => return Err(err),
     };
+
     let [b'.', rest @ ..] = rest else {
         return Err(AddrParseError::InvalidSyntax);
     };
+
     let (o1, rest) = match parse_octet(rest) {
         Ok(parsed) => parsed,
         Err(err) => return Err(err),
     };
+
     let [b'.', rest @ ..] = rest else {
         return Err(AddrParseError::InvalidSyntax);
     };
+
     let (o2, rest) = match parse_octet(rest) {
         Ok(parsed) => parsed,
         Err(err) => return Err(err),
     };
+
     let [b'.', rest @ ..] = rest else {
         return Err(AddrParseError::InvalidSyntax);
     };
+
     let (o3, rest) = match parse_octet(rest) {
         Ok(parsed) => parsed,
         Err(err) => return Err(err),
     };
+
     Ok((Ipv4Addr::new(o0, o1, o2, o3), rest))
 }
 
@@ -1255,11 +1337,13 @@ pub(super) const fn parse_u16_dec(input: &[u8]) -> Result<u16, AddrParseError> {
     let [first, tail @ ..] = input else {
         return Err(AddrParseError::Empty);
     };
+
     let mut rest = tail;
     let d0 = first.wrapping_sub(b'0');
     if d0 > 9 {
         return Err(AddrParseError::InvalidSyntax);
     }
+
     if d0 == 0 {
         return if rest.is_empty() {
             Ok(0)
@@ -1268,23 +1352,29 @@ pub(super) const fn parse_u16_dec(input: &[u8]) -> Result<u16, AddrParseError> {
                 if byte.wrapping_sub(b'0') > 9 {
                     return Err(AddrParseError::InvalidSyntax);
                 }
+
                 rest = next;
             }
+
             Err(AddrParseError::LeadingZero)
         };
     }
+
     let mut val = d0 as u32;
     while let [byte, next @ ..] = rest {
         let digit = byte.wrapping_sub(b'0');
         if digit > 9 {
             return Err(AddrParseError::InvalidSyntax);
         }
+
         val = val.wrapping_mul(10).wrapping_add(digit as u32);
         if val > u16::MAX as u32 {
             return Err(AddrParseError::ValueOverflow);
         }
+
         rest = next;
     }
+
     #[allow(clippy::cast_possible_truncation)]
     Ok(val as u16)
 }
@@ -1294,11 +1384,13 @@ pub(super) const fn parse_u32_dec(input: &[u8]) -> Result<u32, AddrParseError> {
     let [first, tail @ ..] = input else {
         return Err(AddrParseError::Empty);
     };
+
     let mut rest = tail;
     let d0 = first.wrapping_sub(b'0');
     if d0 > 9 {
         return Err(AddrParseError::InvalidSyntax);
     }
+
     if d0 == 0 {
         return if rest.is_empty() {
             Ok(0)
@@ -1307,23 +1399,29 @@ pub(super) const fn parse_u32_dec(input: &[u8]) -> Result<u32, AddrParseError> {
                 if byte.wrapping_sub(b'0') > 9 {
                     return Err(AddrParseError::InvalidSyntax);
                 }
+
                 rest = next;
             }
+
             Err(AddrParseError::LeadingZero)
         };
     }
+
     let mut val = d0 as u64;
     while let [byte, next @ ..] = rest {
         let digit = byte.wrapping_sub(b'0');
         if digit > 9 {
             return Err(AddrParseError::InvalidSyntax);
         }
+
         val = val.wrapping_mul(10).wrapping_add(digit as u64);
         if val > u32::MAX as u64 {
             return Err(AddrParseError::ValueOverflow);
         }
+
         rest = next;
     }
+
     #[allow(clippy::cast_possible_truncation)]
     Ok(val as u32)
 }
@@ -1333,36 +1431,44 @@ pub(super) const fn parse_prefix_len_dec(input: &[u8], max_len: u8) -> Result<u8
     let [first, tail @ ..] = input else {
         return Err(AddrParseError::InvalidPrefixLen);
     };
+
     let mut rest = tail;
     let d0 = first.wrapping_sub(b'0');
     if d0 > 9 {
         return Err(AddrParseError::InvalidSyntax);
     }
+
     if d0 == 0 {
         while let [byte, next @ ..] = rest {
             if byte.wrapping_sub(b'0') > 9 {
                 return Err(AddrParseError::InvalidSyntax);
             }
+
             rest = next;
         }
+
         return if input.len() == 1 {
             Ok(0)
         } else {
             Err(AddrParseError::LeadingZero)
         };
     }
+
     let mut val = d0 as u16;
     while let [byte, next @ ..] = rest {
         let digit = byte.wrapping_sub(b'0');
         if digit > 9 {
             return Err(AddrParseError::InvalidSyntax);
         }
+
         val = val.saturating_mul(10).saturating_add(digit as u16);
         rest = next;
     }
+
     if val > max_len as u16 {
         return Err(AddrParseError::InvalidPrefixLen);
     }
+
     #[allow(clippy::cast_possible_truncation)]
     Ok(val as u8)
 }
@@ -1394,6 +1500,7 @@ pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]),
         let [next, ..] = cur else {
             break;
         };
+
         if *next == b']' || *next == b'/' || *next == b'%' {
             break;
         }
@@ -1404,10 +1511,12 @@ pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]),
             let [b':', after_colon @ ..] = cur else {
                 return Err(AddrParseError::InvalidSyntax);
             };
+
             if let [b':', after_dbl @ ..] = after_colon {
                 if has_compress {
                     return Err(AddrParseError::MultipleCompressions);
                 }
+
                 has_compress = true;
                 cur = after_dbl;
                 match cur {
@@ -1415,6 +1524,7 @@ pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]),
                     _ => continue,
                 }
             }
+
             cur = after_colon;
             if matches!(cur, [] | [b']' | b'/' | b'%', ..]) {
                 return Err(AddrParseError::InvalidSyntax);
@@ -1425,9 +1535,11 @@ pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]),
         let [b0, r0 @ ..] = cur else {
             return Err(AddrParseError::InvalidSyntax);
         };
+
         let Some(mut val) = hex_val(*b0) else {
             return Err(AddrParseError::InvalidSyntax);
         };
+
         cur = r0;
         if let [b1, r1 @ ..] = cur
             && let Some(d1) = hex_val(*b1)
@@ -1458,10 +1570,12 @@ pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]),
             if total.wrapping_add(2) > 8 {
                 return Err(AddrParseError::InvalidSyntax);
             }
+
             let (v4, after_v4) = match parse_ipv4_prefix(group_slice) {
                 Ok(parsed) => parsed,
                 Err(err) => return Err(err),
             };
+
             let v4_u128 = v4.to_bits() as u128;
             if has_compress {
                 tail_bits = (tail_bits << 32) | v4_u128;
@@ -1470,6 +1584,7 @@ pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]),
                 head_bits = (head_bits << 32) | v4_u128;
                 head_len = head_len.wrapping_add(2);
             }
+
             cur = after_v4;
             break;
         }
@@ -1477,6 +1592,7 @@ pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]),
         if total >= 8 {
             return Err(AddrParseError::InvalidSyntax);
         }
+
         let seg_u128 = val as u128;
         if has_compress {
             tail_bits = (tail_bits << 16) | seg_u128;
@@ -1493,6 +1609,7 @@ pub(super) const fn parse_ipv6_prefix(input: &[u8]) -> Result<(Ipv6Addr, &[u8]),
         if total >= 8 {
             return Err(AddrParseError::InvalidSyntax);
         }
+
         if head_len > 0 {
             head_bits <<= 8u32.wrapping_sub(head_len).wrapping_mul(16);
         }

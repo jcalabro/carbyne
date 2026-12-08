@@ -75,6 +75,7 @@ enum RxBacking<'t> {
         pool: &'t Pool<'t, TlsRxScratch>,
         lease: Option<Lease<'t, TlsRxScratch>>,
     },
+
     Borrowed(&'t mut TlsRxScratch),
 }
 
@@ -122,6 +123,7 @@ impl RxBacking<'_> {
                 if lease.is_none() {
                     *lease = Some(acquire_rx_lease(pool)?);
                 }
+
                 lease.as_deref_mut().ok_or(TlsStreamError::PoolExhausted)
             }
             Self::Borrowed(rx) => Ok(&mut **rx),
@@ -276,17 +278,21 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                                     .unwrap_or(TlsStreamError::Io(send_err.errno));
                             }
                         }
+
                         if let Some(err) = pending_err {
                             break 'hs err;
                         }
+
                         if stream.tls.is_connected() {
                             drop(hs);
                             return Ok(stream);
                         }
+
                         let (buf, max_rx) = match Self::prepare_hs_rx_buf(&hs, io_pool) {
                             Ok(pair) => pair,
                             Err(e) => break 'hs e,
                         };
+
                         let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
                         if let Err(err) =
                             stream.consume_hs_rx_client(&mut hs, res, buf, cfg, now, rng)
@@ -301,6 +307,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 }
             }
         };
+
         let (raw_conn, _) = stream.into_inner();
         let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
         Err(fail_err)
@@ -329,6 +336,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             },
             ticket_sink: None,
         };
+
         let fail_err = match acquire_hs_lease(&pools.handshakes) {
             Err(e) => e,
             Ok(mut hs) => {
@@ -346,17 +354,21 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
                         }
                     }
+
                     if let Some(err) = pending_err {
                         break 'hs err;
                     }
+
                     if stream.tls.is_connected() {
                         drop(hs);
                         return Ok(stream);
                     }
+
                     let (buf, max_rx) = match Self::prepare_hs_rx_buf(&hs, io_pool) {
                         Ok(pair) => pair,
                         Err(e) => break 'hs e,
                     };
+
                     let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
                     if let Err(err) = stream.consume_hs_rx_server(&mut hs, res, buf, cfg, now, rng)
                     {
@@ -369,6 +381,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 }
             }
         };
+
         let (raw_conn, _) = stream.into_inner();
         let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
         Err(fail_err)
@@ -404,17 +417,21 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
                     }
                 }
+
                 if let Some(err) = pending_err {
                     break 'hs err;
                 }
+
                 if stream.tls.is_connected() {
                     carbyne_crypto::secret::Zeroize::zeroize(hs);
                     return Ok(stream);
                 }
+
                 let (buf, max_rx) = match Self::prepare_hs_rx_buf(hs, io_pool) {
                     Ok(pair) => pair,
                     Err(e) => break 'hs e,
                 };
+
                 let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
                 if let Err(err) = stream.consume_hs_rx_client(hs, res, buf, cfg, now, rng) {
                     if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
@@ -425,6 +442,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 }
             }
         };
+
         carbyne_crypto::secret::Zeroize::zeroize(hs);
         let (raw_conn, _) = stream.into_inner();
         let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
@@ -453,6 +471,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             rx: RxBacking::Borrowed(rx),
             ticket_sink: None,
         };
+
         let mut pending_err: Option<TlsStreamError> = None;
 
         let fail_err = 'hs: loop {
@@ -465,17 +484,21 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
                 }
             }
+
             if let Some(err) = pending_err {
                 break 'hs err;
             }
+
             if stream.tls.is_connected() {
                 carbyne_crypto::secret::Zeroize::zeroize(hs);
                 return Ok(stream);
             }
+
             let (buf, max_rx) = match Self::prepare_hs_rx_buf(hs, io_pool) {
                 Ok(pair) => pair,
                 Err(e) => break 'hs e,
             };
+
             let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
             if let Err(err) = stream.consume_hs_rx_server(hs, res, buf, cfg, now, rng) {
                 if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
@@ -485,6 +508,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 }
             }
         };
+
         carbyne_crypto::secret::Zeroize::zeroize(hs);
         let (raw_conn, _) = stream.into_inner();
         let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
@@ -504,12 +528,15 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             let Some(chunk) = pending.get(..take) else {
                 return Ok(None);
             };
+
             if buf.put_slice(chunk).is_err() {
                 return Err(TlsStreamError::BufferFull);
             }
+
             hs.advance_tx(take);
             return Ok(Some(buf));
         }
+
         self.prepare_control_buf(io_pool)
     }
 
@@ -522,6 +549,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         if space == 0 {
             return Err(TlsStreamError::BufferFull);
         }
+
         let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
         let max_rx = space.min(buf.capacity());
         Ok((buf, max_rx))
@@ -543,6 +571,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             Ok(n) => n,
             Err(e) => return Err(TlsStreamError::Io(e)),
         };
+
         let incoming = buf.as_slice().get(..n).unwrap_or(&[]);
         let consumed = self.tls.feed_client(hs, incoming, cfg, now, rng)?;
         if self.tls.is_connected() && consumed < n {
@@ -551,6 +580,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         } else if consumed < n {
             return Err(TlsStreamError::BufferFull);
         }
+
         Ok(())
     }
 
@@ -570,6 +600,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             Ok(n) => n,
             Err(e) => return Err(TlsStreamError::Io(e)),
         };
+
         let incoming = buf.as_slice().get(..n).unwrap_or(&[]);
         let consumed = self.tls.feed_server(hs, incoming, cfg, now, rng)?;
         if self.tls.is_connected() && consumed < n {
@@ -578,6 +609,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         } else if consumed < n {
             return Err(TlsStreamError::BufferFull);
         }
+
         Ok(())
     }
 
@@ -593,6 +625,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         if bytes.is_empty() {
             return Ok(());
         }
+
         let cache_ctx = self.cache_ctx();
         let rx = self.rx.get_or_acquire()?;
         while !bytes.is_empty() {
@@ -600,8 +633,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             if c == 0 {
                 return Err(TlsStreamError::BufferFull);
             }
+
             bytes = bytes.get(c..).unwrap_or(&[]);
         }
+
         self.rx.release_if_empty();
         Ok(())
     }
@@ -638,6 +673,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             rx,
             ticket_sink: _,
         } = self;
+
         drop(rx);
         (conn, tls)
     }
@@ -664,6 +700,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         if !tls.is_connected() {
             return Err(TlsStreamError::Tls(TlsError::HandshakeNotComplete));
         }
+
         Ok(Self {
             conn,
             tls,
@@ -685,6 +722,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         if !tls.is_connected() {
             return Err(TlsStreamError::Tls(TlsError::HandshakeNotComplete));
         }
+
         Ok(Self {
             conn,
             tls,
@@ -701,15 +739,18 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         if !self.tls.has_pending_control_tx() {
             return Ok(None);
         }
+
         let mut buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
         // Max control record is 27 bytes (KeyUpdate: 5 + 5 + 1 + 16).
         if buf.resize_zeroed(32).is_err() {
             return Err(TlsStreamError::BufferFull);
         }
+
         let written = self.tls.seal_pending_control(buf.as_mut_slice())?;
         if written == 0 {
             return Ok(None);
         }
+
         buf.truncate(written);
         Ok(Some(buf))
     }
@@ -727,6 +768,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 return Err(TlsStreamError::Io(err.errno));
             }
         }
+
         Ok(())
     }
 
@@ -739,25 +781,30 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         if let Some(ctrl_buf) = self.prepare_control_buf(io_pool)? {
             return Ok(Some((ctrl_buf, 0)));
         }
+
         if data.is_empty() {
             return Ok(None);
         }
+
         let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
         let mut buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
         if buf.capacity() <= overhead {
             return Err(TlsStreamError::BufferFull);
         }
+
         let max_pt = (buf.capacity() - overhead).min(MAX_PLAINTEXT_LEN);
         let take = data.len().min(max_pt);
         let Some(chunk) = data.get(..take) else {
             return Ok(None);
         };
+
         if buf.put_slice(&[0u8; RECORD_HEADER_LEN]).is_err()
             || buf.put_slice(chunk).is_err()
             || buf.put_slice(&[0u8; 1 + AEAD_TAG_LEN]).is_err()
         {
             return Err(TlsStreamError::BufferFull);
         }
+
         match self.tls.seal_app_data_in_place(buf.as_mut_slice(), take) {
             Ok(wire_len) => {
                 buf.truncate(wire_len);
@@ -786,8 +833,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             if let Err(err) = res {
                 return Err(TlsStreamError::Io(err.errno));
             }
+
             data = data.get(take..).unwrap_or(&[]);
         }
+
         Ok(())
     }
 
@@ -812,9 +861,11 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 }
             }
         }
+
         if self.tls.is_peer_closed() {
             return Ok(Some(0));
         }
+
         Ok(None)
     }
 
@@ -832,9 +883,11 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         } else {
             RX_WIRE_CAP
         };
+
         if space == 0 {
             return Err(TlsStreamError::BufferFull);
         }
+
         let buf = io_pool.acquire_one().ok_or(TlsStreamError::PoolExhausted)?;
         let max_rx = space.min(buf.capacity());
         Ok((buf, max_rx, into_scratch))
@@ -880,6 +933,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     break;
                 }
             };
+
             let Some(rec_total) = next_len else {
                 match self.rx.get_or_acquire() {
                     Ok(rx) => {
@@ -887,6 +941,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     }
                     Err(e) => fatal_err = Some(e),
                 }
+
                 break;
             };
 
@@ -894,6 +949,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 fatal_err = Some(TlsStreamError::Tls(TlsError::Internal));
                 break;
             };
+
             let cache_ctx = self.cache_ctx();
             match self
                 .tls
@@ -910,6 +966,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             fatal_err = Some(TlsStreamError::Tls(e));
                         }
                     }
+
                     break;
                 }
                 Ok(ConnectedRecord::AppData(pt)) => {
@@ -922,6 +979,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         out_dst.copy_from_slice(src);
                         delivered += copy_n;
                     }
+
                     let leftover_pt = pt.len() - copy_n;
                     if leftover_pt > 0 {
                         let leftover_slice = pt.get(copy_n..pt.len()).unwrap_or(&[]);
@@ -937,8 +995,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             }
                             Err(e) => fatal_err = Some(e),
                         }
+
                         break;
                     }
+
                     off += rec_total;
                     if delivered == dst.len() && off < got {
                         let rem_after = buf.as_slice().get(off..got).unwrap_or(&[]);
@@ -948,6 +1008,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             }
                             Err(e) => fatal_err = Some(e),
                         }
+
                         break;
                     }
                 }
@@ -963,9 +1024,11 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             self.rx.release_if_empty();
             return Err(err);
         }
+
         if delivered > 0 {
             return Ok(Some(delivered));
         }
+
         Ok(None)
     }
 
@@ -984,6 +1047,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         if dst.is_empty() {
             return Ok(0);
         }
+
         let mut pending_ret: Option<Result<usize, TlsStreamError>> = None;
         loop {
             while let Some(tx_buf) = self.prepare_control_buf(io_pool)? {
@@ -992,18 +1056,22 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     if let Some(Err(err)) = pending_ret.take() {
                         return Err(err);
                     }
+
                     return Err(TlsStreamError::Io(send_err.errno));
                 }
             }
+
             if let Some(ret) = pending_ret.take() {
                 return ret;
             }
+
             match self.try_drain_buffered_into_slice(dst) {
                 Ok(Some(n)) => {
                     if self.tls.has_pending_control_tx() {
                         pending_ret = Some(Ok(n));
                         continue;
                     }
+
                     return Ok(n);
                 }
                 Ok(None) => {}
@@ -1012,9 +1080,11 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         pending_ret = Some(Err(err));
                         continue;
                     }
+
                     return Err(err);
                 }
             }
+
             let (buf, max_rx, into_scratch) = self.prepare_connected_rx_buf(io_pool)?;
             let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
             match self.consume_connected_rx_into_slice(res, buf, into_scratch, dst) {
@@ -1023,6 +1093,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         pending_ret = Some(Ok(n));
                         continue;
                     }
+
                     return Ok(n);
                 }
                 Ok(None) => {}
@@ -1031,6 +1102,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         pending_ret = Some(Err(err));
                         continue;
                     }
+
                     return Err(err);
                 }
             }
@@ -1048,6 +1120,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 self.rx.release_if_empty();
                 return Err(TlsStreamError::Tls(err));
             }
+
             let avail = rx.pending_plaintext();
             if !avail.is_empty() {
                 out.compact();
@@ -1055,22 +1128,28 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 if s == 0 {
                     return Err(TlsStreamError::BufferFull);
                 }
+
                 let take = avail.len().min(s);
                 let Some(src) = avail.get(..take) else {
                     return Ok(Some(0));
                 };
+
                 if out.push_slice(src).is_err() {
                     return Err(TlsStreamError::BufferFull);
                 }
+
                 rx.consume_plaintext(take);
                 self.rx.release_if_empty();
                 return Ok(Some(take));
             }
+
             self.rx.release_if_empty();
         }
+
         if self.tls.is_peer_closed() {
             return Ok(Some(0));
         }
+
         Ok(None)
     }
 
@@ -1115,6 +1194,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     break;
                 }
             };
+
             let Some(rec_total) = next_len else {
                 match self.rx.get_or_acquire() {
                     Ok(rx) => {
@@ -1122,6 +1202,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     }
                     Err(e) => fatal_err = Some(e),
                 }
+
                 break;
             };
 
@@ -1129,6 +1210,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 fatal_err = Some(TlsStreamError::Tls(TlsError::Internal));
                 break;
             };
+
             let cache_ctx = self.cache_ctx();
             match self
                 .tls
@@ -1145,6 +1227,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             fatal_err = Some(TlsStreamError::Tls(e));
                         }
                     }
+
                     break;
                 }
                 Ok(ConnectedRecord::AppData(pt)) => {
@@ -1157,8 +1240,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             fatal_err = Some(TlsStreamError::BufferFull);
                             break;
                         }
+
                         delivered += copy_n;
                     }
+
                     let leftover_pt = pt.len() - copy_n;
                     if leftover_pt > 0 {
                         let leftover_slice = pt.get(copy_n..pt.len()).unwrap_or(&[]);
@@ -1174,8 +1259,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             }
                             Err(e) => fatal_err = Some(e),
                         }
+
                         break;
                     }
+
                     off += rec_total;
                     if out.spare_tail() == 0 && off < got {
                         let rem_after = buf.as_slice().get(off..got).unwrap_or(&[]);
@@ -1185,6 +1272,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             }
                             Err(e) => fatal_err = Some(e),
                         }
+
                         break;
                     }
                 }
@@ -1200,9 +1288,11 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             self.rx.release_if_empty();
             return Err(err);
         }
+
         if delivered > 0 {
             return Ok(Some(delivered));
         }
+
         Ok(None)
     }
 
@@ -1221,6 +1311,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         if out.spare_tail() == 0 {
             return Err(TlsStreamError::BufferFull);
         }
+
         let mut pending_ret: Option<Result<usize, TlsStreamError>> = None;
         loop {
             while let Some(tx_buf) = self.prepare_control_buf(io_pool)? {
@@ -1229,18 +1320,22 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     if let Some(Err(err)) = pending_ret.take() {
                         return Err(err);
                     }
+
                     return Err(TlsStreamError::Io(send_err.errno));
                 }
             }
+
             if let Some(ret) = pending_ret.take() {
                 return ret;
             }
+
             match self.try_drain_buffered_into_stream(out) {
                 Ok(Some(n)) => {
                     if self.tls.has_pending_control_tx() {
                         pending_ret = Some(Ok(n));
                         continue;
                     }
+
                     return Ok(n);
                 }
                 Ok(None) => {}
@@ -1249,9 +1344,11 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         pending_ret = Some(Err(err));
                         continue;
                     }
+
                     return Err(err);
                 }
             }
+
             let (buf, max_rx, into_scratch) = self.prepare_connected_rx_buf(io_pool)?;
             let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
             match self.consume_connected_rx_into_stream(res, buf, into_scratch, out) {
@@ -1260,6 +1357,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         pending_ret = Some(Ok(n));
                         continue;
                     }
+
                     return Ok(n);
                 }
                 Ok(None) => {}
@@ -1268,6 +1366,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         pending_ret = Some(Err(err));
                         continue;
                     }
+
                     return Err(err);
                 }
             }

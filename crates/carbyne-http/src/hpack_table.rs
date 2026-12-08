@@ -360,6 +360,7 @@ const fn build_huffman_dfa() -> HuffmanDfa {
         let (code, bits) = HUFFMAN_TABLE[sym];
         let mut cur: usize = 0;
         let mut remaining = bits;
+
         while remaining > 0 {
             remaining -= 1;
             let bit = ((code >> remaining) & 1) as usize;
@@ -376,6 +377,7 @@ const fn build_huffman_dfa() -> HuffmanDfa {
                 }
             }
         }
+
         sym += 1;
     }
 
@@ -383,12 +385,14 @@ const fn build_huffman_dfa() -> HuffmanDfa {
     let mut accept = [false; 256];
     let mut pad_state: usize = 0;
     let mut depth: usize = 0;
+
     while depth < 8 {
         accept[pad_state] = true;
         let next = nodes[pad_state][1];
         if next >= 0 {
             pad_state = next as usize;
         }
+
         depth += 1;
     }
 
@@ -401,16 +405,19 @@ const fn build_huffman_dfa() -> HuffmanDfa {
             let mut emitted: u32 = 0;
             let mut flags: u32 = 0;
             let mut shift: u32 = 4;
+
             while shift > 0 {
                 shift -= 1;
                 let bit = (nib >> shift) & 1;
                 let next = nodes[cur][bit];
+
                 if next < 0 {
                     let leaf = (-next - 1) as u32;
                     if leaf == 256 {
                         flags |= HUFFMAN_FLAG_FAIL;
                         break;
                     }
+
                     emitted = leaf;
                     flags |= HUFFMAN_FLAG_EMIT;
                     cur = 0;
@@ -418,9 +425,11 @@ const fn build_huffman_dfa() -> HuffmanDfa {
                     cur = next as usize;
                 }
             }
+
             transitions[state][nib] = (cur as u32) | (emitted << 8) | flags;
             nib += 1;
         }
+
         state += 1;
     }
 

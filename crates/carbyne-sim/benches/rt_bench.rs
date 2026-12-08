@@ -61,6 +61,7 @@ impl BenchOut {
         if n == 0 || ops == 0 {
             return;
         }
+
         let min = (samples_ns[0] * 1000) / ops;
         let p50 = (samples_ns[n / 2] * 1000) / ops;
         let p99 = (samples_ns[(n * 99) / 100] * 1000) / ops;
@@ -97,6 +98,7 @@ fn push_padded(buf: &mut ByteBuf<'_>, val: u64, width: usize) {
     for _ in digits.len()..width {
         let _ = buf.put_u8(b' ');
     }
+
     let _ = buf.put_slice(digits);
 }
 
@@ -108,11 +110,13 @@ fn is_full_mode(args: ProcessArgs) -> bool {
     if args.env(b"CARBYNE_BENCH") == Some(b"full") {
         return true;
     }
+
     for arg in args.args() {
         if arg == b"--full" || arg == b"--bench" {
             return true;
         }
     }
+
     false
 }
 
@@ -128,6 +132,7 @@ fn bench_io_seam(
     let Ok(pool) = arena.carve_io_pool(IoPoolConfig::page_4k(128, 4096)) else {
         return;
     };
+
     let Ok(mut table) = arena.carve_inflight_table(128) else {
         return;
     };
@@ -146,8 +151,10 @@ fn bench_io_seam(
             let r = pool.release_batch(black_box(&mut bufs));
             let _ = black_box(r);
         }
+
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"io::pool_batch64_acq_rel  ",
         &mut samples[..trials],
@@ -172,26 +179,32 @@ fn bench_io_seam(
                     if let Some(c_dst) = cqes.get_mut(i) {
                         *c_dst = Completion::for_key(v.key, Ok(64), CompletionFlags::NONE);
                     }
+
                     checksum = checksum.wrapping_add(u64::from(v.dma_len));
                 },
             ) else {
                 return;
             };
+
             let reaped = table.reap_cqe_buf_batch(&cqes, |i, _, res, buf_opt, _| {
                 if let Some(b_dst) = bufs.get_mut(i) {
                     *b_dst = buf_opt;
                 }
+
                 if let Some(r_dst) = results.get_mut(i) {
                     *r_dst = res;
                 }
             });
+
             let released = pool.release_batch(&mut bufs);
             checksum = checksum.wrapping_add((reaped ^ released) as u64);
         }
+
         let _ = black_box(checksum);
         let _ = black_box(&results);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"io::dma_batch64_lifecycle ",
         &mut samples[..trials],
@@ -210,26 +223,32 @@ fn bench_io_seam(
             else {
                 return;
             };
+
             let flushed = table.flush_staged_batch(64, |v| {
                 checksum = checksum.wrapping_add(u64::from(v.dma_len));
             });
+
             for (c_dst, &k) in cqes.iter_mut().zip(keys.iter()) {
                 *c_dst = Completion::for_key(k, Ok(64), CompletionFlags::NONE);
             }
+
             table.complete_batch(&cqes, |disp| {
                 checksum = checksum.wrapping_add(u64::from(matches!(
                     disp,
                     carbyne_io::CompletionDisposition::CompletedWake { .. }
                 )));
             });
+
             let harvested = table.take_completed_bufs(keys, &mut bufs, &mut results);
             let released = pool.release_batch(&mut bufs);
             checksum = checksum.wrapping_add((flushed ^ harvested ^ released) as u64);
         }
+
         let _ = black_box(checksum);
         let _ = black_box(&results);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"io::dma_batch64_two_stage ",
         &mut samples[..trials],
@@ -253,6 +272,7 @@ fn main(args: ProcessArgs) -> i32 {
         lock_in_ram: false,
         exclude_core_dump: true,
     };
+
     let Ok(mut map) = MemoryMap::with_config(4 * 1024 * 1024, cfg) else {
         return 1;
     };
@@ -267,8 +287,10 @@ fn main(args: ProcessArgs) -> i32 {
                 acc = black_box(acc.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
             }
         }
+
         let _ = black_box(acc);
     }
+
     bench_io_seam(&mut map, clock, trials, batches, &mut out);
     bench_rt_and_sync(&mut map, clock, trials, batches, &mut out);
     bench_sim_wheel(&mut map, clock, trials, batches, &mut out);
@@ -303,6 +325,7 @@ fn bench_rt_and_sync(
     let Ok(mut exec) = arena.carve_shard_executor(cfg) else {
         return;
     };
+
     let ctx = exec.ctx();
 
     let mut probe_pool: Option<TaskPool<'_, _>> = None;
@@ -312,13 +335,16 @@ fn bench_rt_and_sync(
             let _ = ctx.spawn_from_pool(p, f);
         }
     }
+
     let _ = &mut probe_pool;
     let Ok(task_pool) = arena.carve_task_pool(64) else {
         return;
     };
+
     let Ok(sem) = arena.carve_semaphore(64, 64) else {
         return;
     };
+
     let Ok(chan) = arena.carve_local_channel::<u64>(64, 16) else {
         return;
     };
@@ -335,9 +361,11 @@ fn bench_rt_and_sync(
                 carbyne_sys::exit(20);
             }
         }
+
         let _ = black_box(counter.get());
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"rt::inline_spawn_yield_64 ",
         &mut samples[..trials],
@@ -356,9 +384,11 @@ fn bench_rt_and_sync(
                 carbyne_sys::exit(21);
             }
         }
+
         let _ = black_box(counter.get());
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"rt::pool_spawn_yield_64   ",
         &mut samples[..trials],
@@ -375,14 +405,17 @@ fn bench_rt_and_sync(
                     h.detach();
                 }
             }
+
             let (_, done) = exec.poll_ready_tasks(128);
             if done != 64 {
                 carbyne_sys::exit(22);
             }
         }
+
         let _ = black_box(counter.get());
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"rt::single_spawn_yield_64 ",
         &mut samples[..trials],
@@ -400,8 +433,10 @@ fn bench_rt_and_sync(
                 drop(p);
             }
         }
+
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"sync::sem_uncontended_64  ",
         &mut samples[..trials],
@@ -419,13 +454,16 @@ fn bench_rt_and_sync(
             for (i, slot) in tx_src.iter_mut().enumerate() {
                 *slot = Some(black_box(i as u64));
             }
+
             let sent = chan.try_send_batch(&mut tx_src);
             let slice = chan.try_recv_batch(&mut rx_dst);
             sum = sum.wrapping_add((sent ^ slice.len()) as u64);
         }
+
         let _ = black_box(sum);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"sync::channel_batch64     ",
         &mut samples[..trials],
@@ -446,6 +484,7 @@ fn bench_sim_wheel(
     let Ok(mut wheel) = EventWheel::new_in(&mut arena, 8_192, 0, 0u64) else {
         return;
     };
+
     let mut rng = Rng::from_seed(Seed::from_u64(0x51A0_B39C));
     for i in 0..4_096u64 {
         let delta = 1 + (rng.next_u64() & 0x3FFF);
@@ -464,9 +503,11 @@ fn bench_sim_wheel(
                 let _ = wheel.push(at_ns.wrapping_add(delta), i);
             }
         }
+
         let _ = black_box(acc);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"sim::event_wheel_4096     ",
         &mut samples[..trials],
@@ -492,6 +533,7 @@ fn bench_uring_live(
     let Ok(mut map) = MemoryMap::with_config(16 * 1024 * 1024, cfg) else {
         return;
     };
+
     let mut arena = map.arena();
 
     // 1. Live `LinuxUring` batched-64 NOP throughput (`<= 25 ns/op` gate on modern x86_64).
@@ -500,11 +542,13 @@ fn bench_uring_live(
     let Ok(mut ring) = LinuxUring::new_in(&mut arena, ring_cfg) else {
         return;
     };
+
     let mut cqe_buf = [Completion {
         user_data: 0,
         result: Ok(0),
         flags: CompletionFlags::NONE,
     }; 64];
+
     let mut samples = [0u64; 64];
     let ring_batches = if full { 500u64 } else { 32u64 };
 
@@ -516,12 +560,14 @@ fn bench_uring_live(
         run_uring_nop_loop(&mut ring, &mut cqe_buf, ring_batches);
         *s = clock.now().as_nanos().saturating_sub(t0);
     }
+
     out.print_hist_ps(
         b"uring::nop_batch64        ",
         &mut samples[..trials],
         ring_batches * 64,
         b" ps/op",
     );
+
     drop(ring);
 
     // 2. Live `UringReactor` pipelined loopback TCP 64-byte RPC echo + 4 KiB WAL write.
@@ -529,9 +575,11 @@ fn bench_uring_live(
     let Ok(pool_v) = IoPool::new_in(&mut arena2, IoPoolConfig::page_4k(64, 4096)) else {
         return;
     };
+
     let Ok(io_pool) = arena2.alloc_val(pool_v) else {
         return;
     };
+
     let io_pool: &_ = io_pool;
 
     let mut s_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0xB39C_5501));
@@ -542,24 +590,29 @@ fn bench_uring_live(
     let Ok(mut reactor) = UringReactor::new_in(&mut arena2, clock, r_cfg) else {
         return;
     };
+
     let _ = reactor.register_io_pool(io_pool);
 
     let loop_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
     let Ok((listener, bound_addr)) = carbyne_io::bind_tcp_listener(loop_any, 16, false) else {
         return;
     };
+
     let Ok(cli_raw) = carbyne_io::open_tcp_socket(carbyne_net::IpVersion::V4) else {
         return;
     };
+
     let Ok(cli_conn) = arena2.alloc_val(cli_raw) else {
         return;
     };
+
     let cli_conn: &_ = cli_conn;
 
     let rpc_rounds = if full { 256usize } else { 32usize };
     let Ok(rpc_samples) = arena2.alloc_val([const { Cell::new(0u64) }; 256]) else {
         return;
     };
+
     let rpc_samples: &_ = rpc_samples;
 
     let ctx = reactor.ctx();
@@ -569,9 +622,11 @@ fn bench_uring_live(
         let Ok(srv) = ctx.accept_direct(&l, None).await else {
             return;
         };
+
         let Some(mut sbuf) = io_pool.acquire_one() else {
             return;
         };
+
         loop {
             let (rr, b1) = ctx.recv_some(&srv, sbuf, None).await;
             sbuf = b1;
@@ -587,6 +642,7 @@ fn bench_uring_live(
                 }
             }
         }
+
         drop(sbuf);
         let _ = ctx.close_raw(srv.into_raw(), None).await;
     });
@@ -595,12 +651,15 @@ fn bench_uring_live(
         if ctx.connect(cli_conn, bound_addr, None).await.is_err() {
             return;
         }
+
         let Some(mut tx) = io_pool.acquire_one() else {
             return;
         };
+
         let Some(mut rx) = io_pool.acquire_one() else {
             return;
         };
+
         for idx in 0..rpc_rounds {
             let t0 = clock.now().as_nanos();
             tx.clear();
@@ -610,6 +669,7 @@ fn bench_uring_live(
             if sr.is_err() {
                 break;
             }
+
             let mut got = 0usize;
             while got < 64 {
                 let (rr, rx2) = ctx.recv_some(cli_conn, rx, None).await;
@@ -619,10 +679,12 @@ fn bench_uring_live(
                     _ => break,
                 }
             }
+
             if let Some(cell) = rpc_samples.get(idx) {
                 cell.set(clock.now().as_nanos().saturating_sub(t0));
             }
         }
+
         drop(tx);
         drop(rx);
         let _ = ctx
@@ -635,6 +697,7 @@ fn bench_uring_live(
         RawIoHandle::OsFd(fd) => fd,
         _ => carbyne_sys::Fd::from_raw(-1),
     });
+
     let _ = carbyne_sys::sys::close_fd(match listener_raw {
         RawIoHandle::OsFd(fd) => fd,
         _ => carbyne_sys::Fd::from_raw(-1),
@@ -644,6 +707,7 @@ fn bench_uring_live(
     for i in 0..rpc_rounds {
         rpc_ns[i] = rpc_samples[i].get();
     }
+
     out.print_hist_ps(
         b"uring::tcp_rpc_echo_64b   ",
         &mut rpc_ns[..rpc_rounds],
@@ -656,10 +720,12 @@ fn bench_uring_live(
     let mut ent = [0u8; 4];
     let _ = carbyne_sys::sys::getrandom_fill(&mut ent);
     let hex = b"0123456789abcdef";
+
     for (i, &b) in ent.iter().enumerate() {
         wal_path[21 + i * 2] = hex[(b >> 4) as usize];
         wal_path[22 + i * 2] = hex[(b & 0xF) as usize];
     }
+
     let _ = carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, &wal_path, FileMode::PRIVATE_DIR);
     if let Ok(wdir_v) = carbyne_io::open_dir_sync(DirFd::AT_FDCWD, &wal_path, ResolveFlags::NONE)
         && let Ok(wdir) = arena2.alloc_val(wdir_v)
@@ -669,11 +735,13 @@ fn bench_uring_live(
         let Ok(wal_samples) = arena2.alloc_val([const { Cell::new(0u64) }; 256]) else {
             return;
         };
+
         let wal_samples: &_ = wal_samples;
         let _ = reactor.spawn(async move {
             let Some(mut wbuf) = io_pool.acquire_one() else {
                 return;
             };
+
             let (fo, wb) = ctx
                 .open_file_direct_at(
                     wdir,
@@ -689,6 +757,7 @@ fn bench_uring_live(
                 drop(wbuf);
                 return;
             };
+
             let _ = ctx
                 .fallocate(
                     &wf,
@@ -700,6 +769,7 @@ fn bench_uring_live(
                 .await;
             let _ = wbuf.resize_zeroed(4096);
             wbuf.as_mut_slice().fill(0xA7);
+
             for i in 0..wal_rounds {
                 let t0 = clock.now().as_nanos();
                 let (wr, wb2) = ctx.write_at(&wf, (i * 4096) as u64, wbuf, None).await;
@@ -707,10 +777,12 @@ fn bench_uring_live(
                 if wr != Ok(4096) {
                     break;
                 }
+
                 if let Some(c) = wal_samples.get(i) {
                     c.set(clock.now().as_nanos().saturating_sub(t0));
                 }
             }
+
             let _ = ctx.fsync(&wf, true, None).await;
             let _ = ctx.close_raw(wf.into_raw(), None).await;
             let (_, wb3) = ctx
@@ -724,10 +796,12 @@ fn bench_uring_live(
                 .await;
             drop(wb3);
         });
+
         let _ = reactor.run_until_done();
         if let RawIoHandle::OsFd(fd) = wdir.raw_handle() {
             let _ = carbyne_sys::sys::close_fd(fd);
         }
+
         let _ = carbyne_io::unlink_at_sync(
             DirFd::AT_FDCWD,
             &wal_path,
@@ -738,6 +812,7 @@ fn bench_uring_live(
         for i in 0..wal_rounds {
             wal_ns[i] = wal_samples[i].get();
         }
+
         out.print_hist_ps(
             b"uring::wal_write_fixed_4k ",
             &mut wal_ns[..wal_rounds],
@@ -755,8 +830,10 @@ fn run_uring_nop_loop(ring: &mut LinuxUring<'_>, cqe_buf: &mut [Completion; 64],
             let Some(k) = SlotKey::from_u64((1u64 << 32) | u64::from(i)) else {
                 return;
             };
+
             let _ = ring.push_nop(k);
         }
+
         let _ = ring.submit_and_wait(64, None);
         let mut reaped = 0usize;
         while reaped < 64 {
@@ -793,19 +870,23 @@ fn bench_smp_multicore(
     else {
         return;
     };
+
     let mut arena = map.arena();
     let Ok(mesh_val) = SmpMesh::<u64>::new_in(&mut arena, 2, 4096) else {
         return;
     };
+
     let Ok(mesh) = arena.alloc_val(mesh_val) else {
         return;
     };
+
     let (Some(ep0), Some(ep1)) = (
         mesh.claim_endpoint(ShardId::ZERO),
         mesh.claim_endpoint(ShardId::new(1)),
     ) else {
         return;
     };
+
     let Ok(mut st1) = ThreadStack::new(64 * 1024, page_size) else {
         return;
     };
@@ -841,6 +922,7 @@ fn bench_smp_multicore(
                 while pg.load(Ordering::Acquire) < run {
                     core::hint::spin_loop();
                 }
+
                 let mut got = 0usize;
                 while got < msgs_per_run {
                     let n = smp1.drain_slice_copy(ShardId::ZERO, 256, |slice| {
@@ -848,12 +930,14 @@ fn bench_smp_multicore(
                             sum = sum.wrapping_add(v);
                         }
                     });
+
                     if n == 0 {
                         core::hint::spin_loop();
                     } else {
                         got += n;
                     }
                 }
+
                 dg.store(run, Ordering::Release);
             }
 
@@ -863,17 +947,21 @@ fn bench_smp_multicore(
                 while pg.load(Ordering::Acquire) < tag {
                     core::hint::spin_loop();
                 }
+
                 for _ in 0..rtt_rounds {
                     let mut val = 0u64;
                     while smp1.drain_from(ShardId::ZERO, 1, |v| val = v) == 0 {
                         core::hint::spin_loop();
                     }
+
                     while smp1.try_send(ShardId::ZERO, val.wrapping_add(1)).is_err() {
                         core::hint::spin_loop();
                     }
                 }
+
                 dg.store(tag, Ordering::Release);
             }
+
             sum
         }) else {
             return;
@@ -888,29 +976,35 @@ fn bench_smp_multicore(
             phase_gate.store(run, Ordering::Release);
             let t0 = clock.now().as_nanos();
             let mut sent = 0usize;
+
             while sent < msgs_per_run {
                 let mut tick_staged = 0usize;
                 for _ in 0..4 {
                     if sent >= msgs_per_run {
                         break;
                     }
+
                     let chunk = (msgs_per_run - sent).min(64);
                     let n = smp0.stage_batch_copy(ShardId::new(1), &tx_batch[..chunk]);
                     if n == 0 {
                         break;
                     }
+
                     sent += n;
                     tick_staged += n;
                 }
+
                 if tick_staged > 0 {
                     let _ = smp0.flush_staged();
                 } else {
                     core::hint::spin_loop();
                 }
             }
+
             while done_gate.load(Ordering::Acquire) < run {
                 core::hint::spin_loop();
             }
+
             let elapsed = clock.now().as_nanos().saturating_sub(t0);
             if run >= 2
                 && let Some(slot) = stream_samples.get_mut((run - 2) as usize)
@@ -924,18 +1018,22 @@ fn bench_smp_multicore(
             phase_gate.store(tag, Ordering::Release);
             let t0 = clock.now().as_nanos();
             let mut token = 1u64;
+
             for _ in 0..rtt_rounds {
                 while smp0.try_send(ShardId::new(1), token).is_err() {
                     core::hint::spin_loop();
                 }
+
                 while smp0.drain_from(ShardId::new(1), 1, |v| token = v) == 0 {
                     core::hint::spin_loop();
                 }
             }
+
             let _ = black_box(token);
             while done_gate.load(Ordering::Acquire) < tag {
                 core::hint::spin_loop();
             }
+
             let elapsed = clock.now().as_nanos().saturating_sub(t0);
             if run >= 2
                 && let Some(slot) = rtt_samples.get_mut((run - 2) as usize)
@@ -953,6 +1051,7 @@ fn bench_smp_multicore(
         stream_batches * 64,
         b" ps/msg",
     );
+
     out.print_hist_ps(
         b"smp::spsc_pingpong_rtt    ",
         &mut rtt_samples[..trials],
@@ -966,6 +1065,7 @@ fn bench_smp_multicore(
     let Ok(wake_samples) = arena.alloc_val([const { AtomicU64::new(0) }; 256]) else {
         return;
     };
+
     let wake_samples: &_ = wake_samples;
     let scfg = ShardedConfig::with_page_size(page_size, Seed::from_u64(0x6006_BEEF))
         .with_topology(use_topo)
@@ -978,6 +1078,7 @@ fn bench_smp_multicore(
             let sid = rt.shard_id();
             let ctx = rt.ctx();
             let smp = rt.smp();
+
             if sid == ShardId::ZERO {
                 let _ = rt.spawn(async move {
                     // Warm up 4 rounds, then record `wake_rounds` sleeping-shard wakeups.
@@ -985,12 +1086,14 @@ fn bench_smp_multicore(
                         while !smp.mesh().is_shard_sleeping(ShardId::new(1)) {
                             let _ = ctx.sleep(Duration::from_micros_saturating(2)).await;
                         }
+
                         // Settle 5 us so Shard 1 is parked inside `io_uring_enter` (`cqring_wait`)
                         // without entering deep laptop ACPI C2/CC6 voltage power-down.
                         let _ = ctx.sleep(Duration::from_micros_saturating(5)).await;
                         let t0 = clock.now().as_nanos();
                         let _ = smp.send(ctx, ShardId::new(1), t0, None).await;
                         let _ = smp.recv(ctx, ShardId::new(1), None).await;
+
                         if idx >= 4
                             && let Some(slot) = wake_samples.get(idx - 4)
                         {
@@ -998,6 +1101,7 @@ fn bench_smp_multicore(
                             let _ = slot;
                         }
                     }
+
                     smp.mesh().request_shutdown();
                 });
             } else {
@@ -1010,11 +1114,13 @@ fn bench_smp_multicore(
                         {
                             slot.store(t1.saturating_sub(t0), Ordering::Relaxed);
                         }
+
                         idx += 1;
                         let _ = smp.send(ctx, ShardId::ZERO, t1, None).await;
                     }
                 });
             }
+
             let _ = rt.run_until_mesh_shutdown()?;
             Ok(())
         })
@@ -1023,6 +1129,7 @@ fn bench_smp_multicore(
         for i in 0..wake_rounds {
             wake_ns[i] = wake_samples[i].load(Ordering::Relaxed);
         }
+
         out.print_hist_ps(
             b"smp::msg_ring_sleep_wake  ",
             &mut wake_ns[..wake_rounds],
@@ -1041,6 +1148,7 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
         PendingSmpSlot, RpcOp, RpcStatus, StreamAccum, WalOpKind, WalRecord, route_key_hash,
         try_decode_request_stream,
     };
+
     use core::cell::RefCell;
     use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
@@ -1052,11 +1160,13 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
     let page_size = args.page_size();
     let probed = TopologyMap::probe().unwrap_or_else(|_| TopologyMap::uniform(2));
     let n_shards = probed.num_shards().clamp(2, 4);
+
     let use_topo = if probed.num_shards() >= n_shards {
         probed
     } else {
         TopologyMap::uniform(n_shards)
     };
+
     let pin = probed.num_shards() >= n_shards;
 
     let Ok(mut sample_map) =
@@ -1064,14 +1174,17 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
     else {
         return;
     };
+
     let mut s_arena = sample_map.arena();
     let num_samples = if full { 512usize } else { 64usize };
     let Ok(wire_samples) = s_arena.alloc_with(num_samples, |_| AtomicU64::new(0)) else {
         return;
     };
+
     let Ok(http_samples) = s_arena.alloc_with(num_samples, |_| AtomicU64::new(0)) else {
         return;
     };
+
     let wire_samples: &_ = wire_samples;
     let http_samples: &_ = http_samples;
 
@@ -1090,9 +1203,11 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
     let Ok((listener, srv_addr)) = carbyne_io::bind_tcp_listener(loop_any, 32, false) else {
         return;
     };
+
     let RawIoHandle::OsFd(lfd) = listener.into_raw() else {
         return;
     };
+
     let shared_lfd = AtomicI32::new(lfd.as_raw());
 
     let _ =
@@ -1103,6 +1218,7 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
             let Some(pool) = rt.io_pool() else {
                 return Err(carbyne_sys::Errno::ENOMEM);
             };
+
             let mut sm = KvStateMachine::new_in(rt.arena_mut(), 32, 16, 0x9988_7766)
                 .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
             // Pre-populate deterministic keys across all shards:
@@ -1127,6 +1243,7 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                     let _ = sm.apply(&rec);
                 }
             }
+
             let pending =
                 SlotMap::new_in(rt.arena_mut(), 32).map_err(|_| carbyne_sys::Errno::ENOMEM)?;
             let slot: &_ = rt
@@ -1153,6 +1270,7 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                                     lsn
                                 })
                             };
+
                             let (st_code, lsn) =
                                 found.map_or((RpcStatus::NotFound, 0), |l| (RpcStatus::Ok, l));
                             let _ = smp
@@ -1187,6 +1305,7 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                                     None
                                 }
                             };
+
                             if let Some(tk) = wk {
                                 let _ = ctx.wake_task_key(tk);
                             }
@@ -1200,9 +1319,11 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                 if raw_lfd < 0 {
                     return Err(carbyne_sys::Errno::EBADF);
                 }
+
                 let lcap = carbyne_io::TcpListenerCap::from_raw(RawIoHandle::OsFd(
                     carbyne_sys::Fd::from_raw(raw_lfd),
                 ));
+
                 let cli_w = carbyne_io::open_tcp_socket(carbyne_net::IpVersion::V4)?;
                 let cli_h = carbyne_io::open_tcp_socket(carbyne_net::IpVersion::V4)?;
 
@@ -1212,11 +1333,13 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                         let Ok(conn) = ctx.accept(&lcap, None).await else {
                             break;
                         };
+
                         let _ = ctx.spawn(async move {
                             let Some(mut buf) = pool.acquire_one() else {
                                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                                 return;
                             };
+
                             let mut acc = StreamAccum::new();
                             loop {
                                 while let DecodePoll::Frame { frame, consumed } =
@@ -1234,6 +1357,7 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                                                 l
                                             },
                                         );
+
                                         f.map_or((RpcStatus::NotFound, 0u16, 0u64), |l| {
                                             (RpcStatus::Ok, 0u16, l)
                                         })
@@ -1246,6 +1370,7 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                                         else {
                                             break;
                                         };
+
                                         buf.clear();
                                         let _ = smp
                                             .send(
@@ -1278,12 +1403,14 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                                                     return core::task::Poll::Ready(done);
                                                 }
                                             }
+
                                             core::task::Poll::Pending
                                         })
                                         .await;
                                         let Ok(rb) = fb.try_reclaim_into_pool(pool) else {
                                             carbyne_sys::exit(99);
                                         };
+
                                         buf = rb;
                                         (sc, sv, ls)
                                     };
@@ -1292,16 +1419,19 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                                     resp.status = st_code;
                                     resp.lsn = lsn;
                                     let vlen = buf.len().min(MAX_VAL_LEN);
+
                                     #[allow(clippy::cast_possible_truncation)]
                                     {
                                         resp.val_len = vlen as u16;
                                     }
+
                                     resp.val[..vlen].copy_from_slice(&buf.as_slice()[..vlen]);
                                     if frame.is_http {
                                         let _ = resp.encode_http_response(served, &mut buf);
                                     } else {
                                         let _ = resp.encode_wire(&mut buf);
                                     }
+
                                     let (sr, b2) = ctx.send_all(&conn, buf, None).await;
                                     buf = b2;
                                     if sr.is_err() {
@@ -1310,9 +1440,11 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                                         return;
                                     }
                                 }
+
                                 buf.clear();
                                 let (rr, br) = ctx.recv_some(&conn, buf, None).await;
                                 buf = br;
+
                                 match rr {
                                     Ok(0) | Err(_) => break,
                                     Ok(n) => {
@@ -1320,10 +1452,12 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                                     }
                                 }
                             }
+
                             drop(buf);
                             let _ = ctx.close_raw(conn.into_raw(), None).await;
                         });
                     }
+
                     let _ = ctx.close_raw(lcap.into_raw(), None).await;
                 });
 
@@ -1337,10 +1471,12 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                             break;
                         }
                     }
+
                     let name = [b'k', b'0' + remote_idx];
                     let Some(rkey) = KvKey::from_slice(&name) else {
                         return;
                     };
+
                     let path_bytes = [b'/', b'k', b'v', b'/', b'k', b'0' + remote_idx];
                     let path_str = core::str::from_utf8(&path_bytes).unwrap_or("/kv/k1");
 
@@ -1365,6 +1501,7 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                         cbuf = b1;
                         slot_s.store(clock.now().as_nanos().saturating_sub(t0), Ordering::Relaxed);
                     }
+
                     for slot_s in http_samples {
                         let t0 = clock.now().as_nanos();
                         let (_, b1) = hcli.call_http(ctx, cbuf, "GET", path_str, b"", None).await;
@@ -1375,11 +1512,13 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
                     drop(cbuf);
                     wcli.close(ctx).await;
                     hcli.close(ctx).await;
+
                     for peer in 1..n_shards {
                         let _ = smp
                             .send(ctx, ShardId::new(peer), FlagshipSmpMsg::Shutdown, None)
                             .await;
                     }
+
                     smp.mesh().request_shutdown();
                 });
             }
@@ -1394,12 +1533,14 @@ fn bench_flagship_sharded_rpc(args: ProcessArgs, clock: OsClock, full: bool, out
         w_ns[i] = wire_samples[i].load(Ordering::Relaxed);
         h_ns[i] = http_samples[i].load(Ordering::Relaxed);
     }
+
     out.print_hist_ps(
         b"flagship::wire_xshard_get ",
         &mut w_ns[..num_samples],
         1000,
         b" ns/op",
     );
+
     out.print_hist_ps(
         b"flagship::http_xshard_get ",
         &mut h_ns[..num_samples],

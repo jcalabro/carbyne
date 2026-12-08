@@ -60,6 +60,7 @@ pub fn keccak_f1600_with_features(st: &mut [u64; 25], features: CpuFeatures) {
         unsafe {
             __carbyne_isa_arm_sha3_keccak_f1600(st);
         }
+
         return;
     }
 
@@ -158,6 +159,7 @@ pub fn keccak_f1600_x4_with_features(states: &mut [[u64; 25]; 4], features: CpuF
         unsafe {
             __carbyne_isa_avx2_keccak_f1600_x4(states);
         }
+
         return;
     }
 
@@ -169,14 +171,17 @@ pub fn keccak_f1600_x4_with_features(states: &mut [[u64; 25]; 4], features: CpuF
             unsafe {
                 __carbyne_isa_arm_sha3_keccak_f1600_x4(states);
             }
+
             return;
         }
+
         if features.has_arm_neon() {
             // SAFETY: `CpuFeatures` confirmed `NEON` on this CPU.
             #[allow(unsafe_code)]
             unsafe {
                 __carbyne_isa_arm_neon_keccak_f1600_x4(states);
             }
+
             return;
         }
     }
@@ -236,6 +241,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
             62 => _mm256_slli_epi64::<62>(v),
             _ => v,
         };
+
         let r = match n {
             1 => _mm256_srli_epi64::<63>(v),
             2 => _mm256_srli_epi64::<62>(v),
@@ -263,6 +269,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
             62 => _mm256_srli_epi64::<2>(v),
             _ => v,
         };
+
         _mm256_or_si256(l, r)
     }
 
@@ -284,6 +291,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
             ),
             st[20],
         );
+
         let c1 = _mm256_xor_si256(
             _mm256_xor_si256(
                 _mm256_xor_si256(st[1], st[6]),
@@ -291,6 +299,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
             ),
             st[21],
         );
+
         let c2 = _mm256_xor_si256(
             _mm256_xor_si256(
                 _mm256_xor_si256(st[2], st[7]),
@@ -298,6 +307,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
             ),
             st[22],
         );
+
         let c3 = _mm256_xor_si256(
             _mm256_xor_si256(
                 _mm256_xor_si256(st[3], st[8]),
@@ -305,6 +315,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
             ),
             st[23],
         );
+
         let c4 = _mm256_xor_si256(
             _mm256_xor_si256(
                 _mm256_xor_si256(st[4], st[9]),
@@ -320,6 +331,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
             _mm256_xor_si256(c2, rotl64(c4, 1)),
             _mm256_xor_si256(c3, rotl64(c0, 1)),
         ];
+
         for x in 0..5 {
             st[x] = _mm256_xor_si256(st[x], d[x]);
             st[x + 5] = _mm256_xor_si256(st[x + 5], d[x]);
@@ -363,6 +375,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
         states[2][i] = lane[2];
         states[3][i] = lane[3];
     }
+
     lane.zeroize();
     // SAFETY: `st` is `25 * 32 = 800` POD bytes on the stack (`25` YMMs spill on 16-reg AVX2).
     let st_bytes =
@@ -521,18 +534,22 @@ unsafe fn __carbyne_isa_arm_neon_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
                 veorq_u64(veorq_u64(st[0], st[5]), veorq_u64(st[10], st[15])),
                 st[20],
             );
+
             let c1 = veorq_u64(
                 veorq_u64(veorq_u64(st[1], st[6]), veorq_u64(st[11], st[16])),
                 st[21],
             );
+
             let c2 = veorq_u64(
                 veorq_u64(veorq_u64(st[2], st[7]), veorq_u64(st[12], st[17])),
                 st[22],
             );
+
             let c3 = veorq_u64(
                 veorq_u64(veorq_u64(st[3], st[8]), veorq_u64(st[13], st[18])),
                 st[23],
             );
+
             let c4 = veorq_u64(
                 veorq_u64(veorq_u64(st[4], st[9]), veorq_u64(st[14], st[19])),
                 st[24],
@@ -545,6 +562,7 @@ unsafe fn __carbyne_isa_arm_neon_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
                 veorq_u64(c2, rol64::<1, 63>(c4)),
                 veorq_u64(c3, rol64::<1, 63>(c0)),
             ];
+
             for x in 0..5 {
                 st[x] = veorq_u64(st[x], d[x]);
                 st[x + 5] = veorq_u64(st[x + 5], d[x]);
@@ -685,6 +703,7 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
                 for (slot, &arr) in self.state.iter_mut().take(words).zip(chunks.iter()) {
                     *slot ^= u64::from_le_bytes(arr);
                 }
+
                 self.permute();
                 data = rest;
             } else {
@@ -695,6 +714,7 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
                         self.pos += 1;
                     }
                 }
+
                 data = data.get(take..).unwrap_or(&[]);
                 if self.pos == RATE {
                     self.permute();
@@ -717,6 +737,7 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
                 self.permute();
                 self.pos = 0;
             }
+
             if self.pos == 0 && out.len() >= RATE {
                 let words = RATE / 8;
                 let (dst, rest) = out.split_at_mut(RATE);
@@ -724,6 +745,7 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
                 for (chunk, &w) in chunks.iter_mut().zip(self.state.iter().take(words)) {
                     *chunk = w.to_le_bytes();
                 }
+
                 self.pos = RATE;
                 out = rest;
             } else {
@@ -734,6 +756,7 @@ impl<const RATE: usize, const DOMAIN: u8> Sponge<RATE, DOMAIN> {
                         self.pos += 1;
                     }
                 }
+
                 out = out.get_mut(take..).unwrap_or(&mut []);
             }
         }
@@ -810,7 +833,9 @@ impl Sha3_256 {
 impl Digest for Sha3_256 {
     const BLOCK_LEN: usize = 136;
     const OUTPUT_LEN: usize = 32;
+
     type Output = [u8; 32];
+
     const ZERO_OUTPUT: Self::Output = [0u8; 32];
 
     #[inline]
@@ -917,7 +942,9 @@ impl Sha3_512 {
 impl Digest for Sha3_512 {
     const BLOCK_LEN: usize = 72;
     const OUTPUT_LEN: usize = 64;
+
     type Output = [u8; 64];
+
     const ZERO_OUTPUT: Self::Output = [0u8; 64];
 
     #[inline]
@@ -1188,15 +1215,18 @@ impl<const RATE: usize> ShakeX4<RATE> {
             for (wi, chunk) in chunks.iter().enumerate() {
                 states[lane][wi] ^= u64::from_le_bytes(*chunk);
             }
+
             let base = chunks.len() * 8;
             for (k, &b) in rem.iter().enumerate() {
                 let idx = base + k;
                 states[lane][idx / 8] ^= u64::from(b) << ((idx % 8) * 8);
             }
+
             let pos = inp.len();
             states[lane][pos / 8] ^= 0x1Fu64 << ((pos % 8) * 8);
             states[lane][(RATE - 1) / 8] ^= 0x80u64 << (((RATE - 1) % 8) * 8);
         }
+
         Self { states }
     }
 

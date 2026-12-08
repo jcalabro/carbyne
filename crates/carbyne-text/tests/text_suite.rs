@@ -68,6 +68,7 @@ fn test_search_and_utf8() -> Result<(), i32> {
     let lens_iter = lens.iter().copied();
     #[cfg(not(miri))]
     let lens_iter = lens_range;
+
     for len in lens_iter {
         let hay = &buf[..len];
         for &needle in &[0u8, 15, 31, 63, 127, 250, 255] {
@@ -76,17 +77,20 @@ fn test_search_and_utf8() -> Result<(), i32> {
                 memchr_with_features(hay, needle, CpuFeatures::BASELINE) == exp,
                 100,
             )?;
+
             check(memchr_with_features(hay, needle, cached) == exp, 101)?;
             check(memchr(hay, needle) == exp, 102)?;
 
             let exp_r = hay.iter().rposition(|&b| b == needle);
             check(memrchr(hay, needle) == exp_r, 103)?;
         }
+
         let exp2 = hay.iter().position(|&b| b == 17 || b == 99);
         check(
             memchr2_with_features(hay, 17, 99, CpuFeatures::BASELINE) == exp2,
             104,
         )?;
+
         check(memchr2_with_features(hay, 17, 99, cached) == exp2, 105)?;
         check(memchr2(hay, 17, 99) == exp2, 106)?;
 
@@ -95,6 +99,7 @@ fn test_search_and_utf8() -> Result<(), i32> {
             memchr3_with_features(hay, 19, 88, 200, CpuFeatures::BASELINE) == exp3,
             107,
         )?;
+
         check(memchr3_with_features(hay, 19, 88, 200, cached) == exp3, 108)?;
         check(memchr3(hay, 19, 88, 200) == exp3, 109)?;
     }
@@ -118,6 +123,7 @@ fn test_search_and_utf8() -> Result<(), i32> {
     for (i, slot) in p_hay.iter_mut().enumerate() {
         *slot = if i % 2 == 0 { b'a' } else { b'b' };
     }
+
     check(memmem(&p_hay, b"abababababx").is_none(), 117)?;
     p_hay[150] = b'x';
     check(memmem(&p_hay, b"abababababx") == Some(140), 118)?;
@@ -168,10 +174,12 @@ fn test_search_and_utf8() -> Result<(), i32> {
         &[0xF0, 0x9F, 0xA6],       // truncated 4-byte
         b"0123456789abcdef\xFF",
     ];
+
     for &case in bad_cases {
         let ours = validate_utf8(case);
         let std_res = core::str::from_utf8(case);
         check(ours.is_err() && std_res.is_err(), 125)?;
+
         if let (Err(e1), Err(e2)) = (ours, std_res) {
             check(e1.valid_up_to == e2.valid_up_to(), 126)?;
             check(e1.error_len.map(usize::from) == e2.error_len(), 127)?;
@@ -217,14 +225,17 @@ fn test_strings_units_span() -> Result<(), i32> {
         parse_u64_ascii(b"18446744073709551615") == Ok(u64::MAX),
         220,
     )?;
+
     check(
         parse_u64_ascii(b"18446744073709551616") == Err(IntParseError::Overflow),
         221,
     )?;
+
     check(
         parse_i64_ascii(b"-9223372036854775808") == Ok(i64::MIN),
         222,
     )?;
+
     check(parse_hex_u64_ascii(b"deadBEEF") == Ok(0xDEAD_BEEF), 223)?;
 
     out.clear();
@@ -242,6 +253,7 @@ fn test_strings_units_span() -> Result<(), i32> {
     check(lc == LineCol { line: 2, col: 11 }, 230)?;
     out.clear();
     format_diagnostic(src, span, "unexpected token", &mut out).map_err(|_| 231)?;
+
     check(
         out.as_bytes() == b"error[2:11]: unexpected token\n 2 | {\"a\": [1, ]}\n   |           ^\n",
         232,
@@ -255,11 +267,13 @@ fn check_f64_roundtrip(val: f64, code: i32) -> Result<(), i32> {
     let mut out = ByteBuf::from_uninit_slice(&mut raw);
     format_f64(val, &mut out).map_err(|_| code)?;
     let parsed = parse_f64(out.as_bytes()).map_err(|_| code + 1)?;
+
     if val.is_nan() {
         check(parsed.is_nan(), code + 2)?;
     } else {
         check(parsed.to_bits() == val.to_bits(), code + 3)?;
     }
+
     Ok(())
 }
 
@@ -268,11 +282,13 @@ fn check_f32_roundtrip(val: f32, code: i32) -> Result<(), i32> {
     let mut out = ByteBuf::from_uninit_slice(&mut raw);
     format_f32(val, &mut out).map_err(|_| code)?;
     let parsed = parse_f32(out.as_bytes()).map_err(|_| code + 1)?;
+
     if val.is_nan() {
         check(parsed.is_nan(), code + 2)?;
     } else {
         check(parsed.to_bits() == val.to_bits(), code + 3)?;
     }
+
     Ok(())
 }
 
@@ -316,6 +332,7 @@ fn test_floats() -> Result<(), i32> {
             f64::NAN,
         ]
     };
+
     for &v in specials {
         check_f64_roundtrip(v, 300)?;
     }
@@ -354,6 +371,7 @@ fn test_floats() -> Result<(), i32> {
             "0.0000000000000000000000000000000000000000000000000123456789",
         ]
     };
+
     for &s in hard_cases {
         let ours = parse_f64(s.as_bytes()).map_err(|_| 310)?;
         let core_val: f64 = s.parse().map_err(|_| 311)?;
@@ -370,10 +388,12 @@ fn test_floats() -> Result<(), i32> {
         parse_f64(b"abc") == Err(FloatParseError::InvalidSyntax),
         317,
     )?;
+
     check(
         parse_f64(b"1.2e") == Err(FloatParseError::InvalidSyntax),
         318,
     )?;
+
     check(parse_f64(b".") == Err(FloatParseError::InvalidSyntax), 319)?;
 
     // Randomized round-trip across f64 & f32 bit patterns (float.rs is `#![forbid(unsafe_code)]`;
@@ -385,6 +405,7 @@ fn test_floats() -> Result<(), i32> {
             let bits = rng.next_u64();
             check_f64_roundtrip(f64::from_bits(bits), 320)?;
         }
+
         for _ in 0..10_000 {
             #[allow(clippy::cast_possible_truncation)]
             let bits = rng.next_u64() as u32;
@@ -411,6 +432,7 @@ fn test_floats() -> Result<(), i32> {
             f32::MAX,
         ]
     };
+
     let mut fmt_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
     for &v in f32_regressions {
         check_f32_roundtrip(v, 335)?;
@@ -418,6 +440,7 @@ fn test_floats() -> Result<(), i32> {
         format_f32(v, &mut fbuf).map_err(|_| 336)?;
         check(fbuf.len() <= 16, 337)?;
     }
+
     let neg_nan = parse_f64(b"-nan").map_err(|_| 338)?;
     check(neg_nan.is_nan() && neg_nan.is_sign_negative(), 339)?;
     let neg_nan32 = parse_f32(b"-NaN").map_err(|_| 340)?;
@@ -459,6 +482,7 @@ fn test_simd_guard_pages(args: &ProcessArgs) -> Result<(), i32> {
         check(is_ascii(tail), 408)?;
         check(validate_utf8(tail).is_ok(), 409)?;
     }
+
     Ok(())
 }
 
@@ -468,22 +492,27 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
         detect_bom(&[0xEF, 0xBB, 0xBF, b'a']) == Some(Bom::Utf8),
         500,
     )?;
+
     check(
         detect_bom(&[0xFF, 0xFE, 0x00, 0x00, 1]) == Some(Bom::Utf32Le),
         501,
     )?;
+
     check(
         detect_bom(&[0x00, 0x00, 0xFE, 0xFF]) == Some(Bom::Utf32Be),
         502,
     )?;
+
     check(
         detect_bom(&[0xFF, 0xFE, b'a', 0]) == Some(Bom::Utf16Le),
         503,
     )?;
+
     check(
         detect_bom(&[0xFE, 0xFF, 0, b'a']) == Some(Bom::Utf16Be),
         504,
     )?;
+
     check(
         strip_bom(b"\xEF\xBB\xBFhello") == (Some(Bom::Utf8), b"hello".as_slice()),
         505,
@@ -511,6 +540,7 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
             == Err(EncError::InvalidSurrogate { offset: 0 }),
         516,
     )?;
+
     check(
         enc::utf16le_to_utf8(&[0x41], &mut b2) == Err(EncError::OddLength),
         517,
@@ -524,6 +554,7 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
         0x00, 0xDC, // lone low surrogate U+DC00
         0x3D, 0xD8, 0x80, 0xDD, // valid surrogate pair U+1F580
     ];
+
     b1.clear();
     b2.clear();
     let _ = enc::utf16le_to_wtf8(&odd_utf16, &mut b1).map_err(|_| 518)?;
@@ -531,6 +562,7 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
     check(b2.as_bytes() == odd_utf16, 520)?;
     // Non-canonical WTF-8 (adjacent high + low 3-byte surrogates) MUST be rejected
     let bad_wtf8 = [0xED, 0xA0, 0x80, 0xED, 0xB0, 0x80];
+
     check(
         enc::wtf8_to_utf16le(&bad_wtf8, &mut b2) == Err(EncError::InvalidSurrogate { offset: 3 }),
         521,
@@ -542,6 +574,7 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
     let _ = enc::utf8_to_utf32le(sample, &mut b1).map_err(|_| 522)?;
     let _ = enc::utf32le_to_utf8(b1.as_bytes(), &mut b2).map_err(|_| 523)?;
     check(b2.as_bytes() == sample.as_bytes(), 524)?;
+
     check(
         enc::utf32le_to_utf8(&[0x00, 0xD8, 0x00, 0x00], &mut b2)
             == Err(EncError::InvalidCodePoint { offset: 0 }),
@@ -553,13 +586,16 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
     b1.clear();
     b2.clear();
     let _ = enc::latin1_to_utf8(latin1_in, &mut b1).map_err(|_| 530)?;
+
     check(
         b1.as_bytes() == "ASCII-long-prefix-1234567890!éÿ".as_bytes(),
         531,
     )?;
+
     let s1 = core::str::from_utf8(b1.as_bytes()).map_err(|_| 532)?;
     let _ = enc::utf8_to_latin1(s1, &mut b2).map_err(|_| 533)?;
     check(b2.as_bytes() == latin1_in, 534)?;
+
     check(
         enc::utf8_to_latin1("€", &mut b2) == Err(EncError::Unmappable { offset: 0 }),
         535,
@@ -611,17 +647,21 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
         glob_match("*.rs", "main.rs") && !glob_match("*.rs", "main.txt"),
         560,
     )?;
+
     check(
         glob_match("a?c[0-9][!a-z]", "aXc7Z") && !glob_match("a?c[0-9][!a-z]", "aXc7a"),
         561,
     )?;
+
     check(
         glob_match(r"foo\*bar", "foo*bar") && !glob_match(r"foo\*bar", "fooxbar"),
         562,
     )?;
+
     check(glob_match_path("src/**/*.rs", "src/lib.rs"), 563)?;
     check(glob_match_path("src/**/*.rs", "src/a/b/c/mod.rs"), 564)?;
     check(!glob_match_path("src/*.rs", "src/a/mod.rs"), 565)?;
+
     // Pathological backtracking trap completes instantly in O(n*m):
     check(
         !glob_match(
@@ -651,6 +691,7 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
         re_greedy.find("<a><b>").map(|m| m.as_str()) == Some("<a><b>"),
         580,
     )?;
+
     check(
         re_lazy.find("<a><b>").map(|m| m.as_str()) == Some("<a>"),
         581,
@@ -667,11 +708,13 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
         re_ci.is_match("say HeLLo world") && !re_ci.is_match("say helloworld"),
         587,
     )?;
+
     let re_ml = Regex::compile_in(&mut arena, r"(?m)^line\d+$").map_err(|_| 588)?;
     check(
         re_ml.find("foo\nline42\nbar").map(|m| m.as_str()) == Some("line42"),
         589,
     )?;
+
     let re_uni = Regex::compile_in(&mut arena, r"[α-ω]+").map_err(|_| 590)?;
     check(
         re_uni.find("123βγδ456").map(|m| m.as_str()) == Some("βγδ"),
@@ -684,6 +727,7 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
     for m in re_num.find_iter("a10b20c30") {
         sum += m.as_str().len();
     }
+
     check(sum == 6, 593)?;
     b1.clear();
     let _ = re_num
@@ -697,6 +741,7 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
         !re_redos1.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"),
         597,
     )?;
+
     let re_redos2 = Regex::compile_in(
         &mut arena,
         "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa",

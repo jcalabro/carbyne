@@ -29,6 +29,7 @@ impl<'a> ETag<'a> {
         let s = raw.trim_matches(|c| c == ' ' || c == '\t');
         let (weak, rest) = s.strip_prefix("W/").map_or((false, s), |r| (true, r));
         let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+
         if inner
             .as_bytes()
             .iter()
@@ -36,6 +37,7 @@ impl<'a> ETag<'a> {
         {
             return None;
         }
+
         Some(Self { weak, tag: inner })
     }
 
@@ -60,6 +62,7 @@ pub fn write_blake3_etag<'a>(body: &[u8], out: &'a mut ByteBuf<'_>) -> Result<&'
     let digest = carbyne_crypto::blake3(body);
     let start = out.len();
     out.put_u8(b'"')?;
+
     for &b in &digest[..16] {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let hi = HEX.get((b >> 4) as usize).copied().unwrap_or(b'0');
@@ -67,6 +70,7 @@ pub fn write_blake3_etag<'a>(body: &[u8], out: &'a mut ByteBuf<'_>) -> Result<&'
         out.put_u8(hi)?;
         out.put_u8(lo)?;
     }
+
     out.put_u8(b'"')?;
     let written = out.as_bytes().get(start..).unwrap_or(&[]);
     Ok(core::str::from_utf8(written).unwrap_or(""))
@@ -87,9 +91,11 @@ pub fn etag_list_matches(header_val: &str, current: Option<ETag<'_>>, strong: bo
     if trimmed == "*" {
         return current.is_some();
     }
+
     let Some(cur) = current else {
         return false;
     };
+
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -99,9 +105,11 @@ pub fn etag_list_matches(header_val: &str, current: Option<ETag<'_>>, strong: bo
         {
             i += 1;
         }
+
         if i >= bytes.len() {
             break;
         }
+
         let start = i;
         let mut in_quotes = false;
         while let Some(&b) = bytes.get(i) {
@@ -114,6 +122,7 @@ pub fn etag_list_matches(header_val: &str, current: Option<ETag<'_>>, strong: bo
                 i += 1;
             }
         }
+
         let part = trimmed.get(start..i).unwrap_or("");
         if let Some(cand) = ETag::parse(part) {
             let hit = if strong {
@@ -121,11 +130,13 @@ pub fn etag_list_matches(header_val: &str, current: Option<ETag<'_>>, strong: bo
             } else {
                 cand.weak_eq(cur)
             };
+
             if hit {
                 return true;
             }
         }
     }
+
     false
 }
 
@@ -134,8 +145,10 @@ pub fn etag_list_matches(header_val: &str, current: Option<ETag<'_>>, strong: bo
 pub enum PreconditionResult {
     /// All preconditions satisfied — proceed with normal request handling.
     Proceed,
+
     /// `304 Not Modified` (for `GET`/`HEAD`).
     NotModified,
+
     /// `412 Precondition Failed`.
     PreconditionFailed,
 }
@@ -164,6 +177,7 @@ pub fn evaluate_preconditions<const N: usize>(
             if_match_ok = true;
         }
     }
+
     if saw_if_match {
         if !if_match_ok {
             return PreconditionResult::PreconditionFailed;
@@ -190,6 +204,7 @@ pub fn evaluate_preconditions<const N: usize>(
             if_none_match_hit = true;
         }
     }
+
     if saw_if_none_match {
         if if_none_match_hit {
             return if matches!(method, Method::Get | Method::Head) {
@@ -226,19 +241,23 @@ pub fn evaluate_if_range<const N: usize>(
     let Some(val) = headers.get_known(WellKnownHeader::IfRange) else {
         return true;
     };
+
     let Some(s) = val.as_str() else {
         return false;
     };
+
     let trimmed = s.trim_matches(|c| c == ' ' || c == '\t');
     if trimmed.starts_with('"') || trimmed.starts_with("W/") {
         let Some(cand) = ETag::parse(trimmed) else {
             return false;
         };
+
         etag.is_some_and(|cur| cand.strong_eq(cur))
     } else {
         let Ok(cond_ts) = parse_http_date_with_pivot(trimmed.as_bytes(), now) else {
             return false;
         };
+
         last_modified.is_some_and(|lm| lm.secs() == cond_ts.secs())
     }
 }
@@ -290,8 +309,10 @@ pub fn format_unsatisfied_content_range(total: u64, out: &mut ByteBuf<'_>) -> Re
 pub enum RangeOutcome {
     /// Satisfiable byte ranges (`206 Partial Content`).
     Satisfiable(InlineVec<ByteRange, 16>),
+
     /// Valid syntax but no range overlaps `[0..total_len)` (`416 Range Not Satisfiable`).
     NotSatisfiable,
+
     /// Unsupported range unit or malformed syntax — ignore `Range` and serve full `200 OK`.
     Ignore,
 }
@@ -303,13 +324,16 @@ pub fn parse_byte_ranges(header_val: &[u8], total_len: u64) -> RangeOutcome {
     let Some(prefix) = trimmed.get(..6) else {
         return RangeOutcome::Ignore;
     };
+
     if !prefix.eq_ignore_ascii_case(b"bytes=") {
         return RangeOutcome::Ignore;
     }
+
     let spec = trimmed.get(6..).unwrap_or(&[]);
     if spec.is_empty() {
         return RangeOutcome::Ignore;
     }
+
     let mut out: InlineVec<ByteRange, 16> = InlineVec::new();
     let mut any_valid_spec = false;
     let mut total_range_bytes = 0u64;
@@ -319,14 +343,17 @@ pub fn parse_byte_ranges(header_val: &[u8], total_len: u64) -> RangeOutcome {
         if p.is_empty() {
             continue;
         }
+
         let Some(dash) = p.iter().position(|&b| b == b'-') else {
             return RangeOutcome::Ignore;
         };
+
         let left = p.get(..dash).unwrap_or(&[]);
         let right = p.get(dash + 1..).unwrap_or(&[]);
         if left.is_empty() && right.is_empty() {
             return RangeOutcome::Ignore;
         }
+
         any_valid_spec = true;
 
         let resolved = if left.is_empty() {
@@ -334,6 +361,7 @@ pub fn parse_byte_ranges(header_val: &[u8], total_len: u64) -> RangeOutcome {
             let Ok(suffix) = parse_u64_ascii(right) else {
                 return RangeOutcome::Ignore;
             };
+
             if suffix == 0 || total_len == 0 {
                 None
             } else {
@@ -348,6 +376,7 @@ pub fn parse_byte_ranges(header_val: &[u8], total_len: u64) -> RangeOutcome {
             let Ok(first) = parse_u64_ascii(left) else {
                 return RangeOutcome::Ignore;
             };
+
             if first >= total_len {
                 None
             } else {
@@ -361,9 +390,11 @@ pub fn parse_byte_ranges(header_val: &[u8], total_len: u64) -> RangeOutcome {
             let (Ok(first), Ok(last)) = (parse_u64_ascii(left), parse_u64_ascii(right)) else {
                 return RangeOutcome::Ignore;
             };
+
             if first > last {
                 return RangeOutcome::Ignore;
             }
+
             if first >= total_len {
                 None
             } else {
@@ -386,6 +417,7 @@ pub fn parse_byte_ranges(header_val: &[u8], total_len: u64) -> RangeOutcome {
     if !any_valid_spec {
         return RangeOutcome::Ignore;
     }
+
     if out.is_empty() {
         RangeOutcome::NotSatisfiable
     } else {
@@ -419,6 +451,7 @@ impl<'a> Iterator for CookieIter<'a> {
             if self.rest.is_empty() {
                 return None;
             }
+
             let (pair, next_rest) = match self.rest.as_bytes().iter().position(|&b| b == b';') {
                 Some(idx) => (
                     self.rest.get(..idx).unwrap_or(""),
@@ -426,11 +459,13 @@ impl<'a> Iterator for CookieIter<'a> {
                 ),
                 None => (self.rest, ""),
             };
+
             self.rest = next_rest;
             let p = pair.trim_matches(|c| c == ' ' || c == '\t');
             let Some(eq) = p.as_bytes().iter().position(|&b| b == b'=') else {
                 continue;
             };
+
             let name = p
                 .get(..eq)
                 .unwrap_or("")
@@ -442,6 +477,7 @@ impl<'a> Iterator for CookieIter<'a> {
             if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
                 val = val.get(1..val.len() - 1).unwrap_or("");
             }
+
             if !name.is_empty() {
                 return Some((name, val));
             }
@@ -495,6 +531,7 @@ impl<'a> SetCookie<'a> {
             out.truncate(saved);
             return Err(CapError);
         }
+
         Ok(())
     }
 
@@ -502,26 +539,33 @@ impl<'a> SetCookie<'a> {
         if self.name.is_empty() || !self.name.bytes().all(crate::types::is_tchar) {
             return Err(CapError);
         }
+
         if !is_valid_cookie_value(self.value.as_bytes()) {
             return Err(CapError);
         }
+
         let _ = out.put_slice(self.name.as_bytes())?;
         out.put_u8(b'=')?;
         let _ = out.put_slice(self.value.as_bytes())?;
+
         if let Some(p) = self.path {
             if !is_valid_cookie_attr(p.as_bytes()) {
                 return Err(CapError);
             }
+
             let _ = out.put_slice(b"; Path=")?;
             let _ = out.put_slice(p.as_bytes())?;
         }
+
         if let Some(d) = self.domain {
             if !is_valid_cookie_attr(d.as_bytes()) {
                 return Err(CapError);
             }
+
             let _ = out.put_slice(b"; Domain=")?;
             let _ = out.put_slice(d.as_bytes())?;
         }
+
         if let Some(age) = self.max_age {
             let _ = out.put_slice(b"; Max-Age=")?;
             if age <= 0 {
@@ -530,17 +574,21 @@ impl<'a> SetCookie<'a> {
                 put_u64(out, age.unsigned_abs())?;
             }
         }
+
         if let Some(exp) = self.expires {
             let fmt = format_http_date(exp).ok_or(CapError)?;
             let _ = out.put_slice(b"; Expires=")?;
             let _ = out.put_slice(&fmt)?;
         }
+
         if self.secure {
             let _ = out.put_slice(b"; Secure")?;
         }
+
         if self.http_only {
             let _ = out.put_slice(b"; HttpOnly")?;
         }
+
         if let Some(ss) = self.same_site {
             let _ = out.put_slice(b"; SameSite=")?;
             let label: &[u8] = match ss {
@@ -548,8 +596,10 @@ impl<'a> SetCookie<'a> {
                 SameSite::Lax => b"Lax",
                 SameSite::None => b"None",
             };
+
             let _ = out.put_slice(label)?;
         }
+
         Ok(())
     }
 }
@@ -561,6 +611,7 @@ fn is_valid_cookie_value(bytes: &[u8]) -> bool {
     } else {
         bytes
     };
+
     inner.iter().all(|&b| {
         b == 0x21
             || (0x23..=0x2B).contains(&b)
@@ -604,6 +655,7 @@ impl<'a> MediaType<'a> {
             ),
             None => (trimmed, ""),
         };
+
         let slash = essence.as_bytes().iter().position(|&b| b == b'/')?;
         let ty = essence
             .get(..slash)?
@@ -611,6 +663,7 @@ impl<'a> MediaType<'a> {
         let subtype = essence
             .get(slash + 1..)?
             .trim_matches(|c| c == ' ' || c == '\t');
+
         if ty.is_empty()
             || subtype.is_empty()
             || !ty.bytes().all(crate::types::is_tchar)
@@ -618,6 +671,7 @@ impl<'a> MediaType<'a> {
         {
             return None;
         }
+
         Some(Self {
             ty,
             subtype,
@@ -634,6 +688,7 @@ impl<'a> MediaType<'a> {
                 Some(semi) => (rem.get(..semi)?, rem.get(semi + 1..)?),
                 None => (rem, ""),
             };
+
             rem = next;
             let p = part.trim_matches(|c| c == ' ' || c == '\t');
             if let Some(eq) = p.as_bytes().iter().position(|&b| b == b'=') {
@@ -647,15 +702,19 @@ impl<'a> MediaType<'a> {
                         if v.len() >= 2 && is_valid_quoted_param(v.as_bytes()) {
                             return v.get(1..v.len() - 1);
                         }
+
                         return None;
                     }
+
                     if !v.is_empty() && v.bytes().all(crate::types::is_tchar) {
                         return Some(v);
                     }
+
                     return None;
                 }
             }
         }
+
         None
     }
 
@@ -668,6 +727,7 @@ impl<'a> MediaType<'a> {
                     rem.get(semi + 1..).unwrap_or(""),
                 )
             });
+
             rem = next;
             let p = part.trim_matches(|c| c == ' ' || c == '\t');
             if let Some(eq) = p.as_bytes().iter().position(|&b| b == b'=') {
@@ -680,6 +740,7 @@ impl<'a> MediaType<'a> {
                 }
             }
         }
+
         false
     }
 }
@@ -688,12 +749,14 @@ fn find_unquoted_delim(s: &str, delim: u8) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut in_quotes = false;
     let mut i = 0usize;
+
     while let Some(&b) = bytes.get(i) {
         if in_quotes {
             if b == b'\\' {
                 i = i.saturating_add(2);
                 continue;
             }
+
             if b == b'"' {
                 in_quotes = false;
             }
@@ -702,8 +765,10 @@ fn find_unquoted_delim(s: &str, delim: u8) -> Option<usize> {
         } else if b == delim {
             return Some(i);
         }
+
         i += 1;
     }
+
     None
 }
 
@@ -711,18 +776,22 @@ fn is_valid_quoted_param(bytes: &[u8]) -> bool {
     let Some(inner) = bytes.get(1..bytes.len().saturating_sub(1)) else {
         return false;
     };
+
     if bytes.first() != Some(&b'"') || bytes.last() != Some(&b'"') {
         return false;
     }
+
     let mut i = 0usize;
     while let Some(&b) = inner.get(i) {
         if b == b'\\' {
             let Some(&esc) = inner.get(i + 1) else {
                 return false;
             };
+
             if !(esc == b'\t' || (esc >= 0x20 && esc != 0x7F)) {
                 return false;
             }
+
             i += 2;
         } else if b == b'"' || !(b == b'\t' || (b >= 0x20 && b != 0x7F)) {
             return false;
@@ -730,6 +799,7 @@ fn is_valid_quoted_param(bytes: &[u8]) -> bool {
             i += 1;
         }
     }
+
     true
 }
 
@@ -742,10 +812,12 @@ pub fn negotiate_accept<'a>(accept: &str, offered: &[&'a str]) -> Option<&'a str
         let Some(om) = MediaType::parse(offer) else {
             continue;
         };
+
         let mut offer_q = 0u16;
         let mut offer_spec = 0u8;
         let mut matched = false;
         let mut rem = accept;
+
         while !rem.is_empty() {
             let (range, next) = find_unquoted_delim(rem, b',').map_or((rem, ""), |comma| {
                 (
@@ -753,10 +825,12 @@ pub fn negotiate_accept<'a>(accept: &str, offered: &[&'a str]) -> Option<&'a str
                     rem.get(comma + 1..).unwrap_or(""),
                 )
             });
+
             rem = next;
             let Some(rm) = MediaType::parse(range) else {
                 continue;
             };
+
             let spec = if rm.ty == "*" && rm.subtype == "*" {
                 1u8
             } else if rm.ty.eq_ignore_ascii_case(om.ty) && rm.subtype == "*" {
@@ -768,27 +842,32 @@ pub fn negotiate_accept<'a>(accept: &str, offered: &[&'a str]) -> Option<&'a str
             } else {
                 continue;
             };
+
             let q = if rm.has_param_key("q") {
                 rm.param("q").map_or(0u16, parse_qvalue)
             } else {
                 1000u16
             };
+
             if !matched || spec > offer_spec || (spec == offer_spec && q > offer_q) {
                 offer_spec = spec;
                 offer_q = q;
                 matched = true;
             }
         }
+
         if matched && offer_q > 0 {
             let replace = match best {
                 None => true,
                 Some((_, bq, bs)) => offer_q > bq || (offer_q == bq && offer_spec > bs),
             };
+
             if replace {
                 best = Some((offer, offer_q, offer_spec));
             }
         }
     }
+
     best.map(|(m, _, _)| m)
 }
 
@@ -797,15 +876,19 @@ fn parse_qvalue(s: &str) -> u16 {
     if b == b"1" || b == b"1." || b == b"1.0" || b == b"1.00" || b == b"1.000" {
         return 1000;
     }
+
     if b == b"0" || b == b"0." {
         return 0;
     }
+
     let Some(rest) = b.strip_prefix(b"0.") else {
         return 0;
     };
+
     if rest.len() > 3 {
         return 0;
     }
+
     let mut q = 0u16;
     let mut mult = 100u16;
     for &ch in rest {
@@ -813,9 +896,11 @@ fn parse_qvalue(s: &str) -> u16 {
         if d > 9 {
             return 0;
         }
+
         q += u16::from(d) * mult;
         mult /= 10;
     }
+
     q
 }
 
@@ -860,6 +945,7 @@ impl CacheControl {
                         ),
                     )
                 });
+
             if k.eq_ignore_ascii_case("no-cache") {
                 cc.no_cache = true;
             } else if k.eq_ignore_ascii_case("no-store") {
@@ -880,6 +966,7 @@ impl CacheControl {
                 cc.s_maxage = v.and_then(|s| parse_u64_ascii(s.as_bytes()).ok());
             }
         }
+
         cc
     }
 }
@@ -915,6 +1002,7 @@ impl SseEvent<'_> {
             out.truncate(saved);
             return Err(CapError);
         }
+
         Ok(())
     }
 
@@ -923,43 +1011,52 @@ impl SseEvent<'_> {
             if ev.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
                 return Err(CapError);
             }
+
             let _ = out.put_slice(b"event: ")?;
             let _ = out.put_slice(ev.as_bytes())?;
             out.put_u8(b'\n')?;
         }
+
         if let Some(id) = self.id {
             if id.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
                 return Err(CapError);
             }
+
             let _ = out.put_slice(b"id: ")?;
             let _ = out.put_slice(id.as_bytes())?;
             out.put_u8(b'\n')?;
         }
+
         if let Some(retry) = self.retry_ms {
             let _ = out.put_slice(b"retry: ")?;
             put_u64(out, retry)?;
             out.put_u8(b'\n')?;
         }
+
         // Split `data` on CRLF, CR, and LF per WHATWG SSE specification to prevent field injection.
         let bytes = self.data.as_bytes();
         let mut start = 0usize;
         let mut i = 0usize;
+
         while i < bytes.len() {
             let b = bytes.get(i).copied().unwrap_or(0);
             if b == b'\r' || b == b'\n' {
                 let _ = out.put_slice(b"data: ")?;
                 let _ = out.put_slice(bytes.get(start..i).unwrap_or(&[]))?;
                 out.put_u8(b'\n')?;
+
                 if b == b'\r' && bytes.get(i + 1).copied() == Some(b'\n') {
                     i += 2;
                 } else {
                     i += 1;
                 }
+
                 start = i;
             } else {
                 i += 1;
             }
         }
+
         let _ = out.put_slice(b"data: ")?;
         let _ = out.put_slice(bytes.get(start..).unwrap_or(&[]))?;
         out.put_u8(b'\n')?;
@@ -989,11 +1086,13 @@ pub(crate) fn put_u64(out: &mut ByteBuf<'_>, mut v: u64) -> Result<(), CapError>
                 *slot = b'0' + (v % 10) as u8;
             }
         }
+
         v /= 10;
         if v == 0 {
             break;
         }
     }
+
     let slice = digits.get(i..).unwrap_or(&[]);
     let _ = out.put_slice(slice)?;
     Ok(())

@@ -68,8 +68,10 @@ impl SchedGroupId {
 pub struct SchedGroupConfig {
     /// Static human-readable label (`<= 16` ASCII bytes recommended).
     pub name: &'static str,
+
     /// Proportional CPU share weight (`1..=10_000`; clamped to `>= 1`).
     pub shares: u16,
+
     /// Max task polls per scheduling burst before re-checking peer groups (`>= 1`).
     pub task_quota: u16,
 }
@@ -146,6 +148,7 @@ impl<'a> GroupScheduler<'a> {
             for _ in 0..MAX_SCHED_GROUPS {
                 let _ = RingBuf::<ReadyItem>::new_in(&mut probe, ring_cap)?;
             }
+
             let _ = probe.alloc_uninit::<SchedGroupQueue<'a>>(MAX_SCHED_GROUPS)?;
         }
 
@@ -154,11 +157,13 @@ impl<'a> GroupScheduler<'a> {
         for slot in &mut tmp_rings {
             *slot = Some(RingBuf::new_in(arena, ring_cap)?);
         }
+
         let def_s = default_shares.max(1);
         let groups = arena.alloc_with(MAX_SCHED_GROUPS, |i| {
             let Some(ready) = tmp_rings.get_mut(i).and_then(Option::take) else {
                 carbyne_sys::exit(134);
             };
+
             let is_default = i == 0;
             let s = if is_default { def_s } else { shares::DEFAULT };
             SchedGroupQueue {
@@ -213,16 +218,19 @@ impl<'a> GroupScheduler<'a> {
         if idx >= MAX_SCHED_GROUPS {
             return Err(CapError);
         }
+
         let min_vr = self.min_active_vruntime().unwrap_or(0);
         let Some(grp) = self.groups.get_mut(idx) else {
             return Err(CapError);
         };
+
         let eff_shares = cfg.shares.max(1);
         grp.config = SchedGroupConfig {
             name: cfg.name,
             shares: eff_shares,
             task_quota: cfg.task_quota.max(1),
         };
+
         grp.inv_shares_q32 = compute_inv_shares_q32(eff_shares);
         grp.vruntime = min_vr;
         grp.configured = true;
@@ -240,6 +248,7 @@ impl<'a> GroupScheduler<'a> {
         if !grp.configured {
             return None;
         }
+
         Some((grp.config, grp.vruntime, grp.total_polls, grp.total_cpu_ns))
     }
 
@@ -255,6 +264,7 @@ impl<'a> GroupScheduler<'a> {
         if let Some(rg) = self.running_group {
             mask |= 1u8 << rg.as_usize();
         }
+
         let mut best: Option<u64> = None;
         while mask != 0 {
             let g_idx = mask.trailing_zeros() as usize;
@@ -263,6 +273,7 @@ impl<'a> GroupScheduler<'a> {
                 best = Some(best.map_or(grp.vruntime, |cur| cur.min(grp.vruntime)));
             }
         }
+
         best
     }
 
@@ -272,14 +283,17 @@ impl<'a> GroupScheduler<'a> {
         if self.group_count <= 1 {
             return false;
         }
+
         let g_idx = group_id.as_usize();
         let mut peer_mask = self.active_group_mask & !(1u8 << g_idx);
         if peer_mask == 0 {
             return false;
         }
+
         let Some(cur) = self.groups.get(g_idx) else {
             return true;
         };
+
         let cur_vr = cur.vruntime;
         let cur_shares = cur.config.shares;
         while peer_mask != 0 {
@@ -292,6 +306,7 @@ impl<'a> GroupScheduler<'a> {
                 return true;
             }
         }
+
         false
     }
 
@@ -303,9 +318,11 @@ impl<'a> GroupScheduler<'a> {
             let Some(grp0) = self.groups.first_mut() else {
                 return false;
             };
+
             if grp0.ready.try_push(item).is_err() {
                 return false;
             }
+
             self.active_group_mask = 1;
             self.runnable_count = self.runnable_count.wrapping_add(1);
             return true;
@@ -316,6 +333,7 @@ impl<'a> GroupScheduler<'a> {
         } else {
             0
         };
+
         let bit = 1u8 << g_idx;
         let was_group_idle = (self.active_group_mask & bit) == 0
             && self.running_group != Some(SchedGroupId(g_idx as u8));
@@ -328,15 +346,18 @@ impl<'a> GroupScheduler<'a> {
         let Some(grp) = self.groups.get_mut(g_idx) else {
             return false;
         };
+
         if was_group_idle
             && let Some(floor_vr) = min_vr
             && grp.vruntime < floor_vr
         {
             grp.vruntime = floor_vr;
         }
+
         if grp.ready.try_push(item).is_err() {
             return false;
         }
+
         self.active_group_mask |= bit;
         self.runnable_count = self.runnable_count.wrapping_add(1);
         true
@@ -349,6 +370,7 @@ impl<'a> GroupScheduler<'a> {
         } else {
             0
         };
+
         self.groups.get(g_idx).map_or(0, |g| g.ready.remaining())
     }
 
@@ -363,24 +385,29 @@ impl<'a> GroupScheduler<'a> {
         } else {
             0
         };
+
         let Some(grp) = self.groups.get_mut(g_idx) else {
             return;
         };
+
         let len = grp.ready.len();
         let mut stale_removed = 0u32;
         for _ in 0..len {
             let Some(item) = grp.ready.pop() else {
                 break;
             };
+
             if is_live_queued(item.raw_key) {
                 let _ = grp.ready.try_push(item);
             } else {
                 stale_removed = stale_removed.wrapping_add(1);
             }
         }
+
         if stale_removed > 0 {
             self.queued_cancels = self.queued_cancels.saturating_sub(stale_removed);
         }
+
         if grp.ready.is_empty() {
             self.active_group_mask &= !(1u8 << g_idx);
             if self.active_group_mask == 0 {
@@ -398,6 +425,7 @@ impl<'a> GroupScheduler<'a> {
         if mask == 0 {
             return None;
         }
+
         if mask == 1
             && let Some(grp0) = self.groups.first()
         {
@@ -424,6 +452,7 @@ impl<'a> GroupScheduler<'a> {
                 }
             }
         }
+
         Some((best_id, best_quota))
     }
 
@@ -434,14 +463,17 @@ impl<'a> GroupScheduler<'a> {
         if items.is_empty() {
             return 0;
         }
+
         let Some(grp0) = self.groups.first_mut() else {
             return 0;
         };
+
         let n = grp0.ready.enqueue_copied(items);
         if n > 0 {
             self.active_group_mask |= 1;
             self.runnable_count = self.runnable_count.wrapping_add(n as u32);
         }
+
         n
     }
 
@@ -466,6 +498,7 @@ impl<'a> GroupScheduler<'a> {
         if items.is_empty() {
             return;
         }
+
         if let Some(grp0) = self.groups.first_mut() {
             let _ = grp0.ready.enqueue_copied(items);
             self.active_group_mask |= 1;
@@ -489,6 +522,7 @@ impl<'a> GroupScheduler<'a> {
         let Some(grp0) = self.groups.first() else {
             return (&[], &[]);
         };
+
         grp0.ready.as_slices()
     }
 
@@ -501,6 +535,7 @@ impl<'a> GroupScheduler<'a> {
         if stale_popped > 0 {
             self.queued_cancels = self.queued_cancels.saturating_sub(stale_popped);
         }
+
         if let Some(grp0) = self.groups.first_mut() {
             let _ = grp0.ready.consume_front(raw_count);
             if grp0.ready.is_empty() {
@@ -510,6 +545,7 @@ impl<'a> GroupScheduler<'a> {
                 }
             }
         }
+
         self.runnable_count = self.runnable_count.wrapping_sub(live_popped);
     }
 
@@ -519,12 +555,14 @@ impl<'a> GroupScheduler<'a> {
         let g_idx = group_id.as_usize();
         let grp = self.groups.get_mut(g_idx)?;
         let item = grp.ready.pop()?;
+
         if grp.ready.is_empty() {
             self.active_group_mask &= !(1u8 << g_idx);
             if self.active_group_mask == 0 {
                 self.queued_cancels = 0;
             }
         }
+
         Some(item)
     }
 
@@ -545,12 +583,14 @@ impl<'a> GroupScheduler<'a> {
         let Some(grp) = self.groups.get_mut(group_id.as_usize()) else {
             return;
         };
+
         let min_cost = u64::from(coop_ops.max(1)).wrapping_mul(MIN_COOP_OP_COST_NS);
         let effective_cost = if pure_virtual_cost {
             min_cost
         } else {
             elapsed_cpu_ns.max(min_cost)
         };
+
         #[allow(clippy::cast_possible_truncation)]
         let delta_vr = ((u128::from(effective_cost) * u128::from(grp.inv_shares_q32)) >> 32) as u64;
         grp.vruntime = grp.vruntime.saturating_add(delta_vr.max(1));
@@ -570,9 +610,11 @@ impl<'a> GroupScheduler<'a> {
         if polls == 0 {
             return;
         }
+
         let Some(grp) = self.groups.get_mut(group_id.as_usize()) else {
             return;
         };
+
         #[allow(clippy::cast_possible_truncation)]
         let delta_vr =
             ((u128::from(total_effective_cost_ns) * u128::from(grp.inv_shares_q32)) >> 32) as u64;

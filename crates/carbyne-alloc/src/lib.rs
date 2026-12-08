@@ -113,10 +113,13 @@ impl Align {
 pub enum MapError {
     /// Requested byte size is zero or exceeds `isize::MAX` after page rounding.
     InvalidSize,
+
     /// Configured `page_size` is smaller than `4096` or not a power of two.
     InvalidPageSize,
+
     /// Incompatible configuration options (e.g. guard overflow or sub-hugepage guards on `hugetlbfs`).
     InvalidConfig,
+
     /// Underlying OS syscall failed with `Errno`.
     Sys(Errno),
 }
@@ -146,8 +149,10 @@ impl core::error::Error for MapError {
 pub enum AllocError {
     /// Remaining capacity or available pool slots cannot satisfy the request.
     OutOfMemory,
+
     /// Size or alignment calculation overflowed `isize::MAX`.
     LayoutOverflow,
+
     /// Requested alignment exceeds the root `MemoryMap`'s guaranteed alignment.
     AlignmentExceedsBase,
 }
@@ -173,6 +178,7 @@ pub fn zero_init_slice<T: Zeroable>(dst: &mut [MaybeUninit<T>]) -> &mut [T] {
         // SAFETY: `dst` is valid for writes of `byte_len` bytes, and `T: Zeroable` permits all-zeros.
         let _ = unsafe { carbyne_sys::mem::fill_bytes(dst.as_mut_ptr().cast::<u8>(), 0, byte_len) };
     }
+
     // SAFETY: Every element of `dst` is zero-initialized (`T: Zeroable`) or zero-sized.
     unsafe { dst.assume_init_mut() }
 }

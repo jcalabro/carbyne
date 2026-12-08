@@ -137,10 +137,12 @@ impl Uuid {
         if prev.version() != 7 {
             return None;
         }
+
         let candidate = Self::new_v7(ts, rng);
         if candidate > prev {
             return Some(candidate);
         }
+
         // Increment 12-bit rand_a + 62-bit rand_b while preserving version/variant bits.
         let prev_ms = prev.timestamp_ms_v7();
         let rand_a = u16::from_be_bytes([prev.0[6] & 0x0F, prev.0[7]]);
@@ -198,17 +200,20 @@ impl Uuid {
         let mut out = [0u8; 36];
         let mut oi = 0usize;
         let mut i = 0usize;
+
         while i < 16 {
             if i == 4 || i == 6 || i == 8 || i == 10 {
                 out[oi] = b'-';
                 oi += 1;
             }
+
             let b = self.0[i];
             out[oi] = HEX_LOWER_LUT[(b >> 4) as usize];
             out[oi + 1] = HEX_LOWER_LUT[(b & 0x0F) as usize];
             oi += 2;
             i += 1;
         }
+
         out
     }
 
@@ -224,6 +229,7 @@ impl Uuid {
             out[i * 2 + 1] = HEX_LOWER_LUT[(b & 0x0F) as usize];
             i += 1;
         }
+
         out
     }
 
@@ -259,14 +265,17 @@ impl Uuid {
                         .copied()
                         .ok_or(IdParseError::InvalidLength)?,
                 )?;
+
                 let lo = hex_val(
                     bytes
                         .get(i * 2 + 1)
                         .copied()
                         .ok_or(IdParseError::InvalidLength)?,
                 )?;
+
                 *slot = (hi << 4) | lo;
             }
+
             return Ok(Self(out));
         }
 
@@ -284,21 +293,25 @@ impl Uuid {
             if i == 4 || i == 6 || i == 8 || i == 10 {
                 src_i += 1;
             }
+
             let hi = hex_val(
                 bytes
                     .get(src_i)
                     .copied()
                     .ok_or(IdParseError::InvalidLength)?,
             )?;
+
             let lo = hex_val(
                 bytes
                     .get(src_i + 1)
                     .copied()
                     .ok_or(IdParseError::InvalidLength)?,
             )?;
+
             *slot = (hi << 4) | lo;
             src_i += 2;
         }
+
         Ok(Self(out))
     }
 }
@@ -384,11 +397,13 @@ impl Ulid {
         if ms > prev_ms {
             return Some(Self::new(ts, rng));
         }
+
         let rand_mask = (1u128 << 80) - 1;
         let prev_rand = prev.0 & rand_mask;
         if prev_rand == rand_mask {
             return None;
         }
+
         Some(Self((u128::from(prev_ms) << 80) | (prev_rand + 1)))
     }
 
@@ -399,11 +414,13 @@ impl Ulid {
         let mut out = [0u8; 26];
         let mut val = self.0;
         let mut i = 26usize;
+
         while i > 0 {
             i -= 1;
             out[i] = CROCKFORD_ENC[(val & 0x1F) as usize];
             val >>= 5;
         }
+
         out
     }
 
@@ -421,16 +438,19 @@ impl Ulid {
         if bytes.len() != 26 {
             return Err(IdParseError::InvalidLength);
         }
+
         let first = crockford_val(bytes.first().copied().ok_or(IdParseError::InvalidLength)?)?;
         if first > 7 {
             // Top character carries only 3 bits (`128 = 3 + 25*5`).
             return Err(IdParseError::Overflow);
         }
+
         let mut acc = u128::from(first);
         for &b in bytes.get(1..).unwrap_or(&[]) {
             let v = crockford_val(b)?;
             acc = (acc << 5) | u128::from(v);
         }
+
         Ok(Self(acc))
     }
 }
@@ -455,6 +475,7 @@ const fn unix_ts_to_u48_ms(ts: UnixTimestamp) -> u64 {
     if secs < 0 {
         return 0;
     }
+
     #[allow(clippy::cast_sign_loss)]
     let ms = (secs as u64)
         .saturating_mul(1_000)

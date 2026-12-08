@@ -31,21 +31,27 @@ impl Duration {
     pub const ZERO: Self = Self { nanos: 0 };
     pub const MAX: Self = Self { nanos: u64::MAX };
     pub const NANOSECOND: Self = Self { nanos: 1 };
+
     pub const MICROSECOND: Self = Self {
         nanos: NANOS_PER_MICRO,
     };
+
     pub const MILLISECOND: Self = Self {
         nanos: NANOS_PER_MILLI,
     };
+
     pub const SECOND: Self = Self {
         nanos: NANOS_PER_SEC,
     };
+
     pub const MINUTE: Self = Self {
         nanos: NANOS_PER_MINUTE,
     };
+
     pub const HOUR: Self = Self {
         nanos: NANOS_PER_HOUR,
     };
+
     pub const DAY: Self = Self {
         nanos: NANOS_PER_DAY,
     };
@@ -113,9 +119,11 @@ impl Duration {
         let Some(base) = secs.checked_mul(NANOS_PER_SEC) else {
             return None;
         };
+
         let Some(nanos) = base.checked_add(subsec_nanos as u64) else {
             return None;
         };
+
         Some(Self { nanos })
     }
 

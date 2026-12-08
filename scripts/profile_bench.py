@@ -78,12 +78,14 @@ def detect_preferred_pcore() -> int | None:
         allowed = sorted(os.sched_getaffinity(0))
     except AttributeError, OSError:
         return None
+
     if not allowed:
         return None
 
     best_key: tuple[int, int, int, int] | None = None
     best_cpu: int | None = None
     sys_cpu = Path("/sys/devices/system/cpu")
+
     for cpu_id in allowed:
         cpufreq = sys_cpu / f"cpu{cpu_id}" / "cpufreq"
         max_freq = _read_sysfs_int(cpufreq / "cpuinfo_max_freq")
@@ -91,11 +93,13 @@ def detect_preferred_pcore() -> int | None:
         highest_perf = _read_sysfs_int(cpufreq / "amd_pstate_highest_perf") or _read_sysfs_int(
             sys_cpu / f"cpu{cpu_id}" / "acpi_cppc" / "highest_perf"
         )
+
         # Prefer primary sibling thread (lowest cpu_id) among tied highest-frequency P-cores.
         key = (max_freq, pref_rank, highest_perf, -cpu_id)
         if best_key is None or key > best_key:
             best_key = key
             best_cpu = cpu_id
+
     return best_cpu
 
 
@@ -105,6 +109,7 @@ def _resolve_microscope() -> str:
         p = Path(env_bin).expanduser()
         if p.is_file() and os.access(p, os.X_OK):
             return str(p)
+
         raise ScriptError(f"$MICROSCOPE_BIN is not an executable file: {p}")
 
     on_path = shutil.which("microscope")
@@ -165,18 +170,22 @@ def _parse_cli(argv: list[str]) -> ProfileOptions | None:  # noqa: C901, PLR0912
         if arg in ("-h", "--help"):
             print(_usage())
             return None
+
         if arg == "--":
             opts.bench_args.extend(argv[i + 1 :])
             break
+
         if arg == "--crate":
             if i + 1 >= len(argv):
                 raise ScriptError("--crate requires a crate name")
+
             opts.crate = argv[i + 1]
             explicit_crate = True
             i += 2
         elif arg in ("--bench", "--example", "--bin", "--test"):
             if i + 1 >= len(argv):
                 raise ScriptError(f"{arg} requires a target name")
+
             opts.target_kind = arg.removeprefix("--")
             opts.bench = argv[i + 1]
             explicit_target = True
@@ -184,21 +193,25 @@ def _parse_cli(argv: list[str]) -> ProfileOptions | None:  # noqa: C901, PLR0912
         elif arg in ("-o", "--record", "--output"):
             if i + 1 >= len(argv):
                 raise ScriptError(f"{arg} requires an output .usprof path")
+
             opts.record_out = Path(argv[i + 1]).expanduser().resolve()
             i += 2
         elif arg == "--base":
             if i + 1 >= len(argv):
                 raise ScriptError("--base requires a baseline .usprof path")
+
             opts.base_profile = Path(argv[i + 1]).expanduser().resolve()
             i += 2
         elif arg == "--disassemble":
             if i + 1 >= len(argv):
                 raise ScriptError("--disassemble requires a symbol substring")
+
             opts.disassemble.append(argv[i + 1])
             i += 2
         elif arg == "--cpu":
             if i + 1 >= len(argv):
                 raise ScriptError("--cpu requires <ID|auto|none>")
+
             opts.cpu_spec = argv[i + 1]
             i += 2
         elif arg == "--no-pin":
@@ -207,16 +220,19 @@ def _parse_cli(argv: list[str]) -> ProfileOptions | None:  # noqa: C901, PLR0912
         elif arg == "--preset":
             if i + 1 >= len(argv):
                 raise ScriptError("--preset requires <prod|dev|max>")
+
             opts.preset = argv[i + 1]
             i += 2
         elif arg == "--rate":
             if i + 1 >= len(argv):
                 raise ScriptError("--rate requires a numeric Hz rate")
+
             opts.rate = argv[i + 1]
             i += 2
         elif arg == "--event":
             if i + 1 >= len(argv):
                 raise ScriptError("--event requires event name(s)")
+
             opts.events = argv[i + 1]
             i += 2
         elif arg == "--topdown":
@@ -228,6 +244,7 @@ def _parse_cli(argv: list[str]) -> ProfileOptions | None:  # noqa: C901, PLR0912
         elif arg == "--limit":
             if i + 1 >= len(argv):
                 raise ScriptError("--limit requires an integer")
+
             opts.report_limit = int(argv[i + 1])
             i += 2
         elif arg == "--report":
@@ -283,6 +300,7 @@ def _build_profiling_target(opts: ProfileOptions) -> tuple[str, Path]:
             "-p",
             opts.crate,
         ]
+
         if opts.bench is not None:
             cmd.extend([f"--{opts.target_kind}", opts.bench])
         else:
@@ -290,6 +308,7 @@ def _build_profiling_target(opts: ProfileOptions) -> tuple[str, Path]:
     else:
         if opts.bench is None:
             raise ScriptError(f"--{opts.target_kind} requires a target name")
+
         cmd = [
             cargo,
             "build",
@@ -313,13 +332,16 @@ def _build_profiling_target(opts: ProfileOptions) -> tuple[str, Path]:
             raise ScriptError(
                 f"target '{opts.bench}' not found in crate '{opts.crate}' (built: {avail})"
             )
+
         return opts.bench, exe
 
     if len(binaries) == 1:
         name, exe = next(iter(binaries.items()))
         return name, exe
+
     if not binaries:
         raise ScriptError(f"crate '{opts.crate}' defines no [[{opts.target_kind}]] targets")
+
     avail = ", ".join(sorted(binaries))
     raise ScriptError(
         f"crate '{opts.crate}' has multiple {opts.target_kind} targets ({avail}); specify one"
@@ -330,9 +352,11 @@ def _resolve_cpu(cpu_spec: str) -> str | None:
     spec = cpu_spec.strip().lower()
     if spec in ("none", "off", "all", ""):
         return None
+
     if spec == "auto":
         pcore = detect_preferred_pcore()
         return str(pcore) if pcore is not None else None
+
     return cpu_spec.strip()
 
 
@@ -358,6 +382,7 @@ def _run_direct(exe: Path, bench_args: list[str], pinned_cpu: str | None) -> int
         preexec_fn=_preexec if cpus else None,
         check=False,
     )
+
     return proc.returncode
 
 
@@ -366,6 +391,7 @@ def _run_microscope_reports(microscope: str, opts: ProfileOptions, record_out: P
         rep_cmd = [microscope, "report", "--limit", str(opts.report_limit)]
         if opts.base_profile is not None:
             rep_cmd.extend(["--base", str(opts.base_profile)])
+
         rep_cmd.append(str(record_out))
         rep = subprocess.run(rep_cmd, cwd=REPO_ROOT, check=False)
         if rep.returncode != 0:
@@ -380,6 +406,7 @@ def _run_microscope_reports(microscope: str, opts: ProfileOptions, record_out: P
             "--lines",
             str(record_out),
         ]
+
         dis = subprocess.run(dis_cmd, cwd=REPO_ROOT, check=False)
         if dis.returncode != 0:
             return dis.returncode
@@ -405,12 +432,16 @@ def _run_microscope(
         "-o",
         str(record_out),
     ]
+
     if pinned_cpu is not None:
         rec_cmd.extend(["--cpu", pinned_cpu])
+
     if opts.rate is not None:
         rec_cmd.extend(["--rate", opts.rate])
+
     if opts.events:
         rec_cmd.extend(["--event", opts.events])
+
     if use_topdown:
         rec_cmd.append("--topdown")
 
@@ -441,6 +472,7 @@ def main() -> int:
 
     if opts.record_out is not None:
         return _run_microscope(opts, exe, opts.record_out, pinned_cpu)
+
     return _run_direct(exe, opts.bench_args, pinned_cpu)
 
 

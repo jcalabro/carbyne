@@ -32,9 +32,11 @@ pub fn trim_ascii_ws(s: &[u8]) -> &[u8] {
     while start < end && matches!(s.get(start), Some(b' ' | b'\t')) {
         start += 1;
     }
+
     while end > start && matches!(s.get(end - 1), Some(b' ' | b'\t')) {
         end -= 1;
     }
+
     s.get(start..end).unwrap_or(&[])
 }
 
@@ -45,10 +47,12 @@ pub const fn floor_char_boundary(s: &str, index: usize) -> usize {
     if index >= s.len() {
         return s.len();
     }
+
     let mut i = index;
     while i > 0 && !s.is_char_boundary(i) {
         i -= 1;
     }
+
     i
 }
 
@@ -59,10 +63,12 @@ pub const fn ceil_char_boundary(s: &str, index: usize) -> usize {
     if index >= s.len() {
         return s.len();
     }
+
     let mut i = index;
     while i < s.len() && !s.is_char_boundary(i) {
         i += 1;
     }
+
     i
 }
 
@@ -89,6 +95,7 @@ pub fn replace_into(
             out.truncate(saved);
             return Err(CapError);
         }
+
         return Ok(0);
     }
 
@@ -101,17 +108,21 @@ pub fn replace_into(
             out.truncate(saved);
             return Err(CapError);
         }
+
         if out.put_slice(to.as_bytes()).is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
+
         count += 1;
         rest = rest.get(idx + from.len()..).unwrap_or(&[]);
     }
+
     if out.put_slice(rest).is_err() {
         out.truncate(saved);
         return Err(CapError);
     }
+
     Ok(count)
 }
 
@@ -123,11 +134,13 @@ pub fn join_into(parts: &[&str], sep: &str, out: &mut ByteBuf<'_>) -> Result<(),
             out.truncate(saved);
             return Err(CapError);
         }
+
         if out.put_slice(part.as_bytes()).is_err() {
             out.truncate(saved);
             return Err(CapError);
         }
     }
+
     Ok(())
 }
 
@@ -137,9 +150,11 @@ pub fn repeat_into(s: &str, count: usize, out: &mut ByteBuf<'_>) -> Result<(), C
     if total > out.remaining() {
         return Err(CapError);
     }
+
     for _ in 0..count {
         let _ = out.put_slice(s.as_bytes())?;
     }
+
     Ok(())
 }
 
@@ -163,6 +178,7 @@ impl<'a> Iterator for LinesCrlf<'a> {
         if self.rest.is_empty() {
             return None;
         }
+
         let bytes = self.rest.as_bytes();
         if let Some(nl) = memchr(bytes, b'\n') {
             let line_end = if nl > 0 && bytes.get(nl - 1).copied() == Some(b'\r') {
@@ -170,6 +186,7 @@ impl<'a> Iterator for LinesCrlf<'a> {
             } else {
                 nl
             };
+
             let line = self.rest.get(..line_end).unwrap_or("");
             self.rest = self.rest.get(nl + 1..).unwrap_or("");
             Some(line)
@@ -189,5 +206,6 @@ pub fn count_crlf(mut bytes: &[u8]) -> usize {
         n += 1;
         bytes = bytes.get(idx + 2..).unwrap_or(&[]);
     }
+
     n
 }

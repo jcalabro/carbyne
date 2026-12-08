@@ -11,10 +11,13 @@ use crate::secret::Zeroize;
 pub trait Digest: Clone + Default + Zeroize {
     /// Block size in bytes (e.g. 64 for SHA-256, 128 for SHA-512).
     const BLOCK_LEN: usize;
+
     /// Output digest size in bytes (e.g. 32 for SHA-256, 48 for SHA-384, 64 for SHA-512).
     const OUTPUT_LEN: usize;
+
     /// Fixed-size digest byte array (`[u8; OUTPUT_LEN]`).
     type Output: AsRef<[u8]> + AsMut<[u8]> + Copy + Zeroize;
+
     /// All-zero output sentinel.
     const ZERO_OUTPUT: Self::Output;
 
@@ -198,11 +201,13 @@ impl Sha256 {
         if data.is_empty() {
             return;
         }
+
         let new_len = self.total_len.saturating_add(data.len() as u64);
         carbyne_sys::invariant!(
             new_len < (1u64 << 61),
             "SHA-256 input exceeds FIPS 180-4 2^64-1 bit maximum"
         );
+
         self.total_len = new_len;
 
         if self.buf_len > 0 {
@@ -214,6 +219,7 @@ impl Sha256 {
             ) {
                 dst.copy_from_slice(src);
             }
+
             self.buf_len += take;
             data = data.get(take..).unwrap_or(&[]);
             if self.buf_len == 64 {
@@ -222,6 +228,7 @@ impl Sha256 {
                     core::slice::from_ref(&self.buf),
                     self.features,
                 );
+
                 self.buf_len = 0;
             }
         }
@@ -230,10 +237,12 @@ impl Sha256 {
         if !blocks.is_empty() {
             compress_sha256_blocks(&mut self.state, blocks, self.features);
         }
+
         if !rem.is_empty() {
             if let Some(dst) = self.buf.get_mut(..rem.len()) {
                 dst.copy_from_slice(rem);
             }
+
             self.buf_len = rem.len();
         }
     }
@@ -246,16 +255,20 @@ impl Sha256 {
         {
             dst.copy_from_slice(src);
         }
+
         if let Some(slot) = pad.get_mut(self.buf_len) {
             *slot = 0x80;
         }
+
         if self.buf_len >= 56 {
             compress_sha256_blocks(&mut self.state, core::slice::from_ref(&pad), self.features);
             pad = [0u8; 64];
         }
+
         if let Some(len_slot) = pad.get_mut(56..64) {
             len_slot.copy_from_slice(&bit_len.to_be_bytes());
         }
+
         compress_sha256_blocks(&mut self.state, core::slice::from_ref(&pad), self.features);
         pad.zeroize();
 
@@ -264,6 +277,7 @@ impl Sha256 {
         for (chunk, &word) in chunks.iter_mut().zip(self.state.iter()) {
             *chunk = word.to_be_bytes();
         }
+
         self.zeroize();
         self.state = SHA256_IV;
         out
@@ -279,7 +293,9 @@ impl Sha256 {
 impl Digest for Sha256 {
     const BLOCK_LEN: usize = 64;
     const OUTPUT_LEN: usize = 32;
+
     type Output = [u8; 32];
+
     const ZERO_OUTPUT: Self::Output = [0u8; 32];
 
     #[inline]
@@ -325,6 +341,7 @@ fn compress_sha256_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]], features: C
         unsafe {
             __carbyne_isa_sha_ni_sha256_blocks(state, blocks);
         }
+
         return;
     }
 
@@ -335,6 +352,7 @@ fn compress_sha256_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]], features: C
         unsafe {
             __carbyne_isa_arm_sha256_blocks(state, blocks);
         }
+
         return;
     }
 
@@ -351,6 +369,7 @@ fn compress_sha256_scalar(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
         for (slot, &b) in w.iter_mut().zip(b_chunks.iter()) {
             *slot = u32::from_be_bytes(b);
         }
+
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
@@ -809,11 +828,13 @@ impl Sha512Core {
         if data.is_empty() {
             return;
         }
+
         let new_len = self.total_len.saturating_add(data.len() as u128);
         carbyne_sys::invariant!(
             new_len < (1u128 << 125),
             "SHA-512/384 input exceeds FIPS 180-4 2^128-1 bit maximum"
         );
+
         self.total_len = new_len;
 
         if self.buf_len > 0 {
@@ -825,6 +846,7 @@ impl Sha512Core {
             ) {
                 dst.copy_from_slice(src);
             }
+
             self.buf_len += take;
             data = data.get(take..).unwrap_or(&[]);
             if self.buf_len == 128 {
@@ -833,6 +855,7 @@ impl Sha512Core {
                     core::slice::from_ref(&self.buf),
                     self.features,
                 );
+
                 self.buf_len = 0;
             }
         }
@@ -841,10 +864,12 @@ impl Sha512Core {
         if !blocks.is_empty() {
             compress_sha512_blocks(&mut self.state, blocks, self.features);
         }
+
         if !rem.is_empty() {
             if let Some(dst) = self.buf.get_mut(..rem.len()) {
                 dst.copy_from_slice(rem);
             }
+
             self.buf_len = rem.len();
         }
     }
@@ -856,16 +881,20 @@ impl Sha512Core {
         {
             dst.copy_from_slice(src);
         }
+
         if let Some(slot) = pad.get_mut(self.buf_len) {
             *slot = 0x80;
         }
+
         if self.buf_len >= 112 {
             compress_sha512_blocks(&mut self.state, core::slice::from_ref(&pad), self.features);
             pad = [0u8; 128];
         }
+
         if let Some(len_slot) = pad.get_mut(112..128) {
             len_slot.copy_from_slice(&bit_len.to_be_bytes());
         }
+
         compress_sha512_blocks(&mut self.state, core::slice::from_ref(&pad), self.features);
         pad.zeroize();
     }
@@ -884,8 +913,10 @@ fn compress_sha512_blocks(state: &mut [u64; 8], blocks: &[[u8; 128]], features: 
         unsafe {
             __carbyne_isa_avx2_sha512_compress(state, blocks);
         }
+
         return;
     }
+
     let _ = features;
     compress_sha512_portable(state, blocks);
 }
@@ -899,6 +930,7 @@ fn compress_sha512_portable(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
         for (slot, &b) in w.iter_mut().zip(b_chunks.iter()) {
             *slot = u64::from_be_bytes(b);
         }
+
         for i in 16..80 {
             let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
             let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
@@ -1135,6 +1167,7 @@ impl Sha512 {
         for (chunk, &word) in chunks.iter_mut().zip(self.core.state.iter()) {
             *chunk = word.to_be_bytes();
         }
+
         self.core.zeroize();
         self.core.state = SHA512_IV;
         out
@@ -1150,7 +1183,9 @@ impl Sha512 {
 impl Digest for Sha512 {
     const BLOCK_LEN: usize = 128;
     const OUTPUT_LEN: usize = 64;
+
     type Output = [u8; 64];
+
     const ZERO_OUTPUT: Self::Output = [0u8; 64];
 
     #[inline]
@@ -1246,6 +1281,7 @@ impl Sha384 {
         for (chunk, &word) in chunks.iter_mut().zip(self.core.state.iter().take(6)) {
             *chunk = word.to_be_bytes();
         }
+
         self.core.zeroize();
         self.core.state = SHA384_IV;
         out
@@ -1261,7 +1297,9 @@ impl Sha384 {
 impl Digest for Sha384 {
     const BLOCK_LEN: usize = 128;
     const OUTPUT_LEN: usize = 48;
+
     type Output = [u8; 48];
+
     const ZERO_OUTPUT: Self::Output = [0u8; 48];
 
     #[inline]

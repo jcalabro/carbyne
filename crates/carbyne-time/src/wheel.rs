@@ -31,6 +31,7 @@ impl FastDivU64 {
                 s2: 0,
             };
         }
+
         if d.is_power_of_two() {
             let k = d.trailing_zeros();
             return Self {
@@ -39,9 +40,11 @@ impl FastDivU64 {
                 s2: k - 1,
             };
         }
+
         let l = 64 - d.leading_zeros();
         let two_l_minus_d = (1u64 << (l - 1)).wrapping_mul(2).wrapping_sub(d);
         let mul = (((two_l_minus_d as u128) << 64) / (d as u128)) as u64 + 1;
+
         Self {
             mul,
             s1: 1,
@@ -62,6 +65,7 @@ impl FastDivU64 {
 pub enum TimerWheelError {
     /// Tick duration was zero.
     ZeroTick,
+
     /// Arena did not have enough space for the requested capacity.
     Alloc(AllocError),
 }
@@ -128,6 +132,7 @@ impl TimerToken {
         if generation == 0 {
             return None;
         }
+
         match NonZeroU64::new(((generation as u64) << 32) | (index as u64)) {
             Some(nz) => Some(Self(nz)),
             None => None,
@@ -153,6 +158,7 @@ impl TimerToken {
         if (raw >> 32) == 0 {
             return None;
         }
+
         match NonZeroU64::new(raw) {
             Some(nz) => Some(Self(nz)),
             None => None,
@@ -190,10 +196,13 @@ type RawHeads = [[u32; SLOTS_PER_LEVEL]; NUM_LEVELS];
 /// [`TimerWheel::pop_next`] / [`TimerWheel::pop_up_to`].
 pub struct TimerWheel<'a, T = ()> {
     entries: &'a mut [WheelEntry<T>],
+
     /// Stores `head_idx + 1` (`0` means empty) so `Arena::alloc_zeroed` initializes in `O(1)`.
     heads: &'a mut RawHeads,
+
     /// Stores `tail_idx + 1` (`0` means empty) for FIFO insertion & cascade order.
     tails: &'a mut RawHeads,
+
     occupied: [u64; NUM_LEVELS],
     overflow_head: u32,
     overflow_tail: u32,
@@ -262,6 +271,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if tick_nanos == 0 {
             return Err(TimerWheelError::ZeroTick);
         }
+
         if capacity == NONE_IDX {
             return Err(TimerWheelError::Alloc(AllocError::LayoutOverflow));
         }
@@ -289,10 +299,12 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                 payload: sentinel,
             },
         )?;
+
         let heads_slice = arena.alloc_zeroed::<RawHeads>(1)?;
         let Some(heads) = heads_slice.first_mut() else {
             return Err(TimerWheelError::Alloc(AllocError::OutOfMemory));
         };
+
         let tails_slice = arena.alloc_zeroed::<RawHeads>(1)?;
         let Some(tails) = tails_slice.first_mut() else {
             return Err(TimerWheelError::Alloc(AllocError::OutOfMemory));
@@ -376,6 +388,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if (generation & 1) == 0 {
             return false;
         }
+
         self.entries
             .get(idx as usize)
             .is_some_and(|entry| entry.generation == generation)
@@ -388,6 +401,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if (generation & 1) == 0 {
             return None;
         }
+
         let entry = self.entries.get(idx as usize)?;
         if entry.generation == generation {
             Some(Instant::from_nanos(entry.deadline_ns))
@@ -408,6 +422,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             if self.initialized >= self.capacity {
                 return Err(CapError);
             }
+
             let idx = self.initialized;
             self.initialized = idx.wrapping_add(1);
             (idx, 1)
@@ -416,6 +431,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             let Some(slot_ref) = self.entries.get(idx as usize) else {
                 return Err(CapError);
             };
+
             self.free_head = slot_ref.next;
             (idx, slot_ref.generation.wrapping_add(1))
         };
@@ -427,6 +443,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         let Some(entry_mut) = self.entries.get_mut(idx as usize) else {
             return Err(CapError);
         };
+
         *entry_mut = WheelEntry {
             deadline_ns: deadline.as_nanos(),
             prev: NONE_IDX,
@@ -454,6 +471,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if (generation & 1) == 0 {
             return None;
         }
+
         let entry = *self.entries.get(idx as usize)?;
         if entry.generation != generation {
             return None;
@@ -477,6 +495,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if self.len == 0 {
             return 0;
         }
+
         let high = self.initialized as usize;
         let mut removed = 0usize;
         for idx in 0..high {
@@ -487,12 +506,14 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                     None
                 }
             });
+
             if let Some(tok) = hit
                 && self.cancel_take(tok).is_some()
             {
                 removed = removed.wrapping_add(1);
             }
         }
+
         removed
     }
 
@@ -503,18 +524,22 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if self.is_empty() {
             return None;
         }
+
         loop {
             let occ0 = self.occupied[0];
             if occ0 != 0 {
                 let slot = occ0.trailing_zeros() as usize;
                 let slot_tick = (self.current_tick & !63) | (slot as u64);
                 self.current_tick = slot_tick;
+
                 if let Some((dl, payload)) = self.pop_level0_slot_head(slot) {
                     if dl > self.now {
                         self.now = dl;
                     }
+
                     return Some((dl, payload));
                 }
+
                 continue;
             }
 
@@ -545,6 +570,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if limit < self.now {
             return None;
         }
+
         let limit_tick = self.to_tick(limit.as_nanos());
         if self.is_empty() {
             self.now = limit;
@@ -562,8 +588,10 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                         if dl > self.now {
                             self.now = dl;
                         }
+
                         return Some((dl, payload));
                     }
+
                     continue;
                 }
 
@@ -572,8 +600,10 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                     if dl > self.now {
                         self.now = dl;
                     }
+
                     return Some((dl, payload));
                 }
+
                 self.now = limit;
                 return None;
             }
@@ -610,18 +640,22 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if self.is_empty() {
             return None;
         }
+
         let occ0 = self.occupied[0];
         if occ0 == 0 {
             return None;
         }
+
         let slot0 = occ0.trailing_zeros() as usize;
         if slot_base_tick(self.current_tick, 0, slot0) != self.current_tick {
             return None;
         }
+
         let raw = self.heads.first()?.get(slot0).copied()?;
         if raw == 0 {
             return None;
         }
+
         let head = (raw - 1) as usize;
         let entry = self.entries.get(head)?;
         if entry.deadline_ns <= self.now.as_nanos() {
@@ -642,6 +676,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             let Some(&mask_init) = self.occupied.get(level) else {
                 continue;
             };
+
             let mut mask = mask_init;
             while mask != 0 {
                 let slot = mask.trailing_zeros() as usize;
@@ -667,6 +702,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                     let Some(entry) = self.entries.get(cur as usize) else {
                         break;
                     };
+
                     let next = entry.next;
                     let generation = entry.generation;
                     self.release_slot(cur, generation);
@@ -681,10 +717,12 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         self.overflow_head = NONE_IDX;
         self.overflow_tail = NONE_IDX;
         self.min_overflow_tick = u64::MAX;
+
         while cur != NONE_IDX {
             let Some(entry) = self.entries.get(cur as usize) else {
                 break;
             };
+
             let next = entry.next;
             let generation = entry.generation;
             self.release_slot(cur, generation);
@@ -708,10 +746,12 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             let Some(entry) = self.entries.get(cursor as usize) else {
                 break;
             };
+
             best = Some(match best {
                 Some(cur) if cur <= entry.deadline_ns => cur,
                 _ => entry.deadline_ns,
             });
+
             cursor = entry.next;
         }
 
@@ -751,17 +791,20 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                         self.advance_now_floor(slot_tick);
                         return emitted;
                     }
+
                     // Every node in this bucket has `deadline < (slot_tick + 1) * tick <= now`.
                     let Some(rem) = out_expired.get_mut(emitted..) else {
                         self.advance_now_floor(slot_tick);
                         return emitted;
                     };
+
                     let (n, finished_bucket) = self.drain_level0_slot_all(slot, rem);
                     emitted += n;
                     if !finished_bucket {
                         self.advance_now_floor(slot_tick);
                         return emitted;
                     }
+
                     continue;
                 }
 
@@ -769,10 +812,12 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                 let rem = out_expired.get_mut(emitted..).unwrap_or(&mut []);
                 let (n, finished_bucket) = self.drain_level0_slot_le(slot, now.as_nanos(), rem);
                 emitted += n;
+
                 if !finished_bucket {
                     self.advance_now_floor(slot_tick);
                     return emitted;
                 }
+
                 self.now = now;
                 return emitted;
             }
@@ -812,6 +857,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         let Some(entry_mut) = self.entries.get_mut(idx as usize) else {
             return;
         };
+
         if cur_gen == u32::MAX {
             // Retire slot permanently after 2^31 cycles so generation never wraps.
             entry_mut.generation = 0;
@@ -858,6 +904,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             {
                 *cell = if head == NONE_IDX { 0 } else { head + 1 };
             }
+
             if let Some(mask) = self.occupied.get_mut(lvl) {
                 let bit = 1u64 << slot_idx;
                 if head == NONE_IDX {
@@ -915,16 +962,19 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                     *t = idx_plus1;
                     prev
                 });
+
             let old_tail = if old_tail_raw == 0 {
                 NONE_IDX
             } else {
                 old_tail_raw.wrapping_sub(1)
             };
+
             if let Some(entry) = self.entries.get_mut(idx as usize) {
                 entry.prev = old_tail;
                 entry.next = NONE_IDX;
                 entry.packed_loc = packed_loc;
             }
+
             if old_tail == NONE_IDX {
                 if let Some(h) = self
                     .heads
@@ -933,12 +983,14 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                 {
                     *h = idx_plus1;
                 }
+
                 if let Some(mask) = self.occupied.get_mut(lvl) {
                     *mask |= 1u64 << slot_idx;
                 }
             } else if let Some(prev_tail) = self.entries.get_mut(old_tail as usize) {
                 prev_tail.next = idx;
             }
+
             return;
         }
 
@@ -948,11 +1000,13 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             entry.next = NONE_IDX;
             entry.packed_loc = packed_loc;
         }
+
         if old_tail == NONE_IDX {
             self.overflow_head = idx;
         } else if let Some(prev_tail) = self.entries.get_mut(old_tail as usize) {
             prev_tail.next = idx;
         }
+
         self.overflow_tail = idx;
         if target_tick < self.min_overflow_tick {
             self.min_overflow_tick = target_tick;
@@ -966,6 +1020,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             self.occupied[0] &= !(1u64 << slot);
             return None;
         }
+
         let head = raw.wrapping_sub(1);
         let entry = *self.entries.get(head as usize)?;
         let next = entry.next;
@@ -977,10 +1032,12 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                 next.wrapping_add(1)
             };
         }
+
         if next == NONE_IDX {
             if let Some(t_cell) = self.tails[0].get_mut(slot) {
                 *t_cell = 0;
             }
+
             self.occupied[0] &= !(1u64 << slot);
         } else if let Some(next_entry) = self.entries.get_mut(next as usize) {
             next_entry.prev = NONE_IDX;
@@ -1002,16 +1059,19 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             let Some(entry) = self.entries.get(cur as usize) else {
                 break;
             };
+
             if entry.deadline_ns <= limit_ns && entry.deadline_ns < best_ns {
                 best_ns = entry.deadline_ns;
                 best_idx = cur;
             }
+
             cur = entry.next;
         }
 
         if best_idx == NONE_IDX {
             return None;
         }
+
         let entry = *self.entries.get(best_idx as usize)?;
         self.unlink_node(entry.prev, entry.next, 0, slot_u8);
         self.release_slot(best_idx, entry.generation);
@@ -1030,6 +1090,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                 }
             }
         }
+
         self.overflow_head
     }
 
@@ -1039,6 +1100,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         if mask == 0 {
             return None;
         }
+
         let slot = mask.trailing_zeros() as usize;
         let tick = slot_base_tick(self.current_tick, 0, slot);
         if tick <= target_tick {
@@ -1058,8 +1120,10 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                 let base_tick = slot_base_tick(self.current_tick, level, slot);
                 return Some((level, slot, base_tick));
             }
+
             level += 1;
         }
+
         None
     }
 
@@ -1074,10 +1138,13 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                 if base_tick <= target_tick {
                     return Some((level, slot, base_tick));
                 }
+
                 return None;
             }
+
             level += 1;
         }
+
         None
     }
 
@@ -1094,6 +1161,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
                 cur = NONE_IDX;
                 break;
             };
+
             let next = entry.next;
             let generation = entry.generation;
 
@@ -1114,6 +1182,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
         } else if let Some(new_head) = self.entries.get_mut(cur as usize) {
             new_head.prev = NONE_IDX;
         }
+
         self.set_head(0, slot_u8, cur);
 
         (emitted, cur == NONE_IDX)
@@ -1136,6 +1205,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             let Some(entry) = self.entries.get(cur as usize) else {
                 break;
             };
+
             let deadline_ns = entry.deadline_ns;
             let prev = entry.prev;
             let next = entry.next;
@@ -1192,6 +1262,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             let Some(entry) = self.entries.get(cursor as usize) else {
                 break;
             };
+
             let deadline_ns = entry.deadline_ns;
             let next = entry.next;
 
@@ -1200,6 +1271,7 @@ impl<'a, T: Copy> TimerWheel<'a, T> {
             } else {
                 self.tick_div.div(deadline_ns)
             };
+
             let (new_level, new_slot) = locate_bucket(cur_tick, target_tick);
             self.link_tail(cursor, new_level, new_slot, target_tick);
             cursor = next;
@@ -1218,6 +1290,7 @@ const fn locate_bucket(current_tick: u64, target_tick: u64) -> (u8, u8) {
     if xor < 64 {
         return (0, (target_tick & 63) as u8);
     }
+
     let msb = xor.ilog2();
     let level = (msb / 6) as usize;
 

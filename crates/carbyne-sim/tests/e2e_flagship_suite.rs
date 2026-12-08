@@ -64,6 +64,7 @@ fn make_key(idx: usize) -> KvKey {
     let Some(k) = KvKey::from_slice(bb.as_bytes()) else {
         fail(10, b"make_key failed");
     };
+
     k
 }
 
@@ -73,11 +74,13 @@ fn make_val(idx: usize, round: u32, out: &mut [u8; 32]) -> usize {
     let mut bb = ByteBuf::from_uninit_slice(&mut raw);
     let _ = write!(bb, "bal_{idx:03}_r{round}");
     let n = bb.len().min(32);
+
     if let Some(d) = out.get_mut(..n)
         && let Some(s) = bb.as_bytes().get(..n)
     {
         d.copy_from_slice(s);
     }
+
     n
 }
 
@@ -106,6 +109,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     ) else {
         fail(11, b"WalRecord::new failed");
     };
+
     let mut sec = [0u8; WAL_SECTOR_BYTES];
     let csum1 = r1.encode_into_sector(&mut sec);
 
@@ -114,6 +118,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     else {
         fail(12, b"WalRecord::decode_sector valid failed");
     };
+
     if dec1 != r1 || got_csum != csum1 {
         fail(13, b"WalRecord roundtrip mismatch");
     }
@@ -123,11 +128,13 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     {
         fail(14, b"expected MisdirectedIdentity on wrong node_id");
     }
+
     if WalRecord::decode_sector(&sec, cluster_id, 0, 1, 512, 1, GENESIS_CHAIN_SEED)
         != Err(WalVerifyError::MisdirectedOffset)
     {
         fail(15, b"expected MisdirectedOffset on wrong byte_offset");
     }
+
     if WalRecord::decode_sector(&sec, cluster_id, 0, 1, 0, 2, GENESIS_CHAIN_SEED)
         != Err(WalVerifyError::BrokenHashChain)
     {
@@ -141,6 +148,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     {
         fail(17, b"expected ChecksumMismatch on 1-bit flip");
     }
+
     let mut torn_sec = sec;
     torn_sec[448..].fill(0);
     if WalRecord::decode_sector(&torn_sec, cluster_id, 0, 1, 0, 1, GENESIS_CHAIN_SEED)
@@ -148,6 +156,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     {
         fail(18, b"expected ChecksumMismatch on zeroed sub-sector tail");
     }
+
     let zero_sec = [0u8; WAL_SECTOR_BYTES];
     if WalRecord::decode_sector(&zero_sec, cluster_id, 0, 1, 0, 1, GENESIS_CHAIN_SEED)
         != Err(WalVerifyError::ZeroTail)
@@ -158,9 +167,11 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     let Ok(mut sm_a) = KvStateMachine::new_in(arena, 16, 16, 0x1234_5678) else {
         fail(20, b"KvStateMachine A alloc failed");
     };
+
     let Ok(mut sm_b) = KvStateMachine::new_in(arena, 16, 16, 0x8765_4321) else {
         fail(21, b"KvStateMachine B alloc failed");
     };
+
     let Some(r2) = WalRecord::new(
         cluster_id,
         0,
@@ -177,6 +188,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     ) else {
         fail(22, b"WalRecord r2 failed");
     };
+
     // Duplicate retry of `(client_id = 42, client_seq = 100)` must return original LSN `1` and not overwrite!
     let Some(r3_dup) = WalRecord::new(
         cluster_id,
@@ -198,9 +210,11 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     if sm_a.apply(&r1) != Ok(1) || sm_a.apply(&r2) != Ok(2) || sm_a.apply(&r3_dup) != Ok(1) {
         fail(24, b"KvStateMachine apply / dedup failed");
     }
+
     if sm_a.get(k1.as_bytes()) != Some((b"alpha_val".as_slice(), 1)) {
         fail(25, b"dedup failed to preserve original value");
     }
+
     // Non-consecutive LSN gap (`lsn = 5` when `applied_lsn = 3`) must return `Err(Errno::EINVAL)`.
     let Some(r_gap) = WalRecord::new(
         cluster_id,
@@ -218,6 +232,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     ) else {
         fail(25, b"WalRecord r_gap failed");
     };
+
     if sm_a.apply(&r_gap) != Err(Errno::EINVAL) {
         fail(25, b"expected EINVAL on non-consecutive LSN gap");
     }
@@ -225,9 +240,11 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     let Ok(pool) = arena.carve_io_pool(IoPoolConfig::page_4k(4, 4096)) else {
         fail(26, b"carve_io_pool failed");
     };
+
     let Some(mut cbuf) = pool.acquire_one() else {
         fail(27, b"acquire cbuf failed");
     };
+
     if sm_a
         .encode_checkpoint(cluster_id, 0, 1, csum1, &mut cbuf)
         .is_err()
@@ -235,9 +252,11 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     {
         fail(28, b"encode_checkpoint failed");
     }
+
     if sm_b.load_checkpoint(cbuf.as_slice(), cluster_id, 0, 1) != Ok(csum1) {
         fail(29, b"load_checkpoint failed");
     }
+
     if sm_a.canonical_digest() != sm_b.canonical_digest()
         || sm_b.check_dedup(42, 100) != Some(1)
         || sm_b.applied_term() != 3
@@ -247,11 +266,13 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
             b"canonical_digest or dedup mismatch after checkpoint load",
         );
     }
+
     // Corrupted checkpoint must fail without clearing existing `sm_b` state.
     let mut bad_ckpt = [0u8; 1024];
     let ck_len = cbuf.len().min(bad_ckpt.len());
     bad_ckpt[..ck_len].copy_from_slice(&cbuf.as_slice()[..ck_len]);
     bad_ckpt[72] ^= 0xFF;
+
     if sm_b
         .load_checkpoint(&bad_ckpt[..ck_len], cluster_id, 0, 1)
         .is_ok()
@@ -263,12 +284,14 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     let Some(mut w_frame) = RpcFrame::new_wire_req(RpcOp::Put, 7, 99, k1, b"wire_payload") else {
         fail(31, b"new_wire_req failed");
     };
+
     w_frame.term = 0x0001_0002_0003_0004;
     let mut coalesced = [0u8; 512];
     cbuf.clear();
     let Ok(w_len) = w_frame.encode_wire(&mut cbuf) else {
         fail(32, b"encode_wire failed");
     };
+
     coalesced[..w_len].copy_from_slice(cbuf.as_slice());
 
     let http_raw = b"PUT /kv/acct_002 HTTP/1.1\r\nHost: carbyne\r\nX-Client-Id: 9\r\nX-Request-Id: 55\r\nContent-Length: 12\r\n\r\nhttp_payload";
@@ -281,6 +304,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
         if acc.push(&[byte]).is_err() {
             fail(33, b"StreamAccum::push failed");
         }
+
         while let DecodePoll::Frame { frame, consumed } = try_decode_request_stream(acc.as_bytes())
         {
             acc.consume(consumed);
@@ -305,6 +329,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
             }
         }
     }
+
     if decoded_count != 2 || !acc.as_bytes().is_empty() {
         fail(36, b"expected exact 2 coalesced frames from 1B stream");
     }
@@ -317,6 +342,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
     if resp_frame.encode_http_response(3, &mut cbuf).is_err() {
         fail(37, b"encode_http_response failed");
     }
+
     let mut resp_acc = StreamAccum::new();
     let mut got_resp = None;
     for &b in cbuf.as_slice() {
@@ -326,12 +352,15 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
             got_resp = Some(r);
         }
     }
+
     let Some(r) = got_resp else {
         fail(38, b"1B HTTP response decode failed");
     };
+
     if r.status_code != 201 || r.served_shard != 3 || r.req_id != 777 || r.lsn != 19 {
         fail(39, b"HTTP response header metadata mismatch");
     }
+
     // Verify strict HTTP smuggling defenses (`Content-Length` hex/underscores/duplicates and `Transfer-Encoding`).
     for smuggling in [
         &b"PUT /kv/a HTTP/1.1\r\nContent-Length: 0x4\r\n\r\ntest"[..],
@@ -343,6 +372,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
             fail(39, b"expected ProtocolError on invalid HTTP framing header");
         }
     }
+
     drop(cbuf);
 }
 
@@ -377,39 +407,51 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
     let Ok(mut sim) = SimEngine::new_in(arena, cfg) else {
         fail(42, b"SimEngine alloc for edge cases failed");
     };
+
     let Ok(d1) = sim.open_node_root_dir(0) else {
         fail(42, b"open d1 failed");
     };
+
     let Ok(d2) = sim.open_node_root_dir(0) else {
         fail(42, b"open d2 failed");
     };
+
     let Ok(d3) = sim.open_node_root_dir(0) else {
         fail(42, b"open d3 failed");
     };
+
     let Ok(d4) = sim.open_node_root_dir(0) else {
         fail(42, b"open d4 failed");
     };
+
     let Ok(w_sub_a) = arena.split(64 * 1024, Align::PAGE_4K) else {
         fail(42, b"split w_sub_a failed");
     };
+
     let Ok(w_sub_b) = arena.split(64 * 1024, Align::PAGE_4K) else {
         fail(42, b"split w_sub_b failed");
     };
+
     let Ok(w_sub_c) = arena.split(64 * 1024, Align::PAGE_4K) else {
         fail(42, b"split w_sub_c failed");
     };
+
     let Ok(c_a) = arena.alloc_val(RefCell::new(w_sub_a)) else {
         fail(42, b"alloc c_a failed");
     };
+
     let Ok(c_b) = arena.alloc_val(RefCell::new(w_sub_b)) else {
         fail(42, b"alloc c_b failed");
     };
+
     let Ok(c_c) = arena.alloc_val(RefCell::new(w_sub_c)) else {
         fail(42, b"alloc c_c failed");
     };
+
     let Ok(edge_done_mut) = arena.alloc_val(Cell::new(false)) else {
         fail(42, b"alloc edge_done failed");
     };
+
     let edge_done: &_ = edge_done_mut;
     let Some((ctx, pool)) = sim.shard_handles(0, ShardId::ZERO) else {
         fail(42, b"shard_handles failed");
@@ -425,6 +467,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                 g.split(rem, Align::PAGE_4K)
                     .unwrap_or_else(|_| fail(43, b"split a"))
             };
+
             let Ok(mut wal) = ShardWalEngine::open_or_recover_in(
                 &mut sub, ctx, pool, d1, cluster_id, 0, 0, 32, None,
             )
@@ -432,9 +475,11 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             else {
                 fail(43, b"open wal a failed");
             };
+
             let Some(mut buf) = pool.acquire_one() else {
                 fail(43, b"acquire buf failed");
             };
+
             let n_wal_entries = if cfg!(miri) { 3usize } else { 16usize };
             for i in 0..n_wal_entries {
                 let k = make_key(i);
@@ -457,6 +502,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                     fail(43, b"append committed_v failed");
                 }
             }
+
             let snap_lsn = n_wal_entries as u64;
             let conflict_lsn = snap_lsn + 1;
             // Write checkpoint and compact WAL.
@@ -465,6 +511,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             if ps.is_err() {
                 fail(43, b"multi-chunk persist_installed_snapshot failed");
             }
+
             // Prepare uncommitted `conflict_lsn` in term 2, then overwrite with term 3.
             let k_conf = make_key(n_wal_entries + 1);
             let (p_old, b4) = wal
@@ -485,6 +532,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             if p_old.map(|(rec, _)| rec.lsn) != Ok(conflict_lsn) {
                 fail(44, b"prepare stale conflict LSN failed");
             }
+
             let Some(new_rec) = WalRecord::new(
                 cluster_id,
                 0,
@@ -501,6 +549,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             ) else {
                 fail(44, b"WalRecord new_rec failed");
             };
+
             let (ov_res, b5) = wal
                 .append_replica_record(ctx, buf, new_rec, false, None)
                 .await;
@@ -508,11 +557,13 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             if ov_res != Ok(conflict_lsn) || wal.commit_up_to(3, conflict_lsn) != Ok(conflict_lsn) {
                 fail(44, b"conflicting follower suffix overwrite failed");
             }
+
             if wal.state.get(k_conf.as_bytes())
                 != Some((b"new_leader_winner".as_slice(), conflict_lsn))
             {
                 fail(44, b"in-memory state did not reflect overwritten LSN");
             }
+
             // Append `conflict_lsn + 1` so WAL has sectors 0 and 1 after compacted checkpoint:
             let k_next = make_key(n_wal_entries + 2);
             let (p18, b6) = wal
@@ -533,6 +584,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             if p18.is_err() {
                 fail(44, b"append next LSN failed");
             }
+
             wal.close(ctx).await;
         }
 
@@ -544,6 +596,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                 g.split(rem, Align::PAGE_4K)
                     .unwrap_or_else(|_| fail(45, b"split b"))
             };
+
             let Ok(wal) = ShardWalEngine::open_or_recover_in(
                 &mut sub, ctx, pool, d2, cluster_id, 0, 0, 32, None,
             )
@@ -551,9 +604,11 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             else {
                 fail(45, b"recover multi-chunk checkpoint + compacted WAL failed");
             };
+
             let n_wal_entries = if cfg!(miri) { 3usize } else { 16usize };
             let snap_lsn = n_wal_entries as u64;
             let conflict_lsn = snap_lsn + 1;
+
             if wal.state.get(make_key(n_wal_entries + 1).as_bytes())
                 != Some((b"new_leader_winner".as_slice(), conflict_lsn))
                 || wal.state.get(make_key(n_wal_entries - 1).as_bytes())
@@ -566,6 +621,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                     b"recovered state after multi-chunk checkpoint + conflict overwrite mismatch",
                 );
             }
+
             wal.close(ctx).await;
         }
 
@@ -575,6 +631,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             let Some(mut buf) = pool.acquire_one() else {
                 fail(46, b"acquire buf for mid-log corruption failed");
             };
+
             let how = OpenHow::new(
                 OpenFlags::RDWR,
                 FileMode::PRIVATE_FILE,
@@ -588,6 +645,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
             let Ok(wf) = fo else {
                 fail(46, b"open wal_0.log for mid-log corruption failed");
             };
+
             buf.clear();
             let _ = buf.put_slice(&[0xEE; 16]);
             let (_, b2) = ctx.write_all_at(&wf, 128, buf, None).await;
@@ -601,6 +659,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                 g.split(rem, Align::PAGE_4K)
                     .unwrap_or_else(|_| fail(46, b"split c"))
             };
+
             if !matches!(
                 ShardWalEngine::open_or_recover_in(
                     &mut sub, ctx, pool, d4, cluster_id, 0, 0, 32, None,
@@ -614,8 +673,10 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                 );
             }
         }
+
         edge_done.set(true);
     });
+
     let _ = sim.run_until(carbyne_time::Instant::from_nanos(50_000_000), 10_000);
     if !edge_done.get() {
         fail(
@@ -634,12 +695,14 @@ fn verify_flagship_sim_campaign(quick: bool) {
     } else {
         24
     };
+
     let mut cfg = SwarmCampaignConfig::new(Seed::from_u64(0x8200_F1A6_5810_0001), seeds);
     cfg.arena_bytes = if cfg!(miri) {
         4 * 1024 * 1024
     } else {
         8 * 1024 * 1024
     };
+
     cfg.aslr_canary_every = if cfg!(miri) { 0 } else { 6 };
     let chaos_ms = if cfg!(miri) { 2 } else { 15 };
     let shards_per_node = if cfg!(miri) { 1u16 } else { 2u16 };
@@ -647,6 +710,7 @@ fn verify_flagship_sim_campaign(quick: bool) {
     let res = SwarmRunner::run_campaign(cfg, |arena, seed, profile, filter| {
         run_flagship_seed(arena, seed, profile, filter, 3, shards_per_node, chaos_ms)
     });
+
     if res.is_err() {
         fail(40, b"SwarmRunner flagship 3x2 campaign failed");
     }
@@ -655,6 +719,7 @@ fn verify_flagship_sim_campaign(quick: bool) {
         let s3 = Seed::from_u64(0x8200_3333_AAAA_BBBB);
         let mut rng = Rng::from_seed(s3);
         let prof = SwarmProfile::from_swarm_rng(&mut rng);
+
         if SwarmRunner::verify_dual_arena_canary(s3, prof, 10 * 1024 * 1024, |arena, seed, p, f| {
             run_flagship_seed(arena, seed, p, f, 3, 3, 15)
         })
@@ -708,8 +773,10 @@ fn cleanup_flagship_dir(dir_path: &[u8], n_shards: u16) {
                 let _ = carbyne_io::unlink_at_sync(dfd, &nb[..l], carbyne_path::UnlinkFlags::NONE);
             }
         }
+
         let _ = carbyne_sys::sys::close_fd(raw_fd);
     }
+
     let _ = carbyne_io::unlink_at_sync(
         DirFd::AT_FDCWD,
         dir_path,
@@ -727,17 +794,20 @@ async fn hw_execute_local_op<'s>(
     let served = ctx.shard_id().as_u16();
     let wal_mu = st_cell.borrow().wal_mu;
     let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(2_000));
+
     match frame.op {
         RpcOp::Get => {
             let Ok(guard) = wal_mu.lock(ctx, dl).await else {
                 return (RpcStatus::Overloaded, served, 0, buf);
             };
+
             buf.clear();
             let found = guard.as_ref().and_then(|wal| {
                 let (v, lsn) = wal.state.get(frame.key.as_bytes())?;
                 let _ = buf.put_slice(v);
                 Some(lsn)
             });
+
             drop(guard);
             if let Some(lsn) = found {
                 (RpcStatus::Ok, served, lsn, buf)
@@ -749,14 +819,17 @@ async fn hw_execute_local_op<'s>(
             let Ok(mut guard) = wal_mu.lock(ctx, dl).await else {
                 return (RpcStatus::Overloaded, served, 0, buf);
             };
+
             let Some(wal) = guard.as_mut() else {
                 return (RpcStatus::Overloaded, served, 0, buf);
             };
+
             let op_kind = if frame.op == RpcOp::Delete {
                 WalOpKind::Delete
             } else {
                 WalOpKind::Put
             };
+
             let term = wal.current_term().max(1);
             let (res, mut b2) = wal
                 .append_and_sync(
@@ -773,6 +846,7 @@ async fn hw_execute_local_op<'s>(
                 )
                 .await;
             drop(guard);
+
             match res {
                 Ok((rec, _)) => {
                     b2.clear();
@@ -781,6 +855,7 @@ async fn hw_execute_local_op<'s>(
                     } else {
                         RpcStatus::Ok
                     };
+
                     (code, served, rec.lsn, b2)
                 }
                 Err(_) => (RpcStatus::InternalError, served, 0, b2),
@@ -809,12 +884,14 @@ async fn hw_dispatch_request<'s>(
         let _ = buf.put_slice(b"OK");
         return (RpcStatus::Ok, ctx.shard_id().as_u16(), 0, buf);
     }
+
     let owner = if n_shards <= 1 {
         ShardId::ZERO
     } else {
         ctx.topology()
             .shard_for_hash(route_key_hash(frame.key.as_bytes()))
     };
+
     if owner == ctx.shard_id() {
         return hw_execute_local_op(ctx, st_cell, frame, buf).await;
     }
@@ -850,6 +927,7 @@ async fn hw_dispatch_request<'s>(
         let Some(fresh) = pool.acquire_one() else {
             fail(50, b"IoPool exhausted after failed SMP send");
         };
+
         return (RpcStatus::Overloaded, ctx.shard_id().as_u16(), 0, fresh);
     }
 
@@ -863,6 +941,7 @@ async fn hw_dispatch_request<'s>(
                 return core::task::Poll::Ready(done);
             }
         }
+
         core::task::Poll::Pending
     })
     .await;
@@ -888,6 +967,7 @@ async fn hw_handle_conn<'s>(
         let _ = ctx.close_raw(conn.into_raw(), None).await;
         return;
     };
+
     let Some(mut buf) = pool.acquire_one() else {
         let _ = ctx.close_raw(conn.into_raw(), None).await;
         return;
@@ -906,12 +986,14 @@ async fn hw_handle_conn<'s>(
             let mut resp = frame;
             resp.status = status;
             resp.lsn = lsn;
+
             if status == RpcStatus::Ok && frame.op == RpcOp::Get {
                 let vlen = buf.len().min(MAX_VAL_LEN);
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     resp.val_len = vlen as u16;
                 }
+
                 resp.val[..vlen].copy_from_slice(&buf.as_slice()[..vlen]);
             } else if frame.op == RpcOp::Health {
                 resp.val_len = 2;
@@ -926,11 +1008,13 @@ async fn hw_handle_conn<'s>(
             } else {
                 resp.encode_wire(&mut buf).is_ok()
             };
+
             if !ok {
                 drop(buf);
                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                 return;
             }
+
             let (s_res, b_next) = ctx
                 .send_all(&conn, buf, Deadline::after(ctx.now(), t_2s))
                 .await;
@@ -947,6 +1031,7 @@ async fn hw_handle_conn<'s>(
             .recv_some(&conn, buf, Deadline::after(ctx.now(), t_2s))
             .await;
         buf = b_rx;
+
         match r_res {
             Ok(0) | Err(_) => break,
             Ok(n) => {
@@ -956,6 +1041,7 @@ async fn hw_handle_conn<'s>(
             }
         }
     }
+
     drop(buf);
     let _ = ctx.close_raw(conn.into_raw(), None).await;
 }
@@ -976,12 +1062,14 @@ async fn hw_smp_router<'s>(
                     let st = st_cell.borrow();
                     (st.gate, st.wal_mu)
                 };
+
                 gate.close(ctx).await;
                 if let Ok(mut wg) = wal_mu.lock(ctx, None).await
                     && let Some(wal) = wg.take()
                 {
                     wal.close(ctx).await;
                 }
+
                 break;
             }
             FlagshipSmpMsg::ForwardReq {
@@ -1001,9 +1089,11 @@ async fn hw_smp_router<'s>(
                     smp.return_foreign_buf(payload_buf);
                     continue;
                 };
+
                 let mut val = [0u8; MAX_VAL_LEN];
                 let vlen = payload_buf.len().min(MAX_VAL_LEN);
                 val[..vlen].copy_from_slice(&payload_buf.as_slice()[..vlen]);
+
                 #[allow(clippy::cast_possible_truncation)]
                 let frame = RpcFrame {
                     is_http: false,
@@ -1018,6 +1108,7 @@ async fn hw_smp_router<'s>(
                     val_len: vlen as u16,
                     val,
                 };
+
                 let (status, served, out_lsn, out_local) =
                     hw_execute_local_op(ctx, st_cell, &frame, local_buf).await;
                 payload_buf.clear();
@@ -1055,6 +1146,7 @@ async fn hw_smp_router<'s>(
                         None
                     }
                 };
+
                 if let Some(tk) = wake_key {
                     let _ = ctx.wake_task_key(tk);
                 }
@@ -1079,11 +1171,13 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
     } else {
         probed.num_shards().clamp(2, 4)
     };
+
     let use_topo = if probed.num_shards() >= n_shards {
         probed
     } else {
         TopologyMap::uniform(n_shards)
     };
+
     let pin = !quick_vm && probed.num_shards() >= n_shards;
 
     let pid = carbyne_sys::sys::current_pid();
@@ -1118,6 +1212,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
         cleanup_flagship_dir(dir_path, n_shards);
         fail(62, b"expected OsFd listener");
     };
+
     let shared_listener_fd = AtomicI32::new(l_os_fd.as_raw());
 
     let shared_dir_fds: [AtomicI32; 8] = [const { AtomicI32::new(-1) }; 8];
@@ -1127,6 +1222,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
             cleanup_flagship_dir(dir_path, n_shards);
             fail(63, b"open_dir_sync shard dir failed");
         };
+
         if let RawIoHandle::OsFd(dfd) = dcap.into_raw() {
             slot.store(dfd.as_raw(), Ordering::Release);
         }
@@ -1164,6 +1260,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
             if raw_dfd < 0 {
                 return Err(Errno::EBADF);
             }
+
             let shard_dir = DirCap::from_raw(RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(raw_dfd)));
 
             let pending = SlotMap::new_in(rt.arena_mut(), 32).map_err(|_| Errno::ENOMEM)?;
@@ -1208,6 +1305,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     g.split(rem, Align::PAGE_4K)
                         .unwrap_or_else(|_| fail(64, b"wal_arena split failed"))
                 };
+
                 let Ok(wal) = ShardWalEngine::open_or_recover_in(
                     &mut sub,
                     ctx,
@@ -1226,10 +1324,12 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                         b"ShardWalEngine::open_or_recover_in failed on LinuxUring",
                     );
                 };
+
                 if let Ok(mut wg) = wal_mu.lock(ctx, None).await {
                     *wg = Some(wal);
                 }
             });
+
             let _ = rt.run_until_done()?;
 
             // Spawn SMP router on every shard in `RealtimeRpc` group:
@@ -1242,10 +1342,12 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     if stop_flag.get() {
                         break;
                     }
+
                     let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(2_000));
                     let Ok(mut wg) = wal_mu.lock(ctx, dl).await else {
                         continue;
                     };
+
                     if let Some(wal) = wg.as_mut()
                         && wal.last_lsn() > 0
                         && let Some(buf) = pool.acquire_one()
@@ -1261,6 +1363,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                 if raw_lfd < 0 {
                     return Err(Errno::EBADF);
                 }
+
                 let listener_cap =
                     TcpListenerCap::from_raw(RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(raw_lfd)));
                 let mut sig_mask = SignalSet::shutdown_and_reload();
@@ -1275,6 +1378,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                         if st_cell.borrow().gate.is_closing() {
                             break;
                         }
+
                         let dl = Deadline::after(ctx.now(), Duration::from_millis_saturating(15));
                         match ctx.accept(&listener_cap, dl).await {
                             Ok(conn) => {
@@ -1295,6 +1399,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                             Err(_) => break,
                         }
                     }
+
                     let _ = ctx.close_raw(listener_cap.into_raw(), None).await;
                 });
 
@@ -1305,15 +1410,18 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     let Some(sbuf) = pool.acquire_one() else {
                         fail(66, b"acquire signal IoBuf failed");
                     };
+
                     let (sres, sbuf_after) = sig_cap.recv_one(ctx, sbuf, None).await;
                     drop(sbuf_after);
                     let _ = ctx.close_raw(sig_cap.into_raw(), None).await;
                     let Ok(info) = sres else {
                         fail(67, b"SignalCap::recv_one failed on LinuxUring");
                     };
+
                     if info.signal != Signal::SIGUSR1 && info.signal != Signal::SIGTERM {
                         fail(68, b"unexpected signal delivered to SignalCap");
                     }
+
                     sig_received.set(true);
                     stop_flag.set(true);
 
@@ -1325,6 +1433,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                             .send(ctx, ShardId::new(peer), FlagshipSmpMsg::Shutdown, None)
                             .await;
                     }
+
                     let _ = ctx.sleep(Duration::from_millis_saturating(15)).await;
 
                     if let Ok(mut wg) = wal_mu.lock(ctx, None).await
@@ -1332,6 +1441,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     {
                         w.close(ctx).await;
                     }
+
                     smp.mesh().request_shutdown();
                 });
 
@@ -1347,6 +1457,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     {
                         fail(69, b"E2E client connect failed");
                     }
+
                     let mut wire_cli = FlagshipClient::new(cli_wire_sock, 1);
                     let mut http_cli = FlagshipClient::new(cli_http_sock, 2);
                     let Some(mut cbuf) = pool.acquire_one() else {
@@ -1360,6 +1471,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     if hz.map(|r| r.status_code) != Ok(200) {
                         fail(71, b"HTTP GET /healthz warmup failed");
                     }
+
                     for warm_i in 0..(n_shards as usize) {
                         let wk = make_key(100 + warm_i);
                         let (wr, b2) = wire_cli
@@ -1369,6 +1481,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                         if wr.map(|f| f.status) != Ok(RpcStatus::Created) {
                             fail(72, b"Wire warmup Put failed");
                         }
+
                         let (dr, b3) = wire_cli
                             .call_wire(ctx, cbuf, RpcOp::Delete, wk, b"", dl)
                             .await;
@@ -1396,6 +1509,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                                 let Ok(pf) = pr else {
                                     fail(74, b"steady-state Wire Put failed");
                                 };
+
                                 if pf.status != RpcStatus::Created || pf.lsn == 0 {
                                     fail(75, b"Wire Put unexpected status");
                                 }
@@ -1407,6 +1521,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                                 let Ok(gf) = gr else {
                                     fail(76, b"steady-state Wire Get failed");
                                 };
+
                                 if gf.status != RpcStatus::Ok || gf.value_bytes() != val_slice {
                                     fail(77, b"Wire Get linearizable value mismatch");
                                 }
@@ -1418,6 +1533,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                                     "/kv/{}",
                                     core::str::from_utf8(key.as_bytes()).unwrap_or("acct_000")
                                 );
+
                                 let mut parr = [0u8; 32];
                                 let plen = pbb.len();
                                 parr[..plen].copy_from_slice(pbb.as_bytes());
@@ -1431,6 +1547,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                                 let Ok(ph) = pr else {
                                     fail(78, b"steady-state HTTP PUT failed");
                                 };
+
                                 if ph.status_code != 201 || ph.lsn == 0 {
                                     fail(79, b"HTTP PUT expected 201 Created");
                                 }
@@ -1442,6 +1559,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                                 let Ok(gh) = gr else {
                                     fail(80, b"steady-state HTTP GET failed");
                                 };
+
                                 if gh.status_code != 200
                                     || &gh.body[..(gh.body_len as usize)] != val_slice
                                 {
@@ -1458,6 +1576,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     if dp.map(|r| r.status_code) != Ok(201) {
                         fail(82, b"HTTP PUT ephemeral_k failed");
                     }
+
                     let (dd, b_dd) = http_cli
                         .call_http(ctx, cbuf, "DELETE", "/kv/ephemeral_k", b"", dl)
                         .await;
@@ -1465,6 +1584,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     if dd.map(|r| r.status_code) != Ok(200) {
                         fail(83, b"HTTP DELETE ephemeral_k failed");
                     }
+
                     let (dg, b_dg) = http_cli
                         .call_http(ctx, cbuf, "GET", "/kv/ephemeral_k", b"", dl)
                         .await;
@@ -1486,6 +1606,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     if send_signal_to_calling_thread(Signal::SIGUSR1).is_err() {
                         fail(85, b"send_signal_to_calling_thread(SIGUSR1) failed");
                     }
+
                     let _ = steady_done_ref;
                 });
 
@@ -1496,6 +1617,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                 if !sig_received.get() {
                     fail(86, b"SignalCap did not observe SIGUSR1 before shutdown");
                 }
+
                 let (d_min, d_maj) = faults_delta.get();
                 if d_maj != 0 || (!quick_vm && d_min != 0) {
                     fail(
@@ -1503,12 +1625,14 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                         b"minor or major page fault occurred during Flagship steady-state soak!",
                     );
                 }
+
                 if pool.available() != pool.capacity() || pool.foreign_in_flight() != 0 {
                     fail(
                         88,
                         b"Shard 0 IoPool or ForeignIoBuf leak after graceful drain!",
                     );
                 }
+
                 {
                     let st = st_cell.borrow();
                     if st.gate.holders() != 0
@@ -1517,6 +1641,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                         fail(89, b"Shard 0 Gate or Semaphore permit leak!");
                     }
                 }
+
                 Ok(u64::from(soak_rounds) * (num_keys as u64))
             } else {
                 let _ = b_warm_ready.wait();
@@ -1529,6 +1654,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                         b"Worker shard IoPool or ForeignIoBuf leak after graceful drain!",
                     );
                 }
+
                 {
                     let st = st_cell.borrow();
                     if st.gate.holders() != 0
@@ -1537,6 +1663,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                         fail(91, b"Worker shard Gate or Semaphore permit leak!");
                     }
                 }
+
                 Ok(1)
             }
         },
@@ -1567,6 +1694,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
             cleanup_flagship_dir(dir_path, n_shards);
             fail(96, b"rec_map failed");
         };
+
         let mut rec_arena = rec_map.arena();
         let rcfg =
             UringReactorConfig::new(ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x8200_BEEF)));
@@ -1574,14 +1702,17 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
             cleanup_flagship_dir(dir_path, n_shards);
             fail(97, b"recovery UringReactor::new_in failed");
         };
+
         let Ok(pool_val) = IoPool::new_in(&mut rec_arena, IoPoolConfig::page_4k(16, 4096)) else {
             cleanup_flagship_dir(dir_path, n_shards);
             fail(98, b"recovery IoPool failed");
         };
+
         let Ok(pool_mut) = rec_arena.alloc_val(pool_val) else {
             cleanup_flagship_dir(dir_path, n_shards);
             fail(99, b"alloc recovery IoPool failed");
         };
+
         let pool: &_ = pool_mut;
         let ctx = reactor.ctx();
 
@@ -1593,10 +1724,12 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                 cleanup_flagship_dir(dir_path, n_shards);
                 fail(93, b"open inj_dir failed");
             };
+
             let _ = reactor.spawn(async move {
                 let Some(mut buf) = pool.acquire_one() else {
                     fail(94, b"acquire inj buf failed");
                 };
+
                 let how = OpenHow::new(
                     OpenFlags::RDWR,
                     FileMode::PRIVATE_FILE,
@@ -1610,18 +1743,21 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                 let Ok(wf) = fo else {
                     fail(95, b"open wal_0.log for torn injection failed");
                 };
+
                 // Find current EOF offset:
                 let mut cur_off = 0u64;
                 loop {
                     buf.clear();
                     let (rr, b2) = ctx.read_at(&wf, cur_off, buf, None).await;
                     buf = b2;
+
                     match rr {
                         Ok(0) => break,
                         Ok(n) => cur_off += n as u64,
                         Err(_) => fail(95, b"read wal_0.log EOF failed"),
                     }
                 }
+
                 buf.clear();
                 let mut torn_garbage = [0xABu8; 200];
                 torn_garbage[0..8].copy_from_slice(&0x5243_4F52_4557_4131u64.to_le_bytes());
@@ -1631,10 +1767,12 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                 if wr.is_err() {
                     fail(95, b"write 200B torn tail failed");
                 }
+
                 let _ = ctx.fsync(&wf, false, None).await;
                 let _ = ctx.close_raw(wf.into_raw(), None).await;
                 let _ = ctx.close_raw(inj_dir.into_raw(), None).await;
             });
+
             let _ = reactor.run_until_done();
         }
 
@@ -1644,10 +1782,12 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                 cleanup_flagship_dir(dir_path, n_shards);
                 fail(100, b"open recovery shard dir failed");
             };
+
             let Ok(sub_wal) = rec_arena.split(64 * 1024, Align::PAGE_4K) else {
                 cleanup_flagship_dir(dir_path, n_shards);
                 fail(101, b"split sub_wal failed");
             };
+
             let Ok(sub_cell) = rec_arena.alloc_val(RefCell::new(sub_wal)) else {
                 cleanup_flagship_dir(dir_path, n_shards);
                 fail(102, b"alloc sub_cell failed");
@@ -1661,6 +1801,7 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                     g.split(rem, Align::PAGE_4K)
                         .unwrap_or_else(|_| fail(103, b"split w_arena failed"))
                 };
+
                 let Ok(wal) = ShardWalEngine::open_or_recover_in(
                     &mut w_arena,
                     ctx,
@@ -1690,16 +1831,20 @@ fn verify_multicore_hardware_flagship_and_crash_recovery(
                         let Some((got_v, got_lsn)) = wal.state.get(key.as_bytes()) else {
                             fail(106, b"committed key missing after disk crash recovery!");
                         };
+
                         if got_v != &exp_val[..vlen] || got_lsn == 0 {
                             fail(107, b"recovered key value mismatch after crash recovery!");
                         }
                     }
                 }
+
                 if wal.state.get(b"ephemeral_k").is_some() {
                     fail(108, b"deleted key resurrected after crash recovery!");
                 }
+
                 wal.close(ctx).await;
             });
+
             if reactor.run_until_done().is_err() {
                 cleanup_flagship_dir(dir_path, n_shards);
                 fail(109, b"recovery reactor.run_until_done failed");
@@ -1728,9 +1873,11 @@ fn main(args: ProcessArgs) -> i32 {
     } else {
         4 * 1024 * 1024
     };
+
     let Ok(mut map) = MemoryMap::with_config(map_bytes, MapConfig::for_page_size(page_size)) else {
         fail(1, b"MemoryMap failed");
     };
+
     let mut arena = map.arena();
 
     verify_wal_state_and_codecs(&mut arena);
@@ -1743,6 +1890,7 @@ fn main(args: ProcessArgs) -> i32 {
         let clock = OsClock::from_args(args);
         verify_multicore_hardware_flagship_and_crash_recovery(&args, clock, quick_vm, allow_enosys);
     }
+
     #[cfg(miri)]
     let _ = (allow_enosys, quick_vm);
 

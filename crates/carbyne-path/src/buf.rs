@@ -36,6 +36,7 @@ impl<'a> PathBuf<'a> {
         if buf.is_empty() {
             return Err(PathError::CapacityExceeded);
         }
+
         let mut inner = ByteBuf::from_uninit_slice(buf);
         inner.put_u8(0).map_err(|_| PathError::CapacityExceeded)?;
         Ok(Self { inner })
@@ -138,6 +139,7 @@ impl<'a> PathBuf<'a> {
         if bytes.len() > self.capacity() {
             return Err(PathError::CapacityExceeded);
         }
+
         self.inner.clear();
         let _ = self.inner.put_slice(bytes);
         let _ = self.inner.put_u8(0);
@@ -159,10 +161,12 @@ impl<'a> PathBuf<'a> {
         if path.is_absolute() {
             return self.set(path);
         }
+
         let add = path.as_bytes();
         if add.is_empty() {
             return Ok(());
         }
+
         let cur_len = self.len();
         let need_sep = cur_len > 0 && !self.as_path_slice().has_trailing_slash();
         let needed = add
@@ -178,6 +182,7 @@ impl<'a> PathBuf<'a> {
         if need_sep {
             let _ = self.inner.put_u8(b'/');
         }
+
         let _ = self.inner.put_slice(add);
         let _ = self.inner.put_u8(0);
         Ok(())
@@ -200,6 +205,7 @@ impl<'a> PathBuf<'a> {
         {
             return Err(PathError::InvalidComponent);
         }
+
         self.push(name)
     }
 
@@ -208,6 +214,7 @@ impl<'a> PathBuf<'a> {
         let Some(parent) = self.as_path_slice().parent() else {
             return false;
         };
+
         let new_len = parent.len();
         self.inner.truncate(new_len);
         let _ = self.inner.put_u8(0);
@@ -244,6 +251,7 @@ impl<'a> PathBuf<'a> {
         if confine && is_abs {
             return Err(PathError::EscapesRoot);
         }
+
         if bytes.is_empty() {
             self.clear();
             return Ok(());
@@ -283,6 +291,7 @@ impl<'a> PathBuf<'a> {
             while let [rest @ .., b'/'] = body {
                 body = rest;
             }
+
             if body.is_empty() {
                 break;
             }
@@ -292,8 +301,10 @@ impl<'a> PathBuf<'a> {
                 if *last == b'/' {
                     break;
                 }
+
                 cur = rest;
             }
+
             let seg = body.split_at(cur.len()).1;
             body = if let [before_slash @ .., _] = cur {
                 before_slash
@@ -304,10 +315,12 @@ impl<'a> PathBuf<'a> {
             if seg == b"." {
                 continue;
             }
+
             if seg == b".." {
                 skip_parents = skip_parents.wrapping_add(1);
                 continue;
             }
+
             if skip_parents > 0 {
                 skip_parents = skip_parents.wrapping_sub(1);
                 continue;
@@ -317,6 +330,7 @@ impl<'a> PathBuf<'a> {
                 let _ = sep.write(b'/');
                 rem_out = before_sep;
             }
+
             let seg_len = seg.len();
             let new_len = rem_out.len().wrapping_sub(seg_len);
             let (before, dst_seg) = rem_out.split_at_mut(new_len);
@@ -341,13 +355,16 @@ impl<'a> PathBuf<'a> {
                     let _ = sep.write(b'/');
                     rem_out = before_sep;
                 }
+
                 if let [before_dots @ .., d0, d1] = rem_out {
                     let _ = d0.write(b'.');
                     let _ = d1.write(b'.');
                     rem_out = before_dots;
                 }
+
                 wrote_any = true;
             }
+
             if !wrote_any && let [before @ .., dot] = rem_out {
                 let _ = dot.write(b'.');
                 rem_out = before;
@@ -379,6 +396,7 @@ impl<'a> PathBuf<'a> {
         let mut skip_parents = 0usize;
         let mut kept_count = 0usize;
         let mut kept_bytes = 0usize;
+
         for comp in src.components().rev() {
             match comp {
                 Component::RootDir | Component::CurDir => {}
@@ -409,6 +427,7 @@ impl<'a> PathBuf<'a> {
             if self.capacity() < 1 {
                 return Err(PathError::CapacityExceeded);
             }
+
             self.inner.clear();
             let _ = self.inner.put_array([if is_abs { b'/' } else { b'.' }, 0]);
             return Ok(());
@@ -436,6 +455,7 @@ impl<'a> PathBuf<'a> {
         unsafe {
             self.inner.set_len(total_with_nul);
         }
+
         Ok(())
     }
 }
@@ -468,6 +488,7 @@ fn write_normalized_backward(
                     let (before, dst_seg) = rem.split_at_mut(new_len);
                     rem = before;
                     let _ = carbyne_sys::mem::copy_bytes_to_uninit(dst_seg, seg_bytes);
+
                     if let [before_sep @ .., sep] = rem {
                         let _ = sep.write(b'/');
                         rem = before_sep;
@@ -484,11 +505,13 @@ fn write_normalized_backward(
             let _ = d1.write(b'.');
             rem = before_dots;
         }
+
         if let [before_sep @ .., sep] = rem {
             let _ = sep.write(b'/');
             rem = before_sep;
         }
     }
+
     debug_assert!(rem.is_empty());
 }
 
@@ -507,9 +530,11 @@ const fn is_already_clean_path(bytes: &[u8]) -> bool {
     if len <= 1 {
         return true;
     }
+
     if matches!(bytes.last(), Some(&b'/')) {
         return false;
     }
+
     if matches!(bytes, [b'.', b'/' | b'.', ..]) {
         return false;
     }
@@ -523,8 +548,10 @@ const fn is_already_clean_path(bytes: &[u8]) -> bool {
             {
                 return false;
             }
+
             cur = rest;
         }
+
         return true;
     }
 
@@ -540,6 +567,7 @@ const fn is_already_clean_path(bytes: &[u8]) -> bool {
                 return false;
             }
         }
+
         cur = cur.split_at(8).1;
     }
 

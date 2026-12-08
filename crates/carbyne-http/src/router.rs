@@ -17,14 +17,19 @@ use crate::types::{Method, StatusCode};
 pub enum RouteError {
     /// Router reached its compile-time `MAX_ROUTES` capacity.
     Capacity,
+
     /// An overlapping `(method, pattern)` route is already registered.
     DuplicateRoute,
+
     /// A `*wildcard` segment appeared before the final segment of the pattern.
     MidPathWildcard,
+
     /// Pattern exceeded the maximum of 12 path segments.
     TooManySegments,
+
     /// Pattern exceeded `MAX_ROUTE_PARAMS` (`8`) captures.
     TooManyParams,
+
     /// Pattern syntax is invalid (must be `"*"` or start with `'/'`, and `:param` names cannot be empty).
     InvalidPattern,
 }
@@ -39,6 +44,7 @@ impl core::fmt::Display for RouteError {
             Self::TooManyParams => "route pattern exceeds 8 parameter captures",
             Self::InvalidPattern => "invalid route pattern syntax",
         };
+
         f.write_str(msg)
     }
 }
@@ -109,20 +115,24 @@ impl MethodMask {
             (MethodMask::CONNECT, b"CONNECT"),
             (MethodMask::TRACE, b"TRACE"),
         ];
+
         let mut effective = self;
         if effective.contains(Self::GET) {
             effective = effective.union(Self::HEAD);
         }
+
         let mut first = true;
         for (bit, name) in NAMES {
             if effective.contains(bit) {
                 if !first {
                     let _ = out.put_slice(b", ")?;
                 }
+
                 let _ = out.put_slice(name)?;
                 first = false;
             }
         }
+
         Ok(())
     }
 }
@@ -170,6 +180,7 @@ impl<'a> RouteParams<'a> {
                 return Some(v);
             }
         }
+
         None
     }
 }
@@ -179,8 +190,10 @@ impl<'a> RouteParams<'a> {
 pub enum RouteResult<H> {
     /// Matched handler (any captures were written into the caller's `RouteParams`).
     Matched(H),
+
     /// Path exists for other HTTP methods (`405 Method Not Allowed` with `Allow:`).
     MethodNotAllowed { allowed: MethodMask },
+
     /// No route matched (`404 Not Found`).
     NotFound,
 }
@@ -191,8 +204,10 @@ pub enum RouteResult<H> {
 pub enum RouteMatch<'a, H> {
     /// Matched handler + extracted path parameters.
     Matched { handler: H, params: RouteParams<'a> },
+
     /// Path exists for other HTTP methods (`405 Method Not Allowed` with `Allow:`).
     MethodNotAllowed { allowed: MethodMask },
+
     /// No route matched (`404 Not Found`).
     NotFound,
 }
@@ -221,14 +236,17 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
+
     let mut i = 0usize;
     while i < a.len() {
         #[allow(clippy::indexing_slicing)]
         if a[i] != b[i] {
             return false;
         }
+
         i += 1;
     }
+
     true
 }
 
@@ -240,9 +258,11 @@ struct RouteEntry<H: Copy> {
     is_asterisk: bool,
     segments: [SegmentKind; 12],
     seg_len: u8,
+
     /// Per-segment lexicographic precedence key (2 bits/segment, MSB = segment 0:
     /// Static=3, Param=2, ExactEnd=1, Wildcard=0).
     priority: u32,
+
     handler: H,
 }
 
@@ -297,20 +317,24 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
         } else {
             return Err(RouteError::InvalidPattern);
         };
+
         if !is_asterisk && !trimmed.is_empty() {
             for part in trimmed.split('/') {
                 if saw_wildcard {
                     return Err(RouteError::MidPathWildcard);
                 }
+
                 let Some(slot) = segments.get_mut(seg_len) else {
                     return Err(RouteError::TooManySegments);
                 };
+
                 let shift = (11 - seg_len) * 2;
                 priority &= !(3u32 << shift);
                 if let Some(name) = part.strip_prefix('*') {
                     if !name.is_empty() {
                         param_count += 1;
                     }
+
                     *slot = SegmentKind::Wildcard(name);
                     saw_wildcard = true;
                     is_static = false;
@@ -318,6 +342,7 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
                     if name.is_empty() {
                         return Err(RouteError::InvalidPattern);
                     }
+
                     param_count += 1;
                     *slot = SegmentKind::Param(name);
                     priority |= 2u32 << shift;
@@ -326,12 +351,15 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
                     if is_dot_segment(part) {
                         return Err(RouteError::InvalidPattern);
                     }
+
                     *slot = SegmentKind::Static(part);
                     priority |= 3u32 << shift;
                 }
+
                 if param_count > MAX_ROUTE_PARAMS {
                     return Err(RouteError::TooManyParams);
                 }
+
                 seg_len += 1;
             }
         }
@@ -404,6 +432,7 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
         params.clear();
         let req_mask = MethodMask::from_method(method).unwrap_or(MethodMask::EMPTY);
         let is_asterisk = path == "*";
+
         let trimmed = if is_asterisk {
             ""
         } else if let Some(rest) = path.strip_prefix('/') {
@@ -411,6 +440,7 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
         } else {
             return RouteResult::NotFound;
         };
+
         let mut allowed = MethodMask::EMPTY;
         let mut head_fallback: Option<(u32, H)> = None;
 
@@ -421,6 +451,7 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
             {
                 return RouteResult::Matched(fb_handler);
             }
+
             if entry.is_asterisk != is_asterisk {
                 continue;
             }
@@ -439,6 +470,7 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
             } else {
                 match_segments(entry, trimmed, None)
             };
+
             if !matched {
                 continue;
             }
@@ -448,6 +480,7 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
                     params.clear();
                     let _ = match_segments(entry, trimmed, Some(params));
                 }
+
                 return RouteResult::Matched(entry.handler);
             }
 
@@ -509,10 +542,12 @@ fn segments_structurally_eq(a: &[SegmentKind; 12], b: &[SegmentKind; 12], len: u
         let (Some(&sa), Some(&sb)) = (a.get(i), b.get(i)) else {
             return false;
         };
+
         if !sa.structurally_eq(sb) {
             return false;
         }
     }
+
     true
 }
 
@@ -531,23 +566,28 @@ fn match_segments<'a, H: Copy>(
     } else {
         Some(trimmed)
     };
+
     for idx in 0..seg_count {
         let Some(&kind) = entry.segments.get(idx) else {
             return false;
         };
+
         match kind {
             SegmentKind::Wildcard(name) => {
                 if rest.is_some_and(has_unnormalized_dot_segment) {
                     if let Some(p) = params {
                         p.clear();
                     }
+
                     return false;
                 }
+
                 if let Some(p) = params.as_deref_mut()
                     && !name.is_empty()
                 {
                     let _ = p.items.try_push((name, rest.unwrap_or("")));
                 }
+
                 return true;
             }
             SegmentKind::Static(lit) => {
@@ -555,15 +595,19 @@ fn match_segments<'a, H: Copy>(
                     if let Some(p) = params {
                         p.clear();
                     }
+
                     return false;
                 };
+
                 let (seg, next_rest) = split_next_segment(cur);
                 if seg != lit {
                     if let Some(p) = params {
                         p.clear();
                     }
+
                     return false;
                 }
+
                 rest = next_rest;
             }
             SegmentKind::Param(name) => {
@@ -571,18 +615,23 @@ fn match_segments<'a, H: Copy>(
                     if let Some(p) = params {
                         p.clear();
                     }
+
                     return false;
                 };
+
                 let (seg, next_rest) = split_next_segment(cur);
                 if seg.is_empty() || is_dot_segment(seg) {
                     if let Some(p) = params {
                         p.clear();
                     }
+
                     return false;
                 }
+
                 if let Some(p) = params.as_deref_mut() {
                     let _ = p.items.try_push((name, seg));
                 }
+
                 rest = next_rest;
             }
         }
@@ -592,8 +641,10 @@ fn match_segments<'a, H: Copy>(
         if let Some(p) = params {
             p.clear();
         }
+
         return false;
     }
+
     true
 }
 
@@ -617,8 +668,10 @@ fn split_next_segment(s: &str) -> (&str, Option<&str>) {
         if bytes[i] == b'/' {
             return (s.get(..i).unwrap_or(""), Some(s.get(i + 1..).unwrap_or("")));
         }
+
         i += 1;
     }
+
     (s, None)
 }
 
@@ -634,18 +687,22 @@ pub(crate) fn has_unnormalized_dot_segment(trimmed: &str) -> bool {
             break;
         }
     }
+
     if !has_dot_or_pct {
         return false;
     }
+
     for seg in trimmed.split('/') {
         if seg == "." || seg == ".." {
             return true;
         }
+
         let sb = seg.as_bytes();
         if matches!(sb.len(), 3 | 4 | 6) && is_pct_encoded_dot_seg(sb) {
             return true;
         }
     }
+
     false
 }
 
@@ -666,5 +723,6 @@ fn is_pct_encoded_dot_seg(seg: &[u8]) -> bool {
             return false;
         }
     }
+
     matches!(dots, 1 | 2)
 }

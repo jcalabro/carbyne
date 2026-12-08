@@ -34,11 +34,14 @@ pub mod zstd;
 pub enum Level {
     /// Emit uncompressed/stored blocks only.
     Store,
+
     /// Single-probe fast compression.
     Fast,
+
     /// Balanced hash-chain / lazy matching compression.
     #[default]
     Default,
+
     /// Deep hash-chain matching for highest ratio.
     Best,
 }
@@ -48,20 +51,28 @@ pub enum Level {
 pub enum CompressError {
     /// Caller `Arena` lacked workspace bytes.
     Alloc,
+
     /// Caller destination [`carbyne_bytes::ByteBuf`] lacked capacity.
     OutputTooSmall,
+
     /// Decompressed output exceeded the caller's explicit `max_output_len` budget (zip-bomb guard).
     OutputLimitExceeded,
+
     /// Input ended unexpectedly mid-frame or mid-symbol.
     UnexpectedEof,
+
     /// Invalid frame magic bytes or unsupported format version.
     InvalidMagic,
+
     /// Malformed header, reserved field, or unsupported feature (e.g. preset dictionary).
     InvalidHeader,
+
     /// Corrupt compressed payload (invalid Huffman/FSE table, out-of-bounds match offset, etc.).
     CorruptData,
+
     /// Header, block, or content checksum mismatch (`Adler32`, `Crc32`, `Xxh32`, `Xxh64`).
     ChecksumMismatch,
+
     /// Declared window size exceeded caller's safety limit.
     WindowTooLarge,
 }
@@ -86,6 +97,7 @@ impl fmt::Display for CompressError {
             Self::ChecksumMismatch => "checksum verification failed",
             Self::WindowTooLarge => "declared decompression window exceeds safety limit",
         };
+
         f.write_str(msg)
     }
 }
@@ -105,12 +117,14 @@ pub(crate) fn copy_match(
     if dist == 0 || dist > cur {
         return Err(CompressError::CorruptData);
     }
+
     let new_len = cur
         .checked_add(len)
         .ok_or(CompressError::OutputLimitExceeded)?;
     if new_len > max_output_len {
         return Err(CompressError::OutputLimitExceeded);
     }
+
     out.try_extend_from_within(dist, len)
         .map_err(|_| CompressError::OutputTooSmall)
 }
@@ -122,21 +136,27 @@ pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let (Some(a_lim), Some(b_lim)) = (a.get(..limit), b.get(..limit)) else {
         return 0;
     };
+
     let (a_chunks, a_rem) = a_lim.as_chunks::<8>();
     let (b_chunks, b_rem) = b_lim.as_chunks::<8>();
     let mut matched = 0usize;
+
     for (&ac, &bc) in a_chunks.iter().zip(b_chunks.iter()) {
         let diff = u64::from_le_bytes(ac) ^ u64::from_le_bytes(bc);
         if diff != 0 {
             return matched + (diff.trailing_zeros() as usize >> 3);
         }
+
         matched += 8;
     }
+
     for (&ab, &bb) in a_rem.iter().zip(b_rem.iter()) {
         if ab != bb {
             break;
         }
+
         matched += 1;
     }
+
     matched
 }

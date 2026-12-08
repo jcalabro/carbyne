@@ -53,6 +53,7 @@ const fn compact_miri_sim_cfg(mut cfg: SimConfig) -> SimConfig {
         cfg.net.max_sockets = 16;
         cfg.net.packet_pool_cap = 16;
     }
+
     cfg
 }
 
@@ -75,9 +76,11 @@ fn test_inductive_event_wheel_oracle() {
     } else {
         4 * 1024 * 1024
     };
+
     let Ok(mut map) = map_sim_memory(map_bytes) else {
         carbyne_sys::exit(10);
     };
+
     let mut arena = map.arena();
     #[allow(clippy::cast_possible_truncation)]
     let Ok(mut wheel) = EventWheel::new_in(&mut arena, wheel_cap as u32, 0, 0u64) else {
@@ -111,6 +114,7 @@ fn test_inductive_event_wheel_oracle() {
                 4 => rng.range_u64(1 << 35).unwrap_or(0),
                 _ => (1u64 << 36) + rng.range_u64(1_000_000).unwrap_or(0),
             };
+
             let target_ns = cur.saturating_add(delta);
             let seq = next_seq;
             next_seq += 1;
@@ -118,6 +122,7 @@ fn test_inductive_event_wheel_oracle() {
             let Ok(tok) = wheel.push(target_ns, seq) else {
                 carbyne_sys::exit(13);
             };
+
             if let Some(slot) = oracle.iter_mut().find(|e| !e.alive) {
                 *slot = RefEv {
                     alive: true,
@@ -125,6 +130,7 @@ fn test_inductive_event_wheel_oracle() {
                     seq,
                     tok: Some(tok),
                 };
+
                 live_cnt += 1;
             }
         } else if op == 6 && live_cnt > 0 {
@@ -141,8 +147,10 @@ fn test_inductive_event_wheel_oracle() {
                             check(cancelled == Some((slot.at_ns, slot.seq)), 14);
                             check(wheel.cancel(tok).is_none(), 15);
                         }
+
                         break;
                     }
+
                     seen += 1;
                 }
             }
@@ -152,6 +160,7 @@ fn test_inductive_event_wheel_oracle() {
                 if !e.alive {
                     continue;
                 }
+
                 match best_idx {
                     None => best_idx = Some(idx),
                     Some(bi) => {
@@ -161,6 +170,7 @@ fn test_inductive_event_wheel_oracle() {
                     }
                 }
             }
+
             let popped = wheel.pop_next();
             match best_idx {
                 None => check(popped.is_none(), 16),
@@ -185,6 +195,7 @@ fn test_inductive_event_wheel_oracle() {
                 found = true;
             }
         }
+
         check(found, 18);
         let exp = oracle[best_idx];
         oracle[best_idx].alive = false;
@@ -192,6 +203,7 @@ fn test_inductive_event_wheel_oracle() {
         let got = wheel.pop_next();
         check(got == Some((exp.at_ns, exp.seq)), 19);
     }
+
     check(wheel.pop_next().is_none(), 20);
 }
 
@@ -209,6 +221,7 @@ fn test_triple_determinism_and_aslr_canary() {
         let Ok(mut map) = map_sim_memory(5 * 1024 * 1024) else {
             carbyne_sys::exit(32);
         };
+
         let mut arena = map.arena();
         let Ok(r) = carbyne_sim::cli::run_reference_cluster_seed(
             &mut arena,
@@ -221,6 +234,7 @@ fn test_triple_determinism_and_aslr_canary() {
         ) else {
             carbyne_sys::exit(34);
         };
+
         check(r.digest != 0 && r.trace_digest != 0, 35);
         return;
     }
@@ -233,9 +247,11 @@ fn test_triple_determinism_and_aslr_canary() {
             carbyne_sim::cli::run_reference_cluster_seed(arena, s, prof, filt, 2, 2, 25)
         },
     );
+
     let Ok(base_run) = first else {
         carbyne_sys::exit(30);
     };
+
     check(base_run.digest == EXPECTED_CROSS_ISA_DIGEST, 31);
     check(base_run.trace_digest == EXPECTED_CROSS_ISA_TRACE_DIGEST, 31);
 
@@ -243,9 +259,11 @@ fn test_triple_determinism_and_aslr_canary() {
     let Ok(mut map) = map_sim_memory(6 * 1024 * 1024) else {
         carbyne_sys::exit(32);
     };
+
     let Ok(mut scratch) = map.arena().carve_scratch(5 * 1024 * 1024, Align::PAGE_4K) else {
         carbyne_sys::exit(33);
     };
+
     for _ in 0..repeats {
         let mut scope = scratch.scope();
         let Ok(r) = carbyne_sim::cli::run_reference_cluster_seed(
@@ -259,6 +277,7 @@ fn test_triple_determinism_and_aslr_canary() {
         ) else {
             carbyne_sys::exit(34);
         };
+
         check(r.digest == base_run.digest, 35);
         check(r.trace_digest == base_run.trace_digest, 36);
     }
@@ -280,6 +299,7 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
     }) else {
         carbyne_sys::exit(40);
     };
+
     let mut arena = map.arena();
     let cfg = compact_miri_sim_cfg(SimConfig::new(Seed::from_u64(0xC8A5_4001), 2, 1));
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
@@ -289,9 +309,11 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
     let Ok(peer_saw_rst) = arena.alloc_val(Cell::new(false)) else {
         carbyne_sys::exit(42);
     };
+
     let Ok(reboot_served) = arena.alloc_val(Cell::new(false)) else {
         carbyne_sys::exit(42);
     };
+
     let Ok((listener1, addr1)) = sim.bind_tcp_listener(1, 7000) else {
         carbyne_sys::exit(42);
     };
@@ -303,10 +325,12 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
                 core::mem::forget(guard);
                 return;
             };
+
             let Some(buf) = pool1.acquire_one() else {
                 core::mem::forget(guard);
                 return;
             };
+
             let _ = ctx1.recv_some(&conn, buf, None).await;
             core::mem::forget(guard);
         });
@@ -315,6 +339,7 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
     let Ok(cli0) = sim.open_tcp_socket(0) else {
         carbyne_sys::exit(43);
     };
+
     let rst_ref: &_ = peer_saw_rst;
     if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
         let _ = sim.spawn_on(0, ShardId::new(0), async move {
@@ -327,6 +352,7 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
                     rst_ref.set(true);
                 }
             }
+
             let _ = ctx0.close_raw(cli0.into_raw(), None).await;
         });
     }
@@ -345,24 +371,29 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
     let Ok((listener1_new, addr1_new)) = sim.bind_tcp_listener(1, 7000) else {
         carbyne_sys::exit(48);
     };
+
     if let Some((ctx1_new, _)) = sim.shard_handles(1, ShardId::new(0)) {
         let _ = sim.spawn_on(1, ShardId::new(0), async move {
             if let Ok(c) = ctx1_new.accept(&listener1_new, None).await {
                 served_ref.set(true);
                 let _ = ctx1_new.close_raw(c.into_raw(), None).await;
             }
+
             let _ = ctx1_new.close_raw(listener1_new.into_raw(), None).await;
         });
     }
+
     let Ok(cli0_new) = sim.open_tcp_socket(0) else {
         carbyne_sys::exit(49);
     };
+
     if let Some((ctx0_new, _)) = sim.shard_handles(0, ShardId::new(0)) {
         let _ = sim.spawn_on(0, ShardId::new(0), async move {
             let _ = ctx0_new.connect(&cli0_new, addr1_new, None).await;
             let _ = ctx0_new.close_raw(cli0_new.into_raw(), None).await;
         });
     }
+
     let out = sim.run_until(Instant::from_nanos(20_000_000), 10_000);
     check(matches!(out, RunOutcome::Quiescent { .. }), 50);
     check(reboot_served.get(), 51);
@@ -375,14 +406,17 @@ fn test_deadlock_detector_4_shard_cycle() {
     let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
         carbyne_sys::exit(60);
     };
+
     let mut arena = map.arena();
     let cfg = SimConfig::new(dead_seed, 1, 4);
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
         carbyne_sys::exit(61);
     };
+
     let Ok(smp_val) = SimSmp::<u32>::new_in(&mut arena, 1, 4, 8) else {
         carbyne_sys::exit(62);
     };
+
     let Ok(smp) = arena.alloc_val(smp_val) else {
         carbyne_sys::exit(63);
     };
@@ -390,15 +424,18 @@ fn test_deadlock_detector_4_shard_cycle() {
     let Some((ctx0_for_id, _)) = sim.shard_handles(0, ShardId::new(0)) else {
         carbyne_sys::exit(64);
     };
+
     let sem_id = ctx0_for_id.alloc_sync_id();
     let Ok(sem0_val) =
         carbyne_runtime::sync::Semaphore::new_with_id_in(&mut arena, u64::from(sem_id), 1, 8)
     else {
         carbyne_sys::exit(64);
     };
+
     let Ok(sem0) = arena.alloc_val(sem0_val) else {
         carbyne_sys::exit(65);
     };
+
     let smp_ref: &_ = smp;
     let sem_ref: &_ = sem0;
 
@@ -412,13 +449,16 @@ fn test_deadlock_detector_4_shard_cycle() {
                     let Ok(_permit) = sem_ref.acquire(ctx, 1, None).await else {
                         return;
                     };
+
                     let _ = smp_ref.recv(ctx, ShardId::new(3)).await;
                 });
+
                 // Task B blocks on `sem0` (`WaitKind::Semaphore`) before sending to Shard 1!
                 let _ = sim.spawn_on(0, ShardId::new(0), async move {
                     let Ok(_permit) = sem_ref.acquire(ctx, 1, None).await else {
                         return;
                     };
+
                     let _ = smp_ref.send(ctx, next_shard, 1).await;
                 });
             } else {
@@ -434,6 +474,7 @@ fn test_deadlock_detector_4_shard_cycle() {
     let RunOutcome::Deadlocked(report) = outcome else {
         carbyne_sys::exit(66);
     };
+
     check(report.seed == dead_seed, 67);
     check(report.stalled_tasks == 5, 68);
     check(report.edge_len >= 2, 69);
@@ -453,6 +494,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
     let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
         carbyne_sys::exit(80);
     };
+
     let Ok(mut scratch) = map.arena().carve_scratch(2 * 1024 * 1024, Align::PAGE_4K) else {
         carbyne_sys::exit(81);
     };
@@ -468,6 +510,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
         let Ok(mut fc) = carbyne_sim::FaultController::new_in(&mut scope, s, prof, 128, 32) else {
             carbyne_sys::exit(81);
         };
+
         let mut hit = false;
         for step in 0..32u64 {
             let _ = fc.eval_buggify(0x1000 + step, Instant::from_nanos(step * 100), 0);
@@ -482,6 +525,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
                 hit = true;
             }
         }
+
         if hit && fc.candidate_fault_count() >= 10 {
             failing_seed = s;
             break;
@@ -497,6 +541,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
             let mut fc = carbyne_sim::FaultController::new_in(arena, s, p, 128, 32)?;
             fc.set_filter(filt);
             let mut corrupted = false;
+
             for step in 0..32u64 {
                 let _ = fc.eval_buggify(0x1000 + step, Instant::from_nanos(step * 100), 0);
                 if fc.decide_ppm(
@@ -510,6 +555,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
                     corrupted = true;
                 }
             }
+
             let src = fc.recorded_faults();
             let n = src.len().min(out_rec.len());
             out_rec[..n].copy_from_slice(&src[..n]);
@@ -520,12 +566,14 @@ fn test_fault_shrinker_and_dfs_explorer() {
     let Ok(Some(shrunk)) = shrink_res else {
         carbyne_sys::exit(82);
     };
+
     check(shrunk.initial_fault_count >= 10, 83);
     check(shrunk.minimal_fault_count == 1, 84);
     check(shrunk.minimal_len == 1, 85);
     let Some(sole_fault) = shrunk.minimal_faults[0] else {
         carbyne_sys::exit(86);
     };
+
     check(sole_fault.kind == FaultKind::StorageBitrot, 87);
     check(sole_fault.detail == 8 * 512, 88);
 
@@ -540,9 +588,11 @@ fn test_fault_shrinker_and_dfs_explorer() {
         let Ok(mut exec) = arena.carve_shard_executor(scfg) else {
             return Err(89);
         };
+
         let Ok(pool) = arena.carve_io_pool(carbyne_io::IoPoolConfig::sector_512(4, 512)) else {
             return Err(90);
         };
+
         let pool_ref: &_ = arena.alloc_val(pool).map_err(|_| 91)?;
         let ctx = exec.ctx();
 
@@ -555,10 +605,12 @@ fn test_fault_shrinker_and_dfs_explorer() {
         } else {
             Deadline::after(ctx.now(), Duration::from_nanos(100))
         };
+
         let Ok(h) = ctx.spawn(async move {
             let Some(b) = pool_ref.acquire_one() else {
                 return;
             };
+
             let (_, b2) = ctx
                 .submit_io(Submission::nop(), DmaResource::ReadBuf(b), dl)
                 .await;
@@ -587,23 +639,28 @@ fn test_fault_shrinker_and_dfs_explorer() {
             } else {
                 Err(Errno::ECANCELED)
             };
+
             let _ = exec.reap_completions(&[carbyne_io::Completion::for_key(
                 fk,
                 res,
                 CompletionFlags::NONE,
             )]);
+
             let _ = exec.poll_ready_tasks(8);
         }
+
         drop(exec);
         if pool_ref.available() != 4 {
             return Err(93);
         }
+
         Ok(())
     });
 
     let Ok(summary) = exp_res else {
         carbyne_sys::exit(94);
     };
+
     check(summary.exhausted_all, 95);
     check(summary.interleavings_explored == 12, 96);
 }
@@ -617,6 +674,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
         parse_u64_dec_or_hex(b"0xdead_beef") == Some(0xdead_beef),
         100,
     );
+
     check(parse_u64_dec_or_hex(b"12345") == Some(12345), 101);
     check(parse_u64_dec_or_hex(b"0x").is_none(), 102);
 
@@ -625,12 +683,14 @@ fn test_confinement_multishot_sendzc_and_cli() {
     else {
         carbyne_sys::exit(103);
     };
+
     check(parsed.mode == SimCliMode::Canary, 104);
     check(parsed.seed == Seed::from_u64(0x1234), 105);
 
     let Ok(mut map) = map_sim_memory(4 * 1024 * 1024) else {
         carbyne_sys::exit(106);
     };
+
     let mut arena = map.arena();
     let cfg = SimConfig::new(Seed::from_u64(0x7777), 2, 1);
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
@@ -640,12 +700,14 @@ fn test_confinement_multishot_sendzc_and_cli() {
     let Ok(root0) = sim.open_node_root_dir(0) else {
         carbyne_sys::exit(108);
     };
+
     check(
         sim.storage_mut()
             .create_symlink(0, &root0, b"escape_link", b"../secret")
             .is_ok(),
         109,
     );
+
     sim.net_mut().set_link_state(0, 1, LinkState::Blackhole);
     check(sim.net().link_state(0, 1) == LinkState::Blackhole, 110);
     check(sim.net().link_state(1, 0) == LinkState::Up, 111);
@@ -654,9 +716,11 @@ fn test_confinement_multishot_sendzc_and_cli() {
     let Ok((ms_listener, ms_addr)) = sim.bind_tcp_listener(0, 8181) else {
         carbyne_sys::exit(112);
     };
+
     let Ok((udp_srv, udp_srv_addr)) = sim.bind_udp_socket(0, 8282) else {
         carbyne_sys::exit(113);
     };
+
     let Ok((udp_cli, _)) = sim.bind_udp_socket(1, 0) else {
         carbyne_sys::exit(114);
     };
@@ -664,6 +728,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
     let Ok(done_flags) = arena.alloc_val(Cell::new(0u32)) else {
         carbyne_sys::exit(114);
     };
+
     let flags_ref: &_ = done_flags;
 
     if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
@@ -671,6 +736,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
             let Some(mut buf) = pool0.acquire_one() else {
                 return;
             };
+
             let (esc1, b1) = ctx0
                 .open_file_at(
                     &root0,
@@ -702,6 +768,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
             else {
                 return;
             };
+
             let (esc3, b3) = ctx0
                 .open_file_at(&root0, b"escape_link", no_sym_how, None, buf, None)
                 .await;
@@ -714,6 +781,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
             else {
                 return;
             };
+
             let (f_res, b4) = ctx0
                 .open_file_at(
                     &root0,
@@ -733,6 +801,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
                 if w_res == Ok(512) {
                     flags_ref.set(flags_ref.get() | 4);
                 }
+
                 let _ = ctx0.close_raw(dfile.into_raw(), None).await;
             }
 
@@ -743,6 +812,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
                 let Some(rb) = dma.into_io_buf() else {
                     return;
                 };
+
                 buf = rb;
                 if st_res.is_ok()
                     && let Some(stat) = decode_statx_buffer(buf.as_slice())
@@ -764,9 +834,11 @@ fn test_confinement_multishot_sendzc_and_cli() {
                 if r1.is_ok() {
                     flags_ref.set(flags_ref.get() | 16);
                 }
+
                 let _ = ctx0.close_raw(c1.into_raw(), None).await;
                 let _ = ctx0.close_raw(c2.into_raw(), None).await;
             }
+
             drop(ms);
 
             let (u_res, b7) = ctx0.recv_from(&udp_srv, buf, None).await;
@@ -785,14 +857,17 @@ fn test_confinement_multishot_sendzc_and_cli() {
     let Ok(c_sock1) = sim.open_tcp_socket(1) else {
         carbyne_sys::exit(115);
     };
+
     let Ok(c_sock2) = sim.open_tcp_socket(1) else {
         carbyne_sys::exit(116);
     };
+
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::new(0)) {
         let _ = sim.spawn_on(1, ShardId::new(0), async move {
             let Some(mut b) = pool1.acquire_one() else {
                 return;
             };
+
             if ctx1.connect(&c_sock1, ms_addr, None).await.is_ok() {
                 b.clear();
                 let _ = b.put_slice(b"HELLO_ZC");
@@ -801,6 +876,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
                 check(zc_res.is_ok(), 117);
                 let _ = ctx1.shutdown(&c_sock1, ShutdownHow::Write, None).await;
             }
+
             let _ = ctx1.connect(&c_sock2, ms_addr, None).await;
             b.clear();
             let _ = b.put_slice(b"PING");
@@ -819,6 +895,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
     let mut vac_cfg = SwarmCampaignConfig::new(Seed::from_u64(0x99), 1);
     vac_cfg.aslr_canary_every = 0;
     vac_cfg.arena_bytes = 2 * 1024 * 1024;
+
     let vac_res = SwarmRunner::run_campaign(vac_cfg, |_a, _s, _p, _f| {
         Ok(carbyne_sim::SingleSeedRun {
             digest: 1,
@@ -826,6 +903,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
             watermarks: carbyne_sim::Watermarks::new(),
         })
     });
+
     check(
         matches!(vac_res, Err(SwarmFailure::VacuousZeroCommits)),
         120,
@@ -841,6 +919,7 @@ fn test_adversarial_sp2_regressions() {
     let Ok(mut map) = map_sim_memory(12 * 1024 * 1024) else {
         carbyne_sys::exit(121);
     };
+
     let mut arena = map.arena();
     let mut cfg = SimConfig::new(Seed::from_u64(0x5B02_C1C2), 1, 2);
     cfg.io_buf_size = 16_384; // `M7`: > 4 KiB `IoBuf` capacity (`16 KiB`)!
@@ -848,20 +927,25 @@ fn test_adversarial_sp2_regressions() {
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
         carbyne_sys::exit(122);
     };
+
     let Ok(smp_val) = SimSmp::<u64>::new_in(&mut arena, 1, 2, 1) else {
         carbyne_sys::exit(122);
     };
+
     let Ok(smp_mut) = arena.alloc_val(smp_val) else {
         carbyne_sys::exit(122);
     };
+
     let smp: &_ = smp_mut;
 
     let Some((stale_ctx, stale_pool)) = sim.shard_handles(0, ShardId::new(0)) else {
         carbyne_sys::exit(123);
     };
+
     let Some(held_across_crash_buf) = stale_pool.acquire_one() else {
         carbyne_sys::exit(123);
     };
+
     let Ok(root0) = sim.open_node_root_dir(0) else {
         carbyne_sys::exit(123);
     };
@@ -872,10 +956,12 @@ fn test_adversarial_sp2_regressions() {
             let _ = smp.recv(ctx1, ShardId::new(0)).await;
         });
     }
+
     let _ = sim.spawn_on(0, ShardId::new(0), async move {
         let Some(mut b) = stale_pool.acquire_one() else {
             return;
         };
+
         let how = OpenHow::new(
             carbyne_path::OpenFlags::RDWR
                 | carbyne_path::OpenFlags::CREAT
@@ -891,6 +977,7 @@ fn test_adversarial_sp2_regressions() {
         let Ok(file) = f_res else {
             return;
         };
+
         let _ = b.resize_zeroed(12_288);
         b.as_mut_slice().fill(0xAA);
         let (w1, b2) = stale_ctx.write_all_at(&file, 0, b, None).await;
@@ -898,6 +985,7 @@ fn test_adversarial_sp2_regressions() {
         if w1.is_err() {
             return;
         }
+
         let _ = stale_ctx.fsync(&file, false, None).await;
         let _ = stale_ctx.fsync_dir(&root0, None).await;
         // Overwrite offset 0 (`rc(A)` drops to 1 while `vs = B`) WITHOUT fsync!
@@ -905,6 +993,7 @@ fn test_adversarial_sp2_regressions() {
         let (_, b3) = stale_ctx.write_at(&file, 0, b, None).await;
         drop(b3);
     });
+
     let _ = sim.run_with_smp_until(smp, Instant::from_nanos(5_000_000), 10_000);
 
     // Crash #1 -> `vol[0]` reverts to `A`; `share_sector(A)` MUST restore `rc(A) == 2` (`C1`)!
@@ -920,9 +1009,11 @@ fn test_adversarial_sp2_regressions() {
     let Ok(root_reb) = sim.open_node_root_dir(0) else {
         carbyne_sys::exit(127);
     };
+
     let Ok(ok_post_reboot) = arena.alloc_val(Cell::new(false)) else {
         carbyne_sys::exit(127);
     };
+
     let ok_ref: &_ = ok_post_reboot;
     if let Some((rctx1, _)) = sim.shard_handles(0, ShardId::new(1)) {
         let _ = sim.spawn_on(0, ShardId::new(1), async move {
@@ -932,23 +1023,28 @@ fn test_adversarial_sp2_regressions() {
             let _ = smp.send(rctx1, ShardId::new(0), v1 + v2 + v3).await;
         });
     }
+
     if let Some((rctx0, rpool0)) = sim.shard_handles(0, ShardId::new(0)) {
         // Two concurrent senders on the capacity-1 SPSC channel (`M4` multi-waiter test).
         let _ = sim.spawn_on(0, ShardId::new(0), async move {
             let _ = smp.send(rctx0, ShardId::new(1), 10).await;
             let _ = smp.send(rctx0, ShardId::new(1), 20).await;
         });
+
         let _ = sim.spawn_on(0, ShardId::new(0), async move {
             let _ = smp.send(rctx0, ShardId::new(1), 30).await;
         });
+
         let _ = sim.spawn_on(0, ShardId::new(0), async move {
             let sum = smp.recv(rctx0, ShardId::new(1)).await;
             if sum != 60 {
                 return;
             }
+
             let Some(mut b) = rpool0.acquire_one() else {
                 return;
             };
+
             let rw_how = OpenHow::new(
                 carbyne_path::OpenFlags::RDWR,
                 FileMode::ZERO,
@@ -962,12 +1058,14 @@ fn test_adversarial_sp2_regressions() {
             let Ok(file_a) = f_res else {
                 return;
             };
+
             // `M7`: Single `read_at` into `16 KiB` `IoBuf` must return all `12,288` bytes!
             let (r_res, b2) = rctx0.read_at(&file_a, 0, b, None).await;
             b = b2;
             if r_res != Ok(12_288) || !b.as_slice().iter().all(|&x| x == 0xAA) {
                 return;
             }
+
             // Overwrite `a.dat` offset 0 (`EnsureWritable` COW releases 1 ref of `A`), then allocate `b.dat`!
             b.clear();
             let _ = b.resize_zeroed(512);
@@ -980,6 +1078,7 @@ fn test_adversarial_sp2_regressions() {
                 .open_file_at(&root_reb, b"b.dat", how_c, None, b, None)
                 .await;
             b = b4;
+
             if let Ok(file_b) = other_open_res {
                 b.clear();
                 let _ = b.resize_zeroed(512);
@@ -989,10 +1088,12 @@ fn test_adversarial_sp2_regressions() {
                 let _ = rctx0.fsync(&file_b, false, None).await;
                 let _ = rctx0.fsync_dir(&root_reb, None).await;
             }
+
             drop(b);
             ok_ref.set(true);
         });
     }
+
     let _ = sim.run_with_smp_until(smp, Instant::from_nanos(20_000_000), 20_000);
     check(ok_post_reboot.get(), 128);
 
@@ -1003,27 +1104,32 @@ fn test_adversarial_sp2_regressions() {
     let Ok(root_reb2) = sim.open_node_root_dir(0) else {
         carbyne_sys::exit(130);
     };
+
     let Ok(verified_durable) = arena.alloc_val(Cell::new(false)) else {
         carbyne_sys::exit(130);
     };
+
     let vd_ref: &_ = verified_durable;
     if let Some((ctx_v, pool_v)) = sim.shard_handles(0, ShardId::new(0)) {
         let _ = sim.spawn_on(0, ShardId::new(0), async move {
             let Some(b) = pool_v.acquire_one() else {
                 return;
             };
+
             let (f_res, b1) = ctx_v
                 .open_file_at(&root_reb2, b"a.dat", OpenHow::read_only(), None, b, None)
                 .await;
             let Ok(fa) = f_res else {
                 return;
             };
+
             let (r_res, b2) = ctx_v.read_at(&fa, 0, b1, None).await;
             if r_res == Ok(12_288) && b2.as_slice().iter().all(|&x| x == 0xAA) {
                 vd_ref.set(true);
             }
         });
     }
+
     let _ = sim.run_until(Instant::from_nanos(10_000_000), 10_000);
     check(
         verified_durable.get() && sim.storage().verify_sector_refcounts(),
@@ -1035,14 +1141,17 @@ fn test_adversarial_sp2_regressions() {
     let mut hex_arg = [0u8; 66];
     hex_arg[0] = b'0';
     hex_arg[1] = b'x';
+
     for (i, &byte) in derived.as_bytes().iter().enumerate() {
         const H: &[u8; 16] = b"0123456789abcdef";
         hex_arg[2 + i * 2] = H[(byte >> 4) as usize];
         hex_arg[2 + i * 2 + 1] = H[(byte & 0x0f) as usize];
     }
+
     let Ok(cli256) = SimCliOptions::parse_slice(&[b"carbyne_sim", b"--seed", &hex_arg]) else {
         carbyne_sys::exit(132);
     };
+
     check(cli256.seed == derived, 132);
 
     let mut ncfg = SimConfig::new(Seed::from_u64(0x5B02_4344), 2, 1);
@@ -1051,18 +1160,23 @@ fn test_adversarial_sp2_regressions() {
     let Ok(mut nsim) = SimEngine::new_in(&mut arena, ncfg) else {
         carbyne_sys::exit(133);
     };
+
     let Ok((lst, saddr)) = nsim.bind_tcp_listener(0, 9300) else {
         carbyne_sys::exit(133);
     };
+
     let Ok(csock) = nsim.open_tcp_socket(1) else {
         carbyne_sys::exit(133);
     };
+
     let Ok(nroot) = nsim.open_node_root_dir(0) else {
         carbyne_sys::exit(133);
     };
+
     let Ok(stream_ok) = arena.alloc_val(Cell::new(false)) else {
         carbyne_sys::exit(133);
     };
+
     let stream_ok_ref: &_ = stream_ok;
 
     if let Some((sctx, spool)) = nsim.shard_handles(0, ShardId::new(0)) {
@@ -1073,17 +1187,21 @@ fn test_adversarial_sp2_regressions() {
                 let Some(b) = spool.acquire_one() else {
                     return;
                 };
+
                 drop(sctx.open_file_at(&nroot, b"no.txt", OpenHow::read_only(), None, b, None));
                 sctx.yield_now().await;
             }
+
             let Ok(conn) = sctx.accept(&lst, None).await else {
                 return;
             };
+
             // Wait until sender has stuffed 24 KiB (> 16 KiB `SOCK_RX_BUF_BYTES`) AND closed under Blackhole + healed!
             let _ = sctx.sleep(Duration::from_millis_saturating(20)).await;
             let Some(mut buf) = spool.acquire_one() else {
                 return;
             };
+
             let mut total = 0usize;
             loop {
                 let (r, b2) = sctx.recv_some(&conn, buf, None).await;
@@ -1094,11 +1212,13 @@ fn test_adversarial_sp2_regressions() {
                         if !buf.as_slice()[..n].iter().all(|&v| v == 0x5A) {
                             return;
                         }
+
                         total += n;
                     }
                     Err(_) => return,
                 }
             }
+
             drop(buf);
             let _ = sctx.close_raw(conn.into_raw(), None).await;
             let _ = sctx.close_raw(lst.into_raw(), None).await;
@@ -1108,14 +1228,17 @@ fn test_adversarial_sp2_regressions() {
             }
         });
     }
+
     if let Some((cctx, cpool)) = nsim.shard_handles(1, ShardId::new(0)) {
         let _ = nsim.spawn_on(1, ShardId::new(0), async move {
             if cctx.connect(&csock, saddr, None).await.is_err() {
                 return;
             }
+
             let Some(mut buf) = cpool.acquire_one() else {
                 return;
             };
+
             let _ = buf.resize_zeroed(4_096);
             buf.as_mut_slice().fill(0x5A);
             for _ in 0..6 {
@@ -1125,6 +1248,7 @@ fn test_adversarial_sp2_regressions() {
                     return;
                 }
             }
+
             // Wait for test harness to enable Blackhole at 5ms, then send 128B + close!
             let _ = cctx.sleep(Duration::from_millis_saturating(8)).await;
             buf.truncate(128);
@@ -1162,10 +1286,12 @@ async fn recv_exact_into<'b>(
         if n == 0 {
             return None;
         }
+
         let take = n.min(dst.len() - got);
         dst[got..got + take].copy_from_slice(&buf.as_slice()[..take]);
         got += take;
     }
+
     Some(buf)
 }
 
@@ -1209,11 +1335,13 @@ fn pq_decrypt_and_hash(
     tag.copy_from_slice(&rx[1152..1168]);
     let mut bad_tag = tag;
     bad_tag[0] ^= 1;
+
     check(
         aead.decrypt_in_place_detached(&[0x42u8; 12], b"sim-aad", &mut msg, &bad_tag)
             == Err(carbyne_crypto::AeadError::AuthenticationFailed),
         140,
     );
+
     aead.decrypt_in_place_detached(&[0x42u8; 12], b"sim-aad", &mut msg, &tag)
         .unwrap();
     carbyne_crypto::blake3(&msg)
@@ -1267,14 +1395,17 @@ fn run_pq_sim_session(seed_val: u64) -> [u8; 32] {
             let Ok(conn) = sctx.accept(&listener, None).await else {
                 carbyne_sys::exit(143);
             };
+
             let Some(buf) = spool.acquire_one() else {
                 carbyne_sys::exit(144);
             };
+
             // Wait for ClientHello before replying (ensures both halves completed TCP handshake).
             let mut hello = [0u8; 4];
             let Some(mut buf) = recv_exact_into(sctx, &conn, buf, &mut hello).await else {
                 carbyne_sys::exit(144);
             };
+
             check(&hello == b"PQH1", 144);
             buf.clear();
             let _ = buf.resize_zeroed(pk_wire.len());
@@ -1285,10 +1416,12 @@ fn run_pq_sim_session(seed_val: u64) -> [u8; 32] {
             buf.as_mut_slice().copy_from_slice(sig_wire);
             let (sr2, buf) = sctx.send_all(&conn, buf, None).await;
             check(sr1.is_ok() && sr2.is_ok(), 145);
+
             check(
                 recv_exact_into(sctx, &conn, buf, srv_rx).await.is_some(),
                 146,
             );
+
             transcript_ref.set(pq_decrypt_and_hash(kem_decaps, srv_rx));
             let _ = sctx.close_raw(conn.into_raw(), None).await;
             let _ = sctx.close_raw(listener.into_raw(), None).await;
@@ -1301,6 +1434,7 @@ fn run_pq_sim_session(seed_val: u64) -> [u8; 32] {
             let Some(mut buf) = cpool.acquire_one() else {
                 carbyne_sys::exit(148);
             };
+
             let _ = buf.resize_zeroed(4);
             buf.as_mut_slice().copy_from_slice(b"PQH1");
             let (sh, buf) = cctx.send_all(&client_sock, buf, None).await;
@@ -1308,6 +1442,7 @@ fn run_pq_sim_session(seed_val: u64) -> [u8; 32] {
             let Some(mut buf) = recv_exact_into(cctx, &client_sock, buf, cli_wire).await else {
                 carbyne_sys::exit(149);
             };
+
             buf.clear();
             let _ = buf.resize_zeroed(1120 + 48);
             pq_verify_and_encrypt(verifying_key, cli_wire, &mut rng_cli, buf.as_mut_slice());
@@ -1334,6 +1469,7 @@ fn test_deterministic_pq_crypto_over_sim_net() {
         h1 == carbyne_crypto::blake3(b"post-quantum deterministic msg!!"),
         141,
     );
+
     check(h1 == h2, 142);
 }
 
@@ -1345,6 +1481,7 @@ fn test_sim_udp_peer_bitflip_and_ipv6() {
     }) else {
         carbyne_sys::exit(151);
     };
+
     let mut arena = mem.arena();
     let mut cfg = compact_miri_sim_cfg(SimConfig::new(Seed::from_u64(0x600D_0006), 2, 1));
     cfg.profile = SwarmProfile::healthy();
@@ -1352,16 +1489,20 @@ fn test_sim_udp_peer_bitflip_and_ipv6() {
     if !cfg!(miri) {
         cfg.io_bufs_per_shard = 8;
     }
+
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
         carbyne_sys::exit(152);
     };
+
     sim.set_link_latency(1, 0, Duration::from_nanos(500_000));
     let Ok((udp_srv, _)) = sim.bind_udp_socket(0, 5353) else {
         carbyne_sys::exit(153);
     };
+
     let Ok((udp_cli, cli_addr)) = sim.bind_udp_socket(1, 0) else {
         carbyne_sys::exit(154);
     };
+
     let srv_v6_addr = carbyne_sim::SimNet::node_addr_v6(0, 5353);
     let expected_cli_v6 = carbyne_sim::SimNet::node_addr_v6(1, cli_addr.port());
     let ok_flag = arena.alloc_val(Cell::new(0u32)).unwrap();
@@ -1372,6 +1513,7 @@ fn test_sim_udp_peer_bitflip_and_ipv6() {
             let Some(buf) = pool0.acquire_one() else {
                 return;
             };
+
             let (res, buf2) = ctx0.recv_from_peer(&udp_srv, buf, None).await;
             if let Ok((16, peer)) = res {
                 // Verify IPv6 peer address matches sender AND exactly 1 bit was flipped!
@@ -1380,25 +1522,30 @@ fn test_sim_udp_peer_bitflip_and_ipv6() {
                 for (&a, &b) in orig.iter().zip(buf2.as_slice().iter()) {
                     diff_bits += (a ^ b).count_ones();
                 }
+
                 if peer == expected_cli_v6 && diff_bits == 1 {
                     ok_ref.set(1);
                 }
             }
+
             drop(buf2);
             let _ = ctx0.close_raw(udp_srv.into_raw(), None).await;
         });
     }
+
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::new(0)) {
         let _ = sim.spawn_on(1, ShardId::new(0), async move {
             let Some(mut buf) = pool1.acquire_one() else {
                 return;
             };
+
             let _ = buf.put_slice(b"0123456789abcdef");
             let (_res, buf2) = ctx1.send_to(&udp_cli, srv_v6_addr, buf, None).await;
             drop(buf2);
             let _ = ctx1.close_raw(udp_cli.into_raw(), None).await;
         });
     }
+
     let _ = sim.run_until(Instant::from_nanos(50_000_000), 10_000);
     check(ok_flag.get() == 1, 155);
     check(sim.watermarks().hits(FaultKind::NetBitFlip) >= 1, 156);
@@ -1413,17 +1560,20 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
     }) else {
         carbyne_sys::exit(157);
     };
+
     let mut arena = mem.arena();
     let mut cfg = compact_miri_sim_cfg(SimConfig::new(Seed::from_u64(0x600D_0007), 2, 1));
     cfg.profile = SwarmProfile::healthy();
     cfg.profile.tcp_coalesce_ppm = 1_000_000;
     cfg.profile.tcp_split_ppm = 1_000_000; // Coalesce flag must override split on coalesced flight!
     cfg.io_buf_size = 8_192;
+
     if cfg!(miri) {
         cfg.node_partition_bytes = 192 * 1024;
     } else {
         cfg.io_bufs_per_shard = 8;
     }
+
     let Ok(mut sim) = SimEngine::new_in(&mut arena, cfg) else {
         carbyne_sys::exit(158);
     };
@@ -1433,14 +1583,17 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
     else {
         carbyne_sys::exit(159);
     };
+
     let Ok((ln_v6, addr_v6)) = sim.bind_tcp_listener_v6(0, 8080) else {
         carbyne_sys::exit(160);
     };
+
     // Duplicate same-family bind must fail with EADDRINUSE, and dual-stack bind must conflict too.
     check(
         sim.bind_tcp_listener_v6(0, 8080) == Err(Errno::EADDRINUSE),
         161,
     );
+
     check(
         sim.bind_tcp_listener(0, 8080) == Err(Errno::EADDRINUSE),
         162,
@@ -1449,17 +1602,21 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
     let Ok((udp_v4, _)) = sim.bind_udp_socket_typed(1, 0, carbyne_net::IpVersion::V4) else {
         carbyne_sys::exit(163);
     };
+
     let Ok((udp_srv_v4, udp_srv_addr4)) =
         sim.bind_udp_socket_typed(0, 5354, carbyne_net::IpVersion::V4)
     else {
         carbyne_sys::exit(164);
     };
+
     let Ok(cli_v4_bad) = sim.open_tcp_socket_typed(1, carbyne_net::IpVersion::V4) else {
         carbyne_sys::exit(165);
     };
+
     let Ok(cli_v6_ok) = sim.open_tcp_socket_typed(1, carbyne_net::IpVersion::V6) else {
         carbyne_sys::exit(166);
     };
+
     let done_mask = arena.alloc_val(Cell::new(0u32)).unwrap();
     let done_ref: &_ = done_mask;
 
@@ -1468,6 +1625,7 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
             let Ok(conn6) = ctx0.accept(&ln_v6, None).await else {
                 return;
             };
+
             // Delay reading so two back-to-back client segments arrive while `had_rx == true` and coalesce!
             let _ = ctx0.sleep(Duration::from_millis_saturating(5)).await;
             if let Some(buf) = pool0.acquire_one() {
@@ -1475,8 +1633,10 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
                 if r == Ok(16) && b2.as_slice() == b"AAAABBBBCCCCDDDD" {
                     done_ref.set(done_ref.get() | 1);
                 }
+
                 drop(b2);
             }
+
             let _ = ctx0.close_raw(conn6.into_raw(), None).await;
             let _ = ctx0.close_raw(ln_v6.into_raw(), None).await;
             let _ = ctx0.close_raw(ln_v4.into_raw(), None).await;
@@ -1490,6 +1650,7 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
             if ctx1.connect(&cli_v4_bad, addr_v6, None).await == Err(Errno::EAFNOSUPPORT) {
                 done_ref.set(done_ref.get() | 2);
             }
+
             let _ = ctx1.close_raw(cli_v4_bad.into_raw(), None).await;
 
             // 2. AF_INET UDP socket sending to IPv6 address -> EAFNOSUPPORT; >4096 B UDP datagram -> EMSGSIZE.
@@ -1503,6 +1664,7 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
                     done_ref.set(done_ref.get() | 4);
                 }
             }
+
             let _ = ctx1.close_raw(udp_v4.into_raw(), None).await;
 
             // 3. AF_INET6 socket connecting to IPv4 fails with EAFNOSUPPORT, then connecting to IPv6 succeeds!
@@ -1518,6 +1680,7 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
                 drop(tbuf);
                 done_ref.set(done_ref.get() | 8);
             }
+
             let _ = ctx1.close_raw(cli_v6_ok.into_raw(), None).await;
         });
     }
@@ -1532,12 +1695,14 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
         let Ok(mut m6_mem) = map_sim_memory(24 * 1024 * 1024) else {
             carbyne_sys::exit(169);
         };
+
         let Ok(mut scratch) = m6_mem
             .arena()
             .carve_scratch(23 * 1024 * 1024, Align::PAGE_4K)
         else {
             carbyne_sys::exit(170);
         };
+
         for s in 0..8u64 {
             let mut scope = scratch.scope();
             let res = carbyne_sim::run_m6_net_seed(
@@ -1546,8 +1711,10 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
                 SwarmProfile::healthy(),
                 None,
             );
+
             check(res.is_ok(), 171);
         }
+
         for s in 0..3u64 {
             let mut scope = scratch.scope();
             let res1 = carbyne_sim::run_m6_tls_backpressure_seed(
@@ -1556,6 +1723,7 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
                 SwarmProfile::healthy(),
                 None,
             );
+
             check(res1.is_ok(), 172);
             if s == 0 {
                 let mut scope2 = scratch.scope();
@@ -1565,6 +1733,7 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
                     SwarmProfile::healthy(),
                     None,
                 );
+
                 check(
                     res1.ok().map(|r| r.digest) == res2.ok().map(|r| r.digest),
                     173,
@@ -1581,6 +1750,7 @@ fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
     test_hard_power_cord_pull_crash_and_reboot();
     test_sim_udp_peer_bitflip_and_ipv6();
     test_sim_net_family_isolation_emsgsize_and_coalesce();
+
     #[cfg(not(miri))]
     {
         test_deadlock_detector_4_shard_cycle();
@@ -1589,6 +1759,7 @@ fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
         test_adversarial_sp2_regressions();
         test_deterministic_pq_crypto_over_sim_net();
     }
+
     let _ = carbyne_sys::write_stdout_all(b"sim_suite ok\n");
     0
 }

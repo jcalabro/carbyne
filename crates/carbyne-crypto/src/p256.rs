@@ -35,36 +35,42 @@ const P_MOD: [u64; 4] = [
     0x0000_0000_0000_0000,
     0xffff_ffff_0000_0001,
 ];
+
 const P_MINUS_2: [u64; 4] = [
     0xffff_ffff_ffff_fffd,
     0x0000_0000_ffff_ffff,
     0x0000_0000_0000_0000,
     0xffff_ffff_0000_0001,
 ];
+
 const P_R: [u64; 4] = [
     0x0000_0000_0000_0001,
     0xffff_ffff_0000_0000,
     0xffff_ffff_ffff_ffff,
     0x0000_0000_ffff_fffe,
 ];
+
 const P_R2: [u64; 4] = [
     0x0000_0000_0000_0003,
     0xffff_fffb_ffff_ffff,
     0xffff_ffff_ffff_fffe,
     0x0000_0004_ffff_fffd,
 ];
+
 const P_B_MONT: [u64; 4] = [
     0xd89c_df62_29c4_bddf,
     0xacf0_05cd_7884_3090,
     0xe5a2_20ab_f721_2ed6,
     0xdc30_061d_0487_4834,
 ];
+
 const P_GX_MONT: [u64; 4] = [
     0x79e7_30d4_18a9_143c,
     0x75ba_95fc_5fed_b601,
     0x79fb_732b_7762_2510,
     0x1890_5f76_a537_55c6,
 ];
+
 const P_GY_MONT: [u64; 4] = [
     0xddf2_5357_ce95_560a,
     0x8b4a_b8e4_ba19_e45c,
@@ -79,24 +85,28 @@ const N_MOD: [u64; 4] = [
     0xffff_ffff_ffff_ffff,
     0xffff_ffff_0000_0000,
 ];
+
 const N_MINUS_2: [u64; 4] = [
     0xf3b9_cac2_fc63_254f,
     0xbce6_faad_a717_9e84,
     0xffff_ffff_ffff_ffff,
     0xffff_ffff_0000_0000,
 ];
+
 const N_R: [u64; 4] = [
     0x0c46_353d_039c_daaf,
     0x4319_0552_58e8_617b,
     0x0000_0000_0000_0000,
     0x0000_0000_ffff_ffff,
 ];
+
 const N_R2: [u64; 4] = [
     0x8324_4c95_be79_eea2,
     0x4699_799c_49bd_6fa6,
     0x2845_b239_2b6b_ec59,
     0x66e1_2d94_f3d9_5620,
 ];
+
 const N_INV64: u64 = 0xccd1_c8aa_ee00_bc4f;
 
 /// Error returned by ECDSA-P256 or P-256 ECDHE operations.
@@ -413,6 +423,7 @@ fn mont_pow_public_exp_ct(
     let mut tbl = [r_one; 16];
     tbl[1] = base;
     let mut k = 2usize;
+
     while k < 16 {
         tbl[k] = if (k & 1) == 0 {
             let half = tbl[k >> 1];
@@ -420,16 +431,19 @@ fn mont_pow_public_exp_ct(
         } else {
             mul_fn(tbl[k - 1], base)
         };
+
         k += 1;
     }
 
     let mut acc = r_one;
     let mut started = false;
     let mut limb_idx = 4usize;
+
     while limb_idx > 0 {
         limb_idx -= 1;
         let word = public_exp[limb_idx];
         let mut shift = 64u32;
+
         while shift > 0 {
             shift -= 4;
             if started {
@@ -438,6 +452,7 @@ fn mont_pow_public_exp_ct(
                 acc = mul_fn(acc, acc);
                 acc = mul_fn(acc, acc);
             }
+
             let w = ((word >> shift) & 0xF) as usize;
             if w != 0 {
                 acc = if started { mul_fn(acc, tbl[w]) } else { tbl[w] };
@@ -445,6 +460,7 @@ fn mont_pow_public_exp_ct(
             }
         }
     }
+
     tbl.zeroize();
     acc
 }
@@ -457,6 +473,7 @@ const fn fp_pow_const(base: [u64; 4], exp: [u64; 4]) -> [u64; 4] {
         limb_idx -= 1;
         let word = exp[limb_idx];
         let mut bit = 64u32;
+
         while bit > 0 {
             bit -= 1;
             acc = fp_mont_mul_const(acc, acc);
@@ -465,6 +482,7 @@ const fn fp_pow_const(base: [u64; 4], exp: [u64; 4]) -> [u64; 4] {
             }
         }
     }
+
     acc
 }
 
@@ -493,6 +511,7 @@ impl Fp {
         if borrow == 0 {
             return None;
         }
+
         Some(Self(fp_mont_mul_ct(u.0, P_R2)))
     }
 
@@ -584,12 +603,14 @@ impl Fp {
             0x4000_0000_0000_0000,
             0x3fff_ffff_c000_0000,
         ];
+
         let root = Self(mont_pow_public_exp_ct(
             self.0,
             P_PLUS_1_DIV_4,
             P_R,
             fp_mont_mul_ct,
         ));
+
         if root.square() == self {
             Some(root)
         } else {
@@ -618,10 +639,12 @@ impl Fn256 {
         if u.is_zero() {
             return None;
         }
+
         let (_, borrow) = sub4(u.0, N_MOD);
         if borrow == 0 {
             return None;
         }
+
         Some(Self(fn_mont_mul_ct(u.0, N_R2)))
     }
 
@@ -1026,6 +1049,7 @@ impl ProjectivePoint {
             if step < 7 {
                 acc = acc.double().double().double().double();
             }
+
             let mut g = 0usize;
             while g < 8 {
                 let limb = g >> 1;
@@ -1034,17 +1058,20 @@ impl ProjectivePoint {
                 let row = &G_PRECOMP[g];
                 let mut selected = row[0];
                 let mut j = 1u8;
+
                 while j <= 15 {
                     let eq = Choice::from_u8((u16::from(w ^ j).wrapping_sub(1) >> 15) as u8);
                     selected = AffinePoint::select_ct(&selected, &row[usize::from(j - 1)], eq);
                     j += 1;
                 }
+
                 let added = acc.add_mixed(&selected);
                 let nz = Choice::from_u8((u16::from(w).wrapping_neg() >> 15) as u8);
                 acc = Self::select_ct(&acc, &added, nz);
                 g += 1;
             }
         }
+
         acc
     }
 
@@ -1059,12 +1086,14 @@ impl ProjectivePoint {
         let mut tbl = [Self::IDENTITY; 16];
         tbl[1] = *point;
         let mut i = 2usize;
+
         while i < 16 {
             tbl[i] = if (i & 1) == 0 {
                 tbl[i >> 1].double()
             } else {
                 tbl[i - 1].add(point)
             };
+
             i += 1;
         }
 
@@ -1074,22 +1103,27 @@ impl ProjectivePoint {
             limb_idx -= 1;
             let word = scalar_limbs[limb_idx];
             let mut shift = 64u32;
+
             while shift > 0 {
                 shift -= 4;
                 if !(limb_idx == 3 && shift == 60) {
                     acc = acc.double().double().double().double();
                 }
+
                 let w = ((word >> shift) & 0xF) as u8;
                 let mut selected = tbl[0];
                 let mut j = 1u8;
+
                 while j < 16 {
                     let eq = Choice::from_u8((u16::from(w ^ j).wrapping_sub(1) >> 15) as u8);
                     selected = Self::select_ct(&selected, &tbl[usize::from(j)], eq);
                     j += 1;
                 }
+
                 acc = acc.add(&selected);
             }
         }
+
         tbl.zeroize();
         acc
     }
@@ -1102,26 +1136,31 @@ impl ProjectivePoint {
         let mut q_tbl = [Self::IDENTITY; 16];
         q_tbl[1] = *q;
         let mut i = 2usize;
+
         while i < 16 {
             q_tbl[i] = if (i & 1) == 0 {
                 q_tbl[i >> 1].double()
             } else {
                 q_tbl[i - 1].add(q)
             };
+
             i += 1;
         }
 
         let mut acc = Self::IDENTITY;
         let mut started = false;
         let mut step = 64u32;
+
         while step > 0 {
             step -= 1;
             if started {
                 acc = acc.double().double().double().double();
             }
+
             let u2_limb = (step >> 4) as usize;
             let u2_shift = (step & 15) * 4;
             let w_q = ((u2[u2_limb] >> u2_shift) & 0xF) as usize;
+
             if w_q != 0 {
                 acc = if started {
                     acc.add(&q_tbl[w_q])
@@ -1130,12 +1169,14 @@ impl ProjectivePoint {
                     q_tbl[w_q]
                 };
             }
+
             if step < 8 {
                 let mut g = 0usize;
                 while g < 8 {
                     let limb = g >> 1;
                     let shift = ((g & 1) as u32) * 32 + step * 4;
                     let w_g = ((u1[limb] >> shift) & 0xF) as usize;
+
                     if w_g != 0 {
                         let aff = &G_PRECOMP[g][w_g - 1];
                         acc = if started {
@@ -1149,10 +1190,12 @@ impl ProjectivePoint {
                             }
                         };
                     }
+
                     g += 1;
                 }
             }
         }
+
         acc
     }
 
@@ -1164,6 +1207,7 @@ impl ProjectivePoint {
         let q1 = *q;
         let q2 = q1.double();
         let q3 = q2.add(&q1);
+
         let table = [
             Self::IDENTITY,
             q1,
@@ -1182,19 +1226,23 @@ impl ProjectivePoint {
             g3.add(&q2),
             g3.add(&q3),
         ];
+
         let mut acc = Self::IDENTITY;
         let mut started = false;
         let mut step = 128u32;
+
         while step > 0 {
             step -= 1;
             if started {
                 acc = acc.double().double();
             }
+
             let limb = (step >> 5) as usize;
             let shift = (step & 31) * 2;
             let w1 = ((u1[limb] >> shift) & 3) as usize;
             let w2 = ((u2[limb] >> shift) & 3) as usize;
             let idx = (w1 << 2) | w2;
+
             if idx != 0
                 && let Some(entry) = table.get(idx)
             {
@@ -1202,6 +1250,7 @@ impl ProjectivePoint {
                 started = true;
             }
         }
+
         acc
     }
 
@@ -1221,14 +1270,17 @@ const fn build_g_precomp() -> [[AffinePoint; 15]; 8] {
     let mut proj = [ProjectivePoint::IDENTITY; 120];
     let mut base = ProjectivePoint::GENERATOR;
     let mut g = 0usize;
+
     while g < 8 {
         proj[g * 15] = base;
         proj[g * 15 + 1] = base.double_const();
         let mut w = 2usize;
+
         while w < 15 {
             proj[g * 15 + w] = proj[g * 15 + w - 1].add_const(&base);
             w += 1;
         }
+
         if g < 7 {
             let mut d = 0usize;
             while d < 32 {
@@ -1236,12 +1288,14 @@ const fn build_g_precomp() -> [[AffinePoint; 15]; 8] {
                 d += 1;
             }
         }
+
         g += 1;
     }
 
     let mut z_prod = [Fp::ONE; 120];
     z_prod[0] = proj[0].z;
     let mut i = 1usize;
+
     while i < 120 {
         z_prod[i] = z_prod[i - 1].mul_const(proj[i].z);
         i += 1;
@@ -1252,6 +1306,7 @@ const fn build_g_precomp() -> [[AffinePoint; 15]; 8] {
         x: Fp::ZERO,
         y: Fp::ZERO,
     }; 15]; 8];
+
     let mut idx = 119usize;
     while idx > 0 {
         let z_inv = inv.mul_const(z_prod[idx - 1]);
@@ -1260,12 +1315,15 @@ const fn build_g_precomp() -> [[AffinePoint; 15]; 8] {
             x: proj[idx].x.mul_const(z_inv),
             y: proj[idx].y.mul_const(z_inv),
         };
+
         idx -= 1;
     }
+
     out[0][0] = AffinePoint {
         x: proj[0].x.mul_const(inv),
         y: proj[0].y.mul_const(inv),
     };
+
     out
 }
 
@@ -1326,13 +1384,16 @@ impl EcdsaP256Signature {
         if r_slice.len() > 32 || s_slice.len() > 32 {
             return Err(EcdsaP256Error::InvalidSignature);
         }
+
         let mut rs = [0u8; 64];
         if let Some(dst) = rs.get_mut(32 - r_slice.len()..32) {
             dst.copy_from_slice(r_slice);
         }
+
         if let Some(dst) = rs.get_mut(64 - s_slice.len()..64) {
             dst.copy_from_slice(s_slice);
         }
+
         Self::from_fixed_bytes(&rs)
     }
 
@@ -1365,6 +1426,7 @@ impl EcdsaP256Signature {
         if let Some(dst) = out.get_mut(..len) {
             dst.copy_from_slice(bb.as_bytes());
         }
+
         (out, len)
     }
 }
@@ -1475,9 +1537,11 @@ impl EcdsaP256SigningKey {
             d_fn.zeroize();
             return Err(EcdsaP256Error::InvalidPrivateKey);
         }
+
         let mut d_limbs = d_fn.to_u256_ct().0;
         let pub_pt = ProjectivePoint::mul_base_ct(d_limbs);
         d_limbs.zeroize();
+
         Ok(Self {
             scalar_be: Secret::new(*bytes),
             scalar_fn: d_fn,
@@ -1552,8 +1616,10 @@ impl EcdsaP256SigningKey {
             if let Some(ent) = extra_entropy {
                 mac.update(ent);
             }
+
             k_mac = mac.finalize();
         }
+
         // Step e: V = HMAC_K(V)
         v = HmacSha256::mac(&k_mac, &v);
 
@@ -1567,8 +1633,10 @@ impl EcdsaP256SigningKey {
             if let Some(ent) = extra_entropy {
                 mac.update(ent);
             }
+
             k_mac = mac.finalize();
         }
+
         // Step g: V = HMAC_K(V)
         v = HmacSha256::mac(&k_mac, &v);
         h1_octets.zeroize();
@@ -1582,6 +1650,7 @@ impl EcdsaP256SigningKey {
                 k_mac.zeroize();
                 return EcdsaP256Signature { rs };
             }
+
             let mut mac = HmacSha256::new(&k_mac);
             mac.update(&v);
             mac.update(&[0x00]);
@@ -1607,6 +1676,7 @@ impl fmt::Debug for EcdsaP256VerifyingKey {
 impl EcdsaP256VerifyingKey {
     /// IANA TLS 1.3 `NamedGroup` codepoint for `secp256r1` (RFC 8446).
     pub const TLS_NAMED_GROUP: u16 = 0x0017;
+
     /// IANA TLS 1.3 `SignatureScheme` codepoint for `ecdsa_secp256r1_sha256` (RFC 8446).
     pub const TLS_SIGNATURE_SCHEME: u16 = 0x0403;
 
@@ -1624,6 +1694,7 @@ impl EcdsaP256VerifyingKey {
                 if !is_on_curve(x, y) {
                     return Err(EcdsaP256Error::InvalidPublicKey);
                 }
+
                 (x, y)
             }
             33 if matches!(sec1.first().copied(), Some(0x02 | 0x03)) => {
@@ -1636,10 +1707,12 @@ impl EcdsaP256VerifyingKey {
                 if y == Fp::ZERO && want_odd {
                     return Err(EcdsaP256Error::InvalidPublicKey);
                 }
+
                 let y_odd = (y.to_be_bytes()[31] & 1) != 0;
                 if y_odd != want_odd {
                     y = y.neg();
                 }
+
                 (x, y)
             }
             _ => return Err(EcdsaP256Error::InvalidPublicKey),
@@ -1685,8 +1758,10 @@ impl EcdsaP256VerifyingKey {
                     {
                         return Err(DerError::InvalidOid);
                     }
+
                     Ok(())
                 })?;
+
                 seq.read_bit_string_bytes()
             })
             .map_err(EcdsaP256Error::Der)?;
@@ -1721,6 +1796,7 @@ impl EcdsaP256VerifyingKey {
                 dst.copy_from_slice(digest);
             }
         }
+
         let z = Fn256::from_u256_reduced_ct(U256::from_be_bytes(z_bytes));
 
         let s_inv = s.invert_ct();
@@ -1812,9 +1888,11 @@ impl P256PublicKey {
         if bytes.len() != Self::LEN || bytes.first().copied() != Some(0x04) {
             return Err(EcdsaP256Error::InvalidPublicKey);
         }
+
         let vk = EcdsaP256VerifyingKey::from_sec1_bytes(bytes)?;
         let mut sec1 = [0u8; Self::LEN];
         sec1.copy_from_slice(bytes);
+
         Ok(Self {
             sec1,
             point: vk.point,
@@ -1876,6 +1954,7 @@ impl P256SecretKey {
             d_fn.zeroize();
             return Err(EcdsaP256Error::InvalidPrivateKey);
         }
+
         let scalar_limbs = d_fn.to_u256_ct().0;
         d_fn.zeroize();
         Ok(Self { scalar_limbs })
@@ -1890,6 +1969,7 @@ impl P256SecretKey {
         sec1[0] = 0x04;
         sec1[1..33].copy_from_slice(&x.to_be_bytes());
         sec1[33..65].copy_from_slice(&y.to_be_bytes());
+
         P256PublicKey {
             sec1,
             point: ProjectivePoint { x, y, z: Fp::ONE },
@@ -1905,6 +1985,7 @@ impl P256SecretKey {
         if !ok.to_bool() {
             return Err(EcdsaP256Error::InvalidPublicKey);
         }
+
         Ok(shared)
     }
 

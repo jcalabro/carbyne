@@ -13,8 +13,10 @@ use crate::{FixedVec, FullError};
 
 /// Sentinel indicating the end of a doubly-linked list.
 pub const LIST_NONE: u32 = u32::MAX;
+
 /// Internal sentinel stored in `prev` to mark a slot currently on the free list.
 const FREE_TAG: u32 = u32::MAX - 1;
+
 /// Maximum supported capacity (`u32::MAX - 2`).
 const MAX_LIST_CAP: usize = (u32::MAX - 2) as usize;
 
@@ -55,6 +57,7 @@ impl<'a, T> IntrusiveList<'a, T> {
         if capacity > MAX_LIST_CAP {
             return Err(AllocError::LayoutOverflow);
         }
+
         let nodes = FixedVec::new_in(arena, capacity)?;
         Ok(Self {
             nodes,
@@ -164,6 +167,7 @@ impl<'a, T> IntrusiveList<'a, T> {
         if node.prev == FREE_TAG {
             return None;
         }
+
         node.value.as_ref()
     }
 
@@ -175,6 +179,7 @@ impl<'a, T> IntrusiveList<'a, T> {
         if node.prev == FREE_TAG {
             return None;
         }
+
         node.value.as_mut()
     }
 
@@ -190,11 +195,14 @@ impl<'a, T> IntrusiveList<'a, T> {
                 node.value = Some(value);
                 return Ok(idx);
             }
+
             return Err(FullError(value));
         }
+
         if self.nodes.len() >= self.capacity as usize {
             return Err(FullError(value));
         }
+
         #[allow(clippy::cast_possible_truncation)]
         let idx = self.nodes.len() as u32;
         if let Err(FullError(node)) = self.nodes.try_push(Node {
@@ -209,6 +217,7 @@ impl<'a, T> IntrusiveList<'a, T> {
                 }
             })));
         }
+
         Ok(idx)
     }
 
@@ -219,11 +228,13 @@ impl<'a, T> IntrusiveList<'a, T> {
             node.prev = LIST_NONE;
             node.next = old_head;
         }
+
         if old_head == LIST_NONE {
             self.tail = idx;
         } else if let Some(h) = self.nodes.as_mut_slice().get_mut(old_head as usize) {
             h.prev = idx;
         }
+
         self.head = idx;
     }
 
@@ -234,11 +245,13 @@ impl<'a, T> IntrusiveList<'a, T> {
             node.prev = old_tail;
             node.next = LIST_NONE;
         }
+
         if old_tail == LIST_NONE {
             self.head = idx;
         } else if let Some(t) = self.nodes.as_mut_slice().get_mut(old_tail as usize) {
             t.next = idx;
         }
+
         self.tail = idx;
     }
 
@@ -248,16 +261,19 @@ impl<'a, T> IntrusiveList<'a, T> {
             Some(n) if n.prev != FREE_TAG => (n.prev, n.next),
             _ => return false,
         };
+
         if prev == LIST_NONE {
             self.head = next;
         } else if let Some(p) = self.nodes.as_mut_slice().get_mut(prev as usize) {
             p.next = next;
         }
+
         if next == LIST_NONE {
             self.tail = prev;
         } else if let Some(n) = self.nodes.as_mut_slice().get_mut(next as usize) {
             n.prev = prev;
         }
+
         true
     }
 
@@ -287,6 +303,7 @@ impl<'a, T> IntrusiveList<'a, T> {
         if self.head == LIST_NONE {
             return None;
         }
+
         self.remove(self.head)
     }
 
@@ -296,6 +313,7 @@ impl<'a, T> IntrusiveList<'a, T> {
         if self.tail == LIST_NONE {
             return None;
         }
+
         self.remove(self.tail)
     }
 
@@ -305,6 +323,7 @@ impl<'a, T> IntrusiveList<'a, T> {
         if !self.unlink(idx) {
             return None;
         }
+
         let node = self.nodes.as_mut_slice().get_mut(idx as usize)?;
         let val = node.value.take();
         node.prev = FREE_TAG;
@@ -321,12 +340,15 @@ impl<'a, T> IntrusiveList<'a, T> {
         let Some(node) = self.nodes.as_slice().get(idx as usize) else {
             return false;
         };
+
         if node.prev == FREE_TAG {
             return false;
         }
+
         if self.head == idx {
             return true;
         }
+
         let _ = self.unlink(idx);
         self.link_front(idx);
         true
@@ -338,12 +360,15 @@ impl<'a, T> IntrusiveList<'a, T> {
         let Some(node) = self.nodes.as_slice().get(idx as usize) else {
             return false;
         };
+
         if node.prev == FREE_TAG {
             return false;
         }
+
         if self.tail == idx {
             return true;
         }
+
         let _ = self.unlink(idx);
         self.link_back(idx);
         true
@@ -405,6 +430,7 @@ impl<'a, T> Iterator for IntrusiveListIter<'a, T> {
         if self.cur == LIST_NONE {
             return None;
         }
+
         let node = self.nodes.get(self.cur as usize)?;
         self.cur = node.next;
         self.remaining = self.remaining.saturating_sub(1);
@@ -453,6 +479,7 @@ impl<'a, T> Iterator for IntrusiveListRevIter<'a, T> {
         if self.cur == LIST_NONE {
             return None;
         }
+
         let node = self.nodes.get(self.cur as usize)?;
         self.cur = node.prev;
         self.remaining = self.remaining.saturating_sub(1);

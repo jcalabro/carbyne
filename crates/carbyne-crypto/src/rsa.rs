@@ -15,6 +15,7 @@ use crate::subtle::ct_eq;
 
 /// Maximum supported RSA modulus size in bytes (8192 bits, covering root CAs).
 pub const MAX_RSA_MODULUS_BYTES: usize = 1024;
+
 const MAX_LIMBS: usize = MAX_RSA_MODULUS_BYTES / 8; // 128 x u64 = 8192 bits
 
 /// Minimum secure RSA modulus size in bits (2048 bits).
@@ -111,6 +112,7 @@ pub enum RsaKeyRestriction {
     /// `rsaEncryption` (`1.2.840.113549.1.1.1`) or raw PKCS#1 components: usable with PKCS#1 v1.5
     /// and TLS 1.3 `rsa_pss_rsae_*`.
     RsaEncryption,
+
     /// `id-RSASSA-PSS` (`1.2.840.113549.1.1.10`): usable ONLY with RSASSA-PSS (never PKCS#1 v1.5).
     /// When `RSASSA-PSS-params` are present on the SPKI, `hash` and `min_salt_len` constrain all
     /// signature verifications performed with this key (RFC 4055 §3.1).
@@ -201,11 +203,13 @@ impl RsaPublicKey {
         if n_trim.len() > MAX_RSA_MODULUS_BYTES {
             return Err(RsaError::ModulusTooLarge);
         }
+
         let top = n_trim.first().copied().unwrap_or(0);
         let n_bits = (n_trim.len() - 1) * 8 + (8 - top.leading_zeros() as usize);
         if n_bits < min_bits {
             return Err(RsaError::ModulusTooSmall);
         }
+
         if n_bits < 2 || (n_trim.last().copied().unwrap_or(0) & 1) == 0 {
             return Err(RsaError::InvalidModulus);
         }
@@ -219,10 +223,12 @@ impl RsaPublicKey {
         if e_trim.len() > 4 {
             return Err(RsaError::InvalidExponent);
         }
+
         let mut e = 0u32;
         for &b in e_trim {
             e = (e << 8) | u32::from(b);
         }
+
         if e < 3 || (e & 1) == 0 {
             return Err(RsaError::InvalidExponent);
         }
@@ -292,6 +298,7 @@ impl RsaPublicKey {
                         Err(DerError::InvalidOid)
                     }
                 })?;
+
                 let pkcs1 = seq.read_bit_string_bytes()?;
                 Ok((restriction, pkcs1))
             })
@@ -363,9 +370,11 @@ impl RsaPublicKey {
         if matches!(self.restriction, RsaKeyRestriction::PssOnly { .. }) {
             return Err(RsaError::KeyRestrictionMismatch);
         }
+
         if digest.len() != hash.digest_len() {
             return Err(RsaError::VerificationFailed);
         }
+
         let mut em = [0u8; MAX_RSA_MODULUS_BYTES];
         self.rsavp1(signature, &mut em)?;
         let em_slice = em.get(..self.n_bytes).ok_or(RsaError::VerificationFailed)?;
@@ -377,27 +386,34 @@ impl RsaPublicKey {
         if self.n_bytes < t_len + 11 {
             return Err(RsaError::VerificationFailed);
         }
+
         let ps_len = self.n_bytes - t_len - 3;
 
         let mut expected = [0u8; MAX_RSA_MODULUS_BYTES];
         let Some(exp_slice) = expected.get_mut(..self.n_bytes) else {
             return Err(RsaError::VerificationFailed);
         };
+
         if let Some(slot) = exp_slice.get_mut(0) {
             *slot = 0x00;
         }
+
         if let Some(slot) = exp_slice.get_mut(1) {
             *slot = 0x01;
         }
+
         if let Some(ps) = exp_slice.get_mut(2..2 + ps_len) {
             ps.fill(0xFF);
         }
+
         if let Some(sep) = exp_slice.get_mut(2 + ps_len) {
             *sep = 0x00;
         }
+
         if let Some(p_dst) = exp_slice.get_mut(3 + ps_len..3 + ps_len + prefix.len()) {
             p_dst.copy_from_slice(prefix);
         }
+
         if let Some(d_dst) = exp_slice.get_mut(3 + ps_len + prefix.len()..self.n_bytes) {
             d_dst.copy_from_slice(digest);
         }
@@ -463,6 +479,7 @@ impl RsaPublicKey {
         {
             return Err(RsaError::KeyRestrictionMismatch);
         }
+
         let h_len = hash.digest_len();
         if digest.len() != h_len {
             return Err(RsaError::VerificationFailed);
@@ -479,12 +496,14 @@ impl RsaPublicKey {
         if em_offset > 0 && em_full[0] != 0x00 {
             return Err(RsaError::VerificationFailed);
         }
+
         let em = &em_full[em_offset..em_offset + em_len];
 
         let min_s = expected_salt_len.unwrap_or(0);
         if em_len < h_len + min_s + 2 {
             return Err(RsaError::VerificationFailed);
         }
+
         if em[em_len - 1] != 0xBC {
             return Err(RsaError::VerificationFailed);
         }
@@ -507,6 +526,7 @@ impl RsaPublicKey {
         for (d, &m) in db[..db_len].iter_mut().zip(masked_db.iter()) {
             *d ^= m;
         }
+
         if unused_bits > 0 {
             db[0] &= 0xFFu8 >> unused_bits;
         }
@@ -519,6 +539,7 @@ impl RsaPublicKey {
         if db[sep_idx] != 0x01 {
             return Err(RsaError::VerificationFailed);
         }
+
         let salt = &db[sep_idx + 1..db_len];
         if let RsaKeyRestriction::PssOnly {
             min_salt_len: Some(min_s),
@@ -528,6 +549,7 @@ impl RsaPublicKey {
         {
             return Err(RsaError::KeyRestrictionMismatch);
         }
+
         if let Some(want_s) = expected_salt_len
             && salt.len() != want_s
         {
@@ -552,6 +574,7 @@ impl RsaPublicKey {
         if signature.len() != self.n_bytes {
             return Err(RsaError::InvalidSignatureLength);
         }
+
         let mut s = [0u64; MAX_LIMBS];
         if let Some(dst) = s.get_mut(..self.n_limbs) {
             be_bytes_to_limbs(signature, dst);
@@ -566,6 +589,7 @@ impl RsaPublicKey {
         if let (Some(src), Some(dst)) = (m.get(..self.n_limbs), out_em.get_mut(..self.n_bytes)) {
             limbs_to_be_bytes(src, dst);
         }
+
         Ok(())
     }
 
@@ -574,12 +598,14 @@ impl RsaPublicKey {
         let base_mont = self.mont_mul(base, &self.r2);
         let mut acc = base_mont;
         let e_bits = 32 - self.e.leading_zeros();
+
         for bit in (0..e_bits - 1).rev() {
             acc = self.mont_mul(&acc, &acc);
             if ((self.e >> bit) & 1) != 0 {
                 acc = self.mont_mul(&acc, &base_mont);
             }
         }
+
         let mut one = [0u64; MAX_LIMBS];
         one[0] = 1;
         self.mont_mul(&acc, &one)
@@ -614,12 +640,14 @@ pub fn parse_rsassa_pss_params(alg: &mut DerReader<'_>) -> Result<(RsaHash, usiz
             // Omitted `hashAlgorithm` defaults to SHA-1 per RFC 4055 §3.1.
             return Err(DerError::InvalidOid);
         }
+
         let hash = params.read_nested(tag::context_constructed(0), |inner| {
             inner.read_sequence(|hash_alg| {
                 let h = map_hash_oid(hash_alg.read_oid()?)?;
                 if !hash_alg.is_empty() {
                     hash_alg.read_null()?;
                 }
+
                 Ok(h)
             })
         })?;
@@ -628,21 +656,25 @@ pub fn parse_rsassa_pss_params(alg: &mut DerReader<'_>) -> Result<(RsaHash, usiz
             // Omitted `maskGenAlgorithm` defaults to `mgf1SHA1` per RFC 4055 §3.1.
             return Err(DerError::InvalidOid);
         }
+
         let mgf_hash = params.read_nested(tag::context_constructed(1), |inner| {
             inner.read_sequence(|mgf_alg| {
                 let mgf_oid = mgf_alg.read_oid()?;
                 if mgf_oid != oid::MGF1 {
                     return Err(DerError::InvalidOid);
                 }
+
                 mgf_alg.read_sequence(|mgf_h| {
                     let h = map_hash_oid(mgf_h.read_oid()?)?;
                     if !mgf_h.is_empty() {
                         mgf_h.read_null()?;
                     }
+
                     Ok(h)
                 })
             })
         })?;
+
         if mgf_hash != hash {
             return Err(DerError::InvalidOid);
         }
@@ -653,14 +685,17 @@ pub fn parse_rsassa_pss_params(alg: &mut DerReader<'_>) -> Result<(RsaHash, usiz
                 if raw.len() > 2 {
                     return Err(DerError::NonCanonicalInteger);
                 }
+
                 let mut val = 0usize;
                 for &b in raw {
                     val = (val << 8) | usize::from(b);
                 }
+
                 // ITU-T X.690 §11.5: `DEFAULT 20` MUST NOT be explicitly encoded in DER.
                 if val == 20 {
                     return Err(DerError::NonCanonicalInteger);
                 }
+
                 Ok(val)
             })?
         } else {
@@ -700,6 +735,7 @@ fn mont_mul_raw(
             t[j] = v as u64;
             carry = v >> 64;
         }
+
         let sum_k = u128::from(t[k]) + carry;
         t[k] = sum_k as u64;
         t[k + 1] = (sum_k >> 64) as u64;
@@ -711,6 +747,7 @@ fn mont_mul_raw(
             t[j - 1] = v as u64;
             c2 = v >> 64;
         }
+
         let v_k = u128::from(t[k]) + c2;
         t[k - 1] = v_k as u64;
         t[k] = t[k + 1].wrapping_add((v_k >> 64) as u64);
@@ -729,6 +766,7 @@ fn mont_mul_raw(
             borrow = (d >> 127) & 1;
         }
     }
+
     out
 }
 
@@ -740,6 +778,7 @@ const fn neg_mod_inv64(n0: u64) -> u64 {
         inv = inv.wrapping_mul(2u64.wrapping_sub(n0.wrapping_mul(inv)));
         i += 1;
     }
+
     inv.wrapping_neg()
 }
 
@@ -759,6 +798,7 @@ fn compute_r2(n: &[u64; MAX_LIMBS], k: usize, n_bits: usize, n0_inv: u64) -> [u6
             *slot = (*slot << 1) | carry;
             carry = next_carry;
         }
+
         if carry != 0 || !limbs_lt(&mont_two, n, k) {
             let mut borrow = 0u128;
             for j in 0..k {
@@ -774,12 +814,14 @@ fn compute_r2(n: &[u64; MAX_LIMBS], k: usize, n_bits: usize, n0_inv: u64) -> [u6
     let exp = (64 * k) as u32;
     let exp_bits = 32 - exp.leading_zeros();
     let mut acc = mont_two;
+
     for bit in (0..exp_bits - 1).rev() {
         acc = mont_mul_raw(&acc, &acc, n, k, n0_inv);
         if ((exp >> bit) & 1) != 0 {
             acc = mont_mul_raw(&acc, &mont_two, n, k, n0_inv);
         }
     }
+
     acc
 }
 
@@ -791,6 +833,7 @@ fn limbs_lt(a: &[u64; MAX_LIMBS], b: &[u64; MAX_LIMBS], k: usize) -> bool {
             return av < bv;
         }
     }
+
     false
 }
 
@@ -820,6 +863,7 @@ fn mgf1(hash: RsaHash, seed: &[u8], out: &mut [u8]) {
     let mut counter = 0u32;
     let mut pos = 0usize;
     let h_len = hash.digest_len();
+
     while pos < out.len() {
         let c_bytes = counter.to_be_bytes();
         let mut block = [0u8; 64];
@@ -843,10 +887,12 @@ fn mgf1(hash: RsaHash, seed: &[u8], out: &mut [u8]) {
                 block[..64].copy_from_slice(&h.finalize());
             }
         }
+
         let take = h_len.min(out.len() - pos);
         if let (Some(dst), Some(src)) = (out.get_mut(pos..pos + take), block.get(..take)) {
             dst.copy_from_slice(src);
         }
+
         pos += take;
         counter = counter.wrapping_add(1);
     }
@@ -878,5 +924,6 @@ fn hash_pss_m_prime(hash: RsaHash, m_hash: &[u8], salt: &[u8]) -> [u8; 64] {
             out[..64].copy_from_slice(&h.finalize());
         }
     }
+
     out
 }

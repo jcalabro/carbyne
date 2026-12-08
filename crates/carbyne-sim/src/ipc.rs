@@ -15,6 +15,7 @@ use carbyne_sys::Errno;
 /// Bit 14 (`0x4000..0x7FFF`) distinguishes virtual IPC descriptors (`SignalCap`, `PidFd`, pipes)
 /// from `SimStorage` (`0x0000..0x3FFF`) and `SimNet` (`0x8000..0xFFFF`).
 pub const IPC_HANDLE_TAG: u32 = 0x4000;
+
 const IPC_SUBKIND_MASK: u32 = 0x3000;
 const IPC_SUBKIND_SIGNAL: u32 = 0x0000;
 const IPC_SUBKIND_PROC: u32 = 0x1000;
@@ -65,6 +66,7 @@ struct SimPipeSlot {
 
 /// `(slot_idx, shard_id, op_key, max_bytes)` of a woken pipe reader.
 pub type WokenPipeReader = (usize, u16, SlotKey, u32);
+
 #[derive(Debug, Clone, Copy)]
 pub struct IpcCompletion {
     pub node_id: u16,
@@ -95,6 +97,7 @@ impl<'a> SimIpc<'a> {
             status: 0,
             value_u64: 0,
         };
+
         let signals = arena.alloc_with(MAX_SIM_SIGNALS, |_| SimSignalSlot {
             active: false,
             node_id: 0,
@@ -105,6 +108,7 @@ impl<'a> SimIpc<'a> {
             q_len: 0,
             waiter: None,
         })?;
+
         let procs = arena.alloc_with(MAX_SIM_PROCS, |_| SimProcSlot {
             active: false,
             node_id: 0,
@@ -113,6 +117,7 @@ impl<'a> SimIpc<'a> {
             exited: None,
             waiter: None,
         })?;
+
         let pipes = arena.alloc_with(MAX_SIM_PIPES, |_| SimPipeSlot {
             active: false,
             node_id: 0,
@@ -124,6 +129,7 @@ impl<'a> SimIpc<'a> {
             len: 0,
             rx_waiter: None,
         })?;
+
         Ok(Self {
             signals,
             procs,
@@ -159,9 +165,11 @@ impl<'a> SimIpc<'a> {
         if mask.is_empty() {
             return Err(Errno::EINVAL);
         }
+
         let Some(idx) = self.signals.iter().position(|s| !s.active) else {
             return Err(Errno::EMFILE);
         };
+
         let generation = self.bump_gen();
         if let Some(slot) = self.signals.get_mut(idx) {
             slot.active = true;
@@ -172,6 +180,7 @@ impl<'a> SimIpc<'a> {
             slot.q_len = 0;
             slot.waiter = None;
         }
+
         let id = IPC_HANDLE_TAG | IPC_SUBKIND_SIGNAL | (idx as u32);
         Ok(SignalCap::from_raw(
             RawIoHandle::Virtual { id, generation },
@@ -197,6 +206,7 @@ impl<'a> SimIpc<'a> {
             {
                 continue;
             }
+
             let cur_len = slot.q_len as usize;
             let coalesced = info.signal.as_u8() < 32
                 && slot
@@ -210,12 +220,14 @@ impl<'a> SimIpc<'a> {
                 *dst = info;
                 slot.q_len += 1;
             }
+
             if wake_out.is_none()
                 && let Some((w_shard, op_key, max_b)) = slot.waiter.take()
             {
                 wake_out = Some((idx, w_shard, op_key, max_b));
             }
         }
+
         wake_out
     }
 
@@ -226,13 +238,16 @@ impl<'a> SimIpc<'a> {
         let Some(slot) = self.signals.get_mut(idx) else {
             return Err(Errno::EBADF);
         };
+
         if !slot.active {
             return Err(Errno::EBADF);
         }
+
         let max_recs = dst_buf.len() / SIGNALFD_SIGINFO_BYTES;
         if max_recs == 0 {
             return Err(Errno::EINVAL);
         }
+
         let to_pop = (slot.q_len as usize).min(max_recs);
         for i in 0..to_pop {
             let cur_len = slot.q_len as usize;
@@ -244,6 +259,7 @@ impl<'a> SimIpc<'a> {
                     best_pos = j;
                 }
             }
+
             if let Some(&info) = slot.queue.get(best_pos) {
                 let encoded = info.encode_raw();
                 let off = i * SIGNALFD_SIGINFO_BYTES;
@@ -251,11 +267,14 @@ impl<'a> SimIpc<'a> {
                     out_slice.copy_from_slice(&encoded);
                 }
             }
+
             if best_pos + 1 < cur_len {
                 slot.queue.copy_within((best_pos + 1)..cur_len, best_pos);
             }
+
             slot.q_len = slot.q_len.saturating_sub(1);
         }
+
         Ok((to_pop * SIGNALFD_SIGINFO_BYTES) as u32)
     }
 
@@ -265,9 +284,11 @@ impl<'a> SimIpc<'a> {
         let Some(idx) = self.procs.iter().position(|p| !p.active) else {
             return Err(Errno::EMFILE);
         };
+
         let generation = self.bump_gen();
         let pid = self.next_pid;
         self.next_pid = self.next_pid.wrapping_add(1).max(1000);
+
         if let Some(slot) = self.procs.get_mut(idx) {
             slot.active = true;
             slot.node_id = node_id;
@@ -276,6 +297,7 @@ impl<'a> SimIpc<'a> {
             slot.exited = None;
             slot.waiter = None;
         }
+
         let id = IPC_HANDLE_TAG | IPC_SUBKIND_PROC | (idx as u32);
         Ok(ChildProcess::from_raw(
             pid,
@@ -293,14 +315,17 @@ impl<'a> SimIpc<'a> {
         let RawIoHandle::Virtual { id, generation } = raw_pidfd else {
             return None;
         };
+
         if (id & 0xF000) != (IPC_HANDLE_TAG | IPC_SUBKIND_PROC) {
             return None;
         }
+
         let idx = (id & IPC_INDEX_MASK) as usize;
         let slot = self.procs.get_mut(idx)?;
         if !slot.active || slot.generation != generation {
             return None;
         }
+
         slot.exited = Some(status);
         let (shard_id, op_key) = slot.waiter.take()?;
         Some(IpcCompletion {
@@ -318,6 +343,7 @@ impl<'a> SimIpc<'a> {
         let Some(idx) = self.pipes.iter().position(|p| !p.active) else {
             return Err(Errno::EMFILE);
         };
+
         let generation = self.bump_gen();
         if let Some(slot) = self.pipes.get_mut(idx) {
             slot.active = true;
@@ -329,6 +355,7 @@ impl<'a> SimIpc<'a> {
             slot.len = 0;
             slot.rx_waiter = None;
         }
+
         let rx_id = IPC_HANDLE_TAG | IPC_SUBKIND_PIPE_RX | (idx as u32);
         let tx_id = IPC_HANDLE_TAG | IPC_SUBKIND_PIPE_TX | (idx as u32);
         Ok((
@@ -349,14 +376,17 @@ impl<'a> SimIpc<'a> {
         let Some(slot) = self.pipes.get_mut(idx) else {
             return Err(Errno::EBADF);
         };
+
         if !slot.active || !slot.rx_open {
             return Err(Errno::EBADF);
         }
+
         let to_read = (slot.len as usize).min(dst_buf.len());
         for (i, out_b) in dst_buf.iter_mut().take(to_read).enumerate() {
             let pos = ((slot.head as usize) + i) % PIPE_BUF_CAP;
             *out_b = slot.buf.get(pos).copied().unwrap_or(0);
         }
+
         slot.head = ((slot.head as usize + to_read) % PIPE_BUF_CAP) as u16;
         slot.len = slot.len.saturating_sub(to_read as u16);
         Ok(to_read as u32)
@@ -379,12 +409,14 @@ impl<'a> SimIpc<'a> {
                 let RawIoHandle::Virtual { id, generation } = handle else {
                     return (Some(Err(Errno::EBADF)), None);
                 };
+
                 let idx = (id & IPC_INDEX_MASK) as usize;
                 match id & IPC_SUBKIND_MASK {
                     IPC_SUBKIND_SIGNAL => {
                         let Some(slot) = self.signals.get_mut(idx) else {
                             return (Some(Err(Errno::EBADF)), None);
                         };
+
                         if !slot.active
                             || slot.generation != generation
                             || slot.node_id != node_id
@@ -399,6 +431,7 @@ impl<'a> SimIpc<'a> {
                                 None,
                             );
                         }
+
                         if slot.q_len > 0 {
                             let res = self.drain_signal_records(idx, read_dst);
                             (Some(res), None)
@@ -411,6 +444,7 @@ impl<'a> SimIpc<'a> {
                         let Some(slot) = self.pipes.get_mut(idx) else {
                             return (Some(Err(Errno::EBADF)), None);
                         };
+
                         if !slot.active
                             || !slot.rx_open
                             || slot.generation != generation
@@ -418,6 +452,7 @@ impl<'a> SimIpc<'a> {
                         {
                             return (Some(Err(Errno::EBADF)), None);
                         }
+
                         if slot.len > 0 {
                             let res = self.drain_pipe_bytes(idx, read_dst);
                             (Some(res), None)
@@ -435,13 +470,16 @@ impl<'a> SimIpc<'a> {
                 let RawIoHandle::Virtual { id, generation } = handle else {
                     return (Some(Err(Errno::EBADF)), None);
                 };
+
                 if (id & IPC_SUBKIND_MASK) != IPC_SUBKIND_PIPE_TX {
                     return (Some(Err(Errno::EBADF)), None);
                 }
+
                 let idx = (id & IPC_INDEX_MASK) as usize;
                 let Some(slot) = self.pipes.get_mut(idx) else {
                     return (Some(Err(Errno::EBADF)), None);
                 };
+
                 if !slot.active
                     || !slot.tx_open
                     || slot.generation != generation
@@ -449,17 +487,21 @@ impl<'a> SimIpc<'a> {
                 {
                     return (Some(Err(Errno::EBADF)), None);
                 }
+
                 if !slot.rx_open {
                     return (Some(Err(Errno::EPIPE)), None);
                 }
+
                 let req = (len as usize).min(write_src.len());
                 if req == 0 {
                     return (Some(Ok(0)), None);
                 }
+
                 let space = PIPE_BUF_CAP.saturating_sub(slot.len as usize);
                 if space == 0 {
                     return (Some(Err(Errno::EAGAIN)), None);
                 }
+
                 let n_write = req.min(space);
                 for (i, &b) in write_src.iter().take(n_write).enumerate() {
                     let pos = ((slot.head as usize) + (slot.len as usize) + i) % PIPE_BUF_CAP;
@@ -467,6 +509,7 @@ impl<'a> SimIpc<'a> {
                         *dst = b;
                     }
                 }
+
                 slot.len = slot.len.saturating_add(n_write as u16);
                 let wake_rx = slot
                     .rx_waiter
@@ -478,19 +521,23 @@ impl<'a> SimIpc<'a> {
                 let RawIoHandle::Virtual { id, generation } = handle else {
                     return (Some(Err(Errno::EBADF)), None);
                 };
+
                 let idx = (id & IPC_INDEX_MASK) as usize;
                 match id & IPC_SUBKIND_MASK {
                     IPC_SUBKIND_PROC => {
                         let Some(slot) = self.procs.get_mut(idx) else {
                             return (Some(Err(Errno::EBADF)), None);
                         };
+
                         if !slot.active || slot.generation != generation || slot.node_id != node_id
                         {
                             return (Some(Err(Errno::EBADF)), None);
                         }
+
                         if (events & POLLIN) == 0 {
                             return (Some(Err(Errno::EINVAL)), None);
                         }
+
                         if let Some(st) = slot.exited {
                             (Some(Ok(encode_virtual_exit_status(st))), None)
                         } else {
@@ -502,10 +549,12 @@ impl<'a> SimIpc<'a> {
                         let Some(slot) = self.signals.get(idx) else {
                             return (Some(Err(Errno::EBADF)), None);
                         };
+
                         if !slot.active || slot.generation != generation || slot.node_id != node_id
                         {
                             return (Some(Err(Errno::EBADF)), None);
                         }
+
                         if slot.q_len > 0 {
                             (Some(Ok(POLLIN)), None)
                         } else {
@@ -519,15 +568,18 @@ impl<'a> SimIpc<'a> {
                 let RawIoHandle::Virtual { id, generation } = handle else {
                     return (Some(Err(Errno::EBADF)), None);
                 };
+
                 let idx = (id & IPC_INDEX_MASK) as usize;
                 match id & IPC_SUBKIND_MASK {
                     IPC_SUBKIND_SIGNAL => {
                         let Some(slot) = self.signals.get_mut(idx) else {
                             return (Some(Err(Errno::EBADF)), None);
                         };
+
                         if !slot.active || slot.generation != generation {
                             return (Some(Err(Errno::EBADF)), None);
                         }
+
                         slot.active = false;
                         slot.waiter = None;
                         (Some(Ok(0)), None)
@@ -536,9 +588,11 @@ impl<'a> SimIpc<'a> {
                         let Some(slot) = self.procs.get_mut(idx) else {
                             return (Some(Err(Errno::EBADF)), None);
                         };
+
                         if !slot.active || slot.generation != generation {
                             return (Some(Err(Errno::EBADF)), None);
                         }
+
                         slot.active = false;
                         slot.waiter = None;
                         (Some(Ok(0)), None)
@@ -547,23 +601,28 @@ impl<'a> SimIpc<'a> {
                         let Some(slot) = self.pipes.get_mut(idx) else {
                             return (Some(Err(Errno::EBADF)), None);
                         };
+
                         if !slot.active || !slot.rx_open || slot.generation != generation {
                             return (Some(Err(Errno::EBADF)), None);
                         }
+
                         slot.rx_open = false;
                         slot.rx_waiter = None;
                         if !slot.tx_open {
                             slot.active = false;
                         }
+
                         (Some(Ok(0)), None)
                     }
                     IPC_SUBKIND_PIPE_TX => {
                         let Some(slot) = self.pipes.get_mut(idx) else {
                             return (Some(Err(Errno::EBADF)), None);
                         };
+
                         if !slot.active || !slot.tx_open || slot.generation != generation {
                             return (Some(Err(Errno::EBADF)), None);
                         }
+
                         slot.tx_open = false;
                         let wake_eof = slot
                             .rx_waiter
@@ -572,6 +631,7 @@ impl<'a> SimIpc<'a> {
                         if !slot.rx_open {
                             slot.active = false;
                         }
+
                         (Some(Ok(0)), wake_eof)
                     }
                     _ => (Some(Err(Errno::EBADF)), None),
@@ -593,12 +653,14 @@ impl<'a> SimIpc<'a> {
                 return true;
             }
         }
+
         for p in self.procs.iter_mut() {
             if p.active && p.node_id == node_id && p.waiter == Some((shard_id, target_key)) {
                 p.waiter = None;
                 return true;
             }
         }
+
         for pipe in self.pipes.iter_mut() {
             if pipe.active
                 && pipe.node_id == node_id
@@ -610,6 +672,7 @@ impl<'a> SimIpc<'a> {
                 return true;
             }
         }
+
         false
     }
 
@@ -621,12 +684,14 @@ impl<'a> SimIpc<'a> {
                 s.waiter = None;
             }
         }
+
         for p in self.procs.iter_mut() {
             if p.node_id == node_id {
                 p.active = false;
                 p.waiter = None;
             }
         }
+
         for pipe in self.pipes.iter_mut() {
             if pipe.node_id == node_id {
                 pipe.active = false;

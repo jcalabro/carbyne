@@ -16,8 +16,10 @@ use crate::wire::{CipherSuite, HandshakeType};
 
 /// Maximum hash digest length across supported TLS 1.3 suites (SHA-384 = 48 bytes).
 pub const MAX_HASH_LEN: usize = 48;
+
 /// Maximum AEAD key length (AES-256 / `ChaCha20` = 32 bytes).
 pub const MAX_KEY_LEN: usize = 32;
+
 /// TLS 1.3 AEAD IV length (12 bytes for all suites).
 pub const IV_LEN: usize = 12;
 
@@ -125,6 +127,7 @@ pub enum TranscriptHashWith<C: CryptoProvider> {
         sha256: C::Sha256,
         sha384: C::Sha384,
     },
+
     Sha256(C::Sha256),
     Sha384(C::Sha384),
 }
@@ -225,6 +228,7 @@ impl<C: CryptoProvider> TranscriptHashWith<C> {
                 if let Some(dst) = bytes.get_mut(..32) {
                     dst.copy_from_slice(&d);
                 }
+
                 DigestBuf { bytes, len: 32 }
             }
             _ => {
@@ -248,6 +252,7 @@ pub fn empty_hash_with<C: CryptoProvider>(suite: CipherSuite) -> DigestBuf {
         if let Some(dst) = bytes.get_mut(..32) {
             dst.copy_from_slice(&d);
         }
+
         DigestBuf { bytes, len: 32 }
     }
 }
@@ -270,13 +275,16 @@ pub fn hkdf_expand_label_with<C: CryptoProvider>(
     let Ok(out_len_u16) = u16::try_from(out.len()) else {
         return false;
     };
+
     let full_label_len = 6usize.saturating_add(label.len());
     let Ok(label_len_u8) = u8::try_from(full_label_len) else {
         return false;
     };
+
     let Ok(ctx_len_u8) = u8::try_from(context.len()) else {
         return false;
     };
+
     let len_be = out_len_u16.to_be_bytes();
     let label_hdr = [label_len_u8];
     let ctx_hdr = [ctx_len_u8];
@@ -286,11 +294,13 @@ pub fn hkdf_expand_label_with<C: CryptoProvider>(
         let Some(prk) = secret.first_chunk::<48>() else {
             return false;
         };
+
         C::hkdf_expand_sha384(prk, &infos, out).is_ok()
     } else {
         let Some(prk) = secret.first_chunk::<32>() else {
             return false;
         };
+
         C::hkdf_expand_sha256(prk, &infos, out).is_ok()
     }
 }
@@ -323,6 +333,7 @@ pub fn derive_secret_with<C: CryptoProvider>(
         transcript_hash,
         out.as_mut_bytes(),
     );
+
     invariant!(ok);
     out
 }
@@ -354,6 +365,7 @@ pub fn hkdf_extract_with<C: CryptoProvider>(
         let prk = C::hkdf_extract_sha256(salt, ikm);
         out.as_mut_bytes().copy_from_slice(&prk);
     }
+
     out
 }
 
@@ -388,6 +400,7 @@ impl TrafficKeyMaterial {
         let mut key = Secret::<[u8; MAX_KEY_LEN]>::zeroed();
         let mut iv = Secret::<[u8; IV_LEN]>::zeroed();
         let key_len = suite.key_len();
+
         let ok_k = hkdf_expand_label_with::<C>(
             suite,
             traffic_secret.as_bytes(),
@@ -397,6 +410,7 @@ impl TrafficKeyMaterial {
                 .get_mut(..key_len)
                 .unwrap_or(&mut []),
         );
+
         let ok_iv = hkdf_expand_label_with::<C>(
             suite,
             traffic_secret.as_bytes(),
@@ -404,6 +418,7 @@ impl TrafficKeyMaterial {
             &[],
             iv.expose_secret_mut(),
         );
+
         invariant!(ok_k && ok_iv);
         Self { suite, key, iv }
     }
@@ -430,6 +445,7 @@ pub fn next_traffic_secret_with<C: CryptoProvider>(
         &[],
         next.as_mut_bytes(),
     );
+
     invariant!(ok);
     next
 }
@@ -456,6 +472,7 @@ pub fn compute_finished_verify_data_with<C: CryptoProvider>(
         &[],
         finished_key.as_mut_bytes(),
     );
+
     invariant!(ok);
 
     let mut bytes = [0u8; MAX_HASH_LEN];
@@ -468,6 +485,7 @@ pub fn compute_finished_verify_data_with<C: CryptoProvider>(
         if let Some(dst) = bytes.get_mut(..32) {
             dst.copy_from_slice(&mac);
         }
+
         DigestBuf { bytes, len: 32 }
     }
 }
@@ -522,22 +540,27 @@ pub fn build_cert_verify_content(
     } else {
         b"TLS 1.3, client CertificateVerify"
     };
+
     let mut pos = out.get_mut(0..64).map_or(0, |pad| {
         pad.fill(0x20);
         64
     });
+
     if let Some(dst) = out.get_mut(pos..pos + ctx.len()) {
         dst.copy_from_slice(ctx);
         pos += ctx.len();
     }
+
     if let Some(sep) = out.get_mut(pos) {
         *sep = 0x00;
         pos += 1;
     }
+
     if let Some(dst) = out.get_mut(pos..pos + transcript_hash.len()) {
         dst.copy_from_slice(transcript_hash);
         pos += transcript_hash.len();
     }
+
     pos
 }
 
@@ -620,6 +643,7 @@ pub fn derive_psk_from_resumption_master_with<C: CryptoProvider>(
         ticket_nonce,
         out.as_mut_bytes(),
     );
+
     invariant!(ok);
     out
 }
@@ -760,6 +784,7 @@ impl KeySchedule {
             b"res master",
             client_finished_hash,
         );
+
         self.secret.zeroize();
         res
     }
