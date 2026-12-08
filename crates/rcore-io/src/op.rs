@@ -2,7 +2,9 @@ use core::fmt;
 
 use rcore_collections::SlotKey;
 use rcore_net::SocketAddr;
-use rcore_path::{FileMode, OpenHow};
+use rcore_path::{
+    FallocateMode, FileMode, IntoPathSlice, OpenHow, PathSlice, RenameFlags, UnlinkFlags,
+};
 use rcore_sys::{Errno, Fd};
 
 use super::buf::IoBuf;
@@ -30,6 +32,12 @@ impl fmt::Display for SendAllError {
             "send_all failed after {} bytes with {}",
             self.bytes_sent, self.errno
         )
+    }
+}
+
+impl core::error::Error for SendAllError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.errno)
     }
 }
 
@@ -427,10 +435,10 @@ impl Submission {
 
     #[must_use]
     #[inline]
-    pub const fn fallocate(file: &FileCap, mode: u32, offset: u64, len: u64) -> Self {
+    pub const fn fallocate(file: &FileCap, mode: FallocateMode, offset: u64, len: u64) -> Self {
         Self::new(OpDescriptor::Fallocate {
             handle: file.raw_handle(),
-            mode,
+            mode: mode.bits(),
             offset,
             len,
         })
@@ -537,13 +545,14 @@ impl Submission {
 
     /// Writes `path` + trailing NUL into `buf` and returns a Zombie-safe `OpenAt2` submission.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn open_at2(
+    pub fn open_at2<'p>(
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         how: OpenHow,
         direct_io: bool,
         buf: &mut IoBuf<'_>,
     ) -> Result<Self, Errno> {
+        let path = path.into_path_slice().map_err(|_| Errno::EINVAL)?;
         let path_len = stage_c_path_into(buf, path)?;
         Ok(Self::new(OpDescriptor::OpenAt2 {
             dir: dir.raw_handle(),
@@ -557,13 +566,14 @@ impl Submission {
     /// Writes `path` + trailing NUL into `buf` and returns a Zombie-safe `OpenAt2` submission
     /// requesting an `io_uring` shard-private direct descriptor (`IORING_FILE_INDEX_ALLOC`).
     #[allow(clippy::cast_possible_truncation)]
-    pub fn open_at2_direct(
+    pub fn open_at2_direct<'p>(
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         how: OpenHow,
         direct_io: bool,
         buf: &mut IoBuf<'_>,
     ) -> Result<Self, Errno> {
+        let path = path.into_path_slice().map_err(|_| Errno::EINVAL)?;
         let path_len = stage_c_path_into(buf, path)?;
         Ok(Self::new(OpDescriptor::OpenAt2 {
             dir: dir.raw_handle(),
@@ -576,16 +586,18 @@ impl Submission {
 
     /// Stages `[0..256]` zeroed `statx` output area + `[256..=256 + path_len]` NUL-terminated path into `buf`.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn statx(
+    pub fn statx<'p>(
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         mask: u32,
         flags: u32,
         buf: &mut IoBuf<'_>,
     ) -> Result<Self, Errno> {
-        if path.contains(&0)
-            || path.len() > (u16::MAX as usize).saturating_sub(STATX_PATH_OFFSET + 1)
-        {
+        let path = path
+            .into_path_slice()
+            .map_err(|_| Errno::EINVAL)?
+            .as_bytes();
+        if path.len() > (u16::MAX as usize).saturating_sub(STATX_PATH_OFFSET + 1) {
             return Err(Errno::EINVAL);
         }
         let total = STATX_PATH_OFFSET
@@ -610,27 +622,29 @@ impl Submission {
     }
 
     /// Writes `path` + trailing NUL into `buf` and returns a Zombie-safe `UnlinkAt` submission.
-    pub fn unlink_at(
+    pub fn unlink_at<'p>(
         dir: &DirCap,
-        path: &[u8],
-        flags: u32,
+        path: impl IntoPathSlice<'p>,
+        flags: UnlinkFlags,
         buf: &mut IoBuf<'_>,
     ) -> Result<Self, Errno> {
+        let path = path.into_path_slice().map_err(|_| Errno::EINVAL)?;
         let path_len = stage_c_path_into(buf, path)?;
         Ok(Self::new(OpDescriptor::UnlinkAt {
             dir: dir.raw_handle(),
             path_len,
-            flags,
+            flags: flags.bits(),
         }))
     }
 
     /// Writes `path` + trailing NUL into `buf` and returns a Zombie-safe `MkdirAt` submission.
-    pub fn mkdir_at(
+    pub fn mkdir_at<'p>(
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         mode: FileMode,
         buf: &mut IoBuf<'_>,
     ) -> Result<Self, Errno> {
+        let path = path.into_path_slice().map_err(|_| Errno::EINVAL)?;
         let path_len = stage_c_path_into(buf, path)?;
         Ok(Self::new(OpDescriptor::MkdirAt {
             dir: dir.raw_handle(),
@@ -641,19 +655,23 @@ impl Submission {
 
     /// Writes `old_path\0new_path\0` into `buf` and returns a Zombie-safe `RenameAt2` submission.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn rename_at2(
+    pub fn rename_at2<'o, 'n>(
         old_dir: &DirCap,
-        old_path: &[u8],
+        old_path: impl IntoPathSlice<'o>,
         new_dir: &DirCap,
-        new_path: &[u8],
-        flags: u32,
+        new_path: impl IntoPathSlice<'n>,
+        flags: RenameFlags,
         buf: &mut IoBuf<'_>,
     ) -> Result<Self, Errno> {
-        if old_path.is_empty()
-            || new_path.is_empty()
-            || old_path.contains(&0)
-            || new_path.contains(&0)
-        {
+        let old_path = old_path
+            .into_path_slice()
+            .map_err(|_| Errno::EINVAL)?
+            .as_bytes();
+        let new_path = new_path
+            .into_path_slice()
+            .map_err(|_| Errno::EINVAL)?
+            .as_bytes();
+        if old_path.is_empty() || new_path.is_empty() {
             return Err(Errno::EINVAL);
         }
         let new_offset = old_path.len().checked_add(1).ok_or(Errno::EINVAL)?;
@@ -675,24 +693,25 @@ impl Submission {
             old_len: old_path.len() as u16,
             new_offset: new_offset as u16,
             new_len: new_path.len() as u16,
-            flags,
+            flags: flags.bits(),
         }))
     }
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn stage_c_path_into(buf: &mut IoBuf<'_>, path: &[u8]) -> Result<u16, Errno> {
-    if path.is_empty() || path.contains(&0) {
+fn stage_c_path_into(buf: &mut IoBuf<'_>, path: PathSlice<'_>) -> Result<u16, Errno> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
         return Err(Errno::EINVAL);
     }
-    let total = path.len().checked_add(1).ok_or(Errno::EINVAL)?;
+    let total = bytes.len().checked_add(1).ok_or(Errno::EINVAL)?;
     if total > u16::MAX as usize || total > buf.capacity() {
         return Err(Errno::ENAMETOOLONG);
     }
     buf.clear();
-    buf.put_slice(path).map_err(|_| Errno::ENOMEM)?;
+    buf.put_slice(bytes).map_err(|_| Errno::ENOMEM)?;
     buf.put_slice(&[0]).map_err(|_| Errno::ENOMEM)?;
-    Ok(path.len() as u16)
+    Ok(bytes.len() as u16)
 }
 
 /// Portable completion flags corresponding to `io_uring` `cqe.flags`.

@@ -72,6 +72,14 @@ pub struct CborError {
     pub offset: usize,
 }
 
+impl core::fmt::Display for CborError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "CBOR error ({:?}) at byte {}", self.kind, self.offset)
+    }
+}
+
+impl core::error::Error for CborError {}
+
 impl CborError {
     #[must_use]
     #[inline]

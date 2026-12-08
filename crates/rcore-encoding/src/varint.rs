@@ -11,6 +11,18 @@ pub enum VarintError {
     NonCanonical,
 }
 
+impl core::fmt::Display for VarintError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("truncated varint"),
+            Self::Overflow => f.write_str("varint overflow"),
+            Self::NonCanonical => f.write_str("non-canonical varint encoding"),
+        }
+    }
+}
+
+impl core::error::Error for VarintError {}
+
 /// ZigZag-encodes a signed `i64` into an unsigned `u64` (small magnitudes -> small integers).
 #[must_use]
 #[inline]

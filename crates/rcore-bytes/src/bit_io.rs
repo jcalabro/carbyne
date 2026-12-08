@@ -27,6 +27,18 @@ pub enum BitError {
     Capacity,
 }
 
+impl core::fmt::Display for BitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnexpectedEof => f.write_str("unexpected end of bitstream"),
+            Self::InvalidWidth => f.write_str("invalid bit width (> 64)"),
+            Self::Capacity => f.write_str("destination ByteBuf lacks capacity"),
+        }
+    }
+}
+
+impl core::error::Error for BitError {}
+
 /// Zero-copy, bounds-checked bit cursor over an immutable byte slice.
 #[derive(Debug, Clone, Copy)]
 pub struct BitReader<'a> {

@@ -50,6 +50,31 @@ impl From<AllocError> for RegexError {
     }
 }
 
+impl fmt::Display for RegexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Alloc(e) => write!(f, "regex arena allocation failed: {e}"),
+            Self::TooLarge => f.write_str("compiled regex exceeds state limit"),
+            Self::MaxDepth => f.write_str("regex group nesting exceeds max depth"),
+            Self::Syntax { offset } => write!(f, "regex syntax error at byte {offset}"),
+            Self::Unclosed { offset } => write!(f, "unclosed regex construct at byte {offset}"),
+            Self::InvalidRepeat { offset } => {
+                write!(f, "invalid regex repetition at byte {offset}")
+            }
+            Self::TooManyCaptures => f.write_str("regex exceeds capture group limit"),
+        }
+    }
+}
+
+impl core::error::Error for RegexError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// Byte range match returned by [`Regex::find`] and [`Regex::find_iter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Match<'a> {

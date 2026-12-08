@@ -21,6 +21,7 @@ rcore-sys = { workspace = true }
 rcore-alloc = { workspace = true }
 rcore-bytes = { workspace = true }
 rcore-collections = { workspace = true }
+rcore-time = { workspace = true }
 
 [[test]]
 name = "text_suite"

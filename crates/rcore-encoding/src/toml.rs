@@ -52,6 +52,19 @@ pub struct TomlError {
     pub span: SourceSpan,
 }
 
+impl core::fmt::Display for TomlError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "TOML error ({:?}) at byte {}",
+            self.kind,
+            self.span.start()
+        )
+    }
+}
+
+impl core::error::Error for TomlError {}
+
 impl TomlError {
     #[must_use]
     #[inline]

@@ -24,7 +24,9 @@ use rcore_io::{
     TcpListenerCap, UdpSock,
 };
 use rcore_net::SocketAddr;
-use rcore_path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
+use rcore_path::{
+    FallocateMode, FileMode, OpenFlags, OpenHow, RenameFlags, ResolveFlags, UnlinkFlags,
+};
 use rcore_rand::Seed;
 use rcore_runtime::ArenaRuntimeExt;
 use rcore_runtime::sync::{Gate, LocalChannel, LocalMutex, Semaphore};
@@ -352,13 +354,17 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
             report.record(15, f15.and_then(|()| rd15.map(|n| n as u64)), d15);
 
             // S16: `fallocate(&file_a, mode=0, 0, 4096)` extend size -> `Ok(4096)`
-            let fa16 = ctx.fallocate(&file_a, 0, 0, 4096, None).await;
+            let fa16 = ctx
+                .fallocate(&file_a, FallocateMode::ALLOCATE, 0, 4096, None)
+                .await;
             let (st16, b) = ctx.statx(root, b"sub/a.bin", buf, None).await;
             buf = b;
             report.record(16, fa16.and_then(|()| st16.map(|s| s.size)), 0);
 
             // S17: `fallocate(&file_a, FALLOC_FL_KEEP_SIZE=1, 4096, 4096)` keep size -> `Ok(4096)`
-            let fa17 = ctx.fallocate(&file_a, 1, 4096, 4096, None).await;
+            let fa17 = ctx
+                .fallocate(&file_a, FallocateMode::KEEP_SIZE, 4096, 4096, None)
+                .await;
             let (st17, b) = ctx.statx(root, b"sub/a.bin", buf, None).await;
             buf = b;
             report.record(17, fa17.and_then(|()| st17.map(|s| s.size)), 0);
@@ -398,7 +404,12 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
             }
             let (w_res, b) = ctx.write_all_at(&file_a, 0, buf, None).await;
             buf = b;
-            if w_res.is_err() || ctx.fallocate(&file_a, 0, 0, 4096, None).await.is_err() {
+            if w_res.is_err()
+                || ctx
+                    .fallocate(&file_a, FallocateMode::ALLOCATE, 0, 4096, None)
+                    .await
+                    .is_err()
+            {
                 fail_scenario(21, b"shard seed sub/a.bin failed", 36);
             }
             let _ = ctx.close_raw(file_a.into_raw(), None).await;
@@ -435,7 +446,9 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
             let r21 = ctx.ftruncate(&env.bad_file, 0, None).await;
             report.record(21, r21.map(|()| 0), 0);
 
-            let r22 = ctx.fallocate(&ro_file, 0, 0, 512, None).await;
+            let r22 = ctx
+                .fallocate(&ro_file, FallocateMode::ALLOCATE, 0, 512, None)
+                .await;
             report.record(22, r22.map(|()| 0), 0);
 
             let _ = ctx.close_raw(ro_file.into_raw(), None).await;
@@ -543,17 +556,23 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
             report.record(32, r32.map(|_| 1), 0);
 
             // S33: `unlink_at("sub", flags=0)` directory without `AT_REMOVEDIR` -> `EISDIR`
-            let (r33, b) = ctx.unlink_at(root, b"sub", 0, buf, None).await;
+            let (r33, b) = ctx
+                .unlink_at(root, b"sub", UnlinkFlags::NONE, buf, None)
+                .await;
             buf = b;
             report.record(33, r33.map(|()| 0), 0);
 
             // S34: `unlink_at("sub", AT_REMOVEDIR=0x200)` non-empty directory -> `ENOTEMPTY`
-            let (r34, b) = ctx.unlink_at(root, b"sub", 0x200, buf, None).await;
+            let (r34, b) = ctx
+                .unlink_at(root, b"sub", UnlinkFlags::REMOVEDIR, buf, None)
+                .await;
             buf = b;
             report.record(34, r34.map(|()| 0), 0);
 
             // S35: `unlink_at("sub/a.bin", AT_REMOVEDIR=0x200)` regular file with `AT_REMOVEDIR` -> `ENOTDIR`
-            let (r35, b) = ctx.unlink_at(root, b"sub/a.bin", 0x200, buf, None).await;
+            let (r35, b) = ctx
+                .unlink_at(root, b"sub/a.bin", UnlinkFlags::REMOVEDIR, buf, None)
+                .await;
             buf = b;
             report.record(35, r35.map(|()| 0), 0);
         }
@@ -561,7 +580,15 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
         if run_vfs_3 {
             // S36: `rename_at2("sub/a.bin", "sub/b.bin", 0)` + verify `sub/a.bin` `ENOENT` -> `Ok(4096)`
             let (rn36, b) = ctx
-                .rename_at2(root, b"sub/a.bin", root, b"sub/b.bin", 0, buf, None)
+                .rename_at2(
+                    root,
+                    b"sub/a.bin",
+                    root,
+                    b"sub/b.bin",
+                    RenameFlags::NONE,
+                    buf,
+                    None,
+                )
                 .await;
             buf = b;
             let (old_st, b) = ctx.statx(root, b"sub/a.bin", buf, None).await;
@@ -597,35 +624,67 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
 
             // S37: `rename_at2` with `RENAME_NOREPLACE = 1` onto existing `sub/c.bin` -> `EEXIST`
             let (r37, b) = ctx
-                .rename_at2(root, b"sub/b.bin", root, b"sub/c.bin", 1, buf, None)
+                .rename_at2(
+                    root,
+                    b"sub/b.bin",
+                    root,
+                    b"sub/c.bin",
+                    RenameFlags::NOREPLACE,
+                    buf,
+                    None,
+                )
                 .await;
             buf = b;
             report.record(37, r37.map(|()| 0), 0);
 
             // S38: `rename_at2` regular file `sub/b.bin` onto existing directory `sub2` -> `EISDIR`
             let (r38, b) = ctx
-                .rename_at2(root, b"sub/b.bin", root, b"sub2", 0, buf, None)
+                .rename_at2(
+                    root,
+                    b"sub/b.bin",
+                    root,
+                    b"sub2",
+                    RenameFlags::NONE,
+                    buf,
+                    None,
+                )
                 .await;
             buf = b;
             report.record(38, r38.map(|()| 0), 0);
 
             // S39: `rename_at2` directory `sub2` onto existing regular file `sub/b.bin` -> `ENOTDIR`
             let (r39, b) = ctx
-                .rename_at2(root, b"sub2", root, b"sub/b.bin", 0, buf, None)
+                .rename_at2(
+                    root,
+                    b"sub2",
+                    root,
+                    b"sub/b.bin",
+                    RenameFlags::NONE,
+                    buf,
+                    None,
+                )
                 .await;
             buf = b;
             report.record(39, r39.map(|()| 0), 0);
 
             // S40: `rename_at2` directory `sub2` onto non-empty directory `sub` -> `ENOTEMPTY`
             let (r40, b) = ctx
-                .rename_at2(root, b"sub2", root, b"sub", 0, buf, None)
+                .rename_at2(root, b"sub2", root, b"sub", RenameFlags::NONE, buf, None)
                 .await;
             buf = b;
             report.record(40, r40.map(|()| 0), 0);
 
             // S41: `rename_at2("sub/b.bin", "sub/c.bin", 0)` atomic file overwrite -> `Ok(4096)`
             let (rn41, b) = ctx
-                .rename_at2(root, b"sub/b.bin", root, b"sub/c.bin", 0, buf, None)
+                .rename_at2(
+                    root,
+                    b"sub/b.bin",
+                    root,
+                    b"sub/c.bin",
+                    RenameFlags::NONE,
+                    buf,
+                    None,
+                )
                 .await;
             buf = b;
             let (st41, b) = ctx.statx(root, b"sub/c.bin", buf, None).await;
@@ -715,7 +774,13 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
             }
             let _ = ctx.close_raw(qf.into_raw(), None).await;
             let (_, b) = ctx
-                .unlink_at(env.quota_dir, b"quota_fill.bin", 0, buf, None)
+                .unlink_at(
+                    env.quota_dir,
+                    b"quota_fill.bin",
+                    UnlinkFlags::NONE,
+                    buf,
+                    None,
+                )
                 .await;
             buf = b;
             report.record(47, s47_res, 0);
@@ -1143,7 +1208,9 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
                 .await;
             vbuf = b;
             if let Ok(fc) = f_res {
-                let _ = ctx.fallocate(&fc, 0, 0, 4096, None).await;
+                let _ = ctx
+                    .fallocate(&fc, FallocateMode::ALLOCATE, 0, 4096, None)
+                    .await;
                 let _ = ctx.close_raw(fc.into_raw(), None).await;
             }
         }
@@ -1175,7 +1242,9 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
         let Ok(punch_f) = punch_res else {
             fail_scenario(73, b"open sub/punch.bin failed", 69);
         };
-        let r69 = ctx.fallocate(&punch_f, 0, 0, 0, None).await;
+        let r69 = ctx
+            .fallocate(&punch_f, FallocateMode::ALLOCATE, 0, 0, None)
+            .await;
         report.record(69, r69.map(|()| 0), 0);
 
         let _ = vbuf.resize_zeroed(4096);
@@ -1190,12 +1259,22 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
         if w70.is_err() {
             fail_scenario(73, b"write_all_at sub/punch.bin failed", 70);
         }
-        let r70 = ctx.fallocate(&punch_f, 0x03, 0, 4096, None).await;
+        let r70 = ctx
+            .fallocate(
+                &punch_f,
+                FallocateMode::PUNCH_HOLE | FallocateMode::KEEP_SIZE,
+                0,
+                4096,
+                None,
+            )
+            .await;
         let (st70, b) = ctx.statx(root, b"sub/punch.bin", vbuf, None).await;
         let (_, dg70, b) = read_exact_digest(ctx, &punch_f, 0, 4096, b).await;
         vbuf = b;
         let _ = ctx.close_raw(punch_f.into_raw(), None).await;
-        let (_, b) = ctx.unlink_at(root, b"sub/punch.bin", 0, vbuf, None).await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sub/punch.bin", UnlinkFlags::NONE, vbuf, None)
+            .await;
         vbuf = b;
         report.record(70, r70.and_then(|()| st70.map(|s| s.size)), dg70);
 
@@ -1308,21 +1387,45 @@ async fn execute_68_scenarios<'a>(mut env: HarnessEnv<'a>, report: &'a ReportTab
             let _ = ctx.close_raw(f2.into_raw(), None).await;
         }
         let (rx75, b) = ctx
-            .rename_at2(root, b"sub/ex1", root, b"sub/ex2", 2, vbuf, None)
+            .rename_at2(
+                root,
+                b"sub/ex1",
+                root,
+                b"sub/ex2",
+                RenameFlags::EXCHANGE,
+                vbuf,
+                None,
+            )
             .await;
         vbuf = b;
         let (st_ex1, b) = ctx.statx(root, b"sub/ex1", vbuf, None).await;
         vbuf = b;
         let (st_ex2, b) = ctx.statx(root, b"sub/ex2", vbuf, None).await;
         vbuf = b;
-        let (_, b) = ctx.unlink_at(root, b"sub/ex1", 0, vbuf, None).await;
-        let (_, b) = ctx.unlink_at(root, b"sub/ex2", 0, b, None).await;
-        let (_, b) = ctx.unlink_at(root, b"sub/c.bin", 0, b, None).await;
-        let (_, b) = ctx.unlink_at(root, b"sub", 0x200, b, None).await;
-        let (_, b) = ctx.unlink_at(root, b"sub2", 0x200, b, None).await;
-        let (_, b) = ctx.unlink_at(root, b"sym_out", 0, b, None).await;
-        let (_, b) = ctx.unlink_at(root, b"sym_in", 0, b, None).await;
-        let (_, b) = ctx.unlink_at(root, b"sym_c", 0, b, None).await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sub/ex1", UnlinkFlags::NONE, vbuf, None)
+            .await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sub/ex2", UnlinkFlags::NONE, b, None)
+            .await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sub/c.bin", UnlinkFlags::NONE, b, None)
+            .await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sub", UnlinkFlags::REMOVEDIR, b, None)
+            .await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sub2", UnlinkFlags::REMOVEDIR, b, None)
+            .await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sym_out", UnlinkFlags::NONE, b, None)
+            .await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sym_in", UnlinkFlags::NONE, b, None)
+            .await;
+        let (_, b) = ctx
+            .unlink_at(root, b"sym_c", UnlinkFlags::NONE, b, None)
+            .await;
         drop(b);
         let s75 = match (rx75, st_ex1, st_ex2) {
             (Ok(()), Ok(s1), Ok(s2)) if s1.size == 1024 && s2.size == 512 => Ok(s1.size + s2.size),
@@ -1841,15 +1944,15 @@ fn run_uring_conformance(
     if let RawIoHandle::OsFd(qfd) = quota_dir.raw_handle() {
         let _ = rcore_sys::sys::close_fd(qfd);
     }
-    let _ = rcore_io::unlink_at_sync(root_dfd, b"quota_fill.bin", 0);
-    let _ = rcore_io::unlink_at_sync(root_dfd, b"sub/c.bin", 0);
-    let _ = rcore_io::unlink_at_sync(root_dfd, b"sub", 0x200);
-    let _ = rcore_io::unlink_at_sync(root_dfd, b"sub2", 0x200);
-    let _ = rcore_io::unlink_at_sync(root_dfd, b"sym_out", 0);
-    let _ = rcore_io::unlink_at_sync(root_dfd, b"sym_in", 0);
-    let _ = rcore_io::unlink_at_sync(root_dfd, b"sym_c", 0);
+    let _ = rcore_io::unlink_at_sync(root_dfd, b"quota_fill.bin", UnlinkFlags::NONE);
+    let _ = rcore_io::unlink_at_sync(root_dfd, b"sub/c.bin", UnlinkFlags::NONE);
+    let _ = rcore_io::unlink_at_sync(root_dfd, b"sub", UnlinkFlags::REMOVEDIR);
+    let _ = rcore_io::unlink_at_sync(root_dfd, b"sub2", UnlinkFlags::REMOVEDIR);
+    let _ = rcore_io::unlink_at_sync(root_dfd, b"sym_out", UnlinkFlags::NONE);
+    let _ = rcore_io::unlink_at_sync(root_dfd, b"sym_in", UnlinkFlags::NONE);
+    let _ = rcore_io::unlink_at_sync(root_dfd, b"sym_c", UnlinkFlags::NONE);
     let _ = rcore_sys::sys::close_fd(raw_root_fd);
-    let _ = rcore_io::unlink_at_sync(DirFd::AT_FDCWD, dir_path, 0x200);
+    let _ = rcore_io::unlink_at_sync(DirFd::AT_FDCWD, dir_path, UnlinkFlags::REMOVEDIR);
 
     Ok(report.snapshot())
 }

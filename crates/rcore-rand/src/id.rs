@@ -19,6 +19,36 @@ pub enum IdParseError {
     Overflow,
 }
 
+impl fmt::Display for IdParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLength => f.write_str("invalid identifier length"),
+            Self::InvalidCharacter => f.write_str("invalid character in identifier"),
+            Self::Overflow => f.write_str("identifier value overflow"),
+        }
+    }
+}
+
+impl core::error::Error for IdParseError {}
+
+impl core::str::FromStr for Uuid {
+    type Err = IdParseError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s)
+    }
+}
+
+impl core::str::FromStr for Ulid {
+    type Err = IdParseError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s)
+    }
+}
+
 // =============================================================================
 // UUID (RFC 9562: v4 random & v7 Unix-time-ordered)
 // =============================================================================

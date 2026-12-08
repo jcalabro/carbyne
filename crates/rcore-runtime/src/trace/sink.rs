@@ -53,6 +53,8 @@ impl fmt::Display for PopRecordError {
     }
 }
 
+impl core::error::Error for PopRecordError {}
+
 /// Accounting counters maintained by [`Tracer`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TracerStats {

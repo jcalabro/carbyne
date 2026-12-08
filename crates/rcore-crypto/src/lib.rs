@@ -95,7 +95,10 @@ pub use blake3::{
 pub use chacha20::{
     chacha20_block, chacha20_xor_in_place, chacha20_xor_in_place_with_features, hchacha20,
 };
-pub use chacha20poly1305::{AeadError, ChaCha20Poly1305, CounterNonce96, XChaCha20Poly1305};
+pub use chacha20poly1305::{
+    AeadError, AeadKey128, AeadKey256, AeadTag, ChaCha20Poly1305, CounterNonce96, Nonce96,
+    Nonce192, XChaCha20Poly1305,
+};
 pub use ed25519::{Ed25519Error, Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey};
 pub use ghash::Ghash;
 pub use hkdf::{Hkdf, HkdfLengthError, HkdfSha256, HkdfSha384, HkdfSha512};

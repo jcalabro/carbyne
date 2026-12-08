@@ -22,6 +22,24 @@ pub enum ElfError {
     InvalidDwarf,
 }
 
+impl core::fmt::Display for ElfError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::Truncated => "truncated ELF64 image",
+            Self::BadMagic => "invalid ELF magic bytes",
+            Self::Not64Bit => "ELF image is not 64-bit",
+            Self::BadEndian => "unsupported ELF endianness",
+            Self::BadVersion => "unsupported ELF version",
+            Self::InvalidTable => "invalid ELF section or symbol table",
+            Self::SectionOutOfBounds => "ELF section out of bounds",
+            Self::InvalidDwarf => "malformed DWARF debug_line program",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for ElfError {}
+
 /// ELF64 program header (`Elf64_Phdr`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Phdr64 {

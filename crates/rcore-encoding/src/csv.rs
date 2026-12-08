@@ -75,6 +75,19 @@ pub struct CsvError {
     pub span: SourceSpan,
 }
 
+impl core::fmt::Display for CsvError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "CSV error ({:?}) at byte {}",
+            self.kind,
+            self.span.start()
+        )
+    }
+}
+
+impl core::error::Error for CsvError {}
+
 impl CsvError {
     #[must_use]
     #[inline]

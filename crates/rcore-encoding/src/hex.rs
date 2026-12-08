@@ -14,6 +14,18 @@ pub enum HexDecodeError {
     Capacity,
 }
 
+impl core::fmt::Display for HexDecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OddLength => f.write_str("hex input has odd length"),
+            Self::InvalidChar { offset } => write!(f, "invalid hex character at byte {offset}"),
+            Self::Capacity => f.write_str("destination buffer lacks capacity for hex decode"),
+        }
+    }
+}
+
+impl core::error::Error for HexDecodeError {}
+
 /// Exact encoded hex byte length (`input_len * 2`, or `None` on overflow).
 #[must_use]
 #[inline]

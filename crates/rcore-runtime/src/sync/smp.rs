@@ -53,6 +53,18 @@ pub enum SmpSendError<M> {
     Shutdown(M),
 }
 
+impl<M> fmt::Display for SmpSendError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTarget(_) => f.write_str("invalid SMP target shard or missing context"),
+            Self::TimedOut(_) => f.write_str("SMP channel send timed out"),
+            Self::Shutdown(_) => f.write_str("SMP mesh is shutting down"),
+        }
+    }
+}
+
+impl<M: fmt::Debug> core::error::Error for SmpSendError<M> {}
+
 struct BusyGuard<'b>(&'b Cell<bool>);
 
 impl Drop for BusyGuard<'_> {

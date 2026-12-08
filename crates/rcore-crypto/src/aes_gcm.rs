@@ -14,7 +14,9 @@ use rcore_bytes::ByteBuf;
 use rcore_sys::CpuFeatures;
 
 use crate::aes::{Aes128, Aes256};
-pub use crate::chacha20poly1305::{AeadError, CounterNonce96};
+pub use crate::chacha20poly1305::{
+    AeadError, AeadKey128, AeadKey256, AeadTag, CounterNonce96, Nonce96,
+};
 use crate::ghash::GhashTable;
 use crate::secret::Zeroize;
 use crate::subtle::ct_eq_fixed;
@@ -57,6 +59,37 @@ impl Aes256Gcm {
     pub const KEY_LEN: usize = 32;
     pub const NONCE_LEN: usize = 12;
     pub const TAG_LEN: usize = 16;
+
+    /// Constructs an [`Aes256Gcm`] instance from a typed auto-zeroizing [`AeadKey256`].
+    #[must_use]
+    #[inline]
+    pub fn from_key(key: &AeadKey256) -> Self {
+        Self::new(key.expose_secret())
+    }
+
+    /// Encrypts `buffer` in-place using typed [`Nonce96`] and returns a constant-time [`AeadTag`].
+    #[inline]
+    pub fn seal_in_place(
+        &self,
+        nonce: Nonce96,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<AeadTag, AeadError> {
+        self.encrypt_in_place_detached(nonce.as_bytes(), aad, buffer)
+            .map(AeadTag::from_bytes)
+    }
+
+    /// Authenticates `tag` in constant time and decrypts `buffer` in-place using typed [`Nonce96`].
+    #[inline]
+    pub fn open_in_place(
+        &self,
+        nonce: Nonce96,
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: AeadTag,
+    ) -> Result<(), AeadError> {
+        self.decrypt_in_place_detached(nonce.as_bytes(), aad, buffer, tag.as_bytes())
+    }
 
     /// Constructs an [`Aes256Gcm`] instance using the best detected CPU ISA.
     #[must_use]
@@ -298,6 +331,37 @@ impl Aes128Gcm {
     pub const KEY_LEN: usize = 16;
     pub const NONCE_LEN: usize = 12;
     pub const TAG_LEN: usize = 16;
+
+    /// Constructs an [`Aes128Gcm`] instance from a typed auto-zeroizing [`AeadKey128`].
+    #[must_use]
+    #[inline]
+    pub fn from_key(key: &AeadKey128) -> Self {
+        Self::new(key.expose_secret())
+    }
+
+    /// Encrypts `buffer` in-place using typed [`Nonce96`] and returns a constant-time [`AeadTag`].
+    #[inline]
+    pub fn seal_in_place(
+        &self,
+        nonce: Nonce96,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<AeadTag, AeadError> {
+        self.encrypt_in_place_detached(nonce.as_bytes(), aad, buffer)
+            .map(AeadTag::from_bytes)
+    }
+
+    /// Authenticates `tag` in constant time and decrypts `buffer` in-place using typed [`Nonce96`].
+    #[inline]
+    pub fn open_in_place(
+        &self,
+        nonce: Nonce96,
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: AeadTag,
+    ) -> Result<(), AeadError> {
+        self.decrypt_in_place_detached(nonce.as_bytes(), aad, buffer, tag.as_bytes())
+    }
 
     #[must_use]
     #[inline]

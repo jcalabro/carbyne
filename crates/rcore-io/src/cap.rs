@@ -78,6 +78,8 @@ impl fmt::Display for DirectAlignError {
     }
 }
 
+impl core::error::Error for DirectAlignError {}
+
 /// Move-only open directory capability handle enforcing `RESOLVE_BENEATH` confinement by default.
 ///
 /// Intentionally non-`Copy` and non-`Clone` so ownership and close lifecycle are explicit.

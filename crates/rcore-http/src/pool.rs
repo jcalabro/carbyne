@@ -146,6 +146,38 @@ impl<'a> Origin<'a> {
             tls: true,
         }
     }
+
+    /// Constructs an [`Origin`] directly from a parsed [`rcore_net::Authority`] and TLS flag,
+    /// applying default HTTP (`80`) or HTTPS (`443`) port when omitted.
+    #[must_use]
+    #[inline]
+    pub const fn from_authority(auth: &rcore_net::Authority<'a>, tls: bool) -> Self {
+        let port = match auth.port() {
+            Some(p) => p,
+            None if tls => 443,
+            None => 80,
+        };
+        Self {
+            host: auth.host_str(),
+            port,
+            tls,
+        }
+    }
+
+    /// Constructs an [`Origin`] directly from a parsed absolute [`rcore_net::Uri`] (`http://` or `https://`).
+    #[must_use]
+    pub fn from_uri(uri: &rcore_net::Uri<'a>) -> Option<Self> {
+        let scheme = uri.scheme()?;
+        let tls = if scheme.eq_ignore_ascii_case("https") {
+            true
+        } else if scheme.eq_ignore_ascii_case("http") {
+            false
+        } else {
+            return None;
+        };
+        let auth = uri.authority()?;
+        Some(Self::from_authority(&auth, tls))
+    }
 }
 
 /// Shard-local bounded HTTP/1.1, HTTPS, and HTTP/2 connection pool backed by an [`Arena`].

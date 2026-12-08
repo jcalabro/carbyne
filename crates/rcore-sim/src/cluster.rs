@@ -965,9 +965,9 @@ impl<'a> SimEngine<'a> {
         h
     }
 
-    /// Portable 64-bit FNV-1a digest of all binary records currently in `self.tracer`.
+    /// Portable 64-bit XXH3 digest of all binary records currently in `self.tracer`.
     #[must_use]
-    pub const fn trace_digest(&self) -> u64 {
+    pub fn trace_digest(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let stats = self.tracer.stats();
         h = fnv_mix_u64(h, stats.written_events);

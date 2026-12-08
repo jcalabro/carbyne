@@ -43,6 +43,31 @@ pub enum ConfigError {
     KeyTooLong,
 }
 
+impl core::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Alloc(e) => write!(f, "config allocation failed: {e}"),
+            Self::Capacity(e) => write!(f, "config capacity exceeded: {e}"),
+            Self::Toml(e) => write!(f, "config TOML parse error: {e}"),
+            Self::Yaml(e) => write!(f, "config YAML parse error: {e}"),
+            Self::InvalidUtf8 => f.write_str("config contains invalid UTF-8"),
+            Self::KeyTooLong => f.write_str("config key exceeds maximum length"),
+        }
+    }
+}
+
+impl core::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            Self::Capacity(e) => Some(e),
+            Self::Toml(e) => Some(e),
+            Self::Yaml(e) => Some(e),
+            Self::InvalidUtf8 | Self::KeyTooLong => None,
+        }
+    }
+}
+
 impl From<AllocError> for ConfigError {
     #[inline]
     fn from(err: AllocError) -> Self {

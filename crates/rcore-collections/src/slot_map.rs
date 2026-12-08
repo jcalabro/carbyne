@@ -79,6 +79,17 @@ pub enum DisjointError {
     DuplicateKey,
 }
 
+impl fmt::Display for DisjointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKey => f.write_str("stale or invalid SlotKey"),
+            Self::DuplicateKey => f.write_str("duplicate SlotKey in disjoint borrow"),
+        }
+    }
+}
+
+impl core::error::Error for DisjointError {}
+
 /// Fixed-capacity generational arena with `O(1)` lazy startup, cache-hot LIFO reuse,
 /// and ABA-safe 64-bit [`SlotKey`] handles.
 pub struct SlotMap<'a, V> {

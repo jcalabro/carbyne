@@ -66,6 +66,19 @@ pub struct YamlError {
     pub span: SourceSpan,
 }
 
+impl core::fmt::Display for YamlError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "YAML error ({:?}) at byte {}",
+            self.kind,
+            self.span.start()
+        )
+    }
+}
+
+impl core::error::Error for YamlError {}
+
 impl YamlError {
     #[must_use]
     #[inline]

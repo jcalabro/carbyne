@@ -307,6 +307,26 @@ impl From<AllocError> for SpawnError {
     }
 }
 
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ScratchExhausted(e) => write!(f, "process spawn scratch exhausted: {e}"),
+            Self::InteriorNul => f.write_str("process spawn argument contains interior NUL byte"),
+            Self::Os(e) => write!(f, "process spawn syscall failed: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::ScratchExhausted(e) => Some(e),
+            Self::Os(e) => Some(e),
+            Self::InteriorNul => None,
+        }
+    }
+}
+
 impl From<Errno> for SpawnError {
     #[inline]
     fn from(err: Errno) -> Self {

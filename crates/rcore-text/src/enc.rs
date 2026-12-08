@@ -37,6 +37,30 @@ impl From<CapError> for EncError {
     }
 }
 
+impl core::fmt::Display for EncError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Capacity => f.write_str("destination buffer lacks capacity for encoded output"),
+            Self::OddLength => f.write_str("input length not aligned to code-unit width"),
+            Self::InvalidSurrogate { offset } => {
+                write!(f, "invalid UTF-16 surrogate at byte {offset}")
+            }
+            Self::InvalidCodePoint { offset } => {
+                write!(f, "invalid Unicode scalar value at byte {offset}")
+            }
+            Self::InvalidUtf8 { offset } => write!(f, "invalid UTF-8 sequence at byte {offset}"),
+            Self::Unmappable { offset } => {
+                write!(
+                    f,
+                    "unmappable character in target encoding at byte {offset}"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for EncError {}
+
 /// Byte Order Mark (BOM) signature detected at the start of a byte stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Bom {

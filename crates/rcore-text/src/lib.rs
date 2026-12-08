@@ -48,8 +48,8 @@ pub use strings::{
     replace_into, trim_ascii_ws, truncate_char_boundary,
 };
 pub use units::{
-    IntParseError, format_byte_size, format_duration_ns, parse_hex_u64_ascii, parse_i64_ascii,
-    parse_u64_ascii,
+    IntParseError, format_byte_size, format_duration, format_duration_ns, parse_hex_u64_ascii,
+    parse_i64_ascii, parse_u64_ascii,
 };
 
 /// Ergonomic extension trait for carving compiled text structures from [`rcore_alloc::Arena`].

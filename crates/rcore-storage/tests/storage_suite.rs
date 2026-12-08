@@ -306,11 +306,15 @@ fn cleanup_dir(dir_path: &[u8], files: &[&[u8]]) {
     {
         let dfd = DirFd::from_fd(fd);
         for f in files {
-            let _ = unlink_at_sync(dfd, f, 0);
+            let _ = unlink_at_sync(dfd, *f, rcore_path::UnlinkFlags::NONE);
         }
         let _ = sys::close_fd(fd);
     }
-    let _ = unlink_at_sync(DirFd::AT_FDCWD, dir_path, 0x200);
+    let _ = unlink_at_sync(
+        DirFd::AT_FDCWD,
+        dir_path,
+        rcore_path::UnlinkFlags::REMOVEDIR,
+    );
 }
 
 #[cfg(not(miri))]

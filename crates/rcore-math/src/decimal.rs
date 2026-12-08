@@ -90,6 +90,17 @@ impl fmt::Display for DecimalError {
     }
 }
 
+impl core::error::Error for DecimalError {}
+
+impl core::str::FromStr for Decimal {
+    type Err = DecimalError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Exact 128-bit base-10 decimal (`(-1)^sign * mantissa * 10^-scale`, `scale <= 28`).
 #[repr(C)]
 #[derive(Clone, Copy)]

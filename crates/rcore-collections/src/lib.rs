@@ -70,6 +70,14 @@ pub use small_bit_set::{SmallBitSet, SmallBitSetOnesIter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CapError;
 
+impl core::fmt::Display for CapError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("fixed-capacity buffer overflow")
+    }
+}
+
+impl core::error::Error for CapError {}
+
 /// Returned when a single-element insertion fails because the container is full,
 /// handing the unconsumed value back to the caller intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

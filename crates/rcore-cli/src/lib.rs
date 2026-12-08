@@ -13,13 +13,13 @@
     )
 )]
 
-//! Zero-allocation, zero-macro command-line flag & argument parser over [`crate::ProcessArgs`].
+//! Zero-allocation, zero-macro command-line flag & argument parser over [`ProcessArgs`].
 //!
 //! Supports table-driven long flags (`--seed 0x1234`, `--seed=0x1234`), short flags (`-s 0x1234`,
 //! `-s0x1234`), clustered short boolean switches (`-qv`), the POSIX `--` end-of-options sentinel,
-//! positional arguments, deterministic `--help` table rendering into [`crate::bytes::ByteBuf`],
+//! positional arguments, deterministic `--help` table rendering into [`ByteBuf`],
 //! and strict non-panicking typed value parsers (`u64`, `u32`, `u16`, `usize`, `i64`, `bool`,
-//! [`crate::rand::Seed`], [`crate::time::Duration`]).
+//! [`Seed`], [`Duration`], [`rcore_path::PathSlice`], [`rcore_net::IpAddr`], [`rcore_net::SocketAddr`]).
 
 use core::fmt::{self, Write as _};
 
@@ -192,6 +192,8 @@ impl fmt::Display for CliError<'_> {
         }
     }
 }
+
+impl core::error::Error for CliError<'_> {}
 
 /// Streaming zero-allocation iterator over `argv` driven by a static `&[FlagSpec]` table.
 pub struct ArgParser<'s, 'a, I> {
@@ -500,6 +502,9 @@ fn write_lossy_ascii(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
 // ============================================================================
 
 /// Parses a decimal or `0x`-prefixed hexadecimal `u64` (allowing `_` digit separators).
+///
+/// Delegates separator-free inputs directly to [`rcore_text::parse_u64_ascii`] and
+/// [`rcore_text::parse_hex_u64_ascii`].
 #[must_use]
 pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() {
@@ -509,6 +514,9 @@ pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
         .strip_prefix(b"0x")
         .or_else(|| bytes.strip_prefix(b"0X"))
     {
+        if !hex.contains(&b'_') {
+            return rcore_text::parse_hex_u64_ascii(hex).ok();
+        }
         let mut val = 0u64;
         let mut any = false;
         for &b in hex {
@@ -527,6 +535,9 @@ pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
         return any.then_some(val);
     }
 
+    if !bytes.contains(&b'_') {
+        return rcore_text::parse_u64_ascii(bytes).ok();
+    }
     let mut val = 0u64;
     let mut any = false;
     for &b in bytes {

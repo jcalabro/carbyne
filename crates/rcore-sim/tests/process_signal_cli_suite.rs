@@ -114,7 +114,13 @@ fn run_child_mode(mode: &[u8], args: ProcessArgs) -> i32 {
         let rcore_io::RawIoHandle::OsFd(cwd_fd) = cwd_cap.raw_handle() else {
             return 96;
         };
-        if rcore_io::unlink_at_sync(DirFd::from_fd(cwd_fd), b"cwd_marker", 0).is_err() {
+        if rcore_io::unlink_at_sync(
+            DirFd::from_fd(cwd_fd),
+            b"cwd_marker",
+            rcore_path::UnlinkFlags::NONE,
+        )
+        .is_err()
+        {
             return 97;
         }
         return 7;
@@ -877,7 +883,11 @@ fn verify_live_linux_signals_and_processes_tier(
             tier_idx
         ),
     );
-    let _ = rcore_io::unlink_at_sync(DirFd::AT_FDCWD, dir_name.as_bytes(), 0x200);
+    let _ = rcore_io::unlink_at_sync(
+        DirFd::AT_FDCWD,
+        dir_name.as_bytes(),
+        rcore_path::UnlinkFlags::REMOVEDIR,
+    );
     let dir_mode = FileMode::from_bits(0o700).unwrap_or(FileMode::PRIVATE_FILE);
     let _ = rcore_io::mkdir_at_sync(DirFd::AT_FDCWD, dir_name.as_bytes(), dir_mode);
     let Ok(work_dir_cap) =
@@ -1107,7 +1117,11 @@ fn verify_live_linux_signals_and_processes_tier(
 
     let run_ok = reactor.run_until_done().is_ok() && proc_done.get();
     let _ = restore_sigmask(saved_sigmask);
-    let _ = rcore_io::unlink_at_sync(DirFd::AT_FDCWD, dir_name.as_bytes(), 0x200);
+    let _ = rcore_io::unlink_at_sync(
+        DirFd::AT_FDCWD,
+        dir_name.as_bytes(),
+        rcore_path::UnlinkFlags::REMOVEDIR,
+    );
     if !run_ok {
         fail(99, b"live ProcessCommand reactor run failed");
     }

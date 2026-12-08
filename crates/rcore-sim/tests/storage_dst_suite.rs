@@ -481,7 +481,11 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
     let mut reactor = match UringReactor::new_in(&mut rt_arena, OsClock::from_args(*args), rcfg) {
         Ok(r) => r,
         Err(_) if allow_enosys => {
-            let _ = unlink_at_sync(DirFd::AT_FDCWD, dir_path, 0x200);
+            let _ = unlink_at_sync(
+                DirFd::AT_FDCWD,
+                dir_path,
+                rcore_path::UnlinkFlags::REMOVEDIR,
+            );
             return;
         }
         Err(_) => fail(27, b"UringReactor init failed"),
@@ -503,12 +507,16 @@ fn verify_twin_backend_conformance(args: &ProcessArgs) {
         && let RawIoHandle::OsFd(fd) = d.raw_handle()
     {
         let dfd = DirFd::from_fd(fd);
-        let _ = unlink_at_sync(dfd, b"wal.log", 0);
-        let _ = unlink_at_sync(dfd, b"ckpt.dat", 0);
-        let _ = unlink_at_sync(dfd, b"ckpt.tmp", 0);
+        let _ = unlink_at_sync(dfd, b"wal.log", rcore_path::UnlinkFlags::NONE);
+        let _ = unlink_at_sync(dfd, b"ckpt.dat", rcore_path::UnlinkFlags::NONE);
+        let _ = unlink_at_sync(dfd, b"ckpt.tmp", rcore_path::UnlinkFlags::NONE);
         let _ = sys::close_fd(fd);
     }
-    let _ = unlink_at_sync(DirFd::AT_FDCWD, dir_path, 0x200);
+    let _ = unlink_at_sync(
+        DirFd::AT_FDCWD,
+        dir_path,
+        rcore_path::UnlinkFlags::REMOVEDIR,
+    );
 
     let sc = sim_cap_ref.borrow();
     let rc = rt_cap_ref.borrow();

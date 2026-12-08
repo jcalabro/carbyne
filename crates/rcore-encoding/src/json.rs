@@ -46,6 +46,19 @@ pub struct JsonError {
     pub span: SourceSpan,
 }
 
+impl core::fmt::Display for JsonError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "JSON error ({:?}) at byte {}",
+            self.kind,
+            self.span.start()
+        )
+    }
+}
+
+impl core::error::Error for JsonError {}
+
 impl JsonError {
     #[must_use]
     #[inline]

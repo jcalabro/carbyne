@@ -99,6 +99,20 @@ pub enum Base32Error {
     Capacity,
 }
 
+impl core::fmt::Display for Base32Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidLength => f.write_str("invalid Base32 length"),
+            Self::InvalidPadding => f.write_str("invalid Base32 padding"),
+            Self::NonCanonicalTrailingBits => f.write_str("non-canonical Base32 trailing bits"),
+            Self::InvalidChar { offset } => write!(f, "invalid Base32 character at byte {offset}"),
+            Self::Capacity => f.write_str("destination buffer lacks capacity for Base32"),
+        }
+    }
+}
+
+impl core::error::Error for Base32Error {}
+
 impl Base32Config {
     /// Exact encoded byte length for `input_len` raw bytes (`None` on overflow).
     #[must_use]

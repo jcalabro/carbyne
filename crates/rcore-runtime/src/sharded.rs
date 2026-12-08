@@ -54,6 +54,40 @@ pub enum ShardedError {
     Workload { shard: ShardId, err: Errno },
 }
 
+impl fmt::Display for ShardedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MeshAlloc(e) => write!(f, "SMP mesh allocation failed: {e}"),
+            Self::Topology(e) => write!(f, "topology discovery failed: {e}"),
+            Self::Map(e) => write!(f, "shard memory map failed: {e}"),
+            Self::Thread(e) => write!(f, "shard worker thread failed: {e}"),
+            Self::Reactor { shard, err } => {
+                write!(f, "shard {} reactor init failed: {err}", shard.as_u16())
+            }
+            Self::IoPool { shard, err } => {
+                write!(f, "shard {} IoPool init failed: {err}", shard.as_u16())
+            }
+            Self::Workload { shard, err } => {
+                write!(f, "shard {} workload failed: {err}", shard.as_u16())
+            }
+        }
+    }
+}
+
+impl core::error::Error for ShardedError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::MeshAlloc(e) => Some(e),
+            Self::Topology(e) => Some(e),
+            Self::Map(e) => Some(e),
+            Self::Thread(e) => Some(e),
+            Self::Reactor { err, .. } => Some(err),
+            Self::IoPool { err, .. } => Some(err),
+            Self::Workload { err, .. } => Some(err),
+        }
+    }
+}
+
 impl From<AllocError> for ShardedError {
     #[inline]
     fn from(err: AllocError) -> Self {

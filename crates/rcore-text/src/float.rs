@@ -11,6 +11,17 @@ pub enum FloatParseError {
     InvalidSyntax,
 }
 
+impl core::fmt::Display for FloatParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("empty float string"),
+            Self::InvalidSyntax => f.write_str("invalid floating-point syntax"),
+        }
+    }
+}
+
+impl core::error::Error for FloatParseError {}
+
 const DOUBLE_POW5_INV_BITCOUNT: i32 = 125;
 const DOUBLE_POW5_BITCOUNT: i32 = 125;
 

@@ -186,6 +186,24 @@ impl From<AllocError> for XorBuildError {
     }
 }
 
+impl fmt::Display for XorBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Alloc(e) => write!(f, "XorFilter allocation failed: {e}"),
+            Self::PeelFailed => f.write_str("XorFilter peeling failed to converge"),
+        }
+    }
+}
+
+impl core::error::Error for XorBuildError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            Self::PeelFailed => None,
+        }
+    }
+}
+
 /// Static immutable 8-bit Xor filter (`~1.23 bytes/key`, `~0.39%` FPR, 3 probes, 0 false negatives).
 pub struct XorFilter<'a> {
     fingerprints: &'a [u8],

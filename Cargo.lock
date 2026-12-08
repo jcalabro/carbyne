@@ -301,6 +301,7 @@ dependencies = [
  "rcore-bytes",
  "rcore-collections",
  "rcore-sys",
+ "rcore-time",
 ]
 
 [[package]]

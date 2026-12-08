@@ -96,6 +96,28 @@ impl From<AllocError> for IoPoolError {
     }
 }
 
+impl fmt::Display for IoPoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroCapacity => f.write_str("IoPool capacity must be non-zero"),
+            Self::AlignmentBelowSector => f.write_str("IoPool alignment must be >= 512 bytes"),
+            Self::InvalidBufferSize => {
+                f.write_str("IoPool buffer size must be non-zero and aligned")
+            }
+            Self::Alloc(e) => write!(f, "IoPool allocation failed: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for IoPoolError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// Range error returned when slicing an [`IoBuf`] into an [`IoSlice`] or [`IoSliceMut`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IoBufRangeError {
@@ -104,6 +126,17 @@ pub enum IoBufRangeError {
     /// Range exceeded initialized bytes (for [`IoSlice`]) or total buffer capacity (for [`IoSliceMut`]).
     OutOfBounds,
 }
+
+impl fmt::Display for IoBufRangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvertedBounds => f.write_str("IoBuf slice start bound exceeds end bound"),
+            Self::OutOfBounds => f.write_str("IoBuf slice range out of bounds"),
+        }
+    }
+}
+
+impl core::error::Error for IoBufRangeError {}
 
 /// Shared interior metadata for [`IoPool`], [`IoBuf`], and [`ForeignIoBuf`].
 struct IoPoolInner<'a> {

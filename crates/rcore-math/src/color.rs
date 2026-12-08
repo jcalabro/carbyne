@@ -31,6 +31,17 @@ impl fmt::Display for ColorError {
     }
 }
 
+impl core::error::Error for ColorError {}
+
+impl core::str::FromStr for Rgba8 {
+    type Err = ColorError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_hex(s)
+    }
+}
+
 /// 8-bit sRGB color with straight alpha (`[r, g, b, a]`, 4 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

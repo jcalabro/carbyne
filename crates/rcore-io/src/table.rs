@@ -573,6 +573,19 @@ pub struct StageError<'pool> {
     pub dma: DmaResource<'pool>,
 }
 
+impl fmt::Display for StageError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            StageErrorKind::Full => f.write_str("InFlightTable has no free slots"),
+            StageErrorKind::InvalidDma => {
+                f.write_str("Submission opcode and DmaResource are incompatible")
+            }
+        }
+    }
+}
+
+impl core::error::Error for StageError<'_> {}
+
 /// Outcome of cancelling or dropping an operation in [`InFlightTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CancelAction {

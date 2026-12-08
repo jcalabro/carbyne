@@ -47,6 +47,186 @@ impl fmt::Display for AeadError {
 
 impl core::error::Error for AeadError {}
 
+/// Auto-zeroizing 128-bit symmetric AEAD key newtype (e.g. for [`crate::aes_gcm::Aes128Gcm`]).
+pub struct AeadKey128(SecretBytes<16>);
+
+impl fmt::Debug for AeadKey128 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AeadKey128([REDACTED])")
+    }
+}
+
+impl Zeroize for AeadKey128 {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for AeadKey128 {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl AeadKey128 {
+    #[must_use]
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(SecretBytes::new(bytes))
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn expose_secret(&self) -> &[u8; 16] {
+        self.0.expose_secret()
+    }
+}
+
+/// Auto-zeroizing 256-bit symmetric AEAD key newtype (for [`crate::aes_gcm::Aes256Gcm`],
+/// [`ChaCha20Poly1305`], and [`XChaCha20Poly1305`]).
+pub struct AeadKey256(SecretBytes<32>);
+
+impl fmt::Debug for AeadKey256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AeadKey256([REDACTED])")
+    }
+}
+
+impl Zeroize for AeadKey256 {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for AeadKey256 {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl AeadKey256 {
+    #[must_use]
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(SecretBytes::new(bytes))
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn expose_secret(&self) -> &[u8; 32] {
+        self.0.expose_secret()
+    }
+}
+
+/// Typed 96-bit AEAD nonce (`12` bytes).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Nonce96([u8; 12]);
+
+impl Nonce96 {
+    #[must_use]
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 12]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 12] {
+        &self.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 12] {
+        self.0
+    }
+}
+
+impl From<[u8; 12]> for Nonce96 {
+    #[inline]
+    fn from(bytes: [u8; 12]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// Typed 192-bit extended AEAD nonce (`24` bytes, for [`XChaCha20Poly1305`]).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Nonce192([u8; 24]);
+
+impl Nonce192 {
+    #[must_use]
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 24]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 24] {
+        &self.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 24] {
+        self.0
+    }
+}
+
+impl From<[u8; 24]> for Nonce192 {
+    #[inline]
+    fn from(bytes: [u8; 24]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// Typed 128-bit AEAD authentication tag (`16` bytes) with constant-time equality.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy)]
+pub struct AeadTag([u8; 16]);
+
+impl AeadTag {
+    #[must_use]
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+impl PartialEq for AeadTag {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_fixed(&self.0, &other.0).unwrap_u8() == 1
+    }
+}
+
+impl Eq for AeadTag {}
+
+impl From<[u8; 16]> for AeadTag {
+    #[inline]
+    fn from(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
 /// Misuse-resistant monotonic 96-bit AEAD nonce generator (32-bit fixed prefix + 64-bit big-endian
 /// counter, NIST SP 800-38D §8.2.1 deterministic construction).
 ///
@@ -119,6 +299,12 @@ impl CounterNonce96 {
         out[4..12].copy_from_slice(&cur.to_be_bytes());
         Ok(out)
     }
+
+    /// Emits the next unique typed [`Nonce96`], returning `Err(AeadError::NonceExhausted)` after `u64::MAX`.
+    #[inline]
+    pub fn next_nonce_typed(&mut self) -> Result<Nonce96, AeadError> {
+        self.next_nonce().map(Nonce96::from_bytes)
+    }
 }
 
 /// RFC 8439 maximum plaintext length: `(2^32 - 1) * 64` bytes (counter starts at 1).
@@ -157,6 +343,37 @@ impl ChaCha20Poly1305 {
     pub const KEY_LEN: usize = 32;
     pub const NONCE_LEN: usize = 12;
     pub const TAG_LEN: usize = 16;
+
+    /// Constructs a [`ChaCha20Poly1305`] cipher from a typed auto-zeroizing [`AeadKey256`].
+    #[must_use]
+    #[inline]
+    pub fn from_key(key: &AeadKey256) -> Self {
+        Self::new(key.expose_secret())
+    }
+
+    /// Encrypts `buffer` in-place using typed [`Nonce96`] and returns a constant-time [`AeadTag`].
+    #[inline]
+    pub fn seal_in_place(
+        &self,
+        nonce: Nonce96,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<AeadTag, AeadError> {
+        self.encrypt_in_place_detached(nonce.as_bytes(), aad, buffer)
+            .map(AeadTag::from_bytes)
+    }
+
+    /// Authenticates `tag` in constant time and decrypts `buffer` in-place using typed [`Nonce96`].
+    #[inline]
+    pub fn open_in_place(
+        &self,
+        nonce: Nonce96,
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: AeadTag,
+    ) -> Result<(), AeadError> {
+        self.decrypt_in_place_detached(nonce.as_bytes(), aad, buffer, tag.as_bytes())
+    }
 
     /// Constructs a [`ChaCha20Poly1305`] cipher from a 32-byte key.
     #[must_use]
@@ -306,6 +523,37 @@ impl XChaCha20Poly1305 {
     pub const KEY_LEN: usize = 32;
     pub const NONCE_LEN: usize = 24;
     pub const TAG_LEN: usize = 16;
+
+    /// Constructs an [`XChaCha20Poly1305`] cipher from a typed auto-zeroizing [`AeadKey256`].
+    #[must_use]
+    #[inline]
+    pub fn from_key(key: &AeadKey256) -> Self {
+        Self::new(key.expose_secret())
+    }
+
+    /// Encrypts `buffer` in-place using typed [`Nonce192`] and returns a constant-time [`AeadTag`].
+    #[inline]
+    pub fn seal_in_place(
+        &self,
+        nonce: Nonce192,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<AeadTag, AeadError> {
+        self.encrypt_in_place_detached(nonce.as_bytes(), aad, buffer)
+            .map(AeadTag::from_bytes)
+    }
+
+    /// Authenticates `tag` in constant time and decrypts `buffer` in-place using typed [`Nonce192`].
+    #[inline]
+    pub fn open_in_place(
+        &self,
+        nonce: Nonce192,
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: AeadTag,
+    ) -> Result<(), AeadError> {
+        self.decrypt_in_place_detached(nonce.as_bytes(), aad, buffer, tag.as_bytes())
+    }
 
     /// Constructs an [`XChaCha20Poly1305`] cipher from a 32-byte key.
     #[must_use]

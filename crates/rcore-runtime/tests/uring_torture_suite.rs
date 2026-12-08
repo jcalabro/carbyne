@@ -565,7 +565,9 @@ fn run_full_tier_functional_pass(
             if ctx.ftruncate(&file, 4096, None).await.is_err() {
                 fail(62, b"ftruncate(4096) failed");
             }
-            let _ = ctx.fallocate(&file, 0, 0, 8192, None).await;
+            let _ = ctx
+                .fallocate(&file, rcore_path::FallocateMode::ALLOCATE, 0, 8192, None)
+                .await;
             if ctx.ftruncate(&file, 2048, None).await.is_err() {
                 fail(63, b"ftruncate(2048) failed");
             }
@@ -598,7 +600,7 @@ fn run_full_tier_functional_pass(
                     b"wal/seg0.log",
                     root_dir_ref,
                     b"wal/seg1.log",
-                    0,
+                    rcore_path::RenameFlags::NONE,
                     buf,
                     None,
                 )
@@ -670,7 +672,15 @@ fn run_full_tier_functional_pass(
                         }
                     }
                     let _ = ctx.close_raw(ffile.into_raw(), None).await;
-                    let (_, fbu) = ctx.unlink_at(&full_dir, b"fill.bin", 0, fbuf, None).await;
+                    let (_, fbu) = ctx
+                        .unlink_at(
+                            &full_dir,
+                            b"fill.bin",
+                            rcore_path::UnlinkFlags::NONE,
+                            fbuf,
+                            None,
+                        )
+                        .await;
                     drop(fbu);
                     if !saw_enospc {
                         fail(79, b"expected ENOSPC on 64K /tmp/rcore_full tmpfs");
@@ -1014,10 +1024,24 @@ fn run_full_tier_functional_pass(
                 }
             }
             let (u1, b11) = ctx
-                .unlink_at(root_dir_ref, b"wal/seg1.log", 0, buf, None)
+                .unlink_at(
+                    root_dir_ref,
+                    b"wal/seg1.log",
+                    rcore_path::UnlinkFlags::NONE,
+                    buf,
+                    None,
+                )
                 .await;
             buf = b11;
-            let (u2, b12) = ctx.unlink_at(root_dir_ref, b"wal", 0x200, buf, None).await;
+            let (u2, b12) = ctx
+                .unlink_at(
+                    root_dir_ref,
+                    b"wal",
+                    rcore_path::UnlinkFlags::REMOVEDIR,
+                    buf,
+                    None,
+                )
+                .await;
             drop(b12);
             if u1.is_err() || u2.is_err() {
                 fail(77, b"unlink_at cleanup failed");
@@ -1040,7 +1064,11 @@ fn run_full_tier_functional_pass(
         RawIoHandle::OsFd(fd) => fd,
         _ => rcore_sys::Fd::from_raw(-1),
     });
-    let _ = rcore_io::unlink_at_sync(DirFd::AT_FDCWD, dir_path, 0x200);
+    let _ = rcore_io::unlink_at_sync(
+        DirFd::AT_FDCWD,
+        dir_path,
+        rcore_path::UnlinkFlags::REMOVEDIR,
+    );
     Ok(())
 }
 
@@ -1489,7 +1517,15 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
                     let _ = bg_completed_writes.fetch_add(1, Ordering::Relaxed);
                 }
                 let _ = ctx.close_raw(f.into_raw(), None).await;
-                let (_, bu) = ctx.unlink_at(dir_ref, &name[..4], 0, buf, None).await;
+                let (_, bu) = ctx
+                    .unlink_at(
+                        dir_ref,
+                        &name[..4],
+                        rcore_path::UnlinkFlags::NONE,
+                        buf,
+                        None,
+                    )
+                    .await;
                 drop(bu);
             })
             .is_err()
@@ -1566,7 +1602,9 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
             }
 
             let _ = ctx.close_raw(fg_file.into_raw(), None).await;
-            let (_, bu) = ctx.unlink_at(dir_ref, b"fg.dat", 0, buf, None).await;
+            let (_, bu) = ctx
+                .unlink_at(dir_ref, b"fg.dat", rcore_path::UnlinkFlags::NONE, buf, None)
+                .await;
             drop(bu);
         })
         .is_err()
@@ -1588,7 +1626,11 @@ fn run_live_disk_fq_tail_latency_gate(args: ProcessArgs, quick_vm: bool) {
         RawIoHandle::OsFd(fd) => fd,
         _ => rcore_sys::Fd::from_raw(-1),
     });
-    let _ = rcore_io::unlink_at_sync(DirFd::AT_FDCWD, dir_path, 0x200);
+    let _ = rcore_io::unlink_at_sync(
+        DirFd::AT_FDCWD,
+        dir_path,
+        rcore_path::UnlinkFlags::REMOVEDIR,
+    );
 }
 
 /// Torture Gate 4: Zero minor/major page faults across 1,000,000 live `io_uring` operations!

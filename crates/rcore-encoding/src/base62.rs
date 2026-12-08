@@ -28,6 +28,19 @@ pub enum Base62Error {
     Capacity,
 }
 
+impl core::fmt::Display for Base62Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("empty Base62 input"),
+            Self::InvalidChar { offset } => write!(f, "invalid Base62 character at byte {offset}"),
+            Self::Overflow => f.write_str("Base62 integer overflow"),
+            Self::Capacity => f.write_str("destination buffer lacks capacity for Base62"),
+        }
+    }
+}
+
+impl core::error::Error for Base62Error {}
+
 /// Encodes a `u64` into Base62 (`"0"` for `0`, up to 11 ASCII chars). Atomic on [`CapError`].
 #[allow(clippy::cast_possible_truncation)]
 pub fn encode_u64(mut v: u64, out: &mut ByteBuf<'_>) -> Result<usize, CapError> {

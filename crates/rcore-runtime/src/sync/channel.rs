@@ -30,6 +30,18 @@ pub enum ChannelSendError<T> {
     WaiterCapExceeded(T),
 }
 
+impl<T> fmt::Display for ChannelSendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed(_) => f.write_str("channel is closed"),
+            Self::TimedOut(_) => f.write_str("channel send timed out"),
+            Self::WaiterCapExceeded(_) => f.write_str("channel waiter capacity exceeded"),
+        }
+    }
+}
+
+impl<T: fmt::Debug> core::error::Error for ChannelSendError<T> {}
+
 impl<T> ChannelSendError<T> {
     #[must_use]
     #[inline]

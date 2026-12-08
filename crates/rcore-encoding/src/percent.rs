@@ -12,6 +12,19 @@ pub enum PercentDecodeError {
     Capacity,
 }
 
+impl core::fmt::Display for PercentDecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidEscape { offset } => {
+                write!(f, "invalid percent-escape at byte {offset}")
+            }
+            Self::Capacity => f.write_str("destination buffer lacks capacity for percent-decode"),
+        }
+    }
+}
+
+impl core::error::Error for PercentDecodeError {}
+
 /// Bitset of ASCII bytes that pass through unescaped (RFC 3986).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeSet {

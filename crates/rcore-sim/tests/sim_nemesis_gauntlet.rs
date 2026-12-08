@@ -153,7 +153,7 @@ fn gauntlet_m1_unsynced_parent_dir() {
                                     b"wal_001.tmp",
                                     &root,
                                     b"wal_001.log",
-                                    0,
+                                    rcore_path::RenameFlags::NONE,
                                     buf,
                                     None,
                                 )

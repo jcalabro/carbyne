@@ -30,6 +30,65 @@ impl fmt::Display for PathError {
     }
 }
 
+impl core::error::Error for PathError {}
+
+/// Conversion into a validated NUL-free [`PathSlice`].
+///
+/// Already-validated types ([`PathSlice`], [`FilePath`], [`super::PathBuf`], `&CStr`) convert
+/// infallibly with zero runtime scanning; raw `&str` and `&[u8]` validate once at the API boundary.
+pub trait IntoPathSlice<'a> {
+    fn into_path_slice(self) -> Result<PathSlice<'a>, PathError>;
+}
+
+impl<'a> IntoPathSlice<'a> for PathSlice<'a> {
+    #[inline]
+    fn into_path_slice(self) -> Result<Self, PathError> {
+        Ok(self)
+    }
+}
+
+impl<'a> IntoPathSlice<'a> for FilePath<'a> {
+    #[inline]
+    fn into_path_slice(self) -> Result<PathSlice<'a>, PathError> {
+        Ok(self.as_slice())
+    }
+}
+
+impl<'a> IntoPathSlice<'a> for &'a super::PathBuf<'_> {
+    #[inline]
+    fn into_path_slice(self) -> Result<PathSlice<'a>, PathError> {
+        Ok(self.as_path_slice())
+    }
+}
+
+impl<'a> IntoPathSlice<'a> for &'a CStr {
+    #[inline]
+    fn into_path_slice(self) -> Result<PathSlice<'a>, PathError> {
+        Ok(PathSlice::from_cstr(self))
+    }
+}
+
+impl<'a> IntoPathSlice<'a> for &'a [u8] {
+    #[inline]
+    fn into_path_slice(self) -> Result<PathSlice<'a>, PathError> {
+        PathSlice::from_bytes(self)
+    }
+}
+
+impl<'a, const N: usize> IntoPathSlice<'a> for &'a [u8; N] {
+    #[inline]
+    fn into_path_slice(self) -> Result<PathSlice<'a>, PathError> {
+        PathSlice::from_bytes(self.as_slice())
+    }
+}
+
+impl<'a> IntoPathSlice<'a> for &'a str {
+    #[inline]
+    fn into_path_slice(self) -> Result<PathSlice<'a>, PathError> {
+        PathSlice::from_utf8(self)
+    }
+}
+
 /// Borrowed, validated NUL-free path byte slice.
 ///
 /// May represent any path or sub-path (such as `parent()` or `file_name()`) without

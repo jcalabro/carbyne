@@ -101,6 +101,20 @@ pub struct ClientRequest<'a> {
 }
 
 impl<'a> ClientRequest<'a> {
+    /// Creates a default HTTP/1.1 request populated from a parsed [`rcore_net::Uri`].
+    #[must_use]
+    pub const fn from_uri(method: Method<'a>, uri: &rcore_net::Uri<'a>) -> Self {
+        let path = uri.path();
+        let mut req = Self::new(method, if path.is_empty() { "/" } else { path });
+        if let Some(scheme) = uri.scheme() {
+            req.scheme = scheme;
+        }
+        if let Some(auth) = uri.authority() {
+            req.host = Some(auth.as_str());
+        }
+        req
+    }
+
     /// Creates a default HTTP/1.1 request with `HttpLimits::STANDARD` and a 5-second timeout.
     #[must_use]
     #[inline]

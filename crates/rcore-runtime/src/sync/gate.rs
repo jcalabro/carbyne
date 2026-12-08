@@ -21,6 +21,14 @@ fn next_gate_id() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GateClosedError;
 
+impl fmt::Display for GateClosedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("shutdown gate is closed")
+    }
+}
+
+impl core::error::Error for GateClosedError {}
+
 struct GateCloseWaiter<'a> {
     ctx: ShardCtx<'a>,
     waiter_task: Option<SlotKey>,

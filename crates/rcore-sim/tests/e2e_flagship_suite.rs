@@ -705,12 +705,16 @@ fn cleanup_flagship_dir(dir_path: &[u8], n_shards: u16) {
                 let _ = write!(bb, "{prefix}_{s}.{suffix}");
                 let l = bb.len();
                 nb[..l].copy_from_slice(bb.as_bytes());
-                let _ = rcore_io::unlink_at_sync(dfd, &nb[..l], 0);
+                let _ = rcore_io::unlink_at_sync(dfd, &nb[..l], rcore_path::UnlinkFlags::NONE);
             }
         }
         let _ = rcore_sys::sys::close_fd(raw_fd);
     }
-    let _ = rcore_io::unlink_at_sync(DirFd::AT_FDCWD, dir_path, 0x200);
+    let _ = rcore_io::unlink_at_sync(
+        DirFd::AT_FDCWD,
+        dir_path,
+        rcore_path::UnlinkFlags::REMOVEDIR,
+    );
 }
 
 #[cfg(not(miri))]

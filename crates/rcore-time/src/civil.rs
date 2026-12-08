@@ -17,6 +17,26 @@ pub enum TimeParseError {
     OutOfRange,
 }
 
+impl fmt::Display for TimeParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFormat => f.write_str("invalid timestamp format"),
+            Self::OutOfRange => f.write_str("timestamp component out of range"),
+        }
+    }
+}
+
+impl core::error::Error for TimeParseError {}
+
+impl core::str::FromStr for DateTime {
+    type Err = TimeParseError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_rfc3339(s.as_bytes())
+    }
+}
+
 /// Day of the week (`Sun = 0 .. Sat = 6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -838,6 +858,57 @@ impl HybridLogicalClock {
             self.last = ts;
         }
         next
+    }
+
+    /// Generates the next strictly monotonic local HLC timestamp from a typed [`UnixTimestamp`].
+    #[must_use]
+    #[inline]
+    pub const fn tick_at(&mut self, wall: UnixTimestamp) -> Option<HlcTimestamp> {
+        let secs = wall.secs();
+        if secs < 0 {
+            return None;
+        }
+        let wall_ms = (secs.cast_unsigned())
+            .saturating_mul(1_000)
+            .saturating_add((wall.subsec_nanos() / 1_000_000) as u64);
+        self.tick(wall_ms)
+    }
+
+    /// Advances the local HLC upon receiving `remote` at typed local physical time `wall`.
+    #[must_use]
+    #[inline]
+    pub const fn observe_at(
+        &mut self,
+        wall: UnixTimestamp,
+        remote: HlcTimestamp,
+    ) -> Option<HlcTimestamp> {
+        let secs = wall.secs();
+        if secs < 0 {
+            return None;
+        }
+        let wall_ms = (secs.cast_unsigned())
+            .saturating_mul(1_000)
+            .saturating_add((wall.subsec_nanos() / 1_000_000) as u64);
+        self.observe(wall_ms, remote)
+    }
+
+    /// Advances the local HLC upon receiving `remote` with a typed `max_drift` [`crate::Duration`].
+    #[must_use]
+    #[inline]
+    pub const fn observe_bounded_at(
+        &mut self,
+        wall: UnixTimestamp,
+        remote: HlcTimestamp,
+        max_drift: crate::Duration,
+    ) -> Option<HlcTimestamp> {
+        let secs = wall.secs();
+        if secs < 0 {
+            return None;
+        }
+        let wall_ms = (secs.cast_unsigned())
+            .saturating_mul(1_000)
+            .saturating_add((wall.subsec_nanos() / 1_000_000) as u64);
+        self.observe_bounded(wall_ms, remote, max_drift.as_millis())
     }
 
     #[must_use]

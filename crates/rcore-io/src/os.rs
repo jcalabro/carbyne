@@ -8,7 +8,9 @@ use rcore_net::{AF_INET, AF_INET6, SockAddrStorage};
 use rcore_net::{IpVersion, SocketAddr};
 #[cfg(not(miri))]
 use rcore_path::OpenFlags;
-use rcore_path::{DirFd, FileMode, OpenHow, PathBuf, ResolveFlags};
+use rcore_path::{
+    DirFd, FileMode, IntoPathSlice, OpenHow, PathBuf, PathSlice, ResolveFlags, UnlinkFlags,
+};
 #[cfg(not(miri))]
 use rcore_sys::sys;
 use rcore_sys::{Errno, Fd};
@@ -18,23 +20,29 @@ use crate::RawIoHandle;
 use crate::{DirCap, TcpConn, TcpListenerCap, UdpSock};
 
 fn with_stack_c_path<R, F: FnOnce(&CStr) -> Result<R, Errno>>(
-    path: &[u8],
+    path: PathSlice<'_>,
     f: F,
 ) -> Result<R, Errno> {
-    if path.is_empty() || path.contains(&0) {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
         return Err(Errno::EINVAL);
     }
-    if path.len() >= 4096 {
+    if bytes.len() >= 4096 {
         return Err(Errno::ENAMETOOLONG);
     }
     let mut scratch = [const { MaybeUninit::<u8>::uninit() }; 4096];
     let mut pb = PathBuf::from_uninit_slice(&mut scratch).map_err(|_| Errno::EINVAL)?;
-    pb.set_bytes(path).map_err(|_| Errno::EINVAL)?;
+    pb.set_bytes(bytes).map_err(|_| Errno::EINVAL)?;
     f(pb.as_cstr())
 }
 
 /// Synchronously opens a bootstrap [`DirCap`] via `SYS_OPENAT2`.
-pub fn open_dir_sync(base_dir: DirFd, path: &[u8], resolve: ResolveFlags) -> Result<DirCap, Errno> {
+pub fn open_dir_sync<'p>(
+    base_dir: DirFd,
+    path: impl IntoPathSlice<'p>,
+    resolve: ResolveFlags,
+) -> Result<DirCap, Errno> {
+    let path = path.into_path_slice().map_err(|_| Errno::EINVAL)?;
     let how = OpenHow::open_dir()
         .with_resolve(resolve)
         .map_err(|_| Errno::EINVAL)?;
@@ -59,7 +67,12 @@ pub fn open_dir_sync(base_dir: DirFd, path: &[u8], resolve: ResolveFlags) -> Res
 }
 
 /// Synchronously creates a directory relative to `base_dir` (`SYS_MKDIRAT`).
-pub fn mkdir_at_sync(base_dir: DirFd, path: &[u8], mode: FileMode) -> Result<(), Errno> {
+pub fn mkdir_at_sync<'p>(
+    base_dir: DirFd,
+    path: impl IntoPathSlice<'p>,
+    mode: FileMode,
+) -> Result<(), Errno> {
+    let path = path.into_path_slice().map_err(|_| Errno::EINVAL)?;
     with_stack_c_path(path, |c_path| {
         #[cfg(not(miri))]
         {
@@ -73,12 +86,17 @@ pub fn mkdir_at_sync(base_dir: DirFd, path: &[u8], mode: FileMode) -> Result<(),
     })
 }
 
-/// Synchronously unlinks a file or empty directory (`AT_REMOVEDIR = 0x200`) relative to `base_dir`.
-pub fn unlink_at_sync(base_dir: DirFd, path: &[u8], flags: u32) -> Result<(), Errno> {
+/// Synchronously unlinks a file or empty directory ([`UnlinkFlags::REMOVEDIR`]) relative to `base_dir`.
+pub fn unlink_at_sync<'p>(
+    base_dir: DirFd,
+    path: impl IntoPathSlice<'p>,
+    flags: UnlinkFlags,
+) -> Result<(), Errno> {
+    let path = path.into_path_slice().map_err(|_| Errno::EINVAL)?;
     with_stack_c_path(path, |c_path| {
         #[cfg(not(miri))]
         {
-            sys::unlinkat_raw(base_dir.as_raw(), c_path, flags)
+            sys::unlinkat_raw(base_dir.as_raw(), c_path, flags.bits())
         }
         #[cfg(miri)]
         {
@@ -89,7 +107,13 @@ pub fn unlink_at_sync(base_dir: DirFd, path: &[u8], flags: u32) -> Result<(), Er
 }
 
 /// Synchronously creates a symbolic link `link_path` inside `new_dir` pointing to `target`.
-pub fn symlink_at_sync(target: &[u8], new_dir: DirFd, link_path: &[u8]) -> Result<(), Errno> {
+pub fn symlink_at_sync<'a, 'b>(
+    target: impl IntoPathSlice<'a>,
+    new_dir: DirFd,
+    link_path: impl IntoPathSlice<'b>,
+) -> Result<(), Errno> {
+    let target = target.into_path_slice().map_err(|_| Errno::EINVAL)?;
+    let link_path = link_path.into_path_slice().map_err(|_| Errno::EINVAL)?;
     with_stack_c_path(target, |target_c| {
         with_stack_c_path(link_path, |link_c| {
             #[cfg(not(miri))]

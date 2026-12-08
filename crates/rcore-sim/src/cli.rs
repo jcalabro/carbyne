@@ -39,14 +39,21 @@ pub enum SimCliMode {
     Help,
 }
 
+/// Selected simulation workload for `rcore_sim`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SimWorkload {
+    #[default]
+    Default,
+    Flagship,
+    NetM6,
+    StorageM7,
+}
+
 /// Zero-allocation parsed options for the deterministic simulator CLI (`rcore_sim`).
 #[derive(Debug, Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct SimCliOptions {
     pub mode: SimCliMode,
-    pub flagship: bool,
-    pub net_m6: bool,
-    pub storage_m7: bool,
+    pub workload: SimWorkload,
     pub seed: Seed,
     pub seed_u64: u64,
     pub seed_count: u32,
@@ -63,9 +70,7 @@ impl Default for SimCliOptions {
     fn default() -> Self {
         Self {
             mode: SimCliMode::Run,
-            flagship: false,
-            net_m6: false,
-            storage_m7: false,
+            workload: SimWorkload::Default,
             seed: Seed::from_u64(0x51A0_2026_0000_0001),
             seed_u64: 0x51A0_2026_0000_0001,
             seed_count: 1,
@@ -292,15 +297,15 @@ impl SimCliOptions {
                 CliItem::Flag {
                     id: FLAG_FLAGSHIP, ..
                 } => {
-                    opts.flagship = true;
+                    opts.workload = SimWorkload::Flagship;
                 }
                 CliItem::Flag { id: FLAG_NET, .. } => {
-                    opts.net_m6 = true;
+                    opts.workload = SimWorkload::NetM6;
                 }
                 CliItem::Flag {
                     id: FLAG_STORAGE, ..
                 } => {
-                    opts.storage_m7 = true;
+                    opts.workload = SimWorkload::StorageM7;
                 }
                 CliItem::Flag {
                     id: FLAG_CANARY_EVERY,
@@ -741,9 +746,9 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
 
             let clock = OsClock::from_args(args);
             let t0 = clock.now();
-            let is_flagship = opts.flagship;
-            let is_net_m6 = opts.net_m6;
-            let is_storage_m7 = opts.storage_m7;
+            let is_flagship = opts.workload == SimWorkload::Flagship;
+            let is_net_m6 = opts.workload == SimWorkload::NetM6;
+            let is_storage_m7 = opts.workload == SimWorkload::StorageM7;
             if is_net_m6 {
                 camp_cfg.arena_bytes = camp_cfg.arena_bytes.max(12 * 1024 * 1024);
                 camp_cfg.require_buggify_if_seen = false;

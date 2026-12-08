@@ -690,7 +690,13 @@ fn bench_uring_live(
                 return;
             };
             let _ = ctx
-                .fallocate(&wf, 0, 0, (wal_rounds * 4096) as u64, None)
+                .fallocate(
+                    &wf,
+                    rcore_path::FallocateMode::ALLOCATE,
+                    0,
+                    (wal_rounds * 4096) as u64,
+                    None,
+                )
                 .await;
             let _ = wbuf.resize_zeroed(4096);
             wbuf.as_mut_slice().fill(0xA7);
@@ -707,14 +713,20 @@ fn bench_uring_live(
             }
             let _ = ctx.fsync(&wf, true, None).await;
             let _ = ctx.close_raw(wf.into_raw(), None).await;
-            let (_, wb3) = ctx.unlink_at(wdir, b"wal.seg", 0, wbuf, None).await;
+            let (_, wb3) = ctx
+                .unlink_at(wdir, b"wal.seg", rcore_path::UnlinkFlags::NONE, wbuf, None)
+                .await;
             drop(wb3);
         });
         let _ = reactor.run_until_done();
         if let RawIoHandle::OsFd(fd) = wdir.raw_handle() {
             let _ = rcore_sys::sys::close_fd(fd);
         }
-        let _ = rcore_io::unlink_at_sync(DirFd::AT_FDCWD, &wal_path, 0x200);
+        let _ = rcore_io::unlink_at_sync(
+            DirFd::AT_FDCWD,
+            &wal_path,
+            rcore_path::UnlinkFlags::REMOVEDIR,
+        );
 
         let mut wal_ns = [0u64; 256];
         for i in 0..wal_rounds {

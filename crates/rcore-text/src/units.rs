@@ -9,6 +9,18 @@ pub enum IntParseError {
     Overflow,
 }
 
+impl core::fmt::Display for IntParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("empty integer string"),
+            Self::InvalidDigit => f.write_str("invalid ASCII digit"),
+            Self::Overflow => f.write_str("integer overflow"),
+        }
+    }
+}
+
+impl core::error::Error for IntParseError {}
+
 /// Parses an unsigned base-10 ASCII integer strictly (no sign, no whitespace).
 #[inline]
 pub fn parse_u64_ascii(bytes: &[u8]) -> Result<u64, IntParseError> {
@@ -110,6 +122,16 @@ pub fn format_byte_size(out: &mut ByteBuf<'_>, bytes: u64) -> Result<(), CapErro
         out.truncate(saved);
     }
     res
+}
+
+/// Formats a typed [`rcore_time::Duration`] into a compact human-readable string
+/// (`"42 ns"`, `"12.34 us"`, `"1.50 ms"`, `"3.25 s"`).
+#[inline]
+pub fn format_duration(
+    out: &mut ByteBuf<'_>,
+    duration: rcore_time::Duration,
+) -> Result<(), CapError> {
+    format_duration_ns(out, duration.as_nanos())
 }
 
 /// Formats `nanos` into a compact human-readable duration (`"42 ns"`, `"12.34 us"`, `"1.50 ms"`, `"3.25 s"`).

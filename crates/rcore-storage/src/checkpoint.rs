@@ -10,7 +10,7 @@
 
 use rcore_hash::{Crc32c, Xxh3Hasher64, crc32c, xxh3_64};
 use rcore_io::{DirCap, IoBuf};
-use rcore_path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
+use rcore_path::{FileMode, OpenFlags, OpenHow, RenameFlags, ResolveFlags, UnlinkFlags};
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::Deadline;
@@ -395,7 +395,15 @@ impl CheckpointStore {
         let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
 
         let (ren_res, b2) = ctx
-            .rename_at2(dir, tmp_name, dir, dst_name, 0, buf, deadline)
+            .rename_at2(
+                dir,
+                tmp_name,
+                dir,
+                dst_name,
+                RenameFlags::NONE,
+                buf,
+                deadline,
+            )
             .await;
         buf = b2;
         if let Err(e) = ren_res {
@@ -445,7 +453,15 @@ impl CheckpointStore {
         let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
 
         let (ren_res, b3) = ctx
-            .rename_at2(dir, tmp_name, dir, dst_name, 0, buf, deadline)
+            .rename_at2(
+                dir,
+                tmp_name,
+                dir,
+                dst_name,
+                RenameFlags::NONE,
+                buf,
+                deadline,
+            )
             .await;
         buf = b3;
         if let Err(e) = ren_res {
@@ -679,7 +695,9 @@ impl CheckpointStore {
         mut buf: IoBuf<'b>,
         deadline: Option<Deadline>,
     ) -> (Result<(), StorageError>, IoBuf<'b>) {
-        let (u_res, b1) = ctx.unlink_at(dir, dst_name, 0, buf, deadline).await;
+        let (u_res, b1) = ctx
+            .unlink_at(dir, dst_name, UnlinkFlags::NONE, buf, deadline)
+            .await;
         buf = b1;
         match u_res {
             Ok(()) | Err(Errno::ENOENT) => {}

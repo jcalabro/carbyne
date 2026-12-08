@@ -9,7 +9,7 @@
 //!   corruption.
 
 use rcore_io::{DirCap, FileCap, IoBuf};
-use rcore_path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
+use rcore_path::{FileMode, IntoPathSlice, OpenFlags, OpenHow, ResolveFlags};
 use rcore_runtime::ShardCtx;
 use rcore_sys::Errno;
 use rcore_time::Deadline;
@@ -287,10 +287,10 @@ impl RecordLog {
     /// sector, rejects mid-log corruption, truncates any uncommitted torn tail, and delivers
     /// every valid record with `lsn > anchor.lsn` to `on_record`.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub async fn open_or_recover<'b, F>(
+    pub async fn open_or_recover<'b, 'p, F>(
         ctx: ShardCtx<'b>,
         dir: &DirCap,
-        filename: &[u8],
+        filename: impl IntoPathSlice<'p>,
         identity: LogIdentity,
         anchor: WalRecoveryAnchor,
         mut buf: IoBuf<'b>,
@@ -517,10 +517,10 @@ impl RecordLog {
 
     /// Creates or truncates `filename` to an empty WAL at LSN `0` chained from
     /// [`GENESIS_CHAIN_HASH`], syncing both the file and parent directory.
-    pub async fn format_fresh<'b>(
+    pub async fn format_fresh<'b, 'p>(
         ctx: ShardCtx<'b>,
         dir: &DirCap,
-        filename: &[u8],
+        filename: impl IntoPathSlice<'p>,
         identity: LogIdentity,
         mut buf: IoBuf<'b>,
         deadline: Option<Deadline>,

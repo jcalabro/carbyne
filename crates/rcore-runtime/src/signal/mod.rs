@@ -148,6 +148,16 @@ pub enum SignalError {
     UnmaskableSignal(Signal),
 }
 
+impl fmt::Display for SignalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnmaskableSignal(sig) => write!(f, "signal {sig:?} cannot be masked"),
+        }
+    }
+}
+
+impl core::error::Error for SignalError {}
+
 /// Validated set of maskable asynchronous [`Signal`]s for [`SignalCap`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SignalSet {

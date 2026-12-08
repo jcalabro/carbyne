@@ -23,6 +23,21 @@ pub enum ColumnarError {
     Malformed,
 }
 
+impl core::fmt::Display for ColumnarError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::Capacity => "destination buffer lacks capacity for columnar data",
+            Self::UnexpectedEof => "unexpected end of columnar stream",
+            Self::InvalidBitWidth => "invalid columnar bit width",
+            Self::ValueOutOfRange => "value does not fit in requested bit width",
+            Self::Malformed => "malformed columnar stream",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for ColumnarError {}
+
 // =============================================================================
 // Internal Varint Helpers (LEB128 u64, canonical <= 10 bytes)
 // =============================================================================

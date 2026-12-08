@@ -52,6 +52,26 @@ pub enum ThreadError {
     Affinity(Errno),
 }
 
+impl fmt::Display for ThreadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StackTooSmall => f.write_str("thread stack smaller than minimum size"),
+            Self::MissingGuardPages => f.write_str("thread stack MemoryMap lacks guard pages"),
+            Self::Spawn(e) => write!(f, "thread spawn syscall failed: {e}"),
+            Self::Affinity(e) => write!(f, "thread CPU affinity pinning failed: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for ThreadError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Spawn(e) | Self::Affinity(e) => Some(e),
+            Self::StackTooSmall | Self::MissingGuardPages => None,
+        }
+    }
+}
+
 /// Explicit configuration for spawning a thread onto a [`ThreadStack`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadConfig {

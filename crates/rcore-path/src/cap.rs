@@ -350,6 +350,154 @@ impl fmt::Display for OpenHowError {
     }
 }
 
+impl core::error::Error for OpenHowError {}
+
+/// Typed bitflags for `unlinkat(2)` / `IORING_OP_UNLINKAT`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct UnlinkFlags(u32);
+
+impl UnlinkFlags {
+    pub const NONE: Self = Self(0);
+    /// Remove an empty directory (`AT_REMOVEDIR = 0x200`).
+    pub const REMOVEDIR: Self = Self(0x200);
+
+    #[must_use]
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for UnlinkFlags {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for UnlinkFlags {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Typed bitflags for `renameat2(2)` / `IORING_OP_RENAMEAT`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RenameFlags(u32);
+
+impl RenameFlags {
+    pub const NONE: Self = Self(0);
+    /// Fail with `EEXIST` if the target path already exists (`RENAME_NOREPLACE = 1`).
+    pub const NOREPLACE: Self = Self(1);
+    /// Atomically exchange two existing paths (`RENAME_EXCHANGE = 2`).
+    pub const EXCHANGE: Self = Self(2);
+    /// Create a whiteout entry at the source path (`RENAME_WHITEOUT = 4`).
+    pub const WHITEOUT: Self = Self(4);
+
+    #[must_use]
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for RenameFlags {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for RenameFlags {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Typed mode bitflags for `fallocate(2)` / `IORING_OP_FALLOCATE`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FallocateMode(u32);
+
+impl FallocateMode {
+    /// Allocate and extend file size if `offset + len > size`.
+    pub const ALLOCATE: Self = Self(0);
+    /// Allocate space without changing file size (`FALLOC_FL_KEEP_SIZE = 0x01`).
+    pub const KEEP_SIZE: Self = Self(0x01);
+    /// Deallocate range and zero-fill reads (`FALLOC_FL_PUNCH_HOLE = 0x02`, requires `KEEP_SIZE`).
+    pub const PUNCH_HOLE: Self = Self(0x02);
+    /// Remove a byte range and shift subsequent data (`FALLOC_FL_COLLAPSE_RANGE = 0x08`).
+    pub const COLLAPSE_RANGE: Self = Self(0x08);
+    /// Zero a byte range (`FALLOC_FL_ZERO_RANGE = 0x10`).
+    pub const ZERO_RANGE: Self = Self(0x10);
+
+    #[must_use]
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for FallocateMode {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for FallocateMode {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
 /// Linux ABI-exact `struct open_how` (24 bytes) for `SYS_OPENAT2`.
 ///
 /// Safe constructors default `resolve` to [`ResolveFlags::BENEATH`] and include `O_CLOEXEC`.

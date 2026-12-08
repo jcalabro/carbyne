@@ -71,6 +71,20 @@ pub enum Base64Error {
     Capacity,
 }
 
+impl core::fmt::Display for Base64Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidLength => f.write_str("invalid Base64 length"),
+            Self::InvalidPadding => f.write_str("invalid Base64 padding"),
+            Self::NonCanonicalTrailingBits => f.write_str("non-canonical Base64 trailing bits"),
+            Self::InvalidChar { offset } => write!(f, "invalid Base64 character at byte {offset}"),
+            Self::Capacity => f.write_str("destination buffer lacks capacity for Base64"),
+        }
+    }
+}
+
+impl core::error::Error for Base64Error {}
+
 impl Base64Config {
     /// Exact encoded byte length for an input of `input_len` bytes (`None` on overflow).
     #[must_use]

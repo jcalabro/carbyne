@@ -31,6 +31,26 @@ impl fmt::Display for UintParseError {
     }
 }
 
+impl core::error::Error for UintParseError {}
+
+impl core::str::FromStr for U256 {
+    type Err = UintParseError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_radix(s, 10)
+    }
+}
+
+impl core::str::FromStr for U512 {
+    type Err = UintParseError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_radix(s, 10)
+    }
+}
+
 /// 256-bit unsigned integer (`[u64; 4]` little-endian limbs).
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]

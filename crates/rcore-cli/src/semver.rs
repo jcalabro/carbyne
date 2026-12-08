@@ -25,6 +25,44 @@ pub enum SemVerError {
     TooManyComparators,
 }
 
+impl fmt::Display for SemVerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::Empty => "empty SemVer string",
+            Self::InvalidNumber => "invalid numeric SemVer component",
+            Self::LeadingZero => "disallowed leading zero in SemVer",
+            Self::Overflow => "SemVer numeric component overflow",
+            Self::MissingPart => "missing major/minor/patch part",
+            Self::TrailingChars => "trailing characters in SemVer",
+            Self::InvalidIdentifier => "invalid SemVer prerelease or build identifier",
+            Self::MetadataTooLong => "SemVer prerelease or build metadata too long",
+            Self::InvalidComparator => "invalid SemVer version comparator",
+            Self::TooManyComparators => "too many SemVer comparators",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for SemVerError {}
+
+impl core::str::FromStr for Version {
+    type Err = SemVerError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl core::str::FromStr for VersionReq {
+    type Err = SemVerError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Strict `SemVer` 2.0.0 version (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`).
 ///
 /// Per `SemVer` 2.0.0 Section 10 & 11, `Eq`, `Ord`, and `Hash` reflect version precedence and

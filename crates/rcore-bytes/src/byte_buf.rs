@@ -53,6 +53,19 @@ pub enum CStrError {
     CapacityExceeded,
 }
 
+impl fmt::Display for CStrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InteriorNul => f.write_str("string contains interior NUL byte"),
+            Self::CapacityExceeded => {
+                f.write_str("buffer capacity exceeded for NUL-terminated string")
+            }
+        }
+    }
+}
+
+impl core::error::Error for CStrError {}
+
 /// Bounded byte builder backed by an [`Arena`], [`rcore_alloc::Scratch`], or stack slice.
 ///
 /// Provides explicit endian wire encoders, fast LUT ASCII integer formatters, and zero-heap

@@ -73,6 +73,24 @@ impl From<AllocError> for TimerWheelError {
     }
 }
 
+impl fmt::Display for TimerWheelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroTick => f.write_str("timer wheel tick duration must be non-zero"),
+            Self::Alloc(e) => write!(f, "timer wheel allocation failed: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for TimerWheelError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            Self::ZeroTick => None,
+        }
+    }
+}
+
 /// 64-bit ABA-safe handle identifying a scheduled timer in a [`TimerWheel`].
 ///
 /// Encodes `(generation << 32) | index` in a `NonZeroU64` (`8` bytes; `Option<TimerToken>` is also

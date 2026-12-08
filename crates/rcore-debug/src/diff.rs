@@ -37,6 +37,24 @@ impl From<AllocError> for DiffError {
     }
 }
 
+impl core::fmt::Display for DiffError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Alloc(e) => write!(f, "diff arena allocation failed: {e}"),
+            Self::ScratchExhausted => f.write_str("diff scratch buffer exhausted"),
+        }
+    }
+}
+
+impl core::error::Error for DiffError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Alloc(e) => Some(e),
+            Self::ScratchExhausted => None,
+        }
+    }
+}
+
 /// Dynamic builder backed by a fixed slice of [`DiffOp`]s inside `Scratch`, with coalescing.
 struct OpCollector<'s> {
     buf: &'s mut [DiffOp],

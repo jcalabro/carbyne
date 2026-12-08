@@ -706,23 +706,11 @@ impl<'a> FaultController<'a> {
 }
 
 #[inline]
-pub(crate) const fn fnv_mix_u64(mut h: u64, mut val: u64) -> u64 {
-    let mut i = 0usize;
-    while i < 8 {
-        h ^= val & 0xFF;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        val >>= 8;
-        i += 1;
-    }
-    h
+pub(crate) fn fnv_mix_u64(h: u64, val: u64) -> u64 {
+    rcore_hash::xxh3_64_with_seed(&val.to_le_bytes(), h)
 }
 
 #[inline]
-pub(crate) const fn fnv_mix_bytes(mut h: u64, mut bytes: &[u8]) -> u64 {
-    while let Some((&b, rest)) = bytes.split_first() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        bytes = rest;
-    }
-    h
+pub(crate) fn fnv_mix_bytes(h: u64, bytes: &[u8]) -> u64 {
+    rcore_hash::xxh3_64_with_seed(bytes, h)
 }

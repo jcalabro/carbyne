@@ -53,7 +53,7 @@ use rcore_io::{
     TcpConn, TcpListenerCap, UdpSock, decode_statx_buffer,
 };
 use rcore_net::SocketAddr;
-use rcore_path::{FileMode, OpenHow};
+use rcore_path::{FallocateMode, FileMode, IntoPathSlice, OpenHow, RenameFlags, UnlinkFlags};
 use rcore_rand::{Rng, Seed};
 use rcore_sys::{Errno, Fd};
 use rcore_time::{Deadline, Duration, Instant, TimerToken, TimerWheel, TimerWheelError};
@@ -116,6 +116,27 @@ impl From<AllocError> for RuntimeError {
     #[inline]
     fn from(err: AllocError) -> Self {
         Self::Alloc(err)
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroCapacity => f.write_str("runtime capacity must be non-zero"),
+            Self::Timer(e) => write!(f, "runtime timer wheel error: {e}"),
+            Self::Alloc(e) => write!(f, "runtime allocation failed: {e}"),
+            Self::UnsupportedKernel => f.write_str("kernel lacks required io_uring features"),
+        }
+    }
+}
+
+impl core::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Timer(e) => Some(e),
+            Self::Alloc(e) => Some(e),
+            Self::ZeroCapacity | Self::UnsupportedKernel => None,
+        }
     }
 }
 
@@ -2132,10 +2153,10 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Opens a file confined beneath `dir` via Zombie-safe `OpenAt2` path staging, returning `(Result<FileCap, Errno>, IoBuf)`.
-    pub async fn open_file_at(
+    pub async fn open_file_at<'p>(
         self,
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         how: OpenHow,
         direct_align: Option<Align>,
         mut scratch_buf: IoBuf<'a>,
@@ -2164,10 +2185,10 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Opens a subdirectory confined beneath `dir` via `OpenAt2`.
-    pub async fn open_dir_at(
+    pub async fn open_dir_at<'p>(
         self,
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         how: OpenHow,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
@@ -2190,11 +2211,11 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Unlinks a relative path beneath `dir`.
-    pub async fn unlink_at(
+    pub async fn unlink_at<'p>(
         self,
         dir: &DirCap,
-        path: &[u8],
-        flags: u32,
+        path: impl IntoPathSlice<'p>,
+        flags: UnlinkFlags,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
     ) -> (Result<(), Errno>, IoBuf<'a>) {
@@ -2213,13 +2234,13 @@ impl<'a> ShardCtx<'a> {
 
     /// Atomically renames `old_path` in `old_dir` to `new_path` in `new_dir`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn rename_at2(
+    pub async fn rename_at2<'o, 'n>(
         self,
         old_dir: &DirCap,
-        old_path: &[u8],
+        old_path: impl IntoPathSlice<'o>,
         new_dir: &DirCap,
-        new_path: &[u8],
-        flags: u32,
+        new_path: impl IntoPathSlice<'n>,
+        flags: RenameFlags,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
     ) -> (Result<(), Errno>, IoBuf<'a>) {
@@ -2244,10 +2265,10 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Creates a directory beneath `dir`.
-    pub async fn mkdir_at(
+    pub async fn mkdir_at<'p>(
         self,
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         mode: FileMode,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
@@ -2267,10 +2288,10 @@ impl<'a> ShardCtx<'a> {
 
     /// Opens a file confined beneath `dir` into a shard-private `io_uring` direct descriptor
     /// (`IORING_FILE_INDEX_ALLOC`), or a virtual handle under `SimEngine`.
-    pub async fn open_file_direct_at(
+    pub async fn open_file_direct_at<'p>(
         self,
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         how: OpenHow,
         direct_align: Option<Align>,
         mut scratch_buf: IoBuf<'a>,
@@ -2313,10 +2334,10 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Queries [`FileStat`] metadata for `path` beneath `dir` via Zombie-safe `Statx`.
-    pub async fn statx(
+    pub async fn statx<'p>(
         self,
         dir: &DirCap,
-        path: &[u8],
+        path: impl IntoPathSlice<'p>,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
     ) -> (Result<FileStat, Errno>, IoBuf<'a>) {
@@ -2360,7 +2381,7 @@ impl<'a> ShardCtx<'a> {
     pub async fn fallocate(
         self,
         file: &FileCap,
-        mode: u32,
+        mode: FallocateMode,
         offset: u64,
         len: u64,
         deadline: Option<Deadline>,

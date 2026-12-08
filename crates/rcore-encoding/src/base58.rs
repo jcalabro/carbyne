@@ -51,6 +51,17 @@ pub enum Base58Error {
     Capacity,
 }
 
+impl core::fmt::Display for Base58Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidChar { offset } => write!(f, "invalid Base58 character at byte {offset}"),
+            Self::Capacity => f.write_str("destination buffer lacks capacity for Base58"),
+        }
+    }
+}
+
+impl core::error::Error for Base58Error {}
+
 impl Base58Config {
     /// Conservative upper bound on encoded length (`ceil(len * log_58(256)) <= len * 138 / 100 + 1`).
     #[must_use]

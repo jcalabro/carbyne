@@ -37,8 +37,8 @@ pub mod swarm;
 pub mod wheel;
 
 pub use cli::{
-    CliParseError, SimCliMode, SimCliOptions, format_progress_line, parse_stats_interval,
-    parse_u64_dec_or_hex, run_cli,
+    CliParseError, SimCliMode, SimCliOptions, SimWorkload, format_progress_line,
+    parse_stats_interval, parse_u64_dec_or_hex, run_cli,
 };
 pub use clock::{SimClockConfig, SimNodeClock};
 pub use cluster::{DeadlockReport, RunOutcome, SimConfig, SimEngine, SimEvent, WaitCycleEdge};

@@ -21,8 +21,11 @@ mod cap;
 mod slice;
 
 pub use buf::PathBuf;
-pub use cap::{DirFd, FileMode, OpenFlags, OpenHow, OpenHowError, ResolveFlags};
-pub use slice::{Component, Components, FilePath, PathError, PathSlice};
+pub use cap::{
+    DirFd, FallocateMode, FileMode, OpenFlags, OpenHow, OpenHowError, RenameFlags, ResolveFlags,
+    UnlinkFlags,
+};
+pub use slice::{Component, Components, FilePath, IntoPathSlice, PathError, PathSlice};
 
 /// Extension methods on [`rcore_alloc::Arena`] for carving NUL-terminated path builders.
 pub trait ArenaPathExt<'a> {
