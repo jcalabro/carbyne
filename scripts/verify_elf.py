@@ -39,10 +39,10 @@ INSN_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[0-9a-fA-F]+:\s*(.+)$")
 SECTION_HDR_RE: Final[re.Pattern[str]] = re.compile(r"^Disassembly of section ([^:]+):")
 FUNC_HDR_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
 TRAILING_SYM_RE: Final[re.Pattern[str]] = re.compile(r"\s*<[^>]*>$")
-ALLOWED_ISA_SECTION: Final[str] = ".rcore_isa"
-ALLOWED_ISA_SYMBOL_MARKER: Final[str] = "__rcore_isa_"
+ALLOWED_ISA_SECTION: Final[str] = ".carbyne_isa"
+ALLOWED_ISA_SYMBOL_MARKER: Final[str] = "__carbyne_isa_"
 # At `-C opt-level=0` (debug builds), rustc does not inline `core::arch::*` intrinsic wrappers
-# into `.rcore_isa` callers, leaving stubs in `.text`. Release builds inline all of them.
+# into `.carbyne_isa` callers, leaving stubs in `.text`. Release builds inline all of them.
 DEBUG_CORE_ARCH_STUB_RE: Final[re.Pattern[str]] = re.compile(
     r"4core9core_arch(?:3x86|6x86_64|7aarch64|10arm_shared|3arm)"
 )
@@ -67,7 +67,7 @@ FORBIDDEN_X86_V2PLUS_RE: Final[re.Pattern[str]] = re.compile(
     r")\b"
 )
 
-# Forbidden outside `.rcore_isa` on baseline Armv8.0-A (`Cortex-A53` without Crypto/CRC/LSE/SHA3).
+# Forbidden outside `.carbyne_isa` on baseline Armv8.0-A (`Cortex-A53` without Crypto/CRC/LSE/SHA3).
 FORBIDDEN_ARM64_EXT_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:"
     r"aese|aesd|aesmc|aesimc|pmull2?"
@@ -377,7 +377,7 @@ def verify_binary(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: bool 
     _verify_isa_purity(tools, binary, arch, is_debug=is_debug)
 
 
-BIN_NAMES: Final[tuple[str, ...]] = ("rcore_sim",)
+BIN_NAMES: Final[tuple[str, ...]] = ("carbyne_sim",)
 
 
 def verify_suite_binaries(

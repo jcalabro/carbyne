@@ -1,0 +1,39 @@
+[package]
+name = "carbyne-net"
+description = "Zero-allocation network address types, CIDR prefixes, and raw kernel sockaddr codecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+carbyne-sys = { workspace = true }
+carbyne-alloc = { workspace = true }
+carbyne-collections = { workspace = true }
+carbyne-bytes = { workspace = true }
+carbyne-encoding = { workspace = true }
+
+[dev-dependencies]
+carbyne-rand = { workspace = true }
+
+[[test]]
+name = "net_suite"
+harness = false
+
+[[bench]]
+name = "net_bench"
+harness = false
+
+[lints]
+workspace = true

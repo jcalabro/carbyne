@@ -1,0 +1,63 @@
+[package]
+name = "carbyne-tls"
+description = "100% in-house zero-dependency PQ-first TLS 1.3 (RFC 8446 + RFC 10024 + RFC 9881) and strict X.509 chain verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["no-std", "tls", "tls13", "post-quantum", "x509"]
+categories = ["no-std", "cryptography", "network-programming"]
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[features]
+default = ["native-crypto"]
+native-crypto = ["carbyne-crypto/native"]
+
+[dependencies]
+carbyne-sys = { workspace = true }
+carbyne-alloc = { workspace = true }
+carbyne-collections = { workspace = true }
+carbyne-bytes = { workspace = true }
+carbyne-time = { workspace = true }
+carbyne-rand = { workspace = true }
+carbyne-hash = { workspace = true }
+carbyne-encoding = { workspace = true }
+carbyne-compress = { workspace = true }
+carbyne-crypto = { workspace = true, default-features = false }
+carbyne-net = { workspace = true }
+carbyne-io = { workspace = true }
+carbyne-runtime = { workspace = true }
+
+[dev-dependencies]
+carbyne-sim = { path = "../carbyne-sim" }
+
+[[test]]
+name = "tls_suite"
+harness = false
+
+[[bench]]
+name = "tls_bench"
+harness = false
+
+[[example]]
+name = "tls_interop"
+harness = false
+
+[[example]]
+name = "x509_diff_oracle"
+harness = false
+
+[[example]]
+name = "tls_fuzz"
+harness = false
+
+[lints]
+workspace = true

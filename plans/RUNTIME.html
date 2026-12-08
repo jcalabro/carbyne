@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rcore — Phase 5 Runtime Research, Empirical Data &amp; Architecture Specification</title>
+  <title>carbyne — Phase 5 Runtime Research, Empirical Data &amp; Architecture Specification</title>
   <style>
     :root {
       --bg: #0d1117;
@@ -507,7 +507,7 @@
 <body>
 <div class="layout">
   <aside class="toc">
-    <div class="brand">rcore :: runtime</div>
+    <div class="brand">carbyne :: runtime</div>
     <div class="brand-sub">Phase 5 Research, Empirical Benchmarks &amp; Share-Nothing DST Specification</div>
     <nav>
       <div class="toc-section">1 · Motivation &amp; Thesis</div>
@@ -532,7 +532,7 @@
       </ul>
       <div class="toc-section">4 · Go-Forward Architecture</div>
       <ul>
-        <li><a href="#arch-overview">7. Recommended rcore Architecture</a></li>
+        <li><a href="#arch-overview">7. Recommended carbyne Architecture</a></li>
         <li><a href="#dma-safety">8. Lease DMA &amp; Cancellation Safety</a></li>
         <li><a href="#tasks-ergonomics">9. Zero-Heap async/await &amp; APIs</a></li>
         <li><a href="#sched-io">10. CPU &amp; Disk Fair Scheduling</a></li>
@@ -556,7 +556,7 @@
   <main>
     <header class="hero">
       <div class="eyebrow">PHASE 5 ARCHITECTURE RESEARCH &amp; DESIGN SPECIFICATION</div>
-      <h1><code>rcore::rt</code> — Whole-Machine Share-Nothing Async Runtime &amp; Deterministic Simulator</h1>
+      <h1><code>carbyne::rt</code> — Whole-Machine Share-Nothing Async Runtime &amp; Deterministic Simulator</h1>
       <p class="lead">
         An exhaustive first-principles study, empirical Linux 7.2 / Zen 5 benchmark investigation, and concrete
         architectural blueprint for building a multi-core, share-nothing, completion-driven Rust <code>async/await</code>
@@ -598,7 +598,7 @@
     <section id="motivation">
       <h2>1. Motivation: Why Build a New Runtime, and Why This Way?</h2>
       <p>
-        <code>rcore</code> will sit underneath millions of lines of mission-critical infrastructure—databases, consensus
+        <code>carbyne</code> will sit underneath millions of lines of mission-critical infrastructure—databases, consensus
         engines, network servers, RPC clients, and storage pipelines. Phases 0–4 deliberately forged every prerequisite
         needed to avoid the compromises of <code>std</code>: freestanding ELF startup, pre-faulted <code>MemoryMap</code> /
         <code>Arena</code> / <code>Pool</code> / <code>Lease</code> memory management, bounded zero-allocation containers
@@ -649,7 +649,7 @@
           <p>
             Every existing <code>async/await</code> server runtime (Tokio, Go, C++20 Seastar coroutines, FDB Flow) allocates
             task/coroutine frames dynamically on the heap at spawn time. Under load spikes, unbounded task queues exhaust memory
-            or fragment allocators. <code>rcore</code> enforces static pre-faulted task pools and compile-time frame size limits:
+            or fragment allocators. <code>carbyne</code> enforces static pre-faulted task pools and compile-time frame size limits:
             steady-state execution incurs <strong>zero page faults and zero heap allocations</strong>.
           </p>
         </div>
@@ -781,7 +781,7 @@
         We studied the architecture, source code, scheduling algorithms, memory models, and production failure modes of
         <strong>Seastar</strong>, <strong>TigerBeetle</strong>, <strong>FoundationDB</strong>, <strong>Tokio</strong>,
         and <strong>Go's runtime</strong>. The matrix below summarizes their structural trade-offs across the ten
-        dimensions that matter for <code>rcore</code>:
+        dimensions that matter for <code>carbyne</code>:
       </p>
 
       <table>
@@ -793,7 +793,7 @@
             <th>FoundationDB (Flow)</th>
             <th>Tokio (Rust)</th>
             <th>Go Runtime</th>
-            <th><code>rcore</code> Target</th>
+            <th><code>carbyne</code> Target</th>
           </tr>
         </thead>
         <tbody>
@@ -909,12 +909,12 @@
             </ul>
           </div>
           <div>
-            <h4>C++ Pain Points We Fix in <code>rcore</code></h4>
+            <h4>C++ Pain Points We Fix in <code>carbyne</code></h4>
             <ul>
               <li><strong>Zero DST:</strong> Seastar cannot simulate multi-shard or multi-node clusters from a seed.</li>
               <li><strong>Memory Unsafety:</strong> Capturing <code>this</code> or stack references across <code>.then()</code> / <code>co_await</code> causes catastrophic UAF crashes in C++; Rust's borrow checker + <code>Lease</code> forbid it statically.</li>
-              <li><strong>Heap Churn:</strong> Every C++20 coroutine frame or un-inlined continuation allocates on the per-shard heap; <code>rcore</code> uses pre-faulted static <code>TaskPool</code> slabs.</li>
-              <li><strong>Signal-Handler Stall Deadlocks:</strong> Seastar's POSIX signal stall detector unwinds stacks inside signal handlers; <code>rcore</code> tracks poll budgets in-band and exposes lock-free state to <code>microscope</code>.</li>
+              <li><strong>Heap Churn:</strong> Every C++20 coroutine frame or un-inlined continuation allocates on the per-shard heap; <code>carbyne</code> uses pre-faulted static <code>TaskPool</code> slabs.</li>
+              <li><strong>Signal-Handler Stall Deadlocks:</strong> Seastar's POSIX signal stall detector unwinds stacks inside signal handlers; <code>carbyne</code> tracks poll budgets in-band and exposes lock-free state to <code>microscope</code>.</li>
             </ul>
           </div>
         </div>
@@ -944,8 +944,8 @@
           <div>
             <h4>Limitations We Overcome</h4>
             <ul>
-              <li><strong>Single-Core Ceiling:</strong> TigerBeetle is strictly single-threaded, stranding multi-core machines for general database, proxy, and compute+IO workloads. <code>rcore</code> scales across all cores via Seastar sharding while keeping VOPR determinism.</li>
-              <li><strong>Callback Fragmentation:</strong> Zig's lack of safe stackless async forces manual <code>*Completion</code> callback chains; <code>rcore</code> gives sequential <code>async/await</code> over static task slabs.</li>
+              <li><strong>Single-Core Ceiling:</strong> TigerBeetle is strictly single-threaded, stranding multi-core machines for general database, proxy, and compute+IO workloads. <code>carbyne</code> scales across all cores via Seastar sharding while keeping VOPR determinism.</li>
+              <li><strong>Callback Fragmentation:</strong> Zig's lack of safe stackless async forces manual <code>*Completion</code> callback chains; <code>carbyne</code> gives sequential <code>async/await</code> over static task slabs.</li>
             </ul>
           </div>
         </div>
@@ -974,7 +974,7 @@
             <h4>Limitations We Overcome</h4>
             <ul>
               <li><strong>Multi-Process Tax in Production:</strong> Without Seastar's in-process SPSC mesh, FDB runs one OS process per core communicating over kernel loopback TCP instead of <code>372 ps</code> shared-memory SPSC queues.</li>
-              <li><strong>Binary-Heap Simulator Bottleneck:</strong> Replacing FDB's priority-queue min-heap with <code>rcore</code>'s inductive 6-level bitmask wheel speeds up cluster simulation by <strong>4.61&times;</strong> (Section 6D).</li>
+              <li><strong>Binary-Heap Simulator Bottleneck:</strong> Replacing FDB's priority-queue min-heap with <code>carbyne</code>'s inductive 6-level bitmask wheel speeds up cluster simulation by <strong>4.61&times;</strong> (Section 6D).</li>
             </ul>
           </div>
         </div>
@@ -1002,7 +1002,7 @@
           <div>
             <h4>Why Work-Stealing + Readiness Is the Wrong Foundation</h4>
             <ul>
-              <li><strong><code>Send + 'static</code> Viral Tax:</strong> Work-stealing forces atomic <code>Arc</code> wakers (<code>19.8&times;</code> slower than <code>rcore</code> slab wakers) and shared locks, destroying L1/L2 locality across CCXs and breaking pure multi-core DST.</li>
+              <li><strong><code>Send + 'static</code> Viral Tax:</strong> Work-stealing forces atomic <code>Arc</code> wakers (<code>19.8&times;</code> slower than <code>carbyne</code> slab wakers) and shared locks, destroying L1/L2 locality across CCXs and breaking pure multi-core DST.</li>
               <li><strong>Readiness &amp; GC Jitter:</strong> Both center on <code>epoll</code> readiness (which cannot do async disk I/O without blocking thread pools); Go adds GC mark/assist pauses, 2 KiB stack-copying stalls, and <code>SIGURG</code> signal-preemption tail-latency spikes.</li>
             </ul>
           </div>
@@ -1014,7 +1014,7 @@
     <section id="rust-priors">
       <h2>4. Lessons from the Rust Thread-Per-Core, Embedded &amp; DST Ecosystem</h2>
       <p>
-        Before designing <code>rcore::rt</code>, we also audited modern specialized Rust runtimes to ensure we incorporate
+        Before designing <code>carbyne::rt</code>, we also audited modern specialized Rust runtimes to ensure we incorporate
         hard-won Rust-specific lessons rather than repeating first-generation mistakes:
       </p>
       <ul>
@@ -1025,14 +1025,14 @@
           Validated that <code>!Send</code> thread-per-core Rust executors with owned-buffer completion traits
           (<code>IoBuf</code> / <code>IoBufMut</code> returning <code>(Result&lt;usize&gt;, B)</code>, following
           Without Boats' seminal analysis <a href="https://without.boats/blog/io-uring/" target="_blank" rel="noopener"><em>Notes on io-uring</em></a>)
-          achieve dramatically tighter P99.9 latencies than Tokio. <em>Where they fall short for <code>rcore</code>:</em>
+          achieve dramatically tighter P99.9 latencies than Tokio. <em>Where they fall short for <code>carbyne</code>:</em>
           all three rely heavily on <code>std</code>, <code>libc</code>, heap-allocated task boxes, and dynamic buffer growth,
           and <strong>none of them provide deterministic simulation testing</strong> or hostile storage fault injection.
         </li>
         <li>
           <strong><a href="https://embassy.dev/book/" target="_blank" rel="noopener">Embassy</a> (<code>embassy-executor</code>):</strong>
           Proved zero-heap <code>#![no_std]</code> Rust async execution via static <code>TaskStorage&lt;F&gt;</code> pools.
-          <em>Where it falls short for <code>rcore</code>:</em> relies on heavy <code>#[embassy_executor::task]</code> proc-macros
+          <em>Where it falls short for <code>carbyne</code>:</em> relies on heavy <code>#[embassy_executor::task]</code> proc-macros
           (violating our minimal-macro rule) and targets bare-metal MCUs rather than multi-core <code>io_uring</code> / NVMe / SPSC servers.
           In Section 9, we achieve zero-heap task storage <strong>without proc-macros</strong> using <code>Arena</code>-carved
           typed pools and compile-time size-checked inline task slabs.
@@ -1043,7 +1043,7 @@
           Demonstrated strong appetite for DST in Rust, but exposed the fatal fragility of bolting DST onto <code>std</code>/Tokio
           after the fact: any dependency calling <code>std::time::Instant::now()</code>, <code>rand::thread_rng()</code>,
           <code>parking_lot</code>, or <code>spawn_blocking</code> silently pierces the simulation veil or deadlocks.
-          Because <code>rcore</code> replaces <code>std</code> completely from Layer 0 upward, <strong>there is no ambient
+          Because <code>carbyne</code> replaces <code>std</code> completely from Layer 0 upward, <strong>there is no ambient
           OS surface left to leak</strong>.
         </li>
       </ul>
@@ -1064,7 +1064,7 @@
           <tr>
             <th style="width: 22%;">Platform / Subsystem</th>
             <th style="width: 34%;">Cutting-Edge Primitives We Exploit</th>
-            <th style="width: 44%;">Critical Kernel Traps &amp; How <code>rcore</code> Handles Them</th>
+            <th style="width: 44%;">Critical Kernel Traps &amp; How <code>carbyne</code> Handles Them</th>
           </tr>
         </thead>
         <tbody>
@@ -1110,7 +1110,7 @@
               <code>IOCP</code> (<code>GetQueuedCompletionStatusEx</code>) + Winsock <code>RIO</code> for Net
             </td>
             <td>
-              <strong>Critical Windows trap:</strong> Windows <code>IoRing</code> supports <em>files only</em>—it rejects Winsock <code>SOCKET</code> handles! Because <code>rcore</code>'s seam is completion-based, Windows routes storage batches to <code>IoRing</code> (whose completion event binds to the shard's <code>IOCP</code>) and sockets/cross-shard <code>PostQueuedCompletionStatus</code> to <code>IOCP</code>/<code>RIO</code> under one wait point.
+              <strong>Critical Windows trap:</strong> Windows <code>IoRing</code> supports <em>files only</em>—it rejects Winsock <code>SOCKET</code> handles! Because <code>carbyne</code>'s seam is completion-based, Windows routes storage batches to <code>IoRing</code> (whose completion event binds to the shard's <code>IOCP</code>) and sockets/cross-shard <code>PostQueuedCompletionStatus</code> to <code>IOCP</code>/<code>RIO</code> under one wait point.
             </td>
           </tr>
           <tr>
@@ -1131,7 +1131,7 @@
               <a href="https://wasi.dev/" target="_blank" rel="noopener">WASI 0.3</a> Canonical ABI <code>future&lt;T&gt;</code> &amp; <code>stream&lt;T&gt;</code>
             </td>
             <td>
-              WASI 0.3 replaced WASI 0.2's readiness <code>pollable</code> model with native completion-based async futures/streams—aligning 1:1 with <code>rcore</code>'s completion driver seam and allowing <code>SimEngine</code> to run unmodified inside Wasmtime or browser tabs.
+              WASI 0.3 replaced WASI 0.2's readiness <code>pollable</code> model with native completion-based async futures/streams—aligning 1:1 with <code>carbyne</code>'s completion driver seam and allowing <code>SimEngine</code> to run unmodified inside Wasmtime or browser tabs.
             </td>
           </tr>
         </tbody>
@@ -1187,7 +1187,7 @@
       <h2>6. First-Hand Empirical Data &amp; <code>microscope</code> Profiling</h2>
       <p>
         Rather than relying on folklore, we built standalone raw-syscall Rust benchmarks and ran them alongside
-        <code>rcore</code>'s freestanding Phase 1–4 benchmark suites on the target Linux 7.2 hardware, profiling
+        <code>carbyne</code>'s freestanding Phase 1–4 benchmark suites on the target Linux 7.2 hardware, profiling
         instruction-level hotspots and hardware PMU counters with <code>microscope</code>
         (<code>--preset max</code>, DWARF + frame-pointer call trees and annotated disassembly).
       </p>
@@ -1201,15 +1201,15 @@
         78 GiB RAM, Nix-pinned <code>rustc 1.100.0</code> (<code>-C opt-level=3 -C lto=true</code>).
       </div>
 
-      <h3>6.0 Existing <code>rcore</code> Phases 1–4 Primitives (Runtime Building Blocks)</h3>
+      <h3>6.0 Existing <code>carbyne</code> Phases 1–4 Primitives (Runtime Building Blocks)</h3>
       <p>
-        Measured via <code>just bench</code> on this machine, <code>rcore</code>'s existing allocation, container, timer,
+        Measured via <code>just bench</code> on this machine, <code>carbyne</code>'s existing allocation, container, timer,
         clock, and tracing primitives already establish sub-nanosecond to single-digit-nanosecond budgets for the runtime:
       </p>
       <table>
         <thead>
           <tr>
-            <th><code>rcore</code> Primitive (Phases 1–4)</th>
+            <th><code>carbyne</code> Primitive (Phases 1–4)</th>
             <th class="num">min</th>
             <th class="num">p50</th>
             <th class="num">p99</th>
@@ -1423,7 +1423,7 @@
 
       <p>
         Simultaneously, measuring SPSC ping-pong round-trip latency and streaming throughput across our CPU's four
-        distinct hardware topology pairings proved <strong>two non-negotiable rules for <code>rcore</code>'s <code>SmpMesh</code></strong>:
+        distinct hardware topology pairings proved <strong>two non-negotiable rules for <code>carbyne</code>'s <code>SmpMesh</code></strong>:
         (1) topology-aware shard placement matters by <strong>4.7&times;</strong>, and (2) end-of-tick SPSC batching
         amortizes even cross-CCX Infinity Fabric hops by <strong>7.9&times;–8.9&times;</strong>:
       </p>
@@ -1494,7 +1494,7 @@
             <th class="num">p99</th>
             <th class="num">p99.9</th>
             <th>Pre-Sleep SQE Needed?</th>
-            <th>Verdict for <code>rcore</code></th>
+            <th>Verdict for <code>carbyne</code></th>
           </tr>
         </thead>
         <tbody>
@@ -1549,7 +1549,7 @@
           <strong>Task Dispatch Speedup (<code>19.8&times;</code>):</strong> Standard heap <code>Box&lt;dyn Future&gt;</code> +
           atomic <code>Arc</code> <code>RawWaker</code> cost <strong><code>83.67 ns/task</code></strong> (<code>p50</code>;
           <code>microscope</code> showed heavy samples in <code>_int_malloc</code>, <code>Arc::drop_slow</code>, and locked atomic
-          refcounts). <code>rcore</code>'s shard-local pinned slab + zero-atomic bitset-deduped <code>RawWaker</code> took
+          refcounts). <code>carbyne</code>'s shard-local pinned slab + zero-atomic bitset-deduped <code>RawWaker</code> took
           <strong><code>4.23 ns/task</code></strong> (<code>p50</code>)—<strong>19.8&times; faster</strong> with zero heap traffic!
         </li>
         <li>
@@ -1572,7 +1572,7 @@
       <div class="callout callout-done">
         <div class="callout-title">The Inductive Radix-FIFO Wheel Theorem (Proven &amp; Verified Bit-Exact)</div>
         By replacing the binary min-heap with a <strong>6-level 64-ary hierarchical bitmask wheel</strong> (matching
-        <code>rcore::time::TimerWheel</code>'s XOR bucket locator <code>cur_ns ^ target_ns</code> with 1 ns level-0 slots)
+        <code>carbyne::time::TimerWheel</code>'s XOR bucket locator <code>cur_ns ^ target_ns</code> with 1 ns level-0 slots)
         and appending each bucket's intrusive list in FIFO order: because event sequence numbers <code>seq</code> increase
         monotonically at insertion, walking <code>head &rarr; tail</code> during each cascade preserves strict
         <code>(at_ns, seq)</code> total ordering down to 1 ns level-0 buckets <strong>with zero sorting and zero tuple
@@ -1633,7 +1633,7 @@
 
     <!-- ================================================================== -->
     <section id="arch-overview">
-      <h2>7. Go-Forward Architecture Recommendation for <code>rcore</code></h2>
+      <h2>7. Go-Forward Architecture Recommendation for <code>carbyne</code></h2>
       <p>
         Given <code>AGENTS.md</code>'s core values—rigor, safety, testability, performance, small scope, correct-by-construction
         APIs, explicit memory, batch physics, and zero implicit magic—we recommend unifying Phases 5 and 6 around a
@@ -1650,7 +1650,7 @@
         </thead>
         <tbody>
           <tr>
-            <td><strong><code>rcore::io</code></strong></td>
+            <td><strong><code>carbyne::io</code></strong></td>
             <td>
               <code>IoPool</code>, <code>IoBuf</code>, <code>IoSliceMut</code>,<br>
               <code>Submission</code>, <code>Completion</code>,<br>
@@ -1663,7 +1663,7 @@
             </td>
           </tr>
           <tr>
-            <td><strong><code>rcore::rt</code></strong></td>
+            <td><strong><code>carbyne::rt</code></strong></td>
             <td>
               <code>Runtime</code>, <code>TopologyMap</code>, <code>ShardCtx</code>,<br>
               <code>ShardId</code>, <code>TaskPool</code>, <code>TaskScope</code>,<br>
@@ -1676,7 +1676,7 @@
             </td>
           </tr>
           <tr>
-            <td><strong><code>rcore::sync</code></strong></td>
+            <td><strong><code>carbyne::sync</code></strong></td>
             <td>
               <code>LocalMutex</code>, <code>Semaphore</code>, <code>Gate</code>,<br>
               <code>LocalChannel</code>, <code>SmpMesh</code>, <code>SmpSender</code>,<br>
@@ -1689,7 +1689,7 @@
             </td>
           </tr>
           <tr>
-            <td><strong><code>rcore::sim</code></strong></td>
+            <td><strong><code>carbyne::sim</code></strong></td>
             <td>
               <code>SimCluster</code>, <code>SimConfig</code>, <code>SimEngine</code>,<br>
               <code>NetFaultPolicy</code>, <code>DiskFaultPolicy</code>,<br>
@@ -1793,8 +1793,8 @@
         timeout, or scope exit), freeing or reusing that buffer causes immediate silent memory corruption.
       </p>
       <p>
-        <code>rcore::io</code> eliminates this hazard in 100% safe caller code with <strong>zero shadow-buffer copies</strong>
-        by combining <code>rcore::alloc::Lease</code> with an arena-backed <code>SlotMap&lt;InFlightSlot&gt;</code> inside the shard reactor:
+        <code>carbyne::io</code> eliminates this hazard in 100% safe caller code with <strong>zero shadow-buffer copies</strong>
+        by combining <code>carbyne::alloc::Lease</code> with an arena-backed <code>SlotMap&lt;InFlightSlot&gt;</code> inside the shard reactor:
       </p>
 
       <div class="svg-diagram">
@@ -1870,7 +1870,7 @@
     <section id="tasks-ergonomics">
       <h2>9. Zero-Heap <code>async/await</code> Ergonomics &amp; "Hard to Write Bugs With" API Design</h2>
       <p>
-        A foundational requirement of <code>rcore</code> is that writing a high-performance network server, HTTP client,
+        A foundational requirement of <code>carbyne</code> is that writing a high-performance network server, HTTP client,
         consensus replica, or storage engine must feel like idiomatic, clean Rust <code>async/await</code>—<strong>without
         <code>Box::pin</code>, without proc-macro soup, and without footguns</strong>.
       </p>
@@ -1903,7 +1903,7 @@
           <strong>Explicit Deadlines over <code>tokio::select!</code> Footguns:</strong>
           In Tokio, wrapping a multi-step stateful future inside <code>tokio::select!</code> silently drops it half-way through
           state mutations when another branch wins—one of the top sources of subtle production bugs in Rust (<a href="https://sunshowers.io/posts/cancelling-async-rust/" target="_blank" rel="noopener">Rain, <em>Cancelling Async Rust</em></a>).
-          In <code>rcore</code>, every I/O, lock, semaphore, and RPC operation natively accepts an optional <code>Deadline</code>
+          In <code>carbyne</code>, every I/O, lock, semaphore, and RPC operation natively accepts an optional <code>Deadline</code>
           driven by the shard's <code>O(1)</code> <code>TimerWheel</code> (cancelling just that atomic kernel op cleanly and
           returning <code> (Err(Errno::ETIMEDOUT), buf)</code> with your buffer intact!), and we provide zero complex
           <code>select!</code> macros.
@@ -1969,7 +1969,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
       <p>
         Cooperative thread-per-core runtimes achieve extraordinary P99.9 tail latency <em>only</em> when background work
         cannot monopolize either the CPU core or the NVMe controller queue. Following Seastar's architecture—simplified to
-        bounded zero-allocation tables—every <code>rcore</code> shard includes three QoS mechanisms:
+        bounded zero-allocation tables—every <code>carbyne</code> shard includes three QoS mechanisms:
       </p>
 
       <div class="card-grid">
@@ -2020,7 +2020,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
           <tr>
             <th style="width: 25%;">Nondeterminism Vector</th>
             <th style="width: 37%;">Why Existing Runtimes Leak</th>
-            <th style="width: 38%;">How <code>rcore</code> Seals It by Construction</th>
+            <th style="width: 38%;">How <code>carbyne</code> Seals It by Construction</th>
           </tr>
         </thead>
         <tbody>
@@ -2057,7 +2057,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
         </tbody>
       </table>
 
-      <h3>11.1 Hostile Network, Storage &amp; Crash Fault Matrix (<code>rcore::sim</code>)</h3>
+      <h3>11.1 Hostile Network, Storage &amp; Crash Fault Matrix (<code>carbyne::sim</code>)</h3>
       <ul>
         <li>
           <strong>Virtual Network (<code>SimNet</code>):</strong> Configurable symmetric &amp; asymmetric partitions (e.g.
@@ -2091,13 +2091,13 @@ async fn handle_rpc_conn&lt;'a&gt;(
       <h2>12. Glass-Box Observability &amp; Native <code>microscope</code> Integration</h2>
       <p>
         In C++20 Seastar and Tokio, tasks live as scattered heap allocations behind opaque compiler state machines, making
-        zero-overhead production inspection hard. Because <code>rcore</code> pre-allocates every shard's structures contiguously
+        zero-overhead production inspection hard. Because <code>carbyne</code> pre-allocates every shard's structures contiguously
         at startup, observability is built directly into the memory layout:
       </p>
       <ol>
         <li>
           <strong>Zero-Stop External Introspection Table for <code>microscope</code>:</strong>
-          A symbol-anchored <code>#[repr(C)] static __RCORE_DEBUG_ROOT</code> points to the bounded array of per-shard
+          A symbol-anchored <code>#[repr(C)] static __CARBYNE_DEBUG_ROOT</code> points to the bounded array of per-shard
           <code>ShardDebugHeader</code> descriptors. Each shard's <code>TaskHeader</code> array and <code>InFlightOpMeta</code>
           array are flat contiguous slices recording:
           <code>task_id</code>, <code>spawn_pc</code> (function symbol), <code>SpanId</code>, <code>SchedGroupId</code>,
@@ -2153,7 +2153,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
           <div>
             <h4>What We Are Building</h4>
             <ul>
-              <li><strong><code>IoPool&lt;'a&gt;</code> &amp; <code>IoBuf&lt;'pool&gt;</code>:</strong> Sector/page-aligned (<code>Align::SECTOR_512</code> / <code>Align::PAGE_4K</code>) DMA buffer pool wrapping <code>rcore::alloc::Pool</code>, tagging every 16-byte lease with its pre-registered fixed-buffer slot index (<code>buf_index: u16</code>), initialized byte length, and capacity.</li>
+              <li><strong><code>IoPool&lt;'a&gt;</code> &amp; <code>IoBuf&lt;'pool&gt;</code>:</strong> Sector/page-aligned (<code>Align::SECTOR_512</code> / <code>Align::PAGE_4K</code>) DMA buffer pool wrapping <code>carbyne::alloc::Pool</code>, tagging every 16-byte lease with its pre-registered fixed-buffer slot index (<code>buf_index: u16</code>), initialized byte length, and capacity.</li>
               <li><strong><code>ForeignLease&lt;T&gt;</code>:</strong> Cross-shard <code>Send</code> wrapper recording <code>origin: ShardId</code> and raw slot pointer so zero-copy buffers transferred across shards always return to their home pool's non-atomic freelist.</li>
               <li><strong>Typed Capability Handles &amp; Ops:</strong> <code>FileCap</code>, <code>DirCap</code> (enforcing <code>OpenHow</code> + <code>RESOLVE_BENEATH</code>), <code>TcpListenerCap</code>, <code>TcpConn</code>, <code>UdpSock</code>, and OS-neutral batch <code>Submission</code> / <code>Completion</code> descriptors.</li>
               <li><strong><code>InFlightTable&lt;'a&gt;</code>:</strong> Arena-backed <code>SlotMap</code> implementing the 4-state DMA lifecycle (<code>Staged &rarr; Submitted &rarr; Completed | Zombie</code>), including multi-CQE reference tracking for zero-copy transmit (<code>IORING_CQE_F_NOTIF</code>) and multishot streams (<code>IORING_CQE_F_MORE</code>).</li>
@@ -2193,7 +2193,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
               <li><strong>Zero-Atomic Generational <code>RawWaker</code>:</strong> Encodes <code>(shard_tag, SlotKey)</code> directly in the waker words; deduplicates wakeups via shard-local <code>BitSet</code> (<code>0</code> atomics, <code>0</code> heap traffic).</li>
               <li><strong><code>SchedGroup</code>s &amp; <code>Coop</code> Budget:</strong> Up to 8 proportional-share CPU scheduling groups ordered by deterministic integer <code>vruntime</code>, paired with a 64-op per-poll cooperative budget and <code>yield_now()</code>.</li>
               <li><strong>Deadline-First Combinators &amp; Local Sync:</strong> Native <code>Option&lt;Deadline&gt;</code> integration with <code>TimerWheel</code>, plain <code>race(a, b)</code> function (no <code>select!</code> macro), structured <code>TaskScope</code>, plus <code>!Send</code> FIFO <code>Semaphore</code>, <code>Gate</code>, <code>LocalMutex</code>, and bounded <code>LocalChannel</code>.</li>
-              <li><strong><code>ShardDebugHeader</code> Layout:</strong> Contiguous <code>#[repr(C)]</code> task &amp; wait-reason array anchored at <code>__RCORE_DEBUG_ROOT</code> for zero-stop <code>microscope</code> snapshots.</li>
+              <li><strong><code>ShardDebugHeader</code> Layout:</strong> Contiguous <code>#[repr(C)]</code> task &amp; wait-reason array anchored at <code>__CARBYNE_DEBUG_ROOT</code> for zero-stop <code>microscope</code> snapshots.</li>
             </ul>
             <h4>Why Before <code>SimEngine</code> &amp; <code>io_uring</code></h4>
             <p>
@@ -2205,7 +2205,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
           <div class="exit-box">
             <h4>Milestone 5.2 Exit Criteria (Verified)</h4>
             <ul class="exit-list">
-              <li><strong>[DONE] Compile-Time Frame Bound Proof:</strong> Oversized future capture fails at compile time via <code>const</code> assertion; zero proc-macros used anywhere in <code>rcore</code>.</li>
+              <li><strong>[DONE] Compile-Time Frame Bound Proof:</strong> Oversized future capture fails at compile time via <code>const</code> assertion; zero proc-macros used anywhere in <code>carbyne</code>.</li>
               <li><strong>[DONE] Miri Pinning &amp; Unwind Gate:</strong> Passed 15/15 strict-provenance Stacked &amp; Tree Borrows runs across inline slabs, typed pools, self-wakes, cross-task wakes, cancelled <code>TaskScope</code> drops, <code>race(a, b)</code>, and <code>Semaphore</code>/<code>LocalChannel</code> deadline timeouts with zero leaks or aliasing violations.</li>
               <li><strong>[DONE] QoS Anti-Starvation Proof:</strong> Under a 100% CPU-saturated <code>Background</code> group (100 shares) spinning on ready loops, newly woken <code>Realtime</code> tasks (1,000 shares) are dispatched within <code>&le; 1</code> <code>task_quota</code> window (64 ops) 100% of the time.</li>
               <li><strong>[DONE] <code>Semaphore</code> &amp; <code>Gate</code> Conservation:</strong> Timed-out/dropped waiters mid-queue never lose permits (<code>permits_in_use + available == total</code> across randomized cancel fuzzing); <code>Gate::close().await</code> drains in-flight holders deterministically.</li>
@@ -2219,7 +2219,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
       <article class="phase-step">
         <div class="phase-step-head">
           <h3 style="margin:0;">Milestone 5.3 — Multi-Node &times; Multi-Shard <code>SimEngine</code>, Hostile Faults &amp; Swarm Runner</h3>
-          <span class="badge badge-good">DONE · src/sim/{mod,wheel,clock,fault,smp,net,storage,cluster,swarm,shrink,explore,cli}.rs · src/bin/rcore_sim.rs</span>
+          <span class="badge badge-good">DONE · src/sim/{mod,wheel,clock,fault,smp,net,storage,cluster,swarm,shrink,explore,cli}.rs · src/bin/carbyne_sim.rs</span>
         </div>
         <div class="ms-cols">
           <div>
@@ -2228,7 +2228,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
               <li><strong>Inductive 6-Level Bitmask Event Wheel:</strong> <code>O(1)</code> arena-backed discrete-event timeline preserving exact <code>(at_ns, monotonic_seq)</code> FIFO ordering without heap sifts (<code>44+ Mev/s</code>).</li>
               <li><strong><code>SimCluster</code> (<code>M</code> Nodes &times; <code>K</code> Shards) &amp; Hard Power-Cord-Pull Crashes:</strong> Multiplexes an entire multi-node, multi-core topology on 1 OS thread from a <code>Seed</code>, isolating each virtual node inside its own <code>Scratch</code>/<code>Arena</code> region so <code>crash_node(id)</code> uses <code>mem::forget</code> + <code>Scratch::scope</code> rewind—ensuring Rust <code>Drop</code> destructors <em>never</em> execute during a simulated power outage (matching real hardware power cuts while still passing Miri leak checks!).</li>
               <li><strong>Hostile <code>SimNet</code> &amp; <code>SimStorage</code>:</strong> Asymmetric/symmetric partitions, packet drop/delay/reorder, TCP byte-stream coalescing &amp; 1-byte splitting, RSTs; separate volatile vs. durable disk/dentry layers modeling power-loss un-<code>fsync</code>ed write/dentry loss, 512B torn sectors, bitrot, misdirected reads/writes, <code>EIO</code>, and <code>ENOSPC</code>.</li>
-              <li><strong><code>ctx.buggify()</code>, Deadlock Detector, DFS Explorer &amp; Single-Seed CLI:</strong> Seeded production chaos hooks, automatic wait-graph cycle printer on cluster stall, Dual-Arena ASLR Canary, automated DDMin fault-schedule shrinker, bounded DFS schedule explorer, and freestanding <code>rcore_sim</code> CLI binary (<code>just sim</code>).</li>
+              <li><strong><code>ctx.buggify()</code>, Deadlock Detector, DFS Explorer &amp; Single-Seed CLI:</strong> Seeded production chaos hooks, automatic wait-graph cycle printer on cluster stall, Dual-Arena ASLR Canary, automated DDMin fault-schedule shrinker, bounded DFS schedule explorer, and freestanding <code>carbyne_sim</code> CLI binary (<code>just sim</code>).</li>
             </ul>
             <h4>Why Before <code>LinuxUring</code></h4>
             <p>
@@ -2243,7 +2243,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
               <li><strong>[DONE] Triple Determinism &amp; Miri Proof:</strong> Identical 64-bit state (<code>0xf41725e53c7e5340</code>) &amp; <code>Tracer</code> (<code>0xf52405d4ee49cc46</code>) digests verified across (1) 1,000 repeat seeds + 1,000 pre-mapped Dual-Arena ASLR Canaries (<code>2,000</code> runs in <code>238 ms</code>, <code>0</code> loop syscalls), (2) page + cache-line shifted virtual base addresses, (3) cross-ISA execution (<code>x86_64</code> host == <code>aarch64</code> Linux 6.12/6.18 QEMU VMs), and (4) 19/19 Miri Stacked &amp; Tree Borrows suites (including disjoint reboot arenas, sector refcount conservation, and cancelled descriptor cleanup).</li>
               <li><strong>[DONE] Nemesis Gauntlet (8/8 Mutant Kill Rate):</strong> <code>tests/sim_nemesis_gauntlet.rs</code> verifies <code>SwarmRunner</code> deterministically kills all 8 canonical distributed/storage/SMP mutants (<code>M1</code>–<code>M8</code>: unsynced parent dir, torn-sector checksum blindness, misdirected/phantom write, TCP boundary assumption, unchecked short write, asymmetric split-brain lease with clock skew, out-of-order NVMe reordering, cross-shard ABA stale handle) while passing all 8 hardened controls.</li>
               <li><strong>[DONE] Deadlock Cycle Diagnostics &amp; Shrinker:</strong> Deadlocked 4-shard 5-task <code>Semaphore</code> + <code>SmpCall</code> cycle halts immediately at quiescence and formats the exact <code>TaskId &rarr; Resource &rarr; TaskId</code> loop + seed; <code>shrink_fault_schedule</code> delta-debugs failing fault traces and <code>DfsExplorer</code> exhausts bounded race trees.</li>
-              <li><strong>[DONE] Simulation Speed Gate:</strong> <code>EventWheel</code> sustains <code>79.5 Mev/s</code> p50 (<code>12.58 ns/ev</code>, <code>80.0 Mev/s</code> min) in <code>rt_bench</code> and <code>47.34 Mev/s</code> (<code>21.12 ns/ev</code>) in <code>rcore_sim --bench</code> at 4,096 active events on 1 Zen 5 core with <code>0</code> steady-state allocations (<code>3.18&times;</code> faster than the <code>&ge; 25 Mev/s</code> gate).</li>
+              <li><strong>[DONE] Simulation Speed Gate:</strong> <code>EventWheel</code> sustains <code>79.5 Mev/s</code> p50 (<code>12.58 ns/ev</code>, <code>80.0 Mev/s</code> min) in <code>rt_bench</code> and <code>47.34 Mev/s</code> (<code>21.12 ns/ev</code>) in <code>carbyne_sim --bench</code> at 4,096 active events on 1 Zen 5 core with <code>0</code> steady-state allocations (<code>3.18&times;</code> faster than the <code>&ge; 25 Mev/s</code> gate).</li>
             </ul>
           </div>
         </div>
@@ -2294,7 +2294,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
             <h4>What We Are Building</h4>
             <ul>
               <li><strong>Twin-Execution Conformance Suite:</strong> Generic protocol &amp; filesystem test state machines instantiated identically over <code>LinuxUring</code> (Tiers 1–3) and <code>SimEngine</code>, verifying identical error codes, partial-transfer handling, directory confinement, and deadline semantics.</li>
-              <li><strong><code>just profile</code> Recipe &amp; <code>microscope</code> Suite:</strong> Adds an optimized <code>profiling</code> build configuration (<code>opt-level = 3</code>, LTO, <code>debug = true</code>, <code>strip = false</code>, frame pointers, and ELF build-id, while keeping production <code>release</code> stripped) for end-to-end echo/RPC/WAL P50/P99/P99.9 benchmarks, IPC/PMU auditing, and external <code>__RCORE_DEBUG_ROOT</code> wait-table verification.</li>
+              <li><strong><code>just profile</code> Recipe &amp; <code>microscope</code> Suite:</strong> Adds an optimized <code>profiling</code> build configuration (<code>opt-level = 3</code>, LTO, <code>debug = true</code>, <code>strip = false</code>, frame pointers, and ELF build-id, while keeping production <code>release</code> stripped) for end-to-end echo/RPC/WAL P50/P99/P99.9 benchmarks, IPC/PMU auditing, and external <code>__CARBYNE_DEBUG_ROOT</code> wait-table verification.</li>
             </ul>
             <h4>Why Close Phase 5 Here</h4>
             <p>
@@ -2306,7 +2306,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
             <h4>Milestone 5.5 Exit Criteria (Verified)</h4>
             <ul class="exit-list">
               <li><strong>[DONE] 100% Conformance Parity (76/76 Scenarios &times; 5 Backends + Stopping Point #3 Hardening):</strong> 76 filesystem, confinement, TCP/UDP, half-close, RFC 2525 unread-RX <code>ECONNRESET</code>, <code>EPIPE</code>, <code>EOF</code>, <code>ECONNREFUSED</code>, <code>ETIMEDOUT</code>, <code>ENOSPC</code>, <code>EBADF</code>, <code>EISDIR</code>, <code>ENOTDIR</code>, <code>ENOTEMPTY</code>, <code>EEXIST</code>, <code>EXDEV</code>, <code>ELOOP</code>, unaligned <code>O_DIRECT</code> (<code>EINVAL</code>), symlink/<code>..</code> escape, <code>statx</code> (<code>AT_EMPTY_PATH</code>, <code>AT_SYMLINK_NOFOLLOW</code>), <code>fallocate</code> (<code>PUNCH_HOLE</code>), <code>renameat2</code> (<code>RENAME_EXCHANGE</code>), <code>race</code>, <code>TaskScope</code>, and local sync scenarios match bit-for-bit across <code>SimEngine</code> (clean + hostile <code>tcp_split+short_io</code>) and live <code>LinuxUring</code> (Tier 1, Tier 2, Tier 3) across Miri (23/23 SB+TB) and all 33 QEMU targets (Linux <code>6.1</code>–<code>7.3</code>, <code>x86_64</code> &amp; <code>aarch64</code>), including synchronous <code>UringReactor::drop</code> kernel DMA drain, <code>Sync</code> <code>RemoteWakeHandle</code>, and <code>IOU_PBUF_RING_INC</code> incremental cursor verification.</li>
-              <li><strong>[DONE] <code>microscope</code> Audit &amp; Throughput Gate Clean:</strong> Zero failed or unexpected steady-state syscalls (verified via <code>microscope</code> syscall catchpoints, uncovering and fixing contiguous <code>&le; 1 GiB</code> THP-safe <code>IORING_REGISTER_BUFFERS</code> slab pinning, <code>IORING_UNREGISTER_RING_FDS</code> slot teardown, and <code>IORING_REGISTER_FILE_ALLOC_RANGE</code> <code>nr_args = 0</code>); batched-64 NOP achieves <code>23.14 ns/op</code> p50 (<code>23.92 ns/op</code> p99.9, beating <code>&le; 25 ns/op</code>, <code>4.35</code> IPC); pipelined loopback 64B TCP RPC echo runs in <code>4.45 &mu;s</code> p50 and 4 KiB <code>WRITE_FIXED</code> WAL write runs in <code>3.52 &mu;s</code> p50; live <code>__RCORE_DEBUG_ROOT</code> wait-state table verified under <code>microscope</code> DWARF inspection.</li>
+              <li><strong>[DONE] <code>microscope</code> Audit &amp; Throughput Gate Clean:</strong> Zero failed or unexpected steady-state syscalls (verified via <code>microscope</code> syscall catchpoints, uncovering and fixing contiguous <code>&le; 1 GiB</code> THP-safe <code>IORING_REGISTER_BUFFERS</code> slab pinning, <code>IORING_UNREGISTER_RING_FDS</code> slot teardown, and <code>IORING_REGISTER_FILE_ALLOC_RANGE</code> <code>nr_args = 0</code>); batched-64 NOP achieves <code>23.14 ns/op</code> p50 (<code>23.92 ns/op</code> p99.9, beating <code>&le; 25 ns/op</code>, <code>4.35</code> IPC); pipelined loopback 64B TCP RPC echo runs in <code>4.45 &mu;s</code> p50 and 4 KiB <code>WRITE_FIXED</code> WAL write runs in <code>3.52 &mu;s</code> p50; live <code>__CARBYNE_DEBUG_ROOT</code> wait-state table verified under <code>microscope</code> DWARF inspection.</li>
             </ul>
           </div>
         </div>
@@ -2376,14 +2376,14 @@ async fn handle_rpc_conn&lt;'a&gt;(
           <div>
             <h4>What Was Built &amp; Hardened</h4>
             <ul>
-              <li><strong>8.1 Signals, <code>pidfd</code> Subprocesses, Zero-Alloc CLI &amp; <code>SimIpc</code>:</strong> Masked synchronous <code>SignalCap</code> over <code>signalfd4</code> CQEs (batch <code>recv_batch</code> + <code>recv_one</code>), capability-oriented <code>ProcessCommand</code> / <code>ChildProcess</code> via <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> + async 2-byte <code>O_CLOEXEC</code> status pipe (with RAII cancellation cleanup, non-blocking reap on drop, and env override deduplication), zero-alloc table-driven <code>rcore::cli</code> + <code>rcore_sim</code> runner, and deterministic <code>SimIpc</code> (standard-signal coalescing, lowest-<code>signo</code> dequeue, cross-shard signal wakeups, and virtual pipes/processes).</li>
+              <li><strong>8.1 Signals, <code>pidfd</code> Subprocesses, Zero-Alloc CLI &amp; <code>SimIpc</code>:</strong> Masked synchronous <code>SignalCap</code> over <code>signalfd4</code> CQEs (batch <code>recv_batch</code> + <code>recv_one</code>), capability-oriented <code>ProcessCommand</code> / <code>ChildProcess</code> via <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> + async 2-byte <code>O_CLOEXEC</code> status pipe (with RAII cancellation cleanup, non-blocking reap on drop, and env override deduplication), zero-alloc table-driven <code>carbyne::cli</code> + <code>carbyne_sim</code> runner, and deterministic <code>SimIpc</code> (standard-signal coalescing, lowest-<code>signo</code> dequeue, cross-shard signal wakeups, and virtual pipes/processes).</li>
               <li><strong>8.2 Flagship Replicated WAL, State Machine &amp; Dual-Protocol Sharded RPC:</strong> <code>512 B</code> sector-aligned <code>WalRecord</code> + <code>ShardWalEngine</code> (hash-chained sectors, torn-tail truncation vs. mid-log corruption detection, atomic multi-sector streaming checkpoints written before WAL compaction, durable <code>current_term</code> &amp; deduplication table, conflicting follower uncommitted suffix truncation), deterministic <code>KvStateMachine</code>, and dual-protocol <code>40 B</code> binary <code>RRPC</code> (full 64-bit <code>term</code>) + strict RFC-hardened <code>HTTP/1.1</code> stream codec &amp; zero-copy <code>ForeignIoBuf</code> cross-shard router.</li>
             </ul>
           </div>
           <div class="exit-box">
             <h4>Phase 8 Exit Criteria (Verified)</h4>
             <ul class="exit-list">
-              <li><strong>[DONE] 1,000,000-Seed Flagship Swarm DST Campaign:</strong> <code>rcore_sim --flagship --seeds 1000000 --canary-every 1000 --threads 24 --chaos-ms 15 --seed 0x51a0202600000001</code> passed 100% in <code>102.0s</code> across <code>1,000</code> Dual-Arena ASLR canaries, <code>19,085,703</code> linearizable committed ops, <code>1,046,527,402</code> discrete events, and <code>253,317,957</code> injected network/storage/crash/bitrot/clock faults (<code>digest=0x28f9676a3b4e9ffd</code>, <code>0</code> safety violations, 100% post-heal convergence).</li>
+              <li><strong>[DONE] 1,000,000-Seed Flagship Swarm DST Campaign:</strong> <code>carbyne_sim --flagship --seeds 1000000 --canary-every 1000 --threads 24 --chaos-ms 15 --seed 0x51a0202600000001</code> passed 100% in <code>102.0s</code> across <code>1,000</code> Dual-Arena ASLR canaries, <code>19,085,703</code> linearizable committed ops, <code>1,046,527,402</code> discrete events, and <code>253,317,957</code> injected network/storage/crash/bitrot/clock faults (<code>digest=0x28f9676a3b4e9ffd</code>, <code>0</code> safety violations, 100% post-heal convergence).</li>
               <li><strong>[DONE] Multi-Core Hardware Soak, Tail-Latency &amp; <code>microscope</code> Signoff:</strong> Multi-core Linux <code>ShardedRuntime</code> Flagship Service (3 <code>SchedGroup</code>s + <code>DiskSchedConfig</code> + periodic background checkpointing + <code>SignalCap</code> graceful <code>Gate</code> drain + real disk <code>200 B</code> torn-tail recovery) incurs <code>0</code> minor &amp; <code>0</code> major steady-state page faults, <code>0</code> leaked leases/fds, <code>3.67</code> IPC under <code>microscope</code> (pure <code>io_uring_enter</code> registered ring slot <code>0</code>, zero <code>libc</code>/<code>brk</code>), and <code>7.86 &mu;s</code> P50 / <code>12.39 &mu;s</code> P99 Wire + <code>8.16 &mu;s</code> P50 / <code>9.99 &mu;s</code> P99 HTTP cross-shard RPC latency.</li>
               <li><strong>[DONE] Stopping Point #5 Adversarial Code Review:</strong> Audited read-only with Claude Opus 5.5; zero memory-safety defects across all <code>unsafe</code> assembly/syscall blocks, and all high-impact recovery, replication fencing, IPC, and process-cleanup findings implemented and regression-tested across Miri (SB+TB) and 33/33 QEMU checks.</li>
             </ul>
@@ -2532,8 +2532,8 @@ async fn handle_rpc_conn&lt;'a&gt;(
 
       <h4>Proof S2: Triple Determinism Sanctity Gates (Zero Sneaky Backdoors)</h4>
       <ul>
-        <li><strong>Gate A — Dual-Arena ASLR Canary:</strong> Every CI test run executes a sample of seeds twice inside the same process using two independent <code>MemoryMap</code> regions mapped at different virtual base addresses (with intentionally different internal padding offsets) and asserts <strong>bit-for-bit equality of the entire serialized <code>Tracer</code> ring buffer and final cluster digest</strong>. If any code in <code>rcore</code> or user workloads branches on, hashes, or logs a raw memory address (<code>ptr.addr()</code>), this gate catches it on the first commit.</li>
-        <li><strong>Gate B — Cross-Architecture Seed Equivalence (<code>x86_64 == aarch64 == wasm32</code>):</strong> Because <code>rcore::rt</code> uses pure integer <code>vruntime</code> scheduling (zero floating-point drift), endian-explicit codecs, and portable <code>Xoshiro256++</code> / <code>ChaCha8Rng</code> streams, CI asserts that seed <code>S</code> produces the <strong>exact same 64-bit state hash on <code>x86_64</code> and <code>aarch64</code> QEMU</strong>—guaranteeing a failure discovered on a cloud Arm64 fleet replays identically on an engineer's x86 laptop!</li>
+        <li><strong>Gate A — Dual-Arena ASLR Canary:</strong> Every CI test run executes a sample of seeds twice inside the same process using two independent <code>MemoryMap</code> regions mapped at different virtual base addresses (with intentionally different internal padding offsets) and asserts <strong>bit-for-bit equality of the entire serialized <code>Tracer</code> ring buffer and final cluster digest</strong>. If any code in <code>carbyne</code> or user workloads branches on, hashes, or logs a raw memory address (<code>ptr.addr()</code>), this gate catches it on the first commit.</li>
+        <li><strong>Gate B — Cross-Architecture Seed Equivalence (<code>x86_64 == aarch64 == wasm32</code>):</strong> Because <code>carbyne::rt</code> uses pure integer <code>vruntime</code> scheduling (zero floating-point drift), endian-explicit codecs, and portable <code>Xoshiro256++</code> / <code>ChaCha8Rng</code> streams, CI asserts that seed <code>S</code> produces the <strong>exact same 64-bit state hash on <code>x86_64</code> and <code>aarch64</code> QEMU</strong>—guaranteeing a failure discovered on a cloud Arm64 fleet replays identically on an engineer's x86 laptop!</li>
         <li><strong>Gate C — Automated Fault-Schedule Shrinking:</strong> When seed <code>S</code> fails after 400,000 events, <code>SimEngine</code> records the sparse vector of injected fault decisions and binary-searches (delta-debugs) disabled fault subsets, automatically reducing a 10-second multi-node storm into a minimal human-readable ~20-event causal trace.</li>
       </ul>
 
@@ -2632,7 +2632,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
 
       <h4>Proof P3: Strict Resource Conservation Laws &amp; Zero-Page-Fault Hard Assertions</h4>
       <ul>
-        <li><strong>Zero Steady-State Page Faults:</strong> Every integration test and benchmark snapshots <code>rcore::page_fault_counts()</code> after startup <code>MemoryMap</code> pre-faulting and asserts <code>delta_minor == 0 &amp;&amp; delta_major == 0</code> after millions of operations.</li>
+        <li><strong>Zero Steady-State Page Faults:</strong> Every integration test and benchmark snapshots <code>carbyne::page_fault_counts()</code> after startup <code>MemoryMap</code> pre-faulting and asserts <code>delta_minor == 0 &amp;&amp; delta_major == 0</code> after millions of operations.</li>
         <li><strong>Exact Shutdown Conservation Equations:</strong> When a <code>Runtime</code> drains via <code>Gate::close().await</code>, we assert exact accounting conservation on every shard: <code>io_pool.available() == io_pool.capacity()</code>, <code>inflight_table.len() == 0</code>, <code>zombie_ops == 0</code>, <code>task_pool.in_use() == 0</code>, <code>open_direct_fds == 0</code>, and <code>foreign_leases_in_flight == 0</code>. Not a single byte, slot, or descriptor can leak silently.</li>
       </ul>
 
@@ -2650,7 +2650,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
         Every release milestone is audited under <code>microscope</code> (<code>record</code> + <code>report --tree --disassemble</code> + <code>--snapshots</code>) to
         verify: (1) zero unexpected blocking syscalls (<code>futex</code>, <code>read</code>, <code>mmap</code>, <code>brk</code>) on reactor threads, (2) expected IPC
         and retired-instruction counts on hot loops, and (3) 100% fidelity of <code>microscope</code>'s live out-of-process decoding of
-        <code>__RCORE_DEBUG_ROOT</code> task wait states under peak load.
+        <code>__CARBYNE_DEBUG_ROOT</code> task wait states under peak load.
       </p>
     </section>
 
@@ -2686,7 +2686,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
             <strong>Dedicated <code>profiling</code> Build Mode for <code>microscope</code> (Stripped <code>release</code> Preserved):</strong>
             Production <code>release</code> binaries remain stripped with <code>--build-id=none</code>, while a dedicated optimized <code>profiling</code>
             configuration / <code>just profile</code> recipe retains DWARF symbols, frame pointers, and ELF build-id so <code>microscope</code> has full
-            source-line symbolization and <code>__RCORE_DEBUG_ROOT</code> struct visibility.
+            source-line symbolization and <code>__CARBYNE_DEBUG_ROOT</code> struct visibility.
           </li>
           <li>
             <strong>True Hardware Power-Cord-Pull Crash Simulation (No <code>Drop</code> on Crash):</strong>
@@ -2695,8 +2695,8 @@ async fn handle_rpc_conn&lt;'a&gt;(
             execute during a simulated power cut, while graceful shutdown runs full <code>Gate</code>/<code>Drop</code> conservation checks.
           </li>
           <li>
-            <strong>Explicit Process Entrypoint &amp; Bootstrap (No <code>#[rcore::main]</code> Magic):</strong>
-            <code>rcore::entry!(main)</code> (<code>fn(ProcessArgs) -&gt; i32</code>) stays completely unchanged; <code>main</code> explicitly constructs
+            <strong>Explicit Process Entrypoint &amp; Bootstrap (No <code>#[carbyne::main]</code> Magic):</strong>
+            <code>carbyne::entry!(main)</code> (<code>fn(ProcessArgs) -&gt; i32</code>) stays completely unchanged; <code>main</code> explicitly constructs
             its <code>MemoryMap</code> and invokes <code>Runtime::run(...)</code> with zero hidden startup allocation or proc-macros.
           </li>
         </ol>
@@ -2734,7 +2734,7 @@ async fn handle_rpc_conn&lt;'a&gt;(
     </section>
 
     <footer>
-      <span><code>rcore</code> · Phase 5 Runtime Research &amp; Architecture Specification</span>
+      <span><code>carbyne</code> · Phase 5 Runtime Research &amp; Architecture Specification</span>
       <span>Self-contained HTML · Empirical Data Verified on Linux 7.2.11 / Zen 5</span>
     </footer>
   </main>

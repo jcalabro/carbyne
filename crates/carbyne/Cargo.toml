@@ -1,0 +1,105 @@
+[package]
+name = "carbyne"
+description = "Umbrella facade for the carbyne freestanding no_std, no_main Rust core library workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["no-std", "core", "runtime"]
+categories = ["no-std"]
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[features]
+default = [
+    "alloc",
+    "math",
+    "collections",
+    "bytes",
+    "time",
+    "rand",
+    "hash",
+    "text",
+    "encoding",
+    "compress",
+    "crypto",
+    "crypto-native",
+    "ops",
+    "debug",
+    "net",
+    "path",
+    "cli",
+    "io",
+    "runtime",
+    "dns",
+    "tls",
+    "http",
+    "storage",
+    "sim",
+    "sim-workloads",
+]
+alloc = ["dep:carbyne-alloc"]
+math = ["alloc", "dep:carbyne-math"]
+collections = ["alloc", "math", "dep:carbyne-collections"]
+bytes = ["collections", "dep:carbyne-bytes"]
+time = ["bytes", "dep:carbyne-time"]
+rand = ["time", "math", "dep:carbyne-rand"]
+hash = ["alloc", "dep:carbyne-hash"]
+text = ["bytes", "collections", "time", "dep:carbyne-text"]
+encoding = ["text", "time", "dep:carbyne-encoding"]
+compress = ["bytes", "hash", "path", "dep:carbyne-compress"]
+crypto = ["alloc", "bytes", "rand", "math", "dep:carbyne-crypto"]
+crypto-native = ["crypto", "carbyne-crypto/native", "carbyne-tls?/native-crypto"]
+ops = ["alloc", "bytes", "collections", "time", "rand", "dep:carbyne-ops"]
+debug = ["bytes", "collections", "hash", "encoding", "dep:carbyne-debug"]
+net = ["bytes", "encoding", "dep:carbyne-net"]
+path = ["bytes", "dep:carbyne-path"]
+cli = ["bytes", "text", "time", "rand", "encoding", "net", "path", "dep:carbyne-cli"]
+io = ["net", "path", "dep:carbyne-io"]
+runtime = ["bytes", "time", "rand", "ops", "io", "dep:carbyne-runtime"]
+dns = ["collections", "hash", "ops", "runtime", "dep:carbyne-dns"]
+tls = ["collections", "hash", "encoding", "compress", "crypto", "runtime", "dep:carbyne-tls"]
+http = ["encoding", "crypto-native", "ops", "dns", "tls", "runtime", "dep:carbyne-http"]
+storage = ["hash", "path", "time", "runtime", "dep:carbyne-storage"]
+sim = ["cli", "runtime", "dep:carbyne-sim"]
+sim-workloads = ["sim", "crypto-native", "dns", "tls", "http", "storage", "text", "carbyne-sim/workloads"]
+
+[dependencies]
+carbyne-sys = { workspace = true }
+carbyne-alloc = { workspace = true, optional = true }
+carbyne-math = { workspace = true, optional = true }
+carbyne-collections = { workspace = true, optional = true }
+carbyne-bytes = { workspace = true, optional = true }
+carbyne-time = { workspace = true, optional = true }
+carbyne-rand = { workspace = true, optional = true }
+carbyne-hash = { workspace = true, optional = true }
+carbyne-text = { workspace = true, optional = true }
+carbyne-encoding = { workspace = true, optional = true }
+carbyne-compress = { workspace = true, optional = true }
+carbyne-crypto = { workspace = true, optional = true, default-features = false }
+carbyne-ops = { workspace = true, optional = true }
+carbyne-debug = { workspace = true, optional = true }
+carbyne-net = { workspace = true, optional = true }
+carbyne-path = { workspace = true, optional = true }
+carbyne-cli = { workspace = true, optional = true }
+carbyne-io = { workspace = true, optional = true }
+carbyne-runtime = { workspace = true, optional = true }
+carbyne-dns = { workspace = true, optional = true }
+carbyne-tls = { workspace = true, optional = true, default-features = false }
+carbyne-http = { workspace = true, optional = true, default-features = false }
+carbyne-storage = { workspace = true, optional = true }
+carbyne-sim = { workspace = true, optional = true, default-features = false }
+
+[[test]]
+name = "kernel_edge_runner"
+harness = false
+
+[lints]
+workspace = true

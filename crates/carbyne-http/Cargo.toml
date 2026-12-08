@@ -1,0 +1,65 @@
+[package]
+name = "carbyne-http"
+description = "Zero-heap, anti-smuggling HTTP/1.0, HTTP/1.1, and HTTP/2 (RFC 9110/9112/9113/7541) server, client, router, and semantics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[features]
+default = ["server-bin"]
+server-bin = ["dep:carbyne-cli"]
+
+[dependencies]
+carbyne-sys = { workspace = true }
+carbyne-alloc = { workspace = true }
+carbyne-collections = { workspace = true }
+carbyne-bytes = { workspace = true }
+carbyne-time = { workspace = true }
+carbyne-rand = { workspace = true }
+carbyne-text = { workspace = true }
+carbyne-encoding = { workspace = true }
+carbyne-crypto = { workspace = true }
+carbyne-ops = { workspace = true }
+carbyne-cli = { workspace = true, optional = true }
+carbyne-net = { workspace = true }
+carbyne-io = { workspace = true }
+carbyne-runtime = { workspace = true }
+carbyne-dns = { workspace = true }
+carbyne-tls = { workspace = true }
+
+[dev-dependencies]
+carbyne-sim = { path = "../carbyne-sim" }
+
+[[bin]]
+name = "carbyne_http_server"
+path = "src/bin/carbyne_http_server.rs"
+required-features = ["server-bin"]
+test = false
+bench = false
+
+[[test]]
+name = "http_suite"
+harness = false
+
+[[bench]]
+name = "http_bench"
+harness = false
+
+[[example]]
+name = "http_interop"
+harness = false
+
+[lints]
+workspace = true

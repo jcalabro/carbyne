@@ -1,0 +1,89 @@
+[package]
+name = "carbyne-sim"
+description = "Single-seeded deterministic simulation engine, fault injection, Swarm runner, and carbyne_sim CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[[bin]]
+name = "carbyne_sim"
+path = "src/bin/carbyne_sim.rs"
+test = false
+bench = false
+
+[features]
+default = ["workloads"]
+workloads = [
+    "dep:carbyne-crypto",
+    "dep:carbyne-dns",
+    "dep:carbyne-tls",
+    "dep:carbyne-http",
+    "dep:carbyne-storage",
+    "dep:carbyne-text",
+]
+
+[dependencies]
+carbyne-sys = { workspace = true }
+carbyne-alloc = { workspace = true }
+carbyne-collections = { workspace = true }
+carbyne-bytes = { workspace = true }
+carbyne-hash = { workspace = true }
+carbyne-text = { workspace = true, optional = true }
+carbyne-time = { workspace = true }
+carbyne-rand = { workspace = true }
+carbyne-net = { workspace = true }
+carbyne-path = { workspace = true }
+carbyne-cli = { workspace = true }
+carbyne-io = { workspace = true }
+carbyne-runtime = { workspace = true }
+carbyne-crypto = { workspace = true, optional = true }
+carbyne-dns = { workspace = true, optional = true }
+carbyne-tls = { workspace = true, optional = true }
+carbyne-http = { workspace = true, optional = true, default-features = false }
+carbyne-storage = { workspace = true, optional = true }
+
+[dev-dependencies]
+carbyne-math = { workspace = true }
+
+[[test]]
+name = "sim_suite"
+harness = false
+
+[[test]]
+name = "sim_nemesis_gauntlet"
+harness = false
+
+[[test]]
+name = "rt_conformance_suite"
+harness = false
+
+[[test]]
+name = "e2e_flagship_suite"
+harness = false
+
+[[test]]
+name = "storage_dst_suite"
+harness = false
+
+[[test]]
+name = "process_signal_cli_suite"
+harness = false
+
+[[bench]]
+name = "rt_bench"
+harness = false
+
+[lints]
+workspace = true

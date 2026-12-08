@@ -1,5 +1,5 @@
 {
-  description = "rcore - no_std, no_main Rust core library";
+  description = "carbyne - no_std, no_main Rust core library";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -88,9 +88,9 @@
             ];
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-            RCORE_OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
-            RCORE_OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
-            RCORE_ARM64_VALGRIND_DIR = "${pkgsArm64.valgrind}";
+            CARBYNE_OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
+            CARBYNE_OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
+            CARBYNE_ARM64_VALGRIND_DIR = "${pkgsArm64.valgrind}";
             GOTOOLCHAIN = "local";
           } // pythonEnv);
 
@@ -133,7 +133,7 @@
             ];
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-            RCORE_INTEROP_SHELL = "1";
+            CARBYNE_INTEROP_SHELL = "1";
             GOTOOLCHAIN = "local";
           } // pythonEnv);
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rcore — Multi-Crate Standard Library Architecture &amp; Dependency Plan</title>
+  <title>carbyne — Multi-Crate Standard Library Architecture &amp; Dependency Plan</title>
   <style>
     :root {
       --bg: #0d1117;
@@ -521,7 +521,7 @@
 <body>
 <div class="layout">
   <aside class="toc">
-    <div class="brand">rcore :: workspace</div>
+    <div class="brand">carbyne :: workspace</div>
     <div class="brand-sub">Multi-Crate Standard Library Architecture &amp; Dependency Plan</div>
     <nav>
       <div class="toc-section">Purpose &amp; Decisions</div>
@@ -551,11 +551,11 @@
   <main>
     <header class="hero">
       <div class="eyebrow">LOCKED ARCHITECTURE SPECIFICATION · ZERO EXTERNAL RUNTIME DEPS</div>
-      <h1><code>rcore</code> — Multi-Crate Standard Library &amp; Dependency Plan</h1>
+      <h1><code>carbyne</code> — Multi-Crate Standard Library &amp; Dependency Plan</h1>
       <p class="lead">
-        Refactors <code>rcore</code> into a modular, zero-dependency Cargo workspace built strictly from the inner-most
+        Refactors <code>carbyne</code> into a modular, zero-dependency Cargo workspace built strictly from the inner-most
         core outward—delivering batteries-included ergonomics rivaling Go, Zig, Odin, and Python while preserving
-        explicit pre-faulted memory, deterministic simulation under <code>rcore-sim</code>, runtime hardware ISA dispatch,
+        explicit pre-faulted memory, deterministic simulation under <code>carbyne-sim</code>, runtime hardware ISA dispatch,
         and sub-second developer feedback loops.
       </p>
 
@@ -568,7 +568,7 @@
         <div class="kpi">
           <div class="kpi-label">Workspace Crates</div>
           <div class="kpi-value" id="kpi-crates">26 crates</div>
-          <div class="kpi-note">8 strict DAG rings + <code>rcore</code> feature facade</div>
+          <div class="kpi-note">8 strict DAG rings + <code>carbyne</code> feature facade</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Target Workloads</div>
@@ -587,7 +587,7 @@
     <section id="why">
       <h2>1. Why We Are Doing This &amp; Project Goals</h2>
       <p>
-        The first phase of <code>rcore</code> proved that a freestanding <code>#![no_std]</code>, <code>#![no_main]</code>,
+        The first phase of <code>carbyne</code> proved that a freestanding <code>#![no_std]</code>, <code>#![no_main]</code>,
         zero-<code>libc</code> foundation can replace Rust's <code>std</code> and <code>alloc</code> with pre-faulted up-front
         memory (<code>MemoryMap</code>/<code>Arena</code>/<code>Pool</code>), DMA-safe completion I/O (<code>io_uring</code>),
         and single-seeded deterministic simulation (<code>SimEngine</code>).
@@ -598,13 +598,13 @@
         facing a bad trade-off:
       </p>
       <ul>
-        <li><strong>Pulling in mainstream crates</strong> re-introduces implicit global heap allocations, ambient clocks/entropy/DNS, proc-macro compile bloat, transitive dependency sprawl, and untestable nondeterminism—undoing the guarantees <code>rcore</code> was built for.</li>
+        <li><strong>Pulling in mainstream crates</strong> re-introduces implicit global heap allocations, ambient clocks/entropy/DNS, proc-macro compile bloat, transitive dependency sprawl, and untestable nondeterminism—undoing the guarantees <code>carbyne</code> was built for.</li>
         <li><strong>Hand-rolling utilities per application</strong> wastes engineering time and duplicates fragile code (our own <code>flagship</code> workload already had to hand-roll an HTTP/1.1 parser, TCP stream framing, inline byte keys, and a custom WAL checksum).</li>
       </ul>
 
       <div class="callout callout-done">
         <div class="callout-title">The Core Bet</div>
-        By building a <strong>world-class, batteries-included standard library</strong> directly on top of <code>rcore</code>'s
+        By building a <strong>world-class, batteries-included standard library</strong> directly on top of <code>carbyne</code>'s
         explicit memory management, completion I/O, and deterministic simulation primitives, we make safety, tail-latency
         performance, exhaustive testability, and rapid development iteration speed <em>reinforce</em> each other—establishing
         clean, reusable patterns that future database drivers, network protocols, and observability libraries can inherit effortlessly.
@@ -625,7 +625,7 @@
           <p>
             Every time-dependent, random, cryptographic, storage, or networked component accepts explicit capabilities
             (<code>Clock</code>, <code>Rng</code>, <code>IoBuf</code>, <code>TcpConn</code>/<code>UdpSock</code>) so full services—including
-            HTTP, DNS, TLS, and WALs—run deterministically from a 64-bit seed in <code>rcore-sim</code>.
+            HTTP, DNS, TLS, and WALs—run deterministically from a 64-bit seed in <code>carbyne-sim</code>.
           </p>
         </div>
 
@@ -673,8 +673,8 @@
           <h3>1. Multi-Crate Workspace + Umbrella Facade</h3>
           <p>
             Refactor all existing code and all new stdlib domains into cohesive, orthogonal crates in a single Cargo
-            workspace (using <code>rcore-runtime</code> rather than <code>rcore-rt</code>). Callers pick only the crates
-            they need (or use <code>rcore</code> with Cargo features), and existing workloads (<code>flagship</code>)
+            workspace (using <code>carbyne-runtime</code> rather than <code>carbyne-rt</code>). Callers pick only the crates
+            they need (or use <code>carbyne</code> with Cargo features), and existing workloads (<code>flagship</code>)
             dogfood the new crates directly—zero duplicated HTTP parsers or ad-hoc checksums.
           </p>
         </div>
@@ -682,7 +682,7 @@
         <div class="card">
           <h3>2. 100% In-House Zero-Dep Post-Quantum Cryptography</h3>
           <p>
-            No RustCrypto or external transitive dependency graphs. <code>rcore-crypto</code> implements modern,
+            No RustCrypto or external transitive dependency graphs. <code>carbyne-crypto</code> implements modern,
             constant-time classical &amp; post-quantum primitives (<code>subtle</code>, <code>Secret&lt;T&gt;</code>,
             BLAKE3, SHA-2/SHA-3/SHAKE, BLAKE2b, HMAC/HKDF, (X)ChaCha20-Poly1305, fixsliced/AES-NI AES-128/256-GCM,
             X25519, Ed25519, Argon2id, ECDSA-P256/P384 &amp; RSA-verify, strict ASN.1 DER, plus FIPS 203 <strong>ML-KEM-512/768/1024</strong>,
@@ -704,7 +704,7 @@
         <div class="card">
           <h3>4. Best-Available Runtime ISA Dispatch</h3>
           <p>
-            <code>rcore-sys::cpu::CpuFeatures</code> detects hardware capabilities once at startup via <code>CPUID</code>
+            <code>carbyne-sys::cpu::CpuFeatures</code> detects hardware capabilities once at startup via <code>CPUID</code>
             (<code>x86_64</code>: SSE4.2, AVX2, AVX-512, AES-NI, PCLMUL, SHA-NI) and <code>AT_HWCAP</code>/<code>AT_HWCAP2</code>
             from <code>ProcessArgs::auxv</code> (<code>aarch64</code>: CRC32, AES, PMULL, SHA2, NEON), dispatching to
             <code>#[target_feature]</code> kernels while always preserving portable baseline fallbacks.
@@ -733,7 +733,7 @@
           <h3>7. TigerStyle High Assertion Density (Always On)</h3>
           <p>
             Every non-trivial function asserts its internal preconditions, postconditions, and state invariants via
-            <code>rcore_sys::invariant!</code>—<strong>always active in production builds</strong> (never stripped like
+            <code>carbyne_sys::invariant!</code>—<strong>always active in production builds</strong> (never stripped like
             <code>debug_assert!</code>), while strictly returning typed <code>Result::Err</code> on invalid user input,
             network/disk faults, or capacity limits.
           </p>
@@ -756,7 +756,7 @@
             <th style="width: 17%;">Zig <code>std</code></th>
             <th style="width: 15%;">Odin / Python / .NET</th>
             <th style="width: 16%;">Rust (<code>std</code> + ecosystem)</th>
-            <th style="width: 22%;"><code>rcore</code> Synthesis</th>
+            <th style="width: 22%;"><code>carbyne</code> Synthesis</th>
           </tr>
         </thead>
         <tbody>
@@ -766,7 +766,7 @@
             <td><code>std.mem</code>, <code>std.unicode</code>, <code>std.fmt</code></td>
             <td>Python <code>str</code>, .NET UTF-16/Latin-1</td>
             <td><code>memchr</code>, <code>ryu</code>, <code>fast-float</code>, <code>encoding_rs</code></td>
-            <td><code>rcore-text</code>: Go <code>strings</code> toolkit, UTF-8/16/32/Latin-1/Win1252, SIMD search, Ryu/Eisel-Lemire, <code>SourceSpan</code>, RE2 regex.</td>
+            <td><code>carbyne-text</code>: Go <code>strings</code> toolkit, UTF-8/16/32/Latin-1/Win1252, SIMD search, Ryu/Eisel-Lemire, <code>SourceSpan</code>, RE2 regex.</td>
           </tr>
           <tr>
             <td><strong>Collections</strong></td>
@@ -774,7 +774,7 @@
             <td><code>BoundedArray</code>, <code>ArrayHashMap</code>, <code>PriorityQueue</code>, <code>MultiArrayList</code></td>
             <td>Odin <code>lru</code>, <code>small_array</code></td>
             <td><code>BTreeMap</code>, <code>indexmap</code>, <code>arrayvec</code>, <code>lasso</code></td>
-            <td><code>rcore-collections</code>: <code>InlineVec</code>, <code>BTreeMap</code>, <code>DaryHeap</code>, <code>OrderedTable</code>, <code>LruCache</code>, <code>StringInterner</code>, Bloom/Xor/HLL/Radix/CSR.</td>
+            <td><code>carbyne-collections</code>: <code>InlineVec</code>, <code>BTreeMap</code>, <code>DaryHeap</code>, <code>OrderedTable</code>, <code>LruCache</code>, <code>StringInterner</code>, Bloom/Xor/HLL/Radix/CSR.</td>
           </tr>
           <tr>
             <td><strong>Formats</strong></td>
@@ -782,7 +782,7 @@
             <td><code>std.json</code> (stream+arena), <code>std.base64</code>, <code>std.leb128</code></td>
             <td>Odin <code>cbor</code>/<code>csv</code>, Python <code>tomllib</code></td>
             <td><code>serde</code>, <code>serde_json</code>, <code>toml</code>, <code>ciborium</code></td>
-            <td><code>rcore-encoding</code>: Hex/Base64/Base32/Base58/Percent/Varint + uniform A+B+C JSON, TOML, strict YAML 1.2, CBOR, CSV.</td>
+            <td><code>carbyne-encoding</code>: Hex/Base64/Base32/Base58/Percent/Varint + uniform A+B+C JSON, TOML, strict YAML 1.2, CBOR, CSV.</td>
           </tr>
           <tr>
             <td><strong>Hash &amp; Crypto</strong></td>
@@ -790,7 +790,7 @@
             <td><code>std.hash</code>, <code>std.crypto</code> (BLAKE3, X25519, Ed25519, TLS 1.3)</td>
             <td>Odin <code>core:crypto</code></td>
             <td><code>crc32fast</code>, <code>blake3</code>, <code>rustls</code>, <code>subtle</code></td>
-            <td><code>rcore-hash</code> + <code>rcore-crypto</code> + <code>rcore-tls</code>: 0 external deps, HW-dispatched, constant-time verified, 100% simulatable.</td>
+            <td><code>carbyne-hash</code> + <code>carbyne-crypto</code> + <code>carbyne-tls</code>: 0 external deps, HW-dispatched, constant-time verified, 100% simulatable.</td>
           </tr>
           <tr>
             <td><strong>Math &amp; GUI</strong></td>
@@ -798,7 +798,7 @@
             <td><code>std.math</code> (pure libm)</td>
             <td>Odin <code>linalg</code>, .NET <code>Decimal</code></td>
             <td><code>libm</code>, <code>glam</code>, <code>rust_decimal</code></td>
-            <td><code>rcore-math</code>: pure <code>no_std</code> libm, <code>U256</code>/<code>U512</code>, <code>Decimal</code>, GUI <code>Vec2..4</code>/<code>Mat3..4</code>/<code>Rect</code>/<code>Color</code>, <code>pdqsort</code>/radix/Merkle.</td>
+            <td><code>carbyne-math</code>: pure <code>no_std</code> libm, <code>U256</code>/<code>U512</code>, <code>Decimal</code>, GUI <code>Vec2..4</code>/<code>Mat3..4</code>/<code>Rect</code>/<code>Color</code>, <code>pdqsort</code>/radix/Merkle.</td>
           </tr>
           <tr>
             <td><strong>Net &amp; Web</strong></td>
@@ -806,7 +806,7 @@
             <td><code>std.http</code>, <code>std.Uri</code></td>
             <td>Odin DNS wire</td>
             <td><code>hyper</code>, <code>httparse</code>, <code>url</code>, <code>hickory-dns</code></td>
-            <td><code>rcore-http</code> (HTTP/1.1 + RadixRouter + SSE + WS + ConnPool), <code>rcore-dns</code>, <code>rcore-tls</code>—all runnable in <code>rcore-sim</code>.</td>
+            <td><code>carbyne-http</code> (HTTP/1.1 + RadixRouter + SSE + WS + ConnPool), <code>carbyne-dns</code>, <code>carbyne-tls</code>—all runnable in <code>carbyne-sim</code>.</td>
           </tr>
           <tr>
             <td><strong>Storage, Debug &amp; Ops</strong></td>
@@ -814,7 +814,7 @@
             <td><code>std.compress/{flate,zstd}</code>, <code>std.tar</code></td>
             <td>Abseil/Folly telemetry &amp; rate limiting</td>
             <td><code>lz4_flex</code>, <code>hdrhistogram</code>, <code>governor</code></td>
-            <td><code>rcore-compress</code>, <code>rcore-storage</code> (WAL), <code>rcore-debug</code> (hexdump/diff/ELF), <code>rcore-metrics</code> (<code>HdrHist</code>), <code>rcore-resilience</code>.</td>
+            <td><code>carbyne-compress</code>, <code>carbyne-storage</code> (WAL), <code>carbyne-debug</code> (hexdump/diff/ELF), <code>carbyne-metrics</code> (<code>HdrHist</code>), <code>carbyne-resilience</code>.</td>
           </tr>
         </tbody>
       </table>
@@ -830,7 +830,7 @@
       </p>
 
       <div class="svg-diagram">
-        <svg viewBox="0 0 1020 590" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="rcore multi-crate workspace dependency rings">
+        <svg viewBox="0 0 1020 590" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="carbyne multi-crate workspace dependency rings">
           <defs>
             <style>
               .r-core { fill: rgba(63, 185, 80, 0.12); stroke: #3fb950; stroke-width: 1.5; rx: 8; }
@@ -852,62 +852,62 @@
           <!-- Ring 7: Facade & Flagship Apps -->
           <rect class="r-fac" x="18" y="14" width="984" height="54"/>
           <text class="t-ring" x="32" y="34">RING 7 · FACADE &amp; DOGFOOD</text>
-          <text class="t-name" x="250" y="35">rcore (feature-gated umbrella re-export)   ·   rcore-flagship (WAL + HTTP/RRPC ref workloads)   ·   rcore-sim-cli</text>
-          <text class="t-sub" x="250" y="53">Zero duplicated parsers or checksums — dogfoods rcore-http, rcore-hash, rcore-storage, rcore-encoding, rcore-runtime, rcore-sim</text>
+          <text class="t-name" x="250" y="35">carbyne (feature-gated umbrella re-export)   ·   carbyne-flagship (WAL + HTTP/RRPC ref workloads)   ·   carbyne-sim-cli</text>
+          <text class="t-sub" x="250" y="53">Zero duplicated parsers or checksums — dogfoods carbyne-http, carbyne-hash, carbyne-storage, carbyne-encoding, carbyne-runtime, carbyne-sim</text>
 
           <!-- Ring 6: High-Level Protocols & Storage -->
           <rect class="r-hi" x="18" y="80" width="984" height="62"/>
           <text class="t-ring" x="32" y="100">RING 6 · PROTOCOLS &amp; SIM</text>
-          <text class="t-name" x="250" y="101">rcore-http (HTTP/1.1, Router, SSE, WS, ConnPool)  ·  rcore-dns  ·  rcore-tls (TLS 1.3)  ·  rcore-storage (WAL)  ·  rcore-sim</text>
-          <text class="t-sub" x="250" y="121">All async protocols run identically on LinuxUring and rcore-sim (deterministic fault injection, 1B TCP splits, crash recovery)</text>
+          <text class="t-name" x="250" y="101">carbyne-http (HTTP/1.1, Router, SSE, WS, ConnPool)  ·  carbyne-dns  ·  carbyne-tls (TLS 1.3)  ·  carbyne-storage (WAL)  ·  carbyne-sim</text>
+          <text class="t-sub" x="250" y="121">All async protocols run identically on LinuxUring and carbyne-sim (deterministic fault injection, 1B TCP splits, crash recovery)</text>
 
           <!-- Ring 5: Completion I/O & Async Runtime -->
           <rect class="r-rt" x="18" y="154" width="984" height="62"/>
           <text class="t-ring" x="32" y="174">RING 5 · COMPLETION RT</text>
-          <text class="t-name" x="250" y="175">rcore-io (IoPool, IoBuf, InFlightTable, BufStream/FrameCodec, signal, process)   &rarr;   rcore-runtime (Executor, Sharded, sync, thread, trace)</text>
+          <text class="t-name" x="250" y="175">carbyne-io (IoPool, IoBuf, InFlightTable, BufStream/FrameCodec, signal, process)   &rarr;   carbyne-runtime (Executor, Sharded, sync, thread, trace)</text>
           <text class="t-sub" x="250" y="195">Completion seam separating OS drivers (io_uring, clone3, futex) from pure application/protocol code</text>
 
           <!-- Ring 4: Pure Domain, Codecs, Crypto, Compression & CLI -->
           <rect class="r-rt" x="18" y="228" width="984" height="66"/>
           <text class="t-ring" x="32" y="248">RING 4 · PURE STDLIB</text>
-          <text class="t-name" x="250" y="249">rcore-encoding (hex/b64/varint/json/toml/yaml/cbor/csv)  ·  rcore-crypto  ·  rcore-compress (lz4/deflate/zstd/tar)</text>
-          <text class="t-name" x="250" y="268">rcore-net (IP/CIDR/Uri/LPM/DNS-wire)  ·  rcore-path  ·  rcore-cli (ArgParser/ANSI/Tables/semver)  ·  rcore-debug (hexdump/diff/ELF)</text>
+          <text class="t-name" x="250" y="249">carbyne-encoding (hex/b64/varint/json/toml/yaml/cbor/csv)  ·  carbyne-crypto  ·  carbyne-compress (lz4/deflate/zstd/tar)</text>
+          <text class="t-name" x="250" y="268">carbyne-net (IP/CIDR/Uri/LPM/DNS-wire)  ·  carbyne-path  ·  carbyne-cli (ArgParser/ANSI/Tables/semver)  ·  carbyne-debug (hexdump/diff/ELF)</text>
           <text class="t-sub" x="250" y="284">100% OS-independent · Zero syscalls · Compiles in parallel across all CPU cores</text>
 
           <!-- Ring 3: Time, Rand, Hash, Text, Metrics & Resilience -->
           <rect class="r-mid" x="18" y="306" width="984" height="66"/>
           <text class="t-ring" x="32" y="326">RING 3 · CORE SERVICES</text>
-          <text class="t-name" x="250" y="327">rcore-text (Go strings, UTF-8/16/32/Latin1, SIMD memmem, Ryu/Eisel-Lemire, SourceSpan, glob/regex)</text>
-          <text class="t-name" x="250" y="346">rcore-hash (CRC32C/XXH3/SipHash/ConsistentHash)  ·  rcore-time (civil/RFC3339/HLC)  ·  rcore-rand (+Uuid/Ulid)  ·  rcore-ops (metrics/resilience)</text>
+          <text class="t-name" x="250" y="327">carbyne-text (Go strings, UTF-8/16/32/Latin1, SIMD memmem, Ryu/Eisel-Lemire, SourceSpan, glob/regex)</text>
+          <text class="t-name" x="250" y="346">carbyne-hash (CRC32C/XXH3/SipHash/ConsistentHash)  ·  carbyne-time (civil/RFC3339/HLC)  ·  carbyne-rand (+Uuid/Ulid)  ·  carbyne-ops (metrics/resilience)</text>
           <text class="t-sub" x="250" y="362">Shared pure engines consumed by Ring 4–6 formats, protocols, and runtimes</text>
 
           <!-- Ring 2: Collections, Bytes & Pure Math/Algo -->
           <rect class="r-mid" x="18" y="384" width="984" height="62"/>
           <text class="t-ring" x="32" y="404">RING 2 · DATA &amp; MATH</text>
-          <text class="t-name" x="250" y="405">rcore-collections (Fixed/InlineVec, RingBuf, BitSet, SlotMap, Fixed/OrderedTable, DaryHeap, BTree, LRU, Interner, Bloom/HLL/Radix/CSR)</text>
-          <text class="t-name" x="250" y="424">rcore-bytes (ByteBuf, ByteReader, FixedStr, InlineStr, BitReader/Writer, Delta/RLE)   ·   rcore-math (libm, U256, Decimal, GUI Geom/Color, algo)</text>
+          <text class="t-name" x="250" y="405">carbyne-collections (Fixed/InlineVec, RingBuf, BitSet, SlotMap, Fixed/OrderedTable, DaryHeap, BTree, LRU, Interner, Bloom/HLL/Radix/CSR)</text>
+          <text class="t-name" x="250" y="424">carbyne-bytes (ByteBuf, ByteReader, FixedStr, InlineStr, BitReader/Writer, Delta/RLE)   ·   carbyne-math (libm, U256, Decimal, GUI Geom/Color, algo)</text>
 
           <!-- Ring 1: Pre-Faulted Static Memory -->
           <rect class="r-core" x="18" y="458" width="984" height="52"/>
           <text class="t-ring" x="32" y="478">RING 1 · MEMORY</text>
-          <text class="t-name" x="250" y="479">rcore-alloc (MemoryMap, GuardPolicy, HugePage, Arena, Scratch, Pool, Lease, Align, Zeroable)</text>
+          <text class="t-name" x="250" y="479">carbyne-alloc (MemoryMap, GuardPolicy, HugePage, Arena, Scratch, Pool, Lease, Align, Zeroable)</text>
           <text class="t-sub" x="250" y="497">Up-front pre-faulted allocation substrate — zero global allocator, zero page faults in steady state</text>
 
           <!-- Ring 0: Freestanding OS/CPU Substrate -->
           <rect class="r-core" x="18" y="522" width="984" height="54"/>
           <text class="t-ring" x="32" y="542">RING 0 · SUBSTRATE</text>
-          <text class="t-name" x="250" y="543">rcore-sys (_start, raw syscalls x86_64/aarch64, SIMD mem, ProcessArgs, runtime CpuFeatures, vdso, clone3, futex, uring, topology)</text>
+          <text class="t-name" x="250" y="543">carbyne-sys (_start, raw syscalls x86_64/aarch64, SIMD mem, ProcessArgs, runtime CpuFeatures, vdso, clone3, futex, uring, topology)</text>
           <text class="t-sub" x="250" y="562">Freestanding #![no_std] / #![no_main] entry &amp; hardware feature detection (CPUID + AT_HWCAP)</text>
         </svg>
       </div>
 
       <h3>Rough Build Order Rationale (Inner-Most First &rarr; Fast Vertical Slice)</h3>
       <ol>
-        <li><strong>Rings 0–1 first (<code>rcore-sys</code> + <code>rcore-alloc</code>):</strong> Extract existing low-level modules and add <code>CpuFeatures</code> (CPUID + <code>AT_HWCAP</code>) so every higher crate has a single canonical way to dispatch hardware instructions.</li>
-        <li><strong>Ring 2 next (<code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-math</code>):</strong> Add <code>InlineVec</code>/<code>InlineStr</code> and <code>BitReader</code>/<code>BitWriter</code> early so Ring 3–6 APIs use owned inline keys/strings from day one instead of refactoring later.</li>
-        <li><strong>Ring 3 core engines (<code>rcore-hash</code>, <code>rcore-text</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-ops</code>):</strong> Build SIMD text search, float codecs (Ryu/Eisel-Lemire), string encoding conversions, <code>SourceSpan</code> diagnostics, CRC32C/XXH3/SipHash, RFC 3339/HTTP-Date, and UUID/ULID—every Ring 4 format and protocol depends on these.</li>
-        <li><strong>Ring 4–6 HTTP Server Vertical Slice early:</strong> Once Rings 0–3 core pieces exist, immediately deliver <code>rcore-encoding</code> (hex/base64/percent/JSON), <code>rcore-net</code> (<code>Uri</code>), <code>rcore-io</code> (<code>BufStream</code>), <code>rcore-runtime</code>, and <code>rcore-http</code>—and dogfood it in <code>flagship</code>!</li>
-        <li><strong>Fill out Rings 2–6 breadth in parallel waves:</strong> Remaining collections (<code>BTreeMap</code>, <code>LruCache</code>, <code>BloomFilter</code>, etc.), formats (<code>toml</code>, <code>yaml</code>, <code>cbor</code>, <code>csv</code>, <code>regex</code>), compression (<code>lz4</code>, <code>deflate</code>/<code>gzip</code>, <code>zstd</code>, <code>tar</code>), <code>rcore-crypto</code>, <code>rcore-dns</code>, <code>rcore-tls</code>, <code>rcore-storage</code>, <code>rcore-debug</code>, and GUI math/color.</li>
+        <li><strong>Rings 0–1 first (<code>carbyne-sys</code> + <code>carbyne-alloc</code>):</strong> Extract existing low-level modules and add <code>CpuFeatures</code> (CPUID + <code>AT_HWCAP</code>) so every higher crate has a single canonical way to dispatch hardware instructions.</li>
+        <li><strong>Ring 2 next (<code>carbyne-bytes</code>, <code>carbyne-collections</code>, <code>carbyne-math</code>):</strong> Add <code>InlineVec</code>/<code>InlineStr</code> and <code>BitReader</code>/<code>BitWriter</code> early so Ring 3–6 APIs use owned inline keys/strings from day one instead of refactoring later.</li>
+        <li><strong>Ring 3 core engines (<code>carbyne-hash</code>, <code>carbyne-text</code>, <code>carbyne-time</code>, <code>carbyne-rand</code>, <code>carbyne-ops</code>):</strong> Build SIMD text search, float codecs (Ryu/Eisel-Lemire), string encoding conversions, <code>SourceSpan</code> diagnostics, CRC32C/XXH3/SipHash, RFC 3339/HTTP-Date, and UUID/ULID—every Ring 4 format and protocol depends on these.</li>
+        <li><strong>Ring 4–6 HTTP Server Vertical Slice early:</strong> Once Rings 0–3 core pieces exist, immediately deliver <code>carbyne-encoding</code> (hex/base64/percent/JSON), <code>carbyne-net</code> (<code>Uri</code>), <code>carbyne-io</code> (<code>BufStream</code>), <code>carbyne-runtime</code>, and <code>carbyne-http</code>—and dogfood it in <code>flagship</code>!</li>
+        <li><strong>Fill out Rings 2–6 breadth in parallel waves:</strong> Remaining collections (<code>BTreeMap</code>, <code>LruCache</code>, <code>BloomFilter</code>, etc.), formats (<code>toml</code>, <code>yaml</code>, <code>cbor</code>, <code>csv</code>, <code>regex</code>), compression (<code>lz4</code>, <code>deflate</code>/<code>gzip</code>, <code>zstd</code>, <code>tar</code>), <code>carbyne-crypto</code>, <code>carbyne-dns</code>, <code>carbyne-tls</code>, <code>carbyne-storage</code>, <code>carbyne-debug</code>, and GUI math/color.</li>
       </ol>
     </section>
 
@@ -931,7 +931,7 @@
         <!-- RING 0 -->
         <article class="crate-card" data-ring="r0">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-sys</h3>
+            <h3 class="crate-title">crates/carbyne-sys</h3>
             <div class="crate-badges"><span class="badge badge-done">RING 0</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -948,7 +948,7 @@
         <!-- RING 1 -->
         <article class="crate-card" data-ring="r1">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-alloc</h3>
+            <h3 class="crate-title">crates/carbyne-alloc</h3>
             <div class="crate-badges"><span class="badge badge-done">RING 1</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -957,13 +957,13 @@
             scoped <code>Scratch</code>, batch <code>Pool&lt;T&gt;</code> &amp; niche-optimized <code>Lease</code>,
             <code>Align</code>, <code>Zeroable</code>, <code>AllocError</code>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code></span><span><strong>Tests:</strong> Miri SB+TB, 0 page faults</span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code></span><span><strong>Tests:</strong> Miri SB+TB, 0 page faults</span></div>
         </article>
 
         <!-- RING 2 -->
         <article class="crate-card" data-ring="r2">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-bytes</h3>
+            <h3 class="crate-title">crates/carbyne-bytes</h3>
             <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-done">M3 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -972,12 +972,12 @@
             arbitrary 1..=64-bit <strong><code>BitReader</code> / <code>BitWriter</code></strong> (LSB/MSB),
             and columnar integer codecs (<strong>Delta, BitPack, RLE</strong>) for storage &amp; compression.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code></span><span><strong>Focus:</strong> Wire/bit/UTF-8 primitives</span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code></span><span><strong>Focus:</strong> Wire/bit/UTF-8 primitives</span></div>
         </article>
 
         <article class="crate-card" data-ring="r2">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-collections</h3>
+            <h3 class="crate-title">crates/carbyne-collections</h3>
             <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-done">M3 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -988,12 +988,12 @@
             <code>CountMinSketch</code>, <code>SmallBitSet</code>, <code>EnumSet</code>/<code>EnumMap</code>, <code>RadixTree</code>,
             <code>CsrGraph</code>, and index-based <code>IntrusiveList</code>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code></span><span><strong>Safety:</strong> Bounded, deterministic, 0 OOM aborts</span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code></span><span><strong>Safety:</strong> Bounded, deterministic, 0 OOM aborts</span></div>
         </article>
 
         <article class="crate-card" data-ring="r2">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-math</h3>
+            <h3 class="crate-title">crates/carbyne-math</h3>
             <div class="crate-badges"><span class="badge badge-cyan">RING 2</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1005,13 +1005,13 @@
             (<code>Rgba8</code>, <code>LinearRgba</code>, <code>Hsl</code>/<code>Oklab</code>, sRGB, blend, <code>#RRGGBB</code>),
             and <strong><code>algo</code></strong> (<code>pdqsort</code>, scratch stable sort, radix sort, <code>quickselect</code>, topological sort).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code></span><span><strong>OS Coupling:</strong> 0% (pure math)</span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code></span><span><strong>OS Coupling:</strong> 0% (pure math)</span></div>
         </article>
 
         <!-- RING 3 -->
         <article class="crate-card" data-ring="r3">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-hash</h3>
+            <h3 class="crate-title">crates/carbyne-hash</h3>
             <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M2 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1020,12 +1020,12 @@
             (IEEE), <strong><code>XxHash3</code></strong> (64/128-bit: AVX2/SSE2/NEON), <strong><code>SipHash13</code>/<code>24</code></strong>
             (HashDoS-safe <code>BuildHasher</code>), and deterministic consistent hashing (<strong><code>JumpHash</code>, <code>Maglev</code>, <code>Rendezvous</code></strong>).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code></span><span><strong>Replaces:</strong> ad-hoc <code>checksum64</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code></span><span><strong>Replaces:</strong> ad-hoc <code>checksum64</code></span></div>
         </article>
 
         <article class="crate-card" data-ring="r3">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-text</h3>
+            <h3 class="crate-title">crates/carbyne-text</h3>
             <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M3 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1037,12 +1037,12 @@
             shared <strong><code>SourceSpan</code></strong> diagnostic formatter; plus <strong><code>glob</code></strong> &amp; Arena-backed
             linear-time <strong>Thompson NFA/DFA <code>regex</code></strong>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code></span><span><strong>Guarantee:</strong> Zero ReDoS, 0 heap</span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-collections</code></span><span><strong>Guarantee:</strong> Zero ReDoS, 0 heap</span></div>
         </article>
 
         <article class="crate-card" data-ring="r3">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-time</h3>
+            <h3 class="crate-title">crates/carbyne-time</h3>
             <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M2 CIVIL DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1052,12 +1052,12 @@
             <code>DateTime</code>, <code>UtcOffset</code>), zero-alloc <strong>RFC 3339 / ISO 8601</strong> &amp; <strong>RFC 9110 HTTP-Date</strong>
             codecs, pure caller-buffer TZif v2/v3 parser, and <strong><code>Hlc</code></strong> (Hybrid Logical Clock) / Lamport clock.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-bytes</code></span><span><strong>Determinism:</strong> Explicit <code>Clock</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code>, <code>carbyne-bytes</code></span><span><strong>Determinism:</strong> Explicit <code>Clock</code></span></div>
         </article>
 
         <article class="crate-card" data-ring="r3">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-rand</h3>
+            <h3 class="crate-title">crates/carbyne-rand</h3>
             <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M2 ID DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1065,12 +1065,12 @@
             <code>swarm_weights</code> + <strong>NEW:</strong> <code>id</code> module with <strong><code>Uuid</code></strong> (v4, v5, v7)
             and <strong><code>Ulid</code></strong> constructed strictly from explicit <code>(&amp;Clock, &amp;mut Rng)</code>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-math</code></span><span><strong>Determinism:</strong> 100% seed-replayable</span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-time</code>, <code>carbyne-math</code></span><span><strong>Determinism:</strong> 100% seed-replayable</span></div>
         </article>
 
         <article class="crate-card" data-ring="r3">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-ops</h3>
+            <h3 class="crate-title">crates/carbyne-ops</h3>
             <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1080,13 +1080,13 @@
             limiters (explicit <code>Instant</code>), jittered <strong><code>Backoff</code></strong> (explicit <code>Rng</code>), and
             <strong><code>CircuitBreaker</code></strong>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code></span><span><strong>Zero ambient timers</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-time</code>, <code>carbyne-rand</code></span><span><strong>Zero ambient timers</strong></span></div>
         </article>
 
         <!-- RING 4 -->
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-encoding</h3>
+            <h3 class="crate-title">crates/carbyne-encoding</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M3 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1095,25 +1095,25 @@
             <strong>JSON (RFC 8259)</strong>, <strong>TOML</strong>, <strong>YAML 1.2 Core Schema</strong> (bounded depth &amp; alias limits,
             zero YAML 1.1 footguns), <strong>CBOR (RFC 8949)</strong>, and <strong>CSV (RFC 4180)</strong>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-text</code>, <code>rcore-time</code></span><span><strong>Errors:</strong> Rich <code>SourceSpan</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-collections</code>, <code>carbyne-text</code>, <code>carbyne-time</code></span><span><strong>Errors:</strong> Rich <code>SourceSpan</code></span></div>
         </article>
 
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-compress</h3>
+            <h3 class="crate-title">crates/carbyne-compress</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
             Caller-workspace zero-allocation compression &amp; archives: <strong>LZ4</strong> (block + frame),
             <strong>Deflate / Gzip / Zlib</strong> (RFC 1950–1952), <strong>Zstd</strong> (RFC 8878), and streaming path-safe
-            <strong>USTAR/PAX <code>tar</code></strong> (validated via <code>rcore-path</code> to reject traversal).
+            <strong>USTAR/PAX <code>tar</code></strong> (validated via <code>carbyne-path</code> to reject traversal).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-hash</code>, <code>rcore-path</code></span><span><strong>Workspace:</strong> Caller <code>Scratch</code>/<code>IoBuf</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-hash</code>, <code>carbyne-path</code></span><span><strong>Workspace:</strong> Caller <code>Scratch</code>/<code>IoBuf</code></span></div>
         </article>
 
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-crypto</h3>
+            <h3 class="crate-title">crates/carbyne-crypto</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M5 DONE · PQ-FIRST</span></div>
           </div>
           <p class="crate-desc">
@@ -1128,12 +1128,12 @@
             <strong>ML-DSA-44/65/87</strong> (FIPS 204), hybrid <strong><code>X25519MlKem768</code></strong> &amp; <strong><code>Ed25519MlDsa65</code></strong>,
             and PQ-first <strong><code>recommended</code></strong> defaults.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-rand</code>, <code>rcore-math</code></span><span><strong>5-Gate Crypto Audit: PASS</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-rand</code>, <code>carbyne-math</code></span><span><strong>5-Gate Crypto Audit: PASS</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-net</h3>
+            <h3 class="crate-title">crates/carbyne-net</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M6.1 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1142,24 +1142,24 @@
             <code>QueryIter</code>, cache-line-aligned SoA <strong><code>IpPrefixTrie</code></strong> (LPM: <strong>18.7 ns</strong> v4 / <strong>25.7 ns</strong> v6), RFC 1035/6891 <strong>DNS wire codec</strong> (<strong>34.9 ns</strong> encode / <strong>176.6 ns</strong> parse),
             and pure caller-buffer <code>/etc/hosts</code> &amp; <code>/etc/resolv.conf</code> parsers (<strong>140.4 ns</strong>).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-encoding</code></span><span><strong>OS Coupling:</strong> 0%</span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-collections</code>, <code>carbyne-encoding</code></span><span><strong>OS Coupling:</strong> 0%</span></div>
         </article>
 
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-path</h3>
+            <h3 class="crate-title">crates/carbyne-path</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
             Existing zero-alloc NUL-free <code>FilePath</code>, <code>PathSlice</code>, inline-NUL-terminated <code>PathBuf</code>,
             component normalization, and capability FS flags (<code>DirFd</code>, <code>OpenHow</code>, <code>RESOLVE_BENEATH</code> default).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code></span><span><strong>Safety:</strong> <code>#![forbid(unsafe_code)]</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code></span><span><strong>Safety:</strong> <code>#![forbid(unsafe_code)]</code></span></div>
         </article>
 
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-debug</h3>
+            <h3 class="crate-title">crates/carbyne-debug</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1167,12 +1167,12 @@
             formatters, Scratch-backed <strong>Myers / Patience diff</strong> over slices &amp; text lines, and zero-copy
             <strong><code>Elf64View</code></strong> (sections, program headers, symbols, DWARF LEB128/line helpers).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-collections</code>, <code>rcore-text</code>, <code>rcore-encoding</code></span><span><strong>Zero heap</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-collections</code>, <code>carbyne-text</code>, <code>carbyne-encoding</code></span><span><strong>Zero heap</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r4">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-cli</h3>
+            <h3 class="crate-title">crates/carbyne-cli</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 4</span><span class="badge badge-done">M4 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1180,13 +1180,13 @@
             <strong>NEW:</strong> <strong><code>SemVer</code> 2.0</strong>, layered config binder (CLI + <code>Envs</code> + TOML/YAML),
             <strong>ANSI / TrueColor escape writer</strong>, and aligned <strong>Table / Progress / Sparkline</strong> renderers into <code>ByteBuf</code>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-text</code>, <code>rcore-encoding</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-bytes</code>, <code>carbyne-time</code>, <code>carbyne-rand</code>, <code>carbyne-text</code>, <code>carbyne-encoding</code></span></div>
         </article>
 
         <!-- RING 5 -->
         <article class="crate-card" data-ring="r5">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-io</h3>
+            <h3 class="crate-title">crates/carbyne-io</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 5</span><span class="badge badge-done">M2 STREAM DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1196,27 +1196,27 @@
             <strong><code>StreamBuf</code>, <code>WriteBuf</code> &amp; <code>FrameCodec</code></strong>
             (delimited lines, <code>read_exact</code>, length-prefixed framing over pooled <code>IoBuf</code>s).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-collections</code>, <code>rcore-bytes</code>, <code>rcore-net</code>, <code>rcore-path</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code>, <code>carbyne-collections</code>, <code>carbyne-bytes</code>, <code>carbyne-net</code>, <code>carbyne-path</code></span></div>
         </article>
 
         <article class="crate-card" data-ring="r5">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-runtime</h3>
+            <h3 class="crate-title">crates/carbyne-runtime</h3>
             <div class="crate-badges"><span class="badge badge-next">RING 5</span><span class="badge badge-done">M1 DONE (WAS rt)</span></div>
           </div>
           <p class="crate-desc">
             Renamed from <code>rt</code>: <code>ShardExecutor</code>, <code>ShardCtx</code>, <code>SchedGroup</code> QoS,
             <code>TaskScope</code>, <code>UringReactor</code>, <code>DiskIoScheduler</code>, <code>ShardedRuntime</code>,
-            <code>__RCORE_DEBUG_ROOT</code>, shard-local <code>sync</code> + <code>SmpMesh</code>, <code>thread</code> (<code>clone3</code>),
+            <code>__CARBYNE_DEBUG_ROOT</code>, shard-local <code>sync</code> + <code>SmpMesh</code>, <code>thread</code> (<code>clone3</code>),
             and structured <code>trace</code> + <strong>NEW: <code>slog</code>-style JSON/console log formatters</strong>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-sys</code>, <code>rcore-alloc</code>, <code>rcore-collections</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-io</code>, <code>rcore-ops</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code>, <code>carbyne-collections</code>, <code>carbyne-time</code>, <code>carbyne-rand</code>, <code>carbyne-io</code>, <code>carbyne-ops</code></span></div>
         </article>
 
         <!-- RING 6 -->
         <article class="crate-card" data-ring="r6">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-http</h3>
+            <h3 class="crate-title">crates/carbyne-http</h3>
             <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-done">M6.3 DONE (H1/H2/HTTPS/WS)</span></div>
           </div>
           <p class="crate-desc">
@@ -1225,45 +1225,45 @@
             anti-smuggling, Rapid Reset &amp; MadeYouReset / CONTINUATION / HPACK-bomb / control-flood defenses),
             <strong>WebSocket (RFC 6455 <code>ws://</code> &amp; <code>wss://</code>, streaming multi-chunk frames, 111.0 GB/s SWAR/SSE2 mask)</strong>,
             shard-local bounded <strong><code>ConnPool</code></strong> (multi-IP A/AAAA Happy-Fallback + PQ TLS + ALPN H2/H1 + TTL eviction + stale-slot retry),
-            <code>RadixRouter</code> (<strong>63.6M lookups/s</strong>), <code>ArenaHttpExt</code>, <code>SetCookie</code>, <code>MediaType</code>, <code>Range</code>/<code>ETag</code>, SSE, and multi-shard <code>rcore_http_server --tls</code>.
+            <code>RadixRouter</code> (<strong>63.6M lookups/s</strong>), <code>ArenaHttpExt</code>, <code>SetCookie</code>, <code>MediaType</code>, <code>Range</code>/<code>ETag</code>, SSE, and multi-shard <code>carbyne_http_server --tls</code>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-io</code>, <code>rcore-runtime</code>, <code>rcore-net</code>, <code>rcore-dns</code>, <code>rcore-tls</code>, <code>rcore-cli</code>, <code>rcore-ops</code></span><span><strong>10.9M parse/s · 63.6M route/s · Sim-ready</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-io</code>, <code>carbyne-runtime</code>, <code>carbyne-net</code>, <code>carbyne-dns</code>, <code>carbyne-tls</code>, <code>carbyne-cli</code>, <code>carbyne-ops</code></span><span><strong>10.9M parse/s · 63.6M route/s · Sim-ready</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r6">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-dns</h3>
+            <h3 class="crate-title">crates/carbyne-dns</h3>
             <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-done">M6.1 DONE</span></div>
           </div>
           <p class="crate-desc">
-            Async zero-allocation DNS stub resolver (<code>#![forbid(unsafe_code)]</code>) over <code>rcore-io::UdpSock</code> (with automatic TCP fallback on TC=1),
+            Async zero-allocation DNS stub resolver (<code>#![forbid(unsafe_code)]</code>) over <code>carbyne-io::UdpSock</code> (with automatic TCP fallback on TC=1),
             RFC 5452 spoofed-packet rejection, <code>/etc/hosts</code> &amp; search-domain support, explicit <code>Clock</code> timeouts/TTLs,
             explicit <code>Rng</code> TXIDs, SipHash-1-3 bounded <code>LruCache</code> (<strong>20.2 ns</strong> cache hit, <strong>150.3 ns</strong> zone answer),
-            and <code>StaticDnsZone</code>—100% deterministic under <code>rcore-sim</code> and Linux <code>io_uring</code>.
+            and <code>StaticDnsZone</code>—100% deterministic under <code>carbyne-sim</code> and Linux <code>io_uring</code>.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-collections</code>, <code>rcore-hash</code>, <code>rcore-ops</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-net</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span><span><strong>20.2 ns hit · Sim-ready</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-collections</code>, <code>carbyne-hash</code>, <code>carbyne-ops</code>, <code>carbyne-time</code>, <code>carbyne-rand</code>, <code>carbyne-net</code>, <code>carbyne-io</code>, <code>carbyne-runtime</code></span><span><strong>20.2 ns hit · Sim-ready</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r6">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-tls</h3>
+            <h3 class="crate-title">crates/carbyne-tls</h3>
             <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-done">M6.2 DONE · 5-GATE AUDIT PASS</span></div>
           </div>
           <p class="crate-desc">
             Pure-Rust (<code>#![forbid(unsafe_code)]</code>) sans-I/O &amp; async <strong>PQ-first TLS 1.3 (RFC 8446 + RFC 10024)</strong> client/server + strict
-            X.509/ASN.1 DER/PEM chain verifier (type-enforced <code>VerifyPurpose::ServerAuth</code> SAN binding) built over <code>rcore-crypto</code> and zero-copy in-place record crypto
+            X.509/ASN.1 DER/PEM chain verifier (type-enforced <code>VerifyPurpose::ServerAuth</code> SAN binding) built over <code>carbyne-crypto</code> and zero-copy in-place record crypto
             (<strong>5.30 GB/s</strong> AES-256-GCM / <strong>6.30 GB/s</strong> AES-128-GCM / <strong>1.40 GB/s</strong> ChaCha20 round-trip;
             <strong>274 µs</strong> <code>X25519MLKEM768</code>+Ed25519 &amp; <strong>623 µs</strong> <code>X25519MLKEM768</code>+ML-DSA-65 handshakes).
             Defaults to <strong><code>X25519MLKEM768</code> (<code>0x11EC</code>)</strong> with CNSA 2.0 <code>MLKEM1024</code> (<code>0x0202</code>),
             <code>X25519</code> fallback, HRR, KeyUpdate, ALPN, SNI, mTLS, and <strong>ML-DSA-44/65/87</strong> + Ed25519 + ECDSA-P256/P384 + RSA-PSS/PKCS1v15;
             verified by <code>just verify-tls</code> (OpenSSL 3.5.9, Go 1.27.3, Python 3.14.10, Valgrind <code>ctgrind</code> 0 errors, and live HTTPS/2 interop).
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-crypto</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span><span><strong>6.30 GB/s RT · 5-gate PASS</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-time</code>, <code>carbyne-rand</code>, <code>carbyne-crypto</code>, <code>carbyne-io</code>, <code>carbyne-runtime</code></span><span><strong>6.30 GB/s RT · 5-gate PASS</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r6">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-storage</h3>
+            <h3 class="crate-title">crates/carbyne-storage</h3>
             <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-done">M7 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1271,26 +1271,26 @@
             (single &amp; batched group-commit appends, explicit <code>fdatasync</code>/<code>fsync</code>/<code>fsync_dir</code>, torn-tail truncation, mid-log corruption rejection, scrubbing)
             and atomic <strong><code>CheckpointStore</code></strong> / <code>compact_wal_with_checkpoint</code> primitives.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-bytes</code>, <code>rcore-hash</code>, <code>rcore-path</code>, <code>rcore-time</code>, <code>rcore-io</code>, <code>rcore-runtime</code></span><span><strong>9.97 GB/s decode · 1M-seed DST</strong></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-hash</code>, <code>carbyne-path</code>, <code>carbyne-time</code>, <code>carbyne-io</code>, <code>carbyne-runtime</code></span><span><strong>9.97 GB/s decode · 1M-seed DST</strong></span></div>
         </article>
 
         <article class="crate-card" data-ring="r6">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-sim</h3>
+            <h3 class="crate-title">crates/carbyne-sim</h3>
             <div class="crate-badges"><span class="badge badge-purple">RING 6</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
             Single-seeded deterministic simulation engine: <code>SimEngine</code>, <code>SimNet</code>, <code>SimStorage</code>,
-            <code>SimSmp</code>, <code>SimIpc</code>, <code>SwarmRunner</code>, shrinker, and <code>rcore_sim</code> CLI.
+            <code>SimSmp</code>, <code>SimIpc</code>, <code>SwarmRunner</code>, shrinker, and <code>carbyne_sim</code> CLI.
             Isolated as its own crate so production binaries don't even compile simulation code unless requested.
           </p>
-          <div class="crate-meta"><span><strong>Deps:</strong> <code>rcore-alloc</code>, <code>rcore-collections</code>, <code>rcore-time</code>, <code>rcore-rand</code>, <code>rcore-io</code>, <code>rcore-runtime</code>, <code>rcore-cli</code></span></div>
+          <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-collections</code>, <code>carbyne-time</code>, <code>carbyne-rand</code>, <code>carbyne-io</code>, <code>carbyne-runtime</code>, <code>carbyne-cli</code></span></div>
         </article>
 
         <!-- RING 7 -->
         <article class="crate-card" data-ring="r7">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore (Umbrella Facade)</h3>
+            <h3 class="crate-title">crates/carbyne (Umbrella Facade)</h3>
             <div class="crate-badges"><span class="badge badge-purple">RING 7</span><span class="badge badge-done">M1 DONE</span></div>
           </div>
           <p class="crate-desc">
@@ -1300,18 +1300,18 @@
             <code>dns</code>, <code>compress</code>, <code>math</code>, <code>ops</code>, <code>debug</code>, <code>storage</code>,
             <code>cli</code>, <code>sim</code>).
           </p>
-          <div class="crate-meta"><span><strong>Usage:</strong> Depend on individual crates OR <code>rcore</code> features</span></div>
+          <div class="crate-meta"><span><strong>Usage:</strong> Depend on individual crates OR <code>carbyne</code> features</span></div>
         </article>
 
         <article class="crate-card" data-ring="r7">
           <div class="crate-head">
-            <h3 class="crate-title">crates/rcore-flagship</h3>
+            <h3 class="crate-title">crates/carbyne-flagship</h3>
             <div class="crate-badges"><span class="badge badge-purple">RING 7</span><span class="badge badge-next">E2E DOGFOOD</span></div>
           </div>
           <p class="crate-desc">
             Refactored replicated WAL + multi-core <code>ShardedRuntime</code> HTTP/RRPC reference service and 1,000,000-seed
-            Swarm DST gauntlet—dogfooding <code>rcore-http</code>, <code>rcore-hash</code>, <code>rcore-storage</code>,
-            <code>rcore-encoding</code>, <code>rcore-runtime</code>, and <code>rcore-sim</code> with zero hand-rolled duplicates.
+            Swarm DST gauntlet—dogfooding <code>carbyne-http</code>, <code>carbyne-hash</code>, <code>carbyne-storage</code>,
+            <code>carbyne-encoding</code>, <code>carbyne-runtime</code>, and <code>carbyne-sim</code> with zero hand-rolled duplicates.
           </p>
           <div class="crate-meta"><span><strong>Role:</strong> Continuous E2E consumer &amp; perf regression suite</span></div>
         </article>
@@ -1322,7 +1322,7 @@
     <section id="codecs">
       <h2>6. Unified Codec Pattern (A + B + C) Across JSON, TOML, YAML, CBOR &amp; CSV</h2>
       <p>
-        Every structured format in <code>rcore-encoding</code> exposes the exact same three composable layers—zero proc-macros,
+        Every structured format in <code>carbyne-encoding</code> exposes the exact same three composable layers—zero proc-macros,
         zero global allocations, and shared <code>SourceSpan</code> error reporting:
       </p>
       <table>
@@ -1358,7 +1358,7 @@
 
       <div class="callout callout-done">
         <div class="callout-title">Empirical Measurement Gate for Layer C Macros</div>
-        When landing <code>rcore-encoding</code>, we explicitly benchmark and verify three metrics comparing hand-written Layer A,
+        When landing <code>carbyne-encoding</code>, we explicitly benchmark and verify three metrics comparing hand-written Layer A,
         Layer B DOM, and Layer C <code>macro_rules!</code> across representative 10-struct and 50-struct schemas:
         (1) clean &amp; incremental compile time (<code>cargo check</code> / <code>cargo build --release</code>),
         (2) <code>.text</code> code size via <code>llvm-size</code>, and (3) encode/decode throughput (MB/s) &amp; retired instructions under <code>microscope</code>.
@@ -1367,7 +1367,7 @@
       <div class="callout">
         <div class="callout-title">YAML Done Safely: Strict YAML 1.2 Core Schema</div>
         YAML is notorious for YAML 1.1 implicit typing bugs (<code>NO</code> &rarr; <code>false</code>, sexagesimal numbers)
-        and billion-laughs anchor bombs. <code>rcore-encoding::yaml</code> implements strictly the <strong>YAML 1.2 Core Schema</strong>
+        and billion-laughs anchor bombs. <code>carbyne-encoding::yaml</code> implements strictly the <strong>YAML 1.2 Core Schema</strong>
         with explicit <code>max_depth</code>, <code>max_anchors</code>, and <code>max_expanded_nodes</code> budgets—delivering
         ergonomic config/manifest parsing with zero DoS vectors and zero hidden allocations.
       </div>
@@ -1375,11 +1375,11 @@
 
     <!-- ================================================================== -->
     <section id="crypto-bar">
-      <h2>7. In-House Cryptography Verification Bar (<code>rcore-crypto</code> &amp; <code>rcore-tls</code>)</h2>
+      <h2>7. In-House Cryptography Verification Bar (<code>carbyne-crypto</code> &amp; <code>carbyne-tls</code>)</h2>
       <p>
         Writing zero-dependency cryptography in-house removes 30+ transitive crates and lets every cipher operate natively on
         <code>IoBuf</code>, <code>Arena</code>, <code>Secret&lt;T&gt;</code>, and deterministic <code>Rng</code>. To make it
-        production-trustworthy, <code>rcore-crypto</code> enforces a <strong>5-gate cryptographic verification bar</strong>:
+        production-trustworthy, <code>carbyne-crypto</code> enforces a <strong>5-gate cryptographic verification bar</strong>:
       </p>
       <table>
         <thead>
@@ -1412,7 +1412,7 @@
           </tr>
           <tr>
             <td><strong>5. Miri + Zeroize + SimEngine</strong></td>
-            <td>Miri (SB+TB), preserved volatile-store ASM check, <code>rcore-sim</code> PQ/TLS faults</td>
+            <td>Miri (SB+TB), preserved volatile-store ASM check, <code>carbyne-sim</code> PQ/TLS faults</td>
             <td>Zero UB, verified memory scrubbing on <code>Secret&lt;T&gt;</code> drop, and deterministic PQ/TLS 1.3 handshake &amp; record resilience under blackholes, packet loss, 1B splits, and bit-flips.</td>
           </tr>
         </tbody>
@@ -1430,17 +1430,17 @@
 
       <h3>A. TigerStyle High Assertion Density (Always On in Production)</h3>
       <p>
-        <code>rcore</code> keeps <code>deny(clippy::panic)</code>, <code>deny(clippy::unwrap_used)</code>, and
+        <code>carbyne</code> keeps <code>deny(clippy::panic)</code>, <code>deny(clippy::unwrap_used)</code>, and
         <code>deny(clippy::indexing_slicing)</code> crate-wide so accidental implicit panics on bad input or bounds remain
         impossible. For <strong>internal programmer invariants</strong>, we introduce a dedicated, always-on primitive
-        in <code>rcore-sys</code>:
+        in <code>carbyne-sys</code>:
       </p>
       <pre><code>// Always compiled in debug AND release/production builds (never stripped like debug_assert!).
 // Hot path is a single predicted-not-taken branch; failure jumps to #[cold] #[inline(never)]
-// which writes "rcore invariant failed: &lt;expr&gt; at &lt;file&gt;:&lt;line&gt;\n" to stderr (zero core::fmt bloat)
+// which writes "carbyne invariant failed: &lt;expr&gt; at &lt;file&gt;:&lt;line&gt;\n" to stderr (zero core::fmt bloat)
 // and traps (ud2 / brk) so `microscope --core` captures the exact crash frame (and Miri fails cleanly).
-rcore_sys::invariant!(self.read_pos &lt;= self.write_pos);
-rcore_sys::invariant!(self.write_pos &lt;= self.capacity);</code></pre>
+carbyne_sys::invariant!(self.read_pos &lt;= self.write_pos);
+carbyne_sys::invariant!(self.write_pos &lt;= self.capacity);</code></pre>
 
       <table>
         <thead>
@@ -1505,17 +1505,17 @@ rcore_sys::invariant!(self.write_pos &lt;= self.capacity);</code></pre>
         <div class="card">
           <h3>3. Swarm Testing (Configuration Randomization)</h3>
           <p>
-            Instead of testing one fixed parameter set, every simulation and stateful fuzz harness uses <code>rcore-rand::swarm_weights</code>
+            Instead of testing one fixed parameter set, every simulation and stateful fuzz harness uses <code>carbyne-rand::swarm_weights</code>
             to randomly vary buffer capacities, slab counts, TCP MSS/splits, fault probabilities, concurrency limits, and
             clock skew per seed—rapidly uncovering multi-feature interaction bugs that static tests miss.
           </p>
         </div>
 
         <div class="card">
-          <h3>4. Deterministic Simulation Testing (<code>rcore-sim</code>)</h3>
+          <h3>4. Deterministic Simulation Testing (<code>carbyne-sim</code>)</h3>
           <p>
-            All event-loop network &amp; filesystem protocols (<code>BufStream</code>, <code>rcore-http</code>, <code>rcore-dns</code>,
-            <code>rcore-tls</code>, <code>rcore-storage</code>) run bit-for-bit deterministically from a <code>u64</code> seed under
+            All event-loop network &amp; filesystem protocols (<code>BufStream</code>, <code>carbyne-http</code>, <code>carbyne-dns</code>,
+            <code>carbyne-tls</code>, <code>carbyne-storage</code>) run bit-for-bit deterministically from a <code>u64</code> seed under
             simulated packet drops, reordering, 1-byte TCP fragmentation, asymmetric partitions, torn sector writes,
             <code>EIO</code>/<code>ENOSPC</code>, power-loss crashes, and automatic seed shrinking on failure.
           </p>
@@ -1554,28 +1554,28 @@ rcore_sys::invariant!(self.write_pos &lt;= self.capacity);</code></pre>
         </thead>
         <tbody>
           <tr>
-            <td><strong>Collections &amp; Bytes</strong><br>(<code>rcore-collections</code>, <code>rcore-bytes</code>)</td>
+            <td><strong>Collections &amp; Bytes</strong><br>(<code>carbyne-collections</code>, <code>carbyne-bytes</code>)</td>
             <td>1M-op stateful model diff, collision &amp; full-cap stress</td>
             <td>SIMD boundary fuzz before <code>PROT_NONE</code> pages</td>
             <td>Swarm capacity &amp; op-mix profiles + Miri SB/TB</td>
             <td>ns/op + batch throughput + <code>size_of</code>/cache-miss audit</td>
           </tr>
           <tr>
-            <td><strong>Text &amp; Codecs</strong><br>(<code>rcore-text</code>, <code>rcore-encoding</code>)</td>
+            <td><strong>Text &amp; Codecs</strong><br>(<code>carbyne-text</code>, <code>carbyne-encoding</code>)</td>
             <td>Round-trip &amp; canonical invariants; A vs B vs C equivalence</td>
             <td>Hostile JSON/TOML/YAML/CBOR/CSV + ReDoS linear-time proof</td>
             <td>Swarm chunk-split streaming &amp; tiny-buffer backpressure</td>
             <td>GB/s parse/emit + A/B/C compile time &amp; <code>.text</code> size</td>
           </tr>
           <tr>
-            <td><strong>Hash, Compress &amp; Math</strong><br>(<code>rcore-hash</code>, <code>rcore-compress</code>, <code>rcore-math</code>)</td>
+            <td><strong>Hash, Compress &amp; Math</strong><br>(<code>carbyne-hash</code>, <code>carbyne-compress</code>, <code>carbyne-math</code>)</td>
             <td>Dual-ISA bit-identity (fallback vs AVX2/SSE4.2/ARMv8), &lt;1 ULP</td>
             <td>Corrupt/truncated/zip-bomb compressed streams</td>
             <td>Swarm window sizes &amp; input entropy distributions</td>
             <td>GB/s + cycles/byte + <code>microscope --disassemble</code></td>
           </tr>
           <tr>
-            <td><strong>Cryptography</strong><br>(<code>rcore-crypto</code>)</td>
+            <td><strong>Cryptography</strong><br>(<code>carbyne-crypto</code>)</td>
             <td>NIST/RFC/BLAKE3/Wycheproof + OpenSSL diff oracle</td>
             <td>Malleability, non-canonical points, tag/nonce edge fuzz</td>
             <td>Valgrind/<code>ctgrind</code> taint + Dudect timing + Miri</td>
@@ -1583,7 +1583,7 @@ rcore_sys::invariant!(self.write_pos &lt;= self.capacity);</code></pre>
           </tr>
           <tr>
             <td><strong>I/O, Runtime, Protocols &amp; Storage</strong><br>(<code>io</code>, <code>runtime</code>, <code>http</code>, <code>dns</code>, <code>tls</code>, <code>storage</code>)</td>
-            <td>Twin-backend conformance (<code>LinuxUring</code> &harr; <code>rcore-sim</code>)</td>
+            <td>Twin-backend conformance (<code>LinuxUring</code> &harr; <code>carbyne-sim</code>)</td>
             <td>HTTP smuggling, DNS pointer loops, TLS bit-flips, 1B TCP splits</td>
             <td>100k–1M-seed Swarm DST (network partitions + disk crashes)</td>
             <td>p50/p99/p99.9 latency, IPC, 0 page faults, 0 failed syscalls</td>
@@ -1594,7 +1594,7 @@ rcore_sys::invariant!(self.write_pos &lt;= self.capacity);</code></pre>
       <h3>D. Benchmarking, Memory-Footprint Budgets &amp; <code>microscope</code> Profiling Workflow</h3>
       <p>
         Every crate ships a freestanding <code>#![no_std]</code> benchmark binary supporting fast smoke mode
-        (<code>~10 ms</code>) and full multi-trial mode (<code>RCORE_BENCH=full</code> reporting <code>min / p50 / p99 / p99.9 / max</code>
+        (<code>~10 ms</code>) and full multi-trial mode (<code>CARBYNE_BENCH=full</code> reporting <code>min / p50 / p99 / p99.9 / max</code>
         latency, GB/s or Mop/s throughput, peak <code>Arena</code> bytes, and page-fault delta). Before signing off any
         module, we profile and tune its hot paths with <strong><a href="https://github.com/microscope-dev/microscope">microscope</a></strong>:
       </p>
@@ -1668,7 +1668,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
 
       <ul>
         <li><strong>Zero Proc-Macro Tax:</strong> Avoiding proc-macros and <code>build.rs</code> scripts across all workspace crates keeps cold builds fast and incremental rebuilds near-instant.</li>
-        <li><strong>Thin Dependency Edges:</strong> Leaf crates like <code>rcore-hash</code>, <code>rcore-text</code>, <code>rcore-math</code>, and <code>rcore-encoding</code> never depend on <code>rcore-runtime</code> or <code>rcore-sim</code>—editing a codec or container never recompiles the <code>io_uring</code> reactor or simulator.</li>
+        <li><strong>Thin Dependency Edges:</strong> Leaf crates like <code>carbyne-hash</code>, <code>carbyne-text</code>, <code>carbyne-math</code>, and <code>carbyne-encoding</code> never depend on <code>carbyne-runtime</code> or <code>carbyne-sim</code>—editing a codec or container never recompiles the <code>io_uring</code> reactor or simulator.</li>
         <li><strong>Shared Target Cache &amp; Feature-Gated Facade:</strong> Uniform <code>.cargo/config.toml</code> flags prevent Cargo profile hash-splits between lib, test, and bench builds.</li>
         <li><strong>Updated <code>verify_elf.py</code> ISA Rule:</strong> Enforces strict <code>x86-64-v1</code> purity on all baseline functions while permitting explicitly allowlisted <code>#[target_feature]</code> runtime-dispatched kernels, verified by executing every binary on QEMU <code>Opteron_G1</code> (fallback) and <code>SapphireRapids</code> (accelerated).</li>
       </ul>
@@ -1680,23 +1680,23 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
 
       <article class="phase-card" data-status="done">
         <div class="phase-head">
-          <h3 class="phase-title">M1 — Multi-Crate Workspace Refactor, <code>rcore-runtime</code> &amp; Runtime <code>CpuFeatures</code></h3>
+          <h3 class="phase-title">M1 — Multi-Crate Workspace Refactor, <code>carbyne-runtime</code> &amp; Runtime <code>CpuFeatures</code></h3>
           <span class="badge badge-done">DONE · 13 CRATES LIVE</span>
         </div>
         <div class="phase-cols">
           <div>
             <h4>Goal &amp; Verification Proof</h4>
             <p>
-              Split the existing single-crate repo cleanly into 13 workspace crates (<code>rcore-sys</code>, <code>rcore-alloc</code>,
-              <code>rcore-collections</code>, <code>rcore-bytes</code>, <code>rcore-time</code>, <code>rcore-rand</code>,
-              <code>rcore-net</code>, <code>rcore-path</code>, <code>rcore-cli</code>, <code>rcore-io</code>,
-              <code>rcore-runtime</code>, <code>rcore-sim</code>, and feature-gated <code>rcore</code> facade), wired fast
+              Split the existing single-crate repo cleanly into 13 workspace crates (<code>carbyne-sys</code>, <code>carbyne-alloc</code>,
+              <code>carbyne-collections</code>, <code>carbyne-bytes</code>, <code>carbyne-time</code>, <code>carbyne-rand</code>,
+              <code>carbyne-net</code>, <code>carbyne-path</code>, <code>carbyne-cli</code>, <code>carbyne-io</code>,
+              <code>carbyne-runtime</code>, <code>carbyne-sim</code>, and feature-gated <code>carbyne</code> facade), wired fast
               per-crate <code>just</code> loops, and landed startup-cached <code>CpuFeatures</code> dispatch, always-on
-              <code>invariant!</code> assertions, and <code>.rcore_isa</code> multi-version ELF auditing.
+              <code>invariant!</code> assertions, and <code>.carbyne_isa</code> multi-version ELF auditing.
             </p>
             <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.45rem;">
-              <strong>Verified:</strong> <code>just fast rcore-sys</code> in <strong>0.45s</strong>; <code>just verify-crate rcore-sys</code>
-              in <strong>5.79s</strong>; <strong>76/76</strong> static ELFs audited (<code>x86-64-v1</code> baseline + <code>.rcore_isa</code>);
+              <strong>Verified:</strong> <code>just fast carbyne-sys</code> in <strong>0.45s</strong>; <code>just verify-crate carbyne-sys</code>
+              in <strong>5.79s</strong>; <strong>76/76</strong> static ELFs audited (<code>x86-64-v1</code> baseline + <code>.carbyne_isa</code>);
               <strong>33/33</strong> Miri Stacked+Tree Borrows runs; <strong>33/33</strong> QEMU hardware/kernel/OS VM checks;
               release <code>invariant!</code> trap verified (<code>SIGILL</code> + cold zero-fmt stderr).
             </p>
@@ -1704,9 +1704,9 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick tick-done">DONE</span><span><strong>M1.1:</strong> Workspace <code>Cargo.toml</code> + 13-crate split (including <code>rcore-runtime</code> &amp; <code>--no-default-features</code> facade) with 100% tests, Miri, ELF, and QEMU green</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M1.2:</strong> <code>rcore-sys::cpu::CpuFeatures</code> (<code>CPUID</code>+<code>XGETBV</code> x86_64, <code>AT_HWCAP</code>/<code>AT_HWCAP2</code> aarch64) &amp; always-on <code>rcore_sys::invariant!</code> / <code>invariant_eq!</code> / <code>invariant_ne!</code></span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M1.3:</strong> Updated <code>justfile</code> (<code>fast</code>, <code>verify-crate</code>, <code>check-features</code>, <code>profile</code>), <code>verify_elf.py</code> (<code>.rcore_isa</code>), <code>run_miri.py</code> (<code>--package</code>), and <code>qemu_matrix.py</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M1.1:</strong> Workspace <code>Cargo.toml</code> + 13-crate split (including <code>carbyne-runtime</code> &amp; <code>--no-default-features</code> facade) with 100% tests, Miri, ELF, and QEMU green</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M1.2:</strong> <code>carbyne-sys::cpu::CpuFeatures</code> (<code>CPUID</code>+<code>XGETBV</code> x86_64, <code>AT_HWCAP</code>/<code>AT_HWCAP2</code> aarch64) &amp; always-on <code>carbyne_sys::invariant!</code> / <code>invariant_eq!</code> / <code>invariant_ne!</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M1.3:</strong> Updated <code>justfile</code> (<code>fast</code>, <code>verify-crate</code>, <code>check-features</code>, <code>profile</code>), <code>verify_elf.py</code> (<code>.carbyne_isa</code>), <code>run_miri.py</code> (<code>--package</code>), and <code>qemu_matrix.py</code></span></li>
             </ul>
           </div>
         </div>
@@ -1721,14 +1721,14 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
           <div>
             <h4>Goal &amp; Verification Proof</h4>
             <p>
-              Delivered the full vertical slice of inner crates (<code>rcore-hash</code>, <code>rcore-text</code>,
-              <code>rcore-encoding</code>, <code>rcore-http</code>, plus <code>InlineVec</code>, <code>InlineStr</code>,
-              <code>rcore-time::civil</code>, <code>rcore-rand::id</code>, <code>rcore-net::uri</code>,
-              <code>rcore-io::stream</code>) — exceeding plan scope with full <strong>HTTP/1.0, HTTP/1.1, and HTTP/2 + HPACK</strong> —
+              Delivered the full vertical slice of inner crates (<code>carbyne-hash</code>, <code>carbyne-text</code>,
+              <code>carbyne-encoding</code>, <code>carbyne-http</code>, plus <code>InlineVec</code>, <code>InlineStr</code>,
+              <code>carbyne-time::civil</code>, <code>carbyne-rand::id</code>, <code>carbyne-net::uri</code>,
+              <code>carbyne-io::stream</code>) — exceeding plan scope with full <strong>HTTP/1.0, HTTP/1.1, and HTTP/2 + HPACK</strong> —
               and refactored <code>flagship</code> to delete its hand-rolled HTTP parser and <code>checksum64</code>.
             </p>
             <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.45rem;">
-              <strong>Verified:</strong> <code>oha</code> load test on <strong>377 KiB</strong> static <code>rcore_http_server</code>
+              <strong>Verified:</strong> <code>oha</code> load test on <strong>377 KiB</strong> static <code>carbyne_http_server</code>
               (4 shards, <code>100.00%</code> 2xx, 0 errors across 10M+ requests): <strong>730k req/s</strong> HTTP/1.1 <code>GET /</code>
               (p50 <code>0.081 ms</code>, p99 <code>0.141 ms</code>), <strong>709k req/s</strong> HTTP/1.1 <code>/json</code>,
               <strong>632k req/s</strong> <code>POST /echo</code>, <strong>652k req/s</strong> HTTP/2 <code>h2c GET /</code>,
@@ -1740,11 +1740,11 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick tick-done">DONE</span><span><strong>M2.1:</strong> <code>InlineVec&lt;T, N&gt;</code> &amp; <code>InlineStr&lt;N&gt;</code>; <code>rcore-hash</code> (<code>Crc32c</code>, <code>Crc32</code>, <code>XxHash3</code> 64/128, <code>SipHash13/24</code>, <code>JumpHash</code>/<code>Maglev</code>/<code>Rendezvous</code> w/ SSE4.2/AVX2/NEON dispatch)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M2.2:</strong> <code>rcore-text</code> core (Go <code>strings</code> toolkit, SIMD <code>memchr2/3</code>/<code>memmem</code>/UTF-8, Ryu &amp; Eisel-Lemire exact floats, <code>ByteSize</code>/<code>Duration</code>, <code>SourceSpan</code>)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M2.3:</strong> <code>rcore-time::civil</code> (Hinnant O(1) calendar, RFC 3339 &amp; RFC 9110 HTTP-Date) + <code>rcore-rand::id</code> (<code>Uuid</code> v4/v5/v7, <code>Ulid</code>)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M2.4:</strong> <code>rcore-encoding</code> core (SIMD <code>hex</code>/<code>base64</code>, <code>percent</code>, <code>varint</code>, A+B+C RFC 8259 <strong>JSON</strong> streaming/DOM/macros + <code>microscope</code> &amp; binary-size benchmarks)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M2.5:</strong> <code>rcore-net::uri</code> + <code>rcore-io::stream</code> (<code>StreamBuf</code>/<code>WriteBuf</code>/<code>FrameCodec</code>) + <code>rcore-http</code> (HTTP/1.0, HTTP/1.1, HTTP/2 + HPACK server/client, <code>RadixRouter</code>, SSE, <code>SetCookie</code>, <code>MediaType</code>, <code>Range</code>/<code>ETag</code>, <code>rcore_http_server</code>) + <code>flagship</code> dogfooding</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M2.1:</strong> <code>InlineVec&lt;T, N&gt;</code> &amp; <code>InlineStr&lt;N&gt;</code>; <code>carbyne-hash</code> (<code>Crc32c</code>, <code>Crc32</code>, <code>XxHash3</code> 64/128, <code>SipHash13/24</code>, <code>JumpHash</code>/<code>Maglev</code>/<code>Rendezvous</code> w/ SSE4.2/AVX2/NEON dispatch)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M2.2:</strong> <code>carbyne-text</code> core (Go <code>strings</code> toolkit, SIMD <code>memchr2/3</code>/<code>memmem</code>/UTF-8, Ryu &amp; Eisel-Lemire exact floats, <code>ByteSize</code>/<code>Duration</code>, <code>SourceSpan</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M2.3:</strong> <code>carbyne-time::civil</code> (Hinnant O(1) calendar, RFC 3339 &amp; RFC 9110 HTTP-Date) + <code>carbyne-rand::id</code> (<code>Uuid</code> v4/v5/v7, <code>Ulid</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M2.4:</strong> <code>carbyne-encoding</code> core (SIMD <code>hex</code>/<code>base64</code>, <code>percent</code>, <code>varint</code>, A+B+C RFC 8259 <strong>JSON</strong> streaming/DOM/macros + <code>microscope</code> &amp; binary-size benchmarks)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M2.5:</strong> <code>carbyne-net::uri</code> + <code>carbyne-io::stream</code> (<code>StreamBuf</code>/<code>WriteBuf</code>/<code>FrameCodec</code>) + <code>carbyne-http</code> (HTTP/1.0, HTTP/1.1, HTTP/2 + HPACK server/client, <code>RadixRouter</code>, SSE, <code>SetCookie</code>, <code>MediaType</code>, <code>Range</code>/<code>ETag</code>, <code>carbyne_http_server</code>) + <code>flagship</code> dogfooding</span></li>
             </ul>
           </div>
         </div>
@@ -1779,9 +1779,9 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
             <h4>Deliverables</h4>
             <ul class="checklist">
               <li><span class="tick tick-done">DONE</span><span><strong>M3.1:</strong> <code>FixedSet</code>, <code>OrderedTable</code>, <code>DaryHeap</code>, <code>BTreeMap</code>/<code>BTreeSet</code>, <code>LruCache</code>/<code>S3FifoCache</code>, <code>StringInterner</code>/<code>Sym</code>, <code>BloomFilter</code>/<code>XorFilter</code>/<code>HyperLogLog</code>/<code>CountMinSketch</code>, <code>RadixTree</code>, <code>CsrGraph</code>, <code>SmallBitSet</code>, <code>EnumSet</code>/<code>EnumMap</code>, <code>IntrusiveList</code></span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M3.2:</strong> <code>rcore-text::enc</code> (UTF-8/16/32/WTF-8/Latin-1/Win-1252, lossy UTF-8, BOM/CRLF, <code>char_display_width</code>) + <code>glob</code> &amp; linear-time Thompson NFA/PikeVM <code>regex</code></span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M3.3:</strong> <code>rcore-encoding</code> A+B+C codecs for <strong>TOML v1.0.0</strong>, <strong>YAML 1.2 Core</strong> (billion-laughs DoS budgets), <strong>CBOR (RFC 8949)</strong>, <strong>CSV (RFC 4180)</strong> + <code>base32</code> (Std/Hex/Crockford) / <code>base58</code> / <code>base62</code></span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M3.4:</strong> <code>rcore-bytes</code> <code>BitReader</code>/<code>BitWriter</code> (0..=64-bit LSB/MSB) + Delta/BitPack/RLE/Hybrid columnar codecs</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M3.2:</strong> <code>carbyne-text::enc</code> (UTF-8/16/32/WTF-8/Latin-1/Win-1252, lossy UTF-8, BOM/CRLF, <code>char_display_width</code>) + <code>glob</code> &amp; linear-time Thompson NFA/PikeVM <code>regex</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M3.3:</strong> <code>carbyne-encoding</code> A+B+C codecs for <strong>TOML v1.0.0</strong>, <strong>YAML 1.2 Core</strong> (billion-laughs DoS budgets), <strong>CBOR (RFC 8949)</strong>, <strong>CSV (RFC 4180)</strong> + <code>base32</code> (Std/Hex/Crockford) / <code>base58</code> / <code>base62</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M3.4:</strong> <code>carbyne-bytes</code> <code>BitReader</code>/<code>BitWriter</code> (0..=64-bit LSB/MSB) + Delta/BitPack/RLE/Hybrid columnar codecs</span></li>
             </ul>
           </div>
         </div>
@@ -1796,11 +1796,11 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
           <div>
             <h4>Goal &amp; Verified Outcomes</h4>
             <p>
-              Equipped <code>rcore</code> for databases, storage engines, GUIs, debuggers, and polished CLIs —
-              100% <code>#![forbid(unsafe_code)]</code> across all four new crates (<code>rcore-math</code>,
-              <code>rcore-compress</code>, <code>rcore-ops</code>, <code>rcore-debug</code>), <code>rcore-hash</code>
-              additions (<code>Adler32</code>, <code>Xxh32</code>, <code>Xxh64</code>), <code>rcore-runtime::trace</code>
-              formatters, and <code>rcore-cli</code> enhancements.
+              Equipped <code>carbyne</code> for databases, storage engines, GUIs, debuggers, and polished CLIs —
+              100% <code>#![forbid(unsafe_code)]</code> across all four new crates (<code>carbyne-math</code>,
+              <code>carbyne-compress</code>, <code>carbyne-ops</code>, <code>carbyne-debug</code>), <code>carbyne-hash</code>
+              additions (<code>Adler32</code>, <code>Xxh32</code>, <code>Xxh64</code>), <code>carbyne-runtime::trace</code>
+              formatters, and <code>carbyne-cli</code> enhancements.
             </p>
             <p>
               <strong>Verified (release &amp; <code>microscope</code>):</strong>
@@ -1813,17 +1813,17 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
               <code>hdr_hist_record</code> <strong>1.17 ns</strong>, <code>gcra_check_at</code> <strong>1.26 ns</strong>, <code>circuit_allow_ok</code> <strong>0.20 ns</strong> (IPC <code>7.07</code>, <code>0.00%</code> branch-misses, zero steady-state page faults);
               <code>myers_512_5pct</code> <strong>6.33 &micro;s</strong> (2.03x), <code>patience_512_5pct</code> <strong>8.68 &micro;s</strong> (1.56x), <code>hexdump_16k</code> <strong>24.3 &micro;s</strong> (2.60x);
               <code>semver_parse_match</code> <strong>78 ns</strong>, <code>strip_ansi_line</code> <strong>31 ns</strong>, <code>render_table_3x4</code> <strong>650 ns</strong>.
-              Dogfooded across <code>rcore-rand</code>, <code>rcore-collections</code>, <code>rcore-runtime</code>, <code>rcore-http</code> (<code>/metrics</code>), <code>rcore-sim</code>, and <code>rcore-bytes</code>; fixed parallel <code>rustfmt</code> child-module race in <code>justfile</code>;
+              Dogfooded across <code>carbyne-rand</code>, <code>carbyne-collections</code>, <code>carbyne-runtime</code>, <code>carbyne-http</code> (<code>/metrics</code>), <code>carbyne-sim</code>, and <code>carbyne-bytes</code>; fixed parallel <code>rustfmt</code> child-module race in <code>justfile</code>;
               100% CI, 116 verified static ELFs, 53/53 Miri SB+TB runs, and 33/33 QEMU x86_64/aarch64 checks green.
             </p>
           </div>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick tick-done">DONE</span><span><strong>M4.1:</strong> <code>rcore-math</code>: pure <code>libm</code> (exact 0.5-ULP <code>sqrt</code>, Payne-Hanek trig up to <code>1e300</code>), <code>U256</code>/<code>U512</code>, <code>Decimal</code>, GUI Geometry/Linalg &amp; <code>Color</code> (sRGB/HSL/Oklab/Oklch), <code>algo</code> (<code>pdqsort</code>, scratch stable sort, radix sort, quickselect, Kahn topo sort)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M4.2:</strong> <code>rcore-hash</code> (<code>Adler32</code>, <code>Xxh32</code>, <code>Xxh64</code>) + <code>rcore-compress</code>: <code>lz4</code> (block+frame v1.6.4), <code>deflate</code>/<code>gzip</code>/<code>zlib</code> (RFC 1950–1952), <code>zstd</code> (RFC 8878), path-safe USTAR/PAX <code>tar</code></span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M4.3:</strong> <code>rcore-ops</code> (<code>HdrHist</code>, <code>Counter</code>/<code>Gauge</code>/<code>Ewma</code> + OpenMetrics, deterministic <code>Gcra</code>/<code>TokenBucket</code>, jittered <code>Backoff</code>, <code>CircuitBreaker</code>) + <code>rcore-runtime::trace</code> structured JSON &amp; console log formatters</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M4.4:</strong> <code>rcore-debug</code> (canonical hexdump, byte-diff, linear-space Myers/Patience + unified diff, zero-copy <code>Elf64View</code> + DWARF <code>.debug_line</code>) + <code>rcore-cli</code> (strict <code>SemVer</code> 2.0 + <code>VersionReq</code>, ANSI/TrueColor + <code>NO_COLOR</code>/<code>strip_ansi</code>, Unicode-width tables/progress/sparklines, layered TOML/YAML/Env/CLI config)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M4.1:</strong> <code>carbyne-math</code>: pure <code>libm</code> (exact 0.5-ULP <code>sqrt</code>, Payne-Hanek trig up to <code>1e300</code>), <code>U256</code>/<code>U512</code>, <code>Decimal</code>, GUI Geometry/Linalg &amp; <code>Color</code> (sRGB/HSL/Oklab/Oklch), <code>algo</code> (<code>pdqsort</code>, scratch stable sort, radix sort, quickselect, Kahn topo sort)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M4.2:</strong> <code>carbyne-hash</code> (<code>Adler32</code>, <code>Xxh32</code>, <code>Xxh64</code>) + <code>carbyne-compress</code>: <code>lz4</code> (block+frame v1.6.4), <code>deflate</code>/<code>gzip</code>/<code>zlib</code> (RFC 1950–1952), <code>zstd</code> (RFC 8878), path-safe USTAR/PAX <code>tar</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M4.3:</strong> <code>carbyne-ops</code> (<code>HdrHist</code>, <code>Counter</code>/<code>Gauge</code>/<code>Ewma</code> + OpenMetrics, deterministic <code>Gcra</code>/<code>TokenBucket</code>, jittered <code>Backoff</code>, <code>CircuitBreaker</code>) + <code>carbyne-runtime::trace</code> structured JSON &amp; console log formatters</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M4.4:</strong> <code>carbyne-debug</code> (canonical hexdump, byte-diff, linear-space Myers/Patience + unified diff, zero-copy <code>Elf64View</code> + DWARF <code>.debug_line</code>) + <code>carbyne-cli</code> (strict <code>SemVer</code> 2.0 + <code>VersionReq</code>, ANSI/TrueColor + <code>NO_COLOR</code>/<code>strip_ansi</code>, Unicode-width tables/progress/sparklines, layered TOML/YAML/Env/CLI config)</span></li>
             </ul>
           </div>
         </div>
@@ -1831,7 +1831,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
 
       <article class="phase-card" data-status="done">
         <div class="phase-head">
-          <h3 class="phase-title">M5 — In-House Constant-Time &amp; Post-Quantum Cryptography (<code>rcore-crypto</code>)</h3>
+          <h3 class="phase-title">M5 — In-House Constant-Time &amp; Post-Quantum Cryptography (<code>carbyne-crypto</code>)</h3>
           <span class="badge badge-done">DONE · 5-GATE AUDIT PASS</span>
         </div>
         <div class="phase-cols">
@@ -1843,13 +1843,13 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
               CPU-0 pinned <code>microscope</code> profiling verified <strong>15,130 MB/s</strong> (<code>15.8 GB/s</code> unpinned, <code>+60.8%</code>)
               <code>AES-128-GCM</code> and <strong>13,449 MB/s</strong> (<code>13.9 GB/s</code> unpinned, <code>+76.3%</code>) <code>AES-256-GCM</code>
               via single-pass stitched 512-bit <code>AVX-512 VAES</code> + 16-way <code>VPCLMULQDQ</code> GHASH, and
-              <strong>2,696 MB/s</strong> (<code>+15.5%</code>) <code>ChaCha20-Poly1305</code> via <code>.rcore_isa</code> <code>AVX2</code> 4-way Poly1305.
+              <strong>2,696 MB/s</strong> (<code>+15.5%</code>) <code>ChaCha20-Poly1305</code> via <code>.carbyne_isa</code> <code>AVX2</code> 4-way Poly1305.
             </p>
           </div>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick tick-done">DONE</span><span><strong>M5.1:</strong> <code>subtle</code> (<code>Choice</code>, <code>ct_eq</code>, <code>ct_select</code>, asm barriers), <code>rcore_sys::mem::zeroize_*</code> &amp; <code>Secret&lt;T&gt;</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M5.1:</strong> <code>subtle</code> (<code>Choice</code>, <code>ct_eq</code>, <code>ct_select</code>, asm barriers), <code>carbyne_sys::mem::zeroize_*</code> &amp; <code>Secret&lt;T&gt;</code></span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.2:</strong> <code>BLAKE3</code> (AVX2 8-way + <code>MerkleTree</code>), <code>SHA-256/384/512</code> (SHA-NI/ARMv8), <code>SHA-3</code>/<code>SHAKE</code> (AVX2 4-way), <code>BLAKE2b</code>, <code>HMAC</code>, <code>HKDF</code>, <code>Argon2id</code></span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.3:</strong> In-place <code>(X)ChaCha20-Poly1305</code> (AVX2 ChaCha20 + AVX2 4-way radix-2<sup>26</sup> Poly1305) &amp; <code>AES-128/256-GCM</code> (fixsliced soft + stitched 512-bit AVX-512 VAES / 16-way VPCLMULQDQ + AES-NI/8-way PCLMULQDQ + ARMv8 PMULL HW)</span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M5.4:</strong> <code>X25519</code>, <code>Ed25519</code> (strict ZIP-215 / RFC 8032 canonical verify + radix-16 basepoint comb), verification-only <code>ECDSA-P256/P384</code> &amp; <code>RSA-PSS/PKCS1v15</code> (2048..=8192-bit), strict ASN.1 DER (RFC 8410/9881 SPKI)</span></li>
@@ -1870,7 +1870,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
             <h4>Goal &amp; Verified Metrics</h4>
             <p>
               Complete production networking and transport-security stack running bit-for-bit deterministically over
-              <code>rcore-sim</code> (including active MITM bit-flip rejection, packet loss/reorder, 1-byte TCP splits,
+              <code>carbyne-sim</code> (including active MITM bit-flip rejection, packet loss/reorder, 1-byte TCP splits,
               and asymmetric partitions) and real Linux <code>io_uring</code>, with <strong>PQ-first TLS 1.3</strong>
               (<code>X25519MLKEM768</code> <code>0x11EC</code> default + CNSA 2.0 <code>MLKEM1024</code> + ML-DSA-44/65/87 X.509).
               <code>microscope</code> steady-state profiling verified <strong>0 failed syscalls</strong> and
@@ -1882,15 +1882,15 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
               <code>tls_rec_aes128_gcm_16k_rt</code> <strong>6.30 GB/s</strong> (<code>+42.2%</code>), <code>tls_hs_x25519mlkem768_ed25519</code> <strong>274 µs</strong>,
               <code>h1_parse_req</code> <strong>10.9M req/s</strong>, <code>router_lookup</code> <strong>63.6M lookups/s</strong> (<code>2.2x</code>),
               <code>ws_mask_4k</code> <strong>111.0 GB/s</strong>.
-              100% CI green: verified static ELFs, 5/5 crypto audit gates, 5/5 TLS/HTTPS interop gates (OpenSSL 3.5.9, Go 1.27.3 HTTP/2, Python 3.14.10, Valgrind <code>ctgrind</code> 0 errors), Nix-pinned parallel bidirectional <code>just verify-interop</code> (12 live server &amp; client checks across Node.js 24, Go 1.27, Python 3.14, OpenSSL 3.5, <code>curl</code>, and <code>dig</code>), IPv4/IPv6/Happy-Fallback <code>rcore-sim --net</code> Swarm gauntlet, Miri SB+TB runs, and 33/33 QEMU x86_64/aarch64 checks.
+              100% CI green: verified static ELFs, 5/5 crypto audit gates, 5/5 TLS/HTTPS interop gates (OpenSSL 3.5.9, Go 1.27.3 HTTP/2, Python 3.14.10, Valgrind <code>ctgrind</code> 0 errors), Nix-pinned parallel bidirectional <code>just verify-interop</code> (12 live server &amp; client checks across Node.js 24, Go 1.27, Python 3.14, OpenSSL 3.5, <code>curl</code>, and <code>dig</code>), IPv4/IPv6/Happy-Fallback <code>carbyne-sim --net</code> Swarm gauntlet, Miri SB+TB runs, and 33/33 QEMU x86_64/aarch64 checks.
             </p>
           </div>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick tick-done">DONE</span><span><strong>M6.1:</strong> <code>rcore-io</code> <code>recv_from_peer</code> + <code>rcore-sim</code> <code>NetBitFlip</code>, IPv6, &amp; <code>--net</code> M6 Swarm workload (8,192 seeds / 563 ms) + <code>rcore-net</code> <code>IpPrefixTrie</code> (LPM), RFC 1035/6891 DNS wire codec, <code>/etc/hosts</code> &amp; <code>/etc/resolv.conf</code> parsers + <code>rcore-dns</code> async cached stub resolver (UDP + TCP TC=1 fallback, RFC 5452 anti-spoofing, zero-copy <code>LruCache::get_by_hash</code>, <code>StaticDnsZone</code>)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M6.2:</strong> <code>rcore-tls</code> sans-I/O &amp; async PQ-first TLS 1.3 (<code>X25519MLKEM768</code> default, CNSA 2.0 <code>MLKEM1024</code>, <code>X25519</code> fallback, HRR, RFC 8446 §5.5 AEAD record limits + proactive <code>KeyUpdate</code>, §6.1 truncation defense, ALPN, SNI, mTLS, zero-copy in-place record crypto) + strict X.509/PEM verifier, arena-backed CA bundle / system root loader &amp; PKCS#8 Ed25519/ML-DSA key parser + <code>just verify-tls</code> 5-gate audit</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M6.3:</strong> <code>rcore-http::ws</code> (RFC 6455 WebSocket <code>ws://</code> &amp; <code>wss://</code>, 92.6 GB/s SWAR mask) + PQ-first HTTPS client/server (ALPN <code>h2</code>/<code>http/1.1</code>, <code>h2c</code>-over-TLS rejected) + bounded <code>ConnPool</code> (DNS + PQ TLS + concurrent <code>send_h2_batch</code> multiplexing + TTL eviction + stale-slot retry) + <code>rcore_http_server</code> (<code>--tls</code>, <code>--cert</code>/<code>--key</code>, <code>--ws</code>, <code>--allow-cidr</code>) + Nix-pinned <code>just verify-interop</code></span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M6.1:</strong> <code>carbyne-io</code> <code>recv_from_peer</code> + <code>carbyne-sim</code> <code>NetBitFlip</code>, IPv6, &amp; <code>--net</code> M6 Swarm workload (8,192 seeds / 563 ms) + <code>carbyne-net</code> <code>IpPrefixTrie</code> (LPM), RFC 1035/6891 DNS wire codec, <code>/etc/hosts</code> &amp; <code>/etc/resolv.conf</code> parsers + <code>carbyne-dns</code> async cached stub resolver (UDP + TCP TC=1 fallback, RFC 5452 anti-spoofing, zero-copy <code>LruCache::get_by_hash</code>, <code>StaticDnsZone</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M6.2:</strong> <code>carbyne-tls</code> sans-I/O &amp; async PQ-first TLS 1.3 (<code>X25519MLKEM768</code> default, CNSA 2.0 <code>MLKEM1024</code>, <code>X25519</code> fallback, HRR, RFC 8446 §5.5 AEAD record limits + proactive <code>KeyUpdate</code>, §6.1 truncation defense, ALPN, SNI, mTLS, zero-copy in-place record crypto) + strict X.509/PEM verifier, arena-backed CA bundle / system root loader &amp; PKCS#8 Ed25519/ML-DSA key parser + <code>just verify-tls</code> 5-gate audit</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M6.3:</strong> <code>carbyne-http::ws</code> (RFC 6455 WebSocket <code>ws://</code> &amp; <code>wss://</code>, 92.6 GB/s SWAR mask) + PQ-first HTTPS client/server (ALPN <code>h2</code>/<code>http/1.1</code>, <code>h2c</code>-over-TLS rejected) + bounded <code>ConnPool</code> (DNS + PQ TLS + concurrent <code>send_h2_batch</code> multiplexing + TTL eviction + stale-slot retry) + <code>carbyne_http_server</code> (<code>--tls</code>, <code>--cert</code>/<code>--key</code>, <code>--ws</code>, <code>--allow-cidr</code>) + Nix-pinned <code>just verify-interop</code></span></li>
             </ul>
           </div>
         </div>
@@ -1898,7 +1898,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
 
       <article class="phase-card" data-status="done">
         <div class="phase-head">
-          <h3 class="phase-title">M7 — Crash-Safe Storage Engine (<code>rcore-storage</code>) &amp; <code>flagship</code> Dogfooding</h3>
+          <h3 class="phase-title">M7 — Crash-Safe Storage Engine (<code>carbyne-storage</code>) &amp; <code>flagship</code> Dogfooding</h3>
           <span class="badge badge-done">DONE · 1M-SEED DST PASS</span>
         </div>
         <div class="phase-cols">
@@ -1906,8 +1906,8 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
             <h4>Goal &amp; Verified Metrics</h4>
             <p>
               Generalized <code>flagship</code>'s durability layer into a reusable, `#![no_std]` `#![forbid(unsafe_code)]`
-              crash-safe storage engine in <code>crates/rcore-storage</code> (re-exported under <code>rcore::storage</code>),
-              running identically over Linux <code>io_uring</code> (<code>UringReactor</code>) and <code>rcore-sim</code>
+              crash-safe storage engine in <code>crates/carbyne-storage</code> (re-exported under <code>carbyne::storage</code>),
+              running identically over Linux <code>io_uring</code> (<code>UringReactor</code>) and <code>carbyne-sim</code>
               <code>SimStorage</code> with verified <strong>byte-for-byte identical</strong> on-disk <code>wal.log</code> and
               <code>ckpt.dat</code> files, and migrated <code>flagship</code> onto it (net <strong>-15.1 KiB</strong> of duplicated
               WAL/checkpoint code removed).
@@ -1918,7 +1918,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
               <code>wal_sector_encode</code> <strong>92.6 ns / 5.53 GB/s</strong>,
               <code>ckpt_16k_encode</code> <strong>1.50 µs / 10.89 GB/s</strong>,
               <code>ckpt_16k_verify</code> <strong>1.21 µs / 13.56 GB/s</strong>.
-              100% CI green: <strong>1,000,000-seed</strong> <code>rcore_sim --storage</code> Swarm DST gauntlet
+              100% CI green: <strong>1,000,000-seed</strong> <code>carbyne_sim --storage</code> Swarm DST gauntlet
               (<code>19.98M</code> committed ops, <code>77.74M</code> events, <code>18.98M</code> hostile faults &amp; power-loss crashes,
               <code>10</code> ASLR canaries in <strong>5.54 s</strong>), <code>4,096</code>-seed replicated <code>--flagship</code> Swarm DST
               (<code>379 ms</code>), Miri Stacked &amp; Tree Borrows clean, 132 static x86_64/aarch64 ELFs verified, and 33/33 QEMU matrix checks.
@@ -1927,9 +1927,9 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
           <div>
             <h4>Deliverables</h4>
             <ul class="checklist">
-              <li><span class="tick tick-done">DONE</span><span><strong>M7.1:</strong> <code>rcore-storage</code> <code>512 B</code> sector-aligned, hardware-CRC32C + XXH3-64 hash-chained <code>RecordLog</code> / <code>Wal</code> (<code>LogIdentity</code>-tagged headers, zero-copy <code>append_with</code> &amp; batched group-commit <code>append_batch</code>, explicit <code>fdatasync</code>/<code>fsync</code> &amp; parent <code>DirCap</code> <code>fsync_dir</code> ordering, buffered multi-sector recovery handling uncompacted/compacted anchors, torn-tail truncation, mid-log corruption rejection, <code>truncate_to</code> suffix rollback, and read-only <code>scrub</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M7.1:</strong> <code>carbyne-storage</code> <code>512 B</code> sector-aligned, hardware-CRC32C + XXH3-64 hash-chained <code>RecordLog</code> / <code>Wal</code> (<code>LogIdentity</code>-tagged headers, zero-copy <code>append_with</code> &amp; batched group-commit <code>append_batch</code>, explicit <code>fdatasync</code>/<code>fsync</code> &amp; parent <code>DirCap</code> <code>fsync_dir</code> ordering, buffered multi-sector recovery handling uncompacted/compacted anchors, torn-tail truncation, mid-log corruption rejection, <code>truncate_to</code> suffix rollback, and read-only <code>scrub</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span><strong>M7.2:</strong> Atomic <code>CheckpointStore</code> &amp; <code>compact_wal_with_checkpoint</code> primitives (staged <code>tmp</code> write + <code>fsync</code> + atomic <code>rename_at2</code> + parent <code>DirCap</code> <code>fsync_dir</code> before WAL reset; fast single-pass &amp; zero-extra-memory two-pass streaming <code>load_verified</code>, verified under <code>SimStorage</code> crash &amp; fault injection)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><strong>M7.3:</strong> <code>flagship</code> dogfooding onto <code>rcore-storage</code> (<code>ShardWalEngine</code> + <code>KvStateMachine</code>), twin-backend <code>LinuxUring</code> &harr; <code>SimStorage</code> byte-for-byte conformance suite (<code>storage_dst_suite</code>), <code>rcore_sim --storage</code> 1,000,000-seed Swarm DST gauntlet, and <code>microscope</code> steady-state profiling</span></li>
+              <li><span class="tick tick-done">DONE</span><span><strong>M7.3:</strong> <code>flagship</code> dogfooding onto <code>carbyne-storage</code> (<code>ShardWalEngine</code> + <code>KvStateMachine</code>), twin-backend <code>LinuxUring</code> &harr; <code>SimStorage</code> byte-for-byte conformance suite (<code>storage_dst_suite</code>), <code>carbyne_sim --storage</code> 1,000,000-seed Swarm DST gauntlet, and <code>microscope</code> steady-state profiling</span></li>
             </ul>
           </div>
         </div>
@@ -1941,7 +1941,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
       <h2>11. Future Ecosystem Horizon (Built on These Core Patterns)</h2>
       <p>
         This workspace is the foundation and best-practice template (explicit <code>Arena</code>/<code>Pool</code> budgets,
-        <code>IoBuf</code> zero-copy DMA, runtime <code>CpuFeatures</code>, uniform A+B+C codecs, and <code>rcore-sim</code>
+        <code>IoBuf</code> zero-copy DMA, runtime <code>CpuFeatures</code>, uniform A+B+C codecs, and <code>carbyne-sim</code>
         determinism) for a broader world-class ecosystem we will expand into over time:
       </p>
       <div class="card-grid">
@@ -1951,7 +1951,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
             Zero-alloc async clients &amp; servers for <strong>PostgreSQL</strong> (<code>pgwire</code> v3),
             <strong>MySQL / MariaDB</strong>, <strong>Redis</strong> (<code>RESP2</code>/<code>RESP3</code>),
             <strong>ClickHouse</strong>, <strong>NATS</strong>, and <strong>Kafka</strong>—all deterministically testable
-            against network partitions and connection resets in <code>rcore-sim</code>.
+            against network partitions and connection resets in <code>carbyne-sim</code>.
           </p>
         </div>
 
@@ -1959,7 +1959,7 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
           <h3>Network &amp; Systems Protocols</h3>
           <p>
             <strong>HTTP/2 &amp; HTTP/3 (QUIC)</strong>, <strong>gRPC / Protobuf</strong>, <strong>SSH-2 / SFTP</strong>
-            (directly over <code>rcore-crypto</code>), <strong>FTP</strong>, <strong>SMTP / IMAP</strong>,
+            (directly over <code>carbyne-crypto</code>), <strong>FTP</strong>, <strong>SMTP / IMAP</strong>,
             <strong>MQTT</strong>, <strong>WireGuard</strong> (<code>Noise_IKpsk2</code>), <strong>NTP</strong>, and <strong>Syslog</strong>.
           </p>
         </div>
@@ -2012,14 +2012,14 @@ microscope report --base /tmp/before.usprof /tmp/after.usprof</code></pre>
           </tr>
           <tr>
             <td><strong>Blocking Sync I/O Wrappers</strong></td>
-            <td>Never add ambient blocking <code>File::open</code> or <code>getaddrinfo</code> wrappers that bypass <code>rcore-io</code> and break <code>rcore-sim</code>.</td>
+            <td>Never add ambient blocking <code>File::open</code> or <code>getaddrinfo</code> wrappers that bypass <code>carbyne-io</code> and break <code>carbyne-sim</code>.</td>
           </tr>
         </tbody>
       </table>
     </section>
 
     <footer>
-      <span><code>rcore</code> · Multi-Crate Standard Library Architecture &amp; Dependency Plan</span>
+      <span><code>carbyne</code> · Multi-Crate Standard Library Architecture &amp; Dependency Plan</span>
       <span>Self-contained HTML · Zero external assets</span>
     </footer>
   </main>

@@ -3,333 +3,333 @@
 version = 4
 
 [[package]]
-name = "rcore"
+name = "carbyne"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-cli",
- "rcore-collections",
- "rcore-compress",
- "rcore-crypto",
- "rcore-debug",
- "rcore-dns",
- "rcore-encoding",
- "rcore-hash",
- "rcore-http",
- "rcore-io",
- "rcore-math",
- "rcore-net",
- "rcore-ops",
- "rcore-path",
- "rcore-rand",
- "rcore-runtime",
- "rcore-sim",
- "rcore-storage",
- "rcore-sys",
- "rcore-text",
- "rcore-time",
- "rcore-tls",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-cli",
+ "carbyne-collections",
+ "carbyne-compress",
+ "carbyne-crypto",
+ "carbyne-debug",
+ "carbyne-dns",
+ "carbyne-encoding",
+ "carbyne-hash",
+ "carbyne-http",
+ "carbyne-io",
+ "carbyne-math",
+ "carbyne-net",
+ "carbyne-ops",
+ "carbyne-path",
+ "carbyne-rand",
+ "carbyne-runtime",
+ "carbyne-sim",
+ "carbyne-storage",
+ "carbyne-sys",
+ "carbyne-text",
+ "carbyne-time",
+ "carbyne-tls",
 ]
 
 [[package]]
-name = "rcore-alloc"
+name = "carbyne-alloc"
 version = "0.1.0"
 dependencies = [
- "rcore-sys",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-bytes"
+name = "carbyne-bytes"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-collections",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-collections",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-cli"
+name = "carbyne-cli"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-encoding",
- "rcore-net",
- "rcore-path",
- "rcore-rand",
- "rcore-sys",
- "rcore-text",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-encoding",
+ "carbyne-net",
+ "carbyne-path",
+ "carbyne-rand",
+ "carbyne-sys",
+ "carbyne-text",
+ "carbyne-time",
 ]
 
 [[package]]
-name = "rcore-collections"
+name = "carbyne-collections"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-math",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-math",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-compress"
+name = "carbyne-compress"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-hash",
- "rcore-path",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-hash",
+ "carbyne-path",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-crypto"
+name = "carbyne-crypto"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-math",
- "rcore-rand",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-math",
+ "carbyne-rand",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-debug"
+name = "carbyne-debug"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-encoding",
- "rcore-hash",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-encoding",
+ "carbyne-hash",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-dns"
+name = "carbyne-dns"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-hash",
- "rcore-io",
- "rcore-net",
- "rcore-ops",
- "rcore-rand",
- "rcore-runtime",
- "rcore-sim",
- "rcore-sys",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-hash",
+ "carbyne-io",
+ "carbyne-net",
+ "carbyne-ops",
+ "carbyne-rand",
+ "carbyne-runtime",
+ "carbyne-sim",
+ "carbyne-sys",
+ "carbyne-time",
 ]
 
 [[package]]
-name = "rcore-encoding"
+name = "carbyne-encoding"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-sys",
- "rcore-text",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-sys",
+ "carbyne-text",
+ "carbyne-time",
 ]
 
 [[package]]
-name = "rcore-hash"
+name = "carbyne-hash"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-http"
+name = "carbyne-http"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-cli",
- "rcore-collections",
- "rcore-crypto",
- "rcore-dns",
- "rcore-encoding",
- "rcore-io",
- "rcore-net",
- "rcore-ops",
- "rcore-rand",
- "rcore-runtime",
- "rcore-sim",
- "rcore-sys",
- "rcore-text",
- "rcore-time",
- "rcore-tls",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-cli",
+ "carbyne-collections",
+ "carbyne-crypto",
+ "carbyne-dns",
+ "carbyne-encoding",
+ "carbyne-io",
+ "carbyne-net",
+ "carbyne-ops",
+ "carbyne-rand",
+ "carbyne-runtime",
+ "carbyne-sim",
+ "carbyne-sys",
+ "carbyne-text",
+ "carbyne-time",
+ "carbyne-tls",
 ]
 
 [[package]]
-name = "rcore-io"
+name = "carbyne-io"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-net",
- "rcore-path",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-net",
+ "carbyne-path",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-math"
+name = "carbyne-math"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-net"
+name = "carbyne-net"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-encoding",
- "rcore-rand",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-encoding",
+ "carbyne-rand",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-ops"
+name = "carbyne-ops"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-rand",
- "rcore-sys",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-rand",
+ "carbyne-sys",
+ "carbyne-time",
 ]
 
 [[package]]
-name = "rcore-path"
+name = "carbyne-path"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-rand"
+name = "carbyne-rand"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-math",
- "rcore-sys",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-math",
+ "carbyne-sys",
+ "carbyne-time",
 ]
 
 [[package]]
-name = "rcore-runtime"
+name = "carbyne-runtime"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-io",
- "rcore-math",
- "rcore-net",
- "rcore-ops",
- "rcore-path",
- "rcore-rand",
- "rcore-sys",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-io",
+ "carbyne-math",
+ "carbyne-net",
+ "carbyne-ops",
+ "carbyne-path",
+ "carbyne-rand",
+ "carbyne-sys",
+ "carbyne-time",
 ]
 
 [[package]]
-name = "rcore-sim"
+name = "carbyne-sim"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-cli",
- "rcore-collections",
- "rcore-crypto",
- "rcore-dns",
- "rcore-hash",
- "rcore-http",
- "rcore-io",
- "rcore-math",
- "rcore-net",
- "rcore-path",
- "rcore-rand",
- "rcore-runtime",
- "rcore-storage",
- "rcore-sys",
- "rcore-text",
- "rcore-time",
- "rcore-tls",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-cli",
+ "carbyne-collections",
+ "carbyne-crypto",
+ "carbyne-dns",
+ "carbyne-hash",
+ "carbyne-http",
+ "carbyne-io",
+ "carbyne-math",
+ "carbyne-net",
+ "carbyne-path",
+ "carbyne-rand",
+ "carbyne-runtime",
+ "carbyne-storage",
+ "carbyne-sys",
+ "carbyne-text",
+ "carbyne-time",
+ "carbyne-tls",
 ]
 
 [[package]]
-name = "rcore-storage"
+name = "carbyne-storage"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-hash",
- "rcore-io",
- "rcore-path",
- "rcore-rand",
- "rcore-runtime",
- "rcore-sys",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-hash",
+ "carbyne-io",
+ "carbyne-path",
+ "carbyne-rand",
+ "carbyne-runtime",
+ "carbyne-sys",
+ "carbyne-time",
 ]
 
 [[package]]
-name = "rcore-sys"
+name = "carbyne-sys"
 version = "0.1.0"
 
 [[package]]
-name = "rcore-text"
+name = "carbyne-text"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-sys",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-sys",
+ "carbyne-time",
 ]
 
 [[package]]
-name = "rcore-time"
+name = "carbyne-time"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-sys",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-sys",
 ]
 
 [[package]]
-name = "rcore-tls"
+name = "carbyne-tls"
 version = "0.1.0"
 dependencies = [
- "rcore-alloc",
- "rcore-bytes",
- "rcore-collections",
- "rcore-compress",
- "rcore-crypto",
- "rcore-encoding",
- "rcore-hash",
- "rcore-io",
- "rcore-net",
- "rcore-rand",
- "rcore-runtime",
- "rcore-sim",
- "rcore-sys",
- "rcore-time",
+ "carbyne-alloc",
+ "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-compress",
+ "carbyne-crypto",
+ "carbyne-encoding",
+ "carbyne-hash",
+ "carbyne-io",
+ "carbyne-net",
+ "carbyne-rand",
+ "carbyne-runtime",
+ "carbyne-sim",
+ "carbyne-sys",
+ "carbyne-time",
 ]

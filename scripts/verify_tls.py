@@ -12,7 +12,7 @@ Gates:
      ECDSA-P256/P384, RSA-2048, ALPN, 64 KiB transfer)
   3. Python 3.14.10 `ssl` bidirectional live interop (strict hostname + CA verification)
   4. Valgrind `ctgrind` secret-memory tainting audit (+ positive canary self-test)
-  5. Live PQ-first HTTPS (`rcore_http_server --tls`) interop vs Go `net/http` (HTTP/2 & HTTP/1.1)
+  5. Live PQ-first HTTPS (`carbyne_http_server --tls`) interop vs Go `net/http` (HTTP/2 & HTTP/1.1)
      and Python `http.client` (`VERIFY_X509_STRICT`) + `--allow-cidr` LPM check
   6. Structure-aware X.509 ASN.1 DER differential fuzzing (10,000 mutated chains vs OpenSSL 3.5 &
      Go 1.27) + stateful sans-I/O TLS 1.3 transcript/record fuzzer (25,000 sessions)
@@ -101,7 +101,7 @@ def _read_listen_addr(proc: subprocess.Popen[str], label: str) -> str:
 
 
 def _build_interop_bins() -> tuple[Path, Path]:
-    print("[Build] Compiling rcore-tls example `tls_interop` (release x86_64 + aarch64)...")
+    print("[Build] Compiling carbyne-tls example `tls_interop` (release x86_64 + aarch64)...")
     targets = ["--target", HOST_TARGET]
     if HOST_TARGET != ARM64_TARGET:
         targets.extend(["--target", ARM64_TARGET])
@@ -111,7 +111,7 @@ def _build_interop_bins() -> tuple[Path, Path]:
             "build",
             "--release",
             "-p",
-            "rcore-tls",
+            "carbyne-tls",
             "--example",
             "tls_interop",
             *targets,
@@ -401,16 +401,16 @@ def _run_openssl_server_case(tools: Tools, case: OpenSslServerCase) -> None:
         t.join(timeout=1)
 
 
-def _run_rcore_server_vs_openssl_client(
+def _run_carbyne_server_vs_openssl_client(
     tools: Tools,
     work: Path,
     label: str,
     server_extra: list[str],
     s_client_extra: list[str],
 ) -> str:
-    payload = b"HELLO_FROM_OPENSSL_3_5_9_TO_RCORE_TLS_1_3\n"
+    payload = b"HELLO_FROM_OPENSSL_3_5_9_TO_CARBYNE_TLS_1_3\n"
     safe = label.replace(" ", "_").replace("/", "_")
-    ca_out = work / f"rcore_srv_{safe}.pem"
+    ca_out = work / f"carbyne_srv_{safe}.pem"
     srv = subprocess.Popen(
         [
             str(tools.interop),
@@ -460,7 +460,8 @@ def _run_rcore_server_vs_openssl_client(
             )
         if srv.returncode != 0 or "SERVER_OK" not in srv_out:
             raise ScriptError(
-                f"[{label}] rcore-tls server failed (exit {srv.returncode}):\n{srv_out}\n{srv_err}"
+                f"[{label}] carbyne-tls server failed (exit {srv.returncode}):\n"
+                f"{srv_out}\n{srv_err}"
             )
         return srv_out
     finally:
@@ -487,17 +488,17 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
         CertSpec("mtls_cli", "ecdsa-p256", san_dns="client.local", client_auth=True),
     )
 
-    mtls_rcore_ca = work / "rcore_mtls_ca.pem"
-    mtls_rcore_leaf = work / "rcore_mtls_leaf.pem"
+    mtls_carbyne_ca = work / "carbyne_mtls_ca.pem"
+    mtls_carbyne_leaf = work / "carbyne_mtls_leaf.pem"
     run_cmd(
         [
             str(tools.interop),
             "--mint-mtls",
             "ed25519",
             "--ca-out",
-            str(mtls_rcore_ca),
+            str(mtls_carbyne_ca),
             "--leaf-out",
-            str(mtls_rcore_leaf),
+            str(mtls_carbyne_leaf),
             "--seed",
             "424242",
         ]
@@ -505,7 +506,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
 
     cases = [
         OpenSslServerCase(
-            label="rcore-cli -> openssl-srv [X25519MLKEM768 + ML-DSA-65 + ALPN h2 + KU + 64KiB]",
+            label="carbyne-cli -> openssl-srv [X25519MLKEM768 + ML-DSA-65 + ALPN h2 + KU + 64KiB]",
             certs=c_d65,
             s_server_extra=["-groups", "X25519MLKEM768", "-alpn", "h2,http/1.1"],
             client_extra=[
@@ -520,7 +521,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             expect_substring="group=X25519MLKEM768 cipher=TLS_AES_256_GCM_SHA384 alpn=h2 hrr=0",
         ),
         OpenSslServerCase(
-            label="rcore-cli -> openssl-srv [CNSA 2.0 MLKEM1024 + ML-DSA-87 + AES256]",
+            label="carbyne-cli -> openssl-srv [CNSA 2.0 MLKEM1024 + ML-DSA-87 + AES256]",
             certs=c_d87,
             s_server_extra=["-groups", "MLKEM1024"],
             client_extra=[
@@ -536,7 +537,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             expect_substring="group=MLKEM1024 cipher=TLS_AES_256_GCM_SHA384",
         ),
         OpenSslServerCase(
-            label="rcore-cli -> openssl-srv [X25519MLKEM768 + ML-DSA-44 + ChaCha20]",
+            label="carbyne-cli -> openssl-srv [X25519MLKEM768 + ML-DSA-44 + ChaCha20]",
             certs=c_d44,
             s_server_extra=[
                 "-groups",
@@ -548,42 +549,42 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             expect_substring="group=X25519MLKEM768 cipher=TLS_CHACHA20_POLY1305_SHA256",
         ),
         OpenSslServerCase(
-            label="rcore-cli -> openssl-srv [HRR PqFirst -> X25519 + 3-tier Ed25519 + AES128]",
+            label="carbyne-cli -> openssl-srv [HRR PqFirst -> X25519 + 3-tier Ed25519 + AES128]",
             certs=c_ed,
             s_server_extra=["-groups", "X25519", "-ciphersuites", "TLS_AES_128_GCM_SHA256"],
             client_extra=["--sni", "localhost"],
             expect_substring="group=X25519 cipher=TLS_AES_128_GCM_SHA256 alpn=none hrr=1",
         ),
         OpenSslServerCase(
-            label="rcore-cli -> openssl-srv [3-tier ECDSA-P256]",
+            label="carbyne-cli -> openssl-srv [3-tier ECDSA-P256]",
             certs=c_p256,
             s_server_extra=["-groups", "X25519MLKEM768"],
             client_extra=["--sni", "localhost"],
             expect_substring="group=X25519MLKEM768",
         ),
         OpenSslServerCase(
-            label="rcore-cli -> openssl-srv [ECDSA-P384]",
+            label="carbyne-cli -> openssl-srv [ECDSA-P384]",
             certs=c_p384,
             s_server_extra=["-groups", "X25519MLKEM768"],
             client_extra=["--sni", "localhost"],
             expect_substring="group=X25519MLKEM768",
         ),
         OpenSslServerCase(
-            label="rcore-cli -> openssl-srv [3-tier RSA-2048 PSS]",
+            label="carbyne-cli -> openssl-srv [3-tier RSA-2048 PSS]",
             certs=c_rsa,
             s_server_extra=["-groups", "X25519MLKEM768"],
             client_extra=["--sni", "localhost"],
             expect_substring="group=X25519MLKEM768",
         ),
         OpenSslServerCase(
-            label="rcore-cli -> openssl-srv [mTLS client auth with rcore-minted Ed25519]",
+            label="carbyne-cli -> openssl-srv [mTLS client auth with carbyne-minted Ed25519]",
             certs=c_ed,
-            s_server_extra=["-Verify", "1", "-CAfile", str(mtls_rcore_ca)],
+            s_server_extra=["-Verify", "1", "-CAfile", str(mtls_carbyne_ca)],
             client_extra=[
                 "--sni",
                 "localhost",
                 "--client-cert",
-                str(mtls_rcore_leaf),
+                str(mtls_carbyne_leaf),
                 "--client-key-alg",
                 "ed25519",
                 "--client-seed",
@@ -592,7 +593,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             expect_substring="group=X25519MLKEM768",
         ),
         OpenSslServerCase(
-            label="rcore-cli --resume -> openssl-srv [1-RTT psk_dhe_ke X25519MLKEM768 + ML-DSA-65]",
+            label="carbyne-cli --resume -> openssl-srv [1-RTT psk X25519MLKEM768 + ML-DSA-65]",
             certs=c_d65,
             s_server_extra=["-groups", "X25519MLKEM768", "-alpn", "h2,http/1.1"],
             client_extra=[
@@ -610,13 +611,13 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             naccept=2,
         ),
         OpenSslServerCase(
-            label="rcore-cli rejects wrong SNI hostname from live OpenSSL",
+            label="carbyne-cli rejects wrong SNI hostname from live OpenSSL",
             certs=c_ed,
             client_extra=["--sni", "evil.wrong.example"],
             expect_fail=True,
         ),
         OpenSslServerCase(
-            label="rcore-cli rejects untrusted CA from live OpenSSL",
+            label="carbyne-cli rejects untrusted CA from live OpenSSL",
             certs=CertBundle(
                 ca_pem=c_rsa.ca_pem,
                 chain_pem=c_ed.chain_pem,
@@ -627,7 +628,7 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             expect_fail=True,
         ),
         OpenSslServerCase(
-            label="rcore-cli rejects expired cert from live OpenSSL",
+            label="carbyne-cli rejects expired cert from live OpenSSL",
             certs=c_exp,
             client_extra=["--sni", "localhost"],
             expect_fail=True,
@@ -638,25 +639,25 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
 
     srv_cases = [
         (
-            "openssl-cli -> rcore-srv [X25519MLKEM768 + ML-DSA-65 + ALPN h2 + KeyUpdate]",
+            "openssl-cli -> carbyne-srv [X25519MLKEM768 + ML-DSA-65 + ALPN h2 + KeyUpdate]",
             ["--key-alg", "mldsa65", "--alpn", "h2,http/1.1", "--key-update"],
             ["-groups", "X25519MLKEM768", "-alpn", "h2,http/1.1"],
             "group=X25519MLKEM768 cipher=TLS_AES_256_GCM_SHA384 alpn=h2 hrr=0",
         ),
         (
-            "openssl-cli -> rcore-srv [CNSA 2.0 MLKEM1024 + ML-DSA-87]",
+            "openssl-cli -> carbyne-srv [CNSA 2.0 MLKEM1024 + ML-DSA-87]",
             ["--key-alg", "mldsa87", "--kex", "cnsa20", "--cipher", "aes256"],
             ["-groups", "MLKEM1024"],
             "group=MLKEM1024 cipher=TLS_AES_256_GCM_SHA384",
         ),
         (
-            "openssl-cli -> rcore-srv [HRR X25519 -> X25519MLKEM768 + ML-DSA-44]",
+            "openssl-cli -> carbyne-srv [HRR X25519 -> X25519MLKEM768 + ML-DSA-44]",
             ["--key-alg", "mldsa44", "--kex", "pqonly"],
             ["-groups", "X25519:X25519MLKEM768"],
             "group=X25519MLKEM768",
         ),
         (
-            "openssl-cli -> rcore-srv [mTLS OpenSSL ECDSA-P256 client cert]",
+            "openssl-cli -> carbyne-srv [mTLS OpenSSL ECDSA-P256 client cert]",
             ["--key-alg", "ed25519", "--mtls-ca", str(c_mtls.ca_pem)],
             [
                 "-groups",
@@ -670,15 +671,15 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
         ),
     ]
     for label, s_extra, c_extra, expect in srv_cases:
-        out = _run_rcore_server_vs_openssl_client(tools, work, label, s_extra, c_extra)
+        out = _run_carbyne_server_vs_openssl_client(tools, work, label, s_extra, c_extra)
         if expect not in out:
             raise ScriptError(f"[{label}] expected {expect!r} in server stdout:\n{out}")
         hs_line = next((ln for ln in out.splitlines() if ln.startswith("HANDSHAKE ")), "")
         print(f"  PASS: {label} ({hs_line})")
 
-    # OpenSSL s_client -sess_out / -sess_in 1-RTT psk_dhe_ke resumption against rcore-srv
+    # OpenSSL s_client -sess_out / -sess_in 1-RTT psk_dhe_ke resumption against carbyne-srv
     payload_res = b"OPENSSL_PSK_RESUME_PAYLOAD\n"
-    ca_res = work / "rcore_srv_ossl_resume_ca.pem"
+    ca_res = work / "carbyne_srv_ossl_resume_ca.pem"
     sess_pem = work / "ossl_cli_sess.pem"
     srv_res = subprocess.Popen(
         [
@@ -740,10 +741,10 @@ def _gate1_openssl(tools: Tools, work: Path) -> None:
             or "SERVER_OK" not in srv_res_out
         ):
             raise ScriptError(
-                f"rcore-srv failed OpenSSL session resumption:\n{srv_res_out}\n{srv_res_err}"
+                f"carbyne-srv failed OpenSSL session resumption:\n{srv_res_out}\n{srv_res_err}"
             )
         print(
-            "  PASS: openssl-cli (-sess_out/-sess_in) -> rcore-srv "
+            "  PASS: openssl-cli (-sess_out/-sess_in) -> carbyne-srv "
             "[1-RTT psk_dhe_ke X25519MLKEM768]"
         )
     finally:
@@ -973,7 +974,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
     ocsp_bundle = CertBundle(ca_pem=ocsp_ca_pem, chain_pem=ocsp_leaf_pem, key_pem=ocsp_leaf_key)
     for ocsp_case in [
         OpenSslServerCase(
-            label="rcore-cli --require-ocsp -> openssl-srv [-status_file CA-signed GOOD]",
+            label="carbyne-cli --require-ocsp -> openssl-srv [-status_file CA-signed GOOD]",
             certs=ocsp_bundle,
             s_server_extra=["-groups", "X25519MLKEM768", "-status_file", str(ocsp_good)],
             client_extra=["--sni", "localhost", "--require-ocsp"],
@@ -981,7 +982,8 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         ),
         OpenSslServerCase(
             label=(
-                "rcore-cli --require-ocsp -> openssl-srv [-status_file delegated OCSPSigning GOOD]"
+                "carbyne-cli --require-ocsp -> openssl-srv "
+                "[-status_file delegated OCSPSigning GOOD]"
             ),
             certs=ocsp_bundle,
             s_server_extra=["-groups", "X25519MLKEM768", "-status_file", str(ocsp_deleg_good)],
@@ -989,7 +991,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
             expect_substring="ocsp=1",
         ),
         OpenSslServerCase(
-            label="rcore-cli rejects REVOKED OCSP staple from live OpenSSL s_server",
+            label="carbyne-cli rejects REVOKED OCSP staple from live OpenSSL s_server",
             certs=ocsp_bundle,
             s_server_extra=["-groups", "X25519MLKEM768", "-status_file", str(ocsp_revoked)],
             client_extra=["--sni", "localhost"],
@@ -998,7 +1000,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
     ]:
         _run_openssl_server_case(tools, ocsp_case)
 
-    # OpenSSL `s_client -status` verifying stapled OCSP response from `rcore-srv --ocsp-staple`
+    # OpenSSL `s_client -status` verifying stapled OCSP response from `carbyne-srv --ocsp-staple`
     payload_ocsp = b"OPENSSL_OCSP_STAPLE_CHECK\n"
     srv_ocsp = subprocess.Popen(
         [
@@ -1019,7 +1021,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
         text=True,
     )
     try:
-        addr_ocsp = _read_listen_addr(srv_ocsp, "openssl-cli -status -> rcore-srv")
+        addr_ocsp = _read_listen_addr(srv_ocsp, "openssl-cli -status -> carbyne-srv")
         cli_ocsp = subprocess.run(
             [
                 tools.openssl,
@@ -1053,10 +1055,12 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
             or "SERVER_OK" not in srv_o_out
         ):
             raise ScriptError(
-                f"openssl s_client -status -> rcore-srv failed:\n{cli_txt}\n"
+                f"openssl s_client -status -> carbyne-srv failed:\n{cli_txt}\n"
                 f"{cli_ocsp.stderr.decode(errors='replace')}\n{srv_o_out}\n{srv_o_err}"
             )
-        print("  PASS: openssl-cli (-status) -> rcore-srv [OCSP stapling verified by OpenSSL 3.5]")
+        print(
+            "  PASS: openssl-cli (-status) -> carbyne-srv [OCSP stapling verified by OpenSSL 3.5]"
+        )
     finally:
         if srv_ocsp.poll() is None:
             srv_ocsp.kill()
@@ -1127,7 +1131,7 @@ def _gate1_ocsp_and_cert_compression(  # noqa: PLR0915
                     f"cli: {cli_cc.stdout}\n{cli_cc.stderr}\nsrv: {srv_cc_out}\n{srv_cc_err}"
                 )
             print(
-                f"  PASS: rcore-cli <-> rcore-srv [RFC 8879 {comp_alg} CompressedCertificate "
+                f"  PASS: carbyne-cli <-> carbyne-srv [RFC 8879 {comp_alg} CompressedCertificate "
                 "+ OCSP + mTLS + 64KiB]"
             )
         finally:
@@ -1288,22 +1292,22 @@ def _gate2_go(tools: Tools, work: Path) -> None:
     c_p256 = _gen_openssl_chain(tools, work, CertSpec("go_p256", "ecdsa-p256"))
     c_rsa = _gen_openssl_chain(tools, work, CertSpec("go_rsa", "rsa2048"))
 
-    # 2a. rcore-tls client -> Go crypto/tls server
+    # 2a. carbyne-tls client -> Go crypto/tls server
     for label, certs, kex_arg, expect in [
         (
-            "rcore-cli -> go-srv [X25519MLKEM768 + Ed25519 + ALPN h2 + KU + 64KiB]",
+            "carbyne-cli -> go-srv [X25519MLKEM768 + Ed25519 + ALPN h2 + KU + 64KiB]",
             c_ed,
             "pq",
             "group=X25519MLKEM768",
         ),
         (
-            "rcore-cli -> go-srv [HRR -> X25519 + ECDSA-P256]",
+            "carbyne-cli -> go-srv [HRR -> X25519 + ECDSA-P256]",
             c_p256,
             "x25519",
             "group=X25519",
         ),
         (
-            "rcore-cli -> go-srv [X25519MLKEM768 + RSA-2048 PSS]",
+            "carbyne-cli -> go-srv [X25519MLKEM768 + RSA-2048 PSS]",
             c_rsa,
             "pq",
             "group=X25519MLKEM768",
@@ -1361,7 +1365,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
             srv.kill()
             srv.wait()
 
-    # 2b. rcore-tls client --resume -> Go crypto/tls server (2 connections)
+    # 2b. carbyne-tls client --resume -> Go crypto/tls server (2 connections)
     srv_go_res = subprocess.Popen(
         [
             str(go_bin),
@@ -1385,7 +1389,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
         text=True,
     )
     try:
-        addr_go_res = _read_listen_addr(srv_go_res, "rcore-cli --resume -> go-srv")
+        addr_go_res = _read_listen_addr(srv_go_res, "carbyne-cli --resume -> go-srv")
         cli_go_res = subprocess.run(
             [
                 str(tools.interop),
@@ -1408,16 +1412,16 @@ def _gate2_go(tools: Tools, work: Path) -> None:
         )
         if cli_go_res.returncode != 0 or "resumed=1" not in cli_go_res.stdout:
             raise ScriptError(
-                f"rcore-cli --resume -> go-srv failed:\n{cli_go_res.stdout}\n{cli_go_res.stderr}"
+                f"carbyne-cli --resume -> go-srv failed:\n{cli_go_res.stdout}\n{cli_go_res.stderr}"
             )
-        print("  PASS: rcore-cli --resume -> go-srv [1-RTT psk_dhe_ke X25519MLKEM768]")
+        print("  PASS: carbyne-cli --resume -> go-srv [1-RTT psk_dhe_ke X25519MLKEM768]")
     finally:
         if srv_go_res.poll() is None:
             srv_go_res.kill()
             srv_go_res.wait()
 
-    # 2c. Go crypto/tls client (with LRUClientSessionCache resumption) -> rcore-tls server
-    ca_out = work / "rcore_go_srv_ca.pem"
+    # 2c. Go crypto/tls client (with LRUClientSessionCache resumption) -> carbyne-tls server
+    ca_out = work / "carbyne_go_srv_ca.pem"
     srv = subprocess.Popen(
         [
             str(tools.interop),
@@ -1437,7 +1441,7 @@ def _gate2_go(tools: Tools, work: Path) -> None:
         text=True,
     )
     try:
-        addr = _read_listen_addr(srv, "go-cli -> rcore-srv")
+        addr = _read_listen_addr(srv, "go-cli -> carbyne-srv")
         cli = subprocess.run(
             [
                 str(go_bin),
@@ -1467,17 +1471,17 @@ def _gate2_go(tools: Tools, work: Path) -> None:
             or "SERVER_OK" not in srv_out
         ):
             raise ScriptError(
-                f"go-cli -> rcore-srv failed:\ncli: {cli.stdout}\n{cli.stderr}\n"
+                f"go-cli -> carbyne-srv failed:\ncli: {cli.stdout}\n{cli.stderr}\n"
                 f"srv: {srv_out}\n{srv_err}"
             )
-        print("  PASS: go-cli (-resume) -> rcore-srv [1-RTT psk_dhe_ke X25519MLKEM768 + 64KiB]")
+        print("  PASS: go-cli (-resume) -> carbyne-srv [1-RTT psk_dhe_ke X25519MLKEM768 + 64KiB]")
     finally:
         if srv.poll() is None:
             srv.kill()
             srv.wait()
 
 
-def _gate3a_rcore_cli_vs_python_srv(tools: Tools, certs: CertBundle) -> None:
+def _gate3a_carbyne_cli_vs_python_srv(tools: Tools, certs: CertBundle) -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(certfile=str(certs.chain_pem), keyfile=str(certs.key_pem))
@@ -1527,15 +1531,15 @@ def _gate3a_rcore_cli_vs_python_srv(tools: Tools, certs: CertBundle) -> None:
     t.join(timeout=5)
     if cli.returncode != 0 or "CLIENT_OK" not in cli.stdout or srv_err:
         raise ScriptError(
-            f"rcore-cli -> python-ssl-srv failed (exit {cli.returncode}):\n"
+            f"carbyne-cli -> python-ssl-srv failed (exit {cli.returncode}):\n"
             f"{cli.stdout}\n{cli.stderr}\nsrv_err={srv_err}"
         )
     hs = next((ln for ln in cli.stdout.splitlines() if ln.startswith("HANDSHAKE ")), "")
-    print(f"  PASS: rcore-cli -> python-ssl-srv [64KiB + ALPN h2] ({hs})")
+    print(f"  PASS: carbyne-cli -> python-ssl-srv [64KiB + ALPN h2] ({hs})")
 
 
-def _gate3b_python_cli_vs_rcore_srv(tools: Tools, work: Path) -> None:
-    ca_out = work / "rcore_py_srv_ca.pem"
+def _gate3b_python_cli_vs_carbyne_srv(tools: Tools, work: Path) -> None:
+    ca_out = work / "carbyne_py_srv_ca.pem"
     srv = subprocess.Popen(
         [
             str(tools.interop),
@@ -1555,14 +1559,14 @@ def _gate3b_python_cli_vs_rcore_srv(tools: Tools, work: Path) -> None:
         text=True,
     )
     try:
-        host_port = _read_listen_addr(srv, "python-ssl-cli -> rcore-srv")
+        host_port = _read_listen_addr(srv, "python-ssl-cli -> carbyne-srv")
         host, port_s = host_port.rsplit(":", 1)
 
         cli_ctx = ssl.create_default_context(cafile=str(ca_out))
         cli_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         cli_ctx.check_hostname = True
         cli_ctx.set_alpn_protocols(["http/1.1"])
-        payload = (b"PYTHON_3_14_SSL_TO_RCORE_TLS_" * 2048)[:65536]
+        payload = (b"PYTHON_3_14_SSL_TO_CARBYNE_TLS_" * 2048)[:65536]
         saved_session = None
         for attempt in range(2):
             with (
@@ -1577,7 +1581,7 @@ def _gate3b_python_cli_vs_rcore_srv(tools: Tools, work: Path) -> None:
                     raise ScriptError("Python ssl expected session_reused == True on attempt 1")
                 alpn = tls.selected_alpn_protocol()
                 if alpn != "http/1.1":
-                    raise ScriptError(f"unexpected ALPN from rcore-tls: {alpn!r}")
+                    raise ScriptError(f"unexpected ALPN from carbyne-tls: {alpn!r}")
                 recvd = bytearray()
                 for off in range(0, len(payload), 4096):
                     chunk = payload[off : off + 4096]
@@ -1585,7 +1589,7 @@ def _gate3b_python_cli_vs_rcore_srv(tools: Tools, work: Path) -> None:
                     while len(recvd) < off + len(chunk):
                         part = tls.recv(4096)
                         if not part:
-                            raise ScriptError("unexpected EOF from rcore-tls server")
+                            raise ScriptError("unexpected EOF from carbyne-tls server")
                         recvd.extend(part)
                 if bytes(recvd) != payload:
                     raise ScriptError("Python ssl echo mismatch")
@@ -1593,10 +1597,13 @@ def _gate3b_python_cli_vs_rcore_srv(tools: Tools, work: Path) -> None:
                 tls.unwrap()
         srv_out, srv_err_s = srv.communicate(timeout=10)
         if srv.returncode != 0 or "SERVER_OK" not in srv_out or "resumed=1" not in srv_out:
-            raise ScriptError(f"rcore-tls server failed for Python client:\n{srv_out}\n{srv_err_s}")
+            raise ScriptError(
+                f"carbyne-tls server failed for Python client:\n{srv_out}\n{srv_err_s}"
+            )
         hs_srv = [ln for ln in srv_out.splitlines() if ln.startswith("HANDSHAKE ")][-1]
         print(
-            f"  PASS: python-ssl-cli -> rcore-srv [64KiB + ALPN http/1.1 + 1-RTT resume] ({hs_srv})"
+            "  PASS: python-ssl-cli -> carbyne-srv "
+            f"[64KiB + ALPN http/1.1 + 1-RTT resume] ({hs_srv})"
         )
     finally:
         if srv.poll() is None:
@@ -1609,8 +1616,8 @@ def _gate3_python_ssl(tools: Tools, work: Path) -> None:
         f"[Gate 3] Python {platform.python_version()} `ssl` bidirectional live TLS 1.3 interop..."
     )
     c_ed = _gen_openssl_chain(tools, work, CertSpec("py_ed", "ED25519"))
-    _gate3a_rcore_cli_vs_python_srv(tools, c_ed)
-    _gate3b_python_cli_vs_rcore_srv(tools, work)
+    _gate3a_carbyne_cli_vs_python_srv(tools, c_ed)
+    _gate3b_python_cli_vs_carbyne_srv(tools, work)
 
 
 def _arm64_tls_memcheck_cmd(arm64_bin: Path) -> tuple[list[str], dict[str, str]]:
@@ -1625,7 +1632,7 @@ def _arm64_tls_memcheck_cmd(arm64_bin: Path) -> tuple[list[str], dict[str, str]]
         ], env
 
     qemu_arm = require_tool("qemu-aarch64")
-    vg_dir = require_env_path("RCORE_ARM64_VALGRIND_DIR")
+    vg_dir = require_env_path("CARBYNE_ARM64_VALGRIND_DIR")
     vg_lib = vg_dir / "libexec" / "valgrind"
     vg_bin = vg_dir / "bin" / "valgrind"
     memcheck = vg_lib / "memcheck-arm64-linux"
@@ -1716,16 +1723,16 @@ def _build_http_server_bin() -> Path:
             "build",
             "--release",
             "-p",
-            "rcore-http",
+            "carbyne-http",
             "--target",
             HOST_TARGET,
             "--bin",
-            "rcore_http_server",
+            "carbyne_http_server",
         ]
     )
-    bin_path = REPO_ROOT / "target" / HOST_TARGET / "release" / "rcore_http_server"
+    bin_path = REPO_ROOT / "target" / HOST_TARGET / "release" / "carbyne_http_server"
     if not bin_path.is_file():
-        raise ScriptError(f"missing rcore_http_server binary at {bin_path}")
+        raise ScriptError(f"missing carbyne_http_server binary at {bin_path}")
     return bin_path
 
 
@@ -1759,13 +1766,13 @@ def _gate5a_python_https(port: int, ca_pem: Path) -> None:
             raise ScriptError(f"expected 403 from --allow-cidr LPM check, got {r3.status}")
     finally:
         conn.close()
-    print("  PASS: python-https -> rcore_http_server [PQ TLS 1.3 + HTTP/1.1 + IpPrefixTrie 403]")
+    print("  PASS: python-https -> carbyne_http_server [PQ TLS 1.3 + HTTP/1.1 + IpPrefixTrie 403]")
 
 
 def _gate5b_go_http2(tools: Tools, work: Path, port: int, ca_pem: Path) -> None:
     go_dir = work / "go_https"
     go_dir.mkdir(exist_ok=True)
-    (go_dir / "go.mod").write_text("module rcore_https_check\n\ngo 1.24\n", encoding="utf-8")
+    (go_dir / "go.mod").write_text("module carbyne_https_check\n\ngo 1.24\n", encoding="utf-8")
     (go_dir / "main.go").write_text(
         """package main
 
@@ -1851,14 +1858,15 @@ func main() {
     if go_res.returncode != 0 or "GO_HTTPS_OK" not in go_res.stdout:
         msg = f"Go HTTPS/2 check failed (rc={go_res.returncode}):\n{go_res.stdout}\n{go_res.stderr}"
         raise ScriptError(msg)
-    print(f"  PASS: go-http2 -> rcore_http_server [{go_res.stdout.strip()}]")
+    print(f"  PASS: go-http2 -> carbyne_http_server [{go_res.stdout.strip()}]")
 
 
 def _gate5_live_https_server(tools: Tools, work: Path) -> None:
     print(
-        "[Gate 5] Live PQ-first HTTPS (`rcore_http_server --tls`) interop vs Go HTTP/2 & Python..."
+        "[Gate 5] Live PQ-first HTTPS (`carbyne_http_server --tls`) "
+        "interop vs Go HTTP/2 & Python..."
     )
-    ca_pem = work / "rcore_http_ca.pem"
+    ca_pem = work / "carbyne_http_ca.pem"
     srv = subprocess.Popen(
         [
             str(tools.http_server),
@@ -1878,12 +1886,14 @@ def _gate5_live_https_server(tools: Tools, work: Path) -> None:
     )
     try:
         if srv.stdout is None:
-            raise ScriptError("rcore_http_server stdout pipe unavailable")
+            raise ScriptError("carbyne_http_server stdout pipe unavailable")
         line = srv.stdout.readline().strip()
-        prefix = "rcore_http_server listening on https://127.0.0.1:"
+        prefix = "carbyne_http_server listening on https://127.0.0.1:"
         if not line.startswith(prefix):
             err = srv.stderr.read() if srv.stderr else ""
-            raise ScriptError(f"rcore_http_server failed to start: stdout={line!r} stderr={err!r}")
+            raise ScriptError(
+                f"carbyne_http_server failed to start: stdout={line!r} stderr={err!r}"
+            )
         port = int(line.removeprefix(prefix))
 
         _gate5a_python_https(port, ca_pem)
@@ -1892,9 +1902,9 @@ def _gate5_live_https_server(tools: Tools, work: Path) -> None:
         srv.send_signal(signal.SIGTERM)
         _, srv_err = srv.communicate(timeout=10)
         if srv.returncode != 0:
-            msg = f"rcore_http_server failed graceful SIGTERM (rc={srv.returncode}):\n{srv_err}"
+            msg = f"carbyne_http_server failed graceful SIGTERM (rc={srv.returncode}):\n{srv_err}"
             raise ScriptError(msg)
-        print("  PASS: rcore_http_server graceful SIGTERM drain (rc=0)")
+        print("  PASS: carbyne_http_server graceful SIGTERM drain (rc=0)")
     finally:
         if srv.poll() is None:
             srv.kill()
@@ -1932,7 +1942,7 @@ def main() -> int:
         arm64_interop=arm64_interop_bin,
         http_server=_build_http_server_bin(),
     )
-    with tempfile.TemporaryDirectory(prefix="rcore_tls_interop_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="carbyne_tls_interop_") as tmp:
         work = Path(tmp)
         _gate1_openssl(tools, work)
         _gate2_go(tools, work)

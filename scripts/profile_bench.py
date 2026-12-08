@@ -3,15 +3,15 @@
 # requires-python = "==3.14.*"
 # dependencies = []
 # ///
-"""Build and run or `microscope`-profile an `rcore` benchmark with frame pointers & DWARF.
+"""Build and run or `microscope`-profile an `carbyne` benchmark with frame pointers & DWARF.
 
 Examples:
   just profile
-  just profile rcore-crypto
-  just profile rcore-crypto crypto_bench --print-bin
-  just profile rcore-crypto --record /tmp/crypto.usprof -- --filter aes256_gcm
-  just profile rcore-crypto --record /tmp/new.usprof --base /tmp/old.usprof
-  just profile rcore-crypto --record /tmp/aes.usprof --disassemble vaes_gcm_stitch
+  just profile carbyne-crypto
+  just profile carbyne-crypto crypto_bench --print-bin
+  just profile carbyne-crypto --record /tmp/crypto.usprof -- --filter aes256_gcm
+  just profile carbyne-crypto --record /tmp/new.usprof --base /tmp/old.usprof
+  just profile carbyne-crypto --record /tmp/aes.usprof --disassemble vaes_gcm_stitch
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ DEFAULT_EVENTS: Final[str] = "cycles,instructions,branch-misses,cache-misses"
 
 @dataclass(slots=True)
 class ProfileOptions:
-    crate: str = "rcore-sim"
+    crate: str = "carbyne-sim"
     bench: str | None = None
     target_kind: str = "bench"
     record_out: Path | None = None
@@ -130,7 +130,7 @@ def _usage() -> str:
     return (
         "Usage: just profile [CRATE] [BENCH] [OPTIONS] [-- BENCH_ARGS...]\n\n"
         "Target selection:\n"
-        "  CRATE                    Workspace crate (default: rcore-sim)\n"
+        "  CRATE                    Workspace crate (default: carbyne-sim)\n"
         "  BENCH                    Benchmark target (auto-detected if crate has one bench)\n"
         "  --crate <CRATE>          Explicit crate name\n"
         "  --bench <NAME>           Explicit [[bench]] target\n"
@@ -255,7 +255,12 @@ def _parse_cli(argv: list[str]) -> ProfileOptions | None:  # noqa: C901, PLR0912
         elif not explicit_target:
             opts.bench = positionals[0]
 
-    if opts.crate == "rcore-sim" and opts.bench is None and not positionals and not explicit_crate:
+    if (
+        opts.crate == "carbyne-sim"
+        and opts.bench is None
+        and not positionals
+        and not explicit_crate
+    ):
         opts.bench = "rt_bench"
 
     return opts
@@ -333,7 +338,7 @@ def _resolve_cpu(cpu_spec: str) -> str | None:
 
 def _run_direct(exe: Path, bench_args: list[str], pinned_cpu: str | None) -> int:
     env = os.environ.copy()
-    env.setdefault("RCORE_BENCH", "full")
+    env.setdefault("CARBYNE_BENCH", "full")
     if pinned_cpu is not None and hasattr(os, "sched_setaffinity"):
         try:
             cpus = {int(part) for part in pinned_cpu.split(",")}
@@ -412,7 +417,7 @@ def _run_microscope(
     rec_cmd.extend(["--", str(exe), *opts.bench_args])
 
     env = os.environ.copy()
-    env.setdefault("RCORE_BENCH", "full")
+    env.setdefault("CARBYNE_BENCH", "full")
     proc = subprocess.run(rec_cmd, cwd=REPO_ROOT, env=env, check=False)
     if proc.returncode != 0:
         return proc.returncode

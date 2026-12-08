@@ -16,5 +16,5 @@ timed() {
 timed default-shell bash ./scripts/with-nix-env.sh default just true
 # A small package builds the Miri sysroot with run_miri.py's environment.
 timed miri-sysroot bash ./scripts/with-nix-env.sh miri cargo-miri \
-    uv run --no-project --script ./scripts/run_miri.py --package rcore-time
+    uv run --no-project --script ./scripts/run_miri.py --package carbyne-time
 timed build bash ./scripts/with-nix-env.sh default just just build

@@ -1,0 +1,33 @@
+[package]
+name = "carbyne-io"
+description = "OS-independent batch completion I/O primitives, Lease-owned DMA buffers, and Zombie cancellation safety"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+carbyne-sys = { workspace = true }
+carbyne-alloc = { workspace = true }
+carbyne-collections = { workspace = true }
+carbyne-bytes = { workspace = true }
+carbyne-net = { workspace = true }
+carbyne-path = { workspace = true }
+
+[[test]]
+name = "io_suite"
+harness = false
+
+[lints]
+workspace = true

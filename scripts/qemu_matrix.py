@@ -89,8 +89,8 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
-mkdir -p /tmp/rcore_full
-mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/rcore_full
+mkdir -p /tmp/carbyne_full
+mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/carbyne_full
 /bin/busybox ip link set lo up 2>/dev/null \\
     || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
@@ -106,104 +106,104 @@ CPU_MODEL="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs || echo 
 CPU_FLAGS="$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2- || true)"
 echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 
-/opt/rcore/minimal_entry
-[ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
-[ "$(/opt/rcore/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
-[ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
-[ "$(/opt/rcore/math_suite)" = "math_suite ok" ]
-[ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
-[ "$(/opt/rcore/collections_ext_suite)" = "collections_ext_suite ok" ]
-[ "$(/opt/rcore/hash_suite)" = "hash_suite ok" ]
-[ "$(/opt/rcore/text_suite)" = "text_suite ok" ]
-[ "$(/opt/rcore/encoding_suite)" = "encoding_suite ok" ]
-[ "$(/opt/rcore/compress_suite)" = "compress_suite ok" ]
-[ "$(/opt/rcore/crypto_suite)" = "crypto_suite ok" ]
-[ "$(/opt/rcore/ops_suite)" = "ops_suite ok" ]
-[ "$(/opt/rcore/debug_suite)" = "debug_suite ok" ]
-[ "$(/opt/rcore/cli_suite)" = "cli_suite ok" ]
-[ "$(/opt/rcore/net_suite)" = "net_suite ok" ]
-[ "$(/opt/rcore/dns_suite)" = "dns_suite ok" ]
-[ "$(/opt/rcore/tls_suite)" = "tls_suite ok" ]
-[ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
-[ "$(/opt/rcore/storage_suite)" = "storage_suite ok" ]
-[ "$(/opt/rcore/storage_dst_suite)" = "storage_dst_suite ok" ]
-[ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
-[ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
-[ "$(/opt/rcore/io_suite)" = "io_suite ok" ]
-[ "$(/opt/rcore/rt_executor_suite)" = "rt_executor_suite ok" ]
-[ "$(/opt/rcore/sim_suite)" = "sim_suite ok" ]
-[ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
-[ "$(/opt/rcore/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
+/opt/carbyne/minimal_entry
+[ "$(/opt/carbyne/startup_and_mem)" = "startup_and_mem ok" ]
+[ "$(/opt/carbyne/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
+[ "$(/opt/carbyne/alloc_suite)" = "alloc_suite ok" ]
+[ "$(/opt/carbyne/math_suite)" = "math_suite ok" ]
+[ "$(/opt/carbyne/collections_suite)" = "collections_suite ok" ]
+[ "$(/opt/carbyne/collections_ext_suite)" = "collections_ext_suite ok" ]
+[ "$(/opt/carbyne/hash_suite)" = "hash_suite ok" ]
+[ "$(/opt/carbyne/text_suite)" = "text_suite ok" ]
+[ "$(/opt/carbyne/encoding_suite)" = "encoding_suite ok" ]
+[ "$(/opt/carbyne/compress_suite)" = "compress_suite ok" ]
+[ "$(/opt/carbyne/crypto_suite)" = "crypto_suite ok" ]
+[ "$(/opt/carbyne/ops_suite)" = "ops_suite ok" ]
+[ "$(/opt/carbyne/debug_suite)" = "debug_suite ok" ]
+[ "$(/opt/carbyne/cli_suite)" = "cli_suite ok" ]
+[ "$(/opt/carbyne/net_suite)" = "net_suite ok" ]
+[ "$(/opt/carbyne/dns_suite)" = "dns_suite ok" ]
+[ "$(/opt/carbyne/tls_suite)" = "tls_suite ok" ]
+[ "$(/opt/carbyne/http_suite)" = "http_suite ok" ]
+[ "$(/opt/carbyne/storage_suite)" = "storage_suite ok" ]
+[ "$(/opt/carbyne/storage_dst_suite)" = "storage_dst_suite ok" ]
+[ "$(/opt/carbyne/determinism_suite)" = "determinism_suite ok" ]
+[ "$(/opt/carbyne/domain_suite)" = "domain_suite ok" ]
+[ "$(/opt/carbyne/io_suite)" = "io_suite ok" ]
+[ "$(/opt/carbyne/rt_executor_suite)" = "rt_executor_suite ok" ]
+[ "$(/opt/carbyne/sim_suite)" = "sim_suite ok" ]
+[ "$(/opt/carbyne/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
+[ "$(/opt/carbyne/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
 CMDLINE="$(cat /proc/cmdline)"
 case " $CMDLINE " in
-    *" rcore_full_uring=1 "*)
-        [ "$(/opt/rcore/uring_torture_suite)" = "uring_torture_suite ok" ]
-        [ "$(/opt/rcore/smp_suite)" = "smp_suite ok" ]
-        [ "$(/opt/rcore/process_signal_cli_suite)" = "process_signal_cli_suite ok" ]
-        [ "$(/opt/rcore/e2e_flagship_suite)" = "e2e_flagship_suite ok" ]
+    *" carbyne_full_uring=1 "*)
+        [ "$(/opt/carbyne/uring_torture_suite)" = "uring_torture_suite ok" ]
+        [ "$(/opt/carbyne/smp_suite)" = "smp_suite ok" ]
+        [ "$(/opt/carbyne/process_signal_cli_suite)" = "process_signal_cli_suite ok" ]
+        [ "$(/opt/carbyne/e2e_flagship_suite)" = "e2e_flagship_suite ok" ]
         ;;
     *)
-        [ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
-        [ "$(/opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
-        [ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
-        [ "$(/opt/rcore/e2e_flagship_suite --quick-vm)" = "e2e_flagship_suite ok" ]
+        [ "$(/opt/carbyne/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
+        [ "$(/opt/carbyne/smp_suite --quick-vm)" = "smp_suite ok" ]
+        [ "$(/opt/carbyne/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
+        [ "$(/opt/carbyne/e2e_flagship_suite --quick-vm)" = "e2e_flagship_suite ok" ]
         ;;
 esac
-[ "$(/opt/rcore/probe_debug)" = "entrypoint_abi_probe ok" ]
+[ "$(/opt/carbyne/probe_debug)" = "entrypoint_abi_probe ok" ]
 OUT="$(
-    RCORE_EXPECT_ENV=vm_env_val RCORE_PROBE_VAR=vm_env_val RCORE_REQUIRE_ARG=vm_arg_val \\
-        /opt/rcore/probe_release --expect-arg vm_arg_val
+    CARBYNE_EXPECT_ENV=vm_env_val CARBYNE_PROBE_VAR=vm_env_val CARBYNE_REQUIRE_ARG=vm_arg_val \\
+        /opt/carbyne/probe_release --expect-arg vm_arg_val
 )"
 [ "$OUT" = "entrypoint_abi_probe ok" ]
 
 set +e
-/opt/rcore/probe_release --exit-code 42 >/tmp/probe42.out
+/opt/carbyne/probe_release --exit-code 42 >/tmp/probe42.out
 RC=$?
 set -e
 [ "$RC" -eq 42 ]
 [ "$(cat /tmp/probe42.out)" = "entrypoint_abi_probe ok" ]
 
-[ "$(/opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
+[ "$(/opt/carbyne/kernel_edge_runner)" = "kernel_edge_runner ok" ]
 
 OUT="$(
     setuidgid 1000:1000 env \\
-        RCORE_EXPECT_ENV=u1000 RCORE_PROBE_VAR=u1000 RCORE_REQUIRE_ARG=a1000 \\
-        /opt/rcore/probe_release --expect-arg a1000
+        CARBYNE_EXPECT_ENV=u1000 CARBYNE_PROBE_VAR=u1000 CARBYNE_REQUIRE_ARG=a1000 \\
+        /opt/carbyne/probe_release --expect-arg a1000
 )"
 [ "$OUT" = "entrypoint_abi_probe ok" ]
-[ "$(setuidgid 1000:1000 /opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
-[ "$(setuidgid 1000:1000 /opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
-[ "$(setuidgid 1000:1000 /opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
-OUT="$(setuidgid 1000:1000 /opt/rcore/process_signal_cli_suite --quick-vm)"
+[ "$(setuidgid 1000:1000 /opt/carbyne/kernel_edge_runner)" = "kernel_edge_runner ok" ]
+[ "$(setuidgid 1000:1000 /opt/carbyne/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
+[ "$(setuidgid 1000:1000 /opt/carbyne/smp_suite --quick-vm)" = "smp_suite ok" ]
+OUT="$(setuidgid 1000:1000 /opt/carbyne/process_signal_cli_suite --quick-vm)"
 [ "$OUT" = "process_signal_cli_suite ok" ]
-OUT="$(setuidgid 1000:1000 /opt/rcore/e2e_flagship_suite --quick-vm)"
+OUT="$(setuidgid 1000:1000 /opt/carbyne/e2e_flagship_suite --quick-vm)"
 [ "$OUT" = "e2e_flagship_suite ok" ]
 
 case " $CMDLINE " in
-    *" rcore_expect_la57=1 "*)
+    *" carbyne_expect_la57=1 "*)
         echo "$CPU_FLAGS" | grep -qw la57
         echo "LA57_VERIFIED=1"
         ;;
 esac
 case " $CMDLINE " in
-    *" rcore_isa=v2 "*)
-        [ "$(/opt/rcore/probe_v2)" = "entrypoint_abi_probe ok" ]
+    *" carbyne_isa=v2 "*)
+        [ "$(/opt/carbyne/probe_v2)" = "entrypoint_abi_probe ok" ]
         ;;
-    *" rcore_isa=v3 "*)
-        [ "$(/opt/rcore/probe_v2)" = "entrypoint_abi_probe ok" ]
-        [ "$(/opt/rcore/probe_v3)" = "entrypoint_abi_probe ok" ]
+    *" carbyne_isa=v3 "*)
+        [ "$(/opt/carbyne/probe_v2)" = "entrypoint_abi_probe ok" ]
+        [ "$(/opt/carbyne/probe_v3)" = "entrypoint_abi_probe ok" ]
         ;;
-    *" rcore_isa=v4 "*)
-        [ "$(/opt/rcore/probe_v2)" = "entrypoint_abi_probe ok" ]
-        [ "$(/opt/rcore/probe_v3)" = "entrypoint_abi_probe ok" ]
+    *" carbyne_isa=v4 "*)
+        [ "$(/opt/carbyne/probe_v2)" = "entrypoint_abi_probe ok" ]
+        [ "$(/opt/carbyne/probe_v3)" = "entrypoint_abi_probe ok" ]
         if echo "$CPU_FLAGS" | grep -qw avx512f; then
-            [ "$(/opt/rcore/probe_v4)" = "entrypoint_abi_probe ok" ]
+            [ "$(/opt/carbyne/probe_v4)" = "entrypoint_abi_probe ok" ]
             echo "AVX512_EXECUTED=1"
         fi
         ;;
 esac
 
-echo "RCORE_VM_PASS"
+echo "CARBYNE_VM_PASS"
 /bin/busybox usleep 50000 2>/dev/null || sleep 1
 echo o > /proc/sysrq-trigger
 sleep 2
@@ -215,8 +215,8 @@ set -euo pipefail
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 /bin/busybox mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
-/bin/busybox mkdir -p /tmp/rcore_full
-/bin/busybox mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/rcore_full
+/bin/busybox mkdir -p /tmp/carbyne_full
+/bin/busybox mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/carbyne_full
 /bin/busybox ip link set lo up 2>/dev/null \\
     || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
@@ -224,46 +224,47 @@ if [[ -w /proc/sys/debug/exception-trace ]]; then
     echo 0 > /proc/sys/debug/exception-trace
 fi
 echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
-[[ "$(/opt/rcore/startup_and_mem)" == "startup_and_mem ok" ]]
-[[ "$(/opt/rcore/cpu_and_invariant_suite)" == "cpu_and_invariant_suite ok" ]]
-[[ "$(/opt/rcore/alloc_suite)" == "alloc_suite ok" ]]
-[[ "$(/opt/rcore/math_suite)" == "math_suite ok" ]]
-[[ "$(/opt/rcore/collections_suite)" == "collections_suite ok" ]]
-[[ "$(/opt/rcore/collections_ext_suite)" == "collections_ext_suite ok" ]]
-[[ "$(/opt/rcore/hash_suite)" == "hash_suite ok" ]]
-[[ "$(/opt/rcore/text_suite)" == "text_suite ok" ]]
-[[ "$(/opt/rcore/encoding_suite)" == "encoding_suite ok" ]]
-[[ "$(/opt/rcore/compress_suite)" == "compress_suite ok" ]]
-[[ "$(/opt/rcore/crypto_suite)" == "crypto_suite ok" ]]
-[[ "$(/opt/rcore/ops_suite)" == "ops_suite ok" ]]
-[[ "$(/opt/rcore/debug_suite)" == "debug_suite ok" ]]
-[[ "$(/opt/rcore/cli_suite)" == "cli_suite ok" ]]
-[[ "$(/opt/rcore/net_suite)" == "net_suite ok" ]]
-[[ "$(/opt/rcore/dns_suite)" == "dns_suite ok" ]]
-[[ "$(/opt/rcore/tls_suite)" == "tls_suite ok" ]]
-[[ "$(/opt/rcore/http_suite)" == "http_suite ok" ]]
-[[ "$(/opt/rcore/storage_suite)" == "storage_suite ok" ]]
-[[ "$(/opt/rcore/storage_dst_suite)" == "storage_dst_suite ok" ]]
-[[ "$(/opt/rcore/determinism_suite)" == "determinism_suite ok" ]]
-[[ "$(/opt/rcore/domain_suite)" == "domain_suite ok" ]]
-[[ "$(/opt/rcore/io_suite)" == "io_suite ok" ]]
-[[ "$(/opt/rcore/rt_executor_suite)" == "rt_executor_suite ok" ]]
-[[ "$(/opt/rcore/sim_suite)" == "sim_suite ok" ]]
-[[ "$(/opt/rcore/sim_nemesis_gauntlet)" == "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]]
-[[ "$(/opt/rcore/rt_conformance_suite)" == "rt_conformance_suite ok (76/76 scenarios)" ]]
-[[ "$(/opt/rcore/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
-[[ "$(/opt/rcore/smp_suite --quick-vm)" == "smp_suite ok" ]]
-[[ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" == "process_signal_cli_suite ok" ]]
-[[ "$(/opt/rcore/e2e_flagship_suite --quick-vm)" == "e2e_flagship_suite ok" ]]
+[[ "$(/opt/carbyne/startup_and_mem)" == "startup_and_mem ok" ]]
+[[ "$(/opt/carbyne/cpu_and_invariant_suite)" == "cpu_and_invariant_suite ok" ]]
+[[ "$(/opt/carbyne/alloc_suite)" == "alloc_suite ok" ]]
+[[ "$(/opt/carbyne/math_suite)" == "math_suite ok" ]]
+[[ "$(/opt/carbyne/collections_suite)" == "collections_suite ok" ]]
+[[ "$(/opt/carbyne/collections_ext_suite)" == "collections_ext_suite ok" ]]
+[[ "$(/opt/carbyne/hash_suite)" == "hash_suite ok" ]]
+[[ "$(/opt/carbyne/text_suite)" == "text_suite ok" ]]
+[[ "$(/opt/carbyne/encoding_suite)" == "encoding_suite ok" ]]
+[[ "$(/opt/carbyne/compress_suite)" == "compress_suite ok" ]]
+[[ "$(/opt/carbyne/crypto_suite)" == "crypto_suite ok" ]]
+[[ "$(/opt/carbyne/ops_suite)" == "ops_suite ok" ]]
+[[ "$(/opt/carbyne/debug_suite)" == "debug_suite ok" ]]
+[[ "$(/opt/carbyne/cli_suite)" == "cli_suite ok" ]]
+[[ "$(/opt/carbyne/net_suite)" == "net_suite ok" ]]
+[[ "$(/opt/carbyne/dns_suite)" == "dns_suite ok" ]]
+[[ "$(/opt/carbyne/tls_suite)" == "tls_suite ok" ]]
+[[ "$(/opt/carbyne/http_suite)" == "http_suite ok" ]]
+[[ "$(/opt/carbyne/storage_suite)" == "storage_suite ok" ]]
+[[ "$(/opt/carbyne/storage_dst_suite)" == "storage_dst_suite ok" ]]
+[[ "$(/opt/carbyne/determinism_suite)" == "determinism_suite ok" ]]
+[[ "$(/opt/carbyne/domain_suite)" == "domain_suite ok" ]]
+[[ "$(/opt/carbyne/io_suite)" == "io_suite ok" ]]
+[[ "$(/opt/carbyne/rt_executor_suite)" == "rt_executor_suite ok" ]]
+[[ "$(/opt/carbyne/sim_suite)" == "sim_suite ok" ]]
+[[ "$(/opt/carbyne/sim_nemesis_gauntlet)" == "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]]
+[[ "$(/opt/carbyne/rt_conformance_suite)" == "rt_conformance_suite ok (76/76 scenarios)" ]]
+[[ "$(/opt/carbyne/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
+[[ "$(/opt/carbyne/smp_suite --quick-vm)" == "smp_suite ok" ]]
+[[ "$(/opt/carbyne/process_signal_cli_suite --quick-vm)" == "process_signal_cli_suite ok" ]]
+[[ "$(/opt/carbyne/e2e_flagship_suite --quick-vm)" == "e2e_flagship_suite ok" ]]
 OUT="$(
-    RCORE_EXPECT_ENV=gnu_glibc RCORE_PROBE_VAR=gnu_glibc RCORE_REQUIRE_ARG=gnu_arg \\
-        /opt/rcore/probe_release --expect-arg gnu_arg
+    CARBYNE_EXPECT_ENV=gnu_glibc CARBYNE_PROBE_VAR=gnu_glibc CARBYNE_REQUIRE_ARG=gnu_arg \\
+        /opt/carbyne/probe_release --expect-arg gnu_arg
 )"
 [[ "$OUT" == "entrypoint_abi_probe ok" ]]
-[[ "$(/opt/rcore/kernel_edge_runner)" == "kernel_edge_runner ok" ]]
-[[ "$(/bin/chroot --userspec=1000:1000 / /opt/rcore/probe_release)" == "entrypoint_abi_probe ok" ]]
+[[ "$(/opt/carbyne/kernel_edge_runner)" == "kernel_edge_runner ok" ]]
+CHROOT_OUT="$(/bin/chroot --userspec=1000:1000 / /opt/carbyne/probe_release)"
+[[ "$CHROOT_OUT" == "entrypoint_abi_probe ok" ]]
 
-echo "RCORE_GNU_OS_PASS"
+echo "CARBYNE_GNU_OS_PASS"
 /bin/busybox usleep 50000 2>/dev/null || /bin/sleep 1
 echo o > /proc/sysrq-trigger
 /bin/sleep 2
@@ -275,8 +276,8 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
-mkdir -p /tmp/rcore_full
-mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/rcore_full
+mkdir -p /tmp/carbyne_full
+mount -t tmpfs -o mode=1777,size=64k tmpfs /tmp/carbyne_full
 /bin/busybox ip link set lo up 2>/dev/null \\
     || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
 
@@ -284,52 +285,52 @@ if [ -w /proc/sys/debug/exception-trace ]; then
     echo 0 > /proc/sys/debug/exception-trace
 fi
 echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
-/opt/rcore/minimal_entry
-[ "$(/opt/rcore/startup_and_mem)" = "startup_and_mem ok" ]
-[ "$(/opt/rcore/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
-[ "$(/opt/rcore/alloc_suite)" = "alloc_suite ok" ]
-[ "$(/opt/rcore/math_suite)" = "math_suite ok" ]
-[ "$(/opt/rcore/collections_suite)" = "collections_suite ok" ]
-[ "$(/opt/rcore/collections_ext_suite)" = "collections_ext_suite ok" ]
-[ "$(/opt/rcore/hash_suite)" = "hash_suite ok" ]
-[ "$(/opt/rcore/text_suite)" = "text_suite ok" ]
-[ "$(/opt/rcore/encoding_suite)" = "encoding_suite ok" ]
-[ "$(/opt/rcore/compress_suite)" = "compress_suite ok" ]
-[ "$(/opt/rcore/crypto_suite)" = "crypto_suite ok" ]
-[ "$(/opt/rcore/ops_suite)" = "ops_suite ok" ]
-[ "$(/opt/rcore/debug_suite)" = "debug_suite ok" ]
-[ "$(/opt/rcore/cli_suite)" = "cli_suite ok" ]
-[ "$(/opt/rcore/net_suite)" = "net_suite ok" ]
-[ "$(/opt/rcore/dns_suite)" = "dns_suite ok" ]
-[ "$(/opt/rcore/tls_suite)" = "tls_suite ok" ]
-[ "$(/opt/rcore/http_suite)" = "http_suite ok" ]
-[ "$(/opt/rcore/storage_suite)" = "storage_suite ok" ]
-[ "$(/opt/rcore/storage_dst_suite)" = "storage_dst_suite ok" ]
-[ "$(/opt/rcore/determinism_suite)" = "determinism_suite ok" ]
-[ "$(/opt/rcore/domain_suite)" = "domain_suite ok" ]
-[ "$(/opt/rcore/io_suite)" = "io_suite ok" ]
-[ "$(/opt/rcore/rt_executor_suite)" = "rt_executor_suite ok" ]
-[ "$(/opt/rcore/sim_suite)" = "sim_suite ok" ]
-[ "$(/opt/rcore/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
-[ "$(/opt/rcore/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
-[ "$(/opt/rcore/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
-[ "$(/opt/rcore/smp_suite --quick-vm)" = "smp_suite ok" ]
-[ "$(/opt/rcore/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
-[ "$(/opt/rcore/e2e_flagship_suite --quick-vm)" = "e2e_flagship_suite ok" ]
+/opt/carbyne/minimal_entry
+[ "$(/opt/carbyne/startup_and_mem)" = "startup_and_mem ok" ]
+[ "$(/opt/carbyne/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
+[ "$(/opt/carbyne/alloc_suite)" = "alloc_suite ok" ]
+[ "$(/opt/carbyne/math_suite)" = "math_suite ok" ]
+[ "$(/opt/carbyne/collections_suite)" = "collections_suite ok" ]
+[ "$(/opt/carbyne/collections_ext_suite)" = "collections_ext_suite ok" ]
+[ "$(/opt/carbyne/hash_suite)" = "hash_suite ok" ]
+[ "$(/opt/carbyne/text_suite)" = "text_suite ok" ]
+[ "$(/opt/carbyne/encoding_suite)" = "encoding_suite ok" ]
+[ "$(/opt/carbyne/compress_suite)" = "compress_suite ok" ]
+[ "$(/opt/carbyne/crypto_suite)" = "crypto_suite ok" ]
+[ "$(/opt/carbyne/ops_suite)" = "ops_suite ok" ]
+[ "$(/opt/carbyne/debug_suite)" = "debug_suite ok" ]
+[ "$(/opt/carbyne/cli_suite)" = "cli_suite ok" ]
+[ "$(/opt/carbyne/net_suite)" = "net_suite ok" ]
+[ "$(/opt/carbyne/dns_suite)" = "dns_suite ok" ]
+[ "$(/opt/carbyne/tls_suite)" = "tls_suite ok" ]
+[ "$(/opt/carbyne/http_suite)" = "http_suite ok" ]
+[ "$(/opt/carbyne/storage_suite)" = "storage_suite ok" ]
+[ "$(/opt/carbyne/storage_dst_suite)" = "storage_dst_suite ok" ]
+[ "$(/opt/carbyne/determinism_suite)" = "determinism_suite ok" ]
+[ "$(/opt/carbyne/domain_suite)" = "domain_suite ok" ]
+[ "$(/opt/carbyne/io_suite)" = "io_suite ok" ]
+[ "$(/opt/carbyne/rt_executor_suite)" = "rt_executor_suite ok" ]
+[ "$(/opt/carbyne/sim_suite)" = "sim_suite ok" ]
+[ "$(/opt/carbyne/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
+[ "$(/opt/carbyne/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
+[ "$(/opt/carbyne/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
+[ "$(/opt/carbyne/smp_suite --quick-vm)" = "smp_suite ok" ]
+[ "$(/opt/carbyne/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
+[ "$(/opt/carbyne/e2e_flagship_suite --quick-vm)" = "e2e_flagship_suite ok" ]
 OUT="$(
-    RCORE_EXPECT_ENV=arm_vm RCORE_PROBE_VAR=arm_vm RCORE_REQUIRE_ARG=arm_vm_arg \\
-        /opt/rcore/probe_release --expect-arg arm_vm_arg
+    CARBYNE_EXPECT_ENV=arm_vm CARBYNE_PROBE_VAR=arm_vm CARBYNE_REQUIRE_ARG=arm_vm_arg \\
+        /opt/carbyne/probe_release --expect-arg arm_vm_arg
 )"
 [ "$OUT" = "entrypoint_abi_probe ok" ]
-[ "$(/opt/rcore/kernel_edge_runner)" = "kernel_edge_runner ok" ]
-[ "$(setuidgid 1000:1000 /opt/rcore/probe_release)" = "entrypoint_abi_probe ok" ]
+[ "$(/opt/carbyne/kernel_edge_runner)" = "kernel_edge_runner ok" ]
+[ "$(setuidgid 1000:1000 /opt/carbyne/probe_release)" = "entrypoint_abi_probe ok" ]
 
 if grep -m1 '^Features' /proc/cpuinfo | grep -qw sve; then
-    [ "$(/opt/rcore/kernel_edge_runner_sve)" = "kernel_edge_runner ok" ]
+    [ "$(/opt/carbyne/kernel_edge_runner_sve)" = "kernel_edge_runner ok" ]
     echo "ARM64_SVE_VERIFIED=1"
 fi
 
-echo "RCORE_ARM64_VM_PASS"
+echo "CARBYNE_ARM64_VM_PASS"
 /bin/busybox usleep 50000 2>/dev/null || sleep 1
 echo o > /proc/sysrq-trigger
 sleep 2
@@ -679,7 +680,7 @@ def _build_baseline_targets(qenv: QemuEnv, spec: GroupSpec) -> tuple[str, str]:
                 "--target",
                 X86_TARGET,
                 "-p",
-                "rcore-sys",
+                "carbyne-sys",
                 "--test",
                 "entrypoint_abi_probe",
                 "--message-format=json",
@@ -713,7 +714,7 @@ def _build_all_binaries(qenv: QemuEnv, work_dir: Path, spec: GroupSpec) -> Built
                 target_dir=REPO_ROOT / "target" / f"isa-x86-{lvl}",
                 rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=x86-64-{lvl}",
                 target_triple=X86_TARGET,
-                package="rcore-sys",
+                package="carbyne-sys",
                 test_name="entrypoint_abi_probe",
                 dest_path=work_dir / f"probe-x86-64-{lvl}",
             )
@@ -727,7 +728,7 @@ def _build_all_binaries(qenv: QemuEnv, work_dir: Path, spec: GroupSpec) -> Built
             target_dir=REPO_ROOT / "target" / "isa-arm-sve",
             rustflags=f"{BASE_RUSTFLAGS} -C target-cpu=neoverse-v1 -C target-feature=+sve",
             target_triple=ARM64_TARGET,
-            package="rcore",
+            package="carbyne",
             test_name="kernel_edge_runner",
             dest_path=work_dir / "kernel_edge_runner_sve",
         )
@@ -816,7 +817,7 @@ def _build_pid1_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Pa
 
 def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Path:
     rootfs = work_dir / "rootfs-musl"
-    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "opt/rcore"):
+    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "opt/carbyne"):
         (rootfs / sub).mkdir(parents=True, exist_ok=True)
 
     _copy_executable(qenv.busybox_x86, rootfs / "bin" / "busybox")
@@ -841,14 +842,14 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
     (rootfs / "etc" / "passwd").write_text(GUEST_USERS, encoding="utf-8")
     (rootfs / "etc" / "group").write_text(GUEST_GROUPS, encoding="utf-8")
 
-    rcore_dir = rootfs / "opt" / "rcore"
+    carbyne_dir = rootfs / "opt" / "carbyne"
     _copy_executable(
         require_binary(bins.dbg_x86, "entrypoint_abi_probe", context="x86_64 debug"),
-        rcore_dir / "probe_debug",
+        carbyne_dir / "probe_debug",
     )
     _copy_executable(
         require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release"),
-        rcore_dir / "probe_release",
+        carbyne_dir / "probe_release",
     )
     for suite in (
         "kernel_edge_runner",
@@ -887,10 +888,10 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
-            rcore_dir / suite,
+            carbyne_dir / suite,
         )
     for lvl in X86_ISA_LEVELS:
-        _copy_executable(bins.x86_isa_probes[lvl], rcore_dir / f"probe_{lvl}")
+        _copy_executable(bins.x86_isa_probes[lvl], carbyne_dir / f"probe_{lvl}")
 
     _write_executable_script(rootfs / "init", MUSL_X86_INIT)
     out_cpio = work_dir / "initrd-musl-x86.cpio"
@@ -920,7 +921,7 @@ def _copy_nix_closure(closure_info: Path, rootfs: Path) -> None:
 
 def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Path:
     rootfs = work_dir / "rootfs-gnu"
-    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "nix/store", "opt/rcore"):
+    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "nix/store", "opt/carbyne"):
         (rootfs / sub).mkdir(parents=True, exist_ok=True)
 
     _copy_nix_closure(qenv.gnu_closure_info, rootfs)
@@ -945,10 +946,10 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
             (rootfs / "bin" / tool).symlink_to(tool_path)
 
     _copy_executable(qenv.busybox_x86, rootfs / "bin" / "busybox")
-    rcore_dir = rootfs / "opt" / "rcore"
+    carbyne_dir = rootfs / "opt" / "carbyne"
     _copy_executable(
         require_binary(bins.rel_x86, "entrypoint_abi_probe", context="x86_64 release"),
-        rcore_dir / "probe_release",
+        carbyne_dir / "probe_release",
     )
     for suite in (
         "kernel_edge_runner",
@@ -986,7 +987,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
-            rcore_dir / suite,
+            carbyne_dir / suite,
         )
 
     _write_executable_script(rootfs / "init", GNU_X86_INIT)
@@ -997,7 +998,7 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
 
 def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -> Path:
     rootfs = work_dir / "rootfs-arm64"
-    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "opt/rcore"):
+    for sub in ("bin", "dev", "etc", "proc", "sys", "tmp", "opt/carbyne"):
         (rootfs / sub).mkdir(parents=True, exist_ok=True)
 
     _copy_executable(qenv.busybox_arm64, rootfs / "bin" / "busybox")
@@ -1007,14 +1008,14 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
     (rootfs / "etc" / "passwd").write_text(GUEST_USERS, encoding="utf-8")
     (rootfs / "etc" / "group").write_text(GUEST_GROUPS, encoding="utf-8")
 
-    rcore_dir = rootfs / "opt" / "rcore"
+    carbyne_dir = rootfs / "opt" / "carbyne"
     _copy_executable(
         require_binary(bins.rel_arm64, "entrypoint_abi_probe", context="aarch64 release"),
-        rcore_dir / "probe_release",
+        carbyne_dir / "probe_release",
     )
     if bins.arm_edge_sve is None:
         raise ScriptError("missing aarch64 SVE binary for musl_arm64 initrd")
-    _copy_executable(bins.arm_edge_sve, rcore_dir / "kernel_edge_runner_sve")
+    _copy_executable(bins.arm_edge_sve, carbyne_dir / "kernel_edge_runner_sve")
     for suite in (
         "kernel_edge_runner",
         "minimal_entry",
@@ -1052,7 +1053,7 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
-            rcore_dir / suite,
+            carbyne_dir / suite,
         )
 
     _write_executable_script(rootfs / "init", MUSL_ARM64_INIT)
@@ -1149,9 +1150,9 @@ def _run_user_x86_check(
     cpu_suite = require_binary(bins.rel_x86, "cpu_and_invariant_suite", context="x86_64 release")
     crypto_suite = require_binary(bins.rel_x86, "crypto_suite", context="x86_64 release")
     env = {
-        "RCORE_EXPECT_ENV": "u_ok",
-        "RCORE_PROBE_VAR": "u_ok",
-        "RCORE_REQUIRE_ARG": "arg_ok",
+        "CARBYNE_EXPECT_ENV": "u_ok",
+        "CARBYNE_PROBE_VAR": "u_ok",
+        "CARBYNE_REQUIRE_ARG": "arg_ok",
     }
 
     def run_cpu(cpu: str) -> None:
@@ -1277,9 +1278,9 @@ def _run_user_arm64_check(
         ),
     )
     probe_env = {
-        "RCORE_EXPECT_ENV": "arm_ok",
-        "RCORE_PROBE_VAR": "arm_ok",
-        "RCORE_REQUIRE_ARG": "arm_arg",
+        "CARBYNE_EXPECT_ENV": "arm_ok",
+        "CARBYNE_PROBE_VAR": "arm_ok",
+        "CARBYNE_REQUIRE_ARG": "arm_arg",
     }
 
     def run_cpu(cpu: str) -> None:
@@ -1432,7 +1433,7 @@ def _run_arm64_vm_check(
     timed_out, qemu_err, serial_text = _invoke_qemu_vm(cmd, serial_log, ARM64_VM_TIMEOUT_SEC)
     ok = (
         not timed_out
-        and "RCORE_ARM64_VM_PASS" in serial_text
+        and "CARBYNE_ARM64_VM_PASS" in serial_text
         and (check.extra_marker is None or check.extra_marker in serial_text)
         and ARM64_KERNEL_FAULT_RE.search(serial_text) is None
     )
@@ -1524,9 +1525,11 @@ def _build_kernels_os_checks(
                 kernel=kernel,
                 initrd=musl_x86_initrd,
                 cmdline=(
-                    "nokaslr rcore_full_uring=1 rdinit=/init" if has_kvm else "nokaslr rdinit=/init"
+                    "nokaslr carbyne_full_uring=1 rdinit=/init"
+                    if has_kvm
+                    else "nokaslr rdinit=/init"
                 ),
-                expect_marker="RCORE_VM_PASS",
+                expect_marker="CARBYNE_VM_PASS",
             )
         )
 
@@ -1547,7 +1550,7 @@ def _build_kernels_os_checks(
                     "kaslr pti=on vsyscall=none ia32_emulation=0 "
                     "randomize_kstack_offset=on page_alloc.shuffle=1 ibt=on rdinit=/init"
                 ),
-                expect_marker="RCORE_VM_PASS",
+                expect_marker="CARBYNE_VM_PASS",
             ),
             X86VmCheck(
                 check_id=12,
@@ -1561,7 +1564,7 @@ def _build_kernels_os_checks(
                 kernel=qenv.kernel_x86_6_12,
                 initrd=gnu_x86_initrd,
                 cmdline="rdinit=/init",
-                expect_marker="RCORE_GNU_OS_PASS",
+                expect_marker="CARBYNE_GNU_OS_PASS",
             ),
             X86VmCheck(
                 check_id=13,
@@ -1575,7 +1578,7 @@ def _build_kernels_os_checks(
                 kernel=qenv.kernel_x86_7_3,
                 initrd=gnu_x86_initrd,
                 cmdline="rdinit=/init",
-                expect_marker="RCORE_GNU_OS_PASS",
+                expect_marker="CARBYNE_GNU_OS_PASS",
             ),
         )
     )
@@ -1599,8 +1602,8 @@ def _build_kernels_os_checks(
                 cpu="host",
                 kernel=qenv.kernel_x86_7_3,
                 initrd=musl_x86_initrd,
-                cmdline="rcore_isa=v4 rdinit=/init",
-                expect_marker="RCORE_VM_PASS",
+                cmdline="carbyne_isa=v4 rdinit=/init",
+                expect_marker="CARBYNE_VM_PASS",
                 extra_marker=kvm_extra,
             )
         )
@@ -1636,7 +1639,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: Intel Nehalem (2008 x86-64-v2 + target-cpu=x86-64-v2)",
             "Nehalem",
             qenv.kernel_x86_6_12,
-            "nokaslr no5lvl rcore_isa=v2 rdinit=/init",
+            "nokaslr no5lvl carbyne_isa=v2 rdinit=/init",
             None,
         ),
         (
@@ -1644,7 +1647,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: Intel SandyBridge (2011 AVX1)",
             "SandyBridge",
             qenv.kernel_x86_6_12,
-            "nokaslr no5lvl rcore_isa=v2 rdinit=/init",
+            "nokaslr no5lvl carbyne_isa=v2 rdinit=/init",
             None,
         ),
         (
@@ -1652,7 +1655,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: Intel Haswell (2013 x86-64-v3 AVX2/BMI2 + target-cpu=x86-64-v3)",
             "Haswell",
             qenv.kernel_x86_6_12,
-            "nokaslr no5lvl rcore_isa=v3 rdinit=/init",
+            "nokaslr no5lvl carbyne_isa=v3 rdinit=/init",
             None,
         ),
         (
@@ -1660,7 +1663,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: Intel Skylake-Server (2017 Xeon)",
             "Skylake-Server",
             qenv.kernel_x86_6_18,
-            "nokaslr no5lvl rcore_isa=v4 rdinit=/init",
+            "nokaslr no5lvl carbyne_isa=v4 rdinit=/init",
             None,
         ),
         (
@@ -1668,7 +1671,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: Intel Icelake-Server (5-level paging LA57 57-bit VA)",
             "Icelake-Server,+la57",
             qenv.kernel_x86_6_18,
-            "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init",
+            "nokaslr carbyne_expect_la57=1 carbyne_isa=v4 rdinit=/init",
             "LA57_VERIFIED=1",
         ),
         (
@@ -1676,7 +1679,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: Intel SapphireRapids (Intel CET IBT+SHSTK + LA57)",
             "SapphireRapids,+la57",
             qenv.kernel_x86_7_3,
-            "nokaslr ibt=on rcore_expect_la57=1 rcore_isa=v4 rdinit=/init",
+            "nokaslr ibt=on carbyne_expect_la57=1 carbyne_isa=v4 rdinit=/init",
             "LA57_VERIFIED=1",
         ),
         (
@@ -1684,7 +1687,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: Intel GraniteRapids (Xeon 6)",
             "GraniteRapids",
             qenv.kernel_x86_7_3,
-            "nokaslr rcore_isa=v4 rdinit=/init",
+            "nokaslr carbyne_isa=v4 rdinit=/init",
             None,
         ),
         (
@@ -1692,7 +1695,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: Intel ClearwaterForest (E-core Xeon)",
             "ClearwaterForest",
             qenv.kernel_x86_7_3,
-            "nokaslr rcore_isa=v3 rdinit=/init",
+            "nokaslr carbyne_isa=v3 rdinit=/init",
             None,
         ),
         (
@@ -1708,7 +1711,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: AMD EPYC (Zen 1)",
             "EPYC",
             qenv.kernel_x86_6_12,
-            "nokaslr no5lvl rcore_isa=v3 rdinit=/init",
+            "nokaslr no5lvl carbyne_isa=v3 rdinit=/init",
             None,
         ),
         (
@@ -1716,7 +1719,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: AMD EPYC-Rome (Zen 2 + UMIP)",
             "EPYC-Rome",
             qenv.kernel_x86_6_18,
-            "nokaslr no5lvl rcore_isa=v3 rdinit=/init",
+            "nokaslr no5lvl carbyne_isa=v3 rdinit=/init",
             None,
         ),
         (
@@ -1724,7 +1727,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: AMD EPYC-Milan (Zen 3 + PKU + FSRM)",
             "EPYC-Milan",
             qenv.kernel_x86_6_18,
-            "nokaslr no5lvl rcore_isa=v3 rdinit=/init",
+            "nokaslr no5lvl carbyne_isa=v3 rdinit=/init",
             None,
         ),
         (
@@ -1732,7 +1735,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: AMD EPYC-Genoa (Zen 4 + LA57 + CET SHSTK)",
             "EPYC-Genoa,+la57",
             qenv.kernel_x86_7_3,
-            "nokaslr rcore_expect_la57=1 rcore_isa=v4 rdinit=/init",
+            "nokaslr carbyne_expect_la57=1 carbyne_isa=v4 rdinit=/init",
             "LA57_VERIFIED=1",
         ),
         (
@@ -1740,7 +1743,7 @@ def _build_x86_tcg_checks(
             "x86_64 CPU [TCG]: AMD EPYC-Turin (Zen 5)",
             "EPYC-Turin",
             qenv.kernel_x86_7_3,
-            "nokaslr rcore_isa=v4 rdinit=/init",
+            "nokaslr carbyne_isa=v4 rdinit=/init",
             None,
         ),
         (
@@ -1769,7 +1772,7 @@ def _build_x86_tcg_checks(
             kernel=kernel,
             initrd=musl_x86_initrd,
             cmdline=cmdline,
-            expect_marker="RCORE_VM_PASS",
+            expect_marker="CARBYNE_VM_PASS",
             extra_marker=extra,
         )
         for cid, label, cpu, kernel, cmdline, extra in selected_tcg
@@ -1869,7 +1872,7 @@ def main() -> int:
     group = _parse_args()
     spec = GROUP_SPECS[group]
     qenv = QemuEnv.from_environ()
-    work_dir = Path(tempfile.mkdtemp(prefix="rcore-qemu-matrix."))
+    work_dir = Path(tempfile.mkdtemp(prefix="carbyne-qemu-matrix."))
     try:
         bins = _build_all_binaries(qenv, work_dir, spec)
 

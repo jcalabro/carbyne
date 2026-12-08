@@ -2,19 +2,19 @@
 # /// script
 # requires-python = ">=3.13"
 # ///
-"""Fast parallel multi-tool network interop suite for rcore (Milestone 6).
+"""Fast parallel multi-tool network interop suite for carbyne (Milestone 6).
 
 Runs strictly inside the Nix-pinned `interop` devShell (OpenSSL 3.5+, Go 1.27+,
 Node.js 24+, Python 3.14+, curl 8.23+, dig 9.20+) and verifies 4 protocol groups
 in parallel:
 
-  A. Node.js 24 (`tls`, `http2`, `https`) + `curl --http2` vs `rcore-tls` &
-     `rcore_http_server --tls --cert --key` (OpenSSL-minted Ed25519 & ML-DSA-65 PEMs)
+  A. Node.js 24 (`tls`, `http2`, `https`) + `curl --http2` vs `carbyne-tls` &
+     `carbyne_http_server --tls --cert --key` (OpenSSL-minted Ed25519 & ML-DSA-65 PEMs)
   B. Go 1.27 (`net/http` concurrent HTTP/2 + PQ `X25519MLKEM768`) & Python 3.14
-     (`VERIFY_X509_STRICT`) vs `rcore_http_server --tls --cert --key`
+     (`VERIFY_X509_STRICT`) vs `carbyne_http_server --tls --cert --key`
   C. Live RFC 6455 WebSocket (`ws://` & PQ `wss://`) via Node.js 24 WHATWG
-     `WebSocket` & Python fragmented-frame/ping/pong client vs `rcore_http_server --ws`
-  D. Live DNS (`rcore-dns`) vs `dig` (UDP A/AAAA/CNAME + `TC=1` TCP fallback) &
+     `WebSocket` & Python fragmented-frame/ping/pong client vs `carbyne_http_server --ws`
+  D. Live DNS (`carbyne-dns`) vs `dig` (UDP A/AAAA/CNAME + `TC=1` TCP fallback) &
      Python UDP+TCP DNS oracle (`TC=1` fallback + LRU cache verification)
 """
 
@@ -136,7 +136,7 @@ def _build_binaries() -> tuple[Path, Path, Path, Path]:
     t0 = time.monotonic()
     print(
         "[Build] Compiling release interop targets "
-        "(tls_interop, rcore_http_server, http_interop, dns_interop)"
+        "(tls_interop, carbyne_http_server, http_interop, dns_interop)"
     )
     run_cmd(
         [
@@ -146,17 +146,17 @@ def _build_binaries() -> tuple[Path, Path, Path, Path]:
             "--target",
             HOST_TARGET,
             "-p",
-            "rcore-tls",
+            "carbyne-tls",
             "--example",
             "tls_interop",
             "-p",
-            "rcore-http",
+            "carbyne-http",
             "--bin",
-            "rcore_http_server",
+            "carbyne_http_server",
             "--example",
             "http_interop",
             "-p",
-            "rcore-dns",
+            "carbyne-dns",
             "--example",
             "dns_interop",
         ]
@@ -164,7 +164,7 @@ def _build_binaries() -> tuple[Path, Path, Path, Path]:
     base = REPO_ROOT / "target" / HOST_TARGET / "release"
     bins = (
         base / "examples" / "tls_interop",
-        base / "rcore_http_server",
+        base / "carbyne_http_server",
         base / "examples" / "http_interop",
         base / "examples" / "dns_interop",
     )
@@ -205,7 +205,7 @@ def _mint_openssl_pem_pair(
             "-days",
             "7",
             "-subj",
-            f"/CN=rcore-interop-{prefix}-ca",
+            f"/CN=carbyne-interop-{prefix}-ca",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
             "-addext",
@@ -364,7 +364,7 @@ console.log('NODE_HTTPS_OK');
         if "NODE_HTTPS_OK" not in res.stdout:
             raise ScriptError(f"Node HTTPS check failed: {res.stdout} {res.stderr}")
         results.append(
-            "Group A1: Node.js 24 http2 + https -> rcore_http_server (--cert/--key Ed25519 PEM)"
+            "Group A1: Node.js 24 http2 + https -> carbyne_http_server (--cert/--key Ed25519 PEM)"
         )
 
         curl_res = run_cmd(
@@ -383,7 +383,7 @@ console.log('NODE_HTTPS_OK');
         )
         if '"protocol":"HTTP/2"' not in curl_res.stdout:
             raise ScriptError(f"curl --http2 Ed25519 /json mismatch: {curl_res.stdout!r}")
-        results.append("Group A2: curl --http2 --tlsv1.3 -> rcore_http_server (Ed25519 PEM)")
+        results.append("Group A2: curl --http2 --tlsv1.3 -> carbyne_http_server (Ed25519 PEM)")
     finally:
         _stop_proc(srv)
     return results
@@ -446,10 +446,12 @@ def _check_curl_and_py_mldsa65(tools: InteropTools, work: Path) -> str:
             conn.close()
     finally:
         _stop_proc(pq_srv)
-    return "Group A3: curl --http2 + Python strict -> rcore_http_server (PQ ML-DSA-65 PEM)"
+    return "Group A3: curl --http2 + Python strict -> carbyne_http_server (PQ ML-DSA-65 PEM)"
 
 
-def _check_rcore_tls_to_node_server(tools: InteropTools, work: Path, ed_certs: PemCertPair) -> str:
+def _check_carbyne_tls_to_node_server(
+    tools: InteropTools, work: Path, ed_certs: PemCertPair
+) -> str:
     node_tls_srv_script = work / "node_tls_server.mjs"
     node_tls_srv_script.write_text(
         """
@@ -503,17 +505,19 @@ srv.listen(0, '127.0.0.1', () => {
         )
         if "alpn=h2" not in cli_res.stdout or "resumed=1" not in cli_res.stdout:
             raise ScriptError(
-                f"rcore-tls -> Node.js TLS missing ALPN h2 or resumed=1: {cli_res.stdout}"
+                f"carbyne-tls -> Node.js TLS missing ALPN h2 or resumed=1: {cli_res.stdout}"
             )
     finally:
         _stop_proc(node_srv)
     return (
-        "Group A4: rcore-tls client (--resume) -> Node.js 24 tls.createServer "
+        "Group A4: carbyne-tls client (--resume) -> Node.js 24 tls.createServer "
         "(TLS 1.3 1-RTT psk_dhe_ke + ALPN h2 + 64 KiB)"
     )
 
 
-def _check_rcore_http_client_to_node(tools: InteropTools, work: Path, ed_certs: PemCertPair) -> str:
+def _check_carbyne_http_client_to_node(
+    tools: InteropTools, work: Path, ed_certs: PemCertPair
+) -> str:
     node_http_srv_script = work / "node_http_h2_server.mjs"
     node_http_srv_script.write_text(
         """
@@ -572,7 +576,7 @@ h1.listen(0, '127.0.0.1', () => {
         h1_port, h2_port = ports_str.split(":", 1)
         r_h1 = run_cmd([str(tools.http_interop), "--mode", "h1", "--port", h1_port])
         if "HTTP_INTEROP_OK mode=h1 hits=1" not in r_h1.stdout:
-            raise ScriptError(f"rcore-http H1 client -> Node.js failed: {r_h1.stdout}")
+            raise ScriptError(f"carbyne-http H1 client -> Node.js failed: {r_h1.stdout}")
         r_h2 = run_cmd(
             [
                 str(tools.http_interop),
@@ -585,11 +589,11 @@ h1.listen(0, '127.0.0.1', () => {
             ]
         )
         if "HTTP_INTEROP_OK mode=h2 hits=1 tls_hs=1" not in r_h2.stdout:
-            raise ScriptError(f"rcore-http H2 client -> Node.js failed: {r_h2.stdout}")
+            raise ScriptError(f"carbyne-http H2 client -> Node.js failed: {r_h2.stdout}")
     finally:
         _stop_proc(node_srv)
     return (
-        "Group A5: rcore-http ConnPool client -> Node.js 24 "
+        "Group A5: carbyne-http ConnPool client -> Node.js 24 "
         "(HTTP/1.1 keep-alive + 4-stream TLS 1.3 HTTP/2 batch & reuse)"
     )
 
@@ -734,7 +738,7 @@ console.log('NODE_DUAL_ECDSA_421_OK');
 
         go_dual_dir = work / "go_dual_pq"
         go_dual_dir.mkdir(exist_ok=True)
-        (go_dual_dir / "go.mod").write_text("module rcore_dual_go\n\ngo 1.24\n", encoding="utf-8")
+        (go_dual_dir / "go.mod").write_text("module carbyne_dual_go\n\ngo 1.24\n", encoding="utf-8")
         (go_dual_dir / "main.go").write_text(
             """package main
 
@@ -811,7 +815,7 @@ func main() {
     finally:
         _stop_proc(srv)
     return (
-        "Group A6: Single-port dual ML-DSA-65 + ECDSA-P256 rcore_http_server "
+        "Group A6: Single-port dual ML-DSA-65 + ECDSA-P256 carbyne_http_server "
         "(OpenSSL/curl PQ + Go/Node/Python ECDSA + H2 421 guard)"
     )
 
@@ -819,8 +823,8 @@ func main() {
 def _group_a_node_and_curl(tools: InteropTools, work: Path, ed_certs: PemCertPair) -> list[str]:
     results = _check_node_and_curl_ed25519(tools, work, ed_certs)
     results.append(_check_curl_and_py_mldsa65(tools, work))
-    results.append(_check_rcore_tls_to_node_server(tools, work, ed_certs))
-    results.append(_check_rcore_http_client_to_node(tools, work, ed_certs))
+    results.append(_check_carbyne_tls_to_node_server(tools, work, ed_certs))
+    results.append(_check_carbyne_http_client_to_node(tools, work, ed_certs))
     results.append(_check_dual_pq_and_ecdsa_single_port(tools, work))
     return results
 
@@ -854,7 +858,7 @@ def _group_b_go_and_python(tools: InteropTools, work: Path, ed_certs: PemCertPai
         _wait_tcp_ready(port, srv, "group-b-go-py-http")
         go_dir = work / "go_interop"
         go_dir.mkdir(exist_ok=True)
-        (go_dir / "go.mod").write_text("module rcore_interop_go\n\ngo 1.24\n", encoding="utf-8")
+        (go_dir / "go.mod").write_text("module carbyne_interop_go\n\ngo 1.24\n", encoding="utf-8")
         (go_dir / "main.go").write_text(
             """package main
 
@@ -945,7 +949,8 @@ func main() {
         if go_res.returncode != 0 or "GO_PQ_H2_CONCURRENT_OK" not in go_res.stdout:
             raise ScriptError(f"Go concurrent H2 failed: {go_res.stdout} {go_res.stderr}")
         results.append(
-            "Group B1: Go 1.27 4-stream HTTP/2 + X25519MLKEM768 -> rcore_http_server (Ed25519 PEM)"
+            "Group B1: Go 1.27 4-stream HTTP/2 + X25519MLKEM768 -> "
+            "carbyne_http_server (Ed25519 PEM)"
         )
 
         py_ctx = ssl.create_default_context(cafile=str(ed_certs.ca_pem))
@@ -961,7 +966,7 @@ func main() {
         finally:
             conn.close()
         results.append(
-            "Group B2: Python 3.14 VERIFY_X509_STRICT -> rcore_http_server (Ed25519 PEM)"
+            "Group B2: Python 3.14 VERIFY_X509_STRICT -> carbyne_http_server (Ed25519 PEM)"
         )
     finally:
         _stop_proc(srv)
@@ -1209,10 +1214,10 @@ async function checkWs(url) {
     const bin = new Uint8Array(4096);
     for (let i = 0; i < bin.length; i++) bin[i] = (i * 37) & 0xff;
 
-    ws.addEventListener('open', () => ws.send('hello-rcore-ws-🦀'));
+    ws.addEventListener('open', () => ws.send('hello-carbyne-ws-🦀'));
     ws.addEventListener('message', (ev) => {
       if (step === 0) {
-        assert.equal(ev.data, 'hello-rcore-ws-🦀');
+        assert.equal(ev.data, 'hello-carbyne-ws-🦀');
         step = 1;
         ws.send(bin);
       } else if (step === 1) {
@@ -1251,16 +1256,16 @@ console.log('NODE_WS_WSS_OK');
         if "NODE_WS_WSS_OK" not in res.stdout:
             raise ScriptError(f"Node WebSocket check failed: {res.stdout} {res.stderr}")
         results.append(
-            "Group C1: Node.js 24 WebSocket -> rcore_http_server --ws (ws:// + PQ wss://)"
+            "Group C1: Node.js 24 WebSocket -> carbyne_http_server --ws (ws:// + PQ wss://)"
         )
 
         _py_ws_exercise(ws_port, None)
         _py_ws_exercise(wss_port, wss_ca)
         results.append(
-            "Group C2: Python RFC 6455 -> rcore_http_server --ws (fragmented UTF-8 + Ping/Pong)"
+            "Group C2: Python RFC 6455 -> carbyne_http_server --ws (fragmented UTF-8 + Ping/Pong)"
         )
 
-        # Client-side WsStream interop (ws:// vs rcore_http_server & wss:// vs Python SSL)
+        # Client-side WsStream interop (ws:// vs carbyne_http_server & wss:// vs Python SSL)
         r_ws_cli = run_cmd([str(tools.http_interop), "--mode", "ws", "--port", str(ws_port)])
         if "HTTP_INTEROP_OK mode=ws" not in r_ws_cli.stdout:
             raise ScriptError(f"WsStream ws:// client failed: {r_ws_cli.stdout}")
@@ -1295,7 +1300,7 @@ console.log('NODE_WS_WSS_OK');
         if wss_errs or "HTTP_INTEROP_OK mode=ws" not in r_wss_cli.stdout:
             raise ScriptError(f"WsStream wss:// client failed: {wss_errs} {r_wss_cli.stdout}")
         results.append(
-            "Group C3: rcore-http WsStream client -> Python TLS 1.3 & rcore "
+            "Group C3: carbyne-http WsStream client -> Python TLS 1.3 & carbyne "
             "(subprotocol + Ping/Pong + 20 KiB streaming)"
         )
     finally:
@@ -1306,7 +1311,7 @@ console.log('NODE_WS_WSS_OK');
 
 
 # =============================================================================
-# Group D: Live DNS (`rcore-dns`) vs `dig 9.20` & Python UDP+TCP DNS Oracle
+# Group D: Live DNS (`carbyne-dns`) vs `dig 9.20` & Python UDP+TCP DNS Oracle
 # =============================================================================
 
 
@@ -1329,21 +1334,21 @@ def _build_py_dns_reply(query: bytes, *, is_tcp: bool) -> bytes:
     question = query[12 : end_q + 4]
     rd = flags & 0x0100
 
-    if qname == "trunc.rcore.test" and not is_tcp:
+    if qname == "trunc.carbyne.test" and not is_tcp:
         hdr = struct.pack("!HHHHHH", txid, 0x8400 | 0x0200 | rd, 1, 0, 0, 0)
         return hdr + question
 
     ttl = 120
     rr_type = DNS_TYPE_A
-    if qname == "py.rcore.test" and qtype == DNS_TYPE_A and qclass == 1:
+    if qname == "py.carbyne.test" and qtype == DNS_TYPE_A and qclass == 1:
         ips = [b"\xcb\x00\x71\x07"]
-    elif qname == "py.rcore.test" and qtype == DNS_TYPE_AAAA and qclass == 1:
+    elif qname == "py.carbyne.test" and qtype == DNS_TYPE_AAAA and qclass == 1:
         rr_type = DNS_TYPE_AAAA
         ips = [socket.inet_pton(socket.AF_INET6, "2001:db8::7")]
-    elif qname == "nocache.rcore.test" and qtype == DNS_TYPE_A and qclass == 1:
+    elif qname == "nocache.carbyne.test" and qtype == DNS_TYPE_A and qclass == 1:
         ttl = 0
         ips = [b"\xcb\x00\x71\x63"]
-    elif qname == "trunc.rcore.test" and qtype == DNS_TYPE_A and qclass == 1:
+    elif qname == "trunc.carbyne.test" and qtype == DNS_TYPE_A and qclass == 1:
         ips = [b"\xcb\x00\x71\x58", b"\xcb\x00\x71\x59"]
     else:
         hdr = struct.pack("!HHHHHH", txid, 0x8403 | rd, 1, 0, 0, 0)
@@ -1423,36 +1428,38 @@ def _check_dns_resolver_vs_py_oracle(tools: InteropTools) -> str:
     oracle_port, stop_evt, threads = _start_py_dns_oracle()
     try:
         ns = f"127.0.0.1:{oracle_port}"
-        q1 = run_cmd([str(tools.dns_interop), "--query", "py.rcore.test", "--ns", ns])
+        q1 = run_cmd([str(tools.dns_interop), "--query", "py.carbyne.test", "--ns", ns])
         if "ips=203.0.113.7" not in q1.stdout or "cache_hits=1" not in q1.stdout:
-            raise ScriptError(f"rcore-dns UDP query mismatch: {q1.stdout!r}")
+            raise ScriptError(f"carbyne-dns UDP query mismatch: {q1.stdout!r}")
 
-        q2 = run_cmd([str(tools.dns_interop), "--query", "trunc.rcore.test", "--ns", ns])
+        q2 = run_cmd([str(tools.dns_interop), "--query", "trunc.carbyne.test", "--ns", ns])
         if (
             "ips=203.0.113.88,203.0.113.89" not in q2.stdout
             or "tcp_fallbacks=1" not in q2.stdout
             or "cache_hits=1" not in q2.stdout
         ):
-            raise ScriptError(f"rcore-dns TC=1 TCP fallback mismatch: {q2.stdout!r}")
+            raise ScriptError(f"carbyne-dns TC=1 TCP fallback mismatch: {q2.stdout!r}")
 
-        q_aaaa = run_cmd([str(tools.dns_interop), "--query", "py.rcore.test", "--ns", ns, "--aaaa"])
+        q_aaaa = run_cmd(
+            [str(tools.dns_interop), "--query", "py.carbyne.test", "--ns", ns, "--aaaa"]
+        )
         if "ips=2001:db8::7" not in q_aaaa.stdout or "cache_hits=1" not in q_aaaa.stdout:
-            raise ScriptError(f"rcore-dns AAAA query mismatch: {q_aaaa.stdout!r}")
+            raise ScriptError(f"carbyne-dns AAAA query mismatch: {q_aaaa.stdout!r}")
 
-        q_ttl0 = run_cmd([str(tools.dns_interop), "--query", "nocache.rcore.test", "--ns", ns])
+        q_ttl0 = run_cmd([str(tools.dns_interop), "--query", "nocache.carbyne.test", "--ns", ns])
         if (
             "ips=203.0.113.99" not in q_ttl0.stdout
             or "udp=2" not in q_ttl0.stdout
             or "cache_hits=0" not in q_ttl0.stdout
         ):
-            raise ScriptError(f"rcore-dns TTL=0 no-cache mismatch: {q_ttl0.stdout!r}")
+            raise ScriptError(f"carbyne-dns TTL=0 no-cache mismatch: {q_ttl0.stdout!r}")
     finally:
         stop_evt.set()
         for t in threads:
             t.join(timeout=2.0)
 
     return (
-        "Group D2: rcore-dns DnsResolver -> Python UDP+TCP oracle "
+        "Group D2: carbyne-dns DnsResolver -> Python UDP+TCP oracle "
         "(A/AAAA + TTL=0 no-cache + TC=1 TCP + LRU cache)"
     )
 
@@ -1486,21 +1493,21 @@ def _group_d_dns(tools: InteropTools) -> list[str]:
             )
             return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
 
-        if run_dig("api.rcore.test", "A") != ["198.51.100.42"]:
+        if run_dig("api.carbyne.test", "A") != ["198.51.100.42"]:
             raise ScriptError("dig A mismatch")
-        if run_dig("api.rcore.test", "AAAA") != ["2001:db8::42"]:
+        if run_dig("api.carbyne.test", "AAAA") != ["2001:db8::42"]:
             raise ScriptError("dig AAAA mismatch")
-        cname_out = run_dig("alias.rcore.test", "A")
-        if "api.rcore.test." not in cname_out or "198.51.100.42" not in cname_out:
+        cname_out = run_dig("alias.carbyne.test", "A")
+        if "api.carbyne.test." not in cname_out or "198.51.100.42" not in cname_out:
             raise ScriptError(f"dig CNAME mismatch: {cname_out!r}")
 
-        big_out = sorted(run_dig("big.rcore.test", "A"))
+        big_out = sorted(run_dig("big.carbyne.test", "A"))
         expected_big = [f"198.51.100.{i}" for i in range(1, 7)]
         if big_out != expected_big:
             raise ScriptError(f"dig TC=1 TCP fallback mismatch: {big_out!r} != {expected_big!r}")
 
         results.append(
-            "Group D1: dig 9.20 -> rcore-dns StaticDnsZone (UDP A/AAAA/CNAME + TC=1 TCP fallback)"
+            "Group D1: dig 9.20 -> carbyne-dns StaticDnsZone (UDP A/AAAA/CNAME + TC=1 TCP fallback)"
         )
     finally:
         _stop_proc(dns_srv)
@@ -1524,7 +1531,7 @@ def main() -> int:
         dns_interop=dns_interop,
     )
 
-    with tempfile.TemporaryDirectory(prefix="rcore-interop-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="carbyne-interop-") as tmp:
         work = Path(tmp)
         ed_certs = _mint_openssl_pem_pair(tools.openssl, work, "ed25519", "ED25519")
 

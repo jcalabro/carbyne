@@ -5,7 +5,7 @@
 # ///
 """Structure-aware X.509 ASN.1 DER differential fuzzer + stateful TLS 1.3 fuzzer runner.
 
-Compares `rcore-tls` (`x509_diff_oracle`, exercising both linear and hash-indexed `TrustStore`)
+Compares `carbyne-tls` (`x509_diff_oracle`, exercising both linear and hash-indexed `TrustStore`)
 against OpenSSL 3.5 (`libcrypto` `X509_verify_cert`) and Go 1.27 (`crypto/x509.Certificate.Verify`)
 across structure-mutated multi-certificate X.509 DAGs, then runs `tls_fuzz` across stateful
 sans-I/O TLS 1.3 transcripts and record mutations.
@@ -1156,14 +1156,14 @@ def mutate_x509_case(base: X509Case, rng: random.Random) -> X509Case:
     )
 
 
-def _build_rcore_examples() -> tuple[Path, Path]:
+def _build_carbyne_examples() -> tuple[Path, Path]:
     run_cmd(
         [
             "cargo",
             "build",
             "--release",
             "-p",
-            "rcore-tls",
+            "carbyne-tls",
             "--example",
             "x509_diff_oracle",
             "--example",
@@ -1182,8 +1182,8 @@ def _build_rcore_examples() -> tuple[Path, Path]:
 
 def _compile_openssl_worker(tmp_dir: Path) -> Path:
     cc = require_tool("cc")
-    inc_dir = require_env_path("RCORE_OPENSSL_INCLUDE_DIR")
-    lib_dir = require_env_path("RCORE_OPENSSL_LIB_DIR")
+    inc_dir = require_env_path("CARBYNE_OPENSSL_INCLUDE_DIR")
+    lib_dir = require_env_path("CARBYNE_OPENSSL_LIB_DIR")
     c_src = tmp_dir / "openssl_x509_worker.c"
     out_bin = tmp_dir / "openssl_x509_worker"
     c_src.write_text(OPENSSL_X509_WORKER_C, encoding="utf-8")
@@ -1243,12 +1243,12 @@ class X509ShardJob:
 
 
 def _eval_x509_worker_shard(job: X509ShardJob) -> tuple[int, int, int]:
-    rcore_w = BatchOracleWorker("rcore-x509", [str(job.x509_oracle_bin)])
+    carbyne_w = BatchOracleWorker("carbyne-x509", [str(job.x509_oracle_bin)])
     ossl_w = BatchOracleWorker("openssl-3.5-x509", [str(job.ossl_bin)])
     go_w = BatchOracleWorker("go-1.27-x509", [str(job.go_bin)])
     agreed_accept = 0
     agreed_reject = 0
-    stricter_rcore = 0
+    stricter_carbyne = 0
     try:
         done = job.start_idx
         while done < job.end_idx:
@@ -1263,7 +1263,7 @@ def _eval_x509_worker_shard(job: X509ShardJob) -> tuple[int, int, int]:
                 batch.append(mutate_x509_case(base_case, case_rng))
 
             frame = encode_batch(batch)
-            r_res = rcore_w.eval_batch(frame, take)
+            r_res = carbyne_w.eval_batch(frame, take)
             o_res = ossl_w.eval_batch(frame, take)
             g_res = go_w.eval_batch(frame, take)
 
@@ -1277,13 +1277,13 @@ def _eval_x509_worker_shard(job: X509ShardJob) -> tuple[int, int, int]:
                     r_name = X509_ERROR_NAMES.get(r_res[k], str(r_res[k]))
                     print(
                         f"REPRO case={global_idx} label={case.label} "
-                        f"rcore={r_ok}({r_name}) openssl={o_ok} go={g_ok}"
+                        f"carbyne={r_ok}({r_name}) openssl={o_ok} go={g_ok}"
                     )
 
                 if r_ok and not o_ok and not g_ok:
                     raise ScriptError(
                         f"PERMISSIVE X.509 FALSE-ACCEPT at case #{global_idx} (`{case.label}`)!\n"
-                        f"  rcore-tls = Ok, OpenSSL 3.5 = Reject, Go 1.27 = Reject\n"
+                        f"  carbyne-tls = Ok, OpenSSL 3.5 = Reject, Go 1.27 = Reject\n"
                         f"  Reproduce: uv run --no-project --script ./scripts/fuzz_x509_tls.py "
                         f"--seed {job.seed:#x} --x509-iters {global_idx + 1} "
                         f"--reproduce-case {global_idx}"
@@ -1294,14 +1294,14 @@ def _eval_x509_worker_shard(job: X509ShardJob) -> tuple[int, int, int]:
                 elif not o_ok or not g_ok:
                     agreed_reject += 1
                 else:
-                    stricter_rcore += 1
+                    stricter_carbyne += 1
 
             done += take
     finally:
-        rcore_w.close()
+        carbyne_w.close()
         ossl_w.close()
         go_w.close()
-    return agreed_accept, agreed_reject, stricter_rcore
+    return agreed_accept, agreed_reject, stricter_carbyne
 
 
 def run_x509_differential_fuzz(
@@ -1312,18 +1312,18 @@ def run_x509_differential_fuzz(
     reproduce_case: int | None = None,
 ) -> None:
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="rcore_x509_fuzz_") as td:
+    with tempfile.TemporaryDirectory(prefix="carbyne_x509_fuzz_") as td:
         tmp_dir = Path(td)
         ossl_bin = _compile_openssl_worker(tmp_dir)
         go_bin, corpus = _compile_go_worker(tmp_dir)
 
         # 1. Verify golden baseline corpus agreement across all 3 implementations!
-        rcore_w = BatchOracleWorker("rcore-x509", [str(x509_oracle_bin)])
+        carbyne_w = BatchOracleWorker("carbyne-x509", [str(x509_oracle_bin)])
         ossl_w = BatchOracleWorker("openssl-3.5-x509", [str(ossl_bin)])
         go_w = BatchOracleWorker("go-1.27-x509", [str(go_bin)])
         try:
             base_frame = encode_batch(corpus)
-            r_base = rcore_w.eval_batch(base_frame, len(corpus))
+            r_base = carbyne_w.eval_batch(base_frame, len(corpus))
             o_base = ossl_w.eval_batch(base_frame, len(corpus))
             g_base = go_w.eval_batch(base_frame, len(corpus))
             for idx, case in enumerate(corpus):
@@ -1335,10 +1335,10 @@ def run_x509_differential_fuzz(
                     r_name = X509_ERROR_NAMES.get(r_base[idx], str(r_base[idx]))
                     raise ScriptError(
                         f"baseline corpus disagreement on `{case.label}`: "
-                        f"expected={want_ok}, rcore={r_ok}({r_name}), openssl={o_ok}, go={g_ok}"
+                        f"expected={want_ok}, carbyne={r_ok}({r_name}), openssl={o_ok}, go={g_ok}"
                     )
         finally:
-            rcore_w.close()
+            carbyne_w.close()
             ossl_w.close()
             go_w.close()
 
@@ -1357,7 +1357,7 @@ def run_x509_differential_fuzz(
 
         agreed_accept = 0
         agreed_reject = 0
-        stricter_rcore = 0
+        stricter_carbyne = 0
         with ThreadPoolExecutor(max_workers=len(shards)) as pool:
             futs = [
                 pool.submit(
@@ -1379,7 +1379,7 @@ def run_x509_differential_fuzz(
                 acc, rej, st = fut.result()
                 agreed_accept += acc
                 agreed_reject += rej
-                stricter_rcore += st
+                stricter_carbyne += st
 
     dt_total = time.monotonic() - t0
     dt_fuzz = time.monotonic() - t_fuzz0
@@ -1387,7 +1387,7 @@ def run_x509_differential_fuzz(
     print(
         f"  PASS: X.509 differential fuzzing ({iters} mutated chains in {dt_fuzz:.2f}s "
         f"[{dt_total:.2f}s incl worker compile], {rate:,.0f} chains/s; "
-        f"accept={agreed_accept}, reject={agreed_reject}, stricter={stricter_rcore}, "
+        f"accept={agreed_accept}, reject={agreed_reject}, stricter={stricter_carbyne}, "
         f"permissive_false_accepts=0)"
     )
 
@@ -1409,7 +1409,7 @@ def main() -> int:
     parser.add_argument("--reproduce-case", type=int, default=None)
     args = parser.parse_args()
 
-    x509_bin, tls_bin = _build_rcore_examples()
+    x509_bin, tls_bin = _build_carbyne_examples()
     if args.x509_iters > 0:
         run_x509_differential_fuzz(
             x509_bin,

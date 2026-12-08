@@ -1,0 +1,495 @@
+#![allow(unsafe_code)]
+
+#[cfg(not(miri))]
+use core::arch::{asm, global_asm};
+#[cfg(not(miri))]
+use core::ptr;
+
+#[cfg(not(miri))]
+pub(super) const SYS_EVENTFD2: usize = 19;
+#[cfg(not(miri))]
+pub(super) const SYS_DUP3: usize = 24;
+#[cfg(not(miri))]
+pub(super) const SYS_FCNTL: usize = 25;
+#[cfg(not(miri))]
+pub(super) const SYS_MKDIRAT: usize = 34;
+#[cfg(not(miri))]
+pub(super) const SYS_UNLINKAT: usize = 35;
+#[cfg(not(miri))]
+pub(super) const SYS_SYMLINKAT: usize = 36;
+#[cfg(not(miri))]
+pub(super) const SYS_FTRUNCATE: usize = 46;
+#[cfg(not(miri))]
+pub(super) const SYS_FCHDIR: usize = 50;
+#[cfg(not(miri))]
+pub(super) const SYS_CLOSE: usize = 57;
+#[cfg(not(miri))]
+pub(super) const SYS_PIPE2: usize = 59;
+#[cfg(not(miri))]
+pub(super) const SYS_READ: usize = 63;
+#[cfg(not(miri))]
+pub(super) const SYS_WRITE: usize = 64;
+#[cfg(not(miri))]
+pub(super) const SYS_SIGNALFD4: usize = 74;
+#[cfg(not(miri))]
+pub(super) const SYS_EXIT: usize = 93;
+#[cfg(not(miri))]
+pub(super) const SYS_EXIT_GROUP: usize = 94;
+#[cfg(not(miri))]
+pub(super) const SYS_WAITID: usize = 95;
+#[cfg(not(miri))]
+pub(super) const SYS_FUTEX: usize = 98;
+#[cfg(not(miri))]
+pub(super) const SYS_CLOCK_GETTIME: usize = 113;
+#[cfg(not(miri))]
+pub(super) const SYS_SCHED_SETAFFINITY: usize = 122;
+#[cfg(not(miri))]
+pub(super) const SYS_SCHED_GETAFFINITY: usize = 123;
+#[cfg(not(miri))]
+pub(super) const SYS_KILL: usize = 129;
+#[cfg(not(miri))]
+pub(super) const SYS_TGKILL: usize = 131;
+#[cfg(not(miri))]
+pub(super) const SYS_RT_SIGPROCMASK: usize = 135;
+#[cfg(not(miri))]
+pub(super) const SYS_GETRUSAGE: usize = 165;
+#[cfg(not(miri))]
+pub(super) const SYS_PRCTL: usize = 167;
+#[cfg(not(miri))]
+pub(super) const SYS_GETPID: usize = 172;
+#[cfg(not(miri))]
+pub(super) const SYS_GETPPID: usize = 173;
+#[cfg(not(miri))]
+pub(super) const SYS_GETTID: usize = 178;
+#[cfg(not(miri))]
+pub(super) const SYS_SOCKET: usize = 198;
+#[cfg(not(miri))]
+pub(super) const SYS_BIND: usize = 200;
+#[cfg(not(miri))]
+pub(super) const SYS_LISTEN: usize = 201;
+#[cfg(not(miri))]
+pub(super) const SYS_GETSOCKNAME: usize = 204;
+#[cfg(not(miri))]
+pub(super) const SYS_GETPEERNAME: usize = 205;
+#[cfg(not(miri))]
+pub(super) const SYS_SETSOCKOPT: usize = 208;
+#[cfg(not(miri))]
+pub(super) const SYS_MUNMAP: usize = 215;
+#[cfg(not(miri))]
+pub(super) const SYS_CLONE: usize = 220;
+#[cfg(not(miri))]
+pub(super) const SYS_MMAP: usize = 222;
+#[cfg(not(miri))]
+pub(super) const SYS_MPROTECT: usize = 226;
+#[cfg(not(miri))]
+pub(super) const SYS_MLOCK: usize = 228;
+#[cfg(not(miri))]
+pub(super) const SYS_MADVISE: usize = 233;
+#[cfg(not(miri))]
+pub(super) const SYS_GETRANDOM: usize = 278;
+#[cfg(not(miri))]
+pub(super) const SYS_EXECVEAT: usize = 281;
+#[cfg(not(miri))]
+pub(super) const SYS_MLOCK2: usize = 284;
+#[cfg(not(miri))]
+pub(super) const SYS_PIDFD_SEND_SIGNAL: usize = 424;
+#[cfg(not(miri))]
+pub(super) const SYS_IO_URING_SETUP: usize = 425;
+#[cfg(not(miri))]
+pub(super) const SYS_IO_URING_ENTER: usize = 426;
+#[cfg(not(miri))]
+pub(super) const SYS_IO_URING_REGISTER: usize = 427;
+#[cfg(not(miri))]
+pub(super) const SYS_PIDFD_OPEN: usize = 434;
+#[cfg(not(miri))]
+pub(super) const SYS_CLONE3: usize = 435;
+#[cfg(not(miri))]
+pub(super) const SYS_OPENAT2: usize = 437;
+#[cfg(not(miri))]
+pub(super) const SYS_FUTEX_WAITV: usize = 449;
+
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
+unsafe extern "C" {
+    pub fn _start() -> !;
+}
+
+// ============================================================================
+// Linux AArch64 ELF ABI Note & Process Entrypoint (`_start`)
+// ============================================================================
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
+global_asm!(
+    // ------------------------------------------------------------------------
+    // ELF `.note.ABI-tag` (`PT_NOTE`, `NT_GNU_ABI_TAG`)
+    // ------------------------------------------------------------------------
+    ".section .note.ABI-tag, \"aR\", @note",
+    ".p2align 2",
+    ".long 4",                  // namesz: sizeof("GNU\0") = 4 bytes
+    ".long 16",                 // descsz: 4 * sizeof(u32) = 16 bytes
+    ".long 1",                  // type:   NT_GNU_ABI_TAG (1)
+    ".asciz \"GNU\"",           // owner:  "GNU\0"
+    ".long 0",                  // os:     ELF_NOTE_OS_LINUX (0)
+    ".long 3, 7, 0",            // abi:    Linux 3.7.0+
+
+    // ------------------------------------------------------------------------
+    // Process Entrypoint (`_start`)
+    // ------------------------------------------------------------------------
+    ".section .text._start, \"ax\", @progbits",
+    ".globl _start",
+    ".type _start, @function",
+    ".p2align 4",
+    "_start:",
+    ".cfi_startproc",
+
+    // Mark link register (`x30`) and frame pointer (`x29`) undefined so DWARF
+    // unwinders stop cleanly at `_start`.
+    ".cfi_undefined x30",
+    ".cfi_undefined x29",
+
+    // Armv8.5-A Branch Target Identification (`bti c`, encoded as `hint #34`).
+    "hint #34",
+
+    // AAPCS64 §6.4.6: zero frame pointer (`x29`) and link register (`x30`).
+    "mov x29, #0",
+    "mov x30, #0",
+
+    // Capture unmodified initial `sp` into `x0` before aligning `sp`.
+    "mov x0, sp",
+
+    // Align `sp` down to a 16-byte boundary (`x0 & ~0xf`).
+    "and sp, x0, #-16",
+
+    // Enter Rust startup code: `entry_trampoline(initial_sp: *const usize) -> !`.
+    "bl {entry}",
+
+    // Permanently undefined A64 instruction (`0x00000000` -> `SIGILL`).
+    "udf #0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+
+    // Explicitly mark stack non-executable (`PT_GNU_STACK` = `RW`) and restore section.
+    ".section .note.GNU-stack, \"\", @progbits",
+    ".previous",
+    entry = sym super::entry_trampoline,
+);
+
+/// Raises an immediate architectural undefined-instruction trap (`SIGILL`).
+#[cfg(not(miri))]
+#[inline]
+pub(super) fn trap() -> ! {
+    // SAFETY: `udf #0` is permanently undefined in A64 and never advances `pc`.
+    unsafe {
+        asm!("udf #0", options(noreturn, nostack));
+    }
+}
+
+// ============================================================================
+// Linux AArch64 Raw System Call Primitives (`svc #0` ABI)
+// ============================================================================
+//
+// Linux `el0_svc` preserves `x1`..`x30` and 128-bit `v0`..`v31`, EXCEPT when SVE
+// (`target_feature = "sve"`) is active: per `Documentation/arch/arm64/sve.rst` §3,
+// `svc #0` zeroes `z0..z31[VL-1:128]`, `p0..p15`, and `ffr`. Under `+sve`, we add
+// `clobber_abi("C")` so LLVM spills/reloads live scalable SVE vectors and predicates
+// across syscalls while keeping zero extra register clobbers on baseline Armv8.0-A.
+
+#[cfg(all(not(miri), not(target_feature = "sve")))]
+macro_rules! svc_call {
+    ($($tokens:tt)*) => {
+        asm!("svc #0", $($tokens)*, options(nostack))
+    };
+}
+
+#[cfg(all(not(miri), target_feature = "sve"))]
+macro_rules! svc_call {
+    ($($tokens:tt)*) => {
+        asm!("svc #0", $($tokens)*, clobber_abi("C"), options(nostack))
+    };
+}
+
+#[cfg(all(not(miri), not(target_feature = "sve")))]
+macro_rules! svc_call_ro {
+    ($($tokens:tt)*) => {
+        asm!("svc #0", $($tokens)*, options(nostack, readonly))
+    };
+}
+
+#[cfg(all(not(miri), target_feature = "sve"))]
+macro_rules! svc_call_ro {
+    ($($tokens:tt)*) => {
+        asm!("svc #0", $($tokens)*, clobber_abi("C"), options(nostack, readonly))
+    };
+}
+
+#[cfg(not(miri))]
+#[derive(Clone, Copy)]
+pub(super) struct Arg(*const u8);
+
+#[cfg(not(miri))]
+impl Arg {
+    #[inline]
+    pub(super) const fn int(v: usize) -> Self {
+        Self(ptr::without_provenance(v))
+    }
+
+    #[inline]
+    pub(super) const fn ptr<T>(p: *const T) -> Self {
+        Self(p.cast::<u8>())
+    }
+
+    #[inline]
+    pub(super) const fn mut_ptr<T>(p: *mut T) -> Self {
+        Self(p.cast::<u8>())
+    }
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall0(nr: usize) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 0-argument syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            lateout("x0") ret
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall1(nr: usize, a1: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 1-argument syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall2(nr: usize, a1: Arg, a2: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 2-argument syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret,
+            in("x1") a2.0
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall3(nr: usize, a1: Arg, a2: Arg, a3: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 3-argument syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret,
+            in("x1") a2.0,
+            in("x2") a3.0
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall3_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 3-argument read-only syscall contract for `nr`.
+    unsafe {
+        svc_call_ro!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret,
+            in("x1") a2.0,
+            in("x2") a3.0
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall4(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 4-argument syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret,
+            in("x1") a2.0,
+            in("x2") a3.0,
+            in("x3") a4.0
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall4_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 4-argument read-only syscall contract for `nr`.
+    unsafe {
+        svc_call_ro!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret,
+            in("x1") a2.0,
+            in("x2") a3.0,
+            in("x3") a4.0
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall5(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg, a5: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 5-argument syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret,
+            in("x1") a2.0,
+            in("x2") a3.0,
+            in("x3") a4.0,
+            in("x4") a5.0
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall5_ro(nr: usize, a1: Arg, a2: Arg, a3: Arg, a4: Arg, a5: Arg) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 5-argument read-only syscall contract for `nr`.
+    unsafe {
+        svc_call_ro!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret,
+            in("x1") a2.0,
+            in("x2") a3.0,
+            in("x3") a4.0,
+            in("x4") a5.0
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn syscall6(
+    nr: usize,
+    a1: Arg,
+    a2: Arg,
+    a3: Arg,
+    a4: Arg,
+    a5: Arg,
+    a6: Arg,
+) -> isize {
+    let ret: isize;
+    // SAFETY: Caller upholds the Linux AArch64 6-argument syscall contract for `nr`.
+    unsafe {
+        svc_call!(
+            in("x8") nr,
+            inlateout("x0") a1.0 => ret,
+            in("x1") a2.0,
+            in("x2") a3.0,
+            in("x3") a4.0,
+            in("x4") a5.0,
+            in("x5") a6.0
+        );
+    }
+    ret
+}
+
+#[cfg(not(miri))]
+#[inline]
+pub(super) unsafe fn syscall_mmap(
+    addr: *mut u8,
+    len: usize,
+    prot: usize,
+    flags: usize,
+    fd: isize,
+    offset: usize,
+) -> *mut u8 {
+    let ret: *mut u8;
+    // SAFETY: Caller upholds the Linux AArch64 `mmap(2)` syscall contract.
+    unsafe {
+        svc_call!(
+            in("x8") SYS_MMAP,
+            inlateout("x0") addr => ret,
+            in("x1") len,
+            in("x2") prot,
+            in("x3") flags,
+            in("x4") fd,
+            in("x5") offset
+        );
+    }
+    ret
+}
+
+// ============================================================================
+// Freestanding `clone3` Thread Trampoline
+// ============================================================================
+
+#[cfg(not(miri))]
+unsafe extern "C" {
+    pub(super) fn __carbyne_clone3_spawn(cl_args: *const u8, size: usize) -> isize;
+    pub(super) fn __carbyne_clone_fallback(
+        flags: usize,
+        child_sp: *mut u8,
+        tid_ptr: *mut u32,
+    ) -> isize;
+}
+
+#[cfg(not(miri))]
+global_asm!(
+    ".section .text.__carbyne_clone3_spawn, \"ax\", @progbits",
+    ".globl __carbyne_clone3_spawn",
+    ".type __carbyne_clone3_spawn, @function",
+    ".p2align 2",
+    "__carbyne_clone3_spawn:",
+    ".cfi_startproc",
+    "hint #34",     // Armv8.5-A `bti c`
+    "mov x8, #435", // SYS_CLONE3 (`x0 = cl_args`, `x1 = size`)
+    "svc #0",
+    "cbz x0, .Lcarbyne_clone3_child",
+    "ret", // Parent: returns child `tid > 0` or `-errno < 0`
+    ".globl __carbyne_clone_fallback",
+    ".type __carbyne_clone_fallback, @function",
+    "__carbyne_clone_fallback:",
+    "hint #34",     // Armv8.5-A `bti c`
+    "mov x4, x2",   // `CONFIG_CLONE_BACKWARDS`: `x4 = child_tid`, `x2 = parent_tid`
+    "mov x3, #0",   // `x3 = tls` (`0`)
+    "mov x8, #220", // SYS_CLONE fallback when seccomp / `qemu-user` returns `ENOSYS` for `clone3`
+    "svc #0",
+    "cbz x0, .Lcarbyne_clone3_child",
+    "ret",
+    ".Lcarbyne_clone3_child:",
+    ".cfi_undefined x30",
+    ".cfi_undefined x29",
+    "mov x29, #0",           // AAPCS64 outermost FP = 0
+    "mov x30, #0",           // AAPCS64 LR = 0
+    "ldp x1, x0, [sp], #16", // `x1 = entry_fn`, `x0 = arg`, `sp` advances atomically by 16B
+    "blr x1",                // `extern "C" fn(*mut u8) -> i32` with 16-byte aligned `sp`
+    "mov x8, #93",           // SYS_EXIT (per-thread exit, triggering `CLONE_CHILD_CLEARTID`)
+    "svc #0",
+    "udf #0", // Architectural trap if seccomp blocked `SYS_EXIT`
+    ".cfi_endproc",
+    ".size __carbyne_clone3_spawn, . - __carbyne_clone3_spawn",
+    ".section .note.GNU-stack, \"\", @progbits",
+    ".previous",
+);

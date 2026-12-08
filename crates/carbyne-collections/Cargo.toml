@@ -1,0 +1,34 @@
+[package]
+name = "carbyne-collections"
+description = "Explicit fixed-capacity collections carved from Arena or stack slices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+carbyne-sys = { workspace = true }
+carbyne-alloc = { workspace = true }
+carbyne-math = { workspace = true }
+
+[[test]]
+name = "collections_ext_suite"
+harness = false
+
+[[bench]]
+name = "collections_ext_bench"
+harness = false
+
+[lints]
+workspace = true

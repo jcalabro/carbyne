@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rcore — Architecture Plan &amp; Engineering Tracker</title>
+  <title>carbyne — Architecture Plan &amp; Engineering Tracker</title>
   <style>
     :root {
       --bg: #0d1117;
@@ -548,12 +548,12 @@
 <body>
 <div class="layout">
   <aside class="toc">
-    <div class="brand">rcore</div>
+    <div class="brand">carbyne</div>
     <div class="brand-sub">No-Std / No-Libc Rust Core &amp; Deterministic Runtime Plan</div>
     <nav>
       <div class="toc-section">Foundations</div>
       <ul>
-        <li><a href="#why">1. Why Build rcore?</a></li>
+        <li><a href="#why">1. Why Build carbyne?</a></li>
         <li><a href="#principles">2. Design Laws &amp; Anti-Goals</a></li>
         <li><a href="#architecture">3. Layered Architecture</a></li>
         <li><a href="#ordering">4. Why Sequence Matters</a></li>
@@ -581,9 +581,9 @@
   <main>
     <header class="hero">
       <div class="eyebrow">LIVING ARCHITECTURE &amp; TRACKING DOCUMENT</div>
-      <h1><code>rcore</code> — Rebuilding the Rust Standard Library from First Principles</h1>
+      <h1><code>carbyne</code> — Rebuilding the Rust Standard Library from First Principles</h1>
       <p class="lead">
-        <code>rcore</code> is a freestanding <code>#![no_std]</code>, <code>#![no_main]</code>, zero-<code>libc</code>,
+        <code>carbyne</code> is a freestanding <code>#![no_std]</code>, <code>#![no_main]</code>, zero-<code>libc</code>,
         zero-external-dependency core library and deterministic async runtime for Rust. It replaces
         <code>std</code> and <code>alloc</code> for mission-critical infrastructure where every byte of memory,
         every CPU cycle, every kernel transition, and every source of nondeterminism must be explicitly
@@ -627,7 +627,7 @@
 
     <!-- ================================================================== -->
     <section id="why">
-      <h2>1. Why Build <code>rcore</code>? (Why <code>std</code> Cannot Be Patched Into This)</h2>
+      <h2>1. Why Build <code>carbyne</code>? (Why <code>std</code> Cannot Be Patched Into This)</h2>
       <p>
         Rust's language semantics—affine ownership, lifetimes, <code>Send</code>/<code>Sync</code>, and zero-cost
         generics—are arguably the strongest foundation ever created for systems software. Yet the standard
@@ -643,7 +643,7 @@
             <code>alloc</code> wires a global ambient allocator into <code>Vec</code>, <code>String</code>,
             <code>Box</code>, and <code>HashMap</code>. Any push can silently allocate, fragment long-lived heaps,
             trigger kernel demand-paging faults + TLB shootdowns on tail-latency paths, or abort the process on OOM
-            instead of applying explicit backpressure. <strong>In <code>rcore</code>, all memory is reserved and
+            instead of applying explicit backpressure. <strong>In <code>carbyne</code>, all memory is reserved and
             pre-faulted up front once</strong>, then partitioned explicitly via <code>Arena</code>, <code>Scratch</code>,
             and <code>Pool</code>.
           </p>
@@ -656,7 +656,7 @@
             <code>TcpStream::connect()</code>, or <code>File::open()</code> directly. Once I/O, clocks, and entropy are
             ambient globals, you cannot run a cluster of nodes deterministically in a single thread from a seed—nor
             fast-forward 100 hours of timeouts in 5 milliseconds, nor deterministically replay a rare consensus + torn-disk
-            bug. <strong>In <code>rcore</code>, time, entropy, disk, and network exist solely behind swappable capabilities.</strong>
+            bug. <strong>In <code>carbyne</code>, time, entropy, disk, and network exist solely behind swappable capabilities.</strong>
           </p>
         </div>
 
@@ -666,7 +666,7 @@
             Modern hardware and kernels amortize overhead over batches: SIMD lanes (16–64 bytes), cache lines (64 bytes),
             and <code>io_uring</code> submission/completion rings (dozens of ops per syscall). <code>std</code>'s APIs
             (<code>GlobalAlloc::alloc</code>, <code>Iterator::next</code>, <code>Read::read</code>, <code>epoll</code>
-            readiness per fd) pay function, branch, or syscall overhead per item. <strong><code>rcore</code> treats batch
+            readiness per fd) pay function, branch, or syscall overhead per item. <strong><code>carbyne</code> treats batch
             operations as the primary fast path</strong> (<code>Pool::acquire_uninit</code>, <code>BitSet::claim_next_zeros</code>,
             <code>RingBuf::enqueue_copied</code>, batch SQE/CQE rings).
           </p>
@@ -678,7 +678,7 @@
             Rust's <code>Future::poll</code> readiness model borrows stack/caller buffers (<code>&amp;mut [u8]</code>)
             across <code>.await</code>. With true completion kernels (<code>io_uring</code>, Windows <code>IoRing</code>/<code>IOCP</code>,
             NVMe DMA), dropping a future while the kernel still holds that pointer causes instant memory corruption
-            (use-after-free) unless libraries secretly copy through heap buffers. <strong><code>rcore</code> passes owned
+            (use-after-free) unless libraries secretly copy through heap buffers. <strong><code>carbyne</code> passes owned
             <code>Lease&lt;'pool, [u8]&gt;</code> handles into the I/O ring and returns them on CQE completion—zero copies,
             zero heap, UAF-impossible by construction.</strong>
           </p>
@@ -689,7 +689,7 @@
           <p>
             Linking <code>libc</code> drags in dynamic-linker startup code, C thread-local <code>errno</code>,
             <code>pthread</code> cancellation/atexit locks, locale machinery, and host-toolchain drift. On Linux, the
-            kernel syscall ABI—not <code>glibc</code>—is the true stable contract. <strong><code>rcore</code> implements
+            kernel syscall ABI—not <code>glibc</code>—is the true stable contract. <strong><code>carbyne</code> implements
             its own <code>_start</code>, syscall tables, and SIMD memory symbols</strong>, producing tiny, static,
             reproducible binaries built from a pinned Nix flake.
           </p>
@@ -700,7 +700,7 @@
           <p>
             <code>s[i]</code>, <code>.unwrap()</code>, <code>println!</code>, and complex procedural/declarative macros
             obscure control flow, bloat compile times, and turn recoverable boundary conditions into crashes.
-            <strong><code>rcore</code> denies <code>panic</code>, <code>indexing_slicing</code>, <code>unwrap_used</code>,
+            <strong><code>carbyne</code> denies <code>panic</code>, <code>indexing_slicing</code>, <code>unwrap_used</code>,
             and <code>unsafe_code</code> crate-wide</strong>, uses almost zero macros, and returns unconsumed values
             via <code>FullError&lt;T&gt;</code> and <code>CapError</code>.
           </p>
@@ -715,7 +715,7 @@
         <thead>
           <tr>
             <th style="width: 24%;">Dimension</th>
-            <th style="width: 38%;"><code>rcore</code> Law (Always)</th>
+            <th style="width: 38%;"><code>carbyne</code> Law (Always)</th>
             <th style="width: 38%;">Explicit Anti-Goal (Never)</th>
           </tr>
         </thead>
@@ -760,7 +760,7 @@
       </p>
 
       <div class="svg-diagram">
-        <svg viewBox="0 0 980 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="rcore layered architecture diagram">
+        <svg viewBox="0 0 980 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="carbyne layered architecture diagram">
           <defs>
             <style>
               .box-done { fill: rgba(63, 185, 80, 0.13); stroke: #3fb950; stroke-width: 1.6; rx: 8; }
@@ -790,7 +790,7 @@
 
           <!-- Layer 5: Completion Runtime & Deterministic Simulator Seam -->
           <rect class="box-seam" x="20" y="84" width="940" height="106"/>
-          <text class="lbl-title" x="38" y="106">Layer 5 · Completion Runtime, Executor &amp; Deterministic Simulation Seam (rcore::io, rcore::rt, rcore::sim, rcore::sync)</text>
+          <text class="lbl-title" x="38" y="106">Layer 5 · Completion Runtime, Executor &amp; Deterministic Simulation Seam (carbyne::io, carbyne::rt, carbyne::sim, carbyne::sync)</text>
           <text class="lbl-tag-plan" x="855" y="106">[PHASES 5 &amp; 6]</text>
 
           <rect class="box-plan" x="38" y="118" width="445" height="58"/>
@@ -804,29 +804,29 @@
           <!-- Layer 3 & 4: Determinism & Domain Types -->
           <rect class="box-done" x="20" y="204" width="460" height="68"/>
           <text class="lbl-title" x="38" y="227">Layer 3 · Time, Entropy &amp; Timer Wheel</text>
-          <text class="lbl-sub" x="38" y="247">rcore::time (Instant, Duration, TimerWheel) · rcore::rand (Seed, Rng)</text>
+          <text class="lbl-sub" x="38" y="247">carbyne::time (Instant, Duration, TimerWheel) · carbyne::rand (Seed, Rng)</text>
           <text class="lbl-tag-done" x="398" y="227">[DONE · P3]</text>
 
           <rect class="box-next" x="500" y="204" width="460" height="68"/>
           <text class="lbl-title" x="518" y="227">Layer 4 · Pure Domain &amp; Capability Types</text>
-          <text class="lbl-sub" x="518" y="247">rcore::net (IpAddr, SocketAddr) · rcore::path · rcore::trace</text>
+          <text class="lbl-sub" x="518" y="247">carbyne::net (IpAddr, SocketAddr) · carbyne::path · carbyne::trace</text>
           <text class="lbl-tag-next" x="880" y="227">[NEXT · P4]</text>
 
           <!-- Layer 2: Collections & Bytes -->
           <rect class="box-done" x="20" y="286" width="940" height="62"/>
-          <text class="lbl-title" x="38" y="309">Layer 2 · Bounded Containers &amp; Wire Codecs (rcore::collections, rcore::bytes)</text>
+          <text class="lbl-title" x="38" y="309">Layer 2 · Bounded Containers &amp; Wire Codecs (carbyne::collections, carbyne::bytes)</text>
           <text class="lbl-sub" x="38" y="329">FixedVec · RingBuf · BitSet · SlotMap (ABA-safe) · FixedTable (SIMD SwissTable + FastHasher) · ByteBuf · ByteReader · FixedStr</text>
           <text class="lbl-tag-done" x="880" y="309">[DONE · P2]</text>
 
           <!-- Layer 1: Static Allocators -->
           <rect class="box-done" x="20" y="362" width="940" height="58"/>
-          <text class="lbl-title" x="38" y="384">Layer 1 · Up-Front Pre-Faulted Memory Subsystem (rcore::alloc)</text>
+          <text class="lbl-title" x="38" y="384">Layer 1 · Up-Front Pre-Faulted Memory Subsystem (carbyne::alloc)</text>
           <text class="lbl-sub" x="38" y="404">MemoryMap (THP / HugeTLB / Guard Pages / PopulateWrite / mlock) · Arena · Scratch · Pool &amp; Lease · Align · Zeroable</text>
           <text class="lbl-tag-done" x="880" y="384">[DONE · P1]</text>
 
           <!-- Layer 0: Entry, Syscalls & SIMD Mem -->
           <rect class="box-done" x="20" y="434" width="940" height="54"/>
-          <text class="lbl-title" x="38" y="455">Layer 0 · Entrypoint ABI, Raw Syscalls &amp; SIMD Memory Primitives (rcore::sys, rcore::mem, rcore::args)</text>
+          <text class="lbl-title" x="38" y="455">Layer 0 · Entrypoint ABI, Raw Syscalls &amp; SIMD Memory Primitives (carbyne::sys, carbyne::mem, carbyne::args)</text>
           <text class="lbl-sub" x="38" y="474">_start · StackArgs (argv/envp/auxv) · SSE2 &amp; AdvSIMD memcpy/memmove/memset/memcmp/strlen/find_byte · Static ELF</text>
           <text class="lbl-tag-done" x="880" y="455">[DONE · P0]</text>
         </svg>
@@ -839,7 +839,7 @@
       <div class="callout">
         <div class="callout-title">Critical Ordering Rule: Capabilities Before Syscall Wrappers</div>
         If we built synchronous convenience wrappers like <code>File::open</code>, <code>TcpStream::connect</code>,
-        or ambient <code>Instant::now()</code> directly over <code>rcore::sys</code> <em>before</em> establishing
+        or ambient <code>Instant::now()</code> directly over <code>carbyne::sys</code> <em>before</em> establishing
         explicit <code>Clock</code>, <code>Rng</code>, and completion-ring <code>Lease</code> ownership, early code
         would hardcode blocking syscalls and borrowed stack slices. Retrofitting deterministic simulation or
         <code>io_uring</code> buffer ownership later would force a breaking rewrite of every caller.
@@ -849,7 +849,7 @@
           <strong>First (Phases 0–2, Done):</strong> Nail freestanding startup, pre-faulted memory (<code>MemoryMap</code> /
           <code>Arena</code> / <code>Pool</code>), and bounded containers (<code>RingBuf</code> / <code>SlotMap</code> /
           <code>FixedTable</code> / <code>ByteBuf</code>) so the runtime itself can be built in 100% safe, allocation-free
-          <code>rcore</code> idioms.
+          <code>carbyne</code> idioms.
         </li>
         <li>
           <strong>Second (Phases 3–4, Next):</strong> Define pure, syscall-free <code>time</code> (including an
@@ -896,7 +896,7 @@
             <h4>Why We Did This</h4>
             <p>
               To eliminate <code>std</code> and <code>libc</code> without sacrificing safety, debuggability, or
-              portability across Linux kernels and CPUs, <code>rcore</code> owns the entire binary lifecycle from the
+              portability across Linux kernels and CPUs, <code>carbyne</code> owns the entire binary lifecycle from the
               first instruction executed by the kernel ELF loader (<code>_start</code>) down to the C ABI memory
               symbols LLVM emits implicitly.
             </p>
@@ -911,7 +911,7 @@
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
               <li><span class="tick tick-done">DONE</span><span>Nix flake + <code>just check / miri / test-qemu / bench</code></span></li>
-              <li><span class="tick tick-done">DONE</span><span><code>rcore::entry!(main)</code> &amp; raw <code>_start</code> (<code>x86_64</code> + <code>aarch64</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>carbyne::entry!(main)</code> &amp; raw <code>_start</code> (<code>x86_64</code> + <code>aarch64</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span>Zero-alloc <code>ProcessArgs</code> parser (<code>argv</code>, <code>envp</code>, <code>auxv</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span>64B unrolled SIMD <code>mem</code> routines + internal <code>.got</code>-free fast paths</span></li>
               <li><span class="tick tick-done">DONE</span><span><code>scripts/verify_elf.py</code> (28 debug/release binaries audited)</span></li>
@@ -924,7 +924,7 @@
       <!-- ==================== PHASE 1 ==================== -->
       <article class="phase-card" id="phase-1" data-status="done">
         <div class="phase-head">
-          <h3 class="phase-title">Phase 1 — Up-Front Pre-Faulted Memory Subsystem (<code>rcore::alloc</code>)</h3>
+          <h3 class="phase-title">Phase 1 — Up-Front Pre-Faulted Memory Subsystem (<code>carbyne::alloc</code>)</h3>
           <div class="phase-meta">
             <span>src/alloc/{mod,map,arena,pool}.rs</span>
             <span class="badge badge-done">DONE</span>
@@ -973,7 +973,7 @@
           <div>
             <h4>Why We Did This</h4>
             <p>
-              Both user applications and <code>rcore</code>'s own upcoming I/O runtime require vectors, queues, ID
+              Both user applications and <code>carbyne</code>'s own upcoming I/O runtime require vectors, queues, ID
               allocators, generational handle maps, hash tables, and wire encoders that carve their backing slices
               explicitly from an <code>Arena</code> or stack buffer and never implicitly reallocate or seed hashes from
               hidden globals.
@@ -1020,10 +1020,10 @@
             </p>
             <h4>Concrete Design &amp; Invariants</h4>
             <ul>
-              <li><strong><code>rcore::time</code>:</strong> Separate <code>Instant</code> (monotonic <code>u64</code> nanos relative to epoch, supports <code>checked_duration_since</code> / deadline arithmetic, never wall-clock) from <code>UnixTimestamp</code> (wall time for logs/headers only) and <code>Duration</code>.</li>
+              <li><strong><code>carbyne::time</code>:</strong> Separate <code>Instant</code> (monotonic <code>u64</code> nanos relative to epoch, supports <code>checked_duration_since</code> / deadline arithmetic, never wall-clock) from <code>UnixTimestamp</code> (wall time for logs/headers only) and <code>Duration</code>.</li>
               <li><strong>Capability Clock:</strong> Replace direct reliance on ambient <code>monotonic_nanos()</code> with an explicit <code>Clock</code> capability (<code>OsClock</code> with Linux ELF64 vDSO fast path + syscall fallback, and <code>ManualClock</code>) so simulated workloads cannot accidentally read host hardware time.</li>
               <li><strong><code>TimerWheel</code>:</strong> Fixed-capacity 6-level hierarchical hashed timer wheel carved from <code>Arena</code> via <code>Zeroable</code> intrusive slots + 64-bit ABA-safe generational <code>TimerToken</code> handles: <code>O(1)</code> schedule (divisionless tick hashing), <code>O(1)</code> ABA-safe cancel, exact nanosecond expiry, and backpressure-safe batch <code>advance_to(now, out_expired: &amp;mut [TimerToken]) -&gt; usize</code> with zero allocations.</li>
-              <li><strong><code>rcore::rand</code>:</strong> Explicit <code>Seed([u8; 32])</code> + fast deterministic <code>Rng</code> (<code>Xoshiro256++</code>) and <code>ChaCha8Rng</code> stream, batch <code>fill_bytes</code>, Lemire unbiased bounded integers, slice <code>shuffle</code>, exact `#![no_std]` <code>Zipf</code> &amp; swarm weight helpers, and <code>sys::getrandom</code> only at the explicit process-edge seed bootstrap.</li>
+              <li><strong><code>carbyne::rand</code>:</strong> Explicit <code>Seed([u8; 32])</code> + fast deterministic <code>Rng</code> (<code>Xoshiro256++</code>) and <code>ChaCha8Rng</code> stream, batch <code>fill_bytes</code>, Lemire unbiased bounded integers, slice <code>shuffle</code>, exact `#![no_std]` <code>Zipf</code> &amp; swarm weight helpers, and <code>sys::getrandom</code> only at the explicit process-edge seed bootstrap.</li>
             </ul>
           </div>
           <div>
@@ -1060,9 +1060,9 @@
             </p>
             <h4>Concrete Design &amp; Invariants</h4>
             <ul>
-              <li><strong><code>rcore::net</code> (Data Plane):</strong> <code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>IpAddr</code>, <code>SocketAddrV4</code>, <code>SocketAddrV6</code>, <code>SocketAddr</code>, and CIDR prefix matching; SIMD/branchless ASCII formatting into <code>ByteBuf</code>/<code>FixedStr</code> and wire-endian conversion for kernel <code>sockaddr</code> structs. Never performs implicit DNS resolution!</li>
-              <li><strong><code>rcore::path</code> &amp; Capability FS Types:</strong> Validated NUL-free <code>FilePath</code> / bounded <code>PathBuf</code> backed by stack or <code>Arena</code> memory with an inline trailing NUL invariant so passing paths to Linux syscalls is zero-copy and zero-allocation; designed around directory-fd capabilities (<code>DirFd</code> + <code>openat2</code> <code>RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS</code>).</li>
-              <li><strong><code>rcore::trace</code>:</strong> Allocation-free, macro-minimal structured event sink writing compact binary/text records into a bounded <code>RingBuf</code> with explicit <code>Clock</code> timestamps, ready for batch async flushing or deterministic post-crash inspection in simulation.</li>
+              <li><strong><code>carbyne::net</code> (Data Plane):</strong> <code>Ipv4Addr</code>, <code>Ipv6Addr</code>, <code>IpAddr</code>, <code>SocketAddrV4</code>, <code>SocketAddrV6</code>, <code>SocketAddr</code>, and CIDR prefix matching; SIMD/branchless ASCII formatting into <code>ByteBuf</code>/<code>FixedStr</code> and wire-endian conversion for kernel <code>sockaddr</code> structs. Never performs implicit DNS resolution!</li>
+              <li><strong><code>carbyne::path</code> &amp; Capability FS Types:</strong> Validated NUL-free <code>FilePath</code> / bounded <code>PathBuf</code> backed by stack or <code>Arena</code> memory with an inline trailing NUL invariant so passing paths to Linux syscalls is zero-copy and zero-allocation; designed around directory-fd capabilities (<code>DirFd</code> + <code>openat2</code> <code>RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS</code>).</li>
+              <li><strong><code>carbyne::trace</code>:</strong> Allocation-free, macro-minimal structured event sink writing compact binary/text records into a bounded <code>RingBuf</code> with explicit <code>Clock</code> timestamps, ready for batch async flushing or deterministic post-crash inspection in simulation.</li>
             </ul>
           </div>
           <div>
@@ -1090,9 +1090,9 @@
         </div>
         <div class="phase-cols">
           <div>
-            <h4>Why This Is the Heart of <code>rcore</code></h4>
+            <h4>Why This Is the Heart of <code>carbyne</code></h4>
             <p>
-              This phase delivers the core promise of <code>rcore</code>: a single-threaded, share-nothing async &amp;
+              This phase delivers the core promise of <code>carbyne</code>: a single-threaded, share-nothing async &amp;
               batch completion runtime backed by <code>io_uring</code> in production and a TigerBeetle/FoundationDB-class
               deterministic fault-injection simulator under test—where <strong>every I/O operation is accounted for and
               replayable bit-for-bit from an input seed</strong>.
@@ -1109,12 +1109,12 @@
           <div>
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
-              <li><span class="tick tick-done">DONE</span><span>Core batch submission/completion types &amp; <code>Lease</code> DMA ownership state machine (<code>rcore::io</code>, <code>3.83 ns/op</code>)</span></li>
-              <li><span class="tick tick-done">DONE</span><span>Raw Linux <code>io_uring</code> syscalls, 3-tier progressive prober (<code>NO_MMAP</code> / <code>SINGLE_MMAP</code> / baseline), fixed/cloned buffers &amp; sparse direct files (<code>rcore::sys::uring</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Core batch submission/completion types &amp; <code>Lease</code> DMA ownership state machine (<code>carbyne::io</code>, <code>3.83 ns/op</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Raw Linux <code>io_uring</code> syscalls, 3-tier progressive prober (<code>NO_MMAP</code> / <code>SINGLE_MMAP</code> / baseline), fixed/cloned buffers &amp; sparse direct files (<code>carbyne::sys::uring</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span>Disk ops (<code>openat2</code>, <code>statx</code>, aligned <code>read</code>/<code>write</code>, <code>fsync</code>, <code>fallocate</code>, <code>ftruncate</code>, <code>renameat2</code>) + Virtual Finish-Time WFQ <code>DiskIoScheduler</code></span></li>
               <li><span class="tick tick-done">DONE</span><span>Net ops (<code>socket</code>, <code>bind</code>, <code>listen</code>, multishot <code>accept</code>/<code>recv</code> provided buffer rings, <code>SEND_ZC</code>, UDP, timeouts, <code>MSG_RING</code>)</span></li>
-              <li><span class="tick tick-done">DONE</span><span>Zero-allocation cooperative task executor over <code>Pool</code> / <code>SlotMap</code> + <code>SchedGroup</code> QoS &amp; shard-local sync (<code>rcore::rt</code>, <code>rcore::sync</code>, <code>7.48 ns/task</code>)</span></li>
-              <li><span class="tick tick-done">DONE</span><span><code>SimEngine</code> virtual network + crash/torn-write storage model + Swarm test runner + single-seed CLI (<code>rcore::sim</code>, <code>rcore_sim</code>, <code>79.5 Mev/s</code>, <code>8/8</code> Nemesis mutants killed)</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Zero-allocation cooperative task executor over <code>Pool</code> / <code>SlotMap</code> + <code>SchedGroup</code> QoS &amp; shard-local sync (<code>carbyne::rt</code>, <code>carbyne::sync</code>, <code>7.48 ns/task</code>)</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>SimEngine</code> virtual network + crash/torn-write storage model + Swarm test runner + single-seed CLI (<code>carbyne::sim</code>, <code>carbyne_sim</code>, <code>79.5 Mev/s</code>, <code>8/8</code> Nemesis mutants killed)</span></li>
               <li><span class="tick tick-done">DONE</span><span>Cancellation soundness tests (21/21 Miri + 1M live <code>ASYNC_CANCEL</code> <code>0xDE</code> poison races + 16k CQ overflow + 0 page faults) &amp; 33/33 multi-Linux QEMU VM matrix</span></li>
               <li><span class="tick tick-done">DONE</span><span>Twin-backend differential conformance suite (76/76 scenarios across <code>LinuxUring</code> Tiers 1–3 &amp; <code>SimEngine</code>) + <code>just profile</code>, <code>microscope</code> gate (<code>23.14 ns/op</code> NOP, <code>0</code> failed syscalls) &amp; Stopping Point #3 Opus 5.5 hardening</span></li>
             </ul>
@@ -1175,7 +1175,7 @@
             <h4>Why Multi-Platform Is Straightforward Under Our Constraints</h4>
             <p>
               Because Layers 1–4 and Layer 6 contain zero OS-specific types—and Layer 5 exposes a completion-oriented
-              <code>Lease</code> contract rather than POSIX <code>epoll</code>—porting <code>rcore</code> to a new OS
+              <code>Lease</code> contract rather than POSIX <code>epoll</code>—porting <code>carbyne</code> to a new OS
               only requires implementing the thin <code>sys</code> memory/process boundary and an <code>io</code>
               completion backend.
             </p>
@@ -1212,7 +1212,7 @@
             <h4>Why End-to-End Dogfooding Closes the Loop</h4>
             <p>
               A core library intended to underpin millions of lines of production code cannot only be tested with
-              isolated micro-suites. Building complete, realistic stateful services on top of <code>rcore</code>
+              isolated micro-suites. Building complete, realistic stateful services on top of <code>carbyne</code>
               validates ergonomics, exposes missing paper-cut APIs, and stress-tests <code>SimEngine</code> against real
               distributed/storage invariants.
             </p>
@@ -1220,7 +1220,7 @@
             <ul>
               <li><strong>Deterministic Signal Delivery:</strong> Mask async POSIX signals at thread startup (<code>rt_sigprocmask</code>) and consume them synchronously as ordinary completion events via <code>signalfd4</code> + <code>io_uring</code> (and coalesced virtual <code>SimIpc</code> signals)—eliminating async-signal-safety hazards completely.</li>
               <li><strong>Capability Process Management:</strong> Spawn child processes via <code>clone3(CLONE_PIDFD)</code> + <code>execveat</code> + async 2-byte <code>O_CLOEXEC</code> status pipe and await exit via <code>pidfd</code> completions on the I/O ring (zero global <code>SIGCHLD</code> races, RAII cancellation cleanup).</li>
-              <li><strong>Zero-Alloc CLI Flag Parser:</strong> Explicit, table/iterator-driven argument parser built directly on <code>ProcessArgs</code> (zero proc-macros, zero heap), driving the single-seed &amp; multi-threaded <code>rcore_sim</code> simulator binary.</li>
+              <li><strong>Zero-Alloc CLI Flag Parser:</strong> Explicit, table/iterator-driven argument parser built directly on <code>ProcessArgs</code> (zero proc-macros, zero heap), driving the single-seed &amp; multi-threaded <code>carbyne_sim</code> simulator binary.</li>
               <li><strong>Reference Flagship Workloads:</strong> (1) Sector-aligned crash-safe replicated WAL + deterministic <code>KvStateMachine</code> passing a <strong>1,000,000-seed Swarm DST campaign</strong> (<code>1,000</code> ASLR canaries, <code>19.09M</code> ops, <code>1.05B</code> events, <code>253.3M</code> faults, <code>0</code> violations), and (2) zero-page-fault multi-core <code>ShardedRuntime</code> <code>RRPC</code> + <code>HTTP/1.1</code> server (<code>7.86 &mu;s</code> Wire P50, <code>8.16 &mu;s</code> HTTP P50, <code>9.99 &mu;s</code> HTTP P99, <code>3.67</code> IPC under <code>microscope</code>).</li>
             </ul>
           </div>
@@ -1229,7 +1229,7 @@
             <ul class="checklist">
               <li><span class="tick tick-done">DONE</span><span>Masked synchronous signal handling via <code>SignalCap</code> (<code>signalfd4</code> / <code>SimIpc</code> completion ring)</span></li>
               <li><span class="tick tick-done">DONE</span><span><code>pidfd</code>-based <code>ProcessCommand</code> / <code>ChildProcess</code> spawn, stdio pipe leasing, &amp; async wait</span></li>
-              <li><span class="tick tick-done">DONE</span><span>Zero-allocation <code>rcore::cli</code> flag/option parser over <code>ProcessArgs</code> + <code>rcore_sim</code> CLI</span></li>
+              <li><span class="tick tick-done">DONE</span><span>Zero-allocation <code>carbyne::cli</code> flag/option parser over <code>ProcessArgs</code> + <code>carbyne_sim</code> CLI</span></li>
               <li><span class="tick tick-done">DONE</span><span>Reference crash-safe replicated WAL + <code>KvStateMachine</code> passing <strong>1,000,000-seed</strong> Swarm DST (<code>digest=0x28f9676a3b4e9ffd</code>)</span></li>
               <li><span class="tick tick-done">DONE</span><span>Reference zero-page-fault multi-core <code>ShardedRuntime</code> <code>RRPC</code>/<code>HTTP/1.1</code> server (<code>7.86 &mu;s</code> P50, <code>3.67</code> IPC under <code>microscope</code>)</span></li>
             </ul>
@@ -1242,7 +1242,7 @@
     <section id="verification">
       <h2>5. Seven-Layer Verification &amp; Performance Discipline</h2>
       <p>
-        Every PR and phase in <code>rcore</code> is held to all seven verification gates—no exceptions, no unmeasured
+        Every PR and phase in <code>carbyne</code> is held to all seven verification gates—no exceptions, no unmeasured
         claims, and very few toy unit tests in favor of deep integration, property, fuzz, hardware, and simulation suites:
       </p>
       <table>
@@ -1307,7 +1307,7 @@
     </section>
 
     <footer>
-      <span><code>rcore</code> · Architecture Plan &amp; Engineering Tracker</span>
+      <span><code>carbyne</code> · Architecture Plan &amp; Engineering Tracker</span>
       <span>Self-contained HTML · Zero external assets</span>
     </footer>
   </main>

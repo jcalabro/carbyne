@@ -21,11 +21,11 @@ if [[ "${UV_PYTHON:-}" == /nix/store/* ]]; then
             exec "$@"
         fi
     elif [[ "$SHELL_NAME" == "crypto" ]]; then
-        if [[ -n "${RCORE_OPENSSL_INCLUDE_DIR:-}" ]] && [[ -n "${RCORE_ARM64_VALGRIND_DIR:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+        if [[ -n "${CARBYNE_OPENSSL_INCLUDE_DIR:-}" ]] && [[ -n "${CARBYNE_ARM64_VALGRIND_DIR:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
             exec "$@"
         fi
     elif [[ "$SHELL_NAME" == "interop" ]]; then
-        if [[ -n "${RCORE_INTEROP_SHELL:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
+        if [[ -n "${CARBYNE_INTEROP_SHELL:-}" ]] && command -v "$PROBE_BIN" >/dev/null 2>&1; then
             exec "$@"
         fi
     elif command -v "$PROBE_BIN" >/dev/null 2>&1; then

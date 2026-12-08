@@ -1,31 +1,31 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/rcore-sys",
-    "crates/rcore-alloc",
-    "crates/rcore-collections",
-    "crates/rcore-bytes",
-    "crates/rcore-math",
-    "crates/rcore-time",
-    "crates/rcore-rand",
-    "crates/rcore-ops",
-    "crates/rcore-hash",
-    "crates/rcore-text",
-    "crates/rcore-encoding",
-    "crates/rcore-compress",
-    "crates/rcore-crypto",
-    "crates/rcore-net",
-    "crates/rcore-path",
-    "crates/rcore-debug",
-    "crates/rcore-cli",
-    "crates/rcore-io",
-    "crates/rcore-runtime",
-    "crates/rcore-dns",
-    "crates/rcore-tls",
-    "crates/rcore-http",
-    "crates/rcore-storage",
-    "crates/rcore-sim",
-    "crates/rcore",
+    "crates/carbyne-sys",
+    "crates/carbyne-alloc",
+    "crates/carbyne-collections",
+    "crates/carbyne-bytes",
+    "crates/carbyne-math",
+    "crates/carbyne-time",
+    "crates/carbyne-rand",
+    "crates/carbyne-ops",
+    "crates/carbyne-hash",
+    "crates/carbyne-text",
+    "crates/carbyne-encoding",
+    "crates/carbyne-compress",
+    "crates/carbyne-crypto",
+    "crates/carbyne-net",
+    "crates/carbyne-path",
+    "crates/carbyne-debug",
+    "crates/carbyne-cli",
+    "crates/carbyne-io",
+    "crates/carbyne-runtime",
+    "crates/carbyne-dns",
+    "crates/carbyne-tls",
+    "crates/carbyne-http",
+    "crates/carbyne-storage",
+    "crates/carbyne-sim",
+    "crates/carbyne",
 ]
 exclude = ["providers"]
 
@@ -34,35 +34,36 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/jcalabro/rcore"
+repository = "https://github.com/jcalabro/carbyne"
+readme = "README.md"
 keywords = ["no-std", "core", "runtime"]
 categories = ["no-std"]
 
 [workspace.dependencies]
-rcore-sys = { path = "crates/rcore-sys" }
-rcore-alloc = { path = "crates/rcore-alloc" }
-rcore-collections = { path = "crates/rcore-collections" }
-rcore-bytes = { path = "crates/rcore-bytes" }
-rcore-math = { path = "crates/rcore-math" }
-rcore-time = { path = "crates/rcore-time" }
-rcore-rand = { path = "crates/rcore-rand" }
-rcore-ops = { path = "crates/rcore-ops" }
-rcore-hash = { path = "crates/rcore-hash" }
-rcore-text = { path = "crates/rcore-text" }
-rcore-encoding = { path = "crates/rcore-encoding" }
-rcore-compress = { path = "crates/rcore-compress" }
-rcore-crypto = { path = "crates/rcore-crypto" }
-rcore-net = { path = "crates/rcore-net" }
-rcore-path = { path = "crates/rcore-path" }
-rcore-debug = { path = "crates/rcore-debug" }
-rcore-cli = { path = "crates/rcore-cli" }
-rcore-io = { path = "crates/rcore-io" }
-rcore-runtime = { path = "crates/rcore-runtime" }
-rcore-dns = { path = "crates/rcore-dns" }
-rcore-tls = { path = "crates/rcore-tls" }
-rcore-http = { path = "crates/rcore-http" }
-rcore-storage = { path = "crates/rcore-storage" }
-rcore-sim = { path = "crates/rcore-sim" }
+carbyne-sys = { version = "0.1.0", path = "crates/carbyne-sys" }
+carbyne-alloc = { version = "0.1.0", path = "crates/carbyne-alloc" }
+carbyne-collections = { version = "0.1.0", path = "crates/carbyne-collections" }
+carbyne-bytes = { version = "0.1.0", path = "crates/carbyne-bytes" }
+carbyne-math = { version = "0.1.0", path = "crates/carbyne-math" }
+carbyne-time = { version = "0.1.0", path = "crates/carbyne-time" }
+carbyne-rand = { version = "0.1.0", path = "crates/carbyne-rand" }
+carbyne-ops = { version = "0.1.0", path = "crates/carbyne-ops" }
+carbyne-hash = { version = "0.1.0", path = "crates/carbyne-hash" }
+carbyne-text = { version = "0.1.0", path = "crates/carbyne-text" }
+carbyne-encoding = { version = "0.1.0", path = "crates/carbyne-encoding" }
+carbyne-compress = { version = "0.1.0", path = "crates/carbyne-compress" }
+carbyne-crypto = { version = "0.1.0", path = "crates/carbyne-crypto" }
+carbyne-net = { version = "0.1.0", path = "crates/carbyne-net" }
+carbyne-path = { version = "0.1.0", path = "crates/carbyne-path" }
+carbyne-debug = { version = "0.1.0", path = "crates/carbyne-debug" }
+carbyne-cli = { version = "0.1.0", path = "crates/carbyne-cli" }
+carbyne-io = { version = "0.1.0", path = "crates/carbyne-io" }
+carbyne-runtime = { version = "0.1.0", path = "crates/carbyne-runtime" }
+carbyne-dns = { version = "0.1.0", path = "crates/carbyne-dns" }
+carbyne-tls = { version = "0.1.0", path = "crates/carbyne-tls" }
+carbyne-http = { version = "0.1.0", path = "crates/carbyne-http" }
+carbyne-storage = { version = "0.1.0", path = "crates/carbyne-storage" }
+carbyne-sim = { version = "0.1.0", path = "crates/carbyne-sim" }
 
 # `.cargo/config.toml` sets `-C panic=abort` uniformly so `--lib`, `--tests`, and `--benches`
 # share a single compilation unit without Cargo profile flag-hash splits.

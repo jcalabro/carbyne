@@ -21,18 +21,18 @@ fmt-diff:
 
 # Verify umbrella crate compiles with --no-default-features and selective feature subsets
 check-features:
-    cargo check -p rcore --no-default-features --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
-    cargo check -p rcore --no-default-features --features alloc,collections,bytes --target {{host_target}}
-    cargo check -p rcore --no-default-features --features math,compress,crypto,ops,debug --target {{host_target}}
-    cargo check -p rcore --no-default-features --features crypto --target {{host_target}}
-    cargo check -p rcore --no-default-features --features dns --target {{host_target}}
-    cargo check -p rcore --no-default-features --features tls --target {{host_target}}
-    cargo check -p rcore --no-default-features --features http --target {{host_target}}
-    cargo check -p rcore --no-default-features --features storage --target {{host_target}}
-    cargo check -p rcore --no-default-features --features runtime --target {{host_target}}
-    cargo check -p rcore --no-default-features --features sim --target {{host_target}}
-    cargo check -p rcore-http --no-default-features --target {{host_target}}
-    cargo check -p rcore-sim --no-default-features --target {{host_target}}
+    cargo check -p carbyne --no-default-features --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+    cargo check -p carbyne --no-default-features --features alloc,collections,bytes --target {{host_target}}
+    cargo check -p carbyne --no-default-features --features math,compress,crypto,ops,debug --target {{host_target}}
+    cargo check -p carbyne --no-default-features --features crypto --target {{host_target}}
+    cargo check -p carbyne --no-default-features --features dns --target {{host_target}}
+    cargo check -p carbyne --no-default-features --features tls --target {{host_target}}
+    cargo check -p carbyne --no-default-features --features http --target {{host_target}}
+    cargo check -p carbyne --no-default-features --features storage --target {{host_target}}
+    cargo check -p carbyne --no-default-features --features runtime --target {{host_target}}
+    cargo check -p carbyne --no-default-features --features sim --target {{host_target}}
+    cargo check -p carbyne-http --no-default-features --target {{host_target}}
+    cargo check -p carbyne-sim --no-default-features --target {{host_target}}
 
 # Build debug and release artifacts across supported Linux architectures
 build:
@@ -100,7 +100,7 @@ miri-fast:
 
 # Run full release performance benchmarks across the workspace
 bench:
-    bash ./scripts/with-nix-env.sh default mold env RCORE_BENCH=full cargo test --workspace --release --target {{host_target}} --benches
+    bash ./scripts/with-nix-env.sh default mold env CARBYNE_BENCH=full cargo test --workspace --release --target {{host_target}} --benches
 
 # Build with full LTO + DWARF + frame pointers + ELF build-id and run or microscope-record a benchmark
 [positional-arguments]
@@ -109,7 +109,7 @@ profile *args:
 
 # Drive the deterministic multi-node x multi-shard simulator CLI from a single seed
 sim *args:
-    bash ./scripts/with-nix-env.sh default mold cargo run --release -p rcore-sim --target {{host_target}} --bin rcore_sim -- {{args}}
+    bash ./scripts/with-nix-env.sh default mold cargo run --release -p carbyne-sim --target {{host_target}} --bin carbyne_sim -- {{args}}
 
 # Run full Nix-pinned QEMU hardware, kernel, and OS verification matrix
 test-qemu *args="":
@@ -117,10 +117,10 @@ test-qemu *args="":
 
 # Test external crypto provider adapters (aws-lc-rs, boring, rustcrypto, openssl) in providers/
 test-providers:
-    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/rcore-crypto-providers/Cargo.toml --features aws-lc -- --nocapture
-    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/rcore-crypto-providers/Cargo.toml --features boring -- --nocapture
-    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/rcore-crypto-providers/Cargo.toml --features openssl -- --nocapture
-    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/rcore-crypto-providers/Cargo.toml --features rustcrypto -- --nocapture
+    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features aws-lc -- --nocapture
+    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features boring -- --nocapture
+    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features openssl -- --nocapture
+    bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features rustcrypto -- --nocapture
 
 # Run all fast checks (format, lint, features, build, test, ELF verification)
 check:
@@ -137,6 +137,14 @@ check:
 
 # Run full local CI suite (checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, and QEMU matrix)
 ci: check verify-crypto verify-tls verify-interop miri test-qemu
+
+# Dry-run packaging and publishing every workspace crate to crates.io in dependency order
+publish-dry-run:
+    bash ./scripts/with-nix-env.sh default mold cargo publish --workspace --dry-run
+
+# Publish every workspace crate to crates.io in dependency order
+publish:
+    bash ./scripts/with-nix-env.sh default mold cargo publish --workspace
 
 # Remove build artifacts
 clean:

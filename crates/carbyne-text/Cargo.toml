@@ -1,0 +1,36 @@
+[package]
+name = "carbyne-text"
+description = "Zero-allocation string utilities, SIMD search, UTF-8 validation, exact float codecs, and SourceSpan diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+carbyne-sys = { workspace = true }
+carbyne-alloc = { workspace = true }
+carbyne-bytes = { workspace = true }
+carbyne-collections = { workspace = true }
+carbyne-time = { workspace = true }
+
+[[test]]
+name = "text_suite"
+harness = false
+
+[[bench]]
+name = "text_bench"
+harness = false
+
+[lints]
+workspace = true
