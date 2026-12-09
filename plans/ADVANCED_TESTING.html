@@ -482,6 +482,40 @@
       </p>
       <h3>Done when</h3>
       <p>The five targets have passing harnesses and <code>just kani</code> runs in CI.</p>
+      <h3>Result</h3>
+      <p>
+        <strong>Done.</strong> The flake has a <code>kani</code> shell that packages the
+        Kani 0.68.0 release archive with its nightly. <code>just kani [crate]</code> runs
+        12 harnesses over the five targets in about 50 seconds on a 24-core machine
+        (about 5 CPU-minutes), and is part of <code>just ci</code> and a CI job. Harnesses
+        live in <code>src/proofs.rs</code> of each crate.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <tr><th>Target</th><th>What is proved</th><th>Bound</th></tr>
+          <tr><td><code>Pool</code></td><td>Single and batch acquire and release never share a slot or leave bounds.</td><td>Capacity up to 3, two rounds.</td></tr>
+          <tr><td><code>RingBuf</code></td><td>Push, pop and each batch operation match a reference queue, across the <code>usize</code> counter overflow.</td><td>Capacity up to 4, six pushes and pops, one batch operation from any fill level.</td></tr>
+          <tr><td><code>SlotMap</code></td><td>Any 64-bit key resolves exactly when it is live.</td><td>Capacity up to 2, four inserts and removes, one clear.</td></tr>
+          <tr><td><code>FixedTable</code></td><td>Insert, lookup and remove agree with an array map for any hash function.</td><td>Capacity up to 2, two keys, two operations.</td></tr>
+          <tr><td><code>IoBuf</code></td><td>Append, truncate, resize and range views keep every length and offset in bounds.</td><td>8-byte buffers, any length and range.</td></tr>
+        </table>
+      </div>
+      <p>No harness found a bug. Each one was checked by breaking the code under test and watching it fail.</p>
+      <p>What we learned about keeping Kani fast:</p>
+      <ul>
+        <li><strong>Solver time, not compile time, is the cost.</strong> It roughly doubles with each extra symbolic step, so harnesses are short and split by operation.</li>
+        <li><strong>Reachability reports are off.</strong> <code>--no-assertion-reach-checks</code> more than halves the run time. A proof that checks nothing no longer shows up in the output, so new harnesses need the break-it-and-watch-it-fail check.</li>
+        <li><strong>Byte arenas are slow.</strong> Bookkeeping carved from an <code>Arena</code> is modelled byte by byte. <code>FixedTable</code> and <code>IoPool</code> have a <code>cfg(kani)</code> constructor over typed local storage for this reason.</li>
+        <li><strong>One loop bound per harness.</strong> Kani's SIMD model needs a bound of 3, and every other loop pays for it.</li>
+      </ul>
+      <p>Not covered:</p>
+      <ul>
+        <li><code>FixedTable::rehash_in_place</code>. It needs 14 used buckets, far past what Kani can solve. The harnesses stub it with a panic, which proves it is not reached.</li>
+        <li><code>FixedTable</code> on the scalar and NEON group paths. Kani runs the SSE2 one.</li>
+        <li>The copy and fill routines in <code>carbyne-sys</code> behind <code>IoBuf</code>. They are assembly, so the harnesses stub them.</li>
+        <li><code>IoPool</code> foreign returns and <code>SlotMap</code> generation wrap-around.</li>
+        <li>The Kani package for aarch64 Linux and macOS is pinned but has only been run on x86_64 Linux.</li>
+      </ul>
     </section>
 
     <section id="explore">
@@ -654,7 +688,7 @@
           <tr><th>Recipe</th><th>Shell</th><th>In <code>just ci</code>?</th></tr>
           <tr><td><code>just mutants &lt;crate&gt;</code></td><td><code>default</code></td><td>No</td></tr>
           <tr><td><code>just soak</code></td><td><code>default</code></td><td>No</td></tr>
-          <tr><td><code>just kani [crate]</code></td><td><code>kani</code></td><td>Yes, if fast enough</td></tr>
+          <tr><td><code>just kani [crate]</code></td><td><code>kani</code></td><td>Yes</td></tr>
           <tr><td><code>just explore</code></td><td><code>default</code></td><td>Yes</td></tr>
           <tr><td><code>just verify-saw</code></td><td><code>saw</code></td><td>No</td></tr>
         </table>

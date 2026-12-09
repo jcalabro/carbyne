@@ -280,8 +280,8 @@ check-lld:
     bash ./scripts/with-nix-env.sh default ld.lld cargo test --config 'target.{{host_target}}.linker="ld.lld"' --target-dir target/lld -p carbyne-sys -p carbyne --target {{host_target}} --tests
     bash ./scripts/with-nix-env.sh default ld.lld cargo test --config .cargo/no-pie.toml --config 'target.{{host_target}}.linker="ld.lld"' --target-dir target/lld-no-pie -p carbyne-sys -p carbyne --target {{host_target}} --tests
 
-# Run full local CI suite (checks, non-PIE checks, lld link checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, and QEMU matrix)
-ci: check check-no-pie check-lld verify-crypto verify-tls verify-interop miri test-qemu
+# Run full local CI suite (checks, non-PIE checks, lld link checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, Kani, and QEMU matrix)
+ci: check check-no-pie check-lld verify-crypto verify-tls verify-interop miri kani test-qemu
 
 # Dry-run packaging and publishing every workspace crate to crates.io in dependency order
 publish-dry-run:

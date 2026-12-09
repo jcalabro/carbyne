@@ -39,7 +39,7 @@ Every tool is pinned in the Nix flake, and agent shells do not load direnv, so t
 - `bash ./scripts/with-nix-env.sh default just just check` runs all fast checks; CI runs the same recipe.
 - `bash ./scripts/with-nix-env.sh default just just fast <crate>` is the inner loop for one crate, and `just verify-crate <crate>` signs a crate off.
 - `bash ./scripts/with-nix-env.sh default just just verify-crypto` runs the full 5-gate `carbyne-crypto` audit (Wycheproof, OpenSSL/Go/Python differential tests, Valgrind `ctgrind`, Dudect, `llvm-objdump`, zeroize).
-- `just verify-crypto`, `just miri`, and `just test-qemu` load their own pinned Nix dev shells (`crypto`, `miri`, `qemu`); run them through the `default` shell (or directly inside their dev shell).
+- `just verify-crypto`, `just miri`, `just kani`, and `just test-qemu` load their own pinned Nix dev shells (`crypto`, `miri`, `kani`, `qemu`); run them through the `default` shell (or directly inside their dev shell).
 
 Note on `[profile.release]` `overflow-checks = true`: in constant-time code operating on secrets, use `wrapping_add` / `wrapping_sub` / `wrapping_mul` on bounded limb arithmetic so LLVM does not emit secret-dependent `jo` overflow-check branches (enforced by `ctgrind` in `just verify-crypto`).
 
@@ -53,6 +53,7 @@ Run `just --list` inside the dev shell for every recipe.
 - Crypto: `just verify-crypto`; TLS: `just verify-tls`, `just fuzz-tls`.
 - Other kernels and ABIs: `just test-qemu`, `just verify-elf`, `just verify-macho`.
 - Mutation testing: `just mutants <crate> [-f <file>]` (per-crate or per-file), `just mutants-diff` (fast diff-only).
+- Kani: `just kani [crate]` (all inputs up to a small bound, unsafe code; about a minute). Harnesses live in each crate's `src/proofs.rs` behind `cfg(kani)`.
 - Property tests: shared `carbyne-prop` harness, replay from the printed seed; `just soak [duration] [crates...]`.
 
 See [plans/ADVANCED_TESTING.html](plans/ADVANCED_TESTING.html) for what each one is for.
