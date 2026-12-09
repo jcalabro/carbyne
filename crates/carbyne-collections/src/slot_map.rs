@@ -461,6 +461,22 @@ impl<'a, V> SlotMap<'a, V> {
         Ok(())
     }
 
+    /// Moves the live entry behind `key` to the last generation before wrap-around and
+    /// returns its new key. Getting there for real takes 2^31 reuses of one slot.
+    #[cfg(kani)]
+    pub(crate) fn age_for_kani(&mut self, key: SlotKey) -> Option<SlotKey> {
+        let cur_gen = self.gens.as_mut_slice().get_mut(key.index as usize)?;
+        if *cur_gen != key.generation.get() {
+            return None;
+        }
+
+        *cur_gen = u32::MAX;
+        Some(SlotKey {
+            index: key.index,
+            generation: NonZeroU32::MAX,
+        })
+    }
+
     /// Returns a shared reference to the value for `key`, or `None` if stale/absent.
     #[must_use]
     #[inline]
@@ -611,6 +627,7 @@ impl<'a, V> SlotMap<'a, V> {
         let values = self.values.split_at_mut(live_bound).0;
         let old_free_len = self.free_stack.len();
         let free_spare = self.free_stack.spare_capacity_mut();
+        let mut pushed = 0usize;
         let mut removed = 0usize;
 
         for item in items {
@@ -635,22 +652,29 @@ impl<'a, V> SlotMap<'a, V> {
             // SAFETY: `*cur_gen == key_gen` (odd) proves `values[idx_usize]` is initialized.
             let val = unsafe { val_slot.assume_init_read() };
             uninit_buf::poison_slot(val_slot);
-            *cur_gen = key_gen.wrapping_add(1);
+            let next_gen = key_gen.wrapping_add(1);
+            *cur_gen = next_gen;
 
-            if let Some(dst) = free_spare.get_mut(removed) {
+            // A slot whose generation wrapped is retired, not reused.
+            if next_gen != 0
+                && let Some(dst) = free_spare.get_mut(pushed)
+            {
                 let _ = dst.write(idx);
-                removed = removed.wrapping_add(1);
+                pushed = pushed.wrapping_add(1);
             }
 
+            removed = removed.wrapping_add(1);
             on_removed(val);
         }
 
-        if removed > 0 {
-            // SAFETY: `removed` entries were written to `free_spare[0..removed]`.
+        if pushed > 0 {
+            // SAFETY: `pushed` entries were written to `free_spare[0..pushed]`.
             unsafe {
-                self.free_stack.set_len(old_free_len.wrapping_add(removed));
+                self.free_stack.set_len(old_free_len.wrapping_add(pushed));
             }
+        }
 
+        if removed > 0 {
             self.len = self.len.wrapping_sub(removed as u32);
         }
 

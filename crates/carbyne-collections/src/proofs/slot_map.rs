@@ -137,3 +137,37 @@ fn slot_map_clear() {
         m.check();
     });
 }
+
+/// A slot whose generation would wrap is retired by every removal path: its index is never
+/// handed out again, so the first key ever issued for it cannot come back to life.
+#[kani::proof]
+#[kani::unwind(4)]
+fn slot_map_retires_wrapped_slot() {
+    with_map(|mut m| {
+        let Ok(first) = m.map.try_insert(kani::any()) else {
+            return;
+        };
+        let last = m.map.age_for_kani(first).unwrap();
+
+        match kani::any::<u8>() {
+            0 => assert!(m.map.remove(last).is_some()),
+            1 => assert!(m.map.remove_batch(&[last]) == 1),
+            2 => assert!(m.map.remove_batch_if(&[last], |_| true, |_, _, _| {}) == 1),
+            3 => assert!(
+                m.map
+                    .remove_by_raw_with(&[last.to_u64()], |raw| *raw, |_| {})
+                    == 1
+            ),
+            _ => m.map.clear(),
+        }
+        assert!(m.map.is_empty());
+        assert!(m.map.remaining() as usize == m.cap - 1);
+
+        for _ in 0..CAP {
+            if let Ok(key) = m.map.try_insert(kani::any()) {
+                assert!(key.index() != first.index());
+            }
+            assert!(!m.map.contains_key(first) && !m.map.contains_key(last));
+        }
+    });
+}
