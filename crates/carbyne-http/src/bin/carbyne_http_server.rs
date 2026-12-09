@@ -186,7 +186,7 @@ mod os_server {
             None,
             "io-bufs",
             "N",
-            "Per-shard I/O buffers, for requests in progress (default: max-conns / 4)",
+            "Per-shard I/O buffers; a busy connection holds 2, or 3 with TLS (default: max-conns / 4, at least 2048 or 3 per connection)",
         ),
         FlagSpec::option(
             FLAG_IO_BUF_KIB,
@@ -235,7 +235,7 @@ mod os_server {
             None,
             "max-timers",
             "N",
-            "Per-shard concurrent sleeps; I/O deadlines are separate (default 256)",
+            "Per-shard sleeps and queued waits; I/O deadlines are separate (default: max-conns + 256)",
         ),
         FlagSpec::option(
             FLAG_TASKS_256B,
@@ -457,6 +457,7 @@ mod os_server {
         /// - A parked task has one operation in flight; a cancelled one lingers until the
         ///   kernel confirms it, hence the extra quarter.
         /// - I/O buffers follow requests in progress, since idle connections give theirs back.
+        ///   A busy connection holds two, three with TLS.
         /// - A TLS handshake slot (123 KiB) is held for one handshake and receive scratch
         ///   (18 KiB) for one split record, so both are a fraction of the session count.
         fn plan(&self, tls: bool, ws: bool) -> ShardPlan {
@@ -481,7 +482,11 @@ mod os_server {
                     .unwrap_or(if big_frames { max_tasks } else { SERVICE_TASKS }),
             );
 
-            let io_bufs = self.io_bufs.unwrap_or_else(|| (conns / 4).max(256));
+            // Up to 2048 buffers a busy TLS connection gets its full three (read, write,
+            // ciphertext); beyond that the pool grows with a quarter of the connections.
+            let io_bufs = self
+                .io_bufs
+                .unwrap_or_else(|| (conns / 4).max(conns.saturating_mul(3).min(2048)));
             let io_pool = IoPoolConfig::page_4k(
                 u16::try_from(io_bufs).unwrap_or(u16::MAX),
                 self.io_buf_kib
@@ -500,7 +505,7 @@ mod os_server {
                     .unwrap_or_else(|| (tls_conns / 16).max(16).min(tls_conns)),
                 tls_rx_scratch: self
                     .tls_rx_scratch
-                    .unwrap_or_else(|| (tls_conns / 8).max(16).min(tls_conns)),
+                    .unwrap_or_else(|| (tls_conns / 8).max(64).min(tls_conns)),
                 large_bufs: u16::try_from(self.large_bufs.unwrap_or(16)).unwrap_or(u16::MAX),
                 large_buf_bytes: self.large_buf_kib.unwrap_or(1024).saturating_mul(1024),
             };
@@ -512,7 +517,8 @@ mod os_server {
                 idle_hold_pct: u8::try_from(self.idle_hold_pct.unwrap_or(50)).unwrap_or(u8::MAX),
                 max_tasks,
                 max_inflight_io,
-                max_timers: self.max_timers.unwrap_or(256),
+                // A connection queued for a TLS handshake slot holds one timer for its deadline.
+                max_timers: self.max_timers.unwrap_or_else(|| conns.saturating_add(256)),
                 task_slabs,
             }
         }

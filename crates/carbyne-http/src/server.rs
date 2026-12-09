@@ -20,7 +20,8 @@ use carbyne_io::{
 };
 use carbyne_net::{Authority, SocketAddr, Uri, normalize_path};
 use carbyne_rand::{Rng, Seed};
-use carbyne_runtime::ShardCtx;
+use carbyne_runtime::sync::Semaphore;
+use carbyne_runtime::{ArenaRuntimeExt, ShardCtx};
 use carbyne_sys::ErrorKind;
 use carbyne_time::{Clock, Deadline, Duration, Instant, UnixTimestamp, format_http_date};
 use carbyne_tls::{
@@ -143,6 +144,10 @@ pub struct ServerConfig {
     /// `0` always keeps them (one fewer operation per request, two buffers per connection).
     /// `101` or more never keeps them (buffers scale with requests in progress).
     pub idle_hold_min_free_pct: u8,
+
+    /// How long a request in progress waits for an I/O buffer when the pool is empty before
+    /// its connection is dropped. Zero drops at once.
+    pub buf_wait_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -161,6 +166,7 @@ impl ServerConfig {
         emit_date_header: true,
         max_response_body_bytes: DEFAULT_RESP_SCRATCH_BYTES,
         idle_hold_min_free_pct: 50,
+        buf_wait_timeout: Duration::from_nanos(1_000_000_000),
     };
 }
 
@@ -468,7 +474,8 @@ impl ServerPools {
             total = total
                 .saturating_add(pool_bytes::<TlsConn>(self.tls_sessions))
                 .saturating_add(pool_bytes::<TlsHandshakeScratch>(self.tls_handshakes))
-                .saturating_add(pool_bytes::<TlsRxScratch>(self.tls_rx_scratch));
+                .saturating_add(pool_bytes::<TlsRxScratch>(self.tls_rx_scratch))
+                .saturating_add(Semaphore::arena_bytes(self.tls_sessions));
         }
 
         if let Some(large) = self.large_pool_config() {
@@ -578,6 +585,8 @@ pub struct HttpServer<'a> {
     /// Free-buffer count below which idle connections park without buffers.
     idle_reserve: usize,
     bufs: BufPools<'a>,
+    /// One permit per TLS handshake slot; connections queue here for their turn.
+    hs_gate: Option<Semaphore<'a>>,
 }
 
 impl core::fmt::Debug for HttpServer<'_> {
@@ -642,6 +651,7 @@ impl<'a> HttpServer<'a> {
                 io: io_pool,
                 large: None,
             },
+            hs_gate: None,
         })
     }
 
@@ -663,6 +673,9 @@ impl<'a> HttpServer<'a> {
                 pools.tls_handshakes.max(1),
                 pools.tls_rx_scratch.max(1),
             )?);
+            // Every connection that can wait already holds a session.
+            srv.hs_gate =
+                Some(arena.carve_semaphore(pools.tls_handshakes.max(1), pools.tls_sessions)?);
         }
 
         if let Some(large_cfg) = pools.large_pool_config() {
@@ -839,6 +852,7 @@ impl<'a> HttpServer<'a> {
             // 1. Wait until a complete HTTP/1.x head, HTTP/2 preface, or parse error arrives.
             let step = loop {
                 if !stream.is_empty() {
+                    self.await_bufs(ctx, tx.missing()).await;
                     let act = self.try_step_h1_head(
                         &stream,
                         &mut tx,
@@ -862,6 +876,7 @@ impl<'a> HttpServer<'a> {
                         &mut stream,
                         &mut tx,
                         true,
+                        false,
                         read_deadline,
                     )
                     .await
@@ -1031,6 +1046,7 @@ impl<'a> HttpServer<'a> {
                         break 'conn;
                     }
 
+                    self.await_bufs(ctx, 2).await;
                     let Some(mut head_buf) = self.io_pool.acquire_one() else {
                         break 'conn;
                     };
@@ -1258,7 +1274,18 @@ impl<'a> HttpServer<'a> {
             return stats;
         };
 
+        // Waiting for a handshake slot counts against the handshake deadline.
         let hs_dl = Deadline::after(ctx.now(), self.cfg.header_read_timeout);
+        let hs_permit = match &self.hs_gate {
+            Some(gate) => gate.acquire(ctx, 1, hs_dl).await.ok(),
+            None => None,
+        };
+
+        if hs_permit.is_none() {
+            let _ = ctx.close_raw(conn.into_raw(), None).await;
+            return stats;
+        }
+
         let Ok(mut tls) = TlsStream::accept_pooled(
             ctx,
             self.io_pool,
@@ -1275,6 +1302,7 @@ impl<'a> HttpServer<'a> {
             return stats;
         };
 
+        drop(hs_permit);
         let alpn_h2 = tls
             .handshake_info()
             .and_then(|i| i.alpn)
@@ -1352,6 +1380,7 @@ impl<'a> HttpServer<'a> {
 
             let step = loop {
                 if !stream.is_empty() {
+                    self.await_bufs(ctx, tx.missing()).await;
                     let act = self.try_step_h1_head(
                         stream,
                         tx,
@@ -1375,6 +1404,7 @@ impl<'a> HttpServer<'a> {
                         stream,
                         tx,
                         !tls.has_buffered_input(),
+                        true,
                         read_deadline,
                     )
                     .await
@@ -1383,6 +1413,7 @@ impl<'a> HttpServer<'a> {
                     ReadBuf::TimedOut | ReadBuf::Exhausted => break H1HeadAction::Close,
                 }
 
+                self.await_bufs(ctx, 1).await;
                 match tls
                     .read_into_stream(ctx, self.io_pool, stream, read_deadline)
                     .await
@@ -1505,6 +1536,7 @@ impl<'a> HttpServer<'a> {
                         break 'conn;
                     }
 
+                    self.await_bufs(ctx, 2).await;
                     let Some(mut head_buf) = self.io_pool.acquire_one() else {
                         break 'conn;
                     };
@@ -1642,6 +1674,7 @@ impl<'a> HttpServer<'a> {
         }
 
         loop {
+            self.await_bufs(ctx, tx.missing()).await;
             let (has_out, conn_closed, more_pending_send) = self.drain_h2_batch(
                 stream,
                 tx,
@@ -1680,13 +1713,14 @@ impl<'a> HttpServer<'a> {
             let may_park = !tls.has_buffered_input();
             let handle = tls.tcp().raw_handle();
             if self
-                .ready_read_buf(ctx, handle, stream, tx, may_park, rdl)
+                .ready_read_buf(ctx, handle, stream, tx, may_park, true, rdl)
                 .await
                 != ReadBuf::Ready
             {
                 return;
             }
 
+            self.await_bufs(ctx, 1).await;
             match tls.read_into_stream(ctx, self.io_pool, stream, rdl).await {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
@@ -1701,6 +1735,8 @@ impl<'a> HttpServer<'a> {
         tx: &mut TxSlot<'a>,
         deadline: Option<Deadline>,
     ) -> bool {
+        // The record layer leases one more buffer for the ciphertext.
+        self.await_bufs(ctx, tx.missing() + 1).await;
         let Some(tb) = tx.buf_mut() else {
             return false;
         };
@@ -2209,6 +2245,32 @@ impl<'a> HttpServer<'a> {
         )
     }
 
+    /// Waits until the I/O pool has `need` free buffers, letting other tasks run meanwhile.
+    /// Gives up after `buf_wait_timeout`; the lease that follows then fails as before.
+    async fn await_bufs(&self, ctx: ShardCtx<'a>, need: usize) {
+        self.await_free(ctx, need, false).await;
+    }
+
+    /// [`Self::await_bufs`], optionally also waiting for a free TLS receive scratch slot.
+    /// Both are checked together so that neither is taken while waiting for the other.
+    async fn await_free(&self, ctx: ShardCtx<'a>, need: usize, rx_scratch: bool) {
+        let scratch = self.tls_pools.as_ref().filter(|_| rx_scratch);
+        let short = |bufs: usize| {
+            bufs < need || scratch.is_some_and(|p| p.rx_scratch.in_use() >= p.rx_scratch.capacity())
+        };
+
+        if !short(self.io_pool.available_local()) {
+            return;
+        }
+
+        let deadline = Deadline::after(ctx.now(), self.cfg.buf_wait_timeout);
+        while short(self.io_pool.available())
+            && deadline.is_some_and(|dl| !dl.is_expired(ctx.now()))
+        {
+            ctx.yield_now().await;
+        }
+    }
+
     /// Gets `stream` ready for the next receive: parks an idle connection, leases a buffer if
     /// it has none, and makes room when the buffer is full.
     ///
@@ -2216,6 +2278,7 @@ impl<'a> HttpServer<'a> {
     /// socket to become readable whenever fewer than `idle_reserve` buffers are free, so idle
     /// connections cost no buffers once the pool is under pressure. With the pool above the
     /// reserve it keeps them and skips the extra readiness wait.
+    #[allow(clippy::too_many_arguments)]
     async fn ready_read_buf(
         &self,
         ctx: ShardCtx<'a>,
@@ -2223,6 +2286,7 @@ impl<'a> HttpServer<'a> {
         stream: &mut StreamBuf<'a>,
         tx: &mut TxSlot<'a>,
         may_park: bool,
+        tls: bool,
         deadline: Option<Deadline>,
     ) -> ReadBuf {
         if may_park && stream.is_empty() && self.io_pool.available_local() < self.idle_reserve {
@@ -2243,11 +2307,20 @@ impl<'a> HttpServer<'a> {
         }
 
         if !stream.has_buf() {
+            // Lease the read and write buffers together. Taking one and then waiting for the
+            // next would let connections starve each other with the pool split between them.
+            // TLS also wants a buffer for ciphertext and may need receive scratch, so a
+            // request starts only once those are free too.
+            self.await_free(ctx, 1 + tx.missing() + usize::from(tls), tls)
+                .await;
             let Some(buf) = self.io_pool.acquire_one() else {
                 return ReadBuf::Exhausted;
             };
 
             stream.restore_buf(buf);
+            if tx.buf_mut().is_none() {
+                return ReadBuf::Exhausted;
+            }
         }
 
         // A head or frame that fills the buffer continues in a large one. Without one the
@@ -2331,6 +2404,7 @@ impl<'a> HttpServer<'a> {
         }
 
         loop {
+            self.await_bufs(ctx, tx.missing()).await;
             let (has_out, conn_closed, more_pending_send) = self.drain_h2_batch(
                 stream,
                 tx,
@@ -2367,7 +2441,7 @@ impl<'a> HttpServer<'a> {
 
             let rdl = Deadline::after(ctx.now(), self.cfg.idle_keepalive_timeout);
             if self
-                .ready_read_buf(ctx, conn.raw_handle(), stream, tx, true, rdl)
+                .ready_read_buf(ctx, conn.raw_handle(), stream, tx, true, false, rdl)
                 .await
                 != ReadBuf::Ready
             {
@@ -2933,6 +3007,12 @@ impl<'a> TxSlot<'a> {
     #[inline]
     fn release(&mut self) {
         self.buf = None;
+    }
+
+    /// Buffers the next `buf_mut` has to lease.
+    #[inline]
+    const fn missing(&self) -> usize {
+        if self.buf.is_some() { 0 } else { 1 }
     }
 
     async fn flush_current(

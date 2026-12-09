@@ -4025,32 +4025,32 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             &mut arena,
             pool0,
             ServerConfig::STANDARD,
-            ServerPools::for_connections(4, true),
+            // One handshake slot for three clients that connect together: they queue for it.
+            ServerPools {
+                tls_handshakes: 1,
+                ..ServerPools::for_connections(4, true)
+            },
         )
         .map_err(|_| 983)?;
         let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 983)?;
         let srv_clock: &_ = arena.alloc_val(SimClock).map_err(|_| 983)?;
 
+        // Connections are served concurrently, so the three handshakes overlap.
         let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-            let mut srng = Rng::from_seed(Seed::from_u64(0x4211));
-            for _ in 0..3 {
-                if let Ok(conn) = ctx0.accept(&https_ln, None).await {
-                    let _ = srv
-                        .serve_tls_connection(
-                            ctx0,
-                            conn,
-                            tls_srv_cfg,
-                            srv_clock,
-                            &mut srng,
-                            &mut |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
-                                res.set_status(StatusCode::OK);
-                                let _ = res.write_body(req.authority.unwrap_or("").as_bytes());
-                            },
-                        )
-                        .await;
-                }
-            }
-
+            srv.serve_tls_listener(
+                ctx0,
+                &https_ln,
+                tls_srv_cfg,
+                srv_clock,
+                0x4211,
+                None,
+                Some(3),
+                |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+                    res.set_status(StatusCode::OK);
+                    let _ = res.write_body(req.authority.unwrap_or("").as_bytes());
+                },
+            )
+            .await;
             let _ = ctx0.close_raw(https_ln.into_raw(), None).await;
         });
     }
@@ -4403,6 +4403,31 @@ fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+/// Sends `parts` on `conn`.
+#[cfg(not(miri))]
+#[allow(clippy::future_not_send)]
+async fn raw_send<'a>(
+    ctx: carbyne_runtime::ShardCtx<'a>,
+    conn: &carbyne_io::TcpConn,
+    pool: &'a carbyne_io::IoPool<'a>,
+    parts: &[&[u8]],
+    dl: Deadline,
+) -> Option<()> {
+    for part in parts {
+        let mut rest = *part;
+        while !rest.is_empty() {
+            let mut buf = pool.acquire_one()?;
+            let n = rest.len().min(buf.capacity());
+            buf.put_slice(rest.get(..n)?).ok()?;
+            let (res, _buf) = ctx.send_all(conn, buf, Some(dl)).await;
+            res.ok()?;
+            rest = rest.get(n..)?;
+        }
+    }
+
+    Some(())
+}
+
 /// Sends `parts` on `conn`, then reads one response into `out`. Returns its status and the
 /// offset of its body.
 #[cfg(not(miri))]
@@ -4419,18 +4444,7 @@ async fn raw_exchange<'a>(
         hay.windows(needle.len()).position(|w| w == needle)
     }
 
-    for part in parts {
-        let mut rest = *part;
-        while !rest.is_empty() {
-            let mut buf = pool.acquire_one()?;
-            let n = rest.len().min(buf.capacity());
-            buf.put_slice(rest.get(..n)?).ok()?;
-            let (res, _buf) = ctx.send_all(conn, buf, Some(dl)).await;
-            res.ok()?;
-            rest = rest.get(n..)?;
-        }
-    }
-
+    raw_send(ctx, conn, pool, parts, dl).await?;
     out.clear();
     loop {
         let bytes = out.as_bytes();
@@ -4568,6 +4582,29 @@ fn run_buffer_economy(
             }
         }
 
+        // Six uploads stall half way. A request reading a body holds four buffers, so the
+        // sixteen in the pool run out and the later requests wait instead of being dropped.
+        let half = payload.get(..1_000).unwrap_or(&[]);
+        let head = b"POST /e HTTP/1.1\r\nhost: x\r\ncontent-length: 2000\r\n\r\n";
+        for sock in socks.iter().flatten().take(6) {
+            if raw_send(ctx1, sock, pool1, &[head, half], dl)
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+
+        let _ = ctx1.sleep(Duration::from_millis_saturating(5)).await;
+        for sock in socks.iter().flatten().take(6) {
+            match raw_exchange(ctx1, sock, pool1, &[half], &mut out, dl).await {
+                Some((200, at)) if out.as_bytes().len() == at + 2_000 => {}
+                _ => return,
+            }
+        }
+
+        done.set(done.get() | 256);
+
         let (Some(Some(c0)), Some(Some(c1)), Some(Some(c2))) =
             (socks.first(), socks.get(1), socks.get(2))
         else {
@@ -4640,7 +4677,7 @@ fn run_buffer_economy(
 
     let _ = sim.run_until(carbyne_time::Instant::from_nanos(6_000_000_000), 2_000_000);
     check(
-        done.get() == 0b1111_1111,
+        done.get() == 0b1_1111_1111,
         1310 + i32::try_from(done.get()).unwrap_or(0),
     )?;
     check(pool0.in_use() == 0, 1309)
