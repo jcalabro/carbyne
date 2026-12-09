@@ -2,7 +2,7 @@ use core::mem::MaybeUninit;
 
 use carbyne_alloc::Arena;
 
-use crate::{SlotKey, SlotMap};
+use crate::{DisjointError, SlotKey, SlotMap};
 
 const CAP: usize = 2;
 const STEPS: usize = 4;
@@ -19,6 +19,11 @@ impl Live {
         count
     }
 
+    fn set(&mut self, key: SlotKey, value: u8) {
+        let at = self.find(key).unwrap();
+        self.0[at] = Some((key, value));
+    }
+
     fn add(&mut self, key: SlotKey, value: u8) {
         for i in 0..CAP {
             if self.0[i].is_none() {
@@ -33,6 +38,11 @@ impl Live {
         self.find(key)
             .and_then(|i| self.0[i])
             .map(|(_, value)| value)
+    }
+
+    fn remove(&mut self, key: SlotKey) -> Option<u8> {
+        let at = self.find(key)?;
+        self.0[at].take().map(|(_, value)| value)
     }
 
     fn find(&self, key: SlotKey) -> Option<usize> {
@@ -70,12 +80,16 @@ impl Model<'_> {
     /// Removes any key at all: live, stale, or never issued.
     fn remove_any(&mut self) {
         if let Some(key) = SlotKey::from_u64(kani::any()) {
-            let at = self.live.find(key);
-            assert!(self.map.remove(key) == self.live.value(key));
-            if let Some(i) = at {
-                self.live.0[i] = None;
-            }
+            let expect = self.live.remove(key);
+            assert!(self.map.remove(key) == expect);
         }
+    }
+
+    /// Any state two inserts and a remove can reach: fresh slots, reused slots, or both.
+    fn churn(&mut self) {
+        self.insert();
+        self.insert();
+        self.remove_any();
     }
 
     /// A key resolves exactly when it was handed out and not yet removed. The probe is any
@@ -115,8 +129,10 @@ fn slot_map_insert_remove() {
             } else {
                 m.remove_any();
             }
-            m.check();
         }
+        // Removing a key that is not live changes nothing, so `STEPS` steps also cover
+        // every shorter run.
+        m.check();
     });
 }
 
@@ -169,5 +185,166 @@ fn slot_map_retires_wrapped_slot() {
             }
             assert!(!m.map.contains_key(first) && !m.map.contains_key(last));
         }
+    });
+}
+
+fn any_keys() -> [SlotKey; 2] {
+    let raw: [u64; 2] = kani::any();
+    let (Some(a), Some(b)) = (SlotKey::from_u64(raw[0]), SlotKey::from_u64(raw[1])) else {
+        kani::assume(false);
+        unreachable!();
+    };
+    [a, b]
+}
+
+/// From any state `churn` reaches, each batch insert is all-or-nothing, hands out fresh
+/// keys, and stores the value built for each key. Iteration then yields exactly the live
+/// entries.
+#[kani::proof]
+#[kani::unwind(4)]
+fn slot_map_batch_insert() {
+    with_map(|mut m| {
+        m.churn();
+        let room = m.cap - m.live.count();
+        let count: usize = kani::any();
+        kani::assume(count <= CAP);
+        let values: [u8; CAP] = kani::any();
+        let mut keys = [None; CAP];
+
+        let inserted = if kani::any() {
+            let mut out = [MaybeUninit::uninit(); CAP];
+            let result = m.map.insert_batch_keyed_with(&mut out[..count], |i, key| {
+                keys[i] = Some(key);
+                values[i]
+            });
+            match result {
+                Ok(handed) => {
+                    for i in 0..count {
+                        assert!(keys[i] == Some(handed[i]));
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            m.map
+                .insert_count_with(count, |i, raw| {
+                    keys[i] = SlotKey::from_u64(raw);
+                    values[i]
+                })
+                .is_ok()
+        };
+
+        assert!(inserted == (count <= room));
+        if inserted {
+            for i in 0..count {
+                let key = keys[i].unwrap();
+                assert!(m.live.find(key).is_none());
+                m.live.add(key, values[i]);
+            }
+        }
+        m.check();
+
+        let mut seen = 0;
+        for (key, value) in &m.map {
+            assert!(m.live.value(key) == Some(*value));
+            seen += 1;
+        }
+        assert!(seen == m.live.count());
+    });
+}
+
+/// From any state `churn` reaches, each batch remove of any two keys, equal or not, removes
+/// exactly the live ones and hands back their values.
+#[kani::proof]
+#[kani::unwind(4)]
+fn slot_map_batch_remove() {
+    with_map(|mut m| {
+        m.churn();
+        let keys = any_keys();
+        let limit: u8 = kani::any();
+        let mut handed = [None; 2];
+        let mut expect = [None; 2];
+
+        let removed = match kani::any::<u8>() {
+            0 => {
+                expect = keys.map(|key| m.live.remove(key));
+                let removed = m.map.remove_batch(&keys);
+                handed = expect;
+                removed
+            }
+            1 => {
+                for i in 0..2 {
+                    if m.live.value(keys[i]).is_some_and(|value| value < limit) {
+                        expect[i] = m.live.remove(keys[i]);
+                    }
+                }
+                m.map.remove_batch_if(
+                    &keys,
+                    |value| *value < limit,
+                    |i, key, value| {
+                        assert!(key == keys[i]);
+                        handed[i] = Some(value);
+                    },
+                )
+            }
+            _ => {
+                expect = keys.map(|key| m.live.remove(key));
+                let raw = keys.map(SlotKey::to_u64);
+                let mut next = 0;
+                let removed = m.map.remove_by_raw_with(
+                    &raw,
+                    |raw| *raw,
+                    |value| {
+                        // Values arrive in key order, skipping keys that were not live.
+                        while expect[next].is_none() {
+                            next += 1;
+                        }
+                        handed[next] = Some(value);
+                        next += 1;
+                    },
+                );
+                removed
+            }
+        };
+
+        assert!(handed == expect);
+        assert!(removed == usize::from(expect[0].is_some()) + usize::from(expect[1].is_some()));
+        m.check();
+    });
+}
+
+/// From any state `churn` reaches, the mutable lookups reach the right values, and a
+/// disjoint lookup refuses stale and duplicate keys.
+#[kani::proof]
+#[kani::unwind(4)]
+fn slot_map_mut_lookups() {
+    with_map(|mut m| {
+        m.churn();
+        let keys = any_keys();
+        let fresh: [u8; 2] = kani::any();
+
+        if kani::any() {
+            let slot = m.map.get_mut(keys[0]);
+            assert!(slot.is_some() == m.live.value(keys[0]).is_some());
+            if let Some(slot) = slot {
+                *slot = fresh[0];
+                m.live.set(keys[0], fresh[0]);
+            }
+        } else {
+            let all_live = m.live.find(keys[0]).is_some() && m.live.find(keys[1]).is_some();
+            match m.map.get_disjoint_mut(keys) {
+                Ok([a, b]) => {
+                    assert!(all_live && keys[0] != keys[1]);
+                    *a = fresh[0];
+                    *b = fresh[1];
+                    m.live.set(keys[0], fresh[0]);
+                    m.live.set(keys[1], fresh[1]);
+                }
+                Err(DisjointError::InvalidKey) => assert!(!all_live),
+                Err(DisjointError::DuplicateKey) => assert!(all_live && keys[0] == keys[1]),
+            }
+        }
+        m.check();
     });
 }
