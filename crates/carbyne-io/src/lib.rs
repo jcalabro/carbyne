@@ -29,6 +29,8 @@ mod op;
 pub mod os;
 #[forbid(unsafe_code)]
 mod platform;
+#[cfg(kani)]
+mod proofs;
 #[forbid(unsafe_code)]
 pub mod stream;
 mod table;

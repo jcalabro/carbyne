@@ -391,6 +391,39 @@ impl<'a> IoPool<'a> {
         })
     }
 
+    /// Pool over caller-owned storage, for Kani harnesses. Carving from an `Arena` keeps the
+    /// bookkeeping in a byte array, which the solver then models pointer by pointer.
+    /// `slab` must be aligned to 512 bytes.
+    #[cfg(kani)]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn for_kani(
+        slab: &'a mut [u8],
+        free: &'a mut [u16],
+        returned_words: &'a [AtomicU64],
+        buf_size: u32,
+    ) -> Self {
+        assert!(slab.len() == free.len() * buf_size as usize);
+        assert!(returned_words.len() == free.len().div_ceil(64));
+        Self {
+            inner: IoPoolInner {
+                slots_base: NonNull::from_mut(slab).cast::<u8>(),
+                capacity: free.len() as u16,
+                free_indices: Cell::from_mut(free).as_slice_of_cells(),
+                free_top: Cell::new(0),
+                bump_next: Cell::new(0),
+                returned_words,
+                has_returned: AtomicBool::new(false),
+                in_flight_foreign: AtomicU32::new(0),
+                poison_byte: Cell::new(None),
+                buf_size,
+                buf_align: Align::SECTOR_512,
+                owner_id: next_pool_owner_id(),
+                _marker: PhantomData,
+            },
+            iovecs: &[],
+        }
+    }
+
     #[must_use]
     #[inline]
     pub const fn capacity(&self) -> usize {

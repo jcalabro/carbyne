@@ -10,7 +10,7 @@ check_targets := if os() == "macos" {
 } else {
     "--target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu"
 }
-kani_crates := "-p carbyne-alloc -p carbyne-collections"
+kani_crates := "-p carbyne-alloc -p carbyne-collections -p carbyne-io"
 # All of these but `--jobs` and `--output-format` are unstable Kani flags.
 # `--ignore-global-asm` skips the `global_asm!` startup code in carbyne-sys, which Kani cannot
 # translate and no harness reaches. `-Z stubbing` lets a harness replace a function it cannot
